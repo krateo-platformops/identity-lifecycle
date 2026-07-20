@@ -16,11 +16,14 @@ import (
 	"github.com/krateoplatformops/provider-runtime/pkg/resource"
 
 	userlifecyclev1alpha1 "github.com/braghettos/krateo-identity-lifecycle/apis/userlifecycle/v1alpha1"
+	"github.com/braghettos/krateo-identity-lifecycle/internal/audit"
 	"github.com/braghettos/krateo-identity-lifecycle/internal/clients/idp"
 	"github.com/braghettos/krateo-identity-lifecycle/internal/controllers/common/option"
 	plumbingevent "github.com/krateoplatformops/plumbing/kubeutil/event"
 	"github.com/krateoplatformops/plumbing/kubeutil/eventrecorder"
 	"github.com/krateoplatformops/plumbing/ptr"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/trace"
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -44,6 +47,22 @@ const (
 	actionRevokeGrant    plumbingevent.Action = "RevokeGrant"
 )
 
+// Canonical krateo.action logical verbs stamped on the OTLP AuditEvent
+// (D19a). These are Krateo-namespaced business verbs; no semconv key exists
+// for a logical action.
+const (
+	auditActionDeactivateUser  = "deactivate.user"
+	auditActionLogout          = "session.logout"
+	auditActionRevokeBinding   = "revoke.binding"
+	auditActionRevokeIdentity  = "revoke.identity"
+	auditActionDeprovisionUser = "deprovision.user"
+	auditActionLifecycleRemove = "lifecycle.remove"
+)
+
+// tracerName is the instrumentation scope for the reconcile spans that make
+// SpanContextFromContext(ctx) valid at every audit emit site.
+const tracerName = "github.com/braghettos/krateo-identity-lifecycle/internal/controllers/userlifecycle"
+
 // Setup adds a controller that reconciles UserLifecycle managed resources.
 func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 	name := reconciler.ControllerName(userlifecyclev1alpha1.UserLifecycleGroupKind)
@@ -63,10 +82,12 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 	r := reconciler.NewReconciler(mgr,
 		resource.ManagedKind(userlifecyclev1alpha1.UserLifecycleGroupVersionKind),
 		reconciler.WithExternalConnecter(&connector{
-			kube: mgr.GetClient(),
-			dyn:  dyn,
-			log:  log,
-			rec:  plumbingevent.NewAPIRecorder(recorder),
+			kube:   mgr.GetClient(),
+			dyn:    dyn,
+			log:    log,
+			rec:    plumbingevent.NewAPIRecorder(recorder),
+			audit:  o.Audit,
+			tracer: otel.Tracer(tracerName),
 		}),
 		reconciler.WithPollInterval(o.Controller.PollInterval),
 		reconciler.WithLogger(log),
@@ -82,10 +103,12 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 }
 
 type connector struct {
-	kube client.Client
-	dyn  dynamic.Interface
-	log  logging.Logger
-	rec  plumbingevent.Recorder
+	kube   client.Client
+	dyn    dynamic.Interface
+	log    logging.Logger
+	rec    plumbingevent.Recorder
+	audit  *audit.Emitter // OTLP AuditEvent system of record (D19a); nil => no-op
+	tracer trace.Tracer   // reconcile spans that carry TraceId/SpanId onto audit records
 }
 
 func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconciler.ExternalClient, error) {
@@ -110,11 +133,13 @@ func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconcile
 	}
 
 	return &external{
-		kube: c.kube,
-		dyn:  c.dyn,
-		gw:   gw,
-		log:  c.log.WithValues("name", cr.Name, "username", cr.Spec.Username),
-		rec:  c.rec,
+		kube:   c.kube,
+		dyn:    c.dyn,
+		gw:     gw,
+		log:    c.log.WithValues("name", cr.Name, "username", cr.Spec.Username),
+		rec:    c.rec,
+		audit:  c.audit,
+		tracer: c.tracer,
 	}, nil
 }
 
@@ -122,11 +147,36 @@ func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconcile
 // downstream grants (RoleBindings, ClusterRoleBindings, identity custom
 // resources) bound to the user, plus the identity-provider account state.
 type external struct {
-	kube client.Client
-	dyn  dynamic.Interface
-	gw   idp.Gateway
-	log  logging.Logger
-	rec  plumbingevent.Recorder
+	kube   client.Client
+	dyn    dynamic.Interface
+	gw     idp.Gateway
+	log    logging.Logger
+	rec    plumbingevent.Recorder
+	audit  *audit.Emitter // OTLP AuditEvent system of record (D19a); nil => no-op
+	tracer trace.Tracer   // reconcile spans that carry TraceId/SpanId onto audit records
+}
+
+// span starts a reconcile span so that trace.SpanContextFromContext(ctx) is
+// valid at every audit emit site (the Logs SDK stamps TraceId/SpanId from it,
+// which is the otel_logs <-> otel_traces join key). provider-runtime
+// reconcilers are not HTTP-server-driven, so no span is on ctx otherwise. When
+// telemetry is off, tracer is the global no-op Tracer and this is zero-cost.
+// The returned end func is always safe to defer.
+func (e *external) span(ctx context.Context, name string) (context.Context, func()) {
+	tr := e.tracer
+	if tr == nil {
+		tr = otel.Tracer(tracerName)
+	}
+	ctx, sp := tr.Start(ctx, name)
+	return ctx, func() { sp.End() }
+}
+
+// auditGVK returns the group/version/resource/kind strings for the
+// UserLifecycle object itself, stamped as k8s.resource.* on every audit
+// record for this reconcile.
+func auditGVK() (group, version, resource, kind string) {
+	gvk := userlifecyclev1alpha1.UserLifecycleGroupVersionKind
+	return gvk.Group, gvk.Version, "userlifecycles", gvk.Kind
 }
 
 // identityItem locates a single downstream identity custom resource.
@@ -220,7 +270,27 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 		return nil
 	}
 
+	// Reconcile span: makes SpanContextFromContext(ctx) valid so the Logs SDK
+	// stamps TraceId/SpanId onto every AuditEvent below (D19a join key).
+	ctx, end := e.span(ctx, "userlifecycle.deprovision")
+	defer end()
+
 	username := cr.Spec.Username
+	group, version, res, kind := auditGVK()
+
+	// base is the per-reconcile AuditEvent shape; each emit site overlays its
+	// action, message, outcome and (for grant deletions) the acted-on object.
+	base := audit.Event{
+		EndUserID:  username,
+		UserName:   username,
+		Namespace:  cr.Namespace,
+		Group:      group,
+		Version:    version,
+		Resource:   res,
+		Kind:       kind,
+		ObjectName: cr.Name,
+		Outcome:    "success",
+	}
 
 	// 1. Identity provider hook points: disable the account, then fire the
 	// OIDC back-channel logout so every active session dies at once.
@@ -234,12 +304,20 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 		}
 		e.rec.Event(cr, plumbingevent.Normal(reasonUserDisabled, actionDeactivateUser,
 			fmt.Sprintf("disabled user %q at the identity provider", username)))
+		ev := base
+		ev.Action = auditActionDeactivateUser
+		ev.Message = fmt.Sprintf("disabled user %q at the identity provider", username)
+		e.audit.Emit(ctx, ev)
 
 		if err := e.gw.Logout(ctx, username); err != nil {
 			return fmt.Errorf("cannot fire back-channel logout: %w", err)
 		}
 		e.rec.Event(cr, plumbingevent.Normal(reasonBackChannelLogoutFired, actionDeactivateUser,
 			fmt.Sprintf("revoked all sessions of user %q (back-channel logout)", username)))
+		ev = base
+		ev.Action = auditActionLogout
+		ev.Message = fmt.Sprintf("revoked all sessions of user %q (back-channel logout)", username)
+		e.audit.Emit(ctx, ev)
 	}
 
 	// 2. Revoke every grant still bound to the user.
@@ -256,6 +334,16 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 		e.log.Info("Revoked grant", "kind", "RoleBinding", "namespace", rb.Namespace, "name", rb.Name)
 		e.rec.Event(cr, plumbingevent.Normal(reasonGrantRevoked, actionRevokeGrant,
 			fmt.Sprintf("deleted RoleBinding %s/%s bound to user %q", rb.Namespace, rb.Name, username)))
+		ev := base
+		ev.Action = auditActionRevokeBinding
+		ev.Namespace = rb.Namespace
+		ev.Group = rbacv1.GroupName
+		ev.Version = "v1"
+		ev.Resource = "rolebindings"
+		ev.Kind = "RoleBinding"
+		ev.ObjectName = rb.Name
+		ev.Message = fmt.Sprintf("deleted RoleBinding %s/%s bound to user %q", rb.Namespace, rb.Name, username)
+		e.audit.Emit(ctx, ev)
 	}
 
 	for i := range found.clusterRoleBindings {
@@ -266,6 +354,16 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 		e.log.Info("Revoked grant", "kind", "ClusterRoleBinding", "name", crb.Name)
 		e.rec.Event(cr, plumbingevent.Normal(reasonGrantRevoked, actionRevokeGrant,
 			fmt.Sprintf("deleted ClusterRoleBinding %s bound to user %q", crb.Name, username)))
+		ev := base
+		ev.Action = auditActionRevokeBinding
+		ev.Namespace = ""
+		ev.Group = rbacv1.GroupName
+		ev.Version = "v1"
+		ev.Resource = "clusterrolebindings"
+		ev.Kind = "ClusterRoleBinding"
+		ev.ObjectName = crb.Name
+		ev.Message = fmt.Sprintf("deleted ClusterRoleBinding %s bound to user %q", crb.Name, username)
+		e.audit.Emit(ctx, ev)
 	}
 
 	for _, item := range found.identities {
@@ -284,11 +382,26 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 		e.rec.Event(cr, plumbingevent.Normal(reasonIdentityDeprovisioned, actionRevokeGrant,
 			fmt.Sprintf("deleted identity resource %s %s/%s of user %q; the owning adapter de-provisions the native identity",
 				item.gvr.Resource, item.namespace, item.name, username)))
+		ev := base
+		ev.Action = auditActionRevokeIdentity
+		ev.Namespace = item.namespace
+		ev.Group = item.gvr.Group
+		ev.Version = item.gvr.Version
+		ev.Resource = item.gvr.Resource
+		ev.Kind = ""
+		ev.ObjectName = item.name
+		ev.Message = fmt.Sprintf("deleted identity resource %s %s/%s of user %q; the owning adapter de-provisions the native identity",
+			item.gvr.Resource, item.namespace, item.name, username)
+		e.audit.Emit(ctx, ev)
 	}
 
 	if found.count() > 0 {
 		e.rec.Event(cr, plumbingevent.Normal(reasonUserDeprovisioned, actionDeactivateUser,
 			fmt.Sprintf("revoked %d grant(s) of user %q", found.count(), username)))
+		ev := base
+		ev.Action = auditActionDeprovisionUser
+		ev.Message = fmt.Sprintf("revoked %d grant(s) of user %q", found.count(), username)
+		e.audit.Emit(ctx, ev)
 	}
 	return nil
 }
@@ -300,9 +413,27 @@ func (e *external) Delete(ctx context.Context, mg resource.Managed) error {
 	if !ok {
 		return errNotUserLifecycle
 	}
+	ctx, end := e.span(ctx, "userlifecycle.remove")
+	defer end()
+
 	e.log.Info("UserLifecycle removed, downstream grants left untouched", "username", cr.Spec.Username)
 	e.rec.Event(cr, plumbingevent.Normal(reasonLifecycleRemoved, actionDeactivateUser,
 		fmt.Sprintf("lifecycle tracking removed for user %q, downstream grants left untouched", cr.Spec.Username)))
+
+	group, version, res, kind := auditGVK()
+	e.audit.Emit(ctx, audit.Event{
+		Message:    fmt.Sprintf("lifecycle tracking removed for user %q, downstream grants left untouched", cr.Spec.Username),
+		EndUserID:  cr.Spec.Username,
+		UserName:   cr.Spec.Username,
+		Namespace:  cr.Namespace,
+		Group:      group,
+		Version:    version,
+		Resource:   res,
+		Kind:       kind,
+		ObjectName: cr.Name,
+		Action:     auditActionLifecycleRemove,
+		Outcome:    "success",
+	})
 	return nil
 }
 

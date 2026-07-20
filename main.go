@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -18,8 +19,10 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	"github.com/braghettos/krateo-identity-lifecycle/apis"
+	"github.com/braghettos/krateo-identity-lifecycle/internal/audit"
 	"github.com/braghettos/krateo-identity-lifecycle/internal/controllers"
 	"github.com/braghettos/krateo-identity-lifecycle/internal/controllers/common/option"
+	"github.com/braghettos/krateo-identity-lifecycle/internal/telemetry"
 	"github.com/krateoplatformops/provider-runtime/pkg/controller"
 )
 
@@ -27,6 +30,10 @@ const (
 	providerName = "Identity Lifecycle"
 	envVarPrefix = "IDENTITY_LIFECYCLE"
 )
+
+// build is the service.version stamped on spans and audit records. Overridden
+// at link time (-ldflags "-X main.build=...").
+var build = "dev"
 
 func main() {
 	debug := flag.Bool("debug", env.Bool(fmt.Sprintf("%s_DEBUG", envVarPrefix), false), "Run with debug logging.")
@@ -96,6 +103,24 @@ func main() {
 		GlobalRateLimiter:       ratelimiter.NewGlobalExponential(*minErrorRetryInterval, *maxErrorRetryInterval),
 	}
 
+	// OTel telemetry (D19a): trace pipeline + Logs SDK for the canonical OTLP
+	// AuditEvent plane. Default-off — a no-op unless OTEL_ENABLED is set — so
+	// the off-path stays byte-identical. The audit emitter is nil when
+	// disabled; a nil *audit.Emitter is a safe no-op at every call site.
+	telemetryCtx := context.Background()
+	lp, shutdown, err := telemetry.Setup(telemetryCtx, build)
+	if err != nil {
+		log.Error(err, "Cannot setup OTel telemetry")
+		os.Exit(1)
+	}
+	defer func() { _ = shutdown(context.Background()) }()
+
+	var auditEmitter *audit.Emitter
+	if lp != nil {
+		auditEmitter = audit.New(lp.Logger("github.com/braghettos/krateo-identity-lifecycle/internal/audit"))
+		log.Info("OTel audit plane enabled", "service", telemetry.ServiceName)
+	}
+
 	if err := apis.AddToScheme(mgr.GetScheme()); err != nil {
 		log.Error(err, "Cannot add APIs to scheme")
 		os.Exit(1)
@@ -105,6 +130,7 @@ func main() {
 			Options: o,
 			Timeout: *timeout,
 		},
+		Audit: auditEmitter,
 	}); err != nil {
 		log.Error(err, "Cannot setup controllers")
 		os.Exit(1)
