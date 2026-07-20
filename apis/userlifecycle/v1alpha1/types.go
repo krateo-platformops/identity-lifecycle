@@ -1,0 +1,182 @@
+package v1alpha1
+
+import (
+	commonv1 "github.com/krateoplatformops/provider-runtime/apis/common/v1"
+	prv1 "github.com/krateoplatformops/provider-runtime/apis/common/v1"
+	"github.com/krateoplatformops/provider-runtime/pkg/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+// User lifecycle states.
+const (
+	// StateActive means the user is active: no de-provisioning is performed.
+	StateActive = "Active"
+
+	// StateDeactivated means the user has left (or moved out): the
+	// controller revokes every grant bound to the user within the
+	// reconcile window.
+	StateDeactivated = "Deactivated"
+)
+
+// Lifecycle phases (observed).
+const (
+	PhaseActive         = "Active"
+	PhaseDeprovisioning = "Deprovisioning"
+	PhaseDeprovisioned  = "Deprovisioned"
+)
+
+// UserLabel is the well-known label adapters put on identity custom
+// resources (and optionally on RoleBindings/ClusterRoleBindings) to bind
+// them to a platform user. The controller selects downstream resources to
+// delete by this label.
+const UserLabel = "identity.krateo.io/user"
+
+// An IdentityResourceRef identifies a kind of downstream identity custom
+// resource (typically owned by a service adapter/KOG provider) that must be
+// deleted when the user is deactivated. Instances are matched by the
+// `identity.krateo.io/user=<username>` label.
+type IdentityResourceRef struct {
+	// Group: API group of the identity resource.
+	Group string `json:"group"`
+
+	// Version: API version of the identity resource.
+	Version string `json:"version"`
+
+	// Resource: plural resource name of the identity resource (e.g. `identitymappings`).
+	Resource string `json:"resource"`
+
+	// Namespace: restrict the lookup to a single namespace. If empty, all
+	// namespaces (or the cluster scope) are searched.
+	// +optional
+	Namespace string `json:"namespace,omitempty"`
+}
+
+// An IdentityProviderHook configures the optional identity-provider hook
+// points invoked on deactivation: disable the user account and trigger an
+// OIDC back-channel logout so active sessions die immediately.
+type IdentityProviderHook struct {
+	// Type: the identity provider type. Only `keycloak` is supported.
+	// +kubebuilder:validation:Enum=keycloak
+	// +kubebuilder:default:=keycloak
+	// +optional
+	Type string `json:"type,omitempty"`
+
+	// BaseURL: base URL of the identity provider (e.g. `https://sso.example.com`).
+	BaseURL string `json:"baseURL"`
+
+	// Realm: the realm the user belongs to.
+	Realm string `json:"realm"`
+
+	// ClientID: id of the service-account-enabled client used to call the
+	// provider admin API (client_credentials grant).
+	ClientID string `json:"clientID"`
+
+	// ClientSecretRef: reference to the secret key holding the client secret.
+	ClientSecretRef *commonv1.SecretKeySelector `json:"clientSecretRef"`
+
+	// Insecure: skip TLS verification (useful with hand made SSL certs, default: false).
+	// +optional
+	Insecure bool `json:"insecure,omitempty"`
+}
+
+// A UserLifecycleSpec defines the desired lifecycle state of a platform user.
+type UserLifecycleSpec struct {
+	// Username: canonical user identifier across the platform (matches the
+	// RBAC `User` subject name and the `identity.krateo.io/user` label value).
+	// +immutable
+	Username string `json:"username"`
+
+	// State: desired lifecycle state of the user.
+	// +kubebuilder:validation:Enum=Active;Deactivated
+	// +kubebuilder:default:=Active
+	State string `json:"state"`
+
+	// TargetNamespaces: namespaces scanned for RoleBindings bound to the
+	// user. If empty, all namespaces are scanned.
+	// +optional
+	TargetNamespaces []string `json:"targetNamespaces,omitempty"`
+
+	// IdentityResources: kinds of downstream identity custom resources to
+	// delete on deactivation. Each service adapter de-provisions the native
+	// identity when its CR is deleted.
+	// +optional
+	IdentityResources []IdentityResourceRef `json:"identityResources,omitempty"`
+
+	// IdentityProvider: optional hook points to disable the user account
+	// and fire an OIDC back-channel logout on deactivation.
+	// +optional
+	IdentityProvider *IdentityProviderHook `json:"identityProvider,omitempty"`
+}
+
+// A UserLifecycleStatus represents the observed lifecycle state of a user.
+type UserLifecycleStatus struct {
+	commonv1.ConditionedStatus `json:",inline"`
+
+	// Phase: observed lifecycle phase (Active, Deprovisioning, Deprovisioned).
+	Phase string `json:"phase,omitempty"`
+
+	// RemainingGrants: number of grants (RoleBindings, ClusterRoleBindings,
+	// identity custom resources) still bound to the user.
+	RemainingGrants *int `json:"remainingGrants,omitempty"`
+
+	// SessionsRevoked: true once the identity provider reported the user
+	// disabled and the back-channel logout was fired (always true when no
+	// identity provider hook is configured).
+	SessionsRevoked *bool `json:"sessionsRevoked,omitempty"`
+
+	// DeprovisionedAt: when de-provisioning completed.
+	DeprovisionedAt *metav1.Time `json:"deprovisionedAt,omitempty"`
+}
+
+// +kubebuilder:object:root=true
+
+// A UserLifecycle reconciles the lifecycle (JML) of a platform user: on
+// deactivation the controller disables the account at the identity provider,
+// fires an OIDC back-channel logout and deletes every RoleBinding,
+// ClusterRoleBinding and downstream identity custom resource bound to the
+// user, so that each service adapter de-provisions the native identity
+// within the reconcile window.
+// +kubebuilder:printcolumn:name="USERNAME",type="string",JSONPath=".spec.username"
+// +kubebuilder:printcolumn:name="STATE",type="string",JSONPath=".spec.state"
+// +kubebuilder:printcolumn:name="PHASE",type="string",JSONPath=".status.phase"
+// +kubebuilder:printcolumn:name="REMAINING",type="integer",JSONPath=".status.remainingGrants"
+// +kubebuilder:printcolumn:name="READY",type="string",JSONPath=".status.conditions[?(@.type=='Ready')].status"
+// +kubebuilder:printcolumn:name="SYNCED",type="string",JSONPath=".status.conditions[?(@.type=='Synced')].status"
+// +kubebuilder:printcolumn:name="AGE",type="date",JSONPath=".metadata.creationTimestamp"
+// +kubebuilder:subresource:status
+// +kubebuilder:resource:scope=Cluster,categories={identity,krateo}
+type UserLifecycle struct {
+	metav1.TypeMeta   `json:",inline"`
+	metav1.ObjectMeta `json:"metadata,omitempty"`
+
+	Spec   UserLifecycleSpec   `json:"spec"`
+	Status UserLifecycleStatus `json:"status,omitempty"`
+}
+
+// +kubebuilder:object:root=true
+
+// UserLifecycleList contains a list of UserLifecycle.
+type UserLifecycleList struct {
+	metav1.TypeMeta `json:",inline"`
+	metav1.ListMeta `json:"metadata,omitempty"`
+	Items           []UserLifecycle `json:"items"`
+}
+
+// GetCondition of this UserLifecycle.
+func (mg *UserLifecycle) GetCondition(ct prv1.ConditionType) prv1.Condition {
+	return mg.Status.GetCondition(ct)
+}
+
+// SetConditions of this UserLifecycle.
+func (mg *UserLifecycle) SetConditions(c ...prv1.Condition) {
+	mg.Status.SetConditions(c...)
+}
+
+// GetItems of this UserLifecycleList.
+func (l *UserLifecycleList) GetItems() []resource.Managed {
+	items := make([]resource.Managed, len(l.Items))
+	for i := range l.Items {
+		items[i] = &l.Items[i]
+	}
+	return items
+}

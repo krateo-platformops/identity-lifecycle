@@ -1,0 +1,21 @@
+package controllers
+
+import (
+	ctrl "sigs.k8s.io/controller-runtime"
+
+	"github.com/braghettos/krateo-identity-lifecycle/internal/controllers/common/option"
+	"github.com/braghettos/krateo-identity-lifecycle/internal/controllers/userlifecycle"
+)
+
+// Setup creates all controllers with the supplied logger and adds them to
+// the supplied manager.
+func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
+	for _, setup := range []func(ctrl.Manager, option.SetupOptions) error{
+		userlifecycle.Setup,
+	} {
+		if err := setup(mgr, o); err != nil {
+			return err
+		}
+	}
+	return nil
+}

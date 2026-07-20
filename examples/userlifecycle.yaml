@@ -1,0 +1,32 @@
+# Deactivate a user: the controller
+#  1. disables the account at the identity provider and fires an OIDC
+#     back-channel logout (active sessions die immediately);
+#  2. deletes every RoleBinding/ClusterRoleBinding bound to the user
+#     (RBAC `User` subject or `identity.krateo.io/user` label);
+#  3. deletes the downstream identity custom resources labelled
+#     `identity.krateo.io/user=<username>`, so each service adapter
+#     de-provisions the native identity within the reconcile window.
+apiVersion: identity.krateo.io/v1alpha1
+kind: UserLifecycle
+metadata:
+  name: mario-rossi
+spec:
+  username: mario.rossi
+  state: Deactivated
+  # Optional: restrict the RoleBinding scan; empty means all namespaces.
+  # targetNamespaces:
+  #   - tenant-a
+  #   - tenant-b
+  identityResources:
+    - group: keystone.ogen.krateo.io
+      version: v1alpha1
+      resource: identitymappings
+  identityProvider:
+    type: keycloak
+    baseURL: https://sso.example.com
+    realm: my-org
+    clientID: identity-lifecycle
+    clientSecretRef:
+      name: identity-lifecycle-idp
+      namespace: krateo-system
+      key: clientSecret

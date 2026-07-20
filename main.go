@@ -1,0 +1,116 @@
+package main
+
+import (
+	"flag"
+	"fmt"
+	"log/slog"
+	"os"
+	"time"
+
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
+
+	"github.com/go-logr/logr"
+	"github.com/krateoplatformops/plumbing/env"
+	prettylog "github.com/krateoplatformops/plumbing/slogs/pretty"
+	"github.com/krateoplatformops/provider-runtime/pkg/logging"
+	"github.com/krateoplatformops/provider-runtime/pkg/ratelimiter"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+
+	"github.com/braghettos/krateo-identity-lifecycle/apis"
+	"github.com/braghettos/krateo-identity-lifecycle/internal/controllers"
+	"github.com/braghettos/krateo-identity-lifecycle/internal/controllers/common/option"
+	"github.com/krateoplatformops/provider-runtime/pkg/controller"
+)
+
+const (
+	providerName = "Identity Lifecycle"
+	envVarPrefix = "IDENTITY_LIFECYCLE"
+)
+
+func main() {
+	debug := flag.Bool("debug", env.Bool(fmt.Sprintf("%s_DEBUG", envVarPrefix), false), "Run with debug logging.")
+	syncPeriod := flag.Duration("sync", env.Duration(fmt.Sprintf("%s_SYNC_PERIOD", envVarPrefix), time.Hour), "Controller manager sync period such as 300ms, 1.5h, or 2h45m")
+	pollInterval := flag.Duration("poll", env.Duration(fmt.Sprintf("%s_POLL_INTERVAL", envVarPrefix), 3*time.Minute), "Poll interval controls how often an individual resource should be checked for drift. This is the de-provisioning SLO window: a deactivated user is fully de-provisioned within this interval.")
+	maxReconcileRate := flag.Int("max-reconcile-rate", env.Int(fmt.Sprintf("%s_MAX_RECONCILE_RATE", envVarPrefix), 5), "The number of concurrent reconciles for each controller. This is the maximum number of resources that can be reconciled at the same time.")
+	leaderElection := flag.Bool("leader-election", env.Bool(fmt.Sprintf("%s_LEADER_ELECTION", envVarPrefix), false), "Use leader election for the controller manager.")
+	maxErrorRetryInterval := flag.Duration("max-error-retry-interval", env.Duration(fmt.Sprintf("%s_MAX_ERROR_RETRY_INTERVAL", envVarPrefix), 1*time.Minute), "The maximum interval between retries when an error occurs. This should be less than the half of the poll interval.")
+	minErrorRetryInterval := flag.Duration("min-error-retry-interval", env.Duration(fmt.Sprintf("%s_MIN_ERROR_RETRY_INTERVAL", envVarPrefix), 1*time.Second), "The minimum interval between retries when an error occurs. This should be less than max-error-retry-interval.")
+	timeout := flag.Duration("timeout", env.Duration(fmt.Sprintf("%s_TIMEOUT", envVarPrefix), 4*time.Minute), "The timeout for each reconcile.")
+
+	flag.Parse()
+
+	logLevel := slog.LevelInfo
+	if *debug {
+		logLevel = slog.LevelDebug
+	}
+
+	lh := prettylog.New(&slog.HandlerOptions{
+		Level:     logLevel,
+		AddSource: false,
+	},
+		prettylog.WithDestinationWriter(os.Stderr),
+		prettylog.WithColor(),
+		prettylog.WithOutputEmptyAttrs(),
+	)
+
+	logrlog := logr.FromSlogHandler(slog.New(lh).Handler())
+	log := logging.NewLogrLogger(logrlog)
+
+	log.WithValues("sync-period", syncPeriod.String()).
+		WithValues("poll-interval", pollInterval.String()).
+		WithValues("max-reconcile-rate", *maxReconcileRate).
+		WithValues("leader-election", *leaderElection).
+		WithValues("min-error-retry-interval", minErrorRetryInterval.String()).
+		WithValues("max-error-retry-interval", maxErrorRetryInterval.String()).
+		WithValues("timeout", timeout.String()).
+		Info(fmt.Sprintf("Starting %s Controller", providerName))
+
+	cfg, err := ctrl.GetConfig()
+	if err != nil {
+		log.Error(err, "Cannot get API server rest config, trying in-cluster config")
+		os.Exit(1)
+	}
+
+	ctrl.SetLogger(logrlog)
+
+	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
+		LeaderElection:   *leaderElection,
+		LeaderElectionID: "leader-election-identity-lifecycle-controller",
+		Cache: cache.Options{
+			SyncPeriod: syncPeriod,
+		},
+		Metrics: metricsserver.Options{
+			BindAddress: ":8080",
+		},
+	})
+	if err != nil {
+		log.Error(err, "Cannot create controller manager")
+		os.Exit(1)
+	}
+
+	o := controller.Options{
+		Logger:                  log,
+		MaxConcurrentReconciles: *maxReconcileRate,
+		PollInterval:            *pollInterval,
+		GlobalRateLimiter:       ratelimiter.NewGlobalExponential(*minErrorRetryInterval, *maxErrorRetryInterval),
+	}
+
+	if err := apis.AddToScheme(mgr.GetScheme()); err != nil {
+		log.Error(err, "Cannot add APIs to scheme")
+		os.Exit(1)
+	}
+	if err := controllers.Setup(mgr, option.SetupOptions{
+		Controller: option.ControllerOptions{
+			Options: o,
+			Timeout: *timeout,
+		},
+	}); err != nil {
+		log.Error(err, "Cannot setup controllers")
+		os.Exit(1)
+	}
+	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
+		log.Error(err, "Cannot start controller manager")
+		os.Exit(1)
+	}
+}

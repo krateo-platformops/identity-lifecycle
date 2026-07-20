@@ -1,0 +1,35 @@
+// Package idp provides the identity-provider hook points invoked by the
+// user lifecycle controller: disable the user account and fire an OIDC
+// back-channel logout so that active sessions are killed immediately,
+// while the reconcile loop de-provisions downstream identities.
+package idp
+
+import "context"
+
+// A Gateway is the identity-provider hook point contract.
+type Gateway interface {
+	// IsDisabled returns true if the user account is disabled at the
+	// identity provider (or does not exist there anymore).
+	IsDisabled(ctx context.Context, username string) (bool, error)
+
+	// Disable disables the user account at the identity provider.
+	Disable(ctx context.Context, username string) error
+
+	// Logout revokes every active session of the user, propagating an
+	// OIDC back-channel logout to the clients that registered one.
+	Logout(ctx context.Context, username string) error
+}
+
+// A NopGateway is used when no identity-provider hook is configured: the
+// account is considered already disabled (session revocation is handled
+// out-of-band) and hooks are no-ops.
+type NopGateway struct{}
+
+// IsDisabled always returns true.
+func (NopGateway) IsDisabled(_ context.Context, _ string) (bool, error) { return true, nil }
+
+// Disable does nothing.
+func (NopGateway) Disable(_ context.Context, _ string) error { return nil }
+
+// Logout does nothing.
+func (NopGateway) Logout(_ context.Context, _ string) error { return nil }

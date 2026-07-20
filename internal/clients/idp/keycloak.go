@@ -1,0 +1,210 @@
+package idp
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+)
+
+// KeycloakOpts configures a Keycloak admin-API gateway.
+type KeycloakOpts struct {
+	// BaseURL of the Keycloak server, e.g. https://sso.example.com
+	BaseURL string
+	// Realm the user belongs to.
+	Realm string
+	// ClientID of a service-account-enabled client allowed to manage users.
+	ClientID string
+	// ClientSecret of the client (client_credentials grant).
+	ClientSecret string
+	// Insecure skips TLS verification.
+	Insecure bool
+}
+
+// A Keycloak Gateway implementation on top of the Keycloak admin REST API.
+//
+// Disable performs `PUT /admin/realms/{realm}/users/{id}` with
+// `enabled=false`; Logout performs `POST /admin/realms/{realm}/users/{id}/logout`,
+// which removes every user session and propagates the OIDC back-channel
+// logout to all clients that registered a back-channel logout URL.
+type Keycloak struct {
+	opts KeycloakOpts
+	http *http.Client
+}
+
+// NewKeycloak returns a Gateway backed by the Keycloak admin REST API.
+func NewKeycloak(opts KeycloakOpts) *Keycloak {
+	transport := http.DefaultTransport
+	if opts.Insecure {
+		transport = &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // opt-in via spec.identityProvider.insecure
+		}
+	}
+	return &Keycloak{
+		opts: opts,
+		http: &http.Client{
+			Timeout:   30 * time.Second,
+			Transport: transport,
+		},
+	}
+}
+
+type keycloakUser struct {
+	ID       string `json:"id"`
+	Username string `json:"username"`
+	Enabled  bool   `json:"enabled"`
+}
+
+// IsDisabled implements Gateway.
+func (k *Keycloak) IsDisabled(ctx context.Context, username string) (bool, error) {
+	tok, err := k.token(ctx)
+	if err != nil {
+		return false, err
+	}
+	usr, err := k.lookupUser(ctx, tok, username)
+	if err != nil {
+		return false, err
+	}
+	if usr == nil {
+		// the account does not exist anymore: nothing to disable
+		return true, nil
+	}
+	return !usr.Enabled, nil
+}
+
+// Disable implements Gateway.
+func (k *Keycloak) Disable(ctx context.Context, username string) error {
+	tok, err := k.token(ctx)
+	if err != nil {
+		return err
+	}
+	usr, err := k.lookupUser(ctx, tok, username)
+	if err != nil {
+		return err
+	}
+	if usr == nil || !usr.Enabled {
+		return nil // idempotent
+	}
+
+	body := strings.NewReader(`{"enabled":false}`)
+	uri := fmt.Sprintf("%s/admin/realms/%s/users/%s",
+		strings.TrimSuffix(k.opts.BaseURL, "/"), url.PathEscape(k.opts.Realm), url.PathEscape(usr.ID))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, uri, body)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Content-Type", "application/json")
+
+	res, err := k.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	if res.StatusCode >= 300 {
+		return fmt.Errorf("keycloak: disable user %q: unexpected status %s", username, res.Status)
+	}
+	return nil
+}
+
+// Logout implements Gateway.
+func (k *Keycloak) Logout(ctx context.Context, username string) error {
+	tok, err := k.token(ctx)
+	if err != nil {
+		return err
+	}
+	usr, err := k.lookupUser(ctx, tok, username)
+	if err != nil {
+		return err
+	}
+	if usr == nil {
+		return nil // no account, no sessions
+	}
+
+	uri := fmt.Sprintf("%s/admin/realms/%s/users/%s/logout",
+		strings.TrimSuffix(k.opts.BaseURL, "/"), url.PathEscape(k.opts.Realm), url.PathEscape(usr.ID))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, uri, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+
+	res, err := k.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	if res.StatusCode >= 300 {
+		return fmt.Errorf("keycloak: logout user %q: unexpected status %s", username, res.Status)
+	}
+	return nil
+}
+
+func (k *Keycloak) token(ctx context.Context) (string, error) {
+	form := url.Values{
+		"grant_type":    {"client_credentials"},
+		"client_id":     {k.opts.ClientID},
+		"client_secret": {k.opts.ClientSecret},
+	}
+	uri := fmt.Sprintf("%s/realms/%s/protocol/openid-connect/token",
+		strings.TrimSuffix(k.opts.BaseURL, "/"), url.PathEscape(k.opts.Realm))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, uri, strings.NewReader(form.Encode()))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+	res, err := k.http.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("keycloak: token endpoint returned status %s", res.Status)
+	}
+
+	var out struct {
+		AccessToken string `json:"access_token"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&out); err != nil {
+		return "", err
+	}
+	if out.AccessToken == "" {
+		return "", fmt.Errorf("keycloak: empty access token")
+	}
+	return out.AccessToken, nil
+}
+
+func (k *Keycloak) lookupUser(ctx context.Context, tok, username string) (*keycloakUser, error) {
+	uri := fmt.Sprintf("%s/admin/realms/%s/users?username=%s&exact=true",
+		strings.TrimSuffix(k.opts.BaseURL, "/"), url.PathEscape(k.opts.Realm), url.QueryEscape(username))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, uri, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+
+	res, err := k.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("keycloak: lookup user %q: unexpected status %s", username, res.Status)
+	}
+
+	all := []keycloakUser{}
+	if err := json.NewDecoder(res.Body).Decode(&all); err != nil {
+		return nil, err
+	}
+	for i := range all {
+		if all[i].Username == username {
+			return &all[i], nil
+		}
+	}
+	return nil, nil
+}
