@@ -222,9 +222,23 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 		return reconciler.ExternalObservation{}, fmt.Errorf("cannot query identity provider: %w", err)
 	}
 
+	// Make the layer-1 identity provider step explicit: with no
+	// identityProvider hook the NopGateway reports the account disabled, so
+	// SessionsRevoked stays true (backward compatible) but the distinct
+	// `Skipped` outcome surfaces that NO session was revoked by this
+	// controller (revocation happens out-of-band).
+	revocation := userlifecyclev1alpha1.SessionsRevocationSkipped
+	if cr.Spec.IdentityProvider != nil {
+		revocation = userlifecyclev1alpha1.SessionsRevocationPending
+		if disabled {
+			revocation = userlifecyclev1alpha1.SessionsRevocationRevoked
+		}
+	}
+
 	remaining := found.count()
 	cr.Status.RemainingGrants = ptr.To(remaining)
 	cr.Status.SessionsRevoked = ptr.To(disabled)
+	cr.Status.SessionsRevocation = revocation
 
 	if remaining == 0 && disabled {
 		cr.Status.Phase = userlifecyclev1alpha1.PhaseDeprovisioned
@@ -232,7 +246,11 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 			now := metav1.Now()
 			cr.Status.DeprovisionedAt = &now
 		}
-		cr.SetConditions(commonv1.Available().WithMessage("user fully de-provisioned"))
+		msg := "user fully de-provisioned"
+		if revocation == userlifecyclev1alpha1.SessionsRevocationSkipped {
+			msg += " (session revocation skipped: no identityProvider hook configured)"
+		}
+		cr.SetConditions(commonv1.Available().WithMessage(msg))
 		return reconciler.ExternalObservation{
 			ResourceExists:   true,
 			ResourceUpToDate: true,
@@ -241,12 +259,12 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 
 	cr.Status.Phase = userlifecyclev1alpha1.PhaseDeprovisioning
 	cr.SetConditions(commonv1.Unavailable().WithMessage(
-		fmt.Sprintf("de-provisioning in progress: %d grant(s) left, sessions revoked: %t", remaining, disabled)))
+		fmt.Sprintf("de-provisioning in progress: %d grant(s) left, session revocation: %s", remaining, revocation)))
 	return reconciler.ExternalObservation{
 		ResourceExists:   true,
 		ResourceUpToDate: false,
-		Diff: fmt.Sprintf("remaining grants: %d (rolebindings: %d, clusterrolebindings: %d, identities: %d), idp disabled: %t",
-			remaining, len(found.roleBindings), len(found.clusterRoleBindings), len(found.identities), disabled),
+		Diff: fmt.Sprintf("remaining grants: %d (rolebindings: %d, clusterrolebindings: %d, identities: %d), session revocation: %s",
+			remaining, len(found.roleBindings), len(found.clusterRoleBindings), len(found.identities), revocation),
 	}, nil
 }
 
@@ -441,19 +459,27 @@ func (e *external) listGrants(ctx context.Context, cr *userlifecyclev1alpha1.Use
 	out := grants{}
 	username := cr.Spec.Username
 
-	// RoleBindings, optionally restricted to the target namespaces.
-	namespaces := cr.Spec.TargetNamespaces
-	if len(namespaces) == 0 {
-		namespaces = []string{""} // all namespaces
-	}
-	for _, ns := range namespaces {
+	// RoleBindings. Within explicitly listed target namespaces every binding
+	// is listed (a bounded, per-namespace scan) and matched client-side by
+	// RBAC `User` subject or by the well-known identity label. With no
+	// target namespaces the scan is cluster-wide: instead of transferring
+	// every RoleBinding in the cluster on each reconcile, the list is
+	// filtered server-side by the `identity.krateo.io/user=<username>`
+	// label — the same server-side selection used for identity custom
+	// resources below. Subject-only bindings (no label) are therefore
+	// matched only within explicit target namespaces.
+	if len(cr.Spec.TargetNamespaces) == 0 {
 		all := &rbacv1.RoleBindingList{}
-		opts := []client.ListOption{}
-		if ns != "" {
-			opts = append(opts, client.InNamespace(ns))
-		}
-		if err := e.kube.List(ctx, all, opts...); err != nil {
+		if err := e.kube.List(ctx, all,
+			client.MatchingLabels{userlifecyclev1alpha1.UserLabel: username}); err != nil {
 			return out, fmt.Errorf("cannot list rolebindings: %w", err)
+		}
+		out.roleBindings = append(out.roleBindings, all.Items...)
+	}
+	for _, ns := range cr.Spec.TargetNamespaces {
+		all := &rbacv1.RoleBindingList{}
+		if err := e.kube.List(ctx, all, client.InNamespace(ns)); err != nil {
+			return out, fmt.Errorf("cannot list rolebindings in namespace %q: %w", ns, err)
 		}
 		for i := range all.Items {
 			if bindsUser(all.Items[i].Subjects, all.Items[i].Labels, username) {

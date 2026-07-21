@@ -146,6 +146,16 @@ func TestDeactivationDeprovisionsGrants(t *testing.T) {
 	gw := &fakeGateway{disabled: false}
 	e := newFixture(t, gw)
 	cr := newUserLifecycle(userlifecyclev1alpha1.StateDeactivated)
+	// Explicit target namespaces: subject-only RoleBindings are matched
+	// there (the cluster-wide scan is label-filtered server-side).
+	cr.Spec.TargetNamespaces = []string{"tenant-a", "tenant-b"}
+	// An identityProvider hook is configured (the fake gateway stands in
+	// for Keycloak), so revocation must read Pending, then Revoked.
+	cr.Spec.IdentityProvider = &userlifecyclev1alpha1.IdentityProviderHook{
+		BaseURL:  "https://sso.example.com",
+		Realm:    "krateo",
+		ClientID: "lifecycle",
+	}
 
 	// First observation: grants are still there, sessions not revoked yet.
 	obs, err := e.Observe(context.Background(), cr)
@@ -160,6 +170,9 @@ func TestDeactivationDeprovisionsGrants(t *testing.T) {
 	}
 	if cr.Status.Phase != userlifecyclev1alpha1.PhaseDeprovisioning {
 		t.Fatalf("expected phase %q, got %q", userlifecyclev1alpha1.PhaseDeprovisioning, cr.Status.Phase)
+	}
+	if got := cr.Status.SessionsRevocation; got != userlifecyclev1alpha1.SessionsRevocationPending {
+		t.Fatalf("expected session revocation %q, got %q", userlifecyclev1alpha1.SessionsRevocationPending, got)
 	}
 
 	// Update pass: disable + back-channel logout + delete every grant.
@@ -190,12 +203,69 @@ func TestDeactivationDeprovisionsGrants(t *testing.T) {
 	if cr.Status.DeprovisionedAt == nil {
 		t.Fatal("expected deprovisionedAt to be set")
 	}
+	if got := cr.Status.SessionsRevocation; got != userlifecyclev1alpha1.SessionsRevocationRevoked {
+		t.Fatalf("expected session revocation %q, got %q", userlifecyclev1alpha1.SessionsRevocationRevoked, got)
+	}
 
 	// The unrelated grant must survive.
 	remaining := &rbacv1.RoleBinding{}
 	if err := e.kube.Get(context.Background(),
 		clientKey("tenant-a", "grant-other-user"), remaining); err != nil {
 		t.Fatalf("grant of another user must not be deleted: %v", err)
+	}
+}
+
+// TestObserveNoHookReportsSkipped: with no identityProvider hook the
+// NopGateway reports the account disabled, so SessionsRevoked stays true
+// (backward compatible), but the distinct `Skipped` outcome must surface
+// that no session was revoked by the controller (D5 layer 1 not silently
+// swallowed).
+func TestObserveNoHookReportsSkipped(t *testing.T) {
+	e := newFixture(t, idp.NopGateway{})
+	cr := newUserLifecycle(userlifecyclev1alpha1.StateDeactivated)
+	cr.Spec.TargetNamespaces = []string{"tenant-a", "tenant-b"}
+
+	obs, err := e.Observe(context.Background(), cr)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if obs.ResourceUpToDate {
+		t.Fatal("deactivated user with live grants must not be up-to-date")
+	}
+	if cr.Status.SessionsRevoked == nil || !*cr.Status.SessionsRevoked {
+		t.Fatal("sessionsRevoked must stay true without a hook (backward compat)")
+	}
+	if got := cr.Status.SessionsRevocation; got != userlifecyclev1alpha1.SessionsRevocationSkipped {
+		t.Fatalf("expected session revocation %q, got %q", userlifecyclev1alpha1.SessionsRevocationSkipped, got)
+	}
+}
+
+// TestObserveClusterWideScanIsLabelFiltered: with no target namespaces the
+// RoleBinding scan is cluster-wide but server-side filtered by the
+// `identity.krateo.io/user` label (matching the identity-CR path), so only
+// the labeled RoleBinding is discovered; subject-only bindings require
+// explicit target namespaces.
+func TestObserveClusterWideScanIsLabelFiltered(t *testing.T) {
+	e := newFixture(t, &fakeGateway{disabled: true})
+	cr := newUserLifecycle(userlifecyclev1alpha1.StateDeactivated)
+	cr.Spec.IdentityProvider = &userlifecyclev1alpha1.IdentityProviderHook{
+		BaseURL:  "https://sso.example.com",
+		Realm:    "krateo",
+		ClientID: "lifecycle",
+	}
+
+	obs, err := e.Observe(context.Background(), cr)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if obs.ResourceUpToDate {
+		t.Fatal("deactivated user with live grants must not be up-to-date")
+	}
+	// grant-by-label (labeled RoleBinding) + cluster-grant (CRB, full
+	// cluster-scoped list) + native-identity (identity CR) = 3; the
+	// subject-only grant-by-subject is out of the label-filtered scan.
+	if got := *cr.Status.RemainingGrants; got != 3 {
+		t.Fatalf("expected 3 remaining grants (labeled rolebinding + clusterrolebinding + identity), got %d", got)
 	}
 }
 

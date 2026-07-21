@@ -166,7 +166,11 @@ spec:
               targetNamespaces:
                 description: |-
                   TargetNamespaces: namespaces scanned for RoleBindings bound to the
-                  user. If empty, all namespaces are scanned.
+                  user, matched by RBAC `User` subject or by the
+                  `identity.krateo.io/user` label. If empty, the scan is cluster-wide
+                  but filtered server-side by the `identity.krateo.io/user=<username>`
+                  label (like identity custom resources), so subject-only RoleBindings
+                  are matched only within explicitly listed target namespaces.
                 items:
                   type: string
                 type: array
@@ -232,11 +236,20 @@ spec:
                   RemainingGrants: number of grants (RoleBindings, ClusterRoleBindings,
                   identity custom resources) still bound to the user.
                 type: integer
+              sessionsRevocation:
+                description: |-
+                  SessionsRevocation: how the identity-provider session revocation step
+                  was handled: `Revoked` (account disabled, back-channel logout fired),
+                  `Pending` (hook configured, account not disabled yet) or `Skipped`
+                  (no identityProvider hook configured: no session was revoked by this
+                  controller, revocation is expected to happen out-of-band).
+                type: string
               sessionsRevoked:
                 description: |-
                   SessionsRevoked: true once the identity provider reported the user
-                  disabled and the back-channel logout was fired (always true when no
-                  identity provider hook is configured).
+                  disabled and the back-channel logout was fired. Kept true when no
+                  identityProvider hook is configured (backward compatible); check
+                  `sessionsRevocation` to tell `Revoked` apart from `Skipped`.
                 type: boolean
             type: object
         required:

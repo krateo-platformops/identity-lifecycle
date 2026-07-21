@@ -25,6 +25,25 @@ const (
 	PhaseDeprovisioned  = "Deprovisioned"
 )
 
+// Session revocation outcomes (observed). They make the layer-1 identity
+// provider step explicit in the status: `Skipped` is reported when no
+// identityProvider hook is configured, so that de-provisioning without
+// session revocation is visible instead of silently reading as revoked.
+const (
+	// SessionsRevocationRevoked: the identity provider reported the user
+	// disabled and the back-channel logout was fired.
+	SessionsRevocationRevoked = "Revoked"
+
+	// SessionsRevocationPending: an identityProvider hook is configured but
+	// the account is not disabled yet.
+	SessionsRevocationPending = "Pending"
+
+	// SessionsRevocationSkipped: no identityProvider hook is configured;
+	// session revocation is expected to happen out-of-band and NO session
+	// was revoked by this controller.
+	SessionsRevocationSkipped = "Skipped"
+)
+
 // UserLabel is the well-known label adapters put on identity custom
 // resources (and optionally on RoleBindings/ClusterRoleBindings) to bind
 // them to a platform user. The controller selects downstream resources to
@@ -92,7 +111,11 @@ type UserLifecycleSpec struct {
 	State string `json:"state"`
 
 	// TargetNamespaces: namespaces scanned for RoleBindings bound to the
-	// user. If empty, all namespaces are scanned.
+	// user, matched by RBAC `User` subject or by the
+	// `identity.krateo.io/user` label. If empty, the scan is cluster-wide
+	// but filtered server-side by the `identity.krateo.io/user=<username>`
+	// label (like identity custom resources), so subject-only RoleBindings
+	// are matched only within explicitly listed target namespaces.
 	// +optional
 	TargetNamespaces []string `json:"targetNamespaces,omitempty"`
 
@@ -120,9 +143,17 @@ type UserLifecycleStatus struct {
 	RemainingGrants *int `json:"remainingGrants,omitempty"`
 
 	// SessionsRevoked: true once the identity provider reported the user
-	// disabled and the back-channel logout was fired (always true when no
-	// identity provider hook is configured).
+	// disabled and the back-channel logout was fired. Kept true when no
+	// identityProvider hook is configured (backward compatible); check
+	// `sessionsRevocation` to tell `Revoked` apart from `Skipped`.
 	SessionsRevoked *bool `json:"sessionsRevoked,omitempty"`
+
+	// SessionsRevocation: how the identity-provider session revocation step
+	// was handled: `Revoked` (account disabled, back-channel logout fired),
+	// `Pending` (hook configured, account not disabled yet) or `Skipped`
+	// (no identityProvider hook configured: no session was revoked by this
+	// controller, revocation is expected to happen out-of-band).
+	SessionsRevocation string `json:"sessionsRevocation,omitempty"`
 
 	// DeprovisionedAt: when de-provisioning completed.
 	DeprovisionedAt *metav1.Time `json:"deprovisionedAt,omitempty"`

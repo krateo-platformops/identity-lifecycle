@@ -13,7 +13,11 @@ metadata:
 spec:
   username: mario.rossi
   state: Deactivated
-  # Optional: restrict the RoleBinding scan; empty means all namespaces.
+  # Optional: namespaces scanned for RoleBindings bound to the user (RBAC
+  # `User` subject or `identity.krateo.io/user` label). If empty, the scan
+  # is cluster-wide but server-side filtered by the
+  # `identity.krateo.io/user=<username>` label, so subject-only RoleBindings
+  # are matched only within explicitly listed namespaces.
   # targetNamespaces:
   #   - tenant-a
   #   - tenant-b
