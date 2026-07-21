@@ -1,0 +1,28 @@
+package option
+
+import (
+	"time"
+
+	"github.com/krateoplatformops/provider-runtime/pkg/controller"
+
+	"github.com/braghettos/krateo-identity-lifecycle/internal/audit"
+)
+
+// ControllerOptions extends the provider-runtime controller options with
+// the per-reconcile timeout.
+type ControllerOptions struct {
+	controller.Options
+
+	// Timeout for each reconcile.
+	Timeout time.Duration
+}
+
+// SetupOptions are passed to every controller Setup function.
+type SetupOptions struct {
+	Controller ControllerOptions
+
+	// Audit is the canonical OTLP AuditEvent emitter (D19a system of
+	// record). It is nil when OTEL_ENABLED is unset; a nil *audit.Emitter is
+	// a safe no-op, so controllers may hold it unconditionally.
+	Audit *audit.Emitter
+}
