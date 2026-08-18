@@ -15,10 +15,10 @@ import (
 	"github.com/krateoplatformops/provider-runtime/pkg/reconciler"
 	"github.com/krateoplatformops/provider-runtime/pkg/resource"
 
-	userlifecyclev1alpha1 "github.com/braghettos/krateo-identity-lifecycle/apis/userlifecycle/v1alpha1"
-	"github.com/braghettos/krateo-identity-lifecycle/internal/audit"
-	"github.com/braghettos/krateo-identity-lifecycle/internal/clients/idp"
-	"github.com/braghettos/krateo-identity-lifecycle/internal/controllers/common/option"
+	userlifecyclev1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/userlifecycle/v1alpha1"
+	"github.com/krateo-platformops/identity-lifecycle/internal/audit"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
+	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
 	plumbingevent "github.com/krateoplatformops/plumbing/kubeutil/event"
 	"github.com/krateoplatformops/plumbing/kubeutil/eventrecorder"
 	"github.com/krateoplatformops/plumbing/ptr"
@@ -61,7 +61,7 @@ const (
 
 // tracerName is the instrumentation scope for the reconcile spans that make
 // SpanContextFromContext(ctx) valid at every audit emit site.
-const tracerName = "github.com/braghettos/krateo-identity-lifecycle/internal/controllers/userlifecycle"
+const tracerName = "github.com/krateo-platformops/identity-lifecycle/internal/controllers/userlifecycle"
 
 // Setup adds a controller that reconciles UserLifecycle managed resources.
 func Setup(mgr ctrl.Manager, o option.SetupOptions) error {

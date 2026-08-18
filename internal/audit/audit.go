@@ -54,7 +54,7 @@ type Emitter struct {
 }
 
 // New returns an Emitter bound to logger. Obtain logger from your
-// LoggerProvider via provider.Logger("github.com/braghettos/krateo-identity-lifecycle/internal/audit").
+// LoggerProvider via provider.Logger("github.com/krateo-platformops/identity-lifecycle/internal/audit").
 func New(logger log.Logger) *Emitter { return &Emitter{logger: logger} }
 
 // Emit writes one canonical AuditEvent. ctx MUST carry the active span (so the

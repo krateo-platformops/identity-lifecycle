@@ -5,7 +5,7 @@ import (
 
 	"github.com/krateoplatformops/provider-runtime/pkg/controller"
 
-	"github.com/braghettos/krateo-identity-lifecycle/internal/audit"
+	"github.com/krateo-platformops/identity-lifecycle/internal/audit"
 )
 
 // ControllerOptions extends the provider-runtime controller options with

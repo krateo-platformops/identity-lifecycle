@@ -1,4 +1,4 @@
-module github.com/braghettos/krateo-identity-lifecycle
+module github.com/krateo-platformops/identity-lifecycle
 
 go 1.25.6
 
