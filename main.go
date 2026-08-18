@@ -18,11 +18,11 @@ import (
 	"github.com/krateoplatformops/provider-runtime/pkg/ratelimiter"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
-	"github.com/braghettos/krateo-identity-lifecycle/apis"
-	"github.com/braghettos/krateo-identity-lifecycle/internal/audit"
-	"github.com/braghettos/krateo-identity-lifecycle/internal/controllers"
-	"github.com/braghettos/krateo-identity-lifecycle/internal/controllers/common/option"
-	"github.com/braghettos/krateo-identity-lifecycle/internal/telemetry"
+	"github.com/krateo-platformops/identity-lifecycle/apis"
+	"github.com/krateo-platformops/identity-lifecycle/internal/audit"
+	"github.com/krateo-platformops/identity-lifecycle/internal/controllers"
+	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
+	"github.com/krateo-platformops/identity-lifecycle/internal/telemetry"
 	"github.com/krateoplatformops/provider-runtime/pkg/controller"
 )
 
@@ -117,7 +117,7 @@ func main() {
 
 	var auditEmitter *audit.Emitter
 	if lp != nil {
-		auditEmitter = audit.New(lp.Logger("github.com/braghettos/krateo-identity-lifecycle/internal/audit"))
+		auditEmitter = audit.New(lp.Logger("github.com/krateo-platformops/identity-lifecycle/internal/audit"))
 		log.Info("OTel audit plane enabled", "service", telemetry.ServiceName)
 	}
 

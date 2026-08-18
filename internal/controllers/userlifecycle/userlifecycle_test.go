@@ -4,8 +4,8 @@ import (
 	"context"
 	"testing"
 
-	userlifecyclev1alpha1 "github.com/braghettos/krateo-identity-lifecycle/apis/userlifecycle/v1alpha1"
-	"github.com/braghettos/krateo-identity-lifecycle/internal/clients/idp"
+	userlifecyclev1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/userlifecycle/v1alpha1"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
 	plumbingevent "github.com/krateoplatformops/plumbing/kubeutil/event"
 	"github.com/krateoplatformops/provider-runtime/pkg/logging"
 	rbacv1 "k8s.io/api/rbac/v1"

@@ -4,7 +4,7 @@ package apis
 import (
 	"k8s.io/apimachinery/pkg/runtime"
 
-	userlifecyclev1alpha1 "github.com/braghettos/krateo-identity-lifecycle/apis/userlifecycle/v1alpha1"
+	userlifecyclev1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/userlifecycle/v1alpha1"
 )
 
 func init() {

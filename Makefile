@@ -1,7 +1,7 @@
 # Set the shell to bash always
 SHELL := /bin/bash
 
-REPO ?= ghcr.io/braghettos/krateo-identity-lifecycle
+REPO ?= ghcr.io/krateo-platformops/identity-lifecycle
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 
 .PHONY: help
