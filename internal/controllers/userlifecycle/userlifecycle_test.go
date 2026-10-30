@@ -6,8 +6,8 @@ import (
 
 	userlifecyclev1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/userlifecycle/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
-	plumbingevent "github.com/krateoplatformops/plumbing/kubeutil/event"
-	"github.com/krateoplatformops/provider-runtime/pkg/logging"
+	plumbingevent "github.com/krateo-platformops/plumbing/kubeutil/event"
+	"github.com/krateo-platformops/provider-runtime/pkg/logging"
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"

@@ -3,9 +3,9 @@ package option
 import (
 	"time"
 
-	"github.com/krateoplatformops/provider-runtime/pkg/controller"
+	"github.com/krateo-platformops/provider-runtime/pkg/controller"
 
-	"github.com/krateo-platformops/identity-lifecycle/internal/audit"
+	"github.com/krateo-platformops/audit"
 )
 
 // ControllerOptions extends the provider-runtime controller options with

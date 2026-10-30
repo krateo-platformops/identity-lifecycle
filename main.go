@@ -12,18 +12,17 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 
 	"github.com/go-logr/logr"
-	"github.com/krateoplatformops/plumbing/env"
-	prettylog "github.com/krateoplatformops/plumbing/slogs/pretty"
-	"github.com/krateoplatformops/provider-runtime/pkg/logging"
-	"github.com/krateoplatformops/provider-runtime/pkg/ratelimiter"
+	"github.com/krateo-platformops/plumbing/env"
+	"github.com/krateo-platformops/provider-runtime/pkg/logging"
+	"github.com/krateo-platformops/provider-runtime/pkg/ratelimiter"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	"github.com/krateo-platformops/identity-lifecycle/apis"
-	"github.com/krateo-platformops/identity-lifecycle/internal/audit"
+	"github.com/krateo-platformops/audit"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
 	"github.com/krateo-platformops/identity-lifecycle/internal/telemetry"
-	"github.com/krateoplatformops/provider-runtime/pkg/controller"
+	"github.com/krateo-platformops/provider-runtime/pkg/controller"
 )
 
 const (
@@ -52,14 +51,8 @@ func main() {
 		logLevel = slog.LevelDebug
 	}
 
-	lh := prettylog.New(&slog.HandlerOptions{
-		Level:     logLevel,
-		AddSource: false,
-	},
-		prettylog.WithDestinationWriter(os.Stderr),
-		prettylog.WithColor(),
-		prettylog.WithOutputEmptyAttrs(),
-	)
+	// One OTel-shaped JSON line per record on stderr (the collector parses it).
+	lh := logging.NewOTelHandler(logLevel, os.Stderr, providerName)
 
 	logrlog := logr.FromSlogHandler(slog.New(lh).Handler())
 	log := logging.NewLogrLogger(logrlog)
@@ -117,7 +110,7 @@ func main() {
 
 	var auditEmitter *audit.Emitter
 	if lp != nil {
-		auditEmitter = audit.New(lp.Logger("github.com/krateo-platformops/identity-lifecycle/internal/audit"))
+		auditEmitter = audit.New(lp.Logger("github.com/krateo-platformops/audit"))
 		log.Info("OTel audit plane enabled", "service", telemetry.ServiceName)
 	}
 

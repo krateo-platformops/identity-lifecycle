@@ -1,0 +1,29 @@
+name: test
+
+# Unit tests under -race, plus a compile check of the build-tagged live Keycloak
+# integration test (it runs only with KC_* set; see docs/keycloak-verification.md).
+# Runs on tags too, so a release tag carries a test check-run of its own.
+on:
+  push:
+    branches: [main]
+    tags: ["*"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: vet (including the integration-tagged tests)
+        run: |
+          go vet ./...
+          go vet -tags integration ./...
+      - name: unit
+        run: go test -race -count=1 ./...

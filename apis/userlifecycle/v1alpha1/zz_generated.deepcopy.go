@@ -7,7 +7,7 @@
 package v1alpha1
 
 import (
-	"github.com/krateoplatformops/provider-runtime/apis/common/v1"
+	"github.com/krateo-platformops/provider-runtime/apis/common/v1"
 	runtime "k8s.io/apimachinery/pkg/runtime"
 )
 
