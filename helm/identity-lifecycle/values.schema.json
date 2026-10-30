@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "global": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "Values the Krateo composition controller injects into every component chart; accepted, unused here."
+    },
+    "image": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "repository": { "type": "string", "minLength": 1 },
+        "tag": { "type": "string", "minLength": 1 },
+        "pullPolicy": { "type": "string", "enum": ["Always", "IfNotPresent", "Never"] }
+      }
+    },
+    "serviceAccount": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "create": { "type": "boolean" },
+        "name": { "type": "string" }
+      }
+    },
+    "controller": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "debug": { "type": "boolean" },
+        "pollInterval": { "type": "string" },
+        "syncPeriod": { "type": "string" },
+        "maxReconcileRate": { "type": "integer", "minimum": 1 },
+        "leaderElection": { "type": "boolean" }
+      }
+    },
+    "identityProvider": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "secretNamespaces": {
+          "type": "array",
+          "description": "Namespaces holding identity-provider client Secrets; `get secrets` is granted only here.",
+          "items": { "type": "string", "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", "maxLength": 63 },
+          "uniqueItems": true
+        }
+      }
+    },
+    "identityResources": {
+      "type": "array",
+      "description": "Downstream identity CRs the controller may list and delete. No wildcards.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["apiGroup", "resources"],
+        "properties": {
+          "apiGroup": { "type": "string", "not": { "const": "*" } },
+          "resources": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "minLength": 1, "not": { "enum": ["*", "secrets"] } }
+          }
+        }
+      }
+    },
+    "extraEnv": { "type": "array", "items": { "type": "object" } },
+    "resources": { "type": "object" },
+    "podSecurityContext": { "type": "object" },
+    "securityContext": { "type": "object" }
+  }
+}

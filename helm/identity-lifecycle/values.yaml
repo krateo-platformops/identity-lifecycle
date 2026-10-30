@@ -1,0 +1,50 @@
+image:
+  repository: ghcr.io/krateo-platformops/identity-lifecycle
+  tag: "CHART_VERSION"
+  pullPolicy: IfNotPresent
+
+serviceAccount:
+  create: true
+  name: identity-lifecycle-controller
+
+# Controller tuning (mapped to IDENTITY_LIFECYCLE_* env vars).
+controller:
+  debug: false
+  pollInterval: 3m
+  syncPeriod: 1h
+  maxReconcileRate: 5
+  leaderElection: true
+
+# Namespaces holding identity-provider client Secrets (UserLifecycle
+# spec.identityProvider.clientSecretRef). The controller is granted `get secrets`
+# ONLY in these namespaces, never cluster-wide.
+identityProvider:
+  secretNamespaces: []
+
+# Downstream identity custom resources the controller may de-provision
+# (UserLifecycle spec.identityResources). Each entry grants list + delete on exactly
+# these resources; no wildcards.
+#   - apiGroup: github.krateo.io
+#     resources: [collaborators]
+identityResources: []
+
+# Extra env, e.g. OTEL_ENABLED / OTEL_EXPORTER_OTLP_ENDPOINT for the audit + trace plane.
+extraEnv: []
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    cpu: 200m
+    memory: 128Mi
+
+podSecurityContext:
+  runAsNonRoot: true
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
