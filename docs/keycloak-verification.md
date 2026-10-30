@@ -39,10 +39,12 @@ stays green on a machine with no Keycloak.
 
 ## Last run
 
-Verified 2026-10-28 against Keycloak 26.0 (`start-dev`), realm `c4`,
-confidential service-account client `identity-lifecycle`. Result: `PASS`
-(~10s). The user profile must be complete (email + first/last name +
-`emailVerified`) for the direct-access grant that opens the session, otherwise
-Keycloak returns `invalid_grant: Account is not fully set up` — a fixture
-detail of this test, not a gateway concern (the gateway never opens sessions,
-only disables accounts and revokes sessions).
+Verified 2026-10-30 after the move to provider-runtime v1.7.0, plumbing v1.17.1 and
+Go 1.26: Keycloak 26.0 (`start-dev`, disposable container on localhost:18080), realm
+`c4`, confidential service-account client `identity-lifecycle` with realm-management
+`manage-users` + `view-users`. Result: `PASS` (~3s).
+The user profile must be complete (email + first/last name + `emailVerified`) for the
+direct-access grant that opens the session. Otherwise Keycloak returns
+`invalid_grant: Account is not fully set up`. That's a fixture detail of this test, not a
+gateway concern: the gateway never opens sessions, it only disables accounts and revokes
+sessions.
