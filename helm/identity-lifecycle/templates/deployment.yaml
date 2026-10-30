@@ -1,0 +1,45 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "identity-lifecycle.name" . }}-controller
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "identity-lifecycle.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "identity-lifecycle.selectorLabels" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "identity-lifecycle.serviceAccountName" . }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: controller
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          env:
+            - name: IDENTITY_LIFECYCLE_DEBUG
+              value: {{ .Values.controller.debug | quote }}
+            - name: IDENTITY_LIFECYCLE_POLL_INTERVAL
+              value: {{ .Values.controller.pollInterval | quote }}
+            - name: IDENTITY_LIFECYCLE_SYNC_PERIOD
+              value: {{ .Values.controller.syncPeriod | quote }}
+            - name: IDENTITY_LIFECYCLE_MAX_RECONCILE_RATE
+              value: {{ .Values.controller.maxReconcileRate | quote }}
+            - name: IDENTITY_LIFECYCLE_LEADER_ELECTION
+              value: {{ .Values.controller.leaderElection | quote }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: metrics
+              containerPort: 8080
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}

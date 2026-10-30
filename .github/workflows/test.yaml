@@ -21,9 +21,33 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - name: gofmt
+        run: test -z "$(gofmt -l . | tee /dev/stderr)"
       - name: vet (including the integration-tagged tests)
         run: |
           go vet ./...
           go vet -tags integration ./...
       - name: unit
         run: go test -race -count=1 ./...
+
+  chart:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+      - name: CRDs in the chart match crds/ (one source, no drift)
+        run: diff -r crds helm/identity-lifecycle/crds
+      - name: lint and render (default, and with grants declared)
+        run: |
+          set -euo pipefail
+          sed -i 's/CHART_VERSION/0.0.0/g' helm/identity-lifecycle/Chart.yaml helm/identity-lifecycle/values.yaml
+          helm lint helm/identity-lifecycle
+          helm template t helm/identity-lifecycle >/dev/null
+          helm template t helm/identity-lifecycle \
+            --set 'identityProvider.secretNamespaces={krateo-system}' \
+            --set 'identityResources[0].apiGroup=github.krateo.io' --set 'identityResources[0].resources={collaborators}' \
+            | grep -q 'name: identity-lifecycle-idp-secrets'
+      - name: schema rejects wildcard and Secret grants
+        run: |
+          ! helm template t helm/identity-lifecycle --set 'identityResources[0].apiGroup=*' --set 'identityResources[0].resources={x}' 2>/dev/null
+          ! helm template t helm/identity-lifecycle --set 'identityResources[0].apiGroup=' --set 'identityResources[0].resources={secrets}' 2>/dev/null

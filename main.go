@@ -15,10 +15,12 @@ import (
 	"github.com/krateo-platformops/plumbing/env"
 	"github.com/krateo-platformops/provider-runtime/pkg/logging"
 	"github.com/krateo-platformops/provider-runtime/pkg/ratelimiter"
+	corev1 "k8s.io/api/core/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
-	"github.com/krateo-platformops/identity-lifecycle/apis"
 	"github.com/krateo-platformops/audit"
+	"github.com/krateo-platformops/identity-lifecycle/apis"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
 	"github.com/krateo-platformops/identity-lifecycle/internal/telemetry"
@@ -79,6 +81,16 @@ func main() {
 		LeaderElectionID: "leader-election-identity-lifecycle-controller",
 		Cache: cache.Options{
 			SyncPeriod: syncPeriod,
+		},
+		// Secrets are read directly from the API server, never through the informer
+		// cache: a cached Get would start a cluster-wide Secret watch. The only Secret
+		// read is the identity-provider client secret, so the controller needs nothing
+		// beyond `get secrets` in the namespaces that hold one (chart:
+		// identityProvider.secretNamespaces).
+		Client: client.Options{
+			Cache: &client.CacheOptions{
+				DisableFor: []client.Object{&corev1.Secret{}},
+			},
 		},
 		Metrics: metricsserver.Options{
 			BindAddress: ":8080",
