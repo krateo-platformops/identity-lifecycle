@@ -41,6 +41,11 @@ resources:
 
 podSecurityContext:
   runAsNonRoot: true
+  # Explicit numeric identity (distroless "nonroot" is UID/GID 65532). runAsNonRoot alone can't
+  # be verified against an image whose USER is a name: the kubelet refuses to start it
+  # (CreateContainerConfigError, seen on the published 0.1.x on kind).
+  runAsUser: 65532
+  runAsGroup: 65532
 
 securityContext:
   allowPrivilegeEscalation: false
