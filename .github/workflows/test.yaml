@@ -21,6 +21,16 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - name: image runs as a numeric non-root user
+        # With runAsNonRoot the kubelet can only verify a NUMERIC UID; an image whose USER is a
+        # name (distroless "nonroot") is refused with CreateContainerConfigError. The 0.1.x
+        # releases shipped exactly that and never started on a real cluster.
+        run: |
+          set -euo pipefail
+          user=$(grep -E '^USER ' Dockerfile | tail -1 | awk '{print $2}')
+          echo "USER $user"
+          echo "$user" | grep -Eq '^[0-9]+(:[0-9]+)?$' || { echo "::error::Dockerfile USER '$user' is not numeric"; exit 1; }
+          [ "${user%%:*}" != 0 ] || { echo "::error::Dockerfile USER is root"; exit 1; }
       - name: gofmt
         run: test -z "$(gofmt -l . | tee /dev/stderr)"
       - name: vet (including the integration-tagged tests)

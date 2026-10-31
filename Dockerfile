@@ -38,6 +38,8 @@ COPY --from=builder /bin/manager /bin/manager
 ARG METRICS_PORT
 EXPOSE ${METRICS_PORT}
 
-USER nonroot:nonroot
+# Numeric, not the distroless name "nonroot": with runAsNonRoot the kubelet can only verify
+# a numeric UID, and refuses a named user ("image has non-numeric user (nonroot)").
+USER 65532:65532
 
 ENTRYPOINT ["/bin/manager"]
