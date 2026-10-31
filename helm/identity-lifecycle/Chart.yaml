@@ -15,3 +15,7 @@ keywords:
   - lifecycle
   - keycloak
 home: https://github.com/krateo-platformops/identity-lifecycle
+# Where this chart's appVersion is tagged. The installer's pin gate resolves a pin by matching
+# appVersion against tags in these repos; without it the pin is unresolvable and refused.
+sources:
+  - https://github.com/krateo-platformops/identity-lifecycle
