@@ -73,8 +73,11 @@ KC=http://localhost:$PF_PORT
 waitFor 30 curl -sf -o /dev/null "$KC/realms/master" || { fail "port-forward"; exit 1; }
 
 step "2. Fixture: realm c4, service-account client, user mario.rossi"
-TOK=$(curl -sf "$KC/realms/master/protocol/openid-connect/token" -d grant_type=password -d client_id=admin-cli -d username=admin --data-urlencode "password=$ADMINPW" | jq -r .access_token)
-A() { curl -sf -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' "$@"; }
+# A fresh admin token per call: admin-cli tokens live 60s, and the deactivation check runs
+# minutes after the fixture. A token fetched once expires, the read gets a 401, and an empty
+# value would look like a wrong answer instead of a failed read.
+tok() { curl -sf "$KC/realms/master/protocol/openid-connect/token" -d grant_type=password -d client_id=admin-cli -d username=admin --data-urlencode "password=$ADMINPW" | jq -r .access_token; }
+A() { curl -sf -H "Authorization: Bearer $(tok)" -H 'Content-Type: application/json' "$@"; }
 A -X POST "$KC/admin/realms" -d '{"realm":"c4","enabled":true}'
 A -X POST "$KC/admin/realms/c4/clients" -d "{\"clientId\":\"identity-lifecycle\",\"publicClient\":false,\"serviceAccountsEnabled\":true,\"secret\":\"$CS\"}"
 CID=$(A "$KC/admin/realms/c4/clients?clientId=identity-lifecycle" | jq -r '.[0].id')
@@ -83,7 +86,7 @@ RM=$(A "$KC/admin/realms/c4/clients?clientId=realm-management" | jq -r '.[0].id'
 ROLES=$(for r in manage-users view-users; do A "$KC/admin/realms/c4/clients/$RM/roles/$r"; done | jq -s -c .)
 A -X POST "$KC/admin/realms/c4/users/$SA/role-mappings/clients/$RM" -d "$ROLES"
 A -X POST "$KC/admin/realms/c4/users" -d "{\"username\":\"mario.rossi\",\"enabled\":true,\"email\":\"mario.rossi@example.invalid\",\"emailVerified\":true,\"firstName\":\"Mario\",\"lastName\":\"Rossi\",\"credentials\":[{\"type\":\"password\",\"value\":\"$UPW\",\"temporary\":false}]}"
-enabled() { A "$KC/admin/realms/c4/users?username=mario.rossi&exact=true" | jq -r '.[0].enabled'; }
+enabled() { local v; v=$(A "$KC/admin/realms/c4/users?username=mario.rossi&exact=true" | jq -r '.[0].enabled'); echo "${v:-<read failed>}"; }
 expect "$(enabled)" "true" "mario.rossi exists and is enabled"
 
 step "3. Grants to de-provision (and a control)"
