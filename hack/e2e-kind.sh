@@ -16,6 +16,9 @@ set -uo pipefail
 VERSION="${1:?chart version}"
 : "${KUBECONFIG:?point KUBECONFIG at a disposable kind cluster}"
 KC_IMAGE="quay.io/keycloak/keycloak:26.0"
+# How long Keycloak may take to become ready. It is the Deployment's progressDeadlineSeconds
+# too: `rollout status` gives up at the deadline (default 600s) whatever its own --timeout.
+KC_READY_SECONDS="${KC_READY_SECONDS:-900}"
 PF_PORT=18091
 W="$(mktemp -d)"
 export HELM_CONFIG_HOME="$W/helm/config" HELM_CACHE_HOME="$W/helm/cache" HELM_DATA_HOME="$W/helm/data"
@@ -48,6 +51,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata: {name: keycloak}
 spec:
+  progressDeadlineSeconds: $KC_READY_SECONDS
   selector: {matchLabels: {app: keycloak}}
   template:
     metadata: {labels: {app: keycloak}}
@@ -67,7 +71,7 @@ kind: Service
 metadata: {name: keycloak}
 spec: {selector: {app: keycloak}, ports: [{port: 8080, targetPort: 8080}]}
 EOF
-kubectl -n idp rollout status deploy/keycloak --timeout=900s >/dev/null && pass "keycloak up" || { fail "keycloak"; exit 1; }
+kubectl -n idp rollout status deploy/keycloak --timeout="${KC_READY_SECONDS}s" >/dev/null && pass "keycloak up" || { fail "keycloak"; exit 1; }
 kubectl -n idp port-forward svc/keycloak $PF_PORT:8080 >/dev/null 2>&1 & PF=$!
 KC=http://localhost:$PF_PORT
 waitFor 30 curl -sf -o /dev/null "$KC/realms/master" || { fail "port-forward"; exit 1; }
@@ -126,7 +130,13 @@ expect "$(enabled)" "false" "Keycloak account disabled"
 expect "$(kubectl -n tenant-a get rolebinding view-mario -o name 2>/dev/null)" "" "mario's RoleBinding deleted"
 expect "$(kubectl -n tenant-a get rolebinding view-luigi -o name 2>/dev/null)" "rolebinding.rbac.authorization.k8s.io/view-luigi" "control RoleBinding (luigi) untouched"
 expect "$(kubectl get userlifecycle mario-rossi -o jsonpath='{.status.sessionsRevocation}')" "Revoked" "sessions revocation reported Revoked"
-expect "$(kubectl -n krateo-system logs deploy/il-identity-lifecycle-controller 2>/dev/null | grep -ci forbidden; kubectl -n krateo-system logs deploy/identity-lifecycle-controller 2>/dev/null | grep -ci forbidden)" "$(printf '0\n0')" "no Forbidden in the controller logs"
+# The chart names the Deployment identity-lifecycle-controller, whatever the release name.
+# A missing Deployment or unreadable logs fail the check rather than count as zero.
+if CTRL_LOGS="$(kubectl -n krateo-system logs deploy/identity-lifecycle-controller --all-containers --tail=-1 2>&1)" && [ -n "$CTRL_LOGS" ]; then
+  expect "$(printf '%s\n' "$CTRL_LOGS" | grep -ci forbidden)" "0" "no Forbidden in the controller logs ($(printf '%s\n' "$CTRL_LOGS" | wc -l | tr -d ' ') lines)"
+else
+  fail "no Forbidden in the controller logs: logs of deploy/identity-lifecycle-controller unreadable: ${CTRL_LOGS:-<empty>}"
+fi
 
 echo
 [ "$FAILS" -gt 0 ] && { echo "$FAILS check(s) failed"; exit 1; }
