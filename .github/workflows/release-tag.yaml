@@ -1,4 +1,5 @@
-# Publish the chart on a bare-semver tag.
+# Publish every chart in helm/ on a bare-semver tag: identity-lifecycle AND its CRD chart
+# identity-lifecycle-crds, both stamped with the same version (the tag), by the loop below.
 #
 # Standard (installer#52): charts live at helm/<chart-name>/, release tags are bare semver,
 # and every version in the repo is stamped from the tag rather than hand-maintained. A
