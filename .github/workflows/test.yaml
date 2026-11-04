@@ -45,8 +45,27 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: azure/setup-helm@v4
-      - name: CRDs in the chart match crds/ (one source, no drift)
-        run: diff -r crds helm/identity-lifecycle/crds
+      - name: CRDs in the CRD chart match crds/ (one source, no drift)
+        run: diff -r crds helm/identity-lifecycle-crds/templates
+      - name: helm lint --strict and render every chart (identity-lifecycle, identity-lifecycle-crds)
+        run: make lint-charts
+      - name: the CRD renders from identity-lifecycle-crds only, with resource-policy keep
+        run: |
+          set -euo pipefail
+          for c in identity-lifecycle identity-lifecycle-crds; do
+            sed -i 's/CHART_VERSION/0.0.0/g' "helm/$c/Chart.yaml" "helm/$c/values.yaml"
+          done
+          # The main chart ships no CRD: no crds/ (which `helm template` hides without
+          # --include-crds) and none in templates/.
+          test ! -e helm/identity-lifecycle/crds
+          n=$(helm template t helm/identity-lifecycle --include-crds | grep -c '^kind: CustomResourceDefinition$' || true)
+          [ "$n" = 0 ] || { echo "::error::identity-lifecycle renders $n CRD(s), want none"; exit 1; }
+          out=$(helm template t helm/identity-lifecycle-crds)
+          [ "$(grep -c '^kind: CustomResourceDefinition$' <<<"$out")" = 1 ]
+          grep -q '^  name: userlifecycles.identity.krateo.io$' <<<"$out"
+          grep -q 'helm.sh/resource-policy: keep' <<<"$out"
+          # No values: the schema refuses any key.
+          ! helm template t helm/identity-lifecycle-crds --set foo=bar >/dev/null 2>&1
       - name: lint and render (default, and with grants declared)
         run: |
           set -euo pipefail

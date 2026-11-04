@@ -9,8 +9,9 @@ help: ## print this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-14s\033[0m %s\n", $$1, $$2}'
 
 .PHONY: generate
-generate: ## generate deepcopy methodsets and CRD manifests
+generate: ## generate deepcopy methodsets and CRD manifests (also refreshed into the identity-lifecycle-crds chart)
 	cd apis && go generate -tags generate ./...
+	cp crds/*.yaml helm/identity-lifecycle-crds/templates/
 
 .PHONY: build
 build: ## build all packages
@@ -23,6 +24,15 @@ test: ## run unit tests
 .PHONY: lint
 lint: ## run go vet
 	go vet ./...
+
+.PHONY: lint-charts
+lint-charts: ## helm lint and render every chart (identity-lifecycle, identity-lifecycle-crds), with CHART_VERSION set to 0.0.0
+	@tmp="$$(mktemp -d)"; trap 'rm -rf "$$tmp"' EXIT; \
+	  for c in helm/*/; do \
+	    n="$$(basename "$$c")"; cp -R "$$c" "$$tmp/$$n"; \
+	    sed -i.bak 's/CHART_VERSION/0.0.0/g' "$$tmp/$$n/Chart.yaml" "$$tmp/$$n/values.yaml"; \
+	    helm lint --strict "$$tmp/$$n" && helm template "$$n" "$$tmp/$$n" >/dev/null || exit 1; \
+	  done
 
 .PHONY: image
 image: ## build the container image
