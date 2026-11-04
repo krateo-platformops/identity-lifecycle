@@ -78,5 +78,8 @@ jobs:
             | grep -q 'name: identity-lifecycle-idp-secrets'
       - name: schema rejects wildcard and Secret grants
         run: |
-          ! helm template t helm/identity-lifecycle --set 'identityResources[0].apiGroup=*' --set 'identityResources[0].resources={x}' 2>/dev/null
-          ! helm template t helm/identity-lifecycle --set 'identityResources[0].apiGroup=' --set 'identityResources[0].resources={secrets}' 2>/dev/null
+          # `! cmd` never trips `set -e`, so each refusal is asserted explicitly: an accepted render fails.
+          if helm template t helm/identity-lifecycle --set 'identityResources[0].apiGroup=*' --set 'identityResources[0].resources={x}' >/dev/null 2>&1; then
+            echo "::error::a wildcard apiGroup was accepted"; exit 1; fi
+          if helm template t helm/identity-lifecycle --set 'identityResources[0].apiGroup=' --set 'identityResources[0].resources={secrets}' >/dev/null 2>&1; then
+            echo "::error::a grant on core Secrets was accepted"; exit 1; fi
