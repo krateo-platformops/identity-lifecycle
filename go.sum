@@ -112,8 +112,8 @@ github.com/krateo-platformops/audit v0.3.0 h1:x8byISwIzSEmHqM0E0a3M/3XencywTT6jG
 github.com/krateo-platformops/audit v0.3.0/go.mod h1:uXS1hVescKNalUg8ZxO1NoX34PZpKYdRvgRfu9SxNR4=
 github.com/krateo-platformops/plumbing v1.17.1 h1:Q1YzsnT2NWib5B6II8hg1hgTM5OPz6UE807LrNBPDr0=
 github.com/krateo-platformops/plumbing v1.17.1/go.mod h1:JMHwVbS2vdA/OSm3Gi3QCDTntFjPmrGtqZ6LQuhciZQ=
-github.com/krateo-platformops/provider-runtime v1.7.0 h1:8qSmWxu3yk7dcSbRisATx7kS0z+6IVVKspf+rBrxmcU=
-github.com/krateo-platformops/provider-runtime v1.7.0/go.mod h1:em9viOW1aaZxI7whbMI1RfUwpyJAgLqWROqGQIXQIkM=
+github.com/krateo-platformops/provider-runtime v1.8.0 h1:2Bq4vQ4r9BPOk6z0hV7lGpi21BpCFEZ5kbaq5UL6UEk=
+github.com/krateo-platformops/provider-runtime v1.8.0/go.mod h1:3j80GRyb7mfg+FweV0Ev1Si/0n72lZEujb3JyYL3BMQ=
 github.com/kylelemons/godebug v1.1.0 h1:RPNrshWIDI6G2gRW9EHilWtl7Z6Sb1BR0xunSBf0SNc=
 github.com/kylelemons/godebug v1.1.0/go.mod h1:9/0rRGxNHcop5bhtWyNeEfOS8JIWk580+fNqagV/RAw=
 github.com/mattn/go-colorable v0.1.13 h1:fFA4WZxdEF4tXPZVKMLwD8oUnCTTo08duU7wxecdEvA=
