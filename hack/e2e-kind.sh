@@ -4,6 +4,11 @@
 #
 #   usage: KUBECONFIG=<disposable kind cluster> hack/e2e-kind.sh <chart-version>
 #
+# The CRD comes from the identity-lifecycle-crds chart, installed first at the same version. A
+# published release older than the CRD chart (0.1.3 and earlier, whose main chart still carried
+# crds/) has no identity-lifecycle-crds of its version: the script says so and relies on the main
+# chart's crds/ instead.
+#
 # Checks:
 #   - the chart installs and the controller runs with only the RBAC it declares: Secret
 #     `get` in the one declared namespace, no cluster-wide Secret access;
@@ -95,6 +100,13 @@ kubectl create ns krateo-system >/dev/null 2>&1
 kubectl -n krateo-system create secret generic identity-lifecycle-idp --from-literal=clientSecret="$CS" >/dev/null
 
 step "4. The published chart ($VERSION), Secret read scoped to krateo-system"
+CRDS_REF=(oci://ghcr.io/krateo-platformops/charts/identity-lifecycle-crds --version "$VERSION")
+if helm show chart "${CRDS_REF[@]}" >/dev/null 2>&1; then
+  helm install il-crds "${CRDS_REF[@]}" -n krateo-system --wait --timeout 2m > "$W/hc.log" 2>&1 \
+    && pass "identity-lifecycle-crds $VERSION installed first" || { fail "CRD chart install"; cat "$W/hc.log"; diagnose; exit 1; }
+else
+  echo "NOTE  no identity-lifecycle-crds $VERSION published (a release before the CRD chart): the CRD comes from the main chart's crds/"
+fi
 helm install il oci://ghcr.io/krateo-platformops/charts/identity-lifecycle --version "$VERSION" -n krateo-system \
   --set 'identityProvider.secretNamespaces={krateo-system}' --set controller.pollInterval=15s --wait --timeout 5m > "$W/h.log" 2>&1 \
   && pass "chart $VERSION installed" || { fail "chart install"; cat "$W/h.log"; diagnose; exit 1; }

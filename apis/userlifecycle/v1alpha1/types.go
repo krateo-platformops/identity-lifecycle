@@ -176,6 +176,7 @@ type UserLifecycleStatus struct {
 // +kubebuilder:printcolumn:name="AGE",type="date",JSONPath=".metadata.creationTimestamp"
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:scope=Cluster,categories={identity,krateo}
+// +kubebuilder:metadata:annotations="helm.sh/resource-policy=keep"
 type UserLifecycle struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`

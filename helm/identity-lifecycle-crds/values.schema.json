@@ -1,0 +1,13 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema",
+  "type": "object",
+  "title": "Identity Lifecycle CRDs",
+  "description": "Dedicated CRD chart for identity-lifecycle (UserLifecycle). CRDs in a separate chart with their own lifecycle. No tunable values.",
+  "additionalProperties": false,
+  "properties": {
+    "global": {
+      "type": "object",
+      "title": "Global values"
+    }
+  }
+}
