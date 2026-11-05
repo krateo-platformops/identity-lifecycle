@@ -83,3 +83,60 @@ jobs:
             echo "::error::a wildcard apiGroup was accepted"; exit 1; fi
           if helm template t helm/identity-lifecycle --set 'identityResources[0].apiGroup=' --set 'identityResources[0].resources={secrets}' >/dev/null 2>&1; then
             echo "::error::a grant on core Secrets was accepted"; exit 1; fi
+      - name: values schema is closed, and global stays open
+        # The installer's componentValues is additionalProperties:false with a CI check refusing
+        # free-form objects, so it can only mirror a chart whose objects are closed.
+        run: |
+          set -euo pipefail
+          chart=helm/identity-lifecycle
+          # `! cmd` never trips `set -e`, so each refusal is asserted explicitly. It must name the
+          # key, as helm quotes it: a render that fails for any other reason proves nothing.
+          refused() {
+            local key=$1 json=$2 out
+            if out=$(helm template t "$chart" --set-json "$json" 2>&1); then
+              echo "::error::accepted: $json"; exit 1
+            fi
+            if ! grep -qF -- "'$key'" <<<"$out"; then
+              echo "::error::refused, but not for '$key': $json: $out"; exit 1
+            fi
+          }
+          refused notAKey    'resources={"notAKey":"x"}'
+          refused notAKey    'resources={"limits":{"notAKey":"x"}}'
+          refused notAKey    'resources={"requests":{"notAKey":"x"}}'
+          refused claims     'resources={"claims":[{"name":"x"}]}'
+          refused notAKey    'podSecurityContext={"notAKey":"x"}'
+          refused fsGroup    'podSecurityContext={"fsGroup":1000}'
+          refused notAKey    'securityContext={"notAKey":"x"}'
+          refused privileged 'securityContext={"privileged":true}'
+          refused notAKey    'securityContext={"capabilities":{"notAKey":["x"]}}'
+          refused add        'securityContext={"capabilities":{"add":["NET_ADMIN"]}}'
+          refused notAKey    'extraEnv=[{"name":"A","notAKey":"x"}]'
+          refused notAKey    'extraEnv=[{"name":"A","valueFrom":{"notAKey":{}}}]'
+          refused notAKey    'extraEnv=[{"name":"A","valueFrom":{"secretKeyRef":{"name":"s","key":"k","notAKey":"x"}}}]'
+          refused notAKey    'extraEnv=[{"name":"A","valueFrom":{"configMapKeyRef":{"name":"c","key":"k","notAKey":"x"}}}]'
+          refused notAKey    'extraEnv=[{"name":"A","valueFrom":{"fieldRef":{"fieldPath":"metadata.name","notAKey":"x"}}}]'
+
+          # The default values render, and closing the objects refuses nothing the templates read:
+          # every declared leaf is set, and each one reaches the Deployment.
+          default=$(helm template t "$chart")
+          out=$(helm template t "$chart" \
+            --set-json 'resources={"limits":{"cpu":"1","memory":"1Gi"},"requests":{"cpu":"100m","memory":"128Mi"}}' \
+            --set-json 'podSecurityContext={"runAsNonRoot":true,"runAsUser":1000,"runAsGroup":2000}' \
+            --set-json 'securityContext={"allowPrivilegeEscalation":false,"readOnlyRootFilesystem":false,"capabilities":{"drop":["ALL","NET_RAW"]}}' \
+            --set-json 'extraEnv=[{"name":"PLAIN","value":"v"},{"name":"S","valueFrom":{"secretKeyRef":{"name":"s","key":"k","optional":true}}},{"name":"C","valueFrom":{"configMapKeyRef":{"name":"c","key":"k","optional":false}}},{"name":"F","valueFrom":{"fieldRef":{"apiVersion":"v1","fieldPath":"metadata.name"}}}]')
+          for want in 'cpu: "1"' 'memory: 128Mi' 'runAsGroup: 2000' 'readOnlyRootFilesystem: false' '- NET_RAW' \
+            'name: PLAIN' 'optional: true' 'optional: false' 'fieldPath: metadata.name'; do
+            if ! grep -qF -- "$want" <<<"$out"; then
+              echo "::error::'$want' did not render"; exit 1
+            fi
+          done
+
+          # The composition controller injects `global` into every component chart at install: a
+          # schema refusing it fails only in-cluster, as a chart-inspector 500. It stays open,
+          # whatever the controller adds to it, and renders nothing.
+          injected=$(helm template t "$chart" \
+            --set-json 'global={"compositionName":"il","compositionNamespace":"krateo-system","compositionId":"00000000-0000-0000-0000-000000000000","compositionApiVersion":"composition.krateo.io/v0-1-0","compositionGroup":"composition.krateo.io","compositionKind":"IdentityLifecycle","compositionResource":"identitylifecycles","compositionInstalledVersion":"0.0.0","gracefullyPaused":"false","krateoNamespace":"krateo-system","imageRegistry":"registry.example"}' \
+            --set global.anyFutureKey.nested=x)
+          if [ "$injected" != "$default" ]; then
+            echo "::error::global must render nothing, but changed the manifest"; exit 1
+          fi
