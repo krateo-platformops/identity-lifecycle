@@ -65,9 +65,98 @@
         }
       }
     },
-    "extraEnv": { "type": "array", "items": { "type": "object" } },
-    "resources": { "type": "object" },
-    "podSecurityContext": { "type": "object" },
-    "securityContext": { "type": "object" }
+    "extraEnv": {
+      "type": "array",
+      "description": "Kubernetes EnvVar entries, closed: mirrored by the installer's componentValues.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": { "type": "string" },
+          "value": { "type": "string" },
+          "valueFrom": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "secretKeyRef": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "name": { "type": "string" },
+                  "key": { "type": "string" },
+                  "optional": { "type": "boolean" }
+                }
+              },
+              "configMapKeyRef": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "name": { "type": "string" },
+                  "key": { "type": "string" },
+                  "optional": { "type": "boolean" }
+                }
+              },
+              "fieldRef": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "apiVersion": { "type": "string" },
+                  "fieldPath": { "type": "string" }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "resources": {
+      "type": "object",
+      "description": "Kubernetes ResourceRequirements, closed: mirrored by the installer's componentValues. cpu and memory are strings, so quote a whole number (\"1\").",
+      "additionalProperties": false,
+      "properties": {
+        "limits": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "cpu": { "type": "string" },
+            "memory": { "type": "string" }
+          }
+        },
+        "requests": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "cpu": { "type": "string" },
+            "memory": { "type": "string" }
+          }
+        }
+      }
+    },
+    "podSecurityContext": {
+      "type": "object",
+      "description": "Closed to the keys this chart sets: mirrored by the installer's componentValues.",
+      "additionalProperties": false,
+      "properties": {
+        "runAsNonRoot": { "type": "boolean" },
+        "runAsUser": { "type": "integer" },
+        "runAsGroup": { "type": "integer" }
+      }
+    },
+    "securityContext": {
+      "type": "object",
+      "description": "Closed to the keys this chart sets: mirrored by the installer's componentValues.",
+      "additionalProperties": false,
+      "properties": {
+        "allowPrivilegeEscalation": { "type": "boolean" },
+        "readOnlyRootFilesystem": { "type": "boolean" },
+        "capabilities": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "drop": { "type": "array", "items": { "type": "string" } }
+          }
+        }
+      }
+    }
   }
 }
