@@ -1,0 +1,33 @@
+# Make alice a member of the Keycloak group child:acme:member (joiner). The
+# controller:
+#  1. resolves the user (exact username) and the group (exact name);
+#  2. waits, without erroring, while either does not exist yet: phase
+#     WaitingForUser / WaitingForGroup, Ready False with reason UserNotFound /
+#     GroupNotFound, retried every poll. A user brokered from an external
+#     identity provider exists only after the first login;
+#  3. adds the membership (PUT .../users/{id}/groups/{groupId});
+#  4. removes it when this resource is deleted (DELETE, finalizer); a user or
+#     group that no longer exists counts as done.
+#
+# The identity.krateo.io/user label binds it to the user: a UserLifecycle
+# listing `groupmemberships` in spec.identityResources deletes it when the
+# user is deactivated (leaver), which removes the membership.
+apiVersion: identity.krateo.io/v1alpha1
+kind: GroupMembership
+metadata:
+  name: alice-acme-member
+  namespace: acme
+  labels:
+    identity.krateo.io/user: alice
+spec:
+  username: alice              # immutable
+  group: child:acme:member     # immutable
+  identityProvider:
+    type: keycloak
+    baseURL: https://sso.example.com
+    realm: my-org
+    clientID: identity-lifecycle
+    clientSecretRef:
+      name: identity-lifecycle-idp
+      namespace: krateo-system
+      key: clientSecret

@@ -1,0 +1,215 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.20.1
+    helm.sh/resource-policy: keep
+  name: groupmemberships.identity.krateo.io
+spec:
+  group: identity.krateo.io
+  names:
+    categories:
+    - identity
+    - krateo
+    kind: GroupMembership
+    listKind: GroupMembershipList
+    plural: groupmemberships
+    singular: groupmembership
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.username
+      name: USERNAME
+      type: string
+    - jsonPath: .spec.group
+      name: GROUP
+      type: string
+    - jsonPath: .status.phase
+      name: PHASE
+      type: string
+    - jsonPath: .status.member
+      name: MEMBER
+      type: boolean
+    - jsonPath: .status.conditions[?(@.type=='Ready')].status
+      name: READY
+      type: string
+    - jsonPath: .status.conditions[?(@.type=='Synced')].status
+      name: SYNCED
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: AGE
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          A GroupMembership makes a user a member of a group of the identity provider
+          (Keycloak), and removes the membership when it is deleted (joiner). A user
+          that does not exist yet is waited for, not reported as an error. Label it
+          `identity.krateo.io/user=<username>` and list `groupmemberships` in a
+          UserLifecycle's spec.identityResources: deactivating the user then deletes
+          the GroupMembership, which removes the membership (leaver).
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              A GroupMembershipSpec defines a membership of a user in a group of the
+              identity provider (Keycloak).
+            properties:
+              group:
+                description: |-
+                  Group: the name of the identity-provider group, matched exactly and
+                  resolved to its id on every observation. The group may not exist yet:
+                  the controller waits for it (phase WaitingForGroup).
+                minLength: 1
+                type: string
+                x-kubernetes-validations:
+                - message: group is immutable
+                  rule: self == oldSelf
+              identityProvider:
+                description: |-
+                  IdentityProvider: connection and credentials of the identity-provider
+                  admin API, the same shape as UserLifecycle spec.identityProvider. The
+                  client needs realm-management `view-users` and `manage-users`, the
+                  roles the UserLifecycle hook already uses.
+                properties:
+                  baseURL:
+                    description: 'BaseURL: base URL of the identity provider (e.g.
+                      `https://sso.example.com`).'
+                    type: string
+                  clientID:
+                    description: |-
+                      ClientID: id of the service-account-enabled client used to call the
+                      provider admin API (client_credentials grant).
+                    type: string
+                  clientSecretRef:
+                    description: 'ClientSecretRef: reference to the secret key holding
+                      the client secret.'
+                    properties:
+                      key:
+                        description: The key to select.
+                        type: string
+                      name:
+                        description: Name of the referenced object.
+                        type: string
+                      namespace:
+                        description: Namespace of the referenced object.
+                        type: string
+                    required:
+                    - key
+                    - name
+                    - namespace
+                    type: object
+                  insecure:
+                    description: 'Insecure: skip TLS verification (useful with hand
+                      made SSL certs, default: false).'
+                    type: boolean
+                  realm:
+                    description: 'Realm: the realm the user belongs to.'
+                    type: string
+                  type:
+                    default: keycloak
+                    description: 'Type: the identity provider type. Only `keycloak`
+                      is supported.'
+                    enum:
+                    - keycloak
+                    type: string
+                required:
+                - baseURL
+                - clientID
+                - clientSecretRef
+                - realm
+                type: object
+              username:
+                description: |-
+                  Username: the identity-provider username, matched exactly. The user
+                  may not exist yet: the controller waits for it (phase WaitingForUser).
+                minLength: 1
+                type: string
+                x-kubernetes-validations:
+                - message: username is immutable
+                  rule: self == oldSelf
+            required:
+            - group
+            - identityProvider
+            - username
+            type: object
+          status:
+            description: A GroupMembershipStatus represents the observed membership.
+            properties:
+              conditions:
+                description: Conditions of the resource.
+                items:
+                  description: A Condition that may apply to a resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        LastTransitionTime is the last time this condition transitioned from one
+                        status to another.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        A Message containing details about this condition's last transition from
+                        one status to another, if any.
+                      type: string
+                    reason:
+                      description: A Reason for this condition's last transition from
+                        one status to another.
+                      type: string
+                    status:
+                      description: Status of this condition; is it currently True,
+                        False, or Unknown?
+                      type: string
+                    type:
+                      description: |-
+                        Type of this condition. At most one of each condition type may apply to
+                        a resource at any point in time.
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+              groupId:
+                description: 'GroupID: the identity-provider id the group name resolved
+                  to, if the group exists.'
+                type: string
+              member:
+                description: 'Member: whether the user is a direct member of the group.'
+                type: boolean
+              phase:
+                description: 'Phase: observed phase (Member, Pending, WaitingForUser,
+                  WaitingForGroup).'
+                type: string
+              userId:
+                description: 'UserID: the identity-provider id the username resolved
+                  to, if the user exists.'
+                type: string
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

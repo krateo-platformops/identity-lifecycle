@@ -3,7 +3,8 @@
 Krateo identity lifecycle (JML) controller — downstream de-provisioning on deactivate.
 
 A [provider-runtime](https://github.com/krateoplatformops/provider-runtime)-based
-controller that reconciles the lifecycle state of platform users. When a user is
+controller that reconciles the lifecycle state of platform users, and their
+identity-provider group memberships ([GroupMembership](#group-membership-joiner)). When a user is
 **deactivated** (leaver / mover), two layers kick in:
 
 1. **Immediate** — identity-provider hook points: disable the user account and
@@ -49,11 +50,93 @@ spec:
 ```
 
 See [examples/userlifecycle.yaml](examples/userlifecycle.yaml). The CRD is
-generated into [crds/](crds/) and shipped by the
-[identity-lifecycle-crds](helm/identity-lifecycle-crds/) chart.
+generated into [crds/](crds/) and shipped, with the `GroupMembership` CRD, by
+the [identity-lifecycle-crds](helm/identity-lifecycle-crds/) chart.
 
 Deleting a `UserLifecycle` CR does **not** touch downstream grants: the CR is a
 lifecycle tracker, grants belong to the user.
+
+## Group membership (joiner)
+
+A namespaced `GroupMembership` makes a user a direct member of an
+identity-provider (Keycloak) group while it exists, and removes the membership
+when it is deleted (finalizer):
+
+```yaml
+apiVersion: identity.krateo.io/v1alpha1
+kind: GroupMembership
+metadata:
+  name: alice-acme-member
+  namespace: acme
+  labels:
+    identity.krateo.io/user: alice   # binds it to the user, for the leaver path
+spec:
+  username: alice                    # exact Keycloak username, immutable
+  group: child:acme:member           # exact Keycloak group name, immutable
+  identityProvider:                  # same shape as UserLifecycle spec.identityProvider
+    type: keycloak
+    baseURL: https://sso.example.com
+    realm: my-org
+    clientID: identity-lifecycle
+    clientSecretRef:
+      name: identity-lifecycle-idp
+      namespace: krateo-system
+      key: clientSecret
+```
+
+The user and the group are resolved by exact name on every poll; their ids are
+recorded in `status.userId` / `status.groupId`, and `status.member` says
+whether the membership is present. A user or group that does **not exist
+yet** is a waiting state, not an error: a user brokered from an external
+identity provider (e.g. GitHub) appears only after the first login, and a
+group may be created by another component.
+
+| `status.phase`    | Ready                     | Meaning                                                  |
+| ----------------- | ------------------------- | -------------------------------------------------------- |
+| `WaitingForUser`  | False, `UserNotFound`     | no user with this username yet; retried every poll       |
+| `WaitingForGroup` | False, `GroupNotFound`    | no group with this name yet; retried every poll          |
+| `Pending`         | False, `NotMember`        | both exist, the membership is being added                |
+| `Member`          | True, `Available`         | the user is a direct member of the group                 |
+
+Keycloak admin REST calls (one client-credentials token per pass):
+
+- user: `GET /admin/realms/{realm}/users?username={username}&exact=true`
+- group: `GET /admin/realms/{realm}/groups?search={group}&exact=true&populateHierarchy=false&briefRepresentation=true`,
+  then an exact name match (subgroups included); two groups with the same
+  name under different parents are refused as ambiguous
+- membership: `GET /admin/realms/{realm}/users/{userId}/groups?search={group}&briefRepresentation=true&first=N&max=100`, matched by group id
+- join: `PUT /admin/realms/{realm}/users/{userId}/groups/{groupId}`
+- leave: `DELETE /admin/realms/{realm}/users/{userId}/groups/{groupId}`; a
+  missing user or group, or a `404`, counts as done
+
+The client needs realm-management `view-users` and `manage-users`, the roles
+the `UserLifecycle` hook already uses. Changing `spec.identityProvider` (realm,
+base URL) of an existing `GroupMembership` does not remove the membership in
+the old realm: delete and recreate it instead.
+
+**Leaver.** Deactivating a user removes their memberships when the
+`UserLifecycle` lists `groupmemberships` among its identity resources: the
+`identity.krateo.io/user=<username>` label selects the user's
+`GroupMembership`s, the lifecycle controller deletes them, and each one's
+finalizer removes the membership at Keycloak. The user counts as
+de-provisioned only once they are gone.
+
+```yaml
+  identityResources:
+    - group: identity.krateo.io
+      version: v1alpha1
+      resource: groupmemberships   # all namespaces; set `namespace` to narrow
+```
+
+The chart always grants the controller `list`/`delete` on `groupmemberships`,
+so no `identityResources` chart value is needed for it.
+
+**Who may create one.** The controller adds memberships with its own
+identity-provider credentials, so `create` on `groupmemberships` is a
+privileged grant: keep it to platform administrators and the service accounts
+that render blueprints, never to tenant users.
+
+See [examples/groupmembership.yaml](examples/groupmembership.yaml).
 
 ## Install
 

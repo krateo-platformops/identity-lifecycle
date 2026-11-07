@@ -12,6 +12,15 @@ rules:
   - apiGroups: ["identity.krateo.io"]
     resources: ["userlifecycles/status"]
     verbs: ["get", "update", "patch"]
+  # The GroupMembership CRs driven by the controller. `delete` is for the leaver path: a
+  # UserLifecycle that lists `groupmemberships` in spec.identityResources deletes the
+  # deactivated user's GroupMemberships (selected by the identity.krateo.io/user label).
+  - apiGroups: ["identity.krateo.io"]
+    resources: ["groupmemberships"]
+    verbs: ["get", "list", "watch", "update", "patch", "delete"]
+  - apiGroups: ["identity.krateo.io"]
+    resources: ["groupmemberships/status"]
+    verbs: ["get", "update", "patch"]
   # De-provisioning: the user's RoleBindings (cluster-wide list by label, or per target
   # namespace) and ClusterRoleBindings are listed and deleted.
   - apiGroups: ["rbac.authorization.k8s.io"]

@@ -15,15 +15,16 @@ controller:
   maxReconcileRate: 5
   leaderElection: true
 
-# Namespaces holding identity-provider client Secrets (UserLifecycle
-# spec.identityProvider.clientSecretRef). The controller is granted `get secrets`
-# ONLY in these namespaces, never cluster-wide.
+# Namespaces holding identity-provider client Secrets (UserLifecycle and
+# GroupMembership spec.identityProvider.clientSecretRef). The controller is granted
+# `get secrets` ONLY in these namespaces, never cluster-wide.
 identityProvider:
   secretNamespaces: []
 
 # Downstream identity custom resources the controller may de-provision
 # (UserLifecycle spec.identityResources). Each entry grants list + delete on exactly
-# these resources; no wildcards.
+# these resources; no wildcards. GroupMemberships (identity.krateo.io/groupmemberships)
+# need no entry: the controller owns that kind and is always granted it.
 #   - apiGroup: github.krateo.io
 #     resources: [collaborators]
 identityResources: []

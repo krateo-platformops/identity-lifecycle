@@ -9,6 +9,14 @@ The integration test is excluded from the default build and from CI (no live
 Keycloak there). Run it on demand against any Keycloak that has a
 service-account client with `realm-management` `manage-users` + `view-users`.
 
+The group-membership calls (`ObserveMembership` / `Join` / `Leave`, in
+`internal/clients/idp/groups.go`, driven by the `GroupMembership` controller)
+are covered by unit tests against the stateful fake in
+`internal/clients/idp/idptest`, whose query handling follows the Keycloak 26.0
+admin resources (`GroupsResource.getGroups`, `UserResource.groupMembership` /
+`joinGroup` / `removeMembership`). They have **not** been run against a live
+Keycloak yet; the integration test below covers the deprovision path only.
+
 ## What it proves
 
 The deprovision path the controller drives, end to end:

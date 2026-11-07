@@ -1,2 +1,2 @@
 # Default values for identity-lifecycle-crds (the dedicated CRD chart).
-# The CRD is static; there are no tunable values.
+# The CRDs are static; there are no tunable values.

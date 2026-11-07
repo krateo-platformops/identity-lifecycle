@@ -1,11 +1,11 @@
 apiVersion: v2
 name: identity-lifecycle-crds
-description: Krateo identity-lifecycle CRD (UserLifecycle)
+description: Krateo identity-lifecycle CRDs (UserLifecycle, GroupMembership)
 type: application
 
 # Dedicated CRD chart, the platform convention every CRD-owning component follows (authn-crds,
-# snowplow-crds, frontend-crds, alert-provider-crds, ...): the CRD ships from templates/, so a
-# release UPGRADES it (Helm installs a chart's crds/ directory once and never upgrades it), and its
+# snowplow-crds, frontend-crds, alert-provider-crds, ...): the CRDs ship from templates/, so a
+# release UPGRADES them (Helm installs a chart's crds/ directory once and never upgrades it), and its
 # lifecycle is decoupled from the controller chart (identity-lifecycle), which no longer ships it.
 #
 # Versioned with the SAME release tag as the main chart: release-tag.yaml substitutes the
