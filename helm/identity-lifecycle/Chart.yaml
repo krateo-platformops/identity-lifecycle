@@ -1,10 +1,11 @@
 apiVersion: v2
 name: identity-lifecycle
 description: |
-  Krateo identity lifecycle (C4, joiner/mover/leaver): UserLifecycle CRD + controller.
-  On deactivation the controller disables the account and revokes its sessions at the
-  identity provider (Keycloak), then de-provisions every RoleBinding,
-  ClusterRoleBinding and declared identity custom resource bound to the user.
+  Krateo identity lifecycle (C4, joiner/mover/leaver): UserLifecycle and GroupMembership
+  controllers. A GroupMembership makes a user a member of an identity-provider (Keycloak)
+  group while it exists (joiner). On deactivation of a UserLifecycle the controller disables
+  the account and revokes its sessions at the identity provider, then de-provisions every
+  RoleBinding, ClusterRoleBinding and declared identity custom resource bound to the user.
 type: application
 # Both stamped from the release tag (release-tag.yaml): never hand-maintained.
 version: CHART_VERSION

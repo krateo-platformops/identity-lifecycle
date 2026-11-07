@@ -4,6 +4,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
+	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/groupmembership"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/userlifecycle"
 )
 
@@ -12,6 +13,7 @@ import (
 func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 	for _, setup := range []func(ctrl.Manager, option.SetupOptions) error{
 		userlifecycle.Setup,
+		groupmembership.Setup,
 	} {
 		if err := setup(mgr, o); err != nil {
 			return err
