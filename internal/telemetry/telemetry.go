@@ -11,12 +11,19 @@
 // byte-identical to the pre-OTel binary. The returned LoggerProvider is nil in
 // that case; callers must treat a nil provider as "audit emission disabled".
 //
-//	OTEL_ENABLED                  master switch                (default false)
-//	OTEL_EXPORTER_OTLP_ENDPOINT   collector OTLP/HTTP endpoint
+//	OTEL_ENABLED                         master switch          (default false)
+//	OTEL_EXPORTER_OTLP_ENDPOINT          collector OTLP/HTTP base URL, e.g. http://<node>:4318
+//	OTEL_EXPORTER_OTLP_TRACES_ENDPOINT   traces URL, used as-is (wins over the base)
+//	OTEL_EXPORTER_OTLP_LOGS_ENDPOINT     logs URL, used as-is   (wins over the base)
+//
+// ENDPOINTS. Both exporters get their URL through signalEndpointURL, one rule
+// for both signals; see its comment for why the signal path is appended here
+// rather than left to the exporter.
 package telemetry
 
 import (
 	"context"
+	"net/url"
 	"time"
 
 	"github.com/krateo-platformops/plumbing/env"
@@ -37,11 +44,24 @@ const (
 	// no-op, preserving the byte-identical off-path guarantee.
 	EnvEnabled = "OTEL_ENABLED"
 
-	// EnvOTLPEndpoint is the OTLP/HTTP collector endpoint (e.g.
-	// "otel-collector.krateo-system.svc:4318"). Consumed via the standard
-	// OTEL_EXPORTER_OTLP_ENDPOINT env contract by both otlptracehttp and
-	// otlploghttp.
+	// EnvOTLPEndpoint is the collector's OTLP/HTTP base URL, e.g.
+	// http://<node>:4318, shared by both signals. Each signal's path is
+	// appended to it (see signalEndpointURL).
 	EnvOTLPEndpoint = "OTEL_EXPORTER_OTLP_ENDPOINT"
+
+	// EnvOTLPTracesEndpoint is the traces-specific OTLP/HTTP URL. When set it
+	// wins over EnvOTLPEndpoint and is used as-is (OTel spec: per-signal
+	// endpoint URLs are not modified).
+	EnvOTLPTracesEndpoint = "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"
+
+	// EnvOTLPLogsEndpoint is the logs-specific OTLP/HTTP URL; same rule as
+	// EnvOTLPTracesEndpoint.
+	EnvOTLPLogsEndpoint = "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"
+
+	// TracesPath and LogsPath are the OTLP/HTTP signal paths (OTLP spec,
+	// "OTLP/HTTP Request").
+	TracesPath = "/v1/traces"
+	LogsPath   = "/v1/logs"
 
 	// ServiceName is the resource service.name reported on every span and
 	// audit LogRecord (-> otel_logs.ServiceName, the PRIMARY KEY).
@@ -92,7 +112,7 @@ func Setup(ctx context.Context, build string) (*sdklog.LoggerProvider, ShutdownF
 
 	// --- trace pipeline ---
 	traceOpts := []otlptracehttp.Option{}
-	if ep := env.String(EnvOTLPEndpoint, ""); ep != "" {
+	if ep, ok := endpointURL(EnvOTLPTracesEndpoint, TracesPath); ok {
 		traceOpts = append(traceOpts, otlptracehttp.WithEndpointURL(ep))
 	}
 	traceExp, err := otlptracehttp.New(ctx, traceOpts...)
@@ -111,7 +131,7 @@ func Setup(ctx context.Context, build string) (*sdklog.LoggerProvider, ShutdownF
 
 	// --- logs pipeline (audit plane) ---
 	logOpts := []otlploghttp.Option{}
-	if ep := env.String(EnvOTLPEndpoint, ""); ep != "" {
+	if ep, ok := endpointURL(EnvOTLPLogsEndpoint, LogsPath); ok {
 		logOpts = append(logOpts, otlploghttp.WithEndpointURL(ep))
 	}
 	logExp, err := otlploghttp.New(ctx, logOpts...)
@@ -137,4 +157,48 @@ func Setup(ctx context.Context, build string) (*sdklog.LoggerProvider, ShutdownF
 	}
 
 	return lp, shutdown, nil
+}
+
+// endpointURL is the URL one signal's exporter posts to, and whether one is
+// configured at all (if not, the exporter keeps its own default).
+//
+// The signal-specific variable (signalEnv), when set, is returned verbatim.
+// Without this branch the WithEndpointURL option built from the base variable
+// would override it, since exporter options take precedence over the
+// environment. Otherwise OTEL_EXPORTER_OTLP_ENDPOINT goes through
+// signalEndpointURL.
+func endpointURL(signalEnv, signalPath string) (string, bool) {
+	if ep := env.String(signalEnv, ""); ep != "" {
+		return ep, true
+	}
+	if ep := env.String(EnvOTLPEndpoint, ""); ep != "" {
+		return signalEndpointURL(ep, signalPath), true
+	}
+	return "", false
+}
+
+// signalEndpointURL turns the shared OTLP base URL into one signal's URL.
+//
+// WHY (snowplow#596). Both exporters' WithEndpointURL take the URL literally.
+// otlptracehttp (since v1.45.0) sets an empty path to "/", and otlploghttp
+// v0.21.0 records the empty path as explicitly set, so neither appends its
+// default signal path. With the platform's bare base,
+// http://$(HOST_IP):4318, every span batch AND every audit LogRecord would
+// POST to "/" and the collector answers 404. An empty or "/" path therefore
+// gets signalPath, as the OTLP spec appends it to the base endpoint. A
+// non-root path is kept as-is, so an operator who already wrote the full
+// signal URL is not double-suffixed (same rule as snowplow's
+// otelresource.SignalEndpointURL, alert-provider and access-review).
+//
+// An unparseable or host-less value is returned unchanged; the exporter
+// reports it.
+func signalEndpointURL(raw, signalPath string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return raw
+	}
+	if u.Path == "" || u.Path == "/" {
+		u.Path = signalPath
+	}
+	return u.String()
 }
