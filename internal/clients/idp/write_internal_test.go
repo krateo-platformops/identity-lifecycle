@@ -58,3 +58,16 @@ func TestUserWritesReportWhatWasSent(t *testing.T) {
 		check(t, w, err, Write{Method: http.MethodPost, Status: http.StatusBadGateway}, true)
 	})
 }
+
+// IL5: a request that cannot be built was never sent, so its Write is zero:
+// no method to record.
+func TestUnbuildableRequestReportsNothingSent(t *testing.T) {
+	_, kc := newFakeKeycloak(t, keycloakUser{ID: testUserID, Username: testUsername, Enabled: true})
+	w, err := kc.do(context.Background(), "tok", "BAD METHOD", "http://example.invalid/")
+	if err == nil {
+		t.Fatal("an invalid method built a request")
+	}
+	if w.Sent() || w != (Write{}) {
+		t.Fatalf("Write = %+v for a request that was never built", w)
+	}
+}

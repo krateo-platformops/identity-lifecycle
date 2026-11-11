@@ -208,7 +208,7 @@ a failed de-provisioning step is what an auditor looks for. Records go out when
 | `revoke.binding` | delete a RoleBinding / ClusterRoleBinding of the user | `delete` | the binding | `grant revoked`, `grant revocation failed` |
 | `revoke.identity` | delete a downstream identity CR of the user | `delete` | the identity CR | `identity deleted`, `identity deletion failed` |
 | `membership.join` | IdP `PUT /users/{id}/groups/{gid}` | `put` | the GroupMembership + `server.address` | `membership added`, `membership add failed` |
-| `membership.leave` | IdP `DELETE /users/{id}/groups/{gid}` | `delete` | same | `membership removed`, `membership removal failed`, `membership not found` (IdP 404: done, recorded as answered) |
+| `membership.leave` | IdP `DELETE /users/{id}/groups/{gid}` | `delete` | same | `membership removed`, `membership removal failed` |
 
 - **Actor.** `user.name` is the controller's own ServiceAccount,
   `system:serviceaccount:<ns>:<name>`, actor class `controller`. The chart
@@ -219,7 +219,18 @@ a failed de-provisioning step is what an auditor looks for. Records go out when
   `krateo.audit.affected_user.name`, never in `user.name` or the body.
 - **Outcome.** An IdP write takes the provider's answer at the protocol level:
   only a 2xx is `success`. A write that fails before reaching the wire (no
-  token, user gone) is a `failure` with no status code.
+  token, user gone) is a `failure` with the verb the site performs and neither
+  `http.request.method` nor a status code: the method is on a record only when
+  the request was sent. A leave the IdP answers 404 is not a removal (the
+  membership was not in effect): it is not recorded, emits no `left` Event,
+  and counts `already_applied`.
+- **Sessions.** `sessionsRevocation` is `Revoked` only once the back-channel
+  logout itself succeeded (`status.sessionsLoggedOutAt`), never inferred from
+  the account being disabled: a logout that failed after the disable is
+  retried on the next pass, and an account disabled elsewhere is still logged
+  out.
+- **Deletion.** Deleting a UserLifecycle removes its finalizer at once; the
+  grants belong to the user and are left untouched.
 - **Preview.** `krateo.audit.preview` comes from the target Namespace's
   `krateo.io/purpose` label, read from the apiserver (the chart grants `get` on
   `namespaces` for this only). A UserLifecycle and a ClusterRoleBinding are
@@ -227,7 +238,9 @@ a failed de-provisioning step is what an auditor looks for. Records go out when
 - **What is not recorded (AUDIT-7, installer#413).** A reconcile that writes
   nothing, and a write that finds its effect already there, are counted, never
   recorded: `krateo_audit_writes_excluded_total{krateo_action,reason}` on
-  `:8080/metrics`, with `reason` `unchanged` or `already_applied`. Examples of
+  `:8080/metrics`, with `reason` `unchanged`, `already_applied`, or `waiting` (a
+GroupMembership whose user or group is not at the IdP yet: nothing can be
+written, and it is not "unchanged"). Examples of
   the second: an account already disabled, a membership in place, a binding
   already gone. The library's own counters
   (`krateo_audit_records_incomplete_total`,

@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -137,6 +138,7 @@ type external struct {
 	audit      *audit.Emitter
 	excluded   *auditing.Excluded
 	nsReader   client.Reader
+	previews   *auditing.Previews // the preview key, memoized for this reconcile
 	tracer     trace.Tracer
 }
 
@@ -190,14 +192,14 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 		cr.Status.Phase = groupmembershipv1alpha1.PhaseWaitingForUser
 		cr.SetConditions(notReady(groupmembershipv1alpha1.ReasonUserNotFound,
 			fmt.Sprintf("user %q does not exist in realm %q yet (e.g. before the first login); retried every poll", username, realm)))
-		e.excluded.Add(ctx, auditing.ActionReconcile, auditing.ReasonUnchanged, 1)
+		e.excluded.Add(ctx, auditing.ActionReconcile, auditing.ReasonWaiting, 1)
 		return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: true}, nil
 
 	case m.GroupID == "":
 		cr.Status.Phase = groupmembershipv1alpha1.PhaseWaitingForGroup
 		cr.SetConditions(notReady(groupmembershipv1alpha1.ReasonGroupNotFound,
 			fmt.Sprintf("group %q does not exist in realm %q yet; retried every poll", group, realm)))
-		e.excluded.Add(ctx, auditing.ActionReconcile, auditing.ReasonUnchanged, 1)
+		e.excluded.Add(ctx, auditing.ActionReconcile, auditing.ReasonWaiting, 1)
 		return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: true}, nil
 
 	case !m.Member:
@@ -270,9 +272,14 @@ func (e *external) Delete(ctx context.Context, mg resource.Managed) error {
 		e.emitIdP(ctx, cr, auditActionLeaveGroup, "delete", w, err)
 		return fmt.Errorf("cannot remove user from group: %w", err)
 	}
-	if !w.Sent() {
+	if !w.Sent() || w.Status == http.StatusNotFound {
+		// No user, no group, or the IdP answered 404 to the DELETE (the user
+		// or the group went away in between): the membership is not in
+		// effect, so nothing was removed. Not recorded, counted; and no
+		// "left" Event, so the log, the Event and the trail agree.
 		e.excluded.Add(ctx, auditActionLeaveGroup, auditing.ReasonAlreadyApplied, 1)
-		return nil // no user or no group: no membership
+		e.log.Info("Membership already absent at the identity provider")
+		return nil
 	}
 
 	msg := fmt.Sprintf("removed user %q from group %q at the identity provider", username, group)

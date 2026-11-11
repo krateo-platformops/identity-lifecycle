@@ -87,7 +87,11 @@ func New(t testing.TB, logger otellog.Logger) *Harness {
 	}
 	h.Tracer = sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(h.Spans)).Tracer("test")
 	h.Emitter = auditing.NewEmitter(logger, Actor, h.MP)
-	h.Excluded = auditing.NewExcluded(h.MP)
+	x, err := auditing.NewExcluded(h.MP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Excluded = x
 	return h
 }
 

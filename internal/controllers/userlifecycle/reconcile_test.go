@@ -1,0 +1,253 @@
+package userlifecycle
+
+import (
+	"context"
+	"errors"
+	"sync/atomic"
+	"testing"
+
+	"github.com/krateo-platformops/audit"
+	at "github.com/krateo-platformops/identity-lifecycle/internal/auditing/auditingtest"
+	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	userlifecyclev1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/userlifecycle/v1alpha1"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
+	"github.com/krateo-platformops/provider-runtime/pkg/reconciler"
+	"github.com/krateo-platformops/provider-runtime/pkg/resource"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+)
+
+// These tests drive the REAL provider-runtime Reconciler (v1.8.2, the version
+// this module builds with) over the fake apiserver: the order of Observe,
+// Update and Delete, the finalizer, and the status the runtime writes back
+// between passes are the runtime's own.
+
+type stubMgr struct {
+	manager.Manager
+	c client.Client
+	s *runtime.Scheme
+}
+
+func (m stubMgr) GetClient() client.Client   { return m.c }
+func (m stubMgr) GetScheme() *runtime.Scheme { return m.s }
+
+// freshConnector hands the runtime a fresh external per reconcile, as
+// Connect does in the controller.
+type freshConnector struct{ e *external }
+
+func (c freshConnector) Connect(context.Context, resource.Managed) (reconciler.ExternalClient, error) {
+	e := *c.e
+	e.previews = nil
+	return &e, nil
+}
+
+type reconcileFixture struct {
+	*auditFixture
+	r   *reconciler.Reconciler
+	key types.NamespacedName
+}
+
+func newReconcileFixture(t *testing.T, gw idp.Gateway, funcs *interceptor.Funcs, cr *userlifecyclev1alpha1.UserLifecycle) *reconcileFixture {
+	t.Helper()
+	f := newAuditFixture(t, nil, gw, funcs)
+	cr.UID, cr.Generation = "", 0
+	if err := f.e.kube.Create(context.Background(), cr); err != nil {
+		t.Fatal(err)
+	}
+	r := reconciler.NewReconciler(stubMgr{c: f.e.kube, s: f.e.kube.Scheme()},
+		resource.ManagedKind(userlifecyclev1alpha1.UserLifecycleGroupVersionKind),
+		reconciler.WithExternalConnecter(freshConnector{f.e}))
+	return &reconcileFixture{auditFixture: f, r: r, key: types.NamespacedName{Name: cr.Name}}
+}
+
+func (f *reconcileFixture) pass(t *testing.T) {
+	t.Helper()
+	_, _ = f.r.Reconcile(context.Background(), reconcile.Request{NamespacedName: f.key})
+}
+
+func (f *reconcileFixture) get(t *testing.T) (*userlifecyclev1alpha1.UserLifecycle, error) {
+	t.Helper()
+	cr := &userlifecyclev1alpha1.UserLifecycle{}
+	err := f.e.kube.Get(context.Background(), f.key, cr)
+	return cr, err
+}
+
+// UL-delete: deleting a UserLifecycle, whichever state it is in, ends: the
+// finalizer comes off within a few passes, and nothing is written.
+func TestReconcileDeletionEnds(t *testing.T) {
+	for _, state := range []string{userlifecyclev1alpha1.StateActive, userlifecyclev1alpha1.StateDeactivated} {
+		t.Run(state, func(t *testing.T) {
+			cr := deactivated()
+			cr.Spec.State = state
+			f := newReconcileFixture(t, sent(), nil, cr)
+			for i := 0; i < 3; i++ {
+				f.pass(t)
+			}
+			got, err := f.get(t)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := f.e.kube.Delete(context.Background(), got); err != nil {
+				t.Fatal(err)
+			}
+			f.Rec.Reset()
+			for i := 0; i < 5; i++ {
+				f.pass(t)
+			}
+			if _, err := f.get(t); !apierrors.IsNotFound(err) {
+				got, _ := f.get(t)
+				t.Fatalf("UserLifecycle still present after 5 passes (err %v, finalizers %v)", err, got.Finalizers)
+			}
+			if n := len(f.records()); n != 0 {
+				t.Fatalf("the deletion wrote %d records", n)
+			}
+		})
+	}
+}
+
+// flakyLogout disables fine, and fails the first logout (the IdP answers 502).
+type flakyLogout struct {
+	disabled    bool
+	logoutCalls int
+}
+
+func (f *flakyLogout) IsDisabled(context.Context, string) (bool, error) { return f.disabled, nil }
+func (f *flakyLogout) Disable(context.Context, string) (idp.Write, error) {
+	f.disabled = true
+	return idp.Write{Method: "PUT", Status: 204}, nil
+}
+func (f *flakyLogout) Logout(context.Context, string) (idp.Write, error) {
+	f.logoutCalls++
+	if f.logoutCalls == 1 {
+		return idp.Write{Method: "POST", Status: 502}, errors.New("bad gateway")
+	}
+	return idp.Write{Method: "POST", Status: 204}, nil
+}
+
+// IL1: the account disabled, then the logout failed. Sessions are still
+// open, so the status must not say Revoked, and the logout must be retried on
+// a later pass although the account is already disabled. Driven through the
+// real Reconciler, so the status that carries the logout across passes is the
+// one the runtime writes back.
+func TestReconcileRetriesAFailedLogoutAndReportsRevokedOnlyAfter(t *testing.T) {
+	gw := &flakyLogout{}
+	f := newReconcileFixture(t, gw, nil, deactivated())
+
+	f.pass(t) // disable OK, logout 502
+	cr, _ := f.get(t)
+	if gw.logoutCalls != 1 {
+		t.Fatalf("logout calls after the first pass = %d, want 1", gw.logoutCalls)
+	}
+	f.pass(t) // observes: disabled, but sessions not revoked
+	cr, _ = f.get(t)
+	if cr.Status.SessionsRevocation == userlifecyclev1alpha1.SessionsRevocationRevoked || (cr.Status.SessionsRevoked != nil && *cr.Status.SessionsRevoked) ||
+		cr.Status.Phase == userlifecyclev1alpha1.PhaseDeprovisioned {
+		t.Fatalf("after a failed logout: revocation %q, sessionsRevoked %v, phase %q; sessions are still open",
+			cr.Status.SessionsRevocation, cr.Status.SessionsRevoked != nil && *cr.Status.SessionsRevoked, cr.Status.Phase)
+	}
+	for i := 0; i < 3; i++ {
+		f.pass(t)
+	}
+	cr, _ = f.get(t)
+	if gw.logoutCalls != 2 {
+		t.Fatalf("logout calls = %d, want 2 (retried once, then recorded done)", gw.logoutCalls)
+	}
+	if cr.Status.SessionsRevocation != userlifecyclev1alpha1.SessionsRevocationRevoked || cr.Status.SessionsLoggedOutAt == nil ||
+		cr.Status.Phase != userlifecyclev1alpha1.PhaseDeprovisioned {
+		t.Fatalf("after the retried logout: revocation %q, loggedOutAt set %v, phase %q",
+			cr.Status.SessionsRevocation, cr.Status.SessionsLoggedOutAt != nil, cr.Status.Phase)
+	}
+	f.AssertRecords(t, at.Pick(f.records(), auditActionLogout, "post", audit.OutcomeFailure), 1, allBodies)
+	f.AssertRecords(t, at.Pick(f.records(), auditActionLogout, "post", audit.OutcomeSuccess), 1, allBodies)
+	f.AssertRecords(t, at.Pick(f.records(), auditActionDeactivateUser, "put", audit.OutcomeSuccess), 1, allBodies)
+}
+
+// An account someone disabled by hand still gets its sessions logged out.
+func TestReconcileLogsOutAnAccountDisabledElsewhere(t *testing.T) {
+	gw := &flakyLogout{disabled: true, logoutCalls: 1} // the next logout succeeds
+	f := newReconcileFixture(t, gw, nil, deactivated())
+	for i := 0; i < 3; i++ {
+		f.pass(t)
+	}
+	if gw.logoutCalls != 2 {
+		t.Fatalf("an account already disabled was not logged out (logout calls %d)", gw.logoutCalls-1)
+	}
+	cr, _ := f.get(t)
+	if cr.Status.SessionsRevocation != userlifecyclev1alpha1.SessionsRevocationRevoked {
+		t.Fatalf("revocation = %q", cr.Status.SessionsRevocation)
+	}
+}
+
+// Re-activating clears the logout, so a later deactivation logs out anew.
+func TestReactivationClearsTheLogout(t *testing.T) {
+	f := newAuditFixture(t, nil, sent(), nil)
+	cr := deactivated()
+	cr.Spec.State = userlifecyclev1alpha1.StateActive
+	now := metav1.Now()
+	cr.Status.SessionsLoggedOutAt = &now
+	if _, err := f.e.Observe(context.Background(), cr); err != nil {
+		t.Fatal(err)
+	}
+	if cr.Status.SessionsLoggedOutAt != nil {
+		t.Fatal("an active user keeps a recorded logout")
+	}
+}
+
+// IL6: one Namespace read per namespace per reconcile.
+func TestPreviewIsReadOncePerNamespacePerReconcile(t *testing.T) {
+	var nsGets atomic.Int32
+	f := newAuditFixture(t, nil, sent(), &interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*corev1.Namespace); ok {
+				nsGets.Add(1)
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+	cr := deactivated()
+	cr.Spec.TargetNamespaces = []string{at.SandboxNamespace}
+	// two bindings in the sandbox, so one namespace serves several records
+	if err := f.e.kube.Create(context.Background(), &rbacv1.RoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "grant-sandbox-2", Namespace: at.SandboxNamespace},
+		Subjects:   []rbacv1.Subject{{Kind: rbacv1.UserKind, Name: at.Affected}},
+		RoleRef:    rbacv1.RoleRef{Kind: "ClusterRole", Name: "viewer"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.e.Update(context.Background(), cr); err != nil {
+		t.Fatal(err)
+	}
+	inSandbox := 0
+	for _, r := range f.records() {
+		if at.Attrs(r)[audit.KeyNamespace] == at.SandboxNamespace {
+			inSandbox++
+		}
+	}
+	if inSandbox < 2 {
+		t.Fatalf("%d records in the sandbox, want several", inSandbox)
+	}
+	if n := nsGets.Load(); n != 1 {
+		t.Fatalf("%d Namespace reads in one reconcile, want 1 (the sandbox; cluster-scoped targets read none)", n)
+	}
+}
+
+// IL8: a write that never reached the IdP carries no http.request.method.
+func TestMethodOnlyOnIdPWritesThatWereSent(t *testing.T) {
+	gw := sent()
+	gw.disable, gw.disableErr = idp.Write{}, errors.New(upstreamText()) // e.g. no token
+	f := newAuditFixture(t, nil, gw, nil)
+	_ = f.e.Update(context.Background(), deactivated())
+	recs := at.Pick(f.records(), auditActionDeactivateUser, "put", audit.OutcomeFailure)
+	f.AssertRecords(t, recs, 1, allBodies)
+	if _, ok := at.Attrs(recs[0])[audit.KeyHTTPMethod]; ok {
+		t.Fatal("a write that never reached the IdP carries http.request.method")
+	}
+}

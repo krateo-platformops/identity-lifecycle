@@ -31,7 +31,7 @@ import (
 // Identity and Token sentinels.
 
 var allBodies = map[string]bool{
-	bodyJoined: true, bodyJoinFailed: true, bodyLeft: true, bodyLeaveFailed: true, bodyLeaveNotFound: true,
+	bodyJoined: true, bodyJoinFailed: true, bodyLeft: true, bodyLeaveFailed: true,
 }
 
 // sentinelErrors appends the Identity and Token sentinels to every error the
@@ -144,8 +144,12 @@ func TestAuditJoinFailure(t *testing.T) {
 		}
 		recs := at.Pick(f.records(), auditActionJoinGroup, "put", audit.OutcomeFailure)
 		f.AssertRecords(t, recs, 1, allBodies)
-		if _, ok := at.Attrs(recs[0])[audit.KeyHTTPStatusCode]; ok {
+		a := at.Attrs(recs[0])
+		if _, ok := a[audit.KeyHTTPStatusCode]; ok {
 			t.Error("a write that never reached the IdP carries a status code")
+		}
+		if _, ok := a[audit.KeyHTTPMethod]; ok {
+			t.Error("a write that never reached the IdP carries http.request.method")
 		}
 	})
 }
@@ -191,21 +195,76 @@ func TestAuditLeaveFailure(t *testing.T) {
 	f.assertTarget(t, recs[0], "DELETE", "403")
 }
 
-// A 404 on the DELETE: the controller treats it as done, the record keeps
-// the IdP's answer.
-func TestAuditLeaveNotFoundIsRecordedAsAnswered(t *testing.T) {
+// IL4: a 404 on the DELETE means the membership is not in effect (the user
+// or the group went away in between). Nothing was removed: no record, no
+// "left" Event, the exclusion counted. The trail, the log and the Event agree.
+func TestAuditLeaveNotFoundIsAlreadyApplied(t *testing.T) {
 	f := newAuditFixture(t, nil)
+	ev := &events{}
+	f.e.rec = ev
 	f.fk.AddUser(at.Affected)
 	f.fk.AddGroup(testGroup, "")
 	f.fk.Force(idptest.CallLeave, http.StatusNotFound)
 	if err := f.e.Delete(context.Background(), f.cr); err != nil {
 		t.Fatal(err)
 	}
-	recs := at.Pick(f.records(), auditActionLeaveGroup, "delete", audit.OutcomeFailure)
-	f.AssertRecords(t, recs, 1, allBodies)
-	f.assertTarget(t, recs[0], "DELETE", "404")
-	if b := recs[0].Body().AsString(); b != bodyLeaveNotFound {
-		t.Errorf("body = %q, want %q", b, bodyLeaveNotFound)
+	if n := len(f.records()); n != 0 {
+		t.Fatalf("%d records for a membership that was not in effect", n)
+	}
+	if n := f.ExcludedCount(t, auditActionLeaveGroup, auditing.ReasonAlreadyApplied); n != 1 {
+		t.Fatalf("excluded{membership.leave,already_applied} = %d, want 1", n)
+	}
+	if ev.has(reasonGroupLeft) {
+		t.Fatal("a GroupLeft Event for a membership that was not removed")
+	}
+}
+
+// The "left" Event goes with a recorded removal.
+func TestLeftEventGoesWithTheRecord(t *testing.T) {
+	f := newAuditFixture(t, nil)
+	ev := &events{}
+	f.e.rec = ev
+	f.member()
+	if err := f.e.Delete(context.Background(), f.cr); err != nil {
+		t.Fatal(err)
+	}
+	if !ev.has(reasonGroupLeft) || len(at.Pick(f.records(), auditActionLeaveGroup, "delete", audit.OutcomeSuccess)) != 1 {
+		t.Fatal("a removal must carry both the GroupLeft Event and its record")
+	}
+}
+
+// events captures the Kubernetes Events a controller emits.
+type events struct{ reasons []plumbingevent.Reason }
+
+func (e *events) Event(_ runtime.Object, ev plumbingevent.Event) {
+	e.reasons = append(e.reasons, ev.Reason)
+}
+func (e *events) has(r plumbingevent.Reason) bool {
+	for _, x := range e.reasons {
+		if x == r {
+			return true
+		}
+	}
+	return false
+}
+
+// IL3: waiting for the user or the group is not an unchanged reconcile.
+func TestAuditWaitingIsNotCountedAsUnchanged(t *testing.T) {
+	for name, setup := range map[string]func(f *auditFixture){
+		"no user":  func(f *auditFixture) { f.fk.AddGroup(testGroup, "") },
+		"no group": func(f *auditFixture) { f.fk.AddUser(at.Affected) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newAuditFixture(t, nil)
+			setup(f)
+			observe(t, f.e, f.cr)
+			if n := f.ExcludedCount(t, auditing.ActionReconcile, auditing.ReasonUnchanged); n != 0 {
+				t.Fatalf("excluded{reconcile,unchanged} = %d while waiting", n)
+			}
+			if n := f.ExcludedCount(t, auditing.ActionReconcile, auditing.ReasonWaiting); n != 1 {
+				t.Fatalf("excluded{reconcile,waiting} = %d, want 1", n)
+			}
+		})
 	}
 }
 
@@ -273,7 +332,7 @@ func TestRecordsPassAuditschema(t *testing.T) {
 			f.fk.AddGroup(testGroup, "")
 			f.fk.Force(idptest.CallLeave, http.StatusNotFound)
 			_ = f.e.Delete(ctx, f.cr)
-		}, 1},
+		}, 0},
 	}
 	want := 0
 	for _, s := range scenarios {

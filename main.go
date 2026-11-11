@@ -131,6 +131,12 @@ func main() {
 	}
 	defer func() { _ = mp.Shutdown(context.Background()) }()
 
+	excluded, err := auditing.NewExcluded(mp)
+	if err != nil {
+		log.Error(err, "Cannot setup the audit metrics")
+		os.Exit(1)
+	}
+
 	// Schema v1, writer class controller: every record names this
 	// controller's ServiceAccount (downward API) as its actor.
 	var auditEmitter *audit.Emitter
@@ -154,7 +160,7 @@ func main() {
 			Timeout: *timeout,
 		},
 		Audit:    auditEmitter,
-		Excluded: auditing.NewExcluded(mp),
+		Excluded: excluded,
 	}); err != nil {
 		log.Error(err, "Cannot setup controllers")
 		os.Exit(1)

@@ -93,8 +93,7 @@ func (k *Keycloak) Join(ctx context.Context, username, group string) (Membership
 		return m, Write{}, nil // idempotent
 	}
 
-	w := Write{Method: http.MethodPut}
-	w.Status, err = k.do(ctx, tok, w.Method, k.membershipURI(m.UserID, m.GroupID))
+	w, err := k.do(ctx, tok, http.MethodPut, k.membershipURI(m.UserID, m.GroupID))
 	if err != nil {
 		return m, w, err
 	}
@@ -128,8 +127,7 @@ func (k *Keycloak) Leave(ctx context.Context, username, group string) (Write, er
 		return Write{}, nil // no group, no membership
 	}
 
-	w := Write{Method: http.MethodDelete}
-	w.Status, err = k.do(ctx, tok, w.Method, k.membershipURI(usr.ID, grp.ID))
+	w, err := k.do(ctx, tok, http.MethodDelete, k.membershipURI(usr.ID, grp.ID))
 	if err != nil {
 		return w, err
 	}
@@ -255,20 +253,25 @@ func (k *Keycloak) baseURL() string {
 	return strings.TrimSuffix(k.opts.BaseURL, "/")
 }
 
-// do sends a body-less admin request and returns the response status code.
-func (k *Keycloak) do(ctx context.Context, tok, method, uri string) (int, error) {
+// do sends a body-less admin request and returns the Write it sent: the
+// method, set only once the request is built (a request that cannot be built
+// was never sent), and the status the provider answered (0 on a transport
+// error).
+func (k *Keycloak) do(ctx context.Context, tok, method, uri string) (Write, error) {
 	req, err := http.NewRequestWithContext(ctx, method, uri, nil)
 	if err != nil {
-		return 0, err
+		return Write{}, err
 	}
 	req.Header.Set("Authorization", "Bearer "+tok)
 
+	w := Write{Method: method}
 	res, err := k.http.Do(req)
 	if err != nil {
-		return 0, err
+		return w, err
 	}
 	defer res.Body.Close()
-	return res.StatusCode, nil
+	w.Status = res.StatusCode
+	return w, nil
 }
 
 // getJSON sends an admin GET and decodes a 200 answer into out.

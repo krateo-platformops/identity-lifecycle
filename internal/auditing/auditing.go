@@ -7,6 +7,7 @@ package auditing
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 
 	"github.com/krateo-platformops/audit"
@@ -72,6 +73,11 @@ const (
 	// (an account already disabled, a membership already in place, an
 	// object already deleted), so it changed nothing.
 	ReasonAlreadyApplied = "already_applied"
+	// ReasonWaiting: the reconcile can write nothing yet, because what it
+	// would write to does not exist (a GroupMembership whose user or group
+	// is not at the identity provider yet). Not "unchanged": the desired
+	// state is not in effect, it is waiting.
+	ReasonWaiting = "waiting"
 )
 
 // ActionReconcile is the krateo.action label of a whole reconcile that wrote
@@ -82,16 +88,18 @@ const ActionReconcile = "reconcile"
 type Excluded struct{ c metric.Int64Counter }
 
 // NewExcluded registers the counter on mp (the global MeterProvider when nil).
-func NewExcluded(mp metric.MeterProvider) *Excluded {
+// It fails when the counter cannot be registered: a controller that cannot
+// count its exclusions must not run as if it could.
+func NewExcluded(mp metric.MeterProvider) (*Excluded, error) {
 	if mp == nil {
 		mp = otel.GetMeterProvider()
 	}
 	c, err := mp.Meter("github.com/krateo-platformops/identity-lifecycle/auditing").Int64Counter(MetricExcluded,
 		metric.WithDescription("Writes the AUDIT-7 predicate keeps out of the audit trail, by krateo.action and reason."))
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("cannot register %s: %w", MetricExcluded, err)
 	}
-	return &Excluded{c: c}
+	return &Excluded{c: c}, nil
 }
 
 // Add counts n excluded writes of action for reason.
@@ -168,4 +176,25 @@ func IdPOutcome(w idp.Write, err error) (string, int) {
 		return audit.OutcomeSuccess, w.Status
 	}
 	return audit.OutcomeFailure, w.Status
+}
+
+// Previews memoizes Preview per namespace. Use one per reconcile (it lives on
+// the per-reconcile external): a pass that writes many records in one
+// namespace reads its Namespace once. A failed read (PreviewUnknown) is not
+// memoized, so the next record retries it. The zero value is ready to use.
+type Previews struct{ m map[string]audit.Preview }
+
+// Get is Preview, memoized.
+func (p *Previews) Get(ctx context.Context, r client.Reader, namespace string) audit.Preview {
+	if v, ok := p.m[namespace]; ok {
+		return v
+	}
+	v := Preview(ctx, r, namespace)
+	if v != audit.PreviewUnknown {
+		if p.m == nil {
+			p.m = map[string]audit.Preview{}
+		}
+		p.m[namespace] = v
+	}
+	return v
 }

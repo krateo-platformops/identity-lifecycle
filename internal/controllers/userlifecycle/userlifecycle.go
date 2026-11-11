@@ -11,6 +11,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/krateo-platformops/provider-runtime/pkg/logging"
+	"github.com/krateo-platformops/provider-runtime/pkg/meta"
 	"github.com/krateo-platformops/provider-runtime/pkg/ratelimiter"
 	"github.com/krateo-platformops/provider-runtime/pkg/reconciler"
 	"github.com/krateo-platformops/provider-runtime/pkg/resource"
@@ -167,6 +168,7 @@ type external struct {
 	audit      *audit.Emitter     // OTLP AuditEvent system of record (D19a); nil => no-op
 	excluded   *auditing.Excluded // writes the AUDIT-7 predicate keeps out of the trail
 	nsReader   client.Reader      // uncached Namespace reads, for the records' preview key
+	previews   *auditing.Previews // the preview key, memoized for this reconcile
 	tracer     trace.Tracer       // reconcile spans that carry TraceId/SpanId onto audit records
 }
 
@@ -212,7 +214,21 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 		return reconciler.ExternalObservation{}, errNotUserLifecycle
 	}
 
+	// Being deleted: the grants belong to the user, not to this CR, so there
+	// is nothing to delete downstream. Report the external state as gone, so
+	// the runtime removes the finalizer instead of calling Delete on every
+	// requeue (which kept the CR, and its finalizer, forever). Nothing is
+	// written or counted.
+	if meta.WasDeleted(cr) {
+		e.log.Info("UserLifecycle removed, downstream grants left untouched", "username", cr.Spec.Username)
+		e.rec.Event(cr, plumbingevent.Normal(reasonLifecycleRemoved, actionDeactivateUser,
+			fmt.Sprintf("lifecycle tracking removed for user %q, downstream grants left untouched", cr.Spec.Username)))
+		return reconciler.ExternalObservation{ResourceExists: false}, nil
+	}
+
 	if cr.Spec.State != userlifecyclev1alpha1.StateDeactivated {
+		// Active (again): a later deactivation must log the sessions out anew.
+		cr.Status.SessionsLoggedOutAt = nil
 		cr.Status.Phase = userlifecyclev1alpha1.PhaseActive
 		cr.SetConditions(commonv1.Available().WithMessage("user is active"))
 		e.excluded.Add(ctx, auditing.ActionReconcile, auditing.ReasonUnchanged, 1)
@@ -236,21 +252,26 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 	// identityProvider hook the NopGateway reports the account disabled, so
 	// SessionsRevoked stays true (backward compatible) but the distinct
 	// `Skipped` outcome surfaces that NO session was revoked by this
-	// controller (revocation happens out-of-band).
+	// controller (revocation happens out-of-band). With a hook, sessions are
+	// Revoked only once the logout itself is recorded as done
+	// (status.sessionsLoggedOutAt): a disabled account says nothing about
+	// sessions still open, e.g. when the logout failed after the disable.
 	revocation := userlifecyclev1alpha1.SessionsRevocationSkipped
+	sessionsDone := disabled
 	if cr.Spec.IdentityProvider != nil {
 		revocation = userlifecyclev1alpha1.SessionsRevocationPending
-		if disabled {
+		sessionsDone = disabled && cr.Status.SessionsLoggedOutAt != nil
+		if sessionsDone {
 			revocation = userlifecyclev1alpha1.SessionsRevocationRevoked
 		}
 	}
 
 	remaining := found.count()
 	cr.Status.RemainingGrants = ptr.To(remaining)
-	cr.Status.SessionsRevoked = ptr.To(disabled)
+	cr.Status.SessionsRevoked = ptr.To(sessionsDone)
 	cr.Status.SessionsRevocation = revocation
 
-	if remaining == 0 && disabled {
+	if remaining == 0 && sessionsDone {
 		cr.Status.Phase = userlifecyclev1alpha1.PhaseDeprovisioned
 		if cr.Status.DeprovisionedAt == nil {
 			now := metav1.Now()
@@ -328,7 +349,16 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 			e.excluded.Add(ctx, auditActionDeactivateUser, auditing.ReasonAlreadyApplied, 1)
 		}
 
-		w, err = e.gw.Logout(ctx, username)
+	}
+
+	// The back-channel logout, until it is recorded as done: whether or not
+	// the account was disabled by this pass, so a logout that failed after
+	// the disable is retried. Recorded done (status.sessionsLoggedOutAt, which
+	// the runtime writes after Update) only once the call succeeded, or the
+	// provider reported no account, hence no session. Only with a hook: the
+	// NopGateway logs nobody out.
+	if cr.Spec.IdentityProvider != nil && cr.Status.SessionsLoggedOutAt == nil {
+		w, err := e.gw.Logout(ctx, username)
 		if err != nil {
 			e.emitIdP(ctx, cr, auditActionLogout, "post", w, err)
 			return fmt.Errorf("cannot fire back-channel logout: %w", err)
@@ -340,6 +370,7 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 		} else {
 			e.excluded.Add(ctx, auditActionLogout, auditing.ReasonAlreadyApplied, 1)
 		}
+		cr.Status.SessionsLoggedOutAt = ptr.To(metav1.Now())
 	}
 
 	// 2. Revoke every grant still bound to the user. Each delete is one
@@ -418,17 +449,13 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 	return nil
 }
 
-// Delete is called when the UserLifecycle CR itself is deleted: the grants
-// belong to the user, not to this CR, so nothing downstream is touched. No
-// write, so no audit record: the CR's own deletion is the apiserver's.
+// Delete has nothing to do: the grants belong to the user, not to this CR,
+// and Observe reports a deleting UserLifecycle as gone, so the runtime does
+// not call Delete. No write, so no audit record.
 func (e *external) Delete(ctx context.Context, mg resource.Managed) error {
-	cr, ok := mg.(*userlifecyclev1alpha1.UserLifecycle)
-	if !ok {
+	if _, ok := mg.(*userlifecyclev1alpha1.UserLifecycle); !ok {
 		return errNotUserLifecycle
 	}
-	e.log.Info("UserLifecycle removed, downstream grants left untouched", "username", cr.Spec.Username)
-	e.rec.Event(cr, plumbingevent.Normal(reasonLifecycleRemoved, actionDeactivateUser,
-		fmt.Sprintf("lifecycle tracking removed for user %q, downstream grants left untouched", cr.Spec.Username)))
 	return nil
 }
 

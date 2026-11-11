@@ -2,8 +2,6 @@ package groupmembership
 
 import (
 	"context"
-	"net/http"
-	"strings"
 
 	"github.com/krateo-platformops/audit"
 	groupmembershipv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/groupmembership/v1alpha1"
@@ -31,14 +29,15 @@ const (
 
 // Closed-set record bodies.
 const (
-	bodyJoined        = "membership added"
-	bodyJoinFailed    = "membership add failed"
-	bodyLeft          = "membership removed"
-	bodyLeaveFailed   = "membership removal failed"
-	bodyLeaveNotFound = "membership not found"
+	bodyJoined      = "membership added"
+	bodyJoinFailed  = "membership add failed"
+	bodyLeft        = "membership removed"
+	bodyLeaveFailed = "membership removal failed"
 )
 
-func body(action, outcome string, status int) string {
+// body is the closed-set text of a record. A leave the IdP answered 404 is
+// not recorded at all (the membership was not in effect: already_applied).
+func body(action, outcome string) string {
 	switch {
 	case action == auditActionJoinGroup && outcome == audit.OutcomeSuccess:
 		return bodyJoined
@@ -46,28 +45,27 @@ func body(action, outcome string, status int) string {
 		return bodyJoinFailed
 	case outcome == audit.OutcomeSuccess:
 		return bodyLeft
-	case status == http.StatusNotFound:
-		// The provider answered 404: the user or the group went away in
-		// between. The controller treats it as done; the record keeps the
-		// provider's answer.
-		return bodyLeaveNotFound
 	}
 	return bodyLeaveFailed
 }
 
 // emitIdP records a write sent to the identity provider (or attempted: a
-// failure before the wire is still recorded, with no status code). The
+// failure before the wire is still recorded, with the verb the site performs
+// and neither a method nor a status code). The
 // record names the GroupMembership reconciled (object_ref) and the provider's
 // host (server.address).
 func (e *external) emitIdP(ctx context.Context, cr *groupmembershipv1alpha1.GroupMembership, action, verb string, w idp.Write, err error) {
 	outcome, status := auditing.IdPOutcome(w, err)
 	preview := audit.PreviewUnknown
 	if e.audit != nil {
-		preview = auditing.Preview(ctx, e.nsReader, cr.Namespace)
+		if e.previews == nil {
+			e.previews = &auditing.Previews{}
+		}
+		preview = e.previews.Get(ctx, e.nsReader, cr.Namespace)
 	}
 	gvk := groupmembershipv1alpha1.GroupMembershipGroupVersionKind
 	e.audit.Emit(ctx, audit.Event{
-		Message:          body(action, outcome, status),
+		Message:          body(action, outcome),
 		AffectedUser:     cr.Spec.Username,
 		Namespace:        cr.Namespace,
 		Group:            gvk.Group,
@@ -81,7 +79,7 @@ func (e *external) emitIdP(ctx context.Context, cr *groupmembershipv1alpha1.Grou
 		ServerAddress:    e.idpAddress,
 		Action:           action,
 		Verb:             verb,
-		HTTPMethod:       strings.ToUpper(verb),
+		HTTPMethod:       w.Method, // only when the request was sent
 		StatusCode:       status,
 		Outcome:          outcome,
 	})

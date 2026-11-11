@@ -2,7 +2,6 @@ package userlifecycle
 
 import (
 	"context"
-	"strings"
 
 	"github.com/krateo-platformops/audit"
 	userlifecyclev1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/userlifecycle/v1alpha1"
@@ -50,16 +49,20 @@ type objectRef struct {
 }
 
 // preview reads the namespace's preview label, only when there is a trail to
-// write it to.
+// write it to, once per namespace per reconcile.
 func (e *external) preview(ctx context.Context, namespace string) audit.Preview {
 	if e.audit == nil {
 		return audit.PreviewUnknown
 	}
-	return auditing.Preview(ctx, e.nsReader, namespace)
+	if e.previews == nil {
+		e.previews = &auditing.Previews{}
+	}
+	return e.previews.Get(ctx, e.nsReader, namespace)
 }
 
 // emitIdP records a write sent to the identity provider (or attempted: a
-// failure before the wire is still recorded, with no status code). The
+// failure before the wire is still recorded, with the verb the site performs
+// and neither a method nor a status code). The
 // record names the UserLifecycle reconciled (object_ref) and the provider's
 // host (server.address).
 func (e *external) emitIdP(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, action, verb string, w idp.Write, err error) {
@@ -80,7 +83,7 @@ func (e *external) emitIdP(ctx context.Context, cr *userlifecyclev1alpha1.UserLi
 		ServerAddress:    e.idpAddress,
 		Action:           action,
 		Verb:             verb,
-		HTTPMethod:       strings.ToUpper(verb),
+		HTTPMethod:       w.Method, // only when the request was sent
 		StatusCode:       status,
 		Outcome:          outcome,
 	})

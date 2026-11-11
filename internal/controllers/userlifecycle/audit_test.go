@@ -85,7 +85,7 @@ type auditFixture struct {
 func newAuditFixture(t *testing.T, logger otellog.Logger, gw idp.Gateway, funcs *interceptor.Funcs) *auditFixture {
 	t.Helper()
 	scheme := runtime.NewScheme()
-	for _, add := range []func(*runtime.Scheme) error{rbacv1.AddToScheme, corev1.AddToScheme} {
+	for _, add := range []func(*runtime.Scheme) error{rbacv1.AddToScheme, corev1.AddToScheme, userlifecyclev1alpha1.SchemeBuilder.AddToScheme} {
 		if err := add(scheme); err != nil {
 			t.Fatal(err)
 		}
@@ -98,7 +98,7 @@ func newAuditFixture(t *testing.T, logger otellog.Logger, gw idp.Gateway, funcs 
 			RoleRef:    rbacv1.RoleRef{Kind: "ClusterRole", Name: "viewer"},
 		}
 	}
-	b := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+	b := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&userlifecyclev1alpha1.UserLifecycle{}).WithObjects(
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: at.SandboxNamespace,
 			Labels: map[string]string{auditing.PreviewLabel: auditing.PreviewLabelValue}}},
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant-b"}},

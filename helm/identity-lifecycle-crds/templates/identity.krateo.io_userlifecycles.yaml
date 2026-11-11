@@ -237,6 +237,16 @@ spec:
                   RemainingGrants: number of grants (RoleBindings, ClusterRoleBindings,
                   identity custom resources) still bound to the user.
                 type: integer
+              sessionsLoggedOutAt:
+                description: |-
+                  SessionsLoggedOutAt: when the back-channel logout of the user's
+                  sessions completed at the identity provider (or it reported no account,
+                  so no session). Set only by the controller, after the logout call
+                  succeeded; sessionsRevocation is Revoked only once it is set, never
+                  inferred from the account being disabled. Cleared when the user is
+                  active again.
+                format: date-time
+                type: string
               sessionsRevocation:
                 description: |-
                   SessionsRevocation: how the identity-provider session revocation step

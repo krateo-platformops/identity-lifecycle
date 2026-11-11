@@ -21,7 +21,11 @@ func TestExcludedIsServedOnTheMetricsRegistry(t *testing.T) {
 	}
 	defer func() { _ = mp.Shutdown(context.Background()) }()
 
-	NewExcluded(mp).Add(context.Background(), ActionReconcile, ReasonUnchanged, 2)
+	x, err := NewExcluded(mp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x.Add(context.Background(), ActionReconcile, ReasonUnchanged, 2)
 
 	mfs, err := reg.Gather()
 	if err != nil {
