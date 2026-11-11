@@ -197,7 +197,7 @@ de-provisioning.
 
 Every write the controllers make is one OTLP audit record, on
 [`krateo-platformops/audit`](https://github.com/krateo-platformops/audit)
-v0.5.0, schema v1, writer class `controller`. A failed write gets a record too:
+v0.6.0, schema v1, writer class `controller`. A failed write gets a record too:
 a failed de-provisioning step is what an auditor looks for. Records go out when
 `OTEL_ENABLED` is set; the collector routes them to `krateo_audit`.
 
