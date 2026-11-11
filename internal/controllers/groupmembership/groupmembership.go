@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/krateo-platformops/audit"
 	groupmembershipv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/groupmembership/v1alpha1"
+	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
 	plumbingevent "github.com/krateo-platformops/plumbing/kubeutil/event"
@@ -41,12 +43,6 @@ const (
 	actionLeaveGroup plumbingevent.Action = "LeaveGroup"
 )
 
-// Canonical krateo.action logical verbs stamped on the OTLP AuditEvent (D19a).
-const (
-	auditActionJoinGroup  = "membership.join"
-	auditActionLeaveGroup = "membership.leave"
-)
-
 const tracerName = "github.com/krateo-platformops/identity-lifecycle/internal/controllers/groupmembership"
 
 // Setup adds a controller that reconciles GroupMembership managed resources.
@@ -63,11 +59,12 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 	r := reconciler.NewReconciler(mgr,
 		resource.ManagedKind(groupmembershipv1alpha1.GroupMembershipGroupVersionKind),
 		reconciler.WithExternalConnecter(&connector{
-			kube:   mgr.GetClient(),
-			log:    log,
-			rec:    plumbingevent.NewAPIRecorder(recorder),
-			audit:  o.Audit,
-			tracer: otel.Tracer(tracerName),
+			kube:     mgr.GetClient(),
+			log:      log,
+			rec:      plumbingevent.NewAPIRecorder(recorder),
+			audit:    o.Audit,
+			excluded: o.Excluded,
+			tracer:   otel.Tracer(tracerName),
 		}),
 		reconciler.WithPollInterval(o.Controller.PollInterval),
 		reconciler.WithLogger(log),
@@ -83,11 +80,12 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 }
 
 type connector struct {
-	kube   client.Client
-	log    logging.Logger
-	rec    plumbingevent.Recorder
-	audit  *audit.Emitter // OTLP AuditEvent system of record (D19a); nil => no-op
-	tracer trace.Tracer
+	kube     client.Client
+	log      logging.Logger
+	rec      plumbingevent.Recorder
+	audit    *audit.Emitter     // OTLP AuditEvent system of record (D19a); nil => no-op
+	excluded *auditing.Excluded // writes the AUDIT-7 predicate keeps out of the trail
+	tracer   trace.Tracer
 }
 
 func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconciler.ExternalClient, error) {
@@ -118,19 +116,25 @@ func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconcile
 			ClientSecret: clientSecret,
 			Insecure:     hook.Insecure,
 		}),
-		log:    c.log.WithValues("name", cr.Name, "namespace", cr.Namespace, "username", cr.Spec.Username, "group", cr.Spec.Group),
-		rec:    c.rec,
-		audit:  c.audit,
-		tracer: c.tracer,
+		idpAddress: hook.BaseURL,
+		log:        c.log.WithValues("name", cr.Name, "namespace", cr.Namespace, "username", cr.Spec.Username, "group", cr.Spec.Group),
+		rec:        c.rec,
+		audit:      c.audit,
+		excluded:   c.excluded,
+		tracer:     c.tracer,
 	}, nil
 }
 
 type external struct {
-	gw     idp.GroupGateway
-	log    logging.Logger
-	rec    plumbingevent.Recorder
-	audit  *audit.Emitter
-	tracer trace.Tracer
+	gw idp.GroupGateway
+	// idpAddress is the identity provider's base URL; the records keep its
+	// host[:port] only (server.address).
+	idpAddress string
+	log        logging.Logger
+	rec        plumbingevent.Recorder
+	audit      *audit.Emitter
+	excluded   *auditing.Excluded
+	tracer     trace.Tracer
 }
 
 func (e *external) span(ctx context.Context, name string) (context.Context, func()) {
@@ -183,12 +187,14 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 		cr.Status.Phase = groupmembershipv1alpha1.PhaseWaitingForUser
 		cr.SetConditions(notReady(groupmembershipv1alpha1.ReasonUserNotFound,
 			fmt.Sprintf("user %q does not exist in realm %q yet (e.g. before the first login); retried every poll", username, realm)))
+		e.excluded.Add(ctx, auditing.ActionReconcile, auditing.ReasonWaiting, 1)
 		return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: true}, nil
 
 	case m.GroupID == "":
 		cr.Status.Phase = groupmembershipv1alpha1.PhaseWaitingForGroup
 		cr.SetConditions(notReady(groupmembershipv1alpha1.ReasonGroupNotFound,
 			fmt.Sprintf("group %q does not exist in realm %q yet; retried every poll", group, realm)))
+		e.excluded.Add(ctx, auditing.ActionReconcile, auditing.ReasonWaiting, 1)
 		return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: true}, nil
 
 	case !m.Member:
@@ -201,6 +207,7 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 	cr.Status.Phase = groupmembershipv1alpha1.PhaseMember
 	cr.SetConditions(commonv1.Available().WithMessage(
 		fmt.Sprintf("user %q is a member of group %q", username, group)))
+	e.excluded.Add(ctx, auditing.ActionReconcile, auditing.ReasonUnchanged, 1)
 	return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: true}, nil
 }
 
@@ -225,17 +232,22 @@ func (e *external) join(ctx context.Context, mg resource.Managed) error {
 	defer end()
 
 	username, group := cr.Spec.Username, cr.Spec.Group
-	m, err := e.gw.Join(ctx, username, group)
+	m, w, err := e.gw.Join(ctx, username, group)
 	if err != nil {
 		// A user or group missing here went away since Observe: the next
-		// Observe reports the waiting state.
+		// Observe reports the waiting state. Recorded either way.
+		e.emitIdP(ctx, cr, auditActionJoinGroup, "put", w, err)
 		return fmt.Errorf("cannot add user to group: %w", err)
+	}
+	if !w.Sent() {
+		e.excluded.Add(ctx, auditActionJoinGroup, auditing.ReasonAlreadyApplied, 1)
+		return nil // already a member
 	}
 
 	msg := fmt.Sprintf("added user %q to group %q at the identity provider", username, group)
 	e.log.Info("Joined group", "userId", m.UserID, "groupId", m.GroupID)
 	e.rec.Event(cr, plumbingevent.Normal(reasonGroupJoined, actionJoinGroup, msg))
-	e.audit.Emit(ctx, auditEvent(cr, auditActionJoinGroup, msg))
+	e.emitIdP(ctx, cr, auditActionJoinGroup, "put", w, nil)
 	return nil
 }
 
@@ -250,14 +262,25 @@ func (e *external) Delete(ctx context.Context, mg resource.Managed) error {
 	defer end()
 
 	username, group := cr.Spec.Username, cr.Spec.Group
-	if err := e.gw.Leave(ctx, username, group); err != nil {
+	w, err := e.gw.Leave(ctx, username, group)
+	if err != nil {
+		e.emitIdP(ctx, cr, auditActionLeaveGroup, "delete", w, err)
 		return fmt.Errorf("cannot remove user from group: %w", err)
+	}
+	if !w.Sent() || w.Status == http.StatusNotFound {
+		// No user, no group, or the IdP answered 404 to the DELETE (the user
+		// or the group went away in between): the membership is not in
+		// effect, so nothing was removed. Not recorded, counted; and no
+		// "left" Event, so the log, the Event and the trail agree.
+		e.excluded.Add(ctx, auditActionLeaveGroup, auditing.ReasonAlreadyApplied, 1)
+		e.log.Info("Membership already absent at the identity provider")
+		return nil
 	}
 
 	msg := fmt.Sprintf("removed user %q from group %q at the identity provider", username, group)
 	e.log.Info("Left group")
 	e.rec.Event(cr, plumbingevent.Normal(reasonGroupLeft, actionLeaveGroup, msg))
-	e.audit.Emit(ctx, auditEvent(cr, auditActionLeaveGroup, msg))
+	e.emitIdP(ctx, cr, auditActionLeaveGroup, "delete", w, nil)
 	return nil
 }
 
@@ -268,22 +291,5 @@ func notReady(reason commonv1.ConditionReason, msg string) commonv1.Condition {
 		LastTransitionTime: metav1.Now(),
 		Reason:             reason,
 		Message:            msg,
-	}
-}
-
-func auditEvent(cr *groupmembershipv1alpha1.GroupMembership, action, msg string) audit.Event {
-	gvk := groupmembershipv1alpha1.GroupMembershipGroupVersionKind
-	return audit.Event{
-		Message:    msg,
-		EndUserID:  cr.Spec.Username,
-		UserName:   cr.Spec.Username,
-		Namespace:  cr.Namespace,
-		Group:      gvk.Group,
-		Version:    gvk.Version,
-		Resource:   groupmembershipv1alpha1.GroupMembershipResource,
-		Kind:       gvk.Kind,
-		ObjectName: cr.Name,
-		Action:     action,
-		Outcome:    "success",
 	}
 }

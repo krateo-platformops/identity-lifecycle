@@ -81,6 +81,10 @@ jobs:
             --set 'identityProvider.secretNamespaces={krateo-system}' \
             --set 'identityResources[0].apiGroup=github.krateo.io' --set 'identityResources[0].resources={collaborators}' \
             | grep -q 'name: identity-lifecycle-idp-secrets'
+      - name: the audit actor comes from the downward API, and namespaces are get-only
+        # Every audit record names the controller's ServiceAccount, read from the pod's own
+        # fields; the preview key needs a get on Namespaces and nothing more.
+        run: hack/audit-chart-check.sh
       - name: schema rejects wildcard and Secret grants
         run: |
           # `! cmd` never trips `set -e`, so each refusal is asserted explicitly: an accepted render fails.

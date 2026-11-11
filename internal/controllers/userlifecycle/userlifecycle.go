@@ -11,12 +11,14 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/krateo-platformops/provider-runtime/pkg/logging"
+	"github.com/krateo-platformops/provider-runtime/pkg/meta"
 	"github.com/krateo-platformops/provider-runtime/pkg/ratelimiter"
 	"github.com/krateo-platformops/provider-runtime/pkg/reconciler"
 	"github.com/krateo-platformops/provider-runtime/pkg/resource"
 
 	"github.com/krateo-platformops/audit"
 	userlifecyclev1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/userlifecycle/v1alpha1"
+	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
 	plumbingevent "github.com/krateo-platformops/plumbing/kubeutil/event"
@@ -25,6 +27,7 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/trace"
 	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -48,15 +51,13 @@ const (
 )
 
 // Canonical krateo.action logical verbs stamped on the OTLP AuditEvent
-// (D19a). These are Krateo-namespaced business verbs; no semconv key exists
-// for a logical action.
+// (D19a), one per write site; see audit.go. deprovision.user (a summary of the
+// revoke records beside it) and lifecycle.remove (no write) are retired.
 const (
-	auditActionDeactivateUser  = "deactivate.user"
-	auditActionLogout          = "session.logout"
-	auditActionRevokeBinding   = "revoke.binding"
-	auditActionRevokeIdentity  = "revoke.identity"
-	auditActionDeprovisionUser = "deprovision.user"
-	auditActionLifecycleRemove = "lifecycle.remove"
+	auditActionDeactivateUser = "deactivate.user"
+	auditActionLogout         = "session.logout"
+	auditActionRevokeBinding  = "revoke.binding"
+	auditActionRevokeIdentity = "revoke.identity"
 )
 
 // tracerName is the instrumentation scope for the reconcile spans that make
@@ -82,12 +83,14 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 	r := reconciler.NewReconciler(mgr,
 		resource.ManagedKind(userlifecyclev1alpha1.UserLifecycleGroupVersionKind),
 		reconciler.WithExternalConnecter(&connector{
-			kube:   mgr.GetClient(),
-			dyn:    dyn,
-			log:    log,
-			rec:    plumbingevent.NewAPIRecorder(recorder),
-			audit:  o.Audit,
-			tracer: otel.Tracer(tracerName),
+			kube:     mgr.GetClient(),
+			dyn:      dyn,
+			log:      log,
+			rec:      plumbingevent.NewAPIRecorder(recorder),
+			audit:    o.Audit,
+			excluded: o.Excluded,
+			nsReader: mgr.GetAPIReader(),
+			tracer:   otel.Tracer(tracerName),
 		}),
 		reconciler.WithPollInterval(o.Controller.PollInterval),
 		reconciler.WithLogger(log),
@@ -103,12 +106,14 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 }
 
 type connector struct {
-	kube   client.Client
-	dyn    dynamic.Interface
-	log    logging.Logger
-	rec    plumbingevent.Recorder
-	audit  *audit.Emitter // OTLP AuditEvent system of record (D19a); nil => no-op
-	tracer trace.Tracer   // reconcile spans that carry TraceId/SpanId onto audit records
+	kube     client.Client
+	dyn      dynamic.Interface
+	log      logging.Logger
+	rec      plumbingevent.Recorder
+	audit    *audit.Emitter     // OTLP AuditEvent system of record (D19a); nil => no-op
+	excluded *auditing.Excluded // writes the AUDIT-7 predicate keeps out of the trail
+	nsReader client.Reader      // uncached Namespace reads, for the records' preview key
+	tracer   trace.Tracer       // reconcile spans that carry TraceId/SpanId onto audit records
 }
 
 func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconciler.ExternalClient, error) {
@@ -118,7 +123,9 @@ func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconcile
 	}
 
 	var gw idp.Gateway = idp.NopGateway{}
+	idpAddress := ""
 	if hook := cr.Spec.IdentityProvider; hook != nil {
+		idpAddress = hook.BaseURL
 		clientSecret, err := resource.GetSecret(ctx, c.kube, hook.ClientSecretRef)
 		if err != nil {
 			return nil, fmt.Errorf("cannot get identity provider client secret: %w", err)
@@ -133,13 +140,16 @@ func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconcile
 	}
 
 	return &external{
-		kube:   c.kube,
-		dyn:    c.dyn,
-		gw:     gw,
-		log:    c.log.WithValues("name", cr.Name, "username", cr.Spec.Username),
-		rec:    c.rec,
-		audit:  c.audit,
-		tracer: c.tracer,
+		kube:       c.kube,
+		dyn:        c.dyn,
+		gw:         gw,
+		idpAddress: idpAddress,
+		log:        c.log.WithValues("name", cr.Name, "username", cr.Spec.Username),
+		rec:        c.rec,
+		audit:      c.audit,
+		excluded:   c.excluded,
+		nsReader:   c.nsReader,
+		tracer:     c.tracer,
 	}, nil
 }
 
@@ -147,13 +157,19 @@ func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconcile
 // downstream grants (RoleBindings, ClusterRoleBindings, identity custom
 // resources) bound to the user, plus the identity-provider account state.
 type external struct {
-	kube   client.Client
-	dyn    dynamic.Interface
-	gw     idp.Gateway
-	log    logging.Logger
-	rec    plumbingevent.Recorder
-	audit  *audit.Emitter // OTLP AuditEvent system of record (D19a); nil => no-op
-	tracer trace.Tracer   // reconcile spans that carry TraceId/SpanId onto audit records
+	kube client.Client
+	dyn  dynamic.Interface
+	gw   idp.Gateway
+	// idpAddress is the identity provider's base URL; the records keep its
+	// host[:port] only (server.address).
+	idpAddress string
+	log        logging.Logger
+	rec        plumbingevent.Recorder
+	audit      *audit.Emitter     // OTLP AuditEvent system of record (D19a); nil => no-op
+	excluded   *auditing.Excluded // writes the AUDIT-7 predicate keeps out of the trail
+	nsReader   client.Reader      // uncached Namespace reads, for the records' preview key
+	previews   *auditing.Previews // the preview key, memoized for this reconcile
+	tracer     trace.Tracer       // reconcile spans that carry TraceId/SpanId onto audit records
 }
 
 // span starts a reconcile span so that trace.SpanContextFromContext(ctx) is
@@ -171,19 +187,14 @@ func (e *external) span(ctx context.Context, name string) (context.Context, func
 	return ctx, func() { sp.End() }
 }
 
-// auditGVK returns the group/version/resource/kind strings for the
-// UserLifecycle object itself, stamped as k8s.resource.* on every audit
-// record for this reconcile.
-func auditGVK() (group, version, resource, kind string) {
-	gvk := userlifecyclev1alpha1.UserLifecycleGroupVersionKind
-	return gvk.Group, gvk.Version, "userlifecycles", gvk.Kind
-}
-
 // identityItem locates a single downstream identity custom resource.
 type identityItem struct {
-	gvr       schema.GroupVersionResource
-	namespace string
-	name      string
+	gvr             schema.GroupVersionResource
+	kind            string
+	namespace       string
+	name            string
+	uid             string
+	resourceVersion string
 }
 
 // grants is the observed set of resources still bound to the user.
@@ -203,9 +214,24 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 		return reconciler.ExternalObservation{}, errNotUserLifecycle
 	}
 
+	// Being deleted: the grants belong to the user, not to this CR, so there
+	// is nothing to delete downstream. Report the external state as gone, so
+	// the runtime removes the finalizer instead of calling Delete on every
+	// requeue (which kept the CR, and its finalizer, forever). Nothing is
+	// written or counted.
+	if meta.WasDeleted(cr) {
+		e.log.Info("UserLifecycle removed, downstream grants left untouched", "username", cr.Spec.Username)
+		e.rec.Event(cr, plumbingevent.Normal(reasonLifecycleRemoved, actionDeactivateUser,
+			fmt.Sprintf("lifecycle tracking removed for user %q, downstream grants left untouched", cr.Spec.Username)))
+		return reconciler.ExternalObservation{ResourceExists: false}, nil
+	}
+
 	if cr.Spec.State != userlifecyclev1alpha1.StateDeactivated {
+		// Active (again): a later deactivation must log the sessions out anew.
+		cr.Status.SessionsLoggedOutAt = nil
 		cr.Status.Phase = userlifecyclev1alpha1.PhaseActive
 		cr.SetConditions(commonv1.Available().WithMessage("user is active"))
+		e.excluded.Add(ctx, auditing.ActionReconcile, auditing.ReasonUnchanged, 1)
 		return reconciler.ExternalObservation{
 			ResourceExists:   true,
 			ResourceUpToDate: true,
@@ -226,21 +252,26 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 	// identityProvider hook the NopGateway reports the account disabled, so
 	// SessionsRevoked stays true (backward compatible) but the distinct
 	// `Skipped` outcome surfaces that NO session was revoked by this
-	// controller (revocation happens out-of-band).
+	// controller (revocation happens out-of-band). With a hook, sessions are
+	// Revoked only once the logout itself is recorded as done
+	// (status.sessionsLoggedOutAt): a disabled account says nothing about
+	// sessions still open, e.g. when the logout failed after the disable.
 	revocation := userlifecyclev1alpha1.SessionsRevocationSkipped
+	sessionsDone := disabled
 	if cr.Spec.IdentityProvider != nil {
 		revocation = userlifecyclev1alpha1.SessionsRevocationPending
-		if disabled {
+		sessionsDone = disabled && cr.Status.SessionsLoggedOutAt != nil
+		if sessionsDone {
 			revocation = userlifecyclev1alpha1.SessionsRevocationRevoked
 		}
 	}
 
 	remaining := found.count()
 	cr.Status.RemainingGrants = ptr.To(remaining)
-	cr.Status.SessionsRevoked = ptr.To(disabled)
+	cr.Status.SessionsRevoked = ptr.To(sessionsDone)
 	cr.Status.SessionsRevocation = revocation
 
-	if remaining == 0 && disabled {
+	if remaining == 0 && sessionsDone {
 		cr.Status.Phase = userlifecyclev1alpha1.PhaseDeprovisioned
 		if cr.Status.DeprovisionedAt == nil {
 			now := metav1.Now()
@@ -251,6 +282,7 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 			msg += " (session revocation skipped: no identityProvider hook configured)"
 		}
 		cr.SetConditions(commonv1.Available().WithMessage(msg))
+		e.excluded.Add(ctx, auditing.ActionReconcile, auditing.ReasonUnchanged, 1)
 		return reconciler.ExternalObservation{
 			ResourceExists:   true,
 			ResourceUpToDate: true,
@@ -294,51 +326,59 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 	defer end()
 
 	username := cr.Spec.Username
-	group, version, res, kind := auditGVK()
-
-	// base is the per-reconcile AuditEvent shape; each emit site overlays its
-	// action, message, outcome and (for grant deletions) the acted-on object.
-	base := audit.Event{
-		EndUserID:  username,
-		UserName:   username,
-		Namespace:  cr.Namespace,
-		Group:      group,
-		Version:    version,
-		Resource:   res,
-		Kind:       kind,
-		ObjectName: cr.Name,
-		Outcome:    "success",
-	}
 
 	// 1. Identity provider hook points: disable the account, then fire the
-	// OIDC back-channel logout so every active session dies at once.
+	// OIDC back-channel logout so every active session dies at once. Each
+	// write the gateway sends is one record, a failed one included; a call
+	// that finds its effect already there sends nothing and is counted.
 	disabled, err := e.gw.IsDisabled(ctx, username)
 	if err != nil {
 		return fmt.Errorf("cannot query identity provider: %w", err)
 	}
 	if !disabled {
-		if err := e.gw.Disable(ctx, username); err != nil {
+		w, err := e.gw.Disable(ctx, username)
+		if err != nil {
+			e.emitIdP(ctx, cr, auditActionDeactivateUser, "put", w, err)
 			return fmt.Errorf("cannot disable user at identity provider: %w", err)
 		}
-		e.rec.Event(cr, plumbingevent.Normal(reasonUserDisabled, actionDeactivateUser,
-			fmt.Sprintf("disabled user %q at the identity provider", username)))
-		ev := base
-		ev.Action = auditActionDeactivateUser
-		ev.Message = fmt.Sprintf("disabled user %q at the identity provider", username)
-		e.audit.Emit(ctx, ev)
-
-		if err := e.gw.Logout(ctx, username); err != nil {
-			return fmt.Errorf("cannot fire back-channel logout: %w", err)
+		if w.Sent() {
+			e.rec.Event(cr, plumbingevent.Normal(reasonUserDisabled, actionDeactivateUser,
+				fmt.Sprintf("disabled user %q at the identity provider", username)))
+			e.emitIdP(ctx, cr, auditActionDeactivateUser, "put", w, nil)
+		} else {
+			e.excluded.Add(ctx, auditActionDeactivateUser, auditing.ReasonAlreadyApplied, 1)
 		}
-		e.rec.Event(cr, plumbingevent.Normal(reasonBackChannelLogoutFired, actionDeactivateUser,
-			fmt.Sprintf("revoked all sessions of user %q (back-channel logout)", username)))
-		ev = base
-		ev.Action = auditActionLogout
-		ev.Message = fmt.Sprintf("revoked all sessions of user %q (back-channel logout)", username)
-		e.audit.Emit(ctx, ev)
+
 	}
 
-	// 2. Revoke every grant still bound to the user.
+	// The back-channel logout, until it is recorded as done: whether or not
+	// the account was disabled by this pass, so a logout that failed after
+	// the disable is retried. Recorded done (status.sessionsLoggedOutAt, which
+	// the runtime writes after Update) only once the call succeeded, or on a
+	// definitive "no such account": the username lookup succeeded and found
+	// nobody, so there is no session (counted already_applied, no record). A
+	// lookup that fails (an error, a timeout, a non-2xx) is an error: recorded
+	// as the failure it is, the logout stays pending and is retried. Only with
+	// a hook: the NopGateway logs nobody out.
+	if cr.Spec.IdentityProvider != nil && cr.Status.SessionsLoggedOutAt == nil {
+		w, err := e.gw.Logout(ctx, username)
+		if err != nil {
+			e.emitIdP(ctx, cr, auditActionLogout, "post", w, err)
+			return fmt.Errorf("cannot fire back-channel logout: %w", err)
+		}
+		if w.Sent() {
+			e.rec.Event(cr, plumbingevent.Normal(reasonBackChannelLogoutFired, actionDeactivateUser,
+				fmt.Sprintf("revoked all sessions of user %q (back-channel logout)", username)))
+			e.emitIdP(ctx, cr, auditActionLogout, "post", w, nil)
+		} else {
+			e.excluded.Add(ctx, auditActionLogout, auditing.ReasonAlreadyApplied, 1)
+		}
+		cr.Status.SessionsLoggedOutAt = ptr.To(metav1.Now())
+	}
+
+	// 2. Revoke every grant still bound to the user. Each delete is one
+	// record, a failed one included; one that finds the object already gone
+	// changed nothing and is counted.
 	found, err := e.listGrants(ctx, cr)
 	if err != nil {
 		return err
@@ -346,42 +386,38 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 
 	for i := range found.roleBindings {
 		rb := &found.roleBindings[i]
-		if err := resource.IgnoreNotFound(e.kube.Delete(ctx, rb)); err != nil {
+		ref := objectRef{group: rbacv1.GroupName, version: "v1", resource: "rolebindings", kind: "RoleBinding",
+			namespace: rb.Namespace, name: rb.Name, uid: string(rb.UID), resourceVersion: rb.ResourceVersion}
+		err := e.kube.Delete(ctx, rb)
+		if apierrors.IsNotFound(err) {
+			e.excluded.Add(ctx, auditActionRevokeBinding, auditing.ReasonAlreadyApplied, 1)
+			continue
+		}
+		e.emitDelete(ctx, cr, auditActionRevokeBinding, ref, err)
+		if err != nil {
 			return fmt.Errorf("cannot delete rolebinding %s/%s: %w", rb.Namespace, rb.Name, err)
 		}
 		e.log.Info("Revoked grant", "kind", "RoleBinding", "namespace", rb.Namespace, "name", rb.Name)
 		e.rec.Event(cr, plumbingevent.Normal(reasonGrantRevoked, actionRevokeGrant,
 			fmt.Sprintf("deleted RoleBinding %s/%s bound to user %q", rb.Namespace, rb.Name, username)))
-		ev := base
-		ev.Action = auditActionRevokeBinding
-		ev.Namespace = rb.Namespace
-		ev.Group = rbacv1.GroupName
-		ev.Version = "v1"
-		ev.Resource = "rolebindings"
-		ev.Kind = "RoleBinding"
-		ev.ObjectName = rb.Name
-		ev.Message = fmt.Sprintf("deleted RoleBinding %s/%s bound to user %q", rb.Namespace, rb.Name, username)
-		e.audit.Emit(ctx, ev)
 	}
 
 	for i := range found.clusterRoleBindings {
 		crb := &found.clusterRoleBindings[i]
-		if err := resource.IgnoreNotFound(e.kube.Delete(ctx, crb)); err != nil {
+		ref := objectRef{group: rbacv1.GroupName, version: "v1", resource: "clusterrolebindings", kind: "ClusterRoleBinding",
+			name: crb.Name, uid: string(crb.UID), resourceVersion: crb.ResourceVersion}
+		err := e.kube.Delete(ctx, crb)
+		if apierrors.IsNotFound(err) {
+			e.excluded.Add(ctx, auditActionRevokeBinding, auditing.ReasonAlreadyApplied, 1)
+			continue
+		}
+		e.emitDelete(ctx, cr, auditActionRevokeBinding, ref, err)
+		if err != nil {
 			return fmt.Errorf("cannot delete clusterrolebinding %s: %w", crb.Name, err)
 		}
 		e.log.Info("Revoked grant", "kind", "ClusterRoleBinding", "name", crb.Name)
 		e.rec.Event(cr, plumbingevent.Normal(reasonGrantRevoked, actionRevokeGrant,
 			fmt.Sprintf("deleted ClusterRoleBinding %s bound to user %q", crb.Name, username)))
-		ev := base
-		ev.Action = auditActionRevokeBinding
-		ev.Namespace = ""
-		ev.Group = rbacv1.GroupName
-		ev.Version = "v1"
-		ev.Resource = "clusterrolebindings"
-		ev.Kind = "ClusterRoleBinding"
-		ev.ObjectName = crb.Name
-		ev.Message = fmt.Sprintf("deleted ClusterRoleBinding %s bound to user %q", crb.Name, username)
-		e.audit.Emit(ctx, ev)
 	}
 
 	for _, item := range found.identities {
@@ -392,7 +428,14 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 		} else {
 			err = ri.Delete(ctx, item.name, metav1.DeleteOptions{})
 		}
-		if err = resource.IgnoreNotFound(err); err != nil {
+		if apierrors.IsNotFound(err) {
+			e.excluded.Add(ctx, auditActionRevokeIdentity, auditing.ReasonAlreadyApplied, 1)
+			continue
+		}
+		ref := objectRef{group: item.gvr.Group, version: item.gvr.Version, resource: item.gvr.Resource, kind: item.kind,
+			namespace: item.namespace, name: item.name, uid: item.uid, resourceVersion: item.resourceVersion}
+		e.emitDelete(ctx, cr, auditActionRevokeIdentity, ref, err)
+		if err != nil {
 			return fmt.Errorf("cannot delete identity resource %s %s/%s: %w",
 				item.gvr.String(), item.namespace, item.name, err)
 		}
@@ -400,58 +443,22 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 		e.rec.Event(cr, plumbingevent.Normal(reasonIdentityDeprovisioned, actionRevokeGrant,
 			fmt.Sprintf("deleted identity resource %s %s/%s of user %q; the owning adapter de-provisions the native identity",
 				item.gvr.Resource, item.namespace, item.name, username)))
-		ev := base
-		ev.Action = auditActionRevokeIdentity
-		ev.Namespace = item.namespace
-		ev.Group = item.gvr.Group
-		ev.Version = item.gvr.Version
-		ev.Resource = item.gvr.Resource
-		ev.Kind = ""
-		ev.ObjectName = item.name
-		ev.Message = fmt.Sprintf("deleted identity resource %s %s/%s of user %q; the owning adapter de-provisions the native identity",
-			item.gvr.Resource, item.namespace, item.name, username)
-		e.audit.Emit(ctx, ev)
 	}
 
 	if found.count() > 0 {
 		e.rec.Event(cr, plumbingevent.Normal(reasonUserDeprovisioned, actionDeactivateUser,
 			fmt.Sprintf("revoked %d grant(s) of user %q", found.count(), username)))
-		ev := base
-		ev.Action = auditActionDeprovisionUser
-		ev.Message = fmt.Sprintf("revoked %d grant(s) of user %q", found.count(), username)
-		e.audit.Emit(ctx, ev)
 	}
 	return nil
 }
 
-// Delete is called when the UserLifecycle CR itself is deleted: the grants
-// belong to the user, not to this CR, so nothing downstream is touched.
+// Delete has nothing to do: the grants belong to the user, not to this CR,
+// and Observe reports a deleting UserLifecycle as gone, so the runtime does
+// not call Delete. No write, so no audit record.
 func (e *external) Delete(ctx context.Context, mg resource.Managed) error {
-	cr, ok := mg.(*userlifecyclev1alpha1.UserLifecycle)
-	if !ok {
+	if _, ok := mg.(*userlifecyclev1alpha1.UserLifecycle); !ok {
 		return errNotUserLifecycle
 	}
-	ctx, end := e.span(ctx, "userlifecycle.remove")
-	defer end()
-
-	e.log.Info("UserLifecycle removed, downstream grants left untouched", "username", cr.Spec.Username)
-	e.rec.Event(cr, plumbingevent.Normal(reasonLifecycleRemoved, actionDeactivateUser,
-		fmt.Sprintf("lifecycle tracking removed for user %q, downstream grants left untouched", cr.Spec.Username)))
-
-	group, version, res, kind := auditGVK()
-	e.audit.Emit(ctx, audit.Event{
-		Message:    fmt.Sprintf("lifecycle tracking removed for user %q, downstream grants left untouched", cr.Spec.Username),
-		EndUserID:  cr.Spec.Username,
-		UserName:   cr.Spec.Username,
-		Namespace:  cr.Namespace,
-		Group:      group,
-		Version:    version,
-		Resource:   res,
-		Kind:       kind,
-		ObjectName: cr.Name,
-		Action:     auditActionLifecycleRemove,
-		Outcome:    "success",
-	})
 	return nil
 }
 
@@ -518,9 +525,12 @@ func (e *external) listGrants(ctx context.Context, cr *userlifecyclev1alpha1.Use
 		}
 		for i := range list.Items {
 			out.identities = append(out.identities, identityItem{
-				gvr:       gvr,
-				namespace: list.Items[i].GetNamespace(),
-				name:      list.Items[i].GetName(),
+				gvr:             gvr,
+				kind:            list.Items[i].GetKind(),
+				namespace:       list.Items[i].GetNamespace(),
+				name:            list.Items[i].GetName(),
+				uid:             string(list.Items[i].GetUID()),
+				resourceVersion: list.Items[i].GetResourceVersion(),
 			})
 		}
 	}

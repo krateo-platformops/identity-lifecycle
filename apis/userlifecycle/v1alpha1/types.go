@@ -157,6 +157,15 @@ type UserLifecycleStatus struct {
 
 	// DeprovisionedAt: when de-provisioning completed.
 	DeprovisionedAt *metav1.Time `json:"deprovisionedAt,omitempty"`
+
+	// SessionsLoggedOutAt: when the back-channel logout of the user's
+	// sessions completed at the identity provider (or it reported no account,
+	// so no session). Set only by the controller, after the logout call
+	// succeeded; sessionsRevocation is Revoked only once it is set, never
+	// inferred from the account being disabled. Cleared when the user is
+	// active again.
+	// +optional
+	SessionsLoggedOutAt *metav1.Time `json:"sessionsLoggedOutAt,omitempty"`
 }
 
 // +kubebuilder:object:root=true

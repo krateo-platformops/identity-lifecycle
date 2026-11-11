@@ -1,0 +1,124 @@
+package userlifecycle
+
+import (
+	"context"
+
+	"github.com/krateo-platformops/audit"
+	userlifecyclev1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/userlifecycle/v1alpha1"
+	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
+)
+
+// The audit record of each write site, schema v1 (krateo-platformops/audit
+// v0.4.0, writer class controller), AUDIT-4 (identity-lifecycle#24).
+//
+// The actor (user.name) is the controller's own ServiceAccount, set on the
+// Emitter. The user being de-provisioned is the AFFECTED user
+// (krateo.audit.affected_user.name), never the actor and never in the body.
+// Each body is a closed-set literal below: no name, no count, no IdP or
+// apiserver error text.
+//
+// Every write is recorded, a failed one included: a failed de-provisioning
+// step is what an auditor looks for. A write that finds its effect already
+// there sends nothing (the IdP gateway is idempotent) or answers NotFound
+// (an object already deleted): it changed nothing, so it is counted under
+// auditing.MetricExcluded and not recorded (the AUDIT-7 predicate,
+// krateo-platformops/installer#413). RBAC and credential writes are in scope
+// under its named exception to condition 1.
+
+// Closed-set record bodies, per action and outcome.
+var bodies = map[string][2]string{ // action -> {success, failure}
+	auditActionDeactivateUser: {"account disabled", "account disable failed"},
+	auditActionLogout:         {"sessions revoked", "session revocation failed"},
+	auditActionRevokeBinding:  {"grant revoked", "grant revocation failed"},
+	auditActionRevokeIdentity: {"identity deleted", "identity deletion failed"},
+}
+
+func body(action, outcome string) string {
+	if outcome == audit.OutcomeSuccess {
+		return bodies[action][0]
+	}
+	return bodies[action][1]
+}
+
+// causeOf is the cause_ref of every row (audit v0.5.0): the UserLifecycle
+// this reconcile acted on, at the generation it reconciled. Cluster-scoped:
+// no namespace.
+func causeOf(cr *userlifecyclev1alpha1.UserLifecycle) audit.CauseRef {
+	gvk := userlifecyclev1alpha1.UserLifecycleGroupVersionKind
+	return audit.CauseRef{
+		Group:      gvk.Group,
+		Version:    gvk.Version,
+		Resource:   "userlifecycles",
+		Namespace:  cr.Namespace,
+		Name:       cr.Name,
+		UID:        string(cr.UID),
+		Generation: cr.Generation,
+	}
+}
+
+// objectRef names the Kubernetes object a delete record is about.
+type objectRef struct {
+	group, version, resource, kind string
+	namespace, name                string
+	uid, resourceVersion           string
+}
+
+// preview reads the namespace's preview label, only when there is a trail to
+// write it to, once per namespace per reconcile.
+func (e *external) preview(ctx context.Context, namespace string) audit.Preview {
+	if e.audit == nil {
+		return audit.PreviewUnknown
+	}
+	if e.previews == nil {
+		e.previews = &auditing.Previews{}
+	}
+	return e.previews.Get(ctx, e.nsReader, namespace)
+}
+
+// emitIdP records a write sent to the identity provider (or attempted: a
+// failure before the wire is still recorded, with the verb the site performs
+// and neither a method nor a status code). The record names the provider's
+// host (server.address) and the UserLifecycle reconciled (cause_ref).
+func (e *external) emitIdP(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, action, verb string, w idp.Write, err error) {
+	outcome, status := auditing.IdPOutcome(w, err)
+	e.audit.Emit(ctx, audit.Event{
+		Message:      body(action, outcome),
+		AffectedUser: cr.Spec.Username,
+		// An external write (audit v0.5.0): the endpoint in server.address,
+		// the UserLifecycle reconciled in cause_ref, no object_ref (no
+		// Kubernetes object was written, so no preview either).
+		ServerAddress: e.idpAddress,
+		Cause:         causeOf(cr),
+		Action:        action,
+		Verb:          verb,
+		HTTPMethod:    w.Method, // only when the request was sent
+		StatusCode:    status,
+		Outcome:       outcome,
+	})
+}
+
+// emitDelete records a delete sent to the apiserver: the object deleted, the
+// user it belonged to as the affected user.
+func (e *external) emitDelete(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, action string, ref objectRef, err error) {
+	outcome, status := auditing.KubeOutcome(err)
+	e.audit.Emit(ctx, audit.Event{
+		Message:               body(action, outcome),
+		AffectedUser:          cr.Spec.Username,
+		Namespace:             ref.namespace,
+		Group:                 ref.group,
+		Version:               ref.version,
+		Resource:              ref.resource,
+		Kind:                  ref.kind,
+		ObjectName:            ref.name,
+		ObjectUID:             ref.uid,
+		ObjectResourceVersion: ref.resourceVersion,
+		Preview:               e.preview(ctx, ref.namespace),
+		Cause:                 causeOf(cr),
+		Action:                action,
+		Verb:                  "delete",
+		HTTPMethod:            "DELETE",
+		StatusCode:            status,
+		Outcome:               outcome,
+	})
+}
