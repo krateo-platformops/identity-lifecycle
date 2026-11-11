@@ -83,7 +83,7 @@ func New(t testing.TB, logger otellog.Logger) *Harness {
 	h.MP = sdkmetric.NewMeterProvider(sdkmetric.WithReader(h.Meters))
 	if logger == nil {
 		h.Rec = audittest.NewRecorder(t)
-		logger = h.Rec.Logger("github.com/krateo-platformops/audit")
+		logger = h.Rec.Logger(auditing.Scope)
 	}
 	h.Tracer = sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(h.Spans)).Tracer("test")
 	h.Emitter = auditing.NewEmitter(logger, Actor, h.MP)
@@ -237,7 +237,7 @@ func NewCollector(t testing.TB) (*Collector, otellog.Logger) {
 	}
 	lp := sdklog.NewLoggerProvider(sdklog.WithProcessor(sdklog.NewSimpleProcessor(exp)))
 	t.Cleanup(func() { _ = lp.Shutdown(context.Background()) })
-	return c, lp.Logger("github.com/krateo-platformops/audit")
+	return c, lp.Logger(auditing.Scope)
 }
 
 func (c *Collector) ServeHTTP(w http.ResponseWriter, r *http.Request) {

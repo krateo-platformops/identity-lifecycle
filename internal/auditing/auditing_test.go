@@ -8,6 +8,7 @@ import (
 	"github.com/krateo-platformops/audit"
 	"github.com/krateo-platformops/audit/audittest"
 	"github.com/prometheus/client_golang/prometheus"
+	sdklog "go.opentelemetry.io/otel/sdk/log"
 )
 
 // The excluded-writes counter reaches the controller's /metrics registry as
@@ -86,5 +87,36 @@ func TestLibraryCountersAreServedOnTheMetricsRegistry(t *testing.T) {
 		if !got[name] {
 			t.Errorf("%s not served; got %v", name, got)
 		}
+	}
+}
+
+// recordingExporter keeps every record the SDK exports.
+type recordingExporter struct{ recs []sdklog.Record }
+
+func (e *recordingExporter) Export(_ context.Context, recs []sdklog.Record) error {
+	for _, r := range recs {
+		e.recs = append(e.recs, r.Clone())
+	}
+	return nil
+}
+func (*recordingExporter) Shutdown(context.Context) error   { return nil }
+func (*recordingExporter) ForceFlush(context.Context) error { return nil }
+
+// The records go out under this component's own instrumentation scope, the
+// population the live krateo_audit queries select (audit docs/schema.md,
+// "<module>/audit"), through the same constructor main uses.
+func TestRecordsCarryTheComponentScope(t *testing.T) {
+	exp := &recordingExporter{}
+	lp := sdklog.NewLoggerProvider(sdklog.WithProcessor(sdklog.NewSimpleProcessor(exp)))
+	defer func() { _ = lp.Shutdown(context.Background()) }()
+
+	NewProviderEmitter(lp, "system:serviceaccount:krateo-system:x", nil).Emit(context.Background(), audit.Event{
+		Action: "test", Verb: "delete", Outcome: audit.OutcomeSuccess, ServerAddress: "example.invalid",
+	})
+	if len(exp.recs) != 1 {
+		t.Fatalf("%d records exported, want 1", len(exp.recs))
+	}
+	if got, want := exp.recs[0].InstrumentationScope().Name, "github.com/krateo-platformops/identity-lifecycle/audit"; got != want {
+		t.Fatalf("instrumentation scope = %q, want %q", got, want)
 	}
 }

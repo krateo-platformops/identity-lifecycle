@@ -146,7 +146,7 @@ func main() {
 			log.Info("Audit actor unknown: " + auditing.EnvNamespace + " or " + auditing.EnvServiceAccount +
 				" is unset, so every audit record is marked krateo.audit.incomplete=actor")
 		}
-		auditEmitter = auditing.NewEmitter(lp.Logger("github.com/krateo-platformops/audit"), actor, mp)
+		auditEmitter = auditing.NewProviderEmitter(lp, actor, mp)
 		log.Info("OTel audit plane enabled", "service", telemetry.ServiceName)
 	}
 

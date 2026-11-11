@@ -210,6 +210,9 @@ a failed de-provisioning step is what an auditor looks for. Records go out when
 | `membership.join` | IdP `PUT /users/{id}/groups/{gid}` | `put` | `server.address`; `cause_ref` the GroupMembership | `membership added`, `membership add failed` |
 | `membership.leave` | IdP `DELETE /users/{id}/groups/{gid}` | `delete` | same | `membership removed`, `membership removal failed` |
 
+- **Scope.** Records go out under the instrumentation scope
+  `github.com/krateo-platformops/identity-lifecycle/audit` (`auditing.Scope`): this
+  component's population in the live `krateo_audit` queries.
 - **Actor.** `user.name` is the controller's own ServiceAccount,
   `system:serviceaccount:<ns>:<name>`, actor class `controller`. The chart
   hands both parts to the process through the downward API (`POD_NAMESPACE`,

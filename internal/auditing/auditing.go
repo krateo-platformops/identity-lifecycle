@@ -25,6 +25,18 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
+// Scope is the instrumentation scope name of this controller's audit logger:
+// the population the live krateo_audit queries select (audit schema v1,
+// writer class controller). One per component, the "<module>/audit"
+// convention of the audit library's docs/schema.md.
+const Scope = "github.com/krateo-platformops/identity-lifecycle/audit"
+
+// NewProviderEmitter builds the controller's Emitter on lp's logger for
+// Scope: the one place the scope is chosen.
+func NewProviderEmitter(lp log.LoggerProvider, actor string, mp metric.MeterProvider) *audit.Emitter {
+	return NewEmitter(lp.Logger(Scope), actor, mp)
+}
+
 // The downward-API variables the chart sets, from which the controller names
 // itself as the actor of every record.
 const (
