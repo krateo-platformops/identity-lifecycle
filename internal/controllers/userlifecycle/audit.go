@@ -1,0 +1,111 @@
+package userlifecycle
+
+import (
+	"context"
+	"strings"
+
+	"github.com/krateo-platformops/audit"
+	userlifecyclev1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/userlifecycle/v1alpha1"
+	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
+)
+
+// The audit record of each write site, schema v1 (krateo-platformops/audit
+// v0.4.0, writer class controller), AUDIT-4 (identity-lifecycle#24).
+//
+// The actor (user.name) is the controller's own ServiceAccount, set on the
+// Emitter. The user being de-provisioned is the AFFECTED user
+// (krateo.audit.affected_user.name), never the actor and never in the body.
+// Each body is a closed-set literal below: no name, no count, no IdP or
+// apiserver error text.
+//
+// Every write is recorded, a failed one included: a failed de-provisioning
+// step is what an auditor looks for. A write that finds its effect already
+// there sends nothing (the IdP gateway is idempotent) or answers NotFound
+// (an object already deleted): it changed nothing, so it is counted under
+// auditing.MetricExcluded and not recorded (the AUDIT-7 predicate,
+// krateo-platformops/installer#413). RBAC and credential writes are in scope
+// under its named exception to condition 1.
+
+// Closed-set record bodies, per action and outcome.
+var bodies = map[string][2]string{ // action -> {success, failure}
+	auditActionDeactivateUser: {"account disabled", "account disable failed"},
+	auditActionLogout:         {"sessions revoked", "session revocation failed"},
+	auditActionRevokeBinding:  {"grant revoked", "grant revocation failed"},
+	auditActionRevokeIdentity: {"identity deleted", "identity deletion failed"},
+}
+
+func body(action, outcome string) string {
+	if outcome == audit.OutcomeSuccess {
+		return bodies[action][0]
+	}
+	return bodies[action][1]
+}
+
+// objectRef names the Kubernetes object a delete record is about.
+type objectRef struct {
+	group, version, resource, kind string
+	namespace, name                string
+	uid, resourceVersion           string
+}
+
+// preview reads the namespace's preview label, only when there is a trail to
+// write it to.
+func (e *external) preview(ctx context.Context, namespace string) audit.Preview {
+	if e.audit == nil {
+		return audit.PreviewUnknown
+	}
+	return auditing.Preview(ctx, e.nsReader, namespace)
+}
+
+// emitIdP records a write sent to the identity provider (or attempted: a
+// failure before the wire is still recorded, with no status code). The
+// record names the UserLifecycle reconciled (object_ref) and the provider's
+// host (server.address).
+func (e *external) emitIdP(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, action, verb string, w idp.Write, err error) {
+	outcome, status := auditing.IdPOutcome(w, err)
+	gvk := userlifecyclev1alpha1.UserLifecycleGroupVersionKind
+	e.audit.Emit(ctx, audit.Event{
+		Message:          body(action, outcome),
+		AffectedUser:     cr.Spec.Username,
+		Namespace:        cr.Namespace,
+		Group:            gvk.Group,
+		Version:          gvk.Version,
+		Resource:         "userlifecycles",
+		Kind:             gvk.Kind,
+		ObjectName:       cr.Name,
+		ObjectUID:        string(cr.UID),
+		ObjectGeneration: cr.Generation,
+		Preview:          e.preview(ctx, cr.Namespace),
+		ServerAddress:    e.idpAddress,
+		Action:           action,
+		Verb:             verb,
+		HTTPMethod:       strings.ToUpper(verb),
+		StatusCode:       status,
+		Outcome:          outcome,
+	})
+}
+
+// emitDelete records a delete sent to the apiserver: the object deleted, the
+// user it belonged to as the affected user.
+func (e *external) emitDelete(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, action string, ref objectRef, err error) {
+	outcome, status := auditing.KubeOutcome(err)
+	e.audit.Emit(ctx, audit.Event{
+		Message:               body(action, outcome),
+		AffectedUser:          cr.Spec.Username,
+		Namespace:             ref.namespace,
+		Group:                 ref.group,
+		Version:               ref.version,
+		Resource:              ref.resource,
+		Kind:                  ref.kind,
+		ObjectName:            ref.name,
+		ObjectUID:             ref.uid,
+		ObjectResourceVersion: ref.resourceVersion,
+		Preview:               e.preview(ctx, ref.namespace),
+		Action:                action,
+		Verb:                  "delete",
+		HTTPMethod:            "DELETE",
+		StatusCode:            status,
+		Outcome:               outcome,
+	})
+}

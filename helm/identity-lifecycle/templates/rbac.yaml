@@ -32,6 +32,11 @@ rules:
     resources: {{ toJson .resources }}
     verbs: ["get", "list", "delete"]
   {{- end }}
+  # The audit records' preview key: whether a target's Namespace carries
+  # krateo.io/purpose=preview-sandbox, read from the apiserver (uncached get).
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get"]
   # Audit trail: every lifecycle step emits an event.
   - apiGroups: ["", "events.k8s.io"]
     resources: ["events"]

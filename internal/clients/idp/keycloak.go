@@ -77,17 +77,17 @@ func (k *Keycloak) IsDisabled(ctx context.Context, username string) (bool, error
 }
 
 // Disable implements Gateway.
-func (k *Keycloak) Disable(ctx context.Context, username string) error {
+func (k *Keycloak) Disable(ctx context.Context, username string) (Write, error) {
 	tok, err := k.token(ctx)
 	if err != nil {
-		return err
+		return Write{}, err
 	}
 	usr, err := k.lookupUser(ctx, tok, username)
 	if err != nil {
-		return err
+		return Write{}, err
 	}
 	if usr == nil || !usr.Enabled {
-		return nil // idempotent
+		return Write{}, nil // idempotent
 	}
 
 	body := strings.NewReader(`{"enabled":false}`)
@@ -95,53 +95,57 @@ func (k *Keycloak) Disable(ctx context.Context, username string) error {
 		strings.TrimSuffix(k.opts.BaseURL, "/"), url.PathEscape(k.opts.Realm), url.PathEscape(usr.ID))
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, uri, body)
 	if err != nil {
-		return err
+		return Write{}, err
 	}
 	req.Header.Set("Authorization", "Bearer "+tok)
 	req.Header.Set("Content-Type", "application/json")
 
+	w := Write{Method: http.MethodPut}
 	res, err := k.http.Do(req)
 	if err != nil {
-		return err
+		return w, err
 	}
 	defer res.Body.Close()
+	w.Status = res.StatusCode
 	if res.StatusCode >= 300 {
-		return fmt.Errorf("keycloak: disable user %q: unexpected status %s", username, res.Status)
+		return w, fmt.Errorf("keycloak: disable user %q: unexpected status %s", username, res.Status)
 	}
-	return nil
+	return w, nil
 }
 
 // Logout implements Gateway.
-func (k *Keycloak) Logout(ctx context.Context, username string) error {
+func (k *Keycloak) Logout(ctx context.Context, username string) (Write, error) {
 	tok, err := k.token(ctx)
 	if err != nil {
-		return err
+		return Write{}, err
 	}
 	usr, err := k.lookupUser(ctx, tok, username)
 	if err != nil {
-		return err
+		return Write{}, err
 	}
 	if usr == nil {
-		return nil // no account, no sessions
+		return Write{}, nil // no account, no sessions
 	}
 
 	uri := fmt.Sprintf("%s/admin/realms/%s/users/%s/logout",
 		strings.TrimSuffix(k.opts.BaseURL, "/"), url.PathEscape(k.opts.Realm), url.PathEscape(usr.ID))
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, uri, nil)
 	if err != nil {
-		return err
+		return Write{}, err
 	}
 	req.Header.Set("Authorization", "Bearer "+tok)
 
+	w := Write{Method: http.MethodPost}
 	res, err := k.http.Do(req)
 	if err != nil {
-		return err
+		return w, err
 	}
 	defer res.Body.Close()
+	w.Status = res.StatusCode
 	if res.StatusCode >= 300 {
-		return fmt.Errorf("keycloak: logout user %q: unexpected status %s", username, res.Status)
+		return w, fmt.Errorf("keycloak: logout user %q: unexpected status %s", username, res.Status)
 	}
-	return nil
+	return w, nil
 }
 
 func (k *Keycloak) token(ctx context.Context) (string, error) {
