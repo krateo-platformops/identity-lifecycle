@@ -88,9 +88,13 @@ const (
 	ReasonDecisionNotAttributed prv1.ConditionReason = "DecisionNotAttributed"
 	ReasonDecisionStampStale    prv1.ConditionReason = "DecisionStampStale"
 	ReasonKeycloakUserMismatch  prv1.ConditionReason = "KeycloakUserMismatch"
-	ReasonUsernameTaken         prv1.ConditionReason = "UsernameTaken"
-	ReasonProvisioning          prv1.ConditionReason = "Provisioning"
-	ReasonClaimedByOther        prv1.ConditionReason = "ClientConfigClaimedByOther"
+	// ReasonEmailFailed: the identity provider answered the set-password
+	// email with anything but 204 (or did not answer); the message carries
+	// the HTTP status. Retried with backoff.
+	ReasonEmailFailed    prv1.ConditionReason = "EmailFailed"
+	ReasonUsernameTaken  prv1.ConditionReason = "UsernameTaken"
+	ReasonProvisioning   prv1.ConditionReason = "Provisioning"
+	ReasonClaimedByOther prv1.ConditionReason = "ClientConfigClaimedByOther"
 
 	ReasonHubSpotSynced  prv1.ConditionReason = "Synced"
 	ReasonHubSpotPending prv1.ConditionReason = "Pending"

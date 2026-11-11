@@ -174,6 +174,19 @@ ones before it):
    72h); `status.emailQueuedAt` is set only on Keycloak's `204` (phase `EmailQueued`: Keycloak
    accepted the email for sending, which is not delivery).
 
+**A failed send.** Keycloak records no user event (`SEND_EXECUTE_ACTIONS` or `SEND_ERROR`) for
+an admin-triggered execute-actions email, success or failure: on an SMTP failure the `PUT` answers
+`500` ("Failed to send execute actions email") and the reason is only in Keycloak's server log.
+The controller is therefore the place a failed send shows. Any answer but `204` (or none) is:
+
+- an audit record (`user.actions_email`, outcome failure, the status code);
+- Ready `EmailFailed`, its message carrying the HTTP status, and a Warning Event; the phase stays
+  `UserCreated` (a failed resend keeps `EmailQueued` from the earlier send, and the resend pending);
+- one count of **`krateo_accessrequest_email_failures_total{reason}`** on `:8080/metrics`,
+  `reason` = `http_<status>`, `no_answer` (sent, nothing came back) or `not_sent`; alert on its
+  increase, e.g. `increase(krateo_accessrequest_email_failures_total[15m]) > 0`;
+- retried with the controller's backoff, sending only the email again (never a second user).
+
 **Drift.** On every reconcile of a request that created a user, the user holding the name must
 still be `status.keycloakUserId`. Otherwise (deleted, or recreated: the OIDC sub moved) Ready is
 `KeycloakUserMismatch`, a Warning Event is recorded, and nothing is done automatically: no join,

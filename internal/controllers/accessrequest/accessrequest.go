@@ -64,6 +64,7 @@ const (
 	reasonEmailQueued   plumbingevent.Reason = "SetPasswordEmailQueued"
 	reasonUsernameTaken plumbingevent.Reason = "UsernameTaken"
 	reasonUserMismatch  plumbingevent.Reason = "IdentityProviderUserMismatch"
+	reasonEmailFailed   plumbingevent.Reason = "SetPasswordEmailFailed"
 
 	actionCreateUser plumbingevent.Action = "CreateUser"
 	actionJoinGroup  plumbingevent.Action = "JoinGroup"
@@ -91,6 +92,9 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 	}
 
 	c := newConnector(mgr.GetClient(), mgr.GetAPIReader(), *o.AccessRequest, log, plumbingevent.NewAPIRecorder(recorder), o.Audit, o.Excluded)
+	if c.emails, err = newEmailFailures(o.MeterProvider); err != nil {
+		return err
+	}
 	r := reconciler.NewReconciler(mgr,
 		resource.ManagedKind(accessrequestv1alpha1.AccessRequestGroupVersionKind),
 		reconciler.WithExternalConnecter(c),
@@ -135,6 +139,7 @@ type connector struct {
 	excluded *auditing.Excluded
 	tracer   trace.Tracer
 	now      func() time.Time
+	emails   *emailFailures
 
 	// newGateway and hubspot are replaced by tests.
 	newGateway func(idp.KeycloakOpts) idp.AccessGateway
@@ -194,6 +199,7 @@ func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconcile
 		rec:        c.rec,
 		audit:      c.audit,
 		excluded:   c.excluded,
+		emails:     c.emails,
 		tracer:     c.tracer,
 		now:        c.now,
 	}, nil
@@ -230,6 +236,7 @@ type external struct {
 	excluded   *auditing.Excluded
 	tracer     trace.Tracer
 	now        func() time.Time
+	emails     *emailFailures
 
 	plan plan
 	// observed is the status Observe computed. The runtime's finalizer
@@ -549,6 +556,21 @@ func (e *external) sendEmail(ctx context.Context, cr *accessrequestv1alpha1.Acce
 	})
 	e.emitIdP(ctx, cr, auditActionActionsEmail, "put", w, err)
 	if err != nil {
+		// Keycloak records no event for an admin-triggered send: its answer
+		// is the only failure signal. The phase stays where it was (an
+		// email not queued is not EmailQueued); the runtime retries with
+		// backoff, sending only the email again.
+		reason := emailFailureReason(w)
+		e.emails.add(ctx, reason)
+		msg := "the identity provider did not accept the set-password email"
+		if w.Status != 0 {
+			msg += fmt.Sprintf(" (HTTP %d)", w.Status)
+		} else {
+			msg += " (" + reason + ")"
+		}
+		msg += "; retried with backoff"
+		cr.SetConditions(notReady(accessrequestv1alpha1.ReasonEmailFailed, msg))
+		e.rec.Event(cr, plumbingevent.Warning(reasonEmailFailed, actionSendEmail, errors.New(msg)))
 		return fmt.Errorf("cannot send the set-password email: %w", err)
 	}
 	// A resend asked before the first email is answered by it.

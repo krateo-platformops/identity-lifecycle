@@ -2,7 +2,10 @@ package accessrequest
 
 import (
 	"context"
+
 	"encoding/json"
+	"github.com/krateo-platformops/audit"
+	at "github.com/krateo-platformops/identity-lifecycle/internal/auditing/auditingtest"
 	"net/http"
 	"strings"
 	"testing"
@@ -757,5 +760,69 @@ func TestConcurrentApprovalsAreSerializedByKeycloak(t *testing.T) {
 	}
 	if cr := h.get(); cr.Status.Phase != accessrequestv1alpha1.PhaseEmailQueued || cr.Status.KeycloakUserID != h.fk.UserID("ada") {
 		t.Fatalf("the winning approval: %q", cr.Status.Phase)
+	}
+}
+
+// TestEmailAnswered500IsTheOnlyFailureSignal: Keycloak records no event for
+// an admin-triggered execute-actions email, so the controller's record,
+// condition and counter are where a failed send shows.
+func TestEmailAnswered500IsTheOnlyFailureSignal(t *testing.T) {
+	h := newHarness(t, nil, nil, withoutHubSpot)
+	h.reconcile()
+	h.decide(accessrequestv1alpha1.DecisionApproved, true)
+	h.fk.Force(idptest.CallActions, http.StatusInternalServerError) // "Failed to send execute actions email"
+	for i := 0; i < 2; i++ {
+		if _, err := h.reconcileErr(); err == nil {
+			t.Fatal("a 500 must fail the reconcile (retried with backoff)")
+		}
+	}
+	cr := h.get()
+	c := cr.GetCondition(commonv1.TypeReady)
+	if c.Reason != accessrequestv1alpha1.ReasonEmailFailed || !strings.Contains(c.Message, "HTTP 500") {
+		t.Fatalf("want Ready EmailFailed naming HTTP 500, got %s %q", c.Reason, c.Message)
+	}
+	if cr.Status.Phase != accessrequestv1alpha1.PhaseUserCreated || cr.Status.EmailQueuedAt != nil {
+		t.Fatalf("a refused email is not queued: phase %q, emailQueuedAt %v", cr.Status.Phase, cr.Status.EmailQueuedAt)
+	}
+	if n := h.emailFailures("http_500"); n != 2 {
+		t.Fatalf("%s{reason=http_500} = %d, want 2", MetricEmailFailures, n)
+	}
+	recs := at.Pick(h.records(), auditActionActionsEmail, "put", audit.OutcomeFailure)
+	if len(recs) != 2 || at.Attrs(recs[0])[audit.KeyHTTPStatusCode] != "500" {
+		t.Fatalf("want 2 failure records with status 500, got %d", len(recs))
+	}
+
+	h.fk.Force(idptest.CallActions, 0)
+	h.reconcile()
+	cr = h.get()
+	if cr.Status.Phase != accessrequestv1alpha1.PhaseEmailQueued || h.fk.Calls(idptest.CallCreateUser) != 1 {
+		t.Fatalf("the retry queues the email without recreating the user: %q, %d creates", cr.Status.Phase, h.fk.Calls(idptest.CallCreateUser))
+	}
+	if c := cr.GetCondition(commonv1.TypeReady); c.Status != metav1.ConditionTrue {
+		t.Fatalf("queued: want Ready True, got %s", c.Reason)
+	}
+
+	// A failed resend keeps the earlier queueing and the resend pending.
+	h.fk.Force(idptest.CallActions, http.StatusBadGateway)
+	h.annotate(accessrequestv1alpha1.AnnotationResend, "t1")
+	if _, err := h.reconcileErr(); err == nil {
+		t.Fatal("want the resend failure")
+	}
+	cr = h.get()
+	if cr.Status.LastResend == "t1" || cr.GetCondition(commonv1.TypeReady).Reason != accessrequestv1alpha1.ReasonEmailFailed || h.emailFailures("http_502") != 1 {
+		t.Fatalf("a failed resend is not consumed: lastResend %q, Ready %s", cr.Status.LastResend, cr.GetCondition(commonv1.TypeReady).Reason)
+	}
+}
+
+func TestEmailFailureReason(t *testing.T) {
+	for want, w := range map[string]idp.Write{
+		"not_sent":  {},
+		"no_answer": {Method: http.MethodPut},
+		"http_500":  {Method: http.MethodPut, Status: 500},
+		"http_400":  {Method: http.MethodPut, Status: 400},
+	} {
+		if got := emailFailureReason(w); got != want {
+			t.Errorf("%+v: got %s, want %s", w, got, want)
+		}
 	}
 }

@@ -217,6 +217,11 @@ func newHarness(t *testing.T, cr *accessrequestv1alpha1.AccessRequest, objs []cl
 	c := newConnector(kube, kube, o, logging.NewNopLogger(), plumbingevent.NewNopRecorder(), ah.Emitter, ah.Excluded)
 	c.tracer = ah.Tracer
 	c.now = h.clock
+	em, err := newEmailFailures(ah.MP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.emails = em
 	h.c = c
 	h.r = reconciler.NewReconciler(&prfake.Manager{Client: kube, Scheme: scheme},
 		resource.ManagedKind(accessrequestv1alpha1.AccessRequestGroupVersionKind),
@@ -328,6 +333,12 @@ func (h *harness) annotate(k, v string) {
 // keycloakWrites is every write the fake Keycloak received.
 func (h *harness) keycloakWrites() int {
 	return h.fk.Calls(idptest.CallCreateUser) + h.fk.Calls(idptest.CallJoin) + h.fk.Calls(idptest.CallActions) + h.fk.Calls(idptest.CallLeave)
+}
+
+// emailFailures is krateo.accessrequest.email.failures for reason.
+func (h *harness) emailFailures(reason string) int64 {
+	h.t.Helper()
+	return h.audit.Counter(h.t, MetricEmailFailures, map[string]string{"reason": reason})
 }
 
 func (h *harness) ready() commonv1.Condition {

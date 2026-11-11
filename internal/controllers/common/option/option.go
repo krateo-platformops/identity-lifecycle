@@ -5,6 +5,7 @@ import (
 
 	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
 	"github.com/krateo-platformops/provider-runtime/pkg/controller"
+	"go.opentelemetry.io/otel/metric"
 
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/hubspot"
 
@@ -33,6 +34,10 @@ type SetupOptions struct {
 	// Excluded counts the writes the AUDIT-7 predicate keeps out of the
 	// trail (krateo-platformops/installer#413). A nil counter counts nothing.
 	Excluded *auditing.Excluded
+
+	// MeterProvider serves the controllers' own counters (with the audit
+	// counters, on :8080/metrics); the global one when nil.
+	MeterProvider metric.MeterProvider
 
 	// AccessRequest configures the AccessRequest controller; nil leaves it
 	// off (the default: its CRD may not be installed).

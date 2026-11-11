@@ -184,6 +184,7 @@ func main() {
 		Audit:         auditEmitter,
 		Excluded:      excluded,
 		AccessRequest: arOpts,
+		MeterProvider: mp,
 	}); err != nil {
 		log.Error(err, "Cannot setup controllers")
 		os.Exit(1)
