@@ -4,7 +4,14 @@
 #
 #   usage: KUBECONFIG=<disposable cluster> EXPECT_CONTEXT=<its context> \
 #          IMAGE=ghcr.io/krateo-platformops/identity-lifecycle:<tag>@sha256:<digest> \
+#          REALM_RENDERED=<helm template output of the krateo-keycloak-realm chart> \
 #          hack/e2e-accessrequest.sh
+#
+# The fixture realm is the realm chart's own: its KeycloakRealm spec (realm name, lifespan,
+# flags) and its KeycloakGroups (tenants, platform-admins) are read from REALM_RENDERED, never
+# retyped; only the SMTP server (the sink) is the fixture's. The identity-lifecycle client's
+# roles are the installer's two-client decision (CLIENT_ROLES, default
+# manage-users,view-users,query-groups).
 #
 # Proves, through the intake and the controller as deployed:
 #   - the intake files a request (202), answers a duplicate and a honeypot with the same 202,
@@ -27,12 +34,14 @@ set -uo pipefail
 : "${KUBECONFIG:?point KUBECONFIG at a disposable cluster}"
 : "${EXPECT_CONTEXT:?the context this run may write to}"
 : "${IMAGE:?ghcr.io/...:<tag>@sha256:<digest>}"
+: "${REALM_RENDERED:?helm template output of krateo-keycloak-realm}"
+CLIENT_ROLES="${CLIENT_ROLES:-manage-users,view-users,query-groups}"
 case "$IMAGE" in *@sha256:*) ;; *) echo "IMAGE must be pinned by digest"; exit 2;; esac
 ctx=$(kubectl config current-context 2>/dev/null || true)
 [ "$ctx" = "$EXPECT_CONTEXT" ] || { echo "refusing: current context '$ctx' is not '$EXPECT_CONTEXT'"; exit 2; }
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-KC_IMAGE="quay.io/keycloak/keycloak:26.4.7@sha256:9409c59bdfb65dbffa20b11e6f18b8abb9281d480c7ca402f51ed3d5977e6007"
+KC_IMAGE="quay.io/keycloak/keycloak:26.6.3@sha256:9b0330756022422149aa6502eb2def8cd47c6e1b000c7c65cdb13e7c0133e992"
 MAILPIT_IMAGE="axllent/mailpit:v1.28.0@sha256:c076638db1e15662150be4fb62b8a6e96ef6ba5bde90c838a0239225854830f7"
 KYVERNO_CHART_VERSION=3.9.2 # Kyverno v1.19.2
 NS=krateo-access-requests
@@ -142,23 +151,45 @@ A() {
 kcuser() { A "$KC/admin/realms/krateo/users?username=$1&exact=true" | jq -r '.[0].id // ""'; }
 kcusers() { A "$KC/admin/realms/krateo/users?username=$1&exact=true" | jq -r 'length'; }
 
-step "3. Realm krateo: SMTP -> the sink, group tenants, the narrow identity-lifecycle client"
-A -X POST "$KC/admin/realms" -d '{
-  "realm":"krateo","enabled":true,"registrationAllowed":false,"resetPasswordAllowed":true,
-  "actionTokenGeneratedByAdminLifespan":259200,
-  "smtpServer":{"host":"mailpit.mail.svc.cluster.local","port":"1025","from":"noreply@example.invalid",
-                "fromDisplayName":"Krateo e2e","ssl":"false","starttls":"false","auth":"false"}}' \
-  && pass "realm created with SMTP to the sink" || { fail "realm"; exit 1; }
-A -X POST "$KC/admin/realms/krateo/groups" -d '{"name":"tenants"}' && pass "group tenants" || fail "group tenants"
+step "3. The realm chart's realm and groups (from REALM_RENDERED), SMTP -> the sink, the narrow client"
+# The KeycloakRealm spec is a RealmRepresentation (the KOG's fields are Keycloak's): drop the
+# KOG's configurationRef, add the fixture's SMTP server.
+REALM_JSON=$(python3 -I - "$REALM_RENDERED" <<'PY'
+import json, sys, yaml
+docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
+realms = [d for d in docs if d.get("kind") == "KeycloakRealm"]
+assert len(realms) == 1, "want one KeycloakRealm"
+spec = dict(realms[0]["spec"]); spec.pop("configurationRef", None)
+spec["smtpServer"] = {"host": "mailpit.mail.svc.cluster.local", "port": "1025", "from": "noreply@example.invalid",
+                      "fromDisplayName": "Krateo e2e", "ssl": "false", "starttls": "false", "auth": "false"}
+print(json.dumps(spec))
+PY
+)
+RGROUPS=$(python3 -I - "$REALM_RENDERED" <<'PY'
+import sys, yaml
+for d in yaml.safe_load_all(open(sys.argv[1])):
+    if d and d.get("kind") == "KeycloakGroup":
+        print(d["spec"]["name"])
+PY
+)
+REALM=$(jq -r .realm <<<"$REALM_JSON")
+echo "      realm from the chart: $(jq -c 'del(.smtpServer)' <<<"$REALM_JSON")"
+echo "      groups from the chart: $(echo $RGROUPS)"
+expect "$REALM" "krateo" "the chart's realm is krateo"
+grep -qx tenants <<<"$RGROUPS" && pass "the chart renders group tenants" || fail "no group tenants in the chart"
+A -X POST "$KC/admin/realms" -d "$REALM_JSON" && pass "realm $REALM created as the chart renders it, SMTP to the sink" || { fail "realm"; exit 1; }
+for g in $RGROUPS; do A -X POST "$KC/admin/realms/$REALM/groups" -d "{\"name\":\"$g\"}" && pass "group $g" || fail "group $g"; done
+expect "$(A "$KC/admin/realms/$REALM" | jq -r '[.actionTokenGeneratedByAdminLifespan,.registrationAllowed,.verifyEmail]|map(tostring)|join("/")')" \
+  "$(jq -r '[.actionTokenGeneratedByAdminLifespan,.registrationAllowed,.verifyEmail]|map(tostring)|join("/")' <<<"$REALM_JSON")" "Keycloak holds the chart's lifespan and flags"
 A -X POST "$KC/admin/realms/krateo/clients" -d "{\"clientId\":\"identity-lifecycle\",\"publicClient\":false,\"serviceAccountsEnabled\":true,\"standardFlowEnabled\":false,\"directAccessGrantsEnabled\":false,\"secret\":\"$CS\"}"
 CID=$(A "$KC/admin/realms/krateo/clients?clientId=identity-lifecycle" | jq -r '.[0].id')
 SA=$(A "$KC/admin/realms/krateo/clients/$CID/service-account-user" | jq -r .id)
 RM=$(A "$KC/admin/realms/krateo/clients?clientId=realm-management" | jq -r '.[0].id')
-ROLES=$(for r in manage-users view-users query-groups; do A "$KC/admin/realms/krateo/clients/$RM/roles/$r"; done | jq -s -c .)
+ROLES=$(for r in ${CLIENT_ROLES//,/ }; do A "$KC/admin/realms/krateo/clients/$RM/roles/$r"; done | jq -s -c .)
 A -X POST "$KC/admin/realms/krateo/users/$SA/role-mappings/clients/$RM" -d "$ROLES" \
-  && pass "client identity-lifecycle: realm-management manage-users, view-users, query-groups only" || fail "client roles"
+  && pass "client identity-lifecycle: realm-management $CLIENT_ROLES only" || fail "client roles"
 expect "$(A "$KC/admin/realms/krateo/users/$SA/role-mappings/clients/$RM" | jq -r '[.[].name]|sort|join(",")')" \
-  "manage-users,query-groups,view-users" "the client holds exactly those three roles"
+  "$(tr ',' '\n' <<<"$CLIENT_ROLES" | sort | paste -sd, -)" "the client holds exactly those roles"
 
 step "4. Kyverno chart $KYVERNO_CHART_VERSION (v1.19.2)"
 helm install kyverno kyverno --repo https://kyverno.github.io/kyverno/ --version "$KYVERNO_CHART_VERSION" \
@@ -368,6 +399,10 @@ waitFor 30 sh -c "[ \"\$(curl -sf '$MP/api/v1/search?query=to:%22$E_MF%22' | jq 
   && pass "recovery: the email arrived" || fail "no email after recovery"
 expect "$(kcusers e2emailfail)" 1 "one Keycloak user (no recreate on retry)"
 expect "$(ar "$RMF" '{.status.keycloakUserId}')" "$(kcuser e2emailfail)" "the same user id"
+
+# An observation, not an assertion: what Keycloak itself records of the admin-triggered sends
+# (the realm chart enables SEND_EXECUTE_ACTIONS and SEND_ERROR events).
+echo "      Keycloak user events SEND_EXECUTE_ACTIONS: $(A "$KC/admin/realms/krateo/events?type=SEND_EXECUTE_ACTIONS&max=100" | jq -r length), SEND_ERROR: $(A "$KC/admin/realms/krateo/events?type=SEND_ERROR&max=100" | jq -r length)"
 
 step "14. the controller's own updates pass the policies; no Forbidden"
 expect "$(kubectl -n krateo-system logs "$CTRL_POD" 2>/dev/null | grep -ci forbidden)" 0 "no Forbidden in the controller log"
