@@ -52,10 +52,9 @@ func (e *external) hubspotNext(cr *accessrequestv1alpha1.AccessRequest) (hubspot
 	if cr.Spec.Source == accessrequestv1alpha1.SourcePortal && hs.FormSubmittedAt == nil {
 		return hubspotForm, ""
 	}
-	attributed := cr.GetAnnotations()[accessrequestv1alpha1.AnnotationDecidedBy] != ""
 	var want string
 	switch {
-	case !attributed:
+	case !attributed(cr):
 	case cr.Spec.Decision == accessrequestv1alpha1.DecisionRejected:
 		want = accessrequestv1alpha1.HubSpotAccessRejected
 	case cr.Spec.Decision != accessrequestv1alpha1.DecisionApproved:

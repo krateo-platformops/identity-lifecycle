@@ -61,8 +61,9 @@ const ClaimAnnotation = "authn.krateo.io/claim"
 const (
 	reasonUserCreated   plumbingevent.Reason = "IdentityProviderUserCreated"
 	reasonGroupJoined   plumbingevent.Reason = "IdentityProviderGroupJoined"
-	reasonEmailSent     plumbingevent.Reason = "SetPasswordEmailSent"
+	reasonEmailQueued   plumbingevent.Reason = "SetPasswordEmailQueued"
 	reasonUsernameTaken plumbingevent.Reason = "UsernameTaken"
+	reasonUserMismatch  plumbingevent.Reason = "IdentityProviderUserMismatch"
 
 	actionCreateUser plumbingevent.Action = "CreateUser"
 	actionJoinGroup  plumbingevent.Action = "JoinGroup"
@@ -231,6 +232,10 @@ type external struct {
 	now        func() time.Time
 
 	plan plan
+	// observed is the status Observe computed. The runtime's finalizer
+	// update on a first pass reloads the object (and so its status) from
+	// the apiserver; Update puts the observation back.
+	observed *accessrequestv1alpha1.AccessRequestStatus
 }
 
 func (e *external) span(ctx context.Context, name string) (context.Context, func()) {
@@ -262,19 +267,18 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 
 	var ready commonv1.Condition
 	decision := cr.Spec.Decision
-	stamp := cr.GetAnnotations()[accessrequestv1alpha1.AnnotationDecidedBy]
+	stamp, stampOK, stampWhy := decisionStamp(cr)
 	switch {
 	case decision == "" || decision == accessrequestv1alpha1.DecisionPending:
 		st.Phase = accessrequestv1alpha1.PhasePending
 		ready = notReady(accessrequestv1alpha1.ReasonAwaitingDecision, "awaiting an administrator's decision")
 
-	case stamp == "":
+	case !stampOK:
+		// Fail closed: a decision without its own stamp is never acted on.
 		if st.Phase == "" {
 			st.Phase = accessrequestv1alpha1.PhasePending
 		}
-		ready = notReady(accessrequestv1alpha1.ReasonDecisionNotAttributed, fmt.Sprintf(
-			"decision %s carries no %s annotation (stamped server-side on the update that sets the decision); not acted on",
-			decision, accessrequestv1alpha1.AnnotationDecidedBy))
+		ready = stampWhy
 
 	case decision == accessrequestv1alpha1.DecisionRejected:
 		attribute(cr, stamp, now)
@@ -284,6 +288,15 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 			msg = "rejected after an approval: the identity-provider user created then is kept (deprovision it with a UserLifecycle)"
 		}
 		ready = commonv1.Available().WithMessage(msg)
+		if st.KeycloakUserID != "" {
+			mismatch, err := e.drift(ctx, cr)
+			if err != nil {
+				return reconciler.ExternalObservation{}, err
+			}
+			if mismatch != nil {
+				ready = *mismatch
+			}
+		}
 
 	case decision == accessrequestv1alpha1.DecisionApproved:
 		attribute(cr, stamp, now)
@@ -296,8 +309,15 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 		ready = notReady(accessrequestv1alpha1.ReasonAwaitingDecision, fmt.Sprintf("unknown decision %q", decision))
 	}
 	cr.SetConditions(ready)
+	e.duplicates(ctx, cr)
 
 	e.plan.hubspot = e.hubspotDue(cr, now)
+	e.observed = cr.Status.DeepCopy()
+	if len(cr.GetFinalizers()) == 0 {
+		// First pass: the runtime adds its finalizer, which reloads the
+		// status; an Update pass writes the observation back.
+		return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: false}, nil
+	}
 	if !e.plan.keycloak() && !e.plan.hubspot {
 		reason := auditing.ReasonUnchanged
 		if ready.Status != metav1.ConditionTrue {
@@ -307,6 +327,33 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 		return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: true}, nil
 	}
 	return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: false}, nil
+}
+
+// decisionStamp is the decider of the current spec.decision: the
+// decided-by stamp, when decided-value (stamped in the same server-side
+// update) is the current decision. An annotation is history: a stamp left by
+// an earlier decision never attributes a later one. ok is false, with the
+// Ready condition saying why, when the decision has no stamp of its own.
+func decisionStamp(cr *accessrequestv1alpha1.AccessRequest) (by string, ok bool, why commonv1.Condition) {
+	ann := cr.GetAnnotations()
+	by, value := ann[accessrequestv1alpha1.AnnotationDecidedBy], ann[accessrequestv1alpha1.AnnotationDecidedValue]
+	switch {
+	case by == "" || value == "":
+		return "", false, notReady(accessrequestv1alpha1.ReasonDecisionNotAttributed, fmt.Sprintf(
+			"decision %s carries no %s and %s stamp (set server-side by the update that sets the decision); not acted on",
+			cr.Spec.Decision, accessrequestv1alpha1.AnnotationDecidedBy, accessrequestv1alpha1.AnnotationDecidedValue))
+	case value != cr.Spec.Decision:
+		return "", false, notReady(accessrequestv1alpha1.ReasonDecisionStampStale, fmt.Sprintf(
+			"the stamp attributes decision %s, not the current %s (the decision changed without the server-side stamp); not acted on",
+			value, cr.Spec.Decision))
+	}
+	return by, true, commonv1.Condition{}
+}
+
+// attributed reports whether the current decision carries its own stamp.
+func attributed(cr *accessrequestv1alpha1.AccessRequest) bool {
+	_, ok, _ := decisionStamp(cr)
+	return ok
 }
 
 // attribute copies the server-side decided-by stamp into the status, and
@@ -327,8 +374,7 @@ func attribute(cr *accessrequestv1alpha1.AccessRequest, stamp string, now time.T
 // answer of its successful write.
 func (e *external) observeApproved(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest, now time.Time) (commonv1.Condition, error) {
 	st := &cr.Status
-	switch {
-	case st.KeycloakUserID == "":
+	if st.KeycloakUserID == "" {
 		why, err := e.unavailable(ctx, cr.Spec.Username)
 		if err != nil {
 			return commonv1.Condition{}, fmt.Errorf("cannot check the username's availability: %w", err)
@@ -343,13 +389,22 @@ func (e *external) observeApproved(ctx context.Context, cr *accessrequestv1alpha
 		st.Phase = accessrequestv1alpha1.PhaseApproved
 		e.plan.createUser, e.plan.join, e.plan.email = true, true, true
 		return notReady(accessrequestv1alpha1.ReasonProvisioning, "creating the identity-provider user"), nil
-
+	}
+	// A created request: the user the request created must still hold the
+	// name (the OIDC sub is its id).
+	if mismatch, err := e.drift(ctx, cr); err != nil || mismatch != nil {
+		if err != nil {
+			return commonv1.Condition{}, err
+		}
+		return *mismatch, nil // no automatic action
+	}
+	switch {
 	case st.Group == "":
 		st.Phase = accessrequestv1alpha1.PhaseUserCreated
 		e.plan.join, e.plan.email = true, true
 		return notReady(accessrequestv1alpha1.ReasonProvisioning, fmt.Sprintf("adding the user to group %q", e.opts.Group)), nil
 
-	case st.EmailSentAt == nil:
+	case st.EmailQueuedAt == nil:
 		st.Phase = accessrequestv1alpha1.PhaseUserCreated
 		e.plan.email = true
 		return notReady(accessrequestv1alpha1.ReasonProvisioning, "sending the set-password email"), nil
@@ -369,18 +424,18 @@ func (e *external) observeApproved(ctx context.Context, cr *accessrequestv1alpha
 		st.Phase = accessrequestv1alpha1.PhaseOnboarded
 		return commonv1.Available().WithMessage("the user signed in"), nil
 	case other:
-		st.Phase = accessrequestv1alpha1.PhaseEmailSent
+		st.Phase = accessrequestv1alpha1.PhaseEmailQueued
 		return notReady(accessrequestv1alpha1.ReasonClaimedByOther, fmt.Sprintf(
 			"Secret %s/%s exists without this user's claim: another identity signed in with the name",
 			e.opts.ClientConfigNamespace, clientConfigName(cr.Spec.Username))), nil
 	}
 
-	st.Phase = accessrequestv1alpha1.PhaseEmailSent
+	st.Phase = accessrequestv1alpha1.PhaseEmailQueued
 	if v := cr.GetAnnotations()[accessrequestv1alpha1.AnnotationResend]; v != "" && v != st.LastResend {
 		e.plan.email, e.plan.resend = true, v
 		return notReady(accessrequestv1alpha1.ReasonProvisioning, "resending the set-password email"), nil
 	}
-	return commonv1.Available().WithMessage("set-password email sent; awaiting the first sign-in"), nil
+	return commonv1.Available().WithMessage("set-password email queued by the identity provider; awaiting the first sign-in"), nil
 }
 
 // Create is never called: Observe reports the request as existing. It is a
@@ -395,6 +450,9 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 	cr, ok := mg.(*accessrequestv1alpha1.AccessRequest)
 	if !ok {
 		return errNotAccessRequest
+	}
+	if e.observed != nil {
+		cr.Status = *e.observed.DeepCopy()
 	}
 	p := e.plan
 	if p.createUser {
@@ -499,16 +557,16 @@ func (e *external) sendEmail(ctx context.Context, cr *accessrequestv1alpha1.Acce
 	}
 	at := metav1.Time{Time: e.now()}
 	if err := e.persist(ctx, cr, func(st *accessrequestv1alpha1.AccessRequestStatus) {
-		st.EmailSentAt = &at
-		st.Phase = accessrequestv1alpha1.PhaseEmailSent
+		st.EmailQueuedAt = &at
+		st.Phase = accessrequestv1alpha1.PhaseEmailQueued
 		if resend != "" {
 			st.LastResend = resend
 		}
 	}); err != nil {
 		return fmt.Errorf("sent the set-password email, but cannot persist it: %w", err)
 	}
-	cr.SetConditions(commonv1.Available().WithMessage("set-password email sent; awaiting the first sign-in"))
-	e.rec.Event(cr, plumbingevent.Normal(reasonEmailSent, actionSendEmail, "the identity provider accepted the set-password email"))
+	cr.SetConditions(commonv1.Available().WithMessage("set-password email queued by the identity provider; awaiting the first sign-in"))
+	e.rec.Event(cr, plumbingevent.Normal(reasonEmailQueued, actionSendEmail, "the identity provider accepted the set-password email"))
 	return nil
 }
 

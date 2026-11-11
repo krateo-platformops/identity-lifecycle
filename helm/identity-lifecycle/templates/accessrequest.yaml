@@ -134,9 +134,11 @@ subjects:
 {{- if .decidedByPolicy.enabled }}
 ---
 # Server-side attribution of a decision. A policy of its own: it changes no other policy.
-#   stamp-decided-by: on the UPDATE that changes spec.decision, the annotation
-#     access.krateo.io/decided-by is set to the requesting user (request.userInfo.username);
-#     any other update (the controller's own, a resend) leaves it alone.
+#   stamp-decided-by: on the UPDATE that changes spec.decision, access.krateo.io/decided-by is
+#     set to the requesting user (request.userInfo.username) and access.krateo.io/decided-value
+#     to the new decision, in that same update. The controller acts only when decided-value is
+#     the current decision: a stamp left by an earlier decision attributes nothing. Any other
+#     update (the controller's own, a resend) leaves the stamp alone.
 #   file-pending-unstamped: a request is created Pending and unstamped.
 #   keep-decided-by: an update that does not change the decision cannot change the stamp.
 apiVersion: kyverno.io/v1
@@ -171,6 +173,7 @@ spec:
           metadata:
             annotations:
               access.krateo.io/decided-by: {{ `"{{ request.userInfo.username }}"` }}
+              access.krateo.io/decided-value: {{ `"{{ request.object.spec.decision }}"` }}
     - name: file-pending-unstamped
       match:
         any:
@@ -179,11 +182,14 @@ spec:
               namespaces: [{{ .namespace | quote }}]
               operations: ["CREATE"]
       validate:
-        message: "an AccessRequest is filed with decision Pending and without access.krateo.io/decided-by"
+        message: "an AccessRequest is filed with decision Pending and without the access.krateo.io/decided-by or decided-value stamp"
         deny:
           conditions:
             any:
               - key: {{ `"{{ request.object.metadata.annotations.\"access.krateo.io/decided-by\" || '' }}"` }}
+                operator: NotEquals
+                value: ""
+              - key: {{ `"{{ request.object.metadata.annotations.\"access.krateo.io/decided-value\" || '' }}"` }}
                 operator: NotEquals
                 value: ""
               - key: {{ `"{{ request.object.spec.decision || 'Pending' }}"` }}
@@ -209,6 +215,9 @@ spec:
               - key: {{ `"{{ request.object.metadata.annotations.\"access.krateo.io/decided-by\" || '' }}"` }}
                 operator: NotEquals
                 value: {{ `"{{ request.oldObject.metadata.annotations.\"access.krateo.io/decided-by\" || '' }}"` }}
+              - key: {{ `"{{ request.object.metadata.annotations.\"access.krateo.io/decided-value\" || '' }}"` }}
+                operator: NotEquals
+                value: {{ `"{{ request.oldObject.metadata.annotations.\"access.krateo.io/decided-value\" || '' }}"` }}
 {{- end }}
 {{- end }}
 {{- end }}

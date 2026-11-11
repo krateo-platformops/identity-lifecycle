@@ -146,12 +146,14 @@ An `AccessRequest` (`accessrequests.identity.krateo.io`, namespaced, one namespa
 with `spec.decision: Pending`. An administrator decides by patching `spec.decision`
 (`Approved` or `Rejected`), the only field that may change; it never goes back to `Pending`.
 
-**Attribution.** The controller acts on a decision only when it carries the annotation
-`access.krateo.io/decided-by`, stamped server-side from the requesting user by the chart's
-optional Kyverno policy (`accessRequest.decidedByPolicy.enabled`) on the update that changes
-the decision, and copies it to `status.decidedBy`. The same policy refuses a request filed
-with a stamp or with a decision other than `Pending`, and an update that changes the stamp
-without changing the decision.
+**Attribution.** The chart's optional Kyverno policy (`accessRequest.decidedByPolicy.enabled`)
+stamps, in the update that changes the decision, `access.krateo.io/decided-by` (the requesting
+user) and `access.krateo.io/decided-value` (the new decision). An annotation survives later
+updates, so the stamp is history: the controller acts on a decision only when `decided-value`
+is the current `spec.decision` and `decided-by` is set (else Ready `DecisionNotAttributed` or
+`DecisionStampStale`, and nothing is done), and copies the decider to `status.decidedBy`. The
+same policy refuses a request filed stamped or not `Pending`, and an update that changes the
+stamp without changing the decision.
 
 **On an approval**, in order, each step persisted in the status from the answer of its own
 write before the next one is sent (a failed step is retried with backoff, never redoing the
@@ -169,10 +171,19 @@ ones before it):
    by id: `status.group`.
 3. **The set-password email**: `PUT .../users/{id}/execute-actions-email` with
    `["VERIFY_EMAIL","UPDATE_PASSWORD"]` and the link lifespan (`accessRequest.email.lifespan`,
-   72h); `status.emailSentAt` is set only on Keycloak's `204` (phase `EmailSent`).
+   72h); `status.emailQueuedAt` is set only on Keycloak's `204` (phase `EmailQueued`: Keycloak
+   accepted the email for sending, which is not delivery).
+
+**Drift.** On every reconcile of a request that created a user, the user holding the name must
+still be `status.keycloakUserId`. Otherwise (deleted, or recreated: the OIDC sub moved) Ready is
+`KeycloakUserMismatch`, a Warning Event is recorded, and nothing is done automatically: no join,
+email, resend or onboarding. **Duplicates.** Requests that are not rejected and ask for the same
+username each carry `DuplicateUsername=True` naming the others; approving one never acts on
+another, the availability check at approval decides, and Keycloak's unique username serializes
+concurrent approvals (the losing create's `409` is a `Conflict`).
 
 **Resend**: set the annotation `access.krateo.io/resend` to a new value (a timestamp) on an
-`EmailSent` request; each value is processed once (`status.lastResend`). **First sign-in**:
+`EmailQueued` request; each value is processed once (`status.lastResend`). **First sign-in**:
 once authn writes `<username>-clientconfig` claimed `["oidc", <issuer>, <keycloakUserId>]`,
 the phase is `Onboarded`. **On a rejection** nothing is written to Keycloak (phase
 `Rejected`). **Deleting** a request removes its finalizer and nothing else: the Keycloak user

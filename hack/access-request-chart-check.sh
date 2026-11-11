@@ -72,6 +72,8 @@ grep -q 'IDENTITY_LIFECYCLE_AR_ENABLED' "$ctrl" || err "the controller is not co
 pol=$(by '^kind: ClusterPolicy$' 'access-request-decided-by')
 [ -n "$pol" ] || err "no decided-by ClusterPolicy"
 grep -q 'request.userInfo.username' "$pol" || err "the stamp is not the requesting user"
+grep -q 'access.krateo.io/decided-value: "{{ request.object.spec.decision }}"' "$pol" || err "the stamp does not bind the decision it attributes"
+[ "$(grep -c 'decided-value' "$pol")" -ge 4 ] || err "decided-value is not guarded on create and on update"
 grep -q 'tenant-namespace-on-login' <<<"$out" && err "the chart renders another policy"
 helm template t "$tmp/chart" -f "$tmp/on.yaml" --set accessRequest.decidedByPolicy.enabled=false | grep -q '^kind: ClusterPolicy$' && err "the policy renders while off"
 

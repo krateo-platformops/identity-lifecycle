@@ -32,8 +32,9 @@ const (
 	// PhaseUserCreated: the Keycloak user exists (status.keycloakUserId);
 	// the set-password email is not sent yet.
 	PhaseUserCreated = "UserCreated"
-	// PhaseEmailSent: Keycloak accepted the set-password email (204).
-	PhaseEmailSent = "EmailSent"
+	// PhaseEmailQueued: Keycloak accepted the set-password email for
+	// sending (204). Accepted is not delivered.
+	PhaseEmailQueued = "EmailQueued"
 	// PhaseOnboarded: the user signed in once: authn wrote the user's
 	// credential Secret, claimed by this Keycloak user.
 	PhaseOnboarded = "Onboarded"
@@ -44,10 +45,16 @@ const (
 // Annotations.
 const (
 	// AnnotationDecidedBy is stamped server-side (a Kyverno mutate on the
-	// UPDATE that changes spec.decision) with the requesting user's name. The
-	// controller acts on a decision only when it carries this stamp, and
-	// copies it into status.decidedBy.
+	// UPDATE that changes spec.decision) with the requesting user's name,
+	// and copied into status.decidedBy.
 	AnnotationDecidedBy = "access.krateo.io/decided-by"
+
+	// AnnotationDecidedValue is stamped in the same UPDATE with the decision
+	// it attributes. An annotation survives later updates, so the stamp is
+	// history: the controller acts on a decision only when decided-value
+	// equals the current spec.decision (and decided-by is set), never on a
+	// stamp left by an earlier decision.
+	AnnotationDecidedValue = "access.krateo.io/decided-value"
 
 	// AnnotationResend asks for the set-password email again: set it to a new
 	// value (a timestamp) on an approved request whose email was sent. Each
@@ -67,12 +74,20 @@ const (
 	// TypeHubSpotSynced: the HubSpot copy of the request is current. False
 	// never blocks the request: the copy is retried with backoff.
 	TypeHubSpotSynced prv1.ConditionType = "HubSpotSynced"
+
+	// TypeDuplicateUsername: True when another request that is not
+	// rejected asks for the same username. Informational: approving one
+	// request never acts on another, and the availability check at approval
+	// decides.
+	TypeDuplicateUsername prv1.ConditionType = "DuplicateUsername"
 )
 
 // Reasons of the Ready and HubSpotSynced conditions.
 const (
 	ReasonAwaitingDecision      prv1.ConditionReason = "AwaitingDecision"
 	ReasonDecisionNotAttributed prv1.ConditionReason = "DecisionNotAttributed"
+	ReasonDecisionStampStale    prv1.ConditionReason = "DecisionStampStale"
+	ReasonKeycloakUserMismatch  prv1.ConditionReason = "KeycloakUserMismatch"
 	ReasonUsernameTaken         prv1.ConditionReason = "UsernameTaken"
 	ReasonProvisioning          prv1.ConditionReason = "Provisioning"
 	ReasonClaimedByOther        prv1.ConditionReason = "ClientConfigClaimedByOther"
@@ -80,6 +95,9 @@ const (
 	ReasonHubSpotSynced  prv1.ConditionReason = "Synced"
 	ReasonHubSpotPending prv1.ConditionReason = "Pending"
 	ReasonHubSpotFailed  prv1.ConditionReason = "Failed"
+
+	ReasonDuplicateUsername prv1.ConditionReason = "OtherRequestsAskForIt"
+	ReasonUniqueUsername    prv1.ConditionReason = "NoOtherRequest"
 )
 
 // An AccessRequestSpec is a request for a platform account, filed by the
@@ -180,7 +198,7 @@ type HubSpotStatus struct {
 type AccessRequestStatus struct {
 	prv1.ConditionedStatus `json:",inline"`
 
-	// Phase (Pending, Approved, Conflict, UserCreated, EmailSent, Onboarded,
+	// Phase (Pending, Approved, Conflict, UserCreated, EmailQueued, Onboarded,
 	// Rejected).
 	Phase string `json:"phase,omitempty"`
 
@@ -190,8 +208,8 @@ type AccessRequestStatus struct {
 	// Group: the Keycloak group the user was added to.
 	Group string `json:"group,omitempty"`
 
-	// EmailSentAt: when Keycloak last accepted the set-password email (204).
-	EmailSentAt *metav1.Time `json:"emailSentAt,omitempty"`
+	// EmailQueuedAt: when Keycloak last accepted the set-password email (204).
+	EmailQueuedAt *metav1.Time `json:"emailQueuedAt,omitempty"`
 
 	// LastResend: the last access.krateo.io/resend value processed.
 	LastResend string `json:"lastResend,omitempty"`
@@ -221,7 +239,7 @@ type AccessRequestStatus struct {
 // +kubebuilder:printcolumn:name="SOURCE",type="string",JSONPath=".spec.source"
 // +kubebuilder:printcolumn:name="DECISION",type="string",JSONPath=".spec.decision"
 // +kubebuilder:printcolumn:name="PHASE",type="string",JSONPath=".status.phase"
-// +kubebuilder:printcolumn:name="EMAIL-SENT",type="date",JSONPath=".status.emailSentAt"
+// +kubebuilder:printcolumn:name="EMAIL-QUEUED",type="date",JSONPath=".status.emailQueuedAt"
 // +kubebuilder:printcolumn:name="READY",type="string",JSONPath=".status.conditions[?(@.type=='Ready')].status"
 // +kubebuilder:printcolumn:name="AGE",type="date",JSONPath=".metadata.creationTimestamp"
 // +kubebuilder:subresource:status

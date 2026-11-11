@@ -27,7 +27,7 @@ import (
 
 var allBodies = map[string]bool{
 	bodyUserCreated: true, bodyUserCreateFailed: true, bodyJoined: true, bodyJoinFailed: true,
-	bodyEmailSent: true, bodyEmailFailed: true, bodyFormSubmitted: true, bodyFormFailed: true,
+	bodyEmailQueued: true, bodyEmailFailed: true, bodyFormSubmitted: true, bodyFormFailed: true,
 	bodyContactUpdated: true, bodyContactFailed: true,
 }
 

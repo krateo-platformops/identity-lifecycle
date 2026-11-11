@@ -36,7 +36,7 @@ const (
 	bodyUserCreateFailed  = "user creation failed"
 	bodyJoined            = "membership added"
 	bodyJoinFailed        = "membership add failed"
-	bodyEmailSent         = "set-password email sent"
+	bodyEmailQueued       = "set-password email queued"
 	bodyEmailFailed       = "set-password email failed"
 	bodyFormSubmitted     = "hubspot form submitted"
 	bodyFormFailed        = "hubspot form submission failed"
@@ -48,7 +48,7 @@ const (
 var bodies = map[string][2]string{ // action -> {success, failure}
 	auditActionCreateUser:    {bodyUserCreated, bodyUserCreateFailed},
 	auditActionJoinGroup:     {bodyJoined, bodyJoinFailed},
-	auditActionActionsEmail:  {bodyEmailSent, bodyEmailFailed},
+	auditActionActionsEmail:  {bodyEmailQueued, bodyEmailFailed},
 	auditActionHubSpotForm:   {bodyFormSubmitted, bodyFormFailed},
 	auditActionHubSpotUpdate: {bodyContactUpdated, bodyContactFailed},
 }

@@ -252,6 +252,12 @@ func (h *harness) reconcileErr() (reconcile.Result, error) {
 	return h.r.Reconcile(context.Background(), reconcile.Request{NamespacedName: h.key})
 }
 
+// reconcileKey reconciles another request of the harness.
+func (h *harness) reconcileKey(key client.ObjectKey) (reconcile.Result, error) {
+	h.t.Helper()
+	return h.r.Reconcile(context.Background(), reconcile.Request{NamespacedName: key})
+}
+
 func (h *harness) reconcile() reconcile.Result {
 	h.t.Helper()
 	res, err := h.reconcileErr()
@@ -271,7 +277,8 @@ func (h *harness) get() *accessrequestv1alpha1.AccessRequest {
 }
 
 // decide sets the decision as an administrator would, with the stamp the
-// decided-by policy adds server-side (stamp false: without it).
+// decided-by policy adds server-side in the same update (decided-by and
+// decided-value); stamp false removes both.
 func (h *harness) decide(decision string, stamp bool) {
 	h.t.Helper()
 	cr := h.get()
@@ -282,10 +289,23 @@ func (h *harness) decide(decision string, stamp bool) {
 	}
 	if stamp {
 		ann[accessrequestv1alpha1.AnnotationDecidedBy] = testAdmin
+		ann[accessrequestv1alpha1.AnnotationDecidedValue] = decision
 	} else {
 		delete(ann, accessrequestv1alpha1.AnnotationDecidedBy)
+		delete(ann, accessrequestv1alpha1.AnnotationDecidedValue)
 	}
 	cr.SetAnnotations(ann)
+	if err := h.kube.Update(context.Background(), cr); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+// redecide changes the decision and leaves the annotations as they are: an
+// update the policy did not stamp (no policy installed, or one bypassed).
+func (h *harness) redecide(decision string) {
+	h.t.Helper()
+	cr := h.get()
+	cr.Spec.Decision = decision
 	if err := h.kube.Update(context.Background(), cr); err != nil {
 		h.t.Fatal(err)
 	}

@@ -9,7 +9,7 @@
 #  1. checks the username is free (no Keycloak user, no <username>-clientconfig Secret, no
 #     RoleBinding/ClusterRoleBinding naming User:<username>), else phase Conflict;
 #  2. creates the Keycloak user and adds it to the tenants group (status.keycloakUserId);
-#  3. has Keycloak email the set-password link (status.emailSentAt, phase EmailSent).
+#  3. has Keycloak email the set-password link (status.emailQueuedAt, phase EmailQueued).
 # Resend the email: annotate access.krateo.io/resend=<new timestamp>.
 apiVersion: identity.krateo.io/v1alpha1
 kind: AccessRequest

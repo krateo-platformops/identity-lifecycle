@@ -88,8 +88,8 @@ func (in *AccessRequestSpec) DeepCopy() *AccessRequestSpec {
 func (in *AccessRequestStatus) DeepCopyInto(out *AccessRequestStatus) {
 	*out = *in
 	in.ConditionedStatus.DeepCopyInto(&out.ConditionedStatus)
-	if in.EmailSentAt != nil {
-		in, out := &in.EmailSentAt, &out.EmailSentAt
+	if in.EmailQueuedAt != nil {
+		in, out := &in.EmailQueuedAt, &out.EmailQueuedAt
 		*out = (*in).DeepCopy()
 	}
 	if in.DecidedAt != nil {
