@@ -8,6 +8,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/krateo-platformops/plumbing/usernames"
 )
 
 // UsernameRules are the static rules a requested username must meet: the
@@ -18,17 +20,17 @@ type UsernameRules interface {
 	Check(username string) error
 }
 
-// TODO(usernames): switch to github.com/krateo-platformops/plumbing/usernames
-// (usernames.Check) once it is tagged; localRules mirrors its reserved names
-// and prefixes, plus this platform's length and DNS-label limits.
-type localRules struct{}
+// platformRules are authn's static rules (usernames.Check: the form authn
+// issues, the reserved names and prefixes) with this platform's limits on
+// top: a tenant namespace is named after the user, so the name is a DNS label
+// of 3 to 56 characters.
+type platformRules struct{}
 
 // DefaultUsernameRules are the rules the intake applies.
-var DefaultUsernameRules UsernameRules = localRules{}
+var DefaultUsernameRules UsernameRules = platformRules{}
 
-// Username limits: a DNS-1123 label (the tenant namespace is named after the
-// user), at least 3 characters, at most 56 (the tenant namespace prefix
-// leaves 56 of the 63).
+// Username limits on top of usernames.Check: at least 3 characters, at most
+// 56 (the tenant namespace prefix leaves 56 of the 63), a DNS-1123 label.
 const (
 	UsernameMinLength = 3
 	UsernameMaxLength = 56
@@ -36,34 +38,21 @@ const (
 
 var usernamePattern = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
 
+// The reasons Check refuses a username on top of usernames.Check's.
 var (
-	reservedNames    = []string{"admin", "administrator", "root", "masterclient", "nodeclient", "aksservice"}
-	reservedPrefixes = []string{"system", "kube-", "kubelet", "cluster-", "gke-", "eks-", "aks-"}
+	ErrUsernameLength = errors.New("the username must be 3 to 56 characters")
+	ErrUsernameForm   = errors.New("the username must be lowercase letters, digits and inner hyphens")
 )
 
-// The reasons Check refuses a username.
-var (
-	ErrUsernameLength   = errors.New("the username must be 3 to 56 characters")
-	ErrUsernameForm     = errors.New("the username must be lowercase letters, digits and inner hyphens")
-	ErrUsernameReserved = errors.New("the username is reserved")
-)
-
-func (localRules) Check(username string) error {
+func (platformRules) Check(username string) error {
+	if err := usernames.Check(username); err != nil {
+		return err
+	}
 	if len(username) < UsernameMinLength || len(username) > UsernameMaxLength {
 		return ErrUsernameLength
 	}
 	if !usernamePattern.MatchString(username) {
 		return ErrUsernameForm
-	}
-	for _, n := range reservedNames {
-		if username == n {
-			return ErrUsernameReserved
-		}
-	}
-	for _, p := range reservedPrefixes {
-		if strings.HasPrefix(username, p) {
-			return ErrUsernameReserved
-		}
 	}
 	return nil
 }

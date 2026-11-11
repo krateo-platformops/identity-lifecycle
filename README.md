@@ -194,8 +194,8 @@ audit record (see [Audit trail](#audit-trail)), `cause_ref` = the `AccessRequest
 `identity-lifecycle intake` (its own Deployment and ServiceAccount, which may only
 `create` accessrequests in their namespace, and read nothing):
 
-- `POST /request-access/api/v1/requests`: the portal form, same-origin JSON. No CORS headers
-  are ever sent.
+- `POST /request-access/api/v1/requests`: the portal's request form (a form action from the
+  portal origin), same-origin JSON. No CORS headers are ever sent.
 - `POST /request-access/api/v1/hubspot`: a HubSpot workflow "Send a webhook" action
   (customized body, flat keys `hs_object_id`, `firstname`, `lastname`, `email`, `company`,
   `country`, `phone`, `krateo_demo_username`, `krateo_demo_use_case`, `consent_processing`,
@@ -208,7 +208,7 @@ audit record (see [Audit trail](#audit-trail)), `cause_ref` = the `AccessRequest
 A valid request, a duplicate (one request per email address: the request's name is derived
 from it, so a second submission changes nothing) and a filled honeypot field (`website`) all
 get the same `202` body; a validation failure gets `400` with the invalid field names only.
-The static username rules are checked here (3 to 56 characters, a DNS label, not reserved);
+The static username rules are checked here: authn's own (`plumbing/usernames.Check`: the form authn issues, not reserved), with the tenant cap on top (3 to 56 characters, a DNS label);
 whether a name is taken is decided only at approval, so the intake reveals nothing. A
 ResourceQuota (`accessRequest.maxStoredRequests`) caps the stored requests (`503` past it),
 and a per-client token bucket backs the gateway's rate limit (`429`).

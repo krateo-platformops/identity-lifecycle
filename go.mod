@@ -7,7 +7,7 @@ toolchain go1.26.10
 require (
 	github.com/go-logr/logr v1.4.4
 	github.com/krateo-platformops/audit v0.5.0
-	github.com/krateo-platformops/plumbing v1.17.1
+	github.com/krateo-platformops/plumbing v1.46.0
 	github.com/krateo-platformops/provider-runtime v1.8.2
 	github.com/prometheus/client_golang v1.24.1
 	go.opentelemetry.io/otel v1.46.0
