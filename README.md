@@ -138,6 +138,83 @@ that render blueprints, never to tenant users.
 
 See [examples/groupmembership.yaml](examples/groupmembership.yaml).
 
+## Access requests (joiner, from a public form)
+
+An `AccessRequest` (`accessrequests.identity.krateo.io`, namespaced, one namespace:
+`accessRequest.namespace`) asks for a platform account. Nobody files one by hand: the
+**intake** creates it, from the portal's request form or from a HubSpot workflow webhook,
+with `spec.decision: Pending`. An administrator decides by patching `spec.decision`
+(`Approved` or `Rejected`), the only field that may change; it never goes back to `Pending`.
+
+**Attribution.** The controller acts on a decision only when it carries the annotation
+`access.krateo.io/decided-by`, stamped server-side from the requesting user by the chart's
+optional Kyverno policy (`accessRequest.decidedByPolicy.enabled`) on the update that changes
+the decision, and copies it to `status.decidedBy`. The same policy refuses a request filed
+with a stamp or with a decision other than `Pending`, and an update that changes the stamp
+without changing the decision.
+
+**On an approval**, in order, each step persisted in the status from the answer of its own
+write before the next one is sent (a failed step is retried with backoff, never redoing the
+ones before it):
+
+1. **Availability, strict.** The request is `Conflict`, and nothing is written, if a Keycloak
+   user has the username, if authn's credential Secret `<username>-clientconfig` exists (in
+   `accessRequest.clientConfigNamespace`, claimed or not), or if any RoleBinding or
+   ClusterRoleBinding names `User:<username>`. The check only reads: the controller never
+   modifies or deletes a clientconfig Secret and never writes an authn claim. A user whose id
+   the request already holds (`status.keycloakUserId`) is the request's own, not a conflict.
+2. **The Keycloak user**: `POST /admin/realms/{realm}/users`, enabled, with the email not
+   verified and no credential; `status.keycloakUserId` is the id of Keycloak's `201`. A `409`
+   (taken in between) is a `Conflict`. Then the user joins `accessRequest.group` (`tenants`),
+   by id: `status.group`.
+3. **The set-password email**: `PUT .../users/{id}/execute-actions-email` with
+   `["VERIFY_EMAIL","UPDATE_PASSWORD"]` and the link lifespan (`accessRequest.email.lifespan`,
+   72h); `status.emailSentAt` is set only on Keycloak's `204` (phase `EmailSent`).
+
+**Resend**: set the annotation `access.krateo.io/resend` to a new value (a timestamp) on an
+`EmailSent` request; each value is processed once (`status.lastResend`). **First sign-in**:
+once authn writes `<username>-clientconfig` claimed `["oidc", <issuer>, <keycloakUserId>]`,
+the phase is `Onboarded`. **On a rejection** nothing is written to Keycloak (phase
+`Rejected`). **Deleting** a request removes its finalizer and nothing else: the Keycloak user
+stays.
+
+**HubSpot** (`accessRequest.hubspot`, optional) holds a copy; Krateo is the source of truth.
+A portal request is submitted once to a HubSpot form (Forms API v3, with the legal consent);
+the contact's `krateo_demo_access` (`approved` once the user exists, `rejected`, `active` on
+the first sign-in) and `krateo_demo_decided_at` are set with a private-app token read from a
+Secret on use (never logged, recorded or written to a status). A HubSpot failure never blocks
+the request: it is recorded, retried on a doubling backoff (`status.hubspot.nextAttemptAt`)
+and surfaced as `HubSpotSynced=False`.
+
+Every write (the Keycloak create, join and email, the HubSpot submission and update) is one
+audit record (see [Audit trail](#audit-trail)), `cause_ref` = the `AccessRequest`.
+
+### The intake
+
+`identity-lifecycle intake` (its own Deployment and ServiceAccount, which may only
+`create` accessrequests in their namespace, and read nothing):
+
+- `POST /request-access/api/v1/requests`: the portal form, same-origin JSON. No CORS headers
+  are ever sent.
+- `POST /request-access/api/v1/hubspot`: a HubSpot workflow "Send a webhook" action
+  (customized body, flat keys `hs_object_id`, `firstname`, `lastname`, `email`, `company`,
+  `country`, `phone`, `krateo_demo_username`, `krateo_demo_use_case`, `consent_processing`,
+  `consent_newsletter`). The request signature is verified before the body is read:
+  `X-HubSpot-Signature-v3` (HMAC-SHA256, timestamp at most 5 minutes old) when present, else
+  `X-HubSpot-Signature` v2 (`accessRequest.intake.hubspotWebhook.allowV2`), with the HubSpot
+  app's client secret mounted from a Secret. The signed URI is
+  `accessRequest.intake.publicBaseUrl` + the request target: the gateway must not rewrite it.
+
+A valid request, a duplicate (one request per email address: the request's name is derived
+from it, so a second submission changes nothing) and a filled honeypot field (`website`) all
+get the same `202` body; a validation failure gets `400` with the invalid field names only.
+The static username rules are checked here (3 to 56 characters, a DNS label, not reserved);
+whether a name is taken is decided only at approval, so the intake reveals nothing. A
+ResourceQuota (`accessRequest.maxStoredRequests`) caps the stored requests (`503` past it),
+and a per-client token bucket backs the gateway's rate limit (`429`).
+
+See [examples/accessrequest.yaml](examples/accessrequest.yaml).
+
 ## Install
 
 ```sh

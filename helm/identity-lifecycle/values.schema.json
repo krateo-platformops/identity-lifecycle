@@ -157,6 +157,247 @@
           }
         }
       }
+    },
+    "accessRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The AccessRequest controller, the decided-by policy and the public intake. Off by default.",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "namespace": {
+          "type": "string",
+          "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+          "maxLength": 63
+        },
+        "createNamespace": {
+          "type": "boolean"
+        },
+        "keycloak": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "url": {
+              "type": "string"
+            },
+            "realm": {
+              "type": "string"
+            },
+            "clientId": {
+              "type": "string"
+            },
+            "clientSecretRef": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "namespace": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+                  "maxLength": 63
+                },
+                "name": {
+                  "type": "string"
+                },
+                "key": {
+                  "type": "string"
+                }
+              }
+            },
+            "insecure": {
+              "type": "boolean"
+            }
+          }
+        },
+        "group": {
+          "type": "string",
+          "minLength": 1
+        },
+        "email": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "lifespan": {
+              "type": "string",
+              "pattern": "^([0-9]+(\\.[0-9]+)?(h|m|s))+$"
+            },
+            "clientId": {
+              "type": "string"
+            },
+            "redirectUri": {
+              "type": "string"
+            }
+          }
+        },
+        "clientConfigNamespace": {
+          "type": "string",
+          "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+          "maxLength": 63
+        },
+        "oidcIssuer": {
+          "type": "string"
+        },
+        "maxStoredRequests": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "decidedByPolicy": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            }
+          }
+        },
+        "hubspot": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "portalId": {
+              "type": "string",
+              "pattern": "^[0-9]*$"
+            },
+            "formGuid": {
+              "type": "string"
+            },
+            "formsUrl": {
+              "type": "string",
+              "pattern": "^https://"
+            },
+            "apiUrl": {
+              "type": "string",
+              "pattern": "^https://"
+            },
+            "processingConsentText": {
+              "type": "string"
+            },
+            "newsletterSubscriptionTypeId": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "newsletterConsentText": {
+              "type": "string"
+            },
+            "pageUri": {
+              "type": "string"
+            },
+            "pageName": {
+              "type": "string"
+            },
+            "tokenSecretRef": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "namespace": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+                  "maxLength": 63
+                },
+                "name": {
+                  "type": "string"
+                },
+                "key": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "intake": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "replicas": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "serviceAccountName": {
+              "type": "string",
+              "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+              "maxLength": 63
+            },
+            "publicBaseUrl": {
+              "type": "string",
+              "pattern": "^(https://[^/]+)?$"
+            },
+            "trustedProxies": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[0-9a-fA-F:.]+/[0-9]+$"
+              }
+            },
+            "ratePerMinute": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "burst": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "maxBodyBytes": {
+              "type": "integer",
+              "minimum": 1024,
+              "maximum": 1048576
+            },
+            "hubspotWebhook": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "secretName": {
+                  "type": "string"
+                },
+                "secretKey": {
+                  "type": "string"
+                },
+                "allowV2": {
+                  "type": "boolean"
+                }
+              }
+            },
+            "resources": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "limits": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "cpu": {
+                      "type": "string"
+                    },
+                    "memory": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "requests": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "cpu": {
+                      "type": "string"
+                    },
+                    "memory": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
     }
   }
 }

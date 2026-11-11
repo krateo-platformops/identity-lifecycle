@@ -1,0 +1,204 @@
+package idp
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"path"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// ErrUserExists is returned by CreateUser when Keycloak answers 409: a user
+// with the username (or the email, in a realm with duplicate emails off)
+// exists already.
+var ErrUserExists = errors.New("user exists")
+
+// A NewUser is the user CreateUser creates: enabled, with the email not
+// verified (the set-password email verifies it) and no credential.
+type NewUser struct {
+	Username  string
+	Email     string
+	FirstName string
+	LastName  string
+}
+
+// The required actions the set-password email asks the user to complete.
+const (
+	ActionVerifyEmail    = "VERIFY_EMAIL"
+	ActionUpdatePassword = "UPDATE_PASSWORD"
+)
+
+// An ActionsEmail is an execute-actions email: Keycloak mails the user a link,
+// valid for Lifespan, that completes Actions. ClientID and RedirectURI are
+// optional: the page the link lands on once the actions are done.
+type ActionsEmail struct {
+	Actions     []string
+	Lifespan    time.Duration
+	ClientID    string
+	RedirectURI string
+}
+
+// A UserGateway creates identity-provider users and sends them the
+// execute-actions email.
+type UserGateway interface {
+	// LookupUserID returns the id of the user with exactly this username,
+	// "" when there is none.
+	LookupUserID(ctx context.Context, username string) (string, error)
+
+	// CreateUser creates the user and returns the id Keycloak answered. A
+	// 409 answer returns ErrUserExists (wrapped).
+	CreateUser(ctx context.Context, u NewUser) (string, Write, error)
+
+	// ExecuteActionsEmail asks Keycloak to email the user the link that
+	// completes the actions. Done only on Keycloak's 204.
+	ExecuteActionsEmail(ctx context.Context, userID string, e ActionsEmail) (Write, error)
+}
+
+// An AccessGateway is what the AccessRequest controller needs of the
+// identity provider: creating users, and joining them to a group.
+type AccessGateway interface {
+	UserGateway
+
+	// JoinUserID makes the user with this id a direct member of the group.
+	JoinUserID(ctx context.Context, userID, group string) (Write, error)
+}
+
+var _ AccessGateway = (*Keycloak)(nil)
+
+// LookupUserID implements UserGateway.
+//
+//	GET /admin/realms/{realm}/users?username={username}&exact=true
+func (k *Keycloak) LookupUserID(ctx context.Context, username string) (string, error) {
+	tok, err := k.token(ctx)
+	if err != nil {
+		return "", err
+	}
+	usr, err := k.lookupUser(ctx, tok, username)
+	if err != nil || usr == nil {
+		return "", err
+	}
+	return usr.ID, nil
+}
+
+// CreateUser implements UserGateway.
+//
+//	POST /admin/realms/{realm}/users   -> 201, Location: .../users/{id}
+func (k *Keycloak) CreateUser(ctx context.Context, u NewUser) (string, Write, error) {
+	tok, err := k.token(ctx)
+	if err != nil {
+		return "", Write{}, err
+	}
+	body, err := json.Marshal(map[string]any{
+		"username":      u.Username,
+		"email":         u.Email,
+		"firstName":     u.FirstName,
+		"lastName":      u.LastName,
+		"enabled":       true,
+		"emailVerified": false,
+	})
+	if err != nil {
+		return "", Write{}, err
+	}
+	uri := fmt.Sprintf("%s/admin/realms/%s/users", k.baseURL(), url.PathEscape(k.opts.Realm))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, uri, bytes.NewReader(body))
+	if err != nil {
+		return "", Write{}, err
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Content-Type", "application/json")
+
+	w := Write{Method: http.MethodPost}
+	res, err := k.http.Do(req)
+	if err != nil {
+		return "", w, err
+	}
+	defer res.Body.Close()
+	w.Status = res.StatusCode
+	switch {
+	case res.StatusCode == http.StatusConflict:
+		return "", w, fmt.Errorf("keycloak: create user: %w", ErrUserExists)
+	case res.StatusCode != http.StatusCreated:
+		return "", w, fmt.Errorf("keycloak: create user: unexpected status %s", res.Status)
+	}
+	id, err := createdID(res.Header.Get("Location"))
+	if err != nil {
+		return "", w, fmt.Errorf("keycloak: create user: %w", err)
+	}
+	return id, w, nil
+}
+
+// createdID is the last path segment of a 201's Location, the new user's id.
+func createdID(location string) (string, error) {
+	if location == "" {
+		return "", errors.New("201 without a Location")
+	}
+	u, err := url.Parse(location)
+	if err != nil {
+		return "", fmt.Errorf("201 with an unparseable Location: %w", err)
+	}
+	id := path.Base(u.Path)
+	if id == "" || id == "." || id == "/" || id == "users" {
+		return "", errors.New("201 with a Location that names no user")
+	}
+	return id, nil
+}
+
+// ExecuteActionsEmail implements UserGateway.
+//
+//	PUT /admin/realms/{realm}/users/{id}/execute-actions-email?lifespan={seconds}[&client_id=..&redirect_uri=..]
+//	body: ["VERIFY_EMAIL","UPDATE_PASSWORD"]   -> 204
+func (k *Keycloak) ExecuteActionsEmail(ctx context.Context, userID string, e ActionsEmail) (Write, error) {
+	if userID == "" {
+		return Write{}, errors.New("keycloak: execute actions email: no user id")
+	}
+	if len(e.Actions) == 0 {
+		return Write{}, errors.New("keycloak: execute actions email: no actions")
+	}
+	tok, err := k.token(ctx)
+	if err != nil {
+		return Write{}, err
+	}
+	body, err := json.Marshal(e.Actions)
+	if err != nil {
+		return Write{}, err
+	}
+	q := url.Values{}
+	if e.Lifespan > 0 {
+		q.Set("lifespan", strconv.FormatInt(int64(e.Lifespan/time.Second), 10))
+	}
+	if e.ClientID != "" {
+		q.Set("client_id", e.ClientID)
+	}
+	if e.RedirectURI != "" {
+		q.Set("redirect_uri", e.RedirectURI)
+	}
+	uri := fmt.Sprintf("%s/admin/realms/%s/users/%s/execute-actions-email",
+		k.baseURL(), url.PathEscape(k.opts.Realm), url.PathEscape(userID))
+	if len(q) > 0 {
+		uri += "?" + q.Encode()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, uri, bytes.NewReader(body))
+	if err != nil {
+		return Write{}, err
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Content-Type", "application/json")
+
+	w := Write{Method: http.MethodPut}
+	res, err := k.http.Do(req)
+	if err != nil {
+		return w, err
+	}
+	defer res.Body.Close()
+	w.Status = res.StatusCode
+	if res.StatusCode != http.StatusNoContent {
+		return w, fmt.Errorf("keycloak: execute actions email: unexpected status %s", strings.TrimSpace(res.Status))
+	}
+	return w, nil
+}

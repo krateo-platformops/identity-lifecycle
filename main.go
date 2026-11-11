@@ -22,9 +22,11 @@ import (
 
 	"github.com/krateo-platformops/audit"
 	"github.com/krateo-platformops/identity-lifecycle/apis"
+	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
+	"github.com/krateo-platformops/identity-lifecycle/internal/intake"
 	"github.com/krateo-platformops/identity-lifecycle/internal/telemetry"
 	"github.com/krateo-platformops/provider-runtime/pkg/controller"
 )
@@ -39,6 +41,12 @@ const (
 var build = "dev"
 
 func main() {
+	// `identity-lifecycle intake` runs the public access-request intake, its
+	// own Deployment with its own least-privilege ServiceAccount.
+	if len(os.Args) > 1 && os.Args[1] == "intake" {
+		os.Exit(intake.Main(os.Args[2:], build))
+	}
+
 	debug := flag.Bool("debug", env.Bool(fmt.Sprintf("%s_DEBUG", envVarPrefix), false), "Run with debug logging.")
 	syncPeriod := flag.Duration("sync", env.Duration(fmt.Sprintf("%s_SYNC_PERIOD", envVarPrefix), time.Hour), "Controller manager sync period such as 300ms, 1.5h, or 2h45m")
 	pollInterval := flag.Duration("poll", env.Duration(fmt.Sprintf("%s_POLL_INTERVAL", envVarPrefix), 3*time.Minute), "Poll interval controls how often an individual resource should be checked for drift. This is the de-provisioning SLO window: a deactivated user is fully de-provisioned within this interval.")
@@ -78,12 +86,26 @@ func main() {
 
 	ctrl.SetLogger(logrlog)
 
+	arOpts, err := accessRequestOptions()
+	if err != nil {
+		log.Error(err, "Cannot configure the AccessRequest controller")
+		os.Exit(1)
+	}
+	cacheOpts := cache.Options{SyncPeriod: syncPeriod}
+	if arOpts != nil {
+		// AccessRequests are watched in their one namespace only: a request
+		// anywhere else is never acted on, and the controller needs no
+		// cluster-wide right on them.
+		cacheOpts.ByObject = map[client.Object]cache.ByObject{
+			&accessrequestv1alpha1.AccessRequest{}: {Namespaces: map[string]cache.Config{arOpts.Namespace: {}}},
+		}
+		log.Info("AccessRequest controller enabled", "namespace", arOpts.Namespace, "group", arOpts.Group, "hubspot", arOpts.HubSpot != nil)
+	}
+
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
 		LeaderElection:   *leaderElection,
 		LeaderElectionID: "leader-election-identity-lifecycle-controller",
-		Cache: cache.Options{
-			SyncPeriod: syncPeriod,
-		},
+		Cache:            cacheOpts,
 		// Secrets are read directly from the API server, never through the informer
 		// cache: a cached Get would start a cluster-wide Secret watch. The only Secret
 		// read is the identity-provider client secret, so the controller needs nothing
@@ -159,8 +181,9 @@ func main() {
 			Options: o,
 			Timeout: *timeout,
 		},
-		Audit:    auditEmitter,
-		Excluded: excluded,
+		Audit:         auditEmitter,
+		Excluded:      excluded,
+		AccessRequest: arOpts,
 	}); err != nil {
 		log.Error(err, "Cannot setup controllers")
 		os.Exit(1)

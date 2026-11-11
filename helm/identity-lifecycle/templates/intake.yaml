@@ -1,0 +1,142 @@
+{{- with .Values.accessRequest }}
+{{- if and .enabled .intake.enabled }}
+{{- $name := include "identity-lifecycle.name" $ }}
+{{- $in := .intake }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $in.serviceAccountName }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+automountServiceAccountToken: true
+---
+# The intake may create AccessRequests in their one namespace, and nothing else: no get, no
+# list (it never reads cluster state, so its answers reveal nothing).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}-intake
+  namespace: {{ .namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+rules:
+  - apiGroups: ["identity.krateo.io"]
+    resources: ["accessrequests"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}-intake
+  namespace: {{ .namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}-intake
+subjects:
+  - kind: ServiceAccount
+    name: {{ $in.serviceAccountName }}
+    namespace: {{ $.Release.Namespace }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}-intake
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: intake
+spec:
+  replicas: {{ $in.replicas }}
+  selector:
+    matchLabels:
+      {{- include "identity-lifecycle.intakeSelectorLabels" $ | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "identity-lifecycle.intakeSelectorLabels" $ | nindent 8 }}
+        app.kubernetes.io/component: intake
+    spec:
+      serviceAccountName: {{ $in.serviceAccountName }}
+      securityContext:
+        {{- toYaml $.Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: intake
+          image: "{{ $.Values.image.repository }}:{{ $.Values.image.tag }}"
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          args: ["intake"]
+          securityContext:
+            {{- toYaml $.Values.securityContext | nindent 12 }}
+          env:
+            - name: IDENTITY_LIFECYCLE_INTAKE_LISTEN
+              value: ":8090"
+            - name: IDENTITY_LIFECYCLE_INTAKE_NAMESPACE
+              value: {{ .namespace | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_RATE_PER_MINUTE
+              value: {{ $in.ratePerMinute | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_BURST
+              value: {{ $in.burst | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_MAX_BODY_BYTES
+              value: {{ $in.maxBodyBytes | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_TRUSTED_PROXIES
+              value: {{ join "," $in.trustedProxies | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_PUBLIC_BASE_URL
+              value: {{ $in.publicBaseUrl | quote }}
+            {{- if $in.hubspotWebhook.enabled }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_HUBSPOT_SECRET_FILE
+              value: /var/run/secrets/hubspot/signing-secret
+            - name: IDENTITY_LIFECYCLE_INTAKE_HUBSPOT_ALLOW_V2
+              value: {{ $in.hubspotWebhook.allowV2 | quote }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: 8090
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          resources:
+            {{- toYaml $in.resources | nindent 12 }}
+          {{- if $in.hubspotWebhook.enabled }}
+          volumeMounts:
+            - name: hubspot-signing
+              mountPath: /var/run/secrets/hubspot
+              readOnly: true
+          {{- end }}
+      {{- if $in.hubspotWebhook.enabled }}
+      volumes:
+        # The HubSpot app's client secret (the webhook's signing secret), read on each request
+        # so a rotation needs no restart. Mounted, not passed in the environment.
+        - name: hubspot-signing
+          secret:
+            secretName: {{ required "accessRequest.intake.hubspotWebhook.secretName is required" $in.hubspotWebhook.secretName | quote }}
+            items:
+              - key: {{ required "accessRequest.intake.hubspotWebhook.secretKey is required" $in.hubspotWebhook.secretKey | quote }}
+                path: signing-secret
+      {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}-intake
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: intake
+spec:
+  selector:
+    {{- include "identity-lifecycle.intakeSelectorLabels" $ | nindent 4 }}
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+{{- end }}
+{{- end }}

@@ -1,0 +1,539 @@
+package accessrequest
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp/idptest"
+	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
+	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	kerrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+)
+
+func TestPendingWritesNothingToKeycloak(t *testing.T) {
+	h := newHarness(t, nil, nil, withoutHubSpot)
+	for i := 0; i < 3; i++ {
+		if res := h.reconcile(); res.RequeueAfter != pollInterval {
+			t.Fatalf("pending: want a poll requeue, got %+v", res)
+		}
+	}
+	cr := h.get()
+	if cr.Status.Phase != accessrequestv1alpha1.PhasePending {
+		t.Fatalf("want phase Pending, got %q", cr.Status.Phase)
+	}
+	if c := cr.GetCondition(commonv1.TypeReady); c.Reason != accessrequestv1alpha1.ReasonAwaitingDecision {
+		t.Fatalf("want Ready AwaitingDecision, got %s", c.Reason)
+	}
+	if n := h.keycloakWrites() + h.fk.Calls(idptest.CallLookupUser); n != 0 {
+		t.Fatalf("a pending request calls Keycloak %d time(s), want 0", n)
+	}
+	if len(cr.GetFinalizers()) == 0 {
+		t.Fatal("the runtime's finalizer must be set")
+	}
+}
+
+func TestApproveHappyPath(t *testing.T) {
+	h := newHarness(t, nil, nil)
+	h.reconcile()
+	if got := h.hs.Calls(hsForm); got != 1 {
+		t.Fatalf("a portal request is submitted to the HubSpot form once, got %d", got)
+	}
+
+	h.decide(accessrequestv1alpha1.DecisionApproved, true)
+	h.reconcile()
+	if got := h.hs.Calls(hsContact); got != 0 {
+		t.Fatalf("the contact update waits for HubSpot to create the contact from the form, got %d", got)
+	}
+	if c := h.get().GetCondition(accessrequestv1alpha1.TypeHubSpotSynced); c.Reason != accessrequestv1alpha1.ReasonHubSpotPending {
+		t.Fatalf("want HubSpotSynced Pending while the copy settles, got %s", c.Reason)
+	}
+	h.advance(formSettle + time.Second)
+	h.reconcile()
+
+	cr := h.get()
+	id := h.fk.UserID("ada")
+	if id == "" || cr.Status.KeycloakUserID != id {
+		t.Fatalf("want keycloakUserId = the created user's id, got %q (keycloak has %q)", cr.Status.KeycloakUserID, id)
+	}
+	rep := h.fk.Created(id)
+	if rep["email"] != "ada@example.com" || rep["enabled"] != true || rep["emailVerified"] != false ||
+		rep["firstName"] != "Ada" || rep["lastName"] != "Lovelace" {
+		t.Fatalf("created user representation: %v", rep)
+	}
+	if _, ok := rep["credentials"]; ok {
+		t.Fatal("the user must be created without a credential")
+	}
+	if cr.Status.Group != DefaultGroup || !h.fk.IsMember(id, groupID(t, h)) {
+		t.Fatalf("want the user in group %q, status.group=%q", DefaultGroup, cr.Status.Group)
+	}
+	var actions []string
+	if err := json.Unmarshal(h.fk.LastBody(idptest.CallActions), &actions); err != nil ||
+		strings.Join(actions, ",") != "VERIFY_EMAIL,UPDATE_PASSWORD" {
+		t.Fatalf("execute-actions-email body %q", h.fk.LastBody(idptest.CallActions))
+	}
+	if got := h.fk.LastQuery(idptest.CallActions).Get("lifespan"); got != "259200" {
+		t.Fatalf("lifespan %q, want 259200 (72h)", got)
+	}
+	if cr.Status.Phase != accessrequestv1alpha1.PhaseEmailSent || cr.Status.EmailSentAt == nil {
+		t.Fatalf("want EmailSent with emailSentAt, got %q %v", cr.Status.Phase, cr.Status.EmailSentAt)
+	}
+	if cr.Status.DecidedBy != testAdmin || cr.Status.DecidedAt == nil {
+		t.Fatalf("want decidedBy from the stamp, got %q", cr.Status.DecidedBy)
+	}
+	if hs := cr.Status.HubSpot; hs == nil || hs.Access != accessrequestv1alpha1.HubSpotAccessApproved {
+		t.Fatalf("want HubSpot access approved, got %+v", cr.Status.HubSpot)
+	}
+	if !strings.Contains(h.hs.Path(hsContact), "/crm/v3/objects/contacts/ada@example.com?idProperty=email") {
+		t.Fatalf("a portal contact is addressed by email, got %q", h.hs.Path(hsContact))
+	}
+
+	// Up to date: no further write.
+	writes := h.keycloakWrites()
+	h.reconcile()
+	if h.keycloakWrites() != writes || h.fk.Calls(idptest.CallCreateUser) != 1 || h.fk.Calls(idptest.CallActions) != 1 {
+		t.Fatalf("an up-to-date request wrote again")
+	}
+	if c := h.ready(); c.Status != metav1.ConditionTrue {
+		t.Fatalf("EmailSent: want Ready True, got %s %s", c.Reason, c.Message)
+	}
+
+	// First sign-in: authn writes the claimed clientconfig.
+	if err := h.kube.Create(context.Background(), clientConfig("ada", []string{"oidc", issuer, id})); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcile()
+	cr = h.get()
+	if cr.Status.Phase != accessrequestv1alpha1.PhaseOnboarded || cr.Status.OnboardedAt == nil {
+		t.Fatalf("want Onboarded, got %q", cr.Status.Phase)
+	}
+	if cr.Status.HubSpot.Access != accessrequestv1alpha1.HubSpotAccessActive || h.hs.Calls(hsContact) != 2 {
+		t.Fatalf("want HubSpot active (2 contact updates), got %q after %d", cr.Status.HubSpot.Access, h.hs.Calls(hsContact))
+	}
+	if c := cr.GetCondition(accessrequestv1alpha1.TypeHubSpotSynced); c.Status != metav1.ConditionTrue {
+		t.Fatalf("want HubSpotSynced True, got %s %s", c.Status, c.Message)
+	}
+}
+
+func groupID(t *testing.T, h *harness) string {
+	t.Helper()
+	// The fake's only group is the one the harness created first.
+	return "group-0001-0000-4000-8000-000000000000"
+}
+
+func TestDecisionWithoutStampIsNotActedOn(t *testing.T) {
+	for _, d := range []string{accessrequestv1alpha1.DecisionApproved, accessrequestv1alpha1.DecisionRejected} {
+		t.Run(d, func(t *testing.T) {
+			h := newHarness(t, nil, nil)
+			h.reconcile()
+			h.decide(d, false)
+			h.reconcile()
+			cr := h.get()
+			if c := cr.GetCondition(commonv1.TypeReady); c.Reason != accessrequestv1alpha1.ReasonDecisionNotAttributed {
+				t.Fatalf("want Ready DecisionNotAttributed, got %s", c.Reason)
+			}
+			if h.keycloakWrites() != 0 || cr.Status.DecidedBy != "" || h.hs.Calls(hsContact) != 0 {
+				t.Fatalf("an unattributed decision wrote (keycloak %d, hubspot %d) or was attributed (%q)",
+					h.keycloakWrites(), h.hs.Calls(hsContact), cr.Status.DecidedBy)
+			}
+		})
+	}
+}
+
+func TestConflictWritesNothing(t *testing.T) {
+	cases := map[string]struct {
+		objs    []client.Object
+		kcUser  bool
+		wantWhy string
+	}{
+		"keycloak user exists": {kcUser: true, wantWhy: "identity-provider user"},
+		"clientconfig exists, claimed": {
+			objs:    []client.Object{clientConfig("ada", []string{"github", "https://github.com", "1234"})},
+			wantWhy: "ada-clientconfig",
+		},
+		"clientconfig exists, unclaimed": {objs: []client.Object{clientConfig("ada", nil)}, wantWhy: "ada-clientconfig"},
+		"rolebinding binds the user": {
+			objs: []client.Object{&rbacv1.RoleBinding{
+				ObjectMeta: metav1.ObjectMeta{Name: "rb", Namespace: "tenant-ada"},
+				RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: "r"},
+				Subjects:   []rbacv1.Subject{{Kind: rbacv1.GroupKind, Name: "ada"}, {Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: "ada"}},
+			}},
+			wantWhy: "RoleBinding tenant-ada/rb",
+		},
+		"clusterrolebinding binds the user": {
+			objs: []client.Object{&rbacv1.ClusterRoleBinding{
+				ObjectMeta: metav1.ObjectMeta{Name: "crb"},
+				RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "view"},
+				Subjects:   []rbacv1.Subject{{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: "ada"}},
+			}},
+			wantWhy: "ClusterRoleBinding crb",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t, nil, tc.objs)
+			if tc.kcUser {
+				h.fk.AddUser("ada")
+			}
+			var before *corev1.Secret
+			if cc := (&corev1.Secret{}); h.kube.Get(context.Background(), client.ObjectKey{Namespace: DefaultClientConfigNamespace, Name: "ada-clientconfig"}, cc) == nil {
+				before = cc
+			}
+			h.reconcile()
+			h.decide(accessrequestv1alpha1.DecisionApproved, true)
+			for i := 0; i < 2; i++ {
+				h.reconcile()
+			}
+			cr := h.get()
+			if cr.Status.Phase != accessrequestv1alpha1.PhaseConflict {
+				t.Fatalf("want phase Conflict, got %q", cr.Status.Phase)
+			}
+			c := cr.GetCondition(commonv1.TypeReady)
+			if c.Reason != accessrequestv1alpha1.ReasonUsernameTaken || !strings.Contains(c.Message, tc.wantWhy) {
+				t.Fatalf("want Ready UsernameTaken naming %q, got %s %q", tc.wantWhy, c.Reason, c.Message)
+			}
+			if n := h.keycloakWrites(); n != 0 {
+				t.Fatalf("a conflict wrote %d time(s) to Keycloak", n)
+			}
+			if cr.Status.KeycloakUserID != "" || h.hs.Calls(hsContact) != 0 {
+				t.Fatalf("a conflict must not record a user nor update HubSpot (%q, %d)", cr.Status.KeycloakUserID, h.hs.Calls(hsContact))
+			}
+			if before != nil {
+				after := &corev1.Secret{}
+				if err := h.kube.Get(context.Background(), client.ObjectKeyFromObject(before), after); err != nil {
+					t.Fatalf("the clientconfig Secret must survive: %v", err)
+				}
+				if after.ResourceVersion != before.ResourceVersion {
+					t.Fatal("the clientconfig Secret was modified")
+				}
+			}
+		})
+	}
+}
+
+func TestCreateAnswered409IsAConflict(t *testing.T) {
+	h := newHarness(t, nil, nil)
+	h.reconcile()
+	h.decide(accessrequestv1alpha1.DecisionApproved, true)
+	h.fk.Force(idptest.CallCreateUser, http.StatusConflict) // taken between the check and the create
+	h.reconcile()
+	cr := h.get()
+	if cr.Status.Phase != accessrequestv1alpha1.PhaseConflict || cr.Status.KeycloakUserID != "" {
+		t.Fatalf("want Conflict without a user id, got %q %q", cr.Status.Phase, cr.Status.KeycloakUserID)
+	}
+	if h.fk.Calls(idptest.CallJoin)+h.fk.Calls(idptest.CallActions) != 0 {
+		t.Fatal("nothing may follow a refused create")
+	}
+}
+
+func TestEmailFailureRetriesWithoutRecreatingTheUser(t *testing.T) {
+	h := newHarness(t, nil, nil, withoutHubSpot)
+	h.reconcile()
+	h.decide(accessrequestv1alpha1.DecisionApproved, true)
+	h.fk.Force(idptest.CallActions, http.StatusInternalServerError) // e.g. SMTP down
+
+	if _, err := h.reconcileErr(); err == nil {
+		t.Fatal("a failed email must fail the reconcile (retried with backoff)")
+	}
+	cr := h.get()
+	if cr.Status.KeycloakUserID == "" || cr.Status.Group != DefaultGroup {
+		t.Fatalf("the user and the join must be persisted before the email: %+v", cr.Status)
+	}
+	if cr.Status.EmailSentAt != nil || cr.Status.Phase != accessrequestv1alpha1.PhaseUserCreated {
+		t.Fatalf("no 204, no emailSentAt: got %q %v", cr.Status.Phase, cr.Status.EmailSentAt)
+	}
+	id := cr.Status.KeycloakUserID
+
+	// Still failing: the retry sends only the email.
+	if _, err := h.reconcileErr(); err == nil {
+		t.Fatal("want the failure again")
+	}
+	h.fk.Force(idptest.CallActions, 0)
+	h.reconcile()
+	cr = h.get()
+	if got := h.fk.Calls(idptest.CallCreateUser); got != 1 {
+		t.Fatalf("the user must be created once, got %d creates", got)
+	}
+	if got := h.fk.Calls(idptest.CallJoin); got != 1 {
+		t.Fatalf("the group must be joined once, got %d", got)
+	}
+	if got := h.fk.Calls(idptest.CallActions); got != 3 {
+		t.Fatalf("want 3 email attempts, got %d", got)
+	}
+	if cr.Status.KeycloakUserID != id || cr.Status.Phase != accessrequestv1alpha1.PhaseEmailSent || cr.Status.EmailSentAt == nil {
+		t.Fatalf("want EmailSent for the same user, got %+v", cr.Status)
+	}
+}
+
+func TestJoinFailureRetriesWithoutRecreatingTheUser(t *testing.T) {
+	h := newHarness(t, nil, nil, withoutHubSpot)
+	h.reconcile()
+	h.decide(accessrequestv1alpha1.DecisionApproved, true)
+	h.fk.Force(idptest.CallJoin, http.StatusInternalServerError)
+	if _, err := h.reconcileErr(); err == nil {
+		t.Fatal("want the join failure")
+	}
+	if cr := h.get(); cr.Status.KeycloakUserID == "" || cr.Status.Group != "" || h.fk.Calls(idptest.CallActions) != 0 {
+		t.Fatalf("want the id persisted, no group, no email: %+v", cr.Status)
+	}
+	h.fk.Force(idptest.CallJoin, 0)
+	h.reconcile()
+	if h.fk.Calls(idptest.CallCreateUser) != 1 || h.get().Status.Phase != accessrequestv1alpha1.PhaseEmailSent {
+		t.Fatalf("want one create and EmailSent, got %d creates, phase %q", h.fk.Calls(idptest.CallCreateUser), h.get().Status.Phase)
+	}
+}
+
+func TestOurPersistedUserIsNotAConflict(t *testing.T) {
+	// A user id is persisted (the create succeeded on an earlier pass), and
+	// the user exists at Keycloak under the name: the request resumes.
+	h := newHarness(t, nil, nil, withoutHubSpot)
+	id := h.fk.AddUser("ada")
+	h.reconcile()
+	cr := h.get()
+	cr.Status.KeycloakUserID = id
+	cr.Status.Phase = accessrequestv1alpha1.PhaseUserCreated
+	if err := h.kube.Status().Update(context.Background(), cr); err != nil {
+		t.Fatal(err)
+	}
+	h.decide(accessrequestv1alpha1.DecisionApproved, true)
+	h.reconcile()
+	cr = h.get()
+	if cr.Status.Phase != accessrequestv1alpha1.PhaseEmailSent || h.fk.Calls(idptest.CallCreateUser) != 0 {
+		t.Fatalf("want EmailSent without a create, got %q, %d creates", cr.Status.Phase, h.fk.Calls(idptest.CallCreateUser))
+	}
+}
+
+func TestResend(t *testing.T) {
+	h := newHarness(t, nil, nil, withoutHubSpot)
+	h.reconcile()
+	h.annotate(accessrequestv1alpha1.AnnotationResend, "t0") // asked before the first email: answered by it
+	h.decide(accessrequestv1alpha1.DecisionApproved, true)
+	h.reconcile()
+	h.reconcile()
+	if got := h.fk.Calls(idptest.CallActions); got != 1 {
+		t.Fatalf("a resend asked before the first email is answered by it: want 1 email, got %d", got)
+	}
+	first := h.get().Status.EmailSentAt
+
+	h.advance(time.Hour)
+	h.annotate(accessrequestv1alpha1.AnnotationResend, "t1")
+	h.reconcile()
+	cr := h.get()
+	if got := h.fk.Calls(idptest.CallActions); got != 2 {
+		t.Fatalf("want the resend, got %d emails", got)
+	}
+	if cr.Status.LastResend != "t1" || !cr.Status.EmailSentAt.After(first.Time) {
+		t.Fatalf("want lastResend t1 and a newer emailSentAt, got %q %v", cr.Status.LastResend, cr.Status.EmailSentAt)
+	}
+	for i := 0; i < 2; i++ {
+		h.reconcile()
+	}
+	if got := h.fk.Calls(idptest.CallActions); got != 2 {
+		t.Fatalf("a resend value is processed once, got %d emails", got)
+	}
+	if h.fk.Calls(idptest.CallCreateUser) != 1 {
+		t.Fatal("a resend never recreates the user")
+	}
+}
+
+func TestReject(t *testing.T) {
+	h := newHarness(t, nil, nil)
+	h.reconcile()
+	h.decide(accessrequestv1alpha1.DecisionRejected, true)
+	h.reconcile()
+	h.settle()
+	cr := h.get()
+	if cr.Status.Phase != accessrequestv1alpha1.PhaseRejected || cr.Status.DecidedBy != testAdmin {
+		t.Fatalf("want Rejected by %s, got %q by %q", testAdmin, cr.Status.Phase, cr.Status.DecidedBy)
+	}
+	if n := h.keycloakWrites() + h.fk.Calls(idptest.CallLookupUser); n != 0 {
+		t.Fatalf("a rejection calls Keycloak %d time(s), want 0", n)
+	}
+	if cr.Status.HubSpot == nil || cr.Status.HubSpot.Access != accessrequestv1alpha1.HubSpotAccessRejected {
+		t.Fatalf("want HubSpot access rejected, got %+v", cr.Status.HubSpot)
+	}
+	var body map[string]map[string]string
+	_ = json.Unmarshal(h.hs.Body(hsContact), &body)
+	if body["properties"]["krateo_demo_access"] != "rejected" || body["properties"]["krateo_demo_decided_at"] == "" {
+		t.Fatalf("contact update body %s", h.hs.Body(hsContact))
+	}
+}
+
+func TestDeletionReleasesTheFinalizerAndKeepsTheUser(t *testing.T) {
+	h := newHarness(t, nil, nil, withoutHubSpot)
+	h.reconcile()
+	h.decide(accessrequestv1alpha1.DecisionApproved, true)
+	h.reconcile()
+	id := h.get().Status.KeycloakUserID
+	if id == "" || len(h.get().GetFinalizers()) == 0 {
+		t.Fatal("precondition: user created, finalizer set")
+	}
+	writes := h.keycloakWrites()
+
+	if err := h.kube.Delete(context.Background(), h.get()); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcile()
+	err := h.kube.Get(context.Background(), h.key, &accessrequestv1alpha1.AccessRequest{})
+	if !kerrors.IsNotFound(err) {
+		t.Fatalf("want the AccessRequest gone, got %v", err)
+	}
+	if h.keycloakWrites() != writes || h.fk.UserID("ada") != id {
+		t.Fatal("deleting a request must not touch the Keycloak user")
+	}
+}
+
+func TestHubSpotDownDoesNotBlock(t *testing.T) {
+	h := newHarness(t, nil, nil)
+	h.hs.Force(hsForm, http.StatusServiceUnavailable)
+	h.hs.Force(hsContact, http.StatusServiceUnavailable)
+
+	h.reconcile()
+	h.decide(accessrequestv1alpha1.DecisionApproved, true)
+	res := h.reconcile() // HubSpot fails: never an error
+	cr := h.get()
+	if cr.Status.Phase != accessrequestv1alpha1.PhaseEmailSent {
+		t.Fatalf("HubSpot down must not block the request: phase %q", cr.Status.Phase)
+	}
+	hs := cr.Status.HubSpot
+	if hs == nil || hs.Failures == 0 || hs.NextAttemptAt == nil || hs.FormSubmittedAt != nil {
+		t.Fatalf("want the failure counted with a retry time, got %+v", hs)
+	}
+	c := cr.GetCondition(accessrequestv1alpha1.TypeHubSpotSynced)
+	if c.Status != metav1.ConditionFalse || c.Reason != accessrequestv1alpha1.ReasonHubSpotFailed || strings.Contains(c.Message, hubspotToken) {
+		t.Fatalf("want HubSpotSynced False Failed, got %s %s %q", c.Status, c.Reason, c.Message)
+	}
+	if res.RequeueAfter <= 0 || res.RequeueAfter >= pollInterval {
+		t.Fatalf("the requeue must honour the HubSpot backoff (< poll), got %v", res.RequeueAfter)
+	}
+
+	// Before the backoff elapses: no HubSpot call.
+	calls := h.hs.Calls(hsForm)
+	h.reconcile()
+	if h.hs.Calls(hsForm) != calls {
+		t.Fatal("HubSpot retried before its backoff")
+	}
+
+	// HubSpot back: the copy catches up.
+	h.hs.Force(hsForm, 0)
+	h.hs.Force(hsContact, 0)
+	h.advance(10 * time.Minute)
+	h.reconcile() // the form
+	h.settle()    // the contact
+	cr = h.get()
+	hs = cr.Status.HubSpot
+	if hs.FormSubmittedAt == nil || hs.Access != accessrequestv1alpha1.HubSpotAccessApproved || hs.Failures != 0 || hs.NextAttemptAt != nil {
+		t.Fatalf("want the copy current, got %+v", hs)
+	}
+	if c := cr.GetCondition(accessrequestv1alpha1.TypeHubSpotSynced); c.Status != metav1.ConditionTrue {
+		t.Fatalf("want HubSpotSynced True, got %s %q", c.Status, c.Message)
+	}
+	if h.fk.Calls(idptest.CallCreateUser) != 1 || h.fk.Calls(idptest.CallActions) != 1 {
+		t.Fatal("the HubSpot retries must not repeat Keycloak writes")
+	}
+}
+
+func TestHubSpotTokenMissingIsAFailureNotABlock(t *testing.T) {
+	h := newHarness(t, nil, nil)
+	if err := h.kube.Delete(context.Background(), &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "hubspot-private-app", Namespace: hubspotTokenNS}}); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcile()
+	h.decide(accessrequestv1alpha1.DecisionRejected, true)
+	h.settle()
+	cr := h.get()
+	if cr.Status.Phase != accessrequestv1alpha1.PhaseRejected || cr.Status.HubSpot.Failures == 0 || h.hs.Calls(hsContact) != 0 {
+		t.Fatalf("want Rejected, a counted failure and no contact call; got %q %+v", cr.Status.Phase, cr.Status.HubSpot)
+	}
+}
+
+func TestAgentikoContactIsAddressedByID(t *testing.T) {
+	cr := newRequest("ada")
+	cr.Spec.Source = accessrequestv1alpha1.SourceAgentiko
+	cr.Spec.HubSpotContactID = "98765"
+	h := newHarness(t, cr, nil)
+	h.reconcile()
+	if h.hs.Calls(hsForm) != 0 {
+		t.Fatal("an agentiko.eu request came from HubSpot: no form submission")
+	}
+	h.decide(accessrequestv1alpha1.DecisionRejected, true)
+	h.reconcile()
+	if p := h.hs.Path(hsContact); p != "/crm/v3/objects/contacts/98765" {
+		t.Fatalf("contact path %q", p)
+	}
+}
+
+func TestClientConfigClaimedByAnotherIdentity(t *testing.T) {
+	h := newHarness(t, nil, nil, withoutHubSpot)
+	h.reconcile()
+	h.decide(accessrequestv1alpha1.DecisionApproved, true)
+	h.reconcile()
+	if err := h.kube.Create(context.Background(), clientConfig("ada", []string{"oidc", issuer, "someone-else"})); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcile()
+	cr := h.get()
+	if cr.Status.Phase != accessrequestv1alpha1.PhaseEmailSent || cr.Status.OnboardedAt != nil {
+		t.Fatalf("another identity's sign-in is not this user's onboarding: %q", cr.Status.Phase)
+	}
+	if c := cr.GetCondition(commonv1.TypeReady); c.Reason != accessrequestv1alpha1.ReasonClaimedByOther {
+		t.Fatalf("want Ready ClientConfigClaimedByOther, got %s", c.Reason)
+	}
+}
+
+// observingIdP reads the request from the apiserver when the email is sent:
+// what is persisted then, not what the pass holds in memory.
+type observingIdP struct {
+	idp.AccessGateway
+	h      *harness
+	atJoin *accessrequestv1alpha1.AccessRequestStatus
+	atSend *accessrequestv1alpha1.AccessRequestStatus
+}
+
+func (g *observingIdP) persisted(ctx context.Context) *accessrequestv1alpha1.AccessRequestStatus {
+	cr := &accessrequestv1alpha1.AccessRequest{}
+	if err := g.h.kube.Get(ctx, g.h.key, cr); err != nil {
+		g.h.t.Errorf("get: %v", err)
+	}
+	return cr.Status.DeepCopy()
+}
+
+func (g *observingIdP) JoinUserID(ctx context.Context, id, group string) (idp.Write, error) {
+	g.atJoin = g.persisted(ctx)
+	return g.AccessGateway.JoinUserID(ctx, id, group)
+}
+
+func (g *observingIdP) ExecuteActionsEmail(ctx context.Context, id string, e idp.ActionsEmail) (idp.Write, error) {
+	g.atSend = g.persisted(ctx)
+	return g.AccessGateway.ExecuteActionsEmail(ctx, id, e)
+}
+
+func TestEachStepIsPersistedBeforeTheNext(t *testing.T) {
+	h := newHarness(t, nil, nil, withoutHubSpot)
+	obs := &observingIdP{h: h}
+	inner := h.c.newGateway
+	h.c.newGateway = func(o idp.KeycloakOpts) idp.AccessGateway { obs.AccessGateway = inner(o); return obs }
+	h.reconcile()
+	h.decide(accessrequestv1alpha1.DecisionApproved, true)
+	h.reconcile()
+	if obs.atJoin == nil || obs.atSend == nil {
+		t.Fatal("no join or no email was sent")
+	}
+	if obs.atJoin.KeycloakUserID == "" || obs.atJoin.KeycloakUserID != h.fk.UserID("ada") || obs.atJoin.Group != "" {
+		t.Fatalf("when the group is joined, the apiserver must hold the user id (and no group yet): %+v", obs.atJoin)
+	}
+	if obs.atSend.KeycloakUserID == "" || obs.atSend.KeycloakUserID != h.fk.UserID("ada") || obs.atSend.Group != DefaultGroup {
+		t.Fatalf("when the email is sent, the apiserver must hold the user id and the group: %+v", obs.atSend)
+	}
+	if obs.atSend.EmailSentAt != nil {
+		t.Fatal("emailSentAt before Keycloak answered")
+	}
+}

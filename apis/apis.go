@@ -4,6 +4,7 @@ package apis
 import (
 	"k8s.io/apimachinery/pkg/runtime"
 
+	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
 	groupmembershipv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/groupmembership/v1alpha1"
 	userlifecyclev1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/userlifecycle/v1alpha1"
 )
@@ -13,6 +14,7 @@ func init() {
 	AddToSchemes = append(AddToSchemes,
 		userlifecyclev1alpha1.SchemeBuilder.AddToScheme,
 		groupmembershipv1alpha1.SchemeBuilder.AddToScheme,
+		accessrequestv1alpha1.SchemeBuilder.AddToScheme,
 	)
 }
 

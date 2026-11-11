@@ -65,10 +65,11 @@ jobs:
           n=$(helm template t helm/identity-lifecycle --include-crds | grep -c '^kind: CustomResourceDefinition$' || true)
           [ "$n" = 0 ] || { echo "::error::identity-lifecycle renders $n CRD(s), want none"; exit 1; }
           out=$(helm template t helm/identity-lifecycle-crds)
-          [ "$(grep -c '^kind: CustomResourceDefinition$' <<<"$out")" = 2 ]
+          [ "$(grep -c '^kind: CustomResourceDefinition$' <<<"$out")" = 3 ]
           grep -q '^  name: userlifecycles.identity.krateo.io$' <<<"$out"
           grep -q '^  name: groupmemberships.identity.krateo.io$' <<<"$out"
-          [ "$(grep -c 'helm.sh/resource-policy: keep' <<<"$out")" = 2 ]
+          grep -q '^  name: accessrequests.identity.krateo.io$' <<<"$out"
+          [ "$(grep -c 'helm.sh/resource-policy: keep' <<<"$out")" = 3 ]
           # No values: the schema refuses any key.
           ! helm template t helm/identity-lifecycle-crds --set foo=bar >/dev/null 2>&1
       - name: lint and render (default, and with grants declared)
@@ -85,6 +86,8 @@ jobs:
         # Every audit record names the controller's ServiceAccount, read from the pod's own
         # fields; the preview key needs a get on Namespaces and nothing more.
         run: hack/audit-chart-check.sh
+      - name: access requests are off by default, the intake may only create, Secrets are get-only
+        run: hack/access-request-chart-check.sh
       - name: schema rejects wildcard and Secret grants
         run: |
           # `! cmd` never trips `set -e`, so each refusal is asserted explicitly: an accepted render fails.

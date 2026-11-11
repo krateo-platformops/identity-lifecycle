@@ -1,0 +1,126 @@
+package v1alpha1_test
+
+import (
+	"context"
+	"os"
+	"strings"
+	"testing"
+
+	"k8s.io/apiextensions-apiserver/pkg/apis/apiextensions"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	"k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/validation"
+	"k8s.io/apiextensions-apiserver/pkg/apiserver/schema"
+	"k8s.io/apiextensions-apiserver/pkg/apiserver/schema/cel"
+	"k8s.io/apimachinery/pkg/util/validation/field"
+	celconfig "k8s.io/apiserver/pkg/apis/cel"
+	"sigs.k8s.io/yaml"
+)
+
+// The AccessRequest CRD as the apiserver admits it: the generated manifest
+// passes the apiserver's own CRD validation (CEL compilation and the cost
+// budget included), and its CEL rules accept and refuse what they say, run by
+// the apiserver's own CEL validator. No cluster is involved.
+
+func loadCRD(t *testing.T) (*apiextensions.CustomResourceDefinition, *schema.Structural) {
+	t.Helper()
+	b, err := os.ReadFile("../../../crds/identity.krateo.io_accessrequests.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1 := &apiextensionsv1.CustomResourceDefinition{}
+	if err := yaml.Unmarshal(b, v1); err != nil {
+		t.Fatal(err)
+	}
+	apiextensionsv1.SetObjectDefaults_CustomResourceDefinition(v1)
+	in := &apiextensions.CustomResourceDefinition{}
+	if err := apiextensionsv1.Convert_v1_CustomResourceDefinition_To_apiextensions_CustomResourceDefinition(v1, in, nil); err != nil {
+		t.Fatal(err)
+	}
+	// One version: the internal form holds its schema at the top level.
+	if len(in.Spec.Versions) != 1 || in.Spec.Validation == nil {
+		t.Fatal("want one version with a schema")
+	}
+	s, err := schema.NewStructural(in.Spec.Validation.OpenAPIV3Schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return in, s
+}
+
+func TestCRDPassesApiserverValidation(t *testing.T) {
+	crd, _ := loadCRD(t)
+	if errs := validation.ValidateCustomResourceDefinition(context.Background(), crd); len(errs) > 0 {
+		t.Fatalf("the apiserver would refuse the CRD:\n%v", errs.ToAggregate())
+	}
+}
+
+func spec() map[string]any {
+	return map[string]any{
+		"firstName": "Ada", "lastName": "Lovelace", "email": "ada@example.com", "company": "AE",
+		"country": "GB", "username": "ada", "useCase": "evaluate", "consentProcessing": true,
+		"source": "portal", "decision": "Pending",
+	}
+}
+
+func obj(s map[string]any) map[string]any {
+	return map[string]any{"apiVersion": "identity.krateo.io/v1alpha1", "kind": "AccessRequest",
+		"metadata": map[string]any{"name": "ar", "namespace": "ns"}, "spec": s}
+}
+
+func validate(t *testing.T, s *schema.Structural, newSpec, oldSpec map[string]any) field.ErrorList {
+	t.Helper()
+	v := cel.NewValidator(s, true, celconfig.PerCallLimit)
+	var old any
+	if oldSpec != nil {
+		old = obj(oldSpec)
+	}
+	errs, _ := v.Validate(context.Background(), field.NewPath(""), s, obj(newSpec), old, celconfig.RuntimeCELCostBudget)
+	return errs
+}
+
+func TestCRDRules(t *testing.T) {
+	_, s := loadCRD(t)
+	with := func(kv ...any) map[string]any {
+		m := spec()
+		for i := 0; i < len(kv); i += 2 {
+			if kv[i+1] == nil {
+				delete(m, kv[i].(string))
+			} else {
+				m[kv[i].(string)] = kv[i+1]
+			}
+		}
+		return m
+	}
+	cases := []struct {
+		name     string
+		new, old map[string]any
+		want     string // "" accepted, else a substring of the refusal
+	}{
+		{"create", spec(), nil, ""},
+		{"create without consent", with("consentProcessing", false), nil, "consentProcessing must be true"},
+		{"agentiko.eu without contact", with("source", "agentiko.eu"), nil, "hubspotContactId is required"},
+		{"agentiko.eu with contact", with("source", "agentiko.eu", "hubspotContactId", "1"), nil, ""},
+		{"approve", with("decision", "Approved"), spec(), ""},
+		{"reject", with("decision", "Rejected"), spec(), ""},
+		{"approved to rejected", with("decision", "Rejected"), with("decision", "Approved"), ""},
+		{"back to Pending", spec(), with("decision", "Approved"), "cannot be reset to Pending"},
+		{"username change", with("username", "eve"), spec(), "only spec.decision may change"},
+		{"email change with approval", with("email", "eve@example.com", "decision", "Approved"), spec(), "only spec.decision may change"},
+		{"phone added", with("phone", "+441234567890"), spec(), "only spec.decision may change"},
+		{"phone removed", spec(), with("phone", "+441234567890"), "only spec.decision may change"},
+		{"newsletter flipped", with("consentNewsletter", true), spec(), "only spec.decision may change"},
+		{"newsletter false = absent", with("consentNewsletter", false), spec(), ""},
+		{"contact changed", with("source", "agentiko.eu", "hubspotContactId", "2"), with("source", "agentiko.eu", "hubspotContactId", "1"), "only spec.decision may change"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			errs := validate(t, s, c.new, c.old)
+			switch {
+			case c.want == "" && len(errs) > 0:
+				t.Fatalf("refused: %v", errs.ToAggregate())
+			case c.want != "" && !strings.Contains(errs.ToAggregate().Error(), c.want):
+				t.Fatalf("want a refusal naming %q, got %v", c.want, errs.ToAggregate())
+			}
+		})
+	}
+}

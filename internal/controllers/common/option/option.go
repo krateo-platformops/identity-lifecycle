@@ -3,7 +3,10 @@ package option
 import (
 	"time"
 
+	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
 	"github.com/krateo-platformops/provider-runtime/pkg/controller"
+
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/hubspot"
 
 	"github.com/krateo-platformops/audit"
 	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
@@ -30,4 +33,53 @@ type SetupOptions struct {
 	// Excluded counts the writes the AUDIT-7 predicate keeps out of the
 	// trail (krateo-platformops/installer#413). A nil counter counts nothing.
 	Excluded *auditing.Excluded
+
+	// AccessRequest configures the AccessRequest controller; nil leaves it
+	// off (the default: its CRD may not be installed).
+	AccessRequest *AccessRequestOptions
+}
+
+// AccessRequestOptions configure the AccessRequest controller. The identity
+// provider comes from here, never from the request: requests are filed by a
+// public intake, so nothing in them may choose where a user is created.
+type AccessRequestOptions struct {
+	// Namespace is the one namespace AccessRequests are reconciled in.
+	Namespace string
+
+	// Keycloak admin API: base URL, realm, the manage-users client and its
+	// secret, the same client the other controllers use.
+	KeycloakBaseURL string
+	KeycloakRealm   string
+	KeycloakClient  string
+	// KeycloakSecret is the client secret's Secret key.
+	KeycloakSecret commonv1.SecretKeySelector
+	// KeycloakInsecure skips TLS verification.
+	KeycloakInsecure bool
+
+	// Group every approved user joins (tenants).
+	Group string
+
+	// EmailLifespan is how long the set-password link is valid.
+	EmailLifespan time.Duration
+	// EmailClientID and EmailRedirectURI, when set, are where the link lands
+	// once the actions are done.
+	EmailClientID    string
+	EmailRedirectURI string
+
+	// ClientConfigNamespace holds authn's <username>-clientconfig Secrets.
+	ClientConfigNamespace string
+	// OIDCIssuer, when set, must be the issuer of the clientconfig claim
+	// for a sign-in to count as this user's onboarding.
+	OIDCIssuer string
+
+	// HubSpot is nil when the HubSpot copy is off.
+	HubSpot *HubSpotOptions
+}
+
+// HubSpotOptions configure the HubSpot copy.
+type HubSpotOptions struct {
+	Config hubspot.Config
+	// TokenSecret is the private-app token's Secret key. Its value is read
+	// on use, and never logged, recorded or written to a status.
+	TokenSecret commonv1.SecretKeySelector
 }

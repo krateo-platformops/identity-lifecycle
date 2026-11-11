@@ -54,3 +54,90 @@ securityContext:
   capabilities:
     drop:
       - ALL
+
+# AccessRequest: a request for a platform account, filed by the public intake and decided
+# by an administrator (spec.decision). On an approval stamped server-side (decidedByPolicy),
+# the controller checks the username is free, creates the Keycloak user in `group` and has
+# Keycloak send the set-password email. OFF by default; needs the AccessRequest CRD from
+# identity-lifecycle-crds.
+accessRequest:
+  enabled: false
+  # The one namespace requests live in: the controller reconciles only this namespace, and
+  # the intake may only create there.
+  namespace: krateo-access-requests
+  createNamespace: true
+  # Keycloak admin API (a client with realm-management manage-users). Never read from a
+  # request: requests come from a public intake.
+  keycloak:
+    url: ""
+    realm: ""
+    clientId: ""
+    clientSecretRef:
+      namespace: krateo-system
+      name: ""
+      key: ""
+    insecure: false
+  group: tenants
+  email:
+    # Validity of the set-password link.
+    lifespan: 72h
+    # Optional landing page once the actions are done.
+    clientId: ""
+    redirectUri: ""
+  # authn's <username>-clientconfig Secrets: read (metadata only) for the availability check
+  # and the first sign-in, never written.
+  clientConfigNamespace: krateo-system
+  # When set, a sign-in counts as the user's onboarding only with this issuer in the claim.
+  oidcIssuer: ""
+  # Cap on the requests stored in the namespace (a ResourceQuota count): the intake answers
+  # 503 once it is reached. 0 renders no quota.
+  maxStoredRequests: 200
+  # A Kyverno ClusterPolicy stamping access.krateo.io/decided-by from the requesting user on
+  # the update that changes spec.decision (the controller acts only on a stamped decision),
+  # and refusing a forged stamp. A new policy of its own; it touches no other policy.
+  decidedByPolicy:
+    enabled: false
+  # The HubSpot copy (Krateo is the source of truth; a HubSpot outage never blocks a request).
+  hubspot:
+    enabled: false
+    portalId: ""
+    formGuid: ""
+    formsUrl: https://api-eu1.hsforms.com
+    apiUrl: https://api.hubapi.com
+    processingConsentText: ""
+    newsletterSubscriptionTypeId: 0
+    newsletterConsentText: ""
+    pageUri: ""
+    pageName: ""
+    # Private app (contacts write) token: read on use, never logged or recorded.
+    tokenSecretRef:
+      namespace: krateo-system
+      name: hubspot-private-app
+      key: token
+  # The public intake: its own Deployment and ServiceAccount, allowed only to create
+  # accessrequests in `namespace`.
+  intake:
+    enabled: false
+    replicas: 1
+    serviceAccountName: identity-lifecycle-intake
+    # Scheme and host the HubSpot webhook is sent to (its signature covers the public URI).
+    publicBaseUrl: ""
+    # CIDRs of the gateway, whose X-Forwarded-For names the client for the per-IP limit.
+    trustedProxies: []
+    ratePerMinute: 10
+    burst: 5
+    maxBodyBytes: 16384
+    # The HubSpot workflow webhook. Its signing secret (the HubSpot app's client secret) is a
+    # Secret in the release namespace, mounted read-only into the intake.
+    hubspotWebhook:
+      enabled: false
+      secretName: ""
+      secretKey: ""
+      allowV2: true
+    resources:
+      requests:
+        cpu: 20m
+        memory: 32Mi
+      limits:
+        cpu: 200m
+        memory: 64Mi

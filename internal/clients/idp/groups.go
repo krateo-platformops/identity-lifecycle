@@ -292,3 +292,46 @@ func (k *Keycloak) getJSON(ctx context.Context, tok, uri string, out any) error 
 	}
 	return json.NewDecoder(res.Body).Decode(out)
 }
+
+// JoinUserID makes the user with this id a direct member of the group: the
+// id, not the username, so that a user created by an earlier write is the one
+// joined even if another user has since taken the name. It returns
+// ErrUserNotFound (wrapped) when Keycloak answers 404 for the user, and
+// ErrGroupNotFound when the group is missing. The zero Write means the user
+// was a member already.
+//
+//	PUT /admin/realms/{realm}/users/{userId}/groups/{groupId}
+func (k *Keycloak) JoinUserID(ctx context.Context, userID, group string) (Write, error) {
+	if userID == "" {
+		return Write{}, fmt.Errorf("keycloak: join group %q: no user id: %w", group, ErrUserNotFound)
+	}
+	tok, err := k.token(ctx)
+	if err != nil {
+		return Write{}, err
+	}
+	grp, err := k.lookupGroup(ctx, tok, group)
+	if err != nil {
+		return Write{}, err
+	}
+	if grp == nil {
+		return Write{}, fmt.Errorf("keycloak: join group %q: %w", group, ErrGroupNotFound)
+	}
+	member, err := k.isDirectMember(ctx, tok, userID, grp.ID, group)
+	if err != nil {
+		return Write{}, err
+	}
+	if member {
+		return Write{}, nil // idempotent
+	}
+	w, err := k.do(ctx, tok, http.MethodPut, k.membershipURI(userID, grp.ID))
+	if err != nil {
+		return w, err
+	}
+	switch {
+	case w.Status == http.StatusNotFound:
+		return w, fmt.Errorf("keycloak: join group %q: %w", group, ErrUserNotFound)
+	case w.Status >= 300:
+		return w, fmt.Errorf("keycloak: join group %q: unexpected status %d", group, w.Status)
+	}
+	return w, nil
+}

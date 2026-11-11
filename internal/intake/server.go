@@ -1,0 +1,356 @@
+// Package intake is the public access-request intake: the only way an
+// AccessRequest is filed. It validates the request's static rules and creates
+// the AccessRequest (decision Pending) in one namespace, with a ServiceAccount
+// that may only create accessrequests there. It never reads cluster state, so
+// its answers reveal nothing about who exists: every valid, duplicate or
+// honeypot submission gets the same 202 body.
+//
+//	POST /request-access/api/v1/requests   the portal form (same-origin JSON)
+//	POST /request-access/api/v1/hubspot    the HubSpot workflow webhook (signed)
+//
+// No CORS headers are ever sent: a cross-origin browser request fails its
+// preflight.
+package intake
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
+	kerrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+)
+
+// Routes.
+const (
+	PathRequests = "/request-access/api/v1/requests"
+	PathHubSpot  = "/request-access/api/v1/hubspot"
+	PathHealth   = "/healthz"
+)
+
+// The response bodies. Accepted is the same bytes for every accepted, duplicate
+// or honeypot submission.
+var (
+	bodyAccepted     = []byte(`{"status":"received"}` + "\n")
+	bodyTooLarge     = []byte(`{"error":"request too large"}` + "\n")
+	bodyUnsupported  = []byte(`{"error":"unsupported media type"}` + "\n")
+	bodyMethod       = []byte(`{"error":"method not allowed"}` + "\n")
+	bodyRateLimited  = []byte(`{"error":"too many requests"}` + "\n")
+	bodyUnavailable  = []byte(`{"error":"temporarily unavailable"}` + "\n")
+	bodyUnauthorized = []byte(`{"error":"unauthorized"}` + "\n")
+	bodyNotFound     = []byte(`{"error":"not found"}` + "\n")
+)
+
+// A Creator creates the AccessRequest: a client allowed nothing but that.
+type Creator interface {
+	Create(ctx context.Context, obj client.Object, opts ...client.CreateOption) error
+}
+
+// Config configures the Server.
+type Config struct {
+	// Namespace the AccessRequests are created in.
+	Namespace string
+	// MaxBodyBytes caps a request body.
+	MaxBodyBytes int64
+	// RatePerMinute and Burst size the per-client token bucket.
+	RatePerMinute float64
+	Burst         int
+	// TrustedProxies are the CIDRs whose X-Forwarded-For is believed.
+	TrustedProxies []*net.IPNet
+	// Rules are the static username rules.
+	Rules UsernameRules
+
+	// HubSpotSecret returns the HubSpot app's client secret (the webhook's
+	// signing secret); nil, or an empty secret, disables the webhook route.
+	HubSpotSecret func() ([]byte, error)
+	// Verifier checks the webhook's signature.
+	Verifier Verifier
+}
+
+// A Server is the intake's HTTP handler.
+type Server struct {
+	cfg    Config
+	create Creator
+	lim    *limiter
+	log    func(msg string, kv ...any)
+}
+
+// New returns the intake handler.
+func New(cfg Config, create Creator, log func(msg string, kv ...any)) *Server {
+	if cfg.MaxBodyBytes <= 0 {
+		cfg.MaxBodyBytes = 16 << 10
+	}
+	if cfg.RatePerMinute <= 0 {
+		cfg.RatePerMinute = 10
+	}
+	if cfg.Burst <= 0 {
+		cfg.Burst = 5
+	}
+	if cfg.Rules == nil {
+		cfg.Rules = DefaultUsernameRules
+	}
+	if log == nil {
+		log = func(string, ...any) {}
+	}
+	return &Server{cfg: cfg, create: create, lim: newLimiter(cfg.RatePerMinute, cfg.Burst), log: log}
+}
+
+// ServeHTTP implements http.Handler.
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h := w.Header()
+	h.Set("Content-Type", "application/json")
+	h.Set("Cache-Control", "no-store")
+	h.Set("X-Content-Type-Options", "nosniff")
+
+	switch r.URL.Path {
+	case PathHealth:
+		if r.Method != http.MethodGet {
+			s.reply(w, http.StatusMethodNotAllowed, bodyMethod)
+			return
+		}
+		s.reply(w, http.StatusOK, []byte(`{"status":"ok"}`+"\n"))
+	case PathRequests:
+		s.guard(w, r, s.portal)
+	case PathHubSpot:
+		if !s.webhookEnabled() {
+			s.reply(w, http.StatusNotFound, bodyNotFound)
+			return
+		}
+		s.guard(w, r, s.hubspot)
+	default:
+		s.reply(w, http.StatusNotFound, bodyNotFound)
+	}
+}
+
+func (s *Server) webhookEnabled() bool {
+	if s.cfg.HubSpotSecret == nil {
+		return false
+	}
+	sec, err := s.cfg.HubSpotSecret()
+	return err == nil && len(sec) > 0
+}
+
+// guard applies what both routes share: POST only, JSON only, the per-client
+// rate limit, and the body cap. It hands the handler the body.
+func (s *Server) guard(w http.ResponseWriter, r *http.Request, next func(http.ResponseWriter, *http.Request, []byte)) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		s.reply(w, http.StatusMethodNotAllowed, bodyMethod)
+		return
+	}
+	if !s.lim.allow(clientIP(r, s.cfg.TrustedProxies)) {
+		w.Header().Set("Retry-After", "60")
+		s.reply(w, http.StatusTooManyRequests, bodyRateLimited)
+		return
+	}
+	ct := strings.ToLower(strings.TrimSpace(strings.SplitN(r.Header.Get("Content-Type"), ";", 2)[0]))
+	if ct != "application/json" {
+		s.reply(w, http.StatusUnsupportedMediaType, bodyUnsupported)
+		return
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, s.cfg.MaxBodyBytes))
+	if err != nil {
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			s.reply(w, http.StatusRequestEntityTooLarge, bodyTooLarge)
+			return
+		}
+		s.invalid(w, []string{"body"})
+		return
+	}
+	next(w, r, body)
+}
+
+// portalRequest is the portal form's JSON body.
+type portalRequest struct {
+	FirstName         string `json:"firstName"`
+	LastName          string `json:"lastName"`
+	Email             string `json:"email"`
+	Company           string `json:"company"`
+	Country           string `json:"country"`
+	Phone             string `json:"phone"`
+	Username          string `json:"username"`
+	UseCase           string `json:"useCase"`
+	ConsentProcessing bool   `json:"consentProcessing"`
+	ConsentNewsletter bool   `json:"consentNewsletter"`
+	// Website is the honeypot: hidden on the form, filled only by bots.
+	Website string `json:"website"`
+}
+
+func (s *Server) portal(w http.ResponseWriter, r *http.Request, body []byte) {
+	var in portalRequest
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&in); err != nil || dec.More() {
+		s.invalid(w, []string{"body"})
+		return
+	}
+	if in.Website != "" {
+		s.log("Intake: honeypot filled; nothing created", "route", "portal")
+		s.reply(w, http.StatusAccepted, bodyAccepted)
+		return
+	}
+	f := Fields{
+		FirstName: in.FirstName, LastName: in.LastName, Email: in.Email, Company: in.Company,
+		Country: in.Country, Phone: in.Phone, Username: in.Username, UseCase: in.UseCase,
+		ConsentProcessing: in.ConsentProcessing, ConsentNewsletter: in.ConsentNewsletter,
+	}
+	if bad := Validate(&f, s.cfg.Rules, false); len(bad) > 0 {
+		s.invalid(w, bad)
+		return
+	}
+	s.file(r.Context(), w, f, accessrequestv1alpha1.SourcePortal, "portal")
+}
+
+// The HubSpot workflow webhook body: the workflow's "Send a webhook" action
+// with "Customize request body", one key per property, as flat JSON. Values
+// are strings (a property value) or, for a static value, a boolean or
+// number. Keys not listed are ignored.
+const (
+	hsContactID  = "hs_object_id"
+	hsFirstName  = "firstname"
+	hsLastName   = "lastname"
+	hsEmail      = "email"
+	hsCompany    = "company"
+	hsCountry    = "country"
+	hsPhone      = "phone"
+	hsUsername   = "krateo_demo_username"
+	hsUseCase    = "krateo_demo_use_case"
+	hsConsent    = "consent_processing"
+	hsNewsletter = "consent_newsletter"
+)
+
+func (s *Server) hubspot(w http.ResponseWriter, r *http.Request, body []byte) {
+	// The signature is checked before the body is parsed.
+	secret, err := s.cfg.HubSpotSecret()
+	if err != nil || len(secret) == 0 {
+		s.reply(w, http.StatusNotFound, bodyNotFound)
+		return
+	}
+	if err := s.cfg.Verifier.Verify(r, body, secret); err != nil {
+		s.log("Intake: HubSpot webhook refused", "reason", err.Error())
+		s.reply(w, http.StatusUnauthorized, bodyUnauthorized)
+		return
+	}
+
+	raw := map[string]json.RawMessage{}
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	if err := dec.Decode(&raw); err != nil || dec.More() {
+		s.invalid(w, []string{"body"})
+		return
+	}
+	str := func(k string) string {
+		v, ok := raw[k]
+		if !ok {
+			return ""
+		}
+		var x any
+		d := json.NewDecoder(bytes.NewReader(v))
+		d.UseNumber()
+		if d.Decode(&x) != nil {
+			return ""
+		}
+		switch t := x.(type) {
+		case string:
+			return t
+		case json.Number:
+			return t.String()
+		case bool:
+			return strconv.FormatBool(t)
+		}
+		return ""
+	}
+	truthy := func(k string) bool {
+		switch strings.ToLower(strings.TrimSpace(str(k))) {
+		case "true", "yes", "1", "on":
+			return true
+		}
+		return false
+	}
+	f := Fields{
+		FirstName: str(hsFirstName), LastName: str(hsLastName), Email: str(hsEmail), Company: str(hsCompany),
+		Country: str(hsCountry), Phone: str(hsPhone), Username: str(hsUsername), UseCase: str(hsUseCase),
+		ConsentProcessing: truthy(hsConsent), ConsentNewsletter: truthy(hsNewsletter),
+		HubSpotContactID: str(hsContactID),
+	}
+	if bad := Validate(&f, s.cfg.Rules, true); len(bad) > 0 {
+		s.invalid(w, bad)
+		return
+	}
+	s.file(r.Context(), w, f, accessrequestv1alpha1.SourceAgentiko, "hubspot")
+}
+
+// RequestName is the AccessRequest's name for an email: one request per
+// email address for as long as it exists, so a second submission is a
+// create the apiserver refuses (AlreadyExists), and changes nothing.
+func RequestName(email string) string {
+	sum := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(email))))
+	return "ar-" + hex.EncodeToString(sum[:16])
+}
+
+// file creates the AccessRequest. A duplicate (one per email) gets the same
+// 202 as a new request; a full namespace (the ResourceQuota on
+// accessrequests) or an apiserver failure gets 503.
+func (s *Server) file(ctx context.Context, w http.ResponseWriter, f Fields, source, route string) {
+	ar := &accessrequestv1alpha1.AccessRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: RequestName(f.Email), Namespace: s.cfg.Namespace},
+		Spec: accessrequestv1alpha1.AccessRequestSpec{
+			FirstName: f.FirstName, LastName: f.LastName, Email: f.Email, Company: f.Company,
+			Country: f.Country, Phone: f.Phone, Username: f.Username, UseCase: f.UseCase,
+			ConsentProcessing: f.ConsentProcessing, ConsentNewsletter: f.ConsentNewsletter,
+			Source: source, HubSpotContactID: f.HubSpotContactID,
+			Decision: accessrequestv1alpha1.DecisionPending,
+		},
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	err := s.create.Create(ctx, ar)
+	switch {
+	case err == nil:
+		s.log("Intake: request filed", "route", route)
+		s.reply(w, http.StatusAccepted, bodyAccepted)
+	case kerrors.IsAlreadyExists(err):
+		s.log("Intake: duplicate request; nothing changed", "route", route)
+		s.reply(w, http.StatusAccepted, bodyAccepted)
+	case kerrors.IsForbidden(err) && strings.Contains(err.Error(), "exceeded quota"):
+		s.log("Intake: the request cap is reached", "route", route)
+		s.reply(w, http.StatusServiceUnavailable, bodyUnavailable)
+	default:
+		// The apiserver's text may echo the request: log the class only.
+		s.log("Intake: cannot file the request", "route", route, "status", statusCode(err))
+		s.reply(w, http.StatusServiceUnavailable, bodyUnavailable)
+	}
+}
+
+func statusCode(err error) int32 {
+	var st kerrors.APIStatus
+	if errors.As(err, &st) {
+		return st.Status().Code
+	}
+	return 0
+}
+
+func (s *Server) invalid(w http.ResponseWriter, fields []string) {
+	b, _ := json.Marshal(struct {
+		Error  string   `json:"error"`
+		Fields []string `json:"fields"`
+	}{"invalid request", fields})
+	s.reply(w, http.StatusBadRequest, append(b, '\n'))
+}
+
+func (s *Server) reply(w http.ResponseWriter, code int, body []byte) {
+	w.WriteHeader(code)
+	_, _ = w.Write(body)
+}

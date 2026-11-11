@@ -1,0 +1,325 @@
+package accessrequest
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
+	at "github.com/krateo-platformops/identity-lifecycle/internal/auditing/auditingtest"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/hubspot"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp/idptest"
+	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
+	plumbingevent "github.com/krateo-platformops/plumbing/kubeutil/event"
+	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
+	"github.com/krateo-platformops/provider-runtime/pkg/logging"
+	"github.com/krateo-platformops/provider-runtime/pkg/reconciler"
+	"github.com/krateo-platformops/provider-runtime/pkg/resource"
+	prfake "github.com/krateo-platformops/provider-runtime/pkg/resource/fake"
+	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+)
+
+// These tests drive provider-runtime's real Reconciler (finalizer, status
+// writes, the Observe/Update mapping) over a fake API server, the fake
+// Keycloak and a fake HubSpot, through the real Keycloak and HubSpot clients.
+
+const (
+	pollInterval   = 3 * time.Minute
+	testNamespace  = "krateo-access-requests"
+	testName       = "ar-test"
+	testUID        = "uid-access-request"
+	testAdmin      = "an-admin"
+	hubspotTokenNS = "krateo-system"
+	issuer         = "https://sso.example.com/realms/test-realm"
+)
+
+// hubspotToken is the fake private-app token: the Token sentinel, so the
+// audit checks prove it reaches no record.
+var hubspotToken = at.Token
+
+// fakeHubSpot is a stand-in for the Forms API and the CRM contacts API.
+type fakeHubSpot struct {
+	t   *testing.T
+	srv *httptest.Server
+
+	mu     sync.Mutex
+	calls  map[string]int
+	force  map[string]int
+	bodies map[string][]byte
+	paths  map[string]string
+}
+
+const (
+	hsForm    = "form"
+	hsContact = "contact"
+)
+
+func newFakeHubSpot(t *testing.T) *fakeHubSpot {
+	f := &fakeHubSpot{t: t, calls: map[string]int{}, force: map[string]int{}, bodies: map[string][]byte{}, paths: map[string]string{}}
+	f.srv = httptest.NewServer(f)
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+func (f *fakeHubSpot) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	kind := ""
+	switch {
+	case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/submissions/v3/integration/submit/"):
+		kind = hsForm
+	case r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/crm/v3/objects/contacts/"):
+		kind = hsContact
+		if r.Header.Get("Authorization") != "Bearer "+hubspotToken {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+	default:
+		f.t.Errorf("fake hubspot: unexpected %s %s", r.Method, r.URL)
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	f.calls[kind]++
+	b, _ := io.ReadAll(r.Body)
+	f.bodies[kind] = b
+	f.paths[kind] = r.URL.RequestURI()
+	if s := f.force[kind]; s != 0 {
+		w.WriteHeader(s)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write([]byte(`{}`))
+}
+
+func (f *fakeHubSpot) Calls(kind string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls[kind]
+}
+
+func (f *fakeHubSpot) Force(kind string, status int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.force[kind] = status
+}
+
+func (f *fakeHubSpot) Body(kind string) []byte {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.bodies[kind]
+}
+
+func (f *fakeHubSpot) Path(kind string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.paths[kind]
+}
+
+type harness struct {
+	t     *testing.T
+	fk    *idptest.Keycloak
+	hs    *fakeHubSpot
+	audit *at.Harness
+	kube  client.Client
+	r     *reconciler.Reconciler
+	c     *connector
+	key   client.ObjectKey
+
+	mu  sync.Mutex
+	now time.Time
+}
+
+type harnessOpt func(*option.AccessRequestOptions)
+
+func withoutHubSpot(o *option.AccessRequestOptions) { o.HubSpot = nil }
+
+func newRequest(username string) *accessrequestv1alpha1.AccessRequest {
+	return &accessrequestv1alpha1.AccessRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: testName, Namespace: testNamespace, UID: testUID, Generation: 1},
+		Spec: accessrequestv1alpha1.AccessRequestSpec{
+			FirstName: "Ada", LastName: "Lovelace", Email: "ada@example.com", Company: "Analytical Engines",
+			Country: "GB", Username: username, UseCase: "evaluate the platform",
+			ConsentProcessing: true, ConsentNewsletter: true,
+			Source: accessrequestv1alpha1.SourcePortal, Decision: accessrequestv1alpha1.DecisionPending,
+		},
+	}
+}
+
+// newHarness builds the harness with the request cr (newRequest when nil) and
+// extra objects in the fake API server.
+func newHarness(t *testing.T, cr *accessrequestv1alpha1.AccessRequest, objs []client.Object, opts ...harnessOpt) *harness {
+	t.Helper()
+	fk := idptest.New(t)
+	fk.AddGroup(DefaultGroup, "")
+	hs := newFakeHubSpot(t)
+	ah := at.New(t, nil)
+
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{corev1.AddToScheme, rbacv1.AddToScheme, accessrequestv1alpha1.SchemeBuilder.AddToScheme} {
+		if err := add(scheme); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if cr == nil {
+		cr = newRequest("ada")
+	}
+	kc := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "keycloak-client", Namespace: "krateo-system"},
+		Data:       map[string][]byte{"secret": []byte(idptest.ClientSecret)},
+	}
+	tok := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "hubspot-private-app", Namespace: hubspotTokenNS},
+		Data:       map[string][]byte{"token": []byte(hubspotToken)},
+	}
+	all := append([]client.Object{kc, tok, cr}, objs...)
+	kube := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&accessrequestv1alpha1.AccessRequest{}).
+		WithObjects(all...).
+		Build()
+
+	o := option.AccessRequestOptions{
+		KeycloakBaseURL: fk.URL(),
+		KeycloakRealm:   idptest.Realm,
+		KeycloakClient:  idptest.ClientID,
+		KeycloakSecret: commonv1.SecretKeySelector{
+			Reference: commonv1.Reference{Name: "keycloak-client", Namespace: "krateo-system"}, Key: "secret",
+		},
+		OIDCIssuer: issuer,
+		HubSpot: &option.HubSpotOptions{
+			Config: hubspot.Config{
+				PortalID: "146", FormGUID: "form-guid", FormsBaseURL: hs.srv.URL, APIBaseURL: hs.srv.URL,
+				ProcessingConsentText:        "I agree to the processing of my data.",
+				NewsletterSubscriptionTypeID: 42, NewsletterConsentText: "Send me news.",
+			},
+			TokenSecret: commonv1.SecretKeySelector{
+				Reference: commonv1.Reference{Name: "hubspot-private-app", Namespace: hubspotTokenNS}, Key: "token",
+			},
+		},
+	}
+	for _, f := range opts {
+		f(&o)
+	}
+
+	h := &harness{t: t, fk: fk, hs: hs, audit: ah, kube: kube, key: client.ObjectKeyFromObject(cr), now: time.Now()}
+	c := newConnector(kube, kube, o, logging.NewNopLogger(), plumbingevent.NewNopRecorder(), ah.Emitter, ah.Excluded)
+	c.tracer = ah.Tracer
+	c.now = h.clock
+	h.c = c
+	h.r = reconciler.NewReconciler(&prfake.Manager{Client: kube, Scheme: scheme},
+		resource.ManagedKind(accessrequestv1alpha1.AccessRequestGroupVersionKind),
+		reconciler.WithExternalConnecter(c),
+		reconciler.WithPollInterval(pollInterval),
+		reconciler.WithPollIntervalHook(PollIntervalHook(h.clock)),
+		reconciler.WithLogger(logging.NewNopLogger()),
+	)
+	return h
+}
+
+func (h *harness) clock() time.Time {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.now
+}
+
+func (h *harness) advance(d time.Duration) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.now = h.now.Add(d)
+}
+
+// settle lets the form submission's settle time pass, and reconciles.
+func (h *harness) settle() {
+	h.t.Helper()
+	h.advance(formSettle + time.Second)
+	h.reconcile()
+}
+
+func (h *harness) reconcileErr() (reconcile.Result, error) {
+	h.t.Helper()
+	return h.r.Reconcile(context.Background(), reconcile.Request{NamespacedName: h.key})
+}
+
+func (h *harness) reconcile() reconcile.Result {
+	h.t.Helper()
+	res, err := h.reconcileErr()
+	if err != nil {
+		h.t.Fatalf("reconcile: %v", err)
+	}
+	return res
+}
+
+func (h *harness) get() *accessrequestv1alpha1.AccessRequest {
+	h.t.Helper()
+	cr := &accessrequestv1alpha1.AccessRequest{}
+	if err := h.kube.Get(context.Background(), h.key, cr); err != nil {
+		h.t.Fatalf("get: %v", err)
+	}
+	return cr
+}
+
+// decide sets the decision as an administrator would, with the stamp the
+// decided-by policy adds server-side (stamp false: without it).
+func (h *harness) decide(decision string, stamp bool) {
+	h.t.Helper()
+	cr := h.get()
+	cr.Spec.Decision = decision
+	ann := cr.GetAnnotations()
+	if ann == nil {
+		ann = map[string]string{}
+	}
+	if stamp {
+		ann[accessrequestv1alpha1.AnnotationDecidedBy] = testAdmin
+	} else {
+		delete(ann, accessrequestv1alpha1.AnnotationDecidedBy)
+	}
+	cr.SetAnnotations(ann)
+	if err := h.kube.Update(context.Background(), cr); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+func (h *harness) annotate(k, v string) {
+	h.t.Helper()
+	cr := h.get()
+	ann := cr.GetAnnotations()
+	if ann == nil {
+		ann = map[string]string{}
+	}
+	ann[k] = v
+	cr.SetAnnotations(ann)
+	if err := h.kube.Update(context.Background(), cr); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+// keycloakWrites is every write the fake Keycloak received.
+func (h *harness) keycloakWrites() int {
+	return h.fk.Calls(idptest.CallCreateUser) + h.fk.Calls(idptest.CallJoin) + h.fk.Calls(idptest.CallActions) + h.fk.Calls(idptest.CallLeave)
+}
+
+func (h *harness) ready() commonv1.Condition {
+	return h.get().GetCondition(commonv1.TypeReady)
+}
+
+func clientConfig(username string, claim []string) *corev1.Secret {
+	s := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: username + "-clientconfig", Namespace: DefaultClientConfigNamespace}}
+	if claim != nil {
+		b, _ := json.Marshal(claim)
+		s.Annotations = map[string]string{ClaimAnnotation: string(b)}
+	}
+	s.Data = map[string][]byte{"ca.crt": []byte("not-a-real-ca")}
+	return s
+}
