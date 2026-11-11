@@ -239,13 +239,49 @@ audit record (see [Audit trail](#audit-trail)), `cause_ref` = the `AccessRequest
   app's client secret mounted from a Secret. The signed URI is
   `accessRequest.intake.publicBaseUrl` + the request target: the gateway must not rewrite it.
 
-A valid request, a duplicate (one request per email address: the request's name is derived
-from it, so a second submission changes nothing) and a filled honeypot field (`website`) all
+A valid request, a duplicate (one request per email address while it exists, see
+[below](#one-request-per-email-address): the request's name is derived from it, so a second
+submission changes nothing) and a filled honeypot field (`website`) all
 get the same `202` body; a validation failure gets `400` with the invalid field names only.
 The username rules (`internal/naming`: `plumbing/usernames.Check`, which covers the form authn issues and the reserved names, plus the tenant cap of 3 to 56 characters as a DNS label) are the only gate on a username's shape, because authn checks only that a name is not reserved. They are applied at three layers: on both intake routes before anything is created; by the CRD's validation (length and pattern), so a direct create cannot bypass the intake; and again by the controller at approval, before it creates a user (a refused name is `Conflict` / `InvalidUsername`, with nothing written);
 whether a name is taken is decided only at approval, so the intake reveals nothing. A
 ResourceQuota (`accessRequest.maxStoredRequests`) caps the stored requests (`503` past it),
 and a per-client token bucket backs the gateway's rate limit (`429`).
+
+### One request per email address
+
+An email address has **one** request for as long as that request exists, whatever its phase.
+For the requester, a second submission from the same address (portal form or HubSpot) gets the
+same "received" answer as the first and changes nothing: not the name asked for, not the details.
+A rejected request stays, as the record of the decision.
+
+### Administering requests
+
+Requests live in `accessRequest.namespace` (`krateo-access-requests`); each one is named
+`ar-<the first 32 hex characters of sha256(the lowercased email)>`.
+
+```sh
+NS=krateo-access-requests
+# the queue
+kubectl -n $NS get accessrequests -o custom-columns=NAME:.metadata.name,EMAIL:.spec.email,USERNAME:.spec.username,DECISION:.spec.decision,PHASE:.status.phase
+# the request of an email address
+kubectl -n $NS get accessrequest "ar-$(printf %s 'someone@example.com' | tr '[:upper:]' '[:lower:]' | shasum -a 256 | cut -c1-32)"
+# decide (the only field you change; the decided-by policy stamps you as the decider)
+kubectl -n $NS patch accessrequest <name> --type merge -p '{"spec":{"decision":"Approved"}}'   # or Rejected
+# resend the set-password email of an EmailQueued request
+kubectl -n $NS annotate accessrequest <name> access.krateo.io/resend="$(date +%s)" --overwrite
+```
+
+**Allowing a re-apply.** Because a rejected request stays, its address can't file another one.
+To let it re-apply, an administrator **deletes the rejected request**:
+`kubectl -n $NS delete accessrequest <name>`. Do this only once its record is no longer needed:
+after the deletion, the rejection survives only where your apiserver audit log keeps the
+update that made it (and in HubSpot's `krateo_demo_access`, when the copy is on). A rejection
+writes nothing to Keycloak, so the controller has no audit record of it. The next submission from that address files a new `Pending` request.
+Deleting a request never touches Keycloak. If the address was approved before (a Keycloak user
+exists), the new request's approval will be a `Conflict` on that user, which is deliberate:
+the existing account is deprovisioned or reused through the identity lifecycle, not by
+re-approving.
 
 See [examples/accessrequest.yaml](examples/accessrequest.yaml).
 

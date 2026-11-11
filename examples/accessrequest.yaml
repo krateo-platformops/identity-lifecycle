@@ -11,6 +11,8 @@
 #  2. creates the Keycloak user and adds it to the tenants group (status.keycloakUserId);
 #  3. has Keycloak email the set-password link (status.emailQueuedAt, phase EmailQueued).
 # Resend the email: annotate access.krateo.io/resend=<new timestamp>.
+# One request per email address while it exists: a rejected request stays as the record of the
+# decision, and an administrator deletes it to let the address re-apply.
 apiVersion: identity.krateo.io/v1alpha1
 kind: AccessRequest
 metadata:
