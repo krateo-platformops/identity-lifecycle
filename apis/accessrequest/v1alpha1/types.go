@@ -26,8 +26,8 @@ const (
 	// PhaseApproved: approved and available; the user is being created.
 	PhaseApproved = "Approved"
 	// PhaseConflict: approved, but the username is not available (a
-	// Keycloak user, a credential Secret or a binding already has it).
-	// Nothing was written.
+	// Keycloak user, a credential Secret or a binding already has it, or it
+	// breaks the username rules). Nothing was written.
 	PhaseConflict = "Conflict"
 	// PhaseUserCreated: the Keycloak user exists (status.keycloakUserId);
 	// the set-password email is not sent yet.
@@ -91,10 +91,14 @@ const (
 	// ReasonEmailFailed: the identity provider answered the set-password
 	// email with anything but 204 (or did not answer); the message carries
 	// the HTTP status. Retried with backoff.
-	ReasonEmailFailed    prv1.ConditionReason = "EmailFailed"
-	ReasonUsernameTaken  prv1.ConditionReason = "UsernameTaken"
-	ReasonProvisioning   prv1.ConditionReason = "Provisioning"
-	ReasonClaimedByOther prv1.ConditionReason = "ClientConfigClaimedByOther"
+	ReasonEmailFailed   prv1.ConditionReason = "EmailFailed"
+	ReasonUsernameTaken prv1.ConditionReason = "UsernameTaken"
+	// ReasonInvalidUsername: at approval, the username breaks the platform's
+	// rules (naming.CheckUsername); the request is a Conflict and nothing is
+	// written. Defence in depth behind the intake and the CRD's validation.
+	ReasonInvalidUsername prv1.ConditionReason = "InvalidUsername"
+	ReasonProvisioning    prv1.ConditionReason = "Provisioning"
+	ReasonClaimedByOther  prv1.ConditionReason = "ClientConfigClaimedByOther"
 
 	ReasonHubSpotSynced  prv1.ConditionReason = "Synced"
 	ReasonHubSpotPending prv1.ConditionReason = "Pending"

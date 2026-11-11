@@ -33,6 +33,7 @@ import (
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/hubspot"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
+	"github.com/krateo-platformops/identity-lifecycle/internal/naming"
 	plumbingevent "github.com/krateo-platformops/plumbing/kubeutil/event"
 	"github.com/krateo-platformops/plumbing/kubeutil/eventrecorder"
 	"go.opentelemetry.io/otel"
@@ -382,6 +383,16 @@ func attribute(cr *accessrequestv1alpha1.AccessRequest, stamp string, now time.T
 func (e *external) observeApproved(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest, now time.Time) (commonv1.Condition, error) {
 	st := &cr.Status
 	if st.KeycloakUserID == "" {
+		// The username rules again, before anything is created: authn
+		// checks no shape, so these rules are the only gate on one.
+		if err := naming.CheckUsername(cr.Spec.Username); err != nil {
+			why := fmt.Sprintf("username %q is refused: %v", cr.Spec.Username, err)
+			if st.Phase != accessrequestv1alpha1.PhaseConflict {
+				e.rec.Event(cr, plumbingevent.Warning(reasonUsernameTaken, actionCreateUser, errors.New(why)))
+			}
+			st.Phase = accessrequestv1alpha1.PhaseConflict
+			return notReady(accessrequestv1alpha1.ReasonInvalidUsername, why+"; nothing was written"), nil
+		}
 		why, err := e.unavailable(ctx, cr.Spec.Username)
 		if err != nil {
 			return commonv1.Condition{}, fmt.Errorf("cannot check the username's availability: %w", err)

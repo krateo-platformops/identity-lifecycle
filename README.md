@@ -232,7 +232,7 @@ audit record (see [Audit trail](#audit-trail)), `cause_ref` = the `AccessRequest
 A valid request, a duplicate (one request per email address: the request's name is derived
 from it, so a second submission changes nothing) and a filled honeypot field (`website`) all
 get the same `202` body; a validation failure gets `400` with the invalid field names only.
-The static username rules are checked here: authn's own (`plumbing/usernames.Check`: the form authn issues, not reserved), with the tenant cap on top (3 to 56 characters, a DNS label);
+The username rules (`internal/naming`: `plumbing/usernames.Check`, which covers the form authn issues and the reserved names, plus the tenant cap of 3 to 56 characters as a DNS label) are the only gate on a username's shape, because authn checks only that a name is not reserved. They are applied at three layers: on both intake routes before anything is created; by the CRD's validation (length and pattern), so a direct create cannot bypass the intake; and again by the controller at approval, before it creates a user (a refused name is `Conflict` / `InvalidUsername`, with nothing written);
 whether a name is taken is decided only at approval, so the intake reveals nothing. A
 ResourceQuota (`accessRequest.maxStoredRequests`) caps the stored requests (`503` past it),
 and a per-client token bucket backs the gateway's rate limit (`429`).

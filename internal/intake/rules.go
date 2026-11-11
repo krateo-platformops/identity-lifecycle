@@ -1,7 +1,6 @@
 package intake
 
 import (
-	"errors"
 	"net/mail"
 	"regexp"
 	"sort"
@@ -9,7 +8,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/krateo-platformops/plumbing/usernames"
+	"github.com/krateo-platformops/identity-lifecycle/internal/naming"
 )
 
 // UsernameRules are the static rules a requested username must meet: the
@@ -20,42 +19,15 @@ type UsernameRules interface {
 	Check(username string) error
 }
 
-// platformRules are authn's static rules (usernames.Check: the form authn
-// issues, the reserved names and prefixes) with this platform's limits on
-// top: a tenant namespace is named after the user, so the name is a DNS label
-// of 3 to 56 characters.
+// platformRules are naming.CheckUsername: authn's static rules
+// (usernames.Check) with the tenant cap on top. The same rules apply to both
+// routes, and again at approval.
 type platformRules struct{}
 
 // DefaultUsernameRules are the rules the intake applies.
 var DefaultUsernameRules UsernameRules = platformRules{}
 
-// Username limits on top of usernames.Check: at least 3 characters, at most
-// 56 (the tenant namespace prefix leaves 56 of the 63), a DNS-1123 label.
-const (
-	UsernameMinLength = 3
-	UsernameMaxLength = 56
-)
-
-var usernamePattern = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
-
-// The reasons Check refuses a username on top of usernames.Check's.
-var (
-	ErrUsernameLength = errors.New("the username must be 3 to 56 characters")
-	ErrUsernameForm   = errors.New("the username must be lowercase letters, digits and inner hyphens")
-)
-
-func (platformRules) Check(username string) error {
-	if err := usernames.Check(username); err != nil {
-		return err
-	}
-	if len(username) < UsernameMinLength || len(username) > UsernameMaxLength {
-		return ErrUsernameLength
-	}
-	if !usernamePattern.MatchString(username) {
-		return ErrUsernameForm
-	}
-	return nil
-}
+func (platformRules) Check(username string) error { return naming.CheckUsername(username) }
 
 // Field limits, the CRD's.
 const (

@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	"github.com/krateo-platformops/plumbing/usernames"
+
+	"github.com/krateo-platformops/identity-lifecycle/internal/naming"
 )
 
 func TestUsernameRules(t *testing.T) {
@@ -30,13 +32,13 @@ func TestUsernameRules(t *testing.T) {
 		t.Errorf("empty: %v", err)
 	}
 	// The tenant cap on top: 56, under authn's 63.
-	if err := r.Check(strings.Repeat("a", 57)); !errors.Is(err, ErrUsernameLength) {
+	if err := r.Check(strings.Repeat("a", 57)); !errors.Is(err, naming.ErrUsernameLength) {
 		t.Errorf("57 characters: want ErrUsernameLength, got %v", err)
 	}
 	if err := r.Check(strings.Repeat("a", 64)); !errors.Is(err, usernames.ErrTooLong) {
 		t.Errorf("64 characters: want usernames.ErrTooLong, got %v", err)
 	}
-	if err := r.Check("ab"); !errors.Is(err, ErrUsernameLength) {
+	if err := r.Check("ab"); !errors.Is(err, naming.ErrUsernameLength) {
 		t.Errorf("2 characters: want ErrUsernameLength, got %v", err)
 	}
 }

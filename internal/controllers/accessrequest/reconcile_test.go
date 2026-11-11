@@ -826,3 +826,25 @@ func TestEmailFailureReason(t *testing.T) {
 		}
 	}
 }
+
+// TestApprovalRefusesAnInvalidUsername: the controller checks the username
+// rules again before it creates a user (a request created around the intake
+// and the CRD, or a username the rules refuse since).
+func TestApprovalRefusesAnInvalidUsername(t *testing.T) {
+	for _, name := range []string{"admin", "kube-x", "system-ops", "Ada", "ab", strings.Repeat("a", 57), "a_b"} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t, newRequest(name), nil, withoutHubSpot)
+			h.reconcile()
+			h.decide(accessrequestv1alpha1.DecisionApproved, true)
+			h.reconcile()
+			cr := h.get()
+			c := cr.GetCondition(commonv1.TypeReady)
+			if cr.Status.Phase != accessrequestv1alpha1.PhaseConflict || c.Reason != accessrequestv1alpha1.ReasonInvalidUsername {
+				t.Fatalf("want Conflict / InvalidUsername, got %q / %s %q", cr.Status.Phase, c.Reason, c.Message)
+			}
+			if n := h.keycloakWrites() + h.fk.Calls(idptest.CallLookupUser); n != 0 || cr.Status.KeycloakUserID != "" {
+				t.Fatalf("an invalid username reached Keycloak (%d calls)", n)
+			}
+		})
+	}
+}

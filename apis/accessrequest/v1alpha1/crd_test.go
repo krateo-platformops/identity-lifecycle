@@ -11,6 +11,7 @@ import (
 	"k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/validation"
 	"k8s.io/apiextensions-apiserver/pkg/apiserver/schema"
 	"k8s.io/apiextensions-apiserver/pkg/apiserver/schema/cel"
+	apiservervalidation "k8s.io/apiextensions-apiserver/pkg/apiserver/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	celconfig "k8s.io/apiserver/pkg/apis/cel"
 	"sigs.k8s.io/yaml"
@@ -122,5 +123,30 @@ func TestCRDRules(t *testing.T) {
 				t.Fatalf("want a refusal naming %q, got %v", c.want, errs.ToAggregate())
 			}
 		})
+	}
+}
+
+// TestCRDUsernameShape: the CRD enforces the username's shape (the tenant cap
+// and the DNS label; the length and pattern of naming), through the
+// apiserver's own OpenAPI validator, so a direct create cannot bypass the
+// intake. Reserved names are not repeated in the CRD: the controller refuses
+// them at approval (naming.CheckUsername).
+func TestCRDUsernameShape(t *testing.T) {
+	crd, _ := loadCRD(t)
+	v, _, err := apiservervalidation.NewSchemaValidator(crd.Spec.Validation.OpenAPIV3Schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]bool{
+		"ada": true, "ada-lovelace": true, "a1b": true, strings.Repeat("a", 56): true,
+		"ab": false, strings.Repeat("a", 57): false, "Ada": false, "a_b": false, "a.b": false,
+		"-ada": false, "ada-": false, "krateo:x": false, "": false,
+	} {
+		s := spec()
+		s["username"] = name
+		errs := apiservervalidation.ValidateCustomResource(field.NewPath(""), obj(s), v)
+		if (len(errs) == 0) != want {
+			t.Errorf("username %q: accepted=%v, want %v (%v)", name, len(errs) == 0, want, errs.ToAggregate())
+		}
 	}
 }

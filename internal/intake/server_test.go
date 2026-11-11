@@ -462,3 +462,26 @@ func TestRequestNameIsPerEmail(t *testing.T) {
 		t.Fatal("two emails, one name")
 	}
 }
+
+// Username shape is gated here on BOTH routes (authn checks none).
+func TestBadUsernameIsRefusedOnBothRoutes(t *testing.T) {
+	for _, name := range []string{"Admin", "kube-system", "admin", "ab", strings.Repeat("a", 57), "a_b", "krateo:x"} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			p := validPortal()
+			p["username"] = name
+			if w := f.post(PathRequests, p, nil); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), `"username"`) {
+				t.Fatalf("portal: want 400 naming username, got %d %s", w.Code, w.Body.String())
+			}
+			b := webhookBody()
+			b["krateo_demo_username"] = name
+			body, _ := json.Marshal(b)
+			if w := f.post(PathHubSpot, body, f.signedV3(body, f.now)); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), `"username"`) {
+				t.Fatalf("webhook: want 400 naming username, got %d %s", w.Code, w.Body.String())
+			}
+			if n := len(f.list()); n != 0 {
+				t.Fatalf("a bad username created %d request(s)", n)
+			}
+		})
+	}
+}
