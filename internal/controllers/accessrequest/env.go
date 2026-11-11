@@ -1,4 +1,4 @@
-package main
+package accessrequest
 
 import (
 	"errors"
@@ -11,17 +11,18 @@ import (
 	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
 
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/hubspot"
-	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/accessrequest"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
 )
 
-// arEnv is the prefix of the AccessRequest controller's settings (the chart
-// maps values.accessRequest.controller onto them).
-const arEnv = envVarPrefix + "_AR_"
+// EnvPrefix is the prefix of the AccessRequest controller's settings (the
+// chart maps values.accessRequest onto them).
+const EnvPrefix = "IDENTITY_LIFECYCLE_AR_"
 
-// accessRequestOptions reads the AccessRequest controller's settings. It
-// returns nil when the controller is off (the default).
-func accessRequestOptions() (*option.AccessRequestOptions, error) {
+const arEnv = EnvPrefix
+
+// OptionsFromEnv reads the AccessRequest controller's settings. It returns
+// nil when the controller is off (the default).
+func OptionsFromEnv() (*option.AccessRequestOptions, error) {
 	if !env.Bool(arEnv+"ENABLED", false) {
 		return nil, nil
 	}
@@ -33,12 +34,12 @@ func accessRequestOptions() (*option.AccessRequestOptions, error) {
 		KeycloakSecret:   secretRef(arEnv + "KEYCLOAK_SECRET_"),
 		KeycloakInsecure: env.Bool(arEnv+"KEYCLOAK_INSECURE", false),
 
-		Group:            env.String(arEnv+"GROUP", accessrequest.DefaultGroup),
-		EmailLifespan:    env.Duration(arEnv+"EMAIL_LIFESPAN", accessrequest.DefaultEmailLifespan),
+		Group:            env.String(arEnv+"GROUP", DefaultGroup),
+		EmailLifespan:    env.Duration(arEnv+"EMAIL_LIFESPAN", DefaultEmailLifespan),
 		EmailClientID:    env.String(arEnv+"EMAIL_CLIENT_ID", ""),
 		EmailRedirectURI: env.String(arEnv+"EMAIL_REDIRECT_URI", ""),
 
-		ClientConfigNamespace: env.String(arEnv+"CLIENTCONFIG_NAMESPACE", accessrequest.DefaultClientConfigNamespace),
+		ClientConfigNamespace: env.String(arEnv+"CLIENTCONFIG_NAMESPACE", DefaultClientConfigNamespace),
 		OIDCIssuer:            env.String(arEnv+"OIDC_ISSUER", ""),
 	}
 	var missing []string

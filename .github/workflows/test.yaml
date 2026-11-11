@@ -33,6 +33,15 @@ jobs:
           [ "${user%%:*}" != 0 ] || { echo "::error::Dockerfile USER is root"; exit 1; }
       - name: gofmt
         run: test -z "$(gofmt -l . | tee /dev/stderr)"
+      - name: the binary builds the way the Dockerfile builds it
+        # The Dockerfile copies main.go, apis/ and internal/ and runs `go build main.go`: a second
+        # file in package main passes `go build ./...` and every test, and breaks only the image
+        # build (seen on the access-request dev image). Build exactly that.
+        run: |
+          set -euo pipefail
+          extra=$(ls *.go | grep -v '^main.go$' || true)
+          [ -z "$extra" ] || { echo "::error::package main has files the Dockerfile does not copy: $extra"; exit 1; }
+          CGO_ENABLED=0 go build -o /dev/null main.go
       - name: vet (including the integration-tagged tests)
         run: |
           go vet ./...

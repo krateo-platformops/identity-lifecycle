@@ -25,6 +25,7 @@ import (
 	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers"
+	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/accessrequest"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
 	"github.com/krateo-platformops/identity-lifecycle/internal/intake"
 	"github.com/krateo-platformops/identity-lifecycle/internal/telemetry"
@@ -86,7 +87,7 @@ func main() {
 
 	ctrl.SetLogger(logrlog)
 
-	arOpts, err := accessRequestOptions()
+	arOpts, err := accessrequest.OptionsFromEnv()
 	if err != nil {
 		log.Error(err, "Cannot configure the AccessRequest controller")
 		os.Exit(1)

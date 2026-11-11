@@ -1,4 +1,4 @@
-package main
+package accessrequest
 
 import (
 	"strings"
@@ -7,12 +7,12 @@ import (
 )
 
 func TestAccessRequestOptions(t *testing.T) {
-	if o, err := accessRequestOptions(); o != nil || err != nil {
+	if o, err := OptionsFromEnv(); o != nil || err != nil {
 		t.Fatalf("off by default: got %+v %v", o, err)
 	}
 
 	t.Setenv(arEnv+"ENABLED", "true")
-	if _, err := accessRequestOptions(); err == nil || !strings.Contains(err.Error(), arEnv+"KEYCLOAK_URL") {
+	if _, err := OptionsFromEnv(); err == nil || !strings.Contains(err.Error(), arEnv+"KEYCLOAK_URL") {
 		t.Fatalf("enabled without Keycloak settings: want an error naming them, got %v", err)
 	}
 	for k, v := range map[string]string{
@@ -21,7 +21,7 @@ func TestAccessRequestOptions(t *testing.T) {
 	} {
 		t.Setenv(arEnv+k, v)
 	}
-	o, err := accessRequestOptions()
+	o, err := OptionsFromEnv()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -31,11 +31,11 @@ func TestAccessRequestOptions(t *testing.T) {
 	}
 
 	t.Setenv(arEnv+"HUBSPOT_ENABLED", "true")
-	if _, err := accessRequestOptions(); err == nil || !strings.Contains(err.Error(), arEnv+"HUBSPOT_PORTAL_ID") {
+	if _, err := OptionsFromEnv(); err == nil || !strings.Contains(err.Error(), arEnv+"HUBSPOT_PORTAL_ID") {
 		t.Fatalf("HubSpot enabled without settings: got %v", err)
 	}
 	t.Setenv(arEnv+"EMAIL_LIFESPAN", "10s")
-	if _, err := accessRequestOptions(); err == nil || !strings.Contains(err.Error(), "EMAIL_LIFESPAN") {
+	if _, err := OptionsFromEnv(); err == nil || !strings.Contains(err.Error(), "EMAIL_LIFESPAN") {
 		t.Fatalf("a 10s link: got %v", err)
 	}
 }
