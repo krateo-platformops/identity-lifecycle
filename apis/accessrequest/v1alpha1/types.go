@@ -44,7 +44,7 @@ const (
 
 // Annotations.
 const (
-	// AnnotationDecidedBy is stamped server-side (a Kyverno mutate on the
+	// AnnotationDecidedBy is stamped server-side (a Kyverno CEL mutation on the
 	// UPDATE that changes spec.decision) with the requesting user's name,
 	// and copied into status.decidedBy.
 	AnnotationDecidedBy = "access.krateo.io/decided-by"

@@ -133,91 +133,123 @@ subjects:
 {{- end }}
 {{- if .decidedByPolicy.enabled }}
 ---
-# Server-side attribution of a decision. A policy of its own: it changes no other policy.
-#   stamp-decided-by: on the UPDATE that changes spec.decision, access.krateo.io/decided-by is
-#     set to the requesting user (request.userInfo.username) and access.krateo.io/decided-value
-#     to the new decision, in that same update. The controller acts only when decided-value is
-#     the current decision: a stamp left by an earlier decision attributes nothing. Any other
-#     update (the controller's own, a resend) leaves the stamp alone.
-#   file-pending-unstamped: a request is created Pending and unstamped.
-#   keep-decided-by: an update that does not change the decision cannot change the stamp.
-apiVersion: kyverno.io/v1
-kind: ClusterPolicy
+# Server-side attribution of a decision, as Kyverno CEL policies (policies.kyverno.io/v1,
+# Kyverno >= 1.19) in the requests' one namespace. Policies of their own: no other policy is
+# touched.
+#
+# The mutation stamps, on the UPDATE that changes spec.decision, access.krateo.io/decided-by
+# (the requesting user) and access.krateo.io/decided-value (the new decision) in that same
+# update. The controller acts only when decided-value is the current decision, so a stamp left
+# by an earlier decision attributes nothing. Any other update (the controller's own, a resend)
+# is not matched and leaves the stamp alone.
+apiVersion: policies.kyverno.io/v1
+kind: NamespacedMutatingPolicy
 metadata:
   name: {{ $name }}-access-request-decided-by
+  namespace: {{ .namespace }}
   labels:
     {{- include "identity-lifecycle.labels" $ | nindent 4 }}
-  annotations:
-    policies.kyverno.io/title: AccessRequest decided-by stamp
-    policies.kyverno.io/description: >-
-      Stamps access.krateo.io/decided-by with the user who changes an AccessRequest's
-      spec.decision, and refuses a stamp set by anyone else.
 spec:
-  validationFailureAction: Enforce
-  background: false
-  rules:
-    - name: stamp-decided-by
-      match:
-        any:
-          - resources:
-              kinds: ["identity.krateo.io/v1alpha1/AccessRequest"]
-              namespaces: [{{ .namespace | quote }}]
-              operations: ["UPDATE"]
-      preconditions:
-        all:
-          - key: {{ `"{{ request.object.spec.decision || '' }}"` }}
-            operator: NotEquals
-            value: {{ `"{{ request.oldObject.spec.decision || '' }}"` }}
-      mutate:
-        patchStrategicMerge:
-          metadata:
-            annotations:
-              access.krateo.io/decided-by: {{ `"{{ request.userInfo.username }}"` }}
-              access.krateo.io/decided-value: {{ `"{{ request.object.spec.decision }}"` }}
-    - name: file-pending-unstamped
-      match:
-        any:
-          - resources:
-              kinds: ["identity.krateo.io/v1alpha1/AccessRequest"]
-              namespaces: [{{ .namespace | quote }}]
-              operations: ["CREATE"]
-      validate:
-        message: "an AccessRequest is filed with decision Pending and without the access.krateo.io/decided-by or decided-value stamp"
-        deny:
-          conditions:
-            any:
-              - key: {{ `"{{ request.object.metadata.annotations.\"access.krateo.io/decided-by\" || '' }}"` }}
-                operator: NotEquals
-                value: ""
-              - key: {{ `"{{ request.object.metadata.annotations.\"access.krateo.io/decided-value\" || '' }}"` }}
-                operator: NotEquals
-                value: ""
-              - key: {{ `"{{ request.object.spec.decision || 'Pending' }}"` }}
-                operator: NotEquals
-                value: Pending
-    - name: keep-decided-by
-      match:
-        any:
-          - resources:
-              kinds: ["identity.krateo.io/v1alpha1/AccessRequest"]
-              namespaces: [{{ .namespace | quote }}]
-              operations: ["UPDATE"]
-      preconditions:
-        all:
-          - key: {{ `"{{ request.object.spec.decision || '' }}"` }}
-            operator: Equals
-            value: {{ `"{{ request.oldObject.spec.decision || '' }}"` }}
-      validate:
-        message: "access.krateo.io/decided-by is stamped by the platform on a decision only"
-        deny:
-          conditions:
-            any:
-              - key: {{ `"{{ request.object.metadata.annotations.\"access.krateo.io/decided-by\" || '' }}"` }}
-                operator: NotEquals
-                value: {{ `"{{ request.oldObject.metadata.annotations.\"access.krateo.io/decided-by\" || '' }}"` }}
-              - key: {{ `"{{ request.object.metadata.annotations.\"access.krateo.io/decided-value\" || '' }}"` }}
-                operator: NotEquals
-                value: {{ `"{{ request.oldObject.metadata.annotations.\"access.krateo.io/decided-value\" || '' }}"` }}
+  failurePolicy: Fail
+  evaluation:
+    background:
+      enabled: false
+    mutateExisting:
+      enabled: false
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["identity.krateo.io"]
+        apiVersions: ["v1alpha1"]
+        operations: ["UPDATE"]
+        resources: ["accessrequests"]
+  matchConditions:
+    - name: decision-changes
+      expression: >-
+        (has(object.spec.decision) ? object.spec.decision : 'Pending') !=
+        (has(oldObject.spec.decision) ? oldObject.spec.decision : 'Pending')
+  mutations:
+    - patchType: ApplyConfiguration
+      applyConfiguration:
+        expression: >-
+          Object{
+            metadata: Object.metadata{
+              annotations: {
+                "access.krateo.io/decided-by": request.userInfo.username,
+                "access.krateo.io/decided-value": object.spec.decision
+              }
+            }
+          }
+---
+# The stamp is the platform's only:
+#   - a request is filed Pending, without either annotation;
+#   - an update that changes the decision carries the stamp of that update (the mutation's: the
+#     requesting user and the new decision; mutation runs before validation);
+#   - an update that does not change the decision changes neither annotation.
+apiVersion: policies.kyverno.io/v1
+kind: NamespacedValidatingPolicy
+metadata:
+  name: {{ $name }}-access-request-decided-by
+  namespace: {{ .namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  validationActions: [Deny]
+  evaluation:
+    background:
+      enabled: false
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["identity.krateo.io"]
+        apiVersions: ["v1alpha1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["accessrequests"]
+  variables:
+    - name: ann
+      expression: "has(object.metadata.annotations) ? object.metadata.annotations : {}"
+    - name: oldAnn
+      expression: "request.operation == 'UPDATE' && has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}"
+    - name: by
+      expression: "'access.krateo.io/decided-by' in variables.ann ? variables.ann['access.krateo.io/decided-by'] : ''"
+    - name: value
+      expression: "'access.krateo.io/decided-value' in variables.ann ? variables.ann['access.krateo.io/decided-value'] : ''"
+    - name: oldBy
+      expression: "'access.krateo.io/decided-by' in variables.oldAnn ? variables.oldAnn['access.krateo.io/decided-by'] : ''"
+    - name: oldValue
+      expression: "'access.krateo.io/decided-value' in variables.oldAnn ? variables.oldAnn['access.krateo.io/decided-value'] : ''"
+    - name: decision
+      expression: "has(object.spec.decision) ? object.spec.decision : 'Pending'"
+    - name: oldDecision
+      expression: "request.operation == 'UPDATE' && has(oldObject.spec.decision) ? oldObject.spec.decision : 'Pending'"
+  validations:
+    - expression: "request.operation != 'CREATE' || (variables.by == '' && variables.value == '')"
+      message: "an AccessRequest is filed without the access.krateo.io/decided-by or decided-value stamp"
+    - expression: "request.operation != 'CREATE' || variables.decision == 'Pending'"
+      message: "an AccessRequest is filed with decision Pending"
+    - expression: >-
+        request.operation != 'UPDATE' || variables.decision == variables.oldDecision ||
+        (variables.by == request.userInfo.username && variables.value == variables.decision)
+      message: "a decision carries the stamp of the update that makes it (decided-by = the requesting user, decided-value = the decision)"
+    - expression: >-
+        request.operation != 'UPDATE' || variables.decision != variables.oldDecision ||
+        (variables.by == variables.oldBy && variables.value == variables.oldValue)
+      message: "access.krateo.io/decided-by and decided-value change only with the decision"
+---
+# Kyverno's controllers must read AccessRequests to evaluate these policies: aggregated into
+# their ClusterRoles by Kyverno's own labels. Read only.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $name }}-kyverno-accessrequests
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+    rbac.kyverno.io/aggregate-to-admission-controller: "true"
+    rbac.kyverno.io/aggregate-to-reports-controller: "true"
+    rbac.kyverno.io/aggregate-to-background-controller: "true"
+rules:
+  - apiGroups: ["identity.krateo.io"]
+    resources: ["accessrequests"]
+    verbs: ["get", "list", "watch"]
 {{- end }}
 {{- end }}
 {{- end }}

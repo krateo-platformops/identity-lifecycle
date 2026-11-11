@@ -92,9 +92,11 @@ accessRequest:
   # Cap on the requests stored in the namespace (a ResourceQuota count): the intake answers
   # 503 once it is reached. 0 renders no quota.
   maxStoredRequests: 200
-  # A Kyverno ClusterPolicy stamping access.krateo.io/decided-by from the requesting user on
-  # the update that changes spec.decision (the controller acts only on a stamped decision),
-  # and refusing a forged stamp. A new policy of its own; it touches no other policy.
+  # Kyverno CEL policies (policies.kyverno.io/v1, Kyverno >= 1.19) in `namespace`: a
+  # NamespacedMutatingPolicy stamping access.krateo.io/decided-by (the requesting user) and
+  # decided-value (the new decision) on the update that changes spec.decision, and a
+  # NamespacedValidatingPolicy refusing a forged or missing stamp; plus read-only RBAC on
+  # accessrequests aggregated into Kyverno's controllers. Policies of their own.
   decidedByPolicy:
     enabled: false
   # The HubSpot copy (Krateo is the source of truth; a HubSpot outage never blocks a request).

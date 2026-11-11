@@ -146,8 +146,10 @@ An `AccessRequest` (`accessrequests.identity.krateo.io`, namespaced, one namespa
 with `spec.decision: Pending`. An administrator decides by patching `spec.decision`
 (`Approved` or `Rejected`), the only field that may change; it never goes back to `Pending`.
 
-**Attribution.** The chart's optional Kyverno policy (`accessRequest.decidedByPolicy.enabled`)
-stamps, in the update that changes the decision, `access.krateo.io/decided-by` (the requesting
+**Attribution.** The chart's optional Kyverno policies (`accessRequest.decidedByPolicy.enabled`;
+Kyverno CEL policies, `policies.kyverno.io/v1` `NamespacedMutatingPolicy` and
+`NamespacedValidatingPolicy` in the requests' namespace, Kyverno >= 1.19, with read-only RBAC on
+accessrequests aggregated into Kyverno's controllers) stamp, in the update that changes the decision, `access.krateo.io/decided-by` (the requesting
 user) and `access.krateo.io/decided-value` (the new decision). An annotation survives later
 updates, so the stamp is history: the controller acts on a decision only when `decided-value`
 is the current `spec.decision` and `decided-by` is set (else Ready `DecisionNotAttributed` or
@@ -209,6 +211,14 @@ the first sign-in) and `krateo_demo_decided_at` are set with a private-app token
 Secret on use (never logged, recorded or written to a status). A HubSpot failure never blocks
 the request: it is recorded, retried on a doubling backoff (`status.hubspot.nextAttemptAt`)
 and surfaced as `HubSpotSynced=False`.
+
+HubSpot prerequisites (in the HubSpot account, before enabling the copy): the contact properties
+`krateo_demo_username`, `krateo_demo_use_case`, `krateo_demo_access` and `krateo_demo_decided_at`,
+the last a **datetime** property (written as epoch milliseconds); a form with those fields
+(`accessRequest.hubspot.formGuid`); and a private app with `crm.objects.contacts.read` and
+`crm.objects.contacts.write` (a portal request's contact is addressed by email,
+`PATCH /crm/v3/objects/contacts/{email}?idProperty=email`). The Forms host is
+`accessRequest.hubspot.formsUrl`. Unconfigured, the controller writes nothing to HubSpot.
 
 Every write (the Keycloak create, join and email, the HubSpot submission and update) is one
 audit record (see [Audit trail](#audit-trail)), `cause_ref` = the `AccessRequest`.
