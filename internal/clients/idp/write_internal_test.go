@@ -51,6 +51,19 @@ func TestUserWritesReportWhatWasSent(t *testing.T) {
 		w, err := kc.Logout(ctx, testUsername)
 		check(t, w, err, Write{Method: http.MethodPost, Status: http.StatusNoContent}, false)
 	})
+	// IL1: "no account" is only a lookup that succeeded and found no user.
+	// A lookup that fails (here a 500) is an error, never "no sessions".
+	t.Run("logout, lookup fails: an error, nothing sent", func(t *testing.T) {
+		fk, kc := newFakeKeycloak(t, keycloakUser{ID: testUserID, Username: testUsername, Enabled: false})
+		fk.lookupStatus = http.StatusInternalServerError
+		w, err := kc.Logout(ctx, testUsername)
+		check(t, w, err, Write{}, true)
+	})
+	t.Run("logout, no such user: no error, nothing sent", func(t *testing.T) {
+		_, kc := newFakeKeycloak(t)
+		w, err := kc.Logout(ctx, testUsername)
+		check(t, w, err, Write{}, false)
+	})
 	t.Run("logout, refused", func(t *testing.T) {
 		fk, kc := newFakeKeycloak(t, keycloakUser{ID: testUserID, Username: testUsername, Enabled: false})
 		fk.logoutStatus = http.StatusBadGateway

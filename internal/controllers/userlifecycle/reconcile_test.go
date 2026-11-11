@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/krateo-platformops/audit"
+	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
 	at "github.com/krateo-platformops/identity-lifecycle/internal/auditing/auditingtest"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
@@ -250,4 +251,63 @@ func TestMethodOnlyOnIdPWritesThatWereSent(t *testing.T) {
 	if _, ok := at.Attrs(recs[0])[audit.KeyHTTPMethod]; ok {
 		t.Fatal("a write that never reached the IdP carries http.request.method")
 	}
+}
+
+// logoutGateway: the account is disabled; Logout answers what the arm sets.
+type logoutGateway struct {
+	w   idp.Write
+	err error
+}
+
+func (g *logoutGateway) IsDisabled(context.Context, string) (bool, error)   { return true, nil }
+func (g *logoutGateway) Disable(context.Context, string) (idp.Write, error) { return idp.Write{}, nil }
+func (g *logoutGateway) Logout(context.Context, string) (idp.Write, error)  { return g.w, g.err }
+
+// IL1, strict: the logout counts as done without a request only on a
+// definitive "no such account" (the lookup succeeded and found nobody, which
+// the gateway reports as nothing sent and no error). A lookup that failed
+// (an error, a timeout, a non-2xx) keeps it pending, is recorded as the
+// failure it is, and is retried.
+func TestReconcileLogoutDoneWithoutRequestOnlyOnNoAccount(t *testing.T) {
+	t.Run("lookup error keeps it pending", func(t *testing.T) {
+		gw := &logoutGateway{err: errors.New("keycloak: lookup user: unexpected status 500 " + at.Token)}
+		f := newReconcileFixture(t, gw, nil, deactivated())
+		for i := 0; i < 3; i++ {
+			f.pass(t)
+		}
+		cr, _ := f.get(t)
+		if cr.Status.SessionsLoggedOutAt != nil || cr.Status.SessionsRevocation == userlifecyclev1alpha1.SessionsRevocationRevoked {
+			t.Fatalf("a failed lookup counted the logout done (loggedOutAt set %v, revocation %q)", cr.Status.SessionsLoggedOutAt != nil, cr.Status.SessionsRevocation)
+		}
+		recs := at.Pick(f.records(), auditActionLogout, "post", audit.OutcomeFailure)
+		if len(recs) == 0 {
+			t.Fatal("the failed logout was not recorded")
+		}
+		f.AssertRecords(t, recs[:1], 1, allBodies)
+		if a := at.Attrs(recs[0]); a[audit.KeyHTTPMethod] != "" || a[audit.KeyHTTPStatusCode] != "" {
+			t.Error("a logout that never reached the wire carries a method or a status code")
+		}
+		if n := f.ExcludedCount(t, auditActionLogout, auditing.ReasonAlreadyApplied); n != 0 {
+			t.Fatalf("excluded{session.logout,already_applied} = %d for a failed lookup", n)
+		}
+	})
+	t.Run("no such account: done, not recorded, counted", func(t *testing.T) {
+		gw := &logoutGateway{} // nothing sent, no error: the lookup found nobody
+		f := newReconcileFixture(t, gw, nil, deactivated())
+		for i := 0; i < 3; i++ {
+			f.pass(t)
+		}
+		cr, _ := f.get(t)
+		if cr.Status.SessionsLoggedOutAt == nil || cr.Status.SessionsRevocation != userlifecyclev1alpha1.SessionsRevocationRevoked {
+			t.Fatalf("no account: loggedOutAt set %v, revocation %q; want done", cr.Status.SessionsLoggedOutAt != nil, cr.Status.SessionsRevocation)
+		}
+		for _, r := range f.records() {
+			if at.Attrs(r)[audit.KeyAction] == auditActionLogout {
+				t.Fatal("a logout with no account to log out was recorded")
+			}
+		}
+		if n := f.ExcludedCount(t, auditActionLogout, auditing.ReasonAlreadyApplied); n != 1 {
+			t.Fatalf("excluded{session.logout,already_applied} = %d, want 1", n)
+		}
+	})
 }

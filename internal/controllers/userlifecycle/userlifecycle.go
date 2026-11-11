@@ -354,9 +354,12 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 	// The back-channel logout, until it is recorded as done: whether or not
 	// the account was disabled by this pass, so a logout that failed after
 	// the disable is retried. Recorded done (status.sessionsLoggedOutAt, which
-	// the runtime writes after Update) only once the call succeeded, or the
-	// provider reported no account, hence no session. Only with a hook: the
-	// NopGateway logs nobody out.
+	// the runtime writes after Update) only once the call succeeded, or on a
+	// definitive "no such account": the username lookup succeeded and found
+	// nobody, so there is no session (counted already_applied, no record). A
+	// lookup that fails (an error, a timeout, a non-2xx) is an error: recorded
+	// as the failure it is, the logout stays pending and is retried. Only with
+	// a hook: the NopGateway logs nobody out.
 	if cr.Spec.IdentityProvider != nil && cr.Status.SessionsLoggedOutAt == nil {
 		w, err := e.gw.Logout(ctx, username)
 		if err != nil {
