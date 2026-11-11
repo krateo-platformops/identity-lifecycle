@@ -39,11 +39,11 @@ type GroupGateway interface {
 
 	// Join makes the user a direct member of the group. It returns
 	// ErrUserNotFound or ErrGroupNotFound (wrapped) if either is missing.
-	Join(ctx context.Context, username, group string) (Membership, error)
+	Join(ctx context.Context, username, group string) (Membership, Write, error)
 
 	// Leave removes the user from the group. A missing user, group or
 	// membership counts as done.
-	Leave(ctx context.Context, username, group string) error
+	Leave(ctx context.Context, username, group string) (Write, error)
 }
 
 var _ GroupGateway = (*Keycloak)(nil)
@@ -74,70 +74,72 @@ func (k *Keycloak) ObserveMembership(ctx context.Context, username, group string
 // Join implements GroupGateway.
 //
 //	PUT /admin/realms/{realm}/users/{userId}/groups/{groupId}
-func (k *Keycloak) Join(ctx context.Context, username, group string) (Membership, error) {
+func (k *Keycloak) Join(ctx context.Context, username, group string) (Membership, Write, error) {
 	tok, err := k.token(ctx)
 	if err != nil {
-		return Membership{}, err
+		return Membership{}, Write{}, err
 	}
 	m, err := k.observeMembership(ctx, tok, username, group)
 	if err != nil {
-		return m, err
+		return m, Write{}, err
 	}
 	if m.UserID == "" {
-		return m, fmt.Errorf("keycloak: join group %q: user %q: %w", group, username, ErrUserNotFound)
+		return m, Write{}, fmt.Errorf("keycloak: join group %q: user %q: %w", group, username, ErrUserNotFound)
 	}
 	if m.GroupID == "" {
-		return m, fmt.Errorf("keycloak: join group %q: %w", group, ErrGroupNotFound)
+		return m, Write{}, fmt.Errorf("keycloak: join group %q: %w", group, ErrGroupNotFound)
 	}
 	if m.Member {
-		return m, nil // idempotent
+		return m, Write{}, nil // idempotent
 	}
 
-	status, err := k.do(ctx, tok, http.MethodPut, k.membershipURI(m.UserID, m.GroupID))
+	w := Write{Method: http.MethodPut}
+	w.Status, err = k.do(ctx, tok, w.Method, k.membershipURI(m.UserID, m.GroupID))
 	if err != nil {
-		return m, err
+		return m, w, err
 	}
-	if status >= 300 {
-		return m, fmt.Errorf("keycloak: add user %q to group %q: unexpected status %d", username, group, status)
+	if w.Status >= 300 {
+		return m, w, fmt.Errorf("keycloak: add user %q to group %q: unexpected status %d", username, group, w.Status)
 	}
 	m.Member = true
-	return m, nil
+	return m, w, nil
 }
 
 // Leave implements GroupGateway.
 //
 //	DELETE /admin/realms/{realm}/users/{userId}/groups/{groupId}
-func (k *Keycloak) Leave(ctx context.Context, username, group string) error {
+func (k *Keycloak) Leave(ctx context.Context, username, group string) (Write, error) {
 	tok, err := k.token(ctx)
 	if err != nil {
-		return err
+		return Write{}, err
 	}
 	usr, err := k.lookupUser(ctx, tok, username)
 	if err != nil {
-		return err
+		return Write{}, err
 	}
 	if usr == nil {
-		return nil // no user, no membership
+		return Write{}, nil // no user, no membership
 	}
 	grp, err := k.lookupGroup(ctx, tok, group)
 	if err != nil {
-		return err
+		return Write{}, err
 	}
 	if grp == nil {
-		return nil // no group, no membership
+		return Write{}, nil // no group, no membership
 	}
 
-	status, err := k.do(ctx, tok, http.MethodDelete, k.membershipURI(usr.ID, grp.ID))
+	w := Write{Method: http.MethodDelete}
+	w.Status, err = k.do(ctx, tok, w.Method, k.membershipURI(usr.ID, grp.ID))
 	if err != nil {
-		return err
+		return w, err
 	}
 	switch {
-	case status == http.StatusNotFound:
-		return nil // the user or the group went away in between
-	case status >= 300:
-		return fmt.Errorf("keycloak: remove user %q from group %q: unexpected status %d", username, group, status)
+	case w.Status == http.StatusNotFound:
+		return w, nil // the user or the group went away in between
+	case w.Status >= 300:
+		return w, fmt.Errorf("keycloak: remove user %q from group %q: unexpected status %d", username, group, w.Status)
 	}
-	return nil
+	return w, nil
 }
 
 func (k *Keycloak) observeMembership(ctx context.Context, tok, username, group string) (Membership, error) {

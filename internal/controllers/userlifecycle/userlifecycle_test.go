@@ -38,14 +38,14 @@ type fakeGateway struct {
 }
 
 func (f *fakeGateway) IsDisabled(_ context.Context, _ string) (bool, error) { return f.disabled, nil }
-func (f *fakeGateway) Disable(_ context.Context, _ string) error {
+func (f *fakeGateway) Disable(_ context.Context, _ string) (idp.Write, error) {
 	f.disableCalls++
 	f.disabled = true
-	return nil
+	return idp.Write{Method: "PUT", Status: 204}, nil
 }
-func (f *fakeGateway) Logout(_ context.Context, _ string) error {
+func (f *fakeGateway) Logout(_ context.Context, _ string) (idp.Write, error) {
 	f.logoutCalls++
-	return nil
+	return idp.Write{Method: "POST", Status: 204}, nil
 }
 
 func newFixture(t *testing.T, gw idp.Gateway) *external {

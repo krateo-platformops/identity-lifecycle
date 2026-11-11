@@ -197,7 +197,7 @@ func TestKeycloakGateway_Live(t *testing.T) {
 	}
 
 	// 3. Logout revokes every session.
-	if err := kc.Logout(ctx, username); err != nil {
+	if _, err := kc.Logout(ctx, username); err != nil {
 		t.Fatalf("Logout: %v", err)
 	}
 	if n := sessionCount(t, o, adminTok, uid); n != 0 {
@@ -205,7 +205,7 @@ func TestKeycloakGateway_Live(t *testing.T) {
 	}
 
 	// 4. Disable flips enabled=false.
-	if err := kc.Disable(ctx, username); err != nil {
+	if _, err := kc.Disable(ctx, username); err != nil {
 		t.Fatalf("Disable: %v", err)
 	}
 
@@ -217,7 +217,7 @@ func TestKeycloakGateway_Live(t *testing.T) {
 	}
 
 	// 6. Disable is idempotent on an already-disabled account.
-	if err := kc.Disable(ctx, username); err != nil {
+	if _, err := kc.Disable(ctx, username); err != nil {
 		t.Fatalf("Disable (idempotent): %v", err)
 	}
 

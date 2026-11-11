@@ -35,6 +35,16 @@ spec:
               value: {{ .Values.controller.maxReconcileRate | quote }}
             - name: IDENTITY_LIFECYCLE_LEADER_ELECTION
               value: {{ .Values.controller.leaderElection | quote }}
+            # The audit actor: every audit record names this pod's ServiceAccount,
+            # system:serviceaccount:<namespace>:<name> (downward API).
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: POD_SERVICE_ACCOUNT
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.serviceAccountName
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

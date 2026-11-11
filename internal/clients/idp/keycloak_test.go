@@ -232,7 +232,7 @@ func TestKeycloakIsDisabled(t *testing.T) {
 func TestKeycloakDisable(t *testing.T) {
 	fk, kc := newFakeKeycloak(t, keycloakUser{ID: testUserID, Username: testUsername, Enabled: true})
 
-	if err := kc.Disable(context.Background(), testUsername); err != nil {
+	if _, err := kc.Disable(context.Background(), testUsername); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if fk.disableCalls != 1 {
@@ -258,7 +258,7 @@ func TestKeycloakDisable(t *testing.T) {
 func TestKeycloakDisableIsIdempotent(t *testing.T) {
 	t.Run("already disabled", func(t *testing.T) {
 		fk, kc := newFakeKeycloak(t, keycloakUser{ID: testUserID, Username: testUsername, Enabled: false})
-		if err := kc.Disable(context.Background(), testUsername); err != nil {
+		if _, err := kc.Disable(context.Background(), testUsername); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 		if fk.disableCalls != 0 {
@@ -268,7 +268,7 @@ func TestKeycloakDisableIsIdempotent(t *testing.T) {
 
 	t.Run("missing user", func(t *testing.T) {
 		fk, kc := newFakeKeycloak(t)
-		if err := kc.Disable(context.Background(), testUsername); err != nil {
+		if _, err := kc.Disable(context.Background(), testUsername); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 		if fk.disableCalls != 0 {
@@ -281,7 +281,7 @@ func TestKeycloakDisableErrorStatus(t *testing.T) {
 	fk, kc := newFakeKeycloak(t, keycloakUser{ID: testUserID, Username: testUsername, Enabled: true})
 	fk.disableStatus = http.StatusConflict
 
-	if err := kc.Disable(context.Background(), testUsername); err == nil {
+	if _, err := kc.Disable(context.Background(), testUsername); err == nil {
 		t.Fatal("expected an error when the PUT answers >= 300")
 	}
 }
@@ -289,7 +289,7 @@ func TestKeycloakDisableErrorStatus(t *testing.T) {
 func TestKeycloakLogout(t *testing.T) {
 	fk, kc := newFakeKeycloak(t, keycloakUser{ID: testUserID, Username: testUsername, Enabled: false})
 
-	if err := kc.Logout(context.Background(), testUsername); err != nil {
+	if _, err := kc.Logout(context.Background(), testUsername); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if fk.logoutCalls != 1 {
@@ -306,7 +306,7 @@ func TestKeycloakLogout(t *testing.T) {
 func TestKeycloakLogoutMissingUserIsNoop(t *testing.T) {
 	fk, kc := newFakeKeycloak(t)
 
-	if err := kc.Logout(context.Background(), testUsername); err != nil {
+	if _, err := kc.Logout(context.Background(), testUsername); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if fk.logoutCalls != 0 {
@@ -318,7 +318,7 @@ func TestKeycloakLogoutErrorStatus(t *testing.T) {
 	fk, kc := newFakeKeycloak(t, keycloakUser{ID: testUserID, Username: testUsername, Enabled: false})
 	fk.logoutStatus = http.StatusBadGateway
 
-	if err := kc.Logout(context.Background(), testUsername); err == nil {
+	if _, err := kc.Logout(context.Background(), testUsername); err == nil {
 		t.Fatal("expected an error when the POST answers >= 300")
 	}
 }

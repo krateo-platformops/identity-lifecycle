@@ -17,10 +17,12 @@ import (
 	"github.com/krateo-platformops/provider-runtime/pkg/ratelimiter"
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/metrics"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	"github.com/krateo-platformops/audit"
 	"github.com/krateo-platformops/identity-lifecycle/apis"
+	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
 	"github.com/krateo-platformops/identity-lifecycle/internal/telemetry"
@@ -120,9 +122,25 @@ func main() {
 	}
 	defer func() { _ = shutdown(context.Background()) }()
 
+	// The audit counters (excluded writes, incomplete records, unattached
+	// recorded markers) are served with the controller metrics on :8080.
+	mp, err := auditing.MeterProvider(metrics.Registry)
+	if err != nil {
+		log.Error(err, "Cannot setup the audit metrics")
+		os.Exit(1)
+	}
+	defer func() { _ = mp.Shutdown(context.Background()) }()
+
+	// Schema v1, writer class controller: every record names this
+	// controller's ServiceAccount (downward API) as its actor.
 	var auditEmitter *audit.Emitter
 	if lp != nil {
-		auditEmitter = audit.New(lp.Logger("github.com/krateo-platformops/audit"))
+		actor := auditing.Actor()
+		if actor == "" {
+			log.Info("Audit actor unknown: " + auditing.EnvNamespace + " or " + auditing.EnvServiceAccount +
+				" is unset, so every audit record is marked krateo.audit.incomplete=actor")
+		}
+		auditEmitter = auditing.NewEmitter(lp.Logger("github.com/krateo-platformops/audit"), actor, mp)
 		log.Info("OTel audit plane enabled", "service", telemetry.ServiceName)
 	}
 
@@ -135,7 +153,8 @@ func main() {
 			Options: o,
 			Timeout: *timeout,
 		},
-		Audit: auditEmitter,
+		Audit:    auditEmitter,
+		Excluded: auditing.NewExcluded(mp),
 	}); err != nil {
 		log.Error(err, "Cannot setup controllers")
 		os.Exit(1)

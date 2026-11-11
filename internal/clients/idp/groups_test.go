@@ -138,7 +138,7 @@ func TestJoin(t *testing.T) {
 	uid := fk.AddUser(alice)
 	gid := fk.AddGroup(member, "")
 
-	m, err := kc.Join(context.Background(), alice, member)
+	m, _, err := kc.Join(context.Background(), alice, member)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -150,7 +150,7 @@ func TestJoin(t *testing.T) {
 	}
 
 	// Idempotent: already a member, no second PUT.
-	if _, err := kc.Join(context.Background(), alice, member); err != nil {
+	if _, _, err := kc.Join(context.Background(), alice, member); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if got := fk.Calls(idptest.CallJoin); got != 1 {
@@ -162,7 +162,7 @@ func TestJoinMissingUserOrGroup(t *testing.T) {
 	t.Run("user", func(t *testing.T) {
 		fk, kc := newGroupGateway(t)
 		fk.AddGroup(member, "")
-		if _, err := kc.Join(context.Background(), alice, member); !errors.Is(err, idp.ErrUserNotFound) {
+		if _, _, err := kc.Join(context.Background(), alice, member); !errors.Is(err, idp.ErrUserNotFound) {
 			t.Fatalf("want ErrUserNotFound, got %v", err)
 		}
 		if fk.Calls(idptest.CallJoin) != 0 {
@@ -172,7 +172,7 @@ func TestJoinMissingUserOrGroup(t *testing.T) {
 	t.Run("group", func(t *testing.T) {
 		fk, kc := newGroupGateway(t)
 		fk.AddUser(alice)
-		if _, err := kc.Join(context.Background(), alice, member); !errors.Is(err, idp.ErrGroupNotFound) {
+		if _, _, err := kc.Join(context.Background(), alice, member); !errors.Is(err, idp.ErrGroupNotFound) {
 			t.Fatalf("want ErrGroupNotFound, got %v", err)
 		}
 		if fk.Calls(idptest.CallJoin) != 0 {
@@ -187,7 +187,7 @@ func TestJoinErrorStatus(t *testing.T) {
 	fk.AddGroup(member, "")
 	fk.Force(idptest.CallJoin, http.StatusForbidden)
 
-	if _, err := kc.Join(context.Background(), alice, member); err == nil {
+	if _, _, err := kc.Join(context.Background(), alice, member); err == nil {
 		t.Fatal("a 403 on the PUT must be an error")
 	}
 }
@@ -198,7 +198,7 @@ func TestLeave(t *testing.T) {
 	gid := fk.AddGroup(member, "")
 	fk.SetMember(uid, gid)
 
-	if err := kc.Leave(context.Background(), alice, member); err != nil {
+	if _, err := kc.Leave(context.Background(), alice, member); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if fk.IsMember(uid, gid) {
@@ -213,7 +213,7 @@ func TestLeaveMissingIsDone(t *testing.T) {
 	t.Run("user", func(t *testing.T) {
 		fk, kc := newGroupGateway(t)
 		fk.AddGroup(member, "")
-		if err := kc.Leave(context.Background(), alice, member); err != nil {
+		if _, err := kc.Leave(context.Background(), alice, member); err != nil {
 			t.Fatalf("a missing user means no membership: %v", err)
 		}
 		if fk.Calls(idptest.CallLeave) != 0 {
@@ -223,7 +223,7 @@ func TestLeaveMissingIsDone(t *testing.T) {
 	t.Run("group", func(t *testing.T) {
 		fk, kc := newGroupGateway(t)
 		fk.AddUser(alice)
-		if err := kc.Leave(context.Background(), alice, member); err != nil {
+		if _, err := kc.Leave(context.Background(), alice, member); err != nil {
 			t.Fatalf("a missing group means no membership: %v", err)
 		}
 		if fk.Calls(idptest.CallLeave) != 0 {
@@ -235,7 +235,7 @@ func TestLeaveMissingIsDone(t *testing.T) {
 		fk.AddUser(alice)
 		fk.AddGroup(member, "")
 		fk.Force(idptest.CallLeave, http.StatusNotFound)
-		if err := kc.Leave(context.Background(), alice, member); err != nil {
+		if _, err := kc.Leave(context.Background(), alice, member); err != nil {
 			t.Fatalf("a 404 on the DELETE counts as done: %v", err)
 		}
 	})
@@ -244,7 +244,7 @@ func TestLeaveMissingIsDone(t *testing.T) {
 		fk.AddUser(alice)
 		fk.AddGroup(member, "")
 		fk.Force(idptest.CallLeave, http.StatusForbidden)
-		if err := kc.Leave(context.Background(), alice, member); err == nil {
+		if _, err := kc.Leave(context.Background(), alice, member); err == nil {
 			t.Fatal("a 403 on the DELETE must be an error")
 		}
 	})

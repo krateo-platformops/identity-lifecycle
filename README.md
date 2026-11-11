@@ -193,6 +193,54 @@ When no `identityProvider` is configured, session revocation is assumed to be
 handled out-of-band and the controller only performs the reconcile-window
 de-provisioning.
 
+## Audit trail
+
+Every write the controllers make is one OTLP audit record, on
+[`krateo-platformops/audit`](https://github.com/krateo-platformops/audit)
+v0.4.0, schema v1, writer class `controller`. A failed write gets a record too:
+a failed de-provisioning step is what an auditor looks for. Records go out when
+`OTEL_ENABLED` is set; the collector routes them to `krateo_audit`.
+
+| `krateo.action` | write | verb | target | body (closed set) |
+|---|---|---|---|---|
+| `deactivate.user` | IdP `PUT /users/{id}` (`enabled=false`) | `put` | the UserLifecycle + `server.address` (IdP host) | `account disabled`, `account disable failed` |
+| `session.logout` | IdP `POST /users/{id}/logout` | `post` | same | `sessions revoked`, `session revocation failed` |
+| `revoke.binding` | delete a RoleBinding / ClusterRoleBinding of the user | `delete` | the binding | `grant revoked`, `grant revocation failed` |
+| `revoke.identity` | delete a downstream identity CR of the user | `delete` | the identity CR | `identity deleted`, `identity deletion failed` |
+| `membership.join` | IdP `PUT /users/{id}/groups/{gid}` | `put` | the GroupMembership + `server.address` | `membership added`, `membership add failed` |
+| `membership.leave` | IdP `DELETE /users/{id}/groups/{gid}` | `delete` | same | `membership removed`, `membership removal failed`, `membership not found` (IdP 404: done, recorded as answered) |
+
+- **Actor.** `user.name` is the controller's own ServiceAccount,
+  `system:serviceaccount:<ns>:<name>`, actor class `controller`. The chart
+  hands both parts to the process through the downward API (`POD_NAMESPACE`,
+  `POD_SERVICE_ACCOUNT`). Without them, records are marked
+  `krateo.audit.incomplete=actor`, never attributed to a guess.
+- **Affected user.** The user being de-provisioned, or the member, goes in
+  `krateo.audit.affected_user.name`, never in `user.name` or the body.
+- **Outcome.** An IdP write takes the provider's answer at the protocol level:
+  only a 2xx is `success`. A write that fails before reaching the wire (no
+  token, user gone) is a `failure` with no status code.
+- **Preview.** `krateo.audit.preview` comes from the target Namespace's
+  `krateo.io/purpose` label, read from the apiserver (the chart grants `get` on
+  `namespaces` for this only). A UserLifecycle and a ClusterRoleBinding are
+  cluster-scoped: `false`.
+- **What is not recorded (AUDIT-7, installer#413).** A reconcile that writes
+  nothing, and a write that finds its effect already there, are counted, never
+  recorded: `krateo_audit_writes_excluded_total{krateo_action,reason}` on
+  `:8080/metrics`, with `reason` `unchanged` or `already_applied`. Examples of
+  the second: an account already disabled, a membership in place, a binding
+  already gone. The library's own counters
+  (`krateo_audit_records_incomplete_total`,
+  `krateo_audit_recorded_marker_unattached_total`) are served there too.
+- `deprovision.user` (a summary of the revoke records) and `lifecycle.remove`
+  (no write) are retired.
+
+Each site is tested through the real Logs SDK (`audit_test.go` in each
+controller package): conformance, the falsifier, sentinel identities and tokens
+kept out of the body and attributes, and the recorded span marker. Every record
+is also exported over OTLP/HTTP and checked with `go tool auditschema check
+-writer controller`.
+
 ## Development
 
 ```sh
