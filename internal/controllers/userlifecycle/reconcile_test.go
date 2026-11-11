@@ -58,7 +58,7 @@ type reconcileFixture struct {
 func newReconcileFixture(t *testing.T, gw idp.Gateway, funcs *interceptor.Funcs, cr *userlifecyclev1alpha1.UserLifecycle) *reconcileFixture {
 	t.Helper()
 	f := newAuditFixture(t, nil, gw, funcs)
-	cr.UID, cr.Generation = "", 0
+	cr.Generation = 1 // the apiserver's first generation; the fake keeps the uid set
 	if err := f.e.kube.Create(context.Background(), cr); err != nil {
 		t.Fatal(err)
 	}

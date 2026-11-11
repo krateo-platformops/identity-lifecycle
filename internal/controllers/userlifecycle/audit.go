@@ -41,6 +41,22 @@ func body(action, outcome string) string {
 	return bodies[action][1]
 }
 
+// causeOf is the cause_ref of every row (audit v0.5.0): the UserLifecycle
+// this reconcile acted on, at the generation it reconciled. Cluster-scoped:
+// no namespace.
+func causeOf(cr *userlifecyclev1alpha1.UserLifecycle) audit.CauseRef {
+	gvk := userlifecyclev1alpha1.UserLifecycleGroupVersionKind
+	return audit.CauseRef{
+		Group:      gvk.Group,
+		Version:    gvk.Version,
+		Resource:   "userlifecycles",
+		Namespace:  cr.Namespace,
+		Name:       cr.Name,
+		UID:        string(cr.UID),
+		Generation: cr.Generation,
+	}
+}
+
 // objectRef names the Kubernetes object a delete record is about.
 type objectRef struct {
 	group, version, resource, kind string
@@ -62,30 +78,23 @@ func (e *external) preview(ctx context.Context, namespace string) audit.Preview 
 
 // emitIdP records a write sent to the identity provider (or attempted: a
 // failure before the wire is still recorded, with the verb the site performs
-// and neither a method nor a status code). The
-// record names the UserLifecycle reconciled (object_ref) and the provider's
-// host (server.address).
+// and neither a method nor a status code). The record names the provider's
+// host (server.address) and the UserLifecycle reconciled (cause_ref).
 func (e *external) emitIdP(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, action, verb string, w idp.Write, err error) {
 	outcome, status := auditing.IdPOutcome(w, err)
-	gvk := userlifecyclev1alpha1.UserLifecycleGroupVersionKind
 	e.audit.Emit(ctx, audit.Event{
-		Message:          body(action, outcome),
-		AffectedUser:     cr.Spec.Username,
-		Namespace:        cr.Namespace,
-		Group:            gvk.Group,
-		Version:          gvk.Version,
-		Resource:         "userlifecycles",
-		Kind:             gvk.Kind,
-		ObjectName:       cr.Name,
-		ObjectUID:        string(cr.UID),
-		ObjectGeneration: cr.Generation,
-		Preview:          e.preview(ctx, cr.Namespace),
-		ServerAddress:    e.idpAddress,
-		Action:           action,
-		Verb:             verb,
-		HTTPMethod:       w.Method, // only when the request was sent
-		StatusCode:       status,
-		Outcome:          outcome,
+		Message:      body(action, outcome),
+		AffectedUser: cr.Spec.Username,
+		// An external write (audit v0.5.0): the endpoint in server.address,
+		// the UserLifecycle reconciled in cause_ref, no object_ref (no
+		// Kubernetes object was written, so no preview either).
+		ServerAddress: e.idpAddress,
+		Cause:         causeOf(cr),
+		Action:        action,
+		Verb:          verb,
+		HTTPMethod:    w.Method, // only when the request was sent
+		StatusCode:    status,
+		Outcome:       outcome,
 	})
 }
 
@@ -105,6 +114,7 @@ func (e *external) emitDelete(ctx context.Context, cr *userlifecyclev1alpha1.Use
 		ObjectUID:             ref.uid,
 		ObjectResourceVersion: ref.resourceVersion,
 		Preview:               e.preview(ctx, ref.namespace),
+		Cause:                 causeOf(cr),
 		Action:                action,
 		Verb:                  "delete",
 		HTTPMethod:            "DELETE",

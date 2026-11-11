@@ -17,10 +17,7 @@ import (
 	"github.com/krateo-platformops/provider-runtime/pkg/logging"
 	otellog "go.opentelemetry.io/otel/log"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
-	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
 // The write sites of the GroupMembership controller (membership.join,
@@ -63,14 +60,6 @@ type auditFixture struct {
 
 func newAuditFixture(t *testing.T, logger otellog.Logger) *auditFixture {
 	t.Helper()
-	scheme := runtime.NewScheme()
-	if err := corev1.AddToScheme(scheme); err != nil {
-		t.Fatal(err)
-	}
-	kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
-		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: at.SandboxNamespace,
-			Labels: map[string]string{auditing.PreviewLabel: auditing.PreviewLabelValue}}},
-	).Build()
 	fk := idptest.New(t)
 	h := at.New(t, logger)
 	cr := newGroupMembership(fk.URL())
@@ -85,7 +74,6 @@ func newAuditFixture(t *testing.T, logger otellog.Logger) *auditFixture {
 		rec:        plumbingevent.NewNopRecorder(),
 		audit:      h.Emitter,
 		excluded:   h.Excluded,
-		nsReader:   kube,
 		tracer:     h.Tracer,
 	}}
 }
@@ -103,9 +91,16 @@ func (f *auditFixture) assertTarget(t *testing.T, r sdklog.Record, method, statu
 	if a[audit.KeyServerAddress] != u.Host || a[audit.KeyHTTPMethod] != method || a[audit.KeyHTTPStatusCode] != status {
 		t.Errorf("server.address is the IdP %v, method %q, status %q; want %s %q", a[audit.KeyServerAddress] == u.Host, a[audit.KeyHTTPMethod], a[audit.KeyHTTPStatusCode], method, status)
 	}
-	if a[audit.KeyObjectResource] != groupmembershipv1alpha1.GroupMembershipResource || a[audit.KeyObjectUID] != "uid-membership" ||
-		a[audit.KeyNamespace] != at.SandboxNamespace || a[audit.KeyPreview] != "true" {
-		t.Errorf("object_ref %q uid %q namespace %q preview %q", a[audit.KeyObjectResource], a[audit.KeyObjectUID], a[audit.KeyNamespace], a[audit.KeyPreview])
+	// An external write: cause_ref is the GroupMembership at its generation,
+	// and no Kubernetes object was written (no object_ref, no preview).
+	if a[audit.KeyCauseResource] != groupmembershipv1alpha1.GroupMembershipResource || a[audit.KeyCauseUID] != "uid-membership" ||
+		a[audit.KeyCauseNamespace] != at.SandboxNamespace || a[audit.KeyCauseGeneration] != "2" {
+		t.Errorf("cause_ref %q uid %q namespace %q generation %q", a[audit.KeyCauseResource], a[audit.KeyCauseUID], a[audit.KeyCauseNamespace], a[audit.KeyCauseGeneration])
+	}
+	for _, k := range []string{audit.KeyObjectResource, audit.KeyObjectName, audit.KeyNamespace, audit.KeyPreview} {
+		if _, ok := a[k]; ok {
+			t.Errorf("an IdP write carries %s", k)
+		}
 	}
 }
 

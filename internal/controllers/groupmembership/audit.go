@@ -51,36 +51,31 @@ func body(action, outcome string) string {
 
 // emitIdP records a write sent to the identity provider (or attempted: a
 // failure before the wire is still recorded, with the verb the site performs
-// and neither a method nor a status code). The
-// record names the GroupMembership reconciled (object_ref) and the provider's
-// host (server.address).
+// and neither a method nor a status code). The record names the provider's
+// host (server.address) and the GroupMembership reconciled (cause_ref).
 func (e *external) emitIdP(ctx context.Context, cr *groupmembershipv1alpha1.GroupMembership, action, verb string, w idp.Write, err error) {
 	outcome, status := auditing.IdPOutcome(w, err)
-	preview := audit.PreviewUnknown
-	if e.audit != nil {
-		if e.previews == nil {
-			e.previews = &auditing.Previews{}
-		}
-		preview = e.previews.Get(ctx, e.nsReader, cr.Namespace)
-	}
 	gvk := groupmembershipv1alpha1.GroupMembershipGroupVersionKind
 	e.audit.Emit(ctx, audit.Event{
-		Message:          body(action, outcome),
-		AffectedUser:     cr.Spec.Username,
-		Namespace:        cr.Namespace,
-		Group:            gvk.Group,
-		Version:          gvk.Version,
-		Resource:         groupmembershipv1alpha1.GroupMembershipResource,
-		Kind:             gvk.Kind,
-		ObjectName:       cr.Name,
-		ObjectUID:        string(cr.UID),
-		ObjectGeneration: cr.Generation,
-		Preview:          preview,
-		ServerAddress:    e.idpAddress,
-		Action:           action,
-		Verb:             verb,
-		HTTPMethod:       w.Method, // only when the request was sent
-		StatusCode:       status,
-		Outcome:          outcome,
+		Message:      body(action, outcome),
+		AffectedUser: cr.Spec.Username,
+		// An external write (audit v0.5.0): the endpoint in server.address,
+		// the GroupMembership reconciled in cause_ref, no object_ref (no
+		// Kubernetes object was written, so no preview either).
+		ServerAddress: e.idpAddress,
+		Cause: audit.CauseRef{
+			Group:      gvk.Group,
+			Version:    gvk.Version,
+			Resource:   groupmembershipv1alpha1.GroupMembershipResource,
+			Namespace:  cr.Namespace,
+			Name:       cr.Name,
+			UID:        string(cr.UID),
+			Generation: cr.Generation,
+		},
+		Action:     action,
+		Verb:       verb,
+		HTTPMethod: w.Method, // only when the request was sent
+		StatusCode: status,
+		Outcome:    outcome,
 	})
 }

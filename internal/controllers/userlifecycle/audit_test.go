@@ -165,8 +165,15 @@ func TestAuditIdPWritesSuccess(t *testing.T) {
 		if a[audit.KeyServerAddress] != "sso.example.test:8443" || a[audit.KeyHTTPMethod] != c.method || a[audit.KeyHTTPStatusCode] != "204" {
 			t.Errorf("%s: server.address %q method %q status %q", c.action, a[audit.KeyServerAddress], a[audit.KeyHTTPMethod], a[audit.KeyHTTPStatusCode])
 		}
-		if a[audit.KeyObjectResource] != "userlifecycles" || a[audit.KeyObjectUID] != "uid-lifecycle" || a[audit.KeyObjectGeneration] != "3" || a[audit.KeyPreview] != "false" {
-			t.Errorf("%s: object_ref %q uid %q generation %q preview %q", c.action, a[audit.KeyObjectResource], a[audit.KeyObjectUID], a[audit.KeyObjectGeneration], a[audit.KeyPreview])
+		// An external write: cause_ref is the UserLifecycle at its generation,
+		// and no Kubernetes object was written (no object_ref, no preview).
+		if a[audit.KeyCauseResource] != "userlifecycles" || a[audit.KeyCauseUID] != "uid-lifecycle" || a[audit.KeyCauseGeneration] != "3" {
+			t.Errorf("%s: cause_ref %q uid %q generation %q", c.action, a[audit.KeyCauseResource], a[audit.KeyCauseUID], a[audit.KeyCauseGeneration])
+		}
+		for _, k := range []string{audit.KeyObjectResource, audit.KeyObjectName, audit.KeyNamespace, audit.KeyPreview} {
+			if _, ok := a[k]; ok {
+				t.Errorf("%s: an IdP write carries %s", c.action, k)
+			}
 		}
 	}
 }

@@ -197,17 +197,17 @@ de-provisioning.
 
 Every write the controllers make is one OTLP audit record, on
 [`krateo-platformops/audit`](https://github.com/krateo-platformops/audit)
-v0.4.0, schema v1, writer class `controller`. A failed write gets a record too:
+v0.5.0, schema v1, writer class `controller`. A failed write gets a record too:
 a failed de-provisioning step is what an auditor looks for. Records go out when
 `OTEL_ENABLED` is set; the collector routes them to `krateo_audit`.
 
 | `krateo.action` | write | verb | target | body (closed set) |
 |---|---|---|---|---|
-| `deactivate.user` | IdP `PUT /users/{id}` (`enabled=false`) | `put` | the UserLifecycle + `server.address` (IdP host) | `account disabled`, `account disable failed` |
+| `deactivate.user` | IdP `PUT /users/{id}` (`enabled=false`) | `put` | `server.address` (IdP host); `cause_ref` the UserLifecycle | `account disabled`, `account disable failed` |
 | `session.logout` | IdP `POST /users/{id}/logout` | `post` | same | `sessions revoked`, `session revocation failed` |
 | `revoke.binding` | delete a RoleBinding / ClusterRoleBinding of the user | `delete` | the binding | `grant revoked`, `grant revocation failed` |
 | `revoke.identity` | delete a downstream identity CR of the user | `delete` | the identity CR | `identity deleted`, `identity deletion failed` |
-| `membership.join` | IdP `PUT /users/{id}/groups/{gid}` | `put` | the GroupMembership + `server.address` | `membership added`, `membership add failed` |
+| `membership.join` | IdP `PUT /users/{id}/groups/{gid}` | `put` | `server.address`; `cause_ref` the GroupMembership | `membership added`, `membership add failed` |
 | `membership.leave` | IdP `DELETE /users/{id}/groups/{gid}` | `delete` | same | `membership removed`, `membership removal failed` |
 
 - **Actor.** `user.name` is the controller's own ServiceAccount,
@@ -215,6 +215,11 @@ a failed de-provisioning step is what an auditor looks for. Records go out when
   hands both parts to the process through the downward API (`POD_NAMESPACE`,
   `POD_SERVICE_ACCOUNT`). Without them, records are marked
   `krateo.audit.incomplete=actor`, never attributed to a guess.
+- **Cause.** Every row carries `cause_ref`: the UserLifecycle or GroupMembership
+  reconciled, at the generation reconciled. An IdP write writes no Kubernetes
+  object, so it has no `object_ref` and no preview: just the endpoint in
+  `server.address` and the CR in `cause_ref`. A delete names the object deleted
+  in `object_ref`.
 - **Affected user.** The user being de-provisioned, or the member, goes in
   `krateo.audit.affected_user.name`, never in `user.name` or the body.
 - **Outcome.** An IdP write takes the provider's answer at the protocol level:

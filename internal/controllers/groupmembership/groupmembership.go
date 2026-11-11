@@ -64,7 +64,6 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 			rec:      plumbingevent.NewAPIRecorder(recorder),
 			audit:    o.Audit,
 			excluded: o.Excluded,
-			nsReader: mgr.GetAPIReader(),
 			tracer:   otel.Tracer(tracerName),
 		}),
 		reconciler.WithPollInterval(o.Controller.PollInterval),
@@ -86,7 +85,6 @@ type connector struct {
 	rec      plumbingevent.Recorder
 	audit    *audit.Emitter     // OTLP AuditEvent system of record (D19a); nil => no-op
 	excluded *auditing.Excluded // writes the AUDIT-7 predicate keeps out of the trail
-	nsReader client.Reader      // uncached Namespace reads, for the records' preview key
 	tracer   trace.Tracer
 }
 
@@ -123,7 +121,6 @@ func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconcile
 		rec:        c.rec,
 		audit:      c.audit,
 		excluded:   c.excluded,
-		nsReader:   c.nsReader,
 		tracer:     c.tracer,
 	}, nil
 }
@@ -137,8 +134,6 @@ type external struct {
 	rec        plumbingevent.Recorder
 	audit      *audit.Emitter
 	excluded   *auditing.Excluded
-	nsReader   client.Reader
-	previews   *auditing.Previews // the preview key, memoized for this reconcile
 	tracer     trace.Tracer
 }
 

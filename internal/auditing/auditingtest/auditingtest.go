@@ -141,8 +141,13 @@ func (h *Harness) AssertRecords(t testing.TB, recs []sdklog.Record, want int, bo
 	for i, r := range recs {
 		audittest.AssertConformant(t, audit.WriterController, r)
 		audittest.AssertRequiredKeysDetected(t, audit.WriterController, r)
+		audittest.AssertEnumsDetected(t, audit.WriterController, r)
 
 		attrs := Attrs(r)
+		// cause_ref (audit v0.5.0): every row names the CR reconciled.
+		if attrs[audit.KeyCauseResource] == "" || attrs[audit.KeyCauseUID] == "" || attrs[audit.KeyCauseName] == "" {
+			t.Errorf("record %d: no cause_ref (resource %q, uid set %v)", i, attrs[audit.KeyCauseResource], attrs[audit.KeyCauseUID] != "")
+		}
 		if attrs[audit.KeyUserName] != Actor {
 			t.Errorf("record %d: user.name is not the controller's ServiceAccount", i)
 		}
