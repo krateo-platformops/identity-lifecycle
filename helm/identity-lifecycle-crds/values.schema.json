@@ -7,7 +7,8 @@
   "properties": {
     "global": {
       "type": "object",
-      "title": "Global values"
+      "description": "Injected by Helm and by the Composition Dynamic Controller at install time. Platform-owned.",
+      "additionalProperties": true
     }
   }
 }

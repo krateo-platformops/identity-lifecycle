@@ -49,6 +49,10 @@ jobs:
         run: diff -r crds helm/identity-lifecycle-crds/templates
       - name: helm lint --strict and render every chart (identity-lifecycle, identity-lifecycle-crds)
         run: make lint-charts
+      - name: closed values schemas accept the install-time global
+        # Helm and chart-inspector inject `global` at install, which no offline render sees:
+        # access-review 0.1.7 passed every offline check and could not be installed.
+        run: make check-schema-global
       - name: the CRDs render from identity-lifecycle-crds only, with resource-policy keep
         run: |
           set -euo pipefail

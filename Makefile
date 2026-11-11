@@ -34,6 +34,10 @@ lint-charts: ## helm lint and render every chart (identity-lifecycle, identity-l
 	    helm lint --strict "$$tmp/$$n" && helm template "$$n" "$$tmp/$$n" >/dev/null || exit 1; \
 	  done
 
+.PHONY: check-schema-global
+check-schema-global: ## every closed values.schema.json declares an open `global` and renders with it injected (install-shaped)
+	hack/schema-global-check.sh
+
 .PHONY: image
 image: ## build the container image
 	docker build -t $(REPO):$(VERSION) .
