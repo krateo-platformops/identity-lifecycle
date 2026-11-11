@@ -5,8 +5,8 @@
   "properties": {
     "global": {
       "type": "object",
-      "additionalProperties": true,
-      "description": "Values the Krateo composition controller injects into every component chart; accepted, unused here."
+      "description": "Injected by Helm and by the Composition Dynamic Controller at install time. Platform-owned.",
+      "additionalProperties": true
     },
     "image": {
       "type": "object",
