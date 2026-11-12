@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -36,13 +37,33 @@ type fixture struct {
 	srv  *Server
 	now  time.Time
 	fail error // forced Create error
+
+	// controller, when set, answers each confirmation created (the
+	// controller's result), as the controller would, shortly after.
+	controller func(*accessrequestv1alpha1.AccessRequestConfirmation) string
+	deletes    atomic.Int32
 }
 
 func (f *fixture) Create(ctx context.Context, obj client.Object, opts ...client.CreateOption) error {
 	if f.fail != nil {
 		return f.fail
 	}
-	return f.kube.Create(ctx, obj, opts...)
+	if err := f.kube.Create(ctx, obj, opts...); err != nil {
+		return err
+	}
+	if c, ok := obj.(*accessrequestv1alpha1.AccessRequestConfirmation); ok && f.controller != nil {
+		answer := f.controller(c.DeepCopy())
+		key := client.ObjectKeyFromObject(c)
+		go func() {
+			time.Sleep(30 * time.Millisecond)
+			cur := &accessrequestv1alpha1.AccessRequestConfirmation{}
+			if f.kube.Get(context.Background(), key, cur) == nil {
+				cur.Status.Result = answer
+				_ = f.kube.Status().Update(context.Background(), cur)
+			}
+		}()
+	}
+	return nil
 }
 
 func (f *fixture) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
@@ -50,6 +71,7 @@ func (f *fixture) Get(ctx context.Context, key client.ObjectKey, obj client.Obje
 }
 
 func (f *fixture) Delete(ctx context.Context, obj client.Object, opts ...client.DeleteOption) error {
+	f.deletes.Add(1)
 	return f.kube.Delete(ctx, obj, opts...)
 }
 
@@ -71,10 +93,8 @@ func newFixture(t *testing.T, mutate ...func(*Config)) *fixture {
 		PageBurst:               100,
 		PageGlobalRatePerMinute: 600,
 		PageGlobalBurst:         100,
-		PollRatePerMinute:       600,
-		PollBurst:               100,
-		PollGlobalRatePerMinute: 600,
-		PollGlobalBurst:         100,
+		HoldTimeout:             2 * time.Second,
+		HoldInterval:            10 * time.Millisecond,
 		TokenChecksPerMinute:    600,
 		TokenBurst:              100,
 		HubSpotSecret:           func() ([]byte, error) { return testSecret, nil },

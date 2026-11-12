@@ -154,10 +154,12 @@ is filed before the requester's email address is confirmed:
    token's SHA-256 is stored (`status.tokenHash`); the link expires after `confirmation.ttl` (24h).
 3. On that page the requester **chooses a username**. The page checks a name
    (`POST /request-access/api/v1/username-checks`) and submits the chosen one
-   (`POST /request-access/api/v1/confirmations`), both with `{submission, token, username}`; each
-   is an `AccessRequestConfirmation` the intake files under a random ticket (`c-<128 bits>`),
-   holding the token's SHA-256 only, and the page polls the ticket
-   (`POST /request-access/api/v1/results` with `{ticket, token}`).
+   (`POST /request-access/api/v1/confirmations`), both with `{submission, token, username}`:
+   two routes, so that no flag can file a request by mistake. Each is an
+   `AccessRequestConfirmation` the intake files under a random ticket (`c-<128 bits>`), holding
+   the token's SHA-256 only. The intake **holds** the request until the controller has answered
+   (re-reading its ticket by name, at most `intake.holdTimeout`, 5s), then answers it: one
+   request, one answer.
 4. The controller answers each ticket (`status.result`), and only for the holder of a live
    link: a token that matches no live submission (unknown, wrong, expired, used) is `Expired`,
    and nothing about the name is looked up. A name is `Available` only when it meets the
@@ -176,7 +178,8 @@ is filed before the requester's email address is confirmed:
    its name derives from the address, so anyone knowing the address could otherwise discard
    it. A 256-bit token is not guessed; the intake's rate limits are the guard. Unconfirmed, a
    submission is deleted at its expiry. An address that already has a request gets no email.
-   An answered ticket is deleted once the page has read it, or after `confirmation.resultTtl`.
+   An answered ticket is deleted by the intake once it has served the answer (after a read whose
+   token hash matches the ticket's), or by the controller after `confirmation.resultTtl`.
 
 **Enumeration bound.** A username's availability is answered only to the holder of a live
 link, so every answer costs a confirmed mailbox, and one link gets at most
@@ -194,7 +197,9 @@ SMTP AUTH XOAUTH2 with an Entra app's client_credentials token (`smtp.tenantId`,
 its client secret mounted from `smtp.secretRef`, the mailbox `smtp.mailbox`), or `plain` for a
 test sink only. Every write (the email, each authn check, the request filed, the deletions) is
 one audit record with `cause_ref` = the submission; none carries the token, the link or the
-address. authn's call carries the baggage `session.id` = the submission's UID (the
+address. The two halves of the trail are linked: the `AccessRequest` records its submission's UID
+(`spec.submissionUID`, immutable), and the record of the submit that filed it has
+`cause_ref` = the submission and `object_ref` = the request. authn's call carries the baggage `session.id` = the submission's UID (the
 `AccessRequest`'s UID at approval); the controller's own rows carry no `session.id`.
 
 An administrator decides by patching `spec.decision` (`Approved` or `Rejected`), the only field
@@ -334,12 +339,14 @@ username check):
   conversion date* (the form-submission time). A webhook retried by HubSpot after the window is
   refused too.
 - `POST /request-access/api/v1/username-checks` and `POST /request-access/api/v1/confirmations`:
-  the confirmation page, `{submission, token, username}` → `202 {ticket}`; a username that breaks
-  the rules is a `400` naming `username`, filed nowhere and costing no check.
-- `POST /request-access/api/v1/results`: `{ticket, token}` → `200 {status}`, one of `pending`,
-  `available`, `unavailable`, `limit`, `expired`, `retry`, `filed`. The token is compared with the
-  ticket's hash in constant time; an unknown ticket and a wrong token are the same `expired`. A
-  final answer is read once (the ticket is deleted after it is served).
+  the confirmation page, `{submission, token, username}` → `200 {status}`, one of `available`,
+  `unavailable`, `limit`, `expired`, `retry` (also: no answer within `holdTimeout`) or `filed`;
+  `filed` adds `username` (only that), for "Your username will be …". A username that breaks
+  the rules is `400 {error, fields: ["username"], rule}`, `rule` one of `length`, `charset`,
+  `dns-label`, `reserved` (the page maps it to its copy: the rules live only here), filed
+  nowhere and costing no check. A pod holds at most `intake.maxHolds` requests at once (then
+  `503`, `krateo_accessrequest_intake_unavailable_total{reason="holds"}`), on top of the rate
+  limits; an expired hold is `krateo_accessrequest_intake_hold_timeouts_total`.
 
 A valid request, a duplicate (one request per email address while it exists, see
 [below](#one-request-per-email-address): the request's name is derived from it, so a second
@@ -349,8 +356,8 @@ The username rules (`internal/naming`: `plumbing/usernames.Check`, which covers 
 ResourceQuota (`accessRequest.maxStoredRequests`) caps the stored requests (`503` past it).
 Rate limits back the gateway's (`429`): a token bucket per client (an IPv6 client keyed by its
 /64), and a global one across all clients (`globalRatePerMinute`, `globalBurst`) that a client
-draws only after passing its own; the page's checks and submits (`page*`) and its polls
-(`poll*`) have buckets of their own, and the checks a per-token one (`tokenChecksPerMinute`,
+draws only after passing its own; the page's checks and submits (`page*`) have buckets of
+their own, and the checks a per-token one (`tokenChecksPerMinute`,
 `tokenBurst`; best effort per replica, the controller's budget is the gate). `accessRequest.intake.trustedProxies` (the gateway's CIDRs) is
 required: the render fails without it, since every request would otherwise share one bucket.
 

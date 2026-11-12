@@ -234,42 +234,19 @@ for r in namespacedmutatingpolicies namespacedvalidatingpolicies; do
     && pass "$r.policies.kyverno.io/v1 served" || fail "$r v1 not served"
 done
 
-step "4b. a stand-in authn (the username-check contract) and authn's mapping CRD"
-echo "      WIRING TEST: the username check is answered by a stand-in for authn's contract (hack/e2e/authn-stub.py),"
-echo "      not by authn: it proves the controller's side (token, audience, fail closed, reasons). The real authn"
-echo "      path stays open until authn#136 is released."
-STUB_IMAGE="python:3.12.7-alpine3.20@sha256:5049c050bdc68575a10bcb1885baa0689b6c15152d8a56a7e399fb49f783bf98"
-kubectl create ns authn-stub >/dev/null 2>&1
-kubectl -n authn-stub create configmap authn-stub --from-file=stub.py="$ROOT/hack/e2e/authn-stub.py" >/dev/null
-kubectl -n authn-stub apply -f - >/dev/null <<EOF
-apiVersion: apps/v1
-kind: Deployment
-metadata: {name: authn-stub}
-spec:
-  selector: {matchLabels: {app: authn-stub}}
-  template:
-    metadata: {labels: {app: authn-stub}}
-    spec:
-      containers:
-        - name: stub
-          image: $STUB_IMAGE
-          command: [python3, -I, /stub/stub.py]
-          ports: [{containerPort: 8090}]
-          readinessProbe: {httpGet: {path: /healthz, port: 8090}, periodSeconds: 3}
-          volumeMounts: [{name: stub, mountPath: /stub}]
-      volumes: [{name: stub, configMap: {name: authn-stub}}]
----
-apiVersion: v1
-kind: Service
-metadata: {name: authn-stub}
-spec: {selector: {app: authn-stub}, ports: [{port: 8090, targetPort: 8090}]}
-EOF
-kubectl -n authn-stub rollout status deploy/authn-stub --timeout=300s >/dev/null && pass "stand-in authn up" || { fail "stand-in authn"; diagnose; exit 1; }
-pf authn-stub svc/authn-stub 18190 8090
-STUB=http://localhost:18190
-waitFor 30 curl -sf -o /dev/null "$STUB/healthz" || { fail "stub port-forward"; exit 1; }
-stub_mode() { curl -sf -H 'Content-Type: application/json' -d "{\"code\":$1,\"cause\":\"${2:-}\"}" "$STUB/e2e/mode" >/dev/null; }
-stub_take() { curl -sf -H 'Content-Type: application/json' -d "{\"name\":\"$1\",\"reason\":\"$2\"}" "$STUB/e2e/taken" >/dev/null; }
+# authn's side of the username check, as the real authn reads it (authn 0.44.0,
+# internal/helpers/kube/config/availability.go): a <name>-clientconfig Secret in authn's
+# namespace holds the name (claimed when it carries authn.krateo.io/claim, held otherwise); a
+# RoleBinding naming the User binds it.
+take_claimed() { kubectl -n krateo-system create secret generic "$1-clientconfig" --from-literal=e2e=held >/dev/null && kubectl -n krateo-system annotate secret "$1-clientconfig" authn.krateo.io/claim=e2e-identity >/dev/null; }
+take_bound() { kubectl -n default create rolebinding "e2e-bound-$1" --clusterrole=view --user="$1" >/dev/null; }
+# authn refusing the controller (its mapping's spec.usernameCheck.allowed false: 403
+# UsernameCheckNotAllowed), and authn not answering (scaled to zero: unreachable).
+MAPPING="-n krateo-system serviceaccounts.serviceaccount.authn.krateo.io identity-lifecycle-controller"
+authn_refuse() { kubectl patch $MAPPING --type merge -p '{"spec":{"usernameCheck":{"allowed":false}}}' >/dev/null; }
+authn_allow() { kubectl patch $MAPPING --type merge -p '{"spec":{"usernameCheck":{"allowed":true}}}' >/dev/null; }
+authn_down() { kubectl -n krateo-system scale deploy/authn --replicas=0 >/dev/null; kubectl -n krateo-system wait --for=delete pod -l app.kubernetes.io/name=authn --timeout=120s >/dev/null 2>&1; }
+authn_up() { kubectl -n krateo-system scale deploy/authn --replicas=1 >/dev/null; kubectl -n krateo-system rollout status deploy/authn --timeout=300s >/dev/null; }
 mapping_crd() { # mapping_crd with|without: authn's ServiceAccount mapping CRD, with or without spec.usernameCheck
   local uc=""
   [ "$1" = with ] && uc='usernameCheck: {type: object, properties: {allowed: {type: boolean}}}'
@@ -321,7 +298,7 @@ accessRequest:
     clientId: identity-lifecycle
     clientSecretRef: {name: identity-lifecycle-idp, key: clientSecret}
   authn:
-    url: http://authn-stub.authn-stub.svc.cluster.local:8090
+    url: http://authn-internal.krateo-system.svc.cluster.local:8090
     namespace: krateo-system
   confirmation:
     linkBaseUrl: https://cmp.e2e.invalid/request-access/confirm
@@ -352,12 +329,32 @@ accessRequest:
     publicBaseUrl: https://cmp.e2e.invalid
     hubspotWebhook: {enabled: true, secretName: hubspot-signing, secretKey: secret, allowV2: true}
 EOF
-# The render gate, against the cluster (helm looks the CRD up): an authn CRD without
-# spec.usernameCheck fails the install loudly; the one that serves it passes.
+# The render gate, against the cluster (helm looks the CRD up). Its negative arm: an authn
+# mapping CRD without spec.usernameCheck (as an authn before the check serves it) fails the
+# install loudly. Its positive arm: authn-crds 0.44.0, the real one.
 mapping_crd without
 out=$(helm install il "$W/identity-lifecycle" -n krateo-system -f "$W/values.yaml" --dry-run=server 2>&1)
 grep -q 'serves no version with spec.usernameCheck' <<<"$out" && pass "the render fails against an authn CRD without spec.usernameCheck" || fail "gate: $out"
-mapping_crd with
+kubectl delete crd serviceaccounts.serviceaccount.authn.krateo.io --wait >/dev/null
+
+step "5a. authn $AUTHN_VERSION, the real one (charts and image verified by digest)"
+helm install authn-crds "$AUTHN_CHARTS/authn-crds.tgz" -n krateo-system --wait > "$W/authn-crds.log" 2>&1 \
+  && pass "authn-crds $AUTHN_VERSION installed" || { fail "authn-crds"; cat "$W/authn-crds.log"; exit 1; }
+expect "$(kubectl get crd serviceaccounts.serviceaccount.authn.krateo.io -o json | jq -r '[.spec.versions[] | select(.served) | .schema.openAPIV3Schema.properties.spec.properties.usernameCheck != null] | any')" \
+  true "authn-crds serves spec.usernameCheck (the gate's positive arm, live)"
+# authn signs its own tokens with an RSA key of its Secret: made here, piped, never on disk.
+openssl genrsa 2048 2>/dev/null | kubectl -n krateo-system create secret generic authn-jwt-signing-key --from-file=private.pem=/dev/stdin >/dev/null \
+  && pass "authn's JWT signing key (generated in the pipe)" || fail "authn signing key"
+helm install authn "$AUTHN_CHARTS/authn.tgz" -n krateo-system --set "image.tag=$AUTHN_VERSION@$AUTHN_IMAGE_DIGEST" --wait --timeout 10m > "$W/authn.log" 2>&1 \
+  && pass "authn $AUTHN_VERSION installed" || { fail "authn install"; tail -20 "$W/authn.log"; diagnose; exit 1; }
+expect "$(kubectl -n krateo-system get deploy authn -o jsonpath='{.spec.template.spec.containers[0].image}')" \
+  "ghcr.io/krateo-platformops/authn:$AUTHN_VERSION@$AUTHN_IMAGE_DIGEST" "authn runs the pinned image"
+expect "$(kubectl -n krateo-system get svc authn-internal -o jsonpath='{.spec.type}/{.spec.ports[0].port}')" "ClusterIP/8090" "authn's internal listener: Service authn-internal, ClusterIP, 8090"
+pf krateo-system svc/authn-internal 18190 8090
+pf krateo-system svc/authn 18191 8082
+waitFor 30 curl -s -o /dev/null http://localhost:18190/usernames/check || { fail "authn port-forwards"; exit 1; }
+expect "$(curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d '{"username":"x"}' http://localhost:18190/usernames/check)" 401 "authn internal: 401 without a Bearer token"
+expect "$(curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d '{"username":"x"}' http://localhost:18191/usernames/check)" 404 "authn public: no /usernames/check (404)"
 helm install il "$W/identity-lifecycle" -n krateo-system -f "$W/values.yaml" --wait --timeout 5m > "$W/il.log" 2>&1 \
   && pass "chart installed" || { fail "chart install"; cat "$W/il.log"; diagnose; exit 1; }
 expect "$(kubectl -n krateo-system get deploy identity-lifecycle-controller -o jsonpath='{.spec.template.spec.containers[0].image}')" "$IMAGE" "controller runs the pinned image"
@@ -424,23 +421,16 @@ confirmation_link() {
   [ -n "$id" ] || return 0
   curl -sf "$MP/api/v1/message/$id" | jq -r .Text | grep -o 'https://cmp.e2e.invalid/request-access/confirm#s=[^& ]*&t=[A-Za-z0-9_-]*' | head -1
 }
-# The confirmation page's calls, as the page makes them (the token in the body, never a URL).
+# The confirmation page's calls, as the page makes them (the token in the body, never a URL):
+# one request, one answer (the intake holds it until the controller has answered).
 page_post() { # page_post <username-checks|confirmations> <submission> <token> <username>: the HTTP code; the body in $W/presp
   curl -s -o "$W/presp" -w '%{http_code}' -H 'Content-Type: application/json' \
     -d "$(jq -nc --arg s "$2" --arg t "$3" --arg u "$4" '{submission:$s,token:$t,username:$u}')" "$PAGE/$1"
 }
-result_of() { # result_of <ticket> <token>: one read of the results route (its status)
-  curl -s -H 'Content-Type: application/json' -d "$(jq -nc --arg k "$1" --arg t "$2" '{ticket:$k,token:$t}')" "$PAGE/results" | jq -r '.status // "none"'
-}
-answer_of() { # answer_of <ticket> <token>: polls until the answer is not pending
-  local st i
-  for i in $(seq 1 60); do st=$(result_of "$1" "$2"); [ "$st" != pending ] && { echo "$st"; return; }; sleep 0.5; done
-  echo pending
-}
-ask() { # ask <username-checks|confirmations> <submission> <token> <username>: the answer
+ask() { # ask <username-checks|confirmations> <submission> <token> <username>: the answer's status
   local code; code=$(page_post "$1" "$2" "$3" "$4")
-  [ "$code" = 202 ] || { echo "http_$code"; return; }
-  answer_of "$(jq -r .ticket "$W/presp")" "$3"
+  [ "$code" = 200 ] || { echo "http_$code"; return; }
+  jq -r '.status' "$W/presp"
 }
 link_parts() { # link_parts <email>: sets LSUB and LTOK from the confirmation email
   local link; link=$(confirmation_link "$1"); LSUB=${link#*#s=}; LSUB=${LSUB%%&*}; LTOK=${link##*&t=}
@@ -461,7 +451,7 @@ confirm_by_email() { # confirm_by_email <email> <username>: the page checks the 
   await_link "$1"
   [ -n "$LTOK" ] || fail "no confirmation email for $1"
   expect "$(ask username-checks "$LSUB" "$LTOK" "$2")" available "$2: available on the confirmation page"
-  expect "$(ask confirmations "$LSUB" "$LTOK" "$2")" filed "$2: submitted on the confirmation page"
+  expect "$(ask confirmations "$LSUB" "$LTOK" "$2")/$(jq -r '.username // ""' "$W/presp")" "filed/$2" "$2: submitted on the confirmation page (filed, the name echoed)"
   waitFor 30 kubectl -n $NS get accessrequest "$(arname "$1")" || fail "the submitted name of $1 filed no request"
 }
 file() { file_unconfirmed "$1" "$2"; confirm_by_email "$1" "$2"; }
@@ -484,25 +474,22 @@ expect "$(kubectl -n $NS get accessrequestsubmission $SUBN -o jsonpath='{.status
 if kubectl -n $NS get accessrequestsubmission $SUBN -o json | grep -q -- "$TOK"; then fail "the token itself is stored"; else pass "the token itself is stored nowhere"; fi
 grep -q 'choose your username' <<<"$(curl -sf "$MP/api/v1/message/$(curl -sf "$MP/api/v1/search?query=to:%22$E_ADA%22" | jq -r '.messages[0].ID')" | jq -r .Text)" \
   && pass "the email asks the requester to choose a username" || fail "email text"
-# The static rules: a 400 naming the field, before anything is filed.
-for u in Admin admin kube-x ab "$(printf 'a%.0s' $(seq 1 57))"; do
-  expect "$(page_post username-checks $SUBN "$TOK" "$u")/$(jq -r '.fields|join(",")' "$W/presp")" "400/username" "check of '$u': 400, field named"
+# The static rules: a 400 naming the field and the rule, before anything is filed.
+for pair in Ada:charset a_b:charset ab:length "$(printf 'a%.0s' $(seq 1 57)):length" ada-:dns-label admin:reserved kube-x:reserved; do
+  u=${pair%%:*}; rule=${pair##*:}
+  expect "$(page_post username-checks $SUBN "$TOK" "$u")/$(jq -r '[(.fields|join(",")), .rule]|join("/")' "$W/presp")" "400/username/$rule" "check of '$u': 400, rule $rule"
 done
 expect "$(kubectl -n $NS get accessrequestsubmission $SUBN -o jsonpath='{.status.nameChecks}')" "" "refused shapes spent no check"
 # Taken in each of the ways the page must not tell apart.
 A -X POST "$KC/admin/realms/krateo/users" -d '{"username":"e2ekc","enabled":true,"email":"kc@e2e.example.invalid","firstName":"K","lastName":"C"}'
-stub_take e2eheld name_claimed
+take_claimed e2eheld
 for u in e2ekc e2eheld; do
   expect "$(ask username-checks $SUBN "$TOK" $u)" unavailable "check of $u (taken): unavailable"
 done
-# Read once: the ticket is gone after its answer is served; an unknown ticket and a wrong token read the same.
-page_post username-checks $SUBN "$TOK" e2eada >/dev/null; T1=$(jq -r .ticket "$W/presp")
-expect "$(answer_of "$T1" "$TOK")" available "check of e2eada: available"
-expect "$(result_of "$T1" "$TOK")" expired "a ticket's answer is read once"
-WRONG=$(python3 -I -c 'import secrets; print(secrets.token_urlsafe(32)[:43])')
-page_post username-checks $SUBN "$TOK" e2eada >/dev/null; T2=$(jq -r .ticket "$W/presp")
-expect "$(result_of "$T2" "$WRONG")/$(result_of c-00000000000000000000000000000000 "$TOK")" "expired/expired" "a wrong token and an unknown ticket read the same: expired"
-expect "$(answer_of "$T2" "$TOK")" available "and the right token still reads the answer"
+# One request, one answer; the ticket is gone once its answer is served (read once).
+expect "$(ask username-checks $SUBN "$TOK" e2eada)" available "check of e2eada: available, in one response"
+expect "$(kubectl -n $NS get accessrequestconfirmations -o name | wc -l | tr -d ' ')" 0 "no ticket left once the answers are served"
+expect "$(curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d '{}' "$PAGE/results")" 404 "no results route (the page does not poll)"
 # Wrong tokens: expired, counted, never discarding the submission.
 for i in 1 2 3 4 5 6; do
   expect "$(ask username-checks $SUBN "$(python3 -I -c 'import secrets; print(secrets.token_urlsafe(32)[:43])')" e2eada)" expired "wrong token $i: expired"
@@ -514,7 +501,7 @@ kubectl -n $NS get events --field-selector reason=ConfirmationTokenMismatch -o n
 # The submit: the token is consumed only by a filed request.
 expect "$(ask confirmations $SUBN "$TOK" e2ekc)" unavailable "a submit of a taken name: unavailable"
 expect "$(kubectl -n $NS get accessrequestsubmission $SUBN -o name)" "accessrequestsubmission.identity.krateo.io/$SUBN" "it consumed nothing"
-expect "$(ask confirmations $SUBN "$TOK" e2eada)" filed "the submit of e2eada: filed"
+expect "$(ask confirmations $SUBN "$TOK" e2eada)/$(jq -c . "$W/presp")" 'filed/{"status":"filed","username":"e2eada"}' "the submit of e2eada: filed, echoing the username only"
 waitFor 30 kubectl -n $NS get accessrequest "$(arname $E_ADA)" && pass "the submitted name became an AccessRequest" || fail "no request after the submit"
 waitFor 30 sh -c "! kubectl -n $NS get accessrequestsubmission $SUBN >/dev/null 2>&1" && pass "the submission is deleted (the token is consumed)" || fail "submission still there"
 expect "$(ask username-checks $SUBN "$TOK" e2eother)/$(ask confirmations $SUBN "$TOK" e2eother)" "expired/expired" "the used link: expired, for a check and a submit"
@@ -530,9 +517,9 @@ expect "$(kubectl -n $NS get accessrequestsubmission "$(subname bot@e2e.example.
 # A pending request reserves its name; the budget; a check that cannot be made.
 E_RS=reserve@e2e.example.invalid; file_unconfirmed $E_RS e2ereserve; await_link $E_RS
 expect "$(ask username-checks "$LSUB" "$LTOK" e2eada)" unavailable "e2eada, asked for by a pending request: unavailable"
-stub_mode 503 UsernameCheckFailed
+authn_down
 expect "$(ask username-checks "$LSUB" "$LTOK" e2efresh)" retry "authn down: retry (never available)"
-stub_mode 0
+authn_up
 for i in $(seq 3 10); do ask username-checks "$LSUB" "$LTOK" "e2efresh$i" >/dev/null; done
 expect "$(kubectl -n $NS get accessrequestsubmission "$LSUB" -o jsonpath='{.status.nameChecks}')" 10 "ten checks spent"
 expect "$(ask username-checks "$LSUB" "$LTOK" e2efresh)" limit "the eleventh: limit"
@@ -603,11 +590,11 @@ step "10. Conflict at approval: names taken after they were chosen; each case wr
 # approval checks again, fail closed.
 for u in e2etaken e2ecc e2erb e2ecrb; do file "$u@e2e.example.invalid" "$u"; done
 A -X POST "$KC/admin/realms/krateo/users" -d '{"username":"e2etaken","enabled":true,"email":"other@e2e.example.invalid","firstName":"O","lastName":"T"}'
-stub_take e2ecc name_claimed # authn's verdict: an identity already holds the name
+take_claimed e2ecc # authn's verdict: an identity already holds the name (name_claimed)
 # Bindings are authn's verdict (name_bound: it lists every binding, uncached); the controller
 # reads none of its own.
-stub_take e2erb name_bound
-stub_take e2ecrb name_bound
+take_bound e2erb
+kubectl create clusterrolebinding e2e-bound-e2ecrb --clusterrole=view --user=e2ecrb >/dev/null
 for u in e2etaken e2ecc e2erb e2ecrb; do decide "$(arname "$u@e2e.example.invalid")" Approved >/dev/null; done
 for u in e2etaken e2ecc e2erb e2ecrb; do
   r=$(arname "$u@e2e.example.invalid")
@@ -620,20 +607,21 @@ expect "$(kcusers e2etaken)" 1 "the existing e2etaken user untouched (still one)
 expect "$(ar "$(arname e2ecc@e2e.example.invalid)" '{.status.conditions[?(@.type=="Ready")].message}' | grep -o 'name_claimed')" "name_claimed" "e2ecc: the Conflict names authn's reason"
 
 step "10b. the username check fails closed, visibly"
-expect "$(curl -sf $STUB/e2e/last | jq -r '[(.aud|index("authn") != null), .sub] | map(tostring) | join(" ")')" \
-  "true system:serviceaccount:krateo-system:identity-lifecycle-controller" "authn got a projected token for audience authn, from the controller's ServiceAccount"
+expect "$(kubectl -n krateo-system logs deploy/authn 2>/dev/null | grep -c '"username checked"' | awk '{print ($1>0)?"yes":"no"}')" yes "authn answered the controller's checks (its identity-free log line)"
+expect "$(kubectl -n krateo-system logs deploy/authn 2>/dev/null | grep -c 'caller not authenticated')" 0 "authn authenticated every call (projected token, audience authn)"
 E_NC=namecheck@e2e.example.invalid; RNC=$(arname $E_NC)
 file $E_NC e2enamecheck
-stub_mode 403 UsernameCheckNotAllowed
+authn_refuse
 decide "$RNC" Approved >/dev/null
 waitFor 60 sh -c "[ \"\$(kubectl -n $NS get accessrequest $RNC -o jsonpath='{.status.conditions[?(@.type==\"Ready\")].reason}')\" = NameCheckMisconfigured ]" \
   && pass "authn 403: Ready NameCheckMisconfigured" || fail "Ready: $(ar "$RNC" '{.status.conditions}')"
 expect "$(ar "$RNC" '{.status.conditions[?(@.type=="NameCheck")].reason}')" "UsernameCheckNotAllowed" "the NameCheck condition names authn's cause"
-stub_mode 503 UsernameCheckFailed
+authn_down
+authn_allow # authn is down: the controller cannot see the change until it is back
 waitFor 90 sh -c "[ \"\$(kubectl -n $NS get accessrequest $RNC -o jsonpath='{.status.conditions[?(@.type==\"Ready\")].reason}')\" = NameCheckUnavailable ]" \
   && pass "authn 503: Ready NameCheckUnavailable (distinct from a misconfigured opt-in)" || fail "Ready: $(ar "$RNC" '{.status.conditions}')"
 expect "$(kcusers e2enamecheck)/$(kcmails $E_NC)" "0/0" "fail closed: no user, no email"
-stub_mode 0
+authn_up
 waitFor 120 sh -c "[ \"\$(kubectl -n $NS get accessrequest $RNC -o jsonpath='{.status.phase}')\" = EmailQueued ]" \
   && pass "authn back: the approval proceeds (EmailQueued)" || fail "no recovery: $(ar "$RNC" '{.status.phase} {.status.conditions}')"
 expect "$(ar "$RNC" '{.status.conditions[?(@.type=="NameCheck")].status}')" "True" "NameCheck True again"
@@ -808,7 +796,7 @@ for t in $(A "$KC/admin/realms/krateo/events/config" | jq -r '.enabledEventTypes
 done
 
 step "13b. first sign-in: authn holds the name as claimed -> Onboarded"
-stub_take e2emailfail name_claimed
+take_claimed e2emailfail
 waitFor 120 sh -c "[ \"\$(kubectl -n $NS get accessrequest $RMF -o jsonpath='{.status.phase}')\" = Onboarded ]" \
   && pass "Onboarded" || fail "phase: $(ar "$RMF" '{.status.phase}')"
 

@@ -49,6 +49,37 @@ func CheckUsername(username string) error {
 	return nil
 }
 
+// The rule a refused username breaks, as the confirmation page shows it
+// (UsernameRule). The rules live here only: the page maps the rule to its
+// copy and mirrors none of them.
+const (
+	RuleLength   = "length"    // 3 to 56 characters
+	RuleCharset  = "charset"   // lowercase letters, digits and hyphens only
+	RuleDNSLabel = "dns-label" // no hyphen at the start or the end
+	RuleReserved = "reserved"  // a name or prefix the platform keeps
+)
+
+var usernameCharset = regexp.MustCompile(`^[a-z0-9-]*$`)
+
+// UsernameRule is the rule username breaks, "" when CheckUsername accepts it.
+// It is decided on the name as typed: a reserved name is reserved whatever
+// else; then its length; then any character outside the charset; anything
+// else refused is its label form (a hyphen at an end).
+func UsernameRule(username string) string {
+	err := CheckUsername(username)
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, usernames.ErrReserved):
+		return RuleReserved
+	case errors.Is(err, usernames.ErrEmpty), errors.Is(err, usernames.ErrTooLong), errors.Is(err, ErrUsernameLength):
+		return RuleLength
+	case !usernameCharset.MatchString(username):
+		return RuleCharset
+	}
+	return RuleDNSLabel
+}
+
 // The names derived from an email address: one submission and one request per
 // address while it exists. A second submission is a create the apiserver
 // refuses (AlreadyExists), and changes nothing.

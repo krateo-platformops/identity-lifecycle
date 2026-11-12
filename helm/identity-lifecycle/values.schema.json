@@ -355,22 +355,6 @@
               "type": "integer",
               "minimum": 1
             },
-            "pollRatePerMinute": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "pollBurst": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "pollGlobalRatePerMinute": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "pollGlobalBurst": {
-              "type": "integer",
-              "minimum": 1
-            },
             "tokenChecksPerMinute": {
               "type": "integer",
               "minimum": 1
@@ -378,6 +362,15 @@
             "tokenBurst": {
               "type": "integer",
               "minimum": 1
+            },
+            "holdTimeout": {
+              "type": "string",
+              "pattern": "^([0-9]+(\\.[0-9]+)?(ms|s))+$"
+            },
+            "maxHolds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1024
             },
             "ratePerMinute": {
               "type": "integer",

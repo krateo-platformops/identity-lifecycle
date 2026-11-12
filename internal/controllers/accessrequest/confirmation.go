@@ -322,7 +322,8 @@ func (r *ConfirmationReconciler) file(ctx context.Context, sub *accessrequestv1a
 			Country: sub.Spec.Country, Phone: sub.Spec.Phone, Username: username, UseCase: sub.Spec.UseCase,
 			ConsentProcessing: sub.Spec.ConsentProcessing, ConsentNewsletter: sub.Spec.ConsentNewsletter,
 			Source: sub.Spec.Source, HubSpotContactID: sub.Spec.HubSpotContactID,
-			Decision: accessrequestv1alpha1.DecisionPending,
+			SubmissionUID: string(sub.UID),
+			Decision:      accessrequestv1alpha1.DecisionPending,
 		},
 	}
 	err := r.kube.Create(ctx, ar)

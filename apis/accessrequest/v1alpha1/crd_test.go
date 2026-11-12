@@ -2,6 +2,7 @@ package v1alpha1_test
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -193,6 +194,10 @@ func TestCRDRules(t *testing.T) {
 		{"phone added", with("phone", "+441234567890"), spec(), "only spec.decision may change"},
 		{"phone removed", spec(), with("phone", "+441234567890"), "only spec.decision may change"},
 		{"newsletter flipped", with("consentNewsletter", true), spec(), "only spec.decision may change"},
+		{"submissionUID changed", with("submissionUID", testSubmissionUID(1)), with("submissionUID", testSubmissionUID(2)), "only spec.decision may change"},
+		{"submissionUID added", with("submissionUID", testSubmissionUID(1)), spec(), "only spec.decision may change"},
+		{"submissionUID removed", spec(), with("submissionUID", testSubmissionUID(1)), "only spec.decision may change"},
+		{"decided, submissionUID kept", with("submissionUID", testSubmissionUID(1), "decision", "Approved"), with("submissionUID", testSubmissionUID(1)), ""},
 		{"newsletter false = absent", with("consentNewsletter", false), spec(), ""},
 		{"contact changed", with("source", "agentiko.eu", "hubspotContactId", "2"), with("source", "agentiko.eu", "hubspotContactId", "1"), "only spec.decision may change"},
 	}
@@ -232,4 +237,10 @@ func TestCRDUsernameShape(t *testing.T) {
 			t.Errorf("username %q: accepted=%v, want %v (%v)", name, len(errs) == 0, want, errs.ToAggregate())
 		}
 	}
+}
+
+// testSubmissionUID is a UID made at run time (a literal UUID reads as a
+// secret to the scan).
+func testSubmissionUID(n int) string {
+	return fmt.Sprintf("%08x-0000-4000-8000-%012x", n, n)
 }

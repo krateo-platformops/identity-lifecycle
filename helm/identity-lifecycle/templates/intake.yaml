@@ -19,7 +19,8 @@ automountServiceAccountToken: true
 # nothing else: no get, no list (it never reads cluster state, so its answers reveal nothing).
 # It never creates an AccessRequest (the controller files one for a submitted, available
 # username) and never reads a submission. It reads a confirmation (a ticket) back only by
-# name, for the holder of its token, and deletes it once its answer is read.
+# name, for the holder of its token (the held check or submit that filed it), and deletes it
+# once its answer is read.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -101,18 +102,14 @@ spec:
               value: {{ $in.pageGlobalRatePerMinute | quote }}
             - name: IDENTITY_LIFECYCLE_INTAKE_PAGE_GLOBAL_BURST
               value: {{ $in.pageGlobalBurst | quote }}
-            - name: IDENTITY_LIFECYCLE_INTAKE_POLL_RATE_PER_MINUTE
-              value: {{ $in.pollRatePerMinute | quote }}
-            - name: IDENTITY_LIFECYCLE_INTAKE_POLL_BURST
-              value: {{ $in.pollBurst | quote }}
-            - name: IDENTITY_LIFECYCLE_INTAKE_POLL_GLOBAL_RATE_PER_MINUTE
-              value: {{ $in.pollGlobalRatePerMinute | quote }}
-            - name: IDENTITY_LIFECYCLE_INTAKE_POLL_GLOBAL_BURST
-              value: {{ $in.pollGlobalBurst | quote }}
             - name: IDENTITY_LIFECYCLE_INTAKE_TOKEN_CHECKS_PER_MINUTE
               value: {{ $in.tokenChecksPerMinute | quote }}
             - name: IDENTITY_LIFECYCLE_INTAKE_TOKEN_BURST
               value: {{ $in.tokenBurst | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_HOLD_TIMEOUT
+              value: {{ $in.holdTimeout | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_MAX_HOLDS
+              value: {{ $in.maxHolds | quote }}
             - name: IDENTITY_LIFECYCLE_INTAKE_METRICS_LISTEN
               value: ":9090"
             - name: IDENTITY_LIFECYCLE_INTAKE_MAX_BODY_BYTES

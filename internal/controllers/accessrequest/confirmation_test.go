@@ -127,9 +127,23 @@ func TestChoosingAUsernameFilesTheRequest(t *testing.T) {
 			t.Fatal("the controller's own row carries no session.id")
 		}
 	}
-	if got := at.Pick(recs, auditActionRequestCreate, "create", audit.OutcomeSuccess); len(got) != 1 ||
-		at.Attrs(got[0])[audit.KeyAffectedUser] != "ada" {
-		t.Fatal("one request-create row, for the chosen name")
+	// The link between the two halves of the trail: the request records its
+	// submission's UID, and the row that created it has cause_ref = the
+	// submission and object_ref = the request.
+	if ar.Spec.SubmissionUID == "" || ar.Spec.SubmissionUID != string(sub.UID) {
+		t.Fatalf("spec.submissionUID %q, want the submission's UID %q", ar.Spec.SubmissionUID, sub.UID)
+	}
+	created := at.Pick(recs, auditActionRequestCreate, "create", audit.OutcomeSuccess)
+	if len(created) != 1 {
+		t.Fatalf("one request-create row, got %d", len(created))
+	}
+	a := at.Attrs(created[0])
+	if a[audit.KeyAffectedUser] != "ada" ||
+		a[audit.KeyCauseResource] != accessrequestv1alpha1.AccessRequestSubmissionResource || a[audit.KeyCauseName] != sub.Name ||
+		a[audit.KeyCauseUID] != string(sub.UID) ||
+		a[audit.KeyObjectResource] != accessrequestv1alpha1.AccessRequestResource || a[audit.KeyObjectName] != ar.Name ||
+		a[audit.KeyObjectUID] == "" || a[audit.KeyObjectUID] != string(ar.UID) {
+		t.Fatalf("the create row: cause_ref the submission, object_ref the request: %v", a)
 	}
 	for _, r := range recs {
 		for _, v := range at.Attrs(r) {

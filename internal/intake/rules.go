@@ -17,6 +17,9 @@ import (
 // and only to the holder of a live confirmation link.
 type UsernameRules interface {
 	Check(username string) error
+	// Rule is the rule a refused username breaks (naming.Rule*), "" when
+	// Check accepts it.
+	Rule(username string) string
 }
 
 // platformRules are naming.CheckUsername: authn's static rules
@@ -28,6 +31,8 @@ type platformRules struct{}
 var DefaultUsernameRules UsernameRules = platformRules{}
 
 func (platformRules) Check(username string) error { return naming.CheckUsername(username) }
+
+func (platformRules) Rule(username string) string { return naming.UsernameRule(username) }
 
 // Field limits, the CRD's.
 const (

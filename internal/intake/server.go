@@ -1,8 +1,8 @@
 // Package intake is the public access-request intake. It validates the
 // form's static rules and files an AccessRequestSubmission in one namespace;
 // on the confirmation page it files AccessRequestConfirmations (a username
-// check, or the final submit) and reads their answers back for the holder of
-// the token. Its ServiceAccount may create submissions, and create, get and
+// check, or the final submit) and holds the request until the controller has
+// answered it. Its ServiceAccount may create submissions, and create, get and
 // delete confirmations, there: nothing else. It never reads a submission and
 // never calls authn or the identity provider, so its answers reveal nothing
 // about who exists: every valid, duplicate or honeypot form gets the same 202
@@ -12,7 +12,6 @@
 //	POST /request-access/api/v1/hubspot           the HubSpot workflow webhook (signed)
 //	POST /request-access/api/v1/username-checks   check a username (the link's token)
 //	POST /request-access/api/v1/confirmations     submit the chosen username
-//	POST /request-access/api/v1/results           a ticket's answer
 //
 // No CORS headers are ever sent: a cross-origin browser request fails its
 // preflight.
@@ -44,7 +43,6 @@ const (
 	PathHubSpot  = "/request-access/api/v1/hubspot"
 	PathChecks   = "/request-access/api/v1/username-checks"
 	PathSubmit   = "/request-access/api/v1/confirmations"
-	PathResults  = "/request-access/api/v1/results"
 	PathHealth   = "/healthz"
 )
 
@@ -89,12 +87,12 @@ type Config struct {
 	PageBurst               int
 	PageGlobalRatePerMinute float64
 	PageGlobalBurst         int
-	// PollRatePerMinute and PollBurst size the per-client bucket of the
-	// results route (the page polls), PollGlobal* its shared one.
-	PollRatePerMinute       float64
-	PollBurst               int
-	PollGlobalRatePerMinute float64
-	PollGlobalBurst         int
+	// HoldTimeout is how long a check or a submit waits for the
+	// controller's answer (then retry); HoldInterval how often it re-reads
+	// its ticket; MaxHolds how many a pod holds at once (then 503).
+	HoldTimeout  time.Duration
+	HoldInterval time.Duration
+	MaxHolds     int
 	// TokenChecksPerMinute and TokenBurst size a per-token bucket on the
 	// checks: best effort (per replica); the controller's persisted budget
 	// is the real gate.
@@ -118,8 +116,8 @@ type Server struct {
 	kube    Kube
 	form    bucketPair // the forms
 	page    bucketPair // checks and submits
-	poll    bucketPair // results
 	token   *limiter   // per token, on the checks
+	holds   chan struct{}
 	metrics *Metrics
 	log     func(msg string, kv ...any)
 	warn    func(msg string, kv ...any)
@@ -166,10 +164,13 @@ func New(cfg Config, kube Kube, log func(msg string, kv ...any)) *Server {
 	cfg.PageBurst = orDefault(cfg.PageBurst, 10)
 	cfg.PageGlobalRatePerMinute = orDefault(cfg.PageGlobalRatePerMinute, 120)
 	cfg.PageGlobalBurst = orDefault(cfg.PageGlobalBurst, 60)
-	cfg.PollRatePerMinute = orDefault(cfg.PollRatePerMinute, 240)
-	cfg.PollBurst = orDefault(cfg.PollBurst, 40)
-	cfg.PollGlobalRatePerMinute = orDefault(cfg.PollGlobalRatePerMinute, 1200)
-	cfg.PollGlobalBurst = orDefault(cfg.PollGlobalBurst, 200)
+	if cfg.HoldTimeout <= 0 {
+		cfg.HoldTimeout = DefaultHoldTimeout
+	}
+	if cfg.HoldInterval <= 0 {
+		cfg.HoldInterval = DefaultHoldInterval
+	}
+	cfg.MaxHolds = orDefault(cfg.MaxHolds, DefaultMaxHolds)
 	cfg.TokenChecksPerMinute = orDefault(cfg.TokenChecksPerMinute, 10)
 	cfg.TokenBurst = orDefault(cfg.TokenBurst, 10)
 	if cfg.Rules == nil {
@@ -182,8 +183,8 @@ func New(cfg Config, kube Kube, log func(msg string, kv ...any)) *Server {
 		cfg: cfg, kube: kube,
 		form:    newPair(cfg.RatePerMinute, cfg.Burst, cfg.GlobalRatePerMinute, cfg.GlobalBurst),
 		page:    newPair(cfg.PageRatePerMinute, cfg.PageBurst, cfg.PageGlobalRatePerMinute, cfg.PageGlobalBurst),
-		poll:    newPair(cfg.PollRatePerMinute, cfg.PollBurst, cfg.PollGlobalRatePerMinute, cfg.PollGlobalBurst),
 		token:   newLimiter(cfg.TokenChecksPerMinute, cfg.TokenBurst),
+		holds:   make(chan struct{}, cfg.MaxHolds),
 		metrics: NewMetrics(), log: log,
 	}
 }
@@ -202,8 +203,6 @@ func route(path string) string {
 		return "check"
 	case PathSubmit:
 		return "submit"
-	case PathResults:
-		return "result"
 	case PathHealth:
 		return "health"
 	}
@@ -230,8 +229,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.guard(w, r, s.page, s.check)
 	case PathSubmit:
 		s.guard(w, r, s.page, s.submit)
-	case PathResults:
-		s.guard(w, r, s.poll, s.result)
 	case PathHubSpot:
 		if !s.webhookEnabled() {
 			s.reply(w, http.StatusNotFound, bodyNotFound)

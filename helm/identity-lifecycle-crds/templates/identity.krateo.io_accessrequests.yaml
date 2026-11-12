@@ -139,6 +139,14 @@ spec:
                 - agentiko.eu
                 - portal
                 type: string
+              submissionUID:
+                description: |-
+                  SubmissionUID is the UID of the AccessRequestSubmission this request was
+                  filed from: the link between the audit trail before the request existed
+                  (session.id and cause_ref = the submission) and after (the request's
+                  UID). Set by the controller at creation; immutable.
+                pattern: ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$
+                type: string
               useCase:
                 description: 'UseCase: what the requester wants to do with the platform.'
                 maxLength: 2000
@@ -176,6 +184,8 @@ spec:
                 == has(oldSelf.hubspotContactId) && (!has(self.hubspotContactId) ||
                 self.hubspotContactId == oldSelf.hubspotContactId) && (has(self.consentNewsletter)
                 && self.consentNewsletter) == (has(oldSelf.consentNewsletter) && oldSelf.consentNewsletter)
+                && has(self.submissionUID) == has(oldSelf.submissionUID) && (!has(self.submissionUID)
+                || self.submissionUID == oldSelf.submissionUID)
           status:
             description: |-
               An AccessRequestStatus is the observed state of an AccessRequest. Every

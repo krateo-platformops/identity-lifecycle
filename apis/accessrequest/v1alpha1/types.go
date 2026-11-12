@@ -133,7 +133,7 @@ const (
 // public intake (never by the requester directly). Every field but decision
 // is immutable.
 // +kubebuilder:validation:XValidation:rule="self.source != 'agentiko.eu' || has(self.hubspotContactId)",message="hubspotContactId is required for source agentiko.eu"
-// +kubebuilder:validation:XValidation:rule="self.firstName == oldSelf.firstName && self.lastName == oldSelf.lastName && self.email == oldSelf.email && self.company == oldSelf.company && self.country == oldSelf.country && self.username == oldSelf.username && self.useCase == oldSelf.useCase && self.consentProcessing == oldSelf.consentProcessing && self.source == oldSelf.source && has(self.phone) == has(oldSelf.phone) && (!has(self.phone) || self.phone == oldSelf.phone) && has(self.hubspotContactId) == has(oldSelf.hubspotContactId) && (!has(self.hubspotContactId) || self.hubspotContactId == oldSelf.hubspotContactId) && (has(self.consentNewsletter) && self.consentNewsletter) == (has(oldSelf.consentNewsletter) && oldSelf.consentNewsletter)",message="only spec.decision may change"
+// +kubebuilder:validation:XValidation:rule="self.firstName == oldSelf.firstName && self.lastName == oldSelf.lastName && self.email == oldSelf.email && self.company == oldSelf.company && self.country == oldSelf.country && self.username == oldSelf.username && self.useCase == oldSelf.useCase && self.consentProcessing == oldSelf.consentProcessing && self.source == oldSelf.source && has(self.phone) == has(oldSelf.phone) && (!has(self.phone) || self.phone == oldSelf.phone) && has(self.hubspotContactId) == has(oldSelf.hubspotContactId) && (!has(self.hubspotContactId) || self.hubspotContactId == oldSelf.hubspotContactId) && (has(self.consentNewsletter) && self.consentNewsletter) == (has(oldSelf.consentNewsletter) && oldSelf.consentNewsletter) && has(self.submissionUID) == has(oldSelf.submissionUID) && (!has(self.submissionUID) || self.submissionUID == oldSelf.submissionUID)",message="only spec.decision may change"
 type AccessRequestSpec struct {
 	// FirstName of the requester.
 	// +kubebuilder:validation:MinLength=1
@@ -194,6 +194,14 @@ type AccessRequestSpec struct {
 	// +optional
 	// +kubebuilder:validation:Pattern=`^[0-9]{1,20}$`
 	HubSpotContactID string `json:"hubspotContactId,omitempty"`
+
+	// SubmissionUID is the UID of the AccessRequestSubmission this request was
+	// filed from: the link between the audit trail before the request existed
+	// (session.id and cause_ref = the submission) and after (the request's
+	// UID). Set by the controller at creation; immutable.
+	// +optional
+	// +kubebuilder:validation:Pattern=`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`
+	SubmissionUID string `json:"submissionUID,omitempty"`
 
 	// Decision: the administrator's decision, the only field an
 	// administrator patches. It never goes back to Pending.

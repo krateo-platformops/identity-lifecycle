@@ -39,10 +39,8 @@ func Main(args []string, build string) int {
 	pageBurst := fs.Int("page-burst", env.Int(envPrefix+"PAGE_BURST", 10), "Burst of checks and submits per client IP.")
 	pageGlobalPerMinute := fs.Int("page-global-rate-per-minute", env.Int(envPrefix+"PAGE_GLOBAL_RATE_PER_MINUTE", 120), "Checks and submits per minute across all clients.")
 	pageGlobalBurst := fs.Int("page-global-burst", env.Int(envPrefix+"PAGE_GLOBAL_BURST", 60), "Burst of checks and submits across all clients.")
-	pollPerMinute := fs.Int("poll-rate-per-minute", env.Int(envPrefix+"POLL_RATE_PER_MINUTE", 240), "Result polls per minute per client IP.")
-	pollBurst := fs.Int("poll-burst", env.Int(envPrefix+"POLL_BURST", 40), "Burst of result polls per client IP.")
-	pollGlobalPerMinute := fs.Int("poll-global-rate-per-minute", env.Int(envPrefix+"POLL_GLOBAL_RATE_PER_MINUTE", 1200), "Result polls per minute across all clients.")
-	pollGlobalBurst := fs.Int("poll-global-burst", env.Int(envPrefix+"POLL_GLOBAL_BURST", 200), "Burst of result polls across all clients.")
+	holdTimeout := fs.Duration("hold-timeout", env.Duration(envPrefix+"HOLD_TIMEOUT", DefaultHoldTimeout), "How long a check or a submit waits for the controller's answer (then retry); at most 10s.")
+	maxHolds := fs.Int("max-holds", env.Int(envPrefix+"MAX_HOLDS", DefaultMaxHolds), "Checks and submits held at once by this pod (then 503).")
 	tokenPerMinute := fs.Int("token-checks-per-minute", env.Int(envPrefix+"TOKEN_CHECKS_PER_MINUTE", 10), "Username checks per minute per link token (best effort; the controller's budget is the gate).")
 	tokenBurst := fs.Int("token-burst", env.Int(envPrefix+"TOKEN_BURST", 10), "Burst of username checks per link token.")
 	metricsListen := fs.String("metrics-listen", env.String(envPrefix+"METRICS_LISTEN", ":9090"), "Address of the metrics listener (never routed publicly).")
@@ -63,6 +61,11 @@ func Main(args []string, build string) int {
 	}
 	logger := slog.New(logging.NewOTelHandler(level, os.Stderr, "Identity Lifecycle Intake"))
 
+	// A hold must end well before the server's write timeout (15s).
+	if *holdTimeout <= 0 || *holdTimeout > 10*time.Second {
+		logger.Error("hold-timeout must be in (0, 10s]")
+		return 2
+	}
 	nets, err := parseCIDRs(*trusted)
 	if err != nil {
 		logger.Error("Invalid trusted proxies", "error", err.Error())
@@ -114,10 +117,8 @@ func Main(args []string, build string) int {
 		PageBurst:               *pageBurst,
 		PageGlobalRatePerMinute: float64(*pageGlobalPerMinute),
 		PageGlobalBurst:         *pageGlobalBurst,
-		PollRatePerMinute:       float64(*pollPerMinute),
-		PollBurst:               *pollBurst,
-		PollGlobalRatePerMinute: float64(*pollGlobalPerMinute),
-		PollGlobalBurst:         *pollGlobalBurst,
+		HoldTimeout:             *holdTimeout,
+		MaxHolds:                *maxHolds,
 		TokenChecksPerMinute:    float64(*tokenPerMinute),
 		TokenBurst:              *tokenBurst,
 		TrustedProxies:          nets,

@@ -24,6 +24,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
+	"k8s.io/apimachinery/pkg/util/uuid"
+
 	"go.opentelemetry.io/otel/propagation"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -127,6 +129,13 @@ func newSubHarness(t *testing.T, objs ...client.Object) *subHarness {
 			&accessrequestv1alpha1.AccessRequestConfirmation{}).
 		WithObjects(append([]client.Object{sub, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: testNamespace}}}, objs...)...).
 		WithInterceptorFuncs(interceptor.Funcs{
+			// The apiserver gives every created object a UID; the fake client does not.
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if obj.GetUID() == "" {
+					obj.SetUID(uuid.NewUUID())
+				}
+				return c.Create(ctx, obj, opts...)
+			},
 			SubResourceUpdate: func(ctx context.Context, c client.Client, s string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
 				if _, ok := obj.(*accessrequestv1alpha1.AccessRequestConfirmation); ok && h.failConfirmationStatus {
 					return errors.New("injected: confirmation status write failed")

@@ -7,8 +7,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
@@ -26,194 +29,235 @@ func linkBody(token, username string) map[string]string {
 	return map[string]string{"submission": testSub, "token": token, "username": username}
 }
 
-func (f *fixture) ticket(w *httptest.ResponseRecorder) string {
-	f.t.Helper()
-	if w.Code != http.StatusAccepted {
-		f.t.Fatalf("want 202, got %d %s", w.Code, w.Body.String())
-	}
-	var out map[string]string
-	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || !ticketPattern.MatchString(out["ticket"]) || len(out) != 1 {
-		f.t.Fatalf("want {ticket}, got %s", w.Body.String())
-	}
-	return out["ticket"]
+func answering(result string) func(*accessrequestv1alpha1.AccessRequestConfirmation) string {
+	return func(*accessrequestv1alpha1.AccessRequestConfirmation) string { return result }
 }
 
-func (f *fixture) confirmation(ticket string) (*accessrequestv1alpha1.AccessRequestConfirmation, bool) {
-	c := &accessrequestv1alpha1.AccessRequestConfirmation{}
-	err := f.kube.Get(context.Background(), client.ObjectKey{Namespace: testNS, Name: ticket}, c)
-	return c, err == nil
-}
-
-func (f *fixture) answerTicket(ticket, result string) {
-	f.t.Helper()
-	c, ok := f.confirmation(ticket)
-	if !ok {
-		f.t.Fatal("no confirmation")
-	}
-	c.Status.Result = result
-	if err := f.kube.Status().Update(context.Background(), c); err != nil {
-		f.t.Fatal(err)
-	}
-}
-
-func (f *fixture) status(ticket, token string) (int, string) {
-	f.t.Helper()
-	w := f.post(PathResults, map[string]string{"ticket": ticket, "token": token}, nil)
-	assertNoCORS(f.t, w)
-	return w.Code, w.Body.String()
-}
-
-// A check and a submit each file one confirmation under a random ticket:
-// the submission, the token's SHA-256 (never the token), the username.
-func TestCheckAndSubmitFileATicket(t *testing.T) {
-	f := newFixture(t)
-	tok := testToken('A')
-	for _, c := range []struct {
-		path  string
-		final bool
-	}{{PathChecks, false}, {PathSubmit, true}} {
-		w := f.post(c.path, linkBody(tok, " ada "), nil)
-		assertNoCORS(t, w)
-		ticket := f.ticket(w)
-		conf, ok := f.confirmation(ticket)
-		if !ok {
-			t.Fatalf("%s: no confirmation under the ticket", c.path)
-		}
-		if conf.Spec.Submission != testSub || conf.Spec.TokenHash != tokenHash(tok) || conf.Spec.Username != "ada" || conf.Spec.Final != c.final {
-			t.Fatalf("%s: spec %+v", c.path, conf.Spec)
-		}
-		raw, _ := json.Marshal(conf)
-		if bytes.Contains(raw, []byte(tok)) {
-			t.Fatalf("%s: the token itself was stored", c.path)
-		}
-	}
-	a := f.ticket(f.post(PathChecks, linkBody(tok, "ada"), nil))
-	b := f.ticket(f.post(PathChecks, linkBody(tok, "ada"), nil))
-	if a == b {
-		t.Fatal("two checks, one ticket")
-	}
-}
-
-// A username that breaks the static rules is a 400 naming the field, and
-// nothing is filed (the rules are public; they cost no check). So is a
-// malformed link.
-func TestCheckRefusesWhatTheRulesRefuse(t *testing.T) {
-	f := newFixture(t)
-	tok := testToken('B')
-	for _, name := range []string{"Admin", "kube-system", "admin", "ab", strings.Repeat("a", 57), "a_b", "krateo:x", ""} {
-		for _, path := range []string{PathChecks, PathSubmit} {
-			w := f.post(path, linkBody(tok, name), nil)
-			if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), `"username"`) {
-				t.Fatalf("%s %q: want 400 naming username, got %d %s", path, name, w.Code, w.Body.String())
-			}
-		}
-	}
-	for name, body := range map[string]any{
-		"submission": map[string]string{"submission": "ar-x", "token": tok, "username": "ada"},
-		"token":      map[string]string{"submission": testSub, "token": "short", "username": "ada"},
-		"body":       `{"submission":"x","token":"y","username":"ada","extra":1}`,
-	} {
-		w := f.post(PathChecks, body, nil)
-		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), `"`+name+`"`) {
-			t.Fatalf("%s: want 400 naming it, got %d %s", name, w.Code, w.Body.String())
-		}
-	}
+func (f *fixture) confirmations() []accessrequestv1alpha1.AccessRequestConfirmation {
 	l := &accessrequestv1alpha1.AccessRequestConfirmationList{}
 	_ = f.kube.List(context.Background(), l)
-	if len(l.Items) != 0 {
-		t.Fatalf("a refused check filed %d confirmation(s)", len(l.Items))
-	}
+	return l.Items
 }
 
-// The results route answers a ticket for the holder of its token only: an
-// unknown ticket and a wrong token are the same Expired, byte for byte. A
-// final answer is read once.
-func TestResultsAnswerTheTokenHolderOnce(t *testing.T) {
+// A check is held until the controller answers it, then answered 200
+// {status} in one response, and its ticket deleted. The ticket holds the
+// submission, the token's SHA-256 (never the token) and the username.
+func TestCheckIsHeldUntilAnswered(t *testing.T) {
 	f := newFixture(t)
-	tok := testToken('C')
-	ticket := f.ticket(f.post(PathChecks, linkBody(tok, "ada"), nil))
-
-	code, pending := f.status(ticket, tok)
-	if code != http.StatusOK || pending != `{"status":"pending"}`+"\n" {
-		t.Fatalf("unanswered: got %d %s", code, pending)
+	tok := testToken('A')
+	var seen *accessrequestv1alpha1.AccessRequestConfirmation
+	f.controller = func(c *accessrequestv1alpha1.AccessRequestConfirmation) string {
+		seen = c
+		return accessrequestv1alpha1.ResultAvailable
 	}
-	if _, ok := f.confirmation(ticket); !ok {
-		t.Fatal("a pending ticket must stay")
+	w := f.post(PathChecks, linkBody(tok, " ada "), nil)
+	assertNoCORS(t, w)
+	if w.Code != http.StatusOK || w.Body.String() != `{"status":"available"}`+"\n" {
+		t.Fatalf("want 200 available, got %d %s", w.Code, w.Body.String())
 	}
-	_, unknown := f.status(TicketPrefix+strings.Repeat("0", 32), tok)
-	_, wrong := f.status(ticket, testToken('D'))
-	if unknown != `{"status":"expired"}`+"\n" || wrong != unknown {
-		t.Fatalf("unknown ticket %q and wrong token %q must be the same expired", unknown, wrong)
+	if seen == nil || seen.Spec.Submission != testSub || seen.Spec.TokenHash != tokenHash(tok) || seen.Spec.Username != "ada" ||
+		seen.Spec.Final || !strings.HasPrefix(seen.Name, TicketPrefix) || len(seen.Name) != len(TicketPrefix)+32 {
+		t.Fatalf("ticket %+v", seen)
 	}
-
-	f.answerTicket(ticket, accessrequestv1alpha1.ResultAvailable)
-	if _, wrong := f.status(ticket, testToken('D')); wrong != unknown {
-		t.Fatal("an answered ticket with a wrong token must still be expired")
+	raw, _ := json.Marshal(seen)
+	if bytes.Contains(raw, []byte(tok)) {
+		t.Fatal("the token itself was stored")
 	}
-	if _, ok := f.confirmation(ticket); !ok {
-		t.Fatal("a wrong token's read must not delete the ticket")
-	}
-	if _, got := f.status(ticket, tok); got != `{"status":"available"}`+"\n" {
-		t.Fatalf("want available, got %s", got)
-	}
-	if _, ok := f.confirmation(ticket); ok {
-		t.Fatal("an answered ticket is deleted once read")
-	}
-	if _, again := f.status(ticket, tok); again != unknown {
-		t.Fatalf("a second read: want expired, got %s", again)
+	if n := len(f.confirmations()); n != 0 {
+		t.Fatalf("an answered ticket is deleted once read, %d left", n)
 	}
 }
 
-// Every controller result maps to one closed-set status.
-func TestResultsMapEveryResult(t *testing.T) {
+// The final submit is its own route; Filed echoes the username, and only it.
+func TestSubmitEchoesTheFiledUsername(t *testing.T) {
+	f := newFixture(t)
+	var final bool
+	f.controller = func(c *accessrequestv1alpha1.AccessRequestConfirmation) string {
+		final = c.Spec.Final
+		return accessrequestv1alpha1.ResultFiled
+	}
+	w := f.post(PathSubmit, linkBody(testToken('B'), "ada"), nil)
+	if w.Code != http.StatusOK || w.Body.String() != `{"status":"filed","username":"ada"}`+"\n" || !final {
+		t.Fatalf("want 200 filed+username from a final ticket, got %d %s (final %v)", w.Code, w.Body.String(), final)
+	}
+	f.controller = answering(accessrequestv1alpha1.ResultUnavailable)
+	if w := f.post(PathSubmit, linkBody(testToken('B'), "ada"), nil); strings.Contains(w.Body.String(), "username") {
+		t.Fatalf("only filed echoes the name: %s", w.Body.String())
+	}
+}
+
+// Every controller result maps to one closed-set status; only filed adds the username.
+func TestEveryResultMaps(t *testing.T) {
 	for result, want := range map[string]string{
-		accessrequestv1alpha1.ResultAvailable:   StatusAvailable,
-		accessrequestv1alpha1.ResultUnavailable: StatusUnavailable,
-		accessrequestv1alpha1.ResultLimit:       StatusLimit,
-		accessrequestv1alpha1.ResultExpired:     StatusExpired,
-		accessrequestv1alpha1.ResultRetry:       StatusRetry,
-		accessrequestv1alpha1.ResultFiled:       StatusFiled,
+		accessrequestv1alpha1.ResultAvailable:   `{"status":"available"}`,
+		accessrequestv1alpha1.ResultUnavailable: `{"status":"unavailable"}`,
+		accessrequestv1alpha1.ResultLimit:       `{"status":"limit"}`,
+		accessrequestv1alpha1.ResultExpired:     `{"status":"expired"}`,
+		accessrequestv1alpha1.ResultRetry:       `{"status":"retry"}`,
+		accessrequestv1alpha1.ResultFiled:       `{"status":"filed","username":"ada"}`,
 	} {
 		f := newFixture(t)
-		tok := testToken('E')
-		ticket := f.ticket(f.post(PathSubmit, linkBody(tok, "ada"), nil))
-		f.answerTicket(ticket, result)
-		if _, got := f.status(ticket, tok); got != `{"status":"`+want+`"}`+"\n" {
+		f.controller = answering(result)
+		if got := f.post(PathSubmit, linkBody(testToken('C'), "ada"), nil).Body.String(); got != want+"\n" {
 			t.Fatalf("%s: want %s, got %s", result, want, got)
 		}
 	}
 }
 
+// No answer by the deadline: 200 retry, and the ticket is left to the
+// controller's TTL.
+func TestHoldDeadlineIsRetry(t *testing.T) {
+	f := newFixture(t, func(c *Config) { c.HoldTimeout = 150 * time.Millisecond })
+	start := time.Now()
+	w := f.post(PathChecks, linkBody(testToken('D'), "ada"), nil)
+	if w.Code != http.StatusOK || w.Body.String() != `{"status":"retry"}`+"\n" {
+		t.Fatalf("want 200 retry, got %d %s", w.Code, w.Body.String())
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("held %v past a 150ms deadline", d)
+	}
+	if n := len(f.confirmations()); n != 1 {
+		t.Fatalf("the unanswered ticket stays for the TTL, got %d", n)
+	}
+	if n := testutil.ToFloat64(f.srv.Metrics().holdTimeouts); n != 1 {
+		t.Fatalf("hold timeouts %v, want 1", n)
+	}
+}
+
+// Holds are bounded per pod: past MaxHolds a check is 503, and nothing filed.
+func TestHoldsAreBounded(t *testing.T) {
+	f := newFixture(t, func(c *Config) { c.MaxHolds, c.HoldTimeout = 2, 400*time.Millisecond })
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); f.post(PathChecks, linkBody(testToken('E'), "ada"), nil) }()
+	}
+	deadline := time.Now().Add(time.Second)
+	for len(f.srv.holds) < 2 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	w := f.post(PathSubmit, linkBody(testToken('F'), "ada"), nil)
+	if w.Code != http.StatusServiceUnavailable || !bytes.Equal(w.Body.Bytes(), bodyUnavailable) {
+		t.Fatalf("a third hold: want 503, got %d %s", w.Code, w.Body.String())
+	}
+	if n := testutil.ToFloat64(f.srv.Metrics().unavailable.WithLabelValues("submit", "holds")); n != 1 {
+		t.Fatalf("refused holds counted %v", n)
+	}
+	wg.Wait()
+	if n := len(f.confirmations()); n != 2 {
+		t.Fatalf("the refused hold filed something: %d tickets", n)
+	}
+}
+
+// A ticket is deleted only after a read with the token whose hash it holds:
+// a wrong token deletes nothing, and reads expired.
+func TestSettleDeletesOnlyForTheTokenHolder(t *testing.T) {
+	f := newFixture(t)
+	c := &accessrequestv1alpha1.AccessRequestConfirmation{}
+	c.Name, c.Namespace = TicketPrefix+strings.Repeat("ab", 16), testNS
+	c.Spec = accessrequestv1alpha1.AccessRequestConfirmationSpec{Submission: testSub, TokenHash: tokenHash(testToken('G')), Username: "ada"}
+	if err := f.kube.Create(context.Background(), c); err != nil {
+		t.Fatal(err)
+	}
+	c.Status.Result = accessrequestv1alpha1.ResultAvailable
+	if err := f.kube.Status().Update(context.Background(), c); err != nil {
+		t.Fatal(err)
+	}
+	if st, _, done := f.srv.settle(context.Background(), c.Name, tokenHash(testToken('H'))); !done || st != StatusExpired {
+		t.Fatalf("a wrong token: want expired, got %s %v", st, done)
+	}
+	if f.deletes.Load() != 0 || len(f.confirmations()) != 1 {
+		t.Fatal("a wrong token deleted the ticket")
+	}
+	if st, _, done := f.srv.settle(context.Background(), c.Name, tokenHash(testToken('G'))); !done || st != StatusAvailable {
+		t.Fatalf("the token holder: got %s %v", st, done)
+	}
+	if len(f.confirmations()) != 0 {
+		t.Fatal("the holder's read deletes it")
+	}
+}
+
+// A username that breaks the rules is a 400 naming the field and the rule;
+// nothing is filed and no check is spent. A malformed link is a 400 too.
+func TestRefusedShapesNameTheRule(t *testing.T) {
+	f := newFixture(t)
+	f.controller = answering(accessrequestv1alpha1.ResultAvailable)
+	tok := testToken('I')
+	for name, rule := range map[string]string{
+		"": "length", "ab": "length", strings.Repeat("a", 57): "length",
+		"Ada": "charset", "a_b": "charset", "krateo:x": "charset",
+		"ada-": "dns-label", "-ada": "dns-label",
+		"admin": "reserved", "kube-system": "reserved", "system-x": "reserved",
+	} {
+		for _, path := range []string{PathChecks, PathSubmit} {
+			w := f.post(path, linkBody(tok, name), nil)
+			var out struct {
+				Error  string   `json:"error"`
+				Fields []string `json:"fields"`
+				Rule   string   `json:"rule"`
+			}
+			_ = json.Unmarshal(w.Body.Bytes(), &out)
+			if w.Code != http.StatusBadRequest || out.Error == "" || len(out.Fields) != 1 || out.Fields[0] != "username" || out.Rule != rule {
+				t.Fatalf("%s %q: want 400 {error, fields:[username], rule:%s}, got %d %s", path, name, rule, w.Code, w.Body.String())
+			}
+		}
+	}
+	for field, body := range map[string]any{
+		"submission": map[string]string{"submission": "ar-x", "token": tok, "username": "ada"},
+		"token":      map[string]string{"submission": testSub, "token": "short", "username": "ada"},
+		"body":       `{"submission":"x","token":"y","username":"ada","final":true}`,
+	} {
+		w := f.post(PathChecks, body, nil)
+		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), `"`+field+`"`) {
+			t.Fatalf("%s: want 400 naming it, got %d %s", field, w.Code, w.Body.String())
+		}
+	}
+	if n := len(f.confirmations()); n != 0 {
+		t.Fatalf("a refused request filed %d ticket(s)", n)
+	}
+	if w := f.post("/request-access/api/v1/results", map[string]string{"ticket": "c-x", "token": tok}, nil); w.Code != http.StatusNotFound {
+		t.Fatalf("no results route: want 404, got %d", w.Code)
+	}
+}
+
 // The per-token bucket limits one link's checks (best effort; the
-// controller's budget is the gate); another link, and the final submit, are
-// not limited by it.
+// controller's budget is the gate); another link, and the submit, are not
+// limited by it.
 func TestChecksArePerTokenLimited(t *testing.T) {
 	f := newFixture(t, func(c *Config) { c.TokenChecksPerMinute, c.TokenBurst = 1, 3 })
-	tok := testToken('F')
+	f.controller = answering(accessrequestv1alpha1.ResultAvailable)
+	tok := testToken('J')
 	for i := 0; i < 3; i++ {
-		f.ticket(f.post(PathChecks, linkBody(tok, "ada"), nil))
+		if w := f.post(PathChecks, linkBody(tok, "ada"), nil); w.Code != http.StatusOK {
+			t.Fatalf("check %d: %d", i, w.Code)
+		}
 	}
 	if w := f.post(PathChecks, linkBody(tok, "ada"), nil); w.Code != http.StatusTooManyRequests {
 		t.Fatalf("the 4th check of one token: want 429, got %d", w.Code)
 	}
-	f.ticket(f.post(PathChecks, linkBody(testToken('G'), "ada"), nil))
-	f.ticket(f.post(PathSubmit, linkBody(tok, "ada"), nil))
+	if w := f.post(PathChecks, linkBody(testToken('K'), "ada"), nil); w.Code != http.StatusOK {
+		t.Fatalf("another token: %d", w.Code)
+	}
+	if w := f.post(PathSubmit, linkBody(tok, "ada"), nil); w.Code != http.StatusOK {
+		t.Fatalf("the submit: %d", w.Code)
+	}
 }
 
-// The page's routes, the polls and the forms draw separate buckets: polling
-// never spends a client's checks, nor its form filings.
-func TestPageAndPollBucketsAreSeparate(t *testing.T) {
+// The page's routes and the forms draw separate buckets.
+func TestPageBucketsAreSeparate(t *testing.T) {
 	f := newFixture(t, func(c *Config) { c.PageRatePerMinute, c.PageBurst = 1, 2 })
-	tok := testToken('H')
-	ticket := f.ticket(f.post(PathChecks, linkBody(tok, "ada"), nil))
-	for i := 0; i < 20; i++ {
-		if code, _ := f.status(ticket, tok); code != http.StatusOK {
-			t.Fatalf("poll %d: got %d", i, code)
+	f.controller = answering(accessrequestv1alpha1.ResultAvailable)
+	tok := testToken('L')
+	for i := 0; i < 2; i++ {
+		if w := f.post(PathChecks, linkBody(tok, "ada"), nil); w.Code != http.StatusOK {
+			t.Fatalf("check %d: %d", i, w.Code)
 		}
 	}
-	f.ticket(f.post(PathChecks, linkBody(tok, "ada"), nil))
-	if w := f.post(PathChecks, linkBody(tok, "ada"), nil); w.Code != http.StatusTooManyRequests {
+	if w := f.post(PathSubmit, linkBody(tok, "ada"), nil); w.Code != http.StatusTooManyRequests {
 		t.Fatalf("past the page burst: want 429, got %d", w.Code)
 	}
 	assertAccepted(t, f.post(PathRequests, validPortal(), nil))
 }
+
+var _ = httptest.NewRecorder
+var _ client.Object = (*accessrequestv1alpha1.AccessRequestConfirmation)(nil)

@@ -178,11 +178,10 @@ accessRequest:
     pageBurst: 10
     pageGlobalRatePerMinute: 120
     pageGlobalBurst: 60
-    # The page's result polls (per client, and across all).
-    pollRatePerMinute: 240
-    pollBurst: 40
-    pollGlobalRatePerMinute: 1200
-    pollGlobalBurst: 200
+    # A check or a submit is held until the controller answers it (one request, one answer):
+    # at most holdTimeout (then status retry), at most maxHolds at once per pod (then 503).
+    holdTimeout: 5s
+    maxHolds: 64
     # Checks per link token (best effort, per replica; confirmation.maxNameChecks is the gate).
     tokenChecksPerMinute: 10
     tokenBurst: 10

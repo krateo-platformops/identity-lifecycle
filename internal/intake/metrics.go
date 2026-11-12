@@ -14,6 +14,9 @@ type Metrics struct {
 	limited     *prometheus.CounterVec
 	unavailable *prometheus.CounterVec
 	filed       *prometheus.CounterVec
+	// holdTimeouts counts the checks and submits answered retry because the
+	// controller did not answer within the hold.
+	holdTimeouts prometheus.Counter
 }
 
 // NewMetrics registers the intake's counters on a registry of their own.
@@ -26,14 +29,18 @@ func NewMetrics() *Metrics {
 		}, []string{"route", "bucket"}),
 		unavailable: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "krateo_accessrequest_intake_unavailable_total",
-			Help: "Intake requests answered 503, by route and reason (cap: the stored-request quota is full; apiserver).",
+			Help: "Intake requests answered 503, by route and reason (cap: a quota is full; quota-pending; holds: every hold slot is taken; apiserver).",
 		}, []string{"route", "reason"}),
 		filed: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "krateo_accessrequest_intake_filed_total",
 			Help: "Requests filed (created) by the intake, by route.",
 		}, []string{"route"}),
+		holdTimeouts: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "krateo_accessrequest_intake_hold_timeouts_total",
+			Help: "Checks and submits answered retry: no answer from the controller within the hold.",
+		}),
 	}
-	m.reg.MustRegister(m.limited, m.unavailable, m.filed)
+	m.reg.MustRegister(m.limited, m.unavailable, m.filed, m.holdTimeouts)
 	return m
 }
 
