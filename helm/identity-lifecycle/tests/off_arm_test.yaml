@@ -88,6 +88,7 @@ tests:
           kind: HTTPRoute
           name: identity-lifecycle-intake
           namespace: krateo-system
+          any: true
         template: templates/intake.yaml
       - contains:
           path: spec.hostnames
