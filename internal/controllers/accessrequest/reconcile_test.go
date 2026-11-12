@@ -112,18 +112,18 @@ func TestApproveHappyPath(t *testing.T) {
 		t.Fatalf("EmailQueued: want Ready True, got %s %s", c.Reason, c.Message)
 	}
 
-	// First sign-in: authn writes the claimed clientconfig.
-	h.take("ada", "name_claimed") // authn now holds the name as claimed
+	// Someone claims the name in authn: authn answers name_claimed, but not
+	// by whom, so it is no proof that THIS request's user signed in. The
+	// request stays EmailQueued (review finding: never Onboarded on a name
+	// match), and HubSpot is not told "active".
+	h.take("ada", "name_claimed")
 	h.reconcile()
 	cr = h.get()
-	if cr.Status.Phase != accessrequestv1alpha1.PhaseOnboarded || cr.Status.OnboardedAt == nil {
-		t.Fatalf("want Onboarded, got %q", cr.Status.Phase)
+	if cr.Status.Phase != accessrequestv1alpha1.PhaseEmailQueued || cr.Status.OnboardedAt != nil {
+		t.Fatalf("a claim by anyone: want EmailQueued, got %q", cr.Status.Phase)
 	}
-	if cr.Status.HubSpot.Access != accessrequestv1alpha1.HubSpotAccessActive || h.hs.Calls(hsContact) != 2 {
-		t.Fatalf("want HubSpot active (2 contact updates), got %q after %d", cr.Status.HubSpot.Access, h.hs.Calls(hsContact))
-	}
-	if c := cr.GetCondition(accessrequestv1alpha1.TypeHubSpotSynced); c.Status != metav1.ConditionTrue {
-		t.Fatalf("want HubSpotSynced True, got %s %s", c.Status, c.Message)
+	if cr.Status.HubSpot.Access != accessrequestv1alpha1.HubSpotAccessApproved || h.hs.Calls(hsContact) != 1 {
+		t.Fatalf("want HubSpot still approved (1 contact update), got %q after %d", cr.Status.HubSpot.Access, h.hs.Calls(hsContact))
 	}
 }
 

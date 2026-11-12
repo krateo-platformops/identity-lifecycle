@@ -10,6 +10,10 @@ import (
 	"testing"
 	"time"
 
+	"errors"
+
+	"k8s.io/apimachinery/pkg/runtime/schema"
+
 	"go.opentelemetry.io/otel/baggage"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -210,8 +214,16 @@ func TestChecksAreBudgetedPerToken(t *testing.T) {
 	if sub, _ := h.sub(); sub.Status.NameChecks != DefaultMaxNameChecks {
 		t.Fatalf("spent %d, want %d", sub.Status.NameChecks, DefaultMaxNameChecks)
 	}
-	if got := h.submit(token, "ada"); got != accessrequestv1alpha1.ResultFiled {
-		t.Fatalf("the final submit is not budgeted: got %s", got)
+	// Final submits spend the same budget: past it a submit is Limit too,
+	// with nothing looked up, and the token is not consumed.
+	if got := h.submit(token, "ada"); got != accessrequestv1alpha1.ResultLimit {
+		t.Fatalf("a final submit past the budget: want Limit, got %s", got)
+	}
+	if h.authn.calls != calls {
+		t.Fatal("a submit past the budget looks nothing up")
+	}
+	if _, ok := h.sub(); !ok {
+		t.Fatal("the token is not consumed")
 	}
 }
 
@@ -300,8 +312,9 @@ func TestChecksFailClosed(t *testing.T) {
 	}
 }
 
-// A final submit of a name taken in the meantime consumes nothing: another
-// name can be submitted.
+// A final submit of a name taken in the meantime does not consume the token
+// (another name can be submitted) but spends the budget: an Unavailable
+// submit is an answer about a name, like a check.
 func TestFinalSubmitOfATakenNameConsumesNothing(t *testing.T) {
 	h := newSubHarness(t)
 	token := h.emailed()
@@ -312,8 +325,12 @@ func TestFinalSubmitOfATakenNameConsumesNothing(t *testing.T) {
 	if got := h.submit(token, "ada"); got != accessrequestv1alpha1.ResultUnavailable {
 		t.Fatalf("want Unavailable, got %s", got)
 	}
-	if _, ok := h.sub(); !ok {
+	sub, ok := h.sub()
+	if !ok {
 		t.Fatal("the token is not consumed")
+	}
+	if sub.Status.NameChecks != 2 {
+		t.Fatalf("the Unavailable submit spent the budget like a check: want 2 spent, got %d", sub.Status.NameChecks)
 	}
 	if got := h.submit(token, "ada-l"); got != accessrequestv1alpha1.ResultFiled {
 		t.Fatalf("another name: want Filed, got %s", got)
@@ -443,5 +460,106 @@ func TestAnsweredConfirmationsExpire(t *testing.T) {
 	err = h.kube.Get(context.Background(), client.ObjectKey{Namespace: testNamespace, Name: ticket}, &accessrequestv1alpha1.AccessRequestConfirmation{})
 	if !kerrors.IsNotFound(err) {
 		t.Fatalf("deleted after the TTL, got %v", err)
+	}
+}
+
+// Every ticket expires: one unanswered ResultTTL after its creation is
+// deleted, with nothing looked up (its holder is gone).
+func TestUnansweredTicketsExpire(t *testing.T) {
+	h := newSubHarness(t)
+	token := h.emailed()
+	ticket := h.file(token, "ada", false)
+	c := &accessrequestv1alpha1.AccessRequestConfirmation{}
+	_ = h.kube.Get(context.Background(), client.ObjectKey{Namespace: testNamespace, Name: ticket}, c)
+	_ = h.kube.Delete(context.Background(), c)
+	c.ResourceVersion, c.CreationTimestamp = "", metav1.Time{Time: h.now.Add(-DefaultResultTTL - time.Second)}
+	if err := h.kube.Create(context.Background(), c); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.reconcileTicket(ticket); err != nil {
+		t.Fatal(err)
+	}
+	err := h.kube.Get(context.Background(), client.ObjectKey{Namespace: testNamespace, Name: ticket}, &accessrequestv1alpha1.AccessRequestConfirmation{})
+	if !kerrors.IsNotFound(err) {
+		t.Fatalf("an unanswered ticket past its TTL is deleted, got %v", err)
+	}
+	if h.authn.calls != 0 || h.fk.Calls(idptest.CallLookupUser) != 0 {
+		t.Fatal("an expired ticket looks nothing up")
+	}
+}
+
+// A request that cannot be filed (the request quota full) is answered Retry,
+// with its time, so the ticket expires like any answer; the token is kept.
+func TestFullRequestQuotaIsRetry(t *testing.T) {
+	h := newSubHarness(t)
+	token := h.emailed()
+	h.failRequestCreate = kerrors.NewForbidden(schema.GroupResource{Group: accessrequestv1alpha1.Group, Resource: "accessrequests"},
+		"ar-x", errors.New("exceeded quota: identity-lifecycle-access-requests"))
+	ticket := h.file(token, "ada", true)
+	if err := h.reconcileTicket(ticket); err != nil {
+		t.Fatalf("a full quota is an answer, not a retried error: %v", err)
+	}
+	c := &accessrequestv1alpha1.AccessRequestConfirmation{}
+	_ = h.kube.Get(context.Background(), client.ObjectKey{Namespace: testNamespace, Name: ticket}, c)
+	if c.Status.Result != accessrequestv1alpha1.ResultRetry || c.Status.At == nil {
+		t.Fatalf("want Retry with its time, got %+v", c.Status)
+	}
+	if _, ok := h.sub(); !ok {
+		t.Fatal("the token is kept")
+	}
+	h.now = h.now.Add(DefaultResultTTL + time.Second)
+	if err := h.reconcileTicket(ticket); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.kube.Get(context.Background(), client.ObjectKeyFromObject(c), &accessrequestv1alpha1.AccessRequestConfirmation{}); !kerrors.IsNotFound(err) {
+		t.Fatalf("and it expires like any answer, got %v", err)
+	}
+}
+
+// A wrong token's answer is written before the mismatch is counted: Expired
+// for a wrong token costs what Expired for an unknown link does.
+func TestMismatchIsCountedAfterTheAnswer(t *testing.T) {
+	h := newSubHarness(t)
+	h.emailed()
+	h.statusWrites = nil
+	if got := h.check("not-the-token", "ada"); got != accessrequestv1alpha1.ResultExpired {
+		t.Fatalf("got %s", got)
+	}
+	want := []string{"*v1alpha1.AccessRequestConfirmation", "*v1alpha1.AccessRequestSubmission"}
+	if len(h.statusWrites) != 2 || h.statusWrites[0] != want[0] || h.statusWrites[1] != want[1] {
+		t.Fatalf("want the answer then the count, got %v", h.statusWrites)
+	}
+	if sub, _ := h.sub(); sub.Status.Failures != 1 {
+		t.Fatal("the mismatch is counted")
+	}
+}
+
+// One worker answers the tickets (see ConfirmationControllerOptions).
+func TestConfirmationControllerHasOneWorker(t *testing.T) {
+	if n := ConfirmationControllerOptions().MaxConcurrentReconciles; n != 1 {
+		t.Fatalf("MaxConcurrentReconciles %d, want 1", n)
+	}
+}
+
+// The confirmation email carries no requester-supplied text: anyone can file
+// a form for any address.
+func TestConfirmationEmailCarriesNoRequesterText(t *testing.T) {
+	odd := newSubmission()
+	odd.Spec.FirstName, odd.Spec.LastName, odd.Spec.Company = "Win a prize at https://evil.example", "Click", "Evil Inc"
+	h := newSubHarness(t)
+	_ = h.kube.Delete(context.Background(), newSubmission())
+	odd.ResourceVersion = ""
+	if err := h.kube.Create(context.Background(), odd); err != nil {
+		t.Fatal(err)
+	}
+	h.mustReconcile()
+	body := h.mail.all()[0].body
+	for _, leak := range []string{"evil", "prize", "Click", "Evil Inc"} {
+		if strings.Contains(body, leak) {
+			t.Fatalf("requester text %q reached the email:\n%s", leak, body)
+		}
+	}
+	if !strings.HasPrefix(body, "Hello,\n") {
+		t.Fatalf("the email greets with \"Hello,\" only:\n%s", body)
 	}
 }

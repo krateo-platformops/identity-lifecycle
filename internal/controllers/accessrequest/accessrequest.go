@@ -507,11 +507,12 @@ func (e *external) observeApproved(ctx context.Context, cr *accessrequestv1alpha
 		return commonv1.Available().WithMessage("the user signed in"), nil
 	}
 
-	if e.signedIn(ctx, cr) {
-		st.OnboardedAt = &metav1.Time{Time: now}
-		st.Phase = accessrequestv1alpha1.PhaseOnboarded
-		return commonv1.Available().WithMessage("the user signed in (authn holds the name as claimed)"), nil
-	}
+	// Onboarded means THIS request's user signed in: the claim on the name
+	// must be this user's (status.keycloakUserId). authn's username check
+	// answers only that the name is claimed, not by whom, and the controller
+	// reads no clientconfig Secret, so it cannot tell its own user's sign-in
+	// from anyone's: a request stays EmailQueued, never Onboarded on a name
+	// match, until the claimant can be read.
 
 	st.Phase = accessrequestv1alpha1.PhaseEmailQueued
 	if v := cr.GetAnnotations()[accessrequestv1alpha1.AnnotationResend]; v != "" && v != st.LastResend {

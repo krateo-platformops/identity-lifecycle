@@ -49,7 +49,7 @@ const (
 	// DefaultMaxNameChecks is how many username checks one token may spend.
 	DefaultMaxNameChecks = 10
 	// DefaultResultTTL is how long an answered confirmation is kept unread.
-	DefaultResultTTL = 5 * time.Minute
+	DefaultResultTTL = time.Minute
 )
 
 // Event reasons.
@@ -207,11 +207,13 @@ func (r *SubmissionReconciler) sendConfirmation(ctx context.Context, sub *access
 	}
 
 	link := r.opts.LinkBaseURL + "#s=" + url.QueryEscape(sub.Name) + "&t=" + token
-	body := fmt.Sprintf("Hello %s,\n\nwe received a request for a Krateo account for this address.\n"+
+	// No requester-supplied text: anyone can file a form for any address, so
+	// what they typed (a name, a URL) must never reach that inbox.
+	body := fmt.Sprintf("Hello,\n\nwe received a request for a Krateo account for this address.\n"+
 		"To confirm it and choose your username, open this link within %s:\n\n%s\n\n"+
 		"After you confirm, an administrator reviews your request; if it's approved, you'll get an email to set "+
 		"your password and sign in.\n\nIf you did not ask for an account, ignore this email: nothing is created, "+
-		"and the request expires.\n", sub.Spec.FirstName, ttlText(r.opts.TTL), link)
+		"and the request expires.\n", ttlText(r.opts.TTL), link)
 	w, err := r.mail.Send(ctx, sub.Spec.Email, r.opts.Subject, body)
 	r.emitEmail(ctx, sub, w, err)
 	if err != nil {

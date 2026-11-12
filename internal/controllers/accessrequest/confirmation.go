@@ -15,6 +15,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/krateo-platformops/audit"
@@ -38,18 +39,20 @@ import (
 //     wrong token is counted on the submission (a Warning Event and
 //     krateo_accessrequest_confirmation_mismatches_total), never a reason to
 //     discard it;
-//   - a check spends one of the token's MaxNameChecks, persisted on the
-//     submission before any lookup (a crash gives no free check), and is
-//     Limit past it;
+//   - a check or a final submit spends one of the link's MaxNameChecks,
+//     persisted on the submission before any lookup (a crash gives no free
+//     answer), and is Limit past it;
 //   - the name is Available only when it meets the platform's rules, no
 //     identity-provider user holds it, no AccessRequest that is not rejected
 //     asks for it, and authn answers it available. Unavailable never says
 //     which; an identity provider or authn that does not answer is Retry,
 //     never Available (fail closed);
-//   - the final submit runs the same check, unbudgeted: Available files the
+//   - the final submit runs the same check: Available files the
 //     AccessRequest (decision Pending) and deletes the submission, so the
-//     token is consumed (Filed); Unavailable consumes nothing, and another
-//     name can be submitted.
+//     token is consumed (Filed); Unavailable consumes the token's budget
+//     only, and another name can be submitted; a request that cannot be
+//     filed (its quota full) is Retry;
+//   - a ticket unanswered ResultTTL after its creation is deleted.
 //
 // At approval the controller checks the name again, as it always has.
 // An answered confirmation is deleted by the intake once read, or here after
@@ -110,10 +113,21 @@ func NewConfirmationReconciler(kube client.Client, reader client.Reader, gateway
 		rec: rec, audit: em, tracer: otel.Tracer(tracerName), now: time.Now, mismatches: mismatches, checks: checks}, nil
 }
 
+// ConfirmationControllerOptions are the confirmation controller's options:
+// ONE worker. Every answer reads a submission, spends its budget and may file
+// its request; one worker answers a link's tickets one after the other, so
+// two of them never race on one submission's budget or on filing its one
+// request (persistSubmission's conflict retry would still keep the count
+// right, but the order of the answers would be the race's).
+func ConfirmationControllerOptions() controller.Options {
+	return controller.Options{MaxConcurrentReconciles: 1}
+}
+
 // SetupConfirmations adds the confirmation controller to mgr.
 func SetupConfirmations(mgr ctrl.Manager, r *ConfirmationReconciler, name string) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		Named(name).
+		WithOptions(ConfirmationControllerOptions()).
 		For(&accessrequestv1alpha1.AccessRequestConfirmation{}).
 		Complete(r)
 }
@@ -131,6 +145,11 @@ func (r *ConfirmationReconciler) Reconcile(ctx context.Context, req reconcile.Re
 		return reconcile.Result{}, nil
 	}
 	now := r.now()
+	// Every ticket expires ResultTTL after its creation if unanswered (its
+	// holder is gone, and nothing keeps it), after its answer otherwise.
+	if conf.Status.Result == "" && !conf.CreationTimestamp.IsZero() && !now.Before(conf.CreationTimestamp.Add(r.opts.ResultTTL)) {
+		return reconcile.Result{}, r.deleteConfirmation(ctx, conf)
+	}
 	if conf.Status.Result != "" {
 		// Answered: kept for the page to read, then deleted.
 		at := conf.CreationTimestamp.Time
@@ -143,7 +162,7 @@ func (r *ConfirmationReconciler) Reconcile(ctx context.Context, req reconcile.Re
 		return reconcile.Result{}, r.deleteConfirmation(ctx, conf)
 	}
 
-	result, sub, err := r.answer(ctx, conf, now)
+	result, sub, mismatched, err := r.answer(ctx, conf, now)
 	if err != nil {
 		return reconcile.Result{}, err
 	}
@@ -151,6 +170,13 @@ func (r *ConfirmationReconciler) Reconcile(ctx context.Context, req reconcile.Re
 	conf.Status.At = &metav1.Time{Time: r.now()}
 	if err := r.kube.Status().Update(ctx, conf); err != nil {
 		return reconcile.Result{}, client.IgnoreNotFound(err)
+	}
+	if mismatched {
+		// Counted only once the answer is written: an Expired answer for a
+		// wrong token is written as fast as one for an unknown link.
+		if err := r.mismatch(ctx, sub); err != nil {
+			r.log.Info("A mismatched token was not counted", "submission", sub.Name, "error", err.Error())
+		}
 	}
 	if result == accessrequestv1alpha1.ResultFiled {
 		// Only once the answer is recorded: a submission deleted first would
@@ -170,25 +196,26 @@ func (r *ConfirmationReconciler) Reconcile(ctx context.Context, req reconcile.Re
 }
 
 // answer decides the confirmation's result, and returns the submission it
-// was decided on. An error is a write that must be retried (the budget, the
-// request): nothing is answered until it succeeds.
+// was decided on, and whether its token mismatched (counted once the answer
+// is written). An error is a write that must be retried (the budget): the
+// ticket is answered when it succeeds, or expires unanswered.
 func (r *ConfirmationReconciler) answer(ctx context.Context, conf *accessrequestv1alpha1.AccessRequestConfirmation,
-	now time.Time) (string, *accessrequestv1alpha1.AccessRequestSubmission, error) {
+	now time.Time) (string, *accessrequestv1alpha1.AccessRequestSubmission, bool, error) {
 	sub := &accessrequestv1alpha1.AccessRequestSubmission{}
 	err := r.reader.Get(ctx, client.ObjectKey{Namespace: conf.Namespace, Name: conf.Spec.Submission}, sub)
 	switch {
 	case kerrors.IsNotFound(err):
-		return accessrequestv1alpha1.ResultExpired, nil, nil
+		return accessrequestv1alpha1.ResultExpired, nil, false, nil
 	case err != nil:
-		return "", nil, err
+		return "", nil, false, err
 	}
 	if !sub.DeletionTimestamp.IsZero() || sub.Name != naming.SubmissionName(sub.Spec.Email) ||
 		sub.Status.TokenHash == "" || sub.Status.EmailSentAt == nil ||
 		sub.Status.ExpiresAt == nil || !now.Before(sub.Status.ExpiresAt.Time) {
-		return accessrequestv1alpha1.ResultExpired, sub, nil
+		return accessrequestv1alpha1.ResultExpired, sub, false, nil
 	}
 	if subtle.ConstantTimeCompare([]byte(conf.Spec.TokenHash), []byte(sub.Status.TokenHash)) != 1 {
-		return accessrequestv1alpha1.ResultExpired, sub, r.mismatch(ctx, sub)
+		return accessrequestv1alpha1.ResultExpired, sub, true, nil
 	}
 
 	// The address already has a request: this link filed it (a final submit
@@ -199,43 +226,48 @@ func (r *ConfirmationReconciler) answer(ctx context.Context, conf *accessrequest
 	switch err := r.reader.Get(ctx, arKey, ar); {
 	case err == nil:
 		if conf.Spec.Final && ar.Spec.Username == conf.Spec.Username {
-			return accessrequestv1alpha1.ResultFiled, sub, nil
+			return accessrequestv1alpha1.ResultFiled, sub, false, nil
 		}
-		return accessrequestv1alpha1.ResultExpired, sub, nil
+		return accessrequestv1alpha1.ResultExpired, sub, false, nil
 	case !kerrors.IsNotFound(err):
-		return "", nil, err
+		return "", nil, false, err
 	}
 
-	if !conf.Spec.Final {
-		over := false
-		if err := persistSubmission(ctx, r.kube, r.reader, sub, func(s *accessrequestv1alpha1.AccessRequestSubmission) {
-			over = s.Status.NameChecks >= r.opts.MaxNameChecks
-			if !over {
-				s.Status.NameChecks++
-			}
-		}); err != nil {
-			return "", nil, fmt.Errorf("cannot spend a username check: %w", err)
+	// Checks and final submits spend one budget, persisted before any
+	// lookup: a final submit answered Unavailable is an answer about a name
+	// too, so it is not an unlimited oracle.
+	over := false
+	if err := persistSubmission(ctx, r.kube, r.reader, sub, func(s *accessrequestv1alpha1.AccessRequestSubmission) {
+		over = s.Status.NameChecks >= r.opts.MaxNameChecks
+		if !over {
+			s.Status.NameChecks++
 		}
-		if over {
-			return accessrequestv1alpha1.ResultLimit, sub, nil
-		}
+	}); err != nil {
+		return "", nil, false, fmt.Errorf("cannot spend a username check: %w", err)
+	}
+	if over {
+		return accessrequestv1alpha1.ResultLimit, sub, false, nil
 	}
 
 	free, err := r.available(ctx, sub, conf.Spec.Username)
 	if err != nil {
 		r.log.Info("Username check could not be made; answered Retry", "submission", sub.Name, "error", err.Error())
-		return accessrequestv1alpha1.ResultRetry, sub, nil
+		return accessrequestv1alpha1.ResultRetry, sub, false, nil
 	}
 	if !free {
-		return accessrequestv1alpha1.ResultUnavailable, sub, nil
+		return accessrequestv1alpha1.ResultUnavailable, sub, false, nil
 	}
 	if !conf.Spec.Final {
-		return accessrequestv1alpha1.ResultAvailable, sub, nil
+		return accessrequestv1alpha1.ResultAvailable, sub, false, nil
 	}
 	if err := r.file(ctx, sub, conf.Spec.Username); err != nil {
-		return "", nil, err
+		// Answered Retry, so the ticket expires like any answer (a full
+		// request quota would otherwise keep it unanswered for ever); the
+		// token is not consumed.
+		r.log.Info("The request could not be filed; answered Retry", "submission", sub.Name, "error", err.Error())
+		return accessrequestv1alpha1.ResultRetry, sub, false, nil
 	}
-	return accessrequestv1alpha1.ResultFiled, sub, nil
+	return accessrequestv1alpha1.ResultFiled, sub, false, nil
 }
 
 // mismatch counts a token that does not match: on the submission, as a

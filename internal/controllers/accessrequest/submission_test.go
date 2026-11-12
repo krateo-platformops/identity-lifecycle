@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -103,6 +104,10 @@ type subHarness struct {
 
 	// failConfirmationStatus makes the confirmations' status writes fail.
 	failConfirmationStatus bool
+	// failRequestCreate makes the AccessRequest creates fail with it.
+	failRequestCreate error
+	// statusWrites lists the kinds whose status was written, in order.
+	statusWrites []string
 }
 
 const subEmail = "ada@example.com"
@@ -131,6 +136,9 @@ func newSubHarness(t *testing.T, objs ...client.Object) *subHarness {
 		WithInterceptorFuncs(interceptor.Funcs{
 			// The apiserver gives every created object a UID; the fake client does not.
 			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if _, ok := obj.(*accessrequestv1alpha1.AccessRequest); ok && h.failRequestCreate != nil {
+					return h.failRequestCreate
+				}
 				if obj.GetUID() == "" {
 					obj.SetUID(uuid.NewUUID())
 				}
@@ -140,6 +148,7 @@ func newSubHarness(t *testing.T, objs ...client.Object) *subHarness {
 				if _, ok := obj.(*accessrequestv1alpha1.AccessRequestConfirmation); ok && h.failConfirmationStatus {
 					return errors.New("injected: confirmation status write failed")
 				}
+				h.statusWrites = append(h.statusWrites, fmt.Sprintf("%T", obj))
 				return c.SubResource(s).Update(ctx, obj, opts...)
 			},
 		}).Build()

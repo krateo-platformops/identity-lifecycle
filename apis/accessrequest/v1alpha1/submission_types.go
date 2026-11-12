@@ -153,8 +153,8 @@ const (
 	// reserved by the platform, or breaks its rules. A final submit answered
 	// so consumed nothing: another name may be submitted.
 	ResultUnavailable = "Unavailable"
-	// ResultLimit: the token has spent its checks. A final submit is still
-	// possible.
+	// ResultLimit: the link has spent its budget (checks and final submits
+	// share it).
 	ResultLimit = "Limit"
 	// ResultExpired: the link is unknown, wrong, expired or already used.
 	ResultExpired = "Expired"
