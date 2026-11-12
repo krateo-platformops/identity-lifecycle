@@ -195,8 +195,9 @@ ones before it):
 
 1. **Availability, strict.** The request is `Conflict`, and nothing is written, if a Keycloak
    user has the username, if **authn's username check** answers it unavailable (`reserved`,
-   `invalid`, `name_claimed`, `name_held_legacy`, `name_provisioned`, `name_bound`), or if any
-   RoleBinding or ClusterRoleBinding names `User:<username>`. The check is
+   `invalid`, `name_claimed`, `name_held_legacy`, `name_provisioned`, `name_bound`: authn lists
+   every RoleBinding and ClusterRoleBinding naming the User, so the controller reads none). The
+   check is
    `POST <accessRequest.authn.url>/usernames/check` with the controller's projected
    ServiceAccount token (audience `authn`), opted in by the chart's authn mapping CR. It
    **fails closed**: anything but a `200` verdict creates nothing, with Ready
@@ -204,7 +205,8 @@ ones before it):
    `NameCheckRejected` (400) or `NameCheckUnavailable` (503, unreachable), and a `NameCheck`
    condition whose reason is authn's cause (`UsernameCheckNotAllowed`, `NoMapping`, ...),
    retried with backoff. The call carries the reconcile's trace context and a `session.id`
-   baggage, and is one audit row. The controller reads no Secret at all: its credentials are
+   baggage set to the AccessRequest's UID (authn's audit row requires it; the controller's own
+   rows carry none), and is one audit row. The controller reads no Secret at all: its credentials are
    mounted. A user whose id the request already holds (`status.keycloakUserId`) is the
    request's own, not a conflict.
 2. **The Keycloak user**: `POST /admin/realms/{realm}/users`, enabled, with the email not

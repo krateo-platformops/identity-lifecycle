@@ -144,10 +144,10 @@ func nameCheckReady(err error) commonv1.Condition {
 // signedIn reports whether the user signed in: authn holds the name as
 // claimed (its clientconfig carries a claim) or held. A failed check is not
 // a sign-in.
-func (e *external) signedIn(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest) (claimed, other bool, err error) {
+func (e *external) signedIn(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest) bool {
 	v, err := e.nameCheck(ctx, cr, false)
 	if err != nil {
-		return false, false, nil
+		return false
 	}
-	return !v.Available && (v.Reason == authn.ReasonNameClaimed || v.Reason == authn.ReasonNameHeldLegacy), false, nil
+	return !v.Available && (v.Reason == authn.ReasonNameClaimed || v.Reason == authn.ReasonNameHeldLegacy)
 }

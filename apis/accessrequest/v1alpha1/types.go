@@ -111,7 +111,6 @@ const (
 	// written. Defence in depth behind the intake and the CRD's validation.
 	ReasonInvalidUsername prv1.ConditionReason = "InvalidUsername"
 	ReasonProvisioning    prv1.ConditionReason = "Provisioning"
-	ReasonClaimedByOther  prv1.ConditionReason = "ClientConfigClaimedByOther"
 
 	ReasonHubSpotSynced  prv1.ConditionReason = "Synced"
 	ReasonHubSpotPending prv1.ConditionReason = "Pending"

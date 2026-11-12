@@ -6,9 +6,9 @@
 // answer of its own write, so a failed step is retried without redoing the
 // ones before it. HubSpot holds a copy of the request, which never blocks it.
 //
-// The controller never deletes or modifies a clientconfig Secret and never
-// writes an authn claim: it only reads them. Deleting a request never
-// deletes the Keycloak user.
+// The controller reads no Secret and no binding of its own (authn's username
+// check answers for those) and never writes an authn claim. Deleting a
+// request never deletes the Keycloak user.
 package accessrequest
 
 import (
@@ -160,7 +160,7 @@ func PollIntervalHook(now func() time.Time) reconciler.PollIntervalHook {
 
 type connector struct {
 	kube   client.Client
-	reader client.Reader // uncached: availability, clientconfig metadata, conflict refresh
+	reader client.Reader // uncached: the conflict refresh
 	opts   option.AccessRequestOptions
 	log    logging.Logger
 	rec    plumbingevent.Recorder
@@ -489,8 +489,7 @@ func (e *external) observeApproved(ctx context.Context, cr *accessrequestv1alpha
 		return commonv1.Available().WithMessage("the user signed in"), nil
 	}
 
-	claimed, _, _ := e.signedIn(ctx, cr)
-	if claimed {
+	if e.signedIn(ctx, cr) {
 		st.OnboardedAt = &metav1.Time{Time: now}
 		st.Phase = accessrequestv1alpha1.PhaseOnboarded
 		return commonv1.Available().WithMessage("the user signed in (authn holds the name as claimed)"), nil
