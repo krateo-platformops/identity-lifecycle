@@ -104,8 +104,8 @@ func TestEveryResultMaps(t *testing.T) {
 	}
 }
 
-// No answer by the deadline: 200 retry, and the ticket is left to the
-// controller's TTL.
+// No answer by the deadline: 200 retry, and the ticket this request filed is
+// deleted (an abandoned hold must not pile up against the cap).
 func TestHoldDeadlineIsRetry(t *testing.T) {
 	f := newFixture(t, func(c *Config) { c.HoldTimeout = 150 * time.Millisecond })
 	start := time.Now()
@@ -116,8 +116,8 @@ func TestHoldDeadlineIsRetry(t *testing.T) {
 	if d := time.Since(start); d > time.Second {
 		t.Fatalf("held %v past a 150ms deadline", d)
 	}
-	if n := len(f.confirmations()); n != 1 {
-		t.Fatalf("the unanswered ticket stays for the TTL, got %d", n)
+	if n := len(f.confirmations()); n != 0 {
+		t.Fatalf("the unanswered ticket is deleted by its holder, %d left", n)
 	}
 	if n := testutil.ToFloat64(f.srv.Metrics().holdTimeouts); n != 1 {
 		t.Fatalf("hold timeouts %v, want 1", n)
@@ -143,9 +143,14 @@ func TestHoldsAreBounded(t *testing.T) {
 	if n := testutil.ToFloat64(f.srv.Metrics().unavailable.WithLabelValues("submit", "holds")); n != 1 {
 		t.Fatalf("refused holds counted %v", n)
 	}
-	wg.Wait()
+	// While the two holds wait, only their two tickets exist: the refused
+	// third one filed nothing.
 	if n := len(f.confirmations()); n != 2 {
 		t.Fatalf("the refused hold filed something: %d tickets", n)
+	}
+	wg.Wait()
+	if n := len(f.confirmations()); n != 0 {
+		t.Fatalf("the two expired holds left %d ticket(s)", n)
 	}
 }
 
@@ -238,8 +243,8 @@ func TestChecksArePerTokenLimited(t *testing.T) {
 	if w := f.post(PathChecks, linkBody(testToken('K'), "ada"), nil); w.Code != http.StatusOK {
 		t.Fatalf("another token: %d", w.Code)
 	}
-	if w := f.post(PathSubmit, linkBody(tok, "ada"), nil); w.Code != http.StatusOK {
-		t.Fatalf("the submit: %d", w.Code)
+	if w := f.post(PathSubmit, linkBody(tok, "ada"), nil); w.Code != http.StatusTooManyRequests {
+		t.Fatalf("a final submit draws the same link bucket: want 429, got %d", w.Code)
 	}
 }
 
@@ -261,3 +266,69 @@ func TestPageBucketsAreSeparate(t *testing.T) {
 
 var _ = httptest.NewRecorder
 var _ client.Object = (*accessrequestv1alpha1.AccessRequestConfirmation)(nil)
+
+// A client that drops its connection while held leaves nothing behind: the
+// ticket it filed is deleted by its own request, so dropped holds cannot fill
+// the confirmations cap (second review, finding 1).
+func TestAnAbandonedHoldDeletesItsTicket(t *testing.T) {
+	f := newFixture(t, func(c *Config) { c.HoldTimeout = 2 * time.Second })
+	// No controller: nothing ever answers.
+	b, _ := json.Marshal(linkBody(testToken('M'), "ada"))
+	ctx, cancel := context.WithCancel(context.Background())
+	r := httptest.NewRequest(http.MethodPost, PathChecks, bytes.NewReader(b)).WithContext(ctx)
+	r.Header.Set("Content-Type", "application/json")
+	r.RemoteAddr = "203.0.113.7:1234"
+	done := make(chan struct{})
+	go func() { f.srv.ServeHTTP(httptest.NewRecorder(), r); close(done) }()
+	deadline := time.Now().Add(time.Second)
+	for len(f.confirmations()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if len(f.confirmations()) != 1 {
+		t.Fatal("the check filed no ticket")
+	}
+	cancel() // the client goes away
+	<-done
+	if n := len(f.confirmations()); n != 0 {
+		t.Fatalf("an abandoned hold left %d ticket(s)", n)
+	}
+}
+
+// Many dropped holds never block a real check: each deletes its own ticket.
+func TestDroppedHoldsDoNotBlockARealCheck(t *testing.T) {
+	f := newFixture(t, func(c *Config) { c.HoldTimeout = 40 * time.Millisecond })
+	for i := 0; i < 50; i++ {
+		f.post(PathChecks, linkBody(testToken('N'), "ada"), nil) // unanswered: deadline, then dropped
+	}
+	if n := len(f.confirmations()); n != 0 {
+		t.Fatalf("%d tickets left behind by 50 expired holds", n)
+	}
+	f.controller = answering(accessrequestv1alpha1.ResultAvailable)
+	f2 := f
+	f2.srv.cfg.HoldTimeout = 2 * time.Second
+	if w := f2.post(PathChecks, linkBody(testToken('O'), "ada"), nil); w.Code != http.StatusOK ||
+		w.Body.String() != `{"status":"available"}`+"\n" {
+		t.Fatalf("a real check after the dropped ones: %d %s", w.Code, w.Body.String())
+	}
+}
+
+// An expired answer takes at least ExpiredFloor, so an unknown link and a
+// wrong token answer in the same time (second review, finding 7); other
+// answers are not padded.
+func TestExpiredAnswersArePaddedToTheFloor(t *testing.T) {
+	f := newFixture(t, func(c *Config) { c.ExpiredFloor = 300 * time.Millisecond })
+	f.controller = answering(accessrequestv1alpha1.ResultExpired)
+	start := time.Now()
+	if w := f.post(PathChecks, linkBody(testToken('P'), "ada"), nil); w.Body.String() != `{"status":"expired"}`+"\n" {
+		t.Fatalf("want expired, got %s", w.Body.String())
+	}
+	if d := time.Since(start); d < 300*time.Millisecond {
+		t.Fatalf("an expired answer came back in %v, under the 300ms floor", d)
+	}
+	f.controller = answering(accessrequestv1alpha1.ResultAvailable)
+	start = time.Now()
+	f.post(PathChecks, linkBody(testToken('Q'), "ada"), nil)
+	if d := time.Since(start); d >= 300*time.Millisecond {
+		t.Fatalf("an available answer was padded (%v)", d)
+	}
+}

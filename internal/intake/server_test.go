@@ -95,6 +95,7 @@ func newFixture(t *testing.T, mutate ...func(*Config)) *fixture {
 		PageGlobalBurst:         100,
 		HoldTimeout:             2 * time.Second,
 		HoldInterval:            10 * time.Millisecond,
+		ExpiredFloor:            time.Millisecond, // tests that measure the floor set it
 		TokenChecksPerMinute:    600,
 		TokenBurst:              100,
 		HubSpotSecret:           func() ([]byte, error) { return testSecret, nil },
@@ -698,5 +699,42 @@ func TestPhoneWhitespaceIsRemoved(t *testing.T) {
 				t.Fatalf("%s %q: want 400 naming phone, got %d %s", route, bad, w.Code, w.Body.String())
 			}
 		}
+	}
+}
+
+// The HubSpot webhook draws its own bucket, never the forms' (second review,
+// finding 4): a burst of form spam does not stall the webhook, and the
+// webhook's bucket running dry does not refuse a form.
+func TestWebhookAndFormsDrawSeparateBuckets(t *testing.T) {
+	f := newFixture(t, func(c *Config) {
+		c.GlobalRatePerMinute, c.GlobalBurst = 1, 1
+		c.HubSpotRatePerMinute, c.HubSpotBurst = 1, 1
+	})
+	assertAccepted(t, f.post(PathRequests, validPortal(), nil))
+	if w := f.post(PathRequests, validPortal(), nil); w.Code != http.StatusTooManyRequests {
+		t.Fatalf("the forms' shared bucket (burst 1) is spent: want 429, got %d", w.Code)
+	}
+	body, _ := json.Marshal(webhookBody())
+	assertAccepted(t, f.post(PathHubSpot, body, f.signedV3(body, f.now)))
+	if w := f.post(PathHubSpot, body, f.signedV3(body, f.now)); w.Code != http.StatusTooManyRequests {
+		t.Fatalf("the webhook's bucket (burst 1) is spent: want 429, got %d", w.Code)
+	}
+	if n := testutil.ToFloat64(f.srv.Metrics().limited.WithLabelValues("hubspot", "global")); n != 1 {
+		t.Fatalf("webhook refusals counted %v, want 1", n)
+	}
+}
+
+// The webhook has no per-client bucket: HubSpot's senders share addresses,
+// so one sender address may use the whole webhook bucket.
+func TestWebhookIsNotLimitedPerClient(t *testing.T) {
+	f := newFixture(t, func(c *Config) {
+		c.RatePerMinute, c.Burst = 1, 1
+		c.HubSpotRatePerMinute, c.HubSpotBurst = 600, 5
+	})
+	for i := 0; i < 5; i++ {
+		b := webhookBody()
+		b["hs_object_id"], b["email"] = json.Number(strconv.Itoa(1000+i)), "u"+strconv.Itoa(i)+"@example.com"
+		body, _ := json.Marshal(b)
+		assertAccepted(t, f.post(PathHubSpot, body, f.signedV3(body, f.now)))
 	}
 }

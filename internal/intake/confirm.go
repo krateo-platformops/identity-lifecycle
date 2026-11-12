@@ -15,6 +15,7 @@ import (
 
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
@@ -70,6 +71,8 @@ var statusOf = map[string]string{
 const (
 	DefaultHoldTimeout  = 5 * time.Second
 	DefaultHoldInterval = 200 * time.Millisecond
+	// DefaultExpiredFloor is the least time an expired answer takes.
+	DefaultExpiredFloor = time.Second
 	DefaultMaxHolds     = 64
 )
 
@@ -104,6 +107,7 @@ func (s *Server) submit(w http.ResponseWriter, r *http.Request, body []byte) {
 // A username that breaks the static rules is a 400 naming the field and the
 // rule, and nothing is filed: the rules are public, and cost no check.
 func (s *Server) fileConfirmation(w http.ResponseWriter, r *http.Request, body []byte, final bool) {
+	start := time.Now()
 	rt := route(r.URL.Path)
 	var in linkRequest
 	if !decodeStrict(body, &in) {
@@ -128,7 +132,9 @@ func (s *Server) fileConfirmation(w http.ResponseWriter, r *http.Request, body [
 		return
 	}
 	hash := tokenHash(in.Token)
-	if !final && !s.token.allow(hash) {
+	// Checks and final submits share the link's bucket: a final submit
+	// answered unavailable is an answer about a name too.
+	if !s.token.allow(hash) {
 		w.Header().Set("Retry-After", "60")
 		s.metrics.limited.WithLabelValues(rt, "token").Inc()
 		s.reply(w, http.StatusTooManyRequests, bodyRateLimited)
@@ -177,7 +183,19 @@ func (s *Server) fileConfirmation(w http.ResponseWriter, r *http.Request, body [
 		return
 	}
 
-	status, username := s.hold(r.Context(), ticket, hash)
+	status, username, settled := s.hold(r.Context(), ticket, hash)
+	if !settled {
+		// The holder is gone (deadline or client) before reading an answer:
+		// delete the ticket this request created, so abandoned holds cannot
+		// pile up against the confirmations cap. Pinned to its UID: it can
+		// only ever delete this ticket.
+		s.dropTicket(ticket, c.UID)
+	}
+	if status == StatusExpired {
+		// Every expired answer takes at least ExpiredFloor from the request's
+		// start, so its timing does not tell an unknown link from a wrong token.
+		s.padTo(r.Context(), start, s.cfg.ExpiredFloor)
+	}
 	out := map[string]string{"status": status}
 	if status == StatusFiled {
 		out["username"] = username
@@ -189,7 +207,10 @@ func (s *Server) fileConfirmation(w http.ResponseWriter, r *http.Request, body [
 // hold re-reads the ticket by name until it is answered or HoldTimeout (or
 // the client) ends the wait. An answered ticket is settled: its answer read
 // for this token, then the ticket deleted. Unanswered, the answer is retry.
-func (s *Server) hold(ctx context.Context, ticket, hash string) (status, username string) {
+// settled reports that the ticket was read to an answer (and so deleted, or
+// already gone); false means the wait ended first and the ticket is the
+// caller's to delete.
+func (s *Server) hold(ctx context.Context, ticket, hash string) (status, username string, settled bool) {
 	ctx, cancel := context.WithTimeout(ctx, s.cfg.HoldTimeout)
 	defer cancel()
 	tick := time.NewTicker(s.cfg.HoldInterval)
@@ -198,12 +219,35 @@ func (s *Server) hold(ctx context.Context, ticket, hash string) (status, usernam
 		select {
 		case <-ctx.Done():
 			s.metrics.holdTimeouts.Inc()
-			return StatusRetry, ""
+			return StatusRetry, "", false
 		case <-tick.C:
 		}
 		st, user, done := s.settle(ctx, ticket, hash)
 		if done {
-			return st, user
+			return st, user, true
+		}
+	}
+}
+
+// dropTicket deletes a ticket this request created and did not settle. It
+// runs on its own context: the request's may already be done.
+func (s *Server) dropTicket(ticket string, uid types.UID) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c := &accessrequestv1alpha1.AccessRequestConfirmation{ObjectMeta: metav1.ObjectMeta{Name: ticket, Namespace: s.cfg.Namespace}}
+	if err := s.kube.Delete(ctx, c, client.Preconditions{UID: &uid}); err != nil && !kerrors.IsNotFound(err) {
+		s.log("Intake: an abandoned ticket was not deleted; the controller's TTL will", "status", statusCode(err))
+	}
+}
+
+// padTo waits until floor has passed since start (or the client is gone).
+func (s *Server) padTo(ctx context.Context, start time.Time, floor time.Duration) {
+	if d := floor - time.Since(start); d > 0 {
+		t := time.NewTimer(d)
+		defer t.Stop()
+		select {
+		case <-t.C:
+		case <-ctx.Done():
 		}
 	}
 }

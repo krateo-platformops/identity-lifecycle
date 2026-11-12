@@ -167,10 +167,13 @@ is filed before the requester's email address is confirmed:
    and authn's `/usernames/check` answers it available; otherwise `Unavailable`, which never
    says why. A check that cannot be made (Keycloak or authn not answering) is `Retry`, never
    `Available`. A check spends one of the link's `confirmation.maxNameChecks` (10), persisted
-   before any lookup; past them it is `Limit`.
-5. The **final submit** runs the same check, unbudgeted: `Available` files the `AccessRequest`
+   before any lookup; past them it is `Limit`. The confirmation controller runs one worker, so
+   a link's answers never race on its budget.
+5. The **final submit** runs the same check and spends the same budget (an `Unavailable` final
+   is an answer about a name too): `Available` files the `AccessRequest`
    (`spec.decision: Pending`) with that username and deletes the submission (`Filed`: the token
-   is consumed); `Unavailable` consumes nothing, and another name can be submitted. Two people
+   is consumed); `Unavailable` consumes only the budget, and another name can be submitted; a
+   request that cannot be filed (its quota full) is `Retry`. Two people
    can both be told a name is available before either submits ("available right now"): the
    second submit gets `Unavailable`. At approval the controller checks the name again (below).
 6. A wrong token is counted (`status.failures`, a Warning Event `ConfirmationTokenMismatch`,
@@ -179,7 +182,15 @@ is filed before the requester's email address is confirmed:
    it. A 256-bit token is not guessed; the intake's rate limits are the guard. Unconfirmed, a
    submission is deleted at its expiry. An address that already has a request gets no email.
    An answered ticket is deleted by the intake once it has served the answer (after a read whose
-   token hash matches the ticket's), or by the controller after `confirmation.resultTtl`.
+   token hash matches the ticket's). A hold that ends unanswered (the deadline, or the client
+   gone) deletes the ticket it filed, pinned to its UID. The controller deletes whatever is
+   left (a crashed intake pod's tickets) `confirmation.resultTtl` (1m) after the answer, or
+   after creation if unanswered; the chart refuses a `confirmation.maxStoredConfirmations`
+   below `intake.pageGlobalRatePerMinute × intake.replicas × resultTtl`.
+7. An `expired` answer takes at least `intake.expiredFloor` (1s) from the request's start, and
+   a wrong token is counted only after its answer is written, so the timing does not tell an
+   unknown link from a wrong token. The confirmation email carries no text the requester
+   typed (not even the first name): anyone can file a form for any address.
 
 **Enumeration bound.** A username's availability is answered only to the holder of a live
 link, so every answer costs a confirmed mailbox, and one link gets at most
@@ -288,8 +299,10 @@ concurrent approvals (the losing create's `409` is a `Conflict`).
 
 **Resend**: set the annotation `access.krateo.io/resend` to a new value (a timestamp) on an
 `EmailQueued` request; each value is processed once (`status.lastResend`). **First sign-in**:
-once authn's username check holds the name as claimed (`name_claimed`, `name_held_legacy`),
-the phase is `Onboarded`. **On a rejection** nothing is written to Keycloak (phase
+`Onboarded` means this request's user signed in, so it needs the claim on the name to be this
+user's (`status.keycloakUserId`). authn's username check says only that a name is claimed, not
+by whom, so until authn answers the claimant (authn#146) a request stays `EmailQueued` and is
+never marked `Onboarded` on a name match. **On a rejection** nothing is written to Keycloak (phase
 `Rejected`). **Deleting** a request removes its finalizer and nothing else: the Keycloak user
 stays.
 
@@ -356,9 +369,12 @@ The username rules (`internal/naming`: `plumbing/usernames.Check`, which covers 
 ResourceQuota (`accessRequest.maxStoredRequests`) caps the stored requests (`503` past it).
 Rate limits back the gateway's (`429`): a token bucket per client (an IPv6 client keyed by its
 /64), and a global one across all clients (`globalRatePerMinute`, `globalBurst`) that a client
-draws only after passing its own; the page's checks and submits (`page*`) have buckets of
-their own, and the checks a per-token one (`tokenChecksPerMinute`,
-`tokenBurst`; best effort per replica, the controller's budget is the gate). `accessRequest.intake.trustedProxies` (the gateway's CIDRs) is
+draws only after passing its own; the global rate must be at least 10× the per-client one (the
+render fails below that), so one client at its limit cannot exhaust it for everyone. The page's
+checks and submits (`page*`) have buckets of their own, and checks and final submits share a
+per-token one (`tokenChecksPerMinute`, `tokenBurst`; best effort per replica, the controller's
+budget is the gate). The HubSpot webhook draws its own bucket, all senders together
+(`hubspotWebhook.ratePerMinute`, `burst`; HubSpot's senders share addresses), never the forms'. `accessRequest.intake.trustedProxies` (the gateway's CIDRs) is
 required: the render fails without it, since every request would otherwise share one bucket.
 `phone` is normalised before its E.164 check: whitespace (spaces, tabs, no-break spaces) is
 removed, nothing else ("+39 333 123 4567" is stored "+393331234567"; hyphens, parentheses or a

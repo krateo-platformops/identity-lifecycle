@@ -33,13 +33,16 @@ func Main(args []string, build string) int {
 	maxBody := fs.Int("max-body-bytes", env.Int(envPrefix+"MAX_BODY_BYTES", 16<<10), "Largest request body accepted.")
 	perMinute := fs.Int("rate-per-minute", env.Int(envPrefix+"RATE_PER_MINUTE", 10), "Requests per minute per client IP (defence in depth; the gateway limits first).")
 	burst := fs.Int("burst", env.Int(envPrefix+"BURST", 5), "Burst per client IP.")
-	globalPerMinute := fs.Int("global-rate-per-minute", env.Int(envPrefix+"GLOBAL_RATE_PER_MINUTE", 10), "Requests per minute across all clients, on top of the per-client limit.")
-	globalBurst := fs.Int("global-burst", env.Int(envPrefix+"GLOBAL_BURST", 20), "Burst across all clients.")
+	globalPerMinute := fs.Int("global-rate-per-minute", env.Int(envPrefix+"GLOBAL_RATE_PER_MINUTE", 100), "Requests per minute across all clients, on top of the per-client limit (at least ten clients' worth).")
+	globalBurst := fs.Int("global-burst", env.Int(envPrefix+"GLOBAL_BURST", 50), "Burst across all clients.")
+	hubspotPerMinute := fs.Int("hubspot-rate-per-minute", env.Int(envPrefix+"HUBSPOT_RATE_PER_MINUTE", 60), "HubSpot webhook calls per minute (its own bucket, every sender together).")
+	hubspotBurst := fs.Int("hubspot-burst", env.Int(envPrefix+"HUBSPOT_BURST", 30), "Burst of HubSpot webhook calls.")
 	pagePerMinute := fs.Int("page-rate-per-minute", env.Int(envPrefix+"PAGE_RATE_PER_MINUTE", 30), "Username checks and submits per minute per client IP.")
 	pageBurst := fs.Int("page-burst", env.Int(envPrefix+"PAGE_BURST", 10), "Burst of checks and submits per client IP.")
 	pageGlobalPerMinute := fs.Int("page-global-rate-per-minute", env.Int(envPrefix+"PAGE_GLOBAL_RATE_PER_MINUTE", 120), "Checks and submits per minute across all clients.")
 	pageGlobalBurst := fs.Int("page-global-burst", env.Int(envPrefix+"PAGE_GLOBAL_BURST", 60), "Burst of checks and submits across all clients.")
 	holdTimeout := fs.Duration("hold-timeout", env.Duration(envPrefix+"HOLD_TIMEOUT", DefaultHoldTimeout), "How long a check or a submit waits for the controller's answer (then retry); at most 10s.")
+	expiredFloor := fs.Duration("expired-floor", env.Duration(envPrefix+"EXPIRED_FLOOR", DefaultExpiredFloor), "The least time an expired answer takes, so its timing does not tell an unknown link from a wrong token.")
 	maxHolds := fs.Int("max-holds", env.Int(envPrefix+"MAX_HOLDS", DefaultMaxHolds), "Checks and submits held at once by this pod (then 503).")
 	tokenPerMinute := fs.Int("token-checks-per-minute", env.Int(envPrefix+"TOKEN_CHECKS_PER_MINUTE", 10), "Username checks per minute per link token (best effort; the controller's budget is the gate).")
 	tokenBurst := fs.Int("token-burst", env.Int(envPrefix+"TOKEN_BURST", 10), "Burst of username checks per link token.")
@@ -113,11 +116,14 @@ func Main(args []string, build string) int {
 		Burst:                   *burst,
 		GlobalRatePerMinute:     float64(*globalPerMinute),
 		GlobalBurst:             *globalBurst,
+		HubSpotRatePerMinute:    float64(*hubspotPerMinute),
+		HubSpotBurst:            *hubspotBurst,
 		PageRatePerMinute:       float64(*pagePerMinute),
 		PageBurst:               *pageBurst,
 		PageGlobalRatePerMinute: float64(*pageGlobalPerMinute),
 		PageGlobalBurst:         *pageGlobalBurst,
 		HoldTimeout:             *holdTimeout,
+		ExpiredFloor:            *expiredFloor,
 		MaxHolds:                *maxHolds,
 		TokenChecksPerMinute:    float64(*tokenPerMinute),
 		TokenBurst:              *tokenBurst,

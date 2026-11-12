@@ -81,6 +81,12 @@ type Config struct {
 	// reach whatever its addresses.
 	GlobalRatePerMinute float64
 	GlobalBurst         int
+	// HubSpotRatePerMinute and HubSpotBurst size the HubSpot webhook's own
+	// bucket, one for every sender: HubSpot's workflow senders share egress
+	// addresses, so a per-client bucket would mean nothing, and the forms'
+	// buckets must not be drained by (or drain) the webhook.
+	HubSpotRatePerMinute float64
+	HubSpotBurst         int
 	// PageRatePerMinute and PageBurst size the per-client bucket of the
 	// confirmation page's checks and submits, PageGlobal* their shared one.
 	PageRatePerMinute       float64
@@ -92,6 +98,8 @@ type Config struct {
 	// its ticket; MaxHolds how many a pod holds at once (then 503).
 	HoldTimeout  time.Duration
 	HoldInterval time.Duration
+	// ExpiredFloor is the least time an expired answer takes (0: the default).
+	ExpiredFloor time.Duration
 	MaxHolds     int
 	// TokenChecksPerMinute and TokenBurst size a per-token bucket on the
 	// checks: best effort (per replica); the controller's persisted budget
@@ -112,21 +120,23 @@ type Config struct {
 
 // A Server is the intake's HTTP handler.
 type Server struct {
-	cfg     Config
-	kube    Kube
-	form    bucketPair // the forms
-	page    bucketPair // checks and submits
-	token   *limiter   // per token, on the checks
-	holds   chan struct{}
-	metrics *Metrics
-	log     func(msg string, kv ...any)
-	warn    func(msg string, kv ...any)
+	cfg           Config
+	kube          Kube
+	form          bucketPair // the forms
+	page          bucketPair // checks and submits
+	hubspotBucket bucketPair // the HubSpot webhook, as a whole
+	token         *limiter   // per token, on the checks
+	holds         chan struct{}
+	metrics       *Metrics
+	log           func(msg string, kv ...any)
+	warn          func(msg string, kv ...any)
 }
 
 // SetWarn sets the WARN-level logger (the info logger when unset).
 func (s *Server) SetWarn(f func(msg string, kv ...any)) { s.warn = f }
 
-// A bucketPair is a per-client bucket and the global one behind it.
+// A bucketPair is a per-client bucket and the global one behind it. A nil
+// client bucket means the route is limited only as a whole.
 type bucketPair struct {
 	client *limiter
 	global *rate.Limiter
@@ -154,18 +164,21 @@ func New(cfg Config, kube Kube, log func(msg string, kv ...any)) *Server {
 	if cfg.Burst <= 0 {
 		cfg.Burst = 5
 	}
-	if cfg.GlobalRatePerMinute <= 0 {
-		cfg.GlobalRatePerMinute = 10
-	}
-	if cfg.GlobalBurst <= 0 {
-		cfg.GlobalBurst = 20
-	}
+	// The shared bucket is at least ten clients' worth: one client at its
+	// own limit can never exhaust it for everyone.
+	cfg.GlobalRatePerMinute = orDefault(cfg.GlobalRatePerMinute, 100)
+	cfg.GlobalBurst = orDefault(cfg.GlobalBurst, 50)
+	cfg.HubSpotRatePerMinute = orDefault(cfg.HubSpotRatePerMinute, 60)
+	cfg.HubSpotBurst = orDefault(cfg.HubSpotBurst, 30)
 	cfg.PageRatePerMinute = orDefault(cfg.PageRatePerMinute, 30)
 	cfg.PageBurst = orDefault(cfg.PageBurst, 10)
 	cfg.PageGlobalRatePerMinute = orDefault(cfg.PageGlobalRatePerMinute, 120)
 	cfg.PageGlobalBurst = orDefault(cfg.PageGlobalBurst, 60)
 	if cfg.HoldTimeout <= 0 {
 		cfg.HoldTimeout = DefaultHoldTimeout
+	}
+	if cfg.ExpiredFloor <= 0 {
+		cfg.ExpiredFloor = DefaultExpiredFloor
 	}
 	if cfg.HoldInterval <= 0 {
 		cfg.HoldInterval = DefaultHoldInterval
@@ -181,11 +194,12 @@ func New(cfg Config, kube Kube, log func(msg string, kv ...any)) *Server {
 	}
 	return &Server{
 		cfg: cfg, kube: kube,
-		form:    newPair(cfg.RatePerMinute, cfg.Burst, cfg.GlobalRatePerMinute, cfg.GlobalBurst),
-		page:    newPair(cfg.PageRatePerMinute, cfg.PageBurst, cfg.PageGlobalRatePerMinute, cfg.PageGlobalBurst),
-		token:   newLimiter(cfg.TokenChecksPerMinute, cfg.TokenBurst),
-		holds:   make(chan struct{}, cfg.MaxHolds),
-		metrics: NewMetrics(), log: log,
+		form:          newPair(cfg.RatePerMinute, cfg.Burst, cfg.GlobalRatePerMinute, cfg.GlobalBurst),
+		page:          newPair(cfg.PageRatePerMinute, cfg.PageBurst, cfg.PageGlobalRatePerMinute, cfg.PageGlobalBurst),
+		hubspotBucket: bucketPair{global: rate.NewLimiter(rate.Limit(cfg.HubSpotRatePerMinute/60), cfg.HubSpotBurst)},
+		token:         newLimiter(cfg.TokenChecksPerMinute, cfg.TokenBurst),
+		holds:         make(chan struct{}, cfg.MaxHolds),
+		metrics:       NewMetrics(), log: log,
 	}
 }
 
@@ -234,7 +248,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.reply(w, http.StatusNotFound, bodyNotFound)
 			return
 		}
-		s.guard(w, r, s.form, s.hubspot)
+		s.guard(w, r, s.hubspotBucket, s.hubspot)
 	default:
 		s.reply(w, http.StatusNotFound, bodyNotFound)
 	}
@@ -257,7 +271,7 @@ func (s *Server) guard(w http.ResponseWriter, r *http.Request, b bucketPair, nex
 		s.reply(w, http.StatusMethodNotAllowed, bodyMethod)
 		return
 	}
-	if !b.client.allow(clientKey(r, s.cfg.TrustedProxies)) {
+	if b.client != nil && !b.client.allow(clientKey(r, s.cfg.TrustedProxies)) {
 		w.Header().Set("Retry-After", "60")
 		s.metrics.limited.WithLabelValues(route(r.URL.Path), "client").Inc()
 		s.reply(w, http.StatusTooManyRequests, bodyRateLimited)

@@ -384,6 +384,10 @@
               "type": "string",
               "pattern": "^([0-9]+(\\.[0-9]+)?(ms|s))+$"
             },
+            "expiredFloor": {
+              "type": "string",
+              "pattern": "^([0-9]+(\\.[0-9]+)?(ms|s))+$"
+            },
             "maxHolds": {
               "type": "integer",
               "minimum": 1,
@@ -425,6 +429,14 @@
                 "v2MaxSkew": {
                   "type": "string",
                   "pattern": "^([0-9]+(\\.[0-9]+)?(h|m|s))+$"
+                },
+                "ratePerMinute": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "burst": {
+                  "type": "integer",
+                  "minimum": 1
                 }
               }
             },
