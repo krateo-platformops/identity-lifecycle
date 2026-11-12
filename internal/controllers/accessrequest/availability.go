@@ -25,22 +25,27 @@ import (
 // One user is not a conflict: a user carrying this request's UID in
 // AttributeAccessRequestUID is the one this request created on an earlier
 // pass whose answer was lost (a 201, or a POST that timed out after it
-// committed, then no persisted id). Such a user is adopted (its id returned)
-// when nothing else holds the name: the binding to the request's UID, never
-// to the name, is what makes it the request's own. A realm that does not keep
+// committed, then no persisted id), found by the attribute search (ownUser).
+// Such a user is adopted (its id returned) when it is the one holding the
+// name and authn has nothing against it: the binding to the request's UID,
+// never to the name, is what makes it the request's own. A realm that does not keep
 // the attribute (its user profile must declare it, edit and view admin-only)
 // never adopts: the user is then a conflict, as before.
 func (e *external) unavailable(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest) (adopt, why string, err error) {
 	username := cr.Spec.Username
-	usr, err := e.gw.LookupUser(ctx, username)
+	holder, err := e.gw.LookupUserID(ctx, username)
 	if err != nil {
 		return "", "", err
 	}
-	if usr != nil {
-		if !createdBy(usr, cr) {
+	if holder != "" {
+		own, err := e.ownUser(ctx, cr)
+		if err != nil {
+			return "", "", err
+		}
+		if own == nil || own.ID != holder {
 			return "", fmt.Sprintf("an identity-provider user named %q exists (not created by this request)", username), nil
 		}
-		adopt = usr.ID
+		adopt = holder
 	}
 
 	// authn's verdict: reserved, claimed, held, provisioned or bound (its
@@ -64,6 +69,31 @@ func (e *external) unavailable(ctx context.Context, cr *accessrequestv1alpha1.Ac
 // so that no user can set or change it; without it the realm drops the
 // attribute and nothing is ever adopted.
 const AttributeAccessRequestUID = "krateo-access-request-uid"
+
+// ownUser is the user this request created, found by the UID it carries
+// (GET users?q=krateo-access-request-uid:<uid>), nil when there is none. The
+// answer is checked again here: exactly one user, holding exactly this UID
+// and this request's username. Two users carrying one UID is not a user of
+// this request's: nothing is adopted.
+func (e *external) ownUser(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest) (*idp.User, error) {
+	if cr.UID == "" {
+		return nil, nil
+	}
+	users, err := e.gw.UsersWithAttribute(ctx, AttributeAccessRequestUID, string(cr.UID))
+	if err != nil {
+		return nil, err
+	}
+	var own []idp.User
+	for i := range users {
+		if createdBy(&users[i], cr) {
+			own = append(own, users[i])
+		}
+	}
+	if len(own) != 1 || own[0].Username != cr.Spec.Username {
+		return nil, nil
+	}
+	return &own[0], nil
+}
 
 // createdBy reports whether the user carries exactly this request's UID.
 func createdBy(u *idp.User, cr *accessrequestv1alpha1.AccessRequest) bool {

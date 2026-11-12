@@ -185,6 +185,19 @@ expect "$REALM" "krateo" "the chart's realm is krateo"
 grep -qx tenants <<<"$RGROUPS" && pass "the chart renders group tenants" || fail "no group tenants in the chart"
 A -X POST "$KC/admin/realms" -d "$REALM_JSON" && pass "realm $REALM created as the chart renders it, SMTP to the sink" || { fail "realm"; exit 1; }
 for g in $RGROUPS; do A -X POST "$KC/admin/realms/$REALM/groups" -d "{\"name\":\"$g\"}" && pass "group $g" || fail "group $g"; done
+# The chart's user profile: the KeycloakUserProfile spec is Keycloak's UPConfig (the KOG's fields
+# are Keycloak's) once the KOG's configurationRef and realm are dropped.
+UPROFILE=$(python3 -I - "$REALM_RENDERED" <<'PY'
+import json, sys, yaml
+docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
+ups = [d for d in docs if d.get("kind") == "KeycloakUserProfile"]
+assert len(ups) == 1, "want one KeycloakUserProfile"
+spec = dict(ups[0]["spec"]); spec.pop("configurationRef", None); spec.pop("realm", None)
+print(json.dumps(spec))
+PY
+)
+echo "      user profile from the chart: attributes $(jq -c '[.attributes[].name]' <<<"$UPROFILE"), $(jq -c '.attributes[]|select(.name=="krateo-access-request-uid")|{permissions,validations}' <<<"$UPROFILE")"
+A -X PUT "$KC/admin/realms/$REALM/users/profile" -d "$UPROFILE" >/dev/null && pass "the chart's user profile applied to realm $REALM" || { fail "user profile"; exit 1; }
 expect "$(A "$KC/admin/realms/$REALM" | jq -r '[.actionTokenGeneratedByAdminLifespan,.registrationAllowed,.verifyEmail]|map(tostring)|join("/")')" \
   "$(jq -r '[.actionTokenGeneratedByAdminLifespan,.registrationAllowed,.verifyEmail]|map(tostring)|join("/")' <<<"$REALM_JSON")" "Keycloak holds the chart's lifespan and flags"
 A -X POST "$KC/admin/realms/krateo/clients" -d "{\"clientId\":\"identity-lifecycle\",\"publicClient\":false,\"serviceAccountsEnabled\":true,\"standardFlowEnabled\":false,\"directAccessGrantsEnabled\":false,\"secret\":\"$CS\"}"
@@ -197,7 +210,8 @@ RM=$(A "$KC/admin/realms/krateo/clients?clientId=realm-management" | jq -r '.[0]
 A -X POST "$KC/admin/realms/krateo/users" -d '{"username":"e2e-attr-probe","enabled":true,"email":"probe@e2e.example.invalid","firstName":"P","lastName":"R","attributes":{"krateo-access-request-uid":["probe-uid"]}}'
 PROBE=$(A "$KC/admin/realms/krateo/users?username=e2e-attr-probe&exact=true" | jq -r '.[0].attributes["krateo-access-request-uid"][0] // "DROPPED"')
 UPCFG=$(A "$KC/admin/realms/krateo/users/profile" | jq -c '{unmanagedAttributePolicy, declared: [.attributes[].name]}')
-echo "      user profile: $UPCFG; krateo-access-request-uid kept: $PROBE"
+echo "      user profile: $UPCFG"
+expect "$PROBE" "probe-uid" "the realm keeps krateo-access-request-uid on an admin create (the adoption binding)"
 A -X DELETE "$KC/admin/realms/krateo/users/$(A "$KC/admin/realms/krateo/users?username=e2e-attr-probe&exact=true" | jq -r '.[0].id')"
 ROLES=$(for r in ${CLIENT_ROLES//,/ }; do A "$KC/admin/realms/krateo/clients/$RM/roles/$r"; done | jq -s -c .)
 A -X POST "$KC/admin/realms/krateo/users/$SA/role-mappings/clients/$RM" -d "$ROLES" \
@@ -571,6 +585,64 @@ for i in 1 2 3 4 5; do
 done
 waitFor 30 sh -c "! kubectl -n $NS get accessrequestsubmission $SWR >/dev/null 2>&1" && pass "the submission is discarded after 5 wrong tokens" || fail "submission kept: $(kubectl -n $NS get accessrequestsubmission $SWR -o jsonpath='{.status.failures}')"
 expect "$(kubectl -n $NS get accessrequest "$(arname $E_WR)" -o name 2>/dev/null)" "" "wrong tokens filed nothing"
+
+step "10a. adoption: a lost status write after the user create, then the next pass adopts the user"
+E_AD=adopt@e2e.example.invalid; R_AD=$(arname $E_AD)
+file $E_AD e2eadopt
+AD_UID=$(ar "$R_AD" '{.metadata.uid}')
+# The answer of the create is lost: an admission policy refuses, for this request only, every
+# write that would record status.keycloakUserId.
+kubectl apply -f - >/dev/null <<EOF
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata: {name: e2e-lose-the-create-answer}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [identity.krateo.io]
+      apiVersions: ["*"]
+      operations: [UPDATE]
+      resources: [accessrequests, accessrequests/status]
+  validations:
+  - expression: "object.metadata.name != '$R_AD' || !has(object.status) || !has(object.status.keycloakUserId) || size(object.status.keycloakUserId) == 0"
+    message: "e2e: the write recording status.keycloakUserId is refused (the create's answer is lost)"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata: {name: e2e-lose-the-create-answer}
+spec:
+  policyName: e2e-lose-the-create-answer
+  validationActions: [Deny]
+EOF
+sleep 5 # the policy takes effect
+decide "$R_AD" Approved >/dev/null
+for i in $(seq 1 30); do [ "$(kcusers e2eadopt)" = 1 ] && break; sleep 2; done
+AD_KID=$(kcuser e2eadopt)
+expect "$(kcusers e2eadopt)" 1 "the create reached Keycloak"
+expect "$(A "$KC/admin/realms/krateo/users/$AD_KID" | jq -r '.attributes["krateo-access-request-uid"][0] // "none"')" "$AD_UID" "the user carries this request's UID"
+sleep 30 # several passes while the answer is lost
+expect "$(ar "$R_AD" '{.status.keycloakUserId}')" "" "the id is not recorded (the status write is refused)"
+expect "$(kcusers e2eadopt)/$(kcmails $E_AD)" "1/0" "while it is lost: still one user, no email"
+kubectl delete validatingadmissionpolicybinding e2e-lose-the-create-answer >/dev/null; kubectl delete validatingadmissionpolicy e2e-lose-the-create-answer >/dev/null
+waitFor 90 sh -c "[ \"\$(kubectl -n $NS get accessrequest $R_AD -o jsonpath='{.status.keycloakUserId}')\" = $AD_KID ]" \
+  && pass "the next pass adopted the user: status.keycloakUserId = the created user's id" || fail "not adopted: $(ar "$R_AD" '{.status.phase} {.status.conditions[?(@.type=="Ready")].message}')"
+waitFor 60 sh -c "[ \"\$(kubectl -n $NS get accessrequest $R_AD -o jsonpath='{.status.phase}')\" = EmailQueued ]" \
+  && pass "adopted, then joined and emailed: EmailQueued" || fail "phase $(ar "$R_AD" '{.status.phase}')"
+for i in $(seq 1 15); do [ "$(kcmails $E_AD)" -ge 1 ] && break; sleep 2; done
+expect "$(kcusers e2eadopt)/$(kcmails $E_AD)" "1/1" "no second create (one user), one set-password email"
+expect "$(A "$KC/admin/realms/krateo/users/$AD_KID/groups" | jq -r '[.[].name]|join(",")')" "tenants" "the adopted user is in group tenants"
+# The negative cases: a user holding the name with another request's UID, or with none.
+A -X POST "$KC/admin/realms/krateo/users" -d "{\"username\":\"e2eotheruid\",\"enabled\":true,\"email\":\"ou@e2e.example.invalid\",\"firstName\":\"O\",\"lastName\":\"U\",\"attributes\":{\"krateo-access-request-uid\":[\"$(python3 -I -c 'import uuid; print(uuid.uuid4())')\"]}}"
+A -X POST "$KC/admin/realms/krateo/users" -d '{"username":"e2enoattr","enabled":true,"email":"na@e2e.example.invalid","firstName":"N","lastName":"A"}'
+expect "$(A "$KC/admin/realms/krateo/users?username=e2eotheruid&exact=true" | jq -r '.[0].attributes["krateo-access-request-uid"][0] | length')" 36 "e2eotheruid carries another request's UID"
+for u in e2eotheruid e2enoattr; do file "$u@e2e.example.invalid" "$u"; decide "$(arname "$u@e2e.example.invalid")" Approved >/dev/null; done
+for u in e2eotheruid e2enoattr; do
+  r=$(arname "$u@e2e.example.invalid")
+  waitFor 60 sh -c "[ \"\$(kubectl -n $NS get accessrequest $r -o jsonpath='{.status.phase}')\" = Conflict ]" \
+    && pass "$u: Conflict ($(ready_reason "$r")), not adopted" || fail "$u: phase $(ar "$r" '{.status.phase}')"
+  expect "$(ar "$r" '{.status.keycloakUserId}')/$(kcusers $u)/$(kcmails "$u@e2e.example.invalid")" "/1/0" "$u: no id recorded, still one user, no email"
+done
 
 step "11. reject"
 file rej@e2e.example.invalid e2erej

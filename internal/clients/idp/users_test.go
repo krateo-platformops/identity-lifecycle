@@ -105,3 +105,37 @@ func TestJoinUserID(t *testing.T) {
 		t.Fatal("the new holder of the name was joined")
 	}
 }
+
+// The adoption lookup: GET users?q=<name>:<value>, and only the users whose
+// attribute holds exactly that one value, whatever the server answers.
+func TestUsersWithAttribute(t *testing.T) {
+	const attr, uid = "krateo-access-request-uid", "6f1c2a8e-0b7d-4e44-9a51-3f0e2d7c9b10"
+	fk, gw := newUserGateway(t)
+	ctx := context.Background()
+	own := fk.AddUserWithAttributes("ada", map[string][]string{attr: {uid}})
+	fk.AddUserWithAttributes("eve", map[string][]string{attr: {uid + "-longer"}})
+	fk.AddUserWithAttributes("mal", map[string][]string{attr: {uid, "another"}})
+	fk.AddUserWithAttributes("bob", map[string][]string{"other": {uid}})
+	fk.LooseAttributeSearch = true // a server whose search is not exact
+
+	users, err := gw.UsersWithAttribute(ctx, attr, uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(users) != 1 || users[0].ID != own || users[0].Username != "ada" {
+		t.Fatalf("want only ada, got %+v", users)
+	}
+	q := fk.LastQuery(idptest.CallLookupUser)
+	if q.Get("q") != attr+":"+uid || q.Get("briefRepresentation") != "false" {
+		t.Fatalf("query: %v", q)
+	}
+	for _, bad := range []string{"", "a:b", "a b", `a"b`} {
+		if _, err := gw.UsersWithAttribute(ctx, attr, bad); err == nil {
+			t.Fatalf("value %q must be refused before the call", bad)
+		}
+	}
+	fk.Force(idptest.CallLookupUser, http.StatusInternalServerError)
+	if _, err := gw.UsersWithAttribute(ctx, attr, uid); err == nil {
+		t.Fatal("a 500 is an error")
+	}
+}

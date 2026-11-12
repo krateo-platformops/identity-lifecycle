@@ -208,7 +208,14 @@ ones before it):
    baggage set to the AccessRequest's UID (authn's audit row requires it; the controller's own
    rows carry none), and is one audit row. The controller reads no Secret at all: its credentials are
    mounted. A user whose id the request already holds (`status.keycloakUserId`) is the
-   request's own, not a conflict.
+   request's own, not a conflict. So is the user this request created on a pass whose answer
+   was lost (a `201` whose status write failed): the controller sets the attribute
+   `krateo-access-request-uid` to the request's UID at creation, finds it with
+   `GET users?q=krateo-access-request-uid:<uid>`, checks the answer again (exactly one user,
+   holding exactly that value, with the request's username, the one holding the name), and
+   adopts it without a second create. Any other user holding the name is a `Conflict`. The
+   realm's user profile must declare the attribute, admin-only (krateo-keycloak-realm 0.3.0
+   does); a realm that drops it never adopts.
 2. **The Keycloak user**: `POST /admin/realms/{realm}/users`, enabled, with the email not
    verified and no credential; `status.keycloakUserId` is the id of Keycloak's `201`. A `409`
    (taken in between) is a `Conflict`. Then the user joins `accessRequest.group` (`tenants`),

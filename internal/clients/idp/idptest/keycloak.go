@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -63,6 +64,10 @@ type Keycloak struct {
 	// NoLocation makes a user creation answer 201 without a Location header.
 	NoLocation bool
 
+	// LooseAttributeSearch makes the attribute search (q=key:value) answer
+	// every user whose value starts with value, as a non-exact server would.
+	LooseAttributeSearch bool
+
 	// DropAttributes makes the fake behave as a realm whose user profile
 	// does not declare the attributes a creation sets: they are not stored.
 	DropAttributes bool
@@ -106,6 +111,20 @@ func (k *Keycloak) AddUser(username string) string {
 	id := k.newID("user")
 	k.users[username] = id
 	return id
+}
+
+// attributeMatches: the user's attribute key holds value (or, with
+// LooseAttributeSearch, a value starting with it). Callers hold k.mu.
+func (k *Keycloak) attributeMatches(id, key, value string) bool {
+	a, _ := k.created[id]["attributes"].(map[string]any)
+	vs, _ := a[key].([]any)
+	for _, v := range vs {
+		s, _ := v.(string)
+		if s == value || (k.LooseAttributeSearch && strings.HasPrefix(s, value)) {
+			return true
+		}
+	}
+	return false
 }
 
 // AddUserWithAttributes creates a user carrying attributes and returns its id.
@@ -324,6 +343,18 @@ func (k *Keycloak) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		q := r.URL.Query()
 		out := []map[string]any{}
+		if search := q.Get("q"); search != "" {
+			key, value, _ := strings.Cut(search, ":")
+			for name, id := range k.users {
+				if k.DropAttributes || !k.attributeMatches(id, key, value) {
+					continue
+				}
+				out = append(out, map[string]any{"id": id, "username": name, "enabled": true, "attributes": k.created[id]["attributes"]})
+			}
+			sort.Slice(out, func(i, j int) bool { return out[i]["username"].(string) < out[j]["username"].(string) })
+			writeJSON(w, out)
+			return
+		}
 		for name, id := range k.users {
 			if name == q.Get("username") || (q.Get("exact") != "true" && strings.HasPrefix(name, q.Get("username"))) {
 				u := map[string]any{"id": id, "username": name, "enabled": true}

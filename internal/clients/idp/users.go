@@ -35,6 +35,7 @@ type NewUser struct {
 // A User is a user as the identity provider holds it.
 type User struct {
 	ID         string
+	Username   string
 	Attributes map[string][]string
 }
 
@@ -61,9 +62,10 @@ type UserGateway interface {
 	// "" when there is none.
 	LookupUserID(ctx context.Context, username string) (string, error)
 
-	// LookupUser returns the user with exactly this username and its
-	// attributes, nil when there is none.
-	LookupUser(ctx context.Context, username string) (*User, error)
+	// UsersWithAttribute returns the users whose attribute name holds
+	// exactly one value, value. The server's search is not trusted to be
+	// exact: every user it answers is checked again.
+	UsersWithAttribute(ctx context.Context, name, value string) ([]User, error)
 
 	// CreateUser creates the user and returns the id Keycloak answered. A
 	// 409 answer returns ErrUserExists (wrapped).
@@ -89,26 +91,54 @@ var _ AccessGateway = (*Keycloak)(nil)
 //
 //	GET /admin/realms/{realm}/users?username={username}&exact=true
 func (k *Keycloak) LookupUserID(ctx context.Context, username string) (string, error) {
-	u, err := k.LookupUser(ctx, username)
+	tok, err := k.token(ctx)
+	if err != nil {
+		return "", err
+	}
+	u, err := k.lookupUser(ctx, tok, username)
 	if err != nil || u == nil {
 		return "", err
 	}
 	return u.ID, nil
 }
 
-// LookupUser implements UserGateway.
+// UsersWithAttribute implements UserGateway.
 //
-//	GET /admin/realms/{realm}/users?username={username}&exact=true   (full representation: attributes included)
-func (k *Keycloak) LookupUser(ctx context.Context, username string) (*User, error) {
+//	GET /admin/realms/{realm}/users?q={name}:{value}&briefRepresentation=false
+func (k *Keycloak) UsersWithAttribute(ctx context.Context, name, value string) ([]User, error) {
+	if name == "" || value == "" || strings.ContainsAny(name+value, ": \"") {
+		return nil, fmt.Errorf("keycloak: attribute search %q: the name and value must be non-empty, without ':', spaces or quotes", name)
+	}
 	tok, err := k.token(ctx)
 	if err != nil {
 		return nil, err
 	}
-	usr, err := k.lookupUser(ctx, tok, username)
-	if err != nil || usr == nil {
+	uri := fmt.Sprintf("%s/admin/realms/%s/users?q=%s&briefRepresentation=false",
+		strings.TrimSuffix(k.opts.BaseURL, "/"), url.PathEscape(k.opts.Realm), url.QueryEscape(name+":"+value))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, uri, nil)
+	if err != nil {
 		return nil, err
 	}
-	return &User{ID: usr.ID, Attributes: usr.Attributes}, nil
+	req.Header.Set("Authorization", "Bearer "+tok)
+	res, err := k.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("keycloak: attribute search %q: unexpected status %s", name, res.Status)
+	}
+	all := []keycloakUser{}
+	if err := json.NewDecoder(res.Body).Decode(&all); err != nil {
+		return nil, err
+	}
+	out := []User{}
+	for _, u := range all {
+		if v := u.Attributes[name]; len(v) == 1 && v[0] == value {
+			out = append(out, User{ID: u.ID, Username: u.Username, Attributes: u.Attributes})
+		}
+	}
+	return out, nil
 }
 
 // CreateUser implements UserGateway.

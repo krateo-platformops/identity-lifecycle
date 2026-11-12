@@ -671,6 +671,17 @@ func TestDuplicateUsernameIsSurfacedAndNeverCrossActs(t *testing.T) {
 	}
 }
 
+// inexactSearch answers the attribute search with a fixed user, whatever its
+// attribute holds: a server whose search is not exact.
+type inexactSearch struct {
+	idp.AccessGateway
+	user idp.User
+}
+
+func (g inexactSearch) UsersWithAttribute(context.Context, string, string) ([]idp.User, error) {
+	return []idp.User{g.user}, nil
+}
+
 // blindLookup makes the availability check miss a user (as two concurrent
 // approvals both checking before either creates).
 type blindLookup struct {
@@ -683,13 +694,6 @@ func (g blindLookup) LookupUserID(ctx context.Context, u string) (string, error)
 		return "", nil
 	}
 	return g.AccessGateway.LookupUserID(ctx, u)
-}
-
-func (g blindLookup) LookupUser(ctx context.Context, u string) (*idp.User, error) {
-	if *g.blind {
-		return nil, nil
-	}
-	return g.AccessGateway.LookupUser(ctx, u)
 }
 
 func TestConcurrentApprovalsAreSerializedByKeycloak(t *testing.T) {
@@ -850,6 +854,8 @@ func TestAdoptionIsBoundToThisRequest(t *testing.T) {
 	cases := map[string]struct {
 		attrs map[string][]string
 		drop  bool
+		loose bool
+		twin  bool
 		taken string
 		objs  []client.Object
 	}{
@@ -859,12 +865,18 @@ func TestAdoptionIsBoundToThisRequest(t *testing.T) {
 		"this UID, but the realm drops it":           {attrs: map[string][]string{AttributeAccessRequestUID: {testUID}}, drop: true},
 		"this UID, but authn holds the name":         {attrs: map[string][]string{AttributeAccessRequestUID: {testUID}}, taken: "name_claimed"},
 		"this UID, but authn says the name is bound": {attrs: map[string][]string{AttributeAccessRequestUID: {testUID}}, taken: "name_bound"},
+		"a longer UID, from a non-exact search":      {attrs: map[string][]string{AttributeAccessRequestUID: {testUID + "0"}}, loose: true},
+		"this UID on another user too":               {attrs: map[string][]string{AttributeAccessRequestUID: {testUID}}, twin: true},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
 			h := newHarness(t, nil, c.objs, withoutHubSpot)
 			h.fk.AddUserWithAttributes("ada", c.attrs)
+			if c.twin {
+				h.fk.AddUserWithAttributes("ada-twin", map[string][]string{AttributeAccessRequestUID: {testUID}})
+			}
 			h.fk.DropAttributes = c.drop
+			h.fk.LooseAttributeSearch = c.loose
 			if c.taken != "" {
 				h.take("ada", c.taken)
 			}
@@ -880,6 +892,34 @@ func TestAdoptionIsBoundToThisRequest(t *testing.T) {
 			}
 		})
 	}
+	t.Run("the search answers another UID: the controller checks again", func(t *testing.T) {
+		h := newHarness(t, nil, nil, withoutHubSpot)
+		id := h.fk.AddUserWithAttributes("ada", map[string][]string{AttributeAccessRequestUID: {testUID + "0"}})
+		inner := h.c.newGateway
+		h.c.newGateway = func(o idp.KeycloakOpts) idp.AccessGateway {
+			return inexactSearch{inner(o), idp.User{ID: id, Username: "ada", Attributes: map[string][]string{AttributeAccessRequestUID: {testUID + "0"}}}}
+		}
+		h.reconcile()
+		h.decide(accessrequestv1alpha1.DecisionApproved, true)
+		h.reconcile()
+		if cr := h.get(); cr.Status.Phase != accessrequestv1alpha1.PhaseConflict || cr.Status.KeycloakUserID != "" {
+			t.Fatalf("want Conflict without an id, got %q %q", cr.Status.Phase, cr.Status.KeycloakUserID)
+		}
+	})
+	t.Run("the user with this UID is not the one holding the name", func(t *testing.T) {
+		h := newHarness(t, nil, nil, withoutHubSpot)
+		h.fk.AddUser("ada")
+		inner := h.c.newGateway
+		h.c.newGateway = func(o idp.KeycloakOpts) idp.AccessGateway {
+			return inexactSearch{inner(o), idp.User{ID: "another-id", Username: "ada", Attributes: map[string][]string{AttributeAccessRequestUID: {testUID}}}}
+		}
+		h.reconcile()
+		h.decide(accessrequestv1alpha1.DecisionApproved, true)
+		h.reconcile()
+		if cr := h.get(); cr.Status.Phase != accessrequestv1alpha1.PhaseConflict || cr.Status.KeycloakUserID != "" {
+			t.Fatalf("want Conflict without an id, got %q %q", cr.Status.Phase, cr.Status.KeycloakUserID)
+		}
+	})
 	t.Run("this UID, nothing else holds the name: adopted", func(t *testing.T) {
 		h := newHarness(t, nil, nil, withoutHubSpot)
 		id := h.fk.AddUserWithAttributes("ada", map[string][]string{AttributeAccessRequestUID: {testUID}})
@@ -888,6 +928,9 @@ func TestAdoptionIsBoundToThisRequest(t *testing.T) {
 		h.reconcile()
 		if cr := h.get(); cr.Status.KeycloakUserID != id || h.fk.Calls(idptest.CallCreateUser) != 0 {
 			t.Fatalf("want the user adopted without a create, got %q, %d creates", cr.Status.KeycloakUserID, h.fk.Calls(idptest.CallCreateUser))
+		}
+		if q := h.fk.LastQuery(idptest.CallLookupUser); q.Get("q") != AttributeAccessRequestUID+":"+testUID {
+			t.Fatalf("the adoption lookup is the attribute search, got %v", q)
 		}
 	})
 }
