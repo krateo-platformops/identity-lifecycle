@@ -29,6 +29,22 @@ spec:
   hard:
     count/accessrequests.identity.krateo.io: {{ .maxStoredRequests | quote }}
 {{- end }}
+{{- with .confirmation }}
+---
+# The caps on unconfirmed submissions and pending confirmations, separate from the request cap:
+# with the global filing rate and the 24h expiry, unconfirmed spam cannot fill the requests'.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: {{ $name }}-access-request-submissions
+  namespace: {{ $.Values.accessRequest.namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+spec:
+  hard:
+    count/accessrequestsubmissions.identity.krateo.io: {{ .maxStoredSubmissions | quote }}
+    count/accessrequestconfirmations.identity.krateo.io: {{ .maxStoredConfirmations | quote }}
+{{- end }}
 ---
 # The controller on AccessRequests: in their one namespace only (the controller's cache
 # watches nothing else).
@@ -42,9 +58,17 @@ metadata:
 rules:
   - apiGroups: ["identity.krateo.io"]
     resources: ["accessrequests"]
-    verbs: ["get", "list", "watch", "update"]
+    verbs: ["get", "list", "watch", "update", "create"]
   - apiGroups: ["identity.krateo.io"]
     resources: ["accessrequests/status"]
+    verbs: ["get", "update"]
+  # The confirmation: submissions are confirmed (status) or deleted; confirmations are read
+  # and deleted. A confirmed submission becomes an AccessRequest (create, above).
+  - apiGroups: ["identity.krateo.io"]
+    resources: ["accessrequestsubmissions", "accessrequestconfirmations"]
+    verbs: ["get", "list", "watch", "delete"]
+  - apiGroups: ["identity.krateo.io"]
+    resources: ["accessrequestsubmissions/status"]
     verbs: ["get", "update"]
   # The stored-request cap, read to export it and Event when it fills (the Event is recorded
   # on the quota, with the controller's events grant).
@@ -68,74 +92,38 @@ subjects:
     name: {{ $sa }}
     namespace: {{ $.Release.Namespace }}
 ---
-# The availability check and the first-sign-in check read authn's <username>-clientconfig
-# Secrets (metadata only, by name: get, never list; never written). The name is the
-# requested user's, so no resourceNames can narrow it.
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
+# authn's username check: the controller's ServiceAccount (never the intake's) opted in, in the
+# namespace authn reads mappings from. The render FAILS, never skips, unless authn's mapping
+# CRD is served with spec.usernameCheck: an older CRD would prune the field, and the
+# controller would 403 for ever.
+{{- $crd := lookup "apiextensions.k8s.io/v1" "CustomResourceDefinition" "" "serviceaccounts.serviceaccount.authn.krateo.io" }}
+{{- if $crd }}
+{{- $served := false }}
+{{- range ($crd.spec).versions }}
+{{- if and (eq .name "v1alpha1") .served (dig "schema" "openAPIV3Schema" "properties" "spec" "properties" "usernameCheck" "" .) }}
+{{- $served = true }}
+{{- end }}
+{{- end }}
+{{- if not $served }}
+{{- fail "authn's ServiceAccount mapping CRD (serviceaccounts.serviceaccount.authn.krateo.io v1alpha1) has no spec.usernameCheck: install the authn-crds release that serves it, or the controller's username check is refused (403)" }}
+{{- end }}
+{{- else if not .authn.usernameCheckCRDVerified }}
+{{- fail "cannot verify authn's ServiceAccount mapping CRD (serviceaccounts.serviceaccount.authn.krateo.io) serves spec.usernameCheck: it is absent, or there is no cluster to look it up in. Install authn's CRDs first; for an offline render (helm template, CI) set accessRequest.authn.usernameCheckCRDVerified=true" }}
+{{- end }}
+apiVersion: serviceaccount.authn.krateo.io/v1alpha1
+kind: ServiceAccount
 metadata:
-  name: {{ $name }}-access-requests-clientconfig
-  namespace: {{ .clientConfigNamespace }}
+  name: {{ $sa }}
+  namespace: {{ .authn.namespace }}
   labels:
     {{- include "identity-lifecycle.labels" $ | nindent 4 }}
-rules:
-  - apiGroups: [""]
-    resources: ["secrets"]
-    verbs: ["get"]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: {{ $name }}-access-requests-clientconfig
-  namespace: {{ .clientConfigNamespace }}
-  labels:
-    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: Role
-  name: {{ $name }}-access-requests-clientconfig
-subjects:
-  - kind: ServiceAccount
-    name: {{ $sa }}
+spec:
+  serviceAccountRef:
     namespace: {{ $.Release.Namespace }}
-{{- $named := list (dict "ns" .keycloak.clientSecretRef.namespace "name" .keycloak.clientSecretRef.name) }}
-{{- if .hubspot.enabled }}
-{{- $named = append $named (dict "ns" .hubspot.tokenSecretRef.namespace "name" .hubspot.tokenSecretRef.name) }}
-{{- end }}
-{{- range $i, $s := $named }}
-{{- if and $s.name (ne $s.ns $.Values.accessRequest.clientConfigNamespace) }}
----
-# A named credential Secret (the Keycloak client secret, the HubSpot token): get, by name only.
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  name: {{ $name }}-access-requests-secret-{{ $i }}
-  namespace: {{ $s.ns }}
-  labels:
-    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
-rules:
-  - apiGroups: [""]
-    resources: ["secrets"]
-    resourceNames: [{{ $s.name | quote }}]
-    verbs: ["get"]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: {{ $name }}-access-requests-secret-{{ $i }}
-  namespace: {{ $s.ns }}
-  labels:
-    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: Role
-  name: {{ $name }}-access-requests-secret-{{ $i }}
-subjects:
-  - kind: ServiceAccount
     name: {{ $sa }}
-    namespace: {{ $.Release.Namespace }}
-{{- end }}
-{{- end }}
+  principal: controller
+  usernameCheck:
+    allowed: true
 ---
 # Server-side attribution of a decision, as Kyverno CEL policies (policies.kyverno.io/v1,
 # Kyverno >= 1.19) in the requests' one namespace. Policies of their own: no other policy is

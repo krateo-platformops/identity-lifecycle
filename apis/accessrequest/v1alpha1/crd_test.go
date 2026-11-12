@@ -23,8 +23,12 @@ import (
 // the apiserver's own CEL validator. No cluster is involved.
 
 func loadCRD(t *testing.T) (*apiextensions.CustomResourceDefinition, *schema.Structural) {
+	return loadCRDFile(t, "identity.krateo.io_accessrequests.yaml")
+}
+
+func loadCRDFile(t *testing.T, file string) (*apiextensions.CustomResourceDefinition, *schema.Structural) {
 	t.Helper()
-	b, err := os.ReadFile("../../../crds/identity.krateo.io_accessrequests.yaml")
+	b, err := os.ReadFile("../../../crds/" + file)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,9 +53,71 @@ func loadCRD(t *testing.T) (*apiextensions.CustomResourceDefinition, *schema.Str
 }
 
 func TestCRDPassesApiserverValidation(t *testing.T) {
-	crd, _ := loadCRD(t)
-	if errs := validation.ValidateCustomResourceDefinition(context.Background(), crd); len(errs) > 0 {
-		t.Fatalf("the apiserver would refuse the CRD:\n%v", errs.ToAggregate())
+	for _, f := range []string{"identity.krateo.io_accessrequests.yaml", "identity.krateo.io_accessrequestsubmissions.yaml",
+		"identity.krateo.io_accessrequestconfirmations.yaml"} {
+		crd, _ := loadCRDFile(t, f)
+		if errs := validation.ValidateCustomResourceDefinition(context.Background(), crd); len(errs) > 0 {
+			t.Fatalf("the apiserver would refuse %s:\n%v", f, errs.ToAggregate())
+		}
+	}
+}
+
+// The submission and the confirmation are immutable, and the shapes hold.
+func TestSubmissionAndConfirmationRules(t *testing.T) {
+	_, ss := loadCRDFile(t, "identity.krateo.io_accessrequestsubmissions.yaml")
+	sub := func() map[string]any {
+		m := spec()
+		delete(m, "decision")
+		return m
+	}
+	v := cel.NewValidator(ss, true, celconfig.PerCallLimit)
+	run := func(n, o map[string]any) string {
+		var old any
+		if o != nil {
+			old = obj(o)
+		}
+		errs, _ := v.Validate(context.Background(), field.NewPath(""), ss, obj(n), old, celconfig.RuntimeCELCostBudget)
+		if len(errs) == 0 {
+			return ""
+		}
+		return errs.ToAggregate().Error()
+	}
+	if got := run(sub(), nil); got != "" {
+		t.Fatalf("create refused: %s", got)
+	}
+	changed := sub()
+	changed["username"] = "eve"
+	if got := run(changed, sub()); !strings.Contains(got, "a submission is immutable") {
+		t.Fatalf("a changed submission: %q", got)
+	}
+	ag := sub()
+	ag["source"] = "agentiko.eu"
+	if got := run(ag, nil); !strings.Contains(got, "hubspotContactId is required") {
+		t.Fatalf("agentiko.eu without a contact: %q", got)
+	}
+
+	crd, cs := loadCRDFile(t, "identity.krateo.io_accessrequestconfirmations.yaml")
+	sv, _, err := apiservervalidation.NewSchemaValidator(crd.Spec.Validation.OpenAPIV3Schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conf := func(h string) map[string]any {
+		return map[string]any{"apiVersion": "identity.krateo.io/v1alpha1", "kind": "AccessRequestConfirmation",
+			"metadata": map[string]any{"name": "sub-x", "namespace": "ns"}, "spec": map[string]any{"tokenHash": h}}
+	}
+	good := strings.Repeat("ab", 32)
+	if errs := apiservervalidation.ValidateCustomResource(field.NewPath(""), conf(good), sv); len(errs) > 0 {
+		t.Fatalf("a SHA-256 hash refused: %v", errs.ToAggregate())
+	}
+	for _, bad := range []string{"not-a-hash", strings.Repeat("AB", 32), strings.Repeat("a", 63)} {
+		if errs := apiservervalidation.ValidateCustomResource(field.NewPath(""), conf(bad), sv); len(errs) == 0 {
+			t.Fatalf("tokenHash %q accepted", bad)
+		}
+	}
+	cv := cel.NewValidator(cs, true, celconfig.PerCallLimit)
+	errs, _ := cv.Validate(context.Background(), field.NewPath(""), cs, conf(strings.Repeat("cd", 32)), conf(good), celconfig.RuntimeCELCostBudget)
+	if len(errs) == 0 || !strings.Contains(errs.ToAggregate().Error(), "tokenHash is immutable") {
+		t.Fatalf("a changed tokenHash: %v", errs.ToAggregate())
 	}
 }
 

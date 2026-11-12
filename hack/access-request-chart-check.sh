@@ -18,8 +18,11 @@ sed -i.bak 's/CHART_VERSION/0.0.0/g' "$tmp/chart/Chart.yaml" "$tmp/chart/values.
 cat > "$tmp/on.yaml" <<'VALUES'
 accessRequest:
   enabled: true
-  keycloak: {url: "https://kc.example.com", realm: krateo, clientId: il, clientSecretRef: {namespace: keycloak, name: kc, key: secret}}
-  hubspot: {enabled: true, portalId: "1", formGuid: g, processingConsentText: x, tokenSecretRef: {namespace: hubspot, name: hs-token, key: token}}
+  keycloak: {url: "https://kc.example.com", realm: krateo, clientId: il, clientSecretRef: {name: kc, key: secret}}
+  hubspot: {enabled: true, portalId: "1", formGuid: g, processingConsentText: x, tokenSecretRef: {name: hs-token, key: token}}
+  authn: {usernameCheckCRDVerified: true}
+  confirmation: {linkBaseUrl: "https://cmp.example.com/request-access/confirm"}
+  smtp: {mailbox: noreply@example.com, tenantId: tenant, clientId: app}
   intake:
     enabled: true
     publicBaseUrl: https://cmp.example.com
@@ -46,7 +49,7 @@ role=$(by '^kind: Role$' 'name: identity-lifecycle-intake$')
 grep -q '^  namespace: krateo-access-requests$' "$role" || err "the intake Role is not in the requests' namespace"
 [ "$(grep -c 'verbs:' "$role")" = 1 ] || err "the intake Role has more than one rule"
 grep -q 'verbs: \["create"\]$' "$role" || err "the intake Role's verbs are not [create]"
-grep -q 'resources: \["accessrequests"\]$' "$role" || err "the intake Role is not on accessrequests"
+grep -q 'resources: \["accessrequestsubmissions", "accessrequestconfirmations"\]$' "$role" || err "the intake Role is not on submissions and confirmations only"
 # The intake's ServiceAccount is bound once, to that Role.
 n=$(grep -l 'name: identity-lifecycle-intake$' "$docs"/*.yaml | xargs grep -l -E '^kind: (RoleBinding|ClusterRoleBinding)$' | wc -l | tr -d ' ')
 [ "$n" = 1 ] || err "the intake ServiceAccount is bound $n times, want 1"
@@ -54,12 +57,27 @@ by '^kind: ClusterRoleBinding$' 'identity-lifecycle-intake' | grep -q . && err "
 
 # The controller: accessrequests only through the namespaced Role; Secrets get-only.
 grep -q accessrequests "$(by '^kind: ClusterRole$' 'identity-lifecycle-controller')" && err "the ClusterRole grants accessrequests"
-for f in $(grep -l '"secrets"' "$docs"/*.yaml); do
-  grep -A2 '"secrets"' "$f" | grep 'verbs:' | grep -qv 'verbs: \["get"\]$' && err "a Secret rule is not get-only: $f"
+ctrl=$(by '^kind: Deployment$' 'name: identity-lifecycle-controller$')
+# Zero Secret RBAC: the credentials are mounted (the kubelet reads them), and whether a name is
+# taken is authn's answer, so no rule anywhere names secrets.
+grep -l '"secrets"' "$docs"/*.yaml | grep -q . && err "a rule grants secrets: $(grep -l '"secrets"' "$docs"/*.yaml)"
+for v in ar-keycloak ar-smtp ar-hubspot ar-authn; do
+  grep -q "name: $v\$" "$ctrl" || err "the controller does not mount $v"
 done
-named=$(by '^kind: Role$' 'resourceNames:')
-grep -q '"kc"' <<<"$(cat $named)" || err "no by-name Role for the Keycloak client Secret"
-grep -q '"hs-token"' <<<"$(cat $named)" || err "no by-name Role for the HubSpot token Secret"
+grep -A4 'serviceAccountToken:' "$ctrl" | grep -q 'audience: authn' || err "no projected token for audience authn"
+# authn's mapping: exactly one, the controller's ServiceAccount, never the intake's.
+maps=$(grep -l '^apiVersion: serviceaccount.authn.krateo.io/v1alpha1$' "$docs"/*.yaml || true)
+[ "$(wc -w <<<"$maps" | tr -d ' ')" = 1 ] || err "want one authn mapping, got: $maps"
+grep -A2 'serviceAccountRef:' $maps | grep -q 'name: identity-lifecycle-controller$' || err "the mapping does not name the controller's ServiceAccount"
+grep -q 'identity-lifecycle-intake' $maps && err "the intake is opted in to the username check"
+grep -A1 'usernameCheck:' $maps | grep -q 'allowed: true' || err "the mapping does not allow the username check"
+grep -q 'groups:' $maps && err "the mapping carries groups"
+# The render fails, never skips, when authn's mapping CRD cannot be verified.
+if o=$(helm template t "$tmp/chart" -f "$tmp/on.yaml" --set accessRequest.authn.usernameCheckCRDVerified=false 2>&1); then
+  err "rendered without a verified authn mapping CRD"
+elif ! grep -q 'serves spec.usernameCheck' <<<"$o"; then
+  err "refused, but not for the authn mapping CRD: $o"
+fi
 
 # Selectors: the controller's selector never matches an intake pod.
 ctrl=$(by '^kind: Deployment$' 'name: identity-lifecycle-controller$')
@@ -137,5 +155,5 @@ if o=$(helm template t "$tmp/chart" --set accessRequest.enabled=true 2>&1); then
 elif ! grep -q 'accessRequest.keycloak.url is required' <<<"$o"; then
   err "refused, but not for the Keycloak url: $o"
 fi
-[ "$fail" = 0 ] && echo "ok: access-request chart (off by default, intake create-only, namespaced, get-only Secrets, own selector, policies always on)"
+[ "$fail" = 0 ] && echo "ok: access-request chart (off by default, intake create-only, namespaced, no Secret RBAC, one authn mapping, own selector, policies always on)"
 exit "$fail"

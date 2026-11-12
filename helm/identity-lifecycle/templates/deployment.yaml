@@ -67,3 +67,11 @@ spec:
               containerPort: 8080
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
+          {{- if .Values.accessRequest.enabled }}
+          volumeMounts:
+            {{- include "identity-lifecycle.accessRequestMounts" .Values.accessRequest | nindent 12 }}
+          {{- end }}
+      {{- if .Values.accessRequest.enabled }}
+      volumes:
+        {{- include "identity-lifecycle.accessRequestVolumes" .Values.accessRequest | nindent 8 }}
+      {{- end }}

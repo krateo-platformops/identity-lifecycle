@@ -67,13 +67,13 @@ accessRequest:
   namespace: krateo-access-requests
   createNamespace: true
   # Keycloak admin API (a client with realm-management manage-users). Never read from a
-  # request: requests come from a public intake.
+  # request: requests come from a public intake. The client secret is a Secret in the release
+  # namespace, MOUNTED into the controller: the controller reads no Secret through the API.
   keycloak:
     url: ""
     realm: ""
     clientId: ""
     clientSecretRef:
-      namespace: krateo-system
       name: ""
       key: ""
     insecure: false
@@ -84,11 +84,42 @@ accessRequest:
     # Optional landing page once the actions are done.
     clientId: ""
     redirectUri: ""
-  # authn's <username>-clientconfig Secrets: read (metadata only) for the availability check
-  # and the first sign-in, never written.
-  clientConfigNamespace: krateo-system
-  # When set, a sign-in counts as the user's onboarding only with this issuer in the claim.
-  oidcIssuer: ""
+  # authn's internal username check (POST <url>/usernames/check): whether a name is taken is
+  # authn's verdict. The controller calls it with a projected ServiceAccount token (audience
+  # authn), and the chart opts its ServiceAccount in with authn's mapping CR, rendered in
+  # `namespace` (where authn reads mappings). The render FAILS unless authn's mapping CRD is
+  # served with spec.usernameCheck (looked up in the cluster); usernameCheckCRDVerified: true
+  # asserts it where there is no cluster to look in (helm template, CI).
+  authn:
+    url: http://authn-internal.krateo-system.svc:8090
+    namespace: krateo-system
+    usernameCheckCRDVerified: false
+  # Email confirmation before a request exists: the intake files a submission, the controller
+  # emails a one-time link to the address, and only a confirmed submission becomes an
+  # AccessRequest. linkBaseUrl is the requester's confirmation page (the token rides in its
+  # fragment).
+  confirmation:
+    linkBaseUrl: ""
+    ttl: 24h
+    maxFailures: 5
+    # Caps on the unconfirmed submissions and the pending confirmations (ResourceQuota counts,
+    # separate from the request cap: unconfirmed spam cannot fill the requests' one).
+    maxStoredSubmissions: 2000
+    maxStoredConfirmations: 100
+  # The controller's mail sender for the confirmation. xoauth2: Microsoft 365 SMTP AUTH XOAUTH2
+  # (an Entra app's client_credentials token; its client secret is a Secret in the release
+  # namespace, mounted read-only). plain: no TLS and no auth, for a test SMTP sink only.
+  smtp:
+    mode: xoauth2
+    host: smtp.office365.com
+    port: 587
+    mailbox: ""
+    fromName: Krateo
+    tenantId: ""
+    clientId: ""
+    secretRef:
+      name: keycloak-smtp
+      key: clientSecret
   # Cap on the requests stored in the namespace (a ResourceQuota count): the intake answers
   # 503 once it is reached. 0 renders no quota.
   maxStoredRequests: 200
@@ -115,13 +146,13 @@ accessRequest:
     newsletterConsentText: ""
     pageUri: ""
     pageName: ""
-    # Private app (contacts write) token: read on use, never logged or recorded.
+    # Private app (contacts read and write) token: a Secret in the release namespace, mounted
+    # read-only; read on use, never logged or recorded.
     tokenSecretRef:
-      namespace: krateo-system
       name: hubspot-private-app
       key: token
   # The public intake: its own Deployment and ServiceAccount, allowed only to create
-  # accessrequests in `namespace`.
+  # submissions and confirmations in `namespace`.
   intake:
     enabled: false
     replicas: 1

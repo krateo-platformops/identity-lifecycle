@@ -191,11 +191,6 @@
               "type": "object",
               "additionalProperties": false,
               "properties": {
-                "namespace": {
-                  "type": "string",
-                  "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
-                  "maxLength": 63
-                },
                 "name": {
                   "type": "string"
                 },
@@ -229,14 +224,6 @@
             }
           }
         },
-        "clientConfigNamespace": {
-          "type": "string",
-          "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
-          "maxLength": 63
-        },
-        "oidcIssuer": {
-          "type": "string"
-        },
         "maxStoredRequests": {
           "type": "integer",
           "minimum": 0
@@ -246,8 +233,23 @@
           "additionalProperties": false,
           "description": "Who may change spec.decision: members of groups, or users. Never a ServiceAccount.",
           "properties": {
-            "groups": {"type": "array", "items": {"type": "string", "minLength": 1}},
-            "users": {"type": "array", "items": {"type": "string", "minLength": 1, "not": {"pattern": "^system:serviceaccount:"}}}
+            "groups": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "users": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "not": {
+                  "pattern": "^system:serviceaccount:"
+                }
+              }
+            }
           }
         },
         "hubspot": {
@@ -292,11 +294,6 @@
               "type": "object",
               "additionalProperties": false,
               "properties": {
-                "namespace": {
-                  "type": "string",
-                  "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
-                  "maxLength": 63
-                },
                 "name": {
                   "type": "string"
                 },
@@ -334,8 +331,14 @@
                 "pattern": "^[0-9a-fA-F:.]+/[0-9]+$"
               }
             },
-            "globalRatePerMinute": {"type": "integer", "minimum": 1},
-            "globalBurst": {"type": "integer", "minimum": 1},
+            "globalRatePerMinute": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "globalBurst": {
+              "type": "integer",
+              "minimum": 1
+            },
             "ratePerMinute": {
               "type": "integer",
               "minimum": 1
@@ -365,8 +368,14 @@
                 "allowV2": {
                   "type": "boolean"
                 },
-                "v2TimestampField": {"type": "string", "minLength": 1},
-                "v2MaxSkew": {"type": "string", "pattern": "^([0-9]+(\\.[0-9]+)?(h|m|s))+$"}
+                "v2TimestampField": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "v2MaxSkew": {
+                  "type": "string",
+                  "pattern": "^([0-9]+(\\.[0-9]+)?(h|m|s))+$"
+                }
               }
             },
             "resources": {
@@ -396,6 +405,96 @@
                       "type": "string"
                     }
                   }
+                }
+              }
+            }
+          }
+        },
+        "authn": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "url": {
+              "type": "string",
+              "pattern": "^https?://"
+            },
+            "namespace": {
+              "type": "string",
+              "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+              "maxLength": 63
+            },
+            "usernameCheckCRDVerified": {
+              "type": "boolean"
+            }
+          }
+        },
+        "confirmation": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "linkBaseUrl": {
+              "type": "string",
+              "pattern": "^(https://[^#]+)?$"
+            },
+            "ttl": {
+              "type": "string",
+              "pattern": "^([0-9]+(\\.[0-9]+)?(h|m|s))+$"
+            },
+            "maxFailures": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 20
+            },
+            "maxStoredSubmissions": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "maxStoredConfirmations": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "smtp": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "mode": {
+              "type": "string",
+              "enum": [
+                "xoauth2",
+                "plain"
+              ]
+            },
+            "host": {
+              "type": "string"
+            },
+            "port": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            },
+            "mailbox": {
+              "type": "string"
+            },
+            "fromName": {
+              "type": "string"
+            },
+            "tenantId": {
+              "type": "string"
+            },
+            "clientId": {
+              "type": "string"
+            },
+            "secretRef": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "key": {
+                  "type": "string"
                 }
               }
             }

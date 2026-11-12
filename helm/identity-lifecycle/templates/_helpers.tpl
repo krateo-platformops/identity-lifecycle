@@ -47,12 +47,8 @@ Required values fail the render when the controller is enabled without them.
   value: {{ required "accessRequest.keycloak.realm is required" .keycloak.realm | quote }}
 - name: IDENTITY_LIFECYCLE_AR_KEYCLOAK_CLIENT_ID
   value: {{ required "accessRequest.keycloak.clientId is required" .keycloak.clientId | quote }}
-- name: IDENTITY_LIFECYCLE_AR_KEYCLOAK_SECRET_NAMESPACE
-  value: {{ .keycloak.clientSecretRef.namespace | quote }}
-- name: IDENTITY_LIFECYCLE_AR_KEYCLOAK_SECRET_NAME
-  value: {{ required "accessRequest.keycloak.clientSecretRef.name is required" .keycloak.clientSecretRef.name | quote }}
-- name: IDENTITY_LIFECYCLE_AR_KEYCLOAK_SECRET_KEY
-  value: {{ required "accessRequest.keycloak.clientSecretRef.key is required" .keycloak.clientSecretRef.key | quote }}
+- name: IDENTITY_LIFECYCLE_AR_KEYCLOAK_SECRET_FILE
+  value: /var/run/secrets/access-request/keycloak/client-secret
 - name: IDENTITY_LIFECYCLE_AR_KEYCLOAK_INSECURE
   value: {{ .keycloak.insecure | quote }}
 - name: IDENTITY_LIFECYCLE_AR_GROUP
@@ -63,10 +59,34 @@ Required values fail the render when the controller is enabled without them.
   value: {{ .email.clientId | quote }}
 - name: IDENTITY_LIFECYCLE_AR_EMAIL_REDIRECT_URI
   value: {{ .email.redirectUri | quote }}
-- name: IDENTITY_LIFECYCLE_AR_CLIENTCONFIG_NAMESPACE
-  value: {{ .clientConfigNamespace | quote }}
-- name: IDENTITY_LIFECYCLE_AR_OIDC_ISSUER
-  value: {{ .oidcIssuer | quote }}
+- name: IDENTITY_LIFECYCLE_AR_AUTHN_URL
+  value: {{ required "accessRequest.authn.url is required" .authn.url | quote }}
+- name: IDENTITY_LIFECYCLE_AR_AUTHN_TOKEN_FILE
+  value: /var/run/secrets/access-request/authn/token
+- name: IDENTITY_LIFECYCLE_AR_CONFIRM_LINK_BASE_URL
+  value: {{ required "accessRequest.confirmation.linkBaseUrl is required (the requester's confirmation page, https://...)" .confirmation.linkBaseUrl | quote }}
+- name: IDENTITY_LIFECYCLE_AR_CONFIRM_TTL
+  value: {{ .confirmation.ttl | quote }}
+- name: IDENTITY_LIFECYCLE_AR_CONFIRM_MAX_FAILURES
+  value: {{ .confirmation.maxFailures | quote }}
+- name: IDENTITY_LIFECYCLE_AR_SMTP_MODE
+  value: {{ .smtp.mode | quote }}
+- name: IDENTITY_LIFECYCLE_AR_SMTP_HOST
+  value: {{ required "accessRequest.smtp.host is required" .smtp.host | quote }}
+- name: IDENTITY_LIFECYCLE_AR_SMTP_PORT
+  value: {{ .smtp.port | quote }}
+- name: IDENTITY_LIFECYCLE_AR_SMTP_MAILBOX
+  value: {{ required "accessRequest.smtp.mailbox is required" .smtp.mailbox | quote }}
+- name: IDENTITY_LIFECYCLE_AR_SMTP_FROM_NAME
+  value: {{ .smtp.fromName | quote }}
+{{- if eq .smtp.mode "xoauth2" }}
+- name: IDENTITY_LIFECYCLE_AR_SMTP_TENANT_ID
+  value: {{ required "accessRequest.smtp.tenantId is required with xoauth2" .smtp.tenantId | quote }}
+- name: IDENTITY_LIFECYCLE_AR_SMTP_CLIENT_ID
+  value: {{ required "accessRequest.smtp.clientId is required with xoauth2" .smtp.clientId | quote }}
+- name: IDENTITY_LIFECYCLE_AR_SMTP_CLIENT_SECRET_FILE
+  value: /var/run/secrets/access-request/smtp/client-secret
+{{- end }}
 {{- if .hubspot.enabled }}
 - name: IDENTITY_LIFECYCLE_AR_HUBSPOT_ENABLED
   value: "true"
@@ -88,12 +108,8 @@ Required values fail the render when the controller is enabled without them.
   value: {{ .hubspot.pageUri | quote }}
 - name: IDENTITY_LIFECYCLE_AR_HUBSPOT_PAGE_NAME
   value: {{ .hubspot.pageName | quote }}
-- name: IDENTITY_LIFECYCLE_AR_HUBSPOT_TOKEN_SECRET_NAMESPACE
-  value: {{ .hubspot.tokenSecretRef.namespace | quote }}
-- name: IDENTITY_LIFECYCLE_AR_HUBSPOT_TOKEN_SECRET_NAME
-  value: {{ .hubspot.tokenSecretRef.name | quote }}
-- name: IDENTITY_LIFECYCLE_AR_HUBSPOT_TOKEN_SECRET_KEY
-  value: {{ .hubspot.tokenSecretRef.key | quote }}
+- name: IDENTITY_LIFECYCLE_AR_HUBSPOT_TOKEN_FILE
+  value: /var/run/secrets/access-request/hubspot/token
 {{- end }}
 {{- end }}
 
@@ -104,4 +120,63 @@ Intake selector labels: a name of their own, so the controller Deployment's sele
 {{- define "identity-lifecycle.intakeSelectorLabels" -}}
 app.kubernetes.io/name: {{ include "identity-lifecycle.name" . }}-intake
 app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end }}
+
+{{/*
+The AccessRequest controller's mounted credentials and its authn token (volumeMounts, volumes):
+the kubelet reads the Secrets, the controller reads files. Called with .Values.accessRequest.
+*/}}
+{{- define "identity-lifecycle.accessRequestMounts" -}}
+- name: ar-keycloak
+  mountPath: /var/run/secrets/access-request/keycloak
+  readOnly: true
+- name: ar-authn
+  mountPath: /var/run/secrets/access-request/authn
+  readOnly: true
+{{- if eq .smtp.mode "xoauth2" }}
+- name: ar-smtp
+  mountPath: /var/run/secrets/access-request/smtp
+  readOnly: true
+{{- end }}
+{{- if .hubspot.enabled }}
+- name: ar-hubspot
+  mountPath: /var/run/secrets/access-request/hubspot
+  readOnly: true
+{{- end }}
+{{- end }}
+
+{{- define "identity-lifecycle.accessRequestVolumes" -}}
+- name: ar-keycloak
+  secret:
+    secretName: {{ required "accessRequest.keycloak.clientSecretRef.name is required" .keycloak.clientSecretRef.name | quote }}
+    items:
+      - key: {{ required "accessRequest.keycloak.clientSecretRef.key is required" .keycloak.clientSecretRef.key | quote }}
+        path: client-secret
+# authn's username check: a short-lived token for audience authn, rotated by the kubelet.
+- name: ar-authn
+  projected:
+    sources:
+      - serviceAccountToken:
+          audience: authn
+          expirationSeconds: 600
+          path: token
+{{- if eq .smtp.mode "xoauth2" }}
+- name: ar-smtp
+  secret:
+    secretName: {{ required "accessRequest.smtp.secretRef.name is required with xoauth2" .smtp.secretRef.name | quote }}
+    items:
+      - key: {{ required "accessRequest.smtp.secretRef.key is required with xoauth2" .smtp.secretRef.key | quote }}
+        path: client-secret
+{{- end }}
+{{- if .hubspot.enabled }}
+# Optional: a missing token is a HubSpot failure (HubSpotSynced=False), never a pod that cannot
+# start. HubSpot never blocks a request.
+- name: ar-hubspot
+  secret:
+    optional: true
+    secretName: {{ required "accessRequest.hubspot.tokenSecretRef.name is required" .hubspot.tokenSecretRef.name | quote }}
+    items:
+      - key: {{ required "accessRequest.hubspot.tokenSecretRef.key is required" .hubspot.tokenSecretRef.key | quote }}
+        path: token
+{{- end }}
 {{- end }}

@@ -141,10 +141,32 @@ See [examples/groupmembership.yaml](examples/groupmembership.yaml).
 ## Access requests (joiner, from a public form)
 
 An `AccessRequest` (`accessrequests.identity.krateo.io`, namespaced, one namespace:
-`accessRequest.namespace`) asks for a platform account. Nobody files one by hand: the
-**intake** creates it, from the portal's request form or from a HubSpot workflow webhook,
-with `spec.decision: Pending`. An administrator decides by patching `spec.decision`
-(`Approved` or `Rejected`), the only field that may change; it never goes back to `Pending`.
+`accessRequest.namespace`) asks for a platform account. Nobody files one by hand, and nothing
+is filed before the requester's email address is confirmed:
+
+1. The **intake** (the portal's request form, or a HubSpot workflow webhook) files an
+   `AccessRequestSubmission` (`sub-<hash of the email>`), and nothing else.
+2. The controller emails a one-time link to the address: `<confirmation.linkBaseUrl>#s=<submission>&t=<token>`,
+   a 256-bit token in the URL **fragment** (it reaches no server, access log or Referer). Only the
+   token's SHA-256 is stored (`status.tokenHash`); the link expires after `confirmation.ttl` (24h).
+3. The requester's confirmation page posts `{submission, token}` to the intake's
+   `POST /request-access/api/v1/confirm`, which files an `AccessRequestConfirmation` named after
+   the submission, holding the token's SHA-256 only (the same `202` whatever the token).
+4. A matching hash makes the controller file the `AccessRequest` (`spec.decision: Pending`) and
+   delete the submission and the confirmation: the token is single-use. A wrong one is deleted
+   and counted; at `confirmation.maxFailures` (5) the submission is discarded. Unconfirmed, a
+   submission is deleted at its expiry. An address that already has a request gets no email.
+
+Until it is confirmed, a request is not actionable, not counted against the request cap (the
+submissions have their own quota, `confirmation.maxStoredSubmissions`) and not copied to
+HubSpot. The controller sends the confirmation itself (`accessRequest.smtp`): Microsoft 365
+SMTP AUTH XOAUTH2 with an Entra app's client_credentials token (`smtp.tenantId`, `smtp.clientId`,
+its client secret mounted from `smtp.secretRef`, the mailbox `smtp.mailbox`), or `plain` for a
+test sink only. Every write (the email, the request filed, the deletions) is one audit record;
+none carries the token, the link or the address.
+
+An administrator decides by patching `spec.decision` (`Approved` or `Rejected`), the only field
+that may change; it never goes back to `Pending`.
 
 **Attribution.** The chart's Kyverno policies (always rendered with the feature, never optional;
 Kyverno CEL policies, `policies.kyverno.io/v1` `NamespacedMutatingPolicy` and
@@ -172,11 +194,19 @@ write before the next one is sent (a failed step is retried with backoff, never 
 ones before it):
 
 1. **Availability, strict.** The request is `Conflict`, and nothing is written, if a Keycloak
-   user has the username, if authn's credential Secret `<username>-clientconfig` exists (in
-   `accessRequest.clientConfigNamespace`, claimed or not), or if any RoleBinding or
-   ClusterRoleBinding names `User:<username>`. The check only reads: the controller never
-   modifies or deletes a clientconfig Secret and never writes an authn claim. A user whose id
-   the request already holds (`status.keycloakUserId`) is the request's own, not a conflict.
+   user has the username, if **authn's username check** answers it unavailable (`reserved`,
+   `invalid`, `name_claimed`, `name_held_legacy`, `name_provisioned`, `name_bound`), or if any
+   RoleBinding or ClusterRoleBinding names `User:<username>`. The check is
+   `POST <accessRequest.authn.url>/usernames/check` with the controller's projected
+   ServiceAccount token (audience `authn`), opted in by the chart's authn mapping CR. It
+   **fails closed**: anything but a `200` verdict creates nothing, with Ready
+   `NameCheckMisconfigured` (authn 401/403: an opt-in or caller problem),
+   `NameCheckRejected` (400) or `NameCheckUnavailable` (503, unreachable), and a `NameCheck`
+   condition whose reason is authn's cause (`UsernameCheckNotAllowed`, `NoMapping`, ...),
+   retried with backoff. The call carries the reconcile's trace context and a `session.id`
+   baggage, and is one audit row. The controller reads no Secret at all: its credentials are
+   mounted. A user whose id the request already holds (`status.keycloakUserId`) is the
+   request's own, not a conflict.
 2. **The Keycloak user**: `POST /admin/realms/{realm}/users`, enabled, with the email not
    verified and no credential; `status.keycloakUserId` is the id of Keycloak's `201`. A `409`
    (taken in between) is a `Conflict`. Then the user joins `accessRequest.group` (`tenants`),
@@ -209,7 +239,7 @@ concurrent approvals (the losing create's `409` is a `Conflict`).
 
 **Resend**: set the annotation `access.krateo.io/resend` to a new value (a timestamp) on an
 `EmailQueued` request; each value is processed once (`status.lastResend`). **First sign-in**:
-once authn writes `<username>-clientconfig` claimed `["oidc", <issuer>, <keycloakUserId>]`,
+once authn's username check holds the name as claimed (`name_claimed`, `name_held_legacy`),
 the phase is `Onboarded`. **On a rejection** nothing is written to Keycloak (phase
 `Rejected`). **Deleting** a request removes its finalizer and nothing else: the Keycloak user
 stays.
