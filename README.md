@@ -218,9 +218,12 @@ ones before it):
    72h); `status.emailQueuedAt` is set only on Keycloak's `204` (phase `EmailQueued`: Keycloak
    accepted the email for sending, which is not delivery).
 
-**A failed send.** Keycloak records no user event (`SEND_EXECUTE_ACTIONS` or `SEND_ERROR`) for
-an admin-triggered execute-actions email, success or failure: on an SMTP failure the `PUT` answers
-`500` ("Failed to send execute actions email") and the reason is only in Keycloak's server log.
+**A failed send.** Keycloak (26.6) records no user event for an admin-triggered execute-actions
+email, success or failure, even with every user event type enabled; with admin events on, it
+records `ACTION USER users/<id>/execute-actions-email` for a successful send only. On an SMTP
+failure the `PUT` answers `500` ("Failed to send execute actions email") and the reason is only
+in Keycloak's server log. (`SEND_EXECUTE_ACTIONS` and `SEND_ERROR` are not Keycloak event types:
+its events API answers `500`, "No enum constant", for either name.)
 The controller is therefore the place a failed send shows. Any answer but `204` (or none) is:
 
 - an audit record (`user.actions_email`, outcome failure, the status code);

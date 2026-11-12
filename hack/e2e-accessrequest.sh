@@ -661,7 +661,11 @@ kcevents() { # the count, or the HTTP code when the query is refused
   code=$(printf 'Authorization: Bearer %s\n' "$tok" | curl -s -o "$W/events.json" -w '%{http_code}' -H @- "$KC/admin/realms/krateo/events?type=$1&max=100")
   if [ "$code" = 200 ]; then jq -r length "$W/events.json"; else echo "HTTP $code"; fi
 }
-echo "      Keycloak user events SEND_EXECUTE_ACTIONS: $(kcevents SEND_EXECUTE_ACTIONS), SEND_ERROR: $(kcevents SEND_ERROR)"
+# The realm chart's enabled event types, each queried by name: Keycloak answers 500 ("No enum
+# constant") for a name that is not one of its event types, so such a realm records nothing.
+for t in $(A "$KC/admin/realms/krateo/events/config" | jq -r '.enabledEventTypes[]'); do
+  echo "      Keycloak user events of the realm's enabled type $t: $(kcevents "$t")"
+done
 
 step "13b. first sign-in: authn holds the name as claimed -> Onboarded"
 stub_take e2emailfail name_claimed
