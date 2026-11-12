@@ -357,3 +357,60 @@ func TestSubmissionConfirmationsBeforeTheEmailOrForNothing(t *testing.T) {
 }
 
 var _ = errors.New
+
+// laggingCache is the manager's cached client as it is right after a status
+// write: Get returns the submission as it was before (the informer has not
+// seen the write yet); writes reach the apiserver.
+type laggingCache struct {
+	client.Client
+	stale *accessrequestv1alpha1.AccessRequestSubmission
+}
+
+func (c *laggingCache) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if s, ok := obj.(*accessrequestv1alpha1.AccessRequestSubmission); ok && c.stale != nil && key == client.ObjectKeyFromObject(c.stale) {
+		c.stale.DeepCopyInto(s)
+		return nil
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+// Live finding: each status write re-queues the submission while the cache
+// still shows it without the sent email, and a reconcile that decided on the
+// cache sent one email (and one new token) per stale read, so the link the
+// requester opened no longer matched. Every decision reads the apiserver.
+func TestSubmissionDecidesOnTheApiserverNotTheCache(t *testing.T) {
+	h := newSubHarness(t)
+	lag := &laggingCache{Client: h.kube, stale: newSubmission()}
+	h.r.kube = lag // the reader stays the apiserver
+	for range 3 {  // the status writes' own events, all seen through the stale cache
+		h.mustReconcile()
+	}
+	if n := len(h.mail.all()); n != 1 {
+		t.Fatalf("one confirmation email, got %d", n)
+	}
+	_, token := tokenOf(t, h.mail)
+	h.present(hashOf(token))
+	h.mustReconcile()
+	if _, ok := h.request(); !ok {
+		t.Fatal("the link from the only email confirms the request")
+	}
+}
+
+// A status write that conflicts is redone on the status it re-read: it never
+// replaces a newer status (a hash, a failure count) with an older one.
+func TestSubmissionPersistKeepsTheNewerStatus(t *testing.T) {
+	h := newSubHarness(t)
+	h.mustReconcile() // the hash and the sent email
+	fresh, _ := h.sub()
+	stale := newSubmission() // the submission as an older read saw it
+	stale.ResourceVersion = "1"
+	if err := h.r.persist(context.Background(), stale, func(s *accessrequestv1alpha1.AccessRequestSubmission) {
+		s.Status.Failures = 1
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := h.sub()
+	if got.Status.TokenHash != fresh.Status.TokenHash || got.Status.EmailSentAt == nil || got.Status.Failures != 1 {
+		t.Fatalf("want the newer status plus the change, got %+v", got.Status)
+	}
+}

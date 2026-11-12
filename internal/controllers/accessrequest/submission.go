@@ -145,8 +145,12 @@ func (r *SubmissionReconciler) Reconcile(ctx context.Context, req reconcile.Requ
 	ctx, span := r.tracer.Start(ctx, "accessrequest.submission")
 	defer span.End()
 
+	// Read uncached: every branch below acts on the status (a token hash, a
+	// sent email), and the informer lags the status writes this reconciler
+	// has just made. Deciding on the cache resent the email once per stale
+	// read and compared confirmations with a hash already replaced.
 	sub := &accessrequestv1alpha1.AccessRequestSubmission{}
-	if err := r.kube.Get(ctx, req.NamespacedName, sub); err != nil {
+	if err := r.reader.Get(ctx, req.NamespacedName, sub); err != nil {
 		if kerrors.IsNotFound(err) {
 			// A confirmation for no (or no longer a) submission: removed.
 			r.deleteStrayConfirmation(ctx, req.NamespacedName)
@@ -205,7 +209,8 @@ func (r *SubmissionReconciler) sendConfirmation(ctx context.Context, sub *access
 	token := base64.RawURLEncoding.EncodeToString(raw)
 	sum := sha256.Sum256([]byte(token))
 	now := r.now()
-	if err := r.persist(ctx, sub, func(st *accessrequestv1alpha1.AccessRequestSubmissionStatus) {
+	if err := r.persist(ctx, sub, func(s *accessrequestv1alpha1.AccessRequestSubmission) {
+		st := &s.Status
 		st.Phase = accessrequestv1alpha1.PhaseUnconfirmed
 		st.TokenHash = hex.EncodeToString(sum[:])
 		if st.ExpiresAt == nil {
@@ -228,16 +233,19 @@ func (r *SubmissionReconciler) sendConfirmation(ctx context.Context, sub *access
 			stage = me.Stage
 		}
 		msg := fmt.Sprintf("the confirmation email failed at %s; retried with backoff", stage)
-		sub.SetConditions(commonv1.Condition{Type: TypeConfirmationEmail, Status: metav1.ConditionFalse,
-			LastTransitionTime: metav1.Now(), Reason: "Failed", Message: msg})
-		_ = r.persist(ctx, sub, func(*accessrequestv1alpha1.AccessRequestSubmissionStatus) {})
+		_ = r.persist(ctx, sub, func(s *accessrequestv1alpha1.AccessRequestSubmission) {
+			s.SetConditions(commonv1.Condition{Type: TypeConfirmationEmail, Status: metav1.ConditionFalse,
+				LastTransitionTime: metav1.Now(), Reason: "Failed", Message: msg})
+		})
 		r.rec.Event(sub, plumbingevent.Warning(reasonConfirmationFailed, actionConfirm, errors.New(msg)))
 		return fmt.Errorf("cannot send the confirmation email: %w", err)
 	}
 	at := metav1.Time{Time: r.now()}
-	sub.SetConditions(commonv1.Condition{Type: TypeConfirmationEmail, Status: metav1.ConditionTrue,
-		LastTransitionTime: metav1.Now(), Reason: "Sent", Message: "the confirmation email was accepted for sending"})
-	if err := r.persist(ctx, sub, func(st *accessrequestv1alpha1.AccessRequestSubmissionStatus) { st.EmailSentAt = &at }); err != nil {
+	if err := r.persist(ctx, sub, func(s *accessrequestv1alpha1.AccessRequestSubmission) {
+		s.Status.EmailSentAt = &at
+		s.SetConditions(commonv1.Condition{Type: TypeConfirmationEmail, Status: metav1.ConditionTrue,
+			LastTransitionTime: metav1.Now(), Reason: "Sent", Message: "the confirmation email was accepted for sending"})
+	}); err != nil {
 		return fmt.Errorf("sent the confirmation email, but cannot persist it: %w", err)
 	}
 	r.rec.Event(sub, plumbingevent.Normal(reasonConfirmationSent, actionConfirm, "the confirmation email was accepted for sending"))
@@ -260,7 +268,7 @@ func (r *SubmissionReconciler) confirm(ctx context.Context, sub *accessrequestv1
 	}
 	if subtle.ConstantTimeCompare([]byte(conf.Spec.TokenHash), []byte(sub.Status.TokenHash)) != 1 {
 		failures := sub.Status.Failures + 1
-		if err := r.persist(ctx, sub, func(st *accessrequestv1alpha1.AccessRequestSubmissionStatus) { st.Failures = failures }); err != nil {
+		if err := r.persist(ctx, sub, func(s *accessrequestv1alpha1.AccessRequestSubmission) { s.Status.Failures = failures }); err != nil {
 			return reconcile.Result{}, err
 		}
 		r.rec.Event(sub, plumbingevent.Warning(reasonConfirmationNoMatch, actionConfirm,
@@ -346,9 +354,12 @@ func (r *SubmissionReconciler) deleteStrayConfirmation(ctx context.Context, key 
 }
 
 // persist writes the submission's status with mutate applied.
+// persist applies mutate to the submission's status and writes it. On a
+// conflict it re-reads the submission and applies mutate again to what it
+// read, so a write never replaces a newer status with an older one.
 func (r *SubmissionReconciler) persist(ctx context.Context, sub *accessrequestv1alpha1.AccessRequestSubmission,
-	mutate func(*accessrequestv1alpha1.AccessRequestSubmissionStatus)) error {
-	mutate(&sub.Status)
+	mutate func(*accessrequestv1alpha1.AccessRequestSubmission)) error {
+	mutate(sub)
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		err := r.kube.Status().Update(ctx, sub)
 		if !kerrors.IsConflict(err) {
@@ -358,7 +369,7 @@ func (r *SubmissionReconciler) persist(ctx context.Context, sub *accessrequestv1
 		if gerr := r.reader.Get(ctx, client.ObjectKeyFromObject(sub), fresh); gerr != nil {
 			return gerr
 		}
-		fresh.Status = *sub.Status.DeepCopy()
+		mutate(fresh)
 		*sub = *fresh
 		return err
 	})

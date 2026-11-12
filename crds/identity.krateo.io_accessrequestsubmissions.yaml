@@ -30,7 +30,7 @@ spec:
       type: date
     - jsonPath: .status.expiresAt
       name: EXPIRES
-      type: date
+      type: string
     - jsonPath: .metadata.creationTimestamp
       name: AGE
       type: date

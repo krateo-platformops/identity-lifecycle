@@ -121,7 +121,7 @@ type AccessRequestSubmissionStatus struct {
 // +kubebuilder:printcolumn:name="USERNAME",type="string",JSONPath=".spec.username"
 // +kubebuilder:printcolumn:name="SOURCE",type="string",JSONPath=".spec.source"
 // +kubebuilder:printcolumn:name="EMAIL-SENT",type="date",JSONPath=".status.emailSentAt"
-// +kubebuilder:printcolumn:name="EXPIRES",type="date",JSONPath=".status.expiresAt"
+// +kubebuilder:printcolumn:name="EXPIRES",type="string",JSONPath=".status.expiresAt"
 // +kubebuilder:printcolumn:name="AGE",type="date",JSONPath=".metadata.creationTimestamp"
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:scope=Namespaced,categories={identity,krateo}

@@ -8,6 +8,7 @@ import (
 	"os"
 	"time"
 
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 
@@ -45,6 +46,11 @@ func main() {
 	// own Deployment with its own least-privilege ServiceAccount.
 	if len(os.Args) > 1 && os.Args[1] == "intake" {
 		os.Exit(intake.Main(os.Args[2:], build))
+	}
+
+	if err := registerEventTypes(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
 	}
 
 	debug := flag.Bool("debug", env.Bool(fmt.Sprintf("%s_DEBUG", envVarPrefix), false), "Run with debug logging.")
@@ -176,6 +182,18 @@ func main() {
 // complete in them: the cache resolves its by-object options (the
 // AccessRequest namespace) when the manager is created, so a type added to
 // the scheme only afterwards makes the manager fail at startup.
+// registerEventTypes adds this project's types to client-go's global scheme.
+// plumbing's event recorder resolves an Event's involved object through that
+// scheme, so without them an object read with an empty TypeMeta (a typed
+// client's answer) gets no Event: live, every AccessRequestSubmission Event
+// read "no kind is registered".
+func registerEventTypes() error {
+	if err := apis.AddToScheme(clientgoscheme.Scheme); err != nil {
+		return fmt.Errorf("cannot register the API types for Events: %w", err)
+	}
+	return nil
+}
+
 func managerOptions(arOpts *option.AccessRequestOptions, syncPeriod time.Duration, leaderElection bool) (ctrl.Options, error) {
 	scheme, err := apis.NewScheme()
 	if err != nil {

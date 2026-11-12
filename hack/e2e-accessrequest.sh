@@ -413,6 +413,8 @@ file_unconfirmed() { # through the intake; asserts 202 and that the submission e
 confirm_by_email() { # opens the confirmation link as the requester's page would; asserts the request is filed
   local link sub tok i
   for i in $(seq 1 30); do [ "$(confmails "$1")" -ge 1 ] && break; sleep 2; done
+  sleep 3 # any further email for this one filing would arrive by now
+  expect "$(confmails "$1")" 1 "one confirmation email for $1's filing (one token)"
   link=$(confirmation_link "$1"); sub=${link#*#s=}; sub=${sub%%&*}; tok=${link##*&t=}
   [ -n "$link" ] || fail "no confirmation email for $1"
   expect "$(post_confirm "$sub" "$tok")" 202 "confirmed $1 through the intake"

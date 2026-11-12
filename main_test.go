@@ -1,10 +1,16 @@
 package main
 
 import (
+	"strings"
 	"testing"
 	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/tools/reference"
 	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
+
+	"github.com/krateo-platformops/identity-lifecycle/apis"
 
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
 )
@@ -38,5 +44,38 @@ func TestManagerOptionsSchemeCoversTheCache(t *testing.T) {
 				t.Fatal("sync period not carried")
 			}
 		})
+	}
+}
+
+// TestEventTypesAreRegistered: every project type, read with an empty
+// TypeMeta as a typed client returns it, gets an Event reference through
+// client-go's scheme, the one plumbing's recorder uses.
+func TestEventTypesAreRegistered(t *testing.T) {
+	if err := registerEventTypes(); err != nil {
+		t.Fatal(err)
+	}
+	own, err := apis.NewScheme()
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for gvk := range own.AllKnownTypes() {
+		if gvk.Group != "identity.krateo.io" || strings.HasSuffix(gvk.Kind, "List") {
+			continue
+		}
+		obj, err := own.New(gvk)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := obj.(metav1.Object); !ok {
+			continue // the group's options kinds (UpdateOptions, ...)
+		}
+		if _, err := reference.GetReference(clientgoscheme.Scheme, obj); err != nil {
+			t.Fatalf("%s: no Event reference: %v", gvk.Kind, err)
+		}
+		n++
+	}
+	if n < 3 {
+		t.Fatalf("only %d project kinds checked", n)
 	}
 }
