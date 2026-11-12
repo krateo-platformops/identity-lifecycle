@@ -112,7 +112,7 @@ func createdBy(u *idp.User, cr *accessrequestv1alpha1.AccessRequest) bool {
 func (e *external) nameCheck(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest, record bool) (authn.Verdict, error) {
 	ctx, end := e.span(ctx, "accessrequest.username_check")
 	defer end()
-	v, w, err := e.names.Check(withSession(ctx, cr), cr.Spec.Username)
+	v, w, err := e.names.Check(withSession(ctx, string(cr.UID)), cr.Spec.Username)
 	if record {
 		e.emitExternal(ctx, cr, auditActionNameCheck, "post", e.names.Address(), idp.Write{Method: w.Method, Status: w.Status}, err)
 	}
@@ -132,18 +132,19 @@ func (e *external) nameCheck(ctx context.Context, cr *accessrequestv1alpha1.Acce
 }
 
 // BaggageSessionID is the baggage member authn's audit row requires on the
-// username check: the AccessRequest's UID (the audit schema's choice for a
-// controller, which has no user session). Only the outbound call carries it:
-// the controller's own rows carry no session.id (not applicable to the
-// controller writer); they join authn's on trace_id and cause_ref.
+// username check: a business correlation key, never an identity. It is the
+// AccessRequest's UID at approval, and the submission's UID for the checks
+// and the final submit made before the request exists. Only the outbound call
+// carries it: the controller's own rows carry no session.id (not applicable
+// to the controller writer); they join authn's on trace_id and cause_ref.
 const BaggageSessionID = "session.id"
 
-func withSession(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest) context.Context {
+func withSession(ctx context.Context, uid string) context.Context {
 	bg := baggage.FromContext(ctx)
 	if bg.Member(BaggageSessionID).Key() != "" {
 		return ctx
 	}
-	m, err := baggage.NewMember(BaggageSessionID, string(cr.UID))
+	m, err := baggage.NewMember(BaggageSessionID, uid)
 	if err != nil {
 		return ctx
 	}

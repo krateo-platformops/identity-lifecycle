@@ -94,14 +94,17 @@ accessRequest:
     url: http://authn-internal.krateo-system.svc:8090
     namespace: krateo-system
     usernameCheckCRDVerified: false
-  # Email confirmation before a request exists: the intake files a submission, the controller
-  # emails a one-time link to the address, and only a confirmed submission becomes an
-  # AccessRequest. linkBaseUrl is the requester's confirmation page (the token rides in its
-  # fragment).
+  # Email confirmation before a request exists: the intake files a submission (the form, no
+  # username), the controller emails a one-time link to the address, and on that page the
+  # requester chooses a username; only a submitted, available username files an
+  # AccessRequest. linkBaseUrl is the confirmation page (the token rides in its fragment).
   confirmation:
     linkBaseUrl: ""
     ttl: 24h
-    maxFailures: 5
+    # Username checks one link may make (the final submit is not counted).
+    maxNameChecks: 10
+    # How long an answered check or submit is kept unread (the page reads it once).
+    resultTtl: 5m
     # Caps on the unconfirmed submissions and the pending confirmations (ResourceQuota counts,
     # separate from the request cap: unconfirmed spam cannot fill the requests' one).
     maxStoredSubmissions: 2000
@@ -170,6 +173,19 @@ accessRequest:
     # number of addresses.
     globalRatePerMinute: 10
     globalBurst: 20
+    # The confirmation page's username checks and submits (per client, and across all).
+    pageRatePerMinute: 30
+    pageBurst: 10
+    pageGlobalRatePerMinute: 120
+    pageGlobalBurst: 60
+    # The page's result polls (per client, and across all).
+    pollRatePerMinute: 240
+    pollBurst: 40
+    pollGlobalRatePerMinute: 1200
+    pollGlobalBurst: 200
+    # Checks per link token (best effort, per replica; confirmation.maxNameChecks is the gate).
+    tokenChecksPerMinute: 10
+    tokenBurst: 10
     maxBodyBytes: 16384
     # The HubSpot workflow webhook. Its signing secret (the HubSpot app's client secret) is a
     # Secret in the release namespace, mounted read-only into the intake.

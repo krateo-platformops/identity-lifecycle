@@ -14,15 +14,19 @@
 # manage-users,view-users,query-groups).
 #
 # Proves, through the intake and the controller as deployed:
-#   - the intake files a request (202), answers a duplicate and a honeypot with the same 202,
-#     refuses a bad username with 400, and creates nothing for either;
+#   - the intake files a submission (202; the form carries no username), answers a duplicate and
+#     a honeypot with the same 202, and creates nothing for either;
+#   - on the confirmation page the token holder checks names (available, unavailable for every
+#     way a name is taken, limit past the budget, retry when authn is down, expired for a wrong
+#     token, which is counted and never discards), reads each answer once, and submits one:
+#     a taken name consumes nothing, an available one files the request (Pending);
 #   - the CRD and the Kyverno CEL policies refuse a direct create that bypasses the intake;
 #   - an approval is stamped server-side by Kyverno (decided-by, decided-value), and a forged
 #     stamp is overridden or refused;
 #   - approve -> Keycloak user (enabled, email not verified) in group tenants -> the
 #     execute-actions email ARRIVES at the SMTP sink; resend sends another;
-#   - Conflict for each case (Keycloak user, clientconfig Secret, RoleBinding,
-#     ClusterRoleBinding) with nothing written, the clientconfig Secret untouched;
+#   - Conflict at approval for a name taken after it was chosen (a Keycloak user, authn's
+#     name_claimed and name_bound) with nothing written;
 #   - rejection writes nothing to Keycloak; HubSpot unreachable never blocks;
 #   - deleting a request removes it and keeps the Keycloak user;
 #   - the SMTP sink down -> Ready EmailFailed (HTTP 500), phase UserCreated, the failure counter;
@@ -366,6 +370,8 @@ ISA=system:serviceaccount:krateo-system:identity-lifecycle-intake
 CSA=system:serviceaccount:krateo-system:identity-lifecycle-controller
 expect "$(kubectl auth can-i create accessrequestsubmissions.identity.krateo.io -n $NS --as $ISA)" yes "intake may create submissions in $NS"
 expect "$(kubectl auth can-i create accessrequestconfirmations.identity.krateo.io -n $NS --as $ISA)" yes "intake may create confirmations in $NS"
+expect "$(kubectl auth can-i get accessrequestconfirmations.identity.krateo.io -n $NS --as $ISA)/$(kubectl auth can-i delete accessrequestconfirmations.identity.krateo.io -n $NS --as $ISA)" yes/yes "intake may get and delete confirmations (read once, by ticket)"
+expect "$(kubectl auth can-i list accessrequestconfirmations.identity.krateo.io -n $NS --as $ISA)/$(kubectl auth can-i watch accessrequestconfirmations.identity.krateo.io -n $NS --as $ISA)" no/no "intake may NOT list or watch confirmations"
 expect "$(kubectl auth can-i create accessrequests.identity.krateo.io -n $NS --as $ISA)" no "intake may NOT create an AccessRequest"
 expect "$(kubectl auth can-i get accessrequestsubmissions.identity.krateo.io -n $NS --as $ISA)" no "intake may NOT get submissions"
 expect "$(kubectl auth can-i list accessrequestsubmissions.identity.krateo.io -n $NS --as $ISA)" no "intake may NOT list them"
@@ -405,80 +411,134 @@ IN=http://localhost:18090/request-access/api/v1/requests
 waitFor 30 curl -sf -o /dev/null http://localhost:18090/healthz || { fail "intake port-forward"; exit 1; }
 CTRL_POD=$(kubectl -n krateo-system get pod -l app.kubernetes.io/name=identity-lifecycle -o jsonpath='{.items[0].metadata.name}')
 pf krateo-system "pod/$CTRL_POD" 18081 8080
-body() { # body <email> <username> [website]
-  jq -nc --arg e "$1" --arg u "$2" --arg w "${3:-}" '{firstName:"E2E",lastName:"Tester",email:$e,company:"Krateo e2e",
-    country:"IT",username:$u,useCase:"end-to-end test",consentProcessing:true,consentNewsletter:false,website:$w}'
+body() { # body <email> [website]: the form, which carries no username
+  jq -nc --arg e "$1" --arg w "${2:-}" '{firstName:"E2E",lastName:"Tester",email:$e,company:"Krateo e2e",
+    country:"IT",useCase:"end-to-end test",consentProcessing:true,consentNewsletter:false,website:$w}'
 }
 post() { curl -s -o "$W/resp" -w '%{http_code}' -H 'Content-Type: application/json' -d "$1" "$IN"; }
 subname() { python3 -I -c 'import hashlib,sys; print("sub-"+hashlib.sha256(sys.argv[1].strip().lower().encode()).hexdigest()[:32])' "$1"; }
-CONFIRM=http://localhost:18090/request-access/api/v1/confirm
+PAGE=http://localhost:18090/request-access/api/v1
 # confirmation_link <email>: the last confirmation email's link ("" when none).
 confirmation_link() {
   local id; id=$(curl -sf "$MP/api/v1/search?query=to:%22$1%22&limit=200" | jq -r --arg c "$CONFIRM_SUBJECT" '[.messages[] | select(.Subject == $c)] | .[0].ID // ""')
   [ -n "$id" ] || return 0
   curl -sf "$MP/api/v1/message/$id" | jq -r .Text | grep -o 'https://cmp.e2e.invalid/request-access/confirm#s=[^& ]*&t=[A-Za-z0-9_-]*' | head -1
 }
-post_confirm() { curl -s -o "$W/cresp" -w '%{http_code}' -H 'Content-Type: application/json' -d "{\"submission\":\"$1\",\"token\":\"$2\"}" "$CONFIRM"; }
-file_unconfirmed() { # through the intake; asserts 202 and that the submission exists, unconfirmed
-  local code; code=$(post "$(body "$1" "$2")")
+# The confirmation page's calls, as the page makes them (the token in the body, never a URL).
+page_post() { # page_post <username-checks|confirmations> <submission> <token> <username>: the HTTP code; the body in $W/presp
+  curl -s -o "$W/presp" -w '%{http_code}' -H 'Content-Type: application/json' \
+    -d "$(jq -nc --arg s "$2" --arg t "$3" --arg u "$4" '{submission:$s,token:$t,username:$u}')" "$PAGE/$1"
+}
+result_of() { # result_of <ticket> <token>: one read of the results route (its status)
+  curl -s -H 'Content-Type: application/json' -d "$(jq -nc --arg k "$1" --arg t "$2" '{ticket:$k,token:$t}')" "$PAGE/results" | jq -r '.status // "none"'
+}
+answer_of() { # answer_of <ticket> <token>: polls until the answer is not pending
+  local st i
+  for i in $(seq 1 60); do st=$(result_of "$1" "$2"); [ "$st" != pending ] && { echo "$st"; return; }; sleep 0.5; done
+  echo pending
+}
+ask() { # ask <username-checks|confirmations> <submission> <token> <username>: the answer
+  local code; code=$(page_post "$1" "$2" "$3" "$4")
+  [ "$code" = 202 ] || { echo "http_$code"; return; }
+  answer_of "$(jq -r .ticket "$W/presp")" "$3"
+}
+link_parts() { # link_parts <email>: sets LSUB and LTOK from the confirmation email
+  local link; link=$(confirmation_link "$1"); LSUB=${link#*#s=}; LSUB=${LSUB%%&*}; LTOK=${link##*&t=}
+}
+file_unconfirmed() { # file_unconfirmed <email> <label>: through the intake; asserts 202 and that the submission exists
+  local code; code=$(post "$(body "$1")")
   expect "$code" 202 "intake: $2 filed"
   waitFor 15 kubectl -n $NS get accessrequestsubmission "$(subname "$1")" || fail "submission for $2 not created"
 }
-confirm_by_email() { # opens the confirmation link as the requester's page would; asserts the request is filed
-  local link sub tok i
+await_link() { # await_link <email>: exactly one confirmation email, its link in LSUB/LTOK
+  local i
   for i in $(seq 1 30); do [ "$(confmails "$1")" -ge 1 ] && break; sleep 2; done
   sleep 3 # any further email for this one filing would arrive by now
   expect "$(confmails "$1")" 1 "one confirmation email for $1's filing (one token)"
-  link=$(confirmation_link "$1"); sub=${link#*#s=}; sub=${sub%%&*}; tok=${link##*&t=}
-  [ -n "$link" ] || fail "no confirmation email for $1"
-  expect "$(post_confirm "$sub" "$tok")" 202 "confirmed $1 through the intake"
-  waitFor 30 kubectl -n $NS get accessrequest "$(arname "$1")" || fail "the confirmed submission of $1 filed no request"
+  link_parts "$1"
 }
-file() { file_unconfirmed "$1" "$2"; confirm_by_email "$1"; }
+confirm_by_email() { # confirm_by_email <email> <username>: the page checks the name, then submits it
+  await_link "$1"
+  [ -n "$LTOK" ] || fail "no confirmation email for $1"
+  expect "$(ask username-checks "$LSUB" "$LTOK" "$2")" available "$2: available on the confirmation page"
+  expect "$(ask confirmations "$LSUB" "$LTOK" "$2")" filed "$2: submitted on the confirmation page"
+  waitFor 30 kubectl -n $NS get accessrequest "$(arname "$1")" || fail "the submitted name of $1 filed no request"
+}
+file() { file_unconfirmed "$1" "$2"; confirm_by_email "$1" "$2"; }
 
-step "6. intake and email confirmation"
+step "6. intake, email confirmation, and the username chosen on the confirmation page"
 # Filed now, never confirmed: checked for its expiry (confirmation.ttl 4m) at the end.
 file_unconfirmed exp@e2e.example.invalid e2eexp
 E_ADA=ada@e2e.example.invalid
 file_unconfirmed $E_ADA e2eada
 ACCEPTED=$(cat "$W/resp")
 expect "$ACCEPTED" '{"status":"received"}' "the generic acceptance body every later 202 is compared with"
-expect "$(kubectl -n $NS get accessrequest "$(arname $E_ADA)" -o name 2>/dev/null)" "" "nothing actionable before the confirmation (no AccessRequest)"
-for i in $(seq 1 30); do [ "$(confmails $E_ADA)" -ge 1 ] && break; sleep 2; done
-expect "$(confmails $E_ADA)" 1 "the confirmation email ARRIVED at the sink"
-LINK=$(confirmation_link $E_ADA)
-grep -qE '^https://cmp\.e2e\.invalid/request-access/confirm#s=sub-[0-9a-f]{32}&t=[A-Za-z0-9_-]{43}$' <<<"$LINK" \
-  && pass "the link carries the submission and a 43-character token in the fragment" || fail "link: $LINK"
-TOK=${LINK##*&t=}; SUBN=$(subname $E_ADA)
+expect "$(kubectl -n $NS get accessrequest "$(arname $E_ADA)" -o name 2>/dev/null)" "" "nothing actionable before a username is chosen (no AccessRequest)"
+expect "$(post "$(body $E_ADA | jq -c '. + {username:"e2eada"}')")/$(jq -r '.fields|join(",")' "$W/resp")" "400/body" "the form carries no username (400)"
+await_link $E_ADA
+grep -qE '^sub-[0-9a-f]{32}$' <<<"$LSUB" && grep -qE '^[A-Za-z0-9_-]{43}$' <<<"$LTOK" \
+  && pass "the link carries the submission and a 43-character token in the fragment" || fail "link: $LSUB $LTOK"
+TOK=$LTOK; SUBN=$LSUB
 HASH=$(printf %s "$TOK" | openssl dgst -sha256 -r | cut -d' ' -f1)
 expect "$(kubectl -n $NS get accessrequestsubmission $SUBN -o jsonpath='{.status.tokenHash}')" "$HASH" "the submission stores the token's SHA-256"
 if kubectl -n $NS get accessrequestsubmission $SUBN -o json | grep -q -- "$TOK"; then fail "the token itself is stored"; else pass "the token itself is stored nowhere"; fi
+grep -q 'choose your username' <<<"$(curl -sf "$MP/api/v1/message/$(curl -sf "$MP/api/v1/search?query=to:%22$E_ADA%22" | jq -r '.messages[0].ID')" | jq -r .Text)" \
+  && pass "the email asks the requester to choose a username" || fail "email text"
+# The static rules: a 400 naming the field, before anything is filed.
+for u in Admin admin kube-x ab "$(printf 'a%.0s' $(seq 1 57))"; do
+  expect "$(page_post username-checks $SUBN "$TOK" "$u")/$(jq -r '.fields|join(",")' "$W/presp")" "400/username" "check of '$u': 400, field named"
+done
+expect "$(kubectl -n $NS get accessrequestsubmission $SUBN -o jsonpath='{.status.nameChecks}')" "" "refused shapes spent no check"
+# Taken in each of the ways the page must not tell apart.
+A -X POST "$KC/admin/realms/krateo/users" -d '{"username":"e2ekc","enabled":true,"email":"kc@e2e.example.invalid","firstName":"K","lastName":"C"}'
+stub_take e2eheld name_claimed
+for u in e2ekc e2eheld; do
+  expect "$(ask username-checks $SUBN "$TOK" $u)" unavailable "check of $u (taken): unavailable"
+done
+# Read once: the ticket is gone after its answer is served; an unknown ticket and a wrong token read the same.
+page_post username-checks $SUBN "$TOK" e2eada >/dev/null; T1=$(jq -r .ticket "$W/presp")
+expect "$(answer_of "$T1" "$TOK")" available "check of e2eada: available"
+expect "$(result_of "$T1" "$TOK")" expired "a ticket's answer is read once"
 WRONG=$(python3 -I -c 'import secrets; print(secrets.token_urlsafe(32)[:43])')
-expect "$(post_confirm $SUBN "$WRONG")/$(cat "$W/cresp")" "202/$ACCEPTED" "a wrong token gets the same 202"
-waitFor 30 sh -c "[ \"\$(kubectl -n $NS get accessrequestsubmission $SUBN -o jsonpath='{.status.failures}')\" = 1 ]" && pass "the wrong token is counted" || fail "failures not counted"
-expect "$(kubectl -n $NS get accessrequest "$(arname $E_ADA)" -o name 2>/dev/null)" "" "a wrong token files nothing"
-waitFor 30 sh -c "! kubectl -n $NS get accessrequestconfirmation $SUBN >/dev/null 2>&1" || fail "the wrong confirmation was not deleted"
-expect "$(post_confirm $SUBN "$TOK")" 202 "the right token: 202"
-waitFor 30 kubectl -n $NS get accessrequest "$(arname $E_ADA)" && pass "the confirmed submission became an AccessRequest" || fail "no request after the confirmation"
-waitFor 30 sh -c "! kubectl -n $NS get accessrequestsubmission $SUBN >/dev/null 2>&1" && pass "the submission is deleted (the token is single-use)" || fail "submission still there"
-expect "$(post_confirm $SUBN "$TOK")" 202 "a replayed link: the same 202"
-sleep 3
-expect "$(kubectl -n $NS get accessrequestsubmission $SUBN -o name 2>/dev/null)" "" "the replay revived nothing"
-expect "$(ar "$(arname $E_ADA)" '{.spec.source}/{.spec.decision}/{.spec.username}')" "portal/Pending/e2eada" "the request is Pending, from the portal"
+page_post username-checks $SUBN "$TOK" e2eada >/dev/null; T2=$(jq -r .ticket "$W/presp")
+expect "$(result_of "$T2" "$WRONG")/$(result_of c-00000000000000000000000000000000 "$TOK")" "expired/expired" "a wrong token and an unknown ticket read the same: expired"
+expect "$(answer_of "$T2" "$TOK")" available "and the right token still reads the answer"
+# Wrong tokens: expired, counted, never discarding the submission.
+for i in 1 2 3 4 5 6; do
+  expect "$(ask username-checks $SUBN "$(python3 -I -c 'import secrets; print(secrets.token_urlsafe(32)[:43])')" e2eada)" expired "wrong token $i: expired"
+done
+expect "$(kubectl -n $NS get accessrequestsubmission $SUBN -o jsonpath='{.status.failures}')" 6 "six wrong tokens counted"
+expect "$(kubectl -n $NS get accessrequestsubmission $SUBN -o name)" "accessrequestsubmission.identity.krateo.io/$SUBN" "and the submission is kept (no discard)"
+kubectl -n $NS get events --field-selector reason=ConfirmationTokenMismatch -o name | grep -q . \
+  && pass "a Warning ConfirmationTokenMismatch Event per wrong token" || fail "no mismatch Event"
+# The submit: the token is consumed only by a filed request.
+expect "$(ask confirmations $SUBN "$TOK" e2ekc)" unavailable "a submit of a taken name: unavailable"
+expect "$(kubectl -n $NS get accessrequestsubmission $SUBN -o name)" "accessrequestsubmission.identity.krateo.io/$SUBN" "it consumed nothing"
+expect "$(ask confirmations $SUBN "$TOK" e2eada)" filed "the submit of e2eada: filed"
+waitFor 30 kubectl -n $NS get accessrequest "$(arname $E_ADA)" && pass "the submitted name became an AccessRequest" || fail "no request after the submit"
+waitFor 30 sh -c "! kubectl -n $NS get accessrequestsubmission $SUBN >/dev/null 2>&1" && pass "the submission is deleted (the token is consumed)" || fail "submission still there"
+expect "$(ask username-checks $SUBN "$TOK" e2eother)/$(ask confirmations $SUBN "$TOK" e2eother)" "expired/expired" "the used link: expired, for a check and a submit"
+expect "$(ar "$(arname $E_ADA)" '{.spec.source}/{.spec.decision}/{.spec.username}')" "portal/Pending/e2eada" "the request is Pending, from the portal, with the chosen name"
 expect "$(ar "$(arname $E_ADA)" '{.metadata.annotations}')" "" "filed without any annotation"
-code=$(post "$(body ADA@e2e.example.invalid someone-else)"); dup=$(cat "$W/resp")
+code=$(post "$(body ADA@e2e.example.invalid)"); dup=$(cat "$W/resp")
 expect "$code/$dup" "202/$ACCEPTED" "a duplicate (same email) gets the same 202"
-expect "$(ar "$(arname $E_ADA)" '{.spec.username}')" "e2eada" "the duplicate changed nothing"
 waitFor 30 sh -c "! kubectl -n $NS get accessrequestsubmission $SUBN >/dev/null 2>&1" && pass "a submission for an address with a request is deleted" || fail "duplicate submission kept"
 expect "$(confmails $E_ADA)" 1 "and no second confirmation email is sent"
-code=$(post "$(body bot@e2e.example.invalid e2ebot https://spam.example)"); hp=$(cat "$W/resp")
+code=$(post "$(body bot@e2e.example.invalid https://spam.example)"); hp=$(cat "$W/resp")
 expect "$code/$hp" "202/$ACCEPTED" "a honeypot gets the same 202"
 expect "$(kubectl -n $NS get accessrequestsubmission "$(subname bot@e2e.example.invalid)" -o name 2>/dev/null)" "" "the honeypot created nothing"
-for u in Admin admin kube-x ab "$(printf 'a%.0s' $(seq 1 57))"; do
-  code=$(post "$(body "bad-$RANDOM@e2e.example.invalid" "$u")")
-  expect "$code/$(jq -r '.fields|join(",")' "$W/resp")" "400/username" "bad username '$u' refused (400, field named)"
-done
-expect "$(kubectl -n $NS get accessrequests -o name | wc -l | tr -d ' ')" 1 "only the valid request exists"
+# A pending request reserves its name; the budget; a check that cannot be made.
+E_RS=reserve@e2e.example.invalid; file_unconfirmed $E_RS e2ereserve; await_link $E_RS
+expect "$(ask username-checks "$LSUB" "$LTOK" e2eada)" unavailable "e2eada, asked for by a pending request: unavailable"
+stub_mode 503 UsernameCheckFailed
+expect "$(ask username-checks "$LSUB" "$LTOK" e2efresh)" retry "authn down: retry (never available)"
+stub_mode 0
+for i in $(seq 3 10); do ask username-checks "$LSUB" "$LTOK" "e2efresh$i" >/dev/null; done
+expect "$(kubectl -n $NS get accessrequestsubmission "$LSUB" -o jsonpath='{.status.nameChecks}')" 10 "ten checks spent"
+expect "$(ask username-checks "$LSUB" "$LTOK" e2efresh)" limit "the eleventh: limit"
+expect "$(ask confirmations "$LSUB" "$LTOK" e2ereserve)" filed "the submit still works past the budget"
+kubectl -n $NS delete accessrequest "$(arname $E_RS)" >/dev/null
+expect "$(kubectl -n $NS get accessrequests -o name | wc -l | tr -d ' ')" 1 "only the e2eada request is left"
 
 step "7. bypassing the intake: the CRD and the Kyverno policies"
 direct() { # direct <name> <username> <decision> [annotation-json]
@@ -538,14 +598,17 @@ for i in $(seq 1 30); do [ "$(kcmails $E_ADA)" -ge 2 ] && break; sleep 2; done
 expect "$(kcmails $E_ADA)" 2 "resend: a second set-password email arrived"
 expect "$(kcusers e2eada)" 1 "still one Keycloak user named e2eada"
 
-step "10. Conflict: each case writes nothing"
+step "10. Conflict at approval: names taken after they were chosen; each case writes nothing"
+# Chosen while available (the confirmation page's check), then taken before the approval: the
+# approval checks again, fail closed.
+for u in e2etaken e2ecc e2erb e2ecrb; do file "$u@e2e.example.invalid" "$u"; done
 A -X POST "$KC/admin/realms/krateo/users" -d '{"username":"e2etaken","enabled":true,"email":"other@e2e.example.invalid","firstName":"O","lastName":"T"}'
 stub_take e2ecc name_claimed # authn's verdict: an identity already holds the name
 # Bindings are authn's verdict (name_bound: it lists every binding, uncached); the controller
 # reads none of its own.
 stub_take e2erb name_bound
 stub_take e2ecrb name_bound
-for u in e2etaken e2ecc e2erb e2ecrb; do file "$u@e2e.example.invalid" "$u"; decide "$(arname "$u@e2e.example.invalid")" Approved >/dev/null; done
+for u in e2etaken e2ecc e2erb e2ecrb; do decide "$(arname "$u@e2e.example.invalid")" Approved >/dev/null; done
 for u in e2etaken e2ecc e2erb e2ecrb; do
   r=$(arname "$u@e2e.example.invalid")
   waitFor 60 sh -c "[ \"\$(kubectl -n $NS get accessrequest $r -o jsonpath='{.status.phase}')\" = Conflict ]" \
@@ -575,16 +638,20 @@ waitFor 120 sh -c "[ \"\$(kubectl -n $NS get accessrequest $RNC -o jsonpath='{.s
   && pass "authn back: the approval proceeds (EmailQueued)" || fail "no recovery: $(ar "$RNC" '{.status.phase} {.status.conditions}')"
 expect "$(ar "$RNC" '{.status.conditions[?(@.type=="NameCheck")].status}')" "True" "NameCheck True again"
 
-step "10c. five wrong tokens discard the submission"
-E_WR=wrong@e2e.example.invalid; SWR=$(subname $E_WR)
+step "10c. twenty wrong tokens never discard the submission; the right one still files"
+E_WR=wrong@e2e.example.invalid
 file_unconfirmed $E_WR e2ewrong
-for i in $(seq 1 30); do [ "$(confmails $E_WR)" -ge 1 ] && break; sleep 2; done
-for i in 1 2 3 4 5; do
-  post_confirm $SWR "$(python3 -I -c 'import secrets; print(secrets.token_urlsafe(32)[:43])')" >/dev/null
-  waitFor 30 sh -c "! kubectl -n $NS get accessrequestconfirmation $SWR >/dev/null 2>&1"
+await_link $E_WR
+for i in $(seq 1 20); do
+  route=username-checks; [ $((i % 2)) = 0 ] && route=confirmations
+  page_post $route "$LSUB" "$(python3 -I -c 'import secrets; print(secrets.token_urlsafe(32)[:43])')" e2ewrong >/dev/null
 done
-waitFor 30 sh -c "! kubectl -n $NS get accessrequestsubmission $SWR >/dev/null 2>&1" && pass "the submission is discarded after 5 wrong tokens" || fail "submission kept: $(kubectl -n $NS get accessrequestsubmission $SWR -o jsonpath='{.status.failures}')"
+waitFor 60 sh -c "[ \"\$(kubectl -n $NS get accessrequestsubmission $LSUB -o jsonpath='{.status.failures}')\" = 20 ]" \
+  && pass "20 wrong tokens counted" || fail "failures: $(kubectl -n $NS get accessrequestsubmission $LSUB -o jsonpath='{.status.failures}')"
+expect "$(kubectl -n $NS get accessrequestsubmission $LSUB -o jsonpath='{.status.nameChecks}')" "" "wrong tokens spent no check"
 expect "$(kubectl -n $NS get accessrequest "$(arname $E_WR)" -o name 2>/dev/null)" "" "wrong tokens filed nothing"
+expect "$(curl -sf http://localhost:18081/metrics | awk '/^krateo_accessrequest_confirmation_mismatches_total/ {s+=$2} END {print s+0}')" "26" "the mismatch metric counts all 26 wrong tokens (6 in step 6 + 20)"
+expect "$(ask username-checks "$LSUB" "$LTOK" e2ewrong)/$(ask confirmations "$LSUB" "$LTOK" e2ewrong)" "available/filed" "the right token still checks and files"
 
 step "10a. adoption: a lost status write after the user create, then the next pass adopts the user"
 E_AD=adopt@e2e.example.invalid; R_AD=$(arname $E_AD)
@@ -633,10 +700,11 @@ for i in $(seq 1 15); do [ "$(kcmails $E_AD)" -ge 1 ] && break; sleep 2; done
 expect "$(kcusers e2eadopt)/$(kcmails $E_AD)" "1/1" "no second create (one user), one set-password email"
 expect "$(A "$KC/admin/realms/krateo/users/$AD_KID/groups" | jq -r '[.[].name]|join(",")')" "tenants" "the adopted user is in group tenants"
 # The negative cases: a user holding the name with another request's UID, or with none.
+for u in e2eotheruid e2enoattr; do file "$u@e2e.example.invalid" "$u"; done # chosen while free, then taken
 A -X POST "$KC/admin/realms/krateo/users" -d "{\"username\":\"e2eotheruid\",\"enabled\":true,\"email\":\"ou@e2e.example.invalid\",\"firstName\":\"O\",\"lastName\":\"U\",\"attributes\":{\"krateo-access-request-uid\":[\"$(python3 -I -c 'import uuid; print(uuid.uuid4())')\"]}}"
 A -X POST "$KC/admin/realms/krateo/users" -d '{"username":"e2enoattr","enabled":true,"email":"na@e2e.example.invalid","firstName":"N","lastName":"A"}'
 expect "$(A "$KC/admin/realms/krateo/users?username=e2eotheruid&exact=true" | jq -r '.[0].attributes["krateo-access-request-uid"][0] | length')" 36 "e2eotheruid carries another request's UID"
-for u in e2eotheruid e2enoattr; do file "$u@e2e.example.invalid" "$u"; decide "$(arname "$u@e2e.example.invalid")" Approved >/dev/null; done
+for u in e2eotheruid e2enoattr; do decide "$(arname "$u@e2e.example.invalid")" Approved >/dev/null; done
 for u in e2eotheruid e2enoattr; do
   r=$(arname "$u@e2e.example.invalid")
   waitFor 60 sh -c "[ \"\$(kubectl -n $NS get accessrequest $r -o jsonpath='{.status.phase}')\" = Conflict ]" \
@@ -659,7 +727,7 @@ expect "$(kcuser e2eada)" "$ID" "the Keycloak user is kept"
 step "12b. HubSpot v2 webhook: fresh accepted, stale or no timestamp refused (signed with openssl)"
 HSURL=http://localhost:18090/request-access/api/v1/hubspot
 hsbody() { jq -nc --arg e "$1" --arg u "$2" --arg ts "$3" '{hs_object_id:"4242",firstname:"Hub",lastname:"Spot",email:$e,company:"C",
-  country:"IT",krateo_demo_username:$u,krateo_demo_use_case:"e2e",consent_processing:"true"} + (if $ts == "" then {} else {submitted_at:$ts} end)'; }
+  country:"IT",krateo_demo_use_case:"e2e",consent_processing:"true"} + (if $ts == "" then {} else {submitted_at:$ts} end)'; }
 v2post() { # v2post <body>: signs sha256(secret + POST + public URI + body), hex
   local sig; sig=$( { printf %s "$HSSECRET"; printf 'POSThttps://cmp.e2e.invalid/request-access/api/v1/hubspot'; printf %s "$1"; } | openssl dgst -sha256 -r | cut -d' ' -f1)
   curl -s -o "$W/resp" -w '%{http_code}' -H 'Content-Type: application/json' -H 'X-HubSpot-Signature-Version: v2' -H "X-HubSpot-Signature: $sig" -d "$1" "$HSURL"
@@ -668,8 +736,8 @@ NOWMS=$(python3 -I -c 'import time; print(int(time.time()*1000))')
 expect "$(v2post "$(hsbody hub@e2e.example.invalid e2ehub "$NOWMS")")" 202 "v2 with a fresh signed timestamp: 202"
 waitFor 15 kubectl -n $NS get accessrequestsubmission "$(subname hub@e2e.example.invalid)" \
   && pass "  filed (unconfirmed), source $(kubectl -n $NS get accessrequestsubmission "$(subname hub@e2e.example.invalid)" -o jsonpath='{.spec.source}/{.spec.hubspotContactId}')" || fail "  no submission"
-confirm_by_email hub@e2e.example.invalid
-expect "$(ar "$(arname hub@e2e.example.invalid)" '{.spec.source}/{.spec.hubspotContactId}/{.spec.decision}')" "agentiko.eu/4242/Pending" "the agentiko.eu request needs the same confirmation, then is Pending"
+confirm_by_email hub@e2e.example.invalid e2ehub
+expect "$(ar "$(arname hub@e2e.example.invalid)" '{.spec.source}/{.spec.hubspotContactId}/{.spec.decision}')" "agentiko.eu/4242/Pending" "the agentiko.eu request goes through the same confirmation and username choice, then is Pending"
 expect "$(v2post "$(hsbody stale@e2e.example.invalid e2estale "$((NOWMS-3600000))")")" 401 "v2 replayed an hour later: 401"
 expect "$(v2post "$(hsbody nots@e2e.example.invalid e2ents "")")" 401 "v2 without a signed timestamp: 401"
 expect "$(kubectl -n $NS get accessrequestsubmission "$(subname stale@e2e.example.invalid)" "$(subname nots@e2e.example.invalid)" -o name 2>/dev/null | wc -l | tr -d ' ')" 0 "neither refused webhook filed anything"
@@ -679,7 +747,7 @@ SQ=identity-lifecycle-access-request-submissions
 SUSED=$(kubectl -n $NS get resourcequota $SQ -o jsonpath='{.status.used.count/accessrequestsubmissions\.identity\.krateo\.io}')
 kubectl -n $NS patch resourcequota $SQ --type merge -p "{\"spec\":{\"hard\":{\"count/accessrequestsubmissions.identity.krateo.io\":\"$SUSED\"}}}" >/dev/null
 waitFor 30 sh -c "[ \"\$(kubectl -n $NS get resourcequota $SQ -o jsonpath='{.status.hard.count/accessrequestsubmissions\.identity\.krateo\.io}')\" = $SUSED ]"
-expect "$(post "$(body capped@e2e.example.invalid e2ecapped)")" 503 "the intake answers 503 at the submissions cap"
+expect "$(post "$(body capped@e2e.example.invalid)")" 503 "the intake answers 503 at the submissions cap"
 kubectl -n $NS patch resourcequota $SQ --type merge -p '{"spec":{"hard":{"count/accessrequestsubmissions.identity.krateo.io":"2000"}}}' >/dev/null
 QN=identity-lifecycle-access-requests
 USED=$(kubectl -n $NS get resourcequota $QN -o jsonpath='{.status.used.count/accessrequests\.identity\.krateo\.io}')
@@ -720,7 +788,7 @@ for i in $(seq 1 15); do [ "$(kcmails $E_MF)" -ge 1 ] && break; sleep 2; done
 expect "$(kcmails $E_MF)" 1 "recovery: the set-password email arrived"
 for i in $(seq 1 120); do [ "$(confmails $E_CD)" -ge 1 ] && break; sleep 2; done
 expect "$(confmails $E_CD)" 1 "recovery: the confirmation email arrived (retried with a new token)"
-confirm_by_email $E_CD
+confirm_by_email $E_CD e2econfdown
 expect "$(kcusers e2emailfail)" 1 "one Keycloak user (no recreate on retry)"
 expect "$(ar "$RMF" '{.status.keycloakUserId}')" "$(kcuser e2emailfail)" "the same user id"
 

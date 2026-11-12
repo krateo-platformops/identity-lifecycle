@@ -62,13 +62,15 @@ rules:
   - apiGroups: ["identity.krateo.io"]
     resources: ["accessrequests/status"]
     verbs: ["get", "update"]
-  # The confirmation: submissions are confirmed (status) or deleted; confirmations are read
-  # and deleted. A confirmed submission becomes an AccessRequest (create, above).
+  # The confirmation: submissions carry the token's hash, the check budget and the failures
+  # (status), and are deleted once filed or expired; confirmations (checks and submits) are
+  # answered (status) and deleted after their TTL. A submitted, available username becomes
+  # an AccessRequest (create, above); the requests are listed for the names they reserve.
   - apiGroups: ["identity.krateo.io"]
     resources: ["accessrequestsubmissions", "accessrequestconfirmations"]
     verbs: ["get", "list", "watch", "delete"]
   - apiGroups: ["identity.krateo.io"]
-    resources: ["accessrequestsubmissions/status"]
+    resources: ["accessrequestsubmissions/status", "accessrequestconfirmations/status"]
     verbs: ["get", "update"]
   # The stored-request cap, read to export it and Event when it fills (the Event is recorded
   # on the quota, with the controller's events grant).

@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -18,11 +17,9 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/krateo-platformops/audit"
@@ -35,33 +32,31 @@ import (
 
 // Email confirmation, before a request exists.
 //
-// The intake files an AccessRequestSubmission (sub-<hash of the email>). The
-// controller generates a 256-bit one-time token, stores only its SHA-256
-// (status.tokenHash) and the expiry, and emails the link
-// <linkBaseURL>#s=<submission>&t=<token>: the token is in the fragment, so it
-// reaches no server, access log or Referer. The requester's page posts it to
-// the intake, which creates an AccessRequestConfirmation named after the
-// submission, holding only the token's SHA-256 (the intake may create
-// nothing else). On a matching hash the controller creates the AccessRequest
-// (decision Pending) and deletes the submission and the confirmation, so the
-// token is single-use by construction; a mismatch deletes the confirmation
-// and counts a failure, and the submission is discarded at the maximum. An
+// The intake files an AccessRequestSubmission (sub-<hash of the email>): the
+// form, without a username. The controller generates a 256-bit one-time
+// token, stores only its SHA-256 (status.tokenHash) and the expiry, and emails
+// the link <linkBaseURL>#s=<submission>&t=<token>: the token is in the
+// fragment, so it reaches no server, access log or Referer. On that page the
+// requester chooses a username: each check, and the final submit, is an
+// AccessRequestConfirmation the intake files (confirmation.go). An
 // unconfirmed submission is deleted at its expiry. A submission for an email
 // that already has an AccessRequest is deleted without an email (one request
 // per address while it exists).
 
 // Defaults.
 const (
-	DefaultConfirmationTTL         = 24 * time.Hour
-	DefaultConfirmationMaxFailures = 5
+	DefaultConfirmationTTL = 24 * time.Hour
+	// DefaultMaxNameChecks is how many username checks one token may spend.
+	DefaultMaxNameChecks = 10
+	// DefaultResultTTL is how long an answered confirmation is kept unread.
+	DefaultResultTTL = 5 * time.Minute
 )
 
 // Event reasons.
 const (
-	reasonConfirmationSent    plumbingevent.Reason = "ConfirmationEmailSent"
-	reasonConfirmationFailed  plumbingevent.Reason = "ConfirmationEmailFailed"
-	reasonConfirmationNoMatch plumbingevent.Reason = "ConfirmationTokenMismatch"
-	actionConfirm             plumbingevent.Action = "Confirm"
+	reasonConfirmationSent   plumbingevent.Reason = "ConfirmationEmailSent"
+	reasonConfirmationFailed plumbingevent.Reason = "ConfirmationEmailFailed"
+	actionConfirm            plumbingevent.Action = "Confirm"
 )
 
 // Submission audit actions and bodies.
@@ -70,6 +65,7 @@ const (
 	auditActionRequestCreate     = "accessrequest.create"
 	auditActionSubmissionDelete  = "submission.delete"
 	auditActionConfirmDelete     = "confirmation.delete"
+	auditActionConfirmAnswer     = "confirmation.answer"
 )
 
 var submissionBodies = map[string][2]string{
@@ -77,13 +73,15 @@ var submissionBodies = map[string][2]string{
 	auditActionRequestCreate:     {"access request filed", "access request filing failed"},
 	auditActionSubmissionDelete:  {"submission deleted", "submission deletion failed"},
 	auditActionConfirmDelete:     {"confirmation deleted", "confirmation deletion failed"},
+	auditActionConfirmAnswer:     {"confirmation answered", "confirmation answer failed"},
+	auditActionNameCheck:         {"username check answered", "username check failed"},
 }
 
 // TypeConfirmationEmail is the submission's condition on its email.
 const TypeConfirmationEmail commonv1.ConditionType = "ConfirmationEmail"
 
-// SubmissionReconciler reconciles AccessRequestSubmissions and their
-// AccessRequestConfirmations.
+// SubmissionReconciler reconciles AccessRequestSubmissions: the confirmation
+// email, the expiry, one request per address.
 type SubmissionReconciler struct {
 	kube   client.Client
 	reader client.Reader
@@ -103,16 +101,22 @@ type ConfirmationSettings struct {
 	// https://cmp.example.com/request-access/confirm.
 	LinkBaseURL string
 	TTL         time.Duration
-	MaxFailures int32
-	Subject     string
+	// MaxNameChecks is how many username checks one token may spend.
+	MaxNameChecks int32
+	// ResultTTL is how long an answered confirmation is kept unread.
+	ResultTTL time.Duration
+	Subject   string
 }
 
 func (s *ConfirmationSettings) defaults() {
 	if s.TTL <= 0 {
 		s.TTL = DefaultConfirmationTTL
 	}
-	if s.MaxFailures <= 0 {
-		s.MaxFailures = DefaultConfirmationMaxFailures
+	if s.MaxNameChecks <= 0 {
+		s.MaxNameChecks = DefaultMaxNameChecks
+	}
+	if s.ResultTTL <= 0 {
+		s.ResultTTL = DefaultResultTTL
 	}
 	if s.Subject == "" {
 		s.Subject = "Confirm your Krateo access request"
@@ -127,16 +131,11 @@ func NewSubmissionReconciler(kube client.Client, reader client.Reader, sender ma
 		tracer: otel.Tracer(tracerName), now: time.Now, rand: rand.Read}
 }
 
-// SetupSubmissions adds the submission controller to mgr: submissions, and
-// the confirmations mapped to the submission they are named after.
+// SetupSubmissions adds the submission controller to mgr.
 func SetupSubmissions(mgr ctrl.Manager, r *SubmissionReconciler, name string) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		Named(name).
 		For(&accessrequestv1alpha1.AccessRequestSubmission{}).
-		Watches(&accessrequestv1alpha1.AccessRequestConfirmation{},
-			handler.EnqueueRequestsFromMapFunc(func(_ context.Context, o client.Object) []reconcile.Request {
-				return []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: o.GetNamespace(), Name: o.GetName()}}}
-			})).
 		Complete(r)
 }
 
@@ -151,12 +150,7 @@ func (r *SubmissionReconciler) Reconcile(ctx context.Context, req reconcile.Requ
 	// read and compared confirmations with a hash already replaced.
 	sub := &accessrequestv1alpha1.AccessRequestSubmission{}
 	if err := r.reader.Get(ctx, req.NamespacedName, sub); err != nil {
-		if kerrors.IsNotFound(err) {
-			// A confirmation for no (or no longer a) submission: removed.
-			r.deleteStrayConfirmation(ctx, req.NamespacedName)
-			return reconcile.Result{}, nil
-		}
-		return reconcile.Result{}, err
+		return reconcile.Result{}, client.IgnoreNotFound(err)
 	}
 	if !sub.DeletionTimestamp.IsZero() {
 		return reconcile.Result{}, nil
@@ -180,14 +174,6 @@ func (r *SubmissionReconciler) Reconcile(ctx context.Context, req reconcile.Requ
 	if sub.Status.ExpiresAt != nil && !now.Before(sub.Status.ExpiresAt.Time) {
 		log.Info("Submission expired unconfirmed; deleted")
 		return reconcile.Result{}, r.discard(ctx, sub)
-	}
-
-	conf := &accessrequestv1alpha1.AccessRequestConfirmation{}
-	switch err := r.reader.Get(ctx, req.NamespacedName, conf); {
-	case err == nil:
-		return r.confirm(ctx, sub, conf)
-	case !kerrors.IsNotFound(err):
-		return reconcile.Result{}, err
 	}
 
 	if sub.Status.EmailSentAt == nil {
@@ -221,9 +207,11 @@ func (r *SubmissionReconciler) sendConfirmation(ctx context.Context, sub *access
 	}
 
 	link := r.opts.LinkBaseURL + "#s=" + url.QueryEscape(sub.Name) + "&t=" + token
-	body := fmt.Sprintf("Hello %s,\n\nwe received a request for a Krateo account (username %s) for this address.\n"+
-		"To confirm it, open this link within %s:\n\n%s\n\nIf you did not ask for an account, ignore this email: "+
-		"nothing is created, and the request expires.\n", sub.Spec.FirstName, sub.Spec.Username, ttlText(r.opts.TTL), link)
+	body := fmt.Sprintf("Hello %s,\n\nwe received a request for a Krateo account for this address.\n"+
+		"To confirm it and choose your username, open this link within %s:\n\n%s\n\n"+
+		"After you confirm, an administrator reviews your request; if it's approved, you'll get an email to set "+
+		"your password and sign in.\n\nIf you did not ask for an account, ignore this email: nothing is created, "+
+		"and the request expires.\n", sub.Spec.FirstName, ttlText(r.opts.TTL), link)
 	w, err := r.mail.Send(ctx, sub.Spec.Email, r.opts.Subject, body)
 	r.emitEmail(ctx, sub, w, err)
 	if err != nil {
@@ -259,114 +247,42 @@ func ttlText(d time.Duration) string {
 	return d.String()
 }
 
-// confirm compares a presented confirmation with the submission.
-func (r *SubmissionReconciler) confirm(ctx context.Context, sub *accessrequestv1alpha1.AccessRequestSubmission,
-	conf *accessrequestv1alpha1.AccessRequestConfirmation) (reconcile.Result, error) {
-	if sub.Status.TokenHash == "" || sub.Status.EmailSentAt == nil {
-		// No link was sent yet: nothing can match.
-		return reconcile.Result{Requeue: true}, r.deleteConfirmation(ctx, sub, conf)
-	}
-	if subtle.ConstantTimeCompare([]byte(conf.Spec.TokenHash), []byte(sub.Status.TokenHash)) != 1 {
-		failures := sub.Status.Failures + 1
-		if err := r.persist(ctx, sub, func(s *accessrequestv1alpha1.AccessRequestSubmission) { s.Status.Failures = failures }); err != nil {
-			return reconcile.Result{}, err
-		}
-		r.rec.Event(sub, plumbingevent.Warning(reasonConfirmationNoMatch, actionConfirm,
-			fmt.Errorf("a confirmation did not match (%d of %d)", failures, r.opts.MaxFailures)))
-		if err := r.deleteConfirmation(ctx, sub, conf); err != nil {
-			return reconcile.Result{}, err
-		}
-		if failures >= r.opts.MaxFailures {
-			r.log.Info("Submission discarded after too many failed confirmations", "submission", sub.Name)
-			return reconcile.Result{}, r.discard(ctx, sub)
-		}
-		return reconcile.Result{}, nil
-	}
-
-	// Confirmed: the request, then the cleanup. An existing request (a
-	// retry of this step) is the one to keep.
-	ar := &accessrequestv1alpha1.AccessRequest{
-		ObjectMeta: metav1.ObjectMeta{Name: naming.RequestName(sub.Spec.Email), Namespace: sub.Namespace},
-		Spec: accessrequestv1alpha1.AccessRequestSpec{
-			FirstName: sub.Spec.FirstName, LastName: sub.Spec.LastName, Email: sub.Spec.Email, Company: sub.Spec.Company,
-			Country: sub.Spec.Country, Phone: sub.Spec.Phone, Username: sub.Spec.Username, UseCase: sub.Spec.UseCase,
-			ConsentProcessing: sub.Spec.ConsentProcessing, ConsentNewsletter: sub.Spec.ConsentNewsletter,
-			Source: sub.Spec.Source, HubSpotContactID: sub.Spec.HubSpotContactID,
-			Decision: accessrequestv1alpha1.DecisionPending,
-		},
-	}
-	err := r.kube.Create(ctx, ar)
-	if kerrors.IsAlreadyExists(err) {
-		err = nil
-	} else {
-		r.emitKube(ctx, sub, auditActionRequestCreate, "create", "POST", kubeRef{
-			resource: accessrequestv1alpha1.AccessRequestResource, kind: accessrequestv1alpha1.AccessRequestKind,
-			namespace: ar.Namespace, name: ar.Name, uid: string(ar.UID), resourceVersion: ar.ResourceVersion}, err)
-	}
-	if err != nil {
-		return reconcile.Result{}, fmt.Errorf("cannot file the confirmed request: %w", err)
-	}
-	r.log.Info("Submission confirmed; request filed", "submission", sub.Name, "request", ar.Name)
-	if err := r.deleteConfirmation(ctx, sub, conf); err != nil {
-		return reconcile.Result{}, err
-	}
-	return reconcile.Result{}, r.discard(ctx, sub)
+// discard deletes the submission. Its confirmations are answered Expired
+// from then on, and deleted on their own TTL.
+func (r *SubmissionReconciler) discard(ctx context.Context, sub *accessrequestv1alpha1.AccessRequestSubmission) error {
+	return discardSubmission(ctx, r.kube, r.audit, r.reader, sub)
 }
 
-// discard deletes the submission and any confirmation of it.
-func (r *SubmissionReconciler) discard(ctx context.Context, sub *accessrequestv1alpha1.AccessRequestSubmission) error {
-	conf := &accessrequestv1alpha1.AccessRequestConfirmation{}
-	if err := r.reader.Get(ctx, client.ObjectKeyFromObject(sub), conf); err == nil {
-		if err := r.deleteConfirmation(ctx, sub, conf); err != nil {
-			return err
-		}
-	}
-	err := r.kube.Delete(ctx, sub, client.Preconditions{UID: &sub.UID})
+func discardSubmission(ctx context.Context, kube client.Client, em *audit.Emitter, reader client.Reader,
+	sub *accessrequestv1alpha1.AccessRequestSubmission) error {
+	err := kube.Delete(ctx, sub, client.Preconditions{UID: &sub.UID})
 	if kerrors.IsNotFound(err) {
 		return nil
 	}
-	r.emitKube(ctx, sub, auditActionSubmissionDelete, "delete", "DELETE", kubeRef{
+	emitKube(ctx, em, reader, sub, "", auditActionSubmissionDelete, "delete", "DELETE", kubeRef{
 		resource: accessrequestv1alpha1.AccessRequestSubmissionResource, kind: "AccessRequestSubmission",
 		namespace: sub.Namespace, name: sub.Name, uid: string(sub.UID), resourceVersion: sub.ResourceVersion}, err)
 	return err
 }
 
-func (r *SubmissionReconciler) deleteConfirmation(ctx context.Context, sub *accessrequestv1alpha1.AccessRequestSubmission,
-	conf *accessrequestv1alpha1.AccessRequestConfirmation) error {
-	err := r.kube.Delete(ctx, conf, client.Preconditions{UID: &conf.UID})
-	if kerrors.IsNotFound(err) {
-		return nil
-	}
-	r.emitKube(ctx, sub, auditActionConfirmDelete, "delete", "DELETE", kubeRef{
-		resource: accessrequestv1alpha1.AccessRequestConfirmationResource, kind: "AccessRequestConfirmation",
-		namespace: conf.Namespace, name: conf.Name, uid: string(conf.UID), resourceVersion: conf.ResourceVersion}, err)
-	return err
-}
-
-func (r *SubmissionReconciler) deleteStrayConfirmation(ctx context.Context, key types.NamespacedName) {
-	conf := &accessrequestv1alpha1.AccessRequestConfirmation{}
-	if err := r.reader.Get(ctx, key, conf); err != nil {
-		return
-	}
-	if err := r.kube.Delete(ctx, conf, client.Preconditions{UID: &conf.UID}); err != nil && !kerrors.IsNotFound(err) {
-		r.log.Info("Cannot delete a confirmation of no submission", "confirmation", key.Name, "error", err.Error())
-	}
-}
-
-// persist writes the submission's status with mutate applied.
 // persist applies mutate to the submission's status and writes it. On a
 // conflict it re-reads the submission and applies mutate again to what it
 // read, so a write never replaces a newer status with an older one.
 func (r *SubmissionReconciler) persist(ctx context.Context, sub *accessrequestv1alpha1.AccessRequestSubmission,
 	mutate func(*accessrequestv1alpha1.AccessRequestSubmission)) error {
+	return persistSubmission(ctx, r.kube, r.reader, sub, mutate)
+}
+
+func persistSubmission(ctx context.Context, kube client.Client, reader client.Reader, sub *accessrequestv1alpha1.AccessRequestSubmission,
+	mutate func(*accessrequestv1alpha1.AccessRequestSubmission)) error {
 	mutate(sub)
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		err := r.kube.Status().Update(ctx, sub)
+		err := kube.Status().Update(ctx, sub)
 		if !kerrors.IsConflict(err) {
 			return err
 		}
 		fresh := &accessrequestv1alpha1.AccessRequestSubmission{}
-		if gerr := r.reader.Get(ctx, client.ObjectKeyFromObject(sub), fresh); gerr != nil {
+		if gerr := reader.Get(ctx, client.ObjectKeyFromObject(sub), fresh); gerr != nil {
 			return gerr
 		}
 		mutate(fresh)
@@ -395,13 +311,14 @@ func submissionBody(action, outcome string) string {
 	return b[1]
 }
 
-// emitKube records a write sent to the apiserver.
-func (r *SubmissionReconciler) emitKube(ctx context.Context, sub *accessrequestv1alpha1.AccessRequestSubmission,
-	action, verb, method string, ref kubeRef, err error) {
+// emitKube records a write sent to the apiserver; affected is the username
+// the write is for, "" before one is chosen.
+func emitKube(ctx context.Context, em *audit.Emitter, reader client.Reader, sub *accessrequestv1alpha1.AccessRequestSubmission,
+	affected, action, verb, method string, ref kubeRef, err error) {
 	outcome, status := auditing.KubeOutcome(err)
-	r.audit.Emit(ctx, audit.Event{
+	em.Emit(ctx, audit.Event{
 		Message:               submissionBody(action, outcome),
-		AffectedUser:          sub.Spec.Username,
+		AffectedUser:          affected,
 		Namespace:             ref.namespace,
 		Group:                 accessrequestv1alpha1.Group,
 		Version:               accessrequestv1alpha1.Version,
@@ -410,7 +327,7 @@ func (r *SubmissionReconciler) emitKube(ctx context.Context, sub *accessrequestv
 		ObjectName:            ref.name,
 		ObjectUID:             ref.uid,
 		ObjectResourceVersion: ref.resourceVersion,
-		Preview:               auditing.Preview(ctx, r.reader, ref.namespace),
+		Preview:               auditing.Preview(ctx, reader, ref.namespace),
 		Cause:                 submissionCause(sub),
 		Action:                action,
 		Verb:                  verb,
@@ -429,7 +346,6 @@ func (r *SubmissionReconciler) emitEmail(ctx context.Context, sub *accessrequest
 	}
 	r.audit.Emit(ctx, audit.Event{
 		Message:       submissionBody(auditActionConfirmationEmail, outcome),
-		AffectedUser:  sub.Spec.Username,
 		ServerAddress: r.mail.Address(),
 		Cause:         submissionCause(sub),
 		Action:        auditActionConfirmationEmail,

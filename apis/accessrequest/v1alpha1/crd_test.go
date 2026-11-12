@@ -68,6 +68,7 @@ func TestSubmissionAndConfirmationRules(t *testing.T) {
 	sub := func() map[string]any {
 		m := spec()
 		delete(m, "decision")
+		delete(m, "username") // chosen on the confirmation page
 		return m
 	}
 	v := cel.NewValidator(ss, true, celconfig.PerCallLimit)
@@ -86,7 +87,7 @@ func TestSubmissionAndConfirmationRules(t *testing.T) {
 		t.Fatalf("create refused: %s", got)
 	}
 	changed := sub()
-	changed["username"] = "eve"
+	changed["company"] = "Changed"
 	if got := run(changed, sub()); !strings.Contains(got, "a submission is immutable") {
 		t.Fatalf("a changed submission: %q", got)
 	}
@@ -101,24 +102,40 @@ func TestSubmissionAndConfirmationRules(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	conf := func(h string) map[string]any {
-		return map[string]any{"apiVersion": "identity.krateo.io/v1alpha1", "kind": "AccessRequestConfirmation",
-			"metadata": map[string]any{"name": "sub-x", "namespace": "ns"}, "spec": map[string]any{"tokenHash": h}}
-	}
 	good := strings.Repeat("ab", 32)
-	if errs := apiservervalidation.ValidateCustomResource(field.NewPath(""), conf(good), sv); len(errs) > 0 {
-		t.Fatalf("a SHA-256 hash refused: %v", errs.ToAggregate())
+	confSpec := func() map[string]any {
+		return map[string]any{"submission": "sub-" + strings.Repeat("0f", 16), "tokenHash": good, "username": "ada"}
 	}
-	for _, bad := range []string{"not-a-hash", strings.Repeat("AB", 32), strings.Repeat("a", 63)} {
-		if errs := apiservervalidation.ValidateCustomResource(field.NewPath(""), conf(bad), sv); len(errs) == 0 {
-			t.Fatalf("tokenHash %q accepted", bad)
+	conf := func(sp map[string]any) map[string]any {
+		return map[string]any{"apiVersion": "identity.krateo.io/v1alpha1", "kind": "AccessRequestConfirmation",
+			"metadata": map[string]any{"name": "c-" + strings.Repeat("1a", 16), "namespace": "ns"}, "spec": sp}
+	}
+	if errs := apiservervalidation.ValidateCustomResource(field.NewPath(""), conf(confSpec()), sv); len(errs) > 0 {
+		t.Fatalf("a valid confirmation refused: %v", errs.ToAggregate())
+	}
+	for field_, bads := range map[string][]any{
+		"tokenHash":  {"not-a-hash", strings.Repeat("AB", 32), strings.Repeat("a", 63)},
+		"submission": {"ar-" + strings.Repeat("0f", 16), "sub-x", "sub-" + strings.Repeat("0F", 16)},
+		"username":   {"Ada", "ab", strings.Repeat("a", 57), "a_b", "ada-"},
+	} {
+		for _, bad := range bads {
+			sp := confSpec()
+			sp[field_] = bad
+			if errs := apiservervalidation.ValidateCustomResource(field.NewPath(""), conf(sp), sv); len(errs) == 0 {
+				t.Fatalf("%s %q accepted", field_, bad)
+			}
 		}
 	}
 	cv := cel.NewValidator(cs, true, celconfig.PerCallLimit)
-	errs, _ := cv.Validate(context.Background(), field.NewPath(""), cs, conf(strings.Repeat("cd", 32)), conf(good), celconfig.RuntimeCELCostBudget)
-	if len(errs) == 0 || !strings.Contains(errs.ToAggregate().Error(), "tokenHash is immutable") {
-		t.Fatalf("a changed tokenHash: %v", errs.ToAggregate())
+	for field_, v := range map[string]any{"tokenHash": strings.Repeat("cd", 32), "username": "eve", "final": true} {
+		sp := confSpec()
+		sp[field_] = v
+		errs, _ := cv.Validate(context.Background(), field.NewPath(""), cs, conf(sp), conf(confSpec()), celconfig.RuntimeCELCostBudget)
+		if len(errs) == 0 || !strings.Contains(errs.ToAggregate().Error(), "a confirmation is immutable") {
+			t.Fatalf("a changed %s: %v", field_, errs.ToAggregate())
+		}
 	}
+	_ = crd
 }
 
 func spec() map[string]any {

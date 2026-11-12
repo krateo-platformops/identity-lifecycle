@@ -35,6 +35,16 @@ func Main(args []string, build string) int {
 	burst := fs.Int("burst", env.Int(envPrefix+"BURST", 5), "Burst per client IP.")
 	globalPerMinute := fs.Int("global-rate-per-minute", env.Int(envPrefix+"GLOBAL_RATE_PER_MINUTE", 10), "Requests per minute across all clients, on top of the per-client limit.")
 	globalBurst := fs.Int("global-burst", env.Int(envPrefix+"GLOBAL_BURST", 20), "Burst across all clients.")
+	pagePerMinute := fs.Int("page-rate-per-minute", env.Int(envPrefix+"PAGE_RATE_PER_MINUTE", 30), "Username checks and submits per minute per client IP.")
+	pageBurst := fs.Int("page-burst", env.Int(envPrefix+"PAGE_BURST", 10), "Burst of checks and submits per client IP.")
+	pageGlobalPerMinute := fs.Int("page-global-rate-per-minute", env.Int(envPrefix+"PAGE_GLOBAL_RATE_PER_MINUTE", 120), "Checks and submits per minute across all clients.")
+	pageGlobalBurst := fs.Int("page-global-burst", env.Int(envPrefix+"PAGE_GLOBAL_BURST", 60), "Burst of checks and submits across all clients.")
+	pollPerMinute := fs.Int("poll-rate-per-minute", env.Int(envPrefix+"POLL_RATE_PER_MINUTE", 240), "Result polls per minute per client IP.")
+	pollBurst := fs.Int("poll-burst", env.Int(envPrefix+"POLL_BURST", 40), "Burst of result polls per client IP.")
+	pollGlobalPerMinute := fs.Int("poll-global-rate-per-minute", env.Int(envPrefix+"POLL_GLOBAL_RATE_PER_MINUTE", 1200), "Result polls per minute across all clients.")
+	pollGlobalBurst := fs.Int("poll-global-burst", env.Int(envPrefix+"POLL_GLOBAL_BURST", 200), "Burst of result polls across all clients.")
+	tokenPerMinute := fs.Int("token-checks-per-minute", env.Int(envPrefix+"TOKEN_CHECKS_PER_MINUTE", 10), "Username checks per minute per link token (best effort; the controller's budget is the gate).")
+	tokenBurst := fs.Int("token-burst", env.Int(envPrefix+"TOKEN_BURST", 10), "Burst of username checks per link token.")
 	metricsListen := fs.String("metrics-listen", env.String(envPrefix+"METRICS_LISTEN", ":9090"), "Address of the metrics listener (never routed publicly).")
 	trusted := fs.String("trusted-proxies", env.String(envPrefix+"TRUSTED_PROXIES", ""), "Comma-separated CIDRs whose X-Forwarded-For is believed (the gateway's).")
 	publicBase := fs.String("public-base-url", env.String(envPrefix+"PUBLIC_BASE_URL", ""), "Scheme and host HubSpot sends the webhook to, e.g. https://cmp.example.com (the signed URI).")
@@ -73,8 +83,8 @@ func Main(args []string, build string) int {
 		logger.Error("Cannot build the scheme", "error", err.Error())
 		return 1
 	}
-	// A plain client, no cache: the intake only creates, and is allowed
-	// nothing else.
+	// A plain client, no cache: the intake creates submissions, and creates,
+	// gets and deletes confirmations, and is allowed nothing else.
 	kube, err := client.New(cfg, client.Options{Scheme: scheme})
 	if err != nil {
 		logger.Error("Cannot create the API client", "error", err.Error())
@@ -94,15 +104,25 @@ func Main(args []string, build string) int {
 	}
 
 	srv := New(Config{
-		Namespace:           *namespace,
-		MaxBodyBytes:        int64(*maxBody),
-		RatePerMinute:       float64(*perMinute),
-		Burst:               *burst,
-		GlobalRatePerMinute: float64(*globalPerMinute),
-		GlobalBurst:         *globalBurst,
-		TrustedProxies:      nets,
-		HubSpotSecret:       secret,
-		Verifier:            Verifier{PublicBaseURL: *publicBase, AllowV2: *allowV2, V2TimestampField: *v2Field, V2MaxSkew: *v2Skew},
+		Namespace:               *namespace,
+		MaxBodyBytes:            int64(*maxBody),
+		RatePerMinute:           float64(*perMinute),
+		Burst:                   *burst,
+		GlobalRatePerMinute:     float64(*globalPerMinute),
+		GlobalBurst:             *globalBurst,
+		PageRatePerMinute:       float64(*pagePerMinute),
+		PageBurst:               *pageBurst,
+		PageGlobalRatePerMinute: float64(*pageGlobalPerMinute),
+		PageGlobalBurst:         *pageGlobalBurst,
+		PollRatePerMinute:       float64(*pollPerMinute),
+		PollBurst:               *pollBurst,
+		PollGlobalRatePerMinute: float64(*pollGlobalPerMinute),
+		PollGlobalBurst:         *pollGlobalBurst,
+		TokenChecksPerMinute:    float64(*tokenPerMinute),
+		TokenBurst:              *tokenBurst,
+		TrustedProxies:          nets,
+		HubSpotSecret:           secret,
+		Verifier:                Verifier{PublicBaseURL: *publicBase, AllowV2: *allowV2, V2TimestampField: *v2Field, V2MaxSkew: *v2Skew},
 	}, kube, func(msg string, kv ...any) { logger.Info(msg, kv...) })
 	srv.SetWarn(func(msg string, kv ...any) { logger.Warn(msg, kv...) })
 

@@ -30,8 +30,11 @@ const (
 const (
 	PropertyAccess    = "krateo_demo_access"
 	PropertyDecidedAt = "krateo_demo_decided_at"
-	PropertyUsername  = "krateo_demo_username"
-	PropertyUseCase   = "krateo_demo_use_case"
+	// PropertyUsername is set on the contact with the decision (never on the
+	// form: the forms carry no username, it is chosen on the confirmation
+	// page).
+	PropertyUsername = "krateo_demo_username"
+	PropertyUseCase  = "krateo_demo_use_case"
 )
 
 // contactsObjectType is the Forms API objectTypeId of a contact field.
@@ -164,7 +167,6 @@ func (c *Client) SubmissionBody(s Submission, now time.Time) ([]byte, error) {
 	add("company", s.Company)
 	add("country", s.Country)
 	add("phone", s.Phone)
-	add(PropertyUsername, s.Username)
 	add(PropertyUseCase, s.UseCase)
 
 	ctx := map[string]string{}

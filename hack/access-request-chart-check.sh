@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # The chart's side of the AccessRequest feature:
 #   - off by default: the default render has no AccessRequest object at all;
-#   - the intake's ServiceAccount may only create accessrequests in their one namespace
-#     (one Role, one rule, verbs [create]; no ClusterRole, no other binding);
+#   - the intake's ServiceAccount may only create submissions and create/get/delete confirmations
+#     in the requests' namespace (one Role, two rules; no ClusterRole, no other binding);
 #   - the controller's rights on accessrequests are namespaced, and its Secret reads are get only;
 #   - the intake pods never match the controller Deployment's selector;
 #   - an enabled controller without its Keycloak settings fails the render;
@@ -43,13 +43,16 @@ docs="$tmp/docs"; mkdir -p "$docs"
 awk -v d="$docs" '/^---/{n++; next} {print > (d "/" n ".yaml")}' <<<"$out"
 by() { grep -l -- "$1" "$docs"/*.yaml | xargs grep -l -- "$2" || true; }
 
-# The intake's Role: exactly accessrequests/create in the requests' namespace.
+# The intake's Role: exactly two rules in the requests' namespace: create submissions, and
+# create, get and delete confirmations (no list or watch, no read of a submission, nothing on
+# accessrequests).
 role=$(by '^kind: Role$' 'name: identity-lifecycle-intake$')
 [ "$(wc -l <<<"$role" | tr -d ' ')" = 1 ] || err "want one intake Role, got: $role"
 grep -q '^  namespace: krateo-access-requests$' "$role" || err "the intake Role is not in the requests' namespace"
-[ "$(grep -c 'verbs:' "$role")" = 1 ] || err "the intake Role has more than one rule"
-grep -q 'verbs: \["create"\]$' "$role" || err "the intake Role's verbs are not [create]"
-grep -q 'resources: \["accessrequestsubmissions", "accessrequestconfirmations"\]$' "$role" || err "the intake Role is not on submissions and confirmations only"
+[ "$(grep -c 'verbs:' "$role")" = 2 ] || err "the intake Role does not have exactly two rules"
+grep -A1 'resources: \["accessrequestsubmissions"\]$' "$role" | grep -q 'verbs: \["create"\]$' || err "the intake may not just create submissions"
+grep -A1 'resources: \["accessrequestconfirmations"\]$' "$role" | grep -q 'verbs: \["create", "get", "delete"\]$' || err "the intake's confirmation verbs are not [create, get, delete]"
+grep -E 'list|watch|update|patch|accessrequests"|status' "$role" | grep -v '^#' | grep -q 'verbs\|resources' && err "the intake Role grants more than create/get/delete on its two kinds"
 # The intake's ServiceAccount is bound once, to that Role.
 n=$(grep -l 'name: identity-lifecycle-intake$' "$docs"/*.yaml | xargs grep -l -E '^kind: (RoleBinding|ClusterRoleBinding)$' | wc -l | tr -d ' ')
 [ "$n" = 1 ] || err "the intake ServiceAccount is bound $n times, want 1"
@@ -155,5 +158,5 @@ if o=$(helm template t "$tmp/chart" --set accessRequest.enabled=true 2>&1); then
 elif ! grep -q 'accessRequest.keycloak.url is required' <<<"$o"; then
   err "refused, but not for the Keycloak url: $o"
 fi
-[ "$fail" = 0 ] && echo "ok: access-request chart (off by default, intake create-only, namespaced, no Secret RBAC, one authn mapping, own selector, policies always on)"
+[ "$fail" = 0 ] && echo "ok: access-request chart (off by default, intake create submissions + create/get/delete confirmations, namespaced, no Secret RBAC, one authn mapping, own selector, policies always on)"
 exit "$fail"

@@ -11,10 +11,10 @@ import (
 	"github.com/krateo-platformops/identity-lifecycle/internal/naming"
 )
 
-// UsernameRules are the static rules a requested username must meet: the
-// ones a public form may check, needing no cluster state. Whether the name is
-// already taken is decided only at approval, in-cluster, so nobody can
-// enumerate who exists.
+// UsernameRules are the static rules a chosen username must meet: the ones
+// the confirmation page may check before anything is filed, needing no
+// cluster state. Whether the name is free is answered only by the controller,
+// and only to the holder of a live confirmation link.
 type UsernameRules interface {
 	Check(username string) error
 }
@@ -45,15 +45,15 @@ var (
 
 // A Fields is a request as received, before validation.
 type Fields struct {
-	FirstName, LastName, Email, Company, Country, Phone, Username, UseCase string
-	ConsentProcessing, ConsentNewsletter                                   bool
-	HubSpotContactID                                                       string
+	FirstName, LastName, Email, Company, Country, Phone, UseCase string
+	ConsentProcessing, ConsentNewsletter                         bool
+	HubSpotContactID                                             string
 }
 
 // Validate normalizes f (trimmed text, lowercase email, uppercase country)
 // and returns the names of the invalid fields, sorted, none when valid.
 // requireContact makes hubspotContactId required (the HubSpot webhook).
-func Validate(f *Fields, rules UsernameRules, requireContact bool) []string {
+func Validate(f *Fields, requireContact bool) []string {
 	var bad []string
 	f.FirstName = strings.TrimSpace(f.FirstName)
 	f.LastName = strings.TrimSpace(f.LastName)
@@ -62,7 +62,6 @@ func Validate(f *Fields, rules UsernameRules, requireContact bool) []string {
 	f.Email = strings.ToLower(strings.TrimSpace(f.Email))
 	f.Country = strings.ToUpper(strings.TrimSpace(f.Country))
 	f.Phone = strings.TrimSpace(f.Phone)
-	f.Username = strings.TrimSpace(f.Username)
 	f.HubSpotContactID = strings.TrimSpace(f.HubSpotContactID)
 
 	if !text(f.FirstName, maxName, false) {
@@ -82,9 +81,6 @@ func Validate(f *Fields, rules UsernameRules, requireContact bool) []string {
 	}
 	if f.Phone != "" && !phonePattern.MatchString(f.Phone) {
 		bad = append(bad, "phone")
-	}
-	if rules.Check(f.Username) != nil {
-		bad = append(bad, "username")
 	}
 	if !text(f.UseCase, maxUseCase, true) {
 		bad = append(bad, "useCase")

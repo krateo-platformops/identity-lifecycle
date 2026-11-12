@@ -229,7 +229,7 @@ func contactRef(cr *accessrequestv1alpha1.AccessRequest) hubspot.ContactRef {
 // krateo_demo_access, and krateo_demo_decided_at as epoch milliseconds (a
 // HubSpot datetime property).
 func contactProperties(access string, cr *accessrequestv1alpha1.AccessRequest) map[string]string {
-	props := map[string]string{hubspot.PropertyAccess: access}
+	props := map[string]string{hubspot.PropertyAccess: access, hubspot.PropertyUsername: cr.Spec.Username}
 	if cr.Status.DecidedAt != nil {
 		props[hubspot.PropertyDecidedAt] = strconv.FormatInt(cr.Status.DecidedAt.UnixMilli(), 10)
 	}

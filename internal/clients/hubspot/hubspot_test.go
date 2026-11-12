@@ -45,8 +45,8 @@ func TestSubmissionBody(t *testing.T) {
 		}
 		names = append(names, f.Name)
 	}
-	if strings.Join(names, ",") != "email,firstname,krateo_demo_username" {
-		t.Fatalf("fields %v (empty values are left out)", names)
+	if strings.Join(names, ",") != "email,firstname" {
+		t.Fatalf("fields %v (empty values are left out; the forms carry no username)", names)
 	}
 	lc := got.LegalConsentOptions.Consent
 	if got.SubmittedAt != "1700000000000" || !lc.ConsentToProcess || lc.Text != "I agree" ||

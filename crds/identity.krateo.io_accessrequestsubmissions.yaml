@@ -19,12 +19,12 @@ spec:
   scope: Namespaced
   versions:
   - additionalPrinterColumns:
-    - jsonPath: .spec.username
-      name: USERNAME
-      type: string
     - jsonPath: .spec.source
       name: SOURCE
       type: string
+    - jsonPath: .status.nameChecks
+      name: CHECKS
+      type: integer
     - jsonPath: .status.emailSentAt
       name: EMAIL-SENT
       type: date
@@ -65,8 +65,8 @@ spec:
           spec:
             description: |-
               An AccessRequestSubmissionSpec is a request as filed, before its email
-              address is confirmed: the AccessRequest's fields, without a decision. It is
-              immutable.
+              address is confirmed: the AccessRequest's fields, without the username
+              (chosen on the confirmation page) and without a decision. It is immutable.
             properties:
               company:
                 description: Company of the requester.
@@ -126,13 +126,6 @@ spec:
                 maxLength: 2000
                 minLength: 1
                 type: string
-              username:
-                description: 'Username requested: the Keycloak username and the platform
-                  username.'
-                maxLength: 56
-                minLength: 3
-                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
-                type: string
             required:
             - company
             - consentProcessing
@@ -142,7 +135,6 @@ spec:
             - lastName
             - source
             - useCase
-            - username
             type: object
             x-kubernetes-validations:
             - message: hubspotContactId is required for source agentiko.eu
@@ -202,8 +194,16 @@ spec:
                 type: string
               failures:
                 description: |-
-                  Failures counts the confirmations whose token did not match; the
-                  submission is discarded at the configured maximum.
+                  Failures counts the confirmations whose token did not match. It is a
+                  signal (a Warning Event and a metric each), never a reason to discard
+                  the submission: its name is derived from the email address, so anyone
+                  knowing the address could otherwise discard it.
+                format: int32
+                type: integer
+              nameChecks:
+                description: |-
+                  NameChecks counts the username checks this submission's token has
+                  spent; past the configured maximum a check is answered Limit.
                 format: int32
                 type: integer
               phase:

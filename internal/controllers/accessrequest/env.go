@@ -45,9 +45,10 @@ func OptionsFromEnv() (*option.AccessRequestOptions, error) {
 			TokenFile: env.String(arEnv+"AUTHN_TOKEN_FILE", ""),
 		},
 		Confirmation: option.ConfirmationOptions{
-			LinkBaseURL: env.String(arEnv+"CONFIRM_LINK_BASE_URL", ""),
-			TTL:         env.Duration(arEnv+"CONFIRM_TTL", DefaultConfirmationTTL),
-			MaxFailures: int32(env.Int(arEnv+"CONFIRM_MAX_FAILURES", DefaultConfirmationMaxFailures)),
+			LinkBaseURL:   env.String(arEnv+"CONFIRM_LINK_BASE_URL", ""),
+			TTL:           env.Duration(arEnv+"CONFIRM_TTL", DefaultConfirmationTTL),
+			MaxNameChecks: int32(env.Int(arEnv+"CONFIRM_MAX_NAME_CHECKS", DefaultMaxNameChecks)),
+			ResultTTL:     env.Duration(arEnv+"CONFIRM_RESULT_TTL", DefaultResultTTL),
 			Mail: mail.Config{
 				Mode:             env.String(arEnv+"SMTP_MODE", mail.ModeXOAUTH2),
 				Host:             env.String(arEnv+"SMTP_HOST", ""),

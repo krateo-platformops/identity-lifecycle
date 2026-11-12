@@ -19,6 +19,12 @@ spec:
   scope: Namespaced
   versions:
   - additionalPrinterColumns:
+    - jsonPath: .spec.final
+      name: FINAL
+      type: boolean
+    - jsonPath: .status.result
+      name: RESULT
+      type: string
     - jsonPath: .metadata.creationTimestamp
       name: AGE
       type: date
@@ -26,10 +32,10 @@ spec:
     schema:
       openAPIV3Schema:
         description: |-
-          An AccessRequestConfirmation is one presentation of a confirmation link,
-          named after the submission it confirms. The intake creates it (it may
-          create nothing else); the controller compares the hash with the
-          submission's, then deletes it.
+          An AccessRequestConfirmation is one use of a confirmation link, named by a
+          random ticket the requester's page polls. The intake creates it, reads its
+          result once (for the holder of the token) and then deletes it; the
+          controller answers it, and deletes it after a short while if unread.
         properties:
           apiVersion:
             description: |-
@@ -50,23 +56,61 @@ spec:
             type: object
           spec:
             description: |-
-              An AccessRequestConfirmationSpec carries the hash of the token presented on
-              the confirmation link. The intake computes it; the token itself is stored
-              nowhere.
+              An AccessRequestConfirmationSpec is one use of a confirmation link: a
+              username check, or the final submit of the chosen username. The intake
+              computes the token's hash; the token itself is stored nowhere.
             properties:
+              final:
+                description: |-
+                  Final: the submit that files the request with Username. Otherwise a
+                  check, which spends one of the token's checks and consumes nothing.
+                type: boolean
+              submission:
+                description: Submission is the name of the submission the link confirms.
+                pattern: ^sub-[0-9a-f]{32}$
+                type: string
               tokenHash:
                 description: TokenHash is the hex SHA-256 of the presented token.
                 pattern: ^[0-9a-f]{64}$
                 type: string
-                x-kubernetes-validations:
-                - message: tokenHash is immutable
-                  rule: self == oldSelf
+              username:
+                description: Username to check, or to file the request with.
+                maxLength: 56
+                minLength: 3
+                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                type: string
             required:
+            - submission
             - tokenHash
+            - username
+            type: object
+            x-kubernetes-validations:
+            - message: a confirmation is immutable
+              rule: self == oldSelf
+          status:
+            description: An AccessRequestConfirmationStatus is the controller's answer.
+            properties:
+              at:
+                description: |-
+                  At is when the result was set: the confirmation is deleted a short
+                  while after, or once its result has been read.
+                format: date-time
+                type: string
+              result:
+                description: Result is the answer; empty while it is pending.
+                enum:
+                - Available
+                - Unavailable
+                - Limit
+                - Expired
+                - Retry
+                - Filed
+                type: string
             type: object
         required:
         - spec
         type: object
     served: true
     storage: true
-    subresources: {}
+    subresources:
+      status: {}

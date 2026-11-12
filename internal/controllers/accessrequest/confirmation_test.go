@@ -1,0 +1,433 @@
+package accessrequest
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"go.opentelemetry.io/otel/baggage"
+	kerrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	"github.com/krateo-platformops/audit"
+	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
+	at "github.com/krateo-platformops/identity-lifecycle/internal/auditing/auditingtest"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp/idptest"
+	"github.com/krateo-platformops/identity-lifecycle/internal/naming"
+)
+
+// file posts a confirmation (as the intake does) and reconciles it; it
+// returns its ticket.
+func (h *subHarness) file(token, username string, final bool) string {
+	h.t.Helper()
+	b := make([]byte, 16)
+	_, _ = rand.Read(b)
+	ticket := "c-" + hex.EncodeToString(b)
+	c := &accessrequestv1alpha1.AccessRequestConfirmation{
+		ObjectMeta: metav1.ObjectMeta{Name: ticket, Namespace: testNamespace, UID: types.UID("uid-" + ticket)},
+		Spec: accessrequestv1alpha1.AccessRequestConfirmationSpec{
+			Submission: h.key.Name, TokenHash: hashOf(token), Username: username, Final: final,
+		},
+	}
+	if err := h.kube.Create(context.Background(), c); err != nil {
+		h.t.Fatal(err)
+	}
+	return ticket
+}
+
+func (h *subHarness) reconcileTicket(ticket string) error {
+	_, err := h.cr.Reconcile(context.Background(), reconcile.Request{NamespacedName: client.ObjectKey{Namespace: testNamespace, Name: ticket}})
+	return err
+}
+
+func (h *subHarness) result(ticket string) string {
+	h.t.Helper()
+	c := &accessrequestv1alpha1.AccessRequestConfirmation{}
+	if err := h.kube.Get(context.Background(), client.ObjectKey{Namespace: testNamespace, Name: ticket}, c); err != nil {
+		h.t.Fatal(err)
+	}
+	return c.Status.Result
+}
+
+// answer files a confirmation, reconciles it, and returns its result.
+func (h *subHarness) answer(token, username string, final bool) string {
+	h.t.Helper()
+	ticket := h.file(token, username, final)
+	if err := h.reconcileTicket(ticket); err != nil {
+		h.t.Fatalf("reconcile: %v", err)
+	}
+	return h.result(ticket)
+}
+
+func (h *subHarness) check(token, username string) string  { return h.answer(token, username, false) }
+func (h *subHarness) submit(token, username string) string { return h.answer(token, username, true) }
+
+// emailed sends the confirmation email and returns its token.
+func (h *subHarness) emailed() string {
+	h.t.Helper()
+	h.mustReconcile()
+	_, token := tokenOf(h.t, h.mail)
+	return token
+}
+
+func TestChoosingAUsernameFilesTheRequest(t *testing.T) {
+	h := newSubHarness(t)
+	token := h.emailed()
+	if got := h.check(token, "ada"); got != accessrequestv1alpha1.ResultAvailable {
+		t.Fatalf("check: want Available, got %s", got)
+	}
+	sub, _ := h.sub()
+	if sub.Status.NameChecks != 1 {
+		t.Fatalf("one check spent, got %d", sub.Status.NameChecks)
+	}
+	if _, ok := h.request(); ok {
+		t.Fatal("a check files nothing")
+	}
+	// authn's call carries the submission's UID as session.id; the
+	// controller's own rows carry none.
+	bg, _ := baggage.Parse(h.authn.hdr.Get("Baggage"))
+	if got := bg.Member(BaggageSessionID).Value(); got != string(sub.UID) {
+		t.Fatalf("session.id on authn's call: want the submission's UID %q, got %q", sub.UID, got)
+	}
+
+	if got := h.submit(token, "ada"); got != accessrequestv1alpha1.ResultFiled {
+		t.Fatalf("submit: want Filed, got %s", got)
+	}
+	ar, ok := h.request()
+	if !ok || ar.Spec.Username != "ada" || ar.Spec.Decision != accessrequestv1alpha1.DecisionPending ||
+		ar.Spec.Email != subEmail || ar.Spec.Source != accessrequestv1alpha1.SourcePortal || len(ar.Annotations) != 0 {
+		t.Fatalf("request %+v", ar)
+	}
+	if _, ok := h.sub(); ok {
+		t.Fatal("filed: the submission is deleted (the token is consumed)")
+	}
+	if got := h.check(token, "ada"); got != accessrequestv1alpha1.ResultExpired {
+		t.Fatalf("a used link: want Expired, got %s", got)
+	}
+
+	recs := h.audit.Rec.Records()
+	checks := at.Pick(recs, auditActionNameCheck, "post", audit.OutcomeSuccess)
+	if len(checks) != 2 {
+		t.Fatalf("one username.check row per authn call (check + submit), got %d", len(checks))
+	}
+	for _, r := range checks {
+		a := at.Attrs(r)
+		if a[audit.KeyCauseName] != sub.Name || a[audit.KeyCauseResource] != accessrequestv1alpha1.AccessRequestSubmissionResource {
+			t.Fatalf("cause_ref is the submission: %v", a)
+		}
+		if _, ok := a[audit.KeySessionID]; ok {
+			t.Fatal("the controller's own row carries no session.id")
+		}
+	}
+	if got := at.Pick(recs, auditActionRequestCreate, "create", audit.OutcomeSuccess); len(got) != 1 ||
+		at.Attrs(got[0])[audit.KeyAffectedUser] != "ada" {
+		t.Fatal("one request-create row, for the chosen name")
+	}
+	for _, r := range recs {
+		for _, v := range at.Attrs(r) {
+			if strings.Contains(v, token) || strings.Contains(v, subEmail) {
+				t.Fatal("the token or the address reached a record")
+			}
+		}
+	}
+}
+
+// Diego's ruling: wrong tokens never discard a submission (its name derives
+// from the address, so anyone knowing it could). Twenty of them are counted,
+// each a Warning and a metric, and the right token still works.
+func TestWrongTokensNeverDiscardTheSubmission(t *testing.T) {
+	h := newSubHarness(t)
+	token := h.emailed()
+	for i := 1; i <= 20; i++ {
+		final := i%2 == 0
+		if got := h.answer("wrong-token-"+strings.Repeat("x", i), "ada", final); got != accessrequestv1alpha1.ResultExpired {
+			t.Fatalf("wrong token %d: want Expired, got %s", i, got)
+		}
+	}
+	sub, ok := h.sub()
+	if !ok || sub.Status.Failures != 20 || sub.Status.NameChecks != 0 {
+		t.Fatalf("kept, 20 failures counted, no check spent: %v %+v", ok, sub)
+	}
+	if n := h.audit.Counter(t, MetricConfirmationMismatches, nil); n != 20 {
+		t.Fatalf("the mismatch metric reads %v, want 20", n)
+	}
+	if h.authn.calls != 0 || h.fk.Calls(idptest.CallLookupUser) != 0 {
+		t.Fatal("a wrong token looks nothing up")
+	}
+	if got := h.check(token, "ada"); got != accessrequestv1alpha1.ResultAvailable {
+		t.Fatalf("the right token after 20 wrong ones: want Available, got %s", got)
+	}
+	if got := h.submit(token, "ada"); got != accessrequestv1alpha1.ResultFiled {
+		t.Fatalf("and it files: got %s", got)
+	}
+}
+
+// A token spends at most MaxNameChecks checks, persisted before any lookup;
+// past them a check is Limit with nothing looked up, and the final submit
+// still works.
+func TestChecksAreBudgetedPerToken(t *testing.T) {
+	h := newSubHarness(t)
+	token := h.emailed()
+	h.fk.Force(idptest.CallLookupUser, http.StatusInternalServerError) // a failed check still spends
+	if got := h.check(token, "ada"); got != accessrequestv1alpha1.ResultRetry {
+		t.Fatalf("the identity provider down: want Retry, got %s", got)
+	}
+	h.fk.Force(idptest.CallLookupUser, 0)
+	for i := 2; i <= DefaultMaxNameChecks; i++ {
+		if got := h.check(token, "ada"); got != accessrequestv1alpha1.ResultAvailable {
+			t.Fatalf("check %d: got %s", i, got)
+		}
+	}
+	calls := h.authn.calls
+	if got := h.check(token, "ada"); got != accessrequestv1alpha1.ResultLimit {
+		t.Fatalf("check %d: want Limit, got %s", DefaultMaxNameChecks+1, got)
+	}
+	if h.authn.calls != calls {
+		t.Fatal("a check past the budget looks nothing up")
+	}
+	if sub, _ := h.sub(); sub.Status.NameChecks != DefaultMaxNameChecks {
+		t.Fatalf("spent %d, want %d", sub.Status.NameChecks, DefaultMaxNameChecks)
+	}
+	if got := h.submit(token, "ada"); got != accessrequestv1alpha1.ResultFiled {
+		t.Fatalf("the final submit is not budgeted: got %s", got)
+	}
+}
+
+// Unavailable for every reason a name is taken, and never which.
+func TestUnavailableNeverSaysWhy(t *testing.T) {
+	pending := func(name, user string, decision string) client.Object {
+		ar := newRequest(user)
+		ar.Name, ar.UID, ar.Spec.Email = name, types.UID("uid-"+name), name+"@example.com"
+		ar.Spec.Decision = decision
+		return ar
+	}
+	cases := map[string]struct {
+		objs  []client.Object
+		setup func(h *subHarness)
+		want  string
+	}{
+		"an identity-provider user holds it": {setup: func(h *subHarness) { h.fk.AddUser("ada") }, want: accessrequestv1alpha1.ResultUnavailable},
+		"a pending request asks for it":      {objs: []client.Object{pending("ar-other", "ada", accessrequestv1alpha1.DecisionPending)}, want: accessrequestv1alpha1.ResultUnavailable},
+		"an approved request asks for it":    {objs: []client.Object{pending("ar-other", "ada", accessrequestv1alpha1.DecisionApproved)}, want: accessrequestv1alpha1.ResultUnavailable},
+		"a rejected request asked for it":    {objs: []client.Object{pending("ar-other", "ada", accessrequestv1alpha1.DecisionRejected)}, want: accessrequestv1alpha1.ResultAvailable},
+		"authn: claimed":                     {setup: func(h *subHarness) { h.authn.taken["ada"] = "name_claimed" }, want: accessrequestv1alpha1.ResultUnavailable},
+		"authn: bound":                       {setup: func(h *subHarness) { h.authn.taken["ada"] = "name_bound" }, want: accessrequestv1alpha1.ResultUnavailable},
+		"authn: reserved":                    {setup: func(h *subHarness) { h.authn.taken["ada"] = "reserved" }, want: accessrequestv1alpha1.ResultUnavailable},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			h := newSubHarness(t, c.objs...)
+			token := h.emailed()
+			if c.setup != nil {
+				c.setup(h)
+			}
+			ticket := h.file(token, "ada", false)
+			if err := h.reconcileTicket(ticket); err != nil {
+				t.Fatal(err)
+			}
+			conf := &accessrequestv1alpha1.AccessRequestConfirmation{}
+			_ = h.kube.Get(context.Background(), client.ObjectKey{Namespace: testNamespace, Name: ticket}, conf)
+			if conf.Status.Result != c.want {
+				t.Fatalf("want %s, got %s", c.want, conf.Status.Result)
+			}
+			raw, _ := json.Marshal(conf.Status)
+			for _, leak := range []string{"name_", "reserved", "claimed", "bound", "user", "request"} {
+				if strings.Contains(strings.ToLower(string(raw)), leak) {
+					t.Fatalf("the answer says why (%s): %s", leak, raw)
+				}
+			}
+		})
+	}
+	t.Run("a name the rules refuse looks nothing up", func(t *testing.T) {
+		h := newSubHarness(t)
+		token := h.emailed()
+		if got := h.check(token, "admin"); got != accessrequestv1alpha1.ResultUnavailable {
+			t.Fatalf("got %s", got)
+		}
+		if h.authn.calls != 0 || h.fk.Calls(idptest.CallLookupUser) != 0 {
+			t.Fatal("refused before any lookup")
+		}
+	})
+}
+
+// Fail closed: a check that cannot be made is Retry, never Available, and a
+// final submit files nothing.
+func TestChecksFailClosed(t *testing.T) {
+	for name, setup := range map[string]func(h *subHarness){
+		"authn 503":    func(h *subHarness) { h.authn.code, h.authn.cause = http.StatusServiceUnavailable, "Unavailable" },
+		"authn 403":    func(h *subHarness) { h.authn.code, h.authn.cause = http.StatusForbidden, "NoMapping" },
+		"keycloak 500": func(h *subHarness) { h.fk.Force(idptest.CallLookupUser, http.StatusInternalServerError) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newSubHarness(t)
+			token := h.emailed()
+			setup(h)
+			if got := h.check(token, "ada"); got != accessrequestv1alpha1.ResultRetry {
+				t.Fatalf("check: want Retry, got %s", got)
+			}
+			if got := h.submit(token, "ada"); got != accessrequestv1alpha1.ResultRetry {
+				t.Fatalf("submit: want Retry, got %s", got)
+			}
+			if _, ok := h.request(); ok {
+				t.Fatal("nothing filed")
+			}
+			if _, ok := h.sub(); !ok {
+				t.Fatal("the token is not consumed")
+			}
+		})
+	}
+}
+
+// A final submit of a name taken in the meantime consumes nothing: another
+// name can be submitted.
+func TestFinalSubmitOfATakenNameConsumesNothing(t *testing.T) {
+	h := newSubHarness(t)
+	token := h.emailed()
+	if got := h.check(token, "ada"); got != accessrequestv1alpha1.ResultAvailable {
+		t.Fatalf("got %s", got)
+	}
+	h.fk.AddUser("ada") // taken between the check and the submit
+	if got := h.submit(token, "ada"); got != accessrequestv1alpha1.ResultUnavailable {
+		t.Fatalf("want Unavailable, got %s", got)
+	}
+	if _, ok := h.sub(); !ok {
+		t.Fatal("the token is not consumed")
+	}
+	if got := h.submit(token, "ada-l"); got != accessrequestv1alpha1.ResultFiled {
+		t.Fatalf("another name: want Filed, got %s", got)
+	}
+	if ar, _ := h.request(); ar.Spec.Username != "ada-l" {
+		t.Fatalf("filed with %q", ar.Spec.Username)
+	}
+}
+
+// A link that is not live is Expired, and nothing about the name is looked
+// up.
+func TestDeadLinksAreExpired(t *testing.T) {
+	t.Run("no submission", func(t *testing.T) {
+		h := newSubHarness(t)
+		token := h.emailed()
+		other := h.file(token, "ada", false)
+		c := &accessrequestv1alpha1.AccessRequestConfirmation{}
+		_ = h.kube.Get(context.Background(), client.ObjectKey{Namespace: testNamespace, Name: other}, c)
+		_ = h.kube.Delete(context.Background(), c)
+		c.ResourceVersion = ""
+		c.Spec.Submission = naming.SubmissionName("nobody@example.com")
+		_ = h.kube.Create(context.Background(), c)
+		if err := h.reconcileTicket(other); err != nil {
+			t.Fatal(err)
+		}
+		if got := h.result(other); got != accessrequestv1alpha1.ResultExpired {
+			t.Fatalf("got %s", got)
+		}
+	})
+	t.Run("expired", func(t *testing.T) {
+		h := newSubHarness(t)
+		token := h.emailed()
+		h.now = h.now.Add(DefaultConfirmationTTL + time.Minute)
+		if got := h.submit(token, "ada"); got != accessrequestv1alpha1.ResultExpired {
+			t.Fatalf("got %s", got)
+		}
+	})
+	t.Run("before the email was accepted", func(t *testing.T) {
+		h := newSubHarness(t)
+		h.mail.fail = true
+		_, _ = h.reconcile()
+		sub, _ := h.sub()
+		ticket := h.file("x", "ada", true)
+		c := &accessrequestv1alpha1.AccessRequestConfirmation{}
+		_ = h.kube.Get(context.Background(), client.ObjectKey{Namespace: testNamespace, Name: ticket}, c)
+		_ = h.kube.Delete(context.Background(), c)
+		c.ResourceVersion, c.Spec.TokenHash = "", sub.Status.TokenHash // the stored hash, no email sent
+		_ = h.kube.Create(context.Background(), c)
+		if err := h.reconcileTicket(ticket); err != nil {
+			t.Fatal(err)
+		}
+		if got := h.result(ticket); got != accessrequestv1alpha1.ResultExpired {
+			t.Fatalf("got %s", got)
+		}
+	})
+	t.Run("the address already has another request", func(t *testing.T) {
+		existing := newRequest("someone")
+		existing.Name = naming.RequestName(subEmail)
+		h := newSubHarness(t)
+		token := h.emailed()
+		if err := h.kube.Create(context.Background(), existing); err != nil {
+			t.Fatal(err)
+		}
+		if got := h.submit(token, "ada"); got != accessrequestv1alpha1.ResultExpired {
+			t.Fatalf("got %s", got)
+		}
+	})
+	t.Run("nothing was looked up", func(t *testing.T) {
+		h := newSubHarness(t)
+		h.emailed()
+		h.answer("not-the-token", "ada", false)
+		if h.authn.calls != 0 || h.fk.Calls(idptest.CallLookupUser) != 0 {
+			t.Fatal("a dead link looks nothing up")
+		}
+	})
+}
+
+// The answer is recorded before the submission is deleted: a Filed answer
+// whose status write failed is Filed again on the retry, with one request.
+func TestFiledSurvivesALostAnswer(t *testing.T) {
+	h := newSubHarness(t)
+	token := h.emailed()
+	ticket := h.file(token, "ada", true)
+	h.failConfirmationStatus = true
+	if err := h.reconcileTicket(ticket); err == nil {
+		t.Fatal("the lost answer fails the reconcile")
+	}
+	if _, ok := h.sub(); !ok {
+		t.Fatal("the submission is kept until the answer is recorded")
+	}
+	h.failConfirmationStatus = false
+	if err := h.reconcileTicket(ticket); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.result(ticket); got != accessrequestv1alpha1.ResultFiled {
+		t.Fatalf("want Filed, got %s", got)
+	}
+	l := &accessrequestv1alpha1.AccessRequestList{}
+	_ = h.kube.List(context.Background(), l)
+	if len(l.Items) != 1 {
+		t.Fatalf("one request, got %d", len(l.Items))
+	}
+	if _, ok := h.sub(); ok {
+		t.Fatal("then the submission is deleted")
+	}
+}
+
+// An answered confirmation nobody read is deleted after ResultTTL.
+func TestAnsweredConfirmationsExpire(t *testing.T) {
+	h := newSubHarness(t)
+	token := h.emailed()
+	ticket := h.file(token, "ada", false)
+	res, err := h.cr.Reconcile(context.Background(), reconcile.Request{NamespacedName: client.ObjectKey{Namespace: testNamespace, Name: ticket}})
+	if err != nil || res.RequeueAfter < DefaultResultTTL {
+		t.Fatalf("requeued at the TTL: %v %v", res, err)
+	}
+	if err := h.reconcileTicket(ticket); err != nil {
+		t.Fatal(err)
+	}
+	if h.result(ticket) == "" {
+		t.Fatal("kept before the TTL")
+	}
+	h.now = h.now.Add(DefaultResultTTL + time.Second)
+	if err := h.reconcileTicket(ticket); err != nil {
+		t.Fatal(err)
+	}
+	err = h.kube.Get(context.Background(), client.ObjectKey{Namespace: testNamespace, Name: ticket}, &accessrequestv1alpha1.AccessRequestConfirmation{})
+	if !kerrors.IsNotFound(err) {
+		t.Fatalf("deleted after the TTL, got %v", err)
+	}
+}

@@ -17,7 +17,9 @@ automountServiceAccountToken: true
 ---
 # The intake may create submissions and confirmations in the requests' one namespace, and
 # nothing else: no get, no list (it never reads cluster state, so its answers reveal nothing).
-# It never creates an AccessRequest: only a confirmed submission becomes one.
+# It never creates an AccessRequest (the controller files one for a submitted, available
+# username) and never reads a submission. It reads a confirmation (a ticket) back only by
+# name, for the holder of its token, and deletes it once its answer is read.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -27,8 +29,11 @@ metadata:
     {{- include "identity-lifecycle.labels" $ | nindent 4 }}
 rules:
   - apiGroups: ["identity.krateo.io"]
-    resources: ["accessrequestsubmissions", "accessrequestconfirmations"]
+    resources: ["accessrequestsubmissions"]
     verbs: ["create"]
+  - apiGroups: ["identity.krateo.io"]
+    resources: ["accessrequestconfirmations"]
+    verbs: ["create", "get", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -88,6 +93,26 @@ spec:
               value: {{ $in.globalRatePerMinute | quote }}
             - name: IDENTITY_LIFECYCLE_INTAKE_GLOBAL_BURST
               value: {{ $in.globalBurst | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_PAGE_RATE_PER_MINUTE
+              value: {{ $in.pageRatePerMinute | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_PAGE_BURST
+              value: {{ $in.pageBurst | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_PAGE_GLOBAL_RATE_PER_MINUTE
+              value: {{ $in.pageGlobalRatePerMinute | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_PAGE_GLOBAL_BURST
+              value: {{ $in.pageGlobalBurst | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_POLL_RATE_PER_MINUTE
+              value: {{ $in.pollRatePerMinute | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_POLL_BURST
+              value: {{ $in.pollBurst | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_POLL_GLOBAL_RATE_PER_MINUTE
+              value: {{ $in.pollGlobalRatePerMinute | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_POLL_GLOBAL_BURST
+              value: {{ $in.pollGlobalBurst | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_TOKEN_CHECKS_PER_MINUTE
+              value: {{ $in.tokenChecksPerMinute | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_TOKEN_BURST
+              value: {{ $in.tokenBurst | quote }}
             - name: IDENTITY_LIFECYCLE_INTAKE_METRICS_LISTEN
               value: ":9090"
             - name: IDENTITY_LIFECYCLE_INTAKE_MAX_BODY_BYTES

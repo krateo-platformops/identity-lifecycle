@@ -145,25 +145,57 @@ An `AccessRequest` (`accessrequests.identity.krateo.io`, namespaced, one namespa
 is filed before the requester's email address is confirmed:
 
 1. The **intake** (the portal's request form, or a HubSpot workflow webhook) files an
-   `AccessRequestSubmission` (`sub-<hash of the email>`), and nothing else.
+   `AccessRequestSubmission` (`sub-<hash of the email>`), and nothing else. Both forms carry
+   the same fields, and **no username**: `firstName`, `lastName`, `email`, `company`,
+   `country`, `phone` (optional), `useCase`, `consentProcessing` (required),
+   `consentNewsletter` (optional).
 2. The controller emails a one-time link to the address: `<confirmation.linkBaseUrl>#s=<submission>&t=<token>`,
    a 256-bit token in the URL **fragment** (it reaches no server, access log or Referer). Only the
    token's SHA-256 is stored (`status.tokenHash`); the link expires after `confirmation.ttl` (24h).
-3. The requester's confirmation page posts `{submission, token}` to the intake's
-   `POST /request-access/api/v1/confirm`, which files an `AccessRequestConfirmation` named after
-   the submission, holding the token's SHA-256 only (the same `202` whatever the token).
-4. A matching hash makes the controller file the `AccessRequest` (`spec.decision: Pending`) and
-   delete the submission and the confirmation: the token is single-use. A wrong one is deleted
-   and counted; at `confirmation.maxFailures` (5) the submission is discarded. Unconfirmed, a
+3. On that page the requester **chooses a username**. The page checks a name
+   (`POST /request-access/api/v1/username-checks`) and submits the chosen one
+   (`POST /request-access/api/v1/confirmations`), both with `{submission, token, username}`; each
+   is an `AccessRequestConfirmation` the intake files under a random ticket (`c-<128 bits>`),
+   holding the token's SHA-256 only, and the page polls the ticket
+   (`POST /request-access/api/v1/results` with `{ticket, token}`).
+4. The controller answers each ticket (`status.result`), and only for the holder of a live
+   link: a token that matches no live submission (unknown, wrong, expired, used) is `Expired`,
+   and nothing about the name is looked up. A name is `Available` only when it meets the
+   platform's rules, no Keycloak user holds it, no request that is not rejected asks for it,
+   and authn's `/usernames/check` answers it available; otherwise `Unavailable`, which never
+   says why. A check that cannot be made (Keycloak or authn not answering) is `Retry`, never
+   `Available`. A check spends one of the link's `confirmation.maxNameChecks` (10), persisted
+   before any lookup; past them it is `Limit`.
+5. The **final submit** runs the same check, unbudgeted: `Available` files the `AccessRequest`
+   (`spec.decision: Pending`) with that username and deletes the submission (`Filed`: the token
+   is consumed); `Unavailable` consumes nothing, and another name can be submitted. Two people
+   can both be told a name is available before either submits ("available right now"): the
+   second submit gets `Unavailable`. At approval the controller checks the name again (below).
+6. A wrong token is counted (`status.failures`, a Warning Event `ConfirmationTokenMismatch`,
+   `krateo_accessrequest_confirmation_mismatches_total`) and **never discards** the submission:
+   its name derives from the address, so anyone knowing the address could otherwise discard
+   it. A 256-bit token is not guessed; the intake's rate limits are the guard. Unconfirmed, a
    submission is deleted at its expiry. An address that already has a request gets no email.
+   An answered ticket is deleted once the page has read it, or after `confirmation.resultTtl`.
+
+**Enumeration bound.** A username's availability is answered only to the holder of a live
+link, so every answer costs a confirmed mailbox, and one link gets at most
+`confirmation.maxNameChecks` answers. One address has one submission (or one request) at a
+time, the stored submissions are capped (`confirmation.maxStoredSubmissions`), and the intake's
+per-client, per-token and global buckets bound the rate. A catch-all domain multiplies the
+mailboxes an attacker controls, but not past the submissions cap: at most
+`maxStoredSubmissions × maxNameChecks` answers (20 000 with the defaults) are outstanding at
+any time, each paid for with a filed form and an opened email.
 
 Until it is confirmed, a request is not actionable, not counted against the request cap (the
 submissions have their own quota, `confirmation.maxStoredSubmissions`) and not copied to
 HubSpot. The controller sends the confirmation itself (`accessRequest.smtp`): Microsoft 365
 SMTP AUTH XOAUTH2 with an Entra app's client_credentials token (`smtp.tenantId`, `smtp.clientId`,
 its client secret mounted from `smtp.secretRef`, the mailbox `smtp.mailbox`), or `plain` for a
-test sink only. Every write (the email, the request filed, the deletions) is one audit record;
-none carries the token, the link or the address.
+test sink only. Every write (the email, each authn check, the request filed, the deletions) is
+one audit record with `cause_ref` = the submission; none carries the token, the link or the
+address. authn's call carries the baggage `session.id` = the submission's UID (the
+`AccessRequest`'s UID at approval); the controller's own rows carry no `session.id`.
 
 An administrator decides by patching `spec.decision` (`Approved` or `Rejected`), the only field
 that may change; it never goes back to `Pending`.
@@ -266,8 +298,9 @@ and surfaced as `HubSpotSynced=False`.
 
 HubSpot prerequisites (in the HubSpot account, before enabling the copy): the contact properties
 `krateo_demo_username`, `krateo_demo_use_case`, `krateo_demo_access` and `krateo_demo_decided_at`,
-the last a **datetime** property (written as epoch milliseconds); a form with those fields
-(`accessRequest.hubspot.formGuid`); and a private app with `crm.objects.contacts.read` and
+the last a **datetime** property (written as epoch milliseconds); a form with the request's
+fields and no username (`accessRequest.hubspot.formGuid`; the username is written to the
+contact with the decision, `krateo_demo_username`); and a private app with `crm.objects.contacts.read` and
 `crm.objects.contacts.write` (a portal request's contact is addressed by email,
 `PATCH /crm/v3/objects/contacts/{email}?idProperty=email`). The Forms host is
 `accessRequest.hubspot.formsUrl`. Unconfigured, the controller writes nothing to HubSpot.
@@ -277,14 +310,16 @@ audit record (see [Audit trail](#audit-trail)), `cause_ref` = the `AccessRequest
 
 ### The intake
 
-`identity-lifecycle intake` (its own Deployment and ServiceAccount, which may only
-`create` accessrequests in their namespace, and read nothing):
+`identity-lifecycle intake` (its own Deployment and ServiceAccount, which may `create`
+submissions, and `create`, `get` and `delete` confirmations, in their namespace: no list, no
+watch, no read of a submission, nothing on accessrequests; it is never opted in to authn's
+username check):
 
 - `POST /request-access/api/v1/requests`: the portal's request form (a form action from the
   portal origin), same-origin JSON. No CORS headers are ever sent.
 - `POST /request-access/api/v1/hubspot`: a HubSpot workflow "Send a webhook" action
   (customized body, flat keys `hs_object_id`, `firstname`, `lastname`, `email`, `company`,
-  `country`, `phone`, `krateo_demo_username`, `krateo_demo_use_case`, `consent_processing`,
+  `country`, `phone`, `krateo_demo_use_case`, `consent_processing`,
   `consent_newsletter`). The request signature is verified before the body is read:
   `X-HubSpot-Signature-v3` (HMAC-SHA256, timestamp at most 5 minutes old) when present, else
   `X-HubSpot-Signature` v2 (`accessRequest.intake.hubspotWebhook.allowV2`), with the HubSpot
@@ -298,17 +333,25 @@ audit record (see [Audit trail](#audit-trail)), `cause_ref` = the `AccessRequest
   action's customized body, add the key `submitted_at` mapped to the contact property *Recent
   conversion date* (the form-submission time). A webhook retried by HubSpot after the window is
   refused too.
+- `POST /request-access/api/v1/username-checks` and `POST /request-access/api/v1/confirmations`:
+  the confirmation page, `{submission, token, username}` → `202 {ticket}`; a username that breaks
+  the rules is a `400` naming `username`, filed nowhere and costing no check.
+- `POST /request-access/api/v1/results`: `{ticket, token}` → `200 {status}`, one of `pending`,
+  `available`, `unavailable`, `limit`, `expired`, `retry`, `filed`. The token is compared with the
+  ticket's hash in constant time; an unknown ticket and a wrong token are the same `expired`. A
+  final answer is read once (the ticket is deleted after it is served).
 
 A valid request, a duplicate (one request per email address while it exists, see
 [below](#one-request-per-email-address): the request's name is derived from it, so a second
 submission changes nothing) and a filled honeypot field (`website`) all
 get the same `202` body; a validation failure gets `400` with the invalid field names only.
-The username rules (`internal/naming`: `plumbing/usernames.Check`, which covers the form authn issues and the reserved names, plus the tenant cap of 3 to 56 characters as a DNS label) are the only gate on a username's shape, because authn checks only that a name is not reserved. They are applied at three layers: on both intake routes before anything is created; by the CRD's validation (length and pattern), so a direct create cannot bypass the intake; and again by the controller at approval, before it creates a user (a refused name is `Conflict` / `InvalidUsername`, with nothing written);
-whether a name is taken is decided only at approval, so the intake reveals nothing. A
+The username rules (`internal/naming`: `plumbing/usernames.Check`, which covers the form authn issues and the reserved names, plus the tenant cap of 3 to 56 characters as a DNS label) are the only gate on a username's shape, because authn checks only that a name is not reserved. They are applied at four layers: on the page's check and submit routes before anything is filed; by the CRDs' validation (length and pattern), so a direct create cannot bypass the intake; by the controller before any lookup; and again at approval, before it creates a user (a refused name is `Conflict` / `InvalidUsername`, with nothing written). A
 ResourceQuota (`accessRequest.maxStoredRequests`) caps the stored requests (`503` past it).
 Rate limits back the gateway's (`429`): a token bucket per client (an IPv6 client keyed by its
 /64), and a global one across all clients (`globalRatePerMinute`, `globalBurst`) that a client
-draws only after passing its own. `accessRequest.intake.trustedProxies` (the gateway's CIDRs) is
+draws only after passing its own; the page's checks and submits (`page*`) and its polls
+(`poll*`) have buckets of their own, and the checks a per-token one (`tokenChecksPerMinute`,
+`tokenBurst`; best effort per replica, the controller's budget is the gate). `accessRequest.intake.trustedProxies` (the gateway's CIDRs) is
 required: the render fails without it, since every request would otherwise share one bucket.
 
 **Visible when it bites:** the intake serves `krateo_accessrequest_intake_rate_limited_total
@@ -330,7 +373,7 @@ resource once it has.
 
 An email address has **one** request for as long as that request exists, whatever its phase.
 For the requester, a second submission from the same address (portal form or HubSpot) gets the
-same "received" answer as the first and changes nothing: not the name asked for, not the details.
+same "received" answer as the first and changes nothing: not the details, not the name chosen.
 A rejected request stays, as the record of the decision.
 
 ### Administering requests

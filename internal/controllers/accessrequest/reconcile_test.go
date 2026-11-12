@@ -343,7 +343,8 @@ func TestReject(t *testing.T) {
 	}
 	var body map[string]map[string]string
 	_ = json.Unmarshal(h.hs.Body(hsContact), &body)
-	if body["properties"]["krateo_demo_access"] != "rejected" || body["properties"]["krateo_demo_decided_at"] == "" {
+	if body["properties"]["krateo_demo_access"] != "rejected" || body["properties"]["krateo_demo_decided_at"] == "" ||
+		body["properties"]["krateo_demo_username"] != "ada" {
 		t.Fatalf("contact update body %s", h.hs.Body(hsContact))
 	}
 }

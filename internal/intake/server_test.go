@@ -3,8 +3,6 @@ package intake
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -47,21 +45,40 @@ func (f *fixture) Create(ctx context.Context, obj client.Object, opts ...client.
 	return f.kube.Create(ctx, obj, opts...)
 }
 
+func (f *fixture) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	return f.kube.Get(ctx, key, obj, opts...)
+}
+
+func (f *fixture) Delete(ctx context.Context, obj client.Object, opts ...client.DeleteOption) error {
+	return f.kube.Delete(ctx, obj, opts...)
+}
+
 func newFixture(t *testing.T, mutate ...func(*Config)) *fixture {
 	t.Helper()
 	scheme := runtime.NewScheme()
 	if err := accessrequestv1alpha1.SchemeBuilder.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
-	f := &fixture{t: t, kube: fake.NewClientBuilder().WithScheme(scheme).Build(), now: time.Now()}
+	f := &fixture{t: t, kube: fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&accessrequestv1alpha1.AccessRequestConfirmation{}).Build(), now: time.Now()}
 	cfg := Config{
-		Namespace:           testNS,
-		RatePerMinute:       600,
-		Burst:               100,
-		GlobalRatePerMinute: 600,
-		GlobalBurst:         100,
-		HubSpotSecret:       func() ([]byte, error) { return testSecret, nil },
-		Verifier:            Verifier{PublicBaseURL: testBase, AllowV2: true, Now: func() time.Time { return f.now }},
+		Namespace:               testNS,
+		RatePerMinute:           600,
+		Burst:                   100,
+		GlobalRatePerMinute:     600,
+		GlobalBurst:             100,
+		PageRatePerMinute:       600,
+		PageBurst:               100,
+		PageGlobalRatePerMinute: 600,
+		PageGlobalBurst:         100,
+		PollRatePerMinute:       600,
+		PollBurst:               100,
+		PollGlobalRatePerMinute: 600,
+		PollGlobalBurst:         100,
+		TokenChecksPerMinute:    600,
+		TokenBurst:              100,
+		HubSpotSecret:           func() ([]byte, error) { return testSecret, nil },
+		Verifier:                Verifier{PublicBaseURL: testBase, AllowV2: true, Now: func() time.Time { return f.now }},
 	}
 	for _, m := range mutate {
 		m(&cfg)
@@ -73,7 +90,7 @@ func newFixture(t *testing.T, mutate ...func(*Config)) *fixture {
 func validPortal() map[string]any {
 	return map[string]any{
 		"firstName": " Ada ", "lastName": "Lovelace", "email": "Ada@Example.com", "company": "Analytical Engines",
-		"country": "gb", "phone": "+441234567890", "username": "ada", "useCase": "evaluate\nthe platform",
+		"country": "gb", "phone": "+441234567890", "useCase": "evaluate\nthe platform",
 		"consentProcessing": true, "consentNewsletter": true, "website": "",
 	}
 }
@@ -138,7 +155,7 @@ func TestPortalValidRequestIsFiled(t *testing.T) {
 		t.Fatalf("name %s/%s", ar.Namespace, ar.Name)
 	}
 	s := ar.Spec
-	if s.FirstName != "Ada" || s.Email != "ada@example.com" || s.Country != "GB" || s.Username != "ada" ||
+	if s.FirstName != "Ada" || s.Email != "ada@example.com" || s.Country != "GB" ||
 		s.Source != accessrequestv1alpha1.SourcePortal ||
 		!s.ConsentProcessing || !s.ConsentNewsletter || s.Phone != "+441234567890" || s.HubSpotContactID != "" {
 		t.Fatalf("spec %+v", s)
@@ -154,7 +171,6 @@ func TestPortalNoEnumeration(t *testing.T) {
 
 	dup := validPortal()
 	dup["email"] = "ADA@example.com" // the same address
-	dup["username"] = "someone-else"
 	dup["company"] = "Changed"
 	duplicate := f.post(PathRequests, dup, nil)
 
@@ -178,7 +194,7 @@ func TestPortalNoEnumeration(t *testing.T) {
 	if len(items) != 1 {
 		t.Fatalf("duplicate and honeypot must create nothing: %d requests", len(items))
 	}
-	if items[0].Spec.Username != "ada" || items[0].Spec.Company != "Analytical Engines" {
+	if items[0].Spec.Company != "Analytical Engines" {
 		t.Fatal("a duplicate must change nothing")
 	}
 }
@@ -189,23 +205,18 @@ func TestPortalValidation(t *testing.T) {
 		del  []string
 		want []string
 	}{
-		"bad email":             {set: map[string]any{"email": "Ada <ada@example.com>"}, want: []string{"email"}},
-		"email without domain":  {set: map[string]any{"email": "ada@"}, want: []string{"email"}},
-		"unknown country":       {set: map[string]any{"country": "XX"}, want: []string{"country"}},
-		"phone not E.164":       {set: map[string]any{"phone": "0039 123"}, want: []string{"phone"}},
-		"username uppercase":    {set: map[string]any{"username": "Ada"}, want: []string{"username"}},
-		"username too short":    {set: map[string]any{"username": "ad"}, want: []string{"username"}},
-		"username too long":     {set: map[string]any{"username": strings.Repeat("a", 57)}, want: []string{"username"}},
-		"username reserved":     {set: map[string]any{"username": "admin"}, want: []string{"username"}},
-		"username reserved pfx": {set: map[string]any{"username": "system-x"}, want: []string{"username"}},
-		"username trailing -":   {set: map[string]any{"username": "ada-"}, want: []string{"username"}},
-		"no consent":            {set: map[string]any{"consentProcessing": false}, want: []string{"consentProcessing"}},
-		"control character":     {set: map[string]any{"firstName": "A\u0000da"}, want: []string{"firstName"}},
-		"company too long":      {set: map[string]any{"company": strings.Repeat("c", 201)}, want: []string{"company"}},
-		"missing fields":        {del: []string{"lastName", "useCase"}, want: []string{"lastName", "useCase"}},
-		"several, sorted":       {set: map[string]any{"username": "A", "email": "x"}, want: []string{"email", "username"}},
-		"unknown field":         {set: map[string]any{"role": "admin"}, want: []string{"body"}},
-		"wrong type":            {set: map[string]any{"consentProcessing": "yes"}, want: []string{"body"}},
+		"bad email":                 {set: map[string]any{"email": "Ada <ada@example.com>"}, want: []string{"email"}},
+		"email without domain":      {set: map[string]any{"email": "ada@"}, want: []string{"email"}},
+		"unknown country":           {set: map[string]any{"country": "XX"}, want: []string{"country"}},
+		"phone not E.164":           {set: map[string]any{"phone": "0039 123"}, want: []string{"phone"}},
+		"a username (chosen later)": {set: map[string]any{"username": "ada"}, want: []string{"body"}},
+		"no consent":                {set: map[string]any{"consentProcessing": false}, want: []string{"consentProcessing"}},
+		"control character":         {set: map[string]any{"firstName": "A\u0000da"}, want: []string{"firstName"}},
+		"company too long":          {set: map[string]any{"company": strings.Repeat("c", 201)}, want: []string{"company"}},
+		"missing fields":            {del: []string{"lastName", "useCase"}, want: []string{"lastName", "useCase"}},
+		"several, sorted":           {set: map[string]any{"phone": "1", "email": "x"}, want: []string{"email", "phone"}},
+		"unknown field":             {set: map[string]any{"role": "admin"}, want: []string{"body"}},
+		"wrong type":                {set: map[string]any{"consentProcessing": "yes"}, want: []string{"body"}},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -350,7 +361,7 @@ func TestPerClientRateLimit(t *testing.T) {
 func webhookBody() map[string]any {
 	return map[string]any{
 		"hs_object_id": json.Number("98765"), "firstname": "Grace", "lastname": "Hopper", "email": "grace@example.com",
-		"company": "Navy", "country": "US", "phone": "", "krateo_demo_username": "grace",
+		"company": "Navy", "country": "US", "phone": "",
 		"krateo_demo_use_case": "compilers", "consent_processing": "true", "consent_newsletter": false,
 		"submitted_at":        strconv.FormatInt(time.Now().Add(-time.Minute).UnixMilli(), 10),
 		"some_other_property": "ignored",
@@ -375,7 +386,7 @@ func TestWebhookValidV3CreatesTheRequest(t *testing.T) {
 		t.Fatalf("want 1 AccessRequest, got %d", len(items))
 	}
 	s := items[0].Spec
-	if s.Source != accessrequestv1alpha1.SourceAgentiko || s.HubSpotContactID != "98765" || s.Username != "grace" ||
+	if s.Source != accessrequestv1alpha1.SourceAgentiko || s.HubSpotContactID != "98765" ||
 		s.Email != "grace@example.com" || !s.ConsentProcessing || s.ConsentNewsletter {
 		t.Fatalf("spec %+v", s)
 	}
@@ -471,26 +482,17 @@ func TestRequestNameIsPerEmail(t *testing.T) {
 	}
 }
 
-// Username shape is gated here on BOTH routes (authn checks none).
-func TestBadUsernameIsRefusedOnBothRoutes(t *testing.T) {
-	for _, name := range []string{"Admin", "kube-system", "admin", "ab", strings.Repeat("a", 57), "a_b", "krateo:x"} {
-		t.Run(name, func(t *testing.T) {
-			f := newFixture(t)
-			p := validPortal()
-			p["username"] = name
-			if w := f.post(PathRequests, p, nil); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), `"username"`) {
-				t.Fatalf("portal: want 400 naming username, got %d %s", w.Code, w.Body.String())
-			}
-			b := webhookBody()
-			b["krateo_demo_username"] = name
-			body, _ := json.Marshal(b)
-			if w := f.post(PathHubSpot, body, f.signedV3(body, f.now)); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), `"username"`) {
-				t.Fatalf("webhook: want 400 naming username, got %d %s", w.Code, w.Body.String())
-			}
-			if n := len(f.list()); n != 0 {
-				t.Fatalf("a bad username created %d request(s)", n)
-			}
-		})
+// The forms carry no username: one in the webhook body is ignored (keys not
+// listed are), and the portal refuses it as an unknown field.
+func TestFormsCarryNoUsername(t *testing.T) {
+	f := newFixture(t)
+	b := webhookBody()
+	b["krateo_demo_username"] = "grace"
+	body, _ := json.Marshal(b)
+	assertAccepted(t, f.post(PathHubSpot, body, f.signedV3(body, f.now)))
+	raw, _ := json.Marshal(f.list()[0].Spec)
+	if strings.Contains(string(raw), "username") {
+		t.Fatalf("a username reached the submission: %s", raw)
 	}
 }
 
@@ -575,11 +577,11 @@ func TestQuotaPendingIsToldApart(t *testing.T) {
 	}{
 		{"pending, request", PathRequests, "portal", validPortal(),
 			kerrors.NewForbidden(gr, "sub-x", errString("status unknown for quota: identity-lifecycle-access-request-submissions, resources: count/accessrequestsubmissions.identity.krateo.io")), reasonQuotaPending},
-		{"pending, confirmation", PathConfirm, "confirm",
-			map[string]string{"submission": naming.SubmissionName("ada@example.com"), "token": strings.Repeat("A", 43)},
+		{"pending, check", PathChecks, "check",
+			map[string]string{"submission": naming.SubmissionName("ada@example.com"), "token": strings.Repeat("A", 43), "username": "ada"},
 			kerrors.NewForbidden(gr, "sub-x", errString("status unknown for quota: identity-lifecycle-access-request-submissions")), reasonQuotaPending},
-		{"cap, confirmation", PathConfirm, "confirm",
-			map[string]string{"submission": naming.SubmissionName("ada@example.com"), "token": strings.Repeat("A", 43)},
+		{"cap, submit", PathSubmit, "submit",
+			map[string]string{"submission": naming.SubmissionName("ada@example.com"), "token": strings.Repeat("A", 43), "username": "ada"},
 			kerrors.NewForbidden(gr, "sub-x", errString("exceeded quota: identity-lifecycle-access-request-submissions")), reasonCap},
 		{"a plain 403", PathRequests, "portal", validPortal(),
 			kerrors.NewForbidden(gr, "sub-x", errString("RBAC: denied")), "apiserver"},
@@ -621,44 +623,5 @@ func TestCapReachedIsCounted(t *testing.T) {
 	}
 	if len(warned) != 1 || !strings.Contains(warned[0], "cap is reached") {
 		t.Fatalf("want one WARN naming the cap, got %v", warned)
-	}
-}
-
-// The confirmation route files only the token's hash, named after the
-// submission, and answers the same 202 whatever the token.
-func TestConfirmFilesTheHashOnly(t *testing.T) {
-	f := newFixture(t)
-	sub := naming.SubmissionName("ada@example.com")
-	token := strings.Repeat("A", 20) + "_-" + strings.Repeat("b", 21) // 43 base64url characters
-	w := f.post(PathConfirm, map[string]string{"submission": sub, "token": token}, nil)
-	assertAccepted(t, w)
-	assertNoCORS(t, w)
-	c := &accessrequestv1alpha1.AccessRequestConfirmation{}
-	if err := f.kube.Get(context.Background(), client.ObjectKey{Namespace: testNS, Name: sub}, c); err != nil {
-		t.Fatalf("the confirmation is filed under the submission's name: %v", err)
-	}
-	sum := sha256.Sum256([]byte(token))
-	if c.Spec.TokenHash != hex.EncodeToString(sum[:]) {
-		t.Fatal("the confirmation holds the token's SHA-256")
-	}
-	raw, _ := json.Marshal(c)
-	if strings.Contains(string(raw), token) {
-		t.Fatal("the token itself was stored")
-	}
-	// A replay, or another token for the same submission: the same answer, nothing changed.
-	other := strings.Repeat("Z", 43)
-	assertAccepted(t, f.post(PathConfirm, map[string]string{"submission": sub, "token": other}, nil))
-	if err := f.kube.Get(context.Background(), client.ObjectKey{Namespace: testNS, Name: sub}, c); err != nil || c.Spec.TokenHash != hex.EncodeToString(sum[:]) {
-		t.Fatal("a second confirmation changes nothing")
-	}
-	// Malformed: 400 naming the fields.
-	w = f.post(PathConfirm, map[string]string{"submission": "ar-x", "token": "short"}, nil)
-	var got struct{ Fields []string }
-	_ = json.Unmarshal(w.Body.Bytes(), &got)
-	if w.Code != http.StatusBadRequest || strings.Join(got.Fields, ",") != "submission,token" {
-		t.Fatalf("want 400 [submission token], got %d %v", w.Code, got.Fields)
-	}
-	if w := f.post(PathConfirm, `{"submission":"x","token":"y","extra":1}`, nil); w.Code != http.StatusBadRequest {
-		t.Fatalf("unknown field: want 400, got %d", w.Code)
 	}
 }

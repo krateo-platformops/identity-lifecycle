@@ -99,8 +99,11 @@ type ConfirmationOptions struct {
 	// LinkBaseURL is the requester's confirmation page.
 	LinkBaseURL string
 	TTL         time.Duration
-	MaxFailures int32
-	Mail        mail.Config
+	// MaxNameChecks is how many username checks one link may spend.
+	MaxNameChecks int32
+	// ResultTTL is how long an answered, unread confirmation is kept.
+	ResultTTL time.Duration
+	Mail      mail.Config
 }
 
 // HubSpotOptions configure the HubSpot copy.

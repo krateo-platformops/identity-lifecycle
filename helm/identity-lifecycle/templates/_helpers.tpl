@@ -67,8 +67,10 @@ Required values fail the render when the controller is enabled without them.
   value: {{ required "accessRequest.confirmation.linkBaseUrl is required (the requester's confirmation page, https://...)" .confirmation.linkBaseUrl | quote }}
 - name: IDENTITY_LIFECYCLE_AR_CONFIRM_TTL
   value: {{ .confirmation.ttl | quote }}
-- name: IDENTITY_LIFECYCLE_AR_CONFIRM_MAX_FAILURES
-  value: {{ .confirmation.maxFailures | quote }}
+- name: IDENTITY_LIFECYCLE_AR_CONFIRM_MAX_NAME_CHECKS
+  value: {{ .confirmation.maxNameChecks | quote }}
+- name: IDENTITY_LIFECYCLE_AR_CONFIRM_RESULT_TTL
+  value: {{ .confirmation.resultTtl | quote }}
 - name: IDENTITY_LIFECYCLE_AR_SMTP_MODE
   value: {{ .smtp.mode | quote }}
 - name: IDENTITY_LIFECYCLE_AR_SMTP_HOST

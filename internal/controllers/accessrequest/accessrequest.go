@@ -123,10 +123,18 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 
 	// The confirmation of submissions, the step before a request exists.
 	cf := o.AccessRequest.Confirmation
-	subs := NewSubmissionReconciler(mgr.GetClient(), mgr.GetAPIReader(), mail.New(cf.Mail),
-		ConfirmationSettings{LinkBaseURL: cf.LinkBaseURL, TTL: cf.TTL, MaxFailures: cf.MaxFailures},
+	settings := ConfirmationSettings{LinkBaseURL: cf.LinkBaseURL, TTL: cf.TTL, MaxNameChecks: cf.MaxNameChecks, ResultTTL: cf.ResultTTL}
+	subs := NewSubmissionReconciler(mgr.GetClient(), mgr.GetAPIReader(), mail.New(cf.Mail), settings,
 		log.WithValues("controller", name+"-submissions"), plumbingevent.NewAPIRecorder(recorder), o.Audit)
-	return SetupSubmissions(mgr, subs, name+"-submissions")
+	if err := SetupSubmissions(mgr, subs, name+"-submissions"); err != nil {
+		return err
+	}
+	confs, err := NewConfirmationReconciler(mgr.GetClient(), mgr.GetAPIReader(), c.gateway, c.names, settings,
+		log.WithValues("controller", name+"-confirmations"), plumbingevent.NewAPIRecorder(recorder), o.Audit, o.MeterProvider)
+	if err != nil {
+		return err
+	}
+	return SetupConfirmations(mgr, confs, name+"-confirmations")
 }
 
 // CacheByObject restricts the manager's cache of AccessRequests to their one
@@ -209,24 +217,15 @@ func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconcile
 	if !ok {
 		return nil, errNotAccessRequest
 	}
-	// Mounted from its Secret: no Secret is read through the API.
-	raw, err := os.ReadFile(c.opts.KeycloakSecretFile)
-	secret := strings.TrimSpace(string(raw))
-	if err != nil || secret == "" {
-		// Name the file, never the value.
-		return nil, fmt.Errorf("the identity provider client secret file %s is unreadable or empty", c.opts.KeycloakSecretFile)
+	gw, err := c.gateway()
+	if err != nil {
+		return nil, err
 	}
 	return &external{
-		kube:   c.kube,
-		reader: c.reader,
-		opts:   c.opts,
-		gw: c.newGateway(idp.KeycloakOpts{
-			BaseURL:      c.opts.KeycloakBaseURL,
-			Realm:        c.opts.KeycloakRealm,
-			ClientID:     c.opts.KeycloakClient,
-			ClientSecret: secret,
-			Insecure:     c.opts.KeycloakInsecure,
-		}),
+		kube:       c.kube,
+		reader:     c.reader,
+		opts:       c.opts,
+		gw:         gw,
 		idpAddress: c.opts.KeycloakBaseURL,
 		hs:         c.hubspot,
 		names:      c.names,
@@ -242,6 +241,25 @@ func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconcile
 }
 
 func (c *connector) Disconnect(context.Context) error { return nil }
+
+// gateway is the identity provider's client, its secret read from the
+// mounted file on every call (a rotated Secret is picked up): no Secret is
+// read through the API.
+func (c *connector) gateway() (idp.AccessGateway, error) {
+	raw, err := os.ReadFile(c.opts.KeycloakSecretFile)
+	secret := strings.TrimSpace(string(raw))
+	if err != nil || secret == "" {
+		// Name the file, never the value.
+		return nil, fmt.Errorf("the identity provider client secret file %s is unreadable or empty", c.opts.KeycloakSecretFile)
+	}
+	return c.newGateway(idp.KeycloakOpts{
+		BaseURL:      c.opts.KeycloakBaseURL,
+		Realm:        c.opts.KeycloakRealm,
+		ClientID:     c.opts.KeycloakClient,
+		ClientSecret: secret,
+		Insecure:     c.opts.KeycloakInsecure,
+	}), nil
+}
 
 // A plan is what Observe found left to do. The Keycloak steps run in order
 // and stop at the first failure; the HubSpot step is decided again after

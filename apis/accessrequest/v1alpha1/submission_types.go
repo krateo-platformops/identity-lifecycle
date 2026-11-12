@@ -20,8 +20,8 @@ const (
 )
 
 // An AccessRequestSubmissionSpec is a request as filed, before its email
-// address is confirmed: the AccessRequest's fields, without a decision. It is
-// immutable.
+// address is confirmed: the AccessRequest's fields, without the username
+// (chosen on the confirmation page) and without a decision. It is immutable.
 // +kubebuilder:validation:XValidation:rule="self.source != 'agentiko.eu' || has(self.hubspotContactId)",message="hubspotContactId is required for source agentiko.eu"
 // +kubebuilder:validation:XValidation:rule="self == oldSelf",message="a submission is immutable"
 type AccessRequestSubmissionSpec struct {
@@ -54,12 +54,6 @@ type AccessRequestSubmissionSpec struct {
 	// +optional
 	// +kubebuilder:validation:Pattern=`^\+[1-9][0-9]{6,14}$`
 	Phone string `json:"phone,omitempty"`
-
-	// Username requested: the Keycloak username and the platform username.
-	// +kubebuilder:validation:MinLength=3
-	// +kubebuilder:validation:MaxLength=56
-	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
-	Username string `json:"username"`
 
 	// UseCase: what the requester wants to do with the platform.
 	// +kubebuilder:validation:MinLength=1
@@ -105,9 +99,15 @@ type AccessRequestSubmissionStatus struct {
 	// ExpiresAt is when the submission is deleted unconfirmed.
 	ExpiresAt *metav1.Time `json:"expiresAt,omitempty"`
 
-	// Failures counts the confirmations whose token did not match; the
-	// submission is discarded at the configured maximum.
+	// Failures counts the confirmations whose token did not match. It is a
+	// signal (a Warning Event and a metric each), never a reason to discard
+	// the submission: its name is derived from the email address, so anyone
+	// knowing the address could otherwise discard it.
 	Failures int32 `json:"failures,omitempty"`
+
+	// NameChecks counts the username checks this submission's token has
+	// spent; past the configured maximum a check is answered Limit.
+	NameChecks int32 `json:"nameChecks,omitempty"`
 }
 
 // +kubebuilder:object:root=true
@@ -118,8 +118,8 @@ type AccessRequestSubmissionStatus struct {
 // once the link is opened. Unconfirmed, it expires and is deleted. Nothing is
 // actionable, counted against the request cap or copied to HubSpot before it
 // is confirmed.
-// +kubebuilder:printcolumn:name="USERNAME",type="string",JSONPath=".spec.username"
 // +kubebuilder:printcolumn:name="SOURCE",type="string",JSONPath=".spec.source"
+// +kubebuilder:printcolumn:name="CHECKS",type="integer",JSONPath=".status.nameChecks"
 // +kubebuilder:printcolumn:name="EMAIL-SENT",type="date",JSONPath=".status.emailSentAt"
 // +kubebuilder:printcolumn:name="EXPIRES",type="string",JSONPath=".status.expiresAt"
 // +kubebuilder:printcolumn:name="AGE",type="date",JSONPath=".metadata.creationTimestamp"
@@ -143,30 +143,85 @@ type AccessRequestSubmissionList struct {
 	Items           []AccessRequestSubmission `json:"items"`
 }
 
-// An AccessRequestConfirmationSpec carries the hash of the token presented on
-// the confirmation link. The intake computes it; the token itself is stored
-// nowhere.
+// Confirmation results (status.result). None says anything about why a name
+// is unavailable; Limit, Expired and Retry describe the token or the backend,
+// never the name.
+const (
+	// ResultAvailable: a check found the name available right now.
+	ResultAvailable = "Available"
+	// ResultUnavailable: the name is taken, reserved by another request,
+	// reserved by the platform, or breaks its rules. A final submit answered
+	// so consumed nothing: another name may be submitted.
+	ResultUnavailable = "Unavailable"
+	// ResultLimit: the token has spent its checks. A final submit is still
+	// possible.
+	ResultLimit = "Limit"
+	// ResultExpired: the link is unknown, wrong, expired or already used.
+	ResultExpired = "Expired"
+	// ResultRetry: the check could not be made (the identity provider or
+	// authn did not answer); never read as available.
+	ResultRetry = "Retry"
+	// ResultFiled: the final submit filed the AccessRequest; the token is
+	// consumed.
+	ResultFiled = "Filed"
+)
+
+// An AccessRequestConfirmationSpec is one use of a confirmation link: a
+// username check, or the final submit of the chosen username. The intake
+// computes the token's hash; the token itself is stored nowhere.
+// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="a confirmation is immutable"
 type AccessRequestConfirmationSpec struct {
+	// Submission is the name of the submission the link confirms.
+	// +kubebuilder:validation:Pattern=`^sub-[0-9a-f]{32}$`
+	Submission string `json:"submission"`
+
 	// TokenHash is the hex SHA-256 of the presented token.
 	// +kubebuilder:validation:Pattern=`^[0-9a-f]{64}$`
-	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="tokenHash is immutable"
 	TokenHash string `json:"tokenHash"`
+
+	// Username to check, or to file the request with.
+	// +kubebuilder:validation:MinLength=3
+	// +kubebuilder:validation:MaxLength=56
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	Username string `json:"username"`
+
+	// Final: the submit that files the request with Username. Otherwise a
+	// check, which spends one of the token's checks and consumes nothing.
+	// +optional
+	Final bool `json:"final,omitempty"`
+}
+
+// An AccessRequestConfirmationStatus is the controller's answer.
+type AccessRequestConfirmationStatus struct {
+	// Result is the answer; empty while it is pending.
+	// +optional
+	// +kubebuilder:validation:Enum=Available;Unavailable;Limit;Expired;Retry;Filed
+	Result string `json:"result,omitempty"`
+
+	// At is when the result was set: the confirmation is deleted a short
+	// while after, or once its result has been read.
+	// +optional
+	At *metav1.Time `json:"at,omitempty"`
 }
 
 // +kubebuilder:object:root=true
 
-// An AccessRequestConfirmation is one presentation of a confirmation link,
-// named after the submission it confirms. The intake creates it (it may
-// create nothing else); the controller compares the hash with the
-// submission's, then deletes it.
+// An AccessRequestConfirmation is one use of a confirmation link, named by a
+// random ticket the requester's page polls. The intake creates it, reads its
+// result once (for the holder of the token) and then deletes it; the
+// controller answers it, and deletes it after a short while if unread.
+// +kubebuilder:printcolumn:name="FINAL",type="boolean",JSONPath=".spec.final"
+// +kubebuilder:printcolumn:name="RESULT",type="string",JSONPath=".status.result"
 // +kubebuilder:printcolumn:name="AGE",type="date",JSONPath=".metadata.creationTimestamp"
+// +kubebuilder:subresource:status
 // +kubebuilder:resource:scope=Namespaced,categories={identity,krateo}
 // +kubebuilder:metadata:annotations="helm.sh/resource-policy=keep"
 type AccessRequestConfirmation struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 
-	Spec AccessRequestConfirmationSpec `json:"spec"`
+	Spec   AccessRequestConfirmationSpec   `json:"spec"`
+	Status AccessRequestConfirmationStatus `json:"status,omitempty"`
 }
 
 // +kubebuilder:object:root=true

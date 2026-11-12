@@ -1,12 +1,18 @@
-// Package intake is the public access-request intake: the only way an
-// AccessRequest is filed. It validates the request's static rules and creates
-// the AccessRequest (decision Pending) in one namespace, with a ServiceAccount
-// that may only create accessrequests there. It never reads cluster state, so
-// its answers reveal nothing about who exists: every valid, duplicate or
-// honeypot submission gets the same 202 body.
+// Package intake is the public access-request intake. It validates the
+// form's static rules and files an AccessRequestSubmission in one namespace;
+// on the confirmation page it files AccessRequestConfirmations (a username
+// check, or the final submit) and reads their answers back for the holder of
+// the token. Its ServiceAccount may create submissions, and create, get and
+// delete confirmations, there: nothing else. It never reads a submission and
+// never calls authn or the identity provider, so its answers reveal nothing
+// about who exists: every valid, duplicate or honeypot form gets the same 202
+// body, and a name's answer reaches only the holder of a live link.
 //
-//	POST /request-access/api/v1/requests   the portal form (same-origin JSON)
-//	POST /request-access/api/v1/hubspot    the HubSpot workflow webhook (signed)
+//	POST /request-access/api/v1/requests          the portal form (same-origin JSON)
+//	POST /request-access/api/v1/hubspot           the HubSpot workflow webhook (signed)
+//	POST /request-access/api/v1/username-checks   check a username (the link's token)
+//	POST /request-access/api/v1/confirmations     submit the chosen username
+//	POST /request-access/api/v1/results           a ticket's answer
 //
 // No CORS headers are ever sent: a cross-origin browser request fails its
 // preflight.
@@ -15,14 +21,11 @@ package intake
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"net/http"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -39,7 +42,9 @@ import (
 const (
 	PathRequests = "/request-access/api/v1/requests"
 	PathHubSpot  = "/request-access/api/v1/hubspot"
-	PathConfirm  = "/request-access/api/v1/confirm"
+	PathChecks   = "/request-access/api/v1/username-checks"
+	PathSubmit   = "/request-access/api/v1/confirmations"
+	PathResults  = "/request-access/api/v1/results"
 	PathHealth   = "/healthz"
 )
 
@@ -56,9 +61,12 @@ var (
 	bodyNotFound     = []byte(`{"error":"not found"}` + "\n")
 )
 
-// A Creator creates the AccessRequest: a client allowed nothing but that.
-type Creator interface {
+// A Kube is the intake's API client: its ServiceAccount may create
+// submissions and create, get and delete confirmations, nothing else.
+type Kube interface {
 	Create(ctx context.Context, obj client.Object, opts ...client.CreateOption) error
+	Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error
+	Delete(ctx context.Context, obj client.Object, opts ...client.DeleteOption) error
 }
 
 // Config configures the Server.
@@ -75,6 +83,23 @@ type Config struct {
 	// reach whatever its addresses.
 	GlobalRatePerMinute float64
 	GlobalBurst         int
+	// PageRatePerMinute and PageBurst size the per-client bucket of the
+	// confirmation page's checks and submits, PageGlobal* their shared one.
+	PageRatePerMinute       float64
+	PageBurst               int
+	PageGlobalRatePerMinute float64
+	PageGlobalBurst         int
+	// PollRatePerMinute and PollBurst size the per-client bucket of the
+	// results route (the page polls), PollGlobal* its shared one.
+	PollRatePerMinute       float64
+	PollBurst               int
+	PollGlobalRatePerMinute float64
+	PollGlobalBurst         int
+	// TokenChecksPerMinute and TokenBurst size a per-token bucket on the
+	// checks: best effort (per replica); the controller's persisted budget
+	// is the real gate.
+	TokenChecksPerMinute float64
+	TokenBurst           int
 	// TrustedProxies are the CIDRs whose X-Forwarded-For is believed.
 	TrustedProxies []*net.IPNet
 	// Rules are the static username rules.
@@ -90,9 +115,11 @@ type Config struct {
 // A Server is the intake's HTTP handler.
 type Server struct {
 	cfg     Config
-	create  Creator
-	lim     *limiter
-	global  *rate.Limiter
+	kube    Kube
+	form    bucketPair // the forms
+	page    bucketPair // checks and submits
+	poll    bucketPair // results
+	token   *limiter   // per token, on the checks
 	metrics *Metrics
 	log     func(msg string, kv ...any)
 	warn    func(msg string, kv ...any)
@@ -101,8 +128,25 @@ type Server struct {
 // SetWarn sets the WARN-level logger (the info logger when unset).
 func (s *Server) SetWarn(f func(msg string, kv ...any)) { s.warn = f }
 
+// A bucketPair is a per-client bucket and the global one behind it.
+type bucketPair struct {
+	client *limiter
+	global *rate.Limiter
+}
+
+func newPair(perMinute float64, burst int, globalPerMinute float64, globalBurst int) bucketPair {
+	return bucketPair{client: newLimiter(perMinute, burst), global: rate.NewLimiter(rate.Limit(globalPerMinute/60), globalBurst)}
+}
+
+func orDefault[T int | float64](v, d T) T {
+	if v <= 0 {
+		return d
+	}
+	return v
+}
+
 // New returns the intake handler.
-func New(cfg Config, create Creator, log func(msg string, kv ...any)) *Server {
+func New(cfg Config, kube Kube, log func(msg string, kv ...any)) *Server {
 	if cfg.MaxBodyBytes <= 0 {
 		cfg.MaxBodyBytes = 16 << 10
 	}
@@ -118,6 +162,16 @@ func New(cfg Config, create Creator, log func(msg string, kv ...any)) *Server {
 	if cfg.GlobalBurst <= 0 {
 		cfg.GlobalBurst = 20
 	}
+	cfg.PageRatePerMinute = orDefault(cfg.PageRatePerMinute, 30)
+	cfg.PageBurst = orDefault(cfg.PageBurst, 10)
+	cfg.PageGlobalRatePerMinute = orDefault(cfg.PageGlobalRatePerMinute, 120)
+	cfg.PageGlobalBurst = orDefault(cfg.PageGlobalBurst, 60)
+	cfg.PollRatePerMinute = orDefault(cfg.PollRatePerMinute, 240)
+	cfg.PollBurst = orDefault(cfg.PollBurst, 40)
+	cfg.PollGlobalRatePerMinute = orDefault(cfg.PollGlobalRatePerMinute, 1200)
+	cfg.PollGlobalBurst = orDefault(cfg.PollGlobalBurst, 200)
+	cfg.TokenChecksPerMinute = orDefault(cfg.TokenChecksPerMinute, 10)
+	cfg.TokenBurst = orDefault(cfg.TokenBurst, 10)
 	if cfg.Rules == nil {
 		cfg.Rules = DefaultUsernameRules
 	}
@@ -125,8 +179,11 @@ func New(cfg Config, create Creator, log func(msg string, kv ...any)) *Server {
 		log = func(string, ...any) {}
 	}
 	return &Server{
-		cfg: cfg, create: create, lim: newLimiter(cfg.RatePerMinute, cfg.Burst),
-		global:  rate.NewLimiter(rate.Limit(cfg.GlobalRatePerMinute/60), cfg.GlobalBurst),
+		cfg: cfg, kube: kube,
+		form:    newPair(cfg.RatePerMinute, cfg.Burst, cfg.GlobalRatePerMinute, cfg.GlobalBurst),
+		page:    newPair(cfg.PageRatePerMinute, cfg.PageBurst, cfg.PageGlobalRatePerMinute, cfg.PageGlobalBurst),
+		poll:    newPair(cfg.PollRatePerMinute, cfg.PollBurst, cfg.PollGlobalRatePerMinute, cfg.PollGlobalBurst),
+		token:   newLimiter(cfg.TokenChecksPerMinute, cfg.TokenBurst),
 		metrics: NewMetrics(), log: log,
 	}
 }
@@ -141,8 +198,12 @@ func route(path string) string {
 		return "portal"
 	case PathHubSpot:
 		return "hubspot"
-	case PathConfirm:
-		return "confirm"
+	case PathChecks:
+		return "check"
+	case PathSubmit:
+		return "submit"
+	case PathResults:
+		return "result"
 	case PathHealth:
 		return "health"
 	}
@@ -164,15 +225,19 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		s.reply(w, http.StatusOK, []byte(`{"status":"ok"}`+"\n"))
 	case PathRequests:
-		s.guard(w, r, s.portal)
-	case PathConfirm:
-		s.guard(w, r, s.confirm)
+		s.guard(w, r, s.form, s.portal)
+	case PathChecks:
+		s.guard(w, r, s.page, s.check)
+	case PathSubmit:
+		s.guard(w, r, s.page, s.submit)
+	case PathResults:
+		s.guard(w, r, s.poll, s.result)
 	case PathHubSpot:
 		if !s.webhookEnabled() {
 			s.reply(w, http.StatusNotFound, bodyNotFound)
 			return
 		}
-		s.guard(w, r, s.hubspot)
+		s.guard(w, r, s.form, s.hubspot)
 	default:
 		s.reply(w, http.StatusNotFound, bodyNotFound)
 	}
@@ -186,15 +251,16 @@ func (s *Server) webhookEnabled() bool {
 	return err == nil && len(sec) > 0
 }
 
-// guard applies what both routes share: POST only, JSON only, the per-client
-// rate limit, and the body cap. It hands the handler the body.
-func (s *Server) guard(w http.ResponseWriter, r *http.Request, next func(http.ResponseWriter, *http.Request, []byte)) {
+// guard applies what every route shares: POST only, JSON only, the route's
+// per-client and global rate limits, and the body cap. It hands the handler
+// the body.
+func (s *Server) guard(w http.ResponseWriter, r *http.Request, b bucketPair, next func(http.ResponseWriter, *http.Request, []byte)) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		s.reply(w, http.StatusMethodNotAllowed, bodyMethod)
 		return
 	}
-	if !s.lim.allow(clientKey(r, s.cfg.TrustedProxies)) {
+	if !b.client.allow(clientKey(r, s.cfg.TrustedProxies)) {
 		w.Header().Set("Retry-After", "60")
 		s.metrics.limited.WithLabelValues(route(r.URL.Path), "client").Inc()
 		s.reply(w, http.StatusTooManyRequests, bodyRateLimited)
@@ -202,7 +268,7 @@ func (s *Server) guard(w http.ResponseWriter, r *http.Request, next func(http.Re
 	}
 	// The global bucket is drawn only by a request that passed its own
 	// client's: one client cannot drain it for everyone.
-	if !s.global.Allow() {
+	if !b.global.Allow() {
 		w.Header().Set("Retry-After", "60")
 		s.metrics.limited.WithLabelValues(route(r.URL.Path), "global").Inc()
 		s.reply(w, http.StatusTooManyRequests, bodyRateLimited)
@@ -234,7 +300,6 @@ type portalRequest struct {
 	Company           string `json:"company"`
 	Country           string `json:"country"`
 	Phone             string `json:"phone"`
-	Username          string `json:"username"`
 	UseCase           string `json:"useCase"`
 	ConsentProcessing bool   `json:"consentProcessing"`
 	ConsentNewsletter bool   `json:"consentNewsletter"`
@@ -257,10 +322,10 @@ func (s *Server) portal(w http.ResponseWriter, r *http.Request, body []byte) {
 	}
 	f := Fields{
 		FirstName: in.FirstName, LastName: in.LastName, Email: in.Email, Company: in.Company,
-		Country: in.Country, Phone: in.Phone, Username: in.Username, UseCase: in.UseCase,
+		Country: in.Country, Phone: in.Phone, UseCase: in.UseCase,
 		ConsentProcessing: in.ConsentProcessing, ConsentNewsletter: in.ConsentNewsletter,
 	}
-	if bad := Validate(&f, s.cfg.Rules, false); len(bad) > 0 {
+	if bad := Validate(&f, false); len(bad) > 0 {
 		s.invalid(w, bad)
 		return
 	}
@@ -279,7 +344,6 @@ const (
 	hsCompany    = "company"
 	hsCountry    = "country"
 	hsPhone      = "phone"
-	hsUsername   = "krateo_demo_username"
 	hsUseCase    = "krateo_demo_use_case"
 	hsConsent    = "consent_processing"
 	hsNewsletter = "consent_newsletter"
@@ -335,76 +399,15 @@ func (s *Server) hubspot(w http.ResponseWriter, r *http.Request, body []byte) {
 	}
 	f := Fields{
 		FirstName: str(hsFirstName), LastName: str(hsLastName), Email: str(hsEmail), Company: str(hsCompany),
-		Country: str(hsCountry), Phone: str(hsPhone), Username: str(hsUsername), UseCase: str(hsUseCase),
+		Country: str(hsCountry), Phone: str(hsPhone), UseCase: str(hsUseCase),
 		ConsentProcessing: truthy(hsConsent), ConsentNewsletter: truthy(hsNewsletter),
 		HubSpotContactID: str(hsContactID),
 	}
-	if bad := Validate(&f, s.cfg.Rules, true); len(bad) > 0 {
+	if bad := Validate(&f, true); len(bad) > 0 {
 		s.invalid(w, bad)
 		return
 	}
 	s.file(r.Context(), w, f, accessrequestv1alpha1.SourceAgentiko, "hubspot")
-}
-
-// confirmRequest is the confirmation page's body: the submission and the
-// token, both from the link's fragment.
-type confirmRequest struct {
-	Submission string `json:"submission"`
-	Token      string `json:"token"`
-}
-
-var (
-	submissionNamePattern = regexp.MustCompile(`^` + naming.SubmissionPrefix + `[0-9a-f]{32}$`)
-	tokenPattern          = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
-)
-
-// confirm files a confirmation: the submission's name and the SHA-256 of the
-// presented token, never the token. The answer is the same 202 whether the
-// token is right or wrong, and for a replay (AlreadyExists): the controller
-// decides, and nothing is learned from the answer.
-func (s *Server) confirm(w http.ResponseWriter, r *http.Request, body []byte) {
-	var in confirmRequest
-	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&in); err != nil || dec.More() {
-		s.invalid(w, []string{"body"})
-		return
-	}
-	var bad []string
-	if !submissionNamePattern.MatchString(in.Submission) {
-		bad = append(bad, "submission")
-	}
-	if !tokenPattern.MatchString(in.Token) {
-		bad = append(bad, "token")
-	}
-	if len(bad) > 0 {
-		s.invalid(w, bad)
-		return
-	}
-	sum := sha256.Sum256([]byte(in.Token))
-	c := &accessrequestv1alpha1.AccessRequestConfirmation{
-		ObjectMeta: metav1.ObjectMeta{Name: in.Submission, Namespace: s.cfg.Namespace},
-		Spec:       accessrequestv1alpha1.AccessRequestConfirmationSpec{TokenHash: hex.EncodeToString(sum[:])},
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-	defer cancel()
-	err := s.create.Create(ctx, c)
-	switch {
-	case err == nil, kerrors.IsAlreadyExists(err):
-		s.reply(w, http.StatusAccepted, bodyAccepted)
-	case quotaRefusal(err) == reasonCap:
-		s.metrics.unavailable.WithLabelValues("confirm", reasonCap).Inc()
-		s.logWarn("Intake: the confirmation cap is reached; confirmations are refused with 503")
-		s.reply(w, http.StatusServiceUnavailable, bodyUnavailable)
-	case quotaRefusal(err) == reasonQuotaPending:
-		s.metrics.unavailable.WithLabelValues("confirm", reasonQuotaPending).Inc()
-		s.logWarn(quotaPendingWarning)
-		s.reply(w, http.StatusServiceUnavailable, bodyUnavailable)
-	default:
-		s.metrics.unavailable.WithLabelValues("confirm", "apiserver").Inc()
-		s.logWarn("Intake: cannot file the confirmation", "status", statusCode(err))
-		s.reply(w, http.StatusServiceUnavailable, bodyUnavailable)
-	}
 }
 
 // RequestName is the AccessRequest's name for an email (naming.RequestName).
@@ -420,14 +423,14 @@ func (s *Server) file(ctx context.Context, w http.ResponseWriter, f Fields, sour
 		ObjectMeta: metav1.ObjectMeta{Name: naming.SubmissionName(f.Email), Namespace: s.cfg.Namespace},
 		Spec: accessrequestv1alpha1.AccessRequestSubmissionSpec{
 			FirstName: f.FirstName, LastName: f.LastName, Email: f.Email, Company: f.Company,
-			Country: f.Country, Phone: f.Phone, Username: f.Username, UseCase: f.UseCase,
+			Country: f.Country, Phone: f.Phone, UseCase: f.UseCase,
 			ConsentProcessing: f.ConsentProcessing, ConsentNewsletter: f.ConsentNewsletter,
 			Source: source, HubSpotContactID: f.HubSpotContactID,
 		},
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	err := s.create.Create(ctx, ar)
+	err := s.kube.Create(ctx, ar)
 	switch {
 	case err == nil:
 		s.metrics.filed.WithLabelValues(route).Inc()

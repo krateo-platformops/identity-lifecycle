@@ -339,6 +339,46 @@
               "type": "integer",
               "minimum": 1
             },
+            "pageRatePerMinute": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "pageBurst": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "pageGlobalRatePerMinute": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "pageGlobalBurst": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "pollRatePerMinute": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "pollBurst": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "pollGlobalRatePerMinute": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "pollGlobalBurst": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "tokenChecksPerMinute": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "tokenBurst": {
+              "type": "integer",
+              "minimum": 1
+            },
             "ratePerMinute": {
               "type": "integer",
               "minimum": 1
@@ -440,10 +480,14 @@
               "type": "string",
               "pattern": "^([0-9]+(\\.[0-9]+)?(h|m|s))+$"
             },
-            "maxFailures": {
+            "maxNameChecks": {
               "type": "integer",
               "minimum": 1,
-              "maximum": 20
+              "maximum": 50
+            },
+            "resultTtl": {
+              "type": "string",
+              "pattern": "^([0-9]+(\\.[0-9]+)?(h|m|s))+$"
             },
             "maxStoredSubmissions": {
               "type": "integer",
