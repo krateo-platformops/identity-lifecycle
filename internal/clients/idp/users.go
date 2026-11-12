@@ -26,6 +26,16 @@ type NewUser struct {
 	Email     string
 	FirstName string
 	LastName  string
+	// Attributes are set on the user at creation. A realm whose user
+	// profile does not declare an attribute (and allows no unmanaged
+	// attributes) drops it silently.
+	Attributes map[string][]string
+}
+
+// A User is a user as the identity provider holds it.
+type User struct {
+	ID         string
+	Attributes map[string][]string
 }
 
 // The required actions the set-password email asks the user to complete.
@@ -51,6 +61,10 @@ type UserGateway interface {
 	// "" when there is none.
 	LookupUserID(ctx context.Context, username string) (string, error)
 
+	// LookupUser returns the user with exactly this username and its
+	// attributes, nil when there is none.
+	LookupUser(ctx context.Context, username string) (*User, error)
+
 	// CreateUser creates the user and returns the id Keycloak answered. A
 	// 409 answer returns ErrUserExists (wrapped).
 	CreateUser(ctx context.Context, u NewUser) (string, Write, error)
@@ -75,15 +89,26 @@ var _ AccessGateway = (*Keycloak)(nil)
 //
 //	GET /admin/realms/{realm}/users?username={username}&exact=true
 func (k *Keycloak) LookupUserID(ctx context.Context, username string) (string, error) {
+	u, err := k.LookupUser(ctx, username)
+	if err != nil || u == nil {
+		return "", err
+	}
+	return u.ID, nil
+}
+
+// LookupUser implements UserGateway.
+//
+//	GET /admin/realms/{realm}/users?username={username}&exact=true   (full representation: attributes included)
+func (k *Keycloak) LookupUser(ctx context.Context, username string) (*User, error) {
 	tok, err := k.token(ctx)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	usr, err := k.lookupUser(ctx, tok, username)
 	if err != nil || usr == nil {
-		return "", err
+		return nil, err
 	}
-	return usr.ID, nil
+	return &User{ID: usr.ID, Attributes: usr.Attributes}, nil
 }
 
 // CreateUser implements UserGateway.
@@ -94,14 +119,18 @@ func (k *Keycloak) CreateUser(ctx context.Context, u NewUser) (string, Write, er
 	if err != nil {
 		return "", Write{}, err
 	}
-	body, err := json.Marshal(map[string]any{
+	rep := map[string]any{
 		"username":      u.Username,
 		"email":         u.Email,
 		"firstName":     u.FirstName,
 		"lastName":      u.LastName,
 		"enabled":       true,
 		"emailVerified": false,
-	})
+	}
+	if len(u.Attributes) > 0 {
+		rep["attributes"] = u.Attributes
+	}
+	body, err := json.Marshal(rep)
 	if err != nil {
 		return "", Write{}, err
 	}

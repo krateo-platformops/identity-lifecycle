@@ -18,6 +18,7 @@ import (
 	"time"
 
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
@@ -61,6 +62,7 @@ const ClaimAnnotation = "authn.krateo.io/claim"
 // Event reasons and actions.
 const (
 	reasonUserCreated   plumbingevent.Reason = "IdentityProviderUserCreated"
+	reasonUserAdopted   plumbingevent.Reason = "IdentityProviderUserAdopted"
 	reasonGroupJoined   plumbingevent.Reason = "IdentityProviderGroupJoined"
 	reasonEmailQueued   plumbingevent.Reason = "SetPasswordEmailQueued"
 	reasonUsernameTaken plumbingevent.Reason = "UsernameTaken"
@@ -111,6 +113,16 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 		WithOptions(o.Controller.ForControllerRuntime()).
 		For(&accessrequestv1alpha1.AccessRequest{}).
 		Complete(ratelimiter.New(name, r, o.Controller.GlobalRateLimiter))
+}
+
+// CacheByObject restricts the manager's cache of AccessRequests to their one
+// namespace: a request anywhere else is never acted on, and the controller
+// needs no cluster-wide right on them. Every key's type must be in the
+// manager's scheme when the manager is created (apis.NewScheme).
+func CacheByObject(namespace string) map[client.Object]cache.ByObject {
+	return map[client.Object]cache.ByObject{
+		&accessrequestv1alpha1.AccessRequest{}: {Namespaces: map[string]cache.Config{namespace: {}}},
+	}
 }
 
 // PollIntervalHook shortens the poll to the next HubSpot retry, so that a
@@ -212,6 +224,9 @@ func (c *connector) Disconnect(context.Context) error { return nil }
 // and stop at the first failure; the HubSpot step is decided again after
 // them, and never fails the reconcile.
 type plan struct {
+	// adopt is the id of a user this request created whose creation answer
+	// was lost (it carries the request's UID): persisted instead of a create.
+	adopt      string
 	createUser bool
 	join       bool
 	email      bool
@@ -220,7 +235,7 @@ type plan struct {
 	hubspot bool
 }
 
-func (p plan) keycloak() bool { return p.createUser || p.join || p.email }
+func (p plan) keycloak() bool { return p.adopt != "" || p.createUser || p.join || p.email }
 
 type external struct {
 	kube   client.Client
@@ -393,7 +408,7 @@ func (e *external) observeApproved(ctx context.Context, cr *accessrequestv1alpha
 			st.Phase = accessrequestv1alpha1.PhaseConflict
 			return notReady(accessrequestv1alpha1.ReasonInvalidUsername, why+"; nothing was written"), nil
 		}
-		why, err := e.unavailable(ctx, cr.Spec.Username)
+		adopt, why, err := e.unavailable(ctx, cr)
 		if err != nil {
 			return commonv1.Condition{}, fmt.Errorf("cannot check the username's availability: %w", err)
 		}
@@ -405,6 +420,11 @@ func (e *external) observeApproved(ctx context.Context, cr *accessrequestv1alpha
 			return notReady(accessrequestv1alpha1.ReasonUsernameTaken, why+"; nothing was written"), nil
 		}
 		st.Phase = accessrequestv1alpha1.PhaseApproved
+		if adopt != "" {
+			// The user this request created on a pass whose answer was lost.
+			e.plan.adopt, e.plan.join, e.plan.email = adopt, true, true
+			return notReady(accessrequestv1alpha1.ReasonProvisioning, "adopting the identity-provider user this request created"), nil
+		}
 		e.plan.createUser, e.plan.join, e.plan.email = true, true, true
 		return notReady(accessrequestv1alpha1.ReasonProvisioning, "creating the identity-provider user"), nil
 	}
@@ -473,6 +493,17 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 		cr.Status = *e.observed.DeepCopy()
 	}
 	p := e.plan
+	if p.adopt != "" {
+		if err := e.persist(ctx, cr, func(st *accessrequestv1alpha1.AccessRequestStatus) {
+			st.KeycloakUserID = p.adopt
+			st.Phase = accessrequestv1alpha1.PhaseUserCreated
+		}); err != nil {
+			return fmt.Errorf("cannot persist the adopted identity-provider user %s: %w", p.adopt, err)
+		}
+		e.log.Info("Adopted the identity-provider user this request created", "userId", p.adopt)
+		e.rec.Event(cr, plumbingevent.Normal(reasonUserAdopted, actionCreateUser,
+			fmt.Sprintf("adopted identity-provider user %q, created by this request on an earlier pass", cr.Spec.Username)))
+	}
 	if p.createUser {
 		created, err := e.createUser(ctx, cr)
 		if err != nil {
@@ -509,6 +540,9 @@ func (e *external) createUser(ctx context.Context, cr *accessrequestv1alpha1.Acc
 		Email:     cr.Spec.Email,
 		FirstName: cr.Spec.FirstName,
 		LastName:  cr.Spec.LastName,
+		// The binding a later pass recognises the user by, should this
+		// creation's answer be lost.
+		Attributes: map[string][]string{AttributeAccessRequestUID: {string(cr.UID)}},
 	})
 	e.emitIdP(ctx, cr, auditActionCreateUser, "post", w, err)
 	if errors.Is(err, idp.ErrUserExists) {

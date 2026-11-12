@@ -54,9 +54,10 @@ func NewKeycloak(opts KeycloakOpts) *Keycloak {
 }
 
 type keycloakUser struct {
-	ID       string `json:"id"`
-	Username string `json:"username"`
-	Enabled  bool   `json:"enabled"`
+	ID         string              `json:"id"`
+	Username   string              `json:"username"`
+	Enabled    bool                `json:"enabled"`
+	Attributes map[string][]string `json:"attributes,omitempty"`
 }
 
 // IsDisabled implements Gateway.

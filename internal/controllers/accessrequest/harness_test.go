@@ -3,6 +3,7 @@ package accessrequest
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -28,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
@@ -139,6 +141,9 @@ type harness struct {
 
 	mu  sync.Mutex
 	now time.Time
+
+	// failStatus makes every status write fail (a crash before a persist).
+	failStatus bool
 }
 
 type harnessOpt func(*option.AccessRequestOptions)
@@ -184,11 +189,21 @@ func newHarness(t *testing.T, cr *accessrequestv1alpha1.AccessRequest, objs []cl
 		Data:       map[string][]byte{"token": []byte(hubspotToken)},
 	}
 	all := append([]client.Object{kc, tok, cr}, objs...)
+	h := &harness{t: t, fk: fk, hs: hs, audit: ah, key: client.ObjectKeyFromObject(cr), now: time.Now()}
 	kube := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithStatusSubresource(&accessrequestv1alpha1.AccessRequest{}).
 		WithObjects(all...).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				if h.failStatus {
+					return errors.New("injected: status write failed")
+				}
+				return c.SubResource(sub).Update(ctx, obj, opts...)
+			},
+		}).
 		Build()
+	h.kube = kube
 
 	o := option.AccessRequestOptions{
 		KeycloakBaseURL: fk.URL(),
@@ -213,7 +228,6 @@ func newHarness(t *testing.T, cr *accessrequestv1alpha1.AccessRequest, objs []cl
 		f(&o)
 	}
 
-	h := &harness{t: t, fk: fk, hs: hs, audit: ah, kube: kube, key: client.ObjectKeyFromObject(cr), now: time.Now()}
 	c := newConnector(kube, kube, o, logging.NewNopLogger(), plumbingevent.NewNopRecorder(), ah.Emitter, ah.Excluded)
 	c.tracer = ah.Tracer
 	c.now = h.clock

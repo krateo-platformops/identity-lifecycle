@@ -39,7 +39,7 @@ jobs:
         # build (seen on the access-request dev image). Build exactly that.
         run: |
           set -euo pipefail
-          extra=$(ls *.go | grep -v '^main.go$' || true)
+          extra=$(ls *.go | grep -v '^main.go$' | grep -v '_test.go$' || true)
           [ -z "$extra" ] || { echo "::error::package main has files the Dockerfile does not copy: $extra"; exit 1; }
           CGO_ENABLED=0 go build -o /dev/null main.go
       - name: vet (including the integration-tagged tests)

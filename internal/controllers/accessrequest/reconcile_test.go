@@ -2,6 +2,7 @@ package accessrequest
 
 import (
 	"context"
+	"fmt"
 
 	"encoding/json"
 	"github.com/krateo-platformops/audit"
@@ -728,6 +729,13 @@ func (g blindLookup) LookupUserID(ctx context.Context, u string) (string, error)
 	return g.AccessGateway.LookupUserID(ctx, u)
 }
 
+func (g blindLookup) LookupUser(ctx context.Context, u string) (*idp.User, error) {
+	if *g.blind {
+		return nil, nil
+	}
+	return g.AccessGateway.LookupUser(ctx, u)
+}
+
 func TestConcurrentApprovalsAreSerializedByKeycloak(t *testing.T) {
 	other := secondRequest("ar-other", "eve@example.com", "ada")
 	h := newHarness(t, nil, []client.Object{other}, withoutHubSpot)
@@ -847,4 +855,83 @@ func TestApprovalRefusesAnInvalidUsername(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestLostCreateAnswerIsAdopted: Keycloak created the user, but every status
+// write of that pass failed (a crash before the id was persisted). The next
+// pass finds a user carrying this request's UID and adopts it: no second
+// create, then the join and the email.
+func TestLostCreateAnswerIsAdopted(t *testing.T) {
+	h := newHarness(t, nil, nil, withoutHubSpot)
+	h.reconcile()
+	h.decide(accessrequestv1alpha1.DecisionApproved, true)
+	h.failStatus = true
+	_, _ = h.reconcileErr()
+	h.failStatus = false
+	if got := h.get().Status.KeycloakUserID; got != "" {
+		t.Fatalf("precondition: the id was not persisted, got %q", got)
+	}
+	id := h.fk.UserID("ada")
+	if id == "" || h.fk.Calls(idptest.CallCreateUser) != 1 {
+		t.Fatal("precondition: Keycloak created the user once")
+	}
+	if a := h.fk.Created(id)["attributes"].(map[string]any)[AttributeAccessRequestUID]; fmt.Sprint(a) != "["+testUID+"]" {
+		t.Fatalf("the user carries the request's UID: %v", a)
+	}
+
+	h.reconcile()
+	cr := h.get()
+	if cr.Status.KeycloakUserID != id || cr.Status.Phase != accessrequestv1alpha1.PhaseEmailQueued {
+		t.Fatalf("want the user adopted and the email queued, got %q %q", cr.Status.KeycloakUserID, cr.Status.Phase)
+	}
+	if h.fk.Calls(idptest.CallCreateUser) != 1 || h.fk.Calls(idptest.CallJoin) != 1 || h.fk.Calls(idptest.CallActions) != 1 {
+		t.Fatalf("want 1 create, 1 join, 1 email; got %d %d %d",
+			h.fk.Calls(idptest.CallCreateUser), h.fk.Calls(idptest.CallJoin), h.fk.Calls(idptest.CallActions))
+	}
+}
+
+func TestAdoptionIsBoundToThisRequest(t *testing.T) {
+	cases := map[string]struct {
+		attrs map[string][]string
+		drop  bool
+		objs  []client.Object
+	}{
+		"another request's UID":               {attrs: map[string][]string{AttributeAccessRequestUID: {"uid-other-request"}}},
+		"no attribute":                        {attrs: map[string][]string{}},
+		"two values":                          {attrs: map[string][]string{AttributeAccessRequestUID: {testUID, "uid-other-request"}}},
+		"this UID, but the realm drops it":    {attrs: map[string][]string{AttributeAccessRequestUID: {testUID}}, drop: true},
+		"this UID, but a clientconfig exists": {attrs: map[string][]string{AttributeAccessRequestUID: {testUID}}, objs: []client.Object{clientConfig("ada", nil)}},
+		"this UID, but a binding names the user": {attrs: map[string][]string{AttributeAccessRequestUID: {testUID}}, objs: []client.Object{&rbacv1.ClusterRoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: "crb"},
+			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "view"},
+			Subjects:   []rbacv1.Subject{{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: "ada"}},
+		}}},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t, nil, c.objs, withoutHubSpot)
+			h.fk.AddUserWithAttributes("ada", c.attrs)
+			h.fk.DropAttributes = c.drop
+			h.reconcile()
+			h.decide(accessrequestv1alpha1.DecisionApproved, true)
+			h.reconcile()
+			cr := h.get()
+			if cr.Status.Phase != accessrequestv1alpha1.PhaseConflict || cr.Status.KeycloakUserID != "" {
+				t.Fatalf("want Conflict without an id, got %q %q", cr.Status.Phase, cr.Status.KeycloakUserID)
+			}
+			if n := h.keycloakWrites(); n != 0 {
+				t.Fatalf("a conflict wrote %d time(s)", n)
+			}
+		})
+	}
+	t.Run("this UID, nothing else holds the name: adopted", func(t *testing.T) {
+		h := newHarness(t, nil, nil, withoutHubSpot)
+		id := h.fk.AddUserWithAttributes("ada", map[string][]string{AttributeAccessRequestUID: {testUID}})
+		h.reconcile()
+		h.decide(accessrequestv1alpha1.DecisionApproved, true)
+		h.reconcile()
+		if cr := h.get(); cr.Status.KeycloakUserID != id || h.fk.Calls(idptest.CallCreateUser) != 0 {
+			t.Fatalf("want the user adopted without a create, got %q, %d creates", cr.Status.KeycloakUserID, h.fk.Calls(idptest.CallCreateUser))
+		}
+	})
 }

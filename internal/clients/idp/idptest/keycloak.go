@@ -63,6 +63,10 @@ type Keycloak struct {
 	// NoLocation makes a user creation answer 201 without a Location header.
 	NoLocation bool
 
+	// DropAttributes makes the fake behave as a realm whose user profile
+	// does not declare the attributes a creation sets: they are not stored.
+	DropAttributes bool
+
 	// IgnoreExact makes the group search ignore exact=true and answer every
 	// group whose name contains the search (as a proxy stripping the
 	// parameter would), so exact matching must happen client-side.
@@ -101,6 +105,24 @@ func (k *Keycloak) AddUser(username string) string {
 	defer k.mu.Unlock()
 	id := k.newID("user")
 	k.users[username] = id
+	return id
+}
+
+// AddUserWithAttributes creates a user carrying attributes and returns its id.
+func (k *Keycloak) AddUserWithAttributes(username string, attrs map[string][]string) string {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	id := k.newID("user")
+	k.users[username] = id
+	a := map[string]any{}
+	for key, v := range attrs {
+		vs := make([]any, len(v))
+		for i := range v {
+			vs[i] = v[i]
+		}
+		a[key] = vs
+	}
+	k.created[id] = map[string]any{"username": username, "attributes": a}
 	return id
 }
 
@@ -304,7 +326,11 @@ func (k *Keycloak) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		out := []map[string]any{}
 		for name, id := range k.users {
 			if name == q.Get("username") || (q.Get("exact") != "true" && strings.HasPrefix(name, q.Get("username"))) {
-				out = append(out, map[string]any{"id": id, "username": name, "enabled": true})
+				u := map[string]any{"id": id, "username": name, "enabled": true}
+				if a, ok := k.created[id]["attributes"]; ok && !k.DropAttributes {
+					u["attributes"] = a
+				}
+				out = append(out, u)
 			}
 		}
 		writeJSON(w, out)

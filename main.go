@@ -22,7 +22,6 @@ import (
 
 	"github.com/krateo-platformops/audit"
 	"github.com/krateo-platformops/identity-lifecycle/apis"
-	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/accessrequest"
@@ -92,35 +91,16 @@ func main() {
 		log.Error(err, "Cannot configure the AccessRequest controller")
 		os.Exit(1)
 	}
-	cacheOpts := cache.Options{SyncPeriod: syncPeriod}
+	mopts, err := managerOptions(arOpts, *syncPeriod, *leaderElection)
+	if err != nil {
+		log.Error(err, "Cannot build the manager options")
+		os.Exit(1)
+	}
 	if arOpts != nil {
-		// AccessRequests are watched in their one namespace only: a request
-		// anywhere else is never acted on, and the controller needs no
-		// cluster-wide right on them.
-		cacheOpts.ByObject = map[client.Object]cache.ByObject{
-			&accessrequestv1alpha1.AccessRequest{}: {Namespaces: map[string]cache.Config{arOpts.Namespace: {}}},
-		}
 		log.Info("AccessRequest controller enabled", "namespace", arOpts.Namespace, "group", arOpts.Group, "hubspot", arOpts.HubSpot != nil)
 	}
 
-	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
-		LeaderElection:   *leaderElection,
-		LeaderElectionID: "leader-election-identity-lifecycle-controller",
-		Cache:            cacheOpts,
-		// Secrets are read directly from the API server, never through the informer
-		// cache: a cached Get would start a cluster-wide Secret watch. The only Secret
-		// read is the identity-provider client secret, so the controller needs nothing
-		// beyond `get secrets` in the namespaces that hold one (chart:
-		// identityProvider.secretNamespaces).
-		Client: client.Options{
-			Cache: &client.CacheOptions{
-				DisableFor: []client.Object{&corev1.Secret{}},
-			},
-		},
-		Metrics: metricsserver.Options{
-			BindAddress: ":8080",
-		},
-	})
+	mgr, err := ctrl.NewManager(cfg, mopts)
 	if err != nil {
 		log.Error(err, "Cannot create controller manager")
 		os.Exit(1)
@@ -173,10 +153,6 @@ func main() {
 		log.Info("OTel audit plane enabled", "service", telemetry.ServiceName)
 	}
 
-	if err := apis.AddToScheme(mgr.GetScheme()); err != nil {
-		log.Error(err, "Cannot add APIs to scheme")
-		os.Exit(1)
-	}
 	if err := controllers.Setup(mgr, option.SetupOptions{
 		Controller: option.ControllerOptions{
 			Options: o,
@@ -194,4 +170,41 @@ func main() {
 		log.Error(err, "Cannot start controller manager")
 		os.Exit(1)
 	}
+}
+
+// managerOptions are the controller manager's options. The scheme is
+// complete in them: the cache resolves its by-object options (the
+// AccessRequest namespace) when the manager is created, so a type added to
+// the scheme only afterwards makes the manager fail at startup.
+func managerOptions(arOpts *option.AccessRequestOptions, syncPeriod time.Duration, leaderElection bool) (ctrl.Options, error) {
+	scheme, err := apis.NewScheme()
+	if err != nil {
+		return ctrl.Options{}, err
+	}
+	cacheOpts := cache.Options{SyncPeriod: &syncPeriod}
+	if arOpts != nil {
+		// AccessRequests are watched in their one namespace only: a request
+		// anywhere else is never acted on, and the controller needs no
+		// cluster-wide right on them.
+		cacheOpts.ByObject = accessrequest.CacheByObject(arOpts.Namespace)
+	}
+	return ctrl.Options{
+		Scheme:           scheme,
+		LeaderElection:   leaderElection,
+		LeaderElectionID: "leader-election-identity-lifecycle-controller",
+		Cache:            cacheOpts,
+		// Secrets are read directly from the API server, never through the informer
+		// cache: a cached Get would start a cluster-wide Secret watch. The only Secret
+		// read is the identity-provider client secret, so the controller needs nothing
+		// beyond `get secrets` in the namespaces that hold one (chart:
+		// identityProvider.secretNamespaces).
+		Client: client.Options{
+			Cache: &client.CacheOptions{
+				DisableFor: []client.Object{&corev1.Secret{}},
+			},
+		},
+		Metrics: metricsserver.Options{
+			BindAddress: ":8080",
+		},
+	}, nil
 }
