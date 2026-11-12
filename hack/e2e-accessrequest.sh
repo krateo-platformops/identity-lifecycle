@@ -185,6 +185,14 @@ A -X POST "$KC/admin/realms/krateo/clients" -d "{\"clientId\":\"identity-lifecyc
 CID=$(A "$KC/admin/realms/krateo/clients?clientId=identity-lifecycle" | jq -r '.[0].id')
 SA=$(A "$KC/admin/realms/krateo/clients/$CID/service-account-user" | jq -r .id)
 RM=$(A "$KC/admin/realms/krateo/clients?clientId=realm-management" | jq -r '.[0].id')
+# The adoption binding: does the chart's realm keep the attribute the controller sets at
+# creation? An observation (the realm chart owns the user profile): with no declaration and no
+# unmanaged-attribute policy, Keycloak drops it, and the controller then never adopts.
+A -X POST "$KC/admin/realms/krateo/users" -d '{"username":"e2e-attr-probe","enabled":true,"email":"probe@e2e.example.invalid","firstName":"P","lastName":"R","attributes":{"krateo-access-request-uid":["probe-uid"]}}'
+PROBE=$(A "$KC/admin/realms/krateo/users?username=e2e-attr-probe&exact=true" | jq -r '.[0].attributes["krateo-access-request-uid"][0] // "DROPPED"')
+UPCFG=$(A "$KC/admin/realms/krateo/users/profile" | jq -c '{unmanagedAttributePolicy, declared: [.attributes[].name]}')
+echo "      user profile: $UPCFG; krateo-access-request-uid kept: $PROBE"
+A -X DELETE "$KC/admin/realms/krateo/users/$(A "$KC/admin/realms/krateo/users?username=e2e-attr-probe&exact=true" | jq -r '.[0].id')"
 ROLES=$(for r in ${CLIENT_ROLES//,/ }; do A "$KC/admin/realms/krateo/clients/$RM/roles/$r"; done | jq -s -c .)
 A -X POST "$KC/admin/realms/krateo/users/$SA/role-mappings/clients/$RM" -d "$ROLES" \
   && pass "client identity-lifecycle: realm-management $CLIENT_ROLES only" || fail "client roles"
