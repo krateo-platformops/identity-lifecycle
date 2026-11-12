@@ -131,7 +131,6 @@ subjects:
     namespace: {{ $.Release.Namespace }}
 {{- end }}
 {{- end }}
-{{- if .decidedByPolicy.enabled }}
 ---
 # Server-side attribution of a decision, as Kyverno CEL policies (policies.kyverno.io/v1,
 # Kyverno >= 1.19) in the requests' one namespace. Policies of their own: no other policy is
@@ -253,6 +252,5 @@ rules:
   - apiGroups: ["identity.krateo.io"]
     resources: ["accessrequests"]
     verbs: ["get", "list", "watch"]
-{{- end }}
 {{- end }}
 {{- end }}

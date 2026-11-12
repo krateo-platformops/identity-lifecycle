@@ -146,7 +146,7 @@ An `AccessRequest` (`accessrequests.identity.krateo.io`, namespaced, one namespa
 with `spec.decision: Pending`. An administrator decides by patching `spec.decision`
 (`Approved` or `Rejected`), the only field that may change; it never goes back to `Pending`.
 
-**Attribution.** The chart's optional Kyverno policies (`accessRequest.decidedByPolicy.enabled`;
+**Attribution.** The chart's Kyverno policies (always rendered with the feature, never optional;
 Kyverno CEL policies, `policies.kyverno.io/v1` `NamespacedMutatingPolicy` and
 `NamespacedValidatingPolicy` in the requests' namespace, Kyverno >= 1.19, with read-only RBAC on
 accessrequests aggregated into Kyverno's controllers) stamp, in the update that changes the decision, `access.krateo.io/decided-by` (the requesting

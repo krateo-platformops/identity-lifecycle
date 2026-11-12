@@ -241,15 +241,6 @@
           "type": "integer",
           "minimum": 0
         },
-        "decidedByPolicy": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "enabled": {
-              "type": "boolean"
-            }
-          }
-        },
         "hubspot": {
           "type": "object",
           "additionalProperties": false,

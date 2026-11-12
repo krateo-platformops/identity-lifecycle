@@ -6,7 +6,7 @@
 #   - the controller's rights on accessrequests are namespaced, and its Secret reads are get only;
 #   - the intake pods never match the controller Deployment's selector;
 #   - an enabled controller without its Keycloak settings fails the render;
-#   - the decided-by policy renders only on request, as Kyverno CEL policies of its own
+#   - the decided-by policies always render with the feature (no value turns them off), as Kyverno CEL policies of their own
 #     (policies.kyverno.io/v1 NamespacedMutatingPolicy + NamespacedValidatingPolicy) in the
 #     requests' namespace, never a kyverno.io ClusterPolicy, with read-only RBAC for Kyverno.
 set -euo pipefail
@@ -19,7 +19,6 @@ cat > "$tmp/on.yaml" <<'VALUES'
 accessRequest:
   enabled: true
   keycloak: {url: "https://kc.example.com", realm: krateo, clientId: il, clientSecretRef: {namespace: keycloak, name: kc, key: secret}}
-  decidedByPolicy: {enabled: true}
   hubspot: {enabled: true, portalId: "1", formGuid: g, processingConsentText: x, tokenSecretRef: {namespace: hubspot, name: hs-token, key: token}}
   intake:
     enabled: true
@@ -96,8 +95,12 @@ kr=$(by '^kind: ClusterRole$' 'rbac.kyverno.io/aggregate-to-admission-controller
 [ -n "$kr" ] || err "Kyverno's admission controller is not granted accessrequests"
 [ -n "$kr" ] && { grep -q 'verbs: \["get", "list", "watch"\]' "$kr" || err "Kyverno's grant is not read-only"; }
 grep -q 'tenant-namespace-on-login' <<<"$out" && err "the chart renders another policy"
-off=$(helm template t "$tmp/chart" -f "$tmp/on.yaml" --set accessRequest.decidedByPolicy.enabled=false)
-grep -qE '^kind: Namespaced(Mutating|Validating)Policy$|aggregate-to-admission-controller' <<<"$off" && err "the policy renders while off"
+# The policies are not optional: there is no value that turns them off.
+if o=$(helm template t "$tmp/chart" -f "$tmp/on.yaml" --set accessRequest.decidedByPolicy.enabled=false 2>&1); then
+  err "accessRequest.decidedByPolicy was accepted: the decided-by policies must not be switchable off"
+elif ! grep -qF "'decidedByPolicy'" <<<"$o"; then
+  err "refused, but not for decidedByPolicy: $o"
+fi
 
 # Required settings.
 if o=$(helm template t "$tmp/chart" --set accessRequest.enabled=true 2>&1); then
@@ -105,5 +108,5 @@ if o=$(helm template t "$tmp/chart" --set accessRequest.enabled=true 2>&1); then
 elif ! grep -q 'accessRequest.keycloak.url is required' <<<"$o"; then
   err "refused, but not for the Keycloak url: $o"
 fi
-[ "$fail" = 0 ] && echo "ok: access-request chart (off by default, intake create-only, namespaced, get-only Secrets, own selector, policy on request)"
+[ "$fail" = 0 ] && echo "ok: access-request chart (off by default, intake create-only, namespaced, get-only Secrets, own selector, policies always on)"
 exit "$fail"
