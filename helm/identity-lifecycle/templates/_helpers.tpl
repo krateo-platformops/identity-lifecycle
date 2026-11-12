@@ -40,6 +40,7 @@ Required values fail the render when the controller is enabled without them.
   value: "true"
 - name: IDENTITY_LIFECYCLE_AR_NAMESPACE
   value: {{ .namespace | quote }}
+
 - name: IDENTITY_LIFECYCLE_AR_KEYCLOAK_URL
   value: {{ required "accessRequest.keycloak.url is required" .keycloak.url | quote }}
 - name: IDENTITY_LIFECYCLE_AR_KEYCLOAK_REALM

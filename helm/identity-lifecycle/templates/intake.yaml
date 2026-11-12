@@ -2,6 +2,9 @@
 {{- if and .enabled .intake.enabled }}
 {{- $name := include "identity-lifecycle.name" $ }}
 {{- $in := .intake }}
+{{- if not $in.trustedProxies }}
+{{- fail "accessRequest.intake.trustedProxies is required with the intake: the gateway's CIDRs, whose X-Forwarded-For names the client (without them every request is rate-limited as one client)" }}
+{{- end }}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -80,6 +83,12 @@ spec:
               value: {{ $in.ratePerMinute | quote }}
             - name: IDENTITY_LIFECYCLE_INTAKE_BURST
               value: {{ $in.burst | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_GLOBAL_RATE_PER_MINUTE
+              value: {{ $in.globalRatePerMinute | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_GLOBAL_BURST
+              value: {{ $in.globalBurst | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_METRICS_LISTEN
+              value: ":9090"
             - name: IDENTITY_LIFECYCLE_INTAKE_MAX_BODY_BYTES
               value: {{ $in.maxBodyBytes | quote }}
             - name: IDENTITY_LIFECYCLE_INTAKE_TRUSTED_PROXIES
@@ -91,10 +100,16 @@ spec:
               value: /var/run/secrets/hubspot/signing-secret
             - name: IDENTITY_LIFECYCLE_INTAKE_HUBSPOT_ALLOW_V2
               value: {{ $in.hubspotWebhook.allowV2 | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_HUBSPOT_V2_TIMESTAMP_FIELD
+              value: {{ $in.hubspotWebhook.v2TimestampField | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_HUBSPOT_V2_MAX_SKEW
+              value: {{ $in.hubspotWebhook.v2MaxSkew | quote }}
             {{- end }}
           ports:
             - name: http
               containerPort: 8090
+            - name: metrics
+              containerPort: 9090
           readinessProbe:
             httpGet:
               path: /healthz
@@ -138,5 +153,23 @@ spec:
     - name: http
       port: 80
       targetPort: http
+---
+# The intake's counters (rate limits, 503s, filings), on a Service of their own: the public
+# Service above carries only the request routes.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}-intake-metrics
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: intake
+spec:
+  selector:
+    {{- include "identity-lifecycle.intakeSelectorLabels" $ | nindent 4 }}
+  ports:
+    - name: metrics
+      port: 9090
+      targetPort: metrics
 {{- end }}
 {{- end }}

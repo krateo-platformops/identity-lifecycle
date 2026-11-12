@@ -66,6 +66,18 @@ func (l *limiter) allow(ip string) bool {
 	return b.lim.AllowN(now, 1)
 }
 
+// clientKey is the rate-limit key of a request: its client address, an IPv6
+// one cut to its /64 (one host usually holds a whole /64, so per-address
+// keys would let it rotate through 2^64 buckets).
+func clientKey(r *http.Request, trusted []*net.IPNet) string {
+	ip := clientIP(r, trusted)
+	p := net.ParseIP(ip)
+	if p == nil || p.To4() != nil {
+		return ip
+	}
+	return p.Mask(net.CIDRMask(64, 128)).String() + "/64"
+}
+
 // clientIP is the client's address: the peer, or, when the peer is a trusted
 // proxy, the right-most X-Forwarded-For entry that is not a trusted proxy.
 func clientIP(r *http.Request, trusted []*net.IPNet) string {

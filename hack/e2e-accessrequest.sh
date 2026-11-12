@@ -142,11 +142,13 @@ pf idp svc/keycloak 18180 8080
 KC=http://localhost:18180
 waitFor 30 curl -sf -o /dev/null "$KC/realms/master" || { fail "keycloak port-forward"; exit 1; }
 # admin-cli tokens live 60s: a fresh one per call.
+# The password and the token reach curl on stdin, never in its arguments (a process list
+# would show them).
 A() {
   local tok
-  tok=$(curl -sf "$KC/realms/master/protocol/openid-connect/token" -d grant_type=password -d client_id=admin-cli \
-    -d username=admin --data-urlencode "password=$ADMINPW" | jq -r .access_token)
-  curl -sf -H "Authorization: Bearer $tok" -H 'Content-Type: application/json' "$@"
+  tok=$(printf %s "$ADMINPW" | curl -sf "$KC/realms/master/protocol/openid-connect/token" -d grant_type=password \
+    -d client_id=admin-cli -d username=admin --data-urlencode "password@-" | jq -r .access_token)
+  printf 'Authorization: Bearer %s\n' "$tok" | curl -sf -H @- -H 'Content-Type: application/json' "$@"
 }
 kcuser() { A "$KC/admin/realms/krateo/users?username=$1&exact=true" | jq -r '.[0].id // ""'; }
 kcusers() { A "$KC/admin/realms/krateo/users?username=$1&exact=true" | jq -r 'length'; }
@@ -217,6 +219,8 @@ for c in identity-lifecycle-crds identity-lifecycle; do
 done
 kubectl create ns krateo-system >/dev/null 2>&1
 kubectl -n krateo-system create secret generic identity-lifecycle-idp --from-literal=clientSecret="$CS" >/dev/null
+HSSECRET="$(openssl rand -hex 24)"
+kubectl -n krateo-system create secret generic hubspot-signing --from-literal=secret="$HSSECRET" >/dev/null
 helm install il-crds "$W/identity-lifecycle-crds" -n krateo-system --wait > "$W/crds.log" 2>&1 \
   && pass "CRD chart installed" || { fail "CRD chart"; cat "$W/crds.log"; exit 1; }
 cat > "$W/values.yaml" <<EOF
@@ -239,7 +243,17 @@ accessRequest:
     apiUrl: https://hubspot-api.invalid
     processingConsentText: e2e
     tokenSecretRef: {namespace: krateo-system, name: hubspot-private-app-absent, key: token}
-  intake: {enabled: true, ratePerMinute: 600, burst: 100}
+  deciders: {groups: [platform-admins]}
+  intake:
+    enabled: true
+    ratePerMinute: 600
+    burst: 100
+    globalRatePerMinute: 600
+    globalBurst: 100
+    # A port-forward reaches the pod from 127.0.0.1: no proxy is trusted in practice.
+    trustedProxies: [10.0.0.0/8]
+    publicBaseUrl: https://cmp.e2e.invalid
+    hubspotWebhook: {enabled: true, secretName: hubspot-signing, secretKey: secret, allowV2: true}
 EOF
 helm install il "$W/identity-lifecycle" -n krateo-system -f "$W/values.yaml" --wait --timeout 5m > "$W/il.log" 2>&1 \
   && pass "chart installed" || { fail "chart install"; cat "$W/il.log"; diagnose; exit 1; }
@@ -268,9 +282,11 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata: {name: e2e-admin}
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: e2e-admin}
-subjects: [{kind: User, apiGroup: rbac.authorization.k8s.io, name: e2e-admin}]
+subjects: [{kind: User, apiGroup: rbac.authorization.k8s.io, name: e2e-admin}, {kind: User, apiGroup: rbac.authorization.k8s.io, name: e2e-nonadmin}]
 EOF
-decide() { kubectl -n $NS --as e2e-admin patch accessrequest "$1" --type merge -p "{\"spec\":{\"decision\":\"$2\"}}"; }
+# An administrator decides as a member of the decider group platform-admins.
+ADMIN=(--as e2e-admin --as-group platform-admins)
+decide() { kubectl -n $NS "${ADMIN[@]}" patch accessrequest "$1" --type merge -p "{\"spec\":{\"decision\":\"$2\"}}"; }
 
 pf krateo-system svc/identity-lifecycle-intake 18090 80
 IN=http://localhost:18090/request-access/api/v1/requests
@@ -326,12 +342,18 @@ grep -q 'validate.kyverno.svc\|ValidatingPolicy\|denied the request' <<<"$out" &
 out=$(direct direct-stamped e2edirect Pending '{"access.krateo.io/decided-by":"mallory","access.krateo.io/decided-value":"Pending"}')
 grep -q 'filed without' <<<"$out" && pass "Kyverno refuses a stamped create" || fail "stamped create: $out"
 expect "$(kubectl -n $NS get accessrequests -o name | wc -l | tr -d ' ')" 1 "no direct create got through"
+out=$(kubectl -n $NS --as e2e-nonadmin patch accessrequest "$(arname $E_ADA)" --type merge -p '{"spec":{"decision":"Approved"}}' 2>&1)
+grep -q 'only a member of the decider groups' <<<"$out" && pass "Kyverno refuses a decision by a non-decider (RBAC allows the patch)" || fail "non-decider decision: $out"
+CSA_USER=system:serviceaccount:krateo-system:identity-lifecycle-controller
+out=$(kubectl -n $NS --as $CSA_USER get accessrequest "$(arname $E_ADA)" -o json | jq '.spec.decision="Approved"' | kubectl -n $NS --as $CSA_USER replace -f - 2>&1)
+grep -q 'only a member of the decider groups' <<<"$out" && pass "Kyverno refuses a decision by the controller's own ServiceAccount" || fail "SA decision: $out"
+expect "$(ar "$(arname $E_ADA)" '{.spec.decision}')" "Pending" "the request is still Pending"
 out=$(kubectl -n $NS --as e2e-admin annotate accessrequest "$(arname $E_ADA)" access.krateo.io/decided-by=mallory 2>&1)
 grep -q 'change only with the decision' <<<"$out" && pass "Kyverno refuses a stamp without a decision" || fail "forged stamp: $out"
 
 step "8. approve e2eada: stamp, user, group, email"
 R=$(arname $E_ADA)
-kubectl -n $NS --as e2e-admin patch accessrequest "$R" --type merge \
+kubectl -n $NS "${ADMIN[@]}" patch accessrequest "$R" --type merge \
   -p '{"metadata":{"annotations":{"access.krateo.io/decided-by":"mallory"}},"spec":{"decision":"Approved"}}' >/dev/null \
   && pass "approval patched (with a forged decided-by in the same patch)" || fail "approve"
 expect "$(ar "$R" '{.metadata.annotations.access\.krateo\.io/decided-by}/{.metadata.annotations.access\.krateo\.io/decided-value}')" \
@@ -386,6 +408,36 @@ step "12. deletion keeps the Keycloak user"
 kubectl -n $NS --as e2e-admin delete accessrequest "$R" --wait=false >/dev/null
 waitFor 60 sh -c "! kubectl -n $NS get accessrequest $R >/dev/null 2>&1" && pass "the request is gone (finalizer released)" || fail "request still present: $(ar "$R" '{.metadata.finalizers}')"
 expect "$(kcuser e2eada)" "$ID" "the Keycloak user is kept"
+
+step "12b. HubSpot v2 webhook: fresh accepted, stale or no timestamp refused (signed with openssl)"
+HSURL=http://localhost:18090/request-access/api/v1/hubspot
+hsbody() { jq -nc --arg e "$1" --arg u "$2" --arg ts "$3" '{hs_object_id:"4242",firstname:"Hub",lastname:"Spot",email:$e,company:"C",
+  country:"IT",krateo_demo_username:$u,krateo_demo_use_case:"e2e",consent_processing:"true"} + (if $ts == "" then {} else {submitted_at:$ts} end)'; }
+v2post() { # v2post <body>: signs sha256(secret + POST + public URI + body), hex
+  local sig; sig=$( { printf %s "$HSSECRET"; printf 'POSThttps://cmp.e2e.invalid/request-access/api/v1/hubspot'; printf %s "$1"; } | openssl dgst -sha256 -r | cut -d' ' -f1)
+  curl -s -o "$W/resp" -w '%{http_code}' -H 'Content-Type: application/json' -H 'X-HubSpot-Signature-Version: v2' -H "X-HubSpot-Signature: $sig" -d "$1" "$HSURL"
+}
+NOWMS=$(python3 -I -c 'import time; print(int(time.time()*1000))')
+expect "$(v2post "$(hsbody hub@e2e.example.invalid e2ehub "$NOWMS")")" 202 "v2 with a fresh signed timestamp: 202"
+waitFor 15 kubectl -n $NS get accessrequest "$(arname hub@e2e.example.invalid)" && pass "  filed, source $(ar "$(arname hub@e2e.example.invalid)" '{.spec.source}/{.spec.hubspotContactId}')" || fail "  no request"
+expect "$(v2post "$(hsbody stale@e2e.example.invalid e2estale "$((NOWMS-3600000))")")" 401 "v2 replayed an hour later: 401"
+expect "$(v2post "$(hsbody nots@e2e.example.invalid e2ents "")")" 401 "v2 without a signed timestamp: 401"
+expect "$(kubectl -n $NS get accessrequest "$(arname stale@e2e.example.invalid)" "$(arname nots@e2e.example.invalid)" -o name 2>/dev/null | wc -l | tr -d ' ')" 0 "neither refused webhook filed a request"
+
+step "12c. the stored-request cap: 503, counted, and an Event on the quota"
+QN=identity-lifecycle-access-requests
+USED=$(kubectl -n $NS get resourcequota $QN -o jsonpath='{.status.used.count/accessrequests\.identity\.krateo\.io}')
+kubectl -n $NS patch resourcequota $QN --type merge -p "{\"spec\":{\"hard\":{\"count/accessrequests.identity.krateo.io\":\"$USED\"}}}" >/dev/null
+waitFor 30 sh -c "[ \"\$(kubectl -n $NS get resourcequota $QN -o jsonpath='{.status.hard.count/accessrequests\.identity\.krateo\.io}')\" = $USED ]"
+expect "$(post "$(body capped@e2e.example.invalid e2ecapped)")" 503 "the intake answers 503 at the cap"
+pf krateo-system svc/identity-lifecycle-intake-metrics 19090 9090
+waitFor 15 curl -sf -o /dev/null http://localhost:19090/metrics
+curl -sf http://localhost:19090/metrics | grep '^krateo_accessrequest_intake_unavailable_total' | grep 'reason="cap"' | grep -q ' 1$' \
+  && pass "krateo_accessrequest_intake_unavailable_total{reason=cap} counted" || fail "no cap counter: $(curl -sf http://localhost:19090/metrics | grep unavailable)"
+waitFor 60 sh -c "kubectl -n $NS get events --field-selector involvedObject.kind=ResourceQuota,reason=AccessRequestCapReached -o name | grep -q ." \
+  && pass "a Warning AccessRequestCapReached Event on the quota" || fail "no cap Event"
+curl -sf http://localhost:18081/metrics | grep -E '^krateo_accessrequest_(stored|cap) ' | sed 's/^/      /'
+kubectl -n $NS patch resourcequota $QN --type merge -p '{"spec":{"hard":{"count/accessrequests.identity.krateo.io":"200"}}}' >/dev/null
 
 step "13. SMTP sink down: EmailFailed, then recovery"
 kubectl -n mail scale deploy/mailpit --replicas=0 >/dev/null

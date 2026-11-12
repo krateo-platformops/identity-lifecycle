@@ -50,7 +50,7 @@ func TestVerify(t *testing.T) {
 	const base = "https://cmp.example.com"
 	secret := []byte("app-client-secret-for-tests")
 	now := time.UnixMilli(1_800_000_000_000)
-	body := []byte(`{"email":"a@example.com"}`)
+	body := []byte(`{"email":"a@example.com","submitted_at":"` + strconv.FormatInt(now.Add(-2*time.Minute).UnixMilli(), 10) + `"}`)
 	target := PathHubSpot + "?x=%2A"
 
 	req := func(h map[string]string) *http.Request {
@@ -97,5 +97,45 @@ func TestVerify(t *testing.T) {
 	}
 	if err := v.Verify(req(map[string]string{HeaderVersion: "v2", HeaderSignature: v2}), body, nil); err == nil {
 		t.Fatal("an empty secret must verify nothing")
+	}
+}
+
+// TestVerifyV2Freshness: v2 signs the body but has no timestamp, so the
+// signed body must carry one (finding: a v2 replay could revive a deleted
+// request). Fresh is accepted; stale, absent or unparseable is refused.
+func TestVerifyV2Freshness(t *testing.T) {
+	const base = "https://cmp.example.com"
+	secret := []byte("app-client-secret-for-tests")
+	now := time.UnixMilli(1_800_000_000_000)
+	ms := func(d time.Duration) string { return strconv.FormatInt(now.Add(d).UnixMilli(), 10) }
+	v := Verifier{PublicBaseURL: base, AllowV2: true, Now: func() time.Time { return now }}
+	cases := []struct {
+		name string
+		body string
+		v    Verifier
+		want error
+	}{
+		{"fresh, epoch ms string", `{"submitted_at":"` + ms(-3*time.Minute) + `"}`, v, nil},
+		{"fresh, epoch ms number", `{"submitted_at":` + ms(-time.Minute) + `}`, v, nil},
+		{"fresh, RFC 3339", `{"submitted_at":"` + now.Add(-time.Minute).UTC().Format(time.RFC3339) + `"}`, v, nil},
+		{"stale (11 minutes)", `{"submitted_at":"` + ms(-11*time.Minute) + `"}`, v, ErrStale},
+		{"in the future (11 minutes)", `{"submitted_at":"` + ms(11*time.Minute) + `"}`, v, ErrStale},
+		{"no timestamp", `{"email":"a@example.com"}`, v, ErrNoTimestamp},
+		{"unparseable timestamp", `{"submitted_at":"yesterday"}`, v, ErrNoTimestamp},
+		{"not a JSON object", `[1,2]`, v, ErrNoTimestamp},
+		{"configured field and skew", `{"form_time":"` + ms(-25*time.Minute) + `"}`,
+			Verifier{PublicBaseURL: base, AllowV2: true, Now: v.Now, V2TimestampField: "form_time", V2MaxSkew: 30 * time.Minute}, nil},
+		{"the default field is not read when another is configured", `{"submitted_at":"` + ms(0) + `"}`,
+			Verifier{PublicBaseURL: base, AllowV2: true, Now: v.Now, V2TimestampField: "form_time"}, ErrNoTimestamp},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			r := httptest.NewRequest("POST", PathHubSpot, nil)
+			r.Header.Set(HeaderVersion, "v2")
+			r.Header.Set(HeaderSignature, SignV2(secret, "POST", base+PathHubSpot, []byte(c.body)))
+			if err := c.v.Verify(r, []byte(c.body), secret); err != c.want {
+				t.Fatalf("got %v, want %v", err, c.want)
+			}
+		})
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -50,11 +52,13 @@ func newFixture(t *testing.T, mutate ...func(*Config)) *fixture {
 	}
 	f := &fixture{t: t, kube: fake.NewClientBuilder().WithScheme(scheme).Build(), now: time.Now()}
 	cfg := Config{
-		Namespace:     testNS,
-		RatePerMinute: 600,
-		Burst:         100,
-		HubSpotSecret: func() ([]byte, error) { return testSecret, nil },
-		Verifier:      Verifier{PublicBaseURL: testBase, AllowV2: true, Now: func() time.Time { return f.now }},
+		Namespace:           testNS,
+		RatePerMinute:       600,
+		Burst:               100,
+		GlobalRatePerMinute: 600,
+		GlobalBurst:         100,
+		HubSpotSecret:       func() ([]byte, error) { return testSecret, nil },
+		Verifier:            Verifier{PublicBaseURL: testBase, AllowV2: true, Now: func() time.Time { return f.now }},
 	}
 	for _, m := range mutate {
 		m(&cfg)
@@ -345,6 +349,7 @@ func webhookBody() map[string]any {
 		"hs_object_id": json.Number("98765"), "firstname": "Grace", "lastname": "Hopper", "email": "grace@example.com",
 		"company": "Navy", "country": "US", "phone": "", "krateo_demo_username": "grace",
 		"krateo_demo_use_case": "compilers", "consent_processing": "true", "consent_newsletter": false,
+		"submitted_at":        strconv.FormatInt(time.Now().Add(-time.Minute).UnixMilli(), 10),
 		"some_other_property": "ignored",
 	}
 }
@@ -483,5 +488,89 @@ func TestBadUsernameIsRefusedOnBothRoutes(t *testing.T) {
 				t.Fatalf("a bad username created %d request(s)", n)
 			}
 		})
+	}
+}
+
+// A v2 webhook replayed after the freshness window, or without the signed
+// timestamp, creates nothing.
+func TestWebhookV2ReplayIsRefused(t *testing.T) {
+	for name, ts := range map[string]any{
+		"stale (1 hour)": strconv.FormatInt(time.Now().Add(-time.Hour).UnixMilli(), 10),
+		"no timestamp":   nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			b := webhookBody()
+			if ts == nil {
+				delete(b, "submitted_at")
+			} else {
+				b["submitted_at"] = ts
+			}
+			body, _ := json.Marshal(b)
+			h := map[string]string{HeaderVersion: "v2", HeaderSignature: SignV2(testSecret, http.MethodPost, testBase+PathHubSpot, body)}
+			if w := f.post(PathHubSpot, body, h); w.Code != http.StatusUnauthorized {
+				t.Fatalf("want 401, got %d %s", w.Code, w.Body.String())
+			}
+			if len(f.list()) != 0 {
+				t.Fatal("a replayed v2 webhook created a request")
+			}
+		})
+	}
+}
+
+func TestGlobalCapOnTopOfPerClient(t *testing.T) {
+	f := newFixture(t, func(c *Config) { c.RatePerMinute, c.Burst, c.GlobalRatePerMinute, c.GlobalBurst = 60, 50, 1, 3 })
+	codes := []int{}
+	for i := 0; i < 5; i++ {
+		body, _ := json.Marshal(validPortal())
+		r := httptest.NewRequest(http.MethodPost, PathRequests, bytes.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		r.RemoteAddr = net.JoinHostPort("198.51.100."+strconv.Itoa(10+i), "4000") // a new client each time
+		w := httptest.NewRecorder()
+		f.srv.ServeHTTP(w, r)
+		codes = append(codes, w.Code)
+	}
+	if fmt.Sprint(codes) != "[202 202 202 429 429]" {
+		t.Fatalf("five clients against a global burst of 3: got %v", codes)
+	}
+	if n := testutil.ToFloat64(f.srv.Metrics().limited.WithLabelValues("portal", "global")); n != 2 {
+		t.Fatalf("global refusals counted %v, want 2", n)
+	}
+}
+
+func TestIPv6IsKeyedPerSlash64(t *testing.T) {
+	f := newFixture(t, func(c *Config) { c.RatePerMinute, c.Burst = 1, 2 })
+	send := func(peer string) int {
+		body, _ := json.Marshal(validPortal())
+		r := httptest.NewRequest(http.MethodPost, PathRequests, bytes.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		r.RemoteAddr = net.JoinHostPort(peer, "4000")
+		w := httptest.NewRecorder()
+		f.srv.ServeHTTP(w, r)
+		return w.Code
+	}
+	// Three addresses in one /64 share a bucket of 2.
+	got := []int{send("2001:db8:1:2::1"), send("2001:db8:1:2::ffff"), send("2001:db8:1:2:abcd::9")}
+	if fmt.Sprint(got) != "[202 202 429]" {
+		t.Fatalf("one /64: got %v", got)
+	}
+	// Another /64 has its own.
+	if c := send("2001:db8:1:3::1"); c != http.StatusAccepted {
+		t.Fatalf("another /64: got %d", c)
+	}
+}
+
+func TestCapReachedIsCounted(t *testing.T) {
+	gr := schema.GroupResource{Group: accessrequestv1alpha1.Group, Resource: "accessrequests"}
+	f := newFixture(t)
+	f.fail = kerrors.NewForbidden(gr, "ar-x", errString("exceeded quota: identity-lifecycle-access-requests"))
+	var warned []string
+	f.srv.SetWarn(func(msg string, _ ...any) { warned = append(warned, msg) })
+	f.post(PathRequests, validPortal(), nil)
+	if n := testutil.ToFloat64(f.srv.Metrics().unavailable.WithLabelValues("portal", "cap")); n != 1 {
+		t.Fatalf("cap 503 counted %v, want 1", n)
+	}
+	if len(warned) != 1 || !strings.Contains(warned[0], "cap is reached") {
+		t.Fatalf("want one WARN naming the cap, got %v", warned)
 	}
 }

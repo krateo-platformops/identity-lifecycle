@@ -155,7 +155,17 @@ updates, so the stamp is history: the controller acts on a decision only when `d
 is the current `spec.decision` and `decided-by` is set (else Ready `DecisionNotAttributed` or
 `DecisionStampStale`, and nothing is done), and copies the decider to `status.decidedBy`. The
 same policy refuses a request filed stamped or not `Pending`, and an update that changes the
-stamp without changing the decision.
+stamp without changing the decision. **Who decides:** only a member of
+`accessRequest.deciders.groups` (default `platform-admins`) or a user listed in
+`accessRequest.deciders.users` may change `spec.decision`; a ServiceAccount never may, the
+controller's own included, whatever RBAC allows. The controller also ignores a stamp naming a
+ServiceAccount (Ready `DecisionByServiceAccount`).
+
+**A decision changed mid-pass.** After each provisioning step the controller re-reads the
+decision from the apiserver's answer; if it is no longer an attributed approval, the remaining
+steps are not sent, and `ProvisioningInterrupted=True` (reason `DecisionWithdrawn`) says what was
+done: a user already created is left as is, identifiable by its `krateo-access-request-uid`
+attribute.
 
 **On an approval**, in order, each step persisted in the status from the answer of its own
 write before the next one is sent (a failed step is retried with backoff, never redoing the
@@ -238,6 +248,14 @@ audit record (see [Audit trail](#audit-trail)), `cause_ref` = the `AccessRequest
   `X-HubSpot-Signature` v2 (`accessRequest.intake.hubspotWebhook.allowV2`), with the HubSpot
   app's client secret mounted from a Secret. The signed URI is
   `accessRequest.intake.publicBaseUrl` + the request target: the gateway must not rewrite it.
+  v2 has no timestamp, so a v2 request must carry its freshness **in the signed body**: the key
+  `accessRequest.intake.hubspotWebhook.v2TimestampField` (default `submitted_at`), epoch
+  milliseconds or RFC 3339, within `v2MaxSkew` (default 10m) of now; a v2 request without it, or
+  outside it, is refused (`401`), so a captured request cannot be replayed later (it could
+  otherwise revive a deleted request). **HubSpot workflow setting:** in the "Send a webhook"
+  action's customized body, add the key `submitted_at` mapped to the contact property *Recent
+  conversion date* (the form-submission time). A webhook retried by HubSpot after the window is
+  refused too.
 
 A valid request, a duplicate (one request per email address while it exists, see
 [below](#one-request-per-email-address): the request's name is derived from it, so a second
@@ -245,8 +263,19 @@ submission changes nothing) and a filled honeypot field (`website`) all
 get the same `202` body; a validation failure gets `400` with the invalid field names only.
 The username rules (`internal/naming`: `plumbing/usernames.Check`, which covers the form authn issues and the reserved names, plus the tenant cap of 3 to 56 characters as a DNS label) are the only gate on a username's shape, because authn checks only that a name is not reserved. They are applied at three layers: on both intake routes before anything is created; by the CRD's validation (length and pattern), so a direct create cannot bypass the intake; and again by the controller at approval, before it creates a user (a refused name is `Conflict` / `InvalidUsername`, with nothing written);
 whether a name is taken is decided only at approval, so the intake reveals nothing. A
-ResourceQuota (`accessRequest.maxStoredRequests`) caps the stored requests (`503` past it),
-and a per-client token bucket backs the gateway's rate limit (`429`).
+ResourceQuota (`accessRequest.maxStoredRequests`) caps the stored requests (`503` past it).
+Rate limits back the gateway's (`429`): a token bucket per client (an IPv6 client keyed by its
+/64), and a global one across all clients (`globalRatePerMinute`, `globalBurst`) that a client
+draws only after passing its own. `accessRequest.intake.trustedProxies` (the gateway's CIDRs) is
+required: the render fails without it, since every request would otherwise share one bucket.
+
+**Visible when it bites:** the intake serves `krateo_accessrequest_intake_rate_limited_total
+{route,bucket}`, `krateo_accessrequest_intake_unavailable_total{route,reason}` (`reason="cap"`
+when the quota is full) and `krateo_accessrequest_intake_filed_total{route}` on its metrics
+Service (`<release>-intake-metrics:9090`, never routed publicly), and logs a WARN at the cap. The
+controller exports `krateo_accessrequest_stored` and `krateo_accessrequest_cap` and records a
+Warning Event `AccessRequestCapReached` on the ResourceQuota when it fills (a Normal
+`AccessRequestCapRelieved` when it has room again).
 
 ### One request per email address
 

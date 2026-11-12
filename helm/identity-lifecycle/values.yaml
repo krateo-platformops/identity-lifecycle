@@ -98,6 +98,11 @@ accessRequest:
   # the update that changes spec.decision, and a NamespacedValidatingPolicy refusing a forged or
   # missing stamp, plus read-only RBAC on accessrequests for Kyverno's controllers. Without them
   # the controller would trust annotations anyone with patch could write.
+  # Who may change spec.decision (enforced by the NamespacedValidatingPolicy): members of these
+  # groups, or these users. A ServiceAccount never decides, whatever the lists say.
+  deciders:
+    groups: [platform-admins]
+    users: []
   # The HubSpot copy (Krateo is the source of truth; a HubSpot outage never blocks a request).
   hubspot:
     enabled: false
@@ -124,9 +129,16 @@ accessRequest:
     # Scheme and host the HubSpot webhook is sent to (its signature covers the public URI).
     publicBaseUrl: ""
     # CIDRs of the gateway, whose X-Forwarded-For names the client for the per-IP limit.
+    # REQUIRED with the intake: without them every request shares the gateway's own address,
+    # so the per-client limit would be one bucket for everyone (the render fails).
     trustedProxies: []
+    # Per client (an IPv6 client is keyed by its /64).
     ratePerMinute: 10
     burst: 5
+    # Across every client, on top of the per-client limit: the filing rate whatever the
+    # number of addresses.
+    globalRatePerMinute: 10
+    globalBurst: 20
     maxBodyBytes: 16384
     # The HubSpot workflow webhook. Its signing secret (the HubSpot app's client secret) is a
     # Secret in the release namespace, mounted read-only into the intake.
@@ -135,6 +147,11 @@ accessRequest:
       secretName: ""
       secretKey: ""
       allowV2: true
+      # v2 has no timestamp, so a v2 request must carry one in its signed body: this key of
+      # the workflow's customized body, mapped to the contact's last form-submission time
+      # (epoch ms or RFC 3339), within v2MaxSkew of now. A v2 request without it is refused.
+      v2TimestampField: submitted_at
+      v2MaxSkew: 10m
     resources:
       requests:
         cpu: 20m

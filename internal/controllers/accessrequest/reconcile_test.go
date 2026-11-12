@@ -935,3 +935,69 @@ func TestAdoptionIsBoundToThisRequest(t *testing.T) {
 		}
 	})
 }
+
+// TestServiceAccountStampIsIgnored: a decided-by naming a ServiceAccount is
+// never a decision (the policy refuses it; the controller does too).
+func TestServiceAccountStampIsIgnored(t *testing.T) {
+	h := newHarness(t, nil, nil, withoutHubSpot)
+	h.reconcile()
+	h.redecide(accessrequestv1alpha1.DecisionApproved)
+	h.annotate(accessrequestv1alpha1.AnnotationDecidedBy, "system:serviceaccount:krateo-system:identity-lifecycle-controller")
+	h.annotate(accessrequestv1alpha1.AnnotationDecidedValue, accessrequestv1alpha1.DecisionApproved)
+	h.reconcile()
+	cr := h.get()
+	if c := cr.GetCondition(commonv1.TypeReady); c.Reason != accessrequestv1alpha1.ReasonDecisionByServiceAccount {
+		t.Fatalf("want Ready DecisionByServiceAccount, got %s %q", c.Reason, c.Message)
+	}
+	if h.keycloakWrites()+h.fk.Calls(idptest.CallLookupUser) != 0 || cr.Status.DecidedBy != "" {
+		t.Fatal("a ServiceAccount stamp must not act")
+	}
+}
+
+// flipOnCreate rejects the request (as a stamped administrator) right after
+// Keycloak created the user: the decision is withdrawn mid-pass.
+type flipOnCreate struct {
+	idp.AccessGateway
+	h *harness
+}
+
+func (g flipOnCreate) CreateUser(ctx context.Context, u idp.NewUser) (string, idp.Write, error) {
+	id, w, err := g.AccessGateway.CreateUser(ctx, u)
+	cr := &accessrequestv1alpha1.AccessRequest{}
+	if gerr := g.h.kube.Get(ctx, g.h.key, cr); gerr != nil {
+		g.h.t.Errorf("get: %v", gerr)
+	}
+	cr.Spec.Decision = accessrequestv1alpha1.DecisionRejected
+	cr.Annotations[accessrequestv1alpha1.AnnotationDecidedValue] = accessrequestv1alpha1.DecisionRejected
+	if uerr := g.h.kube.Update(ctx, cr); uerr != nil {
+		g.h.t.Errorf("flip: %v", uerr)
+	}
+	return id, w, err
+}
+
+func TestDecisionWithdrawnDuringTheCreateStopsTheRest(t *testing.T) {
+	h := newHarness(t, nil, nil, withoutHubSpot)
+	inner := h.c.newGateway
+	h.c.newGateway = func(o idp.KeycloakOpts) idp.AccessGateway { return flipOnCreate{inner(o), h} }
+	h.reconcile()
+	h.decide(accessrequestv1alpha1.DecisionApproved, true)
+	h.reconcile()
+	cr := h.get()
+	if h.fk.Calls(idptest.CallJoin) != 0 || h.fk.Calls(idptest.CallActions) != 0 {
+		t.Fatalf("a withdrawn decision must stop the join and the email: %d joins, %d emails",
+			h.fk.Calls(idptest.CallJoin), h.fk.Calls(idptest.CallActions))
+	}
+	id := h.fk.UserID("ada")
+	if id == "" || cr.Status.KeycloakUserID != id {
+		t.Fatalf("the user created is left as is and recorded: keycloak %q, status %q", id, cr.Status.KeycloakUserID)
+	}
+	c := cr.GetCondition(accessrequestv1alpha1.TypeProvisioningInterrupted)
+	if c.Status != metav1.ConditionTrue || c.Reason != accessrequestv1alpha1.ReasonDecisionWithdrawn ||
+		!strings.Contains(c.Message, id) || !strings.Contains(c.Message, AttributeAccessRequestUID+"="+testUID) {
+		t.Fatalf("want ProvisioningInterrupted naming the user and its UID attribute, got %s %s %q", c.Status, c.Reason, c.Message)
+	}
+	h.reconcile()
+	if cr = h.get(); cr.Status.Phase != accessrequestv1alpha1.PhaseRejected || h.fk.Calls(idptest.CallActions) != 0 {
+		t.Fatalf("the next pass is the rejection, still no email: %q", cr.Status.Phase)
+	}
+}

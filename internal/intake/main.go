@@ -33,10 +33,15 @@ func Main(args []string, build string) int {
 	maxBody := fs.Int("max-body-bytes", env.Int(envPrefix+"MAX_BODY_BYTES", 16<<10), "Largest request body accepted.")
 	perMinute := fs.Int("rate-per-minute", env.Int(envPrefix+"RATE_PER_MINUTE", 10), "Requests per minute per client IP (defence in depth; the gateway limits first).")
 	burst := fs.Int("burst", env.Int(envPrefix+"BURST", 5), "Burst per client IP.")
+	globalPerMinute := fs.Int("global-rate-per-minute", env.Int(envPrefix+"GLOBAL_RATE_PER_MINUTE", 10), "Requests per minute across all clients, on top of the per-client limit.")
+	globalBurst := fs.Int("global-burst", env.Int(envPrefix+"GLOBAL_BURST", 20), "Burst across all clients.")
+	metricsListen := fs.String("metrics-listen", env.String(envPrefix+"METRICS_LISTEN", ":9090"), "Address of the metrics listener (never routed publicly).")
 	trusted := fs.String("trusted-proxies", env.String(envPrefix+"TRUSTED_PROXIES", ""), "Comma-separated CIDRs whose X-Forwarded-For is believed (the gateway's).")
 	publicBase := fs.String("public-base-url", env.String(envPrefix+"PUBLIC_BASE_URL", ""), "Scheme and host HubSpot sends the webhook to, e.g. https://cmp.example.com (the signed URI).")
 	secretFile := fs.String("hubspot-secret-file", env.String(envPrefix+"HUBSPOT_SECRET_FILE", ""), "File holding the HubSpot app's client secret (the webhook signing secret); empty disables the webhook.")
-	allowV2 := fs.Bool("hubspot-allow-v2", env.Bool(envPrefix+"HUBSPOT_ALLOW_V2", true), "Accept HubSpot v2 signatures (workflow webhooks) on requests without a v3 signature.")
+	allowV2 := fs.Bool("hubspot-allow-v2", env.Bool(envPrefix+"HUBSPOT_ALLOW_V2", true), "Accept HubSpot v2 signatures (workflow webhooks) on requests without a v3 signature; they must carry a fresh signed timestamp.")
+	v2Field := fs.String("hubspot-v2-timestamp-field", env.String(envPrefix+"HUBSPOT_V2_TIMESTAMP_FIELD", DefaultV2TimestampField), "Body key of a v2 request's signed timestamp (epoch ms or RFC 3339).")
+	v2Skew := fs.Duration("hubspot-v2-max-skew", env.Duration(envPrefix+"HUBSPOT_V2_MAX_SKEW", DefaultV2MaxSkew), "How far a v2 request's signed timestamp may be from now.")
 	debug := fs.Bool("debug", env.Bool(envPrefix+"DEBUG", false), "Debug logging.")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -89,14 +94,24 @@ func Main(args []string, build string) int {
 	}
 
 	srv := New(Config{
-		Namespace:      *namespace,
-		MaxBodyBytes:   int64(*maxBody),
-		RatePerMinute:  float64(*perMinute),
-		Burst:          *burst,
-		TrustedProxies: nets,
-		HubSpotSecret:  secret,
-		Verifier:       Verifier{PublicBaseURL: *publicBase, AllowV2: *allowV2},
+		Namespace:           *namespace,
+		MaxBodyBytes:        int64(*maxBody),
+		RatePerMinute:       float64(*perMinute),
+		Burst:               *burst,
+		GlobalRatePerMinute: float64(*globalPerMinute),
+		GlobalBurst:         *globalBurst,
+		TrustedProxies:      nets,
+		HubSpotSecret:       secret,
+		Verifier:            Verifier{PublicBaseURL: *publicBase, AllowV2: *allowV2, V2TimestampField: *v2Field, V2MaxSkew: *v2Skew},
 	}, kube, func(msg string, kv ...any) { logger.Info(msg, kv...) })
+	srv.SetWarn(func(msg string, kv ...any) { logger.Warn(msg, kv...) })
+
+	ms := &http.Server{Addr: *metricsListen, Handler: srv.Metrics().Handler(), ReadHeaderTimeout: 5 * time.Second}
+	go func() {
+		if err := ms.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logger.Error("Metrics listener failed", "error", err.Error())
+		}
+	}()
 
 	hs := &http.Server{
 		Addr:              *listen,
@@ -114,6 +129,7 @@ func Main(args []string, build string) int {
 		sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		_ = hs.Shutdown(sctx)
+		_ = ms.Shutdown(sctx)
 	}()
 	logger.Info(fmt.Sprintf("Starting the access-request intake (%s)", build),
 		"listen", *listen, "namespace", *namespace, "hubspotWebhook", secret != nil)

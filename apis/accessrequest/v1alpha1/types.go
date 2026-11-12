@@ -80,6 +80,11 @@ const (
 	// request never acts on another, and the availability check at approval
 	// decides.
 	TypeDuplicateUsername prv1.ConditionType = "DuplicateUsername"
+
+	// TypeProvisioningInterrupted: True when the decision changed while the
+	// controller was provisioning, so the remaining steps were not sent. The
+	// message says what was done (a user created is left as is).
+	TypeProvisioningInterrupted prv1.ConditionType = "ProvisioningInterrupted"
 )
 
 // Reasons of the Ready and HubSpotSynced conditions.
@@ -87,7 +92,10 @@ const (
 	ReasonAwaitingDecision      prv1.ConditionReason = "AwaitingDecision"
 	ReasonDecisionNotAttributed prv1.ConditionReason = "DecisionNotAttributed"
 	ReasonDecisionStampStale    prv1.ConditionReason = "DecisionStampStale"
-	ReasonKeycloakUserMismatch  prv1.ConditionReason = "KeycloakUserMismatch"
+	// ReasonDecisionByServiceAccount: the stamp names a ServiceAccount, which
+	// never decides (the policy refuses it too; this is defence in depth).
+	ReasonDecisionByServiceAccount prv1.ConditionReason = "DecisionByServiceAccount"
+	ReasonKeycloakUserMismatch     prv1.ConditionReason = "KeycloakUserMismatch"
 	// ReasonEmailFailed: the identity provider answered the set-password
 	// email with anything but 204 (or did not answer); the message carries
 	// the HTTP status. Retried with backoff.
@@ -103,6 +111,8 @@ const (
 	ReasonHubSpotSynced  prv1.ConditionReason = "Synced"
 	ReasonHubSpotPending prv1.ConditionReason = "Pending"
 	ReasonHubSpotFailed  prv1.ConditionReason = "Failed"
+
+	ReasonDecisionWithdrawn prv1.ConditionReason = "DecisionWithdrawn"
 
 	ReasonDuplicateUsername prv1.ConditionReason = "OtherRequestsAskForIt"
 	ReasonUniqueUsername    prv1.ConditionReason = "NoOtherRequest"

@@ -48,6 +48,10 @@ spec:
             {{- with .Values.accessRequest }}
             {{- if .enabled }}
             {{- include "identity-lifecycle.accessRequestEnv" . | nindent 12 }}
+            {{- if gt (int .maxStoredRequests) 0 }}
+            - name: IDENTITY_LIFECYCLE_AR_QUOTA_NAME
+              value: {{ printf "%s-access-requests" (include "identity-lifecycle.name" $) | quote }}
+            {{- end }}
             {{- end }}
             {{- end }}
             {{- range .Values.extraEnv }}

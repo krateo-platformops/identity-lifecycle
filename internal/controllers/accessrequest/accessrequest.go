@@ -15,6 +15,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -61,13 +62,14 @@ const ClaimAnnotation = "authn.krateo.io/claim"
 
 // Event reasons and actions.
 const (
-	reasonUserCreated   plumbingevent.Reason = "IdentityProviderUserCreated"
-	reasonUserAdopted   plumbingevent.Reason = "IdentityProviderUserAdopted"
-	reasonGroupJoined   plumbingevent.Reason = "IdentityProviderGroupJoined"
-	reasonEmailQueued   plumbingevent.Reason = "SetPasswordEmailQueued"
-	reasonUsernameTaken plumbingevent.Reason = "UsernameTaken"
-	reasonUserMismatch  plumbingevent.Reason = "IdentityProviderUserMismatch"
-	reasonEmailFailed   plumbingevent.Reason = "SetPasswordEmailFailed"
+	reasonUserCreated             plumbingevent.Reason = "IdentityProviderUserCreated"
+	reasonUserAdopted             plumbingevent.Reason = "IdentityProviderUserAdopted"
+	reasonGroupJoined             plumbingevent.Reason = "IdentityProviderGroupJoined"
+	reasonEmailQueued             plumbingevent.Reason = "SetPasswordEmailQueued"
+	reasonUsernameTaken           plumbingevent.Reason = "UsernameTaken"
+	reasonUserMismatch            plumbingevent.Reason = "IdentityProviderUserMismatch"
+	reasonProvisioningInterrupted plumbingevent.Reason = "ProvisioningInterrupted"
+	reasonEmailFailed             plumbingevent.Reason = "SetPasswordEmailFailed"
 
 	actionCreateUser plumbingevent.Action = "CreateUser"
 	actionJoinGroup  plumbingevent.Action = "JoinGroup"
@@ -96,6 +98,10 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 
 	c := newConnector(mgr.GetClient(), mgr.GetAPIReader(), *o.AccessRequest, log, plumbingevent.NewAPIRecorder(recorder), o.Audit, o.Excluded)
 	if c.emails, err = newEmailFailures(o.MeterProvider); err != nil {
+		return err
+	}
+	if c.cap, err = newCapWatch(mgr.GetAPIReader(), plumbingevent.NewAPIRecorder(recorder),
+		o.AccessRequest.Namespace, o.AccessRequest.QuotaName, o.MeterProvider); err != nil {
 		return err
 	}
 	r := reconciler.NewReconciler(mgr,
@@ -153,6 +159,7 @@ type connector struct {
 	tracer   trace.Tracer
 	now      func() time.Time
 	emails   *emailFailures
+	cap      *capWatch
 
 	// newGateway and hubspot are replaced by tests.
 	newGateway func(idp.KeycloakOpts) idp.AccessGateway
@@ -213,6 +220,7 @@ func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconcile
 		audit:      c.audit,
 		excluded:   c.excluded,
 		emails:     c.emails,
+		cap:        c.cap,
 		tracer:     c.tracer,
 		now:        c.now,
 	}, nil
@@ -253,6 +261,7 @@ type external struct {
 	tracer     trace.Tracer
 	now        func() time.Time
 	emails     *emailFailures
+	cap        *capWatch
 
 	plan plan
 	// observed is the status Observe computed. The runtime's finalizer
@@ -284,6 +293,7 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 		cr.SetConditions(commonv1.Deleting())
 		return reconciler.ExternalObservation{ResourceExists: false}, nil
 	}
+	e.cap.check(ctx)
 	e.plan = plan{}
 	now := e.now()
 	st := &cr.Status
@@ -365,6 +375,9 @@ func decisionStamp(cr *accessrequestv1alpha1.AccessRequest) (by string, ok bool,
 		return "", false, notReady(accessrequestv1alpha1.ReasonDecisionNotAttributed, fmt.Sprintf(
 			"decision %s carries no %s and %s stamp (set server-side by the update that sets the decision); not acted on",
 			cr.Spec.Decision, accessrequestv1alpha1.AnnotationDecidedBy, accessrequestv1alpha1.AnnotationDecidedValue))
+	case strings.HasPrefix(by, "system:serviceaccount:"):
+		return "", false, notReady(accessrequestv1alpha1.ReasonDecisionByServiceAccount, fmt.Sprintf(
+			"the decision %s is stamped by a ServiceAccount (%s), which never decides; not acted on", cr.Spec.Decision, by))
 	case value != cr.Spec.Decision:
 		return "", false, notReady(accessrequestv1alpha1.ReasonDecisionStampStale, fmt.Sprintf(
 			"the stamp attributes decision %s, not the current %s (the decision changed without the server-side stamp); not acted on",
@@ -503,6 +516,9 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 		e.log.Info("Adopted the identity-provider user this request created", "userId", p.adopt)
 		e.rec.Event(cr, plumbingevent.Normal(reasonUserAdopted, actionCreateUser,
 			fmt.Sprintf("adopted identity-provider user %q, created by this request on an earlier pass", cr.Spec.Username)))
+		if e.withdrawn(cr, "adopting the user") {
+			return nil
+		}
 	}
 	if p.createUser {
 		created, err := e.createUser(ctx, cr)
@@ -512,10 +528,16 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 		if !created {
 			return nil // the name was taken in between: Conflict, nothing else written
 		}
+		if e.withdrawn(cr, "creating the user") {
+			return nil
+		}
 	}
 	if p.join {
 		if err := e.join(ctx, cr); err != nil {
 			return err
+		}
+		if e.withdrawn(cr, "adding the user to the group") {
+			return nil
 		}
 	}
 	if p.email {
@@ -525,6 +547,29 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 	}
 	e.syncHubSpot(ctx, cr)
 	return nil
+}
+
+// withdrawn reports whether the decision this pass acts on is gone: after a
+// step's persist, cr holds the request as the apiserver does (a status write
+// answers with the whole object, and a conflict reloads it), so a decision an
+// administrator changed or withdrew during the step shows here. The steps left
+// are then not sent; what was done stays as it is, and is surfaced: a user
+// created stays, identifiable by its krateo-access-request-uid attribute.
+func (e *external) withdrawn(cr *accessrequestv1alpha1.AccessRequest, after string) bool {
+	if _, ok, _ := decisionStamp(cr); ok && cr.Spec.Decision == accessrequestv1alpha1.DecisionApproved {
+		return false
+	}
+	msg := fmt.Sprintf("the decision changed to %s while provisioning; stopped after %s, nothing further sent", cr.Spec.Decision, after)
+	if id := cr.Status.KeycloakUserID; id != "" {
+		msg += fmt.Sprintf("; the identity-provider user %s (attribute %s=%s) is left as created", id, AttributeAccessRequestUID, cr.UID)
+	}
+	cr.SetConditions(commonv1.Condition{
+		Type: accessrequestv1alpha1.TypeProvisioningInterrupted, Status: metav1.ConditionTrue,
+		LastTransitionTime: metav1.Now(), Reason: accessrequestv1alpha1.ReasonDecisionWithdrawn, Message: msg,
+	})
+	e.log.Info("Decision withdrawn while provisioning; remaining steps not sent", "after", after, "keycloakUserId", cr.Status.KeycloakUserID)
+	e.rec.Event(cr, plumbingevent.Warning(reasonProvisioningInterrupted, actionCreateUser, errors.New(msg)))
+	return true
 }
 
 // Delete is never called (Observe reports no external resource on deletion):

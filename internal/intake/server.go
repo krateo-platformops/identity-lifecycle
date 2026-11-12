@@ -27,6 +27,7 @@ import (
 	"time"
 
 	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
+	"golang.org/x/time/rate"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -66,6 +67,11 @@ type Config struct {
 	// RatePerMinute and Burst size the per-client token bucket.
 	RatePerMinute float64
 	Burst         int
+	// GlobalRatePerMinute and GlobalBurst size one bucket shared by every
+	// client, on top of the per-client ones: the filing rate a botnet can
+	// reach whatever its addresses.
+	GlobalRatePerMinute float64
+	GlobalBurst         int
 	// TrustedProxies are the CIDRs whose X-Forwarded-For is believed.
 	TrustedProxies []*net.IPNet
 	// Rules are the static username rules.
@@ -80,11 +86,17 @@ type Config struct {
 
 // A Server is the intake's HTTP handler.
 type Server struct {
-	cfg    Config
-	create Creator
-	lim    *limiter
-	log    func(msg string, kv ...any)
+	cfg     Config
+	create  Creator
+	lim     *limiter
+	global  *rate.Limiter
+	metrics *Metrics
+	log     func(msg string, kv ...any)
+	warn    func(msg string, kv ...any)
 }
+
+// SetWarn sets the WARN-level logger (the info logger when unset).
+func (s *Server) SetWarn(f func(msg string, kv ...any)) { s.warn = f }
 
 // New returns the intake handler.
 func New(cfg Config, create Creator, log func(msg string, kv ...any)) *Server {
@@ -97,13 +109,39 @@ func New(cfg Config, create Creator, log func(msg string, kv ...any)) *Server {
 	if cfg.Burst <= 0 {
 		cfg.Burst = 5
 	}
+	if cfg.GlobalRatePerMinute <= 0 {
+		cfg.GlobalRatePerMinute = 10
+	}
+	if cfg.GlobalBurst <= 0 {
+		cfg.GlobalBurst = 20
+	}
 	if cfg.Rules == nil {
 		cfg.Rules = DefaultUsernameRules
 	}
 	if log == nil {
 		log = func(string, ...any) {}
 	}
-	return &Server{cfg: cfg, create: create, lim: newLimiter(cfg.RatePerMinute, cfg.Burst), log: log}
+	return &Server{
+		cfg: cfg, create: create, lim: newLimiter(cfg.RatePerMinute, cfg.Burst),
+		global:  rate.NewLimiter(rate.Limit(cfg.GlobalRatePerMinute/60), cfg.GlobalBurst),
+		metrics: NewMetrics(), log: log,
+	}
+}
+
+// Metrics are the intake's counters, served by Handler on the metrics port.
+func (s *Server) Metrics() *Metrics { return s.metrics }
+
+// route is the metrics label of a path.
+func route(path string) string {
+	switch path {
+	case PathRequests:
+		return "portal"
+	case PathHubSpot:
+		return "hubspot"
+	case PathHealth:
+		return "health"
+	}
+	return "other"
 }
 
 // ServeHTTP implements http.Handler.
@@ -149,8 +187,17 @@ func (s *Server) guard(w http.ResponseWriter, r *http.Request, next func(http.Re
 		s.reply(w, http.StatusMethodNotAllowed, bodyMethod)
 		return
 	}
-	if !s.lim.allow(clientIP(r, s.cfg.TrustedProxies)) {
+	if !s.lim.allow(clientKey(r, s.cfg.TrustedProxies)) {
 		w.Header().Set("Retry-After", "60")
+		s.metrics.limited.WithLabelValues(route(r.URL.Path), "client").Inc()
+		s.reply(w, http.StatusTooManyRequests, bodyRateLimited)
+		return
+	}
+	// The global bucket is drawn only by a request that passed its own
+	// client's: one client cannot drain it for everyone.
+	if !s.global.Allow() {
+		w.Header().Set("Retry-After", "60")
+		s.metrics.limited.WithLabelValues(route(r.URL.Path), "global").Inc()
 		s.reply(w, http.StatusTooManyRequests, bodyRateLimited)
 		return
 	}
@@ -319,17 +366,22 @@ func (s *Server) file(ctx context.Context, w http.ResponseWriter, f Fields, sour
 	err := s.create.Create(ctx, ar)
 	switch {
 	case err == nil:
+		s.metrics.filed.WithLabelValues(route).Inc()
 		s.log("Intake: request filed", "route", route)
 		s.reply(w, http.StatusAccepted, bodyAccepted)
 	case kerrors.IsAlreadyExists(err):
 		s.log("Intake: duplicate request; nothing changed", "route", route)
 		s.reply(w, http.StatusAccepted, bodyAccepted)
 	case kerrors.IsForbidden(err) && strings.Contains(err.Error(), "exceeded quota"):
-		s.log("Intake: the request cap is reached", "route", route)
+		// Visible: a WARN line, krateo_accessrequest_intake_unavailable_total
+		// {reason="cap"}, and the controller's Event on the ResourceQuota.
+		s.metrics.unavailable.WithLabelValues(route, "cap").Inc()
+		s.logWarn("Intake: the request cap is reached; requests are refused with 503", "route", route)
 		s.reply(w, http.StatusServiceUnavailable, bodyUnavailable)
 	default:
 		// The apiserver's text may echo the request: log the class only.
-		s.log("Intake: cannot file the request", "route", route, "status", statusCode(err))
+		s.metrics.unavailable.WithLabelValues(route, "apiserver").Inc()
+		s.logWarn("Intake: cannot file the request", "route", route, "status", statusCode(err))
 		s.reply(w, http.StatusServiceUnavailable, bodyUnavailable)
 	}
 }
@@ -348,6 +400,14 @@ func (s *Server) invalid(w http.ResponseWriter, fields []string) {
 		Fields []string `json:"fields"`
 	}{"invalid request", fields})
 	s.reply(w, http.StatusBadRequest, append(b, '\n'))
+}
+
+func (s *Server) logWarn(msg string, kv ...any) {
+	if s.warn != nil {
+		s.warn(msg, kv...)
+		return
+	}
+	s.log(msg, kv...)
 }
 
 func (s *Server) reply(w http.ResponseWriter, code int, body []byte) {

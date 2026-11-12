@@ -50,6 +50,9 @@ type SetupOptions struct {
 type AccessRequestOptions struct {
 	// Namespace is the one namespace AccessRequests are reconciled in.
 	Namespace string
+	// QuotaName is the ResourceQuota capping the stored requests in it (""
+	// when there is none): read to export the cap and Event when it fills.
+	QuotaName string
 
 	// Keycloak admin API: base URL, realm, the manage-users client and its
 	// secret, the same client the other controllers use.

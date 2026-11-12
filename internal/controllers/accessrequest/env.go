@@ -28,6 +28,7 @@ func OptionsFromEnv() (*option.AccessRequestOptions, error) {
 	}
 	o := &option.AccessRequestOptions{
 		Namespace:        env.String(arEnv+"NAMESPACE", "krateo-access-requests"),
+		QuotaName:        env.String(arEnv+"QUOTA_NAME", ""),
 		KeycloakBaseURL:  env.String(arEnv+"KEYCLOAK_URL", ""),
 		KeycloakRealm:    env.String(arEnv+"KEYCLOAK_REALM", ""),
 		KeycloakClient:   env.String(arEnv+"KEYCLOAK_CLIENT_ID", ""),

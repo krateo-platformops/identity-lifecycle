@@ -23,6 +23,7 @@ accessRequest:
   intake:
     enabled: true
     publicBaseUrl: https://cmp.example.com
+    trustedProxies: [10.0.0.0/8]
     hubspotWebhook: {enabled: true, secretName: hs, secretKey: k}
 VALUES
 fail=0
@@ -90,6 +91,9 @@ if [ -n "$vpol" ]; then
   grep -q 'validationActions: \[Deny\]' "$vpol" || err "the validation does not deny"
   grep -q 'operations: \["CREATE", "UPDATE"\]' "$vpol" || err "the validation is not on CREATE and UPDATE"
   [ "$(grep -c 'decided-value' "$vpol")" -ge 3 ] || err "decided-value is not guarded"
+  grep -q 'expression: "\[\\"platform-admins\\"\]"' "$vpol" || err "the decider groups default is not [platform-admins]"
+  grep -q "startsWith('system:serviceaccount:')" "$vpol" || err "a ServiceAccount is not refused as a decider"
+  grep -q 'variables.isDecider' "$vpol" || err "the decision change is not limited to deciders"
 fi
 kr=$(by '^kind: ClusterRole$' 'rbac.kyverno.io/aggregate-to-admission-controller: "true"')
 [ -n "$kr" ] || err "Kyverno's admission controller is not granted accessrequests"
@@ -100,6 +104,31 @@ if o=$(helm template t "$tmp/chart" -f "$tmp/on.yaml" --set accessRequest.decide
   err "accessRequest.decidedByPolicy was accepted: the decided-by policies must not be switchable off"
 elif ! grep -qF "'decidedByPolicy'" <<<"$o"; then
   err "refused, but not for decidedByPolicy: $o"
+fi
+
+# The intake needs the gateway's CIDRs: without them the render fails.
+if o=$(helm template t "$tmp/chart" -f "$tmp/on.yaml" --set-json 'accessRequest.intake.trustedProxies=[]' 2>&1); then
+  err "the intake rendered without trustedProxies"
+elif ! grep -q 'trustedProxies is required with the intake' <<<"$o"; then
+  err "refused, but not for trustedProxies: $o"
+fi
+# The intake's counters are on a Service of their own; the public Service carries only http.
+ms=$(by '^kind: Service$' 'name: identity-lifecycle-intake-metrics$')
+[ -n "$ms" ] || err "no intake metrics Service"
+pub=$(by '^kind: Service$' '^  name: identity-lifecycle-intake$')
+grep -q 'port: 9090' "$pub" && err "the public intake Service exposes the metrics port"
+grep -q 'IDENTITY_LIFECYCLE_INTAKE_GLOBAL_RATE_PER_MINUTE' "$intake" || err "no global rate cap on the intake"
+grep -q 'IDENTITY_LIFECYCLE_INTAKE_HUBSPOT_V2_TIMESTAMP_FIELD' "$intake" || err "no v2 freshness field on the intake"
+# The controller reads the stored-request quota (get only) and knows its name.
+grep -q 'IDENTITY_LIFECYCLE_AR_QUOTA_NAME' "$ctrl" || err "the controller does not know the quota name"
+for f in $(grep -l '"resourcequotas"' "$docs"/*.yaml); do
+  grep -A1 '"resourcequotas"' "$f" | grep -q 'verbs: \["get"\]' || err "resourcequotas is not get-only in $f"
+done
+[ -n "$(grep -l '"resourcequotas"' "$docs"/*.yaml)" ] || err "the controller cannot read the quota"
+
+# A ServiceAccount cannot be listed as a decider.
+if helm template t "$tmp/chart" -f "$tmp/on.yaml" --set-json 'accessRequest.deciders={"users":["system:serviceaccount:krateo-system:x"]}' >/dev/null 2>&1; then
+  err "a ServiceAccount was accepted as a decider"
 fi
 
 # Required settings.
