@@ -750,7 +750,11 @@ waitFor 180 sh -c "! kubectl -n $NS get accessrequestsubmission $SEXP >/dev/null
 expect "$(kubectl -n $NS get accessrequest "$(arname exp@e2e.example.invalid)" -o name 2>/dev/null)" "" "an expired submission files nothing"
 
 step "14. the controller's own updates pass the policies; no Forbidden"
-expect "$(kubectl -n krateo-system logs "$CTRL_POD" 2>/dev/null | grep -ci forbidden)" 0 "no Forbidden in the controller log"
+# Step 10a's policy refuses the controller's writes on purpose: those denials name it, and are
+# counted apart.
+LOST=$(kubectl -n krateo-system logs "$CTRL_POD" 2>/dev/null | grep -i forbidden | grep -c 'e2e-lose-the-create-answer\|the create.s answer is lost')
+[ "$LOST" -ge 1 ] && pass "step 10a's lost writes are in the controller log ($LOST, refused by the e2e policy)" || fail "no refused write from step 10a in the log"
+expect "$(kubectl -n krateo-system logs "$CTRL_POD" 2>/dev/null | grep -i forbidden | grep -vc 'e2e-lose-the-create-answer\|the create.s answer is lost')" 0 "no other Forbidden in the controller log"
 expect "$(kubectl -n krateo-system logs deploy/identity-lifecycle-intake 2>/dev/null | grep -ci forbidden)" 0 "no Forbidden in the intake log"
 expect "$(kubectl -n krateo-system logs "$CTRL_POD" 2>/dev/null | grep -ci 'denied the request')" 0 "no admission denial of the controller's writes"
 
