@@ -324,6 +324,14 @@ accessRequest:
     burst: 100
     globalRatePerMinute: 600
     globalBurst: 100
+    # Every call comes from one client (the port-forward): the page's buckets are opened up so
+    # the controller's persisted budget is what is tested (the buckets are unit-tested).
+    pageRatePerMinute: 600
+    pageBurst: 100
+    pageGlobalRatePerMinute: 600
+    pageGlobalBurst: 100
+    tokenChecksPerMinute: 600
+    tokenBurst: 100
     # A port-forward reaches the pod from 127.0.0.1: no proxy is trusted in practice.
     trustedProxies: [10.0.0.0/8]
     publicBaseUrl: https://cmp.e2e.invalid
