@@ -222,7 +222,6 @@ accessRequest:
     realm: krateo
     clientId: identity-lifecycle
     clientSecretRef: {namespace: krateo-system, name: identity-lifecycle-idp, key: clientSecret}
-  decidedByPolicy: {enabled: true}
   # HubSpot on, but unreachable and without its token: it must never block a request.
   hubspot:
     enabled: true
@@ -306,13 +305,16 @@ direct() { # direct <name> <username> <decision> [annotation-json]
 apiVersion: identity.krateo.io/v1alpha1
 kind: AccessRequest
 metadata: {name: $1, namespace: $NS, annotations: $ann}
-spec: {firstName: X, lastName: Y, email: $1@e2e.example.invalid, company: C, country: IT, username: $2,
-       useCase: u, consentProcessing: true, source: portal, decision: $3}
+spec: {firstName: "Ex", lastName: "Why", email: "$1@e2e.example.invalid", company: "C", country: "IT", username: "$2",
+       useCase: "u", consentProcessing: true, source: "portal", decision: "$3"}
 EOF
 }
 out=$(direct direct-upper Ada Pending); grep -q 'spec.username' <<<"$out" && pass "CRD refuses username 'Ada'" || fail "CRD accepted 'Ada': $out"
 out=$(direct direct-long "$(printf 'a%.0s' $(seq 1 57))" Pending); grep -q 'spec.username' <<<"$out" && pass "CRD refuses 57 characters" || fail "CRD accepted 57: $out"
+out=$(direct direct-control e2econtrol Pending); grep -q 'created' <<<"$out" && pass "control: a well-formed direct create is admitted (so the refusals below are the policies')" || fail "control create: $out"
+kubectl -n $NS delete accessrequest direct-control --timeout=90s >/dev/null 2>&1 || fail "control request not deleted"
 out=$(direct direct-approved e2edirect Approved); grep -q 'filed with decision Pending' <<<"$out" && pass "Kyverno refuses a create that is not Pending" || fail "approved create: $out"
+grep -q 'validate.kyverno.svc\|ValidatingPolicy\|denied the request' <<<"$out" && pass "  refused by Kyverno's admission" || fail "  not refused by Kyverno: $out"
 out=$(direct direct-stamped e2edirect Pending '{"access.krateo.io/decided-by":"mallory","access.krateo.io/decided-value":"Pending"}')
 grep -q 'filed without' <<<"$out" && pass "Kyverno refuses a stamped create" || fail "stamped create: $out"
 expect "$(kubectl -n $NS get accessrequests -o name | wc -l | tr -d ' ')" 1 "no direct create got through"
