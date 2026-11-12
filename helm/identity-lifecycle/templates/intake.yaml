@@ -2,6 +2,9 @@
 {{- if and .enabled .intake.enabled }}
 {{- $name := include "identity-lifecycle.name" $ }}
 {{- $in := .intake }}
+{{- if and $in.hubspotWebhook.enabled (not $in.publicBaseUrl) }}
+{{- fail "accessRequest.intake.publicBaseUrl is required with the HubSpot webhook: its signature covers the public URI (https://<host>)" }}
+{{- end }}
 {{- if not $in.trustedProxies }}
 {{- fail "accessRequest.intake.trustedProxies is required with the intake: the gateway's CIDRs, whose X-Forwarded-For names the client (without them every request is rate-limited as one client)" }}
 {{- end }}
@@ -15,8 +18,8 @@ metadata:
     {{- include "identity-lifecycle.labels" $ | nindent 4 }}
 automountServiceAccountToken: true
 ---
-# The intake may create submissions and confirmations in the requests' one namespace, and
-# nothing else: no get, no list (it never reads cluster state, so its answers reveal nothing).
+# The intake may create submissions, and create, get and delete confirmations, in the requests'
+# one namespace, and nothing else: no list, no watch.
 # It never creates an AccessRequest (the controller files one for a submitted, available
 # username) and never reads a submission. It reads a confirmation (a ticket) back only by
 # name, for the holder of its token (the held check or submit that filed it), and deletes it
@@ -194,5 +197,39 @@ spec:
     - name: metrics
       port: 9090
       targetPort: metrics
+{{- with $in.route }}
+{{- if .enabled }}
+---
+# The intake's public routes on the frontend's own hostname (same origin): PathPrefix
+# /request-access/api, no rewrite (the HubSpot webhook's signature covers the path). Gateway
+# API's longest-prefix precedence puts it ahead of the frontend's "/". Rendered only when
+# route.enabled: where the platform's installer owns routing (path mode), it renders nothing.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ $name }}-intake
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: intake
+spec:
+  parentRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: {{ required "accessRequest.intake.route.parentRef.name is required with the route" .parentRef.name | quote }}
+      namespace: {{ required "accessRequest.intake.route.parentRef.namespace is required with the route" .parentRef.namespace | quote }}
+      {{- with .parentRef.sectionName }}
+      sectionName: {{ . | quote }}
+      {{- end }}
+  hostnames:
+    - {{ required "accessRequest.intake.route.hostname is required with the route (the frontend's hostname)" .hostname | quote }}
+  rules:
+    - matches:
+        - path: {type: PathPrefix, value: /request-access/api}
+      backendRefs:
+        - name: {{ $name }}-intake
+          port: 80
+{{- end }}
+{{- end }}
 {{- end }}
 {{- end }}

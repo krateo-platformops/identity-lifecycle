@@ -66,7 +66,7 @@ func Validate(f *Fields, requireContact bool) []string {
 	f.UseCase = strings.TrimSpace(f.UseCase)
 	f.Email = strings.ToLower(strings.TrimSpace(f.Email))
 	f.Country = strings.ToUpper(strings.TrimSpace(f.Country))
-	f.Phone = strings.TrimSpace(f.Phone)
+	f.Phone = stripSpaces(f.Phone)
 	f.HubSpotContactID = strings.TrimSpace(f.HubSpotContactID)
 
 	if !text(f.FirstName, maxName, false) {
@@ -125,4 +125,16 @@ func email(s string) bool {
 	}
 	a, err := mail.ParseAddress(s)
 	return err == nil && a.Name == "" && a.Address == s
+}
+
+// stripSpaces removes every whitespace character (spaces, tabs, no-break
+// spaces): "+39 333 123 4567" is "+393331234567". Nothing else is rewritten,
+// so hyphens, parentheses or a missing "+" still fail the E.164 check.
+func stripSpaces(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) {
+			return -1
+		}
+		return r
+	}, s)
 }

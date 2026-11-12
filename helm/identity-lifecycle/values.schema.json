@@ -311,6 +311,23 @@
             "enabled": {
               "type": "boolean"
             },
+            "route": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": {"type": "boolean"},
+                "hostname": {"type": "string"},
+                "parentRef": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "name": {"type": "string"},
+                    "namespace": {"type": "string"},
+                    "sectionName": {"type": "string"}
+                  }
+                }
+              }
+            },
             "replicas": {
               "type": "integer",
               "minimum": 1

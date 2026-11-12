@@ -159,6 +159,16 @@ accessRequest:
   intake:
     enabled: false
     replicas: 1
+    # The intake's HTTPRoute on the frontend's hostname (PathPrefix /request-access/api, no
+    # rewrite), for a host-mode gateway. Off by default: where the installer routes by path,
+    # it renders nothing.
+    route:
+      enabled: false
+      hostname: ""
+      parentRef:
+        name: krateo-gateway
+        namespace: krateo-system
+        sectionName: ""
     serviceAccountName: identity-lifecycle-intake
     # Scheme and host the HubSpot webhook is sent to (its signature covers the public URI).
     publicBaseUrl: ""

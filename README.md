@@ -360,6 +360,19 @@ draws only after passing its own; the page's checks and submits (`page*`) have b
 their own, and the checks a per-token one (`tokenChecksPerMinute`,
 `tokenBurst`; best effort per replica, the controller's budget is the gate). `accessRequest.intake.trustedProxies` (the gateway's CIDRs) is
 required: the render fails without it, since every request would otherwise share one bucket.
+`phone` is normalised before its E.164 check: whitespace (spaces, tabs, no-break spaces) is
+removed, nothing else ("+39 333 123 4567" is stored "+393331234567"; hyphens, parentheses or a
+missing "+" are a `400`).
+
+**Routing.** With `accessRequest.intake.route.enabled` the chart renders an `HTTPRoute` for a
+host-mode Gateway: `hostnames: [route.hostname]` (the frontend's hostname, same origin),
+`PathPrefix /request-access/api`, no rewrite (the webhook's signature covers the path),
+`parentRefs: [route.parentRef]` (default `krateo-system/krateo-gateway`), backend the intake
+Service. Gateway API's longest-prefix precedence puts it ahead of the frontend's `/`. Off by
+default: where the installer routes by path, it renders nothing. Every fail gate of the
+feature (Keycloak, authn, SMTP, `trustedProxies`, the route's hostname, the webhook's
+`publicBaseUrl`) fires only with `accessRequest.enabled`: with it off, the chart renders as it
+did before the feature.
 
 **Visible when it bites:** the intake serves `krateo_accessrequest_intake_rate_limited_total
 {route,bucket}`, `krateo_accessrequest_intake_unavailable_total{route,reason}` (`reason="cap"`

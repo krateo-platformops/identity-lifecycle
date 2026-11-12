@@ -645,3 +645,58 @@ func TestCapReachedIsCounted(t *testing.T) {
 		t.Fatalf("want one WARN naming the cap, got %v", warned)
 	}
 }
+
+// The phone is normalised before its E.164 check, on both routes: whitespace
+// (spaces, tabs, no-break spaces) is removed, nothing else. An empty or absent
+// phone stays valid (it is optional).
+func TestPhoneWhitespaceIsRemoved(t *testing.T) {
+	for in, want := range map[string]string{
+		"+39 333 123 4567":  "+393331234567",
+		"+39\t333 123 4567": "+393331234567",
+		" +441234567890 ":   "+441234567890",
+		"":                  "",
+		"   ":               "",
+	} {
+		for _, route := range []string{"portal", "webhook"} {
+			f := newFixture(t)
+			var w *httptest.ResponseRecorder
+			if route == "portal" {
+				p := validPortal()
+				p["phone"] = in
+				w = f.post(PathRequests, p, nil)
+			} else {
+				b := webhookBody()
+				b["phone"] = in
+				body, _ := json.Marshal(b)
+				w = f.post(PathHubSpot, body, f.signedV3(body, f.now))
+			}
+			assertAccepted(t, w)
+			if got := f.list()[0].Spec.Phone; got != want {
+				t.Fatalf("%s %q: stored %q, want %q", route, in, got, want)
+			}
+		}
+	}
+	f := newFixture(t)
+	p := validPortal()
+	delete(p, "phone")
+	assertAccepted(t, f.post(PathRequests, p, nil))
+	for _, bad := range []string{"+39-333-1234567", "+39 (333) 1234567", "39 333 123 4567", "+39 333 abc"} {
+		for _, route := range []string{"portal", "webhook"} {
+			f := newFixture(t)
+			var w *httptest.ResponseRecorder
+			if route == "portal" {
+				p := validPortal()
+				p["phone"] = bad
+				w = f.post(PathRequests, p, nil)
+			} else {
+				b := webhookBody()
+				b["phone"] = bad
+				body, _ := json.Marshal(b)
+				w = f.post(PathHubSpot, body, f.signedV3(body, f.now))
+			}
+			if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), `"phone"`) {
+				t.Fatalf("%s %q: want 400 naming phone, got %d %s", route, bad, w.Code, w.Body.String())
+			}
+		}
+	}
+}
