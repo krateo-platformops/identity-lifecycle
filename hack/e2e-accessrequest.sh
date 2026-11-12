@@ -246,7 +246,15 @@ MAPPING="-n krateo-system serviceaccounts.serviceaccount.authn.krateo.io identit
 authn_refuse() { kubectl patch $MAPPING --type merge -p '{"spec":{"usernameCheck":{"allowed":false}}}' >/dev/null; }
 authn_allow() { kubectl patch $MAPPING --type merge -p '{"spec":{"usernameCheck":{"allowed":true}}}' >/dev/null; }
 authn_down() { kubectl -n krateo-system scale deploy/authn --replicas=0 >/dev/null; kubectl -n krateo-system wait --for=delete pod -l app.kubernetes.io/name=authn --timeout=120s >/dev/null 2>&1; }
-authn_up() { kubectl -n krateo-system scale deploy/authn --replicas=1 >/dev/null; kubectl -n krateo-system rollout status deploy/authn --timeout=300s >/dev/null; }
+# Back up: the pod ready AND its address in the Service's endpoints (a ready pod is reachable
+# through the Service only once kube-proxy has its endpoint; until then a call is a transport
+# error, which the controller rightly answers Retry).
+authn_endpoint_ready() { [ "$(kubectl -n krateo-system get endpointslices -l kubernetes.io/service-name=authn-internal -o json | jq '[.items[].endpoints[]? | select(.conditions.ready)] | length')" -ge 1 ]; }
+authn_up() {
+  kubectl -n krateo-system scale deploy/authn --replicas=1 >/dev/null
+  kubectl -n krateo-system rollout status deploy/authn --timeout=300s >/dev/null
+  waitFor 60 authn_endpoint_ready; sleep 5
+}
 mapping_crd() { # mapping_crd with|without: authn's ServiceAccount mapping CRD, with or without spec.usernameCheck
   local uc=""
   [ "$1" = with ] && uc='usernameCheck: {type: object, properties: {allowed: {type: boolean}}}'
