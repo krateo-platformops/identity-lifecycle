@@ -392,9 +392,13 @@ func (s *Server) confirm(w http.ResponseWriter, r *http.Request, body []byte) {
 	switch {
 	case err == nil, kerrors.IsAlreadyExists(err):
 		s.reply(w, http.StatusAccepted, bodyAccepted)
-	case kerrors.IsForbidden(err) && strings.Contains(err.Error(), "exceeded quota"):
-		s.metrics.unavailable.WithLabelValues("confirm", "cap").Inc()
+	case quotaRefusal(err) == reasonCap:
+		s.metrics.unavailable.WithLabelValues("confirm", reasonCap).Inc()
 		s.logWarn("Intake: the confirmation cap is reached; confirmations are refused with 503")
+		s.reply(w, http.StatusServiceUnavailable, bodyUnavailable)
+	case quotaRefusal(err) == reasonQuotaPending:
+		s.metrics.unavailable.WithLabelValues("confirm", reasonQuotaPending).Inc()
+		s.logWarn(quotaPendingWarning)
 		s.reply(w, http.StatusServiceUnavailable, bodyUnavailable)
 	default:
 		s.metrics.unavailable.WithLabelValues("confirm", "apiserver").Inc()
@@ -432,11 +436,15 @@ func (s *Server) file(ctx context.Context, w http.ResponseWriter, f Fields, sour
 	case kerrors.IsAlreadyExists(err):
 		s.log("Intake: duplicate request; nothing changed", "route", route)
 		s.reply(w, http.StatusAccepted, bodyAccepted)
-	case kerrors.IsForbidden(err) && strings.Contains(err.Error(), "exceeded quota"):
+	case quotaRefusal(err) == reasonCap:
 		// Visible: a WARN line, krateo_accessrequest_intake_unavailable_total
 		// {reason="cap"}, and the controller's Event on the ResourceQuota.
-		s.metrics.unavailable.WithLabelValues(route, "cap").Inc()
+		s.metrics.unavailable.WithLabelValues(route, reasonCap).Inc()
 		s.logWarn("Intake: the request cap is reached; requests are refused with 503", "route", route)
+		s.reply(w, http.StatusServiceUnavailable, bodyUnavailable)
+	case quotaRefusal(err) == reasonQuotaPending:
+		s.metrics.unavailable.WithLabelValues(route, reasonQuotaPending).Inc()
+		s.logWarn(quotaPendingWarning, "route", route)
 		s.reply(w, http.StatusServiceUnavailable, bodyUnavailable)
 	default:
 		// The apiserver's text may echo the request: log the class only.
@@ -444,6 +452,35 @@ func (s *Server) file(ctx context.Context, w http.ResponseWriter, f Fields, sour
 		s.logWarn("Intake: cannot file the request", "route", route, "status", statusCode(err))
 		s.reply(w, http.StatusServiceUnavailable, bodyUnavailable)
 	}
+}
+
+// The reasons a ResourceQuota refuses a create, as krateo_accessrequest_intake_unavailable_total
+// labels them.
+const (
+	// reasonCap: the quota is full.
+	reasonCap = "cap"
+	// reasonQuotaPending: the quota controller has not yet computed the quota's usage, so the
+	// apiserver refuses every create the quota counts. It follows the install (or a new quota)
+	// and lasts up to the quota controller's resync period (5 minutes by default).
+	reasonQuotaPending = "quota-pending"
+)
+
+const quotaPendingWarning = "Intake: a ResourceQuota's usage is not computed yet (just installed?); creates are refused with 503 until it is"
+
+// quotaRefusal is the reason a ResourceQuota refused a create, or "" when it did not. The
+// apiserver's quota admission has two refusals, both 403 and told apart by their text only:
+// "exceeded quota: ..." and "status unknown for quota: ...".
+func quotaRefusal(err error) string {
+	if !kerrors.IsForbidden(err) {
+		return ""
+	}
+	switch msg := err.Error(); {
+	case strings.Contains(msg, "exceeded quota"):
+		return reasonCap
+	case strings.Contains(msg, "status unknown for quota"):
+		return reasonQuotaPending
+	}
+	return ""
 }
 
 func statusCode(err error) int32 {

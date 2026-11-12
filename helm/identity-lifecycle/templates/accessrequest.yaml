@@ -99,13 +99,14 @@ subjects:
 {{- $crd := lookup "apiextensions.k8s.io/v1" "CustomResourceDefinition" "" "serviceaccounts.serviceaccount.authn.krateo.io" }}
 {{- if $crd }}
 {{- $served := false }}
+{{- /* ANY served version with the field: a pruned version may linger in the list. */}}
 {{- range ($crd.spec).versions }}
-{{- if and (eq .name "v1alpha1") .served (dig "schema" "openAPIV3Schema" "properties" "spec" "properties" "usernameCheck" "" .) }}
+{{- if and .served (dig "schema" "openAPIV3Schema" "properties" "spec" "properties" "usernameCheck" "" .) }}
 {{- $served = true }}
 {{- end }}
 {{- end }}
 {{- if not $served }}
-{{- fail "authn's ServiceAccount mapping CRD (serviceaccounts.serviceaccount.authn.krateo.io v1alpha1) has no spec.usernameCheck: install the authn-crds release that serves it, or the controller's username check is refused (403)" }}
+{{- fail "authn's ServiceAccount mapping CRD (serviceaccounts.serviceaccount.authn.krateo.io) serves no version with spec.usernameCheck: install the authn-crds release that serves it, or the controller's username check is refused (403)" }}
 {{- end }}
 {{- else if not .authn.usernameCheckCRDVerified }}
 {{- fail "cannot verify authn's ServiceAccount mapping CRD (serviceaccounts.serviceaccount.authn.krateo.io) serves spec.usernameCheck: it is absent, or there is no cluster to look it up in. Install authn's CRDs first; for an offline render (helm template, CI) set accessRequest.authn.usernameCheckCRDVerified=true" }}

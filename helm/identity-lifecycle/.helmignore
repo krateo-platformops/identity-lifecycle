@@ -1,0 +1,2 @@
+# Not shipped in the chart: the helm-unittest suites (run in CI).
+tests/

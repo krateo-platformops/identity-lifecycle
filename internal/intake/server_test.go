@@ -563,6 +563,52 @@ func TestIPv6IsKeyedPerSlash64(t *testing.T) {
 	}
 }
 
+// Right after the install the quota controller has not computed the quota's usage, and the
+// apiserver refuses every counted create: a 503 told apart from the cap and from a plain 403.
+func TestQuotaPendingIsToldApart(t *testing.T) {
+	gr := schema.GroupResource{Group: accessrequestv1alpha1.Group, Resource: "accessrequestsubmissions"}
+	for _, tc := range []struct {
+		name, path, route string
+		body              any
+		err               error
+		reason            string
+	}{
+		{"pending, request", PathRequests, "portal", validPortal(),
+			kerrors.NewForbidden(gr, "sub-x", errString("status unknown for quota: identity-lifecycle-access-request-submissions, resources: count/accessrequestsubmissions.identity.krateo.io")), reasonQuotaPending},
+		{"pending, confirmation", PathConfirm, "confirm",
+			map[string]string{"submission": naming.SubmissionName("ada@example.com"), "token": strings.Repeat("A", 43)},
+			kerrors.NewForbidden(gr, "sub-x", errString("status unknown for quota: identity-lifecycle-access-request-submissions")), reasonQuotaPending},
+		{"cap, confirmation", PathConfirm, "confirm",
+			map[string]string{"submission": naming.SubmissionName("ada@example.com"), "token": strings.Repeat("A", 43)},
+			kerrors.NewForbidden(gr, "sub-x", errString("exceeded quota: identity-lifecycle-access-request-submissions")), reasonCap},
+		{"a plain 403", PathRequests, "portal", validPortal(),
+			kerrors.NewForbidden(gr, "sub-x", errString("RBAC: denied")), "apiserver"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.fail = tc.err
+			var warned []string
+			f.srv.SetWarn(func(msg string, _ ...any) { warned = append(warned, msg) })
+			w := f.post(tc.path, tc.body, nil)
+			if w.Code != http.StatusServiceUnavailable || !bytes.Equal(w.Body.Bytes(), bodyUnavailable) {
+				t.Fatalf("want the generic 503, got %d %s", w.Code, w.Body.String())
+			}
+			for _, r := range []string{reasonCap, reasonQuotaPending, "apiserver"} {
+				want := 0.0
+				if r == tc.reason {
+					want = 1
+				}
+				if n := testutil.ToFloat64(f.srv.Metrics().unavailable.WithLabelValues(tc.route, r)); n != want {
+					t.Fatalf("reason %q counted %v, want %v", r, n, want)
+				}
+			}
+			if tc.reason == reasonQuotaPending && (len(warned) != 1 || warned[0] != quotaPendingWarning) {
+				t.Fatalf("want one WARN naming the pending quota, got %v", warned)
+			}
+		})
+	}
+}
+
 func TestCapReachedIsCounted(t *testing.T) {
 	gr := schema.GroupResource{Group: accessrequestv1alpha1.Group, Resource: "accessrequests"}
 	f := newFixture(t)

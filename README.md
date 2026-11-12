@@ -307,6 +307,13 @@ controller exports `krateo_accessrequest_stored` and `krateo_accessrequest_cap` 
 Warning Event `AccessRequestCapReached` on the ResourceQuota when it fills (a Normal
 `AccessRequestCapRelieved` when it has room again).
 
+**Right after the install** the intake answers `503` for up to five minutes: a ResourceQuota
+refuses every create it counts until the quota controller has computed its usage, which for a
+just-installed CRD can take the controller's full resync period. It is counted as
+`reason="quota-pending"` and logged as a WARN; it clears by itself. `kubectl -n
+krateo-access-requests get resourcequota -o yaml` shows a `status.used` entry for every counted
+resource once it has.
+
 ### One request per email address
 
 An email address has **one** request for as long as that request exists, whatever its phase.

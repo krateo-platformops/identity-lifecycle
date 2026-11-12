@@ -9,26 +9,18 @@ import (
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
 	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
 	"go.opentelemetry.io/otel/baggage"
-	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 )
-
-// listPageSize pages the binding lists of the availability check.
-const listPageSize = 500
 
 // unavailable is the strict availability check run on an approval before
 // anything is written. It returns why the username is taken, "" when it is
 // free:
-//   - a Keycloak user has the name;
-//   - authn's credential Secret <username>-clientconfig exists, claimed or
-//     not (an identity already signed in with the name);
-//   - a RoleBinding or ClusterRoleBinding grants the User <username>.
-//
-// It reads only: it never modifies or deletes a clientconfig Secret (its
-// deletion would delete the tenant namespace generated from it), and never
-// writes an authn claim. The Secret is read as metadata only, so its data is
-// never fetched.
+//   - a Keycloak user has the name (authn does not know Keycloak's users);
+//   - authn's username check answers it unavailable: reserved, invalid,
+//     claimed or held (a clientconfig), provisioned, or bound (authn lists
+//     every RoleBinding and ClusterRoleBinding naming the User, uncached,
+//     and fails closed on a list error). The controller reads no Secret and
+//     no binding of its own, and writes no authn claim.
 //
 // One user is not a conflict: a user carrying this request's UID in
 // AttributeAccessRequestUID is the one this request created on an earlier
@@ -62,35 +54,6 @@ func (e *external) unavailable(ctx context.Context, cr *accessrequestv1alpha1.Ac
 		return "", fmt.Sprintf("authn: the name %q is not available (%s)", username, v.Reason), nil
 	}
 
-	crbs := &rbacv1.ClusterRoleBindingList{}
-	for cont := ""; ; {
-		if err := e.reader.List(ctx, crbs, client.Limit(listPageSize), client.Continue(cont)); err != nil {
-			return "", "", fmt.Errorf("cannot list ClusterRoleBindings: %w", err)
-		}
-		for i := range crbs.Items {
-			if bindsUser(crbs.Items[i].Subjects, username) {
-				return "", fmt.Sprintf("ClusterRoleBinding %s binds the User %q", crbs.Items[i].Name, username), nil
-			}
-		}
-		if cont = crbs.Continue; cont == "" {
-			break
-		}
-	}
-
-	rbs := &rbacv1.RoleBindingList{}
-	for cont := ""; ; {
-		if err := e.reader.List(ctx, rbs, client.Limit(listPageSize), client.Continue(cont)); err != nil {
-			return "", "", fmt.Errorf("cannot list RoleBindings: %w", err)
-		}
-		for i := range rbs.Items {
-			if bindsUser(rbs.Items[i].Subjects, username) {
-				return "", fmt.Sprintf("RoleBinding %s/%s binds the User %q", rbs.Items[i].Namespace, rbs.Items[i].Name, username), nil
-			}
-		}
-		if cont = rbs.Continue; cont == "" {
-			break
-		}
-	}
 	return adopt, "", nil
 }
 
@@ -106,15 +69,6 @@ const AttributeAccessRequestUID = "krateo-access-request-uid"
 func createdBy(u *idp.User, cr *accessrequestv1alpha1.AccessRequest) bool {
 	v := u.Attributes[AttributeAccessRequestUID]
 	return cr.UID != "" && len(v) == 1 && v[0] == string(cr.UID)
-}
-
-func bindsUser(subjects []rbacv1.Subject, username string) bool {
-	for _, s := range subjects {
-		if s.Kind == rbacv1.UserKind && s.Name == username {
-			return true
-		}
-	}
-	return false
 }
 
 // nameCheck asks authn and records the call: one controller audit row
@@ -147,10 +101,11 @@ func (e *external) nameCheck(ctx context.Context, cr *accessrequestv1alpha1.Acce
 	return v, nil
 }
 
-// BaggageSessionID is the baggage member that joins authn's audit row to
-// this controller's. A reconcile has no user session: unless the context
-// carries one already, it is the AccessRequest's UID (provisional, pending
-// the audit schema's choice for controllers).
+// BaggageSessionID is the baggage member authn's audit row requires on the
+// username check: the AccessRequest's UID (the audit schema's choice for a
+// controller, which has no user session). Only the outbound call carries it:
+// the controller's own rows carry no session.id (not applicable to the
+// controller writer); they join authn's on trace_id and cause_ref.
 const BaggageSessionID = "session.id"
 
 func withSession(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest) context.Context {

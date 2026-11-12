@@ -19,7 +19,6 @@ import (
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp/idptest"
 	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
 	"go.opentelemetry.io/otel/propagation"
-	rbacv1 "k8s.io/api/rbac/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -167,22 +166,6 @@ func TestConflictWritesNothing(t *testing.T) {
 		"authn: name_bound":        {taken: "name_bound", wantWhy: "(name_bound)"},
 		"authn: reserved":          {taken: "reserved", wantWhy: "(reserved)"},
 		"authn: an unknown reason": {taken: "something_new", wantWhy: "(unknown)"},
-		"rolebinding binds the user": {
-			objs: []client.Object{&rbacv1.RoleBinding{
-				ObjectMeta: metav1.ObjectMeta{Name: "rb", Namespace: "tenant-ada"},
-				RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: "r"},
-				Subjects:   []rbacv1.Subject{{Kind: rbacv1.GroupKind, Name: "ada"}, {Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: "ada"}},
-			}},
-			wantWhy: "RoleBinding tenant-ada/rb",
-		},
-		"clusterrolebinding binds the user": {
-			objs: []client.Object{&rbacv1.ClusterRoleBinding{
-				ObjectMeta: metav1.ObjectMeta{Name: "crb"},
-				RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "view"},
-				Subjects:   []rbacv1.Subject{{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: "ada"}},
-			}},
-			wantWhy: "ClusterRoleBinding crb",
-		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -870,16 +853,12 @@ func TestAdoptionIsBoundToThisRequest(t *testing.T) {
 		taken string
 		objs  []client.Object
 	}{
-		"another request's UID":              {attrs: map[string][]string{AttributeAccessRequestUID: {"uid-other-request"}}},
-		"no attribute":                       {attrs: map[string][]string{}},
-		"two values":                         {attrs: map[string][]string{AttributeAccessRequestUID: {testUID, "uid-other-request"}}},
-		"this UID, but the realm drops it":   {attrs: map[string][]string{AttributeAccessRequestUID: {testUID}}, drop: true},
-		"this UID, but authn holds the name": {attrs: map[string][]string{AttributeAccessRequestUID: {testUID}}, taken: "name_claimed"},
-		"this UID, but a binding names the user": {attrs: map[string][]string{AttributeAccessRequestUID: {testUID}}, objs: []client.Object{&rbacv1.ClusterRoleBinding{
-			ObjectMeta: metav1.ObjectMeta{Name: "crb"},
-			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "view"},
-			Subjects:   []rbacv1.Subject{{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: "ada"}},
-		}}},
+		"another request's UID":                      {attrs: map[string][]string{AttributeAccessRequestUID: {"uid-other-request"}}},
+		"no attribute":                               {attrs: map[string][]string{}},
+		"two values":                                 {attrs: map[string][]string{AttributeAccessRequestUID: {testUID, "uid-other-request"}}},
+		"this UID, but the realm drops it":           {attrs: map[string][]string{AttributeAccessRequestUID: {testUID}}, drop: true},
+		"this UID, but authn holds the name":         {attrs: map[string][]string{AttributeAccessRequestUID: {testUID}}, taken: "name_claimed"},
+		"this UID, but authn says the name is bound": {attrs: map[string][]string{AttributeAccessRequestUID: {testUID}}, taken: "name_bound"},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -1062,8 +1041,19 @@ func TestNameCheckJoinsTheReconcileTrace(t *testing.T) {
 		why := ""
 		if len(parts) != 4 || parts[1] != traceID {
 			why = "traceparent " + hdr.Get("Traceparent") + " is not the reconcile's trace " + traceID
-		} else if !strings.Contains(hdr.Get("Baggage"), "session.id=") {
-			why = "baggage " + hdr.Get("Baggage") + " has no session.id"
+		} else if !strings.Contains(hdr.Get("Baggage"), "session.id="+testUID) {
+			why = "baggage " + hdr.Get("Baggage") + " has no session.id = the AccessRequest's UID"
+		}
+		// authn's row carries session.id; the controller's own rows do not
+		// (not applicable to the controller writer): they join on trace_id and
+		// cause_ref.
+		for _, r := range h.records() {
+			if _, ok := at.Attrs(r)[audit.KeySessionID]; ok {
+				t.Fatalf("a controller audit row carries %s", audit.KeySessionID)
+			}
+		}
+		if len(at.Pick(h.records(), auditActionNameCheck, "post", audit.OutcomeSuccess)) != 1 {
+			t.Fatal("the username check is one controller row")
 		}
 		return why, traceID
 	}

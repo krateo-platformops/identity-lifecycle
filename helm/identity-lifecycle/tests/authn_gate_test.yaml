@@ -1,0 +1,136 @@
+# The render gate on authn's ServiceAccount mapping CRD (the controller's username check needs
+# spec.usernameCheck; an older CRD would prune it and the controller would 403 for ever).
+# Both arms, with the lookup result injected (helm template disables lookup): the CRD is a
+# cluster-scoped object looked up by its fixed name, never a CR-supplied one.
+suite: authn mapping CRD gate
+templates:
+  - templates/accessrequest.yaml
+release:
+  name: il
+  namespace: krateo-system
+set:
+  accessRequest:
+    enabled: true
+    keycloak: {url: "https://kc.example.com", realm: krateo, clientId: il, clientSecretRef: {name: kc, key: secret}}
+    confirmation: {linkBaseUrl: "https://cmp.example.com/request-access/confirm"}
+    smtp: {mailbox: noreply@example.com, tenantId: tenant, clientId: app}
+tests:
+  - it: fails when the CRD cannot be looked up and the offline override is not set
+    asserts:
+      - failedTemplate:
+          errorPattern: "cannot verify authn's ServiceAccount mapping CRD"
+
+  - it: renders the mapping offline with the explicit override
+    set:
+      accessRequest.authn.usernameCheckCRDVerified: true
+    asserts:
+      - containsDocument:
+          apiVersion: serviceaccount.authn.krateo.io/v1alpha1
+          kind: ServiceAccount
+          name: identity-lifecycle-controller
+          namespace: krateo-system
+          any: true
+
+  - it: renders the mapping when a served version has spec.usernameCheck (no override)
+    kubernetesProvider:
+      scheme:
+        "apiextensions.k8s.io/v1/CustomResourceDefinition":
+          gvr: {group: apiextensions.k8s.io, version: v1, resource: customresourcedefinitions}
+          namespaced: false
+      objects:
+        - apiVersion: apiextensions.k8s.io/v1
+          kind: CustomResourceDefinition
+          metadata: {name: serviceaccounts.serviceaccount.authn.krateo.io}
+          spec:
+            versions:
+              - name: v1alpha1
+                served: true
+                schema:
+                  openAPIV3Schema:
+                    properties:
+                      spec:
+                        properties:
+                          serviceAccountRef: {type: object}
+                          usernameCheck: {type: object}
+    asserts:
+      - containsDocument:
+          apiVersion: serviceaccount.authn.krateo.io/v1alpha1
+          kind: ServiceAccount
+          name: identity-lifecycle-controller
+          namespace: krateo-system
+          any: true
+
+  - it: fails when the CRD serves no version with spec.usernameCheck
+    kubernetesProvider:
+      scheme:
+        "apiextensions.k8s.io/v1/CustomResourceDefinition":
+          gvr: {group: apiextensions.k8s.io, version: v1, resource: customresourcedefinitions}
+          namespaced: false
+      objects:
+        - apiVersion: apiextensions.k8s.io/v1
+          kind: CustomResourceDefinition
+          metadata: {name: serviceaccounts.serviceaccount.authn.krateo.io}
+          spec:
+            versions:
+              - name: v1alpha1
+                served: true
+                schema:
+                  openAPIV3Schema:
+                    properties:
+                      spec:
+                        properties:
+                          serviceAccountRef: {type: object}
+    asserts:
+      - failedTemplate:
+          errorPattern: "serves no version with spec.usernameCheck"
+
+  - it: the field on a version that is no longer served does not count
+    kubernetesProvider:
+      scheme:
+        "apiextensions.k8s.io/v1/CustomResourceDefinition":
+          gvr: {group: apiextensions.k8s.io, version: v1, resource: customresourcedefinitions}
+          namespaced: false
+      objects:
+        - apiVersion: apiextensions.k8s.io/v1
+          kind: CustomResourceDefinition
+          metadata: {name: serviceaccounts.serviceaccount.authn.krateo.io}
+          spec:
+            versions:
+              - name: v1alpha1
+                served: false
+                schema: {openAPIV3Schema: {properties: {spec: {properties: {usernameCheck: {type: object}}}}}}
+              - name: v1alpha2
+                served: true
+                schema: {openAPIV3Schema: {properties: {spec: {properties: {serviceAccountRef: {type: object}}}}}}
+    asserts:
+      - failedTemplate:
+          errorPattern: "serves no version with spec.usernameCheck"
+
+  - it: ANY served version with the field is enough, not only the first or the last
+    kubernetesProvider:
+      scheme:
+        "apiextensions.k8s.io/v1/CustomResourceDefinition":
+          gvr: {group: apiextensions.k8s.io, version: v1, resource: customresourcedefinitions}
+          namespaced: false
+      objects:
+        - apiVersion: apiextensions.k8s.io/v1
+          kind: CustomResourceDefinition
+          metadata: {name: serviceaccounts.serviceaccount.authn.krateo.io}
+          spec:
+            versions:
+              - name: v1alpha1
+                served: true
+                schema: {openAPIV3Schema: {properties: {spec: {properties: {serviceAccountRef: {type: object}}}}}}
+              - name: v1alpha2
+                served: true
+                schema: {openAPIV3Schema: {properties: {spec: {properties: {usernameCheck: {type: object}}}}}}
+              - name: v1alpha3
+                served: true
+                schema: {openAPIV3Schema: {properties: {spec: {properties: {principal: {type: string}}}}}}
+    asserts:
+      - containsDocument:
+          apiVersion: serviceaccount.authn.krateo.io/v1alpha1
+          kind: ServiceAccount
+          name: identity-lifecycle-controller
+          namespace: krateo-system
+          any: true

@@ -54,6 +54,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: azure/setup-helm@v4
+        with:
+          # helm-unittest 1.2.1 (the gate suite) is proven with this helm (as in installer).
+          version: v3.19.0
       - name: CRDs in the CRD chart match crds/ (one source, no drift)
         run: diff -r crds helm/identity-lifecycle-crds/templates
       - name: helm lint --strict and render every chart (identity-lifecycle, identity-lifecycle-crds)
@@ -99,6 +102,16 @@ jobs:
         run: hack/audit-chart-check.sh
       - name: access requests are off by default, the intake may only create, Secrets are get-only
         run: hack/access-request-chart-check.sh
+      - name: the authn mapping CRD gate, both arms (helm-unittest, the lookup injected)
+        # helm template disables lookup, so only an injected lookup reaches the arm that matters.
+        # REQUIRED: the step fails rather than skips without the plugin.
+        run: |
+          set -euo pipefail
+          helm plugin install https://github.com/helm-unittest/helm-unittest --version 1.2.1
+          tmp=$(mktemp -d)
+          cp -R helm/identity-lifecycle "$tmp/identity-lifecycle"
+          sed -i 's/CHART_VERSION/0.0.0/g' "$tmp/identity-lifecycle/Chart.yaml" "$tmp/identity-lifecycle/values.yaml"
+          helm unittest "$tmp/identity-lifecycle"
       - name: schema rejects wildcard and Secret grants
         run: |
           # `! cmd` never trips `set -e`, so each refusal is asserted explicitly: an accepted render fails.
