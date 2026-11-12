@@ -137,6 +137,9 @@ subjects:
 # Kyverno >= 1.19) in the requests' one namespace. Policies of their own: no other policy is
 # touched.
 #
+# Kyverno types a custom resource's fields as dyn: an annotation value is a string, so the
+# decision is converted with string() (Kyverno refuses the policy otherwise).
+#
 # The mutation stamps, on the UPDATE that changes spec.decision, access.krateo.io/decided-by
 # (the requesting user) and access.krateo.io/decided-value (the new decision) in that same
 # update. The controller acts only when decided-value is the current decision, so a stamp left
@@ -175,7 +178,7 @@ spec:
             metadata: Object.metadata{
               annotations: {
                 "access.krateo.io/decided-by": request.userInfo.username,
-                "access.krateo.io/decided-value": object.spec.decision
+                "access.krateo.io/decided-value": string(object.spec.decision)
               }
             }
           }

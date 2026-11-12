@@ -84,7 +84,7 @@ for f in "$mpol" "$vpol"; do
 done
 if [ -n "$mpol" ]; then
   grep -q '"access.krateo.io/decided-by": request.userInfo.username' "$mpol" || err "the stamp is not the requesting user"
-  grep -q '"access.krateo.io/decided-value": object.spec.decision' "$mpol" || err "the stamp does not bind the decision it attributes"
+  grep -q '"access.krateo.io/decided-value": string(object.spec.decision)' "$mpol" || err "the stamp does not bind the decision it attributes"
   grep -q 'operations: \["UPDATE"\]' "$mpol" || err "the mutation is not on UPDATE only"
 fi
 if [ -n "$vpol" ]; then
