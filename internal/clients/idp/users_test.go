@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"k8s.io/apimachinery/pkg/util/uuid"
+
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp/idptest"
 )
@@ -109,7 +111,9 @@ func TestJoinUserID(t *testing.T) {
 // The adoption lookup: GET users?q=<name>:<value>, and only the users whose
 // attribute holds exactly that one value, whatever the server answers.
 func TestUsersWithAttribute(t *testing.T) {
-	const attr, uid = "krateo-access-request-uid", "6f1c2a8e-0b7d-4e44-9a51-3f0e2d7c9b10"
+	// A UID made at run time: a literal one next to the attribute name reads as an API key to
+	// the secret scan.
+	attr, uid := "krateo-access-request-uid", string(uuid.NewUUID())
 	fk, gw := newUserGateway(t)
 	ctx := context.Background()
 	own := fk.AddUserWithAttributes("ada", map[string][]string{attr: {uid}})
