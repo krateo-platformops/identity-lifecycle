@@ -29,6 +29,7 @@ var allBodies = map[string]bool{
 	bodyUserCreated: true, bodyUserCreateFailed: true, bodyJoined: true, bodyJoinFailed: true,
 	bodyEmailQueued: true, bodyEmailFailed: true, bodyFormSubmitted: true, bodyFormFailed: true,
 	bodyContactUpdated: true, bodyContactFailed: true,
+	"username check answered": true, "username check failed": true,
 }
 
 type sentinelIdP struct{ idp.AccessGateway }
@@ -111,9 +112,10 @@ func TestAuditEveryWriteOfAnApproval(t *testing.T) {
 	h.reconcile()
 	h.settle()
 	recs := h.records()
-	h.audit.AssertRecords(t, recs, 5, allBodies)
+	h.audit.AssertRecords(t, recs, 6, allBodies)
 
 	for _, c := range []struct{ action, verb, address, method, status string }{
+		{auditActionNameCheck, "post", h.authn.srv.URL, "POST", "200"},
 		{auditActionHubSpotForm, "post", h.hs.srv.URL, "POST", "200"},
 		{auditActionCreateUser, "post", h.fk.URL(), "POST", "201"},
 		{auditActionJoinGroup, "put", h.fk.URL(), "PUT", "204"},
@@ -172,7 +174,7 @@ func TestAuditFailuresAreRecorded(t *testing.T) {
 	})
 	t.Run("hubspot token missing, before the wire", func(t *testing.T) {
 		h := newAuditHarness(t)
-		h.c.opts.HubSpot.TokenSecret.Name = "absent"
+		h.c.opts.HubSpot.TokenFile = "/nonexistent/hubspot-token"
 		h.reconcile()
 		h.decide(accessrequestv1alpha1.DecisionRejected, true)
 		h.settle()
@@ -197,8 +199,8 @@ func TestAuditRecordsPassAuditschema(t *testing.T) {
 	h.decide(accessrequestv1alpha1.DecisionApproved, true)
 	h.reconcile()
 	h.settle()
-	if col.Count() != 5 {
-		t.Fatalf("collector got %d records, want 5", col.Count())
+	if col.Count() != 6 {
+		t.Fatalf("collector got %d records, want 6", col.Count())
 	}
-	col.CheckAuditschema(t, 5)
+	col.CheckAuditschema(t, 6)
 }

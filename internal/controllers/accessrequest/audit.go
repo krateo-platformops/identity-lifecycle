@@ -28,6 +28,7 @@ const (
 	auditActionActionsEmail  = "user.actions_email"
 	auditActionHubSpotForm   = "hubspot.form_submit"
 	auditActionHubSpotUpdate = "hubspot.contact_update"
+	auditActionNameCheck     = "username.check"
 )
 
 // Closed-set record bodies.
@@ -51,6 +52,7 @@ var bodies = map[string][2]string{ // action -> {success, failure}
 	auditActionActionsEmail:  {bodyEmailQueued, bodyEmailFailed},
 	auditActionHubSpotForm:   {bodyFormSubmitted, bodyFormFailed},
 	auditActionHubSpotUpdate: {bodyContactUpdated, bodyContactFailed},
+	auditActionNameCheck:     {"username check answered", "username check failed"},
 }
 
 func body(action, outcome string) string {

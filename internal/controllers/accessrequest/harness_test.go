@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -44,7 +46,6 @@ const (
 	testUID        = "uid-access-request"
 	testAdmin      = "an-admin"
 	hubspotTokenNS = "krateo-system"
-	issuer         = "https://sso.example.com/realms/test-realm"
 )
 
 // hubspotToken is the fake private-app token: the Token sentinel, so the
@@ -144,6 +145,60 @@ type harness struct {
 
 	// failStatus makes every status write fail (a crash before a persist).
 	failStatus bool
+
+	authn *fakeAuthn
+}
+
+// fakeAuthn answers authn's username check: available unless the name is
+// taken (with its reason), or a forced error status and cause.
+type fakeAuthn struct {
+	srv   *httptest.Server
+	mu    sync.Mutex
+	taken map[string]string
+	code  int
+	cause string
+	calls int
+	hdr   http.Header
+}
+
+func newFakeAuthn(t *testing.T) *fakeAuthn {
+	f := &fakeAuthn{taken: map[string]string{}}
+	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.calls++
+		f.hdr = r.Header.Clone()
+		var in struct{ Username string }
+		_ = json.NewDecoder(r.Body).Decode(&in)
+		w.Header().Set("Content-Type", "application/json")
+		if f.code != 0 {
+			w.WriteHeader(f.code)
+			_ = json.NewEncoder(w).Encode(map[string]any{"kind": "Status", "code": f.code, "reason": "Forbidden",
+				"details": map[string]any{"causes": []map[string]string{{"reason": f.cause}}}})
+			return
+		}
+		if reason, ok := f.taken[in.Username]; ok {
+			_ = json.NewEncoder(w).Encode(map[string]any{"available": false, "reason": reason})
+			return
+		}
+		_, _ = w.Write([]byte(`{"available":true}`))
+	}))
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+// take makes authn answer the name unavailable for reason.
+func (h *harness) take(username, reason string) {
+	h.authn.mu.Lock()
+	defer h.authn.mu.Unlock()
+	h.authn.taken[username] = reason
+}
+
+// authnFails forces authn's answer (0 restores the verdicts).
+func (h *harness) authnFails(code int, cause string) {
+	h.authn.mu.Lock()
+	defer h.authn.mu.Unlock()
+	h.authn.code, h.authn.cause = code, cause
 }
 
 type harnessOpt func(*option.AccessRequestOptions)
@@ -180,16 +235,18 @@ func newHarness(t *testing.T, cr *accessrequestv1alpha1.AccessRequest, objs []cl
 	if cr == nil {
 		cr = newRequest("ada")
 	}
-	kc := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: "keycloak-client", Namespace: "krateo-system"},
-		Data:       map[string][]byte{"secret": []byte(idptest.ClientSecret)},
+	// The credentials are mounted files: the controller reads no Secret.
+	dir := t.TempDir()
+	write := func(name, v string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(v+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
 	}
-	tok := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: "hubspot-private-app", Namespace: hubspotTokenNS},
-		Data:       map[string][]byte{"token": []byte(hubspotToken)},
-	}
-	all := append([]client.Object{kc, tok, cr}, objs...)
+	all := append([]client.Object{cr}, objs...)
 	h := &harness{t: t, fk: fk, hs: hs, audit: ah, key: client.ObjectKeyFromObject(cr), now: time.Now()}
+	h.authn = newFakeAuthn(t)
 	kube := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithStatusSubresource(&accessrequestv1alpha1.AccessRequest{}).
@@ -206,22 +263,18 @@ func newHarness(t *testing.T, cr *accessrequestv1alpha1.AccessRequest, objs []cl
 	h.kube = kube
 
 	o := option.AccessRequestOptions{
-		KeycloakBaseURL: fk.URL(),
-		KeycloakRealm:   idptest.Realm,
-		KeycloakClient:  idptest.ClientID,
-		KeycloakSecret: commonv1.SecretKeySelector{
-			Reference: commonv1.Reference{Name: "keycloak-client", Namespace: "krateo-system"}, Key: "secret",
-		},
-		OIDCIssuer: issuer,
+		KeycloakBaseURL:    fk.URL(),
+		KeycloakRealm:      idptest.Realm,
+		KeycloakClient:     idptest.ClientID,
+		KeycloakSecretFile: write("keycloak-client-secret", idptest.ClientSecret),
+		Authn:              option.AuthnOptions{URL: h.authn.srv.URL, TokenFile: write("authn-token", "projected-token-fixture")},
 		HubSpot: &option.HubSpotOptions{
 			Config: hubspot.Config{
 				PortalID: "146", FormGUID: "form-guid", FormsBaseURL: hs.srv.URL, APIBaseURL: hs.srv.URL,
 				ProcessingConsentText:        "I agree to the processing of my data.",
 				NewsletterSubscriptionTypeID: 42, NewsletterConsentText: "Send me news.",
 			},
-			TokenSecret: commonv1.SecretKeySelector{
-				Reference: commonv1.Reference{Name: "hubspot-private-app", Namespace: hubspotTokenNS}, Key: "token",
-			},
+			TokenFile: write("hubspot-token", hubspotToken),
 		},
 	}
 	for _, f := range opts {
@@ -357,14 +410,4 @@ func (h *harness) emailFailures(reason string) int64 {
 
 func (h *harness) ready() commonv1.Condition {
 	return h.get().GetCondition(commonv1.TypeReady)
-}
-
-func clientConfig(username string, claim []string) *corev1.Secret {
-	s := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: username + "-clientconfig", Namespace: DefaultClientConfigNamespace}}
-	if claim != nil {
-		b, _ := json.Marshal(claim)
-		s.Annotations = map[string]string{ClaimAnnotation: string(b)}
-	}
-	s.Data = map[string][]byte{"ca.crt": []byte("not-a-real-ca")}
-	return s
 }

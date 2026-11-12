@@ -8,9 +8,9 @@ import (
 	"time"
 
 	"github.com/krateo-platformops/plumbing/env"
-	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
 
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/hubspot"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/mail"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
 )
 
@@ -27,34 +27,68 @@ func OptionsFromEnv() (*option.AccessRequestOptions, error) {
 		return nil, nil
 	}
 	o := &option.AccessRequestOptions{
-		Namespace:        env.String(arEnv+"NAMESPACE", "krateo-access-requests"),
-		QuotaName:        env.String(arEnv+"QUOTA_NAME", ""),
-		KeycloakBaseURL:  env.String(arEnv+"KEYCLOAK_URL", ""),
-		KeycloakRealm:    env.String(arEnv+"KEYCLOAK_REALM", ""),
-		KeycloakClient:   env.String(arEnv+"KEYCLOAK_CLIENT_ID", ""),
-		KeycloakSecret:   secretRef(arEnv + "KEYCLOAK_SECRET_"),
-		KeycloakInsecure: env.Bool(arEnv+"KEYCLOAK_INSECURE", false),
+		Namespace:          env.String(arEnv+"NAMESPACE", "krateo-access-requests"),
+		QuotaName:          env.String(arEnv+"QUOTA_NAME", ""),
+		KeycloakBaseURL:    env.String(arEnv+"KEYCLOAK_URL", ""),
+		KeycloakRealm:      env.String(arEnv+"KEYCLOAK_REALM", ""),
+		KeycloakClient:     env.String(arEnv+"KEYCLOAK_CLIENT_ID", ""),
+		KeycloakSecretFile: env.String(arEnv+"KEYCLOAK_SECRET_FILE", ""),
+		KeycloakInsecure:   env.Bool(arEnv+"KEYCLOAK_INSECURE", false),
 
 		Group:            env.String(arEnv+"GROUP", DefaultGroup),
 		EmailLifespan:    env.Duration(arEnv+"EMAIL_LIFESPAN", DefaultEmailLifespan),
 		EmailClientID:    env.String(arEnv+"EMAIL_CLIENT_ID", ""),
 		EmailRedirectURI: env.String(arEnv+"EMAIL_REDIRECT_URI", ""),
 
-		ClientConfigNamespace: env.String(arEnv+"CLIENTCONFIG_NAMESPACE", DefaultClientConfigNamespace),
-		OIDCIssuer:            env.String(arEnv+"OIDC_ISSUER", ""),
+		Authn: option.AuthnOptions{
+			URL:       env.String(arEnv+"AUTHN_URL", ""),
+			TokenFile: env.String(arEnv+"AUTHN_TOKEN_FILE", ""),
+		},
+		Confirmation: option.ConfirmationOptions{
+			LinkBaseURL: env.String(arEnv+"CONFIRM_LINK_BASE_URL", ""),
+			TTL:         env.Duration(arEnv+"CONFIRM_TTL", DefaultConfirmationTTL),
+			MaxFailures: int32(env.Int(arEnv+"CONFIRM_MAX_FAILURES", DefaultConfirmationMaxFailures)),
+			Mail: mail.Config{
+				Mode:             env.String(arEnv+"SMTP_MODE", mail.ModeXOAUTH2),
+				Host:             env.String(arEnv+"SMTP_HOST", ""),
+				Port:             env.Int(arEnv+"SMTP_PORT", 587),
+				Mailbox:          env.String(arEnv+"SMTP_MAILBOX", ""),
+				FromName:         env.String(arEnv+"SMTP_FROM_NAME", "Krateo"),
+				TenantID:         env.String(arEnv+"SMTP_TENANT_ID", ""),
+				ClientID:         env.String(arEnv+"SMTP_CLIENT_ID", ""),
+				ClientSecretFile: env.String(arEnv+"SMTP_CLIENT_SECRET_FILE", ""),
+			},
+		},
 	}
 	var missing []string
-	for k, v := range map[string]string{
-		"KEYCLOAK_URL": o.KeycloakBaseURL, "KEYCLOAK_REALM": o.KeycloakRealm, "KEYCLOAK_CLIENT_ID": o.KeycloakClient,
-		"KEYCLOAK_SECRET_NAMESPACE": o.KeycloakSecret.Namespace, "KEYCLOAK_SECRET_NAME": o.KeycloakSecret.Name,
-		"KEYCLOAK_SECRET_KEY": o.KeycloakSecret.Key,
-	} {
+	need := func(k, v string) {
 		if v == "" {
 			missing = append(missing, arEnv+k)
 		}
 	}
+	need("KEYCLOAK_URL", o.KeycloakBaseURL)
+	need("KEYCLOAK_REALM", o.KeycloakRealm)
+	need("KEYCLOAK_CLIENT_ID", o.KeycloakClient)
+	need("KEYCLOAK_SECRET_FILE", o.KeycloakSecretFile)
+	need("AUTHN_URL", o.Authn.URL)
+	need("AUTHN_TOKEN_FILE", o.Authn.TokenFile)
+	need("CONFIRM_LINK_BASE_URL", o.Confirmation.LinkBaseURL)
+	need("SMTP_HOST", o.Confirmation.Mail.Host)
+	need("SMTP_MAILBOX", o.Confirmation.Mail.Mailbox)
+	switch o.Confirmation.Mail.Mode {
+	case mail.ModeXOAUTH2:
+		need("SMTP_TENANT_ID", o.Confirmation.Mail.TenantID)
+		need("SMTP_CLIENT_ID", o.Confirmation.Mail.ClientID)
+		need("SMTP_CLIENT_SECRET_FILE", o.Confirmation.Mail.ClientSecretFile)
+	case mail.ModePlain:
+	default:
+		return nil, fmt.Errorf("%sSMTP_MODE must be %s or %s", arEnv, mail.ModeXOAUTH2, mail.ModePlain)
+	}
 	if o.EmailLifespan < time.Minute {
 		return nil, fmt.Errorf("%sEMAIL_LIFESPAN must be at least 1m", arEnv)
+	}
+	if o.Confirmation.TTL < time.Minute {
+		return nil, fmt.Errorf("%sCONFIRM_TTL must be at least 1m", arEnv)
 	}
 
 	if env.Bool(arEnv+"HUBSPOT_ENABLED", false) {
@@ -70,18 +104,12 @@ func OptionsFromEnv() (*option.AccessRequestOptions, error) {
 				PageURI:                      env.String(arEnv+"HUBSPOT_PAGE_URI", ""),
 				PageName:                     env.String(arEnv+"HUBSPOT_PAGE_NAME", ""),
 			},
-			TokenSecret: secretRef(arEnv + "HUBSPOT_TOKEN_SECRET_"),
+			TokenFile: env.String(arEnv+"HUBSPOT_TOKEN_FILE", ""),
 		}
-		for k, v := range map[string]string{
-			"HUBSPOT_PORTAL_ID": h.Config.PortalID, "HUBSPOT_FORM_GUID": h.Config.FormGUID,
-			"HUBSPOT_PROCESSING_CONSENT_TEXT": h.Config.ProcessingConsentText,
-			"HUBSPOT_TOKEN_SECRET_NAMESPACE":  h.TokenSecret.Namespace, "HUBSPOT_TOKEN_SECRET_NAME": h.TokenSecret.Name,
-			"HUBSPOT_TOKEN_SECRET_KEY": h.TokenSecret.Key,
-		} {
-			if v == "" {
-				missing = append(missing, arEnv+k)
-			}
-		}
+		need("HUBSPOT_PORTAL_ID", h.Config.PortalID)
+		need("HUBSPOT_FORM_GUID", h.Config.FormGUID)
+		need("HUBSPOT_PROCESSING_CONSENT_TEXT", h.Config.ProcessingConsentText)
+		need("HUBSPOT_TOKEN_FILE", h.TokenFile)
 		o.HubSpot = h
 	}
 	if len(missing) > 0 {
@@ -89,14 +117,4 @@ func OptionsFromEnv() (*option.AccessRequestOptions, error) {
 		return nil, errors.New("the AccessRequest controller is enabled but unset: " + strings.Join(missing, ", "))
 	}
 	return o, nil
-}
-
-func secretRef(prefix string) commonv1.SecretKeySelector {
-	return commonv1.SecretKeySelector{
-		Reference: commonv1.Reference{
-			Namespace: env.String(prefix+"NAMESPACE", ""),
-			Name:      env.String(prefix+"NAME", ""),
-		},
-		Key: env.String(prefix+"KEY", ""),
-	}
 }

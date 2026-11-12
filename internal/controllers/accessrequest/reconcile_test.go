@@ -3,6 +3,7 @@ package accessrequest
 import (
 	"context"
 	"fmt"
+	"os"
 
 	"encoding/json"
 	"github.com/krateo-platformops/audit"
@@ -13,10 +14,11 @@ import (
 	"time"
 
 	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/authn"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp/idptest"
 	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
-	corev1 "k8s.io/api/core/v1"
+	"go.opentelemetry.io/otel/propagation"
 	rbacv1 "k8s.io/api/rbac/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -112,9 +114,7 @@ func TestApproveHappyPath(t *testing.T) {
 	}
 
 	// First sign-in: authn writes the claimed clientconfig.
-	if err := h.kube.Create(context.Background(), clientConfig("ada", []string{"oidc", issuer, id})); err != nil {
-		t.Fatal(err)
-	}
+	h.take("ada", "name_claimed") // authn now holds the name as claimed
 	h.reconcile()
 	cr = h.get()
 	if cr.Status.Phase != accessrequestv1alpha1.PhaseOnboarded || cr.Status.OnboardedAt == nil {
@@ -157,14 +157,16 @@ func TestConflictWritesNothing(t *testing.T) {
 	cases := map[string]struct {
 		objs    []client.Object
 		kcUser  bool
+		taken   string
 		wantWhy string
 	}{
-		"keycloak user exists": {kcUser: true, wantWhy: "identity-provider user"},
-		"clientconfig exists, claimed": {
-			objs:    []client.Object{clientConfig("ada", []string{"github", "https://github.com", "1234"})},
-			wantWhy: "ada-clientconfig",
-		},
-		"clientconfig exists, unclaimed": {objs: []client.Object{clientConfig("ada", nil)}, wantWhy: "ada-clientconfig"},
+		"keycloak user exists":     {kcUser: true, wantWhy: "identity-provider user"},
+		"authn: name_claimed":      {taken: "name_claimed", wantWhy: "not available (name_claimed)"},
+		"authn: name_held_legacy":  {taken: "name_held_legacy", wantWhy: "(name_held_legacy)"},
+		"authn: name_provisioned":  {taken: "name_provisioned", wantWhy: "(name_provisioned)"},
+		"authn: name_bound":        {taken: "name_bound", wantWhy: "(name_bound)"},
+		"authn: reserved":          {taken: "reserved", wantWhy: "(reserved)"},
+		"authn: an unknown reason": {taken: "something_new", wantWhy: "(unknown)"},
 		"rolebinding binds the user": {
 			objs: []client.Object{&rbacv1.RoleBinding{
 				ObjectMeta: metav1.ObjectMeta{Name: "rb", Namespace: "tenant-ada"},
@@ -188,9 +190,8 @@ func TestConflictWritesNothing(t *testing.T) {
 			if tc.kcUser {
 				h.fk.AddUser("ada")
 			}
-			var before *corev1.Secret
-			if cc := (&corev1.Secret{}); h.kube.Get(context.Background(), client.ObjectKey{Namespace: DefaultClientConfigNamespace, Name: "ada-clientconfig"}, cc) == nil {
-				before = cc
+			if tc.taken != "" {
+				h.take("ada", tc.taken)
 			}
 			h.reconcile()
 			h.decide(accessrequestv1alpha1.DecisionApproved, true)
@@ -211,15 +212,7 @@ func TestConflictWritesNothing(t *testing.T) {
 			if cr.Status.KeycloakUserID != "" || h.hs.Calls(hsContact) != 0 {
 				t.Fatalf("a conflict must not record a user nor update HubSpot (%q, %d)", cr.Status.KeycloakUserID, h.hs.Calls(hsContact))
 			}
-			if before != nil {
-				after := &corev1.Secret{}
-				if err := h.kube.Get(context.Background(), client.ObjectKeyFromObject(before), after); err != nil {
-					t.Fatalf("the clientconfig Secret must survive: %v", err)
-				}
-				if after.ResourceVersion != before.ResourceVersion {
-					t.Fatal("the clientconfig Secret was modified")
-				}
-			}
+
 		})
 	}
 }
@@ -448,7 +441,7 @@ func TestHubSpotDownDoesNotBlock(t *testing.T) {
 
 func TestHubSpotTokenMissingIsAFailureNotABlock(t *testing.T) {
 	h := newHarness(t, nil, nil)
-	if err := h.kube.Delete(context.Background(), &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "hubspot-private-app", Namespace: hubspotTokenNS}}); err != nil {
+	if err := os.Remove(h.c.opts.HubSpot.TokenFile); err != nil {
 		t.Fatal(err)
 	}
 	h.reconcile()
@@ -473,24 +466,6 @@ func TestAgentikoContactIsAddressedByID(t *testing.T) {
 	h.reconcile()
 	if p := h.hs.Path(hsContact); p != "/crm/v3/objects/contacts/98765" {
 		t.Fatalf("contact path %q", p)
-	}
-}
-
-func TestClientConfigClaimedByAnotherIdentity(t *testing.T) {
-	h := newHarness(t, nil, nil, withoutHubSpot)
-	h.reconcile()
-	h.decide(accessrequestv1alpha1.DecisionApproved, true)
-	h.reconcile()
-	if err := h.kube.Create(context.Background(), clientConfig("ada", []string{"oidc", issuer, "someone-else"})); err != nil {
-		t.Fatal(err)
-	}
-	h.reconcile()
-	cr := h.get()
-	if cr.Status.Phase != accessrequestv1alpha1.PhaseEmailQueued || cr.Status.OnboardedAt != nil {
-		t.Fatalf("another identity's sign-in is not this user's onboarding: %q", cr.Status.Phase)
-	}
-	if c := cr.GetCondition(commonv1.TypeReady); c.Reason != accessrequestv1alpha1.ReasonClaimedByOther {
-		t.Fatalf("want Ready ClientConfigClaimedByOther, got %s", c.Reason)
 	}
 }
 
@@ -618,10 +593,8 @@ func TestKeycloakUserMismatchTakesNoAction(t *testing.T) {
 		if h.keycloakWrites() != writes || cr.Status.KeycloakUserID != id || cr.Status.LastResend == "t1" {
 			t.Fatal("a mismatch must take no automatic action (no resend, no rewrite of the id)")
 		}
-		// A clientconfig claimed by the new user is not this request's onboarding.
-		if err := h.kube.Create(context.Background(), clientConfig("ada", []string{"oidc", issuer, other})); err != nil {
-			t.Fatal(err)
-		}
+		// The name claimed (by the new user) is not this request's onboarding.
+		h.take("ada", "name_claimed")
 		h.reconcile()
 		if h.get().Status.OnboardedAt != nil {
 			t.Fatal("onboarded on a mismatched user")
@@ -894,13 +867,14 @@ func TestAdoptionIsBoundToThisRequest(t *testing.T) {
 	cases := map[string]struct {
 		attrs map[string][]string
 		drop  bool
+		taken string
 		objs  []client.Object
 	}{
-		"another request's UID":               {attrs: map[string][]string{AttributeAccessRequestUID: {"uid-other-request"}}},
-		"no attribute":                        {attrs: map[string][]string{}},
-		"two values":                          {attrs: map[string][]string{AttributeAccessRequestUID: {testUID, "uid-other-request"}}},
-		"this UID, but the realm drops it":    {attrs: map[string][]string{AttributeAccessRequestUID: {testUID}}, drop: true},
-		"this UID, but a clientconfig exists": {attrs: map[string][]string{AttributeAccessRequestUID: {testUID}}, objs: []client.Object{clientConfig("ada", nil)}},
+		"another request's UID":              {attrs: map[string][]string{AttributeAccessRequestUID: {"uid-other-request"}}},
+		"no attribute":                       {attrs: map[string][]string{}},
+		"two values":                         {attrs: map[string][]string{AttributeAccessRequestUID: {testUID, "uid-other-request"}}},
+		"this UID, but the realm drops it":   {attrs: map[string][]string{AttributeAccessRequestUID: {testUID}}, drop: true},
+		"this UID, but authn holds the name": {attrs: map[string][]string{AttributeAccessRequestUID: {testUID}}, taken: "name_claimed"},
 		"this UID, but a binding names the user": {attrs: map[string][]string{AttributeAccessRequestUID: {testUID}}, objs: []client.Object{&rbacv1.ClusterRoleBinding{
 			ObjectMeta: metav1.ObjectMeta{Name: "crb"},
 			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "view"},
@@ -912,6 +886,9 @@ func TestAdoptionIsBoundToThisRequest(t *testing.T) {
 			h := newHarness(t, nil, c.objs, withoutHubSpot)
 			h.fk.AddUserWithAttributes("ada", c.attrs)
 			h.fk.DropAttributes = c.drop
+			if c.taken != "" {
+				h.take("ada", c.taken)
+			}
 			h.reconcile()
 			h.decide(accessrequestv1alpha1.DecisionApproved, true)
 			h.reconcile()
@@ -999,5 +976,101 @@ func TestDecisionWithdrawnDuringTheCreateStopsTheRest(t *testing.T) {
 	h.reconcile()
 	if cr = h.get(); cr.Status.Phase != accessrequestv1alpha1.PhaseRejected || h.fk.Calls(idptest.CallActions) != 0 {
 		t.Fatalf("the next pass is the rejection, still no email: %q", cr.Status.Phase)
+	}
+}
+
+// TestNameCheckFailsClosed: anything but a 200 verdict from authn creates
+// nothing, and the condition tells a misconfigured opt-in from authn down.
+func TestNameCheckFailsClosed(t *testing.T) {
+	cases := []struct {
+		code       int
+		cause      string
+		wantReady  commonv1.ConditionReason
+		wantNameCk string
+	}{
+		{403, "UsernameCheckNotAllowed", accessrequestv1alpha1.ReasonNameCheckMisconfigured, "UsernameCheckNotAllowed"},
+		{403, "NoMapping", accessrequestv1alpha1.ReasonNameCheckMisconfigured, "NoMapping"},
+		{403, "AmbiguousMapping", accessrequestv1alpha1.ReasonNameCheckMisconfigured, "AmbiguousMapping"},
+		{403, "AudienceMismatch", accessrequestv1alpha1.ReasonNameCheckMisconfigured, "AudienceMismatch"},
+		{401, "MissingBearer", accessrequestv1alpha1.ReasonNameCheckMisconfigured, "MissingBearer"},
+		{400, "InvalidRequestBody", accessrequestv1alpha1.ReasonNameCheckRejected, "InvalidRequestBody"},
+		{503, "UsernameCheckFailed", accessrequestv1alpha1.ReasonNameCheckUnavailable, "UsernameCheckFailed"},
+	}
+	for _, c := range cases {
+		t.Run(fmt.Sprintf("%d %s", c.code, c.cause), func(t *testing.T) {
+			h := newHarness(t, nil, nil, withoutHubSpot)
+			h.reconcile()
+			h.decide(accessrequestv1alpha1.DecisionApproved, true)
+			h.authnFails(c.code, c.cause)
+			if _, err := h.reconcileErr(); err == nil {
+				t.Fatal("a failed check fails the reconcile (retried with backoff)")
+			}
+			cr := h.get()
+			ready, nc := cr.GetCondition(commonv1.TypeReady), cr.GetCondition(accessrequestv1alpha1.TypeNameCheck)
+			if ready.Reason != c.wantReady || !strings.Contains(ready.Message, c.cause) {
+				t.Fatalf("Ready %s %q, want %s naming %s", ready.Reason, ready.Message, c.wantReady, c.cause)
+			}
+			if nc.Status != metav1.ConditionFalse || string(nc.Reason) != c.wantNameCk {
+				t.Fatalf("NameCheck %s %s, want False %s", nc.Status, nc.Reason, c.wantNameCk)
+			}
+			if h.keycloakWrites() != 0 || cr.Status.KeycloakUserID != "" {
+				t.Fatal("fail closed: nothing created")
+			}
+			// authn back: the approval proceeds.
+			h.authnFails(0, "")
+			h.reconcile()
+			if cr = h.get(); cr.Status.Phase != accessrequestv1alpha1.PhaseEmailQueued ||
+				cr.GetCondition(accessrequestv1alpha1.TypeNameCheck).Status != metav1.ConditionTrue {
+				t.Fatalf("after recovery: %q", cr.Status.Phase)
+			}
+		})
+	}
+	t.Run("authn unreachable", func(t *testing.T) {
+		h := newHarness(t, nil, nil, withoutHubSpot)
+		h.authn.srv.Close()
+		h.reconcile()
+		h.decide(accessrequestv1alpha1.DecisionApproved, true)
+		_, _ = h.reconcileErr()
+		cr := h.get()
+		if r := cr.GetCondition(commonv1.TypeReady).Reason; r != accessrequestv1alpha1.ReasonNameCheckUnavailable || h.keycloakWrites() != 0 {
+			t.Fatalf("Ready %s, writes %d", r, h.keycloakWrites())
+		}
+	})
+}
+
+// TestNameCheckJoinsTheReconcileTrace: the call carries the reconcile's trace
+// and the baggage, so authn's audit row joins the controller's. A negative
+// control with propagation off fails the same assertion.
+func TestNameCheckJoinsTheReconcileTrace(t *testing.T) {
+	check := func(prop propagation.TextMapPropagator) (string, string) {
+		h := newHarness(t, nil, nil, withoutHubSpot)
+		h.c.names = authn.New(authn.Config{URL: h.authn.srv.URL, TokenFile: h.c.opts.Authn.TokenFile, Propagator: prop})
+		h.reconcile()
+		h.decide(accessrequestv1alpha1.DecisionApproved, true)
+		h.reconcile()
+		var traceID string
+		for _, s := range h.audit.Spans.Ended() {
+			if s.Name() == "accessrequest.username_check" {
+				traceID = s.SpanContext().TraceID().String()
+			}
+		}
+		if traceID == "" {
+			t.Fatal("no username-check span")
+		}
+		hdr := h.authn.hdr
+		parts := strings.Split(hdr.Get("Traceparent"), "-")
+		why := ""
+		if len(parts) != 4 || parts[1] != traceID {
+			why = "traceparent " + hdr.Get("Traceparent") + " is not the reconcile's trace " + traceID
+		} else if !strings.Contains(hdr.Get("Baggage"), "session.id=") {
+			why = "baggage " + hdr.Get("Baggage") + " has no session.id"
+		}
+		return why, traceID
+	}
+	if why, _ := check(propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{})); why != "" {
+		t.Fatal(why)
+	}
+	if why, _ := check(propagation.NewCompositeTextMapPropagator()); why == "" {
+		t.Fatal("control: with propagation off the assertion must fail")
 	}
 }

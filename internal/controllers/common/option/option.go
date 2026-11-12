@@ -3,11 +3,11 @@ package option
 import (
 	"time"
 
-	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
 	"github.com/krateo-platformops/provider-runtime/pkg/controller"
 	"go.opentelemetry.io/otel/metric"
 
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/hubspot"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/mail"
 
 	"github.com/krateo-platformops/audit"
 	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
@@ -59,8 +59,9 @@ type AccessRequestOptions struct {
 	KeycloakBaseURL string
 	KeycloakRealm   string
 	KeycloakClient  string
-	// KeycloakSecret is the client secret's Secret key.
-	KeycloakSecret commonv1.SecretKeySelector
+	// KeycloakSecretFile is the client secret, mounted from its Secret: the
+	// controller reads no Secret through the API.
+	KeycloakSecretFile string
 	// KeycloakInsecure skips TLS verification.
 	KeycloakInsecure bool
 
@@ -74,20 +75,38 @@ type AccessRequestOptions struct {
 	EmailClientID    string
 	EmailRedirectURI string
 
-	// ClientConfigNamespace holds authn's <username>-clientconfig Secrets.
-	ClientConfigNamespace string
-	// OIDCIssuer, when set, must be the issuer of the clientconfig claim
-	// for a sign-in to count as this user's onboarding.
-	OIDCIssuer string
+	// Authn is authn's internal username check: whether a name is taken
+	// (claimed, held, provisioned, bound, reserved) is authn's verdict.
+	Authn AuthnOptions
+
+	// Confirmation configures the email confirmation of a submission.
+	Confirmation ConfirmationOptions
 
 	// HubSpot is nil when the HubSpot copy is off.
 	HubSpot *HubSpotOptions
 }
 
+// AuthnOptions configure the client of authn's username check.
+type AuthnOptions struct {
+	// URL is authn's internal base URL.
+	URL string
+	// TokenFile is the projected ServiceAccount token, audience authn.
+	TokenFile string
+}
+
+// ConfirmationOptions configure the confirmation email.
+type ConfirmationOptions struct {
+	// LinkBaseURL is the requester's confirmation page.
+	LinkBaseURL string
+	TTL         time.Duration
+	MaxFailures int32
+	Mail        mail.Config
+}
+
 // HubSpotOptions configure the HubSpot copy.
 type HubSpotOptions struct {
 	Config hubspot.Config
-	// TokenSecret is the private-app token's Secret key. Its value is read
-	// on use, and never logged, recorded or written to a status.
-	TokenSecret commonv1.SecretKeySelector
+	// TokenFile is the private-app token, mounted from its Secret. It is
+	// read on use, and never logged, recorded or written to a status.
+	TokenFile string
 }

@@ -15,6 +15,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -32,8 +33,10 @@ import (
 	"github.com/krateo-platformops/audit"
 	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/authn"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/hubspot"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/mail"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
 	"github.com/krateo-platformops/identity-lifecycle/internal/naming"
 	plumbingevent "github.com/krateo-platformops/plumbing/kubeutil/event"
@@ -55,10 +58,6 @@ const (
 	DefaultEmailLifespan         = 72 * time.Hour
 	DefaultClientConfigNamespace = "krateo-system"
 )
-
-// ClaimAnnotation is the annotation authn writes on a <username>-clientconfig
-// Secret: the identity that owns the name, ["oidc","<issuer>","<sub>"].
-const ClaimAnnotation = "authn.krateo.io/claim"
 
 // Event reasons and actions.
 const (
@@ -114,11 +113,20 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 		reconciler.WithTimeout(o.Controller.Timeout),
 	)
 
-	return ctrl.NewControllerManagedBy(mgr).
+	if err := ctrl.NewControllerManagedBy(mgr).
 		Named(name).
 		WithOptions(o.Controller.ForControllerRuntime()).
 		For(&accessrequestv1alpha1.AccessRequest{}).
-		Complete(ratelimiter.New(name, r, o.Controller.GlobalRateLimiter))
+		Complete(ratelimiter.New(name, r, o.Controller.GlobalRateLimiter)); err != nil {
+		return err
+	}
+
+	// The confirmation of submissions, the step before a request exists.
+	cf := o.AccessRequest.Confirmation
+	subs := NewSubmissionReconciler(mgr.GetClient(), mgr.GetAPIReader(), mail.New(cf.Mail),
+		ConfirmationSettings{LinkBaseURL: cf.LinkBaseURL, TTL: cf.TTL, MaxFailures: cf.MaxFailures},
+		log.WithValues("controller", name+"-submissions"), plumbingevent.NewAPIRecorder(recorder), o.Audit)
+	return SetupSubmissions(mgr, subs, name+"-submissions")
 }
 
 // CacheByObject restricts the manager's cache of AccessRequests to their one
@@ -126,8 +134,11 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 // needs no cluster-wide right on them. Every key's type must be in the
 // manager's scheme when the manager is created (apis.NewScheme).
 func CacheByObject(namespace string) map[client.Object]cache.ByObject {
+	ns := map[string]cache.Config{namespace: {}}
 	return map[client.Object]cache.ByObject{
-		&accessrequestv1alpha1.AccessRequest{}: {Namespaces: map[string]cache.Config{namespace: {}}},
+		&accessrequestv1alpha1.AccessRequest{}:             {Namespaces: ns},
+		&accessrequestv1alpha1.AccessRequestSubmission{}:   {Namespaces: ns},
+		&accessrequestv1alpha1.AccessRequestConfirmation{}: {Namespaces: ns},
 	}
 }
 
@@ -161,9 +172,16 @@ type connector struct {
 	emails   *emailFailures
 	cap      *capWatch
 
-	// newGateway and hubspot are replaced by tests.
+	// newGateway, hubspot and names are replaced by tests.
 	newGateway func(idp.KeycloakOpts) idp.AccessGateway
 	hubspot    hubspot.Gateway
+	names      NameChecker
+}
+
+// A NameChecker is authn's username check (authn.Client).
+type NameChecker interface {
+	Check(ctx context.Context, username string) (authn.Verdict, authn.Write, error)
+	Address() string
 }
 
 func newConnector(kube client.Client, reader client.Reader, opts option.AccessRequestOptions, log logging.Logger,
@@ -174,13 +192,11 @@ func newConnector(kube client.Client, reader client.Reader, opts option.AccessRe
 	if opts.EmailLifespan <= 0 {
 		opts.EmailLifespan = DefaultEmailLifespan
 	}
-	if opts.ClientConfigNamespace == "" {
-		opts.ClientConfigNamespace = DefaultClientConfigNamespace
-	}
 	c := &connector{
 		kube: kube, reader: reader, opts: opts, log: log, rec: rec,
 		audit: em, excluded: excluded, tracer: otel.Tracer(tracerName), now: time.Now,
 		newGateway: func(o idp.KeycloakOpts) idp.AccessGateway { return idp.NewKeycloak(o) },
+		names:      authn.New(authn.Config{URL: opts.Authn.URL, TokenFile: opts.Authn.TokenFile}),
 	}
 	if opts.HubSpot != nil {
 		c.hubspot = hubspot.New(opts.HubSpot.Config)
@@ -193,14 +209,12 @@ func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconcile
 	if !ok {
 		return nil, errNotAccessRequest
 	}
-	ref := c.opts.KeycloakSecret
-	secret, err := resource.GetSecret(ctx, c.kube, &ref)
-	if err != nil {
-		return nil, fmt.Errorf("cannot get the identity provider client secret: %w", err)
-	}
-	if secret == "" {
-		// Name the reference, never the value.
-		return nil, fmt.Errorf("identity provider client secret %s/%s has no value at key %q", ref.Namespace, ref.Name, ref.Key)
+	// Mounted from its Secret: no Secret is read through the API.
+	raw, err := os.ReadFile(c.opts.KeycloakSecretFile)
+	secret := strings.TrimSpace(string(raw))
+	if err != nil || secret == "" {
+		// Name the file, never the value.
+		return nil, fmt.Errorf("the identity provider client secret file %s is unreadable or empty", c.opts.KeycloakSecretFile)
 	}
 	return &external{
 		kube:   c.kube,
@@ -215,6 +229,7 @@ func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconcile
 		}),
 		idpAddress: c.opts.KeycloakBaseURL,
 		hs:         c.hubspot,
+		names:      c.names,
 		log:        c.log.WithValues("name", cr.Name, "namespace", cr.Namespace),
 		rec:        c.rec,
 		audit:      c.audit,
@@ -254,6 +269,7 @@ type external struct {
 	// host[:port] only (server.address).
 	idpAddress string
 	hs         hubspot.Gateway
+	names      NameChecker
 	log        logging.Logger
 	rec        plumbingevent.Recorder
 	audit      *audit.Emitter
@@ -335,6 +351,9 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 		attribute(cr, stamp, now)
 		var err error
 		if ready, err = e.observeApproved(ctx, cr, now); err != nil {
+			if reconciler.IsReadyAssessed(err) {
+				cr.SetConditions(ready) // the runtime keeps it (fail closed, visibly)
+			}
 			return reconciler.ExternalObservation{}, err
 		}
 
@@ -422,6 +441,11 @@ func (e *external) observeApproved(ctx context.Context, cr *accessrequestv1alpha
 			return notReady(accessrequestv1alpha1.ReasonInvalidUsername, why+"; nothing was written"), nil
 		}
 		adopt, why, err := e.unavailable(ctx, cr)
+		if _, isNameCheck := authn.AsError(err); isNameCheck {
+			// Fail closed, visibly: Ready names the class, NameCheck the
+			// cause; the runtime retries with backoff.
+			return nameCheckReady(err), reconciler.ReadyAssessed(fmt.Errorf("the username check failed: %w", err))
+		}
 		if err != nil {
 			return commonv1.Condition{}, fmt.Errorf("cannot check the username's availability: %w", err)
 		}
@@ -465,20 +489,11 @@ func (e *external) observeApproved(ctx context.Context, cr *accessrequestv1alpha
 		return commonv1.Available().WithMessage("the user signed in"), nil
 	}
 
-	claimed, other, err := e.signedIn(ctx, cr)
-	if err != nil {
-		return commonv1.Condition{}, fmt.Errorf("cannot read the user's clientconfig: %w", err)
-	}
-	switch {
-	case claimed:
+	claimed, _, _ := e.signedIn(ctx, cr)
+	if claimed {
 		st.OnboardedAt = &metav1.Time{Time: now}
 		st.Phase = accessrequestv1alpha1.PhaseOnboarded
-		return commonv1.Available().WithMessage("the user signed in"), nil
-	case other:
-		st.Phase = accessrequestv1alpha1.PhaseEmailQueued
-		return notReady(accessrequestv1alpha1.ReasonClaimedByOther, fmt.Sprintf(
-			"Secret %s/%s exists without this user's claim: another identity signed in with the name",
-			e.opts.ClientConfigNamespace, clientConfigName(cr.Spec.Username))), nil
+		return commonv1.Available().WithMessage("the user signed in (authn holds the name as claimed)"), nil
 	}
 
 	st.Phase = accessrequestv1alpha1.PhaseEmailQueued

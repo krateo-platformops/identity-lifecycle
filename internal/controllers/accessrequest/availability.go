@@ -2,23 +2,20 @@ package accessrequest
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 
 	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/authn"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
-	corev1 "k8s.io/api/core/v1"
+	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
+	"go.opentelemetry.io/otel/baggage"
 	rbacv1 "k8s.io/api/rbac/v1"
-	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 // listPageSize pages the binding lists of the availability check.
 const listPageSize = 500
-
-// clientConfigName is the Secret authn writes for a user on its first sign-in.
-func clientConfigName(username string) string { return username + "-clientconfig" }
 
 // unavailable is the strict availability check run on an approval before
 // anything is written. It returns why the username is taken, "" when it is
@@ -54,13 +51,15 @@ func (e *external) unavailable(ctx context.Context, cr *accessrequestv1alpha1.Ac
 		adopt = usr.ID
 	}
 
-	exists, _, err := e.clientConfig(ctx, username)
+	// authn's verdict: reserved, claimed, held, provisioned or bound (its
+	// guard, the one sign-in applies). Fail closed: anything but a 200
+	// verdict is an error, and nothing is created.
+	v, err := e.nameCheck(ctx, cr, true)
 	if err != nil {
 		return "", "", err
 	}
-	if exists {
-		return "", fmt.Sprintf("Secret %s/%s exists: an identity already holds the name",
-			e.opts.ClientConfigNamespace, clientConfigName(username)), nil
+	if !v.Available {
+		return "", fmt.Sprintf("authn: the name %q is not available (%s)", username, v.Reason), nil
 	}
 
 	crbs := &rbacv1.ClusterRoleBindingList{}
@@ -118,37 +117,82 @@ func bindsUser(subjects []rbacv1.Subject, username string) bool {
 	return false
 }
 
-// clientConfig reads the metadata of the user's clientconfig Secret: whether
-// it exists, and its annotations.
-func (e *external) clientConfig(ctx context.Context, username string) (bool, map[string]string, error) {
-	obj := &metav1.PartialObjectMetadata{}
-	obj.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("Secret"))
-	key := client.ObjectKey{Namespace: e.opts.ClientConfigNamespace, Name: clientConfigName(username)}
-	if err := e.reader.Get(ctx, key, obj); err != nil {
-		if kerrors.IsNotFound(err) {
-			return false, nil, nil
-		}
-		return false, nil, fmt.Errorf("cannot read Secret %s: %w", key, err)
+// nameCheck asks authn and records the call: one controller audit row
+// (cause_ref = the AccessRequest at its generation), the NameCheck condition.
+// The call carries the reconcile's trace context and baggage, so authn's own
+// row joins this one.
+//
+// Only the check that gates an approval is recorded (record true): the
+// onboarding poll asks on every poll of an EmailQueued request, and a row per
+// poll would bury the trail.
+func (e *external) nameCheck(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest, record bool) (authn.Verdict, error) {
+	ctx, end := e.span(ctx, "accessrequest.username_check")
+	defer end()
+	v, w, err := e.names.Check(withSession(ctx, cr), cr.Spec.Username)
+	if record {
+		e.emitExternal(ctx, cr, auditActionNameCheck, "post", e.names.Address(), idp.Write{Method: w.Method, Status: w.Status}, err)
 	}
-	return true, obj.GetAnnotations(), nil
+	if err != nil {
+		ae, _ := authn.AsError(err)
+		cause := "Unknown"
+		if ae != nil {
+			cause = ae.Cause
+		}
+		cr.SetConditions(commonv1.Condition{Type: accessrequestv1alpha1.TypeNameCheck, Status: metav1.ConditionFalse,
+			LastTransitionTime: metav1.Now(), Reason: commonv1.ConditionReason(cause), Message: err.Error()})
+		return v, err
+	}
+	cr.SetConditions(commonv1.Condition{Type: accessrequestv1alpha1.TypeNameCheck, Status: metav1.ConditionTrue,
+		LastTransitionTime: metav1.Now(), Reason: "Answered", Message: "authn answered the username check"})
+	return v, nil
 }
 
-// signedIn reports whether the user signed in: the clientconfig exists and
-// authn's claim on it is this Keycloak user (["oidc", issuer, sub] with sub
-// the persisted keycloakUserId, and the configured issuer when one is set).
-// other is true when the Secret exists without that claim.
+// BaggageSessionID is the baggage member that joins authn's audit row to
+// this controller's. A reconcile has no user session: unless the context
+// carries one already, it is the AccessRequest's UID (provisional, pending
+// the audit schema's choice for controllers).
+const BaggageSessionID = "session.id"
+
+func withSession(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest) context.Context {
+	bg := baggage.FromContext(ctx)
+	if bg.Member(BaggageSessionID).Key() != "" {
+		return ctx
+	}
+	m, err := baggage.NewMember(BaggageSessionID, string(cr.UID))
+	if err != nil {
+		return ctx
+	}
+	if bg, err = bg.SetMember(m); err != nil {
+		return ctx
+	}
+	return baggage.ContextWithBaggage(ctx, bg)
+}
+
+// nameCheckReady is the Ready condition of a failed username check, distinct
+// by class: a misconfigured opt-in or caller (401, 403), a request authn
+// refused (400), or authn not answering (503, transport). Fail closed.
+func nameCheckReady(err error) commonv1.Condition {
+	ae, ok := authn.AsError(err)
+	if !ok {
+		return notReady(accessrequestv1alpha1.ReasonNameCheckUnavailable, "the username check failed: "+err.Error()+"; nothing created, retried")
+	}
+	reason := accessrequestv1alpha1.ReasonNameCheckUnavailable
+	switch ae.Class {
+	case authn.ClassMisconfigured:
+		reason = accessrequestv1alpha1.ReasonNameCheckMisconfigured
+	case authn.ClassRejected:
+		reason = accessrequestv1alpha1.ReasonNameCheckRejected
+	}
+	return notReady(reason, ae.Error()+"; nothing created, retried")
+}
+
+// signedIn reports whether the user signed in: authn holds the name as
+// claimed (its clientconfig carries a claim) or held. A failed check is not
+// a sign-in.
 func (e *external) signedIn(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest) (claimed, other bool, err error) {
-	exists, ann, err := e.clientConfig(ctx, cr.Spec.Username)
-	if err != nil || !exists {
-		return false, false, err
+	v, err := e.nameCheck(ctx, cr, false)
+	if err != nil {
+		return false, false, nil
 	}
-	var claim []string
-	if json.Unmarshal([]byte(ann[ClaimAnnotation]), &claim) != nil || len(claim) != 3 {
-		return false, true, nil
-	}
-	if claim[0] != "oidc" || claim[2] != cr.Status.KeycloakUserID ||
-		(e.opts.OIDCIssuer != "" && claim[1] != e.opts.OIDCIssuer) {
-		return false, true, nil
-	}
-	return true, false, nil
+	return !v.Available && (v.Reason == authn.ReasonNameClaimed || v.Reason == authn.ReasonNameHeldLegacy), false, nil
 }

@@ -22,11 +22,13 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
+	"github.com/krateo-platformops/identity-lifecycle/internal/naming"
 	"golang.org/x/time/rate"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -37,6 +39,7 @@ import (
 const (
 	PathRequests = "/request-access/api/v1/requests"
 	PathHubSpot  = "/request-access/api/v1/hubspot"
+	PathConfirm  = "/request-access/api/v1/confirm"
 	PathHealth   = "/healthz"
 )
 
@@ -138,6 +141,8 @@ func route(path string) string {
 		return "portal"
 	case PathHubSpot:
 		return "hubspot"
+	case PathConfirm:
+		return "confirm"
 	case PathHealth:
 		return "health"
 	}
@@ -160,6 +165,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.reply(w, http.StatusOK, []byte(`{"status":"ok"}`+"\n"))
 	case PathRequests:
 		s.guard(w, r, s.portal)
+	case PathConfirm:
+		s.guard(w, r, s.confirm)
 	case PathHubSpot:
 		if !s.webhookEnabled() {
 			s.reply(w, http.StatusNotFound, bodyNotFound)
@@ -339,26 +346,79 @@ func (s *Server) hubspot(w http.ResponseWriter, r *http.Request, body []byte) {
 	s.file(r.Context(), w, f, accessrequestv1alpha1.SourceAgentiko, "hubspot")
 }
 
-// RequestName is the AccessRequest's name for an email: one request per
-// email address for as long as it exists, so a second submission is a
-// create the apiserver refuses (AlreadyExists), and changes nothing.
-func RequestName(email string) string {
-	sum := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(email))))
-	return "ar-" + hex.EncodeToString(sum[:16])
+// confirmRequest is the confirmation page's body: the submission and the
+// token, both from the link's fragment.
+type confirmRequest struct {
+	Submission string `json:"submission"`
+	Token      string `json:"token"`
 }
+
+var (
+	submissionNamePattern = regexp.MustCompile(`^` + naming.SubmissionPrefix + `[0-9a-f]{32}$`)
+	tokenPattern          = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
+)
+
+// confirm files a confirmation: the submission's name and the SHA-256 of the
+// presented token, never the token. The answer is the same 202 whether the
+// token is right or wrong, and for a replay (AlreadyExists): the controller
+// decides, and nothing is learned from the answer.
+func (s *Server) confirm(w http.ResponseWriter, r *http.Request, body []byte) {
+	var in confirmRequest
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&in); err != nil || dec.More() {
+		s.invalid(w, []string{"body"})
+		return
+	}
+	var bad []string
+	if !submissionNamePattern.MatchString(in.Submission) {
+		bad = append(bad, "submission")
+	}
+	if !tokenPattern.MatchString(in.Token) {
+		bad = append(bad, "token")
+	}
+	if len(bad) > 0 {
+		s.invalid(w, bad)
+		return
+	}
+	sum := sha256.Sum256([]byte(in.Token))
+	c := &accessrequestv1alpha1.AccessRequestConfirmation{
+		ObjectMeta: metav1.ObjectMeta{Name: in.Submission, Namespace: s.cfg.Namespace},
+		Spec:       accessrequestv1alpha1.AccessRequestConfirmationSpec{TokenHash: hex.EncodeToString(sum[:])},
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	err := s.create.Create(ctx, c)
+	switch {
+	case err == nil, kerrors.IsAlreadyExists(err):
+		s.reply(w, http.StatusAccepted, bodyAccepted)
+	case kerrors.IsForbidden(err) && strings.Contains(err.Error(), "exceeded quota"):
+		s.metrics.unavailable.WithLabelValues("confirm", "cap").Inc()
+		s.logWarn("Intake: the confirmation cap is reached; confirmations are refused with 503")
+		s.reply(w, http.StatusServiceUnavailable, bodyUnavailable)
+	default:
+		s.metrics.unavailable.WithLabelValues("confirm", "apiserver").Inc()
+		s.logWarn("Intake: cannot file the confirmation", "status", statusCode(err))
+		s.reply(w, http.StatusServiceUnavailable, bodyUnavailable)
+	}
+}
+
+// RequestName is the AccessRequest's name for an email (naming.RequestName).
+func RequestName(email string) string { return naming.RequestName(email) }
 
 // file creates the AccessRequest. A duplicate (one per email) gets the same
 // 202 as a new request; a full namespace (the ResourceQuota on
 // accessrequests) or an apiserver failure gets 503.
 func (s *Server) file(ctx context.Context, w http.ResponseWriter, f Fields, source, route string) {
-	ar := &accessrequestv1alpha1.AccessRequest{
-		ObjectMeta: metav1.ObjectMeta{Name: RequestName(f.Email), Namespace: s.cfg.Namespace},
-		Spec: accessrequestv1alpha1.AccessRequestSpec{
+	// An unconfirmed submission: the controller emails the confirmation
+	// link, and files the AccessRequest only once the link is opened.
+	ar := &accessrequestv1alpha1.AccessRequestSubmission{
+		ObjectMeta: metav1.ObjectMeta{Name: naming.SubmissionName(f.Email), Namespace: s.cfg.Namespace},
+		Spec: accessrequestv1alpha1.AccessRequestSubmissionSpec{
 			FirstName: f.FirstName, LastName: f.LastName, Email: f.Email, Company: f.Company,
 			Country: f.Country, Phone: f.Phone, Username: f.Username, UseCase: f.UseCase,
 			ConsentProcessing: f.ConsentProcessing, ConsentNewsletter: f.ConsentNewsletter,
 			Source: source, HubSpotContactID: f.HubSpotContactID,
-			Decision: accessrequestv1alpha1.DecisionPending,
 		},
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)

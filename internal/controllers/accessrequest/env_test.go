@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/mail"
 )
 
 func TestAccessRequestOptions(t *testing.T) {
@@ -12,12 +14,20 @@ func TestAccessRequestOptions(t *testing.T) {
 	}
 
 	t.Setenv(arEnv+"ENABLED", "true")
-	if _, err := OptionsFromEnv(); err == nil || !strings.Contains(err.Error(), arEnv+"KEYCLOAK_URL") {
-		t.Fatalf("enabled without Keycloak settings: want an error naming them, got %v", err)
+	_, err := OptionsFromEnv()
+	for _, k := range []string{"KEYCLOAK_URL", "KEYCLOAK_SECRET_FILE", "AUTHN_URL", "AUTHN_TOKEN_FILE", "CONFIRM_LINK_BASE_URL",
+		"SMTP_HOST", "SMTP_MAILBOX", "SMTP_TENANT_ID", "SMTP_CLIENT_ID", "SMTP_CLIENT_SECRET_FILE"} {
+		if err == nil || !strings.Contains(err.Error(), arEnv+k) {
+			t.Fatalf("enabled without settings: want an error naming %s, got %v", k, err)
+		}
 	}
 	for k, v := range map[string]string{
 		"KEYCLOAK_URL": "https://kc.example.com", "KEYCLOAK_REALM": "r", "KEYCLOAK_CLIENT_ID": "c",
-		"KEYCLOAK_SECRET_NAMESPACE": "krateo-system", "KEYCLOAK_SECRET_NAME": "kc", "KEYCLOAK_SECRET_KEY": "secret",
+		"KEYCLOAK_SECRET_FILE": "/var/run/secrets/keycloak/clientSecret",
+		"AUTHN_URL":            "http://authn-internal.krateo-system.svc:8090", "AUTHN_TOKEN_FILE": "/var/run/secrets/authn/token",
+		"CONFIRM_LINK_BASE_URL": "https://cmp.example.com/request-access/confirm",
+		"SMTP_HOST":             "smtp.office365.com", "SMTP_MAILBOX": "noreply@example.com",
+		"SMTP_TENANT_ID": "t", "SMTP_CLIENT_ID": "a", "SMTP_CLIENT_SECRET_FILE": "/var/run/secrets/smtp/clientSecret",
 	} {
 		t.Setenv(arEnv+k, v)
 	}
@@ -25,15 +35,28 @@ func TestAccessRequestOptions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if o.Namespace != "krateo-access-requests" || o.Group != "tenants" || o.EmailLifespan != 72*time.Hour ||
-		o.ClientConfigNamespace != "krateo-system" || o.HubSpot != nil || o.KeycloakSecret.Name != "kc" {
+	if o.Namespace != "krateo-access-requests" || o.Group != "tenants" || o.EmailLifespan != 72*time.Hour || o.HubSpot != nil ||
+		o.Confirmation.TTL != 24*time.Hour || o.Confirmation.MaxFailures != 5 || o.Confirmation.Mail.Mode != mail.ModeXOAUTH2 ||
+		o.Confirmation.Mail.Port != 587 || o.KeycloakSecretFile == "" || o.Authn.TokenFile == "" {
 		t.Fatalf("defaults: %+v", o)
 	}
 
+	t.Setenv(arEnv+"SMTP_MODE", "plain")
+	t.Setenv(arEnv+"SMTP_TENANT_ID", "")
+	if _, err := OptionsFromEnv(); err != nil {
+		t.Fatalf("plain mode needs no Entra app: %v", err)
+	}
+	t.Setenv(arEnv+"SMTP_MODE", "starttls-please")
+	if _, err := OptionsFromEnv(); err == nil || !strings.Contains(err.Error(), "SMTP_MODE") {
+		t.Fatalf("an unknown mode: got %v", err)
+	}
+	t.Setenv(arEnv+"SMTP_MODE", "plain")
+
 	t.Setenv(arEnv+"HUBSPOT_ENABLED", "true")
-	if _, err := OptionsFromEnv(); err == nil || !strings.Contains(err.Error(), arEnv+"HUBSPOT_PORTAL_ID") {
+	if _, err := OptionsFromEnv(); err == nil || !strings.Contains(err.Error(), arEnv+"HUBSPOT_TOKEN_FILE") {
 		t.Fatalf("HubSpot enabled without settings: got %v", err)
 	}
+	t.Setenv(arEnv+"HUBSPOT_ENABLED", "false")
 	t.Setenv(arEnv+"EMAIL_LIFESPAN", "10s")
 	if _, err := OptionsFromEnv(); err == nil || !strings.Contains(err.Error(), "EMAIL_LIFESPAN") {
 		t.Fatalf("a 10s link: got %v", err)

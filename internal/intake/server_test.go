@@ -3,6 +3,8 @@ package intake
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -14,6 +16,7 @@ import (
 	"time"
 
 	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
+	"github.com/krateo-platformops/identity-lifecycle/internal/naming"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -96,9 +99,9 @@ func (f *fixture) post(path string, body any, h map[string]string) *httptest.Res
 	return w
 }
 
-func (f *fixture) list() []accessrequestv1alpha1.AccessRequest {
+func (f *fixture) list() []accessrequestv1alpha1.AccessRequestSubmission {
 	f.t.Helper()
-	l := &accessrequestv1alpha1.AccessRequestList{}
+	l := &accessrequestv1alpha1.AccessRequestSubmissionList{}
 	if err := f.kube.List(context.Background(), l); err != nil {
 		f.t.Fatal(err)
 	}
@@ -131,12 +134,12 @@ func TestPortalValidRequestIsFiled(t *testing.T) {
 		t.Fatalf("want 1 AccessRequest, got %d", len(items))
 	}
 	ar := items[0]
-	if ar.Name != RequestName("ada@example.com") || ar.Namespace != testNS {
+	if ar.Name != naming.SubmissionName("ada@example.com") || ar.Namespace != testNS {
 		t.Fatalf("name %s/%s", ar.Namespace, ar.Name)
 	}
 	s := ar.Spec
 	if s.FirstName != "Ada" || s.Email != "ada@example.com" || s.Country != "GB" || s.Username != "ada" ||
-		s.Source != accessrequestv1alpha1.SourcePortal || s.Decision != accessrequestv1alpha1.DecisionPending ||
+		s.Source != accessrequestv1alpha1.SourcePortal ||
 		!s.ConsentProcessing || !s.ConsentNewsletter || s.Phone != "+441234567890" || s.HubSpotContactID != "" {
 		t.Fatalf("spec %+v", s)
 	}
@@ -373,7 +376,7 @@ func TestWebhookValidV3CreatesTheRequest(t *testing.T) {
 	}
 	s := items[0].Spec
 	if s.Source != accessrequestv1alpha1.SourceAgentiko || s.HubSpotContactID != "98765" || s.Username != "grace" ||
-		s.Email != "grace@example.com" || !s.ConsentProcessing || s.ConsentNewsletter || s.Decision != accessrequestv1alpha1.DecisionPending {
+		s.Email != "grace@example.com" || !s.ConsentProcessing || s.ConsentNewsletter {
 		t.Fatalf("spec %+v", s)
 	}
 	// The same contact again (a HubSpot retry, or a replay within the window): same answer, nothing changed.
@@ -572,5 +575,44 @@ func TestCapReachedIsCounted(t *testing.T) {
 	}
 	if len(warned) != 1 || !strings.Contains(warned[0], "cap is reached") {
 		t.Fatalf("want one WARN naming the cap, got %v", warned)
+	}
+}
+
+// The confirmation route files only the token's hash, named after the
+// submission, and answers the same 202 whatever the token.
+func TestConfirmFilesTheHashOnly(t *testing.T) {
+	f := newFixture(t)
+	sub := naming.SubmissionName("ada@example.com")
+	token := strings.Repeat("A", 20) + "_-" + strings.Repeat("b", 21) // 43 base64url characters
+	w := f.post(PathConfirm, map[string]string{"submission": sub, "token": token}, nil)
+	assertAccepted(t, w)
+	assertNoCORS(t, w)
+	c := &accessrequestv1alpha1.AccessRequestConfirmation{}
+	if err := f.kube.Get(context.Background(), client.ObjectKey{Namespace: testNS, Name: sub}, c); err != nil {
+		t.Fatalf("the confirmation is filed under the submission's name: %v", err)
+	}
+	sum := sha256.Sum256([]byte(token))
+	if c.Spec.TokenHash != hex.EncodeToString(sum[:]) {
+		t.Fatal("the confirmation holds the token's SHA-256")
+	}
+	raw, _ := json.Marshal(c)
+	if strings.Contains(string(raw), token) {
+		t.Fatal("the token itself was stored")
+	}
+	// A replay, or another token for the same submission: the same answer, nothing changed.
+	other := strings.Repeat("Z", 43)
+	assertAccepted(t, f.post(PathConfirm, map[string]string{"submission": sub, "token": other}, nil))
+	if err := f.kube.Get(context.Background(), client.ObjectKey{Namespace: testNS, Name: sub}, c); err != nil || c.Spec.TokenHash != hex.EncodeToString(sum[:]) {
+		t.Fatal("a second confirmation changes nothing")
+	}
+	// Malformed: 400 naming the fields.
+	w = f.post(PathConfirm, map[string]string{"submission": "ar-x", "token": "short"}, nil)
+	var got struct{ Fields []string }
+	_ = json.Unmarshal(w.Body.Bytes(), &got)
+	if w.Code != http.StatusBadRequest || strings.Join(got.Fields, ",") != "submission,token" {
+		t.Fatalf("want 400 [submission token], got %d %v", w.Code, got.Fields)
+	}
+	if w := f.post(PathConfirm, `{"submission":"x","token":"y","extra":1}`, nil); w.Code != http.StatusBadRequest {
+		t.Fatalf("unknown field: want 400, got %d", w.Code)
 	}
 }

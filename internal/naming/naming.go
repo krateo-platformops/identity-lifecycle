@@ -7,8 +7,11 @@
 package naming
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"regexp"
+	"strings"
 
 	"github.com/krateo-platformops/plumbing/usernames"
 )
@@ -45,3 +48,22 @@ func CheckUsername(username string) error {
 	}
 	return nil
 }
+
+// The names derived from an email address: one submission and one request per
+// address while it exists. A second submission is a create the apiserver
+// refuses (AlreadyExists), and changes nothing.
+const (
+	SubmissionPrefix = "sub-"
+	RequestPrefix    = "ar-"
+)
+
+func emailHash(email string) string {
+	sum := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(email))))
+	return hex.EncodeToString(sum[:16])
+}
+
+// SubmissionName is the AccessRequestSubmission's name for an email.
+func SubmissionName(email string) string { return SubmissionPrefix + emailHash(email) }
+
+// RequestName is the AccessRequest's name for an email.
+func RequestName(email string) string { return RequestPrefix + emailHash(email) }

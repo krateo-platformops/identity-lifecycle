@@ -85,6 +85,11 @@ const (
 	// controller was provisioning, so the remaining steps were not sent. The
 	// message says what was done (a user created is left as is).
 	TypeProvisioningInterrupted prv1.ConditionType = "ProvisioningInterrupted"
+
+	// TypeNameCheck: authn's username check. True when authn answered a
+	// verdict; False with authn's cause as the reason (UsernameCheckNotAllowed,
+	// NoMapping, UsernameCheckFailed, ...) when it did not.
+	TypeNameCheck prv1.ConditionType = "NameCheck"
 )
 
 // Reasons of the Ready and HubSpotSynced conditions.
@@ -113,6 +118,13 @@ const (
 	ReasonHubSpotFailed  prv1.ConditionReason = "Failed"
 
 	ReasonDecisionWithdrawn prv1.ConditionReason = "DecisionWithdrawn"
+
+	// The username check failed (fail closed): a misconfigured opt-in or
+	// caller (authn 401/403), a request authn refused (400), or authn not
+	// answering (503, transport).
+	ReasonNameCheckMisconfigured prv1.ConditionReason = "NameCheckMisconfigured"
+	ReasonNameCheckRejected      prv1.ConditionReason = "NameCheckRejected"
+	ReasonNameCheckUnavailable   prv1.ConditionReason = "NameCheckUnavailable"
 
 	ReasonDuplicateUsername prv1.ConditionReason = "OtherRequestsAskForIt"
 	ReasonUniqueUsername    prv1.ConditionReason = "NoOtherRequest"

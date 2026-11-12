@@ -4,11 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
-	"github.com/krateo-platformops/provider-runtime/pkg/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
@@ -183,19 +184,16 @@ func (e *external) hubspotWrite(ctx context.Context, cr *accessrequestv1alpha1.A
 	return true
 }
 
-// hubspotToken reads the private-app token. Its value is returned to the
-// caller only; errors name the reference, never the value.
-func (e *external) hubspotToken(ctx context.Context) (string, error) {
+// hubspotToken reads the private-app token from its mounted file. Its value
+// is returned to the caller only; errors name the file, never the value.
+func (e *external) hubspotToken(context.Context) (string, error) {
 	if e.opts.HubSpot == nil {
 		return "", errors.New("hubspot: not configured")
 	}
-	ref := e.opts.HubSpot.TokenSecret
-	tok, err := resource.GetSecret(ctx, e.kube, &ref)
-	if err != nil {
-		return "", fmt.Errorf("hubspot: cannot read the private-app token Secret %s/%s", ref.Namespace, ref.Name)
-	}
-	if tok == "" {
-		return "", fmt.Errorf("hubspot: the private-app token Secret %s/%s has no value at key %q", ref.Namespace, ref.Name, ref.Key)
+	raw, err := os.ReadFile(e.opts.HubSpot.TokenFile)
+	tok := strings.TrimSpace(string(raw))
+	if err != nil || tok == "" {
+		return "", fmt.Errorf("hubspot: the private-app token file %s is unreadable or empty", e.opts.HubSpot.TokenFile)
 	}
 	return tok, nil
 }
