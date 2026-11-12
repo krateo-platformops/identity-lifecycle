@@ -48,6 +48,8 @@ const (
 	DefaultConfirmationTTL = 24 * time.Hour
 	// DefaultMaxNameChecks is how many username checks one token may spend.
 	DefaultMaxNameChecks = 10
+	// DefaultMaxFinalSubmits is how many final submits one token may spend.
+	DefaultMaxFinalSubmits = 3
 	// DefaultResultTTL is how long an answered confirmation is kept unread.
 	DefaultResultTTL = time.Minute
 )
@@ -103,6 +105,8 @@ type ConfirmationSettings struct {
 	TTL         time.Duration
 	// MaxNameChecks is how many username checks one token may spend.
 	MaxNameChecks int32
+	// MaxFinalSubmits is how many final submits one token may spend.
+	MaxFinalSubmits int32
 	// ResultTTL is how long an answered confirmation is kept unread.
 	ResultTTL time.Duration
 	Subject   string
@@ -114,6 +118,9 @@ func (s *ConfirmationSettings) defaults() {
 	}
 	if s.MaxNameChecks <= 0 {
 		s.MaxNameChecks = DefaultMaxNameChecks
+	}
+	if s.MaxFinalSubmits <= 0 {
+		s.MaxFinalSubmits = DefaultMaxFinalSubmits
 	}
 	if s.ResultTTL <= 0 {
 		s.ResultTTL = DefaultResultTTL

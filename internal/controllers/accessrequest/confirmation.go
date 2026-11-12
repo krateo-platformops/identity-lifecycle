@@ -39,9 +39,10 @@ import (
 //     wrong token is counted on the submission (a Warning Event and
 //     krateo_accessrequest_confirmation_mismatches_total), never a reason to
 //     discard it;
-//   - a check or a final submit spends one of the link's MaxNameChecks,
-//     persisted on the submission before any lookup (a crash gives no free
-//     answer), and is Limit past it;
+//   - a check spends one of the link's MaxNameChecks, a final submit one of
+//     its MaxFinalSubmits (a budget of their own, so a link whose checks are
+//     spent can still file), persisted on the submission before any lookup
+//     (a crash gives no free answer), and each is Limit past its own;
 //   - the name is Available only when it meets the platform's rules, no
 //     identity-provider user holds it, no AccessRequest that is not rejected
 //     asks for it, and authn answers it available. Unavailable never says
@@ -49,8 +50,8 @@ import (
 //     never Available (fail closed);
 //   - the final submit runs the same check: Available files the
 //     AccessRequest (decision Pending) and deletes the submission, so the
-//     token is consumed (Filed); Unavailable consumes the token's budget
-//     only, and another name can be submitted; a request that cannot be
+//     token is consumed (Filed); Unavailable spends one final submit only,
+//     and another name can be submitted; a request that cannot be
 //     filed (its quota full) is Retry;
 //   - a ticket unanswered ResultTTL after its creation is deleted.
 //
@@ -195,6 +196,25 @@ func (r *ConfirmationReconciler) Reconcile(ctx context.Context, req reconcile.Re
 	return reconcile.Result{RequeueAfter: r.opts.ResultTTL + time.Second}, nil
 }
 
+// refundFinal gives back the final submit a Retry answer spent: nothing
+// about the name was learned, so only Unavailable submits use up the link's
+// tries (the page says "you tried N usernames that were already taken").
+// The spend stays persisted before the lookup, so a crash never gives a free
+// answer; a refund that fails only leaves the try spent (fail closed).
+func (r *ConfirmationReconciler) refundFinal(ctx context.Context, conf *accessrequestv1alpha1.AccessRequestConfirmation,
+	sub *accessrequestv1alpha1.AccessRequestSubmission) {
+	if !conf.Spec.Final {
+		return
+	}
+	if err := persistSubmission(ctx, r.kube, r.reader, sub, func(s *accessrequestv1alpha1.AccessRequestSubmission) {
+		if s.Status.FinalSubmits > 0 {
+			s.Status.FinalSubmits--
+		}
+	}); err != nil {
+		r.log.Info("A final submit answered Retry was not refunded", "submission", sub.Name, "error", err.Error())
+	}
+}
+
 // answer decides the confirmation's result, and returns the submission it
 // was decided on, and whether its token mismatched (counted once the answer
 // is written). An error is a write that must be retried (the budget): the
@@ -233,14 +253,20 @@ func (r *ConfirmationReconciler) answer(ctx context.Context, conf *accessrequest
 		return "", nil, false, err
 	}
 
-	// Checks and final submits spend one budget, persisted before any
-	// lookup: a final submit answered Unavailable is an answer about a name
-	// too, so it is not an unlimited oracle.
+	// Every answer about a name is budgeted, persisted before any lookup:
+	// checks against MaxNameChecks, final submits against MaxFinalSubmits.
+	// A final submit answered Unavailable is an answer about a name too, so
+	// it is bounded; its own budget keeps a link whose checks are spent able
+	// to file.
 	over := false
 	if err := persistSubmission(ctx, r.kube, r.reader, sub, func(s *accessrequestv1alpha1.AccessRequestSubmission) {
-		over = s.Status.NameChecks >= r.opts.MaxNameChecks
+		spent, max := &s.Status.NameChecks, r.opts.MaxNameChecks
+		if conf.Spec.Final {
+			spent, max = &s.Status.FinalSubmits, r.opts.MaxFinalSubmits
+		}
+		over = *spent >= max
 		if !over {
-			s.Status.NameChecks++
+			*spent++
 		}
 	}); err != nil {
 		return "", nil, false, fmt.Errorf("cannot spend a username check: %w", err)
@@ -252,6 +278,7 @@ func (r *ConfirmationReconciler) answer(ctx context.Context, conf *accessrequest
 	free, err := r.available(ctx, sub, conf.Spec.Username)
 	if err != nil {
 		r.log.Info("Username check could not be made; answered Retry", "submission", sub.Name, "error", err.Error())
+		r.refundFinal(ctx, conf, sub)
 		return accessrequestv1alpha1.ResultRetry, sub, false, nil
 	}
 	if !free {
@@ -265,6 +292,7 @@ func (r *ConfirmationReconciler) answer(ctx context.Context, conf *accessrequest
 		// request quota would otherwise keep it unanswered for ever); the
 		// token is not consumed.
 		r.log.Info("The request could not be filed; answered Retry", "submission", sub.Name, "error", err.Error())
+		r.refundFinal(ctx, conf, sub)
 		return accessrequestv1alpha1.ResultRetry, sub, false, nil
 	}
 	return accessrequestv1alpha1.ResultFiled, sub, false, nil

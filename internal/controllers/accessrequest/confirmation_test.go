@@ -189,8 +189,8 @@ func TestWrongTokensNeverDiscardTheSubmission(t *testing.T) {
 }
 
 // A token spends at most MaxNameChecks checks, persisted before any lookup;
-// past them a check is Limit with nothing looked up, and the final submit
-// still works.
+// past them a check is Limit with nothing looked up, and the final submit,
+// which has a budget of its own, still files.
 func TestChecksAreBudgetedPerToken(t *testing.T) {
 	h := newSubHarness(t)
 	token := h.emailed()
@@ -214,16 +214,42 @@ func TestChecksAreBudgetedPerToken(t *testing.T) {
 	if sub, _ := h.sub(); sub.Status.NameChecks != DefaultMaxNameChecks {
 		t.Fatalf("spent %d, want %d", sub.Status.NameChecks, DefaultMaxNameChecks)
 	}
-	// Final submits spend the same budget: past it a submit is Limit too,
-	// with nothing looked up, and the token is not consumed.
+	// The checks' budget spent, the link can still file: final submits
+	// draw their own.
+	if got := h.submit(token, "ada"); got != accessrequestv1alpha1.ResultFiled {
+		t.Fatalf("a final submit after the checks are spent: want Filed, got %s", got)
+	}
+}
+
+// Final submits have a budget of their own (MaxFinalSubmits), persisted
+// before any lookup: Unavailable submits spend it, past it a submit is Limit
+// with nothing looked up and the token not consumed, and checks are
+// unaffected by it.
+func TestFinalSubmitsAreBudgetedPerToken(t *testing.T) {
+	h := newSubHarness(t)
+	token := h.emailed()
+	h.fk.AddUser("taken")
+	for i := 1; i <= DefaultMaxFinalSubmits; i++ {
+		if got := h.submit(token, "taken"); got != accessrequestv1alpha1.ResultUnavailable {
+			t.Fatalf("submit %d: want Unavailable, got %s", i, got)
+		}
+	}
+	calls := h.authn.calls
 	if got := h.submit(token, "ada"); got != accessrequestv1alpha1.ResultLimit {
-		t.Fatalf("a final submit past the budget: want Limit, got %s", got)
+		t.Fatalf("submit %d: want Limit, got %s", DefaultMaxFinalSubmits+1, got)
 	}
 	if h.authn.calls != calls {
-		t.Fatal("a submit past the budget looks nothing up")
+		t.Fatal("a submit past its budget looks nothing up")
 	}
-	if _, ok := h.sub(); !ok {
+	sub, ok := h.sub()
+	if !ok {
 		t.Fatal("the token is not consumed")
+	}
+	if sub.Status.FinalSubmits != DefaultMaxFinalSubmits || sub.Status.NameChecks != 0 {
+		t.Fatalf("spent finals %d checks %d, want %d and 0", sub.Status.FinalSubmits, sub.Status.NameChecks, DefaultMaxFinalSubmits)
+	}
+	if got := h.check(token, "ada"); got != accessrequestv1alpha1.ResultAvailable {
+		t.Fatalf("checks keep their own budget: want Available, got %s", got)
 	}
 }
 
@@ -313,8 +339,8 @@ func TestChecksFailClosed(t *testing.T) {
 }
 
 // A final submit of a name taken in the meantime does not consume the token
-// (another name can be submitted) but spends the budget: an Unavailable
-// submit is an answer about a name, like a check.
+// (another name can be submitted) but spends one final submit: an
+// Unavailable submit is an answer about a name, like a check.
 func TestFinalSubmitOfATakenNameConsumesNothing(t *testing.T) {
 	h := newSubHarness(t)
 	token := h.emailed()
@@ -329,8 +355,8 @@ func TestFinalSubmitOfATakenNameConsumesNothing(t *testing.T) {
 	if !ok {
 		t.Fatal("the token is not consumed")
 	}
-	if sub.Status.NameChecks != 2 {
-		t.Fatalf("the Unavailable submit spent the budget like a check: want 2 spent, got %d", sub.Status.NameChecks)
+	if sub.Status.NameChecks != 1 || sub.Status.FinalSubmits != 1 {
+		t.Fatalf("want 1 check and 1 final submit spent, got %d and %d", sub.Status.NameChecks, sub.Status.FinalSubmits)
 	}
 	if got := h.submit(token, "ada-l"); got != accessrequestv1alpha1.ResultFiled {
 		t.Fatalf("another name: want Filed, got %s", got)
@@ -561,5 +587,26 @@ func TestConfirmationEmailCarriesNoRequesterText(t *testing.T) {
 	}
 	if !strings.HasPrefix(body, "Hello,\n") {
 		t.Fatalf("the email greets with \"Hello,\" only:\n%s", body)
+	}
+}
+
+// A final submit answered Retry (the identity provider down) gives its try
+// back: only Unavailable submits use up the link's tries, so a link is never
+// spent by an outage.
+func TestARetriedFinalSubmitIsRefunded(t *testing.T) {
+	h := newSubHarness(t)
+	token := h.emailed()
+	h.fk.Force(idptest.CallLookupUser, http.StatusInternalServerError)
+	for i := 0; i < DefaultMaxFinalSubmits+2; i++ {
+		if got := h.submit(token, "ada"); got != accessrequestv1alpha1.ResultRetry {
+			t.Fatalf("submit %d with the identity provider down: want Retry, got %s", i+1, got)
+		}
+	}
+	if sub, _ := h.sub(); sub.Status.FinalSubmits != 0 {
+		t.Fatalf("retried submits left %d tries spent, want 0", sub.Status.FinalSubmits)
+	}
+	h.fk.Force(idptest.CallLookupUser, 0)
+	if got := h.submit(token, "ada"); got != accessrequestv1alpha1.ResultFiled {
+		t.Fatalf("after the outage: want Filed, got %s", got)
 	}
 }

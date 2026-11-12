@@ -200,6 +200,14 @@ spec:
                   knowing the address could otherwise discard it.
                 format: int32
                 type: integer
+              finalSubmits:
+                description: |-
+                  FinalSubmits counts the final submits this submission's token has
+                  spent, a budget of their own: a link whose checks are spent can still
+                  file, and an Unavailable submit (an answer about a name too) is still
+                  bounded. Past the configured maximum a submit is answered Limit.
+                format: int32
+                type: integer
               nameChecks:
                 description: |-
                   NameChecks counts the username checks this submission's token has

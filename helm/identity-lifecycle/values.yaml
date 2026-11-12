@@ -101,8 +101,10 @@ accessRequest:
   confirmation:
     linkBaseUrl: ""
     ttl: 24h
-    # Answers one link may get: username checks and final submits share this budget.
+    # Username checks one link may make; past them a check is "limit", and the link can still submit.
     maxNameChecks: 10
+    # Final submits one link may make (its own budget: an "unavailable" submit spends one).
+    maxFinalSubmits: 3
     # How long a check or submit ticket is kept: unread after its answer, or unanswered after
     # its creation (the intake deletes its own tickets; this bounds what a crashed pod leaves).
     resultTtl: 1m

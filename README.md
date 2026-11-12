@@ -169,11 +169,15 @@ is filed before the requester's email address is confirmed:
    `Available`. A check spends one of the link's `confirmation.maxNameChecks` (10), persisted
    before any lookup; past them it is `Limit`. The confirmation controller runs one worker, so
    a link's answers never race on its budget.
-5. The **final submit** runs the same check and spends the same budget (an `Unavailable` final
-   is an answer about a name too): `Available` files the `AccessRequest`
-   (`spec.decision: Pending`) with that username and deletes the submission (`Filed`: the token
-   is consumed); `Unavailable` consumes only the budget, and another name can be submitted; a
-   request that cannot be filed (its quota full) is `Retry`. Two people
+5. The **final submit** runs the same check against a budget of its own,
+   `confirmation.maxFinalSubmits` (3), persisted before any lookup like the checks': a link whose
+   checks are spent can still file, and an `Unavailable` submit (an answer about a name too) is
+   still bounded. `Available` files the `AccessRequest` (`spec.decision: Pending`) with that
+   username and deletes the submission (`Filed`: the token is consumed); `Unavailable` spends one
+   try, and another name can be submitted; past the tries a submit is `Limit`, and the address can
+   request again once the link expires. A submit answered `Retry` (Keycloak or authn not
+   answering, or the request quota full) gives its try back, since nothing about the name was
+   learned: only taken names use up the tries. Two people
    can both be told a name is available before either submits ("available right now"): the
    second submit gets `Unavailable`. At approval the controller checks the name again (below).
 6. A wrong token is counted (`status.failures`, a Warning Event `ConfirmationTokenMismatch`,
@@ -194,11 +198,11 @@ is filed before the requester's email address is confirmed:
 
 **Enumeration bound.** A username's availability is answered only to the holder of a live
 link, so every answer costs a confirmed mailbox, and one link gets at most
-`confirmation.maxNameChecks` answers. One address has one submission (or one request) at a
+`confirmation.maxNameChecks + confirmation.maxFinalSubmits` answers. One address has one submission (or one request) at a
 time, the stored submissions are capped (`confirmation.maxStoredSubmissions`), and the intake's
 per-client, per-token and global buckets bound the rate. A catch-all domain multiplies the
 mailboxes an attacker controls, but not past the submissions cap: at most
-`maxStoredSubmissions × maxNameChecks` answers (20 000 with the defaults) are outstanding at
+`maxStoredSubmissions × (maxNameChecks + maxFinalSubmits)` answers (26 000 with the defaults) are outstanding at
 any time, each paid for with a filed form and an opened email.
 
 Until it is confirmed, a request is not actionable, not counted against the request cap (the
@@ -372,7 +376,7 @@ Rate limits back the gateway's (`429`): a token bucket per client (an IPv6 clien
 draws only after passing its own; the global rate must be at least 10× the per-client one (the
 render fails below that), so one client at its limit cannot exhaust it for everyone. The page's
 checks and submits (`page*`) have buckets of their own, and checks and final submits share a
-per-token one (`tokenChecksPerMinute`, `tokenBurst`; best effort per replica, the controller's
+per-token rate bucket (`tokenChecksPerMinute`, `tokenBurst`; best effort per replica, the controller's
 budget is the gate). The HubSpot webhook draws its own bucket, all senders together
 (`hubspotWebhook.ratePerMinute`, `burst`; HubSpot's senders share addresses), never the forms'. `accessRequest.intake.trustedProxies` (the gateway's CIDRs) is
 required: the render fails without it, since every request would otherwise share one bucket.

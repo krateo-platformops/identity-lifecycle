@@ -108,6 +108,12 @@ type AccessRequestSubmissionStatus struct {
 	// NameChecks counts the username checks this submission's token has
 	// spent; past the configured maximum a check is answered Limit.
 	NameChecks int32 `json:"nameChecks,omitempty"`
+
+	// FinalSubmits counts the final submits this submission's token has
+	// spent, a budget of their own: a link whose checks are spent can still
+	// file, and an Unavailable submit (an answer about a name too) is still
+	// bounded. Past the configured maximum a submit is answered Limit.
+	FinalSubmits int32 `json:"finalSubmits,omitempty"`
 }
 
 // +kubebuilder:object:root=true
@@ -153,8 +159,8 @@ const (
 	// reserved by the platform, or breaks its rules. A final submit answered
 	// so consumed nothing: another name may be submitted.
 	ResultUnavailable = "Unavailable"
-	// ResultLimit: the link has spent its budget (checks and final submits
-	// share it).
+	// ResultLimit: the link has spent its budget for this kind of answer
+	// (checks and final submits have one each).
 	ResultLimit = "Limit"
 	// ResultExpired: the link is unknown, wrong, expired or already used.
 	ResultExpired = "Expired"

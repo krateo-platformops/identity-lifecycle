@@ -36,7 +36,7 @@ func TestAccessRequestOptions(t *testing.T) {
 		t.Fatal(err)
 	}
 	if o.Namespace != "krateo-access-requests" || o.Group != "tenants" || o.EmailLifespan != 72*time.Hour || o.HubSpot != nil ||
-		o.Confirmation.TTL != 24*time.Hour || o.Confirmation.MaxNameChecks != 10 || o.Confirmation.ResultTTL != time.Minute || o.Confirmation.Mail.Mode != mail.ModeXOAUTH2 ||
+		o.Confirmation.TTL != 24*time.Hour || o.Confirmation.MaxNameChecks != 10 || o.Confirmation.MaxFinalSubmits != 3 || o.Confirmation.ResultTTL != time.Minute || o.Confirmation.Mail.Mode != mail.ModeXOAUTH2 ||
 		o.Confirmation.Mail.Port != 587 || o.KeycloakSecretFile == "" || o.Authn.TokenFile == "" {
 		t.Fatalf("defaults: %+v", o)
 	}

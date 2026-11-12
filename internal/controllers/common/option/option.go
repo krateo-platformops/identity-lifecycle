@@ -101,6 +101,8 @@ type ConfirmationOptions struct {
 	TTL         time.Duration
 	// MaxNameChecks is how many username checks one link may spend.
 	MaxNameChecks int32
+	// MaxFinalSubmits is how many final submits one link may spend.
+	MaxFinalSubmits int32
 	// ResultTTL is how long an answered, unread confirmation is kept.
 	ResultTTL time.Duration
 	Mail      mail.Config
