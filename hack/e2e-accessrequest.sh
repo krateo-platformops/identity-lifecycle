@@ -950,7 +950,10 @@ waitFor 60 sh -c "[ \"\$(kubectl get ns tenant-$J -o jsonpath='{.status.phase}')
   && pass "the tenant namespace tenant-$J is provisioned by the tenant policy" || fail "no tenant namespace tenant-$J"
 waitFor 60 sh -c "kubectl -n tenant-$J get rolebinding tenant-composition-rolebinding -o json | jq -e --arg u $J '.subjects[0].name==\$u'" \
   && pass "the tenant's RoleBinding grants user $J" || fail "no RoleBinding for $J in tenant-$J"
-expect "$(kubectl -n tenant-$J get role,limitrange,resourcequota --no-headers 2>/dev/null | wc -l | tr -d ' ')" 3 "the tenant's Role, LimitRange and ResourceQuota exist"
+# Kyverno generates each rule's object on its own: wait for all three, not one instant count.
+tenant_objects() { [ "$(kubectl -n "tenant-$J" get role/tenant-composition-role limitrange/tenant-default-requests resourcequota/tenant-quota --no-headers 2>/dev/null | wc -l | tr -d ' ')" = 3 ]; }
+waitFor 30 tenant_objects && pass "the tenant's Role, LimitRange and ResourceQuota exist (the policy's names)" \
+  || fail "the tenant's objects: $(kubectl -n "tenant-$J" get role,limitrange,resourcequota --no-headers 2>&1 | awk '{print $1}' | tr '\n' ' ')"
 waitFor 90 sh -c "[ \"\$(kubectl -n $NS get accessrequest $RJ -o jsonpath='{.status.phase}')\" = Onboarded ]" \
   && pass "the request is Onboarded: authn says the name's claim is THIS user's (issuer + Keycloak id)" || fail "phase after the sign-in: $(ar "$RJ" '{.status.phase}')"
 fi
