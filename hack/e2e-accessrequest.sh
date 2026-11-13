@@ -226,7 +226,10 @@ PY
 CLIENT_ROLES=$(jq -r '.roles|join(",")' <<<"$ILC"); ILC_SECRET_NAME=$(jq -r .secretRef.name <<<"$ILC"); ILC_SECRET_KEY=$(jq -r .secretRef.key <<<"$ILC")
 echo "      identity-lifecycle client from the chart: $(jq -c .client <<<"$ILC"); roles $(jq -r .roleClientId <<<"$ILC"): $CLIENT_ROLES; secret $ILC_SECRET_NAME/$ILC_SECRET_KEY"
 expect "$(jq -r '[.client.publicClient, .client.serviceAccountsEnabled, .client.standardFlowEnabled, .client.directAccessGrantsEnabled]|map(tostring)|join("/")' <<<"$ILC")" "false/true/false/false" "the chart's client is confidential, service account only, no browser flows"
-jq --arg cs "$CS" '.client + {secret: $cs}' <<<"$ILC" | A -X POST "$KC/admin/realms/krateo/clients" -d @- -o /dev/null
+# The body goes through a file: A sends the admin token as a header read from curl's stdin (-H @-),
+# so a body on stdin (-d @-) would never arrive.
+jq --arg cs "$CS" '.client + {secret: $cs}' <<<"$ILC" > "$W/ilc-client.json"
+A -X POST "$KC/admin/realms/krateo/clients" -d @"$W/ilc-client.json" -o /dev/null && pass "the chart's identity-lifecycle client is created" || fail "the chart's identity-lifecycle client"
 CID=$(A "$KC/admin/realms/krateo/clients?clientId=identity-lifecycle" | jq -r '.[0].id')
 SA=$(A "$KC/admin/realms/krateo/clients/$CID/service-account-user" | jq -r .id)
 RM=$(A "$KC/admin/realms/krateo/clients?clientId=$(jq -r .roleClientId <<<"$ILC")" | jq -r '.[0].id')
