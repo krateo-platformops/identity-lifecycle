@@ -311,6 +311,9 @@ accessRequest:
   confirmation:
     linkBaseUrl: https://cmp.e2e.invalid/request-access/confirm
     ttl: 4m
+    # The chart refuses a confirmations cap under pageGlobalRatePerMinute x replicas x resultTtl
+    # (600 x 1 x 1m here): left-behind tickets must never fill it.
+    maxStoredConfirmations: 600
   smtp:
     mode: plain
     host: mailpit.mail.svc.cluster.local
@@ -330,8 +333,10 @@ accessRequest:
     enabled: true
     ratePerMinute: 600
     burst: 100
-    globalRatePerMinute: 600
-    globalBurst: 100
+    # The chart refuses a shared bucket under 10x the per-client one (one client at its limit
+    # must never exhaust it for everyone): every call here comes from one client.
+    globalRatePerMinute: 6000
+    globalBurst: 1000
     # Every call comes from one client (the port-forward): the page's buckets are opened up so
     # the controller's persisted budget is what is tested (the buckets are unit-tested).
     pageRatePerMinute: 600
