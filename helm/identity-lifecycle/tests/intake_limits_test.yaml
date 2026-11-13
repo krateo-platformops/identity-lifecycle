@@ -1,0 +1,71 @@
+# The intake's limit guards (second review, findings 1 and 4): the shared form bucket is at
+# least ten clients' worth, the confirmations quota covers what crashed pods can leave
+# behind for resultTtl, and the HubSpot webhook draws its own bucket.
+suite: intake limits
+templates:
+  - templates/intake.yaml
+release:
+  name: il
+  namespace: krateo-system
+set:
+  accessRequest:
+    enabled: true
+    keycloak: {url: "https://kc.example.com", realm: krateo, issuer: "https://kc.example.com/realms/krateo", clientId: il, clientSecretRef: {name: kc, key: secret}}
+    authn: {url: "http://authn-internal.krateo-system.svc:8090", usernameCheckCRDVerified: true}
+    confirmation: {linkBaseUrl: "https://cmp.example.com/public/request-access-confirm"}
+    smtp: {mailbox: noreply@example.com, tenantId: tenant, clientId: app}
+    intake: {enabled: true, trustedProxies: ["10.0.0.0/8"]}
+tests:
+  - it: renders with the defaults, the HubSpot bucket and the expired floor in the env
+    asserts:
+      - notFailedTemplate: {}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_INTAKE_HUBSPOT_RATE_PER_MINUTE, value: "60"}
+        documentSelector: {path: kind, value: Deployment}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_INTAKE_GLOBAL_RATE_PER_MINUTE, value: "100"}
+        documentSelector: {path: kind, value: Deployment}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_INTAKE_EXPIRED_FLOOR, value: "1s"}
+        documentSelector: {path: kind, value: Deployment}
+
+  - it: fails when the shared form bucket is under ten clients' worth
+    set:
+      accessRequest.intake.globalRatePerMinute: 99
+    asserts:
+      - failedTemplate:
+          errorPattern: "globalRatePerMinute \\(99\\) must be at least 10x ratePerMinute \\(10\\)"
+
+  - it: accepts exactly ten clients' worth
+    set:
+      accessRequest.intake.ratePerMinute: 3
+      accessRequest.intake.globalRatePerMinute: 30
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: fails when the confirmations quota cannot hold resultTtl of the page's global rate
+    set:
+      accessRequest.confirmation.resultTtl: 2m
+    asserts:
+      - failedTemplate:
+          errorPattern: "maxStoredConfirmations \\(200\\) must be at least .* \\(240\\)"
+
+  - it: counts every replica and every unit of resultTtl
+    set:
+      accessRequest.intake.replicas: 2
+      accessRequest.confirmation.resultTtl: 1m30s
+      accessRequest.confirmation.maxStoredConfirmations: 359
+    asserts:
+      - failedTemplate:
+          errorPattern: "\\(360\\)"
+
+  - it: accepts a quota exactly at the bound
+    set:
+      accessRequest.intake.replicas: 2
+      accessRequest.confirmation.resultTtl: 1m30s
+      accessRequest.confirmation.maxStoredConfirmations: 360
+    asserts:
+      - notFailedTemplate: {}

@@ -1,0 +1,966 @@
+#!/usr/bin/env bash
+# AccessRequest end to end on a disposable cluster: the chart from this tree and a CI-built image
+# (pinned by digest) against a real Keycloak, a real Kyverno and an SMTP sink.
+#
+#   usage: KUBECONFIG=<disposable cluster> EXPECT_CONTEXT=<its context> \
+#          IMAGE=ghcr.io/krateo-platformops/identity-lifecycle:<tag>@sha256:<digest> \
+#          REALM_RENDERED=<helm template output of the krateo-keycloak-realm chart> \
+#          hack/e2e-accessrequest.sh
+#
+# The fixture realm is the realm chart's own: its KeycloakRealm spec (realm name, lifespan,
+# flags) and its KeycloakGroups (tenants, platform-admins) are read from REALM_RENDERED, never
+# retyped; only the SMTP server (the sink) is the fixture's. The identity-lifecycle client's
+# roles are the installer's two-client decision (CLIENT_ROLES, default
+# manage-users,view-users,query-groups).
+#
+# Proves, through the intake and the controller as deployed:
+#   - the intake files a submission (202; the form carries no username), answers a duplicate and
+#     a honeypot with the same 202, and creates nothing for either;
+#   - on the confirmation page the token holder checks names (available, unavailable for every
+#     way a name is taken, limit past the budget, retry when authn is down, expired for a wrong
+#     token, which is counted and never discards), reads each answer once, and submits one:
+#     a taken name consumes nothing, an available one files the request (Pending);
+#   - the CRD and the Kyverno CEL policies refuse a direct create that bypasses the intake;
+#   - an approval is stamped server-side by Kyverno (decided-by, decided-value), and a forged
+#     stamp is overridden or refused;
+#   - approve -> Keycloak user (enabled, email not verified) in group tenants -> the
+#     execute-actions email ARRIVES at the SMTP sink; resend sends another;
+#   - Conflict at approval for a name taken after it was chosen (a Keycloak user, authn's
+#     name_claimed and name_bound) with nothing written;
+#   - rejection writes nothing to Keycloak; HubSpot unreachable never blocks;
+#   - deleting a request removes it and keeps the Keycloak user;
+#   - the SMTP sink down -> Ready EmailFailed (HTTP 500), phase UserCreated, the failure counter;
+#     the sink back -> the email is queued and arrives, one user only.
+# The SMTP sink (Mailpit) stands in for the production relay; it is not a proof of that relay.
+# Secrets are generated per run, live only in shell variables and in the cluster, and are never
+# printed.
+set -uo pipefail
+: "${KUBECONFIG:?point KUBECONFIG at a disposable cluster}"
+: "${EXPECT_CONTEXT:?the context this run may write to}"
+: "${IMAGE:?ghcr.io/...:<tag>@sha256:<digest>}"
+: "${REALM_RENDERED:?helm template output of krateo-keycloak-realm}"
+CLIENT_ROLES="${CLIENT_ROLES:-manage-users,view-users,query-groups}"
+case "$IMAGE" in *@sha256:*) ;; *) echo "IMAGE must be pinned by digest"; exit 2;; esac
+ctx=$(kubectl config current-context 2>/dev/null || true)
+[ "$ctx" = "$EXPECT_CONTEXT" ] || { echo "refusing: current context '$ctx' is not '$EXPECT_CONTEXT'"; exit 2; }
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+KC_IMAGE="quay.io/keycloak/keycloak:26.6.3@sha256:9b0330756022422149aa6502eb2def8cd47c6e1b000c7c65cdb13e7c0133e992"
+MAILPIT_IMAGE="axllent/mailpit:v1.28.0@sha256:c076638db1e15662150be4fb62b8a6e96ef6ba5bde90c838a0239225854830f7"
+KYVERNO_CHART_VERSION=3.9.2 # Kyverno v1.19.2
+NS=krateo-access-requests
+W="$(mktemp -d)"
+export HELM_CONFIG_HOME="$W/helm/config" HELM_CACHE_HOME="$W/helm/cache" HELM_DATA_HOME="$W/helm/data"
+PFS=()
+cleanup() { for p in "${PFS[@]:-}"; do [ -n "$p" ] && kill "$p" 2>/dev/null; done; rm -rf "$W"; }
+trap cleanup EXIT
+FAILS=0; PASSES=0
+pass() { echo "PASS  $*"; PASSES=$((PASSES+1)); }
+fail() { echo "FAIL  $*"; FAILS=$((FAILS+1)); }
+expect() { if [ "$1" = "$2" ]; then pass "$3"; else fail "$3 (got '$1', want '$2')"; fi; }
+step() { echo; echo "== $(date -u +%H:%M:%SZ) $* =="; }
+waitFor() { local t=$1; shift; for _ in $(seq 1 "$t"); do "$@" >/dev/null 2>&1 && return 0; sleep 2; done; return 1; }
+pf() { # pf <ns> <target> <local> <remote>
+  kubectl -n "$1" port-forward "$2" "$3:$4" >/dev/null 2>&1 & PFS+=($!)
+}
+ADMINPW="$(openssl rand -hex 16)"; CS="$(openssl rand -hex 16)"
+
+diagnose() {
+  echo "--- diagnostics"
+  for n in krateo-system "$NS" kyverno idp mail; do
+    kubectl -n "$n" get pods -o wide 2>&1 | head -12
+    kubectl -n "$n" get events --sort-by=.lastTimestamp 2>&1 | tail -8
+  done
+  kubectl -n krateo-system logs deploy/identity-lifecycle-controller --tail=60 2>&1 | tail -60
+  kubectl -n krateo-system logs deploy/identity-lifecycle-intake --tail=20 2>&1 | tail -20
+  kubectl -n "$NS" get accessrequests -o wide 2>&1
+}
+
+arname() { python3 -I -c 'import hashlib,sys; print("ar-"+hashlib.sha256(sys.argv[1].strip().lower().encode()).hexdigest()[:32])' "$1"; }
+ar() { kubectl -n "$NS" get accessrequest "$1" -o jsonpath="$2" 2>/dev/null; }
+ready_reason() { ar "$1" '{.status.conditions[?(@.type=="Ready")].reason}'; }
+
+step "0. cluster $ctx"
+kubectl get nodes -o wide | sed 's/^/      /'
+
+step "1. SMTP sink (Mailpit) in namespace mail"
+kubectl create ns mail >/dev/null 2>&1
+kubectl -n mail apply -f - >/dev/null <<EOF
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: mailpit}
+spec:
+  selector: {matchLabels: {app: mailpit}}
+  template:
+    metadata: {labels: {app: mailpit}}
+    spec:
+      containers:
+        - name: mailpit
+          image: $MAILPIT_IMAGE
+          ports: [{containerPort: 1025, name: smtp}, {containerPort: 8025, name: http}]
+          readinessProbe: {httpGet: {path: /readyz, port: 8025}, periodSeconds: 3}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: mailpit}
+spec:
+  selector: {app: mailpit}
+  ports: [{name: smtp, port: 1025, targetPort: 1025}, {name: http, port: 8025, targetPort: 8025}]
+EOF
+kubectl -n mail rollout status deploy/mailpit --timeout=300s >/dev/null && pass "mailpit up" || { fail "mailpit"; diagnose; exit 1; }
+pf mail svc/mailpit 18025 8025
+MP=http://localhost:18025
+waitFor 30 curl -sf -o /dev/null "$MP/api/v1/info" || { fail "mailpit port-forward"; exit 1; }
+mails() { curl -sf "$MP/api/v1/search?query=to:%22$1%22" | jq -r '.messages_count // 0'; }
+CONFIRM_SUBJECT="Confirm your Krateo access request"
+# Keycloak's mails to an address (the set-password email), the confirmation left out.
+kcmails() { curl -sf "$MP/api/v1/search?query=to:%22$1%22&limit=200" | jq -r --arg c "$CONFIRM_SUBJECT" '[.messages[] | select(.Subject != $c)] | length'; }
+confmails() { curl -sf "$MP/api/v1/search?query=to:%22$1%22&limit=200" | jq -r --arg c "$CONFIRM_SUBJECT" '[.messages[] | select(.Subject == $c)] | length'; }
+
+step "2. Keycloak ($KC_IMAGE) in namespace idp"
+kubectl create ns idp >/dev/null 2>&1
+kubectl -n idp create secret generic kc-admin --from-literal=password="$ADMINPW" >/dev/null
+kubectl -n idp apply -f - >/dev/null <<EOF
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: keycloak}
+spec:
+  selector: {matchLabels: {app: keycloak}}
+  template:
+    metadata: {labels: {app: keycloak}}
+    spec:
+      containers:
+        - name: keycloak
+          image: $KC_IMAGE
+          args: [start-dev]
+          env:
+            - {name: KC_BOOTSTRAP_ADMIN_USERNAME, value: admin}
+            - {name: KC_BOOTSTRAP_ADMIN_PASSWORD, valueFrom: {secretKeyRef: {name: kc-admin, key: password}}}
+          ports: [{containerPort: 8080}]
+          readinessProbe: {httpGet: {path: /realms/master, port: 8080}, periodSeconds: 5, failureThreshold: 120}
+          resources: {requests: {cpu: 500m, memory: 768Mi}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: keycloak}
+spec: {selector: {app: keycloak}, ports: [{port: 8080, targetPort: 8080}]}
+EOF
+kubectl -n idp rollout status deploy/keycloak --timeout=900s >/dev/null && pass "keycloak up" || { fail "keycloak"; diagnose; exit 1; }
+pf idp svc/keycloak 18180 8080
+KC=http://localhost:18180
+waitFor 30 curl -sf -o /dev/null "$KC/realms/master" || { fail "keycloak port-forward"; exit 1; }
+# admin-cli tokens live 60s: a fresh one per call.
+# The password and the token reach curl on stdin, never in its arguments (a process list
+# would show them).
+A() {
+  local tok
+  tok=$(printf %s "$ADMINPW" | curl -sf "$KC/realms/master/protocol/openid-connect/token" -d grant_type=password \
+    -d client_id=admin-cli -d username=admin --data-urlencode "password@-" | jq -r .access_token)
+  printf 'Authorization: Bearer %s\n' "$tok" | curl -sf -H @- -H 'Content-Type: application/json' "$@"
+}
+kcuser() { A "$KC/admin/realms/krateo/users?username=$1&exact=true" | jq -r '.[0].id // ""'; }
+kcusers() { A "$KC/admin/realms/krateo/users?username=$1&exact=true" | jq -r 'length'; }
+
+step "3. The realm chart's realm and groups (from REALM_RENDERED), SMTP -> the sink, the narrow client"
+# The KeycloakRealm spec is a RealmRepresentation (the KOG's fields are Keycloak's): drop the
+# KOG's configurationRef, add the fixture's SMTP server.
+REALM_JSON=$(python3 -I - "$REALM_RENDERED" <<'PY'
+import json, sys, yaml
+docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
+realms = [d for d in docs if d.get("kind") == "KeycloakRealm"]
+assert len(realms) == 1, "want one KeycloakRealm"
+spec = dict(realms[0]["spec"]); spec.pop("configurationRef", None)
+spec["smtpServer"] = {"host": "mailpit.mail.svc.cluster.local", "port": "1025", "from": "noreply@example.invalid",
+                      "fromDisplayName": "Krateo e2e", "ssl": "false", "starttls": "false", "auth": "false"}
+print(json.dumps(spec))
+PY
+)
+RGROUPS=$(python3 -I - "$REALM_RENDERED" <<'PY'
+import sys, yaml
+for d in yaml.safe_load_all(open(sys.argv[1])):
+    if d and d.get("kind") == "KeycloakGroup":
+        print(d["spec"]["name"])
+PY
+)
+REALM=$(jq -r .realm <<<"$REALM_JSON")
+echo "      realm from the chart: $(jq -c 'del(.smtpServer)' <<<"$REALM_JSON")"
+echo "      groups from the chart: $(echo $RGROUPS)"
+expect "$REALM" "krateo" "the chart's realm is krateo"
+grep -qx tenants <<<"$RGROUPS" && pass "the chart renders group tenants" || fail "no group tenants in the chart"
+A -X POST "$KC/admin/realms" -d "$REALM_JSON" && pass "realm $REALM created as the chart renders it, SMTP to the sink" || { fail "realm"; exit 1; }
+for g in $RGROUPS; do A -X POST "$KC/admin/realms/$REALM/groups" -d "{\"name\":\"$g\"}" && pass "group $g" || fail "group $g"; done
+# The chart's user profile: the KeycloakUserProfile spec is Keycloak's UPConfig (the KOG's fields
+# are Keycloak's) once the KOG's configurationRef and realm are dropped.
+UPROFILE=$(python3 -I - "$REALM_RENDERED" <<'PY'
+import json, sys, yaml
+docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
+ups = [d for d in docs if d.get("kind") == "KeycloakUserProfile"]
+assert len(ups) == 1, "want one KeycloakUserProfile"
+spec = dict(ups[0]["spec"]); spec.pop("configurationRef", None); spec.pop("realm", None)
+print(json.dumps(spec))
+PY
+)
+echo "      user profile from the chart: attributes $(jq -c '[.attributes[].name]' <<<"$UPROFILE"), $(jq -c '.attributes[]|select(.name=="krateo-access-request-uid")|{permissions,validations}' <<<"$UPROFILE")"
+A -X PUT "$KC/admin/realms/$REALM/users/profile" -d "$UPROFILE" >/dev/null && pass "the chart's user profile applied to realm $REALM" || { fail "user profile"; exit 1; }
+expect "$(A "$KC/admin/realms/$REALM" | jq -r '[.actionTokenGeneratedByAdminLifespan,.registrationAllowed,.verifyEmail]|map(tostring)|join("/")')" \
+  "$(jq -r '[.actionTokenGeneratedByAdminLifespan,.registrationAllowed,.verifyEmail]|map(tostring)|join("/")' <<<"$REALM_JSON")" "Keycloak holds the chart's lifespan and flags"
+A -X POST "$KC/admin/realms/krateo/clients" -d "{\"clientId\":\"identity-lifecycle\",\"publicClient\":false,\"serviceAccountsEnabled\":true,\"standardFlowEnabled\":false,\"directAccessGrantsEnabled\":false,\"secret\":\"$CS\"}"
+CID=$(A "$KC/admin/realms/krateo/clients?clientId=identity-lifecycle" | jq -r '.[0].id')
+SA=$(A "$KC/admin/realms/krateo/clients/$CID/service-account-user" | jq -r .id)
+RM=$(A "$KC/admin/realms/krateo/clients?clientId=realm-management" | jq -r '.[0].id')
+# The adoption binding: does the chart's realm keep the attribute the controller sets at
+# creation? An observation (the realm chart owns the user profile): with no declaration and no
+# unmanaged-attribute policy, Keycloak drops it, and the controller then never adopts.
+A -X POST "$KC/admin/realms/krateo/users" -d '{"username":"e2e-attr-probe","enabled":true,"email":"probe@e2e.example.invalid","firstName":"P","lastName":"R","attributes":{"krateo-access-request-uid":["probe-uid"]}}'
+PROBE=$(A "$KC/admin/realms/krateo/users?username=e2e-attr-probe&exact=true" | jq -r '.[0].attributes["krateo-access-request-uid"][0] // "DROPPED"')
+UPCFG=$(A "$KC/admin/realms/krateo/users/profile" | jq -c '{unmanagedAttributePolicy, declared: [.attributes[].name]}')
+echo "      user profile: $UPCFG"
+expect "$PROBE" "probe-uid" "the realm keeps krateo-access-request-uid on an admin create (the adoption binding)"
+A -X DELETE "$KC/admin/realms/krateo/users/$(A "$KC/admin/realms/krateo/users?username=e2e-attr-probe&exact=true" | jq -r '.[0].id')"
+ROLES=$(for r in ${CLIENT_ROLES//,/ }; do A "$KC/admin/realms/krateo/clients/$RM/roles/$r"; done | jq -s -c .)
+A -X POST "$KC/admin/realms/krateo/users/$SA/role-mappings/clients/$RM" -d "$ROLES" \
+  && pass "client identity-lifecycle: realm-management $CLIENT_ROLES only" || fail "client roles"
+expect "$(A "$KC/admin/realms/krateo/users/$SA/role-mappings/clients/$RM" | jq -r '[.[].name]|sort|join(",")')" \
+  "$(tr ',' '\n' <<<"$CLIENT_ROLES" | sort | paste -sd, -)" "the client holds exactly those roles"
+
+step "4. Kyverno chart $KYVERNO_CHART_VERSION (v1.19.2)"
+helm install kyverno kyverno --repo https://kyverno.github.io/kyverno/ --version "$KYVERNO_CHART_VERSION" \
+  -n kyverno --create-namespace --wait --timeout 10m > "$W/kyverno.log" 2>&1 \
+  && pass "kyverno installed" || { fail "kyverno install"; tail -20 "$W/kyverno.log"; diagnose; exit 1; }
+expect "$(kubectl -n kyverno get deploy kyverno-admission-controller -o jsonpath='{.spec.template.spec.containers[0].image}' | sed 's/.*://')" \
+  "v1.19.2" "admission controller is v1.19.2"
+for r in namespacedmutatingpolicies namespacedvalidatingpolicies; do
+  kubectl get crd "$r.policies.kyverno.io" -o jsonpath='{.spec.versions[?(@.name=="v1")].served}' | grep -q true \
+    && pass "$r.policies.kyverno.io/v1 served" || fail "$r v1 not served"
+done
+
+# authn's side of the username check, as the real authn reads it (authn 0.44.0,
+# internal/helpers/kube/config/availability.go): a <name>-clientconfig Secret in authn's
+# namespace holds the name (claimed when it carries authn.krateo.io/claim, held otherwise); a
+# RoleBinding naming the User binds it.
+take_claimed() { kubectl -n krateo-system create secret generic "$1-clientconfig" --from-literal=e2e=held >/dev/null && kubectl -n krateo-system annotate secret "$1-clientconfig" authn.krateo.io/claim=e2e-identity >/dev/null; }
+take_bound() { kubectl -n default create rolebinding "e2e-bound-$1" --clusterrole=view --user="$1" >/dev/null; }
+# authn refusing the controller (its mapping's spec.usernameCheck.allowed false: 403
+# UsernameCheckNotAllowed), and authn not answering (scaled to zero: unreachable).
+MAPPING="-n krateo-system serviceaccounts.serviceaccount.authn.krateo.io identity-lifecycle-controller"
+authn_refuse() { kubectl patch $MAPPING --type merge -p '{"spec":{"usernameCheck":{"allowed":false}}}' >/dev/null; }
+authn_allow() { kubectl patch $MAPPING --type merge -p '{"spec":{"usernameCheck":{"allowed":true}}}' >/dev/null; }
+authn_down() { kubectl -n krateo-system scale deploy/authn --replicas=0 >/dev/null; kubectl -n krateo-system wait --for=delete pod -l app.kubernetes.io/name=authn --timeout=120s >/dev/null 2>&1; }
+# Back up: the pod ready AND its address in the Service's endpoints (a ready pod is reachable
+# through the Service only once kube-proxy has its endpoint; until then a call is a transport
+# error, which the controller rightly answers Retry).
+authn_endpoint_ready() { [ "$(kubectl -n krateo-system get endpointslices -l kubernetes.io/service-name=authn-internal -o json | jq '[.items[].endpoints[]? | select(.conditions.ready)] | length')" -ge 1 ]; }
+authn_up() {
+  kubectl -n krateo-system scale deploy/authn --replicas=1 >/dev/null
+  kubectl -n krateo-system rollout status deploy/authn --timeout=300s >/dev/null
+  waitFor 60 authn_endpoint_ready; sleep 5
+}
+mapping_crd() { # mapping_crd with|without: authn's ServiceAccount mapping CRD, with or without spec.usernameCheck
+  local uc=""
+  [ "$1" = with ] && uc='usernameCheck: {type: object, properties: {allowed: {type: boolean}}}'
+  kubectl apply -f - >/dev/null <<EOF
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata: {name: serviceaccounts.serviceaccount.authn.krateo.io}
+spec:
+  group: serviceaccount.authn.krateo.io
+  scope: Namespaced
+  names: {kind: ServiceAccount, plural: serviceaccounts, singular: serviceaccount, listKind: ServiceAccountList}
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              properties:
+                serviceAccountRef: {type: object, properties: {namespace: {type: string}, name: {type: string}}}
+                principal: {type: string}
+                $uc
+EOF
+}
+
+step "5. identity-lifecycle charts from this tree, image $IMAGE"
+for c in identity-lifecycle-crds identity-lifecycle; do
+  cp -R "$ROOT/helm/$c" "$W/$c"
+  sed -i.bak 's/CHART_VERSION/0.0.0-e2e/g' "$W/$c/Chart.yaml" "$W/$c/values.yaml"
+done
+kubectl create ns krateo-system >/dev/null 2>&1
+kubectl -n krateo-system create secret generic identity-lifecycle-idp --from-literal=clientSecret="$CS" >/dev/null
+HSSECRET="$(openssl rand -hex 24)"
+kubectl -n krateo-system create secret generic hubspot-signing --from-literal=secret="$HSSECRET" >/dev/null
+helm install il-crds "$W/identity-lifecycle-crds" -n krateo-system --wait > "$W/crds.log" 2>&1 \
+  && pass "CRD chart installed" || { fail "CRD chart"; cat "$W/crds.log"; exit 1; }
+cat > "$W/values.yaml" <<EOF
+image: {repository: "${IMAGE%%:*}", tag: "${IMAGE#*:}", pullPolicy: IfNotPresent}
+controller: {pollInterval: 15s}
+accessRequest:
+  enabled: true
+  namespace: $NS
+  keycloak:
+    url: http://keycloak.idp.svc.cluster.local:8080
+    realm: krateo
+    issuer: http://keycloak.idp.svc.cluster.local:8080/realms/krateo
+    clientId: identity-lifecycle
+    clientSecretRef: {name: identity-lifecycle-idp, key: clientSecret}
+  authn:
+    url: http://authn-internal.krateo-system.svc.cluster.local:8090
+    namespace: krateo-system
+  confirmation:
+    linkBaseUrl: https://cmp.e2e.invalid/request-access/confirm
+    ttl: 4m
+    # The chart refuses a confirmations cap under pageGlobalRatePerMinute x replicas x resultTtl
+    # (600 x 1 x 1m here): left-behind tickets must never fill it.
+    maxStoredConfirmations: 600
+  smtp:
+    mode: plain
+    host: mailpit.mail.svc.cluster.local
+    port: 1025
+    mailbox: noreply@e2e.example.invalid
+  # HubSpot on, but unreachable and without its token: it must never block a request.
+  hubspot:
+    enabled: true
+    portalId: "1"
+    formGuid: e2e-unreachable
+    formsUrl: https://hubspot-forms.invalid
+    apiUrl: https://hubspot-api.invalid
+    processingConsentText: e2e
+    tokenSecretRef: {name: hubspot-private-app-absent, key: token}
+  deciders: {groups: [platform-admins]}
+  intake:
+    enabled: true
+    ratePerMinute: 600
+    burst: 100
+    # The chart refuses a shared bucket under 10x the per-client one (one client at its limit
+    # must never exhaust it for everyone): every call here comes from one client.
+    globalRatePerMinute: 6000
+    globalBurst: 1000
+    # Every call comes from one client (the port-forward): the page's buckets are opened up so
+    # the controller's persisted budget is what is tested (the buckets are unit-tested).
+    pageRatePerMinute: 600
+    pageBurst: 100
+    pageGlobalRatePerMinute: 600
+    pageGlobalBurst: 100
+    tokenChecksPerMinute: 600
+    tokenBurst: 100
+    # A port-forward reaches the pod from 127.0.0.1: no proxy is trusted in practice.
+    trustedProxies: [10.0.0.0/8]
+    publicBaseUrl: https://cmp.e2e.invalid
+    hubspotWebhook: {enabled: true, secretName: hubspot-signing, secretKey: secret, allowV2: true}
+EOF
+# The render gate, against the cluster (helm looks the CRD up). Its negative arm: an authn
+# mapping CRD without spec.usernameCheck (as an authn before the check serves it) fails the
+# install loudly. Its positive arm: authn-crds 0.44.0, the real one.
+mapping_crd without
+out=$(helm install il "$W/identity-lifecycle" -n krateo-system -f "$W/values.yaml" --dry-run=server 2>&1)
+grep -q 'serves no version with spec.usernameCheck' <<<"$out" && pass "the render fails against an authn CRD without spec.usernameCheck" || fail "gate: $out"
+kubectl delete crd serviceaccounts.serviceaccount.authn.krateo.io --wait >/dev/null
+
+step "5a. authn $AUTHN_VERSION, the real one (charts and image verified by digest)"
+helm install authn-crds "$AUTHN_CHARTS/authn-crds.tgz" -n krateo-system --wait > "$W/authn-crds.log" 2>&1 \
+  && pass "authn-crds $AUTHN_VERSION installed" || { fail "authn-crds"; cat "$W/authn-crds.log"; exit 1; }
+expect "$(kubectl get crd serviceaccounts.serviceaccount.authn.krateo.io -o json | jq -r '[.spec.versions[] | select(.served) | .schema.openAPIV3Schema.properties.spec.properties.usernameCheck != null] | any')" \
+  true "authn-crds serves spec.usernameCheck (the gate's positive arm, live)"
+# authn signs its own tokens with an RSA key of its Secret: made here, piped, never on disk.
+openssl genrsa 2048 2>/dev/null | kubectl -n krateo-system create secret generic authn-jwt-signing-key --from-file=private.pem=/dev/stdin >/dev/null \
+  && pass "authn's JWT signing key (generated in the pipe)" || fail "authn signing key"
+# authn >= 0.46.0 fences its internal port with a NetworkPolicy whose default peers assume the
+# release name identity-lifecycle; this release is "il", so the peers are its controller's labels.
+cat > "$W/authn-values.yaml" <<AVEOF
+internal:
+  networkPolicy:
+    from:
+      - podSelector:
+          matchLabels: {app.kubernetes.io/name: identity-lifecycle, app.kubernetes.io/instance: il}
+AVEOF
+helm install authn "$AUTHN_CHARTS/authn.tgz" -n krateo-system -f "$W/authn-values.yaml" --set "image.tag=$AUTHN_VERSION@$AUTHN_IMAGE_DIGEST" --wait --timeout 10m > "$W/authn.log" 2>&1 \
+  && pass "authn $AUTHN_VERSION installed" || { fail "authn install"; tail -20 "$W/authn.log"; diagnose; exit 1; }
+expect "$(kubectl -n krateo-system get deploy authn -o jsonpath='{.spec.template.spec.containers[0].image}')" \
+  "ghcr.io/krateo-platformops/authn:$AUTHN_VERSION@$AUTHN_IMAGE_DIGEST" "authn runs the pinned image"
+expect "$(kubectl -n krateo-system get svc authn-internal -o jsonpath='{.spec.type}/{.spec.ports[0].port}')" "ClusterIP/8090" "authn's internal listener: Service authn-internal, ClusterIP, 8090"
+pf krateo-system svc/authn-internal 18190 8090
+pf krateo-system svc/authn 18191 8082
+waitFor 30 curl -s -o /dev/null http://localhost:18190/usernames/check || { fail "authn port-forwards"; exit 1; }
+expect "$(curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d '{"username":"x"}' http://localhost:18190/usernames/check)" 401 "authn internal: 401 without a Bearer token"
+expect "$(curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d '{"username":"x"}' http://localhost:18191/usernames/check)" 404 "authn public: no /usernames/check (404)"
+helm install il "$W/identity-lifecycle" -n krateo-system -f "$W/values.yaml" --wait --timeout 5m > "$W/il.log" 2>&1 \
+  && pass "chart installed" || { fail "chart install"; cat "$W/il.log"; diagnose; exit 1; }
+expect "$(kubectl -n krateo-system get deploy identity-lifecycle-controller -o jsonpath='{.spec.template.spec.containers[0].image}')" "$IMAGE" "controller runs the pinned image"
+expect "$(kubectl -n krateo-system get deploy identity-lifecycle-intake -o jsonpath='{.spec.template.spec.containers[0].image}')" "$IMAGE" "intake runs the pinned image"
+for k in namespacedmutatingpolicy namespacedvalidatingpolicy; do
+  waitFor 60 sh -c "[ \"\$(kubectl -n $NS get $k identity-lifecycle-access-request-decided-by -o jsonpath='{.status.conditionStatus.ready}')\" = true ]" \
+    && pass "$k ready" || fail "$k not ready: $(kubectl -n $NS get $k identity-lifecycle-access-request-decided-by -o jsonpath='{.status.conditionStatus}')"
+done
+ISA=system:serviceaccount:krateo-system:identity-lifecycle-intake
+CSA=system:serviceaccount:krateo-system:identity-lifecycle-controller
+expect "$(kubectl auth can-i create accessrequestsubmissions.identity.krateo.io -n $NS --as $ISA)" yes "intake may create submissions in $NS"
+expect "$(kubectl auth can-i create accessrequestconfirmations.identity.krateo.io -n $NS --as $ISA)" yes "intake may create confirmations in $NS"
+expect "$(kubectl auth can-i get accessrequestconfirmations.identity.krateo.io -n $NS --as $ISA)/$(kubectl auth can-i delete accessrequestconfirmations.identity.krateo.io -n $NS --as $ISA)" yes/yes "intake may get and delete confirmations (read once, by ticket)"
+expect "$(kubectl auth can-i list accessrequestconfirmations.identity.krateo.io -n $NS --as $ISA)/$(kubectl auth can-i watch accessrequestconfirmations.identity.krateo.io -n $NS --as $ISA)" no/no "intake may NOT list or watch confirmations"
+expect "$(kubectl auth can-i create accessrequests.identity.krateo.io -n $NS --as $ISA)" no "intake may NOT create an AccessRequest"
+expect "$(kubectl auth can-i get accessrequestsubmissions.identity.krateo.io -n $NS --as $ISA)" no "intake may NOT get submissions"
+expect "$(kubectl auth can-i list accessrequestsubmissions.identity.krateo.io -n $NS --as $ISA)" no "intake may NOT list them"
+expect "$(kubectl auth can-i create accessrequestsubmissions.identity.krateo.io -n default --as $ISA)" no "intake may NOT create elsewhere"
+expect "$(kubectl auth can-i get secrets -n krateo-system --as $CSA)" no "controller may NOT get Secrets in krateo-system (they are mounted)"
+expect "$(kubectl auth can-i list secrets -A --as $CSA)" no "controller has no cluster-wide Secret list"
+expect "$(kubectl -n krateo-system get serviceaccounts.serviceaccount.authn.krateo.io identity-lifecycle-controller -o jsonpath='{.spec.serviceAccountRef.name}/{.spec.usernameCheck.allowed}')" \
+  "identity-lifecycle-controller/true" "authn mapping CR: the controller's ServiceAccount opted in"
+expect "$(kubectl auth can-i list accessrequests.identity.krateo.io -A --as $CSA)" no "controller has no cluster-wide accessrequests"
+# A ResourceQuota refuses every create of what it counts (403) until the quota controller has
+# computed its usage, which for a just-installed CRD can take its full resync period (5m). The
+# intake answers 503 meanwhile. Wait for every counted resource to carry a used value.
+quota_ready() { kubectl -n $NS get resourcequota "$1" -o json | jq -e '(.spec.hard|keys) - ((.status.used // {})|keys) | length == 0' >/dev/null; }
+T0=$(date +%s)
+for q in identity-lifecycle-access-requests identity-lifecycle-access-request-submissions; do
+  waitFor 240 quota_ready "$q" && pass "quota $q has its usage computed ($(( $(date +%s) - T0 ))s after the install)" || { fail "quota $q never computed its usage"; exit 1; }
+done
+# The test administrator: patches decisions as an identity of its own, so the stamp names it.
+kubectl -n $NS apply -f - >/dev/null <<EOF
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: e2e-admin}
+rules: [{apiGroups: [identity.krateo.io], resources: [accessrequests], verbs: [get, list, watch, patch, update, delete]}]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: e2e-admin}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: e2e-admin}
+subjects: [{kind: User, apiGroup: rbac.authorization.k8s.io, name: e2e-admin}, {kind: User, apiGroup: rbac.authorization.k8s.io, name: e2e-nonadmin}]
+EOF
+# An administrator decides as a member of the decider group platform-admins.
+ADMIN=(--as e2e-admin --as-group platform-admins)
+decide() { kubectl -n $NS "${ADMIN[@]}" patch accessrequest "$1" --type merge -p "{\"spec\":{\"decision\":\"$2\"}}"; }
+
+pf krateo-system svc/identity-lifecycle-intake 18090 80
+IN=http://localhost:18090/request-access/api/v1/requests
+waitFor 30 curl -sf -o /dev/null http://localhost:18090/healthz || { fail "intake port-forward"; exit 1; }
+CTRL_POD=$(kubectl -n krateo-system get pod -l app.kubernetes.io/name=identity-lifecycle -o jsonpath='{.items[0].metadata.name}')
+pf krateo-system "pod/$CTRL_POD" 18081 8080
+body() { # body <email> [website]: the form, which carries no username
+  jq -nc --arg e "$1" --arg w "${2:-}" '{firstName:"E2E",lastName:"Tester",email:$e,company:"Krateo e2e",
+    country:"IT",useCase:"end-to-end test",consentProcessing:true,consentNewsletter:false,website:$w}'
+}
+post() { curl -s -o "$W/resp" -w '%{http_code}' -H 'Content-Type: application/json' -d "$1" "$IN"; }
+subname() { python3 -I -c 'import hashlib,sys; print("sub-"+hashlib.sha256(sys.argv[1].strip().lower().encode()).hexdigest()[:32])' "$1"; }
+PAGE=http://localhost:18090/request-access/api/v1
+# confirmation_link <email>: the last confirmation email's link ("" when none).
+confirmation_link() {
+  local id; id=$(curl -sf "$MP/api/v1/search?query=to:%22$1%22&limit=200" | jq -r --arg c "$CONFIRM_SUBJECT" '[.messages[] | select(.Subject == $c)] | .[0].ID // ""')
+  [ -n "$id" ] || return 0
+  curl -sf "$MP/api/v1/message/$id" | jq -r .Text | grep -o 'https://cmp.e2e.invalid/request-access/confirm#s=[^& ]*&t=[A-Za-z0-9_-]*' | head -1
+}
+# The confirmation page's calls, as the page makes them (the token in the body, never a URL):
+# one request, one answer (the intake holds it until the controller has answered).
+page_post() { # page_post <username-checks|confirmations> <submission> <token> <username>: the HTTP code; the body in $W/presp
+  curl -s -o "$W/presp" -w '%{http_code}' -H 'Content-Type: application/json' \
+    -d "$(jq -nc --arg s "$2" --arg t "$3" --arg u "$4" '{submission:$s,token:$t,username:$u}')" "$PAGE/$1"
+}
+ask() { # ask <username-checks|confirmations> <submission> <token> <username>: the answer's status
+  local code; code=$(page_post "$1" "$2" "$3" "$4")
+  [ "$code" = 200 ] || { echo "http_$code"; return; }
+  jq -r '.status' "$W/presp"
+}
+link_parts() { # link_parts <email>: sets LSUB and LTOK from the confirmation email
+  local link; link=$(confirmation_link "$1"); LSUB=${link#*#s=}; LSUB=${LSUB%%&*}; LTOK=${link##*&t=}
+}
+file_unconfirmed() { # file_unconfirmed <email> <label>: through the intake; asserts 202 and that the submission exists
+  local code; code=$(post "$(body "$1")")
+  expect "$code" 202 "intake: $2 filed"
+  waitFor 15 kubectl -n $NS get accessrequestsubmission "$(subname "$1")" || fail "submission for $2 not created"
+}
+await_link() { # await_link <email>: exactly one confirmation email, its link in LSUB/LTOK
+  local i
+  for i in $(seq 1 30); do [ "$(confmails "$1")" -ge 1 ] && break; sleep 2; done
+  sleep 3 # any further email for this one filing would arrive by now
+  expect "$(confmails "$1")" 1 "one confirmation email for $1's filing (one token)"
+  link_parts "$1"
+}
+confirm_by_email() { # confirm_by_email <email> <username>: the page checks the name, then submits it
+  await_link "$1"
+  [ -n "$LTOK" ] || fail "no confirmation email for $1"
+  expect "$(ask username-checks "$LSUB" "$LTOK" "$2")" available "$2: available on the confirmation page"
+  expect "$(ask confirmations "$LSUB" "$LTOK" "$2")/$(jq -r '.username // ""' "$W/presp")" "filed/$2" "$2: submitted on the confirmation page (filed, the name echoed)"
+  waitFor 30 kubectl -n $NS get accessrequest "$(arname "$1")" || fail "the submitted name of $1 filed no request"
+}
+file() { file_unconfirmed "$1" "$2"; confirm_by_email "$1" "$2"; }
+
+step "6. intake, email confirmation, and the username chosen on the confirmation page"
+# Filed now, never confirmed: checked for its expiry (confirmation.ttl 4m) at the end.
+file_unconfirmed exp@e2e.example.invalid e2eexp
+E_ADA=ada@e2e.example.invalid
+file_unconfirmed $E_ADA e2eada
+ACCEPTED=$(cat "$W/resp")
+expect "$ACCEPTED" '{"status":"received"}' "the generic acceptance body every later 202 is compared with"
+expect "$(kubectl -n $NS get accessrequest "$(arname $E_ADA)" -o name 2>/dev/null)" "" "nothing actionable before a username is chosen (no AccessRequest)"
+expect "$(post "$(body $E_ADA | jq -c '. + {username:"e2eada"}')")/$(jq -r '.fields|join(",")' "$W/resp")" "400/body" "the form carries no username (400)"
+await_link $E_ADA
+grep -qE '^sub-[0-9a-f]{32}$' <<<"$LSUB" && grep -qE '^[A-Za-z0-9_-]{43}$' <<<"$LTOK" \
+  && pass "the link carries the submission and a 43-character token in the fragment" || fail "link: $LSUB $LTOK"
+TOK=$LTOK; SUBN=$LSUB
+HASH=$(printf %s "$TOK" | openssl dgst -sha256 -r | cut -d' ' -f1)
+expect "$(kubectl -n $NS get accessrequestsubmission $SUBN -o jsonpath='{.status.tokenHash}')" "$HASH" "the submission stores the token's SHA-256"
+if kubectl -n $NS get accessrequestsubmission $SUBN -o json | grep -q -- "$TOK"; then fail "the token itself is stored"; else pass "the token itself is stored nowhere"; fi
+grep -q 'choose your username' <<<"$(curl -sf "$MP/api/v1/message/$(curl -sf "$MP/api/v1/search?query=to:%22$E_ADA%22" | jq -r '.messages[0].ID')" | jq -r .Text)" \
+  && pass "the email asks the requester to choose a username" || fail "email text"
+# The static rules: a 400 naming the field and the rule, before anything is filed.
+for pair in Ada:charset a_b:charset ab:length "$(printf 'a%.0s' $(seq 1 57)):length" ada-:dns-label admin:reserved kube-x:reserved; do
+  u=${pair%%:*}; rule=${pair##*:}
+  expect "$(page_post username-checks $SUBN "$TOK" "$u")/$(jq -r '[(.fields|join(",")), .rule]|join("/")' "$W/presp")" "400/username/$rule" "check of '$u': 400, rule $rule"
+done
+expect "$(kubectl -n $NS get accessrequestsubmission $SUBN -o jsonpath='{.status.nameChecks}')" "" "refused shapes spent no check"
+# Taken in each of the ways the page must not tell apart.
+A -X POST "$KC/admin/realms/krateo/users" -d '{"username":"e2ekc","enabled":true,"email":"kc@e2e.example.invalid","firstName":"K","lastName":"C"}'
+take_claimed e2eheld
+for u in e2ekc e2eheld; do
+  expect "$(ask username-checks $SUBN "$TOK" $u)" unavailable "check of $u (taken): unavailable"
+done
+# One request, one answer; the ticket is gone once its answer is served (read once).
+expect "$(ask username-checks $SUBN "$TOK" e2eada)" available "check of e2eada: available, in one response"
+expect "$(kubectl -n $NS get accessrequestconfirmations -o name | wc -l | tr -d ' ')" 0 "no ticket left once the answers are served"
+expect "$(curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d '{}' "$PAGE/results")" 404 "no results route (the page does not poll)"
+# Wrong tokens: expired, counted, never discarding the submission.
+for i in 1 2 3 4 5 6; do
+  expect "$(ask username-checks $SUBN "$(python3 -I -c 'import secrets; print(secrets.token_urlsafe(32)[:43])')" e2eada)" expired "wrong token $i: expired"
+done
+expect "$(kubectl -n $NS get accessrequestsubmission $SUBN -o jsonpath='{.status.failures}')" 6 "six wrong tokens counted"
+expect "$(kubectl -n $NS get accessrequestsubmission $SUBN -o name)" "accessrequestsubmission.identity.krateo.io/$SUBN" "and the submission is kept (no discard)"
+kubectl -n $NS get events --field-selector reason=ConfirmationTokenMismatch -o name | grep -q . \
+  && pass "a Warning ConfirmationTokenMismatch Event per wrong token" || fail "no mismatch Event"
+# The submit: the token is consumed only by a filed request.
+expect "$(ask confirmations $SUBN "$TOK" e2ekc)" unavailable "a submit of a taken name: unavailable"
+expect "$(kubectl -n $NS get accessrequestsubmission $SUBN -o name)" "accessrequestsubmission.identity.krateo.io/$SUBN" "it consumed nothing"
+expect "$(ask confirmations $SUBN "$TOK" e2eada)/$(jq -c . "$W/presp")" 'filed/{"status":"filed","username":"e2eada"}' "the submit of e2eada: filed, echoing the username only"
+waitFor 30 kubectl -n $NS get accessrequest "$(arname $E_ADA)" && pass "the submitted name became an AccessRequest" || fail "no request after the submit"
+waitFor 30 sh -c "! kubectl -n $NS get accessrequestsubmission $SUBN >/dev/null 2>&1" && pass "the submission is deleted (the token is consumed)" || fail "submission still there"
+expect "$(ask username-checks $SUBN "$TOK" e2eother)/$(ask confirmations $SUBN "$TOK" e2eother)" "expired/expired" "the used link: expired, for a check and a submit"
+expect "$(ar "$(arname $E_ADA)" '{.spec.source}/{.spec.decision}/{.spec.username}')" "portal/Pending/e2eada" "the request is Pending, from the portal, with the chosen name"
+expect "$(ar "$(arname $E_ADA)" '{.metadata.annotations}')" "" "filed without any annotation"
+code=$(post "$(body ADA@e2e.example.invalid)"); dup=$(cat "$W/resp")
+expect "$code/$dup" "202/$ACCEPTED" "a duplicate (same email) gets the same 202"
+waitFor 30 sh -c "! kubectl -n $NS get accessrequestsubmission $SUBN >/dev/null 2>&1" && pass "a submission for an address with a request is deleted" || fail "duplicate submission kept"
+expect "$(confmails $E_ADA)" 1 "and no second confirmation email is sent"
+code=$(post "$(body bot@e2e.example.invalid https://spam.example)"); hp=$(cat "$W/resp")
+expect "$code/$hp" "202/$ACCEPTED" "a honeypot gets the same 202"
+expect "$(kubectl -n $NS get accessrequestsubmission "$(subname bot@e2e.example.invalid)" -o name 2>/dev/null)" "" "the honeypot created nothing"
+# A pending request reserves its name; the budget; a check that cannot be made.
+E_RS=reserve@e2e.example.invalid; file_unconfirmed $E_RS e2ereserve; await_link $E_RS
+expect "$(ask username-checks "$LSUB" "$LTOK" e2eada)" unavailable "e2eada, asked for by a pending request: unavailable"
+authn_down
+expect "$(ask username-checks "$LSUB" "$LTOK" e2efresh)" retry "authn down: retry (never available)"
+authn_up
+for i in $(seq 3 10); do ask username-checks "$LSUB" "$LTOK" "e2efresh$i" >/dev/null; done
+expect "$(kubectl -n $NS get accessrequestsubmission "$LSUB" -o jsonpath='{.status.nameChecks}')" 10 "ten checks spent"
+expect "$(ask username-checks "$LSUB" "$LTOK" e2efresh)" limit "the eleventh: limit"
+expect "$(ask confirmations "$LSUB" "$LTOK" e2ereserve)" filed "the submit still works past the budget"
+kubectl -n $NS delete accessrequest "$(arname $E_RS)" >/dev/null
+expect "$(kubectl -n $NS get accessrequests -o name | wc -l | tr -d ' ')" 1 "only the e2eada request is left"
+
+step "7. bypassing the intake: the CRD and the Kyverno policies"
+direct() { # direct <name> <username> <decision> [annotation-json]
+  local ann="${4:-}"; [ -n "$ann" ] || ann='{}'
+  kubectl create -f - 2>&1 <<EOF
+apiVersion: identity.krateo.io/v1alpha1
+kind: AccessRequest
+metadata: {name: $1, namespace: $NS, annotations: $ann}
+spec: {firstName: "Ex", lastName: "Why", email: "$1@e2e.example.invalid", company: "C", country: "IT", username: "$2",
+       useCase: "u", consentProcessing: true, source: "portal", decision: "$3"}
+EOF
+}
+out=$(direct direct-upper Ada Pending); grep -q 'spec.username' <<<"$out" && pass "CRD refuses username 'Ada'" || fail "CRD accepted 'Ada': $out"
+out=$(direct direct-long "$(printf 'a%.0s' $(seq 1 57))" Pending); grep -q 'spec.username' <<<"$out" && pass "CRD refuses 57 characters" || fail "CRD accepted 57: $out"
+out=$(direct direct-control e2econtrol Pending); grep -q 'created' <<<"$out" && pass "control: a well-formed direct create is admitted (so the refusals below are the policies')" || fail "control create: $out"
+kubectl -n $NS delete accessrequest direct-control --timeout=90s >/dev/null 2>&1 || fail "control request not deleted"
+out=$(direct direct-approved e2edirect Approved); grep -q 'filed with decision Pending' <<<"$out" && pass "Kyverno refuses a create that is not Pending" || fail "approved create: $out"
+grep -q 'validate.kyverno.svc\|ValidatingPolicy\|denied the request' <<<"$out" && pass "  refused by Kyverno's admission" || fail "  not refused by Kyverno: $out"
+out=$(direct direct-stamped e2edirect Pending '{"access.krateo.io/decided-by":"mallory","access.krateo.io/decided-value":"Pending"}')
+grep -q 'filed without' <<<"$out" && pass "Kyverno refuses a stamped create" || fail "stamped create: $out"
+expect "$(kubectl -n $NS get accessrequests -o name | wc -l | tr -d ' ')" 1 "no direct create got through"
+out=$(kubectl -n $NS --as e2e-nonadmin patch accessrequest "$(arname $E_ADA)" --type merge -p '{"spec":{"decision":"Approved"}}' 2>&1)
+grep -q 'only a member of the decider groups' <<<"$out" && pass "Kyverno refuses a decision by a non-decider (RBAC allows the patch)" || fail "non-decider decision: $out"
+CSA_USER=system:serviceaccount:krateo-system:identity-lifecycle-controller
+out=$(kubectl -n $NS --as $CSA_USER get accessrequest "$(arname $E_ADA)" -o json | jq '.spec.decision="Approved"' | kubectl -n $NS --as $CSA_USER replace -f - 2>&1)
+grep -q 'only a member of the decider groups' <<<"$out" && pass "Kyverno refuses a decision by the controller's own ServiceAccount" || fail "SA decision: $out"
+expect "$(ar "$(arname $E_ADA)" '{.spec.decision}')" "Pending" "the request is still Pending"
+out=$(kubectl -n $NS --as e2e-admin annotate accessrequest "$(arname $E_ADA)" access.krateo.io/decided-by=mallory 2>&1)
+grep -q 'change only with the decision' <<<"$out" && pass "Kyverno refuses a stamp without a decision" || fail "forged stamp: $out"
+
+step "8. approve e2eada: stamp, user, group, email"
+R=$(arname $E_ADA)
+kubectl -n $NS "${ADMIN[@]}" patch accessrequest "$R" --type merge \
+  -p '{"metadata":{"annotations":{"access.krateo.io/decided-by":"mallory"}},"spec":{"decision":"Approved"}}' >/dev/null \
+  && pass "approval patched (with a forged decided-by in the same patch)" || fail "approve"
+expect "$(ar "$R" '{.metadata.annotations.access\.krateo\.io/decided-by}/{.metadata.annotations.access\.krateo\.io/decided-value}')" \
+  "e2e-admin/Approved" "Kyverno stamped the requesting user and the decision (the forged value overridden)"
+waitFor 90 sh -c "[ \"\$(kubectl -n $NS get accessrequest $R -o jsonpath='{.status.phase}')\" = EmailQueued ]" \
+  && pass "phase EmailQueued" || { fail "phase: $(ar "$R" '{.status.phase} {.status.conditions}')"; diagnose; }
+expect "$(ar "$R" '{.status.decidedBy}')" "e2e-admin" "status.decidedBy from the stamp"
+ID=$(kcuser e2eada)
+expect "$(ar "$R" '{.status.keycloakUserId}')" "$ID" "status.keycloakUserId is the Keycloak user's id"
+expect "$(A "$KC/admin/realms/krateo/users/$ID" | jq -r '[.enabled,.emailVerified,.email,.firstName]|join("/")')" \
+  "true/false/$E_ADA/E2E" "the user: enabled, email not verified, the request's email and name"
+expect "$(A "$KC/admin/realms/krateo/users/$ID/credentials" | jq -r 'length')" 0 "the user has no credential"
+expect "$(A "$KC/admin/realms/krateo/users/$ID/groups" | jq -r '[.[].name]|join(",")')" "tenants" "the user is in group tenants"
+for i in $(seq 1 15); do [ "$(kcmails $E_ADA)" -ge 1 ] && break; sleep 2; done
+expect "$(kcmails $E_ADA)" 1 "the set-password email ARRIVED at the sink"
+MID=$(curl -sf "$MP/api/v1/search?query=to:%22$E_ADA%22&limit=200" | jq -r --arg c "$CONFIRM_SUBJECT" '[.messages[] | select(.Subject != $c)] | .[0].ID')
+curl -sf "$MP/api/v1/message/$MID" | jq -r '.Text' > "$W/mail.txt"
+grep -q 'execute-actions\|action-token' "$W/mail.txt" && pass "the email carries the action link" || fail "no action link in the email"
+expect "$(ar "$R" '{.status.conditions[?(@.type=="HubSpotSynced")].status}')" "False" "HubSpot unreachable: HubSpotSynced=False, the request not blocked"
+
+step "9. resend"
+kubectl -n $NS --as e2e-admin annotate accessrequest "$R" access.krateo.io/resend="$(date +%s)" >/dev/null
+for i in $(seq 1 30); do [ "$(kcmails $E_ADA)" -ge 2 ] && break; sleep 2; done
+expect "$(kcmails $E_ADA)" 2 "resend: a second set-password email arrived"
+expect "$(kcusers e2eada)" 1 "still one Keycloak user named e2eada"
+
+step "10. Conflict at approval: names taken after they were chosen; each case writes nothing"
+# Chosen while available (the confirmation page's check), then taken before the approval: the
+# approval checks again, fail closed.
+for u in e2etaken e2ecc e2erb e2ecrb; do file "$u@e2e.example.invalid" "$u"; done
+A -X POST "$KC/admin/realms/krateo/users" -d '{"username":"e2etaken","enabled":true,"email":"other@e2e.example.invalid","firstName":"O","lastName":"T"}'
+take_claimed e2ecc # authn's verdict: an identity already holds the name (name_claimed)
+# Bindings are authn's verdict (name_bound: it lists every binding, uncached); the controller
+# reads none of its own.
+take_bound e2erb
+kubectl create clusterrolebinding e2e-bound-e2ecrb --clusterrole=view --user=e2ecrb >/dev/null
+for u in e2etaken e2ecc e2erb e2ecrb; do decide "$(arname "$u@e2e.example.invalid")" Approved >/dev/null; done
+for u in e2etaken e2ecc e2erb e2ecrb; do
+  r=$(arname "$u@e2e.example.invalid")
+  waitFor 60 sh -c "[ \"\$(kubectl -n $NS get accessrequest $r -o jsonpath='{.status.phase}')\" = Conflict ]" \
+    && pass "$u: Conflict ($(ready_reason "$r"))" || fail "$u: phase $(ar "$r" '{.status.phase}')"
+  expect "$(kcmails "$u@e2e.example.invalid")" 0 "$u: no set-password email"
+done
+expect "$(kcusers e2ecc)$(kcusers e2erb)$(kcusers e2ecrb)" "000" "no Keycloak user created for a conflict"
+expect "$(kcusers e2etaken)" 1 "the existing e2etaken user untouched (still one)"
+expect "$(ar "$(arname e2ecc@e2e.example.invalid)" '{.status.conditions[?(@.type=="Ready")].message}' | grep -o 'name_claimed')" "name_claimed" "e2ecc: the Conflict names authn's reason"
+
+step "10b. the username check fails closed, visibly"
+expect "$(kubectl -n krateo-system logs deploy/authn 2>/dev/null | grep -c '"username checked"' | awk '{print ($1>0)?"yes":"no"}')" yes "authn answered the controller's checks (its identity-free log line)"
+expect "$(kubectl -n krateo-system logs deploy/authn 2>/dev/null | grep -c 'caller not authenticated')" 0 "authn authenticated every call (projected token, audience authn)"
+E_NC=namecheck@e2e.example.invalid; RNC=$(arname $E_NC)
+file $E_NC e2enamecheck
+authn_refuse
+decide "$RNC" Approved >/dev/null
+waitFor 60 sh -c "[ \"\$(kubectl -n $NS get accessrequest $RNC -o jsonpath='{.status.conditions[?(@.type==\"Ready\")].reason}')\" = NameCheckMisconfigured ]" \
+  && pass "authn 403: Ready NameCheckMisconfigured" || fail "Ready: $(ar "$RNC" '{.status.conditions}')"
+expect "$(ar "$RNC" '{.status.conditions[?(@.type=="NameCheck")].reason}')" "UsernameCheckNotAllowed" "the NameCheck condition names authn's cause"
+authn_down
+authn_allow # authn is down: the controller cannot see the change until it is back
+waitFor 90 sh -c "[ \"\$(kubectl -n $NS get accessrequest $RNC -o jsonpath='{.status.conditions[?(@.type==\"Ready\")].reason}')\" = NameCheckUnavailable ]" \
+  && pass "authn 503: Ready NameCheckUnavailable (distinct from a misconfigured opt-in)" || fail "Ready: $(ar "$RNC" '{.status.conditions}')"
+expect "$(kcusers e2enamecheck)/$(kcmails $E_NC)" "0/0" "fail closed: no user, no email"
+authn_up
+waitFor 120 sh -c "[ \"\$(kubectl -n $NS get accessrequest $RNC -o jsonpath='{.status.phase}')\" = EmailQueued ]" \
+  && pass "authn back: the approval proceeds (EmailQueued)" || fail "no recovery: $(ar "$RNC" '{.status.phase} {.status.conditions}')"
+expect "$(ar "$RNC" '{.status.conditions[?(@.type=="NameCheck")].status}')" "True" "NameCheck True again"
+
+step "10c. twenty wrong tokens never discard the submission; the right one still files"
+E_WR=wrong@e2e.example.invalid
+file_unconfirmed $E_WR e2ewrong
+await_link $E_WR
+for i in $(seq 1 20); do
+  route=username-checks; [ $((i % 2)) = 0 ] && route=confirmations
+  page_post $route "$LSUB" "$(python3 -I -c 'import secrets; print(secrets.token_urlsafe(32)[:43])')" e2ewrong >/dev/null
+done
+waitFor 60 sh -c "[ \"\$(kubectl -n $NS get accessrequestsubmission $LSUB -o jsonpath='{.status.failures}')\" = 20 ]" \
+  && pass "20 wrong tokens counted" || fail "failures: $(kubectl -n $NS get accessrequestsubmission $LSUB -o jsonpath='{.status.failures}')"
+expect "$(kubectl -n $NS get accessrequestsubmission $LSUB -o jsonpath='{.status.nameChecks}')" "" "wrong tokens spent no check"
+expect "$(kubectl -n $NS get accessrequest "$(arname $E_WR)" -o name 2>/dev/null)" "" "wrong tokens filed nothing"
+expect "$(curl -sf http://localhost:18081/metrics | awk '/^krateo_accessrequest_confirmation_mismatches_total/ {s+=$2} END {print s+0}')" "26" "the mismatch metric counts all 26 wrong tokens (6 in step 6 + 20)"
+expect "$(ask username-checks "$LSUB" "$LTOK" e2ewrong)/$(ask confirmations "$LSUB" "$LTOK" e2ewrong)" "available/filed" "the right token still checks and files"
+
+step "10a. adoption: a lost status write after the user create, then the next pass adopts the user"
+E_AD=adopt@e2e.example.invalid; R_AD=$(arname $E_AD)
+file $E_AD e2eadopt
+AD_UID=$(ar "$R_AD" '{.metadata.uid}')
+# The answer of the create is lost: an admission policy refuses, for this request only, every
+# write that would record status.keycloakUserId.
+kubectl apply -f - >/dev/null <<EOF
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata: {name: e2e-lose-the-create-answer}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [identity.krateo.io]
+      apiVersions: ["*"]
+      operations: [UPDATE]
+      resources: [accessrequests, accessrequests/status]
+  validations:
+  - expression: "object.metadata.name != '$R_AD' || !has(object.status) || !has(object.status.keycloakUserId) || size(object.status.keycloakUserId) == 0"
+    message: "e2e: the write recording status.keycloakUserId is refused (the create's answer is lost)"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata: {name: e2e-lose-the-create-answer}
+spec:
+  policyName: e2e-lose-the-create-answer
+  validationActions: [Deny]
+EOF
+sleep 5 # the policy takes effect
+decide "$R_AD" Approved >/dev/null
+for i in $(seq 1 30); do [ "$(kcusers e2eadopt)" = 1 ] && break; sleep 2; done
+AD_KID=$(kcuser e2eadopt)
+expect "$(kcusers e2eadopt)" 1 "the create reached Keycloak"
+expect "$(A "$KC/admin/realms/krateo/users/$AD_KID" | jq -r '.attributes["krateo-access-request-uid"][0] // "none"')" "$AD_UID" "the user carries this request's UID"
+sleep 30 # several passes while the answer is lost
+expect "$(ar "$R_AD" '{.status.keycloakUserId}')" "" "the id is not recorded (the status write is refused)"
+expect "$(kcusers e2eadopt)/$(kcmails $E_AD)" "1/0" "while it is lost: still one user, no email"
+kubectl delete validatingadmissionpolicybinding e2e-lose-the-create-answer >/dev/null; kubectl delete validatingadmissionpolicy e2e-lose-the-create-answer >/dev/null
+waitFor 90 sh -c "[ \"\$(kubectl -n $NS get accessrequest $R_AD -o jsonpath='{.status.keycloakUserId}')\" = $AD_KID ]" \
+  && pass "the next pass adopted the user: status.keycloakUserId = the created user's id" || fail "not adopted: $(ar "$R_AD" '{.status.phase} {.status.conditions[?(@.type=="Ready")].message}')"
+waitFor 60 sh -c "[ \"\$(kubectl -n $NS get accessrequest $R_AD -o jsonpath='{.status.phase}')\" = EmailQueued ]" \
+  && pass "adopted, then joined and emailed: EmailQueued" || fail "phase $(ar "$R_AD" '{.status.phase}')"
+for i in $(seq 1 15); do [ "$(kcmails $E_AD)" -ge 1 ] && break; sleep 2; done
+expect "$(kcusers e2eadopt)/$(kcmails $E_AD)" "1/1" "no second create (one user), one set-password email"
+expect "$(A "$KC/admin/realms/krateo/users/$AD_KID/groups" | jq -r '[.[].name]|join(",")')" "tenants" "the adopted user is in group tenants"
+# The negative cases: a user holding the name with another request's UID, or with none.
+for u in e2eotheruid e2enoattr; do file "$u@e2e.example.invalid" "$u"; done # chosen while free, then taken
+A -X POST "$KC/admin/realms/krateo/users" -d "{\"username\":\"e2eotheruid\",\"enabled\":true,\"email\":\"ou@e2e.example.invalid\",\"firstName\":\"O\",\"lastName\":\"U\",\"attributes\":{\"krateo-access-request-uid\":[\"$(python3 -I -c 'import uuid; print(uuid.uuid4())')\"]}}"
+A -X POST "$KC/admin/realms/krateo/users" -d '{"username":"e2enoattr","enabled":true,"email":"na@e2e.example.invalid","firstName":"N","lastName":"A"}'
+expect "$(A "$KC/admin/realms/krateo/users?username=e2eotheruid&exact=true" | jq -r '.[0].attributes["krateo-access-request-uid"][0] | length')" 36 "e2eotheruid carries another request's UID"
+for u in e2eotheruid e2enoattr; do decide "$(arname "$u@e2e.example.invalid")" Approved >/dev/null; done
+for u in e2eotheruid e2enoattr; do
+  r=$(arname "$u@e2e.example.invalid")
+  waitFor 60 sh -c "[ \"\$(kubectl -n $NS get accessrequest $r -o jsonpath='{.status.phase}')\" = Conflict ]" \
+    && pass "$u: Conflict ($(ready_reason "$r")), not adopted" || fail "$u: phase $(ar "$r" '{.status.phase}')"
+  expect "$(ar "$r" '{.status.keycloakUserId}')/$(kcusers $u)/$(kcmails "$u@e2e.example.invalid")" "/1/0" "$u: no id recorded, still one user, no email"
+done
+
+step "11. reject"
+file rej@e2e.example.invalid e2erej
+decide "$(arname rej@e2e.example.invalid)" Rejected >/dev/null
+waitFor 60 sh -c "[ \"\$(kubectl -n $NS get accessrequest $(arname rej@e2e.example.invalid) -o jsonpath='{.status.phase}')\" = Rejected ]" \
+  && pass "Rejected" || fail "reject: $(ar "$(arname rej@e2e.example.invalid)" '{.status.phase}')"
+expect "$(kcusers e2erej)/$(kcmails rej@e2e.example.invalid)" "0/0" "a rejection writes nothing to Keycloak and sends nothing"
+
+step "12. deletion keeps the Keycloak user"
+kubectl -n $NS --as e2e-admin delete accessrequest "$R" --wait=false >/dev/null
+waitFor 60 sh -c "! kubectl -n $NS get accessrequest $R >/dev/null 2>&1" && pass "the request is gone (finalizer released)" || fail "request still present: $(ar "$R" '{.metadata.finalizers}')"
+expect "$(kcuser e2eada)" "$ID" "the Keycloak user is kept"
+
+step "12b. HubSpot v2 webhook: fresh accepted, stale or no timestamp refused (signed with openssl)"
+HSURL=http://localhost:18090/request-access/api/v1/hubspot
+hsbody() { jq -nc --arg e "$1" --arg u "$2" --arg ts "$3" '{hs_object_id:"4242",firstname:"Hub",lastname:"Spot",email:$e,company:"C",
+  country:"IT",krateo_demo_use_case:"e2e",consent_processing:"true"} + (if $ts == "" then {} else {submitted_at:$ts} end)'; }
+v2post() { # v2post <body>: signs sha256(secret + POST + public URI + body), hex
+  local sig; sig=$( { printf %s "$HSSECRET"; printf 'POSThttps://cmp.e2e.invalid/request-access/api/v1/hubspot'; printf %s "$1"; } | openssl dgst -sha256 -r | cut -d' ' -f1)
+  curl -s -o "$W/resp" -w '%{http_code}' -H 'Content-Type: application/json' -H 'X-HubSpot-Signature-Version: v2' -H "X-HubSpot-Signature: $sig" -d "$1" "$HSURL"
+}
+NOWMS=$(python3 -I -c 'import time; print(int(time.time()*1000))')
+expect "$(v2post "$(hsbody hub@e2e.example.invalid e2ehub "$NOWMS")")" 202 "v2 with a fresh signed timestamp: 202"
+waitFor 15 kubectl -n $NS get accessrequestsubmission "$(subname hub@e2e.example.invalid)" \
+  && pass "  filed (unconfirmed), source $(kubectl -n $NS get accessrequestsubmission "$(subname hub@e2e.example.invalid)" -o jsonpath='{.spec.source}/{.spec.hubspotContactId}')" || fail "  no submission"
+confirm_by_email hub@e2e.example.invalid e2ehub
+expect "$(ar "$(arname hub@e2e.example.invalid)" '{.spec.source}/{.spec.hubspotContactId}/{.spec.decision}')" "agentiko.eu/4242/Pending" "the agentiko.eu request goes through the same confirmation and username choice, then is Pending"
+expect "$(v2post "$(hsbody stale@e2e.example.invalid e2estale "$((NOWMS-3600000))")")" 401 "v2 replayed an hour later: 401"
+expect "$(v2post "$(hsbody nots@e2e.example.invalid e2ents "")")" 401 "v2 without a signed timestamp: 401"
+expect "$(kubectl -n $NS get accessrequestsubmission "$(subname stale@e2e.example.invalid)" "$(subname nots@e2e.example.invalid)" -o name 2>/dev/null | wc -l | tr -d ' ')" 0 "neither refused webhook filed anything"
+
+step "12c. the caps: the intake's 503 is counted, and the request cap is an Event on its quota"
+SQ=identity-lifecycle-access-request-submissions
+SUSED=$(kubectl -n $NS get resourcequota $SQ -o jsonpath='{.status.used.count/accessrequestsubmissions\.identity\.krateo\.io}')
+kubectl -n $NS patch resourcequota $SQ --type merge -p "{\"spec\":{\"hard\":{\"count/accessrequestsubmissions.identity.krateo.io\":\"$SUSED\"}}}" >/dev/null
+waitFor 30 sh -c "[ \"\$(kubectl -n $NS get resourcequota $SQ -o jsonpath='{.status.hard.count/accessrequestsubmissions\.identity\.krateo\.io}')\" = $SUSED ]"
+expect "$(post "$(body capped@e2e.example.invalid)")" 503 "the intake answers 503 at the submissions cap"
+kubectl -n $NS patch resourcequota $SQ --type merge -p '{"spec":{"hard":{"count/accessrequestsubmissions.identity.krateo.io":"2000"}}}' >/dev/null
+QN=identity-lifecycle-access-requests
+USED=$(kubectl -n $NS get resourcequota $QN -o jsonpath='{.status.used.count/accessrequests\.identity\.krateo\.io}')
+kubectl -n $NS patch resourcequota $QN --type merge -p "{\"spec\":{\"hard\":{\"count/accessrequests.identity.krateo.io\":\"$USED\"}}}" >/dev/null
+pf krateo-system svc/identity-lifecycle-intake-metrics 19090 9090
+waitFor 15 curl -sf -o /dev/null http://localhost:19090/metrics
+curl -sf http://localhost:19090/metrics | grep '^krateo_accessrequest_intake_unavailable_total' | grep 'reason="cap"' | grep -q ' 1$' \
+  && pass "krateo_accessrequest_intake_unavailable_total{reason=cap} counted" || fail "no cap counter: $(curl -sf http://localhost:19090/metrics | grep unavailable)"
+waitFor 60 sh -c "kubectl -n $NS get events --field-selector involvedObject.kind=ResourceQuota,reason=AccessRequestCapReached -o name | grep -q ." \
+  && pass "a Warning AccessRequestCapReached Event on the quota" || fail "no cap Event"
+curl -sf http://localhost:18081/metrics | grep -E '^krateo_accessrequest_(stored|cap) ' | sed 's/^/      /'
+kubectl -n $NS patch resourcequota $QN --type merge -p '{"spec":{"hard":{"count/accessrequests.identity.krateo.io":"200"}}}' >/dev/null
+
+step "13. SMTP sink down: EmailFailed, then recovery (and a confirmation sent while it is down)"
+E_MF=mailfail@e2e.example.invalid; RMF=$(arname $E_MF)
+file $E_MF e2emailfail
+kubectl -n mail scale deploy/mailpit --replicas=0 >/dev/null
+waitFor 60 sh -c '[ -z "$(kubectl -n mail get pods -l app=mailpit -o name)" ]' || fail "mailpit did not stop"
+decide "$RMF" Approved >/dev/null
+E_CD=confdown@e2e.example.invalid; SCD=$(subname $E_CD)
+file_unconfirmed $E_CD e2econfdown
+waitFor 60 sh -c "[ \"\$(kubectl -n $NS get accessrequestsubmission $SCD -o jsonpath='{.status.conditions[?(@.type==\"ConfirmationEmail\")].status}')\" = False ]" \
+  && pass "the confirmation email failed while the sink is down: ConfirmationEmail False" || fail "confirmation: $(kubectl -n $NS get accessrequestsubmission $SCD -o jsonpath='{.status}')"
+waitFor 90 sh -c "[ \"\$(kubectl -n $NS get accessrequest $RMF -o jsonpath='{.status.conditions[?(@.type==\"Ready\")].reason}')\" = EmailFailed ]" \
+  && pass "Ready EmailFailed" || fail "Ready: $(ar "$RMF" '{.status.conditions}')"
+expect "$(ar "$RMF" '{.status.conditions[?(@.type=="Ready")].message}' | grep -o 'HTTP 500')" "HTTP 500" "the condition names HTTP 500"
+expect "$(ar "$RMF" '{.status.phase}')/$(ar "$RMF" '{.status.emailQueuedAt}')" "UserCreated/" "phase UserCreated, no emailQueuedAt"
+METRIC=$(curl -sf http://localhost:18081/metrics | grep '^krateo_accessrequest_email_failures_total' || true)
+echo "      $METRIC"
+grep -q 'reason="http_500"' <<<"$METRIC" && pass "krateo_accessrequest_email_failures_total{reason=\"http_500\"} counted" || fail "no failure counter"
+kubectl -n krateo-system logs "$CTRL_POD" --since=5m 2>/dev/null | grep -c 'cannot send the set-password email' | sed 's/^/      failed send attempts logged: /'
+kubectl -n mail scale deploy/mailpit --replicas=1 >/dev/null
+kubectl -n mail rollout status deploy/mailpit --timeout=180s >/dev/null
+kill "${PFS[0]}" 2>/dev/null; pf mail svc/mailpit 18025 8025; waitFor 30 curl -sf -o /dev/null "$MP/api/v1/info"
+waitFor 120 sh -c "[ \"\$(kubectl -n $NS get accessrequest $RMF -o jsonpath='{.status.phase}')\" = EmailQueued ]" \
+  && pass "recovery: phase EmailQueued" || fail "no recovery: $(ar "$RMF" '{.status.phase} {.status.conditions}')"
+for i in $(seq 1 15); do [ "$(kcmails $E_MF)" -ge 1 ] && break; sleep 2; done
+expect "$(kcmails $E_MF)" 1 "recovery: the set-password email arrived"
+for i in $(seq 1 120); do [ "$(confmails $E_CD)" -ge 1 ] && break; sleep 2; done
+expect "$(confmails $E_CD)" 1 "recovery: the confirmation email arrived (retried with a new token)"
+confirm_by_email $E_CD e2econfdown
+expect "$(kcusers e2emailfail)" 1 "one Keycloak user (no recreate on retry)"
+expect "$(ar "$RMF" '{.status.keycloakUserId}')" "$(kcuser e2emailfail)" "the same user id"
+
+# An observation, not an assertion: what Keycloak itself records of the admin-triggered sends
+# (the realm chart enables SEND_EXECUTE_ACTIONS and SEND_ERROR events).
+kcevents() { # the count, or the HTTP code when the query is refused
+  local tok code
+  tok=$(printf %s "$ADMINPW" | curl -sf "$KC/realms/master/protocol/openid-connect/token" -d grant_type=password \
+    -d client_id=admin-cli -d username=admin --data-urlencode "password@-" | jq -r .access_token)
+  code=$(printf 'Authorization: Bearer %s\n' "$tok" | curl -s -o "$W/events.json" -w '%{http_code}' -H @- "$KC/admin/realms/krateo/events?type=$1&max=100")
+  if [ "$code" = 200 ]; then jq -r length "$W/events.json"; else echo "HTTP $code"; fi
+}
+# The realm chart's enabled event types, each queried by name: Keycloak answers 500 ("No enum
+# constant") for a name that is not one of its event types, so such a realm records nothing.
+for t in $(A "$KC/admin/realms/krateo/events/config" | jq -r '.enabledEventTypes[]'); do
+  echo "      Keycloak user events of the realm's enabled type $t: $(kcevents "$t")"
+done
+
+step "13b. a name claimed by another identity is NOT this request's sign-in: it stays EmailQueued"
+# Onboarded needs authn to say the claim is THIS user's (authn#146: claimedBy "you" for the realm
+# issuer + the request's Keycloak id); a claim by anyone else must never onboard (second review,
+# finding 5). Step 15 shows the real sign-in flipping it.
+take_claimed e2emailfail
+sleep 40
+expect "$(ar "$RMF" '{.status.phase}')" EmailQueued "a bare name claim does not onboard (Onboarded waits for authn's claimant answer)"
+
+step "13c. an unconfirmed submission expires (ttl 4m)"
+SEXP=$(subname exp@e2e.example.invalid)
+waitFor 180 sh -c "! kubectl -n $NS get accessrequestsubmission $SEXP >/dev/null 2>&1" && pass "the unconfirmed submission is deleted at its expiry" || fail "still there: $(kubectl -n $NS get accessrequestsubmission $SEXP -o jsonpath='{.status.expiresAt}')"
+expect "$(kubectl -n $NS get accessrequest "$(arname exp@e2e.example.invalid)" -o name 2>/dev/null)" "" "an expired submission files nothing"
+
+step "14. the controller's own updates pass the policies; no Forbidden"
+# Step 10a's policy refuses the controller's writes on purpose: those denials name it, and are
+# counted apart.
+LOST=$(kubectl -n krateo-system logs "$CTRL_POD" 2>/dev/null | grep -i forbidden | grep -c 'e2e-lose-the-create-answer\|the create.s answer is lost')
+[ "$LOST" -ge 1 ] && pass "step 10a's lost writes are in the controller log ($LOST, refused by the e2e policy)" || fail "no refused write from step 10a in the log"
+expect "$(kubectl -n krateo-system logs "$CTRL_POD" 2>/dev/null | grep -i forbidden | grep -vc 'e2e-lose-the-create-answer\|the create.s answer is lost')" 0 "no other Forbidden in the controller log"
+expect "$(kubectl -n krateo-system logs deploy/identity-lifecycle-intake 2>/dev/null | grep -ci forbidden)" 0 "no Forbidden in the intake log"
+expect "$(kubectl -n krateo-system logs "$CTRL_POD" 2>/dev/null | grep -ci 'denied the request')" 0 "no admission denial of the controller's writes"
+
+if [ -n "${TENANT_POLICY:-}" ]; then
+step "15. the whole journey: request -> confirm -> username -> approval -> set password -> OIDC sign-in -> tenant"
+# Everything a person does, through the deployed pieces only: the intake, the confirmation page's
+# routes, the admin's approval, the set-password email's link in Keycloak's own pages, the sign-in
+# through Keycloak and authn (code + PKCE, as the portal does), and the tenant generated by the
+# tenant policy given in TENANT_POLICY (demo's, verbatim) from the Secret authn writes.
+# Keycloak is reached as the cluster names it, so the token's issuer is the one authn validates.
+KCH=keycloak.idp.svc.cluster.local:8080
+kcb() { curl -sS --connect-to "$KCH:127.0.0.1:18180" "$@"; }
+J=e2ejourney; JMAIL=journey@e2e.example.invalid; REDIR=https://cmp.example.com/auth?kind=oidc
+echo "tenant policy: $TENANT_POLICY sha256=$(shasum -a 256 "$TENANT_POLICY" | cut -c1-16)"
+# The policy author's RBAC: Kyverno checks it for the kinds a generate rule creates.
+kubectl create clusterrolebinding e2e-tenant-policy-author --clusterrole=cluster-admin \
+  --user="$(kubectl auth whoami -o jsonpath='{.status.userInfo.username}')" >/dev/null 2>&1
+for f in "${TENANT_POLICY_RBAC:-/nonexistent}"/*.json; do [ -f "$f" ] && jq 'del(.metadata.resourceVersion,.metadata.uid,.metadata.creationTimestamp,.metadata.managedFields)' "$f" | kubectl apply -f - >/dev/null; done
+kubectl apply -f "$TENANT_POLICY" >/dev/null 2>&1 && pass "the tenant policy is applied" || fail "the tenant policy"
+waitFor 30 sh -c "[ \"\$(kubectl get clusterpolicy \$(jq -r .metadata.name '$TENANT_POLICY') -o jsonpath='{.status.conditions[?(@.type==\"Ready\")].status}')\" = True ]" \
+  && pass "the tenant policy is Ready" || fail "the tenant policy is not Ready"
+# The portal's client, from the realm chart's own KeycloakClient (public, PKCE S256, groups mapper).
+jq -s '.[] | select(.kind=="KeycloakClient") | .spec | del(.configurationRef, .realm)' <(python3 -I -c 'import sys,yaml,json; [print(json.dumps(d)) for d in yaml.safe_load_all(open(sys.argv[1])) if d]' "$REALM_RENDERED") > "$W/client.json"
+A -X POST "$KC/admin/realms/krateo/clients" -d @"$W/client.json" -o /dev/null && pass "the realm chart's portal client is created" || fail "portal client"
+REDIR=$(jq -r '.redirectUris[0]' "$W/client.json")
+kubectl apply -f - >/dev/null <<EOF
+apiVersion: oidc.authn.krateo.io/v1alpha1
+kind: OIDCConfig
+metadata: {name: keycloak, namespace: krateo-system}
+spec:
+  discoveryURL: http://$KCH/realms/krateo/.well-known/openid-configuration
+  issuer: http://$KCH/realms/krateo
+  redirectURI: "$REDIR"
+  clientID: $(jq -r .clientId "$W/client.json")
+  allowedGroups: [tenants, platform-admins]
+EOF
+[ $? -eq 0 ] && pass "authn's OIDCConfig keycloak (public client, as on demo)" || fail "OIDCConfig"
+
+# 1-3: the form, the email, the username.
+file "$JMAIL" "$J"
+RJ=$(arname "$JMAIL")
+waitFor 30 sh -c "kubectl -n $NS get accessrequest $RJ" && pass "the request is filed (Pending)" || fail "no request for the journey"
+# 4: the admin approves; Keycloak user + the set-password email.
+decide "$RJ" Approved >/dev/null
+waitFor 90 sh -c "[ \"\$(kubectl -n $NS get accessrequest $RJ -o jsonpath='{.status.phase}')\" = EmailQueued ]" \
+  && pass "approved: Keycloak user created, set-password email queued" || fail "phase after approval: $(ar "$RJ" '{.status.phase}')"
+journey_mail() { [ "$(kcmails "$JMAIL")" -ge 1 ]; }   # a function: waitFor runs it in this shell
+waitFor 60 journey_mail && pass "the set-password email arrived" || fail "no set-password email"
+MID=$(curl -sf "$MP/api/v1/search?query=to:%22$JMAIL%22&limit=50" | jq -r --arg c "$CONFIRM_SUBJECT" '[.messages[] | select(.Subject != $c)][0].ID')
+LINK=$(curl -sf "$MP/api/v1/message/$MID" | jq -r '.HTML // .Text' | grep -oE "http://$KCH/realms/krateo/login-actions/action-token\?[^\"<> ]+" | head -1 | sed 's/&amp;/\&/g')
+[ -n "$LINK" ] && pass "the email carries Keycloak's action link" || fail "no action link in the email"
+# 5: the user opens the link and sets a password (Keycloak's own pages, followed like a browser).
+JPW="$(openssl rand -hex 12)Aa1!"   # a fresh test password, only in this shell
+JAR=$W/jar-actions; HD=$W/ah.txt; BD=$W/ab.html; DONE=""
+kcb -b "$JAR" -c "$JAR" -D "$HD" -o "$BD" "$LINK"
+for _ in $(seq 1 8); do
+  loc=$(sed -nE 's/^[Ll]ocation: (.*)$/\1/p' "$HD" | tr -d '\r')
+  if [ -n "$loc" ]; then case "$loc" in http://$KCH*) kcb -b "$JAR" -c "$JAR" -D "$HD" -o "$BD" "$loc"; continue;; *) DONE=redirect; break;; esac; fi
+  act=$(grep -oE '<form[^>]*action="[^"]*"' "$BD" | head -1 | sed -E 's/.*action="([^"]*)".*/\1/; s/&amp;/\&/g')
+  if grep -q 'name="password-new"' "$BD"; then
+    printf 'password-new=%s&password-confirm=%s' "$JPW" "$JPW" | kcb -b "$JAR" -c "$JAR" -D "$HD" -o "$BD" --data-binary @- "$act"; continue
+  fi
+  prc=$(grep -oE 'href="[^"]*login-actions[^"]*"' "$BD" | head -1 | sed -E 's/href="([^"]*)"/\1/; s/&amp;/\&/g')
+  if [ -n "$prc" ]; then kcb -b "$JAR" -c "$JAR" -D "$HD" -o "$BD" "$prc"; continue; fi
+  grep -qiE 'account has been updated|email address has been verified|kc-info-message' "$BD" && { DONE=info; break; }
+  break
+done
+[ -n "$DONE" ] && pass "the user verified the email and set a password through the link" || fail "the action pages: $(grep -oE '<title>[^<]*' "$BD" | head -1)"
+J_ID=$(kcuser "$J")
+expect "$(A "$KC/admin/realms/krateo/users/$J_ID" | jq -r '[.emailVerified, (.requiredActions|length)] | @tsv')" "$(printf 'true\t0')" "Keycloak: email verified, no pending action"
+# 6: the sign-in, as the portal does it: authn's authorize URL + a PKCE challenge, Keycloak's
+# login form, then the code and the verifier to authn.
+# A fresh port-forward to authn's public port: the one opened at 5a died with the pod that
+# steps 11-12 restarted (a port-forward is bound to one pod).
+pf krateo-system svc/authn 18192 8082
+waitFor 30 curl -sf -o /dev/null http://localhost:18192/strategies || fail "authn public port-forward"
+AURL=$(curl -sf http://localhost:18192/strategies | jq -r '.[] | select(.kind=="oidc" and .name=="keycloak") | .extensions.authCodeURL')
+[ -n "$AURL" ] && pass "authn advertises the keycloak sign-in" || fail "no oidc strategy keycloak on authn"
+VER=$(openssl rand -base64 48 | tr -d '=+/\n' | cut -c1-64)
+CH=$(printf %s "$VER" | openssl dgst -sha256 -binary | openssl base64 -A | tr '+/' '-_' | tr -d '=')
+case "$AURL" in *code_challenge=*) ;; *) AURL="$AURL&code_challenge=$CH&code_challenge_method=S256";; esac
+JAR2=$W/jar-login; CODE=""
+kcb -b "$JAR2" -c "$JAR2" -D "$HD" -o "$BD" "$AURL"
+for _ in $(seq 1 8); do
+  loc=$(sed -nE 's/^[Ll]ocation: (.*)$/\1/p' "$HD" | tr -d '\r')
+  if [ -n "$loc" ]; then
+    case "$loc" in "$REDIR"*|https://cmp.example.com/*) CODE=$(sed -nE 's/.*[?&]code=([^&]*).*/\1/p' <<<"$loc"); break;; esac
+    kcb -b "$JAR2" -c "$JAR2" -D "$HD" -o "$BD" "$loc"; continue
+  fi
+  act=$(grep -oE '<form[^>]*action="[^"]*"' "$BD" | head -1 | sed -E 's/.*action="([^"]*)".*/\1/; s/&amp;/\&/g')
+  grep -q 'name="password"' "$BD" || break
+  printf 'username=%s&password=%s&credentialId=' "$J" "$JPW" | kcb -b "$JAR2" -c "$JAR2" -D "$HD" -o "$BD" --data-binary @- "$act"
+done
+[ -n "$CODE" ] && pass "Keycloak signed the user in and returned a code" || fail "no code from Keycloak: $(grep -oE '(kc-feedback-text|input-error)[^>]*>[^<]+' "$BD" | head -1)"
+LST=$(curl -s -o "$W/login.json" -w '%{http_code}' -H "X-Auth-Code: $CODE" -H "X-Code-Verifier: $VER" "http://localhost:18192/oidc/login?name=keycloak")
+expect "$LST" 200 "authn accepts the sign-in (code + PKCE verifier)"
+unset JPW
+# 7: authn's credential, then the tenant.
+waitFor 30 sh -c "kubectl -n krateo-system get secret $J-clientconfig -o json | jq -e '.data | has(\"client-certificate-data\")'" \
+  && pass "authn wrote the user's credential ($J-clientconfig, with a client certificate)" || fail "no credential Secret for $J"
+expect "$(kubectl -n krateo-system get secret "$J-clientconfig" -o json | jq -r '.metadata.annotations | [.["authn.krateo.io/strategy"], .["authn.krateo.io/groups"]] | @tsv')" "$(printf 'oidc\ttenants')" "the credential says oidc, group tenants"
+waitFor 60 sh -c "[ \"\$(kubectl get ns tenant-$J -o jsonpath='{.status.phase}')\" = Active ]" \
+  && pass "the tenant namespace tenant-$J is provisioned by the tenant policy" || fail "no tenant namespace tenant-$J"
+waitFor 60 sh -c "kubectl -n tenant-$J get rolebinding tenant-composition-rolebinding -o json | jq -e --arg u $J '.subjects[0].name==\$u'" \
+  && pass "the tenant's RoleBinding grants user $J" || fail "no RoleBinding for $J in tenant-$J"
+# Kyverno generates each rule's object on its own: wait for all three, not one instant count.
+tenant_objects() { [ "$(kubectl -n "tenant-$J" get role/tenant-composition-role limitrange/tenant-default-requests resourcequota/tenant-quota --no-headers 2>/dev/null | wc -l | tr -d ' ')" = 3 ]; }
+waitFor 30 tenant_objects && pass "the tenant's Role, LimitRange and ResourceQuota exist (the policy's names)" \
+  || fail "the tenant's objects: $(kubectl -n "tenant-$J" get role,limitrange,resourcequota --no-headers 2>&1 | awk '{print $1}' | tr '\n' ' ')"
+waitFor 90 sh -c "[ \"\$(kubectl -n $NS get accessrequest $RJ -o jsonpath='{.status.phase}')\" = Onboarded ]" \
+  && pass "the request is Onboarded: authn says the name's claim is THIS user's (issuer + Keycloak id)" || fail "phase after the sign-in: $(ar "$RJ" '{.status.phase}')"
+fi
+
+echo
+kubectl -n $NS get accessrequests -o wide
+echo
+echo "$PASSES passed, $FAILS failed"
+[ "$FAILS" -gt 0 ] && { diagnose; exit 1; }
+echo "all AccessRequest e2e checks passed"

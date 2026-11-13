@@ -54,3 +54,181 @@ securityContext:
   capabilities:
     drop:
       - ALL
+
+# AccessRequest: a request for a platform account, filed by the public intake and decided
+# by an administrator (spec.decision). On an approval stamped server-side (by the chart's
+# Kyverno policies, always rendered with the feature), the controller checks the username is free, creates the Keycloak user in `group` and has
+# Keycloak send the set-password email. OFF by default; needs the AccessRequest CRD from
+# identity-lifecycle-crds and Kyverno >= 1.19 (policies.kyverno.io/v1).
+accessRequest:
+  enabled: false
+  # The one namespace requests live in: the controller reconciles only this namespace, and
+  # the intake may only create there.
+  namespace: krateo-access-requests
+  createNamespace: true
+  # Keycloak admin API (a client with realm-management manage-users). Never read from a
+  # request: requests come from a public intake. The client secret is a Secret in the release
+  # namespace, MOUNTED into the controller: the controller reads no Secret through the API.
+  keycloak:
+    url: ""
+    realm: ""
+    # The realm's issuer exactly as in its ID tokens (the discovery document's "issuer", e.g.
+    # https://keycloak.example.com/realms/krateo, no trailing slash). With the user's Keycloak id
+    # it is the claimant asked of authn (>= 0.46.0): Onboarded only when THIS user signed in. Any
+    # difference from the token's issuer means a request never reaches Onboarded.
+    issuer: ""
+    clientId: ""
+    clientSecretRef:
+      name: ""
+      key: ""
+    insecure: false
+  group: tenants
+  email:
+    # Validity of the set-password link.
+    lifespan: 72h
+    # Optional landing page once the actions are done.
+    clientId: ""
+    redirectUri: ""
+  # authn's internal username check (POST <url>/usernames/check): whether a name is taken is
+  # authn's verdict. The controller calls it with a projected ServiceAccount token (audience
+  # authn), and the chart opts its ServiceAccount in with authn's mapping CR, rendered in
+  # `namespace` (where authn reads mappings). The render FAILS unless authn's mapping CRD is
+  # served with spec.usernameCheck (looked up in the cluster); usernameCheckCRDVerified: true
+  # asserts it where there is no cluster to look in (helm template, CI).
+  authn:
+    url: http://authn-internal.krateo-system.svc:8090
+    namespace: krateo-system
+    usernameCheckCRDVerified: false
+  # Email confirmation before a request exists: the intake files a submission (the form, no
+  # username), the controller emails a one-time link to the address, and on that page the
+  # requester chooses a username; only a submitted, available username files an
+  # AccessRequest. linkBaseUrl is the confirmation page (the token rides in its fragment).
+  confirmation:
+    linkBaseUrl: ""
+    ttl: 24h
+    # Username checks one link may make; past them a check is "limit", and the link can still submit.
+    maxNameChecks: 10
+    # Final submits one link may make (its own budget: an "unavailable" submit spends one).
+    maxFinalSubmits: 3
+    # How long a check or submit ticket is kept: unread after its answer, or unanswered after
+    # its creation (the intake deletes its own tickets; this bounds what a crashed pod leaves).
+    resultTtl: 1m
+    # Caps on the unconfirmed submissions and the pending confirmations (ResourceQuota counts,
+    # separate from the request cap: unconfirmed spam cannot fill the requests' one).
+    maxStoredSubmissions: 2000
+    # At least intake.pageGlobalRatePerMinute x intake.replicas x resultTtl (the render fails
+    # below that): tickets left by crashed pods must never be able to fill it.
+    maxStoredConfirmations: 200
+  # The controller's mail sender for the confirmation. xoauth2: Microsoft 365 SMTP AUTH XOAUTH2
+  # (an Entra app's client_credentials token; its client secret is a Secret in the release
+  # namespace, mounted read-only). plain: no TLS and no auth, for a test SMTP sink only.
+  smtp:
+    mode: xoauth2
+    host: smtp.office365.com
+    port: 587
+    mailbox: ""
+    fromName: Krateo
+    tenantId: ""
+    clientId: ""
+    secretRef:
+      name: keycloak-smtp
+      key: clientSecret
+  # Cap on the requests stored in the namespace (a ResourceQuota count): the intake answers
+  # 503 once it is reached. 0 renders no quota.
+  maxStoredRequests: 200
+  # The decided-by stamp is not optional: with the feature, the chart always renders its Kyverno
+  # CEL policies (policies.kyverno.io/v1) in `namespace`, a NamespacedMutatingPolicy stamping
+  # access.krateo.io/decided-by (the requesting user) and decided-value (the new decision) on
+  # the update that changes spec.decision, and a NamespacedValidatingPolicy refusing a forged or
+  # missing stamp, plus read-only RBAC on accessrequests for Kyverno's controllers. Without them
+  # the controller would trust annotations anyone with patch could write.
+  # Who may change spec.decision (enforced by the NamespacedValidatingPolicy): members of these
+  # groups, or these users. A ServiceAccount never decides, whatever the lists say.
+  deciders:
+    groups: [platform-admins]
+    users: []
+  # The HubSpot copy (Krateo is the source of truth; a HubSpot outage never blocks a request).
+  hubspot:
+    enabled: false
+    portalId: ""
+    formGuid: ""
+    formsUrl: https://api-eu1.hsforms.com
+    apiUrl: https://api.hubapi.com
+    processingConsentText: ""
+    newsletterSubscriptionTypeId: 0
+    newsletterConsentText: ""
+    pageUri: ""
+    pageName: ""
+    # Private app (contacts read and write) token: a Secret in the release namespace, mounted
+    # read-only; read on use, never logged or recorded.
+    tokenSecretRef:
+      name: hubspot-private-app
+      key: token
+  # The public intake: its own Deployment and ServiceAccount, allowed only to create
+  # submissions and confirmations in `namespace`.
+  intake:
+    enabled: false
+    replicas: 1
+    # The intake's HTTPRoute on the frontend's hostname (PathPrefix /request-access/api, no
+    # rewrite), for a host-mode gateway. Off by default: where the installer routes by path,
+    # it renders nothing.
+    route:
+      enabled: false
+      hostname: ""
+      parentRef:
+        name: krateo-gateway
+        namespace: krateo-system
+        sectionName: ""
+    serviceAccountName: identity-lifecycle-intake
+    # Scheme and host the HubSpot webhook is sent to (its signature covers the public URI).
+    publicBaseUrl: ""
+    # CIDRs of the gateway, whose X-Forwarded-For names the client for the per-IP limit.
+    # REQUIRED with the intake: without them every request shares the gateway's own address,
+    # so the per-client limit would be one bucket for everyone (the render fails).
+    trustedProxies: []
+    # Per client (an IPv6 client is keyed by its /64).
+    ratePerMinute: 10
+    burst: 5
+    # Across every client, on top of the per-client limit: the filing rate whatever the
+    # number of addresses. At least 10x ratePerMinute (the render fails below that), so one
+    # client at its own limit cannot exhaust it for everyone.
+    globalRatePerMinute: 100
+    globalBurst: 50
+    # The confirmation page's username checks and submits (per client, and across all).
+    pageRatePerMinute: 30
+    pageBurst: 10
+    pageGlobalRatePerMinute: 120
+    pageGlobalBurst: 60
+    # A check or a submit is held until the controller answers it (one request, one answer):
+    # at most holdTimeout (then status retry), at most maxHolds at once per pod (then 503).
+    holdTimeout: 5s
+    # The least time an "expired" answer takes, so its timing doesn't tell an unknown link from a wrong token.
+    expiredFloor: 1s
+    maxHolds: 64
+    # Checks per link token (best effort, per replica; confirmation.maxNameChecks is the gate).
+    tokenChecksPerMinute: 10
+    tokenBurst: 10
+    maxBodyBytes: 16384
+    # The HubSpot workflow webhook. Its signing secret (the HubSpot app's client secret) is a
+    # Secret in the release namespace, mounted read-only into the intake.
+    hubspotWebhook:
+      enabled: false
+      secretName: ""
+      secretKey: ""
+      allowV2: true
+      # v2 has no timestamp, so a v2 request must carry one in its signed body: this key of
+      # the workflow's customized body, mapped to the contact's last form-submission time
+      # (epoch ms or RFC 3339), within v2MaxSkew of now. A v2 request without it is refused.
+      v2TimestampField: submitted_at
+      v2MaxSkew: 10m
+      # The webhook's own bucket, all senders together (HubSpot's senders share addresses);
+      # it never draws the forms' buckets.
+      ratePerMinute: 60
+      burst: 30
+    resources:
+      requests:
+        cpu: 20m
+        memory: 32Mi
+      limits:
+        cpu: 200m
+        memory: 64Mi

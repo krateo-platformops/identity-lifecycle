@@ -8,6 +8,7 @@ import (
 	"os"
 	"time"
 
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 
@@ -24,7 +25,9 @@ import (
 	"github.com/krateo-platformops/identity-lifecycle/apis"
 	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers"
+	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/accessrequest"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
+	"github.com/krateo-platformops/identity-lifecycle/internal/intake"
 	"github.com/krateo-platformops/identity-lifecycle/internal/telemetry"
 	"github.com/krateo-platformops/provider-runtime/pkg/controller"
 )
@@ -39,6 +42,17 @@ const (
 var build = "dev"
 
 func main() {
+	// `identity-lifecycle intake` runs the public access-request intake, its
+	// own Deployment with its own least-privilege ServiceAccount.
+	if len(os.Args) > 1 && os.Args[1] == "intake" {
+		os.Exit(intake.Main(os.Args[2:], build))
+	}
+
+	if err := registerEventTypes(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+
 	debug := flag.Bool("debug", env.Bool(fmt.Sprintf("%s_DEBUG", envVarPrefix), false), "Run with debug logging.")
 	syncPeriod := flag.Duration("sync", env.Duration(fmt.Sprintf("%s_SYNC_PERIOD", envVarPrefix), time.Hour), "Controller manager sync period such as 300ms, 1.5h, or 2h45m")
 	pollInterval := flag.Duration("poll", env.Duration(fmt.Sprintf("%s_POLL_INTERVAL", envVarPrefix), 3*time.Minute), "Poll interval controls how often an individual resource should be checked for drift. This is the de-provisioning SLO window: a deactivated user is fully de-provisioned within this interval.")
@@ -78,26 +92,21 @@ func main() {
 
 	ctrl.SetLogger(logrlog)
 
-	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
-		LeaderElection:   *leaderElection,
-		LeaderElectionID: "leader-election-identity-lifecycle-controller",
-		Cache: cache.Options{
-			SyncPeriod: syncPeriod,
-		},
-		// Secrets are read directly from the API server, never through the informer
-		// cache: a cached Get would start a cluster-wide Secret watch. The only Secret
-		// read is the identity-provider client secret, so the controller needs nothing
-		// beyond `get secrets` in the namespaces that hold one (chart:
-		// identityProvider.secretNamespaces).
-		Client: client.Options{
-			Cache: &client.CacheOptions{
-				DisableFor: []client.Object{&corev1.Secret{}},
-			},
-		},
-		Metrics: metricsserver.Options{
-			BindAddress: ":8080",
-		},
-	})
+	arOpts, err := accessrequest.OptionsFromEnv()
+	if err != nil {
+		log.Error(err, "Cannot configure the AccessRequest controller")
+		os.Exit(1)
+	}
+	mopts, err := managerOptions(arOpts, *syncPeriod, *leaderElection)
+	if err != nil {
+		log.Error(err, "Cannot build the manager options")
+		os.Exit(1)
+	}
+	if arOpts != nil {
+		log.Info("AccessRequest controller enabled", "namespace", arOpts.Namespace, "group", arOpts.Group, "hubspot", arOpts.HubSpot != nil)
+	}
+
+	mgr, err := ctrl.NewManager(cfg, mopts)
 	if err != nil {
 		log.Error(err, "Cannot create controller manager")
 		os.Exit(1)
@@ -150,17 +159,15 @@ func main() {
 		log.Info("OTel audit plane enabled", "service", telemetry.ServiceName)
 	}
 
-	if err := apis.AddToScheme(mgr.GetScheme()); err != nil {
-		log.Error(err, "Cannot add APIs to scheme")
-		os.Exit(1)
-	}
 	if err := controllers.Setup(mgr, option.SetupOptions{
 		Controller: option.ControllerOptions{
 			Options: o,
 			Timeout: *timeout,
 		},
-		Audit:    auditEmitter,
-		Excluded: excluded,
+		Audit:         auditEmitter,
+		Excluded:      excluded,
+		AccessRequest: arOpts,
+		MeterProvider: mp,
 	}); err != nil {
 		log.Error(err, "Cannot setup controllers")
 		os.Exit(1)
@@ -169,4 +176,53 @@ func main() {
 		log.Error(err, "Cannot start controller manager")
 		os.Exit(1)
 	}
+}
+
+// managerOptions are the controller manager's options. The scheme is
+// complete in them: the cache resolves its by-object options (the
+// AccessRequest namespace) when the manager is created, so a type added to
+// the scheme only afterwards makes the manager fail at startup.
+// registerEventTypes adds this project's types to client-go's global scheme.
+// plumbing's event recorder resolves an Event's involved object through that
+// scheme, so without them an object read with an empty TypeMeta (a typed
+// client's answer) gets no Event: live, every AccessRequestSubmission Event
+// read "no kind is registered".
+func registerEventTypes() error {
+	if err := apis.AddToScheme(clientgoscheme.Scheme); err != nil {
+		return fmt.Errorf("cannot register the API types for Events: %w", err)
+	}
+	return nil
+}
+
+func managerOptions(arOpts *option.AccessRequestOptions, syncPeriod time.Duration, leaderElection bool) (ctrl.Options, error) {
+	scheme, err := apis.NewScheme()
+	if err != nil {
+		return ctrl.Options{}, err
+	}
+	cacheOpts := cache.Options{SyncPeriod: &syncPeriod}
+	if arOpts != nil {
+		// AccessRequests are watched in their one namespace only: a request
+		// anywhere else is never acted on, and the controller needs no
+		// cluster-wide right on them.
+		cacheOpts.ByObject = accessrequest.CacheByObject(arOpts.Namespace)
+	}
+	return ctrl.Options{
+		Scheme:           scheme,
+		LeaderElection:   leaderElection,
+		LeaderElectionID: "leader-election-identity-lifecycle-controller",
+		Cache:            cacheOpts,
+		// Secrets are read directly from the API server, never through the informer
+		// cache: a cached Get would start a cluster-wide Secret watch. The only Secret
+		// read is the identity-provider client secret, so the controller needs nothing
+		// beyond `get secrets` in the namespaces that hold one (chart:
+		// identityProvider.secretNamespaces).
+		Client: client.Options{
+			Cache: &client.CacheOptions{
+				DisableFor: []client.Object{&corev1.Secret{}},
+			},
+		},
+		Metrics: metricsserver.Options{
+			BindAddress: ":8080",
+		},
+	}, nil
 }

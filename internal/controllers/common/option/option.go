@@ -4,6 +4,10 @@ import (
 	"time"
 
 	"github.com/krateo-platformops/provider-runtime/pkg/controller"
+	"go.opentelemetry.io/otel/metric"
+
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/hubspot"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/mail"
 
 	"github.com/krateo-platformops/audit"
 	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
@@ -30,4 +34,88 @@ type SetupOptions struct {
 	// Excluded counts the writes the AUDIT-7 predicate keeps out of the
 	// trail (krateo-platformops/installer#413). A nil counter counts nothing.
 	Excluded *auditing.Excluded
+
+	// MeterProvider serves the controllers' own counters (with the audit
+	// counters, on :8080/metrics); the global one when nil.
+	MeterProvider metric.MeterProvider
+
+	// AccessRequest configures the AccessRequest controller; nil leaves it
+	// off (the default: its CRD may not be installed).
+	AccessRequest *AccessRequestOptions
+}
+
+// AccessRequestOptions configure the AccessRequest controller. The identity
+// provider comes from here, never from the request: requests are filed by a
+// public intake, so nothing in them may choose where a user is created.
+type AccessRequestOptions struct {
+	// Namespace is the one namespace AccessRequests are reconciled in.
+	Namespace string
+	// QuotaName is the ResourceQuota capping the stored requests in it (""
+	// when there is none): read to export the cap and Event when it fills.
+	QuotaName string
+
+	// Keycloak admin API: base URL, realm, the manage-users client and its
+	// secret, the same client the other controllers use.
+	KeycloakBaseURL string
+	KeycloakRealm   string
+	KeycloakClient  string
+	// KeycloakIssuer is the realm's issuer exactly as in its ID tokens (the
+	// discovery document's issuer): with status.keycloakUserId it is the
+	// claimant asked of authn, so Onboarded means THIS user signed in.
+	KeycloakIssuer string
+	// KeycloakSecretFile is the client secret, mounted from its Secret: the
+	// controller reads no Secret through the API.
+	KeycloakSecretFile string
+	// KeycloakInsecure skips TLS verification.
+	KeycloakInsecure bool
+
+	// Group every approved user joins (tenants).
+	Group string
+
+	// EmailLifespan is how long the set-password link is valid.
+	EmailLifespan time.Duration
+	// EmailClientID and EmailRedirectURI, when set, are where the link lands
+	// once the actions are done.
+	EmailClientID    string
+	EmailRedirectURI string
+
+	// Authn is authn's internal username check: whether a name is taken
+	// (claimed, held, provisioned, bound, reserved) is authn's verdict.
+	Authn AuthnOptions
+
+	// Confirmation configures the email confirmation of a submission.
+	Confirmation ConfirmationOptions
+
+	// HubSpot is nil when the HubSpot copy is off.
+	HubSpot *HubSpotOptions
+}
+
+// AuthnOptions configure the client of authn's username check.
+type AuthnOptions struct {
+	// URL is authn's internal base URL.
+	URL string
+	// TokenFile is the projected ServiceAccount token, audience authn.
+	TokenFile string
+}
+
+// ConfirmationOptions configure the confirmation email.
+type ConfirmationOptions struct {
+	// LinkBaseURL is the requester's confirmation page.
+	LinkBaseURL string
+	TTL         time.Duration
+	// MaxNameChecks is how many username checks one link may spend.
+	MaxNameChecks int32
+	// MaxFinalSubmits is how many final submits one link may spend.
+	MaxFinalSubmits int32
+	// ResultTTL is how long an answered, unread confirmation is kept.
+	ResultTTL time.Duration
+	Mail      mail.Config
+}
+
+// HubSpotOptions configure the HubSpot copy.
+type HubSpotOptions struct {
+	Config hubspot.Config
+	// TokenFile is the private-app token, mounted from its Secret. It is
+	// read on use, and never logged, recorded or written to a status.
+	TokenFile string
 }

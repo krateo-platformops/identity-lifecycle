@@ -1,0 +1,319 @@
+package v1alpha1
+
+import (
+	prv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
+	"github.com/krateo-platformops/provider-runtime/pkg/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+// Decisions (spec.decision): the only field an administrator changes.
+const (
+	DecisionPending  = "Pending"
+	DecisionApproved = "Approved"
+	DecisionRejected = "Rejected"
+)
+
+// Sources (spec.source): where the request was filed.
+const (
+	SourceAgentiko = "agentiko.eu"
+	SourcePortal   = "portal"
+)
+
+// Phases (status.phase), observed.
+const (
+	// PhasePending: no attributed decision yet.
+	PhasePending = "Pending"
+	// PhaseApproved: approved and available; the user is being created.
+	PhaseApproved = "Approved"
+	// PhaseConflict: approved, but the username is not available (a
+	// Keycloak user, a credential Secret or a binding already has it, or it
+	// breaks the username rules). Nothing was written.
+	PhaseConflict = "Conflict"
+	// PhaseUserCreated: the Keycloak user exists (status.keycloakUserId);
+	// the set-password email is not sent yet.
+	PhaseUserCreated = "UserCreated"
+	// PhaseEmailQueued: Keycloak accepted the set-password email for
+	// sending (204). Accepted is not delivered.
+	PhaseEmailQueued = "EmailQueued"
+	// PhaseOnboarded: the user signed in once: authn wrote the user's
+	// credential Secret, claimed by this Keycloak user.
+	PhaseOnboarded = "Onboarded"
+	// PhaseRejected: rejected; nothing was written to Keycloak.
+	PhaseRejected = "Rejected"
+)
+
+// Annotations.
+const (
+	// AnnotationDecidedBy is stamped server-side (a Kyverno CEL mutation on the
+	// UPDATE that changes spec.decision) with the requesting user's name,
+	// and copied into status.decidedBy.
+	AnnotationDecidedBy = "access.krateo.io/decided-by"
+
+	// AnnotationDecidedValue is stamped in the same UPDATE with the decision
+	// it attributes. An annotation survives later updates, so the stamp is
+	// history: the controller acts on a decision only when decided-value
+	// equals the current spec.decision (and decided-by is set), never on a
+	// stamp left by an earlier decision.
+	AnnotationDecidedValue = "access.krateo.io/decided-value"
+
+	// AnnotationResend asks for the set-password email again: set it to a new
+	// value (a timestamp) on an approved request whose email was sent. Each
+	// distinct value is processed once (status.lastResend).
+	AnnotationResend = "access.krateo.io/resend"
+)
+
+// HubSpot values written to the contact property krateo_demo_access.
+const (
+	HubSpotAccessApproved = "approved"
+	HubSpotAccessRejected = "rejected"
+	HubSpotAccessActive   = "active"
+)
+
+// Condition types next to Ready and Synced.
+const (
+	// TypeHubSpotSynced: the HubSpot copy of the request is current. False
+	// never blocks the request: the copy is retried with backoff.
+	TypeHubSpotSynced prv1.ConditionType = "HubSpotSynced"
+
+	// TypeDuplicateUsername: True when another request that is not
+	// rejected asks for the same username. Informational: approving one
+	// request never acts on another, and the availability check at approval
+	// decides.
+	TypeDuplicateUsername prv1.ConditionType = "DuplicateUsername"
+
+	// TypeProvisioningInterrupted: True when the decision changed while the
+	// controller was provisioning, so the remaining steps were not sent. The
+	// message says what was done (a user created is left as is).
+	TypeProvisioningInterrupted prv1.ConditionType = "ProvisioningInterrupted"
+
+	// TypeNameCheck: authn's username check. True when authn answered a
+	// verdict; False with authn's cause as the reason (UsernameCheckNotAllowed,
+	// NoMapping, UsernameCheckFailed, ...) when it did not.
+	TypeNameCheck prv1.ConditionType = "NameCheck"
+)
+
+// Reasons of the Ready and HubSpotSynced conditions.
+const (
+	ReasonAwaitingDecision      prv1.ConditionReason = "AwaitingDecision"
+	ReasonDecisionNotAttributed prv1.ConditionReason = "DecisionNotAttributed"
+	ReasonDecisionStampStale    prv1.ConditionReason = "DecisionStampStale"
+	// ReasonDecisionByServiceAccount: the stamp names a ServiceAccount, which
+	// never decides (the policy refuses it too; this is defence in depth).
+	ReasonDecisionByServiceAccount prv1.ConditionReason = "DecisionByServiceAccount"
+	ReasonKeycloakUserMismatch     prv1.ConditionReason = "KeycloakUserMismatch"
+	// ReasonEmailFailed: the identity provider answered the set-password
+	// email with anything but 204 (or did not answer); the message carries
+	// the HTTP status. Retried with backoff.
+	ReasonEmailFailed   prv1.ConditionReason = "EmailFailed"
+	ReasonUsernameTaken prv1.ConditionReason = "UsernameTaken"
+	// ReasonInvalidUsername: at approval, the username breaks the platform's
+	// rules (naming.CheckUsername); the request is a Conflict and nothing is
+	// written. Defence in depth behind the intake and the CRD's validation.
+	ReasonInvalidUsername prv1.ConditionReason = "InvalidUsername"
+	ReasonProvisioning    prv1.ConditionReason = "Provisioning"
+
+	ReasonHubSpotSynced  prv1.ConditionReason = "Synced"
+	ReasonHubSpotPending prv1.ConditionReason = "Pending"
+	ReasonHubSpotFailed  prv1.ConditionReason = "Failed"
+
+	ReasonDecisionWithdrawn prv1.ConditionReason = "DecisionWithdrawn"
+
+	// The username check failed (fail closed): a misconfigured opt-in or
+	// caller (authn 401/403), a request authn refused (400), or authn not
+	// answering (503, transport).
+	ReasonNameCheckMisconfigured prv1.ConditionReason = "NameCheckMisconfigured"
+	ReasonNameCheckRejected      prv1.ConditionReason = "NameCheckRejected"
+	ReasonNameCheckUnavailable   prv1.ConditionReason = "NameCheckUnavailable"
+
+	ReasonDuplicateUsername prv1.ConditionReason = "OtherRequestsAskForIt"
+	ReasonUniqueUsername    prv1.ConditionReason = "NoOtherRequest"
+)
+
+// An AccessRequestSpec is a request for a platform account, filed by the
+// public intake (never by the requester directly). Every field but decision
+// is immutable.
+// +kubebuilder:validation:XValidation:rule="self.source != 'agentiko.eu' || has(self.hubspotContactId)",message="hubspotContactId is required for source agentiko.eu"
+// +kubebuilder:validation:XValidation:rule="self.firstName == oldSelf.firstName && self.lastName == oldSelf.lastName && self.email == oldSelf.email && self.company == oldSelf.company && self.country == oldSelf.country && self.username == oldSelf.username && self.useCase == oldSelf.useCase && self.consentProcessing == oldSelf.consentProcessing && self.source == oldSelf.source && has(self.phone) == has(oldSelf.phone) && (!has(self.phone) || self.phone == oldSelf.phone) && has(self.hubspotContactId) == has(oldSelf.hubspotContactId) && (!has(self.hubspotContactId) || self.hubspotContactId == oldSelf.hubspotContactId) && (has(self.consentNewsletter) && self.consentNewsletter) == (has(oldSelf.consentNewsletter) && oldSelf.consentNewsletter) && has(self.submissionUID) == has(oldSelf.submissionUID) && (!has(self.submissionUID) || self.submissionUID == oldSelf.submissionUID)",message="only spec.decision may change"
+type AccessRequestSpec struct {
+	// FirstName of the requester.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=100
+	FirstName string `json:"firstName"`
+
+	// LastName of the requester.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=100
+	LastName string `json:"lastName"`
+
+	// Email of the requester, lowercase: the address the set-password email
+	// goes to.
+	// +kubebuilder:validation:MaxLength=254
+	// +kubebuilder:validation:Pattern=`^[^@\s]+@[^@\s]+\.[^@\s]+$`
+	Email string `json:"email"`
+
+	// Company of the requester.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=200
+	Company string `json:"company"`
+
+	// Country: ISO 3166-1 alpha-2 code.
+	// +kubebuilder:validation:Pattern=`^[A-Z]{2}$`
+	Country string `json:"country"`
+
+	// Phone: optional, E.164.
+	// +optional
+	// +kubebuilder:validation:Pattern=`^\+[1-9][0-9]{6,14}$`
+	Phone string `json:"phone,omitempty"`
+
+	// Username requested: the Keycloak username and the platform username.
+	// +kubebuilder:validation:MinLength=3
+	// +kubebuilder:validation:MaxLength=56
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	Username string `json:"username"`
+
+	// UseCase: what the requester wants to do with the platform.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=2000
+	UseCase string `json:"useCase"`
+
+	// ConsentProcessing: consent to process the request's personal data.
+	// Must be true.
+	// +kubebuilder:validation:XValidation:rule="self == true",message="consentProcessing must be true"
+	ConsentProcessing bool `json:"consentProcessing"`
+
+	// ConsentNewsletter: consent to marketing communications.
+	// +optional
+	ConsentNewsletter bool `json:"consentNewsletter,omitempty"`
+
+	// Source: where the request was filed.
+	// +kubebuilder:validation:Enum=agentiko.eu;portal
+	Source string `json:"source"`
+
+	// HubSpotContactID: the HubSpot contact the request came from (source
+	// agentiko.eu).
+	// +optional
+	// +kubebuilder:validation:Pattern=`^[0-9]{1,20}$`
+	HubSpotContactID string `json:"hubspotContactId,omitempty"`
+
+	// SubmissionUID is the UID of the AccessRequestSubmission this request was
+	// filed from: the link between the audit trail before the request existed
+	// (session.id and cause_ref = the submission) and after (the request's
+	// UID). Set by the controller at creation; immutable.
+	// +optional
+	// +kubebuilder:validation:Pattern=`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`
+	SubmissionUID string `json:"submissionUID,omitempty"`
+
+	// Decision: the administrator's decision, the only field an
+	// administrator patches. It never goes back to Pending.
+	// +kubebuilder:validation:Enum=Pending;Approved;Rejected
+	// +kubebuilder:default:=Pending
+	// +kubebuilder:validation:XValidation:rule="self != 'Pending' || oldSelf == 'Pending'",message="a decision cannot be reset to Pending"
+	Decision string `json:"decision"`
+}
+
+// HubSpotStatus is the state of the request's copy in HubSpot.
+type HubSpotStatus struct {
+	// FormSubmittedAt: when HubSpot accepted the Forms API submission
+	// (source portal).
+	FormSubmittedAt *metav1.Time `json:"formSubmittedAt,omitempty"`
+
+	// Access: the krateo_demo_access value HubSpot last accepted.
+	Access string `json:"access,omitempty"`
+
+	// SyncedAt: when HubSpot last accepted a write.
+	SyncedAt *metav1.Time `json:"syncedAt,omitempty"`
+
+	// Failures: consecutive failed HubSpot writes; reset by a success.
+	Failures int32 `json:"failures,omitempty"`
+
+	// NextAttemptAt: no HubSpot write is retried before this time.
+	NextAttemptAt *metav1.Time `json:"nextAttemptAt,omitempty"`
+}
+
+// An AccessRequestStatus is the observed state of an AccessRequest. Every
+// "done" field is set only from a successful write's answer.
+type AccessRequestStatus struct {
+	prv1.ConditionedStatus `json:",inline"`
+
+	// Phase (Pending, Approved, Conflict, UserCreated, EmailQueued, Onboarded,
+	// Rejected).
+	Phase string `json:"phase,omitempty"`
+
+	// KeycloakUserID: the id Keycloak answered when it created the user.
+	KeycloakUserID string `json:"keycloakUserId,omitempty"`
+
+	// Group: the Keycloak group the user was added to.
+	Group string `json:"group,omitempty"`
+
+	// EmailQueuedAt: when Keycloak last accepted the set-password email (204).
+	EmailQueuedAt *metav1.Time `json:"emailQueuedAt,omitempty"`
+
+	// LastResend: the last access.krateo.io/resend value processed.
+	LastResend string `json:"lastResend,omitempty"`
+
+	// DecidedBy: the user who made the decision, copied only from the
+	// server-side access.krateo.io/decided-by annotation.
+	DecidedBy string `json:"decidedBy,omitempty"`
+
+	// DecidedAt: when the controller first acted on the current decision.
+	DecidedAt *metav1.Time `json:"decidedAt,omitempty"`
+
+	// OnboardedAt: when the user's first sign-in was observed.
+	OnboardedAt *metav1.Time `json:"onboardedAt,omitempty"`
+
+	// HubSpot: the state of the HubSpot copy, when HubSpot is configured.
+	HubSpot *HubSpotStatus `json:"hubspot,omitempty"`
+}
+
+// +kubebuilder:object:root=true
+
+// An AccessRequest asks for a platform account. The public intake files it
+// (decision Pending); an administrator approves or rejects it. On approval,
+// the controller checks that the username is free, creates the Keycloak user
+// in the tenants group and has Keycloak send the set-password email. Deleting
+// a request never deletes the Keycloak user.
+// +kubebuilder:printcolumn:name="USERNAME",type="string",JSONPath=".spec.username"
+// +kubebuilder:printcolumn:name="SOURCE",type="string",JSONPath=".spec.source"
+// +kubebuilder:printcolumn:name="DECISION",type="string",JSONPath=".spec.decision"
+// +kubebuilder:printcolumn:name="PHASE",type="string",JSONPath=".status.phase"
+// +kubebuilder:printcolumn:name="EMAIL-QUEUED",type="date",JSONPath=".status.emailQueuedAt"
+// +kubebuilder:printcolumn:name="READY",type="string",JSONPath=".status.conditions[?(@.type=='Ready')].status"
+// +kubebuilder:printcolumn:name="AGE",type="date",JSONPath=".metadata.creationTimestamp"
+// +kubebuilder:subresource:status
+// +kubebuilder:resource:scope=Namespaced,categories={identity,krateo}
+// +kubebuilder:metadata:annotations="helm.sh/resource-policy=keep"
+type AccessRequest struct {
+	metav1.TypeMeta   `json:",inline"`
+	metav1.ObjectMeta `json:"metadata,omitempty"`
+
+	Spec   AccessRequestSpec   `json:"spec"`
+	Status AccessRequestStatus `json:"status,omitempty"`
+}
+
+// +kubebuilder:object:root=true
+
+// AccessRequestList contains a list of AccessRequest.
+type AccessRequestList struct {
+	metav1.TypeMeta `json:",inline"`
+	metav1.ListMeta `json:"metadata,omitempty"`
+	Items           []AccessRequest `json:"items"`
+}
+
+// GetCondition of this AccessRequest.
+func (mg *AccessRequest) GetCondition(ct prv1.ConditionType) prv1.Condition {
+	return mg.Status.GetCondition(ct)
+}
+
+// SetConditions of this AccessRequest.
+func (mg *AccessRequest) SetConditions(c ...prv1.Condition) {
+	mg.Status.SetConditions(c...)
+}
+
+// GetItems of this AccessRequestList.
+func (l *AccessRequestList) GetItems() []resource.Managed {
+	items := make([]resource.Managed, len(l.Items))
+	for i := range l.Items {
+		items[i] = &l.Items[i]
+	}
+	return items
+}

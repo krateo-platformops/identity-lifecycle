@@ -138,6 +138,317 @@ that render blueprints, never to tenant users.
 
 See [examples/groupmembership.yaml](examples/groupmembership.yaml).
 
+## Access requests (joiner, from a public form)
+
+An `AccessRequest` (`accessrequests.identity.krateo.io`, namespaced, one namespace:
+`accessRequest.namespace`) asks for a platform account. Nobody files one by hand, and nothing
+is filed before the requester's email address is confirmed:
+
+1. The **intake** (the portal's request form, or a HubSpot workflow webhook) files an
+   `AccessRequestSubmission` (`sub-<hash of the email>`), and nothing else. Both forms carry
+   the same fields, and **no username**: `firstName`, `lastName`, `email`, `company`,
+   `country`, `phone` (optional), `useCase`, `consentProcessing` (required),
+   `consentNewsletter` (optional).
+2. The controller emails a one-time link to the address: `<confirmation.linkBaseUrl>#s=<submission>&t=<token>`,
+   a 256-bit token in the URL **fragment** (it reaches no server, access log or Referer). Only the
+   token's SHA-256 is stored (`status.tokenHash`); the link expires after `confirmation.ttl` (24h).
+3. On that page the requester **chooses a username**. The page checks a name
+   (`POST /request-access/api/v1/username-checks`) and submits the chosen one
+   (`POST /request-access/api/v1/confirmations`), both with `{submission, token, username}`:
+   two routes, so that no flag can file a request by mistake. Each is an
+   `AccessRequestConfirmation` the intake files under a random ticket (`c-<128 bits>`), holding
+   the token's SHA-256 only. The intake **holds** the request until the controller has answered
+   (re-reading its ticket by name, at most `intake.holdTimeout`, 5s), then answers it: one
+   request, one answer.
+4. The controller answers each ticket (`status.result`), and only for the holder of a live
+   link: a token that matches no live submission (unknown, wrong, expired, used) is `Expired`,
+   and nothing about the name is looked up. A name is `Available` only when it meets the
+   platform's rules, no Keycloak user holds it, no request that is not rejected asks for it,
+   and authn's `/usernames/check` answers it available; otherwise `Unavailable`, which never
+   says why. A check that cannot be made (Keycloak or authn not answering) is `Retry`, never
+   `Available`. A check spends one of the link's `confirmation.maxNameChecks` (10), persisted
+   before any lookup; past them it is `Limit`. The confirmation controller runs one worker, so
+   a link's answers never race on its budget.
+5. The **final submit** runs the same check against a budget of its own,
+   `confirmation.maxFinalSubmits` (3), persisted before any lookup like the checks': a link whose
+   checks are spent can still file, and an `Unavailable` submit (an answer about a name too) is
+   still bounded. `Available` files the `AccessRequest` (`spec.decision: Pending`) with that
+   username and deletes the submission (`Filed`: the token is consumed); `Unavailable` spends one
+   try, and another name can be submitted; past the tries a submit is `Limit`, and the address can
+   request again once the link expires. A submit answered `Retry` (Keycloak or authn not
+   answering, or the request quota full) gives its try back, since nothing about the name was
+   learned: only taken names use up the tries. Two people
+   can both be told a name is available before either submits ("available right now"): the
+   second submit gets `Unavailable`. At approval the controller checks the name again (below).
+6. A wrong token is counted (`status.failures`, a Warning Event `ConfirmationTokenMismatch`,
+   `krateo_accessrequest_confirmation_mismatches_total`) and **never discards** the submission:
+   its name derives from the address, so anyone knowing the address could otherwise discard
+   it. A 256-bit token is not guessed; the intake's rate limits are the guard. Unconfirmed, a
+   submission is deleted at its expiry. An address that already has a request gets no email.
+   An answered ticket is deleted by the intake once it has served the answer (after a read whose
+   token hash matches the ticket's). A hold that ends unanswered (the deadline, or the client
+   gone) deletes the ticket it filed, pinned to its UID. The controller deletes whatever is
+   left (a crashed intake pod's tickets) `confirmation.resultTtl` (1m) after the answer, or
+   after creation if unanswered; the chart refuses a `confirmation.maxStoredConfirmations`
+   below `intake.pageGlobalRatePerMinute × intake.replicas × resultTtl`.
+7. An `expired` answer takes at least `intake.expiredFloor` (1s) from the request's start, and
+   a wrong token is counted only after its answer is written, so the timing does not tell an
+   unknown link from a wrong token. The confirmation email carries no text the requester
+   typed (not even the first name): anyone can file a form for any address.
+
+**Enumeration bound.** A username's availability is answered only to the holder of a live
+link, so every answer costs a confirmed mailbox, and one link gets at most
+`confirmation.maxNameChecks + confirmation.maxFinalSubmits` answers. One address has one submission (or one request) at a
+time, the stored submissions are capped (`confirmation.maxStoredSubmissions`), and the intake's
+per-client, per-token and global buckets bound the rate. A catch-all domain multiplies the
+mailboxes an attacker controls, but not past the submissions cap: at most
+`maxStoredSubmissions × (maxNameChecks + maxFinalSubmits)` answers (26 000 with the defaults) are outstanding at
+any time, each paid for with a filed form and an opened email.
+
+Until it is confirmed, a request is not actionable, not counted against the request cap (the
+submissions have their own quota, `confirmation.maxStoredSubmissions`) and not copied to
+HubSpot. The controller sends the confirmation itself (`accessRequest.smtp`): Microsoft 365
+SMTP AUTH XOAUTH2 with an Entra app's client_credentials token (`smtp.tenantId`, `smtp.clientId`,
+its client secret mounted from `smtp.secretRef`, the mailbox `smtp.mailbox`), or `plain` for a
+test sink only. Every write (the email, each authn check, the request filed, the deletions) is
+one audit record with `cause_ref` = the submission; none carries the token, the link or the
+address. The two halves of the trail are linked: the `AccessRequest` records its submission's UID
+(`spec.submissionUID`, immutable), and the record of the submit that filed it has
+`cause_ref` = the submission and `object_ref` = the request. authn's call carries the baggage `session.id` = the submission's UID (the
+`AccessRequest`'s UID at approval); the controller's own rows carry no `session.id`.
+
+An administrator decides by patching `spec.decision` (`Approved` or `Rejected`), the only field
+that may change; it never goes back to `Pending`.
+
+**Attribution.** The chart's Kyverno policies (always rendered with the feature, never optional;
+Kyverno CEL policies, `policies.kyverno.io/v1` `NamespacedMutatingPolicy` and
+`NamespacedValidatingPolicy` in the requests' namespace, Kyverno >= 1.19, with read-only RBAC on
+accessrequests aggregated into Kyverno's controllers) stamp, in the update that changes the decision, `access.krateo.io/decided-by` (the requesting
+user) and `access.krateo.io/decided-value` (the new decision). An annotation survives later
+updates, so the stamp is history: the controller acts on a decision only when `decided-value`
+is the current `spec.decision` and `decided-by` is set (else Ready `DecisionNotAttributed` or
+`DecisionStampStale`, and nothing is done), and copies the decider to `status.decidedBy`. The
+same policy refuses a request filed stamped or not `Pending`, and an update that changes the
+stamp without changing the decision. **Who decides:** only a member of
+`accessRequest.deciders.groups` (default `platform-admins`) or a user listed in
+`accessRequest.deciders.users` may change `spec.decision`; a ServiceAccount never may, the
+controller's own included, whatever RBAC allows. The controller also ignores a stamp naming a
+ServiceAccount (Ready `DecisionByServiceAccount`).
+
+**A decision changed mid-pass.** After each provisioning step the controller re-reads the
+decision from the apiserver's answer; if it is no longer an attributed approval, the remaining
+steps are not sent, and `ProvisioningInterrupted=True` (reason `DecisionWithdrawn`) says what was
+done: a user already created is left as is, identifiable by its `krateo-access-request-uid`
+attribute.
+
+**On an approval**, in order, each step persisted in the status from the answer of its own
+write before the next one is sent (a failed step is retried with backoff, never redoing the
+ones before it):
+
+1. **Availability, strict.** The request is `Conflict`, and nothing is written, if a Keycloak
+   user has the username, if **authn's username check** answers it unavailable (`reserved`,
+   `invalid`, `name_claimed`, `name_held_legacy`, `name_provisioned`, `name_bound`: authn lists
+   every RoleBinding and ClusterRoleBinding naming the User, so the controller reads none). The
+   check is
+   `POST <accessRequest.authn.url>/usernames/check` with the controller's projected
+   ServiceAccount token (audience `authn`), opted in by the chart's authn mapping CR. It
+   **fails closed**: anything but a `200` verdict creates nothing, with Ready
+   `NameCheckMisconfigured` (authn 401/403: an opt-in or caller problem),
+   `NameCheckRejected` (400) or `NameCheckUnavailable` (503, unreachable), and a `NameCheck`
+   condition whose reason is authn's cause (`UsernameCheckNotAllowed`, `NoMapping`, ...),
+   retried with backoff. The call carries the reconcile's trace context and a `session.id`
+   baggage set to the AccessRequest's UID (authn's audit row requires it; the controller's own
+   rows carry none), and is one audit row. The controller reads no Secret at all: its credentials are
+   mounted. A user whose id the request already holds (`status.keycloakUserId`) is the
+   request's own, not a conflict. So is the user this request created on a pass whose answer
+   was lost (a `201` whose status write failed): the controller sets the attribute
+   `krateo-access-request-uid` to the request's UID at creation, finds it with
+   `GET users?q=krateo-access-request-uid:<uid>`, checks the answer again (exactly one user,
+   holding exactly that value, with the request's username, the one holding the name), and
+   adopts it without a second create. Any other user holding the name is a `Conflict`. The
+   realm's user profile must declare the attribute, admin-only (krateo-keycloak-realm 0.3.0
+   does); a realm that drops it never adopts.
+2. **The Keycloak user**: `POST /admin/realms/{realm}/users`, enabled, with the email not
+   verified and no credential; `status.keycloakUserId` is the id of Keycloak's `201`. A `409`
+   (taken in between) is a `Conflict`. Then the user joins `accessRequest.group` (`tenants`),
+   by id: `status.group`.
+3. **The set-password email**: `PUT .../users/{id}/execute-actions-email` with
+   `["VERIFY_EMAIL","UPDATE_PASSWORD"]` and the link lifespan (`accessRequest.email.lifespan`,
+   72h); `status.emailQueuedAt` is set only on Keycloak's `204` (phase `EmailQueued`: Keycloak
+   accepted the email for sending, which is not delivery).
+
+**A failed send.** Keycloak (26.6) records no user event for an admin-triggered execute-actions
+email, success or failure, even with every user event type enabled; with admin events on, it
+records `ACTION USER users/<id>/execute-actions-email` for a successful send only. On an SMTP
+failure the `PUT` answers `500` ("Failed to send execute actions email") and the reason is only
+in Keycloak's server log. (`SEND_EXECUTE_ACTIONS` and `SEND_ERROR` are not Keycloak event types:
+its events API answers `500`, "No enum constant", for either name.)
+The controller is therefore the place a failed send shows. Any answer but `204` (or none) is:
+
+- an audit record (`user.actions_email`, outcome failure, the status code);
+- Ready `EmailFailed`, its message carrying the HTTP status, and a Warning Event; the phase stays
+  `UserCreated` (a failed resend keeps `EmailQueued` from the earlier send, and the resend pending);
+- one count of **`krateo_accessrequest_email_failures_total{reason}`** on `:8080/metrics`,
+  `reason` = `http_<status>`, `no_answer` (sent, nothing came back) or `not_sent`; alert on its
+  increase, e.g. `increase(krateo_accessrequest_email_failures_total[15m]) > 0`;
+- retried with the controller's backoff, sending only the email again (never a second user).
+
+**Drift.** On every reconcile of a request that created a user, the user holding the name must
+still be `status.keycloakUserId`. Otherwise (deleted, or recreated: the OIDC sub moved) Ready is
+`KeycloakUserMismatch`, a Warning Event is recorded, and nothing is done automatically: no join,
+email, resend or onboarding. **Duplicates.** Requests that are not rejected and ask for the same
+username each carry `DuplicateUsername=True` naming the others; approving one never acts on
+another, the availability check at approval decides, and Keycloak's unique username serializes
+concurrent approvals (the losing create's `409` is a `Conflict`).
+
+**Resend**: set the annotation `access.krateo.io/resend` to a new value (a timestamp) on an
+`EmailQueued` request; each value is processed once (`status.lastResend`). **First sign-in**:
+`Onboarded` means this request's user signed in. On every poll of an `EmailQueued` request the
+controller asks authn's username check (authn >= 0.46.0) with the claimant `{oidc,
+accessRequest.keycloak.issuer, status.keycloakUserId}`; only `name_claimed` with `claimedBy: "you"`
+marks it `Onboarded`. A claim by anyone else, a legacy hold, or no answer leaves it `EmailQueued`.
+authn compares the issuer byte for byte with the one in the user's ID token, so
+`accessRequest.keycloak.issuer` must be the realm discovery document's `issuer` exactly (no
+trailing slash): a different value never reaches `Onboarded`. **On a rejection** nothing is written to Keycloak (phase
+`Rejected`). **Deleting** a request removes its finalizer and nothing else: the Keycloak user
+stays.
+
+**HubSpot** (`accessRequest.hubspot`, optional) holds a copy; Krateo is the source of truth.
+A portal request is submitted once to a HubSpot form (Forms API v3, with the legal consent);
+the contact's `krateo_demo_access` (`approved` once the user exists, `rejected`, `active` on
+the first sign-in) and `krateo_demo_decided_at` are set with a private-app token read from a
+Secret on use (never logged, recorded or written to a status). A HubSpot failure never blocks
+the request: it is recorded, retried on a doubling backoff (`status.hubspot.nextAttemptAt`)
+and surfaced as `HubSpotSynced=False`.
+
+HubSpot prerequisites (in the HubSpot account, before enabling the copy): the contact properties
+`krateo_demo_username`, `krateo_demo_use_case`, `krateo_demo_access` and `krateo_demo_decided_at`,
+the last a **datetime** property (written as epoch milliseconds); a form with the request's
+fields and no username (`accessRequest.hubspot.formGuid`; the username is written to the
+contact with the decision, `krateo_demo_username`); and a private app with `crm.objects.contacts.read` and
+`crm.objects.contacts.write` (a portal request's contact is addressed by email,
+`PATCH /crm/v3/objects/contacts/{email}?idProperty=email`). The Forms host is
+`accessRequest.hubspot.formsUrl`. Unconfigured, the controller writes nothing to HubSpot.
+
+Every write (the Keycloak create, join and email, the HubSpot submission and update) is one
+audit record (see [Audit trail](#audit-trail)), `cause_ref` = the `AccessRequest`.
+
+### The intake
+
+`identity-lifecycle intake` (its own Deployment and ServiceAccount, which may `create`
+submissions, and `create`, `get` and `delete` confirmations, in their namespace: no list, no
+watch, no read of a submission, nothing on accessrequests; it is never opted in to authn's
+username check):
+
+- `POST /request-access/api/v1/requests`: the portal's request form (a form action from the
+  portal origin), same-origin JSON. No CORS headers are ever sent.
+- `POST /request-access/api/v1/hubspot`: a HubSpot workflow "Send a webhook" action
+  (customized body, flat keys `hs_object_id`, `firstname`, `lastname`, `email`, `company`,
+  `country`, `phone`, `krateo_demo_use_case`, `consent_processing`,
+  `consent_newsletter`). The request signature is verified before the body is read:
+  `X-HubSpot-Signature-v3` (HMAC-SHA256, timestamp at most 5 minutes old) when present, else
+  `X-HubSpot-Signature` v2 (`accessRequest.intake.hubspotWebhook.allowV2`), with the HubSpot
+  app's client secret mounted from a Secret. The signed URI is
+  `accessRequest.intake.publicBaseUrl` + the request target: the gateway must not rewrite it.
+  v2 has no timestamp, so a v2 request must carry its freshness **in the signed body**: the key
+  `accessRequest.intake.hubspotWebhook.v2TimestampField` (default `submitted_at`), epoch
+  milliseconds or RFC 3339, within `v2MaxSkew` (default 10m) of now; a v2 request without it, or
+  outside it, is refused (`401`), so a captured request cannot be replayed later (it could
+  otherwise revive a deleted request). **HubSpot workflow setting:** in the "Send a webhook"
+  action's customized body, add the key `submitted_at` mapped to the contact property *Recent
+  conversion date* (the form-submission time). A webhook retried by HubSpot after the window is
+  refused too.
+- `POST /request-access/api/v1/username-checks` and `POST /request-access/api/v1/confirmations`:
+  the confirmation page, `{submission, token, username}` → `200 {status}`, one of `available`,
+  `unavailable`, `limit`, `expired`, `retry` (also: no answer within `holdTimeout`) or `filed`;
+  `filed` adds `username` (only that), for "Your username will be …". A username that breaks
+  the rules is `400 {error, fields: ["username"], rule}`, `rule` one of `length`, `charset`,
+  `dns-label`, `reserved` (the page maps it to its copy: the rules live only here), filed
+  nowhere and costing no check. A pod holds at most `intake.maxHolds` requests at once (then
+  `503`, `krateo_accessrequest_intake_unavailable_total{reason="holds"}`), on top of the rate
+  limits; an expired hold is `krateo_accessrequest_intake_hold_timeouts_total`.
+
+A valid request, a duplicate (one request per email address while it exists, see
+[below](#one-request-per-email-address): the request's name is derived from it, so a second
+submission changes nothing) and a filled honeypot field (`website`) all
+get the same `202` body; a validation failure gets `400` with the invalid field names only.
+The username rules (`internal/naming`: `plumbing/usernames.Check`, which covers the form authn issues and the reserved names, plus the tenant cap of 3 to 56 characters as a DNS label) are the only gate on a username's shape, because authn checks only that a name is not reserved. They are applied at four layers: on the page's check and submit routes before anything is filed; by the CRDs' validation (length and pattern), so a direct create cannot bypass the intake; by the controller before any lookup; and again at approval, before it creates a user (a refused name is `Conflict` / `InvalidUsername`, with nothing written). A
+ResourceQuota (`accessRequest.maxStoredRequests`) caps the stored requests (`503` past it).
+Rate limits back the gateway's (`429`): a token bucket per client (an IPv6 client keyed by its
+/64), and a global one across all clients (`globalRatePerMinute`, `globalBurst`) that a client
+draws only after passing its own; the global rate must be at least 10× the per-client one (the
+render fails below that), so one client at its limit cannot exhaust it for everyone. The page's
+checks and submits (`page*`) have buckets of their own, and checks and final submits share a
+per-token rate bucket (`tokenChecksPerMinute`, `tokenBurst`; best effort per replica, the controller's
+budget is the gate). The HubSpot webhook draws its own bucket, all senders together
+(`hubspotWebhook.ratePerMinute`, `burst`; HubSpot's senders share addresses), never the forms'. `accessRequest.intake.trustedProxies` (the gateway's CIDRs) is
+required: the render fails without it, since every request would otherwise share one bucket.
+`phone` is normalised before its E.164 check: whitespace (spaces, tabs, no-break spaces) is
+removed, nothing else ("+39 333 123 4567" is stored "+393331234567"; hyphens, parentheses or a
+missing "+" are a `400`).
+
+**Routing.** With `accessRequest.intake.route.enabled` the chart renders an `HTTPRoute` for a
+host-mode Gateway: `hostnames: [route.hostname]` (the frontend's hostname, same origin),
+`PathPrefix /request-access/api`, no rewrite (the webhook's signature covers the path),
+`parentRefs: [route.parentRef]` (default `krateo-system/krateo-gateway`), backend the intake
+Service. Gateway API's longest-prefix precedence puts it ahead of the frontend's `/`. Off by
+default: where the installer routes by path, it renders nothing. Every fail gate of the
+feature (Keycloak, authn, SMTP, `trustedProxies`, the route's hostname, the webhook's
+`publicBaseUrl`) fires only with `accessRequest.enabled`: with it off, the chart renders as it
+did before the feature.
+
+**Visible when it bites:** the intake serves `krateo_accessrequest_intake_rate_limited_total
+{route,bucket}`, `krateo_accessrequest_intake_unavailable_total{route,reason}` (`reason="cap"`
+when the quota is full) and `krateo_accessrequest_intake_filed_total{route}` on its metrics
+Service (`<release>-intake-metrics:9090`, never routed publicly), and logs a WARN at the cap. The
+controller exports `krateo_accessrequest_stored` and `krateo_accessrequest_cap` and records a
+Warning Event `AccessRequestCapReached` on the ResourceQuota when it fills (a Normal
+`AccessRequestCapRelieved` when it has room again).
+
+**Right after the install** the intake answers `503` for up to five minutes: a ResourceQuota
+refuses every create it counts until the quota controller has computed its usage, which for a
+just-installed CRD can take the controller's full resync period. It is counted as
+`reason="quota-pending"` and logged as a WARN; it clears by itself. `kubectl -n
+krateo-access-requests get resourcequota -o yaml` shows a `status.used` entry for every counted
+resource once it has.
+
+### One request per email address
+
+An email address has **one** request for as long as that request exists, whatever its phase.
+For the requester, a second submission from the same address (portal form or HubSpot) gets the
+same "received" answer as the first and changes nothing: not the details, not the name chosen.
+A rejected request stays, as the record of the decision.
+
+### Administering requests
+
+Requests live in `accessRequest.namespace` (`krateo-access-requests`); each one is named
+`ar-<the first 32 hex characters of sha256(the lowercased email)>`.
+
+```sh
+NS=krateo-access-requests
+# the queue
+kubectl -n $NS get accessrequests -o custom-columns=NAME:.metadata.name,EMAIL:.spec.email,USERNAME:.spec.username,DECISION:.spec.decision,PHASE:.status.phase
+# the request of an email address
+kubectl -n $NS get accessrequest "ar-$(printf %s 'someone@example.com' | tr '[:upper:]' '[:lower:]' | shasum -a 256 | cut -c1-32)"
+# decide (the only field you change; the decided-by policy stamps you as the decider)
+kubectl -n $NS patch accessrequest <name> --type merge -p '{"spec":{"decision":"Approved"}}'   # or Rejected
+# resend the set-password email of an EmailQueued request
+kubectl -n $NS annotate accessrequest <name> access.krateo.io/resend="$(date +%s)" --overwrite
+```
+
+**Allowing a re-apply.** Because a rejected request stays, its address can't file another one.
+To let it re-apply, an administrator **deletes the rejected request**:
+`kubectl -n $NS delete accessrequest <name>`. Do this only once its record is no longer needed:
+after the deletion, the rejection survives only where your apiserver audit log keeps the
+update that made it (and in HubSpot's `krateo_demo_access`, when the copy is on). A rejection
+writes nothing to Keycloak, so the controller has no audit record of it. The next submission from that address files a new `Pending` request.
+Deleting a request never touches Keycloak. If the address was approved before (a Keycloak user
+exists), the new request's approval will be a `Conflict` on that user, which is deliberate:
+the existing account is deprovisioned or reused through the identity lifecycle, not by
+re-approving.
+
+See [examples/accessrequest.yaml](examples/accessrequest.yaml).
+
 ## Install
 
 ```sh
@@ -197,7 +508,7 @@ de-provisioning.
 
 Every write the controllers make is one OTLP audit record, on
 [`krateo-platformops/audit`](https://github.com/krateo-platformops/audit)
-v0.6.0, schema v1, writer class `controller`. A failed write gets a record too:
+v0.5.0, schema v1, writer class `controller`. A failed write gets a record too:
 a failed de-provisioning step is what an auditor looks for. Records go out when
 `OTEL_ENABLED` is set; the collector routes them to `krateo_audit`.
 

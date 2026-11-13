@@ -33,6 +33,15 @@ jobs:
           [ "${user%%:*}" != 0 ] || { echo "::error::Dockerfile USER is root"; exit 1; }
       - name: gofmt
         run: test -z "$(gofmt -l . | tee /dev/stderr)"
+      - name: the binary builds the way the Dockerfile builds it
+        # The Dockerfile copies main.go, apis/ and internal/ and runs `go build main.go`: a second
+        # file in package main passes `go build ./...` and every test, and breaks only the image
+        # build (seen on the access-request dev image). Build exactly that.
+        run: |
+          set -euo pipefail
+          extra=$(ls *.go | grep -v '^main.go$' | grep -v '_test.go$' || true)
+          [ -z "$extra" ] || { echo "::error::package main has files the Dockerfile does not copy: $extra"; exit 1; }
+          CGO_ENABLED=0 go build -o /dev/null main.go
       - name: vet (including the integration-tagged tests)
         run: |
           go vet ./...
@@ -45,6 +54,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: azure/setup-helm@v4
+        with:
+          # helm-unittest 1.2.1 (the gate suite) is proven with this helm (as in installer).
+          version: v3.19.0
       - name: CRDs in the CRD chart match crds/ (one source, no drift)
         run: diff -r crds helm/identity-lifecycle-crds/templates
       - name: helm lint --strict and render every chart (identity-lifecycle, identity-lifecycle-crds)
@@ -65,10 +77,13 @@ jobs:
           n=$(helm template t helm/identity-lifecycle --include-crds | grep -c '^kind: CustomResourceDefinition$' || true)
           [ "$n" = 0 ] || { echo "::error::identity-lifecycle renders $n CRD(s), want none"; exit 1; }
           out=$(helm template t helm/identity-lifecycle-crds)
-          [ "$(grep -c '^kind: CustomResourceDefinition$' <<<"$out")" = 2 ]
+          [ "$(grep -c '^kind: CustomResourceDefinition$' <<<"$out")" = 5 ]
           grep -q '^  name: userlifecycles.identity.krateo.io$' <<<"$out"
           grep -q '^  name: groupmemberships.identity.krateo.io$' <<<"$out"
-          [ "$(grep -c 'helm.sh/resource-policy: keep' <<<"$out")" = 2 ]
+          grep -q '^  name: accessrequests.identity.krateo.io$' <<<"$out"
+          grep -q '^  name: accessrequestsubmissions.identity.krateo.io$' <<<"$out"
+          grep -q '^  name: accessrequestconfirmations.identity.krateo.io$' <<<"$out"
+          [ "$(grep -c 'helm.sh/resource-policy: keep' <<<"$out")" = 5 ]
           # No values: the schema refuses any key.
           ! helm template t helm/identity-lifecycle-crds --set foo=bar >/dev/null 2>&1
       - name: lint and render (default, and with grants declared)
@@ -85,6 +100,18 @@ jobs:
         # Every audit record names the controller's ServiceAccount, read from the pod's own
         # fields; the preview key needs a get on Namespaces and nothing more.
         run: hack/audit-chart-check.sh
+      - name: access requests are off by default, the intake may only create, Secrets are get-only
+        run: hack/access-request-chart-check.sh
+      - name: the authn mapping CRD gate, both arms (helm-unittest, the lookup injected)
+        # helm template disables lookup, so only an injected lookup reaches the arm that matters.
+        # REQUIRED: the step fails rather than skips without the plugin.
+        run: |
+          set -euo pipefail
+          helm plugin install https://github.com/helm-unittest/helm-unittest --version 1.2.1
+          tmp=$(mktemp -d)
+          cp -R helm/identity-lifecycle "$tmp/identity-lifecycle"
+          sed -i 's/CHART_VERSION/0.0.0/g' "$tmp/identity-lifecycle/Chart.yaml" "$tmp/identity-lifecycle/values.yaml"
+          helm unittest "$tmp/identity-lifecycle"
       - name: schema rejects wildcard and Secret grants
         run: |
           # `! cmd` never trips `set -e`, so each refusal is asserted explicitly: an accepted render fails.

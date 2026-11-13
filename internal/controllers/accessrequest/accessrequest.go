@@ -1,0 +1,748 @@
+// Package accessrequest reconciles AccessRequests: a request for a platform
+// account, filed by the public intake and decided by an administrator. On an
+// attributed approval the controller checks that the username is free,
+// creates the Keycloak user, adds it to the tenants group and has Keycloak
+// email the set-password link; each step is persisted in the status from the
+// answer of its own write, so a failed step is retried without redoing the
+// ones before it. HubSpot holds a copy of the request, which never blocks it.
+//
+// The controller reads no Secret and no binding of its own (authn's username
+// check answers for those) and never writes an authn claim. Deleting a
+// request never deletes the Keycloak user.
+package accessrequest
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
+	"github.com/krateo-platformops/provider-runtime/pkg/logging"
+	"github.com/krateo-platformops/provider-runtime/pkg/meta"
+	"github.com/krateo-platformops/provider-runtime/pkg/ratelimiter"
+	"github.com/krateo-platformops/provider-runtime/pkg/reconciler"
+	"github.com/krateo-platformops/provider-runtime/pkg/resource"
+
+	"github.com/krateo-platformops/audit"
+	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
+	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/authn"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/hubspot"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/mail"
+	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
+	"github.com/krateo-platformops/identity-lifecycle/internal/naming"
+	plumbingevent "github.com/krateo-platformops/plumbing/kubeutil/event"
+	"github.com/krateo-platformops/plumbing/kubeutil/eventrecorder"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/trace"
+	kerrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/util/retry"
+)
+
+var errNotAccessRequest = errors.New("managed resource is not an AccessRequest custom resource")
+
+const tracerName = "github.com/krateo-platformops/identity-lifecycle/internal/controllers/accessrequest"
+
+// Defaults.
+const (
+	DefaultGroup                 = "tenants"
+	DefaultEmailLifespan         = 72 * time.Hour
+	DefaultClientConfigNamespace = "krateo-system"
+)
+
+// Event reasons and actions.
+const (
+	reasonUserCreated             plumbingevent.Reason = "IdentityProviderUserCreated"
+	reasonUserAdopted             plumbingevent.Reason = "IdentityProviderUserAdopted"
+	reasonGroupJoined             plumbingevent.Reason = "IdentityProviderGroupJoined"
+	reasonEmailQueued             plumbingevent.Reason = "SetPasswordEmailQueued"
+	reasonUsernameTaken           plumbingevent.Reason = "UsernameTaken"
+	reasonUserMismatch            plumbingevent.Reason = "IdentityProviderUserMismatch"
+	reasonProvisioningInterrupted plumbingevent.Reason = "ProvisioningInterrupted"
+	reasonEmailFailed             plumbingevent.Reason = "SetPasswordEmailFailed"
+
+	actionCreateUser plumbingevent.Action = "CreateUser"
+	actionJoinGroup  plumbingevent.Action = "JoinGroup"
+	actionSendEmail  plumbingevent.Action = "SendEmail"
+)
+
+// HubSpot retry backoff: doubling from hubspotBackoffBase up to hubspotBackoffMax.
+const (
+	hubspotBackoffBase = 30 * time.Second
+	hubspotBackoffMax  = time.Hour
+)
+
+// Setup adds a controller that reconciles AccessRequests. It does nothing
+// when the controller is not configured (o.AccessRequest nil).
+func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
+	if o.AccessRequest == nil {
+		return nil
+	}
+	name := reconciler.ControllerName(accessrequestv1alpha1.AccessRequestGroupKind)
+	log := o.Controller.Logger.WithValues("controller", name)
+
+	recorder, err := eventrecorder.Create(context.Background(), mgr.GetConfig(), name, nil)
+	if err != nil {
+		return fmt.Errorf("failed to create event recorder: %w", err)
+	}
+
+	c := newConnector(mgr.GetClient(), mgr.GetAPIReader(), *o.AccessRequest, log, plumbingevent.NewAPIRecorder(recorder), o.Audit, o.Excluded)
+	if c.emails, err = newEmailFailures(o.MeterProvider); err != nil {
+		return err
+	}
+	if c.cap, err = newCapWatch(mgr.GetAPIReader(), plumbingevent.NewAPIRecorder(recorder),
+		o.AccessRequest.Namespace, o.AccessRequest.QuotaName, o.MeterProvider); err != nil {
+		return err
+	}
+	r := reconciler.NewReconciler(mgr,
+		resource.ManagedKind(accessrequestv1alpha1.AccessRequestGroupVersionKind),
+		reconciler.WithExternalConnecter(c),
+		reconciler.WithPollInterval(o.Controller.PollInterval),
+		reconciler.WithPollIntervalHook(PollIntervalHook(time.Now)),
+		reconciler.WithLogger(log),
+		reconciler.WithRecorder(plumbingevent.NewAPIRecorder(recorder)),
+		reconciler.WithTimeout(o.Controller.Timeout),
+	)
+
+	if err := ctrl.NewControllerManagedBy(mgr).
+		Named(name).
+		WithOptions(o.Controller.ForControllerRuntime()).
+		For(&accessrequestv1alpha1.AccessRequest{}).
+		Complete(ratelimiter.New(name, r, o.Controller.GlobalRateLimiter)); err != nil {
+		return err
+	}
+
+	// The confirmation of submissions, the step before a request exists.
+	cf := o.AccessRequest.Confirmation
+	settings := ConfirmationSettings{LinkBaseURL: cf.LinkBaseURL, TTL: cf.TTL, MaxNameChecks: cf.MaxNameChecks, MaxFinalSubmits: cf.MaxFinalSubmits, ResultTTL: cf.ResultTTL}
+	subs := NewSubmissionReconciler(mgr.GetClient(), mgr.GetAPIReader(), mail.New(cf.Mail), settings,
+		log.WithValues("controller", name+"-submissions"), plumbingevent.NewAPIRecorder(recorder), o.Audit)
+	if err := SetupSubmissions(mgr, subs, name+"-submissions"); err != nil {
+		return err
+	}
+	confs, err := NewConfirmationReconciler(mgr.GetClient(), mgr.GetAPIReader(), c.gateway, c.names, settings,
+		log.WithValues("controller", name+"-confirmations"), plumbingevent.NewAPIRecorder(recorder), o.Audit, o.MeterProvider)
+	if err != nil {
+		return err
+	}
+	return SetupConfirmations(mgr, confs, name+"-confirmations")
+}
+
+// CacheByObject restricts the manager's cache of AccessRequests to their one
+// namespace: a request anywhere else is never acted on, and the controller
+// needs no cluster-wide right on them. Every key's type must be in the
+// manager's scheme when the manager is created (apis.NewScheme).
+func CacheByObject(namespace string) map[client.Object]cache.ByObject {
+	ns := map[string]cache.Config{namespace: {}}
+	return map[client.Object]cache.ByObject{
+		&accessrequestv1alpha1.AccessRequest{}:             {Namespaces: ns},
+		&accessrequestv1alpha1.AccessRequestSubmission{}:   {Namespaces: ns},
+		&accessrequestv1alpha1.AccessRequestConfirmation{}: {Namespaces: ns},
+	}
+}
+
+// PollIntervalHook shortens the poll to the next HubSpot retry, so that a
+// failed copy is retried on its backoff and not only on the next poll.
+func PollIntervalHook(now func() time.Time) reconciler.PollIntervalHook {
+	return func(mg resource.Managed, poll time.Duration) time.Duration {
+		cr, ok := mg.(*accessrequestv1alpha1.AccessRequest)
+		if !ok || cr.Status.HubSpot == nil || cr.Status.HubSpot.NextAttemptAt == nil {
+			return poll
+		}
+		d := cr.Status.HubSpot.NextAttemptAt.Sub(now()) + time.Second
+		if d > 0 && d < poll {
+			return d
+		}
+		return poll
+	}
+}
+
+type connector struct {
+	kube   client.Client
+	reader client.Reader // uncached: the conflict refresh
+	opts   option.AccessRequestOptions
+	log    logging.Logger
+	rec    plumbingevent.Recorder
+
+	audit    *audit.Emitter
+	excluded *auditing.Excluded
+	tracer   trace.Tracer
+	now      func() time.Time
+	emails   *emailFailures
+	cap      *capWatch
+
+	// newGateway, hubspot and names are replaced by tests.
+	newGateway func(idp.KeycloakOpts) idp.AccessGateway
+	hubspot    hubspot.Gateway
+	names      NameChecker
+}
+
+// A NameChecker is authn's username check (authn.Client).
+type NameChecker interface {
+	Check(ctx context.Context, username string, claimant *authn.Claimant) (authn.Verdict, authn.Write, error)
+	Address() string
+}
+
+func newConnector(kube client.Client, reader client.Reader, opts option.AccessRequestOptions, log logging.Logger,
+	rec plumbingevent.Recorder, em *audit.Emitter, excluded *auditing.Excluded) *connector {
+	if opts.Group == "" {
+		opts.Group = DefaultGroup
+	}
+	if opts.EmailLifespan <= 0 {
+		opts.EmailLifespan = DefaultEmailLifespan
+	}
+	c := &connector{
+		kube: kube, reader: reader, opts: opts, log: log, rec: rec,
+		audit: em, excluded: excluded, tracer: otel.Tracer(tracerName), now: time.Now,
+		newGateway: func(o idp.KeycloakOpts) idp.AccessGateway { return idp.NewKeycloak(o) },
+		names:      authn.New(authn.Config{URL: opts.Authn.URL, TokenFile: opts.Authn.TokenFile}),
+	}
+	if opts.HubSpot != nil {
+		c.hubspot = hubspot.New(opts.HubSpot.Config)
+	}
+	return c
+}
+
+func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconciler.ExternalClient, error) {
+	cr, ok := mg.(*accessrequestv1alpha1.AccessRequest)
+	if !ok {
+		return nil, errNotAccessRequest
+	}
+	gw, err := c.gateway()
+	if err != nil {
+		return nil, err
+	}
+	return &external{
+		kube:       c.kube,
+		reader:     c.reader,
+		opts:       c.opts,
+		gw:         gw,
+		idpAddress: c.opts.KeycloakBaseURL,
+		hs:         c.hubspot,
+		names:      c.names,
+		log:        c.log.WithValues("name", cr.Name, "namespace", cr.Namespace),
+		rec:        c.rec,
+		audit:      c.audit,
+		excluded:   c.excluded,
+		emails:     c.emails,
+		cap:        c.cap,
+		tracer:     c.tracer,
+		now:        c.now,
+	}, nil
+}
+
+func (c *connector) Disconnect(context.Context) error { return nil }
+
+// gateway is the identity provider's client, its secret read from the
+// mounted file on every call (a rotated Secret is picked up): no Secret is
+// read through the API.
+func (c *connector) gateway() (idp.AccessGateway, error) {
+	raw, err := os.ReadFile(c.opts.KeycloakSecretFile)
+	secret := strings.TrimSpace(string(raw))
+	if err != nil || secret == "" {
+		// Name the file, never the value.
+		return nil, fmt.Errorf("the identity provider client secret file %s is unreadable or empty", c.opts.KeycloakSecretFile)
+	}
+	return c.newGateway(idp.KeycloakOpts{
+		BaseURL:      c.opts.KeycloakBaseURL,
+		Realm:        c.opts.KeycloakRealm,
+		ClientID:     c.opts.KeycloakClient,
+		ClientSecret: secret,
+		Insecure:     c.opts.KeycloakInsecure,
+	}), nil
+}
+
+// A plan is what Observe found left to do. The Keycloak steps run in order
+// and stop at the first failure; the HubSpot step is decided again after
+// them, and never fails the reconcile.
+type plan struct {
+	// adopt is the id of a user this request created whose creation answer
+	// was lost (it carries the request's UID): persisted instead of a create.
+	adopt      string
+	createUser bool
+	join       bool
+	email      bool
+	// resend is the access.krateo.io/resend value this email answers.
+	resend  string
+	hubspot bool
+}
+
+func (p plan) keycloak() bool { return p.adopt != "" || p.createUser || p.join || p.email }
+
+type external struct {
+	kube   client.Client
+	reader client.Reader
+	opts   option.AccessRequestOptions
+	gw     idp.AccessGateway
+	// idpAddress is the identity provider's base URL; the records keep its
+	// host[:port] only (server.address).
+	idpAddress string
+	hs         hubspot.Gateway
+	names      NameChecker
+	log        logging.Logger
+	rec        plumbingevent.Recorder
+	audit      *audit.Emitter
+	excluded   *auditing.Excluded
+	tracer     trace.Tracer
+	now        func() time.Time
+	emails     *emailFailures
+	cap        *capWatch
+
+	plan plan
+	// observed is the status Observe computed. The runtime's finalizer
+	// update on a first pass reloads the object (and so its status) from
+	// the apiserver; Update puts the observation back.
+	observed *accessrequestv1alpha1.AccessRequestStatus
+}
+
+func (e *external) span(ctx context.Context, name string) (context.Context, func()) {
+	tr := e.tracer
+	if tr == nil {
+		tr = otel.Tracer(tracerName)
+	}
+	ctx, sp := tr.Start(ctx, name)
+	return ctx, func() { sp.End() }
+}
+
+// Observe decides what is left to do. The request exists for the runtime
+// while it is not being deleted: nothing external is created through Create
+// (a request owns no external object), every step runs through Update. On
+// deletion it reports no external resource, so the finalizer comes off
+// without any call: deleting a request never deletes the Keycloak user.
+func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler.ExternalObservation, error) {
+	cr, ok := mg.(*accessrequestv1alpha1.AccessRequest)
+	if !ok {
+		return reconciler.ExternalObservation{}, errNotAccessRequest
+	}
+	if meta.WasDeleted(cr) {
+		cr.SetConditions(commonv1.Deleting())
+		return reconciler.ExternalObservation{ResourceExists: false}, nil
+	}
+	e.cap.check(ctx)
+	e.plan = plan{}
+	now := e.now()
+	st := &cr.Status
+
+	var ready commonv1.Condition
+	decision := cr.Spec.Decision
+	stamp, stampOK, stampWhy := decisionStamp(cr)
+	switch {
+	case decision == "" || decision == accessrequestv1alpha1.DecisionPending:
+		st.Phase = accessrequestv1alpha1.PhasePending
+		ready = notReady(accessrequestv1alpha1.ReasonAwaitingDecision, "awaiting an administrator's decision")
+
+	case !stampOK:
+		// Fail closed: a decision without its own stamp is never acted on.
+		if st.Phase == "" {
+			st.Phase = accessrequestv1alpha1.PhasePending
+		}
+		ready = stampWhy
+
+	case decision == accessrequestv1alpha1.DecisionRejected:
+		attribute(cr, stamp, now)
+		st.Phase = accessrequestv1alpha1.PhaseRejected
+		msg := "rejected; nothing was written to the identity provider"
+		if st.KeycloakUserID != "" {
+			msg = "rejected after an approval: the identity-provider user created then is kept (deprovision it with a UserLifecycle)"
+		}
+		ready = commonv1.Available().WithMessage(msg)
+		if st.KeycloakUserID != "" {
+			mismatch, err := e.drift(ctx, cr)
+			if err != nil {
+				return reconciler.ExternalObservation{}, err
+			}
+			if mismatch != nil {
+				ready = *mismatch
+			}
+		}
+
+	case decision == accessrequestv1alpha1.DecisionApproved:
+		attribute(cr, stamp, now)
+		var err error
+		if ready, err = e.observeApproved(ctx, cr, now); err != nil {
+			if reconciler.IsReadyAssessed(err) {
+				cr.SetConditions(ready) // the runtime keeps it (fail closed, visibly)
+			}
+			return reconciler.ExternalObservation{}, err
+		}
+
+	default:
+		ready = notReady(accessrequestv1alpha1.ReasonAwaitingDecision, fmt.Sprintf("unknown decision %q", decision))
+	}
+	cr.SetConditions(ready)
+	e.duplicates(ctx, cr)
+
+	e.plan.hubspot = e.hubspotDue(cr, now)
+	e.observed = cr.Status.DeepCopy()
+	if len(cr.GetFinalizers()) == 0 {
+		// First pass: the runtime adds its finalizer, which reloads the
+		// status; an Update pass writes the observation back.
+		return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: false}, nil
+	}
+	if !e.plan.keycloak() && !e.plan.hubspot {
+		reason := auditing.ReasonUnchanged
+		if ready.Status != metav1.ConditionTrue {
+			reason = auditing.ReasonWaiting
+		}
+		e.excluded.Add(ctx, auditing.ActionReconcile, reason, 1)
+		return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: true}, nil
+	}
+	return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: false}, nil
+}
+
+// decisionStamp is the decider of the current spec.decision: the
+// decided-by stamp, when decided-value (stamped in the same server-side
+// update) is the current decision. An annotation is history: a stamp left by
+// an earlier decision never attributes a later one. ok is false, with the
+// Ready condition saying why, when the decision has no stamp of its own.
+func decisionStamp(cr *accessrequestv1alpha1.AccessRequest) (by string, ok bool, why commonv1.Condition) {
+	ann := cr.GetAnnotations()
+	by, value := ann[accessrequestv1alpha1.AnnotationDecidedBy], ann[accessrequestv1alpha1.AnnotationDecidedValue]
+	switch {
+	case by == "" || value == "":
+		return "", false, notReady(accessrequestv1alpha1.ReasonDecisionNotAttributed, fmt.Sprintf(
+			"decision %s carries no %s and %s stamp (set server-side by the update that sets the decision); not acted on",
+			cr.Spec.Decision, accessrequestv1alpha1.AnnotationDecidedBy, accessrequestv1alpha1.AnnotationDecidedValue))
+	case strings.HasPrefix(by, "system:serviceaccount:"):
+		return "", false, notReady(accessrequestv1alpha1.ReasonDecisionByServiceAccount, fmt.Sprintf(
+			"the decision %s is stamped by a ServiceAccount (%s), which never decides; not acted on", cr.Spec.Decision, by))
+	case value != cr.Spec.Decision:
+		return "", false, notReady(accessrequestv1alpha1.ReasonDecisionStampStale, fmt.Sprintf(
+			"the stamp attributes decision %s, not the current %s (the decision changed without the server-side stamp); not acted on",
+			value, cr.Spec.Decision))
+	}
+	return by, true, commonv1.Condition{}
+}
+
+// attributed reports whether the current decision carries its own stamp.
+func attributed(cr *accessrequestv1alpha1.AccessRequest) bool {
+	_, ok, _ := decisionStamp(cr)
+	return ok
+}
+
+// attribute copies the server-side decided-by stamp into the status, and
+// dates the decision when it is new: a first decision, another decider, or a
+// switch between approval and rejection.
+func attribute(cr *accessrequestv1alpha1.AccessRequest, stamp string, now time.Time) {
+	st := &cr.Status
+	wasRejected := st.Phase == accessrequestv1alpha1.PhaseRejected
+	isRejected := cr.Spec.Decision == accessrequestv1alpha1.DecisionRejected
+	if st.DecidedAt == nil || st.DecidedBy != stamp || wasRejected != isRejected {
+		st.DecidedAt = &metav1.Time{Time: now}
+	}
+	st.DecidedBy = stamp
+}
+
+// observeApproved maps the persisted progress of an approved request to its
+// phase and next steps. Each step is "done" only when the status holds the
+// answer of its successful write.
+func (e *external) observeApproved(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest, now time.Time) (commonv1.Condition, error) {
+	st := &cr.Status
+	if st.KeycloakUserID == "" {
+		// The username rules again, before anything is created: authn
+		// checks no shape, so these rules are the only gate on one.
+		if err := naming.CheckUsername(cr.Spec.Username); err != nil {
+			why := fmt.Sprintf("username %q is refused: %v", cr.Spec.Username, err)
+			if st.Phase != accessrequestv1alpha1.PhaseConflict {
+				e.rec.Event(cr, plumbingevent.Warning(reasonUsernameTaken, actionCreateUser, errors.New(why)))
+			}
+			st.Phase = accessrequestv1alpha1.PhaseConflict
+			return notReady(accessrequestv1alpha1.ReasonInvalidUsername, why+"; nothing was written"), nil
+		}
+		adopt, why, err := e.unavailable(ctx, cr)
+		if _, isNameCheck := authn.AsError(err); isNameCheck {
+			// Fail closed, visibly: Ready names the class, NameCheck the
+			// cause; the runtime retries with backoff.
+			return nameCheckReady(err), reconciler.ReadyAssessed(fmt.Errorf("the username check failed: %w", err))
+		}
+		if err != nil {
+			return commonv1.Condition{}, fmt.Errorf("cannot check the username's availability: %w", err)
+		}
+		if why != "" {
+			if st.Phase != accessrequestv1alpha1.PhaseConflict {
+				e.rec.Event(cr, plumbingevent.Warning(reasonUsernameTaken, actionCreateUser, errors.New(why)))
+			}
+			st.Phase = accessrequestv1alpha1.PhaseConflict
+			return notReady(accessrequestv1alpha1.ReasonUsernameTaken, why+"; nothing was written"), nil
+		}
+		st.Phase = accessrequestv1alpha1.PhaseApproved
+		if adopt != "" {
+			// The user this request created on a pass whose answer was lost.
+			e.plan.adopt, e.plan.join, e.plan.email = adopt, true, true
+			return notReady(accessrequestv1alpha1.ReasonProvisioning, "adopting the identity-provider user this request created"), nil
+		}
+		e.plan.createUser, e.plan.join, e.plan.email = true, true, true
+		return notReady(accessrequestv1alpha1.ReasonProvisioning, "creating the identity-provider user"), nil
+	}
+	// A created request: the user the request created must still hold the
+	// name (the OIDC sub is its id).
+	if mismatch, err := e.drift(ctx, cr); err != nil || mismatch != nil {
+		if err != nil {
+			return commonv1.Condition{}, err
+		}
+		return *mismatch, nil // no automatic action
+	}
+	switch {
+	case st.Group == "":
+		st.Phase = accessrequestv1alpha1.PhaseUserCreated
+		e.plan.join, e.plan.email = true, true
+		return notReady(accessrequestv1alpha1.ReasonProvisioning, fmt.Sprintf("adding the user to group %q", e.opts.Group)), nil
+
+	case st.EmailQueuedAt == nil:
+		st.Phase = accessrequestv1alpha1.PhaseUserCreated
+		e.plan.email = true
+		return notReady(accessrequestv1alpha1.ReasonProvisioning, "sending the set-password email"), nil
+
+	case st.OnboardedAt != nil:
+		st.Phase = accessrequestv1alpha1.PhaseOnboarded
+		return commonv1.Available().WithMessage("the user signed in"), nil
+	}
+
+	// Onboarded means THIS request's user signed in: authn holds the name as
+	// claimed by this user (the realm issuer + status.keycloakUserId), never
+	// merely claimed by someone.
+	if e.signedIn(ctx, cr) {
+		st.OnboardedAt = &metav1.Time{Time: now}
+		st.Phase = accessrequestv1alpha1.PhaseOnboarded
+		return commonv1.Available().WithMessage("the user signed in"), nil
+	}
+
+	st.Phase = accessrequestv1alpha1.PhaseEmailQueued
+	if v := cr.GetAnnotations()[accessrequestv1alpha1.AnnotationResend]; v != "" && v != st.LastResend {
+		e.plan.email, e.plan.resend = true, v
+		return notReady(accessrequestv1alpha1.ReasonProvisioning, "resending the set-password email"), nil
+	}
+	return commonv1.Available().WithMessage("set-password email queued by the identity provider; awaiting the first sign-in"), nil
+}
+
+// Create is never called: Observe reports the request as existing. It is a
+// safety net that behaves as Update.
+func (e *external) Create(ctx context.Context, mg resource.Managed) error { return e.Update(ctx, mg) }
+
+// Update runs the planned steps in order. A failed Keycloak step returns the
+// error (the runtime retries with backoff) after persisting every step done
+// before it; the HubSpot copy runs after the Keycloak steps and never fails
+// the reconcile.
+func (e *external) Update(ctx context.Context, mg resource.Managed) error {
+	cr, ok := mg.(*accessrequestv1alpha1.AccessRequest)
+	if !ok {
+		return errNotAccessRequest
+	}
+	if e.observed != nil {
+		cr.Status = *e.observed.DeepCopy()
+	}
+	p := e.plan
+	if p.adopt != "" {
+		if err := e.persist(ctx, cr, func(st *accessrequestv1alpha1.AccessRequestStatus) {
+			st.KeycloakUserID = p.adopt
+			st.Phase = accessrequestv1alpha1.PhaseUserCreated
+		}); err != nil {
+			return fmt.Errorf("cannot persist the adopted identity-provider user %s: %w", p.adopt, err)
+		}
+		e.log.Info("Adopted the identity-provider user this request created", "userId", p.adopt)
+		e.rec.Event(cr, plumbingevent.Normal(reasonUserAdopted, actionCreateUser,
+			fmt.Sprintf("adopted identity-provider user %q, created by this request on an earlier pass", cr.Spec.Username)))
+		if e.withdrawn(cr, "adopting the user") {
+			return nil
+		}
+	}
+	if p.createUser {
+		created, err := e.createUser(ctx, cr)
+		if err != nil {
+			return err
+		}
+		if !created {
+			return nil // the name was taken in between: Conflict, nothing else written
+		}
+		if e.withdrawn(cr, "creating the user") {
+			return nil
+		}
+	}
+	if p.join {
+		if err := e.join(ctx, cr); err != nil {
+			return err
+		}
+		if e.withdrawn(cr, "adding the user to the group") {
+			return nil
+		}
+	}
+	if p.email {
+		if err := e.sendEmail(ctx, cr, p.resend); err != nil {
+			return err
+		}
+	}
+	e.syncHubSpot(ctx, cr)
+	return nil
+}
+
+// withdrawn reports whether the decision this pass acts on is gone: after a
+// step's persist, cr holds the request as the apiserver does (a status write
+// answers with the whole object, and a conflict reloads it), so a decision an
+// administrator changed or withdrew during the step shows here. The steps left
+// are then not sent; what was done stays as it is, and is surfaced: a user
+// created stays, identifiable by its krateo-access-request-uid attribute.
+func (e *external) withdrawn(cr *accessrequestv1alpha1.AccessRequest, after string) bool {
+	if _, ok, _ := decisionStamp(cr); ok && cr.Spec.Decision == accessrequestv1alpha1.DecisionApproved {
+		return false
+	}
+	msg := fmt.Sprintf("the decision changed to %s while provisioning; stopped after %s, nothing further sent", cr.Spec.Decision, after)
+	if id := cr.Status.KeycloakUserID; id != "" {
+		msg += fmt.Sprintf("; the identity-provider user %s (attribute %s=%s) is left as created", id, AttributeAccessRequestUID, cr.UID)
+	}
+	cr.SetConditions(commonv1.Condition{
+		Type: accessrequestv1alpha1.TypeProvisioningInterrupted, Status: metav1.ConditionTrue,
+		LastTransitionTime: metav1.Now(), Reason: accessrequestv1alpha1.ReasonDecisionWithdrawn, Message: msg,
+	})
+	e.log.Info("Decision withdrawn while provisioning; remaining steps not sent", "after", after, "keycloakUserId", cr.Status.KeycloakUserID)
+	e.rec.Event(cr, plumbingevent.Warning(reasonProvisioningInterrupted, actionCreateUser, errors.New(msg)))
+	return true
+}
+
+// Delete is never called (Observe reports no external resource on deletion):
+// a request owns nothing that its deletion removes.
+func (e *external) Delete(context.Context, resource.Managed) error { return nil }
+
+func (e *external) createUser(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest) (bool, error) {
+	ctx, end := e.span(ctx, "accessrequest.create_user")
+	defer end()
+
+	id, w, err := e.gw.CreateUser(ctx, idp.NewUser{
+		Username:  cr.Spec.Username,
+		Email:     cr.Spec.Email,
+		FirstName: cr.Spec.FirstName,
+		LastName:  cr.Spec.LastName,
+		// The binding a later pass recognises the user by, should this
+		// creation's answer be lost.
+		Attributes: map[string][]string{AttributeAccessRequestUID: {string(cr.UID)}},
+	})
+	e.emitIdP(ctx, cr, auditActionCreateUser, "post", w, err)
+	if errors.Is(err, idp.ErrUserExists) {
+		why := fmt.Sprintf("the identity provider answered 409: a user named %q exists", cr.Spec.Username)
+		cr.Status.Phase = accessrequestv1alpha1.PhaseConflict
+		cr.SetConditions(notReady(accessrequestv1alpha1.ReasonUsernameTaken, why+"; nothing was written"))
+		e.rec.Event(cr, plumbingevent.Warning(reasonUsernameTaken, actionCreateUser, errors.New(why)))
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("cannot create the identity-provider user: %w", err)
+	}
+	// The id is persisted before anything else is sent: every later step
+	// addresses this user, and a retry never creates a second one.
+	if err := e.persist(ctx, cr, func(st *accessrequestv1alpha1.AccessRequestStatus) {
+		st.KeycloakUserID = id
+		st.Phase = accessrequestv1alpha1.PhaseUserCreated
+	}); err != nil {
+		return false, fmt.Errorf("created identity-provider user %s, but cannot persist its id: %w", id, err)
+	}
+	e.log.Info("Created identity-provider user", "userId", id)
+	e.rec.Event(cr, plumbingevent.Normal(reasonUserCreated, actionCreateUser,
+		fmt.Sprintf("created identity-provider user %q", cr.Spec.Username)))
+	return true, nil
+}
+
+func (e *external) join(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest) error {
+	ctx, end := e.span(ctx, "accessrequest.join_group")
+	defer end()
+
+	group := e.opts.Group
+	w, err := e.gw.JoinUserID(ctx, cr.Status.KeycloakUserID, group)
+	if err != nil {
+		e.emitIdP(ctx, cr, auditActionJoinGroup, "put", w, err)
+		return fmt.Errorf("cannot add the user to group %q: %w", group, err)
+	}
+	if w.Sent() {
+		e.emitIdP(ctx, cr, auditActionJoinGroup, "put", w, nil)
+		e.rec.Event(cr, plumbingevent.Normal(reasonGroupJoined, actionJoinGroup,
+			fmt.Sprintf("added the user to group %q", group)))
+	} else {
+		e.excluded.Add(ctx, auditActionJoinGroup, auditing.ReasonAlreadyApplied, 1)
+	}
+	return e.persist(ctx, cr, func(st *accessrequestv1alpha1.AccessRequestStatus) { st.Group = group })
+}
+
+func (e *external) sendEmail(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest, resend string) error {
+	ctx, end := e.span(ctx, "accessrequest.actions_email")
+	defer end()
+
+	w, err := e.gw.ExecuteActionsEmail(ctx, cr.Status.KeycloakUserID, idp.ActionsEmail{
+		Actions:     []string{idp.ActionVerifyEmail, idp.ActionUpdatePassword},
+		Lifespan:    e.opts.EmailLifespan,
+		ClientID:    e.opts.EmailClientID,
+		RedirectURI: e.opts.EmailRedirectURI,
+	})
+	e.emitIdP(ctx, cr, auditActionActionsEmail, "put", w, err)
+	if err != nil {
+		// Keycloak records no event for an admin-triggered send: its answer
+		// is the only failure signal. The phase stays where it was (an
+		// email not queued is not EmailQueued); the runtime retries with
+		// backoff, sending only the email again.
+		reason := emailFailureReason(w)
+		e.emails.add(ctx, reason)
+		msg := "the identity provider did not accept the set-password email"
+		if w.Status != 0 {
+			msg += fmt.Sprintf(" (HTTP %d)", w.Status)
+		} else {
+			msg += " (" + reason + ")"
+		}
+		msg += "; retried with backoff"
+		cr.SetConditions(notReady(accessrequestv1alpha1.ReasonEmailFailed, msg))
+		e.rec.Event(cr, plumbingevent.Warning(reasonEmailFailed, actionSendEmail, errors.New(msg)))
+		return fmt.Errorf("cannot send the set-password email: %w", err)
+	}
+	// A resend asked before the first email is answered by it.
+	if resend == "" {
+		resend = cr.GetAnnotations()[accessrequestv1alpha1.AnnotationResend]
+	}
+	at := metav1.Time{Time: e.now()}
+	if err := e.persist(ctx, cr, func(st *accessrequestv1alpha1.AccessRequestStatus) {
+		st.EmailQueuedAt = &at
+		st.Phase = accessrequestv1alpha1.PhaseEmailQueued
+		if resend != "" {
+			st.LastResend = resend
+		}
+	}); err != nil {
+		return fmt.Errorf("sent the set-password email, but cannot persist it: %w", err)
+	}
+	cr.SetConditions(commonv1.Available().WithMessage("set-password email queued by the identity provider; awaiting the first sign-in"))
+	e.rec.Event(cr, plumbingevent.Normal(reasonEmailQueued, actionSendEmail, "the identity provider accepted the set-password email"))
+	return nil
+}
+
+// persist writes the status with mutate applied, at once: a step is done only
+// once its answer is in the apiserver. A conflict re-reads the request
+// (uncached) and applies this pass's status onto it.
+func (e *external) persist(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest, mutate func(*accessrequestv1alpha1.AccessRequestStatus)) error {
+	mutate(&cr.Status)
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		err := e.kube.Status().Update(ctx, cr)
+		if !kerrors.IsConflict(err) {
+			return err
+		}
+		fresh := &accessrequestv1alpha1.AccessRequest{}
+		if gerr := e.reader.Get(ctx, client.ObjectKeyFromObject(cr), fresh); gerr != nil {
+			return gerr
+		}
+		fresh.Status = *cr.Status.DeepCopy()
+		*cr = *fresh
+		return err
+	})
+}
+
+func notReady(reason commonv1.ConditionReason, msg string) commonv1.Condition {
+	return commonv1.Condition{
+		Type:               commonv1.TypeReady,
+		Status:             metav1.ConditionFalse,
+		LastTransitionTime: metav1.Now(),
+		Reason:             reason,
+		Message:            msg,
+	}
+}

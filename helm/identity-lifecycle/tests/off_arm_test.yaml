@@ -1,0 +1,120 @@
+# accessRequest off (the default, and how the installer pins first): the chart renders as it
+# did before the feature, whatever the other accessRequest values say. No fail gate fires
+# (trustedProxies, the authn CRD gate, the Keycloak and SMTP requirements, the route's
+# hostname), and no access-request object, env or mount is rendered.
+suite: accessRequest off
+templates:
+  - templates/accessrequest.yaml
+  - templates/intake.yaml
+  - templates/deployment.yaml
+release:
+  name: il
+  namespace: krateo-system
+tests:
+  - it: renders no access-request object by default
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: templates/accessrequest.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/intake.yaml
+      - hasDocuments:
+          count: 1
+        template: templates/deployment.yaml
+
+  - it: no gate fires while accessRequest is off, even with the intake and its route asked for
+    set:
+      accessRequest:
+        enabled: false
+        intake:
+          enabled: true
+          trustedProxies: []
+          route: {enabled: true, hostname: ""}
+    asserts:
+      - notFailedTemplate: {}
+        template: templates/intake.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/intake.yaml
+      - notFailedTemplate: {}
+        template: templates/accessrequest.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/accessrequest.yaml
+
+  - it: the controller's Deployment carries no access-request env or mount
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_AR_NAMESPACE}
+          any: true
+        template: templates/deployment.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_AR_AUTHN_URL}
+          any: true
+        template: templates/deployment.yaml
+      - notExists:
+          path: spec.template.spec.volumes
+        template: templates/deployment.yaml
+
+  - it: with accessRequest on, the intake still requires trustedProxies
+    set:
+      accessRequest:
+        enabled: true
+        keycloak: {url: "https://kc.example.com", realm: krateo, issuer: "https://kc.example.com/realms/krateo", clientId: il, clientSecretRef: {name: kc, key: secret}}
+        authn: {url: "http://authn-internal.krateo-system.svc:8090", usernameCheckCRDVerified: true}
+        confirmation: {linkBaseUrl: "https://cmp.example.com/public/request-access-confirm"}
+        smtp: {mailbox: noreply@example.com, tenantId: tenant, clientId: app}
+        intake: {enabled: true, trustedProxies: []}
+    asserts:
+      - failedTemplate:
+          errorPattern: "trustedProxies is required with the intake"
+        template: templates/intake.yaml
+
+  - it: with the route on, its hostname is required, and the route is the intake's
+    set:
+      accessRequest:
+        enabled: true
+        keycloak: {url: "https://kc.example.com", realm: krateo, issuer: "https://kc.example.com/realms/krateo", clientId: il, clientSecretRef: {name: kc, key: secret}}
+        authn: {url: "http://authn-internal.krateo-system.svc:8090", usernameCheckCRDVerified: true}
+        confirmation: {linkBaseUrl: "https://cmp.example.com/public/request-access-confirm"}
+        smtp: {mailbox: noreply@example.com, tenantId: tenant, clientId: app}
+        intake: {enabled: true, trustedProxies: [10.0.0.0/8], route: {enabled: true, hostname: cmp.example.com}}
+    asserts:
+      - containsDocument:
+          apiVersion: gateway.networking.k8s.io/v1
+          kind: HTTPRoute
+          name: identity-lifecycle-intake
+          namespace: krateo-system
+          any: true
+        template: templates/intake.yaml
+      - contains:
+          path: spec.hostnames
+          content: cmp.example.com
+        documentSelector: {path: kind, value: HTTPRoute}
+        template: templates/intake.yaml
+      - equal:
+          path: spec.rules[0].matches[0].path
+          value: {type: PathPrefix, value: /request-access/api}
+        documentSelector: {path: kind, value: HTTPRoute}
+        template: templates/intake.yaml
+      - equal:
+          path: spec.parentRefs[0]
+          value: {group: gateway.networking.k8s.io, kind: Gateway, name: krateo-gateway, namespace: krateo-system}
+        documentSelector: {path: kind, value: HTTPRoute}
+        template: templates/intake.yaml
+
+  - it: with accessRequest on, the realm issuer is required (Onboarded asks authn with it)
+    set:
+      accessRequest:
+        enabled: true
+        keycloak: {url: "https://kc.example.com", realm: krateo, clientId: il, clientSecretRef: {name: kc, key: secret}}
+        authn: {url: "http://authn-internal.krateo-system.svc:8090", usernameCheckCRDVerified: true}
+        confirmation: {linkBaseUrl: "https://cmp.example.com/public/request-access-confirm"}
+        smtp: {mailbox: noreply@example.com, tenantId: tenant, clientId: app}
+    asserts:
+      - failedTemplate:
+          errorPattern: "accessRequest.keycloak.issuer is required"
+        template: templates/deployment.yaml

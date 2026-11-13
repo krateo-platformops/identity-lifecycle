@@ -1,6 +1,6 @@
 apiVersion: v2
 name: identity-lifecycle-crds
-description: Krateo identity-lifecycle CRDs (UserLifecycle, GroupMembership)
+description: Krateo identity-lifecycle CRDs (UserLifecycle, GroupMembership, AccessRequest)
 type: application
 
 # Dedicated CRD chart, the platform convention every CRD-owning component follows (authn-crds,

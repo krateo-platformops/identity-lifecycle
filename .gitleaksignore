@@ -1,0 +1,4 @@
+# One-off, already in history (no rewrite): a made-up UUID used as a test value in commit
+# 61954a5, flagged as generic-api-key next to the attribute name. The test now builds its
+# UID at run time. A commit:file:rule:line fingerprint of a past commit never moves.
+61954a54b8ca9c100ee66a0c2defbfb82d6ba581:internal/clients/idp/users_test.go:generic-api-key:112

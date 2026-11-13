@@ -1,0 +1,232 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.20.1
+    helm.sh/resource-policy: keep
+  name: accessrequestsubmissions.identity.krateo.io
+spec:
+  group: identity.krateo.io
+  names:
+    categories:
+    - identity
+    - krateo
+    kind: AccessRequestSubmission
+    listKind: AccessRequestSubmissionList
+    plural: accessrequestsubmissions
+    singular: accessrequestsubmission
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.source
+      name: SOURCE
+      type: string
+    - jsonPath: .status.nameChecks
+      name: CHECKS
+      type: integer
+    - jsonPath: .status.emailSentAt
+      name: EMAIL-SENT
+      type: date
+    - jsonPath: .status.expiresAt
+      name: EXPIRES
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: AGE
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          An AccessRequestSubmission is a request for an account whose email address
+          is not confirmed yet. The intake files it; the controller emails a one-time
+          confirmation link, and turns it into an AccessRequest (decision Pending)
+          once the link is opened. Unconfirmed, it expires and is deleted. Nothing is
+          actionable, counted against the request cap or copied to HubSpot before it
+          is confirmed.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              An AccessRequestSubmissionSpec is a request as filed, before its email
+              address is confirmed: the AccessRequest's fields, without the username
+              (chosen on the confirmation page) and without a decision. It is immutable.
+            properties:
+              company:
+                description: Company of the requester.
+                maxLength: 200
+                minLength: 1
+                type: string
+              consentNewsletter:
+                description: 'ConsentNewsletter: consent to marketing communications.'
+                type: boolean
+              consentProcessing:
+                description: |-
+                  ConsentProcessing: consent to process the request's personal data.
+                  Must be true.
+                type: boolean
+                x-kubernetes-validations:
+                - message: consentProcessing must be true
+                  rule: self == true
+              country:
+                description: 'Country: ISO 3166-1 alpha-2 code.'
+                pattern: ^[A-Z]{2}$
+                type: string
+              email:
+                description: |-
+                  Email of the requester, lowercase: the address the set-password email
+                  goes to.
+                maxLength: 254
+                pattern: ^[^@\s]+@[^@\s]+\.[^@\s]+$
+                type: string
+              firstName:
+                description: FirstName of the requester.
+                maxLength: 100
+                minLength: 1
+                type: string
+              hubspotContactId:
+                description: |-
+                  HubSpotContactID: the HubSpot contact the request came from (source
+                  agentiko.eu).
+                pattern: ^[0-9]{1,20}$
+                type: string
+              lastName:
+                description: LastName of the requester.
+                maxLength: 100
+                minLength: 1
+                type: string
+              phone:
+                description: 'Phone: optional, E.164.'
+                pattern: ^\+[1-9][0-9]{6,14}$
+                type: string
+              source:
+                description: 'Source: where the request was filed.'
+                enum:
+                - agentiko.eu
+                - portal
+                type: string
+              useCase:
+                description: 'UseCase: what the requester wants to do with the platform.'
+                maxLength: 2000
+                minLength: 1
+                type: string
+            required:
+            - company
+            - consentProcessing
+            - country
+            - email
+            - firstName
+            - lastName
+            - source
+            - useCase
+            type: object
+            x-kubernetes-validations:
+            - message: hubspotContactId is required for source agentiko.eu
+              rule: self.source != 'agentiko.eu' || has(self.hubspotContactId)
+            - message: a submission is immutable
+              rule: self == oldSelf
+          status:
+            description: |-
+              An AccessRequestSubmissionStatus is the confirmation's state. Only the
+              SHA-256 of the one-time token is kept; the token itself is in the email
+              only.
+            properties:
+              conditions:
+                description: Conditions of the resource.
+                items:
+                  description: A Condition that may apply to a resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        LastTransitionTime is the last time this condition transitioned from one
+                        status to another.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        A Message containing details about this condition's last transition from
+                        one status to another, if any.
+                      type: string
+                    reason:
+                      description: A Reason for this condition's last transition from
+                        one status to another.
+                      type: string
+                    status:
+                      description: Status of this condition; is it currently True,
+                        False, or Unknown?
+                      type: string
+                    type:
+                      description: |-
+                        Type of this condition. At most one of each condition type may apply to
+                        a resource at any point in time.
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+              emailSentAt:
+                description: EmailSentAt is when the SMTP server accepted the confirmation
+                  email.
+                format: date-time
+                type: string
+              expiresAt:
+                description: ExpiresAt is when the submission is deleted unconfirmed.
+                format: date-time
+                type: string
+              failures:
+                description: |-
+                  Failures counts the confirmations whose token did not match. It is a
+                  signal (a Warning Event and a metric each), never a reason to discard
+                  the submission: its name is derived from the email address, so anyone
+                  knowing the address could otherwise discard it.
+                format: int32
+                type: integer
+              finalSubmits:
+                description: |-
+                  FinalSubmits counts the final submits this submission's token has
+                  spent, a budget of their own: a link whose checks are spent can still
+                  file, and an Unavailable submit (an answer about a name too) is still
+                  bounded. Past the configured maximum a submit is answered Limit.
+                format: int32
+                type: integer
+              nameChecks:
+                description: |-
+                  NameChecks counts the username checks this submission's token has
+                  spent; past the configured maximum a check is answered Limit.
+                format: int32
+                type: integer
+              phase:
+                description: Phase (Unconfirmed).
+                type: string
+              tokenHash:
+                description: |-
+                  TokenHash is the hex SHA-256 of the token the confirmation email
+                  carries.
+                type: string
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

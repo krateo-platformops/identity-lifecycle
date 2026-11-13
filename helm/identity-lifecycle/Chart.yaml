@@ -6,6 +6,8 @@ description: |
   group while it exists (joiner). On deactivation of a UserLifecycle the controller disables
   the account and revokes its sessions at the identity provider, then de-provisions every
   RoleBinding, ClusterRoleBinding and declared identity custom resource bound to the user.
+  Optionally (off by default), the AccessRequest controller and its public intake: an
+  administrator-approved request becomes a Keycloak user who gets a set-password email.
 type: application
 # Both stamped from the release tag (release-tag.yaml): never hand-maintained.
 version: CHART_VERSION

@@ -1,0 +1,254 @@
+{{- with .Values.accessRequest }}
+{{- if and .enabled .intake.enabled }}
+{{- $name := include "identity-lifecycle.name" $ }}
+{{- $in := .intake }}
+{{- if and $in.hubspotWebhook.enabled (not $in.publicBaseUrl) }}
+{{- fail "accessRequest.intake.publicBaseUrl is required with the HubSpot webhook: its signature covers the public URI (https://<host>)" }}
+{{- end }}
+{{- if lt (float64 $in.globalRatePerMinute) (mulf 10 (float64 $in.ratePerMinute)) }}
+{{- fail (printf "accessRequest.intake.globalRatePerMinute (%v) must be at least 10x ratePerMinute (%v): below that, one client at its own limit exhausts the shared bucket for everyone" $in.globalRatePerMinute $in.ratePerMinute) }}
+{{- end }}
+{{- $ttl := 0.0 }}
+{{- range regexFindAll "[0-9]+(\\.[0-9]+)?[hms]" .confirmation.resultTtl -1 }}
+{{- $n := float64 (regexReplaceAll "[hms]$" . "") }}
+{{- $unit := regexFind "[hms]$" . }}
+{{- $ttl = addf $ttl (mulf $n (ternary 3600 (ternary 60 1 (eq $unit "m")) (eq $unit "h"))) }}
+{{- end }}
+{{- $need := ceil (divf (mulf (float64 $in.pageGlobalRatePerMinute) (float64 $in.replicas) $ttl) 60) }}
+{{- if lt (float64 .confirmation.maxStoredConfirmations) $need }}
+{{- fail (printf "accessRequest.confirmation.maxStoredConfirmations (%v) must be at least intake.pageGlobalRatePerMinute x intake.replicas x confirmation.resultTtl (%v): below that, tickets left behind can fill the quota and refuse every check" .confirmation.maxStoredConfirmations $need) }}
+{{- end }}
+{{- if not $in.trustedProxies }}
+{{- fail "accessRequest.intake.trustedProxies is required with the intake: the gateway's CIDRs, whose X-Forwarded-For names the client (without them every request is rate-limited as one client)" }}
+{{- end }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $in.serviceAccountName }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+automountServiceAccountToken: true
+---
+# The intake may create submissions, and create, get and delete confirmations, in the requests'
+# one namespace, and nothing else: no list, no watch.
+# It never creates an AccessRequest (the controller files one for a submitted, available
+# username) and never reads a submission. It reads a confirmation (a ticket) back only by
+# name, for the holder of its token (the held check or submit that filed it), and deletes it
+# once its answer is read.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}-intake
+  namespace: {{ .namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+rules:
+  - apiGroups: ["identity.krateo.io"]
+    resources: ["accessrequestsubmissions"]
+    verbs: ["create"]
+  - apiGroups: ["identity.krateo.io"]
+    resources: ["accessrequestconfirmations"]
+    verbs: ["create", "get", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}-intake
+  namespace: {{ .namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}-intake
+subjects:
+  - kind: ServiceAccount
+    name: {{ $in.serviceAccountName }}
+    namespace: {{ $.Release.Namespace }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}-intake
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: intake
+spec:
+  replicas: {{ $in.replicas }}
+  selector:
+    matchLabels:
+      {{- include "identity-lifecycle.intakeSelectorLabels" $ | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "identity-lifecycle.intakeSelectorLabels" $ | nindent 8 }}
+        app.kubernetes.io/component: intake
+    spec:
+      serviceAccountName: {{ $in.serviceAccountName }}
+      securityContext:
+        {{- toYaml $.Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: intake
+          image: "{{ $.Values.image.repository }}:{{ $.Values.image.tag }}"
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          args: ["intake"]
+          securityContext:
+            {{- toYaml $.Values.securityContext | nindent 12 }}
+          env:
+            - name: IDENTITY_LIFECYCLE_INTAKE_LISTEN
+              value: ":8090"
+            - name: IDENTITY_LIFECYCLE_INTAKE_NAMESPACE
+              value: {{ .namespace | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_RATE_PER_MINUTE
+              value: {{ $in.ratePerMinute | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_BURST
+              value: {{ $in.burst | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_GLOBAL_RATE_PER_MINUTE
+              value: {{ $in.globalRatePerMinute | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_GLOBAL_BURST
+              value: {{ $in.globalBurst | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_HUBSPOT_RATE_PER_MINUTE
+              value: {{ $in.hubspotWebhook.ratePerMinute | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_HUBSPOT_BURST
+              value: {{ $in.hubspotWebhook.burst | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_PAGE_RATE_PER_MINUTE
+              value: {{ $in.pageRatePerMinute | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_PAGE_BURST
+              value: {{ $in.pageBurst | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_PAGE_GLOBAL_RATE_PER_MINUTE
+              value: {{ $in.pageGlobalRatePerMinute | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_PAGE_GLOBAL_BURST
+              value: {{ $in.pageGlobalBurst | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_TOKEN_CHECKS_PER_MINUTE
+              value: {{ $in.tokenChecksPerMinute | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_TOKEN_BURST
+              value: {{ $in.tokenBurst | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_HOLD_TIMEOUT
+              value: {{ $in.holdTimeout | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_EXPIRED_FLOOR
+              value: {{ $in.expiredFloor | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_MAX_HOLDS
+              value: {{ $in.maxHolds | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_METRICS_LISTEN
+              value: ":9090"
+            - name: IDENTITY_LIFECYCLE_INTAKE_MAX_BODY_BYTES
+              value: {{ $in.maxBodyBytes | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_TRUSTED_PROXIES
+              value: {{ join "," $in.trustedProxies | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_PUBLIC_BASE_URL
+              value: {{ $in.publicBaseUrl | quote }}
+            {{- if $in.hubspotWebhook.enabled }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_HUBSPOT_SECRET_FILE
+              value: /var/run/secrets/hubspot/signing-secret
+            - name: IDENTITY_LIFECYCLE_INTAKE_HUBSPOT_ALLOW_V2
+              value: {{ $in.hubspotWebhook.allowV2 | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_HUBSPOT_V2_TIMESTAMP_FIELD
+              value: {{ $in.hubspotWebhook.v2TimestampField | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_HUBSPOT_V2_MAX_SKEW
+              value: {{ $in.hubspotWebhook.v2MaxSkew | quote }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: 8090
+            - name: metrics
+              containerPort: 9090
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          resources:
+            {{- toYaml $in.resources | nindent 12 }}
+          {{- if $in.hubspotWebhook.enabled }}
+          volumeMounts:
+            - name: hubspot-signing
+              mountPath: /var/run/secrets/hubspot
+              readOnly: true
+          {{- end }}
+      {{- if $in.hubspotWebhook.enabled }}
+      volumes:
+        # The HubSpot app's client secret (the webhook's signing secret), read on each request
+        # so a rotation needs no restart. Mounted, not passed in the environment.
+        - name: hubspot-signing
+          secret:
+            secretName: {{ required "accessRequest.intake.hubspotWebhook.secretName is required" $in.hubspotWebhook.secretName | quote }}
+            items:
+              - key: {{ required "accessRequest.intake.hubspotWebhook.secretKey is required" $in.hubspotWebhook.secretKey | quote }}
+                path: signing-secret
+      {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}-intake
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: intake
+spec:
+  selector:
+    {{- include "identity-lifecycle.intakeSelectorLabels" $ | nindent 4 }}
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+# The intake's counters (rate limits, 503s, filings), on a Service of their own: the public
+# Service above carries only the request routes.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}-intake-metrics
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: intake
+spec:
+  selector:
+    {{- include "identity-lifecycle.intakeSelectorLabels" $ | nindent 4 }}
+  ports:
+    - name: metrics
+      port: 9090
+      targetPort: metrics
+{{- with $in.route }}
+{{- if .enabled }}
+---
+# The intake's public routes on the frontend's own hostname (same origin): PathPrefix
+# /request-access/api, no rewrite (the HubSpot webhook's signature covers the path). Gateway
+# API's longest-prefix precedence puts it ahead of the frontend's "/". Rendered only when
+# route.enabled: where the platform's installer owns routing (path mode), it renders nothing.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ $name }}-intake
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: intake
+spec:
+  parentRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: {{ required "accessRequest.intake.route.parentRef.name is required with the route" .parentRef.name | quote }}
+      namespace: {{ required "accessRequest.intake.route.parentRef.namespace is required with the route" .parentRef.namespace | quote }}
+      {{- with .parentRef.sectionName }}
+      sectionName: {{ . | quote }}
+      {{- end }}
+  hostnames:
+    - {{ required "accessRequest.intake.route.hostname is required with the route (the frontend's hostname)" .hostname | quote }}
+  rules:
+    - matches:
+        - path: {type: PathPrefix, value: /request-access/api}
+      backendRefs:
+        - name: {{ $name }}-intake
+          port: 80
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}

@@ -10,9 +10,11 @@ package idptest
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,8 +35,10 @@ const (
 	CallLookupUser = "lookupUser"
 	CallGroups     = "searchGroups"
 	CallUserGroups = "userGroups"
-	CallJoin       = "join"  // PUT    /users/{id}/groups/{groupId}
-	CallLeave      = "leave" // DELETE /users/{id}/groups/{groupId}
+	CallJoin       = "join"         // PUT    /users/{id}/groups/{groupId}
+	CallLeave      = "leave"        // DELETE /users/{id}/groups/{groupId}
+	CallCreateUser = "createUser"   // POST   /users
+	CallActions    = "actionsEmail" // PUT    /users/{id}/execute-actions-email
 )
 
 type group struct {
@@ -53,7 +57,20 @@ type Keycloak struct {
 	calls   map[string]int
 	status  map[string]int // forced answer per call kind
 	last    map[string]*http.Request
+	bodies  map[string][]byte
+	created map[string]map[string]any // userId -> representation POSTed
 	nextID  int
+
+	// NoLocation makes a user creation answer 201 without a Location header.
+	NoLocation bool
+
+	// LooseAttributeSearch makes the attribute search (q=key:value) answer
+	// every user whose value starts with value, as a non-exact server would.
+	LooseAttributeSearch bool
+
+	// DropAttributes makes the fake behave as a realm whose user profile
+	// does not declare the attributes a creation sets: they are not stored.
+	DropAttributes bool
 
 	// IgnoreExact makes the group search ignore exact=true and answer every
 	// group whose name contains the search (as a proxy stripping the
@@ -76,6 +93,8 @@ func New(t testing.TB) *Keycloak {
 		calls:   map[string]int{},
 		status:  map[string]int{},
 		last:    map[string]*http.Request{},
+		bodies:  map[string][]byte{},
+		created: map[string]map[string]any{},
 	}
 	k.srv = httptest.NewServer(k)
 	t.Cleanup(k.srv.Close)
@@ -91,6 +110,38 @@ func (k *Keycloak) AddUser(username string) string {
 	defer k.mu.Unlock()
 	id := k.newID("user")
 	k.users[username] = id
+	return id
+}
+
+// attributeMatches: the user's attribute key holds value (or, with
+// LooseAttributeSearch, a value starting with it). Callers hold k.mu.
+func (k *Keycloak) attributeMatches(id, key, value string) bool {
+	a, _ := k.created[id]["attributes"].(map[string]any)
+	vs, _ := a[key].([]any)
+	for _, v := range vs {
+		s, _ := v.(string)
+		if s == value || (k.LooseAttributeSearch && strings.HasPrefix(s, value)) {
+			return true
+		}
+	}
+	return false
+}
+
+// AddUserWithAttributes creates a user carrying attributes and returns its id.
+func (k *Keycloak) AddUserWithAttributes(username string, attrs map[string][]string) string {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	id := k.newID("user")
+	k.users[username] = id
+	a := map[string]any{}
+	for key, v := range attrs {
+		vs := make([]any, len(v))
+		for i := range v {
+			vs[i] = v[i]
+		}
+		a[key] = vs
+	}
+	k.created[id] = map[string]any{"username": username, "attributes": a}
 	return id
 }
 
@@ -143,6 +194,28 @@ func (k *Keycloak) LastQuery(kind string) url.Values {
 		return r.URL.Query()
 	}
 	return nil
+}
+
+// LastBody returns the body of the last request of the kind.
+func (k *Keycloak) LastBody(kind string) []byte {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return append([]byte(nil), k.bodies[kind]...)
+}
+
+// Created returns the representation POSTed for the user id (nil if the fake
+// did not create it).
+func (k *Keycloak) Created(userID string) map[string]any {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.created[userID]
+}
+
+// UserID returns the id of the user with the username ("" if none).
+func (k *Keycloak) UserID(username string) string {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.users[username]
 }
 
 // LastPath returns the escaped path of the last request of the kind.
@@ -270,12 +343,31 @@ func (k *Keycloak) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		q := r.URL.Query()
 		out := []map[string]any{}
+		if search := q.Get("q"); search != "" {
+			key, value, _ := strings.Cut(search, ":")
+			for name, id := range k.users {
+				if k.DropAttributes || !k.attributeMatches(id, key, value) {
+					continue
+				}
+				out = append(out, map[string]any{"id": id, "username": name, "enabled": true, "attributes": k.created[id]["attributes"]})
+			}
+			sort.Slice(out, func(i, j int) bool { return out[i]["username"].(string) < out[j]["username"].(string) })
+			writeJSON(w, out)
+			return
+		}
 		for name, id := range k.users {
 			if name == q.Get("username") || (q.Get("exact") != "true" && strings.HasPrefix(name, q.Get("username"))) {
-				out = append(out, map[string]any{"id": id, "username": name, "enabled": true})
+				u := map[string]any{"id": id, "username": name, "enabled": true}
+				if a, ok := k.created[id]["attributes"]; ok && !k.DropAttributes {
+					u["attributes"] = a
+				}
+				out = append(out, u)
 			}
 		}
 		writeJSON(w, out)
+
+	case r.Method == http.MethodPost && p == admin+"/users":
+		k.createUser(w, r)
 
 	case r.Method == http.MethodGet && p == admin+"/groups":
 		if s := k.record(CallGroups, r); s != 0 {
@@ -307,6 +399,8 @@ func (k *Keycloak) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			k.userGroups(w, r, rest[0])
 		case (r.Method == http.MethodPut || r.Method == http.MethodDelete) && len(rest) == 3 && rest[1] == "groups":
 			k.membership(w, r, rest[0], rest[2])
+		case r.Method == http.MethodPut && len(rest) == 2 && rest[1] == "execute-actions-email":
+			k.actionsEmail(w, r, rest[0])
 		default:
 			k.unexpected(w, r)
 		}
@@ -373,6 +467,64 @@ func (k *Keycloak) membership(w http.ResponseWriter, r *http.Request, userID, gr
 		k.members[userID][groupID] = true
 	} else {
 		delete(k.members[userID], groupID)
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (k *Keycloak) createUser(w http.ResponseWriter, r *http.Request) {
+	if s := k.record(CallCreateUser, r); s != 0 {
+		w.WriteHeader(s)
+		return
+	}
+	if !k.bearer(w, r) {
+		return
+	}
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	k.bodies[CallCreateUser] = body
+	rep := map[string]any{}
+	if err := json.Unmarshal(body, &rep); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	username, _ := rep["username"].(string)
+	if username == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	if _, ok := k.users[username]; ok {
+		w.WriteHeader(http.StatusConflict)
+		return
+	}
+	id := k.newID("user")
+	k.users[username] = id
+	k.created[id] = rep
+	if !k.NoLocation {
+		w.Header().Set("Location", k.srv.URL+"/admin/realms/"+Realm+"/users/"+id)
+	}
+	w.WriteHeader(http.StatusCreated)
+}
+
+func (k *Keycloak) actionsEmail(w http.ResponseWriter, r *http.Request, userID string) {
+	if s := k.record(CallActions, r); s != 0 {
+		w.WriteHeader(s)
+		return
+	}
+	if !k.bearer(w, r) {
+		return
+	}
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	k.bodies[CallActions] = body
+	if !k.userExists(userID) {
+		w.WriteHeader(http.StatusNotFound)
+		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

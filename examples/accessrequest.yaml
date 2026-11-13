@@ -1,0 +1,33 @@
+# An AccessRequest as the intake files it (nobody creates one by hand: the intake's
+# ServiceAccount is the only one allowed to create them, in this one namespace). Its name is
+# derived from the email, so a second request from the same address changes nothing.
+#
+# An administrator decides by patching spec.decision only, e.g.
+#   kubectl -n krateo-access-requests patch accessrequest ar-... --type merge -p '{"spec":{"decision":"Approved"}}'
+# and the decided-by policy stamps access.krateo.io/decided-by with the administrator's name.
+# The controller then:
+#  1. checks the username is free (no Keycloak user, no <username>-clientconfig Secret, no
+#     RoleBinding/ClusterRoleBinding naming User:<username>), else phase Conflict;
+#  2. creates the Keycloak user and adds it to the tenants group (status.keycloakUserId);
+#  3. has Keycloak email the set-password link (status.emailQueuedAt, phase EmailQueued).
+# Resend the email: annotate access.krateo.io/resend=<new timestamp>.
+# One request per email address while it exists: a rejected request stays as the record of the
+# decision, and an administrator deletes it to let the address re-apply.
+apiVersion: identity.krateo.io/v1alpha1
+kind: AccessRequest
+metadata:
+  name: ar-0123456789abcdef0123456789abcdef
+  namespace: krateo-access-requests
+spec:
+  firstName: Ada
+  lastName: Lovelace
+  email: ada@example.com
+  company: Analytical Engines
+  country: GB                # ISO 3166-1 alpha-2
+  phone: "+441234567890"     # optional, E.164
+  username: ada              # 3-56, a DNS label, not reserved
+  useCase: Evaluate the platform for our team.
+  consentProcessing: true    # must be true
+  consentNewsletter: false
+  source: portal             # portal | agentiko.eu (then hubspotContactId is required)
+  decision: Pending          # Pending | Approved | Rejected: the only field that changes
