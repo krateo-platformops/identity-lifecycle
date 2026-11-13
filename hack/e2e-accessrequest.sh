@@ -9,9 +9,9 @@
 #
 # The fixture realm is the realm chart's own: its KeycloakRealm spec (realm name, lifespan,
 # flags) and its KeycloakGroups (tenants, platform-admins) are read from REALM_RENDERED, never
-# retyped; only the SMTP server (the sink) is the fixture's. The identity-lifecycle client's
-# roles are the installer's two-client decision (CLIENT_ROLES, default
-# manage-users,view-users,query-groups).
+# retyped; only the SMTP server (the sink) is the fixture's. identity-lifecycle's own client and its
+# realm-management roles are the chart's too (KeycloakClient + KeycloakServiceAccountRoleMapping,
+# krateo-keycloak-realm >= 0.5.0 with identityLifecycle.enabled).
 #
 # Proves, through the intake and the controller as deployed:
 #   - the intake files a submission (202; the form carries no username), answers a duplicate and
@@ -39,7 +39,7 @@ set -uo pipefail
 : "${EXPECT_CONTEXT:?the context this run may write to}"
 : "${IMAGE:?ghcr.io/...:<tag>@sha256:<digest>}"
 : "${REALM_RENDERED:?helm template output of krateo-keycloak-realm}"
-CLIENT_ROLES="${CLIENT_ROLES:-manage-users,view-users,query-groups}"
+# CLIENT_ROLES and the client itself come from the realm chart (REALM_RENDERED, step 3).
 case "$IMAGE" in *@sha256:*) ;; *) echo "IMAGE must be pinned by digest"; exit 2;; esac
 ctx=$(kubectl config current-context 2>/dev/null || true)
 [ "$ctx" = "$EXPECT_CONTEXT" ] || { echo "refusing: current context '$ctx' is not '$EXPECT_CONTEXT'"; exit 2; }
@@ -61,7 +61,11 @@ expect() { if [ "$1" = "$2" ]; then pass "$3"; else fail "$3 (got '$1', want '$2
 step() { echo; echo "== $(date -u +%H:%M:%SZ) $* =="; }
 waitFor() { local t=$1; shift; for _ in $(seq 1 "$t"); do "$@" >/dev/null 2>&1 && return 0; sleep 2; done; return 1; }
 pf() { # pf <ns> <target> <local> <remote>
-  kubectl -n "$1" port-forward "$2" "$3:$4" >/dev/null 2>&1 & PFS+=($!)
+  # Supervised: a port-forward is bound to one pod and dies with it (a restart, a reschedule) or
+  # when the API server's tunnel to a fresh node is not ready yet; restart it until the suite ends.
+  # Killing the supervisor (the cleanup trap) stops its current port-forward too.
+  ( trap 'kill "$c" 2>/dev/null; exit 0' TERM
+    while :; do kubectl -n "$1" port-forward "$2" "$3:$4" >/dev/null 2>&1 & c=$!; wait "$c"; sleep 1; done ) & PFS+=($!)
 }
 ADMINPW="$(openssl rand -hex 16)"; CS="$(openssl rand -hex 16)"
 
@@ -204,10 +208,31 @@ echo "      user profile from the chart: attributes $(jq -c '[.attributes[].name
 A -X PUT "$KC/admin/realms/$REALM/users/profile" -d "$UPROFILE" >/dev/null && pass "the chart's user profile applied to realm $REALM" || { fail "user profile"; exit 1; }
 expect "$(A "$KC/admin/realms/$REALM" | jq -r '[.actionTokenGeneratedByAdminLifespan,.registrationAllowed,.verifyEmail]|map(tostring)|join("/")')" \
   "$(jq -r '[.actionTokenGeneratedByAdminLifespan,.registrationAllowed,.verifyEmail]|map(tostring)|join("/")' <<<"$REALM_JSON")" "Keycloak holds the chart's lifespan and flags"
-A -X POST "$KC/admin/realms/krateo/clients" -d "{\"clientId\":\"identity-lifecycle\",\"publicClient\":false,\"serviceAccountsEnabled\":true,\"standardFlowEnabled\":false,\"directAccessGrantsEnabled\":false,\"secret\":\"$CS\"}"
+# identity-lifecycle's client and its realm-management roles, exactly as the realm chart renders
+# them (krateo-keycloak-realm >= 0.5.0, identityLifecycle.enabled): the KeycloakClient and the
+# KeycloakServiceAccountRoleMapping. The chart's KOG applies them in a real install; here the same
+# specs go through the admin REST API. The secret is generated per run (the chart's ESO Password
+# generator in a real install) and set on the client and in the Secret the chart names.
+ILC=$(python3 -I - "$REALM_RENDERED" <<'PY'
+import json, sys, yaml
+docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
+cl = [d["spec"] for d in docs if d.get("kind") == "KeycloakClient" and d["spec"].get("clientId") == "identity-lifecycle"]
+rm = [d["spec"] for d in docs if d.get("kind") == "KeycloakServiceAccountRoleMapping" and d["spec"].get("clientId") == "identity-lifecycle"]
+assert len(cl) == 1 and len(rm) == 1, "the realm chart must render identity-lifecycle's KeycloakClient and its role mapping (identityLifecycle.enabled, krateo-keycloak-realm >= 0.5.0)"
+c = {k: v for k, v in cl[0].items() if k not in ("configurationRef", "realm", "clientSecretRef")}
+print(json.dumps({"client": c, "secretRef": cl[0]["clientSecretRef"], "roleClientId": rm[0]["roleClientId"], "roles": rm[0]["roles"]}))
+PY
+) || { fail "the realm chart does not render identity-lifecycle's client"; exit 1; }
+CLIENT_ROLES=$(jq -r '.roles|join(",")' <<<"$ILC"); ILC_SECRET_NAME=$(jq -r .secretRef.name <<<"$ILC"); ILC_SECRET_KEY=$(jq -r .secretRef.key <<<"$ILC")
+echo "      identity-lifecycle client from the chart: $(jq -c .client <<<"$ILC"); roles $(jq -r .roleClientId <<<"$ILC"): $CLIENT_ROLES; secret $ILC_SECRET_NAME/$ILC_SECRET_KEY"
+expect "$(jq -r '[.client.publicClient, .client.serviceAccountsEnabled, .client.standardFlowEnabled, .client.directAccessGrantsEnabled]|map(tostring)|join("/")' <<<"$ILC")" "false/true/false/false" "the chart's client is confidential, service account only, no browser flows"
+# The body goes through a file: A sends the admin token as a header read from curl's stdin (-H @-),
+# so a body on stdin (-d @-) would never arrive.
+jq --arg cs "$CS" '.client + {secret: $cs}' <<<"$ILC" > "$W/ilc-client.json"
+A -X POST "$KC/admin/realms/krateo/clients" -d @"$W/ilc-client.json" -o /dev/null && pass "the chart's identity-lifecycle client is created" || fail "the chart's identity-lifecycle client"
 CID=$(A "$KC/admin/realms/krateo/clients?clientId=identity-lifecycle" | jq -r '.[0].id')
 SA=$(A "$KC/admin/realms/krateo/clients/$CID/service-account-user" | jq -r .id)
-RM=$(A "$KC/admin/realms/krateo/clients?clientId=realm-management" | jq -r '.[0].id')
+RM=$(A "$KC/admin/realms/krateo/clients?clientId=$(jq -r .roleClientId <<<"$ILC")" | jq -r '.[0].id')
 # The adoption binding: does the chart's realm keep the attribute the controller sets at
 # creation? An observation (the realm chart owns the user profile): with no declaration and no
 # unmanaged-attribute policy, Keycloak drops it, and the controller then never adopts.
@@ -289,7 +314,7 @@ for c in identity-lifecycle-crds identity-lifecycle; do
   sed -i.bak 's/CHART_VERSION/0.0.0-e2e/g' "$W/$c/Chart.yaml" "$W/$c/values.yaml"
 done
 kubectl create ns krateo-system >/dev/null 2>&1
-kubectl -n krateo-system create secret generic identity-lifecycle-idp --from-literal=clientSecret="$CS" >/dev/null
+printf %s "$CS" | kubectl -n krateo-system create secret generic "$ILC_SECRET_NAME" --from-file="$ILC_SECRET_KEY"=/dev/stdin >/dev/null
 HSSECRET="$(openssl rand -hex 24)"
 kubectl -n krateo-system create secret generic hubspot-signing --from-literal=secret="$HSSECRET" >/dev/null
 helm install il-crds "$W/identity-lifecycle-crds" -n krateo-system --wait > "$W/crds.log" 2>&1 \
@@ -305,7 +330,7 @@ accessRequest:
     realm: krateo
     issuer: http://keycloak.idp.svc.cluster.local:8080/realms/krateo
     clientId: identity-lifecycle
-    clientSecretRef: {name: identity-lifecycle-idp, key: clientSecret}
+    clientSecretRef: {name: $ILC_SECRET_NAME, key: $ILC_SECRET_KEY}
   authn:
     url: http://authn-internal.krateo-system.svc.cluster.local:8090
     namespace: krateo-system
@@ -867,7 +892,7 @@ kubectl apply -f "$TENANT_POLICY" >/dev/null 2>&1 && pass "the tenant policy is 
 waitFor 30 sh -c "[ \"\$(kubectl get clusterpolicy \$(jq -r .metadata.name '$TENANT_POLICY') -o jsonpath='{.status.conditions[?(@.type==\"Ready\")].status}')\" = True ]" \
   && pass "the tenant policy is Ready" || fail "the tenant policy is not Ready"
 # The portal's client, from the realm chart's own KeycloakClient (public, PKCE S256, groups mapper).
-jq -s '.[] | select(.kind=="KeycloakClient") | .spec | del(.configurationRef, .realm)' <(python3 -I -c 'import sys,yaml,json; [print(json.dumps(d)) for d in yaml.safe_load_all(open(sys.argv[1])) if d]' "$REALM_RENDERED") > "$W/client.json"
+jq -s '[.[] | select(.kind=="KeycloakClient" and .spec.publicClient == true and .spec.standardFlowEnabled == true)] | if length == 1 then .[0].spec | del(.configurationRef, .realm) else error("want exactly one public portal client in the realm chart, got \(length)") end' <(python3 -I -c 'import sys,yaml,json; [print(json.dumps(d)) for d in yaml.safe_load_all(open(sys.argv[1])) if d]' "$REALM_RENDERED") > "$W/client.json"
 A -X POST "$KC/admin/realms/krateo/clients" -d @"$W/client.json" -o /dev/null && pass "the realm chart's portal client is created" || fail "portal client"
 REDIR=$(jq -r '.redirectUris[0]' "$W/client.json")
 kubectl apply -f - >/dev/null <<EOF
