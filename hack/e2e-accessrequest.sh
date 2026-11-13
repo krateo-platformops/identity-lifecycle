@@ -61,7 +61,11 @@ expect() { if [ "$1" = "$2" ]; then pass "$3"; else fail "$3 (got '$1', want '$2
 step() { echo; echo "== $(date -u +%H:%M:%SZ) $* =="; }
 waitFor() { local t=$1; shift; for _ in $(seq 1 "$t"); do "$@" >/dev/null 2>&1 && return 0; sleep 2; done; return 1; }
 pf() { # pf <ns> <target> <local> <remote>
-  kubectl -n "$1" port-forward "$2" "$3:$4" >/dev/null 2>&1 & PFS+=($!)
+  # Supervised: a port-forward is bound to one pod and dies with it (a restart, a reschedule) or
+  # when the API server's tunnel to a fresh node is not ready yet; restart it until the suite ends.
+  # Killing the supervisor (the cleanup trap) stops its current port-forward too.
+  ( trap 'kill "$c" 2>/dev/null; exit 0' TERM
+    while :; do kubectl -n "$1" port-forward "$2" "$3:$4" >/dev/null 2>&1 & c=$!; wait "$c"; sleep 1; done ) & PFS+=($!)
 }
 ADMINPW="$(openssl rand -hex 16)"; CS="$(openssl rand -hex 16)"
 
