@@ -45,6 +45,8 @@ Required values fail the render when the controller is enabled without them.
   value: {{ required "accessRequest.keycloak.url is required" .keycloak.url | quote }}
 - name: IDENTITY_LIFECYCLE_AR_KEYCLOAK_REALM
   value: {{ required "accessRequest.keycloak.realm is required" .keycloak.realm | quote }}
+- name: IDENTITY_LIFECYCLE_AR_KEYCLOAK_ISSUER
+  value: {{ required "accessRequest.keycloak.issuer is required (the realm issuer exactly as in its ID tokens: the discovery document's issuer)" .keycloak.issuer | quote }}
 - name: IDENTITY_LIFECYCLE_AR_KEYCLOAK_CLIENT_ID
   value: {{ required "accessRequest.keycloak.clientId is required" .keycloak.clientId | quote }}
 - name: IDENTITY_LIFECYCLE_AR_KEYCLOAK_SECRET_FILE

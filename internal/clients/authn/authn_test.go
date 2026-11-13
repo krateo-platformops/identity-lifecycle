@@ -117,7 +117,7 @@ func TestCheckEveryAnswer(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			f.set(tc.code, tc.answer)
-			v, w, err := c.Check(ctx, "ada")
+			v, w, err := c.Check(ctx, "ada", nil)
 			if w.Method != http.MethodPost || w.Status != tc.code {
 				t.Fatalf("write %+v, want POST %d", w, tc.code)
 			}
@@ -151,14 +151,14 @@ func TestCheckFailsClosedWithoutAnAnswer(t *testing.T) {
 	f := newFakeAuthn(t)
 	t.Run("no token: nothing sent", func(t *testing.T) {
 		c := New(Config{URL: f.srv.URL, TokenFile: filepath.Join(t.TempDir(), "absent")})
-		_, w, err := c.Check(context.Background(), "ada")
+		_, w, err := c.Check(context.Background(), "ada", nil)
 		if e, ok := AsError(err); !ok || e.Class != ClassMisconfigured || e.Cause != "NoToken" || w.Method != "" {
 			t.Fatalf("got %v %+v", err, w)
 		}
 	})
 	t.Run("authn down", func(t *testing.T) {
 		c := New(Config{URL: "http://127.0.0.1:1", TokenFile: tokenFile(t, fixtureToken)})
-		v, w, err := c.Check(context.Background(), "ada")
+		v, w, err := c.Check(context.Background(), "ada", nil)
 		if e, ok := AsError(err); !ok || e.Class != ClassUnavailable || e.Cause != "Transport" || v.Available || w.Status != 0 {
 			t.Fatalf("got %+v %v %+v", v, err, w)
 		}
@@ -166,9 +166,9 @@ func TestCheckFailsClosedWithoutAnAnswer(t *testing.T) {
 	t.Run("the token is re-read on every call (rotation)", func(t *testing.T) {
 		p := tokenFile(t, "first-"+fixtureToken)
 		c := New(Config{URL: f.srv.URL, TokenFile: p})
-		_, _, _ = c.Check(context.Background(), "ada")
+		_, _, _ = c.Check(context.Background(), "ada", nil)
 		_ = os.WriteFile(p, []byte("second-"+fixtureToken), 0o600)
-		_, _, _ = c.Check(context.Background(), "ada")
+		_, _, _ = c.Check(context.Background(), "ada", nil)
 		if f.hdr.Get("Authorization") != "Bearer second-"+fixtureToken {
 			t.Fatal("the rotated token was not read")
 		}
@@ -204,7 +204,7 @@ func TestCheckPropagatesTraceAndBaggage(t *testing.T) {
 
 	on := New(Config{URL: f.srv.URL, TokenFile: tokenFile(t, fixtureToken),
 		Propagator: propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{})})
-	if _, _, err := on.Check(ctx, "ada"); err != nil {
+	if _, _, err := on.Check(ctx, "ada", nil); err != nil {
 		t.Fatal(err)
 	}
 	if why := propagated(f.hdr, traceID); why != "" {
@@ -213,10 +213,60 @@ func TestCheckPropagatesTraceAndBaggage(t *testing.T) {
 
 	off := New(Config{URL: f.srv.URL, TokenFile: tokenFile(t, fixtureToken),
 		Propagator: propagation.NewCompositeTextMapPropagator()}) // propagation off
-	if _, _, err := off.Check(ctx, "ada"); err != nil {
+	if _, _, err := off.Check(ctx, "ada", nil); err != nil {
 		t.Fatal(err)
 	}
 	if propagated(f.hdr, traceID) == "" {
 		t.Fatal("control: with propagation off the assertion must fail, it passed (the instrument proves nothing)")
 	}
+}
+
+func TestCheckWithAClaimant(t *testing.T) {
+	f := newFakeAuthn(t)
+	c := New(Config{URL: f.srv.URL, TokenFile: tokenFile(t, fixtureToken)})
+	ctx := context.Background()
+	me := &Claimant{Strategy: "oidc", Issuer: "https://kc.example/realms/krateo", Subject: "8e9414f2-0000-4000-8000-000000000001"}
+
+	// The claimant is sent exactly as given, next to the username.
+	f.set(200, `{"available":false,"reason":"name_claimed","claimedBy":"you"}`)
+	v, _, err := c.Check(ctx, "ada", me)
+	if err != nil || v.Reason != ReasonNameClaimed || v.ClaimedBy != ClaimedByYou {
+		t.Fatalf("got %+v %v", v, err)
+	}
+	var b struct {
+		Username string            `json:"username"`
+		Claimant map[string]string `json:"claimant"`
+	}
+	if json.Unmarshal(f.body, &b) != nil || b.Username != "ada" || len(b.Claimant) != 3 ||
+		b.Claimant["strategy"] != me.Strategy || b.Claimant["issuer"] != me.Issuer || b.Claimant["subject"] != me.Subject {
+		t.Fatalf("body %s", f.body)
+	}
+
+	cases := []struct{ name, answer, by string }{
+		{"another", `{"available":false,"reason":"name_claimed","claimedBy":"another"}`, ClaimedByAnother},
+		{"an unknown claimedBy is another", `{"available":false,"reason":"name_claimed","claimedBy":"YOU"}`, ClaimedByAnother},
+		{"a missing claimedBy is another", `{"available":false,"reason":"name_claimed"}`, ClaimedByAnother},
+		{"claimedBy only answers name_claimed", `{"available":false,"reason":"name_held_legacy","claimedBy":"you"}`, ""},
+		{"an available name has no claimant", `{"available":true,"claimedBy":"you"}`, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f.set(200, tc.answer)
+			v, _, err := c.Check(ctx, "ada", me)
+			if err != nil || v.ClaimedBy != tc.by {
+				t.Fatalf("got %+v %v, want claimedBy %q", v, err, tc.by)
+			}
+		})
+	}
+
+	t.Run("without a claimant claimedBy is ignored", func(t *testing.T) {
+		f.set(200, `{"available":false,"reason":"name_claimed","claimedBy":"you"}`)
+		v, _, err := c.Check(ctx, "ada", nil)
+		if err != nil || v.ClaimedBy != "" {
+			t.Fatalf("got %+v %v", v, err)
+		}
+		if strings.Contains(string(f.body), "claimant") {
+			t.Fatalf("a nil claimant was sent: %s", f.body)
+		}
+	})
 }

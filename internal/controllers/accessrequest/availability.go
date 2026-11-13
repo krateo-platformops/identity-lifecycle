@@ -51,7 +51,7 @@ func (e *external) unavailable(ctx context.Context, cr *accessrequestv1alpha1.Ac
 	// authn's verdict: reserved, claimed, held, provisioned or bound (its
 	// guard, the one sign-in applies). Fail closed: anything but a 200
 	// verdict is an error, and nothing is created.
-	v, err := e.nameCheck(ctx, cr, true)
+	v, err := e.nameCheck(ctx, cr, nil, true)
 	if err != nil {
 		return "", "", err
 	}
@@ -109,10 +109,10 @@ func createdBy(u *idp.User, cr *accessrequestv1alpha1.AccessRequest) bool {
 // Only the check that gates an approval is recorded (record true): the
 // onboarding poll asks on every poll of an EmailQueued request, and a row per
 // poll would bury the trail.
-func (e *external) nameCheck(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest, record bool) (authn.Verdict, error) {
+func (e *external) nameCheck(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest, claimant *authn.Claimant, record bool) (authn.Verdict, error) {
 	ctx, end := e.span(ctx, "accessrequest.username_check")
 	defer end()
-	v, w, err := e.names.Check(withSession(ctx, string(cr.UID)), cr.Spec.Username)
+	v, w, err := e.names.Check(withSession(ctx, string(cr.UID)), cr.Spec.Username, claimant)
 	if record {
 		e.emitExternal(ctx, cr, auditActionNameCheck, "post", e.names.Address(), idp.Write{Method: w.Method, Status: w.Status}, err)
 	}
@@ -170,4 +170,17 @@ func nameCheckReady(err error) commonv1.Condition {
 		reason = accessrequestv1alpha1.ReasonNameCheckRejected
 	}
 	return notReady(reason, ae.Error()+"; nothing created, retried")
+}
+
+// signedIn reports whether THIS request's user signed in: authn holds the
+// name as claimed by the request's Keycloak user (strategy oidc, the realm
+// issuer, status.keycloakUserId). A name claimed by anyone else, held
+// without a claim, or a failed check is not this user's sign-in.
+func (e *external) signedIn(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest) bool {
+	id := cr.Status.KeycloakUserID
+	if id == "" || e.opts.KeycloakIssuer == "" {
+		return false
+	}
+	v, err := e.nameCheck(ctx, cr, &authn.Claimant{Strategy: "oidc", Issuer: e.opts.KeycloakIssuer, Subject: id}, false)
+	return err == nil && !v.Available && v.Reason == authn.ReasonNameClaimed && v.ClaimedBy == authn.ClaimedByYou
 }

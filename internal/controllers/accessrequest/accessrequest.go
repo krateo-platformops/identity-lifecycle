@@ -188,7 +188,7 @@ type connector struct {
 
 // A NameChecker is authn's username check (authn.Client).
 type NameChecker interface {
-	Check(ctx context.Context, username string) (authn.Verdict, authn.Write, error)
+	Check(ctx context.Context, username string, claimant *authn.Claimant) (authn.Verdict, authn.Write, error)
 	Address() string
 }
 
@@ -507,12 +507,14 @@ func (e *external) observeApproved(ctx context.Context, cr *accessrequestv1alpha
 		return commonv1.Available().WithMessage("the user signed in"), nil
 	}
 
-	// Onboarded means THIS request's user signed in: the claim on the name
-	// must be this user's (status.keycloakUserId). authn's username check
-	// answers only that the name is claimed, not by whom, and the controller
-	// reads no clientconfig Secret, so it cannot tell its own user's sign-in
-	// from anyone's: a request stays EmailQueued, never Onboarded on a name
-	// match, until the claimant can be read.
+	// Onboarded means THIS request's user signed in: authn holds the name as
+	// claimed by this user (the realm issuer + status.keycloakUserId), never
+	// merely claimed by someone.
+	if e.signedIn(ctx, cr) {
+		st.OnboardedAt = &metav1.Time{Time: now}
+		st.Phase = accessrequestv1alpha1.PhaseOnboarded
+		return commonv1.Available().WithMessage("the user signed in"), nil
+	}
 
 	st.Phase = accessrequestv1alpha1.PhaseEmailQueued
 	if v := cr.GetAnnotations()[accessrequestv1alpha1.AnnotationResend]; v != "" && v != st.LastResend {

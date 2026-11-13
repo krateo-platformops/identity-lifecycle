@@ -16,6 +16,7 @@ import (
 
 	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
 	at "github.com/krateo-platformops/identity-lifecycle/internal/auditing/auditingtest"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/authn"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/hubspot"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp/idptest"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
@@ -149,27 +150,39 @@ type harness struct {
 	authn *fakeAuthn
 }
 
+// testIssuer is the realm issuer the controller passes as the claimant's.
+const testIssuer = "https://keycloak.example.test/realms/" + idptest.Realm
+
 // fakeAuthn answers authn's username check: available unless the name is
 // taken (with its reason), or a forced error status and cause.
 type fakeAuthn struct {
 	srv   *httptest.Server
 	mu    sync.Mutex
 	taken map[string]string
-	code  int
-	cause string
-	calls int
-	hdr   http.Header
+	// claims holds the claim on a name_claimed name, compared with a
+	// request's claimant byte for byte as authn does; lastClaimant is the
+	// claimant of the last call (nil when none was sent).
+	claims       map[string]authn.Claimant
+	lastClaimant *authn.Claimant
+	code         int
+	cause        string
+	calls        int
+	hdr          http.Header
 }
 
 func newFakeAuthn(t *testing.T) *fakeAuthn {
-	f := &fakeAuthn{taken: map[string]string{}}
+	f := &fakeAuthn{taken: map[string]string{}, claims: map[string]authn.Claimant{}}
 	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		f.calls++
 		f.hdr = r.Header.Clone()
-		var in struct{ Username string }
+		var in struct {
+			Username string
+			Claimant *authn.Claimant
+		}
 		_ = json.NewDecoder(r.Body).Decode(&in)
+		f.lastClaimant = in.Claimant
 		w.Header().Set("Content-Type", "application/json")
 		if f.code != 0 {
 			w.WriteHeader(f.code)
@@ -178,7 +191,14 @@ func newFakeAuthn(t *testing.T) *fakeAuthn {
 			return
 		}
 		if reason, ok := f.taken[in.Username]; ok {
-			_ = json.NewEncoder(w).Encode(map[string]any{"available": false, "reason": reason})
+			answer := map[string]any{"available": false, "reason": reason}
+			if in.Claimant != nil && reason == "name_claimed" {
+				answer["claimedBy"] = "another"
+				if c, ok := f.claims[in.Username]; ok && c == *in.Claimant {
+					answer["claimedBy"] = "you"
+				}
+			}
+			_ = json.NewEncoder(w).Encode(answer)
 			return
 		}
 		_, _ = w.Write([]byte(`{"available":true}`))
@@ -192,6 +212,14 @@ func (h *harness) take(username, reason string) {
 	h.authn.mu.Lock()
 	defer h.authn.mu.Unlock()
 	h.authn.taken[username] = reason
+}
+
+// claim makes authn hold the name as claimed by the identity c (a sign-in).
+func (h *harness) claim(username string, c authn.Claimant) {
+	h.authn.mu.Lock()
+	defer h.authn.mu.Unlock()
+	h.authn.taken[username] = "name_claimed"
+	h.authn.claims[username] = c
 }
 
 // authnFails forces authn's answer (0 restores the verdicts).
@@ -266,6 +294,7 @@ func newHarness(t *testing.T, cr *accessrequestv1alpha1.AccessRequest, objs []cl
 		KeycloakBaseURL:    fk.URL(),
 		KeycloakRealm:      idptest.Realm,
 		KeycloakClient:     idptest.ClientID,
+		KeycloakIssuer:     testIssuer,
 		KeycloakSecretFile: write("keycloak-client-secret", idptest.ClientSecret),
 		Authn:              option.AuthnOptions{URL: h.authn.srv.URL, TokenFile: write("authn-token", "projected-token-fixture")},
 		HubSpot: &option.HubSpotOptions{

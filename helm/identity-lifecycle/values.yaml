@@ -72,6 +72,11 @@ accessRequest:
   keycloak:
     url: ""
     realm: ""
+    # The realm's issuer exactly as in its ID tokens (the discovery document's "issuer", e.g.
+    # https://keycloak.example.com/realms/krateo, no trailing slash). With the user's Keycloak id
+    # it is the claimant asked of authn (>= 0.46.0): Onboarded only when THIS user signed in. Any
+    # difference from the token's issuer means a request never reaches Onboarded.
+    issuer: ""
     clientId: ""
     clientSecretRef:
       name: ""

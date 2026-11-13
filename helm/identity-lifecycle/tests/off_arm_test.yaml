@@ -63,7 +63,7 @@ tests:
     set:
       accessRequest:
         enabled: true
-        keycloak: {url: "https://kc.example.com", realm: krateo, clientId: il, clientSecretRef: {name: kc, key: secret}}
+        keycloak: {url: "https://kc.example.com", realm: krateo, issuer: "https://kc.example.com/realms/krateo", clientId: il, clientSecretRef: {name: kc, key: secret}}
         authn: {url: "http://authn-internal.krateo-system.svc:8090", usernameCheckCRDVerified: true}
         confirmation: {linkBaseUrl: "https://cmp.example.com/public/request-access-confirm"}
         smtp: {mailbox: noreply@example.com, tenantId: tenant, clientId: app}
@@ -77,7 +77,7 @@ tests:
     set:
       accessRequest:
         enabled: true
-        keycloak: {url: "https://kc.example.com", realm: krateo, clientId: il, clientSecretRef: {name: kc, key: secret}}
+        keycloak: {url: "https://kc.example.com", realm: krateo, issuer: "https://kc.example.com/realms/krateo", clientId: il, clientSecretRef: {name: kc, key: secret}}
         authn: {url: "http://authn-internal.krateo-system.svc:8090", usernameCheckCRDVerified: true}
         confirmation: {linkBaseUrl: "https://cmp.example.com/public/request-access-confirm"}
         smtp: {mailbox: noreply@example.com, tenantId: tenant, clientId: app}
@@ -105,3 +105,16 @@ tests:
           value: {group: gateway.networking.k8s.io, kind: Gateway, name: krateo-gateway, namespace: krateo-system}
         documentSelector: {path: kind, value: HTTPRoute}
         template: templates/intake.yaml
+
+  - it: with accessRequest on, the realm issuer is required (Onboarded asks authn with it)
+    set:
+      accessRequest:
+        enabled: true
+        keycloak: {url: "https://kc.example.com", realm: krateo, clientId: il, clientSecretRef: {name: kc, key: secret}}
+        authn: {url: "http://authn-internal.krateo-system.svc:8090", usernameCheckCRDVerified: true}
+        confirmation: {linkBaseUrl: "https://cmp.example.com/public/request-access-confirm"}
+        smtp: {mailbox: noreply@example.com, tenantId: tenant, clientId: app}
+    asserts:
+      - failedTemplate:
+          errorPattern: "accessRequest.keycloak.issuer is required"
+        template: templates/deployment.yaml

@@ -112,18 +112,58 @@ func TestApproveHappyPath(t *testing.T) {
 		t.Fatalf("EmailQueued: want Ready True, got %s %s", c.Reason, c.Message)
 	}
 
-	// Someone claims the name in authn: authn answers name_claimed, but not
-	// by whom, so it is no proof that THIS request's user signed in. The
-	// request stays EmailQueued (review finding: never Onboarded on a name
-	// match), and HubSpot is not told "active".
-	h.take("ada", "name_claimed")
-	h.reconcile()
-	cr = h.get()
-	if cr.Status.Phase != accessrequestv1alpha1.PhaseEmailQueued || cr.Status.OnboardedAt != nil {
-		t.Fatalf("a claim by anyone: want EmailQueued, got %q", cr.Status.Phase)
+	// The onboarding poll asks authn whose claim holds the name, as THIS
+	// request's Keycloak user: oidc, the realm issuer, status.keycloakUserId.
+	me := authn.Claimant{Strategy: "oidc", Issuer: testIssuer, Subject: cr.Status.KeycloakUserID}
+	if c := h.authn.lastClaimant; c == nil || *c != me {
+		t.Fatalf("the poll's claimant: got %+v, want %+v", c, me)
+	}
+
+	// Someone else's claim on the name (another identity signed in as ada),
+	// a legacy hold, or the right user under a different issuer: none is
+	// this user's sign-in. The request stays EmailQueued (review finding:
+	// never Onboarded on a name match), and HubSpot is not told "active".
+	notMe := map[string]func(){
+		"claimed by another identity": func() { h.claim("ada", authn.Claimant{Strategy: "oidc", Issuer: testIssuer, Subject: "someone-else"}) },
+		"claimed without a claimant":  func() { h.take("ada", "name_claimed") },
+		"held legacy":                 func() { h.take("ada", "name_held_legacy") },
+		"another issuer": func() {
+			h.claim("ada", authn.Claimant{Strategy: "oidc", Issuer: testIssuer + "/", Subject: me.Subject})
+		},
+	}
+	for name, set := range notMe {
+		set()
+		h.reconcile()
+		cr = h.get()
+		if cr.Status.Phase != accessrequestv1alpha1.PhaseEmailQueued || cr.Status.OnboardedAt != nil {
+			t.Fatalf("%s: want EmailQueued, got %q", name, cr.Status.Phase)
+		}
+		delete(h.authn.claims, "ada")
 	}
 	if cr.Status.HubSpot.Access != accessrequestv1alpha1.HubSpotAccessApproved || h.hs.Calls(hsContact) != 1 {
 		t.Fatalf("want HubSpot still approved (1 contact update), got %q after %d", cr.Status.HubSpot.Access, h.hs.Calls(hsContact))
+	}
+
+	// authn unreachable: no answer is no sign-in.
+	h.claim("ada", me)
+	h.authnFails(503, "UsernameCheckFailed")
+	h.reconcile()
+	if h.get().Status.OnboardedAt != nil {
+		t.Fatal("Onboarded without authn's answer")
+	}
+	h.authnFails(0, "")
+
+	// THIS user signs in: authn says the claim is "you" -> Onboarded, and
+	// it sticks (no further question to authn decides it).
+	h.reconcile()
+	cr = h.get()
+	if cr.Status.Phase != accessrequestv1alpha1.PhaseOnboarded || cr.Status.OnboardedAt == nil {
+		t.Fatalf("this user's sign-in: want Onboarded, got %q", cr.Status.Phase)
+	}
+	h.take("ada", "name_held_legacy")
+	h.reconcile()
+	if h.get().Status.Phase != accessrequestv1alpha1.PhaseOnboarded {
+		t.Fatal("Onboarded must stick once recorded")
 	}
 }
 

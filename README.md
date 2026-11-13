@@ -303,10 +303,13 @@ concurrent approvals (the losing create's `409` is a `Conflict`).
 
 **Resend**: set the annotation `access.krateo.io/resend` to a new value (a timestamp) on an
 `EmailQueued` request; each value is processed once (`status.lastResend`). **First sign-in**:
-`Onboarded` means this request's user signed in, so it needs the claim on the name to be this
-user's (`status.keycloakUserId`). authn's username check says only that a name is claimed, not
-by whom, so until authn answers the claimant (authn#146) a request stays `EmailQueued` and is
-never marked `Onboarded` on a name match. **On a rejection** nothing is written to Keycloak (phase
+`Onboarded` means this request's user signed in. On every poll of an `EmailQueued` request the
+controller asks authn's username check (authn >= 0.46.0) with the claimant `{oidc,
+accessRequest.keycloak.issuer, status.keycloakUserId}`; only `name_claimed` with `claimedBy: "you"`
+marks it `Onboarded`. A claim by anyone else, a legacy hold, or no answer leaves it `EmailQueued`.
+authn compares the issuer byte for byte with the one in the user's ID token, so
+`accessRequest.keycloak.issuer` must be the realm discovery document's `issuer` exactly (no
+trailing slash): a different value never reaches `Onboarded`. **On a rejection** nothing is written to Keycloak (phase
 `Rejected`). **Deleting** a request removes its finalizer and nothing else: the Keycloak user
 stays.
 

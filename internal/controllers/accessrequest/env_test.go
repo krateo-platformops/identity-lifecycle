@@ -15,14 +15,14 @@ func TestAccessRequestOptions(t *testing.T) {
 
 	t.Setenv(arEnv+"ENABLED", "true")
 	_, err := OptionsFromEnv()
-	for _, k := range []string{"KEYCLOAK_URL", "KEYCLOAK_SECRET_FILE", "AUTHN_URL", "AUTHN_TOKEN_FILE", "CONFIRM_LINK_BASE_URL",
+	for _, k := range []string{"KEYCLOAK_URL", "KEYCLOAK_ISSUER", "KEYCLOAK_SECRET_FILE", "AUTHN_URL", "AUTHN_TOKEN_FILE", "CONFIRM_LINK_BASE_URL",
 		"SMTP_HOST", "SMTP_MAILBOX", "SMTP_TENANT_ID", "SMTP_CLIENT_ID", "SMTP_CLIENT_SECRET_FILE"} {
 		if err == nil || !strings.Contains(err.Error(), arEnv+k) {
 			t.Fatalf("enabled without settings: want an error naming %s, got %v", k, err)
 		}
 	}
 	for k, v := range map[string]string{
-		"KEYCLOAK_URL": "https://kc.example.com", "KEYCLOAK_REALM": "r", "KEYCLOAK_CLIENT_ID": "c",
+		"KEYCLOAK_URL": "https://kc.example.com", "KEYCLOAK_REALM": "r", "KEYCLOAK_CLIENT_ID": "c", "KEYCLOAK_ISSUER": "https://kc.example.com/realms/r",
 		"KEYCLOAK_SECRET_FILE": "/var/run/secrets/keycloak/clientSecret",
 		"AUTHN_URL":            "http://authn-internal.krateo-system.svc:8090", "AUTHN_TOKEN_FILE": "/var/run/secrets/authn/token",
 		"CONFIRM_LINK_BASE_URL": "https://cmp.example.com/request-access/confirm",

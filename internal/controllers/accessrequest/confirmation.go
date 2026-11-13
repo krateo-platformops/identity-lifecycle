@@ -339,7 +339,7 @@ func (r *ConfirmationReconciler) available(ctx context.Context, sub *accessreque
 
 	ctx, sp := r.tracer.Start(ctx, "accessrequest.username_check")
 	defer sp.End()
-	v, w, err := r.names.Check(withSession(ctx, string(sub.UID)), username)
+	v, w, err := r.names.Check(withSession(ctx, string(sub.UID)), username, nil)
 	outcome, status := auditing.IdPOutcome(idp.Write{Method: w.Method, Status: w.Status}, err)
 	r.audit.Emit(ctx, audit.Event{
 		Message:       submissionBody(auditActionNameCheck, outcome),

@@ -32,6 +32,7 @@ func OptionsFromEnv() (*option.AccessRequestOptions, error) {
 		KeycloakBaseURL:    env.String(arEnv+"KEYCLOAK_URL", ""),
 		KeycloakRealm:      env.String(arEnv+"KEYCLOAK_REALM", ""),
 		KeycloakClient:     env.String(arEnv+"KEYCLOAK_CLIENT_ID", ""),
+		KeycloakIssuer:     env.String(arEnv+"KEYCLOAK_ISSUER", ""),
 		KeycloakSecretFile: env.String(arEnv+"KEYCLOAK_SECRET_FILE", ""),
 		KeycloakInsecure:   env.Bool(arEnv+"KEYCLOAK_INSECURE", false),
 
@@ -71,6 +72,7 @@ func OptionsFromEnv() (*option.AccessRequestOptions, error) {
 	need("KEYCLOAK_URL", o.KeycloakBaseURL)
 	need("KEYCLOAK_REALM", o.KeycloakRealm)
 	need("KEYCLOAK_CLIENT_ID", o.KeycloakClient)
+	need("KEYCLOAK_ISSUER", o.KeycloakIssuer)
 	need("KEYCLOAK_SECRET_FILE", o.KeycloakSecretFile)
 	need("AUTHN_URL", o.Authn.URL)
 	need("AUTHN_TOKEN_FILE", o.Authn.TokenFile)

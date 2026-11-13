@@ -59,6 +59,10 @@ type AccessRequestOptions struct {
 	KeycloakBaseURL string
 	KeycloakRealm   string
 	KeycloakClient  string
+	// KeycloakIssuer is the realm's issuer exactly as in its ID tokens (the
+	// discovery document's issuer): with status.keycloakUserId it is the
+	// claimant asked of authn, so Onboarded means THIS user signed in.
+	KeycloakIssuer string
 	// KeycloakSecretFile is the client secret, mounted from its Secret: the
 	// controller reads no Secret through the API.
 	KeycloakSecretFile string

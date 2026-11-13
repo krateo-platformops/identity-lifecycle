@@ -11,7 +11,7 @@ release:
 set:
   accessRequest:
     enabled: true
-    keycloak: {url: "https://kc.example.com", realm: krateo, clientId: il, clientSecretRef: {name: kc, key: secret}}
+    keycloak: {url: "https://kc.example.com", realm: krateo, issuer: "https://kc.example.com/realms/krateo", clientId: il, clientSecretRef: {name: kc, key: secret}}
     confirmation: {linkBaseUrl: "https://cmp.example.com/request-access/confirm"}
     smtp: {mailbox: noreply@example.com, tenantId: tenant, clientId: app}
 tests:

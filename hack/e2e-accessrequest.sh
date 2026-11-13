@@ -303,6 +303,7 @@ accessRequest:
   keycloak:
     url: http://keycloak.idp.svc.cluster.local:8080
     realm: krateo
+    issuer: http://keycloak.idp.svc.cluster.local:8080/realms/krateo
     clientId: identity-lifecycle
     clientSecretRef: {name: identity-lifecycle-idp, key: clientSecret}
   authn:
@@ -816,9 +817,10 @@ for t in $(A "$KC/admin/realms/krateo/events/config" | jq -r '.enabledEventTypes
   echo "      Keycloak user events of the realm's enabled type $t: $(kcevents "$t")"
 done
 
-step "13b. a name claimed by anyone is NOT this request's sign-in: it stays EmailQueued"
-# Onboarded needs authn to say the claim is THIS user's (authn#146, claimedBy "you"); until the
-# controller can ask, a bare name claim must never onboard (second review, finding 5).
+step "13b. a name claimed by another identity is NOT this request's sign-in: it stays EmailQueued"
+# Onboarded needs authn to say the claim is THIS user's (authn#146: claimedBy "you" for the realm
+# issuer + the request's Keycloak id); a claim by anyone else must never onboard (second review,
+# finding 5). Step 15 shows the real sign-in flipping it.
 take_claimed e2emailfail
 sleep 40
 expect "$(ar "$RMF" '{.status.phase}')" EmailQueued "a bare name claim does not onboard (Onboarded waits for authn's claimant answer)"
@@ -935,7 +937,8 @@ waitFor 60 sh -c "[ \"\$(kubectl get ns tenant-$J -o jsonpath='{.status.phase}')
 waitFor 60 sh -c "kubectl -n tenant-$J get rolebinding tenant-composition-rolebinding -o json | jq -e --arg u $J '.subjects[0].name==\$u'" \
   && pass "the tenant's RoleBinding grants user $J" || fail "no RoleBinding for $J in tenant-$J"
 expect "$(kubectl -n tenant-$J get role,limitrange,resourcequota --no-headers 2>/dev/null | wc -l | tr -d ' ')" 3 "the tenant's Role, LimitRange and ResourceQuota exist"
-expect "$(ar "$RJ" '{.status.phase}')" EmailQueued "the request stays EmailQueued: Onboarded waits for authn's claimant answer (authn#146)"
+waitFor 90 sh -c "[ \"\$(kubectl -n $NS get accessrequest $RJ -o jsonpath='{.status.phase}')\" = Onboarded ]" \
+  && pass "the request is Onboarded: authn says the name's claim is THIS user's (issuer + Keycloak id)" || fail "phase after the sign-in: $(ar "$RJ" '{.status.phase}')"
 fi
 
 echo

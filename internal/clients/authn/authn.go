@@ -2,10 +2,14 @@
 //
 //	POST http://<authn-release>-internal.<authn-ns>.svc:8090/usernames/check
 //	Authorization: Bearer <the controller's projected ServiceAccount token, audience authn>
-//	{"username":"<name>"}
+//	{"username":"<name>", "claimant":{"strategy":"oidc","issuer":"<iss>","subject":"<sub>"}}
+//
+// The claimant is optional (authn >= 0.46.0): the identity the caller expects
+// to hold the name. With it, a name_claimed answer adds claimedBy "you" or
+// "another", compared byte for byte with the claim authn recorded at sign-in.
 //
 // 200 answers the verdict ({"available":true} or {"available":false,
-// "reason":...}); anything else is authn's Status body, whose cause is
+// "reason":..., "claimedBy":...}); anything else is authn's Status body, whose cause is
 // details.causes[0].reason. The caller FAILS CLOSED on everything but a 200
 // verdict: an error here means "not known to be available".
 //
@@ -55,6 +59,26 @@ type Verdict struct {
 	Available bool
 	// Reason is set when the name is not available (one of the Reason*).
 	Reason string
+	// ClaimedBy answers a claimant on a name_claimed verdict: ClaimedByYou
+	// when the claim is the claimant's, ClaimedByAnother otherwise; empty
+	// without a claimant or on any other verdict. A value outside the two is
+	// read as ClaimedByAnother: only an explicit "you" counts as this user.
+	ClaimedBy string
+}
+
+// The claimedBy answers.
+const (
+	ClaimedByYou     = "you"
+	ClaimedByAnother = "another"
+)
+
+// A Claimant is the identity the caller expects to hold the name: for a
+// Keycloak user, strategy oidc, the realm issuer exactly as in its ID tokens,
+// and the user's id.
+type Claimant struct {
+	Strategy string `json:"strategy"`
+	Issuer   string `json:"issuer"`
+	Subject  string `json:"subject"`
 }
 
 // A Class sorts the failures for the caller's condition: a misconfigured
@@ -136,12 +160,17 @@ type status struct {
 
 // Check asks authn whether username is available. A nil error comes with a
 // verdict; any other outcome is an *Error, and the caller fails closed.
-func (c *Client) Check(ctx context.Context, username string) (Verdict, Write, error) {
+// Check asks whether username is available; a non-nil claimant also asks
+// whose claim holds it.
+func (c *Client) Check(ctx context.Context, username string, claimant *Claimant) (Verdict, Write, error) {
 	tok, err := os.ReadFile(c.cfg.TokenFile)
 	if err != nil || len(bytes.TrimSpace(tok)) == 0 {
 		return Verdict{}, Write{}, &Error{Class: ClassMisconfigured, Cause: "NoToken"}
 	}
-	body, _ := json.Marshal(map[string]string{"username": username})
+	body, _ := json.Marshal(struct {
+		Username string    `json:"username"`
+		Claimant *Claimant `json:"claimant,omitempty"`
+	}{username, claimant})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.URL+Path, bytes.NewReader(body))
 	if err != nil {
 		return Verdict{}, Write{}, &Error{Class: ClassMisconfigured, Cause: "BadURL"}
@@ -170,6 +199,7 @@ func (c *Client) Check(ctx context.Context, username string) (Verdict, Write, er
 		var v struct {
 			Available *bool  `json:"available"`
 			Reason    string `json:"reason"`
+			ClaimedBy string `json:"claimedBy"`
 		}
 		if json.Unmarshal(raw, &v) != nil || v.Available == nil {
 			return Verdict{}, w, &Error{Class: ClassUnavailable, Status: res.StatusCode, Cause: "UnreadableAnswer"}
@@ -181,7 +211,14 @@ func (c *Client) Check(ctx context.Context, username string) (Verdict, Write, er
 		if !knownReasons[reason] {
 			reason = ReasonUnknown
 		}
-		return Verdict{Available: false, Reason: reason}, w, nil
+		by := ""
+		if claimant != nil && reason == ReasonNameClaimed {
+			by = ClaimedByAnother
+			if v.ClaimedBy == ClaimedByYou {
+				by = ClaimedByYou
+			}
+		}
+		return Verdict{Available: false, Reason: reason, ClaimedBy: by}, w, nil
 	}
 
 	cause := "Unknown"

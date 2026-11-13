@@ -184,6 +184,9 @@
             "realm": {
               "type": "string"
             },
+            "issuer": {
+              "type": "string"
+            },
             "clientId": {
               "type": "string"
             },

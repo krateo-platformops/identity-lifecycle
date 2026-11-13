@@ -18,7 +18,7 @@ sed -i.bak 's/CHART_VERSION/0.0.0/g' "$tmp/chart/Chart.yaml" "$tmp/chart/values.
 cat > "$tmp/on.yaml" <<'VALUES'
 accessRequest:
   enabled: true
-  keycloak: {url: "https://kc.example.com", realm: krateo, clientId: il, clientSecretRef: {name: kc, key: secret}}
+  keycloak: {url: "https://kc.example.com", realm: krateo, issuer: "https://kc.example.com/realms/krateo", clientId: il, clientSecretRef: {name: kc, key: secret}}
   hubspot: {enabled: true, portalId: "1", formGuid: g, processingConsentText: x, tokenSecretRef: {name: hs-token, key: token}}
   authn: {usernameCheckCRDVerified: true}
   confirmation: {linkBaseUrl: "https://cmp.example.com/request-access/confirm"}
