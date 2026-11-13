@@ -367,7 +367,16 @@ expect "$(kubectl get crd serviceaccounts.serviceaccount.authn.krateo.io -o json
 # authn signs its own tokens with an RSA key of its Secret: made here, piped, never on disk.
 openssl genrsa 2048 2>/dev/null | kubectl -n krateo-system create secret generic authn-jwt-signing-key --from-file=private.pem=/dev/stdin >/dev/null \
   && pass "authn's JWT signing key (generated in the pipe)" || fail "authn signing key"
-helm install authn "$AUTHN_CHARTS/authn.tgz" -n krateo-system --set "image.tag=$AUTHN_VERSION@$AUTHN_IMAGE_DIGEST" --wait --timeout 10m > "$W/authn.log" 2>&1 \
+# authn >= 0.46.0 fences its internal port with a NetworkPolicy whose default peers assume the
+# release name identity-lifecycle; this release is "il", so the peers are its controller's labels.
+cat > "$W/authn-values.yaml" <<AVEOF
+internal:
+  networkPolicy:
+    from:
+      - podSelector:
+          matchLabels: {app.kubernetes.io/name: identity-lifecycle, app.kubernetes.io/instance: il}
+AVEOF
+helm install authn "$AUTHN_CHARTS/authn.tgz" -n krateo-system -f "$W/authn-values.yaml" --set "image.tag=$AUTHN_VERSION@$AUTHN_IMAGE_DIGEST" --wait --timeout 10m > "$W/authn.log" 2>&1 \
   && pass "authn $AUTHN_VERSION installed" || { fail "authn install"; tail -20 "$W/authn.log"; diagnose; exit 1; }
 expect "$(kubectl -n krateo-system get deploy authn -o jsonpath='{.spec.template.spec.containers[0].image}')" \
   "ghcr.io/krateo-platformops/authn:$AUTHN_VERSION@$AUTHN_IMAGE_DIGEST" "authn runs the pinned image"
@@ -882,7 +891,8 @@ waitFor 30 sh -c "kubectl -n $NS get accessrequest $RJ" && pass "the request is 
 decide "$RJ" Approved >/dev/null
 waitFor 90 sh -c "[ \"\$(kubectl -n $NS get accessrequest $RJ -o jsonpath='{.status.phase}')\" = EmailQueued ]" \
   && pass "approved: Keycloak user created, set-password email queued" || fail "phase after approval: $(ar "$RJ" '{.status.phase}')"
-waitFor 60 sh -c "[ \$(kcmails $JMAIL) -ge 1 ]" && pass "the set-password email arrived" || fail "no set-password email"
+journey_mail() { [ "$(kcmails "$JMAIL")" -ge 1 ]; }   # a function: waitFor runs it in this shell
+waitFor 60 journey_mail && pass "the set-password email arrived" || fail "no set-password email"
 MID=$(curl -sf "$MP/api/v1/search?query=to:%22$JMAIL%22&limit=50" | jq -r --arg c "$CONFIRM_SUBJECT" '[.messages[] | select(.Subject != $c)][0].ID')
 LINK=$(curl -sf "$MP/api/v1/message/$MID" | jq -r '.HTML // .Text' | grep -oE "http://$KCH/realms/krateo/login-actions/action-token\?[^\"<> ]+" | head -1 | sed 's/&amp;/\&/g')
 [ -n "$LINK" ] && pass "the email carries Keycloak's action link" || fail "no action link in the email"
@@ -907,7 +917,11 @@ J_ID=$(kcuser "$J")
 expect "$(A "$KC/admin/realms/krateo/users/$J_ID" | jq -r '[.emailVerified, (.requiredActions|length)] | @tsv')" "$(printf 'true\t0')" "Keycloak: email verified, no pending action"
 # 6: the sign-in, as the portal does it: authn's authorize URL + a PKCE challenge, Keycloak's
 # login form, then the code and the verifier to authn.
-AURL=$(curl -sf http://localhost:18191/strategies | jq -r '.[] | select(.kind=="oidc" and .name=="keycloak") | .extensions.authCodeURL')
+# A fresh port-forward to authn's public port: the one opened at 5a died with the pod that
+# steps 11-12 restarted (a port-forward is bound to one pod).
+pf krateo-system svc/authn 18192 8082
+waitFor 30 curl -sf -o /dev/null http://localhost:18192/strategies || fail "authn public port-forward"
+AURL=$(curl -sf http://localhost:18192/strategies | jq -r '.[] | select(.kind=="oidc" and .name=="keycloak") | .extensions.authCodeURL')
 [ -n "$AURL" ] && pass "authn advertises the keycloak sign-in" || fail "no oidc strategy keycloak on authn"
 VER=$(openssl rand -base64 48 | tr -d '=+/\n' | cut -c1-64)
 CH=$(printf %s "$VER" | openssl dgst -sha256 -binary | openssl base64 -A | tr '+/' '-_' | tr -d '=')
@@ -925,7 +939,7 @@ for _ in $(seq 1 8); do
   printf 'username=%s&password=%s&credentialId=' "$J" "$JPW" | kcb -b "$JAR2" -c "$JAR2" -D "$HD" -o "$BD" --data-binary @- "$act"
 done
 [ -n "$CODE" ] && pass "Keycloak signed the user in and returned a code" || fail "no code from Keycloak: $(grep -oE '(kc-feedback-text|input-error)[^>]*>[^<]+' "$BD" | head -1)"
-LST=$(curl -s -o "$W/login.json" -w '%{http_code}' -H "X-Auth-Code: $CODE" -H "X-Code-Verifier: $VER" "http://localhost:18191/oidc/login?name=keycloak")
+LST=$(curl -s -o "$W/login.json" -w '%{http_code}' -H "X-Auth-Code: $CODE" -H "X-Code-Verifier: $VER" "http://localhost:18192/oidc/login?name=keycloak")
 expect "$LST" 200 "authn accepts the sign-in (code + PKCE verifier)"
 unset JPW
 # 7: authn's credential, then the tenant.
