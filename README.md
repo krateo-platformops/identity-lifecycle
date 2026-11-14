@@ -256,7 +256,14 @@ ones before it):
    `NameCheckMisconfigured` (authn 401/403: an opt-in or caller problem),
    `NameCheckRejected` (400) or `NameCheckUnavailable` (503, unreachable), and a `NameCheck`
    condition whose reason is authn's cause (`UsernameCheckNotAllowed`, `NoMapping`, ...),
-   retried with backoff. The call carries the reconcile's trace context and a `session.id`
+   retried with backoff. Where authn serves its internal listener over **HTTPS** (authn
+   >= 0.49.0, `internal.tls`), set `accessRequest.authn.url` to `https://...` and
+   `accessRequest.authn.caBundle` to the ConfigMap key holding the CA that signs authn's
+   certificate (a trust-manager Bundle): the controller trusts exactly that CA and re-reads it
+   when the ConfigMap changes, so a CA rotation needs no restart. A wrong or missing bundle is
+   `NameCheckMisconfigured` with cause `CertificateUntrusted` or `CABundle`, and an `http://`
+   url against the HTTPS listener is `NameCheckMisconfigured` / `PlainHTTPToHTTPS`, not
+   "unavailable". The call carries the reconcile's trace context and a `session.id`
    baggage set to the AccessRequest's UID (authn's audit row requires it; the controller's own
    rows carry none), and is one audit row. The controller reads no Secret at all: its credentials are
    mounted. A user whose id the request already holds (`status.keycloakUserId`) is the

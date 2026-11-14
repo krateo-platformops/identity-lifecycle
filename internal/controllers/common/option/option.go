@@ -96,6 +96,8 @@ type AuthnOptions struct {
 	URL string
 	// TokenFile is the projected ServiceAccount token, audience authn.
 	TokenFile string
+	// CAFile, when set, is the CA bundle trusted for an https URL (authn's internal TLS).
+	CAFile string
 }
 
 // ConfirmationOptions configure the confirmation email.
