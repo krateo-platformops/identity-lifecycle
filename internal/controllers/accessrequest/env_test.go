@@ -57,6 +57,19 @@ func TestAccessRequestOptions(t *testing.T) {
 		t.Fatalf("HubSpot enabled without settings: got %v", err)
 	}
 	t.Setenv(arEnv+"HUBSPOT_ENABLED", "false")
+
+	// authn's internal TLS: a CA bundle only means something for https.
+	t.Setenv(arEnv+"AUTHN_CA_FILE", "/etc/identity-lifecycle/authn-ca/ca.crt")
+	if _, err := OptionsFromEnv(); err == nil || !strings.Contains(err.Error(), "AUTHN_CA_FILE") {
+		t.Fatalf("a CA bundle with an http authn URL must be refused: got %v", err)
+	}
+	t.Setenv(arEnv+"AUTHN_URL", "https://authn-internal.krateo-system.svc:8090")
+	if o, err := OptionsFromEnv(); err != nil || o.Authn.CAFile != "/etc/identity-lifecycle/authn-ca/ca.crt" {
+		t.Fatalf("https + CA bundle: got %+v %v", o, err)
+	}
+	t.Setenv(arEnv+"AUTHN_CA_FILE", "")
+	t.Setenv(arEnv+"AUTHN_URL", "http://authn-internal.krateo-system.svc:8090")
+
 	t.Setenv(arEnv+"EMAIL_LIFESPAN", "10s")
 	if _, err := OptionsFromEnv(); err == nil || !strings.Contains(err.Error(), "EMAIL_LIFESPAN") {
 		t.Fatalf("a 10s link: got %v", err)

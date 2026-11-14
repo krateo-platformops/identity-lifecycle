@@ -61,10 +61,17 @@ Required values fail the render when the controller is enabled without them.
   value: {{ .email.clientId | quote }}
 - name: IDENTITY_LIFECYCLE_AR_EMAIL_REDIRECT_URI
   value: {{ .email.redirectUri | quote }}
+{{- if and (.authn.caBundle).configMap (not (hasPrefix "https://" (.authn.url | default ""))) }}
+{{- fail (printf "accessRequest.authn.caBundle is set but accessRequest.authn.url is not https:// (%q): a CA bundle only applies to authn's HTTPS internal listener" (.authn.url | default "")) }}
+{{- end }}
 - name: IDENTITY_LIFECYCLE_AR_AUTHN_URL
   value: {{ required "accessRequest.authn.url is required" .authn.url | quote }}
 - name: IDENTITY_LIFECYCLE_AR_AUTHN_TOKEN_FILE
   value: /var/run/secrets/access-request/authn/token
+{{- with .authn.caBundle }}{{- if .configMap }}
+- name: IDENTITY_LIFECYCLE_AR_AUTHN_CA_FILE
+  value: /etc/identity-lifecycle/authn-ca/ca.crt
+{{- end }}{{- end }}
 - name: IDENTITY_LIFECYCLE_AR_CONFIRM_LINK_BASE_URL
   value: {{ required "accessRequest.confirmation.linkBaseUrl is required (the requester's confirmation page, https://...)" .confirmation.linkBaseUrl | quote }}
 - name: IDENTITY_LIFECYCLE_AR_CONFIRM_TTL
@@ -139,6 +146,13 @@ the kubelet reads the Secrets, the controller reads files. Called with .Values.a
 - name: ar-authn
   mountPath: /var/run/secrets/access-request/authn
   readOnly: true
+{{- with .authn.caBundle }}{{- if .configMap }}
+# A directory mount, never subPath: the kubelet updates a mounted ConfigMap in place only without
+# subPath, and the controller re-reads the file to follow a CA rotation.
+- name: ar-authn-ca
+  mountPath: /etc/identity-lifecycle/authn-ca
+  readOnly: true
+{{- end }}{{- end }}
 {{- if eq .smtp.mode "xoauth2" }}
 - name: ar-smtp
   mountPath: /var/run/secrets/access-request/smtp
@@ -166,6 +180,15 @@ the kubelet reads the Secrets, the controller reads files. Called with .Values.a
           audience: authn
           expirationSeconds: 600
           path: token
+{{- with .authn.caBundle }}{{- if .configMap }}
+# The CA that signs authn's internal certificate (a trust-manager Bundle's ConfigMap): public data.
+- name: ar-authn-ca
+  configMap:
+    name: {{ .configMap | quote }}
+    items:
+      - key: {{ required "accessRequest.authn.caBundle.key is required with caBundle.configMap" .key | quote }}
+        path: ca.crt
+{{- end }}{{- end }}
 {{- if eq .smtp.mode "xoauth2" }}
 - name: ar-smtp
   secret:

@@ -20,6 +20,7 @@ package authn
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -127,20 +128,34 @@ type Config struct {
 	// Propagator injects the trace context and baggage
 	// (otel.GetTextMapPropagator() when nil).
 	Propagator propagation.TextMapPropagator
-	// HTTP is the client (a 10s-timeout default when nil).
+	// CAFile, when set, is a PEM bundle (a trust-manager Bundle's ConfigMap key) that the client
+	// trusts EXACTLY for authn's HTTPS internal listener (authn >= 0.49.0, internal.tls), re-read
+	// when it changes. Empty: the default transport (plain http, or a publicly trusted https URL).
+	CAFile string
+	// HTTP is the client (a 10s-timeout default when nil; with CAFile, its transport trusts CAFile).
 	HTTP *http.Client
 }
 
 // A Client calls authn's username check.
-type Client struct{ cfg Config }
+type Client struct {
+	cfg Config
+	ca  *caTransport
+}
 
 // New returns a Client.
 func New(cfg Config) *Client {
 	cfg.URL = strings.TrimSuffix(cfg.URL, "/")
+	c := &Client{cfg: cfg}
 	if cfg.HTTP == nil {
-		cfg.HTTP = &http.Client{Timeout: 10 * time.Second}
+		c.cfg.HTTP = &http.Client{Timeout: 10 * time.Second}
 	}
-	return &Client{cfg: cfg}
+	if cfg.CAFile != "" {
+		c.ca = newCATransport(cfg.CAFile)
+		h := *c.cfg.HTTP
+		h.Transport = c.ca
+		c.cfg.HTTP = &h
+	}
+	return c
 }
 
 // Address is authn's endpoint, for the audit record's server.address.
@@ -184,8 +199,21 @@ func (c *Client) Check(ctx context.Context, username string, claimant *Claimant)
 	prop.Inject(ctx, propagation.HeaderCarrier(req.Header))
 
 	w := Write{Method: http.MethodPost}
+	if c.ca != nil {
+		// A missing or empty CA bundle is a misconfiguration, not authn being unavailable: say so
+		// before dialling, rather than as an opaque transport error.
+		if _, err := c.ca.current(); err != nil {
+			return Verdict{}, w, &Error{Class: ClassMisconfigured, Cause: "CABundle"}
+		}
+	}
 	res, err := c.cfg.HTTP.Do(req)
 	if err != nil {
+		// authn's certificate not signed by the trusted CA (wrong bundle, or https without one) is a
+		// misconfiguration to fix, not authn being down.
+		var verr *tls.CertificateVerificationError
+		if errors.As(err, &verr) {
+			return Verdict{}, w, &Error{Class: ClassMisconfigured, Cause: "CertificateUntrusted"}
+		}
 		return Verdict{}, w, &Error{Class: ClassUnavailable, Cause: "Transport"}
 	}
 	defer res.Body.Close()

@@ -204,7 +204,7 @@ func newConnector(kube client.Client, reader client.Reader, opts option.AccessRe
 		kube: kube, reader: reader, opts: opts, log: log, rec: rec,
 		audit: em, excluded: excluded, tracer: otel.Tracer(tracerName), now: time.Now,
 		newGateway: func(o idp.KeycloakOpts) idp.AccessGateway { return idp.NewKeycloak(o) },
-		names:      authn.New(authn.Config{URL: opts.Authn.URL, TokenFile: opts.Authn.TokenFile}),
+		names:      authn.New(authn.Config{URL: opts.Authn.URL, TokenFile: opts.Authn.TokenFile, CAFile: opts.Authn.CAFile}),
 	}
 	if opts.HubSpot != nil {
 		c.hubspot = hubspot.New(opts.HubSpot.Config)

@@ -44,6 +44,7 @@ func OptionsFromEnv() (*option.AccessRequestOptions, error) {
 		Authn: option.AuthnOptions{
 			URL:       env.String(arEnv+"AUTHN_URL", ""),
 			TokenFile: env.String(arEnv+"AUTHN_TOKEN_FILE", ""),
+			CAFile:    env.String(arEnv+"AUTHN_CA_FILE", ""),
 		},
 		Confirmation: option.ConfirmationOptions{
 			LinkBaseURL:     env.String(arEnv+"CONFIRM_LINK_BASE_URL", ""),
@@ -87,6 +88,11 @@ func OptionsFromEnv() (*option.AccessRequestOptions, error) {
 	case mail.ModePlain:
 	default:
 		return nil, fmt.Errorf("%sSMTP_MODE must be %s or %s", arEnv, mail.ModeXOAUTH2, mail.ModePlain)
+	}
+	if o.Authn.CAFile != "" && !strings.HasPrefix(o.Authn.URL, "https://") {
+		// A CA bundle only means something for https: with http it would be ignored, and the
+		// operator who set it believes the call is verified when it is not.
+		return nil, fmt.Errorf("%sAUTHN_CA_FILE is set but %sAUTHN_URL is not https:// (%q)", arEnv, arEnv, o.Authn.URL)
 	}
 	if o.EmailLifespan < time.Minute {
 		return nil, fmt.Errorf("%sEMAIL_LIFESPAN must be at least 1m", arEnv)

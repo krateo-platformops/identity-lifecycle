@@ -99,6 +99,15 @@ accessRequest:
     url: http://authn-internal.krateo-system.svc:8090
     namespace: krateo-system
     usernameCheckCRDVerified: false
+    # authn's internal listener over HTTPS (authn >= 0.49.0 with internal.tls): set url to
+    # https://... and name the ConfigMap key holding the CA that signs authn's certificate, e.g. the
+    # one a trust-manager Bundle publishes into this namespace. The controller trusts exactly that CA
+    # and re-reads it when the ConfigMap changes (no restart). Never point it at authn's
+    # <release>-internal-tls Secret (it holds the private key). Empty configMap = no CA bundle; the
+    # render fails when a bundle is set with an http:// url.
+    caBundle:
+      configMap: ""
+      key: ca.crt
   # Email confirmation before a request exists: the intake files a submission (the form, no
   # username), the controller emails a one-time link to the address, and on that page the
   # requester chooses a username; only a submitted, available username files an

@@ -1,0 +1,52 @@
+# authn's internal listener over HTTPS (authn >= 0.49.0, internal.tls): accessRequest.authn.caBundle
+# names the ConfigMap key holding the CA (a trust-manager Bundle). The controller gets the CA file
+# path in its env and the ConfigMap as a DIRECTORY mount (never subPath, which the kubelet does not
+# update); a bundle with an http:// url is refused; no bundle renders none of it.
+suite: authn internal TLS (caBundle)
+templates:
+  - templates/deployment.yaml
+release:
+  name: il
+  namespace: krateo-system
+set:
+  accessRequest:
+    enabled: true
+    keycloak: {url: "https://kc.example.com", realm: krateo, issuer: "https://kc.example.com/realms/krateo", clientId: il, clientSecretRef: {name: kc, key: secret}}
+    confirmation: {linkBaseUrl: "https://cmp.example.com/request-access/confirm"}
+    smtp: {mailbox: noreply@example.com, tenantId: tenant, clientId: app}
+    authn: {usernameCheckCRDVerified: true}
+tests:
+  - it: mounts the CA bundle and points the controller at it over https
+    set:
+      accessRequest.authn.url: https://authn-internal.krateo-system.svc:8090
+      accessRequest.authn.caBundle.configMap: platform-ca
+      accessRequest.authn.caBundle.key: ca.crt
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_AR_AUTHN_CA_FILE, value: /etc/identity-lifecycle/authn-ca/ca.crt}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_AR_AUTHN_URL, value: "https://authn-internal.krateo-system.svc:8090"}
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: ar-authn-ca, mountPath: /etc/identity-lifecycle/authn-ca, readOnly: true}
+      - contains:
+          path: spec.template.spec.volumes
+          content: {name: ar-authn-ca, configMap: {name: platform-ca, items: [{key: ca.crt, path: ca.crt}]}}
+
+  - it: refuses a CA bundle with an http url
+    set:
+      accessRequest.authn.caBundle.configMap: platform-ca
+    asserts:
+      - failedTemplate:
+          errorPattern: "caBundle is set but accessRequest.authn.url is not https://"
+
+  - it: renders no CA bundle by default
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_AR_AUTHN_CA_FILE, value: /etc/identity-lifecycle/authn-ca/ca.crt}
+      - notContains:
+          path: spec.template.spec.volumes
+          content: {name: ar-authn-ca, configMap: {name: platform-ca, items: [{key: ca.crt, path: ca.crt}]}}
