@@ -164,6 +164,9 @@ func (c *Client) Address() string { return c.cfg.URL }
 // maxAnswer bounds what is read of an answer.
 const maxAnswer = 64 << 10
 
+// plainHTTPToHTTPS is the body of Go's TLS server's 400 to a plain-HTTP request (net/http).
+const plainHTTPToHTTPS = "Client sent an HTTP request to an HTTPS server"
+
 type status struct {
 	Reason  string `json:"reason"`
 	Details struct {
@@ -219,6 +222,12 @@ func (c *Client) Check(ctx context.Context, username string, claimant *Claimant)
 	defer res.Body.Close()
 	w.Status = res.StatusCode
 	raw, err := io.ReadAll(io.LimitReader(res.Body, maxAnswer))
+	// Plain http to authn's HTTPS internal listener: Go's TLS server answers this fixed 400 and closes
+	// the connection, so the read may also fail part-way. It is a misconfigured url (http:// where
+	// authn serves https), not authn being unavailable or refusing the request: say so.
+	if res.StatusCode == http.StatusBadRequest && bytes.Contains(raw, []byte(plainHTTPToHTTPS)) {
+		return Verdict{}, w, &Error{Class: ClassMisconfigured, Status: res.StatusCode, Cause: "PlainHTTPToHTTPS"}
+	}
 	if err != nil {
 		return Verdict{}, w, &Error{Class: ClassUnavailable, Status: res.StatusCode, Cause: "UnreadableAnswer"}
 	}

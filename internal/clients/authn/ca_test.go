@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -160,5 +161,17 @@ func TestCheckRefusesAMissingOrEmptyBundleWithoutDialling(t *testing.T) {
 	}
 	if *calls != 0 {
 		t.Fatalf("authn served %d requests, want 0: a bad bundle must be refused before dialling", *calls)
+	}
+}
+
+func TestCheckNamesPlainHTTPToTheHTTPSListener(t *testing.T) {
+	platform := newTestCA(t, "platform-ca")
+	srv, calls := newTLSAuthn(t, platform)
+	// The url says http:// but authn serves https (internal.tls on): the real Go TLS server's 400.
+	plain := "http://" + strings.TrimPrefix(srv.URL, "https://")
+	_, w, err := New(Config{URL: plain, TokenFile: tokenFile(t, fixtureToken)}).Check(context.Background(), "mario", nil)
+	wantClass(t, err, ClassMisconfigured, "PlainHTTPToHTTPS")
+	if w.Status != http.StatusBadRequest || *calls != 0 {
+		t.Fatalf("status %d, handler calls %d: want 400 from the TLS layer and no request reaching authn", w.Status, *calls)
 	}
 }
