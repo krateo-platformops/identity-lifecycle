@@ -1,14 +1,14 @@
 // Package auditing holds what every emit site of this controller shares on top
 // of github.com/krateo-platformops/audit (schema v1, writer class controller):
-// the controller's own principal, the AUDIT-7 excluded-writes counter, the
-// preview lookup and the status code an apiserver error carries.
+// the Emitter for this controller's scope, the AUDIT-7 excluded-writes
+// counter, the preview lookup and the status code an apiserver error carries.
+// The controller's own principal is the library's audit.ControllerActor.
 package auditing
 
 import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 
 	"github.com/krateo-platformops/audit"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
@@ -37,27 +37,9 @@ func NewProviderEmitter(lp log.LoggerProvider, actor string, mp metric.MeterProv
 	return NewEmitter(lp.Logger(Scope), actor, mp)
 }
 
-// The downward-API variables the chart sets, from which the controller names
-// itself as the actor of every record.
-const (
-	EnvNamespace      = "POD_NAMESPACE"
-	EnvServiceAccount = "POD_SERVICE_ACCOUNT"
-)
-
-// Actor returns the controller's principal, system:serviceaccount:<ns>:<name>,
-// read from the downward API. It returns "" when either part is missing (a
-// local run): the Emitter then has no actor and every record is marked
-// krateo.audit.incomplete=actor, rather than naming a principal it is not.
-func Actor() string {
-	ns, sa := os.Getenv(EnvNamespace), os.Getenv(EnvServiceAccount)
-	if ns == "" || sa == "" {
-		return ""
-	}
-	return "system:serviceaccount:" + ns + ":" + sa
-}
-
 // NewEmitter builds the controller's Emitter: writer class controller, the
-// controller's ServiceAccount as the actor (when known).
+// controller's ServiceAccount as the actor (when known, from
+// audit.ControllerActor; "" leaves every record marked actor).
 func NewEmitter(logger log.Logger, actor string, mp metric.MeterProvider) *audit.Emitter {
 	opts := []audit.Option{audit.WithWriter(audit.WriterController)}
 	if actor != "" {
