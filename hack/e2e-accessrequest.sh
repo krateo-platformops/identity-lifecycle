@@ -7,6 +7,10 @@
 #          REALM_RENDERED=<helm template output of the krateo-keycloak-realm chart> \
 #          hack/e2e-accessrequest.sh
 #
+# REALM_RENDERED must render identityLifecycle and ideClient (krateo-keycloak-realm >= 0.5.3, with
+# ideClient.audience = MCP_AUD), and authn must be >= 0.52.0 (/delegate exchanges an identity
+# provider's access token).
+#
 # The fixture realm is the realm chart's own: its KeycloakRealm spec (realm name, lifespan,
 # flags) and its KeycloakGroups (tenants, platform-admins) are read from REALM_RENDERED, never
 # retyped; only the SMTP server (the sink) is the fixture's. identity-lifecycle's own client and its
@@ -32,6 +36,10 @@
 #   - authn's OIDCConfig allowedGroups is enforced: a realm user in no admitted group signs in to
 #     Keycloak but is refused by authn (403 GroupNotAllowed, no credential), and is admitted once in
 #     tenants;
+#   - the IDE sign-in (authn /delegate, the realm chart's ideClient): the IDE's Keycloak access token,
+#     exchanged by an MCP bridge, is refused before the person's first portal sign-in (403
+#     SubjectNotSignedIn, no credential written) and exchanged after it: for the person, acted by the
+#     bridge, for the MCP audience; an audience the bridge may not ask for is refused (400 InvalidTarget);
 #   - deleting a request removes it and keeps the Keycloak user;
 #   - the SMTP sink down -> Ready EmailFailed (HTTP 500), phase UserCreated, the failure counter;
 #     the sink back -> the email is queued and arrives, one user only.
@@ -430,6 +438,8 @@ helm install authn-crds "$AUTHN_CHARTS/authn-crds.tgz" -n krateo-system --wait >
   && pass "authn-crds $AUTHN_VERSION installed" || { fail "authn-crds"; cat "$W/authn-crds.log"; exit 1; }
 expect "$(kubectl get crd serviceaccounts.serviceaccount.authn.krateo.io -o json | jq -r '[.spec.versions[] | select(.served) | .schema.openAPIV3Schema.properties.spec.properties.usernameCheck != null] | any')" \
   true "authn-crds serves spec.usernameCheck (the gate's positive arm, live)"
+expect "$(kubectl get crd serviceaccounts.serviceaccount.authn.krateo.io -o json | jq -r '[.spec.versions[] | select(.served) | .schema.openAPIV3Schema.properties.spec.properties.delegation.properties | has("subjectTokens") and has("audiences")] | any')" \
+  true "authn-crds serves spec.delegation.subjectTokens and audiences (the IDE leg needs authn >= 0.52.0)"
 # authn signs its own tokens with an RSA key of its Secret: made here, piped, never on disk.
 openssl genrsa 2048 2>/dev/null | kubectl -n krateo-system create secret generic authn-jwt-signing-key --from-file=private.pem=/dev/stdin >/dev/null \
   && pass "authn's JWT signing key (generated in the pipe)" || fail "authn signing key"
@@ -942,8 +952,16 @@ for f in "${TENANT_POLICY_RBAC:-/nonexistent}"/*.json; do [ -f "$f" ] && jq 'del
 kubectl apply -f "$TENANT_POLICY" >/dev/null 2>&1 && pass "the tenant policy is applied" || fail "the tenant policy"
 waitFor 30 sh -c "[ \"\$(kubectl get clusterpolicy \$(jq -r .metadata.name '$TENANT_POLICY') -o jsonpath='{.status.conditions[?(@.type==\"Ready\")].status}')\" = True ]" \
   && pass "the tenant policy is Ready" || fail "the tenant policy is not Ready"
-# The portal's client, from the realm chart's own KeycloakClient (public, PKCE S256, groups mapper).
-jq -s '[.[] | select(.kind=="KeycloakClient" and .spec.publicClient == true and .spec.standardFlowEnabled == true)] | if length == 1 then .[0].spec | del(.configurationRef, .realm) else error("want exactly one public portal client in the realm chart, got \(length)") end' <(python3 -I -c 'import sys,yaml,json; [print(json.dumps(d)) for d in yaml.safe_load_all(open(sys.argv[1])) if d]' "$REALM_RENDERED") > "$W/client.json"
+# The portal's and the IDE's clients, from the realm chart's own KeycloakClients (both public,
+# PKCE S256, groups mapper; the IDE's adds the MCP audience). Selected by clientId: both are public.
+PORTAL_CLIENT_ID=${PORTAL_CLIENT_ID:-krateo-portal}; IDE_CLIENT_ID=${IDE_CLIENT_ID:-krateo-ide}
+MCP_AUD=${MCP_AUD:-https://cmp.example.com/mcp}
+realm_client() { # realm_client <clientId>: that KeycloakClient's spec, as Keycloak's representation
+  jq -s --arg c "$1" '[.[] | select(.kind=="KeycloakClient" and .spec.clientId == $c)] | if length == 1 then .[0].spec | del(.configurationRef, .realm) else error("want exactly one KeycloakClient \($c) in the realm chart, got \(length)") end' \
+    <(python3 -I -c 'import sys,yaml,json; [print(json.dumps(d)) for d in yaml.safe_load_all(open(sys.argv[1])) if d]' "$REALM_RENDERED")
+}
+realm_client "$PORTAL_CLIENT_ID" > "$W/client.json"
+expect "$(jq -r '[.publicClient, .standardFlowEnabled] | @tsv' "$W/client.json")" "$(printf 'true\ttrue')" "the realm chart's portal client is public with the code flow"
 A -X POST "$KC/admin/realms/krateo/clients" -d @"$W/client.json" -o /dev/null && pass "the realm chart's portal client is created" || fail "portal client"
 REDIR=$(jq -r '.redirectUris[0]' "$W/client.json")
 kubectl apply -f - >/dev/null <<EOF
@@ -1001,17 +1019,16 @@ AURL=$(curl -sf http://localhost:18192/strategies | jq -r '.[] | select(.kind=="
 [ -n "$AURL" ] && pass "authn advertises the keycloak sign-in" || fail "no oidc strategy keycloak on authn"
 # The portal's sign-in for <user> with the password in $2: authn's authorize URL + a fresh PKCE
 # challenge, Keycloak's login form followed like a browser, then the code. Sets CODE and VER.
-oidc_code() {
-  local u=$1 pw=$2 url=$AURL jar=$W/jar-login-$1 loc act ch
-  VER=$(openssl rand -base64 48 | tr -d '=+/\n' | cut -c1-64)
-  ch=$(printf %s "$VER" | openssl dgst -sha256 -binary | openssl base64 -A | tr '+/' '-_' | tr -d '=')
-  case "$url" in *code_challenge=*) ;; *) url="$url&code_challenge=$ch&code_challenge_method=S256";; esac
+# kc_code <user> <password> <authorize URL> <redirect prefix> <cookie jar>: Keycloak's login form,
+# followed like a browser until Keycloak redirects to <redirect prefix>. Sets CODE ("" on failure).
+kc_code() {
+  local u=$1 pw=$2 url=$3 back=$4 jar=$5 loc act
   CODE=""
   kcb -b "$jar" -c "$jar" -D "$HD" -o "$BD" "$url"
   for _ in $(seq 1 8); do
     loc=$(sed -nE 's/^[Ll]ocation: (.*)$/\1/p' "$HD" | tr -d '\r')
     if [ -n "$loc" ]; then
-      case "$loc" in "$REDIR"*|https://cmp.example.com/*) CODE=$(sed -nE 's/.*[?&]code=([^&]*).*/\1/p' <<<"$loc"); break;; esac
+      case "$loc" in "$back"*) CODE=$(sed -nE 's/.*[?&]code=([^&]*).*/\1/p' <<<"$loc"); break;; esac
       kcb -b "$jar" -c "$jar" -D "$HD" -o "$BD" "$loc"; continue
     fi
     act=$(grep -oE '<form[^>]*action="[^"]*"' "$BD" | head -1 | sed -E 's/.*action="([^"]*)".*/\1/; s/&amp;/\&/g')
@@ -1019,11 +1036,88 @@ oidc_code() {
     printf 'username=%s&password=%s&credentialId=' "$u" "$pw" | kcb -b "$jar" -c "$jar" -D "$HD" -o "$BD" --data-binary @- "$act"
   done
 }
+pkce_pair() { # sets VER and CH: a fresh PKCE verifier and its S256 challenge
+  VER=$(openssl rand -base64 48 | tr -d '=+/\n' | cut -c1-64)
+  CH=$(printf %s "$VER" | openssl dgst -sha256 -binary | openssl base64 -A | tr '+/' '-_' | tr -d '=')
+}
+oidc_code() {
+  local url=$AURL
+  pkce_pair
+  case "$url" in *code_challenge=*) ;; *) url="$url&code_challenge=$CH&code_challenge_method=S256";; esac
+  kc_code "$1" "$2" "$url" https://cmp.example.com/ "$W/jar-login-$1"
+}
+
+# The IDE's sign-in, as Claude Code or Cursor does it: Keycloak's krateo-ide client, code + PKCE,
+# a loopback redirect (no listener is needed: the code is read from Keycloak's redirect), then the
+# code for an access token at Keycloak's token endpoint. An MCP bridge, mapped in authn as an agent
+# allowed to exchange this realm's access tokens for MCP_AUD, then calls /delegate with its own
+# projected ServiceAccount token. Tokens live in shell variables and 0600 files only, never in argv.
+IDE_REDIR=http://127.0.0.1:53682/callback
+BRIDGE=e2e-mcp-bridge
+ide_token() { # ide_token <user> <password> <jar tag>: sets IDE_AT ("" on failure)
+  local ver
+  IDE_AT=""
+  pkce_pair; ver=$VER
+  kc_code "$1" "$2" "http://$KCH/realms/krateo/protocol/openid-connect/auth?client_id=$IDE_CLIENT_ID&response_type=code&scope=openid&state=e2e&redirect_uri=$(jq -rn --arg u "$IDE_REDIR" '$u|@uri')&code_challenge=$CH&code_challenge_method=S256" \
+    "$IDE_REDIR" "$W/jar-ide-$1-$3"
+  [ -n "$CODE" ] || return 1
+  ( umask 077; printf 'grant_type=authorization_code&client_id=%s&code=%s&redirect_uri=%s&code_verifier=%s' \
+      "$IDE_CLIENT_ID" "$CODE" "$(jq -rn --arg u "$IDE_REDIR" '$u|@uri')" "$ver" > "$W/ide-form" )
+  IDE_AT=$(kcb --data-binary @"$W/ide-form" -H 'Content-Type: application/x-www-form-urlencoded' \
+    "http://$KCH/realms/krateo/protocol/openid-connect/token" | jq -r '.access_token // empty')
+  rm -f "$W/ide-form"
+  [ -n "$IDE_AT" ]
+}
+jwt_claims() { python3 -I -c 'import sys,json,base64; p=sys.stdin.read().strip().split(".")[1]; print(json.dumps(json.loads(base64.urlsafe_b64decode(p+"="*(-len(p)%4)))))'; }
+delegate() { # delegate <access token> [audience]: the bridge's exchange; sets DCODE, the body in $W/delegate.json
+  ( umask 077
+    printf 'Authorization: Bearer %s\n' "$(kubectl -n krateo-system create token "$BRIDGE" --audience authn --duration 10m)" > "$W/delegate-hdr"
+    printf 'grant_type=%s&subject_token_type=%s&subject_token=%s' urn:ietf:params:oauth:grant-type:token-exchange \
+      urn:ietf:params:oauth:token-type:access_token "$1" > "$W/delegate-form"
+    [ -n "${2:-}" ] && printf '&audience=%s' "$(jq -rn --arg u "$2" '$u|@uri')" >> "$W/delegate-form" )
+  DCODE=$(curl -s -o "$W/delegate.json" -w '%{http_code}' -H @"$W/delegate-hdr" -H 'Content-Type: application/x-www-form-urlencoded' \
+    --data-binary @"$W/delegate-form" http://localhost:18192/delegate)
+  rm -f "$W/delegate-hdr" "$W/delegate-form"
+}
+realm_client "$IDE_CLIENT_ID" > "$W/ide-client.json"
+expect "$(jq -r --arg a "$MCP_AUD" '[.publicClient, ([.protocolMappers[]? | select(.protocolMapper=="oidc-audience-mapper") | .config["included.custom.audience"]] == [$a])] | @tsv' "$W/ide-client.json")" \
+  "$(printf 'true\ttrue')" "the realm chart's IDE client is public and carries exactly the MCP audience $MCP_AUD"
+A -X POST "$KC/admin/realms/krateo/clients" -d @"$W/ide-client.json" -o /dev/null && pass "the realm chart's IDE client is created" || fail "IDE client"
+kubectl -n krateo-system create serviceaccount "$BRIDGE" >/dev/null && pass "the MCP bridge's ServiceAccount $BRIDGE" || fail "ServiceAccount $BRIDGE"
+kubectl apply -f - >/dev/null <<EOF
+apiVersion: serviceaccount.authn.krateo.io/v1alpha1
+kind: ServiceAccount
+metadata:
+  name: $BRIDGE
+  namespace: krateo-system
+spec:
+  serviceAccountRef:
+    namespace: krateo-system
+    name: $BRIDGE
+  principal: agent
+  delegation:
+    allowed: true
+    subjectTokens:
+      - oidcConfig: keycloak
+        audiences:
+          - $MCP_AUD
+    audiences:
+      - $MCP_AUD
+EOF
+[ $? -eq 0 ] && pass "authn maps $BRIDGE: an agent that may exchange the keycloak OIDCConfig's access tokens for $MCP_AUD" || fail "authn mapping $BRIDGE"
+# Before the first portal sign-in: the person is real and in tenants, the token is valid, and yet
+# no credential says the name is theirs, so authn refuses the exchange (the claim-first rule).
+ide_token "$J" "$JPW" pre && pass "the IDE gets a Keycloak access token for $J (krateo-ide, code + PKCE)" || fail "no IDE access token for $J: $(grep -oE '(kc-feedback-text|input-error)[^>]*>[^<]+' "$BD" | head -1)"
+expect "$(printf %s "$IDE_AT" | jwt_claims | jq -r --arg a "$MCP_AUD" '[((.aud | if type == "array" then . else [.] end) | index($a) != null), .typ] | @tsv')" \
+  "$(printf 'true\tBearer')" "the IDE's token is a Keycloak access token for $MCP_AUD"
+delegate "$IDE_AT" "$MCP_AUD"
+expect "$DCODE/$(jq -r '.details.causes[0].reason // empty' "$W/delegate.json")" "403/SubjectNotSignedIn" "/delegate refuses $J before the first portal sign-in: 403 SubjectNotSignedIn"
+expect "$(kubectl -n krateo-system get secret "$J-clientconfig" -o name 2>/dev/null)" "" "the refused exchange wrote no credential for $J"
+
 oidc_code "$J" "$JPW"
 [ -n "$CODE" ] && pass "Keycloak signed the user in and returned a code" || fail "no code from Keycloak: $(grep -oE '(kc-feedback-text|input-error)[^>]*>[^<]+' "$BD" | head -1)"
 LST=$(curl -s -o "$W/login.json" -w '%{http_code}' -H "X-Auth-Code: $CODE" -H "X-Code-Verifier: $VER" "http://localhost:18192/oidc/login?name=keycloak")
 expect "$LST" 200 "authn accepts the sign-in (code + PKCE verifier)"
-unset JPW
 # 7: authn's credential, then the tenant.
 waitFor 30 sh -c "kubectl -n krateo-system get secret $J-clientconfig -o json | jq -e '.data | has(\"client-certificate-data\")'" \
   && pass "authn wrote the user's credential ($J-clientconfig, with a client certificate)" || fail "no credential Secret for $J"
@@ -1038,6 +1132,20 @@ waitFor 30 tenant_objects && pass "the tenant's Role, LimitRange and ResourceQuo
   || fail "the tenant's objects: $(kubectl -n "tenant-$J" get role,limitrange,resourcequota --no-headers 2>&1 | awk '{print $1}' | tr '\n' ' ')"
 waitFor 90 sh -c "[ \"\$(kubectl -n $NS get accessrequest $RJ -o jsonpath='{.status.phase}')\" = Onboarded ]" \
   && pass "the request is Onboarded: authn says the name's claim is THIS user's (issuer + Keycloak id)" || fail "phase after the sign-in: $(ar "$RJ" '{.status.phase}')"
+
+step "15c. the IDE sign-in after the first portal sign-in: /delegate exchanges the IDE's token for the person"
+ide_token "$J" "$JPW" post && pass "the IDE gets a fresh Keycloak access token for $J" || fail "no IDE access token for $J after the portal sign-in"
+unset JPW
+delegate "$IDE_AT" "$MCP_AUD"
+expect "$DCODE" 200 "/delegate exchanges the IDE's token for $J"
+DCLAIMS=$(jq -r '.access_token // empty' "$W/delegate.json" | jwt_claims 2>/dev/null)
+expect "$(jq -r '[.username, ((.groups // []) | index("tenants") != null), .act.sub, .act.principal, (.aud | if type == "array" then join(",") else . end)] | @tsv' <<<"$DCLAIMS")" \
+  "$(printf '%s\ttrue\t%s\tagent\t%s' "$J" "$BRIDGE" "$MCP_AUD")" "the token is for $J (group tenants), acted by $BRIDGE as an agent, for $MCP_AUD"
+expect "$(jq -r '[.token_type, (.expires_in > 0 and .expires_in <= 900)] | @tsv' "$W/delegate.json")" "$(printf 'Bearer\ttrue')" "a Bearer token living at most 15 minutes"
+# Negative control: the same valid token and person, an audience the bridge may not ask for.
+delegate "$IDE_AT" https://other.example.com/mcp
+expect "$DCODE/$(jq -r '.details.causes[0].reason // empty' "$W/delegate.json")" "400/InvalidTarget" "control: an audience outside the bridge's mapping is refused (400 InvalidTarget)"
+rm -f "$W/delegate.json"; unset IDE_AT DCLAIMS
 
 step "15b. allowedGroups is enforced: a realm user in no admitted group is refused at sign-in"
 # The OIDCConfig above admits [tenants, platform-admins] (krateo-057's decided shape). A realm group
