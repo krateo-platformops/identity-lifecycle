@@ -9,7 +9,9 @@
 #
 # REALM_RENDERED must render identityLifecycle and ideClient (krateo-keycloak-realm >= 0.5.3, with
 # ideClient.audience = MCP_AUD), and authn must be >= 0.52.0 (/delegate exchanges an identity
-# provider's access token).
+# provider's access token). BRIDGE_RENDERED is the helm template output of the agentiko-mcp-server
+# chart with auth.mode=exchange, auth.mapping.oidcConfig=keycloak and auth.mapping.subjectAudiences
+# [MCP_AUD]: its authn mapping and ServiceAccount are applied verbatim (the bridge's Deployment is not).
 #
 # The fixture realm is the realm chart's own: its KeycloakRealm spec (realm name, lifespan,
 # flags) and its KeycloakGroups (tenants, platform-admins) are read from REALM_RENDERED, never
@@ -36,10 +38,11 @@
 #   - authn's OIDCConfig allowedGroups is enforced: a realm user in no admitted group signs in to
 #     Keycloak but is refused by authn (403 GroupNotAllowed, no credential), and is admitted once in
 #     tenants;
-#   - the IDE sign-in (authn /delegate, the realm chart's ideClient): the IDE's Keycloak access token,
-#     exchanged by an MCP bridge, is refused before the person's first portal sign-in (403
-#     SubjectNotSignedIn, no credential written) and exchanged after it: for the person, acted by the
-#     bridge, for the MCP audience; an audience the bridge may not ask for is refused (400 InvalidTarget);
+#   - the IDE sign-in (authn /delegate, the realm chart's ideClient, the MCP bridge's own authn mapping
+#     from its chart): the IDE's Keycloak access token, exchanged by the bridge, is refused before the
+#     person's first portal sign-in (403 SubjectNotSignedIn, no credential written) and exchanged after
+#     it: for the person, acted by the bridge as its mapping's principal, for the audience the mapping
+#     allows (agentiko); asking for the MCP audience instead is refused (400 InvalidTarget);
 #   - deleting a request removes it and keeps the Keycloak user;
 #   - the SMTP sink down -> Ready EmailFailed (HTTP 500), phase UserCreated, the failure counter;
 #     the sink back -> the email is queued and arrives, one user only.
@@ -51,6 +54,7 @@ set -uo pipefail
 : "${EXPECT_CONTEXT:?the context this run may write to}"
 : "${IMAGE:?ghcr.io/...:<tag>@sha256:<digest>}"
 : "${REALM_RENDERED:?helm template output of krateo-keycloak-realm}"
+: "${BRIDGE_RENDERED:?helm template output of agentiko-mcp-server (auth.mode=exchange)}"
 # CLIENT_ROLES and the client itself come from the realm chart (REALM_RENDERED, step 3).
 case "$IMAGE" in *@sha256:*) ;; *) echo "IMAGE must be pinned by digest"; exit 2;; esac
 ctx=$(kubectl config current-context 2>/dev/null || true)
@@ -1052,8 +1056,25 @@ oidc_code() {
 # code for an access token at Keycloak's token endpoint. An MCP bridge, mapped in authn as an agent
 # allowed to exchange this realm's access tokens for MCP_AUD, then calls /delegate with its own
 # projected ServiceAccount token. Tokens live in shell variables and 0600 files only, never in argv.
+# The bridge and its mapping are agentiko-mcp-server's own (BRIDGE_RENDERED): what is asked for and
+# expected (its name, principal, the one audience it may ask for) is read from that mapping.
 IDE_REDIR=http://127.0.0.1:53682/callback
-BRIDGE=e2e-mcp-bridge
+python3 -I - "$BRIDGE_RENDERED" "$W/bridge-mapping.json" "$W/bridge-sa.json" <<'BPY'
+import json, sys, yaml
+docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
+m = [d for d in docs if d["apiVersion"].startswith("serviceaccount.authn.krateo.io/") and d["kind"] == "ServiceAccount"]
+assert len(m) == 1, "BRIDGE_RENDERED must render exactly one authn ServiceAccount mapping (auth.mode=exchange)"
+ref = m[0]["spec"]["serviceAccountRef"]
+sa = [d for d in docs if d["apiVersion"] == "v1" and d["kind"] == "ServiceAccount" and d["metadata"]["name"] == ref["name"]]
+assert len(sa) == 1, "BRIDGE_RENDERED must render the ServiceAccount its mapping names"
+json.dump(m[0], open(sys.argv[2], "w")); json.dump(sa[0], open(sys.argv[3], "w"))
+BPY
+[ $? -eq 0 ] && pass "agentiko-mcp-server's chart renders its authn mapping and ServiceAccount" || fail "BRIDGE_RENDERED"
+BRIDGE=$(jq -r .metadata.name "$W/bridge-mapping.json")
+BRIDGE_PRINCIPAL=$(jq -r '.spec.principal // "service"' "$W/bridge-mapping.json")
+ISSUED_AUD=$(jq -r '.spec.delegation.audiences | if length == 1 then .[0] else error("want exactly one audience") end' "$W/bridge-mapping.json")
+expect "$(jq -r --arg a "$MCP_AUD" '[.spec.delegation.allowed, (.spec.delegation.subjectTokens == [{"oidcConfig": "keycloak", "audiences": [$a]}]), (.spec.serviceAccountRef.namespace == .metadata.namespace)] | @tsv' "$W/bridge-mapping.json")" \
+  "$(printf 'true\ttrue\ttrue')" "the bridge's mapping exchanges only the keycloak OIDCConfig's tokens for $MCP_AUD, its ServiceAccount in authn's namespace"
 ide_token() { # ide_token <user> <password> <jar tag>: sets IDE_AT ("" on failure)
   local ver
   IDE_AT=""
@@ -1083,34 +1104,14 @@ realm_client "$IDE_CLIENT_ID" > "$W/ide-client.json"
 expect "$(jq -r --arg a "$MCP_AUD" '[.publicClient, ([.protocolMappers[]? | select(.protocolMapper=="oidc-audience-mapper") | .config["included.custom.audience"]] == [$a])] | @tsv' "$W/ide-client.json")" \
   "$(printf 'true\ttrue')" "the realm chart's IDE client is public and carries exactly the MCP audience $MCP_AUD"
 A -X POST "$KC/admin/realms/krateo/clients" -d @"$W/ide-client.json" -o /dev/null && pass "the realm chart's IDE client is created" || fail "IDE client"
-kubectl -n krateo-system create serviceaccount "$BRIDGE" >/dev/null && pass "the MCP bridge's ServiceAccount $BRIDGE" || fail "ServiceAccount $BRIDGE"
-kubectl apply -f - >/dev/null <<EOF
-apiVersion: serviceaccount.authn.krateo.io/v1alpha1
-kind: ServiceAccount
-metadata:
-  name: $BRIDGE
-  namespace: krateo-system
-spec:
-  serviceAccountRef:
-    namespace: krateo-system
-    name: $BRIDGE
-  principal: agent
-  delegation:
-    allowed: true
-    subjectTokens:
-      - oidcConfig: keycloak
-        audiences:
-          - $MCP_AUD
-    audiences:
-      - $MCP_AUD
-EOF
-[ $? -eq 0 ] && pass "authn maps $BRIDGE: an agent that may exchange the keycloak OIDCConfig's access tokens for $MCP_AUD" || fail "authn mapping $BRIDGE"
+kubectl apply -f "$W/bridge-sa.json" >/dev/null && pass "the bridge's ServiceAccount $BRIDGE (from its chart)" || fail "ServiceAccount $BRIDGE"
+kubectl apply -f "$W/bridge-mapping.json" >/dev/null && pass "authn maps $BRIDGE (from its chart): principal $BRIDGE_PRINCIPAL, may ask for $ISSUED_AUD" || fail "authn mapping $BRIDGE"
 # Before the first portal sign-in: the person is real and in tenants, the token is valid, and yet
 # no credential says the name is theirs, so authn refuses the exchange (the claim-first rule).
 ide_token "$J" "$JPW" pre && pass "the IDE gets a Keycloak access token for $J (krateo-ide, code + PKCE)" || fail "no IDE access token for $J: $(grep -oE '(kc-feedback-text|input-error)[^>]*>[^<]+' "$BD" | head -1)"
 expect "$(printf %s "$IDE_AT" | jwt_claims | jq -r --arg a "$MCP_AUD" '[((.aud | if type == "array" then . else [.] end) | index($a) != null), .typ] | @tsv')" \
   "$(printf 'true\tBearer')" "the IDE's token is a Keycloak access token for $MCP_AUD"
-delegate "$IDE_AT" "$MCP_AUD"
+delegate "$IDE_AT" "$ISSUED_AUD"
 expect "$DCODE/$(jq -r '.details.causes[0].reason // empty' "$W/delegate.json")" "403/SubjectNotSignedIn" "/delegate refuses $J before the first portal sign-in: 403 SubjectNotSignedIn"
 expect "$(kubectl -n krateo-system get secret "$J-clientconfig" -o name 2>/dev/null)" "" "the refused exchange wrote no credential for $J"
 
@@ -1136,15 +1137,16 @@ waitFor 90 sh -c "[ \"\$(kubectl -n $NS get accessrequest $RJ -o jsonpath='{.sta
 step "15c. the IDE sign-in after the first portal sign-in: /delegate exchanges the IDE's token for the person"
 ide_token "$J" "$JPW" post && pass "the IDE gets a fresh Keycloak access token for $J" || fail "no IDE access token for $J after the portal sign-in"
 unset JPW
-delegate "$IDE_AT" "$MCP_AUD"
+delegate "$IDE_AT" "$ISSUED_AUD"
 expect "$DCODE" 200 "/delegate exchanges the IDE's token for $J"
 DCLAIMS=$(jq -r '.access_token // empty' "$W/delegate.json" | jwt_claims 2>/dev/null)
-expect "$(jq -r '[.username, ((.groups // []) | index("tenants") != null), .act.sub, .act.principal, (.aud | if type == "array" then join(",") else . end)] | @tsv' <<<"$DCLAIMS")" \
-  "$(printf '%s\ttrue\t%s\tagent\t%s' "$J" "$BRIDGE" "$MCP_AUD")" "the token is for $J (group tenants), acted by $BRIDGE as an agent, for $MCP_AUD"
+expect "$(jq -r --arg u "$J" --arg i "$J_ID" '[(.sub == $u or .sub == $i), .username, ((.groups // []) | index("tenants") != null), .act.sub, .act.principal, (.aud | if type == "array" then join(",") else . end)] | @tsv' <<<"$DCLAIMS")" \
+  "$(printf 'true\t%s\ttrue\t%s\t%s\t%s' "$J" "$BRIDGE" "$BRIDGE_PRINCIPAL" "$ISSUED_AUD")" "the token is for $J (sub, group tenants), acted by $BRIDGE as a $BRIDGE_PRINCIPAL, for $ISSUED_AUD"
 expect "$(jq -r '[.token_type, (.expires_in > 0 and .expires_in <= 900)] | @tsv' "$W/delegate.json")" "$(printf 'Bearer\ttrue')" "a Bearer token living at most 15 minutes"
-# Negative control: the same valid token and person, an audience the bridge may not ask for.
-delegate "$IDE_AT" https://other.example.com/mcp
-expect "$DCODE/$(jq -r '.details.causes[0].reason // empty' "$W/delegate.json")" "400/InvalidTarget" "control: an audience outside the bridge's mapping is refused (400 InvalidTarget)"
+# Negative control: the same valid token and person, asking for the MCP audience (the subject
+# token's, not one the mapping allows to be issued).
+delegate "$IDE_AT" "$MCP_AUD"
+expect "$DCODE/$(jq -r '.details.causes[0].reason // empty' "$W/delegate.json")" "400/InvalidTarget" "control: asking for $MCP_AUD (outside the mapping's audiences) is refused (400 InvalidTarget)"
 rm -f "$W/delegate.json"; unset IDE_AT DCLAIMS
 
 step "15b. allowedGroups is enforced: a realm user in no admitted group is refused at sign-in"
