@@ -26,7 +26,8 @@
 #   - approve -> Keycloak user (enabled, email not verified) in group tenants -> the
 #     execute-actions email ARRIVES at the SMTP sink; resend sends another;
 #   - Conflict at approval for a name taken after it was chosen (a Keycloak user, authn's
-#     name_claimed and name_bound) with nothing written;
+#     name_claimed, name_provisioned for a basic User and for a ServiceAccount mapping, and
+#     name_bound) with nothing written;
 #   - rejection writes nothing to Keycloak; HubSpot unreachable never blocks;
 #   - deleting a request removes it and keeps the Keycloak user;
 #   - the SMTP sink down -> Ready EmailFailed (HTTP 500), phase UserCreated, the failure counter;
@@ -265,6 +266,43 @@ done
 # RoleBinding naming the User binds it.
 take_claimed() { kubectl -n krateo-system create secret generic "$1-clientconfig" --from-literal=e2e=held >/dev/null && kubectl -n krateo-system annotate secret "$1-clientconfig" authn.krateo.io/claim=e2e-identity >/dev/null; }
 take_bound() { kubectl -n default create rolebinding "e2e-bound-$1" --clusterrole=view --user="$1" >/dev/null; }
+# A name PROVISIONED in authn (name_provisioned): a basic User, or a ServiceAccount mapping, named
+# exactly the username in authn's namespace. authn checks only that the object exists (a Get by
+# name); it never resolves the password Secret or the referenced ServiceAccount, so neither is
+# created. Each stands for a user who has NEVER signed in, which is the case to pin: authn answers
+# in a fixed order (reserved, invalid, the <name>-clientconfig Secret, provisioned, bound), so a
+# basic User who HAS signed in reads name_claimed (take_claimed covers that). On a live cluster
+# (krateo-057: every admin is a basic User) both mean the same thing to a requester: that name is
+# someone else's.
+take_provisioned_user() { kubectl apply -f - >/dev/null <<EOF
+apiVersion: basic.authn.krateo.io/v1alpha1
+kind: User
+metadata:
+  name: $1
+  namespace: krateo-system
+spec:
+  displayName: e2e $1
+  avatarURL: https://e2e.example.invalid/avatar.png
+  passwordRef:
+    name: e2e-no-such-secret
+    namespace: krateo-system
+    key: password
+EOF
+}
+take_provisioned_sa() { kubectl apply -f - >/dev/null <<EOF
+apiVersion: serviceaccount.authn.krateo.io/v1alpha1
+kind: ServiceAccount
+metadata:
+  name: $1
+  namespace: krateo-system
+spec:
+  serviceAccountRef:
+    name: e2e-no-such-serviceaccount
+    namespace: krateo-system
+EOF
+}
+# Never signed in: no <name>-clientconfig, so authn's answer can only be name_provisioned.
+never_signed_in() { kubectl -n krateo-system get secret "$1-clientconfig" >/dev/null 2>&1 && echo signed-in || echo never; }
 # authn refusing the controller (its mapping's spec.usernameCheck.allowed false: 403
 # UsernameCheckNotAllowed), and authn not answering (scaled to zero: unreachable).
 MAPPING="-n krateo-system serviceaccounts.serviceaccount.authn.krateo.io identity-lifecycle-controller"
@@ -539,7 +577,10 @@ expect "$(kubectl -n $NS get accessrequestsubmission $SUBN -o jsonpath='{.status
 # Taken in each of the ways the page must not tell apart.
 A -X POST "$KC/admin/realms/krateo/users" -d '{"username":"e2ekc","enabled":true,"email":"kc@e2e.example.invalid","firstName":"K","lastName":"C"}'
 take_claimed e2eheld
-for u in e2ekc e2eheld; do
+take_provisioned_user e2ebasic
+take_provisioned_sa e2esamap
+expect "$(never_signed_in e2ebasic)/$(never_signed_in e2esamap)" never/never "the provisioned names have never signed in (no -clientconfig): authn can only answer name_provisioned"
+for u in e2ekc e2eheld e2ebasic e2esamap; do
   expect "$(ask username-checks $SUBN "$TOK" $u)" unavailable "check of $u (taken): unavailable"
 done
 # One request, one answer; the ticket is gone once its answer is served (read once).
@@ -644,23 +685,30 @@ expect "$(kcusers e2eada)" 1 "still one Keycloak user named e2eada"
 step "10. Conflict at approval: names taken after they were chosen; each case writes nothing"
 # Chosen while available (the confirmation page's check), then taken before the approval: the
 # approval checks again, fail closed.
-for u in e2etaken e2ecc e2erb e2ecrb; do file "$u@e2e.example.invalid" "$u"; done
+for u in e2etaken e2ecc e2erb e2ecrb e2ecbu e2ecsa; do file "$u@e2e.example.invalid" "$u"; done
 A -X POST "$KC/admin/realms/krateo/users" -d '{"username":"e2etaken","enabled":true,"email":"other@e2e.example.invalid","firstName":"O","lastName":"T"}'
 take_claimed e2ecc # authn's verdict: an identity already holds the name (name_claimed)
 # Bindings are authn's verdict (name_bound: it lists every binding, uncached); the controller
 # reads none of its own.
 take_bound e2erb
 kubectl create clusterrolebinding e2e-bound-e2ecrb --clusterrole=view --user=e2ecrb >/dev/null
-for u in e2etaken e2ecc e2erb e2ecrb; do decide "$(arname "$u@e2e.example.invalid")" Approved >/dev/null; done
-for u in e2etaken e2ecc e2erb e2ecrb; do
+# Provisioned after it was chosen: a basic User and a ServiceAccount mapping that never signed in.
+take_provisioned_user e2ecbu
+take_provisioned_sa e2ecsa
+expect "$(never_signed_in e2ecbu)/$(never_signed_in e2ecsa)" never/never "e2ecbu, e2ecsa have never signed in (no -clientconfig)"
+for u in e2etaken e2ecc e2erb e2ecrb e2ecbu e2ecsa; do decide "$(arname "$u@e2e.example.invalid")" Approved >/dev/null; done
+for u in e2etaken e2ecc e2erb e2ecrb e2ecbu e2ecsa; do
   r=$(arname "$u@e2e.example.invalid")
   waitFor 60 sh -c "[ \"\$(kubectl -n $NS get accessrequest $r -o jsonpath='{.status.phase}')\" = Conflict ]" \
     && pass "$u: Conflict ($(ready_reason "$r"))" || fail "$u: phase $(ar "$r" '{.status.phase}')"
   expect "$(kcmails "$u@e2e.example.invalid")" 0 "$u: no set-password email"
 done
-expect "$(kcusers e2ecc)$(kcusers e2erb)$(kcusers e2ecrb)" "000" "no Keycloak user created for a conflict"
+expect "$(kcusers e2ecc)$(kcusers e2erb)$(kcusers e2ecrb)$(kcusers e2ecbu)$(kcusers e2ecsa)" "00000" "no Keycloak user created for a conflict"
 expect "$(kcusers e2etaken)" 1 "the existing e2etaken user untouched (still one)"
 expect "$(ar "$(arname e2ecc@e2e.example.invalid)" '{.status.conditions[?(@.type=="Ready")].message}' | grep -o 'name_claimed')" "name_claimed" "e2ecc: the Conflict names authn's reason"
+for u in e2ecbu e2ecsa; do
+  expect "$(ar "$(arname "$u@e2e.example.invalid")" '{.status.conditions[?(@.type=="Ready")].message}' | grep -o 'name_provisioned')" "name_provisioned" "$u: the Conflict names authn's reason (name_provisioned, not claimed)"
+done
 
 step "10b. the username check fails closed, visibly"
 expect "$(kubectl -n krateo-system logs deploy/authn 2>/dev/null | grep -c '"username checked"' | awk '{print ($1>0)?"yes":"no"}')" yes "authn answered the controller's checks (its identity-free log line)"
