@@ -29,6 +29,9 @@
 #     name_claimed, name_provisioned for a basic User and for a ServiceAccount mapping, and
 #     name_bound) with nothing written;
 #   - rejection writes nothing to Keycloak; HubSpot unreachable never blocks;
+#   - authn's OIDCConfig allowedGroups is enforced: a realm user in no admitted group signs in to
+#     Keycloak but is refused by authn (403 GroupNotAllowed, no credential), and is admitted once in
+#     tenants;
 #   - deleting a request removes it and keeps the Keycloak user;
 #   - the SMTP sink down -> Ready EmailFailed (HTTP 500), phase UserCreated, the failure counter;
 #     the sink back -> the email is queued and arrives, one user only.
@@ -996,21 +999,27 @@ pf krateo-system svc/authn 18192 8082
 waitFor 30 curl -sf -o /dev/null http://localhost:18192/strategies || fail "authn public port-forward"
 AURL=$(curl -sf http://localhost:18192/strategies | jq -r '.[] | select(.kind=="oidc" and .name=="keycloak") | .extensions.authCodeURL')
 [ -n "$AURL" ] && pass "authn advertises the keycloak sign-in" || fail "no oidc strategy keycloak on authn"
-VER=$(openssl rand -base64 48 | tr -d '=+/\n' | cut -c1-64)
-CH=$(printf %s "$VER" | openssl dgst -sha256 -binary | openssl base64 -A | tr '+/' '-_' | tr -d '=')
-case "$AURL" in *code_challenge=*) ;; *) AURL="$AURL&code_challenge=$CH&code_challenge_method=S256";; esac
-JAR2=$W/jar-login; CODE=""
-kcb -b "$JAR2" -c "$JAR2" -D "$HD" -o "$BD" "$AURL"
-for _ in $(seq 1 8); do
-  loc=$(sed -nE 's/^[Ll]ocation: (.*)$/\1/p' "$HD" | tr -d '\r')
-  if [ -n "$loc" ]; then
-    case "$loc" in "$REDIR"*|https://cmp.example.com/*) CODE=$(sed -nE 's/.*[?&]code=([^&]*).*/\1/p' <<<"$loc"); break;; esac
-    kcb -b "$JAR2" -c "$JAR2" -D "$HD" -o "$BD" "$loc"; continue
-  fi
-  act=$(grep -oE '<form[^>]*action="[^"]*"' "$BD" | head -1 | sed -E 's/.*action="([^"]*)".*/\1/; s/&amp;/\&/g')
-  grep -q 'name="password"' "$BD" || break
-  printf 'username=%s&password=%s&credentialId=' "$J" "$JPW" | kcb -b "$JAR2" -c "$JAR2" -D "$HD" -o "$BD" --data-binary @- "$act"
-done
+# The portal's sign-in for <user> with the password in $2: authn's authorize URL + a fresh PKCE
+# challenge, Keycloak's login form followed like a browser, then the code. Sets CODE and VER.
+oidc_code() {
+  local u=$1 pw=$2 url=$AURL jar=$W/jar-login-$1 loc act ch
+  VER=$(openssl rand -base64 48 | tr -d '=+/\n' | cut -c1-64)
+  ch=$(printf %s "$VER" | openssl dgst -sha256 -binary | openssl base64 -A | tr '+/' '-_' | tr -d '=')
+  case "$url" in *code_challenge=*) ;; *) url="$url&code_challenge=$ch&code_challenge_method=S256";; esac
+  CODE=""
+  kcb -b "$jar" -c "$jar" -D "$HD" -o "$BD" "$url"
+  for _ in $(seq 1 8); do
+    loc=$(sed -nE 's/^[Ll]ocation: (.*)$/\1/p' "$HD" | tr -d '\r')
+    if [ -n "$loc" ]; then
+      case "$loc" in "$REDIR"*|https://cmp.example.com/*) CODE=$(sed -nE 's/.*[?&]code=([^&]*).*/\1/p' <<<"$loc"); break;; esac
+      kcb -b "$jar" -c "$jar" -D "$HD" -o "$BD" "$loc"; continue
+    fi
+    act=$(grep -oE '<form[^>]*action="[^"]*"' "$BD" | head -1 | sed -E 's/.*action="([^"]*)".*/\1/; s/&amp;/\&/g')
+    grep -q 'name="password"' "$BD" || break
+    printf 'username=%s&password=%s&credentialId=' "$u" "$pw" | kcb -b "$jar" -c "$jar" -D "$HD" -o "$BD" --data-binary @- "$act"
+  done
+}
+oidc_code "$J" "$JPW"
 [ -n "$CODE" ] && pass "Keycloak signed the user in and returned a code" || fail "no code from Keycloak: $(grep -oE '(kc-feedback-text|input-error)[^>]*>[^<]+' "$BD" | head -1)"
 LST=$(curl -s -o "$W/login.json" -w '%{http_code}' -H "X-Auth-Code: $CODE" -H "X-Code-Verifier: $VER" "http://localhost:18192/oidc/login?name=keycloak")
 expect "$LST" 200 "authn accepts the sign-in (code + PKCE verifier)"
@@ -1029,6 +1038,35 @@ waitFor 30 tenant_objects && pass "the tenant's Role, LimitRange and ResourceQuo
   || fail "the tenant's objects: $(kubectl -n "tenant-$J" get role,limitrange,resourcequota --no-headers 2>&1 | awk '{print $1}' | tr '\n' ' ')"
 waitFor 90 sh -c "[ \"\$(kubectl -n $NS get accessrequest $RJ -o jsonpath='{.status.phase}')\" = Onboarded ]" \
   && pass "the request is Onboarded: authn says the name's claim is THIS user's (issuer + Keycloak id)" || fail "phase after the sign-in: $(ar "$RJ" '{.status.phase}')"
+
+step "15b. allowedGroups is enforced: a realm user in no admitted group is refused at sign-in"
+# The OIDCConfig above admits [tenants, platform-admins] (krateo-057's decided shape). A realm group
+# outside that list must not reach a credential, whatever else the user can do in Keycloak. The user
+# is made by the admin API, NOT by the joiner: the subject here is authn's filter, and the joiner
+# only ever puts users in `group` (tenants). The positive control is the same user admitted once
+# moved into tenants, so the refusal is proven to be about the group and nothing else.
+O=e2eoutsider; OPW="$(openssl rand -hex 12)Aa1!"
+A -X POST "$KC/admin/realms/krateo/groups" -d '{"name":"e2e-outsider"}' -o /dev/null && pass "a realm group outside allowedGroups (e2e-outsider)" || fail "group e2e-outsider"
+OG=$(A "$KC/admin/realms/krateo/groups?search=e2e-outsider&exact=true" | jq -r '.[] | select(.name=="e2e-outsider") | .id')
+A -X POST "$KC/admin/realms/krateo/users" -d "{\"username\":\"$O\",\"enabled\":true,\"emailVerified\":true,\"email\":\"outsider@e2e.example.invalid\",\"firstName\":\"O\",\"lastName\":\"S\"}" -o /dev/null
+O_ID=$(kcuser "$O")
+( umask 077; jq -n --arg v "$OPW" '{type:"password",value:$v,temporary:false}' > "$W/opw.json" )
+A -X PUT "$KC/admin/realms/krateo/users/$O_ID/reset-password" -d @"$W/opw.json" -o /dev/null; rm -f "$W/opw.json"
+A -X PUT "$KC/admin/realms/krateo/users/$O_ID/groups/$OG" -o /dev/null
+expect "$(A "$KC/admin/realms/krateo/users/$O_ID/groups" | jq -r '[.[].name] | join(",")')" "e2e-outsider" "$O is in e2e-outsider only"
+oidc_code "$O" "$OPW"
+[ -n "$CODE" ] && pass "Keycloak signs $O in (Keycloak itself has no group filter)" || fail "no code from Keycloak for $O"
+LST=$(curl -s -o "$W/login-o.json" -w '%{http_code}' -H "X-Auth-Code: $CODE" -H "X-Code-Verifier: $VER" "http://localhost:18192/oidc/login?name=keycloak")
+expect "$LST/$(jq -r '.details.causes[0].reason // empty' "$W/login-o.json")" "403/GroupNotAllowed" "authn refuses $O: 403 GroupNotAllowed"
+expect "$(kubectl -n krateo-system get secret "$O-clientconfig" -o name 2>/dev/null)" "" "no credential for $O"
+# Control: the same user, moved into tenants, is admitted.
+TG=$(A "$KC/admin/realms/krateo/groups?search=tenants&exact=true" | jq -r '.[] | select(.name=="tenants") | .id')
+A -X DELETE "$KC/admin/realms/krateo/users/$O_ID/groups/$OG" -o /dev/null
+A -X PUT "$KC/admin/realms/krateo/users/$O_ID/groups/$TG" -o /dev/null
+oidc_code "$O" "$OPW"
+LST=$(curl -s -o "$W/login-o2.json" -w '%{http_code}' -H "X-Auth-Code: $CODE" -H "X-Code-Verifier: $VER" "http://localhost:18192/oidc/login?name=keycloak")
+expect "$LST" 200 "control: $O in tenants is admitted (the refusal was the group, nothing else)"
+unset OPW
 fi
 
 echo
