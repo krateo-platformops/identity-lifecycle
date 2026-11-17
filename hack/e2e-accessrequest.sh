@@ -48,7 +48,9 @@
 #     the same person (tenants) is refused (403 GroupNotAllowed) while the bridge's still admits;
 #     two audiences in one request (400 InvalidRequestBody), a mapping listing only another issuer
 #     and one with no subjectTokens (403 DelegationNotAllowed), and the delegated token re-offered
-#     as the subject are refused, none issuing a token;
+#     as the subject are refused, none issuing a token; offered as a JWT subject (authn's own keys)
+#     the bridge's delegated token is refused for depth (403 DelegationTooDeep, maxDepth 1), while a
+#     mapping allowing depth 2 accepts it and nests the actors (act.act);
 #   - deleting a request removes it and keeps the Keycloak user;
 #   - the SMTP sink down -> Ready EmailFailed (HTTP 500), phase UserCreated, the failure counter;
 #     the sink back -> the email is queued and arrives, one user only.
@@ -1096,11 +1098,11 @@ ide_token() { # ide_token <user> <password> <jar tag>: sets IDE_AT ("" on failur
   [ -n "$IDE_AT" ]
 }
 jwt_claims() { python3 -I -c 'import sys,json,base64; p=sys.stdin.read().strip().split(".")[1]; print(json.dumps(json.loads(base64.urlsafe_b64decode(p+"="*(-len(p)%4)))))'; }
-delegate() { # delegate <access token> [audience]: the bridge's exchange (as $DELEGATE_SA if set); sets DCODE, the body in $W/delegate.json
+delegate() { # delegate <access token> [audience]: the bridge's exchange (as $DELEGATE_SA if set); sets DCODE, the body in $W/delegate.json; $DELEGATE_STT overrides the subject_token_type
   ( umask 077
     printf 'Authorization: Bearer %s\n' "$(kubectl -n krateo-system create token "${DELEGATE_SA:-$BRIDGE}" --audience authn --duration 10m)" > "$W/delegate-hdr"
     printf 'grant_type=%s&subject_token_type=%s&subject_token=%s' urn:ietf:params:oauth:grant-type:token-exchange \
-      urn:ietf:params:oauth:token-type:access_token "$1" > "$W/delegate-form"
+      "${DELEGATE_STT:-urn:ietf:params:oauth:token-type:access_token}" "$1" > "$W/delegate-form"
     [ -n "${2:-}" ] && printf '&audience=%s' "$(jq -rn --arg u "$2" '$u|@uri')" >> "$W/delegate-form"
     [ -n "${DELEGATE_EXTRA:-}" ] && printf '%s' "$DELEGATE_EXTRA" >> "$W/delegate-form" )
   DCODE=$(curl -s -o "$W/delegate.json" -w '%{http_code}' -H @"$W/delegate-hdr" -H 'Content-Type: application/x-www-form-urlencoded' \
@@ -1233,10 +1235,30 @@ refuse_as "$NS0" "403/DelegationNotAllowed" "a mapping with an empty subjectToke
 # cause, it must be refused with no token: the bridge's maxDepth is 1. The cause is recorded, not assumed.
 DTOK=$(cat "$W/delegated-token"); rm -f "$W/delegated-token"
 expect "$(printf %s "$DTOK" | jwt_claims | jq -r '.act.sub')" "$BRIDGE" "precondition: the re-offered token is the delegated one (act.sub $BRIDGE)"
-delegate "$DTOK" "$ISSUED_AUD"; unset DTOK
+delegate "$DTOK" "$ISSUED_AUD"
 CHAIN="$DCODE/$(jq -r '.details.causes[0].reason // empty' "$W/delegate.json")"
 case "$CHAIN" in 200/*) fail "a delegated token re-offered as the subject was EXCHANGED ($CHAIN)";; *) pass "a delegated token re-offered as the subject is refused ($CHAIN)";; esac
 expect "$(jq -r '.access_token // empty' "$W/delegate.json")" "" "re-offered delegated token: no token issued"
+# That refusal is the identity-provider path: subject_token_type access_token matches the issuer against
+# subjectTokens (authn delegate.go:185). As a JWT the same token is verified against authn's OWN keys and
+# the depth check runs: chainDepth > min(maxDepth, MaxActorDepth) -> 403 DelegationTooDeep. The bridge's
+# mapping (its chart) sets maxDepth 1, so it must not be able to chain on its own delegated token.
+JWT_STT=urn:ietf:params:oauth:token-type:jwt
+expect "$(jq -r '.spec.delegation.maxDepth' "$W/bridge-mapping.json")" "1" "precondition: the bridge's mapping (its chart) allows delegation depth 1"
+DELEGATE_STT=$JWT_STT delegate "$DTOK" "$ISSUED_AUD"
+expect "$DCODE/$(jq -r '.details.causes[0].reason // empty' "$W/delegate.json")" "403/DelegationTooDeep" "the bridge cannot chain: its own delegated token as a JWT subject is refused (403 DelegationTooDeep)"
+expect "$(jq -r '.access_token // empty' "$W/delegate.json")" "" "chained exchange beyond maxDepth: no token issued"
+# Positive control: a test-only mapping equal to the bridge's but maxDepth 2 accepts the same request,
+# so the 403 above is the depth and nothing else; its token nests the actors (act.act).
+D2=e2e-delegate-depth2
+testmap "$D2" '.delegation.maxDepth = 2'
+for _ in $(seq 1 10); do DELEGATE_SA=$D2 DELEGATE_STT=$JWT_STT delegate "$DTOK" "$ISSUED_AUD"; [ "$DCODE" = 200 ] && break; sleep 3; done
+expect "$DCODE" 200 "control: a mapping allowing depth 2 exchanges the same delegated token (the refusal was the depth)"
+expect "$(jq -r '.access_token // empty' "$W/delegate.json" | jwt_claims 2>/dev/null | jq -r '[.act.sub, .act.act.sub] | @tsv')" \
+  "$(printf '%s\t%s' "$D2" "$BRIDGE")" "the depth-2 token nests the actors: act.sub $D2, act.act.sub $BRIDGE"
+unset DTOK
+kubectl -n krateo-system delete serviceaccounts.serviceaccount.authn.krateo.io "$D2" --ignore-not-found >/dev/null
+kubectl -n krateo-system delete serviceaccount "$D2" --ignore-not-found >/dev/null
 for n in "$OI" "$NS0"; do
   kubectl -n krateo-system delete serviceaccounts.serviceaccount.authn.krateo.io "$n" --ignore-not-found >/dev/null
   kubectl -n krateo-system delete serviceaccount "$n" --ignore-not-found >/dev/null
