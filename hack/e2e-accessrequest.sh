@@ -42,7 +42,10 @@
 #     from its chart): the IDE's Keycloak access token, exchanged by the bridge, is refused before the
 #     person's first portal sign-in (403 SubjectNotSignedIn, no credential written) and exchanged after
 #     it: for the person, acted by the bridge as its mapping's principal, for the audience the mapping
-#     allows (agentiko); asking for the MCP audience instead is refused (400 InvalidTarget);
+#     allows (agentiko); asking for the MCP audience instead is refused (400 InvalidTarget); a
+#     subject token minted for another audience (the portal client's) is refused (401
+#     SubjectTokenInvalid); and through a mapping whose OIDCConfig admits only platform-admins
+#     the same person (tenants) is refused (403 GroupNotAllowed) while the bridge's still admits;
 #   - deleting a request removes it and keeps the Keycloak user;
 #   - the SMTP sink down -> Ready EmailFailed (HTTP 500), phase UserCreated, the failure counter;
 #     the sink back -> the email is queued and arrives, one user only.
@@ -1090,9 +1093,9 @@ ide_token() { # ide_token <user> <password> <jar tag>: sets IDE_AT ("" on failur
   [ -n "$IDE_AT" ]
 }
 jwt_claims() { python3 -I -c 'import sys,json,base64; p=sys.stdin.read().strip().split(".")[1]; print(json.dumps(json.loads(base64.urlsafe_b64decode(p+"="*(-len(p)%4)))))'; }
-delegate() { # delegate <access token> [audience]: the bridge's exchange; sets DCODE, the body in $W/delegate.json
+delegate() { # delegate <access token> [audience]: the bridge's exchange (as $DELEGATE_SA if set); sets DCODE, the body in $W/delegate.json
   ( umask 077
-    printf 'Authorization: Bearer %s\n' "$(kubectl -n krateo-system create token "$BRIDGE" --audience authn --duration 10m)" > "$W/delegate-hdr"
+    printf 'Authorization: Bearer %s\n' "$(kubectl -n krateo-system create token "${DELEGATE_SA:-$BRIDGE}" --audience authn --duration 10m)" > "$W/delegate-hdr"
     printf 'grant_type=%s&subject_token_type=%s&subject_token=%s' urn:ietf:params:oauth:grant-type:token-exchange \
       urn:ietf:params:oauth:token-type:access_token "$1" > "$W/delegate-form"
     [ -n "${2:-}" ] && printf '&audience=%s' "$(jq -rn --arg u "$2" '$u|@uri')" >> "$W/delegate-form" )
@@ -1136,7 +1139,6 @@ waitFor 90 sh -c "[ \"\$(kubectl -n $NS get accessrequest $RJ -o jsonpath='{.sta
 
 step "15c. the IDE sign-in after the first portal sign-in: /delegate exchanges the IDE's token for the person"
 ide_token "$J" "$JPW" post && pass "the IDE gets a fresh Keycloak access token for $J" || fail "no IDE access token for $J after the portal sign-in"
-unset JPW
 delegate "$IDE_AT" "$ISSUED_AUD"
 expect "$DCODE" 200 "/delegate exchanges the IDE's token for $J"
 DCLAIMS=$(jq -r '.access_token // empty' "$W/delegate.json" | jwt_claims 2>/dev/null)
@@ -1147,6 +1149,56 @@ expect "$(jq -r '[.token_type, (.expires_in > 0 and .expires_in <= 900)] | @tsv'
 # token's, not one the mapping allows to be issued).
 delegate "$IDE_AT" "$MCP_AUD"
 expect "$DCODE/$(jq -r '.details.causes[0].reason // empty' "$W/delegate.json")" "400/InvalidTarget" "control: asking for $MCP_AUD (outside the mapping's audiences) is refused (400 InvalidTarget)"
+# Refusal arm (authn asked): a subject token minted for ANOTHER audience. The same person, signed in,
+# through the portal client (krateo-portal: no MCP audience mapper), exchanged at Keycloak's token
+# endpoint like the portal's backend would. Precondition asserted, so the 401 is about the audience:
+# the token is a valid Keycloak access token for $J that does NOT carry $MCP_AUD.
+oidc_code "$J" "$JPW"
+PREDIR=$(sed -nE 's/.*[?&]redirect_uri=([^&]*).*/\1/p' <<<"$AURL")
+( umask 077; printf 'grant_type=authorization_code&client_id=%s&code=%s&redirect_uri=%s&code_verifier=%s' \
+    "$PORTAL_CLIENT_ID" "$CODE" "$PREDIR" "$VER" > "$W/portal-form" )
+PORTAL_AT=$(kcb --data-binary @"$W/portal-form" -H 'Content-Type: application/x-www-form-urlencoded' \
+  "http://$KCH/realms/krateo/protocol/openid-connect/token" | jq -r '.access_token // empty')
+rm -f "$W/portal-form"; unset JPW
+expect "$(printf %s "$PORTAL_AT" | jwt_claims | jq -r --arg a "$MCP_AUD" --arg u "$J" '[.preferred_username == $u, ((.aud // [] | if type == "array" then . else [.] end) | index($a) == null), .azp] | @tsv')" \
+  "$(printf 'true\ttrue\t%s' "$PORTAL_CLIENT_ID")" "precondition: a valid portal access token for $J that does not carry $MCP_AUD"
+delegate "$PORTAL_AT" "$ISSUED_AUD"
+expect "$DCODE/$(jq -r '.details.causes[0].reason // empty' "$W/delegate.json")" "401/SubjectTokenInvalid" "/delegate refuses a subject token minted for another audience: 401 SubjectTokenInvalid"
+expect "$(jq -r '.access_token // empty' "$W/delegate.json")" "" "the refused exchange issued no token"
+unset PORTAL_AT
+# Refusal arm (authn asked): GroupNotAllowed on /delegate comes from the OIDCConfig the mapping's
+# subjectTokens[].oidcConfig names (spec.allowedGroups), not from the mapping. So: a test-only
+# OIDCConfig identical to `keycloak` except allowedGroups [platform-admins] ($J is in tenants only),
+# and a test-only ServiceAccount + mapping identical to the bridge's except the name and that one
+# subjectTokens entry. The bridge's render and the real `keycloak` OIDCConfig are not touched, and
+# no portal sign-in is routed through the test OIDCConfig (its allowedGroups would gate that too).
+GC=e2e-delegate-groupcheck
+kubectl -n krateo-system get oidcconfigs.oidc.authn.krateo.io keycloak -o json \
+  | jq --arg n "$GC" '{apiVersion, kind, metadata: {name: $n, namespace: .metadata.namespace}, spec: (.spec | .allowedGroups = ["platform-admins"])}' \
+  | kubectl apply -f - >/dev/null && pass "a test-only OIDCConfig $GC: keycloak's, admitting only platform-admins" || fail "OIDCConfig $GC"
+jq --arg n "$GC" '.metadata = {name: $n, namespace: .metadata.namespace}' "$W/bridge-sa.json" | kubectl apply -f - >/dev/null \
+  && pass "a test-only ServiceAccount $GC" || fail "ServiceAccount $GC"
+jq --arg n "$GC" '.metadata = {name: $n, namespace: .metadata.namespace} | .spec.serviceAccountRef.name = $n
+    | .spec.delegation.subjectTokens = [.spec.delegation.subjectTokens[0] | .oidcConfig = $n]' "$W/bridge-mapping.json" > "$W/gc-mapping.json"
+expect "$(jq -S 'del(.metadata, .spec.serviceAccountRef.name, .spec.delegation.subjectTokens[0].oidcConfig)' "$W/gc-mapping.json")" \
+  "$(jq -S 'del(.metadata, .spec.serviceAccountRef.name, .spec.delegation.subjectTokens[0].oidcConfig)' "$W/bridge-mapping.json")" \
+  "the test mapping equals the bridge's apart from its name and the OIDCConfig it names"
+kubectl apply -f "$W/gc-mapping.json" >/dev/null && pass "authn maps $GC (the bridge's mapping, naming OIDCConfig $GC)" || fail "authn mapping $GC"
+# The step-15c IDE token is reused (still valid: minutes old). authn may need a moment to see the new
+# mapping, so retry for up to 30 s and judge the LAST answer: a persistent other refusal still fails.
+for _ in $(seq 1 10); do
+  DELEGATE_SA=$GC delegate "$IDE_AT" "$ISSUED_AUD"
+  [ "$DCODE/$(jq -r '.details.causes[0].reason // empty' "$W/delegate.json")" = "403/GroupNotAllowed" ] && break
+  sleep 3
+done
+expect "$DCODE/$(jq -r '.details.causes[0].reason // empty' "$W/delegate.json")" "403/GroupNotAllowed" "/delegate through a mapping whose OIDCConfig admits only platform-admins refuses $J (tenants): 403 GroupNotAllowed"
+expect "$(jq -r '.access_token // empty' "$W/delegate.json")" "" "the refused exchange issued no token"
+# Control on the same run: the real bridge, same token and person, is still admitted.
+delegate "$IDE_AT" "$ISSUED_AUD"
+expect "$DCODE" 200 "control: the bridge's own mapping still exchanges the same token (the refusal was the OIDCConfig's groups)"
+kubectl -n krateo-system delete serviceaccounts.serviceaccount.authn.krateo.io "$GC" --ignore-not-found >/dev/null
+kubectl -n krateo-system delete serviceaccount "$GC" --ignore-not-found >/dev/null
+kubectl -n krateo-system delete oidcconfigs.oidc.authn.krateo.io "$GC" --ignore-not-found >/dev/null
 rm -f "$W/delegate.json"; unset IDE_AT DCLAIMS
 
 step "15b. allowedGroups is enforced: a realm user in no admitted group is refused at sign-in"
