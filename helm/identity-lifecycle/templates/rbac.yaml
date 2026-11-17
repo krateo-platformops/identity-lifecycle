@@ -87,6 +87,46 @@ subjects:
     name: {{ include "identity-lifecycle.serviceAccountName" $ }}
     namespace: {{ $.Release.Namespace }}
 {{- end }}
+{{- /* Exactly the declared Secrets (identityProvider.secretRefs): one Role per namespace,
+     `get` restricted by resourceNames. Possible because the controller reads Secrets
+     straight from the API server (main.go: the cache is disabled for Secret), so no
+     list/watch is ever needed -- and resourceNames cannot restrict list/watch anyway. */}}
+{{- $refsByNs := dict }}
+{{- range .Values.identityProvider.secretRefs }}
+{{- $_ := set $refsByNs .namespace (append (get $refsByNs .namespace | default list) .name) }}
+{{- end }}
+{{- range $ns := keys $refsByNs | sortAlpha }}
+---
+# Identity-provider client Secret read, scoped to the named Secrets in one namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "identity-lifecycle.name" $ }}-idp-secret-refs
+  namespace: {{ $ns }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: {{ get $refsByNs $ns | uniq | sortAlpha | toJson }}
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "identity-lifecycle.name" $ }}-idp-secret-refs
+  namespace: {{ $ns }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "identity-lifecycle.name" $ }}-idp-secret-refs
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "identity-lifecycle.serviceAccountName" $ }}
+    namespace: {{ $.Release.Namespace }}
+{{- end }}
 {{- if .Values.controller.leaderElection }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1

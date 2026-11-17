@@ -96,6 +96,13 @@ jobs:
             --set 'identityProvider.secretNamespaces={krateo-system}' \
             --set 'identityResources[0].apiGroup=github.krateo.io' --set 'identityResources[0].resources={collaborators}' \
             | grep -q 'name: identity-lifecycle-idp-secrets'
+          # secretRefs: nothing by default; when set, `get` on exactly the named Secrets.
+          n=$(helm template t helm/identity-lifecycle | grep -c 'name: identity-lifecycle-idp-secret-refs' || true)
+          [ "$n" = 0 ] || { echo "::error::$n per-Secret grant object(s) rendered by default, want none"; exit 1; }
+          helm template t helm/identity-lifecycle --set-json 'identityProvider.secretRefs=[{"namespace":"krateo-system","name":"identity-lifecycle-idp"}]' \
+            | grep -q 'resourceNames: \["identity-lifecycle-idp"\]'
+          if helm template t helm/identity-lifecycle --set-json 'identityProvider.secretRefs=[{"namespace":"krateo-system"}]' >/dev/null 2>&1; then
+            echo "::error::a secretRefs entry without a name was accepted (it would grant nothing nameable)"; exit 1; fi
       - name: the audit actor comes from the downward API, and namespaces are get-only
         # Every audit record names the controller's ServiceAccount, read from the pod's own
         # fields; the preview key needs a get on Namespaces and nothing more.
