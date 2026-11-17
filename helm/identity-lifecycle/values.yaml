@@ -15,10 +15,20 @@ controller:
   maxReconcileRate: 5
   leaderElection: true
 
-# Namespaces holding identity-provider client Secrets (UserLifecycle and
-# GroupMembership spec.identityProvider.clientSecretRef). The controller is granted
-# `get secrets` ONLY in these namespaces, never cluster-wide.
+# Identity-provider client Secrets (UserLifecycle and GroupMembership
+# spec.identityProvider.clientSecretRef). The controller reads Secrets directly from the
+# API server (never through an informer cache), so a plain `get` is all it needs.
 identityProvider:
+  # PREFERRED: exactly these Secrets. Renders one Role per namespace whose rule names
+  # them in resourceNames, so the controller can `get` these and no other Secret there.
+  # Use this where the namespace holds other Secrets (e.g. krateo-system: the realm
+  # chart's identity-lifecycle-idp lives next to authn's TLS key and the admin token).
+  #   secretRefs:
+  #     - namespace: krateo-system
+  #       name: identity-lifecycle-idp
+  secretRefs: []
+  # BROAD: `get` on EVERY Secret in each of these namespaces. Only for a namespace that
+  # holds nothing but identity-provider client Secrets.
   secretNamespaces: []
 
 # Downstream identity custom resources the controller may de-provision

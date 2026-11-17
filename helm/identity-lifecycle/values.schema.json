@@ -40,9 +40,23 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "secretRefs": {
+          "type": "array",
+          "description": "Exactly these identity-provider client Secrets: `get` with resourceNames, one Role per namespace. Preferred over secretNamespaces.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["namespace", "name"],
+            "properties": {
+              "namespace": { "type": "string", "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", "maxLength": 63 },
+              "name": { "type": "string", "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$", "maxLength": 253 }
+            }
+          },
+          "uniqueItems": true
+        },
         "secretNamespaces": {
           "type": "array",
-          "description": "Namespaces holding identity-provider client Secrets; `get secrets` is granted only here.",
+          "description": "BROAD: `get` on every Secret in each of these namespaces. Prefer secretRefs where the namespace holds other Secrets.",
           "items": { "type": "string", "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", "maxLength": 63 },
           "uniqueItems": true
         }

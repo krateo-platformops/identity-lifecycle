@@ -110,7 +110,24 @@ Keycloak admin REST calls (one client-credentials token per pass):
   missing user or group, or a `404`, counts as done
 
 The client needs realm-management `view-users` and `manage-users`, the roles
-the `UserLifecycle` hook already uses. Changing `spec.identityProvider` (realm,
+the `UserLifecycle` hook already uses.
+
+**Reading the client Secret.** The controller reads `clientSecretRef` straight from
+the API server, so it needs `get` on that Secret and nothing else. Grant exactly it
+with the chart's `identityProvider.secretRefs` (one Role per namespace, `get` with
+`resourceNames`):
+
+```yaml
+identityProvider:
+  secretRefs:
+    - namespace: krateo-system
+      name: identity-lifecycle-idp   # the realm chart's identity-lifecycle client Secret
+```
+
+Without a grant every `GroupMembership` / `UserLifecycle` hook fails at connect with
+`secrets "<name>" is forbidden`. `identityProvider.secretNamespaces` grants `get` on
+EVERY Secret in a namespace; use it only for a namespace that holds nothing else
+(krateo-system holds authn's TLS key and the Keycloak admin token, among others). Changing `spec.identityProvider` (realm,
 base URL) of an existing `GroupMembership` does not remove the membership in
 the old realm: delete and recreate it instead.
 

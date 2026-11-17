@@ -214,8 +214,8 @@ func managerOptions(arOpts *option.AccessRequestOptions, syncPeriod time.Duratio
 		// Secrets are read directly from the API server, never through the informer
 		// cache: a cached Get would start a cluster-wide Secret watch. The only Secret
 		// read is the identity-provider client secret, so the controller needs nothing
-		// beyond `get secrets` in the namespaces that hold one (chart:
-		// identityProvider.secretNamespaces).
+		// beyond `get` on that Secret (chart: identityProvider.secretRefs, a Role with
+		// resourceNames; or the broad identityProvider.secretNamespaces).
 		Client: client.Options{
 			Cache: &client.CacheOptions{
 				DisableFor: []client.Object{&corev1.Secret{}},
