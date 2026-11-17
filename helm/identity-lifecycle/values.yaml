@@ -29,6 +29,9 @@ identityProvider:
   secretRefs: []
   # BROAD: `get` on EVERY Secret in each of these namespaces. Only for a namespace that
   # holds nothing but identity-provider client Secrets.
+  # The two are independent: setting both renders BOTH Roles, so migrating to secretRefs
+  # keeps the broad grant until secretNamespaces is removed (in the same change). Through
+  # the installer that removal needs an explicit unset, since an omitted key is preserved.
   secretNamespaces: []
 
 # Downstream identity custom resources the controller may de-provision

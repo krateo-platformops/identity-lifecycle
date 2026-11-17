@@ -127,7 +127,16 @@ identityProvider:
 Without a grant every `GroupMembership` / `UserLifecycle` hook fails at connect with
 `secrets "<name>" is forbidden`. `identityProvider.secretNamespaces` grants `get` on
 EVERY Secret in a namespace; use it only for a namespace that holds nothing else
-(krateo-system holds authn's TLS key and the Keycloak admin token, among others). Changing `spec.identityProvider` (realm,
+(krateo-system holds authn's TLS key and the Keycloak admin token, among others).
+
+**Migrating from `secretNamespaces` to `secretRefs`.** The two render independent Roles, so
+setting `secretRefs` alone *adds* the narrow grant and keeps the broad one. Remove
+`secretNamespaces` in the same change (through the installer, with an explicit unset: an omitted
+key is preserved by its merge), and check that the `<release>-idp-secrets` Role is gone and
+`<release>-idp-secret-refs` is present. The referenced Secret must already exist: a `secretRefs`
+entry naming a missing Secret applies cleanly and fails later, at read time, with NotFound.
+
+Changing `spec.identityProvider` (realm,
 base URL) of an existing `GroupMembership` does not remove the membership in
 the old realm: delete and recreate it instead.
 
