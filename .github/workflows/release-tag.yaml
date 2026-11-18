@@ -78,8 +78,21 @@ jobs:
           rm -rf "${tmp}"
           echo "yq verified and installed: $(yq --version)  (${arch}, sha256 ${sha})"
 
+      # krateo-blueprints/charts PUBLISHING.md rule 14: charts are pushed through the organisation's chart-push action.
+      # Its push.sh retries GHCR's tag read-after-write race (an accepted manifest PUT, then "sha256:<digest>: not
+      # found" on the tag step), and only that, onto the same digest, and sends the read-back's credentials on curl's
+      # stdin, never its command line. Locate mode: the action outputs push.sh's path, and the push runs it once per
+      # chart, after the registry login above.
+      - name: Locate the shared chart push
+        id: chart-push
+        uses: krateo-platformops/.github/.github/actions/chart-push@3ff640fd0dbef64c29b7a63a88b98da7f99e8052 # 1.0.1
+
       - name: Stamp, package and push every chart
         env:
+          CHART_PUSH: ${{ steps.chart-push.outputs.path }}
+          # push.sh reads each manifest back with these (on curl's stdin), after the registry login above.
+          REGISTRY_USERNAME: ${{ github.actor }}
+          REGISTRY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
           GIT_SHA: ${{ github.sha }}
           SRC_URL: ${{ github.server_url }}/${{ github.repository }}
           SRC_REF: ${{ github.ref_name }}
@@ -112,6 +125,6 @@ jobs:
             ' "$cf"
 
             helm package "$dir" --version "${VERSION}" --destination /tmp/pkg
-            helm push "/tmp/pkg/${name}-${VERSION}.tgz" "${OCI_REPO}"
+            bash "${CHART_PUSH}" "/tmp/pkg/${name}-${VERSION}.tgz" "${OCI_REPO}"
             echo "pushed ${name}:${VERSION}"
           done
