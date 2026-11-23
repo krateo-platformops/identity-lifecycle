@@ -1,0 +1,241 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.20.1
+    helm.sh/resource-policy: keep
+  name: agentregistrationcleanups.identity.krateo.io
+spec:
+  group: identity.krateo.io
+  names:
+    categories:
+    - identity
+    - krateo
+    kind: AgentRegistrationCleanup
+    listKind: AgentRegistrationCleanupList
+    plural: agentregistrationcleanups
+    singular: agentregistrationcleanup
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.mode
+      name: MODE
+      type: string
+    - jsonPath: .status.candidateCount
+      name: CANDIDATES
+      type: integer
+    - jsonPath: .status.lastCheckTime
+      name: CHECKED
+      type: date
+    - jsonPath: .status.conditions[?(@.type=='Ready')].status
+      name: READY
+      type: string
+    - jsonPath: .status.conditions[?(@.type=='Synced')].status
+      name: SYNCED
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: AGE
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          An AgentRegistrationCleanup lists the clients that registered themselves in
+          a Keycloak realm (dynamic client registration) and that no administrator
+          enabled within spec.after. It deletes nothing.
+
+          A client is listed when ALL of these hold: its CLIENT_REGISTER event is
+          older than spec.after and was recorded without a user (an anonymous
+          registration); the realm records no CLIENT_DELETE event for it; and the
+          realm records no admin event on it or beneath it. A registered client starts
+          disabled and cannot enable itself, so a client no administrator touched is
+          still disabled. One an administrator enabled, even if they disabled it
+          again later, is never listed.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              An AgentRegistrationCleanupSpec defines which self-registered clients of a
+              Keycloak realm count as never enabled, and what to do about them.
+            properties:
+              after:
+                default: 168h
+                description: |-
+                  After: how long after its registration a client that no administrator
+                  touched is listed. The realm must keep its user events longer than this.
+                type: string
+                x-kubernetes-validations:
+                - message: after must be at least 24h
+                  rule: duration(self) >= duration('24h')
+              identityProvider:
+                description: |-
+                  IdentityProvider: connection and credentials of the identity-provider
+                  admin API, the same shape as UserLifecycle spec.identityProvider. The
+                  client needs realm-management `view-events` ONLY: the rule reads events,
+                  never clients (`view-clients` would expose every client secret).
+                properties:
+                  baseURL:
+                    description: 'BaseURL: base URL of the identity provider (e.g.
+                      `https://sso.example.com`).'
+                    type: string
+                  clientID:
+                    description: |-
+                      ClientID: id of the service-account-enabled client used to call the
+                      provider admin API (client_credentials grant).
+                    type: string
+                  clientSecretRef:
+                    description: 'ClientSecretRef: reference to the secret key holding
+                      the client secret.'
+                    properties:
+                      key:
+                        description: The key to select.
+                        type: string
+                      name:
+                        description: Name of the referenced object.
+                        type: string
+                      namespace:
+                        description: Namespace of the referenced object.
+                        type: string
+                    required:
+                    - key
+                    - name
+                    - namespace
+                    type: object
+                  insecure:
+                    description: 'Insecure: skip TLS verification (useful with hand
+                      made SSL certs, default: false).'
+                    type: boolean
+                  realm:
+                    description: 'Realm: the realm the user belongs to.'
+                    type: string
+                  type:
+                    default: keycloak
+                    description: 'Type: the identity provider type. Only `keycloak`
+                      is supported.'
+                    enum:
+                    - keycloak
+                    type: string
+                required:
+                - baseURL
+                - clientID
+                - clientSecretRef
+                - realm
+                type: object
+              interval:
+                default: 1h
+                description: 'Interval: how often the realm is checked.'
+                type: string
+                x-kubernetes-validations:
+                - message: interval must be at least 5m
+                  rule: duration(self) >= duration('5m')
+              mode:
+                default: Report
+                description: |-
+                  Mode: what is done about the clients found. Only `Report` exists: they
+                  are listed in the status and in the log, and nothing is deleted.
+                enum:
+                - Report
+                type: string
+            required:
+            - identityProvider
+            type: object
+          status:
+            description: An AgentRegistrationCleanupStatus lists the last check's
+              findings.
+            properties:
+              candidateCount:
+                description: 'CandidateCount: how many never-enabled registrations
+                  were found.'
+                format: int32
+                type: integer
+              candidates:
+                description: 'Candidates: the never-enabled registrations, oldest
+                  first, at most 100.'
+                items:
+                  description: |-
+                    A Candidate is a self-registered client that no administrator enabled,
+                    changed or deleted.
+                  properties:
+                    clientId:
+                      description: 'ClientID: the client''s id in the realm.'
+                      type: string
+                    registeredAt:
+                      description: 'RegisteredAt: when the client registered itself.'
+                      format: date-time
+                      type: string
+                  required:
+                  - clientId
+                  - registeredAt
+                  type: object
+                maxItems: 100
+                type: array
+              conditions:
+                description: Conditions of the resource.
+                items:
+                  description: A Condition that may apply to a resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        LastTransitionTime is the last time this condition transitioned from one
+                        status to another.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        A Message containing details about this condition's last transition from
+                        one status to another, if any.
+                      type: string
+                    reason:
+                      description: A Reason for this condition's last transition from
+                        one status to another.
+                      type: string
+                    status:
+                      description: Status of this condition; is it currently True,
+                        False, or Unknown?
+                      type: string
+                    type:
+                      description: |-
+                        Type of this condition. At most one of each condition type may apply to
+                        a resource at any point in time.
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+              lastCheckTime:
+                description: 'LastCheckTime: when the realm was last checked.'
+                format: date-time
+                type: string
+              observedGeneration:
+                description: 'ObservedGeneration: the generation the last check answered
+                  for.'
+                format: int64
+                type: integer
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

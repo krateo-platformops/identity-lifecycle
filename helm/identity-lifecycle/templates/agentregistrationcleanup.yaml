@@ -1,0 +1,60 @@
+{{- with .Values.agentRegistrationCleanup }}
+{{- if .enabled }}
+{{- $kc := .keycloak }}
+{{- range $k, $v := dict "url" $kc.url "realm" $kc.realm "clientId" $kc.clientId "clientSecretRef.name" $kc.clientSecretRef.name "clientSecretRef.key" $kc.clientSecretRef.key }}
+{{- if not $v }}{{ fail (printf "agentRegistrationCleanup.keycloak.%s is required when agentRegistrationCleanup.enabled" $k) }}{{ end }}
+{{- end }}
+# Report only: lists never-enabled self-registered clients in its status; deletes nothing.
+apiVersion: identity.krateo.io/v1alpha1
+kind: AgentRegistrationCleanup
+metadata:
+  name: {{ include "identity-lifecycle.name" $ }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+spec:
+  mode: Report
+  after: {{ .after | quote }}
+  interval: {{ .interval | quote }}
+  identityProvider:
+    baseURL: {{ $kc.url | quote }}
+    realm: {{ $kc.realm | quote }}
+    clientID: {{ $kc.clientId | quote }}
+    clientSecretRef:
+      namespace: {{ $.Release.Namespace }}
+      name: {{ $kc.clientSecretRef.name | quote }}
+      key: {{ $kc.clientSecretRef.key | quote }}
+    insecure: {{ $kc.insecure | default false }}
+---
+# `get` on exactly that client Secret (the controller reads Secrets straight from the API server).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "identity-lifecycle.name" $ }}-agent-registration-idp
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames:
+      - {{ $kc.clientSecretRef.name | quote }}
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "identity-lifecycle.name" $ }}-agent-registration-idp
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "identity-lifecycle.name" $ }}-agent-registration-idp
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "identity-lifecycle.serviceAccountName" $ }}
+    namespace: {{ $.Release.Namespace }}
+{{- end }}
+{{- end }}

@@ -482,6 +482,52 @@ re-approving.
 
 See [examples/accessrequest.yaml](examples/accessrequest.yaml).
 
+## Never-enabled agent registrations (report only)
+
+Personal agents can register themselves in a Keycloak realm (dynamic client registration, the realm
+chart's `agentRegistration`). Each one starts disabled until an administrator enables it. An
+`AgentRegistrationCleanup` lists the ones nobody enabled. **It deletes nothing.** Off by default
+(`agentRegistrationCleanup.enabled`).
+
+```yaml
+apiVersion: identity.krateo.io/v1alpha1
+kind: AgentRegistrationCleanup
+metadata:
+  name: identity-lifecycle
+  namespace: krateo-system
+spec:
+  mode: Report
+  after: 168h      # list a client this long after it registered
+  interval: 1h     # how often the realm is checked
+  identityProvider:
+    baseURL: https://cmp.example.com/keycloak
+    realm: krateo
+    clientID: identity-lifecycle
+    clientSecretRef:
+      namespace: krateo-system
+      name: identity-lifecycle-idp
+      key: clientSecret
+```
+
+`status.candidateCount` counts them, `status.candidates` lists the oldest 100, and each check logs them.
+
+A client is listed when all of these hold:
+
+- its `CLIENT_REGISTER` event is older than `spec.after` and was recorded without a user (an anonymous
+  registration);
+- the realm records no `CLIENT_DELETE` event for it (an agent deleting its own client);
+- the realm records no admin event on it or beneath it. A registered client starts disabled and cannot
+  enable itself, so a client no administrator touched is still disabled. One an administrator enabled,
+  even if they disabled it again later, is never listed.
+
+**It reads events only.** The Keycloak client needs realm-management `view-events` and nothing else.
+`view-clients` would expose every client secret of the realm (measured on Keycloak 26.6.3).
+
+When the realm cannot answer (user or admin events off, either event type not recorded, or user events
+kept no longer than `spec.after`), Ready is False with reason `EventsNotRecorded` and nothing is listed.
+Clearing the realm's admin events by hand removes the evidence that an administrator enabled a client;
+the list is then too long. Enable the feature with care for that, and read it before acting on it.
+
 ## Install
 
 ```sh

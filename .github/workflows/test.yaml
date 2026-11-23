@@ -77,13 +77,14 @@ jobs:
           n=$(helm template t helm/identity-lifecycle --include-crds | grep -c '^kind: CustomResourceDefinition$' || true)
           [ "$n" = 0 ] || { echo "::error::identity-lifecycle renders $n CRD(s), want none"; exit 1; }
           out=$(helm template t helm/identity-lifecycle-crds)
-          [ "$(grep -c '^kind: CustomResourceDefinition$' <<<"$out")" = 5 ]
+          [ "$(grep -c '^kind: CustomResourceDefinition$' <<<"$out")" = 6 ]
           grep -q '^  name: userlifecycles.identity.krateo.io$' <<<"$out"
           grep -q '^  name: groupmemberships.identity.krateo.io$' <<<"$out"
           grep -q '^  name: accessrequests.identity.krateo.io$' <<<"$out"
           grep -q '^  name: accessrequestsubmissions.identity.krateo.io$' <<<"$out"
           grep -q '^  name: accessrequestconfirmations.identity.krateo.io$' <<<"$out"
-          [ "$(grep -c 'helm.sh/resource-policy: keep' <<<"$out")" = 5 ]
+          grep -q '^  name: agentregistrationcleanups.identity.krateo.io$' <<<"$out"
+          [ "$(grep -c 'helm.sh/resource-policy: keep' <<<"$out")" = 6 ]
           # No values: the schema refuses any key.
           ! helm template t helm/identity-lifecycle-crds --set foo=bar >/dev/null 2>&1
       - name: lint and render (default, and with grants declared)

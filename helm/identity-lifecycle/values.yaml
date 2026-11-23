@@ -68,6 +68,29 @@ securityContext:
     drop:
       - ALL
 
+# AgentRegistrationCleanup: lists the clients that registered themselves in the Keycloak realm
+# (personal agents) and that no administrator enabled. REPORT ONLY: it deletes nothing. The list is
+# in the CR's status and in the log. OFF by default; needs the AgentRegistrationCleanup CRD from
+# identity-lifecycle-crds, and a realm that records CLIENT_REGISTER, CLIENT_DELETE and admin events
+# and keeps user events longer than `after` (krateo-keycloak-realm agentRegistration.enabled).
+agentRegistrationCleanup:
+  enabled: false
+  # A client is listed this long after it registered itself.
+  after: 168h
+  # How often the realm is checked.
+  interval: 1h
+  # Keycloak admin API. The client needs realm-management `view-events` ONLY: the rule reads events,
+  # never clients (`view-clients` would expose every client secret of the realm). The client secret
+  # is a Secret in the release namespace; the controller gets `get` on exactly that Secret.
+  keycloak:
+    url: ""
+    realm: ""
+    clientId: ""
+    clientSecretRef:
+      name: ""
+      key: ""
+    insecure: false
+
 # AccessRequest: a request for a platform account, filed by the public intake and decided
 # by an administrator (spec.decision). On an approval stamped server-side (by the chart's
 # Kyverno policies, always rendered with the feature), the controller checks the username is free, creates the Keycloak user in `group` and has

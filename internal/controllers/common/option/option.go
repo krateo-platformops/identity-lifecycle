@@ -42,6 +42,10 @@ type SetupOptions struct {
 	// AccessRequest configures the AccessRequest controller; nil leaves it
 	// off (the default: its CRD may not be installed).
 	AccessRequest *AccessRequestOptions
+
+	// AgentRegistrationCleanup turns the AgentRegistrationCleanup controller
+	// on; off by default (its CRD may not be installed).
+	AgentRegistrationCleanup bool
 }
 
 // AccessRequestOptions configure the AccessRequest controller. The identity
