@@ -35,6 +35,10 @@ spec:
               value: {{ .Values.controller.maxReconcileRate | quote }}
             - name: IDENTITY_LIFECYCLE_LEADER_ELECTION
               value: {{ .Values.controller.leaderElection | quote }}
+            {{- if (.Values.agentRegistrationCleanup | default dict).enabled }}
+            - name: IDENTITY_LIFECYCLE_AGENT_REGISTRATION_CLEANUP
+              value: "true"
+            {{- end }}
             # The audit actor: every audit record names this pod's ServiceAccount,
             # system:serviceaccount:<namespace>:<name> (downward API).
             - name: POD_NAMESPACE

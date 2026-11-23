@@ -1,0 +1,97 @@
+# agentRegistrationCleanup: off by default (nothing rendered, no env, no RBAC); on, it renders the
+# report-only CR and `get` on exactly one Secret.
+suite: agentRegistrationCleanup
+templates:
+  - templates/agentregistrationcleanup.yaml
+  - templates/deployment.yaml
+  - templates/rbac.yaml
+release:
+  name: il
+  namespace: krateo-system
+tests:
+  - it: renders nothing by default
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: templates/agentregistrationcleanup.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_AGENT_REGISTRATION_CLEANUP
+            value: "true"
+        template: templates/deployment.yaml
+      - notContains:
+          path: rules
+          content:
+            apiGroups: ["identity.krateo.io"]
+            resources: ["agentregistrationcleanups"]
+            verbs: ["get", "list", "watch", "update", "patch"]
+        template: templates/rbac.yaml
+        documentIndex: 0
+  - it: renders under values without the key (a release upgraded with --reuse-values)
+    set:
+      agentRegistrationCleanup: null
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: templates/agentregistrationcleanup.yaml
+  - it: renders the report-only CR and one-Secret read when on
+    set: &on
+      agentRegistrationCleanup:
+        enabled: true
+        keycloak:
+          url: https://cmp.example.com/keycloak
+          realm: krateo
+          clientId: identity-lifecycle
+          clientSecretRef:
+            name: identity-lifecycle-idp
+            key: clientSecret
+    asserts:
+      - hasDocuments:
+          count: 3
+        template: templates/agentregistrationcleanup.yaml
+      - equal:
+          path: spec.mode
+          value: Report
+        template: templates/agentregistrationcleanup.yaml
+        documentIndex: 0
+      - equal:
+          path: spec.after
+          value: 168h
+        template: templates/agentregistrationcleanup.yaml
+        documentIndex: 0
+      - equal:
+          path: rules
+          value:
+            - apiGroups: [""]
+              resources: ["secrets"]
+              resourceNames: ["identity-lifecycle-idp"]
+              verbs: ["get"]
+        template: templates/agentregistrationcleanup.yaml
+        documentIndex: 1
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_AGENT_REGISTRATION_CLEANUP
+            value: "true"
+        template: templates/deployment.yaml
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["identity.krateo.io"]
+            resources: ["agentregistrationcleanups"]
+            verbs: ["get", "list", "watch", "update", "patch"]
+        template: templates/rbac.yaml
+        documentIndex: 0
+  - it: refuses to render on without the client secret reference
+    set:
+      agentRegistrationCleanup:
+        enabled: true
+        keycloak:
+          url: https://cmp.example.com/keycloak
+          realm: krateo
+          clientId: identity-lifecycle
+    asserts:
+      - failedTemplate:
+          errorPattern: agentRegistrationCleanup.keycloak.clientSecretRef
+        template: templates/agentregistrationcleanup.yaml

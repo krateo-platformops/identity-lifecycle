@@ -60,6 +60,7 @@ func main() {
 	leaderElection := flag.Bool("leader-election", env.Bool(fmt.Sprintf("%s_LEADER_ELECTION", envVarPrefix), false), "Use leader election for the controller manager.")
 	maxErrorRetryInterval := flag.Duration("max-error-retry-interval", env.Duration(fmt.Sprintf("%s_MAX_ERROR_RETRY_INTERVAL", envVarPrefix), 1*time.Minute), "The maximum interval between retries when an error occurs. This should be less than the half of the poll interval.")
 	minErrorRetryInterval := flag.Duration("min-error-retry-interval", env.Duration(fmt.Sprintf("%s_MIN_ERROR_RETRY_INTERVAL", envVarPrefix), 1*time.Second), "The minimum interval between retries when an error occurs. This should be less than max-error-retry-interval.")
+	agentRegistrationCleanup := flag.Bool("agent-registration-cleanup", env.Bool(fmt.Sprintf("%s_AGENT_REGISTRATION_CLEANUP", envVarPrefix), false), "Reconcile AgentRegistrationCleanups (its CRD must be installed).")
 	timeout := flag.Duration("timeout", env.Duration(fmt.Sprintf("%s_TIMEOUT", envVarPrefix), 4*time.Minute), "The timeout for each reconcile.")
 
 	flag.Parse()
@@ -168,6 +169,8 @@ func main() {
 		Excluded:      excluded,
 		AccessRequest: arOpts,
 		MeterProvider: mp,
+
+		AgentRegistrationCleanup: *agentRegistrationCleanup,
 	}); err != nil {
 		log.Error(err, "Cannot setup controllers")
 		os.Exit(1)

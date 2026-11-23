@@ -21,6 +21,15 @@ rules:
   - apiGroups: ["identity.krateo.io"]
     resources: ["groupmemberships/status"]
     verbs: ["get", "update", "patch"]
+  {{- if (.Values.agentRegistrationCleanup | default dict).enabled }}
+  # The AgentRegistrationCleanup CRs driven by the controller (report only).
+  - apiGroups: ["identity.krateo.io"]
+    resources: ["agentregistrationcleanups"]
+    verbs: ["get", "list", "watch", "update", "patch"]
+  - apiGroups: ["identity.krateo.io"]
+    resources: ["agentregistrationcleanups/status"]
+    verbs: ["get", "update", "patch"]
+  {{- end }}
   # De-provisioning: the user's RoleBindings (cluster-wide list by label, or per target
   # namespace) and ClusterRoleBindings are listed and deleted.
   - apiGroups: ["rbac.authorization.k8s.io"]

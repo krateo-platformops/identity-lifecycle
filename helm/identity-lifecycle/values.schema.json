@@ -172,6 +172,52 @@
         }
       }
     },
+    "agentRegistrationCleanup": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Report-only listing of self-registered Keycloak clients no administrator enabled.",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "after": {
+          "type": "string"
+        },
+        "interval": {
+          "type": "string"
+        },
+        "keycloak": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "url": {
+              "type": "string"
+            },
+            "realm": {
+              "type": "string"
+            },
+            "clientId": {
+              "type": "string"
+            },
+            "clientSecretRef": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "key": {
+                  "type": "string"
+                }
+              }
+            },
+            "insecure": {
+              "type": "boolean"
+            }
+          }
+        }
+      }
+    },
     "accessRequest": {
       "type": "object",
       "additionalProperties": false,
