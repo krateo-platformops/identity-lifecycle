@@ -50,6 +50,7 @@ func init() {
 
 // scriptGateway answers what the arm scripts.
 type scriptGateway struct {
+	idp.NopGateway
 	disabled              bool
 	disable, logout       idp.Write
 	disableErr, logoutErr error

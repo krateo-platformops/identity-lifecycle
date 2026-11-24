@@ -33,6 +33,17 @@ type Gateway interface {
 	// Logout revokes every active session of the user, propagating an
 	// OIDC back-channel logout to the clients that registered one.
 	Logout(ctx context.Context, username string) (Write, error)
+
+	// ClientGrants returns the ids of the clients that still hold the user's
+	// consent or an offline session of theirs, sorted; none for an account
+	// that does not exist. Logout makes their older tokens stale, but keeps the
+	// consent and the session entry.
+	ClientGrants(ctx context.Context, username string) ([]string, error)
+
+	// RevokeClientGrant revokes the user's consent to the client and ends its
+	// offline sessions for good (enabling the account again does not revive
+	// them). A grant that is already gone answers 404.
+	RevokeClientGrant(ctx context.Context, username, clientID string) (Write, error)
 }
 
 // A NopGateway is used when no identity-provider hook is configured: the
@@ -48,3 +59,11 @@ func (NopGateway) Disable(_ context.Context, _ string) (Write, error) { return W
 
 // Logout does nothing.
 func (NopGateway) Logout(_ context.Context, _ string) (Write, error) { return Write{}, nil }
+
+// ClientGrants returns none.
+func (NopGateway) ClientGrants(_ context.Context, _ string) ([]string, error) { return nil, nil }
+
+// RevokeClientGrant does nothing.
+func (NopGateway) RevokeClientGrant(_ context.Context, _, _ string) (Write, error) {
+	return Write{}, nil
+}

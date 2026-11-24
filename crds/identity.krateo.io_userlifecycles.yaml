@@ -232,6 +232,12 @@ spec:
                 description: 'Phase: observed lifecycle phase (Active, Deprovisioning,
                   Deprovisioned).'
                 type: string
+              remainingClientGrants:
+                description: |-
+                  RemainingClientGrants: clients of the identity provider that still hold
+                  the user's consent or an offline session (agents, IDEs). Each is revoked
+                  on deactivation; the user is not Deprovisioned while any is left.
+                type: integer
               remainingGrants:
                 description: |-
                   RemainingGrants: number of grants (RoleBindings, ClusterRoleBindings,
