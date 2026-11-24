@@ -8,7 +8,8 @@ identity-provider group memberships ([GroupMembership](#group-membership-joiner)
 **deactivated** (leaver / mover), two layers kick in:
 
 1. **Immediate** — identity-provider hook points: disable the user account and
-   fire an **OIDC back-channel logout**, so every active session dies at once.
+   fire an **OIDC back-channel logout**, so every active session dies at once, and revoke
+   the clients the user consented to (agents).
 2. **Within the reconcile window** — the reconcile loop deletes every grant
    still bound to the user:
    - `RoleBinding`s and `ClusterRoleBinding`s whose subjects include the RBAC
@@ -18,7 +19,7 @@ identity-provider group memberships ([GroupMembership](#group-membership-joiner)
      service adapter de-provisions the native identity.
 
 Every action emits a Kubernetes event (`IdentityProviderUserDisabled`,
-`BackChannelLogoutFired`, `GrantRevoked`, `IdentityDeprovisioned`,
+`BackChannelLogoutFired`, `ClientGrantRevoked`, `GrantRevoked`, `IdentityDeprovisioned`,
 `UserDeprovisioned`), so the whole flow is audited end-to-end.
 
 The poll interval (`-poll`, default `3m`) is the de-provisioning SLO window: a
@@ -595,11 +596,19 @@ a failed de-provisioning step is what an auditor looks for. Records go out when
 |---|---|---|---|---|
 | `deactivate.user` | IdP `PUT /users/{id}` (`enabled=false`) | `put` | `server.address` (IdP host); `cause_ref` the UserLifecycle | `account disabled`, `account disable failed` |
 | `session.logout` | IdP `POST /users/{id}/logout` | `post` | same | `sessions revoked`, `session revocation failed` |
+| `revoke.client_grant` | IdP `DELETE /users/{id}/consents/{clientId}` | `delete` | same | `client access revoked`, `client access revocation failed` |
 | `revoke.binding` | delete a RoleBinding / ClusterRoleBinding of the user | `delete` | the binding | `grant revoked`, `grant revocation failed` |
 | `revoke.identity` | delete a downstream identity CR of the user | `delete` | the identity CR | `identity deleted`, `identity deletion failed` |
 | `membership.join` | IdP `PUT /users/{id}/groups/{gid}` | `put` | `server.address`; `cause_ref` the GroupMembership | `membership added`, `membership add failed` |
 | `membership.leave` | IdP `DELETE /users/{id}/groups/{gid}` | `delete` | same | `membership removed`, `membership removal failed` |
 
+- `ClientGrants` / `RevokeClientGrant` → `GET` / `DELETE /admin/realms/{realm}/users/{id}/consents[/{clientId}]`
+  (the clients that hold the user's consent or an offline session: agents, IDEs). The logout already makes every older
+  token stale for good, offline ones included, but it keeps the **consent**: enabled again, the person's agent signs in
+  with no consent screen; and a token issued in the same second as the logout still works. The revocation removes both
+  (measured on Keycloak 26.6.3). A deactivated user's grants are revoked on every pass until none is left, and the user
+  is not `Deprovisioned` before that (`status.remainingClientGrants`). A person activated again consents to each agent
+  again. Needs the `manage-users` and `view-users` the hook already uses
 - **Scope.** Records go out under the instrumentation scope
   `github.com/krateo-platformops/identity-lifecycle/audit` (`auditing.Scope`): this
   component's population in the live `krateo_audit` queries.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 
 	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
 
@@ -41,6 +42,7 @@ var errNotUserLifecycle = errors.New("managed resource is not a UserLifecycle cu
 const (
 	reasonUserDisabled           plumbingevent.Reason = "IdentityProviderUserDisabled"
 	reasonBackChannelLogoutFired plumbingevent.Reason = "BackChannelLogoutFired"
+	reasonClientGrantRevoked     plumbingevent.Reason = "ClientGrantRevoked"
 	reasonGrantRevoked           plumbingevent.Reason = "GrantRevoked"
 	reasonIdentityDeprovisioned  plumbingevent.Reason = "IdentityDeprovisioned"
 	reasonUserDeprovisioned      plumbingevent.Reason = "UserDeprovisioned"
@@ -58,6 +60,7 @@ const (
 	auditActionLogout         = "session.logout"
 	auditActionRevokeBinding  = "revoke.binding"
 	auditActionRevokeIdentity = "revoke.identity"
+	auditActionRevokeClient   = "revoke.client_grant"
 )
 
 // tracerName is the instrumentation scope for the reconcile spans that make
@@ -248,6 +251,13 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 		return reconciler.ExternalObservation{}, fmt.Errorf("cannot query identity provider: %w", err)
 	}
 
+	// A sign-out keeps the consent the user gave each client (an agent): looked
+	// for on every pass, so one that comes back is revoked too.
+	clients, err := e.gw.ClientGrants(ctx, cr.Spec.Username)
+	if err != nil {
+		return reconciler.ExternalObservation{}, fmt.Errorf("cannot list client grants at identity provider: %w", err)
+	}
+
 	// Make the layer-1 identity provider step explicit: with no
 	// identityProvider hook the NopGateway reports the account disabled, so
 	// SessionsRevoked stays true (backward compatible) but the distinct
@@ -260,7 +270,7 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 	sessionsDone := disabled
 	if cr.Spec.IdentityProvider != nil {
 		revocation = userlifecyclev1alpha1.SessionsRevocationPending
-		sessionsDone = disabled && cr.Status.SessionsLoggedOutAt != nil
+		sessionsDone = disabled && cr.Status.SessionsLoggedOutAt != nil && len(clients) == 0
 		if sessionsDone {
 			revocation = userlifecyclev1alpha1.SessionsRevocationRevoked
 		}
@@ -268,6 +278,7 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 
 	remaining := found.count()
 	cr.Status.RemainingGrants = ptr.To(remaining)
+	cr.Status.RemainingClientGrants = ptr.To(len(clients))
 	cr.Status.SessionsRevoked = ptr.To(sessionsDone)
 	cr.Status.SessionsRevocation = revocation
 
@@ -291,12 +302,12 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 
 	cr.Status.Phase = userlifecyclev1alpha1.PhaseDeprovisioning
 	cr.SetConditions(commonv1.Unavailable().WithMessage(
-		fmt.Sprintf("de-provisioning in progress: %d grant(s) left, session revocation: %s", remaining, revocation)))
+		fmt.Sprintf("de-provisioning in progress: %d grant(s) left, %d client grant(s) left, session revocation: %s", remaining, len(clients), revocation)))
 	return reconciler.ExternalObservation{
 		ResourceExists:   true,
 		ResourceUpToDate: false,
-		Diff: fmt.Sprintf("remaining grants: %d (rolebindings: %d, clusterrolebindings: %d, identities: %d), session revocation: %s",
-			remaining, len(found.roleBindings), len(found.clusterRoleBindings), len(found.identities), revocation),
+		Diff: fmt.Sprintf("remaining grants: %d (rolebindings: %d, clusterrolebindings: %d, identities: %d), client grants: %d, session revocation: %s",
+			remaining, len(found.roleBindings), len(found.clusterRoleBindings), len(found.identities), len(clients), revocation),
 	}, nil
 }
 
@@ -374,6 +385,31 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 			e.excluded.Add(ctx, auditActionLogout, auditing.ReasonAlreadyApplied, 1)
 		}
 		cr.Status.SessionsLoggedOutAt = ptr.To(metav1.Now())
+	}
+
+	// The clients that still hold the user's consent or an offline session
+	// (agents, IDEs). The logout above makes older tokens stale, but keeps the
+	// consent (enabled again, the user would not be asked), and a token issued
+	// in the second of the logout. Each revocation is one record, a failed one
+	// included; one already gone (404) is counted.
+	clients, err := e.gw.ClientGrants(ctx, username)
+	if err != nil {
+		return fmt.Errorf("cannot list client grants at identity provider: %w", err)
+	}
+	for _, clientID := range clients {
+		w, err := e.gw.RevokeClientGrant(ctx, username, clientID)
+		if err != nil {
+			e.emitIdP(ctx, cr, auditActionRevokeClient, "delete", w, err)
+			return fmt.Errorf("cannot revoke client grant: %w", err)
+		}
+		if !w.Sent() || w.Status == http.StatusNotFound {
+			e.excluded.Add(ctx, auditActionRevokeClient, auditing.ReasonAlreadyApplied, 1)
+			continue
+		}
+		e.log.Info("Revoked client grant", "clientId", clientID)
+		e.rec.Event(cr, plumbingevent.Normal(reasonClientGrantRevoked, actionRevokeGrant,
+			fmt.Sprintf("revoked client %q for user %q (consent and offline sessions)", clientID, username)))
+		e.emitIdP(ctx, cr, auditActionRevokeClient, "delete", w, nil)
 	}
 
 	// 2. Revoke every grant still bound to the user. Each delete is one

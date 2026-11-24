@@ -142,6 +142,12 @@ type UserLifecycleStatus struct {
 	// identity custom resources) still bound to the user.
 	RemainingGrants *int `json:"remainingGrants,omitempty"`
 
+	// RemainingClientGrants: clients of the identity provider that still hold
+	// the user's consent or an offline session (agents, IDEs). Each is revoked
+	// on deactivation; the user is not Deprovisioned while any is left.
+	// +optional
+	RemainingClientGrants *int `json:"remainingClientGrants,omitempty"`
+
 	// SessionsRevoked: true once the identity provider reported the user
 	// disabled and the back-channel logout was fired. Kept true when no
 	// identityProvider hook is configured (backward compatible); check

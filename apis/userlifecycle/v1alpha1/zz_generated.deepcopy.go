@@ -144,6 +144,11 @@ func (in *UserLifecycleStatus) DeepCopyInto(out *UserLifecycleStatus) {
 		*out = new(int)
 		**out = **in
 	}
+	if in.RemainingClientGrants != nil {
+		in, out := &in.RemainingClientGrants, &out.RemainingClientGrants
+		*out = new(int)
+		**out = **in
+	}
 	if in.SessionsRevoked != nil {
 		in, out := &in.SessionsRevoked, &out.SessionsRevoked
 		*out = new(bool)

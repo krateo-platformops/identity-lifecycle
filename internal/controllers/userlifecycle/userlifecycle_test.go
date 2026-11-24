@@ -32,6 +32,7 @@ var identityGVR = schema.GroupVersionResource{
 
 // fakeGateway records the identity-provider hook invocations.
 type fakeGateway struct {
+	idp.NopGateway
 	disabled     bool
 	disableCalls int
 	logoutCalls  int

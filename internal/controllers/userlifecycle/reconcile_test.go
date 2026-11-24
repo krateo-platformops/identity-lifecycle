@@ -116,6 +116,7 @@ func TestReconcileDeletionEnds(t *testing.T) {
 
 // flakyLogout disables fine, and fails the first logout (the IdP answers 502).
 type flakyLogout struct {
+	idp.NopGateway
 	disabled    bool
 	logoutCalls int
 }
@@ -255,6 +256,7 @@ func TestMethodOnlyOnIdPWritesThatWereSent(t *testing.T) {
 
 // logoutGateway: the account is disabled; Logout answers what the arm sets.
 type logoutGateway struct {
+	idp.NopGateway
 	w   idp.Write
 	err error
 }
