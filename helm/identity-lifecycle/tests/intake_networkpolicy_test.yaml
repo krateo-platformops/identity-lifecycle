@@ -77,23 +77,77 @@ tests:
           value: {ipBlock: {cidr: 192.0.2.0/24}}
         documentSelector: {path: kind, value: NetworkPolicy}
 
-  - it: route disabled with no extraFrom fails
+  - it: path mode (route disabled) with the default parentRef renders the gateway peer on the http port
     set:
       accessRequest.intake.route.enabled: false
+      accessRequest.intake.route.parentRef.name: krateo-gateway
+      accessRequest.intake.route.parentRef.namespace: krateo-system
+    asserts:
+      # ServiceAccount, Role, RoleBinding, Deployment, 2 Services, and the one policy (no HTTPRoute).
+      - hasDocuments:
+          count: 7
+      - equal:
+          path: spec.ingress
+          value:
+            - from:
+                - namespaceSelector:
+                    matchLabels:
+                      kubernetes.io/metadata.name: krateo-system
+                  podSelector:
+                    matchLabels:
+                      gateway.networking.k8s.io/gateway-name: krateo-gateway
+              ports:
+                - protocol: TCP
+                  port: http
+        documentSelector:
+          path: kind
+          value: NetworkPolicy
+
+  - it: route disabled with an empty parentRef and no extraFrom fails
+    set:
+      accessRequest.intake.route.enabled: false
+      accessRequest.intake.route.parentRef.name: ""
+      accessRequest.intake.route.parentRef.namespace: ""
     asserts:
       - failedTemplate:
-          errorPattern: "networkPolicy.enabled needs a peer"
+          errorPattern: "set accessRequest.intake.route.parentRef.name and .namespace to the Gateway that fronts the intake.*or list accessRequest.intake.networkPolicy.extraFrom.*no peers blocks everything; an empty from allows everything"
 
-  - it: route disabled with extraFrom renders those peers only
+  - it: route disabled with an empty parentRef and extraFrom renders only the extraFrom peers
     set:
       accessRequest.intake.route.enabled: false
+      accessRequest.intake.route.parentRef.name: ""
+      accessRequest.intake.route.parentRef.namespace: ""
       accessRequest.intake.networkPolicy.extraFrom:
-        - ipBlock: {cidr: 192.0.2.0/24}
+        - ipBlock:
+            cidr: 192.0.2.0/24
     asserts:
       - equal:
           path: spec.ingress[0].from
-          value: [{ipBlock: {cidr: 192.0.2.0/24}}]
-        documentSelector: {path: kind, value: NetworkPolicy}
+          value:
+            - ipBlock:
+                cidr: 192.0.2.0/24
+        documentSelector:
+          path: kind
+          value: NetworkPolicy
+
+  - it: only parentRef.name set fails, whatever the route
+    set:
+      accessRequest.intake.route.enabled: false
+      accessRequest.intake.route.parentRef.namespace: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: "parentRef.name and .namespace must be set together"
+
+  - it: only parentRef.namespace set fails, whatever extraFrom
+    set:
+      accessRequest.intake.route.enabled: false
+      accessRequest.intake.route.parentRef.name: ""
+      accessRequest.intake.networkPolicy.extraFrom:
+        - ipBlock:
+            cidr: 192.0.2.0/24
+    asserts:
+      - failedTemplate:
+          errorPattern: "parentRef.name and .namespace must be set together"
 
   - it: the intake disabled renders no policy
     set:

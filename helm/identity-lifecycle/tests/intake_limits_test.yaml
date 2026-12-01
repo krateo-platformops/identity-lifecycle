@@ -14,7 +14,7 @@ set:
     authn: {url: "http://authn-internal.krateo-system.svc:8090", usernameCheckCRDVerified: true}
     confirmation: {linkBaseUrl: "https://cmp.example.com/public/request-access-confirm"}
     smtp: {mailbox: noreply@example.com, tenantId: tenant, clientId: app}
-    intake: {enabled: true, trustedProxies: ["10.0.0.0/8"], networkPolicy: {enabled: false}}
+    intake: {enabled: true, trustedProxies: ["10.0.0.0/8"]}
 tests:
   - it: renders with the defaults, the HubSpot bucket and the expired floor in the env
     asserts:
