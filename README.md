@@ -261,7 +261,7 @@ stamp without changing the decision. **Who decides:** only a member of
 `accessRequest.deciders.users` may change `spec.decision`; a ServiceAccount never may, the
 controller's own included, whatever RBAC allows. The chart grants those same subjects
 `get`, `list`, `watch`, `patch` and `update` on `accessrequests` in the requests' namespace (a `Role`
-and `RoleBinding` named `<release>-deciders`, rendered from the same lists; both empty renders
+and `RoleBinding` named `identity-lifecycle-deciders` (the chart name, unless `nameOverride` is set), rendered from the same lists; both empty renders
 neither), so the permission and the restriction cannot drift. The controller also ignores a stamp naming a
 ServiceAccount (Ready `DecisionByServiceAccount`).
 
