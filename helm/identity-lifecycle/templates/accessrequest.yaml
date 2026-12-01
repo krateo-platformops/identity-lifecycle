@@ -244,6 +244,48 @@ spec:
         request.operation != 'UPDATE' || variables.decision != variables.oldDecision ||
         (variables.by == variables.oldBy && variables.value == variables.oldValue)
       message: "access.krateo.io/decided-by and decided-value change only with the decision"
+{{- if or .deciders.groups .deciders.users }}
+---
+# The right to decide, from the same list the NamespacedValidatingPolicy above restricts the
+# decision to, so the permission and the restriction cannot drift. In the requests' one
+# namespace; patch/update only (no create, no delete, no status, no submissions). A
+# ServiceAccount still never decides: Kyverno refuses it whatever this grants. With no
+# deciders neither object is rendered (Kyverno then lets nobody decide).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}-deciders
+  namespace: {{ .namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+rules:
+  - apiGroups: ["identity.krateo.io"]
+    resources: ["accessrequests"]
+    verbs: ["get", "list", "watch", "patch", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}-deciders
+  namespace: {{ .namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}-deciders
+subjects:
+  {{- range .deciders.groups }}
+  - kind: Group
+    apiGroup: rbac.authorization.k8s.io
+    name: {{ . | quote }}
+  {{- end }}
+  {{- range .deciders.users }}
+  - kind: User
+    apiGroup: rbac.authorization.k8s.io
+    name: {{ . | quote }}
+  {{- end }}
+{{- end }}
 ---
 # Kyverno's controllers must read AccessRequests to evaluate these policies: aggregated into
 # their ClusterRoles by Kyverno's own labels. Read only.

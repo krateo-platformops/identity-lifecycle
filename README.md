@@ -259,7 +259,10 @@ same policy refuses a request filed stamped or not `Pending`, and an update that
 stamp without changing the decision. **Who decides:** only a member of
 `accessRequest.deciders.groups` (default `platform-admins`) or a user listed in
 `accessRequest.deciders.users` may change `spec.decision`; a ServiceAccount never may, the
-controller's own included, whatever RBAC allows. The controller also ignores a stamp naming a
+controller's own included, whatever RBAC allows. The chart grants those same subjects
+`get`, `list`, `watch`, `patch` and `update` on `accessrequests` in the requests' namespace (a `Role`
+and `RoleBinding` named `identity-lifecycle-deciders` (the chart name, unless `nameOverride` is set), rendered from the same lists; both empty renders
+neither), so the permission and the restriction cannot drift. The controller also ignores a stamp naming a
 ServiceAccount (Ready `DecisionByServiceAccount`).
 
 **A decision changed mid-pass.** After each provisioning step the controller re-reads the

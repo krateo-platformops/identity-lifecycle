@@ -188,7 +188,10 @@ accessRequest:
   # missing stamp, plus read-only RBAC on accessrequests for Kyverno's controllers. Without them
   # the controller would trust annotations anyone with patch could write.
   # Who may change spec.decision (enforced by the NamespacedValidatingPolicy): members of these
-  # groups, or these users. A ServiceAccount never decides, whatever the lists say.
+  # groups, or these users. The chart also grants these same subjects get/list/watch/patch/update
+  # on accessrequests in `namespace` (a Role and RoleBinding from this one list, so the
+  # permission and the restriction cannot drift); both empty renders neither, and nobody decides.
+  # A ServiceAccount never decides (Kyverno), whatever RBAC says or the lists name.
   deciders:
     groups: [platform-admins]
     users: []
