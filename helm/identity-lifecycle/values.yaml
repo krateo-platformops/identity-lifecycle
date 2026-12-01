@@ -216,7 +216,9 @@ accessRequest:
     replicas: 1
     # The intake's HTTPRoute on the frontend's hostname (PathPrefix /request-access/api, no
     # rewrite), for a host-mode gateway. Off by default: where the installer routes by path,
-    # it renders nothing.
+    # it renders nothing. parentRef names the Gateway that fronts the intake in BOTH modes:
+    # with enabled true it is the route's parent; in path mode (enabled false, the installer
+    # routes) it is still the NetworkPolicy's peer, so set it to the installer's Gateway.
     route:
       enabled: false
       hostname: ""
@@ -224,15 +226,15 @@ accessRequest:
         name: krateo-gateway
         namespace: krateo-system
         sectionName: ""
-    # Ingress to the intake pods: only the Gateway data-plane pods of the route's parentRef
+    # Ingress to the intake pods: only the Gateway data-plane pods of route.parentRef
     # (label gateway.networking.k8s.io/gateway-name=<parentRef.name>, in <parentRef.namespace>),
     # on the http port. trustedProxies has to be the whole pod CIDR, so without this any pod
     # could call the Service directly and choose the X-Forwarded-For key it is limited under.
     # The metrics port is not opened (add a scraper under extraFrom if it needs one).
     networkPolicy:
       enabled: true
-      # Further peers (NetworkPolicyPeer list), appended to the gateway's. REQUIRED when
-      # route.enabled is false (the render fails with no peer at all).
+      # Optional further peers (NetworkPolicyPeer list), appended to the gateway peer taken
+      # from route.parentRef. The render fails only when there is no peer at all.
       extraFrom: []
     serviceAccountName: identity-lifecycle-intake
     # Scheme and host the HubSpot webhook is sent to (its signature covers the public URI).

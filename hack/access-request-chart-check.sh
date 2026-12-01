@@ -27,7 +27,6 @@ accessRequest:
     enabled: true
     publicBaseUrl: https://cmp.example.com
     trustedProxies: [10.0.0.0/8]
-    route: {enabled: true, hostname: cmp.example.com}
     hubspotWebhook: {enabled: true, secretName: hs, secretKey: k}
 VALUES
 fail=0

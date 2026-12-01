@@ -218,11 +218,17 @@ spec:
       targetPort: metrics
 {{- with $in.networkPolicy }}
 {{- if .enabled }}
-{{- if and (not $in.route.enabled) (not .extraFrom) }}
-{{- fail "accessRequest.intake.networkPolicy.enabled needs a peer: enable accessRequest.intake.route (its gateway is the peer) or list accessRequest.intake.networkPolicy.extraFrom (an ingress with no peers blocks everything; an empty from allows everything)" }}
+{{- $gwName := $in.route.parentRef.name | default "" }}
+{{- $gwNs := $in.route.parentRef.namespace | default "" }}
+{{- if and (or $gwName $gwNs) (not (and $gwName $gwNs)) }}
+{{- fail "accessRequest.intake.route.parentRef.name and .namespace must be set together (both name the Gateway that fronts the intake, the NetworkPolicy's peer): set both, or set both empty and list accessRequest.intake.networkPolicy.extraFrom" }}
+{{- end }}
+{{- $gwPeer := and $gwName $gwNs }}
+{{- if and (not $gwPeer) (not .extraFrom) }}
+{{- fail "accessRequest.intake.networkPolicy.enabled needs a peer: set accessRequest.intake.route.parentRef.name and .namespace to the Gateway that fronts the intake (in path mode too, where the installer routes), or list accessRequest.intake.networkPolicy.extraFrom (an ingress with no peers blocks everything; an empty from allows everything)" }}
 {{- end }}
 ---
-# Only the Gateway data-plane pods of the intake's own route (and any extraFrom peers) may
+# Only the Gateway data-plane pods of route.parentRef (and any extraFrom peers) may
 # reach the intake's http port. trustedProxies has to be the whole pod CIDR (a narrower list
 # breaks when nodes are added), so without this any pod calling the Service directly could
 # choose the X-Forwarded-For client key it is rate-limited under.
@@ -241,13 +247,13 @@ spec:
   policyTypes: [Ingress]
   ingress:
     - from:
-        {{- if $in.route.enabled }}
+        {{- if $gwPeer }}
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: {{ required "accessRequest.intake.route.parentRef.namespace is required with the route" $in.route.parentRef.namespace | quote }}
+              kubernetes.io/metadata.name: {{ $gwNs | quote }}
           podSelector:
             matchLabels:
-              gateway.networking.k8s.io/gateway-name: {{ required "accessRequest.intake.route.parentRef.name is required with the route" $in.route.parentRef.name | quote }}
+              gateway.networking.k8s.io/gateway-name: {{ $gwName | quote }}
         {{- end }}
         {{- with .extraFrom }}
         {{- toYaml . | nindent 8 }}
