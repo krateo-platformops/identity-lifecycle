@@ -224,6 +224,16 @@ accessRequest:
         name: krateo-gateway
         namespace: krateo-system
         sectionName: ""
+    # Ingress to the intake pods: only the Gateway data-plane pods of the route's parentRef
+    # (label gateway.networking.k8s.io/gateway-name=<parentRef.name>, in <parentRef.namespace>),
+    # on the http port. trustedProxies has to be the whole pod CIDR, so without this any pod
+    # could call the Service directly and choose the X-Forwarded-For key it is limited under.
+    # The metrics port is not opened (add a scraper under extraFrom if it needs one).
+    networkPolicy:
+      enabled: true
+      # Further peers (NetworkPolicyPeer list), appended to the gateway's. REQUIRED when
+      # route.enabled is false (the render fails with no peer at all).
+      extraFrom: []
     serviceAccountName: identity-lifecycle-intake
     # Scheme and host the HubSpot webhook is sent to (its signature covers the public URI).
     publicBaseUrl: ""

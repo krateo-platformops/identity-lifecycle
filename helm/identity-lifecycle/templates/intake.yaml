@@ -216,6 +216,47 @@ spec:
     - name: metrics
       port: 9090
       targetPort: metrics
+{{- with $in.networkPolicy }}
+{{- if .enabled }}
+{{- if and (not $in.route.enabled) (not .extraFrom) }}
+{{- fail "accessRequest.intake.networkPolicy.enabled needs a peer: enable accessRequest.intake.route (its gateway is the peer) or list accessRequest.intake.networkPolicy.extraFrom (an ingress with no peers blocks everything; an empty from allows everything)" }}
+{{- end }}
+---
+# Only the Gateway data-plane pods of the intake's own route (and any extraFrom peers) may
+# reach the intake's http port. trustedProxies has to be the whole pod CIDR (a narrower list
+# breaks when nodes are added), so without this any pod calling the Service directly could
+# choose the X-Forwarded-For client key it is rate-limited under.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}-intake
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: intake
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "identity-lifecycle.intakeSelectorLabels" $ | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        {{- if $in.route.enabled }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ required "accessRequest.intake.route.parentRef.namespace is required with the route" $in.route.parentRef.namespace | quote }}
+          podSelector:
+            matchLabels:
+              gateway.networking.k8s.io/gateway-name: {{ required "accessRequest.intake.route.parentRef.name is required with the route" $in.route.parentRef.name | quote }}
+        {{- end }}
+        {{- with .extraFrom }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: http
+{{- end }}
+{{- end }}
 {{- with $in.route }}
 {{- if .enabled }}
 ---

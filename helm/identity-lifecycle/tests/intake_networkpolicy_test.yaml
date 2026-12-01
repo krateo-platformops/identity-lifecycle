@@ -1,0 +1,103 @@
+# The intake accepts traffic only from its route's gateway: trustedProxies has to be the whole
+# pod CIDR, so the network policy is what stops another pod choosing its rate-limit client key.
+suite: intake networkpolicy
+templates:
+  - templates/intake.yaml
+release:
+  name: il
+  namespace: krateo-system
+set:
+  accessRequest:
+    enabled: true
+    keycloak: {url: "https://kc.example.com", realm: krateo, issuer: "https://kc.example.com/realms/krateo", clientId: il, clientSecretRef: {name: kc, key: secret}}
+    authn: {url: "http://authn-internal.krateo-system.svc:8090", usernameCheckCRDVerified: true}
+    confirmation: {linkBaseUrl: "https://cmp.example.com/public/request-access-confirm"}
+    smtp: {mailbox: noreply@example.com, tenantId: tenant, clientId: app}
+    intake:
+      enabled: true
+      trustedProxies: ["10.68.0.0/14"]
+      route:
+        enabled: true
+        hostname: krateo.example.com
+        parentRef: {name: krateo-agent-gateway, namespace: gw-system}
+tests:
+  - it: by default one policy admits the route's gateway pods on the http port only
+    asserts:
+      # ServiceAccount, Role, RoleBinding, Deployment, 2 Services, HTTPRoute, and the one policy.
+      - hasDocuments:
+          count: 8
+      - containsDocument:
+          kind: NetworkPolicy
+          apiVersion: networking.k8s.io/v1
+          name: identity-lifecycle-intake
+          namespace: krateo-system
+        documentIndex: 6
+      - equal:
+          path: spec.policyTypes
+          value: [Ingress]
+        documentSelector: {path: kind, value: NetworkPolicy}
+      - equal:
+          path: spec.podSelector.matchLabels
+          value: {app.kubernetes.io/name: identity-lifecycle-intake, app.kubernetes.io/instance: il}
+        documentSelector: {path: kind, value: NetworkPolicy}
+      - equal:
+          path: spec.ingress
+          value:
+            - from:
+                - namespaceSelector:
+                    matchLabels: {kubernetes.io/metadata.name: gw-system}
+                  podSelector:
+                    matchLabels: {gateway.networking.k8s.io/gateway-name: krateo-agent-gateway}
+              ports:
+                - {protocol: TCP, port: http}
+        documentSelector: {path: kind, value: NetworkPolicy}
+
+  - it: networkPolicy.enabled=false renders none
+    set:
+      accessRequest.intake.networkPolicy.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 7
+      - equal:
+          path: kind
+          value: HTTPRoute
+        documentIndex: 6
+
+  - it: extraFrom is appended after the gateway peer
+    set:
+      accessRequest.intake.networkPolicy.extraFrom:
+        - ipBlock: {cidr: 192.0.2.0/24}
+    asserts:
+      - lengthEqual:
+          path: spec.ingress[0].from
+          count: 2
+        documentSelector: {path: kind, value: NetworkPolicy}
+      - equal:
+          path: spec.ingress[0].from[1]
+          value: {ipBlock: {cidr: 192.0.2.0/24}}
+        documentSelector: {path: kind, value: NetworkPolicy}
+
+  - it: route disabled with no extraFrom fails
+    set:
+      accessRequest.intake.route.enabled: false
+    asserts:
+      - failedTemplate:
+          errorPattern: "networkPolicy.enabled needs a peer"
+
+  - it: route disabled with extraFrom renders those peers only
+    set:
+      accessRequest.intake.route.enabled: false
+      accessRequest.intake.networkPolicy.extraFrom:
+        - ipBlock: {cidr: 192.0.2.0/24}
+    asserts:
+      - equal:
+          path: spec.ingress[0].from
+          value: [{ipBlock: {cidr: 192.0.2.0/24}}]
+        documentSelector: {path: kind, value: NetworkPolicy}
+
+  - it: the intake disabled renders no policy
+    set:
+      accessRequest.intake.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
