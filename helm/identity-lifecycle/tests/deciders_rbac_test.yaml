@@ -1,0 +1,135 @@
+# The chart grants accessRequest.deciders patch on accessrequests, from the same list the
+# decided-by NamespacedValidatingPolicy restricts the decision to.
+suite: accessRequest deciders RBAC
+templates:
+  - templates/accessrequest.yaml
+release:
+  name: il
+  namespace: krateo-system
+set:
+  accessRequest:
+    enabled: true
+    authn: {usernameCheckCRDVerified: true}
+    keycloak: {url: "https://kc.example.com", realm: krateo, issuer: "https://kc.example.com/realms/krateo", clientId: il, clientSecretRef: {name: kc, key: secret}}
+    confirmation: {linkBaseUrl: "https://cmp.example.com/request-access/confirm"}
+    smtp: {mailbox: noreply@example.com, tenantId: tenant, clientId: app}
+tests:
+  - it: grants one group exactly get/list/watch/patch/update on accessrequests, in the requests' namespace
+    set:
+      accessRequest:
+        namespace: krateo-access-requests
+        deciders: {groups: [admins], users: []}
+    asserts:
+      - containsDocument:
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: Role
+          name: identity-lifecycle-deciders
+          namespace: krateo-access-requests
+          any: true
+      - containsDocument:
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: RoleBinding
+          name: identity-lifecycle-deciders
+          namespace: krateo-access-requests
+          any: true
+
+  - it: the Role has exactly the one rule
+    set:
+      accessRequest:
+        deciders: {groups: [admins], users: []}
+    # the deciders Role is the one Role whose first rule has patch (the controller's has update there)
+    documentSelector:
+      path: rules[0].verbs[3]
+      value: patch
+    asserts:
+      - equal:
+          path: rules
+          value:
+            - apiGroups: ["identity.krateo.io"]
+              resources: ["accessrequests"]
+              verbs: ["get", "list", "watch", "patch", "update"]
+
+  - it: the RoleBinding names the Role and one Group subject
+    set:
+      accessRequest:
+        deciders: {groups: [admins], users: []}
+    documentSelector:
+      path: roleRef.name
+      value: identity-lifecycle-deciders
+    asserts:
+      - equal:
+          path: roleRef
+          value: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: identity-lifecycle-deciders}
+      - equal:
+          path: subjects
+          value:
+            - {kind: Group, apiGroup: rbac.authorization.k8s.io, name: admins}
+
+  - it: groups then users, in list order
+    set:
+      accessRequest:
+        deciders: {groups: [admins, sre], users: [alice]}
+    documentSelector:
+      path: roleRef.name
+      value: identity-lifecycle-deciders
+    asserts:
+      - equal:
+          path: subjects
+          value:
+            - {kind: Group, apiGroup: rbac.authorization.k8s.io, name: admins}
+            - {kind: Group, apiGroup: rbac.authorization.k8s.io, name: sre}
+            - {kind: User, apiGroup: rbac.authorization.k8s.io, name: alice}
+
+  - it: the Role never grants create or delete
+    set:
+      accessRequest:
+        deciders: {groups: [admins], users: []}
+    # the deciders Role is the one Role whose first rule has patch (the controller's has update there)
+    documentSelector:
+      path: rules[0].verbs[3]
+      value: patch
+    asserts:
+      - notContains:
+          path: rules[0].verbs
+          content: delete
+      - notContains:
+          path: rules[0].verbs
+          content: create
+      - lengthEqual:
+          path: rules
+          count: 1
+
+  - it: renders neither object with no deciders (the Kyverno policy stays, nobody may decide)
+    set:
+      accessRequest:
+        deciders: {groups: [], users: []}
+    asserts:
+      - containsDocument:
+          apiVersion: policies.kyverno.io/v1
+          kind: NamespacedValidatingPolicy
+          name: identity-lifecycle-access-request-decided-by
+          namespace: krateo-access-requests
+          any: true
+      - containsDocument:
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: Role
+          name: identity-lifecycle-deciders
+          namespace: krateo-access-requests
+          any: true
+        not: true
+      - containsDocument:
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: RoleBinding
+          name: identity-lifecycle-deciders
+          namespace: krateo-access-requests
+          any: true
+        not: true
+
+  - it: renders neither object with accessRequest disabled
+    set:
+      accessRequest:
+        enabled: false
+        deciders: {groups: [admins], users: [alice]}
+    asserts:
+      - hasDocuments:
+          count: 0
