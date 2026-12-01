@@ -1,0 +1,18 @@
+# Published versions of this repo's chart that must not be pinned.
+#
+# A tag cannot be withdrawn: it stays in the registry and looks like any other release. This list is
+# how a release is marked bad WHERE A PINNING SESSION WILL SEE IT -- installer's CI reads it (once this
+# repo is listed in installer's .github/retraction-sources.yaml) and refuses a pin on a listed version.
+# An EMPTY list is a statement: no published version is known to be actively harmful. An absent file
+# says nothing, and a consumer cannot tell the two apart.
+#
+# `charts` names the CHART, as in the `chart:` field of installer's component-pins.yaml. This repo
+# publishes two charts, from one tag each release:
+#
+#     identity-lifecycle
+#     identity-lifecycle-crds
+#
+# THE RULE FOR ADDING AN ENTRY: retract what is ACTIVELY HARMFUL, not what is merely superseded. A
+# version a consumer legitimately holds today stays available; the list must not become a way to push
+# upgrades. And `use:` MUST ALREADY BE PUBLISHED when the entry lands.
+retracted: []
