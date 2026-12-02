@@ -112,7 +112,7 @@ if [ -n "$vpol" ]; then
   grep -q 'validationActions: \[Deny\]' "$vpol" || err "the validation does not deny"
   grep -q 'operations: \["CREATE", "UPDATE"\]' "$vpol" || err "the validation is not on CREATE and UPDATE"
   [ "$(grep -c 'decided-value' "$vpol")" -ge 3 ] || err "decided-value is not guarded"
-  grep -q 'expression: "\[\\"platform-admins\\"\]"' "$vpol" || err "the decider groups default is not [platform-admins]"
+  grep -q 'expression: "\[\\"admins\\"\]"' "$vpol" || err "the decider groups default is not [admins]"
   grep -q "startsWith('system:serviceaccount:')" "$vpol" || err "a ServiceAccount is not refused as a decider"
   grep -q 'variables.isDecider' "$vpol" || err "the decision change is not limited to deciders"
 fi

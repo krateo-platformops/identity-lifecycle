@@ -192,8 +192,9 @@ accessRequest:
   # on accessrequests in `namespace` (a Role and RoleBinding from this one list, so the
   # permission and the restriction cannot drift); both empty renders neither, and nobody decides.
   # A ServiceAccount never decides (Kyverno), whatever RBAC says or the lists name.
+  # The default names the admins group of the Krateo realm baseline (admins, devs, sre, tenants).
   deciders:
-    groups: [platform-admins]
+    groups: [admins]
     users: []
   # The HubSpot copy (Krateo is the source of truth; a HubSpot outage never blocks a request).
   hubspot:

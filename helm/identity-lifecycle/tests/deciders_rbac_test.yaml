@@ -65,6 +65,22 @@ tests:
           value:
             - {kind: Group, apiGroup: rbac.authorization.k8s.io, name: admins}
 
+  - it: the DEFAULT deciders bind exactly one subject, Group admins (the realm baseline's admins group)
+    documentSelector:
+      path: roleRef.name
+      value: identity-lifecycle-deciders
+    asserts:
+      - equal:
+          path: kind
+          value: RoleBinding
+      - lengthEqual:
+          path: subjects
+          count: 1
+      - equal:
+          path: subjects
+          value:
+            - {kind: Group, apiGroup: rbac.authorization.k8s.io, name: admins}
+
   - it: groups then users, in list order
     set:
       accessRequest:

@@ -25,6 +25,10 @@ Every action emits a Kubernetes event (`IdentityProviderUserDisabled`,
 The poll interval (`-poll`, default `3m`) is the de-provisioning SLO window: a
 deactivated user is fully de-provisioned within this interval.
 
+## Releases
+
+Releases are done by the repository owner only; see [CONTRIBUTING.md](CONTRIBUTING.md#releases).
+
 ## Custom resource
 
 ```yaml
@@ -257,7 +261,7 @@ is the current `spec.decision` and `decided-by` is set (else Ready `DecisionNotA
 `DecisionStampStale`, and nothing is done), and copies the decider to `status.decidedBy`. The
 same policy refuses a request filed stamped or not `Pending`, and an update that changes the
 stamp without changing the decision. **Who decides:** only a member of
-`accessRequest.deciders.groups` (default `platform-admins`) or a user listed in
+`accessRequest.deciders.groups` (default `admins`, the realm baseline's admins group) or a user listed in
 `accessRequest.deciders.users` may change `spec.decision`; a ServiceAccount never may, the
 controller's own included, whatever RBAC allows. The chart grants those same subjects
 `get`, `list`, `watch`, `patch` and `update` on `accessrequests` in the requests' namespace (a `Role`
