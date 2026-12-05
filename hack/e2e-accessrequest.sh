@@ -564,6 +564,25 @@ EOF
 # (deciders.groups [admins], the realm baseline's group), deliberately not overridden above.
 ADMIN=(--as e2e-admin --as-group admins)
 decide() { kubectl -n $NS "${ADMIN[@]}" patch accessrequest "$1" --type merge -p "{\"spec\":{\"decision\":\"$2\"}}"; }
+# The access-requests portal page (a separate chart that creates no RBAC) is readable by the deciders
+# only because the chart's deciders Role grants it: one source for who the deciders are. Asked as a
+# SubjectAccessReview (what `kubectl auth can-i` sends) so the answer does not depend on kubectl
+# resolving the widgets and RESTAction CRDs, which this cluster does not have installed.
+sar() { # sar <verb> <apiGroup> <resource> <user> [group]: allowed (yes/no); the reason in $W/sar.reason
+  jq -nc --arg v "$1" --arg g "$2" --arg r "$3" --arg u "$4" --arg grp "${5:-}" --arg ns "$NS" \
+    '{apiVersion:"authorization.k8s.io/v1",kind:"SubjectAccessReview",spec:({user:$u,resourceAttributes:{namespace:$ns,verb:$v,group:$g,resource:$r}} + (if $grp=="" then {} else {groups:[$grp]} end))}' \
+    | kubectl create -f - -o json 2>/dev/null > "$W/sar.json"
+  jq -r '.status.reason // ""' "$W/sar.json" > "$W/sar.reason"
+  jq -r 'if .status.allowed then "yes" else "no" end' "$W/sar.json"
+}
+F0=$FAILS
+expect "$(sar get widgets.templates.krateo.io tables e2e-admin admins)" yes "a decider (group admins) may read the portal page's widgets"
+expect "$(sar get templates.krateo.io restactions e2e-admin admins)" yes "a decider may read the page's RESTAction"
+expect "$(sar list widgets.templates.krateo.io buttons e2e-admin admins)" yes "a decider may list the page's buttons"
+expect "$(sar get widgets.templates.krateo.io tables e2e-nonadmin)" no "a non-decider (no deciders group) may NOT read the page's widgets"
+expect "$(sar get templates.krateo.io restactions e2e-nonadmin)" no "a non-decider may NOT read the page's RESTAction"
+expect "$(sar delete widgets.templates.krateo.io tables e2e-admin admins)" no "a decider may NOT delete the page's widgets (read only)"
+[ "$FAILS" = "$F0" ] || { echo "      last review reason: $(cat "$W/sar.reason")"; kubectl -n $NS get role,rolebinding identity-lifecycle-deciders -o yaml | grep -v "^  \(uid\|resourceVersion\|creationTimestamp\)" | sed 's/^/      /'; }
 
 pf krateo-system svc/identity-lifecycle-intake 18090 80
 IN=http://localhost:18090/request-access/api/v1/requests
@@ -878,6 +897,21 @@ decide "$(arname rej@e2e.example.invalid)" Rejected >/dev/null
 waitFor 60 sh -c "[ \"\$(kubectl -n $NS get accessrequest $(arname rej@e2e.example.invalid) -o jsonpath='{.status.phase}')\" = Rejected ]" \
   && pass "Rejected" || fail "reject: $(ar "$(arname rej@e2e.example.invalid)" '{.status.phase}')"
 expect "$(kcusers e2erej)/$(kcmails rej@e2e.example.invalid)" "0/0" "a rejection writes nothing to Keycloak and sends nothing"
+
+step "11b. the portal page's decision body: admitted for a decider, stamped like any approval"
+# The page PATCHes the request with metadata (name, namespace) beside the decision. A separate request
+# from step 8's so both body shapes stay covered.
+file pg@e2e.example.invalid e2epg
+RPG=$(arname pg@e2e.example.invalid)
+PAGE_BODY=$(jq -nc --arg n "$RPG" --arg ns "$NS" '{metadata:{name:$n,namespace:$ns},spec:{decision:"Approved"}}')
+kubectl -n $NS "${ADMIN[@]}" patch accessrequest "$RPG" --type merge -p "$PAGE_BODY" >/dev/null \
+  && pass "the page's body (metadata + spec.decision) is admitted for a decider" || fail "the page's body was refused for a decider"
+expect "$(ar "$RPG" '{.metadata.annotations.access\.krateo\.io/decided-by}/{.metadata.annotations.access\.krateo\.io/decided-value}')" \
+  "e2e-admin/Approved" "Kyverno stamped the decider and the decision for the page's body"
+waitFor 90 sh -c "[ \"\$(kubectl -n $NS get accessrequest $RPG -o jsonpath='{.status.phase}')\" = EmailQueued ]" \
+  && pass "page-approved request: phase EmailQueued" || { fail "page-approved phase: $(ar "$RPG" '{.status.phase} {.status.conditions}')"; diagnose; }
+expect "$(ar "$RPG" '{.status.decidedBy}')" "e2e-admin" "status.decidedBy from the stamp (page body)"
+expect "$(kcusers e2epg)" 1 "the page-approved request has its Keycloak user"
 
 step "12. deletion keeps the Keycloak user"
 kubectl -n $NS --as e2e-admin delete accessrequest "$R" --wait=false >/dev/null

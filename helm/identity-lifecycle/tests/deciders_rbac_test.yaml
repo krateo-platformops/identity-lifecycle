@@ -33,7 +33,7 @@ tests:
           namespace: krateo-access-requests
           any: true
 
-  - it: the Role has exactly the one rule
+  - it: the Role has the accessrequests rule and the portal page read rules
     set:
       accessRequest:
         deciders: {groups: [admins], users: []}
@@ -48,6 +48,12 @@ tests:
             - apiGroups: ["identity.krateo.io"]
               resources: ["accessrequests"]
               verbs: ["get", "list", "watch", "patch", "update"]
+            - apiGroups: ["widgets.templates.krateo.io"]
+              resources: ["flexes", "pageheaders", "cards", "tables", "paragraphs", "buttons"]
+              verbs: ["get", "list", "watch"]
+            - apiGroups: ["templates.krateo.io"]
+              resources: ["restactions"]
+              verbs: ["get"]
 
   - it: the RoleBinding names the Role and one Group subject
     set:
@@ -113,7 +119,13 @@ tests:
           content: create
       - lengthEqual:
           path: rules
-          count: 1
+          count: 3
+      - notContains:
+          path: rules[1].verbs
+          content: patch
+      - notContains:
+          path: rules[2].verbs
+          content: list
 
   - it: renders neither object with no deciders (the Kyverno policy stays, nobody may decide)
     set:
@@ -140,6 +152,28 @@ tests:
           namespace: krateo-access-requests
           any: true
         not: true
+
+  - it: no page read rule is rendered in any Role with no deciders (the deciders Role is not rendered)
+    set:
+      accessRequest:
+        deciders: {groups: [], users: []}
+    documentSelector:
+      path: kind
+      value: Role
+      matchMany: true
+    asserts:
+      - notContains:
+          path: rules
+          content:
+            apiGroups: ["widgets.templates.krateo.io"]
+            resources: ["flexes", "pageheaders", "cards", "tables", "paragraphs", "buttons"]
+            verbs: ["get", "list", "watch"]
+      - notContains:
+          path: rules
+          content:
+            apiGroups: ["templates.krateo.io"]
+            resources: ["restactions"]
+            verbs: ["get"]
 
   - it: renders neither object with accessRequest disabled
     set:
