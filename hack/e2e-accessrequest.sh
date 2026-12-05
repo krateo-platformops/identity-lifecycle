@@ -4,14 +4,49 @@
 #
 #   usage: KUBECONFIG=<disposable cluster> EXPECT_CONTEXT=<its context> \
 #          IMAGE=ghcr.io/krateo-platformops/identity-lifecycle:<tag>@sha256:<digest> \
-#          REALM_RENDERED=<helm template output of the krateo-keycloak-realm chart> \
+#          REALM_RENDERED=<file> BRIDGE_RENDERED=<file> \
+#          AUTHN_VERSION=<x.y.z> AUTHN_CHARTS=<dir> AUTHN_IMAGE_DIGEST=sha256:<digest> \
+#          [TENANT_POLICY=<file> [TENANT_POLICY_RBAC=<dir>] [KYVERNO_VALUES=<file>]] \
 #          hack/e2e-accessrequest.sh
 #
-# REALM_RENDERED must render identityLifecycle and ideClient (krateo-keycloak-realm >= 0.5.3, with
-# ideClient.audience = MCP_AUD), and authn must be >= 0.52.0 (/delegate exchanges an identity
-# provider's access token). BRIDGE_RENDERED is the helm template output of the agentiko-mcp-server
-# chart with auth.mode=exchange, auth.mapping.oidcConfig=keycloak and auth.mapping.subjectAudiences
-# [MCP_AUD]: its authn mapping and ServiceAccount are applied verbatim (the bridge's Deployment is not).
+# Required:
+#   IMAGE               the identity-lifecycle image under test, pinned by digest (CI-built).
+#   REALM_RENDERED      `helm template` output of the krateo-keycloak-realm chart (krateo-keycloak-realm
+#                       >= 0.5.3), ALWAYS rendered with `--api-versions oidc.authn.krateo.io/v1alpha1/OIDCConfig`
+#                       (else the OIDCConfig is not rendered), with identityLifecycle.enabled=true,
+#                       ideClient.enabled=true, mcp.audience=<MCP_AUD, default https://cmp.example.com/mcp>,
+#                       parentClient.redirectUris=<list> and oidcConfig.keycloakUrl=<url>. Its realm, groups,
+#                       identity-lifecycle client and IDE client are used verbatim.
+#   BRIDGE_RENDERED     `helm template` output of the agentiko-mcp-server chart (chart/ of
+#                       krateo-agentiko/agentiko-mcp-server, at origin/main; record the commit) with
+#                       auth.mode=exchange, auth.mapping.oidcConfig=keycloak and
+#                       auth.mapping.subjectAudiences=[<MCP_AUD>]. Its authn mapping and ServiceAccount are
+#                       applied verbatim (the bridge's Deployment is not). The mapping requires an audience
+#                       and lists krateo-agent-gateway.krateo-system, snowplow.krateo-system and
+#                       krateo-sse-proxy.krateo-system (auth.delegate.*), never agentiko.
+#   AUTHN_VERSION       the authn release to install (>= 0.57.0: /delegate's subjectAudiences), e.g. 0.61.0.
+#   AUTHN_CHARTS        a directory holding authn.tgz and authn-crds.tgz of that release. They come from
+#                       `helm pull oci://ghcr.io/krateo-platformops/charts/authn --version $AUTHN_VERSION`
+#                       (and .../charts/authn-crds), renamed to those two file names.
+#   AUTHN_IMAGE_DIGEST  sha256:<digest> of ghcr.io/krateo-platformops/authn:$AUTHN_VERSION (the index digest,
+#                       e.g. from `docker buildx imagetools inspect ghcr.io/krateo-platformops/authn:$AUTHN_VERSION`);
+#                       the install pins the image by it and the run checks the Deployment runs it.
+# Optional (they gate steps 15, 15b and 15c, the whole journey and the IDE sign-in; unset, those are skipped):
+#   TENANT_POLICY       the tenant onboarding policy file, applied verbatim: a Kyverno policy that generates
+#                       namespace tenant-<user> with Role tenant-composition-role, RoleBinding
+#                       tenant-composition-rolebinding, LimitRange tenant-default-requests and ResourceQuota
+#                       tenant-quota from authn's <user>-clientconfig Secret. The current source is
+#                       policies/kyverno/tenant-onboarding.yaml (a GeneratingPolicy, policies.kyverno.io/v1) of
+#                       krateo-platformops/saas, which replaced the ClusterPolicy tenant-namespace-on-login
+#                       (the demo-policy.yaml of the acmp work tree is that old ClusterPolicy; do not use it).
+#   KYVERNO_VALUES      with that policy: policies/kyverno/kyverno-values.yaml of the same repo (the grants
+#                       Kyverno's controllers need to create and report on it; they must exist before the
+#                       policy). Passed to the Kyverno install with -f.
+#   TENANT_POLICY_RBAC  a directory of *.json ClusterRoles/Bindings applied before the policy. Only the old
+#                       demo ClusterPolicy needed it; unset for the saas policy.
+#
+# authn must be >= 0.57.0: /delegate exchanges an identity provider's access token and checks a jwt subject's
+# aud against the actor's subjectAudiences.
 #
 # The fixture realm is the realm chart's own: its KeycloakRealm spec (realm name, lifespan,
 # flags) and its KeycloakGroups (tenants, admins, ...) are read from REALM_RENDERED, never
@@ -42,15 +77,18 @@
 #     from its chart): the IDE's Keycloak access token, exchanged by the bridge, is refused before the
 #     person's first portal sign-in (403 SubjectNotSignedIn, no credential written) and exchanged after
 #     it: for the person, acted by the bridge as its mapping's principal, for the audience the mapping
-#     allows (agentiko); asking for the MCP audience instead is refused (400 InvalidTarget); a
+#     allows and the exchange names (the agent gateway's); asking for the MCP audience or for agentiko
+#     instead is refused (400 InvalidTarget); a
 #     subject token minted for another audience (the portal client's) is refused (401
 #     SubjectTokenInvalid); and through a mapping whose OIDCConfig admits only admins
 #     the same person (tenants) is refused (403 GroupNotAllowed) while the bridge's still admits;
 #     two audiences in one request (400 InvalidRequestBody), a mapping listing only another issuer
 #     and one with no subjectTokens (403 DelegationNotAllowed), and the delegated token re-offered
 #     as the subject are refused, none issuing a token; offered as a JWT subject (authn's own keys)
-#     the bridge's delegated token is refused for depth (403 DelegationTooDeep, maxDepth 1), while a
-#     mapping allowing depth 2 accepts it and nests the actors (act.act);
+#     the bridge's delegated token is refused because the bridge is not a recipient of it (403
+#     SubjectAudienceNotAllowed), while a mapping listing the gateway in subjectAudiences and allowing
+#     depth 2 accepts it and nests the actors (act.act), and the same mapping at depth 1 is refused
+#     for depth (403 DelegationTooDeep);
 #   - deleting a request removes it and keeps the Keycloak user;
 #   - the SMTP sink down -> Ready EmailFailed (HTTP 500), phase UserCreated, the failure counter;
 #     the sink back -> the email is queued and arrives, one user only.
@@ -63,6 +101,9 @@ set -uo pipefail
 : "${IMAGE:?ghcr.io/...:<tag>@sha256:<digest>}"
 : "${REALM_RENDERED:?helm template output of krateo-keycloak-realm}"
 : "${BRIDGE_RENDERED:?helm template output of agentiko-mcp-server (auth.mode=exchange)}"
+: "${AUTHN_VERSION:?authn release, e.g. 0.61.0}"
+: "${AUTHN_CHARTS:?directory holding authn.tgz and authn-crds.tgz}"
+: "${AUTHN_IMAGE_DIGEST:?sha256:<digest> of ghcr.io/krateo-platformops/authn:\$AUTHN_VERSION}"
 # CLIENT_ROLES and the client itself come from the realm chart (REALM_RENDERED, step 3).
 case "$IMAGE" in *@sha256:*) ;; *) echo "IMAGE must be pinned by digest"; exit 2;; esac
 ctx=$(kubectl config current-context 2>/dev/null || true)
@@ -273,7 +314,9 @@ expect "$(A "$KC/admin/realms/krateo/users/$SA/role-mappings/clients/$RM" | jq -
   "$(tr ',' '\n' <<<"$CLIENT_ROLES" | sort | paste -sd, -)" "the client holds exactly those roles"
 
 step "4. Kyverno chart $KYVERNO_CHART_VERSION (v1.19.2)"
-helm install kyverno kyverno --repo https://kyverno.github.io/kyverno/ --version "$KYVERNO_CHART_VERSION" \
+# KYVERNO_VALUES (optional, with TENANT_POLICY): the grants Kyverno's controllers need for that policy, in
+# place before the policy exists (Kyverno checks them when a policy is created).
+helm install kyverno kyverno --repo https://kyverno.github.io/kyverno/ --version "$KYVERNO_CHART_VERSION" ${KYVERNO_VALUES:+-f "$KYVERNO_VALUES"} \
   -n kyverno --create-namespace --wait --timeout 10m > "$W/kyverno.log" 2>&1 \
   && pass "kyverno installed" || { fail "kyverno install"; tail -20 "$W/kyverno.log"; diagnose; exit 1; }
 expect "$(kubectl -n kyverno get deploy kyverno-admission-controller -o jsonpath='{.spec.template.spec.containers[0].image}' | sed 's/.*://')" \
@@ -962,8 +1005,26 @@ kubectl create clusterrolebinding e2e-tenant-policy-author --clusterrole=cluster
   --user="$(kubectl auth whoami -o jsonpath='{.status.userInfo.username}')" >/dev/null 2>&1
 for f in "${TENANT_POLICY_RBAC:-/nonexistent}"/*.json; do [ -f "$f" ] && jq 'del(.metadata.resourceVersion,.metadata.uid,.metadata.creationTimestamp,.metadata.managedFields)' "$f" | kubectl apply -f - >/dev/null; done
 kubectl apply -f "$TENANT_POLICY" >/dev/null 2>&1 && pass "the tenant policy is applied" || fail "the tenant policy"
-waitFor 30 sh -c "[ \"\$(kubectl get clusterpolicy \$(jq -r .metadata.name '$TENANT_POLICY') -o jsonpath='{.status.conditions[?(@.type==\"Ready\")].status}')\" = True ]" \
-  && pass "the tenant policy is Ready" || fail "the tenant policy is not Ready"
+# Ready is the policy's own status: the Ready condition (ClusterPolicy) or conditionStatus.ready
+# (GeneratingPolicy, policies.kyverno.io/v1), whichever kind the file holds. Kyverno marks a generate
+# policy Ready only after its webhook is configured and its controllers' RBAC is granted, so a short
+# fixed wait is fragile: on an earlier run a 60 s wait failed while the policy became Ready afterwards
+# and the tenant was provisioned. Measured (GeneratingPolicy, Kyverno 1.19.2, kind): Ready 2 s after the
+# apply (WebhookConfigured and RBACPermissionsGranted both stamped 2 s later). The bound is
+# TENANT_POLICY_READY_TIMEOUT seconds, default 120, about 60x that, for a loaded runner; the pass line prints the
+# time it took. On timeout the policy's status is printed and the check fails, it is not loosened.
+policy_ready() { kubectl get -f "$TENANT_POLICY" -o json 2>/dev/null | jq -e '.status | ((.conditions // []) | map(select(.type == "Ready" and .status == "True")) | length > 0) or (.conditionStatus.ready == true)' >/dev/null; }
+POLICY_T0=$(date +%s); POLICY_TMO=${TENANT_POLICY_READY_TIMEOUT:-120}
+while ! policy_ready; do
+  [ $(( $(date +%s) - POLICY_T0 )) -ge "$POLICY_TMO" ] && break
+  sleep 2
+done
+if policy_ready; then
+  pass "the tenant policy is Ready (after $(( $(date +%s) - POLICY_T0 )) s of at most $POLICY_TMO s)"
+else
+  fail "the tenant policy is not Ready after $POLICY_TMO s; its status:"
+  kubectl get -f "$TENANT_POLICY" -o json 2>&1 | jq -c '{kind, name: .metadata.name, status: .status}' 2>&1 | sed 's/^/      /'
+fi
 # The portal's and the IDE's clients, from the realm chart's own KeycloakClients (both public,
 # PKCE S256, groups mapper; the IDE's adds the MCP audience). Selected by clientId: both are public.
 PORTAL_CLIENT_ID=${PORTAL_CLIENT_ID:-krateo-portal}; IDE_CLIENT_ID=${IDE_CLIENT_ID:-krateo-ide}
@@ -1080,7 +1141,14 @@ BPY
 [ $? -eq 0 ] && pass "agentiko-mcp-server's chart renders its authn mapping and ServiceAccount" || fail "BRIDGE_RENDERED"
 BRIDGE=$(jq -r .metadata.name "$W/bridge-mapping.json")
 BRIDGE_PRINCIPAL=$(jq -r '.spec.principal // "service"' "$W/bridge-mapping.json")
-ISSUED_AUD=$(jq -r '.spec.delegation.audiences | if length == 1 then .[0] else error("want exactly one audience") end' "$W/bridge-mapping.json")
+# The bridge's mapping has no default audience (audienceRequired): every /delegate names the downstream it
+# calls. The e2e models "the bridge calling Agentiko", which is the A2A path through the agent gateway.
+# Per the agentiko-mcp-server owner, the mapping lists three audiences (auth.delegate.*): the agent gateway
+# (A2A, the normal one), snowplow and krateo-sse-proxy; never Agentiko's own name.
+ISSUED_AUD=krateo-agent-gateway.krateo-system
+AGENTIKO_AUD=agentiko
+expect "$(jq -r --arg a "$ISSUED_AUD" --arg g "$AGENTIKO_AUD" '.spec.delegation | [.audienceRequired, .maxDepth, (.audiences | index($a) != null), (.audiences | index($g) == null), (.audiences | length)] | @tsv' "$W/bridge-mapping.json")" \
+  "$(printf 'true\t1\ttrue\ttrue\t3')" "precondition: the bridge's mapping requires an audience, maxDepth 1, lists $ISSUED_AUD (and two more) and not $AGENTIKO_AUD"
 expect "$(jq -r --arg a "$MCP_AUD" '[.spec.delegation.allowed, (.spec.delegation.subjectTokens == [{"oidcConfig": "keycloak", "audiences": [$a]}]), (.spec.serviceAccountRef.namespace == .metadata.namespace)] | @tsv' "$W/bridge-mapping.json")" \
   "$(printf 'true\ttrue\ttrue')" "the bridge's mapping exchanges only the keycloak OIDCConfig's tokens for $MCP_AUD, its ServiceAccount in authn's namespace"
 ide_token() { # ide_token <user> <password> <jar tag>: sets IDE_AT ("" on failure)
@@ -1157,6 +1225,10 @@ expect "$(jq -r '[.token_type, (.expires_in > 0 and .expires_in <= 900)] | @tsv'
 delegate "$IDE_AT" "$MCP_AUD"
 expect "$DCODE/$(jq -r '.details.causes[0].reason // empty' "$W/delegate.json")" "400/InvalidTarget" "control: asking for $MCP_AUD (outside the mapping's audiences) is refused (400 InvalidTarget)"
 expect "$(jq -r '.access_token // empty' "$W/delegate.json")" "" "an audience the mapping does not name: no token issued"
+# The bridge must never hold a token addressed to Agentiko: its mapping does not name it.
+delegate "$IDE_AT" "$AGENTIKO_AUD"
+expect "$DCODE/$(jq -r '.details.causes[0].reason // empty' "$W/delegate.json")" "400/InvalidTarget" "the bridge cannot obtain a token addressed to $AGENTIKO_AUD (400 InvalidTarget)"
+expect "$(jq -r '.access_token // empty' "$W/delegate.json")" "" "audience $AGENTIKO_AUD: no token issued"
 # Refusal arm (authn asked): a subject token minted for ANOTHER audience. The same person, signed in,
 # through the portal client (krateo-portal: no MCP audience mapper), exchanged at Keycloak's token
 # endpoint like the portal's backend would. Precondition asserted, so the 401 is about the audience:
@@ -1240,26 +1312,42 @@ CHAIN="$DCODE/$(jq -r '.details.causes[0].reason // empty' "$W/delegate.json")"
 case "$CHAIN" in 200/*) fail "a delegated token re-offered as the subject was EXCHANGED ($CHAIN)";; *) pass "a delegated token re-offered as the subject is refused ($CHAIN)";; esac
 expect "$(jq -r '.access_token // empty' "$W/delegate.json")" "" "re-offered delegated token: no token issued"
 # That refusal is the identity-provider path: subject_token_type access_token matches the issuer against
-# subjectTokens (authn delegate.go:185). As a JWT the same token is verified against authn's OWN keys and
-# the depth check runs: chainDepth > min(maxDepth, MaxActorDepth) -> 403 DelegationTooDeep. The bridge's
-# mapping (its chart) sets maxDepth 1, so it must not be able to chain on its own delegated token.
+# subjectTokens. As a JWT the same token is verified against authn's OWN keys. Per the authn owner
+# (authn >= 0.57.0, delegate.go), the handler's order is: the actor is authenticated; its mapping has
+# delegation.allowed and maxDepth; the requested audience is one of the actor's spec.delegation.audiences;
+# the subject token is verified (a jwt subject must carry an aud listed in the ACTOR's
+# spec.delegation.subjectAudiences; no aud is always accepted; subjectAudiences omitted = only aud-less
+# tokens; a mismatch is 403 SubjectAudienceNotAllowed); then the depth is checked (403 DelegationTooDeep).
 JWT_STT=urn:ietf:params:oauth:token-type:jwt
-expect "$(jq -r '.spec.delegation.maxDepth' "$W/bridge-mapping.json")" "1" "precondition: the bridge's mapping (its chart) allows delegation depth 1"
+# (a) The bridge re-offers its own delegated token: that token is addressed to $ISSUED_AUD and the bridge's
+# mapping lists no subjectAudiences, so it is not a recipient: refused at the subject, before the depth.
+expect "$(printf %s "$DTOK" | jwt_claims | jq -r '[(.aud | if type == "array" then join(",") else . end), (.act.sub)] | @tsv')" \
+  "$(printf '%s\t%s' "$ISSUED_AUD" "$BRIDGE")" "precondition: the re-offered token is addressed to $ISSUED_AUD, acted by $BRIDGE"
+expect "$(jq -r '.spec.delegation.subjectAudiences // [] | length' "$W/bridge-mapping.json")" 0 "precondition: the bridge's mapping (its chart) sets no subjectAudiences"
 DELEGATE_STT=$JWT_STT delegate "$DTOK" "$ISSUED_AUD"
-expect "$DCODE/$(jq -r '.details.causes[0].reason // empty' "$W/delegate.json")" "403/DelegationTooDeep" "the bridge cannot chain: its own delegated token as a JWT subject is refused (403 DelegationTooDeep)"
-expect "$(jq -r '.access_token // empty' "$W/delegate.json")" "" "chained exchange beyond maxDepth: no token issued"
-# Positive control: a test-only mapping equal to the bridge's but maxDepth 2 accepts the same request,
-# so the 403 above is the depth and nothing else; its token nests the actors (act.act).
+expect "$DCODE/$(jq -r '.details.causes[0].reason // empty' "$W/delegate.json")" "403/SubjectAudienceNotAllowed" "the bridge cannot chain: its own delegated token as a JWT subject is refused, it is not a recipient (403 SubjectAudienceNotAllowed)"
+expect "$(jq -r '.access_token // empty' "$W/delegate.json")" "" "chained exchange by a non-recipient: no token issued"
+# (b) Positive depth 2: a test-only mapping equal to the bridge's but maxDepth 2 and subjectAudiences
+# [$ISSUED_AUD] (the gateway is the recipient) exchanges the same token; it nests the actors (act.act).
 D2=e2e-delegate-depth2
-testmap "$D2" '.delegation.maxDepth = 2'
+testmap "$D2" '.delegation.maxDepth = 2 | .delegation.subjectAudiences = ["'"$ISSUED_AUD"'"]'
 for _ in $(seq 1 10); do DELEGATE_SA=$D2 DELEGATE_STT=$JWT_STT delegate "$DTOK" "$ISSUED_AUD"; [ "$DCODE" = 200 ] && break; sleep 3; done
-expect "$DCODE" 200 "control: a mapping allowing depth 2 exchanges the same delegated token (the refusal was the depth)"
-expect "$(jq -r '.access_token // empty' "$W/delegate.json" | jwt_claims 2>/dev/null | jq -r '[.act.sub, .act.act.sub] | @tsv')" \
+expect "$DCODE" 200 "control: a recipient mapping allowing depth 2 exchanges the bridge's delegated token"
+D2CLAIMS=$(jq -r '.access_token // empty' "$W/delegate.json" | jwt_claims 2>/dev/null)
+expect "$(jq -r '[.act.sub, .act.act.sub] | @tsv' <<<"$D2CLAIMS")" \
   "$(printf '%s\t%s' "$D2" "$BRIDGE")" "the depth-2 token nests the actors: act.sub $D2, act.act.sub $BRIDGE"
+# The issued aud is one of the depth-2 mapping's own audiences, and never the bridge.
+expect "$(jq -r --slurpfile m "$W/bridge-mapping.json" '[(.aud | if type == "array" then . else [.] end) as $a | ($a | length), ($a | all(. as $x | $m[0].spec.delegation.audiences | index($x) != null)), ($a | index("'"$BRIDGE"'") == null)] | @tsv' <<<"$D2CLAIMS")" \
+  "$(printf '1\ttrue\ttrue')" "the depth-2 token's aud is one of $D2's own audiences and does not name $BRIDGE"
+# (c) Depth is still enforced: the same recipient mapping with maxDepth 1 refuses the same token.
+D1=e2e-delegate-depth1
+testmap "$D1" '.delegation.maxDepth = 1 | .delegation.subjectAudiences = ["'"$ISSUED_AUD"'"]'
+for _ in $(seq 1 10); do DELEGATE_SA=$D1 DELEGATE_STT=$JWT_STT delegate "$DTOK" "$ISSUED_AUD"; [ "$DCODE/$(jq -r '.details.causes[0].reason // empty' "$W/delegate.json")" = "403/DelegationTooDeep" ] && break; sleep 3; done
+expect "$DCODE/$(jq -r '.details.causes[0].reason // empty' "$W/delegate.json")" "403/DelegationTooDeep" "a recipient mapping with maxDepth 1 refuses the same token for depth (403 DelegationTooDeep)"
+expect "$(jq -r '.access_token // empty' "$W/delegate.json")" "" "chained exchange beyond maxDepth: no token issued"
+unset D2CLAIMS
 unset DTOK
-kubectl -n krateo-system delete serviceaccounts.serviceaccount.authn.krateo.io "$D2" --ignore-not-found >/dev/null
-kubectl -n krateo-system delete serviceaccount "$D2" --ignore-not-found >/dev/null
-for n in "$OI" "$NS0"; do
+for n in "$D1" "$D2" "$OI" "$NS0"; do
   kubectl -n krateo-system delete serviceaccounts.serviceaccount.authn.krateo.io "$n" --ignore-not-found >/dev/null
   kubectl -n krateo-system delete serviceaccount "$n" --ignore-not-found >/dev/null
 done
