@@ -264,9 +264,10 @@ rules:
     verbs: ["get", "list", "watch", "patch", "update"]
   # Read access to the access-requests portal page (the separate portal chart
   # helm/access-requests-page installs its widgets and RESTAction in this namespace). That
-  # chart creates no RBAC, so the deciders list stays single-source: accessRequest.deciders
-  # decides both who may decide and who may read the page. A non-decider cannot read the page
-  # root, gets no menu entry and cannot read the RESTAction.
+  # chart creates no RBAC, so accessRequest.deciders is the one list that grants the deciders
+  # read on the page's objects. The request data (the accessrequests the RESTAction lists) is
+  # readable only by deciders. Whether others also see the page's layout depends on the
+  # platform's own RBAC, which this chart does not control.
   - apiGroups:
       - widgets.templates.krateo.io
     resources:
