@@ -14,7 +14,7 @@
 # [MCP_AUD]: its authn mapping and ServiceAccount are applied verbatim (the bridge's Deployment is not).
 #
 # The fixture realm is the realm chart's own: its KeycloakRealm spec (realm name, lifespan,
-# flags) and its KeycloakGroups (tenants, platform-admins) are read from REALM_RENDERED, never
+# flags) and its KeycloakGroups (tenants, admins, ...) are read from REALM_RENDERED, never
 # retyped; only the SMTP server (the sink) is the fixture's. identity-lifecycle's own client and its
 # realm-management roles are the chart's too (KeycloakClient + KeycloakServiceAccountRoleMapping,
 # krateo-keycloak-realm >= 0.5.0 with identityLifecycle.enabled).
@@ -44,7 +44,7 @@
 #     it: for the person, acted by the bridge as its mapping's principal, for the audience the mapping
 #     allows (agentiko); asking for the MCP audience instead is refused (400 InvalidTarget); a
 #     subject token minted for another audience (the portal client's) is refused (401
-#     SubjectTokenInvalid); and through a mapping whose OIDCConfig admits only platform-admins
+#     SubjectTokenInvalid); and through a mapping whose OIDCConfig admits only admins
 #     the same person (tenants) is refused (403 GroupNotAllowed) while the bridge's still admits;
 #     two audiences in one request (400 InvalidRequestBody), a mapping listing only another issuer
 #     and one with no subjectTokens (403 DelegationNotAllowed), and the delegated token re-offered
@@ -415,7 +415,6 @@ accessRequest:
     apiUrl: https://hubspot-api.invalid
     processingConsentText: e2e
     tokenSecretRef: {name: hubspot-private-app-absent, key: token}
-  deciders: {groups: [platform-admins]}
   intake:
     enabled: true
     ratePerMinute: 600
@@ -518,8 +517,9 @@ metadata: {name: e2e-admin}
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: e2e-admin}
 subjects: [{kind: User, apiGroup: rbac.authorization.k8s.io, name: e2e-admin}, {kind: User, apiGroup: rbac.authorization.k8s.io, name: e2e-nonadmin}]
 EOF
-# An administrator decides as a member of the decider group platform-admins.
-ADMIN=(--as e2e-admin --as-group platform-admins)
+# An administrator decides as a member of the decider group admins: the chart default
+# (deciders.groups [admins], the realm baseline's group), deliberately not overridden above.
+ADMIN=(--as e2e-admin --as-group admins)
 decide() { kubectl -n $NS "${ADMIN[@]}" patch accessrequest "$1" --type merge -p "{\"spec\":{\"decision\":\"$2\"}}"; }
 
 pf krateo-system svc/identity-lifecycle-intake 18090 80
@@ -985,7 +985,7 @@ spec:
   issuer: http://$KCH/realms/krateo
   redirectURI: "$REDIR"
   clientID: $(jq -r .clientId "$W/client.json")
-  allowedGroups: [tenants, platform-admins]
+  allowedGroups: [tenants, admins]
 EOF
 [ $? -eq 0 ] && pass "authn's OIDCConfig keycloak (public client, as on demo)" || fail "OIDCConfig"
 
@@ -1176,14 +1176,14 @@ expect "$(jq -r '.access_token // empty' "$W/delegate.json")" "" "the refused ex
 unset PORTAL_AT
 # Refusal arm (authn asked): GroupNotAllowed on /delegate comes from the OIDCConfig the mapping's
 # subjectTokens[].oidcConfig names (spec.allowedGroups), not from the mapping. So: a test-only
-# OIDCConfig identical to `keycloak` except allowedGroups [platform-admins] ($J is in tenants only),
+# OIDCConfig identical to `keycloak` except allowedGroups [admins] ($J is in tenants only),
 # and a test-only ServiceAccount + mapping identical to the bridge's except the name and that one
 # subjectTokens entry. The bridge's render and the real `keycloak` OIDCConfig are not touched, and
 # no portal sign-in is routed through the test OIDCConfig (its allowedGroups would gate that too).
 GC=e2e-delegate-groupcheck
 kubectl -n krateo-system get oidcconfigs.oidc.authn.krateo.io keycloak -o json \
-  | jq --arg n "$GC" '{apiVersion, kind, metadata: {name: $n, namespace: .metadata.namespace}, spec: (.spec | .allowedGroups = ["platform-admins"])}' \
-  | kubectl apply -f - >/dev/null && pass "a test-only OIDCConfig $GC: keycloak's, admitting only platform-admins" || fail "OIDCConfig $GC"
+  | jq --arg n "$GC" '{apiVersion, kind, metadata: {name: $n, namespace: .metadata.namespace}, spec: (.spec | .allowedGroups = ["admins"])}' \
+  | kubectl apply -f - >/dev/null && pass "a test-only OIDCConfig $GC: keycloak's, admitting only admins" || fail "OIDCConfig $GC"
 jq --arg n "$GC" '.metadata = {name: $n, namespace: .metadata.namespace}' "$W/bridge-sa.json" | kubectl apply -f - >/dev/null \
   && pass "a test-only ServiceAccount $GC" || fail "ServiceAccount $GC"
 jq --arg n "$GC" '.metadata = {name: $n, namespace: .metadata.namespace} | .spec.serviceAccountRef.name = $n
@@ -1199,7 +1199,7 @@ for _ in $(seq 1 10); do
   [ "$DCODE/$(jq -r '.details.causes[0].reason // empty' "$W/delegate.json")" = "403/GroupNotAllowed" ] && break
   sleep 3
 done
-expect "$DCODE/$(jq -r '.details.causes[0].reason // empty' "$W/delegate.json")" "403/GroupNotAllowed" "/delegate through a mapping whose OIDCConfig admits only platform-admins refuses $J (tenants): 403 GroupNotAllowed"
+expect "$DCODE/$(jq -r '.details.causes[0].reason // empty' "$W/delegate.json")" "403/GroupNotAllowed" "/delegate through a mapping whose OIDCConfig admits only admins refuses $J (tenants): 403 GroupNotAllowed"
 expect "$(jq -r '.access_token // empty' "$W/delegate.json")" "" "the refused exchange issued no token"
 # Control on the same run: the real bridge, same token and person, is still admitted.
 delegate "$IDE_AT" "$ISSUED_AUD"
@@ -1270,7 +1270,7 @@ kubectl -n krateo-system delete oidcconfigs.oidc.authn.krateo.io "$GC" --ignore-
 rm -f "$W/delegate.json"; unset IDE_AT DCLAIMS
 
 step "15b. allowedGroups is enforced: a realm user in no admitted group is refused at sign-in"
-# The OIDCConfig above admits [tenants, platform-admins] (krateo-057's decided shape). A realm group
+# The OIDCConfig above admits [tenants, admins] (krateo-057's decided shape). A realm group
 # outside that list must not reach a credential, whatever else the user can do in Keycloak. The user
 # is made by the admin API, NOT by the joiner: the subject here is authn's filter, and the joiner
 # only ever puts users in `group` (tenants). The positive control is the same user admitted once
