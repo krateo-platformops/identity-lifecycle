@@ -25,7 +25,7 @@ func TestManagerOptionsSchemeCoversTheCache(t *testing.T) {
 		"AccessRequest on":  {Namespace: "krateo-access-requests"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			o, err := managerOptions(ar, time.Hour, false)
+			o, err := managerOptions(ar, nil, time.Hour, false)
 			if err != nil {
 				t.Fatal(err)
 			}

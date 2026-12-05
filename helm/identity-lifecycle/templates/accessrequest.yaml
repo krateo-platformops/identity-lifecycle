@@ -260,7 +260,7 @@ metadata:
     {{- include "identity-lifecycle.labels" $ | nindent 4 }}
 rules:
   - apiGroups: ["identity.krateo.io"]
-    resources: ["accessrequests"]
+    resources: ["accessrequests"{{ if (($.Values.agentClientRequests).enabled) }}, "agentclientrequests"{{ end }}]
     verbs: ["get", "list", "watch", "patch", "update"]
   # Read access to the access-requests portal page (the separate portal chart
   # helm/access-requests-page installs its widgets and RESTAction in this namespace). That

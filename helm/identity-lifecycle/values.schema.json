@@ -172,6 +172,45 @@
         }
       }
     },
+    "agentClientRequests": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "One request per self-registered, never-touched Keycloak client; a decider approves it and the client is enabled through a KeycloakClientEnablement CR (keycloak-config-kog >= 0.17.0).",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "interval": {
+          "type": "string",
+          "pattern": "^([0-9]+(ns|us|ms|s|m|h))+$"
+        },
+        "cleanupAfter": {
+          "type": "string",
+          "pattern": "^([0-9]+(ns|us|ms|s|m|h))+$"
+        },
+        "kog": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "realm": {
+              "type": "string"
+            },
+            "configurationRef": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "namespace": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "agentRegistrationCleanup": {
       "type": "object",
       "additionalProperties": false,

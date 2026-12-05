@@ -91,6 +91,32 @@ agentRegistrationCleanup:
       key: ""
     insecure: false
 
+# AgentClientRequest: one request per client that registered itself anonymously (dynamic client
+# registration, e.g. OpenClaw) and that no administrator touched, so it is still disabled. The
+# controller files it from the realm's CLIENT_REGISTER events (the cleanup's predicate, without its
+# age threshold) in accessRequest.namespace; a decider (accessRequest.deciders, the same list and the
+# same Kyverno decided-by stamp as an AccessRequest) approves or rejects it. An approval enables the
+# client through a KeycloakClientEnablement CR (keycloak-config-kog >= 0.17.0), so no client-management
+# role is ever held: the Keycloak client is accessRequest.keycloak's and needs realm-management
+# `view-events` ONLY (the realm chart gives it that with agentRegistration.enabled). OFF by default;
+# needs accessRequest.enabled, the AgentClientRequest CRD from identity-lifecycle-crds, and
+# keycloak-config-kog >= 0.17.0 installed (its KeycloakClientEnablement CRD and a configuration).
+agentClientRequests:
+  enabled: false
+  # How often the realm's events are read to file requests.
+  interval: 5m
+  # A request still Pending or Rejected this long after its client registered has
+  # status.cleanupCandidate: true. The same default as agentRegistrationCleanup.after.
+  cleanupAfter: 168h
+  # The KeycloakClientEnablement CRs created for the requests, in accessRequest.namespace.
+  kog:
+    # The realm the KOG writes to; empty = accessRequest.keycloak.realm.
+    realm: ""
+    # The KeycloakClientEnablementConfiguration (bearer token of a realm admin) the CRs use. REQUIRED.
+    configurationRef:
+      name: ""
+      namespace: ""
+
 # AccessRequest: a request for a platform account, filed by the public intake and decided
 # by an administrator (spec.decision). On an approval stamped server-side (by the chart's
 # Kyverno policies, always rendered with the feature), the controller checks the username is free, creates the Keycloak user in `group` and has

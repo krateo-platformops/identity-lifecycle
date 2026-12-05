@@ -540,6 +540,114 @@ kept no longer than `spec.after`), Ready is False with reason `EventsNotRecorded
 Clearing the realm's admin events by hand removes the evidence that an administrator enabled a client;
 the list is then too long. Enable the feature with care for that, and read it before acting on it.
 
+## Agent client requests (approve a self-registered client)
+
+A personal agent (OpenClaw) registers itself in the realm (dynamic client registration, the realm chart's
+`agentRegistration`) and its client starts **disabled**. The controller files one `AgentClientRequest` per
+such client; a decider approves or rejects it; an approval enables the client **through a
+`KeycloakClientEnablement` CR** of keycloak-config-kog, so identity-lifecycle never holds `view-clients` or
+`manage-clients` (both expose every confidential client's secret). Its Keycloak client keeps realm-management
+`view-events` only. Off by default (`agentClientRequests.enabled`).
+
+Needs: `accessRequest.enabled` (the requests live in `accessRequest.namespace`, are decided by
+`accessRequest.deciders`, and the realm is read with `accessRequest.keycloak`'s client, which the realm chart
+gives `view-events` with `agentRegistration.enabled`), Kyverno >= 1.19 (the same policies as for an
+AccessRequest), the `AgentClientRequest` CRD from `identity-lifecycle-crds`, and
+**keycloak-config-kog >= 0.17.0** (the `KeycloakClientEnablement` kind) with a
+`KeycloakClientEnablementConfiguration`.
+
+```yaml
+agentClientRequests:
+  enabled: true
+  interval: 5m
+  cleanupAfter: 168h      # same default as agentRegistrationCleanup.after
+  kog:
+    configurationRef:
+      name: keycloak-admin
+      namespace: krateo-system
+```
+
+The render fails when it is enabled without `accessRequest.enabled` or without the configurationRef.
+
+### What happens
+
+1. Every `interval` the controller reads the realm's events (`CLIENT_REGISTER`, `CLIENT_DELETE`, admin events)
+   and, for each anonymous registration that no administrator touched, files an `AgentClientRequest` named
+   `acr-<clientId>` (so filing is idempotent) and a `KeycloakClientEnablement` CR of the same name with
+   `enabled: false`. The client is disabled already, so nothing changes in the realm; the KOG adopts the
+   client and mirrors its name, redirect URIs and scopes into the CR's status.
+2. The request is **Observing** until the controller has copied those details from a KOG CR whose status has
+   an `id`; then it is **Pending**. A decision is refused while it is Observing (below).
+3. A decider patches `spec.decision`. The decided-by policy stamps the decider (`decided-by`,
+   `decided-value`, the same annotations as an AccessRequest). **Approved**: the controller patches the KOG
+   CR to `enabled: true`; the phase is **Enabled** once the KOG CR is Ready and the realm's admin events show
+   the write (the KOG CR's Ready condition carries no `observedGeneration`, so Ready alone could predate the
+   patch). **Rejected**: the client stays disabled, phase **Rejected**. The decision is final: it is
+   accepted only while the phase is Pending and never goes back to Pending.
+4. A `CLIENT_DELETE` for the client: phase **ClientGone**, nothing more is done.
+
+Deleting a request deletes its KOG CR (owner reference) and never changes the client: the kind has no delete
+verb.
+
+### Why a request exists for every never-touched registration (cleanup candidates)
+
+The requests are filed from exactly the predicate `AgentRegistrationCleanup` lists (anonymous
+`CLIENT_REGISTER`, no `CLIENT_DELETE`, no admin event on the client or beneath it; the code is shared, see
+`idp.Snapshot` and `idp.NeverEnabled`), without its age threshold. So the never-enabled set is the requests
+that are still **Pending or Rejected** and older than a threshold. `status.cleanupCandidate` says so:
+`true` when the phase is Pending or Rejected, no administrator touched the client, and `spec.registeredAt` is
+older than `agentClientRequests.cleanupAfter`. The page reads it from the requests; it needs no read on
+`agentregistrationcleanups` (that CR lives in the release namespace, is unchanged, and deciders get no RBAC
+on it). Report only: nothing is deleted.
+
+### What the decider page reads
+
+From the `AgentClientRequest` list in `accessRequest.namespace` (`kubectl get agentclientrequests -o json`):
+
+| field | meaning |
+|---|---|
+| `spec.clientId` | the identifier. `openclaw mcp login` prints it as `client_id=` in the authorize URL. Search it by prefix (8 characters are enough): list and filter, it is a plain field. |
+| `spec.registeredAt` | when it registered, to the second. Newest first is the fallback sort. |
+| `spec.decision` | Pending, Approved, Rejected |
+| `status.phase` | Observing, Pending, Enabled, Rejected, ClientGone |
+| `status.clientName`, `redirectUris`, `defaultClientScopes`, `optionalClientScopes` | copied from the KOG CR's status |
+| `status.decidedBy`, `decidedAt` | who decided and when |
+| `status.cleanupCandidate` | Pending or Rejected past `cleanupAfter` |
+
+**`status.clientName` is attacker-controlled free text**: an anonymous registration chooses it, and every
+OpenClaw client says "OpenClaw MCP". The CRD caps it at 200 characters and the controller truncates it. Render it
+as plain text (never as HTML or markdown) and never trust it as identity: **`spec.clientId` is the identifier**.
+The redirect URIs are loopback only (`http://127.0.0.1[:port]/oauth/callback` or `/oauth/mcp/callback`), which the
+realm's agent-dcr client profile enforces with a regex.
+
+### The decision
+
+The page PATCHes the request as the signed-in decider (merge patch):
+
+```
+PATCH /apis/identity.krateo.io/v1alpha1/namespaces/<accessRequest.namespace>/agentclientrequests/<name>
+Content-Type: application/merge-patch+json
+
+{"metadata":{"name":"<name>","namespace":"<namespace>"},"spec":{"decision":"Approved"}}
+```
+
+(`"Rejected"` to reject.) Refused with HTTP 400 and the policy's message when the caller is not a decider or a
+ServiceAccount, or while the request is not Pending: `the request is not ready to decide yet: its client
+details are still being read`. A user without RBAC gets 403.
+
+### Rights (the KOG's power is the risk)
+
+| who | agentclientrequests | keycloakclientenablements |
+|---|---|---|
+| controller (Role in `accessRequest.namespace`) | get list watch create update patch delete (+ status) | create get list watch patch |
+| deciders (`accessRequest.deciders`, the same Role as for AccessRequests) | get list watch patch update | **nothing** |
+
+`create` and `patch` on `keycloakclientenablements` can flip `enabled` on **any** client of the realm. So the
+controller creates such a CR only for a clientId the realm's events list as a never-touched anonymous
+registration, labels it and sets the request as its owner, and patches only a CR that carries that label and owner
+reference (a CR of the same name it did not create is ignored). Deciders cannot touch the CR at all: their one
+write is the decision of a request, which Kyverno attributes.
+
 ## Install
 
 ```sh

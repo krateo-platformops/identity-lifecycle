@@ -1,0 +1,181 @@
+{{- with .Values.agentClientRequests }}
+{{- if .enabled }}
+{{- if not $.Values.accessRequest.enabled }}
+{{- fail "agentClientRequests.enabled needs accessRequest.enabled: the requests live in accessRequest.namespace, the deciders are accessRequest.deciders and the realm is read with accessRequest.keycloak's client" }}
+{{- end }}
+{{- range $k, $v := dict "kog.configurationRef.name" .kog.configurationRef.name "kog.configurationRef.namespace" .kog.configurationRef.namespace }}
+{{- if not $v }}{{ fail (printf "agentClientRequests.%s is required when agentClientRequests.enabled: the KeycloakClientEnablementConfiguration (keycloak-config-kog >= 0.17.0) the enable goes through" $k) }}{{ end }}
+{{- end }}
+{{- $ar := $.Values.accessRequest }}
+{{- $name := include "identity-lifecycle.name" $ }}
+{{- $sa := include "identity-lifecycle.serviceAccountName" $ }}
+---
+# The controller on AgentClientRequests and on the KeycloakClientEnablement CRs it files for them, in
+# the requests' one namespace only.
+#
+# Why keycloakclientenablements has create and patch and no delete: a KeycloakClientEnablement flips
+# `enabled` on ANY client of the realm named in its spec.clientId. The controller therefore creates one
+# only for a clientId the realm's events list as a never-touched anonymous registration, and patches
+# only a CR it labelled and owns by the request. The deciders get NOTHING on keycloakclientenablements:
+# their only write is spec.decision of a request, which the Kyverno policy below attributes.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}-agent-client-requests
+  namespace: {{ $ar.namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+rules:
+  - apiGroups: ["identity.krateo.io"]
+    resources: ["agentclientrequests"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["identity.krateo.io"]
+    resources: ["agentclientrequests/status"]
+    verbs: ["get", "update", "patch"]
+  - apiGroups: ["keycloak.ogen.krateo.io"]
+    resources: ["keycloakclientenablements"]
+    verbs: ["create", "get", "list", "watch", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}-agent-client-requests
+  namespace: {{ $ar.namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}-agent-client-requests
+subjects:
+  - kind: ServiceAccount
+    name: {{ $sa }}
+    namespace: {{ $.Release.Namespace }}
+---
+# Server-side attribution of a decision, the AccessRequest policies' twin for agentclientrequests (the
+# same annotations, the same rule: deciders only, never a ServiceAccount). Kyverno types a custom
+# resource's fields as dyn: the decision is converted with string().
+apiVersion: policies.kyverno.io/v1
+kind: NamespacedMutatingPolicy
+metadata:
+  name: {{ $name }}-agent-client-request-decided-by
+  namespace: {{ $ar.namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  evaluation:
+    background:
+      enabled: false
+    mutateExisting:
+      enabled: false
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["identity.krateo.io"]
+        apiVersions: ["v1alpha1"]
+        operations: ["UPDATE"]
+        resources: ["agentclientrequests"]
+  matchConditions:
+    - name: decision-changes
+      expression: >-
+        (has(object.spec.decision) ? object.spec.decision : 'Pending') !=
+        (has(oldObject.spec.decision) ? oldObject.spec.decision : 'Pending')
+  mutations:
+    - patchType: ApplyConfiguration
+      applyConfiguration:
+        expression: >-
+          Object{
+            metadata: Object.metadata{
+              annotations: {
+                "access.krateo.io/decided-by": request.userInfo.username,
+                "access.krateo.io/decided-value": string(object.spec.decision)
+              }
+            }
+          }
+---
+# The stamp is the platform's only (as for an AccessRequest), and a decision waits for the client's
+# details: while status.phase is not Pending the page has nothing to show a decider.
+apiVersion: policies.kyverno.io/v1
+kind: NamespacedValidatingPolicy
+metadata:
+  name: {{ $name }}-agent-client-request-decided-by
+  namespace: {{ $ar.namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  validationActions: [Deny]
+  evaluation:
+    background:
+      enabled: false
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["identity.krateo.io"]
+        apiVersions: ["v1alpha1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["agentclientrequests"]
+  variables:
+    - name: ann
+      expression: "has(object.metadata.annotations) ? object.metadata.annotations : {}"
+    - name: oldAnn
+      expression: "request.operation == 'UPDATE' && has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}"
+    - name: by
+      expression: "'access.krateo.io/decided-by' in variables.ann ? variables.ann['access.krateo.io/decided-by'] : ''"
+    - name: value
+      expression: "'access.krateo.io/decided-value' in variables.ann ? variables.ann['access.krateo.io/decided-value'] : ''"
+    - name: oldBy
+      expression: "'access.krateo.io/decided-by' in variables.oldAnn ? variables.oldAnn['access.krateo.io/decided-by'] : ''"
+    - name: oldValue
+      expression: "'access.krateo.io/decided-value' in variables.oldAnn ? variables.oldAnn['access.krateo.io/decided-value'] : ''"
+    - name: decision
+      expression: "has(object.spec.decision) ? object.spec.decision : 'Pending'"
+    - name: oldDecision
+      expression: "request.operation == 'UPDATE' && has(oldObject.spec.decision) ? oldObject.spec.decision : 'Pending'"
+    - name: oldPhase
+      expression: "request.operation == 'UPDATE' && has(oldObject.status) && has(oldObject.status.phase) ? string(oldObject.status.phase) : ''"
+    # Who may decide: accessRequest.deciders, the same list as for an AccessRequest; never a ServiceAccount.
+    - name: deciderGroups
+      expression: {{ toJson $ar.deciders.groups | quote }}
+    - name: deciderUsers
+      expression: {{ toJson $ar.deciders.users | quote }}
+    - name: isDecider
+      expression: >-
+        !request.userInfo.username.startsWith('system:serviceaccount:') &&
+        ((has(request.userInfo.groups) && request.userInfo.groups.exists(g, g in variables.deciderGroups)) ||
+         request.userInfo.username in variables.deciderUsers)
+  validations:
+    - expression: "request.operation != 'CREATE' || (variables.by == '' && variables.value == '')"
+      message: "an AgentClientRequest is filed without the access.krateo.io/decided-by or decided-value stamp"
+    - expression: "request.operation != 'CREATE' || variables.decision == 'Pending'"
+      message: "an AgentClientRequest is filed with decision Pending"
+    - expression: >-
+        request.operation != 'UPDATE' || variables.decision == variables.oldDecision ||
+        (variables.by == request.userInfo.username && variables.value == variables.decision)
+      message: "a decision carries the stamp of the update that makes it (decided-by = the requesting user, decided-value = the decision)"
+    - expression: "request.operation != 'UPDATE' || variables.decision == variables.oldDecision || variables.isDecider"
+      message: "only a member of the decider groups or a listed decider changes spec.decision, never a ServiceAccount"
+    - expression: "request.operation != 'UPDATE' || variables.decision == variables.oldDecision || variables.oldDecision == 'Pending'"
+      message: "the request is decided already: a decision is final"
+    - expression: "request.operation != 'UPDATE' || variables.decision == variables.oldDecision || variables.oldPhase == 'Pending'"
+      message: "the request is not ready to decide yet: its client details are still being read"
+    - expression: >-
+        request.operation != 'UPDATE' || variables.decision != variables.oldDecision ||
+        (variables.by == variables.oldBy && variables.value == variables.oldValue)
+      message: "access.krateo.io/decided-by and decided-value change only with the decision"
+---
+# Kyverno's controllers must read AgentClientRequests to evaluate these policies. Read only.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $name }}-kyverno-agentclientrequests
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+    rbac.kyverno.io/aggregate-to-admission-controller: "true"
+    rbac.kyverno.io/aggregate-to-reports-controller: "true"
+    rbac.kyverno.io/aggregate-to-background-controller: "true"
+rules:
+  - apiGroups: ["identity.krateo.io"]
+    resources: ["agentclientrequests"]
+    verbs: ["get", "list", "watch"]
+{{- end }}
+{{- end }}
