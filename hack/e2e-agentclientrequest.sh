@@ -380,9 +380,11 @@ decide() {
   kubectl -n $NS "$@" patch agentclientrequest "$n" --type merge -v=6 \
     -p "{\"metadata\":{\"name\":\"$n\",\"namespace\":\"$NS\"},\"spec\":{\"decision\":\"$d\"}}" 2>&1
 }
-# The HTTP status of the last PATCH in kubectl -v=6's structured output: verb="PATCH" ... status="400 Bad Request".
+# The HTTP status of the last API response in kubectl -v=6's structured output: "Response" verb="PATCH" ...
+# status="400 Bad Request". kubectl patch GETs the object first, so a user without RBAC is refused on that GET
+# (403) and no PATCH is ever sent; the last response is the one that decided the outcome.
 http_of() {
-  grep -oE 'verb="PATCH".*status="[0-9]{3}' <<<"$1" | tail -1 | grep -oE '[0-9]{3}$'
+  grep -oE '"Response" verb="[A-Z]+".*status="[0-9]{3}' <<<"$1" | tail -1 | grep -oE '[0-9]{3}$'
 }
 # dcr <client_name>: an anonymous, OpenClaw-shaped registration; sets DCR_ID and DCR_RAT, prints nothing secret.
 dcr() {
