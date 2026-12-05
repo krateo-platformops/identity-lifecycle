@@ -268,7 +268,7 @@ controller's own included, whatever RBAC allows. The chart grants those same sub
 and `RoleBinding` named `identity-lifecycle-deciders` (the chart name, unless `nameOverride` is set), rendered from the same lists; both empty renders
 neither), so the permission and the restriction cannot drift. The same Role also lets them read the
 access-requests portal page's objects in that namespace (`get`, `list`, `watch` on the widgets `flexes`, `pageheaders`,
-`cards`, `tables`, `paragraphs` and `buttons`, and `get` on `restactions`): the page chart creates no RBAC, so the deciders list is
+`cards`, `tables`, `paragraphs`, `buttons`, `tabs` and `inputs`, and `get` on `restactions`): the page chart creates no RBAC, so the deciders list is
 the one source of that grant, and the request data behind the page (the accessrequests) is readable only by deciders. Whether
 others also see the page's layout depends on the platform's own RBAC, which this chart does not control. The controller also ignores a stamp naming a
 ServiceAccount (Ready `DecisionByServiceAccount`).

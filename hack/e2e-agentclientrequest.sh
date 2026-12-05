@@ -325,6 +325,10 @@ for v in create delete; do
 done
 expect "$(sar get identity.krateo.io agentregistrationcleanups e2e-admin admins)" no "a decider may NOT read agentregistrationcleanups"
 expect "$(sar patch identity.krateo.io agentclientrequests/status e2e-admin admins)" no "a decider may NOT write a request's status"
+expect "$(sar get widgets.templates.krateo.io tabs e2e-admin admins)" yes "a decider may read the page's tabs"
+expect "$(sar list widgets.templates.krateo.io inputs e2e-admin admins)" yes "a decider may list the page's inputs"
+expect "$(sar get widgets.templates.krateo.io tabs e2e-nonadmin)" no "a non-decider may NOT read the page's tabs"
+expect "$(sar delete widgets.templates.krateo.io tabs e2e-admin admins)" no "a decider may NOT delete the page's tabs (read only)"
 CSA_USER=system:serviceaccount:$KNS:identity-lifecycle-controller
 for v in create get list watch patch; do
   expect "$(sar $v $KOGG keycloakclientenablements $CSA_USER)" yes "the controller may $v keycloakclientenablements (in $NS)"
