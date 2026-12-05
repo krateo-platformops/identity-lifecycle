@@ -6,6 +6,21 @@
 {{- range $k, $v := dict "kog.configurationRef.name" .kog.configurationRef.name "kog.configurationRef.namespace" .kog.configurationRef.namespace }}
 {{- if not $v }}{{ fail (printf "agentClientRequests.%s is required when agentClientRequests.enabled: the KeycloakClientEnablementConfiguration (keycloak-config-kog >= 0.17.0) the enable goes through" $k) }}{{ end }}
 {{- end }}
+{{- /* The KeycloakClientEnablement kind of keycloak-config-kog >= 0.17.0. The render FAILS, never skips, unless the cluster serves it as v1: the controller waits for the kind at runtime, but a release that enables the feature without it is a misconfiguration, so the upgrade is refused and the running release stays untouched. */}}
+{{- $kogCRD := lookup "apiextensions.k8s.io/v1" "CustomResourceDefinition" "" "keycloakclientenablements.keycloak.ogen.krateo.io" }}
+{{- if $kogCRD }}
+{{- $kogServed := false }}
+{{- range ($kogCRD.spec).versions }}
+{{- if and .served (eq .name "v1") }}
+{{- $kogServed = true }}
+{{- end }}
+{{- end }}
+{{- if not $kogServed }}
+{{- fail "the KeycloakClientEnablement CRD (keycloakclientenablements.keycloak.ogen.krateo.io) serves no version v1: install keycloak-config-kog >= 0.17.0 before enabling agentClientRequests" }}
+{{- end }}
+{{- else if not .kog.crdVerified }}
+{{- fail "cannot verify the KeycloakClientEnablement CRD (keycloakclientenablements.keycloak.ogen.krateo.io) serves v1: it is absent, or there is no cluster to look it up in. Install keycloak-config-kog >= 0.17.0 first; for an offline render (helm template, CI) set agentClientRequests.kog.crdVerified=true" }}
+{{- end }}
 {{- $ar := $.Values.accessRequest }}
 {{- $name := include "identity-lifecycle.name" $ }}
 {{- $sa := include "identity-lifecycle.serviceAccountName" $ }}

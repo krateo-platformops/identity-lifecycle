@@ -192,6 +192,9 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
+            "crdVerified": {
+              "type": "boolean"
+            },
             "realm": {
               "type": "string"
             },
