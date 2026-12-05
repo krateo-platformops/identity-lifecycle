@@ -277,6 +277,8 @@ rules:
       - tables
       - paragraphs
       - buttons
+      - tabs
+      - inputs
     verbs:
       - get
       - list

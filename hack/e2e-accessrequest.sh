@@ -582,6 +582,10 @@ expect "$(sar list widgets.templates.krateo.io buttons e2e-admin admins)" yes "a
 expect "$(sar get widgets.templates.krateo.io tables e2e-nonadmin)" no "a non-decider (no deciders group) may NOT read the page's widgets"
 expect "$(sar get templates.krateo.io restactions e2e-nonadmin)" no "a non-decider may NOT read the page's RESTAction"
 expect "$(sar delete widgets.templates.krateo.io tables e2e-admin admins)" no "a decider may NOT delete the page's widgets (read only)"
+expect "$(sar get widgets.templates.krateo.io tabs e2e-admin admins)" yes "a decider may read the page's tabs"
+expect "$(sar list widgets.templates.krateo.io inputs e2e-admin admins)" yes "a decider may list the page's inputs"
+expect "$(sar get widgets.templates.krateo.io tabs e2e-nonadmin)" no "a non-decider may NOT read the page's tabs"
+expect "$(sar delete widgets.templates.krateo.io tabs e2e-admin admins)" no "a decider may NOT delete the page's tabs (read only)"
 [ "$FAILS" = "$F0" ] || { echo "      last review reason: $(cat "$W/sar.reason")"; kubectl -n $NS get role,rolebinding identity-lifecycle-deciders -o yaml | grep -v "^  \(uid\|resourceVersion\|creationTimestamp\)" | sed 's/^/      /'; }
 
 pf krateo-system svc/identity-lifecycle-intake 18090 80

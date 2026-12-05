@@ -49,7 +49,7 @@ tests:
               resources: ["accessrequests"]
               verbs: ["get", "list", "watch", "patch", "update"]
             - apiGroups: ["widgets.templates.krateo.io"]
-              resources: ["flexes", "pageheaders", "cards", "tables", "paragraphs", "buttons"]
+              resources: ["flexes", "pageheaders", "cards", "tables", "paragraphs", "buttons", "tabs", "inputs"]
               verbs: ["get", "list", "watch"]
             - apiGroups: ["templates.krateo.io"]
               resources: ["restactions"]
@@ -166,7 +166,7 @@ tests:
           path: rules
           content:
             apiGroups: ["widgets.templates.krateo.io"]
-            resources: ["flexes", "pageheaders", "cards", "tables", "paragraphs", "buttons"]
+            resources: ["flexes", "pageheaders", "cards", "tables", "paragraphs", "buttons", "tabs", "inputs"]
             verbs: ["get", "list", "watch"]
       - notContains:
           path: rules
