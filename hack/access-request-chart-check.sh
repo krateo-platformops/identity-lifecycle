@@ -165,6 +165,7 @@ cat > "$tmp/acr.yaml" <<'VALUES'
 agentClientRequests:
   enabled: true
   kog:
+    crdVerified: true
     configurationRef: {name: keycloak-admin, namespace: krateo-system}
 VALUES
 acr=$(helm template t "$tmp/chart" -f "$tmp/on.yaml" -f "$tmp/acr.yaml")
@@ -197,6 +198,11 @@ if [ -n "$avpol" ]; then
 fi
 [ -n "$ampol" ] && { grep -q 'resources: \["agentclientrequests"\]' "$ampol" || err "the mutation does not match agentclientrequests"; }
 grep -q 'IDENTITY_LIFECYCLE_ACR_ENABLED' "$(aby '^kind: Deployment$' 'name: identity-lifecycle-controller$')" || err "the controller is not configured for agentclientrequests"
+if o=$(helm template t "$tmp/chart" -f "$tmp/on.yaml" --set agentClientRequests.kog.configurationRef.name=a --set agentClientRequests.kog.configurationRef.namespace=b --set agentClientRequests.enabled=true 2>&1); then
+  err "agentClientRequests rendered without the KeycloakClientEnablement CRD verified"
+elif ! grep -q 'agentClientRequests.kog.crdVerified=true' <<<"$o"; then
+  err "refused, but not for the unverified KeycloakClientEnablement CRD: $o"
+fi
 if helm template t "$tmp/chart" --set agentClientRequests.enabled=true >/dev/null 2>&1; then
   err "agentClientRequests rendered without accessRequest"
 fi

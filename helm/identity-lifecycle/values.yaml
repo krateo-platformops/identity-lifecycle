@@ -116,6 +116,11 @@ agentClientRequests:
     configurationRef:
       name: ""
       namespace: ""
+    # The render FAILS unless the cluster serves the KeycloakClientEnablement CRD
+    # (keycloakclientenablements.keycloak.ogen.krateo.io, version v1; keycloak-config-kog >= 0.17.0), so an
+    # upgrade that enables the feature without it is refused and the running release stays untouched.
+    # crdVerified: true asserts it where there is no cluster to look in (helm template, CI).
+    crdVerified: false
 
 # AccessRequest: a request for a platform account, filed by the public intake and decided
 # by an administrator (spec.decision). On an approval stamped server-side (by the chart's

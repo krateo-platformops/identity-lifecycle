@@ -55,6 +55,7 @@ tests:
       agentClientRequests:
         enabled: true
         kog:
+          crdVerified: true
           configurationRef:
             name: keycloak-admin
             namespace: krateo-system
@@ -101,6 +102,7 @@ tests:
       agentClientRequests:
         enabled: true
         kog:
+          crdVerified: true
           configurationRef:
             name: keycloak-admin
             namespace: krateo-system
@@ -130,6 +132,7 @@ tests:
       agentClientRequests:
         enabled: true
         kog:
+          crdVerified: true
           configurationRef:
             name: keycloak-admin
             namespace: krateo-system
@@ -165,6 +168,7 @@ tests:
       agentClientRequests:
         enabled: true
         kog:
+          crdVerified: true
           configurationRef:
             name: keycloak-admin
             namespace: krateo-system
@@ -201,6 +205,7 @@ tests:
         enabled: true
         interval: 10m
         kog:
+          crdVerified: true
           realm: other
           configurationRef:
             name: keycloak-admin
@@ -227,3 +232,106 @@ tests:
           content:
             name: IDENTITY_LIFECYCLE_ACR_CLEANUP_AFTER
             value: "168h"
+
+  - it: fails when the KeycloakClientEnablement CRD cannot be verified (absent or no cluster)
+    set:
+      agentClientRequests:
+        enabled: true
+        kog:
+          configurationRef:
+            name: keycloak-admin
+            namespace: krateo-system
+    template: templates/agentclientrequest.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "keycloakclientenablements.keycloak.ogen.krateo.io.*v1.*keycloak-config-kog >= 0.17.0.*agentClientRequests.kog.crdVerified=true"
+
+  - it: renders with crdVerified true
+    set:
+      agentClientRequests:
+        enabled: true
+        kog:
+          crdVerified: true
+          configurationRef:
+            name: keycloak-admin
+            namespace: krateo-system
+    template: templates/agentclientrequest.yaml
+    asserts:
+      - isKind:
+          of: Role
+        documentIndex: 0
+
+  - it: disabled renders with no CRD requirement, whatever crdVerified is
+    set:
+      agentClientRequests:
+        enabled: false
+        kog:
+          crdVerified: false
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: templates/agentclientrequest.yaml
+
+  - it: renders without the override when the cluster serves the KeycloakClientEnablement CRD as v1
+    kubernetesProvider:
+      scheme:
+        "apiextensions.k8s.io/v1/CustomResourceDefinition":
+          gvr:
+            group: apiextensions.k8s.io
+            version: v1
+            resource: customresourcedefinitions
+          namespaced: false
+      objects:
+        - apiVersion: apiextensions.k8s.io/v1
+          kind: CustomResourceDefinition
+          metadata:
+            name: keycloakclientenablements.keycloak.ogen.krateo.io
+          spec:
+            versions:
+              - name: v1
+                served: true
+    set:
+      agentClientRequests:
+        enabled: true
+        kog:
+          configurationRef:
+            name: keycloak-admin
+            namespace: krateo-system
+    template: templates/agentclientrequest.yaml
+    asserts:
+      - isKind:
+          of: Role
+        documentIndex: 0
+
+  - it: fails when the CRD is there but serves no v1, even with the override unset
+    kubernetesProvider:
+      scheme:
+        "apiextensions.k8s.io/v1/CustomResourceDefinition":
+          gvr:
+            group: apiextensions.k8s.io
+            version: v1
+            resource: customresourcedefinitions
+          namespaced: false
+      objects:
+        - apiVersion: apiextensions.k8s.io/v1
+          kind: CustomResourceDefinition
+          metadata:
+            name: keycloakclientenablements.keycloak.ogen.krateo.io
+          spec:
+            versions:
+              - name: v1alpha1
+                served: true
+              - name: v1
+                served: false
+    set:
+      agentClientRequests:
+        enabled: true
+        kog:
+          crdVerified: true
+          configurationRef:
+            name: keycloak-admin
+            namespace: krateo-system
+    template: templates/agentclientrequest.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "serves no version v1: install keycloak-config-kog >= 0.17.0"

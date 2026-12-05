@@ -569,6 +569,23 @@ agentClientRequests:
 
 The render fails when it is enabled without `accessRequest.enabled` or without the configurationRef.
 
+### Install keycloak-config-kog first
+
+keycloak-config-kog >= 0.17.0 must be installed **before** `agentClientRequests.enabled` is set. The render
+looks up the CRD `keycloakclientenablements.keycloak.ogen.krateo.io` in the cluster and **fails** (a
+`helm upgrade` is refused, the running release and pod stay untouched) unless it serves version `v1`. Where
+there is no cluster to look in (`helm template`, CI), assert it with
+`agentClientRequests.kog.crdVerified: true` (boolean, default `false`; the same mechanism as
+`accessRequest.authn.usernameCheckCRDVerified`).
+
+If the kind is nevertheless not served when the controller runs (the CRD removed later, or the render
+overridden with `crdVerified`), the controller **still starts**: the AccessRequest controller and every other
+controller run and the pod is Ready. The AgentClientRequest controller and its filer (which creates the KOG
+CRs) are held back; every 30s the controller logs at ERROR level `AgentClientRequest controller waiting: the
+KeycloakClientEnablement kind (keycloak.ogen.krateo.io/v1) is not served; install keycloak-config-kog >=
+0.17.0`. When the kind becomes served they start in-process, with no restart, and the controller logs once
+`AgentClientRequest controller starting`. Only the leader waits and starts them.
+
 ### What happens
 
 1. Every `interval` the controller reads the realm's events (`CLIENT_REGISTER`, `CLIENT_DELETE`, admin events)
