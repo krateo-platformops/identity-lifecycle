@@ -380,7 +380,10 @@ decide() {
   kubectl -n $NS "$@" patch agentclientrequest "$n" --type merge -v=6 \
     -p "{\"metadata\":{\"name\":\"$n\",\"namespace\":\"$NS\"},\"spec\":{\"decision\":\"$d\"}}" 2>&1
 }
-http_of() { grep -oE 'PATCH [^ ]+ [0-9]{3}' <<<"$1" | tail -1 | awk '{print $NF}'; }
+# The HTTP status of the last PATCH in kubectl -v=6's structured output: verb="PATCH" ... status="400 Bad Request".
+http_of() {
+  grep -oE 'verb="PATCH".*status="[0-9]{3}' <<<"$1" | tail -1 | grep -oE '[0-9]{3}$'
+}
 # dcr <client_name>: an anonymous, OpenClaw-shaped registration; sets DCR_ID and DCR_RAT, prints nothing secret.
 dcr() {
   local code
@@ -431,6 +434,15 @@ spec:
   registeredAt: "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   decision: Pending
 EOF
+# Positive control for the instrument, before any arm that reads a status code: a decider's harmless PATCH
+# (a label, no decision) must succeed and read 200 through http_of, or the run stops here.
+out=$(kubectl -n $NS "${ADMIN[@]}" patch agentclientrequest acr-e2e-observing --type merge -v=6 \
+  -p '{"metadata":{"labels":{"e2e-instrument":"ok"}}}' 2>&1)
+if [ "$(http_of "$out")" != 200 ]; then
+  fail "http_of instrument broken: a decider's label PATCH read '$(http_of "$out")', want 200"
+  echo "RESULT: $PASSES passed, $FAILS failed"; exit 1
+fi
+pass "instrument: a decider's harmless PATCH reads 200 through http_of"
 waitFor 60 sh -c "[ \"\$(kubectl -n $NS get agentclientrequest acr-e2e-observing -o jsonpath='{.status.phase}')\" = Observing ]" \
   && pass "no KOG CR: the request is Observing" || fail "not Observing: $(acr acr-e2e-observing '{.status.phase}')"
 out=$(decide acr-e2e-observing Approved "${ADMIN[@]}")
@@ -454,7 +466,7 @@ expect "$(enabled_in_kc "$C1")" false "the client is still disabled after the re
 
 step "10. arm 2: a decider approves with the page's body"
 out=$(decide "$R1" Approved "${ADMIN[@]}")
-grep -q ' 200 ' <<<"$out" && pass "approval patched (HTTP 200)" || fail "approve: $(grep -i 'error' <<<"$out" | head -3)"
+expect "$(http_of "$out")" 200 "approval patched (HTTP 200)"
 expect "$(acr "$R1" '{.metadata.annotations.access\.krateo\.io/decided-by}/{.metadata.annotations.access\.krateo\.io/decided-value}')" "e2e-admin/Approved" "Kyverno stamped the requesting user and the decision"
 waitFor 180 sh -c "[ \"\$(kubectl -n $NS get agentclientrequest $R1 -o jsonpath='{.status.phase}')\" = Enabled ]" \
   && pass "phase Enabled" || { fail "phase: $(acr "$R1" '{.status.phase} {.status.conditions}')"; diagnose; }
@@ -475,7 +487,7 @@ C2=$DCR_ID; R2=$(req "$C2"); unset DCR_RAT
 waitFor 150 sh -c "[ \"\$(kubectl -n $NS get agentclientrequest $R2 -o jsonpath='{.status.phase}')\" = Pending ]" \
   && pass "request $R2 is Pending" || { fail "second request never Pending: $(acr "$R2" '{.status.phase} {.status.conditions}')"; diagnose; }
 out=$(decide "$R2" Rejected "${ADMIN[@]}")
-grep -q ' 200 ' <<<"$out" && pass "rejection patched (HTTP 200)" || fail "reject: $(grep -i 'error' <<<"$out" | head -3)"
+expect "$(http_of "$out")" 200 "rejection patched (HTTP 200)"
 waitFor 90 sh -c "[ \"\$(kubectl -n $NS get agentclientrequest $R2 -o jsonpath='{.status.phase}')\" = Rejected ]" \
   && pass "phase Rejected" || fail "phase: $(acr "$R2" '{.status.phase} {.status.conditions}')"
 expect "$(acr "$R2" '{.status.decidedBy}')" e2e-admin "status.decidedBy"
