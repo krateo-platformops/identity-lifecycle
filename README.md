@@ -266,7 +266,10 @@ stamp without changing the decision. **Who decides:** only a member of
 controller's own included, whatever RBAC allows. The chart grants those same subjects
 `get`, `list`, `watch`, `patch` and `update` on `accessrequests` in the requests' namespace (a `Role`
 and `RoleBinding` named `identity-lifecycle-deciders` (the chart name, unless `nameOverride` is set), rendered from the same lists; both empty renders
-neither), so the permission and the restriction cannot drift. The controller also ignores a stamp naming a
+neither), so the permission and the restriction cannot drift. The same Role also lets them read the
+access-requests portal page's objects in that namespace (`get`, `list`, `watch` on the widgets `flexes`, `pageheaders`,
+`cards`, `tables`, `paragraphs` and `buttons`, and `get` on `restactions`): the page chart creates no RBAC, so the deciders list stays the one source
+for who decides and who sees the page. The controller also ignores a stamp naming a
 ServiceAccount (Ready `DecisionByServiceAccount`).
 
 **A decision changed mid-pass.** After each provisioning step the controller re-reads the

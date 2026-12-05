@@ -262,6 +262,30 @@ rules:
   - apiGroups: ["identity.krateo.io"]
     resources: ["accessrequests"]
     verbs: ["get", "list", "watch", "patch", "update"]
+  # Read access to the access-requests portal page (the separate portal chart
+  # helm/access-requests-page installs its widgets and RESTAction in this namespace). That
+  # chart creates no RBAC, so the deciders list stays single-source: accessRequest.deciders
+  # decides both who may decide and who may read the page. A non-decider cannot read the page
+  # root, gets no menu entry and cannot read the RESTAction.
+  - apiGroups:
+      - widgets.templates.krateo.io
+    resources:
+      - flexes
+      - pageheaders
+      - cards
+      - tables
+      - paragraphs
+      - buttons
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - templates.krateo.io
+    resources:
+      - restactions
+    verbs:
+      - get
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
