@@ -1264,13 +1264,28 @@ expect "$(jq -S 'del(.metadata, .spec.serviceAccountRef.name, .spec.delegation.s
   "$(jq -S 'del(.metadata, .spec.serviceAccountRef.name, .spec.delegation.subjectTokens[0].oidcConfig)' "$W/bridge-mapping.json")" \
   "the test mapping equals the bridge's apart from its name and the OIDCConfig it names"
 kubectl apply -f "$W/gc-mapping.json" >/dev/null && pass "authn maps $GC (the bridge's mapping, naming OIDCConfig $GC)" || fail "authn mapping $GC"
-# The step-15c IDE token is reused (still valid: minutes old). authn may need a moment to see the new
-# mapping, so retry for up to 30 s and judge the LAST answer: a persistent other refusal still fails.
-for _ in $(seq 1 10); do
-  DELEGATE_SA=$GC delegate "$IDE_AT" "$ISSUED_AUD"
-  [ "$DCODE/$(jq -r '.details.causes[0].reason // empty' "$W/delegate.json")" = "403/GroupNotAllowed" ] && break
-  sleep 3
-done
+# delegate_mapped <delegate args>: authn may need a moment to see a new mapping, and until it does it answers
+# 403/NoMapping (the actor is not mapped yet). Retry ONLY while that is the answer (<= 30 s); any other answer,
+# a token included, ends the loop and is what the caller asserts. DMAPWAIT counts the not-mapped answers
+# seen; DSAWTOKEN is 1 if any attempt issued a token. DELEGATE_SA and DELEGATE_STT pass through.
+delegate_mapped() {
+  DMAPWAIT=0; DSAWTOKEN=0
+  for _ in $(seq 1 10); do
+    delegate "$@"
+    [ -n "$(jq -r '.access_token // empty' "$W/delegate.json")" ] && DSAWTOKEN=1
+    [ "$DCODE/$(jq -r '.details.causes[0].reason // empty' "$W/delegate.json")" = "403/NoMapping" ] || break
+    DMAPWAIT=$((DMAPWAIT+1)); sleep 3
+  done
+}
+# The not-mapped answer, observed: a ServiceAccount with a valid token and no authn mapping.
+UM=e2e-delegate-unmapped
+kubectl -n krateo-system create serviceaccount "$UM" >/dev/null 2>&1
+DELEGATE_SA=$UM delegate "$IDE_AT" "$ISSUED_AUD"
+expect "$DCODE/$(jq -r '.details.causes[0].reason // empty' "$W/delegate.json")" "403/NoMapping" "an actor with no authn mapping is refused 403 NoMapping (the only answer the retries below wait through)"
+kubectl -n krateo-system delete serviceaccount "$UM" --ignore-not-found >/dev/null
+# The step-15c IDE token is reused (still valid: minutes old).
+DELEGATE_SA=$GC delegate_mapped "$IDE_AT" "$ISSUED_AUD"
+echo "      not-mapped answers seen before $GC was visible: $DMAPWAIT"
 expect "$DCODE/$(jq -r '.details.causes[0].reason // empty' "$W/delegate.json")" "403/GroupNotAllowed" "/delegate through a mapping whose OIDCConfig admits only admins refuses $J (tenants): 403 GroupNotAllowed"
 expect "$(jq -r '.access_token // empty' "$W/delegate.json")" "" "the refused exchange issued no token"
 # Control on the same run: the real bridge, same token and person, is still admitted.
@@ -1286,8 +1301,8 @@ testmap() {
   jq --arg n "$1" '.metadata = {name: $n, namespace: .metadata.namespace}' "$W/bridge-sa.json" | kubectl apply -f - >/dev/null
   jq --arg n "$1" ".metadata = {name: \$n, namespace: .metadata.namespace} | .spec.serviceAccountRef.name = \$n | .spec |= ($2)" "$W/bridge-mapping.json" | kubectl apply -f - >/dev/null
 }
-refuse_as() { # refuse_as <sa> <expected code/cause> <label>: retry <=30 s for authn to see the mapping, judge the last answer
-  for _ in $(seq 1 10); do DELEGATE_SA=$1 delegate "$IDE_AT" "$ISSUED_AUD"; [ "$DCODE/$(jq -r '.details.causes[0].reason // empty' "$W/delegate.json")" = "$2" ] && break; sleep 3; done
+refuse_as() { # refuse_as <sa> <expected code/cause> <label>: wait only through 403/NoMapping, then assert the answer
+  DELEGATE_SA=$1 delegate_mapped "$IDE_AT" "$ISSUED_AUD"
   expect "$DCODE/$(jq -r '.details.causes[0].reason // empty' "$W/delegate.json")" "$2" "$3"
   expect "$(jq -r '.access_token // empty' "$W/delegate.json")" "" "$3: no token issued"
 }
@@ -1331,18 +1346,22 @@ expect "$(jq -r '.access_token // empty' "$W/delegate.json")" "" "chained exchan
 # [$ISSUED_AUD] (the gateway is the recipient) exchanges the same token; it nests the actors (act.act).
 D2=e2e-delegate-depth2
 testmap "$D2" '.delegation.maxDepth = 2 | .delegation.subjectAudiences = ["'"$ISSUED_AUD"'"]'
-for _ in $(seq 1 10); do DELEGATE_SA=$D2 DELEGATE_STT=$JWT_STT delegate "$DTOK" "$ISSUED_AUD"; [ "$DCODE" = 200 ] && break; sleep 3; done
+DELEGATE_SA=$D2 DELEGATE_STT=$JWT_STT delegate_mapped "$DTOK" "$ISSUED_AUD"
+echo "      not-mapped answers seen before $D2 was visible: $DMAPWAIT"
 expect "$DCODE" 200 "control: a recipient mapping allowing depth 2 exchanges the bridge's delegated token"
 D2CLAIMS=$(jq -r '.access_token // empty' "$W/delegate.json" | jwt_claims 2>/dev/null)
 expect "$(jq -r '[.act.sub, .act.act.sub] | @tsv' <<<"$D2CLAIMS")" \
   "$(printf '%s\t%s' "$D2" "$BRIDGE")" "the depth-2 token nests the actors: act.sub $D2, act.act.sub $BRIDGE"
 # The issued aud is one of the depth-2 mapping's own audiences, and never the bridge.
-expect "$(jq -r --slurpfile m "$W/bridge-mapping.json" '[(.aud | if type == "array" then . else [.] end) as $a | ($a | length), ($a | all(. as $x | $m[0].spec.delegation.audiences | index($x) != null)), ($a | index("'"$BRIDGE"'") == null)] | @tsv' <<<"$D2CLAIMS")" \
+kubectl -n krateo-system get serviceaccounts.serviceaccount.authn.krateo.io "$D2" -o json > "$W/d2-applied.json"
+expect "$(jq -r --slurpfile m "$W/d2-applied.json" '[(.aud | if type == "array" then . else [.] end) as $a | ($a | length), ($a | all(. as $x | $m[0].spec.delegation.audiences | index($x) != null)), ($a | index("'"$BRIDGE"'") == null)] | @tsv' <<<"$D2CLAIMS")" \
   "$(printf '1\ttrue\ttrue')" "the depth-2 token's aud is one of $D2's own audiences and does not name $BRIDGE"
 # (c) Depth is still enforced: the same recipient mapping with maxDepth 1 refuses the same token.
 D1=e2e-delegate-depth1
 testmap "$D1" '.delegation.maxDepth = 1 | .delegation.subjectAudiences = ["'"$ISSUED_AUD"'"]'
-for _ in $(seq 1 10); do DELEGATE_SA=$D1 DELEGATE_STT=$JWT_STT delegate "$DTOK" "$ISSUED_AUD"; [ "$DCODE/$(jq -r '.details.causes[0].reason // empty' "$W/delegate.json")" = "403/DelegationTooDeep" ] && break; sleep 3; done
+DELEGATE_SA=$D1 DELEGATE_STT=$JWT_STT delegate_mapped "$DTOK" "$ISSUED_AUD"
+echo "      not-mapped answers seen before $D1 was visible: $DMAPWAIT"
+[ "$DSAWTOKEN" = 0 ] && pass "no attempt against $D1 issued a token" || fail "an attempt against $D1 ISSUED a token (depth not enforced)"
 expect "$DCODE/$(jq -r '.details.causes[0].reason // empty' "$W/delegate.json")" "403/DelegationTooDeep" "a recipient mapping with maxDepth 1 refuses the same token for depth (403 DelegationTooDeep)"
 expect "$(jq -r '.access_token // empty' "$W/delegate.json")" "" "chained exchange beyond maxDepth: no token issued"
 unset D2CLAIMS
