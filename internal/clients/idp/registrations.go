@@ -2,7 +2,6 @@ package idp
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -37,6 +36,24 @@ type RegistrationGateway interface {
 	NeverEnabled(ctx context.Context, before time.Time) ([]Registration, error)
 }
 
+// A Snapshot is what the realm's events say about its self-registered
+// clients, with no age threshold.
+type Snapshot struct {
+	// Untouched: anonymous registrations no administrator touched, so still
+	// disabled, oldest first. The same predicate NeverEnabled applies.
+	Untouched []Registration
+	// Deleted: the anonymous registrations whose client was deleted since.
+	Deleted map[string]bool
+	// Touched: the anonymous registrations an administrator touched, with the
+	// time of the newest admin event on the client or beneath it.
+	Touched map[string]time.Time
+}
+
+// A SnapshotGateway reads the snapshot; it is what files a request per client.
+type SnapshotGateway interface {
+	Snapshot(ctx context.Context) (Snapshot, error)
+}
+
 // NeverEnabled reads events only (realm-management view-events):
 //
 //	GET /admin/realms/{realm}/events/config
@@ -53,8 +70,31 @@ func (k *Keycloak) NeverEnabled(ctx context.Context, before time.Time) ([]Regist
 	if err != nil {
 		return nil, err
 	}
-	if err := k.checkEventsRecorded(ctx, tok, before); err != nil {
-		return nil, err
+	out, _, _, err := k.untouched(ctx, tok, before)
+	return out, err
+}
+
+// Snapshot implements SnapshotGateway: the same predicate as NeverEnabled,
+// without its age threshold, and the registrations deleted since.
+func (k *Keycloak) Snapshot(ctx context.Context) (Snapshot, error) {
+	tok, err := k.token(ctx)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	out, deleted, touched, err := k.untouched(ctx, tok, time.Time{})
+	return Snapshot{Untouched: out, Deleted: deleted, Touched: touched}, err
+}
+
+// untouched is the one predicate: an anonymous CLIENT_REGISTER, no CLIENT_DELETE
+// after it, no admin event on the client or beneath it. before bounds the
+// registration's age (zero: no bound).
+func (k *Keycloak) untouched(ctx context.Context, tok string, before time.Time) ([]Registration, map[string]bool, map[string]time.Time, error) {
+	checkAt := before
+	if checkAt.IsZero() {
+		checkAt = time.Now()
+	}
+	if err := k.checkEventsRecorded(ctx, tok, checkAt); err != nil {
+		return nil, nil, nil, err
 	}
 
 	// Registrations are read BEFORE deletions: a client deleted in between is
@@ -68,26 +108,31 @@ func (k *Keycloak) NeverEnabled(ctx context.Context, before time.Time) ([]Regist
 			registered[e.ClientID] = at
 		}
 	}); err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
+	deleted := map[string]bool{}
 	if err := k.eachEvent(ctx, tok, eventClientDelete, func(e keycloakEvent) {
 		if at, ok := registered[e.ClientID]; ok && !time.UnixMilli(e.Time).Before(at) {
 			delete(registered, e.ClientID)
+			deleted[e.ClientID] = true
 		}
 	}); err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
 
 	out := []Registration{}
+	touchedAt := map[string]time.Time{}
 	for id, at := range registered {
-		if !at.Before(before) {
+		if !before.IsZero() && !at.Before(before) {
 			continue
 		}
-		touched, err := k.adminTouched(ctx, tok, id)
+		last, touched, err := k.adminTouched(ctx, tok, id)
 		if err != nil {
-			return nil, err
+			return nil, nil, nil, err
 		}
-		if !touched {
+		if touched {
+			touchedAt[id] = last
+		} else {
 			out = append(out, Registration{ClientID: id, RegisteredAt: at})
 		}
 	}
@@ -97,7 +142,7 @@ func (k *Keycloak) NeverEnabled(ctx context.Context, before time.Time) ([]Regist
 		}
 		return out[i].ClientID < out[j].ClientID
 	})
-	return out, nil
+	return out, deleted, touchedAt, nil
 }
 
 type keycloakEvent struct {
@@ -159,19 +204,28 @@ func (k *Keycloak) eachEvent(ctx context.Context, tok, eventType string, f func(
 }
 
 // adminTouched: an administrator changed, enabled or deleted the client, or
-// anything beneath it.
-func (k *Keycloak) adminTouched(ctx context.Context, tok, clientID string) (bool, error) {
+// anything beneath it; the time of the newest such event (zero when Keycloak
+// answers none, or without a time).
+func (k *Keycloak) adminTouched(ctx context.Context, tok, clientID string) (time.Time, bool, error) {
 	if strings.ContainsAny(clientID, "*%_/") {
 		// Not an id Keycloak generated: a pattern character would widen the
 		// match, and a client not registered anonymously is none of ours.
-		return true, nil
+		return time.Time{}, true, nil
 	}
-	var events []json.RawMessage
+	var events []struct {
+		Time int64 `json:"time"`
+	}
 	q := url.Values{"resourcePath": {"clients/" + clientID + "*"}, "max": {"1"}}
 	if err := k.adminGet(ctx, tok, "admin-events", q, &events); err != nil {
-		return false, err
+		return time.Time{}, false, err
 	}
-	return len(events) > 0, nil
+	if len(events) == 0 {
+		return time.Time{}, false, nil
+	}
+	if events[0].Time == 0 {
+		return time.Time{}, true, nil
+	}
+	return time.UnixMilli(events[0].Time), true, nil
 }
 
 // adminGet reads {base}/admin/realms/{realm}/{path}.

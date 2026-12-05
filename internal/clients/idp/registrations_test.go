@@ -202,3 +202,32 @@ func TestNeverEnabledFailedReadIsAnError(t *testing.T) {
 		}
 	}
 }
+
+// Snapshot is the same predicate with no age threshold, and reports the
+// registrations deleted since: the fresh one is in, the deleted one is named.
+func TestSnapshotIsTheSamePredicateWithoutTheAgeThreshold(t *testing.T) {
+	f := &fakeEvents{
+		t:      t,
+		config: recordedConfig(),
+		events: []map[string]any{
+			event("CLIENT_REGISTER", "fresh", time.Minute),
+			event("CLIENT_DELETE", "gone", 2*time.Hour),
+			event("CLIENT_REGISTER", "gone", 3*time.Hour),
+			event("CLIENT_REGISTER", "enabled", 4*time.Hour),
+		},
+		adminPaths: []string{"clients/enabled"},
+	}
+	srv := httptest.NewServer(f)
+	defer srv.Close()
+	kc := idp.NewKeycloak(idp.KeycloakOpts{BaseURL: srv.URL, Realm: "krateo", ClientID: "c", ClientSecret: "s"})
+	snap, err := kc.Snapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Untouched) != 1 || snap.Untouched[0].ClientID != "fresh" {
+		t.Fatalf("want only the fresh untouched registration, got %+v", snap.Untouched)
+	}
+	if !snap.Deleted["gone"] || snap.Deleted["enabled"] || snap.Deleted["fresh"] {
+		t.Fatalf("want only gone deleted, got %v", snap.Deleted)
+	}
+}

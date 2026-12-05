@@ -1,0 +1,229 @@
+# agentClientRequests: off by default (nothing rendered); on, the controller's namespaced rights,
+# deciders on the requests only, the decided-by policies for them, and the render failures.
+suite: agentClientRequests
+templates:
+  - templates/agentclientrequest.yaml
+  - templates/accessrequest.yaml
+  - templates/deployment.yaml
+release:
+  name: il
+  namespace: krateo-system
+set:
+  accessRequest:
+    enabled: true
+    authn:
+      usernameCheckCRDVerified: true
+    keycloak:
+      url: "https://kc.example.com"
+      realm: krateo
+      issuer: "https://kc.example.com/realms/krateo"
+      clientId: il
+      clientSecretRef:
+        name: kc
+        key: secret
+    confirmation:
+      linkBaseUrl: "https://cmp.example.com/request-access/confirm"
+    smtp:
+      mailbox: noreply@example.com
+      tenantId: tenant
+      clientId: app
+tests:
+  - it: renders nothing by default and the deciders Role has accessrequests only
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: templates/agentclientrequest.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_ACR_ENABLED
+            value: "true"
+        template: templates/deployment.yaml
+      - equal:
+          path: rules[0].resources
+          value:
+            - accessrequests
+        template: templates/accessrequest.yaml
+        documentSelector:
+          path: rules[0].verbs[3]
+          value: patch
+
+  - it: fails without accessRequest
+    set:
+      accessRequest:
+        enabled: false
+      agentClientRequests:
+        enabled: true
+        kog:
+          configurationRef:
+            name: keycloak-admin
+            namespace: krateo-system
+    template: templates/agentclientrequest.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "agentClientRequests.enabled needs accessRequest.enabled"
+
+  - it: fails without the KOG configurationRef name
+    set:
+      agentClientRequests:
+        enabled: true
+        kog:
+          configurationRef:
+            namespace: krateo-system
+    template: templates/agentclientrequest.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "agentClientRequests.kog.configurationRef.name is required"
+
+  - it: fails without the KOG configurationRef namespace
+    set:
+      agentClientRequests:
+        enabled: true
+        kog:
+          configurationRef:
+            name: keycloak-admin
+    template: templates/agentclientrequest.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "agentClientRequests.kog.configurationRef.namespace is required"
+
+  - it: refuses an unknown key (schema)
+    set:
+      agentClientRequests:
+        enabled: true
+        bogus: 1
+    asserts:
+      - failedTemplate:
+          errorPattern: "bogus"
+
+  - it: the controller's Role is namespaced, and keycloakclientenablements has no update and no delete
+    set:
+      agentClientRequests:
+        enabled: true
+        kog:
+          configurationRef:
+            name: keycloak-admin
+            namespace: krateo-system
+    template: templates/agentclientrequest.yaml
+    documentSelector:
+      path: rules[2].resources[0]
+      value: keycloakclientenablements
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: krateo-access-requests
+      - equal:
+          path: rules
+          value:
+            - apiGroups: ["identity.krateo.io"]
+              resources: ["agentclientrequests"]
+              verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+            - apiGroups: ["identity.krateo.io"]
+              resources: ["agentclientrequests/status"]
+              verbs: ["get", "update", "patch"]
+            - apiGroups: ["keycloak.ogen.krateo.io"]
+              resources: ["keycloakclientenablements"]
+              verbs: ["create", "get", "list", "watch", "patch"]
+
+  - it: the deciders get agentclientrequests next to accessrequests and nothing on keycloakclientenablements
+    set:
+      agentClientRequests:
+        enabled: true
+        kog:
+          configurationRef:
+            name: keycloak-admin
+            namespace: krateo-system
+    template: templates/accessrequest.yaml
+    documentSelector:
+      path: rules[0].verbs[3]
+      value: patch
+    asserts:
+      - equal:
+          path: rules[0]
+          value:
+            apiGroups: ["identity.krateo.io"]
+            resources: ["accessrequests", "agentclientrequests"]
+            verbs: ["get", "list", "watch", "patch", "update"]
+      # Exactly these rules: the portal page's read rules, and nothing on keycloakclientenablements or
+      # agentregistrationcleanups.
+      - equal:
+          path: rules[1]
+          value:
+            apiGroups: ["widgets.templates.krateo.io"]
+            resources: ["flexes", "pageheaders", "cards", "tables", "paragraphs", "buttons"]
+            verbs: ["get", "list", "watch"]
+      - lengthEqual:
+          path: rules
+          count: 3
+
+  - it: the decided-by validation covers agentclientrequests with the same decider list and the Observing refusal
+    set:
+      accessRequest:
+        deciders:
+          groups: [admins, ops]
+          users: [alice]
+      agentClientRequests:
+        enabled: true
+        kog:
+          configurationRef:
+            name: keycloak-admin
+            namespace: krateo-system
+    template: templates/agentclientrequest.yaml
+    documentSelector:
+      path: kind
+      value: NamespacedValidatingPolicy
+    asserts:
+      - equal:
+          path: spec.matchConstraints.resourceRules[0].resources
+          value:
+            - agentclientrequests
+
+      - equal:
+          path: spec.variables[9].expression
+          value: "[\"admins\",\"ops\"]"
+      - equal:
+          path: spec.variables[10].expression
+          value: "[\"alice\"]"
+      - contains:
+          path: spec.validations
+          content:
+            expression: "request.operation != 'UPDATE' || variables.decision == variables.oldDecision || variables.oldPhase == 'Pending'"
+            message: "the request is not ready to decide yet: its client details are still being read"
+      - contains:
+          path: spec.validations
+          content:
+            expression: "request.operation != 'UPDATE' || variables.decision == variables.oldDecision || variables.isDecider"
+            message: "only a member of the decider groups or a listed decider changes spec.decision, never a ServiceAccount"
+
+  - it: configures the controller
+    set:
+      agentClientRequests:
+        enabled: true
+        interval: 10m
+        kog:
+          realm: other
+          configurationRef:
+            name: keycloak-admin
+            namespace: krateo-system
+    template: templates/deployment.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_ACR_ENABLED
+            value: "true"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_ACR_INTERVAL
+            value: "10m"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_ACR_KOG_REALM
+            value: "other"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_ACR_CLEANUP_AFTER
+            value: "168h"

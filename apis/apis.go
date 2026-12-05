@@ -6,6 +6,7 @@ import (
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 
 	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
+	agentclientrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/agentclientrequest/v1alpha1"
 	agentregistrationv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/agentregistration/v1alpha1"
 	groupmembershipv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/groupmembership/v1alpha1"
 	userlifecyclev1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/userlifecycle/v1alpha1"
@@ -18,6 +19,7 @@ func init() {
 		groupmembershipv1alpha1.SchemeBuilder.AddToScheme,
 		accessrequestv1alpha1.SchemeBuilder.AddToScheme,
 		agentregistrationv1alpha1.SchemeBuilder.AddToScheme,
+		agentclientrequestv1alpha1.SchemeBuilder.AddToScheme,
 	)
 }
 

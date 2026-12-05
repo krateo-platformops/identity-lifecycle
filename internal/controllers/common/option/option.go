@@ -46,6 +46,37 @@ type SetupOptions struct {
 	// AgentRegistrationCleanup turns the AgentRegistrationCleanup controller
 	// on; off by default (its CRD may not be installed).
 	AgentRegistrationCleanup bool
+
+	// AgentClientRequest configures the AgentClientRequest controller; nil
+	// leaves it off (the default: its CRD and KeycloakClientEnablement may not
+	// be installed). It reads the realm with AccessRequest's Keycloak client.
+	AgentClientRequest *AgentClientRequestOptions
+}
+
+// AgentClientRequestOptions configure the AgentClientRequest controller.
+type AgentClientRequestOptions struct {
+	// Namespace is the one namespace requests and their KeycloakClientEnablement
+	// CRs live in: AccessRequest's.
+	Namespace string
+
+	// Keycloak admin API, read-only (realm-management view-events): the
+	// AccessRequest client's settings, taken from AccessRequestOptions.
+	KeycloakBaseURL    string
+	KeycloakRealm      string
+	KeycloakClient     string
+	KeycloakSecretFile string
+	KeycloakInsecure   bool
+
+	// Interval is how often the realm's events are read to file requests.
+	Interval time.Duration
+	// CleanupAfter is the age past which a Pending or Rejected request is a
+	// cleanup candidate.
+	CleanupAfter time.Duration
+
+	// KOG: the KeycloakClientEnablement CRs created for requests.
+	KOGRealm                  string
+	KOGConfigurationName      string
+	KOGConfigurationNamespace string
 }
 
 // AccessRequestOptions configure the AccessRequest controller. The identity

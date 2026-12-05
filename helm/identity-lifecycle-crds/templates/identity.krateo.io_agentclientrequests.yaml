@@ -1,0 +1,209 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.20.1
+    helm.sh/resource-policy: keep
+  name: agentclientrequests.identity.krateo.io
+spec:
+  group: identity.krateo.io
+  names:
+    categories:
+    - identity
+    - krateo
+    kind: AgentClientRequest
+    listKind: AgentClientRequestList
+    plural: agentclientrequests
+    singular: agentclientrequest
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.clientId
+      name: CLIENT-ID
+      type: string
+    - jsonPath: .spec.registeredAt
+      name: REGISTERED
+      type: date
+    - jsonPath: .status.clientName
+      name: NAME
+      priority: 1
+      type: string
+    - jsonPath: .spec.decision
+      name: DECISION
+      type: string
+    - jsonPath: .status.phase
+      name: PHASE
+      type: string
+    - jsonPath: .status.cleanupCandidate
+      name: CANDIDATE
+      type: boolean
+    - jsonPath: .metadata.creationTimestamp
+      name: AGE
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          An AgentClientRequest asks a decider to enable one client that registered
+          itself (dynamic client registration, anonymous) and starts disabled. The
+          controller files one per such client; a decider approves or rejects it. On
+          approval the client is enabled through a KeycloakClientEnablement CR.
+          Deleting a request never changes the client.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              An AgentClientRequestSpec names a client that registered itself. Every
+              field but decision is immutable.
+            properties:
+              clientId:
+                description: |-
+                  ClientID: the client_id Keycloak generated for the registration, which
+                  `openclaw mcp login` prints in its authorize URL. It is the identifier a
+                  decider recognises the client by; the name is free text.
+                maxLength: 253
+                minLength: 1
+                type: string
+                x-kubernetes-validations:
+                - message: clientId is immutable
+                  rule: self == oldSelf
+              decision:
+                default: Pending
+                description: |-
+                  Decision: the decider's decision, the only field a decider patches. It
+                  never goes back to Pending.
+                enum:
+                - Pending
+                - Approved
+                - Rejected
+                type: string
+                x-kubernetes-validations:
+                - message: a decision cannot be reset to Pending
+                  rule: self != 'Pending' || oldSelf == 'Pending'
+              registeredAt:
+                description: |-
+                  RegisteredAt: when the client registered itself (the CLIENT_REGISTER
+                  event's time).
+                format: date-time
+                type: string
+                x-kubernetes-validations:
+                - message: registeredAt is immutable
+                  rule: self == oldSelf
+            required:
+            - clientId
+            - decision
+            - registeredAt
+            type: object
+          status:
+            description: |-
+              An AgentClientRequestStatus is the observed state. The client's details are
+              copied from the KeycloakClientEnablement CR's status, never read from
+              Keycloak directly.
+            properties:
+              cleanupCandidate:
+                description: |-
+                  CleanupCandidate: the request is Pending or Rejected and its client
+                  registered longer ago than agentClientRequests.cleanupAfter. Every
+                  request stands for a registration no administrator touched, so this is
+                  the never-enabled set an AgentRegistrationCleanup lists.
+                type: boolean
+              clientName:
+                description: |-
+                  ClientName: the client's display name. FREE TEXT chosen by the anonymous
+                  registrant (every OpenClaw client says "OpenClaw MCP"): render it as
+                  plain text and never as identity. Truncated to 200 characters.
+                maxLength: 200
+                type: string
+              conditions:
+                description: Conditions of the resource.
+                items:
+                  description: A Condition that may apply to a resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        LastTransitionTime is the last time this condition transitioned from one
+                        status to another.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        A Message containing details about this condition's last transition from
+                        one status to another, if any.
+                      type: string
+                    reason:
+                      description: A Reason for this condition's last transition from
+                        one status to another.
+                      type: string
+                    status:
+                      description: Status of this condition; is it currently True,
+                        False, or Unknown?
+                      type: string
+                    type:
+                      description: |-
+                        Type of this condition. At most one of each condition type may apply to
+                        a resource at any point in time.
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+              decidedAt:
+                description: 'DecidedAt: when the controller first acted on the decision.'
+                format: date-time
+                type: string
+              decidedBy:
+                description: |-
+                  DecidedBy: the user who made the decision, copied only from the
+                  server-side access.krateo.io/decided-by annotation.
+                type: string
+              defaultClientScopes:
+                description: DefaultClientScopes of the client.
+                items:
+                  type: string
+                maxItems: 50
+                type: array
+              optionalClientScopes:
+                description: OptionalClientScopes of the client.
+                items:
+                  type: string
+                maxItems: 50
+                type: array
+              phase:
+                description: Phase (Observing, Pending, Enabled, Rejected, ClientGone).
+                type: string
+              redirectUris:
+                description: |-
+                  RedirectURIs of the client. The realm's agent-dcr profile admits
+                  loopback URIs only.
+                items:
+                  type: string
+                maxItems: 50
+                type: array
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

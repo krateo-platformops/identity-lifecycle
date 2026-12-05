@@ -26,6 +26,7 @@ import (
 	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/accessrequest"
+	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/agentclientrequest"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
 	"github.com/krateo-platformops/identity-lifecycle/internal/intake"
 	"github.com/krateo-platformops/identity-lifecycle/internal/telemetry"
@@ -98,7 +99,12 @@ func main() {
 		log.Error(err, "Cannot configure the AccessRequest controller")
 		os.Exit(1)
 	}
-	mopts, err := managerOptions(arOpts, *syncPeriod, *leaderElection)
+	acrOpts, err := agentclientrequest.OptionsFromEnv(arOpts)
+	if err != nil {
+		log.Error(err, "Cannot configure the AgentClientRequest controller")
+		os.Exit(1)
+	}
+	mopts, err := managerOptions(arOpts, acrOpts, *syncPeriod, *leaderElection)
 	if err != nil {
 		log.Error(err, "Cannot build the manager options")
 		os.Exit(1)
@@ -165,10 +171,11 @@ func main() {
 			Options: o,
 			Timeout: *timeout,
 		},
-		Audit:         auditEmitter,
-		Excluded:      excluded,
-		AccessRequest: arOpts,
-		MeterProvider: mp,
+		Audit:              auditEmitter,
+		Excluded:           excluded,
+		AccessRequest:      arOpts,
+		AgentClientRequest: acrOpts,
+		MeterProvider:      mp,
 
 		AgentRegistrationCleanup: *agentRegistrationCleanup,
 	}); err != nil {
@@ -197,7 +204,7 @@ func registerEventTypes() error {
 	return nil
 }
 
-func managerOptions(arOpts *option.AccessRequestOptions, syncPeriod time.Duration, leaderElection bool) (ctrl.Options, error) {
+func managerOptions(arOpts *option.AccessRequestOptions, acrOpts *option.AgentClientRequestOptions, syncPeriod time.Duration, leaderElection bool) (ctrl.Options, error) {
 	scheme, err := apis.NewScheme()
 	if err != nil {
 		return ctrl.Options{}, err
@@ -208,6 +215,15 @@ func managerOptions(arOpts *option.AccessRequestOptions, syncPeriod time.Duratio
 		// anywhere else is never acted on, and the controller needs no
 		// cluster-wide right on them.
 		cacheOpts.ByObject = accessrequest.CacheByObject(arOpts.Namespace)
+	}
+	if acrOpts != nil {
+		// Requests and their KeycloakClientEnablement CRs: that namespace only.
+		if cacheOpts.ByObject == nil {
+			cacheOpts.ByObject = map[client.Object]cache.ByObject{}
+		}
+		for k, v := range agentclientrequest.CacheByObject(acrOpts.Namespace) {
+			cacheOpts.ByObject[k] = v
+		}
 	}
 	return ctrl.Options{
 		Scheme:           scheme,

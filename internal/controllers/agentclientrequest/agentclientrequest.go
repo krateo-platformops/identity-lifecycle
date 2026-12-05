@@ -1,0 +1,314 @@
+// Package agentclientrequest files and reconciles AgentClientRequests: one per
+// client that registered itself anonymously (dynamic client registration) and
+// that no administrator touched, so is still disabled. A decider approves or
+// rejects each; on approval the client is enabled through a
+// KeycloakClientEnablement CR (keycloak-config-kog >= 0.17.0), so this
+// controller needs no client-management role in the realm: its Keycloak client
+// reads events only (realm-management view-events).
+//
+// Two parts share one in-memory snapshot of the realm. The filer reads the
+// realm's events on an interval and files the requests and their
+// KeycloakClientEnablement CRs. The reconciler is the only writer of a
+// request's status and of the CRs' `enabled`.
+package agentclientrequest
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
+	kerrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/source"
+
+	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
+	"github.com/krateo-platformops/provider-runtime/pkg/logging"
+	"github.com/krateo-platformops/provider-runtime/pkg/ratelimiter"
+
+	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
+	v1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/agentclientrequest/v1alpha1"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
+	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
+)
+
+const controllerName = "agentclientrequest"
+
+// CacheByObject restricts the cache of requests and of their
+// KeycloakClientEnablement CRs to the one namespace they live in.
+func CacheByObject(namespace string) map[client.Object]cache.ByObject {
+	ns := map[string]cache.Config{namespace: {}}
+	return map[client.Object]cache.ByObject{
+		&v1alpha1.AgentClientRequest{}: {Namespaces: ns},
+		newKOG():                       {Namespaces: ns},
+	}
+}
+
+// Setup adds the reconciler and the filer; a no-op when the controller is off.
+func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
+	if o.AgentClientRequest == nil {
+		return nil
+	}
+	opts := *o.AgentClientRequest
+	log := o.Controller.Logger.WithValues("controller", controllerName)
+	state := &realmState{}
+	w := make(wake, 1024)
+	kicks := make(chan struct{}, 1)
+
+	r := &Reconciler{kube: mgr.GetClient(), opts: opts, state: state, now: time.Now, log: log, kickCh: kicks}
+	if err := ctrl.NewControllerManagedBy(mgr).
+		Named(controllerName).
+		WithOptions(o.Controller.ForControllerRuntime()).
+		For(&v1alpha1.AgentClientRequest{}).
+		Owns(newKOG()).
+		WatchesRawSource(source.Channel((chan event.GenericEvent)(w), &handler.EnqueueRequestForObject{})).
+		Complete(ratelimiter.New(controllerName, r, o.Controller.GlobalRateLimiter)); err != nil {
+		return err
+	}
+	f := &Filer{kube: mgr.GetClient(), opts: opts, state: state, wake: w, log: log, kicks: kicks}
+	f.newGateway = func() (idp.SnapshotGateway, error) {
+		raw, err := os.ReadFile(opts.KeycloakSecretFile)
+		secret := strings.TrimSpace(string(raw))
+		if err != nil || secret == "" {
+			return nil, fmt.Errorf("the identity provider client secret file %s is unreadable or empty", opts.KeycloakSecretFile)
+		}
+		return idp.NewKeycloak(idp.KeycloakOpts{
+			BaseURL: opts.KeycloakBaseURL, Realm: opts.KeycloakRealm, ClientID: opts.KeycloakClient,
+			ClientSecret: secret, Insecure: opts.KeycloakInsecure,
+		}), nil
+	}
+	return mgr.Add(f)
+}
+
+// A Reconciler decides each request's phase from its decision, the realm's
+// snapshot and its KeycloakClientEnablement CR.
+type Reconciler struct {
+	kube  client.Client
+	opts  option.AgentClientRequestOptions
+	state *realmState
+	now   func() time.Time
+	log   logging.Logger
+	// kick asks the filer to read the realm again soon (nil: nobody listens).
+	kickCh chan<- struct{}
+}
+
+func (r *Reconciler) kick() {
+	if r.kickCh == nil {
+		return
+	}
+	select {
+	case r.kickCh <- struct{}{}:
+	default:
+	}
+}
+
+func ready(status corev1.ConditionStatus, reason commonv1.ConditionReason, msg string) commonv1.Condition {
+	return commonv1.Condition{
+		Type: commonv1.TypeReady, Status: metav1.ConditionStatus(status), Reason: reason,
+		Message: msg, LastTransitionTime: metav1.Now(),
+	}
+}
+
+// Reconcile implements reconcile.Reconciler.
+func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	var cr v1alpha1.AgentClientRequest
+	if err := r.kube.Get(ctx, req.NamespacedName, &cr); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if !cr.DeletionTimestamp.IsZero() || cr.Namespace != r.opts.Namespace || cr.Status.Phase == v1alpha1.PhaseClientGone {
+		return ctrl.Result{}, nil
+	}
+
+	kog := newKOG()
+	if err := r.kube.Get(ctx, client.ObjectKeyFromObject(&cr), kog); err != nil {
+		if !kerrors.IsNotFound(err) {
+			return ctrl.Result{}, err
+		}
+		kog = nil
+	} else if !ours(kog, &cr) {
+		kog = nil // a CR of that name that this controller did not create is never touched
+	}
+
+	st := cr.Status.DeepCopy()
+	requeue, err := r.evaluate(ctx, &cr, kog, st)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if !equalStatus(&cr.Status, st) {
+		cr.Status = *st
+		if err := r.kube.Status().Update(ctx, &cr); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	return ctrl.Result{RequeueAfter: requeue}, nil
+}
+
+func equalStatus(a, b *v1alpha1.AgentClientRequestStatus) bool {
+	x, y := a.DeepCopy(), b.DeepCopy()
+	for _, s := range []*v1alpha1.AgentClientRequestStatus{x, y} {
+		for i := range s.Conditions {
+			s.Conditions[i].LastTransitionTime = metav1.Time{}
+		}
+	}
+	return equality.Semantic.DeepEqual(x, y)
+}
+
+// evaluate moves st on from the request, the realm and the KOG CR (nil when
+// absent or not this request's). It returns when to look again.
+func (r *Reconciler) evaluate(ctx context.Context, cr *v1alpha1.AgentClientRequest, kog *unstructured.Unstructured, st *v1alpha1.AgentClientRequestStatus) (time.Duration, error) {
+	now := r.now()
+	rs, known := r.state.get(cr.Spec.ClientID)
+
+	// The client was deleted in the realm: nothing more is done.
+	if known && rs.Deleted {
+		st.Phase, st.CleanupCandidate = v1alpha1.PhaseClientGone, false
+		st.SetConditions(ready(corev1.ConditionFalse, v1alpha1.ReasonClientGone, "the client was deleted in the realm; nothing more is done"))
+		return 0, nil
+	}
+
+	// Details come from the KOG CR's status, once it has resolved the client.
+	mirrored := false
+	if kog != nil {
+		if d, ok := readDetails(kog); ok {
+			st.ClientName, st.RedirectURIs, st.DefaultClientScopes, st.OptionalClientScopes =
+				d.name, d.redirectURIs, d.defaultScopes, d.optionalScopes
+			mirrored = true
+		}
+	}
+	if st.Phase == "" {
+		st.Phase = v1alpha1.PhaseObserving
+	}
+
+	var requeue time.Duration
+	switch dec := cr.Spec.Decision; {
+	case st.Phase == v1alpha1.PhaseObserving && !mirrored:
+		st.SetConditions(ready(corev1.ConditionFalse, v1alpha1.ReasonObserving,
+			"the client's details are not read yet; nobody can decide until they are"))
+		requeue = 30 * time.Second
+	case dec == v1alpha1.DecisionPending:
+		if st.Phase == v1alpha1.PhaseObserving {
+			st.Phase = v1alpha1.PhasePending
+		}
+		st.SetConditions(ready(corev1.ConditionFalse, v1alpha1.ReasonAwaitingDecision, "waiting for a decision"))
+	default:
+		if st.Phase == v1alpha1.PhaseObserving {
+			st.Phase = v1alpha1.PhasePending // details are read now; the decision recorded before them is acted on
+		}
+		reason, msg := attribution(cr)
+		if reason != "" {
+			st.SetConditions(ready(corev1.ConditionFalse, reason, msg))
+			break
+		}
+		st.DecidedBy = cr.Annotations[accessrequestv1alpha1.AnnotationDecidedBy]
+		if st.DecidedAt == nil {
+			t := metav1.NewTime(now)
+			st.DecidedAt = &t
+		}
+		rq, err := r.act(ctx, cr, kog, st, dec, rs, known)
+		if err != nil {
+			return 0, err
+		}
+		requeue = rq
+	}
+
+	// A cleanup candidate: still Pending or Rejected past the threshold and, as
+	// far as the realm's events say, never touched by an administrator.
+	if known {
+		touched := !rs.Untouched
+		age := now.Sub(cr.Spec.RegisteredAt.Time)
+		open := st.Phase == v1alpha1.PhasePending || st.Phase == v1alpha1.PhaseRejected
+		st.CleanupCandidate = open && !touched && age > r.opts.CleanupAfter
+		if open && !touched && age <= r.opts.CleanupAfter {
+			if until := r.opts.CleanupAfter - age + time.Second; requeue == 0 || until < requeue {
+				requeue = until
+			}
+		}
+	}
+	return requeue, nil
+}
+
+// attribution: the decision is acted on only with the stamp of the update that
+// made it, by a user (never a ServiceAccount). A stamp left by an earlier
+// decision attributes nothing.
+func attribution(cr *v1alpha1.AgentClientRequest) (commonv1.ConditionReason, string) {
+	by := cr.Annotations[accessrequestv1alpha1.AnnotationDecidedBy]
+	value := cr.Annotations[accessrequestv1alpha1.AnnotationDecidedValue]
+	switch {
+	case by == "":
+		return v1alpha1.ReasonDecisionNotAttributed, "the decision carries no decided-by stamp: it is not acted on"
+	case value != cr.Spec.Decision:
+		return v1alpha1.ReasonDecisionStampStale, "the decided-by stamp attributes another decision: it is not acted on"
+	case strings.HasPrefix(by, "system:serviceaccount:"):
+		return v1alpha1.ReasonDecisionByServiceAccount, "a ServiceAccount never decides: the decision is not acted on"
+	}
+	return "", ""
+}
+
+// act carries out an attributed decision on the request's KOG CR.
+func (r *Reconciler) act(ctx context.Context, cr *v1alpha1.AgentClientRequest, kog *unstructured.Unstructured, st *v1alpha1.AgentClientRequestStatus, dec string, rs clientState, known bool) (time.Duration, error) {
+	if dec == v1alpha1.DecisionRejected {
+		// Rejected leaves the client disabled. A CR left enabled is put back.
+		if kog != nil && kogEnabled(kog) {
+			if err := r.setEnabled(ctx, kog, false); err != nil {
+				return 0, err
+			}
+		}
+		st.Phase = v1alpha1.PhaseRejected
+		st.SetConditions(ready(corev1.ConditionFalse, v1alpha1.ReasonRejected,
+			fmt.Sprintf("rejected by %s; the client stays disabled", st.DecidedBy)))
+		return 0, nil
+	}
+	if st.Phase == v1alpha1.PhaseEnabled {
+		return 0, nil
+	}
+	if kog == nil {
+		st.SetConditions(ready(corev1.ConditionFalse, v1alpha1.ReasonEnablementFailed,
+			"there is no KeycloakClientEnablement CR created for this request"))
+		return time.Minute, nil
+	}
+	if !kogEnabled(kog) {
+		if err := r.setEnabled(ctx, kog, true); err != nil {
+			return 0, err
+		}
+		st.SetConditions(ready(corev1.ConditionFalse, v1alpha1.ReasonEnabling,
+			fmt.Sprintf("approved by %s; enabling the client", st.DecidedBy)))
+		return 10 * time.Second, nil
+	}
+	// The KOG CR's Ready condition carries no observedGeneration, so a Ready that
+	// predates the patch cannot be told from one that follows it. The write is
+	// confirmed by the realm itself: Keycloak records an admin event on the
+	// client when the KOG's update lands, after the decision.
+	r.kick()
+	wrote := known && !rs.TouchedAt.IsZero() && st.DecidedAt != nil && rs.TouchedAt.After(st.DecidedAt.Add(-time.Second))
+	if !kogReady(kog) || !wrote {
+		st.SetConditions(ready(corev1.ConditionFalse, v1alpha1.ReasonEnabling,
+			fmt.Sprintf("approved by %s; waiting for the client to be enabled in the realm", st.DecidedBy)))
+		return 10 * time.Second, nil
+	}
+	st.Phase = v1alpha1.PhaseEnabled
+	st.SetConditions(ready(corev1.ConditionTrue, v1alpha1.ReasonEnabled,
+		fmt.Sprintf("approved by %s; the client is enabled", st.DecidedBy)))
+	return 0, nil
+}
+
+// setEnabled patches `spec.enabled` of a CR that is this request's.
+func (r *Reconciler) setEnabled(ctx context.Context, kog *unstructured.Unstructured, enabled bool) error {
+	patch := client.MergeFrom(kog.DeepCopy())
+	if err := unstructured.SetNestedField(kog.Object, enabled, "spec", "enabled"); err != nil {
+		return err
+	}
+	if err := r.kube.Patch(ctx, kog, patch); err != nil {
+		return fmt.Errorf("cannot set enabled=%t on KeycloakClientEnablement %s: %w", enabled, kog.GetName(), err)
+	}
+	r.log.Info("KeycloakClientEnablement enabled set", "name", kog.GetName(), "enabled", enabled)
+	return nil
+}

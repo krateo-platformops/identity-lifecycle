@@ -33,7 +33,7 @@ fail=0
 err() { echo "::error::$*"; fail=1; }
 
 default=$(helm template t "$tmp/chart")
-for k in accessrequests ClusterPolicy MutatingPolicy ValidatingPolicy ResourceQuota 'name: identity-lifecycle-intake' IDENTITY_LIFECYCLE_AR_; do
+for k in accessrequests ClusterPolicy MutatingPolicy ValidatingPolicy ResourceQuota 'name: identity-lifecycle-intake' IDENTITY_LIFECYCLE_AR_ agentclientrequests keycloakclientenablements IDENTITY_LIFECYCLE_ACR_; do
   grep -q -- "$k" <<<"$default" && err "the default render has '$k': the feature must be off by default"
 done
 
@@ -158,5 +158,52 @@ if o=$(helm template t "$tmp/chart" --set accessRequest.enabled=true 2>&1); then
 elif ! grep -q 'accessRequest.keycloak.url is required' <<<"$o"; then
   err "refused, but not for the Keycloak url: $o"
 fi
-[ "$fail" = 0 ] && echo "ok: access-request chart (off by default, intake create submissions + create/get/delete confirmations, namespaced, no Secret RBAC, one authn mapping, own selector, policies always on)"
+# AgentClientRequests (on request): the controller's rights are namespaced; the deciders get the
+# requests and NOTHING on keycloakclientenablements; the decided-by policies cover them with the same
+# rule; the render fails without what the feature needs.
+cat > "$tmp/acr.yaml" <<'VALUES'
+agentClientRequests:
+  enabled: true
+  kog:
+    configurationRef: {name: keycloak-admin, namespace: krateo-system}
+VALUES
+acr=$(helm template t "$tmp/chart" -f "$tmp/on.yaml" -f "$tmp/acr.yaml")
+adocs="$tmp/acr-docs"; mkdir -p "$adocs"
+awk -v d="$adocs" '/^---/{n++; next} {print > (d "/" n ".yaml")}' <<<"$acr"
+aby() { grep -l -- "$1" "$adocs"/*.yaml | xargs grep -l -- "$2" || true; }
+crole=$(aby '^kind: Role$' 'name: identity-lifecycle-agent-client-requests$')
+[ -n "$crole" ] || err "no controller Role for agentclientrequests"
+if [ -n "$crole" ]; then
+  grep -q '^  namespace: krateo-access-requests$' "$crole" || err "the agentclientrequests Role is not in the requests' namespace"
+  grep -A1 'resources: \["keycloakclientenablements"\]$' "$crole" | grep -q 'verbs: \["create", "get", "list", "watch", "patch"\]$' || err "keycloakclientenablements verbs are not [create get list watch patch]"
+  grep -E '"(delete|update)"' "$crole" | grep -B1 -q 'keycloakclientenablements' && err "the controller may update or delete a KeycloakClientEnablement"
+fi
+# keycloakclientenablements is named by that one Role only: the deciders and every other rule have none.
+[ "$(grep -l keycloakclientenablements "$adocs"/*.yaml | wc -l | tr -d ' ')" = 1 ] || err "keycloakclientenablements is granted outside the controller's namespaced Role"
+drole=$(aby '^kind: Role$' 'name: identity-lifecycle-deciders$')
+grep -q 'resources: \["accessrequests", "agentclientrequests"\]' "$drole" || err "the deciders Role has no agentclientrequests"
+grep -q 'agentregistrationcleanups' "$drole" && err "the deciders Role reads agentregistrationcleanups"
+grep -l 'identity-lifecycle-agent-client-requests' "$adocs"/*.yaml | xargs grep -l 'kind: ClusterRole' | grep -q . && err "the agentclientrequests rights are cluster-wide"
+avpol=$(aby '^kind: NamespacedValidatingPolicy$' 'agent-client-request-decided-by')
+ampol=$(aby '^kind: NamespacedMutatingPolicy$' 'agent-client-request-decided-by')
+[ -n "$avpol" ] && [ -n "$ampol" ] || err "the agentclientrequests decided-by policies are missing"
+if [ -n "$avpol" ]; then
+  grep -q 'resources: \["agentclientrequests"\]' "$avpol" || err "the validation does not match agentclientrequests"
+  grep -q "startsWith('system:serviceaccount:')" "$avpol" || err "a ServiceAccount is not refused as an agentclientrequests decider"
+  grep -q 'variables.isDecider' "$avpol" || err "the agentclientrequests decision is not limited to deciders"
+  grep -q 'expression: "\[\\"admins\\"\]"' "$avpol" || err "the agentclientrequests decider groups are not accessRequest.deciders"
+  grep -q 'the request is not ready to decide yet: its client details are still being read' "$avpol" || err "a decision is not refused while the request is Observing"
+  grep -q 'validationActions: \[Deny\]' "$avpol" || err "the agentclientrequests validation does not deny"
+fi
+[ -n "$ampol" ] && { grep -q 'resources: \["agentclientrequests"\]' "$ampol" || err "the mutation does not match agentclientrequests"; }
+grep -q 'IDENTITY_LIFECYCLE_ACR_ENABLED' "$(aby '^kind: Deployment$' 'name: identity-lifecycle-controller$')" || err "the controller is not configured for agentclientrequests"
+if helm template t "$tmp/chart" --set agentClientRequests.enabled=true >/dev/null 2>&1; then
+  err "agentClientRequests rendered without accessRequest"
+fi
+if o=$(helm template t "$tmp/chart" -f "$tmp/on.yaml" --set agentClientRequests.enabled=true 2>&1); then
+  err "agentClientRequests rendered without the KOG configurationRef"
+elif ! grep -q 'agentClientRequests.kog.configurationRef.name is required' <<<"$o"; then
+  err "refused, but not for the KOG configurationRef: $o"
+fi
+[ "$fail" = 0 ] && echo "ok: access-request chart (off by default, intake create submissions + create/get/delete confirmations, namespaced, no Secret RBAC, one authn mapping, own selector, policies always on, agentclientrequests: namespaced, nothing for deciders on keycloakclientenablements)"
 exit "$fail"
