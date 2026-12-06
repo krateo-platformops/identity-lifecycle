@@ -67,46 +67,81 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 		mapper:   mgr.GetRESTMapper(),
 		interval: gateInterval,
 		log:      log,
-		start:    func(ctx context.Context) error { return startControllers(ctx, mgr, o, opts, log) },
+		start:    newStarter(mgr, o, opts, log).start,
 	})
 }
 
-// startControllers adds the KOG CR's namespaced cache, the controller and the
-// filer to the running manager.
-func startControllers(_ context.Context, mgr ctrl.Manager, o option.SetupOptions, opts option.AgentClientRequestOptions, log logging.Logger) error {
-	state := &realmState{}
-	w := make(wake, 1024)
-	kicks := make(chan struct{}, 1)
+// A starter adds the KOG CR's namespaced cache, the controller and the filer
+// to the running manager. The gate calls start until it succeeds, so start is
+// safe to repeat: what a failed attempt left behind (the cache, the shared
+// state, the registered controller, the added runnables) is kept and reused,
+// never redone. controller-runtime refuses a second controller of the same
+// name, and the registered controller holds this cache and these channels.
+type starter struct {
+	mgr  ctrl.Manager
+	o    option.SetupOptions
+	opts option.AgentClientRequestOptions
+	log  logging.Logger
 
-	// The controller's RBAC on keycloakclientenablements is a Role in
-	// opts.Namespace: the cache lists and watches that namespace only.
-	kogCache, err := cache.New(mgr.GetConfig(), cache.Options{
-		Scheme:            mgr.GetScheme(),
-		Mapper:            mgr.GetRESTMapper(),
-		DefaultNamespaces: map[string]cache.Config{opts.Namespace: {}},
-	})
-	if err != nil {
-		return fmt.Errorf("cannot create the KeycloakClientEnablement cache: %w", err)
+	state *realmState
+	w     wake
+	kicks chan struct{}
+
+	kogCache   cache.Cache // nil until created
+	registered bool        // the controller is registered with the manager
+	cacheAdded bool        // the cache runs under the manager
+}
+
+func newStarter(mgr ctrl.Manager, o option.SetupOptions, opts option.AgentClientRequestOptions, log logging.Logger) *starter {
+	return &starter{
+		mgr: mgr, o: o, opts: opts, log: log,
+		state: &realmState{}, w: make(wake, 1024), kicks: make(chan struct{}, 1),
 	}
-	// The reconciler reads the CR through mgr.GetClient(): the client reads an
-	// unstructured object straight from the API server (client.CacheOptions.Unstructured
-	// is false), so no read path depends on a manager cache for the kind.
-	r := &Reconciler{kube: mgr.GetClient(), opts: opts, state: state, now: time.Now, log: log, kickCh: kicks}
-	owner := handler.TypedEnqueueRequestForOwner[*unstructured.Unstructured](
-		mgr.GetScheme(), mgr.GetRESTMapper(), &v1alpha1.AgentClientRequest{}, handler.OnlyControllerOwner())
-	if err := ctrl.NewControllerManagedBy(mgr).
-		Named(controllerName).
-		WithOptions(o.Controller.ForControllerRuntime()).
-		For(&v1alpha1.AgentClientRequest{}).
-		WatchesRawSource(source.Kind(kogCache, newKOG(), owner)).
-		WatchesRawSource(source.Channel((chan event.GenericEvent)(w), &handler.EnqueueRequestForObject{})).
-		Complete(ratelimiter.New(controllerName, r, o.Controller.GlobalRateLimiter)); err != nil {
-		return err
+}
+
+// start completes the steps not yet done, in order. Creating the cache leaves
+// nothing behind when it fails, so it runs before the registration, which is
+// not repeatable.
+func (s *starter) start(_ context.Context) error {
+	mgr, o, opts := s.mgr, s.o, s.opts
+	if s.kogCache == nil {
+		// The controller's RBAC on keycloakclientenablements is a Role in
+		// opts.Namespace: the cache lists and watches that namespace only.
+		c, err := cache.New(mgr.GetConfig(), cache.Options{
+			Scheme:            mgr.GetScheme(),
+			Mapper:            mgr.GetRESTMapper(),
+			DefaultNamespaces: map[string]cache.Config{opts.Namespace: {}},
+		})
+		if err != nil {
+			return fmt.Errorf("cannot create the KeycloakClientEnablement cache: %w", err)
+		}
+		s.kogCache = c
 	}
-	if err := mgr.Add(kogCache); err != nil {
-		return err
+	if !s.registered {
+		// The reconciler reads the CR through mgr.GetClient(): the client reads an
+		// unstructured object straight from the API server (client.CacheOptions.Unstructured
+		// is false), so no read path depends on a manager cache for the kind.
+		r := &Reconciler{kube: mgr.GetClient(), opts: opts, state: s.state, now: time.Now, log: s.log, kickCh: s.kicks}
+		owner := handler.TypedEnqueueRequestForOwner[*unstructured.Unstructured](
+			mgr.GetScheme(), mgr.GetRESTMapper(), &v1alpha1.AgentClientRequest{}, handler.OnlyControllerOwner())
+		if err := ctrl.NewControllerManagedBy(mgr).
+			Named(controllerName).
+			WithOptions(o.Controller.ForControllerRuntime()).
+			For(&v1alpha1.AgentClientRequest{}).
+			WatchesRawSource(source.Kind(s.kogCache, newKOG(), owner)).
+			WatchesRawSource(source.Channel((chan event.GenericEvent)(s.w), &handler.EnqueueRequestForObject{})).
+			Complete(ratelimiter.New(controllerName, r, o.Controller.GlobalRateLimiter)); err != nil {
+			return err
+		}
+		s.registered = true
 	}
-	f := &Filer{kube: mgr.GetClient(), opts: opts, state: state, wake: w, log: log, kicks: kicks}
+	if !s.cacheAdded {
+		if err := mgr.Add(s.kogCache); err != nil {
+			return err
+		}
+		s.cacheAdded = true
+	}
+	f := &Filer{kube: mgr.GetClient(), opts: opts, state: s.state, wake: s.w, log: s.log, kicks: s.kicks}
 	f.newGateway = func() (idp.SnapshotGateway, error) {
 		raw, err := os.ReadFile(opts.KeycloakSecretFile)
 		secret := strings.TrimSpace(string(raw))
