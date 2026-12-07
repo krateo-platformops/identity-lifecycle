@@ -381,6 +381,7 @@ req() { echo "acr-$1"; }
 acr() { kubectl -n $NS get agentclientrequest "$1" -o jsonpath="$2" 2>/dev/null; }
 kogcr() { kubectl -n $NS get keycloakclientenablements.keycloak.ogen.krateo.io "$1" -o jsonpath="$2" 2>/dev/null; }
 enabled_in_kc() { A "$KC/admin/realms/krateo/clients?clientId=$1" | jq -r '.[0].enabled'; }
+kc_enabled_is() { [ "$(enabled_in_kc "$1")" = "$2" ]; }
 kc_admin_events() { A "$KC/admin/realms/krateo/admin-events?resourcePath=clients/$1*&max=20" | jq -r 'length'; }
 # decide <name> <Approved|Rejected> [kubectl identity args...]: the page's exact body; prints the HTTP status
 # and the apiserver's message.
@@ -536,7 +537,8 @@ kubectl -n $NS patch keycloakclientenablements.keycloak.ogen.krateo.io "$R1" --t
   && pass "the KOG CR was enabled by hand" || fail "cannot enable the KOG CR by hand"
 waitFor 90 sh -c "[ \"\$(kubectl -n $NS get keycloakclientenablements.keycloak.ogen.krateo.io $R1 -o jsonpath='{.spec.enabled}')\" = false ]" \
   && pass "the controller disabled the KOG CR again" || fail "the KOG CR stays enabled: $(kogcr "$R1" '{.spec.enabled}')"
-expect "$(enabled_in_kc "$C1")" false "the client stays disabled in Keycloak"
+# The KOG reconciles the CR's spec into Keycloak asynchronously, so the hand-enable briefly reaches Keycloak and the revert is eventual.
+waitFor 90 kc_enabled_is "$C1" false && pass "the client is disabled in Keycloak again" || fail "the client stays enabled in Keycloak: $(enabled_in_kc "$C1")"
 expect "$(acr "$R1" '{.status.phase}')" Revoked "the phase stays Revoked"
 
 step "11. arm 4: a second registration, rejected"
