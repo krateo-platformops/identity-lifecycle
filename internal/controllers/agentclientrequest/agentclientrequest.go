@@ -275,10 +275,20 @@ func (r *Reconciler) evaluate(ctx context.Context, cr *v1alpha1.AgentClientReque
 			st.SetConditions(ready(corev1.ConditionFalse, reason, msg))
 			break
 		}
-		st.DecidedBy = cr.Annotations[accessrequestv1alpha1.AnnotationDecidedBy]
-		if st.DecidedAt == nil {
-			t := metav1.NewTime(now)
-			st.DecidedAt = &t
+		by := cr.Annotations[accessrequestv1alpha1.AnnotationDecidedBy]
+		if dec == v1alpha1.DecisionRevoked {
+			// decidedBy/decidedAt keep the approval.
+			st.RevokedBy = by
+			if st.RevokedAt == nil {
+				t := metav1.NewTime(now)
+				st.RevokedAt = &t
+			}
+		} else {
+			st.DecidedBy = by
+			if st.DecidedAt == nil {
+				t := metav1.NewTime(now)
+				st.DecidedAt = &t
+			}
 		}
 		rq, err := r.act(ctx, cr, kog, st, dec, rs, known)
 		if err != nil {
@@ -334,6 +344,9 @@ func (r *Reconciler) act(ctx context.Context, cr *v1alpha1.AgentClientRequest, k
 			fmt.Sprintf("rejected by %s; the client stays disabled", st.DecidedBy)))
 		return 0, nil
 	}
+	if dec == v1alpha1.DecisionRevoked {
+		return r.revoke(ctx, kog, st, rs, known)
+	}
 	if st.Phase == v1alpha1.PhaseEnabled {
 		return 0, nil
 	}
@@ -364,6 +377,45 @@ func (r *Reconciler) act(ctx context.Context, cr *v1alpha1.AgentClientRequest, k
 	st.Phase = v1alpha1.PhaseEnabled
 	st.SetConditions(ready(corev1.ConditionTrue, v1alpha1.ReasonEnabled,
 		fmt.Sprintf("approved by %s; the client is enabled", st.DecidedBy)))
+	return 0, nil
+}
+
+// revoke disables the client again, confirmed like enabling it: the KOG CR is
+// Ready and the realm records an admin event on the client after the revoke.
+// Once Revoked, a CR found enabled is disabled again.
+func (r *Reconciler) revoke(ctx context.Context, kog *unstructured.Unstructured, st *v1alpha1.AgentClientRequestStatus, rs clientState, known bool) (time.Duration, error) {
+	revoked := st.Phase == v1alpha1.PhaseRevoked
+	if kog == nil {
+		if revoked {
+			return 0, nil
+		}
+		st.SetConditions(ready(corev1.ConditionFalse, v1alpha1.ReasonEnablementFailed,
+			"there is no KeycloakClientEnablement CR created for this request"))
+		return time.Minute, nil
+	}
+	if kogEnabled(kog) {
+		if err := r.setEnabled(ctx, kog, false); err != nil {
+			return 0, err
+		}
+		if !revoked {
+			st.SetConditions(ready(corev1.ConditionFalse, v1alpha1.ReasonRevoking,
+				fmt.Sprintf("revoked by %s; disabling the client", st.RevokedBy)))
+		}
+		return 10 * time.Second, nil
+	}
+	if revoked {
+		return 0, nil
+	}
+	r.kick()
+	wrote := known && !rs.TouchedAt.IsZero() && st.RevokedAt != nil && rs.TouchedAt.After(st.RevokedAt.Add(-time.Second))
+	if !kogReady(kog) || !wrote {
+		st.SetConditions(ready(corev1.ConditionFalse, v1alpha1.ReasonRevoking,
+			fmt.Sprintf("revoked by %s; waiting for the client to be disabled in the realm", st.RevokedBy)))
+		return 10 * time.Second, nil
+	}
+	st.Phase = v1alpha1.PhaseRevoked
+	st.SetConditions(ready(corev1.ConditionTrue, v1alpha1.ReasonRevoked,
+		fmt.Sprintf("revoked by %s; the client is disabled", st.RevokedBy)))
 	return 0, nil
 }
 

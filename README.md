@@ -599,9 +599,17 @@ KeycloakClientEnablement kind (keycloak.ogen.krateo.io/v1) is not served; instal
    `decided-value`, the same annotations as an AccessRequest). **Approved**: the controller patches the KOG
    CR to `enabled: true`; the phase is **Enabled** once the KOG CR is Ready and the realm's admin events show
    the write (the KOG CR's Ready condition carries no `observedGeneration`, so Ready alone could predate the
-   patch). **Rejected**: the client stays disabled, phase **Rejected**. The decision is final: it is
-   accepted only while the phase is Pending and never goes back to Pending.
-4. A `CLIENT_DELETE` for the client: phase **ClientGone**, nothing more is done.
+   patch). **Rejected**: the client stays disabled, phase **Rejected**. A decision on a Pending request is
+   final, with one exception (step 4), and never goes back to Pending.
+4. **Revoke.** A decider can take back an approval: `spec.decision` goes from `Approved` to `Revoked`, only
+   while the phase is **Enabled** (the only transition into Revoked; Revoked is final). The decided-by stamp
+   applies as for any decision. The controller patches the KOG CR to `enabled: false` and, confirmed like the
+   enabling (the KOG CR is Ready and the realm records an admin event after the revoke), sets phase
+   **Revoked** (Ready=True, reason `Revoked`). A Revoked request whose KOG CR is found enabled again is
+   disabled again. `status.decidedBy`/`decidedAt` keep the approval; `status.revokedBy`/`revokedAt` record the
+   revoke (`revokedBy` is copied only from the decided-by stamp of the revoking update). A Revoked request is
+   never a cleanup candidate.
+5. A `CLIENT_DELETE` for the client: phase **ClientGone**, nothing more is done; it wins over every phase.
 
 Deleting a request deletes its KOG CR (owner reference) and never changes the client: the kind has no delete
 verb.
@@ -625,10 +633,11 @@ From the `AgentClientRequest` list in `accessRequest.namespace` (`kubectl get ag
 |---|---|
 | `spec.clientId` | the identifier. `openclaw mcp login` prints it as `client_id=` in the authorize URL. Search it by prefix (8 characters are enough): list and filter, it is a plain field. |
 | `spec.registeredAt` | when it registered, to the second. Newest first is the fallback sort. |
-| `spec.decision` | Pending, Approved, Rejected |
-| `status.phase` | Observing, Pending, Enabled, Rejected, ClientGone |
+| `spec.decision` | Pending, Approved, Rejected, Revoked |
+| `status.phase` | Observing, Pending, Enabled, Rejected, Revoked, ClientGone |
 | `status.clientName`, `redirectUris`, `defaultClientScopes`, `optionalClientScopes` | copied from the KOG CR's status |
-| `status.decidedBy`, `decidedAt` | who decided and when |
+| `status.decidedBy`, `decidedAt` | who decided and when (the approval, once the request is revoked) |
+| `status.revokedBy`, `revokedAt` | who revoked the approval and when |
 | `status.cleanupCandidate` | Pending or Rejected past `cleanupAfter` |
 
 **`status.clientName` is attacker-controlled free text**: an anonymous registration chooses it, and every
@@ -648,9 +657,18 @@ Content-Type: application/merge-patch+json
 {"metadata":{"name":"<name>","namespace":"<namespace>"},"spec":{"decision":"Approved"}}
 ```
 
-(`"Rejected"` to reject.) Refused with HTTP 400 and the policy's message when the caller is not a decider or a
-ServiceAccount, or while the request is not Pending: `the request is not ready to decide yet: its client
-details are still being read`. A user without RBAC gets 403.
+(`"Rejected"` to reject; `"Revoked"` to revoke an Enabled request, same body, same RBAC.) Refused with HTTP 400
+and the policy's message when the caller is not a decider or a ServiceAccount, while a Pending request is not
+ready to decide (`the request is not ready to decide yet: its client details are still being read`), or when a
+revoke is made while the phase is not Enabled (`only an Enabled request can be revoked`). A transition the CRD
+forbids (Pending or Rejected to Revoked, anything from Revoked, back to Pending) is refused with HTTP 422. A
+user without RBAC gets 403.
+
+| decision from | to | allowed when |
+|---|---|---|
+| Pending | Approved, Rejected | phase Pending |
+| Approved | Revoked | phase Enabled |
+| Rejected, Revoked | nothing | never |
 
 ### Rights (the KOG's power is the risk)
 

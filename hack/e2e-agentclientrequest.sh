@@ -36,7 +36,12 @@
 #   5. negative control: a client an administrator created through the admin API gets no request and no
 #      KOG CR; a registration that deleted itself ends ClientGone;
 #   6. deciders hold nothing on keycloakclientenablements (SubjectAccessReview);
-#   7. a decider finds a request by an 8-character clientId prefix.
+#   7. a decider finds a request by an 8-character clientId prefix;
+#   8. revoke: the authorize endpoint accepts the approved client, a decider revokes it (Approved -> Revoked,
+#      stamped), the client is disabled in Keycloak and the authorize endpoint refuses it; decidedBy/decidedAt keep
+#      the approval, revokedBy/revokedAt are set; a revoke from Pending or Rejected, by a ServiceAccount or by a
+#      non-decider is refused, and a Revoked request cannot be decided again; a Revoked KOG CR enabled by hand is
+#      disabled again.
 # Secrets are generated per run, live only in shell variables and in the cluster, and are never printed.
 set -uo pipefail
 : "${KUBECONFIG:?point KUBECONFIG at a disposable cluster}"
@@ -376,6 +381,7 @@ req() { echo "acr-$1"; }
 acr() { kubectl -n $NS get agentclientrequest "$1" -o jsonpath="$2" 2>/dev/null; }
 kogcr() { kubectl -n $NS get keycloakclientenablements.keycloak.ogen.krateo.io "$1" -o jsonpath="$2" 2>/dev/null; }
 enabled_in_kc() { A "$KC/admin/realms/krateo/clients?clientId=$1" | jq -r '.[0].enabled'; }
+kc_enabled_is() { [ "$(enabled_in_kc "$1")" = "$2" ]; }
 kc_admin_events() { A "$KC/admin/realms/krateo/admin-events?resourcePath=clients/$1*&max=20" | jq -r 'length'; }
 # decide <name> <Approved|Rejected> [kubectl identity args...]: the page's exact body; prints the HTTP status
 # and the apiserver's message.
@@ -391,6 +397,13 @@ http_of() {
   grep -oE '"Response" verb="[A-Z]+".*status="[0-9]{3}' <<<"$1" | tail -1 | grep -oE '[0-9]{3}$'
 }
 # dcr <client_name>: an anonymous, OpenClaw-shaped registration; sets DCR_ID and DCR_RAT, prints nothing secret.
+# authorize <client_id>: the HTTP status of the realm's authorize endpoint for that client (400 when disabled).
+authorize() {
+  curl -s -o /dev/null -w '%{http_code}' -G "$KC/realms/krateo/protocol/openid-connect/auth" \
+    --data-urlencode "client_id=$1" --data-urlencode "response_type=code" --data-urlencode "scope=openid" \
+    --data-urlencode "redirect_uri=http://127.0.0.1:8989/oauth/callback" --data-urlencode "code_challenge_method=S256" \
+    --data-urlencode "code_challenge=E9Melhoa2OwvFIEeuF6QpaGShVnjf1MWJSdTCcgG3n4" --data-urlencode "state=e2e"
+}
 dcr() {
   local code
   code=$(curl -s -o "$W/dcr.json" -w '%{http_code}' -H 'Content-Type: application/json' \
@@ -487,16 +500,63 @@ out=$(decide "$R1" Rejected "${ADMIN[@]}")
 expect "$(http_of "$out")" 400 "a second decision on a decided request: HTTP 400"
 expect "$(enabled_in_kc "$C1")" true "the client is still enabled"
 
+step "10b. arm 8: a decider revokes the Enabled client"
+AUTH_ON=$(authorize "$C1")
+[ "$AUTH_ON" != 400 ] && [ -n "$AUTH_ON" ] && [ "$AUTH_ON" != 000 ] && pass "the authorize endpoint accepts the enabled client (HTTP $AUTH_ON)" || fail "authorize on the enabled client read '$AUTH_ON'"
+# Refused before anything changes: a ServiceAccount, a non-decider.
+out=$(decide "$R1" Revoked --as "$CSA_USER")
+expect "$(http_of "$out")" 400 "the controller's ServiceAccount revoking: HTTP 400"
+grep -q 'never a ServiceAccount' <<<"$out" && pass "  with the policy's message" || fail "  wrong message: $(grep -i 'denied\|error' <<<"$out" | head -3)"
+out=$(decide "$R1" Revoked "${NONADMIN[@]}")
+expect "$(http_of "$out")" 400 "a non-decider revoking: HTTP 400"
+expect "$(acr "$R1" '{.spec.decision}')" Approved "nothing changed: still Approved"
+expect "$(enabled_in_kc "$C1")" true "the client is still enabled after the refusals"
+out=$(decide "$R1" Revoked "${ADMIN[@]}")
+expect "$(http_of "$out")" 200 "revoke patched (HTTP 200)"
+expect "$(acr "$R1" '{.metadata.annotations.access\.krateo\.io/decided-by}/{.metadata.annotations.access\.krateo\.io/decided-value}')" "e2e-admin/Revoked" "Kyverno stamped the requesting user and the revoke"
+waitFor 180 sh -c "[ \"\$(kubectl -n $NS get agentclientrequest $R1 -o jsonpath='{.status.phase}')\" = Revoked ]" \
+  && pass "phase Revoked" || { fail "phase: $(acr "$R1" '{.status.phase} {.status.conditions}')"; diagnose; }
+expect "$(acr "$R1" '{.status.conditions[?(@.type=="Ready")].status}/{.status.conditions[?(@.type=="Ready")].reason}')" "True/Revoked" "Ready=True, reason Revoked"
+expect "$(acr "$R1" '{.status.decidedBy}')" e2e-admin "status.decidedBy keeps the approval"
+[ -n "$(acr "$R1" '{.status.decidedAt}')" ] && pass "status.decidedAt kept" || fail "no decidedAt"
+expect "$(acr "$R1" '{.status.revokedBy}')" e2e-admin "status.revokedBy is the revoking decider"
+[ -n "$(acr "$R1" '{.status.revokedAt}')" ] && pass "status.revokedAt set" || fail "no revokedAt"
+expect "$(kogcr "$R1" '{.spec.enabled}')" false "the KOG CR is enabled: false"
+expect "$(enabled_in_kc "$C1")" false "the client is DISABLED in Keycloak"
+expect "$(authorize "$C1")" 400 "the authorize endpoint refuses the revoked client (HTTP 400)"
+expect "$(acr "$R1" '{.status.cleanupCandidate}')" "" "a revoked request is no cleanup candidate"
+# A Revoked request cannot be decided again (the CRD refuses it before the policy sees it).
+for d in Approved Rejected Pending Revoked; do
+  out=$(decide "$R1" "$d" "${ADMIN[@]}")
+  if [ "$d" = Revoked ]; then expect "$(http_of "$out")" 200 "re-sending Revoked changes nothing (HTTP 200)"
+  else expect "$(http_of "$out")" 422 "a Revoked request cannot go to $d: HTTP 422"; fi
+done
+expect "$(acr "$R1" '{.spec.decision}')" Revoked "the decision stays Revoked"
+# A KOG CR enabled by hand is put back.
+kubectl -n $NS patch keycloakclientenablements.keycloak.ogen.krateo.io "$R1" --type merge -p '{"spec":{"enabled":true}}' >/dev/null \
+  && pass "the KOG CR was enabled by hand" || fail "cannot enable the KOG CR by hand"
+waitFor 90 sh -c "[ \"\$(kubectl -n $NS get keycloakclientenablements.keycloak.ogen.krateo.io $R1 -o jsonpath='{.spec.enabled}')\" = false ]" \
+  && pass "the controller disabled the KOG CR again" || fail "the KOG CR stays enabled: $(kogcr "$R1" '{.spec.enabled}')"
+# The KOG reconciles the CR's spec into Keycloak asynchronously, so the hand-enable briefly reaches Keycloak and the revert is eventual.
+waitFor 90 kc_enabled_is "$C1" false && pass "the client is disabled in Keycloak again" || fail "the client stays enabled in Keycloak: $(enabled_in_kc "$C1")"
+expect "$(acr "$R1" '{.status.phase}')" Revoked "the phase stays Revoked"
+
 step "11. arm 4: a second registration, rejected"
 dcr "OpenClaw MCP" && pass "second anonymous DCR (201)" || { fail "second DCR"; exit 1; }
 C2=$DCR_ID; R2=$(req "$C2"); unset DCR_RAT
 waitFor 150 sh -c "[ \"\$(kubectl -n $NS get agentclientrequest $R2 -o jsonpath='{.status.phase}')\" = Pending ]" \
   && pass "request $R2 is Pending" || { fail "second request never Pending: $(acr "$R2" '{.status.phase} {.status.conditions}')"; diagnose; }
+out=$(decide "$R2" Revoked "${ADMIN[@]}")
+expect "$(http_of "$out")" 422 "a revoke of a Pending request: HTTP 422"
+expect "$(acr "$R2" '{.spec.decision}')" Pending "  and the decision did not change"
 out=$(decide "$R2" Rejected "${ADMIN[@]}")
 expect "$(http_of "$out")" 200 "rejection patched (HTTP 200)"
 waitFor 90 sh -c "[ \"\$(kubectl -n $NS get agentclientrequest $R2 -o jsonpath='{.status.phase}')\" = Rejected ]" \
   && pass "phase Rejected" || fail "phase: $(acr "$R2" '{.status.phase} {.status.conditions}')"
 expect "$(acr "$R2" '{.status.decidedBy}')" e2e-admin "status.decidedBy"
+out=$(decide "$R2" Revoked "${ADMIN[@]}")
+expect "$(http_of "$out")" 422 "a revoke of a Rejected request: HTTP 422"
+expect "$(acr "$R2" '{.spec.decision}')" Rejected "  and the decision did not change"
 expect "$(enabled_in_kc "$C2")" false "the rejected client stays disabled"
 expect "$(kogcr "$R2" '{.spec.enabled}')" false "its KOG CR stays enabled: false"
 expect "$(kc_admin_events "$C2")" 0 "the realm shows no write on it"
