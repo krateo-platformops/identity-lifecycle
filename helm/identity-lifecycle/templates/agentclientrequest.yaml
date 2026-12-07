@@ -171,8 +171,9 @@ spec:
       message: "only a member of the decider groups or a listed decider changes spec.decision, never a ServiceAccount"
     - expression: >-
         request.operation != 'UPDATE' || variables.decision == variables.oldDecision ||
-        variables.oldDecision == 'Pending' || (variables.oldDecision == 'Approved' && variables.decision == 'Revoked')
-      message: "the request is decided already: a decision is final, except that an Approved request can be revoked"
+        (variables.oldDecision == 'Pending' && variables.decision in ['Approved', 'Rejected']) ||
+        (variables.oldDecision == 'Approved' && variables.decision == 'Revoked')
+      message: "a decision is final: only Pending can become Approved or Rejected, and only Approved can become Revoked"
     - expression: >-
         request.operation != 'UPDATE' || variables.decision == variables.oldDecision ||
         variables.oldDecision != 'Pending' || variables.oldPhase == 'Pending'
