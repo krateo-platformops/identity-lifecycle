@@ -383,3 +383,141 @@ func TestFilerKeepsTheLastAnswerWhenTheRealmCannotBeRead(t *testing.T) {
 }
 
 var _ runtime.Object = (*unstructured.Unstructured)(nil)
+
+// enabledRequest returns a request approved by alice and Enabled, its KOG CR
+// enabled and Ready, and the realm's admin event after the approval.
+func enabledRequest(t *testing.T) (*harness, *v1alpha1.AgentClientRequest) {
+	t.Helper()
+	r := request("c1", time.Hour)
+	e := newEnv(t, r)
+	e.kube.Create(context.Background(), e.kog(r, mirrored)) //nolint:errcheck
+	e.reconcile(r)
+	cur := withRV(e, r)
+	decide(cur, v1alpha1.DecisionApproved, "alice")
+	if err := e.kube.Update(context.Background(), cur); err != nil {
+		t.Fatal(err)
+	}
+	e.reconcile(r)
+	u := e.kogOf(r)
+	kogReadyTrue(u)
+	if err := e.kube.Update(context.Background(), u); err != nil {
+		t.Fatal(err)
+	}
+	e.state.set(idp.Snapshot{Touched: map[string]time.Time{"c1": t0.Add(5 * time.Second)}})
+	if got, _ := e.reconcile(r); got.Status.Phase != v1alpha1.PhaseEnabled {
+		t.Fatalf("setup: want Enabled, got %q", got.Status.Phase)
+	}
+	return e, r
+}
+
+func TestRevokeDisablesTheClientAndKeepsTheApproval(t *testing.T) {
+	e, r := enabledRequest(t)
+	e.now = t0.Add(time.Hour)
+	cur := withRV(e, r)
+	decide(cur, v1alpha1.DecisionRevoked, "bob")
+	if err := e.kube.Update(context.Background(), cur); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := e.reconcile(r)
+	if kogEnabled(e.kogOf(r)) || got.Status.Phase != v1alpha1.PhaseEnabled {
+		t.Fatalf("want enabled=false patched and not yet Revoked; got phase %q enabled %t", got.Status.Phase, kogEnabled(e.kogOf(r)))
+	}
+	// Ready alone (it predates the revoke) proves nothing; the old admin event neither.
+	if got, _ = e.reconcile(r); got.Status.Phase == v1alpha1.PhaseRevoked {
+		t.Fatal("an admin event from before the revoke must not read as Revoked")
+	}
+	e.state.set(idp.Snapshot{Touched: map[string]time.Time{"c1": t0.Add(time.Hour + 5*time.Second)}})
+	got, _ = e.reconcile(r)
+	if got.Status.Phase != v1alpha1.PhaseRevoked {
+		t.Fatalf("want Revoked, got %q", got.Status.Phase)
+	}
+	if c := got.Status.GetCondition("Ready"); c.Status != "True" || c.Reason != v1alpha1.ReasonRevoked {
+		t.Fatalf("want Ready=True reason Revoked, got %+v", c)
+	}
+	s := got.Status
+	if s.DecidedBy != "alice" || s.DecidedAt == nil || !s.DecidedAt.Time.Equal(t0) {
+		t.Fatalf("the approval must be kept; got decidedBy %q decidedAt %v", s.DecidedBy, s.DecidedAt)
+	}
+	if s.RevokedBy != "bob" || s.RevokedAt == nil || !s.RevokedAt.Time.Equal(t0.Add(time.Hour)) {
+		t.Fatalf("want revokedBy bob and revokedAt set; got %q %v", s.RevokedBy, s.RevokedAt)
+	}
+}
+
+func TestAnUnattributedOrStaleRevokeIsNotActedOn(t *testing.T) {
+	e, r := enabledRequest(t)
+	cur := withRV(e, r)
+	cur.Spec.Decision = v1alpha1.DecisionRevoked // no stamp of this update
+	cur.Annotations = nil
+	if err := e.kube.Update(context.Background(), cur); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := e.reconcile(r)
+	if !kogEnabled(e.kogOf(r)) || got.Status.Phase != v1alpha1.PhaseEnabled || got.Status.RevokedBy != "" || got.Status.RevokedAt != nil {
+		t.Fatalf("an unattributed revoke must do nothing; got %+v", got.Status)
+	}
+	cur = withRV(e, r)
+	decide(cur, v1alpha1.DecisionRevoked, "bob")
+	cur.Annotations[accessrequestv1alpha1.AnnotationDecidedValue] = v1alpha1.DecisionApproved // the approval's stamp
+	if err := e.kube.Update(context.Background(), cur); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = e.reconcile(r)
+	if !kogEnabled(e.kogOf(r)) || got.Status.Phase != v1alpha1.PhaseEnabled || got.Status.RevokedAt != nil {
+		t.Fatalf("a stale stamp must not be acted on; got %+v", got.Status)
+	}
+	cur = withRV(e, r)
+	decide(cur, v1alpha1.DecisionRevoked, "system:serviceaccount:krateo-system:x")
+	if err := e.kube.Update(context.Background(), cur); err != nil {
+		t.Fatal(err)
+	}
+	if e.reconcile(r); !kogEnabled(e.kogOf(r)) {
+		t.Fatal("a ServiceAccount never revokes")
+	}
+}
+
+func TestARevokedCRThatIsEnabledAgainIsDisabledAgain(t *testing.T) {
+	e, r := enabledRequest(t)
+	cur := withRV(e, r)
+	decide(cur, v1alpha1.DecisionRevoked, "bob")
+	if err := e.kube.Update(context.Background(), cur); err != nil {
+		t.Fatal(err)
+	}
+	e.reconcile(r)
+	e.state.set(idp.Snapshot{Touched: map[string]time.Time{"c1": t0.Add(10 * time.Second)}})
+	if got, _ := e.reconcile(r); got.Status.Phase != v1alpha1.PhaseRevoked {
+		t.Fatalf("setup: want Revoked, got %q", got.Status.Phase)
+	}
+	u := e.kogOf(r)
+	if err := unstructured.SetNestedField(u.Object, true, "spec", "enabled"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.kube.Update(context.Background(), u); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := e.reconcile(r)
+	if kogEnabled(e.kogOf(r)) || got.Status.Phase != v1alpha1.PhaseRevoked {
+		t.Fatalf("want disabled again and still Revoked; got phase %q enabled %t", got.Status.Phase, kogEnabled(e.kogOf(r)))
+	}
+}
+
+func TestARevokedRequestIsNeverACleanupCandidateAndClientGoneWins(t *testing.T) {
+	e, r := enabledRequest(t)
+	r.Spec.RegisteredAt = metav1.NewTime(t0.Add(-1000 * time.Hour))
+	cur := withRV(e, r)
+	cur.Spec.RegisteredAt = r.Spec.RegisteredAt
+	decide(cur, v1alpha1.DecisionRevoked, "bob")
+	if err := e.kube.Update(context.Background(), cur); err != nil {
+		t.Fatal(err)
+	}
+	e.reconcile(r)
+	// Even a snapshot that calls the client untouched (it cannot be) leaves it no candidate.
+	e.state.set(idp.Snapshot{Untouched: []idp.Registration{{ClientID: "c1"}}, Touched: map[string]time.Time{"c1": t0.Add(10 * time.Second)}})
+	got, _ := e.reconcile(r)
+	if got.Status.Phase != v1alpha1.PhaseRevoked || got.Status.CleanupCandidate {
+		t.Fatalf("want Revoked and no candidate; got %q %t", got.Status.Phase, got.Status.CleanupCandidate)
+	}
+	e.state.set(idp.Snapshot{Deleted: map[string]bool{"c1": true}})
+	if got, _ = e.reconcile(r); got.Status.Phase != v1alpha1.PhaseClientGone {
+		t.Fatalf("ClientGone must win, got %q", got.Status.Phase)
+	}
+}

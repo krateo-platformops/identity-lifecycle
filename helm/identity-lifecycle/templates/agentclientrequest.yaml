@@ -169,10 +169,18 @@ spec:
       message: "a decision carries the stamp of the update that makes it (decided-by = the requesting user, decided-value = the decision)"
     - expression: "request.operation != 'UPDATE' || variables.decision == variables.oldDecision || variables.isDecider"
       message: "only a member of the decider groups or a listed decider changes spec.decision, never a ServiceAccount"
-    - expression: "request.operation != 'UPDATE' || variables.decision == variables.oldDecision || variables.oldDecision == 'Pending'"
-      message: "the request is decided already: a decision is final"
-    - expression: "request.operation != 'UPDATE' || variables.decision == variables.oldDecision || variables.oldPhase == 'Pending'"
+    - expression: >-
+        request.operation != 'UPDATE' || variables.decision == variables.oldDecision ||
+        variables.oldDecision == 'Pending' || (variables.oldDecision == 'Approved' && variables.decision == 'Revoked')
+      message: "the request is decided already: a decision is final, except that an Approved request can be revoked"
+    - expression: >-
+        request.operation != 'UPDATE' || variables.decision == variables.oldDecision ||
+        variables.oldDecision != 'Pending' || variables.oldPhase == 'Pending'
       message: "the request is not ready to decide yet: its client details are still being read"
+    - expression: >-
+        request.operation != 'UPDATE' || variables.decision == variables.oldDecision ||
+        variables.oldDecision != 'Approved' || variables.oldPhase == 'Enabled'
+      message: "only an Enabled request can be revoked"
     - expression: >-
         request.operation != 'UPDATE' || variables.decision != variables.oldDecision ||
         (variables.by == variables.oldBy && variables.value == variables.oldValue)

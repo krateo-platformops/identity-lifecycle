@@ -48,7 +48,8 @@ spec:
           An AgentClientRequest asks a decider to enable one client that registered
           itself (dynamic client registration, anonymous) and starts disabled. The
           controller files one per such client; a decider approves or rejects it. On
-          approval the client is enabled through a KeycloakClientEnablement CR.
+          approval the client is enabled through a KeycloakClientEnablement CR; a
+          decider can later revoke an Enabled request, which disables it again.
           Deleting a request never changes the client.
         properties:
           apiVersion:
@@ -88,15 +89,21 @@ spec:
                 default: Pending
                 description: |-
                   Decision: the decider's decision, the only field a decider patches. It
-                  never goes back to Pending.
+                  never goes back to Pending. Revoked is reached only from Approved, and
+                  is final.
                 enum:
                 - Pending
                 - Approved
                 - Rejected
+                - Revoked
                 type: string
                 x-kubernetes-validations:
                 - message: a decision cannot be reset to Pending
                   rule: self != 'Pending' || oldSelf == 'Pending'
+                - message: only an Approved request can be revoked
+                  rule: self != 'Revoked' || oldSelf == 'Revoked' || oldSelf == 'Approved'
+                - message: a revoked request stays revoked
+                  rule: oldSelf != 'Revoked' || self == 'Revoked'
               registeredAt:
                 description: |-
                   RegisteredAt: when the client registered itself (the CLIENT_REGISTER
@@ -168,13 +175,16 @@ spec:
                   type: object
                 type: array
               decidedAt:
-                description: 'DecidedAt: when the controller first acted on the decision.'
+                description: |-
+                  DecidedAt: when the controller first acted on the decision (the
+                  approval, once the request is revoked).
                 format: date-time
                 type: string
               decidedBy:
                 description: |-
-                  DecidedBy: the user who made the decision, copied only from the
-                  server-side access.krateo.io/decided-by annotation.
+                  DecidedBy: the user who made the decision (the approval, once the
+                  request is revoked), copied only from the server-side
+                  access.krateo.io/decided-by annotation.
                 type: string
               defaultClientScopes:
                 description: DefaultClientScopes of the client.
@@ -189,7 +199,8 @@ spec:
                 maxItems: 50
                 type: array
               phase:
-                description: Phase (Observing, Pending, Enabled, Rejected, ClientGone).
+                description: Phase (Observing, Pending, Enabled, Rejected, Revoked,
+                  ClientGone).
                 type: string
               redirectUris:
                 description: |-
@@ -199,6 +210,15 @@ spec:
                   type: string
                 maxItems: 50
                 type: array
+              revokedAt:
+                description: 'RevokedAt: when the controller first acted on the revoke.'
+                format: date-time
+                type: string
+              revokedBy:
+                description: |-
+                  RevokedBy: the user who revoked the approval, copied only from the
+                  server-side decided-by annotation of the revoking update.
+                type: string
             type: object
         required:
         - spec

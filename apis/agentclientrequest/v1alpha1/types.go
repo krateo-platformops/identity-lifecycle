@@ -11,6 +11,8 @@ const (
 	DecisionPending  = "Pending"
 	DecisionApproved = "Approved"
 	DecisionRejected = "Rejected"
+	// DecisionRevoked: an Approved request, Enabled, is taken back. Final.
+	DecisionRevoked = "Revoked"
 )
 
 // Phases (status.phase), observed.
@@ -23,6 +25,9 @@ const (
 	PhasePending = "Pending"
 	// PhaseEnabled: approved, and the client is enabled.
 	PhaseEnabled = "Enabled"
+	// PhaseRevoked: the approval was revoked; the client is disabled again and
+	// stays so (a CR enabled by hand is put back).
+	PhaseRevoked = "Revoked"
 	// PhaseRejected: rejected; the client stays disabled.
 	PhaseRejected = "Rejected"
 	// PhaseClientGone: the client was deleted in the realm; nothing more is done.
@@ -54,6 +59,8 @@ const (
 	ReasonEnabling                 prv1.ConditionReason = "Enabling"
 	ReasonEnabled                  prv1.ConditionReason = "ClientEnabled"
 	ReasonRejected                 prv1.ConditionReason = "Rejected"
+	ReasonRevoking                 prv1.ConditionReason = "Revoking"
+	ReasonRevoked                  prv1.ConditionReason = "Revoked"
 	ReasonClientGone               prv1.ConditionReason = "ClientGone"
 	ReasonEnablementFailed         prv1.ConditionReason = "EnablementFailed"
 )
@@ -75,10 +82,13 @@ type AgentClientRequestSpec struct {
 	RegisteredAt metav1.Time `json:"registeredAt"`
 
 	// Decision: the decider's decision, the only field a decider patches. It
-	// never goes back to Pending.
-	// +kubebuilder:validation:Enum=Pending;Approved;Rejected
+	// never goes back to Pending. Revoked is reached only from Approved, and
+	// is final.
+	// +kubebuilder:validation:Enum=Pending;Approved;Rejected;Revoked
 	// +kubebuilder:default:=Pending
 	// +kubebuilder:validation:XValidation:rule="self != 'Pending' || oldSelf == 'Pending'",message="a decision cannot be reset to Pending"
+	// +kubebuilder:validation:XValidation:rule="self != 'Revoked' || oldSelf == 'Revoked' || oldSelf == 'Approved'",message="only an Approved request can be revoked"
+	// +kubebuilder:validation:XValidation:rule="oldSelf != 'Revoked' || self == 'Revoked'",message="a revoked request stays revoked"
 	Decision string `json:"decision"`
 }
 
@@ -88,7 +98,7 @@ type AgentClientRequestSpec struct {
 type AgentClientRequestStatus struct {
 	prv1.ConditionedStatus `json:",inline"`
 
-	// Phase (Observing, Pending, Enabled, Rejected, ClientGone).
+	// Phase (Observing, Pending, Enabled, Rejected, Revoked, ClientGone).
 	Phase string `json:"phase,omitempty"`
 
 	// ClientName: the client's display name. FREE TEXT chosen by the anonymous
@@ -110,12 +120,21 @@ type AgentClientRequestStatus struct {
 	// +kubebuilder:validation:MaxItems=50
 	OptionalClientScopes []string `json:"optionalClientScopes,omitempty"`
 
-	// DecidedBy: the user who made the decision, copied only from the
-	// server-side access.krateo.io/decided-by annotation.
+	// DecidedBy: the user who made the decision (the approval, once the
+	// request is revoked), copied only from the server-side
+	// access.krateo.io/decided-by annotation.
 	DecidedBy string `json:"decidedBy,omitempty"`
 
-	// DecidedAt: when the controller first acted on the decision.
+	// DecidedAt: when the controller first acted on the decision (the
+	// approval, once the request is revoked).
 	DecidedAt *metav1.Time `json:"decidedAt,omitempty"`
+
+	// RevokedBy: the user who revoked the approval, copied only from the
+	// server-side decided-by annotation of the revoking update.
+	RevokedBy string `json:"revokedBy,omitempty"`
+
+	// RevokedAt: when the controller first acted on the revoke.
+	RevokedAt *metav1.Time `json:"revokedAt,omitempty"`
 
 	// CleanupCandidate: the request is Pending or Rejected and its client
 	// registered longer ago than agentClientRequests.cleanupAfter. Every
@@ -129,7 +148,8 @@ type AgentClientRequestStatus struct {
 // An AgentClientRequest asks a decider to enable one client that registered
 // itself (dynamic client registration, anonymous) and starts disabled. The
 // controller files one per such client; a decider approves or rejects it. On
-// approval the client is enabled through a KeycloakClientEnablement CR.
+// approval the client is enabled through a KeycloakClientEnablement CR; a
+// decider can later revoke an Enabled request, which disables it again.
 // Deleting a request never changes the client.
 // +kubebuilder:printcolumn:name="CLIENT-ID",type="string",JSONPath=".spec.clientId"
 // +kubebuilder:printcolumn:name="REGISTERED",type="date",JSONPath=".spec.registeredAt"
