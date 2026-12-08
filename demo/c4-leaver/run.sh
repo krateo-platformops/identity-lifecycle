@@ -17,6 +17,9 @@
 #   KC_ISSUER           the realm's issuer exactly as set (informational; printed by params, never rebuilt)
 #   IDENTITY_RESOURCE   optional <group>/<version>/<resource> to list in the UserLifecycle (default none: the demo's
 #                       RoleBinding-only shape, 3 Events / 3 audit records; with one, 4 / 4)
+#   DECLARE_ENABLED     set to 1 ONLY for the CI conflict arm: declares `enabled: true` on the target's KeycloakUser
+#                       (shows keycloak-config-kog reverting the deactivation). Never set it on demo.
+#   IL_ROLE_PREFIX      name prefix of identity-lifecycle's Role(s) (default identity-lifecycle)
 #   NS                  control-plane namespace (default krateo-system; the manifests name krateo-system)
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -49,11 +52,26 @@ subst() {
       -e "s|IDP_REALM_PLACEHOLDER|${IL_IDP_REALM:-}|g" -e "s|IDP_CLIENT_ID_PLACEHOLDER|${IL_IDP_CLIENT_ID:-}|g" \
       -e "s|IDP_SECRET_NAME_PLACEHOLDER|${IL_IDP_SECRET_NAME:-}|g" -e "s|IDP_SECRET_KEY_PLACEHOLDER|${IL_IDP_SECRET_KEY:-}|g" \
       -e "s|MODE_PLACEHOLDER|${MODE:-}|g" -e "s|EXPECT_IDENTITY_PLACEHOLDER|$(expect_identity)|g" "$1" \
-  | awk -v res="${IDENTITY_RESOURCE:-}" '
+  | awk -v res="${IDENTITY_RESOURCE:-}" -v en="${DECLARE_ENABLED:-}" '
+      /ENABLED_PLACEHOLDER/ { if (en == "1") print "  enabled: true"; next }
       /IDENTITY_RESOURCES_PLACEHOLDER/ {
         if (res != "") { split(res, p, "/"); print "  identityResources:"; print "    - group: " p[1]; print "      version: " p[2]; print "      resource: " p[3] }
         next }
       { print }'
+}
+# precheck: the controller can read the UserLifecycle's client Secret only if one of its Roles in $NS allows `get` on
+# secrets with no resourceNames, or with this Secret's name. Reads the Roles' rules only, never the Secret.
+precheck() {
+  need_il
+  local prefix="${IL_ROLE_PREFIX:-identity-lifecycle}" r ok=""
+  for r in "$prefix-idp-secrets" "$prefix-idp-secret-refs"; do
+    if "${K[@]}" get role "$r" -o json 2>/dev/null | jq -e --arg n "$IL_IDP_SECRET_NAME" '
+        [.rules[]? | select((.resources // [] | index("secrets")) and (.verbs // [] | index("get"))
+          and ((.resourceNames // []) | (length == 0 or index($n))))] | length > 0' >/dev/null; then
+      echo "precheck ok: Role $NS/$r allows get on Secret $IL_IDP_SECRET_NAME"; ok=1; break
+    fi
+  done
+  [ -n "$ok" ] || { echo "precheck FAILED: no Role $prefix-idp-secrets or $prefix-idp-secret-refs in $NS lets the controller get Secret $IL_IDP_SECRET_NAME; nothing was created" >&2; return 1; }
 }
 ready() { local kind=$1; shift; for n in "$@"; do "${K[@]}" wait --for=condition=Ready "$kind/$n" --timeout="$WAIT"; done; }
 # run_job <job name> <manifest>: apply a Job (fresh), wait for it to finish, print its log, fail if it failed.
@@ -74,6 +92,7 @@ run_job() {
 }
 
 apply() {
+  precheck
   echo "== test namespace"; kubectl apply -f 00-namespace.yaml
   echo "== scripts and RBAC"; "${K[@]}" apply -k .
   kubectl apply -f 10-test-namespace-rbac.yaml
@@ -96,7 +115,7 @@ session() { need_kc; run_job c4-leaver-session 21-session-job.yaml; }
 check() { need_kc; MODE=$1 run_job "c4-leaver-check-$1" 40-check-job.yaml; }
 
 leave() {
-  need_kc; need_il
+  need_kc; precheck
   # t0: just before the leaver step, UTC. Printed, and kept (with the inputs) in a ConfigMap for `params`.
   local t0; t0=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   "${K[@]}" create configmap "$RUN_CM" --from-literal=t0="$t0" \
@@ -106,9 +125,6 @@ leave() {
     --from-literal=issuer="${KC_ISSUER:-<not set>}" --from-literal=identity_resource="${IDENTITY_RESOURCE:-<none>}" \
     --dry-run=client -o yaml | "${K[@]}" label --local -f - "$LABEL" -o yaml | "${K[@]}" apply -f -
   echo "t0=$t0"
-  # keycloak-config-kog reconciles the KeycloakUser CRs and would set the account's enabled back to true (the CR
-  # says enabled: true). Pausing the TARGET's CR leaves the disabling to identity-lifecycle alone.
-  "${K[@]}" patch $KU/c4-leaver-target --type merge -p '{"metadata":{"annotations":{"krateo.io/paused":"true"}}}'
   echo "== leaver step: UserLifecycle for c4-leaver-target"
   subst 30-userlifecycle.yaml | kubectl apply -f -
   echo "ul_uid=$(kubectl get $UL -o jsonpath='{.metadata.uid}')"
@@ -135,7 +151,6 @@ cleanup() {
   echo "== the UserLifecycle"
   kubectl delete $UL --ignore-not-found
   echo "== the KeycloakUser CRs (default deletion policy: the realm users go)"
-  "${K[@]}" patch $KU/c4-leaver-target --type merge -p '{"metadata":{"annotations":{"krateo.io/paused":null}}}' >/dev/null 2>&1 || true
   "${K[@]}" delete $KU/c4-leaver-target $KU/c4-leaver-control --ignore-not-found --wait=true --timeout="$WAIT"
   echo "== the reader's role mapping, then the reader client and the test client"
   "${K[@]}" delete $KSARM/c4-leaver-reader-roles --ignore-not-found --wait=true --timeout="$WAIT"
@@ -169,6 +184,7 @@ case "${1:-}" in
   leave) leave ;;
   check-after) check after ;;
   params) params ;;
+  precheck) precheck ;;
   cleanup) cleanup ;;
-  *) echo "usage: $0 apply|session|check-before|leave|check-after|params|cleanup (inputs: see the header)" >&2; exit 2 ;;
+  *) echo "usage: $0 apply|session|check-before|leave|check-after|params|precheck|cleanup (inputs: see the header)" >&2; exit 2 ;;
 esac

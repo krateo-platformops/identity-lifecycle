@@ -28,6 +28,7 @@ fail() { echo "FAIL  $*"; FAILS=$((FAILS+1)); }
 KC_URL=http://keycloak-service.keycloak-system.svc.cluster.local:8080
 AUTHN_URL=http://authn.krateo-system.svc.cluster.local:8082
 IDARM=${IDENTITY_ARM:-0}
+CONFLICT=${CONFLICT_ARM:-0}
 KOGV=${KOG_VERSION:-0.16.0} ILV=${IL_VERSION:-0.6.3} REALMV=${REALM_VERSION:-0.7.5} OASGENV=${OASGEN_VERSION:-0.98.0} SNOWV=${SNOWPLOW_VERSION:-1.12.90} AUTHNV=${AUTHN_VERSION:-0.61.0} KCCHARTV=${KC_CHART_VERSION:-0.4.2}
 cleanup() {
   rc=$?
@@ -294,13 +295,12 @@ spec:
 EOF
 kc -n otel-sink rollout status deploy/otel --timeout=300s >/dev/null && pass "OTLP collector up" || { fail "OTLP collector"; kc -n otel-sink describe pods | tail -20; exit 1; }
 
-step "identity-lifecycle $ILV (the chart values the demo set is written against: RoleBindings only, no identityResources)"
+step "identity-lifecycle $ILV (demo's shape: identityProvider.secretNamespaces krateo-system, no identityResources)"
 hm install il-crds ./identity-lifecycle-crds-$ILV.tgz -n krateo-system --wait --timeout 2m > $WK/il1.log 2>&1 && pass "identity-lifecycle-crds $ILV" || { fail "IL crds"; tail $WK/il1.log; exit 1; }
 cat > $WK/il-values.yaml <<'YAML'
 identityProvider:
-  secretRefs:
-    - namespace: krateo-system
-      name: identity-lifecycle-idp
+  secretNamespaces:
+    - krateo-system
 controller:
   pollInterval: 15s
 extraEnv:
@@ -348,6 +348,9 @@ hm install il ./identity-lifecycle-$ILV.tgz -n krateo-system -f $WK/il-values.ya
 step "DEMO SET: apply, session, check-before"
 cd "$DEMO"
 export KUBECONFIG=$KCFG KC_INTERNAL_URL=$KC_URL IL_IDP_BASE_URL=$KC_URL KC_ISSUER=https://keycloak.example.com/realms/krateo
+[ "$CONFLICT" = 1 ] && export DECLARE_ENABLED=1
+if IL_ROLE_PREFIX=nonexistent ./run.sh precheck >/dev/null 2>&1; then fail "precheck passed with no such Role"; else pass "precheck refuses when the Role is absent"; fi
+./run.sh precheck 2>&1 | tee $OUT/precheck.log; [ "${PIPESTATUS[0]}" = 0 ] && pass "precheck ok on this IL install" || fail "precheck"
 ./run.sh apply 2>&1 | tee $OUT/apply.log; [ "${PIPESTATUS[0]}" = 0 ] && pass "run.sh apply" || { fail "run.sh apply"; kc -n krateo-system get keycloakuser,keycloakclient -o wide; exit 1; }
 if [ "$IDARM" = 1 ]; then
   for u in c4-leaver-target c4-leaver-control; do
@@ -368,12 +371,37 @@ fi
 
 step "DEMO SET: leave, check-after"
 ./run.sh leave 2>&1 | tee $OUT/leave.log; [ "${PIPESTATUS[0]}" = 0 ] && pass "run.sh leave" || fail "run.sh leave"
+audit_records() {
+  kc -n otel-sink exec deploy/otel -c reader -- cat /data/logs.json 2>/dev/null | jq -s '[.[] | .resourceLogs[]? | .scopeLogs[]? | .logRecords[]?
+    | {t: (.timeUnixNano // ""), raw: tostring, a: ((.attributes // []) | map({(.key): (.value | to_entries[0].value)}) | add // {})}]'
+}
+kc_enabled() { # enabled flag of the target as Keycloak reports it (read with the reader client; CI shell only)
+  local sec tok; sec=$(kc -n krateo-system get secret c4-leaver-reader-client -o jsonpath='{.data.secret}' | base64 -d)
+  tok=$(curl -sf http://localhost:18080/realms/krateo/protocol/openid-connect/token -d grant_type=client_credentials -d client_id=c4-leaver-reader --data-urlencode "client_secret=$sec" | jq -r .access_token)
+  curl -sf -H "Authorization: Bearer $tok" "http://localhost:18080/admin/realms/krateo/users?username=c4-leaver-target&exact=true" | jq -r '.[0].enabled'
+}
+kc -n keycloak-system port-forward svc/keycloak-service 18080:8080 >/dev/null 2>&1 & PF=$!
+waitfor 20 curl -sf -o /dev/null http://localhost:18080/realms/master
+if [ "$CONFLICT" = 1 ]; then
+  step "CONFLICT arm: enabled: true is declared on the target; does keycloak-config-kog re-enable the deactivated account?"
+  seen=""; : > $OUT/conflict-timeline.txt
+  for _ in $(seq 1 60); do
+    v=$(kc_enabled); echo "$(now) target enabled=$v" | tee -a $OUT/conflict-timeline.txt
+    [ "$v" = true ] && { seen=1; break; }
+    sleep 10
+  done
+  echo "audit records for the target in this arm (informational): $(audit_records | jq '[.[] | select(.a["krateo.audit.affected_user.name"] == "c4-leaver-target")] | length')"
+  [ -n "$seen" ] && pass "CONFLICT measured: keycloak-config-kog RE-ENABLED the deactivated target (enabled: true declared)" || fail "CONFLICT not observed: the target stayed disabled for 10 minutes"
+else
 ./run.sh check-after 2>&1 | tee $OUT/check-after.log; [ "${PIPESTATUS[0]}" = 0 ] && pass "check-after" || fail "check-after"
+READ_A="$(now) enabled=$(kc_enabled)"
+fi
 ./run.sh params 2>&1 | tee $OUT/params.log
 UL_UID=$(sed -n 's/^ul_uid=//p' $OUT/params.log); T0=$(sed -n 's/^t0=//p' $OUT/params.log)
 grep -q "^identityProvider_realm=krateo" $OUT/params.log && grep -q "^keycloak_base_url=http" $OUT/params.log && pass "params prints the identityProvider and Keycloak inputs" || fail "params lacks the inputs"
 [ -n "$UL_UID" ] && [ -n "$T0" ] && pass "params: ul_uid and t0 read" || fail "params: ul_uid or t0 empty"
 
+if [ "$CONFLICT" != 1 ]; then
 step "the audit records the OTel collector received (the part acmp reads from the audit store)"
 audit_records() {
   kc -n otel-sink exec deploy/otel -c reader -- cat /data/logs.json 2>/dev/null | jq -s '[.[] | .resourceLogs[]? | .scopeLogs[]? | .logRecords[]?
@@ -400,14 +428,24 @@ fi
 audit_expect "$(printf '%s' "$AUD" | jq '[.[] | select(.raw | contains("c4-leaver-control"))] | length')" 0 "OTLP: no record names the control user"
 audit_expect "$(printf '%s' "$AUD" | jq -r '[.[] | select(.a["krateo.audit.affected_user.name"] == "c4-leaver-target") | .a["krateo.audit.cause_ref.uid"]] | unique | join(",")')" "$UL_UID" "OTLP: cause_ref.uid is the UserLifecycle uid from run.sh params"
 
-step "KOG does not undo the leaver: wait past a poll interval, check again"
-sleep 200
-./run.sh check-after 2>&1 | tee $OUT/check-after-settled.log; [ "${PIPESTATUS[0]}" = 0 ] && pass "check-after still holds after 200s" || fail "check-after after 200s"
+fi
+if [ "$CONFLICT" != 1 ]; then
+step "KOG does not undo the leaver: the target stays disabled through at least two keycloak-config-kog poll intervals"
+# The poll interval is read from the user controller's own log: gaps between its observations of the target.
+kc -n krateo-system logs deploy/keycloak-config-kog-user-controller --tail=-1 2>/dev/null | grep '"c4-leaver-target"' | grep -o '"timestamp":"[^"]*"' | cut -d'"' -f4 > $OUT/kog-observe-times.txt
+echo "KOG user controller observations of c4-leaver-target so far: $(wc -l < $OUT/kog-observe-times.txt | tr -d ' ')"
+sleep 420
+kc -n krateo-system logs deploy/keycloak-config-kog-user-controller --tail=-1 2>/dev/null | grep '"c4-leaver-target"' | grep -o '"timestamp":"[^"]*"' | cut -d'"' -f4 > $OUT/kog-observe-times.txt
+echo "observations of c4-leaver-target (UTC), from the controller log:"; cat $OUT/kog-observe-times.txt | tail -8
+echo "first read (right after the leaver): $READ_A"
+READ_B="$(now) enabled=$(kc_enabled)"; echo "second read (7 minutes later):       $READ_B"
+case "$READ_A" in *enabled=false) pass "first read: target disabled";; *) fail "first read: $READ_A";; esac
+case "$READ_B" in *enabled=false) pass "second read: target still disabled after 7 minutes (at least two poll intervals)";; *) fail "second read: $READ_B";; esac
+./run.sh check-after 2>&1 | tee $OUT/check-after-settled.log; [ "${PIPESTATUS[0]}" = 0 ] && pass "check-after still holds after 7 minutes" || fail "check-after after 7 minutes"
+fi
 
 step "cleanup via run.sh, then verify in Keycloak itself"
 ./run.sh cleanup 2>&1 | tee $OUT/cleanup.log; [ "${PIPESTATUS[0]}" = 0 ] && pass "run.sh cleanup (both KeycloakUser CRs gone)" || fail "run.sh cleanup"
-kc -n keycloak-system port-forward svc/keycloak-service 18080:8080 >/dev/null 2>&1 & PF=$!
-waitfor 20 curl -sf -o /dev/null http://localhost:18080/realms/master
 IDS=$(kc -n krateo-system get secret identity-lifecycle-idp -o jsonpath='{.data.clientSecret}' | base64 -d)
 ATOK=$(curl -sf http://localhost:18080/realms/krateo/protocol/openid-connect/token -d grant_type=client_credentials -d client_id=identity-lifecycle --data-urlencode "client_secret=$IDS" | jq -r .access_token)
 for u in c4-leaver-target c4-leaver-control; do

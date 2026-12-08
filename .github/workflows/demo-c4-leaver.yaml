@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   rehearse:
-    name: rehearse (realm ${{ matrix.realm }}, identity resource ${{ matrix.identity }})
+    name: rehearse (realm ${{ matrix.realm }}, identity resource ${{ matrix.identity }}, conflict ${{ matrix.conflict }})
     runs-on: ubuntu-latest
     timeout-minutes: 75
     strategy:
@@ -26,12 +26,19 @@ jobs:
           # demo's realm chart version, demo's shape (RoleBinding only: 3 audit records)
           - realm: "0.7.2"
             identity: "0"
+            conflict: "0"
           # the later realm chart, same shape
           - realm: "0.7.5"
             identity: "0"
+            conflict: "0"
           # demo's realm chart with a test identity resource listed (4 audit records)
           - realm: "0.7.2"
             identity: "1"
+            conflict: "0"
+          # evidence of the conflict: `enabled: true` declared on the target; the arm asserts the KOG re-enables it
+          - realm: "0.7.2"
+            identity: "0"
+            conflict: "1"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -47,6 +54,7 @@ jobs:
           OUT: ${{ runner.temp }}/out
           REALM_VERSION: ${{ matrix.realm }}
           IDENTITY_ARM: ${{ matrix.identity }}
+          CONFLICT_ARM: ${{ matrix.conflict }}
         run: demo/c4-leaver/ci/rehearse.sh
 
       - name: Summary (verdicts only)
@@ -55,11 +63,12 @@ jobs:
           OUT: ${{ runner.temp }}/out
         run: |
           {
-            echo "### C4 leaver rehearsal: realm ${{ matrix.realm }}, identity resource ${{ matrix.identity }}"
+            echo "### C4 leaver rehearsal: realm ${{ matrix.realm }}, identity resource ${{ matrix.identity }}, conflict ${{ matrix.conflict }}"
             echo '```'
             for f in check-before check-after check-after-settled; do
               echo "--- $f"; grep -hE '^(PASS|FAIL|RESULT) ' "$OUT/$f.log" 2>/dev/null || echo "no log"
             done
+            echo "--- conflict timeline"; cat "$OUT/conflict-timeline.txt" 2>/dev/null || echo "not this arm"
             echo "--- audit actions"; cat "$OUT/audit-actions.txt" 2>/dev/null || echo "no audit log"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
@@ -67,6 +76,6 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: c4-leaver-rehearsal-realm-${{ matrix.realm }}-id-${{ matrix.identity }}
+          name: c4-leaver-rehearsal-realm-${{ matrix.realm }}-id-${{ matrix.identity }}-conflict-${{ matrix.conflict }}
           path: ${{ runner.temp }}/out
           if-no-files-found: warn
