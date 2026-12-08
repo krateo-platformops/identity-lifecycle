@@ -199,14 +199,14 @@ realm_diag() {
     echo "--- $c controller (last 15 lines)"; tail -15 $OUT/diag-$c-controller.log | cut -c1-400
   done
 }
-waitfor 36 kc -n krateo-system wait --for=condition=Ready keycloakrealm --all --timeout=5s && pass "realm CR Ready" || { fail "realm CR not Ready"; realm_diag; exit 1; }
+waitfor 36 kc -n krateo-system wait --for=condition=Ready keycloakrealm/krateo --timeout=5s && pass "realm CR Ready" || { fail "realm CR not Ready"; realm_diag; exit 1; }
 kc -n krateo-system get keycloakrealm,keycloakclient,keycloakgroup 2>&1 | tee $OUT/realm-chart-crs.txt
 kc -n krateo-system get pods -o json | jq -r '.items[]|.metadata.name as $n|.status.containerStatuses[]?|[$n,.image,.imageID]|@tsv' >> $OUT/versions.txt
 
 
 step "identity-lifecycle client in realm krateo (realm chart identityLifecycle.enabled)"
-waitfor 36 kc -n krateo-system wait --for=condition=Ready keycloakclient --all --timeout=5s && pass "realm chart clients Ready" || { fail "clients not Ready"; realm_diag; exit 1; }
-waitfor 36 kc -n krateo-system wait --for=condition=Ready keycloakserviceaccountrolemapping --all --timeout=5s && pass "service account role mapping Ready" || { fail "role mapping not Ready"; realm_diag; exit 1; }
+waitfor 36 kc -n krateo-system wait --for=condition=Ready keycloakclient/krateo-identity-lifecycle --timeout=5s && pass "realm chart clients Ready" || { fail "clients not Ready"; realm_diag; exit 1; }
+waitfor 36 kc -n krateo-system wait --for=condition=Ready keycloakserviceaccountrolemapping/krateo-identity-lifecycle-roles --timeout=5s && pass "service account role mapping Ready" || { fail "role mapping not Ready"; realm_diag; exit 1; }
 kc -n krateo-system get secret identity-lifecycle-idp >/dev/null 2>&1 && pass "Secret identity-lifecycle-idp exists" || { fail "Secret identity-lifecycle-idp missing"; exit 1; }
 
 step "OTLP sink: an OpenTelemetry Collector (OTLP/HTTP in, file out) in namespace otel-sink"
