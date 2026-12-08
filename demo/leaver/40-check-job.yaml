@@ -3,7 +3,8 @@
 #
 # KEYCLOAK READ PATH: the Job signs in as the demo's own read-only client leaver-reader (client_credentials; its
 # secret leaver-reader-client mounted read-only) and issues GET requests only. Its service account holds
-# realm-management view-users and nothing else. The controller's secret (identity-lifecycle-idp) is NOT mounted.
+# realm-management view-users and nothing else. The secret is read from a file and sent in one POST body; nothing
+# prints it, a request or a response body (errors print an exception type or Keycloak's `error` code only). The controller's secret (identity-lifecycle-idp) is NOT mounted.
 # EXPECT_IDENTITY_PLACEHOLDER is "1" when run.sh was given IDENTITY_RESOURCE (the leaver step lists an identity
 # resource), else "0".
 apiVersion: batch/v1
@@ -54,6 +55,8 @@ spec:
               value: leaver-target
             - name: TEST_NS
               value: leaver-test
+            - name: EVENTS_NS
+              value: default
             - name: EXPECT_IDENTITY
               value: "EXPECT_IDENTITY_PLACEHOLDER"
           securityContext:

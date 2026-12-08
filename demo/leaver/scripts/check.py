@@ -27,6 +27,7 @@ TARGET = os.environ["TARGET"]
 CONTROL = os.environ["CONTROL"]
 UL = os.environ["UL_NAME"]
 TEST_NS = os.environ["TEST_NS"]
+EVENTS_NS = os.environ.get("EVENTS_NS", "default")
 # IdentityDeprovisioned is the event of an identity custom resource deleted (spec.identityResources); with
 # RoleBindings only it is expected 0 times.
 EXPECT_IDENTITY = os.environ.get("EXPECT_IDENTITY", "0") == "1"
@@ -105,7 +106,7 @@ def rolebinding_present(name):
 def event_reasons(ul_name):
     sel = urllib.parse.quote("involvedObject.kind=UserLifecycle,involvedObject.name=%s" % ul_name)
     try:
-        return [e["reason"] for e in kube("/api/v1/events?fieldSelector=%s" % sel)["items"]]
+        return [e["reason"] for e in kube("/api/v1/namespaces/%s/events?fieldSelector=%s" % (EVENTS_NS, sel))["items"]]
     except Exception as e:
         print("read of events failed: %s" % type(e).__name__)
         return None

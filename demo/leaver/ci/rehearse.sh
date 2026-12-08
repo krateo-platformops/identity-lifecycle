@@ -347,11 +347,45 @@ hm install il ./identity-lifecycle-$ILV.tgz -n krateo-system -f $WK/il-values.ya
 
 step "DEMO SET: apply, session, check-before"
 cd "$DEMO"
-export KUBECONFIG=$KCFG KC_INTERNAL_URL=$KC_URL IL_IDP_BASE_URL=$KC_URL KC_ISSUER=https://keycloak.example.com/realms/krateo
+RS() { ./run.sh --kubeconfig "$KCFG" --context "kind-$NAME" --yes "$@"; }
+export KC_INTERNAL_URL=$KC_URL IL_IDP_BASE_URL=$KC_URL KC_ISSUER=https://keycloak.example.com/realms/krateo
+step "planted controls: a persona-like KeycloakUser WITHOUT the demo label, next to the realm chart's keycloak-admin Configuration"
+kc -n krateo-system apply -f - >/dev/null <<'YAML'
+apiVersion: keycloak.ogen.krateo.io/v1
+kind: KeycloakUser
+metadata:
+  name: persona-control
+  namespace: krateo-system
+spec:
+  configurationRef:
+    name: keycloak-admin
+    namespace: krateo-system
+  realm: krateo
+  username: persona-control
+  enabled: true
+  emailVerified: true
+  firstName: Persona
+  lastName: Control
+  email: persona-control@example.invalid
+YAML
+kc -n krateo-system wait --for=condition=Ready keycloakusers.keycloak.ogen.krateo.io/persona-control --timeout=12m >/dev/null && pass "persona-control Ready" || { fail "persona-control not Ready"; exit 1; }
+snap() { kc -n krateo-system get "$1" "$2" -o json | jq -r '"uid=\(.metadata.uid) generation=\(.metadata.generation) resourceVersion=\(.metadata.resourceVersion)"'; }
+PERSONA_BEFORE="$(snap keycloakusers.keycloak.ogen.krateo.io persona-control)"
+CONFIG_BEFORE="$(snap keycloakuserconfigurations.keycloak.ogen.krateo.io keycloak-admin)"
+echo "persona-control before: $PERSONA_BEFORE"; echo "keycloak-admin configuration before: $CONFIG_BEFORE"
+# The refusal guard: an object of the run's own name that lacks the label makes apply refuse, creating nothing.
+kc -n krateo-system create secret generic leaver-target-user --from-literal=x=y >/dev/null
+if RS apply > $OUT/refusal.log 2>&1; then fail "apply did not refuse with an unlabelled leaver-target-user Secret"; else pass "apply refuses when an own-named object lacks the label"; fi
+grep -q "REFUSING" $OUT/refusal.log && pass "refusal message printed" || fail "no refusal message"
+[ -z "$(kc get namespace leaver-test -o name 2>/dev/null)" ] && pass "the refused apply created nothing (no namespace leaver-test)" || fail "namespace leaver-test exists after a refused apply"
+kc -n krateo-system delete secret leaver-target-user >/dev/null
+# no implicit cluster: without a kubeconfig, or without a context, run.sh refuses before any kubectl call
+if env -u KUBECONFIG ./run.sh --context "kind-$NAME" --yes precheck >/dev/null 2>&1; then fail "run.sh ran without a kubeconfig"; else pass "run.sh refuses without a kubeconfig"; fi
+if env -u CONTEXT ./run.sh --kubeconfig "$KCFG" --yes precheck >/dev/null 2>&1; then fail "run.sh ran without a context"; else pass "run.sh refuses without a context"; fi
 [ "$CONFLICT" = 1 ] && export DECLARE_ENABLED=1
-if IL_ROLE_PREFIX=nonexistent ./run.sh precheck >/dev/null 2>&1; then fail "precheck passed with no such Role"; else pass "precheck refuses when the Role is absent"; fi
-./run.sh precheck 2>&1 | tee $OUT/precheck.log; [ "${PIPESTATUS[0]}" = 0 ] && pass "precheck ok on this IL install" || fail "precheck"
-./run.sh apply 2>&1 | tee $OUT/apply.log; [ "${PIPESTATUS[0]}" = 0 ] && pass "run.sh apply" || { fail "run.sh apply"; kc -n krateo-system get keycloakuser,keycloakclient -o wide; exit 1; }
+if IL_ROLE_PREFIX=nonexistent RS precheck >/dev/null 2>&1; then fail "precheck passed with no such Role"; else pass "precheck refuses when the Role is absent"; fi
+RS precheck 2>&1 | tee $OUT/precheck.log; [ "${PIPESTATUS[0]}" = 0 ] && pass "precheck ok on this IL install" || fail "precheck"
+RS apply 2>&1 | tee $OUT/apply.log; [ "${PIPESTATUS[0]}" = 0 ] && pass "run.sh apply" || { fail "run.sh apply"; kc -n krateo-system get keycloakuser,keycloakclient -o wide; exit 1; }
 if [ "$IDARM" = 1 ]; then
   for u in leaver-target leaver-control; do
     kc -n leaver-test apply -f - >/dev/null <<YAML
@@ -365,15 +399,27 @@ metadata:
 YAML
   done
 fi
-./run.sh session 2>&1 | tee $OUT/session.log; [ "${PIPESTATUS[0]}" = 0 ] && pass "run.sh session" || { fail "run.sh session"; exit 1; }
+RS session 2>&1 | tee $OUT/session.log; [ "${PIPESTATUS[0]}" = 0 ] && pass "run.sh session" || { fail "run.sh session"; exit 1; }
 [ "$(grep -c '^session opened for' $OUT/session.log)" = 2 ] && pass "two sessions opened" || fail "sessions opened: $(grep -c '^session opened for' $OUT/session.log)"
-./run.sh check-before 2>&1 | tee $OUT/check-before.log; [ "${PIPESTATUS[0]}" = 0 ] && pass "check-before" || fail "check-before"
+RS check-before 2>&1 | tee $OUT/check-before.log; [ "${PIPESTATUS[0]}" = 0 ] && pass "check-before" || fail "check-before"
 
 step "DEMO SET: leave, check-after"
-./run.sh leave 2>&1 | tee $OUT/leave.log; [ "${PIPESTATUS[0]}" = 0 ] && pass "run.sh leave" || fail "run.sh leave"
+RS leave 2>&1 | tee $OUT/leave.log; [ "${PIPESTATUS[0]}" = 0 ] && pass "run.sh leave" || fail "run.sh leave"
 audit_records() {
   kc -n otel-sink exec deploy/otel -c reader -- cat /data/logs.json 2>/dev/null | jq -s '[.[] | .resourceLogs[]? | .scopeLogs[]? | .logRecords[]?
     | {t: (.timeUnixNano // ""), raw: tostring, a: ((.attributes // []) | map({(.key): (.value | to_entries[0].value)}) | add // {})}]'
+}
+kc_user_enabled() { # <username>: enabled flag as Keycloak reports it (reader client, CI shell only)
+  local sec tok; sec=$(kc -n krateo-system get secret leaver-reader-client -o jsonpath='{.data.secret}' | base64 -d)
+  tok=$(curl -sf http://localhost:18080/realms/krateo/protocol/openid-connect/token -d grant_type=client_credentials -d client_id=leaver-reader --data-urlencode "client_secret=$sec" | jq -r .access_token)
+  curl -sf -H "Authorization: Bearer $tok" "http://localhost:18080/admin/realms/krateo/users?username=$1&exact=true" | jq -r '.[0].enabled'
+}
+assert_planted() { # <when>: the planted controls are untouched (uid and generation; resourceVersion printed, status writes may move it)
+  local now_p now_c u
+  now_p="$(snap keycloakusers.keycloak.ogen.krateo.io persona-control)"; now_c="$(snap keycloakuserconfigurations.keycloak.ogen.krateo.io keycloak-admin)"
+  echo "persona-control $1: $now_p"; echo "keycloak-admin configuration $1: $now_c"
+  [ "$(echo "$now_p" | cut -d' ' -f1,2)" = "$(echo "$PERSONA_BEFORE" | cut -d' ' -f1,2)" ] && pass "persona-control uid and generation unchanged $1" || fail "persona-control changed $1"
+  [ "$(echo "$now_c" | cut -d' ' -f1,2)" = "$(echo "$CONFIG_BEFORE" | cut -d' ' -f1,2)" ] && pass "keycloak-admin configuration uid and generation unchanged $1" || fail "keycloak-admin configuration changed $1"
 }
 kc_enabled() { # enabled flag of the target as Keycloak reports it (read with the reader client; CI shell only)
   local sec tok; sec=$(kc -n krateo-system get secret leaver-reader-client -o jsonpath='{.data.secret}' | base64 -d)
@@ -393,16 +439,18 @@ if [ "$CONFLICT" = 1 ]; then
   echo "audit records for the target in this arm (informational): $(audit_records | jq '[.[] | select(.a["krateo.audit.affected_user.name"] == "leaver-target")] | length')"
   [ -n "$seen" ] && pass "CONFLICT measured: keycloak-config-kog RE-ENABLED the deactivated target (enabled: true declared)" || fail "CONFLICT not observed: the target stayed disabled for 10 minutes"
 else
-./run.sh check-after 2>&1 | tee $OUT/check-after.log; [ "${PIPESTATUS[0]}" = 0 ] && pass "check-after" || fail "check-after"
+RS check-after 2>&1 | tee $OUT/check-after.log; [ "${PIPESTATUS[0]}" = 0 ] && pass "check-after" || fail "check-after"
 READ_A="$(now) enabled=$(kc_enabled)"
 fi
-./run.sh params 2>&1 | tee $OUT/params.log
+assert_planted "after the leaver"
+[ "$(kc_user_enabled persona-control)" = true ] && pass "persona-control still enabled in Keycloak after the leaver" || fail "persona-control enabled changed in Keycloak"
+RS params 2>&1 | tee $OUT/params.log
 UL_UID=$(sed -n 's/^ul_uid=//p' $OUT/params.log); T0=$(sed -n 's/^t0=//p' $OUT/params.log)
 grep -q "^identityProvider_realm=krateo" $OUT/params.log && grep -q "^keycloak_base_url=http" $OUT/params.log && pass "params prints the identityProvider and Keycloak inputs" || fail "params lacks the inputs"
 [ -n "$UL_UID" ] && [ -n "$T0" ] && pass "params: ul_uid and t0 read" || fail "params: ul_uid or t0 empty"
 
 if [ "$CONFLICT" != 1 ]; then
-step "the audit records the OTel collector received (the part acmp reads from the audit store)"
+step "the audit records the OTel collector received (the part audit consumer reads from the audit store)"
 audit_records() {
   kc -n otel-sink exec deploy/otel -c reader -- cat /data/logs.json 2>/dev/null | jq -s '[.[] | .resourceLogs[]? | .scopeLogs[]? | .logRecords[]?
     | {t: (.timeUnixNano // ""), raw: tostring, a: ((.attributes // []) | map({(.key): (.value | to_entries[0].value)}) | add // {})}]'
@@ -441,11 +489,12 @@ echo "first read (right after the leaver): $READ_A"
 READ_B="$(now) enabled=$(kc_enabled)"; echo "second read (7 minutes later):       $READ_B"
 case "$READ_A" in *enabled=false) pass "first read: target disabled";; *) fail "first read: $READ_A";; esac
 case "$READ_B" in *enabled=false) pass "second read: target still disabled after 7 minutes (at least two poll intervals)";; *) fail "second read: $READ_B";; esac
-./run.sh check-after 2>&1 | tee $OUT/check-after-settled.log; [ "${PIPESTATUS[0]}" = 0 ] && pass "check-after still holds after 7 minutes" || fail "check-after after 7 minutes"
+RS check-after 2>&1 | tee $OUT/check-after-settled.log; [ "${PIPESTATUS[0]}" = 0 ] && pass "check-after still holds after 7 minutes" || fail "check-after after 7 minutes"
 fi
 
 step "cleanup via run.sh, then verify in Keycloak itself"
-./run.sh cleanup 2>&1 | tee $OUT/cleanup.log; [ "${PIPESTATUS[0]}" = 0 ] && pass "run.sh cleanup (both KeycloakUser CRs gone)" || fail "run.sh cleanup"
+RS cleanup 2>&1 | tee $OUT/cleanup.log; [ "${PIPESTATUS[0]}" = 0 ] && pass "run.sh cleanup (both KeycloakUser CRs gone)" || fail "run.sh cleanup"
+assert_planted "after cleanup"
 IDS=$(kc -n krateo-system get secret identity-lifecycle-idp -o jsonpath='{.data.clientSecret}' | base64 -d)
 ATOK=$(curl -sf http://localhost:18080/realms/krateo/protocol/openid-connect/token -d grant_type=client_credentials -d client_id=identity-lifecycle --data-urlencode "client_secret=$IDS" | jq -r .access_token)
 for u in leaver-target leaver-control; do
@@ -455,6 +504,8 @@ done
 # The identity-lifecycle client may not list clients (no view-clients, by design), so the test client is checked by
 # asking for a token with it: a client that exists answers invalid_grant to a wrong password, one that is gone
 # answers invalid_client.
+pe=$(curl -sf -H "Authorization: Bearer $ATOK" "http://localhost:18080/admin/realms/krateo/users?username=persona-control&exact=true" | jq -r '.[0].enabled')
+[ "$pe" = true ] && pass "persona-control still enabled in Keycloak after cleanup" || fail "persona-control enabled after cleanup: $pe"
 cerr=$(curl -s http://localhost:18080/realms/krateo/protocol/openid-connect/token -d grant_type=password -d client_id=leaver-test -d username=leaver-target -d password=wrong | jq -r .error)
 [ "$cerr" = invalid_client ] && pass "test client leaver-test is gone (token request: $cerr)" || fail "test client leaver-test: token request answered '$cerr'"
 cerr=$(curl -s http://localhost:18080/realms/krateo/protocol/openid-connect/token -d grant_type=client_credentials -d client_id=leaver-reader -d client_secret=wrong | jq -r .error)

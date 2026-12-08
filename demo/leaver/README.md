@@ -1,4 +1,4 @@
-# Demo: JML leaver reconcile
+# Demo: leaver reconcile
 
 Shows that deactivating a user through a `UserLifecycle` shuts the user out everywhere, while a second user
 (the control) is untouched. Two disposable users, a target and a control, are created, each gets one Keycloak
@@ -33,7 +33,8 @@ Not part of any release. It is read by hand and run by `run.sh`; nothing in it i
 | Secrets `leaver-target-user`, `leaver-control-user` (key `password`), `leaver-reader-client` (key `secret`), all generated in-cluster | `krateo-system` |
 | ConfigMap `leaver-scripts`, ConfigMap `leaver-run` (holds `t0`) | `krateo-system` |
 | ServiceAccounts `leaver-seed`, `leaver-session`, `leaver-check`; Role + RoleBinding `leaver-seed` | `krateo-system` |
-| ClusterRole + ClusterRoleBinding `leaver-check` (get/list events and userlifecycles) | cluster |
+| ClusterRole + ClusterRoleBinding `leaver-check` (get the one UserLifecycle `leaver-target`) | cluster |
+| Role + RoleBinding `leaver-check-events` (list Events) | `default` |
 | Jobs `leaver-seed`, `leaver-session`, `leaver-check-before`, `leaver-check-after` | `krateo-system` |
 | UserLifecycle `leaver-target` (target only) | cluster |
 
@@ -75,17 +76,22 @@ to Roles in `krateo-system`.
 
 ## Apply order and what each step prints
 
-Run from this directory with `KUBECONFIG` pointing at the demo cluster. Credentials are never printed.
+There is no implicit cluster. `run.sh` requires a kubeconfig file (`--kubeconfig`, or `KUBECONFIG`) and a context
+(`--context`, or `CONTEXT`), passes both to every kubectl call, and before `apply`, `session`, `leave` and `cleanup`
+prints the kubeconfig, context and API server URL and asks you to type the context name (`--yes` skips the question; CI
+only). Every kind is fully qualified (`keycloakusers.keycloak.ogen.krateo.io`, `jobs.batch`, ...). Credentials are never
+printed.
 
 ```
 set -a; . ./demo.env; set +a
-./run.sh apply          # 1
-./run.sh session        # 2
-./run.sh check-before   # 3
-./run.sh leave          # 4
-./run.sh check-after    # 5
-./run.sh params         # 6
-./run.sh cleanup        # 7
+R="./run.sh --kubeconfig <file> --context <name>"
+$R apply          # 1
+$R session        # 2
+$R check-before   # 3
+$R leave          # 4
+$R check-after    # 5
+$R params         # 6
+$R cleanup        # 7
 ```
 
 1. `apply`: the precheck, then namespace, scripts and RBAC, the seed Job (prints `created secret/<name> (key: password)`), the test
@@ -125,6 +131,38 @@ show the target still disabled 7 minutes after the leaver (at least two poll int
 from the controller's log), and a conflict arm keeps `enabled: true` declared on the target and asserts it is
 re-enabled. Never set `DECLARE_ENABLED=1` on demo; it exists only for that arm.
 
+Current stopgap and the real fix: the two-step above (create with `enabled: true`, then re-apply without it) works around
+keycloak-config-kog treating `enabled` as an always-reconciled field. The fix is a create-only `enabled`, tracked in
+krateo-blueprints/keycloak-provider-kog#111; when it ships, the two-step goes.
+
+## What the run protects
+
+* **Label guard.** Everything the run creates carries `app.kubernetes.io/part-of=leaver-demo`. `apply` REFUSES, creating
+  nothing, if any object it would create (namespace, ServiceAccounts, Roles, Secrets, Jobs, KeycloakUsers, KeycloakClients,
+  the role mapping, the UserLifecycle, ...) already exists without that label.
+* **uid record.** `apply` records the uid of each object it creates in ConfigMap `leaver-run`; `cleanup` deletes an object
+  only if it still carries the label AND has the recorded uid, never by bare name.
+* **Protected objects.** At `apply`, the uid of every KeycloakUser and KeycloakUserConfiguration in `krateo-system` that
+  does NOT carry the label (the personas and the shared Configuration) is recorded; the count and object names are
+  printed, never their spec. `cleanup` asserts each still exists with the same uid and fails otherwise. `leave` refuses
+  if the UserLifecycle's username is the username of any such user.
+* The CI rehearsal plants a persona-like KeycloakUser without the label next to the realm chart's `keycloak-admin`
+  Configuration and asserts, after the leaver and after cleanup, that their uid and generation are unchanged (the
+  resourceVersion is printed too; controllers may move it with status writes) and that the persona is still enabled in
+  Keycloak. It also asserts that `apply` refuses when an own-named object lacks the label, and that `run.sh` refuses
+  without a kubeconfig or a context.
+
+## Failure and recovery
+
+| where it fails | state | recover |
+|---|---|---|
+| `precheck` / label guard | nothing created | fix the cause, re-run |
+| `apply` between the two user applies | users exist with `enabled: true` declared | re-run `apply` (idempotent; it re-applies without `enabled`) |
+| `apply` elsewhere | the objects recorded so far exist | re-run `apply`, or `cleanup` |
+| `session` | Jobs only | read the Job log (`error=` code), fix, re-run `session` |
+| `leave` (phase not Deprovisioned in 5 minutes; it exits non-zero and prints the conditions) | UserLifecycle exists, partially applied | read the conditions and the controller log; re-run `leave` is safe (the controller is idempotent); `cleanup` removes it |
+| `cleanup` partly fails | what could not be deleted is named | fix (for example an uid or label mismatch is NOT deleted: investigate), re-run `cleanup` |
+
 ## Which grants identity-lifecycle 0.6.3 revokes
 
 From the 0.6.3 source and chart:
@@ -144,7 +182,7 @@ resource that exists for the user: set `IDENTITY_RESOURCE=<group>/<version>/<res
 UserLifecycle then lists it and the check Job expects 4 Events (the expectation is derived from that one input; CI
 rehearses both). The e2e test CRD `grants.e2e.krateo.io` does not exist on demo and is not used.
 
-## Audit-store parameters for acmp (queries Q0 to Q3 on `krateo_audit`)
+## Audit-store parameters (for the audit-store queries on `krateo_audit`)
 
 `./run.sh params` prints all four, none of them secret:
 
@@ -152,11 +190,20 @@ rehearses both). The e2e test CRD `grants.e2e.krateo.io` does not exist on demo 
 |---|---|---|
 | `{user}` | `leaver-target` | fixed |
 | `{control}` | `leaver-control` | fixed |
-| `{ul_uid}` | the UserLifecycle's `metadata.uid`; equals `krateo.audit.cause_ref.uid` on every record | `kubectl get userlifecycle leaver-target -o jsonpath='{.metadata.uid}'` |
-| `{t0}` | UTC time taken immediately before the leaver step (`date -u +%Y-%m-%dT%H:%M:%SZ`) | `kubectl -n krateo-system get configmap leaver-run -o jsonpath='{.data.t0}'` |
+| `{ul_uid}` | the UserLifecycle's `metadata.uid`; equals `krateo.audit.cause_ref.uid` on every record | `kubectl get userlifecycles.identity.krateo.io leaver-target -o jsonpath='{.metadata.uid}'` |
+| `{t0}` | UTC time taken immediately before the leaver step (`date -u +%Y-%m-%dT%H:%M:%SZ`) | `kubectl -n krateo-system get configmaps leaver-run -o jsonpath='{.data.t0}'` |
 
 `params` also prints the identityProvider fields and Keycloak base URL used, and the issuer, as evidence. Read
 `{ul_uid}` before `cleanup`: deleting the UserLifecycle removes it.
+
+## Notes
+
+* **https is not rehearsed.** `demo.env` points the Jobs and the UserLifecycle at the public https Keycloak URL; CI uses
+  the in-cluster http Service. `session` therefore stops, prints the URL and asks for confirmation before any Job runs.
+* **Secrets never printed.** The check Job reads its client secret from a mounted file and sends it in one request body;
+  no path prints a request, a response body or the secret (errors print an exception type or Keycloak's `error` code).
+* **Events access is scoped.** The check Job lists Events only in the `default` namespace (where Events of the
+  cluster-scoped UserLifecycle are recorded) and may `get` only the UserLifecycle named `leaver-target`.
 
 ## Side effects: none on tenants
 
@@ -165,21 +212,22 @@ The session Job talks to Keycloak directly through the test client and never sig
 
 ## Cleanup
 
-`./run.sh cleanup` deletes, in this order, and nothing else:
+`./run.sh cleanup` deletes, in reverse creation order, ONLY the objects recorded in ConfigMap `leaver-run` that still carry
+the label and the recorded uid (nothing is deleted by bare name or by a label sweep):
 
-1. Jobs `leaver-seed`, `leaver-session`, `leaver-check-before`, `leaver-check-after`;
-2. UserLifecycle `leaver-target`;
-3. KeycloakUser `leaver-target`, `leaver-control` (the default deletion policy deletes the realm users;
-   KeycloakServiceAccountRoleMapping `leaver-reader-roles`, then
-   KeycloakClients `leaver-reader` and `leaver-test`;
-4. Namespace `leaver-test` (with its RoleBindings and Role);
-5. Secrets `leaver-target-user`, `leaver-control-user`, `leaver-reader-client`;
-6. ConfigMap `leaver-run`, then everything in `rbac.yaml` and ConfigMap `leaver-scripts` (`kubectl delete -k .`).
+1. UserLifecycle `leaver-target`;
+2. Jobs `leaver-seed`, `leaver-session`, `leaver-check-before`, `leaver-check-after`;
+3. KeycloakUsers `leaver-target`, `leaver-control` (the default deletion policy deletes the realm users), then
+   KeycloakServiceAccountRoleMapping `leaver-reader-roles`, then KeycloakClients `leaver-reader` and `leaver-test`;
+4. Secrets `leaver-target-user`, `leaver-control-user`, `leaver-reader-client`;
+5. Role and RoleBinding `leaver-check-events` (namespace `default`), ConfigMap `leaver-scripts`, ClusterRole and
+   ClusterRoleBinding `leaver-check`, Role and RoleBinding `leaver-seed`, the three ServiceAccounts;
+6. Namespace `leaver-test` (with its RoleBindings and Role).
 
-It then checks that both KeycloakUser CRs are gone (`not found`; their finalizer deleted the realm users) and lists
-the remaining objects carrying the label `app.kubernetes.io/part-of=leaver-demo`; that list should be empty. It
-selects by name, never by label sweep. The CI rehearsal additionally asks Keycloak itself that both users and the
-test client are gone.
+It then checks that both KeycloakUser CRs are gone (`not found`; their finalizer deleted the realm users), asserts the
+protected objects are unchanged (count and names printed), deletes ConfigMap `leaver-run`, and lists the labelled objects
+still present, which should be empty. The CI rehearsal additionally asks Keycloak itself that both users and both
+clients are gone.
 
 The audit records written by the leaver stay in `krateo_audit` by design.
 

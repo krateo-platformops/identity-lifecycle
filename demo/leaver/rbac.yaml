@@ -53,8 +53,8 @@ metadata:
   labels:
     app.kubernetes.io/part-of: leaver-demo
 ---
-# Events of a cluster-scoped object (the UserLifecycle) are not namespaced predictably, so the read is cluster-wide;
-# it is get/list only, and the Job filters by involvedObject in the query.
+# The UserLifecycle is cluster-scoped: the check Job may get exactly that one object (by name). Its Events are read
+# through a Role in the `default` namespace, where Events of cluster-scoped objects land (16-events-rbac.yaml).
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -63,18 +63,13 @@ metadata:
     app.kubernetes.io/part-of: leaver-demo
 rules:
   - apiGroups:
-      - ""
-    resources:
-      - events
-    verbs:
-      - list
-  - apiGroups:
       - identity.krateo.io
     resources:
       - userlifecycles
+    resourceNames:
+      - leaver-target
     verbs:
       - get
-      - list
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
