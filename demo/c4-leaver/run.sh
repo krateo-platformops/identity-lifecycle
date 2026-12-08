@@ -52,8 +52,8 @@ subst() {
       -e "s|IDP_REALM_PLACEHOLDER|${IL_IDP_REALM:-}|g" -e "s|IDP_CLIENT_ID_PLACEHOLDER|${IL_IDP_CLIENT_ID:-}|g" \
       -e "s|IDP_SECRET_NAME_PLACEHOLDER|${IL_IDP_SECRET_NAME:-}|g" -e "s|IDP_SECRET_KEY_PLACEHOLDER|${IL_IDP_SECRET_KEY:-}|g" \
       -e "s|MODE_PLACEHOLDER|${MODE:-}|g" -e "s|EXPECT_IDENTITY_PLACEHOLDER|$(expect_identity)|g" "$1" \
-  | awk -v res="${IDENTITY_RESOURCE:-}" -v en="${DECLARE_ENABLED:-}" '
-      /ENABLED_PLACEHOLDER/ { if (en == "1") print "  enabled: true"; next }
+  | awk -v res="${IDENTITY_RESOURCE:-}" -v en="${DECLARE_ENABLED:-}${CREATE_ENABLED:-}" '
+      /ENABLED_PLACEHOLDER/ { if (en != "") print "  enabled: true"; next }
       /IDENTITY_RESOURCES_PLACEHOLDER/ {
         if (res != "") { split(res, p, "/"); print "  identityResources:"; print "    - group: " p[1]; print "      version: " p[2]; print "      resource: " p[3] }
         next }
@@ -103,6 +103,9 @@ apply() {
   ready keycloakclient c4-leaver-test c4-leaver-reader
   "${K[@]}" apply -f 15-reader-roles.yaml
   ready keycloakserviceaccountrolemapping c4-leaver-reader-roles
+  CREATE_ENABLED=1 subst 12-users.yaml | "${K[@]}" apply -f -
+  ready keycloakuser c4-leaver-target c4-leaver-control
+  echo "== release the users' enabled field to identity-lifecycle (re-apply without it)"
   subst 12-users.yaml | "${K[@]}" apply -f -
   ready keycloakuser c4-leaver-target c4-leaver-control
   echo "== RoleBindings"

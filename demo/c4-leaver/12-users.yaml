@@ -1,7 +1,9 @@
 # Two disposable realm users, created ONLY through keycloak-config-kog KeycloakUser CRs. FAKE data. The
 # password of each comes from the Secret the seed Job generated (valueSecretRef): the CR carries a name, never
-# a value. `enabled` is NOT declared: identity-lifecycle may deactivate these users, and a CR that declared
-# `enabled: true` would make keycloak-config-kog revert the deactivation (README). No orphan annotation (the default deletion policy), so deleting a CR deletes the realm user.
+# a value. No orphan annotation (the default deletion policy), so deleting a CR deletes the realm user.
+# `enabled: true` is rendered ONLY for the create (Keycloak creates a user disabled when the body omits it, measured
+# in CI); run.sh then re-applies the CRs without it, because identity-lifecycle may deactivate these users and a CR
+# that kept declaring `enabled: true` would make keycloak-config-kog revert the deactivation (README).
 apiVersion: keycloak.ogen.krateo.io/v1
 kind: KeycloakUser
 metadata:
@@ -41,6 +43,7 @@ spec:
     namespace: krateo-system
   realm: krateo
   username: c4-leaver-control
+  ENABLED_PLACEHOLDER
   emailVerified: true
   firstName: Leaver
   lastName: Control

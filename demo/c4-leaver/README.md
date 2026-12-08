@@ -113,13 +113,15 @@ present, no UserLifecycle events for either.
 ## Keycloak users managed by keycloak-config-kog
 
 keycloak-config-kog and identity-lifecycle would both write a user's `enabled`. A user identity-lifecycle may
-deactivate must NOT declare `enabled` in its KeycloakUser: `UserRepresentation.enabled` is optional in
-keycloak-config-kog 0.16.0, and Keycloak's user update leaves `enabled` unchanged when the body omits it. If the CR
-declared `enabled: true`, keycloak-config-kog would revert the deactivation at its next poll. So both users here
-omit `enabled` (`check-before` asserts they are enabled), and the leaver step needs no pause. CI measures both
-sides: the main arms show the target still disabled after 7 minutes (at least two poll intervals, with the observed
-interval printed from the controller's log), and a conflict arm declares `enabled: true` on the target and asserts
-that it is re-enabled. Never set `DECLARE_ENABLED=1` on demo; it exists only for that arm.
+deactivate must NOT keep declaring `enabled` in its KeycloakUser: `UserRepresentation.enabled` is optional in
+keycloak-config-kog 0.16.0, and Keycloak's user update leaves `enabled` unchanged when the body omits it. A CR that kept
+`enabled: true` would be reverted to enabled by keycloak-config-kog at its next poll. But a user created WITHOUT
+`enabled` is created disabled by Keycloak (measured in CI: the password grant answers `invalid_grant`). So `apply`
+creates both users with `enabled: true`, waits for Ready, then re-applies the CRs without `enabled`: from then on
+keycloak-config-kog does not own the field, and the leaver step needs no pause. CI measures both sides: the main arms
+show the target still disabled 7 minutes after the leaver (at least two poll intervals, the observed interval printed
+from the controller's log), and a conflict arm keeps `enabled: true` declared on the target and asserts it is
+re-enabled. Never set `DECLARE_ENABLED=1` on demo; it exists only for that arm.
 
 ## Which grants identity-lifecycle 0.6.3 revokes
 
@@ -191,6 +193,5 @@ The audit records written by the leaver stay in `krateo_audit` by design.
 4. **Realm side effects.** The test client needs the password grant; the realm's user profile and any realm-wide
    required actions must allow a user with first name, last name and a verified `@example.invalid` email to sign in
    without prompts. CI covers the realm chart's defaults.
-   Users are created without `enabled`; the rehearsal checks Keycloak 26.6.3 creates them enabled.
 5. **keycloak-config-kog 0.17.x** requires the same fields (firstName, lastName) that are set here; it was not
    rehearsed.
