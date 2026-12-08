@@ -26,7 +26,7 @@ LABEL=app.kubernetes.io/part-of=c4-leaver-demo
 T0_CM=c4-leaver-run
 
 need_url() {
-  : "${KC_INTERNAL_URL:?set KC_INTERNAL_URL to Keycloak's in-cluster URL}"
+  : "${KC_INTERNAL_URL:?set KC_INTERNAL_URL to the in-cluster Keycloak URL}"
   KC_INTERNAL_URL="${KC_INTERNAL_URL%/}"
   IL_IDP_BASE_URL="${IL_IDP_BASE_URL:-$KC_INTERNAL_URL}"; IL_IDP_BASE_URL="${IL_IDP_BASE_URL%/}"
 }
