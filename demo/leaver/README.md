@@ -44,23 +44,23 @@ Keycloak admin API to create or change anything. Passwords come from the Secrets
 
 ## Inputs
 
-Explicit, none secret, all printed by `./run.sh params` (set from `demo.env`, whose values are demo's):
+Explicit, none secret, all printed by `./run.sh params` (set from your local copy of `demo.env.template`):
 
-| input | demo value | meaning |
+| input | example | meaning |
 |---|---|---|
-| `IL_IDP_BASE_URL` | `https://keycloak.cmp.krateo.dev` | the UserLifecycle's `spec.identityProvider.baseURL` |
+| `IL_IDP_BASE_URL` | `https://<keycloak-host>` | the UserLifecycle's `spec.identityProvider.baseURL` |
 | `IL_IDP_REALM` | `krateo` | `spec.identityProvider.realm` |
 | `IL_IDP_CLIENT_ID` | `identity-lifecycle` | `spec.identityProvider.clientID` |
 | `IL_IDP_SECRET_NAME` / `_KEY` | `identity-lifecycle-idp` / `clientSecret` | `spec.identityProvider.clientSecretRef` (namespace `krateo-system`) |
-| `KC_ISSUER` | `https://keycloak.cmp.krateo.dev/realms/krateo` | the issuer exactly as set; printed, never rebuilt from host and path (the discovery document is the authority) |
-| `KC_INTERNAL_URL` | the public URL in `demo.env` | Keycloak as the Jobs reach it |
+| `KC_ISSUER` | `https://<keycloak-host>/realms/<realm>` | the issuer exactly as set; printed, never rebuilt from host and path (the discovery document is the authority) |
+| `KC_INTERNAL_URL` | the public URL, or the in-cluster Service URL | Keycloak as the Jobs reach it |
 | `IDENTITY_RESOURCE` | unset | optional `<group>/<version>/<resource>` listed in the UserLifecycle |
 
-Where these come from: demo's chart values hold the Keycloak connection under `accessRequest.keycloak` (`url`,
+Where these come from: copy `demo.env.template` to `demo.local.env` (untracked, listed in `.gitignore`) and fill it in from the target environment's Installer CR (`componentValues.identity-lifecycle.accessRequest.keycloak`); `run.sh` refuses to run while a `<placeholder>` is left. The chart values hold the Keycloak connection under `accessRequest.keycloak` (`url`,
 `realm`, `issuer`, `clientId`, `clientSecretRef`); `identityProvider` holds only `secretNamespaces` and `secretRefs`.
 The 0.6.3 leaver controller does NOT read `accessRequest.keycloak`: it reads the UserLifecycle's own
 `spec.identityProvider` (`internal/controllers/userlifecycle/userlifecycle.go` lines 130 to 137, the secret at line
-132). `demo.env` copies demo's `accessRequest.keycloak` values into that block. The realm of the demo's own CRs
+132). Your local env file copies the target environment's `accessRequest.keycloak` values into that block. The realm of the demo's own CRs
 (users, clients) is fixed `krateo` in the manifests.
 
 ## Precondition on demo (checked, not assumed)
@@ -83,7 +83,7 @@ only). Every kind is fully qualified (`keycloakusers.keycloak.ogen.krateo.io`, `
 printed.
 
 ```
-set -a; . ./demo.env; set +a
+set -a; . ./demo.local.env; set +a
 R="./run.sh --kubeconfig <file> --context <name>"
 $R apply          # 1
 $R session        # 2
@@ -198,7 +198,7 @@ rehearses both). The e2e test CRD `grants.e2e.krateo.io` does not exist on demo 
 
 ## Notes
 
-* **https is not rehearsed.** `demo.env` points the Jobs and the UserLifecycle at the public https Keycloak URL; CI uses
+* **https is not rehearsed.** The template points the Jobs and the UserLifecycle at the public https Keycloak URL; CI uses
   the in-cluster http Service. `session` therefore stops, prints the URL and asks for confirmation before any Job runs.
 * **Secrets never printed.** The check Job reads its client secret from a mounted file and sends it in one request body;
   no path prints a request, a response body or the secret (errors print an exception type or Keycloak's `error` code).

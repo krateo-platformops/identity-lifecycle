@@ -8,7 +8,7 @@
 # required, passed to every kubectl call. apply, session, leave and cleanup print the API server and context and ask you
 # to type the context name; --yes skips the question (CI only).
 #
-# Inputs (environment, see demo.env):
+# Inputs (environment; copy demo.env.template to demo.local.env and fill it in):
 #   KC_INTERNAL_URL     Keycloak as the Jobs reach it, no trailing slash. Required for session, check-before, leave, check-after.
 #   IL_IDP_BASE_URL     UserLifecycle spec.identityProvider.baseURL. Required for apply and leave.
 #   IL_IDP_REALM        spec.identityProvider.realm (default krateo; the demo's own CRs also name realm krateo)
@@ -37,6 +37,11 @@ CMD="${1:-}"
 [ -n "$CMD" ] || { sed -n 2,6p "$0" >&2; exit 2; }
 [ -n "$KCFG" ] && [ -f "$KCFG" ] || { echo "a kubeconfig file is required (--kubeconfig or KUBECONFIG)" >&2; exit 2; }
 [ -n "$CTX" ] || { echo "a context is required (--context or CONTEXT)" >&2; exit 2; }
+
+# A <placeholder> copied from demo.env.template and not filled in is refused before anything runs.
+for v in IL_IDP_BASE_URL IL_IDP_REALM IL_IDP_CLIENT_ID IL_IDP_SECRET_NAME IL_IDP_SECRET_KEY KC_ISSUER KC_INTERNAL_URL; do
+  case "${!v:-}" in *"<"*">"*) echo "$v still holds a placeholder: fill in your local env file (see demo.env.template)" >&2; exit 2 ;; esac
+done
 
 NS="${NS:-krateo-system}"
 WAIT="${WAIT:-5m}"
