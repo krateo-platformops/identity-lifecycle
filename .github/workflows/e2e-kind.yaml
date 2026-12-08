@@ -1,0 +1,44 @@
+name: e2e-kind
+
+# hack/e2e-kind.sh against a PUBLISHED chart on a throwaway kind cluster, with Keycloak running
+# in the cluster. No credentials: the script generates every Secret per run, keeps it in the
+# cluster and never prints it.
+on:
+  workflow_dispatch:
+    inputs:
+      chart_version:
+        description: Published identity-lifecycle chart version to test
+        default: "0.6.3"
+      keycloak_image:
+        description: Keycloak image the script deploys
+        default: quay.io/keycloak/keycloak:26.6.3
+  pull_request:
+    paths:
+      - hack/e2e-kind.sh
+      - .github/workflows/e2e-kind.yaml
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      CHART_VERSION: ${{ inputs.chart_version || '0.6.3' }}
+      KC_IMAGE: ${{ inputs.keycloak_image || 'quay.io/keycloak/keycloak:26.6.3' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          install_only: true
+      - name: e2e
+        run: |
+          set -euo pipefail
+          export KUBECONFIG="$RUNNER_TEMP/kind.kubeconfig"
+          kind create cluster --name e2e --kubeconfig "$KUBECONFIG" --wait 120s
+          echo "chart $CHART_VERSION, keycloak $KC_IMAGE"
+          bash hack/e2e-kind.sh "$CHART_VERSION"
+      - name: delete the cluster
+        if: always()
+        run: kind delete cluster --name e2e --kubeconfig "$RUNNER_TEMP/kind.kubeconfig"
