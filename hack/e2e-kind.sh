@@ -309,10 +309,11 @@ expect "$(printf '%s' "$AUD" | jq length)" "4" "OTLP: no other record (4 in all)
 # record: schema and event name, the actor (the controller's ServiceAccount) and its class, the
 # affected user, the action and verb, the reconciled UserLifecycle (cause_ref, which joins the
 # row to the request that wrote it), the HTTP method and status, the outcome; and the trace id.
-# Per target: an external write names server.address, a Kubernetes delete names its object.
+# Per target: an external write names server.address and the status the IdP answered; a Kubernetes
+# delete names its object (and carries no status code in 0.6.3).
 UL_UID="$(kubectl get userlifecycle mario-rossi -o jsonpath='{.metadata.uid}')"
-COMMON='["event.name","krateo.audit.schema_version","user.name","krateo.audit.actor_class","krateo.audit.affected_user.name","krateo.action","krateo.audit.verb","krateo.audit.outcome","http.request.method","http.response.status_code","krateo.audit.cause_ref.api_group","krateo.audit.cause_ref.api_version","krateo.audit.cause_ref.resource","krateo.audit.cause_ref.name","krateo.audit.cause_ref.uid","krateo.audit.cause_ref.generation"]'
-IDP='["server.address"]'
+COMMON='["event.name","krateo.audit.schema_version","user.name","krateo.audit.actor_class","krateo.audit.affected_user.name","krateo.action","krateo.audit.verb","krateo.audit.outcome","http.request.method","krateo.audit.cause_ref.api_group","krateo.audit.cause_ref.api_version","krateo.audit.cause_ref.resource","krateo.audit.cause_ref.name","krateo.audit.cause_ref.uid","krateo.audit.cause_ref.generation"]'
+IDP='["server.address","http.response.status_code"]'
 KUBE='["krateo.audit.object_ref.api_version","krateo.audit.object_ref.resource","krateo.audit.object_ref.name","krateo.audit.object_ref.uid","k8s.namespace.name","krateo.audit.preview"]'
 MISSING="$(printf '%s' "$AUD" | jq -r --argjson c "$COMMON" --argjson i "$IDP" --argjson k "$KUBE" '
   .[] | select(.a["krateo.audit.affected_user.name"] == "mario.rossi") as $r
