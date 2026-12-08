@@ -290,7 +290,7 @@ expect "$(printf '%s\n' "$EV" | grep -c luigi)" "0" "no audit event names the co
 # printed: no tokens, no emails.
 audit_records() {
   kubectl -n idp exec deploy/otel -c reader -- cat /data/logs.json 2>/dev/null | jq -s '[.[] | .resourceLogs[]? | .scopeLogs[]? | .logRecords[]?
-    | {t: (.traceId // ""), raw: tostring, a: ((.attributes // []) | map({(.key): (.value | to_entries[0].value)}) | add // {})}]'
+    | {t: (.traceId // ""), en: (.eventName // ""), raw: tostring, a: ((.attributes // []) | map({(.key): (.value | to_entries[0].value)}) | add // {})}]'
 }
 AUD="[]"
 for _ in $(seq 1 30); do
@@ -308,6 +308,11 @@ expect "$(printf '%s' "$AUD" | jq -r '[.[] | select(.a["krateo.audit.affected_us
 SVC="$(kubectl -n idp exec deploy/otel -c reader -- cat /data/logs.json 2>/dev/null | jq -rs '[.[] | .resourceLogs[]? | .resource.attributes[]? | select(.key == "service.name") | .value.stringValue] | unique | join(",")')"
 expect "$SVC" "krateo-identity-lifecycle" "OTLP: resource service.name"
 printf '%s' "$AUD" | jq -r '.[] | "  " + (.a["krateo.action"]) + ": " + (.a | del(.["krateo.action"]) | to_entries | map("\(.key)=\(.value)") | join(" "))'
+# The pipeline keeps a record only when its log-record attribute event.name is exactly "audit"
+# (and the LogRecord's own EventName, where the exporter output carries it, is "audit" too).
+echo "  event.name values: $(printf '%s' "$AUD" | jq -r '[.[] | .a["event.name"]] | join(",")'); LogRecord EventName values: $(printf '%s' "$AUD" | jq -r '[.[] | (if .en == "" then "<not exposed>" else .en end)] | join(",")')"
+expect "$(printf '%s' "$AUD" | jq '[.[] | select(.a["event.name"] == "audit")] | length')" "4" "OTLP: event.name attribute is exactly \"audit\" on all 4 records"
+expect "$(printf '%s' "$AUD" | jq '[.[] | select(.en != "" and .en != "audit")] | length')" "0" "OTLP: no LogRecord EventName other than \"audit\""
 expect "$(printf '%s' "$AUD" | jq '[.[] | select(.raw | contains("luigi"))] | length')" "0" "OTLP: zero AuditEvents name the control user (luigi)"
 expect "$(printf '%s' "$AUD" | jq length)" "4" "OTLP: no other record (4 in all)"
 # The attributes the audit store joins on (audit schema v1, writer class controller), on EVERY
