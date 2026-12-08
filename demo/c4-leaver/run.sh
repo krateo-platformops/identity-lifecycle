@@ -103,7 +103,7 @@ apply() {
   ready keycloakclient c4-leaver-test c4-leaver-reader
   "${K[@]}" apply -f 15-reader-roles.yaml
   ready keycloakserviceaccountrolemapping c4-leaver-reader-roles
-  "${K[@]}" apply -f 12-users.yaml
+  subst 12-users.yaml | "${K[@]}" apply -f -
   ready keycloakuser c4-leaver-target c4-leaver-control
   echo "== RoleBindings"
   kubectl apply -f 11-rolebindings.yaml
