@@ -303,6 +303,11 @@ printf '%s' "$AUD" | jq -r '.[] | "  action=\(.a["krateo.action"]) outcome=\(.a[
 expect "$(printf '%s' "$AUD" | jq '[.[] | select(.a["krateo.audit.affected_user.name"] == "mario.rossi")] | length')" "4" "OTLP: 4 AuditEvents for mario.rossi"
 expect "$(printf '%s' "$AUD" | jq -r '[.[] | select(.a["krateo.audit.affected_user.name"] == "mario.rossi") | .a["krateo.action"]] | sort | join(" ")')" \
   "deactivate.user revoke.binding revoke.identity session.logout" "OTLP: the four actions (deactivate.user, session.logout, revoke.binding, revoke.identity), one each"
+# The resource the records are emitted under (the audit store's service name), and each record's
+# attributes with their values (none is a secret: names, verbs, outcome, object references).
+SVC="$(kubectl -n idp exec deploy/otel -c reader -- cat /data/logs.json 2>/dev/null | jq -rs '[.[] | .resourceLogs[]? | .resource.attributes[]? | select(.key == "service.name") | .value.stringValue] | unique | join(",")')"
+expect "$SVC" "krateo-identity-lifecycle" "OTLP: resource service.name"
+printf '%s' "$AUD" | jq -r '.[] | "  " + (.a["krateo.action"]) + ": " + (.a | del(.["krateo.action"]) | to_entries | map("\(.key)=\(.value)") | join(" "))'
 expect "$(printf '%s' "$AUD" | jq '[.[] | select(.raw | contains("luigi"))] | length')" "0" "OTLP: zero AuditEvents name the control user (luigi)"
 expect "$(printf '%s' "$AUD" | jq length)" "4" "OTLP: no other record (4 in all)"
 # The attributes the audit store joins on (audit schema v1, writer class controller), on EVERY
