@@ -183,6 +183,8 @@ waitfor 60 kc -n krateo-system wait --for=condition=Ready pods --all --timeout=5
 cat > $WK/realm-values.yaml <<'YAML'
 oidcConfig:
   enabled: false
+parentClient:
+  enabled: false
 identityLifecycle:
   enabled: true
 YAML
