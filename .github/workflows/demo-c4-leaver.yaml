@@ -2,7 +2,7 @@ name: demo-c4-leaver
 
 # Rehearses demo/c4-leaver on a throwaway kind cluster at the demo's versions: Keycloak 26.6.3 (the keycloak chart
 # 0.4.2's default image), keycloak-config-kog 0.16.0 with oasgen-provider / rest-dynamic-controller 0.98.0,
-# krateo-keycloak-realm 0.7.5 and identity-lifecycle 0.6.3 exporting audit records to an OpenTelemetry Collector
+# krateo-keycloak-realm 0.7.2 (demo) or 0.7.5 and identity-lifecycle 0.6.3 exporting audit records to an OpenTelemetry Collector
 # file sink. No secrets: Keycloak runs in the cluster and every credential is generated inside it.
 on:
   workflow_dispatch:
@@ -16,8 +16,22 @@ permissions:
 
 jobs:
   rehearse:
+    name: rehearse (realm ${{ matrix.realm }}, identity resource ${{ matrix.identity }})
     runs-on: ubuntu-latest
     timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # demo's realm chart version, demo's shape (RoleBinding only: 3 audit records)
+          - realm: "0.7.2"
+            identity: "0"
+          # the later realm chart, same shape
+          - realm: "0.7.5"
+            identity: "0"
+          # demo's realm chart with a test identity resource listed (4 audit records)
+          - realm: "0.7.2"
+            identity: "1"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -31,6 +45,8 @@ jobs:
       - name: Rehearse
         env:
           OUT: ${{ runner.temp }}/out
+          REALM_VERSION: ${{ matrix.realm }}
+          IDENTITY_ARM: ${{ matrix.identity }}
         run: demo/c4-leaver/ci/rehearse.sh
 
       - name: Summary (verdicts only)
@@ -39,7 +55,7 @@ jobs:
           OUT: ${{ runner.temp }}/out
         run: |
           {
-            echo "### C4 leaver rehearsal"
+            echo "### C4 leaver rehearsal: realm ${{ matrix.realm }}, identity resource ${{ matrix.identity }}"
             echo '```'
             for f in check-before check-after check-after-settled; do
               echo "--- $f"; grep -hE '^(PASS|FAIL|RESULT) ' "$OUT/$f.log" 2>/dev/null || echo "no log"
@@ -51,6 +67,6 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: c4-leaver-rehearsal
+          name: c4-leaver-rehearsal-realm-${{ matrix.realm }}-id-${{ matrix.identity }}
           path: ${{ runner.temp }}/out
           if-no-files-found: warn

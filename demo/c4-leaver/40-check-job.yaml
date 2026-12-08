@@ -1,10 +1,11 @@
 # The in-cluster check: prints booleans and counts only. MODE is "before" (baseline, run before the leaver step)
 # or "after". KC_URL_PLACEHOLDER: Keycloak as this pod reaches it (run.sh fills it from KC_INTERNAL_URL).
 #
-# KEYCLOAK READ PATH (an open question for the owner, README): the Job signs in as identity-lifecycle's own
-# realm client (client_credentials, the Secret identity-lifecycle-idp mounted read-only) and issues GET requests
-# only. That client's service account holds realm-management manage-users and view-users on the realm: it is the
-# controller's own identity, not the master-realm admin token, but it is not a read-only role.
+# KEYCLOAK READ PATH: the Job signs in as the demo's own read-only client c4-leaver-reader (client_credentials; its
+# secret c4-leaver-reader-client mounted read-only) and issues GET requests only. Its service account holds
+# realm-management view-users and nothing else. The controller's secret (identity-lifecycle-idp) is NOT mounted.
+# EXPECT_IDENTITY_PLACEHOLDER is "1" when run.sh was given IDENTITY_RESOURCE (the leaver step lists an identity
+# resource), else "0".
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -43,8 +44,8 @@ spec:
               value: KC_URL_PLACEHOLDER
             - name: REALM
               value: krateo
-            - name: IDP_CLIENT_ID
-              value: identity-lifecycle
+            - name: READER_CLIENT_ID
+              value: c4-leaver-reader
             - name: TARGET
               value: c4-leaver-target
             - name: CONTROL
@@ -53,9 +54,8 @@ spec:
               value: c4-leaver-target
             - name: TEST_NS
               value: c4-leaver-test
-            # "1" only when 30-userlifecycle.yaml lists an identity resource (adds the IdentityDeprovisioned event).
             - name: EXPECT_IDENTITY
-              value: "0"
+              value: "EXPECT_IDENTITY_PLACEHOLDER"
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -66,13 +66,13 @@ spec:
             - name: scripts
               mountPath: /scripts
               readOnly: true
-            - name: idp
-              mountPath: /secrets/idp
+            - name: reader
+              mountPath: /secrets/reader
               readOnly: true
       volumes:
         - name: scripts
           configMap:
             name: c4-leaver-scripts
-        - name: idp
+        - name: reader
           secret:
-            secretName: identity-lifecycle-idp
+            secretName: c4-leaver-reader-client

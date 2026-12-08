@@ -1,0 +1,28 @@
+# The check Job's OWN Keycloak client: confidential, service account only (no browser flow, no password grant), and
+# its service account holds exactly realm-management `view-users`. The check Job never mounts the controller's
+# secret (identity-lifecycle-idp, which has manage-users). Its secret is generated in-cluster by the seed Job.
+# Applied in two steps (run.sh): the client first, the role mapping once the client is Ready.
+apiVersion: keycloak.ogen.krateo.io/v1
+kind: KeycloakClient
+metadata:
+  name: c4-leaver-reader
+  namespace: krateo-system
+  labels:
+    app.kubernetes.io/part-of: c4-leaver-demo
+spec:
+  configurationRef:
+    name: keycloak-admin
+    namespace: krateo-system
+  realm: krateo
+  clientId: c4-leaver-reader
+  name: C4 leaver demo read-only checker
+  enabled: true
+  protocol: openid-connect
+  publicClient: false
+  standardFlowEnabled: false
+  implicitFlowEnabled: false
+  directAccessGrantsEnabled: false
+  serviceAccountsEnabled: true
+  clientSecretRef:
+    name: c4-leaver-reader-client
+    key: secret

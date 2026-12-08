@@ -7,8 +7,8 @@ MODE=after:  the target is disabled, has 0 sessions, no RoleBinding and the audi
              only when the UserLifecycle lists an identity resource, EXPECT_IDENTITY=1); the control is untouched
              (enabled, 1 session, RoleBinding present, no event).
 
-Keycloak is read with identity-lifecycle's own client (client_credentials, secret mounted read-only), GET
-requests only. The Kubernetes side is read with this pod's ServiceAccount (events, UserLifecycles, the
+Keycloak is read with the demo's own read-only client c4-leaver-reader (client_credentials, its secret mounted
+read-only; its service account holds realm-management view-users only), GET requests only. The Kubernetes side is read with this pod's ServiceAccount (events, UserLifecycles, the
 RoleBindings of the test namespace). A read that fails prints "<read failed>" and fails the check: it is never
 reported as 0 or false.
 """
@@ -30,6 +30,9 @@ TEST_NS = os.environ["TEST_NS"]
 # IdentityDeprovisioned is the event of an identity custom resource deleted (spec.identityResources); with
 # RoleBindings only it is expected 0 times.
 EXPECT_IDENTITY = os.environ.get("EXPECT_IDENTITY", "0") == "1"
+print("expectation: identity resource listed = %s -> %d Events (%s)" % (
+    "yes" if EXPECT_IDENTITY else "no", 4 if EXPECT_IDENTITY else 3,
+    "with IdentityDeprovisioned" if EXPECT_IDENTITY else "demo shape: RoleBinding only"))
 EVENTS = {
     "IdentityProviderUserDisabled": 1,
     "BackChannelLogoutFired": 1,
@@ -59,9 +62,9 @@ def kube(path):
 
 
 def kc_token():
-    secret = open("/secrets/idp/clientSecret").read()
+    secret = open("/secrets/reader/secret").read()
     body = urllib.parse.urlencode(
-        {"grant_type": "client_credentials", "client_id": os.environ["IDP_CLIENT_ID"], "client_secret": secret}
+        {"grant_type": "client_credentials", "client_id": os.environ["READER_CLIENT_ID"], "client_secret": secret}
     ).encode()
     return http_json("%s/realms/%s/protocol/openid-connect/token" % (KC, REALM), data=body)["access_token"]
 

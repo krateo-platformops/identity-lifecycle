@@ -12,7 +12,10 @@ Written for, and rehearsed in CI (`.github/workflows/demo-c4-leaver.yaml`, `ci/r
 | identity-lifecycle | 0.6.3 |
 | keycloak-config-kog | 0.16.0 (oasgen-provider / rest-dynamic-controller 0.98.0) |
 | Keycloak | 26.6.3 |
-| krateo-keycloak-realm | 0.7.5 (realm `krateo`, with `identityLifecycle.enabled`) |
+| krateo-keycloak-realm | 0.7.2 (demo's version; realm `krateo`, `identityLifecycle.enabled`); also rehearsed at 0.7.5 |
+
+Demo's identity-lifecycle version (0.6.3) is set by a per-component override in the Installer CR's `components`, not
+by main's pins file (0.7.2): read the CR, not the pins.
 
 Not part of any release. It is read by hand and run by `run.sh`; nothing in it is installed by a chart.
 
@@ -25,7 +28,8 @@ Not part of any release. It is read by hand and run by `run.sh`; nothing in it i
 | RoleBindings `c4-leaver-target`, `c4-leaver-control` (built-in `view`, `User` subject) | `c4-leaver-test` |
 | KeycloakUser `c4-leaver-target`, `c4-leaver-control` (default deletion policy) | `krateo-system` |
 | KeycloakClient `c4-leaver-test` (public, password grant only; never `portal`) | `krateo-system` |
-| Secrets `c4-leaver-target-user`, `c4-leaver-control-user` (key `password`, generated in-cluster) | `krateo-system` |
+| KeycloakClient `c4-leaver-reader` (confidential, service account only) and KeycloakServiceAccountRoleMapping `c4-leaver-reader-roles` (exactly realm-management `view-users`) | `krateo-system` |
+| Secrets `c4-leaver-target-user`, `c4-leaver-control-user` (key `password`), `c4-leaver-reader-client` (key `secret`), all generated in-cluster | `krateo-system` |
 | ConfigMap `c4-leaver-scripts`, ConfigMap `c4-leaver-run` (holds `t0`) | `krateo-system` |
 | ServiceAccounts `c4-leaver-seed`, `c4-leaver-session`, `c4-leaver-check`; Role + RoleBinding `c4-leaver-seed` | `krateo-system` |
 | ClusterRole + ClusterRoleBinding `c4-leaver-check` (get/list events and userlifecycles) | cluster |
@@ -38,19 +42,31 @@ Keycloak admin API to create or change anything. Passwords come from the Secrets
 
 ## Inputs
 
-* `KC_INTERNAL_URL`: Keycloak as demo's pods reach it, no trailing slash (the Service URL).
-* `IL_IDP_BASE_URL` (optional, default `KC_INTERNAL_URL`): demo's own `identityProvider.baseURL` for
-  identity-lifecycle. The UserLifecycle copies it; use demo's value.
+Explicit, none secret, all printed by `./run.sh params` (set from `demo.env`, whose values are demo's):
 
-Both are required values to confirm against the demo cluster. The realm (`krateo`), client (`identity-lifecycle`)
-and Secret (`krateo-system/identity-lifecycle-idp`, key `clientSecret`) are the krateo-keycloak-realm chart's names.
+| input | demo value | meaning |
+|---|---|---|
+| `IL_IDP_BASE_URL` | `https://keycloak.cmp.krateo.dev` | the UserLifecycle's `spec.identityProvider.baseURL` |
+| `IL_IDP_REALM` | `krateo` | `spec.identityProvider.realm` |
+| `IL_IDP_CLIENT_ID` | `identity-lifecycle` | `spec.identityProvider.clientID` |
+| `IL_IDP_SECRET_NAME` / `_KEY` | `identity-lifecycle-idp` / `clientSecret` | `spec.identityProvider.clientSecretRef` (namespace `krateo-system`) |
+| `KC_ISSUER` | `https://keycloak.cmp.krateo.dev/realms/krateo` | the issuer exactly as set; printed, never rebuilt from host and path (the discovery document is the authority) |
+| `KC_INTERNAL_URL` | the public URL in `demo.env` | Keycloak as the Jobs reach it |
+| `IDENTITY_RESOURCE` | unset | optional `<group>/<version>/<resource>` listed in the UserLifecycle |
+
+Where these come from: demo's chart values hold the Keycloak connection under `accessRequest.keycloak` (`url`,
+`realm`, `issuer`, `clientId`, `clientSecretRef`); `identityProvider` holds only `secretNamespaces` and `secretRefs`.
+The 0.6.3 leaver controller does NOT read `accessRequest.keycloak`: it reads the UserLifecycle's own
+`spec.identityProvider` (`internal/controllers/userlifecycle/userlifecycle.go` lines 130 to 137, the secret at line
+132). `demo.env` copies demo's `accessRequest.keycloak` values into that block. The realm of the demo's own CRs
+(users, clients) is fixed `krateo` in the manifests.
 
 ## Apply order and what each step prints
 
 Run from this directory with `KUBECONFIG` pointing at the demo cluster. Credentials are never printed.
 
 ```
-export KC_INTERNAL_URL=http://keycloak-service.keycloak-system.svc.cluster.local:8080   # confirm on demo
+set -a; . ./demo.env; set +a
 ./run.sh apply          # 1
 ./run.sh session        # 2
 ./run.sh check-before   # 3
@@ -64,8 +80,10 @@ export KC_INTERNAL_URL=http://keycloak-service.keycloak-system.svc.cluster.local
    client, the two users (waits for Ready), the RoleBindings. Ends by listing the CRs.
 2. `session`: prints `session opened for c4-leaver-target` and `session opened for c4-leaver-control`.
 3. `check-before`: baseline, `PASS`/`FAIL` lines of booleans and counts, then `RESULT n/n checks passed (before)`.
-4. `leave`: prints `t0=<UTC time>` (also stored in ConfigMap `c4-leaver-run`), pauses the target's KeycloakUser (see
-   below), applies the UserLifecycle, waits for `PHASE Deprovisioned`.
+4. `leave`: prints `t0=<UTC time>` (`date -u +%Y-%m-%dT%H:%M:%SZ`, taken immediately before anything is applied; also
+   stored in ConfigMap `c4-leaver-run` with the inputs), pauses the target's KeycloakUser (see below), applies the
+   UserLifecycle, prints `ul_uid=<metadata.uid>` (read with `kubectl get ... -o jsonpath='{.metadata.uid}'` right
+   after creation), waits for `PHASE Deprovisioned`.
 5. `check-after`: prints `RESULT n/n checks passed (after)`.
 6. `params`: prints the audit-store parameters (below).
 7. `cleanup`: removes exactly the objects in the table above (below).
@@ -75,7 +93,7 @@ export KC_INTERNAL_URL=http://keycloak-service.keycloak-system.svc.cluster.local
 `check-before` (all must be true): target and control `enabled=True`, `sessions=1` each, both RoleBindings
 present, no UserLifecycle events for either.
 
-`check-after` (all must be true):
+`check-after` (all must be true; the Job prints which expectation applied):
 
 * target: `enabled=False`, `sessions=0`, RoleBinding gone, Events `IdentityProviderUserDisabled`,
   `BackChannelLogoutFired`, `GrantRevoked` once each; `IdentityDeprovisioned` 0 times (see "Which grants"
@@ -102,10 +120,12 @@ From the 0.6.3 source and chart:
   UserLifecycle must still list it.
 
 This demo uses RoleBindings only, so a leaver produces 3 Events and 3 audit records
-(`deactivate.user`, `session.logout`, `revoke.binding`). A fourth Event (`IdentityDeprovisioned`) and a fourth
+(`deactivate.user`, `session.logout`, `revoke.binding`), and demo's values have no `identityResources` key (chart
+default `[]`), so 3 is the expected demo shape. A fourth Event (`IdentityDeprovisioned`) and a fourth
 audit record (`revoke.identity`), as in `hack/e2e-kind.sh`, appear only if the UserLifecycle lists an identity
-resource that exists for the user: add it to `30-userlifecycle.yaml` and set `EXPECT_IDENTITY` to `"1"` in
-`40-check-job.yaml`. The e2e test CRD `grants.e2e.krateo.io` does not exist on demo and is not used.
+resource that exists for the user: set `IDENTITY_RESOURCE=<group>/<version>/<resource>` for `run.sh`; the
+UserLifecycle then lists it and the check Job expects 4 Events (the expectation is derived from that one input; CI
+rehearses both). The e2e test CRD `grants.e2e.krateo.io` does not exist on demo and is not used.
 
 ## Audit-store parameters for acmp (queries Q0 to Q3 on `krateo_audit`)
 
@@ -116,9 +136,15 @@ resource that exists for the user: add it to `30-userlifecycle.yaml` and set `EX
 | `{user}` | `c4-leaver-target` | fixed |
 | `{control}` | `c4-leaver-control` | fixed |
 | `{ul_uid}` | the UserLifecycle's `metadata.uid`; equals `krateo.audit.cause_ref.uid` on every record | `kubectl get userlifecycle c4-leaver-target -o jsonpath='{.metadata.uid}'` |
-| `{t0}` | UTC time just before the leaver step (`date -u`, RFC 3339 with `Z`) | `kubectl -n krateo-system get configmap c4-leaver-run -o jsonpath='{.data.t0}'` |
+| `{t0}` | UTC time taken immediately before the leaver step (`date -u +%Y-%m-%dT%H:%M:%SZ`) | `kubectl -n krateo-system get configmap c4-leaver-run -o jsonpath='{.data.t0}'` |
 
-Read `{ul_uid}` before `cleanup`: deleting the UserLifecycle removes it.
+`params` also prints the identityProvider fields and Keycloak base URL used, and the issuer, as evidence. Read
+`{ul_uid}` before `cleanup`: deleting the UserLifecycle removes it.
+
+## Side effects: none on tenants
+
+The session Job talks to Keycloak directly through the test client and never signs in through authn. So no
+`*-clientconfig` Secret is created, and neither tenant onboarding nor the legacy tenant-namespace policy fires.
 
 ## Cleanup
 
@@ -127,9 +153,10 @@ Read `{ul_uid}` before `cleanup`: deleting the UserLifecycle removes it.
 1. Jobs `c4-leaver-seed`, `c4-leaver-session`, `c4-leaver-check-before`, `c4-leaver-check-after`;
 2. UserLifecycle `c4-leaver-target`;
 3. KeycloakUser `c4-leaver-target`, `c4-leaver-control` (the default deletion policy deletes the realm users;
-   the pause annotation is removed first), then KeycloakClient `c4-leaver-test`;
+   the pause annotation is removed first), KeycloakServiceAccountRoleMapping `c4-leaver-reader-roles`, then
+   KeycloakClients `c4-leaver-reader` and `c4-leaver-test`;
 4. Namespace `c4-leaver-test` (with its RoleBindings and Role);
-5. Secrets `c4-leaver-target-user`, `c4-leaver-control-user`;
+5. Secrets `c4-leaver-target-user`, `c4-leaver-control-user`, `c4-leaver-reader-client`;
 6. ConfigMap `c4-leaver-run`, then everything in `rbac.yaml` and ConfigMap `c4-leaver-scripts` (`kubectl delete -k .`).
 
 It then checks that both KeycloakUser CRs are gone (`not found`; their finalizer deleted the realm users) and lists
@@ -141,19 +168,15 @@ The audit records written by the leaver stay in `krateo_audit` by design.
 
 ## Open questions for the owner
 
-1. **Keycloak read path.** The Job reads Keycloak state (enabled, session count) by signing in as
-   identity-lifecycle's own realm client (`client_credentials`, the Secret `identity-lifecycle-idp` mounted
-   read-only into the check Job) and issuing GET requests only. Its service account holds realm-management
-   `manage-users` and `view-users`, so it is the controller's own identity (not the master-realm admin token and not
-   the KOG's `keycloak-admin-token`) but it is not a read-only role. A read-only path (a dedicated client with
-   `view-users` only, created as a KeycloakClient plus KeycloakServiceAccountRoleMapping) is possible if the owner
-   does not want this Job to hold the controller's secret.
-2. **Which grant kinds demo revokes.** Unknown from here: it depends on the `identityResources` in demo's
-   identity-lifecycle values. Default here: RoleBindings only (3 Events, 3 audit records).
-3. **Demo's `identityProvider` config.** The UserLifecycle's `identityProvider` block (baseURL, realm `krateo`,
-   client `identity-lifecycle`, Secret `krateo-system/identity-lifecycle-idp`) must match what demo's
-   identity-lifecycle can read: its chart value `identityProvider.secretRefs` must name that Secret. `IL_IDP_BASE_URL`
-   must be demo's value.
+1. **Keycloak read path (resolved).** The check Job signs in as its own client `c4-leaver-reader` (GET only), whose
+   service account holds only realm-management `view-users`. It never mounts the controller's secret. It needs a
+   `KeycloakServiceAccountRoleMappingConfiguration` named `keycloak-admin` in `krateo-system`, which
+   krateo-keycloak-realm renders when `identityLifecycle.enabled` is true.
+2. **Which grant kinds demo revokes.** Confirmed absent on demo (no `identityResources` key, chart default `[]`), so RoleBindings only: 3 Events, 3 audit
+   records.
+3. **Demo's identityProvider secret read.** The UserLifecycle's `clientSecretRef` must be readable by demo's
+   identity-lifecycle: its chart value `identityProvider.secretRefs` (or `secretNamespaces`) must cover
+   `krateo-system/identity-lifecycle-idp`.
 4. **Realm side effects.** The test client needs the password grant; the realm's user profile and any realm-wide
    required actions must allow a user with first name, last name and a verified `@example.invalid` email to sign in
    without prompts. CI covers the realm chart's defaults.
