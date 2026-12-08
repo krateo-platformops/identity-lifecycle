@@ -30,7 +30,7 @@ need_url() {
   KC_INTERNAL_URL="${KC_INTERNAL_URL%/}"
   IL_IDP_BASE_URL="${IL_IDP_BASE_URL:-$KC_INTERNAL_URL}"; IL_IDP_BASE_URL="${IL_IDP_BASE_URL%/}"
 }
-subst() { sed -e "s|KC_URL_PLACEHOLDER|$KC_INTERNAL_URL|g" -e "s|IDP_BASE_URL_PLACEHOLDER|$IL_IDP_BASE_URL|g" -e "s|MODE_PLACEHOLDER|${MODE:-}|g" "$1"; }
+subst() { sed -e "s|KC_URL_PLACEHOLDER|${KC_INTERNAL_URL:-}|g" -e "s|IDP_BASE_URL_PLACEHOLDER|${IL_IDP_BASE_URL:-}|g" -e "s|MODE_PLACEHOLDER|${MODE:-}|g" "$1"; }
 ready() { local kind=$1; shift; for n in "$@"; do "${K[@]}" wait --for=condition=Ready "$kind/$n" --timeout="$WAIT"; done; }
 # run_job <job name> <manifest> ...: apply a Job (fresh), wait for it to finish, print its log, fail if it failed.
 run_job() {
