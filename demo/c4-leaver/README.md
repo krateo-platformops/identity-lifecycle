@@ -88,7 +88,7 @@ The KeycloakUser CR says `enabled: true`. keycloak-config-kog reconciles it and 
 to enabled at its next poll, undoing the leaver. `leave` therefore annotates the TARGET's KeycloakUser
 `krateo.io/paused=true` before applying the UserLifecycle, so identity-lifecycle alone drives the account.
 `cleanup` removes the annotation before it deletes the CR (a paused CR is not reconciled, so not deleted either).
-CI proves the account stays disabled 150 s after the leaver.
+CI proves the account stays disabled 200 s after the leaver.
 
 ## Which grants identity-lifecycle 0.6.3 revokes
 

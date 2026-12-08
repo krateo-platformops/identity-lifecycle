@@ -345,8 +345,8 @@ audit_expect "$(printf '%s' "$AUD" | jq '[.[] | select(.raw | contains("c4-leave
 audit_expect "$(printf '%s' "$AUD" | jq -r '[.[] | select(.a["krateo.audit.affected_user.name"] == "c4-leaver-target") | .a["krateo.audit.cause_ref.uid"]] | unique | join(",")')" "$UL_UID" "OTLP: cause_ref.uid is the UserLifecycle uid from run.sh params"
 
 step "KOG does not undo the leaver: wait past a poll interval, check again"
-sleep 150
-./run.sh check-after 2>&1 | tee $OUT/check-after-settled.log; [ "${PIPESTATUS[0]}" = 0 ] && pass "check-after still holds after 150s" || fail "check-after after 150s"
+sleep 200
+./run.sh check-after 2>&1 | tee $OUT/check-after-settled.log; [ "${PIPESTATUS[0]}" = 0 ] && pass "check-after still holds after 200s" || fail "check-after after 200s"
 
 step "cleanup via run.sh, then verify in Keycloak itself"
 ./run.sh cleanup 2>&1 | tee $OUT/cleanup.log; [ "${PIPESTATUS[0]}" = 0 ] && pass "run.sh cleanup (both KeycloakUser CRs gone)" || fail "run.sh cleanup"
@@ -358,8 +358,11 @@ for u in c4-leaver-target c4-leaver-control; do
   n=$(curl -sf -H "Authorization: Bearer $ATOK" "http://localhost:18080/admin/realms/krateo/users?username=$u&exact=true" | jq length)
   [ "$n" = 0 ] && pass "realm user $u is gone" || fail "realm user $u: count '$n'"
 done
-cn=$(curl -sf -H "Authorization: Bearer $ATOK" "http://localhost:18080/admin/realms/krateo/clients?clientId=c4-leaver-test" | jq length)
-[ "$cn" = 0 ] && pass "test client c4-leaver-test is gone" || fail "test client count '$cn'"
+# The identity-lifecycle client may not list clients (no view-clients, by design), so the test client is checked by
+# asking for a token with it: a client that exists answers invalid_grant to a wrong password, one that is gone
+# answers invalid_client.
+cerr=$(curl -s http://localhost:18080/realms/krateo/protocol/openid-connect/token -d grant_type=password -d client_id=c4-leaver-test -d username=c4-leaver-target -d password=wrong | jq -r .error)
+[ "$cerr" = invalid_client ] && pass "test client c4-leaver-test is gone (token request: $cerr)" || fail "test client c4-leaver-test: token request answered '$cerr'"
 kill $PF 2>/dev/null
 echo "SUMMARY FAILS=$FAILS $(now)"
 exit $FAILS
