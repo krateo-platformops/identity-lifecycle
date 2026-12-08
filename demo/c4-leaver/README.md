@@ -61,6 +61,16 @@ The 0.6.3 leaver controller does NOT read `accessRequest.keycloak`: it reads the
 132). `demo.env` copies demo's `accessRequest.keycloak` values into that block. The realm of the demo's own CRs
 (users, clients) is fixed `krateo` in the manifests.
 
+## Precondition on demo (checked, not assumed)
+
+The controller reads the UserLifecycle's client Secret directly, so a Role in `krateo-system` must allow `get` on
+secrets with no `resourceNames` or with `identity-lifecycle-idp` in them. `./run.sh precheck` (run first by `apply` and
+`leave`, and stopping before anything is created if it fails) reads only the Roles' rules, never the Secret. Demo's
+values: `identityProvider.secretNamespaces=[krateo-system]` and `secretRefs=[]`, which at 0.6.3 renders Role
+`krateo-system/identity-lifecycle-idp-secrets` with `get` on secrets and no `resourceNames`, so every Secret in
+`krateo-system` (including `identity-lifecycle-idp`) is readable and the check passes. It needs `jq` and read access
+to Roles in `krateo-system`.
+
 ## Apply order and what each step prints
 
 Run from this directory with `KUBECONFIG` pointing at the demo cluster. Credentials are never printed.
@@ -76,12 +86,12 @@ set -a; . ./demo.env; set +a
 ./run.sh cleanup        # 7
 ```
 
-1. `apply`: namespace, scripts and RBAC, the seed Job (prints `created secret/<name> (key: password)`), the test
+1. `apply`: the precheck, then namespace, scripts and RBAC, the seed Job (prints `created secret/<name> (key: password)`), the test
    client, the two users (waits for Ready), the RoleBindings. Ends by listing the CRs.
 2. `session`: prints `session opened for c4-leaver-target` and `session opened for c4-leaver-control`.
 3. `check-before`: baseline, `PASS`/`FAIL` lines of booleans and counts, then `RESULT n/n checks passed (before)`.
 4. `leave`: prints `t0=<UTC time>` (`date -u +%Y-%m-%dT%H:%M:%SZ`, taken immediately before anything is applied; also
-   stored in ConfigMap `c4-leaver-run` with the inputs), pauses the target's KeycloakUser (see below), applies the
+   stored in ConfigMap `c4-leaver-run` with the inputs), applies the
    UserLifecycle, prints `ul_uid=<metadata.uid>` (read with `kubectl get ... -o jsonpath='{.metadata.uid}'` right
    after creation), waits for `PHASE Deprovisioned`.
 5. `check-after`: prints `RESULT n/n checks passed (after)`.
@@ -100,13 +110,16 @@ present, no UserLifecycle events for either.
   below); UserLifecycle `phase=Deprovisioned`, `sessionsRevocation=Revoked`;
 * control: `enabled=True`, `sessions=1`, RoleBinding present, no Events.
 
-### The leaver step pauses the target's KeycloakUser
+## Keycloak users managed by keycloak-config-kog
 
-The KeycloakUser CR says `enabled: true`. keycloak-config-kog reconciles it and would set the disabled account back
-to enabled at its next poll, undoing the leaver. `leave` therefore annotates the TARGET's KeycloakUser
-`krateo.io/paused=true` before applying the UserLifecycle, so identity-lifecycle alone drives the account.
-`cleanup` removes the annotation before it deletes the CR (a paused CR is not reconciled, so not deleted either).
-CI proves the account stays disabled 200 s after the leaver.
+keycloak-config-kog and identity-lifecycle would both write a user's `enabled`. A user identity-lifecycle may
+deactivate must NOT declare `enabled` in its KeycloakUser: `UserRepresentation.enabled` is optional in
+keycloak-config-kog 0.16.0, and Keycloak's user update leaves `enabled` unchanged when the body omits it. If the CR
+declared `enabled: true`, keycloak-config-kog would revert the deactivation at its next poll. So both users here
+omit `enabled` (`check-before` asserts they are enabled), and the leaver step needs no pause. CI measures both
+sides: the main arms show the target still disabled after 7 minutes (at least two poll intervals, with the observed
+interval printed from the controller's log), and a conflict arm declares `enabled: true` on the target and asserts
+that it is re-enabled. Never set `DECLARE_ENABLED=1` on demo; it exists only for that arm.
 
 ## Which grants identity-lifecycle 0.6.3 revokes
 
@@ -153,7 +166,7 @@ The session Job talks to Keycloak directly through the test client and never sig
 1. Jobs `c4-leaver-seed`, `c4-leaver-session`, `c4-leaver-check-before`, `c4-leaver-check-after`;
 2. UserLifecycle `c4-leaver-target`;
 3. KeycloakUser `c4-leaver-target`, `c4-leaver-control` (the default deletion policy deletes the realm users;
-   the pause annotation is removed first), KeycloakServiceAccountRoleMapping `c4-leaver-reader-roles`, then
+   KeycloakServiceAccountRoleMapping `c4-leaver-reader-roles`, then
    KeycloakClients `c4-leaver-reader` and `c4-leaver-test`;
 4. Namespace `c4-leaver-test` (with its RoleBindings and Role);
 5. Secrets `c4-leaver-target-user`, `c4-leaver-control-user`, `c4-leaver-reader-client`;
@@ -174,11 +187,10 @@ The audit records written by the leaver stay in `krateo_audit` by design.
    krateo-keycloak-realm renders when `identityLifecycle.enabled` is true.
 2. **Which grant kinds demo revokes.** Confirmed absent on demo (no `identityResources` key, chart default `[]`), so RoleBindings only: 3 Events, 3 audit
    records.
-3. **Demo's identityProvider secret read.** The UserLifecycle's `clientSecretRef` must be readable by demo's
-   identity-lifecycle: its chart value `identityProvider.secretRefs` (or `secretNamespaces`) must cover
-   `krateo-system/identity-lifecycle-idp`.
+3. **Secret read.** Resolved by the precheck above (demo's `secretNamespaces` Role covers the Secret).
 4. **Realm side effects.** The test client needs the password grant; the realm's user profile and any realm-wide
    required actions must allow a user with first name, last name and a verified `@example.invalid` email to sign in
    without prompts. CI covers the realm chart's defaults.
+   Users are created without `enabled`; the rehearsal checks Keycloak 26.6.3 creates them enabled.
 5. **keycloak-config-kog 0.17.x** requires the same fields (firstName, lastName) that are set here; it was not
    rehearsed.
