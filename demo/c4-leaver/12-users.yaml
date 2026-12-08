@@ -1,0 +1,54 @@
+# Two disposable realm users, created ONLY through keycloak-config-kog KeycloakUser CRs. FAKE data. The
+# password of each comes from the Secret the seed Job generated (valueSecretRef): the CR carries a name, never
+# a value. No orphan annotation (the default deletion policy), so deleting a CR deletes the realm user.
+apiVersion: keycloak.ogen.krateo.io/v1
+kind: KeycloakUser
+metadata:
+  name: c4-leaver-target
+  namespace: krateo-system
+  labels:
+    app.kubernetes.io/part-of: c4-leaver-demo
+spec:
+  configurationRef:
+    name: keycloak-admin
+    namespace: krateo-system
+  realm: krateo
+  username: c4-leaver-target
+  enabled: true
+  emailVerified: true
+  firstName: Leaver
+  lastName: Target
+  email: c4-leaver-target@example.invalid
+  requiredActions: []
+  credentials:
+    - type: password
+      temporary: false
+      valueSecretRef:
+        name: c4-leaver-target-user
+        key: password
+---
+apiVersion: keycloak.ogen.krateo.io/v1
+kind: KeycloakUser
+metadata:
+  name: c4-leaver-control
+  namespace: krateo-system
+  labels:
+    app.kubernetes.io/part-of: c4-leaver-demo
+spec:
+  configurationRef:
+    name: keycloak-admin
+    namespace: krateo-system
+  realm: krateo
+  username: c4-leaver-control
+  enabled: true
+  emailVerified: true
+  firstName: Leaver
+  lastName: Control
+  email: c4-leaver-control@example.invalid
+  requiredActions: []
+  credentials:
+    - type: password
+      temporary: false
+      valueSecretRef:
+        name: c4-leaver-control-user
+        key: password

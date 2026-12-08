@@ -1,0 +1,78 @@
+# The in-cluster check: prints booleans and counts only. MODE is "before" (baseline, run before the leaver step)
+# or "after". KC_URL_PLACEHOLDER: Keycloak as this pod reaches it (run.sh fills it from KC_INTERNAL_URL).
+#
+# KEYCLOAK READ PATH (an open question for the owner, README): the Job signs in as identity-lifecycle's own
+# realm client (client_credentials, the Secret identity-lifecycle-idp mounted read-only) and issues GET requests
+# only. That client's service account holds realm-management manage-users and view-users on the realm: it is the
+# controller's own identity, not the master-realm admin token, but it is not a read-only role.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: c4-leaver-check-MODE_PLACEHOLDER
+  namespace: krateo-system
+  labels:
+    app.kubernetes.io/part-of: c4-leaver-demo
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/part-of: c4-leaver-demo
+    spec:
+      restartPolicy: Never
+      serviceAccountName: c4-leaver-check
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: check
+          image: python:3.13-alpine
+          command:
+            - python3
+            - -I
+            - -u
+            - /scripts/check.py
+          env:
+            - name: PYTHONDONTWRITEBYTECODE
+              value: "1"
+            - name: MODE
+              value: MODE_PLACEHOLDER
+            - name: KC_URL
+              value: KC_URL_PLACEHOLDER
+            - name: REALM
+              value: krateo
+            - name: IDP_CLIENT_ID
+              value: identity-lifecycle
+            - name: TARGET
+              value: c4-leaver-target
+            - name: CONTROL
+              value: c4-leaver-control
+            - name: UL_NAME
+              value: c4-leaver-target
+            - name: TEST_NS
+              value: c4-leaver-test
+            # "1" only when 30-userlifecycle.yaml lists an identity resource (adds the IdentityDeprovisioned event).
+            - name: EXPECT_IDENTITY
+              value: "0"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: scripts
+              mountPath: /scripts
+              readOnly: true
+            - name: idp
+              mountPath: /secrets/idp
+              readOnly: true
+      volumes:
+        - name: scripts
+          configMap:
+            name: c4-leaver-scripts
+        - name: idp
+          secret:
+            secretName: identity-lifecycle-idp

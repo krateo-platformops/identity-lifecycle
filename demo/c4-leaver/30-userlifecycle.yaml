@@ -1,0 +1,30 @@
+# THE LEAVER STEP, for the target only. There is no UserLifecycle for the control user.
+#
+# IDP_BASE_URL_PLACEHOLDER is where the identity-lifecycle controller reaches Keycloak (an INPUT: demo's own
+# identityProvider.baseURL; run.sh fills it from IL_IDP_BASE_URL).
+#
+# identityResources is empty on purpose: identity-lifecycle 0.6.3 revokes by default exactly the RoleBindings and
+# ClusterRoleBindings bound to the user (RBAC `User` subject, or the identity.krateo.io/user label), plus the
+# kinds listed here (the chart's identityResources values grant the controller delete on them). Add entries only
+# for a kind demo's chart actually grants, e.g. {group: identity.krateo.io, version: v1alpha1, resource:
+# groupmemberships} (always granted). See the README open question on demo's identityResources.
+apiVersion: identity.krateo.io/v1alpha1
+kind: UserLifecycle
+metadata:
+  name: c4-leaver-target
+  labels:
+    app.kubernetes.io/part-of: c4-leaver-demo
+spec:
+  username: c4-leaver-target
+  state: Deactivated
+  targetNamespaces:
+    - c4-leaver-test
+  identityProvider:
+    type: keycloak
+    baseURL: IDP_BASE_URL_PLACEHOLDER
+    realm: krateo
+    clientID: identity-lifecycle
+    clientSecretRef:
+      name: identity-lifecycle-idp
+      namespace: krateo-system
+      key: clientSecret

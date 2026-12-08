@@ -1,0 +1,92 @@
+# Static parts, applied with `kubectl apply -k .` (namespace krateo-system). Three ServiceAccounts:
+#   c4-leaver-seed     may only CREATE Secrets in krateo-system (it generates the two passwords);
+#   c4-leaver-session  no API access at all (it only calls Keycloak with mounted credentials);
+#   c4-leaver-check    read-only: events, UserLifecycles, RoleBindings of the test namespace (the Role there is
+#                      10-test-namespace-rbac.yaml).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: c4-leaver-seed
+  labels:
+    app.kubernetes.io/part-of: c4-leaver-demo
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: c4-leaver-seed
+  labels:
+    app.kubernetes.io/part-of: c4-leaver-demo
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - secrets
+    verbs:
+      - create
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: c4-leaver-seed
+  labels:
+    app.kubernetes.io/part-of: c4-leaver-demo
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: c4-leaver-seed
+subjects:
+  - kind: ServiceAccount
+    name: c4-leaver-seed
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: c4-leaver-session
+  labels:
+    app.kubernetes.io/part-of: c4-leaver-demo
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: c4-leaver-check
+  labels:
+    app.kubernetes.io/part-of: c4-leaver-demo
+---
+# Events of a cluster-scoped object (the UserLifecycle) are not namespaced predictably, so the read is cluster-wide;
+# it is get/list only, and the Job filters by involvedObject in the query.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: c4-leaver-check
+  labels:
+    app.kubernetes.io/part-of: c4-leaver-demo
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - events
+    verbs:
+      - list
+  - apiGroups:
+      - identity.krateo.io
+    resources:
+      - userlifecycles
+    verbs:
+      - get
+      - list
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: c4-leaver-check
+  labels:
+    app.kubernetes.io/part-of: c4-leaver-demo
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: c4-leaver-check
+subjects:
+  - kind: ServiceAccount
+    name: c4-leaver-check
+    namespace: krateo-system

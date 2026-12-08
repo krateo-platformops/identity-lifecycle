@@ -1,0 +1,32 @@
+# The check Job's read access to the RoleBindings in the test namespace (names only are compared). It binds a
+# ServiceAccount subject, never a User, so the leaver step cannot match it.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: c4-leaver-check
+  namespace: c4-leaver-test
+  labels:
+    app.kubernetes.io/part-of: c4-leaver-demo
+rules:
+  - apiGroups:
+      - rbac.authorization.k8s.io
+    resources:
+      - rolebindings
+    verbs:
+      - list
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: c4-leaver-check
+  namespace: c4-leaver-test
+  labels:
+    app.kubernetes.io/part-of: c4-leaver-demo
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: c4-leaver-check
+subjects:
+  - kind: ServiceAccount
+    name: c4-leaver-check
+    namespace: krateo-system

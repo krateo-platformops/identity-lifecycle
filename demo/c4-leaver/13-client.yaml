@@ -1,0 +1,23 @@
+# The DEDICATED test client, never `portal`: public, password grant only, no redirect, no browser flow. It exists
+# so the session Job can open one session per user; it changes nothing for any other client.
+apiVersion: keycloak.ogen.krateo.io/v1
+kind: KeycloakClient
+metadata:
+  name: c4-leaver-test
+  namespace: krateo-system
+  labels:
+    app.kubernetes.io/part-of: c4-leaver-demo
+spec:
+  configurationRef:
+    name: keycloak-admin
+    namespace: krateo-system
+  realm: krateo
+  clientId: c4-leaver-test
+  name: C4 leaver demo test client
+  enabled: true
+  protocol: openid-connect
+  publicClient: true
+  standardFlowEnabled: false
+  implicitFlowEnabled: false
+  serviceAccountsEnabled: false
+  directAccessGrantsEnabled: true

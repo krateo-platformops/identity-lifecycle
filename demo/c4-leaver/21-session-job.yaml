@@ -1,0 +1,70 @@
+# Opens ONE session per user (password grant on the dedicated test client), and prints only
+# "session opened for <user>". The passwords are mounted from the Secrets; tokens are discarded unread.
+# KC_URL_PLACEHOLDER: Keycloak as this pod reaches it (run.sh fills it from KC_INTERNAL_URL).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: c4-leaver-session
+  namespace: krateo-system
+  labels:
+    app.kubernetes.io/part-of: c4-leaver-demo
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/part-of: c4-leaver-demo
+    spec:
+      restartPolicy: Never
+      serviceAccountName: c4-leaver-session
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: session
+          image: python:3.13-alpine
+          command:
+            - python3
+            - -I
+            - -u
+            - /scripts/session.py
+          env:
+            - name: PYTHONDONTWRITEBYTECODE
+              value: "1"
+            - name: KC_URL
+              value: KC_URL_PLACEHOLDER
+            - name: REALM
+              value: krateo
+            - name: CLIENT_ID
+              value: c4-leaver-test
+            - name: USERS
+              value: c4-leaver-target=/secrets/target/password,c4-leaver-control=/secrets/control/password
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: scripts
+              mountPath: /scripts
+              readOnly: true
+            - name: target
+              mountPath: /secrets/target
+              readOnly: true
+            - name: control
+              mountPath: /secrets/control
+              readOnly: true
+      volumes:
+        - name: scripts
+          configMap:
+            name: c4-leaver-scripts
+        - name: target
+          secret:
+            secretName: c4-leaver-target-user
+        - name: control
+          secret:
+            secretName: c4-leaver-control-user

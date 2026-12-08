@@ -1,0 +1,37 @@
+# One RoleBinding per user, in the test namespace, to the built-in `view` ClusterRole. The subject is the form
+# identity-lifecycle 0.6.3 matches on: an RBAC `User` subject whose name is spec.username
+# (bindsUser in internal/controllers/userlifecycle/userlifecycle.go). The identity.krateo.io/user label is the
+# second form it matches; it is set too so a UserLifecycle without targetNamespaces would still find it.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: c4-leaver-target
+  namespace: c4-leaver-test
+  labels:
+    app.kubernetes.io/part-of: c4-leaver-demo
+    identity.krateo.io/user: c4-leaver-target
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: view
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: User
+    name: c4-leaver-target
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: c4-leaver-control
+  namespace: c4-leaver-test
+  labels:
+    app.kubernetes.io/part-of: c4-leaver-demo
+    identity.krateo.io/user: c4-leaver-control
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: view
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: User
+    name: c4-leaver-control

@@ -1,0 +1,8 @@
+# The dedicated test namespace: the only place the demo's RoleBindings live, and the only namespace the
+# UserLifecycle scans (spec.targetNamespaces). Deleted whole at cleanup.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: c4-leaver-test
+  labels:
+    app.kubernetes.io/part-of: c4-leaver-demo
