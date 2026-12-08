@@ -494,6 +494,7 @@ fi
 
 step "cleanup via run.sh, then verify in Keycloak itself"
 RS cleanup 2>&1 | tee $OUT/cleanup.log; [ "${PIPESTATUS[0]}" = 0 ] && pass "run.sh cleanup (both KeycloakUser CRs gone)" || fail "run.sh cleanup"
+grep -q "protected objects unchanged: 2 of 2 recorded" $OUT/cleanup.log && pass "cleanup verified all 2 protected objects (persona-control and the keycloak-admin Configuration)" || fail "cleanup did not verify 2 of 2 protected objects"
 assert_planted "after cleanup"
 IDS=$(kc -n krateo-system get secret identity-lifecycle-idp -o jsonpath='{.data.clientSecret}' | base64 -d)
 ATOK=$(curl -sf http://localhost:18080/realms/krateo/protocol/openid-connect/token -d grant_type=client_credentials -d client_id=identity-lifecycle --data-urlencode "client_secret=$IDS" | jq -r .access_token)

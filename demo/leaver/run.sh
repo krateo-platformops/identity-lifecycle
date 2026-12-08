@@ -147,15 +147,16 @@ protected_snapshot() {
     | jq -r --arg p "$PART_OF" '.items[] | select((.metadata.labels["app.kubernetes.io/part-of"] // "") != $p) | "\(.kind) \(.metadata.name) \(.metadata.uid)"'
 }
 assert_protected() {
-  local kind name uid res cur n=0 bad=0 names=""
+  local kind name uid res cur n=0 bad=0 names="" total=0 rec
   while read -r kind name uid; do
     [ -n "$name" ] || continue
     if [ "$kind" = KeycloakUser ]; then res=$KU; else res=$KUC; fi
     cur=$(kn get "$res" "$name" -o jsonpath='{.metadata.uid}' 2>/dev/null || true)
     if [ "$cur" = "$uid" ]; then n=$((n+1)); names="$names $name"; else echo "PROTECTED OBJECT CHANGED: $kind/$name (uid differs or object is gone)" >&2; bad=1; fi
-  done < <(kn get $CM $RUN_CM -o jsonpath='{.data.protected}' 2>/dev/null || true)
-  echo "protected objects unchanged: $n (names:$names )"
-  [ "$bad" = 0 ]
+    total=$((total+1))
+  done < <(rec=$(kn get $CM $RUN_CM -o jsonpath='{.data.protected}' 2>/dev/null || true); printf '%s\n' "$rec")
+  echo "protected objects unchanged: $n of $total recorded (names:$names )"
+  [ "$bad" = 0 ] && [ "$n" = "$total" ]
 }
 guard_username() { # the UserLifecycle's username must not be any protected user's username
   kn get $KU -o json | jq -e --arg u "$UL_USER" --arg p "$PART_OF" \
