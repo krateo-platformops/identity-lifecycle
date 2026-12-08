@@ -135,7 +135,7 @@ echo "Keycloak default image of chart keycloak-operator $KCCHARTV: $KCIMG" | tee
 OPDEP=deploy/keycloak-operator
 kc -n keycloak-system rollout status $OPDEP --timeout=600s >/dev/null && pass "keycloak operator Ready" || { fail "operator not Ready"; kc -n keycloak-system get pods; exit 1; }
 hm install keycloak ./keycloak-$KCCHARTV.tgz -n keycloak-system \
-  --set keycloak.hostname=$KC_URL --set keycloak.ingress.enabled=false \
+  --set keycloak.hostname=https://keycloak.example.com --set keycloak.ingress.enabled=false \
   --set db.provider=external --set db.host=keycloak-postgres --set db.secret.create=false --set db.secret.name=keycloak-db > $WK/kc.log 2>&1 \
   && pass "keycloak chart $KCCHARTV" || { fail "keycloak chart"; tail -20 $WK/kc.log; exit 1; }
 waitfor 240 kc -n keycloak-system wait --for=condition=Ready keycloak/keycloak --timeout=5s && pass "Keycloak CR Ready" || { fail "Keycloak not Ready"; kc -n keycloak-system get pods,keycloak; exit 1; }
