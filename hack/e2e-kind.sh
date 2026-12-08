@@ -12,15 +12,19 @@
 # Checks:
 #   - the chart installs and the controller runs with only the RBAC it declares: Secret
 #     `get` in the one declared namespace, no cluster-wide Secret access;
-#   - deactivating a user disables the account at Keycloak and deletes the RoleBinding
-#     bound to the user, while a control binding for another user is untouched;
+#   - deactivating a user disables the account at Keycloak, ends the user's sessions (one is
+#     opened first, so the count goes 1 -> 0), deletes the RoleBinding and the identity custom
+#     resource bound to the user, and records the Kubernetes Events of the audit trail
+#     (IdentityProviderUserDisabled, BackChannelLogoutFired, GrantRevoked, IdentityDeprovisioned);
+#     a control user (account, session, RoleBinding, identity resource) is untouched and has no event;
 #   - the controller logs no Forbidden.
 # Secrets are generated per run, live only in variables and in the kind cluster, and are
 # never printed.
 set -uo pipefail
 VERSION="${1:?chart version}"
 : "${KUBECONFIG:?point KUBECONFIG at a disposable kind cluster}"
-KC_IMAGE="quay.io/keycloak/keycloak:26.0"
+# Overridable: run it with the Keycloak version the target environment runs.
+KC_IMAGE="${KC_IMAGE:-quay.io/keycloak/keycloak:26.0}"
 # How long Keycloak may take to become ready. It is the Deployment's progressDeadlineSeconds
 # too: `rollout status` gives up at the deadline (default 600s) whatever its own --timeout.
 KC_READY_SECONDS="${KC_READY_SECONDS:-900}"
@@ -95,13 +99,51 @@ RM=$(A "$KC/admin/realms/c4/clients?clientId=realm-management" | jq -r '.[0].id'
 ROLES=$(for r in manage-users view-users; do A "$KC/admin/realms/c4/clients/$RM/roles/$r"; done | jq -s -c .)
 A -X POST "$KC/admin/realms/c4/users/$SA/role-mappings/clients/$RM" -d "$ROLES"
 A -X POST "$KC/admin/realms/c4/users" -d "{\"username\":\"mario.rossi\",\"enabled\":true,\"email\":\"mario.rossi@example.invalid\",\"emailVerified\":true,\"firstName\":\"Mario\",\"lastName\":\"Rossi\",\"credentials\":[{\"type\":\"password\",\"value\":\"$UPW\",\"temporary\":false}]}"
-enabled() { local v; v=$(A "$KC/admin/realms/c4/users?username=mario.rossi&exact=true" | jq -r '.[0].enabled'); echo "${v:-<read failed>}"; }
-expect "$(enabled)" "true" "mario.rossi exists and is enabled"
+A -X POST "$KC/admin/realms/c4/users" -d "{\"username\":\"luigi.verdi\",\"enabled\":true,\"email\":\"luigi.verdi@example.invalid\",\"emailVerified\":true,\"firstName\":\"Luigi\",\"lastName\":\"Verdi\",\"credentials\":[{\"type\":\"password\",\"value\":\"$UPW\",\"temporary\":false}]}"
+# A public client that may sign users in with the password grant: the way the fixture opens a session.
+A -X POST "$KC/admin/realms/c4/clients" -d '{"clientId":"e2e-app","publicClient":true,"directAccessGrantsEnabled":true}'
+# A failed read prints <read failed>, never an empty string that would pass as "0".
+enabled() { local v; v=$(A "$KC/admin/realms/c4/users?username=$1&exact=true" | jq -r '.[0].enabled'); echo "${v:-<read failed>}"; }
+sessions() { local id n; id=$(A "$KC/admin/realms/c4/users?username=$1&exact=true" | jq -r '.[0].id') || { echo "<read failed>"; return; }
+  n=$(A "$KC/admin/realms/c4/users/$id/sessions" | jq 'length') && echo "$n" || echo "<read failed>"; }
+login() { curl -sf -o /dev/null "$KC/realms/c4/protocol/openid-connect/token" -d grant_type=password -d client_id=e2e-app -d "username=$1" --data-urlencode "password=$UPW"; }
+expect "$(enabled mario.rossi)" "true" "mario.rossi exists and is enabled"
+expect "$(enabled luigi.verdi)" "true" "luigi.verdi (control) exists and is enabled"
+login mario.rossi && login luigi.verdi
+expect "$(sessions mario.rossi)" "1" "mario.rossi has a session before deactivation"
+expect "$(sessions luigi.verdi)" "1" "luigi.verdi (control) has a session before deactivation"
 
 step "3. Grants to de-provision (and a control)"
 kubectl create ns tenant-a >/dev/null 2>&1
 for u in mario.rossi luigi.verdi; do
   kubectl -n tenant-a create rolebinding "view-${u%%.*}" --clusterrole=view --user="$u" >/dev/null
+done
+# An identity custom resource per user, the shape a service adapter owns: matched by the
+# identity.krateo.io/user label and deleted on deactivation.
+kubectl apply -f - >/dev/null <<EOF
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata: {name: grants.e2e.krateo.io}
+spec:
+  group: e2e.krateo.io
+  scope: Namespaced
+  names: {kind: Grant, listKind: GrantList, plural: grants, singular: grant}
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema: {type: object, x-kubernetes-preserve-unknown-fields: true}
+EOF
+kubectl wait --for=condition=Established crd/grants.e2e.krateo.io --timeout=60s >/dev/null
+for u in mario.rossi luigi.verdi; do
+  kubectl -n tenant-a apply -f - >/dev/null <<EOF
+apiVersion: e2e.krateo.io/v1alpha1
+kind: Grant
+metadata:
+  name: ${u%%.*}
+  labels: {identity.krateo.io/user: $u}
+EOF
 done
 kubectl create ns krateo-system >/dev/null 2>&1
 kubectl -n krateo-system create secret generic identity-lifecycle-idp --from-literal=clientSecret="$CS" >/dev/null
@@ -114,8 +156,19 @@ if helm show chart "${CRDS_REF[@]}" >/dev/null 2>&1; then
 else
   echo "NOTE  no identity-lifecycle-crds $VERSION published (a release before the CRD chart): the CRD comes from the main chart's crds/"
 fi
+cat > "$W/values.yaml" <<EOF
+identityProvider:
+  secretNamespaces:
+    - krateo-system
+controller:
+  pollInterval: 15s
+identityResources:
+  - apiGroup: e2e.krateo.io
+    resources:
+      - grants
+EOF
 helm install il oci://ghcr.io/krateo-platformops/charts/identity-lifecycle --version "$VERSION" -n krateo-system \
-  --set 'identityProvider.secretNamespaces={krateo-system}' --set controller.pollInterval=15s --wait --timeout 5m > "$W/h.log" 2>&1 \
+  -f "$W/values.yaml" --wait --timeout 5m > "$W/h.log" 2>&1 \
   && pass "chart $VERSION installed" || { fail "chart install"; cat "$W/h.log"; diagnose; exit 1; }
 SAU=system:serviceaccount:krateo-system:identity-lifecycle-controller
 expect "$(kubectl auth can-i get secrets -n krateo-system --as $SAU)" "yes" "controller may get secrets in krateo-system"
@@ -131,6 +184,8 @@ spec:
   username: mario.rossi
   state: Deactivated
   targetNamespaces: [tenant-a]
+  identityResources:
+    - {group: e2e.krateo.io, version: v1alpha1, resource: grants, namespace: tenant-a}
   identityProvider:
     type: keycloak
     baseURL: http://keycloak.idp.svc:8080
@@ -141,9 +196,22 @@ EOF
 waitFor 120 sh -c '[ "$(kubectl get userlifecycle mario-rossi -o jsonpath={.status.phase})" = Deprovisioned ]' \
   && pass "UserLifecycle reached Deprovisioned" \
   || fail "UserLifecycle phase: $(kubectl get userlifecycle mario-rossi -o jsonpath='{.status.phase} {.status.conditions[*].message}')"
-expect "$(enabled)" "false" "Keycloak account disabled"
+expect "$(enabled mario.rossi)" "false" "Keycloak account disabled"
+expect "$(enabled luigi.verdi)" "true" "control account (luigi) still enabled"
+expect "$(sessions mario.rossi)" "0" "mario's sessions ended (1 -> 0)"
+expect "$(sessions luigi.verdi)" "1" "control session (luigi) still present"
 expect "$(kubectl -n tenant-a get rolebinding view-mario -o name 2>/dev/null)" "" "mario's RoleBinding deleted"
 expect "$(kubectl -n tenant-a get rolebinding view-luigi -o name 2>/dev/null)" "rolebinding.rbac.authorization.k8s.io/view-luigi" "control RoleBinding (luigi) untouched"
+expect "$(kubectl -n tenant-a get grants.e2e.krateo.io mario -o name 2>/dev/null)" "" "mario's identity resource deleted"
+expect "$(kubectl -n tenant-a get grants.e2e.krateo.io luigi -o name 2>/dev/null)" "grant.e2e.krateo.io/luigi" "control identity resource (luigi) untouched"
+# The audit trail the controller keeps in the cluster: one Kubernetes Event per step, on the
+# UserLifecycle (userlifecycle.go reason constants). Its OTLP AuditEvent plane is off unless
+# OTEL_ENABLED is set, so it is not checked here.
+EV="$(kubectl get events -A --field-selector involvedObject.kind=UserLifecycle,involvedObject.name=mario-rossi -o jsonpath='{range .items[*]}{.reason}{"\t"}{.message}{"\n"}{end}' 2>&1)"
+for r in IdentityProviderUserDisabled BackChannelLogoutFired GrantRevoked IdentityDeprovisioned; do
+  expect "$(printf '%s\n' "$EV" | cut -f1 | grep -cx "$r" | tr -d ' ')" "1" "audit event $r emitted for mario-rossi"
+done
+expect "$(printf '%s\n' "$EV" | grep -c luigi)" "0" "no audit event names the control user (luigi)"
 expect "$(kubectl get userlifecycle mario-rossi -o jsonpath='{.status.sessionsRevocation}')" "Revoked" "sessions revocation reported Revoked"
 # The chart names the Deployment identity-lifecycle-controller, whatever the release name.
 # A missing Deployment or unreadable logs fail the check rather than count as zero.
