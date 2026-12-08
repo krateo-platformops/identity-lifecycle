@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# CI rehearsal of the C4 leaver demo on a throwaway kind cluster. Installs the demo's stack at its versions
+# CI rehearsal of the leaver demo on a throwaway kind cluster. Installs the demo's stack at its versions
 # (Keycloak 26.6.3 via the keycloak chart 0.4.2, keycloak-config-kog 0.16.0, oasgen-provider 0.98.0,
 # krateo-keycloak-realm 0.7.5 with the identity-lifecycle client, identity-lifecycle 0.6.3 with OTLP export to a
 # file-sink collector), then runs the demo's own run.sh end to end: apply, session, check-before, leave,
@@ -13,7 +13,7 @@
 # here prints one. The stack install follows krateo-blueprints/keycloak-provider-kog demo/stepup-ladder-krateo.
 set -uo pipefail
 DEMO=$(cd "$(dirname "$0")/.." && pwd)
-NAME=c4-leaver-rehearsal
+NAME=leaver-rehearsal
 # Env also: IDENTITY_ARM=1 lists a test identity resource (4 audit records) instead of the demo shape (3).
 OUT=$(mkdir -p "${OUT:-./out}" && cd "${OUT:-./out}" && pwd)
 WK=$(mktemp -d); KCFG=$(mktemp)
@@ -353,15 +353,15 @@ if IL_ROLE_PREFIX=nonexistent ./run.sh precheck >/dev/null 2>&1; then fail "prec
 ./run.sh precheck 2>&1 | tee $OUT/precheck.log; [ "${PIPESTATUS[0]}" = 0 ] && pass "precheck ok on this IL install" || fail "precheck"
 ./run.sh apply 2>&1 | tee $OUT/apply.log; [ "${PIPESTATUS[0]}" = 0 ] && pass "run.sh apply" || { fail "run.sh apply"; kc -n krateo-system get keycloakuser,keycloakclient -o wide; exit 1; }
 if [ "$IDARM" = 1 ]; then
-  for u in c4-leaver-target c4-leaver-control; do
-    kc -n c4-leaver-test apply -f - >/dev/null <<YAML
+  for u in leaver-target leaver-control; do
+    kc -n leaver-test apply -f - >/dev/null <<YAML
 apiVersion: e2e.krateo.io/v1alpha1
 kind: Grant
 metadata:
   name: $u
   labels:
     identity.krateo.io/user: $u
-    app.kubernetes.io/part-of: c4-leaver-demo
+    app.kubernetes.io/part-of: leaver-demo
 YAML
   done
 fi
@@ -376,9 +376,9 @@ audit_records() {
     | {t: (.timeUnixNano // ""), raw: tostring, a: ((.attributes // []) | map({(.key): (.value | to_entries[0].value)}) | add // {})}]'
 }
 kc_enabled() { # enabled flag of the target as Keycloak reports it (read with the reader client; CI shell only)
-  local sec tok; sec=$(kc -n krateo-system get secret c4-leaver-reader-client -o jsonpath='{.data.secret}' | base64 -d)
-  tok=$(curl -sf http://localhost:18080/realms/krateo/protocol/openid-connect/token -d grant_type=client_credentials -d client_id=c4-leaver-reader --data-urlencode "client_secret=$sec" | jq -r .access_token)
-  curl -sf -H "Authorization: Bearer $tok" "http://localhost:18080/admin/realms/krateo/users?username=c4-leaver-target&exact=true" | jq -r '.[0].enabled'
+  local sec tok; sec=$(kc -n krateo-system get secret leaver-reader-client -o jsonpath='{.data.secret}' | base64 -d)
+  tok=$(curl -sf http://localhost:18080/realms/krateo/protocol/openid-connect/token -d grant_type=client_credentials -d client_id=leaver-reader --data-urlencode "client_secret=$sec" | jq -r .access_token)
+  curl -sf -H "Authorization: Bearer $tok" "http://localhost:18080/admin/realms/krateo/users?username=leaver-target&exact=true" | jq -r '.[0].enabled'
 }
 kc -n keycloak-system port-forward svc/keycloak-service 18080:8080 >/dev/null 2>&1 & PF=$!
 waitfor 20 curl -sf -o /dev/null http://localhost:18080/realms/master
@@ -390,7 +390,7 @@ if [ "$CONFLICT" = 1 ]; then
     [ "$v" = true ] && { seen=1; break; }
     sleep 10
   done
-  echo "audit records for the target in this arm (informational): $(audit_records | jq '[.[] | select(.a["krateo.audit.affected_user.name"] == "c4-leaver-target")] | length')"
+  echo "audit records for the target in this arm (informational): $(audit_records | jq '[.[] | select(.a["krateo.audit.affected_user.name"] == "leaver-target")] | length')"
   [ -n "$seen" ] && pass "CONFLICT measured: keycloak-config-kog RE-ENABLED the deactivated target (enabled: true declared)" || fail "CONFLICT not observed: the target stayed disabled for 10 minutes"
 else
 ./run.sh check-after 2>&1 | tee $OUT/check-after.log; [ "${PIPESTATUS[0]}" = 0 ] && pass "check-after" || fail "check-after"
@@ -411,32 +411,32 @@ NREC_WAIT=3; [ "$IDARM" = 1 ] && NREC_WAIT=4
 AUD="[]"
 for _ in $(seq 1 30); do
   AUD="$(audit_records)"
-  [ "$(printf '%s' "$AUD" | jq '[.[] | select(.a["krateo.audit.affected_user.name"] == "c4-leaver-target")] | length' 2>/dev/null)" = ${NREC_WAIT:-3} ] && break
+  [ "$(printf '%s' "$AUD" | jq '[.[] | select(.a["krateo.audit.affected_user.name"] == "leaver-target")] | length' 2>/dev/null)" = ${NREC_WAIT:-3} ] && break
   sleep 2
 done
 printf '%s' "$AUD" | jq -r '.[] | "  action=\(.a["krateo.action"]) outcome=\(.a["krateo.audit.outcome"]) event.name=\(.a["event.name"])"' | tee $OUT/audit-actions.txt
 audit_expect() { if [ "$1" = "$2" ]; then pass "$3"; else fail "$3 (got '$1', want '$2')"; fi; }
 if [ "$IDARM" = 1 ]; then NREC=4; ACTS="deactivate.user revoke.binding revoke.identity session.logout"; else NREC=3; ACTS="deactivate.user revoke.binding session.logout"; fi
 echo "expectation: $NREC audit records ($ACTS)"
-audit_expect "$(printf '%s' "$AUD" | jq '[.[] | select(.a["krateo.audit.affected_user.name"] == "c4-leaver-target" and .a["event.name"] == "audit")] | length')" $NREC "OTLP: $NREC audit records for c4-leaver-target"
-audit_expect "$(printf '%s' "$AUD" | jq -r '[.[] | select(.a["krateo.audit.affected_user.name"] == "c4-leaver-target") | .a["krateo.action"]] | sort | join(" ")')" "$ACTS" "OTLP: the actions are $ACTS"
+audit_expect "$(printf '%s' "$AUD" | jq '[.[] | select(.a["krateo.audit.affected_user.name"] == "leaver-target" and .a["event.name"] == "audit")] | length')" $NREC "OTLP: $NREC audit records for leaver-target"
+audit_expect "$(printf '%s' "$AUD" | jq -r '[.[] | select(.a["krateo.audit.affected_user.name"] == "leaver-target") | .a["krateo.action"]] | sort | join(" ")')" "$ACTS" "OTLP: the actions are $ACTS"
 audit_expect "$(printf '%s' "$AUD" | jq length)" $NREC "OTLP: no other record ($NREC in all)"
 if [ "$IDARM" = 1 ]; then
-  audit_expect "$(kc -n c4-leaver-test get grants.e2e.krateo.io c4-leaver-target -o name 2>/dev/null)" "" "identity resource of the target deleted"
-  audit_expect "$(kc -n c4-leaver-test get grants.e2e.krateo.io c4-leaver-control -o name 2>/dev/null)" "grant.e2e.krateo.io/c4-leaver-control" "identity resource of the control untouched"
+  audit_expect "$(kc -n leaver-test get grants.e2e.krateo.io leaver-target -o name 2>/dev/null)" "" "identity resource of the target deleted"
+  audit_expect "$(kc -n leaver-test get grants.e2e.krateo.io leaver-control -o name 2>/dev/null)" "grant.e2e.krateo.io/leaver-control" "identity resource of the control untouched"
 fi
-audit_expect "$(printf '%s' "$AUD" | jq '[.[] | select(.raw | contains("c4-leaver-control"))] | length')" 0 "OTLP: no record names the control user"
-audit_expect "$(printf '%s' "$AUD" | jq -r '[.[] | select(.a["krateo.audit.affected_user.name"] == "c4-leaver-target") | .a["krateo.audit.cause_ref.uid"]] | unique | join(",")')" "$UL_UID" "OTLP: cause_ref.uid is the UserLifecycle uid from run.sh params"
+audit_expect "$(printf '%s' "$AUD" | jq '[.[] | select(.raw | contains("leaver-control"))] | length')" 0 "OTLP: no record names the control user"
+audit_expect "$(printf '%s' "$AUD" | jq -r '[.[] | select(.a["krateo.audit.affected_user.name"] == "leaver-target") | .a["krateo.audit.cause_ref.uid"]] | unique | join(",")')" "$UL_UID" "OTLP: cause_ref.uid is the UserLifecycle uid from run.sh params"
 
 fi
 if [ "$CONFLICT" != 1 ]; then
 step "KOG does not undo the leaver: the target stays disabled through at least two keycloak-config-kog poll intervals"
 # The poll interval is read from the user controller's own log: gaps between its observations of the target.
-kc -n krateo-system logs deploy/keycloak-config-kog-user-controller --tail=-1 2>/dev/null | grep '"c4-leaver-target"' | grep -o '"timestamp":"[^"]*"' | cut -d'"' -f4 > $OUT/kog-observe-times.txt
-echo "KOG user controller observations of c4-leaver-target so far: $(wc -l < $OUT/kog-observe-times.txt | tr -d ' ')"
+kc -n krateo-system logs deploy/keycloak-config-kog-user-controller --tail=-1 2>/dev/null | grep '"leaver-target"' | grep -o '"timestamp":"[^"]*"' | cut -d'"' -f4 > $OUT/kog-observe-times.txt
+echo "KOG user controller observations of leaver-target so far: $(wc -l < $OUT/kog-observe-times.txt | tr -d ' ')"
 sleep 420
-kc -n krateo-system logs deploy/keycloak-config-kog-user-controller --tail=-1 2>/dev/null | grep '"c4-leaver-target"' | grep -o '"timestamp":"[^"]*"' | cut -d'"' -f4 > $OUT/kog-observe-times.txt
-echo "observations of c4-leaver-target (UTC), from the controller log:"; cat $OUT/kog-observe-times.txt | tail -8
+kc -n krateo-system logs deploy/keycloak-config-kog-user-controller --tail=-1 2>/dev/null | grep '"leaver-target"' | grep -o '"timestamp":"[^"]*"' | cut -d'"' -f4 > $OUT/kog-observe-times.txt
+echo "observations of leaver-target (UTC), from the controller log:"; cat $OUT/kog-observe-times.txt | tail -8
 echo "first read (right after the leaver): $READ_A"
 READ_B="$(now) enabled=$(kc_enabled)"; echo "second read (7 minutes later):       $READ_B"
 case "$READ_A" in *enabled=false) pass "first read: target disabled";; *) fail "first read: $READ_A";; esac
@@ -448,17 +448,17 @@ step "cleanup via run.sh, then verify in Keycloak itself"
 ./run.sh cleanup 2>&1 | tee $OUT/cleanup.log; [ "${PIPESTATUS[0]}" = 0 ] && pass "run.sh cleanup (both KeycloakUser CRs gone)" || fail "run.sh cleanup"
 IDS=$(kc -n krateo-system get secret identity-lifecycle-idp -o jsonpath='{.data.clientSecret}' | base64 -d)
 ATOK=$(curl -sf http://localhost:18080/realms/krateo/protocol/openid-connect/token -d grant_type=client_credentials -d client_id=identity-lifecycle --data-urlencode "client_secret=$IDS" | jq -r .access_token)
-for u in c4-leaver-target c4-leaver-control; do
+for u in leaver-target leaver-control; do
   n=$(curl -sf -H "Authorization: Bearer $ATOK" "http://localhost:18080/admin/realms/krateo/users?username=$u&exact=true" | jq length)
   [ "$n" = 0 ] && pass "realm user $u is gone" || fail "realm user $u: count '$n'"
 done
 # The identity-lifecycle client may not list clients (no view-clients, by design), so the test client is checked by
 # asking for a token with it: a client that exists answers invalid_grant to a wrong password, one that is gone
 # answers invalid_client.
-cerr=$(curl -s http://localhost:18080/realms/krateo/protocol/openid-connect/token -d grant_type=password -d client_id=c4-leaver-test -d username=c4-leaver-target -d password=wrong | jq -r .error)
-[ "$cerr" = invalid_client ] && pass "test client c4-leaver-test is gone (token request: $cerr)" || fail "test client c4-leaver-test: token request answered '$cerr'"
-cerr=$(curl -s http://localhost:18080/realms/krateo/protocol/openid-connect/token -d grant_type=client_credentials -d client_id=c4-leaver-reader -d client_secret=wrong | jq -r .error)
-[ "$cerr" = invalid_client ] && pass "reader client c4-leaver-reader is gone (token request: $cerr)" || fail "reader client: token request answered '$cerr'"
+cerr=$(curl -s http://localhost:18080/realms/krateo/protocol/openid-connect/token -d grant_type=password -d client_id=leaver-test -d username=leaver-target -d password=wrong | jq -r .error)
+[ "$cerr" = invalid_client ] && pass "test client leaver-test is gone (token request: $cerr)" || fail "test client leaver-test: token request answered '$cerr'"
+cerr=$(curl -s http://localhost:18080/realms/krateo/protocol/openid-connect/token -d grant_type=client_credentials -d client_id=leaver-reader -d client_secret=wrong | jq -r .error)
+[ "$cerr" = invalid_client ] && pass "reader client leaver-reader is gone (token request: $cerr)" || fail "reader client: token request answered '$cerr'"
 kill $PF 2>/dev/null
 echo "SUMMARY FAILS=$FAILS $(now)"
 exit $FAILS

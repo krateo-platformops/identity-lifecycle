@@ -5,11 +5,11 @@
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: c4-leaver-target
-  namespace: c4-leaver-test
+  name: leaver-target
+  namespace: leaver-test
   labels:
-    app.kubernetes.io/part-of: c4-leaver-demo
-    identity.krateo.io/user: c4-leaver-target
+    app.kubernetes.io/part-of: leaver-demo
+    identity.krateo.io/user: leaver-target
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
@@ -17,16 +17,16 @@ roleRef:
 subjects:
   - apiGroup: rbac.authorization.k8s.io
     kind: User
-    name: c4-leaver-target
+    name: leaver-target
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: c4-leaver-control
-  namespace: c4-leaver-test
+  name: leaver-control
+  namespace: leaver-test
   labels:
-    app.kubernetes.io/part-of: c4-leaver-demo
-    identity.krateo.io/user: c4-leaver-control
+    app.kubernetes.io/part-of: leaver-demo
+    identity.krateo.io/user: leaver-control
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
@@ -34,4 +34,4 @@ roleRef:
 subjects:
   - apiGroup: rbac.authorization.k8s.io
     kind: User
-    name: c4-leaver-control
+    name: leaver-control

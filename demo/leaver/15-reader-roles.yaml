@@ -3,16 +3,16 @@
 apiVersion: keycloak.ogen.krateo.io/v1
 kind: KeycloakServiceAccountRoleMapping
 metadata:
-  name: c4-leaver-reader-roles
+  name: leaver-reader-roles
   namespace: krateo-system
   labels:
-    app.kubernetes.io/part-of: c4-leaver-demo
+    app.kubernetes.io/part-of: leaver-demo
 spec:
   configurationRef:
     name: keycloak-admin
     namespace: krateo-system
   realm: krateo
-  clientId: c4-leaver-reader
+  clientId: leaver-reader
   roleClientId: realm-management
   roles:
     - view-users

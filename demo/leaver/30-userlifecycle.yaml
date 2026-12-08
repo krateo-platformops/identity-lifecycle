@@ -11,14 +11,14 @@
 apiVersion: identity.krateo.io/v1alpha1
 kind: UserLifecycle
 metadata:
-  name: c4-leaver-target
+  name: leaver-target
   labels:
-    app.kubernetes.io/part-of: c4-leaver-demo
+    app.kubernetes.io/part-of: leaver-demo
 spec:
-  username: c4-leaver-target
+  username: leaver-target
   state: Deactivated
   targetNamespaces:
-    - c4-leaver-test
+    - leaver-test
   identityProvider:
     type: keycloak
     baseURL: IDP_BASE_URL_PLACEHOLDER

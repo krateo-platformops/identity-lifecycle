@@ -3,17 +3,17 @@
 apiVersion: keycloak.ogen.krateo.io/v1
 kind: KeycloakClient
 metadata:
-  name: c4-leaver-test
+  name: leaver-test
   namespace: krateo-system
   labels:
-    app.kubernetes.io/part-of: c4-leaver-demo
+    app.kubernetes.io/part-of: leaver-demo
 spec:
   configurationRef:
     name: keycloak-admin
     namespace: krateo-system
   realm: krateo
-  clientId: c4-leaver-test
-  name: C4 leaver demo test client
+  clientId: leaver-test
+  name: leaver demo test client
   enabled: true
   protocol: openid-connect
   publicClient: true

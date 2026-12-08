@@ -5,17 +5,17 @@
 apiVersion: keycloak.ogen.krateo.io/v1
 kind: KeycloakClient
 metadata:
-  name: c4-leaver-reader
+  name: leaver-reader
   namespace: krateo-system
   labels:
-    app.kubernetes.io/part-of: c4-leaver-demo
+    app.kubernetes.io/part-of: leaver-demo
 spec:
   configurationRef:
     name: keycloak-admin
     namespace: krateo-system
   realm: krateo
-  clientId: c4-leaver-reader
-  name: C4 leaver demo read-only checker
+  clientId: leaver-reader
+  name: leaver demo read-only checker
   enabled: true
   protocol: openid-connect
   publicClient: false
@@ -24,5 +24,5 @@ spec:
   directAccessGrantsEnabled: false
   serviceAccountsEnabled: true
   clientSecretRef:
-    name: c4-leaver-reader-client
+    name: leaver-reader-client
     key: secret

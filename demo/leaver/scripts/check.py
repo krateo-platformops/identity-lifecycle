@@ -1,4 +1,4 @@
-"""The in-cluster check of the C4 leaver demo. Prints booleans and counts only.
+"""The in-cluster check of the leaver demo. Prints booleans and counts only.
 
 MODE=before: baseline. Both users enabled, one session each, both RoleBindings present, no UserLifecycle
              event for either.
@@ -7,7 +7,7 @@ MODE=after:  the target is disabled, has 0 sessions, no RoleBinding and the audi
              only when the UserLifecycle lists an identity resource, EXPECT_IDENTITY=1); the control is untouched
              (enabled, 1 session, RoleBinding present, no event).
 
-Keycloak is read with the demo's own read-only client c4-leaver-reader (client_credentials, its secret mounted
+Keycloak is read with the demo's own read-only client leaver-reader (client_credentials, its secret mounted
 read-only; its service account holds realm-management view-users only), GET requests only. The Kubernetes side is read with this pod's ServiceAccount (events, UserLifecycles, the
 RoleBindings of the test namespace). A read that fails prints "<read failed>" and fails the check: it is never
 reported as 0 or false.

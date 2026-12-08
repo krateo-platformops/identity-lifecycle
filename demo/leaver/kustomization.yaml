@@ -6,7 +6,7 @@ namespace: krateo-system
 resources:
   - rbac.yaml
 configMapGenerator:
-  - name: c4-leaver-scripts
+  - name: leaver-scripts
     files:
       - scripts/seed.py
       - scripts/session.py
@@ -14,4 +14,4 @@ configMapGenerator:
     options:
       disableNameSuffixHash: true
       labels:
-        app.kubernetes.io/part-of: c4-leaver-demo
+        app.kubernetes.io/part-of: leaver-demo

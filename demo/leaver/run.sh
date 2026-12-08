@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# C4 (JML leaver) demo runbook driver. Every kubectl call honours KUBECONFIG / --context as usual; nothing here
+# JML leaver demo runbook driver. Every kubectl call honours KUBECONFIG / --context as usual; nothing here
 # reads or prints a Secret value. The credentials exist only inside the cluster.
 #
 #   set -a; . ./demo.env; set +a        # the demo's Keycloak inputs (edit KC_INTERNAL_URL if pods reach it elsewhere)
@@ -27,14 +27,14 @@ cd "$(dirname "$0")"
 NS="${NS:-krateo-system}"
 WAIT="${WAIT:-5m}"
 K=(kubectl -n "$NS")
-LABEL=app.kubernetes.io/part-of=c4-leaver-demo
-RUN_CM=c4-leaver-run
+LABEL=app.kubernetes.io/part-of=leaver-demo
+RUN_CM=leaver-run
 # Named access uses the fully qualified Kind/name form: `kubectl <verb> keycloakuser <name>` was refused by the
 # rehearsal cluster with "you must specify only one resource".
 KU=keycloakuser.keycloak.ogen.krateo.io
 KCL=keycloakclient.keycloak.ogen.krateo.io
 KSARM=keycloakserviceaccountrolemapping.keycloak.ogen.krateo.io
-UL=userlifecycle.identity.krateo.io/c4-leaver-target
+UL=userlifecycle.identity.krateo.io/leaver-target
 
 need_kc() {
   : "${KC_INTERNAL_URL:?set KC_INTERNAL_URL to the in-cluster Keycloak URL}"
@@ -97,25 +97,25 @@ apply() {
   echo "== scripts and RBAC"; "${K[@]}" apply -k .
   kubectl apply -f 10-test-namespace-rbac.yaml
   echo "== secrets, generated inside the cluster (names only are printed)"
-  run_job c4-leaver-seed 20-seed-job.yaml
+  run_job leaver-seed 20-seed-job.yaml
   echo "== test client and read-only reader client (with its view-users mapping), then the two users"
   "${K[@]}" apply -f 13-client.yaml -f 14-reader.yaml
-  ready keycloakclient c4-leaver-test c4-leaver-reader
+  ready keycloakclient leaver-test leaver-reader
   "${K[@]}" apply -f 15-reader-roles.yaml
-  ready keycloakserviceaccountrolemapping c4-leaver-reader-roles
+  ready keycloakserviceaccountrolemapping leaver-reader-roles
   CREATE_ENABLED=1 subst 12-users.yaml | "${K[@]}" apply -f -
-  ready keycloakuser c4-leaver-target c4-leaver-control
+  ready keycloakuser leaver-target leaver-control
   echo "== release the users' enabled field to identity-lifecycle (re-apply without it)"
   subst 12-users.yaml | "${K[@]}" apply -f -
-  ready keycloakuser c4-leaver-target c4-leaver-control
+  ready keycloakuser leaver-target leaver-control
   echo "== RoleBindings"
   kubectl apply -f 11-rolebindings.yaml
   echo "== CRs"; "${K[@]}" get keycloakuser,keycloakclient,keycloakserviceaccountrolemapping -l "$LABEL"
 }
 
-session() { need_kc; run_job c4-leaver-session 21-session-job.yaml; }
+session() { need_kc; run_job leaver-session 21-session-job.yaml; }
 
-check() { need_kc; MODE=$1 run_job "c4-leaver-check-$1" 40-check-job.yaml; }
+check() { need_kc; MODE=$1 run_job "leaver-check-$1" 40-check-job.yaml; }
 
 leave() {
   need_kc; precheck
@@ -128,7 +128,7 @@ leave() {
     --from-literal=issuer="${KC_ISSUER:-<not set>}" --from-literal=identity_resource="${IDENTITY_RESOURCE:-<none>}" \
     --dry-run=client -o yaml | "${K[@]}" label --local -f - "$LABEL" -o yaml | "${K[@]}" apply -f -
   echo "t0=$t0"
-  echo "== leaver step: UserLifecycle for c4-leaver-target"
+  echo "== leaver step: UserLifecycle for leaver-target"
   subst 30-userlifecycle.yaml | kubectl apply -f -
   echo "ul_uid=$(kubectl get $UL -o jsonpath='{.metadata.uid}')"
   for _ in $(seq 1 60); do
@@ -139,8 +139,8 @@ leave() {
 }
 
 params() {
-  echo "user=c4-leaver-target"
-  echo "control=c4-leaver-control"
+  echo "user=leaver-target"
+  echo "control=leaver-control"
   echo "ul_uid=$(kubectl get $UL -o jsonpath='{.metadata.uid}')"
   local k
   for k in t0 keycloak_base_url issuer identityProvider_baseURL identityProvider_realm identityProvider_clientID identityProvider_clientSecretRef identity_resource; do
@@ -150,24 +150,24 @@ params() {
 
 cleanup() {
   echo "== Jobs"
-  "${K[@]}" delete job c4-leaver-seed c4-leaver-session c4-leaver-check-before c4-leaver-check-after --ignore-not-found --wait=true
+  "${K[@]}" delete job leaver-seed leaver-session leaver-check-before leaver-check-after --ignore-not-found --wait=true
   echo "== the UserLifecycle"
   kubectl delete $UL --ignore-not-found
   echo "== the KeycloakUser CRs (default deletion policy: the realm users go)"
-  "${K[@]}" delete $KU/c4-leaver-target $KU/c4-leaver-control --ignore-not-found --wait=true --timeout="$WAIT"
+  "${K[@]}" delete $KU/leaver-target $KU/leaver-control --ignore-not-found --wait=true --timeout="$WAIT"
   echo "== the reader's role mapping, then the reader client and the test client"
-  "${K[@]}" delete $KSARM/c4-leaver-reader-roles --ignore-not-found --wait=true --timeout="$WAIT"
-  "${K[@]}" delete $KCL/c4-leaver-reader $KCL/c4-leaver-test --ignore-not-found --wait=true --timeout="$WAIT"
+  "${K[@]}" delete $KSARM/leaver-reader-roles --ignore-not-found --wait=true --timeout="$WAIT"
+  "${K[@]}" delete $KCL/leaver-reader $KCL/leaver-test --ignore-not-found --wait=true --timeout="$WAIT"
   echo "== the test namespace (its RoleBindings and Role go with it)"
-  kubectl delete namespace c4-leaver-test --ignore-not-found --wait=true
+  kubectl delete namespace leaver-test --ignore-not-found --wait=true
   echo "== Secrets, by name"
-  "${K[@]}" delete secret c4-leaver-target-user c4-leaver-control-user c4-leaver-reader-client --ignore-not-found
+  "${K[@]}" delete secret leaver-target-user leaver-control-user leaver-reader-client --ignore-not-found
   echo "== the static parts and the run ConfigMap"
   "${K[@]}" delete configmap "$RUN_CM" --ignore-not-found
   "${K[@]}" delete -k . --ignore-not-found
   echo "== verify: both KeycloakUser CRs gone (their finalizer deleted the realm users)"
   local rc=0 out
-  for u in c4-leaver-target c4-leaver-control; do
+  for u in leaver-target leaver-control; do
     out=$("${K[@]}" get "$KU/$u" 2>&1 || true)
     case "$out" in
       *"not found"*) echo "gone     keycloakuser/$u" ;;

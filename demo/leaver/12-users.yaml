@@ -7,51 +7,51 @@
 apiVersion: keycloak.ogen.krateo.io/v1
 kind: KeycloakUser
 metadata:
-  name: c4-leaver-target
+  name: leaver-target
   namespace: krateo-system
   labels:
-    app.kubernetes.io/part-of: c4-leaver-demo
+    app.kubernetes.io/part-of: leaver-demo
 spec:
   configurationRef:
     name: keycloak-admin
     namespace: krateo-system
   realm: krateo
-  username: c4-leaver-target
+  username: leaver-target
   ENABLED_PLACEHOLDER
   emailVerified: true
   firstName: Leaver
   lastName: Target
-  email: c4-leaver-target@example.invalid
+  email: leaver-target@example.invalid
   requiredActions: []
   credentials:
     - type: password
       temporary: false
       valueSecretRef:
-        name: c4-leaver-target-user
+        name: leaver-target-user
         key: password
 ---
 apiVersion: keycloak.ogen.krateo.io/v1
 kind: KeycloakUser
 metadata:
-  name: c4-leaver-control
+  name: leaver-control
   namespace: krateo-system
   labels:
-    app.kubernetes.io/part-of: c4-leaver-demo
+    app.kubernetes.io/part-of: leaver-demo
 spec:
   configurationRef:
     name: keycloak-admin
     namespace: krateo-system
   realm: krateo
-  username: c4-leaver-control
+  username: leaver-control
   ENABLED_PLACEHOLDER
   emailVerified: true
   firstName: Leaver
   lastName: Control
-  email: c4-leaver-control@example.invalid
+  email: leaver-control@example.invalid
   requiredActions: []
   credentials:
     - type: password
       temporary: false
       valueSecretRef:
-        name: c4-leaver-control-user
+        name: leaver-control-user
         key: password

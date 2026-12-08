@@ -4,19 +4,19 @@
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: c4-leaver-session
+  name: leaver-session
   namespace: krateo-system
   labels:
-    app.kubernetes.io/part-of: c4-leaver-demo
+    app.kubernetes.io/part-of: leaver-demo
 spec:
   backoffLimit: 0
   template:
     metadata:
       labels:
-        app.kubernetes.io/part-of: c4-leaver-demo
+        app.kubernetes.io/part-of: leaver-demo
     spec:
       restartPolicy: Never
-      serviceAccountName: c4-leaver-session
+      serviceAccountName: leaver-session
       automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
@@ -39,9 +39,9 @@ spec:
             - name: REALM
               value: krateo
             - name: CLIENT_ID
-              value: c4-leaver-test
+              value: leaver-test
             - name: USERS
-              value: c4-leaver-target=/secrets/target/password,c4-leaver-control=/secrets/control/password
+              value: leaver-target=/secrets/target/password,leaver-control=/secrets/control/password
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -61,10 +61,10 @@ spec:
       volumes:
         - name: scripts
           configMap:
-            name: c4-leaver-scripts
+            name: leaver-scripts
         - name: target
           secret:
-            secretName: c4-leaver-target-user
+            secretName: leaver-target-user
         - name: control
           secret:
-            secretName: c4-leaver-control-user
+            secretName: leaver-control-user

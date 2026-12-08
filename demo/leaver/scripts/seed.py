@@ -25,7 +25,7 @@ def create_secret(name, key):
     body = {
         "apiVersion": "v1",
         "kind": "Secret",
-        "metadata": {"name": name, "labels": {"app.kubernetes.io/part-of": "c4-leaver-demo"}},
+        "metadata": {"name": name, "labels": {"app.kubernetes.io/part-of": "leaver-demo"}},
         "type": "Opaque",
         "data": {key: base64.b64encode((secrets.token_urlsafe(24) + "Aa1!").encode()).decode()},
     }
@@ -46,6 +46,6 @@ def create_secret(name, key):
             sys.exit(1)
 
 
-create_secret("c4-leaver-target-user", "password")
-create_secret("c4-leaver-control-user", "password")
-create_secret("c4-leaver-reader-client", "secret")
+create_secret("leaver-target-user", "password")
+create_secret("leaver-control-user", "password")
+create_secret("leaver-reader-client", "secret")

@@ -1,17 +1,18 @@
-# C4 demo: JML leaver reconcile
+# Demo: JML leaver reconcile
 
 Shows that deactivating a user through a `UserLifecycle` shuts the user out everywhere, while a second user
 (the control) is untouched. Two disposable users, a target and a control, are created, each gets one Keycloak
 session and one RoleBinding; the leaver step is applied to the target only; an in-cluster Job then checks both.
 Everything is fake data, in-cluster, and removed by `./run.sh cleanup`.
 
-Written for, and rehearsed in CI (`.github/workflows/demo-c4-leaver.yaml`, `ci/rehearse.sh`) against:
+Written for, and rehearsed in CI (`.github/workflows/demo-leaver.yaml`, `ci/rehearse.sh`) against:
 
 | component | version |
 |---|---|
 | identity-lifecycle | 0.6.3 |
 | keycloak-config-kog | 0.16.0 (oasgen-provider / rest-dynamic-controller 0.98.0) |
 | Keycloak | 26.6.3 |
+| keycloak-config-kog (next installer tag) | 0.17.2 with oasgen-provider still 0.98.0; rehearsed as its own arm (it requires firstName, lastName and email on users, which are set; CRs measured about 2.5 minutes un-Ready per edit, so CI waits 12 minutes) |
 | krateo-keycloak-realm | 0.7.2 (demo's version; realm `krateo`, `identityLifecycle.enabled`); also rehearsed at 0.7.5 |
 
 Demo's identity-lifecycle version (0.6.3) is set by a per-component override in the Installer CR's `components`, not
@@ -19,22 +20,22 @@ by main's pins file (0.7.2): read the CR, not the pins.
 
 Not part of any release. It is read by hand and run by `run.sh`; nothing in it is installed by a chart.
 
-## What gets created (all labelled `app.kubernetes.io/part-of=c4-leaver-demo`)
+## What gets created (all labelled `app.kubernetes.io/part-of=leaver-demo`)
 
 | object | where |
 |---|---|
-| Namespace `c4-leaver-test` (the only namespace the UserLifecycle scans) | cluster |
-| Role + RoleBinding `c4-leaver-check` (read RoleBindings of the test namespace) | `c4-leaver-test` |
-| RoleBindings `c4-leaver-target`, `c4-leaver-control` (built-in `view`, `User` subject) | `c4-leaver-test` |
-| KeycloakUser `c4-leaver-target`, `c4-leaver-control` (default deletion policy) | `krateo-system` |
-| KeycloakClient `c4-leaver-test` (public, password grant only; never `portal`) | `krateo-system` |
-| KeycloakClient `c4-leaver-reader` (confidential, service account only) and KeycloakServiceAccountRoleMapping `c4-leaver-reader-roles` (exactly realm-management `view-users`) | `krateo-system` |
-| Secrets `c4-leaver-target-user`, `c4-leaver-control-user` (key `password`), `c4-leaver-reader-client` (key `secret`), all generated in-cluster | `krateo-system` |
-| ConfigMap `c4-leaver-scripts`, ConfigMap `c4-leaver-run` (holds `t0`) | `krateo-system` |
-| ServiceAccounts `c4-leaver-seed`, `c4-leaver-session`, `c4-leaver-check`; Role + RoleBinding `c4-leaver-seed` | `krateo-system` |
-| ClusterRole + ClusterRoleBinding `c4-leaver-check` (get/list events and userlifecycles) | cluster |
-| Jobs `c4-leaver-seed`, `c4-leaver-session`, `c4-leaver-check-before`, `c4-leaver-check-after` | `krateo-system` |
-| UserLifecycle `c4-leaver-target` (target only) | cluster |
+| Namespace `leaver-test` (the only namespace the UserLifecycle scans) | cluster |
+| Role + RoleBinding `leaver-check` (read RoleBindings of the test namespace) | `leaver-test` |
+| RoleBindings `leaver-target`, `leaver-control` (built-in `view`, `User` subject) | `leaver-test` |
+| KeycloakUser `leaver-target`, `leaver-control` (default deletion policy) | `krateo-system` |
+| KeycloakClient `leaver-test` (public, password grant only; never `portal`) | `krateo-system` |
+| KeycloakClient `leaver-reader` (confidential, service account only) and KeycloakServiceAccountRoleMapping `leaver-reader-roles` (exactly realm-management `view-users`) | `krateo-system` |
+| Secrets `leaver-target-user`, `leaver-control-user` (key `password`), `leaver-reader-client` (key `secret`), all generated in-cluster | `krateo-system` |
+| ConfigMap `leaver-scripts`, ConfigMap `leaver-run` (holds `t0`) | `krateo-system` |
+| ServiceAccounts `leaver-seed`, `leaver-session`, `leaver-check`; Role + RoleBinding `leaver-seed` | `krateo-system` |
+| ClusterRole + ClusterRoleBinding `leaver-check` (get/list events and userlifecycles) | cluster |
+| Jobs `leaver-seed`, `leaver-session`, `leaver-check-before`, `leaver-check-after` | `krateo-system` |
+| UserLifecycle `leaver-target` (target only) | cluster |
 
 The users are KeycloakUser CRs through `configurationRef` `krateo-system/keycloak-admin`. Nothing here calls the
 Keycloak admin API to create or change anything. Passwords come from the Secrets through the CR's
@@ -68,7 +69,8 @@ secrets with no `resourceNames` or with `identity-lifecycle-idp` in them. `./run
 `leave`, and stopping before anything is created if it fails) reads only the Roles' rules, never the Secret. Demo's
 values: `identityProvider.secretNamespaces=[krateo-system]` and `secretRefs=[]`, which at 0.6.3 renders Role
 `krateo-system/identity-lifecycle-idp-secrets` with `get` on secrets and no `resourceNames`, so every Secret in
-`krateo-system` (including `identity-lifecycle-idp`) is readable and the check passes. It needs `jq` and read access
+`krateo-system` (including `identity-lifecycle-idp`) is readable and the check passes. A later roll narrows it to `secretRefs: [identity-lifecycle-idp]`, which renders Role
+`identity-lifecycle-idp-secret-refs` with `resourceNames: [identity-lifecycle-idp]`; the check passes for that shape too. It needs `jq` and read access
 to Roles in `krateo-system`.
 
 ## Apply order and what each step prints
@@ -88,10 +90,10 @@ set -a; . ./demo.env; set +a
 
 1. `apply`: the precheck, then namespace, scripts and RBAC, the seed Job (prints `created secret/<name> (key: password)`), the test
    client, the two users (waits for Ready), the RoleBindings. Ends by listing the CRs.
-2. `session`: prints `session opened for c4-leaver-target` and `session opened for c4-leaver-control`.
+2. `session`: prints `session opened for leaver-target` and `session opened for leaver-control`.
 3. `check-before`: baseline, `PASS`/`FAIL` lines of booleans and counts, then `RESULT n/n checks passed (before)`.
 4. `leave`: prints `t0=<UTC time>` (`date -u +%Y-%m-%dT%H:%M:%SZ`, taken immediately before anything is applied; also
-   stored in ConfigMap `c4-leaver-run` with the inputs), applies the
+   stored in ConfigMap `leaver-run` with the inputs), applies the
    UserLifecycle, prints `ul_uid=<metadata.uid>` (read with `kubectl get ... -o jsonpath='{.metadata.uid}'` right
    after creation), waits for `PHASE Deprovisioned`.
 5. `check-after`: prints `RESULT n/n checks passed (after)`.
@@ -148,10 +150,10 @@ rehearses both). The e2e test CRD `grants.e2e.krateo.io` does not exist on demo 
 
 | parameter | value | read with |
 |---|---|---|
-| `{user}` | `c4-leaver-target` | fixed |
-| `{control}` | `c4-leaver-control` | fixed |
-| `{ul_uid}` | the UserLifecycle's `metadata.uid`; equals `krateo.audit.cause_ref.uid` on every record | `kubectl get userlifecycle c4-leaver-target -o jsonpath='{.metadata.uid}'` |
-| `{t0}` | UTC time taken immediately before the leaver step (`date -u +%Y-%m-%dT%H:%M:%SZ`) | `kubectl -n krateo-system get configmap c4-leaver-run -o jsonpath='{.data.t0}'` |
+| `{user}` | `leaver-target` | fixed |
+| `{control}` | `leaver-control` | fixed |
+| `{ul_uid}` | the UserLifecycle's `metadata.uid`; equals `krateo.audit.cause_ref.uid` on every record | `kubectl get userlifecycle leaver-target -o jsonpath='{.metadata.uid}'` |
+| `{t0}` | UTC time taken immediately before the leaver step (`date -u +%Y-%m-%dT%H:%M:%SZ`) | `kubectl -n krateo-system get configmap leaver-run -o jsonpath='{.data.t0}'` |
 
 `params` also prints the identityProvider fields and Keycloak base URL used, and the issuer, as evidence. Read
 `{ul_uid}` before `cleanup`: deleting the UserLifecycle removes it.
@@ -165,17 +167,17 @@ The session Job talks to Keycloak directly through the test client and never sig
 
 `./run.sh cleanup` deletes, in this order, and nothing else:
 
-1. Jobs `c4-leaver-seed`, `c4-leaver-session`, `c4-leaver-check-before`, `c4-leaver-check-after`;
-2. UserLifecycle `c4-leaver-target`;
-3. KeycloakUser `c4-leaver-target`, `c4-leaver-control` (the default deletion policy deletes the realm users;
-   KeycloakServiceAccountRoleMapping `c4-leaver-reader-roles`, then
-   KeycloakClients `c4-leaver-reader` and `c4-leaver-test`;
-4. Namespace `c4-leaver-test` (with its RoleBindings and Role);
-5. Secrets `c4-leaver-target-user`, `c4-leaver-control-user`, `c4-leaver-reader-client`;
-6. ConfigMap `c4-leaver-run`, then everything in `rbac.yaml` and ConfigMap `c4-leaver-scripts` (`kubectl delete -k .`).
+1. Jobs `leaver-seed`, `leaver-session`, `leaver-check-before`, `leaver-check-after`;
+2. UserLifecycle `leaver-target`;
+3. KeycloakUser `leaver-target`, `leaver-control` (the default deletion policy deletes the realm users;
+   KeycloakServiceAccountRoleMapping `leaver-reader-roles`, then
+   KeycloakClients `leaver-reader` and `leaver-test`;
+4. Namespace `leaver-test` (with its RoleBindings and Role);
+5. Secrets `leaver-target-user`, `leaver-control-user`, `leaver-reader-client`;
+6. ConfigMap `leaver-run`, then everything in `rbac.yaml` and ConfigMap `leaver-scripts` (`kubectl delete -k .`).
 
 It then checks that both KeycloakUser CRs are gone (`not found`; their finalizer deleted the realm users) and lists
-the remaining objects carrying the label `app.kubernetes.io/part-of=c4-leaver-demo`; that list should be empty. It
+the remaining objects carrying the label `app.kubernetes.io/part-of=leaver-demo`; that list should be empty. It
 selects by name, never by label sweep. The CI rehearsal additionally asks Keycloak itself that both users and the
 test client are gone.
 
@@ -183,7 +185,7 @@ The audit records written by the leaver stay in `krateo_audit` by design.
 
 ## Open questions for the owner
 
-1. **Keycloak read path (resolved).** The check Job signs in as its own client `c4-leaver-reader` (GET only), whose
+1. **Keycloak read path (resolved).** The check Job signs in as its own client `leaver-reader` (GET only), whose
    service account holds only realm-management `view-users`. It never mounts the controller's secret. It needs a
    `KeycloakServiceAccountRoleMappingConfiguration` named `keycloak-admin` in `krateo-system`, which
    krateo-keycloak-realm renders when `identityLifecycle.enabled` is true.
