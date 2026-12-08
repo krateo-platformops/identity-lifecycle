@@ -17,6 +17,10 @@
 #     resource bound to the user, and records the Kubernetes Events of the audit trail
 #     (IdentityProviderUserDisabled, BackChannelLogoutFired, GrantRevoked, IdentityDeprovisioned);
 #     a control user (account, session, RoleBinding, identity resource) is untouched and has no event;
+#   - the durable audit trail: the controller runs with OTEL_ENABLED and exports to an in-cluster
+#     OpenTelemetry Collector (OTLP/HTTP in, file out); exactly one AuditEvent per write for the
+#     deactivated user (4: account disabled, sessions revoked, grant revoked, identity deleted),
+#     none for the control, each with the attributes the audit store joins on;
 #   - the controller logs no Forbidden.
 # Secrets are generated per run, live only in variables and in the kind cluster, and are
 # never printed.
@@ -28,6 +32,9 @@ KC_IMAGE="${KC_IMAGE:-quay.io/keycloak/keycloak:26.0}"
 # How long Keycloak may take to become ready. It is the Deployment's progressDeadlineSeconds
 # too: `rollout status` gives up at the deadline (default 600s) whatever its own --timeout.
 KC_READY_SECONDS="${KC_READY_SECONDS:-900}"
+# The OTLP sink for the audit trail. Overridable like KC_IMAGE.
+OTEL_IMAGE="${OTEL_IMAGE:-ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.166.0}"
+READER_IMAGE="${READER_IMAGE:-busybox:1.37}"
 PF_PORT=18091
 W="$(mktemp -d)"
 export HELM_CONFIG_HOME="$W/helm/config" HELM_CACHE_HOME="$W/helm/cache" HELM_DATA_HOME="$W/helm/data"
@@ -148,6 +155,66 @@ done
 kubectl create ns krateo-system >/dev/null 2>&1
 kubectl -n krateo-system create secret generic identity-lifecycle-idp --from-literal=clientSecret="$CS" >/dev/null
 
+step "3b. OTLP sink: an OpenTelemetry Collector (OTLP/HTTP in, file out) in namespace idp"
+# The reader container shares the volume and only cats the file: the collector image has no shell.
+kubectl -n idp apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: otel-config}
+data:
+  config.yaml: |
+    receivers:
+      otlp:
+        protocols:
+          http:
+            endpoint: 0.0.0.0:4318
+    exporters:
+      file/logs:
+        path: /data/logs.json
+        flush_interval: 1s
+      debug:
+        verbosity: basic
+    service:
+      pipelines:
+        logs:
+          receivers: [otlp]
+          exporters: [file/logs]
+        traces:
+          receivers: [otlp]
+          exporters: [debug]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: otel}
+spec:
+  selector: {matchLabels: {app: otel}}
+  template:
+    metadata: {labels: {app: otel}}
+    spec:
+      volumes:
+        - {name: data, emptyDir: {}}
+        - {name: config, configMap: {name: otel-config}}
+      containers:
+        - name: collector
+          image: $OTEL_IMAGE
+          args: [--config=/etc/otel/config.yaml]
+          ports: [{containerPort: 4318}]
+          volumeMounts:
+            - {name: data, mountPath: /data}
+            - {name: config, mountPath: /etc/otel}
+        - name: reader
+          image: $READER_IMAGE
+          command: [sleep, "86400"]
+          volumeMounts:
+            - {name: data, mountPath: /data}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: otel}
+spec: {selector: {app: otel}, ports: [{port: 4318, targetPort: 4318}]}
+EOF
+kubectl -n idp rollout status deploy/otel --timeout=300s >/dev/null && pass "OTLP collector up" || { fail "OTLP collector"; kubectl -n idp describe pods -l app=otel 2>&1 | tail -20; exit 1; }
+
 step "4. The published chart ($VERSION), Secret read scoped to krateo-system"
 CRDS_REF=(oci://ghcr.io/krateo-platformops/charts/identity-lifecycle-crds --version "$VERSION")
 if helm show chart "${CRDS_REF[@]}" >/dev/null 2>&1; then
@@ -166,6 +233,11 @@ identityResources:
   - apiGroup: e2e.krateo.io
     resources:
       - grants
+extraEnv:
+  - name: OTEL_ENABLED
+    value: "true"
+  - name: OTEL_EXPORTER_OTLP_ENDPOINT
+    value: http://otel.idp.svc:4318
 EOF
 helm install il oci://ghcr.io/krateo-platformops/charts/identity-lifecycle --version "$VERSION" -n krateo-system \
   -f "$W/values.yaml" --wait --timeout 5m > "$W/h.log" 2>&1 \
@@ -212,6 +284,47 @@ for r in IdentityProviderUserDisabled BackChannelLogoutFired GrantRevoked Identi
   expect "$(printf '%s\n' "$EV" | cut -f1 | grep -cx "$r" | tr -d ' ')" "1" "audit event $r emitted for mario-rossi"
 done
 expect "$(printf '%s\n' "$EV" | grep -c luigi)" "0" "no audit event names the control user (luigi)"
+
+# The durable trail: the AuditEvent LogRecords the collector received. One jq program flattens
+# each record to {trace id, attributes by key, raw text}. Only keys and non-sensitive values are
+# printed: no tokens, no emails.
+audit_records() {
+  kubectl -n idp exec deploy/otel -c reader -- cat /data/logs.json 2>/dev/null | jq -s '[.[] | .resourceLogs[]? | .scopeLogs[]? | .logRecords[]?
+    | {t: (.traceId // ""), raw: tostring, a: ((.attributes // []) | map({(.key): (.value | to_entries[0].value)}) | add // {})}]'
+}
+AUD="[]"
+for _ in $(seq 1 30); do
+  AUD="$(audit_records)"
+  [ "$(printf '%s' "$AUD" | jq '[.[] | select(.a["krateo.audit.affected_user.name"] == "mario.rossi")] | length' 2>/dev/null)" = 4 ] && break
+  sleep 2
+done
+echo "records received: $(printf '%s' "$AUD" | jq length)"
+printf '%s' "$AUD" | jq -r '.[] | "  action=\(.a["krateo.action"]) outcome=\(.a["krateo.audit.outcome"]) verb=\(.a["krateo.audit.verb"]) keys=\(.a | keys | join(","))"'
+expect "$(printf '%s' "$AUD" | jq '[.[] | select(.a["krateo.audit.affected_user.name"] == "mario.rossi")] | length')" "4" "OTLP: 4 AuditEvents for mario.rossi"
+expect "$(printf '%s' "$AUD" | jq -r '[.[] | select(.a["krateo.audit.affected_user.name"] == "mario.rossi") | .a["krateo.action"]] | sort | join(" ")')" \
+  "deactivate.user revoke.binding revoke.identity session.logout" "OTLP: the four actions (deactivate.user, session.logout, revoke.binding, revoke.identity), one each"
+expect "$(printf '%s' "$AUD" | jq '[.[] | select(.raw | contains("luigi"))] | length')" "0" "OTLP: zero AuditEvents name the control user (luigi)"
+expect "$(printf '%s' "$AUD" | jq length)" "4" "OTLP: no other record (4 in all)"
+# The attributes the audit store joins on (audit schema v1, writer class controller), on EVERY
+# record: schema and event name, the actor (the controller's ServiceAccount) and its class, the
+# affected user, the action and verb, the reconciled UserLifecycle (cause_ref, which joins the
+# row to the request that wrote it), the HTTP method and status, the outcome; and the trace id.
+# Per target: an external write names server.address, a Kubernetes delete names its object.
+UL_UID="$(kubectl get userlifecycle mario-rossi -o jsonpath='{.metadata.uid}')"
+COMMON='["event.name","krateo.audit.schema_version","user.name","krateo.audit.actor_class","krateo.audit.affected_user.name","krateo.action","krateo.audit.verb","krateo.audit.outcome","http.request.method","http.response.status_code","krateo.audit.cause_ref.api_group","krateo.audit.cause_ref.api_version","krateo.audit.cause_ref.resource","krateo.audit.cause_ref.name","krateo.audit.cause_ref.uid","krateo.audit.cause_ref.generation"]'
+IDP='["server.address"]'
+KUBE='["krateo.audit.object_ref.api_version","krateo.audit.object_ref.resource","krateo.audit.object_ref.name","krateo.audit.object_ref.uid","k8s.namespace.name","krateo.audit.preview"]'
+MISSING="$(printf '%s' "$AUD" | jq -r --argjson c "$COMMON" --argjson i "$IDP" --argjson k "$KUBE" '
+  .[] | select(.a["krateo.audit.affected_user.name"] == "mario.rossi") as $r
+  | ($r.a["krateo.action"]) as $act
+  | ($c + (if ($act | startswith("revoke.")) then $k else $i end)) as $want
+  | ($want | map(select(($r.a[.] // "") == "" and ($r.a[.] != false))) + (if $r.t == "" then ["traceId"] else [] end))
+  | select(length > 0) | "\($act): \(join(","))"')"
+expect "$MISSING" "" "OTLP: every record carries the join attributes (common + per-target) and a trace id"
+expect "$(printf '%s' "$AUD" | jq -r '[.[] | .a["user.name"]] | unique | join(",")')" "system:serviceaccount:krateo-system:identity-lifecycle-controller" "OTLP: the actor is the controller's ServiceAccount"
+expect "$(printf '%s' "$AUD" | jq -r '[.[] | .a["krateo.audit.cause_ref.uid"]] | unique | join(",")')" "$UL_UID" "OTLP: cause_ref.uid is the UserLifecycle's uid ($UL_UID)"
+expect "$(printf '%s' "$AUD" | jq '[.[] | select(.a | has("krateo.audit.incomplete"))] | length')" "0" "OTLP: no record is marked incomplete"
+expect "$(printf '%s' "$AUD" | jq '[.[] | select(.a["krateo.audit.outcome"] != "success")] | length')" "0" "OTLP: every record's outcome is success"
 expect "$(kubectl get userlifecycle mario-rossi -o jsonpath='{.status.sessionsRevocation}')" "Revoked" "sessions revocation reported Revoked"
 # The chart names the Deployment identity-lifecycle-controller, whatever the release name.
 # A missing Deployment or unreadable logs fail the check rather than count as zero.
