@@ -211,7 +211,7 @@ apply() {
   if ! kn get $CM $RUN_CM >/dev/null 2>&1; then
     local prot; prot=$(protected_snapshot || true)
     echo "protected objects recorded: $(printf '%s\n' "$prot" | sed '/^$/d' | wc -l | tr -d ' ') (names: $(printf '%s\n' "$prot" | awk 'NF{printf "%s ", $2}'))"
-    kn create $CM $RUN_CM --from-literal=protected="$prot" --from-literal=own="" --dry-run=client -o yaml \
+    kn create configmap "$RUN_CM" --from-literal=protected="$prot" --from-literal=own="" --dry-run=client -o yaml \
       | kn label --local -f - "$LABEL" -o yaml | kn apply -f -
   else
     echo "note: ConfigMap $RUN_CM exists (a re-run): its recorded protected objects and uids are kept"
