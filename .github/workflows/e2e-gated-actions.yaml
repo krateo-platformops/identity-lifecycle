@@ -1,0 +1,51 @@
+name: e2e-gated-actions
+
+# The installer's step-up "gated actions" ValidatingAdmissionPolicy against identity-lifecycle's
+# AccessRequest, on a throwaway kind cluster (hack/e2e-gated-actions.sh). The policy is what the
+# installer chart RENDERS at the version pinned in the script (INSTALLER_VERSION), never a copy.
+# No credentials: the only Secret is generated per run, kept in the cluster and never printed.
+on:
+  workflow_dispatch:
+    inputs:
+      installer_version:
+        description: Installer chart version whose gated-actions template is tested (empty = the script's pin)
+        default: ""
+  pull_request:
+    paths:
+      - hack/e2e-gated-actions.sh
+      - .github/workflows/e2e-gated-actions.yaml
+      - helm/identity-lifecycle/**
+      - helm/identity-lifecycle-crds/**
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          install_only: true
+      - name: e2e
+        env:
+          INSTALLER_VERSION: ${{ inputs.installer_version }}
+        run: |
+          set -euo pipefail
+          export KUBECONFIG="$RUNNER_TEMP/kind.kubeconfig"
+          kind create cluster --name gated --kubeconfig "$KUBECONFIG" --wait 120s
+          kubectl version
+          # an empty input must fall back to the script's pin, not override it with ""
+          [ -n "$INSTALLER_VERSION" ] || unset INSTALLER_VERSION
+          bash hack/e2e-gated-actions.sh 2>&1 | tee "$RUNNER_TEMP/e2e.log"
+      - name: PASS and FAIL lines
+        if: always()
+        run: grep -E '^(PASS|FAIL|ALL PASS|[0-9]+ FAILED)' "$RUNNER_TEMP/e2e.log" || true
+      - name: delete the cluster
+        if: always()
+        run: kind delete cluster --name gated --kubeconfig "$RUNNER_TEMP/kind.kubeconfig"

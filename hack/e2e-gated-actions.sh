@@ -1,0 +1,295 @@
+#!/usr/bin/env bash
+# The installer's step-up "gated actions" policy against identity-lifecycle's AccessRequest, on a
+# disposable kind cluster.
+#
+#   usage: KUBECONFIG=<disposable kind cluster> hack/e2e-gated-actions.sh
+#
+# The policy objects are NOT copied here: they are what the installer chart renders
+# (`helm template ... --show-only templates/gated-actions.yaml`) at the one pinned version below,
+# with gatedActions.enabled=true and the identity-lifecycle entry, so a later installer change is
+# tested for real. Only the VALUES (the entry that names AccessRequest and its condition) are this
+# script's; the installer's own test fixture (chart/tests/gated_actions_test.yaml) carries the
+# same entry.
+#
+# identity-lifecycle runs as in hack/e2e-accessrequest.sh (chart from this tree, Kyverno for the
+# decided-by stamp, authn's mapping CRD), without Keycloak, authn or a mail relay: a Pending and a
+# Rejected request reach their end state with no external call, which is all the proof needs.
+#
+# Proves (PASS/FAIL lines):
+#   1. a caller WITHOUT krateo:loa:2 that RBAC lets patch accessrequests is refused when it changes
+#      spec.decision (merge patch, as the portal sends it; and a PUT); the denial carries
+#      `krateo:step-up-required acr=<acr> capability=<id>;` (acr and id read from the rendered
+#      ConfigMap) and names the policy;
+#   2. the same caller WITH krateo:loa:2 is allowed, and the decision persists (stamped);
+#   3. a loa:2 caller without RBAC is refused by RBAC, not by the policy;
+#   4. the controller's own writes go through with the policy active: finalizer, status, a
+#      non-decision change to the main resource, and a request decided by a gold decider reaches its
+#      end state;
+#   5. a non-decision change (label, annotation) by a silver caller is allowed;
+#   6. a create by a silver caller is unaffected;
+#   7. positive control: the binding exists and check 1's denial names the policy; negative control:
+#      with gatedActions.enabled=false the same patch is allowed.
+set -uo pipefail
+: "${KUBECONFIG:?point KUBECONFIG at a disposable kind cluster}"
+
+# ---- the pins: every version is set HERE and nowhere else ----
+INSTALLER_VERSION="${INSTALLER_VERSION:-0.3.762}"   # krateo-platformops/installer chart whose gated-actions template is tested
+IL_IMAGE_TAG="${IL_IMAGE_TAG:-0.7.4}"               # identity-lifecycle controller image (the chart is this tree's)
+AUTHN_VERSION="${AUTHN_VERSION:-0.61.0}"            # authn-crds: the mapping CRD the chart's ServiceAccount mapping needs
+KYVERNO_CHART_VERSION="${KYVERNO_CHART_VERSION:-3.9.2}"  # Kyverno v1.19.2 (policies.kyverno.io/v1)
+# The installer chart requires kubeVersion >= 1.36; this only lets `helm template` render it on any runner.
+RENDER_KUBE_VERSION=1.36.0
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+NS=krateo-access-requests
+W="$(mktemp -d)"
+export HELM_CONFIG_HOME="$W/helm/config" HELM_CACHE_HOME="$W/helm/cache" HELM_DATA_HOME="$W/helm/data"
+trap 'rm -rf "$W"' EXIT
+FAILS=0
+pass() { echo "PASS  $*"; }
+fail() { echo "FAIL  $*"; FAILS=$((FAILS+1)); }
+expect() { if [ "$1" = "$2" ]; then pass "$3"; else fail "$3 (got '$1', want '$2')"; fi; }
+has() { if grep -qF -- "$2" <<<"$1"; then pass "$3"; else fail "$3 (missing '$2' in: $1)"; fi; }
+hasnt() { if grep -qF -- "$2" <<<"$1"; then fail "$3 (found '$2' in: $1)"; else pass "$3"; fi; }
+step() { echo; echo "== $(date -u +%H:%M:%SZ) $* =="; }
+waitFor() { local t=$1; shift; for _ in $(seq 1 "$t"); do "$@" >/dev/null 2>&1 && return 0; sleep 2; done; return 1; }
+
+diagnose() {
+  echo "--- diagnostics"
+  for n in krateo-system "$NS" kyverno; do
+    kubectl -n "$n" get pods -o wide 2>&1 | head -12
+    kubectl -n "$n" get events --sort-by=.lastTimestamp 2>&1 | tail -8
+  done
+  kubectl -n krateo-system logs deploy/identity-lifecycle-controller --tail=60 2>&1 | tail -60
+  kubectl -n "$NS" get accessrequests -o wide 2>&1
+}
+
+# ---- callers (impersonation: the apiserver's admission sees these userInfo fields) ----
+SILVER=(--as=e2e-silver --as-group=admins --as-group=krateo:loa:1)
+GOLD=(--as=e2e-gold --as-group=admins --as-group=krateo:loa:1 --as-group=krateo:loa:2)
+GOLD_NORBAC=(--as=e2e-gold-norbac --as-group=krateo:loa:1 --as-group=krateo:loa:2)
+CTRL=(--as=system:serviceaccount:krateo-system:identity-lifecycle-controller)
+
+ar() { kubectl -n "$NS" get accessrequest "$1" -o jsonpath="$2" 2>/dev/null; }
+mkar() { # mkar <name> <username>: a well-formed Pending request, created by the cluster admin
+  kubectl -n "$NS" create -f - >/dev/null 2>&1 <<MKEOF
+apiVersion: identity.krateo.io/v1alpha1
+kind: AccessRequest
+metadata: {name: $1, namespace: $NS}
+spec: {firstName: "Ex", lastName: "Why", email: "$1@e2e.example.invalid", company: "C", country: "IT", username: "$2",
+       useCase: "u", consentProcessing: true, source: "portal", decision: "Pending"}
+MKEOF
+}
+DECIDE='{"spec":{"decision":"Approved"}}'
+
+# =====================================================================================
+step "0. what the installer $INSTALLER_VERSION renders (nothing is hand-copied)"
+cat > "$W/installer-on.yaml" <<'INSTEOF'
+bootstrap:
+  coreProvider:
+    enabled: false
+componentValues:
+  gatedActions:
+    enabled: true
+    readerGroup: krateo:signed-in
+    actions:
+      - capability: identity-lifecycle.access-request.decide
+        acr: gold
+        label: Approve or reject an access request
+        match:
+          group: identity.krateo.io
+          resource: accessrequests
+          verbs:
+            - update
+            - patch
+          apiVersions:
+            - v1alpha1
+          namespaces:
+            - krateo-access-requests
+        condition: "request.operation == 'UPDATE' && (has(object.spec.decision) ? string(object.spec.decision) : 'Pending') != (has(oldObject.spec.decision) ? string(oldObject.spec.decision) : 'Pending')"
+INSTEOF
+sed 's/enabled: true/enabled: false/' "$W/installer-on.yaml" > "$W/installer-off.yaml"
+render() { helm template installer oci://ghcr.io/krateo-platformops/charts/installer --version "$INSTALLER_VERSION" \
+  --kube-version "$RENDER_KUBE_VERSION" -f "$1" --show-only templates/gated-actions.yaml; }
+render "$W/installer-on.yaml" > "$W/gated-on.yaml" 2> "$W/render-on.err" \
+  && pass "installer $INSTALLER_VERSION renders the gated-actions template (enabled=true)" \
+  || { fail "render enabled=true"; cat "$W/render-on.err"; exit 1; }
+for k in ValidatingAdmissionPolicy ValidatingAdmissionPolicyBinding ConfigMap; do
+  grep -q "^kind: $k\$" "$W/gated-on.yaml" && pass "rendered: $k" || fail "rendered: no $k"
+done
+off=$(render "$W/installer-off.yaml" 2>&1); offrc=$?
+if [ "$offrc" -ne 0 ] && ! grep -q 'could not find template' <<<"$off"; then fail "render enabled=false failed for another reason: $off"
+elif grep -q 'ValidatingAdmissionPolicy' <<<"$off"; then fail "enabled=false still renders a policy"
+else pass "installer $INSTALLER_VERSION renders no policy with enabled=false"; fi
+echo "  rendered policy:"; sed -n '/^kind: ValidatingAdmissionPolicy$/,/^---$/p' "$W/gated-on.yaml" | sed 's/^/    /'
+
+# =====================================================================================
+step "1. Kyverno $KYVERNO_CHART_VERSION, authn-crds $AUTHN_VERSION, identity-lifecycle (chart from this tree, image $IL_IMAGE_TAG)"
+kubectl create ns krateo-system >/dev/null 2>&1
+helm install kyverno kyverno --repo https://kyverno.github.io/kyverno/ --version "$KYVERNO_CHART_VERSION" \
+  -n kyverno --create-namespace --wait --timeout 10m > "$W/kyverno.log" 2>&1 \
+  && pass "kyverno installed" || { fail "kyverno install"; tail -20 "$W/kyverno.log"; diagnose; exit 1; }
+helm install authn-crds oci://ghcr.io/krateo-platformops/charts/authn-crds --version "$AUTHN_VERSION" -n krateo-system --wait > "$W/authn-crds.log" 2>&1 \
+  && pass "authn-crds installed" || { fail "authn-crds"; cat "$W/authn-crds.log"; exit 1; }
+for c in identity-lifecycle-crds identity-lifecycle; do
+  cp -R "$ROOT/helm/$c" "$W/$c"
+  sed -i.bak 's/CHART_VERSION/0.0.0-e2e/g' "$W/$c/Chart.yaml" "$W/$c/values.yaml"
+done
+helm install il-crds "$W/identity-lifecycle-crds" -n krateo-system --wait > "$W/crds.log" 2>&1 \
+  && pass "identity-lifecycle-crds installed" || { fail "CRD chart"; cat "$W/crds.log"; exit 1; }
+# The identity provider is never reached (nothing here is Approved against it); the Secret only has to exist.
+openssl rand -hex 16 | tr -d '\n' | kubectl -n krateo-system create secret generic ilc-secret --from-file=secret=/dev/stdin >/dev/null
+cat > "$W/il-values.yaml" <<VALEOF
+image:
+  tag: "$IL_IMAGE_TAG"
+controller:
+  pollInterval: 15s
+accessRequest:
+  enabled: true
+  namespace: $NS
+  keycloak:
+    url: http://keycloak.invalid:8080
+    realm: krateo
+    issuer: http://keycloak.invalid:8080/realms/krateo
+    clientId: identity-lifecycle
+    clientSecretRef:
+      name: ilc-secret
+      key: secret
+  authn:
+    url: http://authn-internal.krateo-system.svc.cluster.local:8090
+    namespace: krateo-system
+  confirmation:
+    linkBaseUrl: https://portal.invalid/request-access/confirm
+  smtp:
+    mode: plain
+    host: smtp.invalid
+    port: 1025
+    mailbox: noreply@e2e.example.invalid
+VALEOF
+helm install il "$W/identity-lifecycle" -n krateo-system -f "$W/il-values.yaml" --wait --timeout 5m > "$W/il.log" 2>&1 \
+  && pass "identity-lifecycle installed" || { fail "chart install"; cat "$W/il.log"; diagnose; exit 1; }
+for k in namespacedmutatingpolicy namespacedvalidatingpolicy; do
+  waitFor 60 sh -c "[ \"\$(kubectl -n $NS get $k identity-lifecycle-access-request-decided-by -o jsonpath='{.status.conditionStatus.ready}')\" = true ]" \
+    && pass "$k ready" || fail "$k not ready"
+done
+# Fixture RBAC for check 6 only: the intake's create right, given to the silver caller.
+kubectl -n "$NS" apply -f - >/dev/null <<RBACEOF
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: e2e-creator, namespace: $NS}
+rules:
+  - apiGroups: [identity.krateo.io]
+    resources: [accessrequests]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: e2e-creator, namespace: $NS}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: e2e-creator}
+subjects:
+  - {apiGroup: rbac.authorization.k8s.io, kind: User, name: e2e-silver}
+RBACEOF
+# Kyverno's stamp is live when a dry-run decision comes back carrying it.
+mkar probe e2eprobe
+stamp_live() { [ "$(kubectl -n "$NS" "${GOLD[@]}" patch accessrequest probe --type merge -p "$DECIDE" --dry-run=server \
+  -o jsonpath='{.metadata.annotations.access\.krateo\.io/decided-by}' 2>/dev/null)" = e2e-gold ]; }
+waitFor 60 stamp_live && pass "Kyverno stamps a decision (the decided-by chain is live)" || { fail "Kyverno stamp not live"; diagnose; }
+kubectl -n "$NS" delete accessrequest probe --wait=false >/dev/null 2>&1
+
+# =====================================================================================
+step "2. apply what the installer rendered; read the capability and acr from its ConfigMap"
+kubectl apply -f "$W/gated-on.yaml" >/dev/null && pass "rendered objects applied verbatim" || { fail "apply rendered"; exit 1; }
+ACTIONS=$(kubectl -n krateo-system get configmap krateo-gated-actions -o jsonpath='{.data.actions\.json}')
+CAP=$(jq -r '[.[] | select(.match.group=="identity.krateo.io" and .match.resource=="accessrequests")][0].capability' <<<"$ACTIONS")
+ACR=$(jq -r '[.[] | select(.match.group=="identity.krateo.io" and .match.resource=="accessrequests")][0].acr' <<<"$ACTIONS")
+expect "$ACR" gold "ConfigMap krateo-gated-actions: the AccessRequest action's acr"
+[ -n "$CAP" ] && [ "$CAP" != null ] && pass "ConfigMap krateo-gated-actions: capability $CAP" || { fail "no capability for accessrequests in the ConfigMap"; exit 1; }
+POLICY="krateo-gated-$CAP"
+VAPEXPR=$(kubectl get validatingadmissionpolicy "$POLICY" -o jsonpath='{.spec.validations[0].expression}')
+expect "$(grep -o "krateo:loa:[0-9]*" <<<"$VAPEXPR")" krateo:loa:2 "the policy requires group krateo:loa:2"
+PREFIX="krateo:step-up-required acr=$ACR capability=$CAP;"
+echo "  policy $POLICY; denial prefix: $PREFIX"
+# The policy is in force when a silver decision is refused (the apiserver picks a new policy up asynchronously).
+mkar warm e2ewarm
+refused() { ! kubectl -n "$NS" "${SILVER[@]}" patch accessrequest warm --type merge -p "$DECIDE" --dry-run=server >/dev/null 2>&1; }
+waitFor 60 refused || echo "  (policy not yet refusing after 120s; the checks below decide)"
+kubectl -n "$NS" delete accessrequest warm --wait=false >/dev/null 2>&1
+
+# =====================================================================================
+step "3. the controller under the policy: finalizer and status on a Pending request (check 4)"
+mkar gated-a e2egateda
+waitFor 60 sh -c "[ -n \"\$(kubectl -n $NS get accessrequest gated-a -o jsonpath='{.metadata.finalizers[0]}')\" ]" \
+  && pass "controller added its finalizer (an UPDATE of the main resource, policy active)" || { fail "no finalizer"; diagnose; }
+waitFor 60 sh -c "[ \"\$(kubectl -n $NS get accessrequest gated-a -o jsonpath='{.status.phase}')\" = Pending ]" \
+  && pass "controller wrote status.phase=Pending (status update, policy active)" || { fail "no status: $(ar gated-a '{.status}')"; diagnose; }
+expect "$(ar gated-a '{.status.conditions[?(@.type=="Ready")].reason}')" AwaitingDecision "request reconciled to its end state (Ready=AwaitingDecision)"
+out=$(kubectl -n "$NS" "${CTRL[@]}" get accessrequest gated-a -o json | jq '.metadata.annotations["e2e.krateo.io/controller-touch"]="1"' | kubectl -n "$NS" "${CTRL[@]}" replace -f - 2>&1)
+expect "$(ar gated-a '{.metadata.annotations.e2e\.krateo\.io/controller-touch}')" 1 "controller SA: a non-decision UPDATE of the main resource is allowed ($out)"
+
+step "4. check 1: silver, with RBAC, cannot change spec.decision"
+out=$(kubectl -n "$NS" "${SILVER[@]}" patch accessrequest gated-a --type merge -p "$DECIDE" -v=6 2>&1); rc=$?
+[ "$rc" -ne 0 ] && pass "merge patch of spec.decision by silver is refused" || fail "silver decision patch was ALLOWED"
+has "$out" "$PREFIX" "the denial carries '$PREFIX'"
+has "$out" "ValidatingAdmissionPolicy '$POLICY'" "the denial names the policy $POLICY (positive control)"
+echo "  INFO  apiserver answer: $(grep -o 'status="[^"]*"' <<<"$out" | tail -1); message: $(grep -v '^I[0-9]' <<<"$out" | head -1 | cut -c1-260)"
+expect "$(ar gated-a '{.spec.decision}')" Pending "decision unchanged after the refusal"
+expect "$(ar gated-a '{.metadata.annotations.access\.krateo\.io/decided-by}')" "" "no decided-by stamp written by the refused patch"
+out=$(kubectl -n "$NS" "${SILVER[@]}" get accessrequest gated-a -o json | jq '.spec.decision="Approved"' | kubectl -n "$NS" "${SILVER[@]}" replace -f - 2>&1); rc=$?
+if [ "$rc" -ne 0 ]; then has "$out" "$PREFIX" "a PUT (replace) of spec.decision by silver is refused the same way"; else fail "silver PUT was ALLOWED"; fi
+expect "$(ar gated-a '{.spec.decision}')" Pending "decision still Pending"
+
+step "5. check 5: a non-decision change by silver is allowed"
+out=$(kubectl -n "$NS" "${SILVER[@]}" label accessrequest gated-a e2e-proof=1 --overwrite 2>&1) \
+  && pass "silver: label change allowed" || fail "silver label refused: $out"
+out=$(kubectl -n "$NS" "${SILVER[@]}" annotate accessrequest gated-a e2e.krateo.io/note=x --overwrite 2>&1) \
+  && pass "silver: annotation change allowed" || fail "silver annotation refused: $out"
+expect "$(ar gated-a '{.metadata.labels.e2e-proof}')" 1 "the label persisted"
+
+step "6. check 3: a loa:2 caller without RBAC is refused by RBAC, not by the policy"
+out=$(kubectl -n "$NS" "${GOLD_NORBAC[@]}" patch accessrequest gated-a --type merge -p "$DECIDE" 2>&1); rc=$?
+if [ "$rc" -ne 0 ]; then pass "loa:2 without RBAC: refused"; else fail "loa:2 without RBAC was ALLOWED"; fi
+has "$out" 'cannot patch resource "accessrequests"' "  Forbidden by RBAC"
+hasnt "$out" ValidatingAdmissionPolicy "  and not by the policy"
+expect "$(ar gated-a '{.spec.decision}')" Pending "decision unchanged"
+
+step "7. check 2: the same silver caller WITH krateo:loa:2 is allowed, and the decision persists"
+out=$(kubectl -n "$NS" "${GOLD[@]}" patch accessrequest gated-a --type merge -p "$DECIDE" 2>&1) \
+  && pass "gold: merge patch of spec.decision allowed" || fail "gold decision refused: $out"
+expect "$(ar gated-a '{.spec.decision}')" Approved "the decision persisted"
+expect "$(ar gated-a '{.metadata.annotations.access\.krateo\.io/decided-by}/{.metadata.annotations.access\.krateo\.io/decided-value}')" e2e-gold/Approved "Kyverno stamped the gold caller and the decision"
+
+step "8. check 4: a request decided by a gold decider reaches its end state through the controller"
+mkar gated-r e2egatedr
+waitFor 60 sh -c "[ \"\$(kubectl -n $NS get accessrequest gated-r -o jsonpath='{.status.phase}')\" = Pending ]" || fail "gated-r never reached Pending"
+kubectl -n "$NS" "${GOLD[@]}" patch accessrequest gated-r --type merge -p '{"spec":{"decision":"Rejected"}}' >/dev/null 2>&1 \
+  && pass "gold rejects gated-r" || fail "gold reject refused"
+waitFor 60 sh -c "[ \"\$(kubectl -n $NS get accessrequest gated-r -o jsonpath='{.status.phase}')\" = Rejected ]" \
+  && pass "controller reconciled gated-r to Rejected (status written under the policy)" || { fail "gated-r phase: $(ar gated-r '{.status}')"; diagnose; }
+expect "$(ar gated-r '{.status.decidedBy}')" e2e-gold "status.decidedBy is the gold caller"
+expect "$(ar gated-r '{.status.conditions[?(@.type=="Ready")].status}')" True "Ready=True (rejected; nothing written to the identity provider)"
+logs=$(kubectl -n krateo-system logs deploy/identity-lifecycle-controller 2>&1)
+hasnt "$logs" "krateo:step-up-required" "the controller's log has no step-up denial"
+hasnt "$logs" "denied request" "the controller's log has no admission denial"
+
+step "9. check 6: a create by silver is unaffected"
+out=$(kubectl -n "$NS" "${SILVER[@]}" create -f - 2>&1 <<CREOF
+apiVersion: identity.krateo.io/v1alpha1
+kind: AccessRequest
+metadata: {name: gated-c, namespace: $NS}
+spec: {firstName: "Ex", lastName: "Why", email: "gated-c@e2e.example.invalid", company: "C", country: "IT", username: "e2egatedc",
+       useCase: "u", consentProcessing: true, source: "portal", decision: "Pending"}
+CREOF
+) && pass "silver: create of a new AccessRequest allowed" || fail "silver create refused: $out"
+
+step "10. check 7: positive control (the binding) and negative control (gatedActions.enabled=false)"
+expect "$(kubectl get validatingadmissionpolicybinding "$POLICY" -o jsonpath='{.spec.policyName}/{.spec.validationActions[0]}')" "$POLICY/Deny" "the binding exists: policy $POLICY, action Deny"
+mkar gated-n e2egatedn
+waitFor 60 sh -c "[ \"\$(kubectl -n $NS get accessrequest gated-n -o jsonpath='{.status.phase}')\" = Pending ]" || fail "gated-n never reached Pending"
+# gatedActions.enabled=false renders nothing (step 0), so the release's objects are gone: what a helm upgrade to it does.
+kubectl delete -f "$W/gated-on.yaml" >/dev/null && pass "the rendered objects removed (enabled=false)" || fail "delete rendered"
+allowed() { kubectl -n "$NS" "${SILVER[@]}" patch accessrequest gated-n --type merge -p "$DECIDE" >/dev/null 2>&1; }
+waitFor 60 allowed && pass "negative control: check 1's same patch is ALLOWED without the policy" || { fail "negative control: still refused"; diagnose; }
+expect "$(ar gated-n '{.spec.decision}')" Approved "negative control: the decision persisted"
+
+echo
+if [ "$FAILS" -eq 0 ]; then echo "ALL PASS"; else echo "$FAILS FAILED"; diagnose; exit 1; fi
