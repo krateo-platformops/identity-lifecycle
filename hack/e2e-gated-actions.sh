@@ -132,6 +132,8 @@ if [ -n "$INSTALLER_REF" ]; then
     && pass "installer chart checked out at $INSTALLER_REF" || { fail "cannot check out installer $INSTALLER_REF (a full sha is required)"; exit 1; }
   # the repo's Chart.yaml carries a release-time placeholder version, which helm refuses; render-only stamp
   sed -i.bak 's/CHART_VERSION/0.0.0-ref/g' "$W/installer/chart/Chart.yaml"
+  # and its subchart dependencies (core-provider, ...) are not in a checkout; the gated-actions template uses none
+  python3 -I -c 'import re,sys; p=sys.argv[1]; t=open(p).read(); open(p,"w").write(re.sub(r"(?m)^dependencies:.*?(?=^[A-Za-z_][A-Za-z0-9_]*:|\Z)", "", t, flags=re.S))' "$W/installer/chart/Chart.yaml"
   INSTALLER_SRC="$W/installer/chart"; INSTALLER_WHAT="git $INSTALLER_REF"
 else
   INSTALLER_SRC="oci://ghcr.io/krateo-platformops/charts/installer --version $INSTALLER_VERSION"; INSTALLER_WHAT="release $INSTALLER_VERSION"
