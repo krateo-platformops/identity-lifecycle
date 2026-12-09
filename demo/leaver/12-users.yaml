@@ -1,0 +1,57 @@
+# Two disposable realm users, created ONLY through keycloak-config-kog KeycloakUser CRs. FAKE data. The
+# password of each comes from the Secret the seed Job generated (valueSecretRef): the CR carries a name, never
+# a value. No orphan annotation (the default deletion policy), so deleting a CR deletes the realm user.
+# `enabled: true` is rendered ONLY for the create (Keycloak creates a user disabled when the body omits it, measured
+# in CI); run.sh then re-applies the CRs without it, because identity-lifecycle may deactivate these users and a CR
+# that kept declaring `enabled: true` would make keycloak-config-kog revert the deactivation (README).
+apiVersion: keycloak.ogen.krateo.io/v1
+kind: KeycloakUser
+metadata:
+  name: leaver-target
+  namespace: krateo-system
+  labels:
+    app.kubernetes.io/part-of: leaver-demo
+spec:
+  configurationRef:
+    name: keycloak-admin
+    namespace: krateo-system
+  realm: krateo
+  username: leaver-target
+  ENABLED_PLACEHOLDER
+  emailVerified: true
+  firstName: Leaver
+  lastName: Target
+  email: leaver-target@example.invalid
+  requiredActions: []
+  credentials:
+    - type: password
+      temporary: false
+      valueSecretRef:
+        name: leaver-target-user
+        key: password
+---
+apiVersion: keycloak.ogen.krateo.io/v1
+kind: KeycloakUser
+metadata:
+  name: leaver-control
+  namespace: krateo-system
+  labels:
+    app.kubernetes.io/part-of: leaver-demo
+spec:
+  configurationRef:
+    name: keycloak-admin
+    namespace: krateo-system
+  realm: krateo
+  username: leaver-control
+  ENABLED_PLACEHOLDER
+  emailVerified: true
+  firstName: Leaver
+  lastName: Control
+  email: leaver-control@example.invalid
+  requiredActions: []
+  credentials:
+    - type: password
+      temporary: false
+      valueSecretRef:
+        name: leaver-control-user
+        key: password

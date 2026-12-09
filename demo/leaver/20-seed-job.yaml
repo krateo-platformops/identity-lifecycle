@@ -1,0 +1,46 @@
+# Generates each user's initial password into a Secret, inside the cluster. Prints Secret names only.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: leaver-seed
+  namespace: krateo-system
+  labels:
+    app.kubernetes.io/part-of: leaver-demo
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/part-of: leaver-demo
+    spec:
+      restartPolicy: Never
+      serviceAccountName: leaver-seed
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: seed
+          image: python:3.13-alpine
+          command:
+            - python3
+            - -I
+            - /scripts/seed.py
+          env:
+            - name: PYTHONDONTWRITEBYTECODE
+              value: "1"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: scripts
+              mountPath: /scripts
+              readOnly: true
+      volumes:
+        - name: scripts
+          configMap:
+            name: leaver-scripts

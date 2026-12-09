@@ -1,0 +1,81 @@
+# The in-cluster check: prints booleans and counts only. MODE is "before" (baseline, run before the leaver step)
+# or "after". KC_URL_PLACEHOLDER: Keycloak as this pod reaches it (run.sh fills it from KC_INTERNAL_URL).
+#
+# KEYCLOAK READ PATH: the Job signs in as the demo's own read-only client leaver-reader (client_credentials; its
+# secret leaver-reader-client mounted read-only) and issues GET requests only. Its service account holds
+# realm-management view-users and nothing else. The secret is read from a file and sent in one POST body; nothing
+# prints it, a request or a response body (errors print an exception type or Keycloak's `error` code only). The controller's secret (identity-lifecycle-idp) is NOT mounted.
+# EXPECT_IDENTITY_PLACEHOLDER is "1" when run.sh was given IDENTITY_RESOURCE (the leaver step lists an identity
+# resource), else "0".
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: leaver-check-MODE_PLACEHOLDER
+  namespace: krateo-system
+  labels:
+    app.kubernetes.io/part-of: leaver-demo
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/part-of: leaver-demo
+    spec:
+      restartPolicy: Never
+      serviceAccountName: leaver-check
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: check
+          image: python:3.13-alpine
+          command:
+            - python3
+            - -I
+            - -u
+            - /scripts/check.py
+          env:
+            - name: PYTHONDONTWRITEBYTECODE
+              value: "1"
+            - name: MODE
+              value: MODE_PLACEHOLDER
+            - name: KC_URL
+              value: KC_URL_PLACEHOLDER
+            - name: REALM
+              value: krateo
+            - name: READER_CLIENT_ID
+              value: leaver-reader
+            - name: TARGET
+              value: leaver-target
+            - name: CONTROL
+              value: leaver-control
+            - name: UL_NAME
+              value: leaver-target
+            - name: TEST_NS
+              value: leaver-test
+            - name: EVENTS_NS
+              value: default
+            - name: EXPECT_IDENTITY
+              value: "EXPECT_IDENTITY_PLACEHOLDER"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: scripts
+              mountPath: /scripts
+              readOnly: true
+            - name: reader
+              mountPath: /secrets/reader
+              readOnly: true
+      volumes:
+        - name: scripts
+          configMap:
+            name: leaver-scripts
+        - name: reader
+          secret:
+            secretName: leaver-reader-client

@@ -1,0 +1,87 @@
+# Static parts, applied with `kubectl apply -k .` (namespace krateo-system). Three ServiceAccounts:
+#   leaver-seed     may only CREATE Secrets in krateo-system (it generates the two passwords);
+#   leaver-session  no API access at all (it only calls Keycloak with mounted credentials);
+#   leaver-check    read-only: events, UserLifecycles, RoleBindings of the test namespace (the Role there is
+#                      10-test-namespace-rbac.yaml).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: leaver-seed
+  labels:
+    app.kubernetes.io/part-of: leaver-demo
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: leaver-seed
+  labels:
+    app.kubernetes.io/part-of: leaver-demo
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - secrets
+    verbs:
+      - create
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: leaver-seed
+  labels:
+    app.kubernetes.io/part-of: leaver-demo
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: leaver-seed
+subjects:
+  - kind: ServiceAccount
+    name: leaver-seed
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: leaver-session
+  labels:
+    app.kubernetes.io/part-of: leaver-demo
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: leaver-check
+  labels:
+    app.kubernetes.io/part-of: leaver-demo
+---
+# The UserLifecycle is cluster-scoped: the check Job may get exactly that one object (by name). Its Events are read
+# through a Role in the `default` namespace, where Events of cluster-scoped objects land (16-events-rbac.yaml).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: leaver-check
+  labels:
+    app.kubernetes.io/part-of: leaver-demo
+rules:
+  - apiGroups:
+      - identity.krateo.io
+    resources:
+      - userlifecycles
+    resourceNames:
+      - leaver-target
+    verbs:
+      - get
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: leaver-check
+  labels:
+    app.kubernetes.io/part-of: leaver-demo
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: leaver-check
+subjects:
+  - kind: ServiceAccount
+    name: leaver-check
+    namespace: krateo-system

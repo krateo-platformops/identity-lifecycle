@@ -1,0 +1,33 @@
+# The check Job's read of the UserLifecycle's Events. Events of a cluster-scoped object are recorded in the
+# `default` namespace, so the Role lives there and allows only `list` on events. Deleted at cleanup by name,
+# label and uid.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: leaver-check-events
+  namespace: default
+  labels:
+    app.kubernetes.io/part-of: leaver-demo
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - events
+    verbs:
+      - list
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: leaver-check-events
+  namespace: default
+  labels:
+    app.kubernetes.io/part-of: leaver-demo
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: leaver-check-events
+subjects:
+  - kind: ServiceAccount
+    name: leaver-check
+    namespace: krateo-system

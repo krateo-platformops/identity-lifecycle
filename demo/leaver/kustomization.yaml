@@ -1,0 +1,17 @@
+# The static parts: the three scripts (a ConfigMap) and the RBAC. `kubectl apply -k .` from this directory; the
+# CRs and the Jobs are applied separately, in order (README).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: krateo-system
+resources:
+  - rbac.yaml
+configMapGenerator:
+  - name: leaver-scripts
+    files:
+      - scripts/seed.py
+      - scripts/session.py
+      - scripts/check.py
+    options:
+      disableNameSuffixHash: true
+      labels:
+        app.kubernetes.io/part-of: leaver-demo

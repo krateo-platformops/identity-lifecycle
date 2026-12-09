@@ -1,0 +1,31 @@
+# THE LEAVER STEP, for the target only. There is no UserLifecycle for the control user.
+#
+# The identityProvider block is what the 0.6.3 leaver controller actually uses to reach Keycloak (userlifecycle.go
+# lines 130-137: spec.identityProvider's baseURL, realm, clientID and clientSecretRef; NOT the chart's
+# accessRequest.keycloak block). All five are run.sh inputs (IL_IDP_*), printed by `params`.
+#
+# identityResources: IL 0.6.3 revokes by default exactly the RoleBindings and ClusterRoleBindings bound to the user
+# plus the kinds listed here (the chart's identityResources value must grant the controller delete on them). Demo's
+# values have none, so by default no entry is rendered. Set IDENTITY_RESOURCE=<group>/<version>/<resource> in run.sh
+# to list one (the 4-Event / 4-record variant).
+apiVersion: identity.krateo.io/v1alpha1
+kind: UserLifecycle
+metadata:
+  name: leaver-target
+  labels:
+    app.kubernetes.io/part-of: leaver-demo
+spec:
+  username: leaver-target
+  state: Deactivated
+  targetNamespaces:
+    - leaver-test
+  identityProvider:
+    type: keycloak
+    baseURL: IDP_BASE_URL_PLACEHOLDER
+    realm: IDP_REALM_PLACEHOLDER
+    clientID: IDP_CLIENT_ID_PLACEHOLDER
+    clientSecretRef:
+      name: IDP_SECRET_NAME_PLACEHOLDER
+      namespace: krateo-system
+      key: IDP_SECRET_KEY_PLACEHOLDER
+  IDENTITY_RESOURCES_PLACEHOLDER

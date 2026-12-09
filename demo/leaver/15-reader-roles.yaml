@@ -1,0 +1,18 @@
+# Exactly `view-users` of realm-management on the reader client's service account (KeycloakServiceAccountRoleMapping,
+# a delegated kind in keycloak-config-kog 0.16.0; its Configuration of the same name comes from krateo-keycloak-realm).
+apiVersion: keycloak.ogen.krateo.io/v1
+kind: KeycloakServiceAccountRoleMapping
+metadata:
+  name: leaver-reader-roles
+  namespace: krateo-system
+  labels:
+    app.kubernetes.io/part-of: leaver-demo
+spec:
+  configurationRef:
+    name: keycloak-admin
+    namespace: krateo-system
+  realm: krateo
+  clientId: leaver-reader
+  roleClientId: realm-management
+  roles:
+    - view-users
