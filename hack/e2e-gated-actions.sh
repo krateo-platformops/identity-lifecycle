@@ -39,6 +39,13 @@ AUTHN_VERSION="${AUTHN_VERSION:-0.61.0}"            # authn-crds: the mapping CR
 KYVERNO_CHART_VERSION="${KYVERNO_CHART_VERSION:-3.9.2}"  # Kyverno v1.19.2 (policies.kyverno.io/v1)
 # The installer chart requires kubeVersion >= 1.36; this only lets `helm template` render it on any runner.
 RENDER_KUBE_VERSION=1.36.0
+# Installer source: the released chart above, OR a git commit of krateo-platformops/installer (a full sha),
+# rendered from a checkout of its chart/ directory. The ref wins when both are set.
+INSTALLER_REF="${INSTALLER_REF:-}"
+# EXPECT_LEGACY_422=1 marks the arm that renders a policy WITHOUT `reason: Forbidden` (installer <= 0.3.762):
+# the strict 403 check must FAIL there and the apiserver must answer 422 Invalid. The arm is green iff
+# that is observed and nothing else fails. Without it, the 403 check is an ordinary assertion.
+EXPECT_LEGACY_422="${EXPECT_LEGACY_422:-0}"
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 NS=krateo-access-requests
@@ -89,7 +96,10 @@ MKEOF
 DECIDE='{"spec":{"decision":"Approved"}}'
 
 # =====================================================================================
-step "0. what the installer $INSTALLER_VERSION renders (nothing is hand-copied)"
+step "0. what the installer renders (nothing is hand-copied)"
+# ---- THE identity-lifecycle ENTRY: one block. It is the entry of the installer's own test fixture
+# (chart/tests/gated_actions_test.yaml); it switches to the chart's default values once an installer
+# version that ships the identity-lifecycle entry is published. ----
 cat > "$W/installer-on.yaml" <<'INSTEOF'
 bootstrap:
   coreProvider:
@@ -115,10 +125,19 @@ componentValues:
         condition: "request.operation == 'UPDATE' && (has(object.spec.decision) ? string(object.spec.decision) : 'Pending') != (has(oldObject.spec.decision) ? string(oldObject.spec.decision) : 'Pending')"
 INSTEOF
 sed 's/enabled: true/enabled: false/' "$W/installer-on.yaml" > "$W/installer-off.yaml"
-render() { helm template installer oci://ghcr.io/krateo-platformops/charts/installer --version "$INSTALLER_VERSION" \
+if [ -n "$INSTALLER_REF" ]; then
+  git init -q "$W/installer" && git -C "$W/installer" remote add origin https://github.com/krateo-platformops/installer \
+    && git -C "$W/installer" fetch -q --depth 1 origin "$INSTALLER_REF" && git -C "$W/installer" checkout -q --detach FETCH_HEAD \
+    && [ "$(git -C "$W/installer" rev-parse HEAD)" = "$INSTALLER_REF" ] \
+    && pass "installer chart checked out at $INSTALLER_REF" || { fail "cannot check out installer $INSTALLER_REF (a full sha is required)"; exit 1; }
+  INSTALLER_SRC="$W/installer/chart"; INSTALLER_WHAT="git $INSTALLER_REF"
+else
+  INSTALLER_SRC="oci://ghcr.io/krateo-platformops/charts/installer --version $INSTALLER_VERSION"; INSTALLER_WHAT="release $INSTALLER_VERSION"
+fi
+render() { helm template installer $INSTALLER_SRC \
   --kube-version "$RENDER_KUBE_VERSION" -f "$1" --show-only templates/gated-actions.yaml; }
 render "$W/installer-on.yaml" > "$W/gated-on.yaml" 2> "$W/render-on.err" \
-  && pass "installer $INSTALLER_VERSION renders the gated-actions template (enabled=true)" \
+  && pass "installer ($INSTALLER_WHAT) renders the gated-actions template (enabled=true)" \
   || { fail "render enabled=true"; cat "$W/render-on.err"; exit 1; }
 for k in ValidatingAdmissionPolicy ValidatingAdmissionPolicyBinding ConfigMap; do
   grep -q "^kind: $k\$" "$W/gated-on.yaml" && pass "rendered: $k" || fail "rendered: no $k"
@@ -126,7 +145,7 @@ done
 off=$(render "$W/installer-off.yaml" 2>&1); offrc=$?
 if [ "$offrc" -ne 0 ] && ! grep -q 'could not find template' <<<"$off"; then fail "render enabled=false failed for another reason: $off"
 elif grep -q 'ValidatingAdmissionPolicy' <<<"$off"; then fail "enabled=false still renders a policy"
-else pass "installer $INSTALLER_VERSION renders no policy with enabled=false"; fi
+else pass "installer ($INSTALLER_WHAT) renders no policy with enabled=false"; fi
 echo "  rendered policy:"; sed -n '/^kind: ValidatingAdmissionPolicy$/,/^---$/p' "$W/gated-on.yaml" | sed 's/^/    /'
 
 # =====================================================================================
@@ -239,14 +258,29 @@ expect "$(ar gated-a '{.metadata.annotations.e2e\.krateo\.io/controller-touch}')
 step "4. check 1: silver, with RBAC, cannot change spec.decision"
 out=$(kubectl -n "$NS" "${SILVER[@]}" patch accessrequest gated-a --type merge -p "$DECIDE" -v=6 2>&1); rc=$?
 [ "$rc" -ne 0 ] && pass "merge patch of spec.decision by silver is refused" || fail "silver decision patch was ALLOWED"
-has "$out" "$PREFIX" "the denial carries '$PREFIX'"
+has "$out" "$PREFIX" "the denial CONTAINS '$PREFIX'"
 has "$out" "ValidatingAdmissionPolicy '$POLICY'" "the denial names the policy $POLICY (positive control)"
-echo "  INFO  apiserver answer: $(grep -o 'status="[^"]*"' <<<"$out" | tail -1); message: $(grep -v '^I[0-9]' <<<"$out" | head -1 | cut -c1-260)"
+CODE=$(grep -o 'status="[0-9]*' <<<"$out" | tail -1 | tr -dc '0-9')
+echo "  INFO  apiserver answer: status=$CODE; message: $(grep -v '^I[0-9]' <<<"$out" | head -1 | cut -c1-300)"
+# THE CONTRACT with the portal: the refusal is HTTP 403 Forbidden.
+if [ "$EXPECT_LEGACY_422" = 1 ]; then
+  expect "$CODE" 422 "legacy arm: this installer answers 422 Invalid (no reason: Forbidden), so the 403 check below must fail"
+  if [ "$CODE" = 403 ]; then fail "legacy arm: the 403 contract holds already; drop EXPECT_LEGACY_422 for this installer"; else echo "EXPECTED-FAIL  the refusal is HTTP 403 Forbidden (got $CODE)"; fi
+else
+  expect "$CODE" 403 "the refusal is HTTP 403 Forbidden (the contract the portal reads)"
+fi
 expect "$(ar gated-a '{.spec.decision}')" Pending "decision unchanged after the refusal"
 expect "$(ar gated-a '{.metadata.annotations.access\.krateo\.io/decided-by}')" "" "no decided-by stamp written by the refused patch"
 out=$(kubectl -n "$NS" "${SILVER[@]}" get accessrequest gated-a -o json | jq '.spec.decision="Approved"' | kubectl -n "$NS" "${SILVER[@]}" replace -f - 2>&1); rc=$?
 if [ "$rc" -ne 0 ]; then has "$out" "$PREFIX" "a PUT (replace) of spec.decision by silver is refused the same way"; else fail "silver PUT was ALLOWED"; fi
 expect "$(ar gated-a '{.spec.decision}')" Pending "decision still Pending"
+
+step "4b. server dry-run: the policy runs on it (the safe check for a live cluster)"
+out=$(kubectl -n "$NS" "${SILVER[@]}" patch accessrequest gated-a --type merge -p "$DECIDE" --dry-run=server 2>&1); rc=$?
+if [ "$rc" -ne 0 ]; then has "$out" "$PREFIX" "dry-run by a loa:1 decider is refused by the policy"; else fail "dry-run by a loa:1 decider was ALLOWED"; fi
+out=$(kubectl -n "$NS" "${GOLD[@]}" patch accessrequest gated-a --type merge -p "$DECIDE" --dry-run=server 2>&1) \
+  && pass "dry-run by a loa:2 decider is allowed" || fail "dry-run by a loa:2 decider refused: $out"
+expect "$(ar gated-a '{.spec.decision}')" Pending "dry-runs wrote nothing"
 
 step "5. check 5: a non-decision change by silver is allowed"
 out=$(kubectl -n "$NS" "${SILVER[@]}" label accessrequest gated-a e2e-proof=1 --overwrite 2>&1) \
@@ -303,4 +337,5 @@ waitFor 60 allowed && pass "negative control: check 1's same patch is ALLOWED wi
 expect "$(ar gated-n '{.spec.decision}')" Approved "negative control: the decision persisted"
 
 echo
+[ "$EXPECT_LEGACY_422" = 1 ] && echo "legacy arm: the 403 check failed as expected; every other check passed iff FAILED is 0 below"
 if [ "$FAILS" -eq 0 ]; then echo "ALL PASS"; else echo "$FAILS FAILED"; diagnose; exit 1; fi
