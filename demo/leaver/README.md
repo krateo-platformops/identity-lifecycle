@@ -15,8 +15,24 @@ Written for, and rehearsed in CI (`.github/workflows/demo-leaver.yaml`, `ci/rehe
 | keycloak-config-kog (next installer tag) | 0.17.2 with oasgen-provider still 0.98.0; rehearsed as its own arm (it requires firstName, lastName and email on users, which are set; CRs measured about 2.5 minutes un-Ready per edit, so CI waits 12 minutes) |
 | krateo-keycloak-realm | 0.7.2 (demo's version; realm `krateo`, `identityLifecycle.enabled`); also rehearsed at 0.7.5 |
 
-Demo's identity-lifecycle version (0.6.3) is set by a per-component override in the Installer CR's `components`, not
-by main's pins file (0.7.2): read the CR, not the pins.
+The version actually running in an environment is the deployed release's chart version: read it with
+`helm list -n krateo-system` (identity-lifecycle and its CRDs release), not from this table or from a pins file.
+
+The newer stack is rehearsed as its own arms (base shape and the conflict arm):
+
+| component | version |
+|---|---|
+| identity-lifecycle (chart and crds chart) | 0.7.2 |
+| keycloak-config-kog | 0.17.2 |
+| oasgen-provider (crds, rest-dynamic-controller) | 1.11.0 (CR edits settle in about 7 seconds, against about 2.5 minutes on 0.98.0; CI still waits 12 minutes) |
+| krateo-keycloak-realm | 0.7.5 |
+| Keycloak | 26.6.3 (keycloak chart 0.4.2 default) |
+
+Changes in identity-lifecycle 0.7.x that were checked against this runbook: `accessRequest.deciders` now defaults to the
+realm baseline's `admins` group, the AgentClientRequest feature (off by default; its render refuses without the
+KeycloakClientEnablement CRD from keycloak-config-kog 0.17.0 or later) and chart RBAC additions for the deciders Role
+only. The leaver controller's reading of `spec.identityProvider` and the Role `identity-lifecycle-idp-secrets` are
+unchanged, so the runbook needs no change on 0.7.2.
 
 Not part of any release. It is read by hand and run by `run.sh`; nothing in it is installed by a chart.
 
@@ -58,7 +74,7 @@ Explicit, none secret, all printed by `./run.sh params` (set from your local cop
 
 Where these come from: copy `demo.env.template` to `demo.local.env` (untracked, listed in `.gitignore`) and fill it in from the target environment's Installer CR (`componentValues.identity-lifecycle.accessRequest.keycloak`); `run.sh` refuses to run while a `<placeholder>` is left. The chart values hold the Keycloak connection under `accessRequest.keycloak` (`url`,
 `realm`, `issuer`, `clientId`, `clientSecretRef`); `identityProvider` holds only `secretNamespaces` and `secretRefs`.
-The 0.6.3 leaver controller does NOT read `accessRequest.keycloak`: it reads the UserLifecycle's own
+The leaver controller (0.6.3 and 0.7.2) does NOT read `accessRequest.keycloak`: it reads the UserLifecycle's own
 `spec.identityProvider` (`internal/controllers/userlifecycle/userlifecycle.go` lines 130 to 137, the secret at line
 132). Your local env file copies the target environment's `accessRequest.keycloak` values into that block. The realm of the demo's own CRs
 (users, clients) is fixed `krateo` in the manifests.

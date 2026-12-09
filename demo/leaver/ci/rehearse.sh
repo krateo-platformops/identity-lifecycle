@@ -7,6 +7,7 @@
 #
 #   ci/rehearse.sh
 #
+# IL_VERSION installs the PUBLISHED identity-lifecycle and identity-lifecycle-crds charts of that version from the registry.
 # Env: KOG_VERSION (0.16.0), OASGEN_VERSION (0.98.0), IL_VERSION (0.6.3), REALM_VERSION (0.7.5), SNOWPLOW_VERSION
 # (1.12.90), AUTHN_VERSION (0.61.0), KC_CHART_VERSION (0.4.2: Keycloak is that chart's default image), OUT (./out).
 # Needs kind, kubectl, helm, jq, openssl, curl, docker. Every credential is generated inside the cluster; nothing
@@ -385,7 +386,35 @@ if env -u CONTEXT ./run.sh --kubeconfig "$KCFG" --yes precheck >/dev/null 2>&1; 
 [ "$CONFLICT" = 1 ] && export DECLARE_ENABLED=1
 if IL_ROLE_PREFIX=nonexistent RS precheck >/dev/null 2>&1; then fail "precheck passed with no such Role"; else pass "precheck refuses when the Role is absent"; fi
 RS precheck 2>&1 | tee $OUT/precheck.log; [ "${PIPESTATUS[0]}" = 0 ] && pass "precheck ok on this IL install" || fail "precheck"
+# Read-only timeline of the apply (kubectl get only; no wait or verdict depends on it): every keycloak-config-kog
+# RestDefinition Ready-condition transition (reason, message cut to 200 chars), and the creation time of the
+# Roles/RoleBindings oasgen-provider writes for secretRef grants (names end in -secretrefs; auth-secret grants too),
+# polled every 5 s while apply runs. A final pass records each CR's creationTimestamp, Ready time and the Secret
+# NAMES it references (never a value).
+TL=$OUT/rbac-timeline.log; : > $TL
+tl_snapshot() {
+  kc get restdefinitions.ogen.krateo.io -A -o json 2>/dev/null | jq -r '.items[]? | "RD \(.metadata.name) Ready=\([.status.conditions[]? | select(.type=="Ready") | "\(.status) \(.reason // "") \((.message // "")[0:200])"] | join(" | "))"' 2>/dev/null
+  kc get roles,rolebindings -A -o json 2>/dev/null | jq -r '.items[]? | select(.metadata.name | test("secret")) | "RBAC \(.kind) \(.metadata.namespace)/\(.metadata.name) created=\(.metadata.creationTimestamp)"' 2>/dev/null
+}
+tl_poll() {
+  : > $WK/tl.prev
+  while [ -f $WK/tl.run ]; do
+    tl_snapshot | sort > $WK/tl.cur
+    comm -13 $WK/tl.prev $WK/tl.cur | while IFS= read -r l; do echo "$(now) $l"; done >> $TL
+    cp $WK/tl.cur $WK/tl.prev
+    sleep 5
+  done
+}
+touch $WK/tl.run; tl_poll & TLPID=$!
 RS apply 2>&1 | tee $OUT/apply.log; [ "${PIPESTATUS[0]}" = 0 ] && pass "run.sh apply" || { fail "run.sh apply"; kc -n krateo-system get keycloakuser,keycloakclient -o wide; exit 1; }
+rm -f $WK/tl.run; wait $TLPID 2>/dev/null
+{
+  echo "--- final $(now): creation, Ready time and referenced Secret names (names only)"
+  kc -n krateo-system get keycloakusers.keycloak.ogen.krateo.io,keycloakclients.keycloak.ogen.krateo.io -l app.kubernetes.io/part-of=leaver-demo -o json 2>/dev/null \
+    | jq -r '.items[]? | "\(.kind)/\(.metadata.name) created=\(.metadata.creationTimestamp) ready=\([.status.conditions[]? | select(.type=="Ready") | "\(.status)@\(.lastTransitionTime)"] | join(",")) secretNames=\([.. | objects | (.valueSecretRef?, .clientSecretRef?) | select(. != null) | .name] | unique | join(","))"'
+  tl_snapshot | sort
+} >> $TL 2>&1 || true
+echo "--- rbac timeline"; cat $TL | cut -c1-400
 if [ "$IDARM" = 1 ]; then
   for u in leaver-target leaver-control; do
     kc -n leaver-test apply -f - >/dev/null <<YAML

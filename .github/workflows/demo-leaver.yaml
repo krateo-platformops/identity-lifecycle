@@ -2,7 +2,7 @@ name: demo-leaver
 
 # Rehearses demo/leaver on a throwaway kind cluster at the demo's versions: Keycloak 26.6.3 (the keycloak chart
 # 0.4.2's default image), keycloak-config-kog 0.16.0 with oasgen-provider / rest-dynamic-controller 0.98.0,
-# krateo-keycloak-realm 0.7.2 (demo) or 0.7.5 and identity-lifecycle 0.6.3 exporting audit records to an OpenTelemetry Collector
+# krateo-keycloak-realm 0.7.2 (demo) or 0.7.5 and identity-lifecycle 0.6.3 or 0.7.2 exporting audit records to an OpenTelemetry Collector
 # file sink. No secrets: Keycloak runs in the cluster and every credential is generated inside it.
 on:
   workflow_dispatch:
@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   rehearse:
-    name: rehearse (kog ${{ matrix.kog }}, realm ${{ matrix.realm }}, identity resource ${{ matrix.identity }}, conflict ${{ matrix.conflict }})
+    name: rehearse (il ${{ matrix.il }}, oasgen ${{ matrix.oasgen }}, kog ${{ matrix.kog }}, realm ${{ matrix.realm }}, identity resource ${{ matrix.identity }}, conflict ${{ matrix.conflict }})
     runs-on: ubuntu-latest
     timeout-minutes: 75
     strategy:
@@ -26,26 +26,50 @@ jobs:
           # demo's realm chart version, demo's shape (RoleBinding only: 3 audit records)
           - realm: "0.7.2"
             kog: "0.16.0"
+            oasgen: "0.98.0"
+            il: "0.6.3"
             identity: "0"
             conflict: "0"
           # the later realm chart, same shape
           - realm: "0.7.5"
             kog: "0.16.0"
+            oasgen: "0.98.0"
+            il: "0.6.3"
             identity: "0"
             conflict: "0"
           # demo's realm chart with a test identity resource listed (4 audit records)
           - realm: "0.7.2"
             kog: "0.16.0"
+            oasgen: "0.98.0"
+            il: "0.6.3"
             identity: "1"
             conflict: "0"
           # the keycloak-config-kog the next installer tag ships, with oasgen-provider still at 0.98.0
           - realm: "0.7.2"
             kog: "0.17.2"
+            oasgen: "0.98.0"
+            il: "0.6.3"
             identity: "0"
             conflict: "0"
           # evidence of the conflict: `enabled: true` declared on the target; the arm asserts the KOG re-enables it
           - realm: "0.7.2"
             kog: "0.16.0"
+            oasgen: "0.98.0"
+            il: "0.6.3"
+            identity: "0"
+            conflict: "1"
+          # the stack the target environment now runs, base shape
+          - realm: "0.7.5"
+            kog: "0.17.2"
+            oasgen: "1.11.0"
+            il: "0.7.2"
+            identity: "0"
+            conflict: "0"
+          # the same stack with `enabled: true` declared on the target (the KOG-vs-controller conflict is version-sensitive)
+          - realm: "0.7.5"
+            kog: "0.17.2"
+            oasgen: "1.11.0"
+            il: "0.7.2"
             identity: "0"
             conflict: "1"
     steps:
@@ -63,8 +87,9 @@ jobs:
           OUT: ${{ runner.temp }}/out
           REALM_VERSION: ${{ matrix.realm }}
           KOG_VERSION: ${{ matrix.kog }}
-          OASGEN_VERSION: "0.98.0"
-          # CRs measured about 2.5 minutes un-Ready per edit on oasgen 0.98.0: wait well past that
+          OASGEN_VERSION: ${{ matrix.oasgen }}
+          IL_VERSION: ${{ matrix.il }}
+          # CRs measured about 2.5 minutes un-Ready per edit on oasgen 0.98.0 (about 7 seconds on 1.11.0): wait well past the slower
           WAIT: 12m
           IDENTITY_ARM: ${{ matrix.identity }}
           CONFLICT_ARM: ${{ matrix.conflict }}
@@ -76,12 +101,13 @@ jobs:
           OUT: ${{ runner.temp }}/out
         run: |
           {
-            echo "### leaver rehearsal: kog ${{ matrix.kog }}, realm ${{ matrix.realm }}, identity resource ${{ matrix.identity }}, conflict ${{ matrix.conflict }}"
+            echo "### leaver rehearsal: il ${{ matrix.il }}, oasgen ${{ matrix.oasgen }}, kog ${{ matrix.kog }}, realm ${{ matrix.realm }}, identity resource ${{ matrix.identity }}, conflict ${{ matrix.conflict }}"
             echo '```'
             for f in check-before check-after check-after-settled; do
               echo "--- $f"; grep -hE '^(PASS|FAIL|RESULT) ' "$OUT/$f.log" 2>/dev/null || echo "no log"
             done
             echo "--- conflict timeline"; cat "$OUT/conflict-timeline.txt" 2>/dev/null || echo "not this arm"
+            echo "--- secretRef RBAC timeline"; grep -h "secretRef RBAC" "$OUT/rbac-timeline.log" 2>/dev/null | cut -c1-300 || true
             echo "--- audit actions"; cat "$OUT/audit-actions.txt" 2>/dev/null || echo "no audit log"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
@@ -89,6 +115,6 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: leaver-rehearsal-kog-${{ matrix.kog }}-realm-${{ matrix.realm }}-id-${{ matrix.identity }}-conflict-${{ matrix.conflict }}
+          name: leaver-rehearsal-il-${{ matrix.il }}-oasgen-${{ matrix.oasgen }}-kog-${{ matrix.kog }}-realm-${{ matrix.realm }}-id-${{ matrix.identity }}-conflict-${{ matrix.conflict }}
           path: ${{ runner.temp }}/out
           if-no-files-found: warn
