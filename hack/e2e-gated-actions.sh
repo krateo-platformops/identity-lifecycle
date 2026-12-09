@@ -153,6 +153,10 @@ controller:
 accessRequest:
   enabled: true
   namespace: $NS
+  # No stored-requests quota (0 renders none): kube-controller-manager's quota controller only counts a
+  # new custom resource after its ~5 minute resync, and every create is refused ("status unknown for
+  # quota") until then. The cap is not under test here.
+  maxStoredRequests: 0
   keycloak:
     url: http://keycloak.invalid:8080
     realm: krateo
@@ -195,9 +199,6 @@ roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: e2e-creator}
 subjects:
   - {apiGroup: rbac.authorization.k8s.io, kind: User, name: e2e-silver}
 RBACEOF
-# The apiserver refuses any create until the quota controller has counted the new resource (status.used).
-quota_ready() { kubectl -n "$NS" get resourcequota identity-lifecycle-access-requests -o json | jq -e '.status.used["count/accessrequests.identity.krateo.io"] != null'; }
-waitFor 90 quota_ready && pass "the request count quota has counted accessrequests" || fail "the quota never counted accessrequests"
 # Kyverno's stamp is live when a dry-run decision comes back carrying it.
 mkar probe e2eprobe
 stamp_live() { [ "$(kubectl -n "$NS" "${GOLD[@]}" patch accessrequest probe --type merge -p "$DECIDE" --dry-run=server \
