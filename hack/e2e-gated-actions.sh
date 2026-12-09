@@ -195,9 +195,9 @@ roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: e2e-creator}
 subjects:
   - {apiGroup: rbac.authorization.k8s.io, kind: User, name: e2e-silver}
 RBACEOF
-# The apiserver refuses any create while the request count quota has no status yet.
-quota_ready() { [ -n "$(kubectl -n "$NS" get resourcequota identity-lifecycle-access-requests -o jsonpath='{.status.hard}' 2>/dev/null)" ]; }
-waitFor 90 quota_ready && pass "the request count quota has a status" || fail "the quota never got a status"
+# The apiserver refuses any create until the quota controller has counted the new resource (status.used).
+quota_ready() { [ -n "$(kubectl -n "$NS" get resourcequota identity-lifecycle-access-requests -o jsonpath='{.status.used.count/accessrequests\.identity\.krateo\.io}' 2>/dev/null)" ]; }
+waitFor 90 quota_ready && pass "the request count quota has counted accessrequests" || fail "the quota never counted accessrequests"
 # Kyverno's stamp is live when a dry-run decision comes back carrying it.
 mkar probe e2eprobe
 stamp_live() { [ "$(kubectl -n "$NS" "${GOLD[@]}" patch accessrequest probe --type merge -p "$DECIDE" --dry-run=server \
