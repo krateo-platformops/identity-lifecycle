@@ -195,6 +195,9 @@ roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: e2e-creator}
 subjects:
   - {apiGroup: rbac.authorization.k8s.io, kind: User, name: e2e-silver}
 RBACEOF
+# The apiserver refuses any create while the request count quota has no status yet.
+quota_ready() { [ -n "$(kubectl -n "$NS" get resourcequota identity-lifecycle-access-requests -o jsonpath='{.status.hard}' 2>/dev/null)" ]; }
+waitFor 90 quota_ready && pass "the request count quota has a status" || fail "the quota never got a status"
 # Kyverno's stamp is live when a dry-run decision comes back carrying it.
 mkar probe e2eprobe
 stamp_live() { [ "$(kubectl -n "$NS" "${GOLD[@]}" patch accessrequest probe --type merge -p "$DECIDE" --dry-run=server \
@@ -254,7 +257,8 @@ expect "$(ar gated-a '{.metadata.labels.e2e-proof}')" 1 "the label persisted"
 step "6. check 3: a loa:2 caller without RBAC is refused by RBAC, not by the policy"
 out=$(kubectl -n "$NS" "${GOLD_NORBAC[@]}" patch accessrequest gated-a --type merge -p "$DECIDE" 2>&1); rc=$?
 if [ "$rc" -ne 0 ]; then pass "loa:2 without RBAC: refused"; else fail "loa:2 without RBAC was ALLOWED"; fi
-has "$out" 'cannot patch resource "accessrequests"' "  Forbidden by RBAC"
+has "$out" 'User "e2e-gold-norbac" cannot' "  Forbidden by RBAC (the apiserver's own RBAC answer)"
+expect "$(kubectl -n "$NS" "${GOLD_NORBAC[@]}" auth can-i patch accessrequests.identity.krateo.io 2>&1)" no "  RBAC: that caller cannot patch accessrequests"
 hasnt "$out" ValidatingAdmissionPolicy "  and not by the policy"
 expect "$(ar gated-a '{.spec.decision}')" Pending "decision unchanged"
 
