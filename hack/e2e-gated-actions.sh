@@ -176,9 +176,10 @@ controller:
 accessRequest:
   enabled: true
   namespace: $NS
-  # No stored-requests quota (0 renders none): kube-controller-manager's quota controller only counts a
-  # new custom resource after its ~5 minute resync, and every create is refused ("status unknown for
-  # quota") until then. The cap is not under test here.
+  # No stored-requests quota (0 renders none), ONLY because the gate under test is orthogonal to it: with the
+  # quota, every create is refused ("status unknown for quota") for about 5 minutes after install. That is a
+  # product bug, tracked in https://github.com/krateo-platformops/identity-lifecycle/issues/80 ; drop this
+  # line when it is fixed.
   maxStoredRequests: 0
   keycloak:
     url: http://keycloak.invalid:8080
