@@ -7,6 +7,7 @@
 #
 #   ci/rehearse.sh
 #
+# IL_VERSION installs the PUBLISHED identity-lifecycle and identity-lifecycle-crds charts of that version from the registry.
 # Env: KOG_VERSION (0.16.0), OASGEN_VERSION (0.98.0), IL_VERSION (0.6.3), REALM_VERSION (0.7.5), SNOWPLOW_VERSION
 # (1.12.90), AUTHN_VERSION (0.61.0), KC_CHART_VERSION (0.4.2: Keycloak is that chart's default image), OUT (./out).
 # Needs kind, kubectl, helm, jq, openssl, curl, docker. Every credential is generated inside the cluster; nothing
