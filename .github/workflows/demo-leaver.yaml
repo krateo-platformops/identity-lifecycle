@@ -107,6 +107,7 @@ jobs:
               echo "--- $f"; grep -hE '^(PASS|FAIL|RESULT) ' "$OUT/$f.log" 2>/dev/null || echo "no log"
             done
             echo "--- conflict timeline"; cat "$OUT/conflict-timeline.txt" 2>/dev/null || echo "not this arm"
+            echo "--- secretRef RBAC timeline"; grep -h "secretRef RBAC" "$OUT/rbac-timeline.log" 2>/dev/null | cut -c1-300 || true
             echo "--- audit actions"; cat "$OUT/audit-actions.txt" 2>/dev/null || echo "no audit log"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
