@@ -71,14 +71,20 @@ GOLD_NORBAC=(--as=e2e-gold-norbac --as-group=krateo:loa:1 --as-group=krateo:loa:
 CTRL=(--as=system:serviceaccount:krateo-system:identity-lifecycle-controller)
 
 ar() { kubectl -n "$NS" get accessrequest "$1" -o jsonpath="$2" 2>/dev/null; }
-mkar() { # mkar <name> <username>: a well-formed Pending request, created by the cluster admin
-  kubectl -n "$NS" create -f - >/dev/null 2>&1 <<MKEOF
+mkar() { # mkar <name> <username>: a well-formed Pending request, created by the cluster admin (retried: Kyverno's webhook may still be settling)
+  local out i
+  for i in $(seq 1 30); do
+    out=$(kubectl -n "$NS" create -f - 2>&1 <<MKEOF
 apiVersion: identity.krateo.io/v1alpha1
 kind: AccessRequest
 metadata: {name: $1, namespace: $NS}
 spec: {firstName: "Ex", lastName: "Why", email: "$1@e2e.example.invalid", company: "C", country: "IT", username: "$2",
        useCase: "u", consentProcessing: true, source: "portal", decision: "Pending"}
 MKEOF
+) && return 0
+    sleep 2
+  done
+  fail "could not create AccessRequest $1: $out"; return 1
 }
 DECIDE='{"spec":{"decision":"Approved"}}'
 
