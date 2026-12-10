@@ -27,20 +27,6 @@ jobs:
   e2e:
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # The released installer (the script's INSTALLER_VERSION): answers 422, the 403 contract check is
-          # expected to fail there and the arm is green iff that is observed.
-          - arm: released
-            installer_ref: ""
-            expect_legacy_422: "1"
-          # installer PR 1564 (reason: Forbidden), rendered from this exact commit; all checks must pass.
-          - arm: installer-sha
-            installer_ref: 9e7250283dce1903f589613635f92d702138854d
-            expect_legacy_422: "0"
-    name: e2e (${{ matrix.arm }})
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
@@ -49,8 +35,6 @@ jobs:
       - name: e2e
         env:
           INSTALLER_VERSION: ${{ inputs.installer_version }}
-          INSTALLER_REF: ${{ matrix.installer_ref }}
-          EXPECT_LEGACY_422: ${{ matrix.expect_legacy_422 }}
         run: |
           set -euo pipefail
           export KUBECONFIG="$RUNNER_TEMP/kind.kubeconfig"
@@ -58,7 +42,6 @@ jobs:
           kubectl version
           # an empty input must fall back to the script's pin, not override it with ""
           [ -n "$INSTALLER_VERSION" ] || unset INSTALLER_VERSION
-          [ -n "$INSTALLER_REF" ] || unset INSTALLER_REF
           bash hack/e2e-gated-actions.sh 2>&1 | tee "$RUNNER_TEMP/e2e.log"
       - name: PASS and FAIL lines
         if: always()

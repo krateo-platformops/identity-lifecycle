@@ -33,7 +33,7 @@ set -uo pipefail
 : "${KUBECONFIG:?point KUBECONFIG at a disposable kind cluster}"
 
 # ---- the pins: every version is set HERE and nowhere else ----
-INSTALLER_VERSION="${INSTALLER_VERSION:-0.3.762}"   # krateo-platformops/installer chart whose gated-actions template is tested
+INSTALLER_VERSION="${INSTALLER_VERSION:-0.3.766}"   # krateo-platformops/installer chart whose gated-actions template is tested
 IL_IMAGE_TAG="${IL_IMAGE_TAG:-0.7.4}"               # identity-lifecycle controller image (the chart is this tree's)
 AUTHN_VERSION="${AUTHN_VERSION:-0.61.0}"            # authn-crds: the mapping CRD the chart's ServiceAccount mapping needs
 KYVERNO_CHART_VERSION="${KYVERNO_CHART_VERSION:-3.9.2}"  # Kyverno v1.19.2 (policies.kyverno.io/v1)
@@ -42,10 +42,6 @@ RENDER_KUBE_VERSION=1.36.0
 # Installer source: the released chart above, OR a git commit of krateo-platformops/installer (a full sha),
 # rendered from a checkout of its chart/ directory. The ref wins when both are set.
 INSTALLER_REF="${INSTALLER_REF:-}"
-# EXPECT_LEGACY_422=1 marks the arm that renders a policy WITHOUT `reason: Forbidden` (installer <= 0.3.762):
-# the strict 403 check must FAIL there and the apiserver must answer 422 Invalid. The arm is green iff
-# that is observed and nothing else fails. Without it, the 403 check is an ordinary assertion.
-EXPECT_LEGACY_422="${EXPECT_LEGACY_422:-0}"
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 NS=krateo-access-requests
@@ -143,6 +139,7 @@ render() { helm template installer $INSTALLER_SRC \
 render "$W/installer-on.yaml" > "$W/gated-on.yaml" 2> "$W/render-on.err" \
   && pass "installer ($INSTALLER_WHAT) renders the gated-actions template (enabled=true)" \
   || { fail "render enabled=true"; cat "$W/render-on.err"; exit 1; }
+grep -q 'reason: Forbidden' "$W/gated-on.yaml" && pass "rendered policy carries reason: Forbidden" || fail "rendered policy has no reason: Forbidden"
 for k in ValidatingAdmissionPolicy ValidatingAdmissionPolicyBinding ConfigMap; do
   grep -q "^kind: $k\$" "$W/gated-on.yaml" && pass "rendered: $k" || fail "rendered: no $k"
 done
@@ -267,13 +264,9 @@ has "$out" "$PREFIX" "the denial CONTAINS '$PREFIX'"
 has "$out" "ValidatingAdmissionPolicy '$POLICY'" "the denial names the policy $POLICY (positive control)"
 CODE=$(grep -o 'status="[0-9]*' <<<"$out" | tail -1 | tr -dc '0-9')
 echo "  INFO  apiserver answer: status=$CODE; message: $(grep -v '^I[0-9]' <<<"$out" | head -1 | cut -c1-300)"
-# THE CONTRACT with the portal: the refusal is HTTP 403 Forbidden.
-if [ "$EXPECT_LEGACY_422" = 1 ]; then
-  expect "$CODE" 422 "legacy arm: this installer answers 422 Invalid (no reason: Forbidden), so the 403 check below must fail"
-  if [ "$CODE" = 403 ]; then fail "legacy arm: the 403 contract holds already; drop EXPECT_LEGACY_422 for this installer"; else echo "EXPECTED-FAIL  the refusal is HTTP 403 Forbidden (got $CODE)"; fi
-else
-  expect "$CODE" 403 "the refusal is HTTP 403 Forbidden (the contract the portal reads)"
-fi
+# THE CONTRACT with the portal: the refusal is HTTP 403 Forbidden (the policy carries `reason: Forbidden`).
+expect "$CODE" 403 "the refusal is HTTP 403 Forbidden (the contract the portal reads)"
+has "$out" "Error from server (Forbidden)" "the Status reason is Forbidden"
 expect "$(ar gated-a '{.spec.decision}')" Pending "decision unchanged after the refusal"
 expect "$(ar gated-a '{.metadata.annotations.access\.krateo\.io/decided-by}')" "" "no decided-by stamp written by the refused patch"
 out=$(kubectl -n "$NS" "${SILVER[@]}" get accessrequest gated-a -o json | jq '.spec.decision="Approved"' | kubectl -n "$NS" "${SILVER[@]}" replace -f - 2>&1); rc=$?
@@ -342,5 +335,4 @@ waitFor 60 allowed && pass "negative control: check 1's same patch is ALLOWED wi
 expect "$(ar gated-n '{.spec.decision}')" Approved "negative control: the decision persisted"
 
 echo
-[ "$EXPECT_LEGACY_422" = 1 ] && echo "legacy arm: the 403 check failed as expected; every other check passed iff FAILED is 0 below"
 if [ "$FAILS" -eq 0 ]; then echo "ALL PASS"; else echo "$FAILS FAILED"; diagnose; exit 1; fi
