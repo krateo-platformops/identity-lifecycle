@@ -7,8 +7,8 @@ name: e2e-gated-actions
 on:
   workflow_dispatch:
     inputs:
-      installer_version:
-        description: Installer chart version whose gated-actions template is tested (empty = the script's pin)
+      installer_ref:
+        description: Full commit sha of krateo-platformops/installer for the fix arm (empty = the default in this workflow)
         default: ""
   pull_request:
     paths:
@@ -25,8 +25,26 @@ permissions:
 
 jobs:
   e2e:
+    name: e2e (${{ matrix.arm }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Positive control: the released installer ships the identity-lifecycle entry with the condition
+          # `object.spec.decision != oldObject.spec.decision`, which does not see spec.priorTrialChoice. The
+          # same test must therefore SEE the hole (a choice-only update by a loa:1 caller is admitted).
+          - arm: released-0.3.790
+            installer_version: "0.3.790"
+            installer_ref: ""
+            expect_choice_gated: "0"
+          # The proposed fix (installer PR 1634), rendered from the installer repo at this exact commit with
+          # the chart's own default actions: the choice-only update must need the step-up.
+          - arm: installer-ref
+            installer_version: ""
+            installer_ref: ${{ inputs.installer_ref || 'b477f468235280d3601e470c34cd85258df38ede' }}
+            expect_choice_gated: "1"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
@@ -34,18 +52,20 @@ jobs:
           install_only: true
       - name: e2e
         env:
-          INSTALLER_VERSION: ${{ inputs.installer_version }}
+          INSTALLER_VERSION: ${{ matrix.installer_version }}
+          INSTALLER_REF: ${{ matrix.installer_ref }}
+          INSTALLER_ACTIONS: chart
+          EXPECT_CHOICE_GATED: ${{ matrix.expect_choice_gated }}
         run: |
           set -euo pipefail
           export KUBECONFIG="$RUNNER_TEMP/kind.kubeconfig"
           kind create cluster --name gated --kubeconfig "$KUBECONFIG" --wait 120s
           kubectl version
-          # an empty input must fall back to the script's pin, not override it with ""
           [ -n "$INSTALLER_VERSION" ] || unset INSTALLER_VERSION
           bash hack/e2e-gated-actions.sh 2>&1 | tee "$RUNNER_TEMP/e2e.log"
       - name: PASS and FAIL lines
         if: always()
-        run: grep -E '^(PASS|FAIL|EXPECTED-FAIL|ALL PASS|[0-9]+ FAILED)' "$RUNNER_TEMP/e2e.log" || true
+        run: grep -E '^(PASS|FAIL|EXPECTED-FAIL|ALL PASS|[0-9]+ FAILED)|^  (INFO|installer source|VAP read back)|^    (matchCondition|validation)' "$RUNNER_TEMP/e2e.log" || true
       - name: delete the cluster
         if: always()
         run: kind delete cluster --name gated --kubeconfig "$RUNNER_TEMP/kind.kubeconfig"
