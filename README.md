@@ -226,6 +226,11 @@ is filed before the requester's email address is confirmed:
    a wrong token is counted only after its answer is written, so the timing does not tell an
    unknown link from a wrong token. The confirmation email carries no text the requester
    typed (not even the first name): anyone can file a form for any address.
+   It is `multipart/alternative`: the plain text, and a branded HTML part (light only,
+   inline styles, tables) whose only variable content is the link and the validity period,
+   HTML-escaped; the link is the button's `href` and is shown as text. The logo is a small PNG
+   inside the message (`multipart/related`, `cid:`), so the email loads nothing remote and has
+   no tracking; `hack/gen-email-logo.sh` regenerates it from a pinned source.
 
 **Enumeration bound.** A username's availability is answered only to the holder of a live
 link, so every answer costs a confirmed mailbox, and one link gets at most
