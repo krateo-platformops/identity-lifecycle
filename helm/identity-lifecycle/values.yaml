@@ -227,6 +227,20 @@ accessRequest:
   deciders:
     groups: [admins]
     users: []
+  # Expired trials of a requested username. The trial-reaper records a username whose trial it tore
+  # down in the ConfigMap `ledgerName` (key = username, value = RFC 3339 time) and a policy then
+  # refuses that user's next sign-in. With the check on, the controller reads that ConfigMap
+  # (status.priorTrial.expiredAt), and an approval of such a username creates nothing until the
+  # administrator sets spec.priorTrialChoice: newTrial (the ledger key is removed) or standard
+  # (tenant-plans[tenant-<username>] = standard, then the ledger key is removed). The chart grants
+  # the controller `get` + `patch` on exactly these two ConfigMaps (resourceNames) in `namespace`:
+  # no list, no watch, no other ConfigMap, no Secret. A missing ledger means "no prior trial".
+  # Set enabled: false where there is no trial-reaper: nothing is read, no Role is rendered.
+  priorTrial:
+    enabled: true
+    namespace: krateo-system
+    ledgerName: trial-ledger
+    plansName: tenant-plans
   # The HubSpot copy (Krateo is the source of truth; a HubSpot outage never blocks a request).
   hubspot:
     enabled: false

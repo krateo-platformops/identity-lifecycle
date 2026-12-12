@@ -100,6 +100,16 @@ Required values fail the render when the controller is enabled without them.
 - name: IDENTITY_LIFECYCLE_AR_SMTP_CLIENT_SECRET_FILE
   value: /var/run/secrets/access-request/smtp/client-secret
 {{- end }}
+{{- with .priorTrial }}{{- if .enabled }}
+- name: IDENTITY_LIFECYCLE_AR_PRIOR_TRIAL_ENABLED
+  value: "true"
+- name: IDENTITY_LIFECYCLE_AR_PRIOR_TRIAL_NAMESPACE
+  value: {{ required "accessRequest.priorTrial.namespace is required" .namespace | quote }}
+- name: IDENTITY_LIFECYCLE_AR_PRIOR_TRIAL_LEDGER
+  value: {{ required "accessRequest.priorTrial.ledgerName is required" .ledgerName | quote }}
+- name: IDENTITY_LIFECYCLE_AR_PRIOR_TRIAL_PLANS
+  value: {{ required "accessRequest.priorTrial.plansName is required" .plansName | quote }}
+{{- end }}{{- end }}
 {{- if .hubspot.enabled }}
 - name: IDENTITY_LIFECYCLE_AR_HUBSPOT_ENABLED
   value: "true"

@@ -52,6 +52,21 @@ func TestAccessRequestOptions(t *testing.T) {
 	}
 	t.Setenv(arEnv+"SMTP_MODE", "plain")
 
+	// The prior-trial check: off unless enabled, then the trial-reaper's names.
+	if o, _ := OptionsFromEnv(); o.PriorTrial != nil {
+		t.Fatalf("prior trial is off by default: %+v", o.PriorTrial)
+	}
+	t.Setenv(arEnv+"PRIOR_TRIAL_ENABLED", "true")
+	if o, err := OptionsFromEnv(); err != nil || o.PriorTrial == nil || o.PriorTrial.Namespace != "krateo-system" ||
+		o.PriorTrial.LedgerName != "trial-ledger" || o.PriorTrial.PlansName != "tenant-plans" {
+		t.Fatalf("prior trial defaults: %+v %v", o, err)
+	}
+	t.Setenv(arEnv+"PRIOR_TRIAL_LEDGER", "my-ledger")
+	if o, _ := OptionsFromEnv(); o.PriorTrial.LedgerName != "my-ledger" {
+		t.Fatalf("ledger name: %+v", o.PriorTrial)
+	}
+	t.Setenv(arEnv+"PRIOR_TRIAL_ENABLED", "false")
+
 	t.Setenv(arEnv+"HUBSPOT_ENABLED", "true")
 	if _, err := OptionsFromEnv(); err == nil || !strings.Contains(err.Error(), arEnv+"HUBSPOT_TOKEN_FILE") {
 		t.Fatalf("HubSpot enabled without settings: got %v", err)

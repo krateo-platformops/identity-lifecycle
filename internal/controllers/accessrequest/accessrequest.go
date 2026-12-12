@@ -298,6 +298,8 @@ type external struct {
 	cap        *capWatch
 
 	plan plan
+	// priorTrial is the choice Observe found to carry out first, or nil.
+	priorTrial *priorTrialPlan
 	// observed is the status Observe computed. The runtime's finalizer
 	// update on a first pass reloads the object (and so its status) from
 	// the apiserver; Update puts the observation back.
@@ -329,6 +331,7 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 	}
 	e.cap.check(ctx)
 	e.plan = plan{}
+	e.priorTrial = nil
 	now := e.now()
 	st := &cr.Status
 
@@ -339,6 +342,7 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 	case decision == "" || decision == accessrequestv1alpha1.DecisionPending:
 		st.Phase = accessrequestv1alpha1.PhasePending
 		ready = notReady(accessrequestv1alpha1.ReasonAwaitingDecision, "awaiting an administrator's decision")
+		e.observePriorTrial(ctx, cr)
 
 	case !stampOK:
 		// Fail closed: a decision without its own stamp is never acted on.
@@ -474,7 +478,16 @@ func (e *external) observeApproved(ctx context.Context, cr *accessrequestv1alpha
 			st.Phase = accessrequestv1alpha1.PhaseConflict
 			return notReady(accessrequestv1alpha1.ReasonUsernameTaken, why+"; nothing was written"), nil
 		}
+		// An expired trial of this name: the administrator's choice is carried
+		// out first, and without one nothing is created.
 		st.Phase = accessrequestv1alpha1.PhaseApproved
+		wait, err := e.priorTrialGate(ctx, cr)
+		if wait != nil {
+			return *wait, err
+		}
+		if err != nil {
+			return commonv1.Condition{}, err
+		}
 		if adopt != "" {
 			// The user this request created on a pass whose answer was lost.
 			e.plan.adopt, e.plan.join, e.plan.email = adopt, true, true
@@ -541,6 +554,14 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 		cr.Status = *e.observed.DeepCopy()
 	}
 	p := e.plan
+	if e.priorTrial != nil {
+		if err := e.resolvePriorTrial(ctx, cr, e.priorTrial.choice); err != nil {
+			return err
+		}
+		if e.withdrawn(cr, "resolving the prior trial") {
+			return nil
+		}
+	}
 	if p.adopt != "" {
 		if err := e.persist(ctx, cr, func(st *accessrequestv1alpha1.AccessRequestStatus) {
 			st.KeycloakUserID = p.adopt

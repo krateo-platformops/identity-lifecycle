@@ -123,6 +123,19 @@ type AccessRequestOptions struct {
 
 	// HubSpot is nil when the HubSpot copy is off.
 	HubSpot *HubSpotOptions
+
+	// PriorTrial is nil when the prior-trial check is off (no trial-reaper).
+	PriorTrial *PriorTrialOptions
+}
+
+// PriorTrialOptions name the two ConfigMaps of the trial-reaper that an
+// approval reads and, on the administrator's choice, patches: the ledger of
+// expired trials (key = username, value = RFC 3339 time) and the tenant plans
+// (key = tenant namespace, value = plan).
+type PriorTrialOptions struct {
+	Namespace  string
+	LedgerName string
+	PlansName  string
 }
 
 // AuthnOptions configure the client of authn's username check.
