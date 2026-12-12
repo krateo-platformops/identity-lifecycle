@@ -198,10 +198,13 @@ spec:
         operations: ["UPDATE"]
         resources: ["accessrequests"]
   matchConditions:
+    # The decision is the approval AND its prior-trial choice: a change of either is stamped.
     - name: decision-changes
       expression: >-
         (has(object.spec.decision) ? object.spec.decision : 'Pending') !=
-        (has(oldObject.spec.decision) ? oldObject.spec.decision : 'Pending')
+        (has(oldObject.spec.decision) ? oldObject.spec.decision : 'Pending') ||
+        (has(object.spec.priorTrialChoice) ? object.spec.priorTrialChoice : '') !=
+        (has(oldObject.spec.priorTrialChoice) ? oldObject.spec.priorTrialChoice : '')
   mutations:
     - patchType: ApplyConfiguration
       applyConfiguration:
@@ -217,7 +220,7 @@ spec:
 ---
 # The stamp is the platform's only:
 #   - a request is filed Pending, without either annotation;
-#   - an update that changes the decision carries the stamp of that update (the mutation's: the
+#   - an update that changes the decision (or its spec.priorTrialChoice, part of the approval) carries the stamp of that update (the mutation's: the
 #     requesting user and the new decision; mutation runs before validation);
 #   - an update that does not change the decision changes neither annotation.
 apiVersion: policies.kyverno.io/v1
@@ -265,6 +268,8 @@ spec:
       expression: "has(object.spec.priorTrialChoice) ? object.spec.priorTrialChoice : ''"
     - name: oldChoice
       expression: "request.operation == 'UPDATE' && has(oldObject.spec.priorTrialChoice) ? oldObject.spec.priorTrialChoice : ''"
+    - name: decisionChanged
+      expression: "variables.decision != variables.oldDecision || variables.choice != variables.oldChoice"
     - name: isDecider
       expression: >-
         !request.userInfo.username.startsWith('system:serviceaccount:') &&
@@ -276,21 +281,19 @@ spec:
     - expression: "request.operation != 'CREATE' || variables.decision == 'Pending'"
       message: "an AccessRequest is filed with decision Pending"
     - expression: >-
-        request.operation != 'UPDATE' || variables.decision == variables.oldDecision ||
+        request.operation != 'UPDATE' || !variables.decisionChanged ||
         (variables.by == request.userInfo.username && variables.value == variables.decision)
       message: "a decision carries the stamp of the update that makes it (decided-by = the requesting user, decided-value = the decision)"
-    - expression: "request.operation != 'UPDATE' || variables.decision == variables.oldDecision || variables.isDecider"
-      message: "only a member of the decider groups or a listed decider changes spec.decision, never a ServiceAccount"
-    # spec.priorTrialChoice is part of the approval: only a decider sets or changes it, and a request
-    # is never filed with one (the intake cannot pre-choose for the administrator).
+    - expression: "request.operation != 'UPDATE' || !variables.decisionChanged || variables.isDecider"
+      message: "only a member of the decider groups or a listed decider changes spec.decision or spec.priorTrialChoice, never a ServiceAccount"
+    # spec.priorTrialChoice is part of the approval: it is stamped and restricted like the decision, and a
+    # request is never filed with one (the intake cannot pre-choose for the administrator).
     - expression: "request.operation != 'CREATE' || variables.choice == ''"
       message: "an AccessRequest is filed without spec.priorTrialChoice"
-    - expression: "request.operation != 'UPDATE' || variables.choice == variables.oldChoice || variables.isDecider"
-      message: "only a member of the decider groups or a listed decider changes spec.priorTrialChoice, never a ServiceAccount"
     - expression: >-
-        request.operation != 'UPDATE' || variables.decision != variables.oldDecision ||
+        request.operation != 'UPDATE' || variables.decisionChanged ||
         (variables.by == variables.oldBy && variables.value == variables.oldValue)
-      message: "access.krateo.io/decided-by and decided-value change only with the decision"
+      message: "access.krateo.io/decided-by and decided-value change only with the decision (or its spec.priorTrialChoice)"
 {{- if or .deciders.groups .deciders.users }}
 ---
 # The right to decide, from the same list the NamespacedValidatingPolicy above restricts the

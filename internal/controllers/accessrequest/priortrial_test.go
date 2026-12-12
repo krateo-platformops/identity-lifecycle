@@ -3,6 +3,7 @@ package accessrequest
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
@@ -107,6 +108,12 @@ func TestApprovalWithoutChoiceWaits(t *testing.T) {
 	cr := h.get()
 	if c := cr.GetCondition(commonv1.TypeReady); c.Status != metav1.ConditionFalse || c.Reason != accessrequestv1alpha1.ReasonPriorTrialChoiceRequired {
 		t.Fatalf("want Ready False PriorTrialChoiceRequired, got %s %s", c.Status, c.Reason)
+	}
+	if cr.Status.Phase != accessrequestv1alpha1.PhaseAwaitingPriorTrialChoice {
+		t.Fatalf("want phase AwaitingPriorTrialChoice, got %q", cr.Status.Phase)
+	}
+	if c := cr.GetCondition(commonv1.TypeReady); !strings.Contains(c.Message, "2026-12-01T10:00:00Z") {
+		t.Fatalf("the message must name the expiry: %q", c.Message)
 	}
 	if cr.Status.KeycloakUserID != "" || h.keycloakWrites() != 0 {
 		t.Fatal("nothing may be created while the choice is missing")

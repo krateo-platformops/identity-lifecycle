@@ -27,6 +27,9 @@
 #      end state;
 #   5. a non-decision change (label, annotation) by a silver caller is allowed;
 #   6. a create by a silver caller is unaffected;
+#   6b. the prior-trial choice is part of the decision: changing ONLY spec.priorTrialChoice of an
+#      approved request needs the same step-up (silver refused with the same denial, gold allowed and
+#      stamped), and, once set, it cannot be changed again (the CRD's rule);
 #   7. positive control: the binding exists and check 1's denial names the policy; negative control:
 #      with gatedActions.enabled=false the same patch is allowed.
 set -uo pipefail
@@ -118,7 +121,8 @@ componentValues:
             - v1alpha1
           namespaces:
             - krateo-access-requests
-        condition: "request.operation == 'UPDATE' && (has(object.spec.decision) ? string(object.spec.decision) : 'Pending') != (has(oldObject.spec.decision) ? string(oldObject.spec.decision) : 'Pending')"
+        # The decision is the approval AND its prior-trial choice (spec.priorTrialChoice): a change of either is gated.
+        condition: "request.operation == 'UPDATE' && ((has(object.spec.decision) ? string(object.spec.decision) : 'Pending') != (has(oldObject.spec.decision) ? string(oldObject.spec.decision) : 'Pending') || (has(object.spec.priorTrialChoice) ? string(object.spec.priorTrialChoice) : '') != (has(oldObject.spec.priorTrialChoice) ? string(oldObject.spec.priorTrialChoice) : ''))"
 INSTEOF
 sed 's/enabled: true/enabled: false/' "$W/installer-on.yaml" > "$W/installer-off.yaml"
 if [ -n "$INSTALLER_REF" ]; then
@@ -300,6 +304,19 @@ out=$(kubectl -n "$NS" "${GOLD[@]}" patch accessrequest gated-a --type merge -p 
   && pass "gold: merge patch of spec.decision allowed" || fail "gold decision refused: $out"
 expect "$(ar gated-a '{.spec.decision}')" Approved "the decision persisted"
 expect "$(ar gated-a '{.metadata.annotations.access\.krateo\.io/decided-by}/{.metadata.annotations.access\.krateo\.io/decided-value}')" e2e-gold/Approved "Kyverno stamped the gold caller and the decision"
+
+step "7b. the prior-trial choice is gated like the decision"
+CHOOSE='{"spec":{"priorTrialChoice":"newTrial"}}'
+out=$(kubectl -n "$NS" "${SILVER[@]}" patch accessrequest gated-a --type merge -p "$CHOOSE" 2>&1); rc=$?
+if [ "$rc" -ne 0 ]; then has "$out" "$PREFIX" "silver: a change of ONLY spec.priorTrialChoice is refused with the step-up denial"; else fail "silver choice patch was ALLOWED"; fi
+expect "$(ar gated-a '{.spec.priorTrialChoice}')" "" "choice unchanged after the refusal"
+out=$(kubectl -n "$NS" "${GOLD[@]}" patch accessrequest gated-a --type merge -p "$CHOOSE" 2>&1) \
+  && pass "gold: setting spec.priorTrialChoice allowed" || fail "gold choice refused: $out"
+expect "$(ar gated-a '{.spec.priorTrialChoice}')" newTrial "the choice persisted"
+expect "$(ar gated-a '{.metadata.annotations.access\.krateo\.io/decided-by}/{.metadata.annotations.access\.krateo\.io/decided-value}')" e2e-gold/Approved "the choice is stamped like the decision"
+out=$(kubectl -n "$NS" "${GOLD[@]}" patch accessrequest gated-a --type merge -p '{"spec":{"priorTrialChoice":"standard"}}' 2>&1); rc=$?
+if [ "$rc" -ne 0 ]; then has "$out" "cannot be changed or removed" "once set, the choice cannot be changed, even by gold"; else fail "a set choice was changed"; fi
+expect "$(ar gated-a '{.spec.priorTrialChoice}')" newTrial "choice still newTrial"
 
 step "8. check 4: a request decided by a gold decider reaches its end state through the controller"
 mkar gated-r e2egatedr

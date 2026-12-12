@@ -477,23 +477,27 @@ set it to `false` where there is no trial-reaper: nothing is read and no Role is
   key, exposes `status.priorTrial.expiredAt` (RFC 3339, normalised to UTC; the raw value if it does not
   parse). The portal shows "previous trial expired on <date>". Absent when the username is not in the
   ledger. A missing ledger ConfigMap means "no prior trial", never an error.
-- **The choice**, `spec.priorTrialChoice` (optional; `newTrial` or `standard`, enforced by the CRD), set by a
-  decider with the approval or after it. Only a decider may set or change it (the decided-by
-  `NamespacedValidatingPolicy` refuses anyone else, and a request is never filed with one):
+- **The choice**, `spec.priorTrialChoice` (optional; `newTrial` or `standard`, enforced by the CRD), is part of the
+  decision. A decider sets it with the approval or after it, never on a Pending request, and **once**: the CRD
+  refuses a change or a removal afterwards. It is stamped and restricted exactly like `spec.decision`: the
+  decided-by policies stamp `decided-by`/`decided-value` on the update that changes it, only a decider may change
+  it, and a request is never filed with one. A step-up gate on decisions (the installer's gated-actions policy)
+  must treat a change of `spec.priorTrialChoice` as a decision too: its `condition` has to include it (see
+  `hack/e2e-gated-actions.sh`, which proves it):
   - `newTrial`: the username's key is removed from the ledger; the next sign-in starts a fresh trial.
   - `standard`: `tenant-plans[tenant-<username>] = "standard"` is set, then the ledger key is removed
     (it would otherwise still refuse the sign-in). An existing entry for that tenant is replaced (the
     Event names the previous value).
 - **No choice, no user.** An approval of a username that is in the ledger, without a choice, creates
-  nothing: Ready is `False` with reason `PriorTrialChoiceRequired` (and a Warning Event), the phase stays
-  `Approved`, and the request waits for the choice; nothing else is written.
+  nothing: the phase is `AwaitingPriorTrialChoice` and Ready is `False` with reason `PriorTrialChoiceRequired`,
+  whose message names the expiry date (and a Warning Event); the request waits for the choice, nothing is written.
 - **Order and safety.** The resolution runs before the Keycloak user and the email. Each write is a JSON
   patch that begins with a `test` operation (on the value read, or on the ConfigMap's `resourceVersion`
   when the key is new), so a concurrent edit makes the patch fail instead of being overwritten (Ready
   `PriorTrialResolveFailed`, retried with backoff; the next pass re-reads). Each touches exactly one key and
   is idempotent: a pass that stopped between the two is redone safely. Only when both are done is
   `status.priorTrial.resolution` (`newTrial` or `standard`) and `resolvedAt` recorded, and a Normal Event
-  `PriorTrialResolved` emitted. After that the request is never resolved again; changing the choice has no effect.
+  `PriorTrialResolved` emitted. After that the request is never resolved again.
 - **Not in the ledger.** `spec.priorTrialChoice` is ignored and recorded as `status.priorTrial.ignoredChoice`
   (a Normal Event `PriorTrialChoiceIgnored`); the approval behaves exactly as without the feature.
 - **`standard` without `tenant-plans`.** The ConfigMap is never created: Ready is `False` with reason
@@ -511,7 +515,7 @@ spec:
   username: alice
   decision: Approved
 status:
-  phase: Approved
+  phase: AwaitingPriorTrialChoice
   decidedBy: an-admin
   priorTrial:
     expiredAt: "2026-12-01T10:00:00Z"

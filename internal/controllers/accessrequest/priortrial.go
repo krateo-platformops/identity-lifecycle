@@ -168,6 +168,7 @@ func (e *external) priorTrialGate(ctx context.Context, cr *accessrequestv1alpha1
 		if c := cr.GetCondition(commonv1.TypeReady); c.Reason != accessrequestv1alpha1.ReasonPriorTrialChoiceRequired {
 			e.rec.Event(cr, plumbingevent.Warning(reasonPriorTrialChoiceRequired, actionResolvePriorTrial, errors.New(msg)))
 		}
+		st.Phase = accessrequestv1alpha1.PhaseAwaitingPriorTrialChoice
 		c := notReady(accessrequestv1alpha1.ReasonPriorTrialChoiceRequired, msg)
 		return &c, nil
 	}

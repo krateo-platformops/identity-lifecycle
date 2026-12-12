@@ -115,7 +115,7 @@ if [ -n "$vpol" ]; then
   grep -q 'expression: "\[\\"admins\\"\]"' "$vpol" || err "the decider groups default is not [admins]"
   grep -q "startsWith('system:serviceaccount:')" "$vpol" || err "a ServiceAccount is not refused as a decider"
   grep -q 'variables.isDecider' "$vpol" || err "the decision change is not limited to deciders"
-  grep -q 'variables.choice == variables.oldChoice || variables.isDecider' "$vpol" || err "spec.priorTrialChoice is not limited to deciders"
+  grep -q 'variables.decisionChanged' "$vpol" || err "a spec.priorTrialChoice change is not stamped and limited to deciders like the decision"
   grep -q "an AccessRequest is filed without spec.priorTrialChoice" "$vpol" || err "a request may be filed with a prior-trial choice"
 fi
 # The expired-trial check: one Role, get + patch on exactly two named ConfigMaps in krateo-system,
@@ -133,7 +133,7 @@ if [ -n "$ptrole" ]; then
 fi
 grep -q 'IDENTITY_LIFECYCLE_AR_PRIOR_TRIAL_ENABLED' <<<"$out" || err "the prior-trial check is not on by default"
 off=$(helm template t "$tmp/chart" -f "$tmp/on.yaml" --set accessRequest.priorTrial.enabled=false)
-grep -qE 'prior-trial|PRIOR_TRIAL' <<<"$off" && err "accessRequest.priorTrial.enabled=false still renders the prior-trial Role or env"
+grep -qE 'name: identity-lifecycle-prior-trial|PRIOR_TRIAL_' <<<"$off" && err "accessRequest.priorTrial.enabled=false still renders the prior-trial Role or env"
 kr=$(by '^kind: ClusterRole$' 'rbac.kyverno.io/aggregate-to-admission-controller: "true"')
 [ -n "$kr" ] || err "Kyverno's admission controller is not granted accessrequests"
 [ -n "$kr" ] && { grep -q 'verbs: \["get", "list", "watch"\]' "$kr" || err "Kyverno's grant is not read-only"; }

@@ -200,6 +200,11 @@ func TestCRDRules(t *testing.T) {
 		{"decided, submissionUID kept", with("submissionUID", testSubmissionUID(1), "decision", "Approved"), with("submissionUID", testSubmissionUID(1)), ""},
 		{"approve with a prior-trial choice", with("decision", "Approved", "priorTrialChoice", "newTrial"), spec(), ""},
 		{"choice added after the approval", with("decision", "Approved", "priorTrialChoice", "standard"), with("decision", "Approved"), ""},
+		{"choice on a Pending request", with("priorTrialChoice", "newTrial"), spec(), "part of an approval"},
+		{"choice changed once set", with("decision", "Approved", "priorTrialChoice", "standard"), with("decision", "Approved", "priorTrialChoice", "newTrial"), "cannot be changed or removed"},
+		{"choice removed once set", with("decision", "Approved"), with("decision", "Approved", "priorTrialChoice", "newTrial"), "cannot be changed or removed"},
+		{"choice kept when the approval is withdrawn to Rejected", with("decision", "Rejected", "priorTrialChoice", "newTrial"), with("decision", "Approved", "priorTrialChoice", "newTrial"), ""},
+		{"choice with an unchanged choice and another field", with("decision", "Approved", "priorTrialChoice", "newTrial", "company", "X"), with("decision", "Approved", "priorTrialChoice", "newTrial"), "only spec.decision may change"},
 		{"newsletter false = absent", with("consentNewsletter", false), spec(), ""},
 		{"contact changed", with("source", "agentiko.eu", "hubspotContactId", "2"), with("source", "agentiko.eu", "hubspotContactId", "1"), "only spec.decision may change"},
 	}
