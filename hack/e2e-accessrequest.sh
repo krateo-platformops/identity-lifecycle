@@ -665,7 +665,20 @@ CMSG=$(curl -sf "$MP/api/v1/message/$(curl -sf "$MP/api/v1/search?query=to:%22$E
 expect "$(jq -r '(.Text|length > 0) and (.HTML|length > 0)' <<<"$CMSG")" true "the email has both a text and an HTML part"
 expect "$(jq -r '[.Inline[]? | .ContentID + " " + .ContentType] | join(",")' <<<"$CMSG")" "krateo-logo image/png" "the logo is one inline image/png"
 expect "$(jq -r '.HTML | contains("src=\"cid:krateo-logo\"") and contains("Confirm and choose a username")' <<<"$CMSG")" true "the HTML carries the logo by cid and the button"
-expect "$(jq -r '.HTML' <<<"$CMSG" | grep -oE 'https?://[^"<> ]+' | sed 's/&amp;/\&/g' | sort -u | grep -vc '^https://cmp.e2e.invalid/request-access/confirm#s=')" 0 "the HTML names no URL but the confirmation link"
+# Every URL in the HTML, from its attributes (unescaped by a parser) and its text.
+HTML_URLS=$(jq -r '.HTML' <<<"$CMSG" | python3 -I -c '
+import sys
+from html.parser import HTMLParser
+class P(HTMLParser):
+    def __init__(s):
+        super().__init__(convert_charrefs=True); s.urls = []
+    def handle_starttag(s, tag, attrs):
+        s.urls += [v for k, v in attrs if v and "://" in v]
+    def handle_data(s, d):
+        s.urls += [w for w in d.split() if "://" in w]
+p = P(); p.feed(sys.stdin.read())
+print("\n".join(sorted(set(p.urls))))')
+expect "$(grep -vc '^https://cmp.e2e.invalid/request-access/confirm#s=[^ ]*$' <<<"$HTML_URLS")" 0 "the HTML names no URL but the confirmation link"
 # The static rules: a 400 naming the field and the rule, before anything is filed.
 for pair in Ada:charset a_b:charset ab:length "$(printf 'a%.0s' $(seq 1 57)):length" ada-:dns-label admin:reserved kube-x:reserved; do
   u=${pair%%:*}; rule=${pair##*:}

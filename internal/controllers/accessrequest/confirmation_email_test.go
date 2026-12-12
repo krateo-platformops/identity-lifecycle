@@ -1,6 +1,7 @@
 package accessrequest
 
 import (
+	"html"
 	"regexp"
 	"strings"
 	"testing"
@@ -60,7 +61,9 @@ func TestConfirmationHTML(t *testing.T) {
 	}
 }
 
-// A hostile link base or TTL cannot break out of the attribute or the markup.
+// A hostile link base (the one attacker-influenced input is whatever the
+// operator configured, and the submission name in the fragment) cannot break
+// out of the attribute or the markup.
 func TestConfirmationHTMLEscapes(t *testing.T) {
 	hostile := `https://x.example/"><script>alert(1)</script>'#s=a&t=b`
 	b, err := confirmationBody(90*time.Minute, hostile)
@@ -74,6 +77,16 @@ func TestConfirmationHTMLEscapes(t *testing.T) {
 		if strings.ContainsAny(m[1], "<>'") {
 			t.Fatalf("href %q carries markup", m[1])
 		}
+	}
+	// Unescaped, every href is one value without a quote, and the visible
+	// text is exactly the link given.
+	hrefs := regexp.MustCompile(`href="([^"]*)"`).FindAllStringSubmatch(b.HTML, -1)
+	if len(hrefs) != 2 || html.UnescapeString(hrefs[0][1]) != html.UnescapeString(hrefs[1][1]) ||
+		strings.ContainsAny(html.UnescapeString(hrefs[0][1]), `"'<> `) {
+		t.Fatalf("hrefs %v", hrefs)
+	}
+	if !strings.Contains(b.HTML, ">"+html.EscapeString(hostile)+"</a>") {
+		t.Fatal("the visible text is not the escaped link")
 	}
 	if !strings.Contains(b.HTML, "within 1h30m0s") {
 		t.Fatal("the TTL text is missing")

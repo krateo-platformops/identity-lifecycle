@@ -240,16 +240,14 @@ func (c *Client) message(to, subject string, body Body) []byte {
 	}
 	b.WriteString("This is a multi-part message in MIME format.\r\n")
 	// The plain text part: as it always was.
-	b.WriteString("--" + altBoundary + "\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n")
-	b.WriteString(crlf(body.Text))
-	b.WriteString("\r\n")
+	// Quoted-printable, not 8bit: it is valid whatever the server advertises
+	// (this client does not negotiate BODY=8BITMIME); it decodes to the same text.
+	b.WriteString("--" + altBoundary + "\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n")
+	writeQP(&b, body.Text)
 	b.WriteString("--" + altBoundary + "\r\n")
 	htmlPart := func() {
 		b.WriteString("Content-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n")
-		qp := quotedprintable.NewWriter(&b)
-		_, _ = qp.Write([]byte(crlf(body.HTML)))
-		_ = qp.Close()
-		b.WriteString("\r\n")
+		writeQP(&b, body.HTML)
 	}
 	if len(body.Inline) == 0 {
 		htmlPart()
@@ -272,6 +270,15 @@ func (c *Client) message(to, subject string, body Body) []byte {
 	}
 	b.WriteString("--" + altBoundary + "--\r\n")
 	return b.Bytes()
+}
+
+// writeQP writes s quoted-printable (76-column lines, CRLF), then a CRLF that
+// belongs to the boundary line, not to the text.
+func writeQP(b *bytes.Buffer, s string) {
+	qp := quotedprintable.NewWriter(b)
+	_, _ = qp.Write([]byte(crlf(s)))
+	_ = qp.Close()
+	b.WriteString("\r\n")
 }
 
 // crlf is s with CRLF line ends.

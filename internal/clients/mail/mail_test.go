@@ -292,7 +292,7 @@ func TestMessageMultipart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ct := p1.Header.Get("Content-Type"); ct != "text/plain; charset=utf-8" || p1.Header.Get("Content-Transfer-Encoding") != "8bit" {
+	if ct := p1.Header.Get("Content-Type"); ct != "text/plain; charset=utf-8" || !strings.Contains(string(raw), "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n") {
 		t.Fatalf("part 1 %v", p1.Header)
 	}
 	got1, _ := io.ReadAll(p1)
@@ -336,9 +336,17 @@ func TestMessageMultipart(t *testing.T) {
 	if _, err := alt.NextPart(); err != io.EOF {
 		t.Fatalf("want exactly two alternatives, got %v", err)
 	}
-	for _, line := range strings.Split(string(raw), "\r\n") {
-		if len(line) > 998 {
-			t.Fatalf("line of %d bytes", len(line))
+	// Every line, encoded bodies included, is CRLF-terminated and at most 76
+	// characters (the quoted-printable and base64 limit).
+	if bytes.Count(raw, []byte("\n")) != bytes.Count(raw, []byte("\r\n")) {
+		t.Fatal("a line is not CRLF-terminated")
+	}
+	if !bytes.HasSuffix(raw, []byte("\r\n")) {
+		t.Fatal("the message does not end with CRLF")
+	}
+	for _, line := range strings.Split(strings.TrimSuffix(string(raw), "\r\n"), "\r\n") {
+		if len(line) > 76 && !strings.HasPrefix(line, "Content-Type:") { // headers may be longer, to 998
+			t.Fatalf("line of %d characters: %q", len(line), line)
 		}
 	}
 
