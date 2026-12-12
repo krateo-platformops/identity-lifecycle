@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       installer_ref:
-        description: Full commit sha of krateo-platformops/installer for the fix arm (empty = the default in this workflow)
+        description: Full commit sha of krateo-platformops/installer for the fix arm (empty = the released installer 0.3.791)
         default: ""
   pull_request:
     paths:
@@ -39,11 +39,13 @@ jobs:
             installer_version: "0.3.790"
             installer_ref: ""
             expect_choice_gated: "0"
-          # The proposed fix (installer PR 1634), rendered from the installer repo at this exact commit with
-          # the chart's own default actions: the choice-only update must need the step-up.
-          - arm: installer-ref
-            installer_version: ""
-            installer_ref: ${{ inputs.installer_ref || 'b477f468235280d3601e470c34cd85258df38ede' }}
+          # The fix: the first installer release whose identity-lifecycle entry also gates
+          # spec.priorTrialChoice (0.3.791, installer PR 1634), with the chart's own default actions: the
+          # choice-only update must need the step-up. A dispatch with installer_ref renders that installer
+          # commit instead (to prove a change before it is released).
+          - arm: fix
+            installer_version: ${{ inputs.installer_ref && '' || '0.3.791' }}
+            installer_ref: ${{ inputs.installer_ref || '' }}
             expect_choice_gated: "1"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
