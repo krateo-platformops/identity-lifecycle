@@ -152,7 +152,7 @@ class H(BaseHTTPRequestHandler):
                                    for n, v in users.items() if n == name])
         if p == ADMIN + "/groups":
             return self.send(200, [GROUP] if q.get("search", [""])[0] in GROUP["name"] else [])
-        parts = p[len(ADMIN) + 1:].split("/") if p.startswith(ADMIN + "/users/") else []
+        parts = p[len(ADMIN + "/users/"):].split("/") if p.startswith(ADMIN + "/users/") else []
         if len(parts) == 2 and parts[1] == "groups":
             return self.send(200, [GROUP] if (parts[0], GROUP["id"]) in members else [])
         self.send(404, {"error": "unexpected " + p})
@@ -177,7 +177,7 @@ class H(BaseHTTPRequestHandler):
     def do_PUT(self):
         p = urlparse(self.path).path
         self.body()
-        parts = p[len(ADMIN) + 1:].split("/") if p.startswith(ADMIN + "/users/") else []
+        parts = p[len(ADMIN + "/users/"):].split("/") if p.startswith(ADMIN + "/users/") else []
         if len(parts) == 3 and parts[1] == "groups":
             members.add((parts[0], parts[2]))
             return self.send(204)
