@@ -2,6 +2,7 @@ package mail
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -10,10 +11,14 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
+	"io"
 	"math/big"
+	"mime"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/mail"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -181,7 +186,7 @@ func TestSendXOAUTH2(t *testing.T) {
 	c := New(Config{Host: "localhost", Port: smtpd.port(), Mailbox: "noreply@example.com", FromName: "Krateo",
 		TenantID: "tenant", ClientID: "app-id", ClientSecretFile: secretFile(t), TokenURL: tok.URL,
 		TLSConfig: &tls.Config{InsecureSkipVerify: true}}) //nolint:gosec // the test's own self-signed server
-	w, err := c.Send(context.Background(), "ada@example.com", "Confirm your request", "Open https://cmp.example.com/x#t=abc\nThanks")
+	w, err := c.Send(context.Background(), "ada@example.com", "Confirm your request", Body{Text: "Open https://cmp.example.com/x#t=abc\nThanks"})
 	if err != nil || !w.Sent || w.Code != 250 {
 		t.Fatalf("send: %v %+v", err, w)
 	}
@@ -207,7 +212,7 @@ func TestSendXOAUTH2(t *testing.T) {
 func TestSendPlainForTheSink(t *testing.T) {
 	smtpd := newFakeSMTP(t, false)
 	c := New(Config{Mode: ModePlain, Host: "127.0.0.1", Port: smtpd.port(), Mailbox: "noreply@example.com"})
-	if w, err := c.Send(context.Background(), "ada@example.com", "s", "b"); err != nil || !w.Sent {
+	if w, err := c.Send(context.Background(), "ada@example.com", "s", Body{Text: "b"}); err != nil || !w.Sent {
 		t.Fatalf("plain send: %v %+v", err, w)
 	}
 	if smtpd.auth != "" {
@@ -219,14 +224,14 @@ func TestSendFailures(t *testing.T) {
 	t.Run("token endpoint refuses", func(t *testing.T) {
 		tok, _ := tokenServer(t, 401)
 		c := New(Config{Host: "localhost", Port: 1, Mailbox: "n@example.com", ClientSecretFile: secretFile(t), TokenURL: tok.URL})
-		_, err := c.Send(context.Background(), "a@example.com", "s", "b")
+		_, err := c.Send(context.Background(), "a@example.com", "s", Body{Text: "b"})
 		if e, ok := err.(*Error); !ok || e.Stage != "token" || e.Code != 401 || strings.Contains(err.Error(), fixtureSecret) {
 			t.Fatalf("got %v", err)
 		}
 	})
 	t.Run("no secret file", func(t *testing.T) {
 		c := New(Config{Host: "localhost", Port: 1, Mailbox: "n@example.com", ClientSecretFile: filepath.Join(t.TempDir(), "absent")})
-		if _, err := c.Send(context.Background(), "a@example.com", "s", "b"); err == nil || err.(*Error).Stage != "token" {
+		if _, err := c.Send(context.Background(), "a@example.com", "s", Body{Text: "b"}); err == nil || err.(*Error).Stage != "token" {
 			t.Fatalf("got %v", err)
 		}
 	})
@@ -236,7 +241,7 @@ func TestSendFailures(t *testing.T) {
 		tok, _ := tokenServer(t, 200)
 		c := New(Config{Host: "localhost", Port: smtpd.port(), Mailbox: "n@example.com", ClientSecretFile: secretFile(t),
 			TokenURL: tok.URL, TLSConfig: &tls.Config{InsecureSkipVerify: true}}) //nolint:gosec // test server
-		w, err := c.Send(context.Background(), "a@example.com", "s", "b")
+		w, err := c.Send(context.Background(), "a@example.com", "s", Body{Text: "b"})
 		if e, ok := err.(*Error); !ok || e.Stage != "auth" || e.Code != 535 || w.Sent {
 			t.Fatalf("got %v %+v", err, w)
 		}
@@ -249,11 +254,111 @@ func TestSendFailures(t *testing.T) {
 		port := ln.Addr().(*net.TCPAddr).Port
 		ln.Close()
 		c := New(Config{Mode: ModePlain, Host: "127.0.0.1", Port: port, Mailbox: "n@example.com", Timeout: 2 * time.Second})
-		if w, err := c.Send(context.Background(), "a@example.com", "s", "b"); err == nil || err.(*Error).Stage != "connect" || w.Sent {
+		if w, err := c.Send(context.Background(), "a@example.com", "s", Body{Text: "b"}); err == nil || err.(*Error).Stage != "connect" || w.Sent {
 			t.Fatalf("got %v", err)
 		}
 		if got := c.Address(); got != "127.0.0.1:"+strconv.Itoa(port) {
 			t.Fatalf("address %s", got)
 		}
 	})
+}
+
+func TestMessageMultipart(t *testing.T) {
+	c := New(Config{Host: "localhost", Mailbox: "noreply@example.com"})
+	text := "Hello,\n\nline with ünïcode\nlast\n"
+	html := "<p>" + strings.Repeat("long ", 400) + "é</p>\n<p>two</p>\n"
+	png := []byte("\x89PNG-fixture\x00\x01\x02" + strings.Repeat("x", 200))
+
+	// No HTML: the message is exactly the plain text one.
+	plain := string(c.message("a@example.com", "s", Body{Text: text}))
+	if !strings.Contains(plain, "Content-Type: text/plain; charset=utf-8\r\n") || strings.Contains(plain, "multipart") {
+		t.Fatalf("plain message:\n%s", plain)
+	}
+
+	raw := c.message("a@example.com", "s", Body{Text: text, HTML: html, Inline: []Inline{{ID: "logo", ContentType: "image/png", Data: png}}})
+	msg, err := mail.ReadMessage(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mt, params, err := mime.ParseMediaType(msg.Header.Get("Content-Type"))
+	if err != nil || mt != "multipart/alternative" {
+		t.Fatalf("top type %q %v", mt, err)
+	}
+	if msg.Header.Get("Content-Transfer-Encoding") != "" || msg.Header.Get("MIME-Version") != "1.0" {
+		t.Fatalf("headers %v", msg.Header)
+	}
+	alt := multipart.NewReader(msg.Body, params["boundary"])
+	p1, err := alt.NextPart()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ct := p1.Header.Get("Content-Type"); ct != "text/plain; charset=utf-8" || p1.Header.Get("Content-Transfer-Encoding") != "8bit" {
+		t.Fatalf("part 1 %v", p1.Header)
+	}
+	got1, _ := io.ReadAll(p1)
+	if string(got1) != strings.ReplaceAll(text, "\n", "\r\n") {
+		t.Fatalf("text part %q", got1)
+	}
+	p2, err := alt.NextPart()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, rparams, err := mime.ParseMediaType(p2.Header.Get("Content-Type"))
+	if err != nil || rt != "multipart/related" || rparams["type"] != "text/html" {
+		t.Fatalf("part 2 %v %v", p2.Header, err)
+	}
+	rel := multipart.NewReader(p2, rparams["boundary"])
+	h, err := rel.NextPart()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.Header.Get("Content-Type") != "text/html; charset=utf-8" || !strings.Contains(string(raw), "Content-Transfer-Encoding: quoted-printable\r\n") {
+		t.Fatalf("html part %v", h.Header)
+	}
+	hb, _ := io.ReadAll(h) // net/mail decodes quoted-printable itself
+	if string(hb) != strings.ReplaceAll(html, "\n", "\r\n") {
+		t.Fatalf("html part %q", hb)
+	}
+	img, err := rel.NextPart()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if img.Header.Get("Content-ID") != "<logo>" || img.Header.Get("Content-Type") != "image/png" || img.Header.Get("Content-Disposition") != "inline" {
+		t.Fatalf("image part %v", img.Header)
+	}
+	ib, _ := io.ReadAll(base64.NewDecoder(base64.StdEncoding, newlineStripper{img}))
+	if !bytes.Equal(ib, png) {
+		t.Fatalf("image bytes differ")
+	}
+	if _, err := rel.NextPart(); err != io.EOF {
+		t.Fatalf("want two related parts, got %v", err)
+	}
+	if _, err := alt.NextPart(); err != io.EOF {
+		t.Fatalf("want exactly two alternatives, got %v", err)
+	}
+	for _, line := range strings.Split(string(raw), "\r\n") {
+		if len(line) > 998 {
+			t.Fatalf("line of %d bytes", len(line))
+		}
+	}
+
+	// HTML without images: alternative holds text and html directly.
+	raw = c.message("a@example.com", "s", Body{Text: text, HTML: html})
+	if strings.Contains(string(raw), "multipart/related") || !strings.Contains(string(raw), "Content-Type: text/html; charset=utf-8\r\n") {
+		t.Fatalf("html only:\n%s", raw)
+	}
+}
+
+// newlineStripper drops CR and LF, so base64 decoding sees one run.
+type newlineStripper struct{ r io.Reader }
+
+func (n newlineStripper) Read(p []byte) (int, error) {
+	k, err := n.r.Read(p)
+	out := p[:0]
+	for _, c := range p[:k] {
+		if c != '\r' && c != '\n' {
+			out = append(out, c)
+		}
+	}
+	return len(out), err
 }

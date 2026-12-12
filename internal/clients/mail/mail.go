@@ -19,12 +19,14 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"mime"
+	"mime/quotedprintable"
 	"net"
 	"net/http"
 	"net/smtp"
@@ -74,9 +76,26 @@ type Write struct {
 	Code int
 }
 
+// A Body is the content of a message. Text is always sent, as text/plain. With
+// HTML, the message is multipart/alternative (text first, HTML last, the part
+// clients prefer); the Inline images the HTML names by cid: are sent with it
+// in a multipart/related, so they render with no remote fetch.
+type Body struct {
+	Text   string
+	HTML   string
+	Inline []Inline
+}
+
+// An Inline is an image the HTML refers to as src="cid:<ID>".
+type Inline struct {
+	ID          string // the Content-ID, without angle brackets
+	ContentType string // image/png
+	Data        []byte
+}
+
 // A Sender sends one message.
 type Sender interface {
-	Send(ctx context.Context, to, subject, body string) (Write, error)
+	Send(ctx context.Context, to, subject string, body Body) (Write, error)
 	// Address is the SMTP endpoint, host:port (the record's server.address).
 	Address() string
 }
@@ -123,7 +142,7 @@ func (e *Error) Error() string {
 }
 
 // Send implements Sender.
-func (c *Client) Send(ctx context.Context, to, subject, body string) (Write, error) {
+func (c *Client) Send(ctx context.Context, to, subject string, body Body) (Write, error) {
 	var auth smtp.Auth
 	if c.cfg.Mode == ModeXOAUTH2 {
 		tok, err := c.token(ctx)
@@ -180,8 +199,10 @@ func (c *Client) Send(ctx context.Context, to, subject, body string) (Write, err
 	return w, nil
 }
 
-// message is the RFC 5322 message: plain UTF-8 text.
-func (c *Client) message(to, subject, body string) []byte {
+// message is the RFC 5322 message: plain UTF-8 text, or with an HTML body
+// multipart/alternative holding the text and the HTML (and its inline images
+// in a multipart/related).
+func (c *Client) message(to, subject string, body Body) []byte {
 	var b bytes.Buffer
 	from := c.cfg.Mailbox
 	if c.cfg.FromName != "" {
@@ -197,16 +218,65 @@ func (c *Client) message(to, subject, body string) []byte {
 	h.Set("Date", time.Now().UTC().Format(time.RFC1123Z))
 	h.Set("Message-ID", "<"+hex.EncodeToString(id)+"@"+domain+">")
 	h.Set("MIME-Version", "1.0")
-	h.Set("Content-Type", "text/plain; charset=utf-8")
-	h.Set("Content-Transfer-Encoding", "8bit")
+	altBoundary := "alt-" + hex.EncodeToString(id[:6])
+	relBoundary := "rel-" + hex.EncodeToString(id[6:])
+	if body.HTML == "" {
+		h.Set("Content-Type", "text/plain; charset=utf-8")
+		h.Set("Content-Transfer-Encoding", "8bit")
+	} else {
+		h.Set("Content-Type", "multipart/alternative; boundary=\""+altBoundary+"\"")
+	}
 	h.Set("Auto-Submitted", "auto-generated")
 	for _, k := range []string{"From", "To", "Subject", "Date", "Message-ID", "MIME-Version", "Content-Type", "Content-Transfer-Encoding", "Auto-Submitted"} {
-		b.WriteString(k + ": " + h.Get(k) + "\r\n")
+		if v := h.Get(k); v != "" {
+			b.WriteString(k + ": " + v + "\r\n")
+		}
 	}
 	b.WriteString("\r\n")
-	b.WriteString(strings.ReplaceAll(strings.ReplaceAll(body, "\r\n", "\n"), "\n", "\r\n"))
+	if body.HTML == "" {
+		b.WriteString(crlf(body.Text))
+		b.WriteString("\r\n")
+		return b.Bytes()
+	}
+	b.WriteString("This is a multi-part message in MIME format.\r\n")
+	// The plain text part: as it always was.
+	b.WriteString("--" + altBoundary + "\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n")
+	b.WriteString(crlf(body.Text))
 	b.WriteString("\r\n")
+	b.WriteString("--" + altBoundary + "\r\n")
+	htmlPart := func() {
+		b.WriteString("Content-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n")
+		qp := quotedprintable.NewWriter(&b)
+		_, _ = qp.Write([]byte(crlf(body.HTML)))
+		_ = qp.Close()
+		b.WriteString("\r\n")
+	}
+	if len(body.Inline) == 0 {
+		htmlPart()
+	} else {
+		b.WriteString("Content-Type: multipart/related; type=\"text/html\"; boundary=\"" + relBoundary + "\"\r\n\r\n")
+		b.WriteString("--" + relBoundary + "\r\n")
+		htmlPart()
+		for _, in := range body.Inline {
+			b.WriteString("--" + relBoundary + "\r\n")
+			b.WriteString("Content-Type: " + in.ContentType + "\r\nContent-Transfer-Encoding: base64\r\n")
+			b.WriteString("Content-ID: <" + in.ID + ">\r\nContent-Disposition: inline\r\n\r\n")
+			enc := base64.StdEncoding.EncodeToString(in.Data)
+			for len(enc) > 76 {
+				b.WriteString(enc[:76] + "\r\n")
+				enc = enc[76:]
+			}
+			b.WriteString(enc + "\r\n")
+		}
+		b.WriteString("--" + relBoundary + "--\r\n")
+	}
+	b.WriteString("--" + altBoundary + "--\r\n")
 	return b.Bytes()
+}
+
+// crlf is s with CRLF line ends.
+func crlf(s string) string {
+	return strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\n", "\r\n")
 }
 
 // token is the client_credentials access token for SMTP.
