@@ -45,6 +45,15 @@ RENDER_KUBE_VERSION=1.36.0
 # Installer source: the released chart above, OR a git commit of krateo-platformops/installer (a full sha),
 # rendered from a checkout of its chart/ directory. The ref wins when both are set.
 INSTALLER_REF="${INSTALLER_REF:-}"
+# Where the identity-lifecycle action (capability, acr, CONDITION) comes from:
+#   fixture  the entry in this script (step 0), for installer versions that ship no default entry (<= 0.3.766)
+#   chart    the installer's OWN default values (componentValues.gatedActions.actions): only `enabled` and
+#            `readerGroup` are set here, so the condition under test is the one the installer ships
+INSTALLER_ACTIONS="${INSTALLER_ACTIONS:-fixture}"
+# Whether a change of ONLY spec.priorTrialChoice by a loa:1 caller must be refused by the policy:
+#   1 (default) refused with the step-up denial;  0 ADMITTED (the positive control: an installer whose condition
+#   predates the choice leaves the hole open, which this test must be able to see)
+EXPECT_CHOICE_GATED="${EXPECT_CHOICE_GATED:-1}"
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 NS=krateo-access-requests
@@ -124,6 +133,17 @@ componentValues:
         # The decision is the approval AND its prior-trial choice (spec.priorTrialChoice): a change of either is gated.
         condition: "request.operation == 'UPDATE' && ((has(object.spec.decision) ? string(object.spec.decision) : 'Pending') != (has(oldObject.spec.decision) ? string(oldObject.spec.decision) : 'Pending') || (has(object.spec.priorTrialChoice) ? string(object.spec.priorTrialChoice) : '') != (has(oldObject.spec.priorTrialChoice) ? string(oldObject.spec.priorTrialChoice) : ''))"
 INSTEOF
+if [ "$INSTALLER_ACTIONS" = chart ]; then
+  cat > "$W/installer-on.yaml" <<'INSTEOF'
+bootstrap:
+  coreProvider:
+    enabled: false
+componentValues:
+  gatedActions:
+    enabled: true
+    readerGroup: krateo:signed-in
+INSTEOF
+fi
 sed 's/enabled: true/enabled: false/' "$W/installer-on.yaml" > "$W/installer-off.yaml"
 if [ -n "$INSTALLER_REF" ]; then
   git init -q "$W/installer" && git -C "$W/installer" remote add origin https://github.com/krateo-platformops/installer \
@@ -243,6 +263,16 @@ POLICY="krateo-gated-$CAP"
 VAPEXPR=$(kubectl get validatingadmissionpolicy "$POLICY" -o jsonpath='{.spec.validations[0].expression}')
 expect "$(grep -o "krateo:loa:[0-9]*" <<<"$VAPEXPR")" krateo:loa:2 "the policy requires group krateo:loa:2"
 PREFIX="krateo:step-up-required acr=$ACR capability=$CAP;"
+# the condition the cluster's policy object carries (the installer's, read back, not this script's)
+VAPCOND=$(kubectl get validatingadmissionpolicy "$POLICY" -o json | jq -r '[.spec.matchConditions[]? | "matchCondition " + .name + ": " + .expression] | join("\n")')
+echo "  installer source: $INSTALLER_WHAT; actions from: $INSTALLER_ACTIONS; expected choice gated: $EXPECT_CHOICE_GATED"
+echo "  VAP read back from the cluster: $POLICY"; echo "$VAPCOND" | sed 's/^/    /'
+echo "    validation: $VAPEXPR"
+if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+  { echo "### gated-actions e2e arm"; echo "- installer source: \`$INSTALLER_WHAT\` (actions from: $INSTALLER_ACTIONS)";
+    echo "- expected: a choice-only update by a loa:1 caller is $([ "$EXPECT_CHOICE_GATED" = 1 ] && echo REFUSED || echo ADMITTED)";
+    echo "- policy \`$POLICY\` read back from the cluster:"; echo '```'; echo "$VAPCOND"; echo "validation: $VAPEXPR"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+fi
 echo "  policy $POLICY; denial prefix: $PREFIX"
 # The policy is in force when a silver decision is refused (the apiserver picks a new policy up asynchronously).
 mkar warm e2ewarm
@@ -305,15 +335,32 @@ out=$(kubectl -n "$NS" "${GOLD[@]}" patch accessrequest gated-a --type merge -p 
 expect "$(ar gated-a '{.spec.decision}')" Approved "the decision persisted"
 expect "$(ar gated-a '{.metadata.annotations.access\.krateo\.io/decided-by}/{.metadata.annotations.access\.krateo\.io/decided-value}')" e2e-gold/Approved "Kyverno stamped the gold caller and the decision"
 
-step "7b. the prior-trial choice is gated like the decision"
+step "7b. the prior-trial choice is gated like the decision (EXPECT_CHOICE_GATED=$EXPECT_CHOICE_GATED)"
 CHOOSE='{"spec":{"priorTrialChoice":"newTrial"}}'
-out=$(kubectl -n "$NS" "${SILVER[@]}" patch accessrequest gated-a --type merge -p "$CHOOSE" 2>&1); rc=$?
-if [ "$rc" -ne 0 ]; then has "$out" "$PREFIX" "silver: a change of ONLY spec.priorTrialChoice is refused with the step-up denial"; else fail "silver choice patch was ALLOWED"; fi
-expect "$(ar gated-a '{.spec.priorTrialChoice}')" "" "choice unchanged after the refusal"
-out=$(kubectl -n "$NS" "${GOLD[@]}" patch accessrequest gated-a --type merge -p "$CHOOSE" 2>&1) \
-  && pass "gold: setting spec.priorTrialChoice allowed" || fail "gold choice refused: $out"
-expect "$(ar gated-a '{.spec.priorTrialChoice}')" newTrial "the choice persisted"
-expect "$(ar gated-a '{.metadata.annotations.access\.krateo\.io/decided-by}/{.metadata.annotations.access\.krateo\.io/decided-value}')" e2e-gold/Approved "the choice is stamped like the decision"
+# the request is Approved (7) and has no choice yet, so IL's own CEL admits a first choice from anyone RBAC lets patch:
+# the only possible refuser of the silver patch below is the installer's policy.
+out=$(kubectl -n "$NS" "${SILVER[@]}" patch accessrequest gated-a --type merge -p "$CHOOSE" -v=6 2>&1); rc=$?
+CODE=$(grep -o 'status="[0-9]*' <<<"$out" | tail -1 | tr -dc '0-9')
+echo "  INFO  silver choice-only patch: rc=$rc http=$CODE; $(grep -v '^I[0-9]' <<<"$out" | head -1 | cut -c1-400)"
+if [ "$EXPECT_CHOICE_GATED" = 1 ]; then
+  [ "$rc" -ne 0 ] && pass "silver: a change of ONLY spec.priorTrialChoice is refused" || fail "silver choice patch was ALLOWED"
+  has "$out" "$PREFIX" "the choice denial carries the step-up marker"
+  has "$out" "ValidatingAdmissionPolicy '$POLICY'" "the choice denial names the policy (so only the VAP refused it)"
+  expect "$CODE" 403 "the choice refusal is HTTP 403"
+  has "$out" "Error from server (Forbidden)" "the choice refusal's Status reason is Forbidden"
+  expect "$(ar gated-a '{.spec.priorTrialChoice}')" "" "choice unchanged after the refusal"
+  out=$(kubectl -n "$NS" "${GOLD[@]}" patch accessrequest gated-a --type merge -p "$CHOOSE" -v=6 2>&1); rc=$?
+  echo "  INFO  gold choice-only patch: rc=$rc http=$(grep -o 'status="[0-9]*' <<<"$out" | tail -1 | tr -dc '0-9'); $(grep -v '^I[0-9]' <<<"$out" | head -1 | cut -c1-300)"
+  [ "$rc" -eq 0 ] && pass "gold: setting spec.priorTrialChoice allowed" || fail "gold choice refused: $out"
+  expect "$(ar gated-a '{.spec.priorTrialChoice}')" newTrial "the choice persisted"
+  expect "$(ar gated-a '{.metadata.annotations.access\.krateo\.io/decided-by}/{.metadata.annotations.access\.krateo\.io/decided-value}')" e2e-gold/Approved "the choice is stamped like the decision"
+else
+  [ "$rc" -eq 0 ] && pass "POSITIVE CONTROL: silver's choice-only patch is ADMITTED by this installer's policy (the hole is visible to this test)" \
+    || fail "positive control: the choice-only patch was refused (a different refuser?): $out"
+  hasnt "$out" "krateo:step-up-required" "positive control: no step-up denial"
+  expect "$(ar gated-a '{.spec.priorTrialChoice}')" newTrial "positive control: the unprivileged choice persisted"
+  echo "  INFO  stamp after the ungated choice: $(ar gated-a '{.metadata.annotations.access\.krateo\.io/decided-by}')"
+fi
 out=$(kubectl -n "$NS" "${GOLD[@]}" patch accessrequest gated-a --type merge -p '{"spec":{"priorTrialChoice":"standard"}}' 2>&1); rc=$?
 if [ "$rc" -ne 0 ]; then has "$out" "cannot be changed or removed" "once set, the choice cannot be changed, even by gold"; else fail "a set choice was changed"; fi
 expect "$(ar gated-a '{.spec.priorTrialChoice}')" newTrial "choice still newTrial"
