@@ -198,6 +198,8 @@ func TestCRDRules(t *testing.T) {
 		{"submissionUID added", with("submissionUID", testSubmissionUID(1)), spec(), "only spec.decision may change"},
 		{"submissionUID removed", spec(), with("submissionUID", testSubmissionUID(1)), "only spec.decision may change"},
 		{"decided, submissionUID kept", with("submissionUID", testSubmissionUID(1), "decision", "Approved"), with("submissionUID", testSubmissionUID(1)), ""},
+		{"approve with a prior-trial choice", with("decision", "Approved", "priorTrialChoice", "newTrial"), spec(), ""},
+		{"choice added after the approval", with("decision", "Approved", "priorTrialChoice", "standard"), with("decision", "Approved"), ""},
 		{"newsletter false = absent", with("consentNewsletter", false), spec(), ""},
 		{"contact changed", with("source", "agentiko.eu", "hubspotContactId", "2"), with("source", "agentiko.eu", "hubspotContactId", "1"), "only spec.decision may change"},
 	}
@@ -243,4 +245,26 @@ func TestCRDUsernameShape(t *testing.T) {
 // secret to the scan).
 func testSubmissionUID(n int) string {
 	return fmt.Sprintf("%08x-0000-4000-8000-%012x", n, n)
+}
+
+// TestCRDPriorTrialChoiceEnum: spec.priorTrialChoice is newTrial or standard,
+// and nothing else, through the apiserver's own OpenAPI validator.
+func TestCRDPriorTrialChoiceEnum(t *testing.T) {
+	crd, _ := loadCRD(t)
+	v, _, err := apiservervalidation.NewSchemaValidator(crd.Spec.Validation.OpenAPIV3Schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for choice, want := range map[string]bool{"newTrial": true, "standard": true, "": false, "NewTrial": false, "premium": false, "none": false} {
+		s := spec()
+		s["decision"] = "Approved"
+		s["priorTrialChoice"] = choice
+		errs := apiservervalidation.ValidateCustomResource(field.NewPath(""), obj(s), v)
+		if (len(errs) == 0) != want {
+			t.Errorf("priorTrialChoice %q: accepted=%v, want %v (%v)", choice, len(errs) == 0, want, errs.ToAggregate())
+		}
+	}
+	if errs := apiservervalidation.ValidateCustomResource(field.NewPath(""), obj(spec()), v); len(errs) > 0 {
+		t.Errorf("a request without a choice must stay valid: %v", errs.ToAggregate())
+	}
 }

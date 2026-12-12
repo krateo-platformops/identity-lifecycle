@@ -101,6 +101,17 @@ func OptionsFromEnv() (*option.AccessRequestOptions, error) {
 		return nil, fmt.Errorf("%sCONFIRM_TTL must be at least 1m", arEnv)
 	}
 
+	if env.Bool(arEnv+"PRIOR_TRIAL_ENABLED", false) {
+		o.PriorTrial = &option.PriorTrialOptions{
+			Namespace:  env.String(arEnv+"PRIOR_TRIAL_NAMESPACE", DefaultPriorTrialNamespace),
+			LedgerName: env.String(arEnv+"PRIOR_TRIAL_LEDGER", DefaultTrialLedger),
+			PlansName:  env.String(arEnv+"PRIOR_TRIAL_PLANS", DefaultTenantPlans),
+		}
+		need("PRIOR_TRIAL_NAMESPACE", o.PriorTrial.Namespace)
+		need("PRIOR_TRIAL_LEDGER", o.PriorTrial.LedgerName)
+		need("PRIOR_TRIAL_PLANS", o.PriorTrial.PlansName)
+	}
+
 	if env.Bool(arEnv+"HUBSPOT_ENABLED", false) {
 		h := &option.HubSpotOptions{
 			Config: hubspot.Config{

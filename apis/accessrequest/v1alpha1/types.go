@@ -13,6 +13,17 @@ const (
 	DecisionRejected = "Rejected"
 )
 
+// Prior-trial choices (spec.priorTrialChoice): what the administrator decides
+// when the requested username already had a trial that expired.
+const (
+	// PriorTrialNewTrial removes the username's entry from the trial ledger, so
+	// the next sign-in starts a fresh trial.
+	PriorTrialNewTrial = "newTrial"
+	// PriorTrialStandard sets the tenant's plan to standard, then removes the
+	// ledger entry (which would otherwise still refuse the sign-in).
+	PriorTrialStandard = "standard"
+)
+
 // Sources (spec.source): where the request was filed.
 const (
 	SourceAgentiko = "agentiko.eu"
@@ -125,6 +136,20 @@ const (
 	ReasonNameCheckRejected      prv1.ConditionReason = "NameCheckRejected"
 	ReasonNameCheckUnavailable   prv1.ConditionReason = "NameCheckUnavailable"
 
+	// ReasonPriorTrialChoiceRequired: the approved username has an expired
+	// trial in the trial ledger and the approval carries no
+	// spec.priorTrialChoice. Nothing was written; the request waits.
+	ReasonPriorTrialChoiceRequired prv1.ConditionReason = "PriorTrialChoiceRequired"
+	// ReasonTenantPlansNotFound: the choice is standard but the tenant-plans
+	// ConfigMap does not exist (it is never created). Nothing was written.
+	ReasonTenantPlansNotFound prv1.ConditionReason = "TenantPlansNotFound"
+	// ReasonPriorTrialUnreadable: the trial ledger or tenant-plans could not
+	// be read (not "absent": an error). Fail closed; retried with backoff.
+	ReasonPriorTrialUnreadable prv1.ConditionReason = "PriorTrialUnreadable"
+	// ReasonPriorTrialResolveFailed: the ledger or tenant-plans write failed
+	// (or lost a concurrent edit); retried with backoff.
+	ReasonPriorTrialResolveFailed prv1.ConditionReason = "PriorTrialResolveFailed"
+
 	ReasonDuplicateUsername prv1.ConditionReason = "OtherRequestsAskForIt"
 	ReasonUniqueUsername    prv1.ConditionReason = "NoOtherRequest"
 )
@@ -209,6 +234,42 @@ type AccessRequestSpec struct {
 	// +kubebuilder:default:=Pending
 	// +kubebuilder:validation:XValidation:rule="self != 'Pending' || oldSelf == 'Pending'",message="a decision cannot be reset to Pending"
 	Decision string `json:"decision"`
+
+	// PriorTrialChoice: what to do when the requested username already had a
+	// trial that expired (status.priorTrial.expiredAt is set while that is
+	// the case). Set by the administrator with, or after, the approval:
+	//   - newTrial: the ledger entry is removed; the next sign-in starts a
+	//     fresh trial.
+	//   - standard: the tenant's plan is set to standard in tenant-plans and
+	//     the ledger entry is removed.
+	// An approval of such a username without a choice creates nothing and
+	// waits (Ready=False, reason PriorTrialChoiceRequired). Ignored, and
+	// recorded as status.priorTrial.ignoredChoice, when the username has no
+	// expired trial. Changing it after status.priorTrial.resolution is set
+	// has no effect.
+	// +optional
+	// +kubebuilder:validation:Enum=newTrial;standard
+	PriorTrialChoice string `json:"priorTrialChoice,omitempty"`
+}
+
+// PriorTrialStatus is what the controller found and did about an expired
+// trial of the requested username (the trial ledger written by the
+// trial-reaper). Absent when the username has no entry in the ledger.
+type PriorTrialStatus struct {
+	// ExpiredAt: the ledger's value for the username, RFC 3339 (normalised
+	// to UTC when it parses; the raw value when it does not).
+	ExpiredAt string `json:"expiredAt,omitempty"`
+
+	// Resolution: the choice carried out (newTrial or standard). Set only
+	// once every write of it was done.
+	Resolution string `json:"resolution,omitempty"`
+
+	// ResolvedAt: when the resolution was recorded.
+	ResolvedAt *metav1.Time `json:"resolvedAt,omitempty"`
+
+	// IgnoredChoice: spec.priorTrialChoice, when it was set but the username
+	// has no expired trial, so nothing was done for it.
+	IgnoredChoice string `json:"ignoredChoice,omitempty"`
 }
 
 // HubSpotStatus is the state of the request's copy in HubSpot.
@@ -263,6 +324,9 @@ type AccessRequestStatus struct {
 
 	// HubSpot: the state of the HubSpot copy, when HubSpot is configured.
 	HubSpot *HubSpotStatus `json:"hubspot,omitempty"`
+
+	// PriorTrial: the expired trial of this username, when there is one.
+	PriorTrial *PriorTrialStatus `json:"priorTrial,omitempty"`
 }
 
 // +kubebuilder:object:root=true

@@ -333,6 +333,31 @@
           "type": "integer",
           "minimum": 0
         },
+        "priorTrial": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Expired trials of a requested username: the trial-reaper's ledger and tenant-plans ConfigMaps, read and patched on the administrator's choice.",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "namespace": {
+              "type": "string",
+              "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+              "maxLength": 63
+            },
+            "ledgerName": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 253
+            },
+            "plansName": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 253
+            }
+          }
+        },
         "deciders": {
           "type": "object",
           "additionalProperties": false,

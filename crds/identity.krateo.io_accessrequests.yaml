@@ -133,6 +133,24 @@ spec:
                 description: 'Phone: optional, E.164.'
                 pattern: ^\+[1-9][0-9]{6,14}$
                 type: string
+              priorTrialChoice:
+                description: |-
+                  PriorTrialChoice: what to do when the requested username already had a
+                  trial that expired (status.priorTrial.expiredAt is set while that is
+                  the case). Set by the administrator with, or after, the approval:
+                    - newTrial: the ledger entry is removed; the next sign-in starts a
+                      fresh trial.
+                    - standard: the tenant's plan is set to standard in tenant-plans and
+                      the ledger entry is removed.
+                  An approval of such a username without a choice creates nothing and
+                  waits (Ready=False, reason PriorTrialChoiceRequired). Ignored, and
+                  recorded as status.priorTrial.ignoredChoice, when the username has no
+                  expired trial. Changing it after status.priorTrial.resolution is set
+                  has no effect.
+                enum:
+                - newTrial
+                - standard
+                type: string
               source:
                 description: 'Source: where the request was filed.'
                 enum:
@@ -290,6 +308,30 @@ spec:
                   Phase (Pending, Approved, Conflict, UserCreated, EmailQueued, Onboarded,
                   Rejected).
                 type: string
+              priorTrial:
+                description: 'PriorTrial: the expired trial of this username, when
+                  there is one.'
+                properties:
+                  expiredAt:
+                    description: |-
+                      ExpiredAt: the ledger's value for the username, RFC 3339 (normalised
+                      to UTC when it parses; the raw value when it does not).
+                    type: string
+                  ignoredChoice:
+                    description: |-
+                      IgnoredChoice: spec.priorTrialChoice, when it was set but the username
+                      has no expired trial, so nothing was done for it.
+                    type: string
+                  resolution:
+                    description: |-
+                      Resolution: the choice carried out (newTrial or standard). Set only
+                      once every write of it was done.
+                    type: string
+                  resolvedAt:
+                    description: 'ResolvedAt: when the resolution was recorded.'
+                    format: date-time
+                    type: string
+                type: object
             type: object
         required:
         - spec

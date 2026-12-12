@@ -144,6 +144,10 @@ type harness struct {
 	mu  sync.Mutex
 	now time.Time
 
+	// onPatch, when set, runs before every Patch and may fail it or edit the
+	// object first (a concurrent writer).
+	onPatch func(ctx context.Context, c client.WithWatch, obj client.Object) error
+
 	// failStatus makes every status write fail (a crash before a persist).
 	failStatus bool
 
@@ -280,6 +284,14 @@ func newHarness(t *testing.T, cr *accessrequestv1alpha1.AccessRequest, objs []cl
 		WithStatusSubresource(&accessrequestv1alpha1.AccessRequest{}).
 		WithObjects(all...).
 		WithInterceptorFuncs(interceptor.Funcs{
+			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				if h.onPatch != nil {
+					if err := h.onPatch(ctx, c, obj); err != nil {
+						return err
+					}
+				}
+				return c.Patch(ctx, obj, patch, opts...)
+			},
 			SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
 				if h.failStatus {
 					return errors.New("injected: status write failed")

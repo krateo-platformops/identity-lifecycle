@@ -93,6 +93,43 @@ subjects:
   - kind: ServiceAccount
     name: {{ $sa }}
     namespace: {{ $.Release.Namespace }}
+{{- with .priorTrial }}
+{{- if .enabled }}
+---
+# The expired-trial check: get + patch on exactly the trial-reaper's two ConfigMaps (resourceNames),
+# in their namespace. No list, no watch (a get by name needs neither), no other ConfigMap, no
+# Secret, nothing cluster-scoped. get reads the ledger and tenant-plans; patch removes the
+# username's ledger key and, on the "standard" choice, sets its tenant-plans entry.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}-prior-trial
+  namespace: {{ .namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: [{{ .ledgerName | quote }}, {{ .plansName | quote }}]
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}-prior-trial
+  namespace: {{ .namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}-prior-trial
+subjects:
+  - kind: ServiceAccount
+    name: {{ $sa }}
+    namespace: {{ $.Release.Namespace }}
+{{- end }}
+{{- end }}
 ---
 # authn's username check: the controller's ServiceAccount (never the intake's) opted in, in the
 # namespace authn reads mappings from. The render FAILS, never skips, unless authn's mapping
@@ -224,6 +261,10 @@ spec:
       expression: {{ toJson .deciders.groups | quote }}
     - name: deciderUsers
       expression: {{ toJson .deciders.users | quote }}
+    - name: choice
+      expression: "has(object.spec.priorTrialChoice) ? object.spec.priorTrialChoice : ''"
+    - name: oldChoice
+      expression: "request.operation == 'UPDATE' && has(oldObject.spec.priorTrialChoice) ? oldObject.spec.priorTrialChoice : ''"
     - name: isDecider
       expression: >-
         !request.userInfo.username.startsWith('system:serviceaccount:') &&
@@ -240,6 +281,12 @@ spec:
       message: "a decision carries the stamp of the update that makes it (decided-by = the requesting user, decided-value = the decision)"
     - expression: "request.operation != 'UPDATE' || variables.decision == variables.oldDecision || variables.isDecider"
       message: "only a member of the decider groups or a listed decider changes spec.decision, never a ServiceAccount"
+    # spec.priorTrialChoice is part of the approval: only a decider sets or changes it, and a request
+    # is never filed with one (the intake cannot pre-choose for the administrator).
+    - expression: "request.operation != 'CREATE' || variables.choice == ''"
+      message: "an AccessRequest is filed without spec.priorTrialChoice"
+    - expression: "request.operation != 'UPDATE' || variables.choice == variables.oldChoice || variables.isDecider"
+      message: "only a member of the decider groups or a listed decider changes spec.priorTrialChoice, never a ServiceAccount"
     - expression: >-
         request.operation != 'UPDATE' || variables.decision != variables.oldDecision ||
         (variables.by == variables.oldBy && variables.value == variables.oldValue)

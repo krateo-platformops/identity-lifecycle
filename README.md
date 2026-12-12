@@ -464,6 +464,80 @@ For the requester, a second submission from the same address (portal form or Hub
 same "received" answer as the first and changes nothing: not the details, not the name chosen.
 A rejected request stays, as the record of the decision.
 
+### A username whose trial expired
+
+The trial-reaper (a separate component) tears down expired trials and records the username in the
+ConfigMap `trial-ledger` (key = username, value = RFC 3339 time of the expiry); a policy then refuses
+that user's next sign-in. An approval of such a username would create a user who cannot sign in, so
+the administrator chooses at approval time. With `accessRequest.priorTrial.enabled` (default `true`;
+set it to `false` where there is no trial-reaper: nothing is read and no Role is rendered):
+
+- **Status.** While a request is pending a decision, and again just before an approval is acted on, the
+  controller reads the ledger (an uncached read, never the informer cache) and, when the username is a
+  key, exposes `status.priorTrial.expiredAt` (RFC 3339, normalised to UTC; the raw value if it does not
+  parse). The portal shows "previous trial expired on <date>". Absent when the username is not in the
+  ledger. A missing ledger ConfigMap means "no prior trial", never an error.
+- **The choice**, `spec.priorTrialChoice` (optional; `newTrial` or `standard`, enforced by the CRD), set by a
+  decider with the approval or after it. Only a decider may set or change it (the decided-by
+  `NamespacedValidatingPolicy` refuses anyone else, and a request is never filed with one):
+  - `newTrial`: the username's key is removed from the ledger; the next sign-in starts a fresh trial.
+  - `standard`: `tenant-plans[tenant-<username>] = "standard"` is set, then the ledger key is removed
+    (it would otherwise still refuse the sign-in). An existing entry for that tenant is replaced (the
+    Event names the previous value).
+- **No choice, no user.** An approval of a username that is in the ledger, without a choice, creates
+  nothing: Ready is `False` with reason `PriorTrialChoiceRequired` (and a Warning Event), the phase stays
+  `Approved`, and the request waits for the choice; nothing else is written.
+- **Order and safety.** The resolution runs before the Keycloak user and the email. Each write is a JSON
+  patch that begins with a `test` operation (on the value read, or on the ConfigMap's `resourceVersion`
+  when the key is new), so a concurrent edit makes the patch fail instead of being overwritten (Ready
+  `PriorTrialResolveFailed`, retried with backoff; the next pass re-reads). Each touches exactly one key and
+  is idempotent: a pass that stopped between the two is redone safely. Only when both are done is
+  `status.priorTrial.resolution` (`newTrial` or `standard`) and `resolvedAt` recorded, and a Normal Event
+  `PriorTrialResolved` emitted. After that the request is never resolved again; changing the choice has no effect.
+- **Not in the ledger.** `spec.priorTrialChoice` is ignored and recorded as `status.priorTrial.ignoredChoice`
+  (a Normal Event `PriorTrialChoiceIgnored`); the approval behaves exactly as without the feature.
+- **`standard` without `tenant-plans`.** The ConfigMap is never created: Ready is `False` with reason
+  `TenantPlansNotFound`, nothing is written (the ledger key stays), and the request proceeds on the pass after
+  the ConfigMap exists. A read error (not "absent") is `PriorTrialUnreadable` and fails closed.
+- **RBAC.** `accessRequest.priorTrial.namespace` (`krateo-system`), `ledgerName` (`trial-ledger`) and `plansName`
+  (`tenant-plans`) are values. The chart renders one Role there, `<name>-prior-trial`, bound to the controller's
+  ServiceAccount: `get` and `patch` on `configmaps` with `resourceNames: [<ledgerName>, <plansName>]`. No list,
+  no watch, no other ConfigMap, no Secret, nothing cluster-scoped.
+
+Example, an approval waiting for the choice (the ledger holds `alice`):
+
+```yaml
+spec:
+  username: alice
+  decision: Approved
+status:
+  phase: Approved
+  decidedBy: an-admin
+  priorTrial:
+    expiredAt: "2026-12-01T10:00:00Z"
+  conditions:
+    - type: Ready
+      status: "False"
+      reason: PriorTrialChoiceRequired
+      message: 'the trial of "alice" expired on 2026-12-01T10:00:00Z; set spec.priorTrialChoice to newTrial or standard to create the user (nothing was created)'
+```
+
+After `kubectl -n krateo-access-requests patch accessrequest <name> --type merge -p '{"spec":{"priorTrialChoice":"newTrial"}}'`:
+
+```yaml
+spec:
+  username: alice
+  decision: Approved
+  priorTrialChoice: newTrial
+status:
+  phase: EmailQueued
+  keycloakUserId: 5b8e0d6c-0000-4000-8000-000000000000
+  priorTrial:
+    expiredAt: "2026-12-01T10:00:00Z"
+    resolution: newTrial
+    resolvedAt: "2026-12-12T09:30:00Z"
+```
+
 ### Administering requests
 
 Requests live in `accessRequest.namespace` (`krateo-access-requests`); each one is named
@@ -477,6 +551,8 @@ kubectl -n $NS get accessrequests -o custom-columns=NAME:.metadata.name,EMAIL:.s
 kubectl -n $NS get accessrequest "ar-$(printf %s 'someone@example.com' | tr '[:upper:]' '[:lower:]' | shasum -a 256 | cut -c1-32)"
 # decide (the only field you change; the decided-by policy stamps you as the decider)
 kubectl -n $NS patch accessrequest <name> --type merge -p '{"spec":{"decision":"Approved"}}'   # or Rejected
+# when status.priorTrial.expiredAt is set, also choose (see "A username whose trial expired")
+kubectl -n $NS patch accessrequest <name> --type merge -p '{"spec":{"decision":"Approved","priorTrialChoice":"newTrial"}}'   # or standard
 # resend the set-password email of an EmailQueued request
 kubectl -n $NS annotate accessrequest <name> access.krateo.io/resend="$(date +%s)" --overwrite
 ```

@@ -1,0 +1,61 @@
+# The expired-trial check: the controller may get + patch exactly the trial-reaper's two ConfigMaps.
+suite: accessRequest prior trial RBAC
+templates:
+  - templates/accessrequest.yaml
+release:
+  name: il
+  namespace: krateo-system
+set:
+  accessRequest:
+    enabled: true
+    authn: {usernameCheckCRDVerified: true}
+    keycloak: {url: "https://kc.example.com", realm: krateo, issuer: "https://kc.example.com/realms/krateo", clientId: il, clientSecretRef: {name: kc, key: secret}}
+    confirmation: {linkBaseUrl: "https://cmp.example.com/request-access/confirm"}
+    smtp: {mailbox: noreply@example.com, tenantId: tenant, clientId: app}
+tests:
+  - it: renders one Role with get + patch on exactly the two named ConfigMaps (the defaults)
+    documentSelector:
+      path: rules[0].resourceNames[0]
+      value: trial-ledger
+    asserts:
+      - containsDocument:
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: Role
+          name: identity-lifecycle-prior-trial
+          namespace: krateo-system
+          any: true
+      - equal:
+          path: rules
+          value:
+            - apiGroups: [""]
+              resources: ["configmaps"]
+              resourceNames: ["trial-ledger", "tenant-plans"]
+              verbs: ["get", "patch"]
+
+  - it: the names and the namespace are values
+    set:
+      accessRequest:
+        priorTrial: {namespace: ops, ledgerName: my-ledger, plansName: my-plans}
+    documentSelector:
+      path: rules[0].resourceNames[0]
+      value: my-ledger
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: ops
+      - equal:
+          path: rules[0].resourceNames
+          value: ["my-ledger", "my-plans"]
+
+  - it: enabled false renders no prior-trial object
+    set:
+      accessRequest:
+        priorTrial: {enabled: false}
+    asserts:
+      - not: true
+        containsDocument:
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: Role
+          name: identity-lifecycle-prior-trial
+          namespace: krateo-system
+          any: true
