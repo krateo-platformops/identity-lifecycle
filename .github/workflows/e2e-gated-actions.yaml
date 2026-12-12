@@ -6,6 +6,10 @@ name: e2e-gated-actions
 # No credentials: the only Secret is generated per run, kept in the cluster and never printed.
 on:
   workflow_dispatch:
+    inputs:
+      installer_ref:
+        description: Full commit sha of krateo-platformops/installer for the fix arm (empty = the default in this workflow)
+        default: ""
   pull_request:
     paths:
       - hack/e2e-gated-actions.sh
@@ -37,9 +41,9 @@ jobs:
             expect_choice_gated: "0"
           # The proposed fix (installer PR 1634), rendered from the installer repo at this exact commit with
           # the chart's own default actions: the choice-only update must need the step-up.
-          - arm: installer-b477f468
+          - arm: installer-ref
             installer_version: ""
-            installer_ref: b477f468235280d3601e470c34cd85258df38ede
+            installer_ref: ${{ inputs.installer_ref || 'b477f468235280d3601e470c34cd85258df38ede' }}
             expect_choice_gated: "1"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
