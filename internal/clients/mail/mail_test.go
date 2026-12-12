@@ -140,7 +140,7 @@ func (f *fakeSMTP) serve(c net.Conn) {
 				if l == ".\r\n" {
 					break
 				}
-				b.WriteString(l)
+				b.WriteString(strings.TrimPrefix(l, ".")) // dot-unstuffing: a leading dot was doubled
 			}
 			f.mu.Lock()
 			f.data = b.String()
@@ -369,4 +369,32 @@ func (n newlineStripper) Read(p []byte) (int, error) {
 		}
 	}
 	return len(out), err
+}
+
+// A line starting with a dot is dot-stuffed on the wire and arrives intact,
+// in the text part and in the quoted-printable HTML part.
+func TestSendDotStuffing(t *testing.T) {
+	smtpd := newFakeSMTP(t, false)
+	c := New(Config{Mode: ModePlain, Host: "127.0.0.1", Port: smtpd.port(), Mailbox: "noreply@example.com"})
+	text := "first\n.text-dot\n..two\nlast\n"
+	html := "<p>a</p>\n.html-dot\n<p>b</p>\n"
+	if _, err := c.Send(context.Background(), "ada@example.com", "s", Body{Text: text, HTML: html}); err != nil {
+		t.Fatal(err)
+	}
+	msg, err := mail.ReadMessage(strings.NewReader(smtpd.data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, params, _ := mime.ParseMediaType(msg.Header.Get("Content-Type"))
+	mr := multipart.NewReader(msg.Body, params["boundary"])
+	for _, want := range []string{text, html} {
+		p, err := mr.NextPart()
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _ := io.ReadAll(p)
+		if string(got) != strings.ReplaceAll(want, "\n", "\r\n") {
+			t.Fatalf("part %q, want %q", got, want)
+		}
+	}
 }
