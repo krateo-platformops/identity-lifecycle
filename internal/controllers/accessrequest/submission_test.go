@@ -48,15 +48,18 @@ type fakeSender struct {
 	fail bool
 }
 
-type sentMail struct{ to, subject, body string }
+type sentMail struct {
+	to, subject, body string
+	full              mail.Body
+}
 
-func (s *fakeSender) Send(_ context.Context, to, subject, body string) (mail.Write, error) {
+func (s *fakeSender) Send(_ context.Context, to, subject string, body mail.Body) (mail.Write, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.fail {
 		return mail.Write{}, &mail.Error{Stage: "connect"}
 	}
-	s.sent = append(s.sent, sentMail{to, subject, body})
+	s.sent = append(s.sent, sentMail{to, subject, body.Text, body})
 	return mail.Write{Sent: true, Code: 250}, nil
 }
 
