@@ -327,8 +327,11 @@ rules:
       - tables
       - paragraphs
       - buttons
+      {{- if (($.Values.agentClientRequests).enabled) }}
+      # The page's Agent clients tab (Tabs and Inputs widgets) exists only with agent client requests on.
       - tabs
       - inputs
+      {{- end }}
     verbs:
       - get
       - list
