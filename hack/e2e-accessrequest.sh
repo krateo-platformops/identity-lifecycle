@@ -338,7 +338,7 @@ take_bound() { kubectl -n default create rolebinding "e2e-bound-$1" --clusterrol
 # created. Each stands for a user who has NEVER signed in, which is the case to pin: authn answers
 # in a fixed order (reserved, invalid, the <name>-clientconfig Secret, provisioned, bound), so a
 # basic User who HAS signed in reads name_claimed (take_claimed covers that). On a live cluster
-# (krateo-057: every admin is a basic User) both mean the same thing to a requester: that name is
+# (on the path-mode test install: every admin is a basic User) both mean the same thing to a requester: that name is
 # someone else's.
 take_provisioned_user() { kubectl apply -f - >/dev/null <<EOF
 apiVersion: basic.authn.krateo.io/v1alpha1
@@ -1435,7 +1435,7 @@ kubectl -n krateo-system delete oidcconfigs.oidc.authn.krateo.io "$GC" --ignore-
 rm -f "$W/delegate.json"; unset IDE_AT DCLAIMS
 
 step "15b. allowedGroups is enforced: a realm user in no admitted group is refused at sign-in"
-# The OIDCConfig above admits [tenants, admins] (krateo-057's decided shape). A realm group
+# The OIDCConfig above admits [tenants, admins] (the path-mode install's decided shape). A realm group
 # outside that list must not reach a credential, whatever else the user can do in Keycloak. The user
 # is made by the admin API, NOT by the joiner: the subject here is authn's filter, and the joiner
 # only ever puts users in `group` (tenants). The positive control is the same user admitted once
