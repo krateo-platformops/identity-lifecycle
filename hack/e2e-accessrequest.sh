@@ -497,6 +497,9 @@ accessRequest:
 EOF
 # The upgrade arm's fixtures must outlive the upgrade: its confirmation link is checked after it.
 [ -z "${UPGRADE_FROM:-}" ] || sed -i.bak 's/^    ttl: 4m$/    ttl: 30m/' "$W/values.yaml"
+# The released chart's values schema is closed: it refuses accessRequest.conflictRetry (new in this tree).
+# The upgrade arm never reaches step 10b0 that uses it.
+[ -z "${UPGRADE_FROM:-}" ] || sed -i.bak '/^  conflictRetry: /d' "$W/values.yaml"
 # The render gate, against the cluster (helm looks the CRD up). Its negative arm: an authn
 # mapping CRD without spec.usernameCheck (as an authn before the check serves it) fails the
 # install loudly. Its positive arm: authn-crds 0.44.0, the real one.
@@ -1040,7 +1043,7 @@ file $RR1 e2err1; file $RR2 e2err2
 A1=$(arname $RR1); A2=$(arname $RR2)
 REASON='outside the supported regions <b>here</b> & now'
 out=$(kubectl -n $NS --as e2e-nonadmin patch accessrequest "$A1" --type merge -p "$(jq -nc --arg r "$REASON" '{spec:{decision:"Rejected",rejectReason:$r}}')" 2>&1)
-grep -q 'rejectReason' <<<"$out" && pass "a non-decider cannot reject with a reason (refused, naming spec.rejectReason)" || fail "non-decider reason: $out"
+grep -q 'only a member of the decider groups' <<<"$out" && pass "a non-decider cannot reject with a reason (refused: only a decider changes the decision)" || fail "non-decider reason: $out"
 expect "$(ar "$A1" '{.spec.decision}/{.spec.rejectReason}')" "Pending/" "the refused request is unchanged"
 out=$(kubectl -n $NS "${ADMIN[@]}" patch accessrequest "$A1" --type merge -p "$(jq -nc --arg r "$REASON" '{spec:{rejectReason:$r}}')" 2>&1)
 grep -q 'only while spec.decision is Rejected' <<<"$out" && pass "a reason on a Pending request is refused" || fail "reason on Pending: $out"
@@ -1142,6 +1145,9 @@ waitFor 30 sh -c "[ \"\$(kubectl -n $NS get resourcequota $SQ -o jsonpath='{.sta
 expect "$(post "$(body capped@e2e.example.invalid)")" 503 "the intake answers 503 at the submissions cap"
 kubectl -n $NS patch resourcequota $SQ --type merge -p '{"spec":{"hard":{"count/accessrequestsubmissions.identity.krateo.io":"2000"}}}' >/dev/null
 QN=identity-lifecycle-access-requests
+# Deleted requests (the deletion arms) are released from the quota's count a moment later: freeze the cap
+# at the settled count, or it would sit above what is stored and never be reached.
+waitFor 60 sh -c "[ \"\$(kubectl -n $NS get resourcequota $QN -o jsonpath='{.status.used.count/accessrequests\.identity\.krateo\.io}')\" = \"\$(kubectl -n $NS get accessrequests -o name | wc -l | tr -d ' ')\" ]"
 USED=$(kubectl -n $NS get resourcequota $QN -o jsonpath='{.status.used.count/accessrequests\.identity\.krateo\.io}')
 kubectl -n $NS patch resourcequota $QN --type merge -p "{\"spec\":{\"hard\":{\"count/accessrequests.identity.krateo.io\":\"$USED\"}}}" >/dev/null
 pf krateo-system svc/identity-lifecycle-intake-metrics 19090 9090
