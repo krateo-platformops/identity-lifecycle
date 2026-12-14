@@ -53,7 +53,7 @@ func OptionsFromEnv() (*option.AccessRequestOptions, error) {
 			MaxNameChecks:   int32(env.Int(arEnv+"CONFIRM_MAX_NAME_CHECKS", DefaultMaxNameChecks)),
 			MaxFinalSubmits: int32(env.Int(arEnv+"CONFIRM_MAX_FINAL_SUBMITS", DefaultMaxFinalSubmits)),
 			ResultTTL:       env.Duration(arEnv+"CONFIRM_RESULT_TTL", DefaultResultTTL),
-			MaxResends:      int32(env.Int(arEnv+"CONFIRM_MAX_RESENDS", DefaultMaxResends)),
+			MaxResends:      env.Int(arEnv+"CONFIRM_MAX_RESENDS", DefaultMaxResends),
 			ResendInterval:  env.Duration(arEnv+"CONFIRM_RESEND_INTERVAL", DefaultResendInterval),
 			Mail: mail.Config{
 				Mode:             env.String(arEnv+"SMTP_MODE", mail.ModeXOAUTH2),

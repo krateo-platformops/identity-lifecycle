@@ -151,7 +151,7 @@ func (r *ResendReconciler) resend(ctx context.Context, namespace, name string, n
 	allowed := false
 	if err := r.persist(ctx, sub, func(s *accessrequestv1alpha1.AccessRequestSubmission) {
 		st := &s.Status
-		allowed = st.Resends < r.opts.MaxResends &&
+		allowed = int(st.Resends) < r.opts.MaxResends &&
 			(st.LastResendAt == nil || !now.Before(st.LastResendAt.Add(r.opts.ResendInterval)))
 		if !allowed {
 			return

@@ -121,7 +121,7 @@ type ConfirmationSettings struct {
 	// MaxResends is how many times one request's confirmation email may be
 	// re-sent (each resend replaces the token); ResendInterval is the least
 	// time between two. Both are persisted on the submission.
-	MaxResends     int32
+	MaxResends     int
 	ResendInterval time.Duration
 	Subject        string
 	// DisableRepeatNotice turns the email to an address that already has a
