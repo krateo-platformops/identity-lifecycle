@@ -157,3 +157,17 @@ tests:
         template: templates/deployment.yaml
       - notFailedTemplate: {}
         template: templates/intake.yaml
+
+  - it: accepts resendInterval 1m (the same duration pattern as ttl and resultTtl)
+    set:
+      accessRequest.confirmation.resendInterval: 1m
+    asserts:
+      - notFailedTemplate: {}
+        template: templates/deployment.yaml
+
+  - it: refuses resendInterval "24 hours" (not a duration)
+    set:
+      accessRequest.confirmation.resendInterval: "24 hours"
+    asserts:
+      - failedTemplate: {}
+        template: templates/deployment.yaml
