@@ -591,7 +591,19 @@ expect "$(sar get widgets.templates.krateo.io tables e2e-nonadmin)" no "a non-de
 expect "$(sar get templates.krateo.io restactions e2e-nonadmin)" no "a non-decider may NOT read the page's RESTAction"
 expect "$(sar delete widgets.templates.krateo.io tables e2e-admin admins)" no "a decider may NOT delete the page's widgets (read only)"
 expect "$(sar get widgets.templates.krateo.io tabs e2e-admin admins)" no "with agent client requests off, a decider may NOT read tabs (only the Agent clients tab uses them)"
-expect "$(sar list widgets.templates.krateo.io inputs e2e-admin admins)" no "with agent client requests off, a decider may NOT list inputs (only the Agent clients tab uses them)"
+# The Access requests page redesign (identity-lifecycle#90): the review drawer, People search and status filter.
+# e2e-decider/e2e-stranger are bound to nothing but the chart's group binding, so the answers are the chart's own.
+for r in descriptions alerts inputs segmenteds; do
+  for v in get list watch; do
+    expect "$(sar $v widgets.templates.krateo.io $r e2e-decider admins)" yes "a decider may $v $r"
+  done
+  expect "$(sar get widgets.templates.krateo.io $r e2e-stranger)" no "a non-decider may NOT get $r"
+  expect "$(sar delete widgets.templates.krateo.io $r e2e-decider admins)" no "a decider may NOT delete $r (read only)"
+done
+expect "$(sar delete identity.krateo.io accessrequests e2e-decider admins)" yes "a decider may delete accessrequests (Reopen / Delete)"
+expect "$(sar delete identity.krateo.io accessrequests e2e-stranger)" no "a non-decider may NOT delete accessrequests"
+expect "$(sar create identity.krateo.io accessrequests e2e-decider admins)" no "a decider may NOT create accessrequests"
+expect "$(sar delete identity.krateo.io agentclientrequests e2e-decider admins)" no "a decider may NOT delete agentclientrequests"
 expect "$(sar get widgets.templates.krateo.io tabs e2e-nonadmin)" no "a non-decider may NOT read the page's tabs"
 expect "$(sar delete widgets.templates.krateo.io tabs e2e-admin admins)" no "a decider may NOT delete the page's tabs (read only)"
 [ "$FAILS" = "$F0" ] || { echo "      last review reason: $(cat "$W/sar.reason")"; kubectl -n $NS get role,rolebinding identity-lifecycle-deciders -o yaml | grep -v "^  \(uid\|resourceVersion\|creationTimestamp\)" | sed 's/^/      /'; }
@@ -990,6 +1002,29 @@ waitFor 90 sh -c "[ \"\$(kubectl -n $NS get accessrequest $RPG -o jsonpath='{.st
   && pass "page-approved request: phase EmailQueued" || { fail "page-approved phase: $(ar "$RPG" '{.status.phase} {.status.conditions}')"; diagnose; }
 expect "$(ar "$RPG" '{.status.decidedBy}')" "e2e-admin" "status.decidedBy from the stamp (page body)"
 expect "$(kcusers e2epg)" 1 "the page-approved request has its Keycloak user"
+
+step "11c. a decider deletes only a Rejected request (the decided-by policy's DELETE rule)"
+# e2e-decider is in the decider group admins and bound to nothing else, so only the chart's grant applies;
+# the refusal below is Kyverno's (RBAC allows the delete), not an RBAC denial.
+DEC=(--as e2e-decider --as-group admins)
+MSG='a decider deletes only a Rejected AccessRequest'
+file pend@e2e.example.invalid e2epend
+RPEND=$(arname pend@e2e.example.invalid)
+expect "$(ar "$RPEND" '{.spec.decision}')" "Pending" "the control request is Pending"
+out=$(kubectl -n $NS "${DEC[@]}" delete accessrequest "$RPEND" --wait=false 2>&1) \
+  && fail "a decider deleted a Pending request" || { grep -q "$MSG" <<<"$out" && pass "Kyverno refuses a decider's delete of a Pending request" || fail "Pending delete: $out"; }
+expect "$(ar "$RPEND" '{.spec.decision}')" "Pending" "the Pending request is still there"
+out=$(kubectl -n $NS "${DEC[@]}" delete accessrequest "$RPG" --wait=false 2>&1) \
+  && fail "a decider deleted an Approved request" || { grep -q "$MSG" <<<"$out" && pass "Kyverno refuses a decider's delete of an Approved request" || fail "Approved delete: $out"; }
+expect "$(ar "$RPG" '{.spec.decision}')" "Approved" "the Approved request is still there"
+RREJ=$(arname rej@e2e.example.invalid)
+kubectl -n $NS "${DEC[@]}" delete accessrequest "$RREJ" --wait=false >/dev/null \
+  && pass "a decider may delete a Rejected request" || fail "a decider's delete of a Rejected request was refused"
+waitFor 60 sh -c "! kubectl -n $NS get accessrequest $RREJ >/dev/null 2>&1" && pass "the Rejected request is gone" || fail "Rejected request still present: $(ar "$RREJ" '{.metadata.finalizers}')"
+# Positive control: deleting it freed the one-request-per-email guard, so the same email files a new request.
+file rej@e2e.example.invalid e2erej
+expect "$(ar "$RREJ" '{.spec.decision}')" "Pending" "the same email files a new request after the Rejected one is deleted"
+kubectl -n $NS delete accessrequest "$RPEND" "$RREJ" --wait=false >/dev/null 2>&1 || true
 
 step "12. deletion keeps the Keycloak user"
 kubectl -n $NS --as e2e-admin delete accessrequest "$R" --wait=false >/dev/null
