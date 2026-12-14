@@ -48,8 +48,11 @@ tests:
             - apiGroups: ["identity.krateo.io"]
               resources: ["accessrequests"]
               verbs: ["get", "list", "watch", "patch", "update"]
+            - apiGroups: ["identity.krateo.io"]
+              resources: ["accessrequests"]
+              verbs: ["delete"]
             - apiGroups: ["widgets.templates.krateo.io"]
-              resources: ["flexes", "pageheaders", "cards", "tables", "paragraphs", "buttons"]
+              resources: ["flexes", "pageheaders", "cards", "tables", "paragraphs", "buttons", "descriptions", "alerts", "inputs", "segmenteds"]
               verbs: ["get", "list", "watch"]
             - apiGroups: ["templates.krateo.io"]
               resources: ["restactions"]
@@ -102,7 +105,7 @@ tests:
             - {kind: Group, apiGroup: rbac.authorization.k8s.io, name: sre}
             - {kind: User, apiGroup: rbac.authorization.k8s.io, name: alice}
 
-  - it: the Role never grants create or delete
+  - it: the Role grants delete on accessrequests alone, never create, and never delete on widgets
     set:
       accessRequest:
         deciders: {groups: [admins], users: []}
@@ -119,13 +122,44 @@ tests:
           content: create
       - lengthEqual:
           path: rules
-          count: 3
+          count: 4
+      - equal:
+          path: rules[1]
+          value:
+            apiGroups: ["identity.krateo.io"]
+            resources: ["accessrequests"]
+            verbs: ["delete"]
       - notContains:
-          path: rules[1].verbs
+          path: rules[2].verbs
           content: patch
       - notContains:
           path: rules[2].verbs
+          content: delete
+      - notContains:
+          path: rules[3].verbs
           content: list
+
+  - it: with agent client requests on, delete stays on accessrequests only and tabs join the widget read rule
+    set:
+      agentClientRequests: {enabled: true}
+      accessRequest:
+        deciders: {groups: [admins], users: []}
+    documentSelector:
+      path: rules[0].verbs[3]
+      value: patch
+    asserts:
+      - equal:
+          path: rules[1]
+          value:
+            apiGroups: ["identity.krateo.io"]
+            resources: ["accessrequests"]
+            verbs: ["delete"]
+      - contains:
+          path: rules[2].resources
+          content: tabs
+      - contains:
+          path: rules[2].resources
+          content: descriptions
 
   - it: renders neither object with no deciders (the Kyverno policy stays, nobody may decide)
     set:
@@ -166,7 +200,7 @@ tests:
           path: rules
           content:
             apiGroups: ["widgets.templates.krateo.io"]
-            resources: ["flexes", "pageheaders", "cards", "tables", "paragraphs", "buttons"]
+            resources: ["flexes", "pageheaders", "cards", "tables", "paragraphs", "buttons", "descriptions", "alerts", "inputs", "segmenteds"]
             verbs: ["get", "list", "watch"]
       - notContains:
           path: rules

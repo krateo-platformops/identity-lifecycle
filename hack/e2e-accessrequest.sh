@@ -583,7 +583,19 @@ expect "$(sar get widgets.templates.krateo.io tables e2e-nonadmin)" no "a non-de
 expect "$(sar get templates.krateo.io restactions e2e-nonadmin)" no "a non-decider may NOT read the page's RESTAction"
 expect "$(sar delete widgets.templates.krateo.io tables e2e-admin admins)" no "a decider may NOT delete the page's widgets (read only)"
 expect "$(sar get widgets.templates.krateo.io tabs e2e-admin admins)" no "with agent client requests off, a decider may NOT read tabs (only the Agent clients tab uses them)"
-expect "$(sar list widgets.templates.krateo.io inputs e2e-admin admins)" no "with agent client requests off, a decider may NOT list inputs (only the Agent clients tab uses them)"
+# The Access requests page redesign (identity-lifecycle#90): the review drawer, People search and status filter.
+# e2e-decider/e2e-stranger are bound to nothing but the chart's group binding, so the answers are the chart's own.
+for r in descriptions alerts inputs segmenteds; do
+  for v in get list watch; do
+    expect "$(sar $v widgets.templates.krateo.io $r e2e-decider admins)" yes "a decider may $v $r"
+  done
+  expect "$(sar get widgets.templates.krateo.io $r e2e-stranger)" no "a non-decider may NOT get $r"
+  expect "$(sar delete widgets.templates.krateo.io $r e2e-decider admins)" no "a decider may NOT delete $r (read only)"
+done
+expect "$(sar delete identity.krateo.io accessrequests e2e-decider admins)" yes "a decider may delete accessrequests (Reopen / Delete)"
+expect "$(sar delete identity.krateo.io accessrequests e2e-stranger)" no "a non-decider may NOT delete accessrequests"
+expect "$(sar create identity.krateo.io accessrequests e2e-decider admins)" no "a decider may NOT create accessrequests"
+expect "$(sar delete identity.krateo.io agentclientrequests e2e-decider admins)" no "a decider may NOT delete agentclientrequests"
 expect "$(sar get widgets.templates.krateo.io tabs e2e-nonadmin)" no "a non-decider may NOT read the page's tabs"
 expect "$(sar delete widgets.templates.krateo.io tabs e2e-admin admins)" no "a decider may NOT delete the page's tabs (read only)"
 [ "$FAILS" = "$F0" ] || { echo "      last review reason: $(cat "$W/sar.reason")"; kubectl -n $NS get role,rolebinding identity-lifecycle-deciders -o yaml | grep -v "^  \(uid\|resourceVersion\|creationTimestamp\)" | sed 's/^/      /'; }

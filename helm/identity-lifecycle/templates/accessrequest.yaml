@@ -298,7 +298,7 @@ spec:
 ---
 # The right to decide, from the same list the NamespacedValidatingPolicy above restricts the
 # decision to, so the permission and the restriction cannot drift. In the requests' one
-# namespace; patch/update only (no create, no delete, no status, no submissions). A
+# namespace; patch/update, plus delete on accessrequests alone (no create, no status, no submissions). A
 # ServiceAccount still never decides: Kyverno refuses it whatever this grants. With no
 # deciders neither object is rendered (Kyverno then lets nobody decide).
 apiVersion: rbac.authorization.k8s.io/v1
@@ -312,6 +312,12 @@ rules:
   - apiGroups: ["identity.krateo.io"]
     resources: ["accessrequests"{{ if (($.Values.agentClientRequests).enabled) }}, "agentclientrequests"{{ end }}]
     verbs: ["get", "list", "watch", "patch", "update"]
+  # delete on accessrequests ONLY (not agentclientrequests): the page's Reopen / Delete actions.
+  # Neither policy above matches DELETE (they match CREATE/UPDATE), and the installer's gated
+  # action matches update/patch, so a plain delete by a decider is not gated.
+  - apiGroups: ["identity.krateo.io"]
+    resources: ["accessrequests"]
+    verbs: ["delete"]
   # Read access to the access-requests portal page (the separate portal chart
   # helm/access-requests-page installs its widgets and RESTAction in this namespace). That
   # chart creates no RBAC, so accessRequest.deciders is the one list that grants the deciders
@@ -327,10 +333,15 @@ rules:
       - tables
       - paragraphs
       - buttons
-      {{- if (($.Values.agentClientRequests).enabled) }}
-      # The page's Agent clients tab (Tabs and Inputs widgets) exists only with agent client requests on.
-      - tabs
+      # The review drawer (Descriptions with a warning Alert), the People search (Input) and the
+      # Decided status filter (Segmented).
+      - descriptions
+      - alerts
       - inputs
+      - segmenteds
+      {{- if (($.Values.agentClientRequests).enabled) }}
+      # The page's Agent clients tab (Tabs widget) exists only with agent client requests on.
+      - tabs
       {{- end }}
     verbs:
       - get

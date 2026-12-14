@@ -152,12 +152,18 @@ tests:
       - equal:
           path: rules[1]
           value:
+            apiGroups: ["identity.krateo.io"]
+            resources: ["accessrequests"]
+            verbs: ["delete"]
+      - equal:
+          path: rules[2]
+          value:
             apiGroups: ["widgets.templates.krateo.io"]
-            resources: ["flexes", "pageheaders", "cards", "tables", "paragraphs", "buttons", "tabs", "inputs"]
+            resources: ["flexes", "pageheaders", "cards", "tables", "paragraphs", "buttons", "descriptions", "alerts", "inputs", "segmenteds", "tabs"]
             verbs: ["get", "list", "watch"]
       - lengthEqual:
           path: rules
-          count: 3
+          count: 4
 
   - it: the decided-by validation covers agentclientrequests with the same decider list and the Observing refusal
     set:
