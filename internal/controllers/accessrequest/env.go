@@ -47,13 +47,11 @@ func OptionsFromEnv() (*option.AccessRequestOptions, error) {
 			CAFile:    env.String(arEnv+"AUTHN_CA_FILE", ""),
 		},
 		Confirmation: option.ConfirmationOptions{
-			LinkBaseURL:          env.String(arEnv+"CONFIRM_LINK_BASE_URL", ""),
-			TTL:                  env.Duration(arEnv+"CONFIRM_TTL", DefaultConfirmationTTL),
-			MaxNameChecks:        int32(env.Int(arEnv+"CONFIRM_MAX_NAME_CHECKS", DefaultMaxNameChecks)),
-			MaxFinalSubmits:      int32(env.Int(arEnv+"CONFIRM_MAX_FINAL_SUBMITS", DefaultMaxFinalSubmits)),
-			ResultTTL:            env.Duration(arEnv+"CONFIRM_RESULT_TTL", DefaultResultTTL),
-			RepeatNoticeDisabled: !env.Bool(arEnv+"REPEAT_NOTICE_ENABLED", true),
-			RepeatNoticeWindow:   env.Duration(arEnv+"REPEAT_NOTICE_WINDOW", DefaultRepeatNoticeWindow),
+			LinkBaseURL:     env.String(arEnv+"CONFIRM_LINK_BASE_URL", ""),
+			TTL:             env.Duration(arEnv+"CONFIRM_TTL", DefaultConfirmationTTL),
+			MaxNameChecks:   int32(env.Int(arEnv+"CONFIRM_MAX_NAME_CHECKS", DefaultMaxNameChecks)),
+			MaxFinalSubmits: int32(env.Int(arEnv+"CONFIRM_MAX_FINAL_SUBMITS", DefaultMaxFinalSubmits)),
+			ResultTTL:       env.Duration(arEnv+"CONFIRM_RESULT_TTL", DefaultResultTTL),
 			Mail: mail.Config{
 				Mode:             env.String(arEnv+"SMTP_MODE", mail.ModeXOAUTH2),
 				Host:             env.String(arEnv+"SMTP_HOST", ""),
@@ -66,6 +64,8 @@ func OptionsFromEnv() (*option.AccessRequestOptions, error) {
 			},
 		},
 	}
+	o.Confirmation.RepeatNoticeDisabled = !env.Bool(arEnv+"REPEAT_NOTICE_ENABLED", true)
+	o.Confirmation.RepeatNoticeWindow = env.Duration(arEnv+"REPEAT_NOTICE_WINDOW", DefaultRepeatNoticeWindow)
 	var missing []string
 	need := func(k, v string) {
 		if v == "" {
