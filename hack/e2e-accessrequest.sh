@@ -89,7 +89,13 @@
 #     SubjectAudienceNotAllowed), while a mapping listing the gateway in subjectAudiences and allowing
 #     depth 2 accepts it and nests the actors (act.act), and the same mapping at depth 1 is refused
 #     for depth (403 DelegationTooDeep);
-#   - deleting a request removes it and keeps the Keycloak user;
+#   - deleting a request removes it and keeps the Keycloak user, and sends nothing; deleting a Rejected one
+#     changes nothing in Keycloak, and frees its address to file again (while a request exists its address is held);
+#   - a decider may reject with a reason (spec.rejectReason, status.rejectReason, in the rejection email as
+#     escaped text); admission refuses it on a create, on an approval, from a non-decider, over 500 characters, and
+#     as a change without a decision change;
+#   - a Conflict is re-checked on a bounded backoff and, exhausted, is Ready ConflictRetriesExhausted with one Event,
+#     and still provisions once the name is freed;
 #   - the SMTP sink down -> Ready EmailFailed (HTTP 500), phase UserCreated, the failure counter;
 #     the sink back -> the email is queued and arrives, one user only.
 # The SMTP sink (Mailpit) stands in for the production relay; it is not a proof of that relay.
@@ -184,6 +190,11 @@ mails() { curl -sf "$MP/api/v1/search?query=to:%22$1%22" | jq -r '.messages_coun
 CONFIRM_SUBJECT="Confirm your Krateo access request"
 # Keycloak's mails to an address (the set-password email), the confirmation left out.
 kcmails() { curl -sf "$MP/api/v1/search?query=to:%22$1%22&limit=200" | jq -r --arg c "$CONFIRM_SUBJECT" '[.messages[] | select(.Subject != $c)] | length'; }
+# mail_of <address>: the newest message to the address that is not a confirmation, as Mailpit's JSON.
+mail_of() {
+  local id; id=$(curl -sf "$MP/api/v1/search?query=to:%22$1%22&limit=200" | jq -r --arg c "$CONFIRM_SUBJECT" '[.messages[] | select(.Subject != $c)] | .[0].ID // ""')
+  [ -n "$id" ] && curl -sf "$MP/api/v1/message/$id"
+}
 confmails() { curl -sf "$MP/api/v1/search?query=to:%22$1%22&limit=200" | jq -r --arg c "$CONFIRM_SUBJECT" '[.messages[] | select(.Subject == $c)] | length'; }
 
 step "2. Keycloak ($KC_IMAGE) in namespace idp"
@@ -449,6 +460,10 @@ accessRequest:
     host: mailpit.mail.svc.cluster.local
     port: 1025
     mailbox: noreply@e2e.example.invalid
+  # The rejection email and its reason are ON here (both default off): steps 11 and 11c prove them.
+  rejection: {notify: true, includeReason: true}
+  # A Conflict is re-checked on a short bounded backoff, so step 10b0 sees it exhausted.
+  conflictRetry: {backoffBase: 2s, backoffMax: 4s, maxAttempts: 3}
   # HubSpot on, but unreachable and without its token: it must never block a request.
   hubspot:
     enabled: true
@@ -821,6 +836,24 @@ for u in e2ecbu e2ecsa; do
   expect "$(ar "$(arname "$u@e2e.example.invalid")" '{.status.conditions[?(@.type=="Ready")].message}' | grep -o 'name_provisioned')" "name_provisioned" "$u: the Conflict names authn's reason (name_provisioned, not claimed)"
 done
 
+step "10b0. a Conflict is retried with backoff, then says it gave up (ConflictRetriesExhausted), and still resolves"
+# values: conflictRetry 2s .. 4s, 3 attempts. A dedicated request, whose name authn holds as claimed.
+E_CX=cx@e2e.example.invalid; RCX=$(arname $E_CX)
+file $E_CX e2ecx
+take_claimed e2ecx
+decide "$RCX" Approved >/dev/null
+waitFor 60 sh -c "[ \"\$(kubectl -n $NS get accessrequest $RCX -o jsonpath='{.status.conditions[?(@.type==\"Ready\")].reason}')\" = ConflictRetriesExhausted ]" \
+  && pass "e2ecx: Ready reason ConflictRetriesExhausted" || fail "e2ecx reason: $(ready_reason "$RCX")"
+expect "$(ar "$RCX" '{.status.phase}/{.status.conflict.attempts}/{.status.conflict.maxAttempts}')" "Conflict/3/3" "the phase stays Conflict; attempts 3 of 3"
+expect "$(ar "$RCX" '{.status.conflict.exhaustedAt}' | grep -c .)/$(ar "$RCX" '{.status.conflict.nextAttemptAt}' | grep -c .)" "1/0" "exhaustedAt set, no next attempt"
+expect "$(kubectl -n $NS get events --field-selector involvedObject.name=$RCX,reason=ConflictRetriesExhausted -o name | wc -l | tr -d ' ')" 1 "one Warning event ConflictRetriesExhausted"
+expect "$(kcusers e2ecx)" 0 "nothing was written for it"
+# Exhausted ends the fast retries, not the checking: free the name and the regular poll provisions it.
+kubectl -n krateo-system delete secret e2ecx-clientconfig >/dev/null
+waitFor 90 sh -c "[ \"\$(kubectl -n $NS get accessrequest $RCX -o jsonpath='{.status.phase}')\" != Conflict ]" \
+  && pass "e2ecx: provisioned once the name was freed" || fail "e2ecx still $(ar "$RCX" '{.status.phase}')"
+expect "$(ar "$RCX" '{.status.conflict}')" "" "status.conflict is cleared"
+
 step "10b. the username check fails closed, visibly"
 expect "$(kubectl -n krateo-system logs deploy/authn 2>/dev/null | grep -c '"username checked"' | awk '{print ($1>0)?"yes":"no"}')" yes "authn answered the controller's checks (its identity-free log line)"
 expect "$(kubectl -n krateo-system logs deploy/authn 2>/dev/null | grep -c 'caller not authenticated')" 0 "authn authenticated every call (projected token, audience authn)"
@@ -920,7 +953,12 @@ file rej@e2e.example.invalid e2erej
 decide "$(arname rej@e2e.example.invalid)" Rejected >/dev/null
 waitFor 60 sh -c "[ \"\$(kubectl -n $NS get accessrequest $(arname rej@e2e.example.invalid) -o jsonpath='{.status.phase}')\" = Rejected ]" \
   && pass "Rejected" || fail "reject: $(ar "$(arname rej@e2e.example.invalid)" '{.status.phase}')"
-expect "$(kcusers e2erej)/$(kcmails rej@e2e.example.invalid)" "0/0" "a rejection writes nothing to Keycloak and sends nothing"
+# rejection.notify is on in this fixture: the one email is the rejection email, with no reason (none was given).
+waitFor 60 sh -c "[ \"\$(kcmails rej@e2e.example.invalid)\" = 1 ]" || true
+expect "$(kcusers e2erej)/$(kcmails rej@e2e.example.invalid)" "0/1" "a rejection writes nothing to Keycloak (no user); its only email is the rejection email"
+expect "$(mail_of rej@e2e.example.invalid | jq -r '.Subject')" "Your Krateo access request was not approved" "the rejection email's subject"
+expect "$(mail_of rej@e2e.example.invalid | jq -r '.Text' | grep -c 'Reason given')" 0 "no reason was given: the email has no reason line"
+expect "$(ar "$(arname rej@e2e.example.invalid)" '{.status.rejectReason}')" "" "status.rejectReason is empty without a reason"
 
 step "11b. the portal page's decision body: admitted for a decider, stamped like any approval"
 # The page PATCHes the request with metadata (name, namespace) beside the decision. A separate request
@@ -937,10 +975,96 @@ waitFor 90 sh -c "[ \"\$(kubectl -n $NS get accessrequest $RPG -o jsonpath='{.st
 expect "$(ar "$RPG" '{.status.decidedBy}')" "e2e-admin" "status.decidedBy from the stamp (page body)"
 expect "$(kcusers e2epg)" 1 "the page-approved request has its Keycloak user"
 
+step "11c. the reject reason: admission, status, the email as text"
+# One decider rejects with a reason (markup and an ampersand, to see it escaped); the policy refuses the
+# reason on a create, on an approval, from a non-decider, and as a change without a decision change.
+RR1=rr1@e2e.example.invalid; RR2=rr2@e2e.example.invalid
+file $RR1 e2err1; file $RR2 e2err2
+A1=$(arname $RR1); A2=$(arname $RR2)
+REASON='outside the supported regions <b>here</b> & now'
+out=$(kubectl -n $NS --as e2e-nonadmin patch accessrequest "$A1" --type merge -p "$(jq -nc --arg r "$REASON" '{spec:{decision:"Rejected",rejectReason:$r}}')" 2>&1)
+grep -q 'rejectReason' <<<"$out" && pass "a non-decider cannot reject with a reason (refused, naming spec.rejectReason)" || fail "non-decider reason: $out"
+expect "$(ar "$A1" '{.spec.decision}/{.spec.rejectReason}')" "Pending/" "the refused request is unchanged"
+out=$(kubectl -n $NS "${ADMIN[@]}" patch accessrequest "$A1" --type merge -p "$(jq -nc --arg r "$REASON" '{spec:{rejectReason:$r}}')" 2>&1)
+grep -q 'only while spec.decision is Rejected' <<<"$out" && pass "a reason on a Pending request is refused" || fail "reason on Pending: $out"
+out=$(kubectl -n $NS "${ADMIN[@]}" patch accessrequest "$A1" --type merge -p "$(jq -nc --arg r "$REASON" '{spec:{decision:"Approved",rejectReason:$r}}')" 2>&1)
+grep -q 'only while spec.decision is Rejected' <<<"$out" && pass "a reason on an approval is refused" || fail "reason on an approval: $out"
+expect "$(ar "$A1" '{.spec.decision}')" Pending "no refused patch changed the decision"
+out=$(kubectl create -f - 2>&1 <<EOF
+apiVersion: identity.krateo.io/v1alpha1
+kind: AccessRequest
+metadata: {name: direct-reason, namespace: $NS}
+spec: {firstName: "Ex", lastName: "Why", email: "direct-reason@e2e.example.invalid", company: "C", country: "IT", username: "e2edirectreason",
+       useCase: "u", consentProcessing: true, source: "portal", decision: "Pending", rejectReason: "sneaky"}
+EOF
+)
+grep -q 'filed without spec.rejectReason' <<<"$out" && pass "a request filed with a reason is refused" || fail "create with a reason: $out"
+out=$(kubectl create -f - 2>&1 <<EOF
+apiVersion: identity.krateo.io/v1alpha1
+kind: AccessRequest
+metadata: {name: direct-long-reason, namespace: $NS}
+spec: {firstName: "Ex", lastName: "Why", email: "direct-long-reason@e2e.example.invalid", company: "C", country: "IT", username: "e2elongreason",
+       useCase: "u", consentProcessing: true, source: "portal", decision: "Pending", rejectReason: "$(printf 'x%.0s' $(seq 1 501))"}
+EOF
+)
+grep -q 'rejectReason' <<<"$out" && pass "the CRD refuses a 501-character reason" || fail "501-character reason: $out"
+expect "$(kubectl -n $NS get accessrequest direct-reason direct-long-reason -o name 2>/dev/null | wc -l | tr -d ' ')" 0 "neither refused create left an object"
+
+kubectl -n $NS "${ADMIN[@]}" patch accessrequest "$A1" --type merge -p "$(jq -nc --arg r "$REASON" '{spec:{decision:"Rejected",rejectReason:$r}}')" >/dev/null \
+  && pass "a decider rejects with a reason (admitted)" || fail "decider reject with a reason"
+waitFor 60 sh -c "[ \"\$(kubectl -n $NS get accessrequest $A1 -o jsonpath='{.status.phase}')\" = Rejected ]" && pass "Rejected" || fail "rr1 phase: $(ar "$A1" '{.status.phase}')"
+expect "$(ar "$A1" '{.status.rejectReason}')" "$REASON" "status.rejectReason is the reason, where Decided is shown"
+expect "$(ar "$A1" '{.status.decidedBy}')" e2e-admin "decided by the stamped decider"
+out=$(kubectl -n $NS "${ADMIN[@]}" patch accessrequest "$A1" --type merge -p '{"spec":{"rejectReason":"edited later"}}' 2>&1)
+grep -q 'changes only in the update that changes spec.decision' <<<"$out" && pass "a reason cannot be changed without a decision change" || fail "late edit: $out"
+out=$(kubectl -n $NS "${ADMIN[@]}" patch accessrequest "$A1" --type merge -p '{"spec":{"rejectReason":null}}' 2>&1)
+grep -q 'changes only in the update that changes spec.decision' <<<"$out" && pass "a reason cannot be removed without a decision change" || fail "late removal: $out"
+expect "$(ar "$A1" '{.spec.rejectReason}')" "$REASON" "the reason is as the decider set it"
+waitFor 60 sh -c "[ \"\$(kcmails $RR1)\" = 1 ]" && pass "one rejection email" || fail "rejection email count: $(kcmails $RR1)"
+MSG=$(mail_of $RR1)
+expect "$(jq -r '.Subject' <<<"$MSG")" "Your Krateo access request was not approved" "rejection email subject"
+expect "$(jq -r '.Text' <<<"$MSG" | grep -cF "$REASON")" 1 "the text part carries the reason verbatim"
+HTMLBODY=$(jq -r '.HTML' <<<"$MSG")
+expect "$(grep -cF '<b>here</b>' <<<"$HTMLBODY")" 0 "the HTML part does not carry the reason as markup"
+expect "$(grep -cF '&lt;b&gt;here&lt;/b&gt;' <<<"$HTMLBODY")" 1 "the HTML part carries the reason as escaped text"
+expect "$(kcusers e2err1)" 0 "a rejection with a reason writes nothing to Keycloak"
+sleep 20 # more than a poll (15s): the email is sent once
+expect "$(kcmails $RR1)" 1 "still one rejection email after further polls"
+kubectl -n $NS "${ADMIN[@]}" patch accessrequest "$A2" --type merge -p '{"spec":{"decision":"Rejected"}}' >/dev/null && pass "a rejection without a reason is admitted"
+waitFor 60 sh -c "[ \"\$(kubectl -n $NS get accessrequest $A2 -o jsonpath='{.status.phase}')\" = Rejected ]" && pass "rr2 Rejected" || fail "rr2 phase"
+out=$(kubectl -n $NS "${ADMIN[@]}" patch accessrequest "$A2" --type merge -p '{"spec":{"rejectReason":"added afterwards"}}' 2>&1)
+grep -q 'changes only in the update that changes spec.decision' <<<"$out" && pass "a reason cannot be added to a Rejected request alone" || fail "late add: $out"
+expect "$(ar "$A2" '{.status.rejectReason}')" "" "rr2 shows no reason"
+
 step "12. deletion keeps the Keycloak user"
+ADA_MAILS=$(kcmails $E_ADA)
 kubectl -n $NS --as e2e-admin delete accessrequest "$R" --wait=false >/dev/null
 waitFor 60 sh -c "! kubectl -n $NS get accessrequest $R >/dev/null 2>&1" && pass "the request is gone (finalizer released)" || fail "request still present: $(ar "$R" '{.metadata.finalizers}')"
 expect "$(kcuser e2eada)" "$ID" "the Keycloak user is kept"
+expect "$(kcmails $E_ADA)" "$ADA_MAILS" "deleting an approved request sent no email"
+
+step "12a. deleting a Rejected request: finalizer released, no Keycloak call, and the address files again"
+USERS_BEFORE=$(A "$KC/admin/realms/krateo/users?max=500" | jq -r 'length')
+MAILS_BEFORE=$(kcmails $RR1)
+kubectl -n $NS "${ADMIN[@]}" delete accessrequest "$A1" --wait=false >/dev/null
+waitFor 60 sh -c "! kubectl -n $NS get accessrequest $A1 >/dev/null 2>&1" && pass "the rejected request is gone (finalizer released)" || fail "rejected request still present: $(ar "$A1" '{.metadata.finalizers}')"
+expect "$(A "$KC/admin/realms/krateo/users?max=500" | jq -r 'length')" "$USERS_BEFORE" "deleting a rejected request changed no Keycloak user"
+expect "$(kcmails $RR1)" "$MAILS_BEFORE" "deleting a rejected request sent no email"
+# The one-request-per-address guard is the request itself: with it gone, the same address files again.
+file_unconfirmed $RR1 "rr1 again"
+confmails_ge2() { [ "$(confmails "$1")" -ge 2 ]; }
+waitFor 30 confmails_ge2 $RR1 && pass "the freed address gets a new confirmation email" || fail "no new confirmation email for the freed address"
+link_parts $RR1
+expect "$(ask username-checks "$LSUB" "$LTOK" e2err1)" available "e2err1: available again"
+expect "$(ask confirmations "$LSUB" "$LTOK" e2err1)" filed "e2err1: filed again"
+waitFor 30 kubectl -n $NS get accessrequest "$A1" && pass "a new request exists for the address" || fail "no new request"
+expect "$(ar "$A1" '{.spec.decision}/{.spec.rejectReason}')" "Pending/" "the new request is Pending and carries no reason"
+# Negative control: while a request exists the address is held (rr2 is still there, Rejected).
+expect "$(post "$(body $RR2)")" 202 "intake: a second submission for rr2 is answered like the first"
+sleep 10
+expect "$(confmails $RR2)" 1 "a request that exists holds its address: no second confirmation email"
+expect "$(kubectl -n $NS get accessrequestsubmission "$(subname $RR2)" -o name 2>/dev/null | wc -l | tr -d ' ')" 0 "the submission for a held address is dropped"
+
 
 step "12b. HubSpot v2 webhook: fresh accepted, stale or no timestamp refused (signed with openssl)"
 HSURL=http://localhost:18090/request-access/api/v1/hubspot

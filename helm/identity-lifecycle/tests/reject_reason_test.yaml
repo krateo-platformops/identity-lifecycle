@@ -1,0 +1,97 @@
+# spec.rejectReason: the decided-by validating policy refuses it on a create, on any decision but
+# Rejected, from a non-decider, and as a change without a decision change; accessRequest.rejection
+# turns the requester's rejection email (and its reason) on, both off by default. The CEL itself
+# is evaluated by internal/chartpolicy; these are the rendered shapes.
+suite: accessRequest rejection reason
+templates:
+  - templates/accessrequest.yaml
+  - templates/deployment.yaml
+release:
+  name: il
+  namespace: krateo-system
+set:
+  accessRequest:
+    enabled: true
+    authn: {usernameCheckCRDVerified: true}
+    keycloak: {url: "https://kc.example.com", realm: krateo, issuer: "https://kc.example.com/realms/krateo", clientId: il, clientSecretRef: {name: kc, key: secret}}
+    confirmation: {linkBaseUrl: "https://cmp.example.com/request-access/confirm"}
+    smtp: {mailbox: noreply@example.com, tenantId: tenant, clientId: app}
+    deciders: {groups: [admins], users: []}
+tests:
+  - it: the policy refuses a reason on a create
+    template: templates/accessrequest.yaml
+    documentSelector:
+      path: kind
+      value: NamespacedValidatingPolicy
+    asserts:
+      - contains:
+          path: spec.validations
+          content:
+            expression: "request.operation != 'CREATE' || variables.reason == ''"
+            message: "an AccessRequest is filed without spec.rejectReason"
+
+  - it: the policy allows a reason only while the decision is Rejected
+    template: templates/accessrequest.yaml
+    documentSelector:
+      path: kind
+      value: NamespacedValidatingPolicy
+    asserts:
+      - contains:
+          path: spec.validations
+          content:
+            expression: "variables.decision == 'Rejected' || variables.reason == ''"
+            message: "spec.rejectReason is set only while spec.decision is Rejected"
+
+  - it: the policy lets a reason change only with the decision, and set it only by a decider
+    template: templates/accessrequest.yaml
+    documentSelector:
+      path: kind
+      value: NamespacedValidatingPolicy
+    asserts:
+      - contains:
+          path: spec.validations
+          content:
+            expression: "request.operation != 'UPDATE' || variables.reason == variables.oldReason || (variables.decision != variables.oldDecision && (variables.reason == '' || variables.isDecider))"
+            message: "spec.rejectReason changes only in the update that changes spec.decision, and is set only by a member of the decider groups or a listed decider"
+      - contains:
+          path: spec.variables
+          content:
+            name: reason
+            expression: "has(object.spec.rejectReason) ? object.spec.rejectReason : ''"
+
+  - it: the rejection email and its reason are off by default
+    template: templates/deployment.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_AR_REJECTION_NOTIFY, value: "false"}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_AR_REJECTION_INCLUDE_REASON, value: "false"}
+
+  - it: the rejection email and its reason can be turned on
+    template: templates/deployment.yaml
+    set:
+      accessRequest.rejection.notify: true
+      accessRequest.rejection.includeReason: true
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_AR_REJECTION_NOTIFY, value: "true"}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_AR_REJECTION_INCLUDE_REASON, value: "true"}
+
+  - it: refuses a non-boolean includeReason (schema)
+    template: templates/deployment.yaml
+    set:
+      accessRequest.rejection.includeReason: "yes please"
+    asserts:
+      - failedTemplate: {}
+
+  - it: refuses an unknown rejection key (schema)
+    template: templates/deployment.yaml
+    set:
+      accessRequest.rejection.subjectLine: "x"
+    asserts:
+      - failedTemplate: {}

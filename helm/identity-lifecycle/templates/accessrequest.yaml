@@ -268,6 +268,10 @@ spec:
       expression: "has(object.spec.priorTrialChoice) ? object.spec.priorTrialChoice : ''"
     - name: oldChoice
       expression: "request.operation == 'UPDATE' && has(oldObject.spec.priorTrialChoice) ? oldObject.spec.priorTrialChoice : ''"
+    - name: reason
+      expression: "has(object.spec.rejectReason) ? object.spec.rejectReason : ''"
+    - name: oldReason
+      expression: "request.operation == 'UPDATE' && has(oldObject.spec.rejectReason) ? oldObject.spec.rejectReason : ''"
     - name: decisionChanged
       expression: "variables.decision != variables.oldDecision || variables.choice != variables.oldChoice"
     - name: isDecider
@@ -294,6 +298,17 @@ spec:
         request.operation != 'UPDATE' || variables.decisionChanged ||
         (variables.by == variables.oldBy && variables.value == variables.oldValue)
       message: "access.krateo.io/decided-by and decided-value change only with the decision (or its spec.priorTrialChoice)"
+    # spec.rejectReason is part of a rejection: never filed, empty unless the decision is Rejected, and it
+    # changes only in the update that changes spec.decision (set by a decider with the rejection; cleared
+    # with a decision that moves away from it).
+    - expression: "request.operation != 'CREATE' || variables.reason == ''"
+      message: "an AccessRequest is filed without spec.rejectReason"
+    - expression: "variables.decision == 'Rejected' || variables.reason == ''"
+      message: "spec.rejectReason is set only while spec.decision is Rejected"
+    - expression: >-
+        request.operation != 'UPDATE' || variables.reason == variables.oldReason ||
+        (variables.decision != variables.oldDecision && (variables.reason == '' || variables.isDecider))
+      message: "spec.rejectReason changes only in the update that changes spec.decision, and is set only by a member of the decider groups or a listed decider"
 {{- if or .deciders.groups .deciders.users }}
 ---
 # The right to decide, from the same list the NamespacedValidatingPolicy above restricts the

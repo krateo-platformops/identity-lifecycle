@@ -126,6 +126,28 @@ type AccessRequestOptions struct {
 
 	// PriorTrial is nil when the prior-trial check is off (no trial-reaper).
 	PriorTrial *PriorTrialOptions
+
+	// Rejection configures the email to the requester on a rejection.
+	Rejection RejectionOptions
+
+	// ConflictRetry bounds the re-checks of a Conflict.
+	ConflictRetry ConflictRetryOptions
+}
+
+// RejectionOptions configure the rejection email (off by default).
+type RejectionOptions struct {
+	// Notify sends the email, once per request.
+	Notify bool
+	// IncludeReason adds spec.rejectReason to it, as escaped text.
+	IncludeReason bool
+}
+
+// ConflictRetryOptions bound the re-checks of a Conflict: delays double from
+// BackoffBase up to BackoffMax, with jitter, for at most MaxAttempts checks.
+type ConflictRetryOptions struct {
+	BackoffBase time.Duration
+	BackoffMax  time.Duration
+	MaxAttempts int32
 }
 
 // PriorTrialOptions name the two ConfigMaps of the trial-reaper that an

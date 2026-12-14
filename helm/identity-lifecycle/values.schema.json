@@ -699,6 +699,37 @@
             }
           }
         },
+        "rejection": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "notify": {
+              "type": "boolean"
+            },
+            "includeReason": {
+              "type": "boolean"
+            }
+          }
+        },
+        "conflictRetry": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "backoffBase": {
+              "type": "string",
+              "pattern": "^([0-9]+(\\.[0-9]+)?(h|m|s))+$"
+            },
+            "backoffMax": {
+              "type": "string",
+              "pattern": "^([0-9]+(\\.[0-9]+)?(h|m|s))+$"
+            },
+            "maxAttempts": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
+            }
+          }
+        },
         "smtp": {
           "type": "object",
           "additionalProperties": false,

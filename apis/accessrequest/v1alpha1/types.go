@@ -134,6 +134,11 @@ const (
 	// written. Defence in depth behind the intake and the CRD's validation.
 	ReasonInvalidUsername prv1.ConditionReason = "InvalidUsername"
 	ReasonProvisioning    prv1.ConditionReason = "Provisioning"
+	// ReasonConflictRetriesExhausted: the username stayed taken through every
+	// backed-off re-check (status.conflict.attempts = maxAttempts). The
+	// message carries the last cause. The regular poll still re-checks, and
+	// the request provisions on its own if the name is freed.
+	ReasonConflictRetriesExhausted prv1.ConditionReason = "ConflictRetriesExhausted"
 
 	ReasonHubSpotSynced  prv1.ConditionReason = "Synced"
 	ReasonHubSpotPending prv1.ConditionReason = "Pending"
@@ -265,6 +270,15 @@ type AccessRequestSpec struct {
 	// +optional
 	// +kubebuilder:validation:Enum=newTrial;standard
 	PriorTrialChoice string `json:"priorTrialChoice,omitempty"`
+
+	// RejectReason: an optional plain-text reason, set by a decider in the
+	// same update that sets decision Rejected (admission refuses it on a
+	// create, on any other decision, from a non-decider, and as a change
+	// without a decision change). The controller copies it to
+	// status.rejectReason. Never rendered as HTML.
+	// +optional
+	// +kubebuilder:validation:MaxLength=500
+	RejectReason string `json:"rejectReason,omitempty"`
 }
 
 // PriorTrialStatus is what the controller found and did about an expired
@@ -306,6 +320,24 @@ type HubSpotStatus struct {
 	NextAttemptAt *metav1.Time `json:"nextAttemptAt,omitempty"`
 }
 
+// ConflictStatus is the retry of a Conflict: the controller re-checks the
+// username with exponential backoff and jitter, and gives up the fast retries
+// after a bounded number of attempts (the regular poll still re-checks).
+type ConflictStatus struct {
+	// Attempts: the checks that found the name taken, counted when due.
+	Attempts int32 `json:"attempts,omitempty"`
+
+	// MaxAttempts: the bound in force when the last attempt was counted.
+	MaxAttempts int32 `json:"maxAttempts,omitempty"`
+
+	// NextAttemptAt: the next backed-off re-check; absent once exhausted.
+	NextAttemptAt *metav1.Time `json:"nextAttemptAt,omitempty"`
+
+	// ExhaustedAt: when the attempts ran out (Ready reason
+	// ConflictRetriesExhausted); absent while they last.
+	ExhaustedAt *metav1.Time `json:"exhaustedAt,omitempty"`
+}
+
 // An AccessRequestStatus is the observed state of an AccessRequest. Every
 // "done" field is set only from a successful write's answer.
 type AccessRequestStatus struct {
@@ -333,6 +365,18 @@ type AccessRequestStatus struct {
 
 	// DecidedAt: when the controller first acted on the current decision.
 	DecidedAt *metav1.Time `json:"decidedAt,omitempty"`
+
+	// RejectReason: spec.rejectReason, copied while the request is Rejected
+	// and attributed; empty otherwise. Shown where Decided is shown.
+	RejectReason string `json:"rejectReason,omitempty"`
+
+	// RejectionNotifiedAt: when the rejection email was handed to the mail
+	// server (only with accessRequest.rejection.notify).
+	RejectionNotifiedAt *metav1.Time `json:"rejectionNotifiedAt,omitempty"`
+
+	// Conflict: the bounded retry of a Conflict (a username that is taken),
+	// present while the phase is Conflict.
+	Conflict *ConflictStatus `json:"conflict,omitempty"`
 
 	// OnboardedAt: when the user's first sign-in was observed.
 	OnboardedAt *metav1.Time `json:"onboardedAt,omitempty"`

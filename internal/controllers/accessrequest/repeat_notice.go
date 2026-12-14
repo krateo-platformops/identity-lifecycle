@@ -237,6 +237,9 @@ type repeatLink struct{ Label, URL string }
 type repeatNotice struct {
 	Title, Lead, Foot, Portal string
 	Links                     []repeatLink
+	// Reason is the rejection email's optional decider-typed reason (never the
+	// requester's text); html/template escapes it.
+	Reason string
 }
 
 var repeatHTML = template.Must(template.New("repeat").Parse(`<!DOCTYPE html>
@@ -261,7 +264,9 @@ var repeatHTML = template.Must(template.New("repeat").Parse(`<!DOCTYPE html>
 <h1 style="margin:0 0 16px;font-family:Syne,'Helvetica Neue',Arial,sans-serif;font-size:22px;line-height:26px;font-weight:700;letter-spacing:-0.01em;color:#141414">{{.Title}}</h1>
 <p style="margin:0 0 12px;font-size:15px;line-height:24px;color:#141414">Hello,</p>
 <p style="margin:0 0 24px;font-size:15px;line-height:24px;color:#141414">{{.Lead}}</p>
-{{range .Links}}<p style="margin:0 0 12px;font-size:14px;line-height:20px"><a href="{{.URL}}" style="color:#8700DB;font-weight:600">{{.Label}}</a></p>
+{{if .Reason}}<p style="margin:0 0 4px;font-size:13px;line-height:20px;color:#5E5873">Reason given by the reviewer:</p>
+<p style="margin:0 0 24px;font-size:15px;line-height:24px;color:#141414;white-space:pre-wrap">{{.Reason}}</p>
+{{end}}{{range .Links}}<p style="margin:0 0 12px;font-size:14px;line-height:20px"><a href="{{.URL}}" style="color:#8700DB;font-weight:600">{{.Label}}</a></p>
 {{end}}<div style="height:1px;line-height:1px;font-size:1px;background-color:#E5E2F0;margin:12px 0 16px">&nbsp;</div>
 <p style="margin:0;font-size:13px;line-height:20px;color:#5E5873">{{.Foot}}</p>
 </td></tr>

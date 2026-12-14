@@ -198,7 +198,7 @@ accessRequest:
   # A second submission for an address that already has an AccessRequest files nothing. With
   # this on, the address's owner gets one short email instead of silence: "you already have an
   # account" (request approved: the portal sign-in link and a forgot-password hint) or "your request is already
-  # being reviewed" (no decision yet). A rejected request gets no email. The requester's web
+  # being reviewed" (no decision yet). A rejected request gets no repeat email. The requester's web
   # response is the same either way (no account enumeration). The link comes from
   # confirmation.linkBaseUrl (portal home). At most one email per address per
   # `window`, recorded on the AccessRequest (annotation access.krateo.io/repeat-notice-at).
@@ -209,6 +209,23 @@ accessRequest:
     # confirmation.linkBaseUrl, which is WRONG for a portal under a path prefix (path-mode
     # installs): they MUST set it, e.g. https://host/cmp/. An absolute https URL.
     signInUrl: ""
+  # The email to the requester when a decider rejects the request. Off by default (a rejected
+  # request is then not emailed). With `notify` on, the controller sends it once per request, to the
+  # address on the request, through `smtp`. `includeReason` adds spec.rejectReason (the optional
+  # reason the decider typed) to it, as plain text (escaped, never HTML); off, the email says only
+  # that the request was not approved. `includeReason` has no effect without `notify`.
+  rejection:
+    notify: false
+    includeReason: false
+  # An approved request whose username is taken is a Conflict. The controller re-checks it with
+  # exponential backoff (backoffBase, doubling up to backoffMax) and jitter (each delay is a random
+  # point in its upper half), at most maxAttempts times. Then Ready is False with reason
+  # ConflictRetriesExhausted and a Warning event; the regular poll still re-checks, and the request
+  # provisions by itself if the name is freed. status.conflict shows the attempts and the next one.
+  conflictRetry:
+    backoffBase: 30s
+    backoffMax: 10m
+    maxAttempts: 8
   # The controller's mail sender for the confirmation. xoauth2: Microsoft 365 SMTP AUTH XOAUTH2
   # (an Entra app's client_credentials token; its client secret is a Secret in the release
   # namespace, mounted read-only). plain: no TLS and no auth, for a test SMTP sink only.

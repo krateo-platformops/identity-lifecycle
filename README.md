@@ -251,7 +251,7 @@ address, never to whoever typed it). What the email says follows the existing re
 |---|---|
 | `Approved`, `UserCreated`, `EmailQueued`, `Onboarded` (the user exists or is being created) | "You already have an account", with ONE link, the portal sign-in (the portal home, from `confirmation.linkBaseUrl`), and the hint to choose "Forgot password?" on the sign-in page (a proper login through the portal client; no direct Keycloak reset link) |
 | `Pending`, `AwaitingPriorTrialChoice`, `Conflict` (no decision, or approved and not provisioned) | "Your request is already being reviewed", the portal home only |
-| `Rejected` | none: this controller sends no rejection email, so a repeat is dropped as before |
+| `Rejected` | none: a repeat is dropped as before (the optional rejection email, `accessRequest.rejection.notify`, is sent on the decision, not on a repeat) |
 
 It goes through the same mail sender (`accessRequest.smtp`) as the confirmation, with the same
 branded layout; no text the requester typed reaches it. It is limited to one email per address per
@@ -596,6 +596,25 @@ Deleting a request never touches Keycloak. If the address was approved before (a
 exists), the new request's approval will be a `Conflict` on that user, which is deliberate:
 the existing account is deprovisioned or reused through the identity lifecycle, not by
 re-approving.
+
+**Rejecting with a reason.** A decider may add an optional plain-text `spec.rejectReason`
+(at most 500 characters) in the same update that sets `decision: Rejected`; the controller copies it
+to `status.rejectReason`. The decided-by policy refuses it on a create, on any other decision, from
+a non-decider, and as a change without a decision change.
+`accessRequest.rejection.notify` (default `false`) emails the requester once on a rejection, and
+`accessRequest.rejection.includeReason` (default `false`) adds the reason to that email as escaped
+text, never HTML.
+
+**Conflict.** An approved request whose username is taken is a `Conflict`. It is re-checked with
+bounded exponential backoff and jitter (`accessRequest.conflictRetry.backoffBase` `30s`,
+`backoffMax` `10m`, `maxAttempts` `8`; shown in `status.conflict`). When the attempts are spent, Ready
+is `ConflictRetriesExhausted` and a Warning Event is recorded; the regular poll still re-checks, so a
+freed name provisions the request.
+
+**Deleting a request** releases the finalizer without any external call, never deletes the Keycloak
+user, sends nothing, and frees the address to file again. See
+[docs/accessrequest-lifecycle.md](docs/accessrequest-lifecycle.md) for the full account of the
+reason, the Conflict retry and deletion.
 
 See [examples/accessrequest.yaml](examples/accessrequest.yaml).
 
