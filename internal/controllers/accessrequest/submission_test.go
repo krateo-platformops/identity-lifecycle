@@ -308,16 +308,21 @@ func TestRepeatSubmissionApprovedGetsAnAccountEmail(t *testing.T) {
 		accessrequestv1alpha1.PhaseEmailQueued, accessrequestv1alpha1.PhaseOnboarded} {
 		t.Run(phase, func(t *testing.T) {
 			h := newSubHarness(t, existingRequest(phase, accessrequestv1alpha1.DecisionApproved))
-			h.r.opts.ResetPasswordURL = "https://idp.example.com/realms/krateo/login-actions/reset-credentials?client_id=portal"
 			h.mustReconcile()
 			got := h.mail.all()
 			if len(got) != 1 || got[0].to != subEmail || got[0].subject != "You already have a Krateo account" {
 				t.Fatalf("want one account email to the address, got %+v", got)
 			}
-			for _, want := range []string{"https://cmp.example.com/", "reset-credentials?client_id=portal"} {
+			for _, want := range []string{"https://cmp.example.com/", "Forgot password?"} {
 				if !strings.Contains(got[0].body, want) || !strings.Contains(got[0].full.HTML, want) {
 					t.Fatalf("the email carries %q:\n%s", want, got[0].body)
 				}
+			}
+			if n := strings.Count(got[0].body, "https://"); n != 1 {
+				t.Fatalf("exactly one link, the portal sign-in, got %d:\n%s", n, got[0].body)
+			}
+			if strings.Contains(got[0].body, "reset-credentials") || strings.Contains(got[0].full.HTML, "reset-credentials") {
+				t.Fatal("no direct reset-credentials URL")
 			}
 			if strings.Contains(got[0].body, "#s=") || strings.Contains(got[0].body, "Ada") {
 				t.Fatal("no confirmation link and no requester text")
@@ -336,7 +341,6 @@ func TestRepeatSubmissionPendingGetsAReviewEmail(t *testing.T) {
 		accessrequestv1alpha1.PhaseAwaitingPriorTrialChoice} {
 		t.Run("phase="+phase, func(t *testing.T) {
 			h := newSubHarness(t, existingRequest(phase, accessrequestv1alpha1.DecisionPending))
-			h.r.opts.ResetPasswordURL = "https://idp.example.com/realms/krateo/login-actions/reset-credentials?client_id=portal"
 			h.mustReconcile()
 			got := h.mail.all()
 			if len(got) != 1 || got[0].to != subEmail || got[0].subject != "Your Krateo request is already being reviewed" {
@@ -424,14 +428,7 @@ func TestRepeatSubmissionFailedSendReleasesTheWindow(t *testing.T) {
 	}
 }
 
-func TestResetPasswordURL(t *testing.T) {
-	if got := ResetPasswordURL("https://idp.example.com/realms/krateo/", "my client"); got !=
-		"https://idp.example.com/realms/krateo/login-actions/reset-credentials?client_id=my+client" {
-		t.Fatal(got)
-	}
-	if ResetPasswordURL("", "c") != "" || ResetPasswordURL("https://x", "") != "" {
-		t.Fatal("no link without its parts")
-	}
+func TestPortalURLOf(t *testing.T) {
 	if portalURLOf("https://cmp.example.com/request-access/confirm") != "https://cmp.example.com/" {
 		t.Fatal("portal home is the origin")
 	}

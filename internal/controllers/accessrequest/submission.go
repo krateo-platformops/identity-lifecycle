@@ -120,8 +120,6 @@ type ConfirmationSettings struct {
 	// PortalURL is the portal home named in the notice; derived from
 	// LinkBaseURL when empty.
 	PortalURL string
-	// ResetPasswordURL is the realm's forgot-password entry point.
-	ResetPasswordURL string
 }
 
 func (s *ConfirmationSettings) defaults() {

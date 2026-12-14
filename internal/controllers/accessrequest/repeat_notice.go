@@ -90,16 +90,6 @@ func portalURLOf(linkBaseURL string) string {
 	return u.Scheme + "://" + u.Host + "/"
 }
 
-// ResetPasswordURL is the realm's forgot-password entry point on its login
-// page, from the realm issuer (the public URL, as in ID tokens) and a client
-// of the realm.
-func ResetPasswordURL(issuer, clientID string) string {
-	if issuer == "" || clientID == "" {
-		return ""
-	}
-	return strings.TrimRight(issuer, "/") + "/login-actions/reset-credentials?client_id=" + url.QueryEscape(clientID)
-}
-
 // repeatRequest handles a submission whose address already has a request.
 func (r *SubmissionReconciler) repeatRequest(ctx context.Context, log logging.Logger,
 	sub *accessrequestv1alpha1.AccessRequestSubmission, ar *accessrequestv1alpha1.AccessRequest) (reconcile.Result, error) {
@@ -209,9 +199,7 @@ func (r *SubmissionReconciler) repeatBody(kind repeatKind) (string, mail.Body, e
 		n.Title = "You already have an account"
 		n.Lead = "We received a new access request for this address, but an account already exists for it."
 		n.Links = []repeatLink{{"Sign in", r.opts.PortalURL}}
-		if r.opts.ResetPasswordURL != "" {
-			n.Links = append(n.Links, repeatLink{"Forgot your password? Reset it", r.opts.ResetPasswordURL})
-		}
+		n.Lead += " Forgot your password? Choose \"Forgot password?\" on the sign-in page."
 		n.Foot = "If you did not make this request, you can ignore this email: nothing was changed."
 	default:
 		subject = "Your Krateo request is already being reviewed"

@@ -197,11 +197,10 @@ accessRequest:
     maxStoredConfirmations: 200
   # A second submission for an address that already has an AccessRequest files nothing. With
   # this on, the address's owner gets one short email instead of silence: "you already have an
-  # account" (request approved: sign-in and forgot-password links) or "your request is already
+  # account" (request approved: the portal sign-in link and a forgot-password hint) or "your request is already
   # being reviewed" (no decision yet). A rejected request gets no email. The requester's web
-  # response is the same either way (no account enumeration). The links come from
-  # confirmation.linkBaseUrl (portal home) and keycloak.issuer + email.clientId (else
-  # keycloak.clientId) (the realm's forgot-password page). At most one email per address per
+  # response is the same either way (no account enumeration). The link comes from
+  # confirmation.linkBaseUrl (portal home). At most one email per address per
   # `window`, recorded on the AccessRequest (annotation access.krateo.io/repeat-notice-at).
   repeatNotice:
     enabled: true

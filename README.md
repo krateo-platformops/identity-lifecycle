@@ -249,7 +249,7 @@ address, never to whoever typed it). What the email says follows the existing re
 
 | Existing request | Email |
 |---|---|
-| `Approved`, `UserCreated`, `EmailQueued`, `Onboarded` (the user exists or is being created) | "You already have an account", with the sign-in link (the portal home, from `confirmation.linkBaseUrl`) and the forgot-password link of the realm's login page (`<keycloak.issuer>/login-actions/reset-credentials?client_id=<email.clientId, else keycloak.clientId>`) |
+| `Approved`, `UserCreated`, `EmailQueued`, `Onboarded` (the user exists or is being created) | "You already have an account", with ONE link, the portal sign-in (the portal home, from `confirmation.linkBaseUrl`), and the hint to choose "Forgot password?" on the sign-in page (a proper login through the portal client; no direct Keycloak reset link) |
 | `Pending`, `AwaitingPriorTrialChoice`, `Conflict` (no decision, or approved and not provisioned) | "Your request is already being reviewed", the portal home only |
 | `Rejected` | none: this controller sends no rejection email, so a repeat is dropped as before |
 
