@@ -82,7 +82,11 @@ func TestConflictIsRetriedWithBackoffThenExhausted(t *testing.T) {
 		t.Fatalf("an early reconcile moved the retry: %+v", cs)
 	}
 
-	for want, wait := range map[int64]time.Duration{2: 60 * time.Second, 3: 120 * time.Second} {
+	for _, step := range []struct {
+		want int64
+		wait time.Duration
+	}{{2, 60 * time.Second}, {3, 120 * time.Second}} { // in order: each attempt follows the last
+		want, wait := step.want, step.wait
 		h.mu.Lock()
 		h.now = next
 		h.mu.Unlock()
