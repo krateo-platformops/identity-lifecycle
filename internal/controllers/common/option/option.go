@@ -164,7 +164,10 @@ type ConfirmationOptions struct {
 	// between two such emails to one address.
 	RepeatNoticeDisabled bool
 	RepeatNoticeWindow   time.Duration
-	Mail                 mail.Config
+	// RepeatNoticeSignInURL, when set, is the sign-in link of the notice, used
+	// verbatim; empty derives the portal origin from LinkBaseURL.
+	RepeatNoticeSignInURL string
+	Mail                  mail.Config
 }
 
 // HubSpotOptions configure the HubSpot copy.

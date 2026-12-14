@@ -84,6 +84,13 @@ Required values fail the render when the controller is enabled without them.
   value: {{ .confirmation.resultTtl | quote }}
 - name: IDENTITY_LIFECYCLE_AR_REPEAT_NOTICE_ENABLED
   value: {{ .repeatNotice.enabled | quote }}
+{{- if .repeatNotice.signInUrl }}
+{{- if not (regexMatch "^https://[^/ #]+[^ #]*$" .repeatNotice.signInUrl) }}
+{{- fail (printf "accessRequest.repeatNotice.signInUrl must be an absolute https URL (%q)" .repeatNotice.signInUrl) }}
+{{- end }}
+- name: IDENTITY_LIFECYCLE_AR_REPEAT_NOTICE_SIGN_IN_URL
+  value: {{ .repeatNotice.signInUrl | quote }}
+{{- end }}
 - name: IDENTITY_LIFECYCLE_AR_REPEAT_NOTICE_WINDOW
   value: {{ .repeatNotice.window | quote }}
 - name: IDENTITY_LIFECYCLE_AR_SMTP_MODE

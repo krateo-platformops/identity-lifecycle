@@ -3,6 +3,7 @@ package accessrequest
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -66,6 +67,7 @@ func OptionsFromEnv() (*option.AccessRequestOptions, error) {
 	}
 	o.Confirmation.RepeatNoticeDisabled = !env.Bool(arEnv+"REPEAT_NOTICE_ENABLED", true)
 	o.Confirmation.RepeatNoticeWindow = env.Duration(arEnv+"REPEAT_NOTICE_WINDOW", DefaultRepeatNoticeWindow)
+	o.Confirmation.RepeatNoticeSignInURL = env.String(arEnv+"REPEAT_NOTICE_SIGN_IN_URL", "")
 	var missing []string
 	need := func(k, v string) {
 		if v == "" {
@@ -98,6 +100,11 @@ func OptionsFromEnv() (*option.AccessRequestOptions, error) {
 	}
 	if o.EmailLifespan < time.Minute {
 		return nil, fmt.Errorf("%sEMAIL_LIFESPAN must be at least 1m", arEnv)
+	}
+	if u := o.Confirmation.RepeatNoticeSignInURL; u != "" {
+		if p, err := url.Parse(u); err != nil || p.Scheme != "https" || p.Host == "" {
+			return nil, fmt.Errorf("%sREPEAT_NOTICE_SIGN_IN_URL must be an absolute https URL", arEnv)
+		}
 	}
 	if o.Confirmation.RepeatNoticeWindow < time.Minute {
 		return nil, fmt.Errorf("%sREPEAT_NOTICE_WINDOW must be at least 1m", arEnv)

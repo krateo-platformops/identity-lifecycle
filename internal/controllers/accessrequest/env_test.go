@@ -111,4 +111,13 @@ func TestRepeatNoticeEnv(t *testing.T) {
 	if _, err := OptionsFromEnv(); err == nil || !strings.Contains(err.Error(), "REPEAT_NOTICE_WINDOW") {
 		t.Fatalf("a window under 1m is refused: %v", err)
 	}
+	t.Setenv(arEnv+"REPEAT_NOTICE_WINDOW", "48h")
+	t.Setenv(arEnv+"REPEAT_NOTICE_SIGN_IN_URL", "https://cmp.example.com/cmp/")
+	if o, err := OptionsFromEnv(); err != nil || o.Confirmation.RepeatNoticeSignInURL != "https://cmp.example.com/cmp/" {
+		t.Fatalf("sign-in URL read: %+v %v", o, err)
+	}
+	t.Setenv(arEnv+"REPEAT_NOTICE_SIGN_IN_URL", "http://cmp.example.com/")
+	if _, err := OptionsFromEnv(); err == nil || !strings.Contains(err.Error(), "REPEAT_NOTICE_SIGN_IN_URL") {
+		t.Fatalf("a non-https sign-in URL is refused: %v", err)
+	}
 }

@@ -205,6 +205,10 @@ accessRequest:
   repeatNotice:
     enabled: true
     window: 24h
+    # The sign-in link in the email, used verbatim. Empty derives scheme://host/ from
+    # confirmation.linkBaseUrl, which is WRONG for a portal under a path prefix (path-mode
+    # installs): they MUST set it, e.g. https://host/cmp/. An absolute https URL.
+    signInUrl: ""
   # The controller's mail sender for the confirmation. xoauth2: Microsoft 365 SMTP AUTH XOAUTH2
   # (an Entra app's client_credentials token; its client secret is a Secret in the release
   # namespace, mounted read-only). plain: no TLS and no auth, for a test SMTP sink only.

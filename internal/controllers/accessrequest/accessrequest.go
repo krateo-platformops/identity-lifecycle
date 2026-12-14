@@ -124,7 +124,7 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 	// The confirmation of submissions, the step before a request exists.
 	cf := o.AccessRequest.Confirmation
 	settings := ConfirmationSettings{LinkBaseURL: cf.LinkBaseURL, TTL: cf.TTL, MaxNameChecks: cf.MaxNameChecks, MaxFinalSubmits: cf.MaxFinalSubmits, ResultTTL: cf.ResultTTL,
-		DisableRepeatNotice: cf.RepeatNoticeDisabled, RepeatNoticeWindow: cf.RepeatNoticeWindow}
+		PortalURL: cf.RepeatNoticeSignInURL, DisableRepeatNotice: cf.RepeatNoticeDisabled, RepeatNoticeWindow: cf.RepeatNoticeWindow}
 	subs := NewSubmissionReconciler(mgr.GetClient(), mgr.GetAPIReader(), mail.New(cf.Mail), settings,
 		log.WithValues("controller", name+"-submissions"), plumbingevent.NewAPIRecorder(recorder), o.Audit)
 	if err := SetupSubmissions(mgr, subs, name+"-submissions"); err != nil {

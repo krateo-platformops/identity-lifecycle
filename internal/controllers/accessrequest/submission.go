@@ -117,8 +117,9 @@ type ConfirmationSettings struct {
 	DisableRepeatNotice bool
 	// RepeatNoticeWindow is the minimum time between two such emails to one address.
 	RepeatNoticeWindow time.Duration
-	// PortalURL is the portal home named in the notice; derived from
-	// LinkBaseURL when empty.
+	// PortalURL is the sign-in link named in the notice, used verbatim
+	// (repeatNotice.signInUrl); when empty, the origin of LinkBaseURL, which
+	// is wrong for a portal served under a path prefix.
 	PortalURL string
 }
 

@@ -259,7 +259,7 @@ branded layout; no text the requester typed reaches it. It is limited to one ema
 `access.krateo.io/repeat-notice-at` (an RFC 3339 time), so the limit survives a restart. The
 annotation is written before the send: a failed write can lose one notice, never repeat one; a
 failed send releases it for the retry. `accessRequest.repeatNotice.enabled: false` restores the
-silent drop. Each send is one `email.repeat-request` audit record.
+silent drop. `accessRequest.repeatNotice.signInUrl` (an absolute https URL, default empty) is the sign-in link used verbatim; empty derives `scheme://host/` from `confirmation.linkBaseUrl`, which drops any path, so **path-mode installs (portal under a prefix such as `/cmp/`) must set it**. Each send is one `email.repeat-request` audit record.
 
 Until it is confirmed, a request is not actionable, not counted against the request cap (the
 submissions have their own quota, `confirmation.maxStoredSubmissions`) and not copied to

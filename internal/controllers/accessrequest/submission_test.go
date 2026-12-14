@@ -434,6 +434,24 @@ func TestPortalURLOf(t *testing.T) {
 	}
 }
 
+func TestSignInURLConfiguredIsUsedVerbatimUnderAPrefix(t *testing.T) {
+	s := ConfirmationSettings{LinkBaseURL: "https://cmp.example.com/cmp/request-access/confirm", PortalURL: "https://cmp.example.com/cmp/"}
+	s.defaults()
+	if s.PortalURL != "https://cmp.example.com/cmp/" {
+		t.Fatalf("a configured sign-in URL is used verbatim, got %q", s.PortalURL)
+	}
+}
+
+func TestSignInURLUnsetFallbackDropsThePathPrefix(t *testing.T) {
+	s := ConfirmationSettings{LinkBaseURL: "https://cmp.example.com/cmp/request-access/confirm"}
+	s.defaults()
+	// Known limitation: the fallback keeps only scheme://host/, so a portal
+	// under a prefix needs repeatNotice.signInUrl.
+	if s.PortalURL != "https://cmp.example.com/" {
+		t.Fatalf("the fallback is the origin only, got %q", s.PortalURL)
+	}
+}
+
 func TestSubmissionEmailFailureRetriesWithANewToken(t *testing.T) {
 	h := newSubHarness(t)
 	h.mail.fail = true
