@@ -40,8 +40,9 @@ import (
 // requester chooses a username: each check, and the final submit, is an
 // AccessRequestConfirmation the intake files (confirmation.go). An
 // unconfirmed submission is deleted at its expiry. A submission for an email
-// that already has an AccessRequest is deleted without an email (one request
-// per address while it exists).
+// that already has an AccessRequest is deleted and files nothing (one request
+// per address while it exists); the address's owner gets a short notice
+// email, at most once per window (repeat_notice.go).
 
 // Defaults.
 const (
@@ -72,6 +73,7 @@ const (
 
 var submissionBodies = map[string][2]string{
 	auditActionConfirmationEmail: {"confirmation email sent", "confirmation email failed"},
+	auditActionRepeatEmail:       {"repeat-request email sent", "repeat-request email failed"},
 	auditActionRequestCreate:     {"access request filed", "access request filing failed"},
 	auditActionSubmissionDelete:  {"submission deleted", "submission deletion failed"},
 	auditActionConfirmDelete:     {"confirmation deleted", "confirmation deletion failed"},
@@ -110,6 +112,16 @@ type ConfirmationSettings struct {
 	// ResultTTL is how long an answered confirmation is kept unread.
 	ResultTTL time.Duration
 	Subject   string
+	// DisableRepeatNotice turns the email to an address that already has a
+	// request off (it is on by default).
+	DisableRepeatNotice bool
+	// RepeatNoticeWindow is the minimum time between two such emails to one address.
+	RepeatNoticeWindow time.Duration
+	// PortalURL is the portal home named in the notice; derived from
+	// LinkBaseURL when empty.
+	PortalURL string
+	// ResetPasswordURL is the realm's forgot-password entry point.
+	ResetPasswordURL string
 }
 
 func (s *ConfirmationSettings) defaults() {
@@ -124,6 +136,12 @@ func (s *ConfirmationSettings) defaults() {
 	}
 	if s.ResultTTL <= 0 {
 		s.ResultTTL = DefaultResultTTL
+	}
+	if s.RepeatNoticeWindow <= 0 {
+		s.RepeatNoticeWindow = DefaultRepeatNoticeWindow
+	}
+	if s.PortalURL == "" {
+		s.PortalURL = portalURLOf(s.LinkBaseURL)
 	}
 	if s.Subject == "" {
 		s.Subject = "Confirm your Krateo access request"
@@ -172,9 +190,9 @@ func (r *SubmissionReconciler) Reconcile(ctx context.Context, req reconcile.Requ
 	}
 	// One request per address while it exists: no email, no second request.
 	arKey := client.ObjectKey{Namespace: sub.Namespace, Name: naming.RequestName(sub.Spec.Email)}
-	if err := r.reader.Get(ctx, arKey, &accessrequestv1alpha1.AccessRequest{}); err == nil {
-		log.Info("A request exists for the address; submission deleted without an email")
-		return reconcile.Result{}, r.discard(ctx, sub)
+	existing := &accessrequestv1alpha1.AccessRequest{}
+	if err := r.reader.Get(ctx, arKey, existing); err == nil {
+		return r.repeatRequest(ctx, log, sub, existing)
 	} else if !kerrors.IsNotFound(err) {
 		return reconcile.Result{}, err
 	}
@@ -348,15 +366,19 @@ func emitKube(ctx context.Context, em *audit.Emitter, reader client.Reader, sub 
 // emitEmail records the confirmation send: an external write to the SMTP
 // endpoint, no address, no token, no link.
 func (r *SubmissionReconciler) emitEmail(ctx context.Context, sub *accessrequestv1alpha1.AccessRequestSubmission, w mail.Write, err error) {
+	r.emitEmailAction(ctx, sub, w, err, auditActionConfirmationEmail)
+}
+
+func (r *SubmissionReconciler) emitEmailAction(ctx context.Context, sub *accessrequestv1alpha1.AccessRequestSubmission, w mail.Write, err error, action string) {
 	outcome := audit.OutcomeSuccess
 	if err != nil || !w.Sent {
 		outcome = audit.OutcomeFailure
 	}
 	r.audit.Emit(ctx, audit.Event{
-		Message:       submissionBody(auditActionConfirmationEmail, outcome),
+		Message:       submissionBody(action, outcome),
 		ServerAddress: r.mail.Address(),
 		Cause:         submissionCause(sub),
-		Action:        auditActionConfirmationEmail,
+		Action:        action,
 		Verb:          "create",
 		Outcome:       outcome,
 	})

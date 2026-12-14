@@ -123,7 +123,9 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 
 	// The confirmation of submissions, the step before a request exists.
 	cf := o.AccessRequest.Confirmation
-	settings := ConfirmationSettings{LinkBaseURL: cf.LinkBaseURL, TTL: cf.TTL, MaxNameChecks: cf.MaxNameChecks, MaxFinalSubmits: cf.MaxFinalSubmits, ResultTTL: cf.ResultTTL}
+	settings := ConfirmationSettings{LinkBaseURL: cf.LinkBaseURL, TTL: cf.TTL, MaxNameChecks: cf.MaxNameChecks, MaxFinalSubmits: cf.MaxFinalSubmits, ResultTTL: cf.ResultTTL,
+		DisableRepeatNotice: cf.RepeatNoticeDisabled, RepeatNoticeWindow: cf.RepeatNoticeWindow,
+		ResetPasswordURL: ResetPasswordURL(o.AccessRequest.KeycloakIssuer, firstNonEmpty(o.AccessRequest.EmailClientID, o.AccessRequest.KeycloakClient))}
 	subs := NewSubmissionReconciler(mgr.GetClient(), mgr.GetAPIReader(), mail.New(cf.Mail), settings,
 		log.WithValues("controller", name+"-submissions"), plumbingevent.NewAPIRecorder(recorder), o.Audit)
 	if err := SetupSubmissions(mgr, subs, name+"-submissions"); err != nil {
@@ -766,4 +768,13 @@ func notReady(reason commonv1.ConditionReason, msg string) commonv1.Condition {
 		Reason:             reason,
 		Message:            msg,
 	}
+}
+
+func firstNonEmpty(vs ...string) string {
+	for _, v := range vs {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
 }
