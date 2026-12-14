@@ -1,0 +1,56 @@
+# A binding waiting on the objects it owns (foreground deletion): the warning bound is a
+# value, and Foreground delete needs no RBAC beyond `delete` on the bindings.
+suite: foreground deletion
+templates:
+  - templates/deployment.yaml
+  - templates/rbac.yaml
+release:
+  name: il
+  namespace: krateo-system
+tests:
+  - it: defaults the warning bound to 10m
+    template: templates/deployment.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_FOREGROUND_DELETION_WARN_AFTER
+            value: 10m
+
+  - it: takes the warning bound from values
+    template: templates/deployment.yaml
+    set:
+      controller:
+        foregroundDeletionWarnAfter: 45m
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_FOREGROUND_DELETION_WARN_AFTER
+            value: 45m
+
+  - it: rejects a bound that is not a duration
+    template: templates/deployment.yaml
+    set:
+      controller:
+        foregroundDeletionWarnAfter: soon
+    asserts:
+      - failedTemplate: {}
+
+  - it: grants the bindings get, list, watch and delete only (Foreground needs no more)
+    template: templates/rbac.yaml
+    documentIndex: 0
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups:
+              - rbac.authorization.k8s.io
+            resources:
+              - rolebindings
+              - clusterrolebindings
+            verbs:
+              - get
+              - list
+              - watch
+              - delete

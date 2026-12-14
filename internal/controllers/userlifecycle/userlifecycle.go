@@ -5,6 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
+	"strings"
+	"sync"
+	"time"
 
 	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
 
@@ -32,6 +36,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/dynamic"
 )
 
@@ -48,9 +53,31 @@ const (
 	reasonUserDeprovisioned      plumbingevent.Reason = "UserDeprovisioned"
 	reasonLifecycleRemoved       plumbingevent.Reason = "LifecycleRemoved"
 
+	// Warnings: a binding that waits too long on its dependents, and a
+	// username that label selection cannot serve.
+	reasonDependentsStuck  plumbingevent.Reason = "DependentDeletionStuck"
+	reasonUsernameNotLabel plumbingevent.Reason = "UsernameNotLabelSafe"
+
 	actionDeactivateUser plumbingevent.Action = "DeactivateUser"
 	actionRevokeGrant    plumbingevent.Action = "RevokeGrant"
 )
+
+// Ready condition reasons of a user being de-provisioned.
+const (
+	// ConditionReasonWaitingForDependents: a binding is deleted but kept by
+	// Kubernetes (foreground deletion) until the objects that name it as owner
+	// are gone.
+	ConditionReasonWaitingForDependents commonv1.ConditionReason = "WaitingForDependents"
+
+	// ConditionReasonUsernameNotLabelSafe: the username is not a valid label
+	// value, so objects matched only by the identity.krateo.io/user label
+	// cannot be found for it.
+	ConditionReasonUsernameNotLabelSafe commonv1.ConditionReason = "UsernameNotLabelSafe"
+)
+
+// DefaultForegroundDeletionWarnAfter is how long a binding may wait on its
+// dependents before a Warning event names it.
+const DefaultForegroundDeletionWarnAfter = 10 * time.Minute
 
 // Canonical krateo.action logical verbs stamped on the OTLP AuditEvent
 // (D19a), one per write site; see audit.go. deprovision.user (a summary of the
@@ -94,6 +121,9 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 			excluded: o.Excluded,
 			nsReader: mgr.GetAPIReader(),
 			tracer:   otel.Tracer(tracerName),
+
+			fgWarnAfter: o.Controller.ForegroundDeletionWarnAfter,
+			warned:      &onceSet{},
 		}),
 		reconciler.WithPollInterval(o.Controller.PollInterval),
 		reconciler.WithLogger(log),
@@ -117,6 +147,33 @@ type connector struct {
 	excluded *auditing.Excluded // writes the AUDIT-7 predicate keeps out of the trail
 	nsReader client.Reader      // uncached Namespace reads, for the records' preview key
 	tracer   trace.Tracer       // reconcile spans that carry TraceId/SpanId onto audit records
+
+	fgWarnAfter time.Duration // see option.ControllerOptions.ForegroundDeletionWarnAfter
+	warned      *onceSet      // Warning events already emitted, shared by every reconcile
+}
+
+// onceSet remembers keys, so that an event is emitted once per key for the
+// life of the process. A nil *onceSet remembers nothing (every key is new).
+type onceSet struct {
+	mu   sync.Mutex
+	seen map[string]struct{}
+}
+
+// first reports whether key is seen for the first time, and records it.
+func (s *onceSet) first(key string) bool {
+	if s == nil {
+		return true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.seen[key]; ok {
+		return false
+	}
+	if s.seen == nil {
+		s.seen = map[string]struct{}{}
+	}
+	s.seen[key] = struct{}{}
+	return true
 }
 
 func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconciler.ExternalClient, error) {
@@ -153,6 +210,9 @@ func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconcile
 		excluded:   c.excluded,
 		nsReader:   c.nsReader,
 		tracer:     c.tracer,
+
+		fgWarnAfter: c.fgWarnAfter,
+		warned:      c.warned,
 	}, nil
 }
 
@@ -173,6 +233,24 @@ type external struct {
 	nsReader   client.Reader      // uncached Namespace reads, for the records' preview key
 	previews   *auditing.Previews // the preview key, memoized for this reconcile
 	tracer     trace.Tracer       // reconcile spans that carry TraceId/SpanId onto audit records
+
+	fgWarnAfter time.Duration    // how long a binding may wait on dependents before a Warning; 0 = default
+	warned      *onceSet         // Warning events already emitted (nil: none remembered)
+	now         func() time.Time // the clock; nil = time.Now
+}
+
+func (e *external) clock() time.Time {
+	if e.now != nil {
+		return e.now()
+	}
+	return time.Now()
+}
+
+func (e *external) warnAfter() time.Duration {
+	if e.fgWarnAfter > 0 {
+		return e.fgWarnAfter
+	}
+	return DefaultForegroundDeletionWarnAfter
 }
 
 // span starts a reconcile span so that trace.SpanContextFromContext(ctx) is
@@ -205,6 +283,69 @@ type grants struct {
 	roleBindings        []rbacv1.RoleBinding
 	clusterRoleBindings []rbacv1.ClusterRoleBinding
 	identities          []identityItem
+
+	// labelUnsafe: the username is not a valid label value, so nothing was
+	// selected by the identity.krateo.io/user label (see listGrants).
+	labelUnsafe bool
+}
+
+// labelSafe reports whether username can be the value of a label selector.
+func labelSafe(username string) bool {
+	return len(validation.IsValidLabelValue(username)) == 0
+}
+
+// waiting returns "Kind namespace/name" of every binding whose deletion is in
+// progress: it has a deletionTimestamp, so the apiserver (foreground
+// propagation) keeps it until the objects that name it as owner are gone.
+func (g grants) waiting() []string {
+	var out []string
+	for i := range g.roleBindings {
+		if g.roleBindings[i].DeletionTimestamp != nil {
+			out = append(out, fmt.Sprintf("RoleBinding %s/%s", g.roleBindings[i].Namespace, g.roleBindings[i].Name))
+		}
+	}
+	for i := range g.clusterRoleBindings {
+		if g.clusterRoleBindings[i].DeletionTimestamp != nil {
+			out = append(out, fmt.Sprintf("ClusterRoleBinding %s", g.clusterRoleBindings[i].Name))
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// warnStuck emits one Warning event per binding that has waited on its
+// dependents longer than the bound. The finalizers are never touched: a stuck
+// dependent is for a person to look at.
+func (e *external) warnStuck(cr *userlifecyclev1alpha1.UserLifecycle, g grants) {
+	bound := e.warnAfter()
+	check := func(kind, ns, name, uid string, ts *metav1.Time) {
+		if ts == nil {
+			return
+		}
+		waited := e.clock().Sub(ts.Time)
+		if waited < bound {
+			return
+		}
+		if !e.warned.first("fg/" + uid) {
+			return
+		}
+		what := kind + " " + name
+		if ns != "" {
+			what = kind + " " + ns + "/" + name
+		}
+		e.rec.Event(cr, plumbingevent.Warning(reasonDependentsStuck, actionRevokeGrant,
+			fmt.Errorf("%s of user %q has waited %s (bound %s) for the objects it owns to be deleted; "+
+				"look for dependents with ownerReferences to it and blockOwnerDeletion: true that are held by a finalizer",
+				what, cr.Spec.Username, waited.Round(time.Second), bound)))
+	}
+	for i := range g.roleBindings {
+		rb := &g.roleBindings[i]
+		check("RoleBinding", rb.Namespace, rb.Name, string(rb.UID), rb.DeletionTimestamp)
+	}
+	for i := range g.clusterRoleBindings {
+		crb := &g.clusterRoleBindings[i]
+		check("ClusterRoleBinding", "", crb.Name, string(crb.UID), crb.DeletionTimestamp)
+	}
 }
 
 func (g grants) count() int {
@@ -277,7 +418,13 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 	}
 
 	remaining := found.count()
+	waiting := found.waiting()
 	cr.Status.RemainingGrants = ptr.To(remaining)
+	cr.Status.PendingDependentDeletions = ptr.To(len(waiting))
+	e.warnStuck(cr, found)
+	if found.labelUnsafe && e.warned.first("label/"+string(cr.UID)+"/"+cr.Name) {
+		e.rec.Event(cr, plumbingevent.Warning(reasonUsernameNotLabel, actionRevokeGrant, errors.New(labelUnsafeMessage(cr.Spec.Username))))
+	}
 	cr.Status.RemainingClientGrants = ptr.To(len(clients))
 	cr.Status.SessionsRevoked = ptr.To(sessionsDone)
 	cr.Status.SessionsRevocation = revocation
@@ -292,7 +439,12 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 		if revocation == userlifecyclev1alpha1.SessionsRevocationSkipped {
 			msg += " (session revocation skipped: no identityProvider hook configured)"
 		}
-		cr.SetConditions(commonv1.Available().WithMessage(msg))
+		ready := commonv1.Available()
+		if found.labelUnsafe {
+			ready.Reason = ConditionReasonUsernameNotLabelSafe
+			msg += "; " + labelUnsafeMessage(cr.Spec.Username)
+		}
+		cr.SetConditions(ready.WithMessage(msg))
 		e.excluded.Add(ctx, auditing.ActionReconcile, auditing.ReasonUnchanged, 1)
 		return reconciler.ExternalObservation{
 			ResourceExists:   true,
@@ -301,13 +453,22 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 	}
 
 	cr.Status.Phase = userlifecyclev1alpha1.PhaseDeprovisioning
-	cr.SetConditions(commonv1.Unavailable().WithMessage(
-		fmt.Sprintf("de-provisioning in progress: %d grant(s) left, %d client grant(s) left, session revocation: %s", remaining, len(clients), revocation)))
+	msg := fmt.Sprintf("de-provisioning in progress: %d grant(s) left, %d client grant(s) left, session revocation: %s", remaining, len(clients), revocation)
+	ready := commonv1.Unavailable()
+	if len(waiting) > 0 {
+		ready.Reason = ConditionReasonWaitingForDependents
+		msg += fmt.Sprintf("; waiting for the objects owned by %s to be deleted (foreground deletion)", strings.Join(waiting, ", "))
+	}
+	if found.labelUnsafe {
+		ready.Reason = ConditionReasonUsernameNotLabelSafe
+		msg += "; " + labelUnsafeMessage(cr.Spec.Username)
+	}
+	cr.SetConditions(ready.WithMessage(msg))
 	return reconciler.ExternalObservation{
 		ResourceExists:   true,
 		ResourceUpToDate: false,
-		Diff: fmt.Sprintf("remaining grants: %d (rolebindings: %d, clusterrolebindings: %d, identities: %d), client grants: %d, session revocation: %s",
-			remaining, len(found.roleBindings), len(found.clusterRoleBindings), len(found.identities), len(clients), revocation),
+		Diff: fmt.Sprintf("remaining grants: %d (rolebindings: %d, clusterrolebindings: %d, identities: %d, waiting on dependents: %d), client grants: %d, session revocation: %s",
+			remaining, len(found.roleBindings), len(found.clusterRoleBindings), len(found.identities), len(waiting), len(clients), revocation),
 	}, nil
 }
 
@@ -420,11 +581,22 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 		return err
 	}
 
+	// Bindings are deleted with foreground propagation: a binding stays, with a
+	// deletionTimestamp and the foregroundDeletion finalizer, until the objects
+	// that name it as owner (blockOwnerDeletion: true) are gone, so it is still
+	// listed and counted, and the user is not Deprovisioned meanwhile. One that
+	// already has a deletionTimestamp is in progress: not deleted again.
+	revoked := 0
+	foreground := client.PropagationPolicy(metav1.DeletePropagationForeground)
+
 	for i := range found.roleBindings {
 		rb := &found.roleBindings[i]
+		if rb.DeletionTimestamp != nil {
+			continue
+		}
 		ref := objectRef{group: rbacv1.GroupName, version: "v1", resource: "rolebindings", kind: "RoleBinding",
 			namespace: rb.Namespace, name: rb.Name, uid: string(rb.UID), resourceVersion: rb.ResourceVersion}
-		err := e.kube.Delete(ctx, rb)
+		err := e.kube.Delete(ctx, rb, foreground)
 		if apierrors.IsNotFound(err) {
 			e.excluded.Add(ctx, auditActionRevokeBinding, auditing.ReasonAlreadyApplied, 1)
 			continue
@@ -433,6 +605,7 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 		if err != nil {
 			return fmt.Errorf("cannot delete rolebinding %s/%s: %w", rb.Namespace, rb.Name, err)
 		}
+		revoked++
 		e.log.Info("Revoked grant", "kind", "RoleBinding", "namespace", rb.Namespace, "name", rb.Name)
 		e.rec.Event(cr, plumbingevent.Normal(reasonGrantRevoked, actionRevokeGrant,
 			fmt.Sprintf("deleted RoleBinding %s/%s bound to user %q", rb.Namespace, rb.Name, username)))
@@ -440,9 +613,12 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 
 	for i := range found.clusterRoleBindings {
 		crb := &found.clusterRoleBindings[i]
+		if crb.DeletionTimestamp != nil {
+			continue
+		}
 		ref := objectRef{group: rbacv1.GroupName, version: "v1", resource: "clusterrolebindings", kind: "ClusterRoleBinding",
 			name: crb.Name, uid: string(crb.UID), resourceVersion: crb.ResourceVersion}
-		err := e.kube.Delete(ctx, crb)
+		err := e.kube.Delete(ctx, crb, foreground)
 		if apierrors.IsNotFound(err) {
 			e.excluded.Add(ctx, auditActionRevokeBinding, auditing.ReasonAlreadyApplied, 1)
 			continue
@@ -451,6 +627,7 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 		if err != nil {
 			return fmt.Errorf("cannot delete clusterrolebinding %s: %w", crb.Name, err)
 		}
+		revoked++
 		e.log.Info("Revoked grant", "kind", "ClusterRoleBinding", "name", crb.Name)
 		e.rec.Event(cr, plumbingevent.Normal(reasonGrantRevoked, actionRevokeGrant,
 			fmt.Sprintf("deleted ClusterRoleBinding %s bound to user %q", crb.Name, username)))
@@ -475,15 +652,16 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 			return fmt.Errorf("cannot delete identity resource %s %s/%s: %w",
 				item.gvr.String(), item.namespace, item.name, err)
 		}
+		revoked++
 		e.log.Info("De-provisioned identity", "gvr", item.gvr.String(), "namespace", item.namespace, "name", item.name)
 		e.rec.Event(cr, plumbingevent.Normal(reasonIdentityDeprovisioned, actionRevokeGrant,
 			fmt.Sprintf("deleted identity resource %s %s/%s of user %q; the owning adapter de-provisions the native identity",
 				item.gvr.Resource, item.namespace, item.name, username)))
 	}
 
-	if found.count() > 0 {
+	if revoked > 0 {
 		e.rec.Event(cr, plumbingevent.Normal(reasonUserDeprovisioned, actionDeactivateUser,
-			fmt.Sprintf("revoked %d grant(s) of user %q", found.count(), username)))
+			fmt.Sprintf("revoked %d grant(s) of user %q", revoked, username)))
 	}
 	return nil
 }
@@ -502,6 +680,16 @@ func (e *external) listGrants(ctx context.Context, cr *userlifecyclev1alpha1.Use
 	out := grants{}
 	username := cr.Spec.Username
 
+	// A username that is not a valid label value (an e-mail address, more
+	// than 63 characters) makes every label selector below invalid, so label
+	// selection is skipped for it, and visibly: out.labelUnsafe becomes the
+	// UsernameNotLabelSafe condition. What is matched by RBAC `User` subject
+	// is still found: ClusterRoleBindings always, RoleBindings within the
+	// target namespaces, or, with none, cluster-wide (listed unfiltered and
+	// matched client-side, since the label cannot narrow the list). No
+	// identity custom resource is found: only the label selects those.
+	out.labelUnsafe = !labelSafe(username)
+
 	// RoleBindings. Within explicitly listed target namespaces every binding
 	// is listed (a bounded, per-namespace scan) and matched client-side by
 	// RBAC `User` subject or by the well-known identity label. With no
@@ -513,11 +701,22 @@ func (e *external) listGrants(ctx context.Context, cr *userlifecyclev1alpha1.Use
 	// matched only within explicit target namespaces.
 	if len(cr.Spec.TargetNamespaces) == 0 {
 		all := &rbacv1.RoleBindingList{}
-		if err := e.kube.List(ctx, all,
-			client.MatchingLabels{userlifecyclev1alpha1.UserLabel: username}); err != nil {
-			return out, fmt.Errorf("cannot list rolebindings: %w", err)
+		if out.labelUnsafe {
+			if err := e.kube.List(ctx, all); err != nil {
+				return out, fmt.Errorf("cannot list rolebindings: %w", err)
+			}
+			for i := range all.Items {
+				if bindsUser(all.Items[i].Subjects, nil, username) {
+					out.roleBindings = append(out.roleBindings, all.Items[i])
+				}
+			}
+		} else {
+			if err := e.kube.List(ctx, all,
+				client.MatchingLabels{userlifecyclev1alpha1.UserLabel: username}); err != nil {
+				return out, fmt.Errorf("cannot list rolebindings: %w", err)
+			}
+			out.roleBindings = append(out.roleBindings, all.Items...)
 		}
-		out.roleBindings = append(out.roleBindings, all.Items...)
 	}
 	for _, ns := range cr.Spec.TargetNamespaces {
 		all := &rbacv1.RoleBindingList{}
@@ -545,6 +744,9 @@ func (e *external) listGrants(ctx context.Context, cr *userlifecyclev1alpha1.Use
 	// Downstream identity custom resources, matched by the well-known label.
 	selector := fmt.Sprintf("%s=%s", userlifecyclev1alpha1.UserLabel, username)
 	for _, ref := range cr.Spec.IdentityResources {
+		if out.labelUnsafe {
+			break
+		}
 		gvr := schema.GroupVersionResource{Group: ref.Group, Version: ref.Version, Resource: ref.Resource}
 
 		var (
@@ -586,4 +788,13 @@ func bindsUser(subjects []rbacv1.Subject, labels map[string]string, username str
 		}
 	}
 	return false
+}
+
+// labelUnsafeMessage explains the limit of a username that is not a valid
+// label value.
+func labelUnsafeMessage(username string) string {
+	return fmt.Sprintf("username %q is not a valid label value (at most 63 characters of letters, digits, '-', '_' and '.', "+
+		"starting and ending with a letter or digit), so objects matched only by the %s label cannot be found for it: "+
+		"identity custom resources are not looked up, and RoleBindings and ClusterRoleBindings are matched by their User subject only",
+		username, userlifecyclev1alpha1.UserLabel)
 }
