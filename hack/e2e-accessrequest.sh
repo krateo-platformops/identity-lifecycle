@@ -106,7 +106,8 @@ set -uo pipefail
 : "${AUTHN_IMAGE_DIGEST:?sha256:<digest> of ghcr.io/krateo-platformops/authn:\$AUTHN_VERSION}"
 # CLIENT_ROLES and the client itself come from the realm chart (REALM_RENDERED, step 3).
 # The upgrade arm (UPGRADE_FROM) runs a locally built image loaded into the cluster: no digest to pin.
-[ -n "${UPGRADE_FROM:-}" ] || case "$IMAGE" in *@sha256:*) ;; *) echo "IMAGE must be pinned by digest"; exit 2;; esac
+# IMAGE_UNPINNED=1 (CI): an image built from this tree and loaded into the kind cluster has no registry digest.
+[ -n "${UPGRADE_FROM:-}" ] || [ -n "${IMAGE_UNPINNED:-}" ] || case "$IMAGE" in *@sha256:*) ;; *) echo "IMAGE must be pinned by digest"; exit 2;; esac
 [ -z "${UPGRADE_FROM:-}" ] || : "${UPGRADE_FROM_IMAGE_DIGEST:?sha256:<digest> of ghcr.io/krateo-platformops/identity-lifecycle:\$UPGRADE_FROM}"
 ctx=$(kubectl config current-context 2>/dev/null || true)
 [ "$ctx" = "$EXPECT_CONTEXT" ] || { echo "refusing: current context '$ctx' is not '$EXPECT_CONTEXT'"; exit 2; }
@@ -1519,11 +1520,14 @@ oidc_code "$O" "$OPW"
 LST=$(curl -s -o "$W/login-o2.json" -w '%{http_code}' -H "X-Auth-Code: $CODE" -H "X-Code-Verifier: $VER" "http://localhost:18192/oidc/login?name=keycloak")
 expect "$LST" 200 "control: $O in tenants is admitted (the refusal was the group, nothing else)"
 unset OPW
+else
+  echo "SKIPPED  steps 15, 15b and 15c (the whole journey, allowedGroups, the IDE sign-in): TENANT_POLICY is unset, and they need the tenant onboarding policy"
 fi
 
 echo
 kubectl -n $NS get accessrequests -o wide
 echo
 echo "$PASSES passed, $FAILS failed"
+echo "SUMMARY FAILS=$FAILS PASSES=$PASSES"
 [ "$FAILS" -gt 0 ] && { diagnose; exit 1; }
 echo "all AccessRequest e2e checks passed"
