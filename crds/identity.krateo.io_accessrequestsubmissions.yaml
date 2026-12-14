@@ -248,6 +248,12 @@ spec:
                   It is a budget of the request, not of one token: it is never reset.
                 format: int32
                 type: integer
+              supersededHash:
+                description: |-
+                  SupersededHash is the hex SHA-256 of the last link a promotion, a
+                  clearing or a newer resend retired. A retired link used later is
+                  answered Expired without being counted as a wrong token.
+                type: string
               tokenHash:
                 description: |-
                   TokenHash is the hex SHA-256 of the token the confirmation email

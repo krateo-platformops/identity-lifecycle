@@ -49,6 +49,7 @@ func Main(args []string, build string) int {
 	resendPerMinute := fs.Int("resend-rate-per-minute", env.Int(envPrefix+"RESEND_RATE_PER_MINUTE", DefaultResendRatePerMinute), "Confirmation-email resends per minute per client IP.")
 	resendBurst := fs.Int("resend-burst", env.Int(envPrefix+"RESEND_BURST", DefaultResendBurst), "Burst of resends per client IP.")
 	resendGlobalPerMinute := fs.Int("resend-global-rate-per-minute", env.Int(envPrefix+"RESEND_GLOBAL_RATE_PER_MINUTE", DefaultResendGlobalRatePerMinute), "Resends per minute across all clients (their own bucket, burst equal to it).")
+	resendEnabled := fs.Bool("resend-enabled", env.Bool(envPrefix+"RESEND_ENABLED", true), "Serve POST /request-access/api/v1/resend; false retracts the route (404) and the config route reports resend unavailable.")
 	resendInterval := fs.Duration("resend-interval", env.Duration(envPrefix+"RESEND_INTERVAL", DefaultResendInterval), "The controller's least time between two resends of a request, served on the config route (the controller enforces it).")
 	resendFloor := fs.Duration("resend-floor", env.Duration(envPrefix+"RESEND_FLOOR", DefaultResendFloor), "The least time a resend answer takes, so its timing does not tell whether the address has a pending request.")
 	confirmationTTL := fs.Duration("confirmation-ttl", env.Duration(envPrefix+"CONFIRMATION_TTL", 0), "The confirmation link's lifetime, the controller's own confirmation.ttl, served on GET /request-access/api/v1/config; unset, the route is 404.")
@@ -134,6 +135,7 @@ func Main(args []string, build string) int {
 		ResendRatePerMinute:       float64(*resendPerMinute),
 		ResendBurst:               *resendBurst,
 		ResendGlobalRatePerMinute: float64(*resendGlobalPerMinute),
+		ResendDisabled:            !*resendEnabled,
 		ResendInterval:            *resendInterval,
 		ResendFloor:               *resendFloor,
 		ConfirmationTTL:           *confirmationTTL,

@@ -113,6 +113,11 @@ type AccessRequestSubmissionStatus struct {
 	// NextExpiresAt is when the link NextTokenHash belongs to stops working.
 	NextExpiresAt *metav1.Time `json:"nextExpiresAt,omitempty"`
 
+	// SupersededHash is the hex SHA-256 of the last link a promotion, a
+	// clearing or a newer resend retired. A retired link used later is
+	// answered Expired without being counted as a wrong token.
+	SupersededHash string `json:"supersededHash,omitempty"`
+
 	// Failures counts the confirmations whose token did not match. It is a
 	// signal (a Warning Event and a metric each), never a reason to discard
 	// the submission: its name is derived from the email address, so anyone

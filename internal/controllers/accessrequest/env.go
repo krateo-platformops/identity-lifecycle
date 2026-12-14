@@ -67,6 +67,7 @@ func OptionsFromEnv() (*option.AccessRequestOptions, error) {
 			},
 		},
 	}
+	o.Confirmation.ResendDisabled = !env.Bool(arEnv+"CONFIRM_RESEND_ENABLED", true)
 	o.Confirmation.RepeatNoticeDisabled = !env.Bool(arEnv+"REPEAT_NOTICE_ENABLED", true)
 	o.Confirmation.RepeatNoticeWindow = env.Duration(arEnv+"REPEAT_NOTICE_WINDOW", DefaultRepeatNoticeWindow)
 	o.Confirmation.RepeatNoticeSignInURL = env.String(arEnv+"REPEAT_NOTICE_SIGN_IN_URL", "")

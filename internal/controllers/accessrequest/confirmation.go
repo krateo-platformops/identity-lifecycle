@@ -283,7 +283,7 @@ func (r *ConfirmationReconciler) answer(ctx context.Context, conf *accessrequest
 		return "", nil, false, fmt.Errorf("cannot spend a username check: %w", err)
 	}
 	if stale {
-		return accessrequestv1alpha1.ResultExpired, sub, true, nil
+		return accessrequestv1alpha1.ResultExpired, sub, !slotExpired(sub, conf.Spec.TokenHash), nil
 	}
 	if over {
 		return accessrequestv1alpha1.ResultLimit, sub, false, nil
@@ -337,10 +337,13 @@ func matchSlot(sub *accessrequestv1alpha1.AccessRequestSubmission, hash string, 
 	return slotNone
 }
 
-// slotExpired reports that the hash equals a slot's, which has expired.
+// slotExpired reports that the hash equals a slot's, which has expired, or
+// the link a promotion or clearing retired: answered Expired, never counted
+// as a wrong token.
 func slotExpired(sub *accessrequestv1alpha1.AccessRequestSubmission, hash string) bool {
 	st := &sub.Status
-	return (st.TokenHash != "" && subtle.ConstantTimeCompare([]byte(hash), []byte(st.TokenHash)) == 1) ||
+	return (st.SupersededHash != "" && subtle.ConstantTimeCompare([]byte(hash), []byte(st.SupersededHash)) == 1) ||
+		(st.TokenHash != "" && subtle.ConstantTimeCompare([]byte(hash), []byte(st.TokenHash)) == 1) ||
 		(st.NextTokenHash != "" && subtle.ConstantTimeCompare([]byte(hash), []byte(st.NextTokenHash)) == 1)
 }
 
@@ -352,9 +355,13 @@ func useSlot(sub *accessrequestv1alpha1.AccessRequestSubmission, hash string, no
 	st := &sub.Status
 	switch matchSlot(sub, hash, now) {
 	case slotNext:
+		st.SupersededHash = st.TokenHash
 		st.TokenHash, st.ExpiresAt = st.NextTokenHash, st.NextExpiresAt
 		st.NextTokenHash, st.NextExpiresAt = "", nil
 	case slotCurrent:
+		if st.NextTokenHash != "" {
+			st.SupersededHash = st.NextTokenHash
+		}
 		st.NextTokenHash, st.NextExpiresAt = "", nil
 	}
 }

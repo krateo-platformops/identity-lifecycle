@@ -111,6 +111,9 @@ type Config struct {
 	ResendRatePerMinute       float64
 	ResendBurst               int
 	ResendGlobalRatePerMinute float64
+	// ResendDisabled retracts the resend route (404, like any unknown route)
+	// and reports resend unavailable on the config route.
+	ResendDisabled bool
 	// ResendInterval is the controller's least time between two resends of
 	// one request, served on the config route (the controller enforces it).
 	// ResendFloor is the least time any resend answer takes, so timing says
@@ -281,6 +284,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case PathSubmit:
 		s.guard(w, r, s.page, s.submit)
 	case PathResend:
+		if s.cfg.ResendDisabled {
+			s.reply(w, http.StatusNotFound, bodyNotFound)
+			return
+		}
 		s.guard(w, r, s.resendPair, s.resend)
 	case PathConfig:
 		s.config(w, r)

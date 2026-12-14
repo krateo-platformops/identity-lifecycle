@@ -104,7 +104,8 @@ func (r *ResendReconciler) Reconcile(ctx context.Context, req reconcile.Request)
 	now := r.now()
 	// A ticket older than ResultTTL is stale (a backlog, a restarted
 	// controller): dropped, not acted on. The requester asks again.
-	stale := !conf.CreationTimestamp.IsZero() && !now.Before(conf.CreationTimestamp.Add(r.opts.ResultTTL))
+	// Resend retracted (intake.resendEnabled false): the ticket is dropped unacted on, so none lingers.
+	stale := r.opts.ResendDisabled || !conf.CreationTimestamp.IsZero() && !now.Before(conf.CreationTimestamp.Add(r.opts.ResultTTL))
 	if !stale {
 		if err := r.resend(ctx, conf.Namespace, conf.Spec.Submission, now); err != nil {
 			// Retried with backoff until the ticket is stale, then dropped.
@@ -153,6 +154,17 @@ func (r *ResendReconciler) resend(ctx context.Context, namespace, name string, n
 		if int(st.Resends) >= r.opts.MaxResends ||
 			(st.LastResendAt != nil && now.Before(st.LastResendAt.Add(r.opts.ResendInterval))) {
 			return nil
+		}
+		// Never overwrite the only live link: with the current link expired and
+		// the next one live, the next one becomes the current one first.
+		if (st.ExpiresAt == nil || !now.Before(st.ExpiresAt.Time)) && st.NextTokenHash != "" &&
+			st.NextExpiresAt != nil && now.Before(st.NextExpiresAt.Time) {
+			st.SupersededHash = st.TokenHash
+			st.TokenHash, st.ExpiresAt = st.NextTokenHash, st.NextExpiresAt
+			st.NextTokenHash, st.NextExpiresAt = "", nil
+		}
+		if st.NextTokenHash != "" {
+			st.SupersededHash = st.NextTokenHash
 		}
 		st.Resends++
 		st.LastResendAt = &metav1.Time{Time: now}

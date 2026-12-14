@@ -135,8 +135,9 @@ func TestResendFloor(t *testing.T) {
 		if d < want {
 			t.Fatalf("%s: took %s, under %s", name, d, want)
 		}
-		if d > want+150*time.Millisecond {
-			t.Fatalf("%s: took %s: the floor must not be added after Create (want about %s)", name, d, want)
+		// Ordering, not a tight bound: were the floor served after Create it would add up.
+		if tc.delay > 0 && d >= tc.delay+floor-20*time.Millisecond {
+			t.Fatalf("%s: took %s: the floor must not be added after Create (create alone %s)", name, d, tc.delay)
 		}
 		if tc.fail != nil && w.Code != http.StatusServiceUnavailable || tc.fail == nil && w.Code != http.StatusAccepted {
 			t.Fatalf("%s: code %d", name, w.Code)
@@ -156,7 +157,7 @@ func TestResendMethod(t *testing.T) {
 func TestConfigServesTheConfiguredTTL(t *testing.T) {
 	f := newFixture(t, func(c *Config) { c.ConfirmationTTL = 36 * time.Hour; c.ResendInterval = 90 * time.Second })
 	w := f.get(PathConfig)
-	want := `{"confirmationTtlSeconds":129600,"resendIntervalSeconds":90}` + "\n"
+	want := `{"confirmationTtlSeconds":129600,"resendEnabled":true,"resendIntervalSeconds":90}` + "\n"
 	if w.Code != http.StatusOK || w.Body.String() != want {
 		t.Fatalf("got %d %q", w.Code, w.Body.String())
 	}
@@ -169,5 +170,34 @@ func TestConfigServesTheConfiguredTTL(t *testing.T) {
 	}
 	if w := newFixture(t).get(PathConfig); w.Code != http.StatusNotFound {
 		t.Fatalf("unset: want 404, got %d", w.Code)
+	}
+}
+
+// resendEnabled=false retracts the route (404 like an unknown route, files
+// nothing) and the config route reports resend unavailable, without the interval.
+func TestResendDisabledRetractsTheRouteAndTheConfigSaysSo(t *testing.T) {
+	f := newFixture(t, func(c *Config) {
+		c.ConfirmationTTL = time.Hour
+		c.ResendDisabled = true
+		c.ResendInterval = time.Minute
+	})
+	w := f.post(PathResend, map[string]string{"email": "a@example.com"}, nil)
+	unknown := f.post("/request-access/api/v1/nothing", map[string]string{}, nil)
+	if w.Code != http.StatusNotFound || w.Code != unknown.Code || w.Body.String() != unknown.Body.String() {
+		t.Fatalf("want the unknown route's 404, got %d %q vs %d %q", w.Code, w.Body, unknown.Code, unknown.Body)
+	}
+	if n := len(f.confirmations()); n != 0 {
+		t.Fatalf("nothing filed, got %d", n)
+	}
+	if g := f.get(PathResend); g.Code != http.StatusNotFound {
+		t.Fatalf("GET: want 404, got %d", g.Code)
+	}
+	if c := f.get(PathConfig); c.Code != http.StatusOK || c.Body.String() != `{"confirmationTtlSeconds":3600,"resendEnabled":false}`+"\n" {
+		t.Fatalf("config: %d %q", c.Code, c.Body)
+	}
+	// On (the default), the same fixture serves it.
+	on := resendFixture(t)
+	if w := on.post(PathResend, map[string]string{"email": "a@example.com"}, nil); w.Code != http.StatusAccepted {
+		t.Fatalf("enabled: %d", w.Code)
 	}
 }

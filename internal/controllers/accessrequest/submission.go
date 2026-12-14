@@ -121,7 +121,9 @@ type ConfirmationSettings struct {
 	// MaxResends is how many times one request's confirmation email may be
 	// re-sent (each resend replaces the token); ResendInterval is the least
 	// time between two. Both are persisted on the submission.
-	MaxResends     int
+	MaxResends int
+	// ResendDisabled: resend tickets are deleted unacted on.
+	ResendDisabled bool
 	ResendInterval time.Duration
 	Subject        string
 	// DisableRepeatNotice turns the email to an address that already has a
@@ -292,7 +294,9 @@ func (r *SubmissionReconciler) deliver(ctx context.Context, sub *accessrequestv1
 	}
 	at := metav1.Time{Time: r.now()}
 	if err := r.persist(ctx, sub, func(s *accessrequestv1alpha1.AccessRequestSubmission) {
-		s.Status.EmailSentAt = &at
+		if s.Status.EmailSentAt == nil { // a resend keeps the first send's time (LastResendAt records it)
+			s.Status.EmailSentAt = &at
+		}
 		s.SetConditions(commonv1.Condition{Type: TypeConfirmationEmail, Status: metav1.ConditionTrue,
 			LastTransitionTime: metav1.Now(), Reason: "Sent", Message: "the confirmation email was accepted for sending"})
 	}); err != nil {

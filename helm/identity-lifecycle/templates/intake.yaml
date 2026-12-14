@@ -129,6 +129,8 @@ spec:
             # controller's own accessRequest.confirmation.ttl, the one value, not a second key.
             - name: IDENTITY_LIFECYCLE_INTAKE_CONFIRMATION_TTL
               value: {{ $.Values.accessRequest.confirmation.ttl | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_RESEND_ENABLED
+              value: {{ $in.resendEnabled | quote }}
             - name: IDENTITY_LIFECYCLE_INTAKE_RESEND_RATE_PER_MINUTE
               value: {{ $in.resendRatePerMinute | quote }}
             - name: IDENTITY_LIFECYCLE_INTAKE_RESEND_BURST

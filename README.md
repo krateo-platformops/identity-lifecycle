@@ -257,6 +257,15 @@ is filed before the requester's email address is confirmed:
    (`status.resends`), at least `confirmation.resendInterval` (1m) apart (`status.lastResendAt`).
    It does **not** reset the link's name-check or final-submit budgets (a resend buys a link, not
    more tries at names). Each send is one `email.confirmation.resend` audit record.
+   A resend never overwrites the only live link: with the current link expired and the next one
+   live, the next one becomes the current one first, then the new next is written. A link retired
+   by a promotion, a clearing or a newer resend (`status.supersededHash`, the last one) is answered
+   `Expired` without counting as a wrong token. A resend keeps `status.emailSentAt` (the first
+   send); `status.lastResendAt` records it. **Accepted trade-off:** a stranger who knows a pending
+   address can spend its `maxResends` (3, at least `resendInterval` apart) and mail it that many
+   times; the requester's own link keeps working until its expiry, but no further resend is
+   possible for that request. The per-request budget bounds the mail, and the address's owner is
+   the one mailed.
 
 **Enumeration bound.** A username's availability is answered only to the holder of a live
 link, so every answer costs a confirmed mailbox, and one link gets at most
@@ -464,7 +473,9 @@ username check):
   `503`, `krateo_accessrequest_intake_unavailable_total{reason="holds"}`), on top of the rate
   limits; an expired hold is `krateo_accessrequest_intake_hold_timeouts_total`.
 - `GET /request-access/api/v1/config`: the settings the public request-access pages need,
-  not secret and about no request: `{"confirmationTtlSeconds": 86400, "resendIntervalSeconds": 60}`.
+  not secret and about no request: `{"confirmationTtlSeconds": 86400, "resendEnabled": true, "resendIntervalSeconds": 60}`.
+  `resendEnabled` is `false` when the resend is retracted (`accessRequest.intake.resendEnabled: false`), and
+  `resendIntervalSeconds` is then **omitted**: the pages read `resendEnabled` to hide the resend action.
   `confirmationTtlSeconds` is **the confirmation link's lifetime, the controller's own
   `accessRequest.confirmation.ttl`**: the chart passes that one value to the controller and to the
   intake (`IDENTITY_LIFECYCLE_INTAKE_CONFIRMATION_TTL`); there is no second key to set and no copy
@@ -473,7 +484,7 @@ username check):
   ConfigMap, because the pages are anonymous (a ConfigMap read needs a grant for a caller that has
   no identity) and the intake already sits behind the one route the public pages use; it has its
   own per-client and global buckets (60/min, 600/min) and `Cache-Control: no-store`.
-- `POST /request-access/api/v1/resend`: `{email}` → **always `202 {"status":"received"}`**, the
+- `POST /request-access/api/v1/resend` (served unless `accessRequest.intake.resendEnabled` is `false`, default `true`: then the route is absent and answers `404` like any unknown route, the controller drops resend tickets unacted on, and the rest of the intake is unaffected): `{email}` → **always `202 {"status":"received"}`**, the
   one accepted body, for a pending request, an unknown address and a confirmed one. The intake
   never reads a submission and keeps no per-address state, so it cannot know which: **every
   accepted resend files a short-lived ticket** (an `AccessRequestConfirmation` with
@@ -489,7 +500,9 @@ username check):
   `intake.resendGlobalRatePerMinute` (20, burst equal to it, at least 10x the per-client rate) across
   all clients: a bucket of its own, so a resend flood cannot `429` the page's checks. The chart
   refuses `confirmation.maxStoredConfirmations` below
-  `(pageGlobalRatePerMinute + resendGlobalRatePerMinute) × replicas × resultTtl`.
+  `(pageGlobalRatePerMinute + resendGlobalRatePerMinute) × replicas × resultTtl`; bursts are not
+  counted in that sizing, so a brief burst can exceed it, and the hard ResourceQuota is the backstop
+  (a `503`, never unbounded storage).
 
 A valid request, a duplicate (one request per email address while it exists, see
 [below](#one-request-per-email-address): the request's name is derived from it, so a second

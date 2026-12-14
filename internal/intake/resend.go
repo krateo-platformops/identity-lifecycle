@@ -32,7 +32,9 @@ const (
 // configBody is the config route's answer, built per request from the configured values.
 type configBody struct {
 	ConfirmationTTLSeconds int64 `json:"confirmationTtlSeconds"`
-	ResendIntervalSeconds  int64 `json:"resendIntervalSeconds"`
+	// ResendEnabled is false when the resend route is retracted; ResendIntervalSeconds is then omitted.
+	ResendEnabled         bool  `json:"resendEnabled"`
+	ResendIntervalSeconds int64 `json:"resendIntervalSeconds,omitempty"`
 }
 
 // config answers GET /request-access/api/v1/config: the settings the public
@@ -53,10 +55,11 @@ func (s *Server) config(w http.ResponseWriter, r *http.Request) {
 		s.reply(w, http.StatusNotFound, bodyNotFound)
 		return
 	}
-	b, _ := json.Marshal(configBody{
-		ConfirmationTTLSeconds: int64(s.cfg.ConfirmationTTL / time.Second),
-		ResendIntervalSeconds:  int64(s.cfg.ResendInterval / time.Second),
-	})
+	body := configBody{ConfirmationTTLSeconds: int64(s.cfg.ConfirmationTTL / time.Second), ResendEnabled: !s.cfg.ResendDisabled}
+	if body.ResendEnabled {
+		body.ResendIntervalSeconds = int64(s.cfg.ResendInterval / time.Second)
+	}
+	b, _ := json.Marshal(body)
 	s.reply(w, http.StatusOK, append(b, '\n'))
 }
 

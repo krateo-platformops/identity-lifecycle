@@ -330,6 +330,10 @@ accessRequest:
     # 429 the page's checks). Tickets count against confirmation.maxStoredConfirmations: the
     # render fails below (pageGlobalRatePerMinute + resendGlobalRatePerMinute) x replicas x
     # resultTtl. The per-request interval and budget are confirmation.resendInterval / maxResends.
+    # false retracts POST /request-access/api/v1/resend on its own (404, like an unknown route):
+    # the controller drops resend tickets, and GET /config reports "resendEnabled": false and
+    # omits resendIntervalSeconds. The request-access intake itself stays on.
+    resendEnabled: true
     resendRatePerMinute: 2
     resendBurst: 2
     resendGlobalRatePerMinute: 20

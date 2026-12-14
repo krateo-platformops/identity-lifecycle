@@ -161,7 +161,9 @@ type ConfirmationOptions struct {
 	ResultTTL time.Duration
 	// MaxResends is how many times one request's confirmation email may be
 	// re-sent; ResendInterval the least time between two.
-	MaxResends     int
+	MaxResends int
+	// ResendDisabled retracts the resend: tickets are dropped unacted on.
+	ResendDisabled bool
 	ResendInterval time.Duration
 	// RepeatNoticeDisabled turns off the email to an address that already has
 	// a request (on by default); RepeatNoticeWindow is the minimum time

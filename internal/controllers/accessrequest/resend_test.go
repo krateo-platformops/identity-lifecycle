@@ -498,3 +498,85 @@ func TestResendRechecksPendingOnAConflictRetry(t *testing.T) {
 		t.Fatalf("nothing written: %+v", s.Status)
 	}
 }
+
+// R1: with the original link expired and a resent one live, a resend never
+// overwrites the only live link: the live one becomes the current link
+// first, so a failed resend mail (or a stranger's resend) leaves it working.
+func TestResendNeverOverwritesTheOnlyLiveLink(t *testing.T) {
+	h := newSubHarness(t)
+	h.emailed()
+	h.now = h.now.Add(DefaultConfirmationTTL - 10*time.Minute)
+	h.resend()
+	_, second := tokenOf(t, h.mail)
+	h.now = h.now.Add(11 * time.Minute) // the original expired; the resent link is the only live one
+	h.mail.fail = true
+	h.resend() // the gate allows it (interval passed); its mail fails
+	s, _ := h.sub()
+	if s.Status.TokenHash != hashOf(second) || s.Status.NextTokenHash == "" || s.Status.Resends != 2 {
+		t.Fatalf("the live link was promoted before the new next was written: %+v", s.Status)
+	}
+	if got := h.check(second, "ada"); got != accessrequestv1alpha1.ResultAvailable {
+		t.Fatalf("the previously-next link after a failed resend: %s", got)
+	}
+	if got := h.submit(second, "ada"); got != accessrequestv1alpha1.ResultFiled {
+		t.Fatalf("and it files: %s", got)
+	}
+}
+
+// R3: a link retired by a promotion or a clearing is answered Expired, but
+// is not counted as a wrong token.
+func TestRetiredLinksAreNotCountedAsMismatches(t *testing.T) {
+	h := newSubHarness(t)
+	old := h.emailed()
+	h.now = h.now.Add(time.Minute)
+	h.resend()
+	_, fresh := tokenOf(t, h.mail)
+	h.check(fresh, "ada") // promoted: old is retired
+	if got := h.check(old, "ada"); got != accessrequestv1alpha1.ResultExpired {
+		t.Fatalf("retired link: %s", got)
+	}
+	h.now = h.now.Add(DefaultResendInterval)
+	h.resend()
+	_, third := tokenOf(t, h.mail)
+	h.check(fresh, "ada") // the current link used: the resent one is cleared and retired
+	if got := h.check(third, "ada"); got != accessrequestv1alpha1.ResultExpired {
+		t.Fatalf("cleared link: %s", got)
+	}
+	if s, _ := h.sub(); s.Status.Failures != 0 {
+		t.Fatalf("retired links are not mismatches, got %d", s.Status.Failures)
+	}
+	if got := h.check("wrong-token-"+strings.Repeat("x", 3), "ada"); got != accessrequestv1alpha1.ResultExpired {
+		t.Fatal("a wrong token is still expired")
+	}
+	if s, _ := h.sub(); s.Status.Failures != 1 {
+		t.Fatalf("a wrong token is still counted, got %d", s.Status.Failures)
+	}
+}
+
+// R4: a resend keeps the first send's time.
+func TestResendKeepsTheFirstEmailSentAt(t *testing.T) {
+	h := newSubHarness(t)
+	h.emailed()
+	first, _ := h.sub()
+	h.now = h.now.Add(time.Hour)
+	h.resend()
+	s, _ := h.sub()
+	if !s.Status.EmailSentAt.Equal(first.Status.EmailSentAt) || s.Status.LastResendAt == nil {
+		t.Fatalf("emailSentAt %v -> %v", first.Status.EmailSentAt, s.Status.EmailSentAt)
+	}
+}
+
+// With resend retracted the controller ignores its tickets: deleted, nothing sent or written.
+func TestResendDisabledIgnoresTickets(t *testing.T) {
+	h := newSubHarness(t)
+	h.emailed()
+	h.now = h.now.Add(time.Minute)
+	h.rr.opts.ResendDisabled = true
+	h.resend() // reconciles and asserts the ticket is gone
+	if n := len(h.mail.all()); n != 1 {
+		t.Fatalf("nothing sent, got %d mails", n)
+	}
+	if s, _ := h.sub(); s.Status.Resends != 0 || s.Status.NextTokenHash != "" {
+		t.Fatalf("nothing written: %+v", s.Status)
+	}
+}
