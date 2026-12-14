@@ -949,6 +949,29 @@ waitFor 90 sh -c "[ \"\$(kubectl -n $NS get accessrequest $RPG -o jsonpath='{.st
 expect "$(ar "$RPG" '{.status.decidedBy}')" "e2e-admin" "status.decidedBy from the stamp (page body)"
 expect "$(kcusers e2epg)" 1 "the page-approved request has its Keycloak user"
 
+step "11c. a decider deletes only a Rejected request (the decided-by policy's DELETE rule)"
+# e2e-decider is in the decider group admins and bound to nothing else, so only the chart's grant applies;
+# the refusal below is Kyverno's (RBAC allows the delete), not an RBAC denial.
+DEC=(--as e2e-decider --as-group admins)
+MSG='a decider deletes only a Rejected AccessRequest'
+file pend@e2e.example.invalid e2epend
+RPEND=$(arname pend@e2e.example.invalid)
+expect "$(ar "$RPEND" '{.spec.decision}')" "Pending" "the control request is Pending"
+out=$(kubectl -n $NS "${DEC[@]}" delete accessrequest "$RPEND" --wait=false 2>&1) \
+  && fail "a decider deleted a Pending request" || { grep -q "$MSG" <<<"$out" && pass "Kyverno refuses a decider's delete of a Pending request" || fail "Pending delete: $out"; }
+expect "$(ar "$RPEND" '{.spec.decision}')" "Pending" "the Pending request is still there"
+out=$(kubectl -n $NS "${DEC[@]}" delete accessrequest "$RPG" --wait=false 2>&1) \
+  && fail "a decider deleted an Approved request" || { grep -q "$MSG" <<<"$out" && pass "Kyverno refuses a decider's delete of an Approved request" || fail "Approved delete: $out"; }
+expect "$(ar "$RPG" '{.spec.decision}')" "Approved" "the Approved request is still there"
+RREJ=$(arname rej@e2e.example.invalid)
+kubectl -n $NS "${DEC[@]}" delete accessrequest "$RREJ" --wait=false >/dev/null \
+  && pass "a decider may delete a Rejected request" || fail "a decider's delete of a Rejected request was refused"
+waitFor 60 sh -c "! kubectl -n $NS get accessrequest $RREJ >/dev/null 2>&1" && pass "the Rejected request is gone" || fail "Rejected request still present: $(ar "$RREJ" '{.metadata.finalizers}')"
+# Positive control: deleting it freed the one-request-per-email guard, so the same email files a new request.
+file rej@e2e.example.invalid e2erej
+expect "$(ar "$RREJ" '{.spec.decision}')" "Pending" "the same email files a new request after the Rejected one is deleted"
+kubectl -n $NS delete accessrequest "$RPEND" "$RREJ" --wait=false >/dev/null 2>&1 || true
+
 step "12. deletion keeps the Keycloak user"
 kubectl -n $NS --as e2e-admin delete accessrequest "$R" --wait=false >/dev/null
 waitFor 60 sh -c "! kubectl -n $NS get accessrequest $R >/dev/null 2>&1" && pass "the request is gone (finalizer released)" || fail "request still present: $(ar "$R" '{.metadata.finalizers}')"

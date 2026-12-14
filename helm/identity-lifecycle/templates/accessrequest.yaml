@@ -240,13 +240,14 @@ spec:
     resourceRules:
       - apiGroups: ["identity.krateo.io"]
         apiVersions: ["v1alpha1"]
-        operations: ["CREATE", "UPDATE"]
+        operations: ["CREATE", "UPDATE"{{ if or .deciders.groups .deciders.users }}, "DELETE"{{ end }}]
         resources: ["accessrequests"]
   variables:
+    # object is null on DELETE: every read of it is guarded; oldObject is read on UPDATE and DELETE.
     - name: ann
-      expression: "has(object.metadata.annotations) ? object.metadata.annotations : {}"
+      expression: "request.operation != 'DELETE' && has(object.metadata.annotations) ? object.metadata.annotations : {}"
     - name: oldAnn
-      expression: "request.operation == 'UPDATE' && has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}"
+      expression: "request.operation in ['UPDATE', 'DELETE'] && has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}"
     - name: by
       expression: "'access.krateo.io/decided-by' in variables.ann ? variables.ann['access.krateo.io/decided-by'] : ''"
     - name: value
@@ -256,18 +257,18 @@ spec:
     - name: oldValue
       expression: "'access.krateo.io/decided-value' in variables.oldAnn ? variables.oldAnn['access.krateo.io/decided-value'] : ''"
     - name: decision
-      expression: "has(object.spec.decision) ? object.spec.decision : 'Pending'"
+      expression: "request.operation != 'DELETE' && has(object.spec.decision) ? object.spec.decision : 'Pending'"
     - name: oldDecision
-      expression: "request.operation == 'UPDATE' && has(oldObject.spec.decision) ? oldObject.spec.decision : 'Pending'"
+      expression: "request.operation in ['UPDATE', 'DELETE'] && has(oldObject.spec.decision) ? oldObject.spec.decision : 'Pending'"
     # Who may decide: members of the decider groups, or the listed users; never a ServiceAccount.
     - name: deciderGroups
       expression: {{ toJson .deciders.groups | quote }}
     - name: deciderUsers
       expression: {{ toJson .deciders.users | quote }}
     - name: choice
-      expression: "has(object.spec.priorTrialChoice) ? object.spec.priorTrialChoice : ''"
+      expression: "request.operation != 'DELETE' && has(object.spec.priorTrialChoice) ? object.spec.priorTrialChoice : ''"
     - name: oldChoice
-      expression: "request.operation == 'UPDATE' && has(oldObject.spec.priorTrialChoice) ? oldObject.spec.priorTrialChoice : ''"
+      expression: "request.operation in ['UPDATE', 'DELETE'] && has(oldObject.spec.priorTrialChoice) ? oldObject.spec.priorTrialChoice : ''"
     - name: decisionChanged
       expression: "variables.decision != variables.oldDecision || variables.choice != variables.oldChoice"
     - name: isDecider
@@ -295,10 +296,15 @@ spec:
         (variables.by == variables.oldBy && variables.value == variables.oldValue)
       message: "access.krateo.io/decided-by and decided-value change only with the decision (or its spec.priorTrialChoice)"
 {{- if or .deciders.groups .deciders.users }}
+    # A decider deletes only a Rejected request (Reopen / Delete): deleting a Pending one would be a silent
+    # rejection that skips the decided-by audit, and deleting an Approved one would erase the approval record
+    # and free the one-request-per-email guard. Anyone else (a ServiceAccount, the controller) is not isDecider.
+    - expression: "request.operation != 'DELETE' || !variables.isDecider || variables.oldDecision == 'Rejected'"
+      message: "a decider deletes only a Rejected AccessRequest (reopen); Pending and Approved requests are decided, not deleted"
 ---
 # The right to decide, from the same list the NamespacedValidatingPolicy above restricts the
 # decision to, so the permission and the restriction cannot drift. In the requests' one
-# namespace; patch/update, plus delete on accessrequests alone (no create, no status, no submissions). A
+# namespace; patch/update, plus delete on accessrequests alone, and only of a Rejected request (the policy above refuses a decider's delete of any other) (no create, no status, no submissions). A
 # ServiceAccount still never decides: Kyverno refuses it whatever this grants. With no
 # deciders neither object is rendered (Kyverno then lets nobody decide).
 apiVersion: rbac.authorization.k8s.io/v1
