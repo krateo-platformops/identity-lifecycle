@@ -543,7 +543,14 @@ expect "$(curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/j
 IL_CHART="$W/identity-lifecycle"; IL_ARGS=()
 [ -z "${UPGRADE_FROM:-}" ] || { IL_CHART=oci://ghcr.io/krateo-platformops/charts/identity-lifecycle
   IL_ARGS=(--version "$UPGRADE_FROM" --set image.repository=ghcr.io/krateo-platformops/identity-lifecycle --set "image.tag=$UPGRADE_FROM@$UPGRADE_FROM_IMAGE_DIGEST"); }
-helm install il "$IL_CHART" ${IL_ARGS[@]+"${IL_ARGS[@]}"} -n krateo-system -f "$W/values.yaml" --wait --timeout 5m > "$W/il.log" 2>&1 \
+# The released chart's values schema is closed and does not know this tree's resend keys: the release
+# under upgrade is installed without them (the upgrade then applies the full values file).
+INSTALL_VALUES="$W/values.yaml"
+if [ -n "${UPGRADE_FROM:-}" ]; then
+  grep -vE '^ +(resendInterval|resendRatePerMinute|resendBurst|resendGlobalRatePerMinute):|^ +# The resend' "$W/values.yaml" > "$W/values-released.yaml"
+  INSTALL_VALUES="$W/values-released.yaml"
+fi
+helm install il "$IL_CHART" ${IL_ARGS[@]+"${IL_ARGS[@]}"} -n krateo-system -f "$INSTALL_VALUES" --wait --timeout 5m > "$W/il.log" 2>&1 \
   && pass "chart installed" || { fail "chart install"; cat "$W/il.log"; diagnose; exit 1; }
 if [ -z "${UPGRADE_FROM:-}" ]; then
 expect "$(kubectl -n krateo-system get deploy identity-lifecycle-controller -o jsonpath='{.spec.template.spec.containers[0].image}')" "$IMAGE" "controller runs the pinned image"
@@ -912,7 +919,7 @@ expect "$(ask username-checks "$LSUB" "$LTOK" e2ewrong)/$(ask confirmations "$LS
 step "10d. the config route serves the one ttl; a resend adds a second link and leaks nothing"
 # The lifetime the public pages show is the controller's own confirmation.ttl (4m here), not a copy.
 expect "$(curl -s -o "$W/cfg" -w '%{http_code}' "$PAGE/config")/$(jq -r .confirmationTtlSeconds "$W/cfg")" "200/240" "GET /config serves confirmation.ttl (4m) in seconds"
-expect "$(kubectl -n krateo-system get deploy identity-lifecycle -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="IDENTITY_LIFECYCLE_AR_CONFIRM_TTL")].value}')" \
+expect "$(kubectl -n krateo-system get deploy identity-lifecycle-controller -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="IDENTITY_LIFECYCLE_AR_CONFIRM_TTL")].value}')" \
   "$(kubectl -n krateo-system get deploy identity-lifecycle-intake -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="IDENTITY_LIFECYCLE_INTAKE_CONFIRMATION_TTL")].value}')" "the controller and the intake are given the same ttl value"
 expect "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' "$PAGE/config")" 405 "the config route answers GET only"
 resend_post() { curl -s -o "$W/rresp" -w '%{http_code}' -H 'Content-Type: application/json' -d "$(jq -nc --arg e "$1" '{email:$e}')" "$PAGE/resend"; }
