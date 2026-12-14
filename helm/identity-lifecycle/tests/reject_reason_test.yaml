@@ -57,7 +57,12 @@ tests:
           path: spec.variables
           content:
             name: reason
-            expression: "has(object.spec.rejectReason) ? object.spec.rejectReason : ''"
+            expression: "request.operation != 'DELETE' && has(object.spec.rejectReason) ? object.spec.rejectReason : ''"
+      - contains:
+          path: spec.variables
+          content:
+            name: oldReason
+            expression: "request.operation in ['UPDATE', 'DELETE'] && has(oldObject.spec.rejectReason) ? oldObject.spec.rejectReason : ''"
 
   - it: the rejection email and its reason are off by default
     template: templates/deployment.yaml
