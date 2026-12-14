@@ -93,10 +93,6 @@ Required values fail the render when the controller is enabled without them.
 {{- end }}
 - name: IDENTITY_LIFECYCLE_AR_REPEAT_NOTICE_WINDOW
   value: {{ .repeatNotice.window | quote }}
-- name: IDENTITY_LIFECYCLE_AR_REJECTION_NOTIFY
-  value: {{ .rejection.notify | quote }}
-- name: IDENTITY_LIFECYCLE_AR_REJECTION_INCLUDE_REASON
-  value: {{ .rejection.includeReason | quote }}
 - name: IDENTITY_LIFECYCLE_AR_CONFLICT_RETRY_BASE
   value: {{ .conflictRetry.backoffBase | quote }}
 - name: IDENTITY_LIFECYCLE_AR_CONFLICT_RETRY_MAX

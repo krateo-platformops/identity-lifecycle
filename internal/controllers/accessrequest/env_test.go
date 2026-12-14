@@ -122,7 +122,7 @@ func TestRepeatNoticeEnv(t *testing.T) {
 	}
 }
 
-func TestRejectionAndConflictRetryEnv(t *testing.T) {
+func TestConflictRetryEnv(t *testing.T) {
 	for k, v := range map[string]string{
 		"ENABLED": "true", "KEYCLOAK_URL": "https://kc.example.com", "KEYCLOAK_REALM": "r", "KEYCLOAK_CLIENT_ID": "c",
 		"KEYCLOAK_ISSUER": "https://kc.example.com/realms/r", "KEYCLOAK_SECRET_FILE": "/s", "AUTHN_URL": "http://authn:8090",
@@ -135,21 +135,15 @@ func TestRejectionAndConflictRetryEnv(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if o.Rejection.Notify || o.Rejection.IncludeReason {
-		t.Fatalf("the rejection email and its reason are off by default: %+v", o.Rejection)
-	}
 	if c := o.ConflictRetry; c.BackoffBase != 30*time.Second || c.BackoffMax != 10*time.Minute || c.MaxAttempts != 8 {
 		t.Fatalf("conflict retry defaults 30s / 10m / 8: %+v", c)
 	}
 
-	t.Setenv(arEnv+"REJECTION_NOTIFY", "true")
-	t.Setenv(arEnv+"REJECTION_INCLUDE_REASON", "true")
 	t.Setenv(arEnv+"CONFLICT_RETRY_BASE", "5s")
 	t.Setenv(arEnv+"CONFLICT_RETRY_MAX", "1m")
 	t.Setenv(arEnv+"CONFLICT_RETRY_ATTEMPTS", "3")
 	o, err = OptionsFromEnv()
-	if err != nil || !o.Rejection.Notify || !o.Rejection.IncludeReason ||
-		o.ConflictRetry.BackoffBase != 5*time.Second || o.ConflictRetry.BackoffMax != time.Minute || o.ConflictRetry.MaxAttempts != 3 {
+	if err != nil || o.ConflictRetry.BackoffBase != 5*time.Second || o.ConflictRetry.BackoffMax != time.Minute || o.ConflictRetry.MaxAttempts != 3 {
 		t.Fatalf("settings read: %+v %v", o, err)
 	}
 

@@ -1,11 +1,9 @@
 # spec.rejectReason: the decided-by validating policy refuses it on a create, on any decision but
-# Rejected, from a non-decider, and as a change without a decision change; accessRequest.rejection
-# turns the requester's rejection email (and its reason) on, both off by default. The CEL itself
-# is evaluated by internal/chartpolicy; these are the rendered shapes.
+# Rejected, from a non-decider, and as a change without a decision change. The CEL itself is
+# evaluated by internal/chartpolicy; these are the rendered shapes.
 suite: accessRequest rejection reason
 templates:
   - templates/accessrequest.yaml
-  - templates/deployment.yaml
 release:
   name: il
   namespace: krateo-system
@@ -63,40 +61,3 @@ tests:
           content:
             name: oldReason
             expression: "request.operation in ['UPDATE', 'DELETE'] && has(oldObject.spec.rejectReason) ? oldObject.spec.rejectReason : ''"
-
-  - it: the rejection email and its reason are off by default
-    template: templates/deployment.yaml
-    asserts:
-      - contains:
-          path: spec.template.spec.containers[0].env
-          content: {name: IDENTITY_LIFECYCLE_AR_REJECTION_NOTIFY, value: "false"}
-      - contains:
-          path: spec.template.spec.containers[0].env
-          content: {name: IDENTITY_LIFECYCLE_AR_REJECTION_INCLUDE_REASON, value: "false"}
-
-  - it: the rejection email and its reason can be turned on
-    template: templates/deployment.yaml
-    set:
-      accessRequest.rejection.notify: true
-      accessRequest.rejection.includeReason: true
-    asserts:
-      - contains:
-          path: spec.template.spec.containers[0].env
-          content: {name: IDENTITY_LIFECYCLE_AR_REJECTION_NOTIFY, value: "true"}
-      - contains:
-          path: spec.template.spec.containers[0].env
-          content: {name: IDENTITY_LIFECYCLE_AR_REJECTION_INCLUDE_REASON, value: "true"}
-
-  - it: refuses a non-boolean includeReason (schema)
-    template: templates/deployment.yaml
-    set:
-      accessRequest.rejection.includeReason: "yes please"
-    asserts:
-      - failedTemplate: {}
-
-  - it: refuses an unknown rejection key (schema)
-    template: templates/deployment.yaml
-    set:
-      accessRequest.rejection.subjectLine: "x"
-    asserts:
-      - failedTemplate: {}

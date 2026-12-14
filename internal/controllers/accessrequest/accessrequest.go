@@ -187,7 +187,6 @@ type connector struct {
 	now      func() time.Time
 	emails   *emailFailures
 	cap      *capWatch
-	mailer   mail.Sender
 	jitter   func() float64 // nil: math/rand (tests fix it)
 
 	// newGateway, hubspot and names are replaced by tests.
@@ -216,7 +215,6 @@ func newConnector(kube client.Client, reader client.Reader, opts option.AccessRe
 		newGateway: func(o idp.KeycloakOpts) idp.AccessGateway { return idp.NewKeycloak(o) },
 		names:      authn.New(authn.Config{URL: opts.Authn.URL, TokenFile: opts.Authn.TokenFile, CAFile: opts.Authn.CAFile}),
 	}
-	c.mailer = mail.New(opts.Confirmation.Mail)
 	if opts.HubSpot != nil {
 		c.hubspot = hubspot.New(opts.HubSpot.Config)
 	}
@@ -248,7 +246,6 @@ func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconcile
 		cap:        c.cap,
 		tracer:     c.tracer,
 		now:        c.now,
-		mailer:     c.mailer,
 		jitter:     c.jitter,
 	}, nil
 }
@@ -284,8 +281,6 @@ type plan struct {
 	createUser bool
 	join       bool
 	email      bool
-	// reject is the rejection email, due once per request.
-	reject bool
 	// resend is the access.krateo.io/resend value this email answers.
 	resend  string
 	hubspot bool
@@ -311,7 +306,6 @@ type external struct {
 	now        func() time.Time
 	emails     *emailFailures
 	cap        *capWatch
-	mailer     mail.Sender
 	jitter     func() float64
 
 	plan plan
@@ -373,7 +367,6 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 		attribute(cr, stamp, now)
 		st.Phase = accessrequestv1alpha1.PhaseRejected
 		st.RejectReason = cr.Spec.RejectReason
-		e.plan.reject = e.opts.Rejection.Notify && st.RejectionNotifiedAt == nil && e.mailer != nil
 		msg := "rejected; nothing was written to the identity provider"
 		if st.KeycloakUserID != "" {
 			msg = "rejected after an approval: the identity-provider user created then is kept (deprovision it with a UserLifecycle)"
@@ -415,7 +408,7 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 		// status; an Update pass writes the observation back.
 		return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: false}, nil
 	}
-	if !e.plan.keycloak() && !e.plan.hubspot && !e.plan.reject {
+	if !e.plan.keycloak() && !e.plan.hubspot {
 		reason := auditing.ReasonUnchanged
 		if ready.Status != metav1.ConditionTrue {
 			reason = auditing.ReasonWaiting
@@ -620,11 +613,6 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 	}
 	if p.email {
 		if err := e.sendEmail(ctx, cr, p.resend); err != nil {
-			return err
-		}
-	}
-	if p.reject {
-		if err := e.sendRejection(ctx, cr); err != nil {
 			return err
 		}
 	}

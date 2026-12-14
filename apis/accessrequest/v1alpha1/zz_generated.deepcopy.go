@@ -189,10 +189,6 @@ func (in *AccessRequestStatus) DeepCopyInto(out *AccessRequestStatus) {
 		in, out := &in.DecidedAt, &out.DecidedAt
 		*out = (*in).DeepCopy()
 	}
-	if in.RejectionNotifiedAt != nil {
-		in, out := &in.RejectionNotifiedAt, &out.RejectionNotifiedAt
-		*out = (*in).DeepCopy()
-	}
 	if in.Conflict != nil {
 		in, out := &in.Conflict, &out.Conflict
 		*out = new(ConflictStatus)

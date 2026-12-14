@@ -91,8 +91,7 @@
 #     for depth (403 DelegationTooDeep);
 #   - deleting a request removes it and keeps the Keycloak user, and sends nothing; deleting a Rejected one
 #     changes nothing in Keycloak, and frees its address to file again (while a request exists its address is held);
-#   - a decider may reject with a reason (spec.rejectReason, status.rejectReason, in the rejection email as
-#     escaped text); admission refuses it on a create, on an approval, from a non-decider, over 500 characters, and
+#   - a decider may reject with a reason (spec.rejectReason, status.rejectReason; never emailed); admission refuses it on a create, on an approval, from a non-decider, over 500 characters, and
 #     as a change without a decision change;
 #   - a Conflict is re-checked on a bounded backoff and, exhausted, is Ready ConflictRetriesExhausted with one Event,
 #     and still provisions once the name is freed;
@@ -190,11 +189,6 @@ mails() { curl -sf "$MP/api/v1/search?query=to:%22$1%22" | jq -r '.messages_coun
 CONFIRM_SUBJECT="Confirm your Krateo access request"
 # Keycloak's mails to an address (the set-password email), the confirmation left out.
 kcmails() { curl -sf "$MP/api/v1/search?query=to:%22$1%22&limit=200" | jq -r --arg c "$CONFIRM_SUBJECT" '[.messages[] | select(.Subject != $c)] | length'; }
-# mail_of <address>: the newest message to the address that is not a confirmation, as Mailpit's JSON.
-mail_of() {
-  local id; id=$(curl -sf "$MP/api/v1/search?query=to:%22$1%22&limit=200" | jq -r --arg c "$CONFIRM_SUBJECT" '[.messages[] | select(.Subject != $c)] | .[0].ID // ""')
-  [ -n "$id" ] && curl -sf "$MP/api/v1/message/$id"
-}
 confmails() { curl -sf "$MP/api/v1/search?query=to:%22$1%22&limit=200" | jq -r --arg c "$CONFIRM_SUBJECT" '[.messages[] | select(.Subject == $c)] | length'; }
 
 step "2. Keycloak ($KC_IMAGE) in namespace idp"
@@ -460,8 +454,6 @@ accessRequest:
     host: mailpit.mail.svc.cluster.local
     port: 1025
     mailbox: noreply@e2e.example.invalid
-  # The rejection email and its reason are ON here (both default off): steps 11 and 11c prove them.
-  rejection: {notify: true, includeReason: true}
   # A Conflict is re-checked on a short bounded backoff, so step 10b0 sees it exhausted.
   conflictRetry: {backoffBase: 2s, backoffMax: 4s, maxAttempts: 3}
   # HubSpot on, but unreachable and without its token: it must never block a request.
@@ -600,13 +592,15 @@ expect "$(sar delete widgets.templates.krateo.io tables e2e-admin admins)" no "a
 expect "$(sar get widgets.templates.krateo.io tabs e2e-admin admins)" no "with agent client requests off, a decider may NOT read tabs (only the Agent clients tab uses them)"
 # The Access requests page redesign (identity-lifecycle#90): the review drawer, People search and status filter.
 # e2e-decider/e2e-stranger are bound to nothing but the chart's group binding, so the answers are the chart's own.
-for r in descriptions alerts inputs segmenteds; do
+for r in descriptions alerts inputs segmenteds forms; do
   for v in get list watch; do
     expect "$(sar $v widgets.templates.krateo.io $r e2e-decider admins)" yes "a decider may $v $r"
   done
   expect "$(sar get widgets.templates.krateo.io $r e2e-stranger)" no "a non-decider may NOT get $r"
   expect "$(sar delete widgets.templates.krateo.io $r e2e-decider admins)" no "a decider may NOT delete $r (read only)"
 done
+# The Reject action is a Form (the reason is typed there): readable, never created or deleted by a decider.
+expect "$(sar create widgets.templates.krateo.io forms e2e-decider admins)" no "a decider may NOT create forms (read only)"
 expect "$(sar delete identity.krateo.io accessrequests e2e-decider admins)" yes "a decider may delete accessrequests (Reopen / Delete)"
 expect "$(sar delete identity.krateo.io accessrequests e2e-stranger)" no "a non-decider may NOT delete accessrequests"
 expect "$(sar create identity.krateo.io accessrequests e2e-decider admins)" no "a decider may NOT create accessrequests"
@@ -965,11 +959,7 @@ file rej@e2e.example.invalid e2erej
 decide "$(arname rej@e2e.example.invalid)" Rejected >/dev/null
 waitFor 60 sh -c "[ \"\$(kubectl -n $NS get accessrequest $(arname rej@e2e.example.invalid) -o jsonpath='{.status.phase}')\" = Rejected ]" \
   && pass "Rejected" || fail "reject: $(ar "$(arname rej@e2e.example.invalid)" '{.status.phase}')"
-# rejection.notify is on in this fixture: the one email is the rejection email, with no reason (none was given).
-waitFor 60 sh -c "[ \"\$(kcmails rej@e2e.example.invalid)\" = 1 ]" || true
-expect "$(kcusers e2erej)/$(kcmails rej@e2e.example.invalid)" "0/1" "a rejection writes nothing to Keycloak (no user); its only email is the rejection email"
-expect "$(mail_of rej@e2e.example.invalid | jq -r '.Subject')" "Your Krateo access request was not approved" "the rejection email's subject"
-expect "$(mail_of rej@e2e.example.invalid | jq -r '.Text' | grep -c 'Reason given')" 0 "no reason was given: the email has no reason line"
+expect "$(kcusers e2erej)/$(kcmails rej@e2e.example.invalid)" "0/0" "a rejection writes nothing to Keycloak and sends nothing"
 expect "$(ar "$(arname rej@e2e.example.invalid)" '{.status.rejectReason}')" "" "status.rejectReason is empty without a reason"
 
 step "11b. the portal page's decision body: admitted for a decider, stamped like any approval"
@@ -1010,7 +1000,7 @@ file rej@e2e.example.invalid e2erej
 expect "$(ar "$RREJ" '{.spec.decision}')" "Pending" "the same email files a new request after the Rejected one is deleted"
 kubectl -n $NS delete accessrequest "$RPEND" "$RREJ" --wait=false >/dev/null 2>&1 || true
 
-step "11d. the reject reason: admission, status, the email as text"
+step "11d. the reject reason: admission and status"
 # One decider rejects with a reason (markup and an ampersand, to see it escaped); the policy refuses the
 # reason on a create, on an approval, from a non-decider, and as a change without a decision change.
 RR1=rr1@e2e.example.invalid; RR2=rr2@e2e.example.invalid
@@ -1055,16 +1045,8 @@ grep -q 'changes only in the update that changes spec.decision' <<<"$out" && pas
 out=$(kubectl -n $NS "${ADMIN[@]}" patch accessrequest "$A1" --type merge -p '{"spec":{"rejectReason":null}}' 2>&1)
 grep -q 'changes only in the update that changes spec.decision' <<<"$out" && pass "a reason cannot be removed without a decision change" || fail "late removal: $out"
 expect "$(ar "$A1" '{.spec.rejectReason}')" "$REASON" "the reason is as the decider set it"
-waitFor 60 sh -c "[ \"\$(kcmails $RR1)\" = 1 ]" && pass "one rejection email" || fail "rejection email count: $(kcmails $RR1)"
-MSG=$(mail_of $RR1)
-expect "$(jq -r '.Subject' <<<"$MSG")" "Your Krateo access request was not approved" "rejection email subject"
-expect "$(jq -r '.Text' <<<"$MSG" | grep -cF "$REASON")" 1 "the text part carries the reason verbatim"
-HTMLBODY=$(jq -r '.HTML' <<<"$MSG")
-expect "$(grep -cF '<b>here</b>' <<<"$HTMLBODY")" 0 "the HTML part does not carry the reason as markup"
-expect "$(grep -cF '&lt;b&gt;here&lt;/b&gt;' <<<"$HTMLBODY")" 1 "the HTML part carries the reason as escaped text"
 expect "$(kcusers e2err1)" 0 "a rejection with a reason writes nothing to Keycloak"
-sleep 20 # more than a poll (15s): the email is sent once
-expect "$(kcmails $RR1)" 1 "still one rejection email after further polls"
+expect "$(kcmails $RR1)" 0 "the reason is shown to deciders only: a rejected request gets no email"
 kubectl -n $NS "${ADMIN[@]}" patch accessrequest "$A2" --type merge -p '{"spec":{"decision":"Rejected"}}' >/dev/null && pass "a rejection without a reason is admitted"
 waitFor 60 sh -c "[ \"\$(kubectl -n $NS get accessrequest $A2 -o jsonpath='{.status.phase}')\" = Rejected ]" && pass "rr2 Rejected" || fail "rr2 phase"
 out=$(kubectl -n $NS "${ADMIN[@]}" patch accessrequest "$A2" --type merge -p '{"spec":{"rejectReason":"added afterwards"}}' 2>&1)
@@ -1078,6 +1060,7 @@ waitFor 60 sh -c "! kubectl -n $NS get accessrequest $R >/dev/null 2>&1" && pass
 expect "$(kcuser e2eada)" "$ID" "the Keycloak user is kept"
 expect "$(kcmails $E_ADA)" "$ADA_MAILS" "deleting an approved request sent no email"
 
+# (rr1 carries a reason: a decider's DELETE of a Rejected request with a rejectReason is admitted, below.)
 step "12a. deleting a Rejected request: finalizer released, no Keycloak call, and the address files again"
 USERS_BEFORE=$(A "$KC/admin/realms/krateo/users?max=500" | jq -r 'length')
 MAILS_BEFORE=$(kcmails $RR1)

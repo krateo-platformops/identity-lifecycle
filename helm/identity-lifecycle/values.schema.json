@@ -699,18 +699,6 @@
             }
           }
         },
-        "rejection": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "notify": {
-              "type": "boolean"
-            },
-            "includeReason": {
-              "type": "boolean"
-            }
-          }
-        },
         "conflictRetry": {
           "type": "object",
           "additionalProperties": false,

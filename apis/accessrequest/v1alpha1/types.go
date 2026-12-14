@@ -370,10 +370,6 @@ type AccessRequestStatus struct {
 	// and attributed; empty otherwise. Shown where Decided is shown.
 	RejectReason string `json:"rejectReason,omitempty"`
 
-	// RejectionNotifiedAt: when the rejection email was handed to the mail
-	// server (only with accessRequest.rejection.notify).
-	RejectionNotifiedAt *metav1.Time `json:"rejectionNotifiedAt,omitempty"`
-
 	// Conflict: the bounded retry of a Conflict (a username that is taken),
 	// present while the phase is Conflict.
 	Conflict *ConflictStatus `json:"conflict,omitempty"`

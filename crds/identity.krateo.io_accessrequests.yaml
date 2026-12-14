@@ -379,12 +379,6 @@ spec:
                   RejectReason: spec.rejectReason, copied while the request is Rejected
                   and attributed; empty otherwise. Shown where Decided is shown.
                 type: string
-              rejectionNotifiedAt:
-                description: |-
-                  RejectionNotifiedAt: when the rejection email was handed to the mail
-                  server (only with accessRequest.rejection.notify).
-                format: date-time
-                type: string
             type: object
         required:
         - spec

@@ -30,13 +30,7 @@ The controller copies it to `status.rejectReason` while the request is `Rejected
 is attributed (stamped), so a client shows it where it shows Decided; an unattributed rejection is
 not acted on and shows no reason.
 
-**The email.** A rejected request is not emailed by default. `accessRequest.rejection.notify: true`
-sends the requester one email per request (`status.rejectionNotifiedAt` records it; it is claimed
-before the send, so a crash can lose the email but never repeat it, and a failed send is retried
-with backoff). `accessRequest.rejection.includeReason: true` adds the reason to it. The reason is
-rendered as text only: HTML-escaped in the HTML part, verbatim in the plain-text part, never as
-markup. With `includeReason` off the email says only that the request was not approved.
-`includeReason` has no effect without `notify`. Each send is one `email.rejection` audit record.
+**Not sent to the requester.** A rejected request gets no email (documented behaviour), so the reason is shown to deciders in the portal and never reaches the requester. An optional rejection email, mentioned in the issue, is intentionally not implemented.
 
 ## The Conflict state and its retry
 
@@ -116,8 +110,7 @@ do (the controller treats any deletion the same way, whoever makes it):
   approval stays; deprovision it with a `UserLifecycle`. If the address had been approved, a new
   request for the same username is a `Conflict` on that user (the controller never adopts a user
   that this request did not create).
-- send any email, to the requester or anyone else (including the rejection email: that is sent on
-  the decision, not the deletion).
+- send any email, to the requester or anyone else.
 - change the HubSpot contact, if the copy is on: it keeps the last access value it was given.
 - keep the decision's record: afterwards the rejection or approval survives only in your
   apiserver audit log and, where it is on, HubSpot.

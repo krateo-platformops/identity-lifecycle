@@ -68,10 +68,6 @@ func OptionsFromEnv() (*option.AccessRequestOptions, error) {
 	o.Confirmation.RepeatNoticeDisabled = !env.Bool(arEnv+"REPEAT_NOTICE_ENABLED", true)
 	o.Confirmation.RepeatNoticeWindow = env.Duration(arEnv+"REPEAT_NOTICE_WINDOW", DefaultRepeatNoticeWindow)
 	o.Confirmation.RepeatNoticeSignInURL = env.String(arEnv+"REPEAT_NOTICE_SIGN_IN_URL", "")
-	o.Rejection = option.RejectionOptions{
-		Notify:        env.Bool(arEnv+"REJECTION_NOTIFY", false),
-		IncludeReason: env.Bool(arEnv+"REJECTION_INCLUDE_REASON", false),
-	}
 	o.ConflictRetry = option.ConflictRetryOptions{
 		BackoffBase: env.Duration(arEnv+"CONFLICT_RETRY_BASE", DefaultConflictBackoffBase),
 		BackoffMax:  env.Duration(arEnv+"CONFLICT_RETRY_MAX", DefaultConflictBackoffMax),

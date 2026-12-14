@@ -334,8 +334,8 @@ rules:
     resources: ["accessrequests"{{ if (($.Values.agentClientRequests).enabled) }}, "agentclientrequests"{{ end }}]
     verbs: ["get", "list", "watch", "patch", "update"]
   # delete on accessrequests ONLY (not agentclientrequests): the page's Reopen / Delete actions.
-  # Neither policy above matches DELETE (they match CREATE/UPDATE), and the installer's gated
-  # action matches update/patch, so a plain delete by a decider is not gated.
+  # The decided-by policy above matches DELETE and refuses a decider's delete of anything but a
+  # Rejected request; the installer's gated action still matches update/patch only.
   - apiGroups: ["identity.krateo.io"]
     resources: ["accessrequests"]
     verbs: ["delete"]
@@ -360,6 +360,8 @@ rules:
       - alerts
       - inputs
       - segmenteds
+      # The Reject action's Form (where the reason is typed).
+      - forms
       {{- if (($.Values.agentClientRequests).enabled) }}
       # The page's Agent clients tab (Tabs widget) exists only with agent client requests on.
       - tabs

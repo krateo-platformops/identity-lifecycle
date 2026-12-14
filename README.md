@@ -251,7 +251,7 @@ address, never to whoever typed it). What the email says follows the existing re
 |---|---|
 | `Approved`, `UserCreated`, `EmailQueued`, `Onboarded` (the user exists or is being created) | "You already have an account", with ONE link, the portal sign-in (the portal home, from `confirmation.linkBaseUrl`), and the hint to choose "Forgot password?" on the sign-in page (a proper login through the portal client; no direct Keycloak reset link) |
 | `Pending`, `AwaitingPriorTrialChoice`, `Conflict` (no decision, or approved and not provisioned) | "Your request is already being reviewed", the portal home only |
-| `Rejected` | none: a repeat is dropped as before (the optional rejection email, `accessRequest.rejection.notify`, is sent on the decision, not on a repeat) |
+| `Rejected` | none: this controller sends no rejection email, so a repeat is dropped as before |
 
 It goes through the same mail sender (`accessRequest.smtp`) as the confirmation, with the same
 branded layout; no text the requester typed reaches it. It is limited to one email per address per
@@ -293,7 +293,7 @@ controller's own included, whatever RBAC allows. The chart grants those same sub
 and `RoleBinding` named `identity-lifecycle-deciders` (the chart name, unless `nameOverride` is set), rendered from the same lists; both empty renders
 neither), so the permission and the restriction cannot drift. A decider deletes only a `Rejected` request: the same decided-by policy refuses their delete of a Pending or Approved one (a silent rejection, or an erased approval record). The same Role also lets them read the
 access-requests portal page's objects in that namespace (`get`, `list`, `watch` on the widgets `flexes`, `pageheaders`,
-`cards`, `tables`, `paragraphs`, `buttons`, `descriptions` and `alerts` (the review drawer), `inputs` and `segmenteds` (the People search and the Decided status filter), plus `tabs` for the Agent clients tab when `agentClientRequests.enabled`, and `get` on `restactions`): the page chart creates no RBAC, so the deciders list is
+`cards`, `tables`, `paragraphs`, `buttons`, `descriptions` and `alerts` (the review drawer), `inputs` and `segmenteds` (the People search and the Decided status filter), `forms` (the Reject action's Form, where the reason is typed), plus `tabs` for the Agent clients tab when `agentClientRequests.enabled`, and `get` on `restactions`): the page chart creates no RBAC, so the deciders list is
 the one source of that grant, and the request data behind the page (the accessrequests) is readable only by deciders. Whether
 others also see the page's layout depends on the platform's own RBAC, which this chart does not control. The controller also ignores a stamp naming a
 ServiceAccount (Ready `DecisionByServiceAccount`).
@@ -601,9 +601,7 @@ re-approving.
 (at most 500 characters) in the same update that sets `decision: Rejected`; the controller copies it
 to `status.rejectReason`. The decided-by policy refuses it on a create, on any other decision, from
 a non-decider, and as a change without a decision change.
-`accessRequest.rejection.notify` (default `false`) emails the requester once on a rejection, and
-`accessRequest.rejection.includeReason` (default `false`) adds the reason to that email as escaped
-text, never HTML.
+The reason is shown to deciders in the portal, never sent to the requester: a rejected request gets no email.
 
 **Conflict.** An approved request whose username is taken is a `Conflict`. It is re-checked with
 bounded exponential backoff and jitter (`accessRequest.conflictRetry.backoffBase` `30s`,
