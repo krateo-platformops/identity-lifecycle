@@ -1,0 +1,140 @@
+name: e2e-accessrequest
+
+# Two arms of hack/e2e-accessrequest.sh on a throwaway kind cluster. "fresh": the whole access-request suite
+# against this tree's charts and an image built from this tree (every step runs, none is skipped). "upgrade":
+# helm upgrade from a RELEASED identity-lifecycle to this tree, on a throwaway kind cluster that already holds
+# access requests (hack/e2e-accessrequest.sh in UPGRADE_FROM mode, whose arm is hack/e2e-upgrade-arm.sh): the
+# same Keycloak, Kyverno, authn, realm and SMTP sink as the fresh e2e. The released CRDs and app charts and the
+# released image are installed first; fixtures are filed through the real intake; the CRDs chart is upgraded
+# first, then the app chart, to this tree's charts and an image built from this tree. No credentials: every
+# Secret is generated per run, kept in the cluster and never printed.
+on:
+  workflow_dispatch:
+    inputs:
+      from_version:
+        description: Released identity-lifecycle chart and image version to upgrade from
+        default: "0.8.1"
+  pull_request:
+    paths:
+      - hack/e2e-accessrequest.sh
+      - hack/e2e-upgrade-arm.sh
+      - .github/workflows/e2e-accessrequest.yaml
+      - internal/**
+      - apis/**
+      - main.go
+      - Dockerfile
+      - go.mod
+      - go.sum
+      - helm/identity-lifecycle/**
+      - helm/identity-lifecycle-crds/**
+  push:
+    branches:
+      - main
+    paths:
+      - hack/e2e-accessrequest.sh
+      - hack/e2e-upgrade-arm.sh
+      - .github/workflows/e2e-accessrequest.yaml
+      - internal/**
+      - apis/**
+      - main.go
+      - Dockerfile
+      - go.mod
+      - go.sum
+      - helm/identity-lifecycle/**
+      - helm/identity-lifecycle-crds/**
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    name: ${{ matrix.arm }}${{ matrix.from && format(' (from {0})', matrix.from) || '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arm: fresh
+            from: ""
+            min_pass: "318"
+          - arm: upgrade
+            from: "0.8.1"
+            min_pass: "60"
+    env:
+      UPGRADE_FROM: ${{ matrix.from && (inputs.from_version || matrix.from) || '' }}
+      SAAS_COMMIT: 0671dd0804e68a40408730de4664efdeb5028205
+      AUTHN_VERSION: "0.61.0"
+      REALM_VERSION: "0.7.5"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v3.19.0
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          install_only: true
+      - name: build the controller image from this tree
+        run: docker build -t identity-lifecycle:e2e .
+      - name: inputs (the realm chart's render, authn's charts and digests, the released image's digest)
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/in/authn"
+          # The realm chart, rendered the way hack/e2e-accessrequest.sh documents (REALM_RENDERED).
+          helm pull oci://ghcr.io/krateo-blueprints/charts/krateo-keycloak-realm --version "$REALM_VERSION" --destination "$RUNNER_TEMP/in"
+          helm template r "$RUNNER_TEMP/in/krateo-keycloak-realm-$REALM_VERSION.tgz" -n krateo-system \
+            --api-versions oidc.authn.krateo.io/v1alpha1/OIDCConfig \
+            --set identityLifecycle.enabled=true --set ideClient.enabled=true \
+            --set mcp.audience=https://cmp.example.com/mcp \
+            --set 'parentClient.redirectUris={https://cmp.example.com/*}' \
+            --set oidcConfig.keycloakUrl=https://keycloak.example.com > "$RUNNER_TEMP/in/realm.yaml"
+          helm pull oci://ghcr.io/krateo-platformops/charts/authn --version "$AUTHN_VERSION" --destination "$RUNNER_TEMP/in/authn"
+          helm pull oci://ghcr.io/krateo-platformops/charts/authn-crds --version "$AUTHN_VERSION" --destination "$RUNNER_TEMP/in/authn"
+          mv "$RUNNER_TEMP/in/authn/authn-$AUTHN_VERSION.tgz" "$RUNNER_TEMP/in/authn/authn.tgz"
+          mv "$RUNNER_TEMP/in/authn/authn-crds-$AUTHN_VERSION.tgz" "$RUNNER_TEMP/in/authn/authn-crds.tgz"
+          digest() { docker buildx imagetools inspect "$1" --format '{{.Manifest.Digest}}'; }
+          echo "AUTHN_IMAGE_DIGEST=$(digest "ghcr.io/krateo-platformops/authn:$AUTHN_VERSION")" >> "$GITHUB_ENV"
+          if [ -n "$UPGRADE_FROM" ]; then
+            echo "UPGRADE_FROM_IMAGE_DIGEST=$(digest "ghcr.io/krateo-platformops/identity-lifecycle:$UPGRADE_FROM")" >> "$GITHUB_ENV"
+          else
+            # The fresh arm runs every step: the tenant onboarding policy and Kyverno's grants for it (pinned commit),
+            # The MCP bridge chart (agentiko-mcp-server) is in a private repository: BRIDGE_RENDERED stays unset and the
+            # two IDE sign-in blocks print SKIPPED with that reason (checked below, never silent).
+            raw="https://raw.githubusercontent.com/krateo-platformops/saas/$SAAS_COMMIT/policies/kyverno"
+            curl -fsSL "$raw/tenant-onboarding.yaml" -o "$RUNNER_TEMP/in/tenant-onboarding.yaml"
+            curl -fsSL "$raw/kyverno-values.yaml" -o "$RUNNER_TEMP/in/kyverno-values.yaml"
+            {
+              echo "IMAGE_UNPINNED=1"
+              echo "TENANT_POLICY=$RUNNER_TEMP/in/tenant-onboarding.yaml"
+              echo "KYVERNO_VALUES=$RUNNER_TEMP/in/kyverno-values.yaml"
+            } >> "$GITHUB_ENV"
+          fi
+      - name: e2e
+        run: |
+          set -euo pipefail
+          export KUBECONFIG="$RUNNER_TEMP/kind.kubeconfig"
+          kind create cluster --name e2e --kubeconfig "$KUBECONFIG" --wait 120s
+          kind load docker-image identity-lifecycle:e2e --name e2e
+          kubectl version
+          EXPECT_CONTEXT=kind-e2e IMAGE=identity-lifecycle:e2e \
+          REALM_RENDERED="$RUNNER_TEMP/in/realm.yaml" \
+          AUTHN_CHARTS="$RUNNER_TEMP/in/authn" \
+            bash hack/e2e-accessrequest.sh 2>&1 | tee "$RUNNER_TEMP/e2e.log"
+      - name: UPGRADE lines
+        if: always()
+        run: grep -E '^(UPGRADE |SUMMARY FAILS=|SKIPPED|FAIL|PASS )|^      (CRD DIFF|INFO|before,)' "$RUNNER_TEMP/e2e.log" || true
+      - name: the arm ran and reported no failure
+        run: |
+          set -euo pipefail
+          grep -qE '^SUMMARY FAILS=0( |$)' "$RUNNER_TEMP/e2e.log"
+          if [ -n "$UPGRADE_FROM" ]; then pat='^UPGRADE PASS'; else pat='^PASS '; fi
+          n=$(grep -c "$pat" "$RUNNER_TEMP/e2e.log")
+          echo "$n lines match $pat (floor ${{ matrix.min_pass }})"
+          test "$n" -ge "${{ matrix.min_pass }}"
+          # Only the IDE sign-in blocks may be skipped, for the one stated reason; any other SKIPPED line fails.
+          grep '^SKIPPED' "$RUNNER_TEMP/e2e.log" || true
+          if grep '^SKIPPED' "$RUNNER_TEMP/e2e.log" | grep -qv 'BRIDGE_RENDERED is unset'; then echo "::error::an unexpected skip"; exit 1; fi
+          if [ -n "$UPGRADE_FROM" ] && grep -q '^SKIPPED' "$RUNNER_TEMP/e2e.log"; then echo "::error::the upgrade arm skipped a step"; exit 1; fi
+      - name: delete the cluster
+        if: always()
+        run: kind delete cluster --name e2e --kubeconfig "$RUNNER_TEMP/kind.kubeconfig"
