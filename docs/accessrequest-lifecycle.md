@@ -93,9 +93,10 @@ not retried and has no `status.conflict`.
 
 ## Deleting a request
 
-A decider with `delete` on `accessrequests` can delete any request (the deciders Role grants it
-when `accessRequest.deciders` is set; the decided-by policies match create and update only, so a
-delete is not gated by them). What deleting does and does not do:
+A decider has `delete` on `accessrequests` (the deciders Role grants it when `accessRequest.deciders`
+is set), and the decided-by policy lets a decider delete **only a Rejected request** (reopen or
+remove it): a Pending or an Approved request is decided, not deleted. What deleting does and does not
+do (the controller treats any deletion the same way, whoever makes it):
 
 **It does:**
 

@@ -188,6 +188,16 @@ func TestRejectReasonAdmission(t *testing.T) {
 		// The decision may move away from Rejected when the reason goes with it.
 		{"approving after a rejection clears the reason", decider, ar("Approved", "", stamp("alice", "Approved")), reject("original"), nil},
 	}
+	// A DELETE has no object: the reason variables must still evaluate, and the reason rules must not refuse it.
+	cases = append(cases, []struct {
+		name         string
+		req          map[string]any
+		object, old  map[string]any
+		wantRefusals []string
+	}{
+		{"a decider deletes a Rejected request that carries a reason", request("DELETE", "alice", "admins"), nil, reject("because"), nil},
+		{"a decider deletes a Pending request: refused by the delete rule, not the reason rules", request("DELETE", "alice", "admins"), nil, pending, []string{"deletes only a Rejected"}},
+	}...)
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			got := p.admit(t, c.req, c.object, c.old)
