@@ -100,7 +100,7 @@ set -uo pipefail
 : "${EXPECT_CONTEXT:?the context this run may write to}"
 : "${IMAGE:?ghcr.io/...:<tag>@sha256:<digest>}"
 : "${REALM_RENDERED:?helm template output of krateo-keycloak-realm}"
-: "${BRIDGE_RENDERED:=}"; [ -n "${UPGRADE_FROM:-}" ] || : "${BRIDGE_RENDERED:?helm template output of agentiko-mcp-server (auth.mode=exchange)}"
+: "${BRIDGE_RENDERED:=}" # optional: unset, the IDE sign-in steps print SKIPPED
 : "${AUTHN_VERSION:?authn release, e.g. 0.61.0}"
 : "${AUTHN_CHARTS:?directory holding authn.tgz and authn-crds.tgz}"
 : "${AUTHN_IMAGE_DIGEST:?sha256:<digest> of ghcr.io/krateo-platformops/authn:\$AUTHN_VERSION}"
@@ -1236,6 +1236,7 @@ oidc_code() {
   kc_code "$1" "$2" "$url" https://cmp.example.com/ "$W/jar-login-$1"
 }
 
+if [ -n "${BRIDGE_RENDERED:-}" ]; then
 # The IDE's sign-in, as Claude Code or Cursor does it: Keycloak's krateo-ide client, code + PKCE,
 # a loopback redirect (no listener is needed: the code is read from Keycloak's redirect), then the
 # code for an access token at Keycloak's token endpoint. An MCP bridge, mapped in authn as an agent
@@ -1307,6 +1308,9 @@ expect "$(printf %s "$IDE_AT" | jwt_claims | jq -r --arg a "$MCP_AUD" '[((.aud |
 delegate "$IDE_AT" "$ISSUED_AUD"
 expect "$DCODE/$(jq -r '.details.causes[0].reason // empty' "$W/delegate.json")" "403/SubjectNotSignedIn" "/delegate refuses $J before the first portal sign-in: 403 SubjectNotSignedIn"
 expect "$(kubectl -n krateo-system get secret "$J-clientconfig" -o name 2>/dev/null)" "" "the refused exchange wrote no credential for $J"
+else
+  echo "SKIPPED  the IDE sign-in before the first portal sign-in (the bridge mapping, the IDE client, the SubjectNotSignedIn refusal): BRIDGE_RENDERED is unset (the MCP bridge chart, agentiko-mcp-server, is in a private repository, so a public CI run cannot render it)"
+fi
 
 oidc_code "$J" "$JPW"
 [ -n "$CODE" ] && pass "Keycloak signed the user in and returned a code" || fail "no code from Keycloak: $(grep -oE '(kc-feedback-text|input-error)[^>]*>[^<]+' "$BD" | head -1)"
@@ -1327,6 +1331,7 @@ waitFor 30 tenant_objects && pass "the tenant's Role, LimitRange and ResourceQuo
 waitFor 90 sh -c "[ \"\$(kubectl -n $NS get accessrequest $RJ -o jsonpath='{.status.phase}')\" = Onboarded ]" \
   && pass "the request is Onboarded: authn says the name's claim is THIS user's (issuer + Keycloak id)" || fail "phase after the sign-in: $(ar "$RJ" '{.status.phase}')"
 
+if [ -n "${BRIDGE_RENDERED:-}" ]; then
 step "15c. the IDE sign-in after the first portal sign-in: /delegate exchanges the IDE's token for the person"
 ide_token "$J" "$JPW" post && pass "the IDE gets a fresh Keycloak access token for $J" || fail "no IDE access token for $J after the portal sign-in"
 delegate "$IDE_AT" "$ISSUED_AUD"
@@ -1491,6 +1496,9 @@ kubectl -n krateo-system delete serviceaccounts.serviceaccount.authn.krateo.io "
 kubectl -n krateo-system delete serviceaccount "$GC" --ignore-not-found >/dev/null
 kubectl -n krateo-system delete oidcconfigs.oidc.authn.krateo.io "$GC" --ignore-not-found >/dev/null
 rm -f "$W/delegate.json"; unset IDE_AT DCLAIMS
+else
+  echo "SKIPPED  step 15c (the IDE sign-in after the first portal sign-in): BRIDGE_RENDERED is unset (the MCP bridge chart, agentiko-mcp-server, is in a private repository, so a public CI run cannot render it)"
+fi
 
 step "15b. allowedGroups is enforced: a realm user in no admitted group is refused at sign-in"
 # The OIDCConfig above admits [tenants, admins] (the path-mode install's decided shape). A realm group
