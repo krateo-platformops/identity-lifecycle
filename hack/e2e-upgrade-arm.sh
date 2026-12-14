@@ -163,8 +163,28 @@ done
 uexpect "$(kcusers upgappr)/$(kcuser upgappr)" "1/$UID_KC" "the Approved request's Keycloak user still exists, the same one"
 CRD_AFTER="$W/crds-after.json"; crd_shapes > "$CRD_AFTER"
 uexpect "$(jq -s 'length' "$CRD_AFTER")" 7 "seven identity.krateo.io CRDs after the upgrade"
+# A tree that changes the CRDs on purpose must change them COMPATIBLY: nothing removed or retyped, no new
+# required field, no validation rule dropped; only additions (new optional fields, new rules, descriptions).
+# crd_compatible <before> <after> exits 0 for that, and prints what broke otherwise.
+crd_compatible() {
+  jq -n -e --slurpfile b "$1" --slurpfile a "$2" '
+    def norm: walk(if type == "object" then del(.description, .required, ."x-kubernetes-validations") else . end);
+    def leaves: . as $d | [paths(scalars) | . as $p | {k: ($p | map(tostring) | join("/")), v: ($d | getpath($p))}];
+    def lists($key): . as $d | [paths(arrays) | select(.[-1] == $key) | . as $p | {k: ($p | map(tostring) | join("/")), v: ($d | getpath($p))}];
+    ($b | map(norm) | leaves) as $bl | ($a | map(norm) | leaves) as $al
+    | (($bl | map(tojson)) - ($al | map(tojson)) | map(fromjson | "changed or removed: " + .k)) as $gone
+    | ([($a | lists("required"))[] | . as $r | (($b | lists("required"))[] | select(.k == $r.k) | .v) as $old
+        | select(($r.v - $old) | length > 0) | "new required field: " + $r.k]) as $req
+    | ([($a | lists("required"))[] | select(.k as $k | ($b | lists("required") | map(.k) | any(. == $k)) | not) | "new required list: " + .k]) as $req2
+    | ([($b | lists("x-kubernetes-validations"))[] | . as $r | (($a | lists("x-kubernetes-validations"))[] | select(.k == $r.k) | .v) as $new
+        | select(($r.v | map(.rule)) - ($new | map(.rule)) | length > 0) | "validation rule dropped: " + $r.k]) as $val
+    | ($gone + $req + $req2 + $val) as $bad | if ($bad | length) == 0 then true else ($bad | map("      " + .) | join("\n") + "\n") | halt_error(1) end' >/dev/null
+}
 if diff -u "$CRD_BEFORE" "$CRD_AFTER" > "$W/crds.diff"; then upass "the CRDs' served schemas are identical across the upgrade (diff empty)"; echo "      CRD DIFF: (empty)"
-else ufail "the CRDs changed across the upgrade"; echo "      CRD DIFF:"; sed 's/^/      /' "$W/crds.diff"; fi
+elif crd_compat_out=$(crd_compatible "$CRD_BEFORE" "$CRD_AFTER" 2>&1); then
+  upass "the CRDs changed only compatibly across the upgrade (additions only: nothing removed or retyped, no new required field, no rule dropped)"
+  echo "      CRD DIFF (additive):"; sed 's/^/      /' "$W/crds.diff"
+else ufail "the CRDs changed across the upgrade, not compatibly"; echo "$crd_compat_out"; echo "      CRD DIFF:"; sed 's/^/      /' "$W/crds.diff"; fi
 
 step "U5. this tree's behaviour on the pre-upgrade objects"
 # The deciders' grants of this tree (the chart's Role), as a SubjectAccessReview.
