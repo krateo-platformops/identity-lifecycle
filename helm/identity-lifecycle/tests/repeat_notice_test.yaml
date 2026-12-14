@@ -1,0 +1,63 @@
+# The notice to an address that submits again while it already has an AccessRequest: ON by default,
+# one email per address per 24h, both configurable; accessRequest.repeatNotice.enabled=false turns
+# the email off (the submission is then dropped silently, as before).
+suite: repeat-request notice
+templates:
+  - templates/deployment.yaml
+release:
+  name: il
+  namespace: krateo-system
+set:
+  accessRequest:
+    enabled: true
+    keycloak: {url: "https://kc.example.com", realm: krateo, issuer: "https://kc.example.com/realms/krateo", clientId: il, clientSecretRef: {name: kc, key: secret}}
+    confirmation: {linkBaseUrl: "https://cmp.example.com/request-access/confirm"}
+    smtp: {mailbox: noreply@example.com, tenantId: tenant, clientId: app}
+    authn: {usernameCheckCRDVerified: true}
+tests:
+  - it: is on with a 24h window by default
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_AR_REPEAT_NOTICE_ENABLED, value: "true"}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_AR_REPEAT_NOTICE_WINDOW, value: "24h"}
+
+  - it: can be turned off and given another window
+    set:
+      accessRequest.repeatNotice.enabled: false
+      accessRequest.repeatNotice.window: 48h
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_AR_REPEAT_NOTICE_ENABLED, value: "false"}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_AR_REPEAT_NOTICE_WINDOW, value: "48h"}
+
+  - it: passes a configured sign-in URL and omits the env when unset
+    set:
+      accessRequest.repeatNotice.signInUrl: "https://cmp.example.com/cmp/"
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_AR_REPEAT_NOTICE_SIGN_IN_URL, value: "https://cmp.example.com/cmp/"}
+
+  - it: has no sign-in URL env by default
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_AR_REPEAT_NOTICE_SIGN_IN_URL, value: ""}
+
+  - it: refuses a sign-in URL that is not absolute https
+    set:
+      accessRequest.repeatNotice.signInUrl: "http://cmp.example.com/"
+    asserts:
+      - failedTemplate: {}
+
+  - it: refuses a window that is not a duration
+    set:
+      accessRequest.repeatNotice.window: tomorrow
+    asserts:
+      - failedTemplate: {}

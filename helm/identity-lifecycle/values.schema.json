@@ -682,6 +682,23 @@
             }
           }
         },
+        "repeatNotice": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "window": {
+              "type": "string",
+              "pattern": "^([0-9]+(\\.[0-9]+)?(h|m|s))+$"
+            },
+            "signInUrl": {
+              "type": "string",
+              "pattern": "^(https://[^/ #]+[^ #]*)?$"
+            }
+          }
+        },
         "smtp": {
           "type": "object",
           "additionalProperties": false,

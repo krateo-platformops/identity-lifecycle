@@ -76,6 +76,13 @@ const (
 	// value (a timestamp) on an approved request whose email was sent. Each
 	// distinct value is processed once (status.lastResend).
 	AnnotationResend = "access.krateo.io/resend"
+
+	// AnnotationRepeatNotice is the RFC 3339 time the controller last emailed
+	// the address that filed a second submission while this request exists. It
+	// is the rate limit of that email: at most one per window, kept on the
+	// object so it survives a restart. Controller-written; changing it never
+	// changes a decision.
+	AnnotationRepeatNotice = "access.krateo.io/repeat-notice-at"
 )
 
 // HubSpot values written to the contact property krateo_demo_access.

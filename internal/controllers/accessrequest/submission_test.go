@@ -275,21 +275,180 @@ func TestSubmissionExpiresUnconfirmed(t *testing.T) {
 	}
 }
 
-func TestSubmissionForAnAddressWithARequest(t *testing.T) {
-	existing := &accessrequestv1alpha1.AccessRequest{
+// existingRequest is an AccessRequest for the submission's address in phase.
+func existingRequest(phase, decision string) *accessrequestv1alpha1.AccessRequest {
+	ar := &accessrequestv1alpha1.AccessRequest{
 		ObjectMeta: metav1.ObjectMeta{Name: naming.RequestName(subEmail), Namespace: testNamespace},
 		Spec:       newRequest("someone").Spec,
 	}
-	h := newSubHarness(t, existing)
-	h.mustReconcile()
-	if len(h.mail.all()) != 0 {
-		t.Fatal("no email when the address already has a request")
+	ar.Spec.Decision = decision
+	ar.Status.Phase = phase
+	return ar
+}
+
+func (h *subHarness) refile() {
+	h.t.Helper()
+	if err := h.kube.Create(context.Background(), newSubmission()); err != nil {
+		h.t.Fatal(err)
 	}
+}
+
+func (h *subHarness) mustBeDiscarded() {
+	h.t.Helper()
 	if _, ok := h.sub(); ok {
-		t.Fatal("the submission is deleted")
+		h.t.Fatal("the submission is deleted")
 	}
 	if ar, _ := h.request(); ar.Spec.Username != "someone" {
-		t.Fatal("the existing request is untouched")
+		h.t.Fatal("the existing request is untouched")
+	}
+}
+
+func TestRepeatSubmissionApprovedGetsAnAccountEmail(t *testing.T) {
+	for _, phase := range []string{accessrequestv1alpha1.PhaseApproved, accessrequestv1alpha1.PhaseUserCreated,
+		accessrequestv1alpha1.PhaseEmailQueued, accessrequestv1alpha1.PhaseOnboarded} {
+		t.Run(phase, func(t *testing.T) {
+			h := newSubHarness(t, existingRequest(phase, accessrequestv1alpha1.DecisionApproved))
+			h.mustReconcile()
+			got := h.mail.all()
+			if len(got) != 1 || got[0].to != subEmail || got[0].subject != "You already have a Krateo account" {
+				t.Fatalf("want one account email to the address, got %+v", got)
+			}
+			for _, want := range []string{"https://cmp.example.com/", "Forgot password?"} {
+				if !strings.Contains(got[0].body, want) || !strings.Contains(got[0].full.HTML, want) {
+					t.Fatalf("the email carries %q:\n%s", want, got[0].body)
+				}
+			}
+			if n := strings.Count(got[0].body, "https://"); n != 1 {
+				t.Fatalf("exactly one link, the portal sign-in, got %d:\n%s", n, got[0].body)
+			}
+			if strings.Contains(got[0].body, "reset-credentials") || strings.Contains(got[0].full.HTML, "reset-credentials") {
+				t.Fatal("no direct reset-credentials URL")
+			}
+			if strings.Contains(got[0].body, "#s=") || strings.Contains(got[0].body, "Ada") {
+				t.Fatal("no confirmation link and no requester text")
+			}
+			h.mustBeDiscarded()
+			ar, _ := h.request()
+			if _, ok := ar.Annotations[accessrequestv1alpha1.AnnotationRepeatNotice]; !ok {
+				t.Fatal("the notice is recorded on the request")
+			}
+		})
+	}
+}
+
+func TestRepeatSubmissionPendingGetsAReviewEmail(t *testing.T) {
+	for _, phase := range []string{"", accessrequestv1alpha1.PhasePending, accessrequestv1alpha1.PhaseConflict,
+		accessrequestv1alpha1.PhaseAwaitingPriorTrialChoice} {
+		t.Run("phase="+phase, func(t *testing.T) {
+			h := newSubHarness(t, existingRequest(phase, accessrequestv1alpha1.DecisionPending))
+			h.mustReconcile()
+			got := h.mail.all()
+			if len(got) != 1 || got[0].to != subEmail || got[0].subject != "Your Krateo request is already being reviewed" {
+				t.Fatalf("want one review email, got %+v", got)
+			}
+			if !strings.Contains(got[0].body, "https://cmp.example.com/") {
+				t.Fatalf("the portal home is named:\n%s", got[0].body)
+			}
+			if strings.Contains(got[0].body, "reset-credentials") || strings.Contains(got[0].full.HTML, "reset-credentials") {
+				t.Fatal("no password-reset link while the request is pending")
+			}
+			h.mustBeDiscarded()
+		})
+	}
+}
+
+func TestRepeatSubmissionRejectedStaysSilent(t *testing.T) {
+	h := newSubHarness(t, existingRequest(accessrequestv1alpha1.PhaseRejected, accessrequestv1alpha1.DecisionRejected))
+	h.mustReconcile()
+	if len(h.mail.all()) != 0 {
+		t.Fatal("no email for a rejected request")
+	}
+	h.mustBeDiscarded()
+	if ar, _ := h.request(); ar.Annotations[accessrequestv1alpha1.AnnotationRepeatNotice] != "" {
+		t.Fatal("nothing recorded")
+	}
+}
+
+func TestRepeatSubmissionIsRateLimitedPerWindow(t *testing.T) {
+	h := newSubHarness(t, existingRequest(accessrequestv1alpha1.PhaseOnboarded, accessrequestv1alpha1.DecisionApproved))
+	h.mustReconcile()
+	for i := 0; i < 3; i++ {
+		h.now = h.now.Add(time.Hour)
+		h.refile()
+		h.mustReconcile()
+		h.mustBeDiscarded()
+	}
+	if n := len(h.mail.all()); n != 1 {
+		t.Fatalf("one email inside the window, got %d", n)
+	}
+	// The limit lives on the object: a fresh reconciler (a restart) honours it.
+	h.r = NewSubmissionReconciler(h.kube, h.kube, h.mail, h.r.opts, logging.NewNopLogger(), &recordedEvents{}, h.audit.Emitter)
+	h.r.tracer = h.audit.Tracer
+	h.r.now = func() time.Time { return h.now }
+	h.refile()
+	h.mustReconcile()
+	if n := len(h.mail.all()); n != 1 {
+		t.Fatalf("a restart does not reset the window, got %d", n)
+	}
+	h.now = h.now.Add(DefaultRepeatNoticeWindow)
+	h.refile()
+	h.mustReconcile()
+	if n := len(h.mail.all()); n != 2 {
+		t.Fatalf("a second email after the window, got %d", n)
+	}
+	h.mustBeDiscarded()
+}
+
+func TestRepeatSubmissionNoticeOff(t *testing.T) {
+	h := newSubHarness(t, existingRequest(accessrequestv1alpha1.PhaseOnboarded, accessrequestv1alpha1.DecisionApproved))
+	h.r.opts.DisableRepeatNotice = true
+	h.mustReconcile()
+	if len(h.mail.all()) != 0 {
+		t.Fatal("no email with the notice off")
+	}
+	h.mustBeDiscarded()
+}
+
+func TestRepeatSubmissionFailedSendReleasesTheWindow(t *testing.T) {
+	h := newSubHarness(t, existingRequest(accessrequestv1alpha1.PhaseOnboarded, accessrequestv1alpha1.DecisionApproved))
+	h.mail.fail = true
+	if _, err := h.reconcile(); err == nil {
+		t.Fatal("a failed send fails the reconcile (retried with backoff)")
+	}
+	if _, ok := h.sub(); !ok {
+		t.Fatal("the submission is kept for the retry")
+	}
+	if ar, _ := h.request(); ar.Annotations[accessrequestv1alpha1.AnnotationRepeatNotice] != "" {
+		t.Fatal("the window is released")
+	}
+	h.mail.fail = false
+	h.mustReconcile()
+	if len(h.mail.all()) != 1 {
+		t.Fatal("the retry sends")
+	}
+}
+
+func TestPortalURLOf(t *testing.T) {
+	if portalURLOf("https://cmp.example.com/request-access/confirm") != "https://cmp.example.com/" {
+		t.Fatal("portal home is the origin")
+	}
+}
+
+func TestSignInURLConfiguredIsUsedVerbatimUnderAPrefix(t *testing.T) {
+	s := ConfirmationSettings{LinkBaseURL: "https://cmp.example.com/cmp/request-access/confirm", PortalURL: "https://cmp.example.com/cmp/"}
+	s.defaults()
+	if s.PortalURL != "https://cmp.example.com/cmp/" {
+		t.Fatalf("a configured sign-in URL is used verbatim, got %q", s.PortalURL)
+	}
+}
+
+func TestSignInURLUnsetFallbackDropsThePathPrefix(t *testing.T) {
+	s := ConfirmationSettings{LinkBaseURL: "https://cmp.example.com/cmp/request-access/confirm"}
+	s.defaults()
+	// Known limitation: the fallback keeps only scheme://host/, so a portal
+	// under a prefix needs repeatNotice.signInUrl.
+	if s.PortalURL != "https://cmp.example.com/" {
+		t.Fatalf("the fallback is the origin only, got %q", s.PortalURL)
 	}
 }
 

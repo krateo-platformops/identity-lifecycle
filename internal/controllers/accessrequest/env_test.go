@@ -35,6 +35,9 @@ func TestAccessRequestOptions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if o.Confirmation.RepeatNoticeDisabled || o.Confirmation.RepeatNoticeWindow != 24*time.Hour {
+		t.Fatalf("the repeat notice is on by default, 24h: %+v", o.Confirmation)
+	}
 	if o.Namespace != "krateo-access-requests" || o.Group != "tenants" || o.EmailLifespan != 72*time.Hour || o.HubSpot != nil ||
 		o.Confirmation.TTL != 24*time.Hour || o.Confirmation.MaxNameChecks != 10 || o.Confirmation.MaxFinalSubmits != 3 || o.Confirmation.ResultTTL != time.Minute || o.Confirmation.Mail.Mode != mail.ModeXOAUTH2 ||
 		o.Confirmation.Mail.Port != 587 || o.KeycloakSecretFile == "" || o.Authn.TokenFile == "" {
@@ -88,5 +91,33 @@ func TestAccessRequestOptions(t *testing.T) {
 	t.Setenv(arEnv+"EMAIL_LIFESPAN", "10s")
 	if _, err := OptionsFromEnv(); err == nil || !strings.Contains(err.Error(), "EMAIL_LIFESPAN") {
 		t.Fatalf("a 10s link: got %v", err)
+	}
+}
+
+func TestRepeatNoticeEnv(t *testing.T) {
+	for k, v := range map[string]string{
+		"ENABLED": "true", "KEYCLOAK_URL": "https://kc.example.com", "KEYCLOAK_REALM": "r", "KEYCLOAK_CLIENT_ID": "c",
+		"KEYCLOAK_ISSUER": "https://kc.example.com/realms/r", "KEYCLOAK_SECRET_FILE": "/s", "AUTHN_URL": "http://authn:8090",
+		"AUTHN_TOKEN_FILE": "/t", "CONFIRM_LINK_BASE_URL": "https://cmp.example.com/c", "SMTP_HOST": "h", "SMTP_MAILBOX": "m",
+		"SMTP_MODE": "plain", "REPEAT_NOTICE_ENABLED": "false", "REPEAT_NOTICE_WINDOW": "48h",
+	} {
+		t.Setenv(arEnv+k, v)
+	}
+	o, err := OptionsFromEnv()
+	if err != nil || !o.Confirmation.RepeatNoticeDisabled || o.Confirmation.RepeatNoticeWindow != 48*time.Hour {
+		t.Fatalf("off and 48h: %+v %v", o, err)
+	}
+	t.Setenv(arEnv+"REPEAT_NOTICE_WINDOW", "10s")
+	if _, err := OptionsFromEnv(); err == nil || !strings.Contains(err.Error(), "REPEAT_NOTICE_WINDOW") {
+		t.Fatalf("a window under 1m is refused: %v", err)
+	}
+	t.Setenv(arEnv+"REPEAT_NOTICE_WINDOW", "48h")
+	t.Setenv(arEnv+"REPEAT_NOTICE_SIGN_IN_URL", "https://cmp.example.com/cmp/")
+	if o, err := OptionsFromEnv(); err != nil || o.Confirmation.RepeatNoticeSignInURL != "https://cmp.example.com/cmp/" {
+		t.Fatalf("sign-in URL read: %+v %v", o, err)
+	}
+	t.Setenv(arEnv+"REPEAT_NOTICE_SIGN_IN_URL", "http://cmp.example.com/")
+	if _, err := OptionsFromEnv(); err == nil || !strings.Contains(err.Error(), "REPEAT_NOTICE_SIGN_IN_URL") {
+		t.Fatalf("a non-https sign-in URL is refused: %v", err)
 	}
 }

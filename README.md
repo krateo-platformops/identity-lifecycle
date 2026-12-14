@@ -241,6 +241,26 @@ mailboxes an attacker controls, but not past the submissions cap: at most
 `maxStoredSubmissions × (maxNameChecks + maxFinalSubmits)` answers (26 000 with the defaults) are outstanding at
 any time, each paid for with a filed form and an opened email.
 
+**A second submission for an address that already has a request** files nothing and is deleted.
+With `accessRequest.repeatNotice.enabled` (default `true`), the controller also emails that
+address once, so a person who already has access and forgot learns it. The web response to the
+requester does not change (every submission gets the same answer, and the email goes to the
+address, never to whoever typed it). What the email says follows the existing request's phase:
+
+| Existing request | Email |
+|---|---|
+| `Approved`, `UserCreated`, `EmailQueued`, `Onboarded` (the user exists or is being created) | "You already have an account", with ONE link, the portal sign-in (the portal home, from `confirmation.linkBaseUrl`), and the hint to choose "Forgot password?" on the sign-in page (a proper login through the portal client; no direct Keycloak reset link) |
+| `Pending`, `AwaitingPriorTrialChoice`, `Conflict` (no decision, or approved and not provisioned) | "Your request is already being reviewed", the portal home only |
+| `Rejected` | none: this controller sends no rejection email, so a repeat is dropped as before |
+
+It goes through the same mail sender (`accessRequest.smtp`) as the confirmation, with the same
+branded layout; no text the requester typed reaches it. It is limited to one email per address per
+`accessRequest.repeatNotice.window` (default `24h`), recorded on the AccessRequest as the annotation
+`access.krateo.io/repeat-notice-at` (an RFC 3339 time), so the limit survives a restart. The
+annotation is written before the send: a failed write can lose one notice, never repeat one; a
+failed send releases it for the retry. `accessRequest.repeatNotice.enabled: false` restores the
+silent drop. `accessRequest.repeatNotice.signInUrl` (an absolute https URL, default empty) is the sign-in link used verbatim; empty derives `scheme://host/` from `confirmation.linkBaseUrl`, which drops any path, so **path-mode installs (portal under a prefix such as `/cmp/`) must set it**. Each send is one `email.repeat-request` audit record.
+
 Until it is confirmed, a request is not actionable, not counted against the request cap (the
 submissions have their own quota, `confirmation.maxStoredSubmissions`) and not copied to
 HubSpot. The controller sends the confirmation itself (`accessRequest.smtp`): Microsoft 365
