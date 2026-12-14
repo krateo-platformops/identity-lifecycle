@@ -105,12 +105,15 @@ set -uo pipefail
 : "${EXPECT_CONTEXT:?the context this run may write to}"
 : "${IMAGE:?ghcr.io/...:<tag>@sha256:<digest>}"
 : "${REALM_RENDERED:?helm template output of krateo-keycloak-realm}"
-: "${BRIDGE_RENDERED:?helm template output of agentiko-mcp-server (auth.mode=exchange)}"
+: "${BRIDGE_RENDERED:=}" # optional: unset, the IDE sign-in steps print SKIPPED
 : "${AUTHN_VERSION:?authn release, e.g. 0.61.0}"
 : "${AUTHN_CHARTS:?directory holding authn.tgz and authn-crds.tgz}"
 : "${AUTHN_IMAGE_DIGEST:?sha256:<digest> of ghcr.io/krateo-platformops/authn:\$AUTHN_VERSION}"
 # CLIENT_ROLES and the client itself come from the realm chart (REALM_RENDERED, step 3).
-case "$IMAGE" in *@sha256:*) ;; *) echo "IMAGE must be pinned by digest"; exit 2;; esac
+# The upgrade arm (UPGRADE_FROM) runs a locally built image loaded into the cluster: no digest to pin.
+# IMAGE_UNPINNED=1 (CI): an image built from this tree and loaded into the kind cluster has no registry digest.
+[ -n "${UPGRADE_FROM:-}" ] || [ -n "${IMAGE_UNPINNED:-}" ] || case "$IMAGE" in *@sha256:*) ;; *) echo "IMAGE must be pinned by digest"; exit 2;; esac
+[ -z "${UPGRADE_FROM:-}" ] || : "${UPGRADE_FROM_IMAGE_DIGEST:?sha256:<digest> of ghcr.io/krateo-platformops/identity-lifecycle:\$UPGRADE_FROM}"
 ctx=$(kubectl config current-context 2>/dev/null || true)
 [ "$ctx" = "$EXPECT_CONTEXT" ] || { echo "refusing: current context '$ctx' is not '$EXPECT_CONTEXT'"; exit 2; }
 
@@ -188,7 +191,11 @@ waitFor 30 curl -sf -o /dev/null "$MP/api/v1/info" || { fail "mailpit port-forwa
 mails() { curl -sf "$MP/api/v1/search?query=to:%22$1%22" | jq -r '.messages_count // 0'; }
 CONFIRM_SUBJECT="Confirm your Krateo access request"
 # Keycloak's mails to an address (the set-password email), the confirmation left out.
-kcmails() { curl -sf "$MP/api/v1/search?query=to:%22$1%22&limit=200" | jq -r --arg c "$CONFIRM_SUBJECT" '[.messages[] | select(.Subject != $c)] | length'; }
+# (and the repeat-submission notices: repeatNotice is on by default, see repnmails).
+REPEAT_SUBJECTS='["You already have a Krateo account","Your Krateo request is already being reviewed"]'
+kcmails() { curl -sf "$MP/api/v1/search?query=to:%22$1%22&limit=200" | jq -r --arg c "$CONFIRM_SUBJECT" --argjson r "$REPEAT_SUBJECTS" '[.messages[] | select(.Subject != $c and (.Subject | IN($r[]) | not))] | length'; }
+# The notices sent to an address that filed again while it already had a request.
+repnmails() { curl -sf "$MP/api/v1/search?query=to:%22$1%22&limit=200" | jq -r --argjson r "$REPEAT_SUBJECTS" '[.messages[] | select(.Subject | IN($r[]))] | length'; }
 confmails() { curl -sf "$MP/api/v1/search?query=to:%22$1%22&limit=200" | jq -r --arg c "$CONFIRM_SUBJECT" '[.messages[] | select(.Subject == $c)] | length'; }
 
 step "2. Keycloak ($KC_IMAGE) in namespace idp"
@@ -426,7 +433,9 @@ kubectl create ns krateo-system >/dev/null 2>&1
 printf %s "$CS" | kubectl -n krateo-system create secret generic "$ILC_SECRET_NAME" --from-file="$ILC_SECRET_KEY"=/dev/stdin >/dev/null
 HSSECRET="$(openssl rand -hex 24)"
 kubectl -n krateo-system create secret generic hubspot-signing --from-literal=secret="$HSSECRET" >/dev/null
-helm install il-crds "$W/identity-lifecycle-crds" -n krateo-system --wait > "$W/crds.log" 2>&1 \
+CRDS_CHART="$W/identity-lifecycle-crds"; CRDS_ARGS=()
+[ -z "${UPGRADE_FROM:-}" ] || { CRDS_CHART=oci://ghcr.io/krateo-platformops/charts/identity-lifecycle-crds; CRDS_ARGS=(--version "$UPGRADE_FROM"); }
+helm install il-crds "$CRDS_CHART" ${CRDS_ARGS[@]+"${CRDS_ARGS[@]}"} -n krateo-system --wait > "$W/crds.log" 2>&1 \
   && pass "CRD chart installed" || { fail "CRD chart"; cat "$W/crds.log"; exit 1; }
 cat > "$W/values.yaml" <<EOF
 image: {repository: "${IMAGE%%:*}", tag: "${IMAGE#*:}", pullPolicy: IfNotPresent}
@@ -486,6 +495,8 @@ accessRequest:
     publicBaseUrl: https://cmp.e2e.invalid
     hubspotWebhook: {enabled: true, secretName: hubspot-signing, secretKey: secret, allowV2: true}
 EOF
+# The upgrade arm's fixtures must outlive the upgrade: its confirmation link is checked after it.
+[ -z "${UPGRADE_FROM:-}" ] || sed -i.bak 's/^    ttl: 4m$/    ttl: 30m/' "$W/values.yaml"
 # The render gate, against the cluster (helm looks the CRD up). Its negative arm: an authn
 # mapping CRD without spec.usernameCheck (as an authn before the check serves it) fails the
 # install loudly. Its positive arm: authn-crds 0.44.0, the real one.
@@ -523,16 +534,24 @@ pf krateo-system svc/authn 18191 8082
 waitFor 30 curl -s -o /dev/null http://localhost:18190/usernames/check || { fail "authn port-forwards"; exit 1; }
 expect "$(curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d '{"username":"x"}' http://localhost:18190/usernames/check)" 401 "authn internal: 401 without a Bearer token"
 expect "$(curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d '{"username":"x"}' http://localhost:18191/usernames/check)" 404 "authn public: no /usernames/check (404)"
-helm install il "$W/identity-lifecycle" -n krateo-system -f "$W/values.yaml" --wait --timeout 5m > "$W/il.log" 2>&1 \
+# UPGRADE_FROM: the release under upgrade is installed from the published charts and image (the upgrade
+# arm, hack/e2e-upgrade-arm.sh, upgrades it to this tree); otherwise this tree's chart.
+IL_CHART="$W/identity-lifecycle"; IL_ARGS=()
+[ -z "${UPGRADE_FROM:-}" ] || { IL_CHART=oci://ghcr.io/krateo-platformops/charts/identity-lifecycle
+  IL_ARGS=(--version "$UPGRADE_FROM" --set image.repository=ghcr.io/krateo-platformops/identity-lifecycle --set "image.tag=$UPGRADE_FROM@$UPGRADE_FROM_IMAGE_DIGEST"); }
+helm install il "$IL_CHART" ${IL_ARGS[@]+"${IL_ARGS[@]}"} -n krateo-system -f "$W/values.yaml" --wait --timeout 5m > "$W/il.log" 2>&1 \
   && pass "chart installed" || { fail "chart install"; cat "$W/il.log"; diagnose; exit 1; }
+if [ -z "${UPGRADE_FROM:-}" ]; then
 expect "$(kubectl -n krateo-system get deploy identity-lifecycle-controller -o jsonpath='{.spec.template.spec.containers[0].image}')" "$IMAGE" "controller runs the pinned image"
 expect "$(kubectl -n krateo-system get deploy identity-lifecycle-intake -o jsonpath='{.spec.template.spec.containers[0].image}')" "$IMAGE" "intake runs the pinned image"
+fi
 for k in namespacedmutatingpolicy namespacedvalidatingpolicy; do
   waitFor 60 sh -c "[ \"\$(kubectl -n $NS get $k identity-lifecycle-access-request-decided-by -o jsonpath='{.status.conditionStatus.ready}')\" = true ]" \
     && pass "$k ready" || fail "$k not ready: $(kubectl -n $NS get $k identity-lifecycle-access-request-decided-by -o jsonpath='{.status.conditionStatus}')"
 done
 ISA=system:serviceaccount:krateo-system:identity-lifecycle-intake
 CSA=system:serviceaccount:krateo-system:identity-lifecycle-controller
+if [ -z "${UPGRADE_FROM:-}" ]; then # the upgrade arm installs the released chart first and checks these after the upgrade
 expect "$(kubectl auth can-i create accessrequestsubmissions.identity.krateo.io -n $NS --as $ISA)" yes "intake may create submissions in $NS"
 expect "$(kubectl auth can-i create accessrequestconfirmations.identity.krateo.io -n $NS --as $ISA)" yes "intake may create confirmations in $NS"
 expect "$(kubectl auth can-i get accessrequestconfirmations.identity.krateo.io -n $NS --as $ISA)/$(kubectl auth can-i delete accessrequestconfirmations.identity.krateo.io -n $NS --as $ISA)" yes/yes "intake may get and delete confirmations (read once, by ticket)"
@@ -546,6 +565,7 @@ expect "$(kubectl auth can-i list secrets -A --as $CSA)" no "controller has no c
 expect "$(kubectl -n krateo-system get serviceaccounts.serviceaccount.authn.krateo.io identity-lifecycle-controller -o jsonpath='{.spec.serviceAccountRef.name}/{.spec.usernameCheck.allowed}')" \
   "identity-lifecycle-controller/true" "authn mapping CR: the controller's ServiceAccount opted in"
 expect "$(kubectl auth can-i list accessrequests.identity.krateo.io -A --as $CSA)" no "controller has no cluster-wide accessrequests"
+fi
 # A ResourceQuota refuses every create of what it counts (403) until the quota controller has
 # computed its usage, which for a just-installed CRD can take its full resync period (5m). The
 # intake answers 503 meanwhile. Wait for every counted resource to carry a used value.
@@ -582,6 +602,7 @@ sar() { # sar <verb> <apiGroup> <resource> <user> [group]: allowed (yes/no); the
   jq -r '.status.reason // ""' "$W/sar.json" > "$W/sar.reason"
   jq -r 'if .status.allowed then "yes" else "no" end' "$W/sar.json"
 }
+if [ -z "${UPGRADE_FROM:-}" ]; then # the current chart's grants: the upgrade arm checks them AFTER the upgrade
 F0=$FAILS
 expect "$(sar get widgets.templates.krateo.io tables e2e-admin admins)" yes "a decider (group admins) may read the portal page's widgets"
 expect "$(sar get templates.krateo.io restactions e2e-admin admins)" yes "a decider may read the page's RESTAction"
@@ -608,6 +629,7 @@ expect "$(sar delete identity.krateo.io agentclientrequests e2e-decider admins)"
 expect "$(sar get widgets.templates.krateo.io tabs e2e-nonadmin)" no "a non-decider may NOT read the page's tabs"
 expect "$(sar delete widgets.templates.krateo.io tabs e2e-admin admins)" no "a decider may NOT delete the page's tabs (read only)"
 [ "$FAILS" = "$F0" ] || { echo "      last review reason: $(cat "$W/sar.reason")"; kubectl -n $NS get role,rolebinding identity-lifecycle-deciders -o yaml | grep -v "^  \(uid\|resourceVersion\|creationTimestamp\)" | sed 's/^/      /'; }
+fi
 
 pf krateo-system svc/identity-lifecycle-intake 18090 80
 IN=http://localhost:18090/request-access/api/v1/requests
@@ -661,6 +683,11 @@ confirm_by_email() { # confirm_by_email <email> <username>: the page checks the 
   waitFor 30 kubectl -n $NS get accessrequest "$(arname "$1")" || fail "the submitted name of $1 filed no request"
 }
 file() { file_unconfirmed "$1" "$2"; confirm_by_email "$1" "$2"; }
+
+if [ -n "${UPGRADE_FROM:-}" ]; then
+  . "$ROOT/hack/e2e-upgrade-arm.sh"
+  exit $?
+fi
 
 step "6. intake, email confirmation, and the username chosen on the confirmation page"
 # Filed now, never confirmed: checked for its expiry (confirmation.ttl 4m) at the end.
@@ -740,6 +767,9 @@ code=$(post "$(body ADA@e2e.example.invalid)"); dup=$(cat "$W/resp")
 expect "$code/$dup" "202/$ACCEPTED" "a duplicate (same email) gets the same 202"
 waitFor 30 sh -c "! kubectl -n $NS get accessrequestsubmission $SUBN >/dev/null 2>&1" && pass "a submission for an address with a request is deleted" || fail "duplicate submission kept"
 expect "$(confmails $E_ADA)" 1 "and no second confirmation email is sent"
+# repeatNotice is on by default: the address owner (Pending request: "already being reviewed") gets ONE notice.
+for i in $(seq 1 30); do [ "$(repnmails $E_ADA)" -ge 1 ] && break; sleep 2; done
+expect "$(repnmails $E_ADA)" 1 "repeatNotice (default on): the duplicate's address got ONE repeat-request notice"
 code=$(post "$(body bot@e2e.example.invalid https://spam.example)"); hp=$(cat "$W/resp")
 expect "$code/$hp" "202/$ACCEPTED" "a honeypot gets the same 202"
 expect "$(kubectl -n $NS get accessrequestsubmission "$(subname bot@e2e.example.invalid)" -o name 2>/dev/null)" "" "the honeypot created nothing"
@@ -996,6 +1026,8 @@ kubectl -n $NS "${DEC[@]}" delete accessrequest "$RREJ" --wait=false >/dev/null 
   && pass "a decider may delete a Rejected request" || fail "a decider's delete of a Rejected request was refused"
 waitFor 60 sh -c "! kubectl -n $NS get accessrequest $RREJ >/dev/null 2>&1" && pass "the Rejected request is gone" || fail "Rejected request still present: $(ar "$RREJ" '{.metadata.finalizers}')"
 # Positive control: deleting it freed the one-request-per-email guard, so the same email files a new request.
+# The first filing's confirmation mail is still in the sink: clear the address's mails so the second filing's is counted alone.
+curl -sf -X DELETE "$MP/api/v1/search?query=to:%22rej@e2e.example.invalid%22" >/dev/null
 file rej@e2e.example.invalid e2erej
 expect "$(ar "$RREJ" '{.spec.decision}')" "Pending" "the same email files a new request after the Rejected one is deleted"
 kubectl -n $NS delete accessrequest "$RPEND" "$RREJ" --wait=false >/dev/null 2>&1 || true
@@ -1320,6 +1352,7 @@ oidc_code() {
   kc_code "$1" "$2" "$url" https://cmp.example.com/ "$W/jar-login-$1"
 }
 
+if [ -n "${BRIDGE_RENDERED:-}" ]; then
 # The IDE's sign-in, as Claude Code or Cursor does it: Keycloak's krateo-ide client, code + PKCE,
 # a loopback redirect (no listener is needed: the code is read from Keycloak's redirect), then the
 # code for an access token at Keycloak's token endpoint. An MCP bridge, mapped in authn as an agent
@@ -1391,6 +1424,9 @@ expect "$(printf %s "$IDE_AT" | jwt_claims | jq -r --arg a "$MCP_AUD" '[((.aud |
 delegate "$IDE_AT" "$ISSUED_AUD"
 expect "$DCODE/$(jq -r '.details.causes[0].reason // empty' "$W/delegate.json")" "403/SubjectNotSignedIn" "/delegate refuses $J before the first portal sign-in: 403 SubjectNotSignedIn"
 expect "$(kubectl -n krateo-system get secret "$J-clientconfig" -o name 2>/dev/null)" "" "the refused exchange wrote no credential for $J"
+else
+  echo "SKIPPED  the IDE sign-in before the first portal sign-in (the bridge mapping, the IDE client, the SubjectNotSignedIn refusal): BRIDGE_RENDERED is unset (the MCP bridge chart, agentiko-mcp-server, is in a private repository, so a public CI run cannot render it)"
+fi
 
 oidc_code "$J" "$JPW"
 [ -n "$CODE" ] && pass "Keycloak signed the user in and returned a code" || fail "no code from Keycloak: $(grep -oE '(kc-feedback-text|input-error)[^>]*>[^<]+' "$BD" | head -1)"
@@ -1411,6 +1447,7 @@ waitFor 30 tenant_objects && pass "the tenant's Role, LimitRange and ResourceQuo
 waitFor 90 sh -c "[ \"\$(kubectl -n $NS get accessrequest $RJ -o jsonpath='{.status.phase}')\" = Onboarded ]" \
   && pass "the request is Onboarded: authn says the name's claim is THIS user's (issuer + Keycloak id)" || fail "phase after the sign-in: $(ar "$RJ" '{.status.phase}')"
 
+if [ -n "${BRIDGE_RENDERED:-}" ]; then
 step "15c. the IDE sign-in after the first portal sign-in: /delegate exchanges the IDE's token for the person"
 ide_token "$J" "$JPW" post && pass "the IDE gets a fresh Keycloak access token for $J" || fail "no IDE access token for $J after the portal sign-in"
 delegate "$IDE_AT" "$ISSUED_AUD"
@@ -1575,6 +1612,9 @@ kubectl -n krateo-system delete serviceaccounts.serviceaccount.authn.krateo.io "
 kubectl -n krateo-system delete serviceaccount "$GC" --ignore-not-found >/dev/null
 kubectl -n krateo-system delete oidcconfigs.oidc.authn.krateo.io "$GC" --ignore-not-found >/dev/null
 rm -f "$W/delegate.json"; unset IDE_AT DCLAIMS
+else
+  echo "SKIPPED  step 15c (the IDE sign-in after the first portal sign-in): BRIDGE_RENDERED is unset (the MCP bridge chart, agentiko-mcp-server, is in a private repository, so a public CI run cannot render it)"
+fi
 
 step "15b. allowedGroups is enforced: a realm user in no admitted group is refused at sign-in"
 # The OIDCConfig above admits [tenants, admins] (the path-mode install's decided shape). A realm group
@@ -1604,11 +1644,14 @@ oidc_code "$O" "$OPW"
 LST=$(curl -s -o "$W/login-o2.json" -w '%{http_code}' -H "X-Auth-Code: $CODE" -H "X-Code-Verifier: $VER" "http://localhost:18192/oidc/login?name=keycloak")
 expect "$LST" 200 "control: $O in tenants is admitted (the refusal was the group, nothing else)"
 unset OPW
+else
+  echo "SKIPPED  steps 15, 15b and 15c (the whole journey, allowedGroups, the IDE sign-in): TENANT_POLICY is unset, and they need the tenant onboarding policy"
 fi
 
 echo
 kubectl -n $NS get accessrequests -o wide
 echo
 echo "$PASSES passed, $FAILS failed"
+echo "SUMMARY FAILS=$FAILS PASSES=$PASSES"
 [ "$FAILS" -gt 0 ] && { diagnose; exit 1; }
 echo "all AccessRequest e2e checks passed"
