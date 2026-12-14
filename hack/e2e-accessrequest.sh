@@ -100,12 +100,14 @@ set -uo pipefail
 : "${EXPECT_CONTEXT:?the context this run may write to}"
 : "${IMAGE:?ghcr.io/...:<tag>@sha256:<digest>}"
 : "${REALM_RENDERED:?helm template output of krateo-keycloak-realm}"
-: "${BRIDGE_RENDERED:?helm template output of agentiko-mcp-server (auth.mode=exchange)}"
+: "${BRIDGE_RENDERED:=}"; [ -n "${UPGRADE_FROM:-}" ] || : "${BRIDGE_RENDERED:?helm template output of agentiko-mcp-server (auth.mode=exchange)}"
 : "${AUTHN_VERSION:?authn release, e.g. 0.61.0}"
 : "${AUTHN_CHARTS:?directory holding authn.tgz and authn-crds.tgz}"
 : "${AUTHN_IMAGE_DIGEST:?sha256:<digest> of ghcr.io/krateo-platformops/authn:\$AUTHN_VERSION}"
 # CLIENT_ROLES and the client itself come from the realm chart (REALM_RENDERED, step 3).
-case "$IMAGE" in *@sha256:*) ;; *) echo "IMAGE must be pinned by digest"; exit 2;; esac
+# The upgrade arm (UPGRADE_FROM) runs a locally built image loaded into the cluster: no digest to pin.
+[ -n "${UPGRADE_FROM:-}" ] || case "$IMAGE" in *@sha256:*) ;; *) echo "IMAGE must be pinned by digest"; exit 2;; esac
+[ -z "${UPGRADE_FROM:-}" ] || : "${UPGRADE_FROM_IMAGE_DIGEST:?sha256:<digest> of ghcr.io/krateo-platformops/identity-lifecycle:\$UPGRADE_FROM}"
 ctx=$(kubectl config current-context 2>/dev/null || true)
 [ "$ctx" = "$EXPECT_CONTEXT" ] || { echo "refusing: current context '$ctx' is not '$EXPECT_CONTEXT'"; exit 2; }
 
@@ -421,7 +423,9 @@ kubectl create ns krateo-system >/dev/null 2>&1
 printf %s "$CS" | kubectl -n krateo-system create secret generic "$ILC_SECRET_NAME" --from-file="$ILC_SECRET_KEY"=/dev/stdin >/dev/null
 HSSECRET="$(openssl rand -hex 24)"
 kubectl -n krateo-system create secret generic hubspot-signing --from-literal=secret="$HSSECRET" >/dev/null
-helm install il-crds "$W/identity-lifecycle-crds" -n krateo-system --wait > "$W/crds.log" 2>&1 \
+CRDS_CHART="$W/identity-lifecycle-crds"; CRDS_ARGS=()
+[ -z "${UPGRADE_FROM:-}" ] || { CRDS_CHART=oci://ghcr.io/krateo-platformops/charts/identity-lifecycle-crds; CRDS_ARGS=(--version "$UPGRADE_FROM"); }
+helm install il-crds "$CRDS_CHART" ${CRDS_ARGS[@]+"${CRDS_ARGS[@]}"} -n krateo-system --wait > "$W/crds.log" 2>&1 \
   && pass "CRD chart installed" || { fail "CRD chart"; cat "$W/crds.log"; exit 1; }
 cat > "$W/values.yaml" <<EOF
 image: {repository: "${IMAGE%%:*}", tag: "${IMAGE#*:}", pullPolicy: IfNotPresent}
@@ -479,6 +483,8 @@ accessRequest:
     publicBaseUrl: https://cmp.e2e.invalid
     hubspotWebhook: {enabled: true, secretName: hubspot-signing, secretKey: secret, allowV2: true}
 EOF
+# The upgrade arm's fixtures must outlive the upgrade: its confirmation link is checked after it.
+[ -z "${UPGRADE_FROM:-}" ] || sed -i.bak 's/^    ttl: 4m$/    ttl: 30m/' "$W/values.yaml"
 # The render gate, against the cluster (helm looks the CRD up). Its negative arm: an authn
 # mapping CRD without spec.usernameCheck (as an authn before the check serves it) fails the
 # install loudly. Its positive arm: authn-crds 0.44.0, the real one.
@@ -516,16 +522,24 @@ pf krateo-system svc/authn 18191 8082
 waitFor 30 curl -s -o /dev/null http://localhost:18190/usernames/check || { fail "authn port-forwards"; exit 1; }
 expect "$(curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d '{"username":"x"}' http://localhost:18190/usernames/check)" 401 "authn internal: 401 without a Bearer token"
 expect "$(curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d '{"username":"x"}' http://localhost:18191/usernames/check)" 404 "authn public: no /usernames/check (404)"
-helm install il "$W/identity-lifecycle" -n krateo-system -f "$W/values.yaml" --wait --timeout 5m > "$W/il.log" 2>&1 \
+# UPGRADE_FROM: the release under upgrade is installed from the published charts and image (the upgrade
+# arm, hack/e2e-upgrade-arm.sh, upgrades it to this tree); otherwise this tree's chart.
+IL_CHART="$W/identity-lifecycle"; IL_ARGS=()
+[ -z "${UPGRADE_FROM:-}" ] || { IL_CHART=oci://ghcr.io/krateo-platformops/charts/identity-lifecycle
+  IL_ARGS=(--version "$UPGRADE_FROM" --set image.repository=ghcr.io/krateo-platformops/identity-lifecycle --set "image.tag=$UPGRADE_FROM@$UPGRADE_FROM_IMAGE_DIGEST"); }
+helm install il "$IL_CHART" ${IL_ARGS[@]+"${IL_ARGS[@]}"} -n krateo-system -f "$W/values.yaml" --wait --timeout 5m > "$W/il.log" 2>&1 \
   && pass "chart installed" || { fail "chart install"; cat "$W/il.log"; diagnose; exit 1; }
+if [ -z "${UPGRADE_FROM:-}" ]; then
 expect "$(kubectl -n krateo-system get deploy identity-lifecycle-controller -o jsonpath='{.spec.template.spec.containers[0].image}')" "$IMAGE" "controller runs the pinned image"
 expect "$(kubectl -n krateo-system get deploy identity-lifecycle-intake -o jsonpath='{.spec.template.spec.containers[0].image}')" "$IMAGE" "intake runs the pinned image"
+fi
 for k in namespacedmutatingpolicy namespacedvalidatingpolicy; do
   waitFor 60 sh -c "[ \"\$(kubectl -n $NS get $k identity-lifecycle-access-request-decided-by -o jsonpath='{.status.conditionStatus.ready}')\" = true ]" \
     && pass "$k ready" || fail "$k not ready: $(kubectl -n $NS get $k identity-lifecycle-access-request-decided-by -o jsonpath='{.status.conditionStatus}')"
 done
 ISA=system:serviceaccount:krateo-system:identity-lifecycle-intake
 CSA=system:serviceaccount:krateo-system:identity-lifecycle-controller
+if [ -z "${UPGRADE_FROM:-}" ]; then # the upgrade arm installs the released chart first and checks these after the upgrade
 expect "$(kubectl auth can-i create accessrequestsubmissions.identity.krateo.io -n $NS --as $ISA)" yes "intake may create submissions in $NS"
 expect "$(kubectl auth can-i create accessrequestconfirmations.identity.krateo.io -n $NS --as $ISA)" yes "intake may create confirmations in $NS"
 expect "$(kubectl auth can-i get accessrequestconfirmations.identity.krateo.io -n $NS --as $ISA)/$(kubectl auth can-i delete accessrequestconfirmations.identity.krateo.io -n $NS --as $ISA)" yes/yes "intake may get and delete confirmations (read once, by ticket)"
@@ -539,6 +553,7 @@ expect "$(kubectl auth can-i list secrets -A --as $CSA)" no "controller has no c
 expect "$(kubectl -n krateo-system get serviceaccounts.serviceaccount.authn.krateo.io identity-lifecycle-controller -o jsonpath='{.spec.serviceAccountRef.name}/{.spec.usernameCheck.allowed}')" \
   "identity-lifecycle-controller/true" "authn mapping CR: the controller's ServiceAccount opted in"
 expect "$(kubectl auth can-i list accessrequests.identity.krateo.io -A --as $CSA)" no "controller has no cluster-wide accessrequests"
+fi
 # A ResourceQuota refuses every create of what it counts (403) until the quota controller has
 # computed its usage, which for a just-installed CRD can take its full resync period (5m). The
 # intake answers 503 meanwhile. Wait for every counted resource to carry a used value.
@@ -575,6 +590,7 @@ sar() { # sar <verb> <apiGroup> <resource> <user> [group]: allowed (yes/no); the
   jq -r '.status.reason // ""' "$W/sar.json" > "$W/sar.reason"
   jq -r 'if .status.allowed then "yes" else "no" end' "$W/sar.json"
 }
+if [ -z "${UPGRADE_FROM:-}" ]; then # the current chart's grants: the upgrade arm checks them AFTER the upgrade
 F0=$FAILS
 expect "$(sar get widgets.templates.krateo.io tables e2e-admin admins)" yes "a decider (group admins) may read the portal page's widgets"
 expect "$(sar get templates.krateo.io restactions e2e-admin admins)" yes "a decider may read the page's RESTAction"
@@ -599,6 +615,7 @@ expect "$(sar delete identity.krateo.io agentclientrequests e2e-decider admins)"
 expect "$(sar get widgets.templates.krateo.io tabs e2e-nonadmin)" no "a non-decider may NOT read the page's tabs"
 expect "$(sar delete widgets.templates.krateo.io tabs e2e-admin admins)" no "a decider may NOT delete the page's tabs (read only)"
 [ "$FAILS" = "$F0" ] || { echo "      last review reason: $(cat "$W/sar.reason")"; kubectl -n $NS get role,rolebinding identity-lifecycle-deciders -o yaml | grep -v "^  \(uid\|resourceVersion\|creationTimestamp\)" | sed 's/^/      /'; }
+fi
 
 pf krateo-system svc/identity-lifecycle-intake 18090 80
 IN=http://localhost:18090/request-access/api/v1/requests
@@ -652,6 +669,11 @@ confirm_by_email() { # confirm_by_email <email> <username>: the page checks the 
   waitFor 30 kubectl -n $NS get accessrequest "$(arname "$1")" || fail "the submitted name of $1 filed no request"
 }
 file() { file_unconfirmed "$1" "$2"; confirm_by_email "$1" "$2"; }
+
+if [ -n "${UPGRADE_FROM:-}" ]; then
+  . "$ROOT/hack/e2e-upgrade-arm.sh"
+  exit $?
+fi
 
 step "6. intake, email confirmation, and the username chosen on the confirmation page"
 # Filed now, never confirmed: checked for its expiry (confirmation.ttl 4m) at the end.
