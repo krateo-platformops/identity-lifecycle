@@ -75,7 +75,7 @@ func OptionsFromEnv() (*option.AccessRequestOptions, error) {
 	o.ConflictRetry = option.ConflictRetryOptions{
 		BackoffBase: env.Duration(arEnv+"CONFLICT_RETRY_BASE", DefaultConflictBackoffBase),
 		BackoffMax:  env.Duration(arEnv+"CONFLICT_RETRY_MAX", DefaultConflictBackoffMax),
-		MaxAttempts: int32(env.Int(arEnv+"CONFLICT_RETRY_ATTEMPTS", DefaultConflictMaxAttempts)),
+		MaxAttempts: int64(env.Int(arEnv+"CONFLICT_RETRY_ATTEMPTS", DefaultConflictMaxAttempts)),
 	}
 	var missing []string
 	need := func(k, v string) {

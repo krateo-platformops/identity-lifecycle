@@ -268,7 +268,7 @@ spec:
                   attempts:
                     description: 'Attempts: the checks that found the name taken,
                       counted when due.'
-                    format: int32
+                    format: int64
                     type: integer
                   exhaustedAt:
                     description: |-
@@ -279,7 +279,7 @@ spec:
                   maxAttempts:
                     description: 'MaxAttempts: the bound in force when the last attempt
                       was counted.'
-                    format: int32
+                    format: int64
                     type: integer
                   nextAttemptAt:
                     description: 'NextAttemptAt: the next backed-off re-check; absent

@@ -37,9 +37,9 @@ const reasonConflictRetriesExhausted plumbingevent.Reason = "ConflictRetriesExha
 // conflictDelay is the wait before attempt n+1, n >= 1: base doubling per
 // attempt up to max, then jittered into its upper half so that requests
 // that conflicted together do not re-check together. Never above max.
-func conflictDelay(base, max time.Duration, n int32, rnd func() float64) time.Duration {
+func conflictDelay(base, max time.Duration, n int64, rnd func() float64) time.Duration {
 	d := base
-	for i := int32(1); i < n && d < max; i++ {
+	for i := int64(1); i < n && d < max; i++ {
 		d *= 2
 	}
 	if d > max {

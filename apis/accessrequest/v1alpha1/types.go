@@ -325,10 +325,10 @@ type HubSpotStatus struct {
 // after a bounded number of attempts (the regular poll still re-checks).
 type ConflictStatus struct {
 	// Attempts: the checks that found the name taken, counted when due.
-	Attempts int32 `json:"attempts,omitempty"`
+	Attempts int64 `json:"attempts,omitempty"`
 
 	// MaxAttempts: the bound in force when the last attempt was counted.
-	MaxAttempts int32 `json:"maxAttempts,omitempty"`
+	MaxAttempts int64 `json:"maxAttempts,omitempty"`
 
 	// NextAttemptAt: the next backed-off re-check; absent once exhausted.
 	NextAttemptAt *metav1.Time `json:"nextAttemptAt,omitempty"`

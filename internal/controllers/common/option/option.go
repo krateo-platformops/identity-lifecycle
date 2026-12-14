@@ -147,7 +147,7 @@ type RejectionOptions struct {
 type ConflictRetryOptions struct {
 	BackoffBase time.Duration
 	BackoffMax  time.Duration
-	MaxAttempts int32
+	MaxAttempts int64
 }
 
 // PriorTrialOptions name the two ConfigMaps of the trial-reaper that an

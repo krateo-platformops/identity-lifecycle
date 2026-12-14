@@ -12,7 +12,7 @@ import (
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
 )
 
-func withConflictRetry(base, max time.Duration, attempts int32) harnessOpt {
+func withConflictRetry(base, max time.Duration, attempts int64) harnessOpt {
 	return func(o *option.AccessRequestOptions) {
 		o.ConflictRetry = option.ConflictRetryOptions{BackoffBase: base, BackoffMax: max, MaxAttempts: attempts}
 	}
@@ -22,7 +22,7 @@ func TestConflictDelayDoublesCapsAndJitters(t *testing.T) {
 	base, max := 10*time.Second, 70*time.Second
 	top := func() float64 { return 1 }
 	low := func() float64 { return 0 }
-	for n, want := range map[int32]time.Duration{1: 10 * time.Second, 2: 20 * time.Second, 3: 40 * time.Second, 4: 70 * time.Second, 9: 70 * time.Second} {
+	for n, want := range map[int64]time.Duration{1: 10 * time.Second, 2: 20 * time.Second, 3: 40 * time.Second, 4: 70 * time.Second, 9: 70 * time.Second} {
 		if got := conflictDelay(base, max, n, top); got != want {
 			t.Errorf("attempt %d, no jitter reduction: got %s want %s", n, got, want)
 		}
@@ -38,7 +38,7 @@ func TestConflictDelayDoublesCapsAndJitters(t *testing.T) {
 }
 
 // conflictHarness: ada approved while authn holds the name.
-func conflictHarness(t *testing.T, attempts int32) (*harness, *recordedEvents) {
+func conflictHarness(t *testing.T, attempts int64) (*harness, *recordedEvents) {
 	t.Helper()
 	h := newHarness(t, nil, nil, withoutHubSpot, withConflictRetry(30*time.Second, 5*time.Minute, attempts))
 	ev := &recordedEvents{}
@@ -82,7 +82,7 @@ func TestConflictIsRetriedWithBackoffThenExhausted(t *testing.T) {
 		t.Fatalf("an early reconcile moved the retry: %+v", cs)
 	}
 
-	for want, wait := range map[int32]time.Duration{2: 60 * time.Second, 3: 120 * time.Second} {
+	for want, wait := range map[int64]time.Duration{2: 60 * time.Second, 3: 120 * time.Second} {
 		h.mu.Lock()
 		h.now = next
 		h.mu.Unlock()
