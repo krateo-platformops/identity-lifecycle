@@ -186,7 +186,11 @@ waitFor 30 curl -sf -o /dev/null "$MP/api/v1/info" || { fail "mailpit port-forwa
 mails() { curl -sf "$MP/api/v1/search?query=to:%22$1%22" | jq -r '.messages_count // 0'; }
 CONFIRM_SUBJECT="Confirm your Krateo access request"
 # Keycloak's mails to an address (the set-password email), the confirmation left out.
-kcmails() { curl -sf "$MP/api/v1/search?query=to:%22$1%22&limit=200" | jq -r --arg c "$CONFIRM_SUBJECT" '[.messages[] | select(.Subject != $c)] | length'; }
+# (and the repeat-submission notices: repeatNotice is on by default, see repnmails).
+REPEAT_SUBJECTS='["You already have a Krateo account","Your Krateo request is already being reviewed"]'
+kcmails() { curl -sf "$MP/api/v1/search?query=to:%22$1%22&limit=200" | jq -r --arg c "$CONFIRM_SUBJECT" --argjson r "$REPEAT_SUBJECTS" '[.messages[] | select(.Subject != $c and (.Subject | IN($r[]) | not))] | length'; }
+# The notices sent to an address that filed again while it already had a request.
+repnmails() { curl -sf "$MP/api/v1/search?query=to:%22$1%22&limit=200" | jq -r --argjson r "$REPEAT_SUBJECTS" '[.messages[] | select(.Subject | IN($r[]))] | length'; }
 confmails() { curl -sf "$MP/api/v1/search?query=to:%22$1%22&limit=200" | jq -r --arg c "$CONFIRM_SUBJECT" '[.messages[] | select(.Subject == $c)] | length'; }
 
 step "2. Keycloak ($KC_IMAGE) in namespace idp"
@@ -754,6 +758,9 @@ code=$(post "$(body ADA@e2e.example.invalid)"); dup=$(cat "$W/resp")
 expect "$code/$dup" "202/$ACCEPTED" "a duplicate (same email) gets the same 202"
 waitFor 30 sh -c "! kubectl -n $NS get accessrequestsubmission $SUBN >/dev/null 2>&1" && pass "a submission for an address with a request is deleted" || fail "duplicate submission kept"
 expect "$(confmails $E_ADA)" 1 "and no second confirmation email is sent"
+# repeatNotice is on by default: the address owner (Pending request: "already being reviewed") gets ONE notice.
+for i in $(seq 1 30); do [ "$(repnmails $E_ADA)" -ge 1 ] && break; sleep 2; done
+expect "$(repnmails $E_ADA)" 1 "repeatNotice (default on): the duplicate's address got ONE repeat-request notice"
 code=$(post "$(body bot@e2e.example.invalid https://spam.example)"); hp=$(cat "$W/resp")
 expect "$code/$hp" "202/$ACCEPTED" "a honeypot gets the same 202"
 expect "$(kubectl -n $NS get accessrequestsubmission "$(subname bot@e2e.example.invalid)" -o name 2>/dev/null)" "" "the honeypot created nothing"
@@ -991,6 +998,8 @@ kubectl -n $NS "${DEC[@]}" delete accessrequest "$RREJ" --wait=false >/dev/null 
   && pass "a decider may delete a Rejected request" || fail "a decider's delete of a Rejected request was refused"
 waitFor 60 sh -c "! kubectl -n $NS get accessrequest $RREJ >/dev/null 2>&1" && pass "the Rejected request is gone" || fail "Rejected request still present: $(ar "$RREJ" '{.metadata.finalizers}')"
 # Positive control: deleting it freed the one-request-per-email guard, so the same email files a new request.
+# The first filing's confirmation mail is still in the sink: clear the address's mails so the second filing's is counted alone.
+curl -sf -X DELETE "$MP/api/v1/search?query=to:%22rej@e2e.example.invalid%22" >/dev/null
 file rej@e2e.example.invalid e2erej
 expect "$(ar "$RREJ" '{.spec.decision}')" "Pending" "the same email files a new request after the Rejected one is deleted"
 kubectl -n $NS delete accessrequest "$RPEND" "$RREJ" --wait=false >/dev/null 2>&1 || true

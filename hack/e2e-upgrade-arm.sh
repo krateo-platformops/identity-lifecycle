@@ -113,8 +113,8 @@ for r in descriptions alerts segmenteds; do
 done
 CRD_BEFORE="$W/crds-before.json"; crd_shapes > "$CRD_BEFORE"
 uexpect "$(jq -s 'length' "$CRD_BEFORE")" 7 "the CRD shapes are recorded: seven identity.krateo.io CRDs before the upgrade"
-M_CONF_PEND=$(confmails $E_PEND); M_KC_PEND=$(kcmails $E_PEND)
-echo "      mail to the Pending fixture's address before the upgrade: $M_CONF_PEND confirmation, $M_KC_PEND other"
+M_CONF_PEND=$(confmails $E_PEND); M_ALL_PEND=$(mails $E_PEND)
+echo "      mail to the Pending fixture's address before the upgrade: $M_CONF_PEND confirmation, $M_ALL_PEND in all"
 [ "$M_CONF_PEND" = 1 ] || ufatal "the Pending fixture's address has no confirmation mail ($M_CONF_PEND)"
 
 step "U3. helm upgrade: the CRDs chart first, then the app chart, full values again, repeatNotice off"
@@ -201,7 +201,7 @@ repeat_submit() { # repeat_submit <email>: a second submission through the intak
 }
 uexpect "$(repeat_submit $E_PEND)" handled "a repeat submission from the Pending request's address: 202, handled and deleted by the controller"
 sleep 15 # a mail would be sent within the controller's pass
-uexpect "$(confmails $E_PEND)/$(kcmails $E_PEND)" "$M_CONF_PEND/$M_KC_PEND" "repeatNotice disabled: NO mail was sent to that address (the confirmation it already had is the only one)"
+uexpect "$(confmails $E_PEND)/$(mails $E_PEND)/$(repnmails $E_PEND)" "$M_CONF_PEND/$M_ALL_PEND/0" "repeatNotice disabled: NO mail was sent to that address (the confirmation it already had is the only one)"
 uexpect "$(ar "$R_PEND" '{.metadata.annotations.access\.krateo\.io/repeat-notice-at}')" "" "and no repeat-notice-at annotation was written"
 uexpect "$(kubectl -n $NS get accessrequests -o name | wc -l | tr -d ' ')" 2 "the repeat filed no request (the Pending and the Approved ones remain)"
 
@@ -221,8 +221,8 @@ helm upgrade il "$W/identity-lifecycle" -n $KS -f "$W/values.yaml" -f "$W/repeat
   && upass "helm upgrade il with repeatNotice.enabled true" || { ufail "helm upgrade il (enabled)"; cat "$W/up-il2.log"; }
 intake_up && upass "the intake answers" || ufail "the intake does not answer"
 uexpect "$(repeat_submit $E_PEND)" handled "the same repeat submission, handled by the controller"
-for i in $(seq 1 30); do [ "$(kcmails $E_PEND)" -ge 1 ] && break; sleep 2; done
-uexpect "$(kcmails $E_PEND)" 1 "repeatNotice enabled: ONE notice mail arrived at the sink (so the sink and this check can see a notice)"
+for i in $(seq 1 30); do [ "$(repnmails $E_PEND)" -ge 1 ] && break; sleep 2; done
+uexpect "$(repnmails $E_PEND)" 1 "repeatNotice enabled: ONE notice mail arrived at the sink (so the sink and this check can see a notice)"
 uexpect "$(confmails $E_PEND)" "$M_CONF_PEND" "and it is not another confirmation mail"
 [ -n "$(ar "$R_PEND" '{.metadata.annotations.access\.krateo\.io/repeat-notice-at}')" ] && upass "the rate-limit annotation repeat-notice-at was written" || ufail "no repeat-notice-at annotation"
 
