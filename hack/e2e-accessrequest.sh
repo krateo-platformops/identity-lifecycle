@@ -970,6 +970,10 @@ sleep 5
 expect "$(confcount $E_RE)" 3 "and no email (only a pending request resends)"
 expect "$(kubectl -n $NS get accessrequestconfirmations -o name | wc -l | tr -d ' ')" 0 "no resend ticket is left behind"
 kubectl -n $NS delete accessrequest "$(arname $E_RE)" >/dev/null
+# The requests quota counts asynchronously: wait until its usage matches the stored requests, so the
+# cap step later reads a settled count (its cap Event needs stored >= cap).
+waitFor 60 sh -c "[ \"\$(kubectl -n $NS get resourcequota identity-lifecycle-access-requests -o jsonpath='{.status.used.count/accessrequests\\.identity\\.krateo\\.io}')\" = \"\$(kubectl -n $NS get accessrequests -o name | wc -l | tr -d ' ')\" ]" \
+  && pass "the requests quota usage matches the stored requests" || fail "quota usage did not settle"
 
 step "10a. adoption: a lost status write after the user create, then the next pass adopts the user"
 E_AD=adopt@e2e.example.invalid; R_AD=$(arname $E_AD)
