@@ -46,9 +46,10 @@ func Main(args []string, build string) int {
 	maxHolds := fs.Int("max-holds", env.Int(envPrefix+"MAX_HOLDS", DefaultMaxHolds), "Checks and submits held at once by this pod (then 503).")
 	tokenPerMinute := fs.Int("token-checks-per-minute", env.Int(envPrefix+"TOKEN_CHECKS_PER_MINUTE", 10), "Username checks per minute per link token (best effort; the controller's budget is the gate).")
 	tokenBurst := fs.Int("token-burst", env.Int(envPrefix+"TOKEN_BURST", 10), "Burst of username checks per link token.")
-	resendPerMinute := fs.Int("resend-rate-per-minute", env.Int(envPrefix+"RESEND_RATE_PER_MINUTE", DefaultResendRatePerMinute), "Confirmation-email resends per minute per client IP (their global bucket is the page's).")
+	resendPerMinute := fs.Int("resend-rate-per-minute", env.Int(envPrefix+"RESEND_RATE_PER_MINUTE", DefaultResendRatePerMinute), "Confirmation-email resends per minute per client IP.")
 	resendBurst := fs.Int("resend-burst", env.Int(envPrefix+"RESEND_BURST", DefaultResendBurst), "Burst of resends per client IP.")
-	resendInterval := fs.Duration("resend-interval", env.Duration(envPrefix+"RESEND_INTERVAL", DefaultResendInterval), "The least time between two resends for one address (best effort per replica; the controller's is the gate).")
+	resendGlobalPerMinute := fs.Int("resend-global-rate-per-minute", env.Int(envPrefix+"RESEND_GLOBAL_RATE_PER_MINUTE", DefaultResendGlobalRatePerMinute), "Resends per minute across all clients (their own bucket, burst equal to it).")
+	resendInterval := fs.Duration("resend-interval", env.Duration(envPrefix+"RESEND_INTERVAL", DefaultResendInterval), "The controller's least time between two resends of a request, served on the config route (the controller enforces it).")
 	resendFloor := fs.Duration("resend-floor", env.Duration(envPrefix+"RESEND_FLOOR", DefaultResendFloor), "The least time a resend answer takes, so its timing does not tell whether the address has a pending request.")
 	confirmationTTL := fs.Duration("confirmation-ttl", env.Duration(envPrefix+"CONFIRMATION_TTL", 0), "The confirmation link's lifetime, the controller's own confirmation.ttl, served on GET /request-access/api/v1/config; unset, the route is 404.")
 	metricsListen := fs.String("metrics-listen", env.String(envPrefix+"METRICS_LISTEN", ":9090"), "Address of the metrics listener (never routed publicly).")
@@ -115,31 +116,32 @@ func Main(args []string, build string) int {
 	}
 
 	srv := New(Config{
-		Namespace:               *namespace,
-		MaxBodyBytes:            int64(*maxBody),
-		RatePerMinute:           float64(*perMinute),
-		Burst:                   *burst,
-		GlobalRatePerMinute:     float64(*globalPerMinute),
-		GlobalBurst:             *globalBurst,
-		HubSpotRatePerMinute:    float64(*hubspotPerMinute),
-		HubSpotBurst:            *hubspotBurst,
-		PageRatePerMinute:       float64(*pagePerMinute),
-		PageBurst:               *pageBurst,
-		PageGlobalRatePerMinute: float64(*pageGlobalPerMinute),
-		PageGlobalBurst:         *pageGlobalBurst,
-		HoldTimeout:             *holdTimeout,
-		ExpiredFloor:            *expiredFloor,
-		MaxHolds:                *maxHolds,
-		ResendRatePerMinute:     float64(*resendPerMinute),
-		ResendBurst:             *resendBurst,
-		ResendInterval:          *resendInterval,
-		ResendFloor:             *resendFloor,
-		ConfirmationTTL:         *confirmationTTL,
-		TokenChecksPerMinute:    float64(*tokenPerMinute),
-		TokenBurst:              *tokenBurst,
-		TrustedProxies:          nets,
-		HubSpotSecret:           secret,
-		Verifier:                Verifier{PublicBaseURL: *publicBase, AllowV2: *allowV2, V2TimestampField: *v2Field, V2MaxSkew: *v2Skew},
+		Namespace:                 *namespace,
+		MaxBodyBytes:              int64(*maxBody),
+		RatePerMinute:             float64(*perMinute),
+		Burst:                     *burst,
+		GlobalRatePerMinute:       float64(*globalPerMinute),
+		GlobalBurst:               *globalBurst,
+		HubSpotRatePerMinute:      float64(*hubspotPerMinute),
+		HubSpotBurst:              *hubspotBurst,
+		PageRatePerMinute:         float64(*pagePerMinute),
+		PageBurst:                 *pageBurst,
+		PageGlobalRatePerMinute:   float64(*pageGlobalPerMinute),
+		PageGlobalBurst:           *pageGlobalBurst,
+		HoldTimeout:               *holdTimeout,
+		ExpiredFloor:              *expiredFloor,
+		MaxHolds:                  *maxHolds,
+		ResendRatePerMinute:       float64(*resendPerMinute),
+		ResendBurst:               *resendBurst,
+		ResendGlobalRatePerMinute: float64(*resendGlobalPerMinute),
+		ResendInterval:            *resendInterval,
+		ResendFloor:               *resendFloor,
+		ConfirmationTTL:           *confirmationTTL,
+		TokenChecksPerMinute:      float64(*tokenPerMinute),
+		TokenBurst:                *tokenBurst,
+		TrustedProxies:            nets,
+		HubSpotSecret:             secret,
+		Verifier:                  Verifier{PublicBaseURL: *publicBase, AllowV2: *allowV2, V2TimestampField: *v2Field, V2MaxSkew: *v2Skew},
 	}, kube, func(msg string, kv ...any) { logger.Info(msg, kv...) })
 	srv.SetWarn(func(msg string, kv ...any) { logger.Warn(msg, kv...) })
 

@@ -189,7 +189,10 @@ spec:
                 format: date-time
                 type: string
               expiresAt:
-                description: ExpiresAt is when the submission is deleted unconfirmed.
+                description: |-
+                  ExpiresAt is when the link TokenHash belongs to stops working. A
+                  resend never extends it. The submission is deleted unconfirmed once
+                  every live link (this one and the next) has expired.
                 format: date-time
                 type: string
               failures:
@@ -220,13 +223,28 @@ spec:
                   spent; past the configured maximum a check is answered Limit.
                 format: int32
                 type: integer
+              nextExpiresAt:
+                description: NextExpiresAt is when the link NextTokenHash belongs
+                  to stops working.
+                format: date-time
+                type: string
+              nextTokenHash:
+                description: |-
+                  NextTokenHash is the hex SHA-256 of the token a resend emailed, held
+                  beside TokenHash until one of them is used: the requester's earlier
+                  link keeps working (anyone knowing the address can ask for a resend),
+                  and a failed resend mail leaves it intact. At most two links are ever
+                  live. The first use of the next link promotes it (and the earlier one
+                  stops working); the first use of the earlier link clears it. A new
+                  resend replaces it.
+                type: string
               phase:
                 description: Phase (Unconfirmed).
                 type: string
               resends:
                 description: |-
                   Resends counts the confirmation emails re-sent on request (each one
-                  replaces the token); past the configured maximum a resend is dropped.
+                  replaces the next token); past the configured maximum a resend is dropped.
                   It is a budget of the request, not of one token: it is never reset.
                 format: int32
                 type: integer

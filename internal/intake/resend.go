@@ -2,8 +2,6 @@ package intake
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"time"
@@ -18,7 +16,10 @@ import (
 const (
 	DefaultResendRatePerMinute = 2
 	DefaultResendBurst         = 2
-	DefaultResendInterval      = time.Minute
+	// DefaultResendGlobalRatePerMinute is the resend route's own shared bucket (burst equal to it),
+	// at least ten clients' worth of the per-client one.
+	DefaultResendGlobalRatePerMinute = 20
+	DefaultResendInterval            = time.Minute
 	// DefaultResendFloor is the least time a resend takes, answered or dropped.
 	DefaultResendFloor = 300 * time.Millisecond
 	// The config route's per-client and global buckets (global at least ten clients' worth).
@@ -28,7 +29,7 @@ const (
 	configGlobalBurst         = 200
 )
 
-// bodyConfig is built per request from the configured values.
+// configBody is the config route's answer, built per request from the configured values.
 type configBody struct {
 	ConfirmationTTLSeconds int64 `json:"confirmationTtlSeconds"`
 	ResendIntervalSeconds  int64 `json:"resendIntervalSeconds"`
@@ -72,10 +73,12 @@ type resendRequest struct {
 // The controller acts on the ticket only for a submission still awaiting
 // confirmation (resend.go in the controller) and drops it otherwise. What the
 // requester can observe (status, body, and, by the floor, timing) is the same
-// for a pending request, a confirmed or missing one, and an address limited
-// per address: nothing says which. Only the per-client limit (429), a
+// for a pending request and a confirmed or missing one: nothing says which. Only the per-client limit (429), a
 // malformed address (400) and an unavailable apiserver or a full quota (503)
-// differ, and none depends on the address's state.
+// differ, and none depends on the address's state. There is no per-address
+// state here: the controller's persisted interval and budget on the
+// submission are the only per-address gate, and a resend it drops is dropped
+// after the same filing and the same answer.
 func (s *Server) resend(w http.ResponseWriter, r *http.Request, body []byte) {
 	start := time.Now()
 	var in resendRequest
@@ -89,18 +92,10 @@ func (s *Server) resend(w http.ResponseWriter, r *http.Request, body []byte) {
 		s.invalid(w, []string{"email"})
 		return
 	}
-	sum := sha256.Sum256([]byte(addr))
-	if !s.email.allow(hex.EncodeToString(sum[:])) {
-		// Dropped silently, as accepted: a 429 here would tell that this address was
-		// asked for a moment ago, which anyone could provoke for any address.
-		s.metrics.limited.WithLabelValues(route(PathResend), "address").Inc()
-		s.padTo(r.Context(), start, s.cfg.ResendFloor)
-		s.reply(w, http.StatusAccepted, bodyAccepted)
-		return
-	}
 	ticket, err := newTicket()
 	if err != nil {
 		s.metrics.unavailable.WithLabelValues("resend", "apiserver").Inc()
+		s.padTo(r.Context(), start, s.cfg.ResendFloor)
 		s.reply(w, http.StatusServiceUnavailable, bodyUnavailable)
 		return
 	}
@@ -115,16 +110,19 @@ func (s *Server) resend(w http.ResponseWriter, r *http.Request, body []byte) {
 	case quotaRefusal(err) == reasonCap:
 		s.metrics.unavailable.WithLabelValues("resend", reasonCap).Inc()
 		s.logWarn("Intake: the confirmation cap is reached; resends are refused with 503")
+		s.padTo(r.Context(), start, s.cfg.ResendFloor)
 		s.reply(w, http.StatusServiceUnavailable, bodyUnavailable)
 		return
 	case quotaRefusal(err) == reasonQuotaPending:
 		s.metrics.unavailable.WithLabelValues("resend", reasonQuotaPending).Inc()
 		s.logWarn(quotaPendingWarning, "route", "resend")
+		s.padTo(r.Context(), start, s.cfg.ResendFloor)
 		s.reply(w, http.StatusServiceUnavailable, bodyUnavailable)
 		return
 	default:
 		s.metrics.unavailable.WithLabelValues("resend", "apiserver").Inc()
 		s.logWarn("Intake: cannot file the resend", "status", statusCode(err))
+		s.padTo(r.Context(), start, s.cfg.ResendFloor)
 		s.reply(w, http.StatusServiceUnavailable, bodyUnavailable)
 		return
 	}

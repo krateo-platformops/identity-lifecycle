@@ -68,10 +68,19 @@ func (h *subHarness) liveHash() string {
 	return s.Status.TokenHash
 }
 
-// A pending request's resend emails a NEW link to the address and REPLACES
-// the token: the old link is Expired from then on, the new one works, and
+func (h *subHarness) nextHash() string {
+	h.t.Helper()
+	s, ok := h.sub()
+	if !ok {
+		h.t.Fatal("no submission")
+	}
+	return s.Status.NextTokenHash
+}
+
+// A pending request's resend emails a NEW link to the address and writes it
+// to the NEXT slot only: the current hash and its expiry are untouched, and
 // the check budgets are not reset.
-func TestResendReplacesTheToken(t *testing.T) {
+func TestResendWritesTheNextSlotOnly(t *testing.T) {
 	h := newSubHarness(t)
 	old := h.emailed()
 	if got := h.check(old, "ada"); got != accessrequestv1alpha1.ResultAvailable {
@@ -91,28 +100,20 @@ func TestResendReplacesTheToken(t *testing.T) {
 		t.Fatal("the resent link carries a new token")
 	}
 	sub, _ := h.sub()
-	if sub.Status.TokenHash != hashOf(fresh) || sub.Status.TokenHash == before.Status.TokenHash {
-		t.Fatal("the stored hash is the new token's, replacing the old one (one live token)")
+	st := sub.Status
+	if st.TokenHash != before.Status.TokenHash || !st.ExpiresAt.Equal(before.Status.ExpiresAt) {
+		t.Fatal("the current link and its expiry are untouched by a resend (no extension)")
 	}
-	if sub.Status.Resends != 1 || sub.Status.LastResendAt == nil || !sub.Status.LastResendAt.Time.Truncate(time.Second).Equal(h.now.Truncate(time.Second)) {
-		t.Fatalf("resend spent and stamped: %+v", sub.Status)
+	if st.NextTokenHash != hashOf(fresh) || st.NextExpiresAt == nil ||
+		!st.NextExpiresAt.Time.Truncate(time.Second).Equal(h.now.Add(DefaultConfirmationTTL).Truncate(time.Second)) {
+		t.Fatalf("the next slot holds the new token's hash, valid for the ttl from the resend: %+v", st)
 	}
-	if !sub.Status.ExpiresAt.Time.Truncate(time.Second).Equal(h.now.Add(DefaultConfirmationTTL).Truncate(time.Second)) {
-		t.Fatalf("expiry restarts from the resend (the email says the link lasts the TTL): %v", sub.Status.ExpiresAt)
+	if st.Resends != 1 || st.LastResendAt == nil {
+		t.Fatalf("resend spent and stamped: %+v", st)
 	}
-	if sub.Status.NameChecks != 1 || sub.Status.FinalSubmits != 0 {
-		t.Fatalf("a resend buys a link, not more tries at names: %+v", sub.Status)
+	if st.NameChecks != 1 || st.FinalSubmits != 0 {
+		t.Fatalf("a resend buys a link, not more tries at names: %+v", st)
 	}
-	if h.check(old, "ada") != accessrequestv1alpha1.ResultExpired || h.submit(old, "ada") != accessrequestv1alpha1.ResultExpired {
-		t.Fatal("the old token is rejected after a resend")
-	}
-	if s, _ := h.sub(); s.Status.Failures != 2 {
-		t.Fatalf("the old token's uses are counted as mismatches, got %d", s.Status.Failures)
-	}
-	if got := h.submit(fresh, "ada"); got != accessrequestv1alpha1.ResultFiled {
-		t.Fatalf("the new token files the request: %s", got)
-	}
-	// The trail: one email.confirmation.resend row, no address or token in it.
 	rows := at.Pick(h.audit.Rec.Records(), auditActionResendEmail, "create", audit.OutcomeSuccess)
 	if len(rows) != 1 {
 		t.Fatalf("one resend row, got %d", len(rows))
@@ -126,9 +127,111 @@ func TestResendReplacesTheToken(t *testing.T) {
 	}
 }
 
-// However often it is asked, a submission has exactly one live token: the
-// stored hash is always the last emailed token's, and only that one verifies.
-func TestResendNeverLeavesTwoLiveTokens(t *testing.T) {
+// Anyone knowing the address can ask for a resend: the requester's own link
+// keeps working through every one of them, and files the request.
+func TestAttackersResendsLeaveTheOriginalLinkWorking(t *testing.T) {
+	h := newSubHarness(t)
+	orig := h.emailed()
+	for i := 0; i < DefaultMaxResends+2; i++ {
+		h.now = h.now.Add(DefaultResendInterval)
+		h.resend()
+	}
+	if s, _ := h.sub(); s.Status.Resends != DefaultMaxResends {
+		t.Fatalf("budget spent: %d", s.Status.Resends)
+	}
+	if got := h.check(orig, "ada"); got != accessrequestv1alpha1.ResultAvailable {
+		t.Fatalf("the original link after the resends: %s", got)
+	}
+	if got := h.submit(orig, "ada"); got != accessrequestv1alpha1.ResultFiled {
+		t.Fatalf("and it files: %s", got)
+	}
+}
+
+// A resend whose mail fails leaves the requester's link working. The budget
+// stays spent, the failed next token simply never arrived, nothing is retried.
+func TestResendMailFailureLeavesTheOriginalLinkWorking(t *testing.T) {
+	h := newSubHarness(t)
+	orig := h.emailed()
+	h.now = h.now.Add(time.Minute)
+	h.mail.fail = true
+	h.resend()
+	s, _ := h.sub()
+	if s.Status.Resends != 1 {
+		t.Fatalf("the resend stays spent, got %d", s.Status.Resends)
+	}
+	if c := s.GetCondition(TypeConfirmationEmail); c.Reason != "Failed" || !strings.Contains(c.Message, "earlier link still works") {
+		t.Fatalf("the condition records the failure for a resend: %+v", c)
+	}
+	if n := len(h.mail.all()); n != 1 {
+		t.Fatalf("nothing was sent, got %d", n)
+	}
+	if got := h.check(orig, "ada"); got != accessrequestv1alpha1.ResultAvailable {
+		t.Fatalf("the original link after a failed resend: %s", got)
+	}
+	if got := h.submit(orig, "ada"); got != accessrequestv1alpha1.ResultFiled {
+		t.Fatalf("and it files: %s", got)
+	}
+	// A later resend works.
+	h2 := newSubHarness(t)
+	h2.emailed()
+	h2.now = h2.now.Add(time.Minute)
+	h2.mail.fail = true
+	h2.resend()
+	h2.mail.fail = false
+	h2.now = h2.now.Add(DefaultResendInterval)
+	h2.resend()
+	if n := len(h2.mail.all()); n != 2 {
+		t.Fatalf("a later resend works, got %d mails", n)
+	}
+}
+
+// The first use of the new link promotes it, and the earlier link stops working.
+func TestUsingTheNewLinkKillsTheOld(t *testing.T) {
+	h := newSubHarness(t)
+	old := h.emailed()
+	h.now = h.now.Add(time.Minute)
+	h.resend()
+	_, fresh := tokenOf(t, h.mail)
+	if got := h.check(fresh, "ada"); got != accessrequestv1alpha1.ResultAvailable {
+		t.Fatalf("the new link: %s", got)
+	}
+	s, _ := h.sub()
+	if s.Status.TokenHash != hashOf(fresh) || s.Status.NextTokenHash != "" || s.Status.NextExpiresAt != nil {
+		t.Fatalf("promoted, the next slot cleared: %+v", s.Status)
+	}
+	if h.check(old, "ada") != accessrequestv1alpha1.ResultExpired || h.submit(old, "ada") != accessrequestv1alpha1.ResultExpired {
+		t.Fatal("the old link stops working once the new one is used")
+	}
+	if got := h.submit(fresh, "ada"); got != accessrequestv1alpha1.ResultFiled {
+		t.Fatalf("the new link files: %s", got)
+	}
+}
+
+// Using the old link after a resend works and clears the next slot: the
+// resent link is dead from then on.
+func TestUsingTheOldLinkAfterAResendClearsTheNext(t *testing.T) {
+	h := newSubHarness(t)
+	old := h.emailed()
+	h.now = h.now.Add(time.Minute)
+	h.resend()
+	_, fresh := tokenOf(t, h.mail)
+	if got := h.check(old, "ada"); got != accessrequestv1alpha1.ResultAvailable {
+		t.Fatalf("the old link: %s", got)
+	}
+	if h.nextHash() != "" {
+		t.Fatal("using the old link clears the next slot")
+	}
+	if got := h.check(fresh, "ada"); got != accessrequestv1alpha1.ResultExpired {
+		t.Fatalf("the resent link after the old one was used: %s", got)
+	}
+	if got := h.submit(old, "ada"); got != accessrequestv1alpha1.ResultFiled {
+		t.Fatalf("the old link files: %s", got)
+	}
+}
+
+// However often it is asked, at most two hashes are stored and only the
+// original and the last resent token verify.
+func TestResendNeverLeavesMoreThanTwoLiveLinks(t *testing.T) {
 	h := newSubHarness(t)
 	tokens := []string{h.emailed()}
 	for i := 0; i < DefaultMaxResends; i++ {
@@ -136,18 +239,48 @@ func TestResendNeverLeavesTwoLiveTokens(t *testing.T) {
 		h.resend()
 		_, tok := tokenOf(t, h.mail)
 		tokens = append(tokens, tok)
-		if h.liveHash() != hashOf(tok) {
-			t.Fatalf("resend %d: the stored hash is not the last token's", i+1)
+		s, _ := h.sub()
+		n := 0
+		for _, x := range []string{s.Status.TokenHash, s.Status.NextTokenHash} {
+			if x != "" {
+				n++
+			}
+		}
+		if n > 2 || s.Status.NextTokenHash != hashOf(tok) || s.Status.TokenHash != hashOf(tokens[0]) {
+			t.Fatalf("resend %d: %+v", i+1, s.Status)
 		}
 	}
+	s, _ := h.sub()
 	live := 0
 	for _, tok := range tokens {
-		if h.check(tok, "ada") == accessrequestv1alpha1.ResultAvailable {
+		if matchSlot(s, hashOf(tok), h.now) != slotNone {
 			live++
 		}
 	}
-	if live != 1 {
-		t.Fatalf("want exactly one live token, got %d of %d", live, len(tokens))
+	if live != 2 || matchSlot(s, hashOf(tokens[0]), h.now) != slotCurrent || matchSlot(s, hashOf(tokens[len(tokens)-1]), h.now) != slotNext {
+		t.Fatalf("want exactly the original and the last resent live, got %d", live)
+	}
+}
+
+// A resend never extends the original expiry: the original link dies at its
+// own time, the resent one lives on its own, and the submission is kept
+// until the last of them expires.
+func TestResendDoesNotExtendTheOriginalExpiry(t *testing.T) {
+	h := newSubHarness(t)
+	orig := h.emailed()
+	h.now = h.now.Add(DefaultConfirmationTTL - 10*time.Minute)
+	h.resend()
+	_, fresh := tokenOf(t, h.mail)
+	h.now = h.now.Add(11 * time.Minute) // past the original's expiry
+	h.mustReconcile()
+	if _, ok := h.sub(); !ok {
+		t.Fatal("the submission is kept while the resent link is live")
+	}
+	if got := h.check(orig, "ada"); got != accessrequestv1alpha1.ResultExpired {
+		t.Fatalf("the original link past its own expiry: %s", got)
+	}
+	if got := h.submit(fresh, "ada"); got != accessrequestv1alpha1.ResultFiled {
+		t.Fatalf("the resent link: %s", got)
 	}
 }
 
@@ -161,11 +294,11 @@ func TestResendIsRateLimitedPerRequest(t *testing.T) {
 	if n := len(h.mail.all()); n != 2 {
 		t.Fatalf("first resend sent, got %d mails", n)
 	}
-	hash := h.liveHash()
+	hash := h.nextHash()
 
 	h.now = h.now.Add(DefaultResendInterval - time.Second)
 	h.resend()
-	if len(h.mail.all()) != 2 || h.liveHash() != hash {
+	if len(h.mail.all()) != 2 || h.nextHash() != hash {
 		t.Fatal("a resend inside the interval is dropped")
 	}
 	if s, _ := h.sub(); s.Status.Resends != 1 {
@@ -179,10 +312,10 @@ func TestResendIsRateLimitedPerRequest(t *testing.T) {
 	if n := len(h.mail.all()); n != 1+DefaultMaxResends {
 		t.Fatalf("want %d mails, got %d", 1+DefaultMaxResends, n)
 	}
-	hash = h.liveHash()
+	hash = h.nextHash()
 	h.now = h.now.Add(DefaultResendInterval)
 	h.resend()
-	if n := len(h.mail.all()); n != 1+DefaultMaxResends || h.liveHash() != hash {
+	if n := len(h.mail.all()); n != 1+DefaultMaxResends || h.nextHash() != hash {
 		t.Fatal("past MaxResends a resend is dropped, however late")
 	}
 }
@@ -236,30 +369,6 @@ func TestResendOnlyForPendingRequests(t *testing.T) {
 			t.Fatalf("nothing written: %+v", s.Status)
 		}
 	})
-}
-
-// A resend whose email fails is not retried (a retry would mint another
-// token and spend another resend): the budget stays spent, the condition says
-// so, and the ticket is deleted.
-func TestResendMailFailureIsNotRetried(t *testing.T) {
-	h := newSubHarness(t)
-	h.emailed()
-	h.now = h.now.Add(time.Minute)
-	h.mail.fail = true
-	h.resend()
-	s, _ := h.sub()
-	if s.Status.Resends != 1 {
-		t.Fatalf("the resend stays spent, got %d", s.Status.Resends)
-	}
-	if c := s.GetCondition(TypeConfirmationEmail); c.Reason != "Failed" {
-		t.Fatalf("the condition records the failure: %+v", c)
-	}
-	h.mail.fail = false
-	h.now = h.now.Add(DefaultResendInterval)
-	h.resend()
-	if n := len(h.mail.all()); n != 2 {
-		t.Fatalf("a later resend works, got %d mails", n)
-	}
 }
 
 // A stale ticket (older than ResultTTL: a backlog, a restart) is dropped
@@ -333,5 +442,59 @@ func TestResendDecidesOnUncachedReads(t *testing.T) {
 	run()
 	if len(h.mail.all()) != 2 {
 		t.Fatal("a request filed meanwhile blocks the resend although the cache has not seen it")
+	}
+}
+
+// N3: a confirmation read the old hash, and a resend-driven promotion lands
+// before its budget write (a conflict retry): the presented hash is checked
+// again on the fresh submission, so it is answered Expired and spends nothing.
+func TestConfirmationRechecksTheHashOnAConflictRetry(t *testing.T) {
+	h := newSubHarness(t)
+	old := h.emailed()
+	h.now = h.now.Add(time.Minute)
+	h.resend()
+	_, fresh := tokenOf(t, h.mail)
+	h.beforeSubStatus = func() { // the new link is used meanwhile: it is promoted, the old one dies
+		s, _ := h.sub()
+		useSlot(s, hashOf(fresh), h.now)
+		if err := h.kube.Status().Update(context.Background(), s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := h.check(old, "ada"); got != accessrequestv1alpha1.ResultExpired {
+		t.Fatalf("the old hash after a concurrent promotion: %s", got)
+	}
+	s, _ := h.sub()
+	if s.Status.NameChecks != 0 || s.Status.TokenHash != hashOf(fresh) {
+		t.Fatalf("nothing spent, the promotion kept: %+v", s.Status)
+	}
+	if got := h.check(fresh, "ada"); got != accessrequestv1alpha1.ResultAvailable {
+		t.Fatalf("the promoted link: %s", got)
+	}
+}
+
+// N4: a request filed between the resend's reads and its write (a conflict
+// retry) stops the resend: the pending-only conditions are re-evaluated on
+// every attempt, with a fresh read of the address's request.
+func TestResendRechecksPendingOnAConflictRetry(t *testing.T) {
+	h := newSubHarness(t)
+	h.emailed()
+	h.now = h.now.Add(time.Minute)
+	h.beforeSubStatus = func() {
+		if err := h.kube.Create(context.Background(), existingRequest(accessrequestv1alpha1.PhasePending, accessrequestv1alpha1.DecisionPending)); err != nil {
+			t.Fatal(err)
+		}
+		s, _ := h.sub()
+		s.Annotations = map[string]string{"touched": "1"}
+		if err := h.kube.Update(context.Background(), s); err != nil { // bumps the resourceVersion: the write conflicts
+			t.Fatal(err)
+		}
+	}
+	h.resend()
+	if n := len(h.mail.all()); n != 1 {
+		t.Fatalf("no resend once the address has a request, got %d mails", n)
+	}
+	if s, _ := h.sub(); s.Status.Resends != 0 || s.Status.NextTokenHash != "" {
+		t.Fatalf("nothing written: %+v", s.Status)
 	}
 }

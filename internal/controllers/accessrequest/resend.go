@@ -10,6 +10,7 @@ import (
 
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -28,28 +29,33 @@ import (
 // same body whatever the address. This reconciler acts on that ticket and
 // deletes it: nobody reads its answer.
 //
-// A resend REPLACES the token. A new one is generated, its SHA-256 overwrites
-// status.tokenHash (the only place a token's hash lives), and the link is
-// emailed again: the previous link stops verifying at that write, so a
-// submission never has more than one live token however often a resend is
-// asked. Invalidating without replacing would leave the requester with no
-// link; minting a second live one would let a resend loop leave any number
-// of live tokens in an inbox.
+// A resend does NOT invalidate the link the requester already holds. Anyone
+// knowing a pending address can ask for a resend, so a resend that replaced
+// the live token would let a stranger kill the real requester's link, and
+// one whose mail then failed would leave no live link at all. Instead the
+// submission has TWO token slots: status.tokenHash (the current link, with
+// its own expiry, which a resend never extends) and status.nextTokenHash
+// (the link a resend emailed, with its own expiry). A resend writes only the
+// next slot, replacing any earlier next token, so at most two links are ever
+// live. The first use of the next link promotes it and the earlier link stops
+// working; the first use of the current link clears the next one. A failed
+// resend mail leaves the next hash stored (it simply never arrived), the
+// budget spent, and the requester's link untouched.
 //
 // Every decision is on uncached reads (the reader), one worker, and the
 // budget is spent on the submission before anything is sent (a crash gives no
-// free email):
+// free email). The whole gate is re-evaluated on every conflict retry, on the
+// fresh submission and a fresh read of the address's request:
 //
 //   - only a submission still awaiting confirmation resends: its first email
-//     sent, not expired, no AccessRequest filed for the address, not being
-//     deleted. Anything else is dropped silently;
+//     sent, at least one live link, no AccessRequest filed for the address,
+//     not being deleted. Anything else is dropped silently;
 //   - at most MaxResends over the request's life, at least ResendInterval
-//     apart (both persisted on the submission: the intake's per-address
-//     bucket is only best effort, per replica);
-//   - the expiry restarts from the resend (the email says the link lasts TTL),
-//     so a request lives at most (1+MaxResends) x TTL; the username-check and
-//     final-submit budgets are NOT reset: a resend buys a new link, never
-//     more tries at names.
+//     apart (both persisted on the submission: this is the only gate on a
+//     resend per address, the intake keeps no per-address state);
+//   - the new link lasts TTL from the resend; the username-check and
+//     final-submit budgets are NOT reset: a resend buys a link, never more
+//     tries at names.
 
 // ResendReconciler answers resend tickets.
 type ResendReconciler struct {
@@ -116,61 +122,66 @@ func (r *ResendReconciler) Reconcile(ctx context.Context, req reconcile.Request)
 // still awaiting confirmation and its budget allows. Every other case is nil:
 // the ticket is dropped, and nothing tells the requester which case it was.
 func (r *ResendReconciler) resend(ctx context.Context, namespace, name string, now time.Time) error {
-	sub := &accessrequestv1alpha1.AccessRequestSubmission{}
-	err := r.reader.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, sub)
-	switch {
-	case kerrors.IsNotFound(err):
-		return nil
-	case err != nil:
-		return err
-	}
-	log := r.log.WithValues("submission", sub.Name)
-	if !sub.DeletionTimestamp.IsZero() || sub.Name != naming.SubmissionName(sub.Spec.Email) ||
-		sub.Status.TokenHash == "" || sub.Status.EmailSentAt == nil ||
-		sub.Status.ExpiresAt == nil || !now.Before(sub.Status.ExpiresAt.Time) {
-		return nil
-	}
-	// The address already has a request: the link was used, nothing is pending.
-	arKey := client.ObjectKey{Namespace: sub.Namespace, Name: naming.RequestName(sub.Spec.Email)}
-	switch err := r.reader.Get(ctx, arKey, &accessrequestv1alpha1.AccessRequest{}); {
-	case err == nil:
-		return nil
-	case !kerrors.IsNotFound(err):
-		return err
-	}
-
 	raw := make([]byte, 32)
 	if _, err := r.rand(raw); err != nil {
 		return fmt.Errorf("cannot generate the confirmation token: %w", err)
 	}
 	token := base64.RawURLEncoding.EncodeToString(raw)
 	sum := sha256.Sum256([]byte(token))
-
-	// Spend the budget and replace the token in ONE status write; on a
-	// conflict the gate is evaluated again on the fresh submission.
+	key := client.ObjectKey{Namespace: namespace, Name: name}
+	var sub *accessrequestv1alpha1.AccessRequestSubmission
 	allowed := false
-	if err := r.persist(ctx, sub, func(s *accessrequestv1alpha1.AccessRequestSubmission) {
-		st := &s.Status
-		allowed = int(st.Resends) < r.opts.MaxResends &&
-			(st.LastResendAt == nil || !now.Before(st.LastResendAt.Add(r.opts.ResendInterval)))
-		if !allowed {
-			return
+	// Gate and write in one conflict-retried step: each attempt reads the
+	// submission and the address's request afresh and decides again.
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		allowed = false
+		fresh := &accessrequestv1alpha1.AccessRequestSubmission{}
+		if err := r.reader.Get(ctx, key, fresh); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		if !r.pending(fresh, now) {
+			return nil
+		}
+		arKey := client.ObjectKey{Namespace: fresh.Namespace, Name: naming.RequestName(fresh.Spec.Email)}
+		switch err := r.reader.Get(ctx, arKey, &accessrequestv1alpha1.AccessRequest{}); {
+		case err == nil:
+			return nil // the link was used: nothing is pending
+		case !kerrors.IsNotFound(err):
+			return err
+		}
+		st := &fresh.Status
+		if int(st.Resends) >= r.opts.MaxResends ||
+			(st.LastResendAt != nil && now.Before(st.LastResendAt.Add(r.opts.ResendInterval))) {
+			return nil
 		}
 		st.Resends++
 		st.LastResendAt = &metav1.Time{Time: now}
-		st.TokenHash = hex.EncodeToString(sum[:])
-		st.ExpiresAt = &metav1.Time{Time: now.Add(r.opts.TTL)}
-	}); err != nil {
+		st.NextTokenHash = hex.EncodeToString(sum[:])
+		st.NextExpiresAt = &metav1.Time{Time: now.Add(r.opts.TTL)}
+		if err := r.kube.Status().Update(ctx, fresh); err != nil {
+			return err
+		}
+		sub, allowed = fresh, true
+		return nil
+	})
+	if err != nil {
 		return fmt.Errorf("cannot persist the resend: %w", err)
 	}
 	if !allowed {
-		log.Info("Resend dropped: the budget is spent or too recent")
+		r.log.Info("Resend dropped", "submission", name)
 		return nil
 	}
-	if err := r.deliver(ctx, sub, token, auditActionResendEmail); err != nil {
-		// The ticket is dropped, not retried: a retry would mint another token and
-		// spend another resend. The requester can ask again once the interval passes.
-		log.Info("The resent confirmation email failed", "error", err.Error())
+	const failure = "the resent confirmation email failed at %s; the earlier link still works"
+	if err := r.deliver(ctx, sub, token, auditActionResendEmail, failure); err != nil {
+		// Not retried: a retry would mint another token and spend another resend.
+		r.log.Info("The resent confirmation email failed", "submission", name, "error", err.Error())
 	}
 	return nil
+}
+
+// pending: the submission still awaits confirmation: its first email is out,
+// at least one link is live, and it is not being deleted.
+func (r *ResendReconciler) pending(sub *accessrequestv1alpha1.AccessRequestSubmission, now time.Time) bool {
+	return sub.DeletionTimestamp.IsZero() && sub.Name == naming.SubmissionName(sub.Spec.Email) &&
+		sub.Status.EmailSentAt != nil && sub.Status.TokenHash != "" && now.Before(lastExpiry(sub))
 }

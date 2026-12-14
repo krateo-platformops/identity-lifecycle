@@ -301,6 +301,10 @@ func (in *AccessRequestSubmissionStatus) DeepCopyInto(out *AccessRequestSubmissi
 		in, out := &in.ExpiresAt, &out.ExpiresAt
 		*out = (*in).DeepCopy()
 	}
+	if in.NextExpiresAt != nil {
+		in, out := &in.NextExpiresAt, &out.NextExpiresAt
+		*out = (*in).DeepCopy()
+	}
 	if in.LastResendAt != nil {
 		in, out := &in.LastResendAt, &out.LastResendAt
 		*out = (*in).DeepCopy()

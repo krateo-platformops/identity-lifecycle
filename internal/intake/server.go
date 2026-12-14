@@ -106,14 +106,15 @@ type Config struct {
 	ExpiredFloor time.Duration
 	MaxHolds     int
 	// ResendRatePerMinute and ResendBurst size the per-client bucket of the
-	// resend route; its global bucket is the page's (PageGlobal*), so resends
-	// and checks together stay within the confirmations quota's sizing.
-	ResendRatePerMinute float64
-	ResendBurst         int
-	// ResendInterval is the least time between two resends for one address
-	// (a per-address bucket here, best effort per replica; the controller's
-	// persisted interval is the gate). ResendFloor is the least time any
-	// resend answer takes, so timing says nothing about the address.
+	// resend route, ResendGlobalRatePerMinute its own shared one (burst equal
+	// to the rate), so a resend flood cannot 429 username checks.
+	ResendRatePerMinute       float64
+	ResendBurst               int
+	ResendGlobalRatePerMinute float64
+	// ResendInterval is the controller's least time between two resends of
+	// one request, served on the config route (the controller enforces it).
+	// ResendFloor is the least time any resend answer takes, so timing says
+	// nothing about the address.
 	ResendInterval time.Duration
 	ResendFloor    time.Duration
 	// ConfirmationTTL is the confirmation link's lifetime, the controller's
@@ -144,8 +145,7 @@ type Server struct {
 	page          bucketPair // checks and submits
 	hubspotBucket bucketPair // the HubSpot webhook, as a whole
 	token         *limiter   // per token, on the checks
-	resendPair    bucketPair // resends: per client, and the page's global
-	email         *limiter   // per address, on the resends
+	resendPair    bucketPair // resends
 	cfgBuckets    bucketPair // the config route
 	holds         chan struct{}
 	metrics       *Metrics
@@ -207,6 +207,7 @@ func New(cfg Config, kube Kube, log func(msg string, kv ...any)) *Server {
 	cfg.MaxHolds = orDefault(cfg.MaxHolds, DefaultMaxHolds)
 	cfg.ResendRatePerMinute = orDefault(cfg.ResendRatePerMinute, DefaultResendRatePerMinute)
 	cfg.ResendBurst = orDefault(cfg.ResendBurst, DefaultResendBurst)
+	cfg.ResendGlobalRatePerMinute = orDefault(cfg.ResendGlobalRatePerMinute, DefaultResendGlobalRatePerMinute)
 	if cfg.ResendInterval <= 0 {
 		cfg.ResendInterval = DefaultResendInterval
 	}
@@ -224,11 +225,9 @@ func New(cfg Config, kube Kube, log func(msg string, kv ...any)) *Server {
 	page := newPair(cfg.PageRatePerMinute, cfg.PageBurst, cfg.PageGlobalRatePerMinute, cfg.PageGlobalBurst)
 	return &Server{
 		cfg: cfg, kube: kube,
-		form: newPair(cfg.RatePerMinute, cfg.Burst, cfg.GlobalRatePerMinute, cfg.GlobalBurst),
-		page: page,
-		// One request per address interval, burst one: the per-address bucket.
-		resendPair:    bucketPair{client: newLimiter(cfg.ResendRatePerMinute, cfg.ResendBurst), global: page.global},
-		email:         newLimiter(60/cfg.ResendInterval.Seconds(), 1),
+		form:          newPair(cfg.RatePerMinute, cfg.Burst, cfg.GlobalRatePerMinute, cfg.GlobalBurst),
+		page:          page,
+		resendPair:    newPair(cfg.ResendRatePerMinute, cfg.ResendBurst, cfg.ResendGlobalRatePerMinute, int(cfg.ResendGlobalRatePerMinute)),
 		cfgBuckets:    newPair(configRatePerMinute, configBurst, configGlobalRatePerMinute, configGlobalBurst),
 		hubspotBucket: bucketPair{global: rate.NewLimiter(rate.Limit(cfg.HubSpotRatePerMinute/60), cfg.HubSpotBurst)},
 		token:         newLimiter(cfg.TokenChecksPerMinute, cfg.TokenBurst),

@@ -110,6 +110,9 @@ type subHarness struct {
 	failConfirmationStatus bool
 	// failRequestCreate makes the AccessRequest creates fail with it.
 	failRequestCreate error
+	// beforeSubStatus, when set, runs once just before the next submission status write
+	// (a concurrent writer landing between a read and this write).
+	beforeSubStatus func()
 	// statusWrites lists the kinds whose status was written, in order.
 	statusWrites []string
 }
@@ -151,6 +154,11 @@ func newSubHarness(t *testing.T, objs ...client.Object) *subHarness {
 			SubResourceUpdate: func(ctx context.Context, c client.Client, s string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
 				if _, ok := obj.(*accessrequestv1alpha1.AccessRequestConfirmation); ok && h.failConfirmationStatus {
 					return errors.New("injected: confirmation status write failed")
+				}
+				if _, ok := obj.(*accessrequestv1alpha1.AccessRequestSubmission); ok && h.beforeSubStatus != nil {
+					f := h.beforeSubStatus
+					h.beforeSubStatus = nil
+					f()
 				}
 				h.statusWrites = append(h.statusWrites, fmt.Sprintf("%T", obj))
 				return c.SubResource(s).Update(ctx, obj, opts...)

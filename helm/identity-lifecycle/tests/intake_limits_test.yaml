@@ -51,21 +51,35 @@ tests:
       accessRequest.confirmation.resultTtl: 2m
     asserts:
       - failedTemplate:
-          errorPattern: "maxStoredConfirmations \\(200\\) must be at least .* \\(240\\)"
+          errorPattern: "maxStoredConfirmations \\(200\\) must be at least .* \\(280\\)"
 
   - it: counts every replica and every unit of resultTtl
     set:
       accessRequest.intake.replicas: 2
       accessRequest.confirmation.resultTtl: 1m30s
-      accessRequest.confirmation.maxStoredConfirmations: 359
+      accessRequest.confirmation.maxStoredConfirmations: 419
     asserts:
       - failedTemplate:
-          errorPattern: "\\(360\\)"
+          errorPattern: "\\(420\\)"
+
+  - it: counts the resend bucket in the quota bound
+    set:
+      accessRequest.intake.resendGlobalRatePerMinute: 90
+    asserts:
+      - failedTemplate:
+          errorPattern: "\\(210\\)"
+
+  - it: fails when the shared resend bucket is under ten clients' worth
+    set:
+      accessRequest.intake.resendGlobalRatePerMinute: 19
+    asserts:
+      - failedTemplate:
+          errorPattern: "resendGlobalRatePerMinute \\(19\\) must be at least 10x resendRatePerMinute \\(2\\)"
 
   - it: accepts a quota exactly at the bound
     set:
       accessRequest.intake.replicas: 2
       accessRequest.confirmation.resultTtl: 1m30s
-      accessRequest.confirmation.maxStoredConfirmations: 360
+      accessRequest.confirmation.maxStoredConfirmations: 420
     asserts:
       - notFailedTemplate: {}

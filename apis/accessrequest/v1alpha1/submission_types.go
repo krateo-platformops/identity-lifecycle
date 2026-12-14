@@ -96,8 +96,22 @@ type AccessRequestSubmissionStatus struct {
 	// EmailSentAt is when the SMTP server accepted the confirmation email.
 	EmailSentAt *metav1.Time `json:"emailSentAt,omitempty"`
 
-	// ExpiresAt is when the submission is deleted unconfirmed.
+	// ExpiresAt is when the link TokenHash belongs to stops working. A
+	// resend never extends it. The submission is deleted unconfirmed once
+	// every live link (this one and the next) has expired.
 	ExpiresAt *metav1.Time `json:"expiresAt,omitempty"`
+
+	// NextTokenHash is the hex SHA-256 of the token a resend emailed, held
+	// beside TokenHash until one of them is used: the requester's earlier
+	// link keeps working (anyone knowing the address can ask for a resend),
+	// and a failed resend mail leaves it intact. At most two links are ever
+	// live. The first use of the next link promotes it (and the earlier one
+	// stops working); the first use of the earlier link clears it. A new
+	// resend replaces it.
+	NextTokenHash string `json:"nextTokenHash,omitempty"`
+
+	// NextExpiresAt is when the link NextTokenHash belongs to stops working.
+	NextExpiresAt *metav1.Time `json:"nextExpiresAt,omitempty"`
 
 	// Failures counts the confirmations whose token did not match. It is a
 	// signal (a Warning Event and a metric each), never a reason to discard
@@ -116,7 +130,7 @@ type AccessRequestSubmissionStatus struct {
 	FinalSubmits int32 `json:"finalSubmits,omitempty"`
 
 	// Resends counts the confirmation emails re-sent on request (each one
-	// replaces the token); past the configured maximum a resend is dropped.
+	// replaces the next token); past the configured maximum a resend is dropped.
 	// It is a budget of the request, not of one token: it is never reset.
 	Resends int32 `json:"resends,omitempty"`
 
@@ -209,7 +223,7 @@ type AccessRequestConfirmationSpec struct {
 	Final bool `json:"final,omitempty"`
 
 	// Resend asks for the submission's confirmation email to be sent again,
-	// with a new token that replaces the old one. It carries no token and no
+	// with a new token held beside the current one (status.nextTokenHash). It carries no token and no
 	// username, and nobody reads its answer: the controller acts on it only
 	// if the submission is still awaiting confirmation and its budget allows,
 	// then deletes it, so the requester's response never depends on the

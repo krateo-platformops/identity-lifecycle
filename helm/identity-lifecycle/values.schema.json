@@ -517,6 +517,14 @@
               "type": "integer",
               "minimum": 1
             },
+            "resendBurst": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "resendGlobalRatePerMinute": {
+              "type": "integer",
+              "minimum": 1
+            },
             "tokenChecksPerMinute": {
               "type": "integer",
               "minimum": 1

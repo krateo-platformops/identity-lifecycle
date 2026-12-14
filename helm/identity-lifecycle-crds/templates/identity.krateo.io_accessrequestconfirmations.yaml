@@ -68,7 +68,7 @@ spec:
               resend:
                 description: |-
                   Resend asks for the submission's confirmation email to be sent again,
-                  with a new token that replaces the old one. It carries no token and no
+                  with a new token held beside the current one (status.nextTokenHash). It carries no token and no
                   username, and nobody reads its answer: the controller acts on it only
                   if the submission is still awaiting confirmation and its budget allows,
                   then deletes it, so the requester's response never depends on the

@@ -213,7 +213,7 @@ func (r *SubmissionReconciler) Reconcile(ctx context.Context, req reconcile.Requ
 	} else if !kerrors.IsNotFound(err) {
 		return reconcile.Result{}, err
 	}
-	if sub.Status.ExpiresAt != nil && !now.Before(sub.Status.ExpiresAt.Time) {
+	if last := lastExpiry(sub); !last.IsZero() && !now.Before(last) {
 		log.Info("Submission expired unconfirmed; deleted")
 		return reconcile.Result{}, r.discard(ctx, sub)
 	}
@@ -223,7 +223,20 @@ func (r *SubmissionReconciler) Reconcile(ctx context.Context, req reconcile.Requ
 			return reconcile.Result{}, err
 		}
 	}
-	return reconcile.Result{RequeueAfter: sub.Status.ExpiresAt.Sub(now) + time.Second}, nil
+	return reconcile.Result{RequeueAfter: lastExpiry(sub).Sub(now) + time.Second}, nil
+}
+
+// lastExpiry is when the last live link stops working: the later of the
+// current link's expiry and the next one's. Zero when none is set.
+func lastExpiry(sub *accessrequestv1alpha1.AccessRequestSubmission) time.Time {
+	var last time.Time
+	if t := sub.Status.ExpiresAt; t != nil {
+		last = t.Time
+	}
+	if t := sub.Status.NextExpiresAt; t != nil && sub.Status.NextTokenHash != "" && t.After(last) {
+		last = t.Time
+	}
+	return last
 }
 
 // sendConfirmation generates a token, persists its hash and the expiry, then
@@ -247,13 +260,13 @@ func (r *SubmissionReconciler) sendConfirmation(ctx context.Context, sub *access
 	}); err != nil {
 		return fmt.Errorf("cannot persist the confirmation: %w", err)
 	}
-	return r.deliver(ctx, sub, token, auditActionConfirmationEmail)
+	return r.deliver(ctx, sub, token, auditActionConfirmationEmail, "the confirmation email failed at %s; retried with backoff")
 }
 
 // deliver emails the link for token and records the outcome: the audit event
 // (action), the ConfirmationEmail condition, and an Event. The token's hash
 // is already persisted.
-func (r *SubmissionReconciler) deliver(ctx context.Context, sub *accessrequestv1alpha1.AccessRequestSubmission, token, action string) error {
+func (r *SubmissionReconciler) deliver(ctx context.Context, sub *accessrequestv1alpha1.AccessRequestSubmission, token, action, failure string) error {
 	link := r.opts.LinkBaseURL + "#s=" + url.QueryEscape(sub.Name) + "&t=" + token
 	// No requester-supplied text: anyone can file a form for any address, so
 	// what they typed (a name, a URL) must never reach that inbox.
@@ -269,7 +282,7 @@ func (r *SubmissionReconciler) deliver(ctx context.Context, sub *accessrequestv1
 		if errors.As(err, &me) {
 			stage = me.Stage
 		}
-		msg := fmt.Sprintf("the confirmation email failed at %s; retried with backoff", stage)
+		msg := fmt.Sprintf(failure, stage)
 		_ = r.persist(ctx, sub, func(s *accessrequestv1alpha1.AccessRequestSubmission) {
 			s.SetConditions(commonv1.Condition{Type: TypeConfirmationEmail, Status: metav1.ConditionFalse,
 				LastTransitionTime: metav1.Now(), Reason: "Failed", Message: msg})

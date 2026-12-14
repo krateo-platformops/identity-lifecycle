@@ -63,8 +63,9 @@
 #     a taken name consumes nothing, an available one files the request (Pending);
 #   - GET /config serves confirmation.ttl, the one value the controller reads too; a resend of the
 #     confirmation mail answers the same 202 for a pending request, an unknown address and a confirmed
-#     one, mails only the pending one, REPLACES the token (the old link is expired, the new one works),
-#     is limited per address and per request, and leaves no ticket behind;
+#     one, mails only the pending one, adds a second link beside the requester's (promoted on its first use,
+#     cleared when the first is used; never more than two live), is limited per request, and leaves no
+#     ticket behind;
 #   - the CRD and the Kyverno CEL policies refuse a direct create that bypasses the intake;
 #   - an approval is stamped server-side by Kyverno (decided-by, decided-value), and a forged
 #     stamp is overridden or refused;
@@ -447,8 +448,8 @@ accessRequest:
     ttl: 4m
     # The chart refuses a confirmations cap under pageGlobalRatePerMinute x replicas x resultTtl
     # (600 x 1 x 1m here): left-behind tickets must never fill it.
-    maxStoredConfirmations: 600
-    # The resend's per-address and per-request interval, short enough to see a second one allowed.
+    maxStoredConfirmations: 900
+    # The resend's per-request interval, short enough to see a second one allowed.
     resendInterval: 20s
   smtp:
     mode: plain
@@ -481,7 +482,9 @@ accessRequest:
     tokenChecksPerMinute: 600
     tokenBurst: 100
     # The resend's per-client bucket, opened up like the page's: every call is from one client.
-    resendRatePerMinute: 600
+    resendRatePerMinute: 20
+    resendBurst: 20
+    resendGlobalRatePerMinute: 200
     # A port-forward reaches the pod from 127.0.0.1: no proxy is trusted in practice.
     trustedProxies: [10.0.0.0/8]
     publicBaseUrl: https://cmp.e2e.invalid
@@ -876,49 +879,58 @@ expect "$(kubectl -n $NS get accessrequest "$(arname $E_WR)" -o name 2>/dev/null
 expect "$(curl -sf http://localhost:18081/metrics | awk '/^krateo_accessrequest_confirmation_mismatches_total/ {s+=$2} END {print s+0}')" "26" "the mismatch metric counts all 26 wrong tokens (6 in step 6 + 20)"
 expect "$(ask username-checks "$LSUB" "$LTOK" e2ewrong)/$(ask confirmations "$LSUB" "$LTOK" e2ewrong)" "available/filed" "the right token still checks and files"
 
-step "10d. the config route serves the one ttl; a resend replaces the token and leaks nothing"
+step "10d. the config route serves the one ttl; a resend adds a second link and leaks nothing"
 # The lifetime the public pages show is the controller's own confirmation.ttl (4m here), not a copy.
 expect "$(curl -s -o "$W/cfg" -w '%{http_code}' "$PAGE/config")/$(jq -r .confirmationTtlSeconds "$W/cfg")" "200/240" "GET /config serves confirmation.ttl (4m) in seconds"
 expect "$(kubectl -n krateo-system get deploy identity-lifecycle -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="IDENTITY_LIFECYCLE_AR_CONFIRM_TTL")].value}')" \
   "$(kubectl -n krateo-system get deploy identity-lifecycle-intake -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="IDENTITY_LIFECYCLE_INTAKE_CONFIRMATION_TTL")].value}')" "the controller and the intake are given the same ttl value"
 expect "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' "$PAGE/config")" 405 "the config route answers GET only"
 resend_post() { curl -s -o "$W/rresp" -w '%{http_code}' -H 'Content-Type: application/json' -d "$(jq -nc --arg e "$1" '{email:$e}')" "$PAGE/resend"; }
+sha() { printf %s "$1" | openssl dgst -sha256 -r | cut -d' ' -f1; }
+rstat() { kubectl -n $NS get accessrequestsubmission $RSUB -o jsonpath="$1"; }
+confcount() { curl -sf "$MP/api/v1/search?query=to:%22$1%22&limit=200" | jq -r --arg c "$CONFIRM_SUBJECT" '[.messages[] | select(.Subject == $c)] | length'; }
 E_RE=resend@e2e.example.invalid
 file_unconfirmed $E_RE e2eresend
 await_link $E_RE
-OLD_TOK=$LTOK; RSUB=$LSUB
-# A request that is pending, one that never existed, and (below) one already confirmed answer alike.
+TOK0=$LTOK; RSUB=$LSUB
+# A pending request, one that never existed, and (below) one already confirmed answer alike.
 expect "$(resend_post $E_RE)/$(cat "$W/rresp")" "202/$ACCEPTED" "resend of a pending request: the generic 202"
 waitFor 60 sh -c "[ \"\$(curl -sf '$MP/api/v1/search?query=to:%22$E_RE%22&limit=200' | jq -r '[.messages[] | select(.Subject == \"$CONFIRM_SUBJECT\")] | length')\" = 2 ]" \
   && pass "a second confirmation email arrives" || fail "no resent email: $(confmails $E_RE) confirmation emails"
 link_parts $E_RE
-NEW_TOK=$LTOK
-[ -n "$NEW_TOK" ] && [ "$NEW_TOK" != "$OLD_TOK" ] && pass "the resent link carries a new token" || fail "the resent token equals the old one"
-expect "$(kubectl -n $NS get accessrequestsubmission $RSUB -o jsonpath='{.status.tokenHash}')" "$(printf %s "$NEW_TOK" | openssl dgst -sha256 -r | cut -d' ' -f1)" "the stored hash is the new token's (the old is replaced, one live token)"
-expect "$(kubectl -n $NS get accessrequestsubmission $RSUB -o jsonpath='{.status.resends}')" 1 "one resend spent on the request"
-expect "$(ask username-checks "$RSUB" "$OLD_TOK" e2eresend)" expired "the old token is rejected after the resend"
-expect "$(ask username-checks "$RSUB" "$NEW_TOK" e2eresend)" available "the new token checks"
+TOK1=$LTOK
+[ -n "$TOK1" ] && [ "$TOK1" != "$TOK0" ] && pass "the resent link carries a new token" || fail "the resent token equals the first"
+expect "$(rstat '{.status.tokenHash}')/$(rstat '{.status.nextTokenHash}')" "$(sha "$TOK0")/$(sha "$TOK1")" "the requester's link is kept; the resent one is stored beside it (two slots)"
+expect "$(rstat '{.status.resends}')" 1 "one resend spent on the request"
 expect "$(resend_post nobody-here@e2e.example.invalid)/$(cat "$W/rresp")" "202/$ACCEPTED" "resend for an address with no request: the same 202, the same body"
 sleep 5
-expect "$(confmails nobody-here@e2e.example.invalid)" 0 "and nothing is mailed to it"
-# Inside the interval: the same 202 again, no new mail (the per-address bucket drops it silently).
+expect "$(confcount nobody-here@e2e.example.invalid)" 0 "and nothing is mailed to it"
+# Inside the interval: the same 202, no new mail (the controller's persisted interval drops it).
 expect "$(resend_post $E_RE)/$(cat "$W/rresp")" "202/$ACCEPTED" "a second resend inside the interval: the same 202"
 sleep 5
-expect "$(confmails $E_RE)" 2 "but no third email (rate limited per address)"
+expect "$(confcount $E_RE)/$(rstat '{.status.resends}')" "2/1" "but no third email and no second spend (rate limited per request)"
 expect "$(resend_post not-an-address)/$(jq -r '.fields|join(",")' "$W/rresp")" "400/email" "a malformed address is a 400 naming the field"
-# After the interval a resend works again, and replaces the token again.
+# The new link, used first, is promoted and the first one stops working.
+expect "$(ask username-checks "$RSUB" "$TOK1" e2eresend)" available "the resent link checks"
+expect "$(rstat '{.status.tokenHash}')/$(rstat '{.status.nextTokenHash}')" "$(sha "$TOK1")/" "it was promoted and the next slot cleared"
+expect "$(ask username-checks "$RSUB" "$TOK0" e2eresend)" expired "the first link stops working once the new one is used"
+# After the interval a resend works again; the current link, used after it, clears the next one.
 sleep 22
 resend_post $E_RE >/dev/null
 waitFor 60 sh -c "[ \"\$(curl -sf '$MP/api/v1/search?query=to:%22$E_RE%22&limit=200' | jq -r '[.messages[] | select(.Subject == \"$CONFIRM_SUBJECT\")] | length')\" = 3 ]" \
   && pass "after the interval a third confirmation email arrives" || fail "no third email: $(confmails $E_RE)"
 link_parts $E_RE
-expect "$(ask username-checks "$RSUB" "$NEW_TOK" e2eresend)" expired "the previous resend's token is rejected too"
-expect "$(ask confirmations "$RSUB" "$LTOK" e2eresend)" filed "the last token files the request"
-waitFor 30 kubectl -n $NS get accessrequest "$(arname $E_RE)" || fail "no request after the resend's link"
+TOK2=$LTOK
+expect "$(rstat '{.status.tokenHash}')/$(rstat '{.status.nextTokenHash}')" "$(sha "$TOK1")/$(sha "$TOK2")" "at most two links: the current one and the resent one"
+expect "$(ask username-checks "$RSUB" "$TOK1" e2eresend)" available "the link already in use still works after a resend"
+expect "$(rstat '{.status.nextTokenHash}')" "" "and using it cleared the next slot"
+expect "$(ask username-checks "$RSUB" "$TOK2" e2eresend)" expired "so the resent link is dead"
+expect "$(ask confirmations "$RSUB" "$TOK1" e2eresend)" filed "the current link files the request"
+waitFor 30 kubectl -n $NS get accessrequest "$(arname $E_RE)" || fail "no request after the link"
 # Confirmed: a resend now is a dropped ticket, answered like any other.
 expect "$(resend_post $E_RE)/$(cat "$W/rresp")" "202/$ACCEPTED" "resend once the request is confirmed: the same 202"
 sleep 5
-expect "$(confmails $E_RE)" 3 "and no email (only a pending request resends)"
+expect "$(confcount $E_RE)" 3 "and no email (only a pending request resends)"
 expect "$(kubectl -n $NS get accessrequestconfirmations -o name | wc -l | tr -d ' ')" 0 "no resend ticket is left behind"
 kubectl -n $NS delete accessrequest "$(arname $E_RE)" >/dev/null
 

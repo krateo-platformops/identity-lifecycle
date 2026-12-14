@@ -3,6 +3,7 @@ package intake
 import (
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"testing"
 	"time"
 
@@ -20,7 +21,6 @@ func resendFixture(t *testing.T) *fixture {
 	return newFixture(t, func(c *Config) {
 		c.ResendRatePerMinute, c.ResendBurst = 600, 100
 		c.ResendFloor = time.Millisecond
-		c.ResendInterval = time.Minute
 	})
 }
 
@@ -43,40 +43,29 @@ func TestResendFilesATicketAndAnswersAccepted(t *testing.T) {
 	}
 }
 
-// Whatever the address, pending or not, known or not, the answer is the same
-// bytes and status (the intake never reads a submission).
+// Whatever the address (and a second ask for the same one), the answer is the
+// same: status, the full header set and the length, and the bytes. The intake
+// keeps no per-address state, so nothing it says depends on the address.
 func TestResendAnswersTheSameForEveryAddress(t *testing.T) {
 	f := resendFixture(t)
-	var codes, bodies []string
-	for _, e := range []string{"known@example.com", "unknown@example.com", "x@y.io"} {
+	var first *httptest.ResponseRecorder
+	for _, e := range []string{"known@example.com", "unknown@example.com", "x@y.io", "known@example.com", "KNOWN@example.com"} {
 		w := f.post(PathResend, map[string]string{"email": e}, nil)
-		codes = append(codes, http.StatusText(w.Code))
-		bodies = append(bodies, w.Body.String())
-	}
-	for i := range codes {
-		if codes[i] != codes[0] || bodies[i] != bodies[0] || codes[i] != "Accepted" {
-			t.Fatalf("answers differ: %v %v", codes, bodies)
+		if first == nil {
+			first = w
+			if w.Code != http.StatusAccepted {
+				t.Fatalf("want 202, got %d", w.Code)
+			}
+			continue
+		}
+		if w.Code != first.Code || w.Body.String() != first.Body.String() || w.Body.Len() != first.Body.Len() ||
+			!reflect.DeepEqual(w.Header(), first.Header()) {
+			t.Fatalf("%s: answer differs: %d %v %q vs %d %v %q", e, w.Code, w.Header(), w.Body, first.Code, first.Header(), first.Body)
 		}
 	}
-}
-
-// A second resend for the same address inside the interval is dropped
-// silently: the same 202, and no second ticket (so a 429 never tells that the
-// address was asked for).
-func TestResendPerAddressLimitIsSilent(t *testing.T) {
-	f := resendFixture(t)
-	first := f.post(PathResend, map[string]string{"email": "ada@example.com"}, nil)
-	second := f.post(PathResend, map[string]string{"email": "ADA@example.com"}, nil)
-	if first.Code != second.Code || first.Body.String() != second.Body.String() {
-		t.Fatalf("limited answer differs: %d %q vs %d %q", first.Code, first.Body, second.Code, second.Body)
-	}
-	if n := len(f.confirmations()); n != 1 {
-		t.Fatalf("want one ticket, got %d", n)
-	}
-	// Another address is not affected.
-	f.post(PathResend, map[string]string{"email": "bob@example.com"}, nil)
-	if n := len(f.confirmations()); n != 2 {
-		t.Fatalf("want two tickets, got %d", n)
+	// Every ask files its own ticket: nothing is dropped here (the controller's gate decides).
+	if n := len(f.confirmations()); n != 5 {
+		t.Fatalf("want one ticket per ask, got %d", n)
 	}
 }
 
@@ -117,17 +106,40 @@ func TestResendUnavailable(t *testing.T) {
 	}
 }
 
-// Every accepted answer, filed or dropped, takes at least the floor.
+// Every answer, filed or refused, takes at least the floor measured AFTER
+// Create: a slow apiserver is not hidden by a floor that ran before it, and a
+// fast one is padded up to it.
 func TestResendFloor(t *testing.T) {
-	f := newFixture(t, func(c *Config) {
-		c.ResendRatePerMinute, c.ResendBurst = 600, 100
-		c.ResendFloor = 150 * time.Millisecond
-	})
-	for i := 0; i < 2; i++ { // the second is dropped by the per-address bucket
+	const floor = 200 * time.Millisecond
+	for name, tc := range map[string]struct {
+		delay time.Duration
+		fail  error
+	}{
+		"fast create":  {},
+		"slow create":  {delay: 300 * time.Millisecond},
+		"503 on fail":  {fail: http.ErrHandlerTimeout},
+		"503 and slow": {delay: 300 * time.Millisecond, fail: http.ErrHandlerTimeout},
+	} {
+		f := newFixture(t, func(c *Config) {
+			c.ResendRatePerMinute, c.ResendBurst = 600, 100
+			c.ResendFloor = floor
+		})
+		f.delay, f.fail = tc.delay, tc.fail
 		start := time.Now()
-		f.post(PathResend, map[string]string{"email": "a@example.com"}, nil)
-		if d := time.Since(start); d < 150*time.Millisecond {
-			t.Fatalf("answer %d took %s, under the floor", i, d)
+		w := f.post(PathResend, map[string]string{"email": "a@example.com"}, nil)
+		d := time.Since(start)
+		want := floor
+		if tc.delay > want {
+			want = tc.delay
+		}
+		if d < want {
+			t.Fatalf("%s: took %s, under %s", name, d, want)
+		}
+		if d > want+150*time.Millisecond {
+			t.Fatalf("%s: took %s: the floor must not be added after Create (want about %s)", name, d, want)
+		}
+		if tc.fail != nil && w.Code != http.StatusServiceUnavailable || tc.fail == nil && w.Code != http.StatusAccepted {
+			t.Fatalf("%s: code %d", name, w.Code)
 		}
 	}
 }
