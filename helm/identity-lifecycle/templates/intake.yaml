@@ -122,6 +122,16 @@ spec:
               value: {{ $in.pageGlobalRatePerMinute | quote }}
             - name: IDENTITY_LIFECYCLE_INTAKE_PAGE_GLOBAL_BURST
               value: {{ $in.pageGlobalBurst | quote }}
+            # The confirmation link's lifetime, served on GET /request-access/api/v1/config: the
+            # controller's own accessRequest.confirmation.ttl, the one value, not a second key.
+            - name: IDENTITY_LIFECYCLE_INTAKE_CONFIRMATION_TTL
+              value: {{ $.Values.accessRequest.confirmation.ttl | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_RESEND_RATE_PER_MINUTE
+              value: {{ $in.resendRatePerMinute | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_RESEND_BURST
+              value: {{ $in.resendRatePerMinute | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_RESEND_INTERVAL
+              value: {{ $.Values.accessRequest.confirmation.resendInterval | quote }}
             - name: IDENTITY_LIFECYCLE_INTAKE_TOKEN_CHECKS_PER_MINUTE
               value: {{ $in.tokenChecksPerMinute | quote }}
             - name: IDENTITY_LIFECYCLE_INTAKE_TOKEN_BURST

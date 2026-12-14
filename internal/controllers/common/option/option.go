@@ -159,6 +159,10 @@ type ConfirmationOptions struct {
 	MaxFinalSubmits int32
 	// ResultTTL is how long an answered, unread confirmation is kept.
 	ResultTTL time.Duration
+	// MaxResends is how many times one request's confirmation email may be
+	// re-sent; ResendInterval the least time between two.
+	MaxResends     int32
+	ResendInterval time.Duration
 	// RepeatNoticeDisabled turns off the email to an address that already has
 	// a request (on by default); RepeatNoticeWindow is the minimum time
 	// between two such emails to one address.

@@ -208,6 +208,12 @@ spec:
                   bounded. Past the configured maximum a submit is answered Limit.
                 format: int32
                 type: integer
+              lastResendAt:
+                description: |-
+                  LastResendAt is when the last resend was accepted; a resend sooner than
+                  the configured interval after it is dropped.
+                format: date-time
+                type: string
               nameChecks:
                 description: |-
                   NameChecks counts the username checks this submission's token has
@@ -217,6 +223,13 @@ spec:
               phase:
                 description: Phase (Unconfirmed).
                 type: string
+              resends:
+                description: |-
+                  Resends counts the confirmation emails re-sent on request (each one
+                  replaces the token); past the configured maximum a resend is dropped.
+                  It is a budget of the request, not of one token: it is never reset.
+                format: int32
+                type: integer
               tokenHash:
                 description: |-
                   TokenHash is the hex SHA-256 of the token the confirmation email

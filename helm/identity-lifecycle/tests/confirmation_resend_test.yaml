@@ -1,0 +1,119 @@
+# The confirmation link's lifetime is ONE value, accessRequest.confirmation.ttl: the controller and
+# the intake (which serves it on GET /request-access/api/v1/config) both read it, no second key.
+# The resend of the confirmation mail: its budget (maxResends, resendInterval) is the controller's,
+# its per-client rate the intake's; the per-address interval is the same resendInterval.
+suite: confirmation ttl and resend
+templates:
+  - templates/deployment.yaml
+  - templates/intake.yaml
+release:
+  name: il
+  namespace: krateo-system
+set:
+  accessRequest:
+    enabled: true
+    keycloak: {url: "https://kc.example.com", realm: krateo, issuer: "https://kc.example.com/realms/krateo", clientId: il, clientSecretRef: {name: kc, key: secret}}
+    authn: {url: "http://authn-internal.krateo-system.svc:8090", usernameCheckCRDVerified: true}
+    confirmation: {linkBaseUrl: "https://cmp.example.com/request-access/confirm"}
+    smtp: {mailbox: noreply@example.com, tenantId: tenant, clientId: app}
+    intake: {enabled: true, trustedProxies: ["10.0.0.0/8"]}
+tests:
+  - it: gives the controller and the intake the same ttl (the default)
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_AR_CONFIRM_TTL, value: "24h"}
+        template: templates/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_INTAKE_CONFIRMATION_TTL, value: "24h"}
+        template: templates/intake.yaml
+        documentSelector: {path: kind, value: Deployment}
+
+  - it: follows a changed ttl in both, from the one key
+    set:
+      accessRequest.confirmation.ttl: 36h
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_AR_CONFIRM_TTL, value: "36h"}
+        template: templates/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_INTAKE_CONFIRMATION_TTL, value: "36h"}
+        template: templates/intake.yaml
+        documentSelector: {path: kind, value: Deployment}
+
+  - it: has no second, independently settable ttl key on the intake
+    set:
+      accessRequest.intake.confirmationTtl: 1h
+    asserts:
+      - failedTemplate: {}
+        template: templates/intake.yaml
+
+  - it: passes the resend budget to the controller and the limits to the intake, with the defaults
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_AR_CONFIRM_MAX_RESENDS, value: "3"}
+        template: templates/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_AR_CONFIRM_RESEND_INTERVAL, value: "1m"}
+        template: templates/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_INTAKE_RESEND_RATE_PER_MINUTE, value: "2"}
+        template: templates/intake.yaml
+        documentSelector: {path: kind, value: Deployment}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_INTAKE_RESEND_INTERVAL, value: "1m"}
+        template: templates/intake.yaml
+        documentSelector: {path: kind, value: Deployment}
+
+  - it: takes the per-address interval from the controller's resendInterval (one value)
+    set:
+      accessRequest.confirmation.resendInterval: 5m
+      accessRequest.confirmation.maxResends: 5
+      accessRequest.intake.resendRatePerMinute: 4
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_AR_CONFIRM_RESEND_INTERVAL, value: "5m"}
+        template: templates/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_AR_CONFIRM_MAX_RESENDS, value: "5"}
+        template: templates/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_INTAKE_RESEND_INTERVAL, value: "5m"}
+        template: templates/intake.yaml
+        documentSelector: {path: kind, value: Deployment}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_INTAKE_RESEND_RATE_PER_MINUTE, value: "4"}
+        template: templates/intake.yaml
+        documentSelector: {path: kind, value: Deployment}
+
+  - it: refuses a resend budget out of range
+    set:
+      accessRequest.confirmation.maxResends: 11
+    asserts:
+      - failedTemplate: {}
+        template: templates/deployment.yaml
+
+  - it: leaves the intake's RBAC as it was, a resend being a confirmation ticket with no new verb
+    asserts:
+      - equal:
+          path: rules
+          value:
+            - apiGroups: ["identity.krateo.io"]
+              resources: ["accessrequestsubmissions"]
+              verbs: ["create"]
+            - apiGroups: ["identity.krateo.io"]
+              resources: ["accessrequestconfirmations"]
+              verbs: ["create", "get", "delete"]
+        template: templates/intake.yaml
+        documentSelector: {path: kind, value: Role}

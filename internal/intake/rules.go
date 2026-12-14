@@ -138,3 +138,6 @@ func stripSpaces(s string) string {
 		return r
 	}, s)
 }
+
+// trimLower normalizes an address the way Validate does.
+func trimLower(s string) string { return strings.ToLower(strings.TrimSpace(s)) }

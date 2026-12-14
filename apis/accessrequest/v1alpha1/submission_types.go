@@ -114,6 +114,15 @@ type AccessRequestSubmissionStatus struct {
 	// file, and an Unavailable submit (an answer about a name too) is still
 	// bounded. Past the configured maximum a submit is answered Limit.
 	FinalSubmits int32 `json:"finalSubmits,omitempty"`
+
+	// Resends counts the confirmation emails re-sent on request (each one
+	// replaces the token); past the configured maximum a resend is dropped.
+	// It is a budget of the request, not of one token: it is never reset.
+	Resends int32 `json:"resends,omitempty"`
+
+	// LastResendAt is when the last resend was accepted; a resend sooner than
+	// the configured interval after it is dropped.
+	LastResendAt *metav1.Time `json:"lastResendAt,omitempty"`
 }
 
 // +kubebuilder:object:root=true
@@ -176,25 +185,37 @@ const (
 // username check, or the final submit of the chosen username. The intake
 // computes the token's hash; the token itself is stored nowhere.
 // +kubebuilder:validation:XValidation:rule="self == oldSelf",message="a confirmation is immutable"
+// +kubebuilder:validation:XValidation:rule="has(self.resend) && self.resend ? (!has(self.tokenHash) && !has(self.username) && !has(self.final)) : (has(self.tokenHash) && has(self.username))",message="a resend carries only the submission; a check or submit needs tokenHash and username"
 type AccessRequestConfirmationSpec struct {
 	// Submission is the name of the submission the link confirms.
 	// +kubebuilder:validation:Pattern=`^sub-[0-9a-f]{32}$`
 	Submission string `json:"submission"`
 
-	// TokenHash is the hex SHA-256 of the presented token.
+	// TokenHash is the hex SHA-256 of the presented token. Absent on a resend.
+	// +optional
 	// +kubebuilder:validation:Pattern=`^[0-9a-f]{64}$`
-	TokenHash string `json:"tokenHash"`
+	TokenHash string `json:"tokenHash,omitempty"`
 
-	// Username to check, or to file the request with.
+	// Username to check, or to file the request with. Absent on a resend.
+	// +optional
 	// +kubebuilder:validation:MinLength=3
 	// +kubebuilder:validation:MaxLength=56
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
-	Username string `json:"username"`
+	Username string `json:"username,omitempty"`
 
 	// Final: the submit that files the request with Username. Otherwise a
 	// check, which spends one of the token's checks and consumes nothing.
 	// +optional
 	Final bool `json:"final,omitempty"`
+
+	// Resend asks for the submission's confirmation email to be sent again,
+	// with a new token that replaces the old one. It carries no token and no
+	// username, and nobody reads its answer: the controller acts on it only
+	// if the submission is still awaiting confirmation and its budget allows,
+	// then deletes it, so the requester's response never depends on the
+	// address.
+	// +optional
+	Resend bool `json:"resend,omitempty"`
 }
 
 // An AccessRequestConfirmationStatus is the controller's answer.

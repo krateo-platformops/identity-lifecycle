@@ -53,6 +53,8 @@ func OptionsFromEnv() (*option.AccessRequestOptions, error) {
 			MaxNameChecks:   int32(env.Int(arEnv+"CONFIRM_MAX_NAME_CHECKS", DefaultMaxNameChecks)),
 			MaxFinalSubmits: int32(env.Int(arEnv+"CONFIRM_MAX_FINAL_SUBMITS", DefaultMaxFinalSubmits)),
 			ResultTTL:       env.Duration(arEnv+"CONFIRM_RESULT_TTL", DefaultResultTTL),
+			MaxResends:      int32(env.Int(arEnv+"CONFIRM_MAX_RESENDS", DefaultMaxResends)),
+			ResendInterval:  env.Duration(arEnv+"CONFIRM_RESEND_INTERVAL", DefaultResendInterval),
 			Mail: mail.Config{
 				Mode:             env.String(arEnv+"SMTP_MODE", mail.ModeXOAUTH2),
 				Host:             env.String(arEnv+"SMTP_HOST", ""),
@@ -108,6 +110,12 @@ func OptionsFromEnv() (*option.AccessRequestOptions, error) {
 	}
 	if o.Confirmation.RepeatNoticeWindow < time.Minute {
 		return nil, fmt.Errorf("%sREPEAT_NOTICE_WINDOW must be at least 1m", arEnv)
+	}
+	if o.Confirmation.MaxResends < 1 || o.Confirmation.MaxResends > 10 {
+		return nil, fmt.Errorf("%sCONFIRM_MAX_RESENDS must be between 1 and 10", arEnv)
+	}
+	if o.Confirmation.ResendInterval < 10*time.Second {
+		return nil, fmt.Errorf("%sCONFIRM_RESEND_INTERVAL must be at least 10s", arEnv)
 	}
 	if o.Confirmation.TTL < time.Minute {
 		return nil, fmt.Errorf("%sCONFIRM_TTL must be at least 1m", arEnv)

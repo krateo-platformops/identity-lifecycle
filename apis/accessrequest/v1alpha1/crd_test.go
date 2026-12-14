@@ -136,6 +136,30 @@ func TestSubmissionAndConfirmationRules(t *testing.T) {
 			t.Fatalf("a changed %s: %v", field_, errs.ToAggregate())
 		}
 	}
+	// A resend carries the submission only; a check or a submit needs a token and a username.
+	create := func(sp map[string]any) error {
+		errs, _ := cv.Validate(context.Background(), field.NewPath(""), cs, conf(sp), nil, celconfig.RuntimeCELCostBudget)
+		return errs.ToAggregate()
+	}
+	subName := "sub-" + strings.Repeat("0f", 16)
+	for name, tc := range map[string]struct {
+		spec map[string]any
+		ok   bool
+	}{
+		"resend alone":              {map[string]any{"submission": subName, "resend": true}, true},
+		"resend with a token":       {map[string]any{"submission": subName, "resend": true, "tokenHash": good}, false},
+		"resend with a username":    {map[string]any{"submission": subName, "resend": true, "username": "ada"}, false},
+		"resend that is final":      {map[string]any{"submission": subName, "resend": true, "final": true}, false},
+		"check without a token":     {map[string]any{"submission": subName, "username": "ada"}, false},
+		"check without a username":  {map[string]any{"submission": subName, "tokenHash": good}, false},
+		"check":                     {confSpec(), true},
+		"resend false is a check":   {map[string]any{"submission": subName, "resend": false}, false},
+		"resend false with a token": {map[string]any{"submission": subName, "resend": false, "tokenHash": good, "username": "ada"}, true},
+	} {
+		if err := create(tc.spec); (err == nil) != tc.ok {
+			t.Fatalf("%s: ok=%v, got %v", name, tc.ok, err)
+		}
+	}
 	_ = crd
 }
 

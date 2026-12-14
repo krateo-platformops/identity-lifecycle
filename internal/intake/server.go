@@ -12,6 +12,8 @@
 //	POST /request-access/api/v1/hubspot           the HubSpot workflow webhook (signed)
 //	POST /request-access/api/v1/username-checks   check a username (the link's token)
 //	POST /request-access/api/v1/confirmations     submit the chosen username
+//	POST /request-access/api/v1/resend            email the confirmation link again (always 202)
+//	GET  /request-access/api/v1/config            the confirmation link's lifetime (not secret)
 //
 // No CORS headers are ever sent: a cross-origin browser request fails its
 // preflight.
@@ -43,6 +45,8 @@ const (
 	PathHubSpot  = "/request-access/api/v1/hubspot"
 	PathChecks   = "/request-access/api/v1/username-checks"
 	PathSubmit   = "/request-access/api/v1/confirmations"
+	PathResend   = "/request-access/api/v1/resend"
+	PathConfig   = "/request-access/api/v1/config"
 	PathHealth   = "/healthz"
 )
 
@@ -101,6 +105,20 @@ type Config struct {
 	// ExpiredFloor is the least time an expired answer takes (0: the default).
 	ExpiredFloor time.Duration
 	MaxHolds     int
+	// ResendRatePerMinute and ResendBurst size the per-client bucket of the
+	// resend route; its global bucket is the page's (PageGlobal*), so resends
+	// and checks together stay within the confirmations quota's sizing.
+	ResendRatePerMinute float64
+	ResendBurst         int
+	// ResendInterval is the least time between two resends for one address
+	// (a per-address bucket here, best effort per replica; the controller's
+	// persisted interval is the gate). ResendFloor is the least time any
+	// resend answer takes, so timing says nothing about the address.
+	ResendInterval time.Duration
+	ResendFloor    time.Duration
+	// ConfirmationTTL is the confirmation link's lifetime, the controller's
+	// own confirmation.ttl, served by the config route (0: the route is 404).
+	ConfirmationTTL time.Duration
 	// TokenChecksPerMinute and TokenBurst size a per-token bucket on the
 	// checks: best effort (per replica); the controller's persisted budget
 	// is the real gate.
@@ -126,6 +144,9 @@ type Server struct {
 	page          bucketPair // checks and submits
 	hubspotBucket bucketPair // the HubSpot webhook, as a whole
 	token         *limiter   // per token, on the checks
+	resendPair    bucketPair // resends: per client, and the page's global
+	email         *limiter   // per address, on the resends
+	cfgBuckets    bucketPair // the config route
 	holds         chan struct{}
 	metrics       *Metrics
 	log           func(msg string, kv ...any)
@@ -184,6 +205,14 @@ func New(cfg Config, kube Kube, log func(msg string, kv ...any)) *Server {
 		cfg.HoldInterval = DefaultHoldInterval
 	}
 	cfg.MaxHolds = orDefault(cfg.MaxHolds, DefaultMaxHolds)
+	cfg.ResendRatePerMinute = orDefault(cfg.ResendRatePerMinute, DefaultResendRatePerMinute)
+	cfg.ResendBurst = orDefault(cfg.ResendBurst, DefaultResendBurst)
+	if cfg.ResendInterval <= 0 {
+		cfg.ResendInterval = DefaultResendInterval
+	}
+	if cfg.ResendFloor <= 0 {
+		cfg.ResendFloor = DefaultResendFloor
+	}
 	cfg.TokenChecksPerMinute = orDefault(cfg.TokenChecksPerMinute, 10)
 	cfg.TokenBurst = orDefault(cfg.TokenBurst, 10)
 	if cfg.Rules == nil {
@@ -192,10 +221,15 @@ func New(cfg Config, kube Kube, log func(msg string, kv ...any)) *Server {
 	if log == nil {
 		log = func(string, ...any) {}
 	}
+	page := newPair(cfg.PageRatePerMinute, cfg.PageBurst, cfg.PageGlobalRatePerMinute, cfg.PageGlobalBurst)
 	return &Server{
 		cfg: cfg, kube: kube,
-		form:          newPair(cfg.RatePerMinute, cfg.Burst, cfg.GlobalRatePerMinute, cfg.GlobalBurst),
-		page:          newPair(cfg.PageRatePerMinute, cfg.PageBurst, cfg.PageGlobalRatePerMinute, cfg.PageGlobalBurst),
+		form: newPair(cfg.RatePerMinute, cfg.Burst, cfg.GlobalRatePerMinute, cfg.GlobalBurst),
+		page: page,
+		// One request per address interval, burst one: the per-address bucket.
+		resendPair:    bucketPair{client: newLimiter(cfg.ResendRatePerMinute, cfg.ResendBurst), global: page.global},
+		email:         newLimiter(60/cfg.ResendInterval.Seconds(), 1),
+		cfgBuckets:    newPair(configRatePerMinute, configBurst, configGlobalRatePerMinute, configGlobalBurst),
 		hubspotBucket: bucketPair{global: rate.NewLimiter(rate.Limit(cfg.HubSpotRatePerMinute/60), cfg.HubSpotBurst)},
 		token:         newLimiter(cfg.TokenChecksPerMinute, cfg.TokenBurst),
 		holds:         make(chan struct{}, cfg.MaxHolds),
@@ -213,6 +247,10 @@ func route(path string) string {
 		return "portal"
 	case PathHubSpot:
 		return "hubspot"
+	case PathResend:
+		return "resend"
+	case PathConfig:
+		return "config"
 	case PathChecks:
 		return "check"
 	case PathSubmit:
@@ -243,6 +281,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.guard(w, r, s.page, s.check)
 	case PathSubmit:
 		s.guard(w, r, s.page, s.submit)
+	case PathResend:
+		s.guard(w, r, s.resendPair, s.resend)
+	case PathConfig:
+		s.config(w, r)
 	case PathHubSpot:
 		if !s.webhookEnabled() {
 			s.reply(w, http.StatusNotFound, bodyNotFound)
@@ -271,18 +313,7 @@ func (s *Server) guard(w http.ResponseWriter, r *http.Request, b bucketPair, nex
 		s.reply(w, http.StatusMethodNotAllowed, bodyMethod)
 		return
 	}
-	if b.client != nil && !b.client.allow(clientKey(r, s.cfg.TrustedProxies)) {
-		w.Header().Set("Retry-After", "60")
-		s.metrics.limited.WithLabelValues(route(r.URL.Path), "client").Inc()
-		s.reply(w, http.StatusTooManyRequests, bodyRateLimited)
-		return
-	}
-	// The global bucket is drawn only by a request that passed its own
-	// client's: one client cannot drain it for everyone.
-	if !b.global.Allow() {
-		w.Header().Set("Retry-After", "60")
-		s.metrics.limited.WithLabelValues(route(r.URL.Path), "global").Inc()
-		s.reply(w, http.StatusTooManyRequests, bodyRateLimited)
+	if !s.limitedPass(w, r, b) {
 		return
 	}
 	ct := strings.ToLower(strings.TrimSpace(strings.SplitN(r.Header.Get("Content-Type"), ";", 2)[0]))
@@ -301,6 +332,26 @@ func (s *Server) guard(w http.ResponseWriter, r *http.Request, b bucketPair, nex
 		return
 	}
 	next(w, r, body)
+}
+
+// limitedPass applies a route's per-client and global buckets; false means
+// the 429 is already written.
+func (s *Server) limitedPass(w http.ResponseWriter, r *http.Request, b bucketPair) bool {
+	if b.client != nil && !b.client.allow(clientKey(r, s.cfg.TrustedProxies)) {
+		w.Header().Set("Retry-After", "60")
+		s.metrics.limited.WithLabelValues(route(r.URL.Path), "client").Inc()
+		s.reply(w, http.StatusTooManyRequests, bodyRateLimited)
+		return false
+	}
+	// The global bucket is drawn only by a request that passed its own
+	// client's: one client cannot drain it for everyone.
+	if !b.global.Allow() {
+		w.Header().Set("Retry-After", "60")
+		s.metrics.limited.WithLabelValues(route(r.URL.Path), "global").Inc()
+		s.reply(w, http.StatusTooManyRequests, bodyRateLimited)
+		return false
+	}
+	return true
 }
 
 // portalRequest is the portal form's JSON body.

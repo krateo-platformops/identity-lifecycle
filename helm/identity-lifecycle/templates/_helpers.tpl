@@ -82,6 +82,10 @@ Required values fail the render when the controller is enabled without them.
   value: {{ .confirmation.maxFinalSubmits | quote }}
 - name: IDENTITY_LIFECYCLE_AR_CONFIRM_RESULT_TTL
   value: {{ .confirmation.resultTtl | quote }}
+- name: IDENTITY_LIFECYCLE_AR_CONFIRM_MAX_RESENDS
+  value: {{ .confirmation.maxResends | quote }}
+- name: IDENTITY_LIFECYCLE_AR_CONFIRM_RESEND_INTERVAL
+  value: {{ .confirmation.resendInterval | quote }}
 - name: IDENTITY_LIFECYCLE_AR_REPEAT_NOTICE_ENABLED
   value: {{ .repeatNotice.enabled | quote }}
 {{- if .repeatNotice.signInUrl }}

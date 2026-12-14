@@ -232,6 +232,26 @@ is filed before the requester's email address is confirmed:
    inside the message (`multipart/related`, `cid:`), so the email loads nothing remote and has
    no tracking; `hack/gen-email-logo.sh` regenerates it from a pinned source.
 
+8. **Resend the confirmation mail.** A requester whose mail never arrived or whose link expired
+   asks for another (`POST /request-access/api/v1/resend`, below). This is the confirmation link;
+   the *set-password* email of an approved request has its own resend annotation (see the
+   `access.krateo.io/resend` note under the approval flow). A resend **replaces** the token: the
+   controller generates a new one, overwrites `status.tokenHash` with its SHA-256 (the only place
+   a token's hash lives) and emails the new link, so **the old link stops working at that write**,
+   and a submission never has more than one live token however often a resend is asked. Replacing
+   rather than only invalidating leaves the requester a link; minting a second live token would
+   let a resend loop leave any number of live links in an inbox. Only a request still awaiting
+   confirmation resends: its first mail sent, not expired, and no request filed for the address.
+   Anything else (an unknown address, a confirmed one, an expired one) is dropped silently. The
+   budget is the request's, persisted on the submission before anything is sent (a crash gives no
+   free mail): at most `confirmation.maxResends` (3) over its life (`status.resends`), at least
+   `confirmation.resendInterval` (1m) apart (`status.lastResendAt`). A resend restarts the expiry
+   (`confirmation.ttl`, so the mail's "valid for" is true), which bounds a request's life at
+   `(1 + maxResends) × ttl`; it does **not** reset the link's name-check or final-submit budgets
+   (a resend buys a link, not more tries at names). A resend whose mail fails is not retried (a
+   retry would mint another token and spend another resend); the condition `ConfirmationEmail`
+   says so, and the requester asks again. Each send is one `email.confirmation.resend` audit record.
+
 **Enumeration bound.** A username's availability is answered only to the holder of a live
 link, so every answer costs a confirmed mailbox, and one link gets at most
 `confirmation.maxNameChecks + confirmation.maxFinalSubmits` answers. One address has one submission (or one request) at a
@@ -437,6 +457,33 @@ username check):
   nowhere and costing no check. A pod holds at most `intake.maxHolds` requests at once (then
   `503`, `krateo_accessrequest_intake_unavailable_total{reason="holds"}`), on top of the rate
   limits; an expired hold is `krateo_accessrequest_intake_hold_timeouts_total`.
+- `GET /request-access/api/v1/config`: the settings the public request-access pages need,
+  not secret and about no request: `{"confirmationTtlSeconds": 86400, "resendIntervalSeconds": 60}`.
+  `confirmationTtlSeconds` is **the confirmation link's lifetime, the controller's own
+  `accessRequest.confirmation.ttl`**: the chart passes that one value to the controller and to the
+  intake (`IDENTITY_LIFECYCLE_INTAKE_CONFIRMATION_TTL`); there is no second key to set and no copy
+  to drift, and a pod not given it answers `404` rather than guess. The public pages read it on
+  the same origin to say how long the link in "Check your inbox" lasts. An endpoint, not a
+  ConfigMap, because the pages are anonymous (a ConfigMap read needs a grant for a caller that has
+  no identity) and the intake already sits behind the one route the public pages use; it has its
+  own per-client and global buckets (60/min, 600/min) and `Cache-Control: no-store`.
+- `POST /request-access/api/v1/resend`: `{email}` → **always `202 {"status":"received"}`**, the
+  one accepted body, for a pending request, an unknown address, a confirmed one and an address
+  asked for a moment ago. The intake never reads a submission, so it cannot know which: it files a
+  resend ticket (an `AccessRequestConfirmation` with `spec.resend: true`, the submission named
+  after the address, no token, no username; it counts against `maxStoredConfirmations`) and
+  answers; the resend controller acts on it as described in the confirmation flow, step 8, and
+  deletes it (nobody reads its answer). What differs by request is only independent of the
+  address: `400` (a malformed address, naming `email`), `429` (the client's bucket), `503` (the
+  apiserver or a full quota). The per-address interval (`confirmation.resendInterval`) is a bucket
+  in the intake keyed by the SHA-256 of the address, best effort per replica (the controller's
+  persisted interval and budget are the gate): a request limited by it is answered `202` and
+  dropped, never `429`, since a `429` would tell that the address was asked for a moment ago,
+  which anyone can provoke for any address. Every answer takes at least the intake's `--resend-floor`
+  (300ms, not a chart value) from its start, so its timing does not tell
+  either. The rate limits: per client `intake.resendRatePerMinute` (2, burst the same); the
+  global bucket **is the page's** (`intake.pageGlobalRatePerMinute`), so resends and checks
+  together stay within the `maxStoredConfirmations` sizing the chart already enforces.
 
 A valid request, a duplicate (one request per email address while it exists, see
 [below](#one-request-per-email-address): the request's name is derived from it, so a second

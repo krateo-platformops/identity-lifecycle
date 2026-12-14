@@ -65,28 +65,41 @@ spec:
                   Final: the submit that files the request with Username. Otherwise a
                   check, which spends one of the token's checks and consumes nothing.
                 type: boolean
+              resend:
+                description: |-
+                  Resend asks for the submission's confirmation email to be sent again,
+                  with a new token that replaces the old one. It carries no token and no
+                  username, and nobody reads its answer: the controller acts on it only
+                  if the submission is still awaiting confirmation and its budget allows,
+                  then deletes it, so the requester's response never depends on the
+                  address.
+                type: boolean
               submission:
                 description: Submission is the name of the submission the link confirms.
                 pattern: ^sub-[0-9a-f]{32}$
                 type: string
               tokenHash:
                 description: TokenHash is the hex SHA-256 of the presented token.
+                  Absent on a resend.
                 pattern: ^[0-9a-f]{64}$
                 type: string
               username:
-                description: Username to check, or to file the request with.
+                description: Username to check, or to file the request with. Absent
+                  on a resend.
                 maxLength: 56
                 minLength: 3
                 pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                 type: string
             required:
             - submission
-            - tokenHash
-            - username
             type: object
             x-kubernetes-validations:
             - message: a confirmation is immutable
               rule: self == oldSelf
+            - message: a resend carries only the submission; a check or submit needs
+                tokenHash and username
+              rule: 'has(self.resend) && self.resend ? (!has(self.tokenHash) && !has(self.username)
+                && !has(self.final)) : (has(self.tokenHash) && has(self.username))'
           status:
             description: An AccessRequestConfirmationStatus is the controller's answer.
             properties:

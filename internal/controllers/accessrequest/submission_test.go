@@ -98,6 +98,7 @@ type subHarness struct {
 	kube  client.Client
 	r     *SubmissionReconciler
 	cr    *ConfirmationReconciler
+	rr    *ResendReconciler
 	fk    *idptest.Keycloak
 	authn *fakeAuthn
 	mail  *fakeSender
@@ -181,6 +182,7 @@ func newSubHarness(t *testing.T, objs ...client.Object) *subHarness {
 	cr.tracer = ah.Tracer
 	cr.now = func() time.Time { return h.now }
 	h.cr = cr
+	h.rr = NewResendReconciler(h.r)
 	return h
 }
 

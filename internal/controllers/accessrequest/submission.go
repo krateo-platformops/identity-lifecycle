@@ -53,6 +53,11 @@ const (
 	DefaultMaxFinalSubmits = 3
 	// DefaultResultTTL is how long an answered confirmation is kept unread.
 	DefaultResultTTL = time.Minute
+	// DefaultMaxResends is how many times one request's confirmation email
+	// may be re-sent.
+	DefaultMaxResends = 3
+	// DefaultResendInterval is the least time between two resends of one request.
+	DefaultResendInterval = time.Minute
 )
 
 // Event reasons.
@@ -65,6 +70,7 @@ const (
 // Submission audit actions and bodies.
 const (
 	auditActionConfirmationEmail = "email.confirmation"
+	auditActionResendEmail       = "email.confirmation.resend"
 	auditActionRequestCreate     = "accessrequest.create"
 	auditActionSubmissionDelete  = "submission.delete"
 	auditActionConfirmDelete     = "confirmation.delete"
@@ -73,6 +79,7 @@ const (
 
 var submissionBodies = map[string][2]string{
 	auditActionConfirmationEmail: {"confirmation email sent", "confirmation email failed"},
+	auditActionResendEmail:       {"confirmation email re-sent", "confirmation email re-send failed"},
 	auditActionRepeatEmail:       {"repeat-request email sent", "repeat-request email failed"},
 	auditActionRequestCreate:     {"access request filed", "access request filing failed"},
 	auditActionSubmissionDelete:  {"submission deleted", "submission deletion failed"},
@@ -111,7 +118,12 @@ type ConfirmationSettings struct {
 	MaxFinalSubmits int32
 	// ResultTTL is how long an answered confirmation is kept unread.
 	ResultTTL time.Duration
-	Subject   string
+	// MaxResends is how many times one request's confirmation email may be
+	// re-sent (each resend replaces the token); ResendInterval is the least
+	// time between two. Both are persisted on the submission.
+	MaxResends     int32
+	ResendInterval time.Duration
+	Subject        string
 	// DisableRepeatNotice turns the email to an address that already has a
 	// request off (it is on by default).
 	DisableRepeatNotice bool
@@ -135,6 +147,12 @@ func (s *ConfirmationSettings) defaults() {
 	}
 	if s.ResultTTL <= 0 {
 		s.ResultTTL = DefaultResultTTL
+	}
+	if s.MaxResends <= 0 {
+		s.MaxResends = DefaultMaxResends
+	}
+	if s.ResendInterval <= 0 {
+		s.ResendInterval = DefaultResendInterval
 	}
 	if s.RepeatNoticeWindow <= 0 {
 		s.RepeatNoticeWindow = DefaultRepeatNoticeWindow
@@ -229,7 +247,13 @@ func (r *SubmissionReconciler) sendConfirmation(ctx context.Context, sub *access
 	}); err != nil {
 		return fmt.Errorf("cannot persist the confirmation: %w", err)
 	}
+	return r.deliver(ctx, sub, token, auditActionConfirmationEmail)
+}
 
+// deliver emails the link for token and records the outcome: the audit event
+// (action), the ConfirmationEmail condition, and an Event. The token's hash
+// is already persisted.
+func (r *SubmissionReconciler) deliver(ctx context.Context, sub *accessrequestv1alpha1.AccessRequestSubmission, token, action string) error {
 	link := r.opts.LinkBaseURL + "#s=" + url.QueryEscape(sub.Name) + "&t=" + token
 	// No requester-supplied text: anyone can file a form for any address, so
 	// what they typed (a name, a URL) must never reach that inbox.
@@ -238,7 +262,7 @@ func (r *SubmissionReconciler) sendConfirmation(ctx context.Context, sub *access
 		return err
 	}
 	w, err := r.mail.Send(ctx, sub.Spec.Email, r.opts.Subject, body)
-	r.emitEmail(ctx, sub, w, err)
+	r.emitEmailAction(ctx, sub, w, err, action)
 	if err != nil {
 		var me *mail.Error
 		stage := "send"
@@ -362,12 +386,8 @@ func emitKube(ctx context.Context, em *audit.Emitter, reader client.Reader, sub 
 	})
 }
 
-// emitEmail records the confirmation send: an external write to the SMTP
+// emitEmailAction records a confirmation send: an external write to the SMTP
 // endpoint, no address, no token, no link.
-func (r *SubmissionReconciler) emitEmail(ctx context.Context, sub *accessrequestv1alpha1.AccessRequestSubmission, w mail.Write, err error) {
-	r.emitEmailAction(ctx, sub, w, err, auditActionConfirmationEmail)
-}
-
 func (r *SubmissionReconciler) emitEmailAction(ctx context.Context, sub *accessrequestv1alpha1.AccessRequestSubmission, w mail.Write, err error, action string) {
 	outcome := audit.OutcomeSuccess
 	if err != nil || !w.Sent {

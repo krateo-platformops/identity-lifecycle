@@ -14,6 +14,7 @@ import (
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -129,7 +130,7 @@ func SetupConfirmations(mgr ctrl.Manager, r *ConfirmationReconciler, name string
 	return ctrl.NewControllerManagedBy(mgr).
 		Named(name).
 		WithOptions(ConfirmationControllerOptions()).
-		For(&accessrequestv1alpha1.AccessRequestConfirmation{}).
+		For(&accessrequestv1alpha1.AccessRequestConfirmation{}, builder.WithPredicates(confirmationTickets)).
 		Complete(r)
 }
 
@@ -142,7 +143,8 @@ func (r *ConfirmationReconciler) Reconcile(ctx context.Context, req reconcile.Re
 	if err := r.reader.Get(ctx, req.NamespacedName, conf); err != nil {
 		return reconcile.Result{}, client.IgnoreNotFound(err)
 	}
-	if !conf.DeletionTimestamp.IsZero() {
+	if !conf.DeletionTimestamp.IsZero() || conf.Spec.Resend {
+		// A resend ticket is the resend controller's (resend.go).
 		return reconcile.Result{}, nil
 	}
 	now := r.now()
