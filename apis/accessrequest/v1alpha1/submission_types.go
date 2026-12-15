@@ -96,8 +96,27 @@ type AccessRequestSubmissionStatus struct {
 	// EmailSentAt is when the SMTP server accepted the confirmation email.
 	EmailSentAt *metav1.Time `json:"emailSentAt,omitempty"`
 
-	// ExpiresAt is when the submission is deleted unconfirmed.
+	// ExpiresAt is when the link TokenHash belongs to stops working. A
+	// resend never extends it. The submission is deleted unconfirmed once
+	// every live link (this one and the next) has expired.
 	ExpiresAt *metav1.Time `json:"expiresAt,omitempty"`
+
+	// NextTokenHash is the hex SHA-256 of the token a resend emailed, held
+	// beside TokenHash until one of them is used: the requester's earlier
+	// link keeps working (anyone knowing the address can ask for a resend),
+	// and a failed resend mail leaves it intact. At most two links are ever
+	// live. The first use of the next link promotes it (and the earlier one
+	// stops working); the first use of the earlier link clears it. A new
+	// resend replaces it.
+	NextTokenHash string `json:"nextTokenHash,omitempty"`
+
+	// NextExpiresAt is when the link NextTokenHash belongs to stops working.
+	NextExpiresAt *metav1.Time `json:"nextExpiresAt,omitempty"`
+
+	// SupersededHash is the hex SHA-256 of the last link a promotion, a
+	// clearing or a newer resend retired. A retired link used later is
+	// answered Expired without being counted as a wrong token.
+	SupersededHash string `json:"supersededHash,omitempty"`
 
 	// Failures counts the confirmations whose token did not match. It is a
 	// signal (a Warning Event and a metric each), never a reason to discard
@@ -114,6 +133,15 @@ type AccessRequestSubmissionStatus struct {
 	// file, and an Unavailable submit (an answer about a name too) is still
 	// bounded. Past the configured maximum a submit is answered Limit.
 	FinalSubmits int32 `json:"finalSubmits,omitempty"`
+
+	// Resends counts the confirmation emails re-sent on request (each one
+	// replaces the next token); past the configured maximum a resend is dropped.
+	// It is a budget of the request, not of one token: it is never reset.
+	Resends int32 `json:"resends,omitempty"`
+
+	// LastResendAt is when the last resend was accepted; a resend sooner than
+	// the configured interval after it is dropped.
+	LastResendAt *metav1.Time `json:"lastResendAt,omitempty"`
 }
 
 // +kubebuilder:object:root=true
@@ -176,25 +204,37 @@ const (
 // username check, or the final submit of the chosen username. The intake
 // computes the token's hash; the token itself is stored nowhere.
 // +kubebuilder:validation:XValidation:rule="self == oldSelf",message="a confirmation is immutable"
+// +kubebuilder:validation:XValidation:rule="has(self.resend) && self.resend ? (!has(self.tokenHash) && !has(self.username) && !has(self.final)) : (has(self.tokenHash) && has(self.username))",message="a resend carries only the submission; a check or submit needs tokenHash and username"
 type AccessRequestConfirmationSpec struct {
 	// Submission is the name of the submission the link confirms.
 	// +kubebuilder:validation:Pattern=`^sub-[0-9a-f]{32}$`
 	Submission string `json:"submission"`
 
-	// TokenHash is the hex SHA-256 of the presented token.
+	// TokenHash is the hex SHA-256 of the presented token. Absent on a resend.
+	// +optional
 	// +kubebuilder:validation:Pattern=`^[0-9a-f]{64}$`
-	TokenHash string `json:"tokenHash"`
+	TokenHash string `json:"tokenHash,omitempty"`
 
-	// Username to check, or to file the request with.
+	// Username to check, or to file the request with. Absent on a resend.
+	// +optional
 	// +kubebuilder:validation:MinLength=3
 	// +kubebuilder:validation:MaxLength=56
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
-	Username string `json:"username"`
+	Username string `json:"username,omitempty"`
 
 	// Final: the submit that files the request with Username. Otherwise a
 	// check, which spends one of the token's checks and consumes nothing.
 	// +optional
 	Final bool `json:"final,omitempty"`
+
+	// Resend asks for the submission's confirmation email to be sent again,
+	// with a new token held beside the current one (status.nextTokenHash). It carries no token and no
+	// username, and nobody reads its answer: the controller acts on it only
+	// if the submission is still awaiting confirmation and its budget allows,
+	// then deletes it, so the requester's response never depends on the
+	// address.
+	// +optional
+	Resend bool `json:"resend,omitempty"`
 }
 
 // An AccessRequestConfirmationStatus is the controller's answer.

@@ -14,9 +14,12 @@
 {{- $unit := regexFind "[hms]$" . }}
 {{- $ttl = addf $ttl (mulf $n (ternary 3600 (ternary 60 1 (eq $unit "m")) (eq $unit "h"))) }}
 {{- end }}
-{{- $need := ceil (divf (mulf (float64 $in.pageGlobalRatePerMinute) (float64 $in.replicas) $ttl) 60) }}
+{{- if lt (float64 $in.resendGlobalRatePerMinute) (mulf 10 (float64 $in.resendRatePerMinute)) }}
+{{- fail (printf "accessRequest.intake.resendGlobalRatePerMinute (%v) must be at least 10x resendRatePerMinute (%v): below that, one client at its own limit exhausts the shared resend bucket for everyone" $in.resendGlobalRatePerMinute $in.resendRatePerMinute) }}
+{{- end }}
+{{- $need := ceil (divf (mulf (addf (float64 $in.pageGlobalRatePerMinute) (float64 $in.resendGlobalRatePerMinute)) (float64 $in.replicas) $ttl) 60) }}
 {{- if lt (float64 .confirmation.maxStoredConfirmations) $need }}
-{{- fail (printf "accessRequest.confirmation.maxStoredConfirmations (%v) must be at least intake.pageGlobalRatePerMinute x intake.replicas x confirmation.resultTtl (%v): below that, tickets left behind can fill the quota and refuse every check" .confirmation.maxStoredConfirmations $need) }}
+{{- fail (printf "accessRequest.confirmation.maxStoredConfirmations (%v) must be at least (intake.pageGlobalRatePerMinute + intake.resendGlobalRatePerMinute) x intake.replicas x confirmation.resultTtl (%v): below that, tickets left behind can fill the quota and refuse every check" .confirmation.maxStoredConfirmations $need) }}
 {{- end }}
 {{- if not $in.trustedProxies }}
 {{- fail "accessRequest.intake.trustedProxies is required with the intake: the gateway's CIDRs, whose X-Forwarded-For names the client (without them every request is rate-limited as one client)" }}
@@ -122,6 +125,20 @@ spec:
               value: {{ $in.pageGlobalRatePerMinute | quote }}
             - name: IDENTITY_LIFECYCLE_INTAKE_PAGE_GLOBAL_BURST
               value: {{ $in.pageGlobalBurst | quote }}
+            # The confirmation link's lifetime, served on GET /request-access/api/v1/config: the
+            # controller's own accessRequest.confirmation.ttl, the one value, not a second key.
+            - name: IDENTITY_LIFECYCLE_INTAKE_CONFIRMATION_TTL
+              value: {{ $.Values.accessRequest.confirmation.ttl | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_RESEND_ENABLED
+              value: {{ $in.resendEnabled | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_RESEND_RATE_PER_MINUTE
+              value: {{ $in.resendRatePerMinute | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_RESEND_BURST
+              value: {{ $in.resendBurst | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_RESEND_GLOBAL_RATE_PER_MINUTE
+              value: {{ $in.resendGlobalRatePerMinute | quote }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_RESEND_INTERVAL
+              value: {{ $.Values.accessRequest.confirmation.resendInterval | quote }}
             - name: IDENTITY_LIFECYCLE_INTAKE_TOKEN_CHECKS_PER_MINUTE
               value: {{ $in.tokenChecksPerMinute | quote }}
             - name: IDENTITY_LIFECYCLE_INTAKE_TOKEN_BURST

@@ -37,6 +37,8 @@ type fixture struct {
 	srv  *Server
 	now  time.Time
 	fail error // forced Create error
+	// delay makes every Create take at least this long (a slow apiserver).
+	delay time.Duration
 
 	// controller, when set, answers each confirmation created (the
 	// controller's result), as the controller would, shortly after.
@@ -45,6 +47,7 @@ type fixture struct {
 }
 
 func (f *fixture) Create(ctx context.Context, obj client.Object, opts ...client.CreateOption) error {
+	time.Sleep(f.delay)
 	if f.fail != nil {
 		return f.fail
 	}

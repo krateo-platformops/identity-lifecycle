@@ -61,6 +61,11 @@
 #     way a name is taken, limit past the budget, retry when authn is down, expired for a wrong
 #     token, which is counted and never discards), reads each answer once, and submits one:
 #     a taken name consumes nothing, an available one files the request (Pending);
+#   - GET /config serves confirmation.ttl, the one value the controller reads too; a resend of the
+#     confirmation mail answers the same 202 for a pending request, an unknown address and a confirmed
+#     one, mails only the pending one, adds a second link beside the requester's (promoted on its first use,
+#     cleared when the first is used; never more than two live), is limited per request, and leaves no
+#     ticket behind;
 #   - the CRD and the Kyverno CEL policies refuse a direct create that bypasses the intake;
 #   - an approval is stamped server-side by Kyverno (decided-by, decided-value), and a forged
 #     stamp is overridden or refused;
@@ -457,7 +462,9 @@ accessRequest:
     ttl: 4m
     # The chart refuses a confirmations cap under pageGlobalRatePerMinute x replicas x resultTtl
     # (600 x 1 x 1m here): left-behind tickets must never fill it.
-    maxStoredConfirmations: 600
+    maxStoredConfirmations: 900
+    # The resend's per-request interval, short enough to see a second one allowed.
+    resendInterval: 20s
   smtp:
     mode: plain
     host: mailpit.mail.svc.cluster.local
@@ -490,6 +497,10 @@ accessRequest:
     pageGlobalBurst: 100
     tokenChecksPerMinute: 600
     tokenBurst: 100
+    # The resend's per-client bucket, opened up like the page's: every call is from one client.
+    resendRatePerMinute: 20
+    resendBurst: 20
+    resendGlobalRatePerMinute: 200
     # A port-forward reaches the pod from 127.0.0.1: no proxy is trusted in practice.
     trustedProxies: [10.0.0.0/8]
     publicBaseUrl: https://cmp.e2e.invalid
@@ -542,7 +553,14 @@ expect "$(curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/j
 IL_CHART="$W/identity-lifecycle"; IL_ARGS=()
 [ -z "${UPGRADE_FROM:-}" ] || { IL_CHART=oci://ghcr.io/krateo-platformops/charts/identity-lifecycle
   IL_ARGS=(--version "$UPGRADE_FROM" --set image.repository=ghcr.io/krateo-platformops/identity-lifecycle --set "image.tag=$UPGRADE_FROM@$UPGRADE_FROM_IMAGE_DIGEST"); }
-helm install il "$IL_CHART" ${IL_ARGS[@]+"${IL_ARGS[@]}"} -n krateo-system -f "$W/values.yaml" --wait --timeout 5m > "$W/il.log" 2>&1 \
+# The released chart's values schema is closed and does not know this tree's resend keys: the release
+# under upgrade is installed without them (the upgrade then applies the full values file).
+INSTALL_VALUES="$W/values.yaml"
+if [ -n "${UPGRADE_FROM:-}" ]; then
+  grep -vE '^ +(resendInterval|resendRatePerMinute|resendBurst|resendGlobalRatePerMinute):|^ +# The resend' "$W/values.yaml" > "$W/values-released.yaml"
+  INSTALL_VALUES="$W/values-released.yaml"
+fi
+helm install il "$IL_CHART" ${IL_ARGS[@]+"${IL_ARGS[@]}"} -n krateo-system -f "$INSTALL_VALUES" --wait --timeout 5m > "$W/il.log" 2>&1 \
   && pass "chart installed" || { fail "chart install"; cat "$W/il.log"; diagnose; exit 1; }
 if [ -z "${UPGRADE_FROM:-}" ]; then
 expect "$(kubectl -n krateo-system get deploy identity-lifecycle-controller -o jsonpath='{.spec.template.spec.containers[0].image}')" "$IMAGE" "controller runs the pinned image"
@@ -928,6 +946,65 @@ expect "$(kubectl -n $NS get accessrequest "$(arname $E_WR)" -o name 2>/dev/null
 expect "$(curl -sf http://localhost:18081/metrics | awk '/^krateo_accessrequest_confirmation_mismatches_total/ {s+=$2} END {print s+0}')" "26" "the mismatch metric counts all 26 wrong tokens (6 in step 6 + 20)"
 expect "$(ask username-checks "$LSUB" "$LTOK" e2ewrong)/$(ask confirmations "$LSUB" "$LTOK" e2ewrong)" "available/filed" "the right token still checks and files"
 
+step "10d. the config route serves the one ttl; a resend adds a second link and leaks nothing"
+# The lifetime the public pages show is the controller's own confirmation.ttl (4m here), not a copy.
+expect "$(curl -s -o "$W/cfg" -w '%{http_code}' "$PAGE/config")/$(jq -r .confirmationTtlSeconds "$W/cfg")" "200/240" "GET /config serves confirmation.ttl (4m) in seconds"
+expect "$(kubectl -n krateo-system get deploy identity-lifecycle-controller -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="IDENTITY_LIFECYCLE_AR_CONFIRM_TTL")].value}')" \
+  "$(kubectl -n krateo-system get deploy identity-lifecycle-intake -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="IDENTITY_LIFECYCLE_INTAKE_CONFIRMATION_TTL")].value}')" "the controller and the intake are given the same ttl value"
+expect "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' "$PAGE/config")" 405 "the config route answers GET only"
+resend_post() { curl -s -o "$W/rresp" -w '%{http_code}' -H 'Content-Type: application/json' -d "$(jq -nc --arg e "$1" '{email:$e}')" "$PAGE/resend"; }
+sha() { printf %s "$1" | openssl dgst -sha256 -r | cut -d' ' -f1; }
+rstat() { kubectl -n $NS get accessrequestsubmission $RSUB -o jsonpath="$1"; }
+confcount() { curl -sf "$MP/api/v1/search?query=to:%22$1%22&limit=200" | jq -r --arg c "$CONFIRM_SUBJECT" '[.messages[] | select(.Subject == $c)] | length'; }
+E_RE=resend@e2e.example.invalid
+file_unconfirmed $E_RE e2eresend
+await_link $E_RE
+TOK0=$LTOK; RSUB=$LSUB
+# A pending request, one that never existed, and (below) one already confirmed answer alike.
+expect "$(resend_post $E_RE)/$(cat "$W/rresp")" "202/$ACCEPTED" "resend of a pending request: the generic 202"
+waitFor 60 sh -c "[ \"\$(curl -sf '$MP/api/v1/search?query=to:%22$E_RE%22&limit=200' | jq -r '[.messages[] | select(.Subject == \"$CONFIRM_SUBJECT\")] | length')\" = 2 ]" \
+  && pass "a second confirmation email arrives" || fail "no resent email: $(confmails $E_RE) confirmation emails"
+link_parts $E_RE
+TOK1=$LTOK
+[ -n "$TOK1" ] && [ "$TOK1" != "$TOK0" ] && pass "the resent link carries a new token" || fail "the resent token equals the first"
+expect "$(rstat '{.status.tokenHash}')/$(rstat '{.status.nextTokenHash}')" "$(sha "$TOK0")/$(sha "$TOK1")" "the requester's link is kept; the resent one is stored beside it (two slots)"
+expect "$(rstat '{.status.resends}')" 1 "one resend spent on the request"
+expect "$(resend_post nobody-here@e2e.example.invalid)/$(cat "$W/rresp")" "202/$ACCEPTED" "resend for an address with no request: the same 202, the same body"
+sleep 5
+expect "$(confcount nobody-here@e2e.example.invalid)" 0 "and nothing is mailed to it"
+# Inside the interval: the same 202, no new mail (the controller's persisted interval drops it).
+expect "$(resend_post $E_RE)/$(cat "$W/rresp")" "202/$ACCEPTED" "a second resend inside the interval: the same 202"
+sleep 5
+expect "$(confcount $E_RE)/$(rstat '{.status.resends}')" "2/1" "but no third email and no second spend (rate limited per request)"
+expect "$(resend_post not-an-address)/$(jq -r '.fields|join(",")' "$W/rresp")" "400/email" "a malformed address is a 400 naming the field"
+# The new link, used first, is promoted and the first one stops working.
+expect "$(ask username-checks "$RSUB" "$TOK1" e2eresend)" available "the resent link checks"
+expect "$(rstat '{.status.tokenHash}')/$(rstat '{.status.nextTokenHash}')" "$(sha "$TOK1")/" "it was promoted and the next slot cleared"
+expect "$(ask username-checks "$RSUB" "$TOK0" e2eresend)" expired "the first link stops working once the new one is used"
+# After the interval a resend works again; the current link, used after it, clears the next one.
+sleep 22
+resend_post $E_RE >/dev/null
+waitFor 60 sh -c "[ \"\$(curl -sf '$MP/api/v1/search?query=to:%22$E_RE%22&limit=200' | jq -r '[.messages[] | select(.Subject == \"$CONFIRM_SUBJECT\")] | length')\" = 3 ]" \
+  && pass "after the interval a third confirmation email arrives" || fail "no third email: $(confmails $E_RE)"
+link_parts $E_RE
+TOK2=$LTOK
+expect "$(rstat '{.status.tokenHash}')/$(rstat '{.status.nextTokenHash}')" "$(sha "$TOK1")/$(sha "$TOK2")" "at most two links: the current one and the resent one"
+expect "$(ask username-checks "$RSUB" "$TOK1" e2eresend)" available "the link already in use still works after a resend"
+expect "$(rstat '{.status.nextTokenHash}')" "" "and using it cleared the next slot"
+expect "$(ask username-checks "$RSUB" "$TOK2" e2eresend)" expired "so the resent link is dead"
+expect "$(ask confirmations "$RSUB" "$TOK1" e2eresend)" filed "the current link files the request"
+waitFor 30 kubectl -n $NS get accessrequest "$(arname $E_RE)" || fail "no request after the link"
+# Confirmed: a resend now is a dropped ticket, answered like any other.
+expect "$(resend_post $E_RE)/$(cat "$W/rresp")" "202/$ACCEPTED" "resend once the request is confirmed: the same 202"
+sleep 5
+expect "$(confcount $E_RE)" 3 "and no email (only a pending request resends)"
+expect "$(kubectl -n $NS get accessrequestconfirmations -o name | wc -l | tr -d ' ')" 0 "no resend ticket is left behind"
+kubectl -n $NS delete accessrequest "$(arname $E_RE)" >/dev/null
+# The requests quota counts asynchronously: wait until its usage matches the stored requests, so the
+# cap step later reads a settled count (its cap Event needs stored >= cap).
+waitFor 60 sh -c "[ \"\$(kubectl -n $NS get resourcequota identity-lifecycle-access-requests -o jsonpath='{.status.used.count/accessrequests\\.identity\\.krateo\\.io}')\" = \"\$(kubectl -n $NS get accessrequests -o name | wc -l | tr -d ' ')\" ]" \
+  && pass "the requests quota usage matches the stored requests" || fail "quota usage did not settle"
+
 step "10a. adoption: a lost status write after the user create, then the next pass adopts the user"
 E_AD=adopt@e2e.example.invalid; R_AD=$(arname $E_AD)
 file $E_AD e2eadopt
@@ -1145,6 +1222,10 @@ waitFor 30 sh -c "[ \"\$(kubectl -n $NS get resourcequota $SQ -o jsonpath='{.sta
 expect "$(post "$(body capped@e2e.example.invalid)")" 503 "the intake answers 503 at the submissions cap"
 kubectl -n $NS patch resourcequota $SQ --type merge -p '{"spec":{"hard":{"count/accessrequestsubmissions.identity.krateo.io":"2000"}}}' >/dev/null
 QN=identity-lifecycle-access-requests
+# The quota's usage lags deletions (the quota controller replenishes asynchronously): cap it at the settled
+# count, or the cap is set above the stored requests and never fills.
+waitFor 90 sh -c "[ \"\$(kubectl -n $NS get resourcequota $QN -o jsonpath='{.status.used.count/accessrequests\\.identity\\.krateo\\.io}')\" = \"\$(kubectl -n $NS get accessrequests -o name | wc -l | tr -d ' ')\" ]" \
+  || fail "the requests quota usage did not settle before the cap"
 USED=$(kubectl -n $NS get resourcequota $QN -o jsonpath='{.status.used.count/accessrequests\.identity\.krateo\.io}')
 # The cap is set a few below the stored count, not at it: deletions still finishing in the namespace (the deletion
 # arms above) can lower the count by one or two after it is read, and the Event needs used >= hard.

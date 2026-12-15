@@ -14,6 +14,7 @@ import (
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -129,7 +130,7 @@ func SetupConfirmations(mgr ctrl.Manager, r *ConfirmationReconciler, name string
 	return ctrl.NewControllerManagedBy(mgr).
 		Named(name).
 		WithOptions(ConfirmationControllerOptions()).
-		For(&accessrequestv1alpha1.AccessRequestConfirmation{}).
+		For(&accessrequestv1alpha1.AccessRequestConfirmation{}, builder.WithPredicates(confirmationTickets)).
 		Complete(r)
 }
 
@@ -142,7 +143,8 @@ func (r *ConfirmationReconciler) Reconcile(ctx context.Context, req reconcile.Re
 	if err := r.reader.Get(ctx, req.NamespacedName, conf); err != nil {
 		return reconcile.Result{}, client.IgnoreNotFound(err)
 	}
-	if !conf.DeletionTimestamp.IsZero() {
+	if !conf.DeletionTimestamp.IsZero() || conf.Spec.Resend {
+		// A resend ticket is the resend controller's (resend.go).
 		return reconcile.Result{}, nil
 	}
 	now := r.now()
@@ -229,13 +231,13 @@ func (r *ConfirmationReconciler) answer(ctx context.Context, conf *accessrequest
 	case err != nil:
 		return "", nil, false, err
 	}
-	if !sub.DeletionTimestamp.IsZero() || sub.Name != naming.SubmissionName(sub.Spec.Email) ||
-		sub.Status.TokenHash == "" || sub.Status.EmailSentAt == nil ||
-		sub.Status.ExpiresAt == nil || !now.Before(sub.Status.ExpiresAt.Time) {
+	if !sub.DeletionTimestamp.IsZero() || sub.Name != naming.SubmissionName(sub.Spec.Email) || sub.Status.EmailSentAt == nil {
 		return accessrequestv1alpha1.ResultExpired, sub, false, nil
 	}
-	if subtle.ConstantTimeCompare([]byte(conf.Spec.TokenHash), []byte(sub.Status.TokenHash)) != 1 {
-		return accessrequestv1alpha1.ResultExpired, sub, true, nil
+	if matchSlot(sub, conf.Spec.TokenHash, now) == slotNone {
+		// Unknown, wrong or expired: a wrong token is counted, an expired
+		// link (matching a slot past its own expiry) is not.
+		return accessrequestv1alpha1.ResultExpired, sub, !slotExpired(sub, conf.Spec.TokenHash), nil
 	}
 
 	// The address already has a request: this link filed it (a final submit
@@ -258,8 +260,17 @@ func (r *ConfirmationReconciler) answer(ctx context.Context, conf *accessrequest
 	// A final submit answered Unavailable is an answer about a name too, so
 	// it is bounded; its own budget keeps a link whose checks are spent able
 	// to file.
-	over := false
+	over, stale := false, false
 	if err := persistSubmission(ctx, r.kube, r.reader, sub, func(s *accessrequestv1alpha1.AccessRequestSubmission) {
+		// The presented hash is re-checked against the submission this
+		// write is applied to: a resend or a promotion between the read
+		// above and this write (a conflict retry) can have replaced it.
+		over, stale = false, false
+		if !s.DeletionTimestamp.IsZero() || matchSlot(s, conf.Spec.TokenHash, now) == slotNone {
+			stale = true
+			return
+		}
+		useSlot(s, conf.Spec.TokenHash, now)
 		spent, max := &s.Status.NameChecks, r.opts.MaxNameChecks
 		if conf.Spec.Final {
 			spent, max = &s.Status.FinalSubmits, r.opts.MaxFinalSubmits
@@ -270,6 +281,9 @@ func (r *ConfirmationReconciler) answer(ctx context.Context, conf *accessrequest
 		}
 	}); err != nil {
 		return "", nil, false, fmt.Errorf("cannot spend a username check: %w", err)
+	}
+	if stale {
+		return accessrequestv1alpha1.ResultExpired, sub, !slotExpired(sub, conf.Spec.TokenHash), nil
 	}
 	if over {
 		return accessrequestv1alpha1.ResultLimit, sub, false, nil
@@ -296,6 +310,60 @@ func (r *ConfirmationReconciler) answer(ctx context.Context, conf *accessrequest
 		return accessrequestv1alpha1.ResultRetry, sub, false, nil
 	}
 	return accessrequestv1alpha1.ResultFiled, sub, false, nil
+}
+
+// The slots of a submission's links: the current one and the next one a
+// resend emailed.
+const (
+	slotNone = iota
+	slotCurrent
+	slotNext
+)
+
+// matchSlot is the live slot whose hash the presented one equals (constant
+// time on both), or slotNone. A slot past its own expiry is not live.
+func matchSlot(sub *accessrequestv1alpha1.AccessRequestSubmission, hash string, now time.Time) int {
+	st := &sub.Status
+	cur := st.TokenHash != "" && st.ExpiresAt != nil && now.Before(st.ExpiresAt.Time) &&
+		subtle.ConstantTimeCompare([]byte(hash), []byte(st.TokenHash)) == 1
+	next := st.NextTokenHash != "" && st.NextExpiresAt != nil && now.Before(st.NextExpiresAt.Time) &&
+		subtle.ConstantTimeCompare([]byte(hash), []byte(st.NextTokenHash)) == 1
+	switch {
+	case cur:
+		return slotCurrent
+	case next:
+		return slotNext
+	}
+	return slotNone
+}
+
+// slotExpired reports that the hash equals a slot's, which has expired, or
+// the link a promotion or clearing retired: answered Expired, never counted
+// as a wrong token.
+func slotExpired(sub *accessrequestv1alpha1.AccessRequestSubmission, hash string) bool {
+	st := &sub.Status
+	return (st.SupersededHash != "" && subtle.ConstantTimeCompare([]byte(hash), []byte(st.SupersededHash)) == 1) ||
+		(st.TokenHash != "" && subtle.ConstantTimeCompare([]byte(hash), []byte(st.TokenHash)) == 1) ||
+		(st.NextTokenHash != "" && subtle.ConstantTimeCompare([]byte(hash), []byte(st.NextTokenHash)) == 1)
+}
+
+// useSlot records the use of a live link: the next link, used first,
+// becomes the current one and the earlier link stops working; the current
+// link, used after a resend, clears the next one. Two links are never both
+// live after a use.
+func useSlot(sub *accessrequestv1alpha1.AccessRequestSubmission, hash string, now time.Time) {
+	st := &sub.Status
+	switch matchSlot(sub, hash, now) {
+	case slotNext:
+		st.SupersededHash = st.TokenHash
+		st.TokenHash, st.ExpiresAt = st.NextTokenHash, st.NextExpiresAt
+		st.NextTokenHash, st.NextExpiresAt = "", nil
+	case slotCurrent:
+		if st.NextTokenHash != "" {
+			st.SupersededHash = st.NextTokenHash
+		}
+		st.NextTokenHash, st.NextExpiresAt = "", nil
+	}
 }
 
 // mismatch counts a token that does not match: on the submission, as a

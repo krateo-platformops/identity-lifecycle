@@ -123,7 +123,7 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 
 	// The confirmation of submissions, the step before a request exists.
 	cf := o.AccessRequest.Confirmation
-	settings := ConfirmationSettings{LinkBaseURL: cf.LinkBaseURL, TTL: cf.TTL, MaxNameChecks: cf.MaxNameChecks, MaxFinalSubmits: cf.MaxFinalSubmits, ResultTTL: cf.ResultTTL,
+	settings := ConfirmationSettings{LinkBaseURL: cf.LinkBaseURL, TTL: cf.TTL, MaxNameChecks: cf.MaxNameChecks, MaxFinalSubmits: cf.MaxFinalSubmits, ResultTTL: cf.ResultTTL, MaxResends: cf.MaxResends, ResendDisabled: cf.ResendDisabled, ResendInterval: cf.ResendInterval,
 		PortalURL: cf.RepeatNoticeSignInURL, DisableRepeatNotice: cf.RepeatNoticeDisabled, RepeatNoticeWindow: cf.RepeatNoticeWindow}
 	subs := NewSubmissionReconciler(mgr.GetClient(), mgr.GetAPIReader(), mail.New(cf.Mail), settings,
 		log.WithValues("controller", name+"-submissions"), plumbingevent.NewAPIRecorder(recorder), o.Audit)
@@ -135,7 +135,10 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 	if err != nil {
 		return err
 	}
-	return SetupConfirmations(mgr, confs, name+"-confirmations")
+	if err := SetupConfirmations(mgr, confs, name+"-confirmations"); err != nil {
+		return err
+	}
+	return SetupResends(mgr, NewResendReconciler(subs), name+"-resends")
 }
 
 // CacheByObject restricts the manager's cache of AccessRequests to their one

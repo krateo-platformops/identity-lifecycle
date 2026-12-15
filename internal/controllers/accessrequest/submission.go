@@ -53,6 +53,11 @@ const (
 	DefaultMaxFinalSubmits = 3
 	// DefaultResultTTL is how long an answered confirmation is kept unread.
 	DefaultResultTTL = time.Minute
+	// DefaultMaxResends is how many times one request's confirmation email
+	// may be re-sent.
+	DefaultMaxResends = 3
+	// DefaultResendInterval is the least time between two resends of one request.
+	DefaultResendInterval = time.Minute
 )
 
 // Event reasons.
@@ -65,6 +70,7 @@ const (
 // Submission audit actions and bodies.
 const (
 	auditActionConfirmationEmail = "email.confirmation"
+	auditActionResendEmail       = "email.confirmation.resend"
 	auditActionRequestCreate     = "accessrequest.create"
 	auditActionSubmissionDelete  = "submission.delete"
 	auditActionConfirmDelete     = "confirmation.delete"
@@ -73,6 +79,7 @@ const (
 
 var submissionBodies = map[string][2]string{
 	auditActionConfirmationEmail: {"confirmation email sent", "confirmation email failed"},
+	auditActionResendEmail:       {"confirmation email re-sent", "confirmation email re-send failed"},
 	auditActionRepeatEmail:       {"repeat-request email sent", "repeat-request email failed"},
 	auditActionRequestCreate:     {"access request filed", "access request filing failed"},
 	auditActionSubmissionDelete:  {"submission deleted", "submission deletion failed"},
@@ -111,7 +118,14 @@ type ConfirmationSettings struct {
 	MaxFinalSubmits int32
 	// ResultTTL is how long an answered confirmation is kept unread.
 	ResultTTL time.Duration
-	Subject   string
+	// MaxResends is how many times one request's confirmation email may be
+	// re-sent (each resend replaces the token); ResendInterval is the least
+	// time between two. Both are persisted on the submission.
+	MaxResends int
+	// ResendDisabled: resend tickets are deleted unacted on.
+	ResendDisabled bool
+	ResendInterval time.Duration
+	Subject        string
 	// DisableRepeatNotice turns the email to an address that already has a
 	// request off (it is on by default).
 	DisableRepeatNotice bool
@@ -135,6 +149,12 @@ func (s *ConfirmationSettings) defaults() {
 	}
 	if s.ResultTTL <= 0 {
 		s.ResultTTL = DefaultResultTTL
+	}
+	if s.MaxResends <= 0 {
+		s.MaxResends = DefaultMaxResends
+	}
+	if s.ResendInterval <= 0 {
+		s.ResendInterval = DefaultResendInterval
 	}
 	if s.RepeatNoticeWindow <= 0 {
 		s.RepeatNoticeWindow = DefaultRepeatNoticeWindow
@@ -195,7 +215,7 @@ func (r *SubmissionReconciler) Reconcile(ctx context.Context, req reconcile.Requ
 	} else if !kerrors.IsNotFound(err) {
 		return reconcile.Result{}, err
 	}
-	if sub.Status.ExpiresAt != nil && !now.Before(sub.Status.ExpiresAt.Time) {
+	if last := lastExpiry(sub); !last.IsZero() && !now.Before(last) {
 		log.Info("Submission expired unconfirmed; deleted")
 		return reconcile.Result{}, r.discard(ctx, sub)
 	}
@@ -205,7 +225,20 @@ func (r *SubmissionReconciler) Reconcile(ctx context.Context, req reconcile.Requ
 			return reconcile.Result{}, err
 		}
 	}
-	return reconcile.Result{RequeueAfter: sub.Status.ExpiresAt.Sub(now) + time.Second}, nil
+	return reconcile.Result{RequeueAfter: lastExpiry(sub).Sub(now) + time.Second}, nil
+}
+
+// lastExpiry is when the last live link stops working: the later of the
+// current link's expiry and the next one's. Zero when none is set.
+func lastExpiry(sub *accessrequestv1alpha1.AccessRequestSubmission) time.Time {
+	var last time.Time
+	if t := sub.Status.ExpiresAt; t != nil {
+		last = t.Time
+	}
+	if t := sub.Status.NextExpiresAt; t != nil && sub.Status.NextTokenHash != "" && t.After(last) {
+		last = t.Time
+	}
+	return last
 }
 
 // sendConfirmation generates a token, persists its hash and the expiry, then
@@ -229,7 +262,13 @@ func (r *SubmissionReconciler) sendConfirmation(ctx context.Context, sub *access
 	}); err != nil {
 		return fmt.Errorf("cannot persist the confirmation: %w", err)
 	}
+	return r.deliver(ctx, sub, token, auditActionConfirmationEmail, "the confirmation email failed at %s; retried with backoff")
+}
 
+// deliver emails the link for token and records the outcome: the audit event
+// (action), the ConfirmationEmail condition, and an Event. The token's hash
+// is already persisted.
+func (r *SubmissionReconciler) deliver(ctx context.Context, sub *accessrequestv1alpha1.AccessRequestSubmission, token, action, failure string) error {
 	link := r.opts.LinkBaseURL + "#s=" + url.QueryEscape(sub.Name) + "&t=" + token
 	// No requester-supplied text: anyone can file a form for any address, so
 	// what they typed (a name, a URL) must never reach that inbox.
@@ -238,14 +277,14 @@ func (r *SubmissionReconciler) sendConfirmation(ctx context.Context, sub *access
 		return err
 	}
 	w, err := r.mail.Send(ctx, sub.Spec.Email, r.opts.Subject, body)
-	r.emitEmail(ctx, sub, w, err)
+	r.emitEmailAction(ctx, sub, w, err, action)
 	if err != nil {
 		var me *mail.Error
 		stage := "send"
 		if errors.As(err, &me) {
 			stage = me.Stage
 		}
-		msg := fmt.Sprintf("the confirmation email failed at %s; retried with backoff", stage)
+		msg := fmt.Sprintf(failure, stage)
 		_ = r.persist(ctx, sub, func(s *accessrequestv1alpha1.AccessRequestSubmission) {
 			s.SetConditions(commonv1.Condition{Type: TypeConfirmationEmail, Status: metav1.ConditionFalse,
 				LastTransitionTime: metav1.Now(), Reason: "Failed", Message: msg})
@@ -255,7 +294,9 @@ func (r *SubmissionReconciler) sendConfirmation(ctx context.Context, sub *access
 	}
 	at := metav1.Time{Time: r.now()}
 	if err := r.persist(ctx, sub, func(s *accessrequestv1alpha1.AccessRequestSubmission) {
-		s.Status.EmailSentAt = &at
+		if s.Status.EmailSentAt == nil { // a resend keeps the first send's time (LastResendAt records it)
+			s.Status.EmailSentAt = &at
+		}
 		s.SetConditions(commonv1.Condition{Type: TypeConfirmationEmail, Status: metav1.ConditionTrue,
 			LastTransitionTime: metav1.Now(), Reason: "Sent", Message: "the confirmation email was accepted for sending"})
 	}); err != nil {
@@ -362,12 +403,8 @@ func emitKube(ctx context.Context, em *audit.Emitter, reader client.Reader, sub 
 	})
 }
 
-// emitEmail records the confirmation send: an external write to the SMTP
+// emitEmailAction records a confirmation send: an external write to the SMTP
 // endpoint, no address, no token, no link.
-func (r *SubmissionReconciler) emitEmail(ctx context.Context, sub *accessrequestv1alpha1.AccessRequestSubmission, w mail.Write, err error) {
-	r.emitEmailAction(ctx, sub, w, err, auditActionConfirmationEmail)
-}
-
 func (r *SubmissionReconciler) emitEmailAction(ctx context.Context, sub *accessrequestv1alpha1.AccessRequestSubmission, w mail.Write, err error, action string) {
 	outcome := audit.OutcomeSuccess
 	if err != nil || !w.Sent {

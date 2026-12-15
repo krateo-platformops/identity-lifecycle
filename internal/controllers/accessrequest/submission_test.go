@@ -98,6 +98,7 @@ type subHarness struct {
 	kube  client.Client
 	r     *SubmissionReconciler
 	cr    *ConfirmationReconciler
+	rr    *ResendReconciler
 	fk    *idptest.Keycloak
 	authn *fakeAuthn
 	mail  *fakeSender
@@ -109,6 +110,9 @@ type subHarness struct {
 	failConfirmationStatus bool
 	// failRequestCreate makes the AccessRequest creates fail with it.
 	failRequestCreate error
+	// beforeSubStatus, when set, runs once just before the next submission status write
+	// (a concurrent writer landing between a read and this write).
+	beforeSubStatus func()
 	// statusWrites lists the kinds whose status was written, in order.
 	statusWrites []string
 }
@@ -151,6 +155,11 @@ func newSubHarness(t *testing.T, objs ...client.Object) *subHarness {
 				if _, ok := obj.(*accessrequestv1alpha1.AccessRequestConfirmation); ok && h.failConfirmationStatus {
 					return errors.New("injected: confirmation status write failed")
 				}
+				if _, ok := obj.(*accessrequestv1alpha1.AccessRequestSubmission); ok && h.beforeSubStatus != nil {
+					f := h.beforeSubStatus
+					h.beforeSubStatus = nil
+					f()
+				}
 				h.statusWrites = append(h.statusWrites, fmt.Sprintf("%T", obj))
 				return c.SubResource(s).Update(ctx, obj, opts...)
 			},
@@ -181,6 +190,7 @@ func newSubHarness(t *testing.T, objs ...client.Object) *subHarness {
 	cr.tracer = ah.Tracer
 	cr.now = func() time.Time { return h.now }
 	h.cr = cr
+	h.rr = NewResendReconciler(h.r)
 	return h
 }
 

@@ -53,6 +53,8 @@ func OptionsFromEnv() (*option.AccessRequestOptions, error) {
 			MaxNameChecks:   int32(env.Int(arEnv+"CONFIRM_MAX_NAME_CHECKS", DefaultMaxNameChecks)),
 			MaxFinalSubmits: int32(env.Int(arEnv+"CONFIRM_MAX_FINAL_SUBMITS", DefaultMaxFinalSubmits)),
 			ResultTTL:       env.Duration(arEnv+"CONFIRM_RESULT_TTL", DefaultResultTTL),
+			MaxResends:      env.Int(arEnv+"CONFIRM_MAX_RESENDS", DefaultMaxResends),
+			ResendInterval:  env.Duration(arEnv+"CONFIRM_RESEND_INTERVAL", DefaultResendInterval),
 			Mail: mail.Config{
 				Mode:             env.String(arEnv+"SMTP_MODE", mail.ModeXOAUTH2),
 				Host:             env.String(arEnv+"SMTP_HOST", ""),
@@ -65,6 +67,7 @@ func OptionsFromEnv() (*option.AccessRequestOptions, error) {
 			},
 		},
 	}
+	o.Confirmation.ResendDisabled = !env.Bool(arEnv+"CONFIRM_RESEND_ENABLED", true)
 	o.Confirmation.RepeatNoticeDisabled = !env.Bool(arEnv+"REPEAT_NOTICE_ENABLED", true)
 	o.Confirmation.RepeatNoticeWindow = env.Duration(arEnv+"REPEAT_NOTICE_WINDOW", DefaultRepeatNoticeWindow)
 	o.Confirmation.RepeatNoticeSignInURL = env.String(arEnv+"REPEAT_NOTICE_SIGN_IN_URL", "")
@@ -113,6 +116,12 @@ func OptionsFromEnv() (*option.AccessRequestOptions, error) {
 	}
 	if o.Confirmation.RepeatNoticeWindow < time.Minute {
 		return nil, fmt.Errorf("%sREPEAT_NOTICE_WINDOW must be at least 1m", arEnv)
+	}
+	if o.Confirmation.MaxResends < 1 || o.Confirmation.MaxResends > 10 {
+		return nil, fmt.Errorf("%sCONFIRM_MAX_RESENDS must be between 1 and 10", arEnv)
+	}
+	if o.Confirmation.ResendInterval < 10*time.Second {
+		return nil, fmt.Errorf("%sCONFIRM_RESEND_INTERVAL must be at least 10s", arEnv)
 	}
 	if cr := o.ConflictRetry; cr.BackoffBase <= 0 || cr.BackoffMax < cr.BackoffBase || cr.MaxAttempts < 1 {
 		return nil, fmt.Errorf("%sCONFLICT_RETRY_BASE must be positive, CONFLICT_RETRY_MAX at least the base, and CONFLICT_RETRY_ATTEMPTS at least 1", arEnv)
