@@ -1145,11 +1145,11 @@ waitFor 30 sh -c "[ \"\$(kubectl -n $NS get resourcequota $SQ -o jsonpath='{.sta
 expect "$(post "$(body capped@e2e.example.invalid)")" 503 "the intake answers 503 at the submissions cap"
 kubectl -n $NS patch resourcequota $SQ --type merge -p '{"spec":{"hard":{"count/accessrequestsubmissions.identity.krateo.io":"2000"}}}' >/dev/null
 QN=identity-lifecycle-access-requests
-# Deleted requests (the deletion arms) are released from the quota's count a moment later: freeze the cap
-# at the settled count, or it would sit above what is stored and never be reached.
-waitFor 60 sh -c "[ \"\$(kubectl -n $NS get resourcequota $QN -o jsonpath='{.status.used.count/accessrequests\.identity\.krateo\.io}')\" = \"\$(kubectl -n $NS get accessrequests -o name | wc -l | tr -d ' ')\" ]"
 USED=$(kubectl -n $NS get resourcequota $QN -o jsonpath='{.status.used.count/accessrequests\.identity\.krateo\.io}')
-kubectl -n $NS patch resourcequota $QN --type merge -p "{\"spec\":{\"hard\":{\"count/accessrequests.identity.krateo.io\":\"$USED\"}}}" >/dev/null
+# The cap is set a few below the stored count, not at it: deletions still finishing in the namespace (the deletion
+# arms above) can lower the count by one or two after it is read, and the Event needs used >= hard.
+CAPV=$((USED > 4 ? USED - 3 : 1))
+kubectl -n $NS patch resourcequota $QN --type merge -p "{\"spec\":{\"hard\":{\"count/accessrequests.identity.krateo.io\":\"$CAPV\"}}}" >/dev/null
 pf krateo-system svc/identity-lifecycle-intake-metrics 19090 9090
 waitFor 15 curl -sf -o /dev/null http://localhost:19090/metrics
 curl -sf http://localhost:19090/metrics | grep '^krateo_accessrequest_intake_unavailable_total' | grep 'reason="cap"' | grep -q ' 1$' \
