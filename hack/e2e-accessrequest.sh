@@ -1150,7 +1150,7 @@ spec:
   state: Active
 YAML
 done
-waitFor 30 test "$(ul $FGU '{.status.phase}')" = Active && pass "UserLifecycle $FGU is Active, nothing deleted" || fail "UserLifecycle $FGU never Active: '$(ul $FGU '{.status.phase}')'"
+waitFor 30 sh -c "[ \"\$(kubectl get userlifecycle $FGU -o jsonpath='{.status.phase}')\" = Active ]" && pass "UserLifecycle $FGU is Active, nothing deleted" || fail "UserLifecycle $FGU never Active: '$(ul $FGU '{.status.phase}')'"
 expect "$(kubectl -n $FGNS get rolebinding/$FGU-grant -o name 2>/dev/null)" "rolebinding.rbac.authorization.k8s.io/$FGU-grant" "an Active user's RoleBinding is untouched"
 
 # Deprovision. Sample while waiting: every sample reads the phase first, then the objects (they
@@ -1198,7 +1198,7 @@ expect "$(fg_objs)" 0 "the ConfigMap, the Role and the RoleBinding are all absen
 expect "$FGVIOL" 0 "Deprovisioned was never observed while any of the three existed"
 expect "$(ul $FGU '{.status.remainingGrants}')/$(ul $FGU '{.status.pendingDependentDeletions}')" "0/0" "remainingGrants and pendingDependentDeletions are 0"
 # Control: no ownerReference, so nothing but the RoleBinding was deleted.
-waitFor 60 test "$(ul $FGC '{.status.phase}')" = Deprovisioned && pass "control: $FGC is Deprovisioned" || fail "control: $FGC phase '$(ul $FGC '{.status.phase}')'"
+waitFor 60 sh -c "[ \"\$(kubectl get userlifecycle $FGC -o jsonpath='{.status.phase}')\" = Deprovisioned ]" && pass "control: $FGC is Deprovisioned" || fail "control: $FGC phase '$(ul $FGC '{.status.phase}')'"
 expect "$(kubectl -n $FGNS get rolebinding $FGC-grant -o name 2>/dev/null)" "" "control: the RoleBinding is deleted"
 expect "$(kubectl -n $FGNS get configmap $FGC-data -o name 2>/dev/null)" "configmap/$FGC-data" "control: the ConfigMap with no ownerReference still exists (the cascade is what removed the owned one)"
 # Clean up: the lifecycles (the controller releases them) and the namespace.

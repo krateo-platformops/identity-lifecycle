@@ -115,12 +115,7 @@ type UserLifecycleSpec struct {
 	// `identity.krateo.io/user` label. If empty, the scan is cluster-wide
 	// but filtered server-side by the `identity.krateo.io/user=<username>`
 	// label (like identity custom resources), so subject-only RoleBindings
-	// are matched only within explicitly listed target namespaces. A username
-	// that is not a valid label value (for instance an e-mail address, or longer
-	// than 63 characters) cannot be selected by label: the Ready condition then
-	// has the reason UsernameNotLabelSafe, objects matched only by label are not
-	// found, and RoleBindings (cluster-wide, filtered client-side) and
-	// ClusterRoleBindings are still matched by their `User` subject.
+	// are matched only within explicitly listed target namespaces.
 	// +optional
 	TargetNamespaces []string `json:"targetNamespaces,omitempty"`
 
@@ -145,9 +140,6 @@ type UserLifecycleStatus struct {
 
 	// RemainingGrants: number of grants (RoleBindings, ClusterRoleBindings,
 	// identity custom resources) still bound to the user.
-	// A binding whose deletion waits on its dependents (see
-	// pendingDependentDeletions) still counts here, so the user is not
-	// Deprovisioned until the objects it owns are gone.
 	RemainingGrants *int `json:"remainingGrants,omitempty"`
 
 	// PendingDependentDeletions: how many of the remaining RoleBindings and
