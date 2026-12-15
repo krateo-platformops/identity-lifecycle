@@ -10,8 +10,11 @@ values=${1:?values.yaml}; schema=${2:?values.schema.json}
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 yq -o=json '.' "$values" > "$tmp/in.json"
 jq --slurpfile s "$schema" '
-  def prune($sc):
-    if (type == "object") and ($sc | type) == "object" then
+  $s[0] as $root
+  | def deref($sc): if ($sc | type) == "object" and ($sc | has("$ref")) then ($sc["$ref"] | ltrimstr("#/") | split("/")) as $p | ($root | getpath($p)) else $sc end;
+  def prune($sc0):
+    deref($sc0) as $sc
+    | if (type == "object") and ($sc | type) == "object" then
       ($sc.properties // {}) as $props
       | ($sc.additionalProperties) as $ap
       | with_entries(
@@ -22,7 +25,7 @@ jq --slurpfile s "$schema" '
             else . end)
     elif (type == "array") and (($sc | type) == "object") and (($sc.items | type) == "object") then map(prune($sc.items))
     else . end;
-  prune($s[0])' "$tmp/in.json" > "$tmp/out.json"
+  prune($root)' "$tmp/in.json" > "$tmp/out.json"
 leaves() { jq -r '[paths(scalars or (type == "array") or (type == "object" and length == 0)) | map(tostring) | join(".")] | .[]' "$1" | sort; }
 leaves "$tmp/in.json" > "$tmp/in.l"; leaves "$tmp/out.json" > "$tmp/out.l"
 sed 's/^/KEPT /' "$tmp/out.l" >&2
