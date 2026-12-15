@@ -1,0 +1,235 @@
+# extraFrom items are typed as a Kubernetes NetworkPolicyPeer: a typo or a combination the
+# apiserver would refuse is refused at helm time.
+suite: intake networkpolicy extraFrom schema
+templates:
+  - templates/intake.yaml
+release:
+  name: il
+  namespace: krateo-system
+set:
+  accessRequest:
+    enabled: true
+    keycloak: {url: "https://kc.example.com", realm: krateo, issuer: "https://kc.example.com/realms/krateo", clientId: il, clientSecretRef: {name: kc, key: secret}}
+    authn: {url: "http://authn-internal.krateo-system.svc:8090", usernameCheckCRDVerified: true}
+    confirmation: {linkBaseUrl: "https://cmp.example.com/public/request-access-confirm"}
+    smtp: {mailbox: noreply@example.com, tenantId: tenant, clientId: app}
+    intake:
+      enabled: true
+      trustedProxies: ["10.68.0.0/14"]
+      route:
+        enabled: true
+        hostname: krateo.example.com
+        parentRef: {name: krateo-agent-gateway, namespace: gw-system}
+tests:
+  - it: accepts an ipBlock peer alone
+    set:
+      accessRequest.intake.networkPolicy.extraFrom:
+        - ipBlock:
+            cidr: 192.0.2.0/24
+    asserts:
+      - equal:
+          path: kind
+          value: NetworkPolicy
+        documentSelector:
+          path: kind
+          value: NetworkPolicy
+
+  - it: accepts an ipBlock with except
+    set:
+      accessRequest.intake.networkPolicy.extraFrom:
+        - ipBlock:
+            cidr: 192.0.2.0/24
+            except:
+              - 192.0.2.128/25
+    asserts:
+      - equal:
+          path: kind
+          value: NetworkPolicy
+        documentSelector:
+          path: kind
+          value: NetworkPolicy
+
+  - it: accepts a namespaceSelector peer alone
+    set:
+      accessRequest.intake.networkPolicy.extraFrom:
+        - namespaceSelector:
+            matchLabels:
+              team: a
+    asserts:
+      - equal:
+          path: kind
+          value: NetworkPolicy
+        documentSelector:
+          path: kind
+          value: NetworkPolicy
+
+  - it: accepts a podSelector peer alone
+    set:
+      accessRequest.intake.networkPolicy.extraFrom:
+        - podSelector:
+            matchLabels:
+              app: scraper
+    asserts:
+      - equal:
+          path: kind
+          value: NetworkPolicy
+        documentSelector:
+          path: kind
+          value: NetworkPolicy
+
+  - it: accepts namespaceSelector and podSelector together
+    set:
+      accessRequest.intake.networkPolicy.extraFrom:
+        - namespaceSelector:
+            matchLabels:
+              team: a
+          podSelector:
+            matchLabels:
+              app: scraper
+    asserts:
+      - equal:
+          path: kind
+          value: NetworkPolicy
+        documentSelector:
+          path: kind
+          value: NetworkPolicy
+
+  - it: accepts an empty selector (all pods)
+    set:
+      accessRequest.intake.networkPolicy.extraFrom:
+        - podSelector: {}
+    asserts:
+      - equal:
+          path: kind
+          value: NetworkPolicy
+        documentSelector:
+          path: kind
+          value: NetworkPolicy
+
+  - it: accepts matchExpressions with each operator
+    set:
+      accessRequest.intake.networkPolicy.extraFrom:
+        - podSelector:
+            matchExpressions:
+              - key: tier
+                operator: In
+                values: [web]
+              - key: tier
+                operator: NotIn
+                values: [db]
+              - key: app
+                operator: Exists
+              - key: legacy
+                operator: DoesNotExist
+    asserts:
+      - equal:
+          path: kind
+          value: NetworkPolicy
+        documentSelector:
+          path: kind
+          value: NetworkPolicy
+
+  - it: refuses an unknown field at the peer level
+    set:
+      accessRequest.intake.networkPolicy.extraFrom:
+        - podselector:
+            matchLabels:
+              app: x
+    asserts:
+      - failedTemplate:
+          errorPattern: "podselector"
+
+  - it: refuses an empty peer
+    set:
+      accessRequest.intake.networkPolicy.extraFrom:
+        - {}
+    asserts:
+      - failedTemplate:
+          errorPattern: "values don't meet the specifications of the schema"
+
+  - it: refuses an ipBlock combined with a selector (the apiserver does)
+    set:
+      accessRequest.intake.networkPolicy.extraFrom:
+        - ipBlock:
+            cidr: 192.0.2.0/24
+          podSelector:
+            matchLabels:
+              app: x
+    asserts:
+      - failedTemplate:
+          errorPattern: "values don't meet the specifications of the schema"
+
+  - it: refuses an unknown field inside ipBlock
+    set:
+      accessRequest.intake.networkPolicy.extraFrom:
+        - ipBlock:
+            cidr: 192.0.2.0/24
+            cird: x
+    asserts:
+      - failedTemplate:
+          errorPattern: "cird"
+
+  - it: refuses an ipBlock without cidr
+    set:
+      accessRequest.intake.networkPolicy.extraFrom:
+        - ipBlock:
+            except:
+              - 192.0.2.128/25
+    asserts:
+      - failedTemplate:
+          errorPattern: "cidr"
+
+  - it: refuses a bad operator
+    set:
+      accessRequest.intake.networkPolicy.extraFrom:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: Equals
+                values: [x]
+    asserts:
+      - failedTemplate:
+          errorPattern: "operator"
+
+  - it: refuses matchExpressions without key
+    set:
+      accessRequest.intake.networkPolicy.extraFrom:
+        - podSelector:
+            matchExpressions:
+              - operator: Exists
+    asserts:
+      - failedTemplate:
+          errorPattern: "key"
+
+  - it: refuses In without values
+    set:
+      accessRequest.intake.networkPolicy.extraFrom:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+    asserts:
+      - failedTemplate:
+          errorPattern: "values"
+
+  - it: refuses Exists with values
+    set:
+      accessRequest.intake.networkPolicy.extraFrom:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: Exists
+                values: [x]
+    asserts:
+      - failedTemplate:
+          errorPattern: "values"
+
+  - it: refuses a non-string matchLabels value
+    set:
+      accessRequest.intake.networkPolicy.extraFrom:
+        - podSelector:
+            matchLabels:
+              app: 1
+    asserts:
+      - failedTemplate:
+          errorPattern: "matchLabels"

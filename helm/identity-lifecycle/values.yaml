@@ -317,7 +317,9 @@ accessRequest:
     networkPolicy:
       enabled: true
       # Optional further peers (NetworkPolicyPeer list), appended to the gateway peer taken
-      # from route.parentRef. The render fails only when there is no peer at all.
+      # from route.parentRef. The render fails only when there is no peer at all. Each peer is
+      # checked against the Kubernetes API by values.schema.json: ipBlock (cidr required) alone,
+      # or namespaceSelector and/or podSelector; unknown fields are refused.
       extraFrom: []
     serviceAccountName: identity-lifecycle-intake
     # Scheme and host the HubSpot webhook is sent to (its signature covers the public URI).
