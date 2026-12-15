@@ -14,6 +14,11 @@ controller:
   syncPeriod: 1h
   maxReconcileRate: 5
   leaderElection: true
+  # A RoleBinding or ClusterRoleBinding of a deactivated user is deleted with foreground
+  # propagation: it stays until the objects that name it as owner (blockOwnerDeletion: true)
+  # are gone, and the user is not Deprovisioned meanwhile. A binding that waits longer than
+  # this gets one Warning event (reason DependentDeletionStuck). Finalizers are never removed.
+  foregroundDeletionWarnAfter: 10m
 
 # Identity-provider client Secrets (UserLifecycle and GroupMembership
 # spec.identityProvider.clientSecretRef). The controller reads Secrets directly from the

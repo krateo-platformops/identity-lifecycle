@@ -62,6 +62,7 @@ func main() {
 	maxErrorRetryInterval := flag.Duration("max-error-retry-interval", env.Duration(fmt.Sprintf("%s_MAX_ERROR_RETRY_INTERVAL", envVarPrefix), 1*time.Minute), "The maximum interval between retries when an error occurs. This should be less than the half of the poll interval.")
 	minErrorRetryInterval := flag.Duration("min-error-retry-interval", env.Duration(fmt.Sprintf("%s_MIN_ERROR_RETRY_INTERVAL", envVarPrefix), 1*time.Second), "The minimum interval between retries when an error occurs. This should be less than max-error-retry-interval.")
 	agentRegistrationCleanup := flag.Bool("agent-registration-cleanup", env.Bool(fmt.Sprintf("%s_AGENT_REGISTRATION_CLEANUP", envVarPrefix), false), "Reconcile AgentRegistrationCleanups (its CRD must be installed).")
+	fgWarnAfter := flag.Duration("foreground-deletion-warn-after", env.Duration(fmt.Sprintf("%s_FOREGROUND_DELETION_WARN_AFTER", envVarPrefix), 10*time.Minute), "How long a RoleBinding or ClusterRoleBinding of a deactivated user may wait on its dependents (foreground deletion) before one Warning event names it.")
 	timeout := flag.Duration("timeout", env.Duration(fmt.Sprintf("%s_TIMEOUT", envVarPrefix), 4*time.Minute), "The timeout for each reconcile.")
 
 	flag.Parse()
@@ -170,6 +171,8 @@ func main() {
 		Controller: option.ControllerOptions{
 			Options: o,
 			Timeout: *timeout,
+
+			ForegroundDeletionWarnAfter: *fgWarnAfter,
 		},
 		Audit:              auditEmitter,
 		Excluded:           excluded,

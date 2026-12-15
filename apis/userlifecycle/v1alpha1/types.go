@@ -142,6 +142,17 @@ type UserLifecycleStatus struct {
 	// identity custom resources) still bound to the user.
 	RemainingGrants *int `json:"remainingGrants,omitempty"`
 
+	// PendingDependentDeletions: how many of the remaining RoleBindings and
+	// ClusterRoleBindings are being deleted with foreground propagation and
+	// still wait on the objects that name them as owner (ownerReferences with
+	// blockOwnerDeletion: true). Such a binding stays, with a deletionTimestamp,
+	// until Kubernetes garbage collection has deleted those dependents; the
+	// controller does not delete it again and never removes its finalizers.
+	// Zero when no binding is waiting. The Ready condition then carries the
+	// reason WaitingForDependents and names the bindings.
+	// +optional
+	PendingDependentDeletions *int `json:"pendingDependentDeletions,omitempty"`
+
 	// RemainingClientGrants: clients of the identity provider that still hold
 	// the user's consent or an offline session (agents, IDEs). Each is revoked
 	// on deactivation; the user is not Deprovisioned while any is left.

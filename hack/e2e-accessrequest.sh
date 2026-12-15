@@ -1227,6 +1227,98 @@ expect "$(kubectl -n krateo-system logs "$CTRL_POD" 2>/dev/null | grep -i forbid
 expect "$(kubectl -n krateo-system logs deploy/identity-lifecycle-intake 2>/dev/null | grep -ci forbidden)" 0 "no Forbidden in the intake log"
 expect "$(kubectl -n krateo-system logs "$CTRL_POD" 2>/dev/null | grep -ci 'denied the request')" 0 "no admission denial of the controller's writes"
 
+step "14b. a leaver: Deprovisioned only after the objects a RoleBinding owns are gone (foreground deletion)"
+# What an adapter does to make namespaced objects deletable on deprovision without granting the
+# controller `delete` on their kinds: label the user's RoleBinding with identity.krateo.io/user and
+# make the other objects (here a ConfigMap and a Role) its dependents, with an ownerReference to it
+# and blockOwnerDeletion: true. The controller deletes the RoleBinding with propagationPolicy
+# Foreground: it stays (deletionTimestamp, foregroundDeletion finalizer) until Kubernetes garbage
+# collection has deleted the dependents, so it is still counted in status.remainingGrants and the
+# phase stays Deprovisioning. The Role carries a finalizer of this test, so the wait is observable;
+# the control user's ConfigMap has no ownerReference and must survive.
+FGNS=e2e-fg; FGU=e2e-fg-leaver; FGC=e2e-fg-control; FGHOLD=e2e.krateo.io/hold
+kubectl create ns $FGNS >/dev/null 2>&1
+ul() { kubectl get userlifecycle "$1" -o jsonpath="$2" 2>/dev/null; }
+kubectl -n $FGNS create rolebinding "$FGU-grant" --clusterrole=view --user="$FGU" >/dev/null
+kubectl -n $FGNS label rolebinding "$FGU-grant" "identity.krateo.io/user=$FGU" >/dev/null
+RBUID=$(kubectl -n $FGNS get rolebinding "$FGU-grant" -o jsonpath='{.metadata.uid}')
+OWNER="[{\"apiVersion\":\"rbac.authorization.k8s.io/v1\",\"kind\":\"RoleBinding\",\"name\":\"$FGU-grant\",\"uid\":\"$RBUID\",\"blockOwnerDeletion\":true}]"
+printf '%s' "{\"apiVersion\":\"v1\",\"kind\":\"ConfigMap\",\"metadata\":{\"name\":\"$FGU-data\",\"namespace\":\"$FGNS\",\"labels\":{\"identity.krateo.io/user\":\"$FGU\"},\"ownerReferences\":$OWNER},\"data\":{\"k\":\"v\"}}" | kubectl create -f - >/dev/null
+printf '%s' "{\"apiVersion\":\"rbac.authorization.k8s.io/v1\",\"kind\":\"Role\",\"metadata\":{\"name\":\"$FGU-role\",\"namespace\":\"$FGNS\",\"labels\":{\"identity.krateo.io/user\":\"$FGU\"},\"finalizers\":[\"$FGHOLD\"],\"ownerReferences\":$OWNER},\"rules\":[{\"apiGroups\":[\"\"],\"resources\":[\"configmaps\"],\"verbs\":[\"get\"]}]}" | kubectl create -f - >/dev/null
+expect "$(kubectl -n $FGNS get configmap/$FGU-data role/$FGU-role rolebinding/$FGU-grant -o name 2>/dev/null | wc -l | tr -d ' ')" 3 "the leaver's RoleBinding, and the ConfigMap and Role it owns (blockOwnerDeletion), exist"
+# The control user: the same shape with a ConfigMap that nothing owns.
+kubectl -n $FGNS create rolebinding "$FGC-grant" --clusterrole=view --user="$FGC" >/dev/null
+kubectl -n $FGNS label rolebinding "$FGC-grant" "identity.krateo.io/user=$FGC" >/dev/null
+kubectl -n $FGNS create configmap "$FGC-data" --from-literal=k=v >/dev/null
+kubectl -n $FGNS label configmap "$FGC-data" "identity.krateo.io/user=$FGC" >/dev/null
+
+for u in $FGU $FGC; do
+  kubectl apply -f - >/dev/null <<YAML
+apiVersion: identity.krateo.io/v1alpha1
+kind: UserLifecycle
+metadata:
+  name: $u
+spec:
+  username: $u
+  state: Active
+YAML
+done
+waitFor 30 sh -c "[ \"\$(kubectl get userlifecycle $FGU -o jsonpath='{.status.phase}')\" = Active ]" && pass "UserLifecycle $FGU is Active, nothing deleted" || fail "UserLifecycle $FGU never Active: '$(ul $FGU '{.status.phase}')'"
+expect "$(kubectl -n $FGNS get rolebinding/$FGU-grant -o name 2>/dev/null)" "rolebinding.rbac.authorization.k8s.io/$FGU-grant" "an Active user's RoleBinding is untouched"
+
+# Deprovision. Sample while waiting: every sample reads the phase first, then the objects (they
+# only ever disappear), so a Deprovisioned phase with any of the three still there is a violation.
+kubectl patch userlifecycle $FGU --type merge -p '{"spec":{"state":"Deactivated"}}' >/dev/null
+kubectl patch userlifecycle $FGC --type merge -p '{"spec":{"state":"Deactivated"}}' >/dev/null
+FGVIOL=0; FGSAMPLES=""; FGSEEN_WAIT=0
+fg_objs() { kubectl -n $FGNS get configmap/$FGU-data role/$FGU-role rolebinding/$FGU-grant -o name 2>/dev/null | wc -l | tr -d ' '; }
+for _ in $(seq 1 60); do
+  PH=$(ul $FGU '{.status.phase}'); RG=$(ul $FGU '{.status.remainingGrants}'); PD=$(ul $FGU '{.status.pendingDependentDeletions}')
+  N=$(fg_objs)
+  FGSAMPLES="$FGSAMPLES [$PH remaining=$RG pending=$PD objects=$N]"
+  [ "$PH" = Deprovisioned ] && [ "$N" != 0 ] && FGVIOL=$((FGVIOL+1))
+  RBTS=$(kubectl -n $FGNS get rolebinding $FGU-grant -o jsonpath='{.metadata.deletionTimestamp}' 2>/dev/null)
+  if [ -n "$RBTS" ] && [ "$PD" = 1 ]; then FGSEEN_WAIT=1; break; fi
+  sleep 2
+done
+echo "      samples while waiting for the cascade:$FGSAMPLES"
+[ "$FGSEEN_WAIT" = 1 ] && pass "the RoleBinding is terminating and status.pendingDependentDeletions is 1 while its Role is held" || fail "never saw the RoleBinding waiting on its dependents"
+# Garbage collection deletes the dependents right after the RoleBinding is marked: allow it a moment.
+waitFor 30 sh -c "! kubectl -n $FGNS get configmap $FGU-data >/dev/null 2>&1" && pass "the owned ConfigMap is gone (garbage collection, through the RoleBinding's foreground deletion)" || fail "the owned ConfigMap still exists"
+waitFor 30 sh -c "kubectl -n $FGNS get role $FGU-role -o jsonpath='{.metadata.deletionTimestamp}' | grep -q ." && pass "the owned Role is terminating, held by its finalizer" || fail "the owned Role was not marked for deletion"
+expect "$(kubectl -n $FGNS get rolebinding $FGU-grant -o jsonpath='{.metadata.finalizers}' 2>/dev/null)" '["foregroundDeletion"]' "the RoleBinding stays with the foregroundDeletion finalizer"
+expect "$(ul $FGU '{.status.remainingGrants}')" 1 "status.remainingGrants counts the RoleBinding that waits (1)"
+expect "$(ul $FGU '{.status.phase}')" Deprovisioning "the phase is Deprovisioning, not Deprovisioned, while the Role is held"
+expect "$(ul $FGU '{.status.conditions[?(@.type=="Ready")].reason}')" WaitingForDependents "the Ready reason is WaitingForDependents"
+case "$(ul $FGU '{.status.conditions[?(@.type=="Ready")].message}')" in *"RoleBinding $FGNS/$FGU-grant"*) pass "the Ready message names the RoleBinding $FGNS/$FGU-grant";; *) fail "the Ready message does not name the binding: $(ul $FGU '{.status.conditions[?(@.type=="Ready")].message}')";; esac
+# More reconcile passes (pollInterval 15s) with the dependent still held: the binding is not
+# force-removed and the phase does not move.
+sleep 40
+expect "$(kubectl -n $FGNS get rolebinding $FGU-grant -o jsonpath='{.metadata.finalizers}' 2>/dev/null)" '["foregroundDeletion"]' "after more reconcile passes the RoleBinding is still held (no finalizer was removed)"
+expect "$(ul $FGU '{.status.phase}')" Deprovisioning "still Deprovisioning after more passes"
+# Release the dependent: garbage collection finishes, the RoleBinding goes, then the phase moves.
+kubectl -n $FGNS patch role $FGU-role --type merge -p '{"metadata":{"finalizers":null}}' >/dev/null
+for _ in $(seq 1 60); do
+  PH=$(ul $FGU '{.status.phase}'); RG=$(ul $FGU '{.status.remainingGrants}'); N=$(fg_objs)
+  FGSAMPLES="$FGSAMPLES [$PH remaining=$RG objects=$N]"
+  [ "$PH" = Deprovisioned ] && [ "$N" != 0 ] && FGVIOL=$((FGVIOL+1))
+  [ "$PH" = Deprovisioned ] && break
+  sleep 2
+done
+echo "      samples after the release:$FGSAMPLES"
+expect "$(ul $FGU '{.status.phase}')" Deprovisioned "the phase is Deprovisioned once the dependent is released"
+expect "$(fg_objs)" 0 "the ConfigMap, the Role and the RoleBinding are all absent when it is"
+expect "$FGVIOL" 0 "Deprovisioned was never observed while any of the three existed"
+expect "$(ul $FGU '{.status.remainingGrants}')/$(ul $FGU '{.status.pendingDependentDeletions}')" "0/0" "remainingGrants and pendingDependentDeletions are 0"
+# Control: no ownerReference, so nothing but the RoleBinding was deleted.
+waitFor 60 sh -c "[ \"\$(kubectl get userlifecycle $FGC -o jsonpath='{.status.phase}')\" = Deprovisioned ]" && pass "control: $FGC is Deprovisioned" || fail "control: $FGC phase '$(ul $FGC '{.status.phase}')'"
+expect "$(kubectl -n $FGNS get rolebinding $FGC-grant -o name 2>/dev/null)" "" "control: the RoleBinding is deleted"
+expect "$(kubectl -n $FGNS get configmap $FGC-data -o name 2>/dev/null)" "configmap/$FGC-data" "control: the ConfigMap with no ownerReference still exists (the cascade is what removed the owned one)"
+# Clean up: the lifecycles (the controller releases them) and the namespace.
+kubectl delete userlifecycle $FGU $FGC --wait --timeout=120s >/dev/null 2>&1
+expect "$(kubectl get userlifecycle $FGU $FGC -o name 2>/dev/null)" "" "the test UserLifecycles are removed"
+kubectl delete ns $FGNS --wait=false >/dev/null 2>&1
+
 if [ -n "${TENANT_POLICY:-}" ]; then
 step "15. the whole journey: request -> confirm -> username -> approval -> set password -> OIDC sign-in -> tenant"
 # Everything a person does, through the deployed pieces only: the intake, the confirmation page's

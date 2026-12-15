@@ -20,6 +20,12 @@ type ControllerOptions struct {
 
 	// Timeout for each reconcile.
 	Timeout time.Duration
+
+	// ForegroundDeletionWarnAfter is how long a RoleBinding or
+	// ClusterRoleBinding of a deactivated user may stay in foreground deletion
+	// (waiting on the objects it owns) before the UserLifecycle controller
+	// emits one Warning event naming it. Zero or negative: the default, 10m.
+	ForegroundDeletionWarnAfter time.Duration
 }
 
 // SetupOptions are passed to every controller Setup function.

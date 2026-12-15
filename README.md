@@ -61,6 +61,68 @@ the [identity-lifecycle-crds](helm/identity-lifecycle-crds/) chart.
 Deleting a `UserLifecycle` CR does **not** touch downstream grants: the CR is a
 lifecycle tracker, grants belong to the user.
 
+### Making a user's namespaced objects go with the user
+
+The controller deletes only what it finds bound to the user: RoleBindings and
+ClusterRoleBindings (by `User` subject or by the `identity.krateo.io/user=<username>`
+label) and the identity custom resources named in `spec.identityResources`. It is
+granted `delete` on those, and on nothing else; it does not need `delete` on
+ConfigMaps, Roles or any other kind to see them removed. An adapter that keeps
+per-person objects (a ConfigMap of personal data, a Role) therefore:
+
+1. puts the `identity.krateo.io/user=<username>` label on the person's
+   RoleBinding, and
+2. gives every other per-person object an `ownerReferences` entry to that
+   RoleBinding with `blockOwnerDeletion: true` (same namespace; a namespaced
+   owner cannot own objects elsewhere).
+
+The controller deletes the RoleBinding and ClusterRoleBindings with
+`propagationPolicy: Foreground`. A foreground delete leaves the binding in place,
+with a `deletionTimestamp` and the `foregroundDeletion` finalizer, until
+Kubernetes garbage collection has deleted every dependent that blocks it. So the
+binding is still listed and still counted in `status.remainingGrants`, and the
+phase stays `Deprovisioning`; it becomes `Deprovisioned` only once the binding,
+and with it every dependent, is gone. A binding already being deleted is not
+deleted again. The controller never removes a finalizer: a dependent that cannot
+go (a finalizer of its own, say) holds the user in `Deprovisioning` until a
+person looks.
+
+What to read while it waits:
+
+| Where | What |
+| --- | --- |
+| `status.pendingDependentDeletions` | how many of the remaining bindings are waiting on dependents |
+| Ready condition, reason `WaitingForDependents` | the message names each such binding |
+| Warning event `DependentDeletionStuck` | one per binding that waited longer than `controller.foregroundDeletionWarnAfter` |
+
+`controller.foregroundDeletionWarnAfter` (a Go duration, default `10m`; env
+`IDENTITY_LIFECYCLE_FOREGROUND_DELETION_WARN_AFTER`) sets that bound. The event is
+emitted once per binding for the life of the controller process (a restart may
+emit it again).
+
+Foreground propagation needs no RBAC beyond `delete` on the bindings: the
+apiserver adds the `foregroundDeletion` finalizer and garbage collection deletes
+the dependents with its own identity. The controller's ClusterRole is unchanged.
+(Setting `blockOwnerDeletion: true` on a dependent is the adapter's write, and, where the OwnerReferencesPermissionEnforcement admission plugin is on, is
+checked against the adapter's permissions, not the controller's.)
+
+#### The username must be a valid label value
+
+Label selection needs the username to be a valid label value: at most 63
+characters of letters, digits, `-`, `_` and `.`, starting and ending with a
+letter or digit. An e-mail address (`@`), or a long name, is not. For such a
+username the label cannot select anything, so the controller says so instead of
+failing on an invalid selector: the Ready condition has the reason
+`UsernameNotLabelSafe` (while de-provisioning, and still once `Deprovisioned`) and
+a message that objects matched only by label cannot be found, and a Warning event
+`UsernameNotLabelSafe` is emitted once. What the label would have found is not
+processed: identity custom resources, and the labelled RoleBindings. RoleBindings
+and ClusterRoleBindings bound by a `User` subject with that exact name are still
+found and deleted (RoleBindings cluster-wide when `targetNamespaces` is empty, by
+listing them all and matching client-side). Adapters must therefore label
+bindings only for label-safe usernames, and bind such users by subject
+otherwise. No encoding of the username into a label is applied.
+
 ## Group membership (joiner)
 
 A namespaced `GroupMembership` makes a user a direct member of an

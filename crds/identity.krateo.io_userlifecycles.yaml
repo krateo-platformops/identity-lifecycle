@@ -228,6 +228,17 @@ spec:
                 description: 'DeprovisionedAt: when de-provisioning completed.'
                 format: date-time
                 type: string
+              pendingDependentDeletions:
+                description: |-
+                  PendingDependentDeletions: how many of the remaining RoleBindings and
+                  ClusterRoleBindings are being deleted with foreground propagation and
+                  still wait on the objects that name them as owner (ownerReferences with
+                  blockOwnerDeletion: true). Such a binding stays, with a deletionTimestamp,
+                  until Kubernetes garbage collection has deleted those dependents; the
+                  controller does not delete it again and never removes its finalizers.
+                  Zero when no binding is waiting. The Ready condition then carries the
+                  reason WaitingForDependents and names the bindings.
+                type: integer
               phase:
                 description: 'Phase: observed lifecycle phase (Active, Deprovisioning,
                   Deprovisioned).'
