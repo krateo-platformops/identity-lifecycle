@@ -1319,6 +1319,58 @@ kubectl delete userlifecycle $FGU $FGC --wait --timeout=120s >/dev/null 2>&1
 expect "$(kubectl get userlifecycle $FGU $FGC -o name 2>/dev/null)" "" "the test UserLifecycles are removed"
 kubectl delete ns $FGNS --wait=false >/dev/null 2>&1
 
+step "14c. a leaver whose username is not label-safe: the Bounded label form, vouched by the annotation, and a foreign object that is not deleted"
+# The adapter contract: the label identity.krateo.io/user carries usernames.Bounded(username, 56) when the plain
+# username is not a valid label value, and the annotation identity.krateo.io/username ALWAYS carries the exact
+# username. The controller selects with `in (plain, bounded)` and deletes an object carrying the hashed form only
+# when the annotation names this exact username. The hashed form below is derived here, independently of the
+# controller, from the frozen algorithm: the username with every character outside [a-z0-9-] replaced by '-',
+# cut to 42, then "--" and the first 12 hex digits of sha256(username).
+BU='e2e.fg.bounded@example.com'; BUL=e2e-fg-bounded; BNS=e2e-fgb
+BH=$(python3 -I -c 'import hashlib,re,sys; u=sys.argv[1]; print(re.sub("[^a-z0-9-]","-",u)[:42]+"--"+hashlib.sha256(u.encode()).hexdigest()[:12])' "$BU")
+kubectl create ns $BNS >/dev/null 2>&1
+expect "$(printf %s "$BH" | grep -Ec '^[a-z0-9][a-z0-9-]{0,40}[a-z0-9]--[0-9a-f]{12}$')" 1 "the username $BU has a hashed label form ($BH), and the plain username is not a valid label value"
+kubectl -n $BNS create rolebinding bounded-grant --clusterrole=view --user="$BU" >/dev/null
+kubectl -n $BNS label rolebinding bounded-grant "identity.krateo.io/user=$BH" >/dev/null
+kubectl -n $BNS annotate rolebinding bounded-grant "identity.krateo.io/username=$BU" >/dev/null
+BRBUID=$(kubectl -n $BNS get rolebinding bounded-grant -o jsonpath='{.metadata.uid}')
+printf '%s' "{\"apiVersion\":\"v1\",\"kind\":\"ConfigMap\",\"metadata\":{\"name\":\"bounded-data\",\"namespace\":\"$BNS\",\"ownerReferences\":[{\"apiVersion\":\"rbac.authorization.k8s.io/v1\",\"kind\":\"RoleBinding\",\"name\":\"bounded-grant\",\"uid\":\"$BRBUID\",\"blockOwnerDeletion\":true}]},\"data\":{\"k\":\"v\"}}" | kubectl create -f - >/dev/null
+# The control: the same Bounded label, but the annotation names someone else (a different username that collides).
+kubectl -n $BNS create rolebinding foreign-grant --clusterrole=view --user=someone.else >/dev/null
+kubectl -n $BNS label rolebinding foreign-grant "identity.krateo.io/user=$BH" >/dev/null
+kubectl -n $BNS annotate rolebinding foreign-grant "identity.krateo.io/username=someone.else@example.com" >/dev/null
+# spec.username takes any string: the CRD has no pattern on it.
+kubectl apply -f - >/dev/null <<YAML && pass "the CRD accepts the username $BU (no validation on spec.username)" || fail "the CRD rejected the username $BU"
+apiVersion: identity.krateo.io/v1alpha1
+kind: UserLifecycle
+metadata:
+  name: $BUL
+spec:
+  username: $BU
+  state: Deactivated
+YAML
+FGVIOL=0; FGSAMPLES=""
+bobjs() { kubectl -n $BNS get configmap/bounded-data rolebinding/bounded-grant -o name 2>/dev/null | wc -l | tr -d ' '; }
+for _ in $(seq 1 60); do
+  PH=$(ul $BUL '{.status.phase}'); N=$(bobjs)
+  FGSAMPLES="$FGSAMPLES [$PH remaining=$(ul $BUL '{.status.remainingGrants}') skipped=$(ul $BUL '{.status.skippedForeignMatches}') objects=$N]"
+  [ "$PH" = Deprovisioned ] && [ "$N" != 0 ] && FGVIOL=$((FGVIOL+1))
+  [ "$PH" = Deprovisioned ] && break
+  sleep 2
+done
+echo "      samples:$FGSAMPLES"
+expect "$(ul $BUL '{.status.phase}')" Deprovisioned "$BU is Deprovisioned"
+expect "$(bobjs)" 0 "the RoleBinding labelled with the Bounded form and annotated with the username is deleted, and the ConfigMap it owns went with it"
+expect "$FGVIOL" 0 "Deprovisioned was never observed while the RoleBinding or its ConfigMap existed"
+expect "$(ul $BUL '{.status.conditions[?(@.type=="Ready")].reason}')" Available "the username is label-safe through its Bounded form: no UsernameNotLabelSafe"
+# Control.
+expect "$(kubectl -n $BNS get rolebinding foreign-grant -o name 2>/dev/null)" "rolebinding.rbac.authorization.k8s.io/foreign-grant" "control: the RoleBinding with the same Bounded label and a different annotation survives"
+expect "$(ul $BUL '{.status.skippedForeignMatches}')" 1 "control: status.skippedForeignMatches is 1"
+case "$(ul $BUL '{.status.conditions[?(@.type=="Ready")].message}')" in *"RoleBinding $BNS/foreign-grant"*) pass "control: the Ready message names the skipped RoleBinding";; *) fail "control: the Ready message does not name it: $(ul $BUL '{.status.conditions[?(@.type=="Ready")].message}')";; esac
+waitFor 30 sh -c "kubectl get events -A --field-selector reason=ForeignLabelMatchSkipped -o name | grep -q ." && pass "control: a Warning event ForeignLabelMatchSkipped was emitted" || fail "control: no ForeignLabelMatchSkipped event"
+kubectl delete userlifecycle $BUL --wait --timeout=120s >/dev/null 2>&1
+kubectl delete ns $BNS --wait=false >/dev/null 2>&1
+
 if [ -n "${TENANT_POLICY:-}" ]; then
 step "15. the whole journey: request -> confirm -> username -> approval -> set password -> OIDC sign-in -> tenant"
 # Everything a person does, through the deployed pieces only: the intake, the confirmation page's

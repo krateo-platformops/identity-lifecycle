@@ -166,9 +166,12 @@ CRD_AFTER="$W/crds-after.json"; crd_shapes > "$CRD_AFTER"
 # served schema (positive control), then removed from the after-shape, so any other change, and a removal, still
 # fails the diff below. Drop an entry once a release that has it is the one under upgrade.
 #   userlifecycles .status.pendingDependentDeletions (foreground deletion of a user's bindings)
-uexpect "$(jq -r 'select(.name == "userlifecycles.identity.krateo.io") | .versions[0].schema.openAPIV3Schema.properties.status.properties.pendingDependentDeletions.type' "$CRD_AFTER")" integer \
-  "the new optional status.pendingDependentDeletions is served by the UserLifecycle CRD"
-jq -S 'if .name == "userlifecycles.identity.krateo.io" then del(.versions[].schema.openAPIV3Schema.properties.status.properties.pendingDependentDeletions) else . end' "$CRD_AFTER" > "$CRD_AFTER.cmp" && mv "$CRD_AFTER.cmp" "$CRD_AFTER"
+#   userlifecycles .status.skippedForeignMatches (the collision guard on the hashed label form)
+for f in pendingDependentDeletions skippedForeignMatches; do
+  uexpect "$(jq -r --arg f "$f" 'select(.name == "userlifecycles.identity.krateo.io") | .versions[0].schema.openAPIV3Schema.properties.status.properties[$f].type' "$CRD_AFTER")" integer \
+    "the new optional status.$f is served by the UserLifecycle CRD"
+done
+jq -S 'if .name == "userlifecycles.identity.krateo.io" then del(.versions[].schema.openAPIV3Schema.properties.status.properties.pendingDependentDeletions, .versions[].schema.openAPIV3Schema.properties.status.properties.skippedForeignMatches) else . end' "$CRD_AFTER" > "$CRD_AFTER.cmp" && mv "$CRD_AFTER.cmp" "$CRD_AFTER"
 uexpect "$(jq -s 'length' "$CRD_AFTER")" 7 "seven identity.krateo.io CRDs after the upgrade"
 # The one intended change of this tree's CRDs is additive: spec.rejectReason, status.rejectReason and status.conflict on AccessRequest.
 # Both must be there after the upgrade; with them removed, the served schemas must be identical to before.
