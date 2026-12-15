@@ -186,7 +186,8 @@ named() { # named <label> <crd> <path-json> <expected-json> [<absent-json>, defa
   b=$(jq -cS --arg n "$crd" --argjson p "$p" "$NODESC | select(.name == \$n) | [.versions[].schema.openAPIV3Schema | getpath(\$p)]" "$CRD_BEFORE")
   a=$(jq -cS --arg n "$crd" --argjson p "$p" "$NODESC | select(.name == \$n) | [.versions[].schema.openAPIV3Schema | getpath(\$p)]" "$CRD_AFTER")
   uexpect "$a" "[$want]" "$label: served after the upgrade with exactly its named value"
-  if [ "$b" = "[$absent]" ]; then upass "$label: absent before the upgrade (added by it)"; echo "      NAMED $label: case ADDED (absent before, present after)"
+  if [ "$b" = "[$absent]" ] && [ "$absent" != null ]; then upass "$label: before the upgrade it was the prior value $absent (changed by it)"; echo "      NAMED $label: case CHANGED (before $absent, after $want)"
+  elif [ "$b" = "[$absent]" ]; then upass "$label: absent before the upgrade (added by it)"; echo "      NAMED $label: case ADDED (absent before, present after)"
   elif [ "$b" = "[$want]" ]; then upass "$label: already served before the upgrade, identically"; echo "      NAMED $label: case ALREADY SERVED (identical before and after)"
   else ufail "$label: before the upgrade it was $b, neither absent nor identical"; fi
   NAMED_STRIP="$NAMED_STRIP | (select(.name == \"$crd\") | .versions[].schema.openAPIV3Schema) |= delpaths([$p])"
