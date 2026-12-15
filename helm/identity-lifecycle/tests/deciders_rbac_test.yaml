@@ -52,7 +52,7 @@ tests:
               resources: ["accessrequests"]
               verbs: ["delete"]
             - apiGroups: ["widgets.templates.krateo.io"]
-              resources: ["flexes", "pageheaders", "cards", "tables", "paragraphs", "buttons", "descriptions", "alerts", "inputs", "segmenteds"]
+              resources: ["flexes", "pageheaders", "cards", "tables", "paragraphs", "buttons", "descriptions", "alerts", "inputs", "segmenteds", "forms"]
               verbs: ["get", "list", "watch"]
             - apiGroups: ["templates.krateo.io"]
               resources: ["restactions"]
@@ -245,7 +245,7 @@ tests:
           path: rules
           content:
             apiGroups: ["widgets.templates.krateo.io"]
-            resources: ["flexes", "pageheaders", "cards", "tables", "paragraphs", "buttons", "descriptions", "alerts", "inputs", "segmenteds"]
+            resources: ["flexes", "pageheaders", "cards", "tables", "paragraphs", "buttons", "descriptions", "alerts", "inputs", "segmenteds", "forms"]
             verbs: ["get", "list", "watch"]
       - notContains:
           path: rules

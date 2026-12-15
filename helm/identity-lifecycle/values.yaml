@@ -209,6 +209,15 @@ accessRequest:
     # confirmation.linkBaseUrl, which is WRONG for a portal under a path prefix (path-mode
     # installs): they MUST set it, e.g. https://host/cmp/. An absolute https URL.
     signInUrl: ""
+  # An approved request whose username is taken is a Conflict. The controller re-checks it with
+  # exponential backoff (backoffBase, doubling up to backoffMax) and jitter (each delay is a random
+  # point in its upper half), at most maxAttempts times. Then Ready is False with reason
+  # ConflictRetriesExhausted and a Warning event; the regular poll still re-checks, and the request
+  # provisions by itself if the name is freed. status.conflict shows the attempts and the next one.
+  conflictRetry:
+    backoffBase: 30s
+    backoffMax: 10m
+    maxAttempts: 8
   # The controller's mail sender for the confirmation. xoauth2: Microsoft 365 SMTP AUTH XOAUTH2
   # (an Entra app's client_credentials token; its client secret is a Secret in the release
   # namespace, mounted read-only). plain: no TLS and no auth, for a test SMTP sink only.
