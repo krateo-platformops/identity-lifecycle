@@ -61,6 +61,92 @@ the [identity-lifecycle-crds](helm/identity-lifecycle-crds/) chart.
 Deleting a `UserLifecycle` CR does **not** touch downstream grants: the CR is a
 lifecycle tracker, grants belong to the user.
 
+### Making a user's namespaced objects go with the user
+
+The controller deletes only what it finds bound to the user: RoleBindings and
+ClusterRoleBindings (by `User` subject or by the `identity.krateo.io/user=<username>`
+label) and the identity custom resources named in `spec.identityResources`. It is
+granted `delete` on those, and on nothing else; it does not need `delete` on
+ConfigMaps, Roles or any other kind to see them removed. An adapter that keeps
+per-person objects (a ConfigMap of personal data, a Role) therefore:
+
+1. puts the `identity.krateo.io/user=<username>` label on the person's
+   RoleBinding, and
+2. gives every other per-person object an `ownerReferences` entry to that
+   RoleBinding with `blockOwnerDeletion: true` (same namespace; a namespaced
+   owner cannot own objects elsewhere).
+
+The controller deletes the RoleBinding and ClusterRoleBindings with
+`propagationPolicy: Foreground`. A foreground delete leaves the binding in place,
+with a `deletionTimestamp` and the `foregroundDeletion` finalizer, until
+Kubernetes garbage collection has deleted every dependent that blocks it. So the
+binding is still listed and still counted in `status.remainingGrants`, and the
+phase stays `Deprovisioning`; it becomes `Deprovisioned` only once the binding,
+and with it every dependent, is gone. A binding already being deleted is not
+deleted again. The controller never removes a finalizer: a dependent that cannot
+go (a finalizer of its own, say) holds the user in `Deprovisioning` until a
+person looks.
+
+What to read while it waits:
+
+| Where | What |
+| --- | --- |
+| `status.pendingDependentDeletions` | how many of the remaining bindings are waiting on dependents |
+| Ready condition, reason `WaitingForDependents` | the message names each such binding |
+| Warning event `DependentDeletionStuck` | one per binding that waited longer than `controller.foregroundDeletionWarnAfter` |
+
+`controller.foregroundDeletionWarnAfter` (a Go duration, default `10m`; env
+`IDENTITY_LIFECYCLE_FOREGROUND_DELETION_WARN_AFTER`) sets that bound. The event is
+emitted once per binding for the life of the controller process (a restart may
+emit it again).
+
+Foreground propagation needs no RBAC beyond `delete` on the bindings: the
+apiserver adds the `foregroundDeletion` finalizer and garbage collection deletes
+the dependents with its own identity. The controller's ClusterRole is unchanged.
+(Setting `blockOwnerDeletion: true` on a dependent is the adapter's write, and, where the OwnerReferencesPermissionEnforcement admission plugin is on, is
+checked against the adapter's permissions, not the controller's.)
+
+#### The label and annotation contract
+
+Adapters label what they create for a person with `identity.krateo.io/user` and
+annotate it with `identity.krateo.io/username`:
+
+- the **label** value is `usernames.Bounded(username, 56)` (plumbing's
+  `usernames` package, release v1.58.0 or later), and only if that is a valid
+  label value. For a username that is already a DNS-1123 label of at most 56
+  characters without `--` it is the username itself; otherwise it is a hashed
+  form (a sanitized prefix, `--` and 12 hex digits of the username's sha256).
+  Objects labelled before this contract carry the plain username when it is a
+  valid label value (letters, digits, `-`, `_`, `.`, at most 63 characters, starting
+  and ending with a letter or digit); they keep working.
+- the **annotation** is **always** the exact username.
+
+The controller selects with `identity.krateo.io/user in (plain, bounded)`: the
+username, if it is a valid label value, and its Bounded form, if that is one,
+de-duplicated. The algorithm and the bound (56) are plumbing's and frozen: a
+change would label one person's new objects differently from their old ones, so
+it needs a versioned migration. IL calls `usernames.Bounded`; it has no copy.
+
+**Collision guard.** The hashed form is 48 bits, so a label match on it does not
+prove the person. An object (RoleBinding, ClusterRoleBinding or identity custom
+resource) whose label is the hashed form is deleted **only if** its
+`identity.krateo.io/username` annotation equals the exact username. Otherwise it
+is skipped and never deleted: `status.skippedForeignMatches` counts it, the Ready
+message names it, and one Warning event `ForeignLabelMatchSkipped` is emitted per
+object. Skipped objects are not counted in `remainingGrants`, so they never hold a
+user in `Deprovisioning`; they stay reported until someone looks. Objects matched
+by the plain username, or by RBAC `User` subject, need no annotation, as before.
+
+**When neither form is a valid label value** (for instance a username that starts
+with `_` or a character outside `[A-Za-z0-9]`, such that its hashed form starts
+with `-`), the Ready condition has the reason `UsernameNotLabelSafe` and a
+message naming the username and its Bounded form; a Warning event
+`UsernameNotLabelSafe` is emitted once. What the label would have found is not
+processed (identity custom resources, labelled RoleBindings). RoleBindings and
+ClusterRoleBindings bound by a `User` subject with that exact name are still found
+and deleted (RoleBindings cluster-wide when `targetNamespaces` is empty, by listing
+them all and matching client-side).
+
 ## Group membership (joiner)
 
 A namespaced `GroupMembership` makes a user a direct member of an
@@ -328,7 +414,7 @@ controller's own included, whatever RBAC allows. The chart grants those same sub
 and `RoleBinding` named `identity-lifecycle-deciders` (the chart name, unless `nameOverride` is set), rendered from the same lists; both empty renders
 neither), so the permission and the restriction cannot drift. A decider deletes only a `Rejected` request: the same decided-by policy refuses their delete of a Pending or Approved one (a silent rejection, or an erased approval record). The same Role also lets them read the
 access-requests portal page's objects in that namespace (`get`, `list`, `watch` on the widgets `flexes`, `pageheaders`,
-`cards`, `tables`, `paragraphs`, `buttons`, `descriptions` and `alerts` (the review drawer), `inputs` and `segmenteds` (the People search and the Decided status filter), plus `tabs` for the Agent clients tab when `agentClientRequests.enabled`, and `get` on `restactions`): the page chart creates no RBAC, so the deciders list is
+`cards`, `tables`, `paragraphs`, `buttons`, `descriptions` and `alerts` (the review drawer), `inputs` and `segmenteds` (the People search and the Decided status filter), `forms` (the Reject action's Form, where the reason is typed), plus `tabs` for the Agent clients tab when `agentClientRequests.enabled`, and `get` on `restactions`): the page chart creates no RBAC, so the deciders list is
 the one source of that grant, and the request data behind the page (the accessrequests) is readable only by deciders. Whether
 others also see the page's layout depends on the platform's own RBAC, which this chart does not control. The controller also ignores a stamp naming a
 ServiceAccount (Ready `DecisionByServiceAccount`).
@@ -662,6 +748,23 @@ Deleting a request never touches Keycloak. If the address was approved before (a
 exists), the new request's approval will be a `Conflict` on that user, which is deliberate:
 the existing account is deprovisioned or reused through the identity lifecycle, not by
 re-approving.
+
+**Rejecting with a reason.** A decider may add an optional plain-text `spec.rejectReason`
+(at most 500 characters) in the same update that sets `decision: Rejected`; the controller copies it
+to `status.rejectReason`. The decided-by policy refuses it on a create, on any other decision, from
+a non-decider, and as a change without a decision change.
+The reason is shown to deciders in the portal, never sent to the requester: a rejected request gets no email.
+
+**Conflict.** An approved request whose username is taken is a `Conflict`. It is re-checked with
+bounded exponential backoff and jitter (`accessRequest.conflictRetry.backoffBase` `30s`,
+`backoffMax` `10m`, `maxAttempts` `8`; shown in `status.conflict`). When the attempts are spent, Ready
+is `ConflictRetriesExhausted` and a Warning Event is recorded; the regular poll still re-checks, so a
+freed name provisions the request.
+
+**Deleting a request** releases the finalizer without any external call, never deletes the Keycloak
+user, sends nothing, and frees the address to file again. See
+[docs/accessrequest-lifecycle.md](docs/accessrequest-lifecycle.md) for the full account of the
+reason, the Conflict retry and deletion.
 
 See [examples/accessrequest.yaml](examples/accessrequest.yaml).
 

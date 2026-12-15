@@ -99,6 +99,12 @@ Required values fail the render when the controller is enabled without them.
 {{- end }}
 - name: IDENTITY_LIFECYCLE_AR_REPEAT_NOTICE_WINDOW
   value: {{ .repeatNotice.window | quote }}
+- name: IDENTITY_LIFECYCLE_AR_CONFLICT_RETRY_BASE
+  value: {{ .conflictRetry.backoffBase | quote }}
+- name: IDENTITY_LIFECYCLE_AR_CONFLICT_RETRY_MAX
+  value: {{ .conflictRetry.backoffMax | quote }}
+- name: IDENTITY_LIFECYCLE_AR_CONFLICT_RETRY_ATTEMPTS
+  value: {{ .conflictRetry.maxAttempts | quote }}
 - name: IDENTITY_LIFECYCLE_AR_SMTP_MODE
   value: {{ .smtp.mode | quote }}
 - name: IDENTITY_LIFECYCLE_AR_SMTP_HOST

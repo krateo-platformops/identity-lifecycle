@@ -33,7 +33,12 @@
         "pollInterval": { "type": "string" },
         "syncPeriod": { "type": "string" },
         "maxReconcileRate": { "type": "integer", "minimum": 1 },
-        "leaderElection": { "type": "boolean" }
+        "leaderElection": { "type": "boolean" },
+        "foregroundDeletionWarnAfter": {
+          "type": "string",
+          "pattern": "^([0-9]+(\\.[0-9]+)?(h|m|s))+$",
+          "description": "A Go duration in h, m and s. How long a RoleBinding or ClusterRoleBinding of a deactivated user may wait on its dependents (foreground deletion) before one Warning event names it."
+        }
       }
     },
     "identityProvider": {
@@ -720,6 +725,25 @@
             "signInUrl": {
               "type": "string",
               "pattern": "^(https://[^/ #]+[^ #]*)?$"
+            }
+          }
+        },
+        "conflictRetry": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "backoffBase": {
+              "type": "string",
+              "pattern": "^([0-9]+(\\.[0-9]+)?(h|m|s))+$"
+            },
+            "backoffMax": {
+              "type": "string",
+              "pattern": "^([0-9]+(\\.[0-9]+)?(h|m|s))+$"
+            },
+            "maxAttempts": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
             }
           }
         },

@@ -162,29 +162,55 @@ for f in pend appr rej conf; do
 done
 uexpect "$(kcusers upgappr)/$(kcuser upgappr)" "1/$UID_KC" "the Approved request's Keycloak user still exists, the same one"
 CRD_AFTER="$W/crds-after.json"; crd_shapes > "$CRD_AFTER"
+# Optional status fields added to a CRD since $UPGRADE_FROM (with the AccessRequest additions below, the only changes allowed): each is checked present in the
+# served schema (positive control), then removed from the after-shape, so any other change, and a removal, still
+# fails the diff below. Drop an entry once a release that has it is the one under upgrade.
+#   userlifecycles .status.pendingDependentDeletions (foreground deletion of a user's bindings)
+#   userlifecycles .status.skippedForeignMatches (the collision guard on the hashed label form)
+for f in pendingDependentDeletions skippedForeignMatches; do
+  uexpect "$(jq -r --arg f "$f" 'select(.name == "userlifecycles.identity.krateo.io") | .versions[0].schema.openAPIV3Schema.properties.status.properties[$f].type' "$CRD_AFTER")" integer \
+    "the new optional status.$f is served by the UserLifecycle CRD"
+done
+jq -S 'if .name == "userlifecycles.identity.krateo.io" then del(.versions[].schema.openAPIV3Schema.properties.status.properties.pendingDependentDeletions, .versions[].schema.openAPIV3Schema.properties.status.properties.skippedForeignMatches) else . end' "$CRD_AFTER" > "$CRD_AFTER.cmp" && mv "$CRD_AFTER.cmp" "$CRD_AFTER"
 uexpect "$(jq -s 'length' "$CRD_AFTER")" 7 "seven identity.krateo.io CRDs after the upgrade"
-# A tree that changes the CRDs on purpose must change them COMPATIBLY: nothing removed or retyped, no new
-# required field, no validation rule dropped; only additions (new optional fields, new rules, descriptions).
-# crd_compatible <before> <after> exits 0 for that, and prints what broke otherwise.
-crd_compatible() {
-  jq -n -e --slurpfile b "$1" --slurpfile a "$2" '
-    def norm: walk(if type == "object" then del(.description, .required, ."x-kubernetes-validations") else . end);
-    def leaves: . as $d | [paths(scalars) | . as $p | {k: ($p | map(tostring) | join("/")), v: ($d | getpath($p))}];
-    def lists($key): . as $d | [paths(arrays) | select(.[-1] == $key) | . as $p | {k: ($p | map(tostring) | join("/")), v: ($d | getpath($p))}];
-    ($b | map(norm) | leaves) as $bl | ($a | map(norm) | leaves) as $al
-    | (($bl | map(tojson)) - ($al | map(tojson)) | map(fromjson | "changed or removed: " + .k)) as $gone
-    | ([($a | lists("required"))[] | . as $r | (($b | lists("required"))[] | select(.k == $r.k) | .v) as $old
-        | select(($r.v - $old) | length > 0) | "new required field: " + $r.k]) as $req
-    | ([($a | lists("required"))[] | select(.k as $k | ($b | lists("required") | map(.k) | any(. == $k)) | not) | "new required list: " + .k]) as $req2
-    | ([($b | lists("x-kubernetes-validations"))[] | . as $r | (($a | lists("x-kubernetes-validations"))[] | select(.k == $r.k) | .v) as $new
-        | select(($r.v | map(.rule)) - ($new | map(.rule)) | length > 0) | "validation rule dropped: " + $r.k]) as $val
-    | ($gone + $req + $req2 + $val) as $bad | if ($bad | length) == 0 then true else ($bad | map("      " + .) | join("\n") + "\n") | halt_error(1) end' >/dev/null
-}
-if diff -u "$CRD_BEFORE" "$CRD_AFTER" > "$W/crds.diff"; then upass "the CRDs' served schemas are identical across the upgrade (diff empty)"; echo "      CRD DIFF: (empty)"
-elif crd_compat_out=$(crd_compatible "$CRD_BEFORE" "$CRD_AFTER" 2>&1); then
-  upass "the CRDs changed only compatibly across the upgrade (additions only: nothing removed or retyped, no new required field, no rule dropped)"
-  echo "      CRD DIFF (additive):"; sed 's/^/      /' "$W/crds.diff"
-else ufail "the CRDs changed across the upgrade, not compatibly"; echo "$crd_compat_out"; echo "      CRD DIFF:"; sed 's/^/      /' "$W/crds.diff"; fi
+# The intended changes of this tree's CRDs are additive, and each is NAMED here: asserted present with its exact served
+# value (positive control), then stripped from the after-shape; the rest must be IDENTICAL to before (empty diff), so any
+# other change, a tightening, and a removal all fail. Only string-valued `description` keys are ignored (doc text), on both
+# sides; a property that is itself named `description` is still compared.
+#   accessrequests .spec.rejectReason, .status.rejectReason, .status.conflict
+#   accessrequestconfirmations .spec.resend (boolean); .spec.required == ["submission"] exactly (tokenHash and username are optional
+#     now: a resend carries neither); the CEL rule below added to .spec x-kubernetes-validations ("a confirmation is immutable" stays)
+#   accessrequestsubmissions .status.{lastResendAt,nextExpiresAt (date-time), nextTokenHash, supersededHash (string), resends (int32)}
+echo "      INTENDED CHANGES (asserted, then stripped from the after-shape):"
+ADDED='.versions[].schema.openAPIV3Schema.properties as $p | [($p.spec.properties.rejectReason != null), ($p.status.properties.rejectReason != null), ($p.status.properties.conflict != null)] | all'
+uexpect "$(jq -r "select(.name == \"accessrequests.identity.krateo.io\") | $ADDED" "$CRD_AFTER")" true "the AccessRequest CRD gained spec.rejectReason, status.rejectReason and status.conflict"
+echo "      STRIPPED accessrequests: spec.rejectReason, status.rejectReason, status.conflict"
+CONF_NAME=accessrequestconfirmations.identity.krateo.io
+SUBM_NAME=accessrequestsubmissions.identity.krateo.io
+RESEND_RULE='has(self.resend) && self.resend ? (!has(self.tokenHash) && !has(self.username) && !has(self.final)) : (has(self.tokenHash) && has(self.username))'
+RESEND_MSG='a resend carries only the submission; a check or submit needs tokenHash and username'
+CSPEC='select(.name == $n) | .versions[0].schema.openAPIV3Schema.properties.spec'
+uexpect "$(jq -r --arg n $CONF_NAME "$CSPEC | .properties.resend.type" "$CRD_AFTER")" boolean "the Confirmation CRD gained spec.resend (boolean)"
+uexpect "$(jq -c --arg n $CONF_NAME "$CSPEC | .required" "$CRD_AFTER")" '["submission"]' "the Confirmation spec requires exactly [submission]"
+uexpect "$(jq -r --arg n $CONF_NAME --arg r "$RESEND_RULE" --arg m "$RESEND_MSG" "$CSPEC | [.[\"x-kubernetes-validations\"][] | select(.rule == \$r and .message == \$m)] | length" "$CRD_AFTER")" 1 "the Confirmation spec carries the resend rule, with its exact rule and message"
+uexpect "$(jq -r --arg n $CONF_NAME "$CSPEC | [.[\"x-kubernetes-validations\"][] | select(.rule == \"self == oldSelf\" and .message == \"a confirmation is immutable\")] | length" "$CRD_AFTER")" 1 "the Confirmation spec is still immutable (the rule stays)"
+echo "      STRIPPED accessrequestconfirmations: spec.resend; spec.required restored to before's; the resend rule"
+for f in lastResendAt:string:date-time nextExpiresAt:string:date-time nextTokenHash:string: supersededHash:string: resends:integer:int32; do
+  IFS=: read -r name typ fmt <<<"$f"
+  uexpect "$(jq -r --arg n $SUBM_NAME --arg f $name 'select(.name == $n) | .versions[0].schema.openAPIV3Schema.properties.status.properties[$f] | "\(.type)/\(.format // "")"' "$CRD_AFTER")" "$typ/$fmt" "the Submission CRD gained status.$name ($typ${fmt:+, $fmt})"
+done
+echo "      STRIPPED accessrequestsubmissions: status.lastResendAt, nextExpiresAt, nextTokenHash, supersededHash, resends"
+REQ_BEFORE=$(jq -c --arg n $CONF_NAME "$CSPEC | .required" "$CRD_BEFORE")
+jq -S --arg c $CONF_NAME --arg s $SUBM_NAME --arg r "$RESEND_RULE" --argjson req "$REQ_BEFORE" '
+  if .name == "accessrequests.identity.krateo.io" then del(.versions[].schema.openAPIV3Schema.properties.spec.properties.rejectReason, .versions[].schema.openAPIV3Schema.properties.status.properties.rejectReason, .versions[].schema.openAPIV3Schema.properties.status.properties.conflict)
+  elif .name == $c then .versions[].schema.openAPIV3Schema.properties.spec |= (del(.properties.resend) | .required = $req | ."x-kubernetes-validations" |= map(select(.rule != $r)))
+  elif .name == $s then del(.versions[].schema.openAPIV3Schema.properties.status.properties.lastResendAt, .versions[].schema.openAPIV3Schema.properties.status.properties.nextExpiresAt, .versions[].schema.openAPIV3Schema.properties.status.properties.nextTokenHash, .versions[].schema.openAPIV3Schema.properties.status.properties.supersededHash, .versions[].schema.openAPIV3Schema.properties.status.properties.resends)
+  else . end' "$CRD_AFTER" > "$W/crds-after-stripped.json"
+# Description text may change (doc comments); only string-valued `description` keys are dropped, on both sides.
+NODESC='walk(if type == "object" and (.description | type) == "string" then del(.description) else . end)'
+jq -S "$NODESC" "$CRD_BEFORE" > "$W/crds-before-nodesc.json"; jq -S "$NODESC" "$W/crds-after-stripped.json" > "$W/crds-after-nodesc.json"
+if diff -u "$W/crds-before-nodesc.json" "$W/crds-after-nodesc.json" > "$W/crds.diff"; then upass "the CRDs' served schemas are identical across the upgrade, bar the named additions (diff empty)"; echo "      CRD DIFF: (empty)"
+else ufail "the CRDs changed across the upgrade"; echo "      CRD DIFF:"; sed 's/^/      /' "$W/crds.diff"; fi
 
 step "U5. this tree's behaviour on the pre-upgrade objects"
 # The deciders' grants of this tree (the chart's Role), as a SubjectAccessReview.

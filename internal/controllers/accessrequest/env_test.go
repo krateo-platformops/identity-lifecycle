@@ -121,3 +121,43 @@ func TestRepeatNoticeEnv(t *testing.T) {
 		t.Fatalf("a non-https sign-in URL is refused: %v", err)
 	}
 }
+
+func TestConflictRetryEnv(t *testing.T) {
+	for k, v := range map[string]string{
+		"ENABLED": "true", "KEYCLOAK_URL": "https://kc.example.com", "KEYCLOAK_REALM": "r", "KEYCLOAK_CLIENT_ID": "c",
+		"KEYCLOAK_ISSUER": "https://kc.example.com/realms/r", "KEYCLOAK_SECRET_FILE": "/s", "AUTHN_URL": "http://authn:8090",
+		"AUTHN_TOKEN_FILE": "/t", "CONFIRM_LINK_BASE_URL": "https://cmp.example.com/c", "SMTP_HOST": "h", "SMTP_MAILBOX": "m",
+		"SMTP_MODE": "plain",
+	} {
+		t.Setenv(arEnv+k, v)
+	}
+	o, err := OptionsFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := o.ConflictRetry; c.BackoffBase != 30*time.Second || c.BackoffMax != 10*time.Minute || c.MaxAttempts != 8 {
+		t.Fatalf("conflict retry defaults 30s / 10m / 8: %+v", c)
+	}
+
+	t.Setenv(arEnv+"CONFLICT_RETRY_BASE", "5s")
+	t.Setenv(arEnv+"CONFLICT_RETRY_MAX", "1m")
+	t.Setenv(arEnv+"CONFLICT_RETRY_ATTEMPTS", "3")
+	o, err = OptionsFromEnv()
+	if err != nil || o.ConflictRetry.BackoffBase != 5*time.Second || o.ConflictRetry.BackoffMax != time.Minute || o.ConflictRetry.MaxAttempts != 3 {
+		t.Fatalf("settings read: %+v %v", o, err)
+	}
+
+	for name, kv := range map[string][2]string{
+		"zero attempts":      {"CONFLICT_RETRY_ATTEMPTS", "0"},
+		"zero base":          {"CONFLICT_RETRY_BASE", "0s"},
+		"max under the base": {"CONFLICT_RETRY_MAX", "1s"},
+		"negative max":       {"CONFLICT_RETRY_MAX", "-1m"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(arEnv+kv[0], kv[1])
+			if _, err := OptionsFromEnv(); err == nil || !strings.Contains(err.Error(), "CONFLICT_RETRY") {
+				t.Fatalf("refused, naming the setting: %v", err)
+			}
+		})
+	}
+}

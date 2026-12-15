@@ -152,6 +152,15 @@ spec:
                 - newTrial
                 - standard
                 type: string
+              rejectReason:
+                description: |-
+                  RejectReason: an optional plain-text reason, set by a decider in the
+                  same update that sets decision Rejected (admission refuses it on a
+                  create, on any other decision, from a non-decider, and as a change
+                  without a decision change). The controller copies it to
+                  status.rejectReason. Never rendered as HTML.
+                maxLength: 500
+                type: string
               source:
                 description: 'Source: where the request was filed.'
                 enum:
@@ -251,6 +260,33 @@ spec:
                   - type
                   type: object
                 type: array
+              conflict:
+                description: |-
+                  Conflict: the bounded retry of a Conflict (a username that is taken),
+                  present while the phase is Conflict.
+                properties:
+                  attempts:
+                    description: 'Attempts: the checks that found the name taken,
+                      counted when due.'
+                    format: int64
+                    type: integer
+                  exhaustedAt:
+                    description: |-
+                      ExhaustedAt: when the attempts ran out (Ready reason
+                      ConflictRetriesExhausted); absent while they last.
+                    format: date-time
+                    type: string
+                  maxAttempts:
+                    description: 'MaxAttempts: the bound in force when the last attempt
+                      was counted.'
+                    format: int64
+                    type: integer
+                  nextAttemptAt:
+                    description: 'NextAttemptAt: the next backed-off re-check; absent
+                      once exhausted.'
+                    format: date-time
+                    type: string
+                type: object
               decidedAt:
                 description: 'DecidedAt: when the controller first acted on the current
                   decision.'
@@ -338,6 +374,11 @@ spec:
                     format: date-time
                     type: string
                 type: object
+              rejectReason:
+                description: |-
+                  RejectReason: spec.rejectReason, copied while the request is Rejected
+                  and attributed; empty otherwise. Shown where Decided is shown.
+                type: string
             type: object
         required:
         - spec

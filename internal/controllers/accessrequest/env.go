@@ -71,6 +71,11 @@ func OptionsFromEnv() (*option.AccessRequestOptions, error) {
 	o.Confirmation.RepeatNoticeDisabled = !env.Bool(arEnv+"REPEAT_NOTICE_ENABLED", true)
 	o.Confirmation.RepeatNoticeWindow = env.Duration(arEnv+"REPEAT_NOTICE_WINDOW", DefaultRepeatNoticeWindow)
 	o.Confirmation.RepeatNoticeSignInURL = env.String(arEnv+"REPEAT_NOTICE_SIGN_IN_URL", "")
+	o.ConflictRetry = option.ConflictRetryOptions{
+		BackoffBase: env.Duration(arEnv+"CONFLICT_RETRY_BASE", DefaultConflictBackoffBase),
+		BackoffMax:  env.Duration(arEnv+"CONFLICT_RETRY_MAX", DefaultConflictBackoffMax),
+		MaxAttempts: int64(env.Int(arEnv+"CONFLICT_RETRY_ATTEMPTS", DefaultConflictMaxAttempts)),
+	}
 	var missing []string
 	need := func(k, v string) {
 		if v == "" {
@@ -117,6 +122,9 @@ func OptionsFromEnv() (*option.AccessRequestOptions, error) {
 	}
 	if o.Confirmation.ResendInterval < 10*time.Second {
 		return nil, fmt.Errorf("%sCONFIRM_RESEND_INTERVAL must be at least 10s", arEnv)
+	}
+	if cr := o.ConflictRetry; cr.BackoffBase <= 0 || cr.BackoffMax < cr.BackoffBase || cr.MaxAttempts < 1 {
+		return nil, fmt.Errorf("%sCONFLICT_RETRY_BASE must be positive, CONFLICT_RETRY_MAX at least the base, and CONFLICT_RETRY_ATTEMPTS at least 1", arEnv)
 	}
 	if o.Confirmation.TTL < time.Minute {
 		return nil, fmt.Errorf("%sCONFIRM_TTL must be at least 1m", arEnv)

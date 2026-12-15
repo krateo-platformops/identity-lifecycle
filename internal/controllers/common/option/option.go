@@ -20,6 +20,12 @@ type ControllerOptions struct {
 
 	// Timeout for each reconcile.
 	Timeout time.Duration
+
+	// ForegroundDeletionWarnAfter is how long a RoleBinding or
+	// ClusterRoleBinding of a deactivated user may stay in foreground deletion
+	// (waiting on the objects it owns) before the UserLifecycle controller
+	// emits one Warning event naming it. Zero or negative: the default, 10m.
+	ForegroundDeletionWarnAfter time.Duration
 }
 
 // SetupOptions are passed to every controller Setup function.
@@ -126,6 +132,17 @@ type AccessRequestOptions struct {
 
 	// PriorTrial is nil when the prior-trial check is off (no trial-reaper).
 	PriorTrial *PriorTrialOptions
+
+	// ConflictRetry bounds the re-checks of a Conflict.
+	ConflictRetry ConflictRetryOptions
+}
+
+// ConflictRetryOptions bound the re-checks of a Conflict: delays double from
+// BackoffBase up to BackoffMax, with jitter, for at most MaxAttempts checks.
+type ConflictRetryOptions struct {
+	BackoffBase time.Duration
+	BackoffMax  time.Duration
+	MaxAttempts int64
 }
 
 // PriorTrialOptions name the two ConfigMaps of the trial-reaper that an

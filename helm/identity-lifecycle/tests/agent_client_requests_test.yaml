@@ -159,7 +159,7 @@ tests:
           path: rules[2]
           value:
             apiGroups: ["widgets.templates.krateo.io"]
-            resources: ["flexes", "pageheaders", "cards", "tables", "paragraphs", "buttons", "descriptions", "alerts", "inputs", "segmenteds", "tabs"]
+            resources: ["flexes", "pageheaders", "cards", "tables", "paragraphs", "buttons", "descriptions", "alerts", "inputs", "segmenteds", "forms", "tabs"]
             verbs: ["get", "list", "watch"]
       - lengthEqual:
           path: rules

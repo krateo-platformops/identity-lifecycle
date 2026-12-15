@@ -94,7 +94,12 @@
 #     SubjectAudienceNotAllowed), while a mapping listing the gateway in subjectAudiences and allowing
 #     depth 2 accepts it and nests the actors (act.act), and the same mapping at depth 1 is refused
 #     for depth (403 DelegationTooDeep);
-#   - deleting a request removes it and keeps the Keycloak user;
+#   - deleting a request removes it and keeps the Keycloak user, and sends nothing; deleting a Rejected one
+#     changes nothing in Keycloak, and frees its address to file again (while a request exists its address is held);
+#   - a decider may reject with a reason (spec.rejectReason, status.rejectReason; never emailed); admission refuses it on a create, on an approval, from a non-decider, over 500 characters, and
+#     as a change without a decision change;
+#   - a Conflict is re-checked on a bounded backoff and, exhausted, is Ready ConflictRetriesExhausted with one Event,
+#     and still provisions once the name is freed;
 #   - the SMTP sink down -> Ready EmailFailed (HTTP 500), phase UserCreated, the failure counter;
 #     the sink back -> the email is queued and arrives, one user only.
 # The SMTP sink (Mailpit) stands in for the production relay; it is not a proof of that relay.
@@ -465,6 +470,8 @@ accessRequest:
     host: mailpit.mail.svc.cluster.local
     port: 1025
     mailbox: noreply@e2e.example.invalid
+  # A Conflict is re-checked on a short bounded backoff, so step 10b0 sees it exhausted.
+  conflictRetry: {backoffBase: 2s, backoffMax: 4s, maxAttempts: 3}
   # HubSpot on, but unreachable and without its token: it must never block a request.
   hubspot:
     enabled: true
@@ -501,6 +508,9 @@ accessRequest:
 EOF
 # The upgrade arm's fixtures must outlive the upgrade: its confirmation link is checked after it.
 [ -z "${UPGRADE_FROM:-}" ] || sed -i.bak 's/^    ttl: 4m$/    ttl: 30m/' "$W/values.yaml"
+# The released chart's values schema is closed: it refuses accessRequest.conflictRetry (new in this tree).
+# The upgrade arm never reaches step 10b0 that uses it.
+[ -z "${UPGRADE_FROM:-}" ] || sed -i.bak '/^  conflictRetry: /d' "$W/values.yaml"
 # The render gate, against the cluster (helm looks the CRD up). Its negative arm: an authn
 # mapping CRD without spec.usernameCheck (as an authn before the check serves it) fails the
 # install loudly. Its positive arm: authn-crds 0.44.0, the real one.
@@ -624,13 +634,15 @@ expect "$(sar delete widgets.templates.krateo.io tables e2e-admin admins)" no "a
 expect "$(sar get widgets.templates.krateo.io tabs e2e-admin admins)" no "with agent client requests off, a decider may NOT read tabs (only the Agent clients tab uses them)"
 # The Access requests page redesign (identity-lifecycle#90): the review drawer, People search and status filter.
 # e2e-decider/e2e-stranger are bound to nothing but the chart's group binding, so the answers are the chart's own.
-for r in descriptions alerts inputs segmenteds; do
+for r in descriptions alerts inputs segmenteds forms; do
   for v in get list watch; do
     expect "$(sar $v widgets.templates.krateo.io $r e2e-decider admins)" yes "a decider may $v $r"
   done
   expect "$(sar get widgets.templates.krateo.io $r e2e-stranger)" no "a non-decider may NOT get $r"
   expect "$(sar delete widgets.templates.krateo.io $r e2e-decider admins)" no "a decider may NOT delete $r (read only)"
 done
+# The Reject action is a Form (the reason is typed there): readable, never created or deleted by a decider.
+expect "$(sar create widgets.templates.krateo.io forms e2e-decider admins)" no "a decider may NOT create forms (read only)"
 expect "$(sar delete identity.krateo.io accessrequests e2e-decider admins)" yes "a decider may delete accessrequests (Reopen / Delete)"
 expect "$(sar delete identity.krateo.io accessrequests e2e-stranger)" no "a non-decider may NOT delete accessrequests"
 expect "$(sar create identity.krateo.io accessrequests e2e-decider admins)" no "a decider may NOT create accessrequests"
@@ -881,6 +893,24 @@ for u in e2ecbu e2ecsa; do
   expect "$(ar "$(arname "$u@e2e.example.invalid")" '{.status.conditions[?(@.type=="Ready")].message}' | grep -o 'name_provisioned')" "name_provisioned" "$u: the Conflict names authn's reason (name_provisioned, not claimed)"
 done
 
+step "10b0. a Conflict is retried with backoff, then says it gave up (ConflictRetriesExhausted), and still resolves"
+# values: conflictRetry 2s .. 4s, 3 attempts. A dedicated request, whose name authn holds as claimed.
+E_CX=cx@e2e.example.invalid; RCX=$(arname $E_CX)
+file $E_CX e2ecx
+take_claimed e2ecx
+decide "$RCX" Approved >/dev/null
+waitFor 60 sh -c "[ \"\$(kubectl -n $NS get accessrequest $RCX -o jsonpath='{.status.conditions[?(@.type==\"Ready\")].reason}')\" = ConflictRetriesExhausted ]" \
+  && pass "e2ecx: Ready reason ConflictRetriesExhausted" || fail "e2ecx reason: $(ready_reason "$RCX")"
+expect "$(ar "$RCX" '{.status.phase}/{.status.conflict.attempts}/{.status.conflict.maxAttempts}')" "Conflict/3/3" "the phase stays Conflict; attempts 3 of 3"
+expect "$(ar "$RCX" '{.status.conflict.exhaustedAt}' | grep -c .)/$(ar "$RCX" '{.status.conflict.nextAttemptAt}' | grep -c .)" "1/0" "exhaustedAt set, no next attempt"
+expect "$(kubectl -n $NS get events --field-selector involvedObject.name=$RCX,reason=ConflictRetriesExhausted -o name | wc -l | tr -d ' ')" 1 "one Warning event ConflictRetriesExhausted"
+expect "$(kcusers e2ecx)" 0 "nothing was written for it"
+# Exhausted ends the fast retries, not the checking: free the name and the regular poll provisions it.
+kubectl -n krateo-system delete secret e2ecx-clientconfig >/dev/null
+waitFor 90 sh -c "[ \"\$(kubectl -n $NS get accessrequest $RCX -o jsonpath='{.status.phase}')\" != Conflict ]" \
+  && pass "e2ecx: provisioned once the name was freed" || fail "e2ecx still $(ar "$RCX" '{.status.phase}')"
+expect "$(ar "$RCX" '{.status.conflict}')" "" "status.conflict is cleared"
+
 step "10b. the username check fails closed, visibly"
 expect "$(kubectl -n krateo-system logs deploy/authn 2>/dev/null | grep -c '"username checked"' | awk '{print ($1>0)?"yes":"no"}')" yes "authn answered the controller's checks (its identity-free log line)"
 expect "$(kubectl -n krateo-system logs deploy/authn 2>/dev/null | grep -c 'caller not authenticated')" 0 "authn authenticated every call (projected token, audience authn)"
@@ -1040,6 +1070,7 @@ decide "$(arname rej@e2e.example.invalid)" Rejected >/dev/null
 waitFor 60 sh -c "[ \"\$(kubectl -n $NS get accessrequest $(arname rej@e2e.example.invalid) -o jsonpath='{.status.phase}')\" = Rejected ]" \
   && pass "Rejected" || fail "reject: $(ar "$(arname rej@e2e.example.invalid)" '{.status.phase}')"
 expect "$(kcusers e2erej)/$(kcmails rej@e2e.example.invalid)" "0/0" "a rejection writes nothing to Keycloak and sends nothing"
+expect "$(ar "$(arname rej@e2e.example.invalid)" '{.status.rejectReason}')" "" "status.rejectReason is empty without a reason"
 
 step "11b. the portal page's decision body: admitted for a decider, stamped like any approval"
 # The page PATCHes the request with metadata (name, namespace) beside the decision. A separate request
@@ -1081,10 +1112,89 @@ file rej@e2e.example.invalid e2erej
 expect "$(ar "$RREJ" '{.spec.decision}')" "Pending" "the same email files a new request after the Rejected one is deleted"
 kubectl -n $NS delete accessrequest "$RPEND" "$RREJ" --wait=false >/dev/null 2>&1 || true
 
+step "11d. the reject reason: admission and status"
+# One decider rejects with a reason (markup and an ampersand, to see it escaped); the policy refuses the
+# reason on a create, on an approval, from a non-decider, and as a change without a decision change.
+RR1=rr1@e2e.example.invalid; RR2=rr2@e2e.example.invalid
+file $RR1 e2err1; file $RR2 e2err2
+A1=$(arname $RR1); A2=$(arname $RR2)
+REASON='outside the supported regions <b>here</b> & now'
+out=$(kubectl -n $NS --as e2e-nonadmin patch accessrequest "$A1" --type merge -p "$(jq -nc --arg r "$REASON" '{spec:{decision:"Rejected",rejectReason:$r}}')" 2>&1)
+grep -q 'only a member of the decider groups' <<<"$out" && pass "a non-decider cannot reject with a reason (refused: only a decider changes the decision)" || fail "non-decider reason: $out"
+expect "$(ar "$A1" '{.spec.decision}/{.spec.rejectReason}')" "Pending/" "the refused request is unchanged"
+out=$(kubectl -n $NS "${ADMIN[@]}" patch accessrequest "$A1" --type merge -p "$(jq -nc --arg r "$REASON" '{spec:{rejectReason:$r}}')" 2>&1)
+grep -q 'only while spec.decision is Rejected' <<<"$out" && pass "a reason on a Pending request is refused" || fail "reason on Pending: $out"
+out=$(kubectl -n $NS "${ADMIN[@]}" patch accessrequest "$A1" --type merge -p "$(jq -nc --arg r "$REASON" '{spec:{decision:"Approved",rejectReason:$r}}')" 2>&1)
+grep -q 'only while spec.decision is Rejected' <<<"$out" && pass "a reason on an approval is refused" || fail "reason on an approval: $out"
+expect "$(ar "$A1" '{.spec.decision}')" Pending "no refused patch changed the decision"
+out=$(kubectl create -f - 2>&1 <<EOF
+apiVersion: identity.krateo.io/v1alpha1
+kind: AccessRequest
+metadata: {name: direct-reason, namespace: $NS}
+spec: {firstName: "Ex", lastName: "Why", email: "direct-reason@e2e.example.invalid", company: "C", country: "IT", username: "e2edirectreason",
+       useCase: "u", consentProcessing: true, source: "portal", decision: "Pending", rejectReason: "sneaky"}
+EOF
+)
+grep -q 'filed without spec.rejectReason' <<<"$out" && pass "a request filed with a reason is refused" || fail "create with a reason: $out"
+out=$(kubectl create -f - 2>&1 <<EOF
+apiVersion: identity.krateo.io/v1alpha1
+kind: AccessRequest
+metadata: {name: direct-long-reason, namespace: $NS}
+spec: {firstName: "Ex", lastName: "Why", email: "direct-long-reason@e2e.example.invalid", company: "C", country: "IT", username: "e2elongreason",
+       useCase: "u", consentProcessing: true, source: "portal", decision: "Pending", rejectReason: "$(printf 'x%.0s' $(seq 1 501))"}
+EOF
+)
+grep -q 'rejectReason' <<<"$out" && pass "the CRD refuses a 501-character reason" || fail "501-character reason: $out"
+expect "$(kubectl -n $NS get accessrequest direct-reason direct-long-reason -o name 2>/dev/null | wc -l | tr -d ' ')" 0 "neither refused create left an object"
+
+kubectl -n $NS "${ADMIN[@]}" patch accessrequest "$A1" --type merge -p "$(jq -nc --arg r "$REASON" '{spec:{decision:"Rejected",rejectReason:$r}}')" >/dev/null \
+  && pass "a decider rejects with a reason (admitted)" || fail "decider reject with a reason"
+waitFor 60 sh -c "[ \"\$(kubectl -n $NS get accessrequest $A1 -o jsonpath='{.status.phase}')\" = Rejected ]" && pass "Rejected" || fail "rr1 phase: $(ar "$A1" '{.status.phase}')"
+expect "$(ar "$A1" '{.status.rejectReason}')" "$REASON" "status.rejectReason is the reason, where Decided is shown"
+expect "$(ar "$A1" '{.status.decidedBy}')" e2e-admin "decided by the stamped decider"
+out=$(kubectl -n $NS "${ADMIN[@]}" patch accessrequest "$A1" --type merge -p '{"spec":{"rejectReason":"edited later"}}' 2>&1)
+grep -q 'changes only in the update that changes spec.decision' <<<"$out" && pass "a reason cannot be changed without a decision change" || fail "late edit: $out"
+out=$(kubectl -n $NS "${ADMIN[@]}" patch accessrequest "$A1" --type merge -p '{"spec":{"rejectReason":null}}' 2>&1)
+grep -q 'changes only in the update that changes spec.decision' <<<"$out" && pass "a reason cannot be removed without a decision change" || fail "late removal: $out"
+expect "$(ar "$A1" '{.spec.rejectReason}')" "$REASON" "the reason is as the decider set it"
+expect "$(kcusers e2err1)" 0 "a rejection with a reason writes nothing to Keycloak"
+expect "$(kcmails $RR1)" 0 "the reason is shown to deciders only: a rejected request gets no email"
+kubectl -n $NS "${ADMIN[@]}" patch accessrequest "$A2" --type merge -p '{"spec":{"decision":"Rejected"}}' >/dev/null && pass "a rejection without a reason is admitted"
+waitFor 60 sh -c "[ \"\$(kubectl -n $NS get accessrequest $A2 -o jsonpath='{.status.phase}')\" = Rejected ]" && pass "rr2 Rejected" || fail "rr2 phase"
+out=$(kubectl -n $NS "${ADMIN[@]}" patch accessrequest "$A2" --type merge -p '{"spec":{"rejectReason":"added afterwards"}}' 2>&1)
+grep -q 'changes only in the update that changes spec.decision' <<<"$out" && pass "a reason cannot be added to a Rejected request alone" || fail "late add: $out"
+expect "$(ar "$A2" '{.status.rejectReason}')" "" "rr2 shows no reason"
+
 step "12. deletion keeps the Keycloak user"
+ADA_MAILS=$(kcmails $E_ADA)
 kubectl -n $NS --as e2e-admin delete accessrequest "$R" --wait=false >/dev/null
 waitFor 60 sh -c "! kubectl -n $NS get accessrequest $R >/dev/null 2>&1" && pass "the request is gone (finalizer released)" || fail "request still present: $(ar "$R" '{.metadata.finalizers}')"
 expect "$(kcuser e2eada)" "$ID" "the Keycloak user is kept"
+expect "$(kcmails $E_ADA)" "$ADA_MAILS" "deleting an approved request sent no email"
+
+# (rr1 carries a reason: a decider's DELETE of a Rejected request with a rejectReason is admitted, below.)
+step "12a. deleting a Rejected request: finalizer released, no Keycloak call, and the address files again"
+USERS_BEFORE=$(A "$KC/admin/realms/krateo/users?max=500" | jq -r 'length')
+MAILS_BEFORE=$(kcmails $RR1)
+kubectl -n $NS "${ADMIN[@]}" delete accessrequest "$A1" --wait=false >/dev/null
+waitFor 60 sh -c "! kubectl -n $NS get accessrequest $A1 >/dev/null 2>&1" && pass "the rejected request is gone (finalizer released)" || fail "rejected request still present: $(ar "$A1" '{.metadata.finalizers}')"
+expect "$(A "$KC/admin/realms/krateo/users?max=500" | jq -r 'length')" "$USERS_BEFORE" "deleting a rejected request changed no Keycloak user"
+expect "$(kcmails $RR1)" "$MAILS_BEFORE" "deleting a rejected request sent no email"
+# The one-request-per-address guard is the request itself: with it gone, the same address files again.
+file_unconfirmed $RR1 "rr1 again"
+confmails_ge2() { [ "$(confmails "$1")" -ge 2 ]; }
+waitFor 30 confmails_ge2 $RR1 && pass "the freed address gets a new confirmation email" || fail "no new confirmation email for the freed address"
+link_parts $RR1
+expect "$(ask username-checks "$LSUB" "$LTOK" e2err1)" available "e2err1: available again"
+expect "$(ask confirmations "$LSUB" "$LTOK" e2err1)" filed "e2err1: filed again"
+waitFor 30 kubectl -n $NS get accessrequest "$A1" && pass "a new request exists for the address" || fail "no new request"
+expect "$(ar "$A1" '{.spec.decision}/{.spec.rejectReason}')" "Pending/" "the new request is Pending and carries no reason"
+# Negative control: while a request exists the address is held (rr2 is still there, Rejected).
+expect "$(post "$(body $RR2)")" 202 "intake: a second submission for rr2 is answered like the first"
+sleep 10
+expect "$(confmails $RR2)" 1 "a request that exists holds its address: no second confirmation email"
+expect "$(kubectl -n $NS get accessrequestsubmission "$(subname $RR2)" -o name 2>/dev/null | wc -l | tr -d ' ')" 0 "the submission for a held address is dropped"
+
 
 step "12b. HubSpot v2 webhook: fresh accepted, stale or no timestamp refused (signed with openssl)"
 HSURL=http://localhost:18090/request-access/api/v1/hubspot
@@ -1117,7 +1227,10 @@ QN=identity-lifecycle-access-requests
 waitFor 90 sh -c "[ \"\$(kubectl -n $NS get resourcequota $QN -o jsonpath='{.status.used.count/accessrequests\\.identity\\.krateo\\.io}')\" = \"\$(kubectl -n $NS get accessrequests -o name | wc -l | tr -d ' ')\" ]" \
   || fail "the requests quota usage did not settle before the cap"
 USED=$(kubectl -n $NS get resourcequota $QN -o jsonpath='{.status.used.count/accessrequests\.identity\.krateo\.io}')
-kubectl -n $NS patch resourcequota $QN --type merge -p "{\"spec\":{\"hard\":{\"count/accessrequests.identity.krateo.io\":\"$USED\"}}}" >/dev/null
+# The cap is set a few below the stored count, not at it: deletions still finishing in the namespace (the deletion
+# arms above) can lower the count by one or two after it is read, and the Event needs used >= hard.
+CAPV=$((USED > 4 ? USED - 3 : 1))
+kubectl -n $NS patch resourcequota $QN --type merge -p "{\"spec\":{\"hard\":{\"count/accessrequests.identity.krateo.io\":\"$CAPV\"}}}" >/dev/null
 pf krateo-system svc/identity-lifecycle-intake-metrics 19090 9090
 waitFor 15 curl -sf -o /dev/null http://localhost:19090/metrics
 curl -sf http://localhost:19090/metrics | grep '^krateo_accessrequest_intake_unavailable_total' | grep 'reason="cap"' | grep -q ' 1$' \
@@ -1194,6 +1307,150 @@ LOST=$(kubectl -n krateo-system logs "$CTRL_POD" 2>/dev/null | grep -i forbidden
 expect "$(kubectl -n krateo-system logs "$CTRL_POD" 2>/dev/null | grep -i forbidden | grep -vc 'e2e-lose-the-create-answer\|the create.s answer is lost')" 0 "no other Forbidden in the controller log"
 expect "$(kubectl -n krateo-system logs deploy/identity-lifecycle-intake 2>/dev/null | grep -ci forbidden)" 0 "no Forbidden in the intake log"
 expect "$(kubectl -n krateo-system logs "$CTRL_POD" 2>/dev/null | grep -ci 'denied the request')" 0 "no admission denial of the controller's writes"
+
+step "14b. a leaver: Deprovisioned only after the objects a RoleBinding owns are gone (foreground deletion)"
+# What an adapter does to make namespaced objects deletable on deprovision without granting the
+# controller `delete` on their kinds: label the user's RoleBinding with identity.krateo.io/user and
+# make the other objects (here a ConfigMap and a Role) its dependents, with an ownerReference to it
+# and blockOwnerDeletion: true. The controller deletes the RoleBinding with propagationPolicy
+# Foreground: it stays (deletionTimestamp, foregroundDeletion finalizer) until Kubernetes garbage
+# collection has deleted the dependents, so it is still counted in status.remainingGrants and the
+# phase stays Deprovisioning. The Role carries a finalizer of this test, so the wait is observable;
+# the control user's ConfigMap has no ownerReference and must survive.
+FGNS=e2e-fg; FGU=e2e-fg-leaver; FGC=e2e-fg-control; FGHOLD=e2e.krateo.io/hold
+kubectl create ns $FGNS >/dev/null 2>&1
+ul() { kubectl get userlifecycle "$1" -o jsonpath="$2" 2>/dev/null; }
+kubectl -n $FGNS create rolebinding "$FGU-grant" --clusterrole=view --user="$FGU" >/dev/null
+kubectl -n $FGNS label rolebinding "$FGU-grant" "identity.krateo.io/user=$FGU" >/dev/null
+RBUID=$(kubectl -n $FGNS get rolebinding "$FGU-grant" -o jsonpath='{.metadata.uid}')
+OWNER="[{\"apiVersion\":\"rbac.authorization.k8s.io/v1\",\"kind\":\"RoleBinding\",\"name\":\"$FGU-grant\",\"uid\":\"$RBUID\",\"blockOwnerDeletion\":true}]"
+printf '%s' "{\"apiVersion\":\"v1\",\"kind\":\"ConfigMap\",\"metadata\":{\"name\":\"$FGU-data\",\"namespace\":\"$FGNS\",\"labels\":{\"identity.krateo.io/user\":\"$FGU\"},\"ownerReferences\":$OWNER},\"data\":{\"k\":\"v\"}}" | kubectl create -f - >/dev/null
+printf '%s' "{\"apiVersion\":\"rbac.authorization.k8s.io/v1\",\"kind\":\"Role\",\"metadata\":{\"name\":\"$FGU-role\",\"namespace\":\"$FGNS\",\"labels\":{\"identity.krateo.io/user\":\"$FGU\"},\"finalizers\":[\"$FGHOLD\"],\"ownerReferences\":$OWNER},\"rules\":[{\"apiGroups\":[\"\"],\"resources\":[\"configmaps\"],\"verbs\":[\"get\"]}]}" | kubectl create -f - >/dev/null
+expect "$(kubectl -n $FGNS get configmap/$FGU-data role/$FGU-role rolebinding/$FGU-grant -o name 2>/dev/null | wc -l | tr -d ' ')" 3 "the leaver's RoleBinding, and the ConfigMap and Role it owns (blockOwnerDeletion), exist"
+# The control user: the same shape with a ConfigMap that nothing owns.
+kubectl -n $FGNS create rolebinding "$FGC-grant" --clusterrole=view --user="$FGC" >/dev/null
+kubectl -n $FGNS label rolebinding "$FGC-grant" "identity.krateo.io/user=$FGC" >/dev/null
+kubectl -n $FGNS create configmap "$FGC-data" --from-literal=k=v >/dev/null
+kubectl -n $FGNS label configmap "$FGC-data" "identity.krateo.io/user=$FGC" >/dev/null
+
+for u in $FGU $FGC; do
+  kubectl apply -f - >/dev/null <<YAML
+apiVersion: identity.krateo.io/v1alpha1
+kind: UserLifecycle
+metadata:
+  name: $u
+spec:
+  username: $u
+  state: Active
+YAML
+done
+waitFor 30 sh -c "[ \"\$(kubectl get userlifecycle $FGU -o jsonpath='{.status.phase}')\" = Active ]" && pass "UserLifecycle $FGU is Active, nothing deleted" || fail "UserLifecycle $FGU never Active: '$(ul $FGU '{.status.phase}')'"
+expect "$(kubectl -n $FGNS get rolebinding/$FGU-grant -o name 2>/dev/null)" "rolebinding.rbac.authorization.k8s.io/$FGU-grant" "an Active user's RoleBinding is untouched"
+
+# Deprovision. Sample while waiting: every sample reads the phase first, then the objects (they
+# only ever disappear), so a Deprovisioned phase with any of the three still there is a violation.
+kubectl patch userlifecycle $FGU --type merge -p '{"spec":{"state":"Deactivated"}}' >/dev/null
+kubectl patch userlifecycle $FGC --type merge -p '{"spec":{"state":"Deactivated"}}' >/dev/null
+FGVIOL=0; FGSAMPLES=""; FGSEEN_WAIT=0
+fg_objs() { kubectl -n $FGNS get configmap/$FGU-data role/$FGU-role rolebinding/$FGU-grant -o name 2>/dev/null | wc -l | tr -d ' '; }
+for _ in $(seq 1 60); do
+  PH=$(ul $FGU '{.status.phase}'); RG=$(ul $FGU '{.status.remainingGrants}'); PD=$(ul $FGU '{.status.pendingDependentDeletions}')
+  N=$(fg_objs)
+  FGSAMPLES="$FGSAMPLES [$PH remaining=$RG pending=$PD objects=$N]"
+  [ "$PH" = Deprovisioned ] && [ "$N" != 0 ] && FGVIOL=$((FGVIOL+1))
+  RBTS=$(kubectl -n $FGNS get rolebinding $FGU-grant -o jsonpath='{.metadata.deletionTimestamp}' 2>/dev/null)
+  if [ -n "$RBTS" ] && [ "$PD" = 1 ]; then FGSEEN_WAIT=1; break; fi
+  sleep 2
+done
+echo "      samples while waiting for the cascade:$FGSAMPLES"
+[ "$FGSEEN_WAIT" = 1 ] && pass "the RoleBinding is terminating and status.pendingDependentDeletions is 1 while its Role is held" || fail "never saw the RoleBinding waiting on its dependents"
+# Garbage collection deletes the dependents right after the RoleBinding is marked: allow it a moment.
+waitFor 30 sh -c "! kubectl -n $FGNS get configmap $FGU-data >/dev/null 2>&1" && pass "the owned ConfigMap is gone (garbage collection, through the RoleBinding's foreground deletion)" || fail "the owned ConfigMap still exists"
+waitFor 30 sh -c "kubectl -n $FGNS get role $FGU-role -o jsonpath='{.metadata.deletionTimestamp}' | grep -q ." && pass "the owned Role is terminating, held by its finalizer" || fail "the owned Role was not marked for deletion"
+expect "$(kubectl -n $FGNS get rolebinding $FGU-grant -o jsonpath='{.metadata.finalizers}' 2>/dev/null)" '["foregroundDeletion"]' "the RoleBinding stays with the foregroundDeletion finalizer"
+expect "$(ul $FGU '{.status.remainingGrants}')" 1 "status.remainingGrants counts the RoleBinding that waits (1)"
+expect "$(ul $FGU '{.status.phase}')" Deprovisioning "the phase is Deprovisioning, not Deprovisioned, while the Role is held"
+expect "$(ul $FGU '{.status.conditions[?(@.type=="Ready")].reason}')" WaitingForDependents "the Ready reason is WaitingForDependents"
+case "$(ul $FGU '{.status.conditions[?(@.type=="Ready")].message}')" in *"RoleBinding $FGNS/$FGU-grant"*) pass "the Ready message names the RoleBinding $FGNS/$FGU-grant";; *) fail "the Ready message does not name the binding: $(ul $FGU '{.status.conditions[?(@.type=="Ready")].message}')";; esac
+# More reconcile passes (pollInterval 15s) with the dependent still held: the binding is not
+# force-removed and the phase does not move.
+sleep 40
+expect "$(kubectl -n $FGNS get rolebinding $FGU-grant -o jsonpath='{.metadata.finalizers}' 2>/dev/null)" '["foregroundDeletion"]' "after more reconcile passes the RoleBinding is still held (no finalizer was removed)"
+expect "$(ul $FGU '{.status.phase}')" Deprovisioning "still Deprovisioning after more passes"
+# Release the dependent: garbage collection finishes, the RoleBinding goes, then the phase moves.
+kubectl -n $FGNS patch role $FGU-role --type merge -p '{"metadata":{"finalizers":null}}' >/dev/null
+for _ in $(seq 1 60); do
+  PH=$(ul $FGU '{.status.phase}'); RG=$(ul $FGU '{.status.remainingGrants}'); N=$(fg_objs)
+  FGSAMPLES="$FGSAMPLES [$PH remaining=$RG objects=$N]"
+  [ "$PH" = Deprovisioned ] && [ "$N" != 0 ] && FGVIOL=$((FGVIOL+1))
+  [ "$PH" = Deprovisioned ] && break
+  sleep 2
+done
+echo "      samples after the release:$FGSAMPLES"
+expect "$(ul $FGU '{.status.phase}')" Deprovisioned "the phase is Deprovisioned once the dependent is released"
+expect "$(fg_objs)" 0 "the ConfigMap, the Role and the RoleBinding are all absent when it is"
+expect "$FGVIOL" 0 "Deprovisioned was never observed while any of the three existed"
+expect "$(ul $FGU '{.status.remainingGrants}')/$(ul $FGU '{.status.pendingDependentDeletions}')" "0/0" "remainingGrants and pendingDependentDeletions are 0"
+# Control: no ownerReference, so nothing but the RoleBinding was deleted.
+waitFor 60 sh -c "[ \"\$(kubectl get userlifecycle $FGC -o jsonpath='{.status.phase}')\" = Deprovisioned ]" && pass "control: $FGC is Deprovisioned" || fail "control: $FGC phase '$(ul $FGC '{.status.phase}')'"
+expect "$(kubectl -n $FGNS get rolebinding $FGC-grant -o name 2>/dev/null)" "" "control: the RoleBinding is deleted"
+expect "$(kubectl -n $FGNS get configmap $FGC-data -o name 2>/dev/null)" "configmap/$FGC-data" "control: the ConfigMap with no ownerReference still exists (the cascade is what removed the owned one)"
+# Clean up: the lifecycles (the controller releases them) and the namespace.
+kubectl delete userlifecycle $FGU $FGC --wait --timeout=120s >/dev/null 2>&1
+expect "$(kubectl get userlifecycle $FGU $FGC -o name 2>/dev/null)" "" "the test UserLifecycles are removed"
+kubectl delete ns $FGNS --wait=false >/dev/null 2>&1
+
+step "14c. a leaver whose username is not label-safe: the Bounded label form, vouched by the annotation, and a foreign object that is not deleted"
+# The adapter contract: the label identity.krateo.io/user carries usernames.Bounded(username, 56) when the plain
+# username is not a valid label value, and the annotation identity.krateo.io/username ALWAYS carries the exact
+# username. The controller selects with `in (plain, bounded)` and deletes an object carrying the hashed form only
+# when the annotation names this exact username. The hashed form below is derived here, independently of the
+# controller, from the frozen algorithm: the username with every character outside [a-z0-9-] replaced by '-',
+# cut to 42, then "--" and the first 12 hex digits of sha256(username).
+BU='e2e.fg.bounded@example.com'; BUL=e2e-fg-bounded; BNS=e2e-fgb
+BH=$(python3 -I -c 'import hashlib,re,sys; u=sys.argv[1]; print(re.sub("[^a-z0-9-]","-",u)[:42]+"--"+hashlib.sha256(u.encode()).hexdigest()[:12])' "$BU")
+kubectl create ns $BNS >/dev/null 2>&1
+expect "$(printf %s "$BH" | grep -Ec '^[a-z0-9][a-z0-9-]{0,40}[a-z0-9]--[0-9a-f]{12}$')" 1 "the username $BU has a hashed label form ($BH), and the plain username is not a valid label value"
+kubectl -n $BNS create rolebinding bounded-grant --clusterrole=view --user="$BU" >/dev/null
+kubectl -n $BNS label rolebinding bounded-grant "identity.krateo.io/user=$BH" >/dev/null
+kubectl -n $BNS annotate rolebinding bounded-grant "identity.krateo.io/username=$BU" >/dev/null
+BRBUID=$(kubectl -n $BNS get rolebinding bounded-grant -o jsonpath='{.metadata.uid}')
+printf '%s' "{\"apiVersion\":\"v1\",\"kind\":\"ConfigMap\",\"metadata\":{\"name\":\"bounded-data\",\"namespace\":\"$BNS\",\"ownerReferences\":[{\"apiVersion\":\"rbac.authorization.k8s.io/v1\",\"kind\":\"RoleBinding\",\"name\":\"bounded-grant\",\"uid\":\"$BRBUID\",\"blockOwnerDeletion\":true}]},\"data\":{\"k\":\"v\"}}" | kubectl create -f - >/dev/null
+# The control: the same Bounded label, but the annotation names someone else (a different username that collides).
+kubectl -n $BNS create rolebinding foreign-grant --clusterrole=view --user=someone.else >/dev/null
+kubectl -n $BNS label rolebinding foreign-grant "identity.krateo.io/user=$BH" >/dev/null
+kubectl -n $BNS annotate rolebinding foreign-grant "identity.krateo.io/username=someone.else@example.com" >/dev/null
+# spec.username takes any string: the CRD has no pattern on it.
+kubectl apply -f - >/dev/null <<YAML && pass "the CRD accepts the username $BU (no validation on spec.username)" || fail "the CRD rejected the username $BU"
+apiVersion: identity.krateo.io/v1alpha1
+kind: UserLifecycle
+metadata:
+  name: $BUL
+spec:
+  username: $BU
+  state: Deactivated
+YAML
+FGVIOL=0; FGSAMPLES=""
+bobjs() { kubectl -n $BNS get configmap/bounded-data rolebinding/bounded-grant -o name 2>/dev/null | wc -l | tr -d ' '; }
+for _ in $(seq 1 60); do
+  PH=$(ul $BUL '{.status.phase}'); N=$(bobjs)
+  FGSAMPLES="$FGSAMPLES [$PH remaining=$(ul $BUL '{.status.remainingGrants}') skipped=$(ul $BUL '{.status.skippedForeignMatches}') objects=$N]"
+  [ "$PH" = Deprovisioned ] && [ "$N" != 0 ] && FGVIOL=$((FGVIOL+1))
+  [ "$PH" = Deprovisioned ] && break
+  sleep 2
+done
+echo "      samples:$FGSAMPLES"
+expect "$(ul $BUL '{.status.phase}')" Deprovisioned "$BU is Deprovisioned"
+expect "$(bobjs)" 0 "the RoleBinding labelled with the Bounded form and annotated with the username is deleted, and the ConfigMap it owns went with it"
+expect "$FGVIOL" 0 "Deprovisioned was never observed while the RoleBinding or its ConfigMap existed"
+expect "$(ul $BUL '{.status.conditions[?(@.type=="Ready")].reason}')" Available "the username is label-safe through its Bounded form: no UsernameNotLabelSafe"
+# Control.
+expect "$(kubectl -n $BNS get rolebinding foreign-grant -o name 2>/dev/null)" "rolebinding.rbac.authorization.k8s.io/foreign-grant" "control: the RoleBinding with the same Bounded label and a different annotation survives"
+expect "$(ul $BUL '{.status.skippedForeignMatches}')" 1 "control: status.skippedForeignMatches is 1"
+case "$(ul $BUL '{.status.conditions[?(@.type=="Ready")].message}')" in *"RoleBinding $BNS/foreign-grant"*) pass "control: the Ready message names the skipped RoleBinding";; *) fail "control: the Ready message does not name it: $(ul $BUL '{.status.conditions[?(@.type=="Ready")].message}')";; esac
+waitFor 30 sh -c "kubectl get events -A --field-selector reason=ForeignLabelMatchSkipped -o name | grep -q ." && pass "control: a Warning event ForeignLabelMatchSkipped was emitted" || fail "control: no ForeignLabelMatchSkipped event"
+kubectl delete userlifecycle $BUL --wait --timeout=120s >/dev/null 2>&1
+kubectl delete ns $BNS --wait=false >/dev/null 2>&1
 
 if [ -n "${TENANT_POLICY:-}" ]; then
 step "15. the whole journey: request -> confirm -> username -> approval -> set password -> OIDC sign-in -> tenant"

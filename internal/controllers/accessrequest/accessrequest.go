@@ -154,19 +154,26 @@ func CacheByObject(namespace string) map[client.Object]cache.ByObject {
 	}
 }
 
-// PollIntervalHook shortens the poll to the next HubSpot retry, so that a
-// failed copy is retried on its backoff and not only on the next poll.
+// PollIntervalHook shortens the poll to the next HubSpot retry and to the next
+// backed-off re-check of a Conflict, so that each runs on its own backoff and
+// not only on the next poll.
 func PollIntervalHook(now func() time.Time) reconciler.PollIntervalHook {
 	return func(mg resource.Managed, poll time.Duration) time.Duration {
 		cr, ok := mg.(*accessrequestv1alpha1.AccessRequest)
-		if !ok || cr.Status.HubSpot == nil || cr.Status.HubSpot.NextAttemptAt == nil {
+		if !ok {
 			return poll
 		}
-		d := cr.Status.HubSpot.NextAttemptAt.Sub(now()) + time.Second
-		if d > 0 && d < poll {
-			return d
+		next := poll
+		if cr.Status.HubSpot != nil && cr.Status.HubSpot.NextAttemptAt != nil {
+			if d := cr.Status.HubSpot.NextAttemptAt.Sub(now()) + time.Second; d > 0 && d < next {
+				next = d
+			}
 		}
-		return poll
+		// The next backed-off re-check of a Conflict.
+		if d, ok := conflictResume(cr, now()); ok && d > 0 && d < next {
+			next = d
+		}
+		return next
 	}
 }
 
@@ -183,6 +190,7 @@ type connector struct {
 	now      func() time.Time
 	emails   *emailFailures
 	cap      *capWatch
+	jitter   func() float64 // nil: math/rand (tests fix it)
 
 	// newGateway, hubspot and names are replaced by tests.
 	newGateway func(idp.KeycloakOpts) idp.AccessGateway
@@ -241,6 +249,7 @@ func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconcile
 		cap:        c.cap,
 		tracer:     c.tracer,
 		now:        c.now,
+		jitter:     c.jitter,
 	}, nil
 }
 
@@ -300,6 +309,7 @@ type external struct {
 	now        func() time.Time
 	emails     *emailFailures
 	cap        *capWatch
+	jitter     func() float64
 
 	plan plan
 	// priorTrial is the choice Observe found to carry out first, or nil.
@@ -338,6 +348,7 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 	e.priorTrial = nil
 	now := e.now()
 	st := &cr.Status
+	st.RejectReason = ""
 
 	var ready commonv1.Condition
 	decision := cr.Spec.Decision
@@ -358,6 +369,7 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 	case decision == accessrequestv1alpha1.DecisionRejected:
 		attribute(cr, stamp, now)
 		st.Phase = accessrequestv1alpha1.PhaseRejected
+		st.RejectReason = cr.Spec.RejectReason
 		msg := "rejected; nothing was written to the identity provider"
 		if st.KeycloakUserID != "" {
 			msg = "rejected after an approval: the identity-provider user created then is kept (deprovision it with a UserLifecycle)"
@@ -385,6 +397,9 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 
 	default:
 		ready = notReady(accessrequestv1alpha1.ReasonAwaitingDecision, fmt.Sprintf("unknown decision %q", decision))
+	}
+	if st.Phase != accessrequestv1alpha1.PhaseConflict {
+		st.Conflict = nil
 	}
 	cr.SetConditions(ready)
 	e.duplicates(ctx, cr)
@@ -479,8 +494,7 @@ func (e *external) observeApproved(ctx context.Context, cr *accessrequestv1alpha
 			if st.Phase != accessrequestv1alpha1.PhaseConflict {
 				e.rec.Event(cr, plumbingevent.Warning(reasonUsernameTaken, actionCreateUser, errors.New(why)))
 			}
-			st.Phase = accessrequestv1alpha1.PhaseConflict
-			return notReady(accessrequestv1alpha1.ReasonUsernameTaken, why+"; nothing was written"), nil
+			return e.conflicted(cr, accessrequestv1alpha1.ReasonUsernameTaken, why+"; nothing was written", now), nil
 		}
 		// An expired trial of this name: the administrator's choice is carried
 		// out first, and without one nothing is created.
@@ -652,8 +666,7 @@ func (e *external) createUser(ctx context.Context, cr *accessrequestv1alpha1.Acc
 	e.emitIdP(ctx, cr, auditActionCreateUser, "post", w, err)
 	if errors.Is(err, idp.ErrUserExists) {
 		why := fmt.Sprintf("the identity provider answered 409: a user named %q exists", cr.Spec.Username)
-		cr.Status.Phase = accessrequestv1alpha1.PhaseConflict
-		cr.SetConditions(notReady(accessrequestv1alpha1.ReasonUsernameTaken, why+"; nothing was written"))
+		cr.SetConditions(e.conflicted(cr, accessrequestv1alpha1.ReasonUsernameTaken, why+"; nothing was written", e.now()))
 		e.rec.Event(cr, plumbingevent.Warning(reasonUsernameTaken, actionCreateUser, errors.New(why)))
 		return false, nil
 	}

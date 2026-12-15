@@ -1,0 +1,59 @@
+# A Conflict (an approved request whose username is taken) is re-checked with bounded exponential
+# backoff and jitter; the bounds are values.
+suite: accessRequest conflict retry
+templates:
+  - templates/deployment.yaml
+release:
+  name: il
+  namespace: krateo-system
+set:
+  accessRequest:
+    enabled: true
+    authn: {usernameCheckCRDVerified: true}
+    keycloak: {url: "https://kc.example.com", realm: krateo, issuer: "https://kc.example.com/realms/krateo", clientId: il, clientSecretRef: {name: kc, key: secret}}
+    confirmation: {linkBaseUrl: "https://cmp.example.com/request-access/confirm"}
+    smtp: {mailbox: noreply@example.com, tenantId: tenant, clientId: app}
+tests:
+  - it: defaults to 30s doubling up to 10m, 8 attempts
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_AR_CONFLICT_RETRY_BASE, value: "30s"}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_AR_CONFLICT_RETRY_MAX, value: "10m"}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_AR_CONFLICT_RETRY_ATTEMPTS, value: "8"}
+
+  - it: takes its own bounds
+    set:
+      accessRequest.conflictRetry: {backoffBase: 5s, backoffMax: 1m, maxAttempts: 3}
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_AR_CONFLICT_RETRY_BASE, value: "5s"}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_AR_CONFLICT_RETRY_MAX, value: "1m"}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_AR_CONFLICT_RETRY_ATTEMPTS, value: "3"}
+
+  - it: refuses zero attempts (schema)
+    set:
+      accessRequest.conflictRetry.maxAttempts: 0
+    asserts:
+      - failedTemplate: {}
+
+  - it: refuses a duration that is not one (schema)
+    set:
+      accessRequest.conflictRetry.backoffBase: soon
+    asserts:
+      - failedTemplate: {}
+
+  - it: refuses an unknown key (schema)
+    set:
+      accessRequest.conflictRetry.forever: true
+    asserts:
+      - failedTemplate: {}
