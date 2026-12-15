@@ -2,6 +2,45 @@
   "$schema": "https://json-schema.org/draft-07/schema#",
   "type": "object",
   "additionalProperties": false,
+  "definitions": {
+    "labelSelector": {
+      "type": "object",
+      "description": "meta.k8s.io/v1 LabelSelector.",
+      "additionalProperties": false,
+      "properties": {
+        "matchLabels": {
+          "type": "object",
+          "additionalProperties": {"type": "string"}
+        },
+        "matchExpressions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["key", "operator"],
+            "properties": {
+              "key": {"type": "string", "minLength": 1},
+              "operator": {"enum": ["In", "NotIn", "Exists", "DoesNotExist"]},
+              "values": {
+                "type": "array",
+                "items": {"type": "string"}
+              }
+            },
+            "allOf": [
+              {
+                "if": {"properties": {"operator": {"enum": ["In", "NotIn"]}}},
+                "then": {"required": ["values"], "properties": {"values": {"minItems": 1}}}
+              },
+              {
+                "if": {"properties": {"operator": {"enum": ["Exists", "DoesNotExist"]}}},
+                "then": {"properties": {"values": {"maxItems": 0}}}
+              }
+            ]
+          }
+        }
+      }
+    }
+  },
   "properties": {
     "global": {
       "type": "object",
@@ -470,7 +509,37 @@
                 "enabled": {"type": "boolean"},
                 "extraFrom": {
                   "type": "array",
-                  "items": {"type": "object"}
+                  "description": "Further ingress peers (networking.k8s.io/v1 NetworkPolicyPeer), appended to the gateway peer. A peer sets ipBlock alone, or namespaceSelector and/or podSelector, as the Kubernetes API requires.",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "minProperties": 1,
+                    "properties": {
+                      "ipBlock": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["cidr"],
+                        "properties": {
+                          "cidr": {"type": "string", "minLength": 1},
+                          "except": {
+                            "type": "array",
+                            "items": {"type": "string"}
+                          }
+                        }
+                      },
+                      "namespaceSelector": {"$ref": "#/definitions/labelSelector"},
+                      "podSelector": {"$ref": "#/definitions/labelSelector"}
+                    },
+                    "if": {"required": ["ipBlock"]},
+                    "then": {
+                      "not": {
+                        "anyOf": [
+                          {"required": ["namespaceSelector"]},
+                          {"required": ["podSelector"]}
+                        ]
+                      }
+                    }
+                  }
                 }
               }
             },
