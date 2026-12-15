@@ -57,7 +57,7 @@ jobs:
         include:
           - arm: fresh
             from: ""
-            min_pass: "318"
+            min_pass: "473"
           - arm: upgrade
             from: "0.8.1"
             min_pass: "113"
