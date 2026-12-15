@@ -269,6 +269,10 @@ spec:
       expression: "request.operation != 'DELETE' && has(object.spec.priorTrialChoice) ? object.spec.priorTrialChoice : ''"
     - name: oldChoice
       expression: "request.operation in ['UPDATE', 'DELETE'] && has(oldObject.spec.priorTrialChoice) ? oldObject.spec.priorTrialChoice : ''"
+    - name: reason
+      expression: "request.operation != 'DELETE' && has(object.spec.rejectReason) ? object.spec.rejectReason : ''"
+    - name: oldReason
+      expression: "request.operation in ['UPDATE', 'DELETE'] && has(oldObject.spec.rejectReason) ? oldObject.spec.rejectReason : ''"
     - name: decisionChanged
       expression: "variables.decision != variables.oldDecision || variables.choice != variables.oldChoice"
     - name: isDecider
@@ -295,6 +299,17 @@ spec:
         request.operation != 'UPDATE' || variables.decisionChanged ||
         (variables.by == variables.oldBy && variables.value == variables.oldValue)
       message: "access.krateo.io/decided-by and decided-value change only with the decision (or its spec.priorTrialChoice)"
+    # spec.rejectReason is part of a rejection: never filed, empty unless the decision is Rejected, and it
+    # changes only in the update that changes spec.decision (set by a decider with the rejection; cleared
+    # with a decision that moves away from it).
+    - expression: "request.operation != 'CREATE' || variables.reason == ''"
+      message: "an AccessRequest is filed without spec.rejectReason"
+    - expression: "variables.decision == 'Rejected' || variables.reason == ''"
+      message: "spec.rejectReason is set only while spec.decision is Rejected"
+    - expression: >-
+        request.operation != 'UPDATE' || variables.reason == variables.oldReason ||
+        (variables.decision != variables.oldDecision && (variables.reason == '' || variables.isDecider))
+      message: "spec.rejectReason changes only in the update that changes spec.decision, and is set only by a member of the decider groups or a listed decider"
 {{- if or .deciders.groups .deciders.users }}
     # A decider deletes only a Rejected request (Reopen / Delete): deleting a Pending one would be a silent
     # rejection that skips the decided-by audit, and deleting an Approved one would erase the approval record
@@ -319,8 +334,8 @@ rules:
     resources: ["accessrequests"{{ if (($.Values.agentClientRequests).enabled) }}, "agentclientrequests"{{ end }}]
     verbs: ["get", "list", "watch", "patch", "update"]
   # delete on accessrequests ONLY (not agentclientrequests): the page's Reopen / Delete actions.
-  # Neither policy above matches DELETE (they match CREATE/UPDATE), and the installer's gated
-  # action matches update/patch, so a plain delete by a decider is not gated.
+  # The decided-by policy above matches DELETE and refuses a decider's delete of anything but a
+  # Rejected request; the installer's gated action still matches update/patch only.
   - apiGroups: ["identity.krateo.io"]
     resources: ["accessrequests"]
     verbs: ["delete"]
@@ -345,6 +360,8 @@ rules:
       - alerts
       - inputs
       - segmenteds
+      # The Reject action's Form (where the reason is typed).
+      - forms
       {{- if (($.Values.agentClientRequests).enabled) }}
       # The page's Agent clients tab (Tabs widget) exists only with agent client requests on.
       - tabs

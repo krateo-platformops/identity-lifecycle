@@ -170,7 +170,12 @@ uexpect "$(jq -r 'select(.name == "userlifecycles.identity.krateo.io") | .versio
   "the new optional status.pendingDependentDeletions is served by the UserLifecycle CRD"
 jq -S 'if .name == "userlifecycles.identity.krateo.io" then del(.versions[].schema.openAPIV3Schema.properties.status.properties.pendingDependentDeletions) else . end' "$CRD_AFTER" > "$CRD_AFTER.cmp" && mv "$CRD_AFTER.cmp" "$CRD_AFTER"
 uexpect "$(jq -s 'length' "$CRD_AFTER")" 7 "seven identity.krateo.io CRDs after the upgrade"
-if diff -u "$CRD_BEFORE" "$CRD_AFTER" > "$W/crds.diff"; then upass "the CRDs' served schemas are identical across the upgrade (diff empty)"; echo "      CRD DIFF: (empty)"
+# The one intended change of this tree's CRDs is additive: spec.rejectReason, status.rejectReason and status.conflict on AccessRequest.
+# Both must be there after the upgrade; with them removed, the served schemas must be identical to before.
+ADDED='.versions[].schema.openAPIV3Schema.properties as $p | [($p.spec.properties.rejectReason != null), ($p.status.properties.rejectReason != null), ($p.status.properties.conflict != null)] | all'
+uexpect "$(jq -r "select(.name == \"accessrequests.identity.krateo.io\") | $ADDED" "$CRD_AFTER")" true "the AccessRequest CRD gained spec.rejectReason, status.rejectReason and status.conflict"
+jq -S 'if .name == "accessrequests.identity.krateo.io" then del(.versions[].schema.openAPIV3Schema.properties.spec.properties.rejectReason, .versions[].schema.openAPIV3Schema.properties.status.properties.rejectReason, .versions[].schema.openAPIV3Schema.properties.status.properties.conflict) else . end' "$CRD_AFTER" > "$W/crds-after-stripped.json"
+if diff -u "$CRD_BEFORE" "$W/crds-after-stripped.json" > "$W/crds.diff"; then upass "the CRDs' served schemas are identical across the upgrade, bar the three added fields (diff empty)"; echo "      CRD DIFF: (empty)"
 else ufail "the CRDs changed across the upgrade"; echo "      CRD DIFF:"; sed 's/^/      /' "$W/crds.diff"; fi
 
 step "U5. this tree's behaviour on the pre-upgrade objects"

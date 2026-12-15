@@ -1,0 +1,120 @@
+# AccessRequest: rejection reason, Conflict retry, deletion
+
+How the AccessRequest controller treats three situations a decider meets. The setting names are
+the chart values under `accessRequest` (see the README for the full list).
+
+## The reject reason
+
+A decider may give a reason with a rejection: `spec.rejectReason`, an optional plain-text string of
+at most 500 characters. It is part of the decision:
+
+```sh
+kubectl -n $NS patch accessrequest <name> --type merge \
+  -p '{"spec":{"decision":"Rejected","rejectReason":"outside the supported regions"}}'
+```
+
+The decided-by validating policy admits it only when ALL of these hold; otherwise the update is
+refused with a message naming `spec.rejectReason`:
+
+| Rule | Refused example |
+|---|---|
+| A request is never filed with a reason | a create carrying `rejectReason` |
+| It exists only while `spec.decision` is `Rejected` (empty for `Pending` and `Approved`) | approving with a reason; approving a rejected request without clearing it |
+| It is set only in the same update that changes the decision, and only by a decider (a member of `accessRequest.deciders`, never a ServiceAccount) | adding or editing a reason on a request that is already `Rejected`; a non-decider |
+| It changes afterwards only with a decision change | an edit that leaves the decision as it is |
+
+To change a reason, change the decision (for example reject again after reopening); to take it
+back, change the decision away from `Rejected` and clear the reason in that update.
+
+The controller copies it to `status.rejectReason` while the request is `Rejected` and the decision
+is attributed (stamped), so a client shows it where it shows Decided; an unattributed rejection is
+not acted on and shows no reason.
+
+**Not sent to the requester.** A rejected request gets no email (documented behaviour), so the reason is shown to deciders in the portal and never reaches the requester. An optional rejection email, mentioned in the issue, is intentionally not implemented.
+
+## The Conflict state and its retry
+
+**What it is.** An approved request is a `Conflict` (`status.phase`) when its username is not
+available: an identity-provider user already holds it, authn's username check says so, or the
+create answered `409` because the name was taken in between. Nothing is written, and Ready is
+False with reason `UsernameTaken` and the cause in its message.
+
+**Why it was not retried properly.** A Conflict was never terminal in code: every reconcile
+re-checks the name live. But the re-check only came with the regular poll (`controller.pollInterval`,
+default 3m), at that one fixed pace for ever, with nothing in the status saying that it was being
+retried, how often, or that it had stopped being worth watching. The only signal was a single Event
+at the first Conflict.
+
+**What it does now.** The re-check is paced by a bounded exponential backoff with jitter, through
+the reconciler's own requeue (the poll-interval hook), so no goroutine is involved:
+
+| Value (`accessRequest.conflictRetry`) | Default | Meaning |
+|---|---|---|
+| `backoffBase` | `30s` | the first delay; each attempt doubles it |
+| `backoffMax` | `10m` | the delay never exceeds it |
+| `maxAttempts` | `8` | the re-checks counted before giving up the fast retries |
+
+Each delay is a random point in the upper half of its backoff, so requests that conflicted together
+do not re-check together. An attempt is counted only when its delay is due: an extra reconcile (a
+watch event) neither spends one nor moves the next. The checks stay live reads of the identity
+provider and authn, never the cache; the backoff paces them and decides nothing.
+
+While attempts remain, Ready keeps reason `UsernameTaken` and its message ends with
+`re-check n of N, next at <time>`. The status shows the state:
+
+```yaml
+status:
+  phase: Conflict
+  conflict:
+    attempts: 3          # re-checks counted so far
+    maxAttempts: 8
+    nextAttemptAt: "..." # the next backed-off re-check; absent once exhausted
+    exhaustedAt: "..."   # set when the attempts ran out
+```
+
+**Exhausted.** When the last attempt finds the name still taken, the request says so and stays
+there, visibly:
+
+- Ready is False with reason **`ConflictRetriesExhausted`** (the message names the last cause);
+- `status.conflict.exhaustedAt` is set and `nextAttemptAt` is cleared;
+- one Warning Event with reason `ConflictRetriesExhausted` is recorded;
+- `status.phase` stays `Conflict`.
+
+Exhausted ends the backed-off retries, not the checking: the regular poll still re-checks, so a
+name that is freed later provisions the request on its own, and `status.conflict` is then removed.
+A username the rules refuse (`InvalidUsername`) can never become valid, so it is a Conflict that is
+not retried and has no `status.conflict`.
+
+## Deleting a request
+
+A decider has `delete` on `accessrequests` (the deciders Role grants it when `accessRequest.deciders`
+is set), and the decided-by policy lets a decider delete **only a Rejected request** (reopen or
+remove it): a Pending or an Approved request is decided, not deleted. What deleting does and does not
+do (the controller treats any deletion the same way, whoever makes it):
+
+**It does:**
+
+- remove the request and its status. The controller's finalizer is released without any external
+  call: on deletion Observe reports no external resource, so the runtime removes the finalizer and
+  the object goes. Nothing is looked up, written, emailed or copied (not to Keycloak, authn,
+  HubSpot or the mail server).
+- free the email address. The one-request-per-address guard is the request's own name, derived from
+  the address (`ar-<first 32 hex of sha256(lowercased email)>`): the submission reconciler reads it
+  live (uncached) and drops a submission while it exists. Once it is gone, the same address can
+  submit and confirm again, and a new `Pending` request is filed. This is how a rejected request
+  is reopened.
+
+**It does not:**
+
+- delete the Keycloak user, remove it from its group, or revoke a credential. A user created by an
+  approval stays; deprovision it with a `UserLifecycle`. If the address had been approved, a new
+  request for the same username is a `Conflict` on that user (the controller never adopts a user
+  that this request did not create).
+- send any email, to the requester or anyone else.
+- change the HubSpot contact, if the copy is on: it keeps the last access value it was given.
+- keep the decision's record: afterwards the rejection or approval survives only in your
+  apiserver audit log and, where it is on, HubSpot.
+
+These are proven by tests: an Approved and a Rejected request deleted make no call to any service
+and lose only the finalizer (`internal/controllers/accessrequest/deletion_test.go`), and the freed
+address files again. `hack/e2e-accessrequest.sh` checks the same on a cluster.

@@ -205,6 +205,9 @@ func TestCRDRules(t *testing.T) {
 		{"choice removed once set", with("decision", "Approved"), with("decision", "Approved", "priorTrialChoice", "newTrial"), "cannot be changed or removed"},
 		{"choice kept when the approval is withdrawn to Rejected", with("decision", "Rejected", "priorTrialChoice", "newTrial"), with("decision", "Approved", "priorTrialChoice", "newTrial"), ""},
 		{"choice with an unchanged choice and another field", with("decision", "Approved", "priorTrialChoice", "newTrial", "company", "X"), with("decision", "Approved", "priorTrialChoice", "newTrial"), "only spec.decision may change"},
+		{"reject with a reason", with("decision", "Rejected", "rejectReason", "outside the supported regions"), spec(), ""},
+		{"a 500-character reason", with("decision", "Rejected", "rejectReason", strings.Repeat("x", 500)), spec(), ""},
+		{"a reason is not a change to another field", with("decision", "Rejected", "rejectReason", "r", "company", "X"), spec(), "only spec.decision may change"},
 		{"newsletter false = absent", with("consentNewsletter", false), spec(), ""},
 		{"contact changed", with("source", "agentiko.eu", "hubspotContactId", "2"), with("source", "agentiko.eu", "hubspotContactId", "1"), "only spec.decision may change"},
 	}
@@ -271,5 +274,23 @@ func TestCRDPriorTrialChoiceEnum(t *testing.T) {
 	}
 	if errs := apiservervalidation.ValidateCustomResource(field.NewPath(""), obj(spec()), v); len(errs) > 0 {
 		t.Errorf("a request without a choice must stay valid: %v", errs.ToAggregate())
+	}
+}
+
+// The reason is plain text of at most 500 characters: the schema says so
+// (the CEL harness above does not evaluate schema keywords).
+func TestRejectReasonSchema(t *testing.T) {
+	_, s := loadCRD(t)
+	p, ok := s.Properties["spec"].Properties["rejectReason"]
+	if !ok {
+		t.Fatal("spec.rejectReason is missing from the CRD")
+	}
+	if p.Type != "string" || p.ValueValidation == nil || p.ValueValidation.MaxLength == nil || *p.ValueValidation.MaxLength != 500 {
+		t.Fatalf("want a string with maxLength 500, got %+v", p)
+	}
+	for _, r := range s.Properties["spec"].ValueValidation.Required {
+		if r == "rejectReason" {
+			t.Fatal("spec.rejectReason is optional")
+		}
 	}
 }

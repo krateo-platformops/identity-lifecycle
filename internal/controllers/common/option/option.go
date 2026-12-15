@@ -132,6 +132,17 @@ type AccessRequestOptions struct {
 
 	// PriorTrial is nil when the prior-trial check is off (no trial-reaper).
 	PriorTrial *PriorTrialOptions
+
+	// ConflictRetry bounds the re-checks of a Conflict.
+	ConflictRetry ConflictRetryOptions
+}
+
+// ConflictRetryOptions bound the re-checks of a Conflict: delays double from
+// BackoffBase up to BackoffMax, with jitter, for at most MaxAttempts checks.
+type ConflictRetryOptions struct {
+	BackoffBase time.Duration
+	BackoffMax  time.Duration
+	MaxAttempts int64
 }
 
 // PriorTrialOptions name the two ConfigMaps of the trial-reaper that an
