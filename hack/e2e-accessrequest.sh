@@ -1112,6 +1112,10 @@ waitFor 30 sh -c "[ \"\$(kubectl -n $NS get resourcequota $SQ -o jsonpath='{.sta
 expect "$(post "$(body capped@e2e.example.invalid)")" 503 "the intake answers 503 at the submissions cap"
 kubectl -n $NS patch resourcequota $SQ --type merge -p '{"spec":{"hard":{"count/accessrequestsubmissions.identity.krateo.io":"2000"}}}' >/dev/null
 QN=identity-lifecycle-access-requests
+# The quota's usage lags deletions (the quota controller replenishes asynchronously): cap it at the settled
+# count, or the cap is set above the stored requests and never fills.
+waitFor 90 sh -c "[ \"\$(kubectl -n $NS get resourcequota $QN -o jsonpath='{.status.used.count/accessrequests\\.identity\\.krateo\\.io}')\" = \"\$(kubectl -n $NS get accessrequests -o name | wc -l | tr -d ' ')\" ]" \
+  || fail "the requests quota usage did not settle before the cap"
 USED=$(kubectl -n $NS get resourcequota $QN -o jsonpath='{.status.used.count/accessrequests\.identity\.krateo\.io}')
 kubectl -n $NS patch resourcequota $QN --type merge -p "{\"spec\":{\"hard\":{\"count/accessrequests.identity.krateo.io\":\"$USED\"}}}" >/dev/null
 pf krateo-system svc/identity-lifecycle-intake-metrics 19090 9090
