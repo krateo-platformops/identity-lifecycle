@@ -508,8 +508,7 @@ accessRequest:
 EOF
 # The upgrade arm's fixtures must outlive the upgrade: its confirmation link is checked after it.
 [ -z "${UPGRADE_FROM:-}" ] || sed -i.bak 's/^    ttl: 4m$/    ttl: 30m/' "$W/values.yaml"
-# The released chart's values schema is closed: it refuses accessRequest.conflictRetry (new in this tree).
-# The upgrade arm never reaches step 10b0 that uses it.
+# The upgrade arm never reaches step 10b0 that uses accessRequest.conflictRetry.
 [ -z "${UPGRADE_FROM:-}" ] || sed -i.bak '/^  conflictRetry: /d' "$W/values.yaml"
 # The render gate, against the cluster (helm looks the CRD up). Its negative arm: an authn
 # mapping CRD without spec.usernameCheck (as an authn before the check serves it) fails the
@@ -553,11 +552,17 @@ expect "$(curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/j
 IL_CHART="$W/identity-lifecycle"; IL_ARGS=()
 [ -z "${UPGRADE_FROM:-}" ] || { IL_CHART=oci://ghcr.io/krateo-platformops/charts/identity-lifecycle
   IL_ARGS=(--version "$UPGRADE_FROM" --set image.repository=ghcr.io/krateo-platformops/identity-lifecycle --set "image.tag=$UPGRADE_FROM@$UPGRADE_FROM_IMAGE_DIGEST"); }
-# The released chart's values schema is closed and does not know this tree's resend keys: the release
-# under upgrade is installed without them (the upgrade then applies the full values file).
+# The released chart's values schema is closed and may predate keys of this tree: the release under upgrade
+# is installed from the full values file reduced to the keys that chart's own values.schema.json declares
+# (hack/values-for-schema.sh; any start version, no per-version file), the upgrade then applies the full one.
 INSTALL_VALUES="$W/values.yaml"
 if [ -n "${UPGRADE_FROM:-}" ]; then
-  grep -vE '^ +(resendInterval|resendRatePerMinute|resendBurst|resendGlobalRatePerMinute):|^ +# The resend' "$W/values.yaml" > "$W/values-released.yaml"
+  mkdir -p "$W/start-chart"
+  helm pull "$IL_CHART" --version "$UPGRADE_FROM" --untar --untardir "$W/start-chart" > /dev/null
+  "$ROOT/hack/values-for-schema.sh" "$W/values.yaml" "$W/start-chart/identity-lifecycle/values.schema.json" > "$W/values-released.yaml" 2> "$W/values-released.log" \
+    && pass "the starting values for $UPGRADE_FROM: $(grep -c '^KEPT' "$W/values-released.log") keys kept, $(grep -c '^DROPPED' "$W/values-released.log") dropped (not in its schema)" \
+    || { fail "starting values for $UPGRADE_FROM"; cat "$W/values-released.log"; exit 1; }
+  grep '^DROPPED' "$W/values-released.log" | sed 's/^/      /'
   INSTALL_VALUES="$W/values-released.yaml"
 fi
 helm install il "$IL_CHART" ${IL_ARGS[@]+"${IL_ARGS[@]}"} -n krateo-system -f "$INSTALL_VALUES" --wait --timeout 5m > "$W/il.log" 2>&1 \
