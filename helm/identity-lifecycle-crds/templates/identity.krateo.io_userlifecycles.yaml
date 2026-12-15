@@ -279,6 +279,15 @@ spec:
                   identityProvider hook is configured (backward compatible); check
                   `sessionsRevocation` to tell `Revoked` apart from `Skipped`.
                 type: boolean
+              skippedForeignMatches:
+                description: |-
+                  SkippedForeignMatches: objects (RoleBindings, ClusterRoleBindings,
+                  identity custom resources) whose identity.krateo.io/user label carries
+                  the hashed form of this username but whose identity.krateo.io/username
+                  annotation is missing or names someone else. They are never deleted and
+                  are not counted in remainingGrants; each is reported once by a Warning
+                  event. Zero when there are none.
+                type: integer
             type: object
         required:
         - spec

@@ -50,6 +50,16 @@ const (
 // delete by this label.
 const UserLabel = "identity.krateo.io/user"
 
+// UsernameAnnotation is the annotation adapters always put, with the exact
+// username, on every object they label. It is required to delete an object
+// whose label carries the hashed (usernames.Bounded) form of the username: the
+// hash is 48 bits, so a match on the label alone is not proof of the person.
+const UsernameAnnotation = "identity.krateo.io/username"
+
+// BoundedLabelMaxLen is the maxLen the label value is bounded to (plumbing's
+// usernames.Bounded). It is a constant inside Bounded's limits.
+const BoundedLabelMaxLen = 56
+
 // An IdentityResourceRef identifies a kind of downstream identity custom
 // resource (typically owned by a service adapter/KOG provider) that must be
 // deleted when the user is deactivated. Instances are matched by the
@@ -152,6 +162,15 @@ type UserLifecycleStatus struct {
 	// reason WaitingForDependents and names the bindings.
 	// +optional
 	PendingDependentDeletions *int `json:"pendingDependentDeletions,omitempty"`
+
+	// SkippedForeignMatches: objects (RoleBindings, ClusterRoleBindings,
+	// identity custom resources) whose identity.krateo.io/user label carries
+	// the hashed form of this username but whose identity.krateo.io/username
+	// annotation is missing or names someone else. They are never deleted and
+	// are not counted in remainingGrants; each is reported once by a Warning
+	// event. Zero when there are none.
+	// +optional
+	SkippedForeignMatches *int `json:"skippedForeignMatches,omitempty"`
 
 	// RemainingClientGrants: clients of the identity provider that still hold
 	// the user's consent or an offline session (agents, IDEs). Each is revoked

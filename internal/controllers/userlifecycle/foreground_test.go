@@ -266,7 +266,7 @@ func TestStuckBindingWarnsOnce(t *testing.T) {
 }
 
 func TestLabelUnsafeUsernameIsVisibleAndSubjectMatchesStillProcessed(t *testing.T) {
-	const email = "mario.rossi@example.com"
+	const email = "_mario.rossi"
 	bySubject := &rbacv1.RoleBinding{
 		ObjectMeta: metav1.ObjectMeta{Name: "by-subject", Namespace: "apps", UID: "uid-s"},
 		Subjects:   []rbacv1.Subject{{Kind: rbacv1.UserKind, Name: email}},
@@ -288,9 +288,9 @@ func TestLabelUnsafeUsernameIsVisibleAndSubjectMatchesStillProcessed(t *testing.
 		username   string
 		namespaces []string
 	}{
-		{"at-sign, cluster-wide", email, nil},
-		{"at-sign, target namespaces", email, []string{"apps"}},
-		{"over 63 characters", strings.Repeat("a", 64), nil},
+		{"leading underscore, cluster-wide", email, nil},
+		{"leading underscore, target namespaces", email, []string{"apps"}},
+		{"64 uppercase characters, neither form valid", strings.Repeat("A", 64), nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b, c := bySubject.DeepCopy(), crb.DeepCopy()

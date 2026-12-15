@@ -149,6 +149,11 @@ func (in *UserLifecycleStatus) DeepCopyInto(out *UserLifecycleStatus) {
 		*out = new(int)
 		**out = **in
 	}
+	if in.SkippedForeignMatches != nil {
+		in, out := &in.SkippedForeignMatches, &out.SkippedForeignMatches
+		*out = new(int)
+		**out = **in
+	}
 	if in.RemainingClientGrants != nil {
 		in, out := &in.RemainingClientGrants, &out.RemainingClientGrants
 		*out = new(int)
