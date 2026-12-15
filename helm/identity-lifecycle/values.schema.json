@@ -36,8 +36,8 @@
         "leaderElection": { "type": "boolean" },
         "foregroundDeletionWarnAfter": {
           "type": "string",
-          "pattern": "^[0-9]+(\\.[0-9]+)?(ns|us|ms|s|m|h)([0-9]+(\\.[0-9]+)?(ns|us|ms|s|m|h))*$",
-          "description": "A Go duration. How long a RoleBinding or ClusterRoleBinding of a deactivated user may wait on its dependents (foreground deletion) before one Warning event names it."
+          "pattern": "^([0-9]+(\\.[0-9]+)?(h|m|s))+$",
+          "description": "A Go duration in h, m and s. How long a RoleBinding or ClusterRoleBinding of a deactivated user may wait on its dependents (foreground deletion) before one Warning event names it."
         }
       }
     },

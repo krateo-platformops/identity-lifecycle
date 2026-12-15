@@ -162,7 +162,7 @@ for f in pend appr rej conf; do
 done
 uexpect "$(kcusers upgappr)/$(kcuser upgappr)" "1/$UID_KC" "the Approved request's Keycloak user still exists, the same one"
 CRD_AFTER="$W/crds-after.json"; crd_shapes > "$CRD_AFTER"
-# Optional status fields added to a CRD since $UPGRADE_FROM, the only change allowed: each is checked present in the
+# Optional status fields added to a CRD since $UPGRADE_FROM (with the AccessRequest additions below, the only changes allowed): each is checked present in the
 # served schema (positive control), then removed from the after-shape, so any other change, and a removal, still
 # fails the diff below. Drop an entry once a release that has it is the one under upgrade.
 #   userlifecycles .status.pendingDependentDeletions (foreground deletion of a user's bindings)
