@@ -273,6 +273,11 @@ for g in org-a org-b il-flat tenants dup1 dup2; do [ "$(mk_group $g)" = 201 ] ||
 for g in "dev /org-a" "dev /org-b" "il-sub /tenants" "dup /dup1" "dup /dup2"; do set -- $g; [ "$(mk_group "$1" "$2")" = 201 ] || fatal "cannot create group $2/$1"; done
 [ -n "$(gid_by_path /org-a/dev)" ] && [ -n "$(gid_by_path /org-b/dev)" ] && [ "$(gid_by_path /org-a/dev)" != "$(gid_by_path /org-b/dev)" ] \
   && pass "fixtures: /org-a/dev and /org-b/dev are two groups of the same name" || fatal "the two dev groups are not two groups"
+# Diagnostic (informational): how this Keycloak answers group-by-path for a nested path, the way the KOG's RESTActions build it
+# (the segments joined by "/", and with the slash percent-encoded), so a failure of a nested path can be told from a Keycloak answer.
+for q in "org-a/dev" "org-a%2Fdev" "org-a/no-such"; do
+  echo "INFO  KC group-by-path/$q -> HTTP $(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $(admin_token)" "$LOCAL/admin/realms/$REALM/group-by-path/$q")"
+done
 [ -z "$(gid_by_path /org-a/no-such)" ] && pass "negative control: a path that was never created is not found by the same read" || fail "the group read finds a path that does not exist"
 [ "$(held il-alice)" = '[]' ] && pass "precondition: il-alice holds no group" || fail "il-alice holds groups before the test: $(held il-alice)"
 
