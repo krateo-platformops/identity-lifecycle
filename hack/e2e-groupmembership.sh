@@ -72,7 +72,7 @@ SAMPLER_PID=
 diagnose() {
   kc get pods -A -o wide > "$OUT/final-pods.txt" 2>&1
   kc -n $NS get restdefinition,$KM,$GM,userlifecycles.identity.krateo.io -o yaml 2>&1 | sed -E 's/(password|secret)[^ ]*: .*/\1: [redacted]/I' > "$OUT/crs.yaml"
-  kc -n $NS logs deploy/identity-lifecycle --tail=-1 > "$OUT/il.log" 2>&1
+  kc -n $NS logs deploy/identity-lifecycle-controller --tail=-1 > "$OUT/il.log" 2>&1
   for d in $(kc -n $NS get deploy -o name 2>/dev/null | grep -E -- '-usergroupmembership-controller$'); do
     kc -n $NS logs "$d" --tail=-1 > "$OUT/log-$(basename "$d").txt" 2>&1
   done
@@ -449,7 +449,7 @@ gm_phase() { gm_field "$1" .status.phase "${2:-$NS}"; }
 gm_gone() { [ -z "$(kc -n "${2:-$NS}" get $GM "$1" -o name 2>/dev/null)" ]; }
 kog_gone() { [ -z "$(kc -n "${2:-$NS}" get $KM "$1" -o name 2>/dev/null)" ]; }
 phase_is() { [ "$(gm_phase "$1" "${3:-$NS}")" = "$2" ]; }
-il_ready() { [ "$(kc -n $NS get deploy identity-lifecycle -o jsonpath='{.status.readyReplicas}' 2>/dev/null)" = 1 ]; }
+il_ready() { [ "$(kc -n $NS get deploy identity-lifecycle-controller -o jsonpath='{.status.readyReplicas}' 2>/dev/null)" = 1 ]; }
 
 if [ "$ARM" = upgrade ]; then
   # -------------------------------------------------------------------------------------------------------------
@@ -459,7 +459,7 @@ if [ "$ARM" = upgrade ]; then
   helm_values_common > $W/old-values.yaml
   helm install il oci://ghcr.io/krateo-platformops/charts/identity-lifecycle --version "$UPGRADE_FROM" -n $NS -f $W/old-values.yaml --wait --timeout 5m > $W/uil.log 2>&1 \
     && pass "identity-lifecycle $UPGRADE_FROM (it writes memberships itself)" || fatal "released app chart: $(tail -3 $W/uil.log)"
-  expect "$(kc -n $NS get deploy identity-lifecycle -o jsonpath='{.spec.template.spec.containers[0].image}')" "ghcr.io/krateo-platformops/identity-lifecycle:$UPGRADE_FROM" "control: the released image runs"
+  expect "$(kc -n $NS get deploy identity-lifecycle-controller -o jsonpath='{.spec.template.spec.containers[0].image}')" "ghcr.io/krateo-platformops/identity-lifecycle:$UPGRADE_FROM" "control: the released image runs"
   # the three kinds of object a release before paths could hold: a top-level bare name, a bare name of a subgroup, and a second member
   gm_yaml up-flat $NS il-alice il-flat | kc apply -f - >/dev/null
   gm_yaml up-sub $NS il-bob il-sub | kc apply -f - >/dev/null
@@ -507,7 +507,7 @@ SAMPLER
   helm upgrade il-crds "$W/identity-lifecycle-crds" -n $NS --wait --timeout 5m > $W/up1.log 2>&1 && pass "helm upgrade il-crds ($UPGRADE_FROM -> this tree)" || fatal "CRDs upgrade: $(tail -3 $W/up1.log)"
   tree_values > $W/values.yaml
   helm upgrade il "$W/identity-lifecycle" -n $NS -f $W/values.yaml --wait --timeout 5m > $W/up2.log 2>&1 && pass "helm upgrade il ($UPGRADE_FROM -> this tree)" || fatal "app upgrade: $(tail -3 $W/up2.log)"
-  expect "$(kc -n $NS get deploy identity-lifecycle -o jsonpath='{.spec.template.spec.containers[0].image}')" "$IL_IMAGE" "the image of this tree runs"
+  expect "$(kc -n $NS get deploy identity-lifecycle-controller -o jsonpath='{.spec.template.spec.containers[0].image}')" "$IL_IMAGE" "the image of this tree runs"
   for g in up-flat up-sub up-flat2; do
     until_cmd 72 5 kc -n $NS get $KM $g && pass "the KOG object $g was created for the existing membership" || fail "no KOG object $g after the upgrade"
   done
@@ -564,7 +564,7 @@ tree_values > $W/values.yaml
 helm install il "$W/identity-lifecycle" -n $NS -f $W/values.yaml --wait --timeout 5m > $W/il.log 2>&1 && pass "identity-lifecycle (this tree, image $IL_IMAGE)" || fatal "app chart: $(tail -5 $W/il.log)"
 until_cmd 24 5 il_ready && pass "identity-lifecycle is Ready" || fatal "identity-lifecycle not Ready"
 sleep 5
-kc -n $NS logs deploy/identity-lifecycle 2>&1 | grep -q "GroupMembership controller starting" && pass "the GroupMembership controller started (the KOG kind is served)" || fail "the GroupMembership controller did not start: $(kc -n $NS logs deploy/identity-lifecycle 2>&1 | grep -i groupmembership | tail -3)"
+kc -n $NS logs deploy/identity-lifecycle-controller 2>&1 | grep -q "GroupMembership controller starting" && pass "the GroupMembership controller started (the KOG kind is served)" || fail "the GroupMembership controller did not start: $(kc -n $NS logs deploy/identity-lifecycle-controller 2>&1 | grep -i groupmembership | tail -3)"
 
 step "a/b. a membership by PATH into /org-a/dev joins that group only; the status follows the KOG"
 gm_path_yaml il-alice-dev $NS il-alice /org-a/dev | kc apply -f - >/dev/null
