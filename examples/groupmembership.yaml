@@ -1,33 +1,30 @@
-# Make alice a member of the Keycloak group child:acme:member (joiner). The
-# controller:
-#  1. resolves the user (exact username) and the group (exact name);
-#  2. waits, without erroring, while either does not exist yet: phase
-#     WaitingForUser / WaitingForGroup, Ready False with reason UserNotFound /
-#     GroupNotFound, retried every poll. A user brokered from an external
-#     identity provider exists only after the first login;
-#  3. adds the membership (PUT .../users/{id}/groups/{groupId});
-#  4. removes it when this resource is deleted (DELETE, finalizer); a user or
-#     group that no longer exists counts as done.
+# Make alice a member of the Keycloak group /org-a/dev (joiner). The controller
+# creates one KeycloakUserGroupMembership of keycloak-config-kog (>= 0.23.0) for
+# it (same name, same namespace, owned by this resource), which makes the KOG
+# add the membership, and derives this resource's status from it:
+#  1. waits, without erroring, while the user or the group does not exist yet:
+#     phase WaitingForUser / WaitingForGroup, Ready False with reason
+#     UserNotFound / GroupNotFound, retried every poll. A user brokered from an
+#     external identity provider exists only after the first login;
+#  2. removes the membership when this resource is deleted (the object is
+#     deleted, the KOG leaves the group and verifies it, then the finalizer is
+#     released).
 #
 # The identity.krateo.io/user label binds it to the user: a UserLifecycle
 # listing `groupmemberships` in spec.identityResources deletes it when the
 # user is deactivated (leaver), which removes the membership.
+#
+# The namespace must be admitted by the KOG's namespace allowlist (its release
+# namespace, admission.allowedNamespaces or admission.namespaceSelector).
 apiVersion: identity.krateo.io/v1alpha1
 kind: GroupMembership
 metadata:
-  name: alice-acme-member
-  namespace: acme
+  name: alice-org-a-dev
+  namespace: krateo-system
   labels:
     identity.krateo.io/user: alice
 spec:
   username: alice              # immutable
-  group: child:acme:member     # immutable
+  group: /org-a/dev            # the full path, immutable: /org-b/dev is another group
   identityProvider:
-    type: keycloak
-    baseURL: https://sso.example.com
-    realm: my-org
-    clientID: identity-lifecycle
-    clientSecretRef:
-      name: identity-lifecycle-idp
-      namespace: krateo-system
-      key: clientSecret
+    realm: my-org              # immutable; the rest of identityProvider is deprecated

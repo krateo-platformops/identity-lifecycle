@@ -157,86 +157,127 @@ when it is deleted (finalizer):
 apiVersion: identity.krateo.io/v1alpha1
 kind: GroupMembership
 metadata:
-  name: alice-acme-member
-  namespace: acme
+  name: alice-dev
+  namespace: krateo-system
   labels:
     identity.krateo.io/user: alice   # binds it to the user, for the leaver path
 spec:
   username: alice                    # exact Keycloak username, immutable
-  group: child:acme:member           # exact Keycloak group name, immutable
-  identityProvider:                  # same shape as UserLifecycle spec.identityProvider
-    type: keycloak
-    baseURL: https://sso.example.com
-    realm: my-org
-    clientID: identity-lifecycle
-    clientSecretRef:
-      name: identity-lifecycle-idp
-      namespace: krateo-system
-      key: clientSecret
+  group: /org-a/dev                  # the group's full path, immutable
+  identityProvider:
+    realm: my-org                    # the realm, immutable
 ```
 
-The user and the group are resolved by exact name on every poll; their ids are
-recorded in `status.userId` / `status.groupId`, and `status.member` says
-whether the membership is present. A user or group that does **not exist
-yet** is a waiting state, not an error: a user brokered from an external
-identity provider (e.g. GitHub) appears only after the first login, and a
-group may be created by another component.
+**The controller writes no membership itself.** It creates one
+`KeycloakUserGroupMembership` of [keycloak-config-kog](https://github.com/krateo-blueprints/keycloak-provider-kog)
+(**>= 0.23.0**) per `GroupMembership`, with the same name and namespace, owned by it
+(`ownerReference` with `controller: true`), and derives the `GroupMembership`'s status from that
+object's. The KOG is the only writer of memberships to Keycloak. Deleting the `GroupMembership`
+deletes the object, which makes the KOG leave the group and verify it; the `GroupMembership`'s
+finalizer is released only when the object is gone. The controller never updates or patches the
+object (its `username`, `group` and `realm` are immutable there), and never sets
+`krateo.io/deletion-policy: orphan` on it (which would leave the membership in place).
+
+Chart values (`helm/identity-lifecycle/values.yaml`):
+
+```yaml
+groupMemberships:
+  kog:
+    configurationRef:           # REQUIRED: the KeycloakUserGroupMembershipConfiguration
+      name: keycloak-admin      # (bearer token of a realm admin) the objects name
+      namespace: krateo-system
+    # the kind the KOG serves, if its values changed it (resourceGroup, restDefinitions.usergroupmembership.kind)
+    group: keycloak.ogen.krateo.io
+    version: v1
+    kind: KeycloakUserGroupMembership
+```
+
+While `configurationRef` is empty the controller logs an error, starts nothing, and no
+`GroupMembership` is reconciled (no join, and no leave when a user is deactivated); the chart
+prints a warning (`NOTES.txt`). While the KOG kind is not served (keycloak-config-kog < 0.23.0, or
+not installed) the controller waits and retries every 30 s without failing the rest of the
+controller, and says so in its log. The ClusterRole grants exactly `get`, `list`, `watch`, `create`
+and `delete` on that resource (no `update`, no `patch`).
+
+**Namespaces.** keycloak-config-kog >= 0.22.0 renders a ValidatingAdmissionPolicy that admits the
+creation of a KOG object only in its release namespace, in `admission.allowedNamespaces`, and in the
+namespaces matching `admission.namespaceSelector`. The namespace of every `GroupMembership` must be
+one of them, or the create is refused: the `GroupMembership` then stays `Pending` with
+`Synced=False` and the admission message, and retries. The realm chart's `users[].groups`
+`GroupMemberships` live in the realm release namespace. The policy acts on CREATE only, so a
+`GroupMembership` that already has its object keeps it.
+
+### `spec.group`: a path
+
+`spec.group` is the group's **full path** (`/org-a/dev`): a group name is unique only among the
+groups of one parent, so `/org-a/dev` and `/org-b/dev` are different groups and a membership in
+one never touches the other. The path is passed verbatim to the KOG.
+
+**Bare names (compatibility).** A value without a leading `/` is a legacy bare name, kept for the
+objects that predate paths. The controller resolves it **once**, before it creates the object, to
+the path of the one group that has that exact name, **top-level or not**, with one read-only lookup
+(`GET /admin/realms/{realm}/groups?search={name}&exact=true&populateHierarchy=false`), and keeps
+that path (`status.groupPath`; the object's `spec.group` holds it). Two groups with the name are
+refused as ambiguous, as before; no group with the name is a wait (`WaitingForGroup`, no object is
+created), as before. This is exactly what the exact-name lookup did, so **no existing object
+changes meaning**. (A rule "a bare name means the top-level group `/<name>`" would have been a
+behaviour change: the previous lookup found non-top-level groups too, as its unit tests show, so
+an existing membership in a unique subgroup would have waited for a top-level group that does not
+exist, and its leaver would have left nothing to remove.) Prefer the path for anything new.
+
+### `spec.identityProvider`
+
+Only `realm` is used for a path: it is the realm of the object the controller creates, and it is
+immutable (it never could move a membership: editing it used to leave the old realm's membership in
+place). `type`, `baseURL`, `clientID`, `clientSecretRef` and `insecure` are **deprecated**: the KOG
+writes with its own configuration, so a path-valued `GroupMembership` reads no Secret and calls no
+Keycloak API, and may omit them (they stay accepted, so existing manifests apply unchanged).
+They are required, by the CRD, only while `spec.group` is a bare name, for the lookup above, which
+needs the client's realm-management `view-users` and `query-groups`; `manage-users` is no longer
+needed by this controller for memberships. `identityProvider.secretRefs` (below) is then only
+needed for bare-name groups.
+
+### Immutability
+
+`spec.username`, `spec.group` and `spec.identityProvider.realm` are immutable (CEL `self == oldSelf`
+in the CRD), as `username` and `group` are on the KOG's kind: a change would join the new target
+and leave the old membership in place. To move a user, delete the `GroupMembership` and create
+another. `spec.group` was immutable before this release, so nothing that could be edited before
+is refused now, except `identityProvider.realm`.
+
+### Status
+
+`status.phase`, `status.member`, `status.userId`, `status.groupId`, `status.groupPath` and the
+conditions come from the KOG object's `status.member`, `userId`, `groupId` and `reason` (a missing
+user or group is named in `reason`). A user or group that does **not exist yet** is a waiting
+state, not an error: a user brokered from an external identity provider (e.g. GitHub) appears only
+after the first login, and a group may be created by another component.
 
 | `status.phase`    | Ready                     | Meaning                                                  |
 | ----------------- | ------------------------- | -------------------------------------------------------- |
 | `WaitingForUser`  | False, `UserNotFound`     | no user with this username yet; retried every poll       |
-| `WaitingForGroup` | False, `GroupNotFound`    | no group with this name yet; retried every poll          |
-| `Pending`         | False, `NotMember`        | both exist, the membership is being added                |
+| `WaitingForGroup` | False, `GroupNotFound`    | no group with this path (or bare name) yet; retried every poll |
+| `Pending`         | False, `NotMember`        | the object is created, the KOG has not joined the user yet |
 | `Member`          | True, `Available`         | the user is a direct member of the group                 |
 
-Keycloak admin REST calls (one client-credentials token per pass):
+The status follows the object at once (the controller watches the objects it owns), not only at
+the poll.
 
-- user: `GET /admin/realms/{realm}/users?username={username}&exact=true`
-- group: `GET /admin/realms/{realm}/groups?search={group}&exact=true&populateHierarchy=false&briefRepresentation=true`,
-  then an exact name match (subgroups included); two groups with the same
-  name under different parents are refused as ambiguous
-- membership: `GET /admin/realms/{realm}/users/{userId}/groups?search={group}&briefRepresentation=true&first=N&max=100`, matched by group id
-- join: `PUT /admin/realms/{realm}/users/{userId}/groups/{groupId}`
-- leave: `DELETE /admin/realms/{realm}/users/{userId}/groups/{groupId}`; a
-  missing user or group, or a `404`, counts as done
+### Upgrading from a release that wrote the membership itself
 
-The client needs realm-management `view-users` and `manage-users`, the roles
-the `UserLifecycle` hook already uses.
-
-**Reading the client Secret.** The controller reads `clientSecretRef` straight from
-the API server, so it needs `get` on that Secret and nothing else. Grant exactly it
-with the chart's `identityProvider.secretRefs` (one Role per namespace, `get` with
-`resourceNames`):
-
-```yaml
-identityProvider:
-  secretRefs:
-    - namespace: krateo-system
-      name: identity-lifecycle-idp   # the realm chart's identity-lifecycle client Secret
-```
-
-Without a grant every `GroupMembership` / `UserLifecycle` hook fails at connect with
-`secrets "<name>" is forbidden`. `identityProvider.secretNamespaces` grants `get` on
-EVERY Secret in a namespace; use it only for a namespace that holds nothing else
-(krateo-system holds authn's TLS key and the Keycloak admin token, among others).
-
-**Migrating from `secretNamespaces` to `secretRefs`.** The two render independent Roles, so
-setting `secretRefs` alone *adds* the narrow grant and keeps the broad one. Remove
-`secretNamespaces` in the same change (through the installer, with an explicit unset: an omitted
-key is preserved by its merge), and check that the `<release>-idp-secrets` Role is gone and
-`<release>-idp-secret-refs` is present. The referenced Secret must already exist: a `secretRefs`
-entry naming a missing Secret applies cleanly and fails later, at read time, with NotFound.
-
-Changing `spec.identityProvider` (realm,
-base URL) of an existing `GroupMembership` does not remove the membership in
-the old realm: delete and recreate it instead.
+An existing `GroupMembership` that is a `Member` stays `Member` through the upgrade: the first pass
+creates its object (the KOG's first reconcile is the idempotent join, a `PUT`, never a `DELETE`),
+and the controller keeps the last observed `Member` status until the KOG reports. That creation is
+counted `already_applied` and not recorded as a join. Upgrade the KOG to >= 0.23.0 and set
+`groupMemberships.kog.configurationRef` **before or with** the controller; add the `GroupMembership`
+namespaces to the KOG's admission list first.
 
 **Leaver.** Deactivating a user removes their memberships when the
 `UserLifecycle` lists `groupmemberships` among its identity resources: the
 `identity.krateo.io/user=<username>` label selects the user's
 `GroupMembership`s, the lifecycle controller deletes them, and each one's
-finalizer removes the membership at Keycloak. The user counts as
-de-provisioned only once they are gone.
+finalizer is released only once the KOG has removed the membership at
+Keycloak. The user counts as de-provisioned only once they are gone.
 
 ```yaml
   identityResources:
@@ -248,8 +289,8 @@ de-provisioned only once they are gone.
 The chart always grants the controller `list`/`delete` on `groupmemberships`,
 so no `identityResources` chart value is needed for it.
 
-**Who may create one.** The controller adds memberships with its own
-identity-provider credentials, so `create` on `groupmemberships` is a
+**Who may create one.** The controller creates the KOG object, which acts with the
+KOG's admin configuration, so `create` on `groupmemberships` is a
 privileged grant: keep it to platform administrators and the service accounts
 that render blueprints, never to tenant users.
 
@@ -1027,8 +1068,8 @@ a failed de-provisioning step is what an auditor looks for. Records go out when
 | `revoke.client_grant` | IdP `DELETE /users/{id}/consents/{clientId}` | `delete` | same | `client access revoked`, `client access revocation failed` |
 | `revoke.binding` | delete a RoleBinding / ClusterRoleBinding of the user | `delete` | the binding | `grant revoked`, `grant revocation failed` |
 | `revoke.identity` | delete a downstream identity CR of the user | `delete` | the identity CR | `identity deleted`, `identity deletion failed` |
-| `membership.join` | IdP `PUT /users/{id}/groups/{gid}` | `put` | `server.address`; `cause_ref` the GroupMembership | `membership added`, `membership add failed` |
-| `membership.leave` | IdP `DELETE /users/{id}/groups/{gid}` | `delete` | same | `membership removed`, `membership removal failed` |
+| `membership.join` | create the `KeycloakUserGroupMembership` the KOG joins the user with | `create` | the object (`object_ref`); `cause_ref` the GroupMembership | `membership requested`, `membership request failed` |
+| `membership.leave` | delete that object, which makes the KOG leave the group | `delete` | same | `membership withdrawn`, `membership withdrawal failed` |
 
 - `ClientGrants` / `RevokeClientGrant` → `GET` / `DELETE /admin/realms/{realm}/users/{id}/consents[/{clientId}]`
   (the clients that hold the user's consent or an offline session: agents, IDEs). The logout already makes every older
@@ -1056,9 +1097,13 @@ a failed de-provisioning step is what an auditor looks for. Records go out when
   only a 2xx is `success`. A write that fails before reaching the wire (no
   token, user gone) is a `failure` with the verb the site performs and neither
   `http.request.method` nor a status code: the method is on a record only when
-  the request was sent. A leave the IdP answers 404 is not a removal (the
-  membership was not in effect): it is not recorded, emits no `left` Event,
-  and counts `already_applied`.
+  the request was sent. A GroupMembership deleted while the KOG reports it
+  not a member (its user or group is missing) removes nothing: it is not
+  recorded, emits no `left` Event, and counts `already_applied`; so does the
+  creation of the object for a membership that was a member already (the
+  upgrade). The two `membership.*` records are the controller's Kubernetes
+  writes (`object_ref` the KOG object, no `server.address`): the call to
+  Keycloak is the KOG's, and its confirmation is the GroupMembership's status.
 - **Sessions.** `sessionsRevocation` is `Revoked` only once the back-channel
   logout itself succeeded (`status.sessionsLoggedOutAt`), never inferred from
   the account being disabled: a logout that failed after the disable is
