@@ -28,6 +28,7 @@ import (
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/accessrequest"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/agentclientrequest"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
+	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/groupmembership"
 	"github.com/krateo-platformops/identity-lifecycle/internal/intake"
 	"github.com/krateo-platformops/identity-lifecycle/internal/telemetry"
 	"github.com/krateo-platformops/provider-runtime/pkg/controller"
@@ -100,6 +101,7 @@ func main() {
 		log.Error(err, "Cannot configure the AccessRequest controller")
 		os.Exit(1)
 	}
+	gmOpts := groupmembership.OptionsFromEnv()
 	acrOpts, err := agentclientrequest.OptionsFromEnv(arOpts)
 	if err != nil {
 		log.Error(err, "Cannot configure the AgentClientRequest controller")
@@ -178,6 +180,7 @@ func main() {
 		Excluded:           excluded,
 		AccessRequest:      arOpts,
 		AgentClientRequest: acrOpts,
+		GroupMembership:    gmOpts,
 		MeterProvider:      mp,
 
 		AgentRegistrationCleanup: *agentRegistrationCleanup,

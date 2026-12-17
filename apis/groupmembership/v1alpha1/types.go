@@ -4,8 +4,6 @@ import (
 	prv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
 	"github.com/krateo-platformops/provider-runtime/pkg/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-
-	userlifecyclev1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/userlifecycle/v1alpha1"
 )
 
 // Membership phases (observed).
@@ -37,8 +35,44 @@ const (
 	ReasonNotMember     prv1.ConditionReason = "NotMember"
 )
 
+// GroupMembershipIdentityProvider names the realm of the membership and, for a
+// group given by bare name, the identity-provider admin API that resolves it.
+type GroupMembershipIdentityProvider struct {
+	// Type: the identity provider type. Only `keycloak` is supported.
+	// +kubebuilder:validation:Enum=keycloak
+	// +kubebuilder:default:=keycloak
+	// +optional
+	Type string `json:"type,omitempty"`
+
+	// Realm: the realm the user and the group belong to. It is the realm of the
+	// KeycloakUserGroupMembership the controller creates. Immutable: a
+	// membership cannot move between realms.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="realm is immutable"
+	Realm string `json:"realm"`
+
+	// BaseURL, ClientID, ClientSecretRef and Insecure: connection and
+	// credentials of the identity-provider admin API, the same shape as
+	// UserLifecycle spec.identityProvider. DEPRECATED for a group given as a
+	// path: the keycloak KOG writes the membership with its own credentials, so
+	// the controller reads nothing and these are ignored. They are required
+	// only while spec.group is a bare name, which the controller resolves to a
+	// group path with one read-only lookup (realm-management `view-users`
+	// and `query-groups`).
+	// +optional
+	BaseURL string `json:"baseURL,omitempty"`
+	// +optional
+	ClientID string `json:"clientID,omitempty"`
+	// +optional
+	ClientSecretRef *prv1.SecretKeySelector `json:"clientSecretRef,omitempty"`
+	// Insecure: skip TLS verification of that lookup (default: false).
+	// +optional
+	Insecure bool `json:"insecure,omitempty"`
+}
+
 // A GroupMembershipSpec defines a membership of a user in a group of the
 // identity provider (Keycloak).
+// +kubebuilder:validation:XValidation:rule="self.group.startsWith('/') || (has(self.identityProvider.baseURL) && has(self.identityProvider.clientID) && has(self.identityProvider.clientSecretRef))",message="a group given by bare name needs identityProvider.baseURL, clientID and clientSecretRef to be resolved to its path; give the group as a path (/parent/child) to omit them"
 type GroupMembershipSpec struct {
 	// Username: the identity-provider username, matched exactly. The user
 	// may not exist yet: the controller waits for it (phase WaitingForUser).
@@ -47,19 +81,23 @@ type GroupMembershipSpec struct {
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="username is immutable"
 	Username string `json:"username"`
 
-	// Group: the name of the identity-provider group, matched exactly and
-	// resolved to its id on every observation. The group may not exist yet:
-	// the controller waits for it (phase WaitingForGroup).
+	// Group: the group, as its full path in the realm ("/org-a/dev": a name is
+	// unique only among the groups of one parent, a path is unique). The group
+	// may not exist yet: the controller waits for it (phase WaitingForGroup).
+	//
+	// A value without a leading "/" is a legacy bare name, kept for the objects
+	// that predate paths: the controller resolves it, once, to the path of the
+	// one group that has that exact name, top-level or not (two groups with
+	// the name is refused, as it always was), and waits while none has it. It
+	// then keeps that path. Prefer the path.
 	// +immutable
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="group is immutable"
 	Group string `json:"group"`
 
-	// IdentityProvider: connection and credentials of the identity-provider
-	// admin API, the same shape as UserLifecycle spec.identityProvider. The
-	// client needs realm-management `view-users` and `manage-users`, the
-	// roles the UserLifecycle hook already uses.
-	IdentityProvider userlifecyclev1alpha1.IdentityProviderHook `json:"identityProvider"`
+	// IdentityProvider: the realm, and (deprecated, only for a bare-name group)
+	// the admin API connection.
+	IdentityProvider GroupMembershipIdentityProvider `json:"identityProvider"`
 }
 
 // A GroupMembershipStatus represents the observed membership.
@@ -68,6 +106,10 @@ type GroupMembershipStatus struct {
 
 	// Phase: observed phase (Member, Pending, WaitingForUser, WaitingForGroup).
 	Phase string `json:"phase,omitempty"`
+
+	// GroupPath: the path of the group the membership is for: spec.group when
+	// it is a path, else the path the bare name resolved to.
+	GroupPath string `json:"groupPath,omitempty"`
 
 	// UserID: the identity-provider id the username resolved to, if the user exists.
 	UserID string `json:"userId,omitempty"`

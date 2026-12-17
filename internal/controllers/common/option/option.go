@@ -57,6 +57,30 @@ type SetupOptions struct {
 	// leaves it off (the default: its CRD and KeycloakClientEnablement may not
 	// be installed). It reads the realm with AccessRequest's Keycloak client.
 	AgentClientRequest *AgentClientRequestOptions
+
+	// GroupMembership configures the GroupMembership controller; nil leaves it
+	// off (it is not configured: the controller logs why and reconciles
+	// nothing).
+	GroupMembership *GroupMembershipOptions
+}
+
+// GroupMembershipOptions configure the GroupMembership controller: it creates
+// one KeycloakUserGroupMembership (keycloak-config-kog >= 0.23.0) per
+// GroupMembership and derives its status from that object's.
+type GroupMembershipOptions struct {
+	// KOGConfigurationName and KOGConfigurationNamespace: the
+	// KeycloakUserGroupMembershipConfiguration (bearer token of a realm admin)
+	// the created objects name in spec.configurationRef. Required.
+	KOGConfigurationName      string
+	KOGConfigurationNamespace string
+
+	// KOGGroup, KOGVersion and KOGKind: the kind the keycloak KOG serves for a
+	// membership (its resourceGroup, the version of its generated CRD and
+	// restDefinitions.usergroupmembership.kind). Defaults: keycloak.ogen.krateo.io,
+	// v1, KeycloakUserGroupMembership.
+	KOGGroup   string
+	KOGVersion string
+	KOGKind    string
 }
 
 // AgentClientRequestOptions configure the AgentClientRequest controller.

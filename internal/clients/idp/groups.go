@@ -11,42 +11,24 @@ import (
 	"strings"
 )
 
-// ErrUserNotFound and ErrGroupNotFound are returned by Join when the user or
+// ErrUserNotFound and ErrGroupNotFound are returned by JoinUserID when the user or
 // the group does not exist (anymore) at the identity provider.
 var (
 	ErrUserNotFound  = errors.New("user not found")
 	ErrGroupNotFound = errors.New("group not found")
 )
 
-// A Membership is the observed membership of a user in a group. An empty
-// UserID means the user does not exist; an empty GroupID means the group does
-// not exist. Member is only meaningful when both exist.
-type Membership struct {
-	UserID  string
-	GroupID string
-	Member  bool
+// A GroupResolver resolves a group name to the path of the one group that
+// has it. It only reads: the memberships are written by the keycloak KOG.
+type GroupResolver interface {
+	// ResolveGroupPath returns the path of the group with this exact name,
+	// top-level or not. found is false when no group has the name; a name
+	// that two groups share is an error (names are unique only among
+	// siblings).
+	ResolveGroupPath(ctx context.Context, name string) (path string, found bool, err error)
 }
 
-// A GroupGateway manages the direct membership of a user in a group of the
-// identity provider. Users and groups are addressed by exact name and
-// resolved to their ids on every call, so a user or group recreated with a
-// new id is followed.
-type GroupGateway interface {
-	// ObserveMembership resolves the user and the group and reports whether
-	// the user is a direct member of the group. A missing user or group is
-	// not an error: its id is left empty.
-	ObserveMembership(ctx context.Context, username, group string) (Membership, error)
-
-	// Join makes the user a direct member of the group. It returns
-	// ErrUserNotFound or ErrGroupNotFound (wrapped) if either is missing.
-	Join(ctx context.Context, username, group string) (Membership, Write, error)
-
-	// Leave removes the user from the group. A missing user, group or
-	// membership counts as done.
-	Leave(ctx context.Context, username, group string) (Write, error)
-}
-
-var _ GroupGateway = (*Keycloak)(nil)
+var _ GroupResolver = (*Keycloak)(nil)
 
 // groupPageSize is the page size used to list the groups of a user.
 const groupPageSize = 100
@@ -58,113 +40,22 @@ type keycloakGroup struct {
 	SubGroups []keycloakGroup `json:"subGroups,omitempty"`
 }
 
-// ObserveMembership implements GroupGateway.
+// ResolveGroupPath implements GroupResolver.
 //
-//	GET /admin/realms/{realm}/users?username={username}&exact=true
-//	GET /admin/realms/{realm}/groups?search={group}&exact=true&populateHierarchy=false&briefRepresentation=true
-//	GET /admin/realms/{realm}/users/{userId}/groups?search={group}&briefRepresentation=true&first=N&max=100
-func (k *Keycloak) ObserveMembership(ctx context.Context, username, group string) (Membership, error) {
+//	GET /admin/realms/{realm}/groups?search={name}&exact=true&populateHierarchy=false&briefRepresentation=true
+func (k *Keycloak) ResolveGroupPath(ctx context.Context, name string) (string, bool, error) {
 	tok, err := k.token(ctx)
 	if err != nil {
-		return Membership{}, err
+		return "", false, err
 	}
-	return k.observeMembership(ctx, tok, username, group)
-}
-
-// Join implements GroupGateway.
-//
-//	PUT /admin/realms/{realm}/users/{userId}/groups/{groupId}
-func (k *Keycloak) Join(ctx context.Context, username, group string) (Membership, Write, error) {
-	tok, err := k.token(ctx)
-	if err != nil {
-		return Membership{}, Write{}, err
+	g, err := k.lookupGroup(ctx, tok, name)
+	if err != nil || g == nil {
+		return "", false, err
 	}
-	m, err := k.observeMembership(ctx, tok, username, group)
-	if err != nil {
-		return m, Write{}, err
+	if g.Path == "" {
+		return "", false, fmt.Errorf("keycloak: group %q has no path in the answer", name)
 	}
-	if m.UserID == "" {
-		return m, Write{}, fmt.Errorf("keycloak: join group %q: user %q: %w", group, username, ErrUserNotFound)
-	}
-	if m.GroupID == "" {
-		return m, Write{}, fmt.Errorf("keycloak: join group %q: %w", group, ErrGroupNotFound)
-	}
-	if m.Member {
-		return m, Write{}, nil // idempotent
-	}
-
-	w, err := k.do(ctx, tok, http.MethodPut, k.membershipURI(m.UserID, m.GroupID))
-	if err != nil {
-		return m, w, err
-	}
-	if w.Status >= 300 {
-		return m, w, fmt.Errorf("keycloak: add user %q to group %q: unexpected status %d", username, group, w.Status)
-	}
-	m.Member = true
-	return m, w, nil
-}
-
-// Leave implements GroupGateway.
-//
-//	DELETE /admin/realms/{realm}/users/{userId}/groups/{groupId}
-func (k *Keycloak) Leave(ctx context.Context, username, group string) (Write, error) {
-	tok, err := k.token(ctx)
-	if err != nil {
-		return Write{}, err
-	}
-	usr, err := k.lookupUser(ctx, tok, username)
-	if err != nil {
-		return Write{}, err
-	}
-	if usr == nil {
-		return Write{}, nil // no user, no membership
-	}
-	grp, err := k.lookupGroup(ctx, tok, group)
-	if err != nil {
-		return Write{}, err
-	}
-	if grp == nil {
-		return Write{}, nil // no group, no membership
-	}
-
-	w, err := k.do(ctx, tok, http.MethodDelete, k.membershipURI(usr.ID, grp.ID))
-	if err != nil {
-		return w, err
-	}
-	switch {
-	case w.Status == http.StatusNotFound:
-		return w, nil // the user or the group went away in between
-	case w.Status >= 300:
-		return w, fmt.Errorf("keycloak: remove user %q from group %q: unexpected status %d", username, group, w.Status)
-	}
-	return w, nil
-}
-
-func (k *Keycloak) observeMembership(ctx context.Context, tok, username, group string) (Membership, error) {
-	out := Membership{}
-
-	usr, err := k.lookupUser(ctx, tok, username)
-	if err != nil {
-		return out, err
-	}
-	if usr != nil {
-		out.UserID = usr.ID
-	}
-
-	grp, err := k.lookupGroup(ctx, tok, group)
-	if err != nil {
-		return out, err
-	}
-	if grp != nil {
-		out.GroupID = grp.ID
-	}
-
-	if out.UserID == "" || out.GroupID == "" {
-		return out, nil
-	}
-
-	out.Member, err = k.isDirectMember(ctx, tok, out.UserID, out.GroupID, group)
-	return out, err
+	return g.Path, true, nil
 }
 
 // lookupGroup resolves a group by exact name. Keycloak's `exact=true` group

@@ -1,14 +1,23 @@
-// Package groupmembership reconciles GroupMembership managed resources: a
-// user's direct membership of an identity-provider (Keycloak) group, added
-// while the resource exists and removed when it is deleted (joiner).
+// Package groupmembership reconciles GroupMembership resources: a user's
+// direct membership of an identity-provider (Keycloak) group, added while the
+// resource exists and removed when it is deleted (joiner and leaver).
+//
+// The controller writes no membership itself. It creates one
+// KeycloakUserGroupMembership of keycloak-config-kog (>= 0.23.0) per
+// GroupMembership, which is the only writer of memberships to Keycloak, and
+// derives the GroupMembership's status from that object's.
 package groupmembership
 
 import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
+	"strings"
+	"time"
 
+	kerrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -45,42 +54,62 @@ const (
 
 const tracerName = "github.com/krateo-platformops/identity-lifecycle/internal/controllers/groupmembership"
 
-// Setup adds a controller that reconciles GroupMembership managed resources.
+// Setup adds the controller to the manager once the cluster serves the
+// KeycloakUserGroupMembership kind (see gate). It adds nothing, and says why,
+// when the controller is not configured.
 func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 	name := reconciler.ControllerName(groupmembershipv1alpha1.GroupMembershipGroupKind)
-
 	log := o.Controller.Logger.WithValues("controller", name)
+
+	opts := o.GroupMembership
+	if opts == nil {
+		opts = OptionsFromEnv()
+	}
+	if opts.KOGConfigurationName == "" || opts.KOGConfigurationNamespace == "" {
+		log.Error(errors.New("not configured"), "GroupMembership controller OFF: "+EnvPrefix+"KOG_CONFIGURATION_NAME and "+
+			EnvPrefix+"KOG_CONFIGURATION_NAMESPACE name the KeycloakUserGroupMembershipConfiguration the memberships are written with (chart: groupMemberships.kog.configurationRef); no GroupMembership is reconciled, and none is removed when its user leaves, until they are set")
+		return nil
+	}
 
 	recorder, err := eventrecorder.Create(context.Background(), mgr.GetConfig(), name, nil)
 	if err != nil {
 		return fmt.Errorf("failed to create event recorder: %w", err)
 	}
 
-	r := reconciler.NewReconciler(mgr,
-		resource.ManagedKind(groupmembershipv1alpha1.GroupMembershipGroupVersionKind),
-		reconciler.WithExternalConnecter(&connector{
-			kube:     mgr.GetClient(),
-			log:      log,
-			rec:      plumbingevent.NewAPIRecorder(recorder),
-			audit:    o.Audit,
-			excluded: o.Excluded,
-			tracer:   otel.Tracer(tracerName),
-		}),
-		reconciler.WithPollInterval(o.Controller.PollInterval),
-		reconciler.WithLogger(log),
-		reconciler.WithRecorder(plumbingevent.NewAPIRecorder(recorder)),
-		reconciler.WithTimeout(o.Controller.Timeout),
-	)
-
-	return ctrl.NewControllerManagedBy(mgr).
-		Named(name).
-		WithOptions(o.Controller.ForControllerRuntime()).
-		For(&groupmembershipv1alpha1.GroupMembership{}).
-		Complete(ratelimiter.New(name, r, o.Controller.GlobalRateLimiter))
+	start := func(context.Context) error {
+		r := reconciler.NewReconciler(mgr,
+			resource.ManagedKind(groupmembershipv1alpha1.GroupMembershipGroupVersionKind),
+			reconciler.WithExternalConnecter(&connector{
+				kube:     mgr.GetClient(),
+				nsReader: mgr.GetAPIReader(),
+				opts:     opts,
+				log:      log,
+				rec:      plumbingevent.NewAPIRecorder(recorder),
+				audit:    o.Audit,
+				excluded: o.Excluded,
+				tracer:   otel.Tracer(tracerName),
+			}),
+			reconciler.WithPollInterval(o.Controller.PollInterval),
+			reconciler.WithLogger(log),
+			reconciler.WithRecorder(plumbingevent.NewAPIRecorder(recorder)),
+			reconciler.WithTimeout(o.Controller.Timeout),
+		)
+		// The controller watches the objects it owns, so a membership the KOG
+		// has joined shows in the status at once, not at the next poll.
+		return ctrl.NewControllerManagedBy(mgr).
+			Named(name).
+			WithOptions(o.Controller.ForControllerRuntime()).
+			For(&groupmembershipv1alpha1.GroupMembership{}).
+			Owns(newKOG(opts)).
+			Complete(ratelimiter.New(name, r, o.Controller.GlobalRateLimiter))
+	}
+	return mgr.Add(&gate{mapper: mgr.GetRESTMapper(), gvk: kogGVK(opts), interval: gateInterval, log: log, start: start})
 }
 
 type connector struct {
 	kube     client.Client
+	nsReader client.Reader // uncached Namespace reads, for the records' preview key
+	opts     *option.GroupMembershipOptions
 	log      logging.Logger
 	rec      plumbingevent.Recorder
 	audit    *audit.Emitter     // OTLP AuditEvent system of record (D19a); nil => no-op
@@ -88,15 +117,31 @@ type connector struct {
 	tracer   trace.Tracer
 }
 
-func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconciler.ExternalClient, error) {
+func (c *connector) Connect(_ context.Context, mg resource.Managed) (reconciler.ExternalClient, error) {
 	cr, ok := mg.(*groupmembershipv1alpha1.GroupMembership)
 	if !ok {
 		return nil, errNotGroupMembership
 	}
+	return &external{
+		kube:     c.kube,
+		nsReader: c.nsReader,
+		opts:     c.opts,
+		resolver: func(ctx context.Context) (idp.GroupResolver, error) { return c.resolver(ctx, cr) },
+		log:      c.log.WithValues("name", cr.Name, "namespace", cr.Namespace, "username", cr.Spec.Username, "group", cr.Spec.Group),
+		rec:      c.rec,
+		audit:    c.audit,
+		excluded: c.excluded,
+		tracer:   c.tracer,
+	}, nil
+}
 
+// resolver builds the read-only client that resolves a bare group name, from
+// the credentials the GroupMembership carries (deprecated: only a bare name
+// needs them).
+func (c *connector) resolver(ctx context.Context, cr *groupmembershipv1alpha1.GroupMembership) (idp.GroupResolver, error) {
 	hook := cr.Spec.IdentityProvider
-	if hook.ClientSecretRef == nil {
-		return nil, errors.New("spec.identityProvider.clientSecretRef is required")
+	if hook.ClientSecretRef == nil || hook.BaseURL == "" || hook.ClientID == "" {
+		return nil, errors.New("spec.identityProvider.baseURL, clientID and clientSecretRef are required to resolve a group given by bare name; give the group as a path to omit them")
 	}
 	clientSecret, err := resource.GetSecret(ctx, c.kube, hook.ClientSecretRef)
 	if err != nil {
@@ -107,34 +152,32 @@ func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconcile
 		return nil, fmt.Errorf("identity provider client secret %s/%s has no value at key %q",
 			hook.ClientSecretRef.Namespace, hook.ClientSecretRef.Name, hook.ClientSecretRef.Key)
 	}
-
-	return &external{
-		gw: idp.NewKeycloak(idp.KeycloakOpts{
-			BaseURL:      hook.BaseURL,
-			Realm:        hook.Realm,
-			ClientID:     hook.ClientID,
-			ClientSecret: clientSecret,
-			Insecure:     hook.Insecure,
-		}),
-		idpAddress: hook.BaseURL,
-		log:        c.log.WithValues("name", cr.Name, "namespace", cr.Namespace, "username", cr.Spec.Username, "group", cr.Spec.Group),
-		rec:        c.rec,
-		audit:      c.audit,
-		excluded:   c.excluded,
-		tracer:     c.tracer,
-	}, nil
+	return idp.NewKeycloak(idp.KeycloakOpts{
+		BaseURL:      hook.BaseURL,
+		Realm:        hook.Realm,
+		ClientID:     hook.ClientID,
+		ClientSecret: clientSecret,
+		Insecure:     hook.Insecure,
+	}), nil
 }
 
 type external struct {
-	gw idp.GroupGateway
-	// idpAddress is the identity provider's base URL; the records keep its
-	// host[:port] only (server.address).
-	idpAddress string
-	log        logging.Logger
-	rec        plumbingevent.Recorder
-	audit      *audit.Emitter
-	excluded   *auditing.Excluded
-	tracer     trace.Tracer
+	kube     client.Client
+	nsReader client.Reader
+	opts     *option.GroupMembershipOptions
+	// resolver builds the lookup of a bare group name, on first use.
+	resolver func(context.Context) (idp.GroupResolver, error)
+	log      logging.Logger
+	rec      plumbingevent.Recorder
+	audit    *audit.Emitter
+	excluded *auditing.Excluded
+	tracer   trace.Tracer
+	previews *auditing.Previews
+
+	// path is the group path Observe settled on, which Create uses.
+	path string
+	// kog is the object Observe found, which Delete acts on.
+	kog *unstructured.Unstructured
 }
 
 func (e *external) span(ctx context.Context, name string) (context.Context, func()) {
@@ -146,113 +189,189 @@ func (e *external) span(ctx context.Context, name string) (context.Context, func
 	return ctx, func() { sp.End() }
 }
 
-// Observe resolves the user and the group by exact name and reads the
-// membership. The answer maps onto the reconciler as follows:
+// groupPath is the path of the group the membership is for: spec.group when
+// it is a path, else the path the one group with that bare name has. ok is
+// false while no group has the name (the controller waits for it).
+func (e *external) groupPath(ctx context.Context, cr *groupmembershipv1alpha1.GroupMembership) (path string, ok bool, err error) {
+	if strings.HasPrefix(cr.Spec.Group, "/") {
+		return cr.Spec.Group, true, nil
+	}
+	r, err := e.resolver(ctx)
+	if err != nil {
+		return "", false, err
+	}
+	path, found, err := r.ResolveGroupPath(ctx, cr.Spec.Group)
+	if err != nil {
+		return "", false, fmt.Errorf("cannot resolve group %q to its path: %w", cr.Spec.Group, err)
+	}
+	return path, found, nil
+}
+
+// Observe reads the KeycloakUserGroupMembership of this GroupMembership. The
+// answer maps onto the reconciler as follows:
 //
-//   - member: the membership exists and is up to date (Ready Available);
-//   - user and group exist, not a member: the membership does not exist, so
-//     the reconciler calls Create, which adds it (Ready NotMember until then);
-//   - user or group missing: nothing can be done on this pass, and it is not
-//     an error. It is reported as existing and up to date, so that the
-//     reconciler neither calls Create nor reports a failure, and re-observes
-//     on the next poll; Ready is False with reason UserNotFound or
-//     GroupNotFound and the phase says what is awaited;
-//   - being deleted: the membership exists only if the user is a member, so
-//     a missing user or group lets the finalizer go without calling Delete.
+//   - the object does not exist: the reconciler calls Create (Ready NotMember
+//     until the KOG reports), unless a group given by bare name does not exist
+//     yet, which is waited for like a missing user: reported as existing and
+//     up to date, with phase WaitingForGroup;
+//   - the object exists: its status says the rest (member: Ready Available;
+//     status.reason names a missing user or group: WaitingForUser,
+//     WaitingForGroup; neither: Pending), always up to date: nothing is ever
+//     updated in it;
+//   - being deleted: the membership exists while the object does, so the
+//     finalizer is released when it is gone.
 func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler.ExternalObservation, error) {
 	cr, ok := mg.(*groupmembershipv1alpha1.GroupMembership)
 	if !ok {
 		return reconciler.ExternalObservation{}, errNotGroupMembership
 	}
-	username, group := cr.Spec.Username, cr.Spec.Group
-	realm := cr.Spec.IdentityProvider.Realm
+	username, realm := cr.Spec.Username, cr.Spec.IdentityProvider.Realm
 
-	m, err := e.gw.ObserveMembership(ctx, username, group)
-	if err != nil {
-		return reconciler.ExternalObservation{}, fmt.Errorf("cannot observe group membership: %w", err)
-	}
-
-	cr.Status.UserID = m.UserID
-	cr.Status.GroupID = m.GroupID
-	cr.Status.Member = ptr.To(m.Member)
-
-	if meta.WasDeleted(cr) {
-		// Ready reads Deleting on the deletion path (the runtime writes it too).
-		cr.SetConditions(commonv1.Deleting())
-		return reconciler.ExternalObservation{ResourceExists: m.Member, ResourceUpToDate: true}, nil
-	}
-
+	kog := newKOG(e.opts)
+	err := e.kube.Get(ctx, types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}, kog)
 	switch {
-	case m.UserID == "":
+	case err == nil:
+		if !ours(kog, cr) {
+			return reconciler.ExternalObservation{}, fmt.Errorf("a %s named %s/%s exists and was not created for this GroupMembership; it is left alone",
+				e.opts.KOGKind, cr.Namespace, cr.Name)
+		}
+		e.kog = kog
+		cr.Status.GroupPath, _, _ = unstructured.NestedString(kog.Object, "spec", "group")
+		st := readStatus(kog)
+		if st.userID != "" || st.groupID != "" {
+			cr.Status.UserID, cr.Status.GroupID = st.userID, st.groupID
+		}
+		if st.member != nil {
+			cr.Status.Member = ptr.To(*st.member)
+		}
+		if meta.WasDeleted(cr) {
+			// Ready reads Deleting on the deletion path (the runtime writes it too).
+			cr.SetConditions(commonv1.Deleting())
+			return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: true}, nil
+		}
+		e.derive(ctx, cr, st, realm)
+		return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: true}, nil
+
+	case !kerrors.IsNotFound(err):
+		return reconciler.ExternalObservation{}, fmt.Errorf("cannot read the %s: %w", e.opts.KOGKind, err)
+	}
+
+	// No object. When deleting, the membership is gone with it.
+	if meta.WasDeleted(cr) {
+		cr.SetConditions(commonv1.Deleting())
+		return reconciler.ExternalObservation{ResourceExists: false}, nil
+	}
+
+	path, found, err := e.groupPath(ctx, cr)
+	if err != nil {
+		return reconciler.ExternalObservation{}, err
+	}
+	if !found {
+		cr.Status.Phase = groupmembershipv1alpha1.PhaseWaitingForGroup
+		cr.SetConditions(notReady(groupmembershipv1alpha1.ReasonGroupNotFound,
+			fmt.Sprintf("no group named %q exists in realm %q yet; retried every poll", cr.Spec.Group, realm)))
+		e.excluded.Add(ctx, auditing.ActionReconcile, auditing.ReasonWaiting, 1)
+		return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: true}, nil
+	}
+	e.path = path
+	cr.Status.GroupPath = path
+	if isMember(cr) {
+		// An existing membership keeps its status through the creation of the
+		// object (the upgrade of a GroupMembership that is a member already):
+		// it does not leave Member while the KOG reads it for the first time.
+		cr.SetConditions(commonv1.Available().WithMessage(
+			fmt.Sprintf("user %q is a member of group %q (as observed before the membership was handed to the KOG)", username, path)))
+	} else {
+		cr.Status.Phase = groupmembershipv1alpha1.PhasePending
+		cr.SetConditions(notReady(groupmembershipv1alpha1.ReasonNotMember,
+			fmt.Sprintf("the membership of user %q in group %q is not requested yet", username, path)))
+	}
+	return reconciler.ExternalObservation{ResourceExists: false}, nil
+}
+
+func isMember(cr *groupmembershipv1alpha1.GroupMembership) bool {
+	return cr.Status.Member != nil && *cr.Status.Member && cr.Status.Phase == groupmembershipv1alpha1.PhaseMember
+}
+
+// derive sets the phase and the conditions from the KOG's status.
+func (e *external) derive(ctx context.Context, cr *groupmembershipv1alpha1.GroupMembership, st kogStatus, realm string) {
+	username, group := cr.Spec.Username, cr.Status.GroupPath
+	switch {
+	case st.member != nil && *st.member:
+		cr.Status.Phase = groupmembershipv1alpha1.PhaseMember
+		cr.SetConditions(commonv1.Available().WithMessage(
+			fmt.Sprintf("user %q is a member of group %q", username, group)))
+		e.excluded.Add(ctx, auditing.ActionReconcile, auditing.ReasonUnchanged, 1)
+
+	case st.member == nil && isMember(cr):
+		// The object was created this pass for a membership that was in effect
+		// (status written by the previous release); the KOG has not observed
+		// it yet. Keep Member until it says otherwise.
+		cr.SetConditions(commonv1.Available().WithMessage(
+			fmt.Sprintf("user %q is a member of group %q (as observed before the membership was handed to the KOG)", username, group)))
+
+	case strings.HasPrefix(st.reason, reasonUserPrefix):
 		cr.Status.Phase = groupmembershipv1alpha1.PhaseWaitingForUser
 		cr.SetConditions(notReady(groupmembershipv1alpha1.ReasonUserNotFound,
 			fmt.Sprintf("user %q does not exist in realm %q yet (e.g. before the first login); retried every poll", username, realm)))
 		e.excluded.Add(ctx, auditing.ActionReconcile, auditing.ReasonWaiting, 1)
-		return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: true}, nil
 
-	case m.GroupID == "":
+	case strings.HasPrefix(st.reason, reasonGroupPrefix):
 		cr.Status.Phase = groupmembershipv1alpha1.PhaseWaitingForGroup
 		cr.SetConditions(notReady(groupmembershipv1alpha1.ReasonGroupNotFound,
 			fmt.Sprintf("group %q does not exist in realm %q yet; retried every poll", group, realm)))
 		e.excluded.Add(ctx, auditing.ActionReconcile, auditing.ReasonWaiting, 1)
-		return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: true}, nil
 
-	case !m.Member:
+	default:
 		cr.Status.Phase = groupmembershipv1alpha1.PhasePending
 		cr.SetConditions(notReady(groupmembershipv1alpha1.ReasonNotMember,
 			fmt.Sprintf("user %q is not a member of group %q yet", username, group)))
-		return reconciler.ExternalObservation{ResourceExists: false}, nil
 	}
-
-	cr.Status.Phase = groupmembershipv1alpha1.PhaseMember
-	cr.SetConditions(commonv1.Available().WithMessage(
-		fmt.Sprintf("user %q is a member of group %q", username, group)))
-	e.excluded.Add(ctx, auditing.ActionReconcile, auditing.ReasonUnchanged, 1)
-	return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: true}, nil
 }
 
-// Create adds the membership: PUT /admin/realms/{realm}/users/{userId}/groups/{groupId}.
+// Create asks the KOG to add the membership, by creating its object.
 func (e *external) Create(ctx context.Context, mg resource.Managed) error {
-	return e.join(ctx, mg)
-}
-
-// Update re-asserts the membership. Observe never reports an existing
-// membership as out of date (there is nothing to update in one), so this is a
-// safety net that behaves as Create.
-func (e *external) Update(ctx context.Context, mg resource.Managed) error {
-	return e.join(ctx, mg)
-}
-
-func (e *external) join(ctx context.Context, mg resource.Managed) error {
 	cr, ok := mg.(*groupmembershipv1alpha1.GroupMembership)
 	if !ok {
 		return errNotGroupMembership
 	}
 	ctx, end := e.span(ctx, "groupmembership.join")
 	defer end()
-
-	username, group := cr.Spec.Username, cr.Spec.Group
-	m, w, err := e.gw.Join(ctx, username, group)
-	if err != nil {
-		// A user or group missing here went away since Observe: the next
-		// Observe reports the waiting state. Recorded either way.
-		e.emitIdP(ctx, cr, auditActionJoinGroup, "put", w, err)
-		return fmt.Errorf("cannot add user to group: %w", err)
+	if e.path == "" {
+		return errors.New("no group path was settled by the observation")
 	}
-	if !w.Sent() {
+
+	kog := buildKOG(cr, e.opts, e.path)
+	if err := e.kube.Create(ctx, kog); err != nil {
+		if kerrors.IsAlreadyExists(err) {
+			return nil // created since Observe: the next observation reads it
+		}
+		e.emitKOG(ctx, cr, kog, auditActionJoinGroup, "create", "POST", err)
+		return fmt.Errorf("cannot create the %s: %w", e.opts.KOGKind, err)
+	}
+	if isMember(cr) {
+		// The user was a member already (the object is new, the membership is
+		// not): the KOG's join is a no-op PUT. Nothing changes, nothing is recorded.
 		e.excluded.Add(ctx, auditActionJoinGroup, auditing.ReasonAlreadyApplied, 1)
-		return nil // already a member
+		e.log.Info("Handed an existing membership to the KOG", "group", e.path)
+		return nil
 	}
-
-	msg := fmt.Sprintf("added user %q to group %q at the identity provider", username, group)
-	e.log.Info("Joined group", "userId", m.UserID, "groupId", m.GroupID)
+	msg := fmt.Sprintf("asked the KOG to add user %q to group %q", cr.Spec.Username, e.path)
+	e.log.Info("Requested group membership", "group", e.path)
 	e.rec.Event(cr, plumbingevent.Normal(reasonGroupJoined, actionJoinGroup, msg))
-	e.emitIdP(ctx, cr, auditActionJoinGroup, "put", w, nil)
+	e.emitKOG(ctx, cr, kog, auditActionJoinGroup, "create", "POST", nil)
 	return nil
 }
 
-// Delete removes the membership: DELETE /admin/realms/{realm}/users/{userId}/groups/{groupId}.
-// A user or group that no longer exists counts as done.
+// Update is never called: Observe reports an existing object as up to date,
+// because nothing in it can change (username, group and realm are immutable).
+func (e *external) Update(context.Context, resource.Managed) error { return nil }
+
+// Delete asks the KOG to remove the membership, by deleting its object. The
+// KOG leaves the group, verifies it, and only then lets the object go; Observe
+// reports it existing until then, so the finalizer is held for exactly that
+// long. A membership that is not in effect (the KOG says it is not a member:
+// the user or the group is missing) changes nothing and is not recorded.
 func (e *external) Delete(ctx context.Context, mg resource.Managed) error {
 	cr, ok := mg.(*groupmembershipv1alpha1.GroupMembership)
 	if !ok {
@@ -261,26 +380,28 @@ func (e *external) Delete(ctx context.Context, mg resource.Managed) error {
 	ctx, end := e.span(ctx, "groupmembership.leave")
 	defer end()
 
-	username, group := cr.Spec.Username, cr.Spec.Group
-	w, err := e.gw.Leave(ctx, username, group)
-	if err != nil {
-		e.emitIdP(ctx, cr, auditActionLeaveGroup, "delete", w, err)
-		return fmt.Errorf("cannot remove user from group: %w", err)
+	kog := e.kog
+	if kog == nil || !kog.GetDeletionTimestamp().IsZero() {
+		return nil // nothing to delete, or the KOG is leaving the group already
 	}
-	if !w.Sent() || w.Status == http.StatusNotFound {
-		// No user, no group, or the IdP answered 404 to the DELETE (the user
-		// or the group went away in between): the membership is not in
-		// effect, so nothing was removed. Not recorded, counted; and no
-		// "left" Event, so the log, the Event and the trail agree.
-		e.excluded.Add(ctx, auditActionLeaveGroup, auditing.ReasonAlreadyApplied, 1)
-		e.log.Info("Membership already absent at the identity provider")
+	uid := kog.GetUID()
+	err := e.kube.Delete(ctx, kog, client.Preconditions{UID: &uid})
+	if kerrors.IsNotFound(err) {
 		return nil
 	}
-
-	msg := fmt.Sprintf("removed user %q from group %q at the identity provider", username, group)
-	e.log.Info("Left group")
+	if err != nil {
+		e.emitKOG(ctx, cr, kog, auditActionLeaveGroup, "delete", "DELETE", err)
+		return fmt.Errorf("cannot delete the %s: %w", e.opts.KOGKind, err)
+	}
+	if st := readStatus(kog); st.member != nil && !*st.member {
+		e.excluded.Add(ctx, auditActionLeaveGroup, auditing.ReasonAlreadyApplied, 1)
+		e.log.Info("Membership was not in effect")
+		return nil
+	}
+	msg := fmt.Sprintf("asked the KOG to remove user %q from group %q", cr.Spec.Username, cr.Status.GroupPath)
+	e.log.Info("Requested leaving the group")
 	e.rec.Event(cr, plumbingevent.Normal(reasonGroupLeft, actionLeaveGroup, msg))
-	e.emitIdP(ctx, cr, auditActionLeaveGroup, "delete", w, nil)
+	e.emitKOG(ctx, cr, kog, auditActionLeaveGroup, "delete", "DELETE", nil)
 	return nil
 }
 
@@ -293,3 +414,6 @@ func notReady(reason commonv1.ConditionReason, msg string) commonv1.Condition {
 		Message:            msg,
 	}
 }
+
+// gateInterval is how often the gate looks again for the kind.
+const gateInterval = 30 * time.Second
