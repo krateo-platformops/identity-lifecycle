@@ -178,6 +178,10 @@ finalizer is released only when the object is gone. The controller never updates
 object (its `username`, `group` and `realm` are immutable there), and never sets
 `krateo.io/deletion-policy: orphan` on it (which would leave the membership in place).
 
+> **AccessRequest joins still write directly.** Only `GroupMembership` goes through the KOG. The AccessRequest's tenant join
+> (`membership.join`, old bodies, `server.address`) still writes the membership with the identity provider's admin API; it moves to a
+> `GroupMembership` in a follow-up.
+
 Chart values (`helm/identity-lifecycle/values.yaml`):
 
 ```yaml
