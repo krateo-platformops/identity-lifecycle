@@ -2,6 +2,7 @@ package groupmembership
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	groupmembershipv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/groupmembership/v1alpha1"
@@ -431,3 +432,32 @@ func newKubeWith(t *testing.T, f interceptor.Funcs, objs ...client.Object) clien
 	t.Helper()
 	return fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(objs...).WithInterceptorFuncs(f).Build()
 }
+
+func TestSetupNeverStopsSilently(t *testing.T) {
+	so := func(o *option.GroupMembershipOptions) option.SetupOptions {
+		var s option.SetupOptions
+		s.Controller.Logger = logging.NewNopLogger()
+		s.GroupMembership = o
+		return s
+	}
+	// Enabled without the configuration: a startup error naming both variables, not a quiet no-op.
+	for _, o := range []*option.GroupMembershipOptions{
+		{Enabled: true},
+		{Enabled: true, KOGConfigurationName: "keycloak-admin"},
+		{Enabled: true, KOGConfigurationNamespace: "krateo-system"},
+	} {
+		err := Setup(nil, so(o))
+		if err == nil {
+			t.Fatalf("Setup(%+v) = nil, want an error", o)
+		}
+		if got := err.Error(); !contains(got, EnvPrefix+"KOG_CONFIGURATION_NAME") || !contains(got, EnvPrefix+"KOG_CONFIGURATION_NAMESPACE") {
+			t.Fatalf("the error does not name the settings: %v", err)
+		}
+	}
+	// Explicitly disabled: nothing added, no error (the manager is never touched).
+	if err := Setup(nil, so(&option.GroupMembershipOptions{})); err != nil {
+		t.Fatalf("disabled Setup: %v", err)
+	}
+}
+
+func contains(s, sub string) bool { return strings.Contains(s, sub) }

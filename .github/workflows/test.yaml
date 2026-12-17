@@ -74,7 +74,7 @@ jobs:
           # The main chart ships no CRD: no crds/ (which `helm template` hides without
           # --include-crds) and none in templates/.
           test ! -e helm/identity-lifecycle/crds
-          n=$(helm template t helm/identity-lifecycle --include-crds | grep -c '^kind: CustomResourceDefinition$' || true)
+          n=$(helm template t helm/identity-lifecycle -f hack/ci-values.yaml --include-crds | grep -c '^kind: CustomResourceDefinition$' || true)
           [ "$n" = 0 ] || { echo "::error::identity-lifecycle renders $n CRD(s), want none"; exit 1; }
           out=$(helm template t helm/identity-lifecycle-crds)
           [ "$(grep -c '^kind: CustomResourceDefinition$' <<<"$out")" = 7 ]
@@ -92,19 +92,32 @@ jobs:
         run: |
           set -euo pipefail
           sed -i 's/CHART_VERSION/0.0.0/g' helm/identity-lifecycle/Chart.yaml helm/identity-lifecycle/values.yaml
-          helm lint helm/identity-lifecycle
-          helm template t helm/identity-lifecycle >/dev/null
-          helm template t helm/identity-lifecycle \
+          helm lint helm/identity-lifecycle -f hack/ci-values.yaml
+          helm template t helm/identity-lifecycle -f hack/ci-values.yaml >/dev/null
+          helm template t helm/identity-lifecycle -f hack/ci-values.yaml \
             --set 'identityProvider.secretNamespaces={krateo-system}' \
             --set 'identityResources[0].apiGroup=github.krateo.io' --set 'identityResources[0].resources={collaborators}' \
             | grep -q 'name: identity-lifecycle-idp-secrets'
           # secretRefs: nothing by default; when set, `get` on exactly the named Secrets.
-          n=$(helm template t helm/identity-lifecycle | grep -c 'name: identity-lifecycle-idp-secret-refs' || true)
+          n=$(helm template t helm/identity-lifecycle -f hack/ci-values.yaml | grep -c 'name: identity-lifecycle-idp-secret-refs' || true)
           [ "$n" = 0 ] || { echo "::error::$n per-Secret grant object(s) rendered by default, want none"; exit 1; }
-          helm template t helm/identity-lifecycle --set-json 'identityProvider.secretRefs=[{"namespace":"krateo-system","name":"identity-lifecycle-idp"}]' \
+          helm template t helm/identity-lifecycle -f hack/ci-values.yaml --set-json 'identityProvider.secretRefs=[{"namespace":"krateo-system","name":"identity-lifecycle-idp"}]' \
             | grep -q 'resourceNames: \["identity-lifecycle-idp"\]'
-          if helm template t helm/identity-lifecycle --set-json 'identityProvider.secretRefs=[{"namespace":"krateo-system"}]' >/dev/null 2>&1; then
+          if helm template t helm/identity-lifecycle -f hack/ci-values.yaml --set-json 'identityProvider.secretRefs=[{"namespace":"krateo-system"}]' >/dev/null 2>&1; then
             echo "::error::a secretRefs entry without a name was accepted (it would grant nothing nameable)"; exit 1; fi
+      - name: no silent stop on upgrade (GroupMembership needs its KOG configurationRef, or is explicitly off)
+        run: |
+          set -euo pipefail
+          # Enabled by default and no configurationRef: the render FAILS and names the key.
+          if out=$(helm template t helm/identity-lifecycle 2>&1); then
+            echo "::error::rendered without groupMemberships.kog.configurationRef"; exit 1; fi
+          grep -qF 'groupMemberships.kog.configurationRef.name is required' <<<"$out" || { echo "::error::refused, but not for the key: $out"; exit 1; }
+          # Explicitly off: renders, no KOG RBAC, the controller told it is off.
+          off=$(helm template t helm/identity-lifecycle --set groupMemberships.enabled=false)
+          if grep -qF 'keycloakusergroupmemberships' <<<"$off"; then echo "::error::off, yet the KOG RBAC rendered"; exit 1; fi
+          grep -A1 'IDENTITY_LIFECYCLE_GM_ENABLED' <<<"$off" | grep -qF '"false"'
+          on=$(helm template t helm/identity-lifecycle -f hack/ci-values.yaml)
+          grep -qF 'keycloakusergroupmemberships' <<<"$on"
       - name: the audit actor comes from the downward API, and namespaces are get-only
         # Every audit record names the controller's ServiceAccount, read from the pod's own
         # fields; the preview key needs a get on Namespaces and nothing more.
@@ -124,9 +137,9 @@ jobs:
       - name: schema rejects wildcard and Secret grants
         run: |
           # `! cmd` never trips `set -e`, so each refusal is asserted explicitly: an accepted render fails.
-          if helm template t helm/identity-lifecycle --set 'identityResources[0].apiGroup=*' --set 'identityResources[0].resources={x}' >/dev/null 2>&1; then
+          if helm template t helm/identity-lifecycle -f hack/ci-values.yaml --set 'identityResources[0].apiGroup=*' --set 'identityResources[0].resources={x}' >/dev/null 2>&1; then
             echo "::error::a wildcard apiGroup was accepted"; exit 1; fi
-          if helm template t helm/identity-lifecycle --set 'identityResources[0].apiGroup=' --set 'identityResources[0].resources={secrets}' >/dev/null 2>&1; then
+          if helm template t helm/identity-lifecycle -f hack/ci-values.yaml --set 'identityResources[0].apiGroup=' --set 'identityResources[0].resources={secrets}' >/dev/null 2>&1; then
             echo "::error::a grant on core Secrets was accepted"; exit 1; fi
       - name: values schema is closed, and global stays open
         # The installer's componentValues is additionalProperties:false with a CI check refusing
@@ -138,7 +151,7 @@ jobs:
           # key, as helm quotes it: a render that fails for any other reason proves nothing.
           refused() {
             local key=$1 json=$2 out
-            if out=$(helm template t "$chart" --set-json "$json" 2>&1); then
+            if out=$(helm template t "$chart" -f hack/ci-values.yaml --set-json "$json" 2>&1); then
               echo "::error::accepted: $json"; exit 1
             fi
             if ! grep -qF -- "'$key'" <<<"$out"; then
@@ -163,8 +176,8 @@ jobs:
 
           # The default values render, and closing the objects refuses nothing the templates read:
           # every declared leaf is set, and each one reaches the Deployment.
-          default=$(helm template t "$chart")
-          out=$(helm template t "$chart" \
+          default=$(helm template t "$chart" -f hack/ci-values.yaml)
+          out=$(helm template t "$chart" -f hack/ci-values.yaml \
             --set-json 'resources={"limits":{"cpu":"1","memory":"1Gi"},"requests":{"cpu":"100m","memory":"128Mi"}}' \
             --set-json 'podSecurityContext={"runAsNonRoot":true,"runAsUser":1000,"runAsGroup":2000}' \
             --set-json 'securityContext={"allowPrivilegeEscalation":false,"readOnlyRootFilesystem":false,"capabilities":{"drop":["ALL","NET_RAW"]}}' \
@@ -179,7 +192,7 @@ jobs:
           # The composition controller injects `global` into every component chart at install: a
           # schema refusing it fails only in-cluster, as a chart-inspector 500. It stays open,
           # whatever the controller adds to it, and renders nothing.
-          injected=$(helm template t "$chart" \
+          injected=$(helm template t "$chart" -f hack/ci-values.yaml \
             --set-json 'global={"compositionName":"il","compositionNamespace":"krateo-system","compositionId":"00000000-0000-0000-0000-000000000000","compositionApiVersion":"composition.krateo.io/v0-1-0","compositionGroup":"composition.krateo.io","compositionKind":"IdentityLifecycle","compositionResource":"identitylifecycles","compositionInstalledVersion":"0.0.0","gracefullyPaused":"false","krateoNamespace":"krateo-system","imageRegistry":"registry.example"}' \
             --set global.anyFutureKey.nested=x)
           if [ "$injected" != "$default" ]; then

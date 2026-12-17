@@ -17,10 +17,12 @@ const (
 	DefaultKOGKind    = "KeycloakUserGroupMembership"
 )
 
-// OptionsFromEnv reads the controller's settings. It never fails: a missing
-// configurationRef is reported by Setup, which leaves the controller off.
+// OptionsFromEnv reads the controller's settings. It never fails: Setup refuses
+// to start when the controller is enabled and the configurationRef is missing.
+// Unset means disabled: only the chart (groupMemberships.enabled) turns it on.
 func OptionsFromEnv() *option.GroupMembershipOptions {
 	return &option.GroupMembershipOptions{
+		Enabled:                   env.Bool(EnvPrefix+"ENABLED", false),
 		KOGConfigurationName:      env.String(EnvPrefix+"KOG_CONFIGURATION_NAME", ""),
 		KOGConfigurationNamespace: env.String(EnvPrefix+"KOG_CONFIGURATION_NAMESPACE", ""),
 		KOGGroup:                  env.String(EnvPrefix+"KOG_GROUP", DefaultKOGGroup),

@@ -510,6 +510,16 @@ SAMPLER
   render_tree_chart
   T_UP=$(date +%s)
   helm upgrade il-crds "$W/identity-lifecycle-crds" -n $NS --wait --timeout 5m > $W/up1.log 2>&1 && pass "helm upgrade il-crds ($UPGRADE_FROM -> this tree)" || fatal "CRDs upgrade: $(tail -3 $W/up1.log)"
+  # No silent stop on upgrade: the same upgrade without the configurationRef is REFUSED at render, naming the key,
+  # and the running release (joins and leavers) is untouched.
+  tree_values | yq 'del(.groupMemberships)' > $W/values-noref.yaml
+  REV_BEFORE=$(helm -n $NS history il -o json | jq 'length')
+  if helm upgrade il "$W/identity-lifecycle" -n $NS -f $W/values-noref.yaml --timeout 2m > $W/up-noref.log 2>&1; then
+    fail "an upgrade without groupMemberships.kog.configurationRef was accepted"
+  else
+    grep -qF 'groupMemberships.kog.configurationRef.name is required' $W/up-noref.log && pass "an upgrade without groupMemberships.kog.configurationRef is refused, naming the key" || fail "refused, but not for the key: $(tail -3 $W/up-noref.log)"
+  fi
+  expect "$(helm -n $NS history il -o json | jq 'length')" "$REV_BEFORE" "the refused upgrade created no release revision"
   tree_values > $W/values.yaml
   helm upgrade il "$W/identity-lifecycle" -n $NS -f $W/values.yaml --wait --timeout 5m > $W/up2.log 2>&1 && pass "helm upgrade il ($UPGRADE_FROM -> this tree)" || fatal "app upgrade: $(tail -3 $W/up2.log)"
   expect "$(kc -n $NS get deploy identity-lifecycle-controller -o jsonpath='{.spec.template.spec.containers[0].image}')" "$IL_IMAGE" "the image of this tree runs"

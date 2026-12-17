@@ -34,10 +34,13 @@ controller:
 # reports the error and retries). The realm chart's users[].groups GroupMemberships live in the realm
 # release namespace.
 groupMemberships:
+  # true: the controller reconciles GroupMemberships, and the render FAILS unless kog.configurationRef is set
+  # (an upgrade can never silently stop the joins and the leavers). false: no GroupMembership is reconciled and
+  # the RBAC is not rendered; a GroupMembership deleted meanwhile stays pending on its finalizer.
+  enabled: true
   kog:
     # The KeycloakUserGroupMembershipConfiguration (bearer token of a realm admin) the objects use.
-    # REQUIRED: while it is empty the controller logs an error, starts nothing, and no GroupMembership
-    # is reconciled (no join, and no leave when a user leaves).
+    # REQUIRED while enabled.
     configurationRef:
       name: ""
       namespace: ""

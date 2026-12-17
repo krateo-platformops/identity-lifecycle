@@ -182,8 +182,9 @@ Chart values (`helm/identity-lifecycle/values.yaml`):
 
 ```yaml
 groupMemberships:
+  enabled: true                 # default; false = no GroupMembership is reconciled (explicit, see below)
   kog:
-    configurationRef:           # REQUIRED: the KeycloakUserGroupMembershipConfiguration
+    configurationRef:           # REQUIRED while enabled: the KeycloakUserGroupMembershipConfiguration
       name: keycloak-admin      # (bearer token of a realm admin) the objects name
       namespace: krateo-system
     # the kind the KOG serves, if its values changed it (resourceGroup, restDefinitions.usergroupmembership.kind)
@@ -192,9 +193,13 @@ groupMemberships:
     kind: KeycloakUserGroupMembership
 ```
 
-While `configurationRef` is empty the controller logs an error, starts nothing, and no
-`GroupMembership` is reconciled (no join, and no leave when a user is deactivated); the chart
-prints a warning (`NOTES.txt`). While the KOG kind is not served (keycloak-config-kog < 0.23.0, or
+**No silent stop.** `groupMemberships.enabled` is `true` by default and `configurationRef` has no
+default (the configuration is the install's own), so a `helm install` or `helm upgrade` that does not set
+`groupMemberships.kog.configurationRef.name` and `.namespace` **fails at render**, naming the key; the
+release is untouched and keeps joining and removing. The controller itself refuses to start when it is
+enabled without them. Only `groupMemberships.enabled: false` runs without GroupMembership
+reconciliation (no join, no leave when a user is deactivated, and a deleted `GroupMembership` stays
+pending on its finalizer): an explicit choice, logged at start. While the KOG kind is not served (keycloak-config-kog < 0.23.0, or
 not installed) the controller waits and retries every 30 s without failing the rest of the
 controller, and says so in its log. The ClusterRole grants exactly `get`, `list`, `watch`, `create`
 and `delete` on that resource (no `update`, no `patch`).

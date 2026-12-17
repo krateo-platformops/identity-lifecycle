@@ -32,12 +32,12 @@ VALUES
 fail=0
 err() { echo "::error::$*"; fail=1; }
 
-default=$(helm template t "$tmp/chart")
+default=$(helm template t "$tmp/chart" -f "$root/hack/ci-values.yaml")
 for k in accessrequests ClusterPolicy MutatingPolicy ValidatingPolicy ResourceQuota 'name: identity-lifecycle-intake' IDENTITY_LIFECYCLE_AR_ agentclientrequests keycloakclientenablements IDENTITY_LIFECYCLE_ACR_; do
   grep -q -- "$k" <<<"$default" && err "the default render has '$k': the feature must be off by default"
 done
 
-out=$(helm template t "$tmp/chart" -f "$tmp/on.yaml")
+out=$(helm template t "$tmp/chart" -f "$root/hack/ci-values.yaml" -f "$tmp/on.yaml")
 docs="$tmp/docs"; mkdir -p "$docs"
 # One file per document, to inspect objects one by one.
 awk -v d="$docs" '/^---/{n++; next} {print > (d "/" n ".yaml")}' <<<"$out"
@@ -76,7 +76,7 @@ grep -q 'identity-lifecycle-intake' $maps && err "the intake is opted in to the 
 grep -A1 'usernameCheck:' $maps | grep -q 'allowed: true' || err "the mapping does not allow the username check"
 grep -q 'groups:' $maps && err "the mapping carries groups"
 # The render fails, never skips, when authn's mapping CRD cannot be verified.
-if o=$(helm template t "$tmp/chart" -f "$tmp/on.yaml" --set accessRequest.authn.usernameCheckCRDVerified=false 2>&1); then
+if o=$(helm template t "$tmp/chart" -f "$root/hack/ci-values.yaml" -f "$tmp/on.yaml" --set accessRequest.authn.usernameCheckCRDVerified=false 2>&1); then
   err "rendered without a verified authn mapping CRD"
 elif ! grep -q 'serves spec.usernameCheck' <<<"$o"; then
   err "refused, but not for the authn mapping CRD: $o"
@@ -132,21 +132,21 @@ if [ -n "$ptrole" ]; then
   grep -v '^ *#' "$ptrole" | grep -qE 'secrets|\*|list|watch|create|delete' && err "the prior-trial Role grants more than get + patch"
 fi
 grep -q 'IDENTITY_LIFECYCLE_AR_PRIOR_TRIAL_ENABLED' <<<"$out" || err "the prior-trial check is not on by default"
-off=$(helm template t "$tmp/chart" -f "$tmp/on.yaml" --set accessRequest.priorTrial.enabled=false)
+off=$(helm template t "$tmp/chart" -f "$root/hack/ci-values.yaml" -f "$tmp/on.yaml" --set accessRequest.priorTrial.enabled=false)
 grep -qE 'name: identity-lifecycle-prior-trial|PRIOR_TRIAL_' <<<"$off" && err "accessRequest.priorTrial.enabled=false still renders the prior-trial Role or env"
 kr=$(by '^kind: ClusterRole$' 'rbac.kyverno.io/aggregate-to-admission-controller: "true"')
 [ -n "$kr" ] || err "Kyverno's admission controller is not granted accessrequests"
 [ -n "$kr" ] && { grep -q 'verbs: \["get", "list", "watch"\]' "$kr" || err "Kyverno's grant is not read-only"; }
 grep -q 'tenant-namespace-on-login' <<<"$out" && err "the chart renders another policy"
 # The policies are not optional: there is no value that turns them off.
-if o=$(helm template t "$tmp/chart" -f "$tmp/on.yaml" --set accessRequest.decidedByPolicy.enabled=false 2>&1); then
+if o=$(helm template t "$tmp/chart" -f "$root/hack/ci-values.yaml" -f "$tmp/on.yaml" --set accessRequest.decidedByPolicy.enabled=false 2>&1); then
   err "accessRequest.decidedByPolicy was accepted: the decided-by policies must not be switchable off"
 elif ! grep -qF "'decidedByPolicy'" <<<"$o"; then
   err "refused, but not for decidedByPolicy: $o"
 fi
 
 # The intake needs the gateway's CIDRs: without them the render fails.
-if o=$(helm template t "$tmp/chart" -f "$tmp/on.yaml" --set-json 'accessRequest.intake.trustedProxies=[]' 2>&1); then
+if o=$(helm template t "$tmp/chart" -f "$root/hack/ci-values.yaml" -f "$tmp/on.yaml" --set-json 'accessRequest.intake.trustedProxies=[]' 2>&1); then
   err "the intake rendered without trustedProxies"
 elif ! grep -q 'trustedProxies is required with the intake' <<<"$o"; then
   err "refused, but not for trustedProxies: $o"
@@ -166,12 +166,12 @@ done
 [ -n "$(grep -l '"resourcequotas"' "$docs"/*.yaml)" ] || err "the controller cannot read the quota"
 
 # A ServiceAccount cannot be listed as a decider.
-if helm template t "$tmp/chart" -f "$tmp/on.yaml" --set-json 'accessRequest.deciders={"users":["system:serviceaccount:krateo-system:x"]}' >/dev/null 2>&1; then
+if helm template t "$tmp/chart" -f "$root/hack/ci-values.yaml" -f "$tmp/on.yaml" --set-json 'accessRequest.deciders={"users":["system:serviceaccount:krateo-system:x"]}' >/dev/null 2>&1; then
   err "a ServiceAccount was accepted as a decider"
 fi
 
 # Required settings.
-if o=$(helm template t "$tmp/chart" --set accessRequest.enabled=true 2>&1); then
+if o=$(helm template t "$tmp/chart" -f "$root/hack/ci-values.yaml" --set accessRequest.enabled=true 2>&1); then
   err "an enabled controller without Keycloak settings rendered"
 elif ! grep -q 'accessRequest.keycloak.url is required' <<<"$o"; then
   err "refused, but not for the Keycloak url: $o"
@@ -186,7 +186,7 @@ agentClientRequests:
     crdVerified: true
     configurationRef: {name: keycloak-admin, namespace: krateo-system}
 VALUES
-acr=$(helm template t "$tmp/chart" -f "$tmp/on.yaml" -f "$tmp/acr.yaml")
+acr=$(helm template t "$tmp/chart" -f "$root/hack/ci-values.yaml" -f "$tmp/on.yaml" -f "$tmp/acr.yaml")
 adocs="$tmp/acr-docs"; mkdir -p "$adocs"
 awk -v d="$adocs" '/^---/{n++; next} {print > (d "/" n ".yaml")}' <<<"$acr"
 aby() { grep -l -- "$1" "$adocs"/*.yaml | xargs grep -l -- "$2" || true; }
@@ -216,15 +216,15 @@ if [ -n "$avpol" ]; then
 fi
 [ -n "$ampol" ] && { grep -q 'resources: \["agentclientrequests"\]' "$ampol" || err "the mutation does not match agentclientrequests"; }
 grep -q 'IDENTITY_LIFECYCLE_ACR_ENABLED' "$(aby '^kind: Deployment$' 'name: identity-lifecycle-controller$')" || err "the controller is not configured for agentclientrequests"
-if o=$(helm template t "$tmp/chart" -f "$tmp/on.yaml" --set agentClientRequests.kog.configurationRef.name=a --set agentClientRequests.kog.configurationRef.namespace=b --set agentClientRequests.enabled=true 2>&1); then
+if o=$(helm template t "$tmp/chart" -f "$root/hack/ci-values.yaml" -f "$tmp/on.yaml" --set agentClientRequests.kog.configurationRef.name=a --set agentClientRequests.kog.configurationRef.namespace=b --set agentClientRequests.enabled=true 2>&1); then
   err "agentClientRequests rendered without the KeycloakClientEnablement CRD verified"
 elif ! grep -q 'agentClientRequests.kog.crdVerified=true' <<<"$o"; then
   err "refused, but not for the unverified KeycloakClientEnablement CRD: $o"
 fi
-if helm template t "$tmp/chart" --set agentClientRequests.enabled=true >/dev/null 2>&1; then
+if helm template t "$tmp/chart" -f "$root/hack/ci-values.yaml" --set agentClientRequests.enabled=true >/dev/null 2>&1; then
   err "agentClientRequests rendered without accessRequest"
 fi
-if o=$(helm template t "$tmp/chart" -f "$tmp/on.yaml" --set agentClientRequests.enabled=true 2>&1); then
+if o=$(helm template t "$tmp/chart" -f "$root/hack/ci-values.yaml" -f "$tmp/on.yaml" --set agentClientRequests.enabled=true 2>&1); then
   err "agentClientRequests rendered without the KOG configurationRef"
 elif ! grep -q 'agentClientRequests.kog.configurationRef.name is required' <<<"$o"; then
   err "refused, but not for the KOG configurationRef: $o"

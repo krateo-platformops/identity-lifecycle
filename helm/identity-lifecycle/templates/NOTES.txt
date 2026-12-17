@@ -1,6 +1,0 @@
-{{- if not (and .Values.groupMemberships.kog.configurationRef.name .Values.groupMemberships.kog.configurationRef.namespace) }}
-WARNING: groupMemberships.kog.configurationRef is not set. The GroupMembership controller writes memberships through
-the KeycloakUserGroupMembership kind of keycloak-config-kog (>= 0.23.0) and needs the name and namespace of its
-KeycloakUserGroupMembershipConfiguration. Until they are set it reconciles nothing: no GroupMembership joins its
-group, and none leaves when its user is deactivated.
-{{- end }}

@@ -56,7 +56,7 @@ const tracerName = "github.com/krateo-platformops/identity-lifecycle/internal/co
 
 // Setup adds the controller to the manager once the cluster serves the
 // KeycloakUserGroupMembership kind (see gate). It adds nothing, and says why,
-// when the controller is not configured.
+// when the controller is disabled, and fails when it is enabled without its KOG configuration (never a silent stop).
 func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 	name := reconciler.ControllerName(groupmembershipv1alpha1.GroupMembershipGroupKind)
 	log := o.Controller.Logger.WithValues("controller", name)
@@ -65,10 +65,16 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 	if opts == nil {
 		opts = OptionsFromEnv()
 	}
-	if opts.KOGConfigurationName == "" || opts.KOGConfigurationNamespace == "" {
-		log.Error(errors.New("not configured"), "GroupMembership controller OFF: "+EnvPrefix+"KOG_CONFIGURATION_NAME and "+
-			EnvPrefix+"KOG_CONFIGURATION_NAMESPACE name the KeycloakUserGroupMembershipConfiguration the memberships are written with (chart: groupMemberships.kog.configurationRef); no GroupMembership is reconciled, and none is removed when its user leaves, until they are set")
+	if !opts.Enabled {
+		log.Info("GroupMembership controller disabled (" + EnvPrefix + "ENABLED is not true; chart: groupMemberships.enabled): " +
+			"no GroupMembership is reconciled, and none is removed when its user leaves")
 		return nil
+	}
+	if opts.KOGConfigurationName == "" || opts.KOGConfigurationNamespace == "" {
+		// Never a silent stop: an enabled controller without the configuration the memberships are written
+		// with would neither join nor remove anyone, so the process refuses to start.
+		return fmt.Errorf("GroupMembership controller is enabled but %sKOG_CONFIGURATION_NAME and %sKOG_CONFIGURATION_NAMESPACE "+
+			"(chart: groupMemberships.kog.configurationRef) are not both set", EnvPrefix, EnvPrefix)
 	}
 
 	recorder, err := eventrecorder.Create(context.Background(), mgr.GetConfig(), name, nil)

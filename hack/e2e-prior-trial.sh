@@ -218,6 +218,10 @@ kubectl -n "$KS" rollout status deploy/stub --timeout=180s >/dev/null && pass "s
 openssl rand -hex 16 | tr -d '\n' | kubectl -n "$KS" create secret generic ilc-secret --from-file=secret=/dev/stdin >/dev/null
 REPO=${IL_IMAGE%:*}; TAG=${IL_IMAGE##*:}
 cat > "$W/il-values.yaml" <<VALEOF
+# This run does not exercise GroupMembership (hack/e2e-groupmembership.sh does): it is off here, explicitly,
+# since an enabled controller without its KOG configurationRef refuses to render.
+groupMemberships:
+  enabled: false
 image:
   repository: $REPO
   tag: "$TAG"

@@ -68,6 +68,9 @@ type SetupOptions struct {
 // one KeycloakUserGroupMembership (keycloak-config-kog >= 0.23.0) per
 // GroupMembership and derives its status from that object's.
 type GroupMembershipOptions struct {
+	// Enabled: the chart turns the controller on (groupMemberships.enabled). Enabled without a
+	// configurationRef is a startup error, never a silent stop.
+	Enabled bool
 	// KOGConfigurationName and KOGConfigurationNamespace: the
 	// KeycloakUserGroupMembershipConfiguration (bearer token of a realm admin)
 	// the created objects name in spec.configurationRef. Required.

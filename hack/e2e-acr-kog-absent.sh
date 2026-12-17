@@ -221,6 +221,10 @@ done
 helm install il-crds "$W/identity-lifecycle-crds" -n "$KNS" --wait > "$W/crds.log" 2>&1 \
   && pass "CRD chart installed" || { fail "CRD chart"; cat "$W/crds.log"; exit 1; }
 cat > "$W/base.yaml" <<EOF
+# This run does not exercise GroupMembership (hack/e2e-groupmembership.sh does): it is off here, explicitly,
+# since an enabled controller without its KOG configurationRef refuses to render.
+groupMemberships:
+  enabled: false
 image:
   repository: "${IMAGE%%:*}"
   tag: "${IMAGE#*:}"

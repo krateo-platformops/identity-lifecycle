@@ -1,0 +1,8 @@
+# The values every CI render of the identity-lifecycle chart needs and cannot default: the
+# KeycloakUserGroupMembershipConfiguration the GroupMembership controller writes memberships with
+# (the render fails without it unless groupMemberships.enabled is false).
+groupMemberships:
+  kog:
+    configurationRef:
+      name: keycloak-admin
+      namespace: krateo-system

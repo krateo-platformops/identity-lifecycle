@@ -6,6 +6,11 @@ release:
   name: il
   namespace: krateo-system
 set:
+  groupMemberships:
+    kog:
+      configurationRef:
+        name: keycloak-admin
+        namespace: krateo-system
   accessRequest:
     enabled: true
     authn: {usernameCheckCRDVerified: true}
