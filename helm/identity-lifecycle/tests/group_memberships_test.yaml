@@ -1,0 +1,55 @@
+# The GroupMembership controller creates the KeycloakUserGroupMembership of keycloak-config-kog and
+# nothing broader: get/list/watch to read its status, create, delete -- never update, patch or
+# deletecollection -- on exactly that resource, in the group and kind the values name.
+suite: GroupMembership KOG object grants
+templates:
+  - templates/rbac.yaml
+  - templates/deployment.yaml
+release:
+  name: il
+  namespace: krateo-system
+tests:
+  - it: grants exactly get, list, watch, create, delete on the default kind
+    template: templates/rbac.yaml
+    documentSelector: {path: kind, value: ClusterRole}
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["keycloak.ogen.krateo.io"]
+            resources: ["keycloakusergroupmemberships"]
+            verbs: ["get", "list", "watch", "create", "delete"]
+  - it: follows the kind and the group the KOG is configured with
+    template: templates/rbac.yaml
+    documentSelector: {path: kind, value: ClusterRole}
+    set:
+      groupMemberships.kog.group: kc.example.org
+      groupMemberships.kog.kind: Membership
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["kc.example.org"]
+            resources: ["memberships"]
+            verbs: ["get", "list", "watch", "create", "delete"]
+      - notContains:
+          path: rules
+          content:
+            apiGroups: ["keycloak.ogen.krateo.io"]
+            resources: ["keycloakusergroupmemberships"]
+            verbs: ["get", "list", "watch", "create", "delete"]
+  - it: hands the configuration, kind and group to the controller
+    template: templates/deployment.yaml
+    set:
+      groupMemberships.kog.configurationRef.name: keycloak-admin
+      groupMemberships.kog.configurationRef.namespace: krateo-system
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_GM_KOG_CONFIGURATION_NAME, value: keycloak-admin}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_GM_KOG_CONFIGURATION_NAMESPACE, value: krateo-system}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_GM_KOG_KIND, value: KeycloakUserGroupMembership}

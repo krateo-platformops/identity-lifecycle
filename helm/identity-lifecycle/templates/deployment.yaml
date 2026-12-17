@@ -60,6 +60,18 @@ spec:
             {{- end }}
             {{- end }}
             {{- end }}
+            {{- with .Values.groupMemberships.kog }}
+            - name: IDENTITY_LIFECYCLE_GM_KOG_CONFIGURATION_NAME
+              value: {{ .configurationRef.name | quote }}
+            - name: IDENTITY_LIFECYCLE_GM_KOG_CONFIGURATION_NAMESPACE
+              value: {{ .configurationRef.namespace | quote }}
+            - name: IDENTITY_LIFECYCLE_GM_KOG_GROUP
+              value: {{ .group | quote }}
+            - name: IDENTITY_LIFECYCLE_GM_KOG_VERSION
+              value: {{ .version | quote }}
+            - name: IDENTITY_LIFECYCLE_GM_KOG_KIND
+              value: {{ .kind | quote }}
+            {{- end }}
             {{- with .Values.agentClientRequests }}
             {{- if .enabled }}
             - name: IDENTITY_LIFECYCLE_ACR_ENABLED

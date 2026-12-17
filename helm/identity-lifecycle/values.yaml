@@ -20,8 +20,35 @@ controller:
   # this gets one Warning event (reason DependentDeletionStuck). Finalizers are never removed.
   foregroundDeletionWarnAfter: 10m
 
-# Identity-provider client Secrets (UserLifecycle and GroupMembership
-# spec.identityProvider.clientSecretRef). The controller reads Secrets directly from the
+# GroupMembership: the controller writes no membership itself. It creates one
+# KeycloakUserGroupMembership of keycloak-config-kog (>= 0.23.0) per GroupMembership, in the
+# GroupMembership's namespace, and derives the status from it; the KOG is the only writer of
+# memberships to Keycloak.
+#
+# Leaver, and the kind: a UserLifecycle that lists `groupmemberships` in identityResources still deletes the
+# user's GroupMemberships, which deletes these objects, which makes the KOG leave the groups.
+#
+# NAMESPACES: keycloak-config-kog >= 0.22.0 admits a KOG object only in its release namespace,
+# admission.allowedNamespaces and the namespaces matching admission.namespaceSelector. Every namespace
+# a GroupMembership lives in must be one of them, or the create is refused (the GroupMembership then
+# reports the error and retries). The realm chart's users[].groups GroupMemberships live in the realm
+# release namespace.
+groupMemberships:
+  kog:
+    # The KeycloakUserGroupMembershipConfiguration (bearer token of a realm admin) the objects use.
+    # REQUIRED: while it is empty the controller logs an error, starts nothing, and no GroupMembership
+    # is reconciled (no join, and no leave when a user leaves).
+    configurationRef:
+      name: ""
+      namespace: ""
+    # The kind the KOG serves, as the KOG's values set it (resourceGroup and
+    # restDefinitions.usergroupmembership.kind). The RBAC follows them.
+    group: keycloak.ogen.krateo.io
+    version: v1
+    kind: KeycloakUserGroupMembership
+
+# Identity-provider client Secrets (UserLifecycle spec.identityProvider.clientSecretRef, and a
+# GroupMembership's whose spec.group is a bare name, the only case it reads). The controller reads Secrets directly from the
 # API server (never through an informer cache), so a plain `get` is all it needs.
 identityProvider:
   # PREFERRED: exactly these Secrets. Renders one Role per namespace whose rule names

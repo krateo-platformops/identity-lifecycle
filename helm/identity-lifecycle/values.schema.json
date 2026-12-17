@@ -216,6 +216,30 @@
         }
       }
     },
+    "groupMemberships": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The GroupMembership controller creates one KeycloakUserGroupMembership of keycloak-config-kog (>= 0.23.0) per GroupMembership.",
+      "properties": {
+        "kog": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "configurationRef": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "name": {"type": "string"},
+                "namespace": {"type": "string"}
+              }
+            },
+            "group": {"type": "string", "minLength": 1},
+            "version": {"type": "string", "minLength": 1},
+            "kind": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9]*$"}
+          }
+        }
+      }
+    },
     "agentClientRequests": {
       "type": "object",
       "additionalProperties": false,
