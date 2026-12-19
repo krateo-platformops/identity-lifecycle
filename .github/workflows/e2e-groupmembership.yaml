@@ -1,0 +1,114 @@
+name: e2e-groupmembership
+
+# GroupMembership end to end (hack/e2e-groupmembership.sh) on a throwaway kind cluster with a real Keycloak and the
+# keycloak-config-kog delegation stack: identity-lifecycle creates one KeycloakUserGroupMembership per GroupMembership
+# and derives the status from it. "fresh": this tree's charts and an image built from it (path membership that does
+# not touch the same-named group of another parent, bare-name compatibility, delete, the leaver, the audit records, the
+# namespace allowlist, immutability, RBAC). "upgrade": a RELEASED identity-lifecycle that wrote the memberships itself,
+# upgraded to this tree while the membership is sampled once a second and the realm's admin events are counted.
+# No credentials: every Secret is generated per run, kept in the cluster and never printed.
+#
+# The KOG chart: the published keycloak-config-kog chart KOG_VERSION (oci://ghcr.io/krateo-blueprints/charts), the first
+# release that serves KeycloakUserGroupMembership; a workflow_dispatch input can try another published version.
+on:
+  workflow_dispatch:
+    inputs:
+      kog_version:
+        description: Published keycloak-config-kog chart version
+        default: "0.23.0"
+  pull_request:
+    paths:
+      - hack/e2e-groupmembership.sh
+      - .github/workflows/e2e-groupmembership.yaml
+      - internal/**
+      - apis/**
+      - main.go
+      - Dockerfile
+      - go.mod
+      - go.sum
+      - helm/identity-lifecycle/**
+      - helm/identity-lifecycle-crds/**
+  push:
+    branches:
+      - main
+    paths:
+      - hack/e2e-groupmembership.sh
+      - .github/workflows/e2e-groupmembership.yaml
+      - internal/**
+      - apis/**
+      - main.go
+      - Dockerfile
+      - go.mod
+      - go.sum
+      - helm/identity-lifecycle/**
+      - helm/identity-lifecycle-crds/**
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    name: ${{ matrix.arm }}${{ matrix.from && format(' (from {0})', matrix.from) || '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arm: fresh
+            from: ""
+            min_pass: "100"
+          - arm: upgrade
+            from: "0.11.0"
+            min_pass: "40"
+    env:
+      KOG_VERSION: ${{ inputs.kog_version || '0.23.0' }}
+      OASGEN_VERSION: "1.15.0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v3.19.0
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          install_only: true
+      - name: Install pyyaml
+        run: python3 -m pip install --quiet pyyaml
+      - name: build the controller image from this tree
+        run: docker build -t identity-lifecycle:e2e .
+      - name: pull the keycloak-config-kog chart
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/kog"
+          helm pull oci://ghcr.io/krateo-blueprints/charts/keycloak-config-kog --version "$KOG_VERSION" --destination "$RUNNER_TEMP/kog"
+          mv "$RUNNER_TEMP/kog/keycloak-config-kog-$KOG_VERSION.tgz" "$RUNNER_TEMP/kog/kog.tgz"
+      - name: e2e
+        env:
+          OUT: ${{ runner.temp }}/out
+          ARM: ${{ matrix.arm }}
+          UPGRADE_FROM: ${{ matrix.from }}
+        run: |
+          set -euo pipefail
+          export KUBECONFIG="$RUNNER_TEMP/kind.kubeconfig"
+          kind create cluster --name e2e --kubeconfig "$KUBECONFIG" --wait 120s
+          kind load docker-image identity-lifecycle:e2e --name e2e
+          EXPECT_CONTEXT=kind-e2e IL_IMAGE=identity-lifecycle:e2e KOG_CHART="$RUNNER_TEMP/kog/kog.tgz" \
+            bash hack/e2e-groupmembership.sh 2>&1 | tee "$RUNNER_TEMP/e2e.log"
+      - name: the arm ran and reported no failure
+        if: always()
+        run: |
+          set -euo pipefail
+          grep -E '^(PASS|FAIL|SUMMARY)|^(samples|admin events)|^  (il-|[0-9]+ )' "$RUNNER_TEMP/e2e.log" || true
+          grep -qE '^SUMMARY FAILS=0 ' "$RUNNER_TEMP/e2e.log"
+          n=$(grep -c '^PASS ' "$RUNNER_TEMP/e2e.log")
+          echo "$n PASS lines (floor ${{ matrix.min_pass }})"
+          test "$n" -ge "${{ matrix.min_pass }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: e2e-groupmembership-${{ matrix.arm }}
+          path: ${{ runner.temp }}/out
+          if-no-files-found: warn
+      - name: delete the cluster
+        if: always()
+        run: kind delete cluster --name e2e --kubeconfig "$RUNNER_TEMP/kind.kubeconfig" || true

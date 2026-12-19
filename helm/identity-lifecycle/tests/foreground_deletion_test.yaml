@@ -7,6 +7,12 @@ templates:
 release:
   name: il
   namespace: krateo-system
+set:
+  groupMemberships:
+    kog:
+      configurationRef:
+        name: keycloak-admin
+        namespace: krateo-system
 tests:
   - it: defaults the warning bound to 10m
     template: templates/deployment.yaml

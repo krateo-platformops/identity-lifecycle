@@ -190,6 +190,10 @@ helm install il-crds "$W/identity-lifecycle-crds" -n krateo-system --wait > "$W/
 # The identity provider is never reached (nothing here is Approved against it); the Secret only has to exist.
 openssl rand -hex 16 | tr -d '\n' | kubectl -n krateo-system create secret generic ilc-secret --from-file=secret=/dev/stdin >/dev/null
 cat > "$W/il-values.yaml" <<VALEOF
+# This run does not exercise GroupMembership (hack/e2e-groupmembership.sh does): it is off here, explicitly,
+# since an enabled controller without its KOG configurationRef refuses to render.
+groupMemberships:
+  enabled: false
 image:
   tag: "$IL_IMAGE_TAG"
 controller:

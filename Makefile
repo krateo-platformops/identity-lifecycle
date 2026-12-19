@@ -31,7 +31,8 @@ lint-charts: ## helm lint and render every chart (identity-lifecycle, identity-l
 	  for c in helm/*/; do \
 	    n="$$(basename "$$c")"; cp -R "$$c" "$$tmp/$$n"; \
 	    sed -i.bak 's/CHART_VERSION/0.0.0/g' "$$tmp/$$n/Chart.yaml" "$$tmp/$$n/values.yaml"; \
-	    helm lint --strict "$$tmp/$$n" && helm template "$$n" "$$tmp/$$n" >/dev/null || exit 1; \
+	    v=""; [ "$$n" = identity-lifecycle ] && v="-f $(CURDIR)/hack/ci-values.yaml"; \
+	    helm lint --strict "$$tmp/$$n" $$v && helm template "$$n" "$$tmp/$$n" $$v >/dev/null || exit 1; \
 	  done
 
 .PHONY: check-access-request-chart

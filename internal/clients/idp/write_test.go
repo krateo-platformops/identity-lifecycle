@@ -6,10 +6,9 @@ import (
 	"testing"
 
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
-	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp/idptest"
 )
 
-// Every group gateway write reports what it sent, for its audit record: the method
+// Every group write reports what it sent, for its audit record: the method
 // and the provider's answer when it reached the wire, the zero Write when it
 // found its effect already there.
 func TestWritesReportWhatWasSent(t *testing.T) {
@@ -29,29 +28,16 @@ func TestWritesReportWhatWasSent(t *testing.T) {
 
 	t.Run("join", func(t *testing.T) {
 		fk, kc := newGroupGateway(t)
-		fk.AddUser(alice)
+		uid := fk.AddUser(alice)
 		fk.AddGroup(member, "")
-		_, w, err := kc.Join(ctx, alice, member)
+		w, err := kc.JoinUserID(ctx, uid, member)
 		check(t, w, err, idp.Write{Method: http.MethodPut, Status: http.StatusNoContent}, false)
 	})
 	t.Run("join, already a member", func(t *testing.T) {
 		fk, kc := newGroupGateway(t)
-		fk.SetMember(fk.AddUser(alice), fk.AddGroup(member, ""))
-		_, w, err := kc.Join(ctx, alice, member)
+		uid := fk.AddUser(alice)
+		fk.SetMember(uid, fk.AddGroup(member, ""))
+		w, err := kc.JoinUserID(ctx, uid, member)
 		check(t, w, err, idp.Write{}, false)
-	})
-	t.Run("leave", func(t *testing.T) {
-		fk, kc := newGroupGateway(t)
-		fk.SetMember(fk.AddUser(alice), fk.AddGroup(member, ""))
-		w, err := kc.Leave(ctx, alice, member)
-		check(t, w, err, idp.Write{Method: http.MethodDelete, Status: http.StatusNoContent}, false)
-	})
-	t.Run("leave, 404 is done but reported", func(t *testing.T) {
-		fk, kc := newGroupGateway(t)
-		fk.AddUser(alice)
-		fk.AddGroup(member, "")
-		fk.Force(idptest.CallLeave, http.StatusNotFound)
-		w, err := kc.Leave(ctx, alice, member)
-		check(t, w, err, idp.Write{Method: http.MethodDelete, Status: http.StatusNotFound}, false)
 	})
 }

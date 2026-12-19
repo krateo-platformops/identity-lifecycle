@@ -75,9 +75,15 @@ spec:
             properties:
               group:
                 description: |-
-                  Group: the name of the identity-provider group, matched exactly and
-                  resolved to its id on every observation. The group may not exist yet:
-                  the controller waits for it (phase WaitingForGroup).
+                  Group: the group, as its full path in the realm ("/org-a/dev": a name is
+                  unique only among the groups of one parent, a path is unique). The group
+                  may not exist yet: the controller waits for it (phase WaitingForGroup).
+
+                  A value without a leading "/" is a legacy bare name, kept for the objects
+                  that predate paths: the controller resolves it, once, to the path of the
+                  one group that has that exact name, top-level or not (two groups with
+                  the name is refused, as it always was), and waits while none has it. It
+                  then keeps that path. Prefer the path.
                 minLength: 1
                 type: string
                 x-kubernetes-validations:
@@ -85,23 +91,25 @@ spec:
                   rule: self == oldSelf
               identityProvider:
                 description: |-
-                  IdentityProvider: connection and credentials of the identity-provider
-                  admin API, the same shape as UserLifecycle spec.identityProvider. The
-                  client needs realm-management `view-users` and `manage-users`, the
-                  roles the UserLifecycle hook already uses.
+                  IdentityProvider: the realm, and (deprecated, only for a bare-name group)
+                  the admin API connection.
                 properties:
                   baseURL:
-                    description: 'BaseURL: base URL of the identity provider (e.g.
-                      `https://sso.example.com`).'
+                    description: |-
+                      BaseURL, ClientID, ClientSecretRef and Insecure: connection and
+                      credentials of the identity-provider admin API, the same shape as
+                      UserLifecycle spec.identityProvider. DEPRECATED for a group given as a
+                      path: the keycloak KOG writes the membership with its own credentials, so
+                      the controller reads nothing and these are ignored. They are required
+                      only while spec.group is a bare name, which the controller resolves to a
+                      group path with one read-only lookup (realm-management `view-users`
+                      and `query-groups`).
                     type: string
                   clientID:
-                    description: |-
-                      ClientID: id of the service-account-enabled client used to call the
-                      provider admin API (client_credentials grant).
                     type: string
                   clientSecretRef:
-                    description: 'ClientSecretRef: reference to the secret key holding
-                      the client secret.'
+                    description: A SecretKeySelector is a reference to a secret key
+                      in an arbitrary namespace.
                     properties:
                       key:
                         description: The key to select.
@@ -118,12 +126,19 @@ spec:
                     - namespace
                     type: object
                   insecure:
-                    description: 'Insecure: skip TLS verification (useful with hand
-                      made SSL certs, default: false).'
+                    description: 'Insecure: skip TLS verification of that lookup (default:
+                      false).'
                     type: boolean
                   realm:
-                    description: 'Realm: the realm the user belongs to.'
+                    description: |-
+                      Realm: the realm the user and the group belong to. It is the realm of the
+                      KeycloakUserGroupMembership the controller creates. Immutable: a
+                      membership cannot move between realms.
+                    minLength: 1
                     type: string
+                    x-kubernetes-validations:
+                    - message: realm is immutable
+                      rule: self == oldSelf
                   type:
                     default: keycloak
                     description: 'Type: the identity provider type. Only `keycloak`
@@ -132,9 +147,6 @@ spec:
                     - keycloak
                     type: string
                 required:
-                - baseURL
-                - clientID
-                - clientSecretRef
                 - realm
                 type: object
               username:
@@ -151,6 +163,12 @@ spec:
             - identityProvider
             - username
             type: object
+            x-kubernetes-validations:
+            - message: a group given by bare name needs identityProvider.baseURL,
+                clientID and clientSecretRef to be resolved to its path; give the
+                group as a path (/parent/child) to omit them
+              rule: self.group.startsWith('/') || (has(self.identityProvider.baseURL)
+                && has(self.identityProvider.clientID) && has(self.identityProvider.clientSecretRef))
           status:
             description: A GroupMembershipStatus represents the observed membership.
             properties:
@@ -193,6 +211,11 @@ spec:
               groupId:
                 description: 'GroupID: the identity-provider id the group name resolved
                   to, if the group exists.'
+                type: string
+              groupPath:
+                description: |-
+                  GroupPath: the path of the group the membership is for: spec.group when
+                  it is a path, else the path the bare name resolved to.
                 type: string
               member:
                 description: 'Member: whether the user is a direct member of the group.'

@@ -2,40 +2,53 @@ package groupmembership
 
 import (
 	"context"
-	"net/http"
+	"strings"
 	"testing"
 
 	groupmembershipv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/groupmembership/v1alpha1"
 	userlifecyclev1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/userlifecycle/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp/idptest"
+	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
 	plumbingevent "github.com/krateo-platformops/plumbing/kubeutil/event"
 	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
 	"github.com/krateo-platformops/provider-runtime/pkg/logging"
 	"github.com/krateo-platformops/provider-runtime/pkg/reconciler"
 	"github.com/krateo-platformops/provider-runtime/pkg/reconciler/reconcilertest"
+	corev1 "k8s.io/api/core/v1"
+	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 const (
 	testUser  = "alice"
-	testGroup = "child:acme:member"
+	testGroup = "/org-a/dev"
 	testNS    = "tenant-acme"
+	bareName  = "child:team:member"
 )
 
-func newExternal(t *testing.T) (*idptest.Keycloak, *external) {
+func testOpts() *option.GroupMembershipOptions {
+	o := OptionsFromEnv()
+	o.KOGConfigurationName, o.KOGConfigurationNamespace = "keycloak-admin", "krateo-system"
+	return o
+}
+
+func testScheme(t *testing.T) *runtime.Scheme {
 	t.Helper()
-	fk := idptest.New(t)
-	return fk, &external{
-		gw: idp.NewKeycloak(idp.KeycloakOpts{
-			BaseURL:      fk.URL(),
-			Realm:        idptest.Realm,
-			ClientID:     idptest.ClientID,
-			ClientSecret: idptest.ClientSecret,
-		}),
-		log: logging.NewNopLogger(),
-		rec: plumbingevent.NewNopRecorder(),
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
 	}
+	if err := groupmembershipv1alpha1.SchemeBuilder.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	return scheme
 }
 
 func newGroupMembership(baseURL string) *groupmembershipv1alpha1.GroupMembership {
@@ -43,12 +56,13 @@ func newGroupMembership(baseURL string) *groupmembershipv1alpha1.GroupMembership
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "alice-acme-member",
 			Namespace: testNS,
+			UID:       "uid-membership",
 			Labels:    map[string]string{userlifecyclev1alpha1.UserLabel: testUser},
 		},
 		Spec: groupmembershipv1alpha1.GroupMembershipSpec{
 			Username: testUser,
 			Group:    testGroup,
-			IdentityProvider: userlifecyclev1alpha1.IdentityProviderHook{
+			IdentityProvider: groupmembershipv1alpha1.GroupMembershipIdentityProvider{
 				Type:     "keycloak",
 				BaseURL:  baseURL,
 				Realm:    idptest.Realm,
@@ -60,6 +74,26 @@ func newGroupMembership(baseURL string) *groupmembershipv1alpha1.GroupMembership
 			},
 		},
 	}
+}
+
+// newExternal is an external over a fake API server, the fake Keycloak (for the
+// bare-name lookup) and the objects given.
+func newExternal(t *testing.T, objs ...client.Object) (*idptest.Keycloak, client.Client, *external) {
+	t.Helper()
+	fk := idptest.New(t)
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "keycloak-client", Namespace: "krateo-system"},
+		Data:       map[string][]byte{"clientSecret": []byte(idptest.ClientSecret)},
+	}
+	kube := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(append(objs, secret)...).Build()
+	c := &connector{kube: kube, nsReader: kube, opts: testOpts(), log: logging.NewNopLogger(), rec: plumbingevent.NewNopRecorder()}
+	e := &external{
+		kube: kube, nsReader: kube, opts: c.opts, log: c.log, rec: c.rec,
+		resolver: func(ctx context.Context) (idp.GroupResolver, error) {
+			return c.resolver(ctx, newGroupMembership(fk.URL()))
+		},
+	}
+	return fk, kube, e
 }
 
 // observe runs Observe through provider-runtime's Ready-contract assertion:
@@ -81,184 +115,349 @@ func wantReady(t *testing.T, cr *groupmembershipv1alpha1.GroupMembership, status
 	}
 }
 
-// 1. user and group exist, not a member: Create PUTs, then the membership is reported.
-func TestJoinWhenNotAMember(t *testing.T) {
-	fk, e := newExternal(t)
-	uid := fk.AddUser(testUser)
-	gid := fk.AddGroup(testGroup, "")
-	cr := newGroupMembership(fk.URL())
+func getKOG(t *testing.T, kube client.Reader, cr *groupmembershipv1alpha1.GroupMembership) *unstructured.Unstructured {
+	t.Helper()
+	u := newKOG(testOpts())
+	if err := kube.Get(context.Background(), types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}, u); err != nil {
+		t.Fatalf("get the KOG object: %v", err)
+	}
+	return u
+}
+
+// setKOGStatus plays the KOG: it reports what it observed in Keycloak.
+func setKOGStatus(t *testing.T, kube client.Client, cr *groupmembershipv1alpha1.GroupMembership, status map[string]any) {
+	t.Helper()
+	u := getKOG(t, kube, cr)
+	if err := unstructured.SetNestedMap(u.Object, status, "status"); err != nil {
+		t.Fatal(err)
+	}
+	if err := kube.Update(context.Background(), u); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// ownedKOG is the object of cr as the controller creates it.
+func ownedKOG(cr *groupmembershipv1alpha1.GroupMembership, path string) *unstructured.Unstructured {
+	return buildKOG(cr, testOpts(), path)
+}
+
+// 1. The object the controller creates: a path as given, the realm of the
+// identity provider, the configuration it names, owned by the GroupMembership,
+// and no deletion-policy annotation (which would orphan the membership).
+func TestCreateBuildsTheKOGObject(t *testing.T) {
+	_, kube, e := newExternal(t)
+	cr := newGroupMembership("http://unused")
 
 	obs := observe(t, e, cr)
 	if obs.ResourceExists {
-		t.Fatalf("not a member yet: the membership must not exist, got %+v", obs)
+		t.Fatalf("no object yet: the membership must not exist, got %+v", obs)
 	}
 	if cr.Status.Phase != groupmembershipv1alpha1.PhasePending {
-		t.Fatalf("want phase %s, got %s", groupmembershipv1alpha1.PhasePending, cr.Status.Phase)
+		t.Fatalf("want phase Pending, got %s", cr.Status.Phase)
 	}
 	wantReady(t, cr, metav1.ConditionFalse, groupmembershipv1alpha1.ReasonNotMember)
-
 	if err := e.Create(context.Background(), cr); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if got := fk.Calls(idptest.CallJoin); got != 1 {
-		t.Fatalf("want 1 PUT, got %d", got)
-	}
-	if want := "/admin/realms/" + idptest.Realm + "/users/" + uid + "/groups/" + gid; fk.LastPath(idptest.CallJoin) != want {
-		t.Fatalf("want PUT %s, got %s", want, fk.LastPath(idptest.CallJoin))
+		t.Fatal(err)
 	}
 
-	obs = observe(t, e, cr)
-	if !obs.ResourceExists || !obs.ResourceUpToDate {
-		t.Fatalf("member now: want existing and up to date, got %+v", obs)
+	u := getKOG(t, kube, cr)
+	if u.GetAPIVersion() != "keycloak.ogen.krateo.io/v1" || u.GetKind() != "KeycloakUserGroupMembership" {
+		t.Fatalf("kind %s %s", u.GetAPIVersion(), u.GetKind())
+	}
+	if u.GetNamespace() != testNS || u.GetName() != cr.Name {
+		t.Fatalf("the object must be in the namespace of the GroupMembership and carry its name, got %s/%s", u.GetNamespace(), u.GetName())
+	}
+	for k, want := range map[string]string{
+		"realm": idptest.Realm, "username": testUser, "group": testGroup,
+	} {
+		if got, _, _ := unstructured.NestedString(u.Object, "spec", k); got != want {
+			t.Errorf("spec.%s = %q, want %q", k, got, want)
+		}
+	}
+	if n, _, _ := unstructured.NestedString(u.Object, "spec", "configurationRef", "name"); n != "keycloak-admin" {
+		t.Errorf("configurationRef.name = %q", n)
+	}
+	if n, _, _ := unstructured.NestedString(u.Object, "spec", "configurationRef", "namespace"); n != "krateo-system" {
+		t.Errorf("configurationRef.namespace = %q", n)
+	}
+	if !ours(u, cr) {
+		t.Fatal("the object must be owned by the GroupMembership")
+	}
+	if refs := u.GetOwnerReferences(); len(refs) != 1 || refs[0].Controller == nil || !*refs[0].Controller {
+		t.Fatalf("want one controller ownerReference, got %+v", refs)
+	}
+	if _, ok := u.GetAnnotations()["krateo.io/deletion-policy"]; ok {
+		t.Fatal("a deletion-policy annotation would orphan the membership on delete")
+	}
+}
+
+// The kind and group are configurable, as the KOG's resourceGroup and kind are.
+func TestKindAndGroupAreConfigurable(t *testing.T) {
+	o := testOpts()
+	o.KOGGroup, o.KOGVersion, o.KOGKind = "kc.example.org", "v2", "Membership"
+	cr := newGroupMembership("http://unused")
+	u := buildKOG(cr, o, testGroup)
+	if u.GetAPIVersion() != "kc.example.org/v2" || u.GetKind() != "Membership" {
+		t.Fatalf("got %s %s", u.GetAPIVersion(), u.GetKind())
+	}
+	if kogResource(o) != "memberships" {
+		t.Fatalf("resource %q", kogResource(o))
+	}
+}
+
+// 2. The status follows the KOG's.
+func TestStatusFollowsTheKOG(t *testing.T) {
+	cases := []struct {
+		name   string
+		status map[string]any
+		phase  string
+		ready  metav1.ConditionStatus
+		reason commonv1.ConditionReason
+		member *bool
+	}{
+		{"member", map[string]any{"member": true, "userId": "u1", "groupId": "g1", "reason": ""},
+			groupmembershipv1alpha1.PhaseMember, metav1.ConditionTrue, commonv1.ReasonAvailable, boolp(true)},
+		{"not a member, nothing missing", map[string]any{"member": false, "userId": "u1", "groupId": "g1", "reason": ""},
+			groupmembershipv1alpha1.PhasePending, metav1.ConditionFalse, groupmembershipv1alpha1.ReasonNotMember, boolp(false)},
+		{"user missing", map[string]any{"member": false, "reason": "user not found in realm r: alice"},
+			groupmembershipv1alpha1.PhaseWaitingForUser, metav1.ConditionFalse, groupmembershipv1alpha1.ReasonUserNotFound, boolp(false)},
+		{"group missing", map[string]any{"member": false, "reason": "group not found in realm r: /org-a/dev"},
+			groupmembershipv1alpha1.PhaseWaitingForGroup, metav1.ConditionFalse, groupmembershipv1alpha1.ReasonGroupNotFound, boolp(false)},
+		{"not observed yet", nil,
+			groupmembershipv1alpha1.PhasePending, metav1.ConditionFalse, groupmembershipv1alpha1.ReasonNotMember, nil},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			cr := newGroupMembership("http://unused")
+			kog := ownedKOG(cr, testGroup)
+			if c.status != nil {
+				_ = unstructured.SetNestedMap(kog.Object, c.status, "status")
+			}
+			_, _, e := newExternal(t, kog)
+			obs := observe(t, e, cr)
+			if !obs.ResourceExists || !obs.ResourceUpToDate {
+				t.Fatalf("an existing object is up to date (nothing in it is ever updated), got %+v", obs)
+			}
+			if cr.Status.Phase != c.phase {
+				t.Fatalf("phase %q, want %q", cr.Status.Phase, c.phase)
+			}
+			wantReady(t, cr, c.ready, c.reason)
+			if (c.member == nil) != (cr.Status.Member == nil) || (c.member != nil && *c.member != *cr.Status.Member) {
+				t.Fatalf("member %v, want %v", cr.Status.Member, c.member)
+			}
+			if cr.Status.GroupPath != testGroup {
+				t.Fatalf("groupPath %q", cr.Status.GroupPath)
+			}
+		})
+	}
+}
+
+func boolp(b bool) *bool { return &b }
+
+// 3. An object not made for this GroupMembership is never adopted, written or deleted.
+func TestForeignObjectIsRefused(t *testing.T) {
+	cr := newGroupMembership("http://unused")
+	foreign := ownedKOG(cr, testGroup)
+	foreign.SetOwnerReferences(nil)
+	_, kube, e := newExternal(t, foreign)
+	if _, err := e.Observe(context.Background(), cr); err == nil {
+		t.Fatal("an object with this name that this GroupMembership did not create must be an error")
+	}
+	if err := e.Delete(context.Background(), cr); err != nil {
+		t.Fatal(err)
+	}
+	if err := kube.Get(context.Background(), client.ObjectKeyFromObject(foreign), newKOG(testOpts())); err != nil {
+		t.Fatalf("the foreign object must survive a Delete: %v", err)
+	}
+}
+
+// 4. A bare name is resolved to the path of the one group that has it, top-level or not.
+func TestBareNameResolvesToItsPath(t *testing.T) {
+	t.Run("top-level", func(t *testing.T) {
+		fk, kube, e := newExternal(t)
+		fk.AddGroup(bareName, "")
+		cr := newGroupMembership(fk.URL())
+		cr.Spec.Group = bareName
+		_ = observe(t, e, cr)
+		if err := e.Create(context.Background(), cr); err != nil {
+			t.Fatal(err)
+		}
+		if g, _, _ := unstructured.NestedString(getKOG(t, kube, cr).Object, "spec", "group"); g != "/"+bareName {
+			t.Fatalf("group %q", g)
+		}
+	})
+	t.Run("subgroup: the lookup a bare name always had", func(t *testing.T) {
+		fk, kube, e := newExternal(t)
+		fk.AddGroup(bareName, fk.AddGroup("tenants", ""))
+		cr := newGroupMembership(fk.URL())
+		cr.Spec.Group = bareName
+		_ = observe(t, e, cr)
+		if err := e.Create(context.Background(), cr); err != nil {
+			t.Fatal(err)
+		}
+		if g, _, _ := unstructured.NestedString(getKOG(t, kube, cr).Object, "spec", "group"); g != "/tenants/"+bareName {
+			t.Fatalf("group %q", g)
+		}
+		if cr.Status.GroupPath != "/tenants/"+bareName {
+			t.Fatalf("status.groupPath %q", cr.Status.GroupPath)
+		}
+	})
+	t.Run("ambiguous is refused, as it always was", func(t *testing.T) {
+		fk, _, e := newExternal(t)
+		fk.AddGroup(bareName, fk.AddGroup("a", ""))
+		fk.AddGroup(bareName, fk.AddGroup("b", ""))
+		cr := newGroupMembership(fk.URL())
+		cr.Spec.Group = bareName
+		if _, err := e.Observe(context.Background(), cr); err == nil {
+			t.Fatal("two groups with the name must be an error")
+		}
+	})
+	t.Run("missing is waited for, and no object is created", func(t *testing.T) {
+		fk, kube, e := newExternal(t)
+		cr := newGroupMembership(fk.URL())
+		cr.Spec.Group = bareName
+		obs := observe(t, e, cr)
+		if !obs.ResourceExists || !obs.ResourceUpToDate {
+			t.Fatalf("waiting is reported as existing and up to date (no Create), got %+v", obs)
+		}
+		if cr.Status.Phase != groupmembershipv1alpha1.PhaseWaitingForGroup {
+			t.Fatalf("phase %q", cr.Status.Phase)
+		}
+		wantReady(t, cr, metav1.ConditionFalse, groupmembershipv1alpha1.ReasonGroupNotFound)
+		if err := kube.Get(context.Background(), client.ObjectKeyFromObject(cr), newKOG(testOpts())); !kerrors.IsNotFound(err) {
+			t.Fatalf("no object while the group does not exist: %v", err)
+		}
+	})
+	t.Run("a path needs no lookup and no credential", func(t *testing.T) {
+		fk, _, e := newExternal(t)
+		e.resolver = func(context.Context) (idp.GroupResolver, error) {
+			t.Fatal("a path must not be resolved")
+			return nil, nil
+		}
+		cr := newGroupMembership(fk.URL())
+		cr.Spec.IdentityProvider.BaseURL, cr.Spec.IdentityProvider.ClientID, cr.Spec.IdentityProvider.ClientSecretRef = "", "", nil
+		_ = observe(t, e, cr)
+		if fk.Calls(idptest.CallGroups) != 0 || fk.Calls(idptest.CallToken) != 0 {
+			t.Fatal("a path must reach nothing at the identity provider")
+		}
+	})
+}
+
+// 5. Create never touches an existing object, and a path's two groups of one name stay apart.
+func TestCreateIsIdempotentAndPathsAreVerbatim(t *testing.T) {
+	_, kube, e := newExternal(t)
+	cr := newGroupMembership("http://unused")
+	cr.Spec.Group = "/org-b/dev"
+	_ = observe(t, e, cr)
+	if err := e.Create(context.Background(), cr); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Create(context.Background(), cr); err != nil {
+		t.Fatalf("a second create (the object appeared since Observe) is not an error: %v", err)
+	}
+	if g, _, _ := unstructured.NestedString(getKOG(t, kube, cr).Object, "spec", "group"); g != "/org-b/dev" {
+		t.Fatalf("the path must be passed verbatim, got %q", g)
+	}
+}
+
+// 6. A GroupMembership that is a member already (written by the previous release) keeps its status
+// while the KOG reads it for the first time, and the hand-over is not a join.
+func TestUpgradeKeepsMemberUntilTheKOGReports(t *testing.T) {
+	_, _, e := newExternal(t)
+	cr := newGroupMembership("http://unused")
+	cr.Status.Phase, cr.Status.Member = groupmembershipv1alpha1.PhaseMember, boolp(true)
+
+	obs := observe(t, e, cr)
+	if obs.ResourceExists {
+		t.Fatalf("no object yet: Create must run, got %+v", obs)
 	}
 	if cr.Status.Phase != groupmembershipv1alpha1.PhaseMember || cr.Status.Member == nil || !*cr.Status.Member {
-		t.Fatalf("want phase Member and member=true, got %s %v", cr.Status.Phase, cr.Status.Member)
+		t.Fatalf("a member must stay Member through the hand-over, got %s %v", cr.Status.Phase, cr.Status.Member)
 	}
-	if cr.Status.UserID != uid || cr.Status.GroupID != gid {
-		t.Fatalf("want resolved ids %s/%s in status, got %s/%s", uid, gid, cr.Status.UserID, cr.Status.GroupID)
+	if err := e.Create(context.Background(), cr); err != nil {
+		t.Fatal(err)
 	}
-	wantReady(t, cr, metav1.ConditionTrue, commonv1.ReasonAvailable)
-}
-
-// 2. already a member: up to date, no PUT.
-func TestAlreadyAMemberDoesNotPut(t *testing.T) {
-	fk, e := newExternal(t)
-	fk.SetMember(fk.AddUser(testUser), fk.AddGroup(testGroup, ""))
-	cr := newGroupMembership(fk.URL())
-
-	obs := observe(t, e, cr)
-	if !obs.ResourceExists || !obs.ResourceUpToDate {
-		t.Fatalf("want existing and up to date, got %+v", obs)
+	// The object exists, the KOG has not observed it: still Member.
+	_ = observe(t, e, cr)
+	if cr.Status.Phase != groupmembershipv1alpha1.PhaseMember {
+		t.Fatalf("phase %q before the KOG reports", cr.Status.Phase)
 	}
 	wantReady(t, cr, metav1.ConditionTrue, commonv1.ReasonAvailable)
-
-	// Even an Update (never asked for by Observe) does not re-PUT.
-	if err := e.Update(context.Background(), cr); err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	// Once it reports otherwise, the status follows it.
+	kog := getKOGFrom(t, e, cr)
+	_ = unstructured.SetNestedMap(kog.Object, map[string]any{"member": false, "reason": ""}, "status")
+	if err := e.kube.Update(context.Background(), kog); err != nil {
+		t.Fatal(err)
 	}
-	if got := fk.Calls(idptest.CallJoin); got != 0 {
-		t.Fatalf("already a member: want no PUT, got %d", got)
-	}
-}
-
-// 3. user missing: waiting reason, nothing to create, no error.
-func TestUserMissingWaits(t *testing.T) {
-	fk, e := newExternal(t)
-	gid := fk.AddGroup(testGroup, "")
-	cr := newGroupMembership(fk.URL())
-
-	obs := observe(t, e, cr)
-	if !obs.ResourceExists || !obs.ResourceUpToDate {
-		t.Fatalf("waiting for the user: the reconciler must neither create nor update, got %+v", obs)
-	}
-	if cr.Status.Phase != groupmembershipv1alpha1.PhaseWaitingForUser {
-		t.Fatalf("want phase %s, got %s", groupmembershipv1alpha1.PhaseWaitingForUser, cr.Status.Phase)
-	}
-	wantReady(t, cr, metav1.ConditionFalse, groupmembershipv1alpha1.ReasonUserNotFound)
-	if cr.Status.UserID != "" || cr.Status.GroupID != gid || cr.Status.Member == nil || *cr.Status.Member {
-		t.Fatalf("want no user id, group id %s, member=false; got %+v", gid, cr.Status)
-	}
-	if got := fk.Calls(idptest.CallJoin); got != 0 {
-		t.Fatalf("no PUT without a user, got %d", got)
-	}
-
-	// The user appears (first login): the next poll moves on to joining.
-	fk.AddUser(testUser)
-	if obs := observe(t, e, cr); obs.ResourceExists {
-		t.Fatalf("user now exists, not a member: want create, got %+v", obs)
+	_ = observe(t, e, cr)
+	if cr.Status.Phase != groupmembershipv1alpha1.PhasePending {
+		t.Fatalf("the KOG's answer wins once given, got %q", cr.Status.Phase)
 	}
 }
 
-// 4. group missing: its own waiting reason.
-func TestGroupMissingWaits(t *testing.T) {
-	fk, e := newExternal(t)
-	uid := fk.AddUser(testUser)
-	cr := newGroupMembership(fk.URL())
-
-	obs := observe(t, e, cr)
-	if !obs.ResourceExists || !obs.ResourceUpToDate {
-		t.Fatalf("waiting for the group: the reconciler must neither create nor update, got %+v", obs)
-	}
-	if cr.Status.Phase != groupmembershipv1alpha1.PhaseWaitingForGroup {
-		t.Fatalf("want phase %s, got %s", groupmembershipv1alpha1.PhaseWaitingForGroup, cr.Status.Phase)
-	}
-	wantReady(t, cr, metav1.ConditionFalse, groupmembershipv1alpha1.ReasonGroupNotFound)
-	if cr.Status.UserID != uid || cr.Status.GroupID != "" {
-		t.Fatalf("want user id %s and no group id, got %+v", uid, cr.Status)
-	}
-	if got := fk.Calls(idptest.CallJoin); got != 0 {
-		t.Fatalf("no PUT without a group, got %d", got)
-	}
+func getKOGFrom(t *testing.T, e *external, cr *groupmembershipv1alpha1.GroupMembership) *unstructured.Unstructured {
+	return getKOG(t, e.kube, cr)
 }
 
-// An identity-provider failure is an error (Ready NotObserved), not a waiting state.
-func TestObserveSurfacesProviderErrors(t *testing.T) {
-	fk, e := newExternal(t)
-	fk.AddUser(testUser)
-	fk.Force(idptest.CallLookupUser, http.StatusForbidden)
-	cr := newGroupMembership(fk.URL())
-
-	if _, err := e.Observe(context.Background(), cr); err == nil {
-		t.Fatal("a 403 from the identity provider must not read as a missing user")
-	}
-}
-
-// 5a. delete: DELETE is called and the membership is gone.
-func TestDeleteRemovesMembership(t *testing.T) {
-	fk, e := newExternal(t)
-	uid := fk.AddUser(testUser)
-	gid := fk.AddGroup(testGroup, "")
-	fk.SetMember(uid, gid)
-	cr := newGroupMembership(fk.URL())
-	now := metav1.Now()
-	cr.SetDeletionTimestamp(&now)
-
-	if obs := observe(t, e, cr); !obs.ResourceExists {
-		t.Fatalf("being deleted while a member: Delete must be called, got %+v", obs)
+// 7. Delete removes the object (and so the membership); an object already leaving is left alone.
+func TestDeleteRemovesTheObject(t *testing.T) {
+	cr := newGroupMembership("http://unused")
+	kog := ownedKOG(cr, testGroup)
+	_ = unstructured.SetNestedMap(kog.Object, map[string]any{"member": true}, "status")
+	_, kube, e := newExternal(t, kog)
+	if _, err := e.Observe(context.Background(), cr); err != nil {
+		t.Fatal(err)
 	}
 	if err := e.Delete(context.Background(), cr); err != nil {
-		t.Fatalf("unexpected error: %v", err)
+		t.Fatal(err)
 	}
-	if got := fk.Calls(idptest.CallLeave); got != 1 {
-		t.Fatalf("want 1 DELETE, got %d", got)
-	}
-	if fk.IsMember(uid, gid) {
-		t.Fatal("membership must be removed")
-	}
-	if obs := observe(t, e, cr); obs.ResourceExists {
-		t.Fatalf("membership gone: the finalizer must be released, got %+v", obs)
+	if err := kube.Get(context.Background(), client.ObjectKeyFromObject(kog), newKOG(testOpts())); !kerrors.IsNotFound(err) {
+		t.Fatalf("the object must be deleted: %v", err)
 	}
 }
 
-// 5b. delete when the user is already gone: completes, no DELETE.
-func TestDeleteWhenUserIsGone(t *testing.T) {
-	fk, e := newExternal(t)
-	fk.AddGroup(testGroup, "")
-	cr := newGroupMembership(fk.URL())
-	now := metav1.Now()
-	cr.SetDeletionTimestamp(&now)
-
-	if obs := observe(t, e, cr); obs.ResourceExists {
-		t.Fatalf("no user: nothing to delete, the finalizer must be released, got %+v", obs)
+func TestDeleteWithoutAnObjectIsDone(t *testing.T) {
+	_, _, e := newExternal(t)
+	cr := newGroupMembership("http://unused")
+	if _, err := e.Observe(context.Background(), cr); err != nil {
+		t.Fatal(err)
 	}
 	if err := e.Delete(context.Background(), cr); err != nil {
-		t.Fatalf("a missing user means no membership: %v", err)
-	}
-	if got := fk.Calls(idptest.CallLeave); got != 0 {
-		t.Fatalf("no DELETE without a user, got %d", got)
+		t.Fatal(err)
 	}
 }
 
-// A Create racing with the user's removal is an error, not a silent success.
-func TestCreateWhenUserVanishedIsAnError(t *testing.T) {
-	fk, e := newExternal(t)
-	fk.AddGroup(testGroup, "")
-	cr := newGroupMembership(fk.URL())
+// newKubeWith is a fake API server with the interceptors and objects given.
+func newKubeWith(t *testing.T, f interceptor.Funcs, objs ...client.Object) client.Client {
+	t.Helper()
+	return fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(objs...).WithInterceptorFuncs(f).Build()
+}
 
-	if err := e.Create(context.Background(), cr); err == nil {
-		t.Fatal("Create without a user must fail, so the runtime does not record a membership that was never made")
+func TestSetupNeverStopsSilently(t *testing.T) {
+	so := func(o *option.GroupMembershipOptions) option.SetupOptions {
+		var s option.SetupOptions
+		s.Controller.Logger = logging.NewNopLogger()
+		s.GroupMembership = o
+		return s
 	}
-	if got := fk.Calls(idptest.CallJoin); got != 0 {
-		t.Fatalf("no PUT without a user, got %d", got)
+	// Enabled without the configuration: a startup error naming both variables, not a quiet no-op.
+	for _, o := range []*option.GroupMembershipOptions{
+		{Enabled: true},
+		{Enabled: true, KOGConfigurationName: "keycloak-admin"},
+		{Enabled: true, KOGConfigurationNamespace: "krateo-system"},
+	} {
+		err := Setup(nil, so(o))
+		if err == nil {
+			t.Fatalf("Setup(%+v) = nil, want an error", o)
+		}
+		if got := err.Error(); !contains(got, EnvPrefix+"KOG_CONFIGURATION_NAME") || !contains(got, EnvPrefix+"KOG_CONFIGURATION_NAMESPACE") {
+			t.Fatalf("the error does not name the settings: %v", err)
+		}
+	}
+	// Explicitly disabled: nothing added, no error (the manager is never touched).
+	if err := Setup(nil, so(&option.GroupMembershipOptions{})); err != nil {
+		t.Fatalf("disabled Setup: %v", err)
 	}
 }
+
+func contains(s, sub string) bool { return strings.Contains(s, sub) }

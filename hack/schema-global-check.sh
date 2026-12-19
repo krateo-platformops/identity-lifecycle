@@ -42,7 +42,9 @@ while IFS= read -r -d '' schema; do
   rm -rf "${tmp:?}/${name}"
   cp -R "$dir" "$tmp/$name"
   find "$tmp/$name" -maxdepth 1 \( -name Chart.yaml -o -name values.yaml \) -exec sed -i.bak 's/CHART_VERSION/0.0.0/g' {} +
-  if ! helm template schema-global "$tmp/$name" \
+  vals=()
+  [ "$name" = identity-lifecycle ] && vals=(-f "$root/hack/ci-values.yaml")
+  if ! helm template schema-global "$tmp/$name" ${vals[@]+"${vals[@]}"} \
     --set global.injectedByInstall=true \
     --set global.injected.nested=x >/dev/null 2>"$tmp/err"; then
     echo "::error file=${schema}::install-shaped render with an injected 'global' failed:"

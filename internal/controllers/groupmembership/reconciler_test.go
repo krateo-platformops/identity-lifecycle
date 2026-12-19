@@ -6,7 +6,6 @@ import (
 	"time"
 
 	groupmembershipv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/groupmembership/v1alpha1"
-	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp/idptest"
 	plumbingevent "github.com/krateo-platformops/plumbing/kubeutil/event"
 	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
 	"github.com/krateo-platformops/provider-runtime/pkg/logging"
@@ -17,64 +16,51 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
 // These tests drive provider-runtime's real Reconciler (finalizer, create
-// handshake, status writes) over a fake API server and the fake Keycloak, so
-// the mapping of Observe's answers onto Create/Delete/finalizer is proven on
-// the path the controller runs, not only on the ExternalClient methods.
+// handshake, status writes) over a fake API server, with the test playing the
+// KOG (it writes the status the KOG would), so the mapping of Observe's
+// answers onto Create/Delete/finalizer is proven on the path the controller
+// runs, not only on the ExternalClient methods.
 
 const pollInterval = 3 * time.Minute
 
 type harness struct {
 	t    *testing.T
-	fk   *idptest.Keycloak
 	kube client.Client
 	r    *reconciler.Reconciler
 	key  client.ObjectKey
+	cr   *groupmembershipv1alpha1.GroupMembership
 }
 
-func newHarness(t *testing.T) *harness {
+func newHarness(t *testing.T, mutate func(*groupmembershipv1alpha1.GroupMembership)) *harness {
 	t.Helper()
-	fk := idptest.New(t)
-
-	scheme := runtime.NewScheme()
-	if err := corev1.AddToScheme(scheme); err != nil {
-		t.Fatal(err)
+	cr := newGroupMembership("http://unused")
+	if mutate != nil {
+		mutate(cr)
 	}
-	if err := groupmembershipv1alpha1.SchemeBuilder.AddToScheme(scheme); err != nil {
-		t.Fatal(err)
-	}
-
-	cr := newGroupMembership(fk.URL())
-	secret := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      cr.Spec.IdentityProvider.ClientSecretRef.Name,
-			Namespace: cr.Spec.IdentityProvider.ClientSecretRef.Namespace,
-		},
-		Data: map[string][]byte{cr.Spec.IdentityProvider.ClientSecretRef.Key: []byte(idptest.ClientSecret)},
-	}
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "keycloak-client", Namespace: "krateo-system"}}
 	kube := fake.NewClientBuilder().
-		WithScheme(scheme).
+		WithScheme(testScheme(t)).
 		WithStatusSubresource(&groupmembershipv1alpha1.GroupMembership{}).
 		WithObjects(secret, cr).
 		Build()
 
-	r := reconciler.NewReconciler(&prfake.Manager{Client: kube, Scheme: scheme},
+	r := reconciler.NewReconciler(&prfake.Manager{Client: kube, Scheme: testScheme(t)},
 		resource.ManagedKind(groupmembershipv1alpha1.GroupMembershipGroupVersionKind),
 		reconciler.WithExternalConnecter(&connector{
-			kube: kube,
-			log:  logging.NewNopLogger(),
-			rec:  plumbingevent.NewNopRecorder(),
+			kube: kube, nsReader: kube, opts: testOpts(),
+			log: logging.NewNopLogger(), rec: plumbingevent.NewNopRecorder(),
 		}),
 		reconciler.WithPollInterval(pollInterval),
 		reconciler.WithLogger(logging.NewNopLogger()),
 	)
-	return &harness{t: t, fk: fk, kube: kube, r: r, key: client.ObjectKeyFromObject(cr)}
+	return &harness{t: t, kube: kube, r: r, key: client.ObjectKeyFromObject(cr), cr: cr}
 }
 
 func (h *harness) reconcile() reconcile.Result {
@@ -95,38 +81,71 @@ func (h *harness) get() *groupmembershipv1alpha1.GroupMembership {
 	return cr
 }
 
-func TestReconcileJoinsThenStaysUpToDate(t *testing.T) {
-	h := newHarness(t)
-	uid := h.fk.AddUser(testUser)
-	gid := h.fk.AddGroup(testGroup, "")
+func (h *harness) kog() (*unstructured.Unstructured, error) {
+	u := newKOG(testOpts())
+	return u, h.kube.Get(context.Background(), h.key, u)
+}
 
-	h.reconcile() // finalizer + Create (PUT)
-	if got := h.fk.Calls(idptest.CallJoin); got != 1 {
-		t.Fatalf("want 1 PUT, got %d", got)
+// kogReports plays the KOG: it writes what it observed in Keycloak.
+func (h *harness) kogReports(status map[string]any) {
+	h.t.Helper()
+	setKOGStatus(h.t, h.kube, h.cr, status)
+}
+
+func (h *harness) ageCreateHandshake() {
+	h.t.Helper()
+	// The runtime trusts a "does not exist" only once the creation grace
+	// period after a successful create has passed; age the create handshake
+	// markers so the test does not wait it out.
+	cr := h.get()
+	meta.SetExternalCreatePending(cr, time.Now().Add(-time.Hour-time.Minute))
+	meta.SetExternalCreateSucceeded(cr, time.Now().Add(-time.Hour))
+	if err := h.kube.Update(context.Background(), cr); err != nil {
+		h.t.Fatal(err)
 	}
-	if !h.fk.IsMember(uid, gid) {
-		t.Fatal("user must be a member after the create pass")
+}
+
+func TestReconcileCreatesTheObjectThenFollowsItsStatus(t *testing.T) {
+	h := newHarness(t, nil)
+
+	h.reconcile() // finalizer + Create
+	kog, err := h.kog()
+	if err != nil {
+		t.Fatalf("the create pass must create the object: %v", err)
+	}
+	if !ours(kog, h.get()) {
+		t.Fatal("the object must be owned by the GroupMembership")
 	}
 
+	h.reconcile() // the KOG has not reported
+	if cr := h.get(); cr.Status.Phase != groupmembershipv1alpha1.PhasePending {
+		t.Fatalf("before the KOG reports: phase %q, want Pending", cr.Status.Phase)
+	}
+
+	h.kogReports(map[string]any{"member": true, "userId": "u1", "groupId": "g1", "reason": ""})
 	if res := h.reconcile(); res.RequeueAfter != pollInterval {
 		t.Fatalf("member: want a poll requeue, got %+v", res)
 	}
 	cr := h.get()
-	if cr.Status.Phase != groupmembershipv1alpha1.PhaseMember || cr.Status.UserID != uid || cr.Status.GroupID != gid {
-		t.Fatalf("want persisted Member with ids, got %+v", cr.Status)
+	if cr.Status.Phase != groupmembershipv1alpha1.PhaseMember || cr.Status.UserID != "u1" || cr.Status.GroupID != "g1" || cr.Status.GroupPath != testGroup {
+		t.Fatalf("want persisted Member with ids and path, got %+v", cr.Status)
 	}
 	if c := cr.GetCondition(commonv1.TypeReady); c.Reason != commonv1.ReasonAvailable {
 		t.Fatalf("want Ready Available, got %s %q", c.Reason, c.Message)
 	}
-	if got := h.fk.Calls(idptest.CallJoin); got != 1 {
-		t.Fatalf("up to date: no further PUT, got %d", got)
+	// Positive and negative control: an unchanged reconcile creates nothing more and changes no spec.
+	before, _ := h.kog()
+	h.reconcile()
+	after, _ := h.kog()
+	if before.GetResourceVersion() != after.GetResourceVersion() {
+		t.Fatal("a reconcile of a settled membership must not write the object")
 	}
 }
 
-func TestReconcileWaitsForUserWithoutCreatingOrFailing(t *testing.T) {
-	h := newHarness(t)
-	gid := h.fk.AddGroup(testGroup, "")
-
+func TestReconcileWaitsForTheUserWithoutFailing(t *testing.T) {
+	h := newHarness(t, nil)
+	h.reconcile()
+	h.kogReports(map[string]any{"member": false, "reason": "user not found in realm r: alice"})
 	for i := 0; i < 3; i++ {
 		if res := h.reconcile(); res.RequeueAfter != pollInterval {
 			t.Fatalf("waiting for the user: want a plain poll requeue, got %+v", res)
@@ -142,79 +161,100 @@ func TestReconcileWaitsForUserWithoutCreatingOrFailing(t *testing.T) {
 	if c := cr.GetCondition(commonv1.TypeSynced); c.Status != metav1.ConditionTrue {
 		t.Fatalf("waiting is not an error: want Synced True, got %s %q", c.Status, c.Message)
 	}
-	if meta.GetExternalCreatePending(cr) != (time.Time{}) {
-		t.Fatal("no create must be attempted while the user is missing")
-	}
-	if got := h.fk.Calls(idptest.CallJoin); got != 0 {
-		t.Fatalf("no PUT without a user, got %d", got)
-	}
-
-	// First login: the user appears and the next poll joins.
-	uid := h.fk.AddUser(testUser)
+	// First login: the KOG joins, the next poll reports it.
+	h.kogReports(map[string]any{"member": true, "userId": "u1", "groupId": "g1", "reason": ""})
 	h.reconcile()
-	if !h.fk.IsMember(uid, gid) {
-		t.Fatal("the poll after the user appears must add the membership")
+	if got := h.get().Status.Phase; got != groupmembershipv1alpha1.PhaseMember {
+		t.Fatalf("phase %q once the KOG joined", got)
 	}
 }
 
-func TestReconcileDeleteRemovesMembershipAndFinalizer(t *testing.T) {
-	h := newHarness(t)
-	uid := h.fk.AddUser(testUser)
-	gid := h.fk.AddGroup(testGroup, "")
+// The leaver: deleting the GroupMembership deletes the object, the finalizer is held
+// while the KOG leaves the group (the object lingers), and released when it is gone.
+func TestReconcileDeleteHoldsTheFinalizerUntilTheObjectIsGone(t *testing.T) {
+	h := newHarness(t, nil)
 	h.reconcile()
+	h.kogReports(map[string]any{"member": true, "userId": "u1", "groupId": "g1", "reason": ""})
 	h.reconcile()
-	if !h.fk.IsMember(uid, gid) {
-		t.Fatal("precondition: member")
+	h.ageCreateHandshake()
+	// The KOG holds its own finalizer on the object while it leaves the group.
+	kog, _ := h.kog()
+	kog.SetFinalizers([]string{"example.org/kog"})
+	if err := h.kube.Update(context.Background(), kog); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := h.kube.Delete(context.Background(), h.get()); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcile() // Delete: the object is deleted, and lingers
+	kog, err := h.kog()
+	if err != nil || kog.GetDeletionTimestamp().IsZero() {
+		t.Fatalf("the object must be deleted (terminating while the KOG leaves): %v", err)
+	}
+	h.reconcile() // still there: the finalizer is held
+	if err := h.kube.Get(context.Background(), h.key, &groupmembershipv1alpha1.GroupMembership{}); err != nil {
+		t.Fatalf("the GroupMembership must stay while the KOG has not left: %v", err)
+	}
+	if c := h.get().GetCondition(commonv1.TypeReady); c.Reason != commonv1.ReasonDeleting {
+		t.Fatalf("want Ready Deleting, got %s", c.Reason)
+	}
+
+	// The KOG left and released the object.
+	kog.SetFinalizers(nil)
+	if err := h.kube.Update(context.Background(), kog); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcile()
+	if err := h.kube.Get(context.Background(), h.key, &groupmembershipv1alpha1.GroupMembership{}); !kerrors.IsNotFound(err) {
+		t.Fatalf("want the GroupMembership gone once the object is, got %v", err)
+	}
+}
+
+// The object is gone already (deleted by hand, or the user left earlier): nothing to leave,
+// so the finalizer is released.
+func TestReconcileDeleteWhenTheObjectIsGoneReleasesTheFinalizer(t *testing.T) {
+	h := newHarness(t, nil)
+	h.reconcile()
+	h.ageCreateHandshake()
+	kog, err := h.kog()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.kube.Delete(context.Background(), kog); err != nil {
+		t.Fatal(err)
 	}
 	if len(h.get().GetFinalizers()) == 0 {
 		t.Fatal("precondition: finalizer set")
 	}
+	if err := h.kube.Delete(context.Background(), h.get()); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcile()
+	if err := h.kube.Get(context.Background(), h.key, &groupmembershipv1alpha1.GroupMembership{}); !kerrors.IsNotFound(err) {
+		t.Fatalf("no object, no membership: want the GroupMembership gone, got %v", err)
+	}
+}
 
-	// The runtime trusts a "does not exist" only once the creation grace
-	// period (30s) after a successful create has passed; age the create
-	// handshake markers (pending before succeeded, as the runtime writes
-	// them) so the test does not wait it out.
+// Upgrade: a GroupMembership the previous release left Member keeps its status through the
+// hand-over, and the object is created.
+func TestReconcileUpgradeKeepsAMemberMember(t *testing.T) {
+	h := newHarness(t, nil)
 	cr := h.get()
-	meta.SetExternalCreatePending(cr, time.Now().Add(-time.Hour-time.Minute))
-	meta.SetExternalCreateSucceeded(cr, time.Now().Add(-time.Hour))
-	if err := h.kube.Update(context.Background(), cr); err != nil {
+	cr.Status.Phase, cr.Status.Member = groupmembershipv1alpha1.PhaseMember, boolp(true)
+	cr.Status.UserID, cr.Status.GroupID = "u1", "g1"
+	cr.Status.SetConditions(commonv1.Available())
+	if err := h.kube.Status().Update(context.Background(), cr); err != nil {
 		t.Fatal(err)
 	}
-
-	if err := h.kube.Delete(context.Background(), h.get()); err != nil {
-		t.Fatal(err)
+	for i := 0; i < 3; i++ {
+		h.reconcile()
+		got := h.get()
+		if got.Status.Phase != groupmembershipv1alpha1.PhaseMember || got.Status.Member == nil || !*got.Status.Member {
+			t.Fatalf("pass %d: the membership flickered out of Member: %s %v", i, got.Status.Phase, got.Status.Member)
+		}
 	}
-	h.reconcile() // DELETE
-	if got := h.fk.Calls(idptest.CallLeave); got != 1 {
-		t.Fatalf("want 1 DELETE, got %d", got)
-	}
-	if h.fk.IsMember(uid, gid) {
-		t.Fatal("membership must be removed")
-	}
-	h.reconcile() // membership gone: finalizer released
-	err := h.kube.Get(context.Background(), h.key, &groupmembershipv1alpha1.GroupMembership{})
-	if !kerrors.IsNotFound(err) {
-		t.Fatalf("want the GroupMembership gone, got %v", err)
-	}
-}
-
-func TestReconcileDeleteWhenUserIsGoneReleasesFinalizer(t *testing.T) {
-	h := newHarness(t)
-	h.fk.AddGroup(testGroup, "")
-	h.reconcile() // waiting for the user; finalizer added
-	if len(h.get().GetFinalizers()) == 0 {
-		t.Fatal("precondition: finalizer set")
-	}
-
-	if err := h.kube.Delete(context.Background(), h.get()); err != nil {
-		t.Fatal(err)
-	}
-	h.reconcile()
-	err := h.kube.Get(context.Background(), h.key, &groupmembershipv1alpha1.GroupMembership{})
-	if !kerrors.IsNotFound(err) {
-		t.Fatalf("no user, no membership: want the GroupMembership gone, got %v", err)
-	}
-	if got := h.fk.Calls(idptest.CallLeave); got != 0 {
-		t.Fatalf("no DELETE without a user, got %d", got)
+	if _, err := h.kog(); err != nil {
+		t.Fatalf("the object must be created by the upgrade: %v", err)
 	}
 }

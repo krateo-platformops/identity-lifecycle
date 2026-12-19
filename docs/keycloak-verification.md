@@ -9,13 +9,14 @@ The integration test is excluded from the default build and from CI (no live
 Keycloak there). Run it on demand against any Keycloak that has a
 service-account client with `realm-management` `manage-users` + `view-users`.
 
-The group-membership calls (`ObserveMembership` / `Join` / `Leave`, in
-`internal/clients/idp/groups.go`, driven by the `GroupMembership` controller)
-are covered by unit tests against the stateful fake in
-`internal/clients/idp/idptest`, whose query handling follows the Keycloak 26.0
-admin resources (`GroupsResource.getGroups`, `UserResource.groupMembership` /
-`joinGroup` / `removeMembership`). They have **not** been run against a live
-Keycloak yet; the integration test below covers the deprovision path only.
+The `GroupMembership` controller writes no membership: it creates a
+`KeycloakUserGroupMembership` of keycloak-config-kog, which does. Its only
+Keycloak call is the read-only resolution of a legacy bare group name
+(`ResolveGroupPath`, in `internal/clients/idp/groups.go`), covered by unit tests
+against the stateful fake in `internal/clients/idp/idptest`. The whole path, with a
+real Keycloak and the KOG, runs in CI: `hack/e2e-groupmembership.sh`
+(`.github/workflows/e2e-groupmembership.yaml`). The integration test below covers
+the deprovision path only.
 
 ## What it proves
 

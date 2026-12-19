@@ -219,6 +219,20 @@ named "accessrequestsubmissions status.nextExpiresAt" $SUBM_CRD '["properties","
 named "accessrequestsubmissions status.nextTokenHash" $SUBM_CRD '["properties","status","properties","nextTokenHash"]' '{"type":"string"}'
 named "accessrequestsubmissions status.supersededHash" $SUBM_CRD '["properties","status","properties","supersededHash"]' '{"type":"string"}'
 named "accessrequestsubmissions status.resends" $SUBM_CRD '["properties","status","properties","resends"]' '{"format":"int32","type":"integer"}'
+# groupmemberships: the group is a PATH now and the keycloak KOG writes the membership. The admin-API connection of
+# spec.identityProvider is needed only for a legacy bare-name group (the CEL rule below keeps that requirement for exactly
+# those objects, so no object valid before the upgrade becomes invalid), realm is a non-empty immutable value (it is the
+# realm of the KOG object), and status carries the path. The CRD is identical in 0.8.1, 0.10.0 and 0.11.0, so one list fits.
+GM_CRD=groupmemberships.identity.krateo.io
+named "groupmemberships spec.identityProvider.realm" $GM_CRD '["properties","spec","properties","identityProvider","properties","realm"]' \
+  '{"minLength":1,"type":"string","x-kubernetes-validations":[{"message":"realm is immutable","rule":"self == oldSelf"}]}' '{"type":"string"}'
+named "groupmemberships spec.identityProvider.required" $GM_CRD '["properties","spec","properties","identityProvider","required"]' \
+  '["realm"]' '["baseURL","clientID","clientSecretRef","realm"]'
+GM_RULE="self.group.startsWith('/') || (has(self.identityProvider.baseURL) && has(self.identityProvider.clientID) && has(self.identityProvider.clientSecretRef))"
+GM_MSG='a group given by bare name needs identityProvider.baseURL, clientID and clientSecretRef to be resolved to its path; give the group as a path (/parent/child) to omit them'
+named "groupmemberships spec x-kubernetes-validations (the bare-name rule)" $GM_CRD '["properties","spec","x-kubernetes-validations"]' \
+  "$(jq -cn --arg r "$GM_RULE" --arg m "$GM_MSG" '[{message: $m, rule: $r}]')"
+named "groupmemberships status.groupPath" $GM_CRD '["properties","status","properties","groupPath"]' '{"type":"string"}'
 jq -S "$NAMED_STRIP | $NODESC" "$CRD_BEFORE" > "$W/crds-before-nodesc.json"; jq -S "$NAMED_STRIP | $NODESC" "$CRD_AFTER" > "$W/crds-after-nodesc.json"
 if diff -u "$W/crds-before-nodesc.json" "$W/crds-after-nodesc.json" > "$W/crds.diff"; then upass "the CRDs' served schemas are identical across the upgrade, bar the named additions (diff empty)"; echo "      CRD DIFF: (empty)"
 else ufail "the CRDs changed across the upgrade"; echo "      CRD DIFF:"; sed 's/^/      /' "$W/crds.diff"; fi

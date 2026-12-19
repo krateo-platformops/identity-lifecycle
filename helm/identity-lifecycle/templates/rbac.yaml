@@ -21,6 +21,16 @@ rules:
   - apiGroups: ["identity.krateo.io"]
     resources: ["groupmemberships/status"]
     verbs: ["get", "update", "patch"]
+  {{- if .Values.groupMemberships.enabled }}
+  # The membership object of keycloak-config-kog (>= 0.23.0) the GroupMembership controller creates for
+  # each GroupMembership, which is the only writer of memberships to the identity provider. get/list/watch:
+  # its status is read, and watched, to derive the GroupMembership's. create: one per GroupMembership.
+  # delete: the leave (a GroupMembership deleted by the leaver path, or by hand, deletes it). No update and
+  # no patch: the object is never edited (its username, group and realm are immutable).
+  - apiGroups: [{{ .Values.groupMemberships.kog.group | quote }}]
+    resources: [{{ printf "%ss" (lower .Values.groupMemberships.kog.kind) | quote }}]
+    verbs: ["get", "list", "watch", "create", "delete"]
+  {{- end }}
   {{- if (.Values.agentRegistrationCleanup | default dict).enabled }}
   # The AgentRegistrationCleanup CRs driven by the controller (report only).
   - apiGroups: ["identity.krateo.io"]

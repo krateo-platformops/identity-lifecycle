@@ -8,6 +8,12 @@ templates:
 release:
   name: il
   namespace: krateo-system
+set:
+  groupMemberships:
+    kog:
+      configurationRef:
+        name: keycloak-admin
+        namespace: krateo-system
 tests:
   - it: renders nothing by default
     asserts:

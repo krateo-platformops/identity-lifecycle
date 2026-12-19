@@ -60,6 +60,25 @@ spec:
             {{- end }}
             {{- end }}
             {{- end }}
+            {{- with .Values.groupMemberships }}
+            - name: IDENTITY_LIFECYCLE_GM_ENABLED
+              value: {{ .enabled | default false | quote }}
+            {{- if .enabled }}
+            {{- range $k, $v := dict "groupMemberships.kog.configurationRef.name" .kog.configurationRef.name "groupMemberships.kog.configurationRef.namespace" .kog.configurationRef.namespace }}
+            {{- if not $v }}{{ fail (printf "%s is required: GroupMemberships are written through the KeycloakUserGroupMembership kind of keycloak-config-kog (>= 0.23.0), whose KeycloakUserGroupMembershipConfiguration it names. Without it no GroupMembership would join or leave (a deactivated user would keep the groups). Set it, or set groupMemberships.enabled=false to run without GroupMembership reconciliation (deleting one then stays pending)." $k) }}{{ end }}
+            {{- end }}
+            - name: IDENTITY_LIFECYCLE_GM_KOG_CONFIGURATION_NAME
+              value: {{ .kog.configurationRef.name | quote }}
+            - name: IDENTITY_LIFECYCLE_GM_KOG_CONFIGURATION_NAMESPACE
+              value: {{ .kog.configurationRef.namespace | quote }}
+            - name: IDENTITY_LIFECYCLE_GM_KOG_GROUP
+              value: {{ .kog.group | quote }}
+            - name: IDENTITY_LIFECYCLE_GM_KOG_VERSION
+              value: {{ .kog.version | quote }}
+            - name: IDENTITY_LIFECYCLE_GM_KOG_KIND
+              value: {{ .kog.kind | quote }}
+            {{- end }}
+            {{- end }}
             {{- with .Values.agentClientRequests }}
             {{- if .enabled }}
             - name: IDENTITY_LIFECYCLE_ACR_ENABLED
