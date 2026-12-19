@@ -359,6 +359,27 @@ that render blueprints, never to tenant users.
 
 See [examples/groupmembership.yaml](examples/groupmembership.yaml).
 
+### Upgrading from 0.12.0
+
+Install **keycloak-config-kog >= 0.23.0** first (the chart annotation `krateo.io/requires-keycloak-config-kog` says so): every
+membership, including the ones the AccessRequest join and the adoption create, is written through its `KeycloakUserGroupMembership`
+kind. Then:
+
+- `accessRequest.group` must be the group's **full path** (`/tenants`, `/parent/child`); a bare name is refused.
+- `accessRequest.namespace` must be a namespace the KOG admits (its release namespace, `admission.allowedNamespaces`, or a namespace
+  matching `admission.namespaceSelector`), because the KOG object of the AccessRequest join lives there. Add it before the upgrade.
+- **Adoption.** With the AccessRequest controller and `groupMemberships` enabled, the current direct members of `accessRequest.group`
+  that no `GroupMembership` asserts are adopted (see "Members of the join group are adopted" above): no new value, and they now
+  leave with the user.
+- **Leave.** Deleting a `GroupMembership` (a leaver, or a deleted user) waits for the KOG's first report on its object before it
+  asks the KOG to remove the membership, so a membership is never released while the user is still in the group (see "Upgrading from a
+  release that wrote the membership itself").
+- **The user label.** The controller sets `identity.krateo.io/user` on every `GroupMembership` that lacks it, whoever created it, so the
+  leaver finds it (see "Leaver"). Expect one `UserLabelSet` Event per unlabelled `GroupMembership` after the upgrade, and none after.
+- **render-values.** The chart ships `render-values.yaml` and names it in the `krateo.io/render-values` annotation, so that
+  core-provider (>= 2.13.172) can render the chart without a caller's values and record the images of both pods (the controller and the
+  intake). Nothing to set. It holds placeholders and is never applied to a cluster.
+
 ## Access requests (joiner, from a public form)
 
 An `AccessRequest` (`accessrequests.identity.krateo.io`, namespaced, one namespace:
