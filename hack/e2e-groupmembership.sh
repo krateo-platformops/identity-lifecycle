@@ -731,6 +731,7 @@ done
 # group given by bare name), and none is marked as missing it. The count of records is the positive control.
 MREC='[.[] | select(.a["krateo.action"] == "membership.join" or .a["krateo.action"] == "membership.leave")]'
 [ "$(audit_records | jq "$MREC | length")" -ge 1 ] && pass "positive control: the membership records were read" || fail "no membership record to check the group on"
+echo "membership records without a full-path group (should be none):"; audit_records | jq -c "$MREC | map(select((.a[\"krateo.audit.membership.group\"] // \"\") | test(\"^/[^/]+(/[^/]+)*\$\") | not))[]" | cut -c1-1500
 expect "$(audit_records | jq "$MREC | map(select((.a[\"krateo.audit.membership.group\"] // \"\") | test(\"^/[^/]+(/[^/]+)*\$\") | not)) | length")" 0 "audit: every membership.join / membership.leave record carries krateo.audit.membership.group as a full path"
 expect "$(audit_records | jq "$MREC | map(select((.a[\"krateo.audit.incomplete\"] // \"\") | contains(\"membership_group\"))) | length")" 0 "audit: no membership record is marked membership_group"
 REC=$(audit_records | jq -c '[.[] | select(.a["krateo.action"] == "membership.join" and .a["krateo.audit.affected_user.name"] == "il-alice")][0]')
