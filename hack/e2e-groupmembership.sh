@@ -697,7 +697,9 @@ spec:
 YAML
 lv_out() { ! in_group il-leaver /org-a/dev && ! in_group il-leaver /org-b/dev && ! in_group il-leaver /il-flat; }
 until_cmd 120 5 lv_out && pass "LEAVER: il-leaver is in none of the three groups: $(held il-leaver)" || fail "LEAVER: il-leaver still holds $(held il-leaver)"
-for g in lv-a lv-b lv-bare; do gm_gone $g && pass "LEAVER: GroupMembership $g was deleted" || fail "LEAVER: $g remains"; kog_gone $g && pass "LEAVER: its KOG object is gone" || fail "LEAVER: KOG object $g remains"; done
+# The deletion is asynchronous end to end (the KOG object goes, then the finalizer is released on the next pass of the
+# controller): poll for it, as the LEAVE step above does, not a single read right after the user left the groups.
+for g in lv-a lv-b lv-bare; do until_cmd 60 5 gm_gone $g && pass "LEAVER: GroupMembership $g was deleted" || fail "LEAVER: $g remains"; until_cmd 12 5 kog_gone $g && pass "LEAVER: its KOG object is gone" || fail "LEAVER: KOG object $g remains"; done
 until_cmd 60 5 eval 'test "$(kc get userlifecycles.identity.krateo.io il-leaver -o jsonpath={.status.phase})" = Deprovisioned' && pass "LEAVER: the UserLifecycle is Deprovisioned" || fail "LEAVER: phase $(kc get userlifecycles.identity.krateo.io il-leaver -o jsonpath='{.status.phase}')"
 [ "$(user_enabled il-leaver)" = false ] && pass "LEAVER: the account is disabled" || fail "the account is not disabled"
 in_group il-stays /org-a/dev && gm_field st-a .metadata.name >/dev/null && pass "LEAVER (control): il-stays is still in /org-a/dev and his GroupMembership remains" || fail "LEAVER (control): il-stays lost his membership"
