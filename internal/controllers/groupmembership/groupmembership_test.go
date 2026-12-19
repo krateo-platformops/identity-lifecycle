@@ -524,3 +524,28 @@ func TestSetupNeverStopsSilently(t *testing.T) {
 }
 
 func contains(s, sub string) bool { return strings.Contains(s, sub) }
+
+// A withdrawn adoption: a GroupMembership deleted before the KOG object was
+// ever made (a non-member, never Member) is reported gone by Observe, which
+// returns before the group is resolved, so Create is never reached and no KOG
+// object exists. Positive control: the same GroupMembership not deleted does
+// ask for the object.
+func TestDeletedGroupMembershipWithoutObjectNeverCreatesOne(t *testing.T) {
+	_, kube, e := newExternal(t)
+	cr := newGroupMembership("http://unused")
+	now := metav1.Now()
+	cr.SetDeletionTimestamp(&now)
+	obs := observe(t, e, cr)
+	if obs.ResourceExists {
+		t.Fatal("a deleted GroupMembership with no object is gone: Create is not asked for")
+	}
+	if kogExists(t, kube, cr) {
+		t.Fatal("no KOG object may exist")
+	}
+
+	_, _, e2 := newExternal(t)
+	live := newGroupMembership("http://unused")
+	if obs := observe(t, e2, live); obs.ResourceExists {
+		t.Fatal("control: a live one with no object asks for it to be created")
+	}
+}

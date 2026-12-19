@@ -85,3 +85,94 @@ func TestResolveGroupPathErrorsAreSurfaced(t *testing.T) {
 		})
 	}
 }
+
+func memberGateway(t *testing.T, pageSize int) (*idptest.Keycloak, *idp.Keycloak) {
+	t.Helper()
+	fk := idptest.New(t)
+	return fk, idp.NewKeycloak(idp.KeycloakOpts{
+		BaseURL: fk.URL(), Realm: idptest.Realm, ClientID: idptest.ClientID, ClientSecret: idptest.ClientSecret, PageSize: pageSize,
+	})
+}
+
+// The members of a group are read page by page until a short page, and only
+// the direct members of the group at that path.
+func TestGroupMembersPaginates(t *testing.T) {
+	fk, kc := memberGateway(t, 2)
+	tenants := fk.AddGroup("tenants", "")
+	other := fk.AddGroup("other", "")
+	for _, n := range []string{"u1", "u2", "u3", "u4", "u5"} {
+		fk.SetMember(fk.AddUser(n), tenants)
+	}
+	fk.SetMember(fk.AddUser("elsewhere"), other)
+
+	got, found, err := kc.GroupMembers(context.Background(), "/tenants")
+	if err != nil || !found {
+		t.Fatalf("found=%v err=%v", found, err)
+	}
+	if want := []string{"u1", "u2", "u3", "u4", "u5"}; len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	if n := fk.Calls(idptest.CallGroupMembers); n != 3 {
+		t.Fatalf("5 members at 2 per page are 3 requests, got %d", n)
+	}
+}
+
+// A page that is exactly full is followed by one more read, which ends it.
+func TestGroupMembersFullLastPage(t *testing.T) {
+	fk, kc := memberGateway(t, 2)
+	g := fk.AddGroup("tenants", "")
+	fk.SetMember(fk.AddUser("u1"), g)
+	fk.SetMember(fk.AddUser("u2"), g)
+	got, _, err := kc.GroupMembers(context.Background(), "/tenants")
+	if err != nil || len(got) != 2 || fk.Calls(idptest.CallGroupMembers) != 2 {
+		t.Fatalf("got %v err=%v calls=%d", got, err, fk.Calls(idptest.CallGroupMembers))
+	}
+}
+
+func TestGroupMembersSubgroupPathAndMissing(t *testing.T) {
+	fk, kc := memberGateway(t, 0)
+	parent := fk.AddGroup("tenants", "")
+	child := fk.AddGroup("team", parent)
+	fk.SetMember(fk.AddUser("deep"), child)
+
+	got, found, err := kc.GroupMembers(context.Background(), "/tenants/team")
+	if err != nil || !found || len(got) != 1 || got[0] != "deep" {
+		t.Fatalf("got %v found=%v err=%v", got, found, err)
+	}
+	if got, found, err = kc.GroupMembers(context.Background(), "/tenants"); err != nil || !found || len(got) != 0 {
+		t.Fatalf("the parent has no direct member: got %v found=%v err=%v", got, found, err)
+	}
+	if _, found, err = kc.GroupMembers(context.Background(), "/nope"); err != nil || found {
+		t.Fatalf("a missing group is not found, not an error: found=%v err=%v", found, err)
+	}
+	fk.Force(idptest.CallGroupMembers, http.StatusForbidden)
+	if _, _, err = kc.GroupMembers(context.Background(), "/tenants"); err == nil {
+		t.Fatal("a refused read is an error")
+	}
+	if _, _, err = kc.GroupMembers(context.Background(), "tenants"); err == nil {
+		t.Fatal("a bare name is not a path")
+	}
+}
+
+func TestIsMember(t *testing.T) {
+	fk, kc := memberGateway(t, 1) // one group per page: the check pages too
+	a := fk.AddGroup("a", "")
+	tenants := fk.AddGroup("tenants", "")
+	u := fk.AddUser("ada")
+	fk.SetMember(u, a)
+	fk.SetMember(u, tenants)
+	fk.AddUser("bob")
+	ctx := context.Background()
+	if ok, err := kc.IsMember(ctx, "/tenants", "ada"); err != nil || !ok {
+		t.Fatalf("ada is a member (second page): %v %v", ok, err)
+	}
+	for _, c := range []struct{ path, user string }{{"/tenants", "bob"}, {"/tenants", "nobody"}, {"/other", "ada"}} {
+		if ok, err := kc.IsMember(ctx, c.path, c.user); err != nil || ok {
+			t.Fatalf("%v is not a member: %v %v", c, ok, err)
+		}
+	}
+	fk.RemoveMember(u, tenants)
+	if ok, _ := kc.IsMember(ctx, "/tenants", "ada"); ok {
+		t.Fatal("removed")
+	}
+}

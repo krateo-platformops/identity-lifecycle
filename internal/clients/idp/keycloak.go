@@ -23,6 +23,9 @@ type KeycloakOpts struct {
 	ClientSecret string
 	// Insecure skips TLS verification.
 	Insecure bool
+	// PageSize is how many members GroupMembers asks for at a time; 0 is
+	// DefaultMemberPageSize.
+	PageSize int
 }
 
 // A Keycloak Gateway implementation on top of the Keycloak admin REST API.

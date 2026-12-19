@@ -31,14 +31,16 @@ const (
 
 // Call kinds counted by the fake.
 const (
-	CallToken      = "token"
-	CallLookupUser = "lookupUser"
-	CallGroups     = "searchGroups"
-	CallUserGroups = "userGroups"
-	CallJoin       = "join"         // PUT    /users/{id}/groups/{groupId}
-	CallLeave      = "leave"        // DELETE /users/{id}/groups/{groupId}
-	CallCreateUser = "createUser"   // POST   /users
-	CallActions    = "actionsEmail" // PUT    /users/{id}/execute-actions-email
+	CallToken        = "token"
+	CallLookupUser   = "lookupUser"
+	CallGroups       = "searchGroups"
+	CallUserGroups   = "userGroups"
+	CallGroupByPath  = "groupByPath"  // GET /group-by-path/{path}
+	CallGroupMembers = "groupMembers" // GET /groups/{id}/members
+	CallJoin         = "join"         // PUT    /users/{id}/groups/{groupId}
+	CallLeave        = "leave"        // DELETE /users/{id}/groups/{groupId}
+	CallCreateUser   = "createUser"   // POST   /users
+	CallActions      = "actionsEmail" // PUT    /users/{id}/execute-actions-email
 )
 
 type group struct {
@@ -170,6 +172,13 @@ func (k *Keycloak) SetMember(userID, groupID string) {
 		k.members[userID] = map[string]bool{}
 	}
 	k.members[userID][groupID] = true
+}
+
+// RemoveMember makes the user no longer a direct member of the group.
+func (k *Keycloak) RemoveMember(userID, groupID string) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	delete(k.members[userID], groupID)
 }
 
 // IsMember reports whether the user is a direct member of the group.
@@ -392,6 +401,12 @@ func (k *Keycloak) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, out)
 
+	case r.Method == http.MethodGet && strings.HasPrefix(p, admin+"/group-by-path/"):
+		k.groupByPath(w, r, "/"+strings.TrimPrefix(p, admin+"/group-by-path/"))
+
+	case r.Method == http.MethodGet && strings.HasPrefix(p, admin+"/groups/") && strings.HasSuffix(p, "/members"):
+		k.groupMembers(w, r, strings.TrimSuffix(strings.TrimPrefix(p, admin+"/groups/"), "/members"))
+
 	case strings.HasPrefix(p, admin+"/users/"):
 		rest := strings.Split(strings.TrimPrefix(p, admin+"/users/"), "/")
 		switch {
@@ -541,4 +556,61 @@ func (k *Keycloak) userExists(id string) bool {
 func (k *Keycloak) unexpected(w http.ResponseWriter, r *http.Request) {
 	k.t.Errorf("fake keycloak: unexpected request: %s %s", r.Method, r.URL.String())
 	w.WriteHeader(http.StatusNotFound)
+}
+
+func (k *Keycloak) groupByPath(w http.ResponseWriter, r *http.Request, path string) {
+	if s := k.record(CallGroupByPath, r); s != 0 {
+		w.WriteHeader(s)
+		return
+	}
+	if !k.bearer(w, r) {
+		return
+	}
+	for _, g := range k.groups {
+		if k.path(g) == path {
+			writeJSON(w, k.rep(g))
+			return
+		}
+	}
+	w.WriteHeader(http.StatusNotFound)
+}
+
+// groupMembers answers the direct members of the group, by username, a page
+// (first, max) at a time.
+func (k *Keycloak) groupMembers(w http.ResponseWriter, r *http.Request, groupID string) {
+	if s := k.record(CallGroupMembers, r); s != 0 {
+		w.WriteHeader(s)
+		return
+	}
+	if !k.bearer(w, r) {
+		return
+	}
+	if k.groupByID(groupID) == nil {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	names := []string{}
+	for name, id := range k.users {
+		if k.members[id][groupID] {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	first, _ := strconv.Atoi(r.URL.Query().Get("first"))
+	max, err := strconv.Atoi(r.URL.Query().Get("max"))
+	if err != nil {
+		max = len(names)
+	}
+	if first > len(names) {
+		first = len(names)
+	}
+	end := first + max
+	if end > len(names) {
+		end = len(names)
+	}
+	out := []map[string]any{}
+	for _, n := range names[first:end] {
+		out = append(out, map[string]any{"id": k.users[n], "username": n, "enabled": true})
+	}
+	writeJSON(w, out)
 }
