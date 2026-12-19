@@ -281,7 +281,8 @@ the poll.
 ### Upgrading from a release that wrote the membership itself
 
 An existing `GroupMembership` that is a `Member` stays `Member` through the upgrade: the first pass
-creates its object (the KOG's first reconcile is the idempotent join, a `PUT`, never a `DELETE`),
+creates its object (the KOG observes a new object first, and its kind never reports absent: for a user who is a member
+it is up to date, so only reads reach Keycloak, no write and never a `DELETE`; the join `PUT` happens only for a user who is not a member),
 and the controller keeps the last observed `Member` status until the KOG reports. That creation is
 counted `already_applied` and not recorded as a join. Until the KOG has reported on the new
 object, deleting the `GroupMembership` (a leaver, or a deleted user) is held, not carried out: the

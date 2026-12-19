@@ -365,7 +365,8 @@ func (e *external) Create(ctx context.Context, mg resource.Managed) error {
 	}
 	if isMember(cr) {
 		// The user was a member already (the object is new, the membership is
-		// not): the KOG's join is a no-op PUT. Nothing changes, nothing is recorded.
+		// not): the KOG observes the new object first and finds it up to date
+		// (status.member true), so it only reads: no PUT. Nothing changes, nothing is recorded.
 		e.excluded.Add(ctx, auditActionJoinGroup, auditing.ReasonAlreadyApplied, 1)
 		e.log.Info("Handed an existing membership to the KOG", "group", e.path)
 		return nil
