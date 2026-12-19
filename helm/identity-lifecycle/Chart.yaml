@@ -22,3 +22,8 @@ home: https://github.com/krateo-platformops/identity-lifecycle
 # appVersion against tags in these repos; without it the pin is unresolvable and refused.
 sources:
   - https://github.com/krateo-platformops/identity-lifecycle
+annotations:
+  # core-provider >= 2.13.172 renders the chart with this file (relative to the chart root, as `helm template -f`) to record its
+  # images, since the chart's defaults alone are refused (groupMemberships.kog.configurationRef has no default). Packaged, so it
+  # must stay out of .helmignore. Checked by hack/check-render-values.py.
+  krateo.io/render-values: render-values.yaml

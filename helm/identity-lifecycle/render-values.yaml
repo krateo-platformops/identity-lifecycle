@@ -1,0 +1,9 @@
+# Preview values for rendering this chart without a caller's values: core-provider (>= 2.13.172) reads them through the
+# Chart.yaml annotation krateo.io/render-values to record the chart's images. The one thing the defaults lack is the
+# KeycloakUserGroupMembershipConfiguration the GroupMembership controller writes memberships with (the render is refused
+# without it). Placeholders, never used to reach an identity provider; every feature stays at its default.
+groupMemberships:
+  kog:
+    configurationRef:
+      name: keycloak-admin
+      namespace: example-system
