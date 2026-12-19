@@ -138,7 +138,11 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 	if err := SetupConfirmations(mgr, confs, name+"-confirmations"); err != nil {
 		return err
 	}
-	return SetupResends(mgr, NewResendReconciler(subs), name+"-resends")
+	if err := SetupResends(mgr, NewResendReconciler(subs), name+"-resends"); err != nil {
+		return err
+	}
+	// The adoption of the members of the join group, on the poll interval.
+	return mgr.Add(newAdopter(c, o.Controller.PollInterval, log.WithValues("controller", name+"-adoption")))
 }
 
 // CacheByObject restricts the manager's cache of AccessRequests to their one
@@ -194,6 +198,8 @@ type connector struct {
 
 	// newGateway, hubspot and names are replaced by tests.
 	newGateway func(idp.KeycloakOpts) idp.UserGateway
+	// newMembers reads the members of the join group (adoption).
+	newMembers func(idp.KeycloakOpts) idp.GroupMemberReader
 	hubspot    hubspot.Gateway
 	names      NameChecker
 }
@@ -216,6 +222,7 @@ func newConnector(kube client.Client, reader client.Reader, opts option.AccessRe
 		kube: kube, reader: reader, opts: opts, log: log, rec: rec,
 		audit: em, excluded: excluded, tracer: otel.Tracer(tracerName), now: time.Now,
 		newGateway: func(o idp.KeycloakOpts) idp.UserGateway { return idp.NewKeycloak(o) },
+		newMembers: func(o idp.KeycloakOpts) idp.GroupMemberReader { return idp.NewKeycloak(o) },
 		names:      authn.New(authn.Config{URL: opts.Authn.URL, TokenFile: opts.Authn.TokenFile, CAFile: opts.Authn.CAFile}),
 	}
 	if opts.HubSpot != nil {
@@ -259,19 +266,29 @@ func (c *connector) Disconnect(context.Context) error { return nil }
 // mounted file on every call (a rotated Secret is picked up): no Secret is
 // read through the API.
 func (c *connector) gateway() (idp.UserGateway, error) {
+	o, err := c.keycloakOpts()
+	if err != nil {
+		return nil, err
+	}
+	return c.newGateway(o), nil
+}
+
+// keycloakOpts are the options of the identity provider's client, its secret
+// read from the mounted file now.
+func (c *connector) keycloakOpts() (idp.KeycloakOpts, error) {
 	raw, err := os.ReadFile(c.opts.KeycloakSecretFile)
 	secret := strings.TrimSpace(string(raw))
 	if err != nil || secret == "" {
 		// Name the file, never the value.
-		return nil, fmt.Errorf("the identity provider client secret file %s is unreadable or empty", c.opts.KeycloakSecretFile)
+		return idp.KeycloakOpts{}, fmt.Errorf("the identity provider client secret file %s is unreadable or empty", c.opts.KeycloakSecretFile)
 	}
-	return c.newGateway(idp.KeycloakOpts{
+	return idp.KeycloakOpts{
 		BaseURL:      c.opts.KeycloakBaseURL,
 		Realm:        c.opts.KeycloakRealm,
 		ClientID:     c.opts.KeycloakClient,
 		ClientSecret: secret,
 		Insecure:     c.opts.KeycloakInsecure,
-	}), nil
+	}, nil
 }
 
 // A plan is what Observe found left to do. The Keycloak steps run in order

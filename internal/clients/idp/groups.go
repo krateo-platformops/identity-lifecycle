@@ -3,6 +3,7 @@ package idp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -20,6 +21,9 @@ type GroupResolver interface {
 }
 
 var _ GroupResolver = (*Keycloak)(nil)
+
+// errNotFound marks a 404 answer of getJSON.
+var errNotFound = errors.New("not found")
 
 type keycloakGroup struct {
 	ID        string          `json:"id"`
@@ -133,8 +137,83 @@ func (k *Keycloak) getJSON(ctx context.Context, tok, uri string, out any) error 
 		return err
 	}
 	defer res.Body.Close()
+	if res.StatusCode == http.StatusNotFound {
+		return fmt.Errorf("unexpected status %s: %w", res.Status, errNotFound)
+	}
 	if res.StatusCode != http.StatusOK {
 		return fmt.Errorf("unexpected status %s", res.Status)
 	}
 	return json.NewDecoder(res.Body).Decode(out)
+}
+
+// DefaultMemberPageSize is how many members GroupMembers reads per request.
+const DefaultMemberPageSize = 100
+
+// A GroupMemberReader reads the direct members of a group. It only reads: the
+// memberships are written by the keycloak KOG.
+type GroupMemberReader interface {
+	// GroupMembers returns the usernames of the direct members of the group
+	// with this full path. found is false when no group has the path.
+	GroupMembers(ctx context.Context, path string) (usernames []string, found bool, err error)
+}
+
+var _ GroupMemberReader = (*Keycloak)(nil)
+
+// GroupMembers implements GroupMemberReader. It reads the group by its path,
+// then its members a page at a time (first/max) until a page is short.
+//
+//	GET /admin/realms/{realm}/group-by-path/{path}
+//	GET /admin/realms/{realm}/groups/{id}/members?first={n}&max={size}&briefRepresentation=true
+//
+// Needs the realm-management role view-users (the members of a group are
+// users; query-groups alone does not list them).
+func (k *Keycloak) GroupMembers(ctx context.Context, path string) ([]string, bool, error) {
+	if !strings.HasPrefix(path, "/") || len(path) < 2 {
+		return nil, false, fmt.Errorf("keycloak: group path %q is not a full path", path)
+	}
+	tok, err := k.token(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	segs := strings.Split(strings.TrimPrefix(path, "/"), "/")
+	for i, s := range segs {
+		segs[i] = url.PathEscape(s)
+	}
+	realm := url.PathEscape(k.opts.Realm)
+
+	var g keycloakGroup
+	uri := fmt.Sprintf("%s/admin/realms/%s/group-by-path/%s", k.baseURL(), realm, strings.Join(segs, "/"))
+	if err := k.getJSON(ctx, tok, uri, &g); err != nil {
+		if errors.Is(err, errNotFound) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("keycloak: group by path %q: %w", path, err)
+	}
+	if g.ID == "" || (g.Path != "" && g.Path != path) {
+		return nil, false, fmt.Errorf("keycloak: group by path %q answered another group", path)
+	}
+
+	size := k.opts.PageSize
+	if size <= 0 {
+		size = DefaultMemberPageSize
+	}
+	var names []string
+	for first := 0; ; first += size {
+		var page []struct {
+			Username string `json:"username"`
+		}
+		uri := fmt.Sprintf("%s/admin/realms/%s/groups/%s/members?first=%d&max=%d&briefRepresentation=true",
+			k.baseURL(), realm, url.PathEscape(g.ID), first, size)
+		if err := k.getJSON(ctx, tok, uri, &page); err != nil {
+			return nil, true, fmt.Errorf("keycloak: members of group %q: %w", path, err)
+		}
+		for _, u := range page {
+			if u.Username != "" {
+				names = append(names, u.Username)
+			}
+		}
+		if len(page) < size {
+			return names, true, nil
+		}
+	}
 }

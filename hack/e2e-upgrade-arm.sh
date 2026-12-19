@@ -14,6 +14,10 @@
 #      behaviour holds on the old objects (the decided-by policy's DELETE rule, the deciders' grants);
 #      repeatNotice is honoured as disabled, with a positive control (the same step with it enabled sends a
 #      mail); the pre-upgrade confirmation link still confirms.
+#   4. U2b/U4b: members of tenants the previous release left with no GroupMembership (written here by the admin API) are
+#      adopted by the controller: a GroupMembership each, Member already, unowned, labelled for the leaver, with NO
+#      membership.join record (a membership.join record for a user who joins through a GroupMembership is the positive
+#      control), and the leaver removes them per Keycloak, one of them deactivated BEFORE it was adopted.
 # Output: UPGRADE PASS / UPGRADE FAIL lines and one SUMMARY FAILS=N; exit 1 on N > 0.
 UFAILS=0; UPASSES=0
 upass() { echo "UPGRADE PASS  $*"; UPASSES=$((UPASSES+1)); }
@@ -124,6 +128,146 @@ M_CONF_PEND=$(confmails $E_PEND); M_ALL_PEND=$(mails $E_PEND)
 echo "      mail to the Pending fixture's address before the upgrade: $M_CONF_PEND confirmation, $M_ALL_PEND in all"
 [ "$M_CONF_PEND" = 1 ] || ufatal "the Pending fixture's address has no confirmation mail ($M_CONF_PEND)"
 
+step "U2b. the previous release's memberships: members of tenants written by the admin API, with no GroupMembership"
+# A release before the join went through a GroupMembership wrote the membership itself and left no object for the
+# leaver; an administrator may have added a member by hand. Those are made here through the admin API (this script's
+# fixture write: identity-lifecycle makes none), whatever release is under upgrade, so the case is the same for any
+# start version. upgadopt is deactivated after the upgrade, upgstay never is, upgdeact is deactivated BEFORE it (a
+# lifecycle with no identity-provider hook, so it is Deprovisioned with nothing to remove), upgout is in no group.
+TENANTS_GID=$(A "$KC/admin/realms/krateo/groups?search=tenants&exact=true" | jq -r '[.[] | select(.path == "/tenants")][0].id // ""')
+[ -n "$TENANTS_GID" ] && upass "the group /tenants exists in the realm ($TENANTS_GID)" || ufatal "no group /tenants"
+kc_in_tenants() { A "$KC/admin/realms/krateo/users/$(kcuser "$1")/groups" | jq -e '[.[] | select(.path == "/tenants")] | length == 1' >/dev/null; }
+for u in upgadopt upgstay upgdeact upgout; do
+  A -X POST "$KC/admin/realms/krateo/users" -d "{\"username\":\"$u\",\"enabled\":true,\"email\":\"$u@e2e.example.invalid\",\"firstName\":\"A\",\"lastName\":\"D\"}" -o /dev/null \
+    || ufail "fixture user $u"
+done
+for u in upgadopt upgstay upgdeact; do
+  A -X PUT "$KC/admin/realms/krateo/users/$(kcuser $u)/groups/$TENANTS_GID" -d '{}' -o /dev/null || ufail "fixture membership of $u"
+  kc_in_tenants $u && upass "fixture: $u is a member of /tenants (an admin-API write), with no GroupMembership" || ufail "fixture: $u is not in /tenants"
+done
+kc_in_tenants upgout && ufail "fixture: upgout is in /tenants" || upass "fixture (control): upgout is in no group"
+gms_of() { kubectl -n $NS get groupmembership -l "identity.krateo.io/user=$1" -o name 2>/dev/null | wc -l | tr -d ' '; }
+uexpect "$(gms_of upgadopt)/$(gms_of upgstay)/$(gms_of upgdeact)/$(gms_of upgout)" "0/0/0/0" "none of the four fixtures has a GroupMembership"
+kubectl apply -f - >/dev/null <<YAML
+apiVersion: identity.krateo.io/v1alpha1
+kind: UserLifecycle
+metadata:
+  name: upgdeact
+spec:
+  username: upgdeact
+  state: Deactivated
+  identityResources:
+    - group: identity.krateo.io
+      version: v1alpha1
+      resource: groupmemberships
+YAML
+waitFor 60 sh -c "[ \"\$(kubectl get userlifecycle upgdeact -o jsonpath='{.status.phase}')\" = Deprovisioned ]" \
+  && upass "upgdeact is Deactivated and Deprovisioned on $UPGRADE_FROM (it has no GroupMembership to remove)" || ufail "upgdeact phase on $UPGRADE_FROM: $(kubectl get userlifecycle upgdeact -o jsonpath='{.status.phase}')"
+kc_in_tenants upgdeact && upass "upgdeact is still in /tenants (the gap the adoption closes)" || ufail "upgdeact left /tenants on $UPGRADE_FROM"
+
+step "U2c. the audit sink, and the values the adoption steps need (the audit plane, the identity-provider Secret of the leaver)"
+OTEL_IMAGE=${OTEL_IMAGE:-ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.166.0}
+kubectl create ns otel-sink >/dev/null 2>&1
+kubectl -n otel-sink apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: otel-config
+data:
+  config.yaml: |
+    receivers:
+      otlp:
+        protocols:
+          http:
+            endpoint: 0.0.0.0:4318
+    exporters:
+      file/logs:
+        path: /data/logs.json
+        flush_interval: 1s
+    service:
+      pipelines:
+        logs:
+          receivers: [otlp]
+          exporters: [file/logs]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: otel
+spec:
+  selector:
+    matchLabels:
+      app: otel
+  template:
+    metadata:
+      labels:
+        app: otel
+    spec:
+      volumes:
+        - name: data
+          emptyDir: {}
+        - name: config
+          configMap:
+            name: otel-config
+      containers:
+        - name: collector
+          image: $OTEL_IMAGE
+          args:
+            - --config=/etc/otel/config.yaml
+          ports:
+            - containerPort: 4318
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: config
+              mountPath: /etc/otel
+        - name: reader
+          image: busybox:1.37
+          command:
+            - sleep
+            - "86400"
+          volumeMounts:
+            - name: data
+              mountPath: /data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: otel
+spec:
+  selector:
+    app: otel
+  ports:
+    - port: 4318
+      targetPort: 4318
+YAML
+kubectl -n otel-sink rollout status deploy/otel --timeout=300s >/dev/null && upass "the OTLP collector is up" || ufatal "the OTLP collector"
+cat > "$W/adopt-values.yaml" <<YAML
+identityProvider:
+  secretRefs:
+    - namespace: krateo-system
+      name: $ILC_SECRET_NAME
+extraEnv:
+  - name: OTEL_ENABLED
+    value: "true"
+  - name: OTEL_EXPORTER_OTLP_ENDPOINT
+    value: http://otel.otel-sink.svc:4318
+YAML
+audit_records() { # every audit record received, as {a: attributes, body}
+  kubectl -n otel-sink exec deploy/otel -c reader -- cat /data/logs.json 2>/dev/null | jq -s '[.[] | .resourceLogs[]? | .scopeLogs[]? | .logRecords[]?
+    | {a: ((.attributes // []) | map({(.key): (.value | to_entries[0].value)}) | add // {}), body: (.body.stringValue // "")}]'
+}
+records_for() { # records_for ACTION USERNAME -> count
+  audit_records | jq --arg a "$1" --arg u "$2" '[.[] | select(.a["krateo.action"] == $a and .a["krateo.audit.affected_user.name"] == $u)] | length'
+}
+# A record is exported by the controller's log batch processor (1s) and written by the collector's file exporter
+# (flush 1s): it trails the event it records by a couple of seconds, so a record is awaited, never sampled once, and
+# a "no record" is only read after an await of a record that was written later.
+rec_ge1() { [ "$(records_for "$1" "$2")" -ge 1 ]; }
+await_record() { # await_record ACTION USERNAME
+  waitFor 30 rec_ge1 "$1" "$2"
+}
+
 step "U3. helm upgrade: the CRDs chart first, then the app chart, full values again, repeatNotice off"
 cat > "$W/repeat-notice-false.yaml" <<EOF
 accessRequest:
@@ -137,7 +281,7 @@ accessRequest:
 EOF
 helm upgrade il-crds "$W/identity-lifecycle-crds" -n $KS --wait --timeout 5m > "$W/up-crds.log" 2>&1 \
   && upass "helm upgrade il-crds ($UPGRADE_FROM -> this tree)" || { ufail "helm upgrade il-crds"; cat "$W/up-crds.log"; ufatal "the CRDs chart did not upgrade"; }
-helm upgrade il "$W/identity-lifecycle" -n $KS -f "$W/values.yaml" -f "$W/repeat-notice-false.yaml" --wait --timeout 5m > "$W/up-il.log" 2>&1 \
+helm upgrade il "$W/identity-lifecycle" -n $KS -f "$W/values.yaml" -f "$W/adopt-values.yaml" -f "$W/repeat-notice-false.yaml" --wait --timeout 5m > "$W/up-il.log" 2>&1 \
   && upass "helm upgrade il ($UPGRADE_FROM -> this tree, the full values file, repeatNotice.enabled false)" || { ufail "helm upgrade il"; cat "$W/up-il.log"; ufatal "the app chart did not upgrade"; }
 uexpect "$(helm -n $KS list -o json | jq -r '[.[] | select(.name == "il" or .name == "il-crds") | .name + "=" + .status] | sort | join(",")')" "il-crds=deployed,il=deployed" "both releases are deployed"
 uexpect "$(helm -n $KS get values il -o json | jq -r '.accessRequest.repeatNotice.enabled')" false "the release holds accessRequest.repeatNotice.enabled=false (set explicitly)"
@@ -237,6 +381,91 @@ jq -S "$NAMED_STRIP | $NODESC" "$CRD_BEFORE" > "$W/crds-before-nodesc.json"; jq 
 if diff -u "$W/crds-before-nodesc.json" "$W/crds-after-nodesc.json" > "$W/crds.diff"; then upass "the CRDs' served schemas are identical across the upgrade, bar the named additions (diff empty)"; echo "      CRD DIFF: (empty)"
 else ufail "the CRDs changed across the upgrade"; echo "      CRD DIFF:"; sed 's/^/      /' "$W/crds.diff"; fi
 
+step "U4b. the members of tenants with no GroupMembership are adopted: Member already, no join, then the leaver removes them"
+# The controller reads the members of accessRequest.group and creates a GroupMembership for each that has none. The
+# user is ALREADY a member: the GroupMembership is Member when the GroupMembership controller first sees it, so the
+# KOG's first reconcile is the idempotent PUT and no membership.join is recorded.
+gm_of() { kubectl -n $NS get groupmembership -l "identity.krateo.io/user=$1" -o json 2>/dev/null | jq -r --arg f "$2" '.items[0] | '"$2"; }
+adopted() { [ "$(gms_of $1)" = 1 ] && [ "$(gm_of $1 '.status.phase')" = Member ]; }
+for u in upgadopt upgstay; do
+  waitFor 120 adopted $u && upass "$u: one GroupMembership was adopted for the member, and it is Member" || ufail "$u: GroupMemberships $(gms_of $u), phase $(gm_of $u '.status.phase')"
+done
+uexpect "$(gm_of upgadopt '[.metadata.name, .spec.username, .spec.group, .spec.identityProvider.realm] | join(" ")')" "$(gm_of upgadopt '.metadata.name') upgadopt /tenants krateo" "upgadopt: the adopted GroupMembership names the user, the group's full path and the realm"
+case "$(gm_of upgadopt '.metadata.name')" in adopted-upgadopt-*) upass "upgadopt: the adopted name is deterministic (prefix, the user, a hash)" ;; *) ufail "upgadopt: the adopted name is $(gm_of upgadopt '.metadata.name')" ;; esac
+uexpect "$(gm_of upgadopt '.metadata.ownerReferences // [] | length')" 0 "upgadopt: the adopted GroupMembership has no ownerReference"
+uexpect "$(gm_of upgadopt '.metadata.labels["identity.krateo.io/user"] + "/" + .metadata.annotations["identity.krateo.io/username"] + "/" + .metadata.annotations["access.krateo.io/adopted-from-group"]')" "upgadopt/upgadopt//tenants" "upgadopt: labelled for the leaver, the exact username annotated, and marked adopted from the group"
+uexpect "$(gm_of upgadopt '.metadata.annotations["krateo.io/paused"] // ""')" "" "upgadopt: its reconciliation was resumed (not left paused)"
+ADOPT_GM=$(gm_of upgadopt '.metadata.name')
+uexpect "$(kubectl -n $NS get keycloakusergroupmemberships.keycloak.ogen.krateo.io "$ADOPT_GM" -o jsonpath='{.spec.group}' 2>/dev/null)" "/tenants" "upgadopt: the KOG object exists for it"
+waitFor 60 sh -c "[ \"\$(kubectl -n $NS get keycloakusergroupmemberships.keycloak.ogen.krateo.io $ADOPT_GM -o jsonpath='{.status.member}' 2>/dev/null)\" = true ]" \
+  && upass "upgadopt: the KOG reads the user a member" || ufail "upgadopt: the KOG object does not report a member"
+kc_in_tenants upgadopt && kc_in_tenants upgstay && upass "upgadopt and upgstay are still in /tenants per Keycloak" || ufail "an adopted member left /tenants"
+uexpect "$(gms_of upgout)" 0 "control: upgout, in no group, was not adopted"
+one_gm() { [ "$(gms_of "$1")" = 1 ]; }
+waitFor 120 one_gm upgappr
+uexpect "$(gms_of upgappr)" 1 "the request approved on $UPGRADE_FROM has exactly one GroupMembership for /tenants (adopted, or its own join), not two"
+# The previous release's memberships are in place and the new GroupMemberships did not touch them.
+A "$KC/admin/realms/krateo/admin-events?resourceTypes=GROUP_MEMBERSHIP&operationTypes=DELETE&max=500" > "$W/adopt-events.json"
+uexpect "$(jq -r --arg a "$(kcuser upgadopt)" --arg s "$(kcuser upgstay)" '[.[] | select(.resourcePath | contains("users/" + $a + "/") or contains("users/" + $s + "/"))] | length' "$W/adopt-events.json")" 0 "no membership DELETE reached Keycloak for upgadopt or upgstay (the first reconcile is the idempotent PUT)"
+
+# The positive control for the records: a user who is NOT a member joins through a GroupMembership, which is a join.
+A -X POST "$KC/admin/realms/krateo/users" -d '{"username":"upgjoin","enabled":true,"email":"upgjoin@e2e.example.invalid","firstName":"A","lastName":"D"}' -o /dev/null || ufail "fixture user upgjoin"
+kubectl -n $NS apply -f - >/dev/null <<YAML
+apiVersion: identity.krateo.io/v1alpha1
+kind: GroupMembership
+metadata:
+  name: upgjoin
+spec:
+  username: upgjoin
+  group: /tenants
+  identityProvider:
+    realm: krateo
+YAML
+waitFor 120 sh -c "[ \"\$(kubectl -n $NS get groupmembership upgjoin -o jsonpath='{.status.phase}')\" = Member ]" \
+  && upass "positive control: upgjoin, who was no member, joins through a GroupMembership and is Member" || ufail "upgjoin phase: $(kubectl -n $NS get groupmembership upgjoin -o jsonpath='{.status.phase}')"
+kc_in_tenants upgjoin && upass "positive control: upgjoin is in /tenants per Keycloak" || ufail "upgjoin is not in /tenants"
+await_record membership.join upgjoin && upass "positive control: a membership.join record exists for upgjoin (the sink and this check can see a join)" || ufail "no membership.join record for upgjoin"
+uexpect "$(records_for membership.join upgjoin)" 1 "positive control: exactly one membership.join record for upgjoin"
+uexpect "$(records_for membership.join upgadopt)/$(records_for membership.join upgstay)/$(records_for membership.join upgdeact)" "0/0/0" "no membership.join record for an adopted member (they were members already): read after the join record above, written later"
+
+# upgdeact was deactivated before the adoption: its adopted GroupMembership is found by the leaver on its next pass.
+waitFor 120 sh -c "[ \"\$(kubectl -n $NS get groupmembership -l identity.krateo.io/user=upgdeact -o name | wc -l | tr -d ' ')\" = 0 ] && ! kubectl -n $NS get keycloakusergroupmemberships.keycloak.ogen.krateo.io -o json | jq -e '[.items[] | select(.spec.username == \"upgdeact\")] | length > 0' >/dev/null" \
+  && upass "upgdeact (deactivated before the adoption): its adopted GroupMembership and KOG object are gone" || ufail "upgdeact still has GroupMemberships: $(gms_of upgdeact)"
+if kc_in_tenants upgdeact; then ufail "upgdeact is still in /tenants after the leaver"; else upass "upgdeact (deactivated before the adoption) is out of /tenants per Keycloak"; fi
+uexpect "$(kubectl get userlifecycle upgdeact -o jsonpath='{.status.phase}')" Deprovisioned "upgdeact: Deprovisioned again once the removal is done"
+await_record membership.leave upgdeact && upass "upgdeact: a membership.leave record, written by the GroupMembership controller" || ufail "no membership.leave record for upgdeact"
+
+# upgadopt is deactivated now: the leaver removes the adopted membership like any other.
+kubectl apply -f - >/dev/null <<YAML
+apiVersion: identity.krateo.io/v1alpha1
+kind: UserLifecycle
+metadata:
+  name: upgadopt
+spec:
+  username: upgadopt
+  state: Deactivated
+  identityResources:
+    - group: identity.krateo.io
+      version: v1alpha1
+      resource: groupmemberships
+  identityProvider:
+    type: keycloak
+    baseURL: http://keycloak.idp.svc.cluster.local:8080
+    realm: krateo
+    clientID: identity-lifecycle
+    clientSecretRef:
+      name: $ILC_SECRET_NAME
+      namespace: krateo-system
+      key: $ILC_SECRET_KEY
+YAML
+waitFor 120 sh -c "[ \"\$(kubectl get userlifecycle upgadopt -o jsonpath='{.status.phase}')\" = Deprovisioned ]" \
+  && upass "upgadopt: Deprovisioned" || ufail "upgadopt phase: $(kubectl get userlifecycle upgadopt -o jsonpath='{.status.phase}')"
+if kc_in_tenants upgadopt; then ufail "upgadopt is still in /tenants per Keycloak after its deactivation"; else upass "upgadopt is out of /tenants per Keycloak after its deactivation"; fi
+uexpect "$(A "$KC/admin/realms/krateo/users/$(kcuser upgadopt)" | jq -r .enabled)" false "upgadopt: the account is disabled"
+await_record membership.leave upgadopt && upass "upgadopt: a membership.leave record" || ufail "no membership.leave record for upgadopt"
+kc_in_tenants upgstay && upass "control: upgstay, not deactivated, is still in /tenants, with its GroupMembership ($(gms_of upgstay))" || ufail "upgstay left /tenants"
+uexpect "$(records_for membership.join upgadopt)/$(records_for membership.join upgdeact)" "0/0" "still no membership.join record for the adopted members after their removal"
+
 step "U5. this tree's behaviour on the pre-upgrade objects"
 # The deciders' grants of this tree (the chart's Role), as a SubjectAccessReview.
 for r in descriptions alerts inputs segmenteds; do
@@ -288,7 +517,7 @@ waitFor 30 sh -c "! kubectl -n $NS get accessrequestsubmission $CONF_SUB >/dev/n
 step "U8. positive control: the same repeat submission with repeatNotice enabled sends one mail"
 # Upgrade the release again, only repeatNotice flipped (the full values file again). The window is per address
 # and nothing was sent to it while the notice was off, so the first repeat sends.
-helm upgrade il "$W/identity-lifecycle" -n $KS -f "$W/values.yaml" -f "$W/repeat-notice-true.yaml" --wait --timeout 5m > "$W/up-il2.log" 2>&1 \
+helm upgrade il "$W/identity-lifecycle" -n $KS -f "$W/values.yaml" -f "$W/adopt-values.yaml" -f "$W/repeat-notice-true.yaml" --wait --timeout 5m > "$W/up-il2.log" 2>&1 \
   && upass "helm upgrade il with repeatNotice.enabled true" || { ufail "helm upgrade il (enabled)"; cat "$W/up-il2.log"; }
 intake_up && upass "the intake answers" || ufail "the intake does not answer"
 uexpect "$(repeat_submit $E_PEND)" handled "the same repeat submission, handled by the controller"

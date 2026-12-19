@@ -184,6 +184,30 @@ object (its `username`, `group` and `realm` are immutable there), and never sets
 > `GroupMembership`'s (see the audit table). It needs `groupMemberships.enabled` and `accessRequest.namespace` admitted by the KOG's
 > `admission.allowedNamespaces`; `accessRequest.group` is the group's **full path** (default `/tenants`), a bare name is refused.
 
+> **Members of the join group are adopted.** A user joined before the join went through a `GroupMembership` was written to
+> Keycloak directly and has no object, so the leaver (below) could never remove the membership. While `accessRequest.enabled`
+> (which needs `groupMemberships.enabled`), the controller reads the current direct members of `accessRequest.group` from the
+> realm, on startup and then on every `controller.pollInterval`, and creates a `GroupMembership` for each member that has none.
+> **A member an administrator added to the group by hand is adopted too**: the group is the source, not who put the user there.
+> There is no new chart value: the adoption is driven by `accessRequest.group` and the two switches above. A member "has one"
+> when a `GroupMembership` of the same user, group and realm exists in `accessRequest.namespace`, by whatever name and
+> including one that is being deleted (the leaver at work), so it is never adopted twice, and a user the KOG has removed from
+> the group is not a member any more and is not adopted again.
+>
+> An adopted `GroupMembership` is named `adopted-<the username, lower-cased and cut to 40 characters>-<10 hex of a hash of
+> the exact username, group and realm>` (a valid DNS-1123 name for any username, the same on every pass), has no
+> `ownerReference`, carries the leaver's label and exact-username annotation like a join's, and
+> `access.krateo.io/adopted-from-group: <group>`. The user is **already** a member, so nothing joins: the
+> object is created with its reconciliation paused (`krateo.io/paused`), its status set to `Member` (`status.member: true`,
+> `phase: Member`), and resumed, so the `GroupMembership` controller treats it like a membership handed over by the previous
+> release: creating its KOG object is counted `already_applied`, the KOG's first reconcile is the idempotent `PUT`, and
+> **no `membership.join` audit record is written** for an adoption. The status is only ever set for a user read as a member in
+> that same pass; a pass that stops between the steps is finished by the next. Each adoption is logged, is a Kubernetes Event
+> on the `GroupMembership` (`GroupMembershipAdopted`), and is counted in `krateo_audit_writes_excluded_total{krateo_action="reconcile",reason="already_applied"}`.
+> One user's failure is logged and does not stop the others; the next interval retries it. The controller makes **no membership
+> write** itself: it reads the group by path and its members (`first`/`max`, until a short page) with the identity-provider
+> client it already uses, which needs the realm-management `view-users` and `query-groups` the realm chart grants it.
+
 Chart values (`helm/identity-lifecycle/values.yaml`):
 
 ```yaml
@@ -299,6 +323,11 @@ Keycloak. The user counts as de-provisioned only once they are gone.
 
 The chart always grants the controller `list`/`delete` on `groupmemberships`,
 so no `identityResources` chart value is needed for it.
+
+The leaver removes an **adopted** membership like any other (it carries the same label), including when the user was
+already `Deactivated`, and even `Deprovisioned`, before it was adopted: while the state is `Deactivated` the lifecycle lists
+the user's grants on every poll, finds the new `GroupMembership`, leaves `Deprovisioned` for `Deprovisioning`, deletes it, and
+is `Deprovisioned` again once the KOG has removed the membership.
 
 **Who may create one.** The controller creates the KOG object, which acts with the
 KOG's admin configuration, so `create` on `groupmemberships` is a
