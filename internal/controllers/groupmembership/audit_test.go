@@ -200,6 +200,46 @@ func TestAuditLeaveOfANonMemberIsAlreadyApplied(t *testing.T) {
 	}
 }
 
+// An object the KOG has not reported on is not deleted: no record, no Event, no
+// exclusion counted (nothing was decided). Controls: reported objects, member
+// true and false, are gone after the same Delete.
+func TestAuditLeaveHeldUntilTheKOGReports(t *testing.T) {
+	f := newAuditFixture(t, nil, nil)
+	ev := &events{}
+	held := newAuditFixture(t, nil, nil, ownedKOG(f.cr, testGroup))
+	held.e.rec = ev
+	held.settle(t)
+	if err := held.e.Delete(context.Background(), held.cr); err == nil {
+		t.Fatal("Delete succeeded on an object the KOG has not reported on")
+	}
+	if !kogExists(t, held.kube, held.cr) {
+		t.Fatal("the unreported object was deleted")
+	}
+	if n := len(held.records()); n != 0 || ev.has(reasonGroupLeft) {
+		t.Fatalf("a held leave wrote %d records / a GroupLeft Event", n)
+	}
+	if n := held.ExcludedCount(t, auditActionLeaveGroup, auditing.ReasonAlreadyApplied); n != 0 {
+		t.Fatalf("excluded{membership.leave,already_applied} = %d for a held leave", n)
+	}
+	for _, member := range []bool{true, false} {
+		r := newAuditFixture(t, nil, nil, memberKOG(f, member))
+		r.settle(t)
+		if err := r.e.Delete(context.Background(), r.cr); err != nil {
+			t.Fatal(err)
+		}
+		if kogExists(t, r.kube, r.cr) {
+			t.Fatalf("a reported object (member=%v) must be deleted", member)
+		}
+		want := 1
+		if !member {
+			want = 0
+		}
+		if n := len(at.Pick(r.records(), auditActionLeaveGroup, "delete", audit.OutcomeSuccess)); n != want {
+			t.Fatalf("member=%v: %d leave records, want %d", member, n, want)
+		}
+	}
+}
+
 // The "left" Event goes with a recorded removal.
 func TestLeftEventGoesWithTheRecord(t *testing.T) {
 	f := newAuditFixture(t, nil, nil)
