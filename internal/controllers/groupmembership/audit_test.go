@@ -3,6 +3,7 @@ package groupmembership
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/krateo-platformops/audit"
@@ -91,6 +92,9 @@ func (f *auditFixture) assertTarget(t *testing.T, r sdklog.Record, method string
 		a[audit.KeyCauseNamespace] != at.SandboxNamespace || a[audit.KeyCauseGeneration] != "2" {
 		t.Errorf("cause_ref %q uid %q namespace %q generation %q", a[audit.KeyCauseResource], a[audit.KeyCauseUID], a[audit.KeyCauseNamespace], a[audit.KeyCauseGeneration])
 	}
+	if a[audit.KeyMembershipGroup] != testGroup {
+		t.Errorf("membership.group %q, want the full path %q (the record names the group itself)", a[audit.KeyMembershipGroup], testGroup)
+	}
 	if _, ok := a[audit.KeyServerAddress]; ok {
 		t.Error("a Kubernetes write carries server.address (the KOG writes to the identity provider, not this controller)")
 	}
@@ -125,6 +129,41 @@ func TestAuditJoinFailure(t *testing.T) {
 	recs := at.Pick(f.records(), auditActionJoinGroup, "create", audit.OutcomeFailure)
 	f.AssertRecords(t, recs, 1, allBodies)
 	f.assertTarget(t, recs[0], "POST")
+}
+
+// krateo.audit.membership.group is identity-bearing (audit schema, identity: true): it is on the audit
+// record, and on no span (the audit table is its only home). The control is the record itself.
+func TestMembershipGroupStaysOffTheSpans(t *testing.T) {
+	f := newAuditFixture(t, nil, nil)
+	f.settle(t)
+	ctx, span := f.Tracer.Start(context.Background(), "test")
+	if err := f.e.Create(ctx, f.cr); err != nil {
+		t.Fatal(err)
+	}
+	span.End()
+	recs := at.Pick(f.records(), auditActionJoinGroup, "create", audit.OutcomeSuccess)
+	f.AssertRecords(t, recs, 1, allBodies)
+	if got := at.Attrs(recs[0])[audit.KeyMembershipGroup]; got != testGroup {
+		t.Fatalf("control: the record carries membership.group %q, want %q", got, testGroup)
+	}
+	spans := f.Spans.Ended()
+	if len(spans) == 0 {
+		t.Fatal("control: no span ended, the check below would prove nothing")
+	}
+	for _, sp := range spans {
+		for _, kv := range sp.Attributes() {
+			if string(kv.Key) == audit.KeyMembershipGroup || strings.Contains(kv.Value.Emit(), testGroup) {
+				t.Errorf("span %q carries %s = %q (identity: true, audit table only)", sp.Name(), kv.Key, kv.Value.Emit())
+			}
+		}
+		for _, ev := range sp.Events() {
+			for _, kv := range ev.Attributes {
+				if string(kv.Key) == audit.KeyMembershipGroup || strings.Contains(kv.Value.Emit(), testGroup) {
+					t.Errorf("span %q event %q carries %s", sp.Name(), ev.Name, kv.Key)
+				}
+			}
+		}
+	}
 }
 
 // A membership that was in effect when the object is created (the upgrade of a
