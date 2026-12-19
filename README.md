@@ -178,7 +178,7 @@ finalizer is released only when the object is gone. The object is deleted only o
 reported on it (`status.member` is set): until then the leave is held (the finalizer stays, Ready
 says the leave waits for the KOG's first report on the object, nothing is recorded), because an
 object the KOG has not processed yet is removed at once without a leave reaching the identity
-provider. The controller never updates or patches the
+provider. This applies to every `GroupMembership`, including the `<request>-join` ones an AccessRequest creates and the ones adopted from the join group. The controller never updates or patches the
 object (its `username`, `group` and `realm` are immutable there), and never sets
 `krateo.io/deletion-policy: orphan` on it (which would leave the membership in place).
 
