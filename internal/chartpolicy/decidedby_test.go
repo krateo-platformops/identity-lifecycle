@@ -55,8 +55,9 @@ func render(t *testing.T) policy {
 		}
 	}
 	out, err := exec.Command("helm", "template", "il", chart, "--namespace", "krateo-system",
-		// GroupMemberships are not under test; their render rule needs a KOG configuration.
-		"--set", "groupMemberships.enabled=false",
+		// GroupMemberships stay on, as in production: the chart requires the KOG configuration they are written with.
+		"--set", "groupMemberships.kog.configurationRef.name=keycloak-admin",
+		"--set", "groupMemberships.kog.configurationRef.namespace=krateo-system",
 		"--set", "accessRequest.enabled=true",
 		"--set", "accessRequest.authn.usernameCheckCRDVerified=true",
 		"--set", "accessRequest.keycloak.url=https://kc.example.com",
