@@ -69,13 +69,9 @@ func (e *external) emitKOG(ctx context.Context, cr *groupmembershipv1alpha1.Grou
 	outcome, status := auditing.KubeOutcome(err)
 	gvk := groupmembershipv1alpha1.GroupMembershipGroupVersionKind
 	kg := kog.GroupVersionKind()
-	// The group the membership changes, as its full path (krateo.audit.membership.group): the record
-	// names it itself, since the GroupMembership (cause_ref) is gone when a leave is read.
-	group, _, _ := unstructured.NestedString(kog.Object, "spec", "group")
 	e.audit.Emit(ctx, audit.Event{
 		Message:               body(action, outcome),
 		AffectedUser:          cr.Spec.Username,
-		MembershipGroup:       group,
 		Namespace:             kog.GetNamespace(),
 		Group:                 kg.Group,
 		Version:               kg.Version,
