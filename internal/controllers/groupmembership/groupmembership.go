@@ -378,6 +378,15 @@ func (e *external) Update(context.Context, resource.Managed) error { return nil 
 // reports it existing until then, so the finalizer is held for exactly that
 // long. A membership that is not in effect (the KOG says it is not a member:
 // the user or the group is missing) changes nothing and is not recorded.
+//
+// The object is deleted only once the KOG has reported on it (status.member is
+// set): an object the KOG has not processed yet carries no finalizer of its
+// own, so deleting it would be immediate, no leave would reach Keycloak, and
+// the finalizer here would be released with the user still in the group. This
+// holds a freshly created object (the hand-over of a membership written by the
+// previous release) and any time the KOG is not running. While held, Delete
+// returns an error (the finalizer stays, the pass is retried), Ready says why,
+// and nothing is recorded. No object at all means nothing to leave.
 func (e *external) Delete(ctx context.Context, mg resource.Managed) error {
 	cr, ok := mg.(*groupmembershipv1alpha1.GroupMembership)
 	if !ok {
@@ -389,6 +398,12 @@ func (e *external) Delete(ctx context.Context, mg resource.Managed) error {
 	kog := e.kog
 	if kog == nil || !kog.GetDeletionTimestamp().IsZero() {
 		return nil // nothing to delete, or the KOG is leaving the group already
+	}
+	if readStatus(kog).member == nil {
+		msg := fmt.Sprintf("the leave waits for the KOG's first report (status.member) on the %s %s/%s; the membership is kept until then",
+			e.opts.KOGKind, kog.GetNamespace(), kog.GetName())
+		cr.SetConditions(commonv1.Deleting().WithMessage(msg))
+		return errors.New(msg)
 	}
 	uid := kog.GetUID()
 	err := e.kube.Delete(ctx, kog, client.Preconditions{UID: &uid})

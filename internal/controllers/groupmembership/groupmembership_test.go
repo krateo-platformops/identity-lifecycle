@@ -416,6 +416,69 @@ func TestDeleteRemovesTheObject(t *testing.T) {
 	}
 }
 
+// kogExists reports whether the KOG object of cr is still there.
+func kogExists(t *testing.T, kube client.Reader, cr *groupmembershipv1alpha1.GroupMembership) bool {
+	t.Helper()
+	err := kube.Get(context.Background(), types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}, newKOG(testOpts()))
+	if err != nil && !kerrors.IsNotFound(err) {
+		t.Fatal(err)
+	}
+	return err == nil
+}
+
+// 7b. The leave is held until the KOG has reported on the object: without its
+// first report the object has no finalizer of the KOG's, and deleting it would
+// release the GroupMembership with the user still in the group.
+func TestDeleteWaitsForTheKOGsFirstReport(t *testing.T) {
+	cr := newGroupMembership("http://unused")
+	_, kube, e := newExternal(t, ownedKOG(cr, testGroup))
+	if _, err := e.Observe(context.Background(), cr); err != nil {
+		t.Fatal(err)
+	}
+	err := e.Delete(context.Background(), cr)
+	if err == nil || !contains(err.Error(), "first report") || !contains(err.Error(), cr.Namespace+"/"+cr.Name) {
+		t.Fatalf("an unreported object must hold the leave, naming it, got %v", err)
+	}
+	if !kogExists(t, kube, cr) {
+		t.Fatal("the unreported object must survive the held Delete")
+	}
+	if c := cr.GetCondition(commonv1.TypeReady); c.Status != metav1.ConditionFalse || c.Reason != commonv1.ReasonDeleting || !contains(c.Message, "first report") {
+		t.Fatalf("Ready must say the leave is waiting, got %s/%s %q", c.Status, c.Reason, c.Message)
+	}
+	// Positive control: once the KOG reports, the same Delete goes through.
+	setKOGStatus(t, kube, cr, map[string]any{"member": true})
+	if _, err := e.Observe(context.Background(), cr); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Delete(context.Background(), cr); err != nil {
+		t.Fatal(err)
+	}
+	if kogExists(t, kube, cr) {
+		t.Fatal("a reported object must be deleted")
+	}
+}
+
+// 7c. The hand-over: a Member GroupMembership whose fresh object the KOG has
+// not processed yet is not left to be deleted unprocessed.
+func TestDeleteDuringTheHandOverIsHeld(t *testing.T) {
+	_, kube, e := newExternal(t)
+	cr := newGroupMembership("http://unused")
+	cr.Status.Phase, cr.Status.Member = groupmembershipv1alpha1.PhaseMember, boolp(true)
+	_ = observe(t, e, cr)
+	if err := e.Create(context.Background(), cr); err != nil {
+		t.Fatal(err)
+	}
+	now := metav1.Now()
+	cr.SetDeletionTimestamp(&now)
+	_ = observe(t, e, cr)
+	if err := e.Delete(context.Background(), cr); err == nil {
+		t.Fatal("the hand-over object has no report: the leave must be held")
+	}
+	if !kogExists(t, kube, cr) {
+		t.Fatal("the fresh object must survive the held Delete")
+	}
+}
+
 func TestDeleteWithoutAnObjectIsDone(t *testing.T) {
 	_, _, e := newExternal(t)
 	cr := newGroupMembership("http://unused")

@@ -174,7 +174,11 @@ spec:
 (`ownerReference` with `controller: true`), and derives the `GroupMembership`'s status from that
 object's. The KOG is the only writer of memberships to Keycloak. Deleting the `GroupMembership`
 deletes the object, which makes the KOG leave the group and verify it; the `GroupMembership`'s
-finalizer is released only when the object is gone. The controller never updates or patches the
+finalizer is released only when the object is gone. The object is deleted only once the KOG has
+reported on it (`status.member` is set): until then the leave is held (the finalizer stays, Ready
+says the leave waits for the KOG's first report on the object, nothing is recorded), because an
+object the KOG has not processed yet is removed at once without a leave reaching the identity
+provider. The controller never updates or patches the
 object (its `username`, `group` and `realm` are immutable there), and never sets
 `krateo.io/deletion-policy: orphan` on it (which would leave the membership in place).
 
@@ -277,7 +281,11 @@ the poll.
 An existing `GroupMembership` that is a `Member` stays `Member` through the upgrade: the first pass
 creates its object (the KOG's first reconcile is the idempotent join, a `PUT`, never a `DELETE`),
 and the controller keeps the last observed `Member` status until the KOG reports. That creation is
-counted `already_applied` and not recorded as a join. Upgrade the KOG to >= 0.23.0 and set
+counted `already_applied` and not recorded as a join. Until the KOG has reported on the new
+object, deleting the `GroupMembership` (a leaver, or a deleted user) is held, not carried out: the
+leave waits for the KOG's first report (`status.member`), also while the KOG is not running, and
+then proceeds as usual. A `GroupMembership` whose object does not exist has nothing to leave and is
+released. Upgrade the KOG to >= 0.23.0 and set
 `groupMemberships.kog.configurationRef` **before or with** the controller; add the `GroupMembership`
 namespaces to the KOG's admission list first.
 
