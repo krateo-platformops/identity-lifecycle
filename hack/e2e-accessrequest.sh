@@ -157,6 +157,10 @@ diagnose() {
   kubectl -n krateo-system logs deploy/identity-lifecycle-controller --tail=60 2>&1 | tail -60
   kubectl -n krateo-system logs deploy/identity-lifecycle-intake --tail=20 2>&1 | tail -20
   kubectl -n "$NS" get accessrequests -o wide 2>&1
+  kubectl -n "$NS" get groupmemberships.identity.krateo.io -o json 2>&1 | jq -c '.items[]? | {name: .metadata.name, spec, status}' 2>&1 | head -10
+  kubectl -n "$NS" get keycloakusergroupmemberships.keycloak.ogen.krateo.io -o json 2>&1 | jq -c '.items[]? | {name: .metadata.name, status}' 2>&1 | head -10
+  kubectl -n krateo-system logs deploy/snowplow --tail=30 2>&1 | tail -30
+  for d in $(kubectl -n krateo-system get deploy -o name 2>/dev/null | grep -i usergroupmembership); do kubectl -n krateo-system logs "$d" --tail=30 2>&1 | tail -30; done
 }
 
 arname() { python3 -I -c 'import hashlib,sys; print("ar-"+hashlib.sha256(sys.argv[1].strip().lower().encode()).hexdigest()[:32])' "$1"; }
@@ -570,10 +574,16 @@ A -X POST "$KC/admin/realms/krateo/users/$KOG_SA/role-mappings/clients/$RM" -d "
 A "$KC/admin/realms/krateo/events/config" | jq -c '. + {adminEventsEnabled: true, adminEventsDetailsEnabled: true}' > "$W/events-config.json"
 A -X PUT "$KC/admin/realms/krateo/events/config" -d @"$W/events-config.json" \
   && pass "the realm records admin events, with details" || fail "admin events config"
-printf %s "$KOGSEC" | kubectl -n idp run kog-token --rm -i --quiet --restart=Never --image=curlimages/curl:8.11.1 --command -- \
+KOG_TOKEN=$(printf %s "$KOGSEC" | kubectl -n idp run kog-token --rm -i --quiet --restart=Never --image=curlimages/curl:8.11.1 --command -- \
   sh -c 'read -r s; curl -sf http://keycloak.idp.svc.cluster.local:8080/realms/krateo/protocol/openid-connect/token -d grant_type=client_credentials -d client_id=e2e-kog --data-urlencode "client_secret=$s"' \
-  | jq -r .access_token | kubectl -n krateo-system create secret generic keycloak-admin-token --from-file=token=/dev/stdin >/dev/null \
-  && pass "the KOG's bearer token Secret (minted in the cluster, never printed)" || { fail "the KOG's token"; exit 1; }
+  | jq -r '.access_token // empty')
+[ -n "$KOG_TOKEN" ] && pass "the KOG's bearer token (minted in the cluster, never printed)" || { fail "the KOG's token"; exit 1; }
+# The RESTActions of the membership kind call Keycloak through the snowplow Endpoint Secret (server-url, token) the chart
+# renders with External Secrets (not installed here, so auth.externalSecret.enabled=false below): the same token, in both Secrets.
+printf %s "$KOG_TOKEN" | kubectl -n krateo-system create secret generic keycloak-admin-token --from-file=token=/dev/stdin >/dev/null \
+  && printf %s "$KOG_TOKEN" | kubectl -n krateo-system create secret generic keycloak-admin-endpoint --from-literal=server-url=http://keycloak.idp.svc.cluster.local:8080 --from-file=token=/dev/stdin >/dev/null \
+  && pass "the bearer token Secret and the snowplow Endpoint Secret (server-url, token)" || { fail "the KOG's Secrets"; exit 1; }
+unset KOG_TOKEN
 KOGW="$W/kog"; mkdir -p "$KOGW"
 P=oci://ghcr.io/krateo-platformops/charts
 for c in "$P/oasgen-provider-crds --version $OASGEN_VERSION" "$P/oasgen-provider --version $OASGEN_VERSION" "$P/snowplow-crds --version $SNOWPLOW_VERSION" "$P/snowplow --version $SNOWPLOW_VERSION" \
