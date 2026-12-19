@@ -432,7 +432,9 @@ uexpect "$(records_for membership.join upgadopt)/$(records_for membership.join u
 waitFor 120 sh -c "[ \"\$(kubectl -n $NS get groupmembership -l identity.krateo.io/user=upgdeact -o name | wc -l | tr -d ' ')\" = 0 ] && ! kubectl -n $NS get keycloakusergroupmemberships.keycloak.ogen.krateo.io -o json | jq -e '[.items[] | select(.spec.username == \"upgdeact\")] | length > 0' >/dev/null" \
   && upass "upgdeact (deactivated before the adoption): its adopted GroupMembership and KOG object are gone" || ufail "upgdeact still has GroupMemberships: $(gms_of upgdeact)"
 if kc_in_tenants upgdeact; then ufail "upgdeact is still in /tenants after the leaver"; else upass "upgdeact (deactivated before the adoption) is out of /tenants per Keycloak"; fi
-uexpect "$(kubectl get userlifecycle upgdeact -o jsonpath='{.status.phase}')" Deprovisioned "upgdeact: Deprovisioned again once the removal is done"
+# The lifecycle sees the deletion on its next poll: waited for, not read once.
+waitFor 60 sh -c "[ \"\$(kubectl get userlifecycle upgdeact -o jsonpath='{.status.phase}')\" = Deprovisioned ]" \
+  && upass "upgdeact: Deprovisioned again once the removal is done" || ufail "upgdeact: phase $(kubectl get userlifecycle upgdeact -o jsonpath='{.status.phase}') after the removal"
 await_record membership.leave upgdeact && upass "upgdeact: a membership.leave record, written by the GroupMembership controller" || ufail "no membership.leave record for upgdeact"
 
 # upgadopt is deactivated now: the leaver removes the adopted membership like any other.
