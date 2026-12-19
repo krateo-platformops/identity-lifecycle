@@ -1180,6 +1180,10 @@ a failed de-provisioning step is what an auditor looks for. Records go out when
   in `object_ref`.
 - **Affected user.** The user being de-provisioned, or the member, goes in
   `krateo.audit.affected_user.name`, never in `user.name` or the body.
+- **Membership group.** A `membership.join` / `membership.leave` record names the group in
+  `krateo.audit.membership.group`, as its full path (`/tenants/team-a`): `spec.group` when it is a path, else
+  `status.groupPath` (the path a bare name resolved to; a leave reads the one recorded on the object, since the group may
+  be gone). When neither is a path the key is left out (it is optional on the controller writer), never built from a name.
 - **Outcome.** An IdP write takes the provider's answer at the protocol level:
   only a 2xx is `success`. A write that fails before reaching the wire (no
   token, user gone) is a `failure` with the verb the site performs and neither
