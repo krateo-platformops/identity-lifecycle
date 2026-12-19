@@ -1,9 +1,35 @@
 # Preview values for rendering this chart without a caller's values: core-provider (>= 2.13.172) reads them through the
 # Chart.yaml annotation krateo.io/render-values to record the chart's images. The one thing the defaults lack is the
 # KeycloakUserGroupMembershipConfiguration the GroupMembership controller writes memberships with (the render is refused
-# without it). Placeholders, never used to reach an identity provider; every feature stays at its default.
+# without it). Placeholders, never used to reach an identity provider; the rest stays at its default.
 groupMemberships:
   kog:
     configurationRef:
       name: keycloak-admin
       namespace: example-system
+# Every pod the chart can ship, so that every image is recorded: the controller always, and the AccessRequest intake, which
+# runs only with accessRequest.enabled and accessRequest.intake.enabled. Any new feature that adds an image or a pod template
+# must be enabled here too (and added to WORKLOADS in hack/check-render-values.py), or its image is never recorded.
+accessRequest:
+  enabled: true
+  keycloak:
+    url: https://keycloak.example.invalid
+    realm: example
+    issuer: https://keycloak.example.invalid/realms/example
+    clientId: example-client
+    clientSecretRef:
+      name: example-secret
+      key: clientSecret
+  authn:
+    usernameCheckCRDVerified: true
+  confirmation:
+    linkBaseUrl: https://portal.example.invalid/request-access/confirm
+  smtp:
+    mailbox: noreply@example.invalid
+    tenantId: example-tenant
+    clientId: example-app
+  intake:
+    enabled: true
+    publicBaseUrl: https://portal.example.invalid
+    trustedProxies:
+      - 10.0.0.0/8

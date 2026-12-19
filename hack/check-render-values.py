@@ -5,7 +5,9 @@ because the chart's defaults alone are refused (groupMemberships.kog.configurati
 
 Packages the chart as the release does and requires:
   - the annotation exists and is a relative path with no `..`, and the file is IN the package (.helmignore must not drop it);
-  - rendering the unpacked package with only that file succeeds and yields the controller Deployment with its image;
+  - rendering the unpacked package with only that file succeeds and yields EVERY workload the chart can ship (WORKLOADS: the
+    controller, and the AccessRequest intake that only an enabled accessRequest.intake adds), each running the chart's image, and
+    no workload that is not listed (a new image-bearing feature must be enabled in render-values.yaml and listed here);
   - control: the same package WITHOUT the file is refused with the configurationRef message (so the file is what makes the
     render pass, not an accident of the defaults), and the file's values differ from the defaults.
 Usage: hack/check-render-values.py   (from the repo root; needs helm and pyyaml)
@@ -16,6 +18,10 @@ import yaml
 
 CHART = Path("helm/identity-lifecycle")
 NAME = "identity-lifecycle"
+# Every workload (kind, name) the chart can ship, each with the image it must run (values.yaml image.repository:tag, or its
+# own override). core-provider records the images of the render-values render, so a workload missing from it is never mapped.
+WORKLOADS = {("Deployment", "identity-lifecycle-controller"), ("Deployment", "identity-lifecycle-intake")}
+WORKLOAD_KINDS = ("Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob", "Pod", "ReplicaSet")
 REFUSAL = "groupMemberships.kog.configurationRef.name is required"
 errors = []
 work = Path(tempfile.mkdtemp(prefix="render-values-"))
@@ -70,11 +76,15 @@ try:
         if rc != 0 or not docs:
             errors.append(f"the packaged chart does not render with {rel}: rc={rc} {err.strip()[:300]}")
         else:
-            imgs = [i for d in docs if d.get("kind") == "Deployment" for i in images(d)]
-            if not imgs or not all(i.startswith("ghcr.io/krateo-platformops/identity-lifecycle:") for i in imgs):
-                errors.append(f"the render must yield the controller Deployment with its image, got {imgs}")
-            else:
-                print(f"render-values: {rel} is packaged; {len(docs)} objects, images {sorted(set(imgs))}")
+            seen = {(d["kind"], d["metadata"]["name"]): sorted(set(images(d))) for d in docs if d.get("kind") in WORKLOAD_KINDS}
+            want_image = f"{defaults['image']['repository']}:{defaults['image']['tag']}"
+            if set(seen) != WORKLOADS:
+                errors.append(f"the render must ship exactly the workloads {sorted(WORKLOADS)}, got {sorted(seen)}")
+            for key, imgs in seen.items():
+                if imgs != [want_image]:
+                    errors.append(f"{key[0]} {key[1]} must run exactly {want_image}, got {imgs}")
+            if not errors:
+                print(f"render-values: {rel} is packaged; {len(docs)} objects, workloads {sorted(n for _, n in seen)} run {want_image}")
         # control: without the file the defaults alone are refused, with the specific message
         rc, _, err = helm("template", "r", str(pkg))
         if rc == 0:
