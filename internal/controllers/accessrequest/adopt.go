@@ -128,9 +128,29 @@ func (a *adopter) Start(ctx context.Context) error {
 	}
 }
 
-// memberKey identifies a membership by its spec.
-func memberKey(s v1alpha1.GroupMembershipSpec) string {
-	return s.Username + "\x00" + s.Group + "\x00" + s.IdentityProvider.Realm
+// memberKey identifies a membership: user, group path and realm.
+func memberKey(username, path, realm string) string {
+	return username + "\x00" + path + "\x00" + realm
+}
+
+// coveredPath is the path of the group a GroupMembership asserts the
+// membership of, judged against the join group's path:
+//   - a spec.group that is a path is that path;
+//   - a legacy bare name is the status.groupPath the controller resolved it to,
+//     when set;
+//   - else (not resolved yet) a bare name covers the join group when the join
+//     group is top-level and the name is its one segment;
+//   - otherwise "" (it covers nothing of ours).
+func coveredPath(gm *v1alpha1.GroupMembership, join string) string {
+	switch g := gm.Spec.Group; {
+	case strings.HasPrefix(g, "/"):
+		return g
+	case gm.Status.GroupPath != "":
+		return gm.Status.GroupPath
+	case strings.Count(join, "/") == 1 && g == strings.TrimPrefix(join, "/"):
+		return join
+	}
+	return ""
 }
 
 // adopt makes one pass. The members are read between two lists of the
@@ -152,17 +172,20 @@ func (c *connector) adopt(ctx context.Context) error {
 		return fmt.Errorf("accessRequest.group %q is not a full path: no member is adopted", group)
 	}
 	realm := c.opts.KeycloakRealm
-	ns := c.opts.Namespace
 
 	have := map[string]*v1alpha1.GroupMembership{}
 	list := func() error {
 		l := &v1alpha1.GroupMembershipList{}
-		if err := c.reader.List(ctx, l, client.InNamespace(ns)); err != nil {
+		if err := c.reader.List(ctx, l); err != nil {
 			return fmt.Errorf("cannot list the GroupMemberships: %w", err)
 		}
 		for i := range l.Items {
 			gm := &l.Items[i]
-			if k := memberKey(gm.Spec); have[k] == nil || adoptionUnfinished(gm) {
+			// Any GroupMembership of any namespace (the realm chart's, a tenant's)
+			// already asserts the membership it names: a second one would make
+			// two owners of one membership.
+			k := memberKey(gm.Spec.Username, coveredPath(gm, group), gm.Spec.IdentityProvider.Realm)
+			if have[k] == nil || c.unfinished(gm) {
 				have[k] = gm
 			}
 		}
@@ -193,13 +216,13 @@ func (c *connector) adopt(ctx context.Context) error {
 	var errs []error
 	for _, name := range members {
 		spec := v1alpha1.GroupMembershipSpec{Username: name, Group: group, IdentityProvider: v1alpha1.GroupMembershipIdentityProvider{Realm: realm}}
-		gm := have[memberKey(spec)]
+		gm := have[memberKey(name, group, realm)]
 		switch {
 		case gm == nil:
 			if err := c.adoptMember(ctx, r, spec); err != nil {
 				errs = append(errs, fmt.Errorf("user %q: %w", name, err))
 			}
-		case adoptionUnfinished(gm):
+		case c.unfinished(gm):
 			// Made by a pass that stopped before the end: finish it.
 			if err := c.finishAdoption(ctx, r, gm); err != nil {
 				errs = append(errs, fmt.Errorf("user %q: %w", name, err))
@@ -214,7 +237,7 @@ func (c *connector) adopt(ctx context.Context) error {
 		inGroup[n] = true
 	}
 	for _, gm := range have {
-		if adoptionUnfinished(gm) && !inGroup[gm.Spec.Username] {
+		if c.unfinished(gm) && !inGroup[gm.Spec.Username] {
 			if err := c.withdrawAdoption(ctx, gm); err != nil {
 				errs = append(errs, fmt.Errorf("user %q: %w", gm.Spec.Username, err))
 			}
@@ -223,11 +246,11 @@ func (c *connector) adopt(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// adoptionUnfinished is a GroupMembership made by the adoption whose
+// unfinished is a GroupMembership made by the adoption whose
 // reconciliation is still paused.
-func adoptionUnfinished(gm *v1alpha1.GroupMembership) bool {
+func (c *connector) unfinished(gm *v1alpha1.GroupMembership) bool {
 	_, ours := gm.Annotations[AnnotationAdopted]
-	return ours && meta.IsPaused(gm) && gm.DeletionTimestamp.IsZero()
+	return ours && gm.Namespace == c.opts.Namespace && meta.IsPaused(gm) && gm.DeletionTimestamp.IsZero()
 }
 
 // adoptMember creates the GroupMembership of a member that has none, paused,
@@ -256,7 +279,7 @@ func (c *connector) adoptMember(ctx context.Context, r idp.GroupMemberReader, sp
 		if !sameMembership(gm.Spec, spec) {
 			return fmt.Errorf("GroupMembership %s exists with another membership; it is not touched", gm.Name)
 		}
-		if !adoptionUnfinished(gm) {
+		if !c.unfinished(gm) {
 			return nil // finished or taken over: nothing to adopt
 		}
 	}

@@ -191,10 +191,11 @@ object (its `username`, `group` and `realm` are immutable there), and never sets
 > **Members of the join group are adopted.** A user joined before the join went through a `GroupMembership` was written to
 > Keycloak directly and has no object, so the leaver (below) could never remove the membership. While `accessRequest.enabled`
 > (which needs `groupMemberships.enabled`), the controller reads the current direct members of `accessRequest.group` from the
-> realm, on startup and then on every `controller.pollInterval`, and creates a `GroupMembership` for each member that has none.
+> realm, on startup and then on every `controller.pollInterval`, and creates a `GroupMembership` (in `accessRequest.namespace`) for each member that has none.
 > **A member an administrator added to the group by hand is adopted too**: the group is the source, not who put the user there.
 > There is no new chart value: the adoption is driven by `accessRequest.group` and the two switches above. A member "has one"
-> when a `GroupMembership` of the same user, group and realm exists in `accessRequest.namespace`, by whatever name and
+> when a `GroupMembership` of the same user, group and realm exists **in any namespace** (the realm chart's, a tenant's: a membership
+> already asserted by any `GroupMembership` is not adopted, so two never own one membership), by whatever name and
 > including one that is being deleted (the leaver at work), so it is never adopted twice, and a user the KOG has removed from
 > the group is not a member any more and is not adopted again.
 >

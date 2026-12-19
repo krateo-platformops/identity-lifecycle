@@ -401,3 +401,52 @@ func TestAdoptName(t *testing.T) {
 		seen[n] = u
 	}
 }
+
+// A membership already asserted by a GroupMembership of ANOTHER namespace (the
+// realm chart's, a tenant's) is not adopted: two GroupMemberships of one pair
+// would be two owners of it. A legacy bare-name one covers it too, by its
+// resolved status.groupPath, or, unresolved, by being the one segment of the
+// top-level join group. Uncovered members of the same pass are adopted.
+func TestAdoptSkipsMembersCoveredInOtherNamespaces(t *testing.T) {
+	elsewhere := existingGM("chart-grace", "grace")
+	elsewhere.Namespace = "other-namespace"
+
+	resolved := existingGM("legacy-resolved", "heidi")
+	resolved.Namespace = "other-namespace"
+	resolved.Spec.Group = "tenants-legacy-name"
+	resolved.Status.GroupPath = DefaultGroup
+
+	unresolved := existingGM("legacy-unresolved", "ivan")
+	unresolved.Namespace = "other-namespace"
+	unresolved.Spec.Group = "tenants"
+
+	otherName := existingGM("legacy-other", "judy") // a bare name that is not the join group
+	otherName.Namespace = "other-namespace"
+	otherName.Spec.Group = "something-else"
+
+	h := newAdoptHarness(t, elsewhere, resolved, unresolved, otherName)
+	for _, u := range []string{"grace", "heidi", "ivan", "judy", "ada"} {
+		h.member(u)
+	}
+	h.mustAdopt()
+
+	ours := func(u string) int {
+		n := 0
+		for _, gm := range h.forUser(u) {
+			if gm.Namespace == testNamespace {
+				n++
+			}
+		}
+		return n
+	}
+	for _, u := range []string{"grace", "heidi", "ivan"} {
+		if ours(u) != 0 {
+			t.Errorf("%s is covered by a GroupMembership elsewhere: not adopted", u)
+		}
+	}
+	for _, u := range []string{"judy", "ada"} { // a bare name that covers nothing of ours; the uncovered control
+		if ours(u) != 1 {
+			t.Errorf("%s is not covered: adopted once, got %d", u, ours(u))
+		}
+	}
+}
