@@ -15,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	dynfake "k8s.io/client-go/dynamic/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
@@ -96,5 +97,66 @@ func TestDeactivationDeletesLabelledGroupMemberships(t *testing.T) {
 	}
 	if !obs.ResourceUpToDate || cr.Status.Phase != userlifecyclev1alpha1.PhaseDeprovisioned {
 		t.Fatalf("want Deprovisioned, got %s (%+v)", cr.Status.Phase, obs)
+	}
+}
+
+// TestHandCreatedGroupMembershipIsRemovedOnceLabelled: a GroupMembership
+// applied by hand carries no identity.krateo.io/user label, so the leaver
+// cannot see it (negative control). The GroupMembership controller sets the
+// label on its next pass (a metadata merge patch, see the groupmembership
+// package's tests); from then on the deactivation removes it like any other.
+func TestHandCreatedGroupMembershipIsRemovedOnceLabelled(t *testing.T) {
+	gvr := groupmembershipv1alpha1.GroupMembershipGroupVersionResource
+
+	scheme := runtime.NewScheme()
+	if err := rbacv1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	byHand := groupMembership("alice-by-hand", "tenant-one", "alice")
+	unstructured.RemoveNestedField(byHand.Object, "metadata", "labels")
+	dyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{gvr: groupmembershipv1alpha1.GroupMembershipKind + "List"},
+		byHand)
+	e := &external{
+		kube: fake.NewClientBuilder().WithScheme(scheme).Build(),
+		dyn:  dyn,
+		gw:   idp.NopGateway{},
+		log:  logging.NewNopLogger(),
+		rec:  plumbingevent.NewNopRecorder(),
+	}
+	cr := &userlifecyclev1alpha1.UserLifecycle{
+		ObjectMeta: metav1.ObjectMeta{Name: "alice"},
+		Spec: userlifecyclev1alpha1.UserLifecycleSpec{
+			Username: "alice",
+			State:    userlifecyclev1alpha1.StateDeactivated,
+			IdentityResources: []userlifecyclev1alpha1.IdentityResourceRef{
+				{Group: gvr.Group, Version: gvr.Version, Resource: gvr.Resource},
+			},
+		},
+	}
+	ctx := context.Background()
+	exists := func() bool {
+		_, err := dyn.Resource(gvr).Namespace("tenant-one").Get(ctx, "alice-by-hand", metav1.GetOptions{})
+		return err == nil
+	}
+
+	// Negative control: unlabelled, it is invisible and survives the deactivation.
+	if err := e.Update(ctx, cr); err != nil {
+		t.Fatal(err)
+	}
+	if !exists() {
+		t.Fatal("control: an unlabelled GroupMembership cannot be selected, yet it was deleted")
+	}
+
+	// The controller's patch.
+	patch := `{"metadata":{"labels":{"` + userlifecyclev1alpha1.UserLabel + `":"alice"}}}`
+	if _, err := dyn.Resource(gvr).Namespace("tenant-one").Patch(ctx, "alice-by-hand", types.MergePatchType, []byte(patch), metav1.PatchOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Update(ctx, cr); err != nil {
+		t.Fatal(err)
+	}
+	if exists() {
+		t.Fatal("once labelled, the deactivation must delete the GroupMembership")
 	}
 }
