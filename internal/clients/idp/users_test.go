@@ -82,32 +82,6 @@ func TestExecuteActionsEmail(t *testing.T) {
 	}
 }
 
-func TestJoinUserID(t *testing.T) {
-	fk, gw := newUserGateway(t)
-	ctx := context.Background()
-	id := fk.AddUser("ada")
-	gid := fk.AddGroup("tenants", "")
-	w, err := gw.JoinUserID(ctx, id, "tenants")
-	if err != nil || w.Status != http.StatusNoContent || !fk.IsMember(id, gid) {
-		t.Fatalf("join: %v %+v", err, w)
-	}
-	if w, err := gw.JoinUserID(ctx, id, "tenants"); err != nil || w.Sent() {
-		t.Fatalf("already a member: nothing sent, got %v %+v", err, w)
-	}
-	if _, err := gw.JoinUserID(ctx, id, "missing"); !errors.Is(err, idp.ErrGroupNotFound) {
-		t.Fatalf("missing group: %v", err)
-	}
-	// Another user took the name since: the persisted id is joined, not the name.
-	fk.RemoveUser("ada")
-	other := fk.AddUser("ada")
-	if _, err := gw.JoinUserID(ctx, id, "tenants"); err == nil {
-		t.Fatal("a vanished id must fail")
-	}
-	if fk.IsMember(other, gid) {
-		t.Fatal("the new holder of the name was joined")
-	}
-}
-
 // The adoption lookup: GET users?q=<name>:<value>, and only the users whose
 // attribute holds exactly that one value, whatever the server answers.
 func TestUsersWithAttribute(t *testing.T) {

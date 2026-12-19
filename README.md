@@ -182,9 +182,11 @@ provider. The controller never updates or patches the
 object (its `username`, `group` and `realm` are immutable there), and never sets
 `krateo.io/deletion-policy: orphan` on it (which would leave the membership in place).
 
-> **AccessRequest joins still write directly.** Only `GroupMembership` goes through the KOG. The AccessRequest's tenant join
-> (`membership.join`, old bodies, `server.address`) still writes the membership with the identity provider's admin API; it moves to a
-> `GroupMembership` in a follow-up.
+> **AccessRequest joins go through a GroupMembership too.** On an approval the AccessRequest controller creates a
+> `GroupMembership` (named `<request>-join`, in the request's namespace, with NO ownerReference: deleting the request leaves the
+> membership and the user in the group), so the KOG is the only writer of memberships to Keycloak. Its `membership.join` record is the
+> `GroupMembership`'s (see the audit table). It needs `groupMemberships.enabled` and `accessRequest.namespace` admitted by the KOG's
+> `admission.allowedNamespaces`; `accessRequest.group` is the group's **full path** (default `/tenants`), a bare name is refused.
 
 Chart values (`helm/identity-lifecycle/values.yaml`):
 
@@ -519,8 +521,11 @@ ones before it):
    does); a realm that drops it never adopts.
 2. **The Keycloak user**: `POST /admin/realms/{realm}/users`, enabled, with the email not
    verified and no credential; `status.keycloakUserId` is the id of Keycloak's `201`. A `409`
-   (taken in between) is a `Conflict`. Then the user joins `accessRequest.group` (`tenants`),
-   by id: `status.group`.
+   (taken in between) is a `Conflict`. Then a `GroupMembership` for the user and `accessRequest.group` (`/tenants`) is created, labelled
+   `identity.krateo.io/user` so the leaver removes it, and the controller waits for it to report the user `Member`
+   (read from Keycloak by the KOG): `status.group` is set then, and no email goes out before. Until then Ready says
+   `GroupMembershipPending` (a Warning event after 5 minutes); a `GroupMembership` of that name asking for another
+   membership is `GroupMembershipConflict`, never overwritten.
 3. **The set-password email**: `PUT .../users/{id}/execute-actions-email` with
    `["VERIFY_EMAIL","UPDATE_PASSWORD"]` and the link lifespan (`accessRequest.email.lifespan`,
    72h); `status.emailQueuedAt` is set only on Keycloak's `204` (phase `EmailQueued`: Keycloak

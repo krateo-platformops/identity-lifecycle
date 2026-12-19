@@ -53,6 +53,9 @@ spec:
                   fieldPath: spec.serviceAccountName
             {{- with .Values.accessRequest }}
             {{- if .enabled }}
+            {{- if not $.Values.groupMemberships.enabled }}
+            {{- fail "accessRequest.enabled requires groupMemberships.enabled: an approved user joins the tenants group through a GroupMembership, written by the keycloak KOG (keycloak-config-kog >= 0.23.0), and the AccessRequest sends no set-password email before that membership is in effect. Set groupMemberships.enabled=true and groupMemberships.kog.configurationRef (the namespace accessRequest.namespace must be one the KOG admits: admission.allowedNamespaces)." }}
+            {{- end }}
             {{- include "identity-lifecycle.accessRequestEnv" . | nindent 12 }}
             {{- if gt (int .maxStoredRequests) 0 }}
             - name: IDENTITY_LIFECYCLE_AR_QUOTA_NAME

@@ -1,8 +1,9 @@
 // Package accessrequest reconciles AccessRequests: a request for a platform
 // account, filed by the public intake and decided by an administrator. On an
 // attributed approval the controller checks that the username is free,
-// creates the Keycloak user, adds it to the tenants group and has Keycloak
-// email the set-password link; each step is persisted in the status from the
+// creates the Keycloak user, has a GroupMembership (written by the keycloak KOG,
+// the only writer of memberships) put it in the tenants group and, once that
+// reads it a member, has Keycloak email the set-password link; each step is persisted in the status from the
 // answer of its own write, so a failed step is retried without redoing the
 // ones before it. HubSpot holds a copy of the request, which never blocks it.
 //
@@ -54,7 +55,7 @@ const tracerName = "github.com/krateo-platformops/identity-lifecycle/internal/co
 
 // Defaults.
 const (
-	DefaultGroup                 = "tenants"
+	DefaultGroup                 = "/tenants"
 	DefaultEmailLifespan         = 72 * time.Hour
 	DefaultClientConfigNamespace = "krateo-system"
 )
@@ -63,7 +64,6 @@ const (
 const (
 	reasonUserCreated             plumbingevent.Reason = "IdentityProviderUserCreated"
 	reasonUserAdopted             plumbingevent.Reason = "IdentityProviderUserAdopted"
-	reasonGroupJoined             plumbingevent.Reason = "IdentityProviderGroupJoined"
 	reasonEmailQueued             plumbingevent.Reason = "SetPasswordEmailQueued"
 	reasonUsernameTaken           plumbingevent.Reason = "UsernameTaken"
 	reasonUserMismatch            plumbingevent.Reason = "IdentityProviderUserMismatch"
@@ -193,7 +193,7 @@ type connector struct {
 	jitter   func() float64 // nil: math/rand (tests fix it)
 
 	// newGateway, hubspot and names are replaced by tests.
-	newGateway func(idp.KeycloakOpts) idp.AccessGateway
+	newGateway func(idp.KeycloakOpts) idp.UserGateway
 	hubspot    hubspot.Gateway
 	names      NameChecker
 }
@@ -215,7 +215,7 @@ func newConnector(kube client.Client, reader client.Reader, opts option.AccessRe
 	c := &connector{
 		kube: kube, reader: reader, opts: opts, log: log, rec: rec,
 		audit: em, excluded: excluded, tracer: otel.Tracer(tracerName), now: time.Now,
-		newGateway: func(o idp.KeycloakOpts) idp.AccessGateway { return idp.NewKeycloak(o) },
+		newGateway: func(o idp.KeycloakOpts) idp.UserGateway { return idp.NewKeycloak(o) },
 		names:      authn.New(authn.Config{URL: opts.Authn.URL, TokenFile: opts.Authn.TokenFile, CAFile: opts.Authn.CAFile}),
 	}
 	if opts.HubSpot != nil {
@@ -258,7 +258,7 @@ func (c *connector) Disconnect(context.Context) error { return nil }
 // gateway is the identity provider's client, its secret read from the
 // mounted file on every call (a rotated Secret is picked up): no Secret is
 // read through the API.
-func (c *connector) gateway() (idp.AccessGateway, error) {
+func (c *connector) gateway() (idp.UserGateway, error) {
 	raw, err := os.ReadFile(c.opts.KeycloakSecretFile)
 	secret := strings.TrimSpace(string(raw))
 	if err != nil || secret == "" {
@@ -295,7 +295,7 @@ type external struct {
 	kube   client.Client
 	reader client.Reader
 	opts   option.AccessRequestOptions
-	gw     idp.AccessGateway
+	gw     idp.UserGateway
 	// idpAddress is the identity provider's base URL; the records keep its
 	// host[:port] only (server.address).
 	idpAddress string
@@ -607,8 +607,15 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 		}
 	}
 	if p.join {
-		if err := e.join(ctx, cr); err != nil {
+		joined, err := e.join(ctx, cr)
+		if err != nil {
 			return err
+		}
+		if !joined {
+			// Waiting for the membership to be in effect (or refused as a
+			// conflict): no email goes out before the user is in the group.
+			e.syncHubSpot(ctx, cr)
+			return nil
 		}
 		if e.withdrawn(cr, "adding the user to the group") {
 			return nil
@@ -685,26 +692,6 @@ func (e *external) createUser(ctx context.Context, cr *accessrequestv1alpha1.Acc
 	e.rec.Event(cr, plumbingevent.Normal(reasonUserCreated, actionCreateUser,
 		fmt.Sprintf("created identity-provider user %q", cr.Spec.Username)))
 	return true, nil
-}
-
-func (e *external) join(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest) error {
-	ctx, end := e.span(ctx, "accessrequest.join_group")
-	defer end()
-
-	group := e.opts.Group
-	w, err := e.gw.JoinUserID(ctx, cr.Status.KeycloakUserID, group)
-	if err != nil {
-		e.emitIdP(ctx, cr, auditActionJoinGroup, "put", w, err)
-		return fmt.Errorf("cannot add the user to group %q: %w", group, err)
-	}
-	if w.Sent() {
-		e.emitIdP(ctx, cr, auditActionJoinGroup, "put", w, nil)
-		e.rec.Event(cr, plumbingevent.Normal(reasonGroupJoined, actionJoinGroup,
-			fmt.Sprintf("added the user to group %q", group)))
-	} else {
-		e.excluded.Add(ctx, auditActionJoinGroup, auditing.ReasonAlreadyApplied, 1)
-	}
-	return e.persist(ctx, cr, func(st *accessrequestv1alpha1.AccessRequestStatus) { st.Group = group })
 }
 
 func (e *external) sendEmail(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest, resend string) error {

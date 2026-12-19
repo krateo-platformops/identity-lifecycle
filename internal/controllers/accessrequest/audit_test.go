@@ -26,13 +26,13 @@ import (
 // carries both: none may reach a record.
 
 var allBodies = map[string]bool{
-	bodyUserCreated: true, bodyUserCreateFailed: true, bodyJoined: true, bodyJoinFailed: true,
+	bodyUserCreated: true, bodyUserCreateFailed: true,
 	bodyEmailQueued: true, bodyEmailFailed: true, bodyFormSubmitted: true, bodyFormFailed: true,
 	bodyContactUpdated: true, bodyContactFailed: true,
 	"username check answered": true, "username check failed": true,
 }
 
-type sentinelIdP struct{ idp.AccessGateway }
+type sentinelIdP struct{ idp.UserGateway }
 
 func wrapErr(err error) error {
 	if err == nil {
@@ -42,17 +42,12 @@ func wrapErr(err error) error {
 }
 
 func (g sentinelIdP) CreateUser(ctx context.Context, u idp.NewUser) (string, idp.Write, error) {
-	id, w, err := g.AccessGateway.CreateUser(ctx, u)
+	id, w, err := g.UserGateway.CreateUser(ctx, u)
 	return id, w, wrapErr(err)
 }
 
-func (g sentinelIdP) JoinUserID(ctx context.Context, id, grp string) (idp.Write, error) {
-	w, err := g.AccessGateway.JoinUserID(ctx, id, grp)
-	return w, wrapErr(err)
-}
-
 func (g sentinelIdP) ExecuteActionsEmail(ctx context.Context, id string, e idp.ActionsEmail) (idp.Write, error) {
-	w, err := g.AccessGateway.ExecuteActionsEmail(ctx, id, e)
+	w, err := g.UserGateway.ExecuteActionsEmail(ctx, id, e)
 	return w, wrapErr(err)
 }
 
@@ -76,7 +71,7 @@ func newAuditHarness(t *testing.T) *harness {
 	cr.Generation = 3
 	h := newHarness(t, cr, nil)
 	inner := h.c.newGateway
-	h.c.newGateway = func(o idp.KeycloakOpts) idp.AccessGateway { return sentinelIdP{inner(o)} }
+	h.c.newGateway = func(o idp.KeycloakOpts) idp.UserGateway { return sentinelIdP{inner(o)} }
 	h.c.hubspot = sentinelHubSpot{h.c.hubspot}
 	return h
 }
@@ -112,13 +107,12 @@ func TestAuditEveryWriteOfAnApproval(t *testing.T) {
 	h.reconcile()
 	h.settle()
 	recs := h.records()
-	h.audit.AssertRecords(t, recs, 6, allBodies)
+	h.audit.AssertRecords(t, recs, 5, allBodies)
 
 	for _, c := range []struct{ action, verb, address, method, status string }{
 		{auditActionNameCheck, "post", h.authn.srv.URL, "POST", "200"},
 		{auditActionHubSpotForm, "post", h.hs.srv.URL, "POST", "200"},
 		{auditActionCreateUser, "post", h.fk.URL(), "POST", "201"},
-		{auditActionJoinGroup, "put", h.fk.URL(), "PUT", "204"},
 		{auditActionActionsEmail, "put", h.fk.URL(), "PUT", "204"},
 		{auditActionHubSpotUpdate, "patch", h.hs.srv.URL, "PATCH", "200"},
 	} {
@@ -199,8 +193,8 @@ func TestAuditRecordsPassAuditschema(t *testing.T) {
 	h.decide(accessrequestv1alpha1.DecisionApproved, true)
 	h.reconcile()
 	h.settle()
-	if col.Count() != 6 {
-		t.Fatalf("collector got %d records, want 6", col.Count())
+	if col.Count() != 5 {
+		t.Fatalf("collector got %d records, want 5", col.Count())
 	}
-	col.CheckAuditschema(t, 6)
+	col.CheckAuditschema(t, 5)
 }

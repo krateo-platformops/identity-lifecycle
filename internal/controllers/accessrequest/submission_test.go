@@ -177,7 +177,7 @@ func newSubHarness(t *testing.T, objs ...client.Object) *subHarness {
 	if err := os.WriteFile(tokenFile, []byte("projected-token-fixture\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	gw := func() (idp.AccessGateway, error) {
+	gw := func() (idp.UserGateway, error) {
 		return idp.NewKeycloak(idp.KeycloakOpts{BaseURL: h.fk.URL(), Realm: idptest.Realm, ClientID: idptest.ClientID,
 			ClientSecret: idptest.ClientSecret}), nil
 	}
