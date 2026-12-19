@@ -371,6 +371,11 @@ audit_records() { # every audit record received, as {a: attributes, body}
   kc -n otel-sink exec deploy/otel -c reader -- cat /data/logs.json 2>/dev/null | jq -s '[.[] | .resourceLogs[]? | .scopeLogs[]? | .logRecords[]?
     | {a: ((.attributes // []) | map({(.key): (.value | to_entries[0].value)}) | add // {}), body: (.body.stringValue // "")}]'
 }
+await_record() { # await_record ACTION USERNAME: wait for the first audit record of the action for the user
+  # A record is exported by the controller's log batch processor (1s) and written by the collector's file exporter (flush 1s),
+  # so it can trail the event it records by about two seconds: a read right after the event must wait, not sample once.
+  until_cmd 24 5 eval 'test "$(records_for '"$1 $2"')" -ge 1'
+}
 records_for() { # records_for ACTION USERNAME -> count
   audit_records | jq --arg a "$1" --arg u "$2" '[.[] | select(.a["krateo.action"] == $a and .a["krateo.audit.affected_user.name"] == $u)] | length'
 }
@@ -560,12 +565,14 @@ SAMPLER
   gm_path_yaml up-new $NS il-dave /org-a/dev | kc apply -f - >/dev/null
   until_cmd 72 5 phase_is up-new Member && pass "a new path GroupMembership is Member" || fail "up-new: $(gm_phase up-new)"
   in_group il-dave /org-a/dev && ! in_group il-dave /org-b/dev && pass "il-dave is in /org-a/dev and not in /org-b/dev" || fail "il-dave holds $(held il-dave)"
+  await_record membership.join il-dave
   expect "$(records_for membership.join il-dave)" 1 "audit: one membership.join record for the new membership (positive control for the zero above)"
   kc -n $NS delete $GM up-flat --wait=false >/dev/null
   until_cmd 72 5 gm_gone up-flat && pass "deleting the upgraded GroupMembership up-flat completes" || fail "up-flat not released"
   in_group il-alice /il-flat && fail "il-alice is still in /il-flat after her GroupMembership was deleted" || pass "the upgraded membership left the group (il-alice is out of /il-flat)"
   in_group il-bob /tenants/il-sub && in_group il-carol /il-flat && pass "positive control: the other upgraded memberships are untouched" || fail "another upgraded membership was touched"
   kog_gone up-flat && pass "the KOG object went with it" || fail "the KOG object up-flat remains"
+  await_record membership.leave il-alice
   expect "$(records_for membership.leave il-alice)" 1 "audit: one membership.leave record for il-alice"
   echo "SUMMARY FAILS=$FAILS PASSES=$PASSES"
   [ "$FAILS" = 0 ]; exit $?
