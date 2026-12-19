@@ -30,7 +30,7 @@ const (
 	testUser  = "alice"
 	testGroup = "/org-a/dev"
 	testNS    = "tenant-acme"
-	bareName  = "child:acme:member"
+	bareName  = "child:team:member"
 )
 
 func testOpts() *option.GroupMembershipOptions {
