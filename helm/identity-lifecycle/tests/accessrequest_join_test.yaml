@@ -1,7 +1,7 @@
 # An approved user joins the tenants group through a GroupMembership, written by the keycloak KOG:
 # the AccessRequest controller needs groupmemberships.enabled (the render fails without it, naming
 # the key), the right to create a GroupMembership only while it is on, and a group that is a full
-# path (a bare name is refused by the schema).
+# path (a bare name is refused, with an explanation, by the chart template).
 suite: accessRequest joins through a GroupMembership
 templates:
   - templates/deployment.yaml
@@ -41,20 +41,27 @@ tests:
           content:
             name: IDENTITY_LIFECYCLE_AR_GROUP
             value: /parent/child
-  - it: a bare group name is refused by the schema
+  - it: a bare group name is refused, and the message says how to fix an upgrade from 0.12.0 or older
     template: templates/deployment.yaml
     set:
       accessRequest.group: tenants
     asserts:
       - failedTemplate:
-          errorPattern: group
-  - it: a trailing slash is refused by the schema
+          errorPattern: 'accessRequest\.group must be the group''s full path in the realm.*A bare name \(here "tenants"\) is no longer accepted: releases up to 0\.12\.0 defaulted to the bare name "tenants".*set accessRequest\.group to that group''s full path'
+  - it: a trailing slash is refused
     template: templates/deployment.yaml
     set:
       accessRequest.group: /parent/
     asserts:
       - failedTemplate:
-          errorPattern: group
+          errorPattern: group's full path
+  - it: a doubled slash, a lone slash and an empty value are refused
+    template: templates/deployment.yaml
+    set:
+      accessRequest.group: //a
+    asserts:
+      - failedTemplate:
+          errorPattern: group's full path
   - it: refuses to render with groupMemberships off, naming the key
     template: templates/deployment.yaml
     set:

@@ -242,3 +242,16 @@ the kubelet reads the Secrets, the controller reads files. Called with .Values.a
         path: token
 {{- end }}
 {{- end }}
+
+{{/*
+accessRequest.group is the group's full path in the realm. It is checked here, not in values.schema.json,
+because a schema pattern cannot say why a value is refused, and a bare name is what releases up to 0.12.0
+defaulted to ("tenants") and stored in existing installs. The test is the one the schema used to make:
+^(/[^/]+)+$ (anything else is refused, the empty string too). Renders nothing.
+*/}}
+{{- define "identity-lifecycle.checkAccessRequestGroup" -}}
+{{- $g := toString ((.Values.accessRequest | default dict).group | default "") -}}
+{{- if not (regexMatch "^(/[^/]+)+$" $g) -}}
+{{- fail (printf "accessRequest.group must be the group's full path in the realm (for example /tenants or /parent/child). A bare name (here %q) is no longer accepted: releases up to 0.12.0 defaulted to the bare name \"tenants\" and stored it in existing installs. Before upgrading, set accessRequest.group to that group's full path (for the old default, usually /tenants: check the group's path in the realm)." $g) -}}
+{{- end -}}
+{{- end -}}

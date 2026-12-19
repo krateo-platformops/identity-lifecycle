@@ -229,5 +229,33 @@ if o=$(helm template t "$tmp/chart" -f "$root/hack/ci-values.yaml" -f "$tmp/on.y
 elif ! grep -q 'agentClientRequests.kog.configurationRef.name is required' <<<"$o"; then
   err "refused, but not for the KOG configurationRef: $o"
 fi
+# accessRequest.group is the group's full path. A bare name ("tenants", the default of releases up to
+# 0.12.0, stored in existing installs) is refused with a message that says how to fix an upgrade; the
+# schema cannot carry that message, so the template makes the check, and it refuses exactly what the old
+# schema pattern ^(/[^/]+)+$ refused. group_gate <chart> prints the failures it finds, one per line.
+group_gate() {
+  local chart=$1 o g
+  for g in tenants / a/b /a/ //a ""; do
+    if o=$(helm template t "$chart" -f "$root/hack/ci-values.yaml" --set "accessRequest.group=$g" 2>&1); then
+      echo "accessRequest.group='$g' rendered: it must be refused"
+    elif ! grep -qF "accessRequest.group must be the group's full path in the realm" <<<"$o" ||
+         ! grep -qF 'releases up to 0.12.0 defaulted to the bare name "tenants"' <<<"$o"; then
+      echo "accessRequest.group='$g' refused, but not with the explanation: $o"
+    fi
+  done
+  for g in /tenants /a/b /parent/child; do
+    helm template t "$chart" -f "$root/hack/ci-values.yaml" --set "accessRequest.group=$g" >/dev/null 2>&1 ||
+      echo "accessRequest.group='$g' (a full path) is refused"
+  done
+  return 0
+}
+gf=$(group_gate "$tmp/chart")
+[ -z "$gf" ] || err "accessRequest.group gate: $gf"
+# Mutation control: with the template's fail disabled, the gate must find failures (else it tests nothing).
+mut="$tmp/mutant"; mkdir -p "$mut"; cp -R "$tmp/chart" "$mut/chart"
+sed -i.bak 's|^{{- fail (printf "accessRequest.group must be.*$|{{- /* mutated: fail disabled */ -}}|' "$mut/chart/templates/_helpers.tpl"
+grep -q 'mutated: fail disabled' "$mut/chart/templates/_helpers.tpl" || err "mutation control: the fail was not found to disable"
+mf=$(group_gate "$mut/chart")
+if [ -z "$mf" ]; then err "mutation control: the gate passes with the group check disabled"; else echo "mutation control: with the group check disabled the gate fails, as it must:"; echo "$mf" | sed 's/^/  /'; fi
 [ "$fail" = 0 ] && echo "ok: access-request chart (off by default, intake create submissions + create/get/delete confirmations, namespaced, no Secret RBAC, one authn mapping, own selector, policies always on, agentclientrequests: namespaced, nothing for deciders on keycloakclientenablements)"
 exit "$fail"

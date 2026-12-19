@@ -281,8 +281,26 @@ accessRequest:
 EOF
 helm upgrade il-crds "$W/identity-lifecycle-crds" -n $KS --wait --timeout 5m > "$W/up-crds.log" 2>&1 \
   && upass "helm upgrade il-crds ($UPGRADE_FROM -> this tree)" || { ufail "helm upgrade il-crds"; cat "$W/up-crds.log"; ufatal "the CRDs chart did not upgrade"; }
-helm upgrade il "$W/identity-lifecycle" -n $KS -f "$W/values.yaml" -f "$W/adopt-values.yaml" -f "$W/repeat-notice-false.yaml" --wait --timeout 5m > "$W/up-il.log" 2>&1 \
-  && upass "helm upgrade il ($UPGRADE_FROM -> this tree, the full values file, repeatNotice.enabled false)" || { ufail "helm upgrade il"; cat "$W/up-il.log"; ufatal "the app chart did not upgrade"; }
+# A release up to 0.12.0 stored the bare name "tenants" in accessRequest.group (the old default, materialized by the
+# CRD defaulting of the composition). Upgrading with that stored value must be refused, and the refusal must say what
+# to do; the render fails before anything is applied, so the release is left as it was. Then the group's full path goes.
+cat > "$W/group-bare.yaml" <<EOF
+accessRequest:
+  group: tenants
+EOF
+cat > "$W/group-path.yaml" <<EOF
+accessRequest:
+  group: /tenants
+EOF
+if o=$(helm upgrade il "$W/identity-lifecycle" -n $KS -f "$W/values.yaml" -f "$W/adopt-values.yaml" -f "$W/group-bare.yaml" --wait --timeout 5m 2>&1); then
+  ufail "helm upgrade il with a stored accessRequest.group: tenants was accepted"
+elif grep -qF "accessRequest.group must be the group's full path in the realm" <<<"$o" && grep -qF 'releases up to 0.12.0 defaulted to the bare name "tenants"' <<<"$o"; then
+  upass "helm upgrade il with a stored accessRequest.group: tenants is refused, with the explanation"
+else
+  ufail "refused, but not with the explanation: $o"
+fi
+helm upgrade il "$W/identity-lifecycle" -n $KS -f "$W/values.yaml" -f "$W/adopt-values.yaml" -f "$W/group-path.yaml" -f "$W/repeat-notice-false.yaml" --wait --timeout 5m > "$W/up-il.log" 2>&1 \
+  && upass "helm upgrade il ($UPGRADE_FROM -> this tree, the full values file, accessRequest.group /tenants, repeatNotice.enabled false)" || { ufail "helm upgrade il"; cat "$W/up-il.log"; ufatal "the app chart did not upgrade"; }
 uexpect "$(helm -n $KS list -o json | jq -r '[.[] | select(.name == "il" or .name == "il-crds") | .name + "=" + .status] | sort | join(",")')" "il-crds=deployed,il=deployed" "both releases are deployed"
 uexpect "$(helm -n $KS get values il -o json | jq -r '.accessRequest.repeatNotice.enabled')" false "the release holds accessRequest.repeatNotice.enabled=false (set explicitly)"
 for d in identity-lifecycle-controller identity-lifecycle-intake; do
