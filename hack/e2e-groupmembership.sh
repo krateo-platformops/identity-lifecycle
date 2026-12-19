@@ -567,6 +567,7 @@ SAMPLER
   in_group il-dave /org-a/dev && ! in_group il-dave /org-b/dev && pass "il-dave is in /org-a/dev and not in /org-b/dev" || fail "il-dave holds $(held il-dave)"
   await_record membership.join il-dave
   expect "$(records_for membership.join il-dave)" 1 "audit: one membership.join record for the new membership (positive control for the zero above)"
+  expect "$(audit_records | jq -r '[.[] | select(.a["krateo.action"] == "membership.join" and .a["krateo.audit.affected_user.name"] == "il-dave")][0].a["krateo.audit.membership.group"]')" /org-a/dev "audit: the membership.join record names the group by its full path"
   kc -n $NS delete $GM up-flat --wait=false >/dev/null
   until_cmd 72 5 gm_gone up-flat && pass "deleting the upgraded GroupMembership up-flat completes" || fail "up-flat not released"
   in_group il-alice /il-flat && fail "il-alice is still in /il-flat after her GroupMembership was deleted" || pass "the upgraded membership left the group (il-alice is out of /il-flat)"
@@ -574,6 +575,7 @@ SAMPLER
   kog_gone up-flat && pass "the KOG object went with it" || fail "the KOG object up-flat remains"
   await_record membership.leave il-alice
   expect "$(records_for membership.leave il-alice)" 1 "audit: one membership.leave record for il-alice"
+  expect "$(audit_records | jq -r '[.[] | select(.a["krateo.action"] == "membership.leave" and .a["krateo.audit.affected_user.name"] == "il-alice")][0].a["krateo.audit.membership.group"]')" /il-flat "audit: the membership.leave record names the group by its full path"
   echo "SUMMARY FAILS=$FAILS PASSES=$PASSES"
   [ "$FAILS" = 0 ]; exit $?
 fi
@@ -725,6 +727,13 @@ until_cmd 24 5 eval 'test "$(records_for membership.leave il-leaver)" -ge 3'
 for a in "membership.join il-alice 1" "membership.leave il-alice 1" "membership.join il-leaver 3" "membership.leave il-leaver 3" "membership.join il-stays 1" "membership.leave il-stays 0" "membership.join il-bob 1"; do
   set -- $a; expect "$(records_for $1 $2)" "$3" "audit: $3 $1 record(s) for $2"
 done
+# krateo.audit.membership.group: every join and leave record names the group by its full path (also those written for a
+# group given by bare name), and none is marked as missing it. The count of records is the positive control.
+MREC='[.[] | select(.a["krateo.action"] == "membership.join" or .a["krateo.action"] == "membership.leave")]'
+[ "$(audit_records | jq "$MREC | length")" -ge 1 ] && pass "positive control: the membership records were read" || fail "no membership record to check the group on"
+echo "membership records without a full-path group (should be none):"; audit_records | jq -c "$MREC | map(select((.a[\"krateo.audit.membership.group\"] // \"\") | test(\"^/[^/]+(/[^/]+)*\$\") | not))[]" | cut -c1-1500
+expect "$(audit_records | jq "$MREC | map(select((.a[\"krateo.audit.membership.group\"] // \"\") | test(\"^/[^/]+(/[^/]+)*\$\") | not)) | length")" 0 "audit: every membership.join / membership.leave record carries krateo.audit.membership.group as a full path"
+expect "$(audit_records | jq "$MREC | map(select((.a[\"krateo.audit.incomplete\"] // \"\") | contains(\"membership_group\"))) | length")" 0 "audit: no membership record is marked membership_group"
 REC=$(audit_records | jq -c '[.[] | select(.a["krateo.action"] == "membership.join" and .a["krateo.audit.affected_user.name"] == "il-alice")][0]')
 expect "$(echo "$REC" | jq -r '.body')" "membership requested" "the join record's body is the closed-set text"
 expect "$(echo "$REC" | jq -r '.a["krateo.audit.outcome"] + " " + .a["krateo.audit.verb"]')" "success create" "the join record: outcome success, verb create"

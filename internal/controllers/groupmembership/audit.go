@@ -3,6 +3,8 @@ package groupmembership
 import (
 	"context"
 
+	"strings"
+
 	"github.com/krateo-platformops/audit"
 	groupmembershipv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/groupmembership/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
@@ -33,8 +35,8 @@ import (
 
 // Canonical krateo.action logical verbs stamped on the OTLP AuditEvent (D19a).
 const (
-	auditActionJoinGroup  = "membership.join"
-	auditActionLeaveGroup = "membership.leave"
+	auditActionJoinGroup  = audit.ActionMembershipJoin
+	auditActionLeaveGroup = audit.ActionMembershipLeave
 )
 
 // Closed-set record bodies.
@@ -58,6 +60,23 @@ func body(action, outcome string) string {
 	return bodyLeaveFailed
 }
 
+// membershipGroup is the group's full path for krateo.audit.membership.group:
+// spec.group when it is a path, else status.groupPath, else the path on the KOG
+// object the write is about (spec.group of the object: the path the controller
+// resolved and wrote on a join, the one recorded on it on a leave, when the
+// group itself may be gone). The status is not always the one the reconciler
+// hands to Create, so the object is the source the join can rely on. None being a
+// path, it is empty and the optional key is omitted: a path is never built from a name.
+func membershipGroup(cr *groupmembershipv1alpha1.GroupMembership, kog *unstructured.Unstructured) string {
+	objectPath, _, _ := unstructured.NestedString(kog.Object, "spec", "group")
+	for _, p := range []string{cr.Spec.Group, cr.Status.GroupPath, objectPath} {
+		if strings.HasPrefix(p, "/") {
+			return p
+		}
+	}
+	return ""
+}
+
 // emitKOG records a write sent to the apiserver on the membership object kog.
 func (e *external) emitKOG(ctx context.Context, cr *groupmembershipv1alpha1.GroupMembership, kog *unstructured.Unstructured, action, verb, method string, err error) {
 	if e.audit == nil {
@@ -72,6 +91,7 @@ func (e *external) emitKOG(ctx context.Context, cr *groupmembershipv1alpha1.Grou
 	e.audit.Emit(ctx, audit.Event{
 		Message:               body(action, outcome),
 		AffectedUser:          cr.Spec.Username,
+		MembershipGroup:       membershipGroup(cr, kog),
 		Namespace:             kog.GetNamespace(),
 		Group:                 kg.Group,
 		Version:               kg.Version,

@@ -9,6 +9,7 @@ import (
 	groupmembershipv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/groupmembership/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
 	at "github.com/krateo-platformops/identity-lifecycle/internal/auditing/auditingtest"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
 	plumbingevent "github.com/krateo-platformops/plumbing/kubeutil/event"
 	"github.com/krateo-platformops/provider-runtime/pkg/logging"
 	otellog "go.opentelemetry.io/otel/log"
@@ -91,6 +92,12 @@ func (f *auditFixture) assertTarget(t *testing.T, r sdklog.Record, method string
 		a[audit.KeyCauseNamespace] != at.SandboxNamespace || a[audit.KeyCauseGeneration] != "2" {
 		t.Errorf("cause_ref %q uid %q namespace %q generation %q", a[audit.KeyCauseResource], a[audit.KeyCauseUID], a[audit.KeyCauseNamespace], a[audit.KeyCauseGeneration])
 	}
+	if a[audit.KeyMembershipGroup] != testGroup {
+		t.Errorf("membership.group %q, want the full path %q", a[audit.KeyMembershipGroup], testGroup)
+	}
+	if _, ok := a[audit.KeyIncomplete]; ok {
+		t.Errorf("a valid membership.group left a gap marker: %q", a[audit.KeyIncomplete])
+	}
 	if _, ok := a[audit.KeyServerAddress]; ok {
 		t.Error("a Kubernetes write carries server.address (the KOG writes to the identity provider, not this controller)")
 	}
@@ -125,6 +132,99 @@ func TestAuditJoinFailure(t *testing.T) {
 	recs := at.Pick(f.records(), auditActionJoinGroup, "create", audit.OutcomeFailure)
 	f.AssertRecords(t, recs, 1, allBodies)
 	f.assertTarget(t, recs[0], "POST")
+}
+
+// stubResolver resolves every bare name to path (found false when path is empty).
+type stubResolver struct{ path string }
+
+func (r stubResolver) ResolveGroupPath(context.Context, string) (string, bool, error) {
+	return r.path, r.path != "", nil
+}
+
+// A group given by bare name is recorded under the path it resolved to
+// (status.groupPath), never under the bare name.
+func TestAuditJoinOfABareGroupUsesTheResolvedPath(t *testing.T) {
+	f := newAuditFixture(t, nil, nil)
+	f.cr.Spec.Group = "team-a"
+	f.e.resolver = func(context.Context) (idp.GroupResolver, error) { return stubResolver{"/tenants/team-a"}, nil }
+	f.settle(t)
+	if f.cr.Status.GroupPath != "/tenants/team-a" {
+		t.Fatalf("control: status.groupPath %q", f.cr.Status.GroupPath)
+	}
+	// The status the reconciler hands to Create need not carry what Observe set:
+	// the path the controller resolved is on the object it creates.
+	f.cr.Status.GroupPath = ""
+	if err := f.e.Create(context.Background(), f.cr); err != nil {
+		t.Fatal(err)
+	}
+	recs := at.Pick(f.records(), auditActionJoinGroup, "create", audit.OutcomeSuccess)
+	f.AssertRecords(t, recs, 1, allBodies)
+	a := at.Attrs(recs[0])
+	if a[audit.KeyMembershipGroup] != "/tenants/team-a" {
+		t.Errorf("membership.group %q, want the resolved path", a[audit.KeyMembershipGroup])
+	}
+	if _, ok := a[audit.KeyIncomplete]; ok {
+		t.Errorf("gap marker %q on a valid path", a[audit.KeyIncomplete])
+	}
+}
+
+// A leave of a bare-named group reads the path recorded on the object
+// (status.groupPath, from the KOG object), not the name and not the IdP.
+func TestAuditLeaveOfABareGroupUsesTheRecordedPath(t *testing.T) {
+	f := newAuditFixture(t, nil, nil)
+	f.cr.Spec.Group = "team-a"
+	f2 := newAuditFixture(t, nil, nil, memberKOG(&auditFixture{cr: f.cr}, true))
+	f2.cr.Spec.Group = "team-a"
+	f2.settle(t)
+	if f2.cr.Status.GroupPath != testGroup {
+		t.Fatalf("control: status.groupPath %q, want %q", f2.cr.Status.GroupPath, testGroup)
+	}
+	if err := f2.e.Delete(context.Background(), f2.cr); err != nil {
+		t.Fatal(err)
+	}
+	recs := at.Pick(f2.records(), auditActionLeaveGroup, "delete", audit.OutcomeSuccess)
+	f2.AssertRecords(t, recs, 1, allBodies)
+	if got := at.Attrs(recs[0])[audit.KeyMembershipGroup]; got != testGroup {
+		t.Errorf("membership.group %q, want the recorded path %q", got, testGroup)
+	}
+}
+
+// membershipGroup never invents a path: a bare name with no resolved path
+// gives none, and the record then has no key and no marker (the key is optional).
+func TestMembershipGroupUnresolvedIsAbsentNotMarked(t *testing.T) {
+	cases := map[string]struct{ spec, status, object, want string }{
+		"spec path wins":         {"/tenants/team-a", "/other/path", "", "/tenants/team-a"},
+		"bare name, status path": {"team-a", "/tenants/team-a", "", "/tenants/team-a"},
+		"bare name, object path": {"team-a", "", "/tenants/team-a", "/tenants/team-a"},
+		"bare name, unresolved":  {"team-a", "", "", ""},
+		"bare name, bare status": {"team-a", "team-a", "team-a", ""},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			cr := newGroupMembership("http://unused")
+			cr.Spec.Group, cr.Status.GroupPath = c.spec, c.status
+			kog := ownedKOG(cr, c.object)
+			if got := membershipGroup(cr, kog); got != c.want {
+				t.Fatalf("membershipGroup = %q, want %q", got, c.want)
+			}
+		})
+	}
+	f := newAuditFixture(t, nil, nil)
+	f.settle(t)
+	f.cr.Spec.Group, f.cr.Status.GroupPath = "team-a", ""
+	f.e.path = "team-a"
+	if err := f.e.Create(context.Background(), f.cr); err != nil {
+		t.Fatal(err)
+	}
+	recs := at.Pick(f.records(), auditActionJoinGroup, "create", audit.OutcomeSuccess)
+	f.AssertRecords(t, recs, 1, allBodies)
+	a := at.Attrs(recs[0])
+	if v, ok := a[audit.KeyMembershipGroup]; ok {
+		t.Errorf("membership.group %q written for an unresolved group", v)
+	}
+	if v, ok := a[audit.KeyIncomplete]; ok {
+		t.Errorf("an absent (optional) group was marked: %q", v)
+	}
 }
 
 // A membership that was in effect when the object is created (the upgrade of a
