@@ -15,6 +15,7 @@ import (
 	"time"
 
 	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
+	groupmembershipv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/groupmembership/v1alpha1"
 	at "github.com/krateo-platformops/identity-lifecycle/internal/auditing/auditingtest"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/authn"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/hubspot"
@@ -152,6 +153,51 @@ type harness struct {
 	failStatus bool
 
 	authn *fakeAuthn
+
+	// gmPhase is the phase the stand-in GroupMembership controller answers a
+	// created GroupMembership with ("" leaves it unobserved): Member by default,
+	// as when the KOG reads the user in the group.
+	gmPhase *string
+	// onGMCreate, when set, runs before a GroupMembership is created.
+	onGMCreate func(ctx context.Context)
+}
+
+// gmController is the stand-in for the GroupMembership controller and the
+// KOG: it reports the created GroupMembership's phase, and for Member also
+// the membership read from the identity provider.
+func (h *harness) gmController(ctx context.Context, c client.Client, gm *groupmembershipv1alpha1.GroupMembership) error {
+	phase := groupmembershipv1alpha1.PhaseMember
+	if h.gmPhase != nil {
+		phase = *h.gmPhase
+	}
+	if phase == "" {
+		return nil
+	}
+	member := phase == groupmembershipv1alpha1.PhaseMember
+	gm.Status.Phase = phase
+	gm.Status.Member = &member
+	return c.Status().Update(ctx, gm)
+}
+
+// gmWaits makes the stand-in leave created GroupMemberships in this phase.
+func (h *harness) gmWaits(phase string) { h.gmPhase = &phase }
+
+// gmBecomesMember is the GroupMembership controller catching up: every
+// GroupMembership still short of Member is reported a member.
+func (h *harness) gmBecomesMember() {
+	h.t.Helper()
+	list := &groupmembershipv1alpha1.GroupMembershipList{}
+	if err := h.kube.List(context.Background(), list); err != nil {
+		h.t.Fatal(err)
+	}
+	for i := range list.Items {
+		gm := &list.Items[i]
+		member := true
+		gm.Status.Phase, gm.Status.Member = groupmembershipv1alpha1.PhaseMember, &member
+		if err := h.kube.Status().Update(context.Background(), gm); err != nil {
+			h.t.Fatal(err)
+		}
+	}
 }
 
 // testIssuer is the realm issuer the controller passes as the claimant's.
@@ -254,12 +300,11 @@ func newRequest(username string) *accessrequestv1alpha1.AccessRequest {
 func newHarness(t *testing.T, cr *accessrequestv1alpha1.AccessRequest, objs []client.Object, opts ...harnessOpt) *harness {
 	t.Helper()
 	fk := idptest.New(t)
-	fk.AddGroup(DefaultGroup, "")
 	hs := newFakeHubSpot(t)
 	ah := at.New(t, nil)
 
 	scheme := runtime.NewScheme()
-	for _, add := range []func(*runtime.Scheme) error{corev1.AddToScheme, rbacv1.AddToScheme, accessrequestv1alpha1.SchemeBuilder.AddToScheme} {
+	for _, add := range []func(*runtime.Scheme) error{corev1.AddToScheme, rbacv1.AddToScheme, accessrequestv1alpha1.SchemeBuilder.AddToScheme, groupmembershipv1alpha1.SchemeBuilder.AddToScheme} {
 		if err := add(scheme); err != nil {
 			t.Fatal(err)
 		}
@@ -281,9 +326,19 @@ func newHarness(t *testing.T, cr *accessrequestv1alpha1.AccessRequest, objs []cl
 	h.authn = newFakeAuthn(t)
 	kube := fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithStatusSubresource(&accessrequestv1alpha1.AccessRequest{}).
+		WithStatusSubresource(&accessrequestv1alpha1.AccessRequest{}, &groupmembershipv1alpha1.GroupMembership{}).
 		WithObjects(all...).
 		WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				gm, ok := obj.(*groupmembershipv1alpha1.GroupMembership)
+				if ok && h.onGMCreate != nil {
+					h.onGMCreate(ctx)
+				}
+				if err := c.Create(ctx, obj, opts...); !ok || err != nil {
+					return err
+				}
+				return h.gmController(ctx, c, gm)
+			},
 			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
 				if h.onPatch != nil {
 					if err := h.onPatch(ctx, c, obj); err != nil {
@@ -440,7 +495,7 @@ func (h *harness) annotate(k, v string) {
 
 // keycloakWrites is every write the fake Keycloak received.
 func (h *harness) keycloakWrites() int {
-	return h.fk.Calls(idptest.CallCreateUser) + h.fk.Calls(idptest.CallJoin) + h.fk.Calls(idptest.CallActions) + h.fk.Calls(idptest.CallLeave)
+	return h.fk.Calls(idptest.CallCreateUser) + h.fk.Calls(idptest.CallActions)
 }
 
 // emailFailures is krateo.accessrequest.email.failures for reason.

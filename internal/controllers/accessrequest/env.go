@@ -106,6 +106,13 @@ func OptionsFromEnv() (*option.AccessRequestOptions, error) {
 		// operator who set it believes the call is verified when it is not.
 		return nil, fmt.Errorf("%sAUTHN_CA_FILE is set but %sAUTHN_URL is not https:// (%q)", arEnv, arEnv, o.Authn.URL)
 	}
+	if g := o.Group; !strings.HasPrefix(g, "/") || len(g) < 2 || strings.HasSuffix(g, "/") {
+		// The membership is written by the keycloak KOG from the group's full path ("/parent/child": a
+		// name is unique only among the groups of one parent). A bare name is refused here, not
+		// resolved: a bare name needs the admin-API lookup this controller no longer makes, and
+		// could match another group than the one meant.
+		return nil, fmt.Errorf("%sGROUP must be the group's full path, such as /tenants or /parent/child, not %q", arEnv, g)
+	}
 	if o.EmailLifespan < time.Minute {
 		return nil, fmt.Errorf("%sEMAIL_LIFESPAN must be at least 1m", arEnv)
 	}

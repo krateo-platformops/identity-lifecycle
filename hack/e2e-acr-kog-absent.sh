@@ -221,10 +221,12 @@ done
 helm install il-crds "$W/identity-lifecycle-crds" -n "$KNS" --wait > "$W/crds.log" 2>&1 \
   && pass "CRD chart installed" || { fail "CRD chart"; cat "$W/crds.log"; exit 1; }
 cat > "$W/base.yaml" <<EOF
-# This run does not exercise GroupMembership (hack/e2e-groupmembership.sh does): it is off here, explicitly,
-# since an enabled controller without its KOG configurationRef refuses to render.
+# This run does not join anyone: an AccessRequest approved against the identity provider joins its group through a
+# GroupMembership, which needs the KOG configurationRef to render. keycloak-config-kog is not installed here (the
+# GroupMembership controller waits for its kind), and nothing here is approved against a membership.
 groupMemberships:
-  enabled: false
+  kog:
+    configurationRef: {name: keycloak-admin, namespace: krateo-system}
 image:
   repository: "${IMAGE%%:*}"
   tag: "${IMAGE#*:}"

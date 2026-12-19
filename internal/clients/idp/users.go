@@ -76,16 +76,7 @@ type UserGateway interface {
 	ExecuteActionsEmail(ctx context.Context, userID string, e ActionsEmail) (Write, error)
 }
 
-// An AccessGateway is what the AccessRequest controller needs of the
-// identity provider: creating users, and joining them to a group.
-type AccessGateway interface {
-	UserGateway
-
-	// JoinUserID makes the user with this id a direct member of the group.
-	JoinUserID(ctx context.Context, userID, group string) (Write, error)
-}
-
-var _ AccessGateway = (*Keycloak)(nil)
+var _ UserGateway = (*Keycloak)(nil)
 
 // LookupUserID implements UserGateway.
 //

@@ -12,8 +12,8 @@ import (
 // The audit record of each write site, schema v1 (writer class controller),
 // as the other controllers of this module write them (AUDIT-4).
 //
-// Every write the controller sends (the Keycloak user creation, the group
-// join, the execute-actions email, the HubSpot form submission and contact
+// Every write the controller sends (the Keycloak user creation, the
+// execute-actions email, the HubSpot form submission and contact
 // update) is ONE record, a failed one included, with the endpoint's answer at
 // the protocol level. The actor is the controller's ServiceAccount (set on
 // the Emitter); the affected user is the requested username; cause_ref is the
@@ -24,7 +24,6 @@ import (
 // Canonical krateo.action logical verbs.
 const (
 	auditActionCreateUser    = "user.create"
-	auditActionJoinGroup     = "membership.join"
 	auditActionActionsEmail  = "user.actions_email"
 	auditActionHubSpotForm   = "hubspot.form_submit"
 	auditActionHubSpotUpdate = "hubspot.contact_update"
@@ -35,8 +34,6 @@ const (
 const (
 	bodyUserCreated       = "user created"
 	bodyUserCreateFailed  = "user creation failed"
-	bodyJoined            = "membership added"
-	bodyJoinFailed        = "membership add failed"
 	bodyEmailQueued       = "set-password email queued"
 	bodyEmailFailed       = "set-password email failed"
 	bodyFormSubmitted     = "hubspot form submitted"
@@ -48,7 +45,6 @@ const (
 
 var bodies = map[string][2]string{ // action -> {success, failure}
 	auditActionCreateUser:    {bodyUserCreated, bodyUserCreateFailed},
-	auditActionJoinGroup:     {bodyJoined, bodyJoinFailed},
 	auditActionActionsEmail:  {bodyEmailQueued, bodyEmailFailed},
 	auditActionHubSpotForm:   {bodyFormSubmitted, bodyFormFailed},
 	auditActionHubSpotUpdate: {bodyContactUpdated, bodyContactFailed},

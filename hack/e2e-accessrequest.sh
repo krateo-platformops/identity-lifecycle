@@ -127,6 +127,7 @@ KC_IMAGE="quay.io/keycloak/keycloak:26.6.3@sha256:9b0330756022422149aa6502eb2def
 MAILPIT_IMAGE="axllent/mailpit:v1.28.0@sha256:c076638db1e15662150be4fb62b8a6e96ef6ba5bde90c838a0239225854830f7"
 KYVERNO_CHART_VERSION=3.9.2 # Kyverno v1.19.2
 NS=krateo-access-requests
+KOG_VERSION="${KOG_VERSION:-0.23.0}" OASGEN_VERSION="${OASGEN_VERSION:-1.15.0}" SNOWPLOW_VERSION="${SNOWPLOW_VERSION:-1.12.90}"
 W="$(mktemp -d)"
 export HELM_CONFIG_HOME="$W/helm/config" HELM_CACHE_HOME="$W/helm/cache" HELM_DATA_HOME="$W/helm/data"
 PFS=()
@@ -443,10 +444,11 @@ CRDS_CHART="$W/identity-lifecycle-crds"; CRDS_ARGS=()
 helm install il-crds "$CRDS_CHART" ${CRDS_ARGS[@]+"${CRDS_ARGS[@]}"} -n krateo-system --wait > "$W/crds.log" 2>&1 \
   && pass "CRD chart installed" || { fail "CRD chart"; cat "$W/crds.log"; exit 1; }
 cat > "$W/values.yaml" <<EOF
-# This run does not exercise GroupMembership (hack/e2e-groupmembership.sh does): it is off here, explicitly,
-# since an enabled controller without its KOG configurationRef refuses to render.
+# An approved user joins the tenants group through a GroupMembership, written by keycloak-config-kog (step 5b):
+# the controller needs its KeycloakUserGroupMembershipConfiguration, which step 5b creates.
 groupMemberships:
-  enabled: false
+  kog:
+    configurationRef: {name: keycloak-admin, namespace: krateo-system}
 image: {repository: "${IMAGE%%:*}", tag: "${IMAGE#*:}", pullPolicy: IfNotPresent}
 controller: {pollInterval: 15s}
 accessRequest:
@@ -551,6 +553,86 @@ pf krateo-system svc/authn 18191 8082
 waitFor 30 curl -s -o /dev/null http://localhost:18190/usernames/check || { fail "authn port-forwards"; exit 1; }
 expect "$(curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d '{"username":"x"}' http://localhost:18190/usernames/check)" 401 "authn internal: 401 without a Bearer token"
 expect "$(curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d '{"username":"x"}' http://localhost:18191/usernames/check)" 404 "authn public: no /usernames/check (404)"
+step "5b. keycloak-config-kog $KOG_VERSION: the only writer of memberships, with its own Keycloak client (not identity-lifecycle's)"
+# The KOG's client: realm-management roles for what the membership kind does, a token lifespan longer than this run
+# (the chart's ESO rotation is not installed here: the token is minted once, in the cluster, so its issuer is the
+# one the admin API is called with). Its secret is generated per run and piped, never printed.
+KOGSEC="$(openssl rand -hex 16)"
+A -X POST "$KC/admin/realms/krateo/clients" -d "$(jq -nc --arg s "$KOGSEC" '{clientId:"e2e-kog",name:"e2e-kog",protocol:"openid-connect",publicClient:false,serviceAccountsEnabled:true,standardFlowEnabled:false,directAccessGrantsEnabled:false,secret:$s,attributes:{"access.token.lifespan":"10800"}}')" -o /dev/null \
+  && pass "the KOG's own client e2e-kog is created" || { fail "the KOG's client"; exit 1; }
+KOG_CID=$(A "$KC/admin/realms/krateo/clients?clientId=e2e-kog" | jq -r '.[0].id')
+KOG_SA=$(A "$KC/admin/realms/krateo/clients/$KOG_CID/service-account-user" | jq -r .id)
+KOG_ROLES=$(for r in manage-users view-users query-users query-groups view-realm; do A "$KC/admin/realms/krateo/clients/$RM/roles/$r"; done | jq -s -c .)
+A -X POST "$KC/admin/realms/krateo/users/$KOG_SA/role-mappings/clients/$RM" -d "$KOG_ROLES" \
+  && pass "client e2e-kog: realm-management manage-users, view-users, query-users, query-groups, view-realm" || fail "e2e-kog roles"
+[ "$KOG_CID" != "$CID" ] && pass "the KOG's client is not identity-lifecycle's ($CID)" || fail "the KOG and identity-lifecycle share a client"
+# Admin events with their details: who wrote what (authDetails.clientId is the client's internal id).
+A "$KC/admin/realms/krateo/events/config" | jq -c '. + {adminEventsEnabled: true, adminEventsDetailsEnabled: true}' > "$W/events-config.json"
+A -X PUT "$KC/admin/realms/krateo/events/config" -d @"$W/events-config.json" \
+  && pass "the realm records admin events, with details" || fail "admin events config"
+printf %s "$KOGSEC" | kubectl -n idp run kog-token --rm -i --quiet --restart=Never --image=curlimages/curl:8.11.1 --command -- \
+  sh -c 'read -r s; curl -sf http://keycloak.idp.svc.cluster.local:8080/realms/krateo/protocol/openid-connect/token -d grant_type=client_credentials -d client_id=e2e-kog --data-urlencode "client_secret=$s"' \
+  | jq -r .access_token | kubectl -n krateo-system create secret generic keycloak-admin-token --from-file=token=/dev/stdin >/dev/null \
+  && pass "the KOG's bearer token Secret (minted in the cluster, never printed)" || { fail "the KOG's token"; exit 1; }
+KOGW="$W/kog"; mkdir -p "$KOGW"
+P=oci://ghcr.io/krateo-platformops/charts
+for c in "$P/oasgen-provider-crds --version $OASGEN_VERSION" "$P/oasgen-provider --version $OASGEN_VERSION" "$P/snowplow-crds --version $SNOWPLOW_VERSION" "$P/snowplow --version $SNOWPLOW_VERSION" \
+  "oci://ghcr.io/krateo-blueprints/charts/keycloak-config-kog --version $KOG_VERSION"; do
+  helm pull $c --destination "$KOGW" > "$W/kogpull.log" 2>&1 || { fail "pull $c"; cat "$W/kogpull.log"; exit 1; }
+done
+echo "      pulled: oasgen-provider $OASGEN_VERSION, snowplow $SNOWPLOW_VERSION, keycloak-config-kog $KOG_VERSION"
+helm install snowplow-crds "$KOGW/snowplow-crds-$SNOWPLOW_VERSION.tgz" -n krateo-system --wait > "$W/s1.log" 2>&1 && pass "snowplow-crds" || { fail "snowplow-crds"; tail "$W/s1.log"; exit 1; }
+helm install snowplow "$KOGW/snowplow-$SNOWPLOW_VERSION.tgz" -n krateo-system --set service.type=ClusterIP \
+  --set resources.limits.cpu=2 --set resources.limits.memory=2Gi --set resources.requests.cpu=500m --set resources.requests.memory=512Mi > "$W/s2.log" 2>&1 \
+  && pass "snowplow chart" || { fail "snowplow chart"; tail "$W/s2.log"; exit 1; }
+kubectl -n krateo-system rollout status deploy/snowplow --timeout=900s >/dev/null && pass "snowplow Ready" || { fail "snowplow not Ready"; diagnose; exit 1; }
+cat > "$KOGW/oasgen-values.yaml" <<YAML
+rdc:
+  env:
+    URL_SNOWPLOW: http://snowplow.krateo-system.svc.cluster.local:8081
+    URL_AUTHN: http://authn.krateo-system.svc.cluster.local:8082
+  volumes:
+    - name: authn-token
+      projected:
+        sources:
+          - serviceAccountToken:
+              audience: authn
+              expirationSeconds: 3600
+              path: token
+  volumeMounts:
+    - name: authn-token
+      mountPath: /var/run/secrets/krateo.io/serviceaccount
+      readOnly: true
+YAML
+helm install oasgen-provider-crds "$KOGW/oasgen-provider-crds-$OASGEN_VERSION.tgz" -n krateo-system --wait > "$W/o1.log" 2>&1 && pass "oasgen-provider-crds" || { fail "oasgen crds"; tail "$W/o1.log"; exit 1; }
+helm install oasgen-provider "$KOGW/oasgen-provider-$OASGEN_VERSION.tgz" -n krateo-system -f "$KOGW/oasgen-values.yaml" --wait --timeout 10m > "$W/o2.log" 2>&1 && pass "oasgen-provider" || { fail "oasgen"; tail "$W/o2.log"; exit 1; }
+# Only the membership kind. keycloak-config-kog >= 0.22.0 admits a KOG object only in its release namespace and
+# admission.allowedNamespaces: the namespace the requests (and so their GroupMemberships) live in is listed, explicitly.
+only_kinds() { helm show values "$1" | python3 -I -c "
+import sys, yaml
+v = yaml.safe_load(sys.stdin)
+print(' '.join('--set restDefinitions.%s.enabled=false' % k for k in v['restDefinitions'] if k != 'usergroupmembership'))"; }
+helm install keycloak-config-kog "$KOGW/keycloak-config-kog-$KOG_VERSION.tgz" -n krateo-system $(only_kinds "$KOGW/keycloak-config-kog-$KOG_VERSION.tgz") \
+  --set keycloak.baseUrl=http://keycloak.idp.svc.cluster.local:8080 --set auth.externalSecret.enabled=false \
+  --set "admission.allowedNamespaces={$NS}" > "$W/k1.log" 2>&1 \
+  && pass "keycloak-config-kog $KOG_VERSION installed (membership kind only; admission.allowedNamespaces=[$NS])" || { fail "KOG chart"; tail -20 "$W/k1.log"; exit 1; }
+waitFor 90 kubectl -n krateo-system wait --for=condition=Ready restdefinition --all --timeout=5s && pass "every RestDefinition Ready" || { fail "RDs not Ready"; kubectl -n krateo-system get restdefinitions; exit 1; }
+waitFor 30 kubectl get crd keycloakusergroupmemberships.keycloak.ogen.krateo.io && pass "the KeycloakUserGroupMembership CRD is served" || { fail "the KOG CRD"; exit 1; }
+kubectl apply -f - >/dev/null <<YAML
+apiVersion: keycloak.ogen.krateo.io/v1alpha1
+kind: KeycloakUserGroupMembershipConfiguration
+metadata:
+  name: keycloak-admin
+  namespace: krateo-system
+spec:
+  authentication:
+    bearer:
+      tokenRef:
+        name: keycloak-admin-token
+        namespace: krateo-system
+        key: token
+YAML
+
 # UPGRADE_FROM: the release under upgrade is installed from the published charts and image (the upgrade
 # arm, hack/e2e-upgrade-arm.sh, upgrades it to this tree); otherwise this tree's chart.
 IL_CHART="$W/identity-lifecycle"; IL_ARGS=()
@@ -868,6 +950,30 @@ curl -sf "$MP/api/v1/message/$MID" | jq -r '.Text' > "$W/mail.txt"
 grep -q 'execute-actions\|action-token' "$W/mail.txt" && pass "the email carries the action link" || fail "no action link in the email"
 expect "$(ar "$R" '{.status.conditions[?(@.type=="HubSpotSynced")].status}')" "False" "HubSpot unreachable: HubSpotSynced=False, the request not blocked"
 
+step "8b. the join is a GroupMembership written by the KOG: no ownerReference, the KOG's client in the admin events, the email after it"
+GMN="$R-join"
+gmj() { kubectl -n $NS get groupmembership "$GMN" -o jsonpath="$1" 2>/dev/null; }
+expect "$(gmj '{.spec.username}/{.spec.group}/{.spec.identityProvider.realm}')" "e2eada//tenants/krateo" "the request created GroupMembership $GMN for the user, the group's full path and the realm"
+expect "$(gmj '{.metadata.ownerReferences}')" "" "the GroupMembership has no ownerReference (the request owns nothing its deletion removes)"
+expect "$(gmj '{.metadata.labels.identity\.krateo\.io/user}/{.metadata.annotations.identity\.krateo\.io/username}/{.metadata.annotations.access\.krateo\.io/access-request}')" \
+  "e2eada/e2eada/$R" "labelled for the leaver (user label and username annotation) and naming the request"
+expect "$(gmj '{.status.phase}/{.status.member}')" "Member/true" "the GroupMembership reports Member (read from Keycloak by the KOG)"
+expect "$(ar "$R" '{.status.group}')" "/tenants" "status.group is the path"
+expect "$(kubectl -n $NS get keycloakusergroupmemberships.keycloak.ogen.krateo.io "$GMN" -o jsonpath='{.spec.group}/{.status.member}' 2>/dev/null)" "/tenants/true" "the KOG object of keycloak-config-kog exists for it and reports the member"
+# Who wrote the membership: Keycloak's admin events name the client (authDetails.clientId is its internal id).
+A "$KC/admin/realms/krateo/admin-events?resourceTypes=GROUP_MEMBERSHIP&max=500" > "$W/gm-events.json"
+expect "$(jq -r --arg id "$ID" --arg k "$KOG_CID" '[.[] | select((.resourcePath | contains("users/" + $id + "/groups/")) and .operationType == "CREATE" and .authDetails.clientId == $k)] | length' "$W/gm-events.json")" 1 \
+  "the membership of e2eada was written once, by the KOG's client (admin event, authDetails.clientId = e2e-kog)"
+expect "$(jq -r --arg c "$CID" '[.[] | select(.authDetails.clientId == $c)] | length' "$W/gm-events.json")" 0 \
+  "negative control: identity-lifecycle's client wrote no membership at all (no GROUP_MEMBERSHIP admin event from it)"
+A "$KC/admin/realms/krateo/admin-events?resourceTypes=USER&operationTypes=CREATE&max=500" > "$W/user-events.json"
+expect "$(jq -r --arg id "$ID" --arg c "$CID" '[.[] | select(.resourcePath == ("users/" + $id) and .authDetails.clientId == $c)] | length' "$W/user-events.json")" 1 \
+  "positive control: the same events do name identity-lifecycle's client for the user creation it still makes"
+# The email only after the membership was in effect: the membership event precedes the message at the sink.
+GM_MS=$(jq -r --arg id "$ID" '[.[] | select(.resourcePath | contains("users/" + $id + "/groups/")) | .time] | max' "$W/gm-events.json")
+MAIL_MS=$(curl -sf "$MP/api/v1/message/$MID" | python3 -I -c 'import sys,json,datetime; d=json.load(sys.stdin)["Date"]; print(int(datetime.datetime.fromisoformat(d.replace("Z","+00:00")).timestamp()*1000))')
+[ "$GM_MS" -le "$((MAIL_MS+1000))" ] && pass "the membership ($GM_MS) was written before the email reached the sink ($MAIL_MS; the Date header has one second)" || fail "the email ($MAIL_MS) reached the sink before the membership ($GM_MS)"
+
 step "9. resend"
 kubectl -n $NS --as e2e-admin annotate accessrequest "$R" access.krateo.io/resend="$(date +%s)" >/dev/null
 for i in $(seq 1 30); do [ "$(kcmails $E_ADA)" -ge 2 ] && break; sleep 2; done
@@ -1179,6 +1285,8 @@ ADA_MAILS=$(kcmails $E_ADA)
 kubectl -n $NS --as e2e-admin delete accessrequest "$R" --wait=false >/dev/null
 waitFor 60 sh -c "! kubectl -n $NS get accessrequest $R >/dev/null 2>&1" && pass "the request is gone (finalizer released)" || fail "request still present: $(ar "$R" '{.metadata.finalizers}')"
 expect "$(kcuser e2eada)" "$ID" "the Keycloak user is kept"
+expect "$(kubectl -n $NS get groupmembership "$GMN" -o jsonpath='{.status.member}' 2>/dev/null)" true "deleting the request left its GroupMembership in place"
+expect "$(A "$KC/admin/realms/krateo/users/$ID/groups" | jq -r '[.[].path]|join(",")')" "/tenants" "and the user stays in /tenants (per Keycloak)"
 expect "$(kcmails $E_ADA)" "$ADA_MAILS" "deleting an approved request sent no email"
 
 # (rr1 carries a reason: a decider's DELETE of a Rejected request with a rejectReason is admitted, below.)

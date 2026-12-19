@@ -73,7 +73,7 @@ const MetricUsernameChecks = "krateo.accessrequest.username.checks"
 const reasonConfirmationNoMatch plumbingevent.Reason = "ConfirmationTokenMismatch"
 
 // A GatewayFunc returns the identity provider's client.
-type GatewayFunc func() (idp.AccessGateway, error)
+type GatewayFunc func() (idp.UserGateway, error)
 
 // ConfirmationReconciler answers AccessRequestConfirmations.
 type ConfirmationReconciler struct {

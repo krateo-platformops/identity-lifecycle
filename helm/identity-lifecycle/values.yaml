@@ -159,8 +159,9 @@ agentClientRequests:
 
 # AccessRequest: a request for a platform account, filed by the public intake and decided
 # by an administrator (spec.decision). On an approval stamped server-side (by the chart's
-# Kyverno policies, always rendered with the feature), the controller checks the username is free, creates the Keycloak user in `group` and has
-# Keycloak send the set-password email. OFF by default; needs the AccessRequest CRD from
+# Kyverno policies, always rendered with the feature), the controller checks the username is free, creates the Keycloak user, has a GroupMembership put it in `group` (the
+# keycloak KOG writes the membership; needs groupMemberships.enabled, and accessRequest.namespace admitted by the
+# KOG's admission.allowedNamespaces) and, once that reports the user a member, has Keycloak send the set-password email. OFF by default; needs the AccessRequest CRD from
 # identity-lifecycle-crds and Kyverno >= 1.19 (policies.kyverno.io/v1).
 accessRequest:
   enabled: false
@@ -184,7 +185,10 @@ accessRequest:
       name: ""
       key: ""
     insecure: false
-  group: tenants
+  # The group an approved user joins: its FULL PATH in the realm (/tenants, /parent/child). A bare name is
+  # refused (the schema and the controller): it is not resolved, as it could match another group. An
+  # earlier release took a name; for a top-level group the path is "/" + the name.
+  group: /tenants
   email:
     # Validity of the set-password link.
     lifespan: 72h

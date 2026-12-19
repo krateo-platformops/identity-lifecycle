@@ -134,6 +134,12 @@ const (
 	// written. Defence in depth behind the intake and the CRD's validation.
 	ReasonInvalidUsername prv1.ConditionReason = "InvalidUsername"
 	ReasonProvisioning    prv1.ConditionReason = "Provisioning"
+
+	// ReasonGroupMembershipPending: the GroupMembership of the approved user is not Member yet;
+	// the set-password email waits for it. ReasonGroupMembershipConflict: a GroupMembership of the
+	// request's name exists with another membership; it is not overwritten.
+	ReasonGroupMembershipPending  prv1.ConditionReason = "GroupMembershipPending"
+	ReasonGroupMembershipConflict prv1.ConditionReason = "GroupMembershipConflict"
 	// ReasonConflictRetriesExhausted: the username stayed taken through every
 	// backed-off re-check (status.conflict.attempts = maxAttempts). The
 	// message carries the last cause. The regular poll still re-checks, and
