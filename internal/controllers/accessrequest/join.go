@@ -121,16 +121,27 @@ func (e *external) join(ctx context.Context, cr *accessrequestv1alpha1.AccessReq
 }
 
 func (e *external) newMembership(cr *accessrequestv1alpha1.AccessRequest, spec groupmembershipv1alpha1.GroupMembershipSpec) *groupmembershipv1alpha1.GroupMembership {
-	return &groupmembershipv1alpha1.GroupMembership{
+	gm := &groupmembershipv1alpha1.GroupMembership{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      joinName(cr),
-			Namespace: cr.Namespace,
-			Labels:    map[string]string{userlifecyclev1alpha1.UserLabel: usernames.Bounded(spec.Username, userlifecyclev1alpha1.BoundedLabelMaxLen)},
-			Annotations: map[string]string{
-				userlifecyclev1alpha1.UsernameAnnotation: spec.Username,
-				AnnotationAccessRequest:                  cr.Name,
-			},
+			Name:        joinName(cr),
+			Namespace:   cr.Namespace,
+			Labels:      membershipLabels(spec.Username),
+			Annotations: membershipAnnotations(spec.Username),
 		},
 		Spec: spec,
 	}
+	gm.Annotations[AnnotationAccessRequest] = cr.Name
+	return gm
+}
+
+// membershipLabels is the label that binds a GroupMembership to its user, for
+// the leaver (the bounded form of the username).
+func membershipLabels(username string) map[string]string {
+	return map[string]string{userlifecyclev1alpha1.UserLabel: usernames.Bounded(username, userlifecyclev1alpha1.BoundedLabelMaxLen)}
+}
+
+// membershipAnnotations carries the exact username the label is the bounded
+// form of.
+func membershipAnnotations(username string) map[string]string {
+	return map[string]string{userlifecyclev1alpha1.UsernameAnnotation: username}
 }
