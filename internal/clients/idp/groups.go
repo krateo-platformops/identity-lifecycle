@@ -3,19 +3,10 @@ package idp
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
-)
-
-// ErrUserNotFound and ErrGroupNotFound are returned by JoinUserID when the user or
-// the group does not exist (anymore) at the identity provider.
-var (
-	ErrUserNotFound  = errors.New("user not found")
-	ErrGroupNotFound = errors.New("group not found")
 )
 
 // A GroupResolver resolves a group name to the path of the one group that
@@ -29,9 +20,6 @@ type GroupResolver interface {
 }
 
 var _ GroupResolver = (*Keycloak)(nil)
-
-// groupPageSize is the page size used to list the groups of a user.
-const groupPageSize = 100
 
 type keycloakGroup struct {
 	ID        string          `json:"id"`
@@ -107,39 +95,6 @@ func (k *Keycloak) lookupGroup(ctx context.Context, tok, name string) (*keycloak
 		name, len(matches), strings.Join(paths, ", "))
 }
 
-// isDirectMember pages through the user's direct groups (narrowed by a name
-// search, a superset of the exact name) and matches the group by id.
-func (k *Keycloak) isDirectMember(ctx context.Context, tok, userID, groupID, groupName string) (bool, error) {
-	for first := 0; ; first += groupPageSize {
-		q := url.Values{
-			"search":              {groupName},
-			"briefRepresentation": {"true"},
-			"first":               {strconv.Itoa(first)},
-			"max":                 {strconv.Itoa(groupPageSize)},
-		}
-		uri := fmt.Sprintf("%s/admin/realms/%s/users/%s/groups?%s",
-			k.baseURL(), url.PathEscape(k.opts.Realm), url.PathEscape(userID), q.Encode())
-
-		page := []keycloakGroup{}
-		if err := k.getJSON(ctx, tok, uri, &page); err != nil {
-			return false, fmt.Errorf("keycloak: list groups of user %q: %w", userID, err)
-		}
-		for _, g := range page {
-			if g.ID == groupID {
-				return true, nil
-			}
-		}
-		if len(page) < groupPageSize {
-			return false, nil
-		}
-	}
-}
-
-func (k *Keycloak) membershipURI(userID, groupID string) string {
-	return fmt.Sprintf("%s/admin/realms/%s/users/%s/groups/%s",
-		k.baseURL(), url.PathEscape(k.opts.Realm), url.PathEscape(userID), url.PathEscape(groupID))
-}
-
 func (k *Keycloak) baseURL() string {
 	return strings.TrimSuffix(k.opts.BaseURL, "/")
 }
@@ -182,47 +137,4 @@ func (k *Keycloak) getJSON(ctx context.Context, tok, uri string, out any) error 
 		return fmt.Errorf("unexpected status %s", res.Status)
 	}
 	return json.NewDecoder(res.Body).Decode(out)
-}
-
-// JoinUserID makes the user with this id a direct member of the group: the
-// id, not the username, so that a user created by an earlier write is the one
-// joined even if another user has since taken the name. It returns
-// ErrUserNotFound (wrapped) when Keycloak answers 404 for the user, and
-// ErrGroupNotFound when the group is missing. The zero Write means the user
-// was a member already.
-//
-//	PUT /admin/realms/{realm}/users/{userId}/groups/{groupId}
-func (k *Keycloak) JoinUserID(ctx context.Context, userID, group string) (Write, error) {
-	if userID == "" {
-		return Write{}, fmt.Errorf("keycloak: join group %q: no user id: %w", group, ErrUserNotFound)
-	}
-	tok, err := k.token(ctx)
-	if err != nil {
-		return Write{}, err
-	}
-	grp, err := k.lookupGroup(ctx, tok, group)
-	if err != nil {
-		return Write{}, err
-	}
-	if grp == nil {
-		return Write{}, fmt.Errorf("keycloak: join group %q: %w", group, ErrGroupNotFound)
-	}
-	member, err := k.isDirectMember(ctx, tok, userID, grp.ID, group)
-	if err != nil {
-		return Write{}, err
-	}
-	if member {
-		return Write{}, nil // idempotent
-	}
-	w, err := k.do(ctx, tok, http.MethodPut, k.membershipURI(userID, grp.ID))
-	if err != nil {
-		return w, err
-	}
-	switch {
-	case w.Status == http.StatusNotFound:
-		return w, fmt.Errorf("keycloak: join group %q: %w", group, ErrUserNotFound)
-	case w.Status >= 300:
-		return w, fmt.Errorf("keycloak: join group %q: unexpected status %d", group, w.Status)
-	}
-	return w, nil
 }

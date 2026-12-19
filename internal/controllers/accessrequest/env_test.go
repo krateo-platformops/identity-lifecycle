@@ -38,7 +38,7 @@ func TestAccessRequestOptions(t *testing.T) {
 	if o.Confirmation.RepeatNoticeDisabled || o.Confirmation.RepeatNoticeWindow != 24*time.Hour {
 		t.Fatalf("the repeat notice is on by default, 24h: %+v", o.Confirmation)
 	}
-	if o.Namespace != "krateo-access-requests" || o.Group != "tenants" || o.EmailLifespan != 72*time.Hour || o.HubSpot != nil ||
+	if o.Namespace != "krateo-access-requests" || o.Group != "/tenants" || o.EmailLifespan != 72*time.Hour || o.HubSpot != nil ||
 		o.Confirmation.TTL != 24*time.Hour || o.Confirmation.MaxNameChecks != 10 || o.Confirmation.MaxFinalSubmits != 3 || o.Confirmation.ResultTTL != time.Minute || o.Confirmation.Mail.Mode != mail.ModeXOAUTH2 ||
 		o.Confirmation.Mail.Port != 587 || o.KeycloakSecretFile == "" || o.Authn.TokenFile == "" {
 		t.Fatalf("defaults: %+v", o)
@@ -159,5 +159,28 @@ func TestConflictRetryEnv(t *testing.T) {
 				t.Fatalf("refused, naming the setting: %v", err)
 			}
 		})
+	}
+}
+
+// The group an approved user joins is a path: a GroupMembership is written by the
+// keycloak KOG from the path, and a bare name is not resolved here.
+func TestGroupIsAPath(t *testing.T) {
+	for k, v := range map[string]string{
+		"ENABLED": "true", "KEYCLOAK_URL": "https://kc.example.com", "KEYCLOAK_REALM": "r", "KEYCLOAK_CLIENT_ID": "c",
+		"KEYCLOAK_ISSUER": "https://kc.example.com/realms/r", "KEYCLOAK_SECRET_FILE": "/s", "AUTHN_URL": "http://authn:8090",
+		"AUTHN_TOKEN_FILE": "/t", "CONFIRM_LINK_BASE_URL": "https://cmp.example.com/c", "SMTP_HOST": "h", "SMTP_MAILBOX": "m",
+		"SMTP_MODE": "plain",
+	} {
+		t.Setenv(arEnv+k, v)
+	}
+	t.Setenv(arEnv+"GROUP", "/org/dev")
+	if o, err := OptionsFromEnv(); err != nil || o.Group != "/org/dev" {
+		t.Fatalf("a nested path is accepted: %+v %v", o, err)
+	}
+	for _, bad := range []string{"tenants", "org/dev", "/", "/org/"} {
+		t.Setenv(arEnv+"GROUP", bad)
+		if _, err := OptionsFromEnv(); err == nil || !strings.Contains(err.Error(), "GROUP") {
+			t.Fatalf("%q must be refused, naming the setting: %v", bad, err)
+		}
 	}
 }

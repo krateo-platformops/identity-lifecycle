@@ -14,6 +14,7 @@ import (
 	"time"
 
 	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
+	groupmembershipv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/groupmembership/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/authn"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp/idptest"
@@ -78,8 +79,24 @@ func TestApproveHappyPath(t *testing.T) {
 	if _, ok := rep["credentials"]; ok {
 		t.Fatal("the user must be created without a credential")
 	}
-	if cr.Status.Group != DefaultGroup || !h.fk.IsMember(id, groupID(t, h)) {
-		t.Fatalf("want the user in group %q, status.group=%q", DefaultGroup, cr.Status.Group)
+	gms := h.memberships()
+	if cr.Status.Group != DefaultGroup || len(gms) != 1 {
+		t.Fatalf("want the user in group %q through one GroupMembership, status.group=%q, %d GroupMemberships", DefaultGroup, cr.Status.Group, len(gms))
+	}
+	gm := gms[0]
+	if gm.Name != testName+"-join" || gm.Namespace != testNamespace || gm.Spec.Username != "ada" || gm.Spec.Group != DefaultGroup ||
+		gm.Spec.IdentityProvider.Realm != idptest.Realm {
+		t.Fatalf("the GroupMembership asks for the wrong membership: %s/%s %+v", gm.Namespace, gm.Name, gm.Spec)
+	}
+	if len(gm.OwnerReferences) != 0 {
+		t.Fatalf("the GroupMembership must not be owned by the request: %+v", gm.OwnerReferences)
+	}
+	if gm.Labels["identity.krateo.io/user"] != "ada" || gm.Annotations["identity.krateo.io/username"] != "ada" ||
+		gm.Annotations[AnnotationAccessRequest] != testName {
+		t.Fatalf("the GroupMembership is not labelled for the leaver, or does not name the request: %v %v", gm.Labels, gm.Annotations)
+	}
+	if h.fk.Calls(idptest.CallJoin) != 0 {
+		t.Fatal("the controller must not write the membership to the identity provider itself")
 	}
 	var actions []string
 	if err := json.Unmarshal(h.fk.LastBody(idptest.CallActions), &actions); err != nil ||
@@ -167,10 +184,14 @@ func TestApproveHappyPath(t *testing.T) {
 	}
 }
 
-func groupID(t *testing.T, h *harness) string {
-	t.Helper()
-	// The fake's only group is the one the harness created first.
-	return "group-0001-0000-4000-8000-000000000000"
+// memberships is every GroupMembership of the fake API server.
+func (h *harness) memberships() []groupmembershipv1alpha1.GroupMembership {
+	h.t.Helper()
+	list := &groupmembershipv1alpha1.GroupMembershipList{}
+	if err := h.kube.List(context.Background(), list); err != nil {
+		h.t.Fatal(err)
+	}
+	return list.Items
 }
 
 func TestDecisionWithoutStampIsNotActedOn(t *testing.T) {
@@ -250,7 +271,7 @@ func TestCreateAnswered409IsAConflict(t *testing.T) {
 	if cr.Status.Phase != accessrequestv1alpha1.PhaseConflict || cr.Status.KeycloakUserID != "" {
 		t.Fatalf("want Conflict without a user id, got %q %q", cr.Status.Phase, cr.Status.KeycloakUserID)
 	}
-	if h.fk.Calls(idptest.CallJoin)+h.fk.Calls(idptest.CallActions) != 0 {
+	if len(h.memberships()) != 0 || h.fk.Calls(idptest.CallActions) != 0 {
 		t.Fatal("nothing may follow a refused create")
 	}
 }
@@ -283,8 +304,8 @@ func TestEmailFailureRetriesWithoutRecreatingTheUser(t *testing.T) {
 	if got := h.fk.Calls(idptest.CallCreateUser); got != 1 {
 		t.Fatalf("the user must be created once, got %d creates", got)
 	}
-	if got := h.fk.Calls(idptest.CallJoin); got != 1 {
-		t.Fatalf("the group must be joined once, got %d", got)
+	if got := len(h.memberships()); got != 1 {
+		t.Fatalf("the group must be joined through one GroupMembership, got %d", got)
 	}
 	if got := h.fk.Calls(idptest.CallActions); got != 3 {
 		t.Fatalf("want 3 email attempts, got %d", got)
@@ -294,21 +315,96 @@ func TestEmailFailureRetriesWithoutRecreatingTheUser(t *testing.T) {
 	}
 }
 
-func TestJoinFailureRetriesWithoutRecreatingTheUser(t *testing.T) {
+// The email waits for the membership to be in effect: while the GroupMembership
+// is short of Member (here, the group does not exist yet), the user is created
+// and persisted, the request says why it waits, and no email is sent. Once the
+// membership is in effect the same pass sends it, and the user and the
+// GroupMembership are not made again.
+func TestEmailWaitsForTheMembershipToBeInEffect(t *testing.T) {
+	h := newHarness(t, nil, nil, withoutHubSpot)
+	h.gmWaits(groupmembershipv1alpha1.PhaseWaitingForGroup)
+	h.reconcile()
+	h.decide(accessrequestv1alpha1.DecisionApproved, true)
+	h.reconcile()
+	cr := h.get()
+	if cr.Status.KeycloakUserID == "" || cr.Status.Group != "" || h.fk.Calls(idptest.CallActions) != 0 {
+		t.Fatalf("want the id persisted, no group, no email: %+v", cr.Status)
+	}
+	if c := cr.GetCondition(commonv1.TypeReady); c.Status != metav1.ConditionFalse ||
+		c.Reason != accessrequestv1alpha1.ReasonGroupMembershipPending || !strings.Contains(c.Message, "WaitingForGroup") {
+		t.Fatalf("Ready must say the request waits for the membership: %+v", c)
+	}
+	h.reconcile() // still short of Member: nothing is sent, nothing is made again
+	if h.fk.Calls(idptest.CallActions) != 0 || len(h.memberships()) != 1 {
+		t.Fatalf("still waiting: want no email and one GroupMembership, got %d emails, %d GroupMemberships",
+			h.fk.Calls(idptest.CallActions), len(h.memberships()))
+	}
+
+	h.gmBecomesMember()
+	h.reconcile()
+	cr = h.get()
+	if h.fk.Calls(idptest.CallCreateUser) != 1 || h.fk.Calls(idptest.CallActions) != 1 || len(h.memberships()) != 1 ||
+		cr.Status.Group != DefaultGroup || cr.Status.Phase != accessrequestv1alpha1.PhaseEmailQueued {
+		t.Fatalf("want one user, one GroupMembership, one email and EmailQueued, got %d creates, %d GroupMemberships, %d emails, %q",
+			h.fk.Calls(idptest.CallCreateUser), len(h.memberships()), h.fk.Calls(idptest.CallActions), cr.Status.Phase)
+	}
+}
+
+// A GroupMembership of the request's name that asks for another membership is
+// a conflict, not overwritten, and no email follows. One that asks for the same
+// is the request's own (a retry), and is used as it is.
+func TestAnExistingGroupMembershipOfAnotherSpecIsAConflict(t *testing.T) {
+	other := &groupmembershipv1alpha1.GroupMembership{
+		ObjectMeta: metav1.ObjectMeta{Name: testName + "-join", Namespace: testNamespace},
+		Spec: groupmembershipv1alpha1.GroupMembershipSpec{
+			Username: "someone-else", Group: DefaultGroup,
+			IdentityProvider: groupmembershipv1alpha1.GroupMembershipIdentityProvider{Realm: idptest.Realm},
+		},
+	}
+	h := newHarness(t, nil, []client.Object{other}, withoutHubSpot)
+	h.reconcile()
+	h.decide(accessrequestv1alpha1.DecisionApproved, true)
+	h.reconcile()
+	cr := h.get()
+	if c := cr.GetCondition(commonv1.TypeReady); c.Reason != accessrequestv1alpha1.ReasonGroupMembershipConflict {
+		t.Fatalf("Ready must say the GroupMembership conflicts: %+v", c)
+	}
+	if h.fk.Calls(idptest.CallActions) != 0 || cr.Status.Group != "" {
+		t.Fatalf("no email and no group on a conflict: %d emails, group %q", h.fk.Calls(idptest.CallActions), cr.Status.Group)
+	}
+	gms := h.memberships()
+	if len(gms) != 1 || gms[0].Spec.Username != "someone-else" {
+		t.Fatalf("the existing GroupMembership must not be overwritten: %+v", gms)
+	}
+
+	// The same membership already there (a pass that lost its answer): it is used, not made again.
+	same := other.DeepCopy()
+	same.ResourceVersion, same.Spec.Username = "", "ada"
+	h2 := newHarness(t, nil, []client.Object{same}, withoutHubSpot)
+	h2.gmBecomesMember()
+	h2.reconcile()
+	h2.decide(accessrequestv1alpha1.DecisionApproved, true)
+	h2.reconcile()
+	if cr := h2.get(); cr.Status.Group != DefaultGroup || h2.fk.Calls(idptest.CallActions) != 1 || len(h2.memberships()) != 1 {
+		t.Fatalf("the request's own GroupMembership must be used: %+v, %d GroupMemberships", cr.Status, len(h2.memberships()))
+	}
+}
+
+// Deleting the request leaves the membership: it owns nothing its deletion removes.
+func TestDeletingTheRequestKeepsTheGroupMembership(t *testing.T) {
 	h := newHarness(t, nil, nil, withoutHubSpot)
 	h.reconcile()
 	h.decide(accessrequestv1alpha1.DecisionApproved, true)
-	h.fk.Force(idptest.CallJoin, http.StatusInternalServerError)
-	if _, err := h.reconcileErr(); err == nil {
-		t.Fatal("want the join failure")
-	}
-	if cr := h.get(); cr.Status.KeycloakUserID == "" || cr.Status.Group != "" || h.fk.Calls(idptest.CallActions) != 0 {
-		t.Fatalf("want the id persisted, no group, no email: %+v", cr.Status)
-	}
-	h.fk.Force(idptest.CallJoin, 0)
 	h.reconcile()
-	if h.fk.Calls(idptest.CallCreateUser) != 1 || h.get().Status.Phase != accessrequestv1alpha1.PhaseEmailQueued {
-		t.Fatalf("want one create and EmailQueued, got %d creates, phase %q", h.fk.Calls(idptest.CallCreateUser), h.get().Status.Phase)
+	if len(h.memberships()) != 1 {
+		t.Fatalf("want one GroupMembership, got %d", len(h.memberships()))
+	}
+	if err := h.kube.Delete(context.Background(), h.get()); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcile()
+	if len(h.memberships()) != 1 {
+		t.Fatalf("the GroupMembership must outlive the request, got %d", len(h.memberships()))
 	}
 }
 
@@ -496,7 +592,7 @@ func TestAgentikoContactIsAddressedByID(t *testing.T) {
 // observingIdP reads the request from the apiserver when the email is sent:
 // what is persisted then, not what the pass holds in memory.
 type observingIdP struct {
-	idp.AccessGateway
+	idp.UserGateway
 	h      *harness
 	atJoin *accessrequestv1alpha1.AccessRequestStatus
 	atSend *accessrequestv1alpha1.AccessRequestStatus
@@ -510,21 +606,17 @@ func (g *observingIdP) persisted(ctx context.Context) *accessrequestv1alpha1.Acc
 	return cr.Status.DeepCopy()
 }
 
-func (g *observingIdP) JoinUserID(ctx context.Context, id, group string) (idp.Write, error) {
-	g.atJoin = g.persisted(ctx)
-	return g.AccessGateway.JoinUserID(ctx, id, group)
-}
-
 func (g *observingIdP) ExecuteActionsEmail(ctx context.Context, id string, e idp.ActionsEmail) (idp.Write, error) {
 	g.atSend = g.persisted(ctx)
-	return g.AccessGateway.ExecuteActionsEmail(ctx, id, e)
+	return g.UserGateway.ExecuteActionsEmail(ctx, id, e)
 }
 
 func TestEachStepIsPersistedBeforeTheNext(t *testing.T) {
 	h := newHarness(t, nil, nil, withoutHubSpot)
 	obs := &observingIdP{h: h}
 	inner := h.c.newGateway
-	h.c.newGateway = func(o idp.KeycloakOpts) idp.AccessGateway { obs.AccessGateway = inner(o); return obs }
+	h.c.newGateway = func(o idp.KeycloakOpts) idp.UserGateway { obs.UserGateway = inner(o); return obs }
+	h.onGMCreate = func(ctx context.Context) { obs.atJoin = obs.persisted(ctx) }
 	h.reconcile()
 	h.decide(accessrequestv1alpha1.DecisionApproved, true)
 	h.reconcile()
@@ -715,7 +807,7 @@ func TestDuplicateUsernameIsSurfacedAndNeverCrossActs(t *testing.T) {
 // inexactSearch answers the attribute search with a fixed user, whatever its
 // attribute holds: a server whose search is not exact.
 type inexactSearch struct {
-	idp.AccessGateway
+	idp.UserGateway
 	user idp.User
 }
 
@@ -726,7 +818,7 @@ func (g inexactSearch) UsersWithAttribute(context.Context, string, string) ([]id
 // blindLookup makes the availability check miss a user (as two concurrent
 // approvals both checking before either creates).
 type blindLookup struct {
-	idp.AccessGateway
+	idp.UserGateway
 	blind *bool
 }
 
@@ -734,7 +826,7 @@ func (g blindLookup) LookupUserID(ctx context.Context, u string) (string, error)
 	if *g.blind {
 		return "", nil
 	}
-	return g.AccessGateway.LookupUserID(ctx, u)
+	return g.UserGateway.LookupUserID(ctx, u)
 }
 
 func TestConcurrentApprovalsAreSerializedByKeycloak(t *testing.T) {
@@ -742,7 +834,7 @@ func TestConcurrentApprovalsAreSerializedByKeycloak(t *testing.T) {
 	h := newHarness(t, nil, []client.Object{other}, withoutHubSpot)
 	blind := false
 	inner := h.c.newGateway
-	h.c.newGateway = func(o idp.KeycloakOpts) idp.AccessGateway { return blindLookup{inner(o), &blind} }
+	h.c.newGateway = func(o idp.KeycloakOpts) idp.UserGateway { return blindLookup{inner(o), &blind} }
 	okey := client.ObjectKeyFromObject(other)
 
 	h.reconcile()
@@ -763,9 +855,9 @@ func TestConcurrentApprovalsAreSerializedByKeycloak(t *testing.T) {
 	if o.Status.Phase != accessrequestv1alpha1.PhaseConflict || o.Status.KeycloakUserID != "" {
 		t.Fatalf("the losing approval: want Conflict without an id, got %q %q", o.Status.Phase, o.Status.KeycloakUserID)
 	}
-	if h.fk.Calls(idptest.CallCreateUser) != 2 || h.fk.Calls(idptest.CallJoin) != 1 || h.fk.Calls(idptest.CallActions) != 1 {
+	if h.fk.Calls(idptest.CallCreateUser) != 2 || len(h.memberships()) != 1 || h.fk.Calls(idptest.CallActions) != 1 {
 		t.Fatalf("want 2 creates (one 409), 1 join, 1 email; got %d %d %d",
-			h.fk.Calls(idptest.CallCreateUser), h.fk.Calls(idptest.CallJoin), h.fk.Calls(idptest.CallActions))
+			h.fk.Calls(idptest.CallCreateUser), len(h.memberships()), h.fk.Calls(idptest.CallActions))
 	}
 	if cr := h.get(); cr.Status.Phase != accessrequestv1alpha1.PhaseEmailQueued || cr.Status.KeycloakUserID != h.fk.UserID("ada") {
 		t.Fatalf("the winning approval: %q", cr.Status.Phase)
@@ -885,9 +977,9 @@ func TestLostCreateAnswerIsAdopted(t *testing.T) {
 	if cr.Status.KeycloakUserID != id || cr.Status.Phase != accessrequestv1alpha1.PhaseEmailQueued {
 		t.Fatalf("want the user adopted and the email queued, got %q %q", cr.Status.KeycloakUserID, cr.Status.Phase)
 	}
-	if h.fk.Calls(idptest.CallCreateUser) != 1 || h.fk.Calls(idptest.CallJoin) != 1 || h.fk.Calls(idptest.CallActions) != 1 {
+	if h.fk.Calls(idptest.CallCreateUser) != 1 || len(h.memberships()) != 1 || h.fk.Calls(idptest.CallActions) != 1 {
 		t.Fatalf("want 1 create, 1 join, 1 email; got %d %d %d",
-			h.fk.Calls(idptest.CallCreateUser), h.fk.Calls(idptest.CallJoin), h.fk.Calls(idptest.CallActions))
+			h.fk.Calls(idptest.CallCreateUser), len(h.memberships()), h.fk.Calls(idptest.CallActions))
 	}
 }
 
@@ -937,7 +1029,7 @@ func TestAdoptionIsBoundToThisRequest(t *testing.T) {
 		h := newHarness(t, nil, nil, withoutHubSpot)
 		id := h.fk.AddUserWithAttributes("ada", map[string][]string{AttributeAccessRequestUID: {testUID + "0"}})
 		inner := h.c.newGateway
-		h.c.newGateway = func(o idp.KeycloakOpts) idp.AccessGateway {
+		h.c.newGateway = func(o idp.KeycloakOpts) idp.UserGateway {
 			return inexactSearch{inner(o), idp.User{ID: id, Username: "ada", Attributes: map[string][]string{AttributeAccessRequestUID: {testUID + "0"}}}}
 		}
 		h.reconcile()
@@ -951,7 +1043,7 @@ func TestAdoptionIsBoundToThisRequest(t *testing.T) {
 		h := newHarness(t, nil, nil, withoutHubSpot)
 		h.fk.AddUser("ada")
 		inner := h.c.newGateway
-		h.c.newGateway = func(o idp.KeycloakOpts) idp.AccessGateway {
+		h.c.newGateway = func(o idp.KeycloakOpts) idp.UserGateway {
 			return inexactSearch{inner(o), idp.User{ID: "another-id", Username: "ada", Attributes: map[string][]string{AttributeAccessRequestUID: {testUID}}}}
 		}
 		h.reconcile()
@@ -997,12 +1089,12 @@ func TestServiceAccountStampIsIgnored(t *testing.T) {
 // flipOnCreate rejects the request (as a stamped administrator) right after
 // Keycloak created the user: the decision is withdrawn mid-pass.
 type flipOnCreate struct {
-	idp.AccessGateway
+	idp.UserGateway
 	h *harness
 }
 
 func (g flipOnCreate) CreateUser(ctx context.Context, u idp.NewUser) (string, idp.Write, error) {
-	id, w, err := g.AccessGateway.CreateUser(ctx, u)
+	id, w, err := g.UserGateway.CreateUser(ctx, u)
 	cr := &accessrequestv1alpha1.AccessRequest{}
 	if gerr := g.h.kube.Get(ctx, g.h.key, cr); gerr != nil {
 		g.h.t.Errorf("get: %v", gerr)
@@ -1018,14 +1110,14 @@ func (g flipOnCreate) CreateUser(ctx context.Context, u idp.NewUser) (string, id
 func TestDecisionWithdrawnDuringTheCreateStopsTheRest(t *testing.T) {
 	h := newHarness(t, nil, nil, withoutHubSpot)
 	inner := h.c.newGateway
-	h.c.newGateway = func(o idp.KeycloakOpts) idp.AccessGateway { return flipOnCreate{inner(o), h} }
+	h.c.newGateway = func(o idp.KeycloakOpts) idp.UserGateway { return flipOnCreate{inner(o), h} }
 	h.reconcile()
 	h.decide(accessrequestv1alpha1.DecisionApproved, true)
 	h.reconcile()
 	cr := h.get()
-	if h.fk.Calls(idptest.CallJoin) != 0 || h.fk.Calls(idptest.CallActions) != 0 {
-		t.Fatalf("a withdrawn decision must stop the join and the email: %d joins, %d emails",
-			h.fk.Calls(idptest.CallJoin), h.fk.Calls(idptest.CallActions))
+	if len(h.memberships()) != 0 || h.fk.Calls(idptest.CallActions) != 0 {
+		t.Fatalf("a withdrawn decision must stop the join and the email: %d GroupMemberships, %d emails",
+			len(h.memberships()), h.fk.Calls(idptest.CallActions))
 	}
 	id := h.fk.UserID("ada")
 	if id == "" || cr.Status.KeycloakUserID != id {

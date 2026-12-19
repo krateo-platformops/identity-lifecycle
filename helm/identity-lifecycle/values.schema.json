@@ -380,7 +380,8 @@
         },
         "group": {
           "type": "string",
-          "minLength": 1
+          "pattern": "^(/[^/]+)+$",
+          "description": "The group an approved user joins, as its full path in the realm (/tenants, /parent/child). A bare name is refused."
         },
         "email": {
           "type": "object",

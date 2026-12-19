@@ -190,10 +190,12 @@ helm install il-crds "$W/identity-lifecycle-crds" -n krateo-system --wait > "$W/
 # The identity provider is never reached (nothing here is Approved against it); the Secret only has to exist.
 openssl rand -hex 16 | tr -d '\n' | kubectl -n krateo-system create secret generic ilc-secret --from-file=secret=/dev/stdin >/dev/null
 cat > "$W/il-values.yaml" <<VALEOF
-# This run does not exercise GroupMembership (hack/e2e-groupmembership.sh does): it is off here, explicitly,
-# since an enabled controller without its KOG configurationRef refuses to render.
+# This run does not join anyone: an AccessRequest approved against the identity provider joins its group through a
+# GroupMembership, which needs the KOG configurationRef to render. keycloak-config-kog is not installed here (the
+# GroupMembership controller waits for its kind), and nothing here is approved against a membership.
 groupMemberships:
-  enabled: false
+  kog:
+    configurationRef: {name: keycloak-admin, namespace: krateo-system}
 image:
   tag: "$IL_IMAGE_TAG"
 controller:

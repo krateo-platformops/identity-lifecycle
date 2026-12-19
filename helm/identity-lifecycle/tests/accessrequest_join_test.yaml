@@ -1,0 +1,108 @@
+# An approved user joins the tenants group through a GroupMembership, written by the keycloak KOG:
+# the AccessRequest controller needs groupmemberships.enabled (the render fails without it, naming
+# the key), the right to create a GroupMembership only while it is on, and a group that is a full
+# path (a bare name is refused by the schema).
+suite: accessRequest joins through a GroupMembership
+templates:
+  - templates/deployment.yaml
+  - templates/rbac.yaml
+release:
+  name: il
+  namespace: krateo-system
+set:
+  groupMemberships:
+    kog:
+      configurationRef:
+        name: keycloak-admin
+        namespace: krateo-system
+  accessRequest:
+    enabled: true
+    authn: {usernameCheckCRDVerified: true}
+    keycloak: {url: "https://kc.example.com", realm: krateo, issuer: "https://kc.example.com/realms/krateo", clientId: il, clientSecretRef: {name: kc, key: secret}}
+    confirmation: {linkBaseUrl: "https://cmp.example.com/request-access/confirm"}
+    smtp: {mailbox: noreply@example.invalid, tenantId: tenant, clientId: app}
+    deciders: {groups: [admins], users: []}
+tests:
+  - it: the group defaults to a path and reaches the controller
+    template: templates/deployment.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_AR_GROUP
+            value: /tenants
+  - it: a nested path is passed as it is
+    template: templates/deployment.yaml
+    set:
+      accessRequest.group: /parent/child
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_AR_GROUP
+            value: /parent/child
+  - it: a bare group name is refused by the schema
+    template: templates/deployment.yaml
+    set:
+      accessRequest.group: tenants
+    asserts:
+      - failedTemplate:
+          errorPattern: group
+  - it: a trailing slash is refused by the schema
+    template: templates/deployment.yaml
+    set:
+      accessRequest.group: /parent/
+    asserts:
+      - failedTemplate:
+          errorPattern: group
+  - it: refuses to render with groupMemberships off, naming the key
+    template: templates/deployment.yaml
+    set:
+      groupMemberships.enabled: false
+    asserts:
+      - failedTemplate:
+          errorPattern: accessRequest.enabled requires groupMemberships.enabled
+  - it: the controller may create GroupMemberships while the AccessRequest is on
+    template: templates/rbac.yaml
+    documentSelector:
+      path: kind
+      value: ClusterRole
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups:
+              - identity.krateo.io
+            resources:
+              - groupmemberships
+            verbs:
+              - get
+              - list
+              - watch
+              - update
+              - patch
+              - delete
+              - create
+  - it: and may not without it
+    template: templates/rbac.yaml
+    documentSelector:
+      path: kind
+      value: ClusterRole
+    set:
+      accessRequest.enabled: false
+    asserts:
+      - notContains:
+          path: rules
+          content:
+            apiGroups:
+              - identity.krateo.io
+            resources:
+              - groupmemberships
+            verbs:
+              - get
+              - list
+              - watch
+              - update
+              - patch
+              - delete
+              - create

@@ -35,7 +35,8 @@ NS=krateo-access-requests
 KS=krateo-system
 W="$(mktemp -d)"
 export HELM_CONFIG_HOME="$W/helm/config" HELM_CACHE_HOME="$W/helm/cache" HELM_DATA_HOME="$W/helm/data"
-trap 'rm -rf "$W"' EXIT
+MEMBERS_PID=
+trap '[ -z "$MEMBERS_PID" ] || kill "$MEMBERS_PID" 2>/dev/null; rm -rf "$W"' EXIT
 FAILS=0
 pass() { echo "PASS  $*"; }
 fail() { echo "FAIL  $*"; FAILS=$((FAILS+1)); }
@@ -218,10 +219,13 @@ kubectl -n "$KS" rollout status deploy/stub --timeout=180s >/dev/null && pass "s
 openssl rand -hex 16 | tr -d '\n' | kubectl -n "$KS" create secret generic ilc-secret --from-file=secret=/dev/stdin >/dev/null
 REPO=${IL_IMAGE%:*}; TAG=${IL_IMAGE##*:}
 cat > "$W/il-values.yaml" <<VALEOF
-# This run does not exercise GroupMembership (hack/e2e-groupmembership.sh does): it is off here, explicitly,
-# since an enabled controller without its KOG configurationRef refuses to render.
+# An approved user joins its group through a GroupMembership, written by keycloak-config-kog, which this run does
+# not install: it tests the prior-trial choice, not the join (hack/e2e-accessrequest.sh step 8b and
+# hack/e2e-groupmembership.sh prove the join through the real KOG). The membership is played here, below
+# ("the KOG's part"), by reporting each created GroupMembership a member.
 groupMemberships:
-  enabled: false
+  kog:
+    configurationRef: {name: keycloak-admin, namespace: krateo-system}
 image:
   repository: $REPO
   tag: "$TAG"
@@ -252,6 +256,13 @@ for k in namespacedmutatingpolicy namespacedvalidatingpolicy; do
   waitFor 60 sh -c "[ \"\$(kubectl -n $NS get $k identity-lifecycle-access-request-decided-by -o jsonpath='{.status.conditionStatus.ready}')\" = true ]" \
     && pass "$k ready" || fail "$k not ready"
 done
+# The KOG's part: reports every GroupMembership of the request namespace a member, as the GroupMembership controller
+# does once keycloak-config-kog has read the user in the group. The AccessRequest controller under test reads that status
+# and sends no email before it (hack/e2e-accessrequest.sh step 8b proves it against the real KOG).
+( while :; do
+    for g in $(kubectl -n "$NS" get groupmemberships -o name 2>/dev/null); do
+      kubectl -n "$NS" patch "$g" --subresource=status --type merge -p '{"status":{"phase":"Member","member":true}}' >/dev/null 2>&1
+    done; sleep 2; done ) & MEMBERS_PID=$!
 mkar probe e2eprobe
 stamp_live() { [ "$(kubectl -n "$NS" "${ADMIN[@]}" patch accessrequest probe --type merge -p '{"spec":{"decision":"Approved"}}' --dry-run=server \
   -o jsonpath='{.metadata.annotations.access\.krateo\.io/decided-by}' 2>/dev/null)" = e2e-admin ]; }

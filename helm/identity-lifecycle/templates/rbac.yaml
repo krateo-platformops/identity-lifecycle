@@ -15,9 +15,11 @@ rules:
   # The GroupMembership CRs driven by the controller. `delete` is for the leaver path: a
   # UserLifecycle that lists `groupmemberships` in spec.identityResources deletes the
   # deactivated user's GroupMemberships (selected by the identity.krateo.io/user label).
+  # `create` only with the AccessRequest controller: it makes the GroupMembership an approved user joins
+  # the tenants group through (named after the request, owned by nothing).
   - apiGroups: ["identity.krateo.io"]
     resources: ["groupmemberships"]
-    verbs: ["get", "list", "watch", "update", "patch", "delete"]
+    verbs: ["get", "list", "watch", "update", "patch", "delete"{{ if .Values.accessRequest.enabled }}, "create"{{ end }}]
   - apiGroups: ["identity.krateo.io"]
     resources: ["groupmemberships/status"]
     verbs: ["get", "update", "patch"]
