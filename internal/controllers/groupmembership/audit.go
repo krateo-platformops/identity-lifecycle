@@ -61,12 +61,15 @@ func body(action, outcome string) string {
 }
 
 // membershipGroup is the group's full path for krateo.audit.membership.group:
-// spec.group when it is a path, else status.groupPath (the path the group
-// resolved to, or the one recorded on the KOG object, which is what a leave
-// reads when the group itself may be gone). Neither being a path, it is empty and
-// the optional key is omitted: a path is never built from a bare name.
-func membershipGroup(cr *groupmembershipv1alpha1.GroupMembership) string {
-	for _, p := range []string{cr.Spec.Group, cr.Status.GroupPath} {
+// spec.group when it is a path, else status.groupPath, else the path on the KOG
+// object the write is about (spec.group of the object: the path the controller
+// resolved and wrote on a join, the one recorded on it on a leave, when the
+// group itself may be gone). The status is not always the one the reconciler
+// hands to Create, so the object is the source the join can rely on. None being a
+// path, it is empty and the optional key is omitted: a path is never built from a name.
+func membershipGroup(cr *groupmembershipv1alpha1.GroupMembership, kog *unstructured.Unstructured) string {
+	objectPath, _, _ := unstructured.NestedString(kog.Object, "spec", "group")
+	for _, p := range []string{cr.Spec.Group, cr.Status.GroupPath, objectPath} {
 		if strings.HasPrefix(p, "/") {
 			return p
 		}
@@ -88,7 +91,7 @@ func (e *external) emitKOG(ctx context.Context, cr *groupmembershipv1alpha1.Grou
 	e.audit.Emit(ctx, audit.Event{
 		Message:               body(action, outcome),
 		AffectedUser:          cr.Spec.Username,
-		MembershipGroup:       membershipGroup(cr),
+		MembershipGroup:       membershipGroup(cr, kog),
 		Namespace:             kog.GetNamespace(),
 		Group:                 kg.Group,
 		Version:               kg.Version,

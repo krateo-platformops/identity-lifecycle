@@ -148,6 +148,12 @@ func TestAuditJoinOfABareGroupUsesTheResolvedPath(t *testing.T) {
 	f.cr.Spec.Group = "team-a"
 	f.e.resolver = func(context.Context) (idp.GroupResolver, error) { return stubResolver{"/tenants/team-a"}, nil }
 	f.settle(t)
+	if f.cr.Status.GroupPath != "/tenants/team-a" {
+		t.Fatalf("control: status.groupPath %q", f.cr.Status.GroupPath)
+	}
+	// The status the reconciler hands to Create need not carry what Observe set:
+	// the path the controller resolved is on the object it creates.
+	f.cr.Status.GroupPath = ""
 	if err := f.e.Create(context.Background(), f.cr); err != nil {
 		t.Fatal(err)
 	}
@@ -186,17 +192,19 @@ func TestAuditLeaveOfABareGroupUsesTheRecordedPath(t *testing.T) {
 // membershipGroup never invents a path: a bare name with no resolved path
 // gives none, and the record then has no key and no marker (the key is optional).
 func TestMembershipGroupUnresolvedIsAbsentNotMarked(t *testing.T) {
-	cases := map[string]struct{ spec, status, want string }{
-		"spec path wins":         {"/tenants/team-a", "/other/path", "/tenants/team-a"},
-		"bare name, status path": {"team-a", "/tenants/team-a", "/tenants/team-a"},
-		"bare name, unresolved":  {"team-a", "", ""},
-		"bare name, bare status": {"team-a", "team-a", ""},
+	cases := map[string]struct{ spec, status, object, want string }{
+		"spec path wins":         {"/tenants/team-a", "/other/path", "", "/tenants/team-a"},
+		"bare name, status path": {"team-a", "/tenants/team-a", "", "/tenants/team-a"},
+		"bare name, object path": {"team-a", "", "/tenants/team-a", "/tenants/team-a"},
+		"bare name, unresolved":  {"team-a", "", "", ""},
+		"bare name, bare status": {"team-a", "team-a", "team-a", ""},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
 			cr := newGroupMembership("http://unused")
 			cr.Spec.Group, cr.Status.GroupPath = c.spec, c.status
-			if got := membershipGroup(cr); got != c.want {
+			kog := ownedKOG(cr, c.object)
+			if got := membershipGroup(cr, kog); got != c.want {
 				t.Fatalf("membershipGroup = %q, want %q", got, c.want)
 			}
 		})
@@ -204,7 +212,7 @@ func TestMembershipGroupUnresolvedIsAbsentNotMarked(t *testing.T) {
 	f := newAuditFixture(t, nil, nil)
 	f.settle(t)
 	f.cr.Spec.Group, f.cr.Status.GroupPath = "team-a", ""
-	f.e.path = "/tenants/team-a"
+	f.e.path = "team-a"
 	if err := f.e.Create(context.Background(), f.cr); err != nil {
 		t.Fatal(err)
 	}
