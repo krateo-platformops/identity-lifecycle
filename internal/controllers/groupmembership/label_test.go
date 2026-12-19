@@ -283,3 +283,63 @@ func TestReconcileLabelsAndStillReconciles(t *testing.T) {
 		t.Fatalf("want phase Pending, got %q", cr.Status.Phase)
 	}
 }
+
+// The realm chart stamps the raw username; adapters the bounded form. The leaver accepts both, so neither is rewritten.
+func TestEveryFormTheLeaverAcceptsIsLeftAlone(t *testing.T) {
+	const username = "john.doe" // a valid label value, but not a DNS-1123 label: its bounded form differs
+	bounded := usernames.Bounded(username, userlifecyclev1alpha1.BoundedLabelMaxLen)
+	if bounded == username {
+		t.Fatal("test setup: the bounded form must differ from the username")
+	}
+	for name, mutate := range map[string]func(*groupmembershipv1alpha1.GroupMembership){
+		"raw": func(c *groupmembershipv1alpha1.GroupMembership) {
+			c.Labels = map[string]string{userlifecyclev1alpha1.UserLabel: username}
+		},
+		"bounded": func(c *groupmembershipv1alpha1.GroupMembership) {
+			c.Labels = map[string]string{userlifecyclev1alpha1.UserLabel: bounded}
+			c.Annotations = map[string]string{userlifecyclev1alpha1.UsernameAnnotation: username}
+		},
+	} {
+		cr := gm(username, mutate)
+		rig := newLabelRig(t, cr)
+		for i := 0; i < 3; i++ {
+			if _, err := rig.c.Connect(context.Background(), cr); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if rig.patches != 0 || len(rig.rec.withReason(reasonUserLabelSet)) != 0 {
+			t.Fatalf("%s: a label the leaver accepts must not be written or announced (%d patches)", name, rig.patches)
+		}
+	}
+
+	// Negative control: a value outside the set is corrected, on the same username.
+	cr := gm(username, func(c *groupmembershipv1alpha1.GroupMembership) {
+		c.Labels = map[string]string{userlifecyclev1alpha1.UserLabel: "someone-else"}
+	})
+	rig := newLabelRig(t, cr)
+	if _, err := rig.c.Connect(context.Background(), cr); err != nil {
+		t.Fatal(err)
+	}
+	got := rig.stored(t, cr)
+	if rig.patches != 1 || got.Labels[userlifecyclev1alpha1.UserLabel] != bounded || got.Annotations[userlifecyclev1alpha1.UsernameAnnotation] != username {
+		t.Fatalf("a foreign value must be corrected to the bounded form with the annotation, got %v %v (%d patches)", got.Labels, got.Annotations, rig.patches)
+	}
+}
+
+// A username that is no label value at all can only be selected by its bounded form.
+func TestUsernameThatIsNoLabelValueGetsTheBoundedFormAndTheAnnotation(t *testing.T) {
+	const username = "jane@example.invalid"
+	cr := gm(username, nil)
+	rig := newLabelRig(t, cr)
+	if _, err := rig.c.Connect(context.Background(), cr); err != nil {
+		t.Fatal(err)
+	}
+	want := usernames.Bounded(username, userlifecyclev1alpha1.BoundedLabelMaxLen)
+	got := rig.stored(t, cr)
+	if want == username || got.Labels[userlifecyclev1alpha1.UserLabel] != want || got.Annotations[userlifecyclev1alpha1.UsernameAnnotation] != username {
+		t.Fatalf("want label %q and the annotation, got %v %v", want, got.Labels, got.Annotations)
+	}
+	if _, err := rig.c.Connect(context.Background(), cr); err != nil || rig.patches != 1 {
+		t.Fatalf("settled: want no further write (patches %d, err %v)", rig.patches, err)
+	}
+}

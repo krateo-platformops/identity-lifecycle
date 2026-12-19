@@ -301,8 +301,9 @@ Keycloak. The user counts as de-provisioned only once they are gone.
 
 The controller ensures that label on every `GroupMembership`, whoever created it (the realm chart, an
 `AccessRequest`, another chart, `kubectl apply`): a `GroupMembership` created without it is labelled on its next
-pass, and one whose label does not match `spec.username` (a hand edit; the username is immutable) is corrected, each
-with a `UserLabelSet` Event. It is a metadata patch of the label (and of the `identity.krateo.io/username` annotation
+pass, and one whose label is not a value the leaver accepts for the user (the username itself, as the realm chart
+stamps it, or its bounded form; a hand edit, since the username is immutable) is corrected, each with a
+`UserLabelSet` Event. A label that is either accepted form is left alone. It is a metadata patch of the label (and of the `identity.krateo.io/username` annotation
 when the bounded label differs from the username), never an update of the object, and it is skipped while the
 `GroupMembership` is being deleted. Until that pass an unlabelled `GroupMembership` is invisible to the leaver, so
 a user deactivated within that window keeps it until the leaver's next pass.

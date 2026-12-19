@@ -317,20 +317,11 @@ func labelSafe(username string) bool {
 	return len(validation.IsValidLabelValue(username)) == 0
 }
 
-// labelForms returns the values the identity.krateo.io/user label may carry for
-// username: the username itself, if it is a valid label value, and
-// usernames.Bounded(username, 56), if that is. Adapters stamp the second;
-// objects stamped before it existed carry the first. De-duplicated; empty when
-// neither is valid.
+// labelForms returns the values the identity.krateo.io/user label may carry
+// for username (userlifecyclev1alpha1.LabelForms, shared with the controller
+// that ensures the label).
 func labelForms(username string) []string {
-	var out []string
-	if labelSafe(username) {
-		out = append(out, username)
-	}
-	if b := usernames.Bounded(username, userlifecyclev1alpha1.BoundedLabelMaxLen); labelSafe(b) && b != username {
-		out = append(out, b)
-	}
-	return out
+	return userlifecyclev1alpha1.LabelForms(username)
 }
 
 // userSelector is `identity.krateo.io/user in (forms...)`.
