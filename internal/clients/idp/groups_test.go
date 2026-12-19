@@ -153,3 +153,26 @@ func TestGroupMembersSubgroupPathAndMissing(t *testing.T) {
 		t.Fatal("a bare name is not a path")
 	}
 }
+
+func TestIsMember(t *testing.T) {
+	fk, kc := memberGateway(t, 1) // one group per page: the check pages too
+	a := fk.AddGroup("a", "")
+	tenants := fk.AddGroup("tenants", "")
+	u := fk.AddUser("ada")
+	fk.SetMember(u, a)
+	fk.SetMember(u, tenants)
+	fk.AddUser("bob")
+	ctx := context.Background()
+	if ok, err := kc.IsMember(ctx, "/tenants", "ada"); err != nil || !ok {
+		t.Fatalf("ada is a member (second page): %v %v", ok, err)
+	}
+	for _, c := range []struct{ path, user string }{{"/tenants", "bob"}, {"/tenants", "nobody"}, {"/other", "ada"}} {
+		if ok, err := kc.IsMember(ctx, c.path, c.user); err != nil || ok {
+			t.Fatalf("%v is not a member: %v %v", c, ok, err)
+		}
+	}
+	fk.RemoveMember(u, tenants)
+	if ok, _ := kc.IsMember(ctx, "/tenants", "ada"); ok {
+		t.Fatal("removed")
+	}
+}

@@ -294,9 +294,9 @@ func TestAdoptOneFailureDoesNotBlockTheOthers(t *testing.T) {
 }
 
 // An adoption that stopped after the creation (still paused, no status) is
-// finished by the next pass when the user is a member, and resumed plain when
-// the user left the group meanwhile; nothing is claimed for a user who is not
-// a member.
+// finished by the next pass when the user is still a member. When the user is
+// not, it never took effect: it is deleted, never resumed (a resumed
+// GroupMembership of a non-member would make the KOG add the user back).
 func TestAdoptFinishesAnInterruptedAdoption(t *testing.T) {
 	stopped := func(name, user string) *groupmembershipv1alpha1.GroupMembership {
 		gm := existingGM(name, user)
@@ -308,19 +308,51 @@ func TestAdoptFinishesAnInterruptedAdoption(t *testing.T) {
 	h.fk.AddUser("gone") // not a member any more
 	h.mustAdopt()
 
-	ada := h.gms()["adopted-ada"]
-	if meta.IsPaused(&ada) || ada.Status.Member == nil || !*ada.Status.Member || ada.Status.Phase != groupmembershipv1alpha1.PhaseMember {
+	ada, ok := h.gms()["adopted-ada"]
+	if !ok || meta.IsPaused(&ada) || ada.Status.Member == nil || !*ada.Status.Member || ada.Status.Phase != groupmembershipv1alpha1.PhaseMember {
 		t.Errorf("a member's interrupted adoption is finished: %v %+v", ada.Annotations, ada.Status)
 	}
-	gone := h.gms()["adopted-gone"]
-	if meta.IsPaused(&gone) {
-		t.Error("control: the paused one is resumed")
+	if _, ok := h.gms()["adopted-gone"]; ok {
+		t.Error("a non-member's interrupted adoption is withdrawn, not resumed")
 	}
-	if gone.Status.Member != nil || gone.Status.Phase != "" {
-		t.Errorf("a user who is not a member is not recorded one: %+v", gone.Status)
-	}
-	if len(h.gms()) != 2 {
+	if len(h.gms()) != 1 {
 		t.Errorf("no further GroupMembership: %v", h.gms())
+	}
+}
+
+// flipping removes a user from the group once the members have been read, as
+// an administrator could between the list and the confirmation.
+type flipping struct {
+	idp.GroupMemberReader
+	flip func()
+}
+
+func (f flipping) GroupMembers(ctx context.Context, path string) ([]string, bool, error) {
+	m, found, err := f.GroupMemberReader.GroupMembers(ctx, path)
+	f.flip()
+	return m, found, err
+}
+
+// A member who leaves the group between the list and the confirmation is not
+// adopted: nothing is left behind for the KOG to write; the other is.
+func TestAdoptWithdrawsAMemberWhoLeftBeforeConfirmation(t *testing.T) {
+	h := newAdoptHarness(t)
+	h.member("alpha")
+	h.member("bravo")
+	h.c.newMembers = func(o idp.KeycloakOpts) idp.GroupMemberReader {
+		return flipping{GroupMemberReader: idp.NewKeycloak(o), flip: func() { h.fk.RemoveMember(h.fk.UserID("bravo"), h.group) }}
+	}
+	h.mustAdopt()
+	if got := h.forUser("bravo"); len(got) != 0 {
+		t.Fatalf("bravo left the group before the confirmation: no GroupMembership, got %d", len(got))
+	}
+	if got := h.forUser("alpha"); len(got) != 0 {
+		// alpha is read as a member and confirmed? the flip only removes bravo
+		if len(got) != 1 || got[0].Status.Member == nil || !*got[0].Status.Member {
+			t.Fatalf("control: alpha is adopted as Member, got %+v", got)
+		}
+	} else {
+		t.Fatal("control: alpha is adopted")
 	}
 }
 

@@ -155,6 +155,11 @@ type GroupMemberReader interface {
 	// GroupMembers returns the usernames of the direct members of the group
 	// with this full path. found is false when no group has the path.
 	GroupMembers(ctx context.Context, path string) (usernames []string, found bool, err error)
+
+	// IsMember reports whether the user, found by exact username, is a direct
+	// member of the group with this full path. A user that does not exist is
+	// not a member.
+	IsMember(ctx context.Context, path, username string) (bool, error)
 }
 
 var _ GroupMemberReader = (*Keycloak)(nil)
@@ -214,6 +219,41 @@ func (k *Keycloak) GroupMembers(ctx context.Context, path string) ([]string, boo
 		}
 		if len(page) < size {
 			return names, true, nil
+		}
+	}
+}
+
+// IsMember implements GroupMemberReader.
+//
+//	GET /admin/realms/{realm}/users?username={username}&exact=true
+//	GET /admin/realms/{realm}/users/{id}/groups?first={n}&max={size}
+func (k *Keycloak) IsMember(ctx context.Context, path, username string) (bool, error) {
+	tok, err := k.token(ctx)
+	if err != nil {
+		return false, err
+	}
+	u, err := k.lookupUser(ctx, tok, username)
+	if err != nil || u == nil {
+		return false, err
+	}
+	size := k.opts.PageSize
+	if size <= 0 {
+		size = DefaultMemberPageSize
+	}
+	for first := 0; ; first += size {
+		var page []keycloakGroup
+		uri := fmt.Sprintf("%s/admin/realms/%s/users/%s/groups?first=%d&max=%d&briefRepresentation=true",
+			k.baseURL(), url.PathEscape(k.opts.Realm), url.PathEscape(u.ID), first, size)
+		if err := k.getJSON(ctx, tok, uri, &page); err != nil {
+			return false, fmt.Errorf("keycloak: groups of user %q: %w", username, err)
+		}
+		for _, g := range page {
+			if g.Path == path {
+				return true, nil
+			}
+		}
+		if len(page) < size {
+			return false, nil
 		}
 	}
 }

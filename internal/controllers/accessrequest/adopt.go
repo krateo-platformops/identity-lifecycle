@@ -22,6 +22,7 @@ import (
 
 	"github.com/krateo-platformops/identity-lifecycle/apis/groupmembership/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
 )
 
 // Adoption of the members of the join group.
@@ -64,8 +65,9 @@ const (
 	// adoptDefaultInterval is the interval when none is configured.
 	adoptDefaultInterval = time.Minute
 
-	reasonGroupMembershipAdopted plumbingevent.Reason = "GroupMembershipAdopted"
-	actionAdoptMember            plumbingevent.Action = "AdoptMember"
+	reasonGroupMembershipAdopted           plumbingevent.Reason = "GroupMembershipAdopted"
+	reasonGroupMembershipAdoptionWithdrawn plumbingevent.Reason = "GroupMembershipAdoptionWithdrawn"
+	actionAdoptMember                      plumbingevent.Action = "AdoptMember"
 )
 
 // adoptName is the name of the GroupMembership adopted for a user: a fixed
@@ -174,7 +176,8 @@ func (c *connector) adopt(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	members, found, err := c.newMembers(o).GroupMembers(ctx, group)
+	r := c.newMembers(o)
+	members, found, err := r.GroupMembers(ctx, group)
 	if err != nil {
 		return fmt.Errorf("cannot read the members of group %q: %w", group, err)
 	}
@@ -193,25 +196,26 @@ func (c *connector) adopt(ctx context.Context) error {
 		gm := have[memberKey(spec)]
 		switch {
 		case gm == nil:
-			if err := c.adoptMember(ctx, spec); err != nil {
+			if err := c.adoptMember(ctx, r, spec); err != nil {
 				errs = append(errs, fmt.Errorf("user %q: %w", name, err))
 			}
 		case adoptionUnfinished(gm):
 			// Made by a pass that stopped before the end: finish it.
-			if err := c.finishAdoption(ctx, gm, true); err != nil {
+			if err := c.finishAdoption(ctx, r, gm); err != nil {
 				errs = append(errs, fmt.Errorf("user %q: %w", name, err))
 			}
 		}
 	}
-	// An adoption left paused for a user who is no longer a member is resumed
-	// as an ordinary membership (the user is not in the group: it is a join).
+	// An adoption left paused for a user who is not a member any more never
+	// took effect: it is withdrawn, never resumed (resuming it would make the
+	// KOG add the user back to the group).
 	inGroup := map[string]bool{}
 	for _, n := range members {
 		inGroup[n] = true
 	}
 	for _, gm := range have {
 		if adoptionUnfinished(gm) && !inGroup[gm.Spec.Username] {
-			if err := c.finishAdoption(ctx, gm, false); err != nil {
+			if err := c.withdrawAdoption(ctx, gm); err != nil {
 				errs = append(errs, fmt.Errorf("user %q: %w", gm.Spec.Username, err))
 			}
 		}
@@ -228,7 +232,7 @@ func adoptionUnfinished(gm *v1alpha1.GroupMembership) bool {
 
 // adoptMember creates the GroupMembership of a member that has none, paused,
 // and finishes the adoption.
-func (c *connector) adoptMember(ctx context.Context, spec v1alpha1.GroupMembershipSpec) error {
+func (c *connector) adoptMember(ctx context.Context, r idp.GroupMemberReader, spec v1alpha1.GroupMembershipSpec) error {
 	gm := &v1alpha1.GroupMembership{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        adoptName(spec),
@@ -256,14 +260,23 @@ func (c *connector) adoptMember(ctx context.Context, spec v1alpha1.GroupMembersh
 			return nil // finished or taken over: nothing to adopt
 		}
 	}
-	return c.finishAdoption(ctx, gm, true)
+	return c.finishAdoption(ctx, r, gm)
 }
 
-// finishAdoption records the membership the GroupMembership is for as
-// observed (member true), then resumes its reconciliation. With member false
-// only the resume is done.
-func (c *connector) finishAdoption(ctx context.Context, gm *v1alpha1.GroupMembership, member bool) error {
-	if member && !(gm.Status.Member != nil && *gm.Status.Member && gm.Status.Phase == v1alpha1.PhaseMember) {
+// finishAdoption confirms that the user is still a direct member of the group,
+// records the membership the GroupMembership is for as observed, then resumes
+// its reconciliation. A user who is not a member any more is not adopted: the
+// GroupMembership is withdrawn. What is left is the window between the
+// confirmation and the KOG's first PUT.
+func (c *connector) finishAdoption(ctx context.Context, r idp.GroupMemberReader, gm *v1alpha1.GroupMembership) error {
+	still, err := r.IsMember(ctx, gm.Spec.Group, gm.Spec.Username)
+	if err != nil {
+		return fmt.Errorf("cannot confirm the membership of GroupMembership %s: %w", gm.Name, err)
+	}
+	if !still {
+		return c.withdrawAdoption(ctx, gm)
+	}
+	if !(gm.Status.Member != nil && *gm.Status.Member && gm.Status.Phase == v1alpha1.PhaseMember) {
 		base := gm.DeepCopy()
 		gm.Status.Member = ptr.To(true)
 		gm.Status.Phase = v1alpha1.PhaseMember
@@ -272,16 +285,48 @@ func (c *connector) finishAdoption(ctx context.Context, gm *v1alpha1.GroupMember
 			return fmt.Errorf("cannot record the membership on GroupMembership %s: %w", gm.Name, err)
 		}
 	}
+	if err := c.unpause(ctx, gm); err != nil {
+		return err
+	}
+	c.log.Info("Adopted a member of the join group", "groupMembership", gm.Name, "group", gm.Spec.Group)
+	c.rec.Event(gm, plumbingevent.Normal(reasonGroupMembershipAdopted, actionAdoptMember,
+		fmt.Sprintf("user %q is a member of group %q with no GroupMembership: adopted, so that the leaver removes the membership", gm.Spec.Username, gm.Spec.Group)))
+	c.excluded.Add(ctx, auditing.ActionReconcile, auditing.ReasonAlreadyApplied, 1)
+	return nil
+}
+
+func (c *connector) unpause(ctx context.Context, gm *v1alpha1.GroupMembership) error {
 	base := gm.DeepCopy()
 	delete(gm.Annotations, meta.AnnotationKeyReconciliationPaused)
 	if err := c.kube.Patch(ctx, gm, client.MergeFrom(base)); err != nil {
 		return fmt.Errorf("cannot resume GroupMembership %s: %w", gm.Name, err)
 	}
-	if member {
-		c.log.Info("Adopted a member of the join group", "groupMembership", gm.Name, "group", gm.Spec.Group)
-		c.rec.Event(gm, plumbingevent.Normal(reasonGroupMembershipAdopted, actionAdoptMember,
-			fmt.Sprintf("user %q is a member of group %q with no GroupMembership: adopted, so that the leaver removes the membership", gm.Spec.Username, gm.Spec.Group)))
-		c.excluded.Add(ctx, auditing.ActionReconcile, auditing.ReasonAlreadyApplied, 1)
+	return nil
+}
+
+// withdrawAdoption removes an adoption of a user who is not a member (any
+// more). The object is deleted FIRST, while still paused, and only then is the
+// pause lifted if it is still there (a finalizer holds it): the GroupMembership
+// controller then runs its deletion path, whose Observe, finding no KOG object
+// for a deleted GroupMembership, reports it gone without reaching Create, so
+// no KOG object is made and the KOG never writes the membership. Nothing is
+// audited: nothing was done to the identity provider.
+func (c *connector) withdrawAdoption(ctx context.Context, gm *v1alpha1.GroupMembership) error {
+	if err := c.kube.Delete(ctx, gm); err != nil && !kerrors.IsNotFound(err) {
+		return fmt.Errorf("cannot withdraw GroupMembership %s: %w", gm.Name, err)
 	}
+	cur := &v1alpha1.GroupMembership{}
+	switch err := c.reader.Get(ctx, client.ObjectKeyFromObject(gm), cur); {
+	case kerrors.IsNotFound(err):
+	case err != nil:
+		return fmt.Errorf("cannot read GroupMembership %s: %w", gm.Name, err)
+	case meta.IsPaused(cur):
+		if err := c.unpause(ctx, cur); err != nil {
+			return err
+		}
+	}
+	c.log.Info("Adoption withdrawn: user no longer a member", "groupMembership", gm.Name, "group", gm.Spec.Group)
+	c.rec.Event(gm, plumbingevent.Normal(reasonGroupMembershipAdoptionWithdrawn, actionAdoptMember,
+		fmt.Sprintf("adoption withdrawn: user %q is no longer a member of group %q", gm.Spec.Username, gm.Spec.Group)))
 	return nil
 }

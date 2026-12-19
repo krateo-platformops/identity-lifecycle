@@ -206,7 +206,11 @@ object (its `username`, `group` and `realm` are immutable there), and never sets
 > `phase: Member`), and resumed, so the `GroupMembership` controller treats it like a membership handed over by the previous
 > release: creating its KOG object is counted `already_applied`, the KOG's first reconcile is the idempotent `PUT`, and
 > **no `membership.join` audit record is written** for an adoption. The status is only ever set for a user read as a member in
-> that same pass; a pass that stops between the steps is finished by the next. Each adoption is logged, is a Kubernetes Event
+> that same pass, and the user is read as a direct member of the group once more immediately before it is set; a user who left
+> meanwhile is not adopted (the object is deleted while still paused, so the `GroupMembership` controller never creates a KOG
+> object for it, and nothing is audited). A pass that stops between the steps is finished by the next, or, if the user is no
+> longer a member, withdrawn the same way: an adoption never joins anyone. The one remaining window is between that last read and
+> the KOG's first `PUT`: an administrator who removes the user in those milliseconds sees the KOG add them back. Each adoption is logged, is a Kubernetes Event
 > on the `GroupMembership` (`GroupMembershipAdopted`), and is counted in `krateo_audit_writes_excluded_total{krateo_action="reconcile",reason="already_applied"}`.
 > One user's failure is logged and does not stop the others; the next interval retries it. The controller makes **no membership
 > write** itself: it reads the group by path and its members (`first`/`max`, until a short page) with the identity-provider
