@@ -123,10 +123,18 @@ type connector struct {
 	tracer   trace.Tracer
 }
 
-func (c *connector) Connect(_ context.Context, mg resource.Managed) (reconciler.ExternalClient, error) {
+func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconciler.ExternalClient, error) {
 	cr, ok := mg.(*groupmembershipv1alpha1.GroupMembership)
 	if !ok {
 		return nil, errNotGroupMembership
+	}
+	// Connect is the one hook that runs on every pass, before Observe and for
+	// every GroupMembership, whoever created it: it ensures the label the
+	// leaver finds the membership by. A failure is reported and retried on the
+	// next pass (a poll, or the next event), and never blocks the membership.
+	if err := c.ensureUserLabel(ctx, cr); err != nil {
+		c.log.Info("Cannot ensure the user label; the membership is reconciled regardless", "error", err.Error())
+		c.rec.Event(cr, plumbingevent.Warning(reasonUserLabelSet, actionLabelUser, err))
 	}
 	return &external{
 		kube:     c.kube,

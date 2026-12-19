@@ -674,11 +674,19 @@ in_group il-bob /org-b/dev && in_group il-dave /org-b/dev && pass "LEAVE (positi
 step "e. the leaver: a UserLifecycle that deactivates il-leaver removes the memberships, il-stays keeps his"
 gm_path_yaml lv-a $NS il-leaver /org-a/dev | kc apply -f - >/dev/null
 gm_path_yaml lv-b $NS il-leaver /org-b/dev | kc apply -f - >/dev/null
-gm_yaml lv-bare $NS il-leaver il-flat | kc apply -f - >/dev/null
+# lv-bare is applied as `kubectl apply` of a bare manifest would: no identity.krateo.io/user label. The controller labels it on
+# its next pass, which is what lets the leaver find it below (lv-a and lv-b carry the label from the start).
+LVBARE=$(gm_yaml lv-bare $NS il-leaver il-flat | sed '/^  labels:$/d;/identity.krateo.io\/user:/d')
+expect "$(grep -c 'identity.krateo.io/user' <<<"$LVBARE")" 0 "precondition: the lv-bare manifest carries no user label"
+kc apply -f - <<<"$LVBARE" >/dev/null
 gm_path_yaml st-a $NS il-stays /org-a/dev | kc apply -f - >/dev/null
 lv_in() { in_group il-leaver /org-a/dev && in_group il-leaver /org-b/dev && in_group il-leaver /il-flat; }
 until_cmd 72 5 lv_in && pass "precondition: il-leaver is in /org-a/dev, /org-b/dev and /il-flat: $(held il-leaver)" || fail "il-leaver memberships missing: $(held il-leaver)"
 until_cmd 72 5 in_group il-stays /org-a/dev && pass "precondition: il-stays is in /org-a/dev" || fail "il-stays not in /org-a/dev"
+lv_label() { gm_field "$1" '.metadata.labels.identity\.krateo\.io/user'; }
+until_cmd 24 5 eval '[ "$(lv_label lv-bare)" = il-leaver ]' && pass "LABEL: the controller set identity.krateo.io/user=il-leaver on the unlabelled lv-bare" || fail "LABEL: lv-bare label is '$(lv_label lv-bare)'"
+expect "$(lv_label lv-a)" il-leaver "LABEL (positive control): lv-a, applied with the label, keeps it"
+expect "$(lv_label st-a)" il-stays "LABEL (positive control): st-a keeps its own user's label, none is overwritten"
 [ "$(user_enabled il-leaver)" = true ] && pass "precondition: il-leaver is enabled" || fail "il-leaver is not enabled"
 kc apply -f - >/dev/null <<YAML
 apiVersion: identity.krateo.io/v1alpha1

@@ -298,6 +298,14 @@ namespaces to the KOG's admission list first.
 finalizer is released only once the KOG has removed the membership at
 Keycloak. The user counts as de-provisioned only once they are gone.
 
+The controller ensures that label on every `GroupMembership`, whoever created it (the realm chart, an
+`AccessRequest`, another chart, `kubectl apply`): a `GroupMembership` created without it is labelled on its next
+pass, and one whose label does not match `spec.username` (a hand edit; the username is immutable) is corrected, each
+with a `UserLabelSet` Event. It is a metadata patch of the label (and of the `identity.krateo.io/username` annotation
+when the bounded label differs from the username), never an update of the object, and it is skipped while the
+`GroupMembership` is being deleted. Until that pass an unlabelled `GroupMembership` is invisible to the leaver, so
+a user deactivated within that window keeps it until the leaver's next pass.
+
 ```yaml
   identityResources:
     - group: identity.krateo.io
