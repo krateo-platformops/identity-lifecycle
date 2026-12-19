@@ -359,7 +359,13 @@ that render blueprints, never to tenant users.
 
 See [examples/groupmembership.yaml](examples/groupmembership.yaml).
 
-### Upgrading from 0.12.0
+### Upgrading from 0.12.0 or older
+
+`accessRequest.group` was a bare group name up to 0.12.0 (default `tenants`) and is the group's **full path** since 0.13.0 (default
+`/tenants`). An install made with 0.12.0 or older has the bare name stored in its values, and the upgrade is refused with
+`accessRequest.group must be the group's full path in the realm ...`. Nothing is changed by the refusal. Before upgrading, set
+`accessRequest.group` to the group's full path (for the old default, `/tenants`; check the path in the realm if the group is not at the top).
+A bare name is never accepted or converted.
 
 Install **keycloak-config-kog >= 0.23.0** first (the chart annotation `krateo.io/requires-keycloak-config-kog` says so): every
 membership, including the ones the AccessRequest join and the adoption create, is written through its `KeycloakUserGroupMembership`

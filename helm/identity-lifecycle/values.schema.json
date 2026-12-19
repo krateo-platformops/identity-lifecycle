@@ -380,8 +380,7 @@
         },
         "group": {
           "type": "string",
-          "pattern": "^(/[^/]+)+$",
-          "description": "The group an approved user joins, as its full path in the realm (/tenants, /parent/child). A bare name is refused."
+          "description": "The group an approved user joins, as its full path in the realm (/tenants, /parent/child). A bare name is refused, with an explanation, by the chart template (a JSON schema cannot carry that message)."
         },
         "email": {
           "type": "object",

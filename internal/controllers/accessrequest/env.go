@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -20,6 +21,10 @@ import (
 const EnvPrefix = "IDENTITY_LIFECYCLE_AR_"
 
 const arEnv = EnvPrefix
+
+// groupPath is what a group's full path looks like: the test the chart makes (the template's
+// checkAccessRequestGroup) before the controller ever starts.
+var groupPath = regexp.MustCompile(`^(/[^/]+)+$`)
 
 // OptionsFromEnv reads the AccessRequest controller's settings. It returns
 // nil when the controller is off (the default).
@@ -106,12 +111,12 @@ func OptionsFromEnv() (*option.AccessRequestOptions, error) {
 		// operator who set it believes the call is verified when it is not.
 		return nil, fmt.Errorf("%sAUTHN_CA_FILE is set but %sAUTHN_URL is not https:// (%q)", arEnv, arEnv, o.Authn.URL)
 	}
-	if g := o.Group; !strings.HasPrefix(g, "/") || len(g) < 2 || strings.HasSuffix(g, "/") {
+	if g := o.Group; !groupPath.MatchString(g) {
 		// The membership is written by the keycloak KOG from the group's full path ("/parent/child": a
 		// name is unique only among the groups of one parent). A bare name is refused here, not
 		// resolved: a bare name needs the admin-API lookup this controller no longer makes, and
 		// could match another group than the one meant.
-		return nil, fmt.Errorf("%sGROUP must be the group's full path, such as /tenants or /parent/child, not %q", arEnv, g)
+		return nil, fmt.Errorf("%sGROUP (accessRequest.group) must be the group's full path in the realm (for example /tenants or /parent/child). A bare name (here %q) is no longer accepted: releases up to 0.12.0 defaulted to the bare name \"tenants\" and stored it in existing installs. Before upgrading, set accessRequest.group to that group's full path (for the old default, usually /tenants: check the group's path in the realm)", arEnv, g)
 	}
 	if o.EmailLifespan < time.Minute {
 		return nil, fmt.Errorf("%sEMAIL_LIFESPAN must be at least 1m", arEnv)

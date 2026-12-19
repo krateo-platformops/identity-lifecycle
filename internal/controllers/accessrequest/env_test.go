@@ -177,10 +177,12 @@ func TestGroupIsAPath(t *testing.T) {
 	if o, err := OptionsFromEnv(); err != nil || o.Group != "/org/dev" {
 		t.Fatalf("a nested path is accepted: %+v %v", o, err)
 	}
-	for _, bad := range []string{"tenants", "org/dev", "/", "/org/"} {
+	for _, bad := range []string{"tenants", "org/dev", "/", "/org/", "//org", "/org//dev", ""} {
 		t.Setenv(arEnv+"GROUP", bad)
 		if _, err := OptionsFromEnv(); err == nil || !strings.Contains(err.Error(), "GROUP") {
 			t.Fatalf("%q must be refused, naming the setting: %v", bad, err)
+		} else if !strings.Contains(err.Error(), "must be the group's full path") || !strings.Contains(err.Error(), "up to 0.12.0") {
+			t.Fatalf("%q: the refusal does not explain itself: %v", bad, err)
 		}
 	}
 }
