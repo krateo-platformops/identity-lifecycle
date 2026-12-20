@@ -12,6 +12,7 @@ import (
 
 	"github.com/krateo-platformops/identity-lifecycle/apis"
 
+	groupmembershipv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/groupmembership/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
 )
 
@@ -25,7 +26,7 @@ func TestManagerOptionsSchemeCoversTheCache(t *testing.T) {
 		"AccessRequest on":  {Namespace: "krateo-access-requests"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			o, err := managerOptions(ar, nil, time.Hour, false)
+			o, err := managerOptions(ar, nil, false, time.Hour, false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -77,5 +78,33 @@ func TestEventTypesAreRegistered(t *testing.T) {
 	}
 	if n < 3 {
 		t.Fatalf("only %d project kinds checked", n)
+	}
+}
+
+// With the GroupMembership controller off, the AccessRequest controller's watch of
+// GroupMemberships is cached in the requests' namespace only; with it on, the
+// cache stays cluster-wide (that controller reconciles every namespace).
+func TestManagerOptionsScopesTheMembershipCache(t *testing.T) {
+	ar := &option.AccessRequestOptions{Namespace: "krateo-access-requests"}
+	has := func(gmEnabled bool) bool {
+		o, err := managerOptions(ar, nil, gmEnabled, time.Hour, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for obj, by := range o.Cache.ByObject {
+			if _, ok := obj.(*groupmembershipv1alpha1.GroupMembership); ok {
+				if _, ok := by.Namespaces["krateo-access-requests"]; !ok || len(by.Namespaces) != 1 {
+					t.Fatalf("want exactly the requests' namespace, got %v", by.Namespaces)
+				}
+				return true
+			}
+		}
+		return false
+	}
+	if !has(false) {
+		t.Error("GroupMembership controller off: the membership cache must be restricted to the requests' namespace")
+	}
+	if has(true) {
+		t.Error("GroupMembership controller on: the membership cache must stay cluster-wide")
 	}
 }

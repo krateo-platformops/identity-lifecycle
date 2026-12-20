@@ -107,7 +107,7 @@ func main() {
 		log.Error(err, "Cannot configure the AgentClientRequest controller")
 		os.Exit(1)
 	}
-	mopts, err := managerOptions(arOpts, acrOpts, *syncPeriod, *leaderElection)
+	mopts, err := managerOptions(arOpts, acrOpts, gmOpts.Enabled, *syncPeriod, *leaderElection)
 	if err != nil {
 		log.Error(err, "Cannot build the manager options")
 		os.Exit(1)
@@ -210,7 +210,7 @@ func registerEventTypes() error {
 	return nil
 }
 
-func managerOptions(arOpts *option.AccessRequestOptions, acrOpts *option.AgentClientRequestOptions, syncPeriod time.Duration, leaderElection bool) (ctrl.Options, error) {
+func managerOptions(arOpts *option.AccessRequestOptions, acrOpts *option.AgentClientRequestOptions, gmEnabled bool, syncPeriod time.Duration, leaderElection bool) (ctrl.Options, error) {
 	scheme, err := apis.NewScheme()
 	if err != nil {
 		return ctrl.Options{}, err
@@ -221,6 +221,14 @@ func managerOptions(arOpts *option.AccessRequestOptions, acrOpts *option.AgentCl
 		// anywhere else is never acted on, and the controller needs no
 		// cluster-wide right on them.
 		cacheOpts.ByObject = accessrequest.CacheByObject(arOpts.Namespace)
+		if !gmEnabled {
+			// The AccessRequest controller watches the GroupMemberships its requests made. With
+			// the GroupMembership controller on, those are watched cluster-wide anyway (it
+			// reconciles every namespace); without it, only the requests' namespace is cached.
+			for k, v := range accessrequest.MembershipCacheByObject(arOpts.Namespace) {
+				cacheOpts.ByObject[k] = v
+			}
+		}
 	}
 	if acrOpts != nil {
 		// Requests and their KeycloakClientEnablement CRs: that namespace only.
