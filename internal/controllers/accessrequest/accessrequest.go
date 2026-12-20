@@ -150,6 +150,22 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 	if err := SetupResends(mgr, NewResendReconciler(subs), name+"-resends"); err != nil {
 		return err
 	}
+	// The retention of decided requests, when set (off by default).
+	ret, err := newRetention(c, o.Controller.PollInterval, ackedSink{em: o.Audit, acks: o.AuditAcks, flush: o.AuditFlush},
+		o.MeterProvider, log.WithValues("controller", name+"-retention"))
+	if err != nil {
+		return err
+	}
+	if ret != nil {
+		log.Info("Retention of decided requests is ON: a request is deleted, permanently, after its decision plus the window, once its decision record is confirmed in the audit trail",
+			"afterDecision", o.AccessRequest.RetentionAfterDecision.String())
+		if o.AuditAcks == nil {
+			log.Info("Retention is on but the audit plane is off (OTEL_ENABLED is unset): no decision record can be confirmed, so NOTHING WILL BE DELETED; every request past its window is kept and warned about")
+		}
+		if err := mgr.Add(ret); err != nil {
+			return err
+		}
+	}
 	// The adoption of the members of the join group, on the poll interval.
 	return mgr.Add(newAdopter(c, o.Controller.PollInterval, log.WithValues("controller", name+"-adoption")))
 }
@@ -782,7 +798,11 @@ func (e *external) persist(ctx context.Context, cr *accessrequestv1alpha1.Access
 		if gerr := e.reader.Get(ctx, client.ObjectKeyFromObject(cr), fresh); gerr != nil {
 			return gerr
 		}
+		keep := fresh.Status.Audit // written by the retention sweep, not by this pass
 		fresh.Status = *cr.Status.DeepCopy()
+		if keep != nil {
+			fresh.Status.Audit = keep
+		}
 		*cr = *fresh
 		return err
 	})

@@ -224,6 +224,25 @@ spec:
               An AccessRequestStatus is the observed state of an AccessRequest. Every
               "done" field is set only from a successful write's answer.
             properties:
+              audit:
+                description: 'Audit: the audit trail''s copy of the decision; written
+                  only while retention is on.'
+                properties:
+                  decisionRecordedAt:
+                    description: |-
+                      DecisionRecordedAt: when the audit sink ACCEPTED the record of the current decision (the
+                      OTLP exporter got a 2xx for it). Set only from that answer, never from having emitted the
+                      record. A request is deleted by retention only when this is set for the current decision.
+                    format: date-time
+                    type: string
+                  recordedDecidedAt:
+                    description: |-
+                      RecordedDecidedAt: the status.decidedAt of the decision DecisionRecordedAt is for. A later
+                      decision (another decider, approval turned into rejection) has another decidedAt, so its
+                      own record is needed before the request may be deleted.
+                    format: date-time
+                    type: string
+                type: object
               conditions:
                 description: Conditions of the resource.
                 items:

@@ -1,0 +1,81 @@
+# Retention of decided requests: off by default (nothing is deleted, no extra right), a Go duration
+# when set; the controller (document 5 of accessrequest.yaml is its Role) gets the delete right and the status patch only then.
+suite: accessRequest retention
+templates:
+  - templates/deployment.yaml
+  - templates/accessrequest.yaml
+release:
+  name: il
+  namespace: krateo-system
+set:
+  groupMemberships:
+    kog:
+      configurationRef:
+        name: keycloak-admin
+        namespace: krateo-system
+  accessRequest:
+    enabled: true
+    authn: {usernameCheckCRDVerified: true}
+    keycloak: {url: "https://kc.example.com", realm: krateo, issuer: "https://kc.example.com/realms/krateo", clientId: il, clientSecretRef: {name: kc, key: secret}}
+    confirmation: {linkBaseUrl: "https://cmp.example.com/request-access/confirm"}
+    smtp: {mailbox: noreply@example.com, tenantId: tenant, clientId: app}
+tests:
+  - it: is off by default, without the setting
+    template: templates/deployment.yaml
+    asserts:
+      - notExists:
+          path: spec.template.spec.containers[0].env[?(@.name == "IDENTITY_LIFECYCLE_AR_RETENTION_AFTER_DECISION")]
+
+  - it: is off by default, without the delete right or the status patch
+    template: templates/accessrequest.yaml
+    documentIndex: 3
+    asserts:
+      - isKind: {of: Role}
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["identity.krateo.io"]
+            resources: ["accessrequests"]
+            verbs: ["get", "list", "watch", "update", "create"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["identity.krateo.io"]
+            resources: ["accessrequests/status"]
+            verbs: ["get", "update"]
+
+  - it: passes the duration when set
+    template: templates/deployment.yaml
+    set:
+      accessRequest.retention.afterDecision: 720h
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_AR_RETENTION_AFTER_DECISION, value: "720h"}
+
+  - it: grants delete and the status patch only when set
+    template: templates/accessrequest.yaml
+    documentIndex: 3
+    set:
+      accessRequest.retention.afterDecision: 720h
+    asserts:
+      - isKind: {of: Role}
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["identity.krateo.io"]
+            resources: ["accessrequests"]
+            verbs: ["get", "list", "watch", "update", "create", "delete"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["identity.krateo.io"]
+            resources: ["accessrequests/status"]
+            verbs: ["get", "update", "patch"]
+
+  - it: refuses a value that is not a duration (schema)
+    template: templates/deployment.yaml
+    set:
+      accessRequest.retention.afterDecision: 30days
+    asserts:
+      - failedTemplate: {}

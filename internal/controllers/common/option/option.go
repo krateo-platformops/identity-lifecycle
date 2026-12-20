@@ -1,6 +1,7 @@
 package option
 
 import (
+	"context"
 	"time"
 
 	"github.com/krateo-platformops/provider-runtime/pkg/controller"
@@ -36,6 +37,13 @@ type SetupOptions struct {
 	// record). It is nil when OTEL_ENABLED is unset; a nil *audit.Emitter is
 	// a safe no-op, so controllers may hold it unconditionally.
 	Audit *audit.Emitter
+
+	// AuditAcks learns which audit records the OTLP endpoint accepted, and
+	// AuditFlush exports the batch at once. Together they let a controller
+	// CONFIRM a record before it acts on it (the AccessRequest retention).
+	// Both are nil when the audit plane is off: nothing can then be confirmed.
+	AuditAcks  *auditing.Acks
+	AuditFlush func(context.Context) error
 
 	// Excluded counts the writes the AUDIT-7 predicate keeps out of the
 	// trail (krateo-platformops/installer#413). A nil counter counts nothing.
@@ -162,6 +170,11 @@ type AccessRequestOptions struct {
 
 	// ConflictRetry bounds the re-checks of a Conflict.
 	ConflictRetry ConflictRetryOptions
+
+	// RetentionAfterDecision is how long after its decision a request is kept
+	// before it is deleted, once the decision's audit record is confirmed. Zero
+	// (the default) is off: nothing is deleted.
+	RetentionAfterDecision time.Duration
 }
 
 // ConflictRetryOptions bound the re-checks of a Conflict: delays double from

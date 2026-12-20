@@ -1,0 +1,115 @@
+package auditing
+
+import (
+	"context"
+	"sync"
+	"time"
+
+	"github.com/krateo-platformops/audit"
+	"go.opentelemetry.io/otel/attribute"
+	sdklog "go.opentelemetry.io/otel/sdk/log"
+)
+
+// The audit plane is fire-and-forget: audit.Emitter.Emit returns nothing and the batch
+// processor exports later, dropping a failed batch. A caller that must not act until a
+// record is safely taken (the retention sweep deletes a request only once the record of its
+// decision is accepted) needs to know that the sink ANSWERED for it.
+//
+// Acks is that knowledge. AckExporter wraps the real exporter: when the wrapped Export
+// returns nil, which for the OTLP/HTTP exporter means the endpoint answered 2xx (after its
+// own retries), each record of the batch is marked acknowledged under its AckKey. An
+// acknowledgement says the OTLP endpoint accepted the record, not that a store behind it
+// committed it. It is held in memory: after a restart the caller emits again (at-least-once).
+
+// ackTTL bounds how long an acknowledgement is kept for a caller that never asks.
+const ackTTL = time.Hour
+
+// Acks records which records the audit sink accepted. The zero value is not usable: use NewAcks.
+type Acks struct {
+	mu  sync.Mutex
+	m   map[string]time.Time
+	now func() time.Time
+}
+
+// NewAcks returns an empty set of acknowledgements.
+func NewAcks() *Acks { return &Acks{m: map[string]time.Time{}, now: time.Now} }
+
+// AckKey names a record for acknowledgement: its action, the uid and the resourceVersion of
+// the object it is about. A caller sets those on the Event, so the key is known before the
+// record is exported. It carries no personal data.
+func AckKey(action, objectUID, resourceVersion string) string {
+	return action + "\x00" + objectUID + "\x00" + resourceVersion
+}
+
+// Mark acknowledges key.
+func (a *Acks) Mark(key string) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	now := a.now()
+	a.m[key] = now
+	for k, t := range a.m {
+		if now.Sub(t) > ackTTL {
+			delete(a.m, k)
+		}
+	}
+}
+
+// Confirmed reports whether key was acknowledged. A nil *Acks confirms nothing.
+func (a *Acks) Confirmed(key string) bool {
+	if a == nil {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	_, ok := a.m[key]
+	return ok
+}
+
+// Forget drops the acknowledgement of key, before the record is emitted again.
+func (a *Acks) Forget(key string) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	delete(a.m, key)
+}
+
+// ackExporter is an sdklog.Exporter that marks the records its inner exporter delivered.
+type ackExporter struct {
+	sdklog.Exporter
+	acks *Acks
+}
+
+// AckExporter wraps inner so that every record of a successfully exported batch is marked in
+// acks.
+func AckExporter(inner sdklog.Exporter, acks *Acks) sdklog.Exporter {
+	return &ackExporter{Exporter: inner, acks: acks}
+}
+
+func (e *ackExporter) Export(ctx context.Context, recs []sdklog.Record) error {
+	if err := e.Exporter.Export(ctx, recs); err != nil {
+		return err
+	}
+	for i := range recs {
+		var action, uid, rv string
+		recs[i].WalkAttributes(func(kv attribute.KeyValue) bool {
+			switch kv.Key {
+			case audit.KeyAction:
+				action = kv.Value.AsString()
+			case audit.KeyObjectUID:
+				uid = kv.Value.AsString()
+			case audit.KeyObjectResourceVersion:
+				rv = kv.Value.AsString()
+			}
+			return true
+		})
+		if action != "" && uid != "" {
+			e.acks.Mark(AckKey(action, uid, rv))
+		}
+	}
+	return nil
+}

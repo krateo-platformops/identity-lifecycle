@@ -99,6 +99,10 @@ Required values fail the render when the controller is enabled without them.
 {{- end }}
 - name: IDENTITY_LIFECYCLE_AR_REPEAT_NOTICE_WINDOW
   value: {{ .repeatNotice.window | quote }}
+{{- if (.retention).afterDecision }}
+- name: IDENTITY_LIFECYCLE_AR_RETENTION_AFTER_DECISION
+  value: {{ .retention.afterDecision | quote }}
+{{- end }}
 - name: IDENTITY_LIFECYCLE_AR_CONFLICT_RETRY_BASE
   value: {{ .conflictRetry.backoffBase | quote }}
 - name: IDENTITY_LIFECYCLE_AR_CONFLICT_RETRY_MAX

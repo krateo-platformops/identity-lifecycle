@@ -899,6 +899,59 @@ bounded exponential backoff and jitter (`accessRequest.conflictRetry.backoffBase
 is `ConflictRetriesExhausted` and a Warning Event is recorded; the regular poll still re-checks, so a
 freed name provisions the request.
 
+### Retention of decided requests (data protection)
+
+A request holds the requester's personal data: name, email, company, country, phone, the use case and
+(on a rejection) the reason an administrator typed. `accessRequest.retention.afterDecision` deletes a request
+**that long after its decision** (approved or rejected), with the personal data in it.
+
+```yaml
+accessRequest:
+  retention:
+    afterDecision: 720h   # a Go duration, at least 1m. "" (the default) is OFF.
+```
+
+**Deletion is permanent.** The AccessRequest and everything in it are gone, and the same address can then file a new
+request. It is **off by default**: an install that does not set it never loses a request, upgrades included. Nothing
+else changes when a request is deleted: the Keycloak user, the join GroupMembership (it has no ownerReference, the
+user stays in the group) and the username are left alone, and nothing is written to Keycloak. A request that is still
+`Pending` is never deleted, however old. An approved request whose user is still being provisioned is kept until
+provisioning has settled.
+
+**Nothing is deleted without its record.** A request is deleted only once its decision (who decided, the outcome) is
+**confirmed in the audit trail**:
+
+1. the controller emits the record `accessrequest.decision` (actor: the decider, from the server-side stamp, so a
+   decision stamped by Kyverno is covered; body `access request approved` or `access request rejected`; the object is
+   the request, by uid; no name, email, company, phone or reason), and waits until the OTLP exporter reports that the
+   endpoint **accepted** it (an HTTP 2xx). Only then does it write `status.audit.decisionRecordedAt` (and
+   `status.audit.recordedDecidedAt`, the `status.decidedAt` it stands for: a later decision needs its own record);
+2. once `now - status.decidedAt` reaches the window, it emits a second record, `accessrequest.retention_delete`
+   (`access request data deleted after retention`, the request's uid, no personal data), waits for its acceptance too,
+   and only then deletes the request. The record comes first: a delete that then fails is retried and records again.
+
+If either cannot be confirmed (the audit plane is off because `OTEL_ENABLED` is unset, or the endpoint is down or
+refuses), the request is **kept, past the window if need be**, with the condition `RetentionBlocked=True` (reason
+`AuditRecordNotConfirmed`, or `ProvisioningInProgress`), a Warning event `RetentionBlocked`, and the counter
+`krateo_accessrequest_retention_blocked_total{reason}`; it is retried every pass and deleted as soon as it can be
+recorded. **Retention without the audit plane therefore deletes nothing**: set `OTEL_ENABLED` and the OTLP endpoint
+(`extraEnv`). A request decided before retention was turned on has no `status.audit`: its decision is recorded on the
+first pass, and it is deleted only after that, never silently. `krateo_accessrequest_retention_deleted_total` counts
+deletions. Logs and metrics carry no personal data.
+
+What "confirmed" means: the OTLP endpoint answered 2xx for the record. That is the strongest answer the audit plane
+gives (the emitter itself is fire and forget); it does not prove that a store behind the endpoint committed it. The
+acknowledgement is held in memory: after a restart a record is emitted again, so a decision record may appear twice.
+
+**Not covered.** HubSpot's copy of a request (when `accessRequest.hubspot` is on) is not touched: its retention is
+HubSpot's. The join GroupMembership keeps its annotation `access.krateo.io/access-request` and its name
+`<request>-join`, which carry the request's name (a hash of the email address): a pseudonymous identifier that stays with
+the membership. Kubernetes Events name the username, not the requester.
+
+The controller's Role gains `delete` on `accessrequests` and `patch` on `accessrequests/status` **only when
+`afterDecision` is set**. The window is measured from `status.decidedAt`, the time the controller first acted on the
+decision; the sweep runs at most every 30s.
+
 **Deleting a request** releases the finalizer without any external call, never deletes the Keycloak
 user, sends nothing, and frees the address to file again. See
 [docs/accessrequest-lifecycle.md](docs/accessrequest-lifecycle.md) for the full account of the
@@ -1167,6 +1220,8 @@ a failed de-provisioning step is what an auditor looks for. Records go out when
 | `revoke.identity` | delete a downstream identity CR of the user | `delete` | the identity CR | `identity deleted`, `identity deletion failed` |
 | `membership.join` | create the `KeycloakUserGroupMembership` the KOG joins the user with | `create` | the object (`object_ref`); `cause_ref` the GroupMembership | `membership requested`, `membership request failed` |
 | `membership.leave` | delete that object, which makes the KOG leave the group | `delete` | same | `membership withdrawn`, `membership withdrawal failed` |
+| `accessrequest.decision` | an AccessRequest was approved or rejected (only with `accessRequest.retention.afterDecision`) | `update` | the request (`object_ref`, uid); actor the decider | `access request approved`, `access request rejected` |
+| `accessrequest.retention_delete` | the request's data is deleted after its retention, recorded before the delete | `delete` | the request (`object_ref`, uid) | `access request data deleted after retention` |
 
 - `ClientGrants` / `RevokeClientGrant` → `GET` / `DELETE /admin/realms/{realm}/users/{id}/consents[/{clientId}]`
   (the clients that hold the user's consent or an offline session: agents, IDEs). The logout already makes every older

@@ -118,3 +118,10 @@ do (the controller treats any deletion the same way, whoever makes it):
 These are proven by tests: an Approved and a Rejected request deleted make no call to any service
 and lose only the finalizer (`internal/controllers/accessrequest/deletion_test.go`), and the freed
 address files again. `hack/e2e-accessrequest.sh` checks the same on a cluster.
+
+## Retention after a decision
+
+With `accessRequest.retention.afterDecision` set, a decided request is deleted after the window, permanently, once the
+audit records of its decision and of its deletion are confirmed (the OTLP endpoint accepted them); otherwise it is kept
+with `RetentionBlocked`. The finalizer path above is the same: the deletion is an ordinary one. See the README
+section "Retention of decided requests (data protection)".

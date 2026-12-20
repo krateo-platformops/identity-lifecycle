@@ -134,7 +134,8 @@ func main() {
 	// the off-path stays byte-identical. The audit emitter is nil when
 	// disabled; a nil *audit.Emitter is a safe no-op at every call site.
 	telemetryCtx := context.Background()
-	lp, shutdown, err := telemetry.Setup(telemetryCtx, build)
+	acks := auditing.NewAcks()
+	lp, shutdown, err := telemetry.Setup(telemetryCtx, build, telemetry.WithAcks(acks))
 	if err != nil {
 		log.Error(err, "Cannot setup OTel telemetry")
 		os.Exit(1)
@@ -159,6 +160,8 @@ func main() {
 	// Schema v1, writer class controller: every record names this
 	// controller's ServiceAccount (downward API) as its actor.
 	var auditEmitter *audit.Emitter
+	var auditAcks *auditing.Acks
+	var auditFlush func(context.Context) error
 	if lp != nil {
 		actor := audit.ControllerActor()
 		if actor == "" {
@@ -166,6 +169,7 @@ func main() {
 				" is unset or not a Kubernetes name, so every audit record is marked krateo.audit.incomplete=actor")
 		}
 		auditEmitter = auditing.NewProviderEmitter(lp, actor, mp)
+		auditAcks, auditFlush = acks, lp.ForceFlush
 		log.Info("OTel audit plane enabled", "service", telemetry.ServiceName)
 	}
 
@@ -177,6 +181,8 @@ func main() {
 			ForegroundDeletionWarnAfter: *fgWarnAfter,
 		},
 		Audit:              auditEmitter,
+		AuditAcks:          auditAcks,
+		AuditFlush:         auditFlush,
 		Excluded:           excluded,
 		AccessRequest:      arOpts,
 		AgentClientRequest: acrOpts,
