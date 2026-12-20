@@ -22,6 +22,8 @@
 #   e. the leaver: a UserLifecycle that deactivates the user removes the user's memberships; the control user keeps his
 #   f. audit: membership.join / membership.leave records, with the object and the cause
 #   g. the namespace allowlist: a GroupMembership in an admitted namespace joins, in another it is refused and says so
+#      (Admitted=False NotAdmitted, the refusal verbatim); g2: a ValidatingAdmissionPolicy of this test denies the kind
+#      in one namespace: NotAdmitted shows, a control namespace never does, and lifting the policy converges to Member
 #   h. immutability: spec.group / spec.username / identityProvider.realm refuse an edit; the same value is accepted
 #   i. RBAC: exactly get/list/watch/create/delete on the KOG kind, no update, no patch
 # ARM=upgrade the released identity-lifecycle (UPGRADE_FROM) with memberships it wrote itself, then this tree:
@@ -203,15 +205,15 @@ helm install oasgen-provider-crds ./oasgen-provider-crds-$OASGENV.tgz -n krateo-
 helm install oasgen-provider ./oasgen-provider-$OASGENV.tgz -n krateo-system -f $W/oasgen-values.yaml --wait --timeout 10m > $W/o2.log 2>&1 && pass "oasgen-provider" || { fail "oasgen"; tail $W/o2.log; exit 1; }
 
 # The KOG: only the membership kind. admission.allowedNamespaces admits il-members; il-denied is left out on purpose.
-kc create ns il-members >/dev/null; kc create ns il-denied >/dev/null
+kc create ns il-members >/dev/null; kc create ns il-denied >/dev/null; kc create ns il-vap >/dev/null
 only_kinds() { helm show values "$1" | python3 -c "
 import sys, yaml
 v = yaml.safe_load(sys.stdin)
 print(' '.join('--set restDefinitions.%s.enabled=false' % k for k in v['restDefinitions'] if k != 'usergroupmembership'))"; }
 helm install keycloak-config-kog ./kog.tgz -n $NS $(only_kinds ./kog.tgz) \
   --set keycloak.baseUrl=$KC_URL --set auth.bootstrap.enabled=true --set auth.bootstrap.namespace=keycloak-system \
-  --set 'admission.allowedNamespaces={il-members}' > $W/k1.log 2>&1 \
-  && pass "keycloak-config-kog installed (kind KeycloakUserGroupMembership only; admission.allowedNamespaces=[il-members])" || { fail "KOG chart"; tail -20 $W/k1.log; exit 1; }
+  --set 'admission.allowedNamespaces={il-members,il-vap}' > $W/k1.log 2>&1 \
+  && pass "keycloak-config-kog installed (kind KeycloakUserGroupMembership only; admission.allowedNamespaces=[il-members,il-vap]; il-vap is refused by a policy of this test only, below)" || { fail "KOG chart"; tail -20 $W/k1.log; exit 1; }
 until_cmd 24 5 kc -n $NS get secret keycloak-admin-token && pass "admin token Secret exists (ESO)" || { fail "ESO did not mint keycloak-admin-token"; kc -n $NS get externalsecret,secretstore; exit 1; }
 until_cmd 36 5 kc -n $NS wait --for=condition=Ready restdefinition --all --timeout=5s && pass "every RestDefinition Ready" || { fail "RDs not Ready"; kc -n $NS get restdefinitions; exit 1; }
 until_cmd 12 5 kc get crd $KM && pass "the KeycloakUserGroupMembership CRD is served" || { fail "CRD missing"; kc get crd | grep -i keycloak; exit 1; }
@@ -268,7 +270,7 @@ membership_events() { # membership_events OPERATION SINCE_MS USERNAME...  (count
 now_ms() { echo $(( $(date +%s) * 1000 )); }
 
 # fixtures: users, groups; /org-a/dev and /org-b/dev share the name "dev"
-for u in il-alice il-bob il-carol il-dave il-erin il-frank il-leaver il-stays il-denied-user; do [ "$(mk_user $u)" = 201 ] || fatal "cannot create user $u"; done
+for u in il-alice il-bob il-carol il-dave il-erin il-frank il-leaver il-stays il-denied-user il-vap-user il-ctl-user; do [ "$(mk_user $u)" = 201 ] || fatal "cannot create user $u"; done
 for g in org-a org-b il-flat tenants dup1 dup2; do [ "$(mk_group $g)" = 201 ] || fatal "cannot create group /$g"; done
 for g in "dev /org-a" "dev /org-b" "il-sub /tenants" "dup /dup1" "dup /dup2"; do set -- $g; [ "$(mk_group "$1" "$2")" = 201 ] || fatal "cannot create group $2/$1"; done
 [ -n "$(gid_by_path /org-a/dev)" ] && [ -n "$(gid_by_path /org-b/dev)" ] && [ "$(gid_by_path /org-a/dev)" != "$(gid_by_path /org-b/dev)" ] \
@@ -642,9 +644,66 @@ until_cmd 24 5 eval 'test -n "$(gm_field ns-denied ".status.conditions[?(@.type=
 SY=$(gm_field ns-denied '.status.conditions[?(@.type=="Synced")].message' il-denied)
 echo "$SY" | grep -q il-denied && pass "a GroupMembership in a namespace the KOG does not admit reports why: ${SY:0:200}" || fail "no admission message for il-denied: '$SY'"
 expect "$(gm_field ns-denied '.status.conditions[?(@.type=="Synced")].status' il-denied)" False "its Synced condition is False"
+expect "$(gm_field ns-denied '.status.conditions[?(@.type=="Admitted")].status' il-denied)" False "its Admitted condition is False"
+expect "$(gm_field ns-denied '.status.conditions[?(@.type=="Admitted")].reason' il-denied)" NotAdmitted "its Admitted reason is NotAdmitted"
+AM=$(gm_field ns-denied '.status.conditions[?(@.type=="Admitted")].message' il-denied)
+echo "$AM" | grep -q il-denied && pass "the Admitted message carries the API server's refusal verbatim: ${AM:0:240}" || fail "Admitted message lacks the refusal: '$AM'"
+expect "$(gm_phase ns-denied il-denied)" NotAdmitted "its phase is NotAdmitted"
+expect "$(gm_field ns-ok '.status.conditions[?(@.type=="Admitted")].status' il-members)" "" "(negative control) the GroupMembership in the admitted namespace has no Admitted=False"
 kog_gone ns-denied il-denied && pass "no KOG object exists in il-denied" || fail "a KOG object exists in il-denied"
 in_group il-denied-user /org-b/dev && fail "il-denied-user joined from a namespace the KOG does not admit" || pass "(negative control) il-denied-user is not in /org-b/dev"
 kc -n il-denied delete $GM ns-denied --wait=false >/dev/null; until_cmd 24 5 gm_gone ns-denied il-denied && pass "the refused GroupMembership can be deleted" || fail "ns-denied stuck"
+
+step "g2. a refusal by an admission policy of this test (not the KOG's): NotAdmitted shows, and clears once it is lifted"
+# il-vap is admitted by the KOG's own policy; a ValidatingAdmissionPolicy created here denies the kind there.
+kc apply -f - >/dev/null <<'YAML'
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: il-e2e-deny-membership
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["keycloak.ogen.krateo.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE"]
+        resources: ["keycloakusergroupmemberships"]
+  validations:
+    - expression: "false"
+      message: "il-e2e-deny-membership: this kind is not admitted here"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: il-e2e-deny-membership
+spec:
+  policyName: il-e2e-deny-membership
+  validationActions: ["Deny"]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: il-vap
+YAML
+gm_path_yaml vap-gm il-vap il-vap-user /org-b/dev | kc apply -f - >/dev/null
+gm_path_yaml vap-ctl il-members il-ctl-user /org-b/dev | kc apply -f - >/dev/null
+adm() { gm_field "$1" '.status.conditions[?(@.type=="Admitted")].'"$2" "$3"; }
+until_cmd 36 5 eval '[ "$(adm vap-gm status il-vap)" = False ]' && pass "il-vap: Admitted=False is stored (the runtime's Ready=Creating did not drop it)" || fail "il-vap: no stored Admitted=False: $(gm_field vap-gm .status.conditions il-vap)"
+expect "$(adm vap-gm reason il-vap)" NotAdmitted "il-vap: Admitted reason NotAdmitted"
+AM=$(adm vap-gm message il-vap)
+echo "$AM" | grep -qF "il-e2e-deny-membership: this kind is not admitted here" && pass "il-vap: the message carries the policy's own words: ${AM:0:260}" || fail "il-vap: message lacks the policy's words: '$AM'"
+expect "$(gm_phase vap-gm il-vap)" NotAdmitted "il-vap: phase NotAdmitted"
+kog_gone vap-gm il-vap && pass "il-vap: no KOG object" || fail "il-vap: a KOG object exists"
+in_group il-vap-user /org-b/dev && fail "il-vap-user joined while refused" || pass "(negative control) il-vap-user is not in /org-b/dev while refused"
+# the control, in the namespace the policy does not cover, never shows NotAdmitted and joins
+until_cmd 72 5 in_group il-ctl-user /org-b/dev && pass "control: the same GroupMembership in il-members joins: $(held il-ctl-user)" || fail "control did not join: $(held il-ctl-user)"
+[ "$(adm vap-ctl status il-members)" != False ] && pass "control: never Admitted=False" || fail "control shows Admitted=False"
+# lift the policy: it converges to Member and the condition clears
+kc delete validatingadmissionpolicybinding il-e2e-deny-membership >/dev/null
+until_cmd 72 5 in_group il-vap-user /org-b/dev && pass "binding deleted: il-vap-user joins /org-b/dev (self-heals with backoff): $(held il-vap-user)" || fail "il-vap-user did not join after the policy was lifted: $(held il-vap-user) $(gm_field vap-gm .status il-vap | cut -c1-300)"
+until_cmd 24 5 phase_is vap-gm Member il-vap && pass "il-vap: phase Member" || fail "il-vap: phase $(gm_phase vap-gm il-vap)"
+[ "$(adm vap-gm status il-vap)" != False ] && pass "il-vap: Admitted is no longer False ($(adm vap-gm status il-vap))" || fail "il-vap: Admitted still False"
+kc delete validatingadmissionpolicy il-e2e-deny-membership >/dev/null
 
 step "h. immutability and RBAC"
 out=$(kc -n $NS patch $GM il-alice-dev --type merge -p '{"spec":{"group":"/org-b/dev"}}' 2>&1); rc=$?

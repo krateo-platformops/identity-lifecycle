@@ -8,7 +8,6 @@ import (
 
 	plumbingevent "github.com/krateo-platformops/plumbing/kubeutil/event"
 	"github.com/krateo-platformops/plumbing/usernames"
-	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -109,7 +108,7 @@ func (e *external) join(ctx context.Context, cr *accessrequestv1alpha1.AccessReq
 		return true, e.persist(ctx, cr, func(st *accessrequestv1alpha1.AccessRequestStatus) { st.Group = want.Group })
 	}
 
-	if rc := gm.GetCondition(commonv1.TypeReady); rc.Reason == groupmembershipv1alpha1.ReasonNotAdmitted {
+	if rc := gm.GetCondition(groupmembershipv1alpha1.TypeAdmitted); rc.Status == metav1.ConditionFalse && rc.Reason == groupmembershipv1alpha1.ReasonNotAdmitted {
 		// The membership cannot even be requested: say why now, not after joinWait.
 		msg := fmt.Sprintf("GroupMembership %s is %s: the API server refused the object that adds the user to group %q (an admission policy that does not admit this namespace, missing RBAC, or validation); it is retried and no email is sent until it is admitted: %s",
 			key.Name, rc.Reason, want.Group, rc.Message)

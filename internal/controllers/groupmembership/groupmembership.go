@@ -265,6 +265,14 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 			cr.SetConditions(commonv1.Deleting())
 			return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: true}, nil
 		}
+		if cr.GetCondition(groupmembershipv1alpha1.TypeAdmitted).Status == metav1.ConditionFalse {
+			// The object exists: the API server admitted it.
+			cr.SetConditions(commonv1.Condition{
+				Type: groupmembershipv1alpha1.TypeAdmitted, Status: metav1.ConditionTrue,
+				LastTransitionTime: metav1.Now(), Reason: groupmembershipv1alpha1.ReasonAdmitted,
+				Message: "the API server admits the " + e.opts.KOGKind,
+			})
+		}
 		e.derive(ctx, cr, st, realm)
 		return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: true}, nil
 
@@ -372,16 +380,28 @@ func (e *external) Create(ctx context.Context, mg resource.Managed) error {
 			msg := fmt.Sprintf("the API server refused to create the %s %s/%s (an admission policy that does not admit this namespace, missing RBAC, or validation), so the membership is not requested; retried with backoff: %s",
 				e.opts.KOGKind, kog.GetNamespace(), kog.GetName(), err.Error())
 			cr.Status.Phase = groupmembershipv1alpha1.PhaseNotAdmitted
-			cr.SetConditions(notReady(groupmembershipv1alpha1.ReasonNotAdmitted, msg))
+			cr.SetConditions(commonv1.Condition{
+				Type: groupmembershipv1alpha1.TypeAdmitted, Status: metav1.ConditionFalse,
+				LastTransitionTime: metav1.Now(), Reason: groupmembershipv1alpha1.ReasonNotAdmitted, Message: msg,
+			})
 			e.rec.Event(cr, plumbingevent.Warning(reasonNotAdmitted, actionJoinGroup, errors.New(msg)))
 			// Persist it here: when Create fails, provider-runtime re-reads the object into
-			// the managed resource (UpdateCriticalAnnotations, api.go:45) before it writes
-			// the Synced condition, which drops whatever Create set only in memory.
+			// the managed resource (UpdateCriticalAnnotations, api.go:45), which drops what
+			// Create set only in memory, and then sets Ready=Creating (a Ready NotAdmitted
+			// would be replaced): hence its own condition type, Admitted, that the runtime
+			// never writes.
 			if uerr := e.kube.Status().Update(ctx, cr); uerr != nil {
 				e.log.Info("Cannot record NotAdmitted in the status", "error", uerr.Error())
 			}
 		}
 		return fmt.Errorf("cannot create the %s: %w", e.opts.KOGKind, err)
+	}
+	if cr.GetCondition(groupmembershipv1alpha1.TypeAdmitted).Status == metav1.ConditionFalse {
+		cr.SetConditions(commonv1.Condition{
+			Type: groupmembershipv1alpha1.TypeAdmitted, Status: metav1.ConditionTrue,
+			LastTransitionTime: metav1.Now(), Reason: groupmembershipv1alpha1.ReasonAdmitted,
+			Message: "the API server admits the " + e.opts.KOGKind,
+		})
 	}
 	if isMember(cr) {
 		// The user was a member already (the object is new, the membership is

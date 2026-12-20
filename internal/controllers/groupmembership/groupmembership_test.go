@@ -564,7 +564,7 @@ func (r *captureRecorder) Event(_ runtime.Object, e plumbingevent.Event) {
 const denial = `namespace "tenant-x" is not admitted for this kind`
 
 // A create the API server refuses at admission (Forbidden, or Invalid) is
-// NotAdmitted: phase and Ready carry the server's words verbatim, one Warning
+// NotAdmitted: phase and the Admitted condition carry the server's words verbatim, one Warning
 // event is raised, and the error is returned (retried with backoff). Controls:
 // other errors are not NotAdmitted; once the create succeeds, a fresh
 // observation is no longer NotAdmitted.
@@ -603,8 +603,8 @@ func TestCreateRefusedByAdmissionIsNotAdmitted(t *testing.T) {
 			if err == nil {
 				t.Fatal("a refused create must return its error so the reconciler retries")
 			}
-			c := cr.GetCondition(commonv1.TypeReady)
-			if got := c.Reason == groupmembershipv1alpha1.ReasonNotAdmitted; got != tc.want {
+			c := cr.GetCondition(groupmembershipv1alpha1.TypeAdmitted)
+			if got := c.Status == metav1.ConditionFalse && c.Reason == groupmembershipv1alpha1.ReasonNotAdmitted; got != tc.want {
 				t.Fatalf("NotAdmitted = %v, want %v (%+v)", got, tc.want, c)
 			}
 			if tc.want {
@@ -614,14 +614,27 @@ func TestCreateRefusedByAdmissionIsNotAdmitted(t *testing.T) {
 			} else if rec.warnings != 0 || cr.Status.Phase == groupmembershipv1alpha1.PhaseNotAdmitted {
 				t.Fatalf("not an admission refusal: got phase %q, warnings=%d", cr.Status.Phase, rec.warnings)
 			}
-			// provider-runtime re-reads the object after a failed create (UpdateCriticalAnnotations
-			// does a Get into it), so what Create set only in memory is lost: it must be stored.
+			// Do exactly what provider-runtime does after a failed create: re-read the object
+			// into the managed resource (UpdateCriticalAnnotations, api.go:45), set
+			// Creating (Ready) and ReconcileError (Synced), and write the status.
+			rt := &groupmembershipv1alpha1.GroupMembership{}
+			if err := kube.Get(context.Background(), client.ObjectKeyFromObject(cr), rt); err != nil {
+				t.Fatal(err)
+			}
+			rt.SetConditions(commonv1.Creating(), commonv1.ReconcileError(err))
+			if err := kube.Status().Update(context.Background(), rt); err != nil {
+				t.Fatal(err)
+			}
 			stored := &groupmembershipv1alpha1.GroupMembership{}
 			if err := kube.Get(context.Background(), client.ObjectKeyFromObject(cr), stored); err != nil {
 				t.Fatal(err)
 			}
-			if got := stored.GetCondition(commonv1.TypeReady).Reason == groupmembershipv1alpha1.ReasonNotAdmitted; got != tc.want {
-				t.Fatalf("stored NotAdmitted = %v, want %v", got, tc.want)
+			sc := stored.GetCondition(groupmembershipv1alpha1.TypeAdmitted)
+			if got := sc.Status == metav1.ConditionFalse && sc.Reason == groupmembershipv1alpha1.ReasonNotAdmitted; got != tc.want {
+				t.Fatalf("stored NotAdmitted = %v, want %v (%+v)", got, tc.want, sc)
+			}
+			if tc.want && !strings.Contains(sc.Message, denial) {
+				t.Fatalf("stored message must carry the denial verbatim: %q", sc.Message)
 			}
 			if got := stored.Status.Phase == groupmembershipv1alpha1.PhaseNotAdmitted; got != tc.want {
 				t.Fatalf("stored phase NotAdmitted = %v, want %v", got, tc.want)
@@ -632,7 +645,7 @@ func TestCreateRefusedByAdmissionIsNotAdmitted(t *testing.T) {
 				t.Fatal(err)
 			}
 			observe(t, e, cr)
-			if c := cr.GetCondition(commonv1.TypeReady); c.Reason == groupmembershipv1alpha1.ReasonNotAdmitted {
+			if c := cr.GetCondition(groupmembershipv1alpha1.TypeAdmitted); c.Status == metav1.ConditionFalse {
 				t.Fatalf("a success must clear NotAdmitted: %+v", c)
 			}
 			if cr.Status.Phase == groupmembershipv1alpha1.PhaseNotAdmitted {

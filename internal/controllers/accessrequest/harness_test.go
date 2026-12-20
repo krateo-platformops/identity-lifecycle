@@ -178,7 +178,7 @@ func (h *harness) gmController(ctx context.Context, c client.Client, gm *groupme
 	gm.Status.Member = &member
 	if phase == groupmembershipv1alpha1.PhaseNotAdmitted {
 		gm.SetConditions(commonv1.Condition{
-			Type: commonv1.TypeReady, Status: metav1.ConditionFalse,
+			Type: groupmembershipv1alpha1.TypeAdmitted, Status: metav1.ConditionFalse,
 			Reason: groupmembershipv1alpha1.ReasonNotAdmitted, Message: "admission denied: namespace not admitted",
 		})
 	}

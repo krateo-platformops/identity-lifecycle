@@ -31,7 +31,7 @@ controller:
 # NAMESPACES: keycloak-config-kog >= 0.22.0 admits a KOG object only in its release namespace,
 # admission.allowedNamespaces and the namespaces matching admission.namespaceSelector. Every namespace
 # a GroupMembership lives in must be one of them, or the create is refused (the GroupMembership then
-# reports phase NotAdmitted, Ready=False reason NotAdmitted with the API server's refusal, and a Warning
+# reports phase NotAdmitted, an Admitted=False condition (reason NotAdmitted) with the API server's refusal, and a Warning
 # event, and retries with backoff; a Forbidden may equally be missing RBAC, an Invalid a validation error; an AccessRequest waiting on it reports GroupMembershipNotAdmitted). The realm chart's users[].groups GroupMemberships live in the realm
 # release namespace.
 groupMemberships:
