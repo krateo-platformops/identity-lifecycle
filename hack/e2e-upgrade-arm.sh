@@ -363,6 +363,9 @@ named "accessrequests spec.rejectReason" $AR_CRD '["properties","spec","properti
 named "accessrequests status.rejectReason" $AR_CRD '["properties","status","properties","rejectReason"]' '{"type":"string"}'
 named "accessrequests status.conflict" $AR_CRD '["properties","status","properties","conflict"]' \
   '{"properties":{"attempts":{"format":"int64","type":"integer"},"exhaustedAt":{"format":"date-time","type":"string"},"maxAttempts":{"format":"int64","type":"integer"},"nextAttemptAt":{"format":"date-time","type":"string"}},"type":"object"}'
+# the retention of decided requests: where the audit trail confirmed the decision (written only with accessRequest.retention.afterDecision)
+named "accessrequests status.audit" $AR_CRD '["properties","status","properties","audit"]' \
+  '{"properties":{"decisionRecordedAt":{"format":"date-time","type":"string"},"recordedDecidedAt":{"format":"date-time","type":"string"}},"type":"object"}'
 # userlifecycles: foreground deletion of a user's bindings; the collision guard on the hashed label form
 named "userlifecycles status.pendingDependentDeletions" $UL_CRD '["properties","status","properties","pendingDependentDeletions"]' '{"type":"integer"}'
 named "userlifecycles status.skippedForeignMatches" $UL_CRD '["properties","status","properties","skippedForeignMatches"]' '{"type":"integer"}'
