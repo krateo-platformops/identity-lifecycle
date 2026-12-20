@@ -2,6 +2,7 @@ package groupmembership
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -20,7 +21,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -547,5 +550,79 @@ func TestDeletedGroupMembershipWithoutObjectNeverCreatesOne(t *testing.T) {
 	live := newGroupMembership("http://unused")
 	if obs := observe(t, e2, live); obs.ResourceExists {
 		t.Fatal("control: a live one with no object asks for it to be created")
+	}
+}
+
+type captureRecorder struct{ warnings int }
+
+func (r *captureRecorder) Event(_ runtime.Object, e plumbingevent.Event) {
+	if e.Type == plumbingevent.TypeWarning && e.Reason == reasonNotAdmitted {
+		r.warnings++
+	}
+}
+
+const denial = `namespace "tenant-x" is not admitted for this kind`
+
+// A create the API server refuses at admission (Forbidden, or Invalid) is
+// NotAdmitted: phase and Ready carry the server's words verbatim, one Warning
+// event is raised, and the error is returned (retried with backoff). Controls:
+// other errors are not NotAdmitted; once the create succeeds, a fresh
+// observation is no longer NotAdmitted.
+func TestCreateRefusedByAdmissionIsNotAdmitted(t *testing.T) {
+	gr := schema.GroupResource{Group: "keycloak.ogen.krateo.io", Resource: "keycloakusergroupmemberships"}
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"forbidden", kerrors.NewForbidden(gr, "x", errors.New(denial)), true},
+		{"invalid", kerrors.NewInvalid(schema.GroupKind{Group: gr.Group, Kind: "K"}, "x", field.ErrorList{field.Forbidden(field.NewPath("metadata", "namespace"), denial)}), true},
+		{"server timeout (control)", kerrors.NewServerTimeout(gr, "create", 1), false},
+		{"plain error (control)", errors.New("boom"), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, kube, e := newExternal(t)
+			rec := &captureRecorder{}
+			e.rec = rec
+			var refuse = tc.err
+			e.kube = interceptor.NewClient(kube.(client.WithWatch), interceptor.Funcs{
+				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if refuse != nil {
+						return refuse
+					}
+					return c.Create(ctx, obj, opts...)
+				},
+			})
+			cr := newGroupMembership("http://unused")
+			observe(t, e, cr)
+			err := e.Create(context.Background(), cr)
+			if err == nil {
+				t.Fatal("a refused create must return its error so the reconciler retries")
+			}
+			c := cr.GetCondition(commonv1.TypeReady)
+			if got := c.Reason == groupmembershipv1alpha1.ReasonNotAdmitted; got != tc.want {
+				t.Fatalf("NotAdmitted = %v, want %v (%+v)", got, tc.want, c)
+			}
+			if tc.want {
+				if cr.Status.Phase != groupmembershipv1alpha1.PhaseNotAdmitted || !strings.Contains(c.Message, denial) || rec.warnings != 1 {
+					t.Fatalf("want phase NotAdmitted, the denial verbatim, one Warning: %q %q warnings=%d", cr.Status.Phase, c.Message, rec.warnings)
+				}
+			} else if rec.warnings != 0 || cr.Status.Phase == groupmembershipv1alpha1.PhaseNotAdmitted {
+				t.Fatalf("not an admission refusal: got phase %q, warnings=%d", cr.Status.Phase, rec.warnings)
+			}
+			// Admitted since: the create succeeds and the next observation clears it.
+			refuse = nil
+			if err := e.Create(context.Background(), cr); err != nil {
+				t.Fatal(err)
+			}
+			observe(t, e, cr)
+			if c := cr.GetCondition(commonv1.TypeReady); c.Reason == groupmembershipv1alpha1.ReasonNotAdmitted {
+				t.Fatalf("a success must clear NotAdmitted: %+v", c)
+			}
+			if cr.Status.Phase == groupmembershipv1alpha1.PhaseNotAdmitted {
+				t.Fatalf("phase still NotAdmitted after success")
+			}
+		})
 	}
 }

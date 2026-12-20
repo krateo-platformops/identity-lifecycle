@@ -8,6 +8,7 @@ import (
 
 	plumbingevent "github.com/krateo-platformops/plumbing/kubeutil/event"
 	"github.com/krateo-platformops/plumbing/usernames"
+	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -42,6 +43,8 @@ const (
 	reasonGroupMembershipCreated plumbingevent.Reason = "GroupMembershipCreated"
 	reasonGroupMembershipWaiting plumbingevent.Reason = "GroupMembershipNotMember"
 	reasonGroupMembershipClash   plumbingevent.Reason = "GroupMembershipConflict"
+
+	reasonGroupMembershipNotAdmitted plumbingevent.Reason = "GroupMembershipNotAdmitted"
 )
 
 // joinName is the name of the GroupMembership of a request: deterministic, so
@@ -104,6 +107,15 @@ func (e *external) join(ctx context.Context, cr *accessrequestv1alpha1.AccessReq
 
 	if m := gm.Status.Member; m != nil && *m && gm.Status.Phase == groupmembershipv1alpha1.PhaseMember {
 		return true, e.persist(ctx, cr, func(st *accessrequestv1alpha1.AccessRequestStatus) { st.Group = want.Group })
+	}
+
+	if rc := gm.GetCondition(commonv1.TypeReady); rc.Reason == groupmembershipv1alpha1.ReasonNotAdmitted {
+		// The membership cannot even be requested: say why now, not after joinWait.
+		msg := fmt.Sprintf("GroupMembership %s is %s: the API server refuses the object that adds the user to group %q (is namespace %q admitted by the KOG's admission policy?); it is retried and no email is sent until it is admitted. GroupMembership says: %s",
+			key.Name, rc.Reason, want.Group, cr.Namespace, rc.Message)
+		cr.SetConditions(notReady(accessrequestv1alpha1.ReasonGroupMembershipNotAdmitted, msg))
+		e.rec.Event(cr, plumbingevent.Warning(reasonGroupMembershipNotAdmitted, actionJoinGroup, errors.New(msg)))
+		return false, nil
 	}
 
 	phase := gm.Status.Phase

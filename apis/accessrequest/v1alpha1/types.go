@@ -140,6 +140,10 @@ const (
 	// request's name exists with another membership; it is not overwritten.
 	ReasonGroupMembershipPending  prv1.ConditionReason = "GroupMembershipPending"
 	ReasonGroupMembershipConflict prv1.ConditionReason = "GroupMembershipConflict"
+	// ReasonGroupMembershipNotAdmitted: the GroupMembership is NotAdmitted: the API server refuses
+	// the KeycloakUserGroupMembership it needs (e.g. the namespace is not admitted by the KOG's
+	// admission policy). The request keeps waiting and no email is sent until it is admitted.
+	ReasonGroupMembershipNotAdmitted prv1.ConditionReason = "GroupMembershipNotAdmitted"
 	// ReasonConflictRetriesExhausted: the username stayed taken through every
 	// backed-off re-check (status.conflict.attempts = maxAttempts). The
 	// message carries the last cause. The regular poll still re-checks, and

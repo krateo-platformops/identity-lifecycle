@@ -47,6 +47,8 @@ var errNotGroupMembership = errors.New("managed resource is not a GroupMembershi
 const (
 	reasonGroupJoined plumbingevent.Reason = "IdentityProviderGroupJoined"
 	reasonGroupLeft   plumbingevent.Reason = "IdentityProviderGroupLeft"
+	// reasonNotAdmitted: the API server refused to create the KOG object.
+	reasonNotAdmitted plumbingevent.Reason = "KOGObjectNotAdmitted"
 
 	actionJoinGroup  plumbingevent.Action = "JoinGroup"
 	actionLeaveGroup plumbingevent.Action = "LeaveGroup"
@@ -361,6 +363,17 @@ func (e *external) Create(ctx context.Context, mg resource.Managed) error {
 			return nil // created since Observe: the next observation reads it
 		}
 		e.emitKOG(ctx, cr, kog, auditActionJoinGroup, "create", "POST", err)
+		if isNotAdmitted(err) {
+			// The API server's admission refused the object (Forbidden, or Invalid):
+			// say so on Ready, with its answer verbatim, and on an event. The error
+			// is still returned, so the reconciler retries with backoff and the
+			// condition clears when the object is admitted.
+			msg := fmt.Sprintf("the API server refused to create the %s %s/%s, so the membership is not requested; retried with backoff: %s",
+				e.opts.KOGKind, kog.GetNamespace(), kog.GetName(), err.Error())
+			cr.Status.Phase = groupmembershipv1alpha1.PhaseNotAdmitted
+			cr.SetConditions(notReady(groupmembershipv1alpha1.ReasonNotAdmitted, msg))
+			e.rec.Event(cr, plumbingevent.Warning(reasonNotAdmitted, actionJoinGroup, errors.New(msg)))
+		}
 		return fmt.Errorf("cannot create the %s: %w", e.opts.KOGKind, err)
 	}
 	if isMember(cr) {
@@ -434,6 +447,10 @@ func (e *external) Delete(ctx context.Context, mg resource.Managed) error {
 	e.emitKOG(ctx, cr, kog, auditActionLeaveGroup, "delete", "DELETE", nil)
 	return nil
 }
+
+// isNotAdmitted: the API server refused the object itself, as admission
+// (a ValidatingAdmissionPolicy, a webhook) or validation does: Forbidden or Invalid.
+func isNotAdmitted(err error) bool { return kerrors.IsForbidden(err) || kerrors.IsInvalid(err) }
 
 func notReady(reason commonv1.ConditionReason, msg string) commonv1.Condition {
 	return commonv1.Condition{

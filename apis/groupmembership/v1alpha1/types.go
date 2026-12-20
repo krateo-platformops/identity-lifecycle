@@ -24,6 +24,13 @@ const (
 	// realm yet (it may be created by another component). Not an error:
 	// every poll retries.
 	PhaseWaitingForGroup = "WaitingForGroup"
+
+	// PhaseNotAdmitted: the API server refused to create the
+	// KeycloakUserGroupMembership (Forbidden or Invalid on the create, e.g. an
+	// admission policy that does not admit the kind in this namespace). The
+	// refusal is in the Ready condition, verbatim. It is retried with backoff
+	// and clears when the object is admitted.
+	PhaseNotAdmitted = "NotAdmitted"
 )
 
 // Reasons of the Ready condition, next to the provider-runtime ones
@@ -33,6 +40,9 @@ const (
 	ReasonUserNotFound  prv1.ConditionReason = "UserNotFound"
 	ReasonGroupNotFound prv1.ConditionReason = "GroupNotFound"
 	ReasonNotMember     prv1.ConditionReason = "NotMember"
+	// ReasonNotAdmitted: the API server refused the create of the
+	// KeycloakUserGroupMembership; the message carries its answer verbatim.
+	ReasonNotAdmitted prv1.ConditionReason = "NotAdmitted"
 )
 
 // GroupMembershipIdentityProvider names the realm of the membership and, for a
@@ -104,7 +114,7 @@ type GroupMembershipSpec struct {
 type GroupMembershipStatus struct {
 	prv1.ConditionedStatus `json:",inline"`
 
-	// Phase: observed phase (Member, Pending, WaitingForUser, WaitingForGroup).
+	// Phase: observed phase (Member, Pending, WaitingForUser, WaitingForGroup, NotAdmitted).
 	Phase string `json:"phase,omitempty"`
 
 	// GroupPath: the path of the group the membership is for: spec.group when

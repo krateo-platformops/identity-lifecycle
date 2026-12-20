@@ -222,7 +222,7 @@ spec:
                 type: boolean
               phase:
                 description: 'Phase: observed phase (Member, Pending, WaitingForUser,
-                  WaitingForGroup).'
+                  WaitingForGroup, NotAdmitted).'
                 type: string
               userId:
                 description: 'UserID: the identity-provider id the username resolved
