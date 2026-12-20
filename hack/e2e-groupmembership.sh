@@ -40,6 +40,7 @@ UPGRADE_FROM=${UPGRADE_FROM:-}
 OASGENV=${OASGEN_VERSION:-1.15.0} AUTHNV=${AUTHN_VERSION:-0.61.0} SNOWV=${SNOWPLOW_VERSION:-1.12.90} KCCHARTV=${KC_CHART_VERSION:-0.4.2}
 OTEL_IMAGE=${OTEL_IMAGE:-ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.166.0}
 HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/audit-lines.sh"
 ROOT=$(cd "$HERE/.." && pwd)
 OUT=$(mkdir -p "${OUT:-./out}" && cd "${OUT:-./out}" && pwd)
 W=$(mktemp -d)
@@ -370,7 +371,7 @@ spec:
 EOF
 kc -n otel-sink rollout status deploy/otel --timeout=300s >/dev/null && pass "OTLP collector up" || { fail "OTLP collector"; kc -n otel-sink describe pods | tail -20; exit 1; }
 audit_records() { # every audit record received, as {a: attributes, body}
-  kc -n otel-sink exec deploy/otel -c reader -- cat /data/logs.json 2>/dev/null | jq -s '[.[] | .resourceLogs[]? | .scopeLogs[]? | .logRecords[]?
+  kc -n otel-sink exec deploy/otel -c reader -- cat /data/logs.json 2>/dev/null | audit_lines | jq -s '[.[] | .resourceLogs[]? | .scopeLogs[]? | .logRecords[]?
     | {a: ((.attributes // []) | map({(.key): (.value | to_entries[0].value)}) | add // {}), body: (.body.stringValue // "")}]'
 }
 await_record() { # await_record ACTION USERNAME: wait for the first audit record of the action for the user

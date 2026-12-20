@@ -34,6 +34,7 @@ PF_PORT=18091
 # The release that predates status.accountDisabledAt: a UserLifecycle it deactivated is upgraded below.
 PRIOR_VERSION="${PRIOR_VERSION:-0.16.0}"
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+. "$ROOT/hack/audit-lines.sh"
 W="$(mktemp -d)"
 export HELM_CONFIG_HOME="$W/helm/config" HELM_CACHE_HOME="$W/helm/cache" HELM_DATA_HOME="$W/helm/data"
 PF=""; trap '[ -n "$PF" ] && kill $PF 2>/dev/null; rm -rf "$W"' EXIT
@@ -276,7 +277,7 @@ disabledAt() { kubectl get userlifecycle "$1" -o jsonpath='{.status.accountDisab
 setstate() { kubectl patch userlifecycle "$1" --type merge -p "{\"spec\":{\"state\":\"$2\"}}" >/dev/null; }
 ev_count() { kubectl get events -A --field-selector "involvedObject.kind=UserLifecycle,involvedObject.name=$1" -o jsonpath='{range .items[*]}{.reason}{"\n"}{end}' 2>/dev/null | grep -cx "$2" | tr -d ' '; }
 audit_records() {
-  kubectl -n idp exec deploy/otel -c reader -- cat /data/logs.json 2>/dev/null | jq -s '[.[] | .resourceLogs[]? | .scopeLogs[]? | .logRecords[]?
+  kubectl -n idp exec deploy/otel -c reader -- cat /data/logs.json 2>/dev/null | audit_lines | jq -s '[.[] | .resourceLogs[]? | .scopeLogs[]? | .logRecords[]?
     | {a: ((.attributes // []) | map({(.key): (.value | to_entries[0].value)}) | add // {}), body: (.body.stringValue // "")}]'
 }
 nrec() { audit_records | jq --arg act "$1" --arg u "$2" '[.[] | select(.a["krateo.action"] == $act and .a["krateo.audit.affected_user.name"] == $u)] | length'; }
