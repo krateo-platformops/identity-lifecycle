@@ -25,6 +25,7 @@
 # Secrets are generated per run, live only in variables and in the kind cluster, and are
 # never printed.
 set -uo pipefail
+. "$(cd "$(dirname "$0")" && pwd)/audit-lines.sh"
 VERSION="${1:?chart version}"
 : "${KUBECONFIG:?point KUBECONFIG at a disposable kind cluster}"
 # Overridable: run it with the Keycloak version the target environment runs.
@@ -289,7 +290,7 @@ expect "$(printf '%s\n' "$EV" | grep -c luigi)" "0" "no audit event names the co
 # each record to {trace id, attributes by key, raw text}. Only keys and non-sensitive values are
 # printed: no tokens, no emails.
 audit_records() {
-  kubectl -n idp exec deploy/otel -c reader -- cat /data/logs.json 2>/dev/null | jq -s '[.[] | .resourceLogs[]? | .scopeLogs[]? | .logRecords[]?
+  kubectl -n idp exec deploy/otel -c reader -- cat /data/logs.json 2>/dev/null | audit_lines | jq -s '[.[] | .resourceLogs[]? | .scopeLogs[]? | .logRecords[]?
     | {t: (.traceId // ""), en: (.eventName // ""), raw: tostring, a: ((.attributes // []) | map({(.key): (.value | to_entries[0].value)}) | add // {})}]'
 }
 AUD="[]"
@@ -305,7 +306,7 @@ expect "$(printf '%s' "$AUD" | jq -r '[.[] | select(.a["krateo.audit.affected_us
   "deactivate.user revoke.binding revoke.identity session.logout" "OTLP: the four actions (deactivate.user, session.logout, revoke.binding, revoke.identity), one each"
 # The resource the records are emitted under (the audit store's service name), and each record's
 # attributes with their values (none is a secret: names, verbs, outcome, object references).
-SVC="$(kubectl -n idp exec deploy/otel -c reader -- cat /data/logs.json 2>/dev/null | jq -rs '[.[] | .resourceLogs[]? | .resource.attributes[]? | select(.key == "service.name") | .value.stringValue] | unique | join(",")')"
+SVC="$(kubectl -n idp exec deploy/otel -c reader -- cat /data/logs.json 2>/dev/null | audit_lines | jq -rs '[.[] | .resourceLogs[]? | .resource.attributes[]? | select(.key == "service.name") | .value.stringValue] | unique | join(",")')"
 expect "$SVC" "krateo-identity-lifecycle" "OTLP: resource service.name"
 printf '%s' "$AUD" | jq -r '.[] | "  " + (.a["krateo.action"]) + ": " + (.a | del(.["krateo.action"]) | to_entries | map("\(.key)=\(.value)") | join(" "))'
 # The pipeline keeps a record only when its log-record attribute event.name is exactly "audit"

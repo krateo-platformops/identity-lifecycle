@@ -39,6 +39,7 @@ READER_IMAGE="${READER_IMAGE:-busybox:1.37}"
 RETENTION=2m; RET_S=120   # the window of the arm: short, so CI can wait it out
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+. "$ROOT/hack/audit-lines.sh"
 NS=krateo-access-requests
 KS=krateo-system
 W="$(mktemp -d)"
@@ -331,7 +332,7 @@ kubectl -n "$NS" delete accessrequest probe --wait=false >/dev/null 2>&1
 # before the sink was broken, and the live file). Only keys, actions and request names are read.
 audit_all() {
   { cat "$W"/audit-snap-*.json 2>/dev/null; kubectl -n "$KS" exec deploy/otel -c reader -- cat /data/logs.json 2>/dev/null; } \
-  | jq -s '[.[] | .resourceLogs[]? | .scopeLogs[]? | .logRecords[]?
+  | audit_lines | jq -s '[.[] | .resourceLogs[]? | .scopeLogs[]? | .logRecords[]?
       | {ts: (.timeUnixNano // "0"), raw: tostring, a: ((.attributes // []) | map({(.key): (.value | to_entries[0].value)}) | add // {})}] | unique_by(.raw)'
 }
 rec_count() { # rec_count <request> <action>
@@ -350,7 +351,7 @@ rec_actor() { # the user.name of the first record of the action for the request
 rec_ts() { # rec_ts <request> <action>: the earliest timestamp (ns)
   audit_all | jq -r --arg n "$1" --arg a "$2" '[.[] | select(.a["krateo.audit.cause_ref.name"] == $n and .a["krateo.action"] == $a) | .ts | tonumber / 1000000 | floor] | min // 0 | tostring'
 }
-snap_audit() { kubectl -n "$KS" exec deploy/otel -c reader -- cat /data/logs.json > "$W/audit-snap-$1.json" 2>/dev/null || true; }
+snap_audit() { kubectl -n "$KS" exec deploy/otel -c reader -- cat /data/logs.json 2>/dev/null | audit_lines > "$W/audit-snap-$1.json" || true; }  # only complete lines are kept
 # a record is delivered at least once (a lost acknowledgement re-emits it)
 atleast1() { if [ "${1:-0}" -ge 1 ] 2>/dev/null; then pass "$2"; else fail "$2 (got '${1:-}')"; fi; }
 uid_of() { case "$1" in ar-app) echo "$APP_UID";; ar-rej) echo "$REJ_UID";; esac; }
