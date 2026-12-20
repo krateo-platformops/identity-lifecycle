@@ -33,6 +33,7 @@ READER_IMAGE="${READER_IMAGE:-busybox:1.37}"
 RETENTION=3m; RET_S=180   # the window of the arm: short, so CI can wait it out
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+. "$ROOT/hack/audit-lines.sh"
 NS=krateo-access-requests
 KS=krateo-system
 W="$(mktemp -d)"
@@ -439,7 +440,7 @@ kubectl -n "$NS" delete accessrequest probe --wait=false >/dev/null 2>&1
 # The audit trail the controller kept (every AuditEvent LogRecord the collector received) and the HubSpot stand-in's log.
 audit_all() {
   kubectl -n "$KS" exec deploy/otel -c reader -- cat /data/logs.json 2>/dev/null \
-  | jq -s '[.[] | .resourceLogs[]? | .scopeLogs[]? | .logRecords[]?
+  | audit_lines | jq -s '[.[] | .resourceLogs[]? | .scopeLogs[]? | .logRecords[]?
       | {ts: (.timeUnixNano // "0"), raw: tostring, a: ((.attributes // []) | map({(.key): (.value | to_entries[0].value)}) | add // {})}] | unique_by(.raw)'
 }
 uid_rec_count() { # uid_rec_count <uid> <action>
