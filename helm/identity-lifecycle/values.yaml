@@ -283,7 +283,14 @@ accessRequest:
   # request still being provisioned is kept until it has settled. A request decided before this
   # was turned on gets its decision recorded on the first pass and is deleted afterwards, never
   # without that. The acceptance is the endpoint's answer, not proof that a store behind it has
-  # committed the record. HubSpot's copy of a request is not touched: its retention is HubSpot's.
+  # committed the record. The HubSpot copy is part of it: with accessRequest.hubspot.enabled, retention
+  # is REQUIRED (the render refuses hubspot.enabled without it), and at the window the controller
+  # cleans up the contact BEFORE the request is deleted (the request holds the only link to it): a
+  # contact this request's own form submission created (createdate not before the submission) and
+  # that is not subscribed to newsletterSubscriptionTypeId is ARCHIVED (HubSpot's recycle bin,
+  # restorable 90 days; not the GDPR purge); any other contact (existing before, or subscribed) is
+  # kept and its krateo_demo_* properties are cleared. HubSpot down: the request is kept
+  # (RetentionBlocked, reason HubSpotCleanupPending) and the cleanup retried on a doubling backoff.
   retention:
     afterDecision: ""
   # The controller's mail sender for the confirmation. xoauth2: Microsoft 365 SMTP AUTH XOAUTH2
@@ -349,6 +356,20 @@ accessRequest:
     tokenSecretRef:
       name: hubspot-private-app
       key: token
+    # The token Secret declared with the External Secrets Operator instead of created by hand. Off:
+    # tokenSecretRef names an existing Secret (today's behaviour). On: the chart renders an
+    # external-secrets.io/v1 ExternalSecret in the release namespace whose target is
+    # tokenSecretRef.name, with the value written under tokenSecretRef.key, read from remoteKey in
+    # the store. Needs hubspot.enabled, storeRef.name and remoteKey. The token needs the scopes
+    # crm.objects.contacts.read and crm.objects.contacts.write (find, update, archive) and
+    # communication preferences read (the newsletter subscription check): see the README.
+    externalSecret:
+      enabled: false
+      storeRef:
+        kind: ClusterSecretStore   # SecretStore | ClusterSecretStore
+        name: ""                   # required when enabled
+      remoteKey: ""                # required when enabled
+      refreshInterval: 1h
   # The public intake: its own Deployment and ServiceAccount, allowed only to create
   # submissions and confirmations in `namespace`.
   intake:

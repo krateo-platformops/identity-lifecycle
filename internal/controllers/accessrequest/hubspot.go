@@ -15,6 +15,7 @@ import (
 	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/hubspot"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
+	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
 )
 
 // The HubSpot copy. Krateo is the source of truth: HubSpot gets
@@ -49,6 +50,10 @@ func (e *external) hubspotNext(cr *accessrequestv1alpha1.AccessRequest) (hubspot
 	hs := cr.Status.HubSpot
 	if hs == nil {
 		hs = &accessrequestv1alpha1.HubSpotStatus{}
+	}
+	if hs.RetentionDoneAt != nil {
+		// The copy was cleaned up by retention: nothing is written to HubSpot for this request again.
+		return hubspotNone, ""
 	}
 	if cr.Spec.Source == accessrequestv1alpha1.SourcePortal && hs.FormSubmittedAt == nil {
 		return hubspotForm, ""
@@ -187,13 +192,17 @@ func (e *external) hubspotWrite(ctx context.Context, cr *accessrequestv1alpha1.A
 // hubspotToken reads the private-app token from its mounted file. Its value
 // is returned to the caller only; errors name the file, never the value.
 func (e *external) hubspotToken(context.Context) (string, error) {
-	if e.opts.HubSpot == nil {
+	return readHubSpotToken(e.opts.HubSpot)
+}
+
+func readHubSpotToken(o *option.HubSpotOptions) (string, error) {
+	if o == nil {
 		return "", errors.New("hubspot: not configured")
 	}
-	raw, err := os.ReadFile(e.opts.HubSpot.TokenFile)
+	raw, err := os.ReadFile(o.TokenFile)
 	tok := strings.TrimSpace(string(raw))
 	if err != nil || tok == "" {
-		return "", fmt.Errorf("hubspot: the private-app token file %s is unreadable or empty", e.opts.HubSpot.TokenFile)
+		return "", fmt.Errorf("hubspot: the private-app token file %s is unreadable or empty", o.TokenFile)
 	}
 	return tok, nil
 }

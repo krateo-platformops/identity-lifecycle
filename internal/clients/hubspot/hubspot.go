@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -88,12 +89,32 @@ type ContactRef struct {
 	Email string
 }
 
+// A Contact is what the cleanup needs to know of a contact.
+type Contact struct {
+	ID string
+	// CreatedAt is HubSpot's createdate; the zero time when it is absent or unreadable.
+	CreatedAt time.Time
+}
+
+// ClearedProperties are the contact properties the controller writes, so the ones a cleanup
+// that keeps the contact empties.
+var ClearedProperties = []string{PropertyAccess, PropertyDecidedAt, PropertyUsername, PropertyUseCase}
+
 // A Gateway is what the controller needs of HubSpot.
 type Gateway interface {
 	// SubmitForm submits the request to the configured form. Done only on 200.
 	SubmitForm(ctx context.Context, s Submission) (Write, error)
 	// UpdateContact sets the properties on the contact. Done only on 200.
 	UpdateContact(ctx context.Context, token string, ref ContactRef, props map[string]string) (Write, error)
+	// FindContact reads a contact (its id and creation time), by id or by email; nil when HubSpot
+	// has none (404).
+	FindContact(ctx context.Context, token string, ref ContactRef) (*Contact, Write, error)
+	// Subscribed reports whether the email holds the subscription type (SUBSCRIBED) in HubSpot's
+	// Communication Preferences. No status record for the email (404) is not subscribed.
+	Subscribed(ctx context.Context, token, email string, subscriptionTypeID int64) (bool, Write, error)
+	// ArchiveContact archives the contact by id: HubSpot's normal archive (the recycle bin,
+	// restorable for 90 days), never the GDPR purge. A contact already gone is done.
+	ArchiveContact(ctx context.Context, token, id string) (Write, error)
 	// FormsAddress and APIAddress are the endpoints, for the audit records.
 	FormsAddress() string
 	APIAddress() string
@@ -254,4 +275,125 @@ func (c *Client) send(ctx context.Context, method, uri, token string, body []byt
 		return w, fmt.Errorf("hubspot: %s: unexpected status %d", what, res.StatusCode)
 	}
 	return w, nil
+}
+
+// FindContact implements Gateway.
+//
+//	GET {api}/crm/v3/objects/contacts/{id}?properties=createdate                   -> 200 | 404
+//	GET {api}/crm/v3/objects/contacts/{email}?idProperty=email&properties=createdate
+func (c *Client) FindContact(ctx context.Context, token string, ref ContactRef) (*Contact, Write, error) {
+	if token == "" {
+		return nil, Write{}, errors.New("hubspot: no private-app token")
+	}
+	var uri string
+	switch {
+	case ref.ID != "":
+		uri = fmt.Sprintf("%s/crm/v3/objects/contacts/%s?properties=createdate", c.cfg.APIBaseURL, url.PathEscape(ref.ID))
+	case ref.Email != "":
+		uri = fmt.Sprintf("%s/crm/v3/objects/contacts/%s?idProperty=email&properties=createdate", c.cfg.APIBaseURL, url.PathEscape(ref.Email))
+	default:
+		return nil, Write{}, errors.New("hubspot: no contact id or email")
+	}
+	w, body, err := c.get(ctx, uri, token, "find contact", http.StatusOK, http.StatusNotFound)
+	if err != nil {
+		return nil, w, err
+	}
+	if w.Status == http.StatusNotFound {
+		return nil, w, nil
+	}
+	var out struct {
+		ID         string `json:"id"`
+		Properties struct {
+			CreateDate string `json:"createdate"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil || out.ID == "" {
+		return nil, w, errors.New("hubspot: find contact: unreadable answer")
+	}
+	ct := &Contact{ID: out.ID}
+	if t, err := time.Parse(time.RFC3339, out.Properties.CreateDate); err == nil {
+		ct.CreatedAt = t
+	}
+	return ct, w, nil
+}
+
+// Subscribed implements Gateway.
+//
+//	GET {api}/communication-preferences/v3/status/email/{email}   -> 200 | 404
+func (c *Client) Subscribed(ctx context.Context, token, email string, subscriptionTypeID int64) (bool, Write, error) {
+	if token == "" {
+		return false, Write{}, errors.New("hubspot: no private-app token")
+	}
+	uri := fmt.Sprintf("%s/communication-preferences/v3/status/email/%s", c.cfg.APIBaseURL, url.PathEscape(email))
+	w, body, err := c.get(ctx, uri, token, "read communication preferences", http.StatusOK, http.StatusNotFound)
+	if err != nil {
+		return false, w, err
+	}
+	if w.Status == http.StatusNotFound {
+		return false, w, nil
+	}
+	var out struct {
+		SubscriptionStatuses []struct {
+			ID     json.Number `json:"id"`
+			Status string      `json:"status"`
+		} `json:"subscriptionStatuses"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		return false, w, errors.New("hubspot: read communication preferences: unreadable answer")
+	}
+	want := fmt.Sprintf("%d", subscriptionTypeID)
+	for _, st := range out.SubscriptionStatuses {
+		if st.ID.String() == want && st.Status == "SUBSCRIBED" {
+			return true, w, nil
+		}
+	}
+	return false, w, nil
+}
+
+// ArchiveContact implements Gateway.
+//
+//	DELETE {api}/crm/v3/objects/contacts/{id}   -> 204 (404: already gone)
+func (c *Client) ArchiveContact(ctx context.Context, token, id string) (Write, error) {
+	if token == "" {
+		return Write{}, errors.New("hubspot: no private-app token")
+	}
+	if id == "" {
+		return Write{}, errors.New("hubspot: no contact id")
+	}
+	uri := fmt.Sprintf("%s/crm/v3/objects/contacts/%s", c.cfg.APIBaseURL, url.PathEscape(id))
+	w, err := c.send(ctx, http.MethodDelete, uri, token, nil, http.StatusNoContent, "archive contact")
+	if err != nil && w.Status == http.StatusNotFound {
+		return w, nil
+	}
+	return w, err
+}
+
+// get sends a GET and returns its body when the status is one of the wanted ones.
+func (c *Client) get(ctx context.Context, uri, token, what string, want ...int) (Write, []byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, uri, nil)
+	if err != nil {
+		return Write{}, nil, fmt.Errorf("hubspot: %s: cannot build the request", what)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := Write{Method: http.MethodGet}
+	res, err := c.http.Do(req)
+	if err != nil {
+		var uerr *url.Error
+		if errors.As(err, &uerr) {
+			err = uerr.Err
+		}
+		return w, nil, fmt.Errorf("hubspot: %s: %w", what, err)
+	}
+	defer res.Body.Close()
+	w.Status = res.StatusCode
+	for _, s := range want {
+		if res.StatusCode == s {
+			b, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+			if err != nil {
+				return w, nil, fmt.Errorf("hubspot: %s: unreadable answer", what)
+			}
+			return w, b, nil
+		}
+	}
+	return w, nil, fmt.Errorf("hubspot: %s: unexpected status %d", what, res.StatusCode)
 }

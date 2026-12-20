@@ -99,6 +99,9 @@ spec:
               value: {{ .kog.configurationRef.namespace | quote }}
             {{- end }}
             {{- end }}
+            {{- if and $.Values.accessRequest.enabled $.Values.accessRequest.hubspot.enabled (not ($.Values.accessRequest.retention).afterDecision) }}
+            {{- fail "accessRequest.hubspot.enabled is true but accessRequest.retention.afterDecision is not set: a copy of a requester's data in HubSpot is only allowed together with its deletion, so the HubSpot copy needs retention (e.g. 720h). Set accessRequest.retention.afterDecision, or turn accessRequest.hubspot.enabled off" }}
+            {{- end }}
             {{- if and $.Values.accessRequest.enabled ($.Values.accessRequest.retention).afterDecision }}
             {{- $on := false }}
             {{- $ep := false }}
