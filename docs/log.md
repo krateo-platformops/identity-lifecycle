@@ -2,6 +2,16 @@
 
 ## Next release
 
+- AccessRequest: retention of decided requests (`accessRequest.retention.afterDecision`, a Go duration, **off by default**).
+  A request is deleted, permanently, that long after its approval or rejection, but only once its decision is confirmed in
+  the audit trail: the controller emits `accessrequest.decision` and `accessrequest.retention_delete` records and waits for
+  the OTLP exporter to report the endpoint accepted each (`status.audit.decisionRecordedAt`); otherwise the request is kept,
+  past its window, with the condition `RetentionBlocked`, a Warning event and a counter. A pending request is never deleted;
+  the join GroupMembership, the Keycloak user and the username stay; HubSpot's copy is not touched. New: `status.audit`,
+  the audit exporter's acknowledgements (`internal/auditing/ack.go`), the metrics `krateo_accessrequest_retention_deleted_total`
+  and `..._blocked_total`, and e2e `hack/e2e-retention.sh` (with a retention-off control). The controller's Role gets `delete`
+  on accessrequests and `patch` on their status only when the value is set. A request decided before this is turned on is
+  recorded first, then deleted.
 - AccessRequest: the controller watches the GroupMemberships its requests made and wakes the request when one's phase or
   `status.member` changes (mapped by the `access.krateo.io/access-request` annotation, in the requests' namespace; the
   membership has no ownerReference to the request on purpose). Before, a membership that turned Member was noticed only

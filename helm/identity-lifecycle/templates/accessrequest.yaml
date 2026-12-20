@@ -58,10 +58,20 @@ metadata:
 rules:
   - apiGroups: ["identity.krateo.io"]
     resources: ["accessrequests"]
+    {{- if (.retention).afterDecision }}
+    # delete: the retention of decided requests (accessRequest.retention.afterDecision), only when set.
+    verbs: ["get", "list", "watch", "update", "create", "delete"]
+    {{- else }}
     verbs: ["get", "list", "watch", "update", "create"]
+    {{- end }}
   - apiGroups: ["identity.krateo.io"]
     resources: ["accessrequests/status"]
+    {{- if (.retention).afterDecision }}
+    # patch: the retention writes status.audit and its condition with a merge patch.
+    verbs: ["get", "update", "patch"]
+    {{- else }}
     verbs: ["get", "update"]
+    {{- end }}
   # The confirmation: submissions carry the token's hash, the check budget and the failures
   # (status), and are deleted once filed or expired; confirmations (checks and submits) are
   # answered (status) and deleted after their TTL. A submitted, available username becomes

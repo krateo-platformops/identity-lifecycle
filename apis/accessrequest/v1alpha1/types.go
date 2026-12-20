@@ -104,6 +104,11 @@ const (
 	// decides.
 	TypeDuplicateUsername prv1.ConditionType = "DuplicateUsername"
 
+	// TypeRetentionBlocked: True when retention (accessRequest.retention.afterDecision) is on, the
+	// request is past its window and is kept anyway (see the reasons). Set only then; never set
+	// while retention is off.
+	TypeRetentionBlocked prv1.ConditionType = "RetentionBlocked"
+
 	// TypeProvisioningInterrupted: True when the decision changed while the
 	// controller was provisioning, so the remaining steps were not sent. The
 	// message says what was done (a user created is left as is).
@@ -176,6 +181,18 @@ const (
 	// ReasonPriorTrialResolveFailed: the ledger or tenant-plans write failed
 	// (or lost a concurrent edit); retried with backoff.
 	ReasonPriorTrialResolveFailed prv1.ConditionReason = "PriorTrialResolveFailed"
+
+	// ReasonAuditRecordNotConfirmed: retention is on and the request is past its window, but its
+	// decision record is not confirmed in the audit trail (the audit plane is off, or the sink did
+	// not accept it). Nothing is deleted without its record: the request is kept and the controller
+	// retries.
+	ReasonAuditRecordNotConfirmed prv1.ConditionReason = "AuditRecordNotConfirmed"
+	// ReasonProvisioningInProgress: retention is on and the request is past its window, but an
+	// approved request is still being provisioned (user not yet created or set-password email not
+	// yet queued). It is kept until provisioning has settled.
+	ReasonProvisioningInProgress prv1.ConditionReason = "ProvisioningInProgress"
+	// ReasonRetentionClear: nothing holds the request back from its retention.
+	ReasonRetentionClear prv1.ConditionReason = "Clear"
 
 	ReasonDuplicateUsername prv1.ConditionReason = "OtherRequestsAskForIt"
 	ReasonUniqueUsername    prv1.ConditionReason = "NoOtherRequest"
@@ -348,6 +365,19 @@ type ConflictStatus struct {
 	ExhaustedAt *metav1.Time `json:"exhaustedAt,omitempty"`
 }
 
+// AuditStatus is what the controller knows of the audit trail's copy of this request's decision.
+type AuditStatus struct {
+	// DecisionRecordedAt: when the audit sink ACCEPTED the record of the current decision (the
+	// OTLP exporter got a 2xx for it). Set only from that answer, never from having emitted the
+	// record. A request is deleted by retention only when this is set for the current decision.
+	DecisionRecordedAt *metav1.Time `json:"decisionRecordedAt,omitempty"`
+
+	// RecordedDecidedAt: the status.decidedAt of the decision DecisionRecordedAt is for. A later
+	// decision (another decider, approval turned into rejection) has another decidedAt, so its
+	// own record is needed before the request may be deleted.
+	RecordedDecidedAt *metav1.Time `json:"recordedDecidedAt,omitempty"`
+}
+
 // An AccessRequestStatus is the observed state of an AccessRequest. Every
 // "done" field is set only from a successful write's answer.
 type AccessRequestStatus struct {
@@ -392,6 +422,9 @@ type AccessRequestStatus struct {
 
 	// PriorTrial: the expired trial of this username, when there is one.
 	PriorTrial *PriorTrialStatus `json:"priorTrial,omitempty"`
+
+	// Audit: the audit trail's copy of the decision; written only while retention is on.
+	Audit *AuditStatus `json:"audit,omitempty"`
 }
 
 // +kubebuilder:object:root=true

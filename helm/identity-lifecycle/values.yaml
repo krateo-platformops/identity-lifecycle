@@ -264,6 +264,28 @@ accessRequest:
     backoffBase: 30s
     backoffMax: 10m
     maxAttempts: 8
+  # Retention of DECIDED requests (data protection). A request holds the requester's personal data
+  # (name, email, company, country, phone, use case, and a reject reason an administrator may have
+  # typed). With afterDecision set (a Go duration, e.g. 720h = 30 days, at least 1m), a request is
+  # DELETED that long after its decision (approved or rejected). DELETION IS PERMANENT: the object
+  # and its personal data are gone, and the same address can then file a new request. Nothing else
+  # changes: the Keycloak user, the join GroupMembership and the username stay, and a request that
+  # is still Pending is never deleted, however old.
+  # "" (the default) is OFF: nothing is ever deleted, so an upgrade loses no data.
+  # A request is deleted only once its decision (who decided, the outcome) is CONFIRMED in the
+  # audit trail: the controller emits the decision record and waits for the OTLP endpoint to
+  # accept it (a 2xx), then stores that in status.audit.decisionRecordedAt. It emits a second
+  # record ("access request data deleted after retention", the request's uid, no personal data)
+  # and waits for its acceptance too, before it deletes. If either cannot be confirmed (the audit
+  # plane is off: OTEL_ENABLED unset, or the endpoint is down) the request is KEPT, past the window if need be,
+  # with the condition RetentionBlocked and a Warning event, and retried. Retention without the audit
+  # plane is refused at render time: with afterDecision set, extraEnv must carry OTEL_ENABLED=true and an OTLP endpoint (a sink down at run time keeps and warns). An approved
+  # request still being provisioned is kept until it has settled. A request decided before this
+  # was turned on gets its decision recorded on the first pass and is deleted afterwards, never
+  # without that. The acceptance is the endpoint's answer, not proof that a store behind it has
+  # committed the record. HubSpot's copy of a request is not touched: its retention is HubSpot's.
+  retention:
+    afterDecision: ""
   # The controller's mail sender for the confirmation. xoauth2: Microsoft 365 SMTP AUTH XOAUTH2
   # (an Entra app's client_credentials token; its client secret is a Secret in the release
   # namespace, mounted read-only). plain: no TLS and no auth, for a test SMTP sink only.

@@ -81,6 +81,20 @@ func OptionsFromEnv() (*option.AccessRequestOptions, error) {
 		BackoffMax:  env.Duration(arEnv+"CONFLICT_RETRY_MAX", DefaultConflictBackoffMax),
 		MaxAttempts: int64(env.Int(arEnv+"CONFLICT_RETRY_ATTEMPTS", DefaultConflictMaxAttempts)),
 	}
+	// Parsed strictly: env.Duration would read a typo as "unset", which here is "off".
+	if v := strings.TrimSpace(env.String(arEnv+"RETENTION_AFTER_DECISION", "")); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return nil, fmt.Errorf("%sRETENTION_AFTER_DECISION %q is not a Go duration (for example 720h)", arEnv, v)
+		}
+		o.RetentionAfterDecision = d
+	}
+	if o.RetentionAfterDecision < 0 {
+		return nil, fmt.Errorf("%sRETENTION_AFTER_DECISION must not be negative", arEnv)
+	}
+	if o.RetentionAfterDecision > 0 && o.RetentionAfterDecision < MinRetention {
+		return nil, fmt.Errorf("%sRETENTION_AFTER_DECISION must be at least %s (or 0 for off)", arEnv, MinRetention)
+	}
 	var missing []string
 	need := func(k, v string) {
 		if v == "" {

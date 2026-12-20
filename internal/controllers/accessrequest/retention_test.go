@@ -1,0 +1,513 @@
+package accessrequest
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/krateo-platformops/audit"
+	"github.com/krateo-platformops/audit/audittest"
+	plumbingevent "github.com/krateo-platformops/plumbing/kubeutil/event"
+	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
+	"github.com/krateo-platformops/provider-runtime/pkg/logging"
+	"go.opentelemetry.io/otel/sdk/log"
+	"go.opentelemetry.io/otel/sdk/metric"
+	corev1 "k8s.io/api/core/v1"
+	kerrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
+	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
+	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
+)
+
+// The retention sweep, over a fake API server and a stand-in audit sink that confirms or
+// refuses. The real exporter acknowledgement is tested at the end, through the real OTel SDK.
+
+const retentionWindow = 24 * time.Hour
+
+// fakeSink is a decisionSink: it records what it was asked to confirm, and confirms or not.
+type fakeSink struct {
+	mu      sync.Mutex
+	confirm bool
+	events  []audit.Event
+}
+
+func (s *fakeSink) Confirm(_ context.Context, ev audit.Event) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.events = append(s.events, ev)
+	return s.confirm
+}
+
+func (s *fakeSink) actions() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []string
+	for _, e := range s.events {
+		out = append(out, e.Action)
+	}
+	return out
+}
+
+type recEvents struct {
+	mu sync.Mutex
+	ev []plumbingevent.Event
+}
+
+func (r *recEvents) Event(_ runtime.Object, e plumbingevent.Event) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.ev = append(r.ev, e)
+}
+
+func (r *recEvents) warnings() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := 0
+	for _, e := range r.ev {
+		if e.Type == plumbingevent.TypeWarning && e.Reason == reasonRetentionBlock {
+			n++
+		}
+	}
+	return n
+}
+
+type retHarness struct {
+	t    *testing.T
+	kube client.Client
+	sink *fakeSink
+	rec  *recEvents
+	ret  *retention
+	now  time.Time
+}
+
+func newRetHarness(t *testing.T, after time.Duration, sinkConfirms bool, objs ...client.Object) *retHarness {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := accessrequestv1alpha1.SchemeBuilder.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).
+		WithStatusSubresource(&accessrequestv1alpha1.AccessRequest{}).Build()
+	h := &retHarness{t: t, kube: kube, sink: &fakeSink{confirm: sinkConfirms}, rec: &recEvents{}, now: time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)}
+	c := newConnector(kube, kube, option.AccessRequestOptions{Namespace: testNamespace, RetentionAfterDecision: after},
+		logging.NewNopLogger(), h.rec, nil, nil)
+	c.now = func() time.Time { return h.now }
+	mp := metric.NewMeterProvider()
+	t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+	ret, err := newRetention(c, time.Second, h.sink, mp, logging.NewNopLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.ret = ret
+	return h
+}
+
+// decidedRequest is a request decided `age` before the harness clock, with its phase.
+func decidedRequest(name, decision, phase string, age time.Duration, now time.Time) *accessrequestv1alpha1.AccessRequest {
+	cr := newRequest("user-" + name)
+	cr.Name, cr.UID = name, types.UID("uid-"+nameToUID(name))
+	cr.Spec.Decision = decision
+	cr.Annotations = map[string]string{
+		accessrequestv1alpha1.AnnotationDecidedBy:    testAdmin,
+		accessrequestv1alpha1.AnnotationDecidedValue: decision,
+	}
+	at := metav1.NewTime(now.Add(-age))
+	cr.Status.Phase, cr.Status.DecidedBy, cr.Status.DecidedAt = phase, testAdmin, &at
+	return cr
+}
+
+func nameToUID(s string) string { return strings.ReplaceAll(s, " ", "-") }
+
+func pendingRequest(name string) *accessrequestv1alpha1.AccessRequest {
+	cr := newRequest("user-" + name)
+	cr.Name, cr.UID = name, types.UID("uid-"+nameToUID(name))
+	cr.Status.Phase = accessrequestv1alpha1.PhasePending
+	return cr
+}
+
+func (h *retHarness) sweep() {
+	h.t.Helper()
+	if err := h.ret.sweep(context.Background()); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+func (h *retHarness) get(name string) (*accessrequestv1alpha1.AccessRequest, bool) {
+	h.t.Helper()
+	cr := &accessrequestv1alpha1.AccessRequest{}
+	err := h.kube.Get(context.Background(), client.ObjectKey{Namespace: testNamespace, Name: name}, cr)
+	if kerrors.IsNotFound(err) {
+		return nil, false
+	}
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return cr, true
+}
+
+func (h *retHarness) mustExist(name string) *accessrequestv1alpha1.AccessRequest {
+	h.t.Helper()
+	cr, ok := h.get(name)
+	if !ok {
+		h.t.Fatalf("%s was deleted, want it kept", name)
+	}
+	return cr
+}
+
+func (h *retHarness) mustBeDeleted(name string) {
+	h.t.Helper()
+	if _, ok := h.get(name); ok {
+		h.t.Fatalf("%s is kept, want it deleted", name)
+	}
+}
+
+// Approved and rejected requests older than the window, their decision confirmed, are
+// deleted; each leaves exactly a decision record and a deletion record.
+func TestDecidedRequestsPastTheWindowAreDeleted(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct{ decision, phase string }{
+		{accessrequestv1alpha1.DecisionApproved, accessrequestv1alpha1.PhaseEmailQueued},
+		{accessrequestv1alpha1.DecisionApproved, accessrequestv1alpha1.PhaseOnboarded},
+		{accessrequestv1alpha1.DecisionApproved, accessrequestv1alpha1.PhaseConflict},
+		{accessrequestv1alpha1.DecisionRejected, accessrequestv1alpha1.PhaseRejected},
+	} {
+		t.Run(tc.decision+"/"+tc.phase, func(t *testing.T) {
+			h := newRetHarness(t, retentionWindow, true, decidedRequest("old", tc.decision, tc.phase, retentionWindow+time.Hour, now))
+			h.sweep()
+			h.mustBeDeleted("old")
+			if got, want := strings.Join(h.sink.actions(), ","), auditActionDecision+","+auditActionRetentionDelete; got != want {
+				t.Fatalf("records = %s, want %s", got, want)
+			}
+		})
+	}
+}
+
+// Younger than the window: kept, but its decision is already recorded and persisted, so it can
+// be deleted the moment the window ends.
+func TestYoungDecidedRequestIsKeptAndItsDecisionRecorded(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	h := newRetHarness(t, retentionWindow, true, decidedRequest("young", accessrequestv1alpha1.DecisionApproved, accessrequestv1alpha1.PhaseEmailQueued, retentionWindow-time.Hour, now))
+	h.sweep()
+	cr := h.mustExist("young")
+	if !recorded(cr) {
+		t.Fatalf("the decision is not recorded: %+v", cr.Status.Audit)
+	}
+	if got := strings.Join(h.sink.actions(), ","); got != auditActionDecision {
+		t.Fatalf("records = %s, want only the decision", got)
+	}
+	// An hour later the window has ended: deleted, and the decision is not recorded again.
+	h.now = h.now.Add(time.Hour + time.Minute)
+	h.sweep()
+	h.mustBeDeleted("young")
+	if got, want := strings.Join(h.sink.actions(), ","), auditActionDecision+","+auditActionRetentionDelete; got != want {
+		t.Fatalf("records = %s, want %s", got, want)
+	}
+}
+
+// A pending request is never touched, however old: nothing is recorded or deleted.
+func TestPendingRequestIsKeptForever(t *testing.T) {
+	h := newRetHarness(t, retentionWindow, true, pendingRequest("pending"))
+	h.now = h.now.Add(10 * 365 * 24 * time.Hour)
+	h.sweep()
+	cr := h.mustExist("pending")
+	if cr.Status.Audit != nil || len(h.sink.actions()) != 0 {
+		t.Fatalf("a pending request was touched: audit %+v, records %v", cr.Status.Audit, h.sink.actions())
+	}
+}
+
+// Past the window but the sink does not confirm: kept, RetentionBlocked True, one Warning
+// event however many passes; confirmed later, deleted and the condition is gone with it.
+func TestUnconfirmedRequestIsKeptWithAWarningUntilItCanBeRecorded(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	h := newRetHarness(t, retentionWindow, false, decidedRequest("old", accessrequestv1alpha1.DecisionApproved, accessrequestv1alpha1.PhaseEmailQueued, 3*retentionWindow, now))
+	for i := 0; i < 3; i++ {
+		h.sweep()
+	}
+	cr := h.mustExist("old")
+	c := cr.GetCondition(accessrequestv1alpha1.TypeRetentionBlocked)
+	if c.Status != metav1.ConditionTrue || c.Reason != accessrequestv1alpha1.ReasonAuditRecordNotConfirmed {
+		t.Fatalf("condition = %+v, want True/AuditRecordNotConfirmed", c)
+	}
+	if cr.Status.Audit != nil {
+		t.Fatalf("status.audit is set without a confirmation: %+v", cr.Status.Audit)
+	}
+	if n := h.rec.warnings(); n != 1 {
+		t.Fatalf("%d Warning events, want 1 (on the transition, not each pass)", n)
+	}
+	for _, a := range h.sink.actions() {
+		if a == auditActionRetentionDelete {
+			t.Fatal("a deletion record was emitted before the decision was recorded")
+		}
+	}
+
+	h.sink.confirm = true
+	h.sweep()
+	h.mustBeDeleted("old")
+}
+
+// The decision is confirmed but the deletion's own record is not: kept, warned.
+func TestDeletionRecordMustBeConfirmedToo(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	cr := decidedRequest("old", accessrequestv1alpha1.DecisionRejected, accessrequestv1alpha1.PhaseRejected, 2*retentionWindow, now)
+	h := newRetHarness(t, retentionWindow, true, cr)
+	h.sink.confirm = true
+	// Confirm the decision only.
+	sink := &selectiveSink{inner: h.sink, refuse: auditActionRetentionDelete}
+	h.ret.sink = sink
+	h.sweep()
+	got := h.mustExist("old")
+	if !recorded(got) {
+		t.Fatal("the decision record was confirmed and must be persisted")
+	}
+	if c := got.GetCondition(accessrequestv1alpha1.TypeRetentionBlocked); c.Status != metav1.ConditionTrue {
+		t.Fatalf("condition = %+v, want True", c)
+	}
+	if h.rec.warnings() != 1 {
+		t.Fatalf("%d Warning events, want 1", h.rec.warnings())
+	}
+	sink.refuse = ""
+	h.sweep()
+	h.mustBeDeleted("old")
+}
+
+type selectiveSink struct {
+	inner  *fakeSink
+	refuse string
+}
+
+func (s *selectiveSink) Confirm(ctx context.Context, ev audit.Event) bool {
+	ok := s.inner.Confirm(ctx, ev)
+	return ok && ev.Action != s.refuse
+}
+
+// Retention off (zero): no sweep exists, so nothing is recorded or deleted.
+func TestRetentionOffDeletesNothing(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	scheme := runtime.NewScheme()
+	_ = accessrequestv1alpha1.SchemeBuilder.AddToScheme(scheme)
+	kube := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(decidedRequest("old", accessrequestv1alpha1.DecisionApproved, accessrequestv1alpha1.PhaseEmailQueued, 100*retentionWindow, now)).Build()
+	c := newConnector(kube, kube, option.AccessRequestOptions{Namespace: testNamespace}, logging.NewNopLogger(), &recEvents{}, nil, nil)
+	ret, err := newRetention(c, time.Second, &fakeSink{confirm: true}, metric.NewMeterProvider(), logging.NewNopLogger())
+	if err != nil || ret != nil {
+		t.Fatalf("newRetention = %v, %v: want no sweep when retention is off", ret, err)
+	}
+}
+
+// An approved request still being provisioned is kept past its window, with the condition;
+// once it has settled it is deleted.
+func TestApprovedRequestStillProvisioningIsKept(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	h := newRetHarness(t, retentionWindow, true, decidedRequest("busy", accessrequestv1alpha1.DecisionApproved, accessrequestv1alpha1.PhaseUserCreated, 2*retentionWindow, now))
+	h.sweep()
+	cr := h.mustExist("busy")
+	if c := cr.GetCondition(accessrequestv1alpha1.TypeRetentionBlocked); c.Reason != accessrequestv1alpha1.ReasonProvisioningInProgress {
+		t.Fatalf("condition = %+v, want ProvisioningInProgress", c)
+	}
+	cr.Status.Phase = accessrequestv1alpha1.PhaseEmailQueued
+	if err := h.kube.Status().Update(context.Background(), cr); err != nil {
+		t.Fatal(err)
+	}
+	h.sweep()
+	h.mustBeDeleted("busy")
+}
+
+// A decision with no stamp of its own (not attributed) is not a decision to the sweep: kept.
+func TestUnattributedDecisionIsNeverDeleted(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	cr := decidedRequest("raw", accessrequestv1alpha1.DecisionApproved, accessrequestv1alpha1.PhaseApproved, 2*retentionWindow, now)
+	cr.Annotations = nil
+	cr.Status.DecidedBy, cr.Status.DecidedAt = "", nil
+	h := newRetHarness(t, retentionWindow, true, cr)
+	h.sweep()
+	h.mustExist("raw")
+	if len(h.sink.actions()) != 0 {
+		t.Fatalf("records = %v, want none", h.sink.actions())
+	}
+}
+
+// A record made for an earlier decision does not stand for a later one: a request turned from
+// approved to rejected needs its own record before it can be deleted.
+func TestARecordOfAnEarlierDecisionIsNotEnough(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	cr := decidedRequest("flip", accessrequestv1alpha1.DecisionRejected, accessrequestv1alpha1.PhaseRejected, 2*retentionWindow, now)
+	earlier := metav1.NewTime(now.Add(-5 * retentionWindow))
+	recordedAt := metav1.NewTime(now.Add(-5 * retentionWindow))
+	cr.Status.Audit = &accessrequestv1alpha1.AuditStatus{DecisionRecordedAt: &recordedAt, RecordedDecidedAt: &earlier}
+	h := newRetHarness(t, retentionWindow, false, cr)
+	h.sweep()
+	h.mustExist("flip")
+	if got := strings.Join(h.sink.actions(), ","); got != auditActionDecision {
+		t.Fatalf("records = %s, want the new decision to be recorded first", got)
+	}
+}
+
+// No record carries personal data: not the name, email, company, country, phone, use case or
+// reject reason of the request.
+func TestRetentionRecordsCarryNoPersonalData(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	cr := decidedRequest("old", accessrequestv1alpha1.DecisionRejected, accessrequestv1alpha1.PhaseRejected, 2*retentionWindow, now)
+	cr.Spec.Phone, cr.Spec.RejectReason = "+393000000000", "reason-sentinel"
+	h := newRetHarness(t, retentionWindow, true, cr)
+	h.sweep()
+	h.mustBeDeleted("old")
+	pii := []string{cr.Spec.FirstName, cr.Spec.LastName, cr.Spec.Email, cr.Spec.Company, cr.Spec.UseCase, cr.Spec.Phone, cr.Spec.RejectReason}
+	for _, ev := range h.sink.events {
+		s := fmt.Sprintf("%+v", ev)
+		for _, p := range pii {
+			if strings.Contains(s, p) {
+				t.Errorf("record %s carries personal data", ev.Action)
+			}
+		}
+	}
+	for _, e := range h.rec.ev {
+		for _, p := range pii {
+			if strings.Contains(e.Message, p) {
+				t.Errorf("an event carries personal data")
+			}
+		}
+	}
+}
+
+// The strict env parse: a typo is an error, never "off".
+func TestRetentionEnvIsParsedStrictly(t *testing.T) {
+	base := map[string]string{}
+	_ = base
+	for _, tc := range []struct {
+		val  string
+		want time.Duration
+		bad  bool
+	}{
+		{"", 0, false}, {"720h", 720 * time.Hour, false}, {"2m", 2 * time.Minute, false}, {"0", 0, false},
+		{"30days", 0, true}, {"-1h", 0, true}, {"10s", 0, true},
+	} {
+		t.Run(tc.val, func(t *testing.T) {
+			setARTestEnv(t)
+			t.Setenv(arEnv+"RETENTION_AFTER_DECISION", tc.val)
+			o, err := OptionsFromEnv()
+			if tc.bad {
+				if err == nil {
+					t.Fatalf("%q accepted", tc.val)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if o.RetentionAfterDecision != tc.want {
+				t.Fatalf("retention = %s, want %s", o.RetentionAfterDecision, tc.want)
+			}
+		})
+	}
+}
+
+// The real chain: the decision and deletion records go through the real Emitter and OTel SDK,
+// conform to schema v1, and are confirmed only when the exporter reports the sink accepted
+// them. An exporter that fails confirms nothing.
+type countingExporter struct {
+	mu   sync.Mutex
+	fail bool
+	recs []log.Record
+}
+
+func (e *countingExporter) Export(_ context.Context, recs []log.Record) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.fail {
+		return errors.New("sink unavailable")
+	}
+	for _, r := range recs {
+		e.recs = append(e.recs, r.Clone())
+	}
+	return nil
+}
+func (*countingExporter) Shutdown(context.Context) error   { return nil }
+func (*countingExporter) ForceFlush(context.Context) error { return nil }
+
+func TestConfirmationFollowsTheExporterAcknowledgement(t *testing.T) {
+	withPrev := func(ev audit.Event) audit.Event { ev.Preview = audit.PreviewFalse; return ev }
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	exp := &countingExporter{fail: true}
+	acks := auditing.NewAcks()
+	lp := log.NewLoggerProvider(log.WithProcessor(log.NewSimpleProcessor(auditing.AckExporter(exp, acks))))
+	defer func() { _ = lp.Shutdown(context.Background()) }()
+	em := auditing.NewProviderEmitter(lp, "system:serviceaccount:krateo-system:identity-lifecycle", nil)
+	sink := ackedSink{em: em, acks: acks, flush: lp.ForceFlush}
+
+	cr := decidedRequest("old", accessrequestv1alpha1.DecisionApproved, accessrequestv1alpha1.PhaseEmailQueued, 2*retentionWindow, now)
+	cr.ResourceVersion = "7"
+	cr.Status.DecidedBy = "decider-user"
+
+	if sink.Confirm(context.Background(), withPrev(decisionEvent(cr))) {
+		t.Fatal("confirmed although the exporter failed")
+	}
+	exp.fail = false
+	if !sink.Confirm(context.Background(), withPrev(decisionEvent(cr))) {
+		t.Fatal("not confirmed although the exporter accepted the record")
+	}
+	if !sink.Confirm(context.Background(), withPrev(deletionEvent(cr))) {
+		t.Fatal("deletion record not confirmed")
+	}
+	if (ackedSink{em: nil, acks: acks}).Confirm(context.Background(), withPrev(decisionEvent(cr))) {
+		t.Fatal("confirmed with the audit plane off")
+	}
+
+	if len(exp.recs) != 2 {
+		t.Fatalf("%d records exported, want 2", len(exp.recs))
+	}
+	for _, r := range exp.recs {
+		audittest.AssertConformant(t, audit.WriterController, r)
+		attrs := map[string]string{}
+		for _, kv := range audittest.Attributes(r) {
+			attrs[string(kv.Key)] = kv.Value.Emit()
+		}
+		for k, v := range attrs {
+			for _, p := range []string{cr.Spec.Email, cr.Spec.FirstName, cr.Spec.LastName, cr.Spec.Company} {
+				if strings.Contains(v, p) {
+					t.Errorf("attribute %s carries personal data", k)
+				}
+			}
+		}
+		if attrs[audit.KeyObjectUID] != string(cr.UID) {
+			t.Errorf("object uid = %q, want the request's", attrs[audit.KeyObjectUID])
+		}
+	}
+	d := map[string]string{}
+	for _, kv := range audittest.Attributes(exp.recs[0]) {
+		d[string(kv.Key)] = kv.Value.Emit()
+	}
+	if d[audit.KeyUserName] != "decider-user" || d[audit.KeyAction] != auditActionDecision || exp.recs[0].Body().AsString() != bodyDecisionApproved {
+		t.Fatalf("decision record: actor %q action %q body %q", d[audit.KeyUserName], d[audit.KeyAction], exp.recs[0].Body().AsString())
+	}
+}
+
+var _ = commonv1.Condition{}
+
+// setARTestEnv sets the minimum the controller needs to start.
+func setARTestEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv(arEnv+"ENABLED", "true")
+	for k, v := range map[string]string{
+		"KEYCLOAK_URL": "https://kc.example.com", "KEYCLOAK_REALM": "r", "KEYCLOAK_CLIENT_ID": "c", "KEYCLOAK_ISSUER": "https://kc.example.com/realms/r",
+		"KEYCLOAK_SECRET_FILE": "/var/run/secrets/keycloak/clientSecret",
+		"AUTHN_URL":            "http://authn-internal.krateo-system.svc:8090", "AUTHN_TOKEN_FILE": "/var/run/secrets/authn/token",
+		"CONFIRM_LINK_BASE_URL": "https://cmp.example.com/request-access/confirm",
+		"SMTP_HOST":             "smtp.office365.com", "SMTP_MAILBOX": "noreply@example.com",
+		"SMTP_TENANT_ID": "t", "SMTP_CLIENT_ID": "a", "SMTP_CLIENT_SECRET_FILE": "/var/run/secrets/smtp/clientSecret",
+	} {
+		t.Setenv(arEnv+k, v)
+	}
+}

@@ -26,6 +26,7 @@ import (
 	"net/url"
 	"time"
 
+	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
 	"github.com/krateo-platformops/plumbing/env"
 
 	"go.opentelemetry.io/otel"
@@ -73,6 +74,14 @@ const (
 // pipeline was not enabled.
 type ShutdownFunc func(context.Context) error
 
+type setupOptions struct{ acks *auditing.Acks }
+
+// Option configures Setup.
+type Option func(*setupOptions)
+
+// WithAcks records, in acks, the audit records the OTLP endpoint accepted.
+func WithAcks(acks *auditing.Acks) Option { return func(o *setupOptions) { o.acks = acks } }
+
 // Enabled reports whether telemetry resolves to enabled (OTEL_ENABLED).
 func Enabled() bool {
 	return env.Bool(EnvEnabled, false)
@@ -91,7 +100,14 @@ func Enabled() bool {
 // provider and a no-op ShutdownFunc and registers nothing.
 //
 // build is recorded as the service.version resource attribute.
-func Setup(ctx context.Context, build string) (*sdklog.LoggerProvider, ShutdownFunc, error) {
+//
+// With WithAcks the log exporter is wrapped so that acks learns which audit records the OTLP
+// endpoint accepted (see auditing.AckExporter).
+func Setup(ctx context.Context, build string, opts ...Option) (*sdklog.LoggerProvider, ShutdownFunc, error) {
+	var so setupOptions
+	for _, o := range opts {
+		o(&so)
+	}
 	noop := func(context.Context) error { return nil }
 
 	if !Enabled() {
@@ -141,9 +157,13 @@ func Setup(ctx context.Context, build string) (*sdklog.LoggerProvider, ShutdownF
 		_ = tp.Shutdown(ctx)
 		return nil, noop, err
 	}
+	var exporter sdklog.Exporter = logExp
+	if so.acks != nil {
+		exporter = auditing.AckExporter(logExp, so.acks)
+	}
 	lp := sdklog.NewLoggerProvider(
 		sdklog.WithResource(res),
-		sdklog.WithProcessor(sdklog.NewBatchProcessor(logExp)),
+		sdklog.WithProcessor(sdklog.NewBatchProcessor(exporter)),
 	)
 
 	shutdown := func(c context.Context) error {
