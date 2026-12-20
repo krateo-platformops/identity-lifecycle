@@ -1438,10 +1438,12 @@ expect "$(kubectl -n krateo-system logs "$CTRL_POD" 2>/dev/null | grep -ci 'deni
 step "14a. the request wakes when its membership turns Member: the watch, not the poll"
 # The poll interval is raised to 10m for this arm only, so that a prompt email can only be the watch on the
 # GroupMembership (it has no ownerReference to the request): the membership turning Member must wake the request.
-IL_ENV=IDENTITY_LIFECYCLE_POLL_INTERVAL
-kubectl -n krateo-system set env deploy/identity-lifecycle-controller $IL_ENV=10m >/dev/null
+# HubSpot is switched off for it too: its unreachable fixture retries on a backoff of its own (30s and up) that
+# shortens the request's requeue and would wake it without the watch (seen with the watch removed: 12 s).
+IL_ENV=IDENTITY_LIFECYCLE_POLL_INTERVAL; HS_ENV=IDENTITY_LIFECYCLE_AR_HUBSPOT_ENABLED
+kubectl -n krateo-system set env deploy/identity-lifecycle-controller $IL_ENV=10m $HS_ENV=false >/dev/null
 kubectl -n krateo-system rollout status deploy/identity-lifecycle-controller --timeout=180s >/dev/null 2>&1 \
-  && pass "the controller runs with a 10m poll interval for this arm" || fail "rollout with the 10m poll"
+  && pass "the controller runs with a 10m poll interval and no HubSpot for this arm" || fail "rollout with the 10m poll"
 expect "$(kubectl -n krateo-system get deploy identity-lifecycle-controller -o jsonpath="{.spec.template.spec.containers[0].env[?(@.name==\"$IL_ENV\")].value}")" 10m "the poll interval is 10m"
 E_WM=watchjoin@e2e.example.invalid; R_WM=$(arname $E_WM)
 file $E_WM e2ewatchjoin
@@ -1453,12 +1455,12 @@ for i in $(seq 1 240); do [ "$(gm_phase)" = Member ] && { T_MEMBER=$(date +%s); 
 T_EMAIL=0
 for i in $(seq 1 120); do [ "$(ar "$R_WM" '{.status.phase}')" = EmailQueued ] && { T_EMAIL=$(date +%s); break; }; sleep 1; done
 LAG=$((T_EMAIL - T_MEMBER))
-[ "$T_EMAIL" != 0 ] && [ "$LAG" -le 45 ] && pass "the request reached EmailQueued $LAG s after the membership turned Member (poll interval 10m: the watch woke it)" \
-  || fail "the request did not follow the membership within 45 s (poll 10m): phase $(ar "$R_WM" '{.status.phase}'), lag ${LAG}s"
+[ "$T_EMAIL" != 0 ] && [ "$LAG" -le 15 ] && pass "the request reached EmailQueued $LAG s after the membership turned Member (poll interval 10m: the watch woke it)" \
+  || fail "the request did not follow the membership within 15 s (poll 10m): phase $(ar "$R_WM" '{.status.phase}'), lag ${LAG}s"
 expect "$(kcmails $E_WM)" 1 "one set-password email"
-kubectl -n krateo-system set env deploy/identity-lifecycle-controller $IL_ENV=15s >/dev/null
+kubectl -n krateo-system set env deploy/identity-lifecycle-controller $IL_ENV=15s $HS_ENV=true >/dev/null
 kubectl -n krateo-system rollout status deploy/identity-lifecycle-controller --timeout=180s >/dev/null 2>&1 \
-  && pass "the poll interval is restored to 15s" || fail "rollout restoring the poll interval"
+  && pass "the poll interval (15s) and HubSpot are restored" || fail "rollout restoring the poll interval"
 
 step "14b. a leaver: Deprovisioned only after the objects a RoleBinding owns are gone (foreground deletion)"
 # What an adapter does to make namespaced objects deletable on deprovision without granting the
