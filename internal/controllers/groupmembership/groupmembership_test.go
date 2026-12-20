@@ -88,7 +88,7 @@ func newExternal(t *testing.T, objs ...client.Object) (*idptest.Keycloak, client
 		ObjectMeta: metav1.ObjectMeta{Name: "keycloak-client", Namespace: "krateo-system"},
 		Data:       map[string][]byte{"clientSecret": []byte(idptest.ClientSecret)},
 	}
-	kube := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(append(objs, secret)...).Build()
+	kube := fake.NewClientBuilder().WithScheme(testScheme(t)).WithStatusSubresource(&groupmembershipv1alpha1.GroupMembership{}).WithObjects(append(objs, secret)...).Build()
 	c := &connector{kube: kube, nsReader: kube, opts: testOpts(), log: logging.NewNopLogger(), rec: plumbingevent.NewNopRecorder()}
 	e := &external{
 		kube: kube, nsReader: kube, opts: c.opts, log: c.log, rec: c.rec,
@@ -595,6 +595,9 @@ func TestCreateRefusedByAdmissionIsNotAdmitted(t *testing.T) {
 				},
 			})
 			cr := newGroupMembership("http://unused")
+			if err := kube.Create(context.Background(), cr); err != nil {
+				t.Fatal(err)
+			}
 			observe(t, e, cr)
 			err := e.Create(context.Background(), cr)
 			if err == nil {
@@ -610,6 +613,18 @@ func TestCreateRefusedByAdmissionIsNotAdmitted(t *testing.T) {
 				}
 			} else if rec.warnings != 0 || cr.Status.Phase == groupmembershipv1alpha1.PhaseNotAdmitted {
 				t.Fatalf("not an admission refusal: got phase %q, warnings=%d", cr.Status.Phase, rec.warnings)
+			}
+			// provider-runtime re-reads the object after a failed create (UpdateCriticalAnnotations
+			// does a Get into it), so what Create set only in memory is lost: it must be stored.
+			stored := &groupmembershipv1alpha1.GroupMembership{}
+			if err := kube.Get(context.Background(), client.ObjectKeyFromObject(cr), stored); err != nil {
+				t.Fatal(err)
+			}
+			if got := stored.GetCondition(commonv1.TypeReady).Reason == groupmembershipv1alpha1.ReasonNotAdmitted; got != tc.want {
+				t.Fatalf("stored NotAdmitted = %v, want %v", got, tc.want)
+			}
+			if got := stored.Status.Phase == groupmembershipv1alpha1.PhaseNotAdmitted; got != tc.want {
+				t.Fatalf("stored phase NotAdmitted = %v, want %v", got, tc.want)
 			}
 			// Admitted since: the create succeeds and the next observation clears it.
 			refuse = nil

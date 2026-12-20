@@ -364,15 +364,22 @@ func (e *external) Create(ctx context.Context, mg resource.Managed) error {
 		}
 		e.emitKOG(ctx, cr, kog, auditActionJoinGroup, "create", "POST", err)
 		if isNotAdmitted(err) {
-			// The API server's admission refused the object (Forbidden, or Invalid):
-			// say so on Ready, with its answer verbatim, and on an event. The error
-			// is still returned, so the reconciler retries with backoff and the
-			// condition clears when the object is admitted.
-			msg := fmt.Sprintf("the API server refused to create the %s %s/%s, so the membership is not requested; retried with backoff: %s",
+			// The API server refused the object: Forbidden (an admission policy that
+			// does not admit this namespace, missing RBAC, ...) or Invalid (validation).
+			// Say so on Ready, with its answer verbatim, and on an event. The error is
+			// still returned, so the reconciler retries with backoff and the condition
+			// clears when the object is admitted.
+			msg := fmt.Sprintf("the API server refused to create the %s %s/%s (an admission policy that does not admit this namespace, missing RBAC, or validation), so the membership is not requested; retried with backoff: %s",
 				e.opts.KOGKind, kog.GetNamespace(), kog.GetName(), err.Error())
 			cr.Status.Phase = groupmembershipv1alpha1.PhaseNotAdmitted
 			cr.SetConditions(notReady(groupmembershipv1alpha1.ReasonNotAdmitted, msg))
 			e.rec.Event(cr, plumbingevent.Warning(reasonNotAdmitted, actionJoinGroup, errors.New(msg)))
+			// Persist it here: when Create fails, provider-runtime re-reads the object into
+			// the managed resource (UpdateCriticalAnnotations, api.go:45) before it writes
+			// the Synced condition, which drops whatever Create set only in memory.
+			if uerr := e.kube.Status().Update(ctx, cr); uerr != nil {
+				e.log.Info("Cannot record NotAdmitted in the status", "error", uerr.Error())
+			}
 		}
 		return fmt.Errorf("cannot create the %s: %w", e.opts.KOGKind, err)
 	}
@@ -448,8 +455,8 @@ func (e *external) Delete(ctx context.Context, mg resource.Managed) error {
 	return nil
 }
 
-// isNotAdmitted: the API server refused the object itself, as admission
-// (a ValidatingAdmissionPolicy, a webhook) or validation does: Forbidden or Invalid.
+// isNotAdmitted: the API server refused the object itself: Forbidden (admission,
+// RBAC) or Invalid (validation).
 func isNotAdmitted(err error) bool { return kerrors.IsForbidden(err) || kerrors.IsInvalid(err) }
 
 func notReady(reason commonv1.ConditionReason, msg string) commonv1.Condition {

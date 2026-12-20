@@ -111,8 +111,8 @@ func (e *external) join(ctx context.Context, cr *accessrequestv1alpha1.AccessReq
 
 	if rc := gm.GetCondition(commonv1.TypeReady); rc.Reason == groupmembershipv1alpha1.ReasonNotAdmitted {
 		// The membership cannot even be requested: say why now, not after joinWait.
-		msg := fmt.Sprintf("GroupMembership %s is %s: the API server refuses the object that adds the user to group %q (is namespace %q admitted by the KOG's admission policy?); it is retried and no email is sent until it is admitted. GroupMembership says: %s",
-			key.Name, rc.Reason, want.Group, cr.Namespace, rc.Message)
+		msg := fmt.Sprintf("GroupMembership %s is %s: the API server refused the object that adds the user to group %q (an admission policy that does not admit this namespace, missing RBAC, or validation); it is retried and no email is sent until it is admitted: %s",
+			key.Name, rc.Reason, want.Group, rc.Message)
 		cr.SetConditions(notReady(accessrequestv1alpha1.ReasonGroupMembershipNotAdmitted, msg))
 		e.rec.Event(cr, plumbingevent.Warning(reasonGroupMembershipNotAdmitted, actionJoinGroup, errors.New(msg)))
 		return false, nil

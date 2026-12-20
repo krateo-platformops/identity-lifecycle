@@ -26,8 +26,8 @@ const (
 	PhaseWaitingForGroup = "WaitingForGroup"
 
 	// PhaseNotAdmitted: the API server refused to create the
-	// KeycloakUserGroupMembership (Forbidden or Invalid on the create, e.g. an
-	// admission policy that does not admit the kind in this namespace). The
+	// KeycloakUserGroupMembership (Forbidden or Invalid on the create: an
+	// admission policy that does not admit the kind in this namespace, missing RBAC, or validation). The
 	// refusal is in the Ready condition, verbatim. It is retried with backoff
 	// and clears when the object is admitted.
 	PhaseNotAdmitted = "NotAdmitted"

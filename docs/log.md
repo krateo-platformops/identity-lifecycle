@@ -3,7 +3,7 @@
 ## Next release
 
 - GroupMembership: when the API server refuses to create the KeycloakUserGroupMembership (Forbidden or Invalid, e.g. a
-  namespace not admitted by the KOG's admission policy), the GroupMembership reports phase `NotAdmitted` and `Ready=False`
+  namespace not admitted by the KOG's admission policy, missing RBAC, or validation), the GroupMembership reports phase `NotAdmitted` and `Ready=False`
   with reason `NotAdmitted`, carrying the refusal verbatim, and raises a Warning event `KOGObjectNotAdmitted`. It still
   retries with backoff and clears once admitted. An AccessRequest waiting on it reports `Ready=False` reason
   `GroupMembershipNotAdmitted` at once (not only after 5 minutes), naming the GroupMembership; no email is sent meanwhile.

@@ -249,6 +249,7 @@ namespaces matching `admission.namespaceSelector`. The namespace of every `Group
 one of them, or the create is refused: the `GroupMembership` then reports phase `NotAdmitted` and
 `Ready=False` with reason `NotAdmitted` carrying the API server's refusal verbatim (plus a Warning event
 `KOGObjectNotAdmitted`, and `Synced=False` from the failed create), and retries with backoff until the namespace is admitted.
+The refusal can also be missing RBAC (Forbidden) or validation (Invalid); the verbatim message tells which.
 An `AccessRequest` waiting on it says so: `Ready=False`, reason `GroupMembershipNotAdmitted`, naming the `GroupMembership`
 and its message, and no set-password email is sent until the membership is in effect. The realm chart's `users[].groups`
 `GroupMemberships` live in the realm release namespace. The policy acts on CREATE only, so a
