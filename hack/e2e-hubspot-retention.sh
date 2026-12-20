@@ -588,11 +588,12 @@ check_order hs-down "$UID_DOWN" "$(em hs-down)" archive "hubspot contact archive
 exists hs-pend && pass "hs-pend (Pending) survived the whole run" || fail "a pending request was deleted"
 
 step "7. the render refuses the HubSpot copy without its deletion, and renders the token ExternalSecret"
-RENDER=(helm template il "$W/identity-lifecycle" -n "$KS" -f "$W/il-values.yaml")
+# helm template reads no cluster, so the authn CRD gate (a lookup) is told the CRD is verified.
+RENDER=(helm template il "$W/identity-lifecycle" -n "$KS" -f "$W/il-values.yaml" --set accessRequest.authn.usernameCheckCRDVerified=true)
 off=$("${RENDER[@]}" --set accessRequest.retention.afterDecision= 2>&1); rc=$?
 [ $rc -ne 0 ] && pass "hubspot.enabled without retention.afterDecision: the render is refused" || fail "the render was not refused"
 case "$off" in *accessRequest.hubspot.enabled*accessRequest.retention.afterDecision*) pass "the refusal names both keys";; *) fail "the refusal does not name both keys: $(printf '%s' "$off" | head -3)";; esac
-"${RENDER[@]}" >/dev/null 2>&1 && pass "control: the same values with retention.afterDecision render" || fail "control: render with retention failed"
+ctl=$("${RENDER[@]}" 2>&1) && pass "control: the same values with retention.afterDecision render" || fail "control: render with retention failed: $(printf '%s' "$ctl" | head -3 | cut -c1-300)"
 es=$("${RENDER[@]}" --set accessRequest.hubspot.externalSecret.enabled=true --set accessRequest.hubspot.externalSecret.storeRef.name=example-store \
      --set accessRequest.hubspot.externalSecret.remoteKey=example-remote-key 2>&1)
 printf '%s\n' "$es" | grep -qx "kind: ExternalSecret" && pass "externalSecret.enabled renders an ExternalSecret" || fail "no ExternalSecret rendered"
