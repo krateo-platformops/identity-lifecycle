@@ -337,6 +337,13 @@ audit_all() {
 rec_count() { # rec_count <request> <action>
   audit_all | jq --arg n "$1" --arg a "$2" '[.[] | select(.a["krateo.audit.cause_ref.name"] == $n and .a["krateo.action"] == $a)] | length'
 }
+# The deletion record names the request by uid only (its name is a hash of the email address).
+uid_rec_count() { # uid_rec_count <uid> <action>
+  audit_all | jq --arg n "$1" --arg a "$2" '[.[] | select(.a["krateo.audit.cause_ref.uid"] == $n and .a["krateo.action"] == $a)] | length'
+}
+uid_rec_ts() {
+  audit_all | jq -r --arg n "$1" --arg a "$2" '[.[] | select(.a["krateo.audit.cause_ref.uid"] == $n and .a["krateo.action"] == $a) | .ts | tonumber / 1000000 | floor] | min // 0 | tostring'
+}
 rec_actor() { # the user.name of the first record of the action for the request
   audit_all | jq -r --arg n "$1" --arg a "$2" '[.[] | select(.a["krateo.audit.cause_ref.name"] == $n and .a["krateo.action"] == $a)][0].a["user.name"] // ""'
 }
@@ -346,6 +353,7 @@ rec_ts() { # rec_ts <request> <action>: the earliest timestamp (ns)
 snap_audit() { kubectl -n "$KS" exec deploy/otel -c reader -- cat /data/logs.json > "$W/audit-snap-$1.json" 2>/dev/null || true; }
 # a record is delivered at least once (a lost acknowledgement re-emits it)
 atleast1() { if [ "${1:-0}" -ge 1 ] 2>/dev/null; then pass "$2"; else fail "$2 (got '${1:-}')"; fi; }
+uid_of() { case "$1" in ar-app) echo "$APP_UID";; ar-rej) echo "$REJ_UID";; esac; }
 exists() { kubectl -n "$NS" get accessrequest "$1" >/dev/null 2>&1; }
 gone() { ! exists "$1"; }
 decide() { kubectl -n "$NS" "${ADMIN[@]}" patch accessrequest "$1" --type merge -p "{\"spec\":{\"decision\":\"$2\"}}" >/dev/null \
@@ -361,13 +369,13 @@ mkar ar-ctl ctlusr
 waitFor 60 phase_is ar-ctl Pending || fail "ar-ctl never reached Pending"
 decide ar-ctl Approved
 waitFor 90 phase_is ar-ctl EmailQueued && pass "ar-ctl approved, user created, email queued" || { fail "ar-ctl: $(ar ar-ctl '{.status}')"; diagnose; }
-CTL_AT=$(ar ar-ctl '{.status.decidedAt}')
+CTL_AT=$(ar ar-ctl '{.status.decidedAt}'); CTL_UID=$(ar ar-ctl '{.metadata.uid}')
 # past the window of the arm (and then some): nothing may happen
 until [ "$(date -u +%s)" -ge $(( $(epoch "$CTL_AT") + RET_S + 30 )) ]; do sleep 5; done
 exists ar-ctl && pass "retention off: the approved request is still there $(( $(date -u +%s) - $(epoch "$CTL_AT") ))s after its decision (window of the arm: $RETENTION)" || fail "retention off, yet ar-ctl was deleted"
 expect "$(ar ar-ctl '{.status.audit}')" "" "retention off: no status.audit is written"
 expect "$(rec_count ar-ctl accessrequest.decision)" 0 "retention off: no decision record is emitted"
-expect "$(rec_count ar-ctl accessrequest.retention_delete)" 0 "retention off: no deletion record is emitted"
+expect "$(uid_rec_count "$CTL_UID" accessrequest.retention_delete)" 0 "retention off: no deletion record is emitted"
 [ "$(audit_all | jq '[.[] | select(.a["krateo.audit.cause_ref.name"] == "ar-ctl")] | length')" -ge 1 ] \
   && pass "the audit sink works: the other records of ar-ctl are in the trail" || fail "no record of ar-ctl reached the sink (the control proves nothing)"
 
@@ -381,9 +389,9 @@ expect "$(CTRL_CAN delete accessrequests -n default)" no "... in its namespace o
 step "B1. a request decided BEFORE retention was on: its decision is recorded, then it is deleted (never silently)"
 waitFor 90 gone ar-ctl && pass "ar-ctl (decided before, older than the window) was deleted" || { fail "ar-ctl still there: $(ar ar-ctl '{.status}')"; diagnose; }
 atleast1 "$(rec_count ar-ctl accessrequest.decision)" "its decision record is in the audit trail"
-atleast1 "$(rec_count ar-ctl accessrequest.retention_delete)" "its deletion record is in the audit trail"
-[ "$(rec_ts ar-ctl accessrequest.decision)" -le "$(rec_ts ar-ctl accessrequest.retention_delete)" ] 2>/dev/null \
-  && pass "the decision record precedes the deletion record" || fail "the records are not in order (decision $(rec_ts ar-ctl accessrequest.decision), deletion $(rec_ts ar-ctl accessrequest.retention_delete))"
+atleast1 "$(uid_rec_count "$CTL_UID" accessrequest.retention_delete)" "its deletion record is in the audit trail"
+[ "$(rec_ts ar-ctl accessrequest.decision)" -le "$(uid_rec_ts "$CTL_UID" accessrequest.retention_delete)" ] 2>/dev/null \
+  && pass "the decision record precedes the deletion record" || fail "the records are not in order (decision $(rec_ts ar-ctl accessrequest.decision), deletion $(uid_rec_ts "$CTL_UID" accessrequest.retention_delete))"
 
 step "B2. approved and rejected: kept inside the window, with their decision confirmed; a pending one is never touched"
 mkar ar-app rapp; mkar ar-rej rrej; mkar ar-pend rpend
@@ -392,7 +400,7 @@ decide ar-app Approved
 decide ar-rej Rejected
 waitFor 90 phase_is ar-app EmailQueued && pass "ar-app: user created, email queued" || { fail "ar-app: $(ar ar-app '{.status}')"; diagnose; }
 waitFor 60 phase_is ar-rej Rejected && pass "ar-rej: Rejected" || fail "ar-rej: $(ar ar-rej '{.status}')"
-APP_AT=$(epoch "$(ar ar-app '{.status.decidedAt}')"); REJ_AT=$(epoch "$(ar ar-rej '{.status.decidedAt}')")
+APP_UID=$(ar ar-app '{.metadata.uid}'); REJ_UID=$(ar ar-rej '{.metadata.uid}'); APP_AT=$(epoch "$(ar ar-app '{.status.decidedAt}')"); REJ_AT=$(epoch "$(ar ar-rej '{.status.decidedAt}')")
 for r in ar-app ar-rej; do
   waitFor 45 sh -c "[ -n \"\$(kubectl -n $NS get accessrequest $r -o jsonpath='{.status.audit.decisionRecordedAt}')\" ]" \
     && pass "$r: status.audit.decisionRecordedAt is set (the sink accepted the decision record)" || fail "$r: the decision was not confirmed in time"
@@ -406,7 +414,7 @@ fi
 atleast1 "$(rec_count ar-app accessrequest.decision)" "ar-app: its decision record is in the trail"
 atleast1 "$(rec_count ar-rej accessrequest.decision)" "ar-rej: its decision record is in the trail"
 expect "$(rec_actor ar-app accessrequest.decision)" e2e-admin "ar-app: the decision record's actor is the decider (Kyverno's stamp)"
-expect "$(rec_count ar-app accessrequest.retention_delete)" 0 "ar-app: no deletion record yet (inside the window)"
+expect "$(uid_rec_count "$APP_UID" accessrequest.retention_delete)" 0 "ar-app: no deletion record yet (inside the window)"
 
 step "B3. after the window: ar-app and ar-rej are deleted, the pending one is not"
 waitFor 120 sh -c "kubectl -n $NS get accessrequest ar-app >/dev/null 2>&1 && exit 1; kubectl -n $NS get accessrequest ar-rej >/dev/null 2>&1 && exit 1; exit 0" \
@@ -414,8 +422,8 @@ waitFor 120 sh -c "kubectl -n $NS get accessrequest ar-app >/dev/null 2>&1 && ex
 NOW=$(date -u +%s)
 [ "$NOW" -ge $(( APP_AT + RET_S )) ] && [ "$NOW" -ge $(( REJ_AT + RET_S )) ] && pass "NOT BEFORE the window: seen gone $(( NOW - APP_AT ))s after the decision (window $RETENTION)" || fail "deleted before the window"
 for r in ar-app ar-rej; do
-  atleast1 "$(rec_count "$r" accessrequest.retention_delete)" "$r: its deletion record is in the audit trail"
-  [ "$(rec_ts "$r" accessrequest.decision)" -le "$(rec_ts "$r" accessrequest.retention_delete)" ] 2>/dev/null \
+  atleast1 "$(uid_rec_count "$(uid_of "$r")" accessrequest.retention_delete)" "$r: its deletion record is in the audit trail"
+  [ "$(rec_ts "$r" accessrequest.decision)" -le "$(uid_rec_ts "$(uid_of "$r")" accessrequest.retention_delete)" ] 2>/dev/null \
     && pass "$r: the decision record precedes the deletion record" || fail "$r: the records are not in order"
 done
 exists ar-pend && pass "ar-pend (still Pending) is kept" || fail "a pending request was deleted"
@@ -432,6 +440,8 @@ step "B5. no personal data in the audit trail"
 snap_audit 1
 expect "$(audit_all | jq '[.[] | select(.raw | test("e2e.example.invalid"))] | length')" 0 "no record carries a requester's email address"
 
+expect "$(audit_all | jq '[.[] | select(.a["krateo.action"] == "accessrequest.retention_delete") | select(.raw | test("ar-(app|rej|ctl|unc)"))] | length')" 0 "no deletion record carries a request name (the uid only)"
+
 step "B6. the audit sink DOWN: a request past its window is KEPT, with a warning, until it can be recorded"
 kubectl -n "$KS" scale deploy/otel --replicas=0 >/dev/null
 waitFor 60 sh -c "[ -z \"\$(kubectl -n $KS get pods -l app=otel -o name 2>/dev/null)\" ]" && pass "the OTLP sink is down" || fail "the sink did not stop"
@@ -439,7 +449,7 @@ mkar ar-unc runc
 waitFor 60 phase_is ar-unc Pending || fail "ar-unc never reached Pending"
 decide ar-unc Approved
 waitFor 90 phase_is ar-unc EmailQueued && pass "ar-unc: user created, email queued (the sink is down; the request is still served)" || { fail "ar-unc: $(ar ar-unc '{.status}')"; diagnose; }
-UNC_AT=$(epoch "$(ar ar-unc '{.status.decidedAt}')")
+UNC_UID=$(ar ar-unc '{.metadata.uid}'); UNC_AT=$(epoch "$(ar ar-unc '{.status.decidedAt}')")
 until [ "$(date -u +%s)" -ge $(( UNC_AT + RET_S + 45 )) ]; do sleep 5; done
 exists ar-unc && pass "ar-unc is KEPT $(( $(date -u +%s) - UNC_AT ))s after its decision, past the $RETENTION window, the decision unconfirmed" || fail "ar-unc was deleted without a confirmed record"
 expect "$(blocked ar-unc status)" True "ar-unc: RetentionBlocked is True"
@@ -451,7 +461,7 @@ kubectl -n "$KS" scale deploy/otel --replicas=1 >/dev/null
 kubectl -n "$KS" rollout status deploy/otel --timeout=300s >/dev/null && pass "the OTLP sink is back" || fail "the sink did not come back"
 waitFor 120 gone ar-unc && pass "ar-unc: once the sink is back, its decision is recorded and it is deleted" || { fail "ar-unc still there: $(ar ar-unc '{.status}')"; diagnose; }
 [ "$(rec_count ar-unc accessrequest.decision)" -ge 1 ] && pass "ar-unc: its decision record reached the sink" || fail "no decision record for ar-unc"
-[ "$(rec_count ar-unc accessrequest.retention_delete)" -ge 1 ] && pass "ar-unc: its deletion record reached the sink" || fail "no deletion record for ar-unc"
+[ "$(uid_rec_count "$UNC_UID" accessrequest.retention_delete)" -ge 1 ] && pass "ar-unc: its deletion record reached the sink" || fail "no deletion record for ar-unc"
 expect "$(audit_all | jq '[.[] | select(.raw | test("e2e.example.invalid"))] | length')" 0 "still no personal data in any record"
 exists ar-pend && pass "ar-pend (Pending) survived the whole run" || fail "a pending request was deleted"
 

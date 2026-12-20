@@ -374,6 +374,10 @@ func decisionEvent(cr *accessrequestv1alpha1.AccessRequest) audit.Event {
 func deletionEvent(cr *accessrequestv1alpha1.AccessRequest) audit.Event {
 	ev := requestEvent(cr)
 	ev.Message = bodyRetentionDeleted
+	// The request's name is a hash of the email address: the record names the request by uid only.
+	// (cause_ref.name is required by the schema: it carries the uid too.)
+	ev.ObjectName = ""
+	ev.Cause.Name = string(cr.UID)
 	ev.Action = auditActionRetentionDelete
 	ev.Verb = "delete"
 	ev.HTTPMethod = "DELETE"

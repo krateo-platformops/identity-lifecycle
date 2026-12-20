@@ -48,6 +48,9 @@ tests:
     template: templates/deployment.yaml
     set:
       accessRequest.retention.afterDecision: 720h
+      extraEnv:
+        - {name: OTEL_ENABLED, value: "true"}
+        - {name: OTEL_EXPORTER_OTLP_ENDPOINT, value: "http://otel.example.svc:4318"}
     asserts:
       - contains:
           path: spec.template.spec.containers[0].env
@@ -58,6 +61,9 @@ tests:
     documentIndex: 3
     set:
       accessRequest.retention.afterDecision: 720h
+      extraEnv:
+        - {name: OTEL_ENABLED, value: "true"}
+        - {name: OTEL_EXPORTER_OTLP_ENDPOINT, value: "http://otel.example.svc:4318"}
     asserts:
       - isKind: {of: Role}
       - contains:
@@ -79,3 +85,11 @@ tests:
       accessRequest.retention.afterDecision: 30days
     asserts:
       - failedTemplate: {}
+
+  - it: fails to render when retention is set and the audit plane is off, naming both keys
+    template: templates/deployment.yaml
+    set:
+      accessRequest.retention.afterDecision: 720h
+    asserts:
+      - failedTemplate:
+          errorPattern: "accessRequest.retention.afterDecision.*OTEL_ENABLED"

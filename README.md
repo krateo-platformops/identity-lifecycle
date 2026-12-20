@@ -927,26 +927,30 @@ provisioning has settled.
    endpoint **accepted** it (an HTTP 2xx). Only then does it write `status.audit.decisionRecordedAt` (and
    `status.audit.recordedDecidedAt`, the `status.decidedAt` it stands for: a later decision needs its own record);
 2. once `now - status.decidedAt` reaches the window, it emits a second record, `accessrequest.retention_delete`
-   (`access request data deleted after retention`, the request's uid, no personal data), waits for its acceptance too,
+   (`access request data deleted after retention`; the request is named by its uid only, not its name, which is a hash of the email address; no personal data), waits for its acceptance too,
    and only then deletes the request. The record comes first: a delete that then fails is retried and records again.
 
 If either cannot be confirmed (the audit plane is off because `OTEL_ENABLED` is unset, or the endpoint is down or
 refuses), the request is **kept, past the window if need be**, with the condition `RetentionBlocked=True` (reason
 `AuditRecordNotConfirmed`, or `ProvisioningInProgress`), a Warning event `RetentionBlocked`, and the counter
 `krateo_accessrequest_retention_blocked_total{reason}`; it is retried every pass and deleted as soon as it can be
-recorded. **Retention without the audit plane therefore deletes nothing**: set `OTEL_ENABLED` and the OTLP endpoint
-(`extraEnv`). A request decided before retention was turned on has no `status.audit`: its decision is recorded on the
+recorded. **Retention without the audit plane is refused at render time**: the chart fails when
+`accessRequest.retention.afterDecision` is set without `extraEnv` `OTEL_ENABLED=true` and an OTLP endpoint
+(`OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`); a sink that is down at run time is the keep-and-warn case above. A request decided before retention was turned on has no `status.audit`: its decision is recorded on the
 first pass, and it is deleted only after that, never silently. `krateo_accessrequest_retention_deleted_total` counts
 deletions. Logs and metrics carry no personal data.
 
-What "confirmed" means: the OTLP endpoint answered 2xx for the record. That is the strongest answer the audit plane
-gives (the emitter itself is fire and forget); it does not prove that a store behind the endpoint committed it. The
+What "confirmed" means: the OTLP endpoint answered 2xx for the record. That is the strongest answer available to a
+component today: the audit library offers no read path (a query or lookup of the audit store; its conformance queries
+are run by operators against ClickHouse with a read-only client), and the emitter itself is fire and forget. A 2xx
+proves the (node-local) collector accepted the batch; it does not prove the record is in the audit store. Confirming by
+reading the record back needs a read path from the audit store to this controller. The
 acknowledgement is held in memory: after a restart a record is emitted again, so a decision record may appear twice.
 
 **Not covered.** HubSpot's copy of a request (when `accessRequest.hubspot` is on) is not touched: its retention is
 HubSpot's. The join GroupMembership keeps its annotation `access.krateo.io/access-request` and its name
 `<request>-join`, which carry the request's name (a hash of the email address): a pseudonymous identifier that stays with
-the membership. Kubernetes Events name the username, not the requester.
+the membership for as long as it exists (the user account it belongs to still exists). Kubernetes Events name the username, not the requester.
 
 The controller's Role gains `delete` on `accessrequests` and `patch` on `accessrequests/status` **only when
 `afterDecision` is set**. The window is measured from `status.decidedAt`, the time the controller first acted on the

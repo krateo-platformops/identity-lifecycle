@@ -279,7 +279,7 @@ accessRequest:
   # and waits for its acceptance too, before it deletes. If either cannot be confirmed (the audit
   # plane is off: OTEL_ENABLED unset, or the endpoint is down) the request is KEPT, past the window if need be,
   # with the condition RetentionBlocked and a Warning event, and retried. Retention without the audit
-  # plane therefore deletes nothing: set OTEL_ENABLED and the OTLP endpoint (extraEnv). An approved
+  # plane is refused at render time: with afterDecision set, extraEnv must carry OTEL_ENABLED=true and an OTLP endpoint (a sink down at run time keeps and warns). An approved
   # request still being provisioned is kept until it has settled. A request decided before this
   # was turned on gets its decision recorded on the first pass and is deleted afterwards, never
   # without that. The acceptance is the endpoint's answer, not proof that a store behind it has
