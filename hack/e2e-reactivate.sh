@@ -215,6 +215,10 @@ helm install il-crds "$W/identity-lifecycle-crds" -n krateo-system --wait --time
   && pass "identity-lifecycle-crds installed" || { fail "CRD chart install"; cat "$W/hc.log"; diagnose; exit 1; }
 REPO=${IL_IMAGE%:*}; TAG=${IL_IMAGE##*:}
 cat > "$W/values.yaml" <<VALEOF
+# The chart requires the KOG's configuration for GroupMemberships; this run writes none (it tests UserLifecycle).
+groupMemberships:
+  kog:
+    configurationRef: {name: keycloak-admin, namespace: krateo-system}
 image:
   repository: $REPO
   tag: "$TAG"
