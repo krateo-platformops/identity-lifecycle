@@ -369,6 +369,8 @@ named "accessrequests status.audit" $AR_CRD '["properties","status","properties"
 # userlifecycles: foreground deletion of a user's bindings; the collision guard on the hashed label form
 named "userlifecycles status.pendingDependentDeletions" $UL_CRD '["properties","status","properties","pendingDependentDeletions"]' '{"type":"integer"}'
 named "userlifecycles status.skippedForeignMatches" $UL_CRD '["properties","status","properties","skippedForeignMatches"]' '{"type":"integer"}'
+# userlifecycles: the disable this UserLifecycle sent, so that a return to Active enables exactly that account
+named "userlifecycles status.accountDisabledAt" $UL_CRD '["properties","status","properties","accountDisabledAt"]' '{"format":"date-time","type":"string"}'
 # confirmations: a resend carries neither tokenHash nor username, so spec.required is exactly [submission] now, and the CEL
 # rule below is added to spec's x-kubernetes-validations ("a confirmation is immutable" stays: it is part of the value).
 named "accessrequestconfirmations spec.resend" $CONF_CRD '["properties","spec","properties","resend"]' '{"type":"boolean"}'

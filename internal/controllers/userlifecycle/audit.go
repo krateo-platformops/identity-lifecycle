@@ -29,6 +29,7 @@ import (
 // Closed-set record bodies, per action and outcome.
 var bodies = map[string][2]string{ // action -> {success, failure}
 	auditActionDeactivateUser: {"account disabled", "account disable failed"},
+	auditActionReactivateUser: {"account enabled", "account enable failed"},
 	auditActionLogout:         {"sessions revoked", "session revocation failed"},
 	auditActionRevokeBinding:  {"grant revoked", "grant revocation failed"},
 	auditActionRevokeIdentity: {"identity deleted", "identity deletion failed"},

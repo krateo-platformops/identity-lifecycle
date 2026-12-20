@@ -188,6 +188,16 @@ spec:
             description: A UserLifecycleStatus represents the observed lifecycle state
               of a user.
             properties:
+              accountDisabledAt:
+                description: |-
+                  AccountDisabledAt: when THIS UserLifecycle disabled the account at the
+                  identity provider (the write was sent and answered). It is the only
+                  thing that lets a return to Active re-enable the account: an account the
+                  controller did not disable (already disabled by someone else, or never
+                  disabled) is never enabled by it. Cleared once the account is enabled
+                  again (or found already enabled, or gone).
+                format: date-time
+                type: string
               conditions:
                 description: Conditions of the resource.
                 items:

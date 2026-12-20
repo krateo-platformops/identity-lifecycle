@@ -168,6 +168,10 @@ func (in *UserLifecycleStatus) DeepCopyInto(out *UserLifecycleStatus) {
 		in, out := &in.DeprovisionedAt, &out.DeprovisionedAt
 		*out = (*in).DeepCopy()
 	}
+	if in.AccountDisabledAt != nil {
+		in, out := &in.AccountDisabledAt, &out.AccountDisabledAt
+		*out = (*in).DeepCopy()
+	}
 	if in.SessionsLoggedOutAt != nil {
 		in, out := &in.SessionsLoggedOutAt, &out.SessionsLoggedOutAt
 		*out = (*in).DeepCopy()

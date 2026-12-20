@@ -58,6 +58,30 @@ See [examples/userlifecycle.yaml](examples/userlifecycle.yaml). The CRD is
 generated into [crds/](crds/) and shipped, with the `GroupMembership` CRD, by
 the [identity-lifecycle-crds](helm/identity-lifecycle-crds/) chart.
 
+### Reactivating a user
+
+Moving a `UserLifecycle` from `Deactivated` back to `Active` **enables the account at the identity provider again**, but
+only an account this `UserLifecycle` disabled. When the controller disables the account (the write reaches the provider) it
+records the time in `status.accountDisabledAt`. On the transition to `Active` with that record set it enables the account,
+clears the record, sets the condition `AccountEnabled` (`True`), emits the event `IdentityProviderUserEnabled` and writes one
+audit record, action `reactivate.user` (verb `put`, outcome `success` or `failure`, the same shape as `deactivate.user`).
+
+- A `UserLifecycle` that is `Active` from creation, or that never disabled the account (it was already disabled by someone
+  else when the lifecycle arrived), never touches the account: no record, so no enable.
+- The audit record does not gate the enable: it is an un-revocation, and the sink being down must not keep a person locked
+  out. The record is emitted at the same place as every other (fire and forget, retried by the exporter).
+- A `UserLifecycle` deactivated by a release older than the one that introduced `status.accountDisabledAt` has no record, and
+  nothing in its old status proves the controller sent the disable (`sessionsLoggedOutAt` and `deprovisionedAt` are written
+  whether or not it did). It is therefore **not guessed**: set `Active`, it leaves the account as it is and reports
+  `AccountEnabled=False`, reason `NoDisableRecord`. The same condition appears when the account was already disabled by
+  someone else when the lifecycle arrived. To enable such an account, enable it at the identity provider.
+- Repeated reconciles of `Active` do nothing more. A failed enable keeps the record and is retried on the next poll.
+- If the account no longer exists at the provider, the record is dropped without retrying: a Warning event
+  `IdentityProviderUserNotFound` and the condition `AccountEnabled=False`, reason `UserNotFound`.
+- **Nothing the deactivation deleted is restored**: not RoleBindings or ClusterRoleBindings, not identity resources, not
+  `GroupMembership`s, not client grants, and the ended sessions do not come back. Those come back declaratively from whoever
+  owns them (for example a `GroupMembership` from the realm chart), not from this controller.
+
 Deleting a `UserLifecycle` CR does **not** touch downstream grants: the CR is a
 lifecycle tracker, grants belong to the user.
 
@@ -1218,6 +1242,7 @@ a failed de-provisioning step is what an auditor looks for. Records go out when
 | `krateo.action` | write | verb | target | body (closed set) |
 |---|---|---|---|---|
 | `deactivate.user` | IdP `PUT /users/{id}` (`enabled=false`) | `put` | `server.address` (IdP host); `cause_ref` the UserLifecycle | `account disabled`, `account disable failed` |
+| `reactivate.user` | IdP `PUT /users/{id}` (`enabled=true`) | `put` | `server.address` (IdP host); `cause_ref` the UserLifecycle | `account enabled`, `account enable failed` |
 | `session.logout` | IdP `POST /users/{id}/logout` | `post` | same | `sessions revoked`, `session revocation failed` |
 | `revoke.client_grant` | IdP `DELETE /users/{id}/consents/{clientId}` | `delete` | same | `client access revoked`, `client access revocation failed` |
 | `revoke.binding` | delete a RoleBinding / ClusterRoleBinding of the user | `delete` | the binding | `grant revoked`, `grant revocation failed` |

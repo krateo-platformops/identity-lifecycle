@@ -4,7 +4,13 @@
 // while the reconcile loop de-provisions downstream identities.
 package idp
 
-import "context"
+import (
+	"context"
+	"errors"
+)
+
+// ErrUserNotFound: the identity provider has no account of that username.
+var ErrUserNotFound = errors.New("the identity provider has no such user")
 
 // A Write is the admin write a gateway call sent to the identity provider,
 // for its audit record: the HTTP method and the status the provider answered.
@@ -29,6 +35,11 @@ type Gateway interface {
 
 	// Disable disables the user account at the identity provider.
 	Disable(ctx context.Context, username string) (Write, error)
+
+	// Enable enables the user account at the identity provider. An account
+	// already enabled sends nothing (the zero Write); no account at all is
+	// ErrUserNotFound.
+	Enable(ctx context.Context, username string) (Write, error)
 
 	// Logout revokes every active session of the user, propagating an
 	// OIDC back-channel logout to the clients that registered one.
@@ -56,6 +67,9 @@ func (NopGateway) IsDisabled(_ context.Context, _ string) (bool, error) { return
 
 // Disable does nothing.
 func (NopGateway) Disable(_ context.Context, _ string) (Write, error) { return Write{}, nil }
+
+// Enable does nothing.
+func (NopGateway) Enable(_ context.Context, _ string) (Write, error) { return Write{}, nil }
 
 // Logout does nothing.
 func (NopGateway) Logout(_ context.Context, _ string) (Write, error) { return Write{}, nil }
