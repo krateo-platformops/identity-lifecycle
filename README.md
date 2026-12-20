@@ -70,6 +70,11 @@ audit record, action `reactivate.user` (verb `put`, outcome `success` or `failur
   else when the lifecycle arrived), never touches the account: no record, so no enable.
 - The audit record does not gate the enable: it is an un-revocation, and the sink being down must not keep a person locked
   out. The record is emitted at the same place as every other (fire and forget, retried by the exporter).
+- A `UserLifecycle` deactivated by a release older than the one that introduced `status.accountDisabledAt` has no record, and
+  nothing in its old status proves the controller sent the disable (`sessionsLoggedOutAt` and `deprovisionedAt` are written
+  whether or not it did). It is therefore **not guessed**: set `Active`, it leaves the account as it is and reports
+  `AccountEnabled=False`, reason `NoDisableRecord`. The same condition appears when the account was already disabled by
+  someone else when the lifecycle arrived. To enable such an account, enable it at the identity provider.
 - Repeated reconciles of `Active` do nothing more. A failed enable keeps the record and is retried on the next poll.
 - If the account no longer exists at the provider, the record is dropped without retrying: a Warning event
   `IdentityProviderUserNotFound` and the condition `AccountEnabled=False`, reason `UserNotFound`.

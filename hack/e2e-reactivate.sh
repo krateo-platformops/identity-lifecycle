@@ -17,7 +17,11 @@
 #      session is not brought back. They come back from whoever owns them (e.g. the realm chart), not from here.
 #   4. Controls: a user disabled by hand in Keycloak with an Active UserLifecycle that never disabled it stays
 #      disabled; a user whose UserLifecycle was Active from creation is never touched.
-#   5. No Forbidden in the controller logs.
+#   5. UPGRADE: a UserLifecycle deactivated by the published release PRIOR_VERSION (which wrote no
+#      status.accountDisabledAt), then the release upgraded to this tree, then set Active: nothing proves that
+#      lifecycle disabled the account, so the account stays disabled, with AccountEnabled=False reason
+#      NoDisableRecord, and no event or record.
+#   6. No Forbidden in the controller logs.
 # Secrets are generated per run, live only in variables and in the kind cluster, and are never printed.
 set -uo pipefail
 : "${KUBECONFIG:?point KUBECONFIG at a disposable kind cluster}"
@@ -27,6 +31,8 @@ KC_READY_SECONDS="${KC_READY_SECONDS:-900}"
 OTEL_IMAGE="${OTEL_IMAGE:-ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.166.0}"
 READER_IMAGE="${READER_IMAGE:-busybox:1.37}"
 PF_PORT=18091
+# The release that predates status.accountDisabledAt: a UserLifecycle it deactivated is upgraded below.
+PRIOR_VERSION="${PRIOR_VERSION:-0.16.0}"
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 W="$(mktemp -d)"
 export HELM_CONFIG_HOME="$W/helm/config" HELM_CACHE_HOME="$W/helm/cache" HELM_DATA_HOME="$W/helm/data"
@@ -95,7 +101,7 @@ ROLES=$(for r in manage-users view-users; do A "$KC/admin/realms/c4/clients/$RM/
 A -X POST "$KC/admin/realms/c4/users/$SA/role-mappings/clients/$RM" -d "$ROLES"
 A -X POST "$KC/admin/realms/c4/users" -d "{\"username\":\"mario.rossi\",\"enabled\":true,\"email\":\"mario.rossi@example.invalid\",\"emailVerified\":true,\"firstName\":\"Mario\",\"lastName\":\"Rossi\",\"credentials\":[{\"type\":\"password\",\"value\":\"$UPW\",\"temporary\":false}]}"
 A -X POST "$KC/admin/realms/c4/users" -d "{\"username\":\"luigi.verdi\",\"enabled\":true,\"email\":\"luigi.verdi@example.invalid\",\"emailVerified\":true,\"firstName\":\"Luigi\",\"lastName\":\"Verdi\",\"credentials\":[{\"type\":\"password\",\"value\":\"$UPW\",\"temporary\":false}]}"
-for u in anna.bianchi carla.neri; do
+for u in anna.bianchi carla.neri sara.gialli; do
   A -X POST "$KC/admin/realms/c4/users" -d "{\"username\":\"$u\",\"enabled\":true,\"email\":\"$u@example.invalid\",\"emailVerified\":true,\"credentials\":[{\"type\":\"password\",\"value\":\"$UPW\",\"temporary\":false}]}"
 done
 # A public client that may sign users in with the password grant: the way the fixture opens a session.
@@ -206,23 +212,17 @@ spec: {selector: {app: otel}, ports: [{port: 4318, targetPort: 4318}]}
 EOF
 kubectl -n idp rollout status deploy/otel --timeout=300s >/dev/null && pass "OTLP collector up" || { fail "OTLP collector"; kubectl -n idp describe pods -l app=otel 2>&1 | tail -20; exit 1; }
 
-step "4. This tree's chart and CRDs, the controller image $IL_IMAGE"
+step "4. The prior release $PRIOR_VERSION (published charts), then this tree's chart, CRDs and image $IL_IMAGE"
 for c in identity-lifecycle-crds identity-lifecycle; do
   cp -R "$ROOT/helm/$c" "$W/$c"
   sed -i.bak 's/CHART_VERSION/0.0.0-e2e/g' "$W/$c/Chart.yaml" "$W/$c/values.yaml"
 done
-helm install il-crds "$W/identity-lifecycle-crds" -n krateo-system --wait --timeout 2m > "$W/hc.log" 2>&1 \
-  && pass "identity-lifecycle-crds installed" || { fail "CRD chart install"; cat "$W/hc.log"; diagnose; exit 1; }
 REPO=${IL_IMAGE%:*}; TAG=${IL_IMAGE##*:}
-cat > "$W/values.yaml" <<VALEOF
+common_values() { cat <<VALEOF
 # The chart requires the KOG's configuration for GroupMemberships; this run writes none (it tests UserLifecycle).
 groupMemberships:
   kog:
     configurationRef: {name: keycloak-admin, namespace: krateo-system}
-image:
-  repository: $REPO
-  tag: "$TAG"
-  pullPolicy: Never
 identityProvider:
   secretNamespaces:
     - krateo-system
@@ -238,8 +238,19 @@ extraEnv:
   - name: OTEL_EXPORTER_OTLP_ENDPOINT
     value: http://otel.idp.svc:4318
 VALEOF
-helm install il "$W/identity-lifecycle" -n krateo-system -f "$W/values.yaml" --wait --timeout 5m > "$W/h.log" 2>&1 \
-  && pass "chart installed" || { fail "chart install"; cat "$W/h.log"; diagnose; exit 1; }
+}
+common_values > "$W/prior-values.yaml"
+{ common_values; cat <<VALEOF
+image:
+  repository: $REPO
+  tag: "$TAG"
+  pullPolicy: Never
+VALEOF
+} > "$W/values.yaml"
+helm install il-crds oci://ghcr.io/krateo-platformops/charts/identity-lifecycle-crds --version "$PRIOR_VERSION" -n krateo-system --wait --timeout 2m > "$W/hc.log" 2>&1 \
+  && pass "identity-lifecycle-crds $PRIOR_VERSION installed" || { fail "prior CRD chart install"; cat "$W/hc.log"; diagnose; exit 1; }
+helm install il oci://ghcr.io/krateo-platformops/charts/identity-lifecycle --version "$PRIOR_VERSION" -n krateo-system -f "$W/prior-values.yaml" --wait --timeout 5m > "$W/h.log" 2>&1 \
+  && pass "identity-lifecycle $PRIOR_VERSION installed" || { fail "prior chart install"; cat "$W/h.log"; diagnose; exit 1; }
 
 ul() { # ul <name> <username> <state>
   cat <<ULEOF
@@ -269,6 +280,26 @@ audit_records() {
     | {a: ((.attributes // []) | map({(.key): (.value | to_entries[0].value)}) | add // {}), body: (.body.stringValue // "")}]'
 }
 nrec() { audit_records | jq --arg act "$1" --arg u "$2" '[.[] | select(.a["krateo.action"] == $act and .a["krateo.audit.affected_user.name"] == $u)] | length'; }
+
+step "4b. sara.gialli is deactivated by $PRIOR_VERSION (no status.accountDisabledAt exists there), then the release is upgraded to this tree"
+ul sara-gialli sara.gialli Deactivated | kubectl apply -f - >/dev/null
+waitFor 120 sh -c '[ "$(kubectl get userlifecycle sara-gialli -o jsonpath={.status.phase})" = Deprovisioned ]' && pass "$PRIOR_VERSION: sara-gialli Deprovisioned" || fail "sara phase: $(phase sara-gialli)"
+expect "$(enabled sara.gialli)" "false" "$PRIOR_VERSION disabled sara's account"
+expect "$(disabledAt sara-gialli)" "" "no accountDisabledAt on a lifecycle $PRIOR_VERSION deactivated"
+helm upgrade il-crds "$W/identity-lifecycle-crds" -n krateo-system --wait --timeout 2m > "$W/hc-up.log" 2>&1 \
+  && pass "identity-lifecycle-crds upgraded to this tree" || { fail "CRD chart upgrade"; cat "$W/hc-up.log"; diagnose; exit 1; }
+helm upgrade il "$W/identity-lifecycle" -n krateo-system -f "$W/values.yaml" --wait --timeout 5m > "$W/h-up.log" 2>&1 \
+  && pass "identity-lifecycle upgraded to this tree" || { fail "chart upgrade"; cat "$W/h-up.log"; diagnose; exit 1; }
+expect "$(kubectl -n krateo-system get deploy identity-lifecycle-controller -o jsonpath='{.spec.template.spec.containers[0].image}')" "$IL_IMAGE" "the controller runs this tree's image"
+sleep 30
+expect "$(enabled sara.gialli)" "false" "after the upgrade sara is still disabled (Deactivated: nothing enabled)"
+setstate sara-gialli Active
+waitFor 60 sh -c '[ "$(kubectl get userlifecycle sara-gialli -o jsonpath={.status.phase})" = Active ]' && pass "sara-gialli is Active" || fail "sara phase: $(phase sara-gialli)"
+waitFor 30 sh -c '[ "$(kubectl get userlifecycle sara-gialli -o jsonpath="{.status.conditions[?(@.type==\"AccountEnabled\")].reason}")" = NoDisableRecord ]' && pass "sara: AccountEnabled=False reason NoDisableRecord (nothing proves this lifecycle disabled the account)" || fail "sara conditions: $(kubectl get userlifecycle sara-gialli -o jsonpath='{.status.conditions[*].type}/{.status.conditions[*].reason}')"
+expect "$(kubectl get userlifecycle sara-gialli -o jsonpath='{.status.conditions[?(@.type=="AccountEnabled")].status}')" "False" "sara: the condition is False"
+sleep 30
+expect "$(enabled sara.gialli)" "false" "sara's account, disabled by $PRIOR_VERSION, stays disabled (it is not guessed to be ours)"
+expect "$(ev_count sara-gialli IdentityProviderUserEnabled)" "0" "no IdentityProviderUserEnabled for sara"
 
 step "5. Controls: carla is Active from creation; anna is disabled by hand, with an Active UserLifecycle"
 ANNA_ID="$(A "$KC/admin/realms/c4/users?username=anna.bianchi&exact=true" | jq -r '.[0].id')"
@@ -317,7 +348,7 @@ expect "$(disabledAt anna-bianchi)" "" "anna's UserLifecycle never recorded a di
 expect "$(enabled carla.neri)" "true" "carla (Active from creation) untouched"
 expect "$(enabled luigi.verdi)" "true" "luigi (no UserLifecycle) untouched"
 expect "$(kubectl -n tenant-a get rolebinding view-luigi -o name 2>/dev/null)" "rolebinding.rbac.authorization.k8s.io/view-luigi" "luigi's RoleBinding untouched"
-expect "$(nrec reactivate.user anna.bianchi)$(nrec reactivate.user carla.neri)$(nrec reactivate.user luigi.verdi)" "000" "OTLP: no reactivate.user record for the controls"
+expect "$(nrec reactivate.user anna.bianchi)$(nrec reactivate.user carla.neri)$(nrec reactivate.user luigi.verdi)$(nrec reactivate.user sara.gialli)" "0000" "OTLP: no reactivate.user record for the controls"
 expect "$(ev_count anna-bianchi IdentityProviderUserEnabled)$(ev_count carla-neri IdentityProviderUserEnabled)" "00" "no IdentityProviderUserEnabled event for the controls"
 expect "$(audit_records | jq '[.[] | select(.a["krateo.audit.incomplete"] != null)] | length')" "0" "OTLP: no record is marked incomplete"
 

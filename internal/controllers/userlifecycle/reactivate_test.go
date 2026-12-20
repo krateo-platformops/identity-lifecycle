@@ -237,3 +237,45 @@ func TestSecondDeactivationRecordsAgain(t *testing.T) {
 		t.Fatal("the second deactivation did not record its disable")
 	}
 }
+
+// A lifecycle deactivated by a release without the record (no accountDisabledAt on a Deprovisioned
+// status): back to Active it leaves the account alone and says why; the verdict goes at the next
+// deactivation.
+func TestReactivationWithoutARecordSaysSo(t *testing.T) {
+	gw := newEnableGateway()
+	f := deactivatedOnce(t, gw)
+	cr, _ := f.get(t)
+	cr.Status.AccountDisabledAt = nil // what a prior release left
+	if err := f.e.kube.Status().Update(t.Context(), cr); err != nil {
+		t.Fatal(err)
+	}
+	f.setState(t, userlifecyclev1alpha1.StateActive)
+	f.passes(t, 4)
+	if gw.enables != 0 {
+		t.Fatalf("%d enables without a record", gw.enables)
+	}
+	cr, _ = f.get(t)
+	if c := cr.GetCondition(userlifecyclev1alpha1.TypeAccountEnabled); c.Status != metav1.ConditionFalse || c.Reason != userlifecyclev1alpha1.ReasonNoDisableRecord {
+		t.Fatalf("AccountEnabled = %+v, want False/NoDisableRecord", c)
+	}
+	f.setState(t, userlifecyclev1alpha1.StateDeactivated)
+	f.passes(t, 6)
+	cr, _ = f.get(t)
+	if c := cr.GetCondition(userlifecyclev1alpha1.TypeAccountEnabled); c.Reason == userlifecyclev1alpha1.ReasonNoDisableRecord {
+		t.Fatal("the NoDisableRecord verdict outlives the deactivation it described")
+	}
+}
+
+// Active from creation says nothing: there was no deactivation to explain.
+func TestActiveFromCreationRaisesNoCondition(t *testing.T) {
+	cr := deactivated()
+	cr.Spec.State = userlifecyclev1alpha1.StateActive
+	f := newReconcileFixture(t, newEnableGateway(), nil, cr)
+	f.passes(t, 4)
+	got, _ := f.get(t)
+	for _, c := range got.Status.Conditions {
+		if c.Type == userlifecyclev1alpha1.TypeAccountEnabled {
+			t.Fatalf("AccountEnabled = %+v for a lifecycle Active from creation", c)
+		}
+	}
+}

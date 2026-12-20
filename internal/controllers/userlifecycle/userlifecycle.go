@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -415,6 +416,7 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 
 	if cr.Spec.State != userlifecyclev1alpha1.StateDeactivated {
 		// Active (again): a later deactivation must log the sessions out anew.
+		wasDeactivated := cr.Status.Phase != "" && cr.Status.Phase != userlifecyclev1alpha1.PhaseActive
 		cr.Status.SessionsLoggedOutAt = nil
 		cr.Status.Phase = userlifecyclev1alpha1.PhaseActive
 		cr.SetConditions(commonv1.Available().WithMessage("user is active"))
@@ -426,12 +428,29 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 				Diff:             "the account this lifecycle disabled is to be enabled again",
 			}, nil
 		}
+		if wasDeactivated && cr.Spec.IdentityProvider != nil &&
+			!slices.ContainsFunc(cr.Status.Conditions, func(c commonv1.Condition) bool {
+				return c.Type == userlifecyclev1alpha1.TypeAccountEnabled
+			}) {
+			// Back to Active with no record that this lifecycle disabled the account: it was
+			// deactivated before the record existed (a release without status.accountDisabledAt), or
+			// the account was already disabled by someone else. Nothing proves it was this lifecycle
+			// that disabled it, so it is left as it is; said once, kept until the next deactivation.
+			cr.SetConditions(commonv1.Condition{Type: userlifecyclev1alpha1.TypeAccountEnabled, Status: metav1.ConditionFalse,
+				LastTransitionTime: metav1.Now(), Reason: userlifecyclev1alpha1.ReasonNoDisableRecord,
+				Message: "the account is left as it is: this lifecycle holds no record that it disabled it (deactivated before status.accountDisabledAt existed, or the account was already disabled by someone else)"})
+		}
 		e.excluded.Add(ctx, auditing.ActionReconcile, auditing.ReasonUnchanged, 1)
 		return reconciler.ExternalObservation{
 			ResourceExists:   true,
 			ResourceUpToDate: true,
 		}, nil
 	}
+
+	// Deactivated: a verdict of an earlier return to Active no longer holds.
+	cr.Status.Conditions = slices.DeleteFunc(cr.Status.Conditions, func(c commonv1.Condition) bool {
+		return c.Type == userlifecyclev1alpha1.TypeAccountEnabled
+	})
 
 	found, err := e.listGrants(ctx, cr)
 	if err != nil {

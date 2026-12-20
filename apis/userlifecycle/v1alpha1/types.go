@@ -152,6 +152,11 @@ const (
 
 	ReasonAccountEnabled  commonv1.ConditionReason = "Enabled"
 	ReasonAccountNotFound commonv1.ConditionReason = "UserNotFound"
+
+	// ReasonNoDisableRecord: back to Active without status.accountDisabledAt, so the account is
+	// left as it is (False): the lifecycle was deactivated before the record existed, or the account
+	// was already disabled by someone else.
+	ReasonNoDisableRecord commonv1.ConditionReason = "NoDisableRecord"
 )
 
 // A UserLifecycleStatus represents the observed lifecycle state of a user.
