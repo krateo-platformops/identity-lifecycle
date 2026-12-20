@@ -1189,6 +1189,62 @@ for u in e2eotheruid e2enoattr; do
   expect "$(ar "$r" '{.status.keycloakUserId}')/$(kcusers $u)/$(kcmails "$u@e2e.example.invalid")" "/1/0" "$u: no id recorded, still one user, no email"
 done
 
+step "10e. an approval whose GroupMembership the API server refuses: it says so, sends no email, and completes once admitted"
+# A control first: an ordinary approval, with nothing denied, never shows GroupMembershipNotAdmitted.
+E_NA0=notadm-ctl@e2e.example.invalid; R_NA0=$(arname $E_NA0)
+file $E_NA0 e2enactl
+decide "$R_NA0" Approved >/dev/null
+waitFor 120 sh -c "[ \"\$(kubectl -n $NS get accessrequest $R_NA0 -o jsonpath='{.status.phase}')\" = EmailQueued ]" \
+  && pass "control: an approval with nothing refused reaches EmailQueued" || fail "control phase: $(ar "$R_NA0" '{.status.phase}')"
+[ "$(ar "$R_NA0" '{.status.conditions[?(@.type=="Ready")].reason}')" != GroupMembershipNotAdmitted ] && pass "control: its Ready reason is not GroupMembershipNotAdmitted" || fail "control shows GroupMembershipNotAdmitted"
+expect "$(kubectl -n $NS get events --field-selector "involvedObject.name=$R_NA0,reason=GroupMembershipNotAdmitted" -o name 2>/dev/null | wc -l | tr -d ' ')" 0 "control: no GroupMembershipNotAdmitted event"
+expect "$(kcmails $E_NA0)" 1 "control: one set-password email"
+# Now the refusal, for this arm only: a ValidatingAdmissionPolicy that denies the membership kind, removed below.
+E_NA=notadm@e2e.example.invalid; R_NA=$(arname $E_NA)
+file $E_NA e2enotadm
+kubectl apply -f - >/dev/null <<EOF
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata: {name: e2e-deny-membership}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [keycloak.ogen.krateo.io]
+      apiVersions: ["*"]
+      operations: [CREATE]
+      resources: [keycloakusergroupmemberships]
+  validations:
+  - expression: "false"
+    message: "e2e-deny-membership: this kind is not admitted here"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata: {name: e2e-deny-membership}
+spec:
+  policyName: e2e-deny-membership
+  validationActions: [Deny]
+EOF
+sleep 5 # the policy takes effect
+decide "$R_NA" Approved >/dev/null
+waitFor 120 sh -c "[ \"\$(kubectl -n $NS get accessrequest $R_NA -o jsonpath='{.status.conditions[?(@.type==\"Ready\")].reason}')\" = GroupMembershipNotAdmitted ]" \
+  && pass "the request's Ready reason is GroupMembershipNotAdmitted" || fail "Ready: $(ar "$R_NA" '{.status.conditions[?(@.type=="Ready")].reason}: {.status.conditions[?(@.type=="Ready")].message}')"
+NAM=$(ar "$R_NA" '{.status.conditions[?(@.type=="Ready")].message}')
+grep -qF "${R_NA}-join" <<<"$NAM" && pass "it names the GroupMembership ${R_NA}-join" || fail "message lacks the GroupMembership: $NAM"
+grep -qF "e2e-deny-membership: this kind is not admitted here" <<<"$NAM" && pass "and carries the policy's own words" || fail "message lacks the policy's words: $NAM"
+for i in $(seq 1 15); do [ "$(kubectl -n $NS get events --field-selector "involvedObject.name=$R_NA,reason=GroupMembershipNotAdmitted,type=Warning" -o name 2>/dev/null | wc -l | tr -d ' ')" -ge 1 ] && break; sleep 2; done
+[ "$(kubectl -n $NS get events --field-selector "involvedObject.name=$R_NA,reason=GroupMembershipNotAdmitted,type=Warning" -o name 2>/dev/null | wc -l | tr -d ' ')" -ge 1 ] && pass "a Warning event GroupMembershipNotAdmitted exists on the request" || fail "no Warning event"
+sleep 20 # several passes while refused
+expect "$(kcusers e2enotadm)/$(kcmails $E_NA)" "1/0" "while refused: the user exists, NO set-password email was sent"
+expect "$(ar "$R_NA" '{.status.phase}')" UserCreated "while refused: the phase is UserCreated, not EmailQueued"
+kubectl delete validatingadmissionpolicybinding e2e-deny-membership >/dev/null; kubectl delete validatingadmissionpolicy e2e-deny-membership >/dev/null
+waitFor 180 sh -c "[ \"\$(kubectl -n $NS get accessrequest $R_NA -o jsonpath='{.status.phase}')\" = EmailQueued ]" \
+  && pass "policy lifted: the membership joins and the request completes (EmailQueued)" || fail "phase after lifting: $(ar "$R_NA" '{.status.phase}') $(ar "$R_NA" '{.status.conditions[?(@.type=="Ready")].reason}')"
+for i in $(seq 1 15); do [ "$(kcmails $E_NA)" -ge 1 ] && break; sleep 2; done
+sleep 10
+expect "$(kcmails $E_NA)" 1 "the set-password email went out exactly once"
+expect "$(A "$KC/admin/realms/krateo/users/$(kcuser e2enotadm)/groups" | jq -r '[.[].name]|join(",")')" "tenants" "the user is in group tenants"
+
 step "11. reject"
 file rej@e2e.example.invalid e2erej
 decide "$(arname rej@e2e.example.invalid)" Rejected >/dev/null
