@@ -246,8 +246,12 @@ and `delete` on that resource (no `update`, no `patch`).
 **Namespaces.** keycloak-config-kog >= 0.22.0 renders a ValidatingAdmissionPolicy that admits the
 creation of a KOG object only in its release namespace, in `admission.allowedNamespaces`, and in the
 namespaces matching `admission.namespaceSelector`. The namespace of every `GroupMembership` must be
-one of them, or the create is refused: the `GroupMembership` then stays `Pending` with
-`Synced=False` and the admission message, and retries. The realm chart's `users[].groups`
+one of them, or the create is refused: the `GroupMembership` then reports phase `NotAdmitted` and
+an `Admitted=False` condition (reason `NotAdmitted`; a type the runtime never overwrites, set `True` once the object is created) carrying the API server's refusal verbatim (plus a Warning event
+`KOGObjectNotAdmitted`, and `Synced=False` from the failed create), and retries with backoff until the namespace is admitted.
+The refusal can also be missing RBAC (Forbidden) or validation (Invalid); the verbatim message tells which.
+An `AccessRequest` waiting on it says so: `Ready=False`, reason `GroupMembershipNotAdmitted`, naming the `GroupMembership`
+and its message, and no set-password email is sent until the membership is in effect. The realm chart's `users[].groups`
 `GroupMemberships` live in the realm release namespace. The policy acts on CREATE only, so a
 `GroupMembership` that already has its object keeps it.
 

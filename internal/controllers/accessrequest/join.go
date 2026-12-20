@@ -42,6 +42,8 @@ const (
 	reasonGroupMembershipCreated plumbingevent.Reason = "GroupMembershipCreated"
 	reasonGroupMembershipWaiting plumbingevent.Reason = "GroupMembershipNotMember"
 	reasonGroupMembershipClash   plumbingevent.Reason = "GroupMembershipConflict"
+
+	reasonGroupMembershipNotAdmitted plumbingevent.Reason = "GroupMembershipNotAdmitted"
 )
 
 // joinName is the name of the GroupMembership of a request: deterministic, so
@@ -104,6 +106,15 @@ func (e *external) join(ctx context.Context, cr *accessrequestv1alpha1.AccessReq
 
 	if m := gm.Status.Member; m != nil && *m && gm.Status.Phase == groupmembershipv1alpha1.PhaseMember {
 		return true, e.persist(ctx, cr, func(st *accessrequestv1alpha1.AccessRequestStatus) { st.Group = want.Group })
+	}
+
+	if rc := gm.GetCondition(groupmembershipv1alpha1.TypeAdmitted); rc.Status == metav1.ConditionFalse && rc.Reason == groupmembershipv1alpha1.ReasonNotAdmitted {
+		// The membership cannot even be requested: say why now, not after joinWait.
+		msg := fmt.Sprintf("GroupMembership %s is %s: the API server refused the object that adds the user to group %q (an admission policy that does not admit this namespace, missing RBAC, or validation); it is retried and no email is sent until it is admitted: %s",
+			key.Name, rc.Reason, want.Group, rc.Message)
+		cr.SetConditions(notReady(accessrequestv1alpha1.ReasonGroupMembershipNotAdmitted, msg))
+		e.rec.Event(cr, plumbingevent.Warning(reasonGroupMembershipNotAdmitted, actionJoinGroup, errors.New(msg)))
+		return false, nil
 	}
 
 	phase := gm.Status.Phase
