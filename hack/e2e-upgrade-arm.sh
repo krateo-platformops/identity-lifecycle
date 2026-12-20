@@ -253,8 +253,9 @@ extraEnv:
   - name: OTEL_EXPORTER_OTLP_ENDPOINT
     value: http://otel.otel-sink.svc:4318
 YAML
+. "$ROOT/hack/audit-lines.sh"
 audit_records() { # every audit record received, as {a: attributes, body}
-  kubectl -n otel-sink exec deploy/otel -c reader -- cat /data/logs.json 2>/dev/null | jq -s '[.[] | .resourceLogs[]? | .scopeLogs[]? | .logRecords[]?
+  kubectl -n otel-sink exec deploy/otel -c reader -- cat /data/logs.json 2>/dev/null | audit_lines | jq -s '[.[] | .resourceLogs[]? | .scopeLogs[]? | .logRecords[]?
     | {a: ((.attributes // []) | map({(.key): (.value | to_entries[0].value)}) | add // {}), body: (.body.stringValue // "")}]'
 }
 records_for() { # records_for ACTION USERNAME -> count

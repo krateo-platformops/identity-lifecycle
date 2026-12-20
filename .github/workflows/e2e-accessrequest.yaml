@@ -17,6 +17,8 @@ on:
   pull_request:
     paths:
       - hack/e2e-accessrequest.sh
+      - hack/audit-lines.sh
+      - hack/audit-lines-selftest.sh
       - hack/e2e-upgrade-arm.sh
       - .github/workflows/e2e-accessrequest.yaml
       - internal/**
@@ -71,6 +73,8 @@ jobs:
       REALM_VERSION: "0.7.5"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: audit-file parser self-test
+        run: bash hack/audit-lines-selftest.sh
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with:
           version: v3.19.0

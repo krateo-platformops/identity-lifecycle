@@ -15,6 +15,8 @@ on:
   pull_request:
     paths:
       - hack/e2e-kind.sh
+      - hack/audit-lines.sh
+      - hack/audit-lines-selftest.sh
       - .github/workflows/e2e-kind.yaml
 
 permissions:
@@ -29,6 +31,8 @@ jobs:
       KC_IMAGE: ${{ inputs.keycloak_image || 'quay.io/keycloak/keycloak:26.6.3' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: audit-file parser self-test
+        run: bash hack/audit-lines-selftest.sh
       - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
         with:
           install_only: true
