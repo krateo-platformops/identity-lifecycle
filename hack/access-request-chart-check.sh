@@ -16,8 +16,15 @@ trap 'rm -rf "$tmp"' EXIT
 cp -R "$root/helm/identity-lifecycle" "$tmp/chart"
 sed -i.bak 's/CHART_VERSION/0.0.0/g' "$tmp/chart/Chart.yaml" "$tmp/chart/values.yaml"
 cat > "$tmp/on.yaml" <<'VALUES'
+extraEnv:
+  - name: OTEL_ENABLED
+    value: "true"
+  - name: OTEL_EXPORTER_OTLP_ENDPOINT
+    value: "http://otel:4318"
 accessRequest:
   enabled: true
+  retention:
+    afterDecision: 720h
   keycloak: {url: "https://kc.example.com", realm: krateo, issuer: "https://kc.example.com/realms/krateo", clientId: il, clientSecretRef: {name: kc, key: secret}}
   hubspot: {enabled: true, portalId: "1", formGuid: g, processingConsentText: x, tokenSecretRef: {name: hs-token, key: token}}
   authn: {usernameCheckCRDVerified: true}
