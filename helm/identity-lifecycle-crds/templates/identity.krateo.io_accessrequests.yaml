@@ -348,6 +348,37 @@ spec:
                       this time.'
                     format: date-time
                     type: string
+                  retentionDoneAt:
+                    description: |-
+                      RetentionDoneAt: when the retention cleanup of the HubSpot copy was done (the contact
+                      archived, its krateo_demo_* properties cleared, or no contact found). Set only from
+                      HubSpot's answer. A request is deleted by retention only after this is set (when the
+                      HubSpot copy is on): the request holds the only link to the contact.
+                    format: date-time
+                    type: string
+                  retentionFailures:
+                    description: 'RetentionFailures: consecutive failed cleanup attempts;
+                      reset by a success.'
+                    format: int32
+                    type: integer
+                  retentionNextAttemptAt:
+                    description: 'RetentionNextAttemptAt: the cleanup is not retried
+                      before this time (doubling backoff).'
+                    format: date-time
+                    type: string
+                  retentionRecordedAt:
+                    description: 'RetentionRecordedAt: when the audit sink accepted
+                      the record of the cleanup.'
+                    format: date-time
+                    type: string
+                  retentionResult:
+                    description: 'RetentionResult: what the cleanup did: archived,
+                      cleared or notfound.'
+                    enum:
+                    - archived
+                    - cleared
+                    - notfound
+                    type: string
                   syncedAt:
                     description: 'SyncedAt: when HubSpot last accepted a write.'
                     format: date-time

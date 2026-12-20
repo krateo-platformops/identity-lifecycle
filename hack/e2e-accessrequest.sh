@@ -455,9 +455,18 @@ groupMemberships:
     configurationRef: {name: keycloak-admin, namespace: krateo-system}
 image: {repository: "${IMAGE%%:*}", tag: "${IMAGE#*:}", pullPolicy: IfNotPresent}
 controller: {pollInterval: 15s}
+# The HubSpot copy below needs retention (the render refuses it without), and retention needs the audit plane: a window no
+# request of this run reaches (10 years) and an OTLP endpoint nothing listens on (a sink down only keeps and warns).
+extraEnv:
+  - name: OTEL_ENABLED
+    value: "true"
+  - name: OTEL_EXPORTER_OTLP_ENDPOINT
+    value: "http://127.0.0.1:4318"
 accessRequest:
   enabled: true
   namespace: $NS
+  retention:
+    afterDecision: 87600h
   keycloak:
     url: http://keycloak.idp.svc.cluster.local:8080
     realm: krateo

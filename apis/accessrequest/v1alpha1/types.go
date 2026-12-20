@@ -182,6 +182,12 @@ const (
 	// (or lost a concurrent edit); retried with backoff.
 	ReasonPriorTrialResolveFailed prv1.ConditionReason = "PriorTrialResolveFailed"
 
+	// ReasonHubSpotCleanupPending: retention is on and the request is past its window, but the
+	// HubSpot copy of it is not cleaned up yet (HubSpot down, the token missing or refused). The
+	// request holds the only link to the contact, so it is kept and the cleanup retried on a
+	// doubling backoff.
+	ReasonHubSpotCleanupPending prv1.ConditionReason = "HubSpotCleanupPending"
+
 	// ReasonAuditRecordNotConfirmed: retention is on and the request is past its window, but its
 	// decision record is not confirmed in the audit trail (the audit plane is off, or the sink did
 	// not accept it). Nothing is deleted without its record: the request is kept and the controller
@@ -345,7 +351,33 @@ type HubSpotStatus struct {
 
 	// NextAttemptAt: no HubSpot write is retried before this time.
 	NextAttemptAt *metav1.Time `json:"nextAttemptAt,omitempty"`
+
+	// RetentionDoneAt: when the retention cleanup of the HubSpot copy was done (the contact
+	// archived, its krateo_demo_* properties cleared, or no contact found). Set only from
+	// HubSpot's answer. A request is deleted by retention only after this is set (when the
+	// HubSpot copy is on): the request holds the only link to the contact.
+	RetentionDoneAt *metav1.Time `json:"retentionDoneAt,omitempty"`
+
+	// RetentionResult: what the cleanup did: archived, cleared or notfound.
+	// +kubebuilder:validation:Enum=archived;cleared;notfound
+	RetentionResult string `json:"retentionResult,omitempty"`
+
+	// RetentionRecordedAt: when the audit sink accepted the record of the cleanup.
+	RetentionRecordedAt *metav1.Time `json:"retentionRecordedAt,omitempty"`
+
+	// RetentionFailures: consecutive failed cleanup attempts; reset by a success.
+	RetentionFailures int32 `json:"retentionFailures,omitempty"`
+
+	// RetentionNextAttemptAt: the cleanup is not retried before this time (doubling backoff).
+	RetentionNextAttemptAt *metav1.Time `json:"retentionNextAttemptAt,omitempty"`
 }
+
+// The results of the HubSpot retention cleanup (status.hubspot.retentionResult).
+const (
+	HubSpotCleanupArchived = "archived"
+	HubSpotCleanupCleared  = "cleared"
+	HubSpotCleanupNotFound = "notfound"
+)
 
 // ConflictStatus is the retry of a Conflict: the controller re-checks the
 // username with exponential backoff and jitter, and gives up the fast retries

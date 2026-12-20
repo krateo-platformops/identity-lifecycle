@@ -89,3 +89,69 @@ func TestCallsAndErrors(t *testing.T) {
 		t.Fatal("no token: nothing sent")
 	}
 }
+
+func TestRetentionCalls(t *testing.T) {
+	type call struct{ method, uri, auth string }
+	var calls []call
+	status, body := http.StatusOK, ""
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls = append(calls, call{r.Method, r.URL.RequestURI(), r.Header.Get("Authorization")})
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+	c := New(Config{APIBaseURL: srv.URL})
+	ctx := context.Background()
+	const token = "pat-test-token-value"
+
+	body = `{"id":"42","properties":{"createdate":"2026-12-20T10:00:00.123Z"}}`
+	ct, _, err := c.FindContact(ctx, token, ContactRef{Email: "a@example.com"})
+	if err != nil || ct == nil || ct.ID != "42" || !ct.CreatedAt.Equal(time.Date(2026, 12, 20, 10, 0, 0, 123000000, time.UTC)) {
+		t.Fatalf("find: %v %+v", err, ct)
+	}
+	if got := calls[0]; got.method != "GET" || got.auth != "Bearer "+token || got.uri != "/crm/v3/objects/contacts/a@example.com?idProperty=email&properties=createdate" && got.uri != "/crm/v3/objects/contacts/a%40example.com?idProperty=email&properties=createdate" {
+		t.Fatalf("find call %+v", got)
+	}
+	if _, _, err := c.FindContact(ctx, token, ContactRef{ID: "42"}); err != nil || calls[1].uri != "/crm/v3/objects/contacts/42?properties=createdate" {
+		t.Fatalf("find by id: %v %+v", err, calls[1])
+	}
+	status = http.StatusNotFound
+	if ct, _, err := c.FindContact(ctx, token, ContactRef{Email: "a@example.com"}); err != nil || ct != nil {
+		t.Fatalf("404 is no contact, not an error: %v %v", err, ct)
+	}
+	status = http.StatusServiceUnavailable
+	if _, _, err := c.FindContact(ctx, token, ContactRef{Email: "a@example.com"}); err == nil || strings.Contains(err.Error(), "a@example.com") {
+		t.Fatalf("a 503 is an error that names no address: %v", err)
+	}
+
+	status = http.StatusOK
+	body = `{"subscriptionStatuses":[{"id":6,"status":"SUBSCRIBED"},{"id":7,"status":"NOT_SUBSCRIBED"}]}`
+	if ok, _, err := c.Subscribed(ctx, token, "a@example.com", 7); err != nil || ok {
+		t.Fatalf("type 7 not subscribed: %v %v", ok, err)
+	}
+	if ok, _, err := c.Subscribed(ctx, token, "a@example.com", 6); err != nil || !ok {
+		t.Fatalf("type 6 subscribed: %v %v", ok, err)
+	}
+	status = http.StatusNotFound
+	if ok, _, err := c.Subscribed(ctx, token, "a@example.com", 6); err != nil || ok {
+		t.Fatalf("no status record is not subscribed: %v %v", ok, err)
+	}
+	status = http.StatusBadGateway
+	if _, _, err := c.Subscribed(ctx, token, "a@example.com", 6); err == nil {
+		t.Fatal("a 502 must be an error: the check fails closed")
+	}
+
+	calls = nil
+	status = http.StatusNoContent
+	if w, err := c.ArchiveContact(ctx, token, "42"); err != nil || w.Method != "DELETE" || calls[0].uri != "/crm/v3/objects/contacts/42" {
+		t.Fatalf("archive: %v %+v %+v", err, w, calls)
+	}
+	status = http.StatusNotFound
+	if _, err := c.ArchiveContact(ctx, token, "42"); err != nil {
+		t.Fatalf("already gone is done: %v", err)
+	}
+	status = http.StatusInternalServerError
+	if _, err := c.ArchiveContact(ctx, token, "42"); err == nil {
+		t.Fatal("a 500 must be an error")
+	}
+}

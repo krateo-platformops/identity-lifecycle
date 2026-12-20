@@ -20,6 +20,7 @@ import (
 
 	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/hubspot"
 )
 
 // Retention of decided requests.
@@ -57,10 +58,14 @@ const (
 
 	auditActionDecision        = "accessrequest.decision"
 	auditActionRetentionDelete = "accessrequest.retention_delete"
+	auditActionHubSpotCleanup  = "accessrequest.hubspot_cleanup"
 
 	bodyDecisionApproved                       = "access request approved"
 	bodyDecisionRejected                       = "access request rejected"
 	bodyRetentionDeleted                       = "access request data deleted after retention"
+	bodyHubSpotArchived                        = "hubspot contact archived after retention"
+	bodyHubSpotCleared                         = "hubspot contact properties cleared after retention"
+	bodyHubSpotNotFound                        = "hubspot contact not found at retention: nothing to remove"
 	reasonRetentionBlock  plumbingevent.Reason = "RetentionBlocked"
 	reasonRetentionDelete plumbingevent.Reason = "RetentionDeleted"
 	actionRetention       plumbingevent.Action = "Retention"
@@ -260,6 +265,11 @@ func (r *retention) one(ctx context.Context, name string) error {
 		return r.hold(ctx, cr, now, accessrequestv1alpha1.ReasonProvisioningInProgress,
 			"the request is approved and its user is still being provisioned: kept until provisioning has settled")
 	}
+	if r.c.hubspot != nil {
+		if ok, err := r.cleanHubSpot(ctx, cr, now); !ok {
+			return err
+		}
+	}
 	if !r.sink.Confirm(ctx, r.withPreview(ctx, deletionEvent(cr))) {
 		return r.hold(ctx, cr, now, accessrequestv1alpha1.ReasonAuditRecordNotConfirmed,
 			"the audit record of the deletion is not confirmed: the audit plane is off or the sink did not accept it")
@@ -381,5 +391,135 @@ func deletionEvent(cr *accessrequestv1alpha1.AccessRequest) audit.Event {
 	ev.Action = auditActionRetentionDelete
 	ev.Verb = "delete"
 	ev.HTTPMethod = "DELETE"
+	return ev
+}
+
+// hubspotCleanup is what the retention cleanup of the HubSpot copy does, in this order:
+//
+//  1. the contact is found NOW, by email (idProperty=email), or by id when the request carries
+//     one (an agentiko.eu request; a portal request stores no id: the form creates the contact,
+//     the controller never learns its id). None found: done, "notfound".
+//  2. a contact this request's own form submission CREATED (source portal, form submitted, and
+//     the contact's createdate is not before status.hubspot.formSubmittedAt, the controller's own
+//     clock taken before the call) and that is not subscribed to the newsletter is ARCHIVED
+//     (HubSpot's recycle bin, restorable for 90 days; never the GDPR purge).
+//  3. any other contact (one that existed before, whose address the form merged into; one
+//     subscribed to the newsletter; one whose creation cannot be shown) is KEPT and only its
+//     krateo_demo_* properties are CLEARED.
+//
+// Any error (HubSpot down, token missing, a status other than expected) leaves the request kept
+// with the condition RetentionBlocked/HubSpotCleanupPending and a doubling backoff.
+func (r *retention) hubspotCleanup(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest) (string, error) {
+	tok, err := readHubSpotToken(r.c.opts.HubSpot)
+	if err != nil {
+		return "", err
+	}
+	ref := contactRef(cr)
+	ct, _, err := r.c.hubspot.FindContact(ctx, tok, ref)
+	if err != nil {
+		return "", err
+	}
+	if ct == nil {
+		return accessrequestv1alpha1.HubSpotCleanupNotFound, nil
+	}
+	hs := cr.Status.HubSpot
+	byUs := cr.Spec.Source == accessrequestv1alpha1.SourcePortal && hs != nil && hs.FormSubmittedAt != nil &&
+		!ct.CreatedAt.IsZero() && !ct.CreatedAt.Before(hs.FormSubmittedAt.Time)
+	if byUs {
+		subscribed := false
+		if id := r.c.opts.HubSpot.Config.NewsletterSubscriptionTypeID; id != 0 {
+			if subscribed, _, err = r.c.hubspot.Subscribed(ctx, tok, cr.Spec.Email, id); err != nil {
+				return "", err
+			}
+		}
+		if !subscribed {
+			if _, err := r.c.hubspot.ArchiveContact(ctx, tok, ct.ID); err != nil {
+				return "", err
+			}
+			return accessrequestv1alpha1.HubSpotCleanupArchived, nil
+		}
+	}
+	props := map[string]string{}
+	for _, p := range hubspot.ClearedProperties {
+		props[p] = ""
+	}
+	if _, err := r.c.hubspot.UpdateContact(ctx, tok, hubspot.ContactRef{ID: ct.ID}, props); err != nil {
+		return "", err
+	}
+	return accessrequestv1alpha1.HubSpotCleanupCleared, nil
+}
+
+// cleanHubSpot makes sure the HubSpot copy is cleaned up and the cleanup recorded in the audit
+// trail, before the request (which holds the only link to the contact) may be deleted. It
+// reports whether the request may go on to its deletion; when it may not, the request is kept
+// and says why.
+func (r *retention) cleanHubSpot(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest, now time.Time) (bool, error) {
+	hs := cr.Status.HubSpot
+	if hs == nil || hs.RetentionDoneAt == nil {
+		if hs != nil && hs.RetentionNextAttemptAt != nil && now.Before(hs.RetentionNextAttemptAt.Time) {
+			return false, r.hold(ctx, cr, now, accessrequestv1alpha1.ReasonHubSpotCleanupPending,
+				"the HubSpot copy of the request is not cleaned up yet (HubSpot did not answer or refused): the request holds the only link to the contact")
+		}
+		result, err := r.hubspotCleanup(ctx, cr)
+		if err != nil {
+			next := metav1.NewTime(now)
+			perr := r.patchStatus(ctx, cr, func(s *accessrequestv1alpha1.AccessRequestStatus) {
+				if s.HubSpot == nil {
+					s.HubSpot = &accessrequestv1alpha1.HubSpotStatus{}
+				}
+				s.HubSpot.RetentionFailures++
+				next = metav1.NewTime(now.Add(backoff(s.HubSpot.RetentionFailures)))
+				s.HubSpot.RetentionNextAttemptAt = &next
+			})
+			r.log.Info("The HubSpot cleanup of a request past its retention failed; retried on backoff", "request", cr.Name, "error", err.Error())
+			if herr := r.hold(ctx, cr, now, accessrequestv1alpha1.ReasonHubSpotCleanupPending,
+				"the HubSpot copy of the request is not cleaned up yet (HubSpot did not answer or refused): the request holds the only link to the contact"); herr != nil {
+				return false, herr
+			}
+			return false, perr
+		}
+		at := metav1.NewTime(now)
+		if err := r.patchStatus(ctx, cr, func(s *accessrequestv1alpha1.AccessRequestStatus) {
+			if s.HubSpot == nil {
+				s.HubSpot = &accessrequestv1alpha1.HubSpotStatus{}
+			}
+			s.HubSpot.RetentionDoneAt, s.HubSpot.RetentionResult = &at, result
+			s.HubSpot.RetentionFailures, s.HubSpot.RetentionNextAttemptAt = 0, nil
+		}); err != nil {
+			return false, fmt.Errorf("the HubSpot cleanup was done (%s) but cannot be persisted: %w", result, err)
+		}
+		r.log.Info("The HubSpot copy of a request was cleaned up", "request", cr.Name, "result", result)
+	}
+	if cr.Status.HubSpot.RetentionRecordedAt == nil {
+		ev := hubspotCleanupEvent(cr)
+		ev.ServerAddress = r.c.hubspot.APIAddress()
+		if !r.sink.Confirm(ctx, r.withPreview(ctx, ev)) {
+			return false, r.hold(ctx, cr, now, accessrequestv1alpha1.ReasonAuditRecordNotConfirmed,
+				"the audit record of the HubSpot cleanup is not confirmed: the audit plane is off or the sink did not accept it")
+		}
+		at := metav1.NewTime(now)
+		if err := r.patchStatus(ctx, cr, func(s *accessrequestv1alpha1.AccessRequestStatus) { s.HubSpot.RetentionRecordedAt = &at }); err != nil {
+			return false, fmt.Errorf("the HubSpot cleanup record was confirmed but cannot be persisted: %w", err)
+		}
+	}
+	return true, nil
+}
+
+// hubspotCleanupEvent is the record of the cleanup: the controller acts, the request is named by
+// its uid only (never the name, a hash of the email address, and no email); the result is in the
+// body, the outcome is success (the cleanup is only recorded once HubSpot answered).
+func hubspotCleanupEvent(cr *accessrequestv1alpha1.AccessRequest) audit.Event {
+	ev := requestEvent(cr)
+	ev.ObjectName = ""
+	ev.Cause.Name = string(cr.UID)
+	ev.Action = auditActionHubSpotCleanup
+	switch cr.Status.HubSpot.RetentionResult {
+	case accessrequestv1alpha1.HubSpotCleanupArchived:
+		ev.Message, ev.Verb, ev.HTTPMethod = bodyHubSpotArchived, "delete", "DELETE"
+	case accessrequestv1alpha1.HubSpotCleanupCleared:
+		ev.Message, ev.Verb, ev.HTTPMethod = bodyHubSpotCleared, "patch", "PATCH"
+	default:
+		ev.Message, ev.Verb, ev.HTTPMethod = bodyHubSpotNotFound, "get", "GET"
+	}
 	return ev
 }

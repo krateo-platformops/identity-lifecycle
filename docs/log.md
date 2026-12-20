@@ -2,6 +2,16 @@
 
 ## Next release
 
+- AccessRequest: the HubSpot copy goes with the request. `accessRequest.hubspot.enabled` now REQUIRES `accessRequest.retention.afterDecision`
+  (the render refuses it otherwise, naming both keys; no opt-out). At the window, before the request is deleted, the controller finds
+  the contact by email at that time and: ARCHIVES it (HubSpot's recycle bin, not the GDPR purge) when this request's own form
+  submission created it (createdate not before `status.hubspot.formSubmittedAt`) and it is not subscribed to
+  `newsletterSubscriptionTypeId`; otherwise (existing before, subscribed, or creation not shown) keeps it and CLEARS its
+  `krateo_demo_*` properties; no contact: done. Recorded in `status.hubspot.retentionDoneAt`/`retentionResult` and the audit record
+  `accessrequest.hubspot_cleanup` (uid only, no email). HubSpot unreachable: the request is kept (`RetentionBlocked`, reason
+  `HubSpotCleanupPending`) and retried on a doubling backoff. The token needs `crm.objects.contacts.read`/`write` and communication
+  preferences read. New values `accessRequest.hubspot.externalSecret` (`enabled`, `storeRef.kind|name`, `remoteKey`,
+  `refreshInterval`; off by default): the token Secret as an `external-secrets.io/v1` ExternalSecret. E2E `hack/e2e-hubspot-retention.sh`.
 - UserLifecycle: moving a user from `Deactivated` back to `Active` enables the account at the identity provider again, but only
   if this UserLifecycle disabled it (`status.accountDisabledAt`, set when the disable write was sent, cleared once the account is
   enabled). A lifecycle Active from creation, or one whose account was already disabled by someone else, never enables anything.

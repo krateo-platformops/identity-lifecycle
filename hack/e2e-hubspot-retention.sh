@@ -1,0 +1,606 @@
+#!/usr/bin/env bash
+# The HubSpot cleanup of a decided access request's retention, end to end, on a disposable kind cluster, with no credentials.
+#
+#   usage: KUBECONFIG=<disposable kind cluster> IL_IMAGE=<image already loaded into the cluster> \
+#          hack/e2e-hubspot-retention.sh
+#
+# The controller is the image built from THIS tree, the chart and CRDs are this tree's, Kyverno stamps the decisions, the audit
+# plane is real (OTLP to a collector that writes a file). HubSpot is a STAND-IN (no real HubSpot): the Forms API submit, the CRM
+# contact find/update/archive and the communication-preferences status, one pod with the Keycloak and authn stand-ins, logging every
+# call. The chart's HubSpot URLs are https-only, so the controller's two HubSpot URLs are pointed at the stand-in after the install.
+#
+# Proves (PASS/FAIL lines), with retention on and HubSpot on:
+#   1. hs-new  a contact OUR form submission created, not subscribed        -> ARCHIVED, after the window
+#   2. hs-sub  a contact we created, subscribed to the newsletter           -> KEPT, its krateo_demo_* properties CLEARED
+#   3. hs-pre  a contact that existed before, merged into by our form       -> KEPT, CLEARED, never archived
+#   4. hs-none a contact gone from HubSpot                                  -> nothing to remove, the request is deleted
+#   5. window not reached: HubSpot saw no archive and no clear call, no request was deleted
+#   6. hs-down HubSpot answering 503 at the window                          -> the request is KEPT (RetentionBlocked/HubSpotCleanupPending,
+#      a Warning event, a backoff), never deleted first; once HubSpot answers: archived, then deleted
+#   7. order: HubSpot's call, then the cleanup audit record, then the deletion record; no personal data in any record
+#   8. a pending request is never touched
+#   9. the render refuses accessRequest.hubspot.enabled without retention.afterDecision (naming both keys), renders the token's
+#      ExternalSecret when asked, and refuses it without storeRef.name and remoteKey; with the negative controls.
+set -uo pipefail
+: "${KUBECONFIG:?point KUBECONFIG at a disposable kind cluster}"
+: "${IL_IMAGE:?the controller image loaded into the cluster (repository:tag)}"
+
+KYVERNO_CHART_VERSION="${KYVERNO_CHART_VERSION:-3.9.2}"  # Kyverno v1.19.2 (policies.kyverno.io/v1)
+AUTHN_VERSION="${AUTHN_VERSION:-0.61.0}"                 # authn-crds: the mapping CRD the chart's ServiceAccount mapping needs
+STUB_IMAGE="${STUB_IMAGE:-python:3.12-alpine}"
+OTEL_IMAGE="${OTEL_IMAGE:-ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.166.0}"
+READER_IMAGE="${READER_IMAGE:-busybox:1.37}"
+RETENTION=3m; RET_S=180   # the window of the arm: short, so CI can wait it out
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+. "$ROOT/hack/audit-lines.sh"
+NS=krateo-access-requests
+KS=krateo-system
+W="$(mktemp -d)"
+export HELM_CONFIG_HOME="$W/helm/config" HELM_CACHE_HOME="$W/helm/cache" HELM_DATA_HOME="$W/helm/data"
+MEMBERS_PID=
+trap '[ -z "$MEMBERS_PID" ] || kill "$MEMBERS_PID" 2>/dev/null; rm -rf "$W"' EXIT
+FAILS=0
+pass() { echo "PASS  $*"; }
+fail() { echo "FAIL  $*"; FAILS=$((FAILS+1)); }
+expect() { if [ "$1" = "$2" ]; then pass "$3"; else fail "$3 (got '$1', want '$2')"; fi; }
+has() { if grep -qF -- "$2" <<<"$1"; then pass "$3"; else fail "$3 (missing '$2' in: $1)"; fi; }
+step() { echo; echo "== $(date -u +%H:%M:%SZ) $* =="; }
+waitFor() { local t=$1; shift; for _ in $(seq 1 "$t"); do "$@" >/dev/null 2>&1 && return 0; sleep 2; done; return 1; }
+diagnose() {
+  echo "--- diagnostics"
+  for n in "$KS" "$NS" kyverno; do kubectl -n "$n" get pods -o wide 2>&1 | head -12; kubectl -n "$n" get events --sort-by=.lastTimestamp 2>&1 | tail -8; done
+  kubectl -n "$KS" logs deploy/identity-lifecycle-controller --tail=80 2>&1 | tail -80
+  kubectl -n "$KS" logs deploy/stub --tail=30 2>&1 | tail -30
+  kubectl -n "$NS" get accessrequests -o yaml 2>&1 | head -150
+}
+
+ADMIN=(--as=e2e-admin --as-group=admins)
+CTRL=system:serviceaccount:$KS:identity-lifecycle-controller
+ar() { kubectl -n "$NS" get accessrequest "$1" -o jsonpath="$2" 2>/dev/null; }
+cmkey() { kubectl -n "$KS" get configmap "$1" -o json | jq -r --arg k "$2" '.data[$k] // "<absent>"'; }
+cmkeys() { kubectl -n "$KS" get configmap "$1" -o json | jq -r '(.data // {}) | keys | join(",")'; }
+stub_users() { kubectl -n "$KS" exec deploy/stub -- wget -qO- http://127.0.0.1:8080/__state | jq -r '.users | join(",")'; }
+mkar() { # mkar <name> <username> [consentNewsletter]
+  local out i
+  for i in $(seq 1 30); do
+    out=$(kubectl -n "$NS" create -f - 2>&1 <<MKEOF
+apiVersion: identity.krateo.io/v1alpha1
+kind: AccessRequest
+metadata: {name: $1, namespace: $NS}
+spec: {firstName: "Ex", lastName: "Why", email: "$1@e2e.example.invalid", company: "C", country: "IT", username: "$2",
+       useCase: "u", consentProcessing: true, consentNewsletter: ${3:-false}, source: "portal", decision: "Pending"}
+MKEOF
+) && return 0
+    sleep 2
+  done
+  fail "could not create AccessRequest $1: $out"; return 1
+}
+phase_is() { [ "$(ar "$1" '{.status.phase}')" = "$2" ]; }
+ready_reason_is() { [ "$(ar "$1" '{.status.conditions[?(@.type=="Ready")].reason}')" = "$2" ]; }
+
+# =====================================================================================
+step "1. Kyverno $KYVERNO_CHART_VERSION, authn-crds $AUTHN_VERSION, CRDs, the stand-in services, the OTLP sink"
+kubectl create ns "$KS" >/dev/null 2>&1
+helm install kyverno kyverno --repo https://kyverno.github.io/kyverno/ --version "$KYVERNO_CHART_VERSION" \
+  -n kyverno --create-namespace --wait --timeout 10m > "$W/kyverno.log" 2>&1 \
+  && pass "kyverno installed" || { fail "kyverno install"; tail -20 "$W/kyverno.log"; diagnose; exit 1; }
+helm install authn-crds oci://ghcr.io/krateo-platformops/charts/authn-crds --version "$AUTHN_VERSION" -n "$KS" --wait > "$W/authn-crds.log" 2>&1 \
+  && pass "authn-crds installed" || { fail "authn-crds"; cat "$W/authn-crds.log"; exit 1; }
+for c in identity-lifecycle-crds identity-lifecycle; do
+  cp -R "$ROOT/helm/$c" "$W/$c"
+  sed -i.bak 's/CHART_VERSION/0.0.0-e2e/g' "$W/$c/Chart.yaml" "$W/$c/values.yaml"
+done
+helm install il-crds "$W/identity-lifecycle-crds" -n "$KS" --wait > "$W/crds.log" 2>&1 \
+  && pass "identity-lifecycle-crds installed" || { fail "CRD chart"; cat "$W/crds.log"; exit 1; }
+
+# The stand-ins: one pod, two APIs. Keycloak admin API (token, users, groups, set-password email) and
+# authn's POST /usernames/check (every name available). GET /__state lists the users created.
+kubectl -n "$KS" create configmap stub-src --from-file=stub.py=/dev/stdin >/dev/null <<'PYEOF'
+import json, sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+
+# ---- The HubSpot stand-in: the Forms API submit, the CRM contacts API (find, update, archive) and the
+# communication-preferences status. Every call is logged ({t: epoch ms, kind, ...}); /__hs/* drives it.
+import itertools, threading, time
+HS_TOKEN = "hs-e2e-token"
+hs_lock = threading.Lock()
+hs_contacts = {}   # email -> {"id", "createdate" (ISO), "props", "subscribed" (set of type ids)}
+hs_calls = []
+hs_fail = set()    # emails whose every call answers 503
+hs_ids = itertools.count(1000)
+
+def hs_iso(ms):
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(ms / 1000)) + ".%03dZ" % (ms % 1000)
+
+def hs_find(key, by_email):
+    for email, c in hs_contacts.items():
+        if (by_email and email == key) or (not by_email and c["id"] == key):
+            return email, c
+    return None, None
+
+def hs_handle(h):
+    from urllib.parse import unquote
+    u = urlparse(h.path); q = parse_qs(u.query); p = u.path
+    now = int(time.time() * 1000)
+    raw = h.body()
+    with hs_lock:
+        if p == "/__hs/state":
+            return h.send(200, {"contacts": {e: dict(c, subscribed=sorted(c["subscribed"])) for e, c in hs_contacts.items()}, "calls": hs_calls, "fail": sorted(hs_fail)})
+        if p == "/__hs/seed":
+            r = json.loads(raw)
+            hs_contacts[r["email"]] = {"id": str(next(hs_ids)), "createdate": r["createdate"], "props": {}, "subscribed": set(r.get("subscribed", []))}
+            return h.send(200, {})
+        if p == "/__hs/remove":
+            hs_contacts.pop(json.loads(raw)["email"], None)
+            return h.send(200, {})
+        if p == "/__hs/fail":
+            r = json.loads(raw)
+            (hs_fail.add if r.get("on") else hs_fail.discard)(r["email"])
+            return h.send(200, {})
+        if p.startswith("/submissions/v3/integration/submit/") and h.command == "POST":
+            body = json.loads(raw or b"{}")
+            f = {x["name"]: x["value"] for x in body.get("fields", [])}
+            email = f.get("email", "")
+            if email in hs_fail:
+                return h.send(503)
+            c = hs_contacts.get(email)
+            created = c is None
+            if created:
+                c = hs_contacts[email] = {"id": str(next(hs_ids)), "createdate": hs_iso(now), "props": {}, "subscribed": set()}
+            c["props"].update({k: v for k, v in f.items() if k != "email"})
+            for comm in body.get("legalConsentOptions", {}).get("consent", {}).get("communications", []):
+                if comm.get("value"):
+                    c["subscribed"].add(comm["subscriptionTypeId"])
+            hs_calls.append({"t": now, "kind": "form", "email": email, "created": created})
+            return h.send(200, {"inlineMessage": "ok"})
+        if p.startswith(("/crm/", "/communication-preferences/")):
+            if h.headers.get("Authorization") != "Bearer " + HS_TOKEN:
+                return h.send(401)
+            if p.startswith("/communication-preferences/v3/status/email/"):
+                email = unquote(p.rsplit("/", 1)[1])
+                if email in hs_fail:
+                    return h.send(503)
+                c = hs_contacts.get(email)
+                hs_calls.append({"t": now, "kind": "subscribed", "email": email})
+                if c is None:
+                    return h.send(404)
+                return h.send(200, {"recipient": email, "subscriptionStatuses": [
+                    {"id": str(t), "status": "SUBSCRIBED"} for t in sorted(c["subscribed"])]})
+            key = unquote(p[len("/crm/v3/objects/contacts/"):])
+            by_email = q.get("idProperty", [""])[0] == "email"
+            email, c = hs_find(key, by_email)
+            if email in hs_fail:
+                return h.send(503)
+            if h.command == "GET":
+                hs_calls.append({"t": now, "kind": "find", "email": email or key})
+                if c is None:
+                    return h.send(404, {"status": "error"})
+                return h.send(200, {"id": c["id"], "properties": {"createdate": c["createdate"]}})
+            if h.command == "PATCH":
+                props = json.loads(raw or b"{}").get("properties", {})
+                cleared = bool(props) and all(v == "" for v in props.values())
+                hs_calls.append({"t": now, "kind": "clear" if cleared else "patch", "email": email or key, "keys": sorted(props)})
+                if c is None:
+                    return h.send(404, {"status": "error"})
+                c["props"].update(props)
+                return h.send(200, {"id": c["id"]})
+            if h.command == "DELETE":
+                hs_calls.append({"t": now, "kind": "archive", "email": email or key})
+                if c is None:
+                    return h.send(404)
+                del hs_contacts[email]
+                return h.send(204)
+    h.send(404, {"error": "unexpected " + h.command + " " + p})
+
+def hs_route(h):
+    return h.path.startswith(("/crm/", "/communication-preferences/", "/submissions/", "/__hs/"))
+
+REALM = "krateo"
+ADMIN = "/admin/realms/" + REALM
+GROUP = {"id": "group-1", "name": "tenants", "path": "/tenants"}
+users = {}      # username -> {"id", "rep"}
+members = set() # (user id, group id)
+emails = []
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *a):
+        sys.stderr.write("%s %s\n" % (self.command, self.path))
+    def send(self, code, body=None, headers=None):
+        self.send_response(code)
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        data = b"" if body is None else json.dumps(body).encode()
+        if body is not None:
+            self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+    def body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        return self.rfile.read(n) if n else b""
+    def do_PATCH(self):
+        hs_handle(self)
+    def do_DELETE(self):
+        hs_handle(self)
+    def do_GET(self):
+        if hs_route(self): return hs_handle(self)
+        u = urlparse(self.path); q = parse_qs(u.query); p = u.path
+        if p == "/__state":
+            return self.send(200, {"users": sorted(users), "emails": emails})
+        if p == ADMIN + "/users":
+            if "q" in q:
+                key, _, val = q["q"][0].partition(":")
+                out = [dict(id=v["id"], username=n, enabled=True, attributes=v["rep"].get("attributes", {}))
+                       for n, v in users.items() if val in v["rep"].get("attributes", {}).get(key, [])]
+                return self.send(200, out)
+            name = q.get("username", [""])[0]
+            return self.send(200, [dict(id=v["id"], username=n, enabled=True, attributes=v["rep"].get("attributes", {}))
+                                   for n, v in users.items() if n == name])
+        if p == ADMIN + "/groups":
+            return self.send(200, [GROUP] if q.get("search", [""])[0] in GROUP["name"] else [])
+        parts = p[len(ADMIN + "/users/"):].split("/") if p.startswith(ADMIN + "/users/") else []
+        if len(parts) == 2 and parts[1] == "groups":
+            return self.send(200, [GROUP] if (parts[0], GROUP["id"]) in members else [])
+        self.send(404, {"error": "unexpected " + p})
+    def do_POST(self):
+        if hs_route(self): return hs_handle(self)
+        p = urlparse(self.path).path
+        raw = self.body()
+        if p == "/usernames/check":
+            return self.send(200, {"available": True})
+        if p == "/realms/%s/protocol/openid-connect/token" % REALM:
+            return self.send(200, {"access_token": "stub-token"})
+        if p == ADMIN + "/users":
+            rep = json.loads(raw or b"{}")
+            name = rep.get("username", "")
+            if not name:
+                return self.send(400)
+            if name in users:
+                return self.send(409)
+            uid = "user-%04d-0000-4000-8000-000000000000" % (len(users) + 1)
+            users[name] = {"id": uid, "rep": rep}
+            return self.send(201, None, {"Location": "http://%s%s/users/%s" % (self.headers.get("Host"), ADMIN, uid)})
+        self.send(404, {"error": "unexpected " + p})
+    def do_PUT(self):
+        p = urlparse(self.path).path
+        self.body()
+        parts = p[len(ADMIN + "/users/"):].split("/") if p.startswith(ADMIN + "/users/") else []
+        if len(parts) == 3 and parts[1] == "groups":
+            members.add((parts[0], parts[2]))
+            return self.send(204)
+        if len(parts) == 2 and parts[1] == "execute-actions-email":
+            emails.append(parts[0])
+            return self.send(204)
+        self.send(404, {"error": "unexpected " + p})
+
+ThreadingHTTPServer(("0.0.0.0", 8080), H).serve_forever()
+PYEOF
+kubectl -n "$KS" apply -f - >/dev/null <<STUBEOF
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: stub, namespace: $KS}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: stub}}
+  template:
+    metadata: {labels: {app: stub}}
+    spec:
+      containers:
+        - name: stub
+          image: $STUB_IMAGE
+          command: [python3, -u, /src/stub.py]
+          ports: [{containerPort: 8080}]
+          volumeMounts: [{name: src, mountPath: /src}]
+          readinessProbe: {tcpSocket: {port: 8080}}
+      volumes: [{name: src, configMap: {name: stub-src}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: stub, namespace: $KS}
+spec: {selector: {app: stub}, ports: [{port: 8080}]}
+STUBEOF
+kubectl -n "$KS" rollout status deploy/stub --timeout=180s >/dev/null && pass "stand-in services up" || { fail "stub"; diagnose; exit 1; }
+
+# The audit sink: an OpenTelemetry Collector (OTLP/HTTP in, file out). The reader container shares the volume
+# and only cats the file: the collector image has no shell.
+kubectl -n "$KS" apply -f - >/dev/null <<OTELEOF
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: otel-config}
+data:
+  config.yaml: |
+    receivers:
+      otlp:
+        protocols:
+          http:
+            endpoint: 0.0.0.0:4318
+    exporters:
+      file/logs:
+        path: /data/logs.json
+        flush_interval: 1s
+    service:
+      pipelines:
+        logs:
+          receivers: [otlp]
+          exporters: [file/logs]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: otel}
+spec:
+  selector: {matchLabels: {app: otel}}
+  template:
+    metadata: {labels: {app: otel}}
+    spec:
+      volumes:
+        - {name: data, emptyDir: {}}
+        - {name: config, configMap: {name: otel-config}}
+      containers:
+        - name: collector
+          image: $OTEL_IMAGE
+          args: [--config=/etc/otel/config.yaml]
+          ports: [{containerPort: 4318}]
+          volumeMounts:
+            - {name: data, mountPath: /data}
+            - {name: config, mountPath: /etc/otel}
+        - name: reader
+          image: $READER_IMAGE
+          command: [sleep, "86400"]
+          volumeMounts:
+            - {name: data, mountPath: /data}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: otel}
+spec: {selector: {app: otel}, ports: [{port: 4318, targetPort: 4318}]}
+OTELEOF
+kubectl -n "$KS" rollout status deploy/otel --timeout=300s >/dev/null && pass "OTLP collector up" || { fail "OTLP collector"; diagnose; exit 1; }
+
+# The identity provider's client secret: generated here, kept in the cluster, never printed.
+openssl rand -hex 16 | tr -d '\n' | kubectl -n "$KS" create secret generic ilc-secret --from-file=secret=/dev/stdin >/dev/null
+REPO=${IL_IMAGE%:*}; TAG=${IL_IMAGE##*:}
+il_values() { # il_values <afterDecision or empty>
+cat > "$W/il-values.yaml" <<VALEOF
+# An approved user joins its group through a GroupMembership, written by keycloak-config-kog, which this run does
+# not install: it tests retention, not the join (hack/e2e-accessrequest.sh step 8b and
+# hack/e2e-groupmembership.sh prove the join through the real KOG). The membership is played here, below
+# ("the KOG's part"), by reporting each created GroupMembership a member.
+groupMemberships:
+  kog:
+    configurationRef: {name: keycloak-admin, namespace: krateo-system}
+image:
+  repository: $REPO
+  tag: "$TAG"
+  pullPolicy: Never
+controller:
+  pollInterval: 10s
+extraEnv:
+  - name: OTEL_ENABLED
+    value: "true"
+  - name: OTEL_EXPORTER_OTLP_ENDPOINT
+    value: http://otel.$KS.svc:4318
+accessRequest:
+  enabled: true
+  retention:
+    afterDecision: "$1"
+  hubspot:
+    enabled: true
+    portalId: "1"
+    formGuid: form-e2e
+    processingConsentText: I agree
+    newsletterSubscriptionTypeId: 7
+    newsletterConsentText: Newsletter
+    tokenSecretRef: {name: hubspot-private-app, key: token}
+  namespace: $NS
+  # No stored-requests quota: see hack/e2e-gated-actions.sh (a quota refuses creates for minutes after install).
+  maxStoredRequests: 0
+  keycloak:
+    url: http://stub.$KS.svc:8080
+    realm: krateo
+    issuer: http://stub.$KS.svc:8080/realms/krateo
+    clientId: identity-lifecycle
+    clientSecretRef: {name: ilc-secret, key: secret}
+  authn:
+    url: http://stub.$KS.svc:8080
+    namespace: $KS
+  confirmation:
+    linkBaseUrl: https://portal.invalid/request-access/confirm
+  smtp: {mode: plain, host: smtp.invalid, port: 1025, mailbox: noreply@e2e.example.invalid}
+VALEOF
+}
+printf 'hs-e2e-token' | kubectl -n "$KS" create secret generic hubspot-private-app --from-file=token=/dev/stdin >/dev/null
+il_values "$RETENTION"
+helm install il "$W/identity-lifecycle" -n "$KS" -f "$W/il-values.yaml" --wait --timeout 5m > "$W/il.log" 2>&1 \
+  && pass "identity-lifecycle installed: retention $RETENTION and the HubSpot copy on (the image built from this tree)" || { fail "chart install"; cat "$W/il.log"; diagnose; exit 1; }
+# The chart accepts https HubSpot URLs only: point the controller at the plain-http stand-in.
+kubectl -n "$KS" set env deploy/identity-lifecycle-controller IDENTITY_LIFECYCLE_AR_HUBSPOT_FORMS_URL=http://stub.$KS.svc:8080 IDENTITY_LIFECYCLE_AR_HUBSPOT_API_URL=http://stub.$KS.svc:8080 >/dev/null
+kubectl -n "$KS" rollout status deploy/identity-lifecycle-controller --timeout=180s >/dev/null && pass "the controller talks to the HubSpot stand-in" || { fail "controller rollout"; diagnose; exit 1; }
+for k in namespacedmutatingpolicy namespacedvalidatingpolicy; do
+  waitFor 60 sh -c "[ \"\$(kubectl -n $NS get $k identity-lifecycle-access-request-decided-by -o jsonpath='{.status.conditionStatus.ready}')\" = true ]" \
+    && pass "$k ready" || fail "$k not ready"
+done
+# The KOG's part: reports every GroupMembership of the request namespace a member, as the GroupMembership controller
+# does once keycloak-config-kog has read the user in the group. The AccessRequest controller under test reads that status
+# and sends no email before it (hack/e2e-accessrequest.sh step 8b proves it against the real KOG).
+( while :; do
+    for g in $(kubectl -n "$NS" get groupmemberships -o name 2>/dev/null); do
+      kubectl -n "$NS" patch "$g" --subresource=status --type merge -p '{"status":{"phase":"Member","member":true}}' >/dev/null 2>&1
+    done; sleep 2; done ) & MEMBERS_PID=$!
+mkar probe e2eprobe
+stamp_live() { [ "$(kubectl -n "$NS" "${ADMIN[@]}" patch accessrequest probe --type merge -p '{"spec":{"decision":"Approved"}}' --dry-run=server \
+  -o jsonpath='{.metadata.annotations.access\.krateo\.io/decided-by}' 2>/dev/null)" = e2e-admin ]; }
+waitFor 60 stamp_live && pass "Kyverno stamps a decision (the decided-by chain is live)" || { fail "Kyverno stamp not live"; diagnose; }
+kubectl -n "$NS" delete accessrequest probe --wait=false >/dev/null 2>&1
+
+
+
+# =====================================================================================
+# The audit trail the controller kept (every AuditEvent LogRecord the collector received) and the HubSpot stand-in's log.
+audit_all() {
+  kubectl -n "$KS" exec deploy/otel -c reader -- cat /data/logs.json 2>/dev/null \
+  | audit_lines | jq -s '[.[] | .resourceLogs[]? | .scopeLogs[]? | .logRecords[]?
+      | {ts: (.timeUnixNano // "0"), raw: tostring, a: ((.attributes // []) | map({(.key): (.value | to_entries[0].value)}) | add // {})}] | unique_by(.raw)'
+}
+uid_rec_count() { # uid_rec_count <uid> <action>
+  audit_all | jq --arg n "$1" --arg a "$2" '[.[] | select(.a["krateo.audit.cause_ref.uid"] == $n and .a["krateo.action"] == $a)] | length'
+}
+uid_rec_ts() { # the earliest timestamp (ms) of the record
+  audit_all | jq -r --arg n "$1" --arg a "$2" '[.[] | select(.a["krateo.audit.cause_ref.uid"] == $n and .a["krateo.action"] == $a) | .ts | tonumber / 1000000 | floor] | min // 0 | tostring'
+}
+uid_rec_has() { # uid_rec_has <uid> <action> <body text>
+  audit_all | jq --arg n "$1" --arg a "$2" --arg b "$3" '[.[] | select(.a["krateo.audit.cause_ref.uid"] == $n and .a["krateo.action"] == $a and (.raw | contains($b)))] | length'
+}
+hs_state() { kubectl -n "$KS" exec deploy/stub -- wget -qO- http://127.0.0.1:8080/__hs/state; }
+hs_post() { # hs_post <path> <json>
+  kubectl -n "$KS" exec deploy/stub -- wget -qO- --header 'Content-Type: application/json' --post-data "$2" "http://127.0.0.1:8080/__hs/$1" >/dev/null
+}
+em() { echo "$1@e2e.example.invalid"; }
+hs_n() { # hs_n <email> <kind>: how many calls of the kind the stand-in logged for the contact
+  hs_state | jq --arg e "$1" --arg k "$2" '[.calls[] | select(.email == $e and .kind == $k)] | length'
+}
+hs_t() { # the time (ms) of the first call of the kind for the contact
+  hs_state | jq -r --arg e "$1" --arg k "$2" '[.calls[] | select(.email == $e and .kind == $k) | .t] | min // 0 | tostring'
+}
+hs_has() { hs_state | jq -e --arg e "$1" '.contacts[$e]' >/dev/null; }
+hs_props_cleared() { # every krateo_demo_* property that exists on the contact is empty, and it holds at least one
+  hs_state | jq -e --arg e "$1" '(.contacts[$e].props | to_entries | map(select(.key | startswith("krateo_demo_")))) as $p | ($p | length) > 0 and all($p[]; .value == "")' >/dev/null
+}
+exists() { kubectl -n "$NS" get accessrequest "$1" >/dev/null 2>&1; }
+gone() { ! exists "$1"; }
+decide() { kubectl -n "$NS" "${ADMIN[@]}" patch accessrequest "$1" --type merge -p "{\"spec\":{\"decision\":\"$2\"}}" >/dev/null \
+  && pass "admin decides $1: $2" || fail "the decision on $1 was refused"; }
+epoch() { date -u -d "$1" +%s; }
+blocked() { ar "$1" "{.status.conditions[?(@.type==\"RetentionBlocked\")].$2}"; }
+retention_events() { kubectl -n "$NS" get events --field-selector "involvedObject.name=$1,reason=RetentionBlocked,type=Warning" -o name 2>/dev/null | wc -l | tr -d ' '; }
+retention_done() { [ -n "$(ar "$1" '{.status.hubspot.retentionDoneAt}')" ]; }
+
+# Requests (each a portal request, so the form creates the contact, except where seeded):
+#   hs-new  a contact our submission creates, not subscribed             -> ARCHIVED
+#   hs-sub  a contact our submission creates, subscribed to the newsletter -> KEPT, krateo_demo_* CLEARED
+#   hs-pre  a contact that existed before (seeded, an old createdate)      -> KEPT, CLEARED, never archived
+#   hs-none a contact removed from HubSpot before the window               -> nothing to remove, deleted
+#   hs-down a contact whose every call answers 503 at the window           -> KEPT, RetentionBlocked, retried, then ARCHIVED
+#   hs-pend a pending request                                              -> never touched
+step "1. requests: five decided (one with a pre-existing contact, one subscribed to the newsletter) and one pending"
+hs_post seed "{\"email\":\"$(em hs-pre)\",\"createdate\":\"2020-01-01T00:00:00.000Z\"}"
+hs_has "$(em hs-pre)" && pass "the pre-existing contact is seeded (created in 2020)" || fail "seed"
+mkar hs-new hsnew
+mkar hs-sub hssub true
+mkar hs-pre hspre
+mkar hs-none hsnone
+mkar hs-down hsdown
+mkar hs-pend hspend
+for r in hs-new hs-sub hs-pre hs-none hs-down hs-pend; do waitFor 60 phase_is "$r" Pending || fail "$r never reached Pending"; done
+for r in hs-new hs-sub hs-none hs-down hs-pend; do
+  waitFor 60 sh -c "[ \"\$(kubectl -n $KS exec deploy/stub -- wget -qO- http://127.0.0.1:8080/__hs/state | jq --arg e $(em $r) '[.calls[] | select(.email == \$e and .kind == \"form\" and .created == true)] | length')\" = 1 ]" \
+    && pass "$r: our form submission created its contact" || fail "$r: no contact created by the form"
+done
+expect "$(hs_state | jq --arg e "$(em hs-pre)" '[.calls[] | select(.email == $e and .kind == "form" and .created == false)] | length')" 1 "hs-pre: the form was submitted and merged into the existing contact (created: false)"
+expect "$(hs_state | jq --arg e "$(em hs-sub)" '.contacts[$e].subscribed | length')" 1 "hs-sub: the contact is subscribed to the newsletter"
+expect "$(hs_state | jq --arg e "$(em hs-new)" '.contacts[$e].subscribed | length')" 0 "hs-new: the contact is not subscribed"
+for r in hs-new hs-sub hs-pre hs-none hs-down hs-pend; do
+  waitFor 45 sh -c "[ -n \"\$(kubectl -n $NS get accessrequest $r -o jsonpath='{.status.hubspot.formSubmittedAt}')\" ]" && pass "$r: status.hubspot.formSubmittedAt is set" || fail "$r: no formSubmittedAt"
+done
+
+step "2. decisions"
+for r in hs-new hs-sub hs-pre hs-none hs-down; do decide "$r" Approved; done
+for r in hs-new hs-sub hs-pre hs-none hs-down; do
+  waitFor 90 phase_is "$r" EmailQueued && pass "$r: user created, email queued" || { fail "$r: $(ar "$r" '{.status}')"; diagnose; }
+done
+UID_NEW=$(ar hs-new '{.metadata.uid}'); UID_SUB=$(ar hs-sub '{.metadata.uid}'); UID_PRE=$(ar hs-pre '{.metadata.uid}')
+UID_NONE=$(ar hs-none '{.metadata.uid}'); UID_DOWN=$(ar hs-down '{.metadata.uid}')
+AT_NEW=$(epoch "$(ar hs-new '{.status.decidedAt}')"); AT_DOWN=$(epoch "$(ar hs-down '{.status.decidedAt}')")
+# before the window: the contact of hs-none is removed from HubSpot, and the contact of hs-down starts to answer 503
+hs_post remove "{\"email\":\"$(em hs-none)\"}"
+hs_has "$(em hs-none)" && fail "hs-none's contact was not removed" || pass "hs-none: its contact is removed from HubSpot (by someone else)"
+hs_post fail "{\"email\":\"$(em hs-down)\",\"on\":true}"
+pass "hs-down: HubSpot answers 503 for its contact from now on"
+
+step "3. INSIDE the window: nothing is archived or cleared, and no request is deleted"
+NOW=$(date -u +%s)
+if [ "$NOW" -lt $(( AT_NEW + RET_S - 15 )) ]; then
+  for r in hs-new hs-sub hs-pre hs-none hs-down hs-pend; do exists "$r" || fail "$r was deleted inside the window"; done
+  pass "all six requests exist $(( NOW - AT_NEW ))s after the first decision (window $RETENTION)"
+  expect "$(hs_state | jq '[.calls[] | select(.kind == "archive" or .kind == "clear")] | length')" 0 "HubSpot has seen no archive and no clear call before the window"
+else
+  fail "too slow to prove the window: $(( NOW - AT_NEW ))s after the decision (raise RETENTION)"
+fi
+
+step "4. after the window: archived, cleared, cleared, nothing to remove; the unreachable one is kept"
+for r in hs-new hs-sub hs-pre hs-none; do
+  waitFor 150 gone "$r" && pass "$r: deleted after the window" || { fail "$r still there: $(ar "$r" '{.status.hubspot} {.status.conditions}')"; diagnose; }
+done
+NOW=$(date -u +%s)
+[ "$NOW" -ge $(( AT_NEW + RET_S )) ] && pass "NOT BEFORE the window: seen gone $(( NOW - AT_NEW ))s after the decision" || fail "deleted before the window"
+# hs-new: archived (DELETE, never the GDPR purge: no /gdpr-delete route exists in the stand-in and any other call would be unexpected)
+expect "$(hs_n "$(em hs-new)" archive)" 1 "hs-new: its contact was ARCHIVED, once"
+hs_has "$(em hs-new)" && fail "hs-new: its contact is still in HubSpot" || pass "hs-new: its contact is gone from HubSpot"
+expect "$(hs_n "$(em hs-new)" subscribed)" 1 "hs-new: the newsletter subscription was checked first"
+# hs-sub: kept, cleared
+expect "$(hs_n "$(em hs-sub)" archive)" 0 "hs-sub (subscribed): NOT archived"
+hs_has "$(em hs-sub)" && pass "hs-sub: its contact is KEPT in HubSpot" || fail "hs-sub: its contact is gone"
+hs_props_cleared "$(em hs-sub)" && pass "hs-sub: its krateo_demo_* properties are CLEARED" || fail "hs-sub: krateo_demo_* not cleared: $(hs_state | jq -c --arg e "$(em hs-sub)" '.contacts[$e].props | with_entries(select(.key | startswith("krateo_demo_")))')"
+expect "$(hs_n "$(em hs-sub)" clear)" 1 "hs-sub: one clearing update"
+# hs-pre: kept, cleared, never archived, and the subscription was not even asked
+expect "$(hs_n "$(em hs-pre)" archive)" 0 "hs-pre (existed before our submission): NEVER archived"
+hs_has "$(em hs-pre)" && pass "hs-pre: its contact is KEPT in HubSpot" || fail "hs-pre: its contact is gone"
+hs_props_cleared "$(em hs-pre)" && pass "hs-pre: its krateo_demo_* properties are CLEARED" || fail "hs-pre: not cleared"
+expect "$(hs_n "$(em hs-pre)" subscribed)" 0 "hs-pre: no subscription lookup (a contact we did not create is never a candidate for archiving)"
+# hs-none: nothing to remove
+expect "$(( $(hs_n "$(em hs-none)" archive) + $(hs_n "$(em hs-none)" clear) ))" 0 "hs-none: nothing was archived or cleared (no contact)"
+exists hs-pend && pass "hs-pend (Pending) is kept" || fail "a pending request was deleted"
+expect "$(( $(hs_n "$(em hs-pend)" archive) + $(hs_n "$(em hs-pend)" clear) ))" 0 "hs-pend: its contact was not touched"
+
+step "5. the cleanup is recorded in the audit trail BEFORE the request goes, and the request is deleted after the cleanup"
+snap() { :; }
+check_order() { # check_order <name> <uid> <email> <kind> <body text>
+  local n=$1 u=$2 e=$3 k=$4 b=$5 tc ta td
+  expect "$(uid_rec_has "$u" accessrequest.hubspot_cleanup "$b")" 1 "$n: one hubspot_cleanup record, \"$b\""
+  ta=$(uid_rec_ts "$u" accessrequest.hubspot_cleanup); td=$(uid_rec_ts "$u" accessrequest.retention_delete)
+  if [ "$k" != none ]; then tc=$(hs_t "$e" "$k"); [ "$tc" -gt 0 ] && [ "$tc" -le "$ta" ] && pass "$n: HubSpot's $k call ($tc) precedes the cleanup record ($ta)" || fail "$n: $k call $tc, cleanup record $ta"; fi
+  [ "$ta" -gt 0 ] && [ "$ta" -le "$td" ] && pass "$n: the cleanup record ($ta) precedes the deletion record ($td)" || fail "$n: cleanup record $ta, deletion record $td"
+}
+check_order hs-new "$UID_NEW" "$(em hs-new)" archive "hubspot contact archived after retention"
+check_order hs-sub "$UID_SUB" "$(em hs-sub)" clear "hubspot contact properties cleared after retention"
+check_order hs-pre "$UID_PRE" "$(em hs-pre)" clear "hubspot contact properties cleared after retention"
+check_order hs-none "$UID_NONE" "$(em hs-none)" none "hubspot contact not found at retention: nothing to remove"
+expect "$(audit_all | jq '[.[] | select(.a["krateo.action"] == "accessrequest.hubspot_cleanup")] | map(.a["krateo.audit.outcome"]) | unique | join(",")' -r)" success "the cleanup records' outcome is success"
+expect "$(audit_all | jq '[.[] | select(.a["krateo.action"] == "accessrequest.hubspot_cleanup" and (.raw | test("e2e.example.invalid")))] | length')" 0 "no cleanup record carries an email address"
+expect "$(audit_all | jq '[.[] | select(.raw | test("e2e.example.invalid"))] | length')" 0 "no record of the trail carries an email address"
+
+step "6. HubSpot DOWN for hs-down: the request is KEPT, blocked, warned about, retried; then archived and deleted"
+exists hs-down && pass "hs-down is KEPT $(( $(date -u +%s) - AT_DOWN ))s after its decision, past the $RETENTION window" || fail "hs-down was deleted although HubSpot could not be cleaned up"
+waitFor 60 sh -c "[ \"\$(kubectl -n $NS get accessrequest hs-down -o jsonpath='{.status.conditions[?(@.type==\"RetentionBlocked\")].reason}')\" = HubSpotCleanupPending ]" \
+  && pass "hs-down: RetentionBlocked, reason HubSpotCleanupPending" || fail "hs-down: reason '$(blocked hs-down reason)'"
+expect "$(blocked hs-down status)" True "hs-down: RetentionBlocked is True"
+[ "$(retention_events hs-down)" -ge 1 ] && pass "hs-down: a Warning event RetentionBlocked was raised" || fail "no Warning event for hs-down"
+waitFor 90 sh -c "[ \"\$(kubectl -n $NS get accessrequest hs-down -o jsonpath='{.status.hubspot.retentionFailures}')\" -ge 2 ] 2>/dev/null" \
+  && pass "hs-down: retried on a backoff (status.hubspot.retentionFailures=$(ar hs-down '{.status.hubspot.retentionFailures}'))" || fail "hs-down: failures '$(ar hs-down '{.status.hubspot.retentionFailures}')'"
+expect "$(ar hs-down '{.status.hubspot.retentionDoneAt}')" "" "hs-down: status.hubspot.retentionDoneAt is empty"
+expect "$(uid_rec_count "$UID_DOWN" accessrequest.hubspot_cleanup)" 0 "hs-down: no cleanup record while HubSpot is down"
+expect "$(uid_rec_count "$UID_DOWN" accessrequest.retention_delete)" 0 "hs-down: no deletion record while HubSpot is down"
+hs_post fail "{\"email\":\"$(em hs-down)\",\"on\":false}"
+pass "HubSpot answers again for hs-down"
+waitFor 180 gone hs-down && pass "hs-down: once HubSpot answers, it is cleaned up and deleted" || { fail "hs-down still there: $(ar hs-down '{.status}')"; diagnose; }
+expect "$(hs_n "$(em hs-down)" archive)" 1 "hs-down: its contact was archived"
+check_order hs-down "$UID_DOWN" "$(em hs-down)" archive "hubspot contact archived after retention"
+exists hs-pend && pass "hs-pend (Pending) survived the whole run" || fail "a pending request was deleted"
+
+step "7. the render refuses the HubSpot copy without its deletion, and renders the token ExternalSecret"
+# helm template reads no cluster, so the authn CRD gate (a lookup) is told the CRD is verified.
+RENDER=(helm template il "$W/identity-lifecycle" -n "$KS" -f "$W/il-values.yaml" --set accessRequest.authn.usernameCheckCRDVerified=true)
+off=$("${RENDER[@]}" --set accessRequest.retention.afterDecision= 2>&1); rc=$?
+[ $rc -ne 0 ] && pass "hubspot.enabled without retention.afterDecision: the render is refused" || fail "the render was not refused"
+case "$off" in *accessRequest.hubspot.enabled*accessRequest.retention.afterDecision*) pass "the refusal names both keys";; *) fail "the refusal does not name both keys: $(printf '%s' "$off" | head -3)";; esac
+ctl=$("${RENDER[@]}" 2>&1) && pass "control: the same values with retention.afterDecision render" || fail "control: render with retention failed: $(printf '%s' "$ctl" | head -3 | cut -c1-300)"
+es=$("${RENDER[@]}" --set accessRequest.hubspot.externalSecret.enabled=true --set accessRequest.hubspot.externalSecret.storeRef.name=example-store \
+     --set accessRequest.hubspot.externalSecret.remoteKey=example-remote-key 2>&1)
+printf '%s\n' "$es" | grep -qx "kind: ExternalSecret" && pass "externalSecret.enabled renders an ExternalSecret" || fail "no ExternalSecret rendered"
+printf '%s\n' "$es" | grep -q "apiVersion: external-secrets.io/v1" && pass "... external-secrets.io/v1" || fail "wrong apiVersion"
+"${RENDER[@]}" 2>&1 | grep -qx "kind: ExternalSecret" && fail "an ExternalSecret rendered by default" || pass "control: off by default, no ExternalSecret"
+"${RENDER[@]}" --set accessRequest.hubspot.externalSecret.enabled=true >/dev/null 2>&1 && fail "externalSecret without storeRef.name and remoteKey was accepted" || pass "externalSecret.enabled without storeRef.name and remoteKey is refused"
+
+echo
+if [ "$FAILS" -eq 0 ]; then echo "ALL PASS"; else echo "$FAILS FAILED"; diagnose; exit 1; fi

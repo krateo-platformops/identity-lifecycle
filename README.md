@@ -678,10 +678,11 @@ HubSpot prerequisites (in the HubSpot account, before enabling the copy): the co
 `krateo_demo_username`, `krateo_demo_use_case`, `krateo_demo_access` and `krateo_demo_decided_at`,
 the last a **datetime** property (written as epoch milliseconds); a form with the request's
 fields and no username (`accessRequest.hubspot.formGuid`; the username is written to the
-contact with the decision, `krateo_demo_username`); and a private app with `crm.objects.contacts.read` and
-`crm.objects.contacts.write` (a portal request's contact is addressed by email,
+contact with the decision, `krateo_demo_username`); and a private app with `crm.objects.contacts.read`,
+`crm.objects.contacts.write` and the communication preferences read scope (see the retention below) (a portal request's contact is addressed by email,
 `PATCH /crm/v3/objects/contacts/{email}?idProperty=email`). The Forms host is
-`accessRequest.hubspot.formsUrl`. Unconfigured, the controller writes nothing to HubSpot.
+`accessRequest.hubspot.formsUrl`. Unconfigured, the controller writes nothing to HubSpot. **The copy needs retention**: see
+[Retention](#retention-of-decided-requests-data-protection) (the HubSpot copy goes with the request).
 
 Every write (the Keycloak create, join and email, the HubSpot submission and update) is one
 audit record (see [Audit trail](#audit-trail)), `cause_ref` = the `AccessRequest`.
@@ -971,8 +972,59 @@ proves the (node-local) collector accepted the batch; it does not prove the reco
 reading the record back needs a read path from the audit store to this controller. The
 acknowledgement is held in memory: after a restart a record is emitted again, so a decision record may appear twice.
 
-**Not covered.** HubSpot's copy of a request (when `accessRequest.hubspot` is on) is not touched: its retention is
-HubSpot's. The join GroupMembership keeps its annotation `access.krateo.io/access-request` and its name
+**The HubSpot copy goes with the request.** With `accessRequest.hubspot.enabled`, retention is **required**: the chart
+refuses `hubspot.enabled` without `retention.afterDecision`, naming both keys, so the copy can never be on without its deletion
+(there is no opt-out key). At the window, **before** the request is deleted (the request holds the only link to the contact),
+the controller cleans up the contact:
+
+- the contact is found **at cleanup time** (`GET /crm/v3/objects/contacts/{email}?idProperty=email`, never from a stored id: a
+  portal request stores none, the form creates the contact. A request that carries `spec.hubspotContactId`, an agentiko.eu
+  one, is found by that id);
+- a contact **this request's own form submission created** (source `portal`, the form submitted, and the contact's
+  `createdate` **not before** `status.hubspot.formSubmittedAt`, a time the controller took before it sent the form) **and** that
+  is **not subscribed** to `newsletterSubscriptionTypeId` (Communication Preferences v3, by email) is **archived**:
+  `DELETE /crm/v3/objects/contacts/{id}`, HubSpot's normal archive (the recycle bin, restorable for 90 days), never the GDPR
+  purge;
+- **any other contact is never archived**: one that existed before the submission (an existing lead or customer whose address
+  the form merged into), one subscribed to the newsletter, one whose creation cannot be shown (no submitted form, an
+  unreadable `createdate`). Its `krateo_demo_*` properties (`krateo_demo_access`, `_decided_at`, `_username`, `_use_case`)
+  are **cleared** and the contact is kept. A clock skew that puts HubSpot's `createdate` before the controller's submission time
+  therefore errs on the side of keeping the contact;
+- no contact found: done, with nothing to remove, and the request is **not** blocked.
+
+The result is `status.hubspot.retentionResult` (`archived`, `cleared`, `notfound`) with `retentionDoneAt`, recorded **before**
+the deletion in its own audit record, `accessrequest.hubspot_cleanup` (body `hubspot contact archived after retention`,
+`hubspot contact properties cleared after retention` or `hubspot contact not found at retention: nothing to remove`; the request
+by uid only, no email; it is confirmed like the other two, `status.hubspot.retentionRecordedAt`). If HubSpot cannot be reached or
+refuses (a 5xx, a missing or rejected token, the subscription check failing), the request is **kept** with `RetentionBlocked`
+reason `HubSpotCleanupPending`, a Warning event, and the cleanup is retried on a doubling backoff
+(`status.hubspot.retentionFailures`, `retentionNextAttemptAt`): the request is never deleted first. Once the copy is cleaned up,
+the controller writes nothing more to HubSpot for that request.
+
+The private-app token needs **`crm.objects.contacts.read`, `crm.objects.contacts.write`** (find, clear, archive) and the
+**communication preferences read** scope (`communication_preferences.read`, the newsletter subscription check). A
+HubSpot copy already made before this feature is cleaned up the same way, at its request's window.
+
+The token Secret can be declared with the External Secrets Operator instead of created by hand:
+`accessRequest.hubspot.externalSecret` (off by default; off is today's behaviour, an existing Secret named by
+`tokenSecretRef`). When `enabled`, the chart renders an `external-secrets.io/v1` ExternalSecret in the release namespace whose
+target is `tokenSecretRef.name`, with the value written under `tokenSecretRef.key`, read from `remoteKey` in the store
+`storeRef` (`kind` `ClusterSecretStore` by default, or `SecretStore`; `refreshInterval` `1h` by default). The render fails
+when it is enabled without `storeRef.name` or `remoteKey`, or without `hubspot.enabled`:
+
+```yaml
+accessRequest:
+  hubspot:
+    externalSecret:
+      enabled: true
+      storeRef:
+        kind: ClusterSecretStore
+        name: example-store
+      remoteKey: example-remote-key
+      refreshInterval: 1h
+```
+
+**Not covered.** The join GroupMembership keeps its annotation `access.krateo.io/access-request` and its name
 `<request>-join`, which carry the request's name (a hash of the email address): a pseudonymous identifier that stays with
 the membership for as long as it exists (the user account it belongs to still exists). Kubernetes Events name the username, not the requester.
 
@@ -1250,6 +1302,7 @@ a failed de-provisioning step is what an auditor looks for. Records go out when
 | `membership.join` | create the `KeycloakUserGroupMembership` the KOG joins the user with | `create` | the object (`object_ref`); `cause_ref` the GroupMembership | `membership requested`, `membership request failed` |
 | `membership.leave` | delete that object, which makes the KOG leave the group | `delete` | same | `membership withdrawn`, `membership withdrawal failed` |
 | `accessrequest.decision` | an AccessRequest was approved or rejected (only with `accessRequest.retention.afterDecision`) | `update` | the request (`object_ref`, uid); actor the decider | `access request approved`, `access request rejected` |
+| `accessrequest.hubspot_cleanup` | the HubSpot copy of a request is cleaned up at its retention, recorded before the delete (only with `accessRequest.hubspot.enabled`) | `delete` (archived), `patch` (cleared), `get` (not found) | the request (`object_ref`, uid, no name); `server.address` HubSpot's API | `hubspot contact archived after retention`, `hubspot contact properties cleared after retention`, `hubspot contact not found at retention: nothing to remove` |
 | `accessrequest.retention_delete` | the request's data is deleted after its retention, recorded before the delete | `delete` | the request (`object_ref`, uid) | `access request data deleted after retention` |
 
 - `ClientGrants` / `RevokeClientGrant` → `GET` / `DELETE /admin/realms/{realm}/users/{id}/consents[/{clientId}]`
