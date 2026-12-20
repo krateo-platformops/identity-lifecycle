@@ -2,6 +2,13 @@
 
 ## Next release
 
+- UserLifecycle: moving a user from `Deactivated` back to `Active` enables the account at the identity provider again, but only
+  if this UserLifecycle disabled it (`status.accountDisabledAt`, set when the disable write was sent, cleared once the account is
+  enabled). A lifecycle Active from creation, or one whose account was already disabled by someone else, never enables anything.
+  Event `IdentityProviderUserEnabled`, audit action `reactivate.user`, condition `AccountEnabled`; an account that is gone gives
+  a Warning event `IdentityProviderUserNotFound` and `AccountEnabled=False`/`UserNotFound`, no retry. The enable is not held back
+  by the audit sink (it is an un-revocation). Grants, memberships, identity resources and client grants are NOT restored.
+  New `Gateway.Enable`, e2e `hack/e2e-reactivate.sh`. No new chart values.
 - AccessRequest: retention of decided requests (`accessRequest.retention.afterDecision`, a Go duration, **off by default**).
   A request is deleted, permanently, that long after its approval or rejection, but only once its decision is confirmed in
   the audit trail: the controller emits `accessrequest.decision` and `accessrequest.retention_delete` records and waits for

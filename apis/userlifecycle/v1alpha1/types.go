@@ -141,6 +141,19 @@ type UserLifecycleSpec struct {
 	IdentityProvider *IdentityProviderHook `json:"identityProvider,omitempty"`
 }
 
+// Condition types next to Ready and Synced.
+const (
+	// TypeAccountEnabled: whether the identity-provider account this
+	// UserLifecycle disabled is enabled again. True (reason Enabled) after a
+	// return to Active re-enabled it (or found it enabled); False with reason
+	// UserNotFound when the account is gone, so there was nothing to enable.
+	// Absent until a return to Active needed it.
+	TypeAccountEnabled commonv1.ConditionType = "AccountEnabled"
+
+	ReasonAccountEnabled  commonv1.ConditionReason = "Enabled"
+	ReasonAccountNotFound commonv1.ConditionReason = "UserNotFound"
+)
+
 // A UserLifecycleStatus represents the observed lifecycle state of a user.
 type UserLifecycleStatus struct {
 	commonv1.ConditionedStatus `json:",inline"`
@@ -193,6 +206,15 @@ type UserLifecycleStatus struct {
 
 	// DeprovisionedAt: when de-provisioning completed.
 	DeprovisionedAt *metav1.Time `json:"deprovisionedAt,omitempty"`
+
+	// AccountDisabledAt: when THIS UserLifecycle disabled the account at the
+	// identity provider (the write was sent and answered). It is the only
+	// thing that lets a return to Active re-enable the account: an account the
+	// controller did not disable (already disabled by someone else, or never
+	// disabled) is never enabled by it. Cleared once the account is enabled
+	// again (or found already enabled, or gone).
+	// +optional
+	AccountDisabledAt *metav1.Time `json:"accountDisabledAt,omitempty"`
 
 	// SessionsLoggedOutAt: when the back-channel logout of the user's
 	// sessions completed at the identity provider (or it reported no account,

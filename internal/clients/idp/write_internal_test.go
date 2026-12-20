@@ -2,6 +2,7 @@ package idp
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"testing"
 )
@@ -45,6 +46,30 @@ func TestUserWritesReportWhatWasSent(t *testing.T) {
 		fk.tokenStatus = http.StatusUnauthorized
 		w, err := kc.Disable(ctx, testUsername)
 		check(t, w, err, Write{}, true)
+	})
+	t.Run("enable", func(t *testing.T) {
+		_, kc := newFakeKeycloak(t, keycloakUser{ID: testUserID, Username: testUsername, Enabled: false})
+		w, err := kc.Enable(ctx, testUsername)
+		check(t, w, err, Write{Method: http.MethodPut, Status: http.StatusNoContent}, false)
+	})
+	t.Run("enable, already enabled", func(t *testing.T) {
+		_, kc := newFakeKeycloak(t, keycloakUser{ID: testUserID, Username: testUsername, Enabled: true})
+		w, err := kc.Enable(ctx, testUsername)
+		check(t, w, err, Write{}, false)
+	})
+	t.Run("enable, no such user: ErrUserNotFound, nothing sent", func(t *testing.T) {
+		_, kc := newFakeKeycloak(t)
+		w, err := kc.Enable(ctx, testUsername)
+		check(t, w, err, Write{}, true)
+		if !errors.Is(err, ErrUserNotFound) {
+			t.Fatalf("err = %v, want ErrUserNotFound", err)
+		}
+	})
+	t.Run("enable, refused", func(t *testing.T) {
+		fk, kc := newFakeKeycloak(t, keycloakUser{ID: testUserID, Username: testUsername, Enabled: false})
+		fk.disableStatus = http.StatusConflict
+		w, err := kc.Enable(ctx, testUsername)
+		check(t, w, err, Write{Method: http.MethodPut, Status: http.StatusConflict}, true)
 	})
 	t.Run("logout", func(t *testing.T) {
 		_, kc := newFakeKeycloak(t, keycloakUser{ID: testUserID, Username: testUsername, Enabled: false})

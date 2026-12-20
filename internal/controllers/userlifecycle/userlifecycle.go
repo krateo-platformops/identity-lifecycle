@@ -55,6 +55,8 @@ const (
 	reasonIdentityDeprovisioned  plumbingevent.Reason = "IdentityDeprovisioned"
 	reasonUserDeprovisioned      plumbingevent.Reason = "UserDeprovisioned"
 	reasonLifecycleRemoved       plumbingevent.Reason = "LifecycleRemoved"
+	reasonUserEnabled            plumbingevent.Reason = "IdentityProviderUserEnabled"
+	reasonUserEnableNotFound     plumbingevent.Reason = "IdentityProviderUserNotFound"
 
 	// Warnings: a binding that waits too long on its dependents, and a
 	// username that label selection cannot serve.
@@ -64,6 +66,7 @@ const (
 
 	actionDeactivateUser plumbingevent.Action = "DeactivateUser"
 	actionRevokeGrant    plumbingevent.Action = "RevokeGrant"
+	actionReactivateUser plumbingevent.Action = "ReactivateUser"
 )
 
 // Ready condition reasons of a user being de-provisioned.
@@ -88,6 +91,7 @@ const DefaultForegroundDeletionWarnAfter = 10 * time.Minute
 // revoke records beside it) and lifecycle.remove (no write) are retired.
 const (
 	auditActionDeactivateUser = "deactivate.user"
+	auditActionReactivateUser = "reactivate.user"
 	auditActionLogout         = "session.logout"
 	auditActionRevokeBinding  = "revoke.binding"
 	auditActionRevokeIdentity = "revoke.identity"
@@ -414,6 +418,14 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 		cr.Status.SessionsLoggedOutAt = nil
 		cr.Status.Phase = userlifecyclev1alpha1.PhaseActive
 		cr.SetConditions(commonv1.Available().WithMessage("user is active"))
+		if cr.Status.AccountDisabledAt != nil {
+			// This UserLifecycle disabled the account: Update enables it again.
+			return reconciler.ExternalObservation{
+				ResourceExists:   true,
+				ResourceUpToDate: false,
+				Diff:             "the account this lifecycle disabled is to be enabled again",
+			}, nil
+		}
 		e.excluded.Add(ctx, auditing.ActionReconcile, auditing.ReasonUnchanged, 1)
 		return reconciler.ExternalObservation{
 			ResourceExists:   true,
@@ -538,7 +550,7 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 		return errNotUserLifecycle
 	}
 	if cr.Spec.State != userlifecyclev1alpha1.StateDeactivated {
-		return nil
+		return e.reactivate(ctx, cr)
 	}
 
 	// Reconcile span: makes SpanContextFromContext(ctx) valid so the Logs SDK
@@ -563,6 +575,9 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 			return fmt.Errorf("cannot disable user at identity provider: %w", err)
 		}
 		if w.Sent() {
+			// Recorded (persisted with the status after this Update) so that a
+			// return to Active enables exactly what this lifecycle disabled.
+			cr.Status.AccountDisabledAt = ptr.To(metav1.Now())
 			e.rec.Event(cr, plumbingevent.Normal(reasonUserDisabled, actionDeactivateUser,
 				fmt.Sprintf("disabled user %q at the identity provider", username)))
 			e.emitIdP(ctx, cr, auditActionDeactivateUser, "put", w, nil)
@@ -712,6 +727,51 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 		e.rec.Event(cr, plumbingevent.Normal(reasonUserDeprovisioned, actionDeactivateUser,
 			fmt.Sprintf("revoked %d grant(s) of user %q", revoked, username)))
 	}
+	return nil
+}
+
+// reactivate enables the account this UserLifecycle disabled (status.accountDisabledAt),
+// once, when the user is Active again. An account the lifecycle did not disable is never
+// touched. What deactivation deleted (grants, memberships, identity resources, client
+// consents) is NOT restored: that comes back from whoever owns it.
+//
+// The audit record is emitted as every other one is (fire and forget): the enable is an
+// un-revocation and is never held back by the audit sink.
+func (e *external) reactivate(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle) error {
+	if cr.Status.AccountDisabledAt == nil {
+		return nil
+	}
+	ctx, end := e.span(ctx, "userlifecycle.reactivate")
+	defer end()
+
+	username := cr.Spec.Username
+	w, err := e.gw.Enable(ctx, username)
+	switch {
+	case errors.Is(err, idp.ErrUserNotFound):
+		// Nothing to enable: said once, and the record is dropped (no retry loop).
+		e.rec.Event(cr, plumbingevent.Warning(reasonUserEnableNotFound, actionReactivateUser,
+			fmt.Errorf("user %q is back to Active but the identity provider has no such account: nothing to enable", username)))
+		cr.SetConditions(commonv1.Condition{Type: userlifecyclev1alpha1.TypeAccountEnabled, Status: metav1.ConditionFalse,
+			LastTransitionTime: metav1.Now(), Reason: userlifecyclev1alpha1.ReasonAccountNotFound,
+			Message: "the identity provider has no account of this user: nothing to enable"})
+		cr.Status.AccountDisabledAt = nil
+		return nil
+	case err != nil:
+		e.emitIdP(ctx, cr, auditActionReactivateUser, "put", w, err)
+		return fmt.Errorf("cannot enable user at identity provider: %w", err)
+	}
+	if w.Sent() {
+		e.rec.Event(cr, plumbingevent.Normal(reasonUserEnabled, actionReactivateUser,
+			fmt.Sprintf("enabled user %q at the identity provider (it was disabled by this lifecycle); grants, memberships and identity resources are not restored", username)))
+		e.emitIdP(ctx, cr, auditActionReactivateUser, "put", w, nil)
+	} else {
+		// Already enabled (someone did it): changed nothing.
+		e.excluded.Add(ctx, auditActionReactivateUser, auditing.ReasonAlreadyApplied, 1)
+	}
+	cr.SetConditions(commonv1.Condition{Type: userlifecyclev1alpha1.TypeAccountEnabled, Status: metav1.ConditionTrue,
+		LastTransitionTime: metav1.Now(), Reason: userlifecyclev1alpha1.ReasonAccountEnabled,
+		Message: "the account this lifecycle disabled is enabled again"})
+	cr.Status.AccountDisabledAt = nil
 	return nil
 }
 

@@ -82,6 +82,20 @@ func (k *Keycloak) IsDisabled(ctx context.Context, username string) (bool, error
 
 // Disable implements Gateway.
 func (k *Keycloak) Disable(ctx context.Context, username string) (Write, error) {
+	return k.setEnabled(ctx, username, false)
+}
+
+// Enable implements Gateway: PUT {"enabled":true} on the account, only when it
+// is disabled. No account is ErrUserNotFound.
+func (k *Keycloak) Enable(ctx context.Context, username string) (Write, error) {
+	return k.setEnabled(ctx, username, true)
+}
+
+func (k *Keycloak) setEnabled(ctx context.Context, username string, enabled bool) (Write, error) {
+	verb := "disable"
+	if enabled {
+		verb = "enable"
+	}
 	tok, err := k.token(ctx)
 	if err != nil {
 		return Write{}, err
@@ -90,11 +104,17 @@ func (k *Keycloak) Disable(ctx context.Context, username string) (Write, error) 
 	if err != nil {
 		return Write{}, err
 	}
-	if usr == nil || !usr.Enabled {
+	if usr == nil {
+		if enabled {
+			return Write{}, ErrUserNotFound
+		}
+		return Write{}, nil // idempotent
+	}
+	if usr.Enabled == enabled {
 		return Write{}, nil // idempotent
 	}
 
-	body := strings.NewReader(`{"enabled":false}`)
+	body := strings.NewReader(fmt.Sprintf(`{"enabled":%t}`, enabled))
 	uri := fmt.Sprintf("%s/admin/realms/%s/users/%s",
 		strings.TrimSuffix(k.opts.BaseURL, "/"), url.PathEscape(k.opts.Realm), url.PathEscape(usr.ID))
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, uri, body)
@@ -112,7 +132,7 @@ func (k *Keycloak) Disable(ctx context.Context, username string) (Write, error) 
 	defer res.Body.Close()
 	w.Status = res.StatusCode
 	if res.StatusCode >= 300 {
-		return w, fmt.Errorf("keycloak: disable user %q: unexpected status %s", username, res.Status)
+		return w, fmt.Errorf("keycloak: %s user %q: unexpected status %s", verb, username, res.Status)
 	}
 	return w, nil
 }
