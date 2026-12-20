@@ -21,8 +21,10 @@ import (
 	"time"
 
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 
 	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
 	"github.com/krateo-platformops/provider-runtime/pkg/logging"
@@ -33,6 +35,7 @@ import (
 
 	"github.com/krateo-platformops/audit"
 	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
+	groupmembershipv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/groupmembership/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/authn"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/hubspot"
@@ -117,6 +120,12 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 		Named(name).
 		WithOptions(o.Controller.ForControllerRuntime()).
 		For(&accessrequestv1alpha1.AccessRequest{}).
+		// The join GroupMembership has no ownerReference to the request, so it is watched
+		// and mapped back by annotation: a membership turning Member wakes the request
+		// at once, not at the next poll.
+		Watches(&groupmembershipv1alpha1.GroupMembership{},
+			handler.EnqueueRequestsFromMapFunc(membershipRequest(o.AccessRequest.Namespace)),
+			builder.WithPredicates(membershipReported())).
 		Complete(ratelimiter.New(name, r, o.Controller.GlobalRateLimiter)); err != nil {
 		return err
 	}

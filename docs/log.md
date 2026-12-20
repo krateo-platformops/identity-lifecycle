@@ -2,6 +2,12 @@
 
 ## Next release
 
+- AccessRequest: the controller watches the GroupMemberships its requests made and wakes the request when one's phase or
+  `status.member` changes (mapped by the `access.krateo.io/access-request` annotation, in the requests' namespace; the
+  membership has no ownerReference to the request on purpose). Before, a membership that turned Member was noticed only
+  at the next poll (`controller.pollInterval`, 3m by default), so the set-password email went out that late. A membership
+  refused at admission (phase `NotAdmitted`) wakes the request too. Without the GroupMembership controller the membership
+  cache is restricted to the requests' namespace; the `groupmemberships` list/watch right is cluster-wide already.
 - GroupMembership: when the API server refuses to create the KeycloakUserGroupMembership (Forbidden or Invalid, e.g. a
   namespace not admitted by the KOG's admission policy, missing RBAC, or validation), the GroupMembership reports phase `NotAdmitted` and an `Admitted=False`
   condition (reason `NotAdmitted`, a type the runtime never overwrites; `True` once the object exists), carrying the refusal verbatim, and raises a Warning event `KOGObjectNotAdmitted`. It still
