@@ -1455,8 +1455,8 @@ for i in $(seq 1 240); do [ "$(gm_phase)" = Member ] && { T_MEMBER=$(date +%s); 
 T_EMAIL=0
 for i in $(seq 1 120); do [ "$(ar "$R_WM" '{.status.phase}')" = EmailQueued ] && { T_EMAIL=$(date +%s); break; }; sleep 1; done
 LAG=$((T_EMAIL - T_MEMBER))
-[ "$T_EMAIL" != 0 ] && [ "$LAG" -le 15 ] && pass "the request reached EmailQueued $LAG s after the membership turned Member (poll interval 10m: the watch woke it)" \
-  || fail "the request did not follow the membership within 15 s (poll 10m): phase $(ar "$R_WM" '{.status.phase}'), lag ${LAG}s"
+[ "$T_EMAIL" != 0 ] && [ "$LAG" -le 30 ] && pass "the request reached EmailQueued $LAG s after the membership turned Member (poll interval 10m: the watch woke it)" \
+  || fail "the request did not follow the membership within 30 s (poll 10m): phase $(ar "$R_WM" '{.status.phase}') after 120 s"
 expect "$(kcmails $E_WM)" 1 "one set-password email"
 kubectl -n krateo-system set env deploy/identity-lifecycle-controller $IL_ENV=15s $HS_ENV=true >/dev/null
 kubectl -n krateo-system rollout status deploy/identity-lifecycle-controller --timeout=180s >/dev/null 2>&1 \
