@@ -1487,7 +1487,10 @@ step "14. the controller's own updates pass the policies; no Forbidden"
 # counted apart.
 LOST=$(kubectl -n krateo-system logs "$CTRL_POD" 2>/dev/null | grep -i forbidden | grep -c 'e2e-lose-the-create-answer\|the create.s answer is lost')
 [ "$LOST" -ge 1 ] && pass "step 10a's lost writes are in the controller log ($LOST, refused by the e2e policy)" || fail "no refused write from step 10a in the log"
-expect "$(kubectl -n krateo-system logs "$CTRL_POD" 2>/dev/null | grep -i forbidden | grep -vc 'e2e-lose-the-create-answer\|the create.s answer is lost')" 0 "no other Forbidden in the controller log"
+# Step 10e's policy refuses the membership create on purpose: those denials name it, and are counted apart.
+DENIED=$(kubectl -n krateo-system logs "$CTRL_POD" 2>/dev/null | grep -i forbidden | grep -c 'e2e-deny-membership')
+[ "$DENIED" -ge 1 ] && pass "step 10e's refused membership creates are in the controller log ($DENIED, refused by the e2e policy)" || fail "no refused membership create from step 10e in the log"
+expect "$(kubectl -n krateo-system logs "$CTRL_POD" 2>/dev/null | grep -i forbidden | grep -vc 'e2e-lose-the-create-answer\|the create.s answer is lost\|e2e-deny-membership')" 0 "no other Forbidden in the controller log"
 expect "$(kubectl -n krateo-system logs deploy/identity-lifecycle-intake 2>/dev/null | grep -ci forbidden)" 0 "no Forbidden in the intake log"
 expect "$(kubectl -n krateo-system logs "$CTRL_POD" 2>/dev/null | grep -ci 'denied the request')" 0 "no admission denial of the controller's writes"
 
