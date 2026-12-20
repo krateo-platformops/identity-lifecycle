@@ -350,6 +350,45 @@ func TestEmailWaitsForTheMembershipToBeInEffect(t *testing.T) {
 	}
 }
 
+// Control pair: a GroupMembership the API server refuses (NotAdmitted) is named
+// in the request's Ready condition with its reason and the denial verbatim, a
+// Warning event is raised at once, and no email is sent; a membership that is
+// merely waiting for a group keeps the generic Pending reason.
+func TestAccessRequestNamesANotAdmittedGroupMembership(t *testing.T) {
+	h := newHarness(t, nil, nil, withoutHubSpot)
+	h.gmWaits(groupmembershipv1alpha1.PhaseNotAdmitted)
+	h.reconcile()
+	h.decide(accessrequestv1alpha1.DecisionApproved, true)
+	h.reconcile()
+	cr := h.get()
+	c := cr.GetCondition(commonv1.TypeReady)
+	if c.Status != metav1.ConditionFalse || c.Reason != accessrequestv1alpha1.ReasonGroupMembershipNotAdmitted ||
+		!strings.Contains(c.Message, testName+"-join") || !strings.Contains(c.Message, "NotAdmitted") ||
+		!strings.Contains(c.Message, "admission denied: namespace not admitted") {
+		t.Fatalf("Ready must name the GroupMembership, NotAdmitted and the denial: %+v", c)
+	}
+	if h.fk.Calls(idptest.CallActions) != 0 {
+		t.Fatal("no email while the membership is not admitted")
+	}
+	// Self-heals once admitted.
+	h.gmBecomesMember()
+	h.reconcile()
+	if h.fk.Calls(idptest.CallActions) != 1 {
+		t.Fatalf("want the email once admitted, got %d", h.fk.Calls(idptest.CallActions))
+	}
+}
+
+func TestWaitingGroupMembershipIsNotReportedNotAdmitted(t *testing.T) {
+	h := newHarness(t, nil, nil, withoutHubSpot)
+	h.gmWaits(groupmembershipv1alpha1.PhaseWaitingForGroup)
+	h.reconcile()
+	h.decide(accessrequestv1alpha1.DecisionApproved, true)
+	h.reconcile()
+	if c := h.get().GetCondition(commonv1.TypeReady); c.Reason == accessrequestv1alpha1.ReasonGroupMembershipNotAdmitted {
+		t.Fatalf("a waiting membership is not NotAdmitted: %+v", c)
+	}
+}
+
 // A GroupMembership of the request's name that asks for another membership is
 // a conflict, not overwritten, and no email follows. One that asks for the same
 // is the request's own (a retry), and is used as it is.

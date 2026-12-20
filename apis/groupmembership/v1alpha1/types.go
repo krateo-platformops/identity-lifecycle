@@ -24,7 +24,19 @@ const (
 	// realm yet (it may be created by another component). Not an error:
 	// every poll retries.
 	PhaseWaitingForGroup = "WaitingForGroup"
+
+	// PhaseNotAdmitted: the API server refused to create the
+	// KeycloakUserGroupMembership (Forbidden or Invalid on the create: an
+	// admission policy that does not admit the kind in this namespace, missing RBAC, or validation). The
+	// refusal is in the Ready condition, verbatim. It is retried with backoff
+	// and clears when the object is admitted.
+	PhaseNotAdmitted = "NotAdmitted"
 )
+
+// TypeAdmitted is the condition type that says whether the API server admits
+// the KeycloakUserGroupMembership. It exists only after a refusal, and then
+// reads False (NotAdmitted) until the object is created, when it reads True.
+const TypeAdmitted prv1.ConditionType = "Admitted"
 
 // Reasons of the Ready condition, next to the provider-runtime ones
 // (Available, Creating, Deleting, ...). Ready is False with one of these
@@ -33,6 +45,14 @@ const (
 	ReasonUserNotFound  prv1.ConditionReason = "UserNotFound"
 	ReasonGroupNotFound prv1.ConditionReason = "GroupNotFound"
 	ReasonNotMember     prv1.ConditionReason = "NotMember"
+	// ReasonNotAdmitted: the API server refused the create of the
+	// KeycloakUserGroupMembership; the message carries its answer verbatim.
+	// It is the reason of the Admitted condition (False), a type the
+	// provider-runtime never writes, so it survives the runtime's own
+	// Ready=Creating on the failed create. ReasonAdmitted (True) replaces it
+	// once the object is created or found.
+	ReasonNotAdmitted prv1.ConditionReason = "NotAdmitted"
+	ReasonAdmitted    prv1.ConditionReason = "Admitted"
 )
 
 // GroupMembershipIdentityProvider names the realm of the membership and, for a
@@ -104,7 +124,7 @@ type GroupMembershipSpec struct {
 type GroupMembershipStatus struct {
 	prv1.ConditionedStatus `json:",inline"`
 
-	// Phase: observed phase (Member, Pending, WaitingForUser, WaitingForGroup).
+	// Phase: observed phase (Member, Pending, WaitingForUser, WaitingForGroup, NotAdmitted).
 	Phase string `json:"phase,omitempty"`
 
 	// GroupPath: the path of the group the membership is for: spec.group when
