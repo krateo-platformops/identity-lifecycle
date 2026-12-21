@@ -262,11 +262,15 @@ accessRequest:
     caBundle: {configMap: "$2", key: ca.crt}
 VALEOF
 }
+quota_ready() { kubectl -n "$NS" get resourcequota identity-lifecycle-access-request-submissions -o json | jq -e '(.spec.hard|keys) - ((.status.used // {})|keys) | length == 0' >/dev/null; }
 il_install() { # il_install <smtp host> <caBundle configMap> <what>
   il_values "$1" "$2"
   helm upgrade --install il "$W/identity-lifecycle" -n "$KS" -f "$W/il-values.yaml" --wait --timeout 5m > "$W/il.log" 2>&1 \
     && pass "identity-lifecycle installed: $3" || { fail "chart install ($3)"; cat "$W/il.log"; diagnose; exit 1; }
   kubectl -n "$KS" rollout status deploy/identity-lifecycle-controller --timeout=180s >/dev/null || { fail "controller rollout"; diagnose; exit 1; }
+  # A just-installed CRD's ResourceQuota has no usage until the quota controller's resync (up to 5 minutes): until then every
+  # create of that kind is refused with "status unknown for quota" (hack/e2e-acr-kog-absent.sh waits the same way).
+  waitFor 180 quota_ready || { fail "the submissions quota never got usage"; diagnose; exit 1; }
 }
 mksub() { # mksub <email>: files a submission directly (the intake's create), with the name the controller derives
   local email=$1 name out i

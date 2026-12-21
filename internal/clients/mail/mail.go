@@ -403,10 +403,20 @@ func (c *Client) roots() (*x509.CertPool, error) {
 // secret is the secret file's content (read on every send, never logged).
 func (c *Client) secret() (string, error) {
 	raw, err := os.ReadFile(c.cfg.SecretFile)
+	// Only the line ending a file editor or `echo` leaves is removed: a password may begin or end with a space.
+	val := string(bytes.TrimRight(raw, "\r\n"))
 	if err != nil || len(bytes.TrimSpace(raw)) == 0 {
 		return "", errors.New("mail: no secret")
 	}
-	return string(bytes.TrimSpace(raw)), nil
+	return val, nil
+}
+
+// tokenTransport is the default transport (so HTTPS_PROXY and NO_PROXY are honoured, as in every other client of the
+// controller) with only the trust changed: the system roots plus the configured bundle, TLS 1.2 or later.
+func tokenTransport(roots *x509.CertPool) *http.Transport {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+	return tr
 }
 
 // token is the client_credentials access token for SMTP.
@@ -425,7 +435,13 @@ func (c *Client) token(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", &Error{Stage: "token"}
 	}
-	hc := &http.Client{Timeout: c.cfg.Timeout, Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}}}
+	hc := &http.Client{
+		Timeout:   c.cfg.Timeout,
+		Transport: tokenTransport(roots),
+		// A token endpoint never redirects: Go would re-send the POST body, the client secret, to the new address (possibly
+		// over http) on a 307 or 308. A 3xx is a token-stage error carrying its code.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 	defer hc.CloseIdleConnections()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.TokenURL, strings.NewReader(form.Encode()))
 	if err != nil {
