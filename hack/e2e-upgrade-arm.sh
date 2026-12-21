@@ -14,7 +14,7 @@
 #      behaviour holds on the old objects (the decided-by policy's DELETE rule, the deciders' grants);
 #      repeatNotice is honoured as disabled, with a positive control (the same step with it enabled sends a
 #      mail); the pre-upgrade confirmation link still confirms.
-#   4. U2b/U4b: members of tenants the previous release left with no GroupMembership (written here by the admin API) are
+#   4. U2b/U4b: members of tenants (written here by the admin API) are
 #      adopted by the controller: a GroupMembership each, Member already, unowned, labelled for the leaver, with NO
 #      membership.join record (a membership.join record for a user who joins through a GroupMembership is the positive
 #      control), and the leaver removes them per Keycloak, one of them deactivated BEFORE it was adopted.
@@ -134,7 +134,7 @@ M_CONF_PEND=$(confmails $E_PEND); M_ALL_PEND=$(mails $E_PEND)
 echo "      mail to the Pending fixture's address before the upgrade: $M_CONF_PEND confirmation, $M_ALL_PEND in all"
 [ "$M_CONF_PEND" = 1 ] || ufatal "the Pending fixture's address has no confirmation mail ($M_CONF_PEND)"
 
-step "U2b. the previous release's memberships: members of tenants written by the admin API, with no GroupMembership"
+step "U2b. the previous release's memberships: members of tenants written by the admin API"
 # A release before the join went through a GroupMembership wrote the membership itself and left no object for the
 # leaver; an administrator may have added a member by hand. Those are made here through the admin API (this script's
 # fixture write: identity-lifecycle makes none), whatever release is under upgrade, so the case is the same for any
@@ -149,7 +149,7 @@ for u in upgadopt upgstay upgdeact upgout; do
 done
 for u in upgadopt upgstay upgdeact; do
   A -X PUT "$KC/admin/realms/krateo/users/$(kcuser $u)/groups/$TENANTS_GID" -d '{}' -o /dev/null || ufail "fixture membership of $u"
-  kc_in_tenants $u && upass "fixture: $u is a member of /tenants (an admin-API write), with no GroupMembership" || ufail "fixture: $u is not in /tenants"
+  kc_in_tenants $u && upass "fixture: $u is a member of /tenants (an admin-API write)" || ufail "fixture: $u is not in /tenants"
 done
 kc_in_tenants upgout && ufail "fixture: upgout is in /tenants" || upass "fixture (control): upgout is in no group"
 gms_of() { kubectl -n $NS get groupmembership -l "identity.krateo.io/user=$1" -o name 2>/dev/null | wc -l | tr -d ' '; }
@@ -191,7 +191,7 @@ spec:
       resource: groupmemberships
 YAML
 waitFor 60 sh -c "[ \"\$(kubectl get userlifecycle upgdeact -o jsonpath='{.status.phase}')\" = Deprovisioned ]" \
-  && upass "upgdeact is Deactivated and Deprovisioned on $UPGRADE_FROM (it has no GroupMembership to remove)" || ufail "upgdeact phase on $UPGRADE_FROM: $(kubectl get userlifecycle upgdeact -o jsonpath='{.status.phase}')"
+  && upass "upgdeact is Deactivated and Deprovisioned on $UPGRADE_FROM" || ufail "upgdeact phase on $UPGRADE_FROM: $(kubectl get userlifecycle upgdeact -o jsonpath='{.status.phase}')"
 if [ "$OLD_ADOPTS" = 1 ]; then
   # A release that adopts also removes: it may already have adopted upgdeact and removed it. The end state (out of /tenants,
   # no GroupMembership) is asserted after the upgrade, as for any release; before it nothing is asserted.
@@ -201,6 +201,10 @@ else
 fi
 
 step "U2c. the audit sink, and the values the adoption steps need (the audit plane, the identity-provider Secret of the leaver)"
+# Whether the old release has ALREADY removed upgdeact (it adopts, then its leaver removes the deactivated user), read before the
+# audit sink exists: a removal that happened before the sink cannot have a record in the trail, whatever release wrote it.
+if kc_in_tenants upgdeact; then DEACT_GONE_BEFORE_SINK=0; else DEACT_GONE_BEFORE_SINK=1; fi
+echo "      INFO upgdeact already removed from /tenants by $UPGRADE_FROM before the audit sink starts: $DEACT_GONE_BEFORE_SINK"
 OTEL_IMAGE=${OTEL_IMAGE:-ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.166.0}
 kubectl create ns otel-sink >/dev/null 2>&1
 kubectl -n otel-sink apply -f - >/dev/null <<YAML
@@ -468,7 +472,7 @@ jq -S "$NAMED_STRIP | $NODESC" "$CRD_BEFORE" > "$W/crds-before-nodesc.json"; jq 
 if diff -u "$W/crds-before-nodesc.json" "$W/crds-after-nodesc.json" > "$W/crds.diff"; then upass "the CRDs' served schemas are identical across the upgrade, bar the named additions (diff empty)"; echo "      CRD DIFF: (empty)"
 else ufail "the CRDs changed across the upgrade"; echo "      CRD DIFF:"; sed 's/^/      /' "$W/crds.diff"; fi
 
-step "U4b. the members of tenants with no GroupMembership are adopted: Member already, no join, then the leaver removes them"
+step "U4b. the members of tenants are adopted: Member already, no join, then the leaver removes them"
 # The controller reads the members of accessRequest.group and creates a GroupMembership for each that has none. The
 # user is ALREADY a member: the GroupMembership is Member when the GroupMembership controller first sees it, so the
 # KOG's first reconcile is the idempotent PUT and no membership.join is recorded.
@@ -527,7 +531,11 @@ if kc_in_tenants upgdeact; then ufail "upgdeact is still in /tenants after the l
 # The lifecycle sees the deletion on its next poll: waited for, not read once.
 waitFor 60 sh -c "[ \"\$(kubectl get userlifecycle upgdeact -o jsonpath='{.status.phase}')\" = Deprovisioned ]" \
   && upass "upgdeact: Deprovisioned again once the removal is done" || ufail "upgdeact: phase $(kubectl get userlifecycle upgdeact -o jsonpath='{.status.phase}') after the removal"
-await_record membership.leave upgdeact && upass "upgdeact: a membership.leave record, written by the GroupMembership controller" || ufail "no membership.leave record for upgdeact"
+if [ "$DEACT_GONE_BEFORE_SINK" = 1 ]; then
+  echo "      INFO upgdeact: $UPGRADE_FROM had already removed it before the audit sink started, so no leave record can exist for it; upgadopt's leave record (made after the upgrade, sink up) is the proof"
+else
+  await_record membership.leave upgdeact && upass "upgdeact: a membership.leave record, written by the GroupMembership controller" || ufail "no membership.leave record for upgdeact"
+fi
 
 # upgadopt is deactivated now: the leaver removes the adopted membership like any other.
 kubectl apply -f - >/dev/null <<YAML
