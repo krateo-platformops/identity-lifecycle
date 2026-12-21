@@ -11,7 +11,8 @@ import (
 
 	"github.com/krateo-platformops/plumbing/env"
 
-	"github.com/krateo-platformops/identity-lifecycle/internal/clients/hubspot"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm/providers"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/mail"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
 )
@@ -167,26 +168,19 @@ func OptionsFromEnv() (*option.AccessRequestOptions, error) {
 		need("PRIOR_TRIAL_PLANS", o.PriorTrial.PlansName)
 	}
 
-	if env.Bool(arEnv+"HUBSPOT_ENABLED", false) {
-		h := &option.HubSpotOptions{
-			Config: hubspot.Config{
-				PortalID:                     env.String(arEnv+"HUBSPOT_PORTAL_ID", ""),
-				FormGUID:                     env.String(arEnv+"HUBSPOT_FORM_GUID", ""),
-				FormsBaseURL:                 env.String(arEnv+"HUBSPOT_FORMS_URL", hubspot.DefaultFormsBaseURL),
-				APIBaseURL:                   env.String(arEnv+"HUBSPOT_API_URL", hubspot.DefaultAPIBaseURL),
-				ProcessingConsentText:        env.String(arEnv+"HUBSPOT_PROCESSING_CONSENT_TEXT", ""),
-				NewsletterSubscriptionTypeID: int64(env.Int(arEnv+"HUBSPOT_NEWSLETTER_SUBSCRIPTION_TYPE_ID", 0)),
-				NewsletterConsentText:        env.String(arEnv+"HUBSPOT_NEWSLETTER_CONSENT_TEXT", ""),
-				PageURI:                      env.String(arEnv+"HUBSPOT_PAGE_URI", ""),
-				PageName:                     env.String(arEnv+"HUBSPOT_PAGE_NAME", ""),
-			},
-			TokenFile: env.String(arEnv+"HUBSPOT_TOKEN_FILE", ""),
+	if env.Bool(arEnv+"CRM_ENABLED", false) {
+		name := env.String(arEnv+"CRM_PROVIDER", "")
+		need("CRM_PROVIDER", name)
+		if name != "" {
+			p, miss, err := providers.New(name, crm.Env{Prefix: arEnv, String: env.String, Int: env.Int})
+			if err != nil {
+				return nil, err
+			}
+			for _, m := range miss {
+				need(m, "")
+			}
+			o.CRM = p
 		}
-		need("HUBSPOT_PORTAL_ID", h.Config.PortalID)
-		need("HUBSPOT_FORM_GUID", h.Config.FormGUID)
-		need("HUBSPOT_PROCESSING_CONSENT_TEXT", h.Config.ProcessingConsentText)
-		need("HUBSPOT_TOKEN_FILE", h.TokenFile)
-		o.HubSpot = h
 	}
 	if len(missing) > 0 {
 		sort.Strings(missing)

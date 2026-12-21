@@ -113,7 +113,7 @@ func main() {
 		os.Exit(1)
 	}
 	if arOpts != nil {
-		log.Info("AccessRequest controller enabled", "namespace", arOpts.Namespace, "group", arOpts.Group, "hubspot", arOpts.HubSpot != nil)
+		log.Info("AccessRequest controller enabled", "namespace", arOpts.Namespace, "group", arOpts.Group, "crm", arOpts.CRM != nil)
 	}
 
 	mgr, err := ctrl.NewManager(cfg, mopts)

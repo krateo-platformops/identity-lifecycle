@@ -451,90 +451,120 @@
             }
           }
         },
-        "hubspot": {
+        "crm": {
           "type": "object",
           "additionalProperties": false,
           "properties": {
             "enabled": {
               "type": "boolean"
             },
-            "portalId": {
+            "provider": {
               "type": "string",
-              "pattern": "^[0-9]*$"
+              "enum": ["", "hubspot"],
+              "maxLength": 32
             },
-            "formGuid": {
-              "type": "string"
-            },
-            "formsUrl": {
-              "type": "string",
-              "pattern": "^https://"
-            },
-            "apiUrl": {
-              "type": "string",
-              "pattern": "^https://"
-            },
-            "processingConsentText": {
-              "type": "string"
-            },
-            "newsletterSubscriptionTypeId": {
-              "type": "integer",
-              "minimum": 0
-            },
-            "newsletterConsentText": {
-              "type": "string"
-            },
-            "pageUri": {
-              "type": "string"
-            },
-            "pageName": {
-              "type": "string"
-            },
-            "tokenSecretRef": {
+            "hubspot": {
               "type": "object",
               "additionalProperties": false,
               "properties": {
-                "name": {
-                  "type": "string"
+                "portalId": {
+                  "type": "string",
+                  "pattern": "^[0-9]*$",
+                  "maxLength": 20
                 },
-                "key": {
-                  "type": "string"
-                }
-              }
-            },
-            "externalSecret": {
-              "type": "object",
-              "additionalProperties": false,
-              "properties": {
-                "enabled": {
-                  "type": "boolean"
+                "formGuid": {
+                  "type": "string",
+                  "maxLength": 100
                 },
-                "storeRef": {
+                "formsUrl": {
+                  "type": "string",
+                  "pattern": "^(https://.*)?$",
+                  "maxLength": 2048
+                },
+                "apiUrl": {
+                  "type": "string",
+                  "pattern": "^https://",
+                  "maxLength": 2048
+                },
+                "processingConsentText": {
+                  "type": "string",
+                  "maxLength": 4096
+                },
+                "newsletterSubscriptionTypeId": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "newsletterConsentText": {
+                  "type": "string",
+                  "maxLength": 4096
+                },
+                "formUsernameProperty": {
+                  "type": "string",
+                  "maxLength": 100,
+                  "pattern": "^([a-z][a-z0-9_]*)?$"
+                },
+                "pageUri": {
+                  "type": "string",
+                  "maxLength": 2048
+                },
+                "pageName": {
+                  "type": "string",
+                  "maxLength": 256
+                },
+                "tokenSecretRef": {
                   "type": "object",
                   "additionalProperties": false,
                   "properties": {
-                    "kind": {
-                      "type": "string",
-                      "enum": ["SecretStore", "ClusterSecretStore"],
-                      "maxLength": 32
-                    },
                     "name": {
+                      "type": "string",
+                      "maxLength": 253
+                    },
+                    "key": {
                       "type": "string",
                       "maxLength": 253
                     }
                   }
                 },
-                "remoteKey": {
-                  "type": "string",
-                  "maxLength": 1024
-                },
-                "refreshInterval": {
-                  "type": "string",
-                  "pattern": "^[0-9]+(s|m|h)$",
-                  "maxLength": 16
+                "externalSecret": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "enabled": {
+                      "type": "boolean"
+                    },
+                    "storeRef": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "enum": ["SecretStore", "ClusterSecretStore"],
+                          "maxLength": 32
+                        },
+                        "name": {
+                          "type": "string",
+                          "maxLength": 253
+                        }
+                      }
+                    },
+                    "remoteKey": {
+                      "type": "string",
+                      "maxLength": 1024
+                    },
+                    "refreshInterval": {
+                      "type": "string",
+                      "pattern": "^[0-9]+(s|m|h)$",
+                      "maxLength": 16
+                    }
+                  }
                 }
               }
             }
           }
+        },
+        "hubspot": {
+          "type": "object",
+          "description": "Renamed to accessRequest.crm.hubspot. Refused at render, with a message that says so, only when enabled is true (the copy was switched on under the old key); with enabled false or absent the old block is inert: ignored, and the render is the same as without it."
         },
         "intake": {
           "type": "object",

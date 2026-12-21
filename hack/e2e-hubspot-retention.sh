@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# The HubSpot cleanup of a decided access request's retention, end to end, on a disposable kind cluster, with no credentials.
+# The CRM copy (provider hubspot) of an access request and its cleanup at retention, end to end, on a disposable kind cluster, with no
+# credentials: the copy, the optional form username property, and the cleanup of a decided request's contact before it is deleted.
 #
 #   usage: KUBECONFIG=<disposable kind cluster> IL_IMAGE=<image already loaded into the cluster> \
 #          hack/e2e-hubspot-retention.sh
@@ -15,11 +16,14 @@
 #   3. hs-pre  a contact that existed before, merged into by our form       -> KEPT, CLEARED, never archived
 #   4. hs-none a contact gone from HubSpot                                  -> nothing to remove, the request is deleted
 #   5. window not reached: HubSpot saw no archive and no clear call, no request was deleted
-#   6. hs-down HubSpot answering 503 at the window                          -> the request is KEPT (RetentionBlocked/HubSpotCleanupPending,
+#   6. hs-down HubSpot answering 503 at the window                          -> the request is KEPT (RetentionBlocked/CRMCleanupPending,
 #      a Warning event, a backoff), never deleted first; once HubSpot answers: archived, then deleted
 #   7. order: HubSpot's call, then the cleanup audit record, then the deletion record; no personal data in any record
 #   8. a pending request is never touched
-#   9. the render refuses accessRequest.hubspot.enabled without retention.afterDecision (naming both keys), renders the token's
+#   9. formUsernameProperty: the default leg sends NO username field; with accessRequest.crm.hubspot.formUsernameProperty=username the
+#      submission carries spec.username, a KEPT (subscribed) contact has username plus the four krateo_demo_* CLEARED in one write, an
+#      ARCHIVED one gets no clearing write, and the decision-time update still writes krateo_demo_username only
+#  10. the render refuses the old accessRequest.hubspot key (naming accessRequest.crm.hubspot), accessRequest.crm.enabled without retention.afterDecision (naming both keys), renders the token's
 #      ExternalSecret when asked, and refuses it without storeRef.name and remoteKey; with the negative controls.
 set -uo pipefail
 : "${KUBECONFIG:?point KUBECONFIG at a disposable kind cluster}"
@@ -153,7 +157,7 @@ def hs_handle(h):
             for comm in body.get("legalConsentOptions", {}).get("consent", {}).get("communications", []):
                 if comm.get("value"):
                     c["subscribed"].add(comm["subscriptionTypeId"])
-            hs_calls.append({"t": now, "kind": "form", "email": email, "created": created})
+            hs_calls.append({"t": now, "kind": "form", "email": email, "created": created, "fields": sorted(f), "username": f.get("username")})
             return h.send(200, {"inlineMessage": "ok"})
         if p.startswith(("/crm/", "/communication-preferences/")):
             if h.headers.get("Authorization") != "Bearer " + HS_TOKEN:
@@ -385,14 +389,17 @@ accessRequest:
   enabled: true
   retention:
     afterDecision: "$1"
-  hubspot:
+  crm:
     enabled: true
-    portalId: "1"
-    formGuid: form-e2e
-    processingConsentText: I agree
-    newsletterSubscriptionTypeId: 7
-    newsletterConsentText: Newsletter
-    tokenSecretRef: {name: hubspot-private-app, key: token}
+    provider: hubspot
+    hubspot:
+      portalId: "1"
+      formGuid: form-e2e
+      formsUrl: https://forms.example.com
+      processingConsentText: I agree
+      newsletterSubscriptionTypeId: 7
+      newsletterConsentText: Newsletter
+      tokenSecretRef: {name: hubspot-private-app, key: token}
   namespace: $NS
   # No stored-requests quota: see hack/e2e-gated-actions.sh (a quota refuses creates for minutes after install).
   maxStoredRequests: 0
@@ -415,7 +422,7 @@ il_values "$RETENTION"
 helm install il "$W/identity-lifecycle" -n "$KS" -f "$W/il-values.yaml" --wait --timeout 5m > "$W/il.log" 2>&1 \
   && pass "identity-lifecycle installed: retention $RETENTION and the HubSpot copy on (the image built from this tree)" || { fail "chart install"; cat "$W/il.log"; diagnose; exit 1; }
 # The chart accepts https HubSpot URLs only: point the controller at the plain-http stand-in.
-kubectl -n "$KS" set env deploy/identity-lifecycle-controller IDENTITY_LIFECYCLE_AR_HUBSPOT_FORMS_URL=http://stub.$KS.svc:8080 IDENTITY_LIFECYCLE_AR_HUBSPOT_API_URL=http://stub.$KS.svc:8080 >/dev/null
+kubectl -n "$KS" set env deploy/identity-lifecycle-controller IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_FORMS_URL=http://stub.$KS.svc:8080 IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_API_URL=http://stub.$KS.svc:8080 >/dev/null
 kubectl -n "$KS" rollout status deploy/identity-lifecycle-controller --timeout=180s >/dev/null && pass "the controller talks to the HubSpot stand-in" || { fail "controller rollout"; diagnose; exit 1; }
 for k in namespacedmutatingpolicy namespacedvalidatingpolicy; do
   waitFor 60 sh -c "[ \"\$(kubectl -n $NS get $k identity-lifecycle-access-request-decided-by -o jsonpath='{.status.conditionStatus.ready}')\" = true ]" \
@@ -474,7 +481,7 @@ decide() { kubectl -n "$NS" "${ADMIN[@]}" patch accessrequest "$1" --type merge 
 epoch() { date -u -d "$1" +%s; }
 blocked() { ar "$1" "{.status.conditions[?(@.type==\"RetentionBlocked\")].$2}"; }
 retention_events() { kubectl -n "$NS" get events --field-selector "involvedObject.name=$1,reason=RetentionBlocked,type=Warning" -o name 2>/dev/null | wc -l | tr -d ' '; }
-retention_done() { [ -n "$(ar "$1" '{.status.hubspot.retentionDoneAt}')" ]; }
+retention_done() { [ -n "$(ar "$1" '{.status.crm.retentionDoneAt}')" ]; }
 
 # Requests (each a portal request, so the form creates the contact, except where seeded):
 #   hs-new  a contact our submission creates, not subscribed             -> ARCHIVED
@@ -501,8 +508,19 @@ expect "$(hs_state | jq --arg e "$(em hs-pre)" '[.calls[] | select(.email == $e 
 expect "$(hs_state | jq --arg e "$(em hs-sub)" '.contacts[$e].subscribed | length')" 1 "hs-sub: the contact is subscribed to the newsletter"
 expect "$(hs_state | jq --arg e "$(em hs-new)" '.contacts[$e].subscribed | length')" 0 "hs-new: the contact is not subscribed"
 for r in hs-new hs-sub hs-pre hs-none hs-down hs-pend; do
-  waitFor 45 sh -c "[ -n \"\$(kubectl -n $NS get accessrequest $r -o jsonpath='{.status.hubspot.formSubmittedAt}')\" ]" && pass "$r: status.hubspot.formSubmittedAt is set" || fail "$r: no formSubmittedAt"
+  waitFor 45 sh -c "[ -n \"\$(kubectl -n $NS get accessrequest $r -o jsonpath='{.status.crm.copiedAt}')\" ]" && pass "$r: status.crm.copiedAt is set" || fail "$r: no copiedAt"
 done
+
+# The default leg (accessRequest.crm.hubspot.formUsernameProperty unset): no form submission carries a username field.
+expect "$(hs_state | jq '[.calls[] | select(.kind == "form")] | length >= 6')" true "default leg: the form submissions reached the stand-in"
+expect "$(hs_state | jq '[.calls[] | select(.kind == "form" and (.fields | index("username")))] | length')" 0 "default leg: NO form submission carries a username field"
+expect "$(hs_state | jq '[.calls[] | select(.kind == "form")] as $f | ([$f[] | select(.fields | index("email") and index("firstname"))] | length) == ($f | length)')" true "control: every submission carries its other fields (email, firstname)"
+expect "$(hs_state | jq --arg e "$(em hs-sub)" '.contacts[$e].props | has("username")')" false "default leg: the contact holds no username property"
+
+expect "$(ar hs-new '{.status.crm.provider}')" hubspot "status.crm.provider names the provider"
+waitFor 60 sh -c "[ \"\$(kubectl -n $NS get accessrequest hs-new -o jsonpath='{.status.conditions[?(@.type==\"CRMSynced\")].status}')\" != '' ]" \
+  && pass "hs-new: the CRMSynced condition is set (it was HubSpotSynced)" || fail "hs-new: no CRMSynced condition"
+expect "$(ar hs-new '{.status.hubspot}')" "" "hs-new: no status.hubspot (the old key is not written)"
 
 step "2. decisions"
 for r in hs-new hs-sub hs-pre hs-none hs-down; do decide "$r" Approved; done
@@ -530,7 +548,7 @@ fi
 
 step "4. after the window: archived, cleared, cleared, nothing to remove; the unreachable one is kept"
 for r in hs-new hs-sub hs-pre hs-none; do
-  waitFor 150 gone "$r" && pass "$r: deleted after the window" || { fail "$r still there: $(ar "$r" '{.status.hubspot} {.status.conditions}')"; diagnose; }
+  waitFor 150 gone "$r" && pass "$r: deleted after the window" || { fail "$r still there: $(ar "$r" '{.status.crm} {.status.conditions}')"; diagnose; }
 done
 NOW=$(date -u +%s)
 [ "$NOW" -ge $(( AT_NEW + RET_S )) ] && pass "NOT BEFORE the window: seen gone $(( NOW - AT_NEW ))s after the decision" || fail "deleted before the window"
@@ -543,6 +561,7 @@ expect "$(hs_n "$(em hs-sub)" archive)" 0 "hs-sub (subscribed): NOT archived"
 hs_has "$(em hs-sub)" && pass "hs-sub: its contact is KEPT in HubSpot" || fail "hs-sub: its contact is gone"
 hs_props_cleared "$(em hs-sub)" && pass "hs-sub: its krateo_demo_* properties are CLEARED" || fail "hs-sub: krateo_demo_* not cleared: $(hs_state | jq -c --arg e "$(em hs-sub)" '.contacts[$e].props | with_entries(select(.key | startswith("krateo_demo_")))')"
 expect "$(hs_n "$(em hs-sub)" clear)" 1 "hs-sub: one clearing update"
+expect "$(hs_state | jq -c --arg e "$(em hs-sub)" '[.calls[] | select(.email == $e and .kind == "clear")][0].keys')" '["krateo_demo_access","krateo_demo_decided_at","krateo_demo_use_case","krateo_demo_username"]' "default leg: hs-sub's clearing update writes exactly the four krateo_demo_* properties"
 # hs-pre: kept, cleared, never archived, and the subscription was not even asked
 expect "$(hs_n "$(em hs-pre)" archive)" 0 "hs-pre (existed before our submission): NEVER archived"
 hs_has "$(em hs-pre)" && pass "hs-pre: its contact is KEPT in HubSpot" || fail "hs-pre: its contact is gone"
@@ -558,30 +577,33 @@ snap() { :; }
 check_order() { # check_order <name> <uid> <email> <kind> <body text>
   local n=$1 u=$2 e=$3 k=$4 b=$5 tc ta td
   # both records are read through wait_count (bounded, 60s): the collector writes the sink's file in batches, so a record lags its event
-  expect "$(wait_count 60 uid_rec_has "$u" accessrequest.hubspot_cleanup "$b")" 1 "$n: one hubspot_cleanup record, \"$b\""
+  expect "$(wait_count 60 uid_rec_has "$u" accessrequest.crm_cleanup "$b")" 1 "$n: one crm_cleanup record, \"$b\""
   wait_count 60 uid_rec_count "$u" accessrequest.retention_delete >/dev/null
-  ta=$(uid_rec_ts "$u" accessrequest.hubspot_cleanup); td=$(uid_rec_ts "$u" accessrequest.retention_delete)
+  ta=$(uid_rec_ts "$u" accessrequest.crm_cleanup); td=$(uid_rec_ts "$u" accessrequest.retention_delete)
   if [ "$k" != none ]; then tc=$(hs_t "$e" "$k"); [ "$tc" -gt 0 ] && [ "$tc" -le "$ta" ] && pass "$n: HubSpot's $k call ($tc) precedes the cleanup record ($ta)" || fail "$n: $k call $tc, cleanup record $ta"; fi
   [ "$ta" -gt 0 ] && [ "$ta" -le "$td" ] && pass "$n: the cleanup record ($ta) precedes the deletion record ($td)" || fail "$n: cleanup record $ta, deletion record $td"
 }
-check_order hs-new "$UID_NEW" "$(em hs-new)" archive "hubspot contact archived after retention"
-check_order hs-sub "$UID_SUB" "$(em hs-sub)" clear "hubspot contact properties cleared after retention"
-check_order hs-pre "$UID_PRE" "$(em hs-pre)" clear "hubspot contact properties cleared after retention"
-check_order hs-none "$UID_NONE" "$(em hs-none)" none "hubspot contact not found at retention: nothing to remove"
-expect "$(audit_all | jq '[.[] | select(.a["krateo.action"] == "accessrequest.hubspot_cleanup")] | map(.a["krateo.audit.outcome"]) | unique | join(",")' -r)" success "the cleanup records' outcome is success"
-expect "$(audit_all | jq '[.[] | select(.a["krateo.action"] == "accessrequest.hubspot_cleanup" and (.raw | test("e2e.example.invalid")))] | length')" 0 "no cleanup record carries an email address"
+check_order hs-new "$UID_NEW" "$(em hs-new)" archive "crm contact archived after retention"
+check_order hs-sub "$UID_SUB" "$(em hs-sub)" clear "crm contact properties cleared after retention"
+check_order hs-pre "$UID_PRE" "$(em hs-pre)" clear "crm contact properties cleared after retention"
+check_order hs-none "$UID_NONE" "$(em hs-none)" none "crm contact not found at retention: nothing to remove"
+expect "$(audit_all | jq -r '[.[] | select(.a["krateo.action"] == "accessrequest.crm_cleanup") | .a["krateo.audit.crm.provider"]] | unique | join(",")')" hubspot "every cleanup record carries krateo.audit.crm.provider=hubspot"
+expect "$(audit_all | jq -r '[.[] | select(.a["krateo.action"] == "crm.request_copy") | .a["krateo.audit.crm.provider"]] | unique | join(",")')" hubspot "every request copy record carries krateo.audit.crm.provider=hubspot"
+expect "$(audit_all | jq '[.[] | select(.a["krateo.audit.crm.provider"] != null and (.a["krateo.action"] | IN("crm.request_copy","crm.outcome_update","accessrequest.crm_cleanup") | not))] | length')" 0 "no other action carries krateo.audit.crm.provider"
+expect "$(audit_all | jq '[.[] | select(.a["krateo.action"] == "accessrequest.crm_cleanup")] | map(.a["krateo.audit.outcome"]) | unique | join(",")' -r)" success "the cleanup records' outcome is success"
+expect "$(audit_all | jq '[.[] | select(.a["krateo.action"] == "accessrequest.crm_cleanup" and (.raw | test("e2e.example.invalid")))] | length')" 0 "no cleanup record carries an email address"
 expect "$(audit_all | jq '[.[] | select(.raw | test("e2e.example.invalid"))] | length')" 0 "no record of the trail carries an email address"
 
 step "6. HubSpot DOWN for hs-down: the request is KEPT, blocked, warned about, retried; then archived and deleted"
 exists hs-down && pass "hs-down is KEPT $(( $(date -u +%s) - AT_DOWN ))s after its decision, past the $RETENTION window" || fail "hs-down was deleted although HubSpot could not be cleaned up"
-waitFor 60 sh -c "[ \"\$(kubectl -n $NS get accessrequest hs-down -o jsonpath='{.status.conditions[?(@.type==\"RetentionBlocked\")].reason}')\" = HubSpotCleanupPending ]" \
-  && pass "hs-down: RetentionBlocked, reason HubSpotCleanupPending" || fail "hs-down: reason '$(blocked hs-down reason)'"
+waitFor 60 sh -c "[ \"\$(kubectl -n $NS get accessrequest hs-down -o jsonpath='{.status.conditions[?(@.type==\"RetentionBlocked\")].reason}')\" = CRMCleanupPending ]" \
+  && pass "hs-down: RetentionBlocked, reason CRMCleanupPending" || fail "hs-down: reason '$(blocked hs-down reason)'"
 expect "$(blocked hs-down status)" True "hs-down: RetentionBlocked is True"
 [ "$(retention_events hs-down)" -ge 1 ] && pass "hs-down: a Warning event RetentionBlocked was raised" || fail "no Warning event for hs-down"
-waitFor 90 sh -c "[ \"\$(kubectl -n $NS get accessrequest hs-down -o jsonpath='{.status.hubspot.retentionFailures}')\" -ge 2 ] 2>/dev/null" \
-  && pass "hs-down: retried on a backoff (status.hubspot.retentionFailures=$(ar hs-down '{.status.hubspot.retentionFailures}'))" || fail "hs-down: failures '$(ar hs-down '{.status.hubspot.retentionFailures}')'"
-expect "$(ar hs-down '{.status.hubspot.retentionDoneAt}')" "" "hs-down: status.hubspot.retentionDoneAt is empty"
-expect "$(uid_rec_count "$UID_DOWN" accessrequest.hubspot_cleanup)" 0 "hs-down: no cleanup record while HubSpot is down"
+waitFor 90 sh -c "[ \"\$(kubectl -n $NS get accessrequest hs-down -o jsonpath='{.status.crm.retentionFailures}')\" -ge 2 ] 2>/dev/null" \
+  && pass "hs-down: retried on a backoff (status.crm.retentionFailures=$(ar hs-down '{.status.crm.retentionFailures}'))" || fail "hs-down: failures '$(ar hs-down '{.status.crm.retentionFailures}')'"
+expect "$(ar hs-down '{.status.crm.retentionDoneAt}')" "" "hs-down: status.crm.retentionDoneAt is empty"
+expect "$(uid_rec_count "$UID_DOWN" accessrequest.crm_cleanup)" 0 "hs-down: no cleanup record while HubSpot is down"
 expect "$(uid_rec_count "$UID_DOWN" accessrequest.retention_delete)" 0 "hs-down: no deletion record while HubSpot is down"
 # An absence read at one instant proves nothing about a collector that lags: the records are also required to be stamped AFTER
 # HubSpot answered again (checked below), which fails if one was emitted while it was down, however late it was collected.
@@ -590,27 +612,77 @@ hs_post fail "{\"email\":\"$(em hs-down)\",\"on\":false}"
 pass "HubSpot answers again for hs-down"
 waitFor 180 gone hs-down && pass "hs-down: once HubSpot answers, it is cleaned up and deleted" || { fail "hs-down still there: $(ar hs-down '{.status}')"; diagnose; }
 expect "$(hs_n "$(em hs-down)" archive)" 1 "hs-down: its contact was archived"
-for a in accessrequest.hubspot_cleanup accessrequest.retention_delete; do
+for a in accessrequest.crm_cleanup accessrequest.retention_delete; do
   [ "$(wait_count 60 uid_rec_count "$UID_DOWN" "$a")" -ge 1 ] && [ "$(uid_rec_ts "$UID_DOWN" "$a")" -ge "$RECOVER_MS" ] \
     && pass "hs-down: its $a record is stamped after HubSpot answered again (none was emitted while it was down)" \
     || fail "hs-down: its $a record is missing or stamped before HubSpot answered again ($(uid_rec_ts "$UID_DOWN" "$a") < $RECOVER_MS)"
 done
-check_order hs-down "$UID_DOWN" "$(em hs-down)" archive "hubspot contact archived after retention"
+check_order hs-down "$UID_DOWN" "$(em hs-down)" archive "crm contact archived after retention"
 exists hs-pend && pass "hs-pend (Pending) survived the whole run" || fail "a pending request was deleted"
 
-step "7. the render refuses the HubSpot copy without its deletion, and renders the token ExternalSecret"
+step "6b. formUsernameProperty=username: the submission carries the username; a kept contact has it cleared, an archived one is archived"
+# The chart value is the only switch: upgrade the release with it set (the upgrade resets the plain-http HubSpot URLs).
+# The two URLs set by hand are removed first: helm applies server-side and refuses to take over a field kubectl set.
+kubectl -n "$KS" set env deploy/identity-lifecycle-controller IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_FORMS_URL- IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_API_URL- >/dev/null
+helm upgrade il "$W/identity-lifecycle" -n "$KS" -f "$W/il-values.yaml" --set accessRequest.crm.hubspot.formUsernameProperty=username --wait --timeout 5m > "$W/il-up.log" 2>&1 \
+  && pass "helm upgrade with accessRequest.crm.hubspot.formUsernameProperty=username" || { fail "helm upgrade"; cat "$W/il-up.log"; diagnose; exit 1; }
+kubectl -n "$KS" set env deploy/identity-lifecycle-controller IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_FORMS_URL=http://stub.$KS.svc:8080 IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_API_URL=http://stub.$KS.svc:8080 >/dev/null
+kubectl -n "$KS" rollout status deploy/identity-lifecycle-controller --timeout=180s >/dev/null && pass "the controller talks to the HubSpot stand-in again" || { fail "controller rollout"; diagnose; exit 1; }
+expect "$(kubectl -n "$KS" get deploy identity-lifecycle-controller -o json | jq -r '[.spec.template.spec.containers[0].env[] | select(.name == "IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_FORM_USERNAME_PROPERTY") | .value] | join(",")')" username "the chart rendered IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_FORM_USERNAME_PROPERTY=username"
+#   hs-us-sub  a contact our submission creates, subscribed -> KEPT, krateo_demo_* AND username CLEARED
+#   hs-us-new  a contact our submission creates, not subscribed -> ARCHIVED (no clearing write)
+mkar hs-us-sub hsussub true
+mkar hs-us-new hsusnew
+for r in hs-us-sub hs-us-new; do
+  waitFor 60 phase_is "$r" Pending || fail "$r never reached Pending"
+  waitFor 60 sh -c "[ \"\$(kubectl -n $KS exec deploy/stub -- wget -qO- http://127.0.0.1:8080/__hs/state | jq --arg e $(em $r) '[.calls[] | select(.email == \$e and .kind == \"form\")] | length')\" = 1 ]" \
+    && pass "$r: its form submission reached the stand-in" || fail "$r: no form submission"
+  waitFor 45 sh -c "[ -n \"\$(kubectl -n $NS get accessrequest $r -o jsonpath='{.status.crm.copiedAt}')\" ]" && pass "$r: status.crm.copiedAt is set" || fail "$r: no copiedAt"
+done
+expect "$(hs_state | jq -r --arg e "$(em hs-us-sub)" '[.calls[] | select(.email == $e and .kind == "form")][0].username')" hsussub "hs-us-sub: the form submission carries username=<spec.username>"
+expect "$(hs_state | jq -r --arg e "$(em hs-us-new)" '[.calls[] | select(.email == $e and .kind == "form")][0].username')" hsusnew "hs-us-new: the form submission carries username=<spec.username>"
+expect "$(hs_state | jq -r --arg e "$(em hs-us-sub)" '.contacts[$e].props.username')" hsussub "hs-us-sub: the contact's username property holds the username"
+expect "$(hs_state | jq -c --arg e "$(em hs-us-sub)" '[.calls[] | select(.email == $e and .kind == "form")][0].fields')" '["company","country","email","firstname","krateo_demo_use_case","lastname","username"]' "hs-us-sub: the other fields are unchanged, plus username"
+decide hs-us-sub Approved
+decide hs-us-new Approved
+for r in hs-us-sub hs-us-new; do waitFor 90 phase_is "$r" EmailQueued && pass "$r: user created, email queued" || { fail "$r: $(ar "$r" '{.status}')"; diagnose; }; done
+UID_USS=$(ar hs-us-sub '{.metadata.uid}'); UID_USN=$(ar hs-us-new '{.metadata.uid}')
+waitFor 60 sh -c "[ \"\$(kubectl -n $KS exec deploy/stub -- wget -qO- http://127.0.0.1:8080/__hs/state | jq --arg e $(em hs-us-sub) '[.calls[] | select(.email == \$e and .kind == \"patch\")] | length')\" -ge 1 ]" || fail "hs-us-sub: no decision-time update"
+# The decision-time write is unchanged: it writes krateo_demo_username, never the form's property.
+expect "$(hs_state | jq -c --arg e "$(em hs-us-sub)" '[.calls[] | select(.email == $e and .kind == "patch")][0].keys | (index("krateo_demo_username") != null) and (index("username") == null)')" true "hs-us-sub: the decision-time update writes krateo_demo_username, not username"
+for r in hs-us-sub hs-us-new; do
+  waitFor $(( RET_S + 150 )) gone "$r" && pass "$r: deleted after the window" || { fail "$r still there: $(ar "$r" '{.status.crm} {.status.conditions}')"; diagnose; }
+done
+hs_has "$(em hs-us-sub)" && pass "hs-us-sub: its contact is KEPT in HubSpot" || fail "hs-us-sub: its contact is gone"
+expect "$(hs_n "$(em hs-us-sub)" archive)" 0 "hs-us-sub (subscribed): NOT archived"
+expect "$(hs_n "$(em hs-us-sub)" clear)" 1 "hs-us-sub: one clearing update"
+expect "$(hs_state | jq -c --arg e "$(em hs-us-sub)" '[.calls[] | select(.email == $e and .kind == "clear")][0].keys')" '["krateo_demo_access","krateo_demo_decided_at","krateo_demo_use_case","krateo_demo_username","username"]' "hs-us-sub: the clearing update writes username plus the four krateo_demo_* properties"
+expect "$(hs_state | jq -r --arg e "$(em hs-us-sub)" '.contacts[$e].props.username | if . == null then "<absent>" else . end')" "" "hs-us-sub: the username property is now empty"
+hs_props_cleared "$(em hs-us-sub)" && pass "hs-us-sub: its krateo_demo_* properties are CLEARED" || fail "hs-us-sub: krateo_demo_* not cleared"
+expect "$(hs_n "$(em hs-us-new)" archive)" 1 "hs-us-new: its contact was ARCHIVED, once"
+expect "$(hs_n "$(em hs-us-new)" clear)" 0 "hs-us-new: an archived contact gets no clearing write"
+check_order hs-us-sub "$UID_USS" "$(em hs-us-sub)" clear "crm contact properties cleared after retention"
+check_order hs-us-new "$UID_USN" "$(em hs-us-new)" archive "crm contact archived after retention"
+expect "$(audit_all | jq '[.[] | select(.a["krateo.action"] == "accessrequest.crm_cleanup" and (.raw | test("username|krateo_demo_")))] | length')" 0 "no cleanup record names the form's username property or a CRM property (the affected user is the requester's own username, as in every record of the request)"
+
+step "7. the render refuses the CRM copy without its deletion, and renders the token ExternalSecret"
 # helm template reads no cluster, so the authn CRD gate (a lookup) is told the CRD is verified.
 RENDER=(helm template il "$W/identity-lifecycle" -n "$KS" -f "$W/il-values.yaml" --set accessRequest.authn.usernameCheckCRDVerified=true)
 off=$("${RENDER[@]}" --set accessRequest.retention.afterDecision= 2>&1); rc=$?
-[ $rc -ne 0 ] && pass "hubspot.enabled without retention.afterDecision: the render is refused" || fail "the render was not refused"
-case "$off" in *accessRequest.hubspot.enabled*accessRequest.retention.afterDecision*) pass "the refusal names both keys";; *) fail "the refusal does not name both keys: $(printf '%s' "$off" | head -3)";; esac
+[ $rc -ne 0 ] && pass "crm.enabled without retention.afterDecision: the render is refused" || fail "the render was not refused"
+case "$off" in *accessRequest.crm.enabled*accessRequest.retention.afterDecision*) pass "the refusal names both keys";; *) fail "the refusal does not name both keys: $(printf '%s' "$off" | head -3)";; esac
+old=$("${RENDER[@]}" --set accessRequest.hubspot.enabled=true --set accessRequest.hubspot.portalId=1 2>&1); rc=$?
+[ $rc -ne 0 ] && pass "the old accessRequest.hubspot key is refused" || fail "the old accessRequest.hubspot key was accepted"
+case "$old" in *accessRequest.crm.hubspot*) pass "the refusal names accessRequest.crm.hubspot";; *) fail "the refusal does not name accessRequest.crm.hubspot: $(printf '%s' "$old" | head -3 | cut -c1-300)";; esac
+nop=$("${RENDER[@]}" --set accessRequest.crm.provider= 2>&1); rc=$?
+[ $rc -ne 0 ] && pass "crm.enabled without a provider is refused" || fail "crm.enabled without a provider was accepted"
 ctl=$("${RENDER[@]}" 2>&1) && pass "control: the same values with retention.afterDecision render" || fail "control: render with retention failed: $(printf '%s' "$ctl" | head -3 | cut -c1-300)"
-es=$("${RENDER[@]}" --set accessRequest.hubspot.externalSecret.enabled=true --set accessRequest.hubspot.externalSecret.storeRef.name=example-store \
-     --set accessRequest.hubspot.externalSecret.remoteKey=example-remote-key 2>&1)
+es=$("${RENDER[@]}" --set accessRequest.crm.hubspot.externalSecret.enabled=true --set accessRequest.crm.hubspot.externalSecret.storeRef.name=example-store \
+     --set accessRequest.crm.hubspot.externalSecret.remoteKey=example-remote-key 2>&1)
 printf '%s\n' "$es" | grep -qx "kind: ExternalSecret" && pass "externalSecret.enabled renders an ExternalSecret" || fail "no ExternalSecret rendered"
 printf '%s\n' "$es" | grep -q "apiVersion: external-secrets.io/v1" && pass "... external-secrets.io/v1" || fail "wrong apiVersion"
 "${RENDER[@]}" 2>&1 | grep -qx "kind: ExternalSecret" && fail "an ExternalSecret rendered by default" || pass "control: off by default, no ExternalSecret"
-"${RENDER[@]}" --set accessRequest.hubspot.externalSecret.enabled=true >/dev/null 2>&1 && fail "externalSecret without storeRef.name and remoteKey was accepted" || pass "externalSecret.enabled without storeRef.name and remoteKey is refused"
+"${RENDER[@]}" --set accessRequest.crm.hubspot.externalSecret.enabled=true >/dev/null 2>&1 && fail "externalSecret without storeRef.name and remoteKey was accepted" || pass "externalSecret.enabled without storeRef.name and remoteKey is refused"
 
 echo
 if [ "$FAILS" -eq 0 ]; then echo "ALL PASS"; else echo "$FAILS FAILED"; diagnose; exit 1; fi

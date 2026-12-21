@@ -1,6 +1,7 @@
-// Package hubspot is the HubSpot client of the AccessRequest controller: the
-// Forms API v3 submission that copies a portal request into HubSpot, and the
-// CRM v3 contact update that mirrors the request's state onto the contact.
+// Package hubspot is the HubSpot provider of the CRM copy (package crm): the Forms API v3
+// submission that copies a portal request into HubSpot, the CRM v3 contact update that mirrors the
+// request's state onto the contact, and the retention cleanup of the contact. Client is the HTTP
+// side (a Gateway); Provider is the crm.Provider on it.
 //
 // Krateo is the source of truth; HubSpot is a copy. No value this client
 // handles is logged by it, and its errors carry the status code only, never
@@ -18,14 +19,13 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm"
 )
 
-// Defaults: the Forms API host of the EU data centre, and the CRM API host
-// (one for every data centre).
-const (
-	DefaultFormsBaseURL = "https://api-eu1.hsforms.com"
-	DefaultAPIBaseURL   = "https://api.hubapi.com"
-)
+// DefaultAPIBaseURL is the CRM API host (one for every data centre). The Forms API host has no
+// default: it depends on the data region of the account.
+const DefaultAPIBaseURL = "https://api.hubapi.com"
 
 // Contact properties the controller writes.
 const (
@@ -47,7 +47,7 @@ type Config struct {
 	PortalID string
 	// FormGUID is the form the portal requests are submitted to.
 	FormGUID string
-	// FormsBaseURL is the Forms API host (DefaultFormsBaseURL when empty).
+	// FormsBaseURL is the Forms API host (required: the host of the account's data region).
 	FormsBaseURL string
 	// APIBaseURL is the CRM API host (DefaultAPIBaseURL when empty).
 	APIBaseURL string
@@ -61,20 +61,19 @@ type Config struct {
 	// NewsletterConsentText is the newsletter checkbox text.
 	NewsletterConsentText string
 
+	// FormUsernameProperty is the contact property the form's username field is mapped to (a form
+	// may require one). When set, the submission carries the request's username in it and a
+	// cleanup that keeps the contact clears it too; empty sends and clears nothing extra.
+	FormUsernameProperty string
+
 	// PageURI and PageName are the submission's context: the request page.
 	PageURI  string
 	PageName string
 }
 
-// A Write is the write a call sent: the HTTP method, and the status HubSpot
-// answered (0 when it did not answer). The zero Write means nothing was sent.
-type Write struct {
-	Method string
-	Status int
-}
-
-// Sent reports whether the write reached the wire.
-func (w Write) Sent() bool { return w.Method != "" }
+// A Write is the write a call sent: the HTTP method, and the status HubSpot answered (0 when it did
+// not answer). The zero Write means nothing was sent.
+type Write = crm.Write
 
 // A Submission is a request's copy for the Forms API.
 type Submission struct {
@@ -99,6 +98,21 @@ type Contact struct {
 // ClearedProperties are the contact properties the controller writes, so the ones a cleanup
 // that keeps the contact empties.
 var ClearedProperties = []string{PropertyAccess, PropertyDecidedAt, PropertyUsername, PropertyUseCase}
+
+// ClearedProperties are the properties a cleanup that keeps the contact empties: the package's
+// ClearedProperties, plus the form's username property when one is configured.
+func (c Config) ClearedProperties() []string {
+	out := append([]string(nil), ClearedProperties...)
+	if p := c.FormUsernameProperty; p != "" {
+		for _, q := range out {
+			if q == p {
+				return out
+			}
+		}
+		out = append(out, p)
+	}
+	return out
+}
 
 // A Gateway is what the controller needs of HubSpot.
 type Gateway interface {
@@ -130,9 +144,6 @@ var _ Gateway = (*Client)(nil)
 
 // New returns a Client.
 func New(cfg Config) *Client {
-	if cfg.FormsBaseURL == "" {
-		cfg.FormsBaseURL = DefaultFormsBaseURL
-	}
 	if cfg.APIBaseURL == "" {
 		cfg.APIBaseURL = DefaultAPIBaseURL
 	}
@@ -189,6 +200,9 @@ func (c *Client) SubmissionBody(s Submission, now time.Time) ([]byte, error) {
 	add("country", s.Country)
 	add("phone", s.Phone)
 	add(PropertyUseCase, s.UseCase)
+	if c.cfg.FormUsernameProperty != "" {
+		add(c.cfg.FormUsernameProperty, s.Username)
+	}
 
 	ctx := map[string]string{}
 	if c.cfg.PageURI != "" {

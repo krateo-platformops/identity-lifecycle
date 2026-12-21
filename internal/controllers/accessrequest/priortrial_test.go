@@ -23,7 +23,7 @@ const (
 )
 
 func withPriorTrial(o *option.AccessRequestOptions) {
-	o.HubSpot = nil
+	o.CRM = nil
 	o.PriorTrial = &option.PriorTrialOptions{Namespace: ledgerNS, LedgerName: ledgerName, PlansName: plansName}
 }
 
@@ -87,7 +87,7 @@ func TestNoPriorTrialIsAbsent(t *testing.T) {
 }
 
 func TestPriorTrialOffReadsNothing(t *testing.T) {
-	h := newHarness(t, nil, []client.Object{cm(ledgerName, map[string]string{"ada": expiry})}, func(o *option.AccessRequestOptions) { o.HubSpot = nil })
+	h := newHarness(t, nil, []client.Object{cm(ledgerName, map[string]string{"ada": expiry})}, func(o *option.AccessRequestOptions) { o.CRM = nil })
 	h.reconcile()
 	h.decide(accessrequestv1alpha1.DecisionApproved, true)
 	h.reconcile()

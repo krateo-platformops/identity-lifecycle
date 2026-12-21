@@ -1,0 +1,15 @@
+{{- /*
+Renders nothing: it refuses, with a message that says what to do, the values the closed schema cannot explain.
+  - accessRequest.hubspot.enabled true (the HubSpot copy switched on under the key it had before the CRM-neutral
+    values): the copy is configured under accessRequest.crm.hubspot now, with accessRequest.crm.enabled and
+    accessRequest.crm.provider in place of accessRequest.hubspot.enabled. The old block with enabled false or absent
+    (every earlier release's values.yaml carries it, enabled false) is inert: ignored, and the render is the same as
+    without it, so an upgrade that carries old values does not break for a deployment that never used the copy.
+The provider (required with accessRequest.crm.enabled) and the retention requirement of the CRM copy are checked where the
+controller's env is built and next to the retention gates, in deployment.yaml.
+*/ -}}
+{{- with .Values.accessRequest }}
+{{- if and (hasKey . "hubspot") (kindIs "map" .hubspot) .hubspot.enabled }}
+{{- fail "accessRequest.hubspot.enabled is true, but accessRequest.hubspot was renamed: the CRM copy is configured under accessRequest.crm. Move every key of accessRequest.hubspot to accessRequest.crm.hubspot (portalId, formGuid, formsUrl, apiUrl, processingConsentText, newsletterSubscriptionTypeId, newsletterConsentText, pageUri, pageName, tokenSecretRef, externalSecret), and replace accessRequest.hubspot.enabled by accessRequest.crm.enabled with accessRequest.crm.provider: hubspot" }}
+{{- end }}
+{{- end }}
