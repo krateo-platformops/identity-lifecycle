@@ -26,7 +26,7 @@ func TestNames(t *testing.T) {
 
 func TestNewHubSpot(t *testing.T) {
 	p, missing, err := New("hubspot", env(map[string]string{
-		"P_CRM_HUBSPOT_PORTAL_ID": "1", "P_CRM_HUBSPOT_FORM_GUID": "form-1",
+		"P_CRM_HUBSPOT_PORTAL_ID": "1", "P_CRM_HUBSPOT_FORM_GUID": "form-1", "P_CRM_HUBSPOT_FORMS_URL": "https://forms.example.com",
 		"P_CRM_HUBSPOT_PROCESSING_CONSENT_TEXT": "I agree", "P_CRM_HUBSPOT_TOKEN_FILE": "/var/run/token",
 	}))
 	if err != nil || len(missing) != 0 || p == nil || p.Name() != "hubspot" {
@@ -36,7 +36,7 @@ func TestNewHubSpot(t *testing.T) {
 
 func TestNewReportsWhatIsMissing(t *testing.T) {
 	_, missing, err := New("hubspot", env(nil))
-	if err != nil || len(missing) != 4 {
+	if err != nil || len(missing) != 5 {
 		t.Fatalf("%v %v", missing, err)
 	}
 }

@@ -190,14 +190,36 @@ func TestFromEnv(t *testing.T) {
 		},
 		Int: func(string, int) int { return 0 }}
 	_, missing := FromEnv(e)
-	if strings.Join(missing, ",") != "CRM_HUBSPOT_PORTAL_ID,CRM_HUBSPOT_FORM_GUID,CRM_HUBSPOT_PROCESSING_CONSENT_TEXT,CRM_HUBSPOT_TOKEN_FILE" {
+	if strings.Join(missing, ",") != "CRM_HUBSPOT_PORTAL_ID,CRM_HUBSPOT_FORM_GUID,CRM_HUBSPOT_FORMS_URL,CRM_HUBSPOT_PROCESSING_CONSENT_TEXT,CRM_HUBSPOT_TOKEN_FILE" {
 		t.Fatalf("missing %v", missing)
 	}
-	for _, k := range []string{"PORTAL_ID", "FORM_GUID", "PROCESSING_CONSENT_TEXT", "TOKEN_FILE"} {
+	for _, k := range []string{"PORTAL_ID", "FORM_GUID", "FORMS_URL", "PROCESSING_CONSENT_TEXT", "TOKEN_FILE"} {
 		vals["P_CRM_HUBSPOT_"+k] = "x"
 	}
 	p, missing := FromEnv(e)
 	if len(missing) != 0 || p.Name() != "hubspot" {
 		t.Fatalf("%v %v", p, missing)
+	}
+}
+
+func TestFromEnvEmptyFormsURLIsAStartupErrorWithNoRegionalFallback(t *testing.T) {
+	vals := map[string]string{}
+	for _, k := range []string{"PORTAL_ID", "FORM_GUID", "PROCESSING_CONSENT_TEXT", "TOKEN_FILE"} {
+		vals["P_CRM_HUBSPOT_"+k] = "x"
+	}
+	e := crm.Env{Prefix: "P_",
+		String: func(k, d string) string {
+			if v, ok := vals[k]; ok {
+				return v
+			}
+			return d
+		},
+		Int: func(string, int) int { return 0 }}
+	p, missing := FromEnv(e)
+	if strings.Join(missing, ",") != "CRM_HUBSPOT_FORMS_URL" {
+		t.Fatalf("missing %v", missing)
+	}
+	if got := p.CopyAddress(); got != "" {
+		t.Fatalf("an empty Forms host must stay empty, got %q", got)
 	}
 }

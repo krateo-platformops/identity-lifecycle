@@ -36,6 +36,7 @@ set:
       hubspot:
         portalId: '123'
         formGuid: form-1
+        formsUrl: https://forms.example.com
         processingConsentText: I agree
     retention:
       afterDecision: 720h

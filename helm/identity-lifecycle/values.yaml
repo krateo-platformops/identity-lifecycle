@@ -352,7 +352,9 @@ accessRequest:
     hubspot:
       portalId: ""
       formGuid: ""
-      formsUrl: https://api-eu1.hsforms.com
+      # The Forms API host of the HubSpot account's data region (https://...). Required with provider hubspot:
+      # the chart carries no default, as the host depends on where the account is hosted.
+      formsUrl: ""
       apiUrl: https://api.hubapi.com
       processingConsentText: ""
       newsletterSubscriptionTypeId: 0

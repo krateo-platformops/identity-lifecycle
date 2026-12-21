@@ -23,12 +23,9 @@ import (
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm"
 )
 
-// Defaults: the Forms API host of the EU data centre, and the CRM API host
-// (one for every data centre).
-const (
-	DefaultFormsBaseURL = "https://api-eu1.hsforms.com"
-	DefaultAPIBaseURL   = "https://api.hubapi.com"
-)
+// DefaultAPIBaseURL is the CRM API host (one for every data centre). The Forms API host has no
+// default: it depends on the data region of the account.
+const DefaultAPIBaseURL = "https://api.hubapi.com"
 
 // Contact properties the controller writes.
 const (
@@ -50,7 +47,7 @@ type Config struct {
 	PortalID string
 	// FormGUID is the form the portal requests are submitted to.
 	FormGUID string
-	// FormsBaseURL is the Forms API host (DefaultFormsBaseURL when empty).
+	// FormsBaseURL is the Forms API host (required: the host of the account's data region).
 	FormsBaseURL string
 	// APIBaseURL is the CRM API host (DefaultAPIBaseURL when empty).
 	APIBaseURL string
@@ -147,9 +144,6 @@ var _ Gateway = (*Client)(nil)
 
 // New returns a Client.
 func New(cfg Config) *Client {
-	if cfg.FormsBaseURL == "" {
-		cfg.FormsBaseURL = DefaultFormsBaseURL
-	}
 	if cfg.APIBaseURL == "" {
 		cfg.APIBaseURL = DefaultAPIBaseURL
 	}

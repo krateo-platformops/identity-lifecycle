@@ -87,6 +87,10 @@ func TestAccessRequestOptions(t *testing.T) {
 	t.Setenv(arEnv+"CRM_HUBSPOT_PROCESSING_CONSENT_TEXT", "I agree")
 	t.Setenv(arEnv+"CRM_HUBSPOT_TOKEN_FILE", "/var/run/token")
 	t.Setenv(arEnv+"CRM_HUBSPOT_FORM_USERNAME_PROPERTY", "username")
+	if _, err := OptionsFromEnv(); err == nil || !strings.Contains(err.Error(), arEnv+"CRM_HUBSPOT_FORMS_URL") {
+		t.Fatalf("HubSpot enabled without a Forms host is a startup error naming it: got %v", err)
+	}
+	t.Setenv(arEnv+"CRM_HUBSPOT_FORMS_URL", "https://forms.example.com")
 	if o, err := OptionsFromEnv(); err != nil || o.CRM == nil || o.CRM.Name() != "hubspot" {
 		t.Fatalf("a complete HubSpot setting builds the provider: %v %v", o, err)
 	}

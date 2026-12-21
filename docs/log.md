@@ -7,7 +7,8 @@
   `accessRequest.crm`: `enabled` (default false), `provider` (`hubspot`, required when enabled) and `crm.hubspot` with every
   former key except `enabled` (`portalId`, `formGuid`, `formsUrl`, `apiUrl`, `processingConsentText`,
   `newsletterSubscriptionTypeId`, `newsletterConsentText`, `pageUri`, `pageName`, `tokenSecretRef`, `externalSecret`) and the new
-  `formUsernameProperty`. The old key is refused at render with a message naming `accessRequest.crm.hubspot`. Retention stays
+  `formUsernameProperty`. `formsUrl` has no default (it is the Forms API host of the HubSpot account's data region, so the product
+  carries no regional endpoint): it is required with the provider, refused empty at render, and a controller without it does not start. The old key is refused at render with a message naming `accessRequest.crm.hubspot`. Retention stays
   required with the copy. The controller talks to a CRM through one interface (`internal/clients/crm`: copy a request, record the
   outcome, clean up at retention) and a provider factory; HubSpot is the first implementation and everything HubSpot-specific
   is behind it. Names: `status.hubspot` -> `status.crm` (with `provider`; `formSubmittedAt` -> `copiedAt`), condition

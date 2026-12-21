@@ -42,7 +42,7 @@ func FromEnv(e crm.Env) (crm.Provider, []string) {
 	cfg := Config{
 		PortalID:                     e.String(k+"PORTAL_ID", ""),
 		FormGUID:                     e.String(k+"FORM_GUID", ""),
-		FormsBaseURL:                 e.String(k+"FORMS_URL", DefaultFormsBaseURL),
+		FormsBaseURL:                 e.String(k+"FORMS_URL", ""),
 		APIBaseURL:                   e.String(k+"API_URL", DefaultAPIBaseURL),
 		ProcessingConsentText:        e.String(k+"PROCESSING_CONSENT_TEXT", ""),
 		NewsletterSubscriptionTypeID: int64(e.Int(k+"NEWSLETTER_SUBSCRIPTION_TYPE_ID", 0)),
@@ -54,7 +54,7 @@ func FromEnv(e crm.Env) (crm.Provider, []string) {
 	tokenFile := e.String(k+"TOKEN_FILE", "")
 	var missing []string
 	for _, r := range []struct{ key, val string }{
-		{"CRM_HUBSPOT_PORTAL_ID", cfg.PortalID}, {"CRM_HUBSPOT_FORM_GUID", cfg.FormGUID},
+		{"CRM_HUBSPOT_PORTAL_ID", cfg.PortalID}, {"CRM_HUBSPOT_FORM_GUID", cfg.FormGUID}, {"CRM_HUBSPOT_FORMS_URL", cfg.FormsBaseURL},
 		{"CRM_HUBSPOT_PROCESSING_CONSENT_TEXT", cfg.ProcessingConsentText}, {"CRM_HUBSPOT_TOKEN_FILE", tokenFile},
 	} {
 		if r.val == "" {

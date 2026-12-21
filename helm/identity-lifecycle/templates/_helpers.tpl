@@ -149,7 +149,7 @@ Required values fail the render when the controller is enabled without them.
 - name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_FORM_GUID
   value: {{ required "accessRequest.crm.hubspot.formGuid is required" $h.formGuid | quote }}
 - name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_FORMS_URL
-  value: {{ $h.formsUrl | quote }}
+  value: {{ required "accessRequest.crm.hubspot.formsUrl is required: the Forms API host of the HubSpot account's data region (https://...)" $h.formsUrl | quote }}
 - name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_API_URL
   value: {{ $h.apiUrl | quote }}
 - name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_PROCESSING_CONSENT_TEXT

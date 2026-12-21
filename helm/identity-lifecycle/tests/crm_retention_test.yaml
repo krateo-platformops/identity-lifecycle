@@ -37,6 +37,7 @@ set:
       hubspot:
         portalId: '123'
         formGuid: form-1
+        formsUrl: https://forms.example.com
         processingConsentText: I agree
     retention:
       afterDecision: 720h
@@ -276,3 +277,26 @@ tests:
   asserts:
   - failedTemplate:
       errorPattern: other
+- it: crm.enabled with provider hubspot and no formsUrl is refused, naming the key
+  template: templates/deployment.yaml
+  set:
+    accessRequest.crm.enabled: true
+    accessRequest.crm.hubspot.formsUrl: ''
+  asserts:
+  - failedTemplate:
+      errorPattern: accessRequest\.crm\.hubspot\.formsUrl is required.*Forms API host of the HubSpot account's data region
+- it: paired control, formsUrl set renders it as the controller's Forms host
+  template: templates/deployment.yaml
+  set:
+    accessRequest.crm.enabled: true
+  asserts:
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_FORMS_URL
+        value: https://forms.example.com
+- it: formsUrl empty is accepted by the schema while the copy is off
+  template: templates/deployment.yaml
+  asserts:
+  - isKind:
+      of: Deployment

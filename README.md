@@ -688,7 +688,8 @@ then carries `spec.username` in it, and the retention cleanup clears it from a c
 the default, sends and clears nothing extra); and a private app with `crm.objects.contacts.read`,
 `crm.objects.contacts.write` and the communication preferences read scope (see the retention below) (a portal request's contact is addressed by email,
 `PATCH /crm/v3/objects/contacts/{email}?idProperty=email`). The Forms host is
-`accessRequest.crm.hubspot.formsUrl`. **The copy needs retention**: see
+`accessRequest.crm.hubspot.formsUrl`, required with the provider: the Forms API host of the HubSpot account's data region (the chart
+and the controller carry no regional default; the render refuses it empty, and the controller refuses to start without it). **The copy needs retention**: see
 [Retention](#retention-of-decided-requests-data-protection) (the CRM copy goes with the request).
 
 The old `accessRequest.hubspot` key (before the CRM-neutral values) is refused at render, with a message naming

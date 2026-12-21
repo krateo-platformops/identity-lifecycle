@@ -395,6 +395,7 @@ accessRequest:
     hubspot:
       portalId: "1"
       formGuid: form-e2e
+      formsUrl: https://forms.example.com
       processingConsentText: I agree
       newsletterSubscriptionTypeId: 7
       newsletterConsentText: Newsletter
