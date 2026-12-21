@@ -557,7 +557,9 @@ step "5. the cleanup is recorded in the audit trail BEFORE the request goes, and
 snap() { :; }
 check_order() { # check_order <name> <uid> <email> <kind> <body text>
   local n=$1 u=$2 e=$3 k=$4 b=$5 tc ta td
-  expect "$(uid_rec_has "$u" accessrequest.hubspot_cleanup "$b")" 1 "$n: one hubspot_cleanup record, \"$b\""
+  # both records are read through wait_count (bounded, 60s): the collector writes the sink's file in batches, so a record lags its event
+  expect "$(wait_count 60 uid_rec_has "$u" accessrequest.hubspot_cleanup "$b")" 1 "$n: one hubspot_cleanup record, \"$b\""
+  wait_count 60 uid_rec_count "$u" accessrequest.retention_delete >/dev/null
   ta=$(uid_rec_ts "$u" accessrequest.hubspot_cleanup); td=$(uid_rec_ts "$u" accessrequest.retention_delete)
   if [ "$k" != none ]; then tc=$(hs_t "$e" "$k"); [ "$tc" -gt 0 ] && [ "$tc" -le "$ta" ] && pass "$n: HubSpot's $k call ($tc) precedes the cleanup record ($ta)" || fail "$n: $k call $tc, cleanup record $ta"; fi
   [ "$ta" -gt 0 ] && [ "$ta" -le "$td" ] && pass "$n: the cleanup record ($ta) precedes the deletion record ($td)" || fail "$n: cleanup record $ta, deletion record $td"
@@ -581,10 +583,18 @@ waitFor 90 sh -c "[ \"\$(kubectl -n $NS get accessrequest hs-down -o jsonpath='{
 expect "$(ar hs-down '{.status.hubspot.retentionDoneAt}')" "" "hs-down: status.hubspot.retentionDoneAt is empty"
 expect "$(uid_rec_count "$UID_DOWN" accessrequest.hubspot_cleanup)" 0 "hs-down: no cleanup record while HubSpot is down"
 expect "$(uid_rec_count "$UID_DOWN" accessrequest.retention_delete)" 0 "hs-down: no deletion record while HubSpot is down"
+# An absence read at one instant proves nothing about a collector that lags: the records are also required to be stamped AFTER
+# HubSpot answered again (checked below), which fails if one was emitted while it was down, however late it was collected.
+RECOVER_MS=$(( $(date -u +%s) * 1000 ))
 hs_post fail "{\"email\":\"$(em hs-down)\",\"on\":false}"
 pass "HubSpot answers again for hs-down"
 waitFor 180 gone hs-down && pass "hs-down: once HubSpot answers, it is cleaned up and deleted" || { fail "hs-down still there: $(ar hs-down '{.status}')"; diagnose; }
 expect "$(hs_n "$(em hs-down)" archive)" 1 "hs-down: its contact was archived"
+for a in accessrequest.hubspot_cleanup accessrequest.retention_delete; do
+  [ "$(wait_count 60 uid_rec_count "$UID_DOWN" "$a")" -ge 1 ] && [ "$(uid_rec_ts "$UID_DOWN" "$a")" -ge "$RECOVER_MS" ] \
+    && pass "hs-down: its $a record is stamped after HubSpot answered again (none was emitted while it was down)" \
+    || fail "hs-down: its $a record is missing or stamped before HubSpot answered again ($(uid_rec_ts "$UID_DOWN" "$a") < $RECOVER_MS)"
+done
 check_order hs-down "$UID_DOWN" "$(em hs-down)" archive "hubspot contact archived after retention"
 exists hs-pend && pass "hs-pend (Pending) survived the whole run" || fail "a pending request was deleted"
 

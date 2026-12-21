@@ -375,10 +375,13 @@ CTL_AT=$(ar ar-ctl '{.status.decidedAt}'); CTL_UID=$(ar ar-ctl '{.metadata.uid}'
 until [ "$(date -u +%s)" -ge $(( $(epoch "$CTL_AT") + RET_S + 30 )) ]; do sleep 5; done
 exists ar-ctl && pass "retention off: the approved request is still there $(( $(date -u +%s) - $(epoch "$CTL_AT") ))s after its decision (window of the arm: $RETENTION)" || fail "retention off, yet ar-ctl was deleted"
 expect "$(ar ar-ctl '{.status.audit}')" "" "retention off: no status.audit is written"
+# The absence checks below prove something only once the collector has delivered the records of ar-ctl: wait (bounded, 60s)
+# for one of them (the control), and only then expect the decision and deletion records to be absent.
+ctl_any() { audit_all | jq '[.[] | select(.a["krateo.audit.cause_ref.name"] == "ar-ctl")] | length'; }
+[ "$(wait_count 60 ctl_any)" -ge 1 ] \
+  && pass "the audit sink works: the other records of ar-ctl are in the trail" || fail "no record of ar-ctl reached the sink (the absence checks below prove nothing)"
 expect "$(rec_count ar-ctl accessrequest.decision)" 0 "retention off: no decision record is emitted"
 expect "$(uid_rec_count "$CTL_UID" accessrequest.retention_delete)" 0 "retention off: no deletion record is emitted"
-[ "$(audit_all | jq '[.[] | select(.a["krateo.audit.cause_ref.name"] == "ar-ctl")] | length')" -ge 1 ] \
-  && pass "the audit sink works: the other records of ar-ctl are in the trail" || fail "no record of ar-ctl reached the sink (the control proves nothing)"
 
 step "B. retention ON ($RETENTION): helm upgrade"
 il_values "$RETENTION"
@@ -389,8 +392,8 @@ expect "$(CTRL_CAN delete accessrequests -n default)" no "... in its namespace o
 
 step "B1. a request decided BEFORE retention was on: its decision is recorded, then it is deleted (never silently)"
 waitFor 90 gone ar-ctl && pass "ar-ctl (decided before, older than the window) was deleted" || { fail "ar-ctl still there: $(ar ar-ctl '{.status}')"; diagnose; }
-atleast1 "$(rec_count ar-ctl accessrequest.decision)" "its decision record is in the audit trail"
-atleast1 "$(uid_rec_count "$CTL_UID" accessrequest.retention_delete)" "its deletion record is in the audit trail"
+atleast1 "$(wait_count 60 rec_count ar-ctl accessrequest.decision)" "its decision record is in the audit trail"
+atleast1 "$(wait_count 60 uid_rec_count "$CTL_UID" accessrequest.retention_delete)" "its deletion record is in the audit trail"
 [ "$(rec_ts ar-ctl accessrequest.decision)" -le "$(uid_rec_ts "$CTL_UID" accessrequest.retention_delete)" ] 2>/dev/null \
   && pass "the decision record precedes the deletion record" || fail "the records are not in order (decision $(rec_ts ar-ctl accessrequest.decision), deletion $(uid_rec_ts "$CTL_UID" accessrequest.retention_delete))"
 
@@ -412,8 +415,8 @@ if [ "$NOW" -lt $(( APP_AT + RET_S - 10 )) ] && [ "$NOW" -lt $(( REJ_AT + RET_S 
 else
   fail "too slow to prove the window: $(( NOW - APP_AT ))s after the decision (raise RETENTION)"
 fi
-atleast1 "$(rec_count ar-app accessrequest.decision)" "ar-app: its decision record is in the trail"
-atleast1 "$(rec_count ar-rej accessrequest.decision)" "ar-rej: its decision record is in the trail"
+atleast1 "$(wait_count 60 rec_count ar-app accessrequest.decision)" "ar-app: its decision record is in the trail"
+atleast1 "$(wait_count 60 rec_count ar-rej accessrequest.decision)" "ar-rej: its decision record is in the trail"
 expect "$(rec_actor ar-app accessrequest.decision)" e2e-admin "ar-app: the decision record's actor is the decider (Kyverno's stamp)"
 expect "$(uid_rec_count "$APP_UID" accessrequest.retention_delete)" 0 "ar-app: no deletion record yet (inside the window)"
 
@@ -422,18 +425,10 @@ waitFor 120 sh -c "kubectl -n $NS get accessrequest ar-app >/dev/null 2>&1 && ex
   && pass "ar-app and ar-rej are deleted" || { fail "still there: $(kubectl -n "$NS" get accessrequests -o name | tr '\n' ' ')"; diagnose; }
 NOW=$(date -u +%s)
 [ "$NOW" -ge $(( APP_AT + RET_S )) ] && [ "$NOW" -ge $(( REJ_AT + RET_S )) ] && pass "NOT BEFORE the window: seen gone $(( NOW - APP_AT ))s after the decision (window $RETENTION)" || fail "deleted before the window"
-# The collector writes the sink's file in batches, so a record can lag the deletion it describes: wait (bounded, 60s)
-# for both deletion records before comparing, and say plainly which one never arrived.
-for _ in $(seq 1 30); do
-  [ "$(uid_rec_count "$APP_UID" accessrequest.retention_delete)" -ge 1 ] 2>/dev/null && [ "$(uid_rec_count "$REJ_UID" accessrequest.retention_delete)" -ge 1 ] 2>/dev/null && break
-  sleep 2
-done
+# The collector writes the sink's file in batches, so a record can lag the deletion it describes: every presence check below
+# reads its count through wait_count (bounded, 60s), the one mechanism.
 for r in ar-app ar-rej; do
-  [ "$(uid_rec_count "$(uid_of "$r")" accessrequest.retention_delete)" -ge 1 ] 2>/dev/null \
-    || echo "      $r: its deletion record did not reach the collector file within 60s of the deletion (collector lag, or never emitted)"
-done
-for r in ar-app ar-rej; do
-  atleast1 "$(uid_rec_count "$(uid_of "$r")" accessrequest.retention_delete)" "$r: its deletion record is in the audit trail"
+  atleast1 "$(wait_count 60 uid_rec_count "$(uid_of "$r")" accessrequest.retention_delete)" "$r: its deletion record is in the audit trail"
   [ "$(rec_ts "$r" accessrequest.decision)" -le "$(uid_rec_ts "$(uid_of "$r")" accessrequest.retention_delete)" ] 2>/dev/null \
     && pass "$r: the decision record precedes the deletion record" || fail "$r: the records are not in order"
 done
@@ -471,8 +466,8 @@ exists ar-pend && pass "ar-pend is still kept" || fail "ar-pend was deleted"
 kubectl -n "$KS" scale deploy/otel --replicas=1 >/dev/null
 kubectl -n "$KS" rollout status deploy/otel --timeout=300s >/dev/null && pass "the OTLP sink is back" || fail "the sink did not come back"
 waitFor 120 gone ar-unc && pass "ar-unc: once the sink is back, its decision is recorded and it is deleted" || { fail "ar-unc still there: $(ar ar-unc '{.status}')"; diagnose; }
-[ "$(rec_count ar-unc accessrequest.decision)" -ge 1 ] && pass "ar-unc: its decision record reached the sink" || fail "no decision record for ar-unc"
-[ "$(uid_rec_count "$UNC_UID" accessrequest.retention_delete)" -ge 1 ] && pass "ar-unc: its deletion record reached the sink" || fail "no deletion record for ar-unc"
+[ "$(wait_count 60 rec_count ar-unc accessrequest.decision)" -ge 1 ] && pass "ar-unc: its decision record reached the sink" || fail "no decision record for ar-unc"
+[ "$(wait_count 60 uid_rec_count "$UNC_UID" accessrequest.retention_delete)" -ge 1 ] && pass "ar-unc: its deletion record reached the sink" || fail "no deletion record for ar-unc"
 expect "$(audit_all | jq '[.[] | select(.raw | test("e2e.example.invalid"))] | length')" 0 "still no personal data in any record"
 exists ar-pend && pass "ar-pend (Pending) survived the whole run" || fail "a pending request was deleted"
 
