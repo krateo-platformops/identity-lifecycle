@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/httpx"
 )
 
 // DefaultAPIBaseURL is the CRM API host (one for every data centre). The Forms API host has no
@@ -149,7 +150,7 @@ func New(cfg Config) *Client {
 	}
 	cfg.FormsBaseURL = strings.TrimSuffix(cfg.FormsBaseURL, "/")
 	cfg.APIBaseURL = strings.TrimSuffix(cfg.APIBaseURL, "/")
-	return &Client{cfg: cfg, http: &http.Client{Timeout: 20 * time.Second}}
+	return &Client{cfg: cfg, http: &http.Client{Timeout: 20 * time.Second, CheckRedirect: httpx.NoRedirect}}
 }
 
 // FormsAddress implements Gateway.

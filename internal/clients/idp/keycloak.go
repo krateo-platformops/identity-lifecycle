@@ -9,6 +9,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/httpx"
 )
 
 // KeycloakOpts configures a Keycloak admin-API gateway.
@@ -43,15 +45,20 @@ type Keycloak struct {
 func NewKeycloak(opts KeycloakOpts) *Keycloak {
 	transport := http.DefaultTransport
 	if opts.Insecure {
-		transport = &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // opt-in via spec.identityProvider.insecure
-		}
+		// The default transport, so HTTPS_PROXY and NO_PROXY are honoured here too; only the verification is changed.
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec // opt-in via spec.identityProvider.insecure
+		transport = tr
 	}
 	return &Keycloak{
 		opts: opts,
 		http: &http.Client{
 			Timeout:   30 * time.Second,
 			Transport: transport,
+			// No redirect is followed: the token request carries the client secret and every other call a bearer token, and
+			// Go re-sends a POST body on 307/308 (and keeps the headers on a same-host https to http downgrade). A 3xx
+			// is an unexpected status like any other, reported with its code.
+			CheckRedirect: httpx.NoRedirect,
 		},
 	}
 }
