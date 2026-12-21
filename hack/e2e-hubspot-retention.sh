@@ -574,7 +574,12 @@ expect "$(( $(hs_n "$(em hs-pend)" archive) + $(hs_n "$(em hs-pend)" clear) ))" 
 step "5. the cleanup is recorded in the audit trail BEFORE the request goes, and the request is deleted after the cleanup"
 snap() { :; }
 check_order() { # check_order <name> <uid> <email> <kind> <body text>
-  local n=$1 u=$2 e=$3 k=$4 b=$5 tc ta td
+  local n=$1 u=$2 e=$3 k=$4 b=$5 tc ta td i
+  # the collector writes its file in batches: wait for both records to be there before comparing them
+  for i in $(seq 1 30); do
+    [ "$(uid_rec_count "$u" accessrequest.crm_cleanup)" -ge 1 ] && [ "$(uid_rec_count "$u" accessrequest.retention_delete)" -ge 1 ] && break
+    sleep 2
+  done
   expect "$(uid_rec_has "$u" accessrequest.crm_cleanup "$b")" 1 "$n: one crm_cleanup record, \"$b\""
   ta=$(uid_rec_ts "$u" accessrequest.crm_cleanup); td=$(uid_rec_ts "$u" accessrequest.retention_delete)
   if [ "$k" != none ]; then tc=$(hs_t "$e" "$k"); [ "$tc" -gt 0 ] && [ "$tc" -le "$ta" ] && pass "$n: HubSpot's $k call ($tc) precedes the cleanup record ($ta)" || fail "$n: $k call $tc, cleanup record $ta"; fi
