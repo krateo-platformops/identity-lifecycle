@@ -137,7 +137,7 @@ Required values fail the render when the controller is enabled without them.
 - name: IDENTITY_LIFECYCLE_AR_PRIOR_TRIAL_PLANS
   value: {{ required "accessRequest.priorTrial.plansName is required" .plansName | quote }}
 {{- end }}{{- end }}
-{{- if .crm.enabled }}
+{{- if (.crm).enabled }}
 - name: IDENTITY_LIFECYCLE_AR_CRM_ENABLED
   value: "true"
 - name: IDENTITY_LIFECYCLE_AR_CRM_PROVIDER
@@ -204,7 +204,7 @@ the kubelet reads the Secrets, the controller reads files. Called with .Values.a
   mountPath: /var/run/secrets/access-request/smtp
   readOnly: true
 {{- end }}
-{{- if and .crm.enabled (eq .crm.provider "hubspot") }}
+{{- if and (.crm).enabled (eq (.crm).provider "hubspot") }}
 - name: ar-crm-hubspot
   mountPath: /var/run/secrets/access-request/crm-hubspot
   readOnly: true
@@ -243,7 +243,7 @@ the kubelet reads the Secrets, the controller reads files. Called with .Values.a
       - key: {{ required "accessRequest.smtp.secretRef.key is required with xoauth2" .smtp.secretRef.key | quote }}
         path: client-secret
 {{- end }}
-{{- if and .crm.enabled (eq .crm.provider "hubspot") }}
+{{- if and (.crm).enabled (eq (.crm).provider "hubspot") }}
 # Optional: a missing token is a CRM failure (CRMSynced=False), never a pod that cannot
 # start. The CRM never blocks a request.
 - name: ar-crm-hubspot

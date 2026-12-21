@@ -8,7 +8,9 @@ an earlier release shipped as a default breaks the upgrade of a deployment that 
 
 WHAT. For EVERY plain-SemVer release tag from FIRST_TAG on (read from git, so a release is covered the moment it is
 tagged), render the current chart with its values.yaml REPLACED by that tag's, plus the settings the chart requires
-(hack/ci-values.yaml), and require success. A tag below FIRST_TAG is not covered: 0.12.0's bare accessRequest.group
+(hack/ci-values.yaml), and require success. Two arms: the feature-off arm (as the values file ships) and the accessRequest-on arm
+(accessRequest.enabled with only the settings the chart requires for it, ACCESS_REQUEST_SETS), which catches a key the
+templates read under accessRequest that an earlier release's values.yaml does not have (a nil pointer in the render). A tag below FIRST_TAG is not covered: 0.12.0's bare accessRequest.group
 is refused on purpose.
 SELF-TESTS (the gate must be able to fail): a template that refuses a key an earlier release ships as a default
 must fail the render; a missing tag must be an error, not an empty pass.
@@ -19,6 +21,31 @@ from pathlib import Path
 CHART = "helm/identity-lifecycle"
 FIRST_TAG = "0.13.0"
 REQUIRED = ["-f", "hack/ci-values.yaml"]
+# What accessRequest.enabled requires, and nothing else (an old release's values supply the rest).
+ACCESS_REQUEST_SETS = [
+    "accessRequest.enabled=true",
+    "accessRequest.authn.usernameCheckCRDVerified=true",
+    "accessRequest.keycloak.url=https://kc.example.com",
+    "accessRequest.keycloak.realm=krateo",
+    "accessRequest.keycloak.issuer=https://kc.example.com/realms/krateo",
+    "accessRequest.keycloak.clientId=il",
+    "accessRequest.keycloak.clientSecretRef.name=kc",
+    "accessRequest.keycloak.clientSecretRef.key=secret",
+    "accessRequest.confirmation.linkBaseUrl=https://cmp.example.com/request-access/confirm",
+    "accessRequest.smtp.mailbox=noreply@example.com",
+    "accessRequest.smtp.tenantId=tenant",
+    "accessRequest.smtp.clientId=app",
+]
+# The same, with the optional blocks that read more of the values switched on: the public intake (its own Deployment, route
+# and NetworkPolicy) and retention (which needs the audit plane env). Each is read only when on, so each is an arm.
+ARMS = {
+    "accessRequest on": ACCESS_REQUEST_SETS,
+    "accessRequest on with the intake": ACCESS_REQUEST_SETS + [
+        "accessRequest.intake.enabled=true", "accessRequest.intake.trustedProxies={10.0.0.0/8}"],
+    "accessRequest on with retention": ACCESS_REQUEST_SETS + [
+        "accessRequest.retention.afterDecision=720h", "extraEnv[0].name=OTEL_ENABLED", "str:extraEnv[0].value=true",
+        "extraEnv[1].name=OTEL_EXPORTER_OTLP_ENDPOINT", "extraEnv[1].value=http://otel:4318"],
+}
 
 
 def key(t):
@@ -34,7 +61,7 @@ def release_tags(first):
     return tags
 
 
-def render(values_text, extra_template=None):
+def render(values_text, extra_template=None, sets=()):
     work = Path(tempfile.mkdtemp(prefix="oldvalues-"))
     try:
         dst = work / "c"
@@ -45,7 +72,7 @@ def render(values_text, extra_template=None):
             (dst / "values.yaml").write_text(values_text)
         if extra_template:
             (dst / "templates" / "zz-selftest.yaml").write_text(extra_template)
-        p = subprocess.run(["helm", "template", "r", str(dst), "-n", "krateo-system", *REQUIRED], capture_output=True, text=True)
+        p = subprocess.run(["helm", "template", "r", str(dst), "-n", "krateo-system", *REQUIRED, *[a for s in sets for a in (("--set-string", s[4:]) if s.startswith("str:") else ("--set", s))]], capture_output=True, text=True)
         return p.returncode, p.stderr
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -55,13 +82,18 @@ def main():
     tags = release_tags(FIRST_TAG)
     rc, err = render(None)
     if rc != 0:
-        sys.exit(f"::error::{CHART} does not render with its own defaults: {err.strip()[:300]}")
+        sys.exit(f"::error::{CHART} does not render with its own defaults: {err.strip()[-300:]}")
     # Self-test: refusing a key that a release ships as a default (accessRequest.hubspot, present since before 0.13.0)
     # must fail the render under that release's values.
     refusing = '{{ if hasKey .Values.accessRequest "hubspot" }}{{ fail "selftest: a shipped default key is refused" }}{{ end }}\n'
     old = subprocess.run(["git", "show", f"{tags[0]}:{CHART}/values.yaml"], capture_output=True, text=True)
     if old.returncode != 0 or render(old.stdout, refusing)[0] == 0:
         sys.exit("::error::self-test: a template refusing a key shipped as a default rendered; the gate is broken")
+    # Self-test of the accessRequest-on arm: a template that reads a key an old values.yaml lacks (an unset key under
+    # accessRequest.smtp) and requires it must fail the render with accessRequest on.
+    reading = '{{ if .Values.accessRequest.enabled }}{{ required "selftest: a key added since" .Values.accessRequest.smtp.zzKeyAddedLater }}{{ end }}\n'
+    if render(old.stdout, reading, ACCESS_REQUEST_SETS)[0] == 0:
+        sys.exit("::error::self-test: a template requiring a key absent from the old values rendered with accessRequest on; the gate is broken")
     errors = []
     for tag in tags:
         old = subprocess.run(["git", "show", f"{tag}:{CHART}/values.yaml"], capture_output=True, text=True)
@@ -70,12 +102,16 @@ def main():
             continue
         rc, err = render(old.stdout)
         if rc != 0:
-            errors.append(f"the chart does not render under {tag}'s values.yaml: {err.strip()[:300]}")
+            errors.append(f"the chart does not render under {tag}'s values.yaml: {err.strip()[-300:]}")
+        for arm, sets in ARMS.items():
+            rc, err = render(old.stdout, None, sets)
+            if rc != 0:
+                errors.append(f"the chart does not render with {arm} under {tag}'s values.yaml: {err.strip()[-300:]}")
     for e in errors:
         print(f"::error::{e}")
     if errors:
         sys.exit(1)
-    print(f"Checked: the chart renders under the values.yaml of {len(tags)} releases ({tags[0]} to {tags[-1]}).")
+    print(f"Checked: the chart renders under the values.yaml of {len(tags)} releases ({tags[0]} to {tags[-1]}), with accessRequest off and on.")
 
 
 main()
