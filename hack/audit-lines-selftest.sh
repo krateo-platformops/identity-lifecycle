@@ -13,4 +13,14 @@ check "audit_lines: truncated last line is skipped, the two complete records are
   "$(printf '%s\n%s\n%s' "$V1" "$V2" "$PARTIAL" | count)" 2
 # control: only valid lines yield all of them
 check "audit_lines control: all valid lines are kept" "$(printf '%s\n%s\n' "$V1" "$V2" | count)" 2
+# wait_count: a count that becomes positive on the 3rd poll is waited for; one that never does gives up at the bound with 0
+export AUDIT_WAIT_STEP=1
+CNT=$(mktemp); : > "$CNT"
+late() { echo x >> "$CNT"; [ "$(wc -l < "$CNT")" -ge 3 ] && echo 1 || echo 0; }
+check "wait_count: a record that lags two polls is waited for" "$(wait_count 10 late)" 1
+never() { echo 0; }
+check "wait_count control: a record that never arrives is 0 after the bound, not an endless wait" "$(wait_count 2 never)" 0
+now() { echo 4; }
+check "wait_count: an immediate count is returned as it is" "$(wait_count 10 now)" 4
+rm -f "$CNT"
 exit $rc
