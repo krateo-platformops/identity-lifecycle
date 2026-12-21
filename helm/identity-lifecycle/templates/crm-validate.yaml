@@ -1,0 +1,12 @@
+{{- /*
+Renders nothing: it refuses, with a message that says what to do, the values the closed schema cannot explain.
+  - accessRequest.hubspot (the HubSpot copy before the CRM-neutral values) is accessRequest.crm.hubspot now,
+    with accessRequest.crm.enabled and accessRequest.crm.provider in place of accessRequest.hubspot.enabled.
+The provider (required with accessRequest.crm.enabled) and the retention requirement of the CRM copy are checked where the
+controller's env is built and next to the retention gates, in deployment.yaml.
+*/ -}}
+{{- with .Values.accessRequest }}
+{{- if hasKey . "hubspot" }}
+{{- fail "accessRequest.hubspot was renamed: the CRM copy is configured under accessRequest.crm. Move every key of accessRequest.hubspot to accessRequest.crm.hubspot (portalId, formGuid, formsUrl, apiUrl, processingConsentText, newsletterSubscriptionTypeId, newsletterConsentText, pageUri, pageName, tokenSecretRef, externalSecret), and replace accessRequest.hubspot.enabled by accessRequest.crm.enabled with accessRequest.crm.provider: hubspot" }}
+{{- end }}
+{{- end }}

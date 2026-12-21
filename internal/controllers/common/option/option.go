@@ -7,7 +7,7 @@ import (
 	"github.com/krateo-platformops/provider-runtime/pkg/controller"
 	"go.opentelemetry.io/otel/metric"
 
-	"github.com/krateo-platformops/identity-lifecycle/internal/clients/hubspot"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/mail"
 
 	"github.com/krateo-platformops/audit"
@@ -162,8 +162,9 @@ type AccessRequestOptions struct {
 	// Confirmation configures the email confirmation of a submission.
 	Confirmation ConfirmationOptions
 
-	// HubSpot is nil when the HubSpot copy is off.
-	HubSpot *HubSpotOptions
+	// CRM is the CRM the requests are copied into; nil when the CRM copy is off (the default), and
+	// then no CRM write is ever sent and no status.crm is ever written.
+	CRM crm.Provider
 
 	// PriorTrial is nil when the prior-trial check is off (no trial-reaper).
 	PriorTrial *PriorTrialOptions
@@ -231,12 +232,4 @@ type ConfirmationOptions struct {
 	// verbatim; empty derives the portal origin from LinkBaseURL.
 	RepeatNoticeSignInURL string
 	Mail                  mail.Config
-}
-
-// HubSpotOptions configure the HubSpot copy.
-type HubSpotOptions struct {
-	Config hubspot.Config
-	// TokenFile is the private-app token, mounted from its Secret. It is
-	// read on use, and never logged, recorded or written to a status.
-	TokenFile string
 }

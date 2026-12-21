@@ -1,6 +1,7 @@
-// Package hubspot is the HubSpot client of the AccessRequest controller: the
-// Forms API v3 submission that copies a portal request into HubSpot, and the
-// CRM v3 contact update that mirrors the request's state onto the contact.
+// Package hubspot is the HubSpot provider of the CRM copy (package crm): the Forms API v3
+// submission that copies a portal request into HubSpot, the CRM v3 contact update that mirrors the
+// request's state onto the contact, and the retention cleanup of the contact. Client is the HTTP
+// side (a Gateway); Provider is the crm.Provider on it.
 //
 // Krateo is the source of truth; HubSpot is a copy. No value this client
 // handles is logged by it, and its errors carry the status code only, never
@@ -18,6 +19,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm"
 )
 
 // Defaults: the Forms API host of the EU data centre, and the CRM API host
@@ -71,15 +74,9 @@ type Config struct {
 	PageName string
 }
 
-// A Write is the write a call sent: the HTTP method, and the status HubSpot
-// answered (0 when it did not answer). The zero Write means nothing was sent.
-type Write struct {
-	Method string
-	Status int
-}
-
-// Sent reports whether the write reached the wire.
-func (w Write) Sent() bool { return w.Method != "" }
+// A Write is the write a call sent: the HTTP method, and the status HubSpot answered (0 when it did
+// not answer). The zero Write means nothing was sent.
+type Write = crm.Write
 
 // A Submission is a request's copy for the Forms API.
 type Submission struct {

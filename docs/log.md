@@ -2,7 +2,24 @@
 
 ## Next release
 
-- AccessRequest: the HubSpot form may require a username. New value `accessRequest.hubspot.formUsernameProperty` (default empty;
+- AccessRequest: the CRM copy is provider-neutral (BREAKING for a values file that set `accessRequest.hubspot`; the copy was opt-in
+  and never switched on in a deployment, so nothing stored changes). Values: `accessRequest.hubspot` is now
+  `accessRequest.crm`: `enabled` (default false), `provider` (`hubspot`, required when enabled) and `crm.hubspot` with every
+  former key except `enabled` (`portalId`, `formGuid`, `formsUrl`, `apiUrl`, `processingConsentText`,
+  `newsletterSubscriptionTypeId`, `newsletterConsentText`, `pageUri`, `pageName`, `tokenSecretRef`, `externalSecret`) and the new
+  `formUsernameProperty`. The old key is refused at render with a message naming `accessRequest.crm.hubspot`. Retention stays
+  required with the copy. The controller talks to a CRM through one interface (`internal/clients/crm`: copy a request, record the
+  outcome, clean up at retention) and a provider factory; HubSpot is the first implementation and everything HubSpot-specific
+  is behind it. Names: `status.hubspot` -> `status.crm` (with `provider`; `formSubmittedAt` -> `copiedAt`), condition
+  `HubSpotSynced` -> `CRMSynced`, reason `HubSpotCleanupPending` -> `CRMCleanupPending`, audit actions `hubspot.form_submit`
+  -> `crm.request_copy`, `hubspot.contact_update` -> `crm.outcome_update`, `accessrequest.hubspot_cleanup` ->
+  `accessrequest.crm_cleanup` (the record body names the provider, e.g. `crm request copied (hubspot)`: audit v0.21.0 has no
+  attribute for it), the controller env `IDENTITY_LIFECYCLE_AR_HUBSPOT_*` -> `IDENTITY_LIFECYCLE_AR_CRM_*` /
+  `IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_*`. With the copy off the controller never writes `status.crm` (tested). Unchanged, as the
+  HubSpot inbound adapter: the intake's `POST /request-access/api/v1/hubspot` webhook, `accessRequest.intake.hubspotWebhook`,
+  `spec.hubspotContactId`. The default render (copy off) is byte-for-byte what it was. The CRD change (`status.hubspot` removed,
+  `status.crm` added) is named in the upgrade arm.
+- AccessRequest: the HubSpot form may require a username. New value `accessRequest.crm.hubspot.formUsernameProperty` (default empty;
   a HubSpot internal property name, lower case, at most 100 characters): set, the form submission carries `spec.username` in that
   property, and a retention cleanup that keeps the contact (subscribed or pre-existing) clears it in the same write as the
   `krateo_demo_*` properties. An archived contact is unchanged, the audit record stays uid only, and the decision-time write still

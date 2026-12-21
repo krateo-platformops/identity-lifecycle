@@ -1,9 +1,10 @@
-# The HubSpot copy is only allowed with its deletion (the render refuses hubspot.enabled without
+# The CRM copy is only allowed with its deletion (the render refuses crm.enabled without
 # retention.afterDecision), and its token may be declared as an ExternalSecret.
-suite: accessRequest hubspot retention and externalSecret
+suite: accessRequest crm retention and externalSecret
 templates:
 - templates/deployment.yaml
-- templates/hubspot-externalsecret.yaml
+- templates/crm-hubspot-externalsecret.yaml
+- templates/crm-validate.yaml
 release:
   name: il
   namespace: krateo-system
@@ -31,10 +32,12 @@ set:
       mailbox: noreply@example.com
       tenantId: tenant
       clientId: app
-    hubspot:
-      portalId: '123'
-      formGuid: form-1
-      processingConsentText: I agree
+    crm:
+      provider: hubspot
+      hubspot:
+        portalId: '123'
+        formGuid: form-1
+        processingConsentText: I agree
     retention:
       afterDecision: 720h
   extraEnv:
@@ -50,39 +53,39 @@ tests:
     template: templates/deployment.yaml
   - hasDocuments:
       count: 0
-    template: templates/hubspot-externalsecret.yaml
-- it: hubspot.enabled without retention.afterDecision is refused, naming both keys
+    template: templates/crm-hubspot-externalsecret.yaml
+- it: crm.enabled without retention.afterDecision is refused, naming both keys
   template: templates/deployment.yaml
   set:
-    accessRequest.hubspot.enabled: true
+    accessRequest.crm.enabled: true
     accessRequest.retention.afterDecision: ''
   asserts:
   - failedTemplate:
-      errorPattern: accessRequest\.hubspot\.enabled is true but accessRequest\.retention\.afterDecision is not set
-- it: positive control, hubspot.enabled with retention renders the copy
+      errorPattern: accessRequest\.crm\.enabled is true but accessRequest\.retention\.afterDecision is not set
+- it: positive control, crm.enabled with retention renders the copy
   template: templates/deployment.yaml
   set:
-    accessRequest.hubspot.enabled: true
+    accessRequest.crm.enabled: true
   asserts:
   - isKind:
       of: Deployment
   - exists:
-      path: spec.template.spec.containers[0].env[?(@.name == "IDENTITY_LIFECYCLE_AR_HUBSPOT_ENABLED")]
+      path: spec.template.spec.containers[0].env[?(@.name == "IDENTITY_LIFECYCLE_AR_CRM_ENABLED")]
 - it: HubSpot off is never refused by the gate
   template: templates/deployment.yaml
   set:
-    accessRequest.hubspot.enabled: false
+    accessRequest.crm.enabled: false
   asserts:
   - isKind:
       of: Deployment
 - it: the ExternalSecret on renders one, targeting tokenSecretRef.name under tokenSecretRef.key
-  template: templates/hubspot-externalsecret.yaml
+  template: templates/crm-hubspot-externalsecret.yaml
   set:
-    accessRequest.hubspot.enabled: true
-    accessRequest.hubspot.tokenSecretRef:
+    accessRequest.crm.enabled: true
+    accessRequest.crm.hubspot.tokenSecretRef:
       name: hs-token
       key: pat
-    accessRequest.hubspot.externalSecret:
+    accessRequest.crm.hubspot.externalSecret:
       enabled: true
       storeRef:
         kind: ClusterSecretStore
@@ -125,10 +128,10 @@ tests:
         remoteRef:
           key: example-remote-key
 - it: the defaults of the ExternalSecret are the cluster store kind and 1h
-  template: templates/hubspot-externalsecret.yaml
+  template: templates/crm-hubspot-externalsecret.yaml
   set:
-    accessRequest.hubspot.enabled: true
-    accessRequest.hubspot.externalSecret:
+    accessRequest.crm.enabled: true
+    accessRequest.crm.hubspot.externalSecret:
       enabled: true
       storeRef:
         name: example-store
@@ -147,10 +150,10 @@ tests:
       path: spec.data[0].secretKey
       value: token
 - it: a namespaced store kind is accepted
-  template: templates/hubspot-externalsecret.yaml
+  template: templates/crm-hubspot-externalsecret.yaml
   set:
-    accessRequest.hubspot.enabled: true
-    accessRequest.hubspot.externalSecret:
+    accessRequest.crm.enabled: true
+    accessRequest.crm.hubspot.externalSecret:
       enabled: true
       storeRef:
         kind: SecretStore
@@ -161,20 +164,20 @@ tests:
       path: spec.secretStoreRef.kind
       value: SecretStore
 - it: enabled without storeRef.name is refused
-  template: templates/hubspot-externalsecret.yaml
+  template: templates/crm-hubspot-externalsecret.yaml
   set:
-    accessRequest.hubspot.enabled: true
-    accessRequest.hubspot.externalSecret:
+    accessRequest.crm.enabled: true
+    accessRequest.crm.hubspot.externalSecret:
       enabled: true
       remoteKey: k
   asserts:
   - failedTemplate:
-      errorPattern: storeRef\.name and accessRequest\.hubspot\.externalSecret\.remoteKey are both required
+      errorPattern: storeRef\.name and accessRequest\.crm\.hubspot\.externalSecret\.remoteKey are both required
 - it: enabled without remoteKey is refused
-  template: templates/hubspot-externalsecret.yaml
+  template: templates/crm-hubspot-externalsecret.yaml
   set:
-    accessRequest.hubspot.enabled: true
-    accessRequest.hubspot.externalSecret:
+    accessRequest.crm.enabled: true
+    accessRequest.crm.hubspot.externalSecret:
       enabled: true
       storeRef:
         name: s
@@ -182,29 +185,29 @@ tests:
   - failedTemplate:
       errorPattern: remoteKey are both required
 - it: the ExternalSecret without the HubSpot copy is refused
-  template: templates/hubspot-externalsecret.yaml
+  template: templates/crm-hubspot-externalsecret.yaml
   set:
-    accessRequest.hubspot.externalSecret:
+    accessRequest.crm.hubspot.externalSecret:
       enabled: true
       storeRef:
         name: s
       remoteKey: k
   asserts:
   - failedTemplate:
-      errorPattern: needs accessRequest\.hubspot\.enabled
+      errorPattern: needs accessRequest\.crm\.enabled
 - it: an unknown externalSecret key is refused (the schema is closed)
-  template: templates/hubspot-externalsecret.yaml
+  template: templates/crm-hubspot-externalsecret.yaml
   set:
-    accessRequest.hubspot.externalSecret:
+    accessRequest.crm.hubspot.externalSecret:
       enabled: false
       tokenKey: x
   asserts:
   - failedTemplate:
       errorPattern: tokenKey
 - it: a store kind outside SecretStore and ClusterSecretStore is refused
-  template: templates/hubspot-externalsecret.yaml
+  template: templates/crm-hubspot-externalsecret.yaml
   set:
-    accessRequest.hubspot.externalSecret:
+    accessRequest.crm.hubspot.externalSecret:
       enabled: false
       storeRef:
         kind: Other
@@ -212,3 +215,64 @@ tests:
   asserts:
   - failedTemplate:
       errorPattern: storeRef
+- it: the old accessRequest.hubspot key is refused with a message naming accessRequest.crm.hubspot
+  template: templates/crm-validate.yaml
+  set:
+    accessRequest.hubspot:
+      enabled: true
+      portalId: '123'
+  asserts:
+  - failedTemplate:
+      errorPattern: accessRequest\.hubspot was renamed.*accessRequest\.crm\.hubspot
+- it: the old key is refused even when the copy is off
+  template: templates/crm-validate.yaml
+  set:
+    accessRequest.hubspot:
+      enabled: false
+  asserts:
+  - failedTemplate:
+      errorPattern: accessRequest\.hubspot was renamed
+- it: crm.enabled without a provider is refused
+  template: templates/deployment.yaml
+  set:
+    accessRequest.crm:
+      enabled: true
+      provider: ''
+  asserts:
+  - failedTemplate:
+      errorPattern: accessRequest\.crm\.provider
+- it: an unknown provider is refused by the schema
+  template: templates/deployment.yaml
+  set:
+    accessRequest.crm.enabled: true
+    accessRequest.crm.provider: other
+  asserts:
+  - failedTemplate:
+      errorPattern: provider
+- it: crm off needs no provider and renders no CRM env
+  template: templates/deployment.yaml
+  set:
+    accessRequest.crm.enabled: false
+    accessRequest.crm.provider: ''
+  asserts:
+  - isKind:
+      of: Deployment
+  - notExists:
+      path: spec.template.spec.containers[0].env[?(@.name == "IDENTITY_LIFECYCLE_AR_CRM_ENABLED")]
+- it: the provider is rendered with the copy on
+  template: templates/deployment.yaml
+  set:
+    accessRequest.crm.enabled: true
+  asserts:
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: IDENTITY_LIFECYCLE_AR_CRM_PROVIDER
+        value: hubspot
+- it: an unknown key under crm is refused (the schema is closed)
+  template: templates/deployment.yaml
+  set:
+    accessRequest.crm.other: x
+  asserts:
+  - failedTemplate:
+      errorPattern: other

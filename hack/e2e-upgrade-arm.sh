@@ -367,12 +367,14 @@ named "accessrequests status.conflict" $AR_CRD '["properties","status","properti
 # the retention of decided requests: where the audit trail confirmed the decision (written only with accessRequest.retention.afterDecision)
 named "accessrequests status.audit" $AR_CRD '["properties","status","properties","audit"]' \
   '{"properties":{"decisionRecordedAt":{"format":"date-time","type":"string"},"recordedDecidedAt":{"format":"date-time","type":"string"}},"type":"object"}'
-# accessrequests: the retention cleanup of the HubSpot copy (done, what it did, its audit record, its backoff)
-named "accessrequests status.hubspot.retentionDoneAt" $AR_CRD '["properties","status","properties","hubspot","properties","retentionDoneAt"]' '{"format":"date-time","type":"string"}'
-named "accessrequests status.hubspot.retentionResult" $AR_CRD '["properties","status","properties","hubspot","properties","retentionResult"]' '{"enum":["archived","cleared","notfound"],"type":"string"}'
-named "accessrequests status.hubspot.retentionRecordedAt" $AR_CRD '["properties","status","properties","hubspot","properties","retentionRecordedAt"]' '{"format":"date-time","type":"string"}'
-named "accessrequests status.hubspot.retentionFailures" $AR_CRD '["properties","status","properties","hubspot","properties","retentionFailures"]' '{"format":"int32","type":"integer"}'
-named "accessrequests status.hubspot.retentionNextAttemptAt" $AR_CRD '["properties","status","properties","hubspot","properties","retentionNextAttemptAt"]' '{"format":"date-time","type":"string"}'
+# accessrequests: the CRM copy's status is status.crm (with its provider and the retention cleanup of the copy), which
+# replaces status.hubspot of the releases under upgrade. The copy has never been switched on in a deployment, so the
+# stored objects carry none; the removed schema is named with its exact prior value (the same in every release up to
+# 0.17.0, the start versions of this matrix).
+named "accessrequests status.hubspot (renamed status.crm)" $AR_CRD '["properties","status","properties","hubspot"]' null \
+  '{"properties":{"access":{"type":"string"},"failures":{"format":"int32","type":"integer"},"formSubmittedAt":{"format":"date-time","type":"string"},"nextAttemptAt":{"format":"date-time","type":"string"},"syncedAt":{"format":"date-time","type":"string"}},"type":"object"}'
+named "accessrequests status.crm" $AR_CRD '["properties","status","properties","crm"]' \
+  '{"properties":{"access":{"type":"string"},"copiedAt":{"format":"date-time","type":"string"},"failures":{"format":"int32","type":"integer"},"nextAttemptAt":{"format":"date-time","type":"string"},"provider":{"maxLength":64,"type":"string"},"retentionDoneAt":{"format":"date-time","type":"string"},"retentionFailures":{"format":"int32","type":"integer"},"retentionNextAttemptAt":{"format":"date-time","type":"string"},"retentionRecordedAt":{"format":"date-time","type":"string"},"retentionResult":{"enum":["archived","cleared","notfound"],"type":"string"},"syncedAt":{"format":"date-time","type":"string"}},"type":"object"}'
 # userlifecycles: foreground deletion of a user's bindings; the collision guard on the hashed label form
 named "userlifecycles status.pendingDependentDeletions" $UL_CRD '["properties","status","properties","pendingDependentDeletions"]' '{"type":"integer"}'
 named "userlifecycles status.skippedForeignMatches" $UL_CRD '["properties","status","properties","skippedForeignMatches"]' '{"type":"integer"}'

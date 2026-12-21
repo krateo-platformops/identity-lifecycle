@@ -12,7 +12,8 @@ import (
 	"github.com/krateo-platformops/audit"
 	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
 	at "github.com/krateo-platformops/identity-lifecycle/internal/auditing/auditingtest"
-	"github.com/krateo-platformops/identity-lifecycle/internal/clients/hubspot"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm/hubspot"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp/idptest"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
@@ -27,8 +28,8 @@ import (
 
 var allBodies = map[string]bool{
 	bodyUserCreated: true, bodyUserCreateFailed: true,
-	bodyEmailQueued: true, bodyEmailFailed: true, bodyFormSubmitted: true, bodyFormFailed: true,
-	bodyContactUpdated: true, bodyContactFailed: true,
+	bodyEmailQueued: true, bodyEmailFailed: true, bodyCopied + " (hubspot)": true, bodyCopyFailed + " (hubspot)": true,
+	bodyOutcomeUpdated + " (hubspot)": true, bodyOutcomeFailed + " (hubspot)": true,
 	"username check answered": true, "username check failed": true,
 }
 
@@ -51,15 +52,15 @@ func (g sentinelIdP) ExecuteActionsEmail(ctx context.Context, id string, e idp.A
 	return w, wrapErr(err)
 }
 
-type sentinelHubSpot struct{ hubspot.Gateway }
+type sentinelCRM struct{ crm.Provider }
 
-func (g sentinelHubSpot) SubmitForm(ctx context.Context, s hubspot.Submission) (hubspot.Write, error) {
-	w, err := g.Gateway.SubmitForm(ctx, s)
+func (g sentinelCRM) CopyRequest(ctx context.Context, r crm.Request) (crm.Write, error) {
+	w, err := g.Provider.CopyRequest(ctx, r)
 	return w, wrapErr(err)
 }
 
-func (g sentinelHubSpot) UpdateContact(ctx context.Context, tok string, ref hubspot.ContactRef, p map[string]string) (hubspot.Write, error) {
-	w, err := g.Gateway.UpdateContact(ctx, tok, ref, p)
+func (g sentinelCRM) RecordOutcome(ctx context.Context, r crm.Request, o crm.Outcome) (crm.Write, error) {
+	w, err := g.Provider.RecordOutcome(ctx, r, o)
 	return w, wrapErr(err)
 }
 
@@ -72,7 +73,7 @@ func newAuditHarness(t *testing.T) *harness {
 	h := newHarness(t, cr, nil)
 	inner := h.c.newGateway
 	h.c.newGateway = func(o idp.KeycloakOpts) idp.UserGateway { return sentinelIdP{inner(o)} }
-	h.c.hubspot = sentinelHubSpot{h.c.hubspot}
+	h.c.crm = sentinelCRM{h.c.crm}
 	return h
 }
 
@@ -111,10 +112,10 @@ func TestAuditEveryWriteOfAnApproval(t *testing.T) {
 
 	for _, c := range []struct{ action, verb, address, method, status string }{
 		{auditActionNameCheck, "post", h.authn.srv.URL, "POST", "200"},
-		{auditActionHubSpotForm, "post", h.hs.srv.URL, "POST", "200"},
+		{auditActionCRMCopy, "post", h.hs.srv.URL, "POST", "200"},
 		{auditActionCreateUser, "post", h.fk.URL(), "POST", "201"},
 		{auditActionActionsEmail, "put", h.fk.URL(), "PUT", "204"},
-		{auditActionHubSpotUpdate, "patch", h.hs.srv.URL, "PATCH", "200"},
+		{auditActionCRMOutcome, "patch", h.hs.srv.URL, "PATCH", "200"},
 	} {
 		got := at.Pick(recs, c.action, c.verb, audit.OutcomeSuccess)
 		if len(got) != 1 {
@@ -136,7 +137,7 @@ func TestAuditEveryWriteOfAnApproval(t *testing.T) {
 func TestAuditFailuresAreRecorded(t *testing.T) {
 	t.Run("email answered 500", func(t *testing.T) {
 		h := newAuditHarness(t)
-		h.c.hubspot = nil
+		h.c.crm = nil
 		h.reconcile()
 		h.decide(accessrequestv1alpha1.DecisionApproved, true)
 		h.fk.Force(idptest.CallActions, http.StatusInternalServerError)
@@ -149,7 +150,7 @@ func TestAuditFailuresAreRecorded(t *testing.T) {
 	})
 	t.Run("create answered 409", func(t *testing.T) {
 		h := newAuditHarness(t)
-		h.c.hubspot = nil
+		h.c.crm = nil
 		h.reconcile()
 		h.decide(accessrequestv1alpha1.DecisionApproved, true)
 		h.fk.Force(idptest.CallCreateUser, http.StatusConflict)
@@ -162,17 +163,17 @@ func TestAuditFailuresAreRecorded(t *testing.T) {
 		h := newAuditHarness(t)
 		h.hs.Force(hsForm, http.StatusServiceUnavailable)
 		h.reconcile()
-		recs := at.Pick(h.records(), auditActionHubSpotForm, "post", audit.OutcomeFailure)
+		recs := at.Pick(h.records(), auditActionCRMCopy, "post", audit.OutcomeFailure)
 		h.audit.AssertRecords(t, recs, 1, allBodies)
 		assertTarget(t, recs[0], h.hs.srv.URL, "POST", "503")
 	})
 	t.Run("hubspot token missing, before the wire", func(t *testing.T) {
 		h := newAuditHarness(t)
-		h.c.opts.HubSpot.TokenFile = "/nonexistent/hubspot-token"
+		h.c.crm = sentinelCRM{hubspot.NewProvider(hubspot.Config{PortalID: "146", FormGUID: "form-guid", FormsBaseURL: h.hs.srv.URL, APIBaseURL: h.hs.srv.URL, ProcessingConsentText: "x"}, "/nonexistent/hubspot-token")}
 		h.reconcile()
 		h.decide(accessrequestv1alpha1.DecisionRejected, true)
 		h.settle()
-		recs := at.Pick(h.records(), auditActionHubSpotUpdate, "patch", audit.OutcomeFailure)
+		recs := at.Pick(h.records(), auditActionCRMOutcome, "patch", audit.OutcomeFailure)
 		h.audit.AssertRecords(t, recs, 1, allBodies)
 		a := at.Attrs(recs[0])
 		if _, ok := a[audit.KeyHTTPMethod]; ok {
