@@ -83,12 +83,14 @@ admtok() {
 adm() { admtok; call "$1" "$KC/admin/realms/$REALM$2" "$ADMTOK" "${3-}"; }
 admroot() { admtok; call "$1" "$KC/admin/realms$2" "$ADMTOK" "${3-}"; }
 
-SCIMBASE="" RM=""
+SCIMBASE="" RM="" ADMSCOPE_ID="" WITH_ADMIN_SCOPE=1
 setrealm() {
   REALM=$1
   SCIMBASE="$KC/realms/$REALM/scim/v2"
   adm GET "/clients?clientId=realm-management"
   RM=$(jq -r '.[0].id // empty' <<<"$BODY_OUT")
+  adm GET "/client-scopes"
+  ADMSCOPE_ID=$(jq -r '[.[]|select(.name=="kc-admin-api")][0].id // empty' <<<"$BODY_OUT")
 }
 # scim TOKEN METHOD PATH [BODY]
 scim() { call "$2" "$SCIMBASE$3" "$1" "${4-}" application/scim+json; }
@@ -106,6 +108,8 @@ mkclient() {
   shift
   adm POST /clients "$(jq -nc --arg c "$name" --arg s "$CSECRET" '{clientId:$c,secret:$s,enabled:true,publicClient:false,serviceAccountsEnabled:true,standardFlowEnabled:false,directAccessGrantsEnabled:false,fullScopeAllowed:false}')"
   adm GET "/clients?clientId=$name"; cu=$(jq -r '.[0].id' <<<"$BODY_OUT")
+  # Keycloak 26.8 refuses admin API calls whose token lacks the client scope kc-admin-api (the admin API audience)
+  if [ "$WITH_ADMIN_SCOPE" = 1 ] && [ -n "$ADMSCOPE_ID" ]; then adm PUT "/clients/$cu/default-client-scopes/$ADMSCOPE_ID"; fi
   adm POST "/clients/$cu/protocol-mappers/models" "$(jq -nc --arg a "$SCIMBASE" '{name:"scim-audience",protocol:"openid-connect",protocolMapper:"oidc-audience-mapper",config:{"included.custom.audience":$a,"access.token.claim":"true","id.token.claim":"false"}}')"
   if [ $# -gt 0 ]; then
     for r in "$@"; do
@@ -339,7 +343,12 @@ scim_battery() { # CLIENT N LABEL
 
 # ---------------------------------------------------------------------------------------------- g
 sec_g() {
-  log "g1. Keycloak's own admin API on nested groups, with each role set. Steps: create child under /tenants, set the description,"
+  log "g0. the admin API with a client whose token has manage-users but NOT the client scope kc-admin-api"
+  WITH_ADMIN_SCOPE=0 mkclient adm-noscope manage-users
+  cctok adm-noscope
+  call GET "$KC/admin/realms/$REALM/groups/$TEN" "$T"; ev "g0 admin API, token without kc-admin-api" 160
+  scim "$T" GET "/Groups/$TEN"; ev "g0 the same token on SCIM (no such scope needed)" 120
+  log "g1. Keycloak's own admin API on nested groups, with each role set (clients carry the kc-admin-api scope). Steps: create child under /tenants, set the description,"
   log "    change it, add a member, remove a member, delete. A cell is the HTTP status."
   printf '    %-42s %-7s %-6s %-8s %-6s %-7s %-7s %-7s %-7s\n' "roles of realm-management" read children create describe change add remove delete
   local n=0 roles
@@ -624,14 +633,14 @@ sec_d() {
   admroot POST "" "$(jq -nc --arg r "$UPSTREAM" '{realm:$r,enabled:true}')"
   local keep=$REALM
   REALM=$UPSTREAM
-  adm POST /clients "$(jq -nc --arg s "$BSECRET" '{clientId:"broker",secret:$s,enabled:true,publicClient:false,standardFlowEnabled:true,redirectUris:["http://localhost:8080/realms/spike/broker/*"]}')"
+  adm POST /clients "$(jq -nc --arg s "$BSECRET" '{clientId:"company-login",secret:$s,enabled:true,publicClient:false,standardFlowEnabled:true,redirectUris:["http://localhost:8080/realms/spike/broker/*"]}')"; ev "d0 client company-login in realm $UPSTREAM" 120
   for u in corp-alice:corp-alice@example.com corp-bob:corp-bob@example.com corp-erin:corp-erin@example.com corp-gina:corp-gina@example.com corp-frank:corp-frank@other.example; do mkuser "${u%%:*}" "${u#*:}"; done
   REALM=$keep
   local alias sync
   for alias in up up-imp; do
     sync=FORCE; [ "$alias" = up-imp ] && sync=IMPORT
     adm POST /identity-provider/instances "$(jq -nc --arg a "$alias" --arg s "$BSECRET" --arg y "$sync" --arg k "$KC/realms/$UPSTREAM/protocol/openid-connect" \
-      '{alias:$a,providerId:"oidc",enabled:true,trustEmail:true,firstBrokerLoginFlowAlias:"first broker login",config:{clientId:"broker",clientSecret:$s,authorizationUrl:($k+"/auth"),tokenUrl:($k+"/token"),clientAuthMethod:"client_secret_post",defaultScope:"openid email profile",validateSignature:"false",disableUserInfo:"true",syncMode:$y}}')"
+      '{alias:$a,providerId:"oidc",enabled:true,trustEmail:true,firstBrokerLoginFlowAlias:"first broker login",config:{clientId:"company-login",clientSecret:$s,authorizationUrl:($k+"/auth"),tokenUrl:($k+"/token"),clientAuthMethod:"client_secret_post",defaultScope:"openid email profile",validateSignature:"false",disableUserInfo:"true",syncMode:$y}}')"
     ev "d0 identity provider $alias ($sync)" 120
     adm POST "/identity-provider/instances/$alias/mappers" "$(jq -nc --arg a "$alias" --arg y "$sync" \
       '{name:"company-to-group",identityProviderAlias:$a,identityProviderMapper:"oidc-advanced-group-idp-mapper",config:{claims:"[{\"key\":\"email\",\"value\":\".*@example\\\\.com\"}]","are.claim.values.regex":"true",group:"/tenants/example-team",syncMode:$y}}')"
