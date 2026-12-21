@@ -54,6 +54,18 @@ func TestAccessRequestOptions(t *testing.T) {
 	if _, err := OptionsFromEnv(); err == nil || !strings.Contains(err.Error(), arEnv+"SMTP_TOKEN_URL") || !strings.Contains(err.Error(), arEnv+"SMTP_TOKEN_SCOPE") {
 		t.Fatalf("xoauth2 without token url and scope: got %v", err)
 	}
+	t.Setenv(arEnv+"SMTP_TOKEN_SCOPE", "smtp.send")
+	t.Setenv(arEnv+"SMTP_TOKEN_URL", "http://idp.example.com/oauth2/token")
+	if _, err := OptionsFromEnv(); err == nil || !strings.Contains(err.Error(), "SMTP_TOKEN_URL must be an https://") {
+		t.Fatalf("an http token URL is a startup error: got %v", err)
+	}
+	t.Setenv(arEnv+"SMTP_TOKEN_URL", "https://idp.example.com/oauth2/token")
+	t.Setenv(arEnv+"SMTP_MODE", "plain")
+	t.Setenv(arEnv+"SMTP_TLS", "implicit")
+	if _, err := OptionsFromEnv(); err == nil || !strings.Contains(err.Error(), "SMTP_TLS is implicit but SMTP_MODE is plain") {
+		t.Fatalf("implicit TLS with plain is a startup error: got %v", err)
+	}
+	t.Setenv(arEnv+"SMTP_TLS", "starttls")
 	t.Setenv(arEnv+"SMTP_MODE", "basic")
 	t.Setenv(arEnv+"SMTP_CLIENT_ID", "")
 	if _, err := OptionsFromEnv(); err != nil {

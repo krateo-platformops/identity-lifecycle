@@ -78,8 +78,10 @@ type Config struct {
 	// (xoauth2): both required, nothing is derived.
 	TokenURL string
 	Scope    string
-	// TLSConfig overrides the TLS config (tests).
+	// TLSConfig overrides the SMTP TLS config (tests).
 	TLSConfig *tls.Config
+	// TokenTLSConfig overrides the TLS config of the token request (tests: the CA of a test server).
+	TokenTLSConfig *tls.Config
 
 	Timeout time.Duration
 }
@@ -140,7 +142,11 @@ func New(cfg Config) *Client {
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = 30 * time.Second
 	}
-	return &Client{cfg: cfg, http: &http.Client{Timeout: cfg.Timeout}}
+	hc := &http.Client{Timeout: cfg.Timeout}
+	if cfg.TokenTLSConfig != nil {
+		hc.Transport = &http.Transport{TLSClientConfig: cfg.TokenTLSConfig}
+	}
+	return &Client{cfg: cfg, http: hc}
 }
 
 // Missing names the settings the mode requires that are empty (the
@@ -180,6 +186,14 @@ func (c Config) Invalid() string {
 	case "", TLSStartTLS, TLSImplicit:
 	default:
 		return fmt.Sprintf("SMTP_TLS must be %s or %s", TLSStartTLS, TLSImplicit)
+	}
+	// implicit TLS is never a default: asking for it with a mode that has no TLS would silently send in clear.
+	if c.Mode == ModePlain && c.TLS == TLSImplicit {
+		return "SMTP_TLS is implicit but SMTP_MODE is plain, which has no TLS: use xoauth2 or basic, or drop SMTP_TLS"
+	}
+	// The client secret is posted to the token endpoint: only over https.
+	if c.TokenURL != "" && !strings.HasPrefix(c.TokenURL, "https://") {
+		return "SMTP_TOKEN_URL must be an https:// URL (the client secret is posted to it)"
 	}
 	return ""
 }
@@ -375,7 +389,7 @@ func (c *Client) secret() (string, error) {
 // token is the client_credentials access token for SMTP.
 func (c *Client) token(ctx context.Context) (string, error) {
 	secret, err := c.secret()
-	if err != nil || c.cfg.TokenURL == "" || c.cfg.Scope == "" {
+	if err != nil || c.cfg.TokenURL == "" || c.cfg.Scope == "" || !strings.HasPrefix(c.cfg.TokenURL, "https://") {
 		return "", &Error{Stage: "token"}
 	}
 	form := url.Values{

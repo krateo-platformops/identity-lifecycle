@@ -968,6 +968,7 @@
               "properties": {
                 "url": {
                   "type": "string",
+                  "pattern": "^(https://.*)?$",
                   "maxLength": 2048
                 },
                 "scope": {

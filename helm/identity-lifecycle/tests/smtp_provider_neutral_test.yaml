@@ -261,3 +261,23 @@ tests:
       content:
         name: IDENTITY_LIFECYCLE_AR_SMTP_TLS
         value: starttls
+- it: implicit tls with mode plain is refused, not silently ignored
+  set:
+    accessRequest.smtp.mode: plain
+    accessRequest.smtp.tls: implicit
+  asserts:
+  - failedTemplate:
+      errorPattern: accessRequest\.smtp\.tls is implicit but accessRequest\.smtp\.mode is plain
+- it: starttls (the default) with mode plain is accepted and ignored
+  set:
+    accessRequest.smtp.mode: plain
+    accessRequest.smtp.tls: starttls
+  asserts:
+  - isKind:
+      of: Deployment
+- it: an http token url is refused by the schema (the client secret is posted to it)
+  set:
+    accessRequest.smtp.token.url: http://idp.example.com/oauth2/token
+  asserts:
+  - failedTemplate:
+      errorPattern: token

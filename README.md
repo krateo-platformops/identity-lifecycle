@@ -562,9 +562,9 @@ address. The two halves of the trail are linked: the `AccessRequest` records its
   client secret, read from the mounted Secret on every send).
 - `basic`: SMTP AUTH with `username` (the mailbox when empty) and a password, PLAIN or LOGIN as the
   server offers. Required: `secretRef` (the password).
-- `plain`: no TLS and no authentication, for a test SMTP sink only (`tls` is ignored).
+- `plain`: no TLS and no authentication, for a test SMTP sink only (`tls: starttls`, the default, is ignored; `tls: implicit` is refused, at render and at startup).
 
-`tls` (`xoauth2` and `basic`) is `starttls` (the default, usually port 587) or `implicit` (TLS from the
+`token.url` must be https (the client secret is posted to it): the schema, the render and the controller refuse any other scheme. `tls` (`xoauth2` and `basic`) is `starttls` (the default, usually port 587) or `implicit` (TLS from the
 first byte, usually port 465). Credentials are never sent on a connection that is not encrypted: with
 `starttls` a server that does not offer it is refused before any AUTH. The retired `tenantId` is ignored
 when empty; set with `xoauth2` and no `token.url`, the render refuses and prints the `token.url` and

@@ -212,6 +212,13 @@ func (f *fakeSMTP) serve(c net.Conn) {
 	}
 }
 
+// trust is the TLS config that trusts the test server's certificate (a test CA), never skipping verification.
+func trust(srv *httptest.Server) *tls.Config {
+	pool := x509.NewCertPool()
+	pool.AddCert(srv.Certificate())
+	return &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
+}
+
 const testScope = "https://mail.example.com/.default"
 
 var fixtureSecret = strings.Join([]string{"entra", "client", "secret", "fixture"}, "-")
@@ -226,7 +233,7 @@ func secretFile(t *testing.T) string {
 
 func tokenServer(t *testing.T, code int) (*httptest.Server, *[]string) {
 	var forms []string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = r.ParseForm()
 		forms = append(forms, r.PostForm.Encode())
 		if code != 200 {
@@ -243,7 +250,7 @@ func TestSendXOAUTH2(t *testing.T) {
 	smtpd := newFakeSMTP(t, true)
 	tok, forms := tokenServer(t, 200)
 	c := New(Config{Host: "localhost", Port: smtpd.port(), Mailbox: "noreply@example.com", FromName: "Krateo",
-		ClientID: "app-id", SecretFile: secretFile(t), TokenURL: tok.URL, Scope: testScope,
+		ClientID: "app-id", SecretFile: secretFile(t), TokenURL: tok.URL, TokenTLSConfig: trust(tok), Scope: testScope,
 		TLSConfig: &tls.Config{InsecureSkipVerify: true}}) //nolint:gosec // the test's own self-signed server
 	w, err := c.Send(context.Background(), "ada@example.com", "Confirm your request", Body{Text: "Open https://cmp.example.com/x#t=abc\nThanks"})
 	if err != nil || !w.Sent || w.Code != 250 {
@@ -282,7 +289,7 @@ func TestSendPlainForTheSink(t *testing.T) {
 func TestSendFailures(t *testing.T) {
 	t.Run("token endpoint refuses", func(t *testing.T) {
 		tok, _ := tokenServer(t, 401)
-		c := New(Config{Host: "localhost", Port: 1, Mailbox: "n@example.com", SecretFile: secretFile(t), TokenURL: tok.URL, Scope: testScope})
+		c := New(Config{Host: "localhost", Port: 1, Mailbox: "n@example.com", SecretFile: secretFile(t), TokenURL: tok.URL, TokenTLSConfig: trust(tok), Scope: testScope})
 		_, err := c.Send(context.Background(), "a@example.com", "s", Body{Text: "b"})
 		if e, ok := err.(*Error); !ok || e.Stage != "token" || e.Code != 401 || strings.Contains(err.Error(), fixtureSecret) {
 			t.Fatalf("got %v", err)
@@ -299,7 +306,7 @@ func TestSendFailures(t *testing.T) {
 		smtpd.rejectAuth = true
 		tok, _ := tokenServer(t, 200)
 		c := New(Config{Host: "localhost", Port: smtpd.port(), Mailbox: "n@example.com", SecretFile: secretFile(t),
-			TokenURL: tok.URL, Scope: testScope, TLSConfig: &tls.Config{InsecureSkipVerify: true}}) //nolint:gosec // test server
+			TokenURL: tok.URL, TokenTLSConfig: trust(tok), Scope: testScope, TLSConfig: &tls.Config{InsecureSkipVerify: true}}) //nolint:gosec // test server
 		w, err := c.Send(context.Background(), "a@example.com", "s", Body{Text: "b"})
 		if e, ok := err.(*Error); !ok || e.Stage != "auth" || e.Code != 535 || w.Sent {
 			t.Fatalf("got %v %+v", err, w)
@@ -520,7 +527,7 @@ func TestCredentialsNeverWithoutTLS(t *testing.T) {
 			smtpd.mechs = "PLAIN LOGIN XOAUTH2"
 			tok, forms := tokenServer(t, 200)
 			c := New(Config{Mode: mode, Host: "localhost", Port: smtpd.port(), Mailbox: "n@example.com", ClientID: "app",
-				SecretFile: secretWith(t, fixturePassword), TokenURL: tok.URL, Scope: testScope, TLSConfig: insecure()})
+				SecretFile: secretWith(t, fixturePassword), TokenURL: tok.URL, TokenTLSConfig: trust(tok), Scope: testScope, TLSConfig: insecure()})
 			w, err := c.Send(context.Background(), "a@example.com", "s", Body{Text: "b"})
 			if e, ok := err.(*Error); !ok || e.Stage != "starttls" || w.Sent {
 				t.Fatalf("got %v %+v", err, w)
@@ -553,7 +560,7 @@ func TestSendXOAUTH2ImplicitTLSAndUsername(t *testing.T) {
 	smtpd.implicit = true
 	tok, forms := tokenServer(t, 200)
 	c := New(Config{TLS: TLSImplicit, Host: "localhost", Port: smtpd.port(), Mailbox: "noreply@example.com", Username: "svc-mailer",
-		ClientID: "app-id", SecretFile: secretFile(t), TokenURL: tok.URL, Scope: "api://mail/.default", TLSConfig: insecure()})
+		ClientID: "app-id", SecretFile: secretFile(t), TokenURL: tok.URL, TokenTLSConfig: trust(tok), Scope: "api://mail/.default", TLSConfig: insecure()})
 	if w, err := c.Send(context.Background(), "ada@example.com", "s", Body{Text: "b"}); err != nil || !w.Sent {
 		t.Fatalf("send: %v %+v", err, w)
 	}
@@ -568,20 +575,20 @@ func TestSendXOAUTH2ImplicitTLSAndUsername(t *testing.T) {
 // The token endpoint is the configured one: nothing is derived, and an empty URL or scope never reaches the network.
 func TestTokenEndpointIsTheConfiguredOne(t *testing.T) {
 	var paths []string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		paths = append(paths, r.URL.Path)
 		_, _ = w.Write([]byte(`{"access_token":"t"}`))
 	}))
 	t.Cleanup(srv.Close)
 	smtpd := newFakeSMTP(t, true)
 	c := New(Config{Host: "localhost", Port: smtpd.port(), Mailbox: "n@example.com", ClientID: "a", SecretFile: secretFile(t),
-		TokenURL: srv.URL + "/idp/custom/token", Scope: testScope, TLSConfig: insecure()})
+		TokenURL: srv.URL + "/idp/custom/token", Scope: testScope, TLSConfig: insecure(), TokenTLSConfig: trust(srv)})
 	if _, err := c.Send(context.Background(), "a@example.com", "s", Body{Text: "b"}); err != nil || len(paths) != 1 || paths[0] != "/idp/custom/token" {
 		t.Fatalf("%v %v", err, paths)
 	}
 	for name, cfg := range map[string]Config{
 		"no token url": {Host: "localhost", Port: 1, Mailbox: "n@example.com", SecretFile: secretFile(t), Scope: testScope},
-		"no scope":     {Host: "localhost", Port: 1, Mailbox: "n@example.com", SecretFile: secretFile(t), TokenURL: srv.URL},
+		"no scope":     {Host: "localhost", Port: 1, Mailbox: "n@example.com", SecretFile: secretFile(t), TokenURL: srv.URL, TokenTLSConfig: trust(srv)},
 	} {
 		paths = nil
 		if _, err := New(cfg).Send(context.Background(), "a@example.com", "s", Body{Text: "b"}); err == nil || err.(*Error).Stage != "token" || len(paths) != 0 {
@@ -606,5 +613,34 @@ func TestConfigMissingAndInvalid(t *testing.T) {
 	}
 	if (Config{Mode: "kerberos"}).Invalid() == "" || (Config{TLS: "ssl"}).Invalid() == "" || (Config{Mode: ModeBasic, TLS: TLSImplicit}).Invalid() != "" {
 		t.Fatal("unknown mode or TLS mode must be invalid, known ones valid")
+	}
+}
+
+// The client secret is posted to the token endpoint: an http:// URL is refused before anything is sent, and the config is invalid.
+func TestTokenURLMustBeHTTPS(t *testing.T) {
+	var hit bool
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hit = true }))
+	t.Cleanup(plain.Close)
+	c := New(Config{Host: "localhost", Port: 1, Mailbox: "n@example.com", ClientID: "a", SecretFile: secretFile(t), TokenURL: plain.URL, Scope: testScope})
+	if _, err := c.Send(context.Background(), "a@example.com", "s", Body{Text: "b"}); err == nil || err.(*Error).Stage != "token" || hit {
+		t.Fatalf("an http token URL must be refused before any request: %v hit=%v", err, hit)
+	}
+	if got := (Config{TokenURL: "http://idp.example.com/t"}).Invalid(); !strings.Contains(got, "https") {
+		t.Fatalf("Invalid on an http token URL: %q", got)
+	}
+	if got := (Config{TokenURL: "https://idp.example.com/t"}).Invalid(); got != "" {
+		t.Fatalf("Invalid on an https token URL: %q", got)
+	}
+}
+
+// implicit TLS is never a default: with a mode that has no TLS it is refused, not silently ignored.
+func TestImplicitTLSWithPlainIsInvalid(t *testing.T) {
+	if got := (Config{Mode: ModePlain, TLS: TLSImplicit}).Invalid(); !strings.Contains(got, "implicit") {
+		t.Fatalf("plain with implicit: %q", got)
+	}
+	for _, c := range []Config{{Mode: ModePlain, TLS: TLSStartTLS}, {Mode: ModePlain}, {Mode: ModeBasic, TLS: TLSImplicit}, {Mode: ModeXOAUTH2, TLS: TLSImplicit}} {
+		if got := c.Invalid(); got != "" {
+			t.Fatalf("%+v must be valid: %q", c, got)
+		}
 	}
 }

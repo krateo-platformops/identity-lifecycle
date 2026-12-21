@@ -301,7 +301,7 @@ accessRequest:
   #            mailbox, clientId, token.url, token.scope and secretRef.
   #   basic    SMTP AUTH with username and password (PLAIN or LOGIN as the server offers), over TLS
   #            only. Needs host, mailbox and secretRef (the password).
-  #   plain    no TLS and no auth, for a test SMTP sink only (tls is ignored).
+  #   plain    no TLS and no auth, for a test SMTP sink only (tls: starttls is ignored; tls: implicit is refused).
   # secretRef is a Secret in the release namespace, mounted read-only: the client secret (xoauth2)
   # or the SMTP password (basic). Examples are in the README (basic auth, Microsoft 365).
   smtp:
@@ -317,7 +317,7 @@ accessRequest:
     tenantId: ""
     clientId: ""     # the OAuth2 client (xoauth2)
     token:
-      url: ""        # xoauth2: the OAuth2 client-credentials token endpoint (https://...)
+      url: ""        # xoauth2: the OAuth2 client-credentials token endpoint, https only (the client secret is posted to it)
       scope: ""      # xoauth2: the scope the provider grants SMTP sending under
     secretRef:
       name: keycloak-smtp
