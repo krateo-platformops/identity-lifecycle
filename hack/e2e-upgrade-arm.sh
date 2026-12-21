@@ -277,6 +277,13 @@ accessRequest:
   repeatNotice:
     enabled: false
 EOF
+# The CRM copy is OFF through this arm, as it is on every deployment upgrading from a release (the copy has never been
+# switched on in one): the shared values file switches it on, unreachable, for the fresh arm; the override turns it off.
+cat > "$W/crm-off.yaml" <<EOF
+accessRequest:
+  crm:
+    enabled: false
+EOF
 cat > "$W/repeat-notice-true.yaml" <<EOF
 accessRequest:
   repeatNotice:
@@ -302,8 +309,8 @@ elif grep -qF "accessRequest.group must be the group's full path in the realm" <
 else
   ufail "refused, but not with the explanation: $o"
 fi
-helm upgrade il "$W/identity-lifecycle" -n $KS -f "$W/values.yaml" -f "$W/adopt-values.yaml" -f "$W/group-path.yaml" -f "$W/repeat-notice-false.yaml" --wait --timeout 5m > "$W/up-il.log" 2>&1 \
-  && upass "helm upgrade il ($UPGRADE_FROM -> this tree, the full values file, accessRequest.group /tenants, repeatNotice.enabled false)" || { ufail "helm upgrade il"; cat "$W/up-il.log"; ufatal "the app chart did not upgrade"; }
+helm upgrade il "$W/identity-lifecycle" -n $KS -f "$W/values.yaml" -f "$W/adopt-values.yaml" -f "$W/group-path.yaml" -f "$W/crm-off.yaml" -f "$W/repeat-notice-false.yaml" --wait --timeout 5m > "$W/up-il.log" 2>&1 \
+  && upass "helm upgrade il ($UPGRADE_FROM -> this tree, the full values file, accessRequest.group /tenants, crm.enabled false, repeatNotice.enabled false)" || { ufail "helm upgrade il"; cat "$W/up-il.log"; ufatal "the app chart did not upgrade"; }
 uexpect "$(helm -n $KS list -o json | jq -r '[.[] | select(.name == "il" or .name == "il-crds") | .name + "=" + .status] | sort | join(",")')" "il-crds=deployed,il=deployed" "both releases are deployed"
 uexpect "$(helm -n $KS get values il -o json | jq -r '.accessRequest.repeatNotice.enabled')" false "the release holds accessRequest.repeatNotice.enabled=false (set explicitly)"
 for d in identity-lifecycle-controller identity-lifecycle-intake; do
@@ -566,7 +573,7 @@ waitFor 30 sh -c "! kubectl -n $NS get accessrequestsubmission $CONF_SUB >/dev/n
 step "U8. positive control: the same repeat submission with repeatNotice enabled sends one mail"
 # Upgrade the release again, only repeatNotice flipped (the full values file again). The window is per address
 # and nothing was sent to it while the notice was off, so the first repeat sends.
-helm upgrade il "$W/identity-lifecycle" -n $KS -f "$W/values.yaml" -f "$W/adopt-values.yaml" -f "$W/repeat-notice-true.yaml" --wait --timeout 5m > "$W/up-il2.log" 2>&1 \
+helm upgrade il "$W/identity-lifecycle" -n $KS -f "$W/values.yaml" -f "$W/adopt-values.yaml" -f "$W/crm-off.yaml" -f "$W/repeat-notice-true.yaml" --wait --timeout 5m > "$W/up-il2.log" 2>&1 \
   && upass "helm upgrade il with repeatNotice.enabled true" || { ufail "helm upgrade il (enabled)"; cat "$W/up-il2.log"; }
 intake_up && upass "the intake answers" || ufail "the intake does not answer"
 uexpect "$(repeat_submit $E_PEND)" handled "the same repeat submission, handled by the controller"
