@@ -50,6 +50,8 @@ snap() { # snap <kind> <name> <file>: what an upgrade must not change (the resou
     decidedValue: (.metadata.annotations["access.krateo.io/decided-value"] // ""), phase: (.status.phase // ""),
     statusDecidedBy: (.status.decidedBy // ""), keycloakUserId: (.status.keycloakUserId // ""),
     ready: ((.status.conditions // []) | map(select(.type == "Ready")) | (.[0].reason // "")),
+    generation: (.metadata.generation // 0),
+    statusHubspot: (.status.hubspot // null), statusCrm: (.status.crm // null),
     tokenHash: (.status.tokenHash // "")}' > "$3"
 }
 field() { jq -r ".$2" "$W/snap-$1-before.json"; }
@@ -330,6 +332,16 @@ for f in pend appr rej conf; do
   [ -z "$jd" ] && upass "$f: decision, decided-by/decided-value and the key status fields are unchanged" || { ufail "$f changed across the upgrade"; echo "$jd" | sed 's/^/      /'; }
   echo "      INFO $f resourceVersion before/after: $(jq -r .resourceVersion "$W/snap-$f-before.json") / $(jq -r '.resourceVersion // ""' "$W/snap-$f-after.json") (a new controller's pass may bump it; not asserted)"
 done
+# The copy is off in this arm: no request carries a CRM status before or after, and the CRD serves status.crm, not status.hubspot.
+for f in pend appr rej; do
+  uexpect "$(jq -c '[.statusHubspot, .statusCrm]' "$W/snap-$f-before.json")" "[null,null]" "$f: no status.hubspot and no status.crm on $UPGRADE_FROM, before the upgrade"
+  uexpect "$(jq -c '[.statusHubspot, .statusCrm]' "$W/snap-$f-after.json")" "[null,null]" "$f: no status.hubspot and no status.crm after the upgrade (the copy is off)"
+  uexpect "$(jq -r .generation "$W/snap-$f-after.json")" "$(jq -r .generation "$W/snap-$f-before.json")" "$f: the same generation (the upgrade wrote no spec)"
+  uexpect "$(jq -r .phase "$W/snap-$f-after.json")" "$(jq -r .phase "$W/snap-$f-before.json")" "$f: the same phase ($(jq -r .phase "$W/snap-$f-before.json"))"
+done
+uexpect "$(kubectl get crd $AR_CRD -o json | jq -c '[.spec.versions[].schema.openAPIV3Schema.properties.status.properties | (has("crm")), (has("hubspot"))]' | sort -u | tr -d '\n')" "[true,false]" "the CRD serves status.crm and no status.hubspot"
+errs=$(kubectl -n $KS logs deploy/identity-lifecycle-controller 2>/dev/null | grep -E "$R_PEND|$R_APPR|$R_REJ" | grep -ci -E '"level":"error"|level=error|"severity":"error"')
+uexpect "$errs" 0 "the new controller logged no error line for the three requests"
 uexpect "$(kcusers upgappr)/$(kcuser upgappr)" "1/$UID_KC" "the Approved request's Keycloak user still exists, the same one"
 CRD_AFTER="$W/crds-after.json"; crd_shapes > "$CRD_AFTER"
 uexpect "$(jq -s 'length' "$CRD_AFTER")" 7 "seven identity.krateo.io CRDs after the upgrade"
@@ -369,10 +381,13 @@ named "accessrequests status.audit" $AR_CRD '["properties","status","properties"
   '{"properties":{"decisionRecordedAt":{"format":"date-time","type":"string"},"recordedDecidedAt":{"format":"date-time","type":"string"}},"type":"object"}'
 # accessrequests: the CRM copy's status is status.crm (with its provider and the retention cleanup of the copy), which
 # replaces status.hubspot of the releases under upgrade. The copy has never been switched on in a deployment, so the
-# stored objects carry none; the removed schema is named with its exact prior value (the same in every release up to
-# 0.17.0, the start versions of this matrix).
-named "accessrequests status.hubspot (renamed status.crm)" $AR_CRD '["properties","status","properties","hubspot"]' null \
-  '{"properties":{"access":{"type":"string"},"failures":{"format":"int32","type":"integer"},"formSubmittedAt":{"format":"date-time","type":"string"},"nextAttemptAt":{"format":"date-time","type":"string"},"syncedAt":{"format":"date-time","type":"string"}},"type":"object"}'
+# stored objects carry none; the removed schema is named with its exact prior value. That value differs by start
+# version: the 5-field schema up to 0.17.0, and from 0.18.0 the same plus the retention* fields.
+HS_PRIOR='{"properties":{"access":{"type":"string"},"failures":{"format":"int32","type":"integer"},"formSubmittedAt":{"format":"date-time","type":"string"},"nextAttemptAt":{"format":"date-time","type":"string"},"syncedAt":{"format":"date-time","type":"string"}},"type":"object"}'
+case "$UPGRADE_FROM" in
+  0.18.*) HS_PRIOR='{"properties":{"access":{"type":"string"},"failures":{"format":"int32","type":"integer"},"formSubmittedAt":{"format":"date-time","type":"string"},"nextAttemptAt":{"format":"date-time","type":"string"},"retentionDoneAt":{"format":"date-time","type":"string"},"retentionFailures":{"format":"int32","type":"integer"},"retentionNextAttemptAt":{"format":"date-time","type":"string"},"retentionRecordedAt":{"format":"date-time","type":"string"},"retentionResult":{"enum":["archived","cleared","notfound"],"type":"string"},"syncedAt":{"format":"date-time","type":"string"}},"type":"object"}' ;;
+esac
+named "accessrequests status.hubspot (renamed status.crm)" $AR_CRD '["properties","status","properties","hubspot"]' null "$HS_PRIOR"
 named "accessrequests status.crm" $AR_CRD '["properties","status","properties","crm"]' \
   '{"properties":{"access":{"type":"string"},"copiedAt":{"format":"date-time","type":"string"},"failures":{"format":"int32","type":"integer"},"nextAttemptAt":{"format":"date-time","type":"string"},"provider":{"maxLength":64,"type":"string"},"retentionDoneAt":{"format":"date-time","type":"string"},"retentionFailures":{"format":"int32","type":"integer"},"retentionNextAttemptAt":{"format":"date-time","type":"string"},"retentionRecordedAt":{"format":"date-time","type":"string"},"retentionResult":{"enum":["archived","cleared","notfound"],"type":"string"},"syncedAt":{"format":"date-time","type":"string"}},"type":"object"}'
 # userlifecycles: foreground deletion of a user's bindings; the collision guard on the hashed label form
