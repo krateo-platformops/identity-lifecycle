@@ -161,12 +161,16 @@ urlenc() { jq -rn --arg s "$1" '$s|@uri'; }
 # signin IDP USER: drives a browser-style sign-in through the identity provider IDP with curl; sets SIGNIN.
 SIGNIN=""
 signin() {
-  local idp=$1 user=$2 jar body url loc code act post="" i
+  local idp=$1 user=$2 jar body url loc code act post="" sr="" rs="" i
   jar=$(mktemp); body=$(mktemp)
   url="$KC/realms/$REALM/protocol/openid-connect/auth?client_id=portal&response_type=code&scope=openid&redirect_uri=$(urlenc "$CB")&state=st&kc_idp_hint=$idp"
   SIGNIN="no result after 16 steps"
   for i in $(seq 1 16); do
-    if [ -n "$post" ]; then
+    if [ "$post" = saml ]; then
+      code=$(curl -sS -m 60 -b "$jar" -c "$jar" -o "$body" -D "$body.h" -w '%{http_code}' \
+        --data-urlencode "SAMLResponse=$sr" --data-urlencode "RelayState=$rs" "$url" 2>/dev/null) || true
+      post=""
+    elif [ -n "$post" ]; then
       code=$(curl -sS -m 60 -b "$jar" -c "$jar" -o "$body" -D "$body.h" -w '%{http_code}' \
         --data-urlencode "username=$user" --data-urlencode "password=$PW" --data-urlencode "credentialId=" "$url" 2>/dev/null) || true
       post=""
@@ -187,6 +191,11 @@ signin() {
         if grep -q 'id="kc-form-login"' "$body"; then
           act=$(grep -o 'action="[^"]*"' "$body" | head -1 | sed 's/^action="//; s/"$//; s/&amp;/\&/g')
           url=$act; post=1
+        elif grep -qi 'name="SAMLResponse"' "$body"; then
+          url=$(perl -0ne 'print $1 if /<form[^>]*action="([^"]*)"/i' "$body" | sed 's/&amp;/\&/g')
+          sr=$(perl -0ne 'print $1 if /name="SAMLResponse"\s+value="([^"]*)"/i' "$body" | sed 's/&#x2b;/+/g; s/&#43;/+/g; s/&#x3d;/=/g; s/&#61;/=/g; s/&#x2f;/\//g; s/&amp;/\&/g')
+          rs=$(perl -0ne 'print $1 if /name="RelayState"\s+value="([^"]*)"/i' "$body" | sed 's/&amp;/\&/g')
+          post=saml
         else
           SIGNIN="page (HTTP 200): $(textof "$body")"; break
         fi ;;
@@ -290,6 +299,8 @@ sec_a() {
   scim "$T" GET "/ServiceProviderConfig"; ev "a1 ServiceProviderConfig after the switch" 700
   scim "$T" GET "/Groups?count=1"; ev "a1 list after the switch"
 
+  adm PUT "" '{"realm":"spike","enabled":true,"accessTokenLifespan":3600}'; adm GET ""
+  log "  after a second PUT that does not mention it: scimApiEnabled = $(jq -c '.scimApiEnabled' <<<"$BODY_OUT")   <- an update that omits the field keeps it"
   log "a1b. the switch can also be given at realm creation (what a realm import or the realm chart would carry)"
   local keep=$REALM
   admroot POST "" "$(jq -nc '{realm:"spike2",enabled:true,scimApiEnabled:true}')"; ev "a1b create realm spike2 with scimApiEnabled=true"
@@ -550,6 +561,17 @@ sec_h() {
   adm GET "/groups/$g"; log "  admin view: $(jq -c '{name,description,attributes}' <<<"$BODY_OUT")   <- externalId replaced?"
   adm PUT "/groups/$g" '{"name":"desc-test","attributes":{"owner":["example"]}}'; ev "h2 admin PUT without a description field" 120
   adm GET "/groups/$g"; log "  admin view: $(jq -c '{name,description,attributes}' <<<"$BODY_OUT")   <- description cleared by a PUT that leaves it out?"
+  log "h3. how long can a description be (admin API PUT name+description; length stored is read back)"
+  local n d
+  for n in 255 256 1000 4000 5000 20000; do
+    d=$(head -c "$n" </dev/zero | tr '\0' 'x')
+    adm PUT "/groups/$g" "$(jq -nc --arg d "$d" '{name:"desc-test",description:$d}')"
+    local st=$ST msg; msg=$(printf '%s' "$BODY_OUT" | squash 120)
+    adm GET "/groups/$g"
+    log "    $n characters: PUT HTTP $st ${msg:+($msg)} ; stored length $(jq -r '(.description // "") | length' <<<"$BODY_OUT")"
+  done
+  adm PUT "/groups/$g" '{"name":"desc-test","description":"back to short"}'
+  log "    a description with markup and newlines: $(adm PUT "/groups/$g" '{"name":"desc-test","description":"line one\nline <b>two</b> & more"}'; echo "PUT HTTP $ST") ; read back: $(adm GET "/groups/$g"; jq -c '.description' <<<"$BODY_OUT")"
   adm DELETE "/groups/$g"
 }
 
@@ -646,6 +668,9 @@ sec_d() {
       '{name:"company-to-group",identityProviderAlias:$a,identityProviderMapper:"oidc-advanced-group-idp-mapper",config:{claims:"[{\"key\":\"email\",\"value\":\".*@example\\\\.com\"}]","are.claim.values.regex":"true",group:"/tenants/example-team",syncMode:$y}}')"
     ev "d0 mapper on $alias: email matches .*@example\\.com -> /tenants/example-team" 120
   done
+  agroup all-staff "$TEN"
+  adm POST "/identity-provider/instances/up-imp/mappers" "$(jq -nc '{name:"everyone-to-group",identityProviderAlias:"up-imp",identityProviderMapper:"oidc-hardcoded-group-idp-mapper",config:{group:"/tenants/all-staff",syncMode:"IMPORT"}}')"
+  ev "d0 hardcoded-group mapper on up-imp (every sign-in of that provider, first one only)" 120
   cctok "$FULLC"
   local ca ce cf
   uid_of() { adm GET "/users?username=$1&exact=true"; R=$(jq -r '.[0].id // empty' <<<"$BODY_OUT"); }
@@ -685,6 +710,148 @@ sec_d() {
   scim "$T" DELETE "/Groups/$EX" >/dev/null
 }
 
+# ---------------------------------------------------------------------------------------------- d (SAML)
+sec_d2() {
+  local u gs cs
+  log "d6. the same with a SAML provider 'saml-up' (the upstream realm acts as SAML identity provider), Advanced Attribute to Group -> /tenants/saml-team"
+  local keep=$REALM
+  REALM=$UPSTREAM
+  adm POST /clients "$(jq -nc '{clientId:"spike-sp",protocol:"saml",enabled:true,redirectUris:["http://localhost:8080/realms/spike/broker/saml-up/endpoint"],attributes:{"saml_assertion_consumer_url_post":"http://localhost:8080/realms/spike/broker/saml-up/endpoint","saml.authnstatement":"true","saml.server.signature":"true","saml.client.signature":"false","saml_force_name_id_format":"true","saml_name_id_format":"username","saml.force.post.binding":"true"},protocolMappers:[{name:"email",protocol:"saml",protocolMapper:"saml-user-property-mapper",config:{"user.attribute":"email","attribute.name":"email","friendly.name":"email","attribute.nameformat":"Basic"}},{name:"firstName",protocol:"saml",protocolMapper:"saml-user-property-mapper",config:{"user.attribute":"firstName","attribute.name":"firstName","friendly.name":"firstName","attribute.nameformat":"Basic"}},{name:"lastName",protocol:"saml",protocolMapper:"saml-user-property-mapper",config:{"user.attribute":"lastName","attribute.name":"lastName","friendly.name":"lastName","attribute.nameformat":"Basic"}}]}')"
+  ev "d6 SAML client spike-sp in realm $UPSTREAM" 160
+  for u in corp-s-alice:corp-s-alice@example.com corp-s-bob:corp-s-bob@example.com corp-s-frank:corp-s-frank@other.example; do mkuser "${u%%:*}" "${u#*:}"; done
+  REALM=$keep
+  adm POST /identity-provider/instances "$(jq -nc --arg k "$KC/realms/$UPSTREAM/protocol/saml" \
+    '{alias:"saml-up",providerId:"saml",enabled:true,trustEmail:true,firstBrokerLoginFlowAlias:"first broker login",config:{entityId:"spike-sp",singleSignOnServiceUrl:$k,wantAuthnRequestsSigned:"false",validateSignature:"false",postBindingResponse:"true",postBindingAuthnRequest:"false",nameIDPolicyFormat:"urn:oasis:names:tc:SAML:1.1:nameid-format:unspecified",principalType:"SUBJECT",syncMode:"FORCE"}}')"
+  ev "d6 SAML identity provider saml-up (FORCE)" 160
+  agroup saml-team "$TEN"; gs=$R
+  adm POST "/identity-provider/instances/saml-up/mappers" "$(jq -nc \
+    '{name:"company-to-group",identityProviderAlias:"saml-up",identityProviderMapper:"saml-advanced-group-idp-mapper",config:{attributes:"[{\"key\":\"email\",\"value\":\".*@example\\\\.com\"}]","are.attribute.values.regex":"true",group:"/tenants/saml-team",syncMode:"FORCE"}}')"
+  ev "d6 SAML mapper: attribute email matches .*@example\\.com -> /tenants/saml-team" 160
+  cctok "$FULLC"
+  ismemb() { members_of "$gs"; case ",$R," in *",$1,"*) echo yes ;; *) echo no ;; esac; }
+  uid_of() { adm GET "/users?username=$1&exact=true"; R=$(jq -r '.[0].id // empty' <<<"$BODY_OUT"); }
+  signin saml-up corp-s-alice; log "  sign-in 1 (corp-s-alice): $SIGNIN"; log "  corp-s-alice in /tenants/saml-team: $(ismemb corp-s-alice)"
+  uid_of corp-s-alice; cs=$R
+  scim_remove "$T" "$gs" "$cs"; log "  removed by hand: HTTP $ST"
+  signin saml-up corp-s-alice; log "  sign-in 2: $SIGNIN"; log "  corp-s-alice in the group again: $(ismemb corp-s-alice)   <- FORCE: a removed person comes back"
+  signin saml-up corp-s-frank; log "  corp-s-frank (outside the rule) sign-in 1: $SIGNIN"; uid_of corp-s-frank; cs=$R
+  scim_add "$T" "$gs" "$cs"; log "  added by hand: HTTP $ST ; in the group: $(ismemb corp-s-frank)"
+  signin saml-up corp-s-frank; log "  sign-in 2: $SIGNIN"; log "  corp-s-frank in the group: $(ismemb corp-s-frank)   <- FORCE: a person the rule does not cover is taken out"
+  local logmark; logmark=$(docker logs kc 2>&1 | wc -l)
+  scim "$T" DELETE "/Groups/$gs"; ev "d6 DELETE /tenants/saml-team while the SAML mapper names it" 120
+  signin saml-up corp-s-alice; log "  existing user corp-s-alice via saml-up: $SIGNIN"
+  signin saml-up corp-s-bob; log "  NEW user corp-s-bob via saml-up: $SIGNIN"
+  adm GET "/users?username=corp-s-bob&exact=true"; log "  corp-s-bob exists afterwards: $(jq -r 'length' <<<"$BODY_OUT")"
+  log "  server log lines about the missing group since the delete: $(docker logs kc 2>&1 | tail -n +"$((logmark + 1))" | grep -c 'Unable to find group')"
+  docker logs kc 2>&1 | tail -n +"$((logmark + 1))" | grep 'Unable to find group' | head -2 | cut -c1-260 | sed 's/^/    /'
+}
+
+# ---------------------------------------------------------------------------------------------- d, e (rules listing, users of a provider)
+sec_e2() {
+  cctok "$FULLC"
+  log "d7. the mapper types this server has that put people into groups"
+  admtok; call GET "$KC/admin/serverinfo" "$ADMTOK"
+  log "  $(jq -c '[.. | objects | select(has("id") and ((.id|tostring) | test("group";"i"))) | .id] | unique' <<<"$BODY_OUT")"
+  log "d8. rules as the contract wants them (provider, attribute, value, match, decides), built from the providers and their mappers"
+  adm GET "/identity-provider/instances"
+  local aliases a idp n=0
+  aliases=$(jq -r '.[].alias' <<<"$BODY_OUT")
+  log "  1 call lists the providers: HTTP $ST, $(jq 'length' <<<"$BODY_OUT") providers; one more call per provider lists its mappers"
+  for a in $aliases; do
+    adm GET "/identity-provider/instances/$a"; idp=$BODY_OUT
+    adm GET "/identity-provider/instances/$a/mappers"; n=$((n + 1))
+    jq -c --arg alias "$a" --argjson idp "$idp" '
+      .[] | select(.identityProviderMapper | test("group")) |
+      (.config.syncMode // "INHERIT") as $m | ($idp.config.syncMode // "LEGACY") as $i |
+      {provider: {name: $alias, displayName: ($idp.displayName // "")},
+       mapper: .identityProviderMapper, group: .config.group,
+       match: (if (.identityProviderMapper | test("hardcoded")) then "everyone"
+               elif (.config["are.claim.values.regex"] == "true" or .config["are.attribute.values.regex"] == "true") then "pattern" else "exact" end),
+       conditions: ((.config.claims // .config.attributes // "[]") | fromjson | map({attribute: .key, value: .value})),
+       decides: (($m == "FORCE") or ($m == "INHERIT" and $i == "FORCE")),
+       mapperSyncMode: $m, providerSyncMode: ($idp.config.syncMode // "unset")}' <<<"$BODY_OUT" | sed 's/^/    /'
+  done
+  log "  (decides = the rule is applied at every sign-in: mapper syncMode FORCE, or INHERIT with the provider on FORCE; IMPORT = first sign-in only)"
+  log "e1. which users are linked to a provider, one call"
+  adm GET "/users?idpAlias=up&max=100"; log "  GET /users?idpAlias=up -> HTTP $ST: $(jq -c '[.[].username]|sort' <<<"$BODY_OUT")"
+  adm GET "/users?idpAlias=up-imp&max=100"; log "  GET /users?idpAlias=up-imp -> HTTP $ST: $(jq -c '[.[].username]|sort' <<<"$BODY_OUT")"
+  adm GET "/users?idpAlias=saml-up&max=100"; log "  GET /users?idpAlias=saml-up -> HTTP $ST: $(jq -c '[.[].username]|sort' <<<"$BODY_OUT")"
+  adm GET "/users?idpAlias=up&max=1&briefRepresentation=true"; log "  briefRepresentation keys: $(jq -c '.[0]|keys' <<<"$BODY_OUT")"
+  adm GET "/users/count?idpAlias=up"; log "  GET /users/count?idpAlias=up -> HTTP $ST $(printf '%s' "$BODY_OUT" | squash 80) (a cheap count by provider?)"
+  adm GET "/users?idpAlias=up&idpUserId=nonexistent"; log "  idpUserId filter with an unknown id: HTTP $ST $(jq -c 'length' <<<"$BODY_OUT" 2>/dev/null)"
+  local lu; adm GET "/users?username=corp-alice&exact=true"; lu=$(jq -r '.[0].id' <<<"$BODY_OUT")
+  adm GET "/users/$lu/federated-identity"; log "  one user's links: $(jq -c '[.[]|{identityProvider}]' <<<"$BODY_OUT")"
+}
+
+# ---------------------------------------------------------------------------------------------- one token for both APIs
+sec_aud() {
+  log "k1. one token for SCIM and the admin API: the client $FULLC has the kc-admin-api scope and the SCIM audience mapper"
+  cctok "$FULLC"
+  log "  token claims (no token printed): $(claims_of "$T" | jq -c '{iss, aud, azp, scope, roles: [.resource_access // {} | to_entries[] | {client: .key, roles: .value.roles}]}')"
+  scim "$T" GET "/Groups?count=1&attributes=displayName"; log "  SCIM with it: HTTP $ST"
+  call GET "$KC/admin/realms/$REALM/groups?max=1&briefRepresentation=true" "$T"; log "  admin API with it: HTTP $ST"
+  log "k2. what the kc-admin-api client scope is, and whether a new client gets it by default"
+  adm GET "/client-scopes"
+  log "  realm client scopes named like it: $(jq -c '[.[]|select(.name|test("admin";"i"))|{name,protocol,attributes:(.attributes|{"include.in.token.scope","display.on.consent.screen"}),mappers:[.protocolMappers[]?|{name,protocolMapper,config}]}]' <<<"$BODY_OUT" | squash 900)"
+  adm GET "/default-default-client-scopes"; log "  default scopes of NEW clients: $(jq -c '[.[].name]' <<<"$BODY_OUT")"
+  adm GET "/default-optional-client-scopes"; log "  optional scopes of NEW clients: $(jq -c '[.[].name]' <<<"$BODY_OUT")"
+  log "k3. can the SCIM audience come from a client scope instead of a mapper on every client? (a realm-wide scope with the audience mapper)"
+  adm POST /client-scopes "$(jq -nc --arg a "$SCIMBASE" '{name:"scim-api",protocol:"openid-connect",attributes:{"include.in.token.scope":"true"},protocolMappers:[{name:"scim-audience",protocol:"openid-connect",protocolMapper:"oidc-audience-mapper",config:{"included.custom.audience":$a,"access.token.claim":"true","id.token.claim":"false"}}]}')"
+  ev "k3 create client scope scim-api" 120
+  local sid; adm GET "/client-scopes"; sid=$(jq -r '[.[]|select(.name=="scim-api")][0].id' <<<"$BODY_OUT")
+  WITH_ADMIN_SCOPE=1 mkclient scope-only manage-users
+  # drop the per-client SCIM audience mapper: only the scope gives it
+  adm GET "/clients?clientId=scope-only"; local cu; cu=$(jq -r '.[0].id' <<<"$BODY_OUT")
+  adm GET "/clients/$cu/protocol-mappers/models"; local mid; mid=$(jq -r '[.[]|select(.name=="scim-audience")][0].id' <<<"$BODY_OUT")
+  adm DELETE "/clients/$cu/protocol-mappers/models/$mid"
+  adm PUT "/clients/$cu/default-client-scopes/$sid"
+  cctok scope-only
+  log "  claims: $(claims_of "$T" | jq -c '{aud, scope}')"
+  scim "$T" GET "/Groups?count=1&attributes=displayName"; log "  SCIM with the audience from the scope: HTTP $ST"
+  call GET "$KC/admin/realms/$REALM/groups?max=1&briefRepresentation=true" "$T"; log "  admin API with the same token: HTTP $ST"
+}
+
+# ---------------------------------------------------------------------------------------------- f: least roles for everything
+sec_f2() {
+  log "f2. least roles for everything a service needs. Every client has the kc-admin-api scope and the SCIM audience."
+  log "    columns: SCIM list/create/add/remove/delete ; admin API: read nested, create nested, describe, delete nested ; providers list, mappers list, users by provider"
+  printf '    %-62s %-5s %-6s %-4s %-6s %-6s | %-5s %-6s %-8s %-6s | %-5s %-7s %-6s\n' "roles of realm-management" list create add remove delete read create describe delete idps mappers byidp
+  local n=0 roles
+  for roles in "manage-users" "manage-users view-users query-groups" "manage-users view-identity-providers" "manage-users query-users view-identity-providers" \
+               "manage-users view-users query-groups view-identity-providers" "view-users query-groups view-identity-providers" "view-users view-identity-providers" "view-users"; do
+    n=$((n + 1))
+    # shellcheck disable=SC2086
+    mkclient "f2-$n" $roles
+    final_battery "f2-$n" "$n" "$roles"
+  done
+  log "    (the second row is what the realm chart gives the client today)"
+}
+final_battery() { # CLIENT N LABEL
+  local c=$1 n=$2 label=$3 fx pre sl sc sa sr sd rd cr de dl il ml bi crid fxs
+  agroup "ff-$n" "$TEN"; pre=$R
+  agroup "ffs-$n" ""; fxs=$R
+  cctok "$c"
+  scim "$T" GET "/Groups?count=5&attributes=displayName"; sl=$ST
+  scim "$T" POST "/Groups" "$(jq -nc --arg s "$GROUPSCHEMA" --arg n "ffc-$n" '{schemas:[$s],displayName:$n}')"; sc=$ST; crid=$(jq -r '.id // empty' <<<"$BODY_OUT")
+  scim_add "$T" "$fxs" "$ALICE"; sa=$ST
+  ok || adm PUT "/users/$ALICE/groups/$fxs"
+  scim_remove "$T" "$fxs" "$ALICE"; sr=$ST
+  scim "$T" DELETE "/Groups/$fxs"; sd=$ST
+  call GET "$KC/admin/realms/$REALM/groups/$pre" "$T"; rd=$ST
+  call POST "$KC/admin/realms/$REALM/groups/$TEN/children" "$T" "$(jq -nc --arg n "ffn-$n" '{name:$n}')"; cr=$ST; fx=$(locid)
+  call PUT "$KC/admin/realms/$REALM/groups/$pre" "$T" "$(jq -nc --arg n "ff-$n" '{name:$n,description:"d"}')"; de=$ST
+  call DELETE "$KC/admin/realms/$REALM/groups/$pre" "$T"; dl=$ST
+  call GET "$KC/admin/realms/$REALM/identity-provider/instances" "$T"; il=$ST
+  call GET "$KC/admin/realms/$REALM/identity-provider/instances/up/mappers" "$T"; ml=$ST
+  call GET "$KC/admin/realms/$REALM/users?idpAlias=up&max=5" "$T"; bi=$ST
+  printf '    %-62s %-5s %-6s %-4s %-6s %-6s | %-5s %-6s %-8s %-6s | %-5s %-7s %-6s\n' "$label" "$sl" "$sc" "$sa" "$sr" "$sd" "$rd" "$cr" "$de" "$dl" "$il" "$ml" "$bi"
+  [ "$dl" = 204 ] || adm DELETE "/groups/$pre"
+  [ -z "$crid" ] || adm DELETE "/groups/$crid"
+  [ -z "$fx" ] || adm DELETE "/groups/$fx"
+  [ "$sd" = 204 ] || adm DELETE "/groups/$fxs"
+  adm DELETE "/users/$ALICE/groups/$fxs" >/dev/null 2>&1 || true
+}
+
 # ---------------------------------------------------------------------------------------------- run
 log "SCIM and nested-group spike, $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 start_keycloak || { log "cannot start Keycloak"; exit 1; }
@@ -698,6 +865,10 @@ section "h. description kept across the two APIs" sec_h
 section "e. protected groups" sec_e
 section "f. token claim" sec_f
 section "d. identity-provider mapper and a deleted group" sec_d
+section "d. the same with SAML" sec_d2
+section "d, e. rules listing, users of a provider" sec_e2
+section "k. one token for SCIM and the admin API" sec_aud
+section "f. least roles for everything" sec_f2
 hdr "done"
 [ -z "$FAILED_SECTIONS" ] || { log "sections that stopped early:$FAILED_SECTIONS"; exit 1; }
 log "all sections ran to the end"
