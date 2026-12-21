@@ -585,10 +585,13 @@ check_order() { # check_order <name> <uid> <email> <kind> <body text>
   if [ "$k" != none ]; then tc=$(hs_t "$e" "$k"); [ "$tc" -gt 0 ] && [ "$tc" -le "$ta" ] && pass "$n: HubSpot's $k call ($tc) precedes the cleanup record ($ta)" || fail "$n: $k call $tc, cleanup record $ta"; fi
   [ "$ta" -gt 0 ] && [ "$ta" -le "$td" ] && pass "$n: the cleanup record ($ta) precedes the deletion record ($td)" || fail "$n: cleanup record $ta, deletion record $td"
 }
-check_order hs-new "$UID_NEW" "$(em hs-new)" archive "crm contact archived after retention (hubspot)"
-check_order hs-sub "$UID_SUB" "$(em hs-sub)" clear "crm contact properties cleared after retention (hubspot)"
-check_order hs-pre "$UID_PRE" "$(em hs-pre)" clear "crm contact properties cleared after retention (hubspot)"
-check_order hs-none "$UID_NONE" "$(em hs-none)" none "crm contact not found at retention: nothing to remove (hubspot)"
+check_order hs-new "$UID_NEW" "$(em hs-new)" archive "crm contact archived after retention"
+check_order hs-sub "$UID_SUB" "$(em hs-sub)" clear "crm contact properties cleared after retention"
+check_order hs-pre "$UID_PRE" "$(em hs-pre)" clear "crm contact properties cleared after retention"
+check_order hs-none "$UID_NONE" "$(em hs-none)" none "crm contact not found at retention: nothing to remove"
+expect "$(audit_all | jq -r '[.[] | select(.a["krateo.action"] == "accessrequest.crm_cleanup") | .a["krateo.audit.crm.provider"]] | unique | join(",")')" hubspot "every cleanup record carries krateo.audit.crm.provider=hubspot"
+expect "$(audit_all | jq -r '[.[] | select(.a["krateo.action"] == "crm.request_copy") | .a["krateo.audit.crm.provider"]] | unique | join(",")')" hubspot "every request copy record carries krateo.audit.crm.provider=hubspot"
+expect "$(audit_all | jq '[.[] | select(.a["krateo.audit.crm.provider"] != null and (.a["krateo.action"] | IN("crm.request_copy","crm.outcome_update","accessrequest.crm_cleanup") | not))] | length')" 0 "no other action carries krateo.audit.crm.provider"
 expect "$(audit_all | jq '[.[] | select(.a["krateo.action"] == "accessrequest.crm_cleanup")] | map(.a["krateo.audit.outcome"]) | unique | join(",")' -r)" success "the cleanup records' outcome is success"
 expect "$(audit_all | jq '[.[] | select(.a["krateo.action"] == "accessrequest.crm_cleanup" and (.raw | test("e2e.example.invalid")))] | length')" 0 "no cleanup record carries an email address"
 expect "$(audit_all | jq '[.[] | select(.raw | test("e2e.example.invalid"))] | length')" 0 "no record of the trail carries an email address"
@@ -608,7 +611,7 @@ hs_post fail "{\"email\":\"$(em hs-down)\",\"on\":false}"
 pass "HubSpot answers again for hs-down"
 waitFor 180 gone hs-down && pass "hs-down: once HubSpot answers, it is cleaned up and deleted" || { fail "hs-down still there: $(ar hs-down '{.status}')"; diagnose; }
 expect "$(hs_n "$(em hs-down)" archive)" 1 "hs-down: its contact was archived"
-check_order hs-down "$UID_DOWN" "$(em hs-down)" archive "crm contact archived after retention (hubspot)"
+check_order hs-down "$UID_DOWN" "$(em hs-down)" archive "crm contact archived after retention"
 exists hs-pend && pass "hs-pend (Pending) survived the whole run" || fail "a pending request was deleted"
 
 step "6b. formUsernameProperty=username: the submission carries the username; a kept contact has it cleared, an archived one is archived"
@@ -652,8 +655,8 @@ expect "$(hs_state | jq -r --arg e "$(em hs-us-sub)" '.contacts[$e].props.userna
 hs_props_cleared "$(em hs-us-sub)" && pass "hs-us-sub: its krateo_demo_* properties are CLEARED" || fail "hs-us-sub: krateo_demo_* not cleared"
 expect "$(hs_n "$(em hs-us-new)" archive)" 1 "hs-us-new: its contact was ARCHIVED, once"
 expect "$(hs_n "$(em hs-us-new)" clear)" 0 "hs-us-new: an archived contact gets no clearing write"
-check_order hs-us-sub "$UID_USS" "$(em hs-us-sub)" clear "crm contact properties cleared after retention (hubspot)"
-check_order hs-us-new "$UID_USN" "$(em hs-us-new)" archive "crm contact archived after retention (hubspot)"
+check_order hs-us-sub "$UID_USS" "$(em hs-us-sub)" clear "crm contact properties cleared after retention"
+check_order hs-us-new "$UID_USN" "$(em hs-us-new)" archive "crm contact archived after retention"
 expect "$(audit_all | jq '[.[] | select(.a["krateo.action"] == "accessrequest.crm_cleanup" and (.raw | test("username|krateo_demo_")))] | length')" 0 "no cleanup record names the form's username property or a CRM property (the affected user is the requester's own username, as in every record of the request)"
 
 step "7. the render refuses the CRM copy without its deletion, and renders the token ExternalSecret"

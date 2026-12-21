@@ -1015,9 +1015,9 @@ the controller asks the provider to clean up the copy. HubSpot's cleanup:
 - no contact found: done, with nothing to remove, and the request is **not** blocked.
 
 The result is `status.crm.retentionResult` (`archived`, `cleared`, `notfound`) with `retentionDoneAt`, recorded **before**
-the deletion in its own audit record, `accessrequest.crm_cleanup` (body `crm contact archived after retention (hubspot)`,
-`crm contact properties cleared after retention (hubspot)` or `crm contact not found at retention: nothing to remove (hubspot)`;
-the request by uid only, no email, no username; it is confirmed like the other two, `status.crm.retentionRecordedAt`). If the
+the deletion in its own audit record, `accessrequest.crm_cleanup` (body `crm contact archived after retention`,
+`crm contact properties cleared after retention` or `crm contact not found at retention: nothing to remove`;
+the request by uid only, no email; every CRM record carries the provider in `krateo.audit.crm.provider` (audit v0.23.0; `hubspot`, the same token as `accessRequest.crm.provider`); it is confirmed like the other two, `status.crm.retentionRecordedAt`). If the
 CRM cannot be reached or refuses (a 5xx, a missing or rejected token, the subscription check failing), the request is **kept**
 with `RetentionBlocked` reason `CRMCleanupPending`, a Warning event, and the cleanup is retried on a doubling backoff
 (`status.crm.retentionFailures`, `retentionNextAttemptAt`): the request is never deleted first. Once the copy is cleaned up,
@@ -1325,9 +1325,9 @@ a failed de-provisioning step is what an auditor looks for. Records go out when
 | `membership.join` | create the `KeycloakUserGroupMembership` the KOG joins the user with | `create` | the object (`object_ref`); `cause_ref` the GroupMembership | `membership requested`, `membership request failed` |
 | `membership.leave` | delete that object, which makes the KOG leave the group | `delete` | same | `membership withdrawn`, `membership withdrawal failed` |
 | `accessrequest.decision` | an AccessRequest was approved or rejected (only with `accessRequest.retention.afterDecision`) | `update` | the request (`object_ref`, uid); actor the decider | `access request approved`, `access request rejected` |
-| `crm.request_copy` | a new request is copied into the CRM (only with `accessRequest.crm.enabled`) | `post` | `server.address` the CRM's forms host; `cause_ref` the request | `crm request copied (hubspot)`, `crm request copy failed (hubspot)` |
-| `crm.outcome_update` | the request's outcome (approved, rejected, active) is recorded on the CRM's copy | `patch` | `server.address` the CRM's API; `cause_ref` the request | `crm outcome updated (hubspot)`, `crm outcome update failed (hubspot)` |
-| `accessrequest.crm_cleanup` | the CRM copy of a request is cleaned up at its retention, recorded before the delete (only with `accessRequest.crm.enabled`) | `delete` (archived), `patch` (cleared), `get` (not found) | the request (`object_ref`, uid, no name); `server.address` the CRM's API | `crm contact archived after retention (hubspot)`, `crm contact properties cleared after retention (hubspot)`, `crm contact not found at retention: nothing to remove (hubspot)` |
+| `crm.request_copy` | a new request is copied into the CRM (only with `accessRequest.crm.enabled`) | `post` | `server.address` the CRM's forms host; `cause_ref` the request | `crm request copied`, `crm request copy failed` |
+| `crm.outcome_update` | the request's outcome (approved, rejected, active) is recorded on the CRM's copy | `patch` | `server.address` the CRM's API; `cause_ref` the request | `crm outcome updated`, `crm outcome update failed` |
+| `accessrequest.crm_cleanup` | the CRM copy of a request is cleaned up at its retention, recorded before the delete (only with `accessRequest.crm.enabled`) | `delete` (archived), `patch` (cleared), `get` (not found) | the request (`object_ref`, uid, no name); `server.address` the CRM's API | `crm contact archived after retention`, `crm contact properties cleared after retention`, `crm contact not found at retention: nothing to remove` (and `krateo.audit.crm.provider`) |
 | `accessrequest.retention_delete` | the request's data is deleted after its retention, recorded before the delete | `delete` | the request (`object_ref`, uid) | `access request data deleted after retention` |
 
 - `ClientGrants` / `RevokeClientGrant` → `GET` / `DELETE /admin/realms/{realm}/users/{id}/consents[/{clientId}]`

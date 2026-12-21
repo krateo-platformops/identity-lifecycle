@@ -115,7 +115,7 @@ func TestHubSpotCleanupArchivesAContactOurFormCreated(t *testing.T) {
 	if got, want := strings.Join(h.sink.actions(), ","), auditActionDecision+","+auditActionCRMCleanup+","+auditActionRetentionDelete; got != want {
 		t.Fatalf("records = %s, want %s (the cleanup is recorded before the deletion)", got, want)
 	}
-	if body := h.sink.events[1].Message; body != bodyCRMArchived+" (hubspot)" {
+	if body := h.sink.events[1].Message; body != bodyCRMArchived {
 		t.Fatalf("body = %q", body)
 	}
 }
@@ -198,7 +198,7 @@ func TestHubSpotCleanupContactNotFoundIsDone(t *testing.T) {
 	if got := gw.kinds(); got != "find" {
 		t.Fatalf("calls = %s, want find only", got)
 	}
-	if body := h.sink.events[1].Message; body != bodyCRMNotFound+" (hubspot)" {
+	if body := h.sink.events[1].Message; body != bodyCRMNotFound {
 		t.Fatalf("body = %q", body)
 	}
 }
@@ -474,5 +474,20 @@ func TestCRMResultsAreTheStatusEnum(t *testing.T) {
 	if crm.AccessApproved != accessrequestv1alpha1.CRMAccessApproved || crm.AccessRejected != accessrequestv1alpha1.CRMAccessRejected ||
 		crm.AccessActive != accessrequestv1alpha1.CRMAccessActive {
 		t.Fatal("the access values differ")
+	}
+}
+
+// The cleanup record carries the provider in krateo.audit.crm.provider, and its body names none.
+func TestCRMCleanupRecordCarriesTheProvider(t *testing.T) {
+	cr := newRequest("u")
+	cr.Status.CRM = &accessrequestv1alpha1.CRMStatus{RetentionResult: accessrequestv1alpha1.CRMCleanupCleared}
+	ev := crmCleanupEvent(cr, "hubspot")
+	if ev.Action != audit.ActionAccessRequestCRMCleanup || ev.CRMProvider != "hubspot" || strings.Contains(ev.Message, "hubspot") {
+		t.Fatalf("%+v", ev)
+	}
+	for _, e := range []audit.Event{deletionEvent(cr), decisionEvent(cr)} {
+		if e.CRMProvider != "" {
+			t.Fatalf("%s carries a CRM provider", e.Action)
+		}
 	}
 }

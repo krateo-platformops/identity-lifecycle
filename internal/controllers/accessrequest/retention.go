@@ -58,7 +58,7 @@ const (
 
 	auditActionDecision        = "accessrequest.decision"
 	auditActionRetentionDelete = "accessrequest.retention_delete"
-	auditActionCRMCleanup      = "accessrequest.crm_cleanup"
+	auditActionCRMCleanup      = audit.ActionAccessRequestCRMCleanup
 
 	bodyDecisionApproved                       = "access request approved"
 	bodyDecisionRejected                       = "access request rejected"
@@ -454,7 +454,7 @@ func (r *retention) cleanCRM(ctx context.Context, cr *accessrequestv1alpha1.Acce
 
 // crmCleanupEvent is the record of the cleanup: the controller acts, the request is named by
 // its uid only (never the name, a hash of the email address, and no email); the result is in the
-// body, which names the provider (a closed set), the outcome is success (the cleanup is only
+// body (provider-neutral; the provider is krateo.audit.crm.provider), the outcome is success (the cleanup is only
 // recorded once the CRM answered).
 func crmCleanupEvent(cr *accessrequestv1alpha1.AccessRequest, provider string) audit.Event {
 	ev := requestEvent(cr)
@@ -469,7 +469,7 @@ func crmCleanupEvent(cr *accessrequestv1alpha1.AccessRequest, provider string) a
 	default:
 		ev.Message, ev.Verb, ev.HTTPMethod = bodyCRMNotFound, "get", "GET"
 	}
-	ev.Message += " (" + provider + ")"
+	ev.CRMProvider = provider
 	return ev
 }
 

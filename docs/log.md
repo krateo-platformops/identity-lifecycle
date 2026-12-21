@@ -13,8 +13,8 @@
   is behind it. Names: `status.hubspot` -> `status.crm` (with `provider`; `formSubmittedAt` -> `copiedAt`), condition
   `HubSpotSynced` -> `CRMSynced`, reason `HubSpotCleanupPending` -> `CRMCleanupPending`, audit actions `hubspot.form_submit`
   -> `crm.request_copy`, `hubspot.contact_update` -> `crm.outcome_update`, `accessrequest.hubspot_cleanup` ->
-  `accessrequest.crm_cleanup` (the record body names the provider, e.g. `crm request copied (hubspot)`: audit v0.21.0 has no
-  attribute for it), the controller env `IDENTITY_LIFECYCLE_AR_HUBSPOT_*` -> `IDENTITY_LIFECYCLE_AR_CRM_*` /
+  `accessrequest.crm_cleanup` (each record carries the provider in `krateo.audit.crm.provider`, audit v0.23.0: `hubspot`, the same token as the
+  `provider` value; the bodies are provider-neutral, e.g. `crm request copied`), the controller env `IDENTITY_LIFECYCLE_AR_HUBSPOT_*` -> `IDENTITY_LIFECYCLE_AR_CRM_*` /
   `IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_*`. With the copy off the controller never writes `status.crm` (tested). Unchanged, as the
   HubSpot inbound adapter: the intake's `POST /request-access/api/v1/hubspot` webhook, `accessRequest.intake.hubspotWebhook`,
   `spec.hubspotContactId`. The default render (copy off) is byte-for-byte what it was. The CRD change (`status.hubspot` removed,

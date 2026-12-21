@@ -24,8 +24,8 @@ import (
 const (
 	auditActionCreateUser   = "user.create"
 	auditActionActionsEmail = "user.actions_email"
-	auditActionCRMCopy      = "crm.request_copy"
-	auditActionCRMOutcome   = "crm.outcome_update"
+	auditActionCRMCopy      = audit.ActionCRMRequestCopy
+	auditActionCRMOutcome   = audit.ActionCRMOutcomeUpdate
 	auditActionNameCheck    = "username.check"
 )
 
@@ -77,12 +77,10 @@ func (e *external) emitExternal(ctx context.Context, cr *accessrequestv1alpha1.A
 func (e *external) emitExternalAs(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest, action, verb, address string, w idp.Write, err error, provider string) {
 	outcome, status := auditing.IdPOutcome(w, err)
 	msg := body(action, outcome)
-	if provider != "" {
-		msg += " (" + provider + ")"
-	}
 	gvk := accessrequestv1alpha1.AccessRequestGroupVersionKind
 	e.audit.Emit(ctx, audit.Event{
 		Message:       msg,
+		CRMProvider:   provider,
 		AffectedUser:  cr.Spec.Username,
 		ServerAddress: address,
 		Cause: audit.CauseRef{
@@ -102,9 +100,7 @@ func (e *external) emitExternalAs(ctx context.Context, cr *accessrequestv1alpha1
 	})
 }
 
-// emitCRM records a write sent to the CRM. The provider is named in the closed-set body ("crm request
-// copied (hubspot)"): audit v0.21.0 has no attribute to carry it (crm.provider), so the body, whose
-// provider part is a closed set, says it.
+// emitCRM records a write sent to the CRM, with the provider in krateo.audit.crm.provider.
 func (e *external) emitCRM(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest, action, verb, address string, w idp.Write, err error) {
 	e.emitExternalAs(ctx, cr, action, verb, address, w, err, e.crm.Name())
 }

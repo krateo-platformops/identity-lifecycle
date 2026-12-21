@@ -28,8 +28,8 @@ import (
 
 var allBodies = map[string]bool{
 	bodyUserCreated: true, bodyUserCreateFailed: true,
-	bodyEmailQueued: true, bodyEmailFailed: true, bodyCopied + " (hubspot)": true, bodyCopyFailed + " (hubspot)": true,
-	bodyOutcomeUpdated + " (hubspot)": true, bodyOutcomeFailed + " (hubspot)": true,
+	bodyEmailQueued: true, bodyEmailFailed: true, bodyCopied: true, bodyCopyFailed: true,
+	bodyOutcomeUpdated: true, bodyOutcomeFailed: true,
 	"username check answered": true, "username check failed": true,
 }
 
@@ -122,6 +122,13 @@ func TestAuditEveryWriteOfAnApproval(t *testing.T) {
 			t.Fatalf("%s: got %d success record(s), want 1", c.action, len(got))
 		}
 		assertTarget(t, got[0], c.address, c.method, c.status)
+		wantProv := ""
+		if c.action == auditActionCRMCopy || c.action == auditActionCRMOutcome {
+			wantProv = "hubspot"
+		}
+		if got := at.Attrs(got[0])[audit.KeyCRMProvider]; got != wantProv {
+			t.Errorf("%s: krateo.audit.crm.provider = %q, want %q (only the CRM actions carry it)", c.action, got, wantProv)
+		}
 		if a := at.Attrs(got[0]); a[audit.KeyCauseGeneration] != "3" {
 			t.Errorf("%s: cause_ref generation %q, want the reconciled generation 3", c.action, a[audit.KeyCauseGeneration])
 		}
