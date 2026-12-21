@@ -270,7 +270,9 @@ il_install() { # il_install <smtp host> <caBundle configMap> <what>
   kubectl -n "$KS" rollout status deploy/identity-lifecycle-controller --timeout=180s >/dev/null || { fail "controller rollout"; diagnose; exit 1; }
   # A just-installed CRD's ResourceQuota has no usage until the quota controller's resync (up to 5 minutes): until then every
   # create of that kind is refused with "status unknown for quota" (hack/e2e-acr-kog-absent.sh waits the same way).
-  waitFor 180 quota_ready || { fail "the submissions quota never got usage"; diagnose; exit 1; }
+  local q0; q0=$(date +%s)
+  waitFor 180 quota_ready && pass "quota identity-lifecycle-access-request-submissions has its usage computed ($(( $(date +%s) - q0 ))s after the install)" \
+    || { fail "the submissions quota never got usage"; diagnose; exit 1; }
 }
 mksub() { # mksub <email>: files a submission directly (the intake's create), with the name the controller derives
   local email=$1 name out i
