@@ -18,6 +18,10 @@
 #      adopted by the controller: a GroupMembership each, Member already, unowned, labelled for the leaver, with NO
 #      membership.join record (a membership.join record for a user who joins through a GroupMembership is the positive
 #      control), and the leaver removes them per Keycloak, one of them deactivated BEFORE it was adopted.
+#      Whether the RELEASE UNDER UPGRADE already adopts is decided by what it does (a GroupMembership for a fixture member within
+#      two of its polls, read from its Deployment), never by a list of versions: a release that does not adopt must show none
+#      before the upgrade; one that does must have adopted the members before it, and the upgrade must KEEP those objects
+#      (same UIDs, still Member, no duplicate).
 # Output: UPGRADE PASS / UPGRADE FAIL lines and one SUMMARY FAILS=N; exit 1 on N > 0.
 UFAILS=0; UPASSES=0
 upass() { echo "UPGRADE PASS  $*"; UPASSES=$((UPASSES+1)); }
@@ -149,7 +153,30 @@ for u in upgadopt upgstay upgdeact; do
 done
 kc_in_tenants upgout && ufail "fixture: upgout is in /tenants" || upass "fixture (control): upgout is in no group"
 gms_of() { kubectl -n $NS get groupmembership -l "identity.krateo.io/user=$1" -o name 2>/dev/null | wc -l | tr -d ' '; }
-uexpect "$(gms_of upgadopt)/$(gms_of upgstay)/$(gms_of upgdeact)/$(gms_of upgout)" "0/0/0/0" "none of the four fixtures has a GroupMembership"
+gm_uid() { kubectl -n $NS get groupmembership -l "identity.krateo.io/user=$1" -o json 2>/dev/null | jq -r '[.items[].metadata.uid] | join(",")'; }
+gm_member() { [ "$(kubectl -n $NS get groupmembership -l "identity.krateo.io/user=$1" -o json 2>/dev/null | jq -r '[.items[] | select(.status.phase == "Member")] | length')" = 1 ]; }
+# Does the release under upgrade ADOPT the members of the group by itself? Decided by what it DOES, never by a list of
+# versions: its adoption runs on its own poll interval (read from its Deployment), so a release that adopts shows a
+# GroupMembership for a fixture member within two polls; one that does not shows none in that time (and the later steps
+# would fail if it adopted after all: U2b's assertions are read once the window is over).
+OLD_POLL=$(kubectl -n $KS get deploy identity-lifecycle-controller -o json | jq -r '[.spec.template.spec.containers[0].env[]? | select(.name == "IDENTITY_LIFECYCLE_POLL_INTERVAL") | .value][0] // "3m"')
+case "$OLD_POLL" in *m) OLD_POLL_S=$(( ${OLD_POLL%m} * 60 ));; *s) OLD_POLL_S=${OLD_POLL%s};; *) OLD_POLL_S=180;; esac
+ADOPT_WINDOW=$(( 2 * OLD_POLL_S + 20 ))
+echo "      $UPGRADE_FROM polls every $OLD_POLL: watching $ADOPT_WINDOW s for it to adopt the fixture members"
+OLD_ADOPTS=0
+for _ in $(seq 1 $(( ADOPT_WINDOW / 2 ))); do
+  [ "$(gms_of upgadopt)" -ge 1 ] && { OLD_ADOPTS=1; break; }; sleep 2
+done
+if [ "$OLD_ADOPTS" = 1 ]; then
+  upass "$UPGRADE_FROM adopts the members of the group by itself (observed): the arm proves the upgrade KEEPS its adoptions"
+  both_member() { gm_member upgadopt && gm_member upgstay; }
+  waitFor 60 both_member \
+    && upass "$UPGRADE_FROM: upgadopt and upgstay each have one GroupMembership, Member" || ufail "$UPGRADE_FROM: upgadopt $(gms_of upgadopt), upgstay $(gms_of upgstay) GroupMemberships not all Member"
+  PRE_UID_ADOPT=$(gm_uid upgadopt); PRE_UID_STAY=$(gm_uid upgstay)
+  uexpect "$(gms_of upgout)" 0 "control: upgout, in no group, was not adopted on $UPGRADE_FROM"
+else
+  uexpect "$(gms_of upgadopt)/$(gms_of upgstay)/$(gms_of upgdeact)/$(gms_of upgout)" "0/0/0/0" "$UPGRADE_FROM does not adopt (none seen in $ADOPT_WINDOW s): none of the four fixtures has a GroupMembership"
+fi
 kubectl apply -f - >/dev/null <<YAML
 apiVersion: identity.krateo.io/v1alpha1
 kind: UserLifecycle
@@ -165,7 +192,13 @@ spec:
 YAML
 waitFor 60 sh -c "[ \"\$(kubectl get userlifecycle upgdeact -o jsonpath='{.status.phase}')\" = Deprovisioned ]" \
   && upass "upgdeact is Deactivated and Deprovisioned on $UPGRADE_FROM (it has no GroupMembership to remove)" || ufail "upgdeact phase on $UPGRADE_FROM: $(kubectl get userlifecycle upgdeact -o jsonpath='{.status.phase}')"
-kc_in_tenants upgdeact && upass "upgdeact is still in /tenants (the gap the adoption closes)" || ufail "upgdeact left /tenants on $UPGRADE_FROM"
+if [ "$OLD_ADOPTS" = 1 ]; then
+  # A release that adopts also removes: it may already have adopted upgdeact and removed it. The end state (out of /tenants,
+  # no GroupMembership) is asserted after the upgrade, as for any release; before it nothing is asserted.
+  echo "      INFO upgdeact on $UPGRADE_FROM (adopts): in /tenants now? $(kc_in_tenants upgdeact && echo yes || echo no)"
+else
+  kc_in_tenants upgdeact && upass "upgdeact is still in /tenants (the gap the adoption closes)" || ufail "upgdeact left /tenants on $UPGRADE_FROM"
+fi
 
 step "U2c. the audit sink, and the values the adoption steps need (the audit plane, the identity-provider Secret of the leaver)"
 OTEL_IMAGE=${OTEL_IMAGE:-ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.166.0}
@@ -441,6 +474,11 @@ step "U4b. the members of tenants with no GroupMembership are adopted: Member al
 # KOG's first reconcile is the idempotent PUT and no membership.join is recorded.
 gm_of() { kubectl -n $NS get groupmembership -l "identity.krateo.io/user=$1" -o json 2>/dev/null | jq -r --arg f "$2" '.items[0] | '"$2"; }
 adopted() { [ "$(gms_of $1)" = 1 ] && [ "$(gm_of $1 '.status.phase')" = Member ]; }
+if [ "$OLD_ADOPTS" = 1 ]; then
+  # Already adopted by the old release: the upgrade must KEEP them (same objects, still Member) and add no duplicate.
+  uexpect "$(gm_uid upgadopt)" "$PRE_UID_ADOPT" "upgadopt: the GroupMembership the old release adopted is the same object after the upgrade (same UID, no duplicate)"
+  uexpect "$(gm_uid upgstay)" "$PRE_UID_STAY" "upgstay: the GroupMembership the old release adopted is the same object after the upgrade (same UID, no duplicate)"
+fi
 for u in upgadopt upgstay; do
   waitFor 120 adopted $u && upass "$u: one GroupMembership was adopted for the member, and it is Member" || ufail "$u: GroupMemberships $(gms_of $u), phase $(gm_of $u '.status.phase')"
 done
