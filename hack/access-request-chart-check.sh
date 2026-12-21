@@ -32,7 +32,7 @@ accessRequest:
     hubspot: {portalId: "1", formGuid: g, formsUrl: "https://forms.example.com", processingConsentText: x, tokenSecretRef: {name: hs-token, key: token}}
   authn: {usernameCheckCRDVerified: true}
   confirmation: {linkBaseUrl: "https://cmp.example.com/request-access/confirm"}
-  smtp: {mailbox: noreply@example.com, tenantId: tenant, clientId: app}
+  smtp: {mailbox: noreply@example.com, host: smtp.example.com, clientId: app, token: {url: "https://idp.example.com/oauth2/token", scope: smtp.send}}
   intake:
     enabled: true
     publicBaseUrl: https://cmp.example.com

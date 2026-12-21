@@ -30,8 +30,11 @@ set:
       linkBaseUrl: https://cmp.example.com/request-access/confirm
     smtp:
       mailbox: noreply@example.com
-      tenantId: tenant
+      host: smtp.example.com
       clientId: app
+      token:
+        url: https://idp.example.com/oauth2/token
+        scope: smtp.send
     retention:
       afterDecision: 720h
   extraEnv:
@@ -90,3 +93,12 @@ tests:
   asserts:
   - failedTemplate:
       errorPattern: accessRequest\.hubspot\.enabled is true, but accessRequest\.hubspot was renamed.*accessRequest\.crm\.hubspot
+- it: values from an earlier release have no accessRequest.crm block, and the render treats the copy as off
+  template: templates/deployment.yaml
+  set:
+    accessRequest.crm: null
+  asserts:
+  - isKind:
+      of: Deployment
+  - notExists:
+      path: spec.template.spec.containers[0].env[?(@.name == "IDENTITY_LIFECYCLE_AR_CRM_ENABLED")]

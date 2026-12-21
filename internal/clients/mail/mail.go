@@ -2,13 +2,18 @@
 // own sender (Keycloak can mail only its users, and an unconfirmed requester
 // is not one).
 //
-// Two modes:
-//   - xoauth2 (the default): Microsoft 365 SMTP AUTH XOAUTH2. A
-//     client_credentials token from the Entra app (tenant, client id, the
-//     client secret read from a mounted file on every send), scope
-//     https://outlook.office365.com/.default, then STARTTLS and
-//     AUTH XOAUTH2 base64("user=<mailbox>\x01auth=Bearer <token>\x01\x01").
-//   - plain: no TLS, no AUTH: a test SMTP sink only (Mailpit).
+// The sender is provider-neutral: no host, token endpoint or scope is built
+// in. Three modes:
+//   - xoauth2 (the default): SMTP AUTH XOAUTH2 with the access token of any
+//     OAuth2 client-credentials endpoint (TokenURL, client id, the client
+//     secret read from a mounted file on every send, Scope), over TLS, as
+//     AUTH XOAUTH2 base64("user=<user>\x01auth=Bearer <token>\x01\x01").
+//   - basic: SMTP AUTH with a user and a password (the file), PLAIN or LOGIN
+//     as the server offers, over TLS only: credentials are never sent on a
+//     connection that is not encrypted.
+//   - plain: no TLS, no AUTH: a test SMTP sink only.
+//
+// TLS (xoauth2 and basic) is STARTTLS (the default) or implicit TLS.
 //
 // Nothing the client handles (the token, the link, the address) is logged by
 // it, and its errors carry an SMTP code or a closed literal only.
@@ -19,6 +24,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -41,30 +47,43 @@ import (
 // Modes.
 const (
 	ModeXOAUTH2 = "xoauth2"
+	ModeBasic   = "basic"
 	ModePlain   = "plain"
 )
 
-// DefaultScope is Exchange Online's SMTP scope for client_credentials.
-const DefaultScope = "https://outlook.office365.com/.default"
+// TLS modes of the connection (xoauth2 and basic; plain has none).
+const (
+	TLSStartTLS = "starttls"
+	TLSImplicit = "implicit"
+)
 
 // Config configures the sender.
 type Config struct {
-	Mode string // ModeXOAUTH2 (default) or ModePlain
-	Host string // smtp.office365.com
+	Mode string // ModeXOAUTH2 (default), ModeBasic or ModePlain
+	Host string // required: the SMTP server
 	Port int    // 587
-	// Mailbox is the sending mailbox (the XOAUTH2 user and the From address).
-	Mailbox  string
+	// TLS is TLSStartTLS (default) or TLSImplicit; ignored by ModePlain.
+	TLS string
+	// Mailbox is the sending mailbox (the From address).
+	Mailbox string
+	// Username is the SMTP user (xoauth2 and basic); the mailbox when empty.
+	Username string
 	FromName string
 
-	// XOAUTH2: the Entra app.
-	TenantID         string
-	ClientID         string
-	ClientSecretFile string
-	// TokenURL overrides https://login.microsoftonline.com/<tenant>/oauth2/v2.0/token (tests).
+	// ClientID is the OAuth2 client (xoauth2).
+	ClientID string
+	// SecretFile holds the secret, read on every send: the OAuth2 client
+	// secret (xoauth2) or the SMTP password (basic).
+	SecretFile string
+	// TokenURL and Scope are the OAuth2 client-credentials endpoint and scope
+	// (xoauth2): both required, nothing is derived.
 	TokenURL string
 	Scope    string
-	// TLSConfig overrides the STARTTLS config (tests).
-	TLSConfig *tls.Config
+	// CAFile is a PEM bundle of private CAs, trusted IN ADDITION to the system roots for the SMTP
+	// connection and for the token endpoint, and re-read on every send (a rotated bundle is
+	// followed with no restart). Verification is never skipped: with no bundle the system roots
+	// alone are used.
+	CAFile string
 
 	Timeout time.Duration
 }
@@ -102,8 +121,7 @@ type Sender interface {
 
 // A Client is the Sender over SMTP.
 type Client struct {
-	cfg  Config
-	http *http.Client
+	cfg Config
 }
 
 var _ Sender = (*Client)(nil)
@@ -116,13 +134,70 @@ func New(cfg Config) *Client {
 	if cfg.Port == 0 {
 		cfg.Port = 587
 	}
-	if cfg.Scope == "" {
-		cfg.Scope = DefaultScope
+	if cfg.TLS == "" {
+		cfg.TLS = TLSStartTLS
+	}
+	if cfg.Username == "" {
+		cfg.Username = cfg.Mailbox
 	}
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = 30 * time.Second
 	}
-	return &Client{cfg: cfg, http: &http.Client{Timeout: cfg.Timeout}}
+	return &Client{cfg: cfg}
+}
+
+// Missing names the settings the mode requires that are empty (the
+// IDENTITY_LIFECYCLE_AR_ names without their prefix, as the controller's env
+// check reports them); empty for a complete configuration.
+func (c Config) Missing() []string {
+	var m []string
+	for _, r := range []struct{ key, val string }{{"SMTP_HOST", c.Host}, {"SMTP_MAILBOX", c.Mailbox}} {
+		if r.val == "" {
+			m = append(m, r.key)
+		}
+	}
+	switch c.Mode {
+	case "", ModeXOAUTH2:
+		for _, r := range []struct{ key, val string }{{"SMTP_CLIENT_ID", c.ClientID}, {"SMTP_SECRET_FILE", c.SecretFile},
+			{"SMTP_TOKEN_URL", c.TokenURL}, {"SMTP_TOKEN_SCOPE", c.Scope}} {
+			if r.val == "" {
+				m = append(m, r.key)
+			}
+		}
+	case ModeBasic:
+		if c.SecretFile == "" {
+			m = append(m, "SMTP_SECRET_FILE")
+		}
+	}
+	return m
+}
+
+// Invalid is "" for a known mode and TLS mode, else what is wrong.
+func (c Config) Invalid() string {
+	switch c.Mode {
+	case "", ModeXOAUTH2, ModeBasic, ModePlain:
+	default:
+		return fmt.Sprintf("SMTP_MODE must be %s, %s or %s", ModeXOAUTH2, ModeBasic, ModePlain)
+	}
+	switch c.TLS {
+	case "", TLSStartTLS, TLSImplicit:
+	default:
+		return fmt.Sprintf("SMTP_TLS must be %s or %s", TLSStartTLS, TLSImplicit)
+	}
+	// implicit TLS is never a default: asking for it with a mode that has no TLS would silently send in clear.
+	if c.Mode == ModePlain && c.TLS == TLSImplicit {
+		return "SMTP_TLS is implicit but SMTP_MODE is plain, which has no TLS: use xoauth2 or basic, or drop SMTP_TLS"
+	}
+	// A CA bundle only means something for a mode that has TLS: with plain it would be ignored, and the
+	// operator who set it believes the connection is verified when it is not.
+	if c.Mode == ModePlain && c.CAFile != "" {
+		return "SMTP_CA_FILE is set but SMTP_MODE is plain, which has no TLS: use xoauth2 or basic, or drop SMTP_CA_FILE"
+	}
+	// The client secret is posted to the token endpoint: only over https.
+	if c.TokenURL != "" && !strings.HasPrefix(c.TokenURL, "https://") {
+		return "SMTP_TOKEN_URL must be an https:// URL (the client secret is posted to it)"
+	}
+	return ""
 }
 
 // Address implements Sender.
@@ -144,15 +219,31 @@ func (e *Error) Error() string {
 // Send implements Sender.
 func (c *Client) Send(ctx context.Context, to, subject string, body Body) (Write, error) {
 	var auth smtp.Auth
-	if c.cfg.Mode == ModeXOAUTH2 {
+	switch c.cfg.Mode {
+	case ModeXOAUTH2:
 		tok, err := c.token(ctx)
 		if err != nil {
 			return Write{}, err
 		}
-		auth = xoauth2{user: c.cfg.Mailbox, token: tok}
+		auth = xoauth2{user: c.cfg.Username, token: tok}
+	case ModeBasic:
+		pw, err := c.secret()
+		if err != nil {
+			return Write{}, &Error{Stage: "auth"}
+		}
+		auth = &basicAuth{user: c.cfg.Username, password: pw}
 	}
 	ctx, cancel := context.WithTimeout(ctx, c.cfg.Timeout)
 	defer cancel()
+	secure := c.cfg.Mode != ModePlain
+	var tc *tls.Config
+	if secure {
+		roots, err := c.roots()
+		if err != nil {
+			return Write{}, &Error{Stage: "starttls"}
+		}
+		tc = &tls.Config{ServerName: c.cfg.Host, RootCAs: roots, MinVersion: tls.VersionTLS12}
+	}
 	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", c.Address())
 	if err != nil {
 		return Write{}, &Error{Stage: "connect"}
@@ -160,19 +251,25 @@ func (c *Client) Send(ctx context.Context, to, subject string, body Body) (Write
 	if dl, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(dl)
 	}
+	if secure && c.cfg.TLS == TLSImplicit {
+		tconn := tls.Client(conn, tc)
+		if err := tconn.HandshakeContext(ctx); err != nil {
+			conn.Close()
+			return Write{}, &Error{Stage: "starttls"}
+		}
+		conn = tconn
+	}
 	sc, err := smtp.NewClient(conn, c.cfg.Host)
 	if err != nil {
 		conn.Close()
 		return Write{}, &Error{Stage: "connect", Code: code(err)}
 	}
 	defer sc.Close()
-	if c.cfg.Mode == ModeXOAUTH2 {
-		tc := c.cfg.TLSConfig
-		if tc == nil {
-			tc = &tls.Config{ServerName: c.cfg.Host, MinVersion: tls.VersionTLS12}
-		}
-		if err := sc.StartTLS(tc); err != nil {
-			return Write{}, &Error{Stage: "starttls", Code: code(err)}
+	if secure {
+		if c.cfg.TLS != TLSImplicit {
+			if err := sc.StartTLS(tc); err != nil {
+				return Write{}, &Error{Stage: "starttls", Code: code(err)}
+			}
 		}
 		if err := sc.Auth(auth); err != nil {
 			return Write{}, &Error{Stage: "auth", Code: code(err)}
@@ -286,28 +383,72 @@ func crlf(s string) string {
 	return strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\n", "\r\n")
 }
 
+// roots is the system roots plus the CA bundle file (read now: a rotated bundle is followed). A bundle that is
+// unreadable or holds no certificate is an error, never a silent fallback to the system roots alone.
+func (c *Client) roots() (*x509.CertPool, error) {
+	pool, err := x509.SystemCertPool()
+	if err != nil || pool == nil {
+		pool = x509.NewCertPool()
+	}
+	if c.cfg.CAFile == "" {
+		return pool, nil
+	}
+	pem, err := os.ReadFile(c.cfg.CAFile)
+	if err != nil || !pool.AppendCertsFromPEM(bytes.TrimSpace(pem)) {
+		return nil, errors.New("mail: CA bundle unusable")
+	}
+	return pool, nil
+}
+
+// secret is the secret file's content (read on every send, never logged).
+func (c *Client) secret() (string, error) {
+	raw, err := os.ReadFile(c.cfg.SecretFile)
+	// Only the line ending a file editor or `echo` leaves is removed: a password may begin or end with a space.
+	val := string(bytes.TrimRight(raw, "\r\n"))
+	if err != nil || len(bytes.TrimSpace(raw)) == 0 {
+		return "", errors.New("mail: no secret")
+	}
+	return val, nil
+}
+
+// tokenTransport is the default transport (so HTTPS_PROXY and NO_PROXY are honoured, as in every other client of the
+// controller) with only the trust changed: the system roots plus the configured bundle, TLS 1.2 or later.
+func tokenTransport(roots *x509.CertPool) *http.Transport {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+	return tr
+}
+
 // token is the client_credentials access token for SMTP.
 func (c *Client) token(ctx context.Context) (string, error) {
-	secret, err := os.ReadFile(c.cfg.ClientSecretFile)
-	if err != nil || len(bytes.TrimSpace(secret)) == 0 {
+	secret, err := c.secret()
+	if err != nil || c.cfg.TokenURL == "" || c.cfg.Scope == "" || !strings.HasPrefix(c.cfg.TokenURL, "https://") {
 		return "", &Error{Stage: "token"}
-	}
-	uri := c.cfg.TokenURL
-	if uri == "" {
-		uri = "https://login.microsoftonline.com/" + url.PathEscape(c.cfg.TenantID) + "/oauth2/v2.0/token"
 	}
 	form := url.Values{
 		"grant_type":    {"client_credentials"},
 		"client_id":     {c.cfg.ClientID},
-		"client_secret": {string(bytes.TrimSpace(secret))},
+		"client_secret": {secret},
 		"scope":         {c.cfg.Scope},
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, uri, strings.NewReader(form.Encode()))
+	roots, err := c.roots()
+	if err != nil {
+		return "", &Error{Stage: "token"}
+	}
+	hc := &http.Client{
+		Timeout:   c.cfg.Timeout,
+		Transport: tokenTransport(roots),
+		// A token endpoint never redirects: Go would re-send the POST body, the client secret, to the new address (possibly
+		// over http) on a 307 or 308. A 3xx is a token-stage error carrying its code.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	defer hc.CloseIdleConnections()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.TokenURL, strings.NewReader(form.Encode()))
 	if err != nil {
 		return "", &Error{Stage: "token"}
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	res, err := c.http.Do(req)
+	res, err := hc.Do(req)
 	if err != nil {
 		return "", &Error{Stage: "token"}
 	}
@@ -342,6 +483,52 @@ func (a xoauth2) Next(_ []byte, more bool) ([]byte, error) {
 		return []byte{}, nil
 	}
 	return nil, nil
+}
+
+// basicAuth is SMTP AUTH with a user and a password: PLAIN, or LOGIN when the
+// server offers no PLAIN (chosen from the AUTH extension). It refuses to start
+// on a connection that is not encrypted, whatever the host: the password never
+// goes out in clear.
+type basicAuth struct {
+	user, password string
+	login          bool
+	step           int
+}
+
+func (a *basicAuth) Start(info *smtp.ServerInfo) (string, []byte, error) {
+	if !info.TLS {
+		return "", nil, errors.New("mail: basic auth needs TLS")
+	}
+	offered := map[string]bool{}
+	for _, m := range info.Auth {
+		offered[strings.ToUpper(m)] = true
+	}
+	switch {
+	case offered["PLAIN"]:
+		return "PLAIN", []byte("\x00" + a.user + "\x00" + a.password), nil
+	case offered["LOGIN"]:
+		a.login = true
+		return "LOGIN", nil, nil
+	}
+	return "", nil, errors.New("mail: the server offers neither AUTH PLAIN nor LOGIN")
+}
+
+func (a *basicAuth) Next(_ []byte, more bool) ([]byte, error) {
+	if !more {
+		return nil, nil
+	}
+	if !a.login {
+		return nil, errors.New("mail: unexpected server challenge")
+	}
+	switch a.step {
+	case 0:
+		a.step++
+		return []byte(a.user), nil
+	case 1:
+		a.step++
+		return []byte(a.password), nil
+	}
+	return nil, errors.New("mail: unexpected server challenge")
 }
 
 // code is the SMTP reply code an error carries (0 when none).

@@ -68,8 +68,10 @@ func render(t *testing.T) policy {
 		"--set", "accessRequest.keycloak.clientSecretRef.key=secret",
 		"--set", "accessRequest.confirmation.linkBaseUrl=https://cmp.example.com/request-access/confirm",
 		"--set", "accessRequest.smtp.mailbox=noreply@example.com",
-		"--set", "accessRequest.smtp.tenantId=tenant",
+		"--set", "accessRequest.smtp.host=smtp.example.com",
 		"--set", "accessRequest.smtp.clientId=app",
+		"--set", "accessRequest.smtp.token.url=https://idp.example.com/oauth2/token",
+		"--set", "accessRequest.smtp.token.scope=smtp.send",
 		"--set", "accessRequest.deciders.groups={admins}",
 	).CombinedOutput()
 	if err != nil {

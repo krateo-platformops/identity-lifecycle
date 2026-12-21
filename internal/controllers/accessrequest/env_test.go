@@ -16,7 +16,7 @@ func TestAccessRequestOptions(t *testing.T) {
 	t.Setenv(arEnv+"ENABLED", "true")
 	_, err := OptionsFromEnv()
 	for _, k := range []string{"KEYCLOAK_URL", "KEYCLOAK_ISSUER", "KEYCLOAK_SECRET_FILE", "AUTHN_URL", "AUTHN_TOKEN_FILE", "CONFIRM_LINK_BASE_URL",
-		"SMTP_HOST", "SMTP_MAILBOX", "SMTP_TENANT_ID", "SMTP_CLIENT_ID", "SMTP_CLIENT_SECRET_FILE"} {
+		"SMTP_HOST", "SMTP_MAILBOX", "SMTP_CLIENT_ID", "SMTP_SECRET_FILE", "SMTP_TOKEN_URL", "SMTP_TOKEN_SCOPE"} {
 		if err == nil || !strings.Contains(err.Error(), arEnv+k) {
 			t.Fatalf("enabled without settings: want an error naming %s, got %v", k, err)
 		}
@@ -26,8 +26,9 @@ func TestAccessRequestOptions(t *testing.T) {
 		"KEYCLOAK_SECRET_FILE": "/var/run/secrets/keycloak/clientSecret",
 		"AUTHN_URL":            "http://authn-internal.krateo-system.svc:8090", "AUTHN_TOKEN_FILE": "/var/run/secrets/authn/token",
 		"CONFIRM_LINK_BASE_URL": "https://cmp.example.com/request-access/confirm",
-		"SMTP_HOST":             "smtp.office365.com", "SMTP_MAILBOX": "noreply@example.com",
-		"SMTP_TENANT_ID": "t", "SMTP_CLIENT_ID": "a", "SMTP_CLIENT_SECRET_FILE": "/var/run/secrets/smtp/clientSecret",
+		"SMTP_HOST":             "smtp.example.com", "SMTP_MAILBOX": "noreply@example.com",
+		"SMTP_CLIENT_ID": "a", "SMTP_SECRET_FILE": "/var/run/secrets/smtp/secret",
+		"SMTP_TOKEN_URL": "https://idp.example.com/oauth2/token", "SMTP_TOKEN_SCOPE": "smtp.send",
 	} {
 		t.Setenv(arEnv+k, v)
 	}
@@ -44,10 +45,57 @@ func TestAccessRequestOptions(t *testing.T) {
 		t.Fatalf("defaults: %+v", o)
 	}
 
+	if o.Confirmation.Mail.TLS != mail.TLSStartTLS {
+		t.Fatalf("TLS defaults to starttls: %q", o.Confirmation.Mail.TLS)
+	}
+	// xoauth2 without its token endpoint or scope is a startup error naming each.
+	t.Setenv(arEnv+"SMTP_TOKEN_URL", "")
+	t.Setenv(arEnv+"SMTP_TOKEN_SCOPE", "")
+	if _, err := OptionsFromEnv(); err == nil || !strings.Contains(err.Error(), arEnv+"SMTP_TOKEN_URL") || !strings.Contains(err.Error(), arEnv+"SMTP_TOKEN_SCOPE") {
+		t.Fatalf("xoauth2 without token url and scope: got %v", err)
+	}
+	t.Setenv(arEnv+"SMTP_TOKEN_SCOPE", "smtp.send")
+	t.Setenv(arEnv+"SMTP_TOKEN_URL", "http://idp.example.com/oauth2/token")
+	if _, err := OptionsFromEnv(); err == nil || !strings.Contains(err.Error(), "SMTP_TOKEN_URL must be an https://") {
+		t.Fatalf("an http token URL is a startup error: got %v", err)
+	}
+	t.Setenv(arEnv+"SMTP_TOKEN_URL", "https://idp.example.com/oauth2/token")
 	t.Setenv(arEnv+"SMTP_MODE", "plain")
-	t.Setenv(arEnv+"SMTP_TENANT_ID", "")
+	t.Setenv(arEnv+"SMTP_TLS", "implicit")
+	if _, err := OptionsFromEnv(); err == nil || !strings.Contains(err.Error(), "SMTP_TLS is implicit but SMTP_MODE is plain") {
+		t.Fatalf("implicit TLS with plain is a startup error: got %v", err)
+	}
+	t.Setenv(arEnv+"SMTP_TLS", "starttls")
+	t.Setenv(arEnv+"SMTP_MODE", "basic")
+	t.Setenv(arEnv+"SMTP_CLIENT_ID", "")
 	if _, err := OptionsFromEnv(); err != nil {
-		t.Fatalf("plain mode needs no Entra app: %v", err)
+		t.Fatalf("basic mode needs a host, a mailbox and a password file only: %v", err)
+	}
+	t.Setenv(arEnv+"SMTP_SECRET_FILE", "")
+	if _, err := OptionsFromEnv(); err == nil || !strings.Contains(err.Error(), arEnv+"SMTP_SECRET_FILE") {
+		t.Fatalf("basic without a password file: got %v", err)
+	}
+	t.Setenv(arEnv+"SMTP_SECRET_FILE", "/var/run/secrets/smtp/secret")
+	t.Setenv(arEnv+"SMTP_TLS", "ssl")
+	if _, err := OptionsFromEnv(); err == nil || !strings.Contains(err.Error(), "SMTP_TLS") {
+		t.Fatalf("an unknown TLS mode: got %v", err)
+	}
+	t.Setenv(arEnv+"SMTP_TLS", "implicit")
+	if o, err := OptionsFromEnv(); err != nil || o.Confirmation.Mail.TLS != mail.TLSImplicit {
+		t.Fatalf("implicit TLS: %v", err)
+	}
+	t.Setenv(arEnv+"SMTP_CA_FILE", "/etc/identity-lifecycle/smtp-ca/ca.crt")
+	if o, err := OptionsFromEnv(); err != nil || o.Confirmation.Mail.CAFile == "" {
+		t.Fatalf("a CA bundle with basic: %v", err)
+	}
+	t.Setenv(arEnv+"SMTP_TLS", "starttls")
+	t.Setenv(arEnv+"SMTP_MODE", "plain")
+	if _, err := OptionsFromEnv(); err == nil || !strings.Contains(err.Error(), "SMTP_CA_FILE is set but SMTP_MODE is plain") {
+		t.Fatalf("a CA bundle with plain is a startup error: got %v", err)
+	}
+	t.Setenv(arEnv+"SMTP_CA_FILE", "")
+	if _, err := OptionsFromEnv(); err != nil {
+		t.Fatalf("plain mode needs no credentials: %v", err)
 	}
 	t.Setenv(arEnv+"SMTP_MODE", "starttls-please")
 	if _, err := OptionsFromEnv(); err == nil || !strings.Contains(err.Error(), "SMTP_MODE") {

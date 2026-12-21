@@ -15,7 +15,7 @@ is refused on purpose.
 SELF-TESTS (the gate must be able to fail): a template that refuses a key an earlier release ships as a default
 must fail the render; a missing tag must be an error, not an empty pass.
 """
-import shutil, subprocess, sys, tempfile
+import re, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
 CHART = "helm/identity-lifecycle"
@@ -32,9 +32,11 @@ ACCESS_REQUEST_SETS = [
     "accessRequest.keycloak.clientSecretRef.name=kc",
     "accessRequest.keycloak.clientSecretRef.key=secret",
     "accessRequest.confirmation.linkBaseUrl=https://cmp.example.com/request-access/confirm",
+    "accessRequest.smtp.host=smtp.example.com",
     "accessRequest.smtp.mailbox=noreply@example.com",
-    "accessRequest.smtp.tenantId=tenant",
     "accessRequest.smtp.clientId=app",
+    "accessRequest.smtp.token.url=https://idp.example.com/oauth2/token",
+    "accessRequest.smtp.token.scope=smtp.send",
 ]
 # The same, with the optional blocks that read more of the values switched on: the public intake (its own Deployment, route
 # and NetworkPolicy) and retention (which needs the audit plane env). Each is read only when on, so each is an arm.
@@ -73,14 +75,14 @@ def render(values_text, extra_template=None, sets=()):
         if extra_template:
             (dst / "templates" / "zz-selftest.yaml").write_text(extra_template)
         p = subprocess.run(["helm", "template", "r", str(dst), "-n", "krateo-system", *REQUIRED, *[a for s in sets for a in (("--set-string", s[4:]) if s.startswith("str:") else ("--set", s))]], capture_output=True, text=True)
-        return p.returncode, p.stderr
+        return p.returncode, p.stderr, p.stdout
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
 
 def main():
     tags = release_tags(FIRST_TAG)
-    rc, err = render(None)
+    rc, err, _ = render(None)
     if rc != 0:
         sys.exit(f"::error::{CHART} does not render with its own defaults: {err.strip()[-300:]}")
     # Self-test: refusing a key that a release ships as a default (accessRequest.hubspot, present since before 0.13.0)
@@ -100,13 +102,18 @@ def main():
         if old.returncode != 0:
             errors.append(f"cannot read values.yaml at tag {tag}: {old.stderr.strip()[:200]}")
             continue
-        rc, err = render(old.stdout)
+        rc, err, _ = render(old.stdout)
         if rc != 0:
             errors.append(f"the chart does not render under {tag}'s values.yaml: {err.strip()[-300:]}")
         for arm, sets in ARMS.items():
-            rc, err = render(old.stdout, None, sets)
+            rc, err, out = render(old.stdout, None, sets)
             if rc != 0:
                 errors.append(f"the chart does not render with {arm} under {tag}'s values.yaml: {err.strip()[-300:]}")
+            else:
+                # A key an old values.yaml lacks must not reach the controller as an empty value: the SMTP env is all non-empty.
+                empty = re.findall(r"name: (IDENTITY_LIFECYCLE_AR_SMTP_\w+)\n\s+value:[ ]*(?:\"\")?[ ]*\n", out)
+                if empty:
+                    errors.append(f"with {arm} under {tag}'s values.yaml these render an empty value: {', '.join(empty)}")
     for e in errors:
         print(f"::error::{e}")
     if errors:

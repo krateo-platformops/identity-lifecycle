@@ -505,8 +505,9 @@ func setARTestEnv(t *testing.T) {
 		"KEYCLOAK_SECRET_FILE": "/var/run/secrets/keycloak/clientSecret",
 		"AUTHN_URL":            "http://authn-internal.krateo-system.svc:8090", "AUTHN_TOKEN_FILE": "/var/run/secrets/authn/token",
 		"CONFIRM_LINK_BASE_URL": "https://cmp.example.com/request-access/confirm",
-		"SMTP_HOST":             "smtp.office365.com", "SMTP_MAILBOX": "noreply@example.com",
-		"SMTP_TENANT_ID": "t", "SMTP_CLIENT_ID": "a", "SMTP_CLIENT_SECRET_FILE": "/var/run/secrets/smtp/clientSecret",
+		"SMTP_HOST":             "smtp.example.com", "SMTP_MAILBOX": "noreply@example.com",
+		"SMTP_CLIENT_ID": "a", "SMTP_SECRET_FILE": "/var/run/secrets/smtp/secret",
+		"SMTP_TOKEN_URL": "https://idp.example.com/oauth2/token", "SMTP_TOKEN_SCOPE": "smtp.send",
 	} {
 		t.Setenv(arEnv+k, v)
 	}

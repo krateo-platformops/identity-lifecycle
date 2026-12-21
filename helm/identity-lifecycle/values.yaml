@@ -294,17 +294,40 @@ accessRequest:
   # CRMCleanupPending) and the cleanup retried on a doubling backoff.
   retention:
     afterDecision: ""
-  # The controller's mail sender for the confirmation. xoauth2: Microsoft 365 SMTP AUTH XOAUTH2
-  # (an Entra app's client_credentials token; its client secret is a Secret in the release
-  # namespace, mounted read-only). plain: no TLS and no auth, for a test SMTP sink only.
+  # The controller's mail sender for the confirmation, for any SMTP provider: nothing here
+  # defaults to a provider's value. mode:
+  #   xoauth2  SMTP AUTH XOAUTH2 with the token of any OAuth2 client-credentials endpoint
+  #            (token.url, token.scope, clientId; the client secret is secretRef). Needs host,
+  #            mailbox, clientId, token.url, token.scope and secretRef.
+  #   basic    SMTP AUTH with username and password (PLAIN or LOGIN as the server offers), over TLS
+  #            only. Needs host, mailbox and secretRef (the password).
+  #   plain    no TLS and no auth, for a test SMTP sink only (tls: starttls is ignored; tls: implicit is refused).
+  # secretRef is a Secret in the release namespace, mounted read-only: the client secret (xoauth2)
+  # or the SMTP password (basic). Examples are in the README (basic auth, Microsoft 365).
   smtp:
     mode: xoauth2
-    host: smtp.office365.com
+    host: ""         # required with accessRequest.enabled: the SMTP server
     port: 587
-    mailbox: ""
+    tls: starttls    # starttls | implicit (xoauth2 and basic)
+    mailbox: ""      # the From address
+    username: ""     # the SMTP user (xoauth2 and basic); empty = mailbox
     fromName: Krateo
+    # Retired: the Microsoft 365 token URL was derived from it. Empty is accepted and ignored; set with
+    # xoauth2 and no token.url, the render refuses and says which token.url and token.scope replace it.
     tenantId: ""
-    clientId: ""
+    clientId: ""     # the OAuth2 client (xoauth2)
+    token:
+      url: ""        # xoauth2: the OAuth2 client-credentials token endpoint, https only (the client secret is posted to it)
+      scope: ""      # xoauth2: the scope the provider grants SMTP sending under
+    # A private CA for the SMTP server and the token endpoint (an internal relay or identity provider),
+    # trusted IN ADDITION to the system roots (authn's caBundle trusts only its CA; here one bundle
+    # serves two endpoints that may have different issuers). Name the ConfigMap key that holds it, for
+    # example the one a trust-manager Bundle publishes into this namespace; the controller re-reads it
+    # on every send (no restart on rotation). Verification is never skipped. Applies to xoauth2 and
+    # basic; the render fails when it is set with mode plain. Empty configMap = system roots only.
+    caBundle:
+      configMap: ""
+      key: ca.crt
     secretRef:
       name: keycloak-smtp
       key: clientSecret

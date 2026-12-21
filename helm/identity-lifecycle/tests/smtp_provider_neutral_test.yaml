@@ -1,0 +1,337 @@
+# The mail sender is provider-neutral: no host, token endpoint or scope has a default, each is required
+# where the mode uses it, and the retired tenantId is refused (with the replacement) when it would have
+# derived the token endpoint.
+suite: accessRequest smtp provider-neutral
+templates:
+- templates/deployment.yaml
+release:
+  name: il
+  namespace: krateo-system
+set:
+  groupMemberships:
+    kog:
+      configurationRef:
+        name: keycloak-admin
+        namespace: krateo-system
+  accessRequest:
+    enabled: true
+    authn:
+      usernameCheckCRDVerified: true
+    keycloak:
+      url: https://kc.example.com
+      realm: krateo
+      issuer: https://kc.example.com/realms/krateo
+      clientId: il
+      clientSecretRef:
+        name: kc
+        key: secret
+    confirmation:
+      linkBaseUrl: https://cmp.example.com/request-access/confirm
+    smtp:
+      mode: xoauth2
+      host: smtp.example.com
+      mailbox: noreply@example.com
+      clientId: app
+      token:
+        url: https://idp.example.com/oauth2/token
+        scope: smtp.send
+  extraEnv: []
+tests:
+- it: xoauth2 with host, token url and scope renders them (paired control of the refusals below)
+  asserts:
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: IDENTITY_LIFECYCLE_AR_SMTP_MODE
+        value: xoauth2
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: IDENTITY_LIFECYCLE_AR_SMTP_HOST
+        value: smtp.example.com
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: IDENTITY_LIFECYCLE_AR_SMTP_TLS
+        value: starttls
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: IDENTITY_LIFECYCLE_AR_SMTP_TOKEN_URL
+        value: https://idp.example.com/oauth2/token
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: IDENTITY_LIFECYCLE_AR_SMTP_TOKEN_SCOPE
+        value: smtp.send
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: IDENTITY_LIFECYCLE_AR_SMTP_CLIENT_ID
+        value: app
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: IDENTITY_LIFECYCLE_AR_SMTP_SECRET_FILE
+        value: /var/run/secrets/access-request/smtp/secret
+  - notExists:
+      path: spec.template.spec.containers[0].env[?(@.name == "IDENTITY_LIFECYCLE_AR_SMTP_USERNAME")]
+  - notExists:
+      path: spec.template.spec.containers[0].env[?(@.name == "IDENTITY_LIFECYCLE_AR_SMTP_TENANT_ID")]
+- it: username is rendered when set, and tls implicit with it
+  set:
+    accessRequest.smtp.username: svc-mailer
+    accessRequest.smtp.tls: implicit
+    accessRequest.smtp.port: 465
+  asserts:
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: IDENTITY_LIFECYCLE_AR_SMTP_USERNAME
+        value: svc-mailer
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: IDENTITY_LIFECYCLE_AR_SMTP_TLS
+        value: implicit
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: IDENTITY_LIFECYCLE_AR_SMTP_PORT
+        value: "465"
+- it: no host is refused, whatever the mode
+  set:
+    accessRequest.smtp.host: ''
+  asserts:
+  - failedTemplate:
+      errorPattern: accessRequest\.smtp\.host is required
+- it: xoauth2 without token.url is refused, naming the key
+  set:
+    accessRequest.smtp.token.url: ''
+  asserts:
+  - failedTemplate:
+      errorPattern: accessRequest\.smtp\.token\.url is required with xoauth2
+- it: xoauth2 without token.scope is refused, naming the key
+  set:
+    accessRequest.smtp.token.scope: ''
+  asserts:
+  - failedTemplate:
+      errorPattern: accessRequest\.smtp\.token\.scope is required with xoauth2
+- it: xoauth2 without clientId is refused
+  set:
+    accessRequest.smtp.clientId: ''
+  asserts:
+  - failedTemplate:
+      errorPattern: accessRequest\.smtp\.clientId is required with xoauth2
+- it: an unknown mode is refused by the schema
+  set:
+    accessRequest.smtp.mode: kerberos
+  asserts:
+  - failedTemplate:
+      errorPattern: mode
+- it: an unknown tls mode is refused by the schema
+  set:
+    accessRequest.smtp.tls: ssl
+  asserts:
+  - failedTemplate:
+      errorPattern: tls
+- it: a host past its maxLength is refused by the schema
+  set:
+    accessRequest.smtp.host: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  asserts:
+  - failedTemplate:
+      errorPattern: host
+- it: the retired tenantId with no token.url is refused, with the old token URL and scope as the replacement
+  set:
+    accessRequest.smtp.tenantId: contoso
+    accessRequest.smtp.token.url: ''
+  asserts:
+  - failedTemplate:
+      errorPattern: accessRequest\.smtp\.tenantId \(contoso\) is no longer used.*token\.url.*token\.scope.*https://login\.microsoftonline\.com/contoso/oauth2/v2\.0/token.*https://outlook\.office365\.com/\.default
+- it: tenantId empty (the old default) is accepted and ignored
+  set:
+    accessRequest.smtp.tenantId: ''
+  asserts:
+  - isKind:
+      of: Deployment
+  - notExists:
+      path: spec.template.spec.containers[0].env[?(@.name == "IDENTITY_LIFECYCLE_AR_SMTP_TENANT_ID")]
+- it: tenantId left in place beside an explicit token.url is ignored
+  set:
+    accessRequest.smtp.tenantId: contoso
+  asserts:
+  - isKind:
+      of: Deployment
+  - notExists:
+      path: spec.template.spec.containers[0].env[?(@.name == "IDENTITY_LIFECYCLE_AR_SMTP_TENANT_ID")]
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: IDENTITY_LIFECYCLE_AR_SMTP_TOKEN_URL
+        value: https://idp.example.com/oauth2/token
+- it: basic needs no client id, token url or scope, and renders the password file and the user
+  set:
+    accessRequest.smtp.mode: basic
+    accessRequest.smtp.clientId: ''
+    accessRequest.smtp.token.url: ''
+    accessRequest.smtp.token.scope: ''
+    accessRequest.smtp.username: smtp-user
+    accessRequest.smtp.secretRef.name: smtp-password
+    accessRequest.smtp.secretRef.key: password
+  asserts:
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: IDENTITY_LIFECYCLE_AR_SMTP_MODE
+        value: basic
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: IDENTITY_LIFECYCLE_AR_SMTP_USERNAME
+        value: smtp-user
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: IDENTITY_LIFECYCLE_AR_SMTP_TLS
+        value: starttls
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: IDENTITY_LIFECYCLE_AR_SMTP_SECRET_FILE
+        value: /var/run/secrets/access-request/smtp/secret
+  - notExists:
+      path: spec.template.spec.containers[0].env[?(@.name == "IDENTITY_LIFECYCLE_AR_SMTP_TOKEN_URL")]
+  - notExists:
+      path: spec.template.spec.containers[0].env[?(@.name == "IDENTITY_LIFECYCLE_AR_SMTP_TOKEN_SCOPE")]
+  - notExists:
+      path: spec.template.spec.containers[0].env[?(@.name == "IDENTITY_LIFECYCLE_AR_SMTP_CLIENT_ID")]
+  - contains:
+      path: spec.template.spec.volumes
+      content:
+        name: ar-smtp
+        secret:
+          secretName: smtp-password
+          items:
+          - key: password
+            path: secret
+- it: basic without its secretRef is refused (the password)
+  set:
+    accessRequest.smtp.mode: basic
+    accessRequest.smtp.secretRef.name: ''
+  asserts:
+  - failedTemplate:
+      errorPattern: accessRequest\.smtp\.secretRef\.name is required with xoauth2 or basic
+- it: basic without a host is refused
+  set:
+    accessRequest.smtp.mode: basic
+    accessRequest.smtp.host: ''
+  asserts:
+  - failedTemplate:
+      errorPattern: accessRequest\.smtp\.host is required
+- it: plain renders no TLS, user, secret or token settings, and mounts no secret
+  set:
+    accessRequest.smtp.mode: plain
+  asserts:
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: IDENTITY_LIFECYCLE_AR_SMTP_MODE
+        value: plain
+  - notExists:
+      path: spec.template.spec.containers[0].env[?(@.name == "IDENTITY_LIFECYCLE_AR_SMTP_TLS")]
+  - notExists:
+      path: spec.template.spec.containers[0].env[?(@.name == "IDENTITY_LIFECYCLE_AR_SMTP_SECRET_FILE")]
+  - notExists:
+      path: spec.template.spec.containers[0].env[?(@.name == "IDENTITY_LIFECYCLE_AR_SMTP_TOKEN_URL")]
+  - notContains:
+      path: spec.template.spec.volumes
+      content:
+        name: ar-smtp
+        secret:
+          secretName: keycloak-smtp
+          items:
+          - key: clientSecret
+            path: secret
+- it: values from an earlier release have no smtp.tls, and the render says starttls, never an empty value
+  set:
+    accessRequest.smtp.tls: null
+  asserts:
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: IDENTITY_LIFECYCLE_AR_SMTP_TLS
+        value: starttls
+- it: implicit tls with mode plain is refused, not silently ignored
+  set:
+    accessRequest.smtp.mode: plain
+    accessRequest.smtp.tls: implicit
+  asserts:
+  - failedTemplate:
+      errorPattern: accessRequest\.smtp\.tls is implicit but accessRequest\.smtp\.mode is plain
+- it: starttls (the default) with mode plain is accepted and ignored
+  set:
+    accessRequest.smtp.mode: plain
+    accessRequest.smtp.tls: starttls
+  asserts:
+  - isKind:
+      of: Deployment
+- it: an http token url is refused by the schema (the client secret is posted to it)
+  set:
+    accessRequest.smtp.token.url: http://idp.example.com/oauth2/token
+  asserts:
+  - failedTemplate:
+      errorPattern: token
+- it: no caBundle renders no CA file, mount or volume (system roots only)
+  asserts:
+  - notExists:
+      path: spec.template.spec.containers[0].env[?(@.name == "IDENTITY_LIFECYCLE_AR_SMTP_CA_FILE")]
+  - notExists:
+      path: spec.template.spec.volumes[?(@.name == "ar-smtp-ca")]
+- it: caBundle renders the CA file, a read-only directory mount and the ConfigMap volume
+  set:
+    accessRequest.smtp.caBundle.configMap: internal-relay-ca
+    accessRequest.smtp.caBundle.key: bundle.pem
+  asserts:
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: IDENTITY_LIFECYCLE_AR_SMTP_CA_FILE
+        value: /etc/identity-lifecycle/smtp-ca/ca.crt
+  - contains:
+      path: spec.template.spec.containers[0].volumeMounts
+      content:
+        name: ar-smtp-ca
+        mountPath: /etc/identity-lifecycle/smtp-ca
+        readOnly: true
+  - contains:
+      path: spec.template.spec.volumes
+      content:
+        name: ar-smtp-ca
+        configMap:
+          name: internal-relay-ca
+          items:
+          - key: bundle.pem
+            path: ca.crt
+- it: caBundle with mode plain is refused (no TLS to verify)
+  set:
+    accessRequest.smtp.mode: plain
+    accessRequest.smtp.caBundle.configMap: internal-relay-ca
+  asserts:
+  - failedTemplate:
+      errorPattern: accessRequest\.smtp\.caBundle is set but accessRequest\.smtp\.mode is plain
+- it: caBundle works with basic too
+  set:
+    accessRequest.smtp.mode: basic
+    accessRequest.smtp.caBundle.configMap: internal-relay-ca
+  asserts:
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: IDENTITY_LIFECYCLE_AR_SMTP_CA_FILE
+        value: /etc/identity-lifecycle/smtp-ca/ca.crt
+- it: a caBundle ConfigMap name that is not a DNS name is refused by the schema
+  set:
+    accessRequest.smtp.caBundle.configMap: Not_A_Name
+  asserts:
+  - failedTemplate:
+      errorPattern: configMap
