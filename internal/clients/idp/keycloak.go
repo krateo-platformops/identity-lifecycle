@@ -9,6 +9,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/httpx"
 )
 
 // KeycloakOpts configures a Keycloak admin-API gateway.
@@ -56,7 +58,7 @@ func NewKeycloak(opts KeycloakOpts) *Keycloak {
 			// No redirect is followed: the token request carries the client secret and every other call a bearer token, and
 			// Go re-sends a POST body on 307/308 (and keeps the headers on a same-host https to http downgrade). A 3xx
 			// is an unexpected status like any other, reported with its code.
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+			CheckRedirect: httpx.NoRedirect,
 		},
 	}
 }

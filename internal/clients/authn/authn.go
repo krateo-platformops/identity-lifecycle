@@ -30,6 +30,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/httpx"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
 )
@@ -148,6 +149,11 @@ func New(cfg Config) *Client {
 	c := &Client{cfg: cfg}
 	if cfg.HTTP == nil {
 		c.cfg.HTTP = &http.Client{Timeout: 10 * time.Second}
+	}
+	if c.cfg.HTTP.CheckRedirect == nil { // the token and the username go to the configured address only
+		h := *c.cfg.HTTP
+		h.CheckRedirect = httpx.NoRedirect
+		c.cfg.HTTP = &h
 	}
 	if cfg.CAFile != "" {
 		c.ca = newCATransport(cfg.CAFile)

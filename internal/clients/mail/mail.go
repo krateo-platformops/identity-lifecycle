@@ -42,6 +42,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/httpx"
 )
 
 // Modes.
@@ -440,7 +442,7 @@ func (c *Client) token(ctx context.Context) (string, error) {
 		Transport: tokenTransport(roots),
 		// A token endpoint never redirects: Go would re-send the POST body, the client secret, to the new address (possibly
 		// over http) on a 307 or 308. A 3xx is a token-stage error carrying its code.
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		CheckRedirect: httpx.NoRedirect,
 	}
 	defer hc.CloseIdleConnections()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.TokenURL, strings.NewReader(form.Encode()))
