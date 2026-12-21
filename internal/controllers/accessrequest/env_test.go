@@ -38,7 +38,7 @@ func TestAccessRequestOptions(t *testing.T) {
 	if o.Confirmation.RepeatNoticeDisabled || o.Confirmation.RepeatNoticeWindow != 24*time.Hour {
 		t.Fatalf("the repeat notice is on by default, 24h: %+v", o.Confirmation)
 	}
-	if o.Namespace != "krateo-access-requests" || o.Group != "/tenants" || o.EmailLifespan != 72*time.Hour || o.HubSpot != nil ||
+	if o.Namespace != "krateo-access-requests" || o.Group != "/tenants" || o.EmailLifespan != 72*time.Hour || o.CRM != nil ||
 		o.Confirmation.TTL != 24*time.Hour || o.Confirmation.MaxNameChecks != 10 || o.Confirmation.MaxFinalSubmits != 3 || o.Confirmation.ResultTTL != time.Minute || o.Confirmation.Mail.Mode != mail.ModeXOAUTH2 ||
 		o.Confirmation.Mail.Port != 587 || o.KeycloakSecretFile == "" || o.Authn.TokenFile == "" {
 		t.Fatalf("defaults: %+v", o)
@@ -70,11 +70,31 @@ func TestAccessRequestOptions(t *testing.T) {
 	}
 	t.Setenv(arEnv+"PRIOR_TRIAL_ENABLED", "false")
 
-	t.Setenv(arEnv+"HUBSPOT_ENABLED", "true")
-	if _, err := OptionsFromEnv(); err == nil || !strings.Contains(err.Error(), arEnv+"HUBSPOT_TOKEN_FILE") {
+	t.Setenv(arEnv+"CRM_ENABLED", "true")
+	if _, err := OptionsFromEnv(); err == nil || !strings.Contains(err.Error(), arEnv+"CRM_PROVIDER") {
+		t.Fatalf("CRM enabled without a provider: got %v", err)
+	}
+	t.Setenv(arEnv+"CRM_PROVIDER", "nope")
+	if _, err := OptionsFromEnv(); err == nil || !strings.Contains(err.Error(), "unknown CRM provider") || !strings.Contains(err.Error(), "hubspot") {
+		t.Fatalf("an unknown provider is refused and the known ones listed: got %v", err)
+	}
+	t.Setenv(arEnv+"CRM_PROVIDER", "hubspot")
+	if _, err := OptionsFromEnv(); err == nil || !strings.Contains(err.Error(), arEnv+"CRM_HUBSPOT_TOKEN_FILE") {
 		t.Fatalf("HubSpot enabled without settings: got %v", err)
 	}
-	t.Setenv(arEnv+"HUBSPOT_ENABLED", "false")
+	t.Setenv(arEnv+"CRM_HUBSPOT_PORTAL_ID", "1")
+	t.Setenv(arEnv+"CRM_HUBSPOT_FORM_GUID", "form-1")
+	t.Setenv(arEnv+"CRM_HUBSPOT_PROCESSING_CONSENT_TEXT", "I agree")
+	t.Setenv(arEnv+"CRM_HUBSPOT_TOKEN_FILE", "/var/run/token")
+	t.Setenv(arEnv+"CRM_HUBSPOT_FORM_USERNAME_PROPERTY", "username")
+	if _, err := OptionsFromEnv(); err == nil || !strings.Contains(err.Error(), arEnv+"CRM_HUBSPOT_FORMS_URL") {
+		t.Fatalf("HubSpot enabled without a Forms host is a startup error naming it: got %v", err)
+	}
+	t.Setenv(arEnv+"CRM_HUBSPOT_FORMS_URL", "https://forms.example.com")
+	if o, err := OptionsFromEnv(); err != nil || o.CRM == nil || o.CRM.Name() != "hubspot" {
+		t.Fatalf("a complete HubSpot setting builds the provider: %v %v", o, err)
+	}
+	t.Setenv(arEnv+"CRM_ENABLED", "false")
 
 	// authn's internal TLS: a CA bundle only means something for https.
 	t.Setenv(arEnv+"AUTHN_CA_FILE", "/etc/identity-lifecycle/authn-ca/ca.crt")

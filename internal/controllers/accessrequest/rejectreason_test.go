@@ -24,7 +24,7 @@ func (h *harness) reject(reason string) {
 }
 
 func TestRejectReasonIsCopiedToStatus(t *testing.T) {
-	h := newHarness(t, nil, nil, withoutHubSpot)
+	h := newHarness(t, nil, nil, withoutCRM)
 	h.reconcile()
 	h.reject("outside the supported regions")
 	h.reconcile()
@@ -33,7 +33,7 @@ func TestRejectReasonIsCopiedToStatus(t *testing.T) {
 	}
 
 	// Negative control: a rejection without a reason shows none.
-	h = newHarness(t, nil, nil, withoutHubSpot)
+	h = newHarness(t, nil, nil, withoutCRM)
 	h.reconcile()
 	h.reject("")
 	h.reconcile()
@@ -45,7 +45,7 @@ func TestRejectReasonIsCopiedToStatus(t *testing.T) {
 // The reason is shown only where the rejection is: a request approved after
 // a rejection loses it, and a reason on an unstamped decision is not copied.
 func TestRejectReasonIsOnlyShownWithItsRejection(t *testing.T) {
-	h := newHarness(t, nil, nil, withoutHubSpot)
+	h := newHarness(t, nil, nil, withoutCRM)
 	h.reconcile()
 	h.reject("not now")
 	h.reconcile()
@@ -64,7 +64,7 @@ func TestRejectReasonIsOnlyShownWithItsRejection(t *testing.T) {
 	}
 
 	// A rejection that is not attributed is not acted on, reason included.
-	h = newHarness(t, nil, nil, withoutHubSpot)
+	h = newHarness(t, nil, nil, withoutCRM)
 	h.reconcile()
 	cr = h.get()
 	cr.Spec.Decision, cr.Spec.RejectReason = accessrequestv1alpha1.DecisionRejected, "sneaked in"

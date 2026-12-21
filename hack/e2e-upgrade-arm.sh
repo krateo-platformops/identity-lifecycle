@@ -50,6 +50,8 @@ snap() { # snap <kind> <name> <file>: what an upgrade must not change (the resou
     decidedValue: (.metadata.annotations["access.krateo.io/decided-value"] // ""), phase: (.status.phase // ""),
     statusDecidedBy: (.status.decidedBy // ""), keycloakUserId: (.status.keycloakUserId // ""),
     ready: ((.status.conditions // []) | map(select(.type == "Ready")) | (.[0].reason // "")),
+    generation: (.metadata.generation // 0),
+    statusHubspot: (.status.hubspot // null), statusCrm: (.status.crm // null),
     tokenHash: (.status.tokenHash // "")}' > "$3"
 }
 field() { jq -r ".$2" "$W/snap-$1-before.json"; }
@@ -275,6 +277,13 @@ accessRequest:
   repeatNotice:
     enabled: false
 EOF
+# The CRM copy is OFF through this arm, as it is on every deployment upgrading from a release (the copy has never been
+# switched on in one): the shared values file switches it on, unreachable, for the fresh arm; the override turns it off.
+cat > "$W/crm-off.yaml" <<EOF
+accessRequest:
+  crm:
+    enabled: false
+EOF
 cat > "$W/repeat-notice-true.yaml" <<EOF
 accessRequest:
   repeatNotice:
@@ -300,8 +309,8 @@ elif grep -qF "accessRequest.group must be the group's full path in the realm" <
 else
   ufail "refused, but not with the explanation: $o"
 fi
-helm upgrade il "$W/identity-lifecycle" -n $KS -f "$W/values.yaml" -f "$W/adopt-values.yaml" -f "$W/group-path.yaml" -f "$W/repeat-notice-false.yaml" --wait --timeout 5m > "$W/up-il.log" 2>&1 \
-  && upass "helm upgrade il ($UPGRADE_FROM -> this tree, the full values file, accessRequest.group /tenants, repeatNotice.enabled false)" || { ufail "helm upgrade il"; cat "$W/up-il.log"; ufatal "the app chart did not upgrade"; }
+helm upgrade il "$W/identity-lifecycle" -n $KS -f "$W/values.yaml" -f "$W/adopt-values.yaml" -f "$W/group-path.yaml" -f "$W/crm-off.yaml" -f "$W/repeat-notice-false.yaml" --wait --timeout 5m > "$W/up-il.log" 2>&1 \
+  && upass "helm upgrade il ($UPGRADE_FROM -> this tree, the full values file, accessRequest.group /tenants, crm.enabled false, repeatNotice.enabled false)" || { ufail "helm upgrade il"; cat "$W/up-il.log"; ufatal "the app chart did not upgrade"; }
 uexpect "$(helm -n $KS list -o json | jq -r '[.[] | select(.name == "il" or .name == "il-crds") | .name + "=" + .status] | sort | join(",")')" "il-crds=deployed,il=deployed" "both releases are deployed"
 uexpect "$(helm -n $KS get values il -o json | jq -r '.accessRequest.repeatNotice.enabled')" false "the release holds accessRequest.repeatNotice.enabled=false (set explicitly)"
 for d in identity-lifecycle-controller identity-lifecycle-intake; do
@@ -330,6 +339,16 @@ for f in pend appr rej conf; do
   [ -z "$jd" ] && upass "$f: decision, decided-by/decided-value and the key status fields are unchanged" || { ufail "$f changed across the upgrade"; echo "$jd" | sed 's/^/      /'; }
   echo "      INFO $f resourceVersion before/after: $(jq -r .resourceVersion "$W/snap-$f-before.json") / $(jq -r '.resourceVersion // ""' "$W/snap-$f-after.json") (a new controller's pass may bump it; not asserted)"
 done
+# The copy is off in this arm: no request carries a CRM status before or after, and the CRD serves status.crm, not status.hubspot.
+for f in pend appr rej; do
+  uexpect "$(jq -c '[.statusHubspot, .statusCrm]' "$W/snap-$f-before.json")" "[null,null]" "$f: no status.hubspot and no status.crm on $UPGRADE_FROM, before the upgrade"
+  uexpect "$(jq -c '[.statusHubspot, .statusCrm]' "$W/snap-$f-after.json")" "[null,null]" "$f: no status.hubspot and no status.crm after the upgrade (the copy is off)"
+  uexpect "$(jq -r .generation "$W/snap-$f-after.json")" "$(jq -r .generation "$W/snap-$f-before.json")" "$f: the same generation (the upgrade wrote no spec)"
+  uexpect "$(jq -r .phase "$W/snap-$f-after.json")" "$(jq -r .phase "$W/snap-$f-before.json")" "$f: the same phase ($(jq -r .phase "$W/snap-$f-before.json"))"
+done
+uexpect "$(kubectl get crd accessrequests.identity.krateo.io -o json | jq -c '[.spec.versions[].schema.openAPIV3Schema.properties.status.properties | (has("crm")), (has("hubspot"))]' | sort -u | tr -d '\n')" "[true,false]" "the CRD serves status.crm and no status.hubspot"
+errs=$(kubectl -n $KS logs deploy/identity-lifecycle-controller 2>/dev/null | grep -E "$R_PEND|$R_APPR|$R_REJ" | grep -ci -E '"level":"error"|level=error|"severity":"error"')
+uexpect "$errs" 0 "the new controller logged no error line for the three requests"
 uexpect "$(kcusers upgappr)/$(kcuser upgappr)" "1/$UID_KC" "the Approved request's Keycloak user still exists, the same one"
 CRD_AFTER="$W/crds-after.json"; crd_shapes > "$CRD_AFTER"
 uexpect "$(jq -s 'length' "$CRD_AFTER")" 7 "seven identity.krateo.io CRDs after the upgrade"
@@ -367,12 +386,17 @@ named "accessrequests status.conflict" $AR_CRD '["properties","status","properti
 # the retention of decided requests: where the audit trail confirmed the decision (written only with accessRequest.retention.afterDecision)
 named "accessrequests status.audit" $AR_CRD '["properties","status","properties","audit"]' \
   '{"properties":{"decisionRecordedAt":{"format":"date-time","type":"string"},"recordedDecidedAt":{"format":"date-time","type":"string"}},"type":"object"}'
-# accessrequests: the retention cleanup of the HubSpot copy (done, what it did, its audit record, its backoff)
-named "accessrequests status.hubspot.retentionDoneAt" $AR_CRD '["properties","status","properties","hubspot","properties","retentionDoneAt"]' '{"format":"date-time","type":"string"}'
-named "accessrequests status.hubspot.retentionResult" $AR_CRD '["properties","status","properties","hubspot","properties","retentionResult"]' '{"enum":["archived","cleared","notfound"],"type":"string"}'
-named "accessrequests status.hubspot.retentionRecordedAt" $AR_CRD '["properties","status","properties","hubspot","properties","retentionRecordedAt"]' '{"format":"date-time","type":"string"}'
-named "accessrequests status.hubspot.retentionFailures" $AR_CRD '["properties","status","properties","hubspot","properties","retentionFailures"]' '{"format":"int32","type":"integer"}'
-named "accessrequests status.hubspot.retentionNextAttemptAt" $AR_CRD '["properties","status","properties","hubspot","properties","retentionNextAttemptAt"]' '{"format":"date-time","type":"string"}'
+# accessrequests: the CRM copy's status is status.crm (with its provider and the retention cleanup of the copy), which
+# replaces status.hubspot of the releases under upgrade. The copy has never been switched on in a deployment, so the
+# stored objects carry none; the removed schema is named with its exact prior value. That value differs by start
+# version: the 5-field schema up to 0.17.0, and from 0.18.0 the same plus the retention* fields.
+HS_PRIOR='{"properties":{"access":{"type":"string"},"failures":{"format":"int32","type":"integer"},"formSubmittedAt":{"format":"date-time","type":"string"},"nextAttemptAt":{"format":"date-time","type":"string"},"syncedAt":{"format":"date-time","type":"string"}},"type":"object"}'
+case "$UPGRADE_FROM" in
+  0.18.*) HS_PRIOR='{"properties":{"access":{"type":"string"},"failures":{"format":"int32","type":"integer"},"formSubmittedAt":{"format":"date-time","type":"string"},"nextAttemptAt":{"format":"date-time","type":"string"},"retentionDoneAt":{"format":"date-time","type":"string"},"retentionFailures":{"format":"int32","type":"integer"},"retentionNextAttemptAt":{"format":"date-time","type":"string"},"retentionRecordedAt":{"format":"date-time","type":"string"},"retentionResult":{"enum":["archived","cleared","notfound"],"type":"string"},"syncedAt":{"format":"date-time","type":"string"}},"type":"object"}' ;;
+esac
+named "accessrequests status.hubspot (renamed status.crm)" $AR_CRD '["properties","status","properties","hubspot"]' null "$HS_PRIOR"
+named "accessrequests status.crm" $AR_CRD '["properties","status","properties","crm"]' \
+  '{"properties":{"access":{"type":"string"},"copiedAt":{"format":"date-time","type":"string"},"failures":{"format":"int32","type":"integer"},"nextAttemptAt":{"format":"date-time","type":"string"},"provider":{"maxLength":64,"type":"string"},"retentionDoneAt":{"format":"date-time","type":"string"},"retentionFailures":{"format":"int32","type":"integer"},"retentionNextAttemptAt":{"format":"date-time","type":"string"},"retentionRecordedAt":{"format":"date-time","type":"string"},"retentionResult":{"enum":["archived","cleared","notfound"],"type":"string"},"syncedAt":{"format":"date-time","type":"string"}},"type":"object"}'
 # userlifecycles: foreground deletion of a user's bindings; the collision guard on the hashed label form
 named "userlifecycles status.pendingDependentDeletions" $UL_CRD '["properties","status","properties","pendingDependentDeletions"]' '{"type":"integer"}'
 named "userlifecycles status.skippedForeignMatches" $UL_CRD '["properties","status","properties","skippedForeignMatches"]' '{"type":"integer"}'
@@ -549,7 +573,7 @@ waitFor 30 sh -c "! kubectl -n $NS get accessrequestsubmission $CONF_SUB >/dev/n
 step "U8. positive control: the same repeat submission with repeatNotice enabled sends one mail"
 # Upgrade the release again, only repeatNotice flipped (the full values file again). The window is per address
 # and nothing was sent to it while the notice was off, so the first repeat sends.
-helm upgrade il "$W/identity-lifecycle" -n $KS -f "$W/values.yaml" -f "$W/adopt-values.yaml" -f "$W/repeat-notice-true.yaml" --wait --timeout 5m > "$W/up-il2.log" 2>&1 \
+helm upgrade il "$W/identity-lifecycle" -n $KS -f "$W/values.yaml" -f "$W/adopt-values.yaml" -f "$W/crm-off.yaml" -f "$W/repeat-notice-true.yaml" --wait --timeout 5m > "$W/up-il2.log" 2>&1 \
   && upass "helm upgrade il with repeatNotice.enabled true" || { ufail "helm upgrade il (enabled)"; cat "$W/up-il2.log"; }
 intake_up && upass "the intake answers" || ufail "the intake does not answer"
 uexpect "$(repeat_submit $E_PEND)" handled "the same repeat submission, handled by the controller"

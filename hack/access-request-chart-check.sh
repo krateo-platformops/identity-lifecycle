@@ -26,7 +26,10 @@ accessRequest:
   retention:
     afterDecision: 720h
   keycloak: {url: "https://kc.example.com", realm: krateo, issuer: "https://kc.example.com/realms/krateo", clientId: il, clientSecretRef: {name: kc, key: secret}}
-  hubspot: {enabled: true, portalId: "1", formGuid: g, processingConsentText: x, tokenSecretRef: {name: hs-token, key: token}}
+  crm:
+    enabled: true
+    provider: hubspot
+    hubspot: {portalId: "1", formGuid: g, formsUrl: "https://forms.example.com", processingConsentText: x, tokenSecretRef: {name: hs-token, key: token}}
   authn: {usernameCheckCRDVerified: true}
   confirmation: {linkBaseUrl: "https://cmp.example.com/request-access/confirm"}
   smtp: {mailbox: noreply@example.com, tenantId: tenant, clientId: app}
@@ -71,7 +74,7 @@ ctrl=$(by '^kind: Deployment$' 'name: identity-lifecycle-controller$')
 # Zero Secret RBAC: the credentials are mounted (the kubelet reads them), and whether a name is
 # taken is authn's answer, so no rule anywhere names secrets.
 grep -l '"secrets"' "$docs"/*.yaml | grep -q . && err "a rule grants secrets: $(grep -l '"secrets"' "$docs"/*.yaml)"
-for v in ar-keycloak ar-smtp ar-hubspot ar-authn; do
+for v in ar-keycloak ar-smtp ar-crm-hubspot ar-authn; do
   grep -q "name: $v\$" "$ctrl" || err "the controller does not mount $v"
 done
 grep -A4 'serviceAccountToken:' "$ctrl" | grep -q 'audience: authn' || err "no projected token for audience authn"

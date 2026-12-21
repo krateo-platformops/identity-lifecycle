@@ -2,6 +2,7 @@ package accessrequest
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"os"
@@ -18,8 +19,8 @@ import (
 
 	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
-	"github.com/krateo-platformops/identity-lifecycle/internal/clients/hubspot"
-	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm/hubspot"
 )
 
 // The HubSpot cleanup that precedes the deletion of a decided request, over a stand-in gateway
@@ -76,20 +77,23 @@ func (g *fakeGateway) APIAddress() string { return "https://api.example.invalid"
 
 // hsRetHarness is the retention harness with the HubSpot copy on and a decided request whose
 // form was submitted at formAt.
-func hsRetHarness(t *testing.T, gw *fakeGateway, formAt *time.Time, sinkConfirms bool) *retHarness {
+func hsRetHarness(t *testing.T, gw *fakeGateway, formAt *time.Time, sinkConfirms bool, cfgs ...func(*hubspot.Config)) *retHarness {
 	t.Helper()
 	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
 	cr := decidedRequest("old", accessrequestv1alpha1.DecisionApproved, accessrequestv1alpha1.PhaseEmailQueued, 2*retentionWindow, now)
 	if formAt != nil {
-		cr.Status.HubSpot = &accessrequestv1alpha1.HubSpotStatus{FormSubmittedAt: &metav1.Time{Time: *formAt}}
+		cr.Status.CRM = &accessrequestv1alpha1.CRMStatus{CopiedAt: &metav1.Time{Time: *formAt}}
 	}
 	h := newRetHarness(t, retentionWindow, sinkConfirms, cr)
 	tok := filepath.Join(t.TempDir(), "token")
 	if err := os.WriteFile(tok, []byte("a-token"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	h.ret.c.opts.HubSpot = &option.HubSpotOptions{TokenFile: tok, Config: hubspot.Config{NewsletterSubscriptionTypeID: 7}}
-	h.ret.c.hubspot = gw
+	cfg := hubspot.Config{NewsletterSubscriptionTypeID: 7}
+	for _, f := range cfgs {
+		f(&cfg)
+	}
+	h.ret.c.crm = hubspot.NewProviderOn(gw, cfg, tok)
 	return h
 }
 
@@ -108,10 +112,10 @@ func TestHubSpotCleanupArchivesAContactOurFormCreated(t *testing.T) {
 	if got := gw.kinds(); got != "find,subscribed,archive" {
 		t.Fatalf("calls = %s, want find,subscribed,archive", got)
 	}
-	if got, want := strings.Join(h.sink.actions(), ","), auditActionDecision+","+auditActionHubSpotCleanup+","+auditActionRetentionDelete; got != want {
+	if got, want := strings.Join(h.sink.actions(), ","), auditActionDecision+","+auditActionCRMCleanup+","+auditActionRetentionDelete; got != want {
 		t.Fatalf("records = %s, want %s (the cleanup is recorded before the deletion)", got, want)
 	}
-	if body := h.sink.events[1].Message; body != bodyHubSpotArchived {
+	if body := h.sink.events[1].Message; body != bodyCRMArchived {
 		t.Fatalf("body = %q", body)
 	}
 }
@@ -194,12 +198,12 @@ func TestHubSpotCleanupContactNotFoundIsDone(t *testing.T) {
 	if got := gw.kinds(); got != "find" {
 		t.Fatalf("calls = %s, want find only", got)
 	}
-	if body := h.sink.events[1].Message; body != bodyHubSpotNotFound {
+	if body := h.sink.events[1].Message; body != bodyCRMNotFound {
 		t.Fatalf("body = %q", body)
 	}
 }
 
-// HubSpot down: the request is KEPT (never deleted first), RetentionBlocked/HubSpotCleanupPending, a doubling
+// HubSpot down: the request is KEPT (never deleted first), RetentionBlocked/CRMCleanupPending, a doubling
 // backoff; once HubSpot answers it is cleaned up and deleted.
 func TestHubSpotDownKeepsTheRequestAndRetries(t *testing.T) {
 	form := at0(2 * retentionWindow)
@@ -207,12 +211,12 @@ func TestHubSpotDownKeepsTheRequestAndRetries(t *testing.T) {
 	h := hsRetHarness(t, gw, form, true)
 	h.sweep()
 	cr := h.mustExist("old")
-	if c := cr.GetCondition(accessrequestv1alpha1.TypeRetentionBlocked); c.Status != metav1.ConditionTrue || c.Reason != accessrequestv1alpha1.ReasonHubSpotCleanupPending {
-		t.Fatalf("condition = %+v, want True/HubSpotCleanupPending", c)
+	if c := cr.GetCondition(accessrequestv1alpha1.TypeRetentionBlocked); c.Status != metav1.ConditionTrue || c.Reason != accessrequestv1alpha1.ReasonCRMCleanupPending {
+		t.Fatalf("condition = %+v, want True/CRMCleanupPending", c)
 	}
-	hs := cr.Status.HubSpot
+	hs := cr.Status.CRM
 	if hs.RetentionFailures != 1 || hs.RetentionNextAttemptAt == nil || hs.RetentionDoneAt != nil {
-		t.Fatalf("status.hubspot = %+v", hs)
+		t.Fatalf("status.crm = %+v", hs)
 	}
 	first := hs.RetentionNextAttemptAt.Time
 	// Before the backoff elapses: no new call.
@@ -225,20 +229,20 @@ func TestHubSpotDownKeepsTheRequestAndRetries(t *testing.T) {
 	h.now = first.Add(time.Second)
 	h.sweep()
 	cr = h.mustExist("old")
-	if len(gw.calls) != 2 || cr.Status.HubSpot.RetentionFailures != 2 {
-		t.Fatalf("calls %d, failures %d", len(gw.calls), cr.Status.HubSpot.RetentionFailures)
+	if len(gw.calls) != 2 || cr.Status.CRM.RetentionFailures != 2 {
+		t.Fatalf("calls %d, failures %d", len(gw.calls), cr.Status.CRM.RetentionFailures)
 	}
-	if d1, d2 := first.Sub(time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)), cr.Status.HubSpot.RetentionNextAttemptAt.Sub(h.now); d2 <= d1 {
+	if d1, d2 := first.Sub(time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)), cr.Status.CRM.RetentionNextAttemptAt.Sub(h.now); d2 <= d1 {
 		t.Fatalf("backoff %s then %s: not doubling", d1, d2)
 	}
 	for _, a := range h.sink.actions() {
-		if a == auditActionRetentionDelete || a == auditActionHubSpotCleanup {
+		if a == auditActionRetentionDelete || a == auditActionCRMCleanup {
 			t.Fatalf("record %s emitted while HubSpot is down", a)
 		}
 	}
 	// HubSpot back.
 	gw.findErr = nil
-	h.now = cr.Status.HubSpot.RetentionNextAttemptAt.Add(time.Second)
+	h.now = cr.Status.CRM.RetentionNextAttemptAt.Add(time.Second)
 	h.sweep()
 	h.mustBeDeleted("old")
 }
@@ -250,7 +254,7 @@ func TestHubSpotArchiveErrorKeepsTheRequest(t *testing.T) {
 	h := hsRetHarness(t, gw, form, true)
 	h.sweep()
 	cr := h.mustExist("old")
-	if cr.Status.HubSpot.RetentionDoneAt != nil {
+	if cr.Status.CRM.RetentionDoneAt != nil {
 		t.Fatal("recorded as done after a failed archive")
 	}
 }
@@ -259,7 +263,7 @@ func TestHubSpotArchiveErrorKeepsTheRequest(t *testing.T) {
 func TestHubSpotMissingTokenKeepsTheRequest(t *testing.T) {
 	gw := &fakeGateway{}
 	h := hsRetHarness(t, gw, at0(2*retentionWindow), true)
-	h.ret.c.opts.HubSpot.TokenFile = filepath.Join(t.TempDir(), "absent")
+	h.ret.c.crm = hubspot.NewProviderOn(gw, hubspot.Config{NewsletterSubscriptionTypeID: 7}, filepath.Join(t.TempDir(), "absent"))
 	h.sweep()
 	h.mustExist("old")
 	if len(gw.calls) != 0 {
@@ -308,7 +312,7 @@ func TestHubSpotCleanupRecordCarriesNoPersonalData(t *testing.T) {
 	h.sweep()
 	var ev audit.Event
 	for _, e := range h.sink.events {
-		if e.Action == auditActionHubSpotCleanup {
+		if e.Action == auditActionCRMCleanup {
 			ev = e
 		}
 	}
@@ -327,12 +331,12 @@ func TestHubSpotCleanupRecordCarriesNoPersonalData(t *testing.T) {
 	}
 }
 
-// HubSpot is not written for a request once its copy was cleaned up.
-func TestNoHubSpotWriteAfterCleanup(t *testing.T) {
+// The CRM is not written for a request once its copy was cleaned up.
+func TestNoCRMWriteAfterCleanup(t *testing.T) {
 	cr := newRequest("u")
-	cr.Status.HubSpot = &accessrequestv1alpha1.HubSpotStatus{RetentionDoneAt: &metav1.Time{Time: time.Now()}}
-	e := &external{hs: hubspot.New(hubspot.Config{})}
-	if step, _ := e.hubspotNext(cr); step != hubspotNone {
+	cr.Status.CRM = &accessrequestv1alpha1.CRMStatus{RetentionDoneAt: &metav1.Time{Time: time.Now()}}
+	e := &external{crm: hubspot.NewProvider(hubspot.Config{}, "")}
+	if step, _ := e.crmNext(cr); step != crmNone {
 		t.Fatalf("step = %v after the cleanup", step)
 	}
 }
@@ -340,7 +344,7 @@ func TestNoHubSpotWriteAfterCleanup(t *testing.T) {
 // Each result's record is conformant to the audit schema, through the real SDK and exporter.
 func TestHubSpotCleanupRecordsConformToTheSchema(t *testing.T) {
 	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
-	for _, res := range []string{accessrequestv1alpha1.HubSpotCleanupArchived, accessrequestv1alpha1.HubSpotCleanupCleared, accessrequestv1alpha1.HubSpotCleanupNotFound} {
+	for _, res := range []string{accessrequestv1alpha1.CRMCleanupArchived, accessrequestv1alpha1.CRMCleanupCleared, accessrequestv1alpha1.CRMCleanupNotFound} {
 		t.Run(res, func(t *testing.T) {
 			exp := &countingExporter{}
 			acks := auditing.NewAcks()
@@ -350,8 +354,8 @@ func TestHubSpotCleanupRecordsConformToTheSchema(t *testing.T) {
 			sink := ackedSink{em: em, acks: acks, flush: lp.ForceFlush}
 			cr := decidedRequest("old", accessrequestv1alpha1.DecisionApproved, accessrequestv1alpha1.PhaseEmailQueued, 2*retentionWindow, now)
 			cr.ResourceVersion = "7"
-			cr.Status.HubSpot = &accessrequestv1alpha1.HubSpotStatus{RetentionResult: res}
-			ev := hubspotCleanupEvent(cr)
+			cr.Status.CRM = &accessrequestv1alpha1.CRMStatus{RetentionResult: res}
+			ev := crmCleanupEvent(cr, "hubspot")
 			ev.ServerAddress = "api.example.invalid"
 			ev.Preview = audit.PreviewFalse
 			if !sink.Confirm(context.Background(), ev) {
@@ -362,5 +366,128 @@ func TestHubSpotCleanupRecordsConformToTheSchema(t *testing.T) {
 			}
 			audittest.AssertConformant(t, audit.WriterController, exp.recs[0])
 		})
+	}
+}
+
+func withUsername(c *hubspot.Config) { c.FormUsernameProperty = "username" }
+
+// formUsernameProperty set: a KEPT contact has the form's username property cleared in the same write.
+func TestHubSpotCleanupClearsTheFormUsernameProperty(t *testing.T) {
+	form := at0(2 * retentionWindow)
+	gw := &fakeGateway{contact: &hubspot.Contact{ID: "42", CreatedAt: form.Add(time.Second)}, subscribed: true}
+	h := hsRetHarness(t, gw, form, true, withUsername)
+	h.sweep()
+	h.mustBeDeleted("old")
+	if got := gw.kinds(); got != "find,subscribed,clear" {
+		t.Fatalf("calls = %s, want one clear write", got)
+	}
+	want := map[string]string{"username": ""}
+	for _, p := range hubspot.ClearedProperties {
+		want[p] = ""
+	}
+	if len(gw.updated) != len(want) {
+		t.Fatalf("cleared %v, want %v", gw.updated, want)
+	}
+	for p := range want {
+		if v, ok := gw.updated[p]; !ok || v != "" {
+			t.Fatalf("property %s not cleared: %v", p, gw.updated)
+		}
+	}
+}
+
+// the same for a pre-existing contact, and an archived contact gets no write at all.
+func TestHubSpotCleanupFormUsernamePropertyOnPreExistingAndArchived(t *testing.T) {
+	form := at0(2 * retentionWindow)
+	pre := &fakeGateway{contact: &hubspot.Contact{ID: "42", CreatedAt: form.Add(-time.Hour)}}
+	h := hsRetHarness(t, pre, form, true, withUsername)
+	h.sweep()
+	h.mustBeDeleted("old")
+	if v, ok := pre.updated["username"]; !ok || v != "" || len(pre.updated) != len(hubspot.ClearedProperties)+1 {
+		t.Fatalf("pre-existing: cleared %v", pre.updated)
+	}
+
+	arch := &fakeGateway{contact: &hubspot.Contact{ID: "42", CreatedAt: form.Add(time.Second)}}
+	h = hsRetHarness(t, arch, form, true, withUsername)
+	h.sweep()
+	h.mustBeDeleted("old")
+	if got := arch.kinds(); got != "find,subscribed,archive" || arch.updated != nil {
+		t.Fatalf("archived: calls %s, writes %v", got, arch.updated)
+	}
+}
+
+// With the CRM copy off (accessRequest.crm.enabled false, the only state that has ever existed) the
+// controller has no provider and never writes a CRM status, under any old or new key: through the
+// whole life of a portal request, and through a retention sweep that holds and one that deletes.
+func TestCRMOffNeverWritesACRMStatus(t *testing.T) {
+	noCRMStatus := func(t *testing.T, st accessrequestv1alpha1.AccessRequestStatus, where string) {
+		t.Helper()
+		if st.CRM != nil {
+			t.Fatalf("%s: status.crm written with the copy off: %+v", where, st.CRM)
+		}
+		b, _ := json.Marshal(st)
+		for _, k := range []string{`"crm"`, `"hubspot"`, `"CRMSynced"`, `"HubSpotSynced"`} {
+			if strings.Contains(string(b), k) {
+				t.Fatalf("%s: the status carries %s with the copy off: %s", where, k, b)
+			}
+		}
+	}
+
+	h := newHarness(t, nil, nil, withoutCRM)
+	h.reconcile()
+	noCRMStatus(t, h.get().Status, "a new portal request")
+	h.decide(accessrequestv1alpha1.DecisionApproved, true)
+	h.settle()
+	noCRMStatus(t, h.get().Status, "an approved request")
+	if got := h.hs.Calls(hsForm) + h.hs.Calls(hsContact); got != 0 {
+		t.Fatalf("%d CRM calls with the copy off", got)
+	}
+
+	for name, confirms := range map[string]bool{"a sweep that holds (the audit sink refuses)": false, "a sweep that deletes": true} {
+		t.Run(name, func(t *testing.T) {
+			now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+			cr := decidedRequest("old", accessrequestv1alpha1.DecisionApproved, accessrequestv1alpha1.PhaseEmailQueued, 2*retentionWindow, now)
+			rh := newRetHarness(t, retentionWindow, confirms, cr)
+			if rh.ret.c.crm != nil {
+				t.Fatal("the retention harness has a CRM provider")
+			}
+			rh.sweep()
+			if confirms {
+				rh.mustBeDeleted("old")
+				return
+			}
+			noCRMStatus(t, rh.mustExist("old").Status, name)
+		})
+	}
+}
+
+// The results the provider returns are the values the status enum admits.
+func TestCRMResultsAreTheStatusEnum(t *testing.T) {
+	for got, want := range map[string]string{
+		crm.ResultArchived: accessrequestv1alpha1.CRMCleanupArchived,
+		crm.ResultCleared:  accessrequestv1alpha1.CRMCleanupCleared,
+		crm.ResultNotFound: accessrequestv1alpha1.CRMCleanupNotFound,
+	} {
+		if got != want {
+			t.Fatalf("%q != %q", got, want)
+		}
+	}
+	if crm.AccessApproved != accessrequestv1alpha1.CRMAccessApproved || crm.AccessRejected != accessrequestv1alpha1.CRMAccessRejected ||
+		crm.AccessActive != accessrequestv1alpha1.CRMAccessActive {
+		t.Fatal("the access values differ")
+	}
+}
+
+// The cleanup record carries the provider in krateo.audit.crm.provider, and its body names none.
+func TestCRMCleanupRecordCarriesTheProvider(t *testing.T) {
+	cr := newRequest("u")
+	cr.Status.CRM = &accessrequestv1alpha1.CRMStatus{RetentionResult: accessrequestv1alpha1.CRMCleanupCleared}
+	ev := crmCleanupEvent(cr, "hubspot")
+	if ev.Action != audit.ActionAccessRequestCRMCleanup || ev.CRMProvider != "hubspot" || strings.Contains(ev.Message, "hubspot") {
+		t.Fatalf("%+v", ev)
+	}
+	for _, e := range []audit.Event{deletionEvent(cr), decisionEvent(cr)} {
+		if e.CRMProvider != "" {
+			t.Fatalf("%s carries a CRM provider", e.Action)
+		}
 	}
 }

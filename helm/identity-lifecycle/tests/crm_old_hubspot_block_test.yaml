@@ -1,0 +1,92 @@
+# The old accessRequest.hubspot block (every earlier release ships it, enabled false, as a default) is inert;
+# it is refused only when enabled is true.
+suite: accessRequest old hubspot block
+templates:
+- templates/deployment.yaml
+- templates/crm-hubspot-externalsecret.yaml
+- templates/crm-validate.yaml
+release:
+  name: il
+  namespace: krateo-system
+set:
+  groupMemberships:
+    kog:
+      configurationRef:
+        name: keycloak-admin
+        namespace: krateo-system
+  accessRequest:
+    enabled: true
+    authn:
+      usernameCheckCRDVerified: true
+    keycloak:
+      url: https://kc.example.com
+      realm: krateo
+      issuer: https://kc.example.com/realms/krateo
+      clientId: il
+      clientSecretRef:
+        name: kc
+        key: secret
+    confirmation:
+      linkBaseUrl: https://cmp.example.com/request-access/confirm
+    smtp:
+      mailbox: noreply@example.com
+      tenantId: tenant
+      clientId: app
+    retention:
+      afterDecision: 720h
+  extraEnv:
+  - name: OTEL_ENABLED
+    value: 'true'
+  - name: OTEL_EXPORTER_OTLP_ENDPOINT
+    value: http://otel:4318
+tests:
+- it: the full default block of an earlier release (enabled false) renders, and the controller sees no copy
+  set:
+    accessRequest.hubspot:
+      enabled: false
+      portalId: ''
+      formGuid: ''
+      formsUrl: https://api-eu1.hsforms.com
+      apiUrl: https://api.hubapi.com
+      processingConsentText: ''
+      newsletterSubscriptionTypeId: 0
+      newsletterConsentText: ''
+      pageUri: ''
+      pageName: ''
+      tokenSecretRef:
+        name: hubspot-private-app
+        key: token
+      externalSecret:
+        enabled: false
+        storeRef:
+          kind: ClusterSecretStore
+          name: ''
+        remoteKey: ''
+        refreshInterval: 1h
+  asserts:
+  - isKind:
+      of: Deployment
+    template: templates/deployment.yaml
+  - notExists:
+      path: spec.template.spec.containers[0].env[?(@.name == "IDENTITY_LIFECYCLE_AR_CRM_ENABLED")]
+    template: templates/deployment.yaml
+  - hasDocuments:
+      count: 0
+    template: templates/crm-validate.yaml
+- it: the old block with enabled absent is inert too
+  template: templates/deployment.yaml
+  set:
+    accessRequest.hubspot:
+      portalId: ''
+  asserts:
+  - isKind:
+      of: Deployment
+- it: the old block with enabled true is refused, naming accessRequest.crm.hubspot
+  template: templates/crm-validate.yaml
+  set:
+    accessRequest.hubspot:
+      enabled: true
+      portalId: '123'
+  asserts:
+  - failedTemplate:
+      errorPattern: accessRequest\.hubspot\.enabled is true, but accessRequest\.hubspot was renamed.*accessRequest\.crm\.hubspot

@@ -306,54 +306,39 @@ spec:
                     format: date-time
                     type: string
                 type: object
-              decidedAt:
-                description: 'DecidedAt: when the controller first acted on the current
-                  decision.'
-                format: date-time
-                type: string
-              decidedBy:
-                description: |-
-                  DecidedBy: the user who made the decision, copied only from the
-                  server-side access.krateo.io/decided-by annotation.
-                type: string
-              emailQueuedAt:
-                description: 'EmailQueuedAt: when Keycloak last accepted the set-password
-                  email (204).'
-                format: date-time
-                type: string
-              group:
-                description: 'Group: the Keycloak group the user was added to.'
-                type: string
-              hubspot:
-                description: 'HubSpot: the state of the HubSpot copy, when HubSpot
-                  is configured.'
+              crm:
+                description: 'CRM: the state of the CRM copy, when a CRM is configured
+                  (accessRequest.crm.enabled).'
                 properties:
                   access:
-                    description: 'Access: the krateo_demo_access value HubSpot last
-                      accepted.'
+                    description: 'Access: the access value the CRM last accepted (approved,
+                      rejected or active).'
+                    type: string
+                  copiedAt:
+                    description: 'CopiedAt: when the CRM accepted the copy of the
+                      request (source portal).'
+                    format: date-time
                     type: string
                   failures:
-                    description: 'Failures: consecutive failed HubSpot writes; reset
-                      by a success.'
+                    description: 'Failures: consecutive failed CRM writes; reset by
+                      a success.'
                     format: int32
                     type: integer
-                  formSubmittedAt:
-                    description: |-
-                      FormSubmittedAt: when HubSpot accepted the Forms API submission
-                      (source portal).
+                  nextAttemptAt:
+                    description: 'NextAttemptAt: no CRM write is retried before this
+                      time.'
                     format: date-time
                     type: string
-                  nextAttemptAt:
-                    description: 'NextAttemptAt: no HubSpot write is retried before
-                      this time.'
-                    format: date-time
+                  provider:
+                    description: 'Provider: the CRM the copy is in (accessRequest.crm.provider).'
+                    maxLength: 64
                     type: string
                   retentionDoneAt:
                     description: |-
-                      RetentionDoneAt: when the retention cleanup of the HubSpot copy was done (the contact
-                      archived, its krateo_demo_* properties cleared, or no contact found). Set only from
-                      HubSpot's answer. A request is deleted by retention only after this is set (when the
-                      HubSpot copy is on): the request holds the only link to the contact.
+                      RetentionDoneAt: when the retention cleanup of the CRM copy was done (the contact
+                      archived, the properties the controller wrote cleared, or no contact found). Set only from
+                      the CRM's answer. A request is deleted by retention only after this is set (when the
+                      CRM copy is on): the request holds the only link to the contact.
                     format: date-time
                     type: string
                   retentionFailures:
@@ -380,10 +365,28 @@ spec:
                     - notfound
                     type: string
                   syncedAt:
-                    description: 'SyncedAt: when HubSpot last accepted a write.'
+                    description: 'SyncedAt: when the CRM last accepted a write.'
                     format: date-time
                     type: string
                 type: object
+              decidedAt:
+                description: 'DecidedAt: when the controller first acted on the current
+                  decision.'
+                format: date-time
+                type: string
+              decidedBy:
+                description: |-
+                  DecidedBy: the user who made the decision, copied only from the
+                  server-side access.krateo.io/decided-by annotation.
+                type: string
+              emailQueuedAt:
+                description: 'EmailQueuedAt: when Keycloak last accepted the set-password
+                  email (204).'
+                format: date-time
+                type: string
+              group:
+                description: 'Group: the Keycloak group the user was added to.'
+                type: string
               keycloakUserId:
                 description: 'KeycloakUserID: the id Keycloak answered when it created
                   the user.'

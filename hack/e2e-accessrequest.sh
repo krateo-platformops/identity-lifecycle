@@ -491,15 +491,17 @@ accessRequest:
     mailbox: noreply@e2e.example.invalid
   # A Conflict is re-checked on a short bounded backoff, so step 10b0 sees it exhausted.
   conflictRetry: {backoffBase: 2s, backoffMax: 4s, maxAttempts: 3}
-  # HubSpot on, but unreachable and without its token: it must never block a request.
-  hubspot:
+  # The CRM copy on (HubSpot), but unreachable and without its token: it must never block a request.
+  crm:
     enabled: true
-    portalId: "1"
-    formGuid: e2e-unreachable
-    formsUrl: https://hubspot-forms.invalid
-    apiUrl: https://hubspot-api.invalid
-    processingConsentText: e2e
-    tokenSecretRef: {name: hubspot-private-app-absent, key: token}
+    provider: hubspot
+    hubspot:
+      portalId: "1"
+      formGuid: e2e-unreachable
+      formsUrl: https://hubspot-forms.invalid
+      apiUrl: https://hubspot-api.invalid
+      processingConsentText: e2e
+      tokenSecretRef: {name: hubspot-private-app-absent, key: token}
   intake:
     enabled: true
     ratePerMinute: 600
@@ -967,7 +969,7 @@ expect "$(kcmails $E_ADA)" 1 "the set-password email ARRIVED at the sink"
 MID=$(curl -sf "$MP/api/v1/search?query=to:%22$E_ADA%22&limit=200" | jq -r --arg c "$CONFIRM_SUBJECT" '[.messages[] | select(.Subject != $c)] | .[0].ID')
 curl -sf "$MP/api/v1/message/$MID" | jq -r '.Text' > "$W/mail.txt"
 grep -q 'execute-actions\|action-token' "$W/mail.txt" && pass "the email carries the action link" || fail "no action link in the email"
-expect "$(ar "$R" '{.status.conditions[?(@.type=="HubSpotSynced")].status}')" "False" "HubSpot unreachable: HubSpotSynced=False, the request not blocked"
+expect "$(ar "$R" '{.status.conditions[?(@.type=="CRMSynced")].status}')" "False" "CRM (HubSpot) unreachable: CRMSynced=False, the request not blocked"
 
 step "8b. the join is a GroupMembership written by the KOG: no ownerReference, the KOG's client in the admin events, the email after it"
 GMN="$R-join"
@@ -1508,7 +1510,7 @@ step "14a. the request wakes when its membership turns Member: the watch, not th
 # GroupMembership (it has no ownerReference to the request): the membership turning Member must wake the request.
 # HubSpot is switched off for it too: its unreachable fixture retries on a backoff of its own (30s and up) that
 # shortens the request's requeue and would wake it without the watch (seen with the watch removed: 12 s).
-IL_ENV=IDENTITY_LIFECYCLE_POLL_INTERVAL; HS_ENV=IDENTITY_LIFECYCLE_AR_HUBSPOT_ENABLED
+IL_ENV=IDENTITY_LIFECYCLE_POLL_INTERVAL; HS_ENV=IDENTITY_LIFECYCLE_AR_CRM_ENABLED
 kubectl -n krateo-system set env deploy/identity-lifecycle-controller $IL_ENV=10m $HS_ENV=false >/dev/null
 kubectl -n krateo-system rollout status deploy/identity-lifecycle-controller --timeout=180s >/dev/null 2>&1 \
   && pass "the controller runs with a 10m poll interval and no HubSpot for this arm" || fail "rollout with the 10m poll"

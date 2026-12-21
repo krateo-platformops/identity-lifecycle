@@ -18,7 +18,7 @@ import (
 	groupmembershipv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/groupmembership/v1alpha1"
 	at "github.com/krateo-platformops/identity-lifecycle/internal/auditing/auditingtest"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/authn"
-	"github.com/krateo-platformops/identity-lifecycle/internal/clients/hubspot"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm/hubspot"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp/idptest"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
 	plumbingevent "github.com/krateo-platformops/plumbing/kubeutil/event"
@@ -133,14 +133,16 @@ func (f *fakeHubSpot) Path(kind string) string {
 }
 
 type harness struct {
-	t     *testing.T
-	fk    *idptest.Keycloak
-	hs    *fakeHubSpot
-	audit *at.Harness
-	kube  client.Client
-	r     *reconciler.Reconciler
-	c     *connector
-	key   client.ObjectKey
+	t  *testing.T
+	fk *idptest.Keycloak
+	hs *fakeHubSpot
+	// hsTokenFile is the fake private-app token file the CRM provider reads.
+	hsTokenFile string
+	audit       *at.Harness
+	kube        client.Client
+	r           *reconciler.Reconciler
+	c           *connector
+	key         client.ObjectKey
 
 	mu  sync.Mutex
 	now time.Time
@@ -287,7 +289,7 @@ func (h *harness) authnFails(code int, cause string) {
 
 type harnessOpt func(*option.AccessRequestOptions)
 
-func withoutHubSpot(o *option.AccessRequestOptions) { o.HubSpot = nil }
+func withoutCRM(o *option.AccessRequestOptions) { o.CRM = nil }
 
 func newRequest(username string) *accessrequestv1alpha1.AccessRequest {
 	return &accessrequestv1alpha1.AccessRequest{
@@ -363,6 +365,7 @@ func newHarness(t *testing.T, cr *accessrequestv1alpha1.AccessRequest, objs []cl
 		Build()
 	h.kube = kube
 
+	h.hsTokenFile = write("hubspot-token", hubspotToken)
 	o := option.AccessRequestOptions{
 		KeycloakBaseURL:    fk.URL(),
 		KeycloakRealm:      idptest.Realm,
@@ -370,14 +373,11 @@ func newHarness(t *testing.T, cr *accessrequestv1alpha1.AccessRequest, objs []cl
 		KeycloakIssuer:     testIssuer,
 		KeycloakSecretFile: write("keycloak-client-secret", idptest.ClientSecret),
 		Authn:              option.AuthnOptions{URL: h.authn.srv.URL, TokenFile: write("authn-token", "projected-token-fixture")},
-		HubSpot: &option.HubSpotOptions{
-			Config: hubspot.Config{
-				PortalID: "146", FormGUID: "form-guid", FormsBaseURL: hs.srv.URL, APIBaseURL: hs.srv.URL,
-				ProcessingConsentText:        "I agree to the processing of my data.",
-				NewsletterSubscriptionTypeID: 42, NewsletterConsentText: "Send me news.",
-			},
-			TokenFile: write("hubspot-token", hubspotToken),
-		},
+		CRM: hubspot.NewProvider(hubspot.Config{
+			PortalID: "146", FormGUID: "form-guid", FormsBaseURL: hs.srv.URL, APIBaseURL: hs.srv.URL,
+			ProcessingConsentText:        "I agree to the processing of my data.",
+			NewsletterSubscriptionTypeID: 42, NewsletterConsentText: "Send me news.",
+		}, h.hsTokenFile),
 	}
 	for _, f := range opts {
 		f(&o)
@@ -417,7 +417,7 @@ func (h *harness) advance(d time.Duration) {
 // settle lets the form submission's settle time pass, and reconciles.
 func (h *harness) settle() {
 	h.t.Helper()
-	h.advance(formSettle + time.Second)
+	h.advance(copySettle + time.Second)
 	h.reconcile()
 }
 

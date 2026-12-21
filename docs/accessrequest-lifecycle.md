@@ -111,7 +111,7 @@ do (the controller treats any deletion the same way, whoever makes it):
   request for the same username is a `Conflict` on that user (the controller never adopts a user
   that this request did not create).
 - send any email, to the requester or anyone else.
-- change the HubSpot contact, if the copy is on: it keeps the last access value it was given.
+- change the CRM contact, if the copy is on: it keeps the last access value it was given.
 - keep the decision's record: afterwards the rejection or approval survives only in your
   apiserver audit log and, where it is on, HubSpot.
 
@@ -126,9 +126,9 @@ audit records of its decision and of its deletion are confirmed (the OTLP endpoi
 with `RetentionBlocked`. The finalizer path above is the same: the deletion is an ordinary one. See the README
 section "Retention of decided requests (data protection)".
 
-With the HubSpot copy on (`accessRequest.hubspot.enabled`, which requires retention), the retention sweep cleans the contact up
-**before** it deletes the request, the request being the only link to it: a contact the request's own form submission created
-and that is not subscribed to the newsletter is archived (HubSpot's recycle bin); any other contact is kept and its
-`krateo_demo_*` properties cleared; none found is done. The result is `status.hubspot.retentionResult` and the audit record
-`accessrequest.hubspot_cleanup`. HubSpot unreachable keeps the request (`RetentionBlocked`, reason `HubSpotCleanupPending`) and
-retries on a doubling backoff. That cleanup is the retention's own and is not part of the ordinary deletion described above.
+With the CRM copy on (`accessRequest.crm.enabled`, which requires retention), the retention sweep asks the provider to clean the
+copy up **before** it deletes the request, the request being the only link to it. HubSpot (the first provider): a contact the
+request's own copy created and that is not subscribed to the newsletter is archived (HubSpot's recycle bin); any other contact
+is kept and its `krateo_demo_*` properties (and `crm.hubspot.formUsernameProperty`, when set) cleared; none found is done. The
+result is `status.crm.retentionResult` and the audit record `accessrequest.crm_cleanup`. The CRM unreachable keeps the request
+(`RetentionBlocked`, reason `CRMCleanupPending`) and retries on a doubling backoff. That cleanup is the retention's own and is not part of the ordinary deletion described above.

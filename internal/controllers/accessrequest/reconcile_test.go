@@ -27,7 +27,7 @@ import (
 )
 
 func TestPendingWritesNothingToKeycloak(t *testing.T) {
-	h := newHarness(t, nil, nil, withoutHubSpot)
+	h := newHarness(t, nil, nil, withoutCRM)
 	for i := 0; i < 3; i++ {
 		if res := h.reconcile(); res.RequeueAfter != pollInterval {
 			t.Fatalf("pending: want a poll requeue, got %+v", res)
@@ -60,10 +60,10 @@ func TestApproveHappyPath(t *testing.T) {
 	if got := h.hs.Calls(hsContact); got != 0 {
 		t.Fatalf("the contact update waits for HubSpot to create the contact from the form, got %d", got)
 	}
-	if c := h.get().GetCondition(accessrequestv1alpha1.TypeHubSpotSynced); c.Reason != accessrequestv1alpha1.ReasonHubSpotPending {
-		t.Fatalf("want HubSpotSynced Pending while the copy settles, got %s", c.Reason)
+	if c := h.get().GetCondition(accessrequestv1alpha1.TypeCRMSynced); c.Reason != accessrequestv1alpha1.ReasonCRMPending {
+		t.Fatalf("want CRMSynced Pending while the copy settles, got %s", c.Reason)
 	}
-	h.advance(formSettle + time.Second)
+	h.advance(copySettle + time.Second)
 	h.reconcile()
 
 	cr := h.get()
@@ -112,8 +112,8 @@ func TestApproveHappyPath(t *testing.T) {
 	if cr.Status.DecidedBy != testAdmin || cr.Status.DecidedAt == nil {
 		t.Fatalf("want decidedBy from the stamp, got %q", cr.Status.DecidedBy)
 	}
-	if hs := cr.Status.HubSpot; hs == nil || hs.Access != accessrequestv1alpha1.HubSpotAccessApproved {
-		t.Fatalf("want HubSpot access approved, got %+v", cr.Status.HubSpot)
+	if hs := cr.Status.CRM; hs == nil || hs.Access != accessrequestv1alpha1.CRMAccessApproved {
+		t.Fatalf("want HubSpot access approved, got %+v", cr.Status.CRM)
 	}
 	if !strings.Contains(h.hs.Path(hsContact), "/crm/v3/objects/contacts/ada@example.com?idProperty=email") {
 		t.Fatalf("a portal contact is addressed by email, got %q", h.hs.Path(hsContact))
@@ -157,8 +157,8 @@ func TestApproveHappyPath(t *testing.T) {
 		}
 		delete(h.authn.claims, "ada")
 	}
-	if cr.Status.HubSpot.Access != accessrequestv1alpha1.HubSpotAccessApproved || h.hs.Calls(hsContact) != 1 {
-		t.Fatalf("want HubSpot still approved (1 contact update), got %q after %d", cr.Status.HubSpot.Access, h.hs.Calls(hsContact))
+	if cr.Status.CRM.Access != accessrequestv1alpha1.CRMAccessApproved || h.hs.Calls(hsContact) != 1 {
+		t.Fatalf("want HubSpot still approved (1 contact update), got %q after %d", cr.Status.CRM.Access, h.hs.Calls(hsContact))
 	}
 
 	// authn unreachable: no answer is no sign-in.
@@ -277,7 +277,7 @@ func TestCreateAnswered409IsAConflict(t *testing.T) {
 }
 
 func TestEmailFailureRetriesWithoutRecreatingTheUser(t *testing.T) {
-	h := newHarness(t, nil, nil, withoutHubSpot)
+	h := newHarness(t, nil, nil, withoutCRM)
 	h.reconcile()
 	h.decide(accessrequestv1alpha1.DecisionApproved, true)
 	h.fk.Force(idptest.CallActions, http.StatusInternalServerError) // e.g. SMTP down
@@ -321,7 +321,7 @@ func TestEmailFailureRetriesWithoutRecreatingTheUser(t *testing.T) {
 // membership is in effect the same pass sends it, and the user and the
 // GroupMembership are not made again.
 func TestEmailWaitsForTheMembershipToBeInEffect(t *testing.T) {
-	h := newHarness(t, nil, nil, withoutHubSpot)
+	h := newHarness(t, nil, nil, withoutCRM)
 	h.gmWaits(groupmembershipv1alpha1.PhaseWaitingForGroup)
 	h.reconcile()
 	h.decide(accessrequestv1alpha1.DecisionApproved, true)
@@ -355,7 +355,7 @@ func TestEmailWaitsForTheMembershipToBeInEffect(t *testing.T) {
 // Warning event is raised at once, and no email is sent; a membership that is
 // merely waiting for a group keeps the generic Pending reason.
 func TestAccessRequestNamesANotAdmittedGroupMembership(t *testing.T) {
-	h := newHarness(t, nil, nil, withoutHubSpot)
+	h := newHarness(t, nil, nil, withoutCRM)
 	h.gmWaits(groupmembershipv1alpha1.PhaseNotAdmitted)
 	h.reconcile()
 	h.decide(accessrequestv1alpha1.DecisionApproved, true)
@@ -379,7 +379,7 @@ func TestAccessRequestNamesANotAdmittedGroupMembership(t *testing.T) {
 }
 
 func TestWaitingGroupMembershipIsNotReportedNotAdmitted(t *testing.T) {
-	h := newHarness(t, nil, nil, withoutHubSpot)
+	h := newHarness(t, nil, nil, withoutCRM)
 	h.gmWaits(groupmembershipv1alpha1.PhaseWaitingForGroup)
 	h.reconcile()
 	h.decide(accessrequestv1alpha1.DecisionApproved, true)
@@ -400,7 +400,7 @@ func TestAnExistingGroupMembershipOfAnotherSpecIsAConflict(t *testing.T) {
 			IdentityProvider: groupmembershipv1alpha1.GroupMembershipIdentityProvider{Realm: idptest.Realm},
 		},
 	}
-	h := newHarness(t, nil, []client.Object{other}, withoutHubSpot)
+	h := newHarness(t, nil, []client.Object{other}, withoutCRM)
 	h.reconcile()
 	h.decide(accessrequestv1alpha1.DecisionApproved, true)
 	h.reconcile()
@@ -419,7 +419,7 @@ func TestAnExistingGroupMembershipOfAnotherSpecIsAConflict(t *testing.T) {
 	// The same membership already there (a pass that lost its answer): it is used, not made again.
 	same := other.DeepCopy()
 	same.ResourceVersion, same.Spec.Username = "", "ada"
-	h2 := newHarness(t, nil, []client.Object{same}, withoutHubSpot)
+	h2 := newHarness(t, nil, []client.Object{same}, withoutCRM)
 	h2.gmBecomesMember()
 	h2.reconcile()
 	h2.decide(accessrequestv1alpha1.DecisionApproved, true)
@@ -431,7 +431,7 @@ func TestAnExistingGroupMembershipOfAnotherSpecIsAConflict(t *testing.T) {
 
 // Deleting the request leaves the membership: it owns nothing its deletion removes.
 func TestDeletingTheRequestKeepsTheGroupMembership(t *testing.T) {
-	h := newHarness(t, nil, nil, withoutHubSpot)
+	h := newHarness(t, nil, nil, withoutCRM)
 	h.reconcile()
 	h.decide(accessrequestv1alpha1.DecisionApproved, true)
 	h.reconcile()
@@ -450,7 +450,7 @@ func TestDeletingTheRequestKeepsTheGroupMembership(t *testing.T) {
 func TestOurPersistedUserIsNotAConflict(t *testing.T) {
 	// A user id is persisted (the create succeeded on an earlier pass), and
 	// the user exists at Keycloak under the name: the request resumes.
-	h := newHarness(t, nil, nil, withoutHubSpot)
+	h := newHarness(t, nil, nil, withoutCRM)
 	id := h.fk.AddUser("ada")
 	h.reconcile()
 	cr := h.get()
@@ -468,7 +468,7 @@ func TestOurPersistedUserIsNotAConflict(t *testing.T) {
 }
 
 func TestResend(t *testing.T) {
-	h := newHarness(t, nil, nil, withoutHubSpot)
+	h := newHarness(t, nil, nil, withoutCRM)
 	h.reconcile()
 	h.annotate(accessrequestv1alpha1.AnnotationResend, "t0") // asked before the first email: answered by it
 	h.decide(accessrequestv1alpha1.DecisionApproved, true)
@@ -513,8 +513,8 @@ func TestReject(t *testing.T) {
 	if n := h.keycloakWrites() + h.fk.Calls(idptest.CallLookupUser); n != 0 {
 		t.Fatalf("a rejection calls Keycloak %d time(s), want 0", n)
 	}
-	if cr.Status.HubSpot == nil || cr.Status.HubSpot.Access != accessrequestv1alpha1.HubSpotAccessRejected {
-		t.Fatalf("want HubSpot access rejected, got %+v", cr.Status.HubSpot)
+	if cr.Status.CRM == nil || cr.Status.CRM.Access != accessrequestv1alpha1.CRMAccessRejected {
+		t.Fatalf("want HubSpot access rejected, got %+v", cr.Status.CRM)
 	}
 	var body map[string]map[string]string
 	_ = json.Unmarshal(h.hs.Body(hsContact), &body)
@@ -525,7 +525,7 @@ func TestReject(t *testing.T) {
 }
 
 func TestDeletionReleasesTheFinalizerAndKeepsTheUser(t *testing.T) {
-	h := newHarness(t, nil, nil, withoutHubSpot)
+	h := newHarness(t, nil, nil, withoutCRM)
 	h.reconcile()
 	h.decide(accessrequestv1alpha1.DecisionApproved, true)
 	h.reconcile()
@@ -560,13 +560,13 @@ func TestHubSpotDownDoesNotBlock(t *testing.T) {
 	if cr.Status.Phase != accessrequestv1alpha1.PhaseEmailQueued {
 		t.Fatalf("HubSpot down must not block the request: phase %q", cr.Status.Phase)
 	}
-	hs := cr.Status.HubSpot
-	if hs == nil || hs.Failures == 0 || hs.NextAttemptAt == nil || hs.FormSubmittedAt != nil {
+	hs := cr.Status.CRM
+	if hs == nil || hs.Failures == 0 || hs.NextAttemptAt == nil || hs.CopiedAt != nil {
 		t.Fatalf("want the failure counted with a retry time, got %+v", hs)
 	}
-	c := cr.GetCondition(accessrequestv1alpha1.TypeHubSpotSynced)
-	if c.Status != metav1.ConditionFalse || c.Reason != accessrequestv1alpha1.ReasonHubSpotFailed || strings.Contains(c.Message, hubspotToken) {
-		t.Fatalf("want HubSpotSynced False Failed, got %s %s %q", c.Status, c.Reason, c.Message)
+	c := cr.GetCondition(accessrequestv1alpha1.TypeCRMSynced)
+	if c.Status != metav1.ConditionFalse || c.Reason != accessrequestv1alpha1.ReasonCRMFailed || strings.Contains(c.Message, hubspotToken) {
+		t.Fatalf("want CRMSynced False Failed, got %s %s %q", c.Status, c.Reason, c.Message)
 	}
 	if res.RequeueAfter <= 0 || res.RequeueAfter >= pollInterval {
 		t.Fatalf("the requeue must honour the HubSpot backoff (< poll), got %v", res.RequeueAfter)
@@ -586,12 +586,12 @@ func TestHubSpotDownDoesNotBlock(t *testing.T) {
 	h.reconcile() // the form
 	h.settle()    // the contact
 	cr = h.get()
-	hs = cr.Status.HubSpot
-	if hs.FormSubmittedAt == nil || hs.Access != accessrequestv1alpha1.HubSpotAccessApproved || hs.Failures != 0 || hs.NextAttemptAt != nil {
+	hs = cr.Status.CRM
+	if hs.CopiedAt == nil || hs.Access != accessrequestv1alpha1.CRMAccessApproved || hs.Failures != 0 || hs.NextAttemptAt != nil {
 		t.Fatalf("want the copy current, got %+v", hs)
 	}
-	if c := cr.GetCondition(accessrequestv1alpha1.TypeHubSpotSynced); c.Status != metav1.ConditionTrue {
-		t.Fatalf("want HubSpotSynced True, got %s %q", c.Status, c.Message)
+	if c := cr.GetCondition(accessrequestv1alpha1.TypeCRMSynced); c.Status != metav1.ConditionTrue {
+		t.Fatalf("want CRMSynced True, got %s %q", c.Status, c.Message)
 	}
 	if h.fk.Calls(idptest.CallCreateUser) != 1 || h.fk.Calls(idptest.CallActions) != 1 {
 		t.Fatal("the HubSpot retries must not repeat Keycloak writes")
@@ -600,15 +600,15 @@ func TestHubSpotDownDoesNotBlock(t *testing.T) {
 
 func TestHubSpotTokenMissingIsAFailureNotABlock(t *testing.T) {
 	h := newHarness(t, nil, nil)
-	if err := os.Remove(h.c.opts.HubSpot.TokenFile); err != nil {
+	if err := os.Remove(h.hsTokenFile); err != nil {
 		t.Fatal(err)
 	}
 	h.reconcile()
 	h.decide(accessrequestv1alpha1.DecisionRejected, true)
 	h.settle()
 	cr := h.get()
-	if cr.Status.Phase != accessrequestv1alpha1.PhaseRejected || cr.Status.HubSpot.Failures == 0 || h.hs.Calls(hsContact) != 0 {
-		t.Fatalf("want Rejected, a counted failure and no contact call; got %q %+v", cr.Status.Phase, cr.Status.HubSpot)
+	if cr.Status.Phase != accessrequestv1alpha1.PhaseRejected || cr.Status.CRM.Failures == 0 || h.hs.Calls(hsContact) != 0 {
+		t.Fatalf("want Rejected, a counted failure and no contact call; got %q %+v", cr.Status.Phase, cr.Status.CRM)
 	}
 }
 
@@ -651,7 +651,7 @@ func (g *observingIdP) ExecuteActionsEmail(ctx context.Context, id string, e idp
 }
 
 func TestEachStepIsPersistedBeforeTheNext(t *testing.T) {
-	h := newHarness(t, nil, nil, withoutHubSpot)
+	h := newHarness(t, nil, nil, withoutCRM)
 	obs := &observingIdP{h: h}
 	inner := h.c.newGateway
 	h.c.newGateway = func(o idp.KeycloakOpts) idp.UserGateway { obs.UserGateway = inner(o); return obs }
@@ -677,7 +677,7 @@ func TestEachStepIsPersistedBeforeTheNext(t *testing.T) {
 // earlier one: a decision acts only when decided-value is the current
 // decision.
 func TestStaleStampIsNeverActedOn(t *testing.T) {
-	h := newHarness(t, nil, nil, withoutHubSpot)
+	h := newHarness(t, nil, nil, withoutCRM)
 	h.reconcile()
 	h.decide(accessrequestv1alpha1.DecisionApproved, true)
 	h.reconcile()
@@ -718,7 +718,7 @@ func TestStaleStampIsNeverActedOn(t *testing.T) {
 }
 
 func TestStampWithoutValueFailsClosed(t *testing.T) {
-	h := newHarness(t, nil, nil, withoutHubSpot)
+	h := newHarness(t, nil, nil, withoutCRM)
 	h.reconcile()
 	h.redecide(accessrequestv1alpha1.DecisionApproved)
 	h.annotate(accessrequestv1alpha1.AnnotationDecidedBy, testAdmin) // decided-by alone
@@ -730,7 +730,7 @@ func TestStampWithoutValueFailsClosed(t *testing.T) {
 
 func TestKeycloakUserMismatchTakesNoAction(t *testing.T) {
 	t.Run("recreated after the email", func(t *testing.T) {
-		h := newHarness(t, nil, nil, withoutHubSpot)
+		h := newHarness(t, nil, nil, withoutCRM)
 		h.reconcile()
 		h.decide(accessrequestv1alpha1.DecisionApproved, true)
 		h.reconcile()
@@ -756,7 +756,7 @@ func TestKeycloakUserMismatchTakesNoAction(t *testing.T) {
 		}
 	})
 	t.Run("deleted before the email", func(t *testing.T) {
-		h := newHarness(t, nil, nil, withoutHubSpot)
+		h := newHarness(t, nil, nil, withoutCRM)
 		h.reconcile()
 		h.decide(accessrequestv1alpha1.DecisionApproved, true)
 		h.fk.Force(idptest.CallActions, http.StatusInternalServerError)
@@ -791,7 +791,7 @@ func (h *harness) getKey(key client.ObjectKey) *accessrequestv1alpha1.AccessRequ
 
 func TestDuplicateUsernameIsSurfacedAndNeverCrossActs(t *testing.T) {
 	other := secondRequest("ar-other", "eve@example.com", "ada")
-	h := newHarness(t, nil, []client.Object{other}, withoutHubSpot)
+	h := newHarness(t, nil, []client.Object{other}, withoutCRM)
 	okey := client.ObjectKeyFromObject(other)
 	h.reconcile()
 	if _, err := h.reconcileKey(okey); err != nil {
@@ -870,7 +870,7 @@ func (g blindLookup) LookupUserID(ctx context.Context, u string) (string, error)
 
 func TestConcurrentApprovalsAreSerializedByKeycloak(t *testing.T) {
 	other := secondRequest("ar-other", "eve@example.com", "ada")
-	h := newHarness(t, nil, []client.Object{other}, withoutHubSpot)
+	h := newHarness(t, nil, []client.Object{other}, withoutCRM)
 	blind := false
 	inner := h.c.newGateway
 	h.c.newGateway = func(o idp.KeycloakOpts) idp.UserGateway { return blindLookup{inner(o), &blind} }
@@ -907,7 +907,7 @@ func TestConcurrentApprovalsAreSerializedByKeycloak(t *testing.T) {
 // an admin-triggered execute-actions email, so the controller's record,
 // condition and counter are where a failed send shows.
 func TestEmailAnswered500IsTheOnlyFailureSignal(t *testing.T) {
-	h := newHarness(t, nil, nil, withoutHubSpot)
+	h := newHarness(t, nil, nil, withoutCRM)
 	h.reconcile()
 	h.decide(accessrequestv1alpha1.DecisionApproved, true)
 	h.fk.Force(idptest.CallActions, http.StatusInternalServerError) // "Failed to send execute actions email"
@@ -973,7 +973,7 @@ func TestEmailFailureReason(t *testing.T) {
 func TestApprovalRefusesAnInvalidUsername(t *testing.T) {
 	for _, name := range []string{"admin", "kube-x", "system-ops", "Ada", "ab", strings.Repeat("a", 57), "a_b"} {
 		t.Run(name, func(t *testing.T) {
-			h := newHarness(t, newRequest(name), nil, withoutHubSpot)
+			h := newHarness(t, newRequest(name), nil, withoutCRM)
 			h.reconcile()
 			h.decide(accessrequestv1alpha1.DecisionApproved, true)
 			h.reconcile()
@@ -994,7 +994,7 @@ func TestApprovalRefusesAnInvalidUsername(t *testing.T) {
 // pass finds a user carrying this request's UID and adopts it: no second
 // create, then the join and the email.
 func TestLostCreateAnswerIsAdopted(t *testing.T) {
-	h := newHarness(t, nil, nil, withoutHubSpot)
+	h := newHarness(t, nil, nil, withoutCRM)
 	h.reconcile()
 	h.decide(accessrequestv1alpha1.DecisionApproved, true)
 	h.failStatus = true
@@ -1042,7 +1042,7 @@ func TestAdoptionIsBoundToThisRequest(t *testing.T) {
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
-			h := newHarness(t, nil, c.objs, withoutHubSpot)
+			h := newHarness(t, nil, c.objs, withoutCRM)
 			h.fk.AddUserWithAttributes("ada", c.attrs)
 			if c.twin {
 				h.fk.AddUserWithAttributes("ada-twin", map[string][]string{AttributeAccessRequestUID: {testUID}})
@@ -1065,7 +1065,7 @@ func TestAdoptionIsBoundToThisRequest(t *testing.T) {
 		})
 	}
 	t.Run("the search answers another UID: the controller checks again", func(t *testing.T) {
-		h := newHarness(t, nil, nil, withoutHubSpot)
+		h := newHarness(t, nil, nil, withoutCRM)
 		id := h.fk.AddUserWithAttributes("ada", map[string][]string{AttributeAccessRequestUID: {testUID + "0"}})
 		inner := h.c.newGateway
 		h.c.newGateway = func(o idp.KeycloakOpts) idp.UserGateway {
@@ -1079,7 +1079,7 @@ func TestAdoptionIsBoundToThisRequest(t *testing.T) {
 		}
 	})
 	t.Run("the user with this UID is not the one holding the name", func(t *testing.T) {
-		h := newHarness(t, nil, nil, withoutHubSpot)
+		h := newHarness(t, nil, nil, withoutCRM)
 		h.fk.AddUser("ada")
 		inner := h.c.newGateway
 		h.c.newGateway = func(o idp.KeycloakOpts) idp.UserGateway {
@@ -1093,7 +1093,7 @@ func TestAdoptionIsBoundToThisRequest(t *testing.T) {
 		}
 	})
 	t.Run("this UID, nothing else holds the name: adopted", func(t *testing.T) {
-		h := newHarness(t, nil, nil, withoutHubSpot)
+		h := newHarness(t, nil, nil, withoutCRM)
 		id := h.fk.AddUserWithAttributes("ada", map[string][]string{AttributeAccessRequestUID: {testUID}})
 		h.reconcile()
 		h.decide(accessrequestv1alpha1.DecisionApproved, true)
@@ -1110,7 +1110,7 @@ func TestAdoptionIsBoundToThisRequest(t *testing.T) {
 // TestServiceAccountStampIsIgnored: a decided-by naming a ServiceAccount is
 // never a decision (the policy refuses it; the controller does too).
 func TestServiceAccountStampIsIgnored(t *testing.T) {
-	h := newHarness(t, nil, nil, withoutHubSpot)
+	h := newHarness(t, nil, nil, withoutCRM)
 	h.reconcile()
 	h.redecide(accessrequestv1alpha1.DecisionApproved)
 	h.annotate(accessrequestv1alpha1.AnnotationDecidedBy, "system:serviceaccount:krateo-system:identity-lifecycle-controller")
@@ -1147,7 +1147,7 @@ func (g flipOnCreate) CreateUser(ctx context.Context, u idp.NewUser) (string, id
 }
 
 func TestDecisionWithdrawnDuringTheCreateStopsTheRest(t *testing.T) {
-	h := newHarness(t, nil, nil, withoutHubSpot)
+	h := newHarness(t, nil, nil, withoutCRM)
 	inner := h.c.newGateway
 	h.c.newGateway = func(o idp.KeycloakOpts) idp.UserGateway { return flipOnCreate{inner(o), h} }
 	h.reconcile()
@@ -1192,7 +1192,7 @@ func TestNameCheckFailsClosed(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(fmt.Sprintf("%d %s", c.code, c.cause), func(t *testing.T) {
-			h := newHarness(t, nil, nil, withoutHubSpot)
+			h := newHarness(t, nil, nil, withoutCRM)
 			h.reconcile()
 			h.decide(accessrequestv1alpha1.DecisionApproved, true)
 			h.authnFails(c.code, c.cause)
@@ -1220,7 +1220,7 @@ func TestNameCheckFailsClosed(t *testing.T) {
 		})
 	}
 	t.Run("authn unreachable", func(t *testing.T) {
-		h := newHarness(t, nil, nil, withoutHubSpot)
+		h := newHarness(t, nil, nil, withoutCRM)
 		h.authn.srv.Close()
 		h.reconcile()
 		h.decide(accessrequestv1alpha1.DecisionApproved, true)
@@ -1237,7 +1237,7 @@ func TestNameCheckFailsClosed(t *testing.T) {
 // control with propagation off fails the same assertion.
 func TestNameCheckJoinsTheReconcileTrace(t *testing.T) {
 	check := func(prop propagation.TextMapPropagator) (string, string) {
-		h := newHarness(t, nil, nil, withoutHubSpot)
+		h := newHarness(t, nil, nil, withoutCRM)
 		h.c.names = authn.New(authn.Config{URL: h.authn.srv.URL, TokenFile: h.c.opts.Authn.TokenFile, Propagator: prop})
 		h.reconcile()
 		h.decide(accessrequestv1alpha1.DecisionApproved, true)
