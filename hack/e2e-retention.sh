@@ -422,6 +422,16 @@ waitFor 120 sh -c "kubectl -n $NS get accessrequest ar-app >/dev/null 2>&1 && ex
   && pass "ar-app and ar-rej are deleted" || { fail "still there: $(kubectl -n "$NS" get accessrequests -o name | tr '\n' ' ')"; diagnose; }
 NOW=$(date -u +%s)
 [ "$NOW" -ge $(( APP_AT + RET_S )) ] && [ "$NOW" -ge $(( REJ_AT + RET_S )) ] && pass "NOT BEFORE the window: seen gone $(( NOW - APP_AT ))s after the decision (window $RETENTION)" || fail "deleted before the window"
+# The collector writes the sink's file in batches, so a record can lag the deletion it describes: wait (bounded, 60s)
+# for both deletion records before comparing, and say plainly which one never arrived.
+for _ in $(seq 1 30); do
+  [ "$(uid_rec_count "$APP_UID" accessrequest.retention_delete)" -ge 1 ] 2>/dev/null && [ "$(uid_rec_count "$REJ_UID" accessrequest.retention_delete)" -ge 1 ] 2>/dev/null && break
+  sleep 2
+done
+for r in ar-app ar-rej; do
+  [ "$(uid_rec_count "$(uid_of "$r")" accessrequest.retention_delete)" -ge 1 ] 2>/dev/null \
+    || echo "      $r: its deletion record did not reach the collector file within 60s of the deletion (collector lag, or never emitted)"
+done
 for r in ar-app ar-rej; do
   atleast1 "$(uid_rec_count "$(uid_of "$r")" accessrequest.retention_delete)" "$r: its deletion record is in the audit trail"
   [ "$(rec_ts "$r" accessrequest.decision)" -le "$(uid_rec_ts "$(uid_of "$r")" accessrequest.retention_delete)" ] 2>/dev/null \
