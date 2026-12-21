@@ -193,18 +193,17 @@ YAML
 waitFor 60 sh -c "[ \"\$(kubectl get userlifecycle upgdeact -o jsonpath='{.status.phase}')\" = Deprovisioned ]" \
   && upass "upgdeact is Deactivated and Deprovisioned on $UPGRADE_FROM" || ufail "upgdeact phase on $UPGRADE_FROM: $(kubectl get userlifecycle upgdeact -o jsonpath='{.status.phase}')"
 if [ "$OLD_ADOPTS" = 1 ]; then
-  # A release that adopts also removes: it may already have adopted upgdeact and removed it. The end state (out of /tenants,
-  # no GroupMembership) is asserted after the upgrade, as for any release; before it nothing is asserted.
-  echo "      INFO upgdeact on $UPGRADE_FROM (adopts): in /tenants now? $(kc_in_tenants upgdeact && echo yes || echo no)"
+  # A release that adopts also removes: it adopts upgdeact, then its leaver removes the deactivated user. Wait for that, so the
+  # state before the upgrade is known and not raced: out of /tenants and no GroupMembership left. The audit sink does not exist
+  # yet (the old release has no OTEL settings), so no leave record can exist for it, and none is expected below.
+  deact_removed() { ! kc_in_tenants upgdeact && [ "$(gms_of upgdeact)" = 0 ]; }
+  waitFor "$ADOPT_WINDOW" deact_removed \
+    && upass "$UPGRADE_FROM (adopts) removed the deactivated upgdeact by itself: out of /tenants, no GroupMembership" || ufail "$UPGRADE_FROM adopts but upgdeact is still in /tenants or has a GroupMembership after $ADOPT_WINDOW s"
 else
   kc_in_tenants upgdeact && upass "upgdeact is still in /tenants (the gap the adoption closes)" || ufail "upgdeact left /tenants on $UPGRADE_FROM"
 fi
 
 step "U2c. the audit sink, and the values the adoption steps need (the audit plane, the identity-provider Secret of the leaver)"
-# Whether the old release has ALREADY removed upgdeact (it adopts, then its leaver removes the deactivated user), read before the
-# audit sink exists: a removal that happened before the sink cannot have a record in the trail, whatever release wrote it.
-if kc_in_tenants upgdeact; then DEACT_GONE_BEFORE_SINK=0; else DEACT_GONE_BEFORE_SINK=1; fi
-echo "      INFO upgdeact already removed from /tenants by $UPGRADE_FROM before the audit sink starts: $DEACT_GONE_BEFORE_SINK"
 OTEL_IMAGE=${OTEL_IMAGE:-ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.166.0}
 kubectl create ns otel-sink >/dev/null 2>&1
 kubectl -n otel-sink apply -f - >/dev/null <<YAML
@@ -531,8 +530,8 @@ if kc_in_tenants upgdeact; then ufail "upgdeact is still in /tenants after the l
 # The lifecycle sees the deletion on its next poll: waited for, not read once.
 waitFor 60 sh -c "[ \"\$(kubectl get userlifecycle upgdeact -o jsonpath='{.status.phase}')\" = Deprovisioned ]" \
   && upass "upgdeact: Deprovisioned again once the removal is done" || ufail "upgdeact: phase $(kubectl get userlifecycle upgdeact -o jsonpath='{.status.phase}') after the removal"
-if [ "$DEACT_GONE_BEFORE_SINK" = 1 ]; then
-  echo "      INFO upgdeact: $UPGRADE_FROM had already removed it before the audit sink started, so no leave record can exist for it; upgadopt's leave record (made after the upgrade, sink up) is the proof"
+if [ "$OLD_ADOPTS" = 1 ]; then
+  echo "      INFO upgdeact: $UPGRADE_FROM adopts and removed it before the upgrade (asserted in U2b), before any audit sink existed, so no leave record can exist for it; upgadopt's leave record (made after the upgrade, sink up) is the proof"
 else
   await_record membership.leave upgdeact && upass "upgdeact: a membership.leave record, written by the GroupMembership controller" || ufail "no membership.leave record for upgdeact"
 fi
