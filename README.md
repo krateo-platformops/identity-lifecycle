@@ -36,8 +36,7 @@ deactivated user is fully de-provisioned within this interval.
   default); authn has no back-channel logout endpoint, and a certificate cannot be revoked. Applications that implement
   the back-channel logout do end their sessions.
 - **So:** do not rely on a deactivation to cut off a person within seconds. Where that matters, set a short certificate
-  and session lifetime in authn. With the grants removed, an unexpired certificate carries no Kubernetes permission of
-  its own, but it still authenticates.
+  and session lifetime in authn.
 
 ## Releases
 
