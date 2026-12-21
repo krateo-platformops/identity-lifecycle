@@ -10,8 +10,7 @@ WHAT. For EVERY plain-SemVer release tag from FIRST_TAG on (read from git, so a 
 tagged), render the current chart with its values.yaml REPLACED by that tag's, plus the settings the chart requires
 (hack/ci-values.yaml), and require success. Two arms: the feature-off arm (as the values file ships) and the accessRequest-on arm
 (accessRequest.enabled with only the settings the chart requires for it, ACCESS_REQUEST_SETS), which catches a key the
-templates read under accessRequest that an earlier release's values.yaml does not have (an empty or nil value in the
-render). A tag below FIRST_TAG is not covered: 0.12.0's bare accessRequest.group
+templates read under accessRequest that an earlier release's values.yaml does not have (a nil pointer in the render). A tag below FIRST_TAG is not covered: 0.12.0's bare accessRequest.group
 is refused on purpose.
 SELF-TESTS (the gate must be able to fail): a template that refuses a key an earlier release ships as a default
 must fail the render; a missing tag must be an error, not an empty pass.
@@ -39,6 +38,16 @@ ACCESS_REQUEST_SETS = [
     "accessRequest.smtp.token.url=https://idp.example.com/oauth2/token",
     "accessRequest.smtp.token.scope=smtp.send",
 ]
+# The same, with the optional blocks that read more of the values switched on: the public intake (its own Deployment, route
+# and NetworkPolicy) and retention (which needs the audit plane env). Each is read only when on, so each is an arm.
+ARMS = {
+    "accessRequest on": ACCESS_REQUEST_SETS,
+    "accessRequest on with the intake": ACCESS_REQUEST_SETS + [
+        "accessRequest.intake.enabled=true", "accessRequest.intake.trustedProxies={10.0.0.0/8}"],
+    "accessRequest on with retention": ACCESS_REQUEST_SETS + [
+        "accessRequest.retention.afterDecision=720h", "extraEnv[0].name=OTEL_ENABLED", "str:extraEnv[0].value=true",
+        "extraEnv[1].name=OTEL_EXPORTER_OTLP_ENDPOINT", "extraEnv[1].value=http://otel:4318"],
+}
 
 
 def key(t):
@@ -65,7 +74,7 @@ def render(values_text, extra_template=None, sets=()):
             (dst / "values.yaml").write_text(values_text)
         if extra_template:
             (dst / "templates" / "zz-selftest.yaml").write_text(extra_template)
-        p = subprocess.run(["helm", "template", "r", str(dst), "-n", "krateo-system", *REQUIRED, *[a for s in sets for a in ("--set", s)]], capture_output=True, text=True)
+        p = subprocess.run(["helm", "template", "r", str(dst), "-n", "krateo-system", *REQUIRED, *[a for s in sets for a in (("--set-string", s[4:]) if s.startswith("str:") else ("--set", s))]], capture_output=True, text=True)
         return p.returncode, p.stderr, p.stdout
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -82,7 +91,7 @@ def main():
     old = subprocess.run(["git", "show", f"{tags[0]}:{CHART}/values.yaml"], capture_output=True, text=True)
     if old.returncode != 0 or render(old.stdout, refusing)[0] == 0:
         sys.exit("::error::self-test: a template refusing a key shipped as a default rendered; the gate is broken")
-    # Self-test of the accessRequest-on arm: a template that reads a key an old values.yaml lacks (here an unset key under
+    # Self-test of the accessRequest-on arm: a template that reads a key an old values.yaml lacks (an unset key under
     # accessRequest.smtp) and requires it must fail the render with accessRequest on.
     reading = '{{ if .Values.accessRequest.enabled }}{{ required "selftest: a key added since" .Values.accessRequest.smtp.zzKeyAddedLater }}{{ end }}\n'
     if render(old.stdout, reading, ACCESS_REQUEST_SETS)[0] == 0:
@@ -96,14 +105,15 @@ def main():
         rc, err, _ = render(old.stdout)
         if rc != 0:
             errors.append(f"the chart does not render under {tag}'s values.yaml: {err.strip()[-300:]}")
-        rc, err, out = render(old.stdout, None, ACCESS_REQUEST_SETS)
-        if rc != 0:
-            errors.append(f"the chart does not render with accessRequest on under {tag}'s values.yaml: {err.strip()[-300:]}")
-        else:
-            # A key an old values.yaml lacks must not reach the controller as an empty value: the SMTP env is all non-empty.
-            empty = re.findall(r"name: (IDENTITY_LIFECYCLE_AR_SMTP_\w+)\n\s+value:[ ]*(?:\"\")?[ ]*\n", out)
-            if empty:
-                errors.append(f"with accessRequest on under {tag}'s values.yaml these render an empty value: {', '.join(empty)}")
+        for arm, sets in ARMS.items():
+            rc, err, out = render(old.stdout, None, sets)
+            if rc != 0:
+                errors.append(f"the chart does not render with {arm} under {tag}'s values.yaml: {err.strip()[-300:]}")
+            else:
+                # A key an old values.yaml lacks must not reach the controller as an empty value: the SMTP env is all non-empty.
+                empty = re.findall(r"name: (IDENTITY_LIFECYCLE_AR_SMTP_\w+)\n\s+value:[ ]*(?:\"\")?[ ]*\n", out)
+                if empty:
+                    errors.append(f"with {arm} under {tag}'s values.yaml these render an empty value: {', '.join(empty)}")
     for e in errors:
         print(f"::error::{e}")
     if errors:

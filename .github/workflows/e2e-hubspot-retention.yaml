@@ -10,6 +10,8 @@ on:
   pull_request:
     paths:
       - hack/e2e-hubspot-retention.sh
+      - hack/audit-lines.sh
+      - hack/audit-lines-selftest.sh
       - .github/workflows/e2e-hubspot-retention.yaml
       - internal/**
       - apis/**
@@ -37,6 +39,8 @@ jobs:
           install_only: true
       - name: build the controller image from this tree
         run: docker build -t identity-lifecycle:e2e .
+      - name: audit helpers self-test (no cluster)
+        run: bash hack/audit-lines-selftest.sh
       - name: e2e
         run: |
           set -euo pipefail
