@@ -1,0 +1,32 @@
+name: scim-groups-spike
+
+# A probe, not a test of this repository: it starts the Keycloak image the keycloak chart ships by default
+# (hack/scim-groups-spike.sh) and prints, with real calls, how SCIM and the admin API behave for groups.
+# It runs only for a push to the spike branch that changes one of these two files, and by hand.
+# No credentials: every secret is generated per run and never printed.
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - spike/scim-groups
+    paths:
+      - hack/scim-groups-spike.sh
+      - .github/workflows/scim-groups-spike.yaml
+
+permissions:
+  contents: read
+
+jobs:
+  spike:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: run the probe
+        run: bash hack/scim-groups-spike.sh 2>&1 | tee "$RUNNER_TEMP/spike.log"
+      - name: keep the log
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scim-groups-spike-log
+          path: ${{ runner.temp }}/spike.log
