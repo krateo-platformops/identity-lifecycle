@@ -15,6 +15,29 @@
   and `token.scope: https://outlook.office365.com/.default`. The controller's env: `SMTP_CLIENT_SECRET_FILE` is now `SMTP_SECRET_FILE`;
   `SMTP_TENANT_ID` is gone; new `SMTP_TLS`, `SMTP_USERNAME`, `SMTP_TOKEN_URL`, `SMTP_TOKEN_SCOPE`. A missing required
   setting is refused at render and at startup, naming it. The Secret is mounted at `.../smtp/secret` (was `client-secret`).
+- AccessRequest: the CRM copy is provider-neutral (BREAKING for a values file that switched on `accessRequest.hubspot.enabled`; the copy was opt-in
+  and never switched on in a deployment, so nothing stored changes). Values: `accessRequest.hubspot` is now
+  `accessRequest.crm`: `enabled` (default false), `provider` (`hubspot`, required when enabled) and `crm.hubspot` with every
+  former key except `enabled` (`portalId`, `formGuid`, `formsUrl`, `apiUrl`, `processingConsentText`,
+  `newsletterSubscriptionTypeId`, `newsletterConsentText`, `pageUri`, `pageName`, `tokenSecretRef`, `externalSecret`) and the new
+  `formUsernameProperty`. `formsUrl` has no default (it is the Forms API host of the HubSpot account's data region, so the product
+  carries no regional endpoint): it is required with the provider, refused empty at render, and a controller without it does not start. The old key with `enabled: true` is refused at render with a message naming `accessRequest.crm.hubspot`; the old block with `enabled` false or absent (every earlier release's `values.yaml` carries it, `enabled: false`) is inert, so an upgrade that carries old values still renders. Retention stays
+  required with the copy. The controller talks to a CRM through one interface (`internal/clients/crm`: copy a request, record the
+  outcome, clean up at retention) and a provider factory; HubSpot is the first implementation and everything HubSpot-specific
+  is behind it. Names: `status.hubspot` -> `status.crm` (with `provider`; `formSubmittedAt` -> `copiedAt`), condition
+  `HubSpotSynced` -> `CRMSynced`, reason `HubSpotCleanupPending` -> `CRMCleanupPending`, audit actions `hubspot.form_submit`
+  -> `crm.request_copy`, `hubspot.contact_update` -> `crm.outcome_update`, `accessrequest.hubspot_cleanup` ->
+  `accessrequest.crm_cleanup` (each record carries the provider in `krateo.audit.crm.provider`, audit v0.23.0: `hubspot`, the same token as the
+  `provider` value; the bodies are provider-neutral, e.g. `crm request copied`), the controller env `IDENTITY_LIFECYCLE_AR_HUBSPOT_*` -> `IDENTITY_LIFECYCLE_AR_CRM_*` /
+  `IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_*`. With the copy off the controller never writes `status.crm` (tested). Unchanged, as the
+  HubSpot inbound adapter: the intake's `POST /request-access/api/v1/hubspot` webhook, `accessRequest.intake.hubspotWebhook`,
+  `spec.hubspotContactId`. The default render (copy off) is byte-for-byte what it was. The CRD change (`status.hubspot` removed,
+  `status.crm` added) is named in the upgrade arm.
+- AccessRequest: the HubSpot form may require a username. New value `accessRequest.crm.hubspot.formUsernameProperty` (default empty;
+  a HubSpot internal property name, lower case, at most 100 characters): set, the form submission carries `spec.username` in that
+  property, and a retention cleanup that keeps the contact (subscribed or pre-existing) clears it in the same write as the
+  `krateo_demo_*` properties. An archived contact is unchanged, the audit record stays uid only, and the decision-time write still
+  sets `krateo_demo_username`. Empty: the submission and the cleared set are byte-for-byte what they were.
 - AccessRequest: the HubSpot copy goes with the request. `accessRequest.hubspot.enabled` now REQUIRES `accessRequest.retention.afterDecision`
   (the render refuses it otherwise, naming both keys; no opt-out). At the window, before the request is deleted, the controller finds
   the contact by email at that time and: ARCHIVES it (HubSpot's recycle bin, not the GDPR purge) when this request's own form

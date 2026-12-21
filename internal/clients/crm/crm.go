@@ -1,0 +1,99 @@
+// Package crm is what the AccessRequest controller needs of a CRM, in provider-neutral verbs: copy a
+// new request into the CRM, record the outcome of the request on its copy, and clean the copy up
+// when retention deletes the request. Everything a CRM-specific (property names, endpoints, the
+// rule that tells a contact the copy created from one that existed before, a subscription check)
+// lives behind a Provider, in its own package; the controller imports this package and the
+// providers factory only.
+//
+// Krateo is the source of truth; the CRM holds a copy. A Provider never logs a value it handles,
+// and its errors carry a status class, never a response body (which can echo personal data) nor
+// the token.
+package crm
+
+import (
+	"context"
+	"time"
+)
+
+// A Write is the write a call sent: the HTTP method, and the status the CRM answered (0 when it did
+// not answer). The zero Write means nothing was sent.
+type Write struct {
+	Method string
+	Status int
+}
+
+// Sent reports whether the write reached the wire.
+func (w Write) Sent() bool { return w.Method != "" }
+
+// A Request is the request being copied: its own fields, as the CRM's contact is made of them.
+type Request struct {
+	Email, FirstName, LastName, Company, Country, Phone string
+	Username, UseCase                                   string
+	ConsentProcessing, ConsentNewsletter                bool
+	// InboundContactID is the CRM-side contact the request came from, when it came from the CRM
+	// (spec.hubspotContactId, written by the CRM's inbound adapter); empty for a portal request.
+	InboundContactID string
+}
+
+// The access values an outcome carries.
+const (
+	AccessApproved = "approved"
+	AccessRejected = "rejected"
+	AccessActive   = "active"
+)
+
+// An Outcome is the state of the request the CRM's copy is brought to.
+type Outcome struct {
+	// Access is AccessApproved, AccessRejected or AccessActive.
+	Access string
+	// DecidedAt is when the decision was made; nil when not known.
+	DecidedAt *time.Time
+}
+
+// An Origin is what a cleanup needs to know of how the copy came about.
+type Origin struct {
+	// Portal reports that the request came from the portal, so that the CRM's contact was created or
+	// merged by this controller's own copy.
+	Portal bool
+	// CopiedAt is when the copy was sent (the controller's own clock, taken before the call); nil
+	// when it never was.
+	CopiedAt *time.Time
+}
+
+// The results of a cleanup.
+const (
+	// ResultArchived: the contact this request's copy created was removed (the CRM's normal, restorable
+	// removal, never an irreversible purge).
+	ResultArchived = "archived"
+	// ResultCleared: the contact was kept (it existed before, or it holds a subscription) and the
+	// properties the controller wrote were emptied.
+	ResultCleared = "cleared"
+	// ResultNotFound: the CRM holds no contact: nothing to remove.
+	ResultNotFound = "notfound"
+)
+
+// A Provider is a CRM the controller copies requests into.
+type Provider interface {
+	// Name is the provider's name, as `provider` is set in the values: "hubspot".
+	Name() string
+	// CopyRequest copies a new request into the CRM. Done only on the CRM's acceptance.
+	CopyRequest(ctx context.Context, r Request) (Write, error)
+	// RecordOutcome brings the request's copy to the outcome. Done only on the CRM's acceptance.
+	RecordOutcome(ctx context.Context, r Request, o Outcome) (Write, error)
+	// Cleanup removes what the copy left in the CRM, once, when retention deletes the request, and
+	// returns what it did (ResultArchived, ResultCleared or ResultNotFound). Any error leaves the
+	// copy as it was, to be tried again.
+	Cleanup(ctx context.Context, r Request, o Origin) (string, error)
+	// CopyAddress, OutcomeAddress and CleanupAddress are the endpoints the three calls reach, for the
+	// audit records.
+	CopyAddress() string
+	OutcomeAddress() string
+	CleanupAddress() string
+}
+
+// Env reads the controller's settings: every provider reads its own keys through it, under Prefix.
+type Env struct {
+	Prefix string
+	String func(key, def string) string
+	Int    func(key string, def int) int
+}

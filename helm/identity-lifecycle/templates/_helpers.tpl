@@ -128,7 +128,7 @@ Required values fail the render when the controller is enabled without them.
   value: {{ .smtp.fromName | quote }}
 {{- if ne .smtp.mode "plain" }}
 - name: IDENTITY_LIFECYCLE_AR_SMTP_TLS
-  value: {{ .smtp.tls | quote }}
+  value: {{ .smtp.tls | default "starttls" | quote }}
 {{- if .smtp.username }}
 - name: IDENTITY_LIFECYCLE_AR_SMTP_USERNAME
   value: {{ .smtp.username | quote }}
@@ -154,29 +154,38 @@ Required values fail the render when the controller is enabled without them.
 - name: IDENTITY_LIFECYCLE_AR_PRIOR_TRIAL_PLANS
   value: {{ required "accessRequest.priorTrial.plansName is required" .plansName | quote }}
 {{- end }}{{- end }}
-{{- if .hubspot.enabled }}
-- name: IDENTITY_LIFECYCLE_AR_HUBSPOT_ENABLED
+{{- if (.crm).enabled }}
+- name: IDENTITY_LIFECYCLE_AR_CRM_ENABLED
   value: "true"
-- name: IDENTITY_LIFECYCLE_AR_HUBSPOT_PORTAL_ID
-  value: {{ required "accessRequest.hubspot.portalId is required" .hubspot.portalId | quote }}
-- name: IDENTITY_LIFECYCLE_AR_HUBSPOT_FORM_GUID
-  value: {{ required "accessRequest.hubspot.formGuid is required" .hubspot.formGuid | quote }}
-- name: IDENTITY_LIFECYCLE_AR_HUBSPOT_FORMS_URL
-  value: {{ .hubspot.formsUrl | quote }}
-- name: IDENTITY_LIFECYCLE_AR_HUBSPOT_API_URL
-  value: {{ .hubspot.apiUrl | quote }}
-- name: IDENTITY_LIFECYCLE_AR_HUBSPOT_PROCESSING_CONSENT_TEXT
-  value: {{ required "accessRequest.hubspot.processingConsentText is required" .hubspot.processingConsentText | quote }}
-- name: IDENTITY_LIFECYCLE_AR_HUBSPOT_NEWSLETTER_SUBSCRIPTION_TYPE_ID
-  value: {{ .hubspot.newsletterSubscriptionTypeId | quote }}
-- name: IDENTITY_LIFECYCLE_AR_HUBSPOT_NEWSLETTER_CONSENT_TEXT
-  value: {{ .hubspot.newsletterConsentText | quote }}
-- name: IDENTITY_LIFECYCLE_AR_HUBSPOT_PAGE_URI
-  value: {{ .hubspot.pageUri | quote }}
-- name: IDENTITY_LIFECYCLE_AR_HUBSPOT_PAGE_NAME
-  value: {{ .hubspot.pageName | quote }}
-- name: IDENTITY_LIFECYCLE_AR_HUBSPOT_TOKEN_FILE
-  value: /var/run/secrets/access-request/hubspot/token
+- name: IDENTITY_LIFECYCLE_AR_CRM_PROVIDER
+  value: {{ required "accessRequest.crm.provider is required when accessRequest.crm.enabled (one of: hubspot)" .crm.provider | quote }}
+{{- if eq .crm.provider "hubspot" }}
+{{- $h := .crm.hubspot }}
+- name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_PORTAL_ID
+  value: {{ required "accessRequest.crm.hubspot.portalId is required" $h.portalId | quote }}
+- name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_FORM_GUID
+  value: {{ required "accessRequest.crm.hubspot.formGuid is required" $h.formGuid | quote }}
+- name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_FORMS_URL
+  value: {{ required "accessRequest.crm.hubspot.formsUrl is required: the Forms API host of the HubSpot account's data region (https://...)" $h.formsUrl | quote }}
+- name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_API_URL
+  value: {{ $h.apiUrl | quote }}
+- name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_PROCESSING_CONSENT_TEXT
+  value: {{ required "accessRequest.crm.hubspot.processingConsentText is required" $h.processingConsentText | quote }}
+- name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_NEWSLETTER_SUBSCRIPTION_TYPE_ID
+  value: {{ $h.newsletterSubscriptionTypeId | quote }}
+- name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_NEWSLETTER_CONSENT_TEXT
+  value: {{ $h.newsletterConsentText | quote }}
+{{- if $h.formUsernameProperty }}
+- name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_FORM_USERNAME_PROPERTY
+  value: {{ $h.formUsernameProperty | quote }}
+{{- end }}
+- name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_PAGE_URI
+  value: {{ $h.pageUri | quote }}
+- name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_PAGE_NAME
+  value: {{ $h.pageName | quote }}
+- name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_TOKEN_FILE
+  value: /var/run/secrets/access-request/crm-hubspot/token
+{{- end }}
 {{- end }}
 {{- end }}
 
@@ -212,9 +221,9 @@ the kubelet reads the Secrets, the controller reads files. Called with .Values.a
   mountPath: /var/run/secrets/access-request/smtp
   readOnly: true
 {{- end }}
-{{- if .hubspot.enabled }}
-- name: ar-hubspot
-  mountPath: /var/run/secrets/access-request/hubspot
+{{- if and (.crm).enabled (eq (.crm).provider "hubspot") }}
+- name: ar-crm-hubspot
+  mountPath: /var/run/secrets/access-request/crm-hubspot
   readOnly: true
 {{- end }}
 {{- end }}
@@ -251,15 +260,15 @@ the kubelet reads the Secrets, the controller reads files. Called with .Values.a
       - key: {{ required "accessRequest.smtp.secretRef.key is required with xoauth2 or basic (the client secret or the SMTP password)" .smtp.secretRef.key | quote }}
         path: secret
 {{- end }}
-{{- if .hubspot.enabled }}
-# Optional: a missing token is a HubSpot failure (HubSpotSynced=False), never a pod that cannot
-# start. HubSpot never blocks a request.
-- name: ar-hubspot
+{{- if and (.crm).enabled (eq (.crm).provider "hubspot") }}
+# Optional: a missing token is a CRM failure (CRMSynced=False), never a pod that cannot
+# start. The CRM never blocks a request.
+- name: ar-crm-hubspot
   secret:
     optional: true
-    secretName: {{ required "accessRequest.hubspot.tokenSecretRef.name is required" .hubspot.tokenSecretRef.name | quote }}
+    secretName: {{ required "accessRequest.crm.hubspot.tokenSecretRef.name is required" .crm.hubspot.tokenSecretRef.name | quote }}
     items:
-      - key: {{ required "accessRequest.hubspot.tokenSecretRef.key is required" .hubspot.tokenSecretRef.key | quote }}
+      - key: {{ required "accessRequest.crm.hubspot.tokenSecretRef.key is required" .crm.hubspot.tokenSecretRef.key | quote }}
         path: token
 {{- end }}
 {{- end }}

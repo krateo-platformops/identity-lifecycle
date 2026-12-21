@@ -252,3 +252,12 @@ tests:
           items:
           - key: clientSecret
             path: secret
+- it: values from an earlier release have no smtp.tls, and the render says starttls, never an empty value
+  set:
+    accessRequest.smtp.tls: null
+  asserts:
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: IDENTITY_LIFECYCLE_AR_SMTP_TLS
+        value: starttls

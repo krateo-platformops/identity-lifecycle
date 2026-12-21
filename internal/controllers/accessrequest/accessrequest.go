@@ -5,7 +5,7 @@
 // the only writer of memberships) put it in the tenants group and, once that
 // reads it a member, has Keycloak email the set-password link; each step is persisted in the status from the
 // answer of its own write, so a failed step is retried without redoing the
-// ones before it. HubSpot holds a copy of the request, which never blocks it.
+// ones before it. The CRM holds a copy of the request, which never blocks it.
 //
 // The controller reads no Secret and no binding of its own (authn's username
 // check answers for those) and never writes an authn claim. Deleting a
@@ -38,7 +38,7 @@ import (
 	groupmembershipv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/groupmembership/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/authn"
-	"github.com/krateo-platformops/identity-lifecycle/internal/clients/hubspot"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/mail"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
@@ -78,10 +78,10 @@ const (
 	actionSendEmail  plumbingevent.Action = "SendEmail"
 )
 
-// HubSpot retry backoff: doubling from hubspotBackoffBase up to hubspotBackoffMax.
+// CRM retry backoff: doubling from crmBackoffBase up to crmBackoffMax.
 const (
-	hubspotBackoffBase = 30 * time.Second
-	hubspotBackoffMax  = time.Hour
+	crmBackoffBase = 30 * time.Second
+	crmBackoffMax  = time.Hour
 )
 
 // Setup adds a controller that reconciles AccessRequests. It does nothing
@@ -183,7 +183,7 @@ func CacheByObject(namespace string) map[client.Object]cache.ByObject {
 	}
 }
 
-// PollIntervalHook shortens the poll to the next HubSpot retry and to the next
+// PollIntervalHook shortens the poll to the next CRM retry and to the next
 // backed-off re-check of a Conflict, so that each runs on its own backoff and
 // not only on the next poll.
 func PollIntervalHook(now func() time.Time) reconciler.PollIntervalHook {
@@ -193,8 +193,8 @@ func PollIntervalHook(now func() time.Time) reconciler.PollIntervalHook {
 			return poll
 		}
 		next := poll
-		if cr.Status.HubSpot != nil && cr.Status.HubSpot.NextAttemptAt != nil {
-			if d := cr.Status.HubSpot.NextAttemptAt.Sub(now()) + time.Second; d > 0 && d < next {
+		if cr.Status.CRM != nil && cr.Status.CRM.NextAttemptAt != nil {
+			if d := cr.Status.CRM.NextAttemptAt.Sub(now()) + time.Second; d > 0 && d < next {
 				next = d
 			}
 		}
@@ -221,11 +221,11 @@ type connector struct {
 	cap      *capWatch
 	jitter   func() float64 // nil: math/rand (tests fix it)
 
-	// newGateway, hubspot and names are replaced by tests.
+	// newGateway and names are replaced by tests.
 	newGateway func(idp.KeycloakOpts) idp.UserGateway
 	// newMembers reads the members of the join group (adoption).
 	newMembers func(idp.KeycloakOpts) idp.GroupMemberReader
-	hubspot    hubspot.Gateway
+	crm        crm.Provider
 	names      NameChecker
 }
 
@@ -250,8 +250,8 @@ func newConnector(kube client.Client, reader client.Reader, opts option.AccessRe
 		newMembers: func(o idp.KeycloakOpts) idp.GroupMemberReader { return idp.NewKeycloak(o) },
 		names:      authn.New(authn.Config{URL: opts.Authn.URL, TokenFile: opts.Authn.TokenFile, CAFile: opts.Authn.CAFile}),
 	}
-	if opts.HubSpot != nil {
-		c.hubspot = hubspot.New(opts.HubSpot.Config)
+	if opts.CRM != nil {
+		c.crm = opts.CRM
 	}
 	return c
 }
@@ -271,7 +271,7 @@ func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconcile
 		opts:       c.opts,
 		gw:         gw,
 		idpAddress: c.opts.KeycloakBaseURL,
-		hs:         c.hubspot,
+		crm:        c.crm,
 		names:      c.names,
 		log:        c.log.WithValues("name", cr.Name, "namespace", cr.Namespace),
 		rec:        c.rec,
@@ -317,7 +317,7 @@ func (c *connector) keycloakOpts() (idp.KeycloakOpts, error) {
 }
 
 // A plan is what Observe found left to do. The Keycloak steps run in order
-// and stop at the first failure; the HubSpot step is decided again after
+// and stop at the first failure; the CRM step is decided again after
 // them, and never fails the reconcile.
 type plan struct {
 	// adopt is the id of a user this request created whose creation answer
@@ -327,8 +327,8 @@ type plan struct {
 	join       bool
 	email      bool
 	// resend is the access.krateo.io/resend value this email answers.
-	resend  string
-	hubspot bool
+	resend string
+	crm    bool
 }
 
 func (p plan) keycloak() bool { return p.adopt != "" || p.createUser || p.join || p.email }
@@ -341,7 +341,7 @@ type external struct {
 	// idpAddress is the identity provider's base URL; the records keep its
 	// host[:port] only (server.address).
 	idpAddress string
-	hs         hubspot.Gateway
+	crm        crm.Provider
 	names      NameChecker
 	log        logging.Logger
 	rec        plumbingevent.Recorder
@@ -446,14 +446,14 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 	cr.SetConditions(ready)
 	e.duplicates(ctx, cr)
 
-	e.plan.hubspot = e.hubspotDue(cr, now)
+	e.plan.crm = e.crmDue(cr, now)
 	e.observed = cr.Status.DeepCopy()
 	if len(cr.GetFinalizers()) == 0 {
 		// First pass: the runtime adds its finalizer, which reloads the
 		// status; an Update pass writes the observation back.
 		return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: false}, nil
 	}
-	if !e.plan.keycloak() && !e.plan.hubspot {
+	if !e.plan.keycloak() && !e.plan.crm {
 		reason := auditing.ReasonUnchanged
 		if ready.Status != metav1.ConditionTrue {
 			reason = auditing.ReasonWaiting
@@ -603,7 +603,7 @@ func (e *external) Create(ctx context.Context, mg resource.Managed) error { retu
 
 // Update runs the planned steps in order. A failed Keycloak step returns the
 // error (the runtime retries with backoff) after persisting every step done
-// before it; the HubSpot copy runs after the Keycloak steps and never fails
+// before it; the CRM copy runs after the Keycloak steps and never fails
 // the reconcile.
 func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 	cr, ok := mg.(*accessrequestv1alpha1.AccessRequest)
@@ -656,7 +656,7 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 		if !joined {
 			// Waiting for the membership to be in effect (or refused as a
 			// conflict): no email goes out before the user is in the group.
-			e.syncHubSpot(ctx, cr)
+			e.syncCRM(ctx, cr)
 			return nil
 		}
 		if e.withdrawn(cr, "adding the user to the group") {
@@ -668,7 +668,7 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 			return err
 		}
 	}
-	e.syncHubSpot(ctx, cr)
+	e.syncCRM(ctx, cr)
 	return nil
 }
 

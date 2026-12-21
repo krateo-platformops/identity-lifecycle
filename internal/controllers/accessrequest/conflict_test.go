@@ -40,7 +40,7 @@ func TestConflictDelayDoublesCapsAndJitters(t *testing.T) {
 // conflictHarness: ada approved while authn holds the name.
 func conflictHarness(t *testing.T, attempts int64) (*harness, *recordedEvents) {
 	t.Helper()
-	h := newHarness(t, nil, nil, withoutHubSpot, withConflictRetry(30*time.Second, 5*time.Minute, attempts))
+	h := newHarness(t, nil, nil, withoutCRM, withConflictRetry(30*time.Second, 5*time.Minute, attempts))
 	ev := &recordedEvents{}
 	h.c.rec = ev
 	h.c.jitter = func() float64 { return 1 } // the full delay: deterministic
@@ -187,7 +187,7 @@ func TestConflictFreedDuringBackoffProvisions(t *testing.T) {
 // The create answered 409 (taken between the check and the create) enters
 // the same bounded retry.
 func TestCreate409EntersTheBoundedRetry(t *testing.T) {
-	h := newHarness(t, nil, nil, withoutHubSpot, withConflictRetry(30*time.Second, 5*time.Minute, 3))
+	h := newHarness(t, nil, nil, withoutCRM, withConflictRetry(30*time.Second, 5*time.Minute, 3))
 	h.c.jitter = func() float64 { return 1 }
 	h.reconcile()
 	h.decide(accessrequestv1alpha1.DecisionApproved, true)
@@ -202,7 +202,7 @@ func TestCreate409EntersTheBoundedRetry(t *testing.T) {
 // A username the rules refuse can never become valid: it is a Conflict, but
 // not retried.
 func TestInvalidUsernameIsNotRetried(t *testing.T) {
-	h := newHarness(t, nil, nil, withoutHubSpot)
+	h := newHarness(t, nil, nil, withoutCRM)
 	cr := h.get()
 	cr.Spec.Username = "admin" // reserved
 	if err := h.kube.Update(context.Background(), cr); err != nil {
