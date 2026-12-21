@@ -241,6 +241,236 @@
         }
       }
     },
+    "groupManagement": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Group management: UserGroup, GroupMappingRule and GroupScope, and the admission policies that go with them. OFF by default.",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "namespace": {
+          "type": "string",
+          "maxLength": 63,
+          "description": "The platform's namespace: the provider's raw objects, the mirrors of the installation's groups and the platform GroupScope live in it. The KOG must admit it. Required while enabled."
+        },
+        "realm": {
+          "type": "string",
+          "maxLength": 255,
+          "description": "The one realm the groups live in. Required while enabled."
+        },
+        "identityProvider": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Read-only admin API access to the realm (groups, members, identity providers and their mappers). Required while enabled.",
+          "properties": {
+            "url": {
+              "type": "string",
+              "maxLength": 2048
+            },
+            "clientId": {
+              "type": "string",
+              "maxLength": 255
+            },
+            "clientSecretRef": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "maxLength": 253
+                },
+                "key": {
+                  "type": "string",
+                  "maxLength": 253
+                }
+              }
+            },
+            "insecure": {
+              "type": "boolean"
+            }
+          }
+        },
+        "kog": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "The raw kinds the controller writes. The configuration they use is groupMemberships.kog.configurationRef.",
+          "properties": {
+            "group": {
+              "type": "string",
+              "maxLength": 253,
+              "minLength": 1
+            },
+            "version": {
+              "type": "string",
+              "maxLength": 63,
+              "minLength": 1
+            },
+            "groupKind": {
+              "type": "string",
+              "maxLength": 63,
+              "pattern": "^[A-Za-z][A-Za-z0-9]*$"
+            },
+            "subGroupKind": {
+              "type": "string",
+              "maxLength": 63,
+              "pattern": "^[A-Za-z][A-Za-z0-9]*$"
+            },
+            "mapperKind": {
+              "type": "string",
+              "maxLength": 63,
+              "pattern": "^[A-Za-z][A-Za-z0-9]*$"
+            }
+          }
+        },
+        "members": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "pageSize": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
+            },
+            "cap": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100000,
+              "description": "Counting members stops at this many; the status then says atLeast."
+            },
+            "refreshInterval": {
+              "type": "string",
+              "maxLength": 32,
+              "pattern": "^[0-9]+(s|m|h)$",
+              "description": "How often the numbers of members are read again."
+            }
+          }
+        },
+        "mirror": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "The groups of the realm that were not made through a UserGroup appear as read-only UserGroups. A mirror never causes a write to the identity provider.",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "refreshInterval": {
+              "type": "string",
+              "maxLength": 32,
+              "pattern": "^[0-9]+(s|m|h)$"
+            },
+            "maxGroups": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100000
+            }
+          }
+        },
+        "classes": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Exact paths, or a parent path with /* for its direct children. A group of the installation in neither list is Platform; a group made here is Managed.",
+          "properties": {
+            "privileged": {
+              "type": "array",
+              "maxItems": 256,
+              "items": {
+                "type": "string",
+                "maxLength": 1024,
+                "pattern": "^(/[^/*\\s]+)+(/\\*)?$"
+              }
+            },
+            "platform": {
+              "type": "array",
+              "maxItems": 256,
+              "items": {
+                "type": "string",
+                "maxLength": 1024,
+                "pattern": "^(/[^/*\\s]+)+(/\\*)?$"
+              }
+            }
+          }
+        },
+        "administrators": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Who administers every namespace: members of these groups, and these users.",
+          "properties": {
+            "groups": {
+              "type": "array",
+              "maxItems": 64,
+              "items": {
+                "type": "string",
+                "maxLength": 1024,
+                "minLength": 1
+              }
+            },
+            "users": {
+              "type": "array",
+              "maxItems": 64,
+              "items": {
+                "type": "string",
+                "maxLength": 253,
+                "minLength": 1
+              }
+            }
+          }
+        },
+        "trusted": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "The accounts the admission policy does not apply to, besides this controller and kube-system's. Every other account is a person to it, a ServiceAccount of a tenant too.",
+          "properties": {
+            "serviceAccounts": {
+              "type": "array",
+              "maxItems": 64,
+              "items": {
+                "type": "string",
+                "maxLength": 253,
+                "pattern": "^system:serviceaccount:[^:]+:[^:]+$"
+              }
+            },
+            "namespaces": {
+              "type": "array",
+              "maxItems": 64,
+              "items": {
+                "type": "string",
+                "maxLength": 63,
+                "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+              }
+            }
+          }
+        },
+        "tenants": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Tenant rights exist only in a namespace that carries the label, and only while enabled.",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "namespaceLabel": {
+              "type": "string",
+              "maxLength": 317,
+              "pattern": "^([a-z0-9.-]+/)?[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$",
+              "description": "The label the platform puts on a tenant's namespace; its value is the tenant's group name."
+            },
+            "parentPath": {
+              "type": "string",
+              "maxLength": 1024,
+              "pattern": "^(/[^/*\\s]+)+$",
+              "description": "The parent of the tenants' groups, e.g. /tenants."
+            },
+            "identityProvidersAnnotation": {
+              "type": "string",
+              "maxLength": 317,
+              "pattern": "^([a-z0-9.-]+/)?[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$",
+              "description": "The annotation the platform puts on a tenant's namespace: the aliases of the identity providers assigned to the tenant, separated by commas."
+            }
+          }
+        }
+      }
+    },
     "agentClientRequests": {
       "type": "object",
       "additionalProperties": false,

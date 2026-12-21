@@ -51,6 +51,79 @@ groupMemberships:
     version: v1
     kind: KeycloakUserGroupMembership
 
+# Group management (UserGroup, GroupMappingRule, GroupScope; spec.state on GroupMembership): an administrator
+# manages identity-provider groups, their members and the rules that put people into them from a web portal that
+# writes Kubernetes objects only. The controller turns them into the raw objects of keycloak-config-kog in ONE
+# namespace and reads the realm (read only); it never writes to the identity provider itself. OFF by default: with
+# it off nothing below is rendered and the chart is what it was.
+# Needs groupMemberships.enabled (a membership is written through it, and removed on spec.state Absent), the CRDs of
+# identity-lifecycle-crds at the same version, and Kyverno >= 1.19 (policies.kyverno.io/v1) for the admission policies,
+# which must be installed BEFORE anyone gets a right on these kinds.
+groupManagement:
+  enabled: false
+  # The platform's namespace: the raw objects, the mirrors of the installation's groups and the platform's
+  # GroupScope live in it. The KOG must admit it (admission.allowedNamespaces). REQUIRED while enabled.
+  namespace: ""
+  # The one realm the groups live in; a person's GroupMembership is fixed to it. REQUIRED while enabled.
+  realm: ""
+  # Read-only admin API access to the realm (realm-management: view-users, query-groups, view-identity-providers).
+  # The client secret is a Secret in the release namespace, mounted into the controller. REQUIRED while enabled.
+  identityProvider:
+    url: ""
+    clientId: ""
+    clientSecretRef:
+      name: ""
+      key: ""
+    insecure: false
+  # The raw kinds the controller writes, as the KOG's values set them. The KOG configuration they use is
+  # groupMemberships.kog.configurationRef.
+  kog:
+    group: keycloak.ogen.krateo.io
+    version: v1
+    groupKind: KeycloakGroup
+    subGroupKind: KeycloakSubGroup
+    mapperKind: KeycloakIdentityProviderMapper
+  # Member numbers: a group's members are read a page at a time up to the cap; beyond it the status says
+  # atLeast. Names, e-mail addresses and ids of members are never written to a status, a log or an event.
+  members:
+    pageSize: 100
+    cap: 1000
+    refreshInterval: 10m
+  # The groups of the realm that were not made through a UserGroup appear as read-only UserGroups (origin
+  # Installation), made and removed by the controller alone. A mirror never causes a write to the identity
+  # provider, and removing a mirror never deletes a group.
+  mirror:
+    enabled: true
+    refreshInterval: 5m
+    maxGroups: 2000
+  # Class of a group, by path: exact paths, or a parent path with /* for its direct children.
+  #   privileged: nobody manages it here (the group that admits people to the platform, the administrators').
+  #   platform:   only members and rules may be changed.
+  # A group of the installation in neither list is Platform; a group made through a UserGroup is Managed.
+  classes:
+    privileged: []
+    platform: []
+  # Who administers every namespace: members of these groups (as in the token, full paths), and these users.
+  administrators:
+    groups: []
+    users: []
+  # The accounts the admission policy does not apply to, in addition to this controller and kube-system's own
+  # controllers: exact ServiceAccounts, and every ServiceAccount of the named namespaces (the composition
+  # controllers that create GroupMemberships today). Every other account is a person to the policy, a tenant's
+  # own ServiceAccount too: do not list a namespace where a tenant may create a ServiceAccount.
+  trusted:
+    serviceAccounts: []
+    namespaces: []
+  # Tenant rights exist only in a namespace that carries the label, and only while enabled. The label's value is
+  # the tenant's group name: the tenant's groups are the paths <parentPath>/<value> and below, compared segment by
+  # segment. The platform sets the label and the annotation and a tenant cannot change them.
+  tenants:
+    enabled: false
+    namespaceLabel: krateo.io/tenant-group
+    parentPath: /tenants
+    # The identity providers assigned to a tenant: the aliases, separated by commas.
+    identityProvidersAnnotation: krateo.io/tenant-identity-providers
+
 # Identity-provider client Secrets (UserLifecycle spec.identityProvider.clientSecretRef, and a
 # GroupMembership's whose spec.group is a bare name, the only case it reads). The controller reads Secrets directly from the
 # API server (never through an informer cache), so a plain `get` is all it needs.

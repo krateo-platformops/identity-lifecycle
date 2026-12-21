@@ -68,7 +68,7 @@ type GroupMembershipIdentityProvider struct {
 	// KeycloakUserGroupMembership the controller creates. Immutable: a
 	// membership cannot move between realms.
 	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="realm is immutable"
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="field_cannot_change: realm is immutable"
 	Realm string `json:"realm"`
 
 	// BaseURL, ClientID, ClientSecretRef and Insecure: connection and
@@ -98,7 +98,7 @@ type GroupMembershipSpec struct {
 	// may not exist yet: the controller waits for it (phase WaitingForUser).
 	// +immutable
 	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="username is immutable"
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="field_cannot_change: username is immutable"
 	Username string `json:"username"`
 
 	// Group: the group, as its full path in the realm ("/org-a/dev": a name is
@@ -112,13 +112,29 @@ type GroupMembershipSpec struct {
 	// then keeps that path. Prefer the path.
 	// +immutable
 	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="group is immutable"
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="field_cannot_change: group is immutable"
 	Group string `json:"group"`
 
 	// IdentityProvider: the realm, and (deprecated, only for a bare-name group)
 	// the admin API connection.
 	IdentityProvider GroupMembershipIdentityProvider `json:"identityProvider"`
+
+	// State: Present (default) or Absent (remove the person from the group). The only field that can change.
+	// An administrator sets Absent instead of deleting the object: a Kubernetes delete cannot carry who asked
+	// for it. The controller removes the membership, waits until it is gone, records who asked, and then deletes
+	// the object. Objects without it are Present. The controllers and the installation's own charts keep
+	// deleting these objects, as before.
+	// +kubebuilder:default:=Present
+	// +kubebuilder:validation:Enum=Present;Absent
+	// +optional
+	State string `json:"state,omitempty"`
 }
+
+// The requested state of a GroupMembership.
+const (
+	StatePresent = "Present"
+	StateAbsent  = "Absent"
+)
 
 // A GroupMembershipStatus represents the observed membership.
 type GroupMembershipStatus struct {

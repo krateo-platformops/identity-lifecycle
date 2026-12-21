@@ -87,7 +87,7 @@ spec:
                 minLength: 1
                 type: string
                 x-kubernetes-validations:
-                - message: group is immutable
+                - message: 'field_cannot_change: group is immutable'
                   rule: self == oldSelf
               identityProvider:
                 description: |-
@@ -137,7 +137,7 @@ spec:
                     minLength: 1
                     type: string
                     x-kubernetes-validations:
-                    - message: realm is immutable
+                    - message: 'field_cannot_change: realm is immutable'
                       rule: self == oldSelf
                   type:
                     default: keycloak
@@ -149,6 +149,18 @@ spec:
                 required:
                 - realm
                 type: object
+              state:
+                default: Present
+                description: |-
+                  State: Present (default) or Absent (remove the person from the group). The only field that can change.
+                  An administrator sets Absent instead of deleting the object: a Kubernetes delete cannot carry who asked
+                  for it. The controller removes the membership, waits until it is gone, records who asked, and then deletes
+                  the object. Objects without it are Present. The controllers and the installation's own charts keep
+                  deleting these objects, as before.
+                enum:
+                - Present
+                - Absent
+                type: string
               username:
                 description: |-
                   Username: the identity-provider username, matched exactly. The user
@@ -156,7 +168,7 @@ spec:
                 minLength: 1
                 type: string
                 x-kubernetes-validations:
-                - message: username is immutable
+                - message: 'field_cannot_change: username is immutable'
                   rule: self == oldSelf
             required:
             - group

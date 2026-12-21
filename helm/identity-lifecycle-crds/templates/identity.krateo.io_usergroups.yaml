@@ -1,0 +1,343 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.20.1
+    helm.sh/resource-policy: keep
+  name: usergroups.identity.krateo.io
+spec:
+  group: identity.krateo.io
+  names:
+    categories:
+    - identity
+    - krateo
+    kind: UserGroup
+    listKind: UserGroupList
+    plural: usergroups
+    singular: usergroup
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.path
+      name: PATH
+      type: string
+    - jsonPath: .status.class
+      name: CLASS
+      type: string
+    - jsonPath: .status.origin
+      name: ORIGIN
+      type: string
+    - jsonPath: .status.members.total
+      name: MEMBERS
+      type: integer
+    - jsonPath: .spec.state
+      name: STATE
+      type: string
+    - jsonPath: .status.conditions[?(@.type=='Ready')].status
+      name: READY
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: AGE
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          A UserGroup is a group of the identity provider. A group made here is created, kept and, on spec.state Absent,
+          removed by the controller; a group the installation made appears as a read-only UserGroup (status.origin
+          Installation) so that there is one list to read.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: A UserGroupSpec is the group an administrator asks for.
+            properties:
+              description:
+                description: 'Description: free text.'
+                maxLength: 1024
+                type: string
+              name:
+                description: |-
+                  Name: the last part of the path. For a person it is lowercase letters, digits and hyphens, at most 63,
+                  starting and ending with a letter or digit (the admission policy enforces that; groups of the installation
+                  may have other names). Create only: a rename is a new group.
+                maxLength: 255
+                minLength: 1
+                pattern: ^([^/.][^/]*|\.[^/.][^/]*|\.\.[^/]+)$
+                type: string
+                x-kubernetes-validations:
+                - message: 'field_cannot_change: spec.name cannot change after creation;
+                    a rename is a new group'
+                  rule: self == oldSelf
+              parent:
+                default: ""
+                description: |-
+                  Parent: the full path of the parent group, e.g. /tenants/a. Empty: a top-level group (platform
+                  administrators only). Create only.
+                maxLength: 1024
+                pattern: ^(/([^/.][^/]*|\.[^/.][^/]*|\.\.[^/]+))*$
+                type: string
+                x-kubernetes-validations:
+                - message: 'field_cannot_change: spec.parent cannot change after creation;
+                    a move is a new group'
+                  rule: self == oldSelf
+              state:
+                default: Present
+                description: 'State: Present (default) or Absent (the removal of the
+                  group is requested).'
+                enum:
+                - Present
+                - Absent
+                type: string
+            required:
+            - name
+            type: object
+          status:
+            description: A UserGroupStatus is the observed group.
+            properties:
+              allows:
+                description: |-
+                  Allows: what may be done to this group by someone with the rights in this namespace. Privileged: none.
+                  Platform: members, rules. Managed: describe, members, rules, delete.
+                items:
+                  enum:
+                  - describe
+                  - members
+                  - rules
+                  - delete
+                  type: string
+                maxItems: 4
+                type: array
+                x-kubernetes-list-type: set
+              boundTo:
+                description: 'BoundTo: the role bindings that name the path. Empty
+                  means "no access yet". At most 256 are listed.'
+                items:
+                  description: A BoundObject is a role binding that names the group's
+                    path as a subject.
+                  properties:
+                    kind:
+                      enum:
+                      - RoleBinding
+                      - ClusterRoleBinding
+                      type: string
+                    name:
+                      maxLength: 253
+                      type: string
+                    namespace:
+                      description: Namespace is empty for a ClusterRoleBinding.
+                      maxLength: 253
+                      type: string
+                  required:
+                  - kind
+                  - name
+                  - namespace
+                  type: object
+                maxItems: 256
+                type: array
+              class:
+                description: 'Class: Privileged, Platform or Managed (made in the
+                  portal).'
+                enum:
+                - Privileged
+                - Platform
+                - Managed
+                type: string
+              conditions:
+                description: Conditions of the resource.
+                items:
+                  description: A Condition that may apply to a resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        LastTransitionTime is the last time this condition transitioned from one
+                        status to another.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        A Message containing details about this condition's last transition from
+                        one status to another, if any.
+                      type: string
+                    reason:
+                      description: A Reason for this condition's last transition from
+                        one status to another.
+                      type: string
+                    status:
+                      description: Status of this condition; is it currently True,
+                        False, or Unknown?
+                      type: string
+                    type:
+                      description: |-
+                        Type of this condition. At most one of each condition type may apply to
+                        a resource at any point in time.
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+              deletion:
+                description: 'Deletion: the progress of the removal, while spec.state
+                  is Absent.'
+                properties:
+                  phase:
+                    enum:
+                    - Checking
+                    - Blocked
+                    - ReadyToConfirm
+                    - Removing
+                    type: string
+                  reasons:
+                    description: 'Reasons: what blocks the removal (phase Blocked).
+                      At most 256 are listed.'
+                    items:
+                      description: 'A DeletionReason is one thing that blocks a removal.
+                        No sentences: the page words them.'
+                      properties:
+                        kind:
+                          description: Kind is RoleBinding, ClusterRoleBinding or
+                            UserGroup (a subgroup).
+                          maxLength: 63
+                          type: string
+                        name:
+                          maxLength: 1024
+                          type: string
+                        namespace:
+                          maxLength: 253
+                          type: string
+                        reason:
+                          enum:
+                          - RoleBinding
+                          - ClusterRoleBinding
+                          - Subgroup
+                          type: string
+                      required:
+                      - kind
+                      - name
+                      - namespace
+                      - reason
+                      type: object
+                    maxItems: 256
+                    type: array
+                  requestedAt:
+                    description: 'RequestedAt: when the controller first saw the request.'
+                    format: date-time
+                    type: string
+                  requestedBy:
+                    description: 'RequestedBy: the person who set spec.state to Absent,
+                      from the stamp the admission policy wrote.'
+                    maxLength: 253
+                    type: string
+                required:
+                - phase
+                type: object
+              members:
+                description: 'Members: the numbers of members.'
+                properties:
+                  addedHere:
+                    description: 'AddedHere: members who have a GroupMembership naming
+                      this group.'
+                    format: int32
+                    type: integer
+                  atLeast:
+                    description: 'AtLeast: true when counting stopped at the limit
+                      and Total is a minimum.'
+                    type: boolean
+                  checkedAt:
+                    format: date-time
+                    type: string
+                  other:
+                    description: 'Other: every other member.'
+                    format: int32
+                    type: integer
+                  throughRules:
+                    description: 'ThroughRules: other members who signed in through
+                      an identity provider that has a way in to this group.'
+                    format: int32
+                    type: integer
+                  total:
+                    format: int32
+                    type: integer
+                required:
+                - addedHere
+                - atLeast
+                - checkedAt
+                - other
+                - throughRules
+                - total
+                type: object
+              origin:
+                description: 'Origin: Installation or Portal.'
+                enum:
+                - Installation
+                - Portal
+                type: string
+              path:
+                description: 'Path: the full path, the string every access rule must
+                  match exactly.'
+                maxLength: 1024
+                type: string
+              waysIn:
+                description: 'WaysIn: every rule found in the identity provider, also
+                  those made by hand. At most 256 are listed.'
+                items:
+                  description: |-
+                    A WayIn is a rule of the identity provider that puts people into the group: made here (Name is the rule's
+                    object name) or by hand (Name empty).
+                  properties:
+                    attribute:
+                      description: 'Attribute and Value: what the person must carry.
+                        Both empty when every sign-in through the provider joins.'
+                      maxLength: 255
+                      type: string
+                    name:
+                      maxLength: 253
+                      type: string
+                    provider:
+                      description: 'Provider: the identity provider''s name as configured
+                        (its alias).'
+                      maxLength: 255
+                      type: string
+                    type:
+                      enum:
+                      - Rule
+                      type: string
+                    value:
+                      maxLength: 1024
+                      type: string
+                  required:
+                  - attribute
+                  - name
+                  - provider
+                  - type
+                  - value
+                  type: object
+                maxItems: 256
+                type: array
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

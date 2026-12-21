@@ -1,0 +1,91 @@
+# groupManagement is off by default, and its values are a closed, bounded schema: an unknown key, a path that is
+# not a path, a class entry with a wildcard in the middle, an unbounded string or list are refused before anything
+# renders. (The default render being unchanged is the PR's evidence: a diff of helm template with the key absent
+# and with it false.)
+suite: groupManagement values
+templates:
+  - templates/deployment.yaml
+release:
+  name: il
+  namespace: krateo-system
+set:
+  groupMemberships:
+    kog:
+      configurationRef:
+        name: keycloak-admin
+        namespace: krateo-system
+tests:
+  - it: is off by default
+    asserts:
+      - hasDocuments:
+          count: 1
+  - it: accepts a full, valid block
+    set:
+      groupManagement:
+        enabled: false
+        namespace: krateo-system
+        realm: krateo
+        identityProvider:
+          url: https://kc.example.com
+          clientId: il
+          clientSecretRef: {name: kc, key: secret}
+        classes:
+          privileged: ["/tenants", "/admins"]
+          platform: ["/tenants/*"]
+        administrators: {groups: ["/admins"], users: ["ada"]}
+        trusted:
+          serviceAccounts: ["system:serviceaccount:krateo-system:composition-controller"]
+          namespaces: ["krateo-system"]
+        tenants: {enabled: true, namespaceLabel: krateo.io/tenant-group, parentPath: /tenants}
+    asserts:
+      - hasDocuments:
+          count: 1
+  - it: refuses an unknown key
+    set:
+      groupManagement: {surprise: true}
+    asserts:
+      - failedTemplate:
+          errorPattern: "surprise"
+  - it: refuses a class entry that is not a path or has a wildcard in the middle
+    set:
+      groupManagement:
+        classes: {privileged: ["tenants"]}
+    asserts:
+      - failedTemplate:
+          errorPattern: "privileged"
+  - it: refuses a wildcard in the middle of a class path
+    set:
+      groupManagement:
+        classes: {platform: ["/a/*/b"]}
+    asserts:
+      - failedTemplate:
+          errorPattern: "platform"
+  - it: refuses a tenant parent path that is not a full path
+    set:
+      groupManagement:
+        tenants: {parentPath: tenants}
+    asserts:
+      - failedTemplate:
+          errorPattern: "parentPath"
+  - it: refuses a trusted account that is not a ServiceAccount user name
+    set:
+      groupManagement:
+        trusted: {serviceAccounts: ["alice"]}
+    asserts:
+      - failedTemplate:
+          errorPattern: "serviceAccounts"
+  - it: refuses an unbounded list
+    set:
+      groupManagement:
+        administrators:
+          users: ["u1","u2","u3","u4","u5","u6","u7","u8","u9","u10","u11","u12","u13","u14","u15","u16","u17","u18","u19","u20","u21","u22","u23","u24","u25","u26","u27","u28","u29","u30","u31","u32","u33","u34","u35","u36","u37","u38","u39","u40","u41","u42","u43","u44","u45","u46","u47","u48","u49","u50","u51","u52","u53","u54","u55","u56","u57","u58","u59","u60","u61","u62","u63","u64","u65"]
+    asserts:
+      - failedTemplate:
+          errorPattern: "administrators"
+  - it: refuses a page size or a cap out of range
+    set:
+      groupManagement:
+        members: {pageSize: 0}
+    asserts:
+      - failedTemplate:
+          errorPattern: "pageSize"

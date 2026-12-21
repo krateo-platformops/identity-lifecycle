@@ -1,0 +1,243 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.20.1
+    helm.sh/resource-policy: keep
+  name: groupmappingrules.identity.krateo.io
+spec:
+  group: identity.krateo.io
+  names:
+    categories:
+    - identity
+    - krateo
+    kind: GroupMappingRule
+    listKind: GroupMappingRuleList
+    plural: groupmappingrules
+    singular: groupmappingrule
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.group
+      name: GROUP
+      type: string
+    - jsonPath: .spec.identityProvider
+      name: PROVIDER
+      type: string
+    - jsonPath: .spec.attribute
+      name: ATTRIBUTE
+      type: string
+    - jsonPath: .spec.state
+      name: STATE
+      type: string
+    - jsonPath: .status.conditions[?(@.type=='Ready')].status
+      name: READY
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: AGE
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          A GroupMappingRule puts the people who sign in through an identity provider, carrying an attribute of an exact
+          value, into a group. It is applied at every sign-in: a person who loses the attribute loses the group at the next
+          sign-in, unless another way in remains.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              A GroupMappingRuleSpec is a rule that puts the people who sign in through an identity provider with an
+              attribute of a value into a group, at every sign-in. Everything but state is create only: to change a rule,
+              remove it and create another.
+            properties:
+              attribute:
+                description: 'Attribute: the claim or attribute the provider sends.'
+                maxLength: 255
+                minLength: 1
+                type: string
+                x-kubernetes-validations:
+                - message: 'field_cannot_change: spec.attribute cannot change after
+                    creation; remove the rule and create another'
+                  rule: self == oldSelf
+              group:
+                description: 'Group: the full path of the group.'
+                maxLength: 1024
+                minLength: 2
+                pattern: ^(/([^/.][^/]*|\.[^/.][^/]*|\.\.[^/]+))+$
+                type: string
+                x-kubernetes-validations:
+                - message: 'field_cannot_change: spec.group cannot change after creation;
+                    remove the rule and create another'
+                  rule: self == oldSelf
+              identityProvider:
+                description: 'IdentityProvider: the provider''s name as configured
+                  (its alias).'
+                maxLength: 255
+                minLength: 1
+                pattern: ^[A-Za-z0-9][A-Za-z0-9._-]*$
+                type: string
+                x-kubernetes-validations:
+                - message: 'field_cannot_change: spec.identityProvider cannot change
+                    after creation; remove the rule and create another'
+                  rule: self == oldSelf
+              includeParents:
+                default: false
+                description: 'IncludeParents: false (default): the person joins only
+                  this group. true: also every group above it.'
+                type: boolean
+                x-kubernetes-validations:
+                - message: 'field_cannot_change: spec.includeParents cannot change
+                    after creation; remove the rule and create another'
+                  rule: self == oldSelf
+              state:
+                default: Present
+                description: 'State: Present (default) or Absent (the removal of the
+                  rule is requested).'
+                enum:
+                - Present
+                - Absent
+                type: string
+              value:
+                description: 'Value: matched exactly, never as a pattern.'
+                maxLength: 512
+                minLength: 1
+                type: string
+                x-kubernetes-validations:
+                - message: 'field_cannot_change: spec.value cannot change after creation;
+                    remove the rule and create another'
+                  rule: self == oldSelf
+            required:
+            - attribute
+            - group
+            - identityProvider
+            - value
+            type: object
+          status:
+            description: A GroupMappingRuleStatus is the observed rule.
+            properties:
+              appliesTo:
+                description: |-
+                  AppliesTo: the paths of the groups a person who matches ends up in (the group, and with
+                  spec.includeParents every group above it).
+                items:
+                  maxLength: 1024
+                  type: string
+                maxItems: 32
+                type: array
+              conditions:
+                description: Conditions of the resource.
+                items:
+                  description: A Condition that may apply to a resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        LastTransitionTime is the last time this condition transitioned from one
+                        status to another.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        A Message containing details about this condition's last transition from
+                        one status to another, if any.
+                      type: string
+                    reason:
+                      description: A Reason for this condition's last transition from
+                        one status to another.
+                      type: string
+                    status:
+                      description: Status of this condition; is it currently True,
+                        False, or Unknown?
+                      type: string
+                    type:
+                      description: |-
+                        Type of this condition. At most one of each condition type may apply to
+                        a resource at any point in time.
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+              deletion:
+                description: 'Deletion: the progress of the removal, while spec.state
+                  is Absent.'
+                properties:
+                  phase:
+                    enum:
+                    - Checking
+                    - Blocked
+                    - ReadyToConfirm
+                    - Removing
+                    type: string
+                  reasons:
+                    description: 'Reasons: what blocks the removal (phase Blocked).
+                      At most 256 are listed.'
+                    items:
+                      description: 'A DeletionReason is one thing that blocks a removal.
+                        No sentences: the page words them.'
+                      properties:
+                        kind:
+                          description: Kind is RoleBinding, ClusterRoleBinding or
+                            UserGroup (a subgroup).
+                          maxLength: 63
+                          type: string
+                        name:
+                          maxLength: 1024
+                          type: string
+                        namespace:
+                          maxLength: 253
+                          type: string
+                        reason:
+                          enum:
+                          - RoleBinding
+                          - ClusterRoleBinding
+                          - Subgroup
+                          type: string
+                      required:
+                      - kind
+                      - name
+                      - namespace
+                      - reason
+                      type: object
+                    maxItems: 256
+                    type: array
+                  requestedAt:
+                    description: 'RequestedAt: when the controller first saw the request.'
+                    format: date-time
+                    type: string
+                  requestedBy:
+                    description: 'RequestedBy: the person who set spec.state to Absent,
+                      from the stamp the admission policy wrote.'
+                    maxLength: 253
+                    type: string
+                required:
+                - phase
+                type: object
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

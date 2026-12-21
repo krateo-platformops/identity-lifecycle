@@ -1,0 +1,143 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.20.1
+    helm.sh/resource-policy: keep
+  name: groupscopes.identity.krateo.io
+spec:
+  group: identity.krateo.io
+  names:
+    categories:
+    - identity
+    - krateo
+    kind: GroupScope
+    listKind: GroupScopeList
+    plural: groupscopes
+    singular: groupscope
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.topLevel
+      name: TOPLEVEL
+      type: boolean
+    - jsonPath: .status.conditions[?(@.type=='Ready')].status
+      name: READY
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: AGE
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          A GroupScope answers "what may I offer here?". It is read-only, written by the controller alone: one object
+          named "default" in the platform's namespace and in each tenant's namespace that carries the tenant label. No
+          object: managing groups is not available in the namespace.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          status:
+            description: A GroupScopeStatus is what may be offered in the namespace.
+            properties:
+              conditions:
+                description: Conditions of the resource.
+                items:
+                  description: A Condition that may apply to a resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        LastTransitionTime is the last time this condition transitioned from one
+                        status to another.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        A Message containing details about this condition's last transition from
+                        one status to another, if any.
+                      type: string
+                    reason:
+                      description: A Reason for this condition's last transition from
+                        one status to another.
+                      type: string
+                    status:
+                      description: Status of this condition; is it currently True,
+                        False, or Unknown?
+                      type: string
+                    type:
+                      description: |-
+                        Type of this condition. At most one of each condition type may apply to
+                        a resource at any point in time.
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+              identityProviders:
+                description: 'IdentityProviders: the providers a rule may use from
+                  this namespace. Empty: offer no rules.'
+                items:
+                  description: An IdentityProviderOffer is an identity provider a
+                    rule may use from the namespace.
+                  properties:
+                    displayName:
+                      description: 'DisplayName: from the provider''s configuration,
+                        else its name.'
+                      maxLength: 255
+                      type: string
+                    name:
+                      description: 'Name: the provider''s name as configured (its
+                        alias).'
+                      maxLength: 255
+                      type: string
+                  required:
+                  - displayName
+                  - name
+                  type: object
+                maxItems: 64
+                type: array
+              parents:
+                description: |-
+                  Parents: the full paths under which a group may be created from this namespace. For a tenant exactly one,
+                  also when that group does not exist yet.
+                items:
+                  maxLength: 1024
+                  type: string
+                maxItems: 8
+                type: array
+              topLevel:
+                description: 'TopLevel: true where a group may also be created at
+                  the top (the platform''s namespace).'
+                type: boolean
+            required:
+            - identityProviders
+            - parents
+            - topLevel
+            type: object
+        type: object
+        x-kubernetes-validations:
+        - message: a GroupScope is named default
+          rule: self.metadata.name == 'default'
+    served: true
+    storage: true
+    subresources:
+      status: {}
