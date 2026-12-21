@@ -649,7 +649,7 @@ expect "$(hs_n "$(em hs-us-new)" archive)" 1 "hs-us-new: its contact was ARCHIVE
 expect "$(hs_n "$(em hs-us-new)" clear)" 0 "hs-us-new: an archived contact gets no clearing write"
 check_order hs-us-sub "$UID_USS" "$(em hs-us-sub)" clear "crm contact properties cleared after retention (hubspot)"
 check_order hs-us-new "$UID_USN" "$(em hs-us-new)" archive "crm contact archived after retention (hubspot)"
-expect "$(audit_all | jq '[.[] | select(.a["krateo.action"] == "accessrequest.crm_cleanup" and (.raw | test("hsussub|hsusnew|username")))] | length')" 0 "no cleanup record carries a username or the property name (uid only)"
+expect "$(audit_all | jq '[.[] | select(.a["krateo.action"] == "accessrequest.crm_cleanup" and (.raw | test("username|krateo_demo_")))] | length')" 0 "no cleanup record names the form's username property or a CRM property (the affected user is the requester's own username, as in every record of the request)"
 
 step "7. the render refuses the CRM copy without its deletion, and renders the token ExternalSecret"
 # helm template reads no cluster, so the authn CRD gate (a lookup) is told the CRD is verified.
