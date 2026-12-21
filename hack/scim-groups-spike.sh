@@ -724,6 +724,12 @@ sec_d2() {
     '{alias:"saml-up",providerId:"saml",enabled:true,trustEmail:true,firstBrokerLoginFlowAlias:"first broker login",config:{entityId:"spike-sp",singleSignOnServiceUrl:$k,wantAuthnRequestsSigned:"false",validateSignature:"false",postBindingResponse:"true",postBindingAuthnRequest:"false",nameIDPolicyFormat:"urn:oasis:names:tc:SAML:1.1:nameid-format:unspecified",principalType:"SUBJECT",syncMode:"FORCE"}}')"
   ev "d6 SAML identity provider saml-up (FORCE)" 160
   agroup saml-team "$TEN"; gs=$R
+  # a SAML provider imports nothing by itself: the profile fields come from attribute importer mappers
+  local at
+  for at in email firstName lastName; do
+    adm POST "/identity-provider/instances/saml-up/mappers" "$(jq -nc --arg a "$at" '{name:("import-"+$a),identityProviderAlias:"saml-up",identityProviderMapper:"saml-user-attribute-idp-mapper",config:{"attribute.name":$a,"user.attribute":$a,syncMode:"INHERIT"}}')"
+  done
+  ev "d6 attribute importer mappers (email, firstName, lastName) on saml-up" 120
   adm POST "/identity-provider/instances/saml-up/mappers" "$(jq -nc \
     '{name:"company-to-group",identityProviderAlias:"saml-up",identityProviderMapper:"saml-advanced-group-idp-mapper",config:{attributes:"[{\"key\":\"email\",\"value\":\".*@example\\\\.com\"}]","are.attribute.values.regex":"true",group:"/tenants/saml-team",syncMode:"FORCE"}}')"
   ev "d6 SAML mapper: attribute email matches .*@example\\.com -> /tenants/saml-team" 160
