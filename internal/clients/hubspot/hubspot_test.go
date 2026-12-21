@@ -180,7 +180,7 @@ func fieldNames(t *testing.T, c *Client, s Submission) (names []string, values m
 }
 
 func TestSubmissionBodyFormUsernameProperty(t *testing.T) {
-	s := Submission{Email: "a@example.com", FirstName: "A", LastName: "B", Username: "user-1", UseCase: "uc"}
+	s := Submission{Email: "a@example.invalid", FirstName: "A", LastName: "B", Username: "user-1", UseCase: "uc"}
 
 	// unset: no username field, and the body is the same as before the value existed.
 	names, _ := fieldNames(t, New(Config{PortalID: "1", FormGUID: "g"}), s)
