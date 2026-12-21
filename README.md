@@ -677,8 +677,11 @@ and surfaced as `HubSpotSynced=False`.
 HubSpot prerequisites (in the HubSpot account, before enabling the copy): the contact properties
 `krateo_demo_username`, `krateo_demo_use_case`, `krateo_demo_access` and `krateo_demo_decided_at`,
 the last a **datetime** property (written as epoch milliseconds); a form with the request's
-fields and no username (`accessRequest.hubspot.formGuid`; the username is written to the
-contact with the decision, `krateo_demo_username`); and a private app with `crm.objects.contacts.read`,
+fields (`accessRequest.hubspot.formGuid`; the username is written to the contact with the decision,
+`krateo_demo_username`; a form that REQUIRES a username, mapped to a contact property, needs
+`accessRequest.hubspot.formUsernameProperty` set to that property's internal name: the submission
+then carries `spec.username` in it, and the retention cleanup clears it from a contact it keeps; empty,
+the default, sends and clears nothing extra); and a private app with `crm.objects.contacts.read`,
 `crm.objects.contacts.write` and the communication preferences read scope (see the retention below) (a portal request's contact is addressed by email,
 `PATCH /crm/v3/objects/contacts/{email}?idProperty=email`). The Forms host is
 `accessRequest.hubspot.formsUrl`. Unconfigured, the controller writes nothing to HubSpot. **The copy needs retention**: see

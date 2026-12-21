@@ -364,3 +364,50 @@ func TestHubSpotCleanupRecordsConformToTheSchema(t *testing.T) {
 		})
 	}
 }
+
+// formUsernameProperty set: a KEPT contact has the form's username property cleared in the same write.
+func TestHubSpotCleanupClearsTheFormUsernameProperty(t *testing.T) {
+	form := at0(2 * retentionWindow)
+	gw := &fakeGateway{contact: &hubspot.Contact{ID: "42", CreatedAt: form.Add(time.Second)}, subscribed: true}
+	h := hsRetHarness(t, gw, form, true)
+	h.ret.c.opts.HubSpot.Config.FormUsernameProperty = "username"
+	h.sweep()
+	h.mustBeDeleted("old")
+	if got := gw.kinds(); got != "find,subscribed,clear" {
+		t.Fatalf("calls = %s, want one clear write", got)
+	}
+	want := map[string]string{"username": ""}
+	for _, p := range hubspot.ClearedProperties {
+		want[p] = ""
+	}
+	if len(gw.updated) != len(want) {
+		t.Fatalf("cleared %v, want %v", gw.updated, want)
+	}
+	for p := range want {
+		if v, ok := gw.updated[p]; !ok || v != "" {
+			t.Fatalf("property %s not cleared: %v", p, gw.updated)
+		}
+	}
+}
+
+// the same for a pre-existing contact, and an archived contact gets no write at all.
+func TestHubSpotCleanupFormUsernamePropertyOnPreExistingAndArchived(t *testing.T) {
+	form := at0(2 * retentionWindow)
+	pre := &fakeGateway{contact: &hubspot.Contact{ID: "42", CreatedAt: form.Add(-time.Hour)}}
+	h := hsRetHarness(t, pre, form, true)
+	h.ret.c.opts.HubSpot.Config.FormUsernameProperty = "username"
+	h.sweep()
+	h.mustBeDeleted("old")
+	if v, ok := pre.updated["username"]; !ok || v != "" || len(pre.updated) != len(hubspot.ClearedProperties)+1 {
+		t.Fatalf("pre-existing: cleared %v", pre.updated)
+	}
+
+	arch := &fakeGateway{contact: &hubspot.Contact{ID: "42", CreatedAt: form.Add(time.Second)}}
+	h = hsRetHarness(t, arch, form, true)
+	h.ret.c.opts.HubSpot.Config.FormUsernameProperty = "username"
+	h.sweep()
+	h.mustBeDeleted("old")
+	if got := arch.kinds(); got != "find,subscribed,archive" || arch.updated != nil {
+		t.Fatalf("archived: calls %s, writes %v", got, arch.updated)
+	}
+}

@@ -483,6 +483,11 @@
             "newsletterConsentText": {
               "type": "string"
             },
+            "formUsernameProperty": {
+              "type": "string",
+              "maxLength": 100,
+              "pattern": "^([a-z][a-z0-9_]*)?$"
+            },
             "pageUri": {
               "type": "string"
             },

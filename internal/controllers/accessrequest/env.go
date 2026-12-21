@@ -177,6 +177,7 @@ func OptionsFromEnv() (*option.AccessRequestOptions, error) {
 				ProcessingConsentText:        env.String(arEnv+"HUBSPOT_PROCESSING_CONSENT_TEXT", ""),
 				NewsletterSubscriptionTypeID: int64(env.Int(arEnv+"HUBSPOT_NEWSLETTER_SUBSCRIPTION_TYPE_ID", 0)),
 				NewsletterConsentText:        env.String(arEnv+"HUBSPOT_NEWSLETTER_CONSENT_TEXT", ""),
+				FormUsernameProperty:         env.String(arEnv+"HUBSPOT_FORM_USERNAME_PROPERTY", ""),
 				PageURI:                      env.String(arEnv+"HUBSPOT_PAGE_URI", ""),
 				PageName:                     env.String(arEnv+"HUBSPOT_PAGE_NAME", ""),
 			},

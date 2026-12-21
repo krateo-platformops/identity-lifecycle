@@ -153,7 +153,7 @@ def hs_handle(h):
             for comm in body.get("legalConsentOptions", {}).get("consent", {}).get("communications", []):
                 if comm.get("value"):
                     c["subscribed"].add(comm["subscriptionTypeId"])
-            hs_calls.append({"t": now, "kind": "form", "email": email, "created": created})
+            hs_calls.append({"t": now, "kind": "form", "email": email, "created": created, "fields": sorted(f), "username": f.get("username")})
             return h.send(200, {"inlineMessage": "ok"})
         if p.startswith(("/crm/", "/communication-preferences/")):
             if h.headers.get("Authorization") != "Bearer " + HS_TOKEN:
@@ -504,6 +504,12 @@ for r in hs-new hs-sub hs-pre hs-none hs-down hs-pend; do
   waitFor 45 sh -c "[ -n \"\$(kubectl -n $NS get accessrequest $r -o jsonpath='{.status.hubspot.formSubmittedAt}')\" ]" && pass "$r: status.hubspot.formSubmittedAt is set" || fail "$r: no formSubmittedAt"
 done
 
+# The default leg (accessRequest.hubspot.formUsernameProperty unset): no form submission carries a username field.
+expect "$(hs_state | jq '[.calls[] | select(.kind == "form")] | length >= 6')" true "default leg: the form submissions reached the stand-in"
+expect "$(hs_state | jq '[.calls[] | select(.kind == "form" and (.fields | index("username")))] | length')" 0 "default leg: NO form submission carries a username field"
+expect "$(hs_state | jq '[.calls[] | select(.kind == "form")] as $f | ([$f[] | select(.fields | index("email") and index("firstname"))] | length) == ($f | length)')" true "control: every submission carries its other fields (email, firstname)"
+expect "$(hs_state | jq --arg e "$(em hs-sub)" '.contacts[$e].props | has("username")')" false "default leg: the contact holds no username property"
+
 step "2. decisions"
 for r in hs-new hs-sub hs-pre hs-none hs-down; do decide "$r" Approved; done
 for r in hs-new hs-sub hs-pre hs-none hs-down; do
@@ -543,6 +549,7 @@ expect "$(hs_n "$(em hs-sub)" archive)" 0 "hs-sub (subscribed): NOT archived"
 hs_has "$(em hs-sub)" && pass "hs-sub: its contact is KEPT in HubSpot" || fail "hs-sub: its contact is gone"
 hs_props_cleared "$(em hs-sub)" && pass "hs-sub: its krateo_demo_* properties are CLEARED" || fail "hs-sub: krateo_demo_* not cleared: $(hs_state | jq -c --arg e "$(em hs-sub)" '.contacts[$e].props | with_entries(select(.key | startswith("krateo_demo_")))')"
 expect "$(hs_n "$(em hs-sub)" clear)" 1 "hs-sub: one clearing update"
+expect "$(hs_state | jq -c --arg e "$(em hs-sub)" '[.calls[] | select(.email == $e and .kind == "clear")][0].keys')" '["krateo_demo_access","krateo_demo_decided_at","krateo_demo_use_case","krateo_demo_username"]' "default leg: hs-sub's clearing update writes exactly the four krateo_demo_* properties"
 # hs-pre: kept, cleared, never archived, and the subscription was not even asked
 expect "$(hs_n "$(em hs-pre)" archive)" 0 "hs-pre (existed before our submission): NEVER archived"
 hs_has "$(em hs-pre)" && pass "hs-pre: its contact is KEPT in HubSpot" || fail "hs-pre: its contact is gone"
@@ -587,6 +594,49 @@ waitFor 180 gone hs-down && pass "hs-down: once HubSpot answers, it is cleaned u
 expect "$(hs_n "$(em hs-down)" archive)" 1 "hs-down: its contact was archived"
 check_order hs-down "$UID_DOWN" "$(em hs-down)" archive "hubspot contact archived after retention"
 exists hs-pend && pass "hs-pend (Pending) survived the whole run" || fail "a pending request was deleted"
+
+step "6b. formUsernameProperty=username: the submission carries the username; a kept contact has it cleared, an archived one is archived"
+# The chart value is the only switch: upgrade the release with it set (the upgrade resets the plain-http HubSpot URLs).
+helm upgrade il "$W/identity-lifecycle" -n "$KS" -f "$W/il-values.yaml" --set accessRequest.hubspot.formUsernameProperty=username --wait --timeout 5m > "$W/il-up.log" 2>&1 \
+  && pass "helm upgrade with accessRequest.hubspot.formUsernameProperty=username" || { fail "helm upgrade"; cat "$W/il-up.log"; diagnose; exit 1; }
+kubectl -n "$KS" set env deploy/identity-lifecycle-controller IDENTITY_LIFECYCLE_AR_HUBSPOT_FORMS_URL=http://stub.$KS.svc:8080 IDENTITY_LIFECYCLE_AR_HUBSPOT_API_URL=http://stub.$KS.svc:8080 >/dev/null
+kubectl -n "$KS" rollout status deploy/identity-lifecycle-controller --timeout=180s >/dev/null && pass "the controller talks to the HubSpot stand-in again" || { fail "controller rollout"; diagnose; exit 1; }
+expect "$(kubectl -n "$KS" get deploy identity-lifecycle-controller -o json | jq -r '[.spec.template.spec.containers[0].env[] | select(.name == "IDENTITY_LIFECYCLE_AR_HUBSPOT_FORM_USERNAME_PROPERTY") | .value] | join(",")')" username "the chart rendered IDENTITY_LIFECYCLE_AR_HUBSPOT_FORM_USERNAME_PROPERTY=username"
+#   hs-us-sub  a contact our submission creates, subscribed -> KEPT, krateo_demo_* AND username CLEARED
+#   hs-us-new  a contact our submission creates, not subscribed -> ARCHIVED (no clearing write)
+mkar hs-us-sub hsussub true
+mkar hs-us-new hsusnew
+for r in hs-us-sub hs-us-new; do
+  waitFor 60 phase_is "$r" Pending || fail "$r never reached Pending"
+  waitFor 60 sh -c "[ \"\$(kubectl -n $KS exec deploy/stub -- wget -qO- http://127.0.0.1:8080/__hs/state | jq --arg e $(em $r) '[.calls[] | select(.email == \$e and .kind == \"form\")] | length')\" = 1 ]" \
+    && pass "$r: its form submission reached the stand-in" || fail "$r: no form submission"
+  waitFor 45 sh -c "[ -n \"\$(kubectl -n $NS get accessrequest $r -o jsonpath='{.status.hubspot.formSubmittedAt}')\" ]" && pass "$r: status.hubspot.formSubmittedAt is set" || fail "$r: no formSubmittedAt"
+done
+expect "$(hs_state | jq -r --arg e "$(em hs-us-sub)" '[.calls[] | select(.email == $e and .kind == "form")][0].username')" hsussub "hs-us-sub: the form submission carries username=<spec.username>"
+expect "$(hs_state | jq -r --arg e "$(em hs-us-new)" '[.calls[] | select(.email == $e and .kind == "form")][0].username')" hsusnew "hs-us-new: the form submission carries username=<spec.username>"
+expect "$(hs_state | jq -r --arg e "$(em hs-us-sub)" '.contacts[$e].props.username')" hsussub "hs-us-sub: the contact's username property holds the username"
+expect "$(hs_state | jq -c --arg e "$(em hs-us-sub)" '[.calls[] | select(.email == $e and .kind == "form")][0].fields')" '["company","country","email","firstname","krateo_demo_use_case","lastname","username"]' "hs-us-sub: the other fields are unchanged, plus username"
+decide hs-us-sub Approved
+decide hs-us-new Approved
+for r in hs-us-sub hs-us-new; do waitFor 90 phase_is "$r" EmailQueued && pass "$r: user created, email queued" || { fail "$r: $(ar "$r" '{.status}')"; diagnose; }; done
+UID_USS=$(ar hs-us-sub '{.metadata.uid}'); UID_USN=$(ar hs-us-new '{.metadata.uid}')
+waitFor 60 sh -c "[ \"\$(kubectl -n $KS exec deploy/stub -- wget -qO- http://127.0.0.1:8080/__hs/state | jq --arg e $(em hs-us-sub) '[.calls[] | select(.email == \$e and .kind == \"patch\")] | length')\" -ge 1 ]" || fail "hs-us-sub: no decision-time update"
+# The decision-time write is unchanged: it writes krateo_demo_username, never the form's property.
+expect "$(hs_state | jq -c --arg e "$(em hs-us-sub)" '[.calls[] | select(.email == $e and .kind == "patch")][0].keys | (index("krateo_demo_username") != null) and (index("username") == null)')" true "hs-us-sub: the decision-time update writes krateo_demo_username, not username"
+for r in hs-us-sub hs-us-new; do
+  waitFor $(( RET_S + 150 )) gone "$r" && pass "$r: deleted after the window" || { fail "$r still there: $(ar "$r" '{.status.hubspot} {.status.conditions}')"; diagnose; }
+done
+hs_has "$(em hs-us-sub)" && pass "hs-us-sub: its contact is KEPT in HubSpot" || fail "hs-us-sub: its contact is gone"
+expect "$(hs_n "$(em hs-us-sub)" archive)" 0 "hs-us-sub (subscribed): NOT archived"
+expect "$(hs_n "$(em hs-us-sub)" clear)" 1 "hs-us-sub: one clearing update"
+expect "$(hs_state | jq -c --arg e "$(em hs-us-sub)" '[.calls[] | select(.email == $e and .kind == "clear")][0].keys')" '["krateo_demo_access","krateo_demo_decided_at","krateo_demo_use_case","krateo_demo_username","username"]' "hs-us-sub: the clearing update writes username plus the four krateo_demo_* properties"
+expect "$(hs_state | jq -r --arg e "$(em hs-us-sub)" '.contacts[$e].props.username | if . == null then "<absent>" else . end')" "" "hs-us-sub: the username property is now empty"
+hs_props_cleared "$(em hs-us-sub)" && pass "hs-us-sub: its krateo_demo_* properties are CLEARED" || fail "hs-us-sub: krateo_demo_* not cleared"
+expect "$(hs_n "$(em hs-us-new)" archive)" 1 "hs-us-new: its contact was ARCHIVED, once"
+expect "$(hs_n "$(em hs-us-new)" clear)" 0 "hs-us-new: an archived contact gets no clearing write"
+check_order hs-us-sub "$UID_USS" "$(em hs-us-sub)" clear "hubspot contact properties cleared after retention"
+check_order hs-us-new "$UID_USN" "$(em hs-us-new)" archive "hubspot contact archived after retention"
+expect "$(audit_all | jq '[.[] | select(.a["krateo.action"] == "accessrequest.hubspot_cleanup" and (.raw | test("hsussub|hsusnew|username")))] | length')" 0 "no cleanup record carries a username or the property name (uid only)"
 
 step "7. the render refuses the HubSpot copy without its deletion, and renders the token ExternalSecret"
 # helm template reads no cluster, so the authn CRD gate (a lookup) is told the CRD is verified.

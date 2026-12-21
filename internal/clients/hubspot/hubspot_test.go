@@ -155,3 +155,65 @@ func TestRetentionCalls(t *testing.T) {
 		t.Fatal("a 500 must be an error")
 	}
 }
+
+func fieldNames(t *testing.T, c *Client, s Submission) (names []string, values map[string]string) {
+	t.Helper()
+	b, err := c.SubmissionBody(s, time.UnixMilli(1700000000000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Fields []struct{ ObjectTypeID, Name, Value string }
+	}
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatal(err)
+	}
+	values = map[string]string{}
+	for _, f := range got.Fields {
+		if f.ObjectTypeID != "0-1" {
+			t.Fatalf("field %s objectTypeId %q", f.Name, f.ObjectTypeID)
+		}
+		names = append(names, f.Name)
+		values[f.Name] = f.Value
+	}
+	return names, values
+}
+
+func TestSubmissionBodyFormUsernameProperty(t *testing.T) {
+	s := Submission{Email: "a@example.com", FirstName: "A", LastName: "B", Username: "user-1", UseCase: "uc"}
+
+	// unset: no username field, and the body is the same as before the value existed.
+	names, _ := fieldNames(t, New(Config{PortalID: "1", FormGUID: "g"}), s)
+	if strings.Join(names, ",") != "email,firstname,lastname,krateo_demo_use_case" {
+		t.Fatalf("unset: fields %v", names)
+	}
+
+	// set: one more field, last, in the configured property, objectTypeId 0-1.
+	c := New(Config{PortalID: "1", FormGUID: "g", FormUsernameProperty: "username"})
+	names, values := fieldNames(t, c, s)
+	if strings.Join(names, ",") != "email,firstname,lastname,krateo_demo_use_case,username" || values["username"] != "user-1" {
+		t.Fatalf("set: fields %v values %v", names, values)
+	}
+	// the order is stable between calls.
+	again, _ := fieldNames(t, c, s)
+	if strings.Join(again, ",") != strings.Join(names, ",") {
+		t.Fatalf("order changed: %v then %v", names, again)
+	}
+}
+
+func TestConfigClearedProperties(t *testing.T) {
+	base := strings.Join(ClearedProperties, ",")
+	if got := strings.Join((Config{}).ClearedProperties(), ","); got != base {
+		t.Fatalf("unset: %s, want %s", got, base)
+	}
+	if got := strings.Join((Config{FormUsernameProperty: "username"}).ClearedProperties(), ","); got != base+",username" {
+		t.Fatalf("set: %s", got)
+	}
+	// the package list is not changed by a configured property, and a property already in it is not doubled.
+	if got := strings.Join((Config{FormUsernameProperty: PropertyUsername}).ClearedProperties(), ","); got != base {
+		t.Fatalf("duplicate: %s", got)
+	}
+	if strings.Join(ClearedProperties, ",") != base {
+		t.Fatal("package ClearedProperties was modified")
+	}
+}

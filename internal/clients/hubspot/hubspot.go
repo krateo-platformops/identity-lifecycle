@@ -61,6 +61,11 @@ type Config struct {
 	// NewsletterConsentText is the newsletter checkbox text.
 	NewsletterConsentText string
 
+	// FormUsernameProperty is the contact property the form's username field is mapped to (a form
+	// may require one). When set, the submission carries the request's username in it and a
+	// cleanup that keeps the contact clears it too; empty sends and clears nothing extra.
+	FormUsernameProperty string
+
 	// PageURI and PageName are the submission's context: the request page.
 	PageURI  string
 	PageName string
@@ -99,6 +104,21 @@ type Contact struct {
 // ClearedProperties are the contact properties the controller writes, so the ones a cleanup
 // that keeps the contact empties.
 var ClearedProperties = []string{PropertyAccess, PropertyDecidedAt, PropertyUsername, PropertyUseCase}
+
+// ClearedProperties are the properties a cleanup that keeps the contact empties: the package's
+// ClearedProperties, plus the form's username property when one is configured.
+func (c Config) ClearedProperties() []string {
+	out := append([]string(nil), ClearedProperties...)
+	if p := c.FormUsernameProperty; p != "" {
+		for _, q := range out {
+			if q == p {
+				return out
+			}
+		}
+		out = append(out, p)
+	}
+	return out
+}
 
 // A Gateway is what the controller needs of HubSpot.
 type Gateway interface {
@@ -189,6 +209,9 @@ func (c *Client) SubmissionBody(s Submission, now time.Time) ([]byte, error) {
 	add("country", s.Country)
 	add("phone", s.Phone)
 	add(PropertyUseCase, s.UseCase)
+	if c.cfg.FormUsernameProperty != "" {
+		add(c.cfg.FormUsernameProperty, s.Username)
+	}
 
 	ctx := map[string]string{}
 	if c.cfg.PageURI != "" {

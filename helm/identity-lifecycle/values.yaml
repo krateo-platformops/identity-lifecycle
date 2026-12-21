@@ -349,6 +349,11 @@ accessRequest:
     processingConsentText: ""
     newsletterSubscriptionTypeId: 0
     newsletterConsentText: ""
+    # The contact property (HubSpot's internal name, lower case) the form's Username field is mapped
+    # to, for a form that REQUIRES one: HubSpot rejects a submission without it. Set, the submission
+    # carries the request's spec.username in it, and a retention cleanup that keeps the contact
+    # clears it with the krateo_demo_* properties. Empty (default): nothing is sent or cleared extra.
+    formUsernameProperty: ""
     pageUri: ""
     pageName: ""
     # Private app (contacts read and write) token: a Secret in the release namespace, mounted

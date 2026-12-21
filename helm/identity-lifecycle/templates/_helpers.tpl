@@ -154,6 +154,10 @@ Required values fail the render when the controller is enabled without them.
   value: {{ .hubspot.newsletterSubscriptionTypeId | quote }}
 - name: IDENTITY_LIFECYCLE_AR_HUBSPOT_NEWSLETTER_CONSENT_TEXT
   value: {{ .hubspot.newsletterConsentText | quote }}
+{{- if .hubspot.formUsernameProperty }}
+- name: IDENTITY_LIFECYCLE_AR_HUBSPOT_FORM_USERNAME_PROPERTY
+  value: {{ .hubspot.formUsernameProperty | quote }}
+{{- end }}
 - name: IDENTITY_LIFECYCLE_AR_HUBSPOT_PAGE_URI
   value: {{ .hubspot.pageUri | quote }}
 - name: IDENTITY_LIFECYCLE_AR_HUBSPOT_PAGE_NAME

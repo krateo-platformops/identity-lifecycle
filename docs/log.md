@@ -2,6 +2,11 @@
 
 ## Next release
 
+- AccessRequest: the HubSpot form may require a username. New value `accessRequest.hubspot.formUsernameProperty` (default empty;
+  a HubSpot internal property name, lower case, at most 100 characters): set, the form submission carries `spec.username` in that
+  property, and a retention cleanup that keeps the contact (subscribed or pre-existing) clears it in the same write as the
+  `krateo_demo_*` properties. An archived contact is unchanged, the audit record stays uid only, and the decision-time write still
+  sets `krateo_demo_username`. Empty: the submission and the cleared set are byte-for-byte what they were.
 - AccessRequest: the HubSpot copy goes with the request. `accessRequest.hubspot.enabled` now REQUIRES `accessRequest.retention.afterDecision`
   (the render refuses it otherwise, naming both keys; no opt-out). At the window, before the request is deleted, the controller finds
   the contact by email at that time and: ARCHIVES it (HubSpot's recycle bin, not the GDPR purge) when this request's own form

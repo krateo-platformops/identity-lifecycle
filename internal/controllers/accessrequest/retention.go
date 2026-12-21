@@ -440,7 +440,7 @@ func (r *retention) hubspotCleanup(ctx context.Context, cr *accessrequestv1alpha
 		}
 	}
 	props := map[string]string{}
-	for _, p := range hubspot.ClearedProperties {
+	for _, p := range r.c.opts.HubSpot.Config.ClearedProperties() {
 		props[p] = ""
 	}
 	if _, err := r.c.hubspot.UpdateContact(ctx, tok, hubspot.ContactRef{ID: ct.ID}, props); err != nil {
