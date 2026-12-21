@@ -66,7 +66,7 @@ groupManagement:
   namespace: ""
   # The one realm the groups live in; a person's GroupMembership is fixed to it. REQUIRED while enabled.
   realm: ""
-  # Read-only admin API access to the realm (realm-management: view-users, query-groups, view-identity-providers).
+  # Read-only admin API access to the realm (realm-management: view-users, query-groups, view-identity-providers; the realm chart sets the roles in identityLifecycle.roles).
   # The client secret is a Secret in the release namespace, mounted into the controller. REQUIRED while enabled.
   identityProvider:
     url: ""
@@ -74,7 +74,6 @@ groupManagement:
     clientSecretRef:
       name: ""
       key: ""
-    insecure: false
   # The raw kinds the controller writes, as the KOG's values set them. The KOG configuration they use is
   # groupMemberships.kog.configurationRef.
   kog:

@@ -184,8 +184,8 @@ spec:
                 properties:
                   evaluated:
                     description: |-
-                      Evaluated: the stamp (person and time, as written by the admission policy) of the request that was evaluated.
-                      A request is evaluated once; only a new stamp, from a new change of spec.state, starts a new evaluation.
+                      Evaluated: the request uid (AnnotationStateRequest) of the request that was evaluated.
+                      A request is evaluated once; only a new request uid, from a new change of spec.state, starts a new evaluation.
                     maxLength: 512
                     type: string
                   phase:
@@ -203,8 +203,9 @@ spec:
                         No sentences: the page words them.'
                       properties:
                         kind:
-                          description: Kind is RoleBinding, ClusterRoleBinding or
-                            UserGroup (a subgroup).
+                          description: Kind is RoleBinding, ClusterRoleBinding, UserGroup
+                            (a subgroup) or GroupMappingRule; empty for a mapper made
+                            by hand.
                           maxLength: 63
                           type: string
                         name:
@@ -218,6 +219,7 @@ spec:
                           - RoleBinding
                           - ClusterRoleBinding
                           - Subgroup
+                          - Rule
                           type: string
                       required:
                       - kind

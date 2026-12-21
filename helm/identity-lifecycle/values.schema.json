@@ -285,9 +285,6 @@
                   "maxLength": 253
                 }
               }
-            },
-            "insecure": {
-              "type": "boolean"
             }
           }
         },

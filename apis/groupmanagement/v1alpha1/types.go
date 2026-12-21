@@ -61,6 +61,10 @@ const (
 	ReasonRoleBinding        = "RoleBinding"
 	ReasonClusterRoleBinding = "ClusterRoleBinding"
 	ReasonSubgroup           = "Subgroup"
+	// ReasonRule: a mapping rule of ours, or a mapper made by hand, still names the group; removing it would make
+	// every sign-in through that provider fail. For ours kind is GroupMappingRule with its name and namespace; for
+	// a hand-made one kind and namespace are empty and name is the provider's name.
+	ReasonRule = "Rule"
 )
 
 // WayInRule is the one type of status.waysIn[].
@@ -88,6 +92,13 @@ const (
 	// change attributes nothing.
 	AnnotationStateBy    = "identity.krateo.io/state-by"
 	AnnotationStateValue = "identity.krateo.io/state-value"
+	// AnnotationStateRequest: the uid of the admission request that changed spec.state, stamped with the person.
+	// It identifies the request exactly: a request is new only when this value is one the controller has not
+	// evaluated (status.deletion.evaluated), so an edit of the description starts nothing.
+	AnnotationStateRequest = "identity.krateo.io/state-request"
+	// AnnotationDescription: on the raw object, a copy of spec.description, so that a UserGroup re-created from
+	// the raw object has it back.
+	AnnotationDescription = "identity.krateo.io/description"
 
 	// LabelOrigin is set by the controller, on the UserGroups it mirrors, to "installation"; nobody else may set it.
 	LabelOrigin = "identity.krateo.io/origin"
@@ -180,9 +191,9 @@ type BoundObject struct {
 
 // A DeletionReason is one thing that blocks a removal. No sentences: the page words them.
 type DeletionReason struct {
-	// +kubebuilder:validation:Enum=RoleBinding;ClusterRoleBinding;Subgroup
+	// +kubebuilder:validation:Enum=RoleBinding;ClusterRoleBinding;Subgroup;Rule
 	Reason string `json:"reason"`
-	// Kind is RoleBinding, ClusterRoleBinding or UserGroup (a subgroup).
+	// Kind is RoleBinding, ClusterRoleBinding, UserGroup (a subgroup) or GroupMappingRule; empty for a mapper made by hand.
 	// +kubebuilder:validation:MaxLength=63
 	Kind string `json:"kind"`
 	// +kubebuilder:validation:MaxLength=1024
@@ -202,8 +213,8 @@ type Deletion struct {
 	// RequestedAt: when the controller first saw the request.
 	// +optional
 	RequestedAt *metav1.Time `json:"requestedAt,omitempty"`
-	// Evaluated: the stamp (person and time, as written by the admission policy) of the request that was evaluated.
-	// A request is evaluated once; only a new stamp, from a new change of spec.state, starts a new evaluation.
+	// Evaluated: the request uid (AnnotationStateRequest) of the request that was evaluated.
+	// A request is evaluated once; only a new request uid, from a new change of spec.state, starts a new evaluation.
 	// +kubebuilder:validation:MaxLength=512
 	// +optional
 	Evaluated string `json:"evaluated,omitempty"`
