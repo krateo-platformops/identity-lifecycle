@@ -107,22 +107,17 @@ groupManagement:
   administrators:
     groups: []
     users: []
-  # The accounts the admission policy does not apply to, in addition to this controller and kube-system's own
-  # controllers: exact ServiceAccounts, and every ServiceAccount of the named namespaces (the composition
-  # controllers that create GroupMemberships today). Every other account is a person to the policy, a tenant's
-  # own ServiceAccount too: do not list a namespace where a tenant may create a ServiceAccount.
-  trusted:
+  # The writers the admission policy does not apply to; every other account is a person to it, a tenant's own
+  # ServiceAccount too. Always trusted without a setting: this controller's own ServiceAccount and kube-system's
+  # garbage collector and namespace controller, by exact name. A trusted write gets no person stamp.
+  #   serviceAccounts: each {namespace, namePrefix}; matched as system:serviceaccount:<namespace>:<namePrefix>...
+  #     (a prefix because composition controllers carry a version in their name). Both parts are required.
+  #   users, groups: for installations that run `helm install` by hand: a person installing the realm chart
+  #     creates memberships, also in the administrators' group, and would otherwise be refused. Keep these short.
+  trustedWriters:
     serviceAccounts: []
-    namespaces: []
-  # Tenant rights exist only in a namespace that carries the label, and only while enabled. The label's value is
-  # the tenant's group name: the tenant's groups are the paths <parentPath>/<value> and below, compared segment by
-  # segment. The platform sets the label and the annotation and a tenant cannot change them.
-  tenants:
-    enabled: false
-    namespaceLabel: krateo.io/tenant-group
-    parentPath: /tenants
-    # The identity providers assigned to a tenant: the aliases, separated by commas.
-    identityProvidersAnnotation: krateo.io/tenant-identity-providers
+    users: []
+    groups: []
 
 # Identity-provider client Secrets (UserLifecycle spec.identityProvider.clientSecretRef, and a
 # GroupMembership's whose spec.group is a bare name, the only case it reads). The controller reads Secrets directly from the

@@ -202,6 +202,11 @@ type Deletion struct {
 	// RequestedAt: when the controller first saw the request.
 	// +optional
 	RequestedAt *metav1.Time `json:"requestedAt,omitempty"`
+	// Evaluated: the stamp (person and time, as written by the admission policy) of the request that was evaluated.
+	// A request is evaluated once; only a new stamp, from a new change of spec.state, starts a new evaluation.
+	// +kubebuilder:validation:MaxLength=512
+	// +optional
+	Evaluated string `json:"evaluated,omitempty"`
 	// Reasons: what blocks the removal (phase Blocked). At most 256 are listed.
 	// +kubebuilder:validation:MaxItems=256
 	// +optional

@@ -416,56 +416,55 @@
             }
           }
         },
-        "trusted": {
+        "trustedWriters": {
           "type": "object",
           "additionalProperties": false,
-          "description": "The accounts the admission policy does not apply to, besides this controller and kube-system's. Every other account is a person to it, a ServiceAccount of a tenant too.",
+          "description": "The writers the admission policy does not apply to. Always trusted without a setting: this controller's own ServiceAccount and kube-system's garbage collector and namespace controller, by exact name. Every other account is a person to the policy. Empty by default.",
           "properties": {
             "serviceAccounts": {
               "type": "array",
               "maxItems": 64,
               "items": {
-                "type": "string",
-                "maxLength": 253,
-                "pattern": "^system:serviceaccount:[^:]+:[^:]+$"
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "namespace",
+                  "namePrefix"
+                ],
+                "properties": {
+                  "namespace": {
+                    "type": "string",
+                    "maxLength": 63,
+                    "minLength": 1,
+                    "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+                  },
+                  "namePrefix": {
+                    "type": "string",
+                    "maxLength": 253,
+                    "minLength": 1,
+                    "pattern": "^[a-z0-9][-a-z0-9.]*$"
+                  }
+                }
               }
             },
-            "namespaces": {
+            "users": {
               "type": "array",
               "maxItems": 64,
               "items": {
                 "type": "string",
-                "maxLength": 63,
-                "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+                "maxLength": 253,
+                "minLength": 1,
+                "pattern": "^[^:\\s]+$"
               }
-            }
-          }
-        },
-        "tenants": {
-          "type": "object",
-          "additionalProperties": false,
-          "description": "Tenant rights exist only in a namespace that carries the label, and only while enabled.",
-          "properties": {
-            "enabled": {
-              "type": "boolean"
             },
-            "namespaceLabel": {
-              "type": "string",
-              "maxLength": 317,
-              "pattern": "^([a-z0-9.-]+/)?[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$",
-              "description": "The label the platform puts on a tenant's namespace; its value is the tenant's group name."
-            },
-            "parentPath": {
-              "type": "string",
-              "maxLength": 1024,
-              "pattern": "^(/[^/*\\s]+)+$",
-              "description": "The parent of the tenants' groups, e.g. /tenants."
-            },
-            "identityProvidersAnnotation": {
-              "type": "string",
-              "maxLength": 317,
-              "pattern": "^([a-z0-9.-]+/)?[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$",
-              "description": "The annotation the platform puts on a tenant's namespace: the aliases of the identity providers assigned to the tenant, separated by commas."
+            "groups": {
+              "type": "array",
+              "maxItems": 64,
+              "items": {
+                "type": "string",
+                "maxLength": 1024,
+                "minLength": 1
+              }
             }
           }
         }

@@ -182,6 +182,12 @@ spec:
                 description: 'Deletion: the progress of the removal, while spec.state
                   is Absent.'
                 properties:
+                  evaluated:
+                    description: |-
+                      Evaluated: the stamp (person and time, as written by the admission policy) of the request that was evaluated.
+                      A request is evaluated once; only a new stamp, from a new change of spec.state, starts a new evaluation.
+                    maxLength: 512
+                    type: string
                   phase:
                     enum:
                     - Checking

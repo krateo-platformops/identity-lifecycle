@@ -33,10 +33,10 @@ tests:
           privileged: ["/tenants", "/admins"]
           platform: ["/tenants/*"]
         administrators: {groups: ["/admins"], users: ["ada"]}
-        trusted:
-          serviceAccounts: ["system:serviceaccount:krateo-system:composition-controller"]
-          namespaces: ["krateo-system"]
-        tenants: {enabled: true, namespaceLabel: krateo.io/tenant-group, parentPath: /tenants}
+        trustedWriters:
+          serviceAccounts: [{namespace: krateo-system, namePrefix: exampleapps-v}]
+          users: ["installer"]
+          groups: ["/installers"]
     asserts:
       - hasDocuments:
           count: 1
@@ -60,20 +60,33 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: "platform"
-  - it: refuses a tenant parent path that is not a full path
+  - it: refuses a trusted ServiceAccount with an empty prefix or an empty namespace (either would trust far too much)
     set:
       groupManagement:
-        tenants: {parentPath: tenants}
+        trustedWriters: {serviceAccounts: [{namespace: krateo-system, namePrefix: ""}]}
     asserts:
       - failedTemplate:
-          errorPattern: "parentPath"
-  - it: refuses a trusted account that is not a ServiceAccount user name
+          errorPattern: "namePrefix"
+  - it: refuses a trusted ServiceAccount with an empty namespace
     set:
       groupManagement:
-        trusted: {serviceAccounts: ["alice"]}
+        trustedWriters: {serviceAccounts: [{namespace: "", namePrefix: x}]}
     asserts:
       - failedTemplate:
-          errorPattern: "serviceAccounts"
+          errorPattern: "namespace"
+  - it: refuses a trusted ServiceAccount without a prefix
+    set:
+      groupManagement:
+        trustedWriters: {serviceAccounts: [{namespace: krateo-system}]}
+    asserts:
+      - failedTemplate:
+          errorPattern: "namePrefix"
+  - it: has no tenants block yet
+    set:
+      groupManagement: {tenants: {enabled: true}}
+    asserts:
+      - failedTemplate:
+          errorPattern: "tenants"
   - it: refuses an unbounded list
     set:
       groupManagement:
