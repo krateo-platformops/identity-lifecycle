@@ -319,6 +319,15 @@ accessRequest:
     token:
       url: ""        # xoauth2: the OAuth2 client-credentials token endpoint, https only (the client secret is posted to it)
       scope: ""      # xoauth2: the scope the provider grants SMTP sending under
+    # A private CA for the SMTP server and the token endpoint (an internal relay or identity provider),
+    # trusted IN ADDITION to the system roots (authn's caBundle trusts only its CA; here one bundle
+    # serves two endpoints that may have different issuers). Name the ConfigMap key that holds it, for
+    # example the one a trust-manager Bundle publishes into this namespace; the controller re-reads it
+    # on every send (no restart on rotation). Verification is never skipped. Applies to xoauth2 and
+    # basic; the render fails when it is set with mode plain. Empty configMap = system roots only.
+    caBundle:
+      configMap: ""
+      key: ca.crt
     secretRef:
       name: keycloak-smtp
       key: clientSecret

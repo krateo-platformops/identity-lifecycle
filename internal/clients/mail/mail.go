@@ -24,6 +24,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -78,10 +79,11 @@ type Config struct {
 	// (xoauth2): both required, nothing is derived.
 	TokenURL string
 	Scope    string
-	// TLSConfig overrides the SMTP TLS config (tests).
-	TLSConfig *tls.Config
-	// TokenTLSConfig overrides the TLS config of the token request (tests: the CA of a test server).
-	TokenTLSConfig *tls.Config
+	// CAFile is a PEM bundle of private CAs, trusted IN ADDITION to the system roots for the SMTP
+	// connection and for the token endpoint, and re-read on every send (a rotated bundle is
+	// followed with no restart). Verification is never skipped: with no bundle the system roots
+	// alone are used.
+	CAFile string
 
 	Timeout time.Duration
 }
@@ -119,8 +121,7 @@ type Sender interface {
 
 // A Client is the Sender over SMTP.
 type Client struct {
-	cfg  Config
-	http *http.Client
+	cfg Config
 }
 
 var _ Sender = (*Client)(nil)
@@ -142,11 +143,7 @@ func New(cfg Config) *Client {
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = 30 * time.Second
 	}
-	hc := &http.Client{Timeout: cfg.Timeout}
-	if cfg.TokenTLSConfig != nil {
-		hc.Transport = &http.Transport{TLSClientConfig: cfg.TokenTLSConfig}
-	}
-	return &Client{cfg: cfg, http: hc}
+	return &Client{cfg: cfg}
 }
 
 // Missing names the settings the mode requires that are empty (the
@@ -191,6 +188,11 @@ func (c Config) Invalid() string {
 	if c.Mode == ModePlain && c.TLS == TLSImplicit {
 		return "SMTP_TLS is implicit but SMTP_MODE is plain, which has no TLS: use xoauth2 or basic, or drop SMTP_TLS"
 	}
+	// A CA bundle only means something for a mode that has TLS: with plain it would be ignored, and the
+	// operator who set it believes the connection is verified when it is not.
+	if c.Mode == ModePlain && c.CAFile != "" {
+		return "SMTP_CA_FILE is set but SMTP_MODE is plain, which has no TLS: use xoauth2 or basic, or drop SMTP_CA_FILE"
+	}
 	// The client secret is posted to the token endpoint: only over https.
 	if c.TokenURL != "" && !strings.HasPrefix(c.TokenURL, "https://") {
 		return "SMTP_TOKEN_URL must be an https:// URL (the client secret is posted to it)"
@@ -234,9 +236,13 @@ func (c *Client) Send(ctx context.Context, to, subject string, body Body) (Write
 	ctx, cancel := context.WithTimeout(ctx, c.cfg.Timeout)
 	defer cancel()
 	secure := c.cfg.Mode != ModePlain
-	tc := c.cfg.TLSConfig
-	if tc == nil {
-		tc = &tls.Config{ServerName: c.cfg.Host, MinVersion: tls.VersionTLS12}
+	var tc *tls.Config
+	if secure {
+		roots, err := c.roots()
+		if err != nil {
+			return Write{}, &Error{Stage: "starttls"}
+		}
+		tc = &tls.Config{ServerName: c.cfg.Host, RootCAs: roots, MinVersion: tls.VersionTLS12}
 	}
 	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", c.Address())
 	if err != nil {
@@ -377,6 +383,23 @@ func crlf(s string) string {
 	return strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\n", "\r\n")
 }
 
+// roots is the system roots plus the CA bundle file (read now: a rotated bundle is followed). A bundle that is
+// unreadable or holds no certificate is an error, never a silent fallback to the system roots alone.
+func (c *Client) roots() (*x509.CertPool, error) {
+	pool, err := x509.SystemCertPool()
+	if err != nil || pool == nil {
+		pool = x509.NewCertPool()
+	}
+	if c.cfg.CAFile == "" {
+		return pool, nil
+	}
+	pem, err := os.ReadFile(c.cfg.CAFile)
+	if err != nil || !pool.AppendCertsFromPEM(bytes.TrimSpace(pem)) {
+		return nil, errors.New("mail: CA bundle unusable")
+	}
+	return pool, nil
+}
+
 // secret is the secret file's content (read on every send, never logged).
 func (c *Client) secret() (string, error) {
 	raw, err := os.ReadFile(c.cfg.SecretFile)
@@ -398,12 +421,18 @@ func (c *Client) token(ctx context.Context) (string, error) {
 		"client_secret": {secret},
 		"scope":         {c.cfg.Scope},
 	}
+	roots, err := c.roots()
+	if err != nil {
+		return "", &Error{Stage: "token"}
+	}
+	hc := &http.Client{Timeout: c.cfg.Timeout, Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}}}
+	defer hc.CloseIdleConnections()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.TokenURL, strings.NewReader(form.Encode()))
 	if err != nil {
 		return "", &Error{Stage: "token"}
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	res, err := c.http.Do(req)
+	res, err := hc.Do(req)
 	if err != nil {
 		return "", &Error{Stage: "token"}
 	}

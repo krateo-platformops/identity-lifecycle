@@ -84,8 +84,16 @@ func TestAccessRequestOptions(t *testing.T) {
 	if o, err := OptionsFromEnv(); err != nil || o.Confirmation.Mail.TLS != mail.TLSImplicit {
 		t.Fatalf("implicit TLS: %v", err)
 	}
+	t.Setenv(arEnv+"SMTP_CA_FILE", "/etc/identity-lifecycle/smtp-ca/ca.crt")
+	if o, err := OptionsFromEnv(); err != nil || o.Confirmation.Mail.CAFile == "" {
+		t.Fatalf("a CA bundle with basic: %v", err)
+	}
 	t.Setenv(arEnv+"SMTP_TLS", "starttls")
 	t.Setenv(arEnv+"SMTP_MODE", "plain")
+	if _, err := OptionsFromEnv(); err == nil || !strings.Contains(err.Error(), "SMTP_CA_FILE is set but SMTP_MODE is plain") {
+		t.Fatalf("a CA bundle with plain is a startup error: got %v", err)
+	}
+	t.Setenv(arEnv+"SMTP_CA_FILE", "")
 	if _, err := OptionsFromEnv(); err != nil {
 		t.Fatalf("plain mode needs no credentials: %v", err)
 	}

@@ -977,6 +977,22 @@
                 }
               }
             },
+            "caBundle": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "configMap": {
+                  "type": "string",
+                  "pattern": "^([a-z0-9]([-a-z0-9.]*[a-z0-9])?)?$",
+                  "maxLength": 253
+                },
+                "key": {
+                  "type": "string",
+                  "pattern": "^[-._a-zA-Z0-9]+$",
+                  "maxLength": 253
+                }
+              }
+            },
             "secretRef": {
               "type": "object",
               "additionalProperties": false,

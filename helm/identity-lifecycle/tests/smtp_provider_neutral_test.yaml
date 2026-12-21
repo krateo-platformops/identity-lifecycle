@@ -281,3 +281,57 @@ tests:
   asserts:
   - failedTemplate:
       errorPattern: token
+- it: no caBundle renders no CA file, mount or volume (system roots only)
+  asserts:
+  - notExists:
+      path: spec.template.spec.containers[0].env[?(@.name == "IDENTITY_LIFECYCLE_AR_SMTP_CA_FILE")]
+  - notExists:
+      path: spec.template.spec.volumes[?(@.name == "ar-smtp-ca")]
+- it: caBundle renders the CA file, a read-only directory mount and the ConfigMap volume
+  set:
+    accessRequest.smtp.caBundle.configMap: internal-relay-ca
+    accessRequest.smtp.caBundle.key: bundle.pem
+  asserts:
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: IDENTITY_LIFECYCLE_AR_SMTP_CA_FILE
+        value: /etc/identity-lifecycle/smtp-ca/ca.crt
+  - contains:
+      path: spec.template.spec.containers[0].volumeMounts
+      content:
+        name: ar-smtp-ca
+        mountPath: /etc/identity-lifecycle/smtp-ca
+        readOnly: true
+  - contains:
+      path: spec.template.spec.volumes
+      content:
+        name: ar-smtp-ca
+        configMap:
+          name: internal-relay-ca
+          items:
+          - key: bundle.pem
+            path: ca.crt
+- it: caBundle with mode plain is refused (no TLS to verify)
+  set:
+    accessRequest.smtp.mode: plain
+    accessRequest.smtp.caBundle.configMap: internal-relay-ca
+  asserts:
+  - failedTemplate:
+      errorPattern: accessRequest\.smtp\.caBundle is set but accessRequest\.smtp\.mode is plain
+- it: caBundle works with basic too
+  set:
+    accessRequest.smtp.mode: basic
+    accessRequest.smtp.caBundle.configMap: internal-relay-ca
+  asserts:
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: IDENTITY_LIFECYCLE_AR_SMTP_CA_FILE
+        value: /etc/identity-lifecycle/smtp-ca/ca.crt
+- it: a caBundle ConfigMap name that is not a DNS name is refused by the schema
+  set:
+    accessRequest.smtp.caBundle.configMap: Not_A_Name
+  asserts:
+  - failedTemplate:
+      errorPattern: configMap

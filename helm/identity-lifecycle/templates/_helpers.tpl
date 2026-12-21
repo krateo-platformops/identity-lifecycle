@@ -116,6 +116,9 @@ Required values fail the render when the controller is enabled without them.
 {{- if and (eq .smtp.mode "plain") (eq (.smtp.tls | default "starttls") "implicit") }}
 {{- fail "accessRequest.smtp.tls is implicit but accessRequest.smtp.mode is plain, which has no TLS: the mail would go out in clear. Use mode xoauth2 or basic, or leave tls at its default" }}
 {{- end }}
+{{- if and (.smtp.caBundle).configMap (eq .smtp.mode "plain") }}
+{{- fail "accessRequest.smtp.caBundle is set but accessRequest.smtp.mode is plain, which has no TLS: a CA bundle only applies to xoauth2 and basic" }}
+{{- end }}
 {{- if and (eq .smtp.mode "xoauth2") .smtp.tenantId (not $tok.url) }}
 {{- fail (printf "accessRequest.smtp.tenantId (%s) is no longer used: the OAuth2 token endpoint and scope are set explicitly, whatever the provider. Set accessRequest.smtp.token.url and accessRequest.smtp.token.scope. For the values tenantId gave: token.url: https://login.microsoftonline.com/%s/oauth2/v2.0/token and token.scope: https://outlook.office365.com/.default (then clear tenantId)" .smtp.tenantId .smtp.tenantId) }}
 {{- end }}
@@ -138,6 +141,10 @@ Required values fail the render when the controller is enabled without them.
 {{- end }}
 - name: IDENTITY_LIFECYCLE_AR_SMTP_SECRET_FILE
   value: /var/run/secrets/access-request/smtp/secret
+{{- with .smtp.caBundle }}{{- if .configMap }}
+- name: IDENTITY_LIFECYCLE_AR_SMTP_CA_FILE
+  value: /etc/identity-lifecycle/smtp-ca/ca.crt
+{{- end }}{{- end }}
 {{- end }}
 {{- if eq .smtp.mode "xoauth2" }}
 - name: IDENTITY_LIFECYCLE_AR_SMTP_CLIENT_ID
@@ -223,6 +230,12 @@ the kubelet reads the Secrets, the controller reads files. Called with .Values.a
 - name: ar-smtp
   mountPath: /var/run/secrets/access-request/smtp
   readOnly: true
+{{- with .smtp.caBundle }}{{- if .configMap }}
+# A directory mount, never subPath, as authn's: the controller re-reads the file on every send, so a rotated bundle is followed.
+- name: ar-smtp-ca
+  mountPath: /etc/identity-lifecycle/smtp-ca
+  readOnly: true
+{{- end }}{{- end }}
 {{- end }}
 {{- if and (.crm).enabled (eq (.crm).provider "hubspot") }}
 - name: ar-crm-hubspot
@@ -256,6 +269,15 @@ the kubelet reads the Secrets, the controller reads files. Called with .Values.a
         path: ca.crt
 {{- end }}{{- end }}
 {{- if ne .smtp.mode "plain" }}
+{{- with .smtp.caBundle }}{{- if .configMap }}
+# The private CA that signs the SMTP server's (and the token endpoint's) certificate: public data.
+- name: ar-smtp-ca
+  configMap:
+    name: {{ .configMap | quote }}
+    items:
+      - key: {{ required "accessRequest.smtp.caBundle.key is required with caBundle.configMap" .key | quote }}
+        path: ca.crt
+{{- end }}{{- end }}
 - name: ar-smtp
   secret:
     secretName: {{ required "accessRequest.smtp.secretRef.name is required with xoauth2 or basic (the client secret or the SMTP password)" .smtp.secretRef.name | quote }}

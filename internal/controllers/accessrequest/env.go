@@ -71,6 +71,7 @@ func OptionsFromEnv() (*option.AccessRequestOptions, error) {
 				FromName:   env.String(arEnv+"SMTP_FROM_NAME", "Krateo"),
 				ClientID:   env.String(arEnv+"SMTP_CLIENT_ID", ""),
 				SecretFile: env.String(arEnv+"SMTP_SECRET_FILE", ""),
+				CAFile:     env.String(arEnv+"SMTP_CA_FILE", ""),
 				TokenURL:   env.String(arEnv+"SMTP_TOKEN_URL", ""),
 				Scope:      env.String(arEnv+"SMTP_TOKEN_SCOPE", ""),
 			},
