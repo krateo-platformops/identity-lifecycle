@@ -26,8 +26,11 @@ accessRequest:
     linkBaseUrl: https://portal.example.invalid/request-access/confirm
   smtp:
     mailbox: noreply@example.invalid
-    tenantId: example-tenant
+    host: smtp.example.invalid
     clientId: example-app
+    token:
+      url: https://idp.example.invalid/oauth2/token
+      scope: example-scope
   intake:
     enabled: true
     publicBaseUrl: https://portal.example.invalid

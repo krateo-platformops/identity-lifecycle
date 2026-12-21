@@ -2,6 +2,19 @@
 
 ## Next release
 
+- AccessRequest mail sender: provider-neutral (unreleased; BREAKING for installs that set `accessRequest.smtp.tenantId`). The
+  sender did Microsoft 365 XOAUTH2 or unauthenticated plain, with a Microsoft host default, token URL built from `tenantId`
+  and a Microsoft scope in the code. Now: `smtp.host` has no default and is required with `accessRequest.enabled`;
+  `smtp.mode` adds `basic` (SMTP AUTH user and password, PLAIN or LOGIN, over TLS only: credentials are never sent on an
+  unencrypted connection); new `smtp.tls` (`starttls` default, or `implicit`), `smtp.username` (the mailbox when empty) and
+  `smtp.token.url` / `smtp.token.scope` (any OAuth2 client-credentials endpoint, required with `xoauth2`); `smtp.secretRef` is
+  the client secret (`xoauth2`) or the password (`basic`). `tenantId`, the Microsoft token URL and scope are gone from the
+  code: an empty `tenantId` (the old default) is still accepted and ignored; a non-empty one with `xoauth2` and no
+  `token.url` is refused at render, with the `token.url` and `token.scope` it used to derive as the replacement. To keep a
+  Microsoft 365 install working, set `host: smtp.office365.com`, `token.url: https://login.microsoftonline.com/<tenant>/oauth2/v2.0/token`
+  and `token.scope: https://outlook.office365.com/.default`. The controller's env: `SMTP_CLIENT_SECRET_FILE` is now `SMTP_SECRET_FILE`;
+  `SMTP_TENANT_ID` is gone; new `SMTP_TLS`, `SMTP_USERNAME`, `SMTP_TOKEN_URL`, `SMTP_TOKEN_SCOPE`. A missing required
+  setting is refused at render and at startup, naming it. The Secret is mounted at `.../smtp/secret` (was `client-secret`).
 - AccessRequest: the HubSpot copy goes with the request. `accessRequest.hubspot.enabled` now REQUIRES `accessRequest.retention.afterDecision`
   (the render refuses it otherwise, naming both keys; no opt-out). At the window, before the request is deleted, the controller finds
   the contact by email at that time and: ARCHIVES it (HubSpot's recycle bin, not the GDPR purge) when this request's own form

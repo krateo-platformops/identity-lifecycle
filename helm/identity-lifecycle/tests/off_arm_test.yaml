@@ -72,7 +72,7 @@ tests:
         keycloak: {url: "https://kc.example.com", realm: krateo, issuer: "https://kc.example.com/realms/krateo", clientId: il, clientSecretRef: {name: kc, key: secret}}
         authn: {url: "http://authn-internal.krateo-system.svc:8090", usernameCheckCRDVerified: true}
         confirmation: {linkBaseUrl: "https://cmp.example.com/public/request-access-confirm"}
-        smtp: {mailbox: noreply@example.com, tenantId: tenant, clientId: app}
+        smtp: {mailbox: noreply@example.com, host: smtp.example.com, clientId: app, token: {url: "https://idp.example.com/oauth2/token", scope: smtp.send}}
         intake: {enabled: true, trustedProxies: []}
     asserts:
       - failedTemplate:
@@ -86,7 +86,7 @@ tests:
         keycloak: {url: "https://kc.example.com", realm: krateo, issuer: "https://kc.example.com/realms/krateo", clientId: il, clientSecretRef: {name: kc, key: secret}}
         authn: {url: "http://authn-internal.krateo-system.svc:8090", usernameCheckCRDVerified: true}
         confirmation: {linkBaseUrl: "https://cmp.example.com/public/request-access-confirm"}
-        smtp: {mailbox: noreply@example.com, tenantId: tenant, clientId: app}
+        smtp: {mailbox: noreply@example.com, host: smtp.example.com, clientId: app, token: {url: "https://idp.example.com/oauth2/token", scope: smtp.send}}
         intake: {enabled: true, trustedProxies: [10.0.0.0/8], route: {enabled: true, hostname: cmp.example.com}}
     asserts:
       - containsDocument:
@@ -119,7 +119,7 @@ tests:
         keycloak: {url: "https://kc.example.com", realm: krateo, clientId: il, clientSecretRef: {name: kc, key: secret}}
         authn: {url: "http://authn-internal.krateo-system.svc:8090", usernameCheckCRDVerified: true}
         confirmation: {linkBaseUrl: "https://cmp.example.com/public/request-access-confirm"}
-        smtp: {mailbox: noreply@example.com, tenantId: tenant, clientId: app}
+        smtp: {mailbox: noreply@example.com, host: smtp.example.com, clientId: app, token: {url: "https://idp.example.com/oauth2/token", scope: smtp.send}}
     asserts:
       - failedTemplate:
           errorPattern: "accessRequest.keycloak.issuer is required"

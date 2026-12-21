@@ -109,23 +109,40 @@ Required values fail the render when the controller is enabled without them.
   value: {{ .conflictRetry.backoffMax | quote }}
 - name: IDENTITY_LIFECYCLE_AR_CONFLICT_RETRY_ATTEMPTS
   value: {{ .conflictRetry.maxAttempts | quote }}
+{{- /* The mail sender is provider-neutral: no host, token endpoint or scope has a default, each is required where the mode uses it. */ -}}
+{{- $smtpModes := list "xoauth2" "basic" "plain" }}
+{{- $tok := .smtp.token | default dict }}
+{{- if not (has .smtp.mode $smtpModes) }}{{ fail "accessRequest.smtp.mode must be one of: xoauth2, basic, plain" }}{{- end }}
+{{- if and (eq .smtp.mode "xoauth2") .smtp.tenantId (not $tok.url) }}
+{{- fail (printf "accessRequest.smtp.tenantId (%s) is no longer used: the OAuth2 token endpoint and scope are set explicitly, whatever the provider. Set accessRequest.smtp.token.url and accessRequest.smtp.token.scope. For the values tenantId gave: token.url: https://login.microsoftonline.com/%s/oauth2/v2.0/token and token.scope: https://outlook.office365.com/.default (then clear tenantId)" .smtp.tenantId .smtp.tenantId) }}
+{{- end }}
 - name: IDENTITY_LIFECYCLE_AR_SMTP_MODE
   value: {{ .smtp.mode | quote }}
 - name: IDENTITY_LIFECYCLE_AR_SMTP_HOST
-  value: {{ required "accessRequest.smtp.host is required" .smtp.host | quote }}
+  value: {{ required "accessRequest.smtp.host is required: the SMTP server (no default, whatever the provider)" .smtp.host | quote }}
 - name: IDENTITY_LIFECYCLE_AR_SMTP_PORT
   value: {{ .smtp.port | quote }}
 - name: IDENTITY_LIFECYCLE_AR_SMTP_MAILBOX
   value: {{ required "accessRequest.smtp.mailbox is required" .smtp.mailbox | quote }}
 - name: IDENTITY_LIFECYCLE_AR_SMTP_FROM_NAME
   value: {{ .smtp.fromName | quote }}
+{{- if ne .smtp.mode "plain" }}
+- name: IDENTITY_LIFECYCLE_AR_SMTP_TLS
+  value: {{ .smtp.tls | quote }}
+{{- if .smtp.username }}
+- name: IDENTITY_LIFECYCLE_AR_SMTP_USERNAME
+  value: {{ .smtp.username | quote }}
+{{- end }}
+- name: IDENTITY_LIFECYCLE_AR_SMTP_SECRET_FILE
+  value: /var/run/secrets/access-request/smtp/secret
+{{- end }}
 {{- if eq .smtp.mode "xoauth2" }}
-- name: IDENTITY_LIFECYCLE_AR_SMTP_TENANT_ID
-  value: {{ required "accessRequest.smtp.tenantId is required with xoauth2" .smtp.tenantId | quote }}
 - name: IDENTITY_LIFECYCLE_AR_SMTP_CLIENT_ID
   value: {{ required "accessRequest.smtp.clientId is required with xoauth2" .smtp.clientId | quote }}
-- name: IDENTITY_LIFECYCLE_AR_SMTP_CLIENT_SECRET_FILE
-  value: /var/run/secrets/access-request/smtp/client-secret
+- name: IDENTITY_LIFECYCLE_AR_SMTP_TOKEN_URL
+  value: {{ required "accessRequest.smtp.token.url is required with xoauth2: the OAuth2 client-credentials token endpoint of your provider (https://...)" $tok.url | quote }}
+- name: IDENTITY_LIFECYCLE_AR_SMTP_TOKEN_SCOPE
+  value: {{ required "accessRequest.smtp.token.scope is required with xoauth2: the OAuth2 scope your provider grants SMTP sending under" $tok.scope | quote }}
 {{- end }}
 {{- with .priorTrial }}{{- if .enabled }}
 - name: IDENTITY_LIFECYCLE_AR_PRIOR_TRIAL_ENABLED
@@ -190,7 +207,7 @@ the kubelet reads the Secrets, the controller reads files. Called with .Values.a
   mountPath: /etc/identity-lifecycle/authn-ca
   readOnly: true
 {{- end }}{{- end }}
-{{- if eq .smtp.mode "xoauth2" }}
+{{- if ne .smtp.mode "plain" }}
 - name: ar-smtp
   mountPath: /var/run/secrets/access-request/smtp
   readOnly: true
@@ -226,13 +243,13 @@ the kubelet reads the Secrets, the controller reads files. Called with .Values.a
       - key: {{ required "accessRequest.authn.caBundle.key is required with caBundle.configMap" .key | quote }}
         path: ca.crt
 {{- end }}{{- end }}
-{{- if eq .smtp.mode "xoauth2" }}
+{{- if ne .smtp.mode "plain" }}
 - name: ar-smtp
   secret:
-    secretName: {{ required "accessRequest.smtp.secretRef.name is required with xoauth2" .smtp.secretRef.name | quote }}
+    secretName: {{ required "accessRequest.smtp.secretRef.name is required with xoauth2 or basic (the client secret or the SMTP password)" .smtp.secretRef.name | quote }}
     items:
-      - key: {{ required "accessRequest.smtp.secretRef.key is required with xoauth2" .smtp.secretRef.key | quote }}
-        path: client-secret
+      - key: {{ required "accessRequest.smtp.secretRef.key is required with xoauth2 or basic (the client secret or the SMTP password)" .smtp.secretRef.key | quote }}
+        path: secret
 {{- end }}
 {{- if .hubspot.enabled }}
 # Optional: a missing token is a HubSpot failure (HubSpotSynced=False), never a pod that cannot

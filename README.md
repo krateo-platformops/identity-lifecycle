@@ -543,15 +543,62 @@ silent drop. `accessRequest.repeatNotice.signInUrl` (an absolute https URL, defa
 
 Until it is confirmed, a request is not actionable, not counted against the request cap (the
 submissions have their own quota, `confirmation.maxStoredSubmissions`) and not copied to
-HubSpot. The controller sends the confirmation itself (`accessRequest.smtp`): Microsoft 365
-SMTP AUTH XOAUTH2 with an Entra app's client_credentials token (`smtp.tenantId`, `smtp.clientId`,
-its client secret mounted from `smtp.secretRef`, the mailbox `smtp.mailbox`), or `plain` for a
-test sink only. Every write (the email, each authn check, the request filed, the deletions) is
+HubSpot. The controller sends the confirmation itself (`accessRequest.smtp`), through any SMTP
+provider: nothing in the chart or the code defaults to a provider's host, token endpoint or scope
+(see [Mail sender](#mail-sender-accessrequestsmtp)). Every write (the email, each authn check, the request filed, the deletions) is
 one audit record with `cause_ref` = the submission; none carries the token, the link or the
 address. The two halves of the trail are linked: the `AccessRequest` records its submission's UID
 (`spec.submissionUID`, immutable), and the record of the submit that filed it has
 `cause_ref` = the submission and `object_ref` = the request. authn's call carries the baggage `session.id` = the submission's UID (the
 `AccessRequest`'s UID at approval); the controller's own rows carry no `session.id`.
+
+### Mail sender (`accessRequest.smtp`)
+
+`accessRequest.smtp.host` and `accessRequest.smtp.mailbox` are required with `accessRequest.enabled`
+(no default). `mode`:
+
+- `xoauth2` (the default mode): SMTP AUTH XOAUTH2 with an access token from any OAuth2
+  client-credentials endpoint. Required: `clientId`, `token.url`, `token.scope` and `secretRef` (the
+  client secret, read from the mounted Secret on every send).
+- `basic`: SMTP AUTH with `username` (the mailbox when empty) and a password, PLAIN or LOGIN as the
+  server offers. Required: `secretRef` (the password).
+- `plain`: no TLS and no authentication, for a test SMTP sink only (`tls` is ignored).
+
+`tls` (`xoauth2` and `basic`) is `starttls` (the default, usually port 587) or `implicit` (TLS from the
+first byte, usually port 465). Credentials are never sent on a connection that is not encrypted: with
+`starttls` a server that does not offer it is refused before any AUTH. The retired `tenantId` is ignored
+when empty; set with `xoauth2` and no `token.url`, the render refuses and prints the `token.url` and
+`token.scope` that replace it. Both the render and the controller's startup refuse a missing required
+setting, naming it.
+
+These are examples, not defaults. Basic auth against a relay:
+
+```yaml
+accessRequest:
+  smtp:
+    mode: basic
+    host: smtp.example.com
+    port: 465
+    tls: implicit
+    mailbox: noreply@example.com
+    username: smtp-user
+    secretRef: {name: smtp-password, key: password}   # the SMTP password
+```
+
+Microsoft 365 (an Entra app with SMTP.SendAsApp; `<tenant-id>` is your directory's id):
+
+```yaml
+accessRequest:
+  smtp:
+    mode: xoauth2
+    host: smtp.office365.com
+    mailbox: noreply@example.com
+    clientId: <application-id>
+    token:
+      url: https://login.microsoftonline.com/<tenant-id>/oauth2/v2.0/token
+      scope: https://outlook.office365.com/.default
+    secretRef: {name: smtp-client-secret, key: clientSecret}
+```
 
 An administrator decides by patching `spec.decision` (`Approved` or `Rejected`), the only field
 that may change; it never goes back to `Pending`.

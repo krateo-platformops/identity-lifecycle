@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/mail"
+	"net/smtp"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -41,6 +42,15 @@ type fakeSMTP struct {
 	data string
 	// rejectAuth answers 535 to AUTH.
 	rejectAuth bool
+	// mechs is the AUTH line after TLS (default XOAUTH2); noStartTLS withholds STARTTLS;
+	// implicit serves TLS from the first byte.
+	mechs      string
+	noStartTLS bool
+	implicit   bool
+	// clearAuth is set when an AUTH command arrived on a connection that was not encrypted.
+	clearAuth bool
+	// creds are the decoded PLAIN or LOGIN credentials received, "user:password".
+	creds string
 }
 
 func selfSigned(t *testing.T) *tls.Config {
@@ -82,8 +92,17 @@ func (f *fakeSMTP) serve(c net.Conn) {
 	defer c.Close()
 	r, w := bufio.NewReader(c), bufio.NewWriter(c)
 	say := func(s string) { w.WriteString(s + "\r\n"); w.Flush() }
-	say("220 fake ESMTP")
 	tlsOn := false
+	if f.implicit {
+		tc := tls.Server(c, f.tls)
+		if err := tc.Handshake(); err != nil {
+			return
+		}
+		c, tlsOn = tc, true
+		r, w = bufio.NewReader(tc), bufio.NewWriter(tc)
+		say = func(s string) { w.WriteString(s + "\r\n"); w.Flush() }
+	}
+	say("220 fake ESMTP")
 	for {
 		line, err := r.ReadString('\n')
 		if err != nil {
@@ -93,13 +112,19 @@ func (f *fakeSMTP) serve(c net.Conn) {
 		up := strings.ToUpper(line)
 		switch {
 		case strings.HasPrefix(up, "EHLO"):
-			if f.tls != nil && !tlsOn {
+			mechs := f.mechs
+			if mechs == "" {
+				mechs = "XOAUTH2"
+			}
+			if f.tls != nil && !tlsOn && !f.noStartTLS {
 				say("250-fake\r\n250 STARTTLS")
-			} else if f.tls != nil {
-				say("250-fake\r\n250 AUTH XOAUTH2")
+			} else if f.tls != nil && tlsOn {
+				say("250-fake\r\n250 AUTH " + mechs)
 			} else {
 				say("250 fake")
 			}
+		case up == "STARTTLS" && f.noStartTLS:
+			say("502 5.5.1 STARTTLS not offered")
 		case up == "STARTTLS":
 			say("220 go ahead")
 			tc := tls.Server(c, f.tls)
@@ -108,6 +133,38 @@ func (f *fakeSMTP) serve(c net.Conn) {
 			}
 			c, tlsOn = tc, true
 			r, w = bufio.NewReader(tc), bufio.NewWriter(tc)
+		case strings.HasPrefix(up, "AUTH ") && !strings.HasPrefix(up, "AUTH XOAUTH2 "):
+			if !tlsOn {
+				f.mu.Lock()
+				f.clearAuth = true
+				f.mu.Unlock()
+			}
+			var user, pass string
+			switch {
+			case strings.HasPrefix(up, "AUTH PLAIN"):
+				raw, _ := base64.StdEncoding.DecodeString(strings.TrimSpace(line[len("AUTH PLAIN"):]))
+				parts := strings.Split(string(raw), "\x00")
+				if len(parts) == 3 {
+					user, pass = parts[1], parts[2]
+				}
+			case up == "AUTH LOGIN":
+				say("334 " + base64.StdEncoding.EncodeToString([]byte("Username:")))
+				u, _ := r.ReadString('\n')
+				ub, _ := base64.StdEncoding.DecodeString(strings.TrimSpace(u))
+				say("334 " + base64.StdEncoding.EncodeToString([]byte("Password:")))
+				pl, _ := r.ReadString('\n')
+				pb, _ := base64.StdEncoding.DecodeString(strings.TrimSpace(pl))
+				user, pass = string(ub), string(pb)
+			}
+			f.mu.Lock()
+			f.creds = user + ":" + pass
+			reject := f.rejectAuth
+			f.mu.Unlock()
+			if reject {
+				say("535 5.7.8 Authentication credentials invalid")
+				continue
+			}
+			say("235 2.7.0 Authentication successful")
 		case strings.HasPrefix(up, "AUTH XOAUTH2 "):
 			raw, _ := base64.StdEncoding.DecodeString(strings.TrimSpace(line[len("AUTH XOAUTH2 "):]))
 			f.mu.Lock()
@@ -155,6 +212,8 @@ func (f *fakeSMTP) serve(c net.Conn) {
 	}
 }
 
+const testScope = "https://mail.example.com/.default"
+
 var fixtureSecret = strings.Join([]string{"entra", "client", "secret", "fixture"}, "-")
 
 func secretFile(t *testing.T) string {
@@ -184,14 +243,14 @@ func TestSendXOAUTH2(t *testing.T) {
 	smtpd := newFakeSMTP(t, true)
 	tok, forms := tokenServer(t, 200)
 	c := New(Config{Host: "localhost", Port: smtpd.port(), Mailbox: "noreply@example.com", FromName: "Krateo",
-		TenantID: "tenant", ClientID: "app-id", ClientSecretFile: secretFile(t), TokenURL: tok.URL,
+		ClientID: "app-id", SecretFile: secretFile(t), TokenURL: tok.URL, Scope: testScope,
 		TLSConfig: &tls.Config{InsecureSkipVerify: true}}) //nolint:gosec // the test's own self-signed server
 	w, err := c.Send(context.Background(), "ada@example.com", "Confirm your request", Body{Text: "Open https://cmp.example.com/x#t=abc\nThanks"})
 	if err != nil || !w.Sent || w.Code != 250 {
 		t.Fatalf("send: %v %+v", err, w)
 	}
 	if len(*forms) != 1 || !strings.Contains((*forms)[0], "grant_type=client_credentials") ||
-		!strings.Contains((*forms)[0], "scope=https%3A%2F%2Foutlook.office365.com%2F.default") ||
+		!strings.Contains((*forms)[0], "scope=https%3A%2F%2Fmail.example.com%2F.default") ||
 		!strings.Contains((*forms)[0], "client_id=app-id") || !strings.Contains((*forms)[0], "client_secret="+fixtureSecret) {
 		t.Fatalf("token request %v", *forms)
 	}
@@ -223,14 +282,14 @@ func TestSendPlainForTheSink(t *testing.T) {
 func TestSendFailures(t *testing.T) {
 	t.Run("token endpoint refuses", func(t *testing.T) {
 		tok, _ := tokenServer(t, 401)
-		c := New(Config{Host: "localhost", Port: 1, Mailbox: "n@example.com", ClientSecretFile: secretFile(t), TokenURL: tok.URL})
+		c := New(Config{Host: "localhost", Port: 1, Mailbox: "n@example.com", SecretFile: secretFile(t), TokenURL: tok.URL, Scope: testScope})
 		_, err := c.Send(context.Background(), "a@example.com", "s", Body{Text: "b"})
 		if e, ok := err.(*Error); !ok || e.Stage != "token" || e.Code != 401 || strings.Contains(err.Error(), fixtureSecret) {
 			t.Fatalf("got %v", err)
 		}
 	})
 	t.Run("no secret file", func(t *testing.T) {
-		c := New(Config{Host: "localhost", Port: 1, Mailbox: "n@example.com", ClientSecretFile: filepath.Join(t.TempDir(), "absent")})
+		c := New(Config{Host: "localhost", Port: 1, Mailbox: "n@example.com", SecretFile: filepath.Join(t.TempDir(), "absent")})
 		if _, err := c.Send(context.Background(), "a@example.com", "s", Body{Text: "b"}); err == nil || err.(*Error).Stage != "token" {
 			t.Fatalf("got %v", err)
 		}
@@ -239,8 +298,8 @@ func TestSendFailures(t *testing.T) {
 		smtpd := newFakeSMTP(t, true)
 		smtpd.rejectAuth = true
 		tok, _ := tokenServer(t, 200)
-		c := New(Config{Host: "localhost", Port: smtpd.port(), Mailbox: "n@example.com", ClientSecretFile: secretFile(t),
-			TokenURL: tok.URL, TLSConfig: &tls.Config{InsecureSkipVerify: true}}) //nolint:gosec // test server
+		c := New(Config{Host: "localhost", Port: smtpd.port(), Mailbox: "n@example.com", SecretFile: secretFile(t),
+			TokenURL: tok.URL, Scope: testScope, TLSConfig: &tls.Config{InsecureSkipVerify: true}}) //nolint:gosec // test server
 		w, err := c.Send(context.Background(), "a@example.com", "s", Body{Text: "b"})
 		if e, ok := err.(*Error); !ok || e.Stage != "auth" || e.Code != 535 || w.Sent {
 			t.Fatalf("got %v %+v", err, w)
@@ -396,5 +455,156 @@ func TestSendDotStuffing(t *testing.T) {
 		if string(got) != strings.ReplaceAll(want, "\n", "\r\n") {
 			t.Fatalf("part %q, want %q", got, want)
 		}
+	}
+}
+
+// secretWith is a secret file holding the given text.
+func secretWith(t *testing.T, text string) string {
+	p := filepath.Join(t.TempDir(), "secret")
+	if err := os.WriteFile(p, []byte(text+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+var fixturePassword = strings.Join([]string{"smtp", "password", "fixture"}, "-")
+
+func insecure() *tls.Config { return &tls.Config{InsecureSkipVerify: true} } //nolint:gosec // the test's own self-signed server
+
+func TestSendBasic(t *testing.T) {
+	for _, tc := range []struct {
+		name, mechs string
+	}{{"PLAIN", "PLAIN LOGIN"}, {"LOGIN when the server offers no PLAIN", "LOGIN"}} {
+		for _, mode := range []string{TLSStartTLS, TLSImplicit} {
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				smtpd := newFakeSMTP(t, true)
+				smtpd.mechs = tc.mechs
+				smtpd.implicit = mode == TLSImplicit
+				c := New(Config{Mode: ModeBasic, TLS: mode, Host: "localhost", Port: smtpd.port(), Mailbox: "noreply@example.com",
+					Username: "smtp-user", SecretFile: secretWith(t, fixturePassword), TLSConfig: insecure()})
+				w, err := c.Send(context.Background(), "ada@example.com", "s", Body{Text: "b"})
+				if err != nil || !w.Sent {
+					t.Fatalf("send: %v %+v", err, w)
+				}
+				if smtpd.creds != "smtp-user:"+fixturePassword || smtpd.clearAuth {
+					t.Fatalf("credentials %q, in clear %v", smtpd.creds, smtpd.clearAuth)
+				}
+			})
+		}
+	}
+	t.Run("the user defaults to the mailbox", func(t *testing.T) {
+		smtpd := newFakeSMTP(t, true)
+		smtpd.mechs = "PLAIN"
+		c := New(Config{Mode: ModeBasic, Host: "localhost", Port: smtpd.port(), Mailbox: "noreply@example.com", SecretFile: secretWith(t, fixturePassword), TLSConfig: insecure()})
+		if _, err := c.Send(context.Background(), "ada@example.com", "s", Body{Text: "b"}); err != nil || smtpd.creds != "noreply@example.com:"+fixturePassword {
+			t.Fatalf("%v %q", err, smtpd.creds)
+		}
+	})
+	t.Run("a wrong password is an auth error with the code and no secret", func(t *testing.T) {
+		smtpd := newFakeSMTP(t, true)
+		smtpd.mechs, smtpd.rejectAuth = "PLAIN", true
+		c := New(Config{Mode: ModeBasic, Host: "localhost", Port: smtpd.port(), Mailbox: "n@example.com", SecretFile: secretWith(t, fixturePassword), TLSConfig: insecure()})
+		_, err := c.Send(context.Background(), "a@example.com", "s", Body{Text: "b"})
+		if e, ok := err.(*Error); !ok || e.Stage != "auth" || e.Code != 535 || strings.Contains(err.Error(), fixturePassword) {
+			t.Fatalf("got %v", err)
+		}
+	})
+}
+
+// Credentials are never sent on a connection that is not encrypted: a server that offers no STARTTLS gets none.
+func TestCredentialsNeverWithoutTLS(t *testing.T) {
+	for _, mode := range []string{ModeBasic, ModeXOAUTH2} {
+		t.Run(mode, func(t *testing.T) {
+			smtpd := newFakeSMTP(t, true)
+			smtpd.noStartTLS = true
+			smtpd.mechs = "PLAIN LOGIN XOAUTH2"
+			tok, forms := tokenServer(t, 200)
+			c := New(Config{Mode: mode, Host: "localhost", Port: smtpd.port(), Mailbox: "n@example.com", ClientID: "app",
+				SecretFile: secretWith(t, fixturePassword), TokenURL: tok.URL, Scope: testScope, TLSConfig: insecure()})
+			w, err := c.Send(context.Background(), "a@example.com", "s", Body{Text: "b"})
+			if e, ok := err.(*Error); !ok || e.Stage != "starttls" || w.Sent {
+				t.Fatalf("got %v %+v", err, w)
+			}
+			if smtpd.clearAuth || smtpd.creds != "" || smtpd.auth != "" {
+				t.Fatalf("credentials reached a server with no TLS: %q %q", smtpd.creds, smtpd.auth)
+			}
+			_ = forms
+		})
+	}
+	t.Run("the auth itself refuses an unencrypted connection, localhost included", func(t *testing.T) {
+		if _, _, err := (&basicAuth{user: "u", password: "p"}).Start(&smtp.ServerInfo{Name: "localhost", TLS: false, Auth: []string{"PLAIN"}}); err == nil {
+			t.Fatal("basic auth started without TLS")
+		}
+		if _, _, err := (xoauth2{user: "u", token: "t"}).Start(&smtp.ServerInfo{Name: "localhost", TLS: false}); err == nil {
+			t.Fatal("xoauth2 started without TLS")
+		}
+	})
+	t.Run("plain mode authenticates nothing, even when the server offers AUTH", func(t *testing.T) {
+		smtpd := newFakeSMTP(t, false)
+		c := New(Config{Mode: ModePlain, Host: "127.0.0.1", Port: smtpd.port(), Mailbox: "n@example.com", SecretFile: secretWith(t, fixturePassword)})
+		if _, err := c.Send(context.Background(), "a@example.com", "s", Body{Text: "b"}); err != nil || smtpd.creds != "" || smtpd.auth != "" {
+			t.Fatalf("%v %q %q", err, smtpd.creds, smtpd.auth)
+		}
+	})
+}
+
+func TestSendXOAUTH2ImplicitTLSAndUsername(t *testing.T) {
+	smtpd := newFakeSMTP(t, true)
+	smtpd.implicit = true
+	tok, forms := tokenServer(t, 200)
+	c := New(Config{TLS: TLSImplicit, Host: "localhost", Port: smtpd.port(), Mailbox: "noreply@example.com", Username: "svc-mailer",
+		ClientID: "app-id", SecretFile: secretFile(t), TokenURL: tok.URL, Scope: "api://mail/.default", TLSConfig: insecure()})
+	if w, err := c.Send(context.Background(), "ada@example.com", "s", Body{Text: "b"}); err != nil || !w.Sent {
+		t.Fatalf("send: %v %+v", err, w)
+	}
+	if len(*forms) != 1 || !strings.Contains((*forms)[0], "scope=api%3A%2F%2Fmail%2F.default") {
+		t.Fatalf("the configured scope is sent: %v", *forms)
+	}
+	if smtpd.auth != "user=svc-mailer\x01auth=Bearer ms-access-token-fixture\x01\x01" {
+		t.Fatalf("XOAUTH2 payload %q", smtpd.auth)
+	}
+}
+
+// The token endpoint is the configured one: nothing is derived, and an empty URL or scope never reaches the network.
+func TestTokenEndpointIsTheConfiguredOne(t *testing.T) {
+	var paths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		_, _ = w.Write([]byte(`{"access_token":"t"}`))
+	}))
+	t.Cleanup(srv.Close)
+	smtpd := newFakeSMTP(t, true)
+	c := New(Config{Host: "localhost", Port: smtpd.port(), Mailbox: "n@example.com", ClientID: "a", SecretFile: secretFile(t),
+		TokenURL: srv.URL + "/idp/custom/token", Scope: testScope, TLSConfig: insecure()})
+	if _, err := c.Send(context.Background(), "a@example.com", "s", Body{Text: "b"}); err != nil || len(paths) != 1 || paths[0] != "/idp/custom/token" {
+		t.Fatalf("%v %v", err, paths)
+	}
+	for name, cfg := range map[string]Config{
+		"no token url": {Host: "localhost", Port: 1, Mailbox: "n@example.com", SecretFile: secretFile(t), Scope: testScope},
+		"no scope":     {Host: "localhost", Port: 1, Mailbox: "n@example.com", SecretFile: secretFile(t), TokenURL: srv.URL},
+	} {
+		paths = nil
+		if _, err := New(cfg).Send(context.Background(), "a@example.com", "s", Body{Text: "b"}); err == nil || err.(*Error).Stage != "token" || len(paths) != 0 {
+			t.Fatalf("%s: %v %v", name, err, paths)
+		}
+	}
+}
+
+func TestConfigMissingAndInvalid(t *testing.T) {
+	join := func(c Config) string { return strings.Join(c.Missing(), ",") }
+	if got := join(Config{}); got != "SMTP_HOST,SMTP_MAILBOX,SMTP_CLIENT_ID,SMTP_SECRET_FILE,SMTP_TOKEN_URL,SMTP_TOKEN_SCOPE" {
+		t.Fatalf("xoauth2 (the default mode): %s", got)
+	}
+	if got := join(Config{Mode: ModeBasic, Host: "h", Mailbox: "m"}); got != "SMTP_SECRET_FILE" {
+		t.Fatalf("basic: %s", got)
+	}
+	if got := join(Config{Mode: ModePlain, Host: "h", Mailbox: "m"}); got != "" {
+		t.Fatalf("plain: %s", got)
+	}
+	if got := join(Config{Host: "h", Mailbox: "m", ClientID: "c", SecretFile: "/s", TokenURL: "https://idp.example.com/t", Scope: "x"}); got != "" {
+		t.Fatalf("complete xoauth2: %s", got)
+	}
+	if (Config{Mode: "kerberos"}).Invalid() == "" || (Config{TLS: "ssl"}).Invalid() == "" || (Config{Mode: ModeBasic, TLS: TLSImplicit}).Invalid() != "" {
+		t.Fatal("unknown mode or TLS mode must be invalid, known ones valid")
 	}
 }

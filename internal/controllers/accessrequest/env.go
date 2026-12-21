@@ -61,14 +61,17 @@ func OptionsFromEnv() (*option.AccessRequestOptions, error) {
 			MaxResends:      env.Int(arEnv+"CONFIRM_MAX_RESENDS", DefaultMaxResends),
 			ResendInterval:  env.Duration(arEnv+"CONFIRM_RESEND_INTERVAL", DefaultResendInterval),
 			Mail: mail.Config{
-				Mode:             env.String(arEnv+"SMTP_MODE", mail.ModeXOAUTH2),
-				Host:             env.String(arEnv+"SMTP_HOST", ""),
-				Port:             env.Int(arEnv+"SMTP_PORT", 587),
-				Mailbox:          env.String(arEnv+"SMTP_MAILBOX", ""),
-				FromName:         env.String(arEnv+"SMTP_FROM_NAME", "Krateo"),
-				TenantID:         env.String(arEnv+"SMTP_TENANT_ID", ""),
-				ClientID:         env.String(arEnv+"SMTP_CLIENT_ID", ""),
-				ClientSecretFile: env.String(arEnv+"SMTP_CLIENT_SECRET_FILE", ""),
+				Mode:       env.String(arEnv+"SMTP_MODE", mail.ModeXOAUTH2),
+				Host:       env.String(arEnv+"SMTP_HOST", ""),
+				Port:       env.Int(arEnv+"SMTP_PORT", 587),
+				TLS:        env.String(arEnv+"SMTP_TLS", mail.TLSStartTLS),
+				Mailbox:    env.String(arEnv+"SMTP_MAILBOX", ""),
+				Username:   env.String(arEnv+"SMTP_USERNAME", ""),
+				FromName:   env.String(arEnv+"SMTP_FROM_NAME", "Krateo"),
+				ClientID:   env.String(arEnv+"SMTP_CLIENT_ID", ""),
+				SecretFile: env.String(arEnv+"SMTP_SECRET_FILE", ""),
+				TokenURL:   env.String(arEnv+"SMTP_TOKEN_URL", ""),
+				Scope:      env.String(arEnv+"SMTP_TOKEN_SCOPE", ""),
 			},
 		},
 	}
@@ -109,16 +112,11 @@ func OptionsFromEnv() (*option.AccessRequestOptions, error) {
 	need("AUTHN_URL", o.Authn.URL)
 	need("AUTHN_TOKEN_FILE", o.Authn.TokenFile)
 	need("CONFIRM_LINK_BASE_URL", o.Confirmation.LinkBaseURL)
-	need("SMTP_HOST", o.Confirmation.Mail.Host)
-	need("SMTP_MAILBOX", o.Confirmation.Mail.Mailbox)
-	switch o.Confirmation.Mail.Mode {
-	case mail.ModeXOAUTH2:
-		need("SMTP_TENANT_ID", o.Confirmation.Mail.TenantID)
-		need("SMTP_CLIENT_ID", o.Confirmation.Mail.ClientID)
-		need("SMTP_CLIENT_SECRET_FILE", o.Confirmation.Mail.ClientSecretFile)
-	case mail.ModePlain:
-	default:
-		return nil, fmt.Errorf("%sSMTP_MODE must be %s or %s", arEnv, mail.ModeXOAUTH2, mail.ModePlain)
+	if bad := o.Confirmation.Mail.Invalid(); bad != "" {
+		return nil, fmt.Errorf("%s%s", arEnv, bad)
+	}
+	for _, k := range o.Confirmation.Mail.Missing() {
+		missing = append(missing, arEnv+k)
 	}
 	if o.Authn.CAFile != "" && !strings.HasPrefix(o.Authn.URL, "https://") {
 		// A CA bundle only means something for https: with http it would be ignored, and the
