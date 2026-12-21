@@ -1,0 +1,52 @@
+name: e2e-smtp-tls
+
+# The mail sender over a verified private CA (accessRequest.smtp.caBundle, mode basic) end to end on a
+# throwaway kind cluster (hack/e2e-smtp-tls.sh): the controller image is BUILT HERE from this tree; Mailpit requires
+# STARTTLS and AUTH with a certificate from a CA generated per run. A negative run without the bundle and one with a host
+# name the certificate does not carry must be refused. No credentials: every Secret is generated per run, kept in the
+# cluster and never printed.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - hack/e2e-smtp-tls.sh
+      - .github/workflows/e2e-smtp-tls.yaml
+      - internal/**
+      - apis/**
+      - main.go
+      - Dockerfile
+      - go.mod
+      - go.sum
+      - helm/identity-lifecycle/**
+      - helm/identity-lifecycle-crds/**
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          install_only: true
+      - name: build the controller image from this tree
+        run: docker build -t identity-lifecycle:e2e .
+      - name: e2e
+        run: |
+          set -euo pipefail
+          export KUBECONFIG="$RUNNER_TEMP/kind.kubeconfig"
+          kind create cluster --name smtp-tls --kubeconfig "$KUBECONFIG" --wait 120s
+          kind load docker-image identity-lifecycle:e2e --name smtp-tls
+          IL_IMAGE=identity-lifecycle:e2e bash hack/e2e-smtp-tls.sh 2>&1 | tee "$RUNNER_TEMP/e2e.log"
+      - name: PASS and FAIL lines
+        if: always()
+        run: grep -E '^(PASS|FAIL|ALL PASS|[0-9]+ FAILED)' "$RUNNER_TEMP/e2e.log" || true
+      - name: delete the cluster
+        if: always()
+        run: kind delete cluster --name smtp-tls --kubeconfig "$RUNNER_TEMP/kind.kubeconfig"

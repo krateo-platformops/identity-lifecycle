@@ -14,7 +14,7 @@
   Microsoft 365 install working, set `host: smtp.office365.com`, `token.url: https://login.microsoftonline.com/<tenant>/oauth2/v2.0/token`
   and `token.scope: https://outlook.office365.com/.default`. The controller's env: `SMTP_CLIENT_SECRET_FILE` is now `SMTP_SECRET_FILE`;
   `SMTP_TENANT_ID` is gone; new `SMTP_TLS`, `SMTP_USERNAME`, `SMTP_TOKEN_URL`, `SMTP_TOKEN_SCOPE`. A missing required
-  setting is refused at render and at startup, naming it. The Secret is mounted at `.../smtp/secret` (was `client-secret`).
+  setting is refused at render and at startup, naming it. `smtp.token.url` must be https (the client secret is posted to it); `smtp.tls: implicit` with mode `plain` is refused. New `smtp.caBundle` (`configMap`, `key`): a private CA for the SMTP server and the token endpoint, trusted in addition to the system roots and re-read on every send; verification is never skipped. New e2e `hack/e2e-smtp-tls.sh` (basic auth over STARTTLS against a server with a private CA, with negative runs without the bundle and with a wrong host name). The Secret is mounted at `.../smtp/secret` (was `client-secret`).
 - AccessRequest: the CRM copy is provider-neutral (BREAKING for a values file that switched on `accessRequest.hubspot.enabled`; the copy was opt-in
   and never switched on in a deployment, so nothing stored changes). Values: `accessRequest.hubspot` is now
   `accessRequest.crm`: `enabled` (default false), `provider` (`hubspot`, required when enabled) and `crm.hubspot` with every

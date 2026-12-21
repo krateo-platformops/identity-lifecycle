@@ -565,7 +565,11 @@ address. The two halves of the trail are linked: the `AccessRequest` records its
 - `plain`: no TLS and no authentication, for a test SMTP sink only (`tls: starttls`, the default, is ignored; `tls: implicit` is refused, at render and at startup).
 
 `token.url` must be https (the client secret is posted to it): the schema, the render and the controller refuse any other scheme. `tls` (`xoauth2` and `basic`) is `starttls` (the default, usually port 587) or `implicit` (TLS from the
-first byte, usually port 465). Credentials are never sent on a connection that is not encrypted: with
+first byte, usually port 465). `caBundle` (`configMap`, `key`, the same shape as `authn.caBundle`) names a ConfigMap key holding a private CA for an internal
+relay or identity provider: it is trusted IN ADDITION to the system roots (authn's bundle trusts only its own CA; this one
+serves two endpoints that may have different issuers), for the SMTP connection and for the token endpoint, mounted read-only and
+re-read on every send, so a rotated bundle is followed with no restart. There is no way to skip verification; the render and
+the controller refuse a `caBundle` with mode `plain`. Credentials are never sent on a connection that is not encrypted: with
 `starttls` a server that does not offer it is refused before any AUTH. The retired `tenantId` is ignored
 when empty; set with `xoauth2` and no `token.url`, the render refuses and prints the `token.url` and
 `token.scope` that replace it. Both the render and the controller's startup refuse a missing required
