@@ -53,10 +53,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # the old-values gate reads the release tags from git
+          fetch-depth: 0
       - uses: azure/setup-helm@v4
         with:
           # helm-unittest 1.2.1 (the gate suite) is proven with this helm (as in installer).
           version: v3.19.0
+      - name: the chart renders under the values.yaml of its previous releases (an upgrade that carries old values)
+        run: python3 hack/check-old-values.py
       - name: CRDs in the CRD chart match crds/ (one source, no drift)
         run: diff -r crds helm/identity-lifecycle-crds/templates
       - name: helm lint --strict and render every chart (identity-lifecycle, identity-lifecycle-crds)

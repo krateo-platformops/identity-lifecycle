@@ -692,7 +692,7 @@ the default, sends and clears nothing extra); and a private app with `crm.object
 and the controller carry no regional default; the render refuses it empty, and the controller refuses to start without it). **The copy needs retention**: see
 [Retention](#retention-of-decided-requests-data-protection) (the CRM copy goes with the request).
 
-The old `accessRequest.hubspot` key (before the CRM-neutral values) is refused at render, with a message naming
+The old `accessRequest.hubspot` key (before the CRM-neutral values) is refused at render when `accessRequest.hubspot.enabled` is true, with a message naming
 `accessRequest.crm.hubspot`: move its keys there (`enabled` becomes `accessRequest.crm.enabled` with `provider: hubspot`).
 
 *Adding a CRM.* Implement `crm.Provider` (`internal/clients/crm`): `CopyRequest`, `RecordOutcome`, `Cleanup`, the

@@ -2,13 +2,13 @@
 
 ## Next release
 
-- AccessRequest: the CRM copy is provider-neutral (BREAKING for a values file that set `accessRequest.hubspot`; the copy was opt-in
+- AccessRequest: the CRM copy is provider-neutral (BREAKING for a values file that switched on `accessRequest.hubspot.enabled`; the copy was opt-in
   and never switched on in a deployment, so nothing stored changes). Values: `accessRequest.hubspot` is now
   `accessRequest.crm`: `enabled` (default false), `provider` (`hubspot`, required when enabled) and `crm.hubspot` with every
   former key except `enabled` (`portalId`, `formGuid`, `formsUrl`, `apiUrl`, `processingConsentText`,
   `newsletterSubscriptionTypeId`, `newsletterConsentText`, `pageUri`, `pageName`, `tokenSecretRef`, `externalSecret`) and the new
   `formUsernameProperty`. `formsUrl` has no default (it is the Forms API host of the HubSpot account's data region, so the product
-  carries no regional endpoint): it is required with the provider, refused empty at render, and a controller without it does not start. The old key is refused at render with a message naming `accessRequest.crm.hubspot`. Retention stays
+  carries no regional endpoint): it is required with the provider, refused empty at render, and a controller without it does not start. The old key with `enabled: true` is refused at render with a message naming `accessRequest.crm.hubspot`; the old block with `enabled` false or absent (every earlier release's `values.yaml` carries it, `enabled: false`) is inert, so an upgrade that carries old values still renders. Retention stays
   required with the copy. The controller talks to a CRM through one interface (`internal/clients/crm`: copy a request, record the
   outcome, clean up at retention) and a provider factory; HubSpot is the first implementation and everything HubSpot-specific
   is behind it. Names: `status.hubspot` -> `status.crm` (with `provider`; `formSubmittedAt` -> `copiedAt`), condition

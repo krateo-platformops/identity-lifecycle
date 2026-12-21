@@ -225,14 +225,6 @@ tests:
   asserts:
   - failedTemplate:
       errorPattern: accessRequest\.hubspot was renamed.*accessRequest\.crm\.hubspot
-- it: the old key is refused even when the copy is off
-  template: templates/crm-validate.yaml
-  set:
-    accessRequest.hubspot:
-      enabled: false
-  asserts:
-  - failedTemplate:
-      errorPattern: accessRequest\.hubspot was renamed
 - it: crm.enabled without a provider is refused
   template: templates/deployment.yaml
   set:

@@ -564,7 +564,7 @@
         },
         "hubspot": {
           "type": "object",
-          "description": "Renamed to accessRequest.crm.hubspot: refused at render with a message that says so."
+          "description": "Renamed to accessRequest.crm.hubspot. Refused at render, with a message that says so, only when enabled is true (the copy was switched on under the old key); with enabled false or absent the old block is inert: ignored, and the render is the same as without it."
         },
         "intake": {
           "type": "object",
