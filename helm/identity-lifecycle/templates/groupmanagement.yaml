@@ -1,0 +1,302 @@
+{{- $gm := include "identity-lifecycle.gm" $ | fromYaml }}
+{{- if $gm.enabled }}
+{{- $name := include "identity-lifecycle.name" $ }}
+{{- if not (($.Values.groupMemberships).enabled) }}
+{{- fail "groupManagement.enabled needs groupMemberships.enabled: a membership is written, and removed on spec.state Absent, through the GroupMembership controller" }}
+{{- end }}
+{{- if not $gm.namespace }}
+{{- fail "groupManagement.namespace is required while groupManagement.enabled: the platform's namespace, the only one a person may manage groups in" }}
+{{- end }}
+{{- if not $gm.realm }}
+{{- fail "groupManagement.realm is required while groupManagement.enabled: the one realm the groups live in" }}
+{{- end }}
+{{- if not (and $gm.identityProvider.url $gm.identityProvider.clientId $gm.identityProvider.clientSecretRef.name $gm.identityProvider.clientSecretRef.key) }}
+{{- fail "groupManagement.identityProvider.url, clientId and clientSecretRef.{name,key} are required while groupManagement.enabled: the controller reads the realm with them" }}
+{{- end }}
+{{- $classes := default dict $gm.classes }}
+{{- $privileged := default list $classes.privileged }}
+{{- $platform := default list $classes.platform }}
+{{- $admins := default dict $gm.administrators }}
+{{- $trusted := include "identity-lifecycle.gmTrusted" $ }}
+{{- $kinds := "['UserGroup', 'GroupMappingRule', 'GroupMembership']" }}
+{{- $ns := $gm.namespace }}
+# Admission of group management, as Kyverno CEL policies (policies.kyverno.io/v1, Kyverno >= 1.19), cluster-scoped
+# because the objects live in many namespaces. They apply to EVERYONE except the trusted writers
+# (groupManagement.trustedWriters, this controller, kube-system's garbage collector and namespace controller): a
+# ServiceAccount of a tenant is a person to them. Kyverno types custom fields as dyn, so strings are converted with string().
+#
+# The mutation stamps who created an object and who changed spec.state, with the time of the request (time.now(),
+# nanoseconds: it is also what identifies the request, since Kyverno's request object has no uid); the validation refuses a stamp it did not expect and enforces the rules, each refusal as "code: sentence".
+apiVersion: policies.kyverno.io/v1
+kind: MutatingPolicy
+metadata:
+  name: {{ $name }}-group-management-stamp
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  evaluation:
+    background:
+      enabled: false
+    mutateExisting:
+      enabled: false
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["identity.krateo.io"]
+        apiVersions: ["v1alpha1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["usergroups", "groupmappingrules", "groupmemberships"]
+  matchConditions:
+    # A trusted writer is never stamped: its objects are not "made by a person".
+    - name: not-trusted
+      expression: >-
+        !{{ $trusted | nindent 8 }}
+    - name: status-is-not-stamped
+      expression: "!(has(request.subResource) && request.subResource != '')"
+    # A create is stamped; an update is stamped only when it changes spec.state.
+    - name: creates-and-state-changes
+      expression: >-
+        request.operation == 'CREATE' ||
+        (request.operation == 'UPDATE' &&
+         (has(object.spec.state) ? string(object.spec.state) : 'Present') !=
+         (has(oldObject.spec.state) ? string(oldObject.spec.state) : 'Present'))
+  variables:
+    - name: stamps
+      expression: >-
+        request.operation == 'CREATE'
+        ? {"identity.krateo.io/created-by": request.userInfo.username}
+        : {"identity.krateo.io/state-by": request.userInfo.username,
+           "identity.krateo.io/state-value": has(object.spec.state) ? string(object.spec.state) : 'Present',
+           "identity.krateo.io/state-at": string(time.now())}
+  mutations:
+    - patchType: ApplyConfiguration
+      applyConfiguration:
+        expression: >-
+          Object{
+            metadata: Object.metadata{
+              annotations: variables.stamps
+            }
+          }
+---
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: {{ $name }}-group-management
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  validationActions: [Deny]
+  evaluation:
+    background:
+      enabled: false
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["identity.krateo.io"]
+        apiVersions: ["v1alpha1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources:
+          - usergroups
+          - usergroups/status
+          - groupmappingrules
+          - groupmappingrules/status
+          - groupmemberships
+          - groupmemberships/status
+          - groupscopes
+          - groupscopes/status
+  matchConditions:
+    - name: not-trusted
+      expression: >-
+        !{{ $trusted | nindent 8 }}
+  variables:
+    # object is null on DELETE: `obj` is the object the request is about, and every read of oldObject is guarded.
+    - name: op
+      expression: "request.operation"
+    - name: kind
+      expression: "request.kind.kind"
+    - name: status
+      expression: "has(request.subResource) && request.subResource == 'status'"
+    - name: user
+      expression: "request.userInfo.username"
+    - name: ns
+      expression: "has(request.namespace) ? string(request.namespace) : ''"
+    - name: obj
+      expression: "variables.op == 'DELETE' ? oldObject : object"
+    # Nothing below applies to a delete (refused whole), to a GroupScope (refused whole) or to a status write (refused whole).
+    - name: skip
+      expression: "variables.kind == 'GroupScope' || variables.op == 'DELETE' || variables.status"
+    - name: ann
+      expression: "variables.op != 'DELETE' && has(object.metadata.annotations) ? object.metadata.annotations : {}"
+    - name: oldAnn
+      expression: "variables.op != 'CREATE' && has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}"
+    - name: lbl
+      expression: "variables.op != 'DELETE' && has(object.metadata.labels) ? object.metadata.labels : {}"
+    - name: oldLbl
+      expression: "variables.op != 'CREATE' && has(oldObject.metadata.labels) ? oldObject.metadata.labels : {}"
+    - name: fin
+      expression: "variables.op != 'DELETE' && has(object.metadata.finalizers) ? object.metadata.finalizers : []"
+    - name: oldFin
+      expression: "variables.op != 'CREATE' && has(oldObject.metadata.finalizers) ? oldObject.metadata.finalizers : []"
+    # Administrators of the platform: members of the groups, or the listed users; never a ServiceAccount.
+    - name: isAdmin
+      expression: >-
+        !variables.user.startsWith('system:serviceaccount:') &&
+        ((has(request.userInfo.groups) && request.userInfo.groups.exists(g, g in {{ toJson (default list $admins.groups) }})) ||
+         variables.user in {{ toJson (default list $admins.users) }})
+    - name: state
+      expression: "variables.skip || !has(variables.obj.spec) || !has(variables.obj.spec.state) ? 'Present' : string(variables.obj.spec.state)"
+    - name: oldState
+      expression: "variables.op != 'UPDATE' || !has(oldObject.spec.state) ? 'Present' : string(oldObject.spec.state)"
+    - name: stateChanged
+      expression: "variables.op == 'UPDATE' && variables.state != variables.oldState"
+    # The group an object is about: a UserGroup's own path, a rule's group, a membership's group.
+    - name: path
+      expression: >-
+        variables.skip ? '' :
+        variables.kind == 'UserGroup' ? (has(variables.obj.spec.parent) ? string(variables.obj.spec.parent) : '') + '/' + string(variables.obj.spec.name) :
+        string(variables.obj.spec.group)
+    - name: includeParents
+      expression: "variables.kind == 'GroupMappingRule' && !variables.skip && has(variables.obj.spec.includeParents) && variables.obj.spec.includeParents == true"
+    # Class: exact paths, or a parent path with /* for its direct children. Privileged: nobody manages it here.
+    # Platform: members and rules may change, the group itself may not.
+    - name: privSelf
+      expression: >-
+        variables.skip ? false : {{ include "identity-lifecycle.gmClass" (dict "list" $privileged "g" "variables.path" "mode" "self") }}
+    - name: privAnc
+      expression: >-
+        variables.skip ? false : {{ include "identity-lifecycle.gmClass" (dict "list" $privileged "g" "variables.path" "mode" "anc") }}
+    - name: platSelf
+      expression: >-
+        variables.skip ? false : {{ include "identity-lifecycle.gmClass" (dict "list" $platform "g" "variables.path" "mode" "self") }}
+    # A mirror of a group of the installation: made, changed and removed by the controller alone.
+    - name: mirror
+      expression: "variables.op != 'CREATE' && !variables.skip && ('identity.krateo.io/origin' in variables.oldLbl) && variables.oldLbl['identity.krateo.io/origin'] == 'installation'"
+    # What the namespace may offer, from its GroupScope: written by the controller alone, so that the page, the
+    # controller and this policy read one answer. List, not get: no object is an empty answer, not an error, and
+    # means refused. Read only on a create of a group or a rule.
+    - name: scopes
+      expression: >-
+        variables.op == 'CREATE' && variables.ns != '' && variables.kind in ['UserGroup', 'GroupMappingRule']
+        ? (has(resource.List('identity.krateo.io/v1alpha1', 'groupscopes', variables.ns).items)
+           ? dyn(resource.List('identity.krateo.io/v1alpha1', 'groupscopes', variables.ns).items).filter(s, string(s.metadata.name) == 'default')
+           : [])
+        : []
+    - name: hasScope
+      expression: "size(variables.scopes) == 1"
+    - name: scopeParents
+      expression: >-
+        variables.hasScope && has(variables.scopes[0].status) && has(variables.scopes[0].status.parents)
+        ? variables.scopes[0].status.parents.map(p, string(p)) : []
+    - name: scopeTopLevel
+      expression: >-
+        variables.hasScope && has(variables.scopes[0].status) && has(variables.scopes[0].status.topLevel) &&
+        variables.scopes[0].status.topLevel == true
+    - name: scopeProviders
+      expression: >-
+        variables.hasScope && has(variables.scopes[0].status) && has(variables.scopes[0].status.identityProviders)
+        ? variables.scopes[0].status.identityProviders.map(p, string(p.name)) : []
+    - name: parent
+      expression: "variables.kind == 'UserGroup' && !variables.skip && has(variables.obj.spec.parent) ? string(variables.obj.spec.parent) : ''"
+    # No parents listed means any parent (the platform's scope); a tenant's scope lists exactly its own.
+    - name: parentAllowed
+      expression: >-
+        variables.parent == '' ? variables.scopeTopLevel :
+        variables.hasScope && (size(variables.scopeParents) == 0 || variables.scopeParents.exists(p, variables.parent == p || variables.parent.startsWith(p + '/')))
+    # The stamps as they are in the request and in the stored object, an absent one as "".
+    - name: stamp
+      expression: >-
+        {{ "{" }}{{ range $i, $k := list "created-by" "state-by" "state-value" "state-at" }}{{ if $i }}, {{ end }}"{{ $k }}": 'identity.krateo.io/{{ $k }}' in variables.ann ? string(variables.ann['identity.krateo.io/{{ $k }}']) : ''{{ end }}{{ "}" }}
+    - name: oldStamp
+      expression: >-
+        {{ "{" }}{{ range $i, $k := list "created-by" "state-by" "state-value" "state-at" }}{{ if $i }}, {{ end }}"{{ $k }}": 'identity.krateo.io/{{ $k }}' in variables.oldAnn ? string(variables.oldAnn['identity.krateo.io/{{ $k }}']) : ''{{ end }}{{ "}" }}
+    - name: origin
+      expression: "'identity.krateo.io/origin' in variables.lbl ? string(variables.lbl['identity.krateo.io/origin']) : ''"
+    - name: oldOrigin
+      expression: "'identity.krateo.io/origin' in variables.oldLbl ? string(variables.oldLbl['identity.krateo.io/origin']) : ''"
+  validations:
+    # A direct delete by a person is refused: a Kubernetes delete cannot carry who asked for it.
+    - expression: "variables.op != 'DELETE'"
+      message: "use_state_absent: an object of this kind is not deleted: set spec.state to Absent instead, so that the removal names who asked for it"
+    - expression: "variables.kind != 'GroupScope' || variables.op == 'DELETE'"
+      message: "field_cannot_change: a GroupScope is written by the controller alone"
+    - expression: "!variables.status"
+      message: "field_cannot_change: the status is written by the controller alone"
+    - expression: "variables.kind == 'GroupScope' || variables.op == 'DELETE' || variables.ns == {{ $ns | squote }}"
+      message: "outside_your_tenant: groups, rules and memberships are managed in the namespace {{ $ns }}, not here"
+    - expression: "variables.kind == 'GroupScope' || variables.op == 'DELETE' || variables.isAdmin"
+      message: "outside_your_tenant: only platform administrators manage groups, rules and memberships"
+    - expression: "variables.skip || variables.kind != 'UserGroup' || variables.op != 'CREATE' || string(variables.obj.spec.name).matches('^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$')"
+      message: "invalid_name: a group name is lowercase letters, digits and hyphens, at most 63, starting and ending with a letter or digit"
+    - expression: "variables.skip || variables.kind != 'GroupMembership' || string(variables.obj.spec.group).startsWith('/')"
+      message: "invalid_name: a membership names its group by the full path, starting with /"
+    - expression: "variables.skip || variables.kind != 'UserGroup' || !(variables.op == 'CREATE' || (variables.stateChanged && variables.state == 'Absent')) || !variables.privSelf"
+      message: "privileged_group: a privileged group is not created or removed here"
+    - expression: "variables.skip || variables.kind != 'UserGroup' || !(variables.op == 'CREATE' || (variables.stateChanged && variables.state == 'Absent')) || !variables.platSelf"
+      message: "platform_group: a group of the platform is not created or removed here; its members and its rules can be managed"
+    - expression: "variables.skip || variables.kind != 'UserGroup' || !variables.mirror || !variables.privSelf"
+      message: "privileged_group: a privileged group is not changed here"
+    - expression: "variables.skip || variables.kind != 'UserGroup' || !variables.mirror || variables.privSelf"
+      message: "platform_group: a group of the installation is read-only"
+    - expression: "variables.skip || variables.kind != 'UserGroup' || variables.op != 'CREATE' || variables.parentAllowed"
+      message: "parent_not_allowed: a group is not created under this parent from this namespace"
+    - expression: "variables.skip || variables.kind != 'GroupMappingRule' || variables.op != 'CREATE' || !(variables.includeParents ? variables.privAnc : variables.privSelf)"
+      message: "privileged_group: a rule must not put people into a privileged group, the group itself or, with includeParents, one above it"
+    - expression: "variables.skip || variables.kind != 'GroupMappingRule' || variables.op != 'CREATE' || (variables.hasScope && string(variables.obj.spec.identityProvider) in variables.scopeProviders)"
+      message: "provider_not_assigned: this identity provider is not offered in this namespace"
+    - expression: "variables.skip || variables.kind != 'GroupMembership' || !variables.privSelf"
+      message: "privileged_group: nobody is added to or removed from a privileged group here"
+    - expression: "variables.skip || variables.kind != 'GroupMembership' || string(variables.obj.spec.identityProvider.realm) == {{ $gm.realm | squote }}"
+      message: "field_cannot_change: the realm of a membership is the platform's, {{ $gm.realm }}"
+    - expression: "variables.skip || variables.op != 'CREATE' || variables.state == 'Present'"
+      message: "field_cannot_change: an object is created with spec.state Present"
+    # Create only: nothing but spec.state, spec.description and the stamps' own updates change.
+    - expression: >-
+        variables.skip || variables.op != 'UPDATE' ||
+        (variables.kind == 'UserGroup' &&
+         (has(object.spec.parent) ? string(object.spec.parent) : '') == (has(oldObject.spec.parent) ? string(oldObject.spec.parent) : '') &&
+         string(object.spec.name) == string(oldObject.spec.name)) ||
+        (variables.kind == 'GroupMappingRule' &&
+         string(object.spec.group) == string(oldObject.spec.group) &&
+         string(object.spec.identityProvider) == string(oldObject.spec.identityProvider) &&
+         string(object.spec.attribute) == string(oldObject.spec.attribute) &&
+         string(object.spec.value) == string(oldObject.spec.value) &&
+         (has(object.spec.includeParents) && object.spec.includeParents == true) == (has(oldObject.spec.includeParents) && oldObject.spec.includeParents == true)) ||
+        (variables.kind == 'GroupMembership' &&
+         string(object.spec.username) == string(oldObject.spec.username) &&
+         string(object.spec.group) == string(oldObject.spec.group) &&
+         string(object.spec.identityProvider.realm) == string(oldObject.spec.identityProvider.realm))
+      message: "field_cannot_change: only spec.state (and a group's spec.description) change after creation; a rename, a move or a different rule is a new object"
+    # The stamps are the platform's only.
+    - expression: "variables.skip || (variables.op == 'CREATE' ? variables.stamp['created-by'] == variables.user : variables.stamp['created-by'] == variables.oldStamp['created-by'])"
+      message: "field_cannot_change: identity.krateo.io/created-by is stamped by the platform and never changes"
+    - expression: >-
+        variables.skip ||
+        (variables.op == 'CREATE'
+         ? (variables.stamp['state-by'] == '' && variables.stamp['state-value'] == '' && variables.stamp['state-at'] == '')
+         : variables.stateChanged
+           ? (variables.stamp['state-by'] == variables.user &&
+              variables.stamp['state-value'] == variables.state &&
+              variables.stamp['state-at'] != '')
+           : (variables.stamp['state-by'] == variables.oldStamp['state-by'] &&
+              variables.stamp['state-value'] == variables.oldStamp['state-value'] &&
+              variables.stamp['state-at'] == variables.oldStamp['state-at']))
+      message: "field_cannot_change: the identity.krateo.io/state-* stamps are set by the platform with the change of spec.state, and by nothing else"
+    - expression: "variables.skip || (variables.op == 'CREATE' ? variables.origin == '' : variables.origin == variables.oldOrigin)"
+      message: "field_cannot_change: the label identity.krateo.io/origin is set by the controller alone"
+    - expression: "variables.skip || variables.fin == variables.oldFin"
+      message: "field_cannot_change: finalizers are managed by the controller"
+---
+# The admission controller of Kyverno reads the namespace's GroupScope (get and list, nothing else) for the one source of
+# what a namespace may offer. Kyverno aggregates ClusterRoles with this label into its admission controller's role.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $name }}-group-management-kyverno
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+    rbac.kyverno.io/aggregate-to-admission-controller: "true"
+rules:
+  - apiGroups: ["identity.krateo.io"]
+    resources: ["groupscopes"]
+    verbs: ["get", "list"]
+{{- end }}

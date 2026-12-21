@@ -92,10 +92,11 @@ const (
 	// change attributes nothing.
 	AnnotationStateBy    = "identity.krateo.io/state-by"
 	AnnotationStateValue = "identity.krateo.io/state-value"
-	// AnnotationStateRequest: the uid of the admission request that changed spec.state, stamped with the person.
-	// It identifies the request exactly: a request is new only when this value is one the controller has not
-	// evaluated (status.deletion.evaluated), so an edit of the description starts nothing.
-	AnnotationStateRequest = "identity.krateo.io/state-request"
+	// AnnotationStateAt: the time of the admission request that changed spec.state, in nanoseconds (time.now() of the
+	// admission policy). It is also what identifies the request exactly, since Kyverno's request object has no uid: a
+	// request is new only when this value is one the controller has not evaluated (status.deletion.evaluated), so an
+	// edit of the description starts nothing, and the controller reads the age of the request from it.
+	AnnotationStateAt = "identity.krateo.io/state-at"
 	// AnnotationDescription: on the raw object, a copy of spec.description, so that a UserGroup re-created from
 	// the raw object has it back.
 	AnnotationDescription = "identity.krateo.io/description"
@@ -213,8 +214,8 @@ type Deletion struct {
 	// RequestedAt: when the controller first saw the request.
 	// +optional
 	RequestedAt *metav1.Time `json:"requestedAt,omitempty"`
-	// Evaluated: the request uid (AnnotationStateRequest) of the request that was evaluated.
-	// A request is evaluated once; only a new request uid, from a new change of spec.state, starts a new evaluation.
+	// Evaluated: the AnnotationStateAt stamp of the request that was evaluated.
+	// A request is evaluated once; only a new stamp, from a new change of spec.state, starts a new evaluation.
 	// +kubebuilder:validation:MaxLength=512
 	// +optional
 	Evaluated string `json:"evaluated,omitempty"`

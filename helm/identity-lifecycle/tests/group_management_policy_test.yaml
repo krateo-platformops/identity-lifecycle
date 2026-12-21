@@ -1,0 +1,143 @@
+# The admission policies of group management: not rendered while it is off; rendered cluster-scoped when on; the render
+# fails, naming the key, without what they need; and nobody is trusted that the values did not name.
+suite: groupManagement admission policies
+templates:
+  - templates/groupmanagement.yaml
+release:
+  name: il
+  namespace: krateo-system
+set:
+  groupMemberships:
+    kog:
+      configurationRef: {name: keycloak-admin, namespace: krateo-system}
+tests:
+  - it: renders nothing while off
+    asserts:
+      - hasDocuments:
+          count: 0
+  - it: renders nothing with only the block's defaults
+    set:
+      groupManagement: {enabled: false, namespace: krateo-system, realm: krateo}
+    asserts:
+      - hasDocuments:
+          count: 0
+  - it: renders the two policies and the read grant of Kyverno, cluster-scoped, when on
+    set: &on
+      groupManagement:
+        enabled: true
+        namespace: krateo-system
+        realm: krateo
+        identityProvider:
+          url: https://kc.example.com
+          clientId: il
+          clientSecretRef: {name: kc, key: secret}
+        administrators: {groups: ["/admins"]}
+    asserts:
+      - hasDocuments:
+          count: 3
+      - isKind:
+          of: MutatingPolicy
+        documentIndex: 0
+      - isKind:
+          of: ValidatingPolicy
+        documentIndex: 1
+      - isKind:
+          of: ClusterRole
+        documentIndex: 2
+      - notExists:
+          path: metadata.namespace
+        documentIndex: 0
+      - notExists:
+          path: metadata.namespace
+        documentIndex: 1
+      - equal:
+          path: spec.validationActions
+          value: [Deny]
+        documentIndex: 1
+      - equal:
+          path: spec.failurePolicy
+          value: Fail
+        documentIndex: 1
+      - equal:
+          path: rules
+          value:
+            - apiGroups: [identity.krateo.io]
+              resources: [groupscopes]
+              verbs: [get, list]
+        documentIndex: 2
+      - equal:
+          path: metadata.labels["rbac.kyverno.io/aggregate-to-admission-controller"]
+          value: "true"
+        documentIndex: 2
+  - it: trusts this controller and kube-system's two controllers by exact name, and nobody else by default
+    set: *on
+    documentIndex: 1
+    asserts:
+      - matchRegex:
+          path: spec.matchConditions[0].expression
+          pattern: 'system:serviceaccount:krateo-system:identity-lifecycle-controller'
+      - matchRegex:
+          path: spec.matchConditions[0].expression
+          pattern: 'system:serviceaccount:kube-system:generic-garbage-collector'
+      - matchRegex:
+          path: spec.matchConditions[0].expression
+          pattern: 'system:serviceaccount:kube-system:namespace-controller'
+      # no ServiceAccount is exempt in general: nothing like a startsWith over every ServiceAccount, nor all of kube-system
+      - notMatchRegex:
+          path: spec.matchConditions[0].expression
+          pattern: "startsWith\\(p\\)\\)\\s*\\|\\|\\s*\\[\\]"
+      - notMatchRegex:
+          path: spec.matchConditions[0].expression
+          pattern: 'system:serviceaccount:kube-system:"'
+      - notMatchRegex:
+          path: spec.matchConditions[0].expression
+          pattern: 'serviceaccount:"'
+  - it: a trusted ServiceAccount is a namespace and a name prefix, both
+    set:
+      groupManagement:
+        enabled: true
+        namespace: krateo-system
+        realm: krateo
+        identityProvider:
+          url: https://kc.example.com
+          clientId: il
+          clientSecretRef: {name: kc, key: secret}
+        trustedWriters:
+          serviceAccounts: [{namespace: krateo-system, namePrefix: exampleapps-v}]
+    documentIndex: 1
+    asserts:
+      - matchRegex:
+          path: spec.matchConditions[0].expression
+          pattern: 'system:serviceaccount:krateo-system:exampleapps-v"'
+  - it: fails without the platform namespace
+    set:
+      groupManagement: {enabled: true, realm: krateo}
+    asserts:
+      - failedTemplate:
+          errorPattern: "groupManagement.namespace is required"
+  - it: fails without the realm
+    set:
+      groupManagement: {enabled: true, namespace: krateo-system}
+    asserts:
+      - failedTemplate:
+          errorPattern: "groupManagement.realm is required"
+  - it: fails without the identity provider connection
+    set:
+      groupManagement: {enabled: true, namespace: krateo-system, realm: krateo}
+    asserts:
+      - failedTemplate:
+          errorPattern: "groupManagement.identityProvider"
+  - it: fails while GroupMemberships are off
+    set:
+      groupMemberships: {enabled: false}
+      groupManagement:
+        enabled: true
+        namespace: krateo-system
+        realm: krateo
+        identityProvider:
+          url: https://kc.example.com
+          clientId: il
+          clientSecretRef: {name: kc, key: secret}
+    asserts:
+      - failedTemplate:
+          errorPattern: "groupMemberships.enabled"

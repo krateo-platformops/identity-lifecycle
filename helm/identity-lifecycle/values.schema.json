@@ -374,7 +374,7 @@
               "items": {
                 "type": "string",
                 "maxLength": 1024,
-                "pattern": "^(/[^/*\\s]+)+(/\\*)?$"
+                "pattern": "^(/[^/*\\s'\"\\\\]+)+(/\\*)?$"
               }
             },
             "platform": {
@@ -383,7 +383,7 @@
               "items": {
                 "type": "string",
                 "maxLength": 1024,
-                "pattern": "^(/[^/*\\s]+)+(/\\*)?$"
+                "pattern": "^(/[^/*\\s'\"\\\\]+)+(/\\*)?$"
               }
             }
           }
