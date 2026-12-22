@@ -289,6 +289,13 @@ MKEOF
   done
   echo "$out" >&2; return 1
 }
+field() { kubectl -n "$NS" get accessrequestsubmission "$1" -o jsonpath="{.status.$2}" 2>/dev/null; }
+# attempts NAME LABEL: a refusing server is tried once and the next attempt is stored (30 s away), not every few milliseconds
+attempts() {
+  sleep 10
+  case "$(field "$1" emailAttempts)" in 1) pass "$2: one attempt in 15 seconds";; *) fail "$2: emailAttempts is '$(field "$1" emailAttempts)', want 1";; esac
+  [ -n "$(field "$1" nextEmailAttemptAt)" ] && pass "$2: the next attempt is stored ($(field "$1" nextEmailAttemptAt))" || fail "$2: no nextEmailAttemptAt"
+}
 cond() { kubectl -n "$NS" get accessrequestsubmission "$1" -o jsonpath="{.status.conditions[?(@.type==\"ConfirmationEmail\")].$2}" 2>/dev/null; }
 
 # =====================================================================================
@@ -308,6 +315,7 @@ waitFor 60 sh -c "[ \"\$(kubectl -n $NS get accessrequestsubmission $B -o jsonpa
 case "$(cond "$B" message)" in *starttls*) pass "it failed at the starttls stage";; *) fail "the failure is not at starttls: $(cond "$B" message)";; esac
 sleep 5
 expect "$(inbox b@e2e.example.invalid)" 0 "nothing reached the inbox"
+attempts "$B" "B"
 
 # =====================================================================================
 step "C. with the bundle and a host name the certificate does not carry: refused"
@@ -318,6 +326,7 @@ waitFor 60 sh -c "[ \"\$(kubectl -n $NS get accessrequestsubmission $C -o jsonpa
 case "$(cond "$C" message)" in *starttls*) pass "it failed at the starttls stage";; *) fail "the failure is not at starttls: $(cond "$C" message)";; esac
 sleep 5
 expect "$(inbox c@e2e.example.invalid)" 0 "nothing reached the inbox"
+attempts "$C" "C"
 
 # =====================================================================================
 step "D. the password appears in no log, status or event"
