@@ -419,6 +419,9 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 		wasDeactivated := cr.Status.Phase != "" && cr.Status.Phase != userlifecyclev1alpha1.PhaseActive
 		cr.Status.SessionsLoggedOutAt = nil
 		cr.Status.Phase = userlifecyclev1alpha1.PhaseActive
+		cr.Status.Conditions = slices.DeleteFunc(cr.Status.Conditions, func(c commonv1.Condition) bool {
+			return c.Type == userlifecyclev1alpha1.TypeGrantsChecked
+		})
 		cr.SetConditions(commonv1.Available().WithMessage("user is active"))
 		if cr.Status.AccountDisabledAt != nil {
 			// This UserLifecycle disabled the account: Update enables it again.
@@ -456,6 +459,7 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 	if err != nil {
 		return reconciler.ExternalObservation{}, err
 	}
+	grantsChecked := setGrantsChecked(cr, found)
 
 	disabled, err := e.gw.IsDisabled(ctx, cr.Spec.Username)
 	if err != nil {
@@ -514,8 +518,19 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 			cr.Status.DeprovisionedAt = &now
 		}
 		msg := "user fully de-provisioned"
+		if !grantsChecked {
+			// Said only as far as it was looked: the account is disabled and (with the hook) the sessions are revoked;
+			// the RoleBindings that name the user without the label were not looked for.
+			msg = "account disabled and sessions revoked"
+		}
 		if revocation == userlifecyclev1alpha1.SessionsRevocationSkipped {
+			if !grantsChecked {
+				msg = "account disabled"
+			}
 			msg += " (session revocation skipped: no identityProvider hook configured)"
+		}
+		if !grantsChecked {
+			msg += "; " + grantsNotCheckedText
 		}
 		ready := commonv1.Available()
 		if found.labelUnsafe {
@@ -989,6 +1004,30 @@ func (m userMatcher) classify(subjects []rbacv1.Subject, lbls, annotations map[s
 
 func skippedOf(kind, ns, name, uid string, annotations map[string]string) skippedMatch {
 	return skippedMatch{kind: kind, namespace: ns, name: name, uid: uid, annotation: annotations[userlifecyclev1alpha1.UsernameAnnotation]}
+}
+
+// grantsNotCheckedText is what is not looked for when spec.targetNamespaces is empty.
+var grantsNotCheckedText = fmt.Sprintf("RoleBindings that name the user without the label %s are not checked: spec.targetNamespaces is empty", userlifecyclev1alpha1.UserLabel)
+
+// setGrantsChecked writes the GrantsChecked condition from what listGrants really did, and says whether every RoleBinding
+// that names the user was looked for. With target namespaces every RoleBinding of each is listed and matched by subject or
+// label; with none, they are listed cluster-wide by the label only, unless the username is not a valid label value, when
+// all are listed and matched by subject. ClusterRoleBindings are always listed.
+func setGrantsChecked(cr *userlifecyclev1alpha1.UserLifecycle, found grants) bool {
+	cond := commonv1.Condition{Type: userlifecyclev1alpha1.TypeGrantsChecked, LastTransitionTime: metav1.Now()}
+	switch {
+	case len(cr.Spec.TargetNamespaces) > 0:
+		cond.Status, cond.Reason = metav1.ConditionTrue, userlifecyclev1alpha1.ReasonGrantsChecked
+		cond.Message = fmt.Sprintf("RoleBindings that name the user or carry the label %s were looked for in the %d target namespace(s); ClusterRoleBindings that name the user or carry the label were looked for", userlifecyclev1alpha1.UserLabel, len(cr.Spec.TargetNamespaces))
+	case found.labelUnsafe:
+		cond.Status, cond.Reason = metav1.ConditionTrue, userlifecyclev1alpha1.ReasonGrantsChecked
+		cond.Message = "the username is not a valid label value: every RoleBinding in the cluster was listed and matched by subject; ClusterRoleBindings that name the user were looked for"
+	default:
+		cond.Status, cond.Reason = metav1.ConditionFalse, userlifecyclev1alpha1.ReasonNoTargetNamespaces
+		cond.Message = grantsNotCheckedText
+	}
+	cr.SetConditions(cond)
+	return cond.Status == metav1.ConditionTrue
 }
 
 // labelUnsafeMessage explains the limit of a username neither of whose label

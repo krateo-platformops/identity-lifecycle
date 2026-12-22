@@ -184,6 +184,16 @@ ClusterRoleBindings bound by a `User` subject with that exact name are still fou
 and deleted (RoleBindings cluster-wide when `targetNamespaces` is empty, by listing
 them all and matching client-side).
 
+**What is checked.** The `GrantsChecked` condition, set on every observation of a deactivated user, says how far the
+RoleBindings were looked for. With `spec.targetNamespaces` listed it is `True`: every RoleBinding in those namespaces that
+names the user or carries the `identity.krateo.io/user` label is found, and so is every ClusterRoleBinding. With the list empty
+it is `False`, reason `NoTargetNamespaces`: RoleBindings are listed cluster-wide by the label only, so a RoleBinding that names
+the user as a subject without the label is neither found nor deleted (the exception is a username that is not a valid label
+value, where all RoleBindings are listed and matched by subject, and the condition is `True`). In that case Ready says
+"account disabled and sessions revoked" and names what was not checked, not "user fully de-provisioned"; the phase, the
+remaining grants and the audit records are unchanged. List the namespaces in which people are given access, or label every
+RoleBinding you create for a user.
+
 ## Group membership (joiner)
 
 A namespaced `GroupMembership` makes a user a direct member of an

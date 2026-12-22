@@ -102,7 +102,7 @@ ROLES=$(for r in manage-users view-users; do A "$KC/admin/realms/c4/clients/$RM/
 A -X POST "$KC/admin/realms/c4/users/$SA/role-mappings/clients/$RM" -d "$ROLES"
 A -X POST "$KC/admin/realms/c4/users" -d "{\"username\":\"mario.rossi\",\"enabled\":true,\"email\":\"mario.rossi@example.invalid\",\"emailVerified\":true,\"firstName\":\"Mario\",\"lastName\":\"Rossi\",\"credentials\":[{\"type\":\"password\",\"value\":\"$UPW\",\"temporary\":false}]}"
 A -X POST "$KC/admin/realms/c4/users" -d "{\"username\":\"luigi.verdi\",\"enabled\":true,\"email\":\"luigi.verdi@example.invalid\",\"emailVerified\":true,\"firstName\":\"Luigi\",\"lastName\":\"Verdi\",\"credentials\":[{\"type\":\"password\",\"value\":\"$UPW\",\"temporary\":false}]}"
-for u in anna.bianchi carla.neri sara.gialli; do
+for u in anna.bianchi carla.neri sara.gialli elena.riva; do
   A -X POST "$KC/admin/realms/c4/users" -d "{\"username\":\"$u\",\"enabled\":true,\"email\":\"$u@example.invalid\",\"emailVerified\":true,\"credentials\":[{\"type\":\"password\",\"value\":\"$UPW\",\"temporary\":false}]}"
 done
 # A public client that may sign users in with the password grant: the way the fixture opens a session.
@@ -123,6 +123,8 @@ kubectl create ns tenant-a >/dev/null 2>&1
 for u in mario.rossi luigi.verdi; do
   kubectl -n tenant-a create rolebinding "view-${u%%.*}" --clusterrole=view --user="$u" >/dev/null
 done
+# A RoleBinding that names a user without the identity.krateo.io/user label (elena): found only when the lifecycle lists the namespace.
+kubectl -n tenant-a create rolebinding view-elena --clusterrole=view --user=elena.riva >/dev/null
 # An identity custom resource per user, the shape a service adapter owns: matched by the
 # identity.krateo.io/user label and deleted on deactivation.
 kubectl apply -f - >/dev/null <<EOF
@@ -358,6 +360,16 @@ setstate mario-rossi Deactivated
 waitFor 60 sh -c '[ "$(kubectl get userlifecycle mario-rossi -o jsonpath={.status.phase})" = Deprovisioned ]' && pass "Deprovisioned again" || fail "phase: $(phase mario-rossi)"
 expect "$(enabled mario.rossi)" "false" "mario's account disabled again"
 expect "$(disabledAt mario-rossi | grep -c 'Z$' | tr -d ' ')" "1" "status.accountDisabledAt recorded again"
+
+step "11. A lifecycle with no targetNamespaces looks for labelled RoleBindings only, and says so"
+ul elena-riva elena.riva Deactivated | grep -v '^  targetNamespaces:' | kubectl apply -f - >/dev/null
+waitFor 120 sh -c '[ "$(kubectl get userlifecycle elena-riva -o jsonpath={.status.phase})" = Deprovisioned ]' && pass "elena-riva reached Deprovisioned (phase unchanged)" || fail "elena phase: $(phase elena-riva)"
+expect "$(enabled elena.riva)" "false" "elena's account disabled"
+expect "$(kubectl -n tenant-a get rolebinding view-elena -o name 2>/dev/null)" "rolebinding.rbac.authorization.k8s.io/view-elena" "elena's RoleBinding, which names her without the label, is still there"
+expect "$(kubectl get userlifecycle elena-riva -o jsonpath='{.status.conditions[?(@.type=="GrantsChecked")].status}/{.status.conditions[?(@.type=="GrantsChecked")].reason}')" "False/NoTargetNamespaces" "GrantsChecked is False, NoTargetNamespaces"
+ELENA_READY=$(kubectl get userlifecycle elena-riva -o jsonpath='{.status.conditions[?(@.type=="Ready")].message}')
+case "$ELENA_READY" in *"fully de-provisioned"*) fail "Ready says fully de-provisioned: $ELENA_READY" ;; *"are not checked: spec.targetNamespaces is empty"*) pass "Ready says what was not checked" ;; *) fail "Ready: $ELENA_READY" ;; esac
+expect "$(kubectl get userlifecycle mario-rossi -o jsonpath='{.status.conditions[?(@.type=="GrantsChecked")].status}')" "True" "with targetNamespaces listed (mario) GrantsChecked is True"
 
 if CTRL_LOGS="$(kubectl -n krateo-system logs deploy/identity-lifecycle-controller --all-containers --tail=-1 2>&1)" && [ -n "$CTRL_LOGS" ]; then
   expect "$(printf '%s\n' "$CTRL_LOGS" | grep -ci forbidden)" "0" "no Forbidden in the controller logs"
