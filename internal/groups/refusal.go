@@ -26,6 +26,9 @@ const (
 	CodeInvalidName      = "invalid_name"
 	CodeTooMany          = "too_many_requests"
 	CodeUnavailable      = "provider_unavailable"
+	CodeOutcomeUnknown   = "outcome_unknown"
+	CodeReserved         = "reserved_group"
+	CodeFullNames        = "full_names_needed"
 	CodeNotConfigured    = "not_configured"
 )
 
@@ -50,6 +53,9 @@ var statusOf = map[string]struct {
 	CodeInvalidName:      {422, "Invalid"},
 	CodeTooMany:          {429, "TooManyRequests"},
 	CodeUnavailable:      {503, "ServiceUnavailable"},
+	CodeOutcomeUnknown:   {503, "ServiceUnavailable"},
+	CodeReserved:         {403, "Forbidden"},
+	CodeFullNames:        {403, "Forbidden"},
 	CodeNotConfigured:    {501, "NotImplemented"},
 }
 
@@ -74,6 +80,8 @@ type Refusal struct {
 	Message string
 	// unknown: a change was sent and its outcome is not known (recorded as such).
 	unknown bool
+	// reason: the audit library's closed denial reason for this refusal (set by whoever knows why).
+	reason string
 }
 
 func (r *Refusal) Error() string { return r.Code + ": " + r.Sentence }

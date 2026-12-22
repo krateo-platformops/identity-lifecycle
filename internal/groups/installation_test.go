@@ -2,9 +2,11 @@ package groups
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	rbacv1 "k8s.io/api/rbac/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -18,7 +20,7 @@ import (
 
 func kog(kind, name string, spec map[string]any, owner bool) *unstructured.Unstructured {
 	u := &unstructured.Unstructured{Object: map[string]any{"spec": spec}}
-	u.SetGroupVersionKind(schema.GroupVersionKind{Group: "keycloak.ogen.krateo.io", Version: "v1alpha1", Kind: kind})
+	u.SetGroupVersionKind(schema.GroupVersionKind{Group: "keycloak.ogen.krateo.io", Version: "v1", Kind: kind})
 	u.SetName(name)
 	u.SetNamespace("ns1")
 	if owner {
@@ -41,12 +43,19 @@ func newClusterOn(t *testing.T, objs ...client.Object) *Cluster {
 	_ = clientgoscheme.AddToScheme(s)
 	_ = groupmembershipv1alpha1.SchemeBuilder.AddToScheme(s)
 	for _, k := range []string{kogGroupKind, kogSubGroupKind, kogMembershipKind} {
-		gvk := schema.GroupVersionKind{Group: "keycloak.ogen.krateo.io", Version: "v1alpha1", Kind: k}
+		gvk := schema.GroupVersionKind{Group: "keycloak.ogen.krateo.io", Version: "v1", Kind: k}
 		s.AddKnownTypeWithName(gvk, &unstructured.Unstructured{})
 		s.AddKnownTypeWithName(gvk.GroupVersion().WithKind(k+"List"), &unstructured.UnstructuredList{})
 	}
-	c := fake.NewClientBuilder().WithScheme(s).WithObjects(objs...).Build()
-	return &Cluster{Client: c, KOGGroup: "keycloak.ogen.krateo.io", KOGVersion: "v1alpha1"}
+	mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{{Group: "keycloak.ogen.krateo.io", Version: "v1"}})
+	for _, k := range []string{kogGroupKind, kogSubGroupKind, kogMembershipKind} {
+		mapper.Add(schema.GroupVersionKind{Group: "keycloak.ogen.krateo.io", Version: "v1", Kind: k}, meta.RESTScopeNamespace)
+	}
+	for _, gvk := range []schema.GroupVersionKind{{Group: "rbac.authorization.k8s.io", Version: "v1", Kind: "RoleBinding"}, {Group: "rbac.authorization.k8s.io", Version: "v1", Kind: "ClusterRoleBinding"}} {
+		mapper.Add(gvk, meta.RESTScopeNamespace)
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithRESTMapper(mapper).WithObjects(objs...).Build()
+	return &Cluster{Client: c, KOGGroup: "keycloak.ogen.krateo.io"}
 }
 
 func TestClusterBindings(t *testing.T) {
@@ -114,5 +123,35 @@ func TestClusterMemberships(t *testing.T) {
 	left, _ := c.Memberships(context.Background(), "/tenants", "bob")
 	if len(left) != 0 {
 		t.Fatalf("%+v", left)
+	}
+}
+
+type failingMapper struct{ meta.RESTMapper }
+
+func (failingMapper) RESTMapping(schema.GroupKind, ...string) (*meta.RESTMapping, error) {
+	return nil, errors.New("discovery failed")
+}
+
+// Nothing is declared only when the kind is not served at all; any other lookup error is an error (a 503 and nothing
+// is changed): a wrong version must never switch the protection off silently.
+func TestDeclaredDiscovery(t *testing.T) {
+	s := runtime.NewScheme()
+	_ = clientgoscheme.AddToScheme(s)
+	_ = groupmembershipv1alpha1.SchemeBuilder.AddToScheme(s)
+	empty := fake.NewClientBuilder().WithScheme(s).WithRESTMapper(meta.NewDefaultRESTMapper(nil)).Build()
+	d, err := (&Cluster{Client: empty, KOGGroup: "keycloak.ogen.krateo.io"}).Declared(context.Background())
+	if err != nil || d.HasGroup("/x") {
+		t.Fatalf("kind not served: %v", err)
+	}
+	broken := fake.NewClientBuilder().WithScheme(s).WithRESTMapper(failingMapper{meta.NewDefaultRESTMapper(nil)}).Build()
+	if _, err := (&Cluster{Client: broken, KOGGroup: "keycloak.ogen.krateo.io"}).Declared(context.Background()); err == nil {
+		t.Fatal("a discovery error was read as nothing declared")
+	}
+	r := newRig(t)
+	g := r.prov.add("/projects")
+	r.kube.fail["Declared"] = errors.New("discovery failed")
+	refused(t, r.change("DELETE", "/"+g.ID+"?people=0", ""), 503, CodeUnavailable)
+	if r.prov.byName("/projects") == nil {
+		t.Fatal("deleted")
 	}
 }

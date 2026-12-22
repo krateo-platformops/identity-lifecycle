@@ -49,13 +49,26 @@ type boundJSON struct {
 
 type canJSON struct {
 	Change bool `json:"change"`
+	// Reason is "full_names_needed" when nobody can change groups until the sign-in sends full group names.
+	Reason string `json:"reason,omitempty"`
+}
+
+// canOf is "can" for a person: all five change rights, and full names in the token where the provider has groups
+// inside groups. An error in asking is an error: the page must not say "cannot" for "do not know".
+func (s *Service) canOf(ctx context.Context, id Identity) (canJSON, error) {
+	if s.Provider.Capabilities().Nested && !fullNames(id.Groups) {
+		return canJSON{Change: false, Reason: CodeFullNames}, nil
+	}
+	ok, err := s.canChange(ctx, id)
+	return canJSON{Change: ok}, err
 }
 
 type detailJSON struct {
 	groupJSON
-	Rules   []ruleJSON  `json:"rules"`
-	BoundTo []boundJSON `json:"boundTo"`
-	Can     canJSON     `json:"can"`
+	DeclaredBy []boundJSON `json:"declaredBy,omitempty"`
+	Rules      []ruleJSON  `json:"rules"`
+	BoundTo    []boundJSON `json:"boundTo"`
+	Can        canJSON     `json:"can"`
 }
 
 type personJSON struct {
@@ -97,14 +110,26 @@ func (w *world) bindingsOf(name string) []Binding {
 	return append([]Binding(nil), w.bindings[name]...)
 }
 
+// allows: what can be done to the group at all. Protected: nothing. A reserved name (authn refuses the sign-in of
+// everybody in it): only taking people out, describing and deleting. A declared group: no describe, no delete.
 func (s *Service) allows(w *world, g Group) []string {
-	switch {
-	case s.Protected.Covers(g.Name):
+	if s.Protected.Covers(g.Name) {
 		return []string{}
-	case w.declared.HasGroup(g.Name):
-		return []string{"people", "createInside"}
 	}
-	return []string{"people", "describe", "delete", "createInside"}
+	reserved, declared := Reserved(g.Name), w.declared.HasGroup(g.Name)
+	out := []string{}
+	if reserved {
+		out = append(out, "removePeople")
+	} else {
+		out = append(out, "people")
+	}
+	if !declared {
+		out = append(out, "describe", "delete")
+	}
+	if !reserved {
+		out = append(out, "createInside")
+	}
+	return out
 }
 
 func (s *Service) shape(w *world, g Group) groupJSON {
@@ -144,7 +169,7 @@ func (s *Service) list(w http.ResponseWriter, c *call) *Refusal {
 	if err != nil {
 		return s.unavailable(err, "the groups")
 	}
-	can, err := s.canChange(c.ctx, c.id)
+	can, err := s.canOf(c.ctx, c.id)
 	if err != nil {
 		return s.unavailable(err, "your rights")
 	}
@@ -167,9 +192,9 @@ func (s *Service) list(w http.ResponseWriter, c *call) *Refusal {
 	}
 	caps := s.Provider.Capabilities()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"items": items, "next": next, "can": canJSON{Change: can},
+		"items": items, "next": next, "can": can,
 		"effectiveWithinSeconds": s.Settings.EffectiveWithinSeconds,
-		"top":                    map[string]bool{"create": can},
+		"top":                    map[string]bool{"create": can.Change},
 		"nested":                 caps.Nested,
 		"nameRule":               s.Names.String(),
 	})
@@ -206,11 +231,14 @@ func (s *Service) detail(w http.ResponseWriter, c *call) *Refusal {
 	if err != nil {
 		return s.unavailable(err, "the sign-in rules")
 	}
-	can, err := s.canChange(c.ctx, c.id)
+	can, err := s.canOf(c.ctx, c.id)
 	if err != nil {
 		return s.unavailable(err, "your rights")
 	}
-	d := detailJSON{groupJSON: s.shape(wd, g), Rules: []ruleJSON{}, BoundTo: []boundJSON{}, Can: canJSON{Change: can}}
+	d := detailJSON{groupJSON: s.shape(wd, g), Rules: []ruleJSON{}, BoundTo: []boundJSON{}, Can: can}
+	for _, o := range wd.declared.GroupBy(g.Name) {
+		d.DeclaredBy = append(d.DeclaredBy, boundJSON{Kind: o.Kind, Name: o.Name, Namespace: o.Namespace})
+	}
 	d.People, d.PeopleMore = s.count(c.ctx, g.ID, CountCap)
 	for _, r := range rules {
 		if r.Group == g.Name {
@@ -313,6 +341,32 @@ func (s *Service) people(w http.ResponseWriter, c *call) *Refusal {
 
 // ---- changes ----
 
+// declaredRefusal: 403 from_installation_settings, naming the objects that declare it ("declared by KeycloakGroup
+// ns/name"): the owner may be a tenant's chart, not the installation. causes[]: reason = the kind, field = namespace/name.
+func declaredRefusal(what string, by []Object, name string) *Refusal {
+	names := make([]string, len(by))
+	causes := make([]Cause, len(by))
+	for i, o := range by {
+		names[i] = o.String()
+		causes[i] = Cause{Reason: o.Kind, Field: o.Field(), Message: "declares " + what}
+	}
+	who := "the cluster"
+	if len(by) > 0 {
+		who = strings.Join(names, " and ")
+	}
+	x := refuse(CodeFromSettings, "%s is declared by %s: change it there", what, who)
+	x.Name, x.Causes = name, causes
+	return x
+}
+
+// reservedRefusal: 403 reserved_group. authn refuses the whole sign-in of everybody in a group whose name has a
+// part starting with krateo: or system:, so only taking people out is possible there.
+func reservedRefusal(name, what string) *Refusal {
+	x := refuse(CodeReserved, "%s has a reserved name (a part starts with krateo: or system:): authn refuses the sign-in of everybody in it, so %s", name, what)
+	x.Name = name
+	return x
+}
+
 // guard: the checks every change on an existing group shares, in the contract's order, after input:
 // protected, from the installation's settings.
 func (s *Service) guard(g Group, wd *world, what string, inSettingsRefused bool) *Refusal {
@@ -322,9 +376,7 @@ func (s *Service) guard(g Group, wd *world, what string, inSettingsRefused bool)
 		return x
 	}
 	if inSettingsRefused && wd.declared.HasGroup(g.Name) {
-		x := refuse(CodeFromSettings, "%s is declared by the installation's settings: %s there", g.Name, what)
-		x.Name = g.Name
-		return x
+		return declaredRefusal(g.Name, wd.declared.GroupBy(g.Name), g.Name)
 	}
 	return nil
 }
@@ -345,7 +397,7 @@ func (s *Service) create(c *call) (*plan, *Refusal) {
 	if !DescriptionOK(in.Description) {
 		return nil, refuse(CodeBadRequest, "a description has at most %d characters", MaxDescription)
 	}
-	if !s.Names.Valid(in.Name) {
+	if !s.Names.Valid(in.Name) || Reserved(in.Name) {
 		return nil, refuse(CodeInvalidName, "a name is lower-case letters, digits and dashes (%s)", s.Names.String())
 	}
 	parent := Group{}
@@ -371,14 +423,15 @@ func (s *Service) create(c *call) (*plan, *Refusal) {
 		x.Name = full
 		return nil, x
 	}
+	if parent.Name != "" && Reserved(parent.Name) {
+		return nil, reservedRefusal(parent.Name, "nothing can be created inside it")
+	}
 	wd, ref := s.readWorld(c.ctx)
 	if ref != nil {
 		return nil, ref
 	}
 	if wd.declared.HasGroup(full) {
-		x := refuse(CodeFromSettings, "%s is declared by the installation's settings: create it there", full)
-		x.Name = full
-		return nil, x
+		return nil, declaredRefusal(full, wd.declared.GroupBy(full), full)
 	}
 	return &plan{group: full, exec: func(ctx context.Context) (int, any, error) {
 		g, err := s.Provider.CreateGroup(ctx, parent.ID, parent.Name, in.Name, in.Description)
@@ -582,6 +635,9 @@ func (s *Service) addPerson(c *call) (*plan, *Refusal) {
 	if ref := s.guard(g, wd, "", false); ref != nil {
 		return nil, ref
 	}
+	if Reserved(g.Name) {
+		return nil, reservedRefusal(g.Name, "nobody can be added to it; people can only be taken out")
+	}
 	p, err := s.Provider.FindPerson(c.ctx, in.Username)
 	if err != nil {
 		if isErr(err, ErrPersonNotFound) {
@@ -635,9 +691,7 @@ func (s *Service) removePerson(c *call) (*plan, *Refusal) {
 		return nil, s.unavailable(err, "the person")
 	}
 	if wd.declared.HasMembership(g.Name, p.Username) {
-		x := refuse(CodeFromSettings, "this membership is declared by the installation's settings: remove it there")
-		x.Name = g.Name
-		return nil, x
+		return nil, declaredRefusal("this membership of "+g.Name, wd.declared.MembershipBy(g.Name, p.Username), g.Name)
 	}
 	objs, err := s.Cluster.Memberships(c.ctx, g.Name, p.Username)
 	if err != nil {

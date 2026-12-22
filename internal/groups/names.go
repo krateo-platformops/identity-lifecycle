@@ -143,3 +143,17 @@ var idRe = regexp.MustCompile(`^[A-Za-z0-9-]{1,64}$`)
 // ValidID: what a group or person id looks like (Keycloak's are UUIDs). Anything else never reaches the provider:
 // an id goes into the provider's URL, where "..", "count" or an encoded slash would name another resource.
 func ValidID(id string) bool { return idRe.MatchString(id) }
+
+// Reserved reports whether any part of the full name starts with "krateo:" or "system:" (any case). authn refuses
+// the whole sign-in of everybody who is in such a group, so nobody may be added to one here, and none may be
+// created inside one: a person can only be taken out, so that a person locked out can be repaired. Hard-coded:
+// it is what authn does, not a setting.
+func Reserved(name string) bool {
+	for _, seg := range strings.Split(name, "/") {
+		l := strings.ToLower(seg)
+		if strings.HasPrefix(l, "krateo:") || strings.HasPrefix(l, "system:") {
+			return true
+		}
+	}
+	return false
+}

@@ -35,36 +35,72 @@ func (b Binding) Field() string {
 	return b.Namespace + "/" + b.Name
 }
 
-// Declared is what the installation's settings declare, and would put back: groups of keycloak-config-kog,
-// and memberships (a KOG membership nothing else owns, or a GroupMembership that carries Helm ownership).
+// An Object is an object on the cluster that declares a group or a membership.
+type Object struct {
+	Kind      string
+	Namespace string
+	Name      string
+}
+
+// String is "Kind namespace/name".
+func (o Object) String() string { return o.Kind + " " + o.Field() }
+
+// Field is "namespace/name".
+func (o Object) Field() string {
+	if o.Namespace == "" {
+		return o.Name
+	}
+	return o.Namespace + "/" + o.Name
+}
+
+// Declared is what objects on the cluster declare and would put back: groups of keycloak-config-kog (the
+// installation's settings, a tenant platform's chart, another blueprint: whoever made them), and memberships (a KOG
+// membership nothing else owns, or a GroupMembership that carries Helm ownership). It remembers WHICH objects.
 type Declared struct {
-	groups      map[string]bool
-	memberships map[string]bool
+	groups      map[string][]Object
+	memberships map[string][]Object
 	gms         []*groupmembershipv1alpha1.GroupMembership // Helm-owned, matched by group at query time
 }
 
 // NewDeclared builds a Declared; for tests and for the cluster reader.
 func NewDeclared() *Declared {
-	return &Declared{groups: map[string]bool{}, memberships: map[string]bool{}}
+	return &Declared{groups: map[string][]Object{}, memberships: map[string][]Object{}}
 }
 
-// AddGroup declares a group by its full name.
-func (d *Declared) AddGroup(name string) { d.groups[name] = true }
+// AddGroup declares a group by its full name, by the objects given (none: a declaration of no known object).
+func (d *Declared) AddGroup(name string, by ...Object) {
+	d.groups[name] = append(d.groups[name], by...)
+}
 
 // AddMembership declares that username is a member of the group.
-func (d *Declared) AddMembership(group, username string) {
-	d.memberships[group+"\x00"+strings.ToLower(username)] = true
+func (d *Declared) AddMembership(group, username string, by ...Object) {
+	k := group + "\x00" + strings.ToLower(username)
+	d.memberships[k] = append(d.memberships[k], by...)
 }
 
-// HasGroup reports whether the settings declare the group.
-func (d *Declared) HasGroup(name string) bool { return d != nil && d.groups[name] }
+// HasGroup reports whether the cluster declares the group.
+func (d *Declared) HasGroup(name string) bool {
+	if d == nil {
+		return false
+	}
+	_, ok := d.groups[name]
+	return ok
+}
 
-// HasMembership reports whether the settings declare the membership.
+// GroupBy: the objects that declare the group, sorted.
+func (d *Declared) GroupBy(name string) []Object {
+	if d == nil {
+		return nil
+	}
+	return sortedObjects(d.groups[name])
+}
+
+// HasMembership reports whether the cluster declares the membership.
 func (d *Declared) HasMembership(group, username string) bool {
 	if d == nil {
 		return false
 	}
-	if d.memberships[group+"\x00"+strings.ToLower(username)] {
+	if _, ok := d.memberships[group+"\x00"+strings.ToLower(username)]; ok {
 		return true
 	}
 	for _, g := range d.gms {
@@ -73,6 +109,31 @@ func (d *Declared) HasMembership(group, username string) bool {
 		}
 	}
 	return false
+}
+
+// MembershipBy: the objects that declare the membership, sorted.
+func (d *Declared) MembershipBy(group, username string) []Object {
+	if d == nil {
+		return nil
+	}
+	out := append([]Object(nil), d.memberships[group+"\x00"+strings.ToLower(username)]...)
+	for _, g := range d.gms {
+		if gmGroupIs(g, group) && strings.EqualFold(g.Spec.Username, username) {
+			out = append(out, Object{Kind: groupmembershipv1alpha1.GroupMembershipKind, Namespace: g.Namespace, Name: g.Name})
+		}
+	}
+	return sortedObjects(out)
+}
+
+func sortedObjects(in []Object) []Object {
+	out := append([]Object(nil), in...)
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Kind != out[j].Kind {
+			return out[i].Kind < out[j].Kind
+		}
+		return out[i].Field() < out[j].Field()
+	})
+	return out
 }
 
 // A MembershipObject is a GroupMembership that asks for a person's membership of a group.
@@ -106,9 +167,9 @@ const (
 type Cluster struct {
 	// Client reads without a cache: an answer that is minutes old is not good enough before a delete.
 	Client client.Client
-	// KOGGroup and KOGVersion: the API group and version keycloak-config-kog serves its kinds in.
-	KOGGroup   string
-	KOGVersion string
+	// KOGGroup: the API group keycloak-config-kog serves its kinds in. The VERSION is looked up through the REST
+	// mapper (whatever the cluster serves), never configured: a wrong version would switch this protection off.
+	KOGGroup string
 	// Realm is the service's realm: an object of another realm is not this realm's (a second realm has its own
 	// groups, declared and not). A KOG object that names no realm counts as this one's.
 	Realm string
@@ -147,16 +208,29 @@ func (c *Cluster) Bindings(ctx context.Context) (map[string][]Binding, error) {
 	return out, nil
 }
 
+// listKOG lists the objects of a kind of keycloak-config-kog in every namespace, in the version the cluster serves.
+// Only when the kind is not served at all is nothing declared; any other discovery or list error is an error.
 func (c *Cluster) listKOG(ctx context.Context, kind string) ([]unstructured.Unstructured, error) {
+	m, err := c.Client.RESTMapper().RESTMapping(schema.GroupKind{Group: c.KOGGroup, Kind: kind})
+	if err != nil {
+		if meta.IsNoMatchError(err) {
+			return nil, nil // keycloak-config-kog does not serve this kind here: it declares nothing
+		}
+		return nil, fmt.Errorf("cannot look up %s: %w", kind, err)
+	}
 	l := &unstructured.UnstructuredList{}
-	l.SetGroupVersionKind(schema.GroupVersionKind{Group: c.KOGGroup, Version: c.KOGVersion, Kind: kind + "List"})
+	l.SetGroupVersionKind(m.GroupVersionKind.GroupVersion().WithKind(kind + "List"))
 	if err := c.Client.List(ctx, l); err != nil {
 		if meta.IsNoMatchError(err) {
-			return nil, nil // keycloak-config-kog is not installed here: it declares nothing
+			return nil, nil
 		}
 		return nil, fmt.Errorf("cannot list %s: %w", kind, err)
 	}
 	return l.Items, nil
+}
+
+func objectOf(kind string, u *unstructured.Unstructured) Object {
+	return Object{Kind: kind, Namespace: u.GetNamespace(), Name: u.GetName()}
 }
 
 func str(u *unstructured.Unstructured, fields ...string) string {
@@ -218,7 +292,7 @@ func (c *Cluster) Declared(ctx context.Context) (*Declared, error) {
 			if n[0] != '/' {
 				n = "/" + n
 			}
-			d.AddGroup(n)
+			d.AddGroup(n, objectOf(kogGroupKind, &gs[i]))
 		}
 	}
 	subs, err := c.listKOG(ctx, kogSubGroupKind)
@@ -231,7 +305,7 @@ func (c *Cluster) Declared(ctx context.Context) (*Declared, error) {
 		}
 		parent, n := str(&subs[i], "spec", "parent"), str(&subs[i], "spec", "name")
 		if parent != "" && n != "" {
-			d.AddGroup(Join(parent, n))
+			d.AddGroup(Join(parent, n), objectOf(kogSubGroupKind, &subs[i]))
 		}
 	}
 	ms, err := c.listKOG(ctx, kogMembershipKind)
@@ -243,7 +317,7 @@ func (c *Cluster) Declared(ctx context.Context) (*Declared, error) {
 			continue // the GroupMembership decides (below), or another realm's
 		}
 		if g, u := str(&ms[i], "spec", "group"), str(&ms[i], "spec", "username"); g != "" && u != "" {
-			d.AddMembership(g, u)
+			d.AddMembership(g, u, objectOf(kogMembershipKind, &ms[i]))
 		}
 	}
 	var gms groupmembershipv1alpha1.GroupMembershipList

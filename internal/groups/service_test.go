@@ -91,7 +91,7 @@ func TestTokens(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if freshSecondFactor(id, "krateo:loa:2", now) {
+		if freshSecondFactor(id, now) {
 			t.Fatal("an auth_time an hour old counts as fresh")
 		}
 	})
@@ -138,7 +138,7 @@ func TestFreshSecondFactor(t *testing.T) {
 		"no group":                {id("x", time.Minute), false},
 		"no auth_time":            {Identity{Username: "alice", Groups: []string{"krateo:loa:2"}}, false},
 	} {
-		if got := freshSecondFactor(tc.id, "krateo:loa:2", now); got != tc.want {
+		if got := freshSecondFactor(tc.id, now); got != tc.want {
 			t.Errorf("%s: got %v", name, got)
 		}
 	}
@@ -221,7 +221,7 @@ func TestRefusal_not_an_administrator(t *testing.T) {
 	t.Run("the rights check is asked with the token's username and groups", func(t *testing.T) {
 		r := newRig(t)
 		r.get("")
-		if len(r.auth.asks) == 0 || r.auth.asks[0].Username != "alice" || r.auth.asks[0].Groups[0] != "example-admins" {
+		if len(r.auth.asks) == 0 || r.auth.asks[0].Username != "alice" || r.auth.asks[0].Groups[0] != "/example-admins" {
 			t.Fatalf("%+v", r.auth.asks)
 		}
 	})
@@ -240,9 +240,9 @@ func TestRefusal_second_factor_needed(t *testing.T) {
 		return r.iss.token(t, o)
 	}
 	for name, tok := range map[string]string{
-		"no second-factor group":   mk(jwtutil.CreateTokenOptions{Groups: []string{"example-admins"}, AuthTime: time.Now()}),
-		"group, auth_time too old": mk(jwtutil.CreateTokenOptions{Groups: []string{"krateo:loa:2"}, AuthTime: time.Now().Add(-10 * time.Minute)}),
-		"group, no auth_time":      mk(jwtutil.CreateTokenOptions{Groups: []string{"krateo:loa:2"}}),
+		"no second-factor group":   mk(jwtutil.CreateTokenOptions{Groups: []string{"/example-admins"}, AuthTime: time.Now()}),
+		"group, auth_time too old": mk(jwtutil.CreateTokenOptions{Groups: []string{"/example-admins", "krateo:loa:2"}, AuthTime: time.Now().Add(-10 * time.Minute)}),
+		"group, no auth_time":      mk(jwtutil.CreateTokenOptions{Groups: []string{"/example-admins", "krateo:loa:2"}}),
 	} {
 		t.Run(name, func(t *testing.T) {
 			m := refused(t, r.do("DELETE", "/g1?people=0", "", tok, testOrigin), 403, CodeSecondFactor)

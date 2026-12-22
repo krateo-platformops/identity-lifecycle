@@ -272,7 +272,6 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "group": {"type": "string", "minLength": 1, "maxLength": 253},
             "acr": {"type": "string", "minLength": 1, "maxLength": 63, "pattern": "^[A-Za-z0-9._:-]+$"}
           }
         },

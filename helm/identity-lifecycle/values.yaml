@@ -535,8 +535,8 @@ groups:
     # authn's JWKS. Empty: http://authn.<release namespace>.svc.cluster.local:8082/.well-known/jwks.json
     jwksUrl: ""
   secondFactor:
-    # The group authn adds to a token after a second factor, and the assurance level the step-up asks for.
-    group: krateo:loa:2
+    # The assurance level the step-up marker asks for. (The group authn adds after a second factor, krateo:loa:2,
+    # and the 5 minutes are constants of the service, not settings.)
     acr: gold
   limits:
     # Per person.
@@ -546,6 +546,13 @@ groups:
     countTimeout: 3s
   # The Keycloak client of this service: roles manage-users and view-identity-providers of realm-management,
   # and the default client scope kc-admin-api. Its secret is a Secret in the release namespace, MOUNTED.
+  # The realm chart (krateo-keycloak-realm) can make it: its defaults are clientId identity-lifecycle-groups and
+  # the Secret identity-lifecycle-groups-idp, key clientSecret. The defaults here stay empty on purpose.
+  #
+  # FULL GROUP NAMES: with a provider that has groups inside groups (Keycloak) a change needs a token whose groups
+  # are full paths ("/admins"), none bare ("admins"): otherwise a new /team/admins would count as "admins" in a role
+  # binding. Set the realm chart's groupsFullPath: true (the groups mapper's full.path) and write the role bindings
+  # with the full paths. Without it every change is refused with full_names_needed and the page says so.
   keycloak:
     url: ""
     realm: ""

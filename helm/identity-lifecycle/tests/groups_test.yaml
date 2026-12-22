@@ -113,16 +113,16 @@ tests:
           content:
             name: IDENTITY_LIFECYCLE_GROUPS_TOKEN_JWKS_URL
             value: http://authn.krateo-system.svc.cluster.local:8082/.well-known/jwks.json
-      - contains:
-          path: spec.template.spec.containers[0].env
-          content:
-            name: IDENTITY_LIFECYCLE_GROUPS_SECOND_FACTOR_GROUP
-            value: krateo:loa:2
-      - contains:
+      - notContains:
           path: spec.template.spec.containers[0].env
           content:
             name: IDENTITY_LIFECYCLE_GROUPS_KOG_VERSION
             value: v1
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_GROUPS_SECOND_FACTOR_GROUP
+            value: krateo:loa:2
       - equal:
           path: spec.template.spec.volumes[0].secret.secretName
           value: groups-idp
@@ -307,3 +307,12 @@ tests:
             name: IDENTITY_LIFECYCLE_GROUPS_IDP_INSECURE
             value: "false"
         documentIndex: 3
+
+  - it: the second-factor group is not a setting any more
+    set:
+      groups:
+        secondFactor:
+          group: krateo:loa:3
+    asserts:
+      - failedTemplate:
+          errorPattern: group

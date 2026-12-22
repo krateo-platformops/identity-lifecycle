@@ -51,8 +51,53 @@ type Entry struct {
 	Status int
 	// Method and Path are the request's, the path without its query: url.path of the record.
 	Method, Path string
+	// Reason is the audit library's closed denial reason of a refusal (see reasonOf); "" when none applies.
+	Reason string
 	// Unknown: the change was sent and its outcome is not known.
 	Unknown bool
+}
+
+// The denial reasons of the audit library (from v0.25.0 the library declares them all; until then they live here and
+// the body of a refusal carries the code).
+const (
+	ReasonGroupProtected    = "group_protected"
+	ReasonGroupDeclared     = "group_declared"
+	ReasonGroupInUse        = "group_in_use"
+	ReasonGroupChanged      = "group_changed"
+	ReasonGroupTooLarge     = "group_too_large"
+	ReasonGroupNamesNotFull = "group_names_not_full"
+	ReasonNotAdministrator  = "not_administrator"
+	ReasonHumanRequired     = "human_required"
+	ReasonStepUpRequired    = "step_up_required"
+	ReasonOriginNotAllowed  = "origin_not_allowed"
+)
+
+// reasonOf is the denial reason of a refusal.
+func reasonOf(r *Refusal) string {
+	if r.reason != "" {
+		return r.reason
+	}
+	switch r.Code {
+	case CodeProtected, CodeReserved:
+		return ReasonGroupProtected
+	case CodeFromSettings:
+		return ReasonGroupDeclared
+	case CodeInUse:
+		return ReasonGroupInUse
+	case CodePeopleChanged:
+		return ReasonGroupChanged
+	case CodeTooManyPeople:
+		return ReasonGroupTooLarge
+	case CodeFullNames:
+		return ReasonGroupNamesNotFull
+	case CodeNotAdministrator:
+		return ReasonNotAdministrator
+	case CodeSecondFactor:
+		return ReasonStepUpRequired
+	case CodeWrongOrigin:
+		return ReasonOriginNotAllowed
+	}
+	return ""
 }
 
 // A Recorder hands records to the audit trail. Record returns an error when the sink did not take the record.
@@ -79,7 +124,7 @@ func (r EmitterRecorder) Record(ctx context.Context, e Entry) error {
 	ev := audit.Event{
 		UserName:     e.Actor.Username,
 		UserRoles:    e.Actor.Groups,
-		ActorClass:   audit.ClassHuman,
+		ActorClass:   audit.Class(e.Actor.Class),
 		Action:       e.Action,
 		Verb:         verbOf(e.Action, e.Method),
 		HTTPMethod:   e.Method,
@@ -88,6 +133,13 @@ func (r EmitterRecorder) Record(ctx context.Context, e Entry) error {
 		// The object the record is about: the group, in the API group the rights are named in (no object
 		// stands behind it in Kubernetes; the name is the group's full name).
 		Group: RightsGroup, Version: "v1", Resource: "groups", Kind: "Group", ObjectName: e.Group,
+	}
+	if e.Actor.OnBehalfOf != "" && len(e.Actor.Delegation) > 0 {
+		// A delegated token: the actor is the outermost one, the signed chain and the person always together.
+		ev.OnBehalfOf = e.Actor.OnBehalfOf
+		for _, l := range e.Actor.Delegation {
+			ev.Delegation = append(ev.Delegation, audit.Link{Class: audit.Class(l.Class), Subject: l.Subject})
+		}
 	}
 	if e.Action == ActionJoin || e.Action == ActionLeave {
 		ev.Subresource = "people"

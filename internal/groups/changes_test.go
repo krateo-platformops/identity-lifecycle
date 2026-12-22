@@ -3,6 +3,8 @@ package groups
 import (
 	"errors"
 	"fmt"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"strings"
 	"testing"
 )
@@ -357,7 +359,7 @@ func TestRemovingAPersonEndsTheirAccessRequestMembership(t *testing.T) {
 	t.Run("the object that cannot be ended stops the removal", func(t *testing.T) {
 		r.prov.join(g, bob)
 		r.kube.memberships = []MembershipObject{{Namespace: "ns1", Name: "req-join"}}
-		r.kube.fail["End"] = errors.New("denied")
+		r.kube.fail["End"] = apierrors.NewForbidden(schema.GroupResource{Resource: "groupmemberships"}, "x", errors.New("denied"))
 		refused(t, r.change("DELETE", "/"+g.ID+"/people/"+bob.ID, ""), 503, CodeUnavailable)
 		if !r.prov.members[g.ID][bob.ID] {
 			t.Fatal("removed although the object stayed")

@@ -20,8 +20,6 @@ type Settings struct {
 	Prefix string
 	// Origin is the portal's address; a change must carry exactly it as its Origin header.
 	Origin string
-	// SecondFactorGroup is the group authn adds to a token after a second factor.
-	SecondFactorGroup string
 	// ACR is the assurance level the step-up marker asks for.
 	ACR string
 	// EffectiveWithinSeconds is how long a change may take to reach a person's token (authn's token lifetime).
@@ -30,6 +28,8 @@ type Settings struct {
 	ReadsPerMinute, ChangesPerMinute int
 	// CountTimeout bounds one count of people; a count that takes longer is left out of the answer.
 	CountTimeout time.Duration
+	// RateLogWindow is how often the refused requests of one person are summed in one log line; 0 is a minute.
+	RateLogWindow time.Duration
 }
 
 // Service is the groups service.
@@ -48,6 +48,9 @@ type Service struct {
 	once   sync.Once
 	reads  *limiter
 	writes *limiter
+
+	rateMu  sync.Mutex
+	refused map[string]*int // refused requests per person in the current window
 }
 
 func (s *Service) init() {
@@ -115,10 +118,19 @@ func (s *Service) authenticate(r *http.Request, change bool) (Identity, *Refusal
 		ref.RetryAfter = 5
 		return Identity{}, ref
 	default:
+		var ref *Refusal
 		if change {
-			return id, refuse(CodeNotSignedIn, "this token cannot change groups; sign in again and confirm with a second factor")
+			ref = refuse(CodeNotSignedIn, "this token cannot change groups; sign in again and confirm with a second factor")
+		} else {
+			ref = refuse(CodeNotSignedIn, "sign in again")
 		}
-		return id, refuse(CodeNotSignedIn, "sign in again")
+		switch {
+		case errors.Is(err, ErrNotHuman):
+			ref.reason = ReasonHumanRequired // a service's or an agent's token
+		case errors.Is(err, ErrNotForUs):
+			ref.reason = ReasonStepUpRequired // a person's token that was not made for this service
+		}
+		return id, ref
 	}
 }
 
@@ -130,8 +142,14 @@ func (s *Service) unavailable(err error, what string) *Refusal {
 }
 
 func (s *Service) refusal(w http.ResponseWriter, r *http.Request, id Identity, action, group string, ref *Refusal) {
+	if ref.Code == CodeTooMany {
+		// No audit record: a flood must not become a flood of records. One counted log line per person and window.
+		s.countRefused(id.Username)
+		ref.write(w)
+		return
+	}
 	if s.Recorder != nil && id.Username != "" {
-		e := Entry{Actor: id, Action: action, Group: group, Phase: PhaseRefused, Code: ref.Code, Status: ref.HTTP(), Method: r.Method, Path: r.URL.Path}
+		e := Entry{Actor: id, Action: action, Group: group, Phase: PhaseRefused, Code: ref.Code, Reason: reasonOf(ref), Status: ref.HTTP(), Method: r.Method, Path: r.URL.Path}
 		if err := s.Recorder.Record(r.Context(), e); err != nil {
 			s.Log.Error("groups: a refusal could not be recorded", "code", ref.Code)
 		}
@@ -222,6 +240,10 @@ func (s *Service) mutate(action string, h func(c *call) (*plan, *Refusal)) http.
 			s.refusal(w, r, id, action, "", x)
 			return
 		}
+		if s.Provider.Capabilities().Nested && !fullNames(id.Groups) {
+			s.refusal(w, r, id, action, "", refuse(CodeFullNames, "the sign-in must send full group names (\"/admins\", not \"admins\")"))
+			return
+		}
 		for _, right := range rightsOf(action) {
 			ok, err := s.Auth.Allowed(r.Context(), id, right)
 			if err != nil {
@@ -233,7 +255,7 @@ func (s *Service) mutate(action string, h func(c *call) (*plan, *Refusal)) http.
 				return
 			}
 		}
-		if !freshSecondFactor(id, s.Settings.SecondFactorGroup, s.Now()) {
+		if !freshSecondFactor(id, s.Now()) {
 			x := refuse(CodeSecondFactor, "a fresh second factor is needed")
 			x.Message = secondFactorMarker(s.Settings.ACR)
 			s.refusal(w, r, id, action, "", x)
@@ -308,8 +330,8 @@ func (s *Service) execRefusal(err error, group string) *Refusal {
 	default:
 		// The change was sent and no clear answer came: it may have been made. "Nothing was changed" is not true.
 		s.Log.Warn("groups: a change was sent and its outcome is unknown", "error", err.Error())
-		ref = refuse(CodeUnavailable, "the identity provider did not answer clearly: the change may or may not have been made; read the group again before trying")
-		ref.RetryAfter = 5
+		// No Retry-After: "try again in 5 seconds" is wrong advice when nobody knows whether it was made.
+		ref = refuse(CodeOutcomeUnknown, "the identity provider did not answer clearly: the change may or may not have been made; read the group again before trying")
 		ref.Causes = []Cause{{Reason: "OutcomeUnknown", Message: "the outcome of the change is unknown"}}
 		ref.unknown = true
 	}
@@ -389,4 +411,30 @@ func isErr(err, target error) bool { return errors.Is(err, target) }
 // audit records join the trace of the click. Inbound baggage is ignored on purpose.
 func traced(r *http.Request) context.Context {
 	return propagation.TraceContext{}.Extract(r.Context(), propagation.HeaderCarrier(r.Header))
+}
+
+// countRefused sums the 429s of one person: the first of a window starts it, and when it ends one line says how many.
+func (s *Service) countRefused(user string) {
+	s.rateMu.Lock()
+	defer s.rateMu.Unlock()
+	if s.refused == nil {
+		s.refused = map[string]*int{}
+	}
+	if n := s.refused[user]; n != nil {
+		*n++
+		return
+	}
+	n := 1
+	s.refused[user] = &n
+	win := s.Settings.RateLogWindow
+	if win <= 0 {
+		win = time.Minute
+	}
+	time.AfterFunc(win, func() {
+		s.rateMu.Lock()
+		c := *s.refused[user]
+		delete(s.refused, user)
+		s.rateMu.Unlock()
+		s.Log.Warn("groups: requests refused for too many requests", "username", user, "refused", c, "window", win.String())
+	})
 }

@@ -105,7 +105,11 @@ func TestUnclearOutcomeIsSaidSo(t *testing.T) {
 	r := newRig(t)
 	g := r.prov.add("/projects")
 	r.prov.fail["SetDescription"] = fmt.Errorf("%w: %w: reset", ErrUnavailable, ErrOutcomeUnknown)
-	m := refused(t, r.change("PATCH", "/"+g.ID, `{"description":"d"}`), 503, CodeUnavailable)
+	w := r.change("PATCH", "/"+g.ID, `{"description":"d"}`)
+	m := refused(t, w, 503, CodeOutcomeUnknown)
+	if w.Header().Get("Retry-After") != "" {
+		t.Fatal("outcome_unknown carries Retry-After: nobody knows that trying again in 5 seconds is right")
+	}
 	cs := causesOf(m)
 	if len(cs) == 0 || cs[0]["reason"] != "OutcomeUnknown" {
 		t.Fatalf("%v", m)
@@ -241,7 +245,7 @@ func TestHalfDoneRemovalIsRetryable(t *testing.T) {
 	r.prov.join(g, p)
 	r.kube.memberships = []MembershipObject{{Name: "req-join", Namespace: "ns1"}}
 	r.prov.fail["RemovePerson"] = fmt.Errorf("%w: PUT answered 500", ErrUnavailable)
-	refused(t, r.change("DELETE", "/"+g.ID+"/people/"+p.ID, ""), 503, CodeUnavailable)
+	unknownBody(t, r.change("DELETE", "/"+g.ID+"/people/"+p.ID, ""))
 	if len(r.kube.memberships) != 0 {
 		t.Fatal("the object was not ended")
 	}
@@ -273,7 +277,10 @@ func lastEntry(r *rig) Entry { return r.rec.entries[len(r.rec.entries)-1] }
 
 func unknownBody(t *testing.T, w resp) {
 	t.Helper()
-	m := refused(t, w, 503, CodeUnavailable)
+	m := refused(t, w, 503, CodeOutcomeUnknown)
+	if w.Header().Get("Retry-After") != "" {
+		t.Fatal("Retry-After on outcome_unknown")
+	}
 	if cs := causesOf(m); len(cs) == 0 || cs[0]["reason"] != "OutcomeUnknown" {
 		t.Fatalf("not OutcomeUnknown: %v", m)
 	}

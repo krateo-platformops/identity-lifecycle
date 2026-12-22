@@ -128,8 +128,6 @@ spec:
               value: {{ .token.audience | quote }}
             - name: IDENTITY_LIFECYCLE_GROUPS_TOKEN_JWKS_URL
               value: {{ .token.jwksUrl | default (printf "http://authn.%s.svc.cluster.local:8082/.well-known/jwks.json" $.Release.Namespace) | quote }}
-            - name: IDENTITY_LIFECYCLE_GROUPS_SECOND_FACTOR_GROUP
-              value: {{ .secondFactor.group | quote }}
             - name: IDENTITY_LIFECYCLE_GROUPS_STEP_UP_ACR
               value: {{ .secondFactor.acr | quote }}
             - name: IDENTITY_LIFECYCLE_GROUPS_EFFECTIVE_WITHIN_SECONDS
@@ -150,8 +148,6 @@ spec:
               value: /var/run/secrets/groups-idp/client-secret
             - name: IDENTITY_LIFECYCLE_GROUPS_KOG_GROUP
               value: {{ $.Values.groupMemberships.kog.group | quote }}
-            - name: IDENTITY_LIFECYCLE_GROUPS_KOG_VERSION
-              value: {{ $.Values.groupMemberships.kog.version | quote }}
             # The audit actor and the audit plane (OTEL_*): the pod's own fields, never extraEnv.
             - name: POD_NAMESPACE
               valueFrom:

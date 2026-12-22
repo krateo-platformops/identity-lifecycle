@@ -19,7 +19,31 @@ read -ra CURL_X <<<"${KC_CURL_ARGS:-}"
 FAILS=()
 # shellcheck disable=SC1091
 . "$AUTHN_E2E_DIR/lib.sh"
-OIDC=keycloak
+# The service needs FULL group names in the token: the sign-in goes through authn's OIDCConfig of the client whose groups
+# mapper sends full paths (portal-fullpath, made by authn's harness), with the same step-up. OIDC_BARE is the harness's own
+# config, whose client sends bare names: the case the service refuses.
+OIDC=groups-fp
+OIDC_BARE=keycloak
+kubectl apply -f - >/dev/null <<YAML
+apiVersion: oidc.authn.krateo.io/v1alpha1
+kind: OIDCConfig
+metadata:
+  name: $OIDC
+  namespace: $NS
+spec:
+  discoveryURL: $KC_URL/realms/$REALM/.well-known/openid-configuration
+  redirectURI: "$REDIRECT_URI"
+  clientID: portal-fullpath
+  clientSecret:
+    name: keycloak-portal
+    namespace: $NS
+    key: clientSecret
+  stepUp:
+    acrValues:
+      - gold
+    maxAge: 5m
+YAML
+for _ in $(seq 1 30); do [ -n "$(strategy "$OIDC")" ] && break; sleep 1; done
 OTEL_IMAGE=${OTEL_IMAGE:-ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.166.0}
 ORIGIN=https://portal.example.com
 AUD=krateo-groups
@@ -94,15 +118,21 @@ G() { # G METHOD PATH TOKEN [ORIGIN [BODY]] -> HTTP in $H, body in $W/g.json, he
       status:$h,
       headers:($hd|split("\r\n")|map(select(test("^(content-type|retry-after|location|www-authenticate):";"i"))|capture("^(?<k>[^:]+):\\s*(?<v>.*)$")|{(.k|ascii_downcase):.v})|add // {}),
       body:($b[0] // null)}' > "$EXFILE" 2>/dev/null || rm -f "$EXFILE"
+  [ -f "$EXFILE" ] && echo "$(basename "$EXFILE") $m $np -> $H" >> "$OUT/examples/index.txt"
 }
 J() { jq -r "$1" "$W/g.json"; }
 want() { # want LABEL STATUS CODE-PREFIX
   local msg; msg=$(J '.message // empty')
-  [ -f "${EXFILE:-}" ] && echo "$(basename "$EXFILE") $1" >> "$OUT/examples/index.txt"
+  exnote "$1"
   if [ "$H" = "$2" ] && { [ -z "${3:-}" ] || [[ "$msg" == "$3"* ]]; }; then pass "$1"; else fail "$1 (got $H '${msg:0:90}', want $2 ${3:-})"; fi
 }
 eq() { [ "$1" = "$2" ] && pass "$3" || fail "$3 (got '$1', want '$2')"; }
-exnote() { [ -f "${EXFILE:-}" ] && echo "$(basename "$EXFILE") $1" >> "$OUT/examples/index.txt"; }
+# exnote LABEL: the line of the last example gets a label of its own (every example has a line in index.txt)
+exnote() {
+  [ -f "${EXFILE:-}" ] || return 0
+  local b; b=$(basename "$EXFILE")
+  grep -v "^$b " "$OUT/examples/index.txt" > "$OUT/examples/.idx" 2>/dev/null; echo "$b $1" >> "$OUT/examples/.idx"; mv "$OUT/examples/.idx" "$OUT/examples/index.txt"
+}
 cause() { jq -r --argjson i "$1" '.details.causes[$i] | "\(.reason)|\(.field)"' "$W/g.json"; }
 
 # ===================================================================================================================
@@ -205,6 +235,8 @@ kubectl -n "$NS" create secret generic groups-idp --from-literal=secret="$GSECRE
 
 # users: erin has no rights; dave and frank are the people the tests move around
 mkuser erin totp >/dev/null; for u in dave frank; do mkuser "$u" >/dev/null; done
+# erin is in a group that carries no rights: her token has a full name, so the refusal is "not an administrator"
+PLAIN=$(mkgroup plain); adm PUT "/users/$(uid_of erin)/groups/$PLAIN" >/dev/null
 ADMINS=$(mkgroup admins); TENANTS=$(mkgroup tenants); LEGACY=$(mkgroup legacy "$TENANTS"); E2E=$(mkgroup e2e)
 BIG=$(mkgroup big)
 adm PUT "/users/$(uid_of frank)/groups/$TENANTS" >/dev/null
@@ -267,6 +299,9 @@ roleRef:
   kind: ClusterRole
   name: e2e-groups-admin
 subjects:
+  - kind: Group
+    name: /devs
+    apiGroup: rbac.authorization.k8s.io
   - kind: Group
     name: devs
     apiGroup: rbac.authorization.k8s.io
@@ -471,11 +506,11 @@ eq "$(held frank)" '["/tenants"]' "Keycloak: frank is out of /e2e/team-a, still 
 
 step "a real sign-in before and after a change (the person's token, the group claim)"
 mkgroup signin-grp "$E2EID" >/dev/null; SG=$(adm GET "/groups/$E2EID/children" | jq -r '[.[]|select(.name=="signin-grp")][0].id')
-signin dave; jwt "$TOK" | jq -e '.groups|index("signin-grp")' >/dev/null && fail "before: dave's token already has signin-grp" || pass "before: dave's token has no signin-grp"
+signin dave; jwt "$TOK" | jq -e '.groups|index("/e2e/signin-grp")' >/dev/null && fail "before: dave's token already has signin-grp" || pass "before: dave's token has no signin-grp"
 G POST "/$SG/people" "$EXCH" "$ORIGIN" '{"username":"dave"}'; eq "$H" 200 "add dave to signin-grp"
-signin dave; jwt "$TOK" | jq -e '.groups|index("signin-grp")' >/dev/null && pass "after: dave's next sign-in carries signin-grp" || fail "after: no signin-grp in dave's token"
+signin dave; jwt "$TOK" | jq -e '.groups|index("/e2e/signin-grp")' >/dev/null && pass "after: dave's next sign-in carries signin-grp" || fail "after: no signin-grp in dave's token"
 G DELETE "/$SG/people/$DAVE" "$EXCH" "$ORIGIN"; eq "$H" 204 "remove dave from signin-grp"
-signin dave; jwt "$TOK" | jq -e '.groups|index("signin-grp")' >/dev/null && fail "after removal: signin-grp is still in dave's token" || pass "after removal: dave's next sign-in no longer carries it"
+signin dave; jwt "$TOK" | jq -e '.groups|index("/e2e/signin-grp")' >/dev/null && fail "after removal: signin-grp is still in dave's token" || pass "after removal: dave's next sign-in no longer carries it"
 
 step "deleting: in use, people changed, protected, the installation's"
 G DELETE "/$TA?people=0" "$EXCH" "$ORIGIN"; eq "$H" 204 "delete /e2e/team-a (empty, nothing holds it)"
@@ -646,6 +681,79 @@ brokered_signin outsider && pass "outsider signs in again" || fail "outsider can
 eq "$(held outsider)" '[]' "after the next sign-in the hand-added person is gone"
 exnote "a person whose membership a FORCE rule decides (atNextSignIn ruleDecides)"
 
+step "contract 1.10: declared objects (a tenant's chart), reserved names, full group names"
+# A group like a tenant platform's: a KeycloakGroup in another namespace, with a Helm-owned GroupMembership for its owner.
+for n in tenant-a tenant-b; do kubectl create ns "$n" >/dev/null 2>&1; done
+TG=$(mkgroup "child:owner.one:member"); OWNER=$(mkuser owner-one)
+adm PUT "/users/$OWNER/groups/$TG" >/dev/null
+kubectl apply -f - >/dev/null <<YAML
+apiVersion: keycloak.ogen.krateo.io/v1
+kind: KeycloakGroup
+metadata:
+  name: child-owner-one-member
+  namespace: tenant-a
+spec:
+  name: "child:owner.one:member"
+---
+apiVersion: keycloak.ogen.krateo.io/v1
+kind: KeycloakGroup
+metadata:
+  name: second-declaration
+  namespace: tenant-b
+spec:
+  name: "child:owner.one:member"
+---
+apiVersion: identity.krateo.io/v1alpha1
+kind: GroupMembership
+metadata:
+  name: owner-one-member
+  namespace: tenant-a
+  labels:
+    app.kubernetes.io/managed-by: Helm
+spec:
+  username: owner-one
+  group: "/child:owner.one:member"
+  identityProvider:
+    realm: $REALM
+YAML
+G GET "/$TG" "$SESSION"
+eq "$(J '[.declaredBy[]|"\(.kind) \(.namespace)/\(.name)"]|join(",")')" "KeycloakGroup tenant-a/child-owner-one-member,KeycloakGroup tenant-b/second-declaration" "detail: declaredBy names both objects that declare the group"
+exnote "a group that two objects declare (declaredBy with two entries)"
+eq "$(J '.allows|join(",")')" "people,createInside" "detail: a declared group allows people and createInside"
+G DELETE "/$TG?people=1" "$EXCH" "$ORIGIN"; want "delete: a declared group is refused" 403 from_installation_settings
+eq "$(J '[.details.causes[]|"\(.reason) \(.field)"]|join(",")')" "KeycloakGroup tenant-a/child-owner-one-member,KeycloakGroup tenant-b/second-declaration" "delete: the objects are in causes[]"
+eq "$(J '.message|contains("declared by KeycloakGroup tenant-a/child-owner-one-member") and (contains("installation") | not)')" true "delete: the sentence names the object, not the installation's settings"
+G DELETE "/$TG/people/$OWNER" "$EXCH" "$ORIGIN"; want "take out: a declared membership is refused, naming the object" 403 from_installation_settings
+eq "$(J '[.details.causes[]|"\(.reason) \(.field)"]|join(",")')" "GroupMembership tenant-a/owner-one-member" "take out: the GroupMembership is in causes[]"
+exnote "the refusal when a declared membership is taken out, with the object in causes[]"
+G POST "/$TG/people" "$EXCH" "$ORIGIN" '{"username":"dave"}'; eq "$H" 200 "add: a person by hand into a declared group"
+G DELETE "/$TG/people/$(uid_of dave)" "$EXCH" "$ORIGIN"; eq "$H" 204 "take out: a person who was added by hand works"
+
+# a reserved name: authn's harness realm has /krateo:pam:x (frank is in it)
+RES=$(gid "krateo:pam:x")
+G GET "/$RES" "$SESSION"; eq "$(J '.allows|join(",")')" "removePeople,describe,delete" "detail: a reserved name allows removePeople, describe, delete"
+exnote "a group whose allows has removePeople (a reserved name)"
+G POST "/$RES/people" "$EXCH" "$ORIGIN" '{"username":"dave"}'; want "add: to a reserved group" 403 reserved_group
+exnote "the refusal reserved_group"
+G POST "" "$EXCH" "$ORIGIN" "{\"parentId\":\"$RES\",\"name\":\"inside\"}"; want "create inside a reserved group" 403 reserved_group
+G POST "" "$EXCH" "$ORIGIN" '{"name":"krateo:mine"}'; want "create a reserved name" 422 invalid_name
+G DELETE "/$RES/people/$(uid_of frank)" "$EXCH" "$ORIGIN"; eq "$H" 204 "take out: a person of a reserved group can be taken out (repair a lock-out)"
+eq "$(adm GET "/users/$(uid_of frank)/groups" | jq -c '[.[].path]|index("/krateo:pam:x")')" null "Keycloak: frank is out of /krateo:pam:x"
+
+# a sign-in that sends bare group names (the harness's own client): the service refuses to change anything
+OIDC=$OIDC_BARE
+signin alice && BARE_SESSION=$TOK; stepup_token alice && BARE_STEPUP=$TOK; exchange "$BARE_STEPUP" "$AUD"; BARE_EXCH=$TOK
+OIDC=groups-fp
+[ "$XCODE" = 200 ] && pass "a token whose groups are bare names (authn's own config)" || fail "no bare-name exchange token ($XCODE)"
+eq "$(jwt "$BARE_EXCH" | jq -c '[.groups[]|select(startswith("krateo:")|not)]')" '["devs"]' "the bare token carries bare names"
+G GET "" "$BARE_SESSION"; eq "$H" 200 "list: a bare-name token may read"
+eq "$(J '.can.change')" false "list: can.change is false" ; eq "$(J '.can.reason')" full_names_needed "list: can.reason is full_names_needed"
+exnote "a list with can.reason full_names_needed"
+G GET "/$TG" "$BARE_SESSION"; eq "$(J '.can.reason')" full_names_needed "detail: can.reason is full_names_needed"
+G POST "" "$BARE_EXCH" "$ORIGIN" '{"name":"bare-names"}'; want "a change with bare names" 403 full_names_needed
+exnote "the refusal full_names_needed"
+G DELETE "/$TG/people/$OWNER" "$BARE_EXCH" "$ORIGIN"; want "taking out with bare names is refused as well" 403 full_names_needed
+
 step "no e-mail address anywhere in an answer"
 if grep -q '@example.com' "$W/all-responses.txt"; then fail "an e-mail address in an answer: $(grep -o '.\{60\}@example.com' "$W/all-responses.txt" | head -1)"; else pass "no answer carries an e-mail address"; fi
 
@@ -763,10 +871,10 @@ for _ in $(seq 1 30); do curl -sf -o /dev/null http://127.0.0.1:18091/healthz &&
 UK=$(mkgroup unknown-outcome)
 kubectl -n "$NS" exec kc-proxy -- python3 -c "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/__swallow')" >/dev/null 2>&1 && pass "the proxy is armed to swallow the next change's answer" || fail "cannot arm the proxy"
 G PATCH "/$UK" "$EXCH" "$ORIGIN" '{"description":"set through the proxy"}'
-want "an answer lost after the change: 503" 503 provider_unavailable
-exnote "a change that ends in OutcomeUnknown (503, causes[0].reason)"
+want "an answer lost after the change: 503 outcome_unknown" 503 outcome_unknown
+exnote "a change that ends in outcome_unknown (503, causes[0].reason OutcomeUnknown, no Retry-After)"
 eq "$(J '.details.causes[0].reason')" OutcomeUnknown "causes[0].reason is OutcomeUnknown"
-grep -qi '^retry-after:' "$W/g.h" && pass "OutcomeUnknown carries Retry-After" || fail "no Retry-After"
+grep -qi '^retry-after:' "$W/g.h" && fail "outcome_unknown carries Retry-After" || pass "outcome_unknown carries no Retry-After"
 eq "$(adm GET "/groups/$UK" | jq -r '.description // empty')" "set through the proxy" "the change had in fact been made (unknown means unknown)"
 sleep 4; audit_records > "$W/records-unknown.json"
 jq -e 'any(.[]; .a["krateo.action"]=="group.describe" and (.body|test("unknown")))' "$W/records-unknown.json" >/dev/null && pass "audit: the record says the outcome is unknown" || fail "audit: no unknown record"

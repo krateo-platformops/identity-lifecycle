@@ -42,7 +42,7 @@ func newEmitterRecorder(t *testing.T, exp *capture) EmitterRecorder {
 func TestEmitterRecorder(t *testing.T) {
 	exp := &capture{}
 	rec := newEmitterRecorder(t, exp)
-	actor := Identity{Username: "alice", Groups: []string{"example-admins"}}
+	actor := Identity{Username: "alice", Groups: []string{"/example-admins"}, Class: ClassHuman}
 	for _, e := range []Entry{
 		{Actor: actor, Action: ActionCreate, Group: "/projects", Phase: PhaseAllowed},
 		{Actor: actor, Action: ActionCreate, Group: "/projects", Phase: PhaseDone, Success: true, Status: 201},
@@ -51,13 +51,15 @@ func TestEmitterRecorder(t *testing.T) {
 		{Actor: actor, Action: ActionLeave, Group: "/projects", Person: "bob", Phase: PhaseDone, Success: true, Status: 204},
 		{Actor: actor, Action: ActionDescribe, Group: "/projects", Phase: PhaseRefused, Code: CodeProtected, Status: 403},
 		{Actor: actor, Phase: PhaseRefused, Code: CodeNotSignedIn, Status: 401},
+		{Actor: Identity{Username: "agent-x", Class: ClassAgent, OnBehalfOf: "alice",
+			Delegation: []Link{{ClassAgent, "agent-x"}, {ClassHuman, "alice"}}}, Phase: PhaseRefused, Code: CodeNotSignedIn, Status: 401},
 	} {
 		e.Method, e.Path = "POST", "/identity/v1/groups"
 		if err := rec.Record(context.Background(), e); err != nil {
 			t.Fatalf("%+v: %v", e, err)
 		}
 	}
-	if len(exp.recs) != 7 {
+	if len(exp.recs) != 8 {
 		t.Fatalf("%d records", len(exp.recs))
 	}
 	for _, r := range exp.recs {

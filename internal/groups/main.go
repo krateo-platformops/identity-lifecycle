@@ -50,7 +50,6 @@ func Main(args []string, build string, providers map[string]ProviderFactory) int
 	issuer := fs.String("token-issuer", env.String(envPrefix+"TOKEN_ISSUER", "krateo.io"), "The iss claim of the sign-in service's tokens.")
 	audience := fs.String("token-audience", env.String(envPrefix+"TOKEN_AUDIENCE", "krateo-groups"), "This service's audience name: changes accept only tokens made for it.")
 	jwks := fs.String("token-jwks-url", env.String(envPrefix+"TOKEN_JWKS_URL", ""), "The sign-in service's JWKS address.")
-	sfGroup := fs.String("second-factor-group", env.String(envPrefix+"SECOND_FACTOR_GROUP", "krateo:loa:2"), "The group a token carries after a second factor.")
 	acr := fs.String("step-up-acr", env.String(envPrefix+"STEP_UP_ACR", "gold"), "The assurance level the step-up marker asks for.")
 	effective := fs.Int("effective-within-seconds", env.Int(envPrefix+"EFFECTIVE_WITHIN_SECONDS", 86400), "How long a change may take to reach a person's token (the sign-in service's token lifetime).")
 	readsPM := fs.Int("reads-per-minute", env.Int(envPrefix+"READS_PER_MINUTE", 600), "Reads per minute per person; 0 is unlimited.")
@@ -61,7 +60,6 @@ func Main(args []string, build string, providers map[string]ProviderFactory) int
 	clientID := fs.String("idp-client-id", env.String(envPrefix+"IDP_CLIENT_ID", ""), "The service's client in the realm (roles manage-users and view-identity-providers).")
 	secretFile := fs.String("idp-client-secret-file", env.String(envPrefix+"IDP_CLIENT_SECRET_FILE", ""), "File holding the client's secret.")
 	kogGroup := fs.String("kog-group", env.String(envPrefix+"KOG_GROUP", "keycloak.ogen.krateo.io"), "API group of keycloak-config-kog's kinds.")
-	kogVersion := fs.String("kog-version", env.String(envPrefix+"KOG_VERSION", "v1"), "API version of keycloak-config-kog's kinds.")
 	debug := fs.Bool("debug", env.Bool(envPrefix+"DEBUG", false), "Debug logging.")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -154,7 +152,7 @@ func Main(args []string, build string, providers map[string]ProviderFactory) int
 
 	svc := &Service{
 		Settings: Settings{
-			Prefix: *prefix, Origin: *origin, SecondFactorGroup: *sfGroup, ACR: *acr, EffectiveWithinSeconds: *effective,
+			Prefix: *prefix, Origin: *origin, ACR: *acr, EffectiveWithinSeconds: *effective,
 			ReadsPerMinute: *readsPM, ChangesPerMinute: *changesPM, CountTimeout: *countTimeout,
 		},
 		Provider: p,
@@ -163,7 +161,7 @@ func Main(args []string, build string, providers map[string]ProviderFactory) int
 			Audience: *audience, Issuer: *issuer,
 		},
 		Auth:      SAR{Client: kube},
-		Cluster:   &Cluster{Client: kube, KOGGroup: *kogGroup, KOGVersion: *kogVersion, Realm: *realm},
+		Cluster:   &Cluster{Client: kube, KOGGroup: *kogGroup, Realm: *realm},
 		Recorder:  rec,
 		Protected: prot,
 		Names:     names,

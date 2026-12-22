@@ -458,7 +458,7 @@ func newRig(t *testing.T) *rig {
 		t.Fatal(err)
 	}
 	r.svc = &Service{
-		Settings: Settings{Prefix: "/identity/v1/groups", Origin: testOrigin, SecondFactorGroup: "krateo:loa:2", ACR: "gold", EffectiveWithinSeconds: 3600},
+		Settings: Settings{Prefix: "/identity/v1/groups", Origin: testOrigin, ACR: "gold", EffectiveWithinSeconds: 3600},
 		Provider: r.prov, Tokens: r.iss.checker(), Auth: r.auth, Cluster: r.kube, Recorder: r.rec, Protected: prot,
 		Now: func() time.Time { return r.now },
 		Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -468,12 +468,12 @@ func newRig(t *testing.T) *rig {
 
 // session is a sign-in token: no audience, no second factor.
 func (r *rig) session() string {
-	return r.iss.token(r.t, jwtutil.CreateTokenOptions{Username: "alice", Groups: []string{"example-admins"}})
+	return r.iss.token(r.t, jwtutil.CreateTokenOptions{Username: "alice", Groups: []string{"/example-admins"}})
 }
 
 // exchange is a token from authn's /exchange: our audience, the second-factor group, a fresh auth_time.
 func (r *rig) exchange() string {
-	return r.iss.token(r.t, jwtutil.CreateTokenOptions{Username: "alice", Groups: []string{"example-admins", "krateo:loa:2"},
+	return r.iss.token(r.t, jwtutil.CreateTokenOptions{Username: "alice", Groups: []string{"/example-admins", "krateo:loa:2"},
 		Audience: []string{"krateo-groups"}, AuthTime: time.Now().Add(-time.Minute), Duration: 5 * time.Minute})
 }
 
