@@ -763,7 +763,7 @@ func (e *external) sendEmail(ctx context.Context, cr *accessrequestv1alpha1.Acce
 	defer end()
 
 	w, err := e.steps().SendMail(ctx, provisioningRequest(cr), cr.Status.KeycloakUserID, idp.ActionsEmail{
-		Actions:     e.emailActions(),
+		Actions:     append([]string(nil), e.opts.EmailActions...),
 		Lifespan:    e.opts.EmailLifespan,
 		ClientID:    e.opts.EmailClientID,
 		RedirectURI: e.opts.EmailRedirectURI,

@@ -135,9 +135,13 @@ func OptionsFromEnv() (*option.AccessRequestOptions, error) {
 		// could match another group than the one meant.
 		return nil, fmt.Errorf("%sGROUP (accessRequest.group) must be the group's full path in the realm (for example /tenants or /parent/child). A bare name (here %q) is no longer accepted: releases up to 0.12.0 defaulted to the bare name \"tenants\" and stored it in existing installs. Before upgrading, set accessRequest.group to that group's full path (for the old default, usually /tenants: check the group's path in the realm)", arEnv, g)
 	}
-	if _, err := provisioning.MailActions(o.EmailActions); err != nil {
+	// The checked list, the default filled in: what the mail asks for, read as it is (an invalid list stops the
+	// start, it is never replaced by the default).
+	actions, err := provisioning.MailActions(o.EmailActions)
+	if err != nil {
 		return nil, fmt.Errorf("%sEMAIL_ACTIONS (accessRequest.email.actions): %w", arEnv, err)
 	}
+	o.EmailActions = actions
 	if o.EmailLifespan < time.Minute {
 		return nil, fmt.Errorf("%sEMAIL_LIFESPAN must be at least 1m", arEnv)
 	}
