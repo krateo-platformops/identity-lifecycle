@@ -66,10 +66,9 @@ jobs:
           export KUBECONFIG="$RUNNER_TEMP/kind.kubeconfig"
           kind create cluster --name e2e --kubeconfig "$KUBECONFIG" --wait 120s
           kind load docker-image identity-lifecycle:e2e --name e2e
-          docker pull -q "$KC_IMAGE" >/dev/null && kind load docker-image "$KC_IMAGE" --name e2e
           H=$RUNNER_TEMP/authn/go/authn/hack/e2e/keycloak
           export AUTHN_E2E_DIR=$H IL_CHART_DIR=$PWD/helm/identity-lifecycle IL_IMAGE=identity-lifecycle:e2e
-          export SCENARIO=$PWD/hack/e2e-groups.sh NS=krateo-system KC_PULL_POLICY=Never
+          export SCENARIO=$PWD/hack/e2e-groups.sh NS=krateo-system KC_PULL_POLICY=IfNotPresent
           # krateo-groups: the service's audience; the step-up it is exchanged from may be 15 minutes old (the service itself
           # refuses one older than 5). krateo-other: another audience, to show it is refused.
           export AUTHN_HELM_ARGS="--set audienceExchange.audiences[0].audience=krateo-groups --set audienceExchange.audiences[0].ttl=5m --set audienceExchange.audiences[0].stepUpMaxAge=15m --set audienceExchange.audiences[1].audience=krateo-other --set audienceExchange.audiences[1].ttl=5m"

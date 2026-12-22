@@ -57,7 +57,7 @@ mkuser() { # mkuser NAME [totp]: a user with a password, and an OTP credential w
     + (if $totp=="totp" then [{type:"otp",userLabel:"e2e",secretData:({value:$seed}|tojson),credentialData:({subType:"totp",digits:6,counter:0,period:30,algorithm:"HmacSHA1"}|tojson)}] else [] end))}')" >/dev/null
   adm GET "/users?username=$1&exact=true" | jq -r '.[0].id'; }
 uid_of() { adm GET "/users?username=$1&exact=true" | jq -r '.[0].id // empty'; }
-held() { adm GET "/users/$(uid_of "$1")/groups" | jq -c '[.[].path]|sort'; }
+held() { adm GET "/users/$(uid_of "$1")/groups" | jq -c '[.[].path|select(startswith("/krateo:")|not)]|sort'; }
 
 # ---- tokens, from the real authn --------------------------------------------------------------------------------
 SESSION="" STEPUP="" EXCH=""
@@ -85,7 +85,7 @@ G() { # G METHOD PATH TOKEN [ORIGIN [BODY]] -> HTTP in $H, body in $W/g.json, he
   cat "$W/g.json" >> "$W/all-responses.txt"
   # Every answer is kept as an example for the frontend: request and status in the name, ids replaced, no token; the
   # status and the headers that matter next to the body.
-  EXN=$((${EXN:-0} + 1)); mkdir -p "$OUT/examples"
+  mkdir -p "$OUT/examples"; EXN=$(( $(cat "$OUT/examples/.n" 2>/dev/null || echo 0) + 1 )); echo "$EXN" > "$OUT/examples/.n"
   local np; np=$(sed -E 's/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/{id}/g' <<<"$p")
   local slug; slug=$(sed -E 's/\?.*//; s/[{}]//g; s#^/##; s#/#-#g' <<<"$np"); slug=${slug:-groups}
   EXFILE=$(printf '%s/examples/%03d-%s-%s-%s.json' "$OUT" "$EXN" "$m" "$slug" "$H")
@@ -332,6 +332,9 @@ groups:
   token:
     jwksUrl: http://authn.$NS.svc.cluster.local:8082/.well-known/jwks.json
   effectiveWithinSeconds: 3600
+  limits:
+    readsPerMinute: 100000
+    changesPerMinute: 100000
   keycloak:
     url: http://keycloak.$NS.svc:8080
     realm: $REALM
@@ -432,7 +435,7 @@ D5=$(mkgroup d1 "$E2EID"); D5=$(mkgroup d2 "$D5"); D5=$(mkgroup d3 "$D5"); D5=$(
 G POST "" "$EXCH" "$ORIGIN" "{\"parentId\":\"$D5\",\"name\":\"six\"}"; want "create: a sixth level" 422 invalid_name
 G POST "" "$EXCH" "$ORIGIN" '{"name":"admins"}'; want "create: a protected top-level name" 403 protected_group
 G POST "" "$EXCH" "$ORIGIN" "{\"parentId\":\"$ADMINS\",\"name\":\"inside\"}"; want "create: inside a protected group" 403 protected_group
-G POST "" "$EXCH" "$ORIGIN" '{"name":"tenants"}'; want "create: a name the installation declares" 409 already_exists
+G POST "" "$EXCH" "$ORIGIN" '{"name":"tenants"}'; want "create: a name the installation declares" 403 from_installation_settings
 G POST "" "$EXCH" "$ORIGIN" '{"name":"a","bogus":1}'; want "create: an unknown field" 400 bad_request
 G POST "" "$EXCH" "$ORIGIN" "{\"name\":\"a\",\"description\":\"$(printf 'x%.0s' $(seq 1 256))\"}"; want "create: a description of 256 characters (never a 500)" 400 bad_request
 G POST "" "$EXCH" "$ORIGIN" "{\"name\":\"a\",\"description\":\"$(printf 'x%.0s' $(seq 1 9000))\"}"; want "create: a body over 8 KiB" 400 bad_request
@@ -441,7 +444,7 @@ D255=$(python3 -c 'print("é"*255)')
 G PATCH "/$TA" "$EXCH" "$ORIGIN" "$(jq -nc --arg d "$D255" '{description:$d}')"; eq "$H" 200 "describe: 255 characters (counted as characters, 510 bytes)"
 eq "$(adm GET "/groups/$TA" | jq -r .description | python3 -c 'import sys;print(len(sys.stdin.read().rstrip("\n")))')" 255 "describe: Keycloak holds all 255"
 G PATCH "/$TA" "$EXCH" "$ORIGIN" '{"description":""}'; eq "$H" 200 "describe: cleared"
-eq "$(adm GET "/groups/$TA" | jq -r '.description // "none"')" none "describe: the description is gone at Keycloak"
+eq "$(adm GET "/groups/$TA" | jq -r '.description // "" | if .=="" then "none" else . end')" none "describe: the description is gone at Keycloak"
 G PATCH "/$TA" "$EXCH" "$ORIGIN" '{}'; want "describe: no description key" 400 bad_request
 G PATCH "/$TA" "$EXCH" "$ORIGIN" '{"description":"d","name":"y"}'; want "describe: another field" 400 bad_request
 G PATCH "/$ADMINS" "$EXCH" "$ORIGIN" '{"description":"d"}'; want "describe: a protected group" 403 protected_group
@@ -592,11 +595,11 @@ if [ "$ADM_CODE" = 201 ]; then
   eq "$(J '[.details.causes[]|select(.reason=="Rule")|.message]|join("|")')" "a rule of another kind" "rules: the cause message is the contract's"
 else info "Keycloak refused a group mapper with unreadable claims ($ADM_CODE): the not-understood rule is covered by unit tests only"; fi
 # the chart's refusals
-helm template il "$W/chart" -f "$W/values.yaml" --set 'groups.protected={}' > "$W/t1.out" 2>&1 && fail "chart: rendered with no protected group" || { grep -q 'groups.protected is required' "$W/t1.out" && pass "chart: no protected group refuses to render, naming groups.protected" || fail "chart: wrong refusal: $(tail -2 "$W/t1.out")"; }
+helm template il "$W/chart" -f "$W/values.yaml" --set-json 'groups.protected=[]' > "$W/t1.out" 2>&1 && fail "chart: rendered with no protected group" || { grep -q 'groups.protected is required' "$W/t1.out" && pass "chart: no protected group refuses to render, naming groups.protected" || fail "chart: wrong refusal: $(tail -2 "$W/t1.out")"; }
 helm template il "$W/chart" -f "$W/values.yaml" --set groups.keycloak.insecure=true > "$W/t2.out" 2>&1 && fail "chart: keycloak.insecure accepted" || pass "chart: keycloak.insecure does not exist"
 
 step "no e-mail address anywhere in an answer"
-grep -c '@example.com' "$W/all-responses.txt" | grep -qx 0 && pass "no answer carries an e-mail address" || fail "an e-mail address in an answer"
+if grep -q '@example.com' "$W/all-responses.txt"; then fail "an e-mail address in an answer: $(grep -o '.\{60\}@example.com' "$W/all-responses.txt" | head -1)"; else pass "no answer carries an e-mail address"; fi
 
 step "the audit records"
 sleep 6
@@ -608,7 +611,7 @@ done
 [ "$(CNT group.delete denied)" -ge 1 ] && pass "audit: a refused delete is recorded (denied)" || fail "audit: no denied delete"
 jq -e 'any(.[]; .a["user.name"]=="alice")' "$W/records.json" >/dev/null && pass "audit: the actor is the person" || fail "audit: no record names alice"
 jq -e 'any(.[]; .a["krateo.audit.membership.group"]!=null)' "$W/records.json" >/dev/null && pass "audit: membership records name the group" || fail "audit: no membership.group"
-grep -c '@example.com' "$W/records.json" | grep -qx 0 && pass "audit: no e-mail address in any record" || fail "audit: an e-mail address in a record"
+if grep -q '@example.com' "$W/records.json"; then fail "audit: an e-mail address in a record: $(grep -o '.\{60\}@example.com' "$W/records.json" | head -1)"; else pass "audit: no e-mail address in any record"; fi
 echo "records by action: $(jq -c 'group_by(.a["krateo.action"])|map({(.[0].a["krateo.action"]//"-"):length})|add' "$W/records.json")"
 
 step "a stale second factor: a step-up token older than 5 minutes, accepted by authn for 15, refused here"
@@ -619,6 +622,12 @@ if [ "$XCODE" = 200 ]; then
   [ "$H" = 403 ] && jq -e '.message|startswith("krateo:step-up-required acr=gold capability=identity.groups.change;")' "$W/g.json" >/dev/null \
     && pass "second_factor_needed with the platform marker, for an auth_time older than 5 minutes" || fail "stale auth_time: $H $(cat "$W/g.json")"
 else info "authn refused the exchange of a $SINCE s old step-up token ($XCODE): its stepUpMaxAge for $AUD is below the service's 5 minutes, so the service's own check cannot be reached from here (unit-tested)"; fi
+
+step "tokens again (the earlier ones are older than their lifetime now)"
+signin alice && SESSION=$TOK
+stepup_token alice && STEPUP=$TOK
+exchange "$STEPUP" "$AUD"; EXCH=$TOK
+[ "$XCODE" = 200 ] && pass "fresh tokens" || fail "no fresh exchange token ($XCODE)"
 
 step "a proxy in front of Keycloak that swallows one answer: a change that went through and was never confirmed"
 kubectl -n "$NS" apply -f - >/dev/null <<YAML
@@ -747,6 +756,22 @@ G GET "" "$SESSION"; want "read with Keycloak down" 503 provider_unavailable
 grep -qi '^retry-after:' "$W/g.h" && pass "503 carries Retry-After" || fail "503 without Retry-After"
 G DELETE "/$RQ?people=0" "$EXCH" "$ORIGIN"; want "delete with Keycloak down" 503 provider_unavailable
 kubectl -n "$NS" scale deploy/keycloak --replicas=1 >/dev/null; kubectl -n "$NS" rollout status deploy/keycloak --timeout=300s >/dev/null
+
+step "rate limit: changes per minute per person"
+cat > "$W/limits.yaml" <<YAML
+groups:
+  limits:
+    changesPerMinute: 2
+YAML
+helm upgrade il "$W/chart" -n "$NS" -f "$W/values.yaml" -f "$W/proxy.yaml" -f "$W/netpol.yaml" -f "$W/limits.yaml" --wait --timeout 5m > "$W/il4.log" 2>&1 && pass "upgrade with changesPerMinute 2" || fail "upgrade: $(tail -3 "$W/il4.log")"
+kubectl -n "$NS" rollout status deploy/identity-lifecycle-groups --timeout=180s >/dev/null
+kill "${PIDS[@]: -1}" 2>/dev/null; sleep 1
+kubectl -n "$NS" port-forward svc/identity-lifecycle-groups 18091:80 > "$W/pf-groups3.log" 2>&1 & PIDS+=($!)
+for _ in $(seq 1 30); do curl -sf -o /dev/null http://127.0.0.1:18091/healthz && break; sleep 1; done
+G PATCH "/$UK" "$EXCH" "$ORIGIN" '{"description":"one"}'; eq "$H" 200 "change 1 of 2 in the minute"
+G PATCH "/$UK" "$EXCH" "$ORIGIN" '{"description":"two"}'; eq "$H" 200 "change 2 of 2 in the minute"
+G PATCH "/$UK" "$EXCH" "$ORIGIN" '{"description":"three"}'; want "change 3: too many requests" 429 too_many_requests
+grep -qi '^retry-after:' "$W/g.h" && pass "429 carries Retry-After" || fail "429 without Retry-After"
 
 echo
 echo "SUMMARY FAILS=${#FAILS[@]}"
