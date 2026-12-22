@@ -1203,6 +1203,10 @@ anything and once more before it deletes: somebody who has signed in keeps the a
   mail and used one of those. The controller does not see that.
 - Only an account that carries this invitation's UID is deleted. In a realm that does not keep the user attribute
   `krateo-access-request-uid`, it is disabled and stays.
+- An account that was renamed at the identity provider is never deleted, only disabled, and only if nobody signed in under
+  either name.
+- **Don't rename an account before its first sign-in:** the controller looks for the sign-in under the invitation's username only,
+  so the invitation would stay `MailSent`. Withdraw it and invite again under the right name.
 - If the person signs in while the invitation is being withdrawn, the account stays, disabled.
 - If the controller never learned whether the account was created, it looks once more two minutes after the deletion before it
   lets go.

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
@@ -107,7 +108,7 @@ func (r *Reconciler) withdraw(ctx context.Context, inv *v1alpha1.AccountInvitati
 		}
 		// Asked now, not taken from an earlier look: somebody who has signed in keeps the
 		// account. Without an answer nothing is decided.
-		switch signIn, err := r.askSignedIn(ctx, inv); signIn {
+		switch signIn, err := r.askSignedIn(ctx, inv, own); signIn {
 		case provisioning.SignInUnknown:
 			return failed("it could not be checked whether the person has signed in; it is tried again", err)
 		case provisioning.HasSignedIn:
@@ -143,7 +144,7 @@ func (r *Reconciler) withdraw(ctx context.Context, inv *v1alpha1.AccountInvitati
 		ended = "the invitation was withdrawn; the account no longer exists"
 	}
 	if inv.Status.KeycloakUserID != "" {
-		meanwhile, msg, err := r.signedInMeanwhile(ctx, inv, own != nil)
+		meanwhile, msg, err := r.signedInMeanwhile(ctx, inv, own)
 		if err != nil {
 			return failed(msg, err)
 		}
@@ -157,6 +158,10 @@ func (r *Reconciler) withdraw(ctx context.Context, inv *v1alpha1.AccountInvitati
 			// Known by its id alone, in a realm that drops the attribute. Enough to disable
 			// it, not to delete it.
 			ended = "the invitation was withdrawn; the account is disabled, but not deleted, because it does not carry the invitation's mark (the realm does not keep the user attribute " + AttributeInvitationUID + ")"
+		case own != nil && renamed(inv, own):
+			// Somebody at the identity provider gave it another purpose, or another name.
+			// What cannot be undone is not done on a guess.
+			ended = "the invitation was withdrawn; the account is disabled, but not deleted, because the account was renamed at the identity provider"
 		case own != nil:
 			if err := r.remove(ctx, inv, own.ID); err != nil {
 				return failed("the account could not be deleted; it is tried again", err)
@@ -174,22 +179,43 @@ func (r *Reconciler) withdraw(ctx context.Context, inv *v1alpha1.AccountInvitati
 	return reconcile.Result{}, r.release(ctx, inv)
 }
 
-// askSignedIn asks authn whether the person has signed in. Unknown comes with an error.
-func (r *Reconciler) askSignedIn(ctx context.Context, inv *v1alpha1.AccountInvitation) (provisioning.SignIn, error) {
-	v, err := r.steps.CheckName(ctx, request(inv), r.claimant(inv), true)
-	signIn := provisioning.SignedIn(v, err, r.opts.NamesReserved)
-	if signIn == provisioning.SignInUnknown && err == nil {
-		err = errors.New("authn does not say signedIn: it needs 0.82.0 or later where names are reserved")
+// askSignedIn asks authn whether the person has signed in, under the name the account has
+// now or under the invitation's: authn holds the one it was used with. A yes for either
+// is a yes. Unknown comes with an error.
+func (r *Reconciler) askSignedIn(ctx context.Context, inv *v1alpha1.AccountInvitation, own *idp.User) (provisioning.SignIn, error) {
+	names := []string{own.Username}
+	if renamed(inv, own) {
+		names = append(names, inv.Spec.Username)
 	}
-	return signIn, err
+	for _, name := range names {
+		p := request(inv)
+		p.Username = name
+		v, err := r.steps.CheckName(ctx, p, r.claimant(inv), true)
+		switch signIn := provisioning.SignedIn(v, err, r.opts.NamesReserved); signIn {
+		case provisioning.HasSignedIn:
+			return signIn, nil
+		case provisioning.SignInUnknown:
+			if err == nil {
+				err = errors.New("authn does not say signedIn: it needs 0.82.0 or later where names are reserved")
+			}
+			return signIn, err
+		}
+	}
+	return provisioning.NotSignedIn, nil
+}
+
+// renamed reports whether the account has another name than the invitation gave it. The
+// identity provider does not tell upper from lower case in a username.
+func renamed(inv *v1alpha1.AccountInvitation, own *idp.User) bool {
+	return !strings.EqualFold(own.Username, inv.Spec.Username)
 }
 
 // signedInMeanwhile asks once more, now that nobody can sign in to the account any more,
 // and gives up the reservation: a name that is in use answers so, and that is the surest
 // sign. Both come before the account is deleted. An error comes with what to say.
-func (r *Reconciler) signedInMeanwhile(ctx context.Context, inv *v1alpha1.AccountInvitation, exists bool) (yes bool, msg string, err error) {
-	if exists {
-		signIn, err := r.askSignedIn(ctx, inv)
+func (r *Reconciler) signedInMeanwhile(ctx context.Context, inv *v1alpha1.AccountInvitation, own *idp.User) (yes bool, msg string, err error) {
+	if own != nil {
+		signIn, err := r.askSignedIn(ctx, inv, own)
 		if signIn == provisioning.SignInUnknown {
 			return false, "it could not be checked whether the person has signed in; it is tried again", err
 		}

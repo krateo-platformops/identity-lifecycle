@@ -293,17 +293,69 @@ func TestWithdraw(t *testing.T) {
 		w.until("withdrawn", gone)
 		closed(t, w, a)
 	})
-	t.Run("the account was renamed", func(t *testing.T) {
+	// authn holds the name somebody signed in under, and that is the one the account has
+	// now, not the invitation's.
+	t.Run("the account was renamed and the person works with it", func(t *testing.T) {
+		for _, reserved := range []bool{false, true} {
+			w := newWorld(t, nil)
+			w.opts.NamesReserved = reserved
+			w.until("mailed", phase(v1alpha1.PhaseMailSent))
+			a := w.named("ada")
+			a.username = "ada.new"
+			w.signedIn, w.signedInAs = true, "ada.new"
+			w.delete()
+			w.until("gone", gone)
+			if !a.enabled || a.logouts != 0 || w.accounts[a.id] == nil || len(w.gms()) != 2 {
+				t.Fatalf("names reserved %v, touched: %+v, %d memberships", reserved, a, len(w.gms()))
+			}
+		}
+	})
+	t.Run("the person signed in and the account was renamed afterwards", func(t *testing.T) {
+		w := mailed(t)
+		a := w.named("ada")
+		w.signedIn, w.signedInAs = true, "ada"
+		a.username = "ada.new"
+		w.delete()
+		w.until("gone", gone)
+		if !a.enabled || a.logouts != 0 || w.accounts[a.id] == nil {
+			t.Fatalf("touched: %+v", a)
+		}
+	})
+	t.Run("the account was renamed and the person signs in while it is withdrawn", func(t *testing.T) {
+		w := mailed(t)
+		a := w.named("ada")
+		a.username = "ada.new"
+		w.onDisable = func() { w.signedIn, w.signedInAs = true, "ada.new" }
+		w.delete()
+		w.until("gone", gone)
+		if a.enabled || w.accounts[a.id] == nil || !strings.Contains(strings.Join(w.events, "\n"), "signed in while") {
+			t.Fatalf("want it disabled, kept, and said why: %+v", a)
+		}
+	})
+	t.Run("the account was renamed and nobody signed in", func(t *testing.T) {
 		w := mailed(t)
 		a := w.named("ada")
 		a.username = "ada2"
 		stranger := w.add("ada", "other@example.com")
 		w.delete()
 		w.until("withdrawn", gone)
-		closed(t, w, a)
+		if a.enabled || a.logouts == 0 || len(w.gms()) != 0 || w.accounts[a.id] == nil {
+			t.Fatalf("want it disabled and kept: %+v, %d memberships", a, len(w.gms()))
+		}
+		if said := strings.Join(w.events, "\n"); !strings.Contains(said, "not deleted, because the account was renamed") {
+			t.Fatalf("does not say why: %s", said)
+		}
 		if !stranger.enabled || stranger.logouts != 0 {
 			t.Fatalf("the stranger was touched: %+v", stranger)
 		}
+	})
+	t.Run("only the case of the name differs", func(t *testing.T) {
+		w := mailed(t)
+		a := w.named("ada")
+		a.username = "Ada"
+		w.delete()
+		w.until("withdrawn", gone)
+		closed(t, w, a)
 	})
 	// Known by its id alone: disabled, but nothing is deleted without the mark.
 	t.Run("the realm does not keep the attribute", func(t *testing.T) {

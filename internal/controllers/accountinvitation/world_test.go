@@ -60,6 +60,7 @@ type world struct {
 	// authn's answers.
 	unavailable string // a reason; empty: available
 	signedIn    bool
+	signedInAs  string        // the username authn holds then; empty: whatever it is asked for
 	silent      bool          // an authn before 0.82.0: does not say signedIn
 	reserving   authn.Outcome // the answer to a reserve; empty: it works
 	releasing   authn.Outcome // the same for a release
@@ -260,15 +261,16 @@ func (w *world) GroupExists(_ context.Context, path string) (ok bool, err error)
 
 func (w *world) Address() string { return "https://authn.example.com" }
 
-func (w *world) Check(_ context.Context, _ string, c *authn.Claimant) (v authn.Verdict, wr authn.Write, err error) {
+func (w *world) Check(_ context.Context, name string, c *authn.Claimant) (v authn.Verdict, wr authn.Write, err error) {
 	err = w.op("check", func() error {
 		if c != nil && !complete(*c) {
 			return &authn.Error{Class: authn.ClassRejected, Status: 400, Cause: "InvalidRequestBody"}
 		}
+		signedIn := w.signedIn && (w.signedInAs == "" || w.signedInAs == name)
 		switch {
-		case c != nil && (w.signedIn || w.reservedFor != "" && w.reservedFor == c.Subject):
+		case c != nil && (signedIn || w.reservedFor != "" && w.reservedFor == c.Subject):
 			v = authn.Verdict{Reason: authn.ReasonNameClaimed, ClaimedBy: authn.ClaimedByYou, SignedIn: authn.SignedInNo}
-			if w.signedIn {
+			if signedIn {
 				v.SignedIn = authn.SignedInYes
 			}
 			if w.silent {
@@ -314,7 +316,7 @@ func (w *world) Release(_ context.Context, name string, c authn.Claimant) (authn
 			res.Outcome, res.Cause = authn.Misconfigured, "InvalidRequestBody"
 		case w.releasing != "":
 			res.Outcome, res.Cause = w.releasing, "UsernameReserveNotAllowed"
-		case w.signedIn:
+		case w.signedIn && (w.signedInAs == "" || w.signedInAs == name):
 			res.Outcome = authn.InUse
 		case w.reservedFor == c.Subject:
 			w.reservedFor = ""
