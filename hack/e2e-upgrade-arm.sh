@@ -453,6 +453,9 @@ named "accessrequestsubmissions status.nextExpiresAt" $SUBM_CRD '["properties","
 named "accessrequestsubmissions status.nextTokenHash" $SUBM_CRD '["properties","status","properties","nextTokenHash"]' '{"type":"string"}'
 named "accessrequestsubmissions status.supersededHash" $SUBM_CRD '["properties","status","properties","supersededHash"]' '{"type":"string"}'
 named "accessrequestsubmissions status.resends" $SUBM_CRD '["properties","status","properties","resends"]' '{"format":"int32","type":"integer"}'
+# submissions: a refused first confirmation email is retried at a stored time
+named "accessrequestsubmissions status.emailAttempts" $SUBM_CRD '["properties","status","properties","emailAttempts"]' '{"format":"int32","type":"integer"}'
+named "accessrequestsubmissions status.nextEmailAttemptAt" $SUBM_CRD '["properties","status","properties","nextEmailAttemptAt"]' '{"format":"date-time","type":"string"}'
 # groupmemberships: the group is a PATH now and the keycloak KOG writes the membership. The admin-API connection of
 # spec.identityProvider is needed only for a legacy bare-name group (the CEL rule below keeps that requirement for exactly
 # those objects, so no object valid before the upgrade becomes invalid), realm is a non-empty immutable value (it is the
