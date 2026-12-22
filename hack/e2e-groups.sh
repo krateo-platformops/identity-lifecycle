@@ -750,13 +750,6 @@ RO=$(kubectl -n "$NS" exec reader-other -- curl -s --max-time 6 -o /dev/null -w 
 eq "$RO" 000 "a read from any other pod is blocked by the policy"
 kubectl -n "$NS" delete pod reader-allowed reader-other --wait=false >/dev/null 2>&1
 
-step "the identity provider is down: nothing is read as empty"
-kubectl -n "$NS" scale deploy/keycloak --replicas=0 >/dev/null; sleep 8
-G GET "" "$SESSION"; want "read with Keycloak down" 503 provider_unavailable
-grep -qi '^retry-after:' "$W/g.h" && pass "503 carries Retry-After" || fail "503 without Retry-After"
-G DELETE "/$RQ?people=0" "$EXCH" "$ORIGIN"; want "delete with Keycloak down" 503 provider_unavailable
-kubectl -n "$NS" scale deploy/keycloak --replicas=1 >/dev/null; kubectl -n "$NS" rollout status deploy/keycloak --timeout=300s >/dev/null
-
 step "rate limit: changes per minute per person"
 cat > "$W/limits.yaml" <<YAML
 groups:
@@ -772,6 +765,18 @@ G PATCH "/$UK" "$EXCH" "$ORIGIN" '{"description":"one"}'; eq "$H" 200 "change 1 
 G PATCH "/$UK" "$EXCH" "$ORIGIN" '{"description":"two"}'; eq "$H" 200 "change 2 of 2 in the minute"
 G PATCH "/$UK" "$EXCH" "$ORIGIN" '{"description":"three"}'; want "change 3: too many requests" 429 too_many_requests
 grep -qi '^retry-after:' "$W/g.h" && pass "429 carries Retry-After" || fail "429 without Retry-After"
+helm upgrade il "$W/chart" -n "$NS" -f "$W/values.yaml" -f "$W/proxy.yaml" -f "$W/netpol.yaml" --wait --timeout 5m > "$W/il5.log" 2>&1 && pass "limits back to the test's values" || fail "upgrade back: $(tail -3 "$W/il5.log")"
+kubectl -n "$NS" rollout status deploy/identity-lifecycle-groups --timeout=180s >/dev/null
+kill "${PIDS[@]: -1}" 2>/dev/null; sleep 1
+kubectl -n "$NS" port-forward svc/identity-lifecycle-groups 18091:80 > "$W/pf-groups4.log" 2>&1 & PIDS+=($!)
+for _ in $(seq 1 30); do curl -sf -o /dev/null http://127.0.0.1:18091/healthz && break; sleep 1; done
+
+step "the identity provider is down: nothing is read as empty"
+kubectl -n "$NS" scale deploy/keycloak --replicas=0 >/dev/null; sleep 8
+G GET "" "$SESSION"; want "read with Keycloak down" 503 provider_unavailable
+grep -qi '^retry-after:' "$W/g.h" && pass "503 carries Retry-After" || fail "503 without Retry-After"
+G DELETE "/$RQ?people=0" "$EXCH" "$ORIGIN"; want "delete with Keycloak down" 503 provider_unavailable
+kubectl -n "$NS" scale deploy/keycloak --replicas=1 >/dev/null; kubectl -n "$NS" rollout status deploy/keycloak --timeout=300s >/dev/null
 
 echo
 echo "SUMMARY FAILS=${#FAILS[@]}"
