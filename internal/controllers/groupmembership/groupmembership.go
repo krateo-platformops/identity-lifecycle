@@ -383,7 +383,7 @@ func (e *external) Create(ctx context.Context, mg resource.Managed) error {
 		// guard would be silently gone. A dry-run create shows what the API server keeps, before anything exists.
 		probe := kog.DeepCopy()
 		if err := e.kube.Create(ctx, probe, client.DryRunAll); err == nil && expectedUserIDOf(probe) != cr.Spec.ExpectedUserID {
-			return fmt.Errorf("the installed %s does not have spec.expectedUserId (keycloak-provider-kog 0.28.0 or later has it): not created, so that the membership is never joined by name alone", e.opts.KOGKind)
+			return fmt.Errorf("the installed %s does not have spec.expectedUserId (keycloak-provider-kog 0.29.0 or later has it): not created, so that the membership is never joined by name alone", e.opts.KOGKind)
 		}
 	}
 	if err := e.kube.Create(ctx, kog); err != nil {

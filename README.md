@@ -207,7 +207,7 @@ spec:
 
 **The controller writes no membership itself.** It creates one
 `KeycloakUserGroupMembership` of [keycloak-config-kog](https://github.com/krateo-blueprints/keycloak-provider-kog)
-(**>= 0.23.0**; the release that has `spec.expectedUserId` for the id guard, see Upgrading) per `GroupMembership`, with the same name and namespace, owned by it
+(**>= 0.29.0**, the first release that has `spec.expectedUserId` for the id guard, see Upgrading) per `GroupMembership`, with the same name and namespace, owned by it
 (`ownerReference` with `controller: true`), and derives the `GroupMembership`'s status from that
 object's. The KOG is the only writer of memberships to Keycloak. Deleting the `GroupMembership`
 deletes the object, which makes the KOG leave the group and verify it; the `GroupMembership`'s
@@ -353,7 +353,7 @@ the poll.
 else (the account was deleted and the name taken again). With the id set, an account under the name
 with any other id is never joined and never touched: the membership says `UserIDMismatch` (no id in
 the message) and, when it is deleted, nothing is removed from the other account. It is passed on to the
-`KeycloakUserGroupMembership` (keycloak-provider-kog 0.28.0 or later). With an older provider, whose CRD
+`KeycloakUserGroupMembership` (keycloak-provider-kog 0.29.0 or later). With an older provider, whose CRD
 would drop the field, the create is refused with an error that says so (checked with a dry run) rather
 than joining by name alone; an object that already exists without the id is an error too (the field is
 immutable there: delete it to have it created again). Immutable once set, and it cannot be added to an
@@ -362,7 +362,7 @@ existing `GroupMembership`. The access request sets it from `status.keycloakUser
 ### Upgrading to a release that sets `spec.expectedUserId`
 
 An access request always sets `spec.expectedUserId` on the `GroupMembership` it makes, so the provider
-must be upgraded **first**: keycloak-config-kog 0.28.0 does not have the field (it comes with the release after it), and with it
+must be upgraded **first**: keycloak-config-kog 0.29.0 is the first release that has the field, and with an older one
 installed a new membership waits with an error that names `spec.expectedUserId` (nothing is joined by name alone). Then upgrade
 identity-lifecycle. A `GroupMembership` made by an earlier release has no id and stays valid as it is, with the protection it
 had: it is the same membership for the request that is waiting on it.
@@ -427,7 +427,7 @@ See [examples/groupmembership.yaml](examples/groupmembership.yaml).
 `accessRequest.group` to the group's full path (for the old default, `/tenants`; check the path in the realm if the group is not at the top).
 A bare name is never accepted or converted.
 
-Install **keycloak-config-kog >= 0.23.0** first (the chart annotation `krateo.io/requires-keycloak-config-kog` says so): every
+Install **keycloak-config-kog >= 0.29.0** first (the chart annotation `krateo.io/requires-keycloak-config-kog` says so): every
 membership, including the ones the AccessRequest join and the adoption create, is written through its `KeycloakUserGroupMembership`
 kind. Then:
 

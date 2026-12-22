@@ -80,7 +80,7 @@ spec:
                   belong to somebody else (the account was deleted and the name taken
                   again): with this set, an account under the username with ANY OTHER id is
                   never joined and never touched, and the membership says UserIDMismatch.
-                  Passed on to the KeycloakUserGroupMembership (keycloak-provider-kog 0.28.0
+                  Passed on to the KeycloakUserGroupMembership (keycloak-provider-kog 0.29.0
                   or later; an older provider is reported as an error, never ignored).
                   Immutable once set, and it cannot be added to an existing membership.
                 minLength: 1
