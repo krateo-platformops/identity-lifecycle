@@ -679,8 +679,14 @@ if [ -n "${UPGRADE_FROM:-}" ]; then
     || { fail "starting values for $UPGRADE_FROM"; cat "$W/values-released.log"; exit 1; }
   grep '^DROPPED' "$W/values-released.log" | sed 's/^/      /'
   INSTALL_VALUES="$W/values-released.yaml"
+  # The CRM copy is OFF through the upgrade arm (the shared values file switches it on, unreachable, for the fresh arm): a release that
+  # has accessRequest.crm (0.19.0 and later) is installed with it off, so that no request carries a CRM status. A release that does not
+  # have the key drops it, and its copy is off by default.
+  printf 'accessRequest:\n  crm:\n    enabled: false\n' > "$W/crm-off-start.yaml"
+  "$ROOT/hack/values-for-schema.sh" "$W/crm-off-start.yaml" "$W/start-chart/identity-lifecycle/values.schema.json" > "$W/crm-off-released.yaml" 2> /dev/null \
+    || { fail "the CRM-off start values for $UPGRADE_FROM"; exit 1; }
 fi
-helm install il "$IL_CHART" ${IL_ARGS[@]+"${IL_ARGS[@]}"} -n krateo-system -f "$INSTALL_VALUES" --wait --timeout 5m > "$W/il.log" 2>&1 \
+helm install il "$IL_CHART" ${IL_ARGS[@]+"${IL_ARGS[@]}"} -n krateo-system -f "$INSTALL_VALUES" ${UPGRADE_FROM:+-f "$W/crm-off-released.yaml"} --wait --timeout 5m > "$W/il.log" 2>&1 \
   && pass "chart installed" || { fail "chart install"; cat "$W/il.log"; diagnose; exit 1; }
 if [ -z "${UPGRADE_FROM:-}" ]; then
 expect "$(kubectl -n krateo-system get deploy identity-lifecycle-controller -o jsonpath='{.spec.template.spec.containers[0].image}')" "$IMAGE" "controller runs the pinned image"
