@@ -329,6 +329,34 @@
         }
       }
     },
+    "accountInvitation": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "AccountInvitation: an administrator invites a person. Needs accessRequest.enabled.",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "allowedGroups": {
+          "type": "array",
+          "description": "Groups a person may be invited into, as full paths; a group covers the ones below it. Empty: none.",
+          "items": {
+            "type": "string",
+            "maxLength": 255,
+            "pattern": "^(/[^/]+)+$"
+          }
+        },
+        "protectedGroups": {
+          "type": "array",
+          "description": "Groups nobody is invited into, in addition to accessRequest.deciders.groups. A path covers what is below it; a bare name covers every path with a segment of that name.",
+          "items": {
+            "type": "string",
+            "maxLength": 255,
+            "pattern": "[^/]"
+          }
+        }
+      }
+    },
     "accessRequest": {
       "type": "object",
       "additionalProperties": false,

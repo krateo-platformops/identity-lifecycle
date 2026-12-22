@@ -1127,6 +1127,77 @@ reason, the Conflict retry and deletion.
 
 See [examples/accessrequest.yaml](examples/accessrequest.yaml).
 
+## Invitations (an administrator invites a person)
+
+> **The controller for this kind is not in this release.** With `accountInvitation.enabled` an invitation is
+> admitted or refused by the rules below, and then nothing happens: it stays without a status. No account is
+> created and no mail is sent.
+
+An `AccountInvitation` (`accountinvitations.identity.krateo.io`, namespaced, in `accessRequest.namespace`) names a
+person and the groups they join. The person sets their own password from a mail; no password passes through the object.
+Example: [examples/account-invitation/invite.yaml](examples/account-invitation/invite.yaml); one object per state, for tests of a page: [examples/account-invitation/states](examples/account-invitation/states).
+
+Off by default. It needs `accessRequest.enabled` (the render fails without it: the namespace, the deciders and the
+Keycloak settings come from there), the CRD from `identity-lifecycle-crds` and Kyverno >= 1.19. While it is off, an
+upgrade changes nothing except that the CRD is installed.
+
+```yaml
+accountInvitation:
+  enabled: true                           # needs accessRequest.enabled and Kyverno >= 1.19
+  allowedGroups: [/team-a, /platform]     # and every group below them; empty: no group at all
+  protectedGroups: [/team-a/leads, ops]   # never, in addition to the administrators' groups
+```
+
+### The object
+
+- `metadata.name` is `spec.username`. The API server therefore keeps two invitations from asking for one username, also
+  when they are created at the same moment. After a withdrawal the name is free again.
+- The whole `spec` is immutable. A wrong invitation is deleted and created again.
+- `email` is in lower case. A second open invitation for the same address is refused (`EmailAlreadyUsed`, naming the open
+  one, never the address); open means before the first sign-in, a failed one included. Two created at the same moment can
+  both pass, so the controller has to check again.
+- `groups` are full paths, at most 20.
+
+### Who may do what
+
+| who | may |
+|---|---|
+| `accessRequest.deciders` | create, read and delete invitations; set `access.krateo.io/resend`; read the ConfigMap `identity-lifecycle-invitation-groups` |
+| the controller | finalizers, labels, annotations; never the stamp, and it never creates an invitation |
+| a ServiceAccount | delete, if RBAC allows it (the namespace controller and the garbage collector must be able to) |
+
+A Kyverno policy enforces this whatever RBAC grants, for cluster administrators too. It stamps
+`access.krateo.io/invited-by` with the user who creates the invitation, overwriting what the object says; the stamp
+never changes. **Only the controller changes finalizers:** removing its finalizer would skip the withdrawal and leave the
+account enabled.
+
+To ask for the mail again: `kubectl -n $NS annotate accountinvitation <name> access.krateo.io/resend="$(date +%s)" --overwrite`.
+
+### Which groups
+
+A group must be in `allowedGroups` or below one of them, compared segment by segment: `/team-a` covers `/team-a/x`, not
+`/team-ab`. A protected group is refused even then:
+
+- `accessRequest.deciders.groups` are always protected. Those are names from a token, so `admins` protects **every** path
+  with a segment `admins`, wherever the group is in the realm.
+- An entry of `protectedGroups` with a slash (`/team-a/leads`) protects that group and everything below it, because a
+  Keycloak subgroup inherits the roles of its parents. An entry without one works like `admins` above.
+- Protected groups are compared without regard to case. Keycloak may write a slash inside a group's name as `~/`; for
+  protection it counts as a slash, so `/x~/admins` is refused as well.
+- A group on both lists fails the render, naming it.
+
+The chart knows only the administrators' groups. If another group carries administrative roles in Keycloak or in the
+cluster, add it to `protectedGroups` or keep it out of `allowedGroups`.
+
+The ConfigMap `identity-lifecycle-invitation-groups` (key `allowedGroups`, a JSON list) is for a form that offers the
+groups. It doesn't show protected groups *below* an allowed one; the policy decides.
+
+### A second factor
+
+The step-up gate on creating and deleting invitations is not in this chart but in the installation's list of protected
+actions (`componentValues.gatedActions.actions` of the installer). `hack/e2e-gated-actions.sh` has the entry and tests it
+(`installer-invite.yaml`). It must exempt service accounts, or a namespace with an invitation in it can never be deleted.
+
 ## Never-enabled agent registrations (report only)
 
 Personal agents can register themselves in a Keycloak realm (dynamic client registration, the realm

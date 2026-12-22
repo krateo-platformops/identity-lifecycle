@@ -1,0 +1,210 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.20.1
+    helm.sh/resource-policy: keep
+  name: accountinvitations.identity.krateo.io
+spec:
+  group: identity.krateo.io
+  names:
+    categories:
+    - identity
+    - krateo
+    kind: AccountInvitation
+    listKind: AccountInvitationList
+    plural: accountinvitations
+    singular: accountinvitation
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.phase
+      name: PHASE
+      type: string
+    - jsonPath: .status.conditions[?(@.type=='Ready')].status
+      name: READY
+      type: string
+    - jsonPath: .status.conditions[?(@.type=='Ready')].reason
+      name: REASON
+      type: string
+    - jsonPath: .metadata.annotations.access\.krateo\.io/invited-by
+      name: INVITED-BY
+      type: string
+    - jsonPath: .status.mailSentAt
+      name: MAIL-SENT
+      type: date
+    - jsonPath: .metadata.creationTimestamp
+      name: AGE
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          An AccountInvitation is an administrator inviting a person: the account is created,
+          joins its groups, and the person sets their own password from a mail. Deleting it
+          before the first sign-in withdraws the invitation and disables the account; deleting
+          it later changes nothing about the account.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              An AccountInvitationSpec names the person an administrator invites and the groups
+              they join. It is immutable: a wrong invitation is deleted and written again.
+            properties:
+              email:
+                description: Email the invitation goes to, in lower case.
+                maxLength: 254
+                pattern: ^[^@\s]+@[^@\s]+\.[^@\s]+$
+                type: string
+                x-kubernetes-validations:
+                - message: email must be in lower case
+                  rule: self == self.lowerAscii()
+              firstName:
+                description: FirstName of the person.
+                maxLength: 100
+                minLength: 1
+                type: string
+              groups:
+                description: |-
+                  Groups the person joins, each as its full path in the realm ("/org-a/dev").
+                  Only groups the chart allows (accountInvitation.allowedGroups) are admitted, and
+                  never a protected one (accountInvitation.protectedGroups).
+                items:
+                  maxLength: 255
+                  pattern: ^(/[^/\x00-\x1F]+)+$
+                  type: string
+                maxItems: 20
+                type: array
+                x-kubernetes-list-type: set
+              lastName:
+                description: LastName of the person.
+                maxLength: 100
+                minLength: 1
+                type: string
+              username:
+                description: |-
+                  Username of the account. It is also the name of this object, so the API server
+                  itself keeps two invitations from asking for the same username.
+                maxLength: 56
+                minLength: 3
+                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                type: string
+            required:
+            - email
+            - firstName
+            - lastName
+            - username
+            type: object
+            x-kubernetes-validations:
+            - message: 'an invitation is immutable: delete it and create a new one'
+              rule: self == oldSelf
+          status:
+            description: |-
+              An AccountInvitationStatus is the observed state of an AccountInvitation. Every
+              "done" field is set only from a successful write's answer.
+            properties:
+              conditions:
+                description: Conditions of the resource.
+                items:
+                  description: A Condition that may apply to a resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        LastTransitionTime is the last time this condition transitioned from one
+                        status to another.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        A Message containing details about this condition's last transition from
+                        one status to another, if any.
+                      type: string
+                    reason:
+                      description: A Reason for this condition's last transition from
+                        one status to another.
+                      type: string
+                    status:
+                      description: Status of this condition; is it currently True,
+                        False, or Unknown?
+                      type: string
+                    type:
+                      description: |-
+                        Type of this condition. At most one of each condition type may apply to
+                        a resource at any point in time.
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+              failures:
+                description: 'Failures: consecutive failed attempts at the current
+                  step; reset by a success.'
+                format: int32
+                type: integer
+              invitedBy:
+                description: |-
+                  InvitedBy: the inviting person, copied only from the server-side
+                  access.krateo.io/invited-by annotation.
+                type: string
+              keycloakUserId:
+                description: |-
+                  KeycloakUserID: the id the identity provider answered when it created the
+                  account. Written before anything else is sent.
+                type: string
+              lastResend:
+                description: 'LastResend: the last access.krateo.io/resend value processed.'
+                type: string
+              mailSentAt:
+                description: 'MailSentAt: when the identity provider last accepted
+                  the mail.'
+                format: date-time
+                type: string
+              nextAttemptAt:
+                description: 'NextAttemptAt: the current step is not tried again before
+                  this time.'
+                format: date-time
+                type: string
+              phase:
+                description: Phase (Creating, MailSent, SignedIn, Failed, Withdrawn).
+                enum:
+                - Creating
+                - MailSent
+                - SignedIn
+                - Failed
+                - Withdrawn
+                type: string
+              signedInAt:
+                description: 'SignedInAt: when the first sign-in was observed.'
+                format: date-time
+                type: string
+            type: object
+        required:
+        - spec
+        type: object
+        x-kubernetes-validations:
+        - message: metadata.name must be the username
+          rule: self.metadata.name == self.spec.username
+    served: true
+    storage: true
+    subresources:
+      status: {}

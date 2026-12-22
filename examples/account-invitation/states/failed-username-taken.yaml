@@ -1,0 +1,25 @@
+# Needs an administrator: withdraw, and invite with another username.
+apiVersion: identity.krateo.io/v1alpha1
+kind: AccountInvitation
+metadata:
+  name: ada
+  namespace: krateo-access-requests
+  creationTimestamp: "2026-12-22T09:00:00Z"
+  annotations:
+    access.krateo.io/invited-by: grace
+spec:
+  username: ada
+  email: ada@example.com
+  firstName: Ada
+  lastName: Example
+  groups:
+    - /team-a
+status:
+  phase: Failed
+  invitedBy: grace
+  conditions:
+    - type: Ready
+      status: "False"
+      reason: UsernameTaken
+      message: the username is taken; no account was created
+      lastTransitionTime: "2026-12-22T09:00:02Z"

@@ -31,7 +31,10 @@
 #      approved request needs the same step-up (silver refused with the same denial, gold allowed and
 #      stamped), and, once set, it cannot be changed again (the CRD's rule);
 #   7. positive control: the binding exists and check 1's denial names the policy; negative control:
-#      with gatedActions.enabled=false the same patch is allowed.
+#      with gatedActions.enabled=false the same patch is allowed;
+#   8. creating and deleting an AccountInvitation needs krateo:loa:2 too, by the same installer
+#      template with the entry in this script (INVITE_ACTION; no installer ships it yet), while
+#      service accounts are exempt, so a namespace with an invitation in it can still be deleted.
 set -uo pipefail
 : "${KUBECONFIG:?point KUBECONFIG at a disposable kind cluster}"
 
@@ -145,6 +148,33 @@ componentValues:
 INSTEOF
 fi
 sed 's/enabled: true/enabled: false/' "$W/installer-on.yaml" > "$W/installer-off.yaml"
+# ---- THE AccountInvitation ENTRY, for the installer's list. A DELETE has no `object`, so the condition reads
+# only the caller. Service accounts are exempt: the namespace controller and the garbage collector delete
+# invitations when their namespace or a foreground deletion goes, and can never step up (identity-lifecycle's
+# own admission refuses a service account's create). Where the controller manager runs without
+# per-controller service accounts, it deletes as system:kube-controller-manager. ----
+cat > "$W/installer-invite.yaml" <<'INSTEOF'
+bootstrap:
+  coreProvider:
+    enabled: false
+componentValues:
+  gatedActions:
+    enabled: true
+    readerGroup: krateo:signed-in
+    actions:
+      - capability: identity-lifecycle.account-invitation.write
+        acr: gold
+        label: Inviting a person or withdrawing an invitation
+        match:
+          group: identity.krateo.io
+          resource: accountinvitations
+          verbs:
+            - create
+            - delete
+          apiVersions:
+            - v1alpha1
+        condition: "!request.userInfo.username.startsWith('system:serviceaccount:') && request.userInfo.username != 'system:kube-controller-manager'"
+INSTEOF
 if [ -n "$INSTALLER_REF" ]; then
   git init -q "$W/installer" && git -C "$W/installer" remote add origin https://github.com/krateo-platformops/installer \
     && git -C "$W/installer" fetch -q --depth 1 origin "$INSTALLER_REF" && git -C "$W/installer" checkout -q --detach FETCH_HEAD \
@@ -163,6 +193,8 @@ render() { helm template installer $INSTALLER_SRC \
 render "$W/installer-on.yaml" > "$W/gated-on.yaml" 2> "$W/render-on.err" \
   && pass "installer ($INSTALLER_WHAT) renders the gated-actions template (enabled=true)" \
   || { fail "render enabled=true"; cat "$W/render-on.err"; exit 1; }
+render "$W/installer-invite.yaml" > "$W/gated-invite.yaml" 2> "$W/render-invite.err" \
+  && pass "the installer renders the AccountInvitation entry" || { fail "render the AccountInvitation entry"; cat "$W/render-invite.err"; exit 1; }
 grep -q 'reason: Forbidden' "$W/gated-on.yaml" && pass "rendered policy carries reason: Forbidden" || fail "rendered policy has no reason: Forbidden"
 for k in ValidatingAdmissionPolicy ValidatingAdmissionPolicyBinding ConfigMap; do
   grep -q "^kind: $k\$" "$W/gated-on.yaml" && pass "rendered: $k" || fail "rendered: no $k"
@@ -200,6 +232,8 @@ image:
   tag: "$IL_IMAGE_TAG"
 controller:
   pollInterval: 15s
+accountInvitation:
+  enabled: true
 accessRequest:
   enabled: true
   namespace: $NS
@@ -403,6 +437,44 @@ kubectl delete -f "$W/gated-on.yaml" >/dev/null && pass "the rendered objects re
 allowed() { kubectl -n "$NS" "${SILVER[@]}" patch accessrequest gated-n --type merge -p "$DECIDE" >/dev/null 2>&1; }
 waitFor 60 allowed && pass "negative control: check 1's same patch is ALLOWED without the policy" || { fail "negative control: still refused"; diagnose; }
 expect "$(ar gated-n '{.spec.decision}')" Approved "negative control: the decision persisted"
+
+step "11. check 8: inviting a person and withdrawing need the second factor"
+invite() { # invite <username> <caller flags...>
+  local u=$1; shift
+  kubectl -n "$NS" "$@" create -f - 2>&1 <<INVEOF
+apiVersion: identity.krateo.io/v1alpha1
+kind: AccountInvitation
+metadata: {name: $u, namespace: $NS}
+spec: {username: $u, email: "$u@e2e.example.invalid", firstName: "Ex", lastName: "Why"}
+INVEOF
+}
+withdraw() { local u=$1; shift; kubectl -n "$NS" "$@" delete accountinvitation "$u" --timeout=60s 2>&1; }
+GOLD_USER=(--as=e2e-gold-user --as-group=users --as-group=krateo:loa:1 --as-group=krateo:loa:2)
+IPREFIX="krateo:step-up-required acr=gold capability=identity-lifecycle.account-invitation.write;"
+waitFor 60 sh -c "[ \"\$(kubectl -n $NS get namespacedvalidatingpolicy identity-lifecycle-account-invitation -o jsonpath='{.status.conditionStatus.ready}')\" = true ]" \
+  && pass "the invitation policy is ready" || fail "the invitation policy is not ready"
+ungated() { invite before "${SILVER[@]}" | grep -q created; }
+waitFor 60 ungated && pass "positive control: without the gate, silver invites" || { fail "silver cannot invite without the gate"; invite before "${SILVER[@]}"; }
+kubectl apply -f "$W/gated-invite.yaml" >/dev/null && pass "the gate applied as the installer renders it" || fail "apply the invitation gate"
+igated() { invite warm "${SILVER[@]}" --dry-run=server | grep -qF "$IPREFIX"; }
+waitFor 60 igated || echo "  (not yet refusing after 120s; the checks below decide)"
+has "$(invite inv-a "${SILVER[@]}")" "$IPREFIX" "silver: inviting is refused with the step-up marker"
+has "$(invite inv-a "${GOLD[@]}")" "created" "gold: the same invitation is created"
+has "$(withdraw inv-a "${SILVER[@]}")" "$IPREFIX" "silver: withdrawing is refused with the step-up marker"
+has "$(withdraw inv-a "${GOLD[@]}")" "deleted" "gold: withdrawing works"
+has "$(kubectl -n "$NS" "${SILVER[@]}" annotate accountinvitation before access.krateo.io/resend=1 2>&1)" "annotated" "silver: asking for the mail again needs no second factor"
+has "$(invite inv-b "${GOLD_USER[@]}")" 'User "e2e-gold-user" cannot create' "somebody who is no administrator is refused by RBAC, second factor or not"
+out=$(invite inv-b --as=e2e-user --as-group=users --as-group=krateo:loa:1)
+has "$out" 'User "e2e-user" cannot create' "and without the second factor as well"
+invite inv-c "${GOLD[@]}" >/dev/null; invite inv-d "${GOLD[@]}" >/dev/null
+n=$(kubectl -n "$NS" get accountinvitations --no-headers 2>/dev/null | wc -l | tr -d ' '); expect "$n" 3 "three invitations are in the namespace"
+# The AccessRequests of the checks above are not what is tested here, and the old controller image cannot take its
+# finalizer off a request with a priorTrialChoice (it drops the field it does not know), so they are cleared by hand.
+kubectl -n "$NS" delete accessrequests --all --wait=false >/dev/null 2>&1
+for a in $(kubectl -n "$NS" get accessrequests -o name); do kubectl -n "$NS" patch "$a" --type merge -p '{"metadata":{"finalizers":null}}' >/dev/null 2>&1; done
+expect "$(kubectl -n "$NS" get accessrequests --no-headers 2>/dev/null | wc -l | tr -d ' ')" 0 "no AccessRequest is left to hold the namespace"
+kubectl delete ns "$NS" --timeout=120s >/dev/null 2>&1 && pass "with the gate on, the namespace and its invitations are deleted" \
+  || { fail "the namespace hangs"; kubectl get ns "$NS" -o jsonpath='{.status.conditions}'; echo; }
 
 echo
 if [ "$FAILS" -eq 0 ]; then echo "ALL PASS"; else echo "$FAILS FAILED"; diagnose; exit 1; fi
