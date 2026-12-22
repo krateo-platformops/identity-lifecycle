@@ -2,7 +2,7 @@
 # -----------------
 # Both images are pinned by digest; the tag says which version it is. Dependabot moves them
 # (.github/dependabot.yml).
-FROM golang:1.26-bookworm@sha256:d82c8c8dab5c865232fec0667bc1d1e7796800739ec1cac0c9ba88dd744adeb0 AS builder
+FROM golang:1.27-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e AS builder
 LABEL stage=builder
 
 ARG DEBIAN_FRONTEND=noninteractive
