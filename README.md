@@ -736,9 +736,9 @@ ones before it):
    `identity.krateo.io/user` so the leaver removes it, and the controller waits for it to report the user `Member`
    (read from Keycloak by the KOG): `status.group` is set then, and no email goes out before. Until then Ready says
    `GroupMembershipPending` (a Warning event after 5 minutes); a `GroupMembership` of that name asking for another
-   membership is `GroupMembershipConflict`, never overwritten. That is also what somebody meets who left, whose account
-   was deleted, and who asks again with the same address: the old GroupMembership is for the account of then. A cluster
-   administrator deletes it, and the request goes on; the chart gives the deciders no rights on GroupMemberships.
+   membership is `GroupMembershipConflict`, never overwritten. It says so when that object is for an
+   earlier account with the same username that nobody had signed in with. A username somebody has signed in with stays theirs:
+   the request is a `Conflict` before it gets here ([why](#a-username-stays)).
 3. **The set-password email**: `PUT .../users/{id}/execute-actions-email` with
    `["VERIFY_EMAIL","UPDATE_PASSWORD"]` (a list per installation, `accessRequest.email.actions`: a closed list
    of VERIFY_EMAIL, UPDATE_PASSWORD and CONFIGURE_TOTP, which also makes the person set up an authenticator app in the
@@ -1251,10 +1251,15 @@ anything and once more before it deletes: somebody who has signed in keeps the a
 - If the controller never learned whether the account was created, it looks once more two minutes after the deletion before it
   lets go.
 
-Deleting an invitation after the first sign-in changes nothing. Its GroupMemberships stay as well, and they are for that account
-only. If the account is deleted later and somebody is invited under the same username, the new invitation waits and names the old
-GroupMembership. A cluster administrator deletes it, and the invitation goes on; the chart gives the `accessRequest.deciders` no
-rights on GroupMemberships.
+Deleting an invitation after the first sign-in changes nothing. Its GroupMemberships stay as well.
+
+<a id="a-username-stays"></a>**A username stays with the person who has signed in with it,** also after their account is deleted: authn keeps it, because a
+username names one person in the audit records, so it is not given to another account. An invitation under that username fails with
+`UsernameTaken`: invite the person under another username. **Do not delete their `<username>-clientconfig` Secret to free the
+name.** A policy may have generated their namespace from it, and deleting the Secret then deletes the namespace too
+([authn, "Moving a name to a new identity"](https://github.com/krateo-platformops/authn/blob/main/docs/behavior.md#moving-a-name-to-a-new-identity)). If the name is
+free all the same, a GroupMembership left over from the earlier account is not taken over: the invitation waits and names it
+until a cluster administrator deletes it. The chart gives the `accessRequest.deciders` no rights on GroupMemberships.
 
 If `accessRequest.authn.usernameReserve.enabled` is switched off while invitations are open, withdrawing one no longer
 releases the username that was reserved for it. Withdraw them first, or release those names at authn by hand.
