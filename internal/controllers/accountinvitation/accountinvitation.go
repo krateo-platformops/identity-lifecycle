@@ -1,0 +1,582 @@
+// Package accountinvitation reconciles AccountInvitations: an administrator invites a
+// person, and the controller creates the account, joins its groups and has the identity
+// provider mail the person a link to set their password.
+//
+// Every step is stored in the status before the next one is sent, so a pass that starts
+// again repeats none that is done. A step that fails is tried again at a time that is
+// stored too: whatever wakes the controller, nothing is sent before it.
+//
+// The object is trusted only as the admission policy leaves it: without the stamp of the
+// inviting person nothing is done, and nobody is asked anything.
+package accountinvitation
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/trace"
+	"k8s.io/apimachinery/pkg/api/equality"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/util/retry"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	"github.com/krateo-platformops/audit"
+	plumbingevent "github.com/krateo-platformops/plumbing/kubeutil/event"
+	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
+	"github.com/krateo-platformops/provider-runtime/pkg/logging"
+
+	"github.com/krateo-platformops/identity-lifecycle/apis/accountinvitation/v1alpha1"
+	groupmembershipv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/groupmembership/v1alpha1"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/authn"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
+	"github.com/krateo-platformops/identity-lifecycle/internal/naming"
+	"github.com/krateo-platformops/identity-lifecycle/internal/provisioning"
+)
+
+const tracerName = "github.com/krateo-platformops/identity-lifecycle/internal/controllers/accountinvitation"
+
+// AttributeInvitationUID is the user attribute that carries the invitation's UID: the
+// proof that an account is this invitation's. It is the attribute access requests use, on
+// purpose: the realm's user profile declares it already (edit and view for admins only),
+// so that no realm is without it, and a UID says by itself which object it means. In a
+// realm that drops it, an account whose creation lost its answer is never recognised.
+const AttributeInvitationUID = "krateo-access-request-uid"
+
+// Defaults.
+const (
+	DefaultBackoffBase    = 30 * time.Second
+	DefaultBackoffMax     = 15 * time.Minute
+	DefaultResendInterval = time.Minute
+	// membershipPoll is the least often a pending group is looked at; its GroupMembership
+	// wakes the invitation earlier.
+	membershipPoll = time.Minute
+)
+
+// Event reasons and actions.
+const (
+	reasonAccountCreated plumbingevent.Reason = "AccountCreated"
+	reasonMailSent       plumbingevent.Reason = "InvitationMailSent"
+	reasonSignedIn       plumbingevent.Reason = "SignedIn"
+	reasonWithdrawn      plumbingevent.Reason = "InvitationWithdrawn"
+	reasonKept           plumbingevent.Reason = "AccountKept"
+
+	actionProvision plumbingevent.Action = "Provision"
+	actionWithdraw  plumbingevent.Action = "Withdraw"
+)
+
+// Accounts closes an account (idp.Gateway).
+type Accounts interface {
+	Disable(ctx context.Context, username string) (idp.Write, error)
+	Logout(ctx context.Context, username string) (idp.Write, error)
+}
+
+// Groups tells whether a group exists (idp.Keycloak).
+type Groups interface {
+	GroupExists(ctx context.Context, path string) (bool, error)
+}
+
+// Settings of the controller.
+type Settings struct {
+	Rules GroupRules
+	// Realm the memberships are written in; Issuer as in its ID tokens.
+	Realm, Issuer string
+	// Mail is what the person is asked to do, and where the link leads.
+	Mail idp.ActionsEmail
+	// BackoffBase and BackoffMax: the wait after a failed attempt doubles from the base
+	// up to the maximum.
+	BackoffBase, BackoffMax time.Duration
+	// ResendInterval is the least time between two mails to one person.
+	ResendInterval time.Duration
+	// PollInterval is how often a person who has not signed in yet is looked for.
+	PollInterval time.Duration
+}
+
+// Reconciler reconciles AccountInvitations.
+type Reconciler struct {
+	kube     client.Client
+	reader   client.Reader // uncached: every decision is on the stored status
+	steps    *provisioning.Steps
+	accounts Accounts
+	groups   Groups
+	opts     Settings
+	log      logging.Logger
+	rec      plumbingevent.Recorder
+	audit    *audit.Emitter
+	tracer   trace.Tracer
+	now      func() time.Time
+}
+
+// NewReconciler builds the reconciler. steps carries the clients.
+func NewReconciler(steps *provisioning.Steps, accounts Accounts, groups Groups, s Settings, log logging.Logger, rec plumbingevent.Recorder) *Reconciler {
+	if s.BackoffBase <= 0 {
+		s.BackoffBase = DefaultBackoffBase
+	}
+	if s.BackoffMax < s.BackoffBase {
+		s.BackoffMax = max(s.BackoffBase, DefaultBackoffMax)
+	}
+	if s.ResendInterval <= 0 {
+		s.ResendInterval = DefaultResendInterval
+	}
+	if s.PollInterval <= 0 {
+		s.PollInterval = membershipPoll
+	}
+	return &Reconciler{kube: steps.Kube, reader: steps.Reader, steps: steps, accounts: accounts, groups: groups, opts: s,
+		log: log, rec: rec, audit: steps.Audit, tracer: otel.Tracer(tracerName), now: time.Now}
+}
+
+// again asks for another pass after d.
+func again(d time.Duration) (reconcile.Result, error) {
+	return reconcile.Result{RequeueAfter: max(d, time.Second)}, nil
+}
+
+// Reconcile implements reconcile.Reconciler.
+func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
+	ctx, span := r.tracer.Start(ctx, "accountinvitation.reconcile")
+	defer span.End()
+
+	inv := &v1alpha1.AccountInvitation{}
+	if err := r.reader.Get(ctx, req.NamespacedName, inv); err != nil {
+		return reconcile.Result{}, client.IgnoreNotFound(err)
+	}
+	owned := controllerutil.ContainsFinalizer(inv, v1alpha1.Finalizer)
+	if !inv.DeletionTimestamp.IsZero() {
+		if !owned {
+			return reconcile.Result{}, nil
+		}
+		return r.withdraw(ctx, inv)
+	}
+
+	// The stamp is the admission policy's. A ServiceAccount never invites; the policy
+	// refuses it too.
+	by := inv.GetAnnotations()[v1alpha1.AnnotationInvitedBy]
+	if by == "" || strings.HasPrefix(by, "system:serviceaccount:") {
+		return r.fail(ctx, inv, v1alpha1.ReasonNotAttributed, "the invitation does not say who invited; nothing was done")
+	}
+	switch inv.Status.Phase {
+	case v1alpha1.PhaseSignedIn:
+		return reconcile.Result{}, r.release(ctx, inv)
+	case v1alpha1.PhaseFailed:
+		if owned && inv.Status.KeycloakUserID == "" {
+			return reconcile.Result{}, r.release(ctx, inv) // no account came of it
+		}
+		return reconcile.Result{}, nil
+	}
+	if inv.Status.MailSentAt != nil {
+		return r.await(ctx, inv)
+	}
+	if d := r.untilNext(inv); d > 0 {
+		return again(d)
+	}
+	inv.Status.InvitedBy = by // stored with the first write below
+	return r.provision(ctx, inv)
+}
+
+// provision brings the invitation to its first mail.
+func (r *Reconciler) provision(ctx context.Context, inv *v1alpha1.AccountInvitation) (reconcile.Result, error) {
+	for _, g := range inv.Spec.Groups {
+		if r.opts.Rules.Admits(g) {
+			continue
+		}
+		if inv.Status.KeycloakUserID == "" {
+			return r.fail(ctx, inv, v1alpha1.ReasonGroupNotAllowed, fmt.Sprintf("group %s is not allowed; no account was created", g))
+		}
+		// The settings changed after the account was created: it does not stay open.
+		if err := r.closeAccount(ctx, inv, inv.Spec.Username); err != nil {
+			return r.later(ctx, inv, v1alpha1.ReasonIdentityProviderUnavailable, "the account could not be disabled", err)
+		}
+		return r.fail(ctx, inv, v1alpha1.ReasonGroupNotAllowed, fmt.Sprintf("group %s is not allowed any more; the account is disabled", g))
+	}
+	if inv.Status.KeycloakUserID == "" {
+		if done, res, err := r.account(ctx, inv); !done || err != nil {
+			return res, err
+		}
+	}
+	if done, res, err := r.join(ctx, inv); !done || err != nil {
+		return res, err
+	}
+	return r.firstMail(ctx, inv)
+}
+
+// account checks the name and the groups and creates the account. done is false when the
+// pass ends here, with res and err as its answer.
+func (r *Reconciler) account(ctx context.Context, inv *v1alpha1.AccountInvitation) (done bool, res reconcile.Result, err error) {
+	stop := func(res reconcile.Result, err error) (bool, reconcile.Result, error) { return false, res, err }
+	p := request(inv)
+
+	if err := naming.CheckUsername(inv.Spec.Username); err != nil {
+		return stop(r.fail(ctx, inv, v1alpha1.ReasonInvalidUsername, fmt.Sprintf("the username is refused: %v; no account was created", err)))
+	}
+	for _, g := range inv.Spec.Groups {
+		ok, err := r.groups.GroupExists(ctx, g)
+		if err != nil {
+			return stop(r.later(ctx, inv, v1alpha1.ReasonIdentityProviderUnavailable, "the identity provider could not be asked for a group", err))
+		}
+		if !ok {
+			return stop(r.fail(ctx, inv, v1alpha1.ReasonGroupNotFound, fmt.Sprintf("group %s does not exist; no account was created", g)))
+		}
+	}
+	taken := func() (bool, reconcile.Result, error) {
+		return stop(r.fail(ctx, inv, v1alpha1.ReasonUsernameTaken, "the username is taken; no account was created"))
+	}
+	id, foreign, err := r.holder(ctx, p)
+	if err != nil {
+		return stop(r.later(ctx, inv, v1alpha1.ReasonIdentityProviderUnavailable, "the identity provider could not be asked for the username", err))
+	}
+	if foreign {
+		return taken()
+	}
+	v, err := r.steps.CheckName(ctx, p, nil, true)
+	if err != nil {
+		return stop(r.later(ctx, inv, v1alpha1.ReasonNameCheckUnavailable, "the username could not be checked", err))
+	}
+	switch {
+	case v.Available:
+	case v.Reason == authn.ReasonReserved, v.Reason == authn.ReasonInvalid:
+		return stop(r.fail(ctx, inv, v1alpha1.ReasonInvalidUsername, fmt.Sprintf("the username is refused (%s); no account was created", v.Reason)))
+	default:
+		return taken()
+	}
+
+	if id == "" {
+		// From here on there may be an account: deleting the invitation has to close it.
+		if err := r.hold(ctx, inv); err != nil {
+			return stop(reconcile.Result{}, err)
+		}
+		var exists bool
+		id, exists, err = r.steps.CreateUser(ctx, p)
+		if err == nil && exists {
+			// A 409 names neither the username nor the address: look who has the name.
+			if id, foreign, err = r.holder(ctx, p); err == nil && foreign {
+				return taken()
+			}
+			if err == nil && id == "" {
+				return stop(r.fail(ctx, inv, v1alpha1.ReasonEmailAlreadyUsed, "the e-mail address is already used; no account was created"))
+			}
+		}
+		if err != nil {
+			// The account may exist all the same: the next pass finds it by its attribute.
+			return stop(r.later(ctx, inv, v1alpha1.ReasonIdentityProviderUnavailable, "the identity provider did not confirm the account", err))
+		}
+	} else if err := r.hold(ctx, inv); err != nil {
+		return stop(reconcile.Result{}, err)
+	}
+	// Stored before anything else is sent: every later step addresses this account.
+	if err := r.store(ctx, inv, func(st *v1alpha1.AccountInvitationStatus) {
+		st.KeycloakUserID, st.Phase = id, v1alpha1.PhaseCreating
+		st.Failures, st.NextAttemptAt = 0, nil
+		r.ready(st, metav1.ConditionFalse, commonv1.ReasonCreating, "the account is being set up")
+	}); err != nil {
+		return stop(reconcile.Result{}, fmt.Errorf("the account %s exists, but its id cannot be stored: %w", id, err))
+	}
+	r.log.Info("Account created", "invitation", inv.Name, "userId", id)
+	r.rec.Event(inv, plumbingevent.Normal(reasonAccountCreated, actionProvision, "the account exists at the identity provider"))
+	return true, reconcile.Result{}, nil
+}
+
+// holder looks who has the username: this invitation's account (its id), somebody else
+// (foreign), or nobody.
+func (r *Reconciler) holder(ctx context.Context, p provisioning.Request) (id string, foreign bool, err error) {
+	id, err = r.steps.Gateway.LookupUserID(ctx, p.Username)
+	if err != nil || id == "" {
+		return "", false, err
+	}
+	own, err := r.steps.OwnUser(ctx, p)
+	if err != nil {
+		return "", false, err
+	}
+	if own == nil || own.ID != id {
+		return "", true, nil
+	}
+	return id, false, nil
+}
+
+// join asks for every membership and goes on once each is in effect.
+func (r *Reconciler) join(ctx context.Context, inv *v1alpha1.AccountInvitation) (done bool, res reconcile.Result, err error) {
+	waiting := ""
+	reason := commonv1.ReasonCreating
+	for _, want := range r.memberships(inv) {
+		j, err := r.steps.Join(ctx, want)
+		if err != nil {
+			return false, reconcile.Result{}, err
+		}
+		group := want.Spec.Group
+		switch {
+		case j.State == provisioning.JoinMember:
+		case j.State == provisioning.JoinConflict:
+			waiting = fmt.Sprintf("GroupMembership %s exists with another membership; it is not overwritten and no mail is sent", want.Name)
+		case j.State == provisioning.JoinNotAdmitted:
+			waiting = fmt.Sprintf("GroupMembership %s for group %s is not admitted by the API server; no mail is sent until it is", want.Name, group)
+		case missing(j.Membership):
+			// It existed before the account was created. The account stays, and so does
+			// the wish: the KOG asks again.
+			waiting, reason = fmt.Sprintf("group %s does not exist any more; no mail is sent until it does", group), v1alpha1.ReasonGroupNotFound
+		default:
+			waiting = fmt.Sprintf("waiting for group %s to have the person as a member", group)
+		}
+	}
+	if waiting == "" {
+		return true, reconcile.Result{}, nil
+	}
+	if err := r.store(ctx, inv, func(st *v1alpha1.AccountInvitationStatus) {
+		st.Phase = v1alpha1.PhaseCreating
+		st.Failures, st.NextAttemptAt = 0, nil
+		if reason == v1alpha1.ReasonGroupNotFound {
+			st.NextAttemptAt = &metav1.Time{Time: r.now().Add(membershipPoll)}
+		}
+		r.ready(st, metav1.ConditionFalse, reason, waiting)
+	}); err != nil {
+		return false, reconcile.Result{}, err
+	}
+	res, err = again(membershipPoll)
+	return false, res, err
+}
+
+// missing reports whether a membership waits because its group is gone.
+func missing(gm *groupmembershipv1alpha1.GroupMembership) bool {
+	for _, c := range gm.Status.Conditions {
+		if c.Status == metav1.ConditionFalse && c.Reason == groupmembershipv1alpha1.ReasonGroupNotFound {
+			return true
+		}
+	}
+	return false
+}
+
+// firstMail sends the first mail. The attempt is stored before it is made: after a crash
+// in between nobody can tell whether it went out, so it is sent again, but not before its
+// time. Better a second mail than none.
+func (r *Reconciler) firstMail(ctx context.Context, inv *v1alpha1.AccountInvitation) (reconcile.Result, error) {
+	if err := r.store(ctx, inv, func(st *v1alpha1.AccountInvitationStatus) { r.attempt(st) }); err != nil {
+		return reconcile.Result{}, err
+	}
+	if why, err := r.send(ctx, inv); err != nil {
+		if err := r.store(ctx, inv, func(st *v1alpha1.AccountInvitationStatus) {
+			r.ready(st, metav1.ConditionFalse, v1alpha1.ReasonMailFailed, fmt.Sprintf("the identity provider did not accept the mail (%s, attempt %d); it is tried again", why, st.Failures))
+		}); err != nil {
+			return reconcile.Result{}, err
+		}
+		return again(r.untilNext(inv))
+	}
+	// A mail asked for again before the first one went out is answered by it.
+	return r.mailed(ctx, inv, inv.GetAnnotations()[v1alpha1.AnnotationResend])
+}
+
+// resend sends the mail once more because an administrator asked. The value is used up
+// before the mail is sent: a request is answered once and never repeats itself.
+func (r *Reconciler) resend(ctx context.Context, inv *v1alpha1.AccountInvitation, value string) (reconcile.Result, error) {
+	if err := r.store(ctx, inv, func(st *v1alpha1.AccountInvitationStatus) { st.LastResend = value }); err != nil {
+		return reconcile.Result{}, err
+	}
+	if why, err := r.send(ctx, inv); err != nil {
+		if err := r.store(ctx, inv, func(st *v1alpha1.AccountInvitationStatus) {
+			r.ready(st, metav1.ConditionFalse, v1alpha1.ReasonMailFailed, fmt.Sprintf("the identity provider did not accept the mail that was asked for again (%s); ask once more to send it. The first mail was accepted", why))
+		}); err != nil {
+			return reconcile.Result{}, err
+		}
+		return again(r.opts.PollInterval)
+	}
+	return r.mailed(ctx, inv, value)
+}
+
+// send asks the identity provider for the mail and answers why it was not accepted.
+func (r *Reconciler) send(ctx context.Context, inv *v1alpha1.AccountInvitation) (why string, err error) {
+	w, err := r.steps.SendMail(ctx, request(inv), inv.Status.KeycloakUserID, r.opts.Mail)
+	if err != nil {
+		why = provisioning.MailFailureReason(w)
+		r.log.Info("The mail was not accepted", "invitation", inv.Name, "why", why)
+		r.rec.Event(inv, plumbingevent.Warning(plumbingevent.Reason(v1alpha1.ReasonMailFailed), actionProvision, fmt.Errorf("the identity provider did not accept the mail (%s)", why)))
+	}
+	return why, err
+}
+
+// mailed stores that the identity provider accepted a mail.
+func (r *Reconciler) mailed(ctx context.Context, inv *v1alpha1.AccountInvitation, resend string) (reconcile.Result, error) {
+	if err := r.store(ctx, inv, func(st *v1alpha1.AccountInvitationStatus) {
+		st.MailSentAt = &metav1.Time{Time: r.now()}
+		st.Phase = v1alpha1.PhaseMailSent
+		st.Failures, st.NextAttemptAt = 0, nil
+		if resend != "" {
+			st.LastResend = resend
+		}
+		r.ready(st, metav1.ConditionTrue, commonv1.ReasonAvailable, "the mail was accepted by the identity provider; waiting for the first sign-in")
+	}); err != nil {
+		return reconcile.Result{}, fmt.Errorf("the mail was sent, but that cannot be stored: %w", err)
+	}
+	r.rec.Event(inv, plumbingevent.Normal(reasonMailSent, actionProvision, "the identity provider accepted the mail"))
+	return again(r.opts.PollInterval)
+}
+
+// await looks for the first sign-in, and sends the mail again when asked.
+func (r *Reconciler) await(ctx context.Context, inv *v1alpha1.AccountInvitation) (reconcile.Result, error) {
+	v, err := r.steps.CheckName(ctx, request(inv), r.claimant(inv), false)
+	if provisioning.SignedIn(v, err) {
+		if err := r.store(ctx, inv, func(st *v1alpha1.AccountInvitationStatus) {
+			st.SignedInAt = &metav1.Time{Time: r.now()}
+			st.Phase = v1alpha1.PhaseSignedIn
+			st.Failures, st.NextAttemptAt = 0, nil
+			r.ready(st, metav1.ConditionTrue, commonv1.ReasonAvailable, "the person signed in")
+		}); err != nil {
+			return reconcile.Result{}, err
+		}
+		r.rec.Event(inv, plumbingevent.Normal(reasonSignedIn, actionProvision, "the person signed in for the first time"))
+		return reconcile.Result{}, r.release(ctx, inv)
+	}
+	if err != nil {
+		r.log.Info("Cannot see whether the person signed in; asked again", "invitation", inv.Name, "error", err.Error())
+	}
+	resend := inv.GetAnnotations()[v1alpha1.AnnotationResend]
+	if resend == "" || resend == inv.Status.LastResend || err != nil {
+		// Without an answer about the sign-in no mail goes out: none after the first one.
+		return again(r.opts.PollInterval)
+	}
+	if wait := inv.Status.MailSentAt.Add(r.opts.ResendInterval).Sub(r.now()); wait > 0 {
+		return again(min(wait, r.opts.PollInterval))
+	}
+	return r.resend(ctx, inv, resend)
+}
+
+func (r *Reconciler) claimant(inv *v1alpha1.AccountInvitation) *authn.Claimant {
+	return &authn.Claimant{Strategy: "oidc", Issuer: r.opts.Issuer, Subject: inv.Status.KeycloakUserID}
+}
+
+// fail ends the invitation: an administrator has to act. Without an account the
+// finalizer goes too, so that a new invitation can take its place at once.
+func (r *Reconciler) fail(ctx context.Context, inv *v1alpha1.AccountInvitation, reason commonv1.ConditionReason, msg string) (reconcile.Result, error) {
+	before := inv.GetCondition(commonv1.TypeReady).Reason
+	if err := r.store(ctx, inv, func(st *v1alpha1.AccountInvitationStatus) {
+		st.Phase = v1alpha1.PhaseFailed
+		st.Failures, st.NextAttemptAt = 0, nil
+		r.ready(st, metav1.ConditionFalse, reason, msg)
+	}); err != nil {
+		return reconcile.Result{}, err
+	}
+	if before != reason {
+		r.rec.Event(inv, plumbingevent.Warning(plumbingevent.Reason(reason), actionProvision, errors.New(msg)))
+	}
+	if inv.Status.KeycloakUserID == "" {
+		return reconcile.Result{}, r.release(ctx, inv)
+	}
+	return reconcile.Result{}, nil
+}
+
+// later stores a failed attempt and the time of the next one.
+func (r *Reconciler) later(ctx context.Context, inv *v1alpha1.AccountInvitation, reason commonv1.ConditionReason, msg string, cause error) (reconcile.Result, error) {
+	r.log.Info(msg+"; the next attempt is stored", "invitation", inv.Name, "error", cause.Error())
+	if err := r.store(ctx, inv, func(st *v1alpha1.AccountInvitationStatus) {
+		if st.Phase == "" {
+			st.Phase = v1alpha1.PhaseCreating
+		}
+		r.attempt(st)
+		r.ready(st, metav1.ConditionFalse, reason, msg+"; it is tried again")
+	}); err != nil {
+		return reconcile.Result{}, err
+	}
+	return again(r.untilNext(inv))
+}
+
+// attempt counts an attempt and stores when the next one may be made. Only the steps up
+// to the first mail (phase Creating) have a next attempt.
+func (r *Reconciler) attempt(st *v1alpha1.AccountInvitationStatus) {
+	d := r.opts.BackoffBase
+	for i := int32(0); i < st.Failures && d < r.opts.BackoffMax; i++ {
+		d *= 2
+	}
+	st.Failures++
+	st.NextAttemptAt = &metav1.Time{Time: r.now().Add(min(d, r.opts.BackoffMax))}
+}
+
+// untilNext is the wait until the stored next attempt; not positive when it is due.
+func (r *Reconciler) untilNext(inv *v1alpha1.AccountInvitation) time.Duration {
+	if inv.Status.NextAttemptAt == nil {
+		return 0
+	}
+	return inv.Status.NextAttemptAt.Sub(r.now())
+}
+
+// ready sets the Ready condition; its LastTransitionTime moves only with its status.
+func (r *Reconciler) ready(st *v1alpha1.AccountInvitationStatus, status metav1.ConditionStatus, reason commonv1.ConditionReason, msg string) {
+	at := metav1.NewTime(r.now())
+	if old := st.GetCondition(commonv1.TypeReady); old.Status == status && !old.LastTransitionTime.IsZero() {
+		at = old.LastTransitionTime
+	}
+	st.SetConditions(commonv1.Condition{Type: commonv1.TypeReady, Status: status, LastTransitionTime: at, Reason: reason, Message: msg})
+}
+
+// store writes the status, if change changes it. On a conflict the object is read again
+// and the change made on what it says now: only this controller writes the status.
+func (r *Reconciler) store(ctx context.Context, inv *v1alpha1.AccountInvitation, change func(*v1alpha1.AccountInvitationStatus)) error {
+	invitedBy := inv.Status.InvitedBy
+	first := true
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		if !first {
+			fresh := &v1alpha1.AccountInvitation{}
+			if err := r.reader.Get(ctx, client.ObjectKeyFromObject(inv), fresh); err != nil {
+				return err
+			}
+			*inv = *fresh
+			inv.Status.InvitedBy = invitedBy
+		}
+		first = false
+		before := inv.Status.DeepCopy()
+		change(&inv.Status)
+		if equality.Semantic.DeepEqual(before, &inv.Status) {
+			return nil
+		}
+		return r.kube.Status().Update(ctx, inv)
+	})
+}
+
+// hold sets the finalizer.
+func (r *Reconciler) hold(ctx context.Context, inv *v1alpha1.AccountInvitation) error {
+	return r.finalizer(ctx, inv, controllerutil.AddFinalizer)
+}
+
+// release takes the finalizer off. The object may be gone after it.
+func (r *Reconciler) release(ctx context.Context, inv *v1alpha1.AccountInvitation) error {
+	return r.finalizer(ctx, inv, controllerutil.RemoveFinalizer)
+}
+
+func (r *Reconciler) finalizer(ctx context.Context, inv *v1alpha1.AccountInvitation, change func(client.Object, string) bool) error {
+	status := inv.Status.DeepCopy()
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		fresh := &v1alpha1.AccountInvitation{}
+		if err := r.reader.Get(ctx, client.ObjectKeyFromObject(inv), fresh); err != nil {
+			return err
+		}
+		if fresh.UID != inv.UID {
+			return nil // another object of the same name
+		}
+		if !change(fresh, v1alpha1.Finalizer) {
+			*inv = *fresh
+			return nil
+		}
+		if err := r.kube.Update(ctx, fresh); err != nil {
+			return err
+		}
+		*inv = *fresh
+		return nil
+	})
+	inv.Status = *status // what this pass knows, stored or not
+	return client.IgnoreNotFound(err)
+}
+
+// request is the person the invitation asks an account for, on its behalf.
+func request(inv *v1alpha1.AccountInvitation) provisioning.Request {
+	gvk := v1alpha1.AccountInvitationGroupVersionKind
+	return provisioning.Request{
+		Cause: audit.CauseRef{
+			Group: gvk.Group, Version: gvk.Version, Resource: v1alpha1.AccountInvitationResource,
+			Namespace: inv.Namespace, Name: inv.Name, UID: string(inv.UID), Generation: inv.Generation,
+		},
+		UIDAttribute: AttributeInvitationUID,
+		Username:     inv.Spec.Username,
+		Email:        inv.Spec.Email,
+		FirstName:    inv.Spec.FirstName,
+		LastName:     inv.Spec.LastName,
+	}
+}

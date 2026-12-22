@@ -1,0 +1,378 @@
+package accountinvitation
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	plumbingevent "github.com/krateo-platformops/plumbing/kubeutil/event"
+	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
+	"github.com/krateo-platformops/provider-runtime/pkg/logging"
+
+	"github.com/krateo-platformops/identity-lifecycle/apis/accountinvitation/v1alpha1"
+	groupmembershipv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/groupmembership/v1alpha1"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/authn"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
+	"github.com/krateo-platformops/identity-lifecycle/internal/provisioning"
+)
+
+const (
+	ns      = "people"
+	uid     = "uid-invitation"
+	address = "ada@example.com"
+)
+
+var errDown = errors.New("no answer")
+
+type account struct {
+	id, username, email string
+	uids                []string
+	enabled             bool
+	logouts             int
+}
+
+// world is the API server, the identity provider, authn and the GroupMembership
+// controller around one invitation, with a clock the test moves. Every request the
+// controller sends passes op, which can refuse it before or after its effect.
+type world struct {
+	t     *testing.T
+	kube  client.Client
+	now   time.Time
+	opts  Settings
+	calls []string // every request, in order
+
+	accounts map[string]*account
+	groups   map[string]bool
+	mails    []time.Time
+	// authn's answers.
+	unavailable string // a reason; empty: available
+	signedIn    bool
+	// down makes a kind of request fail until it is taken away.
+	down map[string]bool
+	// trip fails the request with this number once, before or after its effect.
+	trip  int
+	after bool
+
+	events []string
+}
+
+func newWorld(t *testing.T, change func(*v1alpha1.AccountInvitation)) *world {
+	t.Helper()
+	w := &world{t: t, now: time.Date(2026, 12, 22, 9, 0, 0, 0, time.UTC), accounts: map[string]*account{},
+		groups: map[string]bool{"/team-a": true, "/team-b": true}, down: map[string]bool{},
+		opts: Settings{Rules: GroupRules{Allowed: []string{"/team-a", "/team-b"}, Protected: []string{"admins"}},
+			Realm: "r", Issuer: "https://idp.example.com/realms/r", PollInterval: time.Minute,
+			Mail: idp.ActionsEmail{Actions: []string{idp.ActionVerifyEmail, idp.ActionUpdatePassword}}}}
+	inv := &v1alpha1.AccountInvitation{
+		ObjectMeta: metav1.ObjectMeta{Name: "ada", Namespace: ns, UID: uid, Annotations: map[string]string{v1alpha1.AnnotationInvitedBy: "grace"}},
+		Spec:       v1alpha1.AccountInvitationSpec{Username: "ada", Email: address, FirstName: "Ada", LastName: "Example", Groups: []string{"/team-a", "/team-b"}},
+	}
+	if change != nil {
+		change(inv)
+	}
+	sch := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{v1alpha1.SchemeBuilder.AddToScheme, groupmembershipv1alpha1.SchemeBuilder.AddToScheme} {
+		if err := add(sch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.kube = fake.NewClientBuilder().WithScheme(sch).WithObjects(inv).
+		WithStatusSubresource(&v1alpha1.AccountInvitation{}, &groupmembershipv1alpha1.GroupMembership{}).Build()
+	return w
+}
+
+func (w *world) op(kind string, effect func() error) error {
+	w.calls = append(w.calls, kind)
+	hit := len(w.calls) == w.trip
+	if w.down[kind] || hit && !w.after {
+		return errDown
+	}
+	if err := effect(); err != nil {
+		return err
+	}
+	if hit {
+		return errDown
+	}
+	return nil
+}
+
+func (w *world) count(kind string) (n int) {
+	for _, c := range w.calls {
+		if c == kind {
+			n++
+		}
+	}
+	return n
+}
+
+// ---- the identity provider
+
+func (w *world) add(username, email string, uids ...string) *account {
+	a := &account{id: fmt.Sprintf("id-%d", len(w.accounts)+1), username: username, email: email, uids: uids, enabled: true}
+	w.accounts[a.id] = a
+	return a
+}
+
+func (w *world) named(username string) *account {
+	for _, a := range w.accounts {
+		if a.username == username {
+			return a
+		}
+	}
+	return nil
+}
+
+func (w *world) LookupUserID(_ context.Context, username string) (id string, err error) {
+	err = w.op("lookup", func() error {
+		if a := w.named(username); a != nil {
+			id = a.id
+		}
+		return nil
+	})
+	return id, err
+}
+
+func (w *world) UsersWithAttribute(_ context.Context, _, value string) (us []idp.User, err error) {
+	err = w.op("search", func() error {
+		for _, a := range w.accounts {
+			if len(a.uids) == 1 && a.uids[0] == value {
+				us = append(us, idp.User{ID: a.id, Username: a.username, Attributes: map[string][]string{AttributeInvitationUID: a.uids}})
+			}
+		}
+		return nil
+	})
+	return us, err
+}
+
+func (w *world) CreateUser(_ context.Context, u idp.NewUser) (id string, wr idp.Write, err error) {
+	err = w.op("create", func() error {
+		for _, a := range w.accounts {
+			if a.username == u.Username || a.email == u.Email {
+				return fmt.Errorf("409: %w", idp.ErrUserExists)
+			}
+		}
+		id = w.add(u.Username, u.Email, u.Attributes[AttributeInvitationUID]...).id
+		return nil
+	})
+	return id, idp.Write{Method: "POST"}, err
+}
+
+func (w *world) ExecuteActionsEmail(_ context.Context, id string, _ idp.ActionsEmail) (idp.Write, error) {
+	err := w.op("mail", func() error {
+		if w.accounts[id] == nil {
+			w.t.Fatalf("a mail for an account that does not exist: %q", id)
+		}
+		w.mails = append(w.mails, w.now)
+		return nil
+	})
+	if err != nil {
+		return idp.Write{Method: "PUT", Status: 500}, err
+	}
+	return idp.Write{Method: "PUT", Status: 204}, nil
+}
+
+func (w *world) Disable(_ context.Context, username string) (idp.Write, error) {
+	err := w.op("disable", func() error {
+		if a := w.named(username); a != nil {
+			a.enabled = false
+		}
+		return nil
+	})
+	return idp.Write{Method: "PUT", Status: 204}, err
+}
+
+func (w *world) Logout(_ context.Context, username string) (idp.Write, error) {
+	err := w.op("logout", func() error {
+		if a := w.named(username); a != nil {
+			a.logouts++
+		}
+		return nil
+	})
+	return idp.Write{Method: "POST", Status: 204}, err
+}
+
+func (w *world) GroupExists(_ context.Context, path string) (ok bool, err error) {
+	err = w.op("group", func() error { ok = w.groups[path]; return nil })
+	return ok, err
+}
+
+// ---- authn
+
+func (w *world) Address() string { return "https://authn.example.com" }
+
+func (w *world) Check(_ context.Context, _ string, c *authn.Claimant) (v authn.Verdict, wr authn.Write, err error) {
+	err = w.op("check", func() error {
+		switch {
+		case w.signedIn && c != nil:
+			v = authn.Verdict{Reason: authn.ReasonNameClaimed, ClaimedBy: authn.ClaimedByYou}
+		case w.unavailable != "":
+			v = authn.Verdict{Reason: w.unavailable}
+		default:
+			v = authn.Verdict{Available: true}
+		}
+		return nil
+	})
+	return v, authn.Write{Method: "POST", Status: 200}, err
+}
+
+// ---- the recorder
+
+type recorder struct{ w *world }
+
+func (r recorder) Event(_ runtime.Object, e plumbingevent.Event) {
+	r.w.events = append(r.w.events, fmt.Sprintf("%+v", e))
+}
+
+func (r recorder) WithAnnotations(...string) plumbingevent.Recorder { return r }
+
+// ---- driving
+
+// reconciler is a fresh one each time: nothing but the stored status is remembered.
+func (w *world) reconciler() *Reconciler {
+	kube := interceptor.NewClient(w.kube.(client.WithWatch), interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, o client.Object, opts ...client.CreateOption) error {
+			return w.op("k8s create", func() error { return c.Create(ctx, o, opts...) })
+		},
+		Update: func(ctx context.Context, c client.WithWatch, o client.Object, opts ...client.UpdateOption) error {
+			return w.op("k8s update", func() error { return c.Update(ctx, o, opts...) })
+		},
+		Delete: func(ctx context.Context, c client.WithWatch, o client.Object, opts ...client.DeleteOption) error {
+			return w.op("k8s delete", func() error { return c.Delete(ctx, o, opts...) })
+		},
+		SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, o client.Object, opts ...client.SubResourceUpdateOption) error {
+			return w.op("k8s status", func() error { return c.SubResource(sub).Update(ctx, o, opts...) })
+		},
+	})
+	r := NewReconciler(&provisioning.Steps{Gateway: w, Names: w, Kube: kube, Reader: w.kube}, w, w, w.opts, logging.NewNopLogger(), recorder{w})
+	r.now = func() time.Time { return w.now }
+	return r
+}
+
+func (w *world) get() *v1alpha1.AccountInvitation {
+	inv := &v1alpha1.AccountInvitation{}
+	if err := w.kube.Get(context.Background(), types.NamespacedName{Namespace: ns, Name: "ada"}, inv); err != nil {
+		return nil
+	}
+	return inv
+}
+
+// pass reconciles once and checks what must hold after every pass.
+func (w *world) pass() (reconcile.Result, error) {
+	w.t.Helper()
+	res, err := w.reconciler().Reconcile(context.Background(), reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: "ada"}})
+	inv := w.get()
+	if inv == nil {
+		return res, err
+	}
+	st := inv.Status
+	if st.NextAttemptAt != nil && st.Phase != v1alpha1.PhaseCreating {
+		w.t.Errorf("a next attempt in phase %q", st.Phase)
+	}
+	if st.Phase == v1alpha1.PhaseFailed {
+		a := w.accounts[st.KeycloakUserID]
+		if (st.KeycloakUserID != "") != (a != nil && !a.enabled) {
+			w.t.Errorf("failed with user id %q: want one only for an account, and that disabled", st.KeycloakUserID)
+		}
+		if st.KeycloakUserID == "" && err == nil && len(inv.Finalizers) != 0 {
+			w.t.Error("failed without an account, but held by a finalizer")
+		}
+	}
+	said := inv.GetCondition(commonv1.TypeReady).Message + strings.Join(w.events, "\n")
+	for _, secret := range []string{address, "id-1", "id-2", errDown.Error()} {
+		if strings.Contains(said, secret) {
+			w.t.Errorf("a message or an event says %q: %s", secret, said)
+		}
+	}
+	return res, err
+}
+
+// memberships plays the GroupMembership controller and the KOG.
+func (w *world) memberships() {
+	for _, gm := range w.gms() {
+		ok := w.groups[gm.Spec.Group]
+		gm.Status.Member, gm.Status.Phase = ptr.To(ok), groupmembershipv1alpha1.PhasePending
+		gm.Status.Conditions = nil
+		if ok {
+			gm.Status.Phase = groupmembershipv1alpha1.PhaseMember
+		} else {
+			gm.Status.SetConditions(commonv1.Condition{Type: commonv1.TypeReady, Status: metav1.ConditionFalse, Reason: groupmembershipv1alpha1.ReasonGroupNotFound})
+		}
+		if err := w.kube.Status().Update(context.Background(), gm); err != nil {
+			w.t.Fatal(err)
+		}
+	}
+}
+
+func (w *world) gms() (all []*groupmembershipv1alpha1.GroupMembership) {
+	l := &groupmembershipv1alpha1.GroupMembershipList{}
+	if err := w.kube.List(context.Background(), l, client.InNamespace(ns)); err != nil {
+		w.t.Fatal(err)
+	}
+	for i := range l.Items {
+		all = append(all, &l.Items[i])
+	}
+	return all
+}
+
+// until reconciles, with the time each pass asks for, until done.
+func (w *world) until(what string, done func(*v1alpha1.AccountInvitation) bool) {
+	w.t.Helper()
+	for range 60 {
+		if done(w.get()) {
+			return
+		}
+		res, err := w.pass()
+		w.memberships()
+		if err != nil {
+			w.now = w.now.Add(time.Second)
+		} else {
+			w.now = w.now.Add(res.RequeueAfter)
+		}
+	}
+	w.t.Fatalf("never %s: %+v", what, w.get())
+}
+
+func phase(p string) func(*v1alpha1.AccountInvitation) bool {
+	return func(inv *v1alpha1.AccountInvitation) bool { return inv != nil && inv.Status.Phase == p }
+}
+
+func gone(inv *v1alpha1.AccountInvitation) bool { return inv == nil }
+
+func (w *world) annotate(k, v string) {
+	inv := w.get()
+	inv.Annotations[k] = v
+	if err := w.kube.Update(context.Background(), inv); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
+func (w *world) delete() {
+	if err := w.kube.Delete(context.Background(), w.get()); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
+// ends asserts the phase and the Ready reason after one pass.
+func (w *world) ends(phase string, reason commonv1.ConditionReason) *v1alpha1.AccountInvitation {
+	w.t.Helper()
+	if _, err := w.pass(); err != nil {
+		w.t.Fatal(err)
+	}
+	inv := w.get()
+	if got := inv.GetCondition(commonv1.TypeReady); inv.Status.Phase != phase || got.Reason != reason {
+		w.t.Fatalf("want %s/%s, got %s/%s: %s", phase, reason, inv.Status.Phase, got.Reason, got.Message)
+	}
+	return inv
+}

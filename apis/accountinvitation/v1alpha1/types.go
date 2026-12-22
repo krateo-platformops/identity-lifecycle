@@ -9,8 +9,8 @@ import (
 // Phases (status.phase), observed.
 const (
 	// PhaseCreating: the account, its group memberships or the mail are not complete yet.
-	// Also while a step is tried again by itself (ReasonMailFailed,
-	// ReasonNameCheckUnavailable, with status.nextAttemptAt).
+	// Also while a step is tried again by itself, with status.nextAttemptAt
+	// (ReasonMailFailed, ReasonNameCheckUnavailable, ReasonIdentityProviderUnavailable).
 	PhaseCreating = "Creating"
 	// PhaseMailSent: the identity provider accepted the mail. Accepted is not delivered.
 	PhaseMailSent = "MailSent"
@@ -22,6 +22,11 @@ const (
 	// PhaseWithdrawn: deleted before the first sign-in; the account is disabled.
 	PhaseWithdrawn = "Withdrawn"
 )
+
+// Finalizer is set right before the account is created and taken off once the person
+// signed in, or the invitation is withdrawn. Without it, deleting the object ends
+// nothing: there is no account, or it is no longer the invitation's business.
+const Finalizer = "identity.krateo.io/account-invitation"
 
 // Annotations.
 const (
@@ -46,7 +51,9 @@ const (
 	ReasonUsernameTaken    prv1.ConditionReason = "UsernameTaken"
 	ReasonInvalidUsername  prv1.ConditionReason = "InvalidUsername"
 	ReasonEmailAlreadyUsed prv1.ConditionReason = "EmailAlreadyUsed"
-	ReasonGroupNotFound    prv1.ConditionReason = "GroupNotFound"
+	// ReasonGroupNotFound: phase Failed when the group did not exist before the account
+	// was created; phase Creating, tried again, when it went away afterwards.
+	ReasonGroupNotFound prv1.ConditionReason = "GroupNotFound"
 	// ReasonGroupNotAllowed: a group outside accountInvitation.allowedGroups, or a
 	// protected one. The admission policy refuses it first; this is the second check.
 	ReasonGroupNotAllowed prv1.ConditionReason = "GroupNotAllowed"
@@ -54,6 +61,9 @@ const (
 	// status.nextAttemptAt.
 	ReasonMailFailed           prv1.ConditionReason = "MailFailed"
 	ReasonNameCheckUnavailable prv1.ConditionReason = "NameCheckUnavailable"
+	// ReasonIdentityProviderUnavailable: a step that needs the identity provider got no
+	// usable answer. Tried again at status.nextAttemptAt.
+	ReasonIdentityProviderUnavailable prv1.ConditionReason = "IdentityProviderUnavailable"
 )
 
 // An AccountInvitationSpec names the person an administrator invites and the groups
@@ -120,7 +130,8 @@ type AccountInvitationStatus struct {
 	// SignedInAt: when the first sign-in was observed.
 	SignedInAt *metav1.Time `json:"signedInAt,omitempty"`
 
-	// Failures: consecutive failed attempts at the current step; reset by a success.
+	// Failures: consecutive attempts at the current step without a success. An attempt to
+	// send the mail is counted before it is made.
 	Failures int32 `json:"failures,omitempty"`
 
 	// NextAttemptAt: the current step is not tried again before this time.
