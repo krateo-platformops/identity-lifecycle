@@ -1,12 +1,14 @@
 package accountinvitation
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/krateo-platformops/identity-lifecycle/apis/accountinvitation/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/authn"
@@ -389,6 +391,141 @@ func TestGroupNarrowedAfterALostMailAnswer(t *testing.T) {
 			t.Fatalf("left open: %+v, %d mails", a, len(w.mails))
 		}
 	})
+}
+
+// Memberships go by the username. The account can lose it before the person has joined: who
+// has the name then joins nothing, and the person is not said to be on the way.
+func TestNameLostBeforeJoining(t *testing.T) {
+	// created stops right after the account was made and before any group was joined.
+	created := func(t *testing.T) (*world, *account) {
+		w := newWorld(t, nil)
+		if _, err := w.pass(); err != nil {
+			t.Fatal(err)
+		}
+		a := w.named("ada")
+		if len(w.gms()) != 2 || len(a.joined) != 0 || len(w.mails) != 0 {
+			t.Fatalf("not right after the account: %d memberships, %+v", len(w.gms()), a)
+		}
+		for _, gm := range w.gms() {
+			if gm.Spec.ExpectedUserID != a.id || gm.Spec.ExpectedUserID != w.get().Status.KeycloakUserID {
+				t.Fatalf("%s is for %q, the account is %q", gm.Name, gm.Spec.ExpectedUserID, a.id)
+			}
+		}
+		return w, a
+	}
+	looks := func(w *world) {
+		w.memberships()
+		w.now = w.now.Add(membershipPoll)
+	}
+	strangers := func(t *testing.T, s *account) {
+		t.Helper()
+		if !s.enabled || s.logouts != 0 || len(s.joined) != 0 || s.username != "ada" {
+			t.Fatalf("a stranger's account was touched: %+v", s)
+		}
+	}
+	t.Run("nobody has the name", func(t *testing.T) {
+		w, a := created(t)
+		a.username = "ada.new"
+		for range 3 {
+			looks(w)
+			inv := w.ends(v1alpha1.PhaseCreating, commonv1.ReasonCreating)
+			if got := inv.GetCondition(commonv1.TypeReady).Message; !strings.HasPrefix(got, "waiting for group ") || len(w.mails) != 0 || len(a.joined) != 0 {
+				t.Fatalf("says %q, %d mails, %+v", got, len(w.mails), a)
+			}
+		}
+		a.username = "ada"
+		w.until("mailed", phase(v1alpha1.PhaseMailSent))
+	})
+	mismatch := func(t *testing.T) (*world, *account, *account) {
+		w, a := created(t)
+		a.username = "ada.new"
+		s := w.add("ada", "other@example.com")
+		for range 3 {
+			looks(w)
+			inv := w.ends(v1alpha1.PhaseCreating, v1alpha1.ReasonUserIDMismatch)
+			got := inv.GetCondition(commonv1.TypeReady).Message
+			if want := `the username "ada" now belongs to another account; the person was not added to group `; !strings.HasPrefix(got, want) {
+				t.Fatalf("says %q", got)
+			}
+			if strings.Contains(got, s.id) || strings.Contains(got, s.email) || strings.Contains(got, a.id) {
+				t.Fatalf("names an account: %q", got)
+			}
+			if n := inv.Status.NextAttemptAt; n == nil || !n.After(w.now) || len(w.mails) != 0 || !a.enabled {
+				t.Fatalf("next attempt %v, %d mails, %+v", n, len(w.mails), a)
+			}
+			strangers(t, s)
+		}
+		return w, a, s
+	}
+	t.Run("a stranger has the name, and gives it back", func(t *testing.T) {
+		w, a, s := mismatch(t)
+		s.username, a.username = "bob", "ada"
+		w.until("mailed", phase(v1alpha1.PhaseMailSent))
+		if len(a.joined) == 0 || len(s.joined) != 0 || len(w.mails) != 1 {
+			t.Fatalf("ours %+v, the stranger's %+v, %d mails", a, s, len(w.mails))
+		}
+	})
+	t.Run("a stranger has the name, and the invitation is withdrawn", func(t *testing.T) {
+		w, a, s := mismatch(t)
+		w.delete()
+		w.until("withdrawn", gone)
+		strangers(t, s)
+		if len(w.gms()) != 0 || w.accounts[s.id] == nil || w.accounts[a.id] == nil || a.enabled {
+			t.Fatalf("%d memberships left, ours %+v", len(w.gms()), a)
+		}
+	})
+	t.Run("the account is gone, a stranger has the name, and the invitation is withdrawn", func(t *testing.T) {
+		w, a := created(t)
+		delete(w.accounts, a.id)
+		s := w.add("ada", "other@example.com")
+		s.id = "id-of-a-stranger"
+		w.accounts = map[string]*account{s.id: s}
+		looks(w)
+		w.ends(v1alpha1.PhaseCreating, v1alpha1.ReasonUserIDMismatch)
+		w.delete()
+		w.until("withdrawn", gone)
+		strangers(t, s)
+		if len(w.gms()) != 0 || w.accounts[s.id] == nil {
+			t.Fatalf("%d memberships left", len(w.gms()))
+		}
+	})
+}
+
+// The person left, and somebody with the same username is invited: a membership that is
+// still there is for the account of then. It is not taken over, and it is named.
+func TestMembershipOfAnEarlierAccount(t *testing.T) {
+	w := newWorld(t, nil)
+	if _, err := w.pass(); err != nil {
+		t.Fatal(err)
+	}
+	old := w.gms()[0]
+	if err := w.kube.Delete(context.Background(), old); err != nil {
+		t.Fatal(err)
+	}
+	earlier := old.DeepCopy()
+	earlier.ObjectMeta = metav1.ObjectMeta{Namespace: old.Namespace, Name: old.Name}
+	earlier.Spec.ExpectedUserID = "id-of-then"
+	if err := w.kube.Create(context.Background(), earlier); err != nil {
+		t.Fatal(err)
+	}
+	w.memberships()
+	w.now = w.now.Add(membershipPoll)
+	inv := w.ends(v1alpha1.PhaseCreating, commonv1.ReasonCreating)
+	if got := inv.GetCondition(commonv1.TypeReady).Message; !strings.HasPrefix(got, "GroupMembership "+old.Name+" exists with another membership;") || !strings.Contains(got, "a cluster administrator deletes it") || len(w.mails) != 0 {
+		t.Fatalf("says %q, %d mails", got, len(w.mails))
+	}
+	if err := w.kube.Delete(context.Background(), earlier); err != nil {
+		t.Fatal(err)
+	}
+	w.until("mailed", phase(v1alpha1.PhaseMailSent))
+}
+
+// Without the id in the status no membership may be created: it could never be added.
+func TestNoMembershipWithoutTheAccountsID(t *testing.T) {
+	w := newWorld(t, nil)
+	if done, _, err := w.reconciler().join(context.Background(), w.get()); err == nil || done || len(w.gms()) != 0 {
+		t.Fatalf("done %v, err %v, %d memberships", done, err, len(w.gms()))
+	}
 }
 
 func TestResend(t *testing.T) {

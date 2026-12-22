@@ -55,6 +55,8 @@ func (r *Reconciler) memberships(inv *v1alpha1.AccountInvitation) []*groupmember
 			Username:         inv.Spec.Username,
 			Group:            g,
 			IdentityProvider: groupmembershipv1alpha1.GroupMembershipIdentityProvider{Realm: r.opts.Realm},
+			// This invitation's account: whoever has the name later joins nothing with it.
+			ExpectedUserID: inv.Status.KeycloakUserID,
 		})
 		gm.Annotations[AnnotationInvitation] = inv.Name
 		gm.Annotations[AnnotationInvitationUID] = string(inv.UID)

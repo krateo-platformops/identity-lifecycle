@@ -24,7 +24,7 @@ rules:
     resources: ["groupmemberships/status"]
     verbs: ["get", "update", "patch"]
   {{- if .Values.groupMemberships.enabled }}
-  # The membership object of keycloak-config-kog (>= 0.23.0) the GroupMembership controller creates for
+  # The membership object of keycloak-config-kog (>= 0.29.0) the GroupMembership controller creates for
   # each GroupMembership, which is the only writer of memberships to the identity provider. get/list/watch:
   # its status is read, and watched, to derive the GroupMembership's. create: one per GroupMembership.
   # delete: the leave (a GroupMembership deleted by the leaver path, or by hand, deletes it). No update and

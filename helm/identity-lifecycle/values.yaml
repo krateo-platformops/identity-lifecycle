@@ -525,7 +525,8 @@ accessRequest:
 # AccountInvitation: an administrator invites a person with one object in accessRequest.namespace;
 # the person sets their own password from a mail. OFF by default. Needs accessRequest.enabled
 # (namespace, deciders and Keycloak settings come from there; the render fails without it), the
-# AccountInvitation CRD from identity-lifecycle-crds and Kyverno >= 1.19 (policies.kyverno.io/v1).
+# AccountInvitation CRD from identity-lifecycle-crds and Kyverno >= 1.19 (policies.kyverno.io/v1),
+# and keycloak-config-kog >= 0.29.0 (spec.expectedUserId).
 # accessRequest.deciders may create, read, resend and delete invitations; a ServiceAccount never creates one.
 accountInvitation:
   # Before you switch it off, withdraw the open invitations (README, "Withdrawing", lists them): without

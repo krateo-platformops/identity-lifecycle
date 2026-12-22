@@ -219,7 +219,7 @@
     "groupMemberships": {
       "type": "object",
       "additionalProperties": false,
-      "description": "The GroupMembership controller creates one KeycloakUserGroupMembership of keycloak-config-kog (>= 0.23.0) per GroupMembership.",
+      "description": "The GroupMembership controller creates one KeycloakUserGroupMembership of keycloak-config-kog (>= 0.29.0) per GroupMembership.",
       "properties": {
         "enabled": {"type": "boolean"},
         "kog": {
