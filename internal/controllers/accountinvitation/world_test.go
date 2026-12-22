@@ -67,6 +67,8 @@ type world struct {
 	reservedFor string        // the subject the name is reserved for
 	// down makes a kind of request fail until it is taken away.
 	down map[string]bool
+	// refuses is what such a request answers; nil: errDown.
+	refuses error
 	// trip fails the request with this number once, before or after its effect.
 	trip  int
 	after bool
@@ -118,6 +120,9 @@ func (w *world) op(kind string, effect func() error) error {
 	}
 	hit := len(w.calls) == w.trip
 	if w.down[kind] || hit && !w.after {
+		if w.refuses != nil {
+			return fmt.Errorf("user ada: %w", w.refuses)
+		}
 		return errDown
 	}
 	if err := effect(); err != nil {

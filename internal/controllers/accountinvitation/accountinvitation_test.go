@@ -10,6 +10,7 @@ import (
 
 	"github.com/krateo-platformops/identity-lifecycle/apis/accountinvitation/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/authn"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
 )
 
 // The whole way: account, groups, mail, first sign-in, and a deletion that changes nothing.
@@ -252,6 +253,30 @@ func TestResend(t *testing.T) {
 	}
 }
 
+// A Keycloak that refuses the client's token says so where an administrator looks, and
+// says nothing else of the cause.
+func TestMissingScopeIsNamed(t *testing.T) {
+	names := func(t *testing.T, w *world) {
+		t.Helper()
+		if got := w.get().GetCondition(commonv1.TypeReady).Message; !strings.Contains(got, "kc-admin-api") || strings.Contains(got, "user ada") {
+			t.Fatalf("says %q", got)
+		}
+	}
+	w := newWorld(t, nil)
+	w.refuses, w.down["group"] = idp.ErrAdminAPIRefusesToken, true
+	w.ends(v1alpha1.PhaseCreating, v1alpha1.ReasonIdentityProviderUnavailable)
+	names(t, w)
+
+	w = newWorld(t, nil)
+	w.until("mailed", phase(v1alpha1.PhaseMailSent))
+	w.refuses, w.down["search"] = idp.ErrAdminAPIRefusesToken, true
+	w.delete()
+	if _, err := w.pass(); err == nil {
+		t.Fatal("want it tried again")
+	}
+	names(t, w)
+}
+
 func TestWithdraw(t *testing.T) {
 	mailed := func(t *testing.T) *world {
 		w := newWorld(t, nil)
@@ -432,6 +457,20 @@ func TestWithdraw(t *testing.T) {
 		w.memberships()
 		w.until("withdrawn", gone)
 		closed(t, w, a)
+	})
+	// Another invitation's account, and one without any mark, beside our own.
+	t.Run("only the invitation's own account is deleted", func(t *testing.T) {
+		w := mailed(t)
+		a := w.named("ada")
+		other, plain := w.add("eve", "eve@example.com", "uid-of-another-invitation"), w.add("bob", "bob@example.com")
+		w.delete()
+		w.until("withdrawn", gone)
+		closed(t, w, a)
+		for _, s := range []*account{other, plain} {
+			if !s.enabled || s.logouts != 0 || w.accounts[s.id] == nil {
+				t.Fatalf("a stranger's account was touched: %+v", s)
+			}
+		}
 	})
 	t.Run("the account is gone and a stranger has the name", func(t *testing.T) {
 		w := mailed(t)

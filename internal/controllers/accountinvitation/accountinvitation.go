@@ -560,6 +560,15 @@ func (r *Reconciler) lateAccount(ctx context.Context, inv *v1alpha1.AccountInvit
 	return reconcile.Result{}, r.store(ctx, inv, func(st *v1alpha1.AccountInvitationStatus) { st.KeycloakUserID = own.ID })
 }
 
+// explained adds to msg what an operator has to do, where the cause says it. No other
+// cause gets into a condition: it may name the person.
+func explained(msg string, cause error) string {
+	if errors.Is(cause, idp.ErrAdminAPIRefusesToken) {
+		return msg + " (" + idp.ErrAdminAPIRefusesToken.Error() + ")"
+	}
+	return msg
+}
+
 // later stores a failed attempt and the time of the next one.
 func (r *Reconciler) later(ctx context.Context, inv *v1alpha1.AccountInvitation, reason commonv1.ConditionReason, msg string, cause error) (reconcile.Result, error) {
 	r.log.Info(msg+"; the next attempt is stored", "invitation", inv.Name, "error", cause.Error())
@@ -568,7 +577,7 @@ func (r *Reconciler) later(ctx context.Context, inv *v1alpha1.AccountInvitation,
 			st.Phase = v1alpha1.PhaseCreating
 		}
 		r.attempt(st)
-		r.ready(st, metav1.ConditionFalse, reason, msg+"; it is tried again")
+		r.ready(st, metav1.ConditionFalse, reason, explained(msg+"; it is tried again", cause))
 	}); err != nil {
 		return reconcile.Result{}, err
 	}

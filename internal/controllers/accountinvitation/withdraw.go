@@ -80,7 +80,7 @@ func (r *Reconciler) withdraw(ctx context.Context, inv *v1alpha1.AccountInvitati
 		}
 	}
 	failed := func(msg string, err error) (reconcile.Result, error) {
-		if serr := r.withdrawing(ctx, inv, msg); serr != nil {
+		if serr := r.withdrawing(ctx, inv, explained(msg, err)); serr != nil {
 			return reconcile.Result{}, client.IgnoreNotFound(serr)
 		}
 		return reconcile.Result{}, fmt.Errorf("%s: %w", msg, err)
