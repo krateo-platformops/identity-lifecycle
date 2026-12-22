@@ -476,7 +476,7 @@ GM_MSG2='expectedUserId can neither be added to nor removed from an existing mem
 named "groupmemberships spec x-kubernetes-validations (the bare-name rule, and expectedUserId fixed once set)" $GM_CRD '["properties","spec","x-kubernetes-validations"]' \
   "$(jq -cn --arg r "$GM_RULE" --arg m "$GM_MSG" --arg r2 "$GM_RULE2" --arg m2 "$GM_MSG2" '[{message: $m, rule: $r}, {message: $m2, rule: $r2}]')"
 named "groupmemberships spec.expectedUserId" $GM_CRD '["properties","spec","properties","expectedUserId"]' \
-  '{"minLength":1,"type":"string","x-kubernetes-validations":[{"message":"expectedUserId is immutable","rule":"self == oldSelf"}]}'
+  '{"maxLength":255,"minLength":1,"type":"string","x-kubernetes-validations":[{"message":"expectedUserId is immutable","rule":"self == oldSelf"}]}'
 named "groupmemberships status.groupPath" $GM_CRD '["properties","status","properties","groupPath"]' '{"type":"string"}'
 jq -S "$NAMED_STRIP | $NODESC" "$CRD_BEFORE" > "$W/crds-before-nodesc.json"
 jq -S --argjson new "$NEW_CRDS" "select(.name as \$n | \$new | index(\$n) | not) | $NAMED_STRIP | $NODESC" "$CRD_AFTER" > "$W/crds-after-nodesc.json"

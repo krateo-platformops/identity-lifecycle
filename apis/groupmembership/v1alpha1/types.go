@@ -135,6 +135,7 @@ type GroupMembershipSpec struct {
 	// +immutable
 	// +optional
 	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=255
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="expectedUserId is immutable"
 	ExpectedUserID string `json:"expectedUserId,omitempty"`
 }

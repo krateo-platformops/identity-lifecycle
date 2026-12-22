@@ -83,6 +83,7 @@ spec:
                   Passed on to the KeycloakUserGroupMembership (keycloak-provider-kog 0.29.0
                   or later; an older provider is reported as an error, never ignored).
                   Immutable once set, and it cannot be added to an existing membership.
+                maxLength: 255
                 minLength: 1
                 type: string
                 x-kubernetes-validations:

@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 
+	kerrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -92,6 +94,27 @@ func TestExistingObjectWithoutTheIDIsAnError(t *testing.T) {
 	_, _, e := newExternal(t, kog)
 	if _, err := e.Observe(context.Background(), cr); err == nil || !strings.Contains(err.Error(), "expectedUserId") {
 		t.Fatalf("want an error naming expectedUserId, got %v", err)
+	}
+}
+
+// Deleting always works: an object that does not carry the id is observed without an error while the membership is being deleted,
+// and Delete removes it (the finalizer must go, a leaver waits for it).
+func TestDeletingWithAnObjectWithoutTheIDWorks(t *testing.T) {
+	cr := newGroupMembership("http://unused")
+	kog := ownedKOG(cr, testGroup) // made without the id
+	cr.Spec.ExpectedUserID = wantID
+	now := metav1.Now()
+	cr.DeletionTimestamp = &now
+	_, kube, e := newExternal(t, kog)
+	obs, err := e.Observe(context.Background(), cr)
+	if err != nil || !obs.ResourceExists {
+		t.Fatalf("Observe while deleting: %+v, %v", obs, err)
+	}
+	if err := e.Delete(context.Background(), cr); err != nil {
+		t.Fatal(err)
+	}
+	if err := kube.Get(context.Background(), client.ObjectKeyFromObject(kog), newKOG(e.opts)); !kerrors.IsNotFound(err) {
+		t.Fatalf("the provider object is still there: %v", err)
 	}
 }
 

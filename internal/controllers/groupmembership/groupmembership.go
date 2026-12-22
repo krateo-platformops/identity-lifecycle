@@ -251,11 +251,6 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 			return reconciler.ExternalObservation{}, fmt.Errorf("a %s named %s/%s exists and was not created for this GroupMembership; it is left alone",
 				e.opts.KOGKind, cr.Namespace, cr.Name)
 		}
-		if want, have := cr.Spec.ExpectedUserID, expectedUserIDOf(kog); want != have {
-			// The object is immutable: it was created without the id (or with another), by an earlier
-			// release or a provider that does not have the field. It is said, never ignored.
-			return reconciler.ExternalObservation{}, fmt.Errorf("the %s %s/%s does not carry spec.expectedUserId of this GroupMembership (it is immutable there): delete the %s to have it created again with the id", e.opts.KOGKind, cr.Namespace, cr.Name, e.opts.KOGKind)
-		}
 		e.kog = kog
 		cr.Status.GroupPath, _, _ = unstructured.NestedString(kog.Object, "spec", "group")
 		st := readStatus(kog)
@@ -269,6 +264,12 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 			// Ready reads Deleting on the deletion path (the runtime writes it too).
 			cr.SetConditions(commonv1.Deleting())
 			return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: true}, nil
+		}
+		if want, have := cr.Spec.ExpectedUserID, expectedUserIDOf(kog); want != have {
+			// (Deleting never gets here: it must always work, whatever the object carries.)
+			// The object is immutable: it was created without the id (or with another), by an earlier
+			// release or a provider that does not have the field. It is said, never ignored.
+			return reconciler.ExternalObservation{}, fmt.Errorf("the %s %s/%s does not carry spec.expectedUserId of this GroupMembership (it is immutable there): delete the %s to have it created again with the id", e.opts.KOGKind, cr.Namespace, cr.Name, e.opts.KOGKind)
 		}
 		if cr.GetCondition(groupmembershipv1alpha1.TypeAdmitted).Status == metav1.ConditionFalse {
 			// The object exists: the API server admitted it.
