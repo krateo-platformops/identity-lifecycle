@@ -349,61 +349,137 @@ func TestWithdraw(t *testing.T) {
 // effect or after it, and starts again knowing only what is stored. The end is the same.
 func TestStoppedAtEveryStep(t *testing.T) {
 	invite := func(w *world) { w.until("mailed", phase(v1alpha1.PhaseMailSent)) }
-	calm := newWorld(t, nil)
-	invite(calm)
-	steps := len(calm.calls)
-	calm.delete()
-	calm.until("withdrawn", gone)
-	all := len(calm.calls)
-	if steps < 10 || all < steps+6 {
-		t.Fatalf("only %d and %d requests: the test proves little: %v", steps, all, calm.calls)
-	}
-	for _, after := range []bool{false, true} {
-		for n := 1; n <= all; n++ {
-			t.Run(fmt.Sprintf("%s %d, after its effect: %v", calm.calls[n-1], n, after), func(t *testing.T) {
-				w := newWorld(t, nil)
-				w.trip, w.after = n, after
-				invite(w)
-				a := w.named("ada")
-				if len(w.accounts) != 1 || len(w.gms()) != 2 {
-					t.Fatalf("%d accounts, %d memberships", len(w.accounts), len(w.gms()))
-				}
-				// Two mails only where nobody can know whether the first one went out.
-				if len(w.mails) != 1 && !(len(w.mails) == 2 && w.count("mail") == 2) {
-					t.Fatalf("%d mails", len(w.mails))
-				}
-				if len(w.mails) == 2 && w.mails[1].Sub(w.mails[0]) < 30*time.Second {
-					t.Fatalf("the second mail after %s", w.mails[1].Sub(w.mails[0]))
-				}
-				w.delete()
-				w.until("withdrawn", gone)
-				if a.enabled || a.logouts == 0 || len(w.gms()) != 0 || len(w.accounts) != 1 {
-					t.Fatalf("not withdrawn: %+v, %d memberships", a, len(w.gms()))
-				}
-			})
+	for _, reserved := range []bool{false, true} {
+		calm := newWorld(t, nil)
+		calm.opts.NamesReserved = reserved
+		invite(calm)
+		steps := len(calm.calls)
+		calm.delete()
+		calm.until("withdrawn", gone)
+		all := len(calm.calls)
+		if steps < 10 || all < steps+6 || (calm.count("reserve") == 1) != reserved || (calm.count("release") == 1) != reserved {
+			t.Fatalf("%d and %d requests, names reserved %v: %v", steps, all, reserved, calm.calls)
+		}
+		for _, after := range []bool{false, true} {
+			for n := 1; n <= all; n++ {
+				t.Run(fmt.Sprintf("%s %d, after its effect: %v, names reserved: %v", calm.calls[n-1], n, after, reserved), func(t *testing.T) {
+					w := newWorld(t, nil)
+					w.opts.NamesReserved, w.trip, w.after = reserved, n, after
+					invite(w)
+					a := w.named("ada")
+					if len(w.accounts) != 1 || len(w.gms()) != 2 || (w.reservedFor == a.id) != reserved {
+						t.Fatalf("%d accounts, %d memberships, reserved for %q", len(w.accounts), len(w.gms()), w.reservedFor)
+					}
+					// Two mails only where nobody can know whether the first one went out.
+					if len(w.mails) != 1 && !(len(w.mails) == 2 && w.count("mail") == 2) {
+						t.Fatalf("%d mails", len(w.mails))
+					}
+					if len(w.mails) == 2 && w.mails[1].Sub(w.mails[0]) < 30*time.Second {
+						t.Fatalf("the second mail after %s", w.mails[1].Sub(w.mails[0]))
+					}
+					w.delete()
+					w.until("withdrawn", gone)
+					if a.enabled || a.logouts == 0 || len(w.gms()) != 0 || len(w.accounts) != 1 || w.reservedFor != "" {
+						t.Fatalf("not withdrawn: %+v, %d memberships, reserved for %q", a, len(w.gms()), w.reservedFor)
+					}
+				})
+			}
 		}
 	}
 }
 
 // Deleted while the account is being created: whatever came of it is closed.
 func TestDeletedAtEveryStep(t *testing.T) {
-	calm := newWorld(t, nil)
-	calm.until("mailed", phase(v1alpha1.PhaseMailSent))
-	for n := 1; n <= len(calm.calls); n++ {
-		for _, after := range []bool{false, true} {
-			w := newWorld(t, nil)
-			w.trip, w.after = n, after
-			for len(w.calls) < n {
-				_, _ = w.pass()
-				w.memberships()
-				w.now = w.now.Add(time.Minute)
-			}
-			w.delete()
-			w.until("gone", gone)
-			if a := w.named("ada"); a != nil && (a.enabled || a.logouts == 0) || len(w.gms()) != 0 {
-				t.Errorf("%s %d, after %v: left open: %+v, %d memberships", calm.calls[n-1], n, after, a, len(w.gms()))
+	for _, reserved := range []bool{false, true} {
+		calm := newWorld(t, nil)
+		calm.opts.NamesReserved = reserved
+		calm.until("mailed", phase(v1alpha1.PhaseMailSent))
+		for n := 1; n <= len(calm.calls); n++ {
+			for _, after := range []bool{false, true} {
+				w := newWorld(t, nil)
+				w.opts.NamesReserved, w.trip, w.after = reserved, n, after
+				for len(w.calls) < n {
+					_, _ = w.pass()
+					w.memberships()
+					w.now = w.now.Add(time.Minute)
+				}
+				w.delete()
+				w.until("gone", gone)
+				if a := w.named("ada"); a != nil && (a.enabled || a.logouts == 0) || len(w.gms()) != 0 || w.reservedFor != "" {
+					t.Errorf("%s %d, after %v: left open: %+v, %d memberships, reserved for %q", calm.calls[n-1], n, after, a, len(w.gms()), w.reservedFor)
+				}
 			}
 		}
+	}
+}
+
+// With names reserved, a reservation is not a sign-in, and an authn that does not tell
+// the two apart decides nothing.
+func TestReservedIsNotSignedIn(t *testing.T) {
+	reserved := func(t *testing.T) *world {
+		w := newWorld(t, nil)
+		w.opts.NamesReserved = true
+		w.until("mailed", phase(v1alpha1.PhaseMailSent))
+		return w
+	}
+	t.Run("only reserved", func(t *testing.T) {
+		w := reserved(t)
+		w.ends(v1alpha1.PhaseMailSent, commonv1.ReasonAvailable)
+		w.signedIn = true
+		w.ends(v1alpha1.PhaseSignedIn, commonv1.ReasonAvailable)
+	})
+	t.Run("an authn that does not say", func(t *testing.T) {
+		w := reserved(t)
+		a := w.named("ada")
+		w.silent = true
+		w.now = w.now.Add(time.Hour)
+		w.annotate(v1alpha1.AnnotationResend, "1")
+		w.ends(v1alpha1.PhaseMailSent, commonv1.ReasonAvailable)
+		if len(w.mails) != 1 {
+			t.Fatal("sent again without knowing whether the person signed in")
+		}
+		w.delete()
+		if _, err := w.pass(); err == nil || !a.enabled || w.get() == nil {
+			t.Fatalf("withdrawn without knowing: %v %+v", err, a)
+		}
+		w.silent = false
+		w.until("withdrawn", gone)
+		if a.enabled {
+			t.Fatal("still enabled")
+		}
+	})
+	t.Run("signs in while the invitation is withdrawn", func(t *testing.T) {
+		w := reserved(t)
+		a := w.named("ada")
+		w.delete()
+		w.onDisable = func() { w.signedIn = true }
+		w.until("withdrawn", gone)
+		if a.enabled || w.reservedFor != a.id {
+			t.Fatalf("want it disabled and the name kept: %+v, %q", a, w.reservedFor)
+		}
+	})
+}
+
+// The name goes to somebody else after the check: the account does not stay open.
+func TestReservationRefused(t *testing.T) {
+	for outcome, want := range map[authn.Outcome]commonv1.ConditionReason{authn.Taken: v1alpha1.ReasonUsernameTaken, authn.Invalid: v1alpha1.ReasonInvalidUsername} {
+		w := newWorld(t, nil)
+		w.opts.NamesReserved, w.reserving = true, outcome
+		inv := w.ends(v1alpha1.PhaseFailed, want)
+		if a := w.named("ada"); a == nil || a.enabled || len(inv.Finalizers) != 1 || len(w.mails) != 0 || len(w.gms()) != 0 {
+			t.Errorf("%s: %+v, %v, %d mails, %d memberships", outcome, a, inv.Finalizers, len(w.mails), len(w.gms()))
+		}
+	}
+	// An operator has to act: the longest wait at once, and it goes on by itself.
+	for _, outcome := range []authn.Outcome{authn.NotAllowed, authn.Misconfigured} {
+		w := newWorld(t, nil)
+		w.opts.NamesReserved, w.reserving = true, outcome
+		inv := w.ends(v1alpha1.PhaseCreating, v1alpha1.ReasonNameReservationRefused)
+		if got := inv.Status.NextAttemptAt.Sub(w.now); got != DefaultBackoffMax || !w.named("ada").enabled {
+			t.Errorf("%s: again after %s", outcome, got)
+		}
+		w.reserving = ""
+		w.until("mailed", phase(v1alpha1.PhaseMailSent))
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/krateo-platformops/identity-lifecycle/apis/accountinvitation/v1alpha1"
 	groupmembershipv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/groupmembership/v1alpha1"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/authn"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
 	"github.com/krateo-platformops/identity-lifecycle/internal/provisioning"
 )
@@ -80,10 +82,13 @@ func (r *Reconciler) withdraw(ctx context.Context, inv *v1alpha1.AccountInvitati
 		// Asked now, not taken from an earlier look: somebody who has signed in keeps the
 		// account. Without an answer nothing is decided.
 		v, err := r.steps.CheckName(ctx, request(inv), r.claimant(inv), true)
-		if err != nil {
+		switch provisioning.SignedIn(v, err, r.opts.NamesReserved) {
+		case provisioning.SignInUnknown:
+			if err == nil {
+				err = errors.New("authn does not say signedIn: it needs 0.82.0 or later where names are reserved")
+			}
 			return failed("it could not be checked whether the person has signed in", err)
-		}
-		if provisioning.SignedIn(v, nil) {
+		case provisioning.HasSignedIn:
 			r.rec.Event(inv, plumbingevent.Normal(reasonKept, actionWithdraw, "the person has signed in: the account stays as it is"))
 			return reconcile.Result{}, r.release(ctx, inv)
 		}
@@ -93,6 +98,17 @@ func (r *Reconciler) withdraw(ctx context.Context, inv *v1alpha1.AccountInvitati
 	}
 	if err := r.leave(ctx, inv); err != nil {
 		return failed("a group membership could not be deleted", err)
+	}
+	if r.opts.NamesReserved && inv.Status.KeycloakUserID != "" {
+		a := r.steps.Release(ctx, request(inv), *r.claimant(inv))
+		if !a.Done() {
+			return failed("the username could not be released", errors.New(a.Cause))
+		}
+		if a.Outcome == authn.InUse {
+			// Between the question above and the disabling. An administrator asked for the
+			// withdrawal: the account stays disabled, and the name stays with it.
+			r.rec.Event(inv, plumbingevent.Warning(reasonSignedInMeanwhile, actionWithdraw, errors.New("the person signed in while the invitation was withdrawn: the account stays disabled")))
+		}
 	}
 	if err := r.store(ctx, inv, func(st *v1alpha1.AccountInvitationStatus) {
 		st.Phase = v1alpha1.PhaseWithdrawn

@@ -59,11 +59,16 @@ type world struct {
 	// authn's answers.
 	unavailable string // a reason; empty: available
 	signedIn    bool
+	silent      bool          // an authn before 0.82.0: does not say signedIn
+	reserving   authn.Outcome // the answer to a reserve; empty: it works
+	reservedFor string        // the subject the name is reserved for
 	// down makes a kind of request fail until it is taken away.
 	down map[string]bool
 	// trip fails the request with this number once, before or after its effect.
 	trip  int
 	after bool
+
+	onDisable func()
 
 	events []string
 }
@@ -188,6 +193,9 @@ func (w *world) Disable(_ context.Context, username string) (idp.Write, error) {
 		if a := w.named(username); a != nil {
 			a.enabled = false
 		}
+		if w.onDisable != nil {
+			w.onDisable()
+		}
 		return nil
 	})
 	return idp.Write{Method: "PUT", Status: 204}, err
@@ -215,8 +223,14 @@ func (w *world) Address() string { return "https://authn.example.com" }
 func (w *world) Check(_ context.Context, _ string, c *authn.Claimant) (v authn.Verdict, wr authn.Write, err error) {
 	err = w.op("check", func() error {
 		switch {
-		case w.signedIn && c != nil:
-			v = authn.Verdict{Reason: authn.ReasonNameClaimed, ClaimedBy: authn.ClaimedByYou}
+		case c != nil && (w.signedIn || w.reservedFor != "" && w.reservedFor == c.Subject):
+			v = authn.Verdict{Reason: authn.ReasonNameClaimed, ClaimedBy: authn.ClaimedByYou, SignedIn: authn.SignedInNo}
+			if w.signedIn {
+				v.SignedIn = authn.SignedInYes
+			}
+			if w.silent {
+				v.SignedIn = authn.SignedInUnknown
+			}
 		case w.unavailable != "":
 			v = authn.Verdict{Reason: w.unavailable}
 		default:
@@ -225,6 +239,37 @@ func (w *world) Check(_ context.Context, _ string, c *authn.Claimant) (v authn.V
 		return nil
 	})
 	return v, authn.Write{Method: "POST", Status: 200}, err
+}
+
+func (w *world) Reserve(_ context.Context, name string, c authn.Claimant) (authn.Result, authn.Write) {
+	res := authn.Result{Outcome: authn.Reserved, Username: name}
+	if err := w.op("reserve", func() error {
+		if w.reserving != "" {
+			res.Outcome, res.Cause = w.reserving, "NameClaimed"
+			return nil
+		}
+		w.reservedFor = c.Subject
+		return nil
+	}); err != nil {
+		res.Outcome, res.Cause = authn.Unavailable, "Transport"
+	}
+	return res, authn.Write{Method: "POST"}
+}
+
+func (w *world) Release(_ context.Context, name string, c authn.Claimant) (authn.Result, authn.Write) {
+	res := authn.Result{Outcome: authn.Released, Username: name}
+	if err := w.op("release", func() error {
+		switch {
+		case w.signedIn:
+			res.Outcome = authn.InUse
+		case w.reservedFor == c.Subject:
+			w.reservedFor = ""
+		}
+		return nil
+	}); err != nil {
+		res.Outcome, res.Cause = authn.Unavailable, "Transport"
+	}
+	return res, authn.Write{Method: "POST"}
 }
 
 // ---- the recorder
@@ -255,7 +300,7 @@ func (w *world) reconciler() *Reconciler {
 			return w.op("k8s status", func() error { return c.SubResource(sub).Update(ctx, o, opts...) })
 		},
 	})
-	r := NewReconciler(&provisioning.Steps{Gateway: w, Names: w, Kube: kube, Reader: w.kube}, w, w, w.opts, logging.NewNopLogger(), recorder{w})
+	r := NewReconciler(&provisioning.Steps{Gateway: w, Names: w, Reservations: w, Kube: kube, Reader: w.kube}, w, w, w.opts, logging.NewNopLogger(), recorder{w})
 	r.now = func() time.Time { return w.now }
 	return r
 }

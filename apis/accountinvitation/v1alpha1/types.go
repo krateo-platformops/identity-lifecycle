@@ -10,7 +10,8 @@ import (
 const (
 	// PhaseCreating: the account, its group memberships or the mail are not complete yet.
 	// Also while a step is tried again by itself, with status.nextAttemptAt
-	// (ReasonMailFailed, ReasonNameCheckUnavailable, ReasonIdentityProviderUnavailable).
+	// (ReasonMailFailed, ReasonNameCheckUnavailable, ReasonNameReservationRefused,
+	// ReasonIdentityProviderUnavailable, ReasonGroupNotFound).
 	PhaseCreating = "Creating"
 	// PhaseMailSent: the identity provider accepted the mail. Accepted is not delivered.
 	PhaseMailSent = "MailSent"
@@ -61,6 +62,10 @@ const (
 	// status.nextAttemptAt.
 	ReasonMailFailed           prv1.ConditionReason = "MailFailed"
 	ReasonNameCheckUnavailable prv1.ConditionReason = "NameCheckUnavailable"
+	// ReasonNameReservationRefused: authn does not let this service reserve names, or
+	// cannot be called as configured. An operator has to act; the message says what is
+	// missing. Tried again at status.nextAttemptAt.
+	ReasonNameReservationRefused prv1.ConditionReason = "NameReservationRefused"
 	// ReasonIdentityProviderUnavailable: a step that needs the identity provider got no
 	// usable answer. Tried again at status.nextAttemptAt.
 	ReasonIdentityProviderUnavailable prv1.ConditionReason = "IdentityProviderUnavailable"
@@ -120,6 +125,10 @@ type AccountInvitationStatus struct {
 	// KeycloakUserID: the id the identity provider answered when it created the
 	// account. Written before anything else is sent.
 	KeycloakUserID string `json:"keycloakUserId,omitempty"`
+
+	// UsernameReservedAt: when authn confirmed that the username is held for the account.
+	// Never set where names are not reserved.
+	UsernameReservedAt *metav1.Time `json:"usernameReservedAt,omitempty"`
 
 	// MailSentAt: when the identity provider last accepted the mail.
 	MailSentAt *metav1.Time `json:"mailSentAt,omitempty"`

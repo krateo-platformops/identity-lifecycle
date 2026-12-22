@@ -60,11 +60,12 @@ const (
 
 // Event reasons and actions.
 const (
-	reasonAccountCreated plumbingevent.Reason = "AccountCreated"
-	reasonMailSent       plumbingevent.Reason = "InvitationMailSent"
-	reasonSignedIn       plumbingevent.Reason = "SignedIn"
-	reasonWithdrawn      plumbingevent.Reason = "InvitationWithdrawn"
-	reasonKept           plumbingevent.Reason = "AccountKept"
+	reasonAccountCreated    plumbingevent.Reason = "AccountCreated"
+	reasonMailSent          plumbingevent.Reason = "InvitationMailSent"
+	reasonSignedIn          plumbingevent.Reason = "SignedIn"
+	reasonWithdrawn         plumbingevent.Reason = "InvitationWithdrawn"
+	reasonKept              plumbingevent.Reason = "AccountKept"
+	reasonSignedInMeanwhile plumbingevent.Reason = "SignedInDuringWithdrawal"
 
 	actionProvision plumbingevent.Action = "Provision"
 	actionWithdraw  plumbingevent.Action = "Withdraw"
@@ -86,6 +87,8 @@ type Settings struct {
 	Rules GroupRules
 	// Realm the memberships are written in; Issuer as in its ID tokens.
 	Realm, Issuer string
+	// NamesReserved: usernames are reserved at authn before the first sign-in.
+	NamesReserved bool
 	// Mail is what the person is asked to do, and where the link leads.
 	Mail idp.ActionsEmail
 	// BackoffBase and BackoffMax: the wait after a failed attempt doubles from the base
@@ -197,6 +200,11 @@ func (r *Reconciler) provision(ctx context.Context, inv *v1alpha1.AccountInvitat
 			return res, err
 		}
 	}
+	if inv.Status.UsernameReservedAt == nil {
+		if done, res, err := r.reserve(ctx, inv); !done || err != nil {
+			return res, err
+		}
+	}
 	if done, res, err := r.join(ctx, inv); !done || err != nil {
 		return res, err
 	}
@@ -277,6 +285,46 @@ func (r *Reconciler) account(ctx context.Context, inv *v1alpha1.AccountInvitatio
 	r.log.Info("Account created", "invitation", inv.Name, "userId", id)
 	r.rec.Event(inv, plumbingevent.Normal(reasonAccountCreated, actionProvision, "the account exists at the identity provider"))
 	return true, reconcile.Result{}, nil
+}
+
+// reserve holds the username at authn for the account, before any right is given to it.
+func (r *Reconciler) reserve(ctx context.Context, inv *v1alpha1.AccountInvitation) (done bool, res reconcile.Result, err error) {
+	if !r.opts.NamesReserved {
+		return true, reconcile.Result{}, nil
+	}
+	a := r.steps.Reserve(ctx, request(inv), *r.claimant(inv))
+	switch {
+	case a.Done():
+		return true, reconcile.Result{}, r.store(ctx, inv, func(st *v1alpha1.AccountInvitationStatus) {
+			st.UsernameReservedAt = &metav1.Time{Time: r.now()}
+			st.Failures, st.NextAttemptAt = 0, nil
+		})
+	case a.Final():
+		// Somebody got the name after the check. The account does not stay open: where
+		// the realm allows a forgotten password, its owner could get in.
+		if err := r.closeAccount(ctx, inv, inv.Spec.Username); err != nil {
+			res, err = r.later(ctx, inv, v1alpha1.ReasonIdentityProviderUnavailable, "the account could not be disabled", err)
+			return false, res, err
+		}
+		reason := v1alpha1.ReasonUsernameTaken
+		if a.Outcome == authn.Invalid {
+			reason = v1alpha1.ReasonInvalidUsername
+		}
+		res, err = r.fail(ctx, inv, reason, a.Message()+"; the account is disabled")
+		return false, res, err
+	case a.RetrySlowly():
+		if err := r.store(ctx, inv, func(st *v1alpha1.AccountInvitationStatus) {
+			st.Failures++
+			st.NextAttemptAt = &metav1.Time{Time: r.now().Add(r.opts.BackoffMax)}
+			r.ready(st, metav1.ConditionFalse, v1alpha1.ReasonNameReservationRefused, a.Message())
+		}); err != nil {
+			return false, reconcile.Result{}, err
+		}
+		res, err = again(r.untilNext(inv))
+		return false, res, err
+	}
+	res, err = r.later(ctx, inv, v1alpha1.ReasonNameCheckUnavailable, "the username could not be reserved", errors.New(a.Cause))
+	return false, res, err
 }
 
 // holder looks who has the username: this invitation's account (its id), somebody else
@@ -414,7 +462,8 @@ func (r *Reconciler) mailed(ctx context.Context, inv *v1alpha1.AccountInvitation
 // await looks for the first sign-in, and sends the mail again when asked.
 func (r *Reconciler) await(ctx context.Context, inv *v1alpha1.AccountInvitation) (reconcile.Result, error) {
 	v, err := r.steps.CheckName(ctx, request(inv), r.claimant(inv), false)
-	if provisioning.SignedIn(v, err) {
+	signIn := provisioning.SignedIn(v, err, r.opts.NamesReserved)
+	if signIn == provisioning.HasSignedIn {
 		if err := r.store(ctx, inv, func(st *v1alpha1.AccountInvitationStatus) {
 			st.SignedInAt = &metav1.Time{Time: r.now()}
 			st.Phase = v1alpha1.PhaseSignedIn
@@ -426,11 +475,11 @@ func (r *Reconciler) await(ctx context.Context, inv *v1alpha1.AccountInvitation)
 		r.rec.Event(inv, plumbingevent.Normal(reasonSignedIn, actionProvision, "the person signed in for the first time"))
 		return reconcile.Result{}, r.release(ctx, inv)
 	}
-	if err != nil {
-		r.log.Info("Cannot see whether the person signed in; asked again", "invitation", inv.Name, "error", err.Error())
+	if signIn == provisioning.SignInUnknown {
+		r.log.Info("authn does not say whether the person signed in; asked again", "invitation", inv.Name, "error", err)
 	}
 	resend := inv.GetAnnotations()[v1alpha1.AnnotationResend]
-	if resend == "" || resend == inv.Status.LastResend || err != nil {
+	if resend == "" || resend == inv.Status.LastResend || signIn == provisioning.SignInUnknown {
 		// Without an answer about the sign-in no mail goes out: none after the first one.
 		return again(r.opts.PollInterval)
 	}
