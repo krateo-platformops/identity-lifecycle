@@ -74,12 +74,21 @@ const (
 // pipeline was not enabled.
 type ShutdownFunc func(context.Context) error
 
-type setupOptions struct{ acks *auditing.Acks }
+type setupOptions struct {
+	acks      *auditing.Acks
+	queueSize int
+}
 
 // Option configures Setup.
 type Option func(*setupOptions)
 
 // WithAcks records, in acks, the audit records the OTLP endpoint accepted.
+// WithQueueSize sets the capacity of the audit log queue (default: the SDK's 2048). A service that writes many records
+// at once and must know that every one was accepted (the groups service: one intent per person of a deleted group, up
+// to 10,000) needs a queue that holds them all: the batch processor drops what does not fit, and a dropped record is
+// never acknowledged.
+func WithQueueSize(n int) Option { return func(o *setupOptions) { o.queueSize = n } }
+
 func WithAcks(acks *auditing.Acks) Option { return func(o *setupOptions) { o.acks = acks } }
 
 // Enabled reports whether telemetry resolves to enabled (OTEL_ENABLED).
@@ -161,9 +170,13 @@ func Setup(ctx context.Context, build string, opts ...Option) (*sdklog.LoggerPro
 	if so.acks != nil {
 		exporter = auditing.AckExporter(logExp, so.acks)
 	}
+	var batchOpts []sdklog.BatchProcessorOption
+	if so.queueSize > 0 {
+		batchOpts = append(batchOpts, sdklog.WithMaxQueueSize(so.queueSize))
+	}
 	lp := sdklog.NewLoggerProvider(
 		sdklog.WithResource(res),
-		sdklog.WithProcessor(sdklog.NewBatchProcessor(exporter)),
+		sdklog.WithProcessor(sdklog.NewBatchProcessor(exporter, batchOpts...)),
 	)
 
 	shutdown := func(c context.Context) error {

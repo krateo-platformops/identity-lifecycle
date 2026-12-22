@@ -1,5 +1,7 @@
 # Groups service
 
+> Before you switch the groups service on, install the portal version that reads the scope github.com/krateo-platformops/identity-lifecycle/audit/action. An older portal doesn't show the changes made through this service on its Audit page.
+
 `identity-lifecycle groups` is a small HTTP service for the identity provider's own groups: list them, read one, change a description, create and delete groups, add and remove people. There is no object per group in Kubernetes and no copy of a group anywhere: every answer is read live from the provider.
 
 It is off by default. The chart renders it from the `groups` values block (`helm/identity-lifecycle/templates/groups.yaml`): its own Deployment, ServiceAccount, ClusterRole, Services, NetworkPolicy and, where the chart routes, an HTTPRoute. It shares nothing with the controller.
@@ -27,7 +29,7 @@ Rights are a `SubjectAccessReview` with the token's username and groups on the A
 
 ## Order of a change
 
-token, origin, rate limit, full group names, rights, second factor, input, protected, from the installation's settings, in use, then (for a delete) the people count, then the audit record "allowed", the change, the audit record with the result. If the "allowed" record is not accepted by the audit exporter the change is not made. Every refusal is recorded too.
+token, origin, rate limit, full group names, rights, second factor, input, protected, from the installation's settings, in use, then (for a delete) the people count, then the audit INTENT (all of them, see below), the change, the audit RESULT. If an intent is not accepted by the audit exporter the change is not made. A refusal is one record (see Audit records).
 
 ## Providers
 
@@ -68,3 +70,14 @@ It needs a Kubernetes API (`KUBECONFIG` or in-cluster) that answers `SubjectAcce
 - Refusals of tokens are recorded with the true actor from the verified token: its class (`human`, `agent`, `service`; left out when the token does not say, never `human` instead), for a delegated token the outermost actor as the user, the signed chain and the person. The issuer is checked before any name is taken: a token of another issuer leaves no name. The audit library's new denial reasons (`group_names_not_full`, `human_required`, `group_too_large`) are kept in the service's own record until the library that declares them is released.
 - A 429 leaves no audit record: one log line per person and minute says how many requests were refused.
 - Refusing a protected or reserved group when adding or taking out a person: the person is looked up first (3 s at most) so that the refusal record says who it was about (username and the provider's id). The refusal never depends on it: a person who does not exist, or a provider that does not answer, only leaves the person out of the record. Records of joins and leaves carry the provider's person id.
+
+## Audit records (audit library v0.25.0)
+
+The service writes under its own scope `github.com/krateo-platformops/identity-lifecycle/audit/action`, writer class `action`; the controllers keep `github.com/krateo-platformops/identity-lifecycle/audit`. Whoever reads the records reads both. No Kubernetes object is named in a record, because there is none; the identity provider is in `server.address`.
+
+- Actions: `group.create`, `group.describe` (a change of the description, and a refused read), `group.delete`, `membership.join`, `membership.leave`. The actor is the person.
+- Two records per change with ONE `krateo.audit.request_id` (the library's `audit.NewRequestID`, one per change, never from the client): the intent (`record_phase` `intent`, written before, no outcome) and the result (`result`, outcome `success`, `failure` or `unknown`; `unknown` = the call was sent and no answer came). The change is made only when the exporter has acknowledged the intent, matched by `Event.RecordKey()` (request id, phase, action, person's id). The request's trace context is handed to the library, so the records carry the trace of the click.
+- The group is in `krateo.audit.membership.group` as a full path with the leading slash, on every record. The person is `affected_user.uid` (the provider's id) and `affected_user.name`.
+- Deleting a group with people: one intent `group.delete` with `krateo.audit.group.member_count`, one intent `membership.leave` per person, ALL acknowledged, then the deletion, then ONE result `group.delete` with the number again. If one intent is not acknowledged nothing is deleted and a result with outcome `failure` closes the intents. At most 10,000 people (more: 409 `too_many_people`).
+- A refusal is one record: a result, outcome `denied`, a denial reason, no intent. Only a refusal that has a reason is recorded: `group_protected` (also reserved names), `group_declared`, `group_in_use`, `group_changed`, `group_too_large`, `group_names_not_full`, `not_administrator`, `human_required`, `step_up_required`, `origin_not_allowed`. An input error before anything was sent (a bad name, an unknown group) leaves no record; neither does a 429.
+- The audit export queue of the service holds 12,050 records (`AuditQueueSize`: 10,000 people, the group, and room for other changes at the same time): the SDK's batch processor drops what does not fit, and a dropped record is never acknowledged, which would make the deletion fail. The batch is the SDK's 512. `TestTenThousandIntentsAreAllAcknowledged` logs the time and the memory it takes.

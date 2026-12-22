@@ -249,7 +249,7 @@ func TestAuditHandOverOfAMemberIsNotAJoin(t *testing.T) {
 
 func memberKOG(f *auditFixture, member bool) *unstructured.Unstructured {
 	kog := ownedKOG(f.cr, testGroup)
-	_ = unstructured.SetNestedMap(kog.Object, map[string]any{"member": member}, "status")
+	_ = unstructured.SetNestedMap(kog.Object, map[string]any{"member": member, "userId": "0b7c1d2e-0000-4000-8000-000000000001"}, "status")
 	return kog
 }
 
@@ -263,6 +263,10 @@ func TestAuditLeaveSuccess(t *testing.T) {
 	recs := at.Pick(f2.records(), auditActionLeaveGroup, "delete", audit.OutcomeSuccess)
 	f2.AssertRecords(t, recs, 1, allBodies)
 	f2.assertTarget(t, recs[0], "DELETE")
+	// The leave carries the person's id (the KOG object's status.userId); the join may not have it and is not marked.
+	if got := at.Attrs(recs[0])[audit.KeyAffectedUserUID]; got != "0b7c1d2e-0000-4000-8000-000000000001" {
+		t.Fatalf("affected_user.uid = %q", got)
+	}
 }
 
 func TestAuditLeaveFailure(t *testing.T) {

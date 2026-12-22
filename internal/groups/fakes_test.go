@@ -348,6 +348,7 @@ func (c *fakeCluster) End(_ context.Context, m MembershipObject) error {
 }
 
 type fakeAuth struct {
+	mu   sync.Mutex
 	deny map[Right]bool
 	all  bool // deny everything
 	err  error
@@ -355,6 +356,8 @@ type fakeAuth struct {
 }
 
 func (a *fakeAuth) Allowed(_ context.Context, id Identity, r Right) (bool, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	a.asks = append(a.asks, id)
 	if a.err != nil {
 		return false, a.err
@@ -366,12 +369,26 @@ type fakeRecorder struct {
 	mu          sync.Mutex
 	entries     []Entry
 	failAllowed bool
+	// failIntent: the intent at this 1-based position of a change's batch is not accepted (the ones before it were).
+	failIntent int
+}
+
+func (r *fakeRecorder) RecordIntents(_ context.Context, es []Entry) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i, e := range es {
+		if r.failAllowed || (r.failIntent > 0 && i+1 == r.failIntent) {
+			return errors.New("sink down")
+		}
+		r.entries = append(r.entries, e)
+	}
+	return nil
 }
 
 func (r *fakeRecorder) Record(_ context.Context, e Entry) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if e.Phase == PhaseAllowed && r.failAllowed {
+	if e.Phase == PhaseAllowed && (r.failAllowed || r.failIntent == 1) {
 		return errors.New("sink down")
 	}
 	r.entries = append(r.entries, e)

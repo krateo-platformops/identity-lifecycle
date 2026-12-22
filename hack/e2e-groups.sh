@@ -104,7 +104,8 @@ exchange() { # exchange STEPUP-TOKEN AUDIENCE -> TOK, XCODE
 # ---- calls to the service ---------------------------------------------------------------------------------------
 G() { # G METHOD PATH TOKEN [ORIGIN [BODY]] -> HTTP in $H, body in $W/g.json, headers in $W/g.h
   local m=$1 p=$2 t=$3 o=${4-} b=${5-}
-  H=$(curl -sS -o "$W/g.json" -D "$W/g.h" -w '%{http_code}' -X "$m" "$GURL$p" ${t:+-H "Authorization: Bearer $t"} ${o:+-H "Origin: $o"} \
+  # every request carries a trace context, as the portal's does: the records carry the trace of the click
+  H=$(curl -sS -o "$W/g.json" -D "$W/g.h" -w '%{http_code}' -X "$m" "$GURL$p" -H "traceparent: 00-$(openssl rand -hex 16)-$(openssl rand -hex 8)-01" ${t:+-H "Authorization: Bearer $t"} ${o:+-H "Origin: $o"} \
     ${b:+-H 'Content-Type: application/json' -d "$b"})
   cat "$W/g.json" >> "$W/all-responses.txt"
   # Every answer is kept as an example for the frontend: request and status in the name, ids replaced, no token; the
@@ -762,7 +763,8 @@ sleep 6
 audit_records > "$W/records.json"
 CNT() { jq --arg a "$1" --arg o "$2" '[.[]|select(.a["krateo.action"]==$a and .a["krateo.audit.outcome"]==$o)]|length' "$W/records.json"; }
 for a in group.create group.describe group.delete membership.join membership.leave; do
-  [ "$(CNT $a success)" -ge 2 ] && pass "audit: $a has an allowed and a done record" || fail "audit: $a has $(CNT $a success) success records"
+  INT=$(jq --arg a "$a" '[.[]|select(.a["krateo.action"]==$a and .a["krateo.audit.record_phase"]=="intent")]|length' "$W/records.json")
+  [ "$(CNT $a success)" -ge 1 ] && [ "$INT" -ge 1 ] && pass "audit: $a has an intent and a result" || fail "audit: $a has $INT intents and $(CNT $a success) success results"
 done
 [ "$(CNT group.delete denied)" -ge 1 ] && pass "audit: a refused delete is recorded (denied)" || fail "audit: no denied delete"
 jq -e 'any(.[]; .a["user.name"]=="alice")' "$W/records.json" >/dev/null && pass "audit: the actor is the person" || fail "audit: no record names alice"
@@ -784,6 +786,50 @@ signin alice && SESSION=$TOK
 stepup_token alice && STEPUP=$TOK
 exchange "$STEPUP" "$AUD"; EXCH=$TOK
 [ "$XCODE" = 200 ] && pass "fresh tokens" || fail "no fresh exchange token ($XCODE)"
+
+step "10,000 people in one deletion, and 10,001 refused (a real Keycloak: one partial import of 10,001 people)"
+B0=$(mkgroup big-10000); B1=$(mkgroup big-10001)
+CONNECT_TO=""; [ "${CURL_X[0]:-}" = "--connect-to" ] && CONNECT_TO=${CURL_X[1]:-}
+bulk() { # bulk TSV: lines "METHOD<TAB>PATH<TAB>BODY", run in chunks (a fresh admin token each, they live 60 s); prints the number of answers that are not 2xx
+  local f=$1 bad=0 n part out; rm -f "$W"/chunk-*; split -l 2000 "$f" "$W/chunk-"
+  for part in "$W"/chunk-??*; do
+    case $part in *.cfg|*.out) continue;; esac
+    ADM=$(admtok); ADM_AT=$(date +%s)
+    awk -F'\t' -v url="$KC_URL/admin/realms/$REALM" -v tok="$ADM" -v ct="$CONNECT_TO" '{ if (NR > 1) print "next"; printf "url = \"%s%s\"\nrequest = \"%s\"\nheader = \"Authorization: Bearer %s\"\nheader = \"Content-Type: application/json\"\noutput = \"/dev/null\"\nwrite-out = \"%%{http_code}\\n\"\n", url, $2, $1, tok
+      if (ct != "") printf "connect-to = \"%s\"\n", ct
+      if ($3 != "") { b = $3; gsub(/\\/, "\\\\", b); gsub(/"/, "\\\"", b); printf "data = \"%s\"\n", b } }' "$part" > "$part.cfg"
+    out=$(curl -sS --max-time 600 -K "$part.cfg" 2>&1) || true
+    n=$(grep -vcE '^(2[0-9][0-9]|409)$' <<<"$out" || true); bad=$(( bad + n ))
+    # what the answers were, by code (a code or a curl error line), for whoever reads the run
+    { echo "$(basename "$f") $(basename "$part"): $(sort <<<"$out" | uniq -c | sort -rn | head -6 | tr '\n' ';')"; } >> "$OUT/bulk-codes.txt"
+  done
+  echo "$bad"
+}
+jq -rn '[range(0;10001) as $i | "POST\t/users\t{\"username\":\"bulk\($i)\",\"enabled\":true}"] | .[]' > "$W/bulk-users.tsv"
+T0=$(date +%s)
+eq "$(bulk "$W/bulk-users.tsv")" 0 "10,001 people created in Keycloak ($(( $(date +%s) - T0 )) s)"
+ADM=$(admtok); ADM_AT=$(date +%s)
+adm GET "/users?search=bulk&max=11000&briefRepresentation=true" | jq -r --arg b0 "$B0" --arg b1 "$B1" '[.[]|select(.username|test("^bulk[0-9]+$"))|{n:(.username[4:]|tonumber),id}] | unique_by(.n)[]
+  | ("PUT\t/users/\(.id)/groups/\($b1)\t"), (if .n < 10000 then "PUT\t/users/\(.id)/groups/\($b0)\t" else empty end)' > "$W/bulk-members.tsv"
+info "bulk users listed: $(jq -n --rawfile f "$W/bulk-members.tsv" '$f|split("\n")|map(select(length>0))|length') membership lines, $(cut -f2 "$W/bulk-members.tsv" | cut -d/ -f3 | sort -u | wc -l | tr -d ' ') distinct users"
+eq "$(wc -l < "$W/bulk-members.tsv" | tr -d ' ')" 20001 "20,001 memberships to make"
+T0=$(date +%s)
+eq "$(bulk "$W/bulk-members.tsv")" 0 "10,000 and 10,001 people put into the two groups ($(( $(date +%s) - T0 )) s)"
+# what Keycloak itself says (one request, and the same paging the service uses), so that a disagreement is visible
+info "Keycloak: users matching bulk: $(adm GET '/users/count?search=bulk'); members of big-10000 in one request: $(adm GET "/groups/$B0/members?max=20000&briefRepresentation=true" | jq 'length'); distinct: $(adm GET "/groups/$B0/members?max=20000&briefRepresentation=true" | jq '[.[].id]|unique|length')"
+PAGED=$(for f in 0 1000 2000 3000 4000 5000 6000 7000 8000 9000 10000 11000; do adm GET "/groups/$B0/members?first=$f&max=1000&briefRepresentation=true" | jq -r '.[].id'; done)
+info "Keycloak: members of big-10000 paged by 1000: $(wc -l <<<"$PAGED" | tr -d ' ') ids, $(sort -u <<<"$PAGED" | wc -l | tr -d ' ') distinct"
+signin alice && SESSION=$TOK; stepup_token alice && STEPUP=$TOK; exchange "$STEPUP" "$AUD"; EXCH=$TOK
+G GET "/$B0" "$SESSION"; eq "$(J '.people')" 10000 "detail: big-10000 has 10000 people"
+G DELETE "/$B1?people=10000" "$EXCH" "$ORIGIN"; want "delete: 10,001 people are refused" 409 too_many_people
+exnote "a group with more than 10,000 people: delete refused (too_many_people)"
+eq "$(adm GET "/groups/$B1" | jq -r .name)" big-10001 "the refused deletion left the group"
+T0=$(date +%s)
+G DELETE "/$B0?people=10000" "$EXCH" "$ORIGIN"; eq "$H" 204 "delete: exactly 10,000 people (10,001 intents and one result, all accepted)"
+exnote "the deletion of a group with exactly 10,000 people"
+info "the deletion of 10,000 people took $(( $(date +%s) - T0 )) s"
+adm GET "/groups/$B0" >/dev/null; eq "$ADM_CODE" 404 "Keycloak: the group is gone"
+signin alice && SESSION=$TOK; stepup_token alice && STEPUP=$TOK; exchange "$STEPUP" "$AUD"; EXCH=$TOK
 
 step "a proxy in front of Keycloak that swallows one answer: a change that went through and was never confirmed"
 kubectl -n "$NS" apply -f - >/dev/null <<YAML
@@ -877,7 +923,7 @@ eq "$(J '.details.causes[0].reason')" OutcomeUnknown "causes[0].reason is Outcom
 grep -qi '^retry-after:' "$W/g.h" && fail "outcome_unknown carries Retry-After" || pass "outcome_unknown carries no Retry-After"
 eq "$(adm GET "/groups/$UK" | jq -r '.description // empty')" "set through the proxy" "the change had in fact been made (unknown means unknown)"
 sleep 4; audit_records > "$W/records-unknown.json"
-jq -e 'any(.[]; .a["krateo.action"]=="group.describe" and (.body|test("unknown")))' "$W/records-unknown.json" >/dev/null && pass "audit: the record says the outcome is unknown" || fail "audit: no unknown record"
+jq -e 'any(.[]; .a["krateo.action"]=="group.describe" and (.a["krateo.audit.outcome"]=="unknown"))' "$W/records-unknown.json" >/dev/null && pass "audit: the record says the outcome is unknown" || fail "audit: no unknown record"
 
 step "NetworkPolicy enforced: the Gateway and the portal's backend reach the service, any other pod does not"
 cat > "$W/netpol.yaml" <<YAML
@@ -933,6 +979,24 @@ G GET "" "$SESSION"; want "read with Keycloak down" 503 provider_unavailable
 grep -qi '^retry-after:' "$W/g.h" && pass "503 carries Retry-After" || fail "503 without Retry-After"
 G DELETE "/$RQ?people=0" "$EXCH" "$ORIGIN"; want "delete with Keycloak down" 503 provider_unavailable
 kubectl -n "$NS" scale deploy/keycloak --replicas=1 >/dev/null; kubectl -n "$NS" rollout status deploy/keycloak --timeout=300s >/dev/null
+
+step "the records of this run, read back from the collector, checked with the library's own check"
+sleep 6
+# The raw log records of the action scope (OTLP/JSON), for the library's check (run.sh does it after this script with the
+# tool of the audit module: go tool auditschema check -writer action).
+kubectl -n otel-sink exec deploy/otel -c reader -- cat /data/logs.json 2>/dev/null | audit_lines \
+  | jq -s '[.[] | .resourceLogs[]? | .scopeLogs[]? | select(.scope.name == "github.com/krateo-platformops/identity-lifecycle/audit/action") | .logRecords[]?]' > "$OUT/action-records.json"
+audit_records > "$W/records-final.json"
+eq "$(jq 'length' "$OUT/action-records.json")" "$(jq '[.[]|select(.a["krateo.action"]|test("^(group|membership)\\."))]|length' "$W/records-final.json")" "every record of the groups actions is in the action scope"
+# pairs: every request id has at least one result; a denied result has no intent; no record carries a gap marker
+eq "$(jq '[group_by(.a["krateo.audit.request_id"])[] | select(any(.[]; .a["krateo.audit.record_phase"]=="intent") and (any(.[]; .a["krateo.audit.record_phase"]=="result")|not))]|length' "$W/records-final.json")" 0 "audit: no intent is left without its result"
+eq "$(jq '[group_by(.a["krateo.audit.request_id"])[] | select(any(.[]; .a["krateo.audit.outcome"]=="denied") and any(.[]; .a["krateo.audit.record_phase"]=="intent"))]|length' "$W/records-final.json")" 0 "audit: a refusal is one record, no intent"
+eq "$(jq '[.[]|select(.a["krateo.audit.incomplete"]!=null)]|length' "$W/records-final.json")" 0 "audit: no record is marked incomplete"
+eq "$(jq '[.[]|select(.a["krateo.audit.record_phase"]==null or .a["krateo.audit.request_id"]==null)]|length' "$W/records-final.json")" 0 "audit: every record has a phase and a request id"
+BIGID=$(jq -r '[.[]|select(.a["krateo.action"]=="group.delete" and .a["krateo.audit.record_phase"]=="result" and .a["krateo.audit.group.member_count"]=="10000")][0].a["krateo.audit.request_id"] // empty' "$W/records-final.json")
+[ -n "$BIGID" ] && pass "audit: the deletion of 10,000 people has its result with member_count 10000" || fail "audit: no group.delete result with member_count 10000"
+eq "$(jq --arg id "$BIGID" '[.[]|select(.a["krateo.audit.request_id"]==$id and .a["krateo.audit.record_phase"]=="intent")]|length' "$W/records-final.json")" 10001 "audit: that request has 10,001 intents (the group and one membership.leave per person)"
+eq "$(jq --arg id "$BIGID" '[.[]|select(.a["krateo.audit.request_id"]==$id and .a["krateo.audit.record_phase"]=="result")]|length' "$W/records-final.json")" 1 "audit: and ONE result"
 
 echo
 echo "SUMMARY FAILS=${#FAILS[@]}"

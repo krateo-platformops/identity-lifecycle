@@ -695,7 +695,9 @@ func (s *Service) removePerson(c *call) (*plan, *Refusal) {
 		return nil, s.unavailable(err, "the person")
 	}
 	if wd.declared.HasMembership(g.Name, p.Username) {
-		return nil, declaredRefusal("this membership of "+g.Name, wd.declared.MembershipBy(g.Name, p.Username), g.Name)
+		ref := declaredRefusal("this membership of "+g.Name, wd.declared.MembershipBy(g.Name, p.Username), g.Name)
+		ref.person, ref.personID = p.Username, p.ID
+		return nil, ref
 	}
 	objs, err := s.Cluster.Memberships(c.ctx, g.Name, p.Username)
 	if err != nil {
@@ -734,13 +736,11 @@ func partly(err error) error {
 	return fmt.Errorf("%w: %w: %v", ErrUnavailable, ErrOutcomeUnknown, err)
 }
 
-// noteWho looks the person up for the audit record of a refusal of a protected or reserved group, so that the record
-// says who should have been added or taken out. The refusal itself never changes: a person who does not exist, or a
+// noteWho looks the person up for the audit record of a refusal of a change to a group's people (protected, reserved,
+// declared, ...), so that the record says who should have been added or taken out: the library requires the person's id
+// on every such refusal that is not one of the early ones (not an administrator, human required, ...). The refusal itself never changes: a person who does not exist, or a
 // provider that does not answer, only leaves the person out of the record.
 func (s *Service) noteWho(c *call, ref *Refusal, find func(context.Context) (Person, error), fallback string) {
-	if ref.Code != CodeProtected && ref.Code != CodeReserved {
-		return
-	}
 	ref.person = fallback
 	if fallback == "" && !ValidID(c.r.PathValue("personId")) {
 		return

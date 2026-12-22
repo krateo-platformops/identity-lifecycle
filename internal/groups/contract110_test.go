@@ -277,6 +277,10 @@ func TestDeclaredByIsNamed(t *testing.T) {
 		if len(cs) != 1 || cs[0]["reason"] != "GroupMembership" || cs[0]["field"] != "tenant-a/owner" {
 			t.Fatalf("%v", cs)
 		}
+		// The library requires the person's id on this refusal: the person is looked up for the record.
+		if e := lastEntry(r); e.Reason != ReasonGroupDeclared || e.Person != "bob" || e.PersonID != bob.ID {
+			t.Fatalf("%+v", e)
+		}
 	})
 	t.Run("a person added by hand can be taken out", func(t *testing.T) {
 		carol := r.prov.person("carol")

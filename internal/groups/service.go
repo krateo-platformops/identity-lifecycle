@@ -5,13 +5,15 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"go.opentelemetry.io/otel/propagation"
 	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/krateo-platformops/audit"
+	"go.opentelemetry.io/otel/propagation"
 )
 
 // Settings of the service; every one has a chart value (values.yaml, groups.*).
@@ -148,9 +150,12 @@ func (s *Service) refusal(w http.ResponseWriter, r *http.Request, id Identity, a
 		ref.write(w)
 		return
 	}
-	if s.Recorder != nil && id.Username != "" {
-		e := Entry{Actor: id, Action: action, Group: group, Person: ref.person, PersonID: ref.personID, Phase: PhaseRefused, Code: ref.Code, Reason: reasonOf(ref), Status: ref.HTTP(), Method: r.Method, Path: r.URL.Path}
-		if err := s.Recorder.Record(r.Context(), e); err != nil {
+	// One record, a result with outcome denied and a reason. Only when there is a reason: an input error before
+	// anything was sent (a bad name, an unknown group) leaves no record.
+	if reason := reasonOf(ref); s.Recorder != nil && id.Username != "" && reason != "" {
+		e := Entry{Actor: id, Action: action, Group: group, Person: ref.person, PersonID: ref.personID, Phase: PhaseRefused,
+			Code: ref.Code, Reason: reason, Status: ref.HTTP(), Method: r.Method, Path: r.URL.Path, RequestID: audit.NewRequestID()}
+		if err := s.Recorder.Record(traced(r), e); err != nil {
 			s.Log.Error("groups: a refusal could not be recorded", "code", ref.Code)
 		}
 	}
@@ -269,12 +274,33 @@ func (s *Service) mutate(action string, h func(c *call) (*plan, *Refusal)) http.
 			s.refusal(w, r, id, action, ref.Name, ref)
 			return
 		}
-		entry := Entry{Actor: id, Action: action, Group: p.group, Person: p.person, PersonID: p.personID, Method: r.Method, Path: r.URL.Path}
-		entry.Phase = PhaseAllowed
-		if s.Recorder == nil || s.Recorder.Record(r.Context(), entry) != nil {
+		// The intents: one for the change and, for the deletion of a group with people, one membership.leave per person,
+		// all with ONE request id. The change is made only when the sink accepted ALL of them.
+		entry := Entry{Actor: id, Action: action, Group: p.group, Person: p.person, PersonID: p.personID, Method: r.Method,
+			Path: r.URL.Path, RequestID: audit.NewRequestID()}
+		intents := []Entry{entry}
+		if action == ActionDelete {
+			n := len(p.affected)
+			entry.MemberCount = &n
+			intents[0].MemberCount = &n
+			for _, who := range p.affected {
+				l := entry
+				l.Action, l.Person, l.PersonID, l.MemberCount = ActionLeave, who.Username, who.ID, nil
+				intents = append(intents, l)
+			}
+		}
+		for i := range intents {
+			intents[i].Phase = PhaseAllowed
+		}
+		if s.Recorder == nil || s.Recorder.RecordIntents(c.ctx, intents) != nil {
+			if s.Recorder != nil {
+				// The intents that were taken must not stay open: a result with outcome failure closes them.
+				entry.Phase, entry.Success, entry.Status = PhaseDone, false, http.StatusServiceUnavailable
+				s.recordDone(c.ctx, entry)
+			}
 			x := refuse(CodeUnavailable, "the audit trail did not take the record; nothing was changed")
 			x.RetryAfter = 5
-			s.Log.Error("groups: allowed record not handed over; change not made", "action", action)
+			s.Log.Error("groups: the intent records were not handed over; change not made", "action", action)
 			x.write(w)
 			return
 		}
@@ -288,12 +314,12 @@ func (s *Service) mutate(action string, h func(c *call) (*plan, *Refusal)) http.
 			x := s.execRefusal(err, p.group)
 			entry.Status = x.HTTP()
 			entry.Unknown = x.unknown
-			s.recordDone(r.Context(), entry)
+			s.recordDone(c.ctx, entry)
 			x.write(w)
 			return
 		}
 		entry.Status = status
-		s.recordDone(r.Context(), entry)
+		s.recordDone(c.ctx, entry)
 		if body == nil {
 			w.WriteHeader(status)
 			return

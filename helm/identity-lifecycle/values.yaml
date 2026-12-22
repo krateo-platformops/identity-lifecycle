@@ -508,6 +508,10 @@ accessRequest:
 # live behind one HTTP route. There is no object per group in Kubernetes and no copy of a group. Its own
 # Deployment, ServiceAccount, Service and NetworkPolicy: it shares nothing with the controller, and its
 # rights (see the ClusterRole it renders) are its own. OFF by default.
+#
+# Before you switch the groups service on, install the portal version that reads the scope
+# github.com/krateo-platformops/identity-lifecycle/audit/action. An older portal doesn't show the changes made
+# through this service on its Audit page.
 groups:
   enabled: false
   # keycloak: Keycloak's admin API only. (scim, for any other provider, follows.)

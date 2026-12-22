@@ -2,33 +2,36 @@ package groups
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
-	"strings"
 	"time"
 
 	"github.com/krateo-platformops/audit"
 	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
 )
 
-// The audit records of the service. One change leaves two records: PhaseAllowed, which the sink must ACCEPT
-// before the change is made (if it cannot be handed over, the change does not happen, as for the retention
-// deletes), and PhaseDone with the result. A refusal leaves one record, PhaseRefused, also when nothing else
-// could be done about it. Each record names who (the person), which group, which change, and the result: a
-// closed set of words, never free text from the provider, and no e-mail address, no list of people.
+// The audit records of the service (audit library v0.25.0, writer class action). A change leaves two records with ONE
+// request id: the intent (PhaseAllowed), written before and without an outcome, which the sink must ACCEPT before the
+// change is made (if it cannot be handed over, the change does not happen), and the result (PhaseDone) with the
+// outcome success, failure or unknown. Deleting a group with people leaves one membership.leave intent per person as
+// well, all with the same id, and ONE result. A refusal is one record: a result with outcome denied (PhaseRefused)
+// and a denial reason, and only when there is a reason: input errors before anything is sent leave none. A record names
+// who (the person), the group by its full path, which change and the result: a closed set of words, never free text from
+// the provider, and no e-mail address.
 const (
-	ActionCreate   = "group.create"
-	ActionDescribe = "group.describe"
-	ActionDelete   = "group.delete"
+	ActionCreate   = audit.ActionGroupCreate
+	ActionDescribe = audit.ActionGroupDescribe
+	ActionDelete   = audit.ActionGroupDelete
 	ActionJoin     = audit.ActionMembershipJoin
 	ActionLeave    = audit.ActionMembershipLeave
 )
 
 // Phases of a record.
 const (
+	// PhaseAllowed: the intent.
 	PhaseAllowed = "allowed"
-	PhaseDone    = "done"
+	// PhaseDone: the result of a change that was made, failed or is unknown.
+	PhaseDone = "done"
+	// PhaseRefused: the result of a refusal (outcome denied).
 	PhaseRefused = "refused"
 )
 
@@ -55,23 +58,26 @@ type Entry struct {
 	Method, Path string
 	// Reason is the audit library's closed denial reason of a refusal (see reasonOf); "" when none applies.
 	Reason string
+	// RequestID is the id of the change (audit.NewRequestID, once per change): every record of it carries it.
+	RequestID string
+	// MemberCount is the number of people of the group when it is deleted: on both group.delete records.
+	MemberCount *int
 	// Unknown: the change was sent and its outcome is not known.
 	Unknown bool
 }
 
-// The denial reasons of the audit library (from v0.25.0 the library declares them all; until then they live here and
-// the body of a refusal carries the code).
+// The denial reasons of the audit library (closed set, declared by the library from v0.25.0).
 const (
-	ReasonGroupProtected    = "group_protected"
-	ReasonGroupDeclared     = "group_declared"
-	ReasonGroupInUse        = "group_in_use"
-	ReasonGroupChanged      = "group_changed"
-	ReasonGroupTooLarge     = "group_too_large"
-	ReasonGroupNamesNotFull = "group_names_not_full"
-	ReasonNotAdministrator  = "not_administrator"
-	ReasonHumanRequired     = "human_required"
-	ReasonStepUpRequired    = "step_up_required"
-	ReasonOriginNotAllowed  = "origin_not_allowed"
+	ReasonGroupProtected    = audit.DenialReasonGroupProtected
+	ReasonGroupDeclared     = audit.DenialReasonGroupDeclared
+	ReasonGroupInUse        = audit.DenialReasonGroupInUse
+	ReasonGroupChanged      = audit.DenialReasonGroupChanged
+	ReasonGroupTooLarge     = audit.DenialReasonGroupTooLarge
+	ReasonGroupNamesNotFull = audit.DenialReasonGroupNamesNotFull
+	ReasonNotAdministrator  = audit.DenialReasonNotAdministrator
+	ReasonHumanRequired     = audit.DenialReasonHumanRequired
+	ReasonStepUpRequired    = audit.DenialReasonStepUpRequired
+	ReasonOriginNotAllowed  = audit.DenialReasonOriginNotAllowed
 )
 
 // reasonOf is the denial reason of a refusal.
@@ -102,39 +108,69 @@ func reasonOf(r *Refusal) string {
 	return ""
 }
 
-// A Recorder hands records to the audit trail. Record returns an error when the sink did not take the record.
+// AuditQueueSize is the capacity of the audit export queue of the groups service. The deletion of a group with the
+// most people it accepts (CountCap) writes one intent per person and one for the group: all of them are in the queue at
+// once, and a record that does not fit is dropped and never acknowledged, which would make every such deletion fail.
+const AuditQueueSize = CountCap + 2 + 2048
+
+// A Recorder hands records to the audit trail.
 type Recorder interface {
+	// Record writes one record. For an intent (PhaseAllowed) it returns an error unless the sink accepted it.
 	Record(ctx context.Context, e Entry) error
+	// RecordIntents writes the intents of one change and returns an error unless the sink accepted ALL of them.
+	RecordIntents(ctx context.Context, es []Entry) error
 }
 
-// EmitterRecorder records through the audit library's Emitter and waits for the OTLP exporter's
-// acknowledgement of a PhaseAllowed record (auditing.Acks), exactly as the retention deletes do.
+// EmitterRecorder records through the audit library's Emitter (writer class action) and waits for the OTLP exporter's
+// acknowledgement of every intent (auditing.Acks), matched by the record's key (audit.RecordKey).
 type EmitterRecorder struct {
 	Em    *audit.Emitter
 	Acks  *auditing.Acks
 	Flush func(context.Context) error
-	// Wait is how long an allowed record may take to be accepted; 0 is 10 seconds.
+	// Server is the identity provider (host[:port] or its URL): server.address of every record.
+	Server string
+	// Wait is how long the intents of a change may take to be accepted; 0 is 10 seconds.
 	Wait time.Duration
 }
 
 var errNotAccepted = errors.New("groups: the audit trail did not accept the record")
 
-func (r EmitterRecorder) Record(ctx context.Context, e Entry) error {
-	if r.Em == nil {
-		return errNotAccepted
+// verbOf is the verb of a record: the method the change makes at the identity provider.
+func verbOf(action, method string) string {
+	if method == "GET" {
+		return "get"
+	}
+	switch action {
+	case ActionCreate:
+		return "post"
+	case ActionDelete, ActionLeave:
+		return "delete"
+	}
+	return "put"
+}
+
+func (r EmitterRecorder) event(e Entry) audit.Event {
+	action := e.Action
+	if action == "" {
+		// A refused read: the group service's reads are group.describe.
+		action = ActionDescribe
 	}
 	ev := audit.Event{
-		UserName:     e.Actor.Username,
-		UserRoles:    e.Actor.Groups,
-		ActorClass:   audit.Class(e.Actor.Class),
-		Action:       e.Action,
-		Verb:         verbOf(e.Action, e.Method),
-		HTTPMethod:   e.Method,
-		AffectedUser: e.Person,
-		Preview:      audit.PreviewFalse,
-		// The object the record is about: the group, in the API group the rights are named in (no object
-		// stands behind it in Kubernetes; the name is the group's full name).
-		Group: RightsGroup, Version: "v1", Resource: "groups", Kind: "Group", ObjectName: e.Group,
+		UserName:        e.Actor.Username,
+		ActorClass:      audit.Class(e.Actor.Class),
+		Action:          action,
+		Verb:            verbOf(action, e.Method),
+		ServerAddress:   r.Server,
+		RequestID:       e.RequestID,
+		MembershipGroup: e.Group,
+		AffectedUserUID: e.PersonID,
+	}
+	if action == ActionJoin || action == ActionLeave {
+		ev.AffectedUser = e.Person
+	}
+	if action == ActionDelete && e.MemberCount != nil {
+		n := int64(*e.MemberCount)
+		ev.GroupMemberCount = &n
 	}
 	if e.Actor.OnBehalfOf != "" && len(e.Actor.Delegation) > 0 {
 		// A delegated token: the actor is the outermost one, the signed chain and the person always together.
@@ -143,42 +179,49 @@ func (r EmitterRecorder) Record(ctx context.Context, e Entry) error {
 			ev.Delegation = append(ev.Delegation, audit.Link{Class: audit.Class(l.Class), Subject: l.Subject})
 		}
 	}
-	if e.Action == ActionJoin || e.Action == ActionLeave {
-		ev.Subresource = "people"
-	}
-	if ev.Action == "" {
-		ev.Action = "group.request"
-	}
-	if e.Action == ActionJoin || e.Action == ActionLeave {
-		ev.MembershipGroup = e.Group
-	}
 	switch e.Phase {
 	case PhaseAllowed:
-		ev.Message, ev.Outcome = "group change allowed", audit.OutcomeSuccess
+		ev.RecordPhase = audit.RecordPhaseIntent
 	case PhaseDone:
-		ev.StatusCode = e.Status
-		if e.Success {
-			ev.Message, ev.Outcome = "group change succeeded", audit.OutcomeSuccess
-		} else if e.Unknown {
-			ev.Message, ev.Outcome = "group change outcome unknown", audit.OutcomeFailure
-		} else {
-			ev.Message, ev.Outcome = "group change failed", audit.OutcomeFailure
+		ev.RecordPhase = audit.RecordPhaseResult
+		switch {
+		case e.Success:
+			ev.Outcome = audit.OutcomeSuccess
+		case e.Unknown:
+			ev.Outcome = audit.OutcomeUnknown
+		default:
+			ev.Outcome = audit.OutcomeFailure
 		}
 	default:
-		// The controller writer declares no denial reason of this kind: the code is in the body, which is a closed set of words.
-		ev.Message, ev.Outcome = "group change refused: "+e.Code, audit.OutcomeDenied
+		ev.RecordPhase = audit.RecordPhaseResult
+		ev.Outcome, ev.DenialReason = audit.OutcomeDenied, e.Reason
 	}
-	if e.Phase != PhaseAllowed {
-		return r.Em.EmitChecked(ctx, ev)
+	return ev
+}
+
+func (r EmitterRecorder) Record(ctx context.Context, e Entry) error {
+	if r.Em == nil {
+		return errNotAccepted
 	}
-	// The ack key: the action, a fresh uid and a resource version, so that this record alone is waited for.
-	var b [12]byte
-	_, _ = rand.Read(b[:])
-	ev.ObjectUID, ev.ObjectResourceVersion = hex.EncodeToString(b[:]), "allowed"
-	key := auditing.AckKey(ev.Action, ev.ObjectUID, ev.ObjectResourceVersion)
-	r.Acks.Forget(key)
-	if err := r.Em.EmitChecked(ctx, ev); err != nil {
-		return err
+	if e.Phase == PhaseAllowed {
+		return r.RecordIntents(ctx, []Entry{e})
+	}
+	return r.Em.EmitChecked(ctx, r.event(e))
+}
+
+func (r EmitterRecorder) RecordIntents(ctx context.Context, es []Entry) error {
+	if r.Em == nil || r.Acks == nil {
+		return errNotAccepted
+	}
+	keys := make(map[string]struct{}, len(es))
+	for _, e := range es {
+		ev := r.event(e)
+		k := ev.RecordKey()
+		r.Acks.Forget(k)
+		if err := r.Em.EmitChecked(ctx, ev); err != nil {
+			return err
+		}
+		keys[k] = struct{}{}
 	}
 	wait := r.Wait
 	if wait <= 0 {
@@ -190,7 +233,15 @@ func (r EmitterRecorder) Record(ctx context.Context, e Entry) error {
 		cancel()
 	}
 	deadline := time.Now().Add(wait)
-	for !r.Acks.Confirmed(key) {
+	for len(keys) > 0 {
+		for k := range keys {
+			if r.Acks.Confirmed(k) {
+				delete(keys, k)
+			}
+		}
+		if len(keys) == 0 {
+			break
+		}
 		if time.Now().After(deadline) {
 			return errNotAccepted
 		}
@@ -201,18 +252,4 @@ func (r EmitterRecorder) Record(ctx context.Context, e Entry) error {
 		}
 	}
 	return nil
-}
-
-func verbOf(action, method string) string {
-	switch action {
-	case ActionCreate:
-		return "create"
-	case ActionDelete, ActionLeave:
-		return "delete"
-	case ActionDescribe:
-		return "update"
-	case ActionJoin:
-		return "create"
-	}
-	return strings.ToLower(method)
 }

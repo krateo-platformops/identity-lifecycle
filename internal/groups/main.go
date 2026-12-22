@@ -14,7 +14,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/krateo-platformops/audit"
 	"github.com/krateo-platformops/plumbing/env"
 	"github.com/krateo-platformops/plumbing/jwtutil"
 	"github.com/krateo-platformops/provider-runtime/pkg/logging"
@@ -129,7 +128,7 @@ func Main(args []string, build string, providers map[string]ProviderFactory) int
 
 	reg := prometheus.NewRegistry()
 	acks := auditing.NewAcks()
-	lp, shutdown, err := telemetry.Setup(context.Background(), build, telemetry.WithAcks(acks))
+	lp, shutdown, err := telemetry.Setup(context.Background(), build, telemetry.WithAcks(acks), telemetry.WithQueueSize(AuditQueueSize))
 	if err != nil {
 		logger.Error("Cannot setup OTel telemetry", "error", err.Error())
 		return 1
@@ -143,8 +142,9 @@ func Main(args []string, build string, providers map[string]ProviderFactory) int
 	defer func() { _ = mp.Shutdown(context.Background()) }()
 	var rec Recorder
 	if lp != nil {
-		em := auditing.NewProviderEmitter(lp, audit.ControllerActor(), mp)
-		rec = EmitterRecorder{Em: em, Acks: acks, Flush: lp.ForceFlush}
+		// The service writes under its own scope and writer class (action); the controller's emitter is another one.
+		em := auditing.NewActionEmitter(lp, mp)
+		rec = EmitterRecorder{Em: em, Acks: acks, Flush: lp.ForceFlush, Server: *baseURL}
 	} else {
 		// Without an audit trail no change is made: the allowed record cannot be handed over.
 		logger.Warn("OTEL_ENABLED is off: changes are refused (503) because their audit record cannot be handed over")

@@ -95,7 +95,9 @@ func TestRefusal_already_exists_and_not_found(t *testing.T) {
 	refused(t, r.change("PATCH", "/nope", `{"description":"d"}`), 404, CodeNotFound)
 	refused(t, r.change("DELETE", "/nope?people=0", ""), 404, CodeNotFound)
 	refused(t, r.change("POST", "/nope/people", `{"username":"a"}`), 404, CodeNotFound)
-	if got := r.rec.phases(); got[len(got)-1] != PhaseRefused {
+	// The name that exists is refused by the provider after the intent: intent and a result with failure. The unknown
+	// groups are input errors before anything was sent: no record.
+	if got := strings.Join(r.rec.phases(), ","); got != "allowed,done" || r.rec.entries[1].Success {
 		t.Fatalf("phases %v", got)
 	}
 }
