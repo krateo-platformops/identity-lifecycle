@@ -459,6 +459,18 @@ uid_rec_ts() { # the earliest timestamp (ms) of the record
 uid_rec_has() { # uid_rec_has <uid> <action> <body text>
   audit_all | jq --arg n "$1" --arg a "$2" --arg b "$3" '[.[] | select(.a["krateo.audit.cause_ref.uid"] == $n and .a["krateo.action"] == $a and (.raw | contains($b)))] | length'
 }
+# The CRM cleanup is two records with one request id: an INTENT (record_phase intent, no outcome) written before the CRM is called,
+# and a RESULT (record_phase result, outcome success, or failure for an attempt the CRM did not take) after it.
+CRM_UID='.a["krateo.audit.cause_ref.uid"] == $n and .a["krateo.action"] == "accessrequest.crm_cleanup"'
+crm_count() { # crm_count <uid> <phase> [outcome]: the crm_cleanup records of the phase (and outcome)
+  audit_all | jq --arg n "$1" --arg p "$2" --arg o "${3:-}" "[.[] | select($CRM_UID and .a[\"krateo.audit.record_phase\"] == \$p and (\$o == \"\" or .a[\"krateo.audit.outcome\"] == \$o))] | length"
+}
+crm_ts() { # crm_ts <uid> <phase> [outcome]: the earliest timestamp (ms) of those records
+  audit_all | jq -r --arg n "$1" --arg p "$2" --arg o "${3:-}" "[.[] | select($CRM_UID and .a[\"krateo.audit.record_phase\"] == \$p and (\$o == \"\" or .a[\"krateo.audit.outcome\"] == \$o)) | .ts | tonumber / 1000000 | floor] | min // 0 | tostring"
+}
+crm_intent_ts() { # crm_intent_ts <uid>: the timestamp (ms) of the intent that the success result closes (same request id)
+  audit_all | jq -r --arg n "$1" "([.[] | select($CRM_UID and .a[\"krateo.audit.record_phase\"] == \"result\" and .a[\"krateo.audit.outcome\"] == \"success\")][0].a[\"krateo.audit.request_id\"] // \"\") as \$id | [.[] | select($CRM_UID and .a[\"krateo.audit.record_phase\"] == \"intent\" and .a[\"krateo.audit.request_id\"] == \$id) | .ts | tonumber / 1000000 | floor] | min // 0 | tostring"
+}
 hs_state() { kubectl -n "$KS" exec deploy/stub -- wget -qO- http://127.0.0.1:8080/__hs/state; }
 hs_post() { # hs_post <path> <json>
   kubectl -n "$KS" exec deploy/stub -- wget -qO- --header 'Content-Type: application/json' --post-data "$2" "http://127.0.0.1:8080/__hs/$1" >/dev/null
@@ -579,9 +591,16 @@ check_order() { # check_order <name> <uid> <email> <kind> <body text>
   # both records are read through wait_count (bounded, 60s): the collector writes the sink's file in batches, so a record lags its event
   expect "$(wait_count 60 uid_rec_has "$u" accessrequest.crm_cleanup "$b")" 1 "$n: one crm_cleanup record, \"$b\""
   wait_count 60 uid_rec_count "$u" accessrequest.retention_delete >/dev/null
-  ta=$(uid_rec_ts "$u" accessrequest.crm_cleanup); td=$(uid_rec_ts "$u" accessrequest.retention_delete)
-  if [ "$k" != none ]; then tc=$(hs_t "$e" "$k"); [ "$tc" -gt 0 ] && [ "$tc" -le "$ta" ] && pass "$n: HubSpot's $k call ($tc) precedes the cleanup record ($ta)" || fail "$n: $k call $tc, cleanup record $ta"; fi
-  [ "$ta" -gt 0 ] && [ "$ta" -le "$td" ] && pass "$n: the cleanup record ($ta) precedes the deletion record ($td)" || fail "$n: cleanup record $ta, deletion record $td"
+  # the cleanup RESULT is the record of what was done: it follows the CRM call; the INTENT closed by it precedes the call
+  wait_count 60 crm_count "$u" result success >/dev/null
+  ta=$(crm_ts "$u" result success); ti=$(crm_intent_ts "$u"); td=$(uid_rec_ts "$u" accessrequest.retention_delete)
+  if [ "$k" != none ]; then
+    tc=$(hs_t "$e" "$k")
+    [ "$tc" -gt 0 ] && [ "$ti" -gt 0 ] && [ "$ti" -le "$tc" ] && [ "$tc" -le "$ta" ] && pass "$n: HubSpot's $k call ($tc) lies between the cleanup intent ($ti) and its success result ($ta)" || fail "$n: intent $ti, $k call $tc, success result $ta"
+  else
+    [ "$ti" -gt 0 ] && [ "$ti" -le "$ta" ] && pass "$n: the cleanup intent ($ti) precedes its result ($ta)" || fail "$n: intent $ti, result $ta"
+  fi
+  [ "$ta" -gt 0 ] && [ "$ta" -le "$td" ] && pass "$n: the cleanup result ($ta) precedes the deletion record ($td)" || fail "$n: cleanup result $ta, deletion record $td"
 }
 check_order hs-new "$UID_NEW" "$(em hs-new)" archive "crm contact archived after retention"
 check_order hs-sub "$UID_SUB" "$(em hs-sub)" clear "crm contact properties cleared after retention"
@@ -590,7 +609,8 @@ check_order hs-none "$UID_NONE" "$(em hs-none)" none "crm contact not found at r
 expect "$(audit_all | jq -r '[.[] | select(.a["krateo.action"] == "accessrequest.crm_cleanup") | .a["krateo.audit.crm.provider"]] | unique | join(",")')" hubspot "every cleanup record carries krateo.audit.crm.provider=hubspot"
 expect "$(audit_all | jq -r '[.[] | select(.a["krateo.action"] == "crm.request_copy") | .a["krateo.audit.crm.provider"]] | unique | join(",")')" hubspot "every request copy record carries krateo.audit.crm.provider=hubspot"
 expect "$(audit_all | jq '[.[] | select(.a["krateo.audit.crm.provider"] != null and (.a["krateo.action"] | IN("crm.request_copy","crm.outcome_update","accessrequest.crm_cleanup") | not))] | length')" 0 "no other action carries krateo.audit.crm.provider"
-expect "$(audit_all | jq '[.[] | select(.a["krateo.action"] == "accessrequest.crm_cleanup")] | map(.a["krateo.audit.outcome"]) | unique | join(",")' -r)" success "the cleanup records' outcome is success"
+expect "$(audit_all | jq -r '[.[] | select(.a["krateo.action"] == "accessrequest.crm_cleanup" and .a["krateo.audit.record_phase"] == "result") | .a["krateo.audit.outcome"]] | unique | . - ["failure"] | join(",")')" success "the cleanup results' outcome is success (an attempt the CRM did not take is a failure result, never anything else)"
+expect "$(audit_all | jq -r '[.[] | select(.a["krateo.action"] == "accessrequest.crm_cleanup" and .a["krateo.audit.record_phase"] == "intent") | .a["krateo.audit.outcome"] // ""] | unique | join(",")')" "" "the cleanup intents carry no outcome"
 expect "$(audit_all | jq '[.[] | select(.a["krateo.action"] == "accessrequest.crm_cleanup" and (.raw | test("e2e.example.invalid")))] | length')" 0 "no cleanup record carries an email address"
 expect "$(audit_all | jq '[.[] | select(.raw | test("e2e.example.invalid"))] | length')" 0 "no record of the trail carries an email address"
 
@@ -603,7 +623,8 @@ expect "$(blocked hs-down status)" True "hs-down: RetentionBlocked is True"
 waitFor 90 sh -c "[ \"\$(kubectl -n $NS get accessrequest hs-down -o jsonpath='{.status.crm.retentionFailures}')\" -ge 2 ] 2>/dev/null" \
   && pass "hs-down: retried on a backoff (status.crm.retentionFailures=$(ar hs-down '{.status.crm.retentionFailures}'))" || fail "hs-down: failures '$(ar hs-down '{.status.crm.retentionFailures}')'"
 expect "$(ar hs-down '{.status.crm.retentionDoneAt}')" "" "hs-down: status.crm.retentionDoneAt is empty"
-expect "$(uid_rec_count "$UID_DOWN" accessrequest.crm_cleanup)" 0 "hs-down: no cleanup record while HubSpot is down"
+expect "$(crm_count "$UID_DOWN" result success)" 0 "hs-down: no successful cleanup result while HubSpot is down"
+[ "$(crm_count "$UID_DOWN" result failure)" -ge 1 ] && pass "hs-down: a failed attempt is a failure result ($(crm_count "$UID_DOWN" result failure))" || fail "hs-down: no failure result for a failed attempt"
 expect "$(uid_rec_count "$UID_DOWN" accessrequest.retention_delete)" 0 "hs-down: no deletion record while HubSpot is down"
 # An absence read at one instant proves nothing about a collector that lags: the records are also required to be stamped AFTER
 # HubSpot answered again (checked below), which fails if one was emitted while it was down, however late it was collected.
@@ -612,12 +633,19 @@ hs_post fail "{\"email\":\"$(em hs-down)\",\"on\":false}"
 pass "HubSpot answers again for hs-down"
 waitFor 180 gone hs-down && pass "hs-down: once HubSpot answers, it is cleaned up and deleted" || { fail "hs-down still there: $(ar hs-down '{.status}')"; diagnose; }
 expect "$(hs_n "$(em hs-down)" archive)" 1 "hs-down: its contact was archived"
-for a in accessrequest.crm_cleanup accessrequest.retention_delete; do
-  [ "$(wait_count 60 uid_rec_count "$UID_DOWN" "$a")" -ge 1 ] && [ "$(uid_rec_ts "$UID_DOWN" "$a")" -ge "$RECOVER_MS" ] \
-    && pass "hs-down: its $a record is stamped after HubSpot answered again (none was emitted while it was down)" \
-    || fail "hs-down: its $a record is missing or stamped before HubSpot answered again ($(uid_rec_ts "$UID_DOWN" "$a") < $RECOVER_MS)"
-done
+[ "$(wait_count 60 crm_count "$UID_DOWN" result success)" -ge 1 ] && [ "$(crm_ts "$UID_DOWN" result success)" -ge "$RECOVER_MS" ] \
+  && pass "hs-down: its cleanup success result is stamped after HubSpot answered again (none was emitted while it was down)" \
+  || fail "hs-down: its cleanup success result is missing or stamped before HubSpot answered again ($(crm_ts "$UID_DOWN" result success) < $RECOVER_MS)"
+[ "$(wait_count 60 uid_rec_count "$UID_DOWN" accessrequest.retention_delete)" -ge 1 ] && [ "$(uid_rec_ts "$UID_DOWN" accessrequest.retention_delete)" -ge "$RECOVER_MS" ] \
+  && pass "hs-down: its accessrequest.retention_delete record is stamped after HubSpot answered again (none was emitted while it was down)" \
+  || fail "hs-down: its accessrequest.retention_delete record is missing or stamped before HubSpot answered again ($(uid_rec_ts "$UID_DOWN" accessrequest.retention_delete) < $RECOVER_MS)"
 check_order hs-down "$UID_DOWN" "$(em hs-down)" archive "crm contact archived after retention"
+# Every attempt is an intent and exactly one result under ITS request id: a failed attempt closes with a failure result and the next
+# attempt has an id of its own; the last one closes with the success result. No intent is left without its result.
+NI=$(crm_count "$UID_DOWN" intent); NF=$(crm_count "$UID_DOWN" result failure); NS_=$(crm_count "$UID_DOWN" result success)
+[ "$NS_" = 1 ] && [ "$NF" -ge 2 ] && [ "$NI" = $((NF + NS_)) ] && pass "hs-down: $NI cleanup intents = $NF failure results + $NS_ success result" || fail "hs-down: $NI intents, $NF failure results, $NS_ success results"
+expect "$(audit_all | jq --arg n "$UID_DOWN" '[.[] | select(.a["krateo.audit.cause_ref.uid"] == $n and .a["krateo.action"] == "accessrequest.crm_cleanup") | .a["krateo.audit.request_id"]] | group_by(.) | map(length) | unique | join(",")' -r)" 2 "hs-down: every cleanup request id has exactly one intent and one result (a new id for each attempt)"
+expect "$(audit_all | jq '[.[] | select(.a["krateo.action"] == "accessrequest.crm_cleanup")] | group_by(.a["krateo.audit.request_id"]) | map(select((map(.a["krateo.audit.record_phase"]) | sort) != ["intent","result"])) | length')" 0 "no cleanup intent is left without its result, and no result without its intent, in the whole trail"
 exists hs-pend && pass "hs-pend (Pending) survived the whole run" || fail "a pending request was deleted"
 
 step "6b. formUsernameProperty=username: the submission carries the username; a kept contact has it cleared, an archived one is archived"
