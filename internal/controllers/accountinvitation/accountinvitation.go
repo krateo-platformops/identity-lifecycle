@@ -182,6 +182,18 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 
 // provision brings the invitation to its first mail.
 func (r *Reconciler) provision(ctx context.Context, inv *v1alpha1.AccountInvitation) (reconcile.Result, error) {
+	if inv.Status.KeycloakUserID == "" && controllerutil.ContainsFinalizer(inv, v1alpha1.Finalizer) {
+		// A pass stopped around the creation of the account. What came of it is found
+		// before anything else is asked: whatever the answers are now, an account that
+		// exists has to be known, or nobody would ever close it.
+		own, err := r.ownAccount(ctx, inv)
+		if err == nil && own != nil {
+			err = r.created(ctx, inv, own.ID)
+		}
+		if err != nil {
+			return r.later(ctx, inv, v1alpha1.ReasonIdentityProviderUnavailable, "the identity provider could not be asked for the account", err)
+		}
+	}
 	for _, g := range inv.Spec.Groups {
 		if r.opts.Rules.Admits(g) {
 			continue
@@ -190,7 +202,7 @@ func (r *Reconciler) provision(ctx context.Context, inv *v1alpha1.AccountInvitat
 			return r.fail(ctx, inv, v1alpha1.ReasonGroupNotAllowed, fmt.Sprintf("group %s is not allowed; no account was created", g))
 		}
 		// The settings changed after the account was created: it does not stay open.
-		if err := r.closeAccount(ctx, inv, inv.Spec.Username); err != nil {
+		if err := r.closeOwn(ctx, inv); err != nil {
 			return r.later(ctx, inv, v1alpha1.ReasonIdentityProviderUnavailable, "the account could not be disabled", err)
 		}
 		return r.fail(ctx, inv, v1alpha1.ReasonGroupNotAllowed, fmt.Sprintf("group %s is not allowed any more; the account is disabled", g))
@@ -232,11 +244,11 @@ func (r *Reconciler) account(ctx context.Context, inv *v1alpha1.AccountInvitatio
 	taken := func() (bool, reconcile.Result, error) {
 		return stop(r.fail(ctx, inv, v1alpha1.ReasonUsernameTaken, "the username is taken; no account was created"))
 	}
-	id, foreign, err := r.holder(ctx, p)
+	holder, err := r.steps.Gateway.LookupUserID(ctx, p.Username)
 	if err != nil {
 		return stop(r.later(ctx, inv, v1alpha1.ReasonIdentityProviderUnavailable, "the identity provider could not be asked for the username", err))
 	}
-	if foreign {
+	if holder != "" {
 		return taken()
 	}
 	v, err := r.steps.CheckName(ctx, p, nil, true)
@@ -251,40 +263,43 @@ func (r *Reconciler) account(ctx context.Context, inv *v1alpha1.AccountInvitatio
 		return taken()
 	}
 
-	if id == "" {
-		// From here on there may be an account: deleting the invitation has to close it.
-		if err := r.hold(ctx, inv); err != nil {
-			return stop(reconcile.Result{}, err)
-		}
-		var exists bool
-		id, exists, err = r.steps.CreateUser(ctx, p)
-		if err == nil && exists {
-			// A 409 names neither the username nor the address: look who has the name.
-			if id, foreign, err = r.holder(ctx, p); err == nil && foreign {
-				return taken()
-			}
-			if err == nil && id == "" {
-				return stop(r.fail(ctx, inv, v1alpha1.ReasonEmailAlreadyUsed, "the e-mail address is already used; no account was created"))
-			}
-		}
-		if err != nil {
-			// The account may exist all the same: the next pass finds it by its attribute.
-			return stop(r.later(ctx, inv, v1alpha1.ReasonIdentityProviderUnavailable, "the identity provider did not confirm the account", err))
-		}
-	} else if err := r.hold(ctx, inv); err != nil {
+	// From here on there may be an account: deleting the invitation has to close it.
+	if err := r.hold(ctx, inv); err != nil {
 		return stop(reconcile.Result{}, err)
 	}
-	// Stored before anything else is sent: every later step addresses this account.
+	id, exists, err := r.steps.CreateUser(ctx, p)
+	if err == nil && exists {
+		// A 409 names neither the username nor the address: look who has the name.
+		if holder, err = r.steps.Gateway.LookupUserID(ctx, p.Username); err == nil {
+			if holder != "" {
+				return taken()
+			}
+			return stop(r.fail(ctx, inv, v1alpha1.ReasonEmailAlreadyUsed, "the e-mail address is already used; no account was created"))
+		}
+	}
+	if err != nil {
+		// The account may exist all the same: the next pass looks for it first.
+		return stop(r.later(ctx, inv, v1alpha1.ReasonIdentityProviderUnavailable, "the identity provider did not confirm the account", err))
+	}
+	if err := r.created(ctx, inv, id); err != nil {
+		return stop(reconcile.Result{}, err)
+	}
+	return true, reconcile.Result{}, nil
+}
+
+// created stores the id of the account, before anything else is sent: every later step
+// addresses this account.
+func (r *Reconciler) created(ctx context.Context, inv *v1alpha1.AccountInvitation, id string) error {
 	if err := r.store(ctx, inv, func(st *v1alpha1.AccountInvitationStatus) {
 		st.KeycloakUserID, st.Phase = id, v1alpha1.PhaseCreating
 		st.Failures, st.NextAttemptAt = 0, nil
 		r.ready(st, metav1.ConditionFalse, commonv1.ReasonCreating, "the account is being set up")
 	}); err != nil {
-		return stop(reconcile.Result{}, fmt.Errorf("the account %s exists, but its id cannot be stored: %w", id, err))
+		return fmt.Errorf("the account %s exists, but its id cannot be stored: %w", id, err)
 	}
 	r.log.Info("Account created", "invitation", inv.Name, "userId", id)
 	r.rec.Event(inv, plumbingevent.Normal(reasonAccountCreated, actionProvision, "the account exists at the identity provider"))
-	return true, reconcile.Result{}, nil
+	return nil
 }
 
 // reserve holds the username at authn for the account, before any right is given to it.
@@ -302,7 +317,7 @@ func (r *Reconciler) reserve(ctx context.Context, inv *v1alpha1.AccountInvitatio
 	case a.Final():
 		// Somebody got the name after the check. The account does not stay open: where
 		// the realm allows a forgotten password, its owner could get in.
-		if err := r.closeAccount(ctx, inv, inv.Spec.Username); err != nil {
+		if err := r.closeOwn(ctx, inv); err != nil {
 			res, err = r.later(ctx, inv, v1alpha1.ReasonIdentityProviderUnavailable, "the account could not be disabled", err)
 			return false, res, err
 		}
@@ -325,23 +340,6 @@ func (r *Reconciler) reserve(ctx context.Context, inv *v1alpha1.AccountInvitatio
 	}
 	res, err = r.later(ctx, inv, v1alpha1.ReasonNameCheckUnavailable, "the username could not be reserved", errors.New(a.Cause))
 	return false, res, err
-}
-
-// holder looks who has the username: this invitation's account (its id), somebody else
-// (foreign), or nobody.
-func (r *Reconciler) holder(ctx context.Context, p provisioning.Request) (id string, foreign bool, err error) {
-	id, err = r.steps.Gateway.LookupUserID(ctx, p.Username)
-	if err != nil || id == "" {
-		return "", false, err
-	}
-	own, err := r.steps.OwnUser(ctx, p)
-	if err != nil {
-		return "", false, err
-	}
-	if own == nil || own.ID != id {
-		return "", true, nil
-	}
-	return id, false, nil
 }
 
 // join asks for every membership and goes on once each is in effect.

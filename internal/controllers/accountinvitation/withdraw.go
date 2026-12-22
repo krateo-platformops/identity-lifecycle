@@ -64,21 +64,27 @@ func (r *Reconciler) withdraw(ctx context.Context, inv *v1alpha1.AccountInvitati
 	if inv.Status.SignedInAt != nil {
 		return reconcile.Result{}, r.release(ctx, inv)
 	}
-	if err := r.withdrawing(ctx, inv, "the invitation is being withdrawn"); err != nil {
-		return reconcile.Result{}, client.IgnoreNotFound(err)
+	if inv.GetCondition(commonv1.TypeReady).Reason != commonv1.ReasonDeleting {
+		if err := r.withdrawing(ctx, inv, "the invitation is being withdrawn"); err != nil {
+			return reconcile.Result{}, client.IgnoreNotFound(err)
+		}
 	}
-	failed := func(what string, err error) (reconcile.Result, error) {
-		if serr := r.withdrawing(ctx, inv, what+"; it is tried again"); serr != nil {
+	failed := func(msg string, err error) (reconcile.Result, error) {
+		if serr := r.withdrawing(ctx, inv, msg); serr != nil {
 			return reconcile.Result{}, client.IgnoreNotFound(serr)
 		}
-		return reconcile.Result{}, fmt.Errorf("%s: %w", what, err)
+		return reconcile.Result{}, fmt.Errorf("%s: %w", msg, err)
 	}
 
-	username, found, err := r.ownAccount(ctx, inv)
+	own, err := r.ownAccount(ctx, inv)
 	if err != nil {
-		return failed("the identity provider could not be asked for the account", err)
+		return failed("the identity provider could not be asked for the account; it is tried again", err)
 	}
-	if found {
+	if own != nil {
+		// A pass may have stopped before it stored the id: authn is asked by it below.
+		if err := r.store(ctx, inv, func(st *v1alpha1.AccountInvitationStatus) { st.KeycloakUserID = own.ID }); err != nil {
+			return reconcile.Result{}, client.IgnoreNotFound(err)
+		}
 		// Asked now, not taken from an earlier look: somebody who has signed in keeps the
 		// account. Without an answer nothing is decided.
 		v, err := r.steps.CheckName(ctx, request(inv), r.claimant(inv), true)
@@ -87,22 +93,22 @@ func (r *Reconciler) withdraw(ctx context.Context, inv *v1alpha1.AccountInvitati
 			if err == nil {
 				err = errors.New("authn does not say signedIn: it needs 0.82.0 or later where names are reserved")
 			}
-			return failed("it could not be checked whether the person has signed in", err)
+			return failed("it could not be checked whether the person has signed in; it is tried again", err)
 		case provisioning.HasSignedIn:
 			r.rec.Event(inv, plumbingevent.Normal(reasonKept, actionWithdraw, "the person has signed in: the account stays as it is"))
 			return reconcile.Result{}, r.release(ctx, inv)
 		}
-		if err := r.closeAccount(ctx, inv, username); err != nil {
-			return failed("the account could not be disabled", err)
+		if err := r.closeAccount(ctx, inv, own.Username); err != nil {
+			return failed("the account could not be disabled; it is tried again", err)
 		}
 	}
 	if err := r.leave(ctx, inv); err != nil {
-		return failed("a group membership could not be deleted", err)
+		return failed("a group membership could not be deleted; it is tried again", err)
 	}
 	if r.opts.NamesReserved && inv.Status.KeycloakUserID != "" {
 		a := r.steps.Release(ctx, request(inv), *r.claimant(inv))
 		if !a.Done() {
-			return failed("the username could not be released", errors.New(a.Cause))
+			return failed(a.Message(), errors.New(a.Cause)) // it says what an operator has to do
 		}
 		if a.Outcome == authn.InUse {
 			// Between the question above and the disabling. An administrator asked for the
@@ -128,6 +134,16 @@ func (r *Reconciler) withdrawing(ctx context.Context, inv *v1alpha1.AccountInvit
 	})
 }
 
+// closeOwn disables this invitation's account, whatever it is called now. Whoever else has
+// the username is not touched.
+func (r *Reconciler) closeOwn(ctx context.Context, inv *v1alpha1.AccountInvitation) error {
+	own, err := r.ownAccount(ctx, inv)
+	if err != nil || own == nil {
+		return err
+	}
+	return r.closeAccount(ctx, inv, own.Username)
+}
+
 // closeAccount disables the account and ends its sessions, with one audit record per
 // request sent: an account that is disabled already gets none.
 func (r *Reconciler) closeAccount(ctx context.Context, inv *v1alpha1.AccountInvitation, username string) error {
@@ -147,32 +163,34 @@ func (r *Reconciler) closeAccount(ctx context.Context, inv *v1alpha1.AccountInvi
 	return err
 }
 
-// ownAccount is the username of this invitation's account as it is called now, found by
-// the UID it carries or, in a realm that does not keep the attribute, by the id its
-// creation answered. An account that is neither is not touched.
-func (r *Reconciler) ownAccount(ctx context.Context, inv *v1alpha1.AccountInvitation) (username string, found bool, err error) {
+// ownAccount is this invitation's account with the name it has now, nil when there is
+// none: found by the UID it carries or, in a realm that does not keep the attribute, by
+// the id its creation answered. An account that is neither is a stranger's.
+func (r *Reconciler) ownAccount(ctx context.Context, inv *v1alpha1.AccountInvitation) (*idp.User, error) {
 	id := inv.Status.KeycloakUserID
 	users, err := r.steps.Gateway.UsersWithAttribute(ctx, AttributeInvitationUID, string(inv.UID))
 	if err != nil {
-		return "", false, err
+		return nil, err
 	}
-	n := 0
+	var own []idp.User
 	for i := range users {
 		if provisioning.CreatedFor(&users[i], AttributeInvitationUID, string(inv.UID)) && (id == "" || users[i].ID == id) {
-			username = users[i].Username
-			n++
+			own = append(own, users[i])
 		}
 	}
 	switch {
-	case n == 1:
-		return username, true, nil
-	case n > 1:
-		return "", false, fmt.Errorf("%d accounts carry the UID of the invitation", n)
+	case len(own) == 1:
+		return &own[0], nil
+	case len(own) > 1:
+		return nil, fmt.Errorf("%d accounts carry the UID of the invitation", len(own))
 	case id == "":
-		return "", false, nil // none was created, or none that can be told from a stranger's
+		return nil, nil // none was created, or none that can be told from a stranger's
 	}
 	holder, err := r.steps.Gateway.LookupUserID(ctx, inv.Spec.Username)
-	return inv.Spec.Username, holder == id, err
+	if err != nil || holder != id {
+		return nil, err
+	}
+	return &idp.User{ID: id, Username: inv.Spec.Username}, nil
 }
 
 // leave deletes the GroupMemberships made for this invitation.

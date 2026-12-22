@@ -2,6 +2,7 @@ package accountinvitation
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -411,6 +412,95 @@ func TestDeletedAtEveryStep(t *testing.T) {
 			}
 		}
 	}
+}
+
+// Stopped at every step, and by the time it starts again an answer has changed that is
+// asked for before the account is created. An account that exists is never forgotten: it
+// is the invitation's, by its id and the finalizer, or it is disabled.
+func TestAnswersChangeWhileStopped(t *testing.T) {
+	calm := newWorld(t, nil)
+	calm.opts.NamesReserved = true
+	calm.until("mailed", phase(v1alpha1.PhaseMailSent))
+	for name, change := range map[string]func(*world){
+		"a group is gone":              func(w *world) { delete(w.groups, "/team-b") },
+		"a group is not allowed":       func(w *world) { w.opts.Rules.Allowed = []string{"/team-a"} },
+		"the name is claimed at authn": func(w *world) { w.unavailable, w.reserving = authn.ReasonNameClaimed, authn.Taken },
+	} {
+		for _, reserved := range []bool{false, true} {
+			for n := 1; n <= len(calm.calls); n++ {
+				for _, after := range []bool{false, true} {
+					t.Run(fmt.Sprintf("%s, names reserved %v, %d, after its effect %v", name, reserved, n, after), func(t *testing.T) {
+						w := newWorld(t, nil)
+						w.opts.NamesReserved, w.trip, w.after = reserved, n, after
+						for len(w.calls) < n && len(w.mails) == 0 {
+							_, _ = w.pass()
+							w.memberships()
+							w.now = w.now.Add(time.Minute)
+						}
+						change(w)
+						for range 4 {
+							_, _ = w.pass()
+							w.memberships()
+							w.now = w.now.Add(DefaultBackoffMax)
+						}
+						inv, a := w.get(), w.named("ada")
+						if a != nil && (inv.Status.KeycloakUserID != a.id || len(inv.Finalizers) != 1) {
+							t.Fatalf("the account %+v is forgotten: %v %+v", a, inv.Finalizers, inv.Status)
+						}
+						w.delete()
+						w.until("gone", gone)
+						if a != nil && a.enabled || len(w.gms()) != 0 {
+							t.Fatalf("left open: %+v, %d memberships", a, len(w.gms()))
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+// The account was renamed and somebody else took the name: only our own is disabled.
+func TestOnlyTheOwnAccountIsDisabled(t *testing.T) {
+	for name, refuse := range map[string]func(*world){
+		"a group is not allowed any more": func(w *world) { w.opts.Rules.Allowed = nil },
+		"the reservation is refused":      func(w *world) { w.reserving = authn.Taken },
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newWorld(t, nil)
+			w.opts.NamesReserved = true
+			w.down["reserve"] = true
+			w.until("created", func(i *v1alpha1.AccountInvitation) bool { return i.Status.KeycloakUserID != "" })
+			delete(w.down, "reserve")
+			a := w.named("ada")
+			a.username = "ada2"
+			stranger := w.add("ada", "other@example.com")
+			refuse(w)
+			w.now = w.now.Add(time.Minute)
+			w.until("failed", phase(v1alpha1.PhaseFailed))
+			if a.enabled || !stranger.enabled || stranger.logouts != 0 {
+				t.Fatalf("ours %+v, the stranger's %+v", a, stranger)
+			}
+		})
+	}
+}
+
+// A release an operator has to make possible says what is missing.
+func TestReleaseNotAllowed(t *testing.T) {
+	w := newWorld(t, nil)
+	w.opts.NamesReserved = true
+	w.until("mailed", phase(v1alpha1.PhaseMailSent))
+	w.releasing = authn.NotAllowed
+	w.delete()
+	for range 2 {
+		if _, err := w.pass(); err == nil {
+			t.Fatal("want it tried again")
+		}
+		if got := w.get().GetCondition(commonv1.TypeReady); got.Reason != commonv1.ReasonDeleting || !strings.Contains(got.Message, "spec.usernameReserve.allowed") {
+			t.Fatalf("says %q", got.Message)
+		}
+	}
+	w.releasing = ""
+	w.until("withdrawn", gone)
 }
 
 // With names reserved, a reservation is not a sign-in, and an authn that does not tell

@@ -61,6 +61,7 @@ type world struct {
 	signedIn    bool
 	silent      bool          // an authn before 0.82.0: does not say signedIn
 	reserving   authn.Outcome // the answer to a reserve; empty: it works
+	releasing   authn.Outcome // the same for a release
 	reservedFor string        // the subject the name is reserved for
 	// down makes a kind of request fail until it is taken away.
 	down map[string]bool
@@ -222,6 +223,9 @@ func (w *world) Address() string { return "https://authn.example.com" }
 
 func (w *world) Check(_ context.Context, _ string, c *authn.Claimant) (v authn.Verdict, wr authn.Write, err error) {
 	err = w.op("check", func() error {
+		if c != nil && !complete(*c) {
+			return &authn.Error{Class: authn.ClassRejected, Status: 400, Cause: "InvalidRequestBody"}
+		}
 		switch {
 		case c != nil && (w.signedIn || w.reservedFor != "" && w.reservedFor == c.Subject):
 			v = authn.Verdict{Reason: authn.ReasonNameClaimed, ClaimedBy: authn.ClaimedByYou, SignedIn: authn.SignedInNo}
@@ -241,9 +245,16 @@ func (w *world) Check(_ context.Context, _ string, c *authn.Claimant) (v authn.V
 	return v, authn.Write{Method: "POST", Status: 200}, err
 }
 
+// complete is authn's own rule: a claimant that misses a field is a 400, on all three calls.
+func complete(c authn.Claimant) bool { return c.Strategy != "" && c.Issuer != "" && c.Subject != "" }
+
 func (w *world) Reserve(_ context.Context, name string, c authn.Claimant) (authn.Result, authn.Write) {
 	res := authn.Result{Outcome: authn.Reserved, Username: name}
 	if err := w.op("reserve", func() error {
+		if !complete(c) {
+			res.Outcome, res.Cause = authn.Misconfigured, "InvalidRequestBody"
+			return nil
+		}
 		if w.reserving != "" {
 			res.Outcome, res.Cause = w.reserving, "NameClaimed"
 			return nil
@@ -260,6 +271,10 @@ func (w *world) Release(_ context.Context, name string, c authn.Claimant) (authn
 	res := authn.Result{Outcome: authn.Released, Username: name}
 	if err := w.op("release", func() error {
 		switch {
+		case !complete(c):
+			res.Outcome, res.Cause = authn.Misconfigured, "InvalidRequestBody"
+		case w.releasing != "":
+			res.Outcome, res.Cause = w.releasing, "UsernameReserveNotAllowed"
 		case w.signedIn:
 			res.Outcome = authn.InUse
 		case w.reservedFor == c.Subject:

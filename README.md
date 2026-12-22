@@ -1192,6 +1192,9 @@ authn right before it disables anything: somebody who has signed in keeps the ac
 
 Deleting an invitation after the first sign-in changes nothing.
 
+If `accessRequest.authn.usernameReserve.enabled` is switched off while invitations are open, withdrawing one no longer
+releases the username that was reserved for it. Withdraw them first, or release those names at authn by hand.
+
 ### Who may do what
 
 | who | may |
