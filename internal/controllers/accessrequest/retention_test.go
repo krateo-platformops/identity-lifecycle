@@ -11,6 +11,7 @@ import (
 
 	"github.com/krateo-platformops/audit"
 	"github.com/krateo-platformops/audit/audittest"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm/hubspot"
 	plumbingevent "github.com/krateo-platformops/plumbing/kubeutil/event"
 	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
 	"github.com/krateo-platformops/provider-runtime/pkg/logging"
@@ -559,5 +560,58 @@ func TestRetentionDeletionIsIntentThenResult(t *testing.T) {
 	}
 	if res.RecordKey() == intent.RecordKey() {
 		t.Fatal("the intent and the result have the same record key")
+	}
+}
+
+// resultRefusingSink refuses to confirm the results of one action while refuse is set.
+type resultRefusingSink struct {
+	inner  *fakeSink
+	action string
+	refuse bool
+}
+
+func (s *resultRefusingSink) Confirm(ctx context.Context, ev audit.Event) bool {
+	ok := s.inner.Confirm(ctx, ev)
+	return ok && !(s.refuse && ev.Action == s.action && ev.RecordPhase == audit.RecordPhaseResult)
+}
+
+func (s *resultRefusingSink) Record(ctx context.Context, ev audit.Event) { s.inner.Record(ctx, ev) }
+
+// The request id of the CRM cleanup is stored before the intent is written: when the controller restarts between
+// the cleanup and the record of its result, the result closes the same intent (no intent left without a result).
+func TestCRMCleanupRequestIDSurvivesARestart(t *testing.T) {
+	form := at0(2 * retentionWindow)
+	gw := &fakeGateway{contact: &hubspot.Contact{ID: "42", CreatedAt: form.Add(time.Second)}}
+	h := hsRetHarness(t, gw, form, true)
+	sink := &resultRefusingSink{inner: h.sink, action: auditActionCRMCleanup, refuse: true}
+	h.ret.sink = sink
+	h.sweep() // the intent is accepted, the CRM is cleaned, the result is not accepted: the request is held
+	cr := h.mustExist("old")
+	var intent audit.Event
+	for _, e := range h.sink.events {
+		if e.Action == auditActionCRMCleanup && e.RecordPhase == audit.RecordPhaseIntent {
+			intent = e
+		}
+	}
+	if intent.RequestID == "" || cr.Status.CRM == nil || cr.Status.CRM.RetentionRequestID != intent.RequestID || cr.Status.CRM.RetentionDoneAt == nil {
+		t.Fatalf("the id of the intent (%q) is stored in the status: %+v", intent.RequestID, cr.Status.CRM)
+	}
+
+	// The controller restarts: a new sweep with no memory of the first.
+	mp := metric.NewMeterProvider()
+	t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+	restarted, err := newRetention(h.ret.c, time.Second, h.sink, mp, logging.NewNopLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.ret = restarted
+	h.sweep()
+	h.mustBeDeleted("old")
+	res := h.sink.result(auditActionCRMCleanup)
+	if res.RecordPhase != audit.RecordPhaseResult || res.Outcome != audit.OutcomeSuccess || res.RequestID != intent.RequestID {
+		t.Fatalf("after the restart the result closes the intent %s: %+v", intent.RequestID, res)
+	}
+	if n := strings.Count(gw.kinds(), "archive"); n != 1 {
+		t.Fatalf("the CRM was cleaned %d times", n)
 	}
 }

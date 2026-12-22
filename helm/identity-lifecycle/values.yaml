@@ -589,6 +589,22 @@ groups:
   networkPolicy:
     enabled: true
     extraFrom: []
+    # The portal's backend (snowplow), which reads this service from inside the cluster, as a named peer: with
+    # enabled it is added to the peers (same as an extraFrom entry for it). The pods are those of the namespace
+    # (default: the release's) that carry every one of podLabels.
+    snowplow:
+      enabled: false
+      namespace: ""
+      podLabels:
+        app.kubernetes.io/name: snowplow
+  # The Krateo Endpoint the portal's groups page reads this service through (snowplow RESTActions, endpointRef): a
+  # Secret in the release's namespace with the key server-url only, the in-cluster address of the Service with its
+  # port, and no credentials (the person's own token is passed on by snowplow). The routes live under groups.prefix,
+  # which the RESTAction adds to server-url. Off by default.
+  endpoint:
+    enabled: false
+    # Empty: <release name>-groups-endpoint.
+    name: ""
   resources:
     requests:
       cpu: 20m

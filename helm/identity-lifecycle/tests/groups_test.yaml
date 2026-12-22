@@ -230,6 +230,105 @@ tests:
       - failedTemplate:
           errorPattern: extraEnv may not set POD_SERVICE_ACCOUNT
 
+  - it: the Endpoint is off by default
+    asserts:
+      - hasDocuments:
+          count: 8
+
+  - it: renders the Endpoint Secret for the portal with server-url only
+    set:
+      groups:
+        endpoint:
+          enabled: true
+    documentSelector:
+      path: kind
+      value: Secret
+    asserts:
+      - isAPIVersion:
+          of: v1
+      - equal:
+          path: metadata.name
+          value: il-groups-endpoint
+      - equal:
+          path: metadata.namespace
+          value: krateo-system
+      - equal:
+          path: stringData
+          value:
+            server-url: http://identity-lifecycle-groups.krateo-system.svc:80
+
+  - it: the Endpoint Secret takes the name it is given
+    set:
+      groups:
+        endpoint:
+          enabled: true
+          name: groups-for-the-portal
+    documentSelector:
+      path: kind
+      value: Secret
+    asserts:
+      - equal:
+          path: metadata.name
+          value: groups-for-the-portal
+
+  - it: names snowplow as a peer of the NetworkPolicy
+    set:
+      groups:
+        networkPolicy:
+          snowplow:
+            enabled: true
+    documentSelector:
+      path: kind
+      value: NetworkPolicy
+    asserts:
+      - equal:
+          path: spec.ingress[0].from[1]
+          value:
+            namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: krateo-system
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/name: snowplow
+
+  - it: snowplow alone is a peer (no Gateway named)
+    set:
+      groups:
+        route:
+          parentRef:
+            name: ""
+            namespace: ""
+        networkPolicy:
+          snowplow:
+            enabled: true
+            namespace: other
+            podLabels:
+              app: sp
+    documentSelector:
+      path: kind
+      value: NetworkPolicy
+    asserts:
+      - equal:
+          path: spec.ingress[0].from
+          value:
+            - namespaceSelector:
+                matchLabels:
+                  kubernetes.io/metadata.name: other
+              podSelector:
+                matchLabels:
+                  app: sp
+
+  - it: refuses the snowplow peer without labels
+    set:
+      groups:
+        networkPolicy:
+          snowplow:
+            enabled: true
+            podLabels: {}
+    asserts:
+      - failedTemplate:
+          errorPattern: groups.networkPolicy.snowplow.podLabels is required
+
   - it: refuses a NetworkPolicy with no peer
     set:
       groups:

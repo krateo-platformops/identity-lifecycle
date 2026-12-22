@@ -225,6 +225,25 @@ spec:
     - name: metrics
       port: 9091
       targetPort: metrics
+{{- with .endpoint }}
+{{- if .enabled }}
+---
+# The Krateo Endpoint the portal's groups page reads through (snowplow RESTActions, endpointRef): server-url only,
+# the in-cluster address of the Service with its port. No credentials: snowplow passes the person's own token on.
+# The routes live under groups.prefix, which the RESTAction adds.
+apiVersion: v1
+kind: Secret
+type: Opaque
+metadata:
+  name: {{ .name | default (printf "%s-groups-endpoint" $.Release.Name) }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: groups
+stringData:
+  server-url: {{ printf "http://%s-groups.%s.svc:80" $name $.Release.Namespace | quote }}
+{{- end }}
+{{- end }}
 {{- with .networkPolicy }}
 {{- if .enabled }}
 {{- $gwName := $g.route.parentRef.name | default "" }}
@@ -233,8 +252,12 @@ spec:
 {{- fail "groups.route.parentRef.name and .namespace must be set together (both name the Gateway that fronts the service, the NetworkPolicy's peer): set both, or set both empty and list groups.networkPolicy.extraFrom" }}
 {{- end }}
 {{- $gwPeer := and $gwName $gwNs }}
-{{- if and (not $gwPeer) (not .extraFrom) }}
-{{- fail "groups.networkPolicy.enabled needs a peer: set groups.route.parentRef.name and .namespace to the Gateway that fronts the service (in path mode too, where the installer routes), or list groups.networkPolicy.extraFrom (an ingress with no peers blocks everything; an empty from allows everything)" }}
+{{- $snow := .snowplow | default dict }}
+{{- if and (not $gwPeer) (not .extraFrom) (not $snow.enabled) }}
+{{- fail "groups.networkPolicy.enabled needs a peer: set groups.route.parentRef.name and .namespace to the Gateway that fronts the service (in path mode too, where the installer routes), or list groups.networkPolicy.extraFrom or enable groups.networkPolicy.snowplow (an ingress with no peers blocks everything; an empty from allows everything)" }}
+{{- end }}
+{{- if and $snow.enabled (not $snow.podLabels) }}
+{{- fail "groups.networkPolicy.snowplow.podLabels is required with groups.networkPolicy.snowplow.enabled: an empty selector would name every pod of the namespace" }}
 {{- end }}
 ---
 # Only the Gateway data-plane pods of route.parentRef (and any extraFrom peers) may reach the http port:
@@ -262,6 +285,15 @@ spec:
           podSelector:
             matchLabels:
               gateway.networking.k8s.io/gateway-name: {{ $gwName | quote }}
+        {{- end }}
+        {{- if $snow.enabled }}
+        # The portal's backend, which reads from inside the cluster, not through the Gateway.
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $snow.namespace | default $.Release.Namespace | quote }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $snow.podLabels | nindent 14 }}
         {{- end }}
         {{- with .extraFrom }}
         {{- toYaml . | nindent 8 }}

@@ -345,7 +345,26 @@
                   "podSelector": {"$ref": "#/definitions/labelSelector"}
                 }
               }
+            },
+            "snowplow": {
+              "type": "object",
+              "additionalProperties": false,
+              "description": "The portal's backend as a named ingress peer: the pods of namespace (default: the release's) that carry every one of podLabels.",
+              "properties": {
+                "enabled": {"type": "boolean"},
+                "namespace": {"type": "string", "maxLength": 63},
+                "podLabels": {"type": "object", "maxProperties": 10, "additionalProperties": {"type": "string", "maxLength": 63}}
+              }
             }
+          }
+        },
+        "endpoint": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "The Krateo Endpoint (a Secret with server-url only) the portal's groups page reads the service through.",
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "name": {"type": "string", "maxLength": 253, "pattern": "^$|^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"}
           }
         },
         "resources": {"type": "object"}

@@ -14,7 +14,6 @@ import (
 	"go.opentelemetry.io/otel/metric"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
@@ -174,9 +173,6 @@ type retention struct {
 	sink     decisionSink
 	log      logging.Logger
 	m        *retentionMetrics
-	// cleanupIDs holds, per request, the request id of a CRM cleanup whose intent was accepted and whose result is not
-	// yet: the sweep runs on one goroutine, and a restart only leaves a result without its intent.
-	cleanupIDs map[types.UID]string
 }
 
 // newRetention returns the sweep, or nil when retention is off.
@@ -449,29 +445,42 @@ func (r *retention) cleanCRM(ctx context.Context, cr *accessrequestv1alpha1.Acce
 		}
 		// The cleanup is recorded twice, with one request id: the intent, which the sink must accept BEFORE the CRM is
 		// called, and the result, after it (below, once the request status holds it).
-		reqID := audit.NewRequestID()
+		// The id is stored in the request's status BEFORE the intent: after a restart the result closes the same
+		// intent, never an intent of its own that nothing closes.
+		reqID := ""
+		if st != nil {
+			reqID = st.RetentionRequestID
+		}
+		if reqID == "" {
+			reqID = audit.NewRequestID()
+			if err := r.patchStatus(ctx, cr, func(s *accessrequestv1alpha1.AccessRequestStatus) {
+				if s.CRM == nil {
+					s.CRM = &accessrequestv1alpha1.CRMStatus{}
+				}
+				s.CRM.Provider = r.c.crm.Name()
+				s.CRM.RetentionRequestID = reqID
+			}); err != nil {
+				return false, fmt.Errorf("cannot store the request id of the CRM cleanup: %w", err)
+			}
+		}
 		intent := crmCleanupIntent(cr, r.c.crm.Name())
 		intent.ServerAddress = r.c.crm.CleanupAddress()
 		if !r.sink.Confirm(ctx, intentOf(r.withPreview(ctx, intent), reqID)) {
 			return false, r.hold(ctx, cr, now, accessrequestv1alpha1.ReasonAuditRecordNotConfirmed,
 				"the audit record of the CRM cleanup is not confirmed: the audit plane is off or the sink did not accept it")
 		}
-		if r.cleanupIDs == nil {
-			r.cleanupIDs = map[types.UID]string{}
-		}
-		r.cleanupIDs[cr.UID] = reqID
 		result, err := r.crmCleanup(ctx, cr)
 		if err != nil {
 			failed := intent
 			failed.Message = bodyCRMCleanupFailed
 			r.sink.Record(ctx, resultOf(r.withPreview(ctx, failed), reqID, audit.OutcomeFailure))
-			delete(r.cleanupIDs, cr.UID)
 			next := metav1.NewTime(now)
 			perr := r.patchStatus(ctx, cr, func(s *accessrequestv1alpha1.AccessRequestStatus) {
 				if s.CRM == nil {
 					s.CRM = &accessrequestv1alpha1.CRMStatus{}
 				}
 				s.CRM.Provider = r.c.crm.Name()
+				s.CRM.RetentionRequestID = "" // the next attempt is a new cleanup: a new intent and its own id
 				s.CRM.RetentionFailures++
 				next = metav1.NewTime(now.Add(backoff(s.CRM.RetentionFailures)))
 				s.CRM.RetentionNextAttemptAt = &next
@@ -499,9 +508,9 @@ func (r *retention) cleanCRM(ctx context.Context, cr *accessrequestv1alpha1.Acce
 	if cr.Status.CRM.RetentionRecordedAt == nil {
 		ev := crmCleanupEvent(cr, r.c.crm.Name())
 		ev.ServerAddress = r.c.crm.CleanupAddress()
-		reqID, ok := r.cleanupIDs[cr.UID]
-		if !ok {
-			// The controller restarted between the cleanup and its record: the result stands without its intent.
+		reqID := cr.Status.CRM.RetentionRequestID
+		if reqID == "" {
+			// Only a request whose cleanup began before the id was stored: the result stands without its intent.
 			reqID = audit.NewRequestID()
 		}
 		if !r.sink.Confirm(ctx, resultOf(r.withPreview(ctx, ev), reqID, audit.OutcomeSuccess)) {
@@ -509,8 +518,9 @@ func (r *retention) cleanCRM(ctx context.Context, cr *accessrequestv1alpha1.Acce
 				"the audit record of the CRM cleanup is not confirmed: the audit plane is off or the sink did not accept it")
 		}
 		at := metav1.NewTime(now)
-		delete(r.cleanupIDs, cr.UID)
-		if err := r.patchStatus(ctx, cr, func(s *accessrequestv1alpha1.AccessRequestStatus) { s.CRM.RetentionRecordedAt = &at }); err != nil {
+		if err := r.patchStatus(ctx, cr, func(s *accessrequestv1alpha1.AccessRequestStatus) {
+			s.CRM.RetentionRecordedAt, s.CRM.RetentionRequestID = &at, ""
+		}); err != nil {
 			return false, fmt.Errorf("the CRM cleanup record was confirmed but cannot be persisted: %w", err)
 		}
 	}
