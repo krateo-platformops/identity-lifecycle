@@ -1,0 +1,29 @@
+# Being deleted, and the identity provider never answered whether it created the account. Gone two minutes after the deletion.
+apiVersion: identity.krateo.io/v1alpha1
+kind: AccountInvitation
+metadata:
+  name: ada
+  namespace: krateo-access-requests
+  creationTimestamp: "2026-12-22T09:00:00Z"
+  deletionTimestamp: "2026-12-22T09:45:00Z"
+  deletionGracePeriodSeconds: 0
+  annotations:
+    access.krateo.io/invited-by: grace
+  finalizers:
+    - identity.krateo.io/account-invitation
+spec:
+  username: ada
+  email: ada@example.com
+  firstName: Ada
+  lastName: Example
+  groups:
+    - /team-a
+status:
+  phase: Creating
+  invitedBy: grace
+  conditions:
+    - type: Ready
+      status: "False"
+      reason: Deleting
+      message: checking that no account was created
+      lastTransitionTime: "2026-12-22T09:45:00Z"

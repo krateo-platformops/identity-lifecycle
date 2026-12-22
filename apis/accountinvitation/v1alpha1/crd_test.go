@@ -182,8 +182,8 @@ func TestExamples(t *testing.T) {
 			t.Errorf("%s: a next attempt goes with a step that is tried again, and only with that", filepath.Base(f))
 		}
 		// The finalizer is set right before the account is created: without an account, a failed
-		// invitation can be deleted and replaced at once.
-		if (len(inv.Finalizers) > 0) != (inv.Status.KeycloakUserID != "") {
+		// invitation can be deleted and replaced at once. A deletion under way has it.
+		if (len(inv.Finalizers) > 0) != (inv.Status.KeycloakUserID != "" || inv.DeletionTimestamp != nil) {
 			t.Errorf("%s: a finalizer goes with an account, and only with that", filepath.Base(f))
 		}
 	}
