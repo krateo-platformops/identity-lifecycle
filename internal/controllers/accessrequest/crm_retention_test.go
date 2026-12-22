@@ -15,7 +15,11 @@ import (
 	"github.com/krateo-platformops/audit"
 	"github.com/krateo-platformops/audit/audittest"
 	"go.opentelemetry.io/otel/sdk/log"
+	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
@@ -625,4 +629,98 @@ func TestCleanupResultVerbIsTheIntentsVerb(t *testing.T) {
 			t.Errorf("%s: result verb %q, intent verb %q (a known difference: %v)", c.name, result.Verb, intent.Verb, c.knownDiffer)
 		}
 	}
+}
+
+// intercepting wraps the harness's client so that a status patch can be refused.
+func (h *retHarness) interceptStatusPatch(f func() error) {
+	h.t.Helper()
+	wc, ok := h.kube.(client.WithWatch)
+	if !ok {
+		h.t.Fatal("the harness client cannot be wrapped")
+	}
+	h.ret.c.kube = interceptor.NewClient(wc, interceptor.Funcs{
+		SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			if err := f(); err != nil {
+				return err
+			}
+			return c.SubResource(sub).Patch(ctx, obj, patch, opts...)
+		},
+	})
+}
+
+// Three conflicts in a row after the CRM call: the result is read again and stored, never lost, and the cleanup is not repeated.
+func TestHubSpotCleanupIsStoredAfterThreeConflictsInARow(t *testing.T) {
+	form := at0(2 * retentionWindow)
+	gw := &fakeGateway{contact: &hubspot.Contact{ID: "42", CreatedAt: form.Add(time.Second)}}
+	h := hsRetHarness(t, gw, form, true)
+	archived, conflicts := false, 0
+	gw.onArchive = func() { archived = true }
+	h.interceptStatusPatch(func() error {
+		if archived && conflicts < 3 {
+			conflicts++
+			return kerrors.NewConflict(schema.GroupResource{Group: "identity.krateo.io", Resource: "accessrequests"}, "old", errors.New("the object has been modified"))
+		}
+		return nil
+	})
+	h.sweep()
+	h.mustBeDeleted("old")
+	if conflicts != 3 {
+		t.Fatalf("%d conflicts were returned, want 3", conflicts)
+	}
+	n := 0
+	for _, c := range gw.calls {
+		if c.kind == "archive" {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("%d archive calls, want 1 (the cleanup is not repeated)", n)
+	}
+	if body := h.sink.result(auditActionCRMCleanup).Message; body != bodyCRMArchived {
+		t.Fatalf("result body %q", body)
+	}
+}
+
+// The request is deleted and made again under the same name while the CRM is called: the result is not written to the new one.
+func TestHubSpotCleanupResultIsNotWrittenToAReplacedRequest(t *testing.T) {
+	form := at0(2 * retentionWindow)
+	gw := &fakeGateway{contact: &hubspot.Contact{ID: "42", CreatedAt: form.Add(time.Second)}}
+	h := hsRetHarness(t, gw, form, true)
+	gw.onArchive = func() {
+		old := h.mustExist("old")
+		if err := h.kube.Delete(context.Background(), old); err != nil {
+			t.Fatal(err)
+		}
+		now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+		fresh := decidedRequest("old", accessrequestv1alpha1.DecisionApproved, accessrequestv1alpha1.PhaseEmailQueued, 2*retentionWindow, now)
+		fresh.UID = "uid-another-request"
+		if err := h.kube.Create(context.Background(), fresh); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.sweep()
+	cur, ok := h.get("old")
+	if !ok {
+		t.Fatal("the new request was deleted")
+	}
+	if string(cur.UID) != "uid-another-request" {
+		t.Fatalf("uid %s", cur.UID)
+	}
+	if st := cur.Status.CRM; st != nil && (st.RetentionDoneAt != nil || st.RetentionResult != "" || st.RetentionRecordedAt != nil) {
+		t.Fatalf("the result of the old request's cleanup was written to the new one: %+v", st)
+	}
+}
+
+// The request is gone when the result is to be stored: an error, nothing recreated.
+func TestHubSpotCleanupResultOfAGoneRequestIsAnError(t *testing.T) {
+	form := at0(2 * retentionWindow)
+	gw := &fakeGateway{contact: &hubspot.Contact{ID: "42", CreatedAt: form.Add(time.Second)}}
+	h := hsRetHarness(t, gw, form, true)
+	gw.onArchive = func() {
+		if err := h.kube.Delete(context.Background(), h.mustExist("old")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.sweep()
+	h.mustBeDeleted("old")
 }
