@@ -346,6 +346,16 @@
                 }
               }
             },
+            "metrics": {
+              "type": "object",
+              "additionalProperties": false,
+              "description": "The metrics scraper as a named ingress peer, on the metrics port only: the pods of namespace (default: the release's) that carry every one of podLabels (required with enabled).",
+              "properties": {
+                "enabled": {"type": "boolean"},
+                "namespace": {"type": "string", "maxLength": 63},
+                "podLabels": {"type": "object", "maxProperties": 10, "additionalProperties": {"type": "string", "maxLength": 63}}
+              }
+            },
             "snowplow": {
               "type": "object",
               "additionalProperties": false,
@@ -759,6 +769,16 @@
               "additionalProperties": false,
               "properties": {
                 "enabled": {"type": "boolean"},
+                "metrics": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "description": "The metrics scraper as a named ingress peer, on the metrics port only: the pods of namespace (default: the release's) that carry every one of podLabels (required with enabled).",
+                  "properties": {
+                    "enabled": {"type": "boolean"},
+                    "namespace": {"type": "string", "maxLength": 63},
+                    "podLabels": {"type": "object", "maxProperties": 10, "additionalProperties": {"type": "string", "maxLength": 63}}
+                  }
+                },
                 "extraFrom": {
                   "type": "array",
                   "description": "Further ingress peers (networking.k8s.io/v1 NetworkPolicyPeer), appended to the gateway peer. A peer sets ipBlock alone, or namespaceSelector and/or podSelector, as the Kubernetes API requires.",

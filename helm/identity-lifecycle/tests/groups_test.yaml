@@ -418,3 +418,57 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: group
+
+  - it: opens the metrics port only to a named scraper
+    set:
+      groups:
+        networkPolicy:
+          metrics:
+            enabled: true
+            namespace: monitoring
+            podLabels:
+              app.kubernetes.io/name: prometheus
+    documentSelector:
+      path: kind
+      value: NetworkPolicy
+    asserts:
+      - lengthEqual:
+          path: spec.ingress
+          count: 2
+      - equal:
+          path: spec.ingress[0].ports
+          value:
+            - protocol: TCP
+              port: http
+      - equal:
+          path: spec.ingress[1]
+          value:
+            from:
+              - namespaceSelector:
+                  matchLabels:
+                    kubernetes.io/metadata.name: monitoring
+                podSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: prometheus
+            ports:
+              - protocol: TCP
+                port: metrics
+
+  - it: leaves the metrics port closed by default
+    documentSelector:
+      path: kind
+      value: NetworkPolicy
+    asserts:
+      - lengthEqual:
+          path: spec.ingress
+          count: 1
+
+  - it: refuses the metrics peer without labels
+    set:
+      groups:
+        networkPolicy:
+          metrics:
+            enabled: true
+    asserts:
+      - failedTemplate:
+          errorPattern: groups.networkPolicy.metrics.podLabels is required
