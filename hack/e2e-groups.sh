@@ -608,11 +608,11 @@ admr() { # admr METHOD PATH [BODY]: any realm's admin path, fixtures only
 }
 UPSECRET=$(openssl rand -hex 12)
 admr POST "" '{"realm":"upstream","enabled":true,"sslRequired":"none"}' >/dev/null
-admr POST /upstream/clients "$(jq -nc --arg s "$UPSECRET" '{clientId:"broker",secret:$s,enabled:true,publicClient:false,standardFlowEnabled:true,redirectUris:["*"]}')" >/dev/null
+admr POST /upstream/clients "$(jq -nc --arg s "$UPSECRET" '{clientId:"upstream-broker",secret:$s,enabled:true,publicClient:false,standardFlowEnabled:true,redirectUris:["*"]}')" >/dev/null
 for u in brokered outsider; do
   admr POST /upstream/users "$(jq -nc --arg u "$u" --arg p "$TEST_PASSWORD" '{username:$u,enabled:true,email:"\($u)@example.com",emailVerified:true,firstName:$u,lastName:"Example",credentials:[{type:"password",value:$p,temporary:false}]}')" >/dev/null
 done
-adm POST /identity-provider/instances "$(jq -nc --arg s "$UPSECRET" --arg k "$KC_URL" '{alias:"upstream",displayName:"Upstream",providerId:"oidc",enabled:true,config:{clientId:"broker",clientSecret:$s,clientAuthMethod:"client_secret_post",
+adm POST /identity-provider/instances "$(jq -nc --arg s "$UPSECRET" --arg k "$KC_URL" '{alias:"upstream",displayName:"Upstream",providerId:"oidc",enabled:true,config:{clientId:"upstream-broker",clientSecret:$s,clientAuthMethod:"client_secret_post",
   authorizationUrl:($k+"/realms/upstream/protocol/openid-connect/auth"),tokenUrl:($k+"/realms/upstream/protocol/openid-connect/token"),userInfoUrl:($k+"/realms/upstream/protocol/openid-connect/userinfo"),
   defaultScope:"openid profile email",validateSignature:"false",syncMode:"FORCE"}}')" >/dev/null
 eq "$ADM_CODE" 201 "fixture: the upstream OIDC provider (a second realm) is a sign-in provider, syncMode FORCE"
@@ -621,7 +621,11 @@ eq "$ADM_CODE" 201 "fixture: one FORCE mapper on the claim preferred_username"
 BR=$(mkgroup brokered)
 adm POST /clients "$(jq -nc --arg r "$REDIRECT_URI" '{clientId:"brokered-portal",enabled:true,publicClient:true,standardFlowEnabled:true,directAccessGrantsEnabled:false,redirectUris:[$r]}')" >/dev/null
 BURL="$KC_URL/realms/$REALM/protocol/openid-connect/auth?client_id=brokered-portal&response_type=code&scope=openid&kc_idp_hint=upstream&redirect_uri=$(jq -rn --arg u "$REDIRECT_URI" '$u|@uri')"
-brokered_signin() { TEST_USER=$1; authorize "$W/jar-broker-$1-$RANDOM" "$BURL"; }
+brokered_signin() {
+  TEST_USER=$1
+  authorize "$W/jar-broker-$1-$RANDOM" "$BURL" && return 0
+  echo "  the last page: inputs [$(grep -oE '<input[^>]*name="[^"]*"' "$W/b.html" | grep -oE 'name="[^"]*"' | tr '\n' ' ')] messages [$(grep -oE '(kc-feedback-text|pf-m-error|alert|instruction|error)[^>]*>[^<]{3,}' "$W/b.html" | head -4 | tr '\n' '|')] headers [$(head -4 "$W/h.txt" | tr -d '\r' | tr '\n' '|')]"; return 1
+}
 # tokens of this step (the earlier ones may be old by now)
 signin alice && SESSION=$TOK; stepup_token alice && STEPUP=$TOK; STEPUP_AT=$(date +%s); exchange "$STEPUP" "$AUD"; EXCH=$TOK
 [ "$XCODE" = 200 ] && pass "fresh tokens for the brokered step" || fail "no fresh exchange token ($XCODE)"
@@ -659,7 +663,7 @@ if grep -q '@example.com' "$W/records.json"; then fail "audit: an e-mail address
 echo "records by action: $(jq -c 'group_by(.a["krateo.action"])|map({(.[0].a["krateo.action"]//"-"):length})|add' "$W/records.json")"
 
 step "a stale second factor: a step-up token older than 5 minutes, accepted by authn for 15, refused here"
-SINCE=$(( $(date +%s) - STEPUP_AT )); [ "$SINCE" -lt 330 ] && { echo "waiting $((330 - SINCE))s"; sleep $((330 - SINCE)); }
+SINCE=$(( $(date +%s) - STEPUP_AT )); [ -z "${E2E_SKIP_STALE_WAIT:-}" ] && [ "$SINCE" -lt 330 ] && { echo "waiting $((330 - SINCE))s"; sleep $((330 - SINCE)); }
 exchange "$STEPUP" "$AUD"; OLDEX=$TOK
 if [ "$XCODE" = 200 ]; then
   G POST "" "$OLDEX" "$ORIGIN" '{"name":"too-late"}'
