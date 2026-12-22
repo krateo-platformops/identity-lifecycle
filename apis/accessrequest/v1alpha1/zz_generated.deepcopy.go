@@ -381,6 +381,10 @@ func (in *CRMStatus) DeepCopyInto(out *CRMStatus) {
 		in, out := &in.RetentionRecordedAt, &out.RetentionRecordedAt
 		*out = (*in).DeepCopy()
 	}
+	if in.RetentionIntentAt != nil {
+		in, out := &in.RetentionIntentAt, &out.RetentionIntentAt
+		*out = (*in).DeepCopy()
+	}
 	if in.RetentionNextAttemptAt != nil {
 		in, out := &in.RetentionNextAttemptAt, &out.RetentionNextAttemptAt
 		*out = (*in).DeepCopy()

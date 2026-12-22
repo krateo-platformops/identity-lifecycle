@@ -542,3 +542,28 @@ func TestHubSpotCleanupIsStoredAfterAConcurrentWrite(t *testing.T) {
 		t.Fatalf("archive calls %d, intents %d, results %d, request ids %d: want 1, 1, 1, 1", archives, intents, results, len(ids))
 	}
 }
+
+// A pass that finds an accepted intent (status.crm.retentionIntentAt) was interrupted after the CRM may have been called: it
+// sends no second intent under the same request id, and a contact that is gone is said to have been removed by an earlier try.
+func TestInterruptedCleanupSendsNoSecondIntentAndSaysTheContactWasRemovedEarlier(t *testing.T) {
+	form := at0(2 * retentionWindow)
+	gw := &fakeGateway{} // no contact any more
+	h := hsRetHarness(t, gw, form, true)
+	cr := h.mustExist("old")
+	acc := metav1.NewTime(h.now)
+	cr.Status.CRM.RetentionRequestID, cr.Status.CRM.RetentionIntentAt = "11111111-1111-4111-8111-111111111111", &acc
+	if err := h.kube.Status().Update(context.Background(), cr); err != nil {
+		t.Fatal(err)
+	}
+	h.sweep()
+	h.mustBeDeleted("old")
+	for _, e := range h.sink.events {
+		if e.Action == auditActionCRMCleanup && e.RecordPhase == audit.RecordPhaseIntent {
+			t.Fatalf("a second intent was sent for the interrupted cleanup")
+		}
+	}
+	res := h.sink.result(auditActionCRMCleanup)
+	if res.Message != bodyCRMRemovedEarlier || res.Outcome != audit.OutcomeSuccess || res.RequestID != "11111111-1111-4111-8111-111111111111" {
+		t.Fatalf("the result: %q, %s, id %s", res.Message, res.Outcome, res.RequestID)
+	}
+}

@@ -2,6 +2,7 @@ package accessrequest
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"go.opentelemetry.io/otel/metric"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
@@ -68,6 +70,7 @@ const (
 	bodyCRMCleanupStarted                      = "crm contact cleanup after retention started"
 	bodyCRMCleanupFailed                       = "crm contact cleanup after retention failed"
 	bodyCRMNotFound                            = "crm contact not found at retention: nothing to remove"
+	bodyCRMRemovedEarlier                      = "crm contact already removed by an earlier attempt of this cleanup"
 	reasonRetentionBlock  plumbingevent.Reason = "RetentionBlocked"
 	reasonRetentionDelete plumbingevent.Reason = "RetentionDeleted"
 	actionRetention       plumbingevent.Action = "Retention"
@@ -367,14 +370,42 @@ func (r *retention) patchStatus(ctx context.Context, cr *accessrequestv1alpha1.A
 	return r.c.kube.Status().Patch(ctx, cr, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
 }
 
-// patchStatusAfterCRM stores what the CRM cleanup did. The CRM has acted by now, so the patch carries no resource-version
-// precondition: it names only the fields this controller alone writes (status.crm.retention*), and a conflict with another writer
-// of the request must not lose it, or the next pass would repeat the cleanup (a second intent under the same request id, and a
-// result about a contact that is already gone).
-func (r *retention) patchStatusAfterCRM(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest, mutate func(*accessrequestv1alpha1.AccessRequestStatus)) error {
+// patchStatusAfterCRM stores what the cleanup did, from the moment its intent is accepted. The CRM may have acted by now, so the
+// patch carries no resource-version precondition: it names only the status.crm.retention* fields, which this controller alone
+// writes, and a conflict with another writer of the request must not lose it, or the next pass would repeat the cleanup. The
+// precondition that remains is the request's uid: the patch never lands on another object of the same name. A failure is logged
+// with its reason, so that it is known and not inferred.
+func (r *retention) patchStatusAfterCRM(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest, what string, mutate func(*accessrequestv1alpha1.AccessRequestStatus)) error {
 	base := cr.DeepCopy()
 	mutate(&cr.Status)
-	return r.c.kube.Status().Patch(ctx, cr, client.MergeFrom(base))
+	data, err := client.MergeFrom(base).Data(cr)
+	if err == nil {
+		var m map[string]any
+		if err = json.Unmarshal(data, &m); err == nil {
+			m["metadata"] = map[string]any{"uid": string(cr.UID)}
+			data, err = json.Marshal(m)
+		}
+	}
+	if err == nil {
+		err = r.c.kube.Status().Patch(ctx, cr, client.RawPatch(types.MergePatchType, data))
+	}
+	if err != nil {
+		r.log.Info("Storing the state of the CRM cleanup failed", "request", cr.Name, "stored", what, "reason", storeFailureReason(err), "error", err.Error())
+	}
+	return err
+}
+
+// storeFailureReason names why a status store failed: conflict, timeout, not found (the request is gone), or error.
+func storeFailureReason(err error) string {
+	switch {
+	case kerrors.IsConflict(err):
+		return "conflict"
+	case errors.Is(err, context.DeadlineExceeded), kerrors.IsTimeout(err), kerrors.IsServerTimeout(err):
+		return "timeout"
+	case kerrors.IsNotFound(err):
+		return "notfound"
+	}
+	return "error"
 }
 
 // withPreview marks the record with whether the namespace is the preview sandbox, read from
@@ -458,6 +489,7 @@ func (r *retention) cleanCRM(ctx context.Context, cr *accessrequestv1alpha1.Acce
 		// The id is stored in the request's status BEFORE the intent: after a restart the result closes the same
 		// intent, never an intent of its own that nothing closes.
 		reqID := ""
+		resumed := st != nil && st.RetentionIntentAt != nil // an intent was accepted already: an earlier pass may have called the CRM
 		if st != nil {
 			reqID = st.RetentionRequestID
 		}
@@ -475,9 +507,17 @@ func (r *retention) cleanCRM(ctx context.Context, cr *accessrequestv1alpha1.Acce
 		}
 		intent := crmCleanupIntent(cr, r.c.crm.Name())
 		intent.ServerAddress = r.c.crm.CleanupAddress()
-		if !r.sink.Confirm(ctx, intentOf(r.withPreview(ctx, intent), reqID)) {
-			return false, r.hold(ctx, cr, now, accessrequestv1alpha1.ReasonAuditRecordNotConfirmed,
-				"the audit record of the CRM cleanup is not confirmed: the audit plane is off or the sink did not accept it")
+		if !resumed {
+			if !r.sink.Confirm(ctx, intentOf(r.withPreview(ctx, intent), reqID)) {
+				return false, r.hold(ctx, cr, now, accessrequestv1alpha1.ReasonAuditRecordNotConfirmed,
+					"the audit record of the CRM cleanup is not confirmed: the audit plane is off or the sink did not accept it")
+			}
+			at := metav1.NewTime(now)
+			if err := r.patchStatusAfterCRM(ctx, cr, "intent", func(s *accessrequestv1alpha1.AccessRequestStatus) {
+				s.CRM.RetentionIntentAt = &at
+			}); err != nil {
+				return false, fmt.Errorf("the audit intent of the CRM cleanup was confirmed but cannot be persisted: %w", err)
+			}
 		}
 		result, err := r.crmCleanup(ctx, cr)
 		if err != nil {
@@ -485,12 +525,12 @@ func (r *retention) cleanCRM(ctx context.Context, cr *accessrequestv1alpha1.Acce
 			failed.Message = bodyCRMCleanupFailed
 			r.sink.Record(ctx, resultOf(r.withPreview(ctx, failed), reqID, audit.OutcomeFailure))
 			next := metav1.NewTime(now)
-			perr := r.patchStatusAfterCRM(ctx, cr, func(s *accessrequestv1alpha1.AccessRequestStatus) {
+			perr := r.patchStatusAfterCRM(ctx, cr, "failed attempt", func(s *accessrequestv1alpha1.AccessRequestStatus) {
 				if s.CRM == nil {
 					s.CRM = &accessrequestv1alpha1.CRMStatus{}
 				}
 				s.CRM.Provider = r.c.crm.Name()
-				s.CRM.RetentionRequestID = "" // the next attempt is a new cleanup: a new intent and its own id
+				s.CRM.RetentionRequestID, s.CRM.RetentionIntentAt = "", nil // the next attempt is a new cleanup: a new intent and its own id
 				s.CRM.RetentionFailures++
 				next = metav1.NewTime(now.Add(backoff(s.CRM.RetentionFailures)))
 				s.CRM.RetentionNextAttemptAt = &next
@@ -502,8 +542,12 @@ func (r *retention) cleanCRM(ctx context.Context, cr *accessrequestv1alpha1.Acce
 			}
 			return false, perr
 		}
+		if resumed && result == accessrequestv1alpha1.CRMCleanupNotFound {
+			// The contact is gone, and an earlier try of this cleanup had been started: the CRM was probably called by it.
+			result = accessrequestv1alpha1.CRMCleanupRemovedEarlier
+		}
 		at := metav1.NewTime(now)
-		if err := r.patchStatusAfterCRM(ctx, cr, func(s *accessrequestv1alpha1.AccessRequestStatus) {
+		if err := r.patchStatusAfterCRM(ctx, cr, "result", func(s *accessrequestv1alpha1.AccessRequestStatus) {
 			if s.CRM == nil {
 				s.CRM = &accessrequestv1alpha1.CRMStatus{}
 			}
@@ -528,8 +572,8 @@ func (r *retention) cleanCRM(ctx context.Context, cr *accessrequestv1alpha1.Acce
 				"the audit record of the CRM cleanup is not confirmed: the audit plane is off or the sink did not accept it")
 		}
 		at := metav1.NewTime(now)
-		if err := r.patchStatusAfterCRM(ctx, cr, func(s *accessrequestv1alpha1.AccessRequestStatus) {
-			s.CRM.RetentionRecordedAt, s.CRM.RetentionRequestID = &at, ""
+		if err := r.patchStatusAfterCRM(ctx, cr, "record", func(s *accessrequestv1alpha1.AccessRequestStatus) {
+			s.CRM.RetentionRecordedAt, s.CRM.RetentionRequestID, s.CRM.RetentionIntentAt = &at, "", nil
 		}); err != nil {
 			return false, fmt.Errorf("the CRM cleanup record was confirmed but cannot be persisted: %w", err)
 		}
@@ -563,6 +607,8 @@ func crmCleanupEvent(cr *accessrequestv1alpha1.AccessRequest, provider string) a
 		ev.Message, ev.Verb, ev.HTTPMethod = bodyCRMArchived, "delete", "DELETE"
 	case accessrequestv1alpha1.CRMCleanupCleared:
 		ev.Message, ev.Verb, ev.HTTPMethod = bodyCRMCleared, "patch", "PATCH"
+	case accessrequestv1alpha1.CRMCleanupRemovedEarlier:
+		ev.Message, ev.Verb, ev.HTTPMethod = bodyCRMRemovedEarlier, "get", "GET"
 	default:
 		ev.Message, ev.Verb, ev.HTTPMethod = bodyCRMNotFound, "get", "GET"
 	}
