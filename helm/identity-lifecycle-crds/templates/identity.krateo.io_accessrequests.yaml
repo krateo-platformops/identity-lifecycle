@@ -346,6 +346,13 @@ spec:
                       reset by a success.'
                     format: int32
                     type: integer
+                  retentionIntentAt:
+                    description: |-
+                      RetentionIntentAt: when the audit sink accepted the intent of the cleanup that is under way. A cleanup that finds
+                      it set was interrupted after the CRM may have been called: it writes no second intent under the same request id.
+                      Cleared together with retentionRequestId.
+                    format: date-time
+                    type: string
                   retentionNextAttemptAt:
                     description: 'RetentionNextAttemptAt: the cleanup is not retried
                       before this time (doubling backoff).'
@@ -363,12 +370,14 @@ spec:
                       intent; cleared once the result is recorded, and by a failed attempt.
                     type: string
                   retentionResult:
-                    description: 'RetentionResult: what the cleanup did: archived,
-                      cleared or notfound.'
+                    description: |-
+                      RetentionResult: what the cleanup did: archived, cleared, notfound, or removedearlier (the contact was
+                      already gone when an interrupted cleanup was resumed: an earlier try of it removed the contact).
                     enum:
                     - archived
                     - cleared
                     - notfound
+                    - removedearlier
                     type: string
                   syncedAt:
                     description: 'SyncedAt: when the CRM last accepted a write.'
