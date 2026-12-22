@@ -388,22 +388,23 @@ GID="$(A "$KC/admin/realms/c4/users?username=giulia.blu&exact=true" | jq -r '.[0
 APPID="$(A "$KC/admin/realms/c4/clients?clientId=e2e-app" | jq -r '.[0].id')"
 otp_id() { A "$KC/admin/realms/c4/users/$GID/credentials" | jq -r '[.[] | select(.type=="otp")][0].id // "<none>"'; }
 ngroups() { A "$KC/admin/realms/c4/users/$GID/groups" | jq 'length'; }
-# tokens PASSWORD-ARGS...: the token endpoint's answer (body), the status in $TOKSTATUS
-tokens() { local out; out=$(curl -s -w '\n%{http_code}' "$KC/realms/c4/protocol/openid-connect/token" -d client_id=e2e-app "$@"); TOKSTATUS=${out##*$'\n'}; printf '%s' "${out%$'\n'*}"; }
+# tokens ARGS...: calls the token endpoint; the status is in $TOKSTATUS and the body in $TOKBODY (no command
+# substitution: the OTP window bookkeeping in next_otp must survive the call).
+tokens() { local out; out=$(curl -s -w '\n%{http_code}' "$KC/realms/c4/protocol/openid-connect/token" -d client_id=e2e-app "$@"); TOKSTATUS=${out##*$'\n'}; TOKBODY=${out%$'\n'*}; }
 signin() { next_otp; tokens -d grant_type=password -d username=giulia.blu --data-urlencode "password=$UPW" -d "totp=$OTP" "$@"; }
-refresh() { tokens -d grant_type=refresh_token --data-urlencode "refresh_token=$1" >/dev/null; echo "$TOKSTATUS"; }
+refresh() { tokens -d grant_type=refresh_token --data-urlencode "refresh_token=$1"; REFRESHSTATUS=$TOKSTATUS; }
 
 CODEAPP_BEFORE="$(otp_id)"
 [ "$CODEAPP_BEFORE" != "<none>" ] && pass "giulia has a code app credential" || fail "no code app credential was created"
 tokens -d grant_type=password -d username=giulia.blu --data-urlencode "password=$UPW" >/dev/null
 [ "$TOKSTATUS" != 200 ] && pass "the password alone does not sign her in (the code app is required)" || fail "the password alone signed her in: the fixture proves nothing about the code app"
-ONLINE_RT="$(signin | jq -r '.refresh_token // empty')"
+signin; ONLINE_RT="$(printf '%s' "$TOKBODY" | jq -r '.refresh_token // empty')"
 expect "$TOKSTATUS" "200" "giulia signs in with her password and a code (an online session)"
-OFFLINE_RT="$(signin -d scope=offline_access | jq -r '.refresh_token // empty')"
+signin -d scope=offline_access; OFFLINE_RT="$(printf '%s' "$TOKBODY" | jq -r '.refresh_token // empty')"
 expect "$TOKSTATUS" "200" "giulia signs in again with scope offline_access (an offline session)"
 [ -n "$ONLINE_RT" ] && [ -n "$OFFLINE_RT" ] && [ "$ONLINE_RT" != "$OFFLINE_RT" ] && pass "two different refresh tokens" || fail "refresh tokens: online '${ONLINE_RT:+set}', offline '${OFFLINE_RT:+set}'"
-expect "$(refresh "$ONLINE_RT")" "200" "the online refresh token works before"
-expect "$(refresh "$OFFLINE_RT")" "200" "the offline refresh token works before"
+refresh "$ONLINE_RT"; expect "$REFRESHSTATUS" "200" "the online refresh token works before"
+refresh "$OFFLINE_RT"; expect "$REFRESHSTATUS" "200" "the offline refresh token works before"
 expect "$(A "$KC/admin/realms/c4/users/$GID/offline-sessions/$APPID" | jq 'length')" "1" "giulia has one offline session"
 expect "$(ngroups)" "0" "giulia is in no group before"
 
@@ -416,18 +417,18 @@ expect "$(phase giulia-blu)" "Deprovisioned" "giulia's UserLifecycle is Deprovis
 expect "$(enabled giulia.blu)" "false" "giulia's account is disabled"
 expect "$(sessions giulia.blu)" "0" "giulia has no online session"
 expect "$(A "$KC/admin/realms/c4/users/$GID/offline-sessions/$APPID" | jq 'length')" "0" "giulia has no offline session"
-[ "$(refresh "$ONLINE_RT")" != 200 ] && pass "the old online refresh token is refused while Deactivated" || fail "the old online refresh token still works"
-[ "$(refresh "$OFFLINE_RT")" != 200 ] && pass "the old offline refresh token is refused while Deactivated" || fail "the old offline refresh token still works"
+{ refresh "$ONLINE_RT"; [ "$REFRESHSTATUS" != 200 ]; } && pass "the old online refresh token is refused while Deactivated" || fail "the old online refresh token still works"
+{ refresh "$OFFLINE_RT"; [ "$REFRESHSTATUS" != 200 ]; } && pass "the old offline refresh token is refused while Deactivated" || fail "the old offline refresh token still works"
 
 setstate giulia-blu Active
 waitFor 60 sh -c '[ "$(kubectl get userlifecycle giulia-blu -o jsonpath={.status.phase})" = Active ]' && pass "giulia is Active again" || fail "giulia phase: $(phase giulia-blu)"
 expect "$(enabled giulia.blu)" "true" "giulia's account is enabled again"
 expect "$(otp_id)" "$CODEAPP_BEFORE" "the same code app credential is still there (same id)"
-[ "$(refresh "$ONLINE_RT")" != 200 ] && pass "the old online refresh token stays refused after Active" || fail "the old online refresh token works after Active"
-[ "$(refresh "$OFFLINE_RT")" != 200 ] && pass "the old offline refresh token stays refused after Active" || fail "the old offline refresh token works after Active"
+{ refresh "$ONLINE_RT"; [ "$REFRESHSTATUS" != 200 ]; } && pass "the old online refresh token stays refused after Active" || fail "the old online refresh token works after Active"
+{ refresh "$OFFLINE_RT"; [ "$REFRESHSTATUS" != 200 ]; } && pass "the old offline refresh token stays refused after Active" || fail "the old offline refresh token works after Active"
 tokens -d grant_type=password -d username=giulia.blu --data-urlencode "password=$UPW" >/dev/null
 [ "$TOKSTATUS" != 200 ] && pass "after Active the password alone still does not sign her in" || fail "after Active the password alone signs her in"
-signin >/dev/null
+signin
 expect "$TOKSTATUS" "200" "the same password with a code from the same app signs her in"
 expect "$(ngroups)" "0" "no group membership is left (none before)"
 for _ in $(seq 1 30); do [ "$(nrec deactivate.user giulia.blu)" -ge 1 ] && [ "$(nrec reactivate.user giulia.blu)" -ge 1 ] && break; sleep 2; done
