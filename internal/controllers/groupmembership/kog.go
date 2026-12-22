@@ -56,6 +56,9 @@ func buildKOG(cr *groupmembershipv1alpha1.GroupMembership, o *option.GroupMember
 		"username":         cr.Spec.Username,
 		"group":            path,
 	}, "spec")
+	if cr.Spec.ExpectedUserID != "" {
+		_ = unstructured.SetNestedField(u.Object, cr.Spec.ExpectedUserID, "spec", "expectedUserId")
+	}
 	return u
 }
 
@@ -89,8 +92,16 @@ func readStatus(u *unstructured.Unstructured) kogStatus {
 }
 
 // The reasons the KOG composes (status.reason): "user not found in realm
-// <realm>: <username>", "group not found in realm <realm>: <path>", or "".
+// <realm>: <username>", "user id mismatch in realm <realm>: <username>",
+// "group not found in realm <realm>: <path>", or "".
 const (
-	reasonUserPrefix  = "user not found"
-	reasonGroupPrefix = "group not found"
+	reasonUserPrefix     = "user not found"
+	reasonMismatchPrefix = "user id mismatch"
+	reasonGroupPrefix    = "group not found"
 )
+
+// expectedUserIDOf is spec.expectedUserId of the KOG object ("" when absent).
+func expectedUserIDOf(u *unstructured.Unstructured) string {
+	s, _, _ := unstructured.NestedString(u.Object, "spec", "expectedUserId")
+	return s
+}

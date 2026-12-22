@@ -21,7 +21,7 @@ controller:
   foregroundDeletionWarnAfter: 10m
 
 # GroupMembership: the controller writes no membership itself. It creates one
-# KeycloakUserGroupMembership of keycloak-config-kog (>= 0.23.0) per GroupMembership, in the
+# KeycloakUserGroupMembership of keycloak-config-kog (>= 0.29.0: the first with spec.expectedUserId) per GroupMembership, in the
 # GroupMembership's namespace, and derives the status from it; the KOG is the only writer of
 # memberships to Keycloak.
 #

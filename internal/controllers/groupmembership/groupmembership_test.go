@@ -224,6 +224,8 @@ func TestStatusFollowsTheKOG(t *testing.T) {
 			groupmembershipv1alpha1.PhasePending, metav1.ConditionFalse, groupmembershipv1alpha1.ReasonNotMember, boolp(false)},
 		{"user missing", map[string]any{"member": false, "reason": "user not found in realm r: alice"},
 			groupmembershipv1alpha1.PhaseWaitingForUser, metav1.ConditionFalse, groupmembershipv1alpha1.ReasonUserNotFound, boolp(false)},
+		{"another account holds the name", map[string]any{"member": false, "reason": "user id mismatch in realm r: alice"},
+			groupmembershipv1alpha1.PhaseWaitingForUser, metav1.ConditionFalse, groupmembershipv1alpha1.ReasonUserIDMismatch, boolp(false)},
 		{"group missing", map[string]any{"member": false, "reason": "group not found in realm r: /org-a/dev"},
 			groupmembershipv1alpha1.PhaseWaitingForGroup, metav1.ConditionFalse, groupmembershipv1alpha1.ReasonGroupNotFound, boolp(false)},
 		{"not observed yet", nil,
