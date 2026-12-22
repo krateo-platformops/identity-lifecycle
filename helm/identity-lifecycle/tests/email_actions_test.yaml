@@ -1,0 +1,45 @@
+# The required actions of the set-password email: a closed list per installation, as today by default.
+suite: email actions
+templates:
+  - templates/deployment.yaml
+release:
+  name: il
+  namespace: krateo-system
+set:
+  groupMemberships:
+    kog:
+      configurationRef:
+        name: keycloak-admin
+        namespace: krateo-system
+  accessRequest:
+    enabled: true
+    authn: {usernameCheckCRDVerified: true}
+    keycloak: {url: "https://kc.example.com", realm: krateo, issuer: "https://kc.example.com/realms/krateo", clientId: il, clientSecretRef: {name: kc, key: secret}}
+    confirmation: {linkBaseUrl: "https://cmp.example.com/request-access/confirm"}
+    smtp: {mailbox: noreply@example.com, host: smtp.example.com, clientId: app, token: {url: "https://idp.example.com/oauth2/token", scope: smtp.send}}
+tests:
+  - it: asks for the email address and a password by default
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_AR_EMAIL_ACTIONS, value: "VERIFY_EMAIL,UPDATE_PASSWORD"}
+
+  - it: adds the code app when asked
+    set:
+      accessRequest.email.actions: [VERIFY_EMAIL, UPDATE_PASSWORD, CONFIGURE_TOTP]
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_AR_EMAIL_ACTIONS, value: "VERIFY_EMAIL,UPDATE_PASSWORD,CONFIGURE_TOTP"}
+
+  - it: refuses a list without a password (schema)
+    set:
+      accessRequest.email.actions: [VERIFY_EMAIL, CONFIGURE_TOTP]
+    asserts:
+      - failedTemplate: {}
+
+  - it: refuses an action outside the closed list (schema)
+    set:
+      accessRequest.email.actions: [UPDATE_PASSWORD, TERMS_AND_CONDITIONS]
+    asserts:
+      - failedTemplate: {}

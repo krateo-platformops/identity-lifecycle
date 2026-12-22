@@ -164,6 +164,10 @@ type AccessRequestOptions struct {
 
 	// EmailLifespan is how long the set-password link is valid.
 	EmailLifespan time.Duration
+	// EmailActions are the required actions the set-password email asks for, in this order: the
+	// CHECKED list, the default (VERIFY_EMAIL, UPDATE_PASSWORD) already filled in by OptionsFromEnv, which refuses an
+	// invalid one (see provisioning.MailActions). The invitation mail reads the same field.
+	EmailActions []string
 	// EmailClientID and EmailRedirectURI, when set, are where the link lands
 	// once the actions are done.
 	EmailClientID    string
