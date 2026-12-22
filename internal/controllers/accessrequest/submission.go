@@ -19,7 +19,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/krateo-platformops/audit"
@@ -58,6 +60,11 @@ const (
 	DefaultMaxResends = 3
 	// DefaultResendInterval is the least time between two resends of one request.
 	DefaultResendInterval = time.Minute
+	// DefaultEmailBackoffBase and DefaultEmailBackoffMax bound the wait between
+	// two attempts to send the first confirmation email: doubling from the base
+	// up to the maximum, like the CRM writes and the username re-checks.
+	DefaultEmailBackoffBase = 30 * time.Second
+	DefaultEmailBackoffMax  = 10 * time.Minute
 )
 
 // Event reasons.
@@ -126,6 +133,10 @@ type ConfirmationSettings struct {
 	ResendDisabled bool
 	ResendInterval time.Duration
 	Subject        string
+	// EmailBackoffBase and EmailBackoffMax: the wait after a failed first
+	// confirmation email doubles from the base up to the maximum.
+	EmailBackoffBase time.Duration
+	EmailBackoffMax  time.Duration
 	// DisableRepeatNotice turns the email to an address that already has a
 	// request off (it is on by default).
 	DisableRepeatNotice bool
@@ -159,6 +170,12 @@ func (s *ConfirmationSettings) defaults() {
 	if s.RepeatNoticeWindow <= 0 {
 		s.RepeatNoticeWindow = DefaultRepeatNoticeWindow
 	}
+	if s.EmailBackoffBase <= 0 {
+		s.EmailBackoffBase = DefaultEmailBackoffBase
+	}
+	if s.EmailBackoffMax < s.EmailBackoffBase {
+		s.EmailBackoffMax = max(s.EmailBackoffBase, DefaultEmailBackoffMax)
+	}
 	if s.PortalURL == "" {
 		s.PortalURL = portalURLOf(s.LinkBaseURL)
 	}
@@ -175,11 +192,23 @@ func NewSubmissionReconciler(kube client.Client, reader client.Reader, sender ma
 		tracer: otel.Tracer(tracerName), now: time.Now, rand: rand.Read}
 }
 
+// submissionEvents decides which events wake the submission controller. Its
+// own status writes (a token hash, a condition, the attempt count) must not:
+// each would queue the submission at once, past the rate limiter, and a mail
+// server that refuses was then tried every few milliseconds. A new object, a
+// change of the spec, labels or annotations, and a delete wake it; the time
+// of the next attempt, and of the expiry, are RequeueAfter and stored.
+var submissionEvents = predicate.Or[client.Object](
+	predicate.GenerationChangedPredicate{},
+	predicate.AnnotationChangedPredicate{},
+	predicate.LabelChangedPredicate{},
+)
+
 // SetupSubmissions adds the submission controller to mgr.
 func SetupSubmissions(mgr ctrl.Manager, r *SubmissionReconciler, name string) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		Named(name).
-		For(&accessrequestv1alpha1.AccessRequestSubmission{}).
+		For(&accessrequestv1alpha1.AccessRequestSubmission{}, builder.WithPredicates(submissionEvents)).
 		Complete(r)
 }
 
@@ -221,11 +250,52 @@ func (r *SubmissionReconciler) Reconcile(ctx context.Context, req reconcile.Requ
 	}
 
 	if sub.Status.EmailSentAt == nil {
+		// The next attempt has a time that is stored: whatever wakes the
+		// controller (a restart, a resync, an update) does not send before it.
+		if next := sub.Status.NextEmailAttemptAt; next != nil && now.Before(next.Time) {
+			return reconcile.Result{RequeueAfter: r.untilAttempt(sub, now)}, nil
+		}
 		if err := r.sendConfirmation(ctx, sub); err != nil {
+			var ra *retryLater
+			if errors.As(err, &ra) {
+				// Not returned as an error: the runtime's rate limiter does not know
+				// the stored time, and a status write must never be what retries.
+				log.Info("The confirmation email failed; the next attempt is stored", "attempts", ra.attempts, "next", ra.next.Format(time.RFC3339), "error", err.Error())
+				return reconcile.Result{RequeueAfter: r.untilAttempt(sub, now)}, nil
+			}
 			return reconcile.Result{}, err
 		}
 	}
 	return reconcile.Result{RequeueAfter: lastExpiry(sub).Sub(now) + time.Second}, nil
+}
+
+// untilAttempt is the wait until the stored next attempt, and never beyond the
+// expiry (an unconfirmed submission is deleted then).
+func (r *SubmissionReconciler) untilAttempt(sub *accessrequestv1alpha1.AccessRequestSubmission, now time.Time) time.Duration {
+	d := sub.Status.NextEmailAttemptAt.Sub(now)
+	if last := lastExpiry(sub); !last.IsZero() && last.Sub(now)+time.Second < d {
+		d = last.Sub(now) + time.Second
+	}
+	return max(d, time.Second)
+}
+
+// retryLater is a failed first send whose next attempt is stored.
+type retryLater struct {
+	attempts int32
+	next     time.Time
+	cause    error
+}
+
+func (e *retryLater) Error() string { return e.cause.Error() }
+func (e *retryLater) Unwrap() error { return e.cause }
+
+// emailDelay is the wait before attempt n+1, n >= 1: doubling from the base up to the maximum.
+func (r *SubmissionReconciler) emailDelay(n int32) time.Duration {
+	d := r.opts.EmailBackoffBase
+	for i := int32(1); i < n && d < r.opts.EmailBackoffMax; i++ {
+		d *= 2
+	}
+	return min(d, r.opts.EmailBackoffMax)
 }
 
 // lastExpiry is when the last live link stops working: the later of the
@@ -262,13 +332,39 @@ func (r *SubmissionReconciler) sendConfirmation(ctx context.Context, sub *access
 	}); err != nil {
 		return fmt.Errorf("cannot persist the confirmation: %w", err)
 	}
-	return r.deliver(ctx, sub, token, auditActionConfirmationEmail, "the confirmation email failed at %s; retried with backoff")
+	return r.deliverFirst(ctx, sub, token)
+}
+
+// deliverFirst is the first confirmation email: a failure stores the attempt and the time of the next in the same
+// write as the condition.
+func (r *SubmissionReconciler) deliverFirst(ctx context.Context, sub *accessrequestv1alpha1.AccessRequestSubmission, token string) error {
+	var next time.Time
+	var attempts int32
+	err := r.send(ctx, sub, token, auditActionConfirmationEmail, func(stage string, s *accessrequestv1alpha1.AccessRequestSubmission) string {
+		attempts = s.Status.EmailAttempts + 1
+		next = r.now().Add(r.emailDelay(attempts))
+		s.Status.EmailAttempts = attempts
+		s.Status.NextEmailAttemptAt = &metav1.Time{Time: next}
+		return fmt.Sprintf("the confirmation email failed at %s (attempt %d); the next attempt is at %s", stage, attempts, next.UTC().Format(time.RFC3339))
+	})
+	if err != nil && !next.IsZero() {
+		return &retryLater{attempts: attempts, next: next, cause: err}
+	}
+	return err
 }
 
 // deliver emails the link for token and records the outcome: the audit event
 // (action), the ConfirmationEmail condition, and an Event. The token's hash
 // is already persisted.
 func (r *SubmissionReconciler) deliver(ctx context.Context, sub *accessrequestv1alpha1.AccessRequestSubmission, token, action, failure string) error {
+	return r.send(ctx, sub, token, action, func(stage string, _ *accessrequestv1alpha1.AccessRequestSubmission) string {
+		return fmt.Sprintf(failure, stage)
+	})
+}
+
+// send is deliver with the failure's message (and any status it stores with it) made by onFail.
+func (r *SubmissionReconciler) send(ctx context.Context, sub *accessrequestv1alpha1.AccessRequestSubmission, token, action string,
+	onFail func(stage string, s *accessrequestv1alpha1.AccessRequestSubmission) string) error {
 	link := r.opts.LinkBaseURL + "#s=" + url.QueryEscape(sub.Name) + "&t=" + token
 	// No requester-supplied text: anyone can file a form for any address, so
 	// what they typed (a name, a URL) must never reach that inbox.
@@ -284,10 +380,10 @@ func (r *SubmissionReconciler) deliver(ctx context.Context, sub *accessrequestv1
 		if errors.As(err, &me) {
 			stage = me.Stage
 		}
-		msg := fmt.Sprintf(failure, stage)
+		var msg string
 		_ = r.persist(ctx, sub, func(s *accessrequestv1alpha1.AccessRequestSubmission) {
-			s.SetConditions(commonv1.Condition{Type: TypeConfirmationEmail, Status: metav1.ConditionFalse,
-				LastTransitionTime: metav1.Now(), Reason: "Failed", Message: msg})
+			msg = onFail(stage, s)
+			s.SetConditions(r.condition(s, metav1.ConditionFalse, "Failed", msg))
 		})
 		r.rec.Event(sub, plumbingevent.Warning(reasonConfirmationFailed, actionConfirm, errors.New(msg)))
 		return fmt.Errorf("cannot send the confirmation email: %w", err)
@@ -296,14 +392,26 @@ func (r *SubmissionReconciler) deliver(ctx context.Context, sub *accessrequestv1
 	if err := r.persist(ctx, sub, func(s *accessrequestv1alpha1.AccessRequestSubmission) {
 		if s.Status.EmailSentAt == nil { // a resend keeps the first send's time (LastResendAt records it)
 			s.Status.EmailSentAt = &at
+			// The mail promises the link lives for the TTL: it counts from the first successful send, not from the
+			// first attempt (a submission whose mail never goes out is deleted at the first attempt's expiry).
+			s.Status.ExpiresAt = &metav1.Time{Time: at.Add(r.opts.TTL)}
 		}
-		s.SetConditions(commonv1.Condition{Type: TypeConfirmationEmail, Status: metav1.ConditionTrue,
-			LastTransitionTime: metav1.Now(), Reason: "Sent", Message: "the confirmation email was accepted for sending"})
+		s.Status.EmailAttempts, s.Status.NextEmailAttemptAt = 0, nil
+		s.SetConditions(r.condition(s, metav1.ConditionTrue, "Sent", "the confirmation email was accepted for sending"))
 	}); err != nil {
 		return fmt.Errorf("sent the confirmation email, but cannot persist it: %w", err)
 	}
 	r.rec.Event(sub, plumbingevent.Normal(reasonConfirmationSent, actionConfirm, "the confirmation email was accepted for sending"))
 	return nil
+}
+
+// condition is the ConfirmationEmail condition; its LastTransitionTime moves only when its status does.
+func (r *SubmissionReconciler) condition(s *accessrequestv1alpha1.AccessRequestSubmission, status metav1.ConditionStatus, reason, msg string) commonv1.Condition {
+	at := metav1.NewTime(r.now())
+	if old := s.GetCondition(TypeConfirmationEmail); old.Status == status && !old.LastTransitionTime.IsZero() {
+		at = old.LastTransitionTime
+	}
+	return commonv1.Condition{Type: TypeConfirmationEmail, Status: status, LastTransitionTime: at, Reason: commonv1.ConditionReason(reason), Message: msg}
 }
 
 func ttlText(d time.Duration) string {
