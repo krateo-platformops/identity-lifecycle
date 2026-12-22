@@ -66,7 +66,19 @@ type Verdict struct {
 	// without a claimant or on any other verdict. A value outside the two is
 	// read as ClaimedByAnother: only an explicit "you" counts as this user.
 	ClaimedBy string
+	// SignedIn says, with ClaimedBy "you", whether the account has signed in under the name (SignedInYes) or the
+	// name is only reserved (SignedInNo). SignedInUnknown when authn did not say (an authn before 0.82.0) and
+	// whenever ClaimedBy is not "you": that is never "signed in".
+	SignedIn string
 }
+
+// The SignedIn answers.
+const (
+	SignedInYes = "yes"
+	SignedInNo  = "no"
+	// SignedInUnknown is the zero value: authn did not say.
+	SignedInUnknown = ""
+)
 
 // The claimedBy answers.
 const (
@@ -135,6 +147,9 @@ type Config struct {
 	CAFile string
 	// HTTP is the client (a 10s-timeout default when nil; with CAFile, its transport trusts CAFile).
 	HTTP *http.Client
+	// UsernameReserve switches Reserve and Release on. Off (the default), they send nothing and answer Off: the
+	// caller goes on without a reservation. On needs an authn whose check says signedIn (>= 0.82.0).
+	UsernameReserve bool
 }
 
 // A Client calls authn's username check.
@@ -182,22 +197,24 @@ type status struct {
 	} `json:"details"`
 }
 
-// Check asks authn whether username is available. A nil error comes with a
-// verdict; any other outcome is an *Error, and the caller fails closed.
-// Check asks whether username is available; a non-nil claimant also asks
-// whose claim holds it.
-func (c *Client) Check(ctx context.Context, username string, claimant *Claimant) (Verdict, Write, error) {
+// answer is what authn said to one POST.
+type answer struct {
+	status int
+	raw    []byte
+	w      Write
+}
+
+// post sends a JSON body to path on authn's internal listener, with the projected token and the trace context. A
+// non-nil *Error means there is no usable answer (no token, a bad URL or CA, a transport failure, an unreadable
+// answer); the Write is then still what was sent. It follows no redirect.
+func (c *Client) post(ctx context.Context, path string, body []byte) (answer, *Error) {
 	tok, err := os.ReadFile(c.cfg.TokenFile)
 	if err != nil || len(bytes.TrimSpace(tok)) == 0 {
-		return Verdict{}, Write{}, &Error{Class: ClassMisconfigured, Cause: "NoToken"}
+		return answer{}, &Error{Class: ClassMisconfigured, Cause: "NoToken"}
 	}
-	body, _ := json.Marshal(struct {
-		Username string    `json:"username"`
-		Claimant *Claimant `json:"claimant,omitempty"`
-	}{username, claimant})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.URL+Path, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.URL+path, bytes.NewReader(body))
 	if err != nil {
-		return Verdict{}, Write{}, &Error{Class: ClassMisconfigured, Cause: "BadURL"}
+		return answer{}, &Error{Class: ClassMisconfigured, Cause: "BadURL"}
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+string(bytes.TrimSpace(tok)))
@@ -207,12 +224,12 @@ func (c *Client) Check(ctx context.Context, username string, claimant *Claimant)
 	}
 	prop.Inject(ctx, propagation.HeaderCarrier(req.Header))
 
-	w := Write{Method: http.MethodPost}
+	a := answer{w: Write{Method: http.MethodPost}}
 	if c.ca != nil {
 		// A missing or empty CA bundle is a misconfiguration, not authn being unavailable: say so
 		// before dialling, rather than as an opaque transport error.
 		if _, err := c.ca.current(); err != nil {
-			return Verdict{}, w, &Error{Class: ClassMisconfigured, Cause: "CABundle"}
+			return a, &Error{Class: ClassMisconfigured, Cause: "CABundle"}
 		}
 	}
 	res, err := c.cfg.HTTP.Do(req)
@@ -221,31 +238,49 @@ func (c *Client) Check(ctx context.Context, username string, claimant *Claimant)
 		// misconfiguration to fix, not authn being down.
 		var verr *tls.CertificateVerificationError
 		if errors.As(err, &verr) {
-			return Verdict{}, w, &Error{Class: ClassMisconfigured, Cause: "CertificateUntrusted"}
+			return a, &Error{Class: ClassMisconfigured, Cause: "CertificateUntrusted"}
 		}
-		return Verdict{}, w, &Error{Class: ClassUnavailable, Cause: "Transport"}
+		return a, &Error{Class: ClassUnavailable, Cause: "Transport"}
 	}
 	defer res.Body.Close()
-	w.Status = res.StatusCode
+	a.status, a.w.Status = res.StatusCode, res.StatusCode
 	raw, err := io.ReadAll(io.LimitReader(res.Body, maxAnswer))
+	a.raw = raw
 	// Plain http to authn's HTTPS internal listener: Go's TLS server answers this fixed 400 and closes
 	// the connection, so the read may also fail part-way. It is a misconfigured url (http:// where
 	// authn serves https), not authn being unavailable or refusing the request: say so.
 	if res.StatusCode == http.StatusBadRequest && bytes.Contains(raw, []byte(plainHTTPToHTTPS)) {
-		return Verdict{}, w, &Error{Class: ClassMisconfigured, Status: res.StatusCode, Cause: "PlainHTTPToHTTPS"}
+		return a, &Error{Class: ClassMisconfigured, Status: res.StatusCode, Cause: "PlainHTTPToHTTPS"}
 	}
 	if err != nil {
-		return Verdict{}, w, &Error{Class: ClassUnavailable, Status: res.StatusCode, Cause: "UnreadableAnswer"}
+		return a, &Error{Class: ClassUnavailable, Status: res.StatusCode, Cause: "UnreadableAnswer"}
 	}
+	return a, nil
+}
 
-	if res.StatusCode == http.StatusOK {
+// Check asks authn whether username is available. A nil error comes with a
+// verdict; any other outcome is an *Error, and the caller fails closed.
+// Check asks whether username is available; a non-nil claimant also asks
+// whose claim holds it.
+func (c *Client) Check(ctx context.Context, username string, claimant *Claimant) (Verdict, Write, error) {
+	body, _ := json.Marshal(struct {
+		Username string    `json:"username"`
+		Claimant *Claimant `json:"claimant,omitempty"`
+	}{username, claimant})
+	ans, perr := c.post(ctx, Path, body)
+	if perr != nil {
+		return Verdict{}, ans.w, perr
+	}
+	w, raw := ans.w, ans.raw
+	if ans.status == http.StatusOK {
 		var v struct {
 			Available *bool  `json:"available"`
 			Reason    string `json:"reason"`
 			ClaimedBy string `json:"claimedBy"`
+			SignedIn  *bool  `json:"signedIn"`
 		}
 		if json.Unmarshal(raw, &v) != nil || v.Available == nil {
-			return Verdict{}, w, &Error{Class: ClassUnavailable, Status: res.StatusCode, Cause: "UnreadableAnswer"}
+			return Verdict{}, w, &Error{Class: ClassUnavailable, Status: ans.status, Cause: "UnreadableAnswer"}
 		}
 		if *v.Available {
 			return Verdict{Available: true}, w, nil
@@ -254,14 +289,21 @@ func (c *Client) Check(ctx context.Context, username string, claimant *Claimant)
 		if !knownReasons[reason] {
 			reason = ReasonUnknown
 		}
-		by := ""
+		by, signed := "", SignedInUnknown
 		if claimant != nil && reason == ReasonNameClaimed {
 			by = ClaimedByAnother
 			if v.ClaimedBy == ClaimedByYou {
 				by = ClaimedByYou
+				// authn >= 0.82.0 says whether the account has signed in or the name is only reserved
+				// (the field exists only with claimedBy "you"). Missing is unknown, never "signed in".
+				if v.SignedIn != nil && *v.SignedIn {
+					signed = SignedInYes
+				} else if v.SignedIn != nil {
+					signed = SignedInNo
+				}
 			}
 		}
-		return Verdict{Available: false, Reason: reason, ClaimedBy: by}, w, nil
+		return Verdict{Available: false, Reason: reason, ClaimedBy: by, SignedIn: signed}, w, nil
 	}
 
 	cause := "Unknown"
@@ -277,12 +319,12 @@ func (c *Client) Check(ctx context.Context, username string, claimant *Claimant)
 	cause = closedCause(cause)
 	class := ClassUnavailable
 	switch {
-	case res.StatusCode == http.StatusUnauthorized || res.StatusCode == http.StatusForbidden:
+	case ans.status == http.StatusUnauthorized || ans.status == http.StatusForbidden:
 		class = ClassMisconfigured
-	case res.StatusCode == http.StatusBadRequest:
+	case ans.status == http.StatusBadRequest:
 		class = ClassRejected
 	}
-	return Verdict{}, w, &Error{Class: class, Status: res.StatusCode, Cause: cause}
+	return Verdict{}, w, &Error{Class: class, Status: ans.status, Cause: cause}
 }
 
 // closedCause keeps a cause to a bare identifier (it goes into a condition

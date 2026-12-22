@@ -33,9 +33,11 @@ type Steps struct {
 	// Address is the identity provider's base URL; the records keep its host[:port] only.
 	Address string
 	Names   NameChecker
-	Kube    client.Client
-	Reader  client.Reader
-	Audit   *audit.Emitter
+	// Reservations hold a name before the first sign-in; needed only for Reserve and Release.
+	Reservations authn.Reserver
+	Kube         client.Client
+	Reader       client.Reader
+	Audit        *audit.Emitter
 }
 
 // A Request is who a step is for and on whose behalf.
@@ -170,11 +172,35 @@ func (s *Steps) CheckName(ctx context.Context, r Request, claimant *authn.Claima
 	return v, err
 }
 
-// SignedIn reads a CheckName answer for a claimant: true when authn holds the name as
-// claimed by exactly that identity. A name claimed by anyone else, held without a
-// claim, or a failed check is not this person's sign-in.
-func SignedIn(v authn.Verdict, err error) bool {
-	return err == nil && !v.Available && v.Reason == authn.ReasonNameClaimed && v.ClaimedBy == authn.ClaimedByYou
+// A SignIn is whether a person has signed in for the first time.
+type SignIn int
+
+const (
+	// SignInUnknown: nobody can say. A caller that would act on "no" has to wait.
+	SignInUnknown SignIn = iota
+	NotSignedIn
+	HasSignedIn
+)
+
+// SignedIn reads a CheckName answer for a claimant. authn holds the name for exactly that
+// identity once it signed in, and also when the name is only reserved for it: an authn
+// from 0.82.0 on says which. An older one does not, and then a claim means signed in only
+// where names are never reserved (reserves false). A name claimed by anyone else, or held
+// without a claim, is not this person's sign-in.
+func SignedIn(v authn.Verdict, err error, reserves bool) SignIn {
+	switch {
+	case err != nil:
+		return SignInUnknown
+	case v.Available || v.Reason != authn.ReasonNameClaimed || v.ClaimedBy != authn.ClaimedByYou:
+		return NotSignedIn
+	case v.SignedIn == authn.SignedInYes:
+		return HasSignedIn
+	case v.SignedIn == authn.SignedInNo:
+		return NotSignedIn
+	case reserves:
+		return SignInUnknown
+	}
+	return HasSignedIn
 }
 
 // BaggageSessionID is the baggage member authn's audit row requires on the username

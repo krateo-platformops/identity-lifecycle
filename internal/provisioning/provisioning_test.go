@@ -98,22 +98,56 @@ func TestOwnUser(t *testing.T) {
 }
 
 func TestSignedIn(t *testing.T) {
-	you := authn.Verdict{Reason: authn.ReasonNameClaimed, ClaimedBy: authn.ClaimedByYou}
-	if !SignedIn(you, nil) {
-		t.Error("claimed by this identity: want signed in")
+	you := func(signedIn string) authn.Verdict {
+		return authn.Verdict{Reason: authn.ReasonNameClaimed, ClaimedBy: authn.ClaimedByYou, SignedIn: signedIn}
 	}
-	for name, v := range map[string]authn.Verdict{
-		"available":          {Available: true},
-		"claimed by another": {Reason: authn.ReasonNameClaimed, ClaimedBy: authn.ClaimedByAnother},
-		"claimed, no answer": {Reason: authn.ReasonNameClaimed},
-		"another reason":     {Reason: authn.ReasonReserved, ClaimedBy: authn.ClaimedByYou},
+	for _, c := range []struct {
+		name          string
+		v             authn.Verdict
+		err           error
+		off, reserves SignIn // names never reserved, names reserved
+	}{
+		{"signed in", you(authn.SignedInYes), nil, HasSignedIn, HasSignedIn},
+		{"only reserved", you(authn.SignedInNo), nil, NotSignedIn, NotSignedIn},
+		{"an authn that does not say", you(authn.SignedInUnknown), nil, HasSignedIn, SignInUnknown},
+		{"available", authn.Verdict{Available: true}, nil, NotSignedIn, NotSignedIn},
+		{"claimed by another", authn.Verdict{Reason: authn.ReasonNameClaimed, ClaimedBy: authn.ClaimedByAnother}, nil, NotSignedIn, NotSignedIn},
+		{"held without a claim", authn.Verdict{Reason: authn.ReasonNameHeldLegacy}, nil, NotSignedIn, NotSignedIn},
+		{"no answer", you(authn.SignedInYes), errors.New("503"), SignInUnknown, SignInUnknown},
 	} {
-		if SignedIn(v, nil) {
-			t.Errorf("%s: want not signed in", name)
+		if got := SignedIn(c.v, c.err, false); got != c.off {
+			t.Errorf("%s, never reserved: got %d, want %d", c.name, got, c.off)
+		}
+		if got := SignedIn(c.v, c.err, true); got != c.reserves {
+			t.Errorf("%s, reserved: got %d, want %d", c.name, got, c.reserves)
 		}
 	}
-	if SignedIn(you, errors.New("503")) {
-		t.Error("a failed check: want not signed in")
+}
+
+type reservations struct {
+	res  authn.Result
+	asks []string
+}
+
+func (f *reservations) Reserve(_ context.Context, name string, c authn.Claimant) (authn.Result, authn.Write) {
+	f.asks = append(f.asks, "reserve "+name+" "+c.Subject)
+	return f.res, authn.Write{}
+}
+
+func (f *reservations) Release(_ context.Context, name string, c authn.Claimant) (authn.Result, authn.Write) {
+	f.asks = append(f.asks, "release "+name+" "+c.Subject)
+	return f.res, authn.Write{}
+}
+
+func TestReserve(t *testing.T) {
+	f := &reservations{res: authn.Result{Outcome: authn.Off}}
+	s := &Steps{Reservations: f}
+	c := authn.Claimant{Subject: "id-1"}
+	if !s.Reserve(context.Background(), person, c).Done() || !s.Release(context.Background(), person, c).Done() {
+		t.Fatal("switched off: want done")
+	}
+	if fmt.Sprint(f.asks) != "[reserve ada id-1 release ada id-1]" {
+		t.Fatalf("asked %v", f.asks)
 	}
 }
 

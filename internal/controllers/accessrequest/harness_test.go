@@ -226,6 +226,9 @@ type fakeAuthn struct {
 	cause        string
 	calls        int
 	hdr          http.Header
+	// signedIn is what an authn >= 0.82.0 adds to a claimedBy "you" answer: "" leaves the field out (an older
+	// authn), "true" and "false" send it.
+	signedIn string
 }
 
 func newFakeAuthn(t *testing.T) *fakeAuthn {
@@ -254,6 +257,12 @@ func newFakeAuthn(t *testing.T) *fakeAuthn {
 				answer["claimedBy"] = "another"
 				if c, ok := f.claims[in.Username]; ok && c == *in.Claimant {
 					answer["claimedBy"] = "you"
+					switch f.signedIn {
+					case "true":
+						answer["signedIn"] = true
+					case "false":
+						answer["signedIn"] = false
+					}
 				}
 			}
 			_ = json.NewEncoder(w).Encode(answer)
