@@ -1,0 +1,11 @@
+# The base images of the Dockerfile are pinned by digest: without this they would grow old
+# unnoticed. One pull request for both, once a week.
+version: 2
+updates:
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      base-images:
+        patterns: ["*"]

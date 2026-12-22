@@ -1,6 +1,8 @@
 # Build environment
 # -----------------
-FROM golang:1.26-bookworm AS builder
+# Both images are pinned by digest; the tag says which version it is. Dependabot moves them
+# (.github/dependabot.yml).
+FROM golang:1.26-bookworm@sha256:d82c8c8dab5c865232fec0667bc1d1e7796800739ec1cac0c9ba88dd744adeb0 AS builder
 LABEL stage=builder
 
 ARG DEBIAN_FRONTEND=noninteractive
@@ -29,7 +31,7 @@ RUN CGO_ENABLED=0 GO111MODULE=on go build -a -o /bin/manager main.go && \
 
 # Deployment environment
 # ----------------------
-FROM gcr.io/distroless/static:nonroot
+FROM gcr.io/distroless/static:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 
