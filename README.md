@@ -847,7 +847,7 @@ get the same `202` body; a validation failure gets `400` with the invalid field 
 The username rules (`internal/naming`: `plumbing/usernames.Check`, which covers the form authn issues and the reserved names, plus the tenant cap of 3 to 56 characters as a DNS label) are the only gate on a username's shape, because authn checks only that a name is not reserved. They are applied at four layers: on the page's check and submit routes before anything is filed; by the CRDs' validation (length and pattern), so a direct create cannot bypass the intake; by the controller before any lookup; and again at approval, before it creates a user (a refused name is `Conflict` / `InvalidUsername`, with nothing written). A
 ResourceQuota (`accessRequest.maxStoredRequests`) caps the stored requests (`503` past it).
 Rate limits back the gateway's (`429`): a token bucket per client (an IPv6 client keyed by its
-/64), and a global one across all clients (`globalRatePerMinute`, `globalBurst`) that a client
+/64; the client addresses are kept only in the intake's memory, never in objects, logs or metrics, and each is forgotten 10 minutes after its client's last request, or after the time its bucket needs to fill up when that is longer), and a global one across all clients (`globalRatePerMinute`, `globalBurst`) that a client
 draws only after passing its own; the global rate must be at least 10× the per-client one (the
 render fails below that), so one client at its limit cannot exhaust it for everyone. The page's
 checks and submits (`page*`) have buckets of their own, and checks and final submits share a

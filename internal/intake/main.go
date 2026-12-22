@@ -165,6 +165,7 @@ func Main(args []string, build string) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
+	go srv.Sweep(ctx) // ends with ctx: the limiters forget a client 10 minutes after its last request
 	go func() {
 		<-ctx.Done()
 		sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
