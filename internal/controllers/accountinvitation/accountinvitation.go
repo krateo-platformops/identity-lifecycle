@@ -261,16 +261,18 @@ func (r *Reconciler) narrowed(ctx context.Context, inv *v1alpha1.AccountInvitati
 	if own == nil {
 		return r.fail(ctx, inv, v1alpha1.ReasonGroupNotAllowed, fmt.Sprintf("group %s is not allowed any more; the account no longer exists", group), true)
 	}
-	if mailed {
-		// The caller asked under the invitation's name only. Before somebody's account is
-		// disabled it has to be known under the name it has now, too.
-		switch signIn, err := r.askSignedIn(ctx, inv, own); signIn {
-		case provisioning.HasSignedIn:
-			return r.signedIn(ctx, inv)
-		case provisioning.SignInUnknown:
-			r.log.Info("A group is not allowed any more, but authn does not say whether the person signed in; asked again", "invitation", inv.Name, "error", err)
-			return again(r.opts.PollInterval)
+	// Always asked, under the name the account has now as well. A mail that is not in the
+	// status may have gone out all the same: its answer was lost, or this process was
+	// replaced before it was stored, which is what a change of the settings does.
+	switch signIn, err := r.askSignedIn(ctx, inv, own); signIn {
+	case provisioning.HasSignedIn:
+		return r.signedIn(ctx, inv)
+	case provisioning.SignInUnknown:
+		if !mailed {
+			return r.later(ctx, inv, v1alpha1.ReasonNameCheckUnavailable, fmt.Sprintf("group %s is not allowed any more, and it could not be checked whether the person has signed in", group), err)
 		}
+		r.log.Info("A group is not allowed any more, but authn does not say whether the person signed in; asked again", "invitation", inv.Name, "error", err)
+		return again(r.opts.PollInterval)
 	}
 	if err := r.closeAccount(ctx, inv, own.Username); err != nil {
 		return unavailable(err)

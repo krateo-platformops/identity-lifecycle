@@ -1177,7 +1177,7 @@ accountInvitation:
 4. The person joins each group through a `GroupMembership`.
 5. The identity provider mails a link to confirm the address and set a password, and, where `accessRequest.email.actions` says so,
    to set up an authenticator app in the same visit.
-6. The first sign-in ends the invitation.
+6. The first sign-in ends the invitation. `status.mailSentAt` can be missing then, if the mail went out but its answer was lost.
 
 `status.phase` is `Creating`, `MailSent`, `SignedIn`, `Failed` or `Withdrawn`; the Ready condition says why.
 

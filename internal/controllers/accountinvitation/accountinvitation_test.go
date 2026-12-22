@@ -336,6 +336,61 @@ func TestGroupNarrowedAfterTheMail(t *testing.T) {
 	})
 }
 
+// The identity provider sent the mail, but its answer was lost: the status knows of no mail,
+// and the person has the link all the same.
+func TestGroupNarrowedAfterALostMailAnswer(t *testing.T) {
+	lost := func(t *testing.T, signedIn bool) (*world, *account) {
+		w := newWorld(t, nil)
+		w.before = map[string]func(){"mail": func() { w.trip, w.after = len(w.calls), true }}
+		w.until("sent without an answer", func(*v1alpha1.AccountInvitation) bool { return len(w.mails) == 1 })
+		st := w.get().Status
+		if st.Phase != v1alpha1.PhaseCreating || st.MailSentAt != nil || st.NextAttemptAt == nil {
+			t.Fatalf("the answer was not lost: %+v", st)
+		}
+		w.signedIn = signedIn
+		w.opts.Rules.Allowed = []string{"/team-a"}
+		w.now = st.NextAttemptAt.Time
+		return w, w.named("ada")
+	}
+	untouched := func(t *testing.T, w *world, a *account) {
+		t.Helper()
+		if !a.enabled || a.logouts != 0 || len(w.mails) != 1 {
+			t.Fatalf("touched: %+v, %d mails", a, len(w.mails))
+		}
+	}
+	for _, name := range []string{"ada", "ada.new"} {
+		t.Run("signed in as "+name, func(t *testing.T) {
+			w, a := lost(t, true)
+			a.username, w.signedInAs = name, name
+			inv := w.ends(v1alpha1.PhaseSignedIn, commonv1.ReasonAvailable)
+			untouched(t, w, a)
+			if len(inv.Finalizers) != 0 || inv.Status.SignedInAt == nil || inv.Status.Failures != 0 || inv.Status.NextAttemptAt != nil || len(w.gms()) != 2 {
+				t.Fatalf("not finished: %v, %+v, %d memberships", inv.Finalizers, inv.Status, len(w.gms()))
+			}
+		})
+	}
+	t.Run("signed in, and authn is silent", func(t *testing.T) {
+		w, a := lost(t, true)
+		w.down["check"] = true
+		inv := w.ends(v1alpha1.PhaseCreating, v1alpha1.ReasonNameCheckUnavailable)
+		untouched(t, w, a)
+		if n := inv.Status.NextAttemptAt; n == nil || !n.After(w.now) {
+			t.Fatalf("no next attempt: %v", n)
+		}
+		delete(w.down, "check")
+		w.now = inv.Status.NextAttemptAt.Time
+		w.ends(v1alpha1.PhaseSignedIn, commonv1.ReasonAvailable)
+		untouched(t, w, a)
+	})
+	t.Run("not signed in", func(t *testing.T) {
+		w, a := lost(t, false)
+		w.ends(v1alpha1.PhaseFailed, v1alpha1.ReasonGroupNotAllowed)
+		if a.enabled || a.logouts != 1 || len(w.mails) != 1 {
+			t.Fatalf("left open: %+v, %d mails", a, len(w.mails))
+		}
+	})
+}
+
 func TestResend(t *testing.T) {
 	w := newWorld(t, nil)
 	w.until("mailed", phase(v1alpha1.PhaseMailSent))
