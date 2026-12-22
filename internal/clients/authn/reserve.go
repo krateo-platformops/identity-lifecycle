@@ -109,7 +109,7 @@ func (r Result) Message() string {
 	case Unavailable:
 		return "authn did not decide on the username " + u + " (" + r.Cause + "); it is tried again"
 	case NotAllowed:
-		return "authn does not allow this service to reserve names: set spec.usernameReserve.allowed: true on its ServiceAccount mapping (authn-crds from main, authn >= 0.82.0); retried"
+		return "authn does not allow this service to reserve names: set spec.usernameReserve.allowed: true on its ServiceAccount mapping (needs authn and authn-crds 0.82.0 or later); retried"
 	case Misconfigured:
 		return "this service cannot call authn's username reservation (" + r.Cause + "): fix its credentials or address; retried"
 	case Taken:
