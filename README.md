@@ -699,7 +699,9 @@ ones before it):
    `GroupMembershipPending` (a Warning event after 5 minutes); a `GroupMembership` of that name asking for another
    membership is `GroupMembershipConflict`, never overwritten.
 3. **The set-password email**: `PUT .../users/{id}/execute-actions-email` with
-   `["VERIFY_EMAIL","UPDATE_PASSWORD"]` and the link lifespan (`accessRequest.email.lifespan`,
+   `["VERIFY_EMAIL","UPDATE_PASSWORD"]` (a list per installation, `accessRequest.email.actions`: a closed list
+   of VERIFY_EMAIL, UPDATE_PASSWORD and CONFIGURE_TOTP, which also makes the person set up an authenticator app in the
+   same visit; each once, UPDATE_PASSWORD always) and the link lifespan (`accessRequest.email.lifespan`,
    72h); `status.emailQueuedAt` is set only on Keycloak's `204` (phase `EmailQueued`: Keycloak
    accepted the email for sending, which is not delivery).
 

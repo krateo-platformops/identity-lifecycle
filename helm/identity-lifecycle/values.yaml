@@ -193,6 +193,12 @@ accessRequest:
   email:
     # Validity of the set-password link.
     lifespan: 72h
+    # What the email asks the person to do, in this order. A closed list: VERIFY_EMAIL, UPDATE_PASSWORD,
+    # CONFIGURE_TOTP (the person also sets up an authenticator app), each once, and always UPDATE_PASSWORD.
+    # With CONFIGURE_TOTP the installation's mail theme must say so (krateo-keycloak-theme text for it).
+    actions:
+      - VERIFY_EMAIL
+      - UPDATE_PASSWORD
     # Optional landing page once the actions are done.
     clientId: ""
     redirectUri: ""

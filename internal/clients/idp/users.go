@@ -43,6 +43,8 @@ type User struct {
 const (
 	ActionVerifyEmail    = "VERIFY_EMAIL"
 	ActionUpdatePassword = "UPDATE_PASSWORD"
+	// ActionConfigureTotp makes the person set up an authenticator app (a code app) in the same visit.
+	ActionConfigureTotp = "CONFIGURE_TOTP"
 )
 
 // An ActionsEmail is an execute-actions email: Keycloak mails the user a link,

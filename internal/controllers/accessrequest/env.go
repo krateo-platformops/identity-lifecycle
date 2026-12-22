@@ -15,6 +15,7 @@ import (
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm/providers"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/mail"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
+	"github.com/krateo-platformops/identity-lifecycle/internal/provisioning"
 )
 
 // EnvPrefix is the prefix of the AccessRequest controller's settings (the
@@ -46,6 +47,7 @@ func OptionsFromEnv() (*option.AccessRequestOptions, error) {
 		Group:            env.String(arEnv+"GROUP", DefaultGroup),
 		EmailLifespan:    env.Duration(arEnv+"EMAIL_LIFESPAN", DefaultEmailLifespan),
 		EmailClientID:    env.String(arEnv+"EMAIL_CLIENT_ID", ""),
+		EmailActions:     provisioning.SplitActions(env.String(arEnv+"EMAIL_ACTIONS", "")),
 		EmailRedirectURI: env.String(arEnv+"EMAIL_REDIRECT_URI", ""),
 
 		Authn: option.AuthnOptions{
@@ -132,6 +134,9 @@ func OptionsFromEnv() (*option.AccessRequestOptions, error) {
 		// resolved: a bare name needs the admin-API lookup this controller no longer makes, and
 		// could match another group than the one meant.
 		return nil, fmt.Errorf("%sGROUP (accessRequest.group) must be the group's full path in the realm (for example /tenants or /parent/child). A bare name (here %q) is no longer accepted: releases up to 0.12.0 defaulted to the bare name \"tenants\" and stored it in existing installs. Before upgrading, set accessRequest.group to that group's full path (for the old default, usually /tenants: check the group's path in the realm)", arEnv, g)
+	}
+	if _, err := provisioning.MailActions(o.EmailActions); err != nil {
+		return nil, fmt.Errorf("%sEMAIL_ACTIONS (accessRequest.email.actions): %w", arEnv, err)
 	}
 	if o.EmailLifespan < time.Minute {
 		return nil, fmt.Errorf("%sEMAIL_LIFESPAN must be at least 1m", arEnv)
