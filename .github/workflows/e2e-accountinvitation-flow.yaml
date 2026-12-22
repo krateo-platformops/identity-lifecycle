@@ -1,0 +1,360 @@
+name: e2e-accountinvitation-flow
+
+# AccountInvitation end to end on a throwaway kind cluster (hack/e2e-accountinvitation-flow.sh): real Keycloak, authn, Kyverno,
+# keycloak-config-kog and a mail sink, the charts of this tree and an image built from it. One job per arm, each on a fresh cluster.
+#   core         the journey on a hardened realm; a control part first (a person made through Keycloak's admin API, same mail, same sign-in)
+#   failures     the ways the journey goes wrong or is cut short (the longest arm)
+#   browser      a real browser signs in; browser-totp also asks for the code app in the mail
+#   reservation  the name is reserved at authn
+#   upgrade-off  an earlier release (UPGRADE_FROM) runs with access requests in it; this tree goes over it with the feature off, then on, then off again
+# Every arm ends with a search of everything it produced for mail links, tokens, passwords, secrets, ids and addresses.
+#
+# WHICH ARMS RUN
+#   pull request   core always; when the invitation's own files change (its controller, API, chart templates, this test): browser,
+#                  browser-totp and reservation as well; when its controller, its API or internal/provisioning change: failures as well
+#                  (that is where its rows can break); when the chart changes: upgrade-off as well. The label e2e-full adds all of them, and runs them on a draft too.
+#   push to main   core
+#   every night    all arms (on the default branch)
+#   by hand        all arms, or the one named in the input "arm"
+#
+# TIMES, on the 4 CPUs of a standard runner: failures 79 minutes, upgrade-off 29, core 21, browser 15, browser-totp 15, reservation 19.
+# The timeouts below are about twice that.
+#
+# THE FLOOR (min_pass): the number of checks an arm passed when it was last run green. A run that passes fewer fails, so that rows that
+# silently stop running are noticed. When rows are ADDED, raise the number of that arm in the same pull request (to what its green run
+# printed: "ALL PASS (n checks)"); when rows are removed on purpose, lower it and say why in the pull request.
+#
+# THE VERSIONS everything runs with are the env block of the workflow, and nowhere else (the script's own defaults are kept equal to it, and
+# its render check fails when they differ). "workflow_dispatch" can override each one for a single run.
+on:
+  workflow_dispatch:
+    inputs:
+      arm:
+        description: "one arm (core, failures, browser, browser-totp, reservation, upgrade-off), or all"
+        default: all
+      kog_version:
+        description: "keycloak-config-kog chart version (empty: the env block)"
+        default: ""
+      oasgen_version:
+        description: "oasgen-provider chart version (empty: the env block)"
+        default: ""
+      snowplow_version:
+        description: "snowplow chart version (empty: the env block)"
+        default: ""
+      authn_version:
+        description: "authn chart version (empty: the env block)"
+        default: ""
+      authn_version_reservation:
+        description: "authn chart version of the reservation arm (empty: the env block)"
+        default: ""
+      realm_chart_version:
+        description: "krateo-keycloak-realm chart version (empty: the env block)"
+        default: ""
+      upgrade_from:
+        description: "released identity-lifecycle chart the upgrade arm starts from (empty: the env block)"
+        default: ""
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
+    paths:
+      - hack/e2e-accountinvitation-flow.sh
+      - hack/e2e-proxy.py
+      - hack/e2e-browse.js
+      - hack/audit-lines.sh
+      - hack/values-for-schema.sh
+      - .github/workflows/e2e-accountinvitation-flow.yaml
+      - internal/**
+      - apis/**
+      - main.go
+      - Dockerfile
+      - go.mod
+      - go.sum
+      - helm/identity-lifecycle/**
+      - helm/identity-lifecycle-crds/**
+  push:
+    branches:
+      - main
+    paths:
+      - hack/e2e-accountinvitation-flow.sh
+      - hack/e2e-proxy.py
+      - hack/e2e-browse.js
+      - .github/workflows/e2e-accountinvitation-flow.yaml
+      - internal/**
+      - apis/**
+      - helm/identity-lifecycle/**
+      - helm/identity-lifecycle-crds/**
+  schedule:
+    - cron: "23 2 * * *"
+
+permissions:
+  contents: read
+
+# One round per branch: a newer push cancels the round before it. A label other than e2e-full does nothing, and must not cancel a round that is
+# running either: concurrency is decided before any job's "if", so such an event is put in a group of its own (its run id), where nothing runs and nothing
+# is cancelled.
+concurrency:
+  group: e2e-accountinvitation-flow-${{ github.ref }}-${{ (github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'e2e-full') && github.run_id || 'round' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # The versions (see above). The Keycloak, Mailpit, proxy and browser images, Kyverno and the tools have their own defaults in the script,
+  # all pinned there.
+  KOG_VERSION: "0.29.0"
+  OASGEN_VERSION: "1.18.0"
+  SNOWPLOW_VERSION: "1.12.96"
+  AUTHN_VERSION: "0.81.0"
+  AUTHN_VERSION_RESERVATION: "0.83.0"     # the first authn that tells a reservation from a first sign-in is 0.82.0
+  REALM_CHART_VERSION: "0.26.0"
+  UPGRADE_FROM: "0.19.0"                  # the published release the upgrade arm starts from (pinned, not "the last one")
+  HELM_VERSION: "v3.19.0"
+  KIND_VERSION: "v0.33.0"
+  KUBECTL_VERSION: "v1.36.8"
+  YQ_VERSION: "v4.55.1"
+  NODE_IMAGE: "kindest/node:v1.36.4"
+
+jobs:
+  plan:
+    name: which arms
+    # A pull request runs when it is ready for review, or, as a draft, when it carries the label e2e-full. Adding any other label starts nothing.
+    if: >-
+      github.event_name != 'pull_request' ||
+      ((github.event.action != 'labeled' || github.event.label.name == 'e2e-full') &&
+       (!github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'e2e-full')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_ARM: ${{ inputs.arm }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
+        run: |
+          set -euo pipefail
+          # The table: one line per arm. min_pass is the floor (see the top of this file), timeout the job's limit in minutes.
+          table='[
+            {"arm":"core",         "min_pass":194, "timeout":45},
+            {"arm":"failures",     "min_pass":583, "timeout":150},
+            {"arm":"browser",      "min_pass":128, "timeout":30},
+            {"arm":"browser-totp", "min_pass":123, "timeout":30},
+            {"arm":"reservation",  "min_pass":123, "timeout":40},
+            {"arm":"upgrade-off",  "min_pass":287, "timeout":60}
+          ]'
+          arms=core
+          case "$EVENT" in
+            schedule) arms=all;;
+            workflow_dispatch) arms=${INPUT_ARM:-all};;
+            pull_request)
+              changed=$(git diff --name-only "$BASE_SHA" HEAD)
+              echo "changed files:"; echo "$changed"
+              if grep -qE '^(internal/controllers/accountinvitation/|apis/accountinvitation/|helm/identity-lifecycle/templates/accountinvitation|hack/e2e-accountinvitation-flow\.sh|hack/e2e-browse\.js|hack/e2e-proxy\.py|\.github/workflows/e2e-accountinvitation-flow\.yaml)' <<<"$changed"; then
+                arms="$arms browser browser-totp reservation"
+              fi
+              if grep -qE '^(internal/controllers/accountinvitation/|apis/accountinvitation/|internal/provisioning/)' <<<"$changed"; then
+                arms="$arms failures"
+              fi
+              if grep -qE '^(helm/|hack/e2e-accountinvitation-flow\.sh|\.github/workflows/e2e-accountinvitation-flow\.yaml)' <<<"$changed"; then
+                arms="$arms upgrade-off"
+              fi
+              if jq -e 'index("e2e-full")' <<<"$LABELS" >/dev/null; then arms=all; fi;;
+          esac
+          if [ "$arms" = all ]; then arms=$(jq -r 'map(.arm) | join(" ")' <<<"$table"); fi
+          matrix=$(jq -c --arg a "$arms" '{include: [.[] | select(.arm as $x | ($a | split(" ") | index($x)) != null)]}' <<<"$table")
+          # an arm that is asked for and not in the table is an error, never an empty run
+          for a in $arms; do jq -e --arg a "$a" 'any(.[]; .arm == $a)' <<<"$table" >/dev/null || { echo "::error::unknown arm $a"; exit 1; }; done
+          [ "$(jq '.include | length' <<<"$matrix")" -ge 1 ] || { echo "::error::no arm selected"; exit 1; }
+          echo "arms: $arms"
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  e2e:
+    name: ${{ matrix.arm }}
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: versions (an input of a manual run overrides the env block)
+        env:
+          I_KOG: ${{ inputs.kog_version }}
+          I_OASGEN: ${{ inputs.oasgen_version }}
+          I_SNOWPLOW: ${{ inputs.snowplow_version }}
+          I_AUTHN: ${{ inputs.authn_version }}
+          I_AUTHN_RES: ${{ inputs.authn_version_reservation }}
+          I_REALM: ${{ inputs.realm_chart_version }}
+          I_FROM: ${{ inputs.upgrade_from }}
+        run: |
+          {
+            echo "KOG_VERSION=${I_KOG:-$KOG_VERSION}"
+            echo "OASGEN_VERSION=${I_OASGEN:-$OASGEN_VERSION}"
+            echo "SNOWPLOW_VERSION=${I_SNOWPLOW:-$SNOWPLOW_VERSION}"
+            echo "AUTHN_VERSION=${I_AUTHN:-$AUTHN_VERSION}"
+            echo "AUTHN_VERSION_RESERVATION=${I_AUTHN_RES:-$AUTHN_VERSION_RESERVATION}"
+            echo "REALM_CHART_VERSION=${I_REALM:-$REALM_CHART_VERSION}"
+            echo "UPGRADE_FROM=${I_FROM:-$UPGRADE_FROM}"
+          } >> "$GITHUB_ENV"
+          # Downloads (and only downloads) are tried up to four times; a check never is.
+          cat > "$RUNNER_TEMP/net.sh" <<'NEOF'
+          net() { local i; for i in 1 2 3 4; do "$@" && return 0; echo "download try $i failed: $1 $2 $3" >&2; sleep 20; done; return 1; }
+          NEOF
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: ${{ env.HELM_VERSION }}
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          install_only: true
+          version: ${{ env.KIND_VERSION }}
+      - name: tools (kubectl and yq pinned; jq, openssl, curl, python3 with PyYAML and node come with the runner, and are checked)
+        run: |
+          set -euo pipefail
+          . "$RUNNER_TEMP/net.sh"
+          A=$(dpkg --print-architecture)
+          net curl -fsSL "https://dl.k8s.io/release/$KUBECTL_VERSION/bin/linux/$A/kubectl" -o "$RUNNER_TEMP/kubectl"
+          net curl -fsSL "https://github.com/mikefarah/yq/releases/download/$YQ_VERSION/yq_linux_$A" -o "$RUNNER_TEMP/yq"
+          sudo install -m 0755 "$RUNNER_TEMP/kubectl" /usr/local/bin/kubectl
+          sudo install -m 0755 "$RUNNER_TEMP/yq" /usr/local/bin/yq
+          for t in jq openssl curl python3 node docker; do command -v "$t" >/dev/null || { echo "::error::$t is not on this runner"; exit 1; }; done
+          python3 -I -c 'import yaml'
+          kubectl version --client | head -1; kind version; helm version --short; yq --version; node --version; jq --version
+      - name: build the controller image from this tree
+        run: docker build -t identity-lifecycle:e2e .
+      - name: inputs (the realm chart's renders, authn's charts and digest, the released chart; all pulled anonymously)
+        run: |
+          set -euo pipefail
+          . "$RUNNER_TEMP/net.sh"
+          IN="$RUNNER_TEMP/in"; mkdir -p "$IN/authn"
+          AV=$AUTHN_VERSION; [ "${{ matrix.arm }}" != reservation ] || AV=$AUTHN_VERSION_RESERVATION
+          echo "AV=$AV" >> "$GITHUB_ENV"
+          net helm pull oci://ghcr.io/krateo-blueprints/charts/krateo-keycloak-realm --version "$REALM_CHART_VERSION" --destination "$IN"
+          R="$IN/krateo-keycloak-realm-$REALM_CHART_VERSION.tgz"
+          API=(--api-versions oidc.authn.krateo.io/v1alpha1/OIDCConfig
+               --api-versions keycloak.ogen.krateo.io/v1alpha1/KeycloakUserGroupMembershipConfiguration
+               --api-versions keycloak.ogen.krateo.io/v1alpha1/KeycloakClientDefaultClientScopeConfiguration)
+          # 1. the plain realm
+          helm template r "$R" -n krateo-system "${API[@]}" \
+            --set realm.emailTheme=krateo \
+            --set identityLifecycle.enabled=true --set ideClient.enabled=true \
+            --set mcp.audience=https://portal.example.com/mcp \
+            --set 'parentClient.redirectUris={https://portal.example.com/*}' \
+            --set oidcConfig.keycloakUrl=https://keycloak.example.com > "$IN/realm.yaml"
+          # 2. the realm with the chart's step-up ladder (the code of the app is asked at a step-up, acr_values=gold)
+          cat > "$IN/stepup-values.yaml" <<'YEOF'
+          realm:
+            emailTheme: krateo
+            attributes:
+              acr.loa.map: '{"silver":1,"gold":2}'
+          identityLifecycle: {enabled: true}
+          ideClient: {enabled: true}
+          mcp: {audience: "https://portal.example.com/mcp"}
+          parentClient: {redirectUris: ["https://portal.example.com/*"]}
+          oidcConfig:
+            keycloakUrl: https://keycloak.example.com
+            stepUp: {acrValues: [gold]}
+          stepUpLadder: {enabled: true}
+          YEOF
+          helm template r "$R" -n krateo-system "${API[@]}" \
+            --api-versions keycloak.ogen.krateo.io/v1alpha1/KeycloakClientFlowBindingConfiguration \
+            -f "$IN/stepup-values.yaml" > "$IN/realm-stepup.yaml"
+          # 3. a hardened realm (password policy, brute-force limits, session limits, the realm's own flow with levels, the reset flow), with
+          #    and without the realm's own flow: core and the browser arms use it
+          cat > "$IN/hard-values.yaml" <<'YEOF'
+          realm:
+            emailTheme: krateo
+            attributes:
+              acr.loa.map: '{"silver":1,"gold":2}'
+            passwordPolicy: {minLength: 12, notUsername: true, notEmail: true, history: 5, expireDays: 90}
+            bruteForce: {enabled: true, failureFactor: 5, waitIncrementSeconds: 900, maxFailureWaitSeconds: 43200, permanentLockout: false}
+            sessions: {accessTokenLifespan: 300, ssoSessionIdleTimeout: 1800, ssoSessionMaxLifespan: 3600}
+          identityLifecycle: {enabled: true}
+          ideClient: {enabled: true}
+          mcp: {audience: "https://portal.example.com/mcp"}
+          parentClient: {redirectUris: ["https://portal.example.com/*"]}
+          oidcConfig:
+            keycloakUrl: https://keycloak.example.com
+            allowedGroups: [tenants]
+            stepUp: {acrValues: [gold], maxAge: 5m, ttl: 15m}
+          stepUpLadder: {enabled: true, realmFlow: true}
+          resetCredentials: {disableOtpReset: true, forceLogin: true}
+          YEOF
+          for rf in true false; do
+            helm template r "$R" -n krateo-system "${API[@]}" \
+              --api-versions keycloak.ogen.krateo.io/v1alpha1/KeycloakClientFlowBindingConfiguration \
+              --api-versions keycloak.ogen.krateo.io/v1alpha1/KeycloakRealmFlowBindingConfiguration \
+              -f "$IN/hard-values.yaml" --set stepUpLadder.realmFlow=$rf > "$IN/realm-hard-$rf.yaml"
+          done
+          cp "$IN/realm-hard-true.yaml" "$IN/realm-hard.yaml"
+          # 4. authn's charts and image, and the released identity-lifecycle chart the upgrade arm starts from
+          net helm pull oci://ghcr.io/krateo-platformops/charts/authn --version "$AV" --destination "$IN/authn"
+          net helm pull oci://ghcr.io/krateo-platformops/charts/authn-crds --version "$AV" --destination "$IN/authn"
+          net helm pull oci://ghcr.io/krateo-platformops/charts/identity-lifecycle --version "$UPGRADE_FROM" --untar --untardir "$IN/released"
+          mv "$IN/authn/authn-$AV.tgz" "$IN/authn/authn.tgz"
+          mv "$IN/authn/authn-crds-$AV.tgz" "$IN/authn/authn-crds.tgz"
+          net docker pull -q "ghcr.io/krateo-platformops/authn:$AV" >/dev/null
+          echo "AUTHN_IMAGE_DIGEST=$(docker inspect --format '{{index .RepoDigests 0}}' "ghcr.io/krateo-platformops/authn:$AV" | sed 's/.*@//')" >> "$GITHUB_ENV"
+      - name: render check (no cluster; every input is required here, a missing one fails)
+        run: |
+          IN="$RUNNER_TEMP/in"
+          AUTHN_VERSION="$AV" RENDER_REQUIRE_INPUTS=1 REALM_RENDERED="$IN/realm.yaml" REALM_STEPUP_RENDERED="$IN/realm-stepup.yaml" \
+            REALM_HARD_RENDERED="$IN/realm-hard.yaml" RELEASED_CHART_DIR="$IN/released/identity-lifecycle" RENDER_ONLY=1 \
+            bash hack/e2e-accountinvitation-flow.sh
+      - name: e2e
+        run: |
+          set -euo pipefail
+          . "$RUNNER_TEMP/net.sh"
+          IN="$RUNNER_TEMP/in"
+          export KUBECONFIG="$RUNNER_TEMP/kind.kubeconfig" ARM=${{ matrix.arm }}
+          net docker pull -q "$NODE_IMAGE" >/dev/null
+          kind create cluster --name e2e --image "$NODE_IMAGE" --kubeconfig "$KUBECONFIG" --wait 180s
+          kind load docker-image identity-lifecycle:e2e --name e2e
+          IMAGE_ID=$(docker inspect --format '{{.Id}}' identity-lifecycle:e2e)
+          export IMAGE=identity-lifecycle:e2e IMAGE_ID
+          if [ "$ARM" = upgrade-off ]; then
+            # the release the arm starts from runs its published image; it is pulled anonymously and loaded like the one built here
+            REL_IMG=$(python3 -I -c 'import sys,yaml; v=yaml.safe_load(open(sys.argv[1]+"/values.yaml")); c=yaml.safe_load(open(sys.argv[1]+"/Chart.yaml")); i=v["image"]; print("%s:%s" % (i["repository"], i.get("tag") or c["appVersion"]))' "$IN/released/identity-lifecycle")
+            net docker pull -q "$REL_IMG" >/dev/null
+            kind load docker-image "$REL_IMG" --name e2e || echo "kind load of the released image failed: the node pulls it itself"
+          fi
+          REALM_FILE="$IN/realm.yaml"
+          # the hardened realm (with the realm's own flow) for core and the browser arms
+          case "$ARM" in core|browser|browser-totp) REALM_FILE="$IN/realm-hard.yaml"; export REALM_FLOW=1;; esac
+          export AUTHN_VERSION="$AV"
+          TESTED_COMMIT=${{ github.sha }} EXPECT_CONTEXT=kind-e2e REALM_RENDERED="$REALM_FILE" AUTHN_CHARTS="$IN/authn" \
+            bash hack/e2e-accountinvitation-flow.sh 2>&1 | tee "$RUNNER_TEMP/e2e.log"
+          exit "${PIPESTATUS[0]}"
+      - name: the arm ran, passed, skipped nothing, ran on its realm, and reached its floor
+        if: always()
+        run: |
+          set -u
+          log="$RUNNER_TEMP/e2e.log"
+          grep -E '^(FAIL|SKIPPED|ALL PASS|[0-9]+ FAILED|SUMMARY)' "$log" || true
+          # the verdict is the script's own function (tested by its render check, on summary lines of real runs)
+          LOG_CHECK="$log" CHECK_ARM=${{ matrix.arm }} CHECK_FLOOR=${{ matrix.min_pass }} bash hack/e2e-accountinvitation-flow.sh
+      - name: what is kept (only the run's own output, after it was searched for secrets)
+        if: always()
+        run: |
+          set -u
+          log="$RUNNER_TEMP/e2e.log"; keep="$RUNNER_TEMP/keep"; mkdir -p "$keep"
+          [ -f "$log" ] || { echo "no log"; exit 0; }
+          # The script's output carries no link, token, password or address by design, and its last step searches for them; this looks once more
+          # for the shapes of what must never be kept, and keeps nothing when one is found.
+          if grep -qiE 'eyJ[A-Za-z0-9_-]{10,}|action-token|password=|bearer [A-Za-z0-9._-]{12,}|refresh_token|client_secret' "$log"; then
+            echo "::warning::the log has a secret-looking value; it is not kept"
+          else
+            cp "$log" "$keep/e2e.log"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: e2e-accountinvitation-${{ matrix.arm }}
+          path: ${{ runner.temp }}/keep
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: delete the cluster
+        if: always()
+        run: kind delete cluster --name e2e --kubeconfig "$RUNNER_TEMP/kind.kubeconfig"
