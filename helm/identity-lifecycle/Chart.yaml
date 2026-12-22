@@ -23,12 +23,14 @@ home: https://github.com/krateo-platformops/identity-lifecycle
 sources:
   - https://github.com/krateo-platformops/identity-lifecycle
 annotations:
-  # keycloak-config-kog >= 0.23.0: groupMemberships (on by default since 0.12.0) writes every membership through the
+  # keycloak-config-kog >= 0.29.0: groupMemberships (on by default since 0.12.0) writes every membership through the
   # KeycloakUserGroupMembership kind, first served by 0.23.0. Where the kind is not served the GroupMembership controller waits (and says
   # so in its log) and no user joins or leaves a group. The AccessRequest join and the adoption of existing join-group members use the same
-  # kind, so nothing needs more; the namespace admission policy it must pass came in 0.22.0, which 0.23.0 includes. (The agent client
+  # kind, so nothing needs more; the namespace admission policy it must pass came in 0.22.0, which 0.23.0 includes. 0.29.0 is the first
+  # release whose kind has spec.expectedUserId, which every access request sets: without it a new membership waits with an error
+  # that says so (upgrade the provider first, then identity-lifecycle). (The agent client
   # requests, off by default, need >= 0.17.0, which is lower.)
-  krateo.io/requires-keycloak-config-kog: ">= 0.23.0"
+  krateo.io/requires-keycloak-config-kog: ">= 0.29.0"
   # core-provider >= 2.13.172 renders the chart with this file (relative to the chart root, as `helm template -f`) to record its
   # images, since the chart's defaults alone are refused (groupMemberships.kog.configurationRef has no default). Packaged, so it
   # must stay out of .helmignore. Checked by hack/check-render-values.py.

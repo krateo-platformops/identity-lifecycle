@@ -108,6 +108,8 @@ func (e *external) newMembership(cr *accessrequestv1alpha1.AccessRequest) *group
 		Username:         cr.Spec.Username,
 		Group:            e.opts.Group,
 		IdentityProvider: groupmembershipv1alpha1.GroupMembershipIdentityProvider{Realm: e.opts.KeycloakRealm},
+		// The account this request made: a name that later belongs to somebody else is never joined.
+		ExpectedUserID: cr.Status.KeycloakUserID,
 	})
 	gm.Annotations[AnnotationAccessRequest] = cr.Name
 	return gm
