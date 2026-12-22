@@ -160,3 +160,50 @@ tests:
     asserts:
       - hasDocuments:
           count: 0
+
+  - it: opens the metrics port only to a named scraper
+    set:
+      accessRequest:
+        intake:
+          networkPolicy:
+            metrics:
+              enabled: true
+              namespace: monitoring
+              podLabels:
+                app.kubernetes.io/name: prometheus
+    asserts:
+      - lengthEqual:
+          path: spec.ingress
+          count: 2
+        documentSelector: {path: kind, value: NetworkPolicy}
+      - equal:
+          path: spec.ingress[0].ports
+          value:
+            - protocol: TCP
+              port: http
+        documentSelector: {path: kind, value: NetworkPolicy}
+      - equal:
+          path: spec.ingress[1]
+          value:
+            from:
+              - namespaceSelector:
+                  matchLabels:
+                    kubernetes.io/metadata.name: monitoring
+                podSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: prometheus
+            ports:
+              - protocol: TCP
+                port: metrics
+        documentSelector: {path: kind, value: NetworkPolicy}
+
+  - it: refuses the metrics peer without labels
+    set:
+      accessRequest:
+        intake:
+          networkPolicy:
+            metrics:
+              enabled: true
+    asserts:
+      - failedTemplate:
+          errorPattern: accessRequest.intake.networkPolicy.metrics.podLabels is required
