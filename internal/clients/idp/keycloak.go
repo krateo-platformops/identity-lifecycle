@@ -139,7 +139,7 @@ func (k *Keycloak) setEnabled(ctx context.Context, username string, enabled bool
 	defer res.Body.Close()
 	w.Status = res.StatusCode
 	if res.StatusCode >= 300 {
-		return w, fmt.Errorf("keycloak: %s user %q: unexpected status %s", verb, username, res.Status)
+		return w, fmt.Errorf("keycloak: %s user %q: %w", verb, username, unexpectedStatus(res.StatusCode))
 	}
 	return w, nil
 }
@@ -174,7 +174,7 @@ func (k *Keycloak) Logout(ctx context.Context, username string) (Write, error) {
 	defer res.Body.Close()
 	w.Status = res.StatusCode
 	if res.StatusCode >= 300 {
-		return w, fmt.Errorf("keycloak: logout user %q: unexpected status %s", username, res.Status)
+		return w, fmt.Errorf("keycloak: logout user %q: %w", username, unexpectedStatus(res.StatusCode))
 	}
 	return w, nil
 }
@@ -229,7 +229,7 @@ func (k *Keycloak) lookupUser(ctx context.Context, tok, username string) (*keycl
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("keycloak: lookup user %q: unexpected status %s", username, res.Status)
+		return nil, fmt.Errorf("keycloak: lookup user %q: %w", username, unexpectedStatus(res.StatusCode))
 	}
 
 	all := []keycloakUser{}

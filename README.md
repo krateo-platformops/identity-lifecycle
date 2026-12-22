@@ -1448,6 +1448,21 @@ registration, labels it and sets the request as its owner, and patches only a CR
 reference (a CR of the same name it did not create is ignored). Deciders cannot touch the CR at all: their one
 write is the decision of a request, which Kyverno attributes.
 
+## Keycloak 26.8.2 and later: the client needs `kc-admin-api`
+
+From 26.8.2 on Keycloak's Admin REST API accepts a token only if it was issued for that API. Every client identity-lifecycle
+uses at Keycloak therefore needs the built-in client scope **`kc-admin-api`** as a **default** client scope:
+`accessRequest.keycloak`, `agentRegistrationCleanup.keycloak`, `spec.identityProvider` of a `UserLifecycle` or a
+`GroupMembership`.
+
+- **Do it right after updating Keycloak.** The update creates the scope in every realm, but assigns it only to Keycloak's own
+  clients. Older versions don't have it.
+- **An optional scope is not enough.** Keycloak's notes allow it, but identity-lifecycle asks for its token without naming a
+  scope, so an optional one is not in it.
+- **How it shows:** the token is issued, and then every admin call answers **401**. A missing role answers 403. The error in
+  the log and in the conditions names the scope.
+- `krateo-keycloak-realm` from 0.19.0 on sets it (`identityLifecycle.extraDefaultClientScopes`).
+
 ## Install
 
 ```sh

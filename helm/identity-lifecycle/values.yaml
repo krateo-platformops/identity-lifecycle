@@ -173,6 +173,8 @@ accessRequest:
   # Keycloak admin API (a client with realm-management manage-users). Never read from a
   # request: requests come from a public intake. The client secret is a Secret in the release
   # namespace, MOUNTED into the controller: the controller reads no Secret through the API.
+  # From Keycloak 26.8.2 on the client also needs `kc-admin-api` among its DEFAULT client scopes, or
+  # every call answers 401 (README, "Keycloak 26.8.2 and later"). krateo-keycloak-realm >= 0.19.0 sets it.
   keycloak:
     url: ""
     realm: ""
