@@ -8,7 +8,7 @@ metadata:
   annotations:
     access.krateo.io/invited-by: grace
   finalizers:
-    - finalizer.managedresource.krateo.io
+    - identity.krateo.io/account-invitation
 spec:
   username: ada
   email: ada@example.com
@@ -26,5 +26,5 @@ status:
     - type: Ready
       status: "False"
       reason: MailFailed
-      message: the identity provider did not accept the mail; it is tried again
+      message: the identity provider did not accept the mail (http_500, attempt 3); it is tried again
       lastTransitionTime: "2026-12-22T09:00:12Z"

@@ -1,0 +1,29 @@
+# The group went away after the account was created. Looked for again at status.nextAttemptAt.
+apiVersion: identity.krateo.io/v1alpha1
+kind: AccountInvitation
+metadata:
+  name: ada
+  namespace: krateo-access-requests
+  creationTimestamp: "2026-12-22T09:00:00Z"
+  annotations:
+    access.krateo.io/invited-by: grace
+  finalizers:
+    - identity.krateo.io/account-invitation
+spec:
+  username: ada
+  email: ada@example.com
+  firstName: Ada
+  lastName: Example
+  groups:
+    - /team-a
+status:
+  phase: Creating
+  invitedBy: grace
+  keycloakUserId: 6f1c1f0e-3f0b-4c55-9a0e-5b8f0f0a1b2c
+  nextAttemptAt: "2026-12-22T09:01:12Z"
+  conditions:
+    - type: Ready
+      status: "False"
+      reason: GroupNotFound
+      message: group /team-a does not exist any more; no mail is sent until it does
+      lastTransitionTime: "2026-12-22T09:00:12Z"

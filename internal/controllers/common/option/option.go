@@ -57,6 +57,11 @@ type SetupOptions struct {
 	// off (the default: its CRD may not be installed).
 	AccessRequest *AccessRequestOptions
 
+	// AccountInvitation configures the AccountInvitation controller; nil leaves it off
+	// (the default). It uses AccessRequest's namespace, Keycloak client, authn and mail
+	// settings, so it needs AccessRequest.
+	AccountInvitation *AccountInvitationOptions
+
 	// AgentRegistrationCleanup turns the AgentRegistrationCleanup controller
 	// on; off by default (its CRD may not be installed).
 	AgentRegistrationCleanup bool
@@ -70,6 +75,15 @@ type SetupOptions struct {
 	// off (it is not configured: the controller logs why and reconciles
 	// nothing).
 	GroupMembership *GroupMembershipOptions
+}
+
+// AccountInvitationOptions configure the AccountInvitation controller.
+type AccountInvitationOptions struct {
+	// AllowedGroups a person may be invited into, as full paths; each covers those below.
+	AllowedGroups []string
+	// ProtectedGroups nobody is invited into, the administrators' groups included: a path
+	// with a slash in front, or a name that protects every path it is part of.
+	ProtectedGroups []string
 }
 
 // GroupMembershipOptions configure the GroupMembership controller: it creates
@@ -150,6 +164,10 @@ type AccessRequestOptions struct {
 
 	// EmailLifespan is how long the set-password link is valid.
 	EmailLifespan time.Duration
+	// EmailActions are the required actions the set-password email asks for, in this order: the
+	// CHECKED list, the default (VERIFY_EMAIL, UPDATE_PASSWORD) already filled in by OptionsFromEnv, which refuses an
+	// invalid one (see provisioning.MailActions). The invitation mail reads the same field.
+	EmailActions []string
 	// EmailClientID and EmailRedirectURI, when set, are where the link lands
 	// once the actions are done.
 	EmailClientID    string

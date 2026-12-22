@@ -721,7 +721,9 @@ ones before it):
    `GroupMembershipPending` (a Warning event after 5 minutes); a `GroupMembership` of that name asking for another
    membership is `GroupMembershipConflict`, never overwritten.
 3. **The set-password email**: `PUT .../users/{id}/execute-actions-email` with
-   `["VERIFY_EMAIL","UPDATE_PASSWORD"]` and the link lifespan (`accessRequest.email.lifespan`,
+   `["VERIFY_EMAIL","UPDATE_PASSWORD"]` (a list per installation, `accessRequest.email.actions`: a closed list
+   of VERIFY_EMAIL, UPDATE_PASSWORD and CONFIGURE_TOTP, which also makes the person set up an authenticator app in the
+   same visit; each once, UPDATE_PASSWORD always) and the link lifespan (`accessRequest.email.lifespan`,
    72h); `status.emailQueuedAt` is set only on Keycloak's `204` (phase `EmailQueued`: Keycloak
    accepted the email for sending, which is not delivery).
 
@@ -1160,10 +1162,6 @@ See [examples/accessrequest.yaml](examples/accessrequest.yaml).
 
 ## Invitations (an administrator invites a person)
 
-> **The controller for this kind is not in this release.** With `accountInvitation.enabled` an invitation is
-> admitted or refused by the rules below, and then nothing happens: it stays without a status. No account is
-> created and no mail is sent.
-
 An `AccountInvitation` (`accountinvitations.identity.krateo.io`, namespaced, in `accessRequest.namespace`) names a
 person and the groups they join. The person sets their own password from a mail; no password passes through the object.
 Example: [examples/account-invitation/invite.yaml](examples/account-invitation/invite.yaml); one object per state, for tests of a page: [examples/account-invitation/states](examples/account-invitation/states).
@@ -1186,8 +1184,56 @@ accountInvitation:
 - The whole `spec` is immutable. A wrong invitation is deleted and created again.
 - `email` is in lower case. A second open invitation for the same address is refused (`EmailAlreadyUsed`, naming the open
   one, never the address); open means before the first sign-in, a failed one included. Two created at the same moment can
-  both pass, so the controller has to check again.
+  both pass; the identity provider then refuses the second address, and that invitation fails.
 - `groups` are full paths, at most 20.
+
+### What happens
+
+1. The username is checked: the platform's rules, the identity provider, then authn. Every group must exist.
+2. The account is created, carrying the invitation's UID in the user attribute `krateo-access-request-uid`, the one access
+   requests use. An account that exists already is never taken over.
+3. With `accessRequest.authn.usernameReserve.enabled`, the username is reserved at authn.
+4. The person joins each group through a `GroupMembership`.
+5. The identity provider mails a link to confirm the address and set a password, and, where `accessRequest.email.actions` says so,
+   to set up an authenticator app in the same visit.
+6. The first sign-in ends the invitation.
+
+`status.phase` is `Creating`, `MailSent`, `SignedIn`, `Failed` or `Withdrawn`; the Ready condition says why.
+
+- **`Failed` needs an administrator.** `status.keycloakUserId` is set only when an account exists, and then it is disabled.
+  Without an account the invitation can be deleted and created again at once. The exception: when the identity provider never
+  answered whether it created the account, the deletion takes two minutes, in which the controller looks for it once more.
+- **Whatever does not answer is tried again** at `status.nextAttemptAt`, first after 30 seconds, doubling to 15 minutes. The
+  phase stays `Creating`. Nothing is sent before that time, not even after a restart.
+- **A second mail is possible, a lost one is not:** if the controller stops between sending the mail and storing that, it
+  sends it again.
+- **`access.krateo.io/resend`** sends the mail once more per value, at least a minute after the last one, and not after the
+  first sign-in. One that fails is not repeated by itself.
+
+### Withdrawing, and correcting a mistake
+
+An invitation cannot be changed. To correct one, delete it and create it again; the same username and address can be used.
+
+Deleting an invitation before the first sign-in disables the account, ends its sessions, ends the memberships of this
+invitation, releases the username and then **deletes the account**. The controller asks authn right before it disables
+anything and once more before it deletes: somebody who has signed in keeps the account. Without an answer it waits.
+
+- **"Signed in" means at Krateo.** If other applications use the same realm, the person may have set the password from the
+  mail and used one of those. The controller does not see that.
+- Only an account that carries this invitation's UID is deleted. In a realm that does not keep the user attribute
+  `krateo-access-request-uid`, it is disabled and stays.
+- An account that was renamed at the identity provider is never deleted, only disabled, and only if nobody signed in under
+  either name.
+- **Don't rename an account before its first sign-in:** the controller looks for the sign-in under the invitation's username only,
+  so the invitation would stay `MailSent`. Withdraw it and invite again under the right name.
+- If the person signs in while the invitation is being withdrawn, the account stays, disabled.
+- If the controller never learned whether the account was created, it looks once more two minutes after the deletion before it
+  lets go.
+
+Deleting an invitation after the first sign-in changes nothing.
+
+If `accessRequest.authn.usernameReserve.enabled` is switched off while invitations are open, withdrawing one no longer
+releases the username that was reserved for it. Withdraw them first, or release those names at authn by hand.
 
 ### Who may do what
 
@@ -1196,6 +1242,9 @@ accountInvitation:
 | `accessRequest.deciders` | create, read and delete invitations; set `access.krateo.io/resend`; read the ConfigMap `identity-lifecycle-invitation-groups` |
 | the controller | finalizers, labels, annotations; never the stamp, and it never creates an invitation |
 | a ServiceAccount | delete, if RBAC allows it (the namespace controller and the garbage collector must be able to) |
+
+The controller's rights on invitations are a `ClusterRole`, not a `Role` in their namespace: deleting the namespace would take
+the `Role` away first, and the controller could not take its finalizer off any more.
 
 A Kyverno policy enforces this whatever RBAC grants, for cluster administrators too. It stamps
 `access.krateo.io/invited-by` with the user who creates the invitation, overwriting what the object says; the stamp

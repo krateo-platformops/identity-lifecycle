@@ -21,6 +21,7 @@ import (
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm/hubspot"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp/idptest"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
+	"github.com/krateo-platformops/identity-lifecycle/internal/provisioning"
 	plumbingevent "github.com/krateo-platformops/plumbing/kubeutil/event"
 	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
 	"github.com/krateo-platformops/provider-runtime/pkg/logging"
@@ -376,6 +377,7 @@ func newHarness(t *testing.T, cr *accessrequestv1alpha1.AccessRequest, objs []cl
 
 	h.hsTokenFile = write("hubspot-token", hubspotToken)
 	o := option.AccessRequestOptions{
+		EmailActions:       provisioning.DefaultMailActions,
 		KeycloakBaseURL:    fk.URL(),
 		KeycloakRealm:      idptest.Realm,
 		KeycloakClient:     idptest.ClientID,

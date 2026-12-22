@@ -176,13 +176,14 @@ func TestExamples(t *testing.T) {
 		}
 		ready := inv.GetCondition(prv1.TypeReady)
 		phases[inv.Status.Phase], reasons[ready.Reason] = true, true
-		retried := slices.Contains([]prv1.ConditionReason{v1alpha1.ReasonMailFailed, v1alpha1.ReasonNameCheckUnavailable}, ready.Reason)
+		retried := inv.Status.Phase == v1alpha1.PhaseCreating && slices.Contains([]prv1.ConditionReason{v1alpha1.ReasonMailFailed,
+			v1alpha1.ReasonNameCheckUnavailable, v1alpha1.ReasonIdentityProviderUnavailable, v1alpha1.ReasonNameReservationRefused, v1alpha1.ReasonGroupNotFound}, ready.Reason)
 		if retried != (inv.Status.NextAttemptAt != nil) {
 			t.Errorf("%s: a next attempt goes with a step that is tried again, and only with that", filepath.Base(f))
 		}
 		// The finalizer is set right before the account is created: without an account, a failed
-		// invitation can be deleted and replaced at once.
-		if (len(inv.Finalizers) > 0) != (inv.Status.KeycloakUserID != "") {
+		// invitation can be deleted and replaced at once. A deletion under way has it.
+		if (len(inv.Finalizers) > 0) != (inv.Status.KeycloakUserID != "" || inv.DeletionTimestamp != nil) {
 			t.Errorf("%s: a finalizer goes with an account, and only with that", filepath.Base(f))
 		}
 	}
@@ -193,7 +194,7 @@ func TestExamples(t *testing.T) {
 	}
 	for _, r := range []prv1.ConditionReason{v1alpha1.ReasonNotAttributed, v1alpha1.ReasonUsernameTaken, v1alpha1.ReasonInvalidUsername,
 		v1alpha1.ReasonEmailAlreadyUsed, v1alpha1.ReasonGroupNotFound, v1alpha1.ReasonGroupNotAllowed, v1alpha1.ReasonMailFailed,
-		v1alpha1.ReasonNameCheckUnavailable} {
+		v1alpha1.ReasonNameCheckUnavailable, v1alpha1.ReasonIdentityProviderUnavailable, v1alpha1.ReasonNameReservationRefused} {
 		if !reasons[r] {
 			t.Errorf("no example with reason %s", r)
 		}

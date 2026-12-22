@@ -93,6 +93,10 @@ func (in *AccountInvitationSpec) DeepCopy() *AccountInvitationSpec {
 func (in *AccountInvitationStatus) DeepCopyInto(out *AccountInvitationStatus) {
 	*out = *in
 	in.ConditionedStatus.DeepCopyInto(&out.ConditionedStatus)
+	if in.UsernameReservedAt != nil {
+		in, out := &in.UsernameReservedAt, &out.UsernameReservedAt
+		*out = (*in).DeepCopy()
+	}
 	if in.MailSentAt != nil {
 		in, out := &in.MailSentAt, &out.MailSentAt
 		*out = (*in).DeepCopy()

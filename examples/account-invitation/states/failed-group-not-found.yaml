@@ -1,4 +1,4 @@
-# Needs an administrator: the group is allowed but does not exist in the realm.
+# Needs an administrator: the group is allowed but does not exist in the realm. Found before an account was created.
 apiVersion: identity.krateo.io/v1alpha1
 kind: AccountInvitation
 metadata:
@@ -7,8 +7,6 @@ metadata:
   creationTimestamp: "2026-12-22T09:00:00Z"
   annotations:
     access.krateo.io/invited-by: grace
-  finalizers:
-    - finalizer.managedresource.krateo.io
 spec:
   username: ada
   email: ada@example.com
@@ -19,10 +17,9 @@ spec:
 status:
   phase: Failed
   invitedBy: grace
-  keycloakUserId: 6f1c1f0e-3f0b-4c55-9a0e-5b8f0f0a1b2c
   conditions:
     - type: Ready
       status: "False"
       reason: GroupNotFound
-      message: "group /team-a/missing does not exist; no mail was sent"
+      message: group /team-a/missing does not exist; no account was created
       lastTransitionTime: "2026-12-22T09:00:02Z"

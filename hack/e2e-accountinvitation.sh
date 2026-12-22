@@ -144,7 +144,7 @@ kubectl -n "$NS" delete accountinvitation probe --ignore-not-found >/dev/null 2>
 # =====================================================================================
 step "2. who may invite, and the stamp"
 ok "an administrator invites" invite alice ada "" '["/team-a", "/team-a/backend"]'
-ok "a person listed as a user invites" invite carol cleo
+ok "a person listed as a user invites" invite carol chris
 no "a person without rights is refused by RBAC" 'cannot create resource' invite eve eva
 no "a person with every RBAC right is refused by the policy" 'only a member of the decider groups' invite mallory max
 no "a service account is refused" 'only a member of the decider groups' invite robot rob
@@ -208,7 +208,7 @@ ok "the controller removes its finalizer" finalizers controller ada '[]'
 waitFor 15 gone ada && pass "the invitation is gone" || fail "ada is still there"
 ok "the same username and address can be invited again" invite alice ada
 no "somebody without rights deletes" 'cannot delete resource' as eve delete accountinvitation ada
-ok "a service account with the right deletes" as robot delete accountinvitation cleo
+ok "a service account with the right deletes" as robot delete accountinvitation chris
 ok "a foreground deletion" as alice delete accountinvitation fred --cascade=foreground --timeout=60s
 gone fred && pass "ends: the garbage collector may remove its own finalizer" || fail "fred is stuck: $(kubectl -n "$NS" get accountinvitation fred -o jsonpath='{.metadata.finalizers}')"
 ok "after the first sign-in" as controller patch accountinvitation ada --subresource status --type merge -p '{"status":{"phase":"SignedIn"}}'
