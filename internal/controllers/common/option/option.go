@@ -57,6 +57,11 @@ type SetupOptions struct {
 	// off (the default: its CRD may not be installed).
 	AccessRequest *AccessRequestOptions
 
+	// AccountInvitation configures the AccountInvitation controller; nil leaves it off
+	// (the default). It uses AccessRequest's namespace, Keycloak client, authn and mail
+	// settings, so it needs AccessRequest.
+	AccountInvitation *AccountInvitationOptions
+
 	// AgentRegistrationCleanup turns the AgentRegistrationCleanup controller
 	// on; off by default (its CRD may not be installed).
 	AgentRegistrationCleanup bool
@@ -70,6 +75,15 @@ type SetupOptions struct {
 	// off (it is not configured: the controller logs why and reconciles
 	// nothing).
 	GroupMembership *GroupMembershipOptions
+}
+
+// AccountInvitationOptions configure the AccountInvitation controller.
+type AccountInvitationOptions struct {
+	// AllowedGroups a person may be invited into, as full paths; each covers those below.
+	AllowedGroups []string
+	// ProtectedGroups nobody is invited into, the administrators' groups included: a path
+	// with a slash in front, or a name that protects every path it is part of.
+	ProtectedGroups []string
 }
 
 // GroupMembershipOptions configure the GroupMembership controller: it creates

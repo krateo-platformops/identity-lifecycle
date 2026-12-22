@@ -517,8 +517,6 @@ accessRequest:
 # the person sets their own password from a mail. OFF by default. Needs accessRequest.enabled
 # (namespace, deciders and Keycloak settings come from there; the render fails without it), the
 # AccountInvitation CRD from identity-lifecycle-crds and Kyverno >= 1.19 (policies.kyverno.io/v1).
-# THE CONTROLLER THAT ACTS ON AN INVITATION IS NOT IN THIS RELEASE: with the feature on, invitations
-# are admitted and refused by the rules below, and then stay without a status.
 # accessRequest.deciders may create, read, resend and delete invitations; a ServiceAccount never creates one.
 accountInvitation:
   enabled: false

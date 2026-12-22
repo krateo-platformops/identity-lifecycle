@@ -26,6 +26,7 @@ import (
 	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/accessrequest"
+	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/accountinvitation"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/agentclientrequest"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/groupmembership"
@@ -107,10 +108,21 @@ func main() {
 		log.Error(err, "Cannot configure the AgentClientRequest controller")
 		os.Exit(1)
 	}
+	aiOpts, err := accountinvitation.OptionsFromEnv(arOpts)
+	if err != nil {
+		log.Error(err, "Cannot configure the AccountInvitation controller")
+		os.Exit(1)
+	}
 	mopts, err := managerOptions(arOpts, acrOpts, gmOpts.Enabled, *syncPeriod, *leaderElection)
 	if err != nil {
 		log.Error(err, "Cannot build the manager options")
 		os.Exit(1)
+	}
+	if aiOpts != nil {
+		for k, v := range accountinvitation.CacheByObject(arOpts.Namespace) {
+			mopts.Cache.ByObject[k] = v
+		}
+		log.Info("AccountInvitation controller enabled", "namespace", arOpts.Namespace, "allowedGroups", len(aiOpts.AllowedGroups))
 	}
 	if arOpts != nil {
 		log.Info("AccessRequest controller enabled", "namespace", arOpts.Namespace, "group", arOpts.Group, "crm", arOpts.CRM != nil)
@@ -185,6 +197,7 @@ func main() {
 		AuditFlush:         auditFlush,
 		Excluded:           excluded,
 		AccessRequest:      arOpts,
+		AccountInvitation:  aiOpts,
 		AgentClientRequest: acrOpts,
 		GroupMembership:    gmOpts,
 		MeterProvider:      mp,

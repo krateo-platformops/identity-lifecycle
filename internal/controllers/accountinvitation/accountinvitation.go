@@ -218,7 +218,7 @@ func (r *Reconciler) account(ctx context.Context, inv *v1alpha1.AccountInvitatio
 	p := request(inv)
 
 	if err := naming.CheckUsername(inv.Spec.Username); err != nil {
-		return stop(r.fail(ctx, inv, v1alpha1.ReasonInvalidUsername, fmt.Sprintf("the username is refused: %v; no account was created", err)))
+		return stop(r.fail(ctx, inv, v1alpha1.ReasonInvalidUsername, fmt.Sprintf("%v; no account was created", err)))
 	}
 	for _, g := range inv.Spec.Groups {
 		ok, err := r.groups.GroupExists(ctx, g)

@@ -1138,10 +1138,6 @@ See [examples/accessrequest.yaml](examples/accessrequest.yaml).
 
 ## Invitations (an administrator invites a person)
 
-> **The controller for this kind is not in this release.** With `accountInvitation.enabled` an invitation is
-> admitted or refused by the rules below, and then nothing happens: it stays without a status. No account is
-> created and no mail is sent.
-
 An `AccountInvitation` (`accountinvitations.identity.krateo.io`, namespaced, in `accessRequest.namespace`) names a
 person and the groups they join. The person sets their own password from a mail; no password passes through the object.
 Example: [examples/account-invitation/invite.yaml](examples/account-invitation/invite.yaml); one object per state, for tests of a page: [examples/account-invitation/states](examples/account-invitation/states).
@@ -1164,8 +1160,37 @@ accountInvitation:
 - The whole `spec` is immutable. A wrong invitation is deleted and created again.
 - `email` is in lower case. A second open invitation for the same address is refused (`EmailAlreadyUsed`, naming the open
   one, never the address); open means before the first sign-in, a failed one included. Two created at the same moment can
-  both pass, so the controller has to check again.
+  both pass; the identity provider then refuses the second address, and that invitation fails.
 - `groups` are full paths, at most 20.
+
+### What happens
+
+1. The username is checked: the platform's rules, the identity provider, then authn. Every group must exist.
+2. The account is created, carrying the invitation's UID in the user attribute `krateo-access-request-uid`, the one access
+   requests use. An account that exists already is never taken over.
+3. With `accessRequest.authn.usernameReserve.enabled`, the username is reserved at authn.
+4. The person joins each group through a `GroupMembership`.
+5. The identity provider mails a link to confirm the address and set a password.
+6. The first sign-in ends the invitation.
+
+`status.phase` is `Creating`, `MailSent`, `SignedIn`, `Failed` or `Withdrawn`; the Ready condition says why.
+
+- **`Failed` needs an administrator.** `status.keycloakUserId` is set only when an account exists, and then it is disabled.
+  Without an account the invitation can be deleted and created again at once.
+- **Whatever does not answer is tried again** at `status.nextAttemptAt`, first after 30 seconds, doubling to 15 minutes. The
+  phase stays `Creating`. Nothing is sent before that time, not even after a restart.
+- **A second mail is possible, a lost one is not:** if the controller stops between sending the mail and storing that, it
+  sends it again.
+- **`access.krateo.io/resend`** sends the mail once more per value, at least a minute after the last one, and not after the
+  first sign-in. One that fails is not repeated by itself.
+
+### Withdrawing
+
+Deleting an invitation before the first sign-in disables the account, ends its sessions, deletes the memberships of this
+invitation and releases the username. The account itself is not deleted; that is the leaver's decision. The controller asks
+authn right before it disables anything: somebody who has signed in keeps the account as it is. Without an answer it waits.
+
+Deleting an invitation after the first sign-in changes nothing.
 
 ### Who may do what
 
@@ -1174,6 +1199,9 @@ accountInvitation:
 | `accessRequest.deciders` | create, read and delete invitations; set `access.krateo.io/resend`; read the ConfigMap `identity-lifecycle-invitation-groups` |
 | the controller | finalizers, labels, annotations; never the stamp, and it never creates an invitation |
 | a ServiceAccount | delete, if RBAC allows it (the namespace controller and the garbage collector must be able to) |
+
+The controller's rights on invitations are a `ClusterRole`, not a `Role` in their namespace: deleting the namespace would take
+the `Role` away first, and the controller could not take its finalizer off any more.
 
 A Kyverno policy enforces this whatever RBAC grants, for cluster administrators too. It stamps
 `access.krateo.io/invited-by` with the user who creates the invitation, overwriting what the object says; the stamp
