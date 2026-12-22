@@ -381,7 +381,7 @@ func (s *Service) create(c *call) (*plan, *Refusal) {
 		return nil, x
 	}
 	return &plan{group: full, exec: func(ctx context.Context) (int, any, error) {
-		g, err := s.Provider.CreateGroup(ctx, parent.ID, in.Name, in.Description)
+		g, err := s.Provider.CreateGroup(ctx, parent.ID, parent.Name, in.Name, in.Description)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -645,19 +645,33 @@ func (s *Service) removePerson(c *call) (*plan, *Refusal) {
 	}
 	return &plan{group: g.Name, person: p.Username, exec: func(ctx context.Context) (int, any, error) {
 		// The access request's own object goes first: left in place, its controller would put the person back.
+		ended := 0
 		for _, o := range objs {
 			if err := s.Cluster.End(ctx, o); err != nil {
+				if ended > 0 || endUnknown(err) {
+					return 0, nil, partly(err)
+				}
 				return 0, nil, err
 			}
+			ended++
 		}
 		if err := s.Provider.RemovePerson(ctx, g.ID, p.ID); err != nil {
-			if len(objs) > 0 {
-				// Half done: the objects are ended, the person is still in the group. Nothing is lost by repeating:
-				// the next call finds no object left and finishes the removal.
-				s.Log.Warn("groups: the access request memberships were ended but the removal from the group failed; repeat the call to finish", "group", g.Name, "ended", len(objs), "error", err.Error())
+			if ended > 0 {
+				// Half done: the objects are ended, the person is still in the group, and the access request's
+				// controller may take the person out itself. Repeating the call finishes the removal.
+				s.Log.Warn("groups: the access request memberships were ended but the removal from the group failed; repeat the call to finish", "group", g.Name, "ended", ended, "error", err.Error())
+				return 0, nil, partly(err)
 			}
 			return 0, nil, err
 		}
 		return http.StatusNoContent, nil, nil
 	}}, nil
+}
+
+// partly: something was changed (or may have been) and the rest failed, so "nothing was changed" is not true.
+func partly(err error) error {
+	if errors.Is(err, ErrOutcomeUnknown) {
+		return err
+	}
+	return fmt.Errorf("%w: %w: %v", ErrUnavailable, ErrOutcomeUnknown, err)
 }

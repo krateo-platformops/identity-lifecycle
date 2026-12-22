@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"go.opentelemetry.io/otel/baggage"
 	"go.opentelemetry.io/otel/trace"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -263,4 +265,77 @@ func TestTraceContextIsTakenOverAndBaggageIgnored(t *testing.T) {
 	if bg := baggage.FromContext(traced(req)); bg.Len() != 0 {
 		t.Fatalf("baggage taken over: %v", bg)
 	}
+}
+
+// ---- "nothing was changed" is said only when nothing was ----
+
+func lastEntry(r *rig) Entry { return r.rec.entries[len(r.rec.entries)-1] }
+
+func unknownBody(t *testing.T, w resp) {
+	t.Helper()
+	m := refused(t, w, 503, CodeUnavailable)
+	if cs := causesOf(m); len(cs) == 0 || cs[0]["reason"] != "OutcomeUnknown" {
+		t.Fatalf("not OutcomeUnknown: %v", m)
+	}
+}
+
+func TestRemovalAfterAnEndedObjectIsUnknown(t *testing.T) {
+	setup := func() (*rig, *Group, Person) {
+		r := newRig(t)
+		g := r.prov.add("/projects")
+		p := r.prov.person("bob")
+		r.prov.join(g, p)
+		r.kube.memberships = []MembershipObject{{Namespace: "ns1", Name: "one"}, {Namespace: "ns1", Name: "two"}}
+		return r, g, p
+	}
+	t.Run("the second End fails", func(t *testing.T) {
+		r, g, p := setup()
+		r.kube.fail["End"], r.kube.endFailAt = apierrors.NewBadRequest("no"), 2
+		unknownBody(t, r.change("DELETE", "/"+g.ID+"/people/"+p.ID, ""))
+		if e := lastEntry(r); !e.Unknown || e.Success {
+			t.Fatalf("%+v", e)
+		}
+	})
+	t.Run("RemovePerson refused (403) after an End, then the repeat finishes", func(t *testing.T) {
+		r, g, p := setup()
+		r.prov.fail["RemovePerson"] = fmt.Errorf("%w: DELETE answered 403", ErrUnavailable)
+		unknownBody(t, r.change("DELETE", "/"+g.ID+"/people/"+p.ID, ""))
+		if e := lastEntry(r); !e.Unknown || e.Success {
+			t.Fatalf("%+v", e)
+		}
+		delete(r.prov.fail, "RemovePerson")
+		if w := r.change("DELETE", "/"+g.ID+"/people/"+p.ID, ""); w.Code != 204 {
+			t.Fatalf("%d %s", w.Code, w.Body)
+		}
+		if r.prov.members[g.ID][p.ID] || len(r.kube.memberships) != 0 {
+			t.Fatal("not finished")
+		}
+	})
+	t.Run("the first End refused (403): nothing was changed", func(t *testing.T) {
+		r, g, p := setup()
+		r.kube.fail["End"], r.kube.endFailAt = apierrors.NewForbidden(schema.GroupResource{Resource: "groupmemberships"}, "one", errors.New("no")), 1
+		m := refused(t, r.change("DELETE", "/"+g.ID+"/people/"+p.ID, ""), 503, CodeUnavailable)
+		if len(causesOf(m)) != 0 {
+			t.Fatalf("%v", m)
+		}
+		if e := lastEntry(r); e.Unknown || e.Success {
+			t.Fatalf("%+v", e)
+		}
+	})
+	t.Run("the first End answered 500 or timed out: unknown", func(t *testing.T) {
+		for _, err := range []error{apierrors.NewInternalError(errors.New("x")), context.DeadlineExceeded} {
+			r, g, p := setup()
+			r.kube.fail["End"], r.kube.endFailAt = err, 1
+			unknownBody(t, r.change("DELETE", "/"+g.ID+"/people/"+p.ID, ""))
+		}
+	})
+	t.Run("RemovePerson fails with nothing ended: plain", func(t *testing.T) {
+		r, g, p := setup()
+		r.kube.memberships = nil
+		r.prov.fail["RemovePerson"] = fmt.Errorf("%w: no admin token", ErrUnavailable)
+		m := refused(t, r.change("DELETE", "/"+g.ID+"/people/"+p.ID, ""), 503, CodeUnavailable)
+		if len(causesOf(m)) != 0 || lastEntry(r).Unknown {
+			t.Fatalf("%v", m)
+		}
+	})
 }

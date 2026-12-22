@@ -230,7 +230,7 @@ func (f *fakeProvider) Linked(_ context.Context, provider string, limit int) (ma
 	return f.linked[provider], !f.linkedIn, nil
 }
 
-func (f *fakeProvider) CreateGroup(_ context.Context, parentID, name, desc string) (Group, error) {
+func (f *fakeProvider) CreateGroup(_ context.Context, parentID, _, name, desc string) (Group, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err := f.err("CreateGroup"); err != nil {
@@ -313,6 +313,8 @@ type fakeCluster struct {
 	declared    *Declared
 	memberships []MembershipObject
 	ended       []MembershipObject
+	endCalls    int
+	endFailAt   int // with fail["End"]: only this call (1-based) fails; 0: all
 	fail        map[string]error
 }
 
@@ -330,7 +332,8 @@ func (c *fakeCluster) Memberships(context.Context, string, string) ([]Membership
 	return c.memberships, c.fail["Memberships"]
 }
 func (c *fakeCluster) End(_ context.Context, m MembershipObject) error {
-	if err := c.fail["End"]; err != nil {
+	c.endCalls++
+	if err := c.fail["End"]; err != nil && (c.endFailAt == 0 || c.endCalls == c.endFailAt) {
 		return err
 	}
 	c.ended = append(c.ended, m)

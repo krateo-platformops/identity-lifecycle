@@ -2,7 +2,10 @@ package groups
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"net"
 	"sort"
 	"strings"
 
@@ -285,4 +288,18 @@ func (c *Cluster) End(ctx context.Context, m MembershipObject) error {
 
 func isNotFound(err error) bool {
 	return client.IgnoreNotFound(err) == nil
+}
+
+// endUnknown: ending an object may have been done although the call failed: a timeout, a cut connection or a 5xx
+// from the API server. A clear 4xx, or a connection that was never made, did nothing.
+func endUnknown(err error) bool {
+	var st apierrors.APIStatus
+	if errors.As(err, &st) {
+		return st.Status().Code >= 500
+	}
+	var oe *net.OpError
+	if errors.As(err, &oe) && oe.Op == "dial" {
+		return false
+	}
+	return true
 }

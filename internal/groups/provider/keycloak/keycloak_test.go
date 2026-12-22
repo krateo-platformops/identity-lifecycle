@@ -460,21 +460,21 @@ func TestRules(t *testing.T) {
 func TestChanges(t *testing.T) {
 	p, f := newKC(t)
 	ctx := context.Background()
-	top, err := p.CreateGroup(ctx, "", "projects", "All")
+	top, err := p.CreateGroup(ctx, "", "", "projects", "All")
 	if err != nil || top.Name != "/projects" || top.Description != "All" {
 		t.Fatalf("%+v %v", top, err)
 	}
-	child, err := p.CreateGroup(ctx, top.ID, "orders-team", "")
+	child, err := p.CreateGroup(ctx, top.ID, top.Name, "orders-team", "")
 	if err != nil || child.Name != "/projects/orders-team" || child.ParentID != top.ID {
 		t.Fatalf("%+v %v", child, err)
 	}
 	if _, ok := f.last["description"]; ok {
 		t.Fatal("an empty description was sent")
 	}
-	if _, err := p.CreateGroup(ctx, "", "projects", ""); !errors.Is(err, groups.ErrAlreadyExists) {
+	if _, err := p.CreateGroup(ctx, "", "", "projects", ""); !errors.Is(err, groups.ErrAlreadyExists) {
 		t.Fatalf("%v", err)
 	}
-	if _, err := p.CreateGroup(ctx, "nope", "x", ""); !errors.Is(err, groups.ErrNotFound) {
+	if _, err := p.CreateGroup(ctx, "nope", "/nope", "x", ""); !errors.Is(err, groups.ErrNotFound) {
 		t.Fatalf("%v", err)
 	}
 	if err := p.SetDescription(ctx, child.ID, "Orders"); err != nil {
@@ -561,5 +561,34 @@ func TestOutcomeUnknownOnlyWhenSent(t *testing.T) {
 	pd := New(idp.NewKeycloak(idp.KeycloakOpts{BaseURL: url, Realm: "test", ClientID: "c", ClientSecret: "s"}))
 	if err := pd.SetDescription(ctx, "x1", "d"); err == nil || errors.Is(err, groups.ErrOutcomeUnknown) {
 		t.Errorf("no connection: %v", err)
+	}
+}
+
+// After the 201 nothing is read back: a read that failed would say "nothing was changed" about a group that exists.
+func TestCreateReadsNothingBack(t *testing.T) {
+	ctx := context.Background()
+	p, f := newKC(t)
+	top, err := p.CreateGroup(ctx, "", "", "projects", "All")
+	if err != nil || top.Name != "/projects" || top.ID == "" || top.Description != "All" {
+		t.Fatalf("%+v %v", top, err)
+	}
+	f.status = map[string]int{}
+	for _, k := range []string{"GET /groups", "GET /groups/" + top.ID, "GET /groups/" + top.ID + "/children"} {
+		f.status[k] = 500
+	}
+	before := len(f.calls)
+	child, err := p.CreateGroup(ctx, top.ID, top.Name, "orders-team", "")
+	if err != nil || child.Name != "/projects/orders-team" || child.ParentID != top.ID || child.ID == "" {
+		t.Fatalf("%+v %v", child, err)
+	}
+	for _, c := range f.calls[before:] {
+		if strings.HasPrefix(c, "GET ") {
+			t.Fatalf("a read after the creation: %s", c)
+		}
+	}
+	// a 201 with no Location: the group exists and its id is unknown
+	f.status = map[string]int{"POST /groups": 201}
+	if _, err := p.CreateGroup(ctx, "", "", "other", ""); !errors.Is(err, groups.ErrOutcomeUnknown) {
+		t.Fatalf("201 without Location: %v", err)
 	}
 }

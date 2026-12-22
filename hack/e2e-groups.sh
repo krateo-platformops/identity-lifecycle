@@ -598,6 +598,50 @@ else info "Keycloak refused a group mapper with unreadable claims ($ADM_CODE): t
 helm template il "$W/chart" -f "$W/values.yaml" --set-json 'groups.protected=[]' > "$W/t1.out" 2>&1 && fail "chart: rendered with no protected group" || { grep -q 'groups.protected is required' "$W/t1.out" && pass "chart: no protected group refuses to render, naming groups.protected" || fail "chart: wrong refusal: $(tail -2 "$W/t1.out")"; }
 helm template il "$W/chart" -f "$W/values.yaml" --set groups.keycloak.insecure=true > "$W/t2.out" 2>&1 && fail "chart: keycloak.insecure accepted" || pass "chart: keycloak.insecure does not exist"
 
+step "a brokered sign-in with a FORCE rule: a removed person is back, a hand-added person is gone, and atNextSignIn said so"
+# A second realm of the same Keycloak is the upstream OIDC provider; the rule is one FORCE mapper on the claim
+# preferred_username (so the two upstream users differ without any attribute). The sign-in is made at Keycloak
+# directly, through a client of its own, with the same curl-driven login as authn's harness.
+admr() { # admr METHOD PATH [BODY]: any realm's admin path, fixtures only
+  local m=$1 p=$2 b=${3-}
+  curl -sS "${CURL_X[@]}" -o /dev/null -w '%{http_code}' -X "$m" -H "Authorization: Bearer $(admtok)" -H 'Content-Type: application/json' "$KC_URL/admin/realms$p" ${b:+-d "$b"}
+}
+UPSECRET=$(openssl rand -hex 12)
+admr POST "" '{"realm":"upstream","enabled":true,"sslRequired":"none"}' >/dev/null
+admr POST /upstream/clients "$(jq -nc --arg s "$UPSECRET" '{clientId:"broker",secret:$s,enabled:true,publicClient:false,standardFlowEnabled:true,redirectUris:["*"]}')" >/dev/null
+for u in brokered outsider; do
+  admr POST /upstream/users "$(jq -nc --arg u "$u" --arg p "$TEST_PASSWORD" '{username:$u,enabled:true,email:"\($u)@example.com",emailVerified:true,firstName:$u,lastName:"Example",credentials:[{type:"password",value:$p,temporary:false}]}')" >/dev/null
+done
+adm POST /identity-provider/instances "$(jq -nc --arg s "$UPSECRET" --arg k "$KC_URL" '{alias:"upstream",displayName:"Upstream",providerId:"oidc",enabled:true,config:{clientId:"broker",clientSecret:$s,clientAuthMethod:"client_secret_post",
+  authorizationUrl:($k+"/realms/upstream/protocol/openid-connect/auth"),tokenUrl:($k+"/realms/upstream/protocol/openid-connect/token"),userInfoUrl:($k+"/realms/upstream/protocol/openid-connect/userinfo"),
+  defaultScope:"openid profile email",validateSignature:"false",syncMode:"FORCE"}}')" >/dev/null
+eq "$ADM_CODE" 201 "fixture: the upstream OIDC provider (a second realm) is a sign-in provider, syncMode FORCE"
+adm POST /identity-provider/instances/upstream/mappers "$(jq -nc '{name:"brokered-rule",identityProviderAlias:"upstream",identityProviderMapper:"oidc-advanced-group-idp-mapper",config:{syncMode:"FORCE",group:"/brokered",claims:"[{\"key\":\"preferred_username\",\"value\":\"brokered\"}]","are.claim.values.regex":"false"}}')" >/dev/null
+eq "$ADM_CODE" 201 "fixture: one FORCE mapper on the claim preferred_username"
+BR=$(mkgroup brokered)
+adm POST /clients "$(jq -nc --arg r "$REDIRECT_URI" '{clientId:"brokered-portal",enabled:true,publicClient:true,standardFlowEnabled:true,directAccessGrantsEnabled:false,redirectUris:[$r]}')" >/dev/null
+BURL="$KC_URL/realms/$REALM/protocol/openid-connect/auth?client_id=brokered-portal&response_type=code&scope=openid&kc_idp_hint=upstream&redirect_uri=$(jq -rn --arg u "$REDIRECT_URI" '$u|@uri')"
+brokered_signin() { TEST_USER=$1; authorize "$W/jar-broker-$1-$RANDOM" "$BURL"; }
+# tokens of this step (the earlier ones may be old by now)
+signin alice && SESSION=$TOK; stepup_token alice && STEPUP=$TOK; STEPUP_AT=$(date +%s); exchange "$STEPUP" "$AUD"; EXCH=$TOK
+[ "$XCODE" = 200 ] && pass "fresh tokens for the brokered step" || fail "no fresh exchange token ($XCODE)"
+brokered_signin outsider && pass "outsider signs in through the upstream provider (first broker login)" || fail "outsider cannot sign in through the upstream provider"
+brokered_signin brokered && pass "brokered signs in through the upstream provider" || fail "brokered cannot sign in through the upstream provider"
+eq "$(held brokered)" '["/brokered"]' "the rule put brokered into /brokered at the sign-in"
+eq "$(held outsider)" '[]' "the rule did not put outsider there"
+G GET "/$BR" "$SESSION"; eq "$(J '.rules[0]|"\(.provider.name) \(.decides) \(.conditions[0].attribute)=\(.conditions[0].value)"')" "upstream true preferred_username=brokered" "detail: the rule decides, on the claim"
+G GET "/$BR/people" "$SESSION"; eq "$(J '.items[]|select(.username=="brokered")|.atNextSignIn')" ruleDecides "people: brokered is atNextSignIn ruleDecides (said beforehand)"
+G DELETE "/$BR/people/$(uid_of brokered)" "$EXCH" "$ORIGIN"; eq "$H" 204 "remove brokered from /brokered by hand"
+eq "$(held brokered)" '[]' "brokered is out of /brokered right after the removal"
+brokered_signin brokered && pass "brokered signs in again" || fail "brokered cannot sign in again"
+eq "$(held brokered)" '["/brokered"]' "after the next sign-in the removed person is back (the rule decides)"
+G POST "/$BR/people" "$EXCH" "$ORIGIN" '{"username":"outsider"}'; eq "$H" 200 "add outsider to /brokered by hand"
+eq "$(J '.atNextSignIn')" ruleDecides "add: the answer says the rule decides at the next sign-in"
+eq "$(held outsider)" '["/brokered"]' "outsider is in /brokered until the next sign-in"
+brokered_signin outsider && pass "outsider signs in again" || fail "outsider cannot sign in again"
+eq "$(held outsider)" '[]' "after the next sign-in the hand-added person is gone"
+exnote "a person whose membership a FORCE rule decides (atNextSignIn ruleDecides)"
+
 step "no e-mail address anywhere in an answer"
 if grep -q '@example.com' "$W/all-responses.txt"; then fail "an e-mail address in an answer: $(grep -o '.\{60\}@example.com' "$W/all-responses.txt" | head -1)"; else pass "no answer carries an e-mail address"; fi
 

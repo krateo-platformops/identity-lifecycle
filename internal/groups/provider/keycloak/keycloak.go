@@ -137,6 +137,9 @@ func (p *Provider) do(ctx context.Context, method, path string, q url.Values, in
 	}
 	if out != nil {
 		if err := json.NewDecoder(io.LimitReader(res.Body, 64<<20)).Decode(out); err != nil {
+			if method != http.MethodGet {
+				return res.StatusCode, res.Header, unknown("%s %s: unreadable answer", method, trimQuery(path))
+			}
 			return res.StatusCode, res.Header, unavailable("%s %s: unreadable answer", method, trimQuery(path))
 		}
 	} else {
@@ -399,7 +402,7 @@ func (p *Provider) Linked(ctx context.Context, provider string, limit int) (map[
 }
 
 // CreateGroup implements groups.Provider.
-func (p *Provider) CreateGroup(ctx context.Context, parentID, name, description string) (groups.Group, error) {
+func (p *Provider) CreateGroup(ctx context.Context, parentID, parentName, name, description string) (groups.Group, error) {
 	body := map[string]any{"name": name}
 	if description != "" {
 		body["description"] = description
@@ -423,9 +426,10 @@ func (p *Provider) CreateGroup(ctx context.Context, parentID, name, description 
 		id = id[i+1:]
 	}
 	if id == "" {
-		return groups.Group{}, unavailable("a created group without a Location")
+		// The group was created (201) and its id is not known: nothing may be said about what was changed.
+		return groups.Group{}, unknown("POST %s: a created group without a Location", trimQuery(path))
 	}
-	return p.Group(ctx, id)
+	return groups.Group{ID: id, Name: parentName + "/" + name, ParentID: parentID, Description: description}, nil
 }
 
 // SetDescription implements groups.Provider. A PUT of the group needs its name, and without a description it

@@ -118,9 +118,11 @@ type Provider interface {
 	// complete is false when there are more than limit (the answer is then not exhaustive).
 	Linked(ctx context.Context, provider string, limit int) (ids map[string]bool, complete bool, err error)
 
-	// CreateGroup creates a group at the top (parentID "") or inside a group; ErrAlreadyExists when the name is taken,
-	// ErrNotFound when the parent does not exist.
-	CreateGroup(ctx context.Context, parentID, name, description string) (Group, error)
+	// CreateGroup creates a group at the top (parentID and parentName "") or inside a group (its id and full name);
+	// ErrAlreadyExists when the name is taken, ErrNotFound when the parent does not exist. The returned Group is built
+	// from what is known, with no read after the creation: a read that failed would say "nothing was changed" about
+	// a group that exists. An answer that cannot be used is ErrOutcomeUnknown.
+	CreateGroup(ctx context.Context, parentID, parentName, name, description string) (Group, error)
 	// SetDescription changes the description of a group, and nothing else about it.
 	SetDescription(ctx context.Context, id, description string) error
 	// DeleteGroup deletes a group. The provider deletes everything inside it too: callers check that first.
