@@ -591,7 +591,8 @@ groups:
     extraFrom: []
     # The portal's backend (snowplow), which reads this service from inside the cluster, as a named peer: with
     # enabled it is added to the peers (same as an extraFrom entry for it). The pods are those of the namespace
-    # (default: the release's) that carry every one of podLabels.
+    # (default: the release's) that carry every one of podLabels (helm merges maps: labels you give are added to the
+    # default one; set app.kubernetes.io/name to null to drop it).
     snowplow:
       enabled: false
       namespace: ""

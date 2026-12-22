@@ -291,6 +291,7 @@ tests:
               matchLabels:
                 app.kubernetes.io/name: snowplow
 
+  # Helm merges maps: labels given here are added to the default one (set the default key to null to drop it).
   - it: snowplow alone is a peer (no Gateway named)
     set:
       groups:
@@ -318,6 +319,7 @@ tests:
               podSelector:
                 matchLabels:
                   app: sp
+                  app.kubernetes.io/name: snowplow
 
   - it: refuses the snowplow peer without labels
     set:
