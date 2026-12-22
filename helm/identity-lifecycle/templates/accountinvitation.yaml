@@ -10,33 +10,30 @@
 {{- /*
 The protected groups: accountInvitation.protectedGroups and, always, the administrators' groups
 (accessRequest.deciders.groups). Those are names from a token, not paths, so an entry without a "/"
-protects every path that has it as a segment, wherever the group is in the realm. An entry with a
-"/" is a path and protects that group and everything below it: a Keycloak subgroup inherits the
-roles of its parents. Compared in lower case: a protection that differs only in case still holds.
+in front protects every path it is part of, wherever the group is in the realm. An entry with one is
+a path and protects that group and everything below it: a Keycloak subgroup inherits the roles of
+its parents. Compared by whole segments and in lower case. Keycloak may write a slash inside a
+group's name as "~/", but does not escape a "~", so such a path has two readings: here it counts as
+a slash, and the group is refused if either reading is protected.
 */}}
 {{- $names := list }}
 {{- $paths := list }}
 {{- range concat .protectedGroups $ar.deciders.groups }}
-{{- $g := . | trimAll "/" | lower }}
-{{- if contains "/" (trimSuffix "/" .) }}
-{{- $paths = append $paths (printf "/%s" $g) }}
-{{- else if $g }}
-{{- $names = append $names $g }}
+{{- $g := . | lower | replace "~/" "/" | trimAll "/" }}
+{{- if $g }}
+{{- if hasPrefix "/" . }}{{ $paths = append $paths $g }}{{ else }}{{ $names = append $names $g }}{{ end }}
 {{- end }}
 {{- end }}
 {{- $names = $names | uniq | sortAlpha }}
 {{- $paths = $paths | uniq | sortAlpha }}
-{{- /* What the form offers: the allowed groups without the protected ones. */}}
-{{- $offered := list }}
-{{- range $a := .allowedGroups | uniq }}
+{{- range $a := .allowedGroups }}
+{{- $g := printf "%s/" ($a | lower | replace "~/" "/") }}
 {{- $protected := false }}
-{{- range $p := $paths }}
-{{- if hasPrefix (printf "%s/" $p) (printf "%s/" (lower $a)) }}{{ $protected = true }}{{ end }}
+{{- range $p := $paths }}{{ if hasPrefix (printf "/%s/" $p) $g }}{{ $protected = true }}{{ end }}{{ end }}
+{{- range $n := $names }}{{ if contains (printf "/%s/" $n) $g }}{{ $protected = true }}{{ end }}{{ end }}
+{{- if $protected }}
+{{- fail (printf "accountInvitation.allowedGroups has %s, which is protected (accountInvitation.protectedGroups or accessRequest.deciders.groups): nobody could be invited into it. Take it off one of the lists" $a) }}
 {{- end }}
-{{- range $s := splitList "/" (lower $a) }}
-{{- if has $s $names }}{{ $protected = true }}{{ end }}
-{{- end }}
-{{- if not $protected }}{{ $offered = append $offered $a }}{{ end }}
 {{- end }}
 ---
 # Who invited is stamped by the API server's admission, as a Kyverno CEL policy
@@ -154,8 +151,9 @@ spec:
     - expression: >-
         !variables.groups.exists(g,
           variables.protectedPaths.exists(p,
-            string(g).lowerAscii() == p || string(g).lowerAscii().startsWith(p + '/')) ||
-          string(g).lowerAscii().split('/').exists(s, s in variables.protectedNames))
+            (string(g).lowerAscii().replace('~/', '/') + '/').startsWith('/' + p + '/')) ||
+          variables.protectedNames.exists(n,
+            (string(g).lowerAscii().replace('~/', '/') + '/').contains('/' + n + '/')))
       message: "GroupNotAllowed: a group is protected (accountInvitation.protectedGroups or an administrators' group), or below a protected one"
     - expression: "request.operation != 'UPDATE' || variables.by == variables.oldBy"
       message: "access.krateo.io/invited-by never changes"
@@ -181,8 +179,8 @@ spec:
 ---
 # One open invitation per address. The API server cannot guarantee this the way it does for the
 # username (which is the object's name): two creates at the same moment can both pass, so the
-# controller checks again. A namespaced policy lists its own namespace only. The message never carries
-# the address.
+# controller checks again. A namespaced policy lists its own namespace only. The message names the other
+# invitation (its username, which the same administrators may read), never the address.
 apiVersion: policies.kyverno.io/v1
 kind: NamespacedValidatingPolicy
 metadata:
@@ -202,15 +200,22 @@ spec:
         apiVersions: ["v1alpha1"]
         operations: ["CREATE"]
         resources: ["accountinvitations"]
-  validations:
-    - expression: >-
-        !dyn(resource.List('identity.krateo.io/v1alpha1', 'accountinvitations').items).exists(i,
+  variables:
+    # Open: everything before the first sign-in, a failed invitation included.
+    - name: others
+      expression: >-
+        dyn(resource.List('identity.krateo.io/v1alpha1', 'accountinvitations').items).filter(i,
           i.metadata.name != object.metadata.name && i.spec.email == object.spec.email &&
           !(has(i.status) && has(i.status.phase) && i.status.phase == 'SignedIn'))
+  validations:
+    - expression: "size(variables.others) == 0"
       message: "EmailAlreadyUsed: another open invitation has this e-mail address"
+      messageExpression: >-
+        'EmailAlreadyUsed: the open invitation ' + string(variables.others[0].metadata.name) +
+        ' has this e-mail address; withdraw it first'
 ---
-# The allowed groups, for the form that writes an invitation: a JSON list of full paths, without
-# the protected ones. What decides is the policy above, not this list.
+# The allowed groups, for the form that writes an invitation: a JSON list of full paths. None of them
+# is protected (the render fails otherwise). What decides is the policy above, not this list.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -219,7 +224,7 @@ metadata:
   labels:
     {{- include "identity-lifecycle.labels" $ | nindent 4 }}
 data:
-  allowedGroups: {{ toJson $offered | quote }}
+  allowedGroups: {{ toJson (.allowedGroups | uniq) | quote }}
 {{- if or $ar.deciders.groups $ar.deciders.users }}
 ---
 # The right to invite, for the same people the policy above admits, so the two cannot drift. patch

@@ -109,7 +109,7 @@ func (p policy) admit(t *testing.T, req, object, oldObject map[string]any) []str
 		cel.Variable("object", cel.DynType),
 		cel.Variable("oldObject", cel.DynType),
 		cel.Variable("variables", cel.MapType(cel.StringType, cel.DynType)),
-		ext.Strings(), // lowerAscii and split, which Kyverno's environment has too
+		ext.Strings(), // lowerAscii and replace, which Kyverno's environment has too
 	)
 	if err != nil {
 		t.Fatal(err)

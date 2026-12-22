@@ -97,7 +97,7 @@ accessRequest:
   smtp: {mode: plain, host: smtp.invalid, port: 1025, mailbox: noreply@example.com}
 accountInvitation:
   enabled: true
-  allowedGroups: [/team-a, /platform, /platform/admins]
+  allowedGroups: [/team-a, /platform]
   protectedGroups: [/team-a/leads]
 VALEOF
 # No --wait: the controller has nothing to reach here and is not part of this test.
@@ -158,7 +158,7 @@ step "3. the object"
 no "a name that is not the username" 'metadata.name must be the username' invite alice gus "" "" "" other
 no "an address in upper case" 'lower case' invite alice gus Gus@example.com
 no "a second invitation for the same username" 'already exists' invite alice ada other@example.com
-no "a second open invitation for the same address" 'EmailAlreadyUsed' invite alice gus ada@example.com
+no "a second open invitation for the same address, naming the first" 'EmailAlreadyUsed: the open invitation ada has' invite alice gus ada@example.com
 grep -q 'ada@' <<<"$(invite alice gus ada@example.com 2>&1)" && fail "the refusal repeats the address" || pass "the refusal does not repeat the address"
 no "the same group twice" 'Duplicate value' invite alice gus "" '["/team-a", "/team-a"]'
 no "created with a finalizer" 'created without finalizers' invite alice gus "" "" '"finalizers": ["example.com/x"]'
@@ -171,12 +171,14 @@ no "a group outside the list" 'must be one of accountInvitation.allowedGroups' i
 no "a group that only begins like an allowed one" 'must be one of accountInvitation.allowedGroups' invite alice gus "" '["/team-ab"]'
 no "a protected group below an allowed one" 'a group is protected' invite alice gus "" '["/team-a/leads"]'
 no "a group below the protected one, in another case" 'a group is protected' invite alice gus "" '["/team-a/Leads/x"]'
-no "the administrators' group, although it is on the allowed list" 'a group is protected' invite alice gus "" '["/platform/admins"]'
+no "the administrators' group below an allowed one" 'a group is protected' invite alice gus "" '["/platform/admins"]'
 no "a group below the administrators' group" 'a group is protected' invite alice gus "" '["/platform/admins/x"]'
+no "two groups, one of them protected" 'a group is protected' invite alice gus "" '["/team-a", "/team-a/leads"]'
+no "a protected name after an escaped slash" 'a group is protected' invite alice gus "" '["/platform/x~/admins"]'
 ok "a neighbour of the protected group" invite alice gus "" '["/team-a/leadsmen", "/platform/viewers"]'
 want='["/team-a","/platform"]'
 got=$(as alice get configmap identity-lifecycle-invitation-groups -o jsonpath='{.data.allowedGroups}' 2>&1)
-[ "$got" = "$want" ] && pass "an administrator reads the list for the form, without the protected group" || fail "the list is '$got', want '$want'"
+[ "$got" = "$want" ] && pass "an administrator reads the list for the form" || fail "the list is '$got', want '$want'"
 no "somebody else does not read it" 'cannot get resource' as mallory get configmap identity-lifecycle-invitation-groups
 no "an administrator reads no other ConfigMap" 'cannot get resource' as alice get configmap kube-root-ca.crt
 

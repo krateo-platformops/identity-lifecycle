@@ -114,11 +114,11 @@ tests:
       - hasDocuments:
           count: 5
 
-  - it: lists the allowed groups without the protected ones
+  - it: lists the allowed groups for the form, also next to protected ones
     set:
       accountInvitation:
         enabled: true
-        allowedGroups: [/team-a, /team-ab, /org/leads, /org/leads/x, /platform/Admins, /ops/eu, /Team-A]
+        allowedGroups: [/team-a, /team-ab, /org, /org/leadsmen, /team-a]
         protectedGroups: [/org/leads/, ops]
     documentSelector:
       path: kind
@@ -129,7 +129,42 @@ tests:
           value: identity-lifecycle-invitation-groups
       - equal:
           path: data
-          value: {allowedGroups: '["/team-a","/team-ab","/Team-A"]'}
+          value: {allowedGroups: '["/team-a","/team-ab","/org","/org/leadsmen"]'}
+
+  - it: "fails, naming the group: protected itself"
+    set:
+      accountInvitation: {enabled: true, allowedGroups: [/ok, "/org/leads"], protectedGroups: [/org/leads/, ops]}
+    asserts:
+      - failedTemplate:
+          errorPattern: allowedGroups has /org/leads, which is protected
+
+  - it: "fails, naming the group: below a protected one"
+    set:
+      accountInvitation: {enabled: true, allowedGroups: [/ok, "/org/leads/x"], protectedGroups: [/org/leads/, ops]}
+    asserts:
+      - failedTemplate:
+          errorPattern: allowedGroups has /org/leads/x, which is protected
+
+  - it: "fails, naming the group: the administrators' group in another case"
+    set:
+      accountInvitation: {enabled: true, allowedGroups: [/ok, "/platform/Admins"], protectedGroups: [/org/leads/, ops]}
+    asserts:
+      - failedTemplate:
+          errorPattern: allowedGroups has /platform/Admins, which is protected
+
+  - it: "fails, naming the group: a protected name as a segment"
+    set:
+      accountInvitation: {enabled: true, allowedGroups: [/ok, "/ops/eu"], protectedGroups: [/org/leads/, ops]}
+    asserts:
+      - failedTemplate:
+          errorPattern: allowedGroups has /ops/eu, which is protected
+
+  - it: "fails, naming the group: a protected name after an escaped slash"
+    set:
+      accountInvitation: {enabled: true, allowedGroups: [/ok, "/x~/ops"], protectedGroups: [/org/leads/, ops]}
+    asserts:
+      - failedTemplate:
+          errorPattern: allowedGroups has /x~/ops, which is protected
 
   - it: renders an empty list, not null, without allowed groups
     set:
@@ -142,7 +177,7 @@ tests:
           path: data.allowedGroups
           value: "[]"
 
-  - it: treats a decider group given as a path as a protected path
+  - it: tells paths from names by the slash in front
     set:
       accountInvitation: {enabled: true}
       accessRequest: {deciders: {groups: [/platform/admins, admins, org/leads]}}
@@ -153,10 +188,10 @@ tests:
     asserts:
       - contains:
           path: spec.variables
-          content: {name: protectedPaths, expression: '["/org/leads","/platform/admins"]'}
+          content: {name: protectedPaths, expression: '["platform/admins"]'}
       - contains:
           path: spec.variables
-          content: {name: protectedNames, expression: '["admins"]'}
+          content: {name: protectedNames, expression: '["admins","org/leads"]'}
 
   - it: names the controller by its real ServiceAccount
     set:

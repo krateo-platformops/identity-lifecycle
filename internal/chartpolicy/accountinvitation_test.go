@@ -48,7 +48,7 @@ func TestAccountInvitationAdmission(t *testing.T) {
 	p := renderPolicy(t, "-account-invitation",
 		"accountInvitation.enabled=true",
 		"accountInvitation.allowedGroups={/team-a,/org/dev,/platform}",
-		"accountInvitation.protectedGroups={/team-a/leads,ops}",
+		"accountInvitation.protectedGroups={/team-a/leads,ops,eu/root}",
 		"accessRequest.deciders.groups={admins}",
 		"accessRequest.deciders.users={carol}",
 	)
@@ -106,6 +106,18 @@ func TestAccountInvitationAdmission(t *testing.T) {
 		{"the administrators' group at the top", create, inv(groups("/admins")), nil, []string{allowed, protected}},
 		{"a bare protected name as a segment", create, inv(groups("/platform/eu/ops")), nil, []string{protected}},
 		{"a segment that only begins like a protected name", create, inv(groups("/platform/opsview")), nil, nil},
+
+		{"two groups, one of them protected", create, inv(groups("/team-a", "/team-a/leads")), nil, []string{protected}},
+		{"a protected name of two segments", create, inv(groups("/platform/eu/root/x")), nil, []string{protected}},
+		{"half of a protected name of two segments", create, inv(groups("/platform/eu", "/platform/root")), nil, nil},
+
+		// "~/" is a slash inside a name, or the end of a name that ends in "~": both readings are checked.
+		{"an escaped slash does not make a group part of an allowed one", create, inv(groups("/team-a~/x")), nil, []string{allowed}},
+		{"an escaped slash below an allowed group", create, inv(groups("/team-a/x~/y")), nil, nil},
+		{"a protected name after an escaped slash", create, inv(groups("/platform/x~/admins")), nil, []string{protected}},
+		{"a protected name before an escaped slash", create, inv(groups("/platform/admins~/x")), nil, []string{protected}},
+		{"a protected path with an escaped slash", create, inv(groups("/team-a~/leads")), nil, []string{allowed, protected}},
+		{"below a protected path, escaped", create, inv(groups("/team-a/leads~/x")), nil, []string{protected}},
 
 		{"an update that changes nothing", other, inv(), inv(), nil},
 		{"an administrator asks for the mail again", update, inv(ann(resend, "2")), inv(ann(resend, "1")), nil},

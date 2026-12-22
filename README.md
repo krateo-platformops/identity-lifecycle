@@ -1143,7 +1143,7 @@ upgrade changes nothing except that the CRD is installed.
 
 ```yaml
 accountInvitation:
-  enabled: true
+  enabled: true                           # needs accessRequest.enabled and Kyverno >= 1.19
   allowedGroups: [/team-a, /platform]     # and every group below them; empty: no group at all
   protectedGroups: [/team-a/leads, ops]   # never, in addition to the administrators' groups
 ```
@@ -1153,8 +1153,9 @@ accountInvitation:
 - `metadata.name` is `spec.username`. The API server therefore keeps two invitations from asking for one username, also
   when they are created at the same moment. After a withdrawal the name is free again.
 - The whole `spec` is immutable. A wrong invitation is deleted and created again.
-- `email` is in lower case. A second open invitation for the same address is refused (`EmailAlreadyUsed`); two created at
-  the same moment can both pass, so the controller has to check again.
+- `email` is in lower case. A second open invitation for the same address is refused (`EmailAlreadyUsed`, naming the open
+  one, never the address); open means before the first sign-in, a failed one included. Two created at the same moment can
+  both pass, so the controller has to check again.
 - `groups` are full paths, at most 20.
 
 ### Who may do what
@@ -1181,13 +1182,15 @@ A group must be in `allowedGroups` or below one of them, compared segment by seg
   with a segment `admins`, wherever the group is in the realm.
 - An entry of `protectedGroups` with a slash (`/team-a/leads`) protects that group and everything below it, because a
   Keycloak subgroup inherits the roles of its parents. An entry without one works like `admins` above.
-- Protected groups are compared without regard to case.
+- Protected groups are compared without regard to case. Keycloak may write a slash inside a group's name as `~/`; for
+  protection it counts as a slash, so `/x~/admins` is refused as well.
+- A group on both lists fails the render, naming it.
 
 The chart knows only the administrators' groups. If another group carries administrative roles in Keycloak or in the
 cluster, add it to `protectedGroups` or keep it out of `allowedGroups`.
 
 The ConfigMap `identity-lifecycle-invitation-groups` (key `allowedGroups`, a JSON list) is for a form that offers the
-groups. It leaves out protected entries, but not protected groups *below* an allowed one; the policy decides.
+groups. It doesn't show protected groups *below* an allowed one; the policy decides.
 
 ### A second factor
 

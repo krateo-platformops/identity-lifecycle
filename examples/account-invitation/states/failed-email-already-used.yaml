@@ -7,8 +7,6 @@ metadata:
   creationTimestamp: "2026-12-22T09:00:00Z"
   annotations:
     access.krateo.io/invited-by: grace
-  finalizers:
-    - finalizer.managedresource.krateo.io
 spec:
   username: ada
   email: ada@example.com

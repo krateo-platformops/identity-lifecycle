@@ -514,11 +514,12 @@ accessRequest:
 accountInvitation:
   enabled: false
   # The groups a person may be invited into, as full paths in the realm ("/org-a"). A group covers
-  # the ones below it. Empty: an invitation carries no group. The chart also renders this list,
-  # without the protected groups, as the ConfigMap <name>-invitation-groups for the form.
+  # the ones below it. Empty: an invitation carries no group. A group that is also protected fails the
+  # render. The chart also renders this list as the ConfigMap <name>-invitation-groups for the form.
   allowedGroups: []
   # Groups nobody is ever invited into, also below an allowed one, IN ADDITION to
   # accessRequest.deciders.groups, which are always protected. "/platform/ops" protects that group and
   # everything below it (a Keycloak subgroup inherits the roles of its parents); "ops" protects every
-  # path with a segment of that name.
+  # path with a segment of that name. Compared without regard to case; "~/" (Keycloak's way of writing
+  # a slash inside a name) counts as a slash.
   protectedGroups: []

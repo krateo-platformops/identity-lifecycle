@@ -180,6 +180,11 @@ func TestExamples(t *testing.T) {
 		if retried != (inv.Status.NextAttemptAt != nil) {
 			t.Errorf("%s: a next attempt goes with a step that is tried again, and only with that", filepath.Base(f))
 		}
+		// The finalizer is set right before the account is created: without an account, a failed
+		// invitation can be deleted and replaced at once.
+		if (len(inv.Finalizers) > 0) != (inv.Status.KeycloakUserID != "") {
+			t.Errorf("%s: a finalizer goes with an account, and only with that", filepath.Base(f))
+		}
 	}
 	for _, p := range []string{v1alpha1.PhaseCreating, v1alpha1.PhaseMailSent, v1alpha1.PhaseSignedIn, v1alpha1.PhaseFailed, v1alpha1.PhaseWithdrawn} {
 		if !phases[p] {
