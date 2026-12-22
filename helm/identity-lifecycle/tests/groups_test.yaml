@@ -295,6 +295,7 @@ tests:
     set:
       groups:
         route:
+          enabled: false
           parentRef:
             name: ""
             namespace: ""
@@ -324,7 +325,7 @@ tests:
         networkPolicy:
           snowplow:
             enabled: true
-            podLabels: {}
+            podLabels: null
     asserts:
       - failedTemplate:
           errorPattern: groups.networkPolicy.snowplow.podLabels is required
