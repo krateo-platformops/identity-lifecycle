@@ -3,6 +3,7 @@ package groups
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"sort"
 	"strconv"
@@ -447,7 +448,7 @@ func (s *Service) inUse(ctx context.Context, g Group, wd *world) ([]Cause, error
 		}
 		for _, r := range rules {
 			if r.Group == x.Name {
-				causes = append(causes, Cause{Reason: "Rule", Field: r.Provider, Message: ruleSentence(r) + " leads into " + x.Name})
+				causes = append(causes, Cause{Reason: "Rule", Field: r.Provider, Message: ruleSentence(r)})
 			}
 		}
 		kids, err := s.Provider.Children(ctx, x.ID)
@@ -468,22 +469,20 @@ func (s *Service) inUse(ctx context.Context, g Group, wd *world) ([]Cause, error
 	return causes, nil
 }
 
-// ruleSentence: "a sign-in rule of corp (department = orders and region = eu)".
+// ruleSentence is the Rule cause's message, exactly as in the contract: the conditions ("department = orders",
+// several joined with " and "), "everyone", or "a rule of another kind". The page puts its own sentence around it.
 func ruleSentence(r Rule) string {
+	switch r.Match {
+	case MatchEveryone:
+		return "everyone"
+	case MatchOther:
+		return "a rule of another kind"
+	}
 	var cs []string
 	for _, c := range r.Conditions {
 		cs = append(cs, c.Attribute+" = "+c.Value)
 	}
-	out := "a sign-in rule of " + r.Provider
-	switch {
-	case r.Match == MatchEveryone:
-		out += " (everyone)"
-	case r.Match == MatchOther:
-		out += " (a rule this service does not understand)"
-	case len(cs) > 0:
-		out += " (" + strings.Join(cs, " and ") + ")"
-	}
-	return out
+	return strings.Join(cs, " and ")
 }
 
 func (s *Service) remove(c *call) (*plan, *Refusal) {
@@ -512,21 +511,54 @@ func (s *Service) remove(c *call) (*plan, *Refusal) {
 		x.Name, x.Causes = g.Name, causes
 		return nil, x
 	}
-	now, _, err := s.Provider.CountPeople(c.ctx, g.ID, CountCap)
+	// Everybody is read first, by id and username: the audit trail names each person who loses the group. If they
+	// cannot all be read nothing is deleted; more than CountCap people is refused.
+	people, tooMany, err := s.allPeople(c.ctx, g.ID)
 	if err != nil {
 		return nil, s.unavailable(err, "the people of the group")
 	}
+	if tooMany {
+		x := refuse(CodeTooManyPeople, "%s has more than %d people and cannot be deleted here: take people out first", g.Name, CountCap)
+		x.Name = g.Name
+		return nil, x
+	}
+	now := len(people)
 	if now > want {
 		x := refuse(CodePeopleChanged, "people joined the group since you looked")
 		x.Name, x.Causes = g.Name, []Cause{{Reason: "FieldValueInvalid", Field: "people", Message: strconv.Itoa(now)}}
 		return nil, x
 	}
-	return &plan{group: g.Name, exec: func(ctx context.Context) (int, any, error) {
+	return &plan{group: g.Name, affected: people, exec: func(ctx context.Context) (int, any, error) {
 		if err := s.Provider.DeleteGroup(ctx, g.ID); err != nil && !isErr(err, ErrNotFound) {
 			return 0, nil, err
 		}
 		return http.StatusNoContent, nil, nil
 	}}, nil
+}
+
+// allPeople reads every person of the group (at most CountCap; tooMany when there are more).
+func (s *Service) allPeople(ctx context.Context, id string) ([]Person, bool, error) {
+	var all []Person
+	after := ""
+	for {
+		page, next, err := s.Provider.People(ctx, id, after, 500)
+		if err != nil {
+			return nil, false, err
+		}
+		for _, p := range page {
+			if p.ID == "" || p.Username == "" {
+				return nil, false, fmt.Errorf("%w: a person without an id or a username", ErrUnavailable)
+			}
+			all = append(all, p)
+			if len(all) > CountCap {
+				return nil, true, nil
+			}
+		}
+		if next == "" || len(page) == 0 {
+			return all, false, nil
+		}
+		after = next
+	}
 }
 
 func (s *Service) addPerson(c *call) (*plan, *Refusal) {
@@ -619,6 +651,11 @@ func (s *Service) removePerson(c *call) (*plan, *Refusal) {
 			}
 		}
 		if err := s.Provider.RemovePerson(ctx, g.ID, p.ID); err != nil {
+			if len(objs) > 0 {
+				// Half done: the objects are ended, the person is still in the group. Nothing is lost by repeating:
+				// the next call finds no object left and finishes the removal.
+				s.Log.Warn("groups: the access request memberships were ended but the removal from the group failed; repeat the call to finish", "group", g.Name, "ended", len(objs), "error", err.Error())
+			}
 			return 0, nil, err
 		}
 		return http.StatusNoContent, nil, nil

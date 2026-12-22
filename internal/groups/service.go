@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"go.opentelemetry.io/otel/propagation"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -172,7 +173,7 @@ func (s *Service) read(right Right, h func(w http.ResponseWriter, c *call) *Refu
 			s.refusal(w, r, id, "", "", refuse(CodeNotAdministrator, "you may not read groups"))
 			return
 		}
-		if ref := h(w, &call{ctx: r.Context(), r: r, id: id}); ref != nil {
+		if ref := h(w, &call{ctx: traced(r), r: r, id: id}); ref != nil {
 			s.refusal(w, r, id, "", ref.Name, ref)
 		}
 	}
@@ -196,7 +197,9 @@ func (s *Service) canChange(ctx context.Context, id Identity) (bool, error) {
 type plan struct {
 	group  string // full name, for the audit record
 	person string // username, for membership changes
-	exec   func(ctx context.Context) (status int, body any, err error)
+	// affected: the people who lose the group with a delete (for the audit records).
+	affected []Person
+	exec     func(ctx context.Context) (status int, body any, err error)
 }
 
 // mutate wraps a change: token, origin, rate limit, rights, second factor; then the handler's own checks
@@ -237,7 +240,7 @@ func (s *Service) mutate(action string, h func(c *call) (*plan, *Refusal)) http.
 			return
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, MaxBody)
-		c := &call{ctx: r.Context(), r: r, id: id}
+		c := &call{ctx: traced(r), r: r, id: id}
 		p, ref := h(c)
 		if ref != nil {
 			s.refusal(w, r, id, action, ref.Name, ref)
@@ -254,7 +257,7 @@ func (s *Service) mutate(action string, h func(c *call) (*plan, *Refusal)) http.
 		}
 		// The change is made on a context of its own: a browser that goes away must not cut a call off half way and
 		// leave it recorded as failed when the provider may have done it.
-		ectx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), execTimeout)
+		ectx, cancel := context.WithTimeout(context.WithoutCancel(c.ctx), execTimeout)
 		status, body, err := p.exec(ectx)
 		cancel()
 		entry.Phase, entry.Success = PhaseDone, err == nil
@@ -296,6 +299,12 @@ func (s *Service) execRefusal(err error, group string) *Refusal {
 		ref = refuse(CodePersonNotFound, "no such person")
 	case errors.Is(err, ErrAlreadyExists):
 		ref = refuse(CodeAlreadyExists, "a group with that name already exists")
+	case !errors.Is(err, ErrOutcomeUnknown):
+		// Nothing was sent, or the provider clearly refused: nothing was changed. The log line carries the status
+		// (a 403 means this service's own client lacks a role).
+		s.Log.Warn("groups: the change was not made", "error", err.Error())
+		ref = refuse(CodeUnavailable, "the identity provider could not make the change: nothing was changed")
+		ref.RetryAfter = 5
 	default:
 		// The change was sent and no clear answer came: it may have been made. "Nothing was changed" is not true.
 		s.Log.Warn("groups: a change was sent and its outcome is unknown", "error", err.Error())
@@ -375,3 +384,9 @@ func decodeBody(c *call, v any) *Refusal {
 }
 
 func isErr(err, target error) bool { return errors.Is(err, target) }
+
+// traced: the request's context with the caller's trace context (traceparent, tracestate) taken over, so that the
+// audit records join the trace of the click. Inbound baggage is ignored on purpose.
+func traced(r *http.Request) context.Context {
+	return propagation.TraceContext{}.Extract(r.Context(), propagation.HeaderCarrier(r.Header))
+}

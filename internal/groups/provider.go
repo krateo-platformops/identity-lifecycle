@@ -25,6 +25,10 @@ var (
 	// ErrUnavailable: the provider did not answer, or answered something this
 	// service cannot read. Wrap it for the detail.
 	ErrUnavailable = errors.New("groups: provider unavailable")
+	// ErrOutcomeUnknown: the change was SENT and then no clear answer came (a timeout, a cut connection, a 5xx), so it
+	// may or may not have been made. Wrap it together with ErrUnavailable. A change that was never sent (no admin
+	// token, no connection) or that the provider clearly refused (a 4xx) is a plain ErrUnavailable: nothing was changed.
+	ErrOutcomeUnknown = errors.New("groups: the outcome of the change is unknown")
 )
 
 // Capabilities says what a provider can do; the page offers nothing else.

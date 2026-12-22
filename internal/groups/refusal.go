@@ -22,6 +22,7 @@ const (
 	CodeAlreadyExists    = "already_exists"
 	CodeInUse            = "in_use"
 	CodePeopleChanged    = "people_changed"
+	CodeTooManyPeople    = "too_many_people"
 	CodeInvalidName      = "invalid_name"
 	CodeTooMany          = "too_many_requests"
 	CodeUnavailable      = "provider_unavailable"
@@ -45,6 +46,7 @@ var statusOf = map[string]struct {
 	CodeAlreadyExists:    {409, "AlreadyExists"},
 	CodeInUse:            {409, "Conflict"},
 	CodePeopleChanged:    {409, "Conflict"},
+	CodeTooManyPeople:    {409, "Conflict"},
 	CodeInvalidName:      {422, "Invalid"},
 	CodeTooMany:          {429, "TooManyRequests"},
 	CodeUnavailable:      {503, "ServiceUnavailable"},

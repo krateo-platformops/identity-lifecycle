@@ -518,3 +518,48 @@ func TestPeopleLookups(t *testing.T) {
 		t.Fatalf("%v", err)
 	}
 }
+
+// A change is "unknown" only when it was sent and then a 5xx or a cut connection came; a clear 4xx, no token or no
+// connection at all means nothing was changed.
+func TestOutcomeUnknownOnlyWhenSent(t *testing.T) {
+	ctx := context.Background()
+	p, f := newKC(t)
+	g := f.addGroup("/a")
+	put := "PUT /groups/" + g.ID
+	for st, want := range map[int]bool{500: true, 502: true, 400: false, 403: false, 404: false} {
+		f.status = map[string]int{put: st}
+		err := p.SetDescription(ctx, g.ID, "d")
+		if err == nil || !errors.Is(err, groups.ErrUnavailable) && st != 404 {
+			t.Fatalf("%d: %v", st, err)
+		}
+		if got := errors.Is(err, groups.ErrOutcomeUnknown); got != want {
+			t.Errorf("status %d: unknown=%v, want %v (%v)", st, got, want, err)
+		}
+	}
+	// the connection is cut after the request went out
+	cut := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/token") {
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "t", "expires_in": 300, "token_type": "Bearer"})
+			return
+		}
+		if r.Method == http.MethodGet {
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "x1", "name": "a", "path": "/a"})
+			return
+		}
+		c, _, _ := w.(http.Hijacker).Hijack()
+		_ = c.Close()
+	}))
+	defer cut.Close()
+	pc := New(idp.NewKeycloak(idp.KeycloakOpts{BaseURL: cut.URL, Realm: "test", ClientID: "c", ClientSecret: "s"}))
+	if err := pc.SetDescription(ctx, "x1", "d"); !errors.Is(err, groups.ErrOutcomeUnknown) {
+		t.Errorf("cut connection: %v", err)
+	}
+	// nothing listens: the change was never sent
+	dead := httptest.NewServer(http.NotFoundHandler())
+	url := dead.URL
+	dead.Close()
+	pd := New(idp.NewKeycloak(idp.KeycloakOpts{BaseURL: url, Realm: "test", ClientID: "c", ClientSecret: "s"}))
+	if err := pd.SetDescription(ctx, "x1", "d"); err == nil || errors.Is(err, groups.ErrOutcomeUnknown) {
+		t.Errorf("no connection: %v", err)
+	}
+}

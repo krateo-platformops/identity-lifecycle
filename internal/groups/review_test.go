@@ -3,6 +3,9 @@ package groups
 import (
 	"context"
 	"errors"
+	"fmt"
+	"go.opentelemetry.io/otel/baggage"
+	"go.opentelemetry.io/otel/trace"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -70,7 +73,7 @@ func TestUnderstoodOrNotRuleBlocksDeletion(t *testing.T) {
 	g := r.prov.add("/projects")
 	r.prov.rules = []Rule{{Group: "/projects", Provider: "corp", Match: MatchOther}}
 	cs := causesOf(refused(t, r.change("DELETE", "/"+g.ID+"?people=0", ""), 409, CodeInUse))
-	if len(cs) != 1 || cs[0]["reason"] != "Rule" || !strings.Contains(cs[0]["message"].(string), "does not understand") {
+	if len(cs) != 1 || cs[0]["reason"] != "Rule" || cs[0]["message"] != "a rule of another kind" {
 		t.Fatalf("%v", cs)
 	}
 }
@@ -81,7 +84,7 @@ func TestRuleCauseNamesTheConditions(t *testing.T) {
 	r.prov.rules = []Rule{{Group: "/projects", Provider: "corp", Match: MatchExact,
 		Conditions: []Condition{{Attribute: "department", Value: "orders"}, {Attribute: "region", Value: "eu"}}}}
 	cs := causesOf(refused(t, r.change("DELETE", "/"+g.ID+"?people=0", ""), 409, CodeInUse))
-	if m := cs[0]["message"].(string); !strings.Contains(m, "(department = orders and region = eu)") {
+	if m := cs[0]["message"].(string); m != "department = orders and region = eu" {
 		t.Fatal(m)
 	}
 }
@@ -99,7 +102,7 @@ func TestPeopleLimit(t *testing.T) {
 func TestUnclearOutcomeIsSaidSo(t *testing.T) {
 	r := newRig(t)
 	g := r.prov.add("/projects")
-	r.prov.fail["SetDescription"] = errors.New("connection reset by peer")
+	r.prov.fail["SetDescription"] = fmt.Errorf("%w: %w: reset", ErrUnavailable, ErrOutcomeUnknown)
 	m := refused(t, r.change("PATCH", "/"+g.ID, `{"description":"d"}`), 503, CodeUnavailable)
 	cs := causesOf(m)
 	if len(cs) == 0 || cs[0]["reason"] != "OutcomeUnknown" {
@@ -212,5 +215,52 @@ func TestParseProtected(t *testing.T) {
 	}
 	if _, err := parseProtected("/admins,/devs"); err == nil {
 		t.Fatal("not JSON")
+	}
+}
+
+func TestNotUnknownWhenNothingWasSent(t *testing.T) {
+	r := newRig(t)
+	g := r.prov.add("/projects")
+	r.prov.fail["SetDescription"] = fmt.Errorf("%w: PUT answered 403", ErrUnavailable)
+	m := refused(t, r.change("PATCH", "/"+g.ID, `{"description":"d"}`), 503, CodeUnavailable)
+	if len(causesOf(m)) != 0 || strings.Contains(m["message"].(string), "may or may not") {
+		t.Fatalf("%v", m)
+	}
+	if e := r.rec.entries[len(r.rec.entries)-1]; e.Success || e.Unknown {
+		t.Fatalf("%+v", e)
+	}
+}
+
+// End succeeds and RemovePerson then fails: half done, and a repeated call finishes the job.
+func TestHalfDoneRemovalIsRetryable(t *testing.T) {
+	r := newRig(t)
+	g := r.prov.add("/projects")
+	p := r.prov.person("bob")
+	r.prov.join(g, p)
+	r.kube.memberships = []MembershipObject{{Name: "req-join", Namespace: "ns1"}}
+	r.prov.fail["RemovePerson"] = fmt.Errorf("%w: PUT answered 500", ErrUnavailable)
+	refused(t, r.change("DELETE", "/"+g.ID+"/people/"+p.ID, ""), 503, CodeUnavailable)
+	if len(r.kube.memberships) != 0 {
+		t.Fatal("the object was not ended")
+	}
+	delete(r.prov.fail, "RemovePerson")
+	if w := r.change("DELETE", "/"+g.ID+"/people/"+p.ID, ""); w.Code != 204 {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	if r.prov.members[g.ID][p.ID] {
+		t.Fatal("still a member")
+	}
+}
+
+func TestTraceContextIsTakenOverAndBaggageIgnored(t *testing.T) {
+	req := httptest.NewRequest("GET", "/x", nil)
+	req.Header.Set("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+	req.Header.Set("baggage", "session.id=abc")
+	sc := trace.SpanContextFromContext(traced(req))
+	if sc.TraceID().String() != "4bf92f3577b34da6a3ce929d0e0e4736" || !sc.IsRemote() {
+		t.Fatalf("%v", sc)
+	}
+	if bg := baggage.FromContext(traced(req)); bg.Len() != 0 {
+		t.Fatalf("baggage taken over: %v", bg)
 	}
 }

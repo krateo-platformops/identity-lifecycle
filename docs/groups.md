@@ -53,5 +53,9 @@ It needs a Kubernetes API (`KUBECONFIG` or in-cluster) that answers `SubjectAcce
 - A GroupMembership with a bare legacy group name is for the path in `status.groupPath`; while that is empty it is declared for every group with that last part.
 - Usernames are compared without case (Keycloak stores them in lower case).
 - A sign-in rule that names the group but is not understood is reported with `match: other` and no conditions, and blocks the deletion.
-- A change runs on a context of its own (60 s), not on the browser's. When it was sent and no clear answer came, the answer is 503 with `causes[0].reason` `OutcomeUnknown` and the audit record says the outcome is unknown.
+- A change runs on a context of its own (60 s), not on the browser's. Only when it was SENT and then a timeout, a cut connection or a 5xx came, the answer is 503 with `causes[0].reason` `OutcomeUnknown`. No admin token, no connection, or a clear 4xx from the provider (a 403 means the service's client lacks a role; it is logged with its status) is a plain 503: nothing was changed.
+- Deleting reads every person of the group first (by id and username); if they cannot all be read nothing is deleted. More than 10,000 people: 409 `too_many_people`.
+- A Rule cause's message is only the conditions (`department = orders and region = eu`), `everyone`, or `a rule of another kind`.
+- If ending an access request's membership object succeeds and the removal from the group then fails, it is logged and a repeated call finishes the job.
+- The request's `traceparent` is taken over for the audit records; inbound baggage is ignored.
 - People list: `limit` 1 to 500, default 100.

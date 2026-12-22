@@ -83,11 +83,17 @@ G() { # G METHOD PATH TOKEN [ORIGIN [BODY]] -> HTTP in $H, body in $W/g.json, he
   H=$(curl -sS -o "$W/g.json" -D "$W/g.h" -w '%{http_code}' -X "$m" "$GURL$p" ${t:+-H "Authorization: Bearer $t"} ${o:+-H "Origin: $o"} \
     ${b:+-H 'Content-Type: application/json' -d "$b"})
   cat "$W/g.json" >> "$W/all-responses.txt"
-  # Every answer is kept as an example for the frontend: neutral names, ids replaced, no token, no header but the status.
+  # Every answer is kept as an example for the frontend: request and status in the name, ids replaced, no token; the
+  # status and the headers that matter next to the body.
   EXN=$((${EXN:-0} + 1)); mkdir -p "$OUT/examples"
-  EXFILE=$(printf '%s/examples/%03d-%s-%s.json' "$OUT" "$EXN" "$m" "$H")
-  jq -n --arg m "$m" --arg p "$(sed -E 's/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/{id}/g' <<<"$p")" --argjson h "${H:-0}" \
-    --arg o "${o:+sent}" --slurpfile b "$W/g.json" '{request:{method:$m,path:("'"$PREFIX"'"+$p),origin:(if $o=="sent" then "the portal" else "none" end)},status:$h,body:($b[0] // null)}' > "$EXFILE" 2>/dev/null || rm -f "$EXFILE"
+  local np; np=$(sed -E 's/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/{id}/g' <<<"$p")
+  local slug; slug=$(sed -E 's/\?.*//; s/[{}]//g; s#^/##; s#/#-#g' <<<"$np"); slug=${slug:-groups}
+  EXFILE=$(printf '%s/examples/%03d-%s-%s-%s.json' "$OUT" "$EXN" "$m" "$slug" "$H")
+  jq -n --arg m "$m" --arg p "$np" --argjson h "${H:-0}" --arg o "${o:+sent}" --slurpfile b "$W/g.json" \
+    --rawfile hd "$W/g.h" '{request:{method:$m,path:("'"$PREFIX"'"+$p),origin:(if $o=="sent" then "the portal" else "none" end)},
+      status:$h,
+      headers:($hd|split("\r\n")|map(select(test("^(content-type|retry-after|location|www-authenticate):";"i"))|capture("^(?<k>[^:]+):\\s*(?<v>.*)$")|{(.k|ascii_downcase):.v})|add // {}),
+      body:($b[0] // null)}' > "$EXFILE" 2>/dev/null || rm -f "$EXFILE"
 }
 J() { jq -r "$1" "$W/g.json"; }
 want() { # want LABEL STATUS CODE-PREFIX
@@ -96,6 +102,7 @@ want() { # want LABEL STATUS CODE-PREFIX
   if [ "$H" = "$2" ] && { [ -z "${3:-}" ] || [[ "$msg" == "$3"* ]]; }; then pass "$1"; else fail "$1 (got $H '${msg:0:90}', want $2 ${3:-})"; fi
 }
 eq() { [ "$1" = "$2" ] && pass "$3" || fail "$3 (got '$1', want '$2')"; }
+exnote() { [ -f "${EXFILE:-}" ] && echo "$(basename "$EXFILE") $1" >> "$OUT/examples/index.txt"; }
 cause() { jq -r --argjson i "$1" '.details.causes[$i] | "\(.reason)|\(.field)"' "$W/g.json"; }
 
 # ===================================================================================================================
@@ -387,7 +394,7 @@ eq "$H" 200 "list answers 200"
 eq "$(J '.nested')" true "list: nested"; eq "$(J '.nameRule')" '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$' "list: nameRule"
 eq "$(J '.effectiveWithinSeconds')" 3600 "list: effectiveWithinSeconds"; eq "$(J '.can.change')" true "list: can.change for devs"; eq "$(J '.top.create')" true "list: top.create"
 eq "$(J '[.items[].name]|map(select(startswith("/tenants")))|join(",")')" "/tenants,/tenants/legacy" "list: a parent comes directly before its children"
-eq "$(J '[.items[]|select(.name=="/big")][0]|"\(.people) \(.peopleMore)"')" "100 true" "list: /big shows 100 and peopleMore"
+eq "$(J '[.items[]|select(.name=="/big")][0]|"\(.people) \(.peopleMore)"')" "100 true" "list: /big shows 100 and peopleMore"; exnote "a list with a capped number of people (people 100, peopleMore true)"
 eq "$(J '[.items[]|select(.name=="/admins")][0]|"\(.protected) \(.allows|length)"')" "true 0" "list: /admins is protected, allows nothing"
 eq "$(J '[.items[]|select(.name=="/tenants")][0]|"\(.fromInstallation) \(.allows|join(","))"')" "true people,createInside" "list: /tenants is the installation's"
 eq "$(J '[.items[]|select(.name=="/e2e")][0].allows|join(",")')" "people,describe,delete,createInside" "list: a plain group allows all four"
@@ -580,8 +587,9 @@ kubectl delete clusterrolebinding e2e-bare >/dev/null
 UN=$(mkgroup unclear)
 adm POST /identity-provider/instances/corp/mappers "$(jq -nc '{name:"unclear-rule",identityProviderAlias:"corp",identityProviderMapper:"oidc-advanced-group-idp-mapper",config:{syncMode:"FORCE",group:"/unclear",claims:"not json"}}')" >/dev/null
 if [ "$ADM_CODE" = 201 ]; then
+  G GET "/$UN" "$SESSION"; eq "$(J '.rules[0].match')" other "rules: the detail shows match other"; exnote "a group with a rule of match other"
   G DELETE "/$UN?people=0" "$EXCH" "$ORIGIN"; want "rules: a rule that is not understood blocks the deletion" 409 in_use
-  eq "$(J '[.details.causes[]|select(.reason=="Rule")|.message]|join("|")|contains("does not understand")')" true "rules: the cause says it is not understood"
+  eq "$(J '[.details.causes[]|select(.reason=="Rule")|.message]|join("|")')" "a rule of another kind" "rules: the cause message is the contract's"
 else info "Keycloak refused a group mapper with unreadable claims ($ADM_CODE): the not-understood rule is covered by unit tests only"; fi
 # the chart's refusals
 helm template il "$W/chart" -f "$W/values.yaml" --set 'groups.protected={}' > "$W/t1.out" 2>&1 && fail "chart: rendered with no protected group" || { grep -q 'groups.protected is required' "$W/t1.out" && pass "chart: no protected group refuses to render, naming groups.protected" || fail "chart: wrong refusal: $(tail -2 "$W/t1.out")"; }
@@ -612,6 +620,100 @@ if [ "$XCODE" = 200 ]; then
     && pass "second_factor_needed with the platform marker, for an auth_time older than 5 minutes" || fail "stale auth_time: $H $(cat "$W/g.json")"
 else info "authn refused the exchange of a $SINCE s old step-up token ($XCODE): its stepUpMaxAge for $AUD is below the service's 5 minutes, so the service's own check cannot be reached from here (unit-tested)"; fi
 
+step "a proxy in front of Keycloak that swallows one answer: a change that went through and was never confirmed"
+kubectl -n "$NS" apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kc-proxy
+data:
+  proxy.py: |
+    import http.client, http.server, socketserver, threading
+    UP = ("keycloak", 8080)
+    SWALLOW = {"armed": False}
+    class H(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        def log_message(self, *a): pass
+        def handle_any(self):
+            if self.path == "/__swallow":
+                SWALLOW["armed"] = True
+                self.send_response(204); self.send_header("Content-Length", "0"); self.end_headers(); return
+            n = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(n) if n else None
+            c = http.client.HTTPConnection(UP[0], UP[1], timeout=60)
+            hdr = {k: v for k, v in self.headers.items() if k.lower() not in ("connection", "keep-alive")}
+            c.request(self.command, self.path, body, hdr)
+            r = c.getresponse(); data = r.read()
+            if SWALLOW["armed"] and self.command in ("PUT", "POST", "DELETE", "PATCH") and "/groups" in self.path and "/token" not in self.path:
+                # the change went through; the answer is dropped and the connection cut
+                SWALLOW["armed"] = False
+                self.close_connection = True
+                self.connection.shutdown(2)
+                return
+            self.send_response(r.status)
+            for k, v in r.getheaders():
+                if k.lower() not in ("transfer-encoding", "connection", "content-length"):
+                    self.send_header(k, v)
+            self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
+        do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = handle_any
+    class S(socketserver.ThreadingMixIn, http.server.HTTPServer):
+        daemon_threads = True
+    S(("0.0.0.0", 8080), H).serve_forever()
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: kc-proxy
+  labels:
+    app: kc-proxy
+spec:
+  containers:
+    - name: proxy
+      image: ${PROXY_IMAGE:-python:3.13-alpine}
+      command:
+        - python3
+        - /app/proxy.py
+      volumeMounts:
+        - name: app
+          mountPath: /app
+  volumes:
+    - name: app
+      configMap:
+        name: kc-proxy
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kc-proxy
+spec:
+  selector:
+    app: kc-proxy
+  ports:
+    - port: 8080
+      targetPort: 8080
+YAML
+kubectl -n "$NS" wait --for=condition=Ready pod/kc-proxy --timeout=180s >/dev/null && pass "the Keycloak proxy is Ready" || fail "proxy not Ready"
+cat > "$W/proxy.yaml" <<YAML
+groups:
+  keycloak:
+    url: http://kc-proxy.$NS.svc:8080
+YAML
+helm upgrade il "$W/chart" -n "$NS" -f "$W/values.yaml" -f "$W/proxy.yaml" --wait --timeout 5m > "$W/il3.log" 2>&1 && pass "the service now reaches Keycloak through the proxy" || fail "upgrade to the proxy: $(tail -3 "$W/il3.log")"
+kubectl -n "$NS" rollout status deploy/identity-lifecycle-groups --timeout=180s >/dev/null
+kill "${PIDS[@]: -1}" 2>/dev/null; sleep 1
+kubectl -n "$NS" port-forward svc/identity-lifecycle-groups 18091:80 > "$W/pf-groups2.log" 2>&1 & PIDS+=($!)
+for _ in $(seq 1 30); do curl -sf -o /dev/null http://127.0.0.1:18091/healthz && break; sleep 1; done
+UK=$(mkgroup unknown-outcome)
+kubectl -n "$NS" exec kc-proxy -- python3 -c "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/__swallow')" >/dev/null 2>&1 && pass "the proxy is armed to swallow the next change's answer" || fail "cannot arm the proxy"
+G PATCH "/$UK" "$EXCH" "$ORIGIN" '{"description":"set through the proxy"}'
+want "an answer lost after the change: 503" 503 provider_unavailable
+exnote "a change that ends in OutcomeUnknown (503, causes[0].reason)"
+eq "$(J '.details.causes[0].reason')" OutcomeUnknown "causes[0].reason is OutcomeUnknown"
+grep -qi '^retry-after:' "$W/g.h" && pass "OutcomeUnknown carries Retry-After" || fail "no Retry-After"
+eq "$(adm GET "/groups/$UK" | jq -r '.description // empty')" "set through the proxy" "the change had in fact been made (unknown means unknown)"
+sleep 4; audit_records > "$W/records-unknown.json"
+jq -e 'any(.[]; .a["krateo.action"]=="group.describe" and (.body|test("unknown")))' "$W/records-unknown.json" >/dev/null && pass "audit: the record says the outcome is unknown" || fail "audit: no unknown record"
+
 step "NetworkPolicy enforced: the Gateway and the portal's backend reach the service, any other pod does not"
 cat > "$W/netpol.yaml" <<YAML
 groups:
@@ -626,7 +728,7 @@ groups:
       name: gw
       namespace: gw-system
 YAML
-helm upgrade il "$W/chart" -n "$NS" -f "$W/values.yaml" -f "$W/netpol.yaml" --wait --timeout 5m > "$W/il2.log" 2>&1 && pass "upgrade with groups.networkPolicy.enabled and the portal backend as extraFrom" || { fail "upgrade: $(tail -3 "$W/il2.log")"; }
+helm upgrade il "$W/chart" -n "$NS" -f "$W/values.yaml" -f "$W/proxy.yaml" -f "$W/netpol.yaml" --wait --timeout 5m > "$W/il2.log" 2>&1 && pass "upgrade with groups.networkPolicy.enabled and the portal backend as extraFrom" || { fail "upgrade: $(tail -3 "$W/il2.log")"; }
 kubectl -n "$NS" get networkpolicy identity-lifecycle-groups >/dev/null 2>&1 && pass "the NetworkPolicy exists" || fail "no NetworkPolicy"
 CURLIMG=${CURL_IMAGE:-curlimages/curl:8.11.1}
 kubectl -n "$NS" run reader-allowed --image="$CURLIMG" --labels=app=portal-backend --restart=Never --command -- sleep 900 >/dev/null

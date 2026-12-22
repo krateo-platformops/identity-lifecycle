@@ -274,16 +274,35 @@ func TestRefusal_people_changed(t *testing.T) {
 			t.Fatalf("%d %s", w.Code, w.Body)
 		}
 	})
-	t.Run("a group over the cap is compared with the cap", func(t *testing.T) {
+	t.Run("a group over the cap is refused", func(t *testing.T) {
 		r := newRig(t)
 		g := r.prov.add("/big")
-		_ = g
-		g = r.prov.add("/big")
-		for i := 0; i < CountCap+5; i++ {
-			r.prov.join(g, Person{ID: fmt.Sprint("p", i)})
+		for i := 0; i < CountCap+1; i++ {
+			r.prov.join(g, r.prov.person(fmt.Sprint("p", i)))
+		}
+		refused(t, r.change("DELETE", fmt.Sprintf("/%s?people=%d", g.ID, CountCap), ""), 409, CodeTooManyPeople)
+		if r.prov.byName("/big") == nil {
+			t.Fatal("deleted")
+		}
+	})
+	t.Run("exactly the cap is fine", func(t *testing.T) {
+		r := newRig(t)
+		g := r.prov.add("/big")
+		for i := 0; i < CountCap; i++ {
+			r.prov.join(g, r.prov.person(fmt.Sprint("p", i)))
 		}
 		if w := r.change("DELETE", fmt.Sprintf("/%s?people=%d", g.ID, CountCap), ""); w.Code != 204 {
 			t.Fatalf("%d %s", w.Code, w.Body)
+		}
+	})
+	t.Run("people that cannot all be read: nothing is deleted", func(t *testing.T) {
+		r := newRig(t)
+		g := r.prov.add("/p")
+		r.prov.join(g, r.prov.person("bob"))
+		r.prov.fail["People"] = fmt.Errorf("%w: down", ErrUnavailable)
+		refused(t, r.change("DELETE", "/"+g.ID+"?people=1", ""), 503, CodeUnavailable)
+		if r.prov.byName("/p") == nil || r.prov.calls["DeleteGroup"] != 0 {
+			t.Fatal("deleted")
 		}
 	})
 }
@@ -337,6 +356,7 @@ func TestRemovingAPersonEndsTheirAccessRequestMembership(t *testing.T) {
 	}
 	t.Run("the object that cannot be ended stops the removal", func(t *testing.T) {
 		r.prov.join(g, bob)
+		r.kube.memberships = []MembershipObject{{Namespace: "ns1", Name: "req-join"}}
 		r.kube.fail["End"] = errors.New("denied")
 		refused(t, r.change("DELETE", "/"+g.ID+"/people/"+bob.ID, ""), 503, CodeUnavailable)
 		if !r.prov.members[g.ID][bob.ID] {

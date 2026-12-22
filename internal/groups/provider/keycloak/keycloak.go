@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
@@ -72,6 +73,20 @@ func unavailable(format string, a ...any) error {
 	return fmt.Errorf("%w: %s", groups.ErrUnavailable, fmt.Sprintf(format, a...))
 }
 
+// unknown: the request was sent and the answer is missing or broken.
+func unknown(format string, a ...any) error {
+	return fmt.Errorf("%w: %w: %s", groups.ErrUnavailable, groups.ErrOutcomeUnknown, fmt.Sprintf(format, a...))
+}
+
+// sent: the error came after the request left, not from setting up the connection.
+func sent(err error) bool {
+	var oe *net.OpError
+	if errors.As(err, &oe) && oe.Op == "dial" {
+		return false
+	}
+	return true
+}
+
 // do sends an admin request. A 2xx answer is decoded into out (when not nil). A status listed in tolerate is
 // returned as status with no error, for the caller to interpret; any other status is an error.
 func (p *Provider) do(ctx context.Context, method, path string, q url.Values, in, out any, tolerate ...int) (int, http.Header, error) {
@@ -101,6 +116,9 @@ func (p *Provider) do(ctx context.Context, method, path string, q url.Values, in
 	}
 	res, err := p.kc.HTTPClient().Do(req)
 	if err != nil {
+		if method != http.MethodGet && sent(err) {
+			return 0, nil, unknown("%s %s: %v", method, trimQuery(path), errors.Unwrap(err))
+		}
 		return 0, nil, unavailable("%s %s: %v", method, trimQuery(path), errors.Unwrap(err))
 	}
 	defer res.Body.Close()
@@ -111,6 +129,10 @@ func (p *Provider) do(ctx context.Context, method, path string, q url.Values, in
 		}
 	}
 	if res.StatusCode < 200 || res.StatusCode > 299 {
+		if res.StatusCode >= 500 && method != http.MethodGet {
+			return res.StatusCode, res.Header, unknown("%s %s answered %d", method, trimQuery(path), res.StatusCode)
+		}
+		// A 4xx is a clear refusal: nothing was changed. A 403 means this service's client lacks a role.
 		return res.StatusCode, res.Header, unavailable("%s %s answered %d", method, trimQuery(path), res.StatusCode)
 	}
 	if out != nil {

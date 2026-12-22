@@ -330,8 +330,18 @@ func (c *fakeCluster) Memberships(context.Context, string, string) ([]Membership
 	return c.memberships, c.fail["Memberships"]
 }
 func (c *fakeCluster) End(_ context.Context, m MembershipObject) error {
+	if err := c.fail["End"]; err != nil {
+		return err
+	}
 	c.ended = append(c.ended, m)
-	return c.fail["End"]
+	var left []MembershipObject
+	for _, x := range c.memberships {
+		if x != m {
+			left = append(left, x)
+		}
+	}
+	c.memberships = left
+	return nil
 }
 
 type fakeAuth struct {
