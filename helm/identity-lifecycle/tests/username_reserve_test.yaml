@@ -1,0 +1,65 @@
+# Reserving a name for an account before its first sign-in: off by default, and on only with
+# authn's CRD serving spec.usernameReserve (authn >= 0.82.0).
+suite: username reserve
+templates:
+  - templates/deployment.yaml
+  - templates/accessrequest.yaml
+release:
+  name: il
+  namespace: krateo-system
+set:
+  groupMemberships:
+    kog:
+      configurationRef:
+        name: keycloak-admin
+        namespace: krateo-system
+  accessRequest:
+    enabled: true
+    authn: {usernameCheckCRDVerified: true}
+    keycloak: {url: "https://kc.example.com", realm: krateo, issuer: "https://kc.example.com/realms/krateo", clientId: il, clientSecretRef: {name: kc, key: secret}}
+    confirmation: {linkBaseUrl: "https://cmp.example.com/request-access/confirm"}
+    smtp: {mailbox: noreply@example.com, host: smtp.example.com, clientId: app, token: {url: "https://idp.example.com/oauth2/token", scope: smtp.send}}
+tests:
+  - it: is off by default, with nothing sent to authn's mapping
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_AR_AUTHN_USERNAME_RESERVE, value: "true"}
+        template: templates/deployment.yaml
+      - notExists:
+          path: spec.usernameReserve
+        documentSelector:
+          path: kind
+          value: ServiceAccount
+        template: templates/accessrequest.yaml
+
+  - it: refuses to turn on without a way to verify the CRD
+    set:
+      accessRequest.authn.usernameReserve.enabled: true
+    asserts:
+      - failedTemplate:
+          errorPattern: "cannot verify authn's ServiceAccount mapping CRD serves spec.usernameReserve"
+        template: templates/accessrequest.yaml
+
+  - it: turns on, opting the ServiceAccount in
+    set:
+      accessRequest.authn.usernameReserve: {enabled: true, crdVerified: true}
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_AR_AUTHN_USERNAME_RESERVE, value: "true"}
+        template: templates/deployment.yaml
+      - equal:
+          path: spec.usernameReserve.allowed
+          value: true
+        documentSelector:
+          path: kind
+          value: ServiceAccount
+        template: templates/accessrequest.yaml
+      - equal:
+          path: spec.usernameCheck.allowed
+          value: true
+        documentSelector:
+          path: kind
+          value: ServiceAccount
+        template: templates/accessrequest.yaml

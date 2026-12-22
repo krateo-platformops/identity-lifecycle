@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -227,6 +228,8 @@ type connector struct {
 	newMembers func(idp.KeycloakOpts) idp.GroupMemberReader
 	crm        crm.Provider
 	names      NameChecker
+	// unknownSignedIn makes the log line about an authn that does not say signedIn appear once, not on every poll.
+	unknownSignedIn sync.Once
 }
 
 // A NameChecker is authn's username check (authn.Client).
@@ -248,7 +251,7 @@ func newConnector(kube client.Client, reader client.Reader, opts option.AccessRe
 		audit: em, excluded: excluded, tracer: otel.Tracer(tracerName), now: time.Now,
 		newGateway: func(o idp.KeycloakOpts) idp.UserGateway { return idp.NewKeycloak(o) },
 		newMembers: func(o idp.KeycloakOpts) idp.GroupMemberReader { return idp.NewKeycloak(o) },
-		names:      authn.New(authn.Config{URL: opts.Authn.URL, TokenFile: opts.Authn.TokenFile, CAFile: opts.Authn.CAFile}),
+		names:      authn.New(authn.Config{URL: opts.Authn.URL, TokenFile: opts.Authn.TokenFile, CAFile: opts.Authn.CAFile, UsernameReserve: opts.Authn.UsernameReserve}),
 	}
 	if opts.CRM != nil {
 		c.crm = opts.CRM
@@ -266,22 +269,23 @@ func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconcile
 		return nil, err
 	}
 	return &external{
-		kube:       c.kube,
-		reader:     c.reader,
-		opts:       c.opts,
-		gw:         gw,
-		idpAddress: c.opts.KeycloakBaseURL,
-		crm:        c.crm,
-		names:      c.names,
-		log:        c.log.WithValues("name", cr.Name, "namespace", cr.Namespace),
-		rec:        c.rec,
-		audit:      c.audit,
-		excluded:   c.excluded,
-		emails:     c.emails,
-		cap:        c.cap,
-		tracer:     c.tracer,
-		now:        c.now,
-		jitter:     c.jitter,
+		kube:            c.kube,
+		reader:          c.reader,
+		opts:            c.opts,
+		gw:              gw,
+		idpAddress:      c.opts.KeycloakBaseURL,
+		crm:             c.crm,
+		names:           c.names,
+		unknownSignedIn: &c.unknownSignedIn,
+		log:             c.log.WithValues("name", cr.Name, "namespace", cr.Namespace),
+		rec:             c.rec,
+		audit:           c.audit,
+		excluded:        c.excluded,
+		emails:          c.emails,
+		cap:             c.cap,
+		tracer:          c.tracer,
+		now:             c.now,
+		jitter:          c.jitter,
 	}, nil
 }
 
@@ -343,15 +347,17 @@ type external struct {
 	idpAddress string
 	crm        crm.Provider
 	names      NameChecker
-	log        logging.Logger
-	rec        plumbingevent.Recorder
-	audit      *audit.Emitter
-	excluded   *auditing.Excluded
-	tracer     trace.Tracer
-	now        func() time.Time
-	emails     *emailFailures
-	cap        *capWatch
-	jitter     func() float64
+	// unknownSignedIn is the connector's, shared by every pass.
+	unknownSignedIn *sync.Once
+	log             logging.Logger
+	rec             plumbingevent.Recorder
+	audit           *audit.Emitter
+	excluded        *auditing.Excluded
+	tracer          trace.Tracer
+	now             func() time.Time
+	emails          *emailFailures
+	cap             *capWatch
+	jitter          func() float64
 
 	plan plan
 	// priorTrial is the choice Observe found to carry out first, or nil.

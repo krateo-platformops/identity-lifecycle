@@ -206,6 +206,15 @@ accessRequest:
     url: http://authn-internal.krateo-system.svc:8090
     namespace: krateo-system
     usernameCheckCRDVerified: false
+    # Reserve a name for an account before its first sign-in (authn's POST /usernames/reserve and /release;
+    # needs authn >= 0.82.0 AND authn-crds from authn's main: the mapping's spec.usernameReserve, which this chart
+    # then sets). OFF by default: nothing is reserved and everything works as before. With it on, "has signed in"
+    # is taken from the check's signedIn field, so authn's check must have that field (>= 0.82.0): without it
+    # no one counts as signed in. In production keep it off until authn names the version that writes the values
+    # of audit v0.27.0. crdVerified: true asserts the CRD where there is no cluster to look in (helm template, CI).
+    usernameReserve:
+      enabled: false
+      crdVerified: false
     # authn's internal listener over HTTPS (authn >= 0.49.0 with internal.tls): set url to
     # https://... and name the ConfigMap key holding the CA that signs authn's certificate, e.g. the
     # one a trust-manager Bundle publishes into this namespace. The controller trusts exactly that CA

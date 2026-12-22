@@ -682,6 +682,15 @@ ones before it):
    adopts it without a second create. Any other user holding the name is a `Conflict`. The
    realm's user profile must declare the attribute, admin-only (krateo-keycloak-realm 0.3.0
    does); a realm that drops it never adopts.
+   **Reserving the name (opt-in, off by default).** With `accessRequest.authn.usernameReserve.enabled`
+   the client can also call authn's `POST /usernames/reserve` and `/usernames/release` (authn >= 0.82.0, and
+   authn-crds from authn's main so the mapping serves `spec.usernameReserve`, which the chart then sets;
+   `crdVerified: true` asserts it where there is no cluster to look in). Every answer is one of four
+   classes: go on (reserved, released, still in use, or reserving off), try again soon (authn undecided),
+   an operator must act (the mapping lacks the opt-in, or the credentials), or final (the name cannot be used).
+   With it on, "this user signed in" is taken from the check's `signedIn` field (a reserved name gives
+   `claimedBy: you` too): only `signedIn: true` counts, and an authn that does not send the field
+   counts as not signed in (one log line says so). Off, nothing is sent and the check reads as before.
 2. **The Keycloak user**: `POST /admin/realms/{realm}/users`, enabled, with the email not
    verified and no credential; `status.keycloakUserId` is the id of Keycloak's `201`. A `409`
    (taken in between) is a `Conflict`. Then a `GroupMembership` for the user and `accessRequest.group` (`/tenants`) is created, labelled
