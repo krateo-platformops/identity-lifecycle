@@ -164,6 +164,42 @@ type GroupMemberReader interface {
 
 var _ GroupMemberReader = (*Keycloak)(nil)
 
+// GroupExists reports whether the realm has a group with this full path. Only a 404
+// means no: any other failure is an error, never "not found".
+func (k *Keycloak) GroupExists(ctx context.Context, path string) (bool, error) {
+	if !strings.HasPrefix(path, "/") || len(path) < 2 {
+		return false, fmt.Errorf("keycloak: group path %q is not a full path", path)
+	}
+	tok, err := k.token(ctx)
+	if err != nil {
+		return false, err
+	}
+	g, err := k.groupByPath(ctx, tok, path)
+	return g != nil, err
+}
+
+// groupByPath is the group with this full path, nil when there is none.
+//
+//	GET /admin/realms/{realm}/group-by-path/{path}
+func (k *Keycloak) groupByPath(ctx context.Context, tok, path string) (*keycloakGroup, error) {
+	segs := strings.Split(strings.TrimPrefix(path, "/"), "/")
+	for i, s := range segs {
+		segs[i] = url.PathEscape(s)
+	}
+	var g keycloakGroup
+	uri := fmt.Sprintf("%s/admin/realms/%s/group-by-path/%s", k.baseURL(), url.PathEscape(k.opts.Realm), strings.Join(segs, "/"))
+	if err := k.getJSON(ctx, tok, uri, &g); err != nil {
+		if errors.Is(err, errNotFound) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("keycloak: group by path %q: %w", path, err)
+	}
+	if g.ID == "" || (g.Path != "" && g.Path != path) {
+		return nil, fmt.Errorf("keycloak: group by path %q answered another group", path)
+	}
+	return &g, nil
+}
+
 // GroupMembers implements GroupMemberReader. It reads the group by its path,
 // then its members a page at a time (first/max) until a page is short.
 //
@@ -180,23 +216,11 @@ func (k *Keycloak) GroupMembers(ctx context.Context, path string) ([]string, boo
 	if err != nil {
 		return nil, false, err
 	}
-	segs := strings.Split(strings.TrimPrefix(path, "/"), "/")
-	for i, s := range segs {
-		segs[i] = url.PathEscape(s)
+	g, err := k.groupByPath(ctx, tok, path)
+	if err != nil || g == nil {
+		return nil, false, err
 	}
 	realm := url.PathEscape(k.opts.Realm)
-
-	var g keycloakGroup
-	uri := fmt.Sprintf("%s/admin/realms/%s/group-by-path/%s", k.baseURL(), realm, strings.Join(segs, "/"))
-	if err := k.getJSON(ctx, tok, uri, &g); err != nil {
-		if errors.Is(err, errNotFound) {
-			return nil, false, nil
-		}
-		return nil, false, fmt.Errorf("keycloak: group by path %q: %w", path, err)
-	}
-	if g.ID == "" || (g.Path != "" && g.Path != path) {
-		return nil, false, fmt.Errorf("keycloak: group by path %q answered another group", path)
-	}
 
 	size := k.opts.PageSize
 	if size <= 0 {

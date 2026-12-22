@@ -68,6 +68,8 @@ func (s *Steps) Join(ctx context.Context, want *groupmembershipv1alpha1.GroupMem
 	switch m := gm.Status.Member; {
 	case !SameMembership(gm.Spec, want.Spec):
 		j.State = JoinConflict
+	case !gm.DeletionTimestamp.IsZero():
+		// It still says member, but it is on its way out: wait until it is gone.
 	case m != nil && *m && gm.Status.Phase == groupmembershipv1alpha1.PhaseMember:
 		j.State = JoinMember
 	case admitted.Status == metav1.ConditionFalse && admitted.Reason == groupmembershipv1alpha1.ReasonNotAdmitted:

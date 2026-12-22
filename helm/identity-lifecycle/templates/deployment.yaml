@@ -64,6 +64,16 @@ spec:
             {{- end }}
             {{- end }}
             {{- end }}
+            {{- with .Values.accountInvitation }}
+            {{- if .enabled }}
+            - name: IDENTITY_LIFECYCLE_AI_ENABLED
+              value: "true"
+            - name: IDENTITY_LIFECYCLE_AI_ALLOWED_GROUPS
+              value: {{ toJson .allowedGroups | quote }}
+            - name: IDENTITY_LIFECYCLE_AI_PROTECTED_GROUPS
+              value: {{ toJson (concat .protectedGroups $.Values.accessRequest.deciders.groups) | quote }}
+            {{- end }}
+            {{- end }}
             {{- with .Values.groupMemberships }}
             - name: IDENTITY_LIFECYCLE_GM_ENABLED
               value: {{ .enabled | default false | quote }}

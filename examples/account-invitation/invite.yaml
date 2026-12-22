@@ -1,9 +1,6 @@
 # An administrator invites a person (accountInvitation.enabled). The name is the username. The
 # admission policy stamps access.krateo.io/invited-by with whoever creates it; the spec cannot be
 # changed afterwards. Delete it before the first sign-in to withdraw the invitation.
-#
-# The controller that creates the account and sends the mail is not in this release (README,
-# "Invitations").
 apiVersion: identity.krateo.io/v1alpha1
 kind: AccountInvitation
 metadata:

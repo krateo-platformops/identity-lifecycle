@@ -3,6 +3,7 @@
 suite: accountInvitation
 templates:
   - templates/accountinvitation.yaml
+  - templates/deployment.yaml
 release:
   name: il
   namespace: krateo-system
@@ -18,11 +19,13 @@ set:
     smtp: {mailbox: noreply@example.com, host: smtp.example.com, clientId: app, token: {url: "https://idp.example.com/oauth2/token", scope: smtp.send}}
 tests:
   - it: renders nothing by default
+    template: templates/accountinvitation.yaml
     asserts:
       - hasDocuments:
           count: 0
 
   - it: renders nothing while off, whatever the lists say
+    template: templates/accountinvitation.yaml
     set:
       accountInvitation: {allowedGroups: [/a], protectedGroups: [b]}
     asserts:
@@ -30,6 +33,7 @@ tests:
           count: 0
 
   - it: is refused without accessRequest
+    template: templates/accountinvitation.yaml
     set:
       accountInvitation: {enabled: true}
       accessRequest: {enabled: false}
@@ -38,12 +42,13 @@ tests:
           errorPattern: accountInvitation.enabled needs accessRequest.enabled
 
   - it: puts every namespaced object into the requests' namespace
+    template: templates/accountinvitation.yaml
     set:
       accountInvitation: {enabled: true}
       accessRequest: {namespace: people}
     asserts:
       - hasDocuments:
-          count: 7
+          count: 9
       - equal:
           path: metadata.namespace
           value: people
@@ -72,8 +77,17 @@ tests:
           path: kind
           value: ClusterRole
         documentIndex: 6
+      - equal:
+          path: kind
+          value: ClusterRoleBinding
+        documentIndex: 7
+      - equal:
+          path: kind
+          value: ClusterRole
+        documentIndex: 8
 
   - it: gives the deciders the invitations and the one ConfigMap, nothing on the status
+    template: templates/accountinvitation.yaml
     set:
       accountInvitation: {enabled: true}
     documentSelector:
@@ -92,6 +106,7 @@ tests:
               verbs: ["get"]
 
   - it: binds exactly the deciders
+    template: templates/accountinvitation.yaml
     set:
       accountInvitation: {enabled: true}
       accessRequest: {deciders: {groups: [admins, leads], users: [carol]}}
@@ -107,14 +122,16 @@ tests:
             - {kind: User, apiGroup: rbac.authorization.k8s.io, name: carol}
 
   - it: grants nobody anything without deciders
+    template: templates/accountinvitation.yaml
     set:
       accountInvitation: {enabled: true}
       accessRequest: {deciders: {groups: [], users: []}}
     asserts:
       - hasDocuments:
-          count: 5
+          count: 7
 
   - it: lists the allowed groups for the form, also next to protected ones
+    template: templates/accountinvitation.yaml
     set:
       accountInvitation:
         enabled: true
@@ -132,6 +149,7 @@ tests:
           value: {allowedGroups: '["/team-a","/team-ab","/org","/org/leadsmen"]'}
 
   - it: "fails, naming the group: protected itself"
+    template: templates/accountinvitation.yaml
     set:
       accountInvitation: {enabled: true, allowedGroups: [/ok, "/org/leads"], protectedGroups: [/org/leads/, ops]}
     asserts:
@@ -139,6 +157,7 @@ tests:
           errorPattern: allowedGroups has /org/leads, which is protected
 
   - it: "fails, naming the group: below a protected one"
+    template: templates/accountinvitation.yaml
     set:
       accountInvitation: {enabled: true, allowedGroups: [/ok, "/org/leads/x"], protectedGroups: [/org/leads/, ops]}
     asserts:
@@ -146,6 +165,7 @@ tests:
           errorPattern: allowedGroups has /org/leads/x, which is protected
 
   - it: "fails, naming the group: the administrators' group in another case"
+    template: templates/accountinvitation.yaml
     set:
       accountInvitation: {enabled: true, allowedGroups: [/ok, "/platform/Admins"], protectedGroups: [/org/leads/, ops]}
     asserts:
@@ -153,6 +173,7 @@ tests:
           errorPattern: allowedGroups has /platform/Admins, which is protected
 
   - it: "fails, naming the group: a protected name as a segment"
+    template: templates/accountinvitation.yaml
     set:
       accountInvitation: {enabled: true, allowedGroups: [/ok, "/ops/eu"], protectedGroups: [/org/leads/, ops]}
     asserts:
@@ -160,6 +181,7 @@ tests:
           errorPattern: allowedGroups has /ops/eu, which is protected
 
   - it: "fails, naming the group: a protected name after an escaped slash"
+    template: templates/accountinvitation.yaml
     set:
       accountInvitation: {enabled: true, allowedGroups: [/ok, "/x~/ops"], protectedGroups: [/org/leads/, ops]}
     asserts:
@@ -167,6 +189,7 @@ tests:
           errorPattern: allowedGroups has /x~/ops, which is protected
 
   - it: renders an empty list, not null, without allowed groups
+    template: templates/accountinvitation.yaml
     set:
       accountInvitation: {enabled: true}
     documentSelector:
@@ -178,6 +201,7 @@ tests:
           value: "[]"
 
   - it: tells paths from names by the slash in front
+    template: templates/accountinvitation.yaml
     set:
       accountInvitation: {enabled: true}
       accessRequest: {deciders: {groups: [/platform/admins, admins, org/leads]}}
@@ -194,6 +218,7 @@ tests:
           content: {name: protectedNames, expression: '["admins","org/leads"]'}
 
   - it: names the controller by its real ServiceAccount
+    template: templates/accountinvitation.yaml
     set:
       accountInvitation: {enabled: true}
       serviceAccount: {name: custom}
@@ -206,13 +231,52 @@ tests:
           path: spec.variables
           content: {name: isController, expression: "request.userInfo.username == 'system:serviceaccount:krateo-system:custom'"}
 
+  - it: gives the controller its rights outside the namespace, and neither create nor delete
+    template: templates/accountinvitation.yaml
+    set:
+      accountInvitation: {enabled: true}
+    documentIndex: 6
+    asserts:
+      - equal: {path: metadata.name, value: identity-lifecycle-account-invitations-controller}
+      - equal:
+          path: rules
+          value:
+            - apiGroups: ["identity.krateo.io"]
+              resources: ["accountinvitations"]
+              verbs: ["get", "list", "watch", "update"]
+            - apiGroups: ["identity.krateo.io"]
+              resources: ["accountinvitations/status"]
+              verbs: ["update"]
+
+  - it: hands the controller the lists, the administrators' groups among the protected ones
+    template: templates/deployment.yaml
+    set:
+      accountInvitation: {enabled: true, allowedGroups: [/a], protectedGroups: [ops]}
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_AI_ALLOWED_GROUPS, value: '["/a"]'}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_AI_PROTECTED_GROUPS, value: '["ops","admins"]'}
+
+  - it: gives the Deployment nothing while off
+    template: templates/deployment.yaml
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_AI_ENABLED}
+          any: true
+
   - it: refuses an unknown key
+    template: templates/accountinvitation.yaml
     set:
       accountInvitation: {enabled: true, allowedGroup: /a}
     asserts:
       - failedTemplate: {}
 
   - it: refuses an allowed group that is no full path
+    template: templates/accountinvitation.yaml
     set:
       accountInvitation: {enabled: true, allowedGroups: [team-a]}
     asserts:

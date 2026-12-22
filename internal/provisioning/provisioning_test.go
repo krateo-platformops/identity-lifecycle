@@ -186,6 +186,10 @@ func TestJoin(t *testing.T) {
 		{"member, but the phase is not", func(gm *groupmembershipv1alpha1.GroupMembership) { gm.Status.Member = ptr.To(true) }, JoinPending, false},
 		{"not admitted", func(gm *groupmembershipv1alpha1.GroupMembership) { gm.Status.SetConditions(refused) }, JoinNotAdmitted, false},
 		{"a member of another group", func(gm *groupmembershipv1alpha1.GroupMembership) { member(gm); gm.Spec.Group = "/team-b" }, JoinConflict, false},
+		{"a member, but on its way out", func(gm *groupmembershipv1alpha1.GroupMembership) {
+			member(gm)
+			gm.Finalizers, gm.DeletionTimestamp = []string{"test/leave"}, ptr.To(metav1.Now())
+		}, JoinPending, false},
 		{"another user's", func(gm *groupmembershipv1alpha1.GroupMembership) { gm.Spec.Username = "eve" }, JoinConflict, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {

@@ -157,8 +157,9 @@ spec:
                   type: object
                 type: array
               failures:
-                description: 'Failures: consecutive failed attempts at the current
-                  step; reset by a success.'
+                description: |-
+                  Failures: consecutive attempts at the current step without a success. An attempt to
+                  send the mail is counted before it is made.
                 format: int32
                 type: integer
               invitedBy:
@@ -195,6 +196,12 @@ spec:
                 type: string
               signedInAt:
                 description: 'SignedInAt: when the first sign-in was observed.'
+                format: date-time
+                type: string
+              usernameReservedAt:
+                description: |-
+                  UsernameReservedAt: when authn confirmed that the username is held for the account.
+                  Never set where names are not reserved.
                 format: date-time
                 type: string
             type: object

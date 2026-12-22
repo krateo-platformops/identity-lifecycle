@@ -1,0 +1,805 @@
+package accountinvitation
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
+
+	"github.com/krateo-platformops/identity-lifecycle/apis/accountinvitation/v1alpha1"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/authn"
+)
+
+// The whole way: account, groups, mail, first sign-in, and a deletion that changes nothing.
+func TestInvite(t *testing.T) {
+	w := newWorld(t, nil)
+	w.until("mailed", phase(v1alpha1.PhaseMailSent))
+	a := w.named("ada")
+	if a == nil || a.email != address || len(a.uids) != 1 || a.uids[0] != uid {
+		t.Fatalf("the account: %+v", a)
+	}
+	inv := w.get()
+	if inv.Status.KeycloakUserID != a.id || inv.Status.InvitedBy != "grace" || len(w.mails) != 1 || len(w.gms()) != 2 {
+		t.Fatalf("got %+v, %d mails, %d memberships", inv.Status, len(w.mails), len(w.gms()))
+	}
+	for range 3 {
+		if _, err := w.pass(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(w.mails) != 1 {
+		t.Fatalf("%d mails while waiting for the sign-in", len(w.mails))
+	}
+
+	w.signedIn = true
+	inv = w.ends(v1alpha1.PhaseSignedIn, commonv1.ReasonAvailable)
+	if len(inv.Finalizers) != 0 || inv.Status.SignedInAt == nil {
+		t.Fatalf("after the first sign-in: %+v %+v", inv.Finalizers, inv.Status)
+	}
+	for _, gm := range w.gms() {
+		if len(gm.OwnerReferences) != 0 {
+			t.Fatal("a membership hangs on the invitation")
+		}
+	}
+	before := len(w.calls)
+	w.delete()
+	if _, err := w.pass(); err != nil || w.get() != nil {
+		t.Fatalf("a finished invitation is not simply gone: %v", err)
+	}
+	if len(w.calls) != before || !a.enabled || a.logouts != 0 || len(w.gms()) != 2 {
+		t.Fatalf("deleting a finished invitation did something: %v", w.calls[before:])
+	}
+}
+
+// Without the stamp of a person nobody is asked anything.
+func TestNotAttributed(t *testing.T) {
+	for name, stamp := range map[string]string{"no stamp": "", "a ServiceAccount": "system:serviceaccount:a:b"} {
+		w := newWorld(t, func(i *v1alpha1.AccountInvitation) { i.Annotations[v1alpha1.AnnotationInvitedBy] = stamp })
+		w.ends(v1alpha1.PhaseFailed, v1alpha1.ReasonNotAttributed)
+		if len(w.calls) != 1 || w.calls[0] != "k8s status" {
+			t.Errorf("%s: want one status write and nothing else, got %v", name, w.calls)
+		}
+	}
+}
+
+func TestRefusals(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		world  func(*world)
+		invite func(*v1alpha1.AccountInvitation)
+		want   commonv1.ConditionReason
+	}{
+		{"somebody else has the username", func(w *world) { w.add("ada", "other@example.com") }, nil, v1alpha1.ReasonUsernameTaken},
+		{"somebody else's, with another invitation's UID", func(w *world) { w.add("ada", "other@example.com", "uid-other") }, nil, v1alpha1.ReasonUsernameTaken},
+		{"the address is used", func(w *world) { w.add("eve", address) }, nil, v1alpha1.ReasonEmailAlreadyUsed},
+		{"authn holds the name", func(w *world) { w.unavailable = authn.ReasonNameBound }, nil, v1alpha1.ReasonUsernameTaken},
+		{"authn reserves the name", func(w *world) { w.unavailable = authn.ReasonReserved }, nil, v1alpha1.ReasonInvalidUsername},
+		{"a group does not exist", func(w *world) { delete(w.groups, "/team-b") }, nil, v1alpha1.ReasonGroupNotFound},
+		{"a group that is not allowed", nil, func(i *v1alpha1.AccountInvitation) { i.Spec.Groups = []string{"/team-c"} }, v1alpha1.ReasonGroupNotAllowed},
+		{"a protected group below an allowed one", nil, func(i *v1alpha1.AccountInvitation) { i.Spec.Groups = []string{"/team-a/admins"} }, v1alpha1.ReasonGroupNotAllowed},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			w := newWorld(t, c.invite)
+			if c.world != nil {
+				c.world(w)
+			}
+			had := len(w.accounts)
+			inv := w.ends(v1alpha1.PhaseFailed, c.want)
+			if len(w.accounts) != had || len(w.mails) != 0 || len(w.gms()) != 0 {
+				t.Fatalf("%d accounts, %d mails, %d memberships", len(w.accounts), len(w.mails), len(w.gms()))
+			}
+			for _, a := range w.accounts {
+				if !a.enabled || a.logouts != 0 {
+					t.Fatalf("a stranger's account was touched: %+v", a)
+				}
+			}
+			// It stays so by itself, and can be replaced at once.
+			calls := len(w.calls)
+			if _, err := w.pass(); err != nil || len(w.calls) != calls {
+				t.Fatalf("a failed invitation goes on: %v %v", w.calls[calls:], err)
+			}
+			if len(inv.Finalizers) != 0 {
+				t.Fatal("a finalizer is left")
+			}
+			w.delete()
+			if w.get() != nil {
+				t.Fatal("not gone at once")
+			}
+		})
+	}
+}
+
+// What does not answer is asked again at a stored time, by nobody before it, and doubling.
+func TestRetries(t *testing.T) {
+	for _, c := range []struct {
+		name, down string
+		want       commonv1.ConditionReason
+	}{
+		{"groups", "group", v1alpha1.ReasonIdentityProviderUnavailable},
+		{"username", "lookup", v1alpha1.ReasonIdentityProviderUnavailable},
+		{"create", "create", v1alpha1.ReasonIdentityProviderUnavailable},
+		{"authn", "check", v1alpha1.ReasonNameCheckUnavailable},
+		{"mail", "mail", v1alpha1.ReasonMailFailed},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			w := newWorld(t, nil)
+			w.down[c.down] = true
+			w.until("failing", func(i *v1alpha1.AccountInvitation) bool {
+				return i.GetCondition(commonv1.TypeReady).Reason == c.want
+			})
+			since := w.get().GetCondition(commonv1.TypeReady).LastTransitionTime
+			start, tried := w.now, w.count(c.down)
+			for n, delay := range []time.Duration{30 * time.Second, time.Minute, 2 * time.Minute, 4 * time.Minute, 8 * time.Minute, 15 * time.Minute, 15 * time.Minute} {
+				next := w.get().Status.NextAttemptAt
+				if next == nil {
+					t.Fatalf("attempt %d: no next attempt", n+1)
+				}
+				if n == 0 { // until moved the clock to it already
+					start = next.Add(-delay)
+				}
+				if got := next.Sub(start); got != delay {
+					t.Fatalf("attempt %d: the next one after %s, want %s", n+1, got, delay)
+				}
+				w.now = next.Add(-time.Second)
+				w.annotate("wakes", fmt.Sprint(n))
+				if _, err := w.pass(); err != nil || w.count(c.down) != tried {
+					t.Fatalf("attempt %d: tried before its time (%v)", n+1, err)
+				}
+				w.now = next.Time
+				start = w.now
+				w.ends(v1alpha1.PhaseCreating, c.want)
+				if tried++; w.count(c.down) != tried {
+					t.Fatalf("attempt %d: %d requests, want %d", n+1, w.count(c.down), tried)
+				}
+			}
+			if at := w.get().GetCondition(commonv1.TypeReady).LastTransitionTime; !at.Equal(&since) {
+				t.Errorf("LastTransitionTime moved without a change of status: %s, %s", since, at)
+			}
+			delete(w.down, c.down)
+			w.until("mailed", phase(v1alpha1.PhaseMailSent))
+			if len(w.mails) != 1 || len(w.accounts) != 1 || w.get().Status.Failures != 0 {
+				t.Fatalf("after recovery: %d mails, %d accounts, %+v", len(w.mails), len(w.accounts), w.get().Status)
+			}
+		})
+	}
+}
+
+// A group that goes away after the account was created: waited for, not failed.
+func TestGroupVanishes(t *testing.T) {
+	w := newWorld(t, nil)
+	w.until("created", func(i *v1alpha1.AccountInvitation) bool { return i.Status.KeycloakUserID != "" })
+	delete(w.groups, "/team-b")
+	w.memberships()
+	w.now = w.now.Add(time.Minute)
+	if inv := w.ends(v1alpha1.PhaseCreating, v1alpha1.ReasonGroupNotFound); inv.Status.NextAttemptAt == nil || len(w.mails) != 0 {
+		t.Fatalf("got %+v, %d mails", inv.Status, len(w.mails))
+	}
+	w.groups["/team-b"] = true
+	w.until("mailed", phase(v1alpha1.PhaseMailSent))
+}
+
+// The settings change while the invitation is on its way: the account does not stay open.
+func TestGroupNoLongerAllowed(t *testing.T) {
+	w := newWorld(t, nil)
+	w.until("created", func(i *v1alpha1.AccountInvitation) bool { return i.Status.KeycloakUserID != "" })
+	w.opts.Rules.Allowed = []string{"/team-a"}
+	w.now = w.now.Add(time.Minute)
+	w.down["disable"] = true
+	w.ends(v1alpha1.PhaseCreating, v1alpha1.ReasonIdentityProviderUnavailable)
+	delete(w.down, "disable")
+	w.now = w.now.Add(time.Minute)
+	inv := w.ends(v1alpha1.PhaseFailed, v1alpha1.ReasonGroupNotAllowed)
+	if a := w.named("ada"); a.enabled || a.logouts != 1 || len(w.mails) != 0 || len(inv.Finalizers) != 1 {
+		t.Fatalf("got %+v, %d mails, %v", a, len(w.mails), inv.Finalizers)
+	}
+	w.delete()
+	w.until("withdrawn", gone)
+	if len(w.gms()) != 0 {
+		t.Fatal("memberships are left")
+	}
+}
+
+func TestResend(t *testing.T) {
+	w := newWorld(t, nil)
+	w.until("mailed", phase(v1alpha1.PhaseMailSent))
+	first := w.mails[0]
+
+	w.now = first.Add(10 * time.Second)
+	w.annotate(v1alpha1.AnnotationResend, "1")
+	res, err := w.pass()
+	if err != nil || len(w.mails) != 1 || res.RequeueAfter != 50*time.Second {
+		t.Fatalf("within a minute: %d mails, again after %s (%v)", len(w.mails), res.RequeueAfter, err)
+	}
+	w.now = first.Add(time.Minute)
+	w.ends(v1alpha1.PhaseMailSent, commonv1.ReasonAvailable)
+	w.now = w.now.Add(time.Hour)
+	w.ends(v1alpha1.PhaseMailSent, commonv1.ReasonAvailable)
+	if len(w.mails) != 2 {
+		t.Fatalf("one value sent %d mails, want 1", len(w.mails)-1)
+	}
+
+	// One that fails is not repeated by itself.
+	w.down["mail"] = true
+	w.annotate(v1alpha1.AnnotationResend, "2")
+	w.ends(v1alpha1.PhaseMailSent, v1alpha1.ReasonMailFailed)
+	delete(w.down, "mail")
+	for range 3 {
+		w.now = w.now.Add(time.Hour)
+		w.ends(v1alpha1.PhaseMailSent, v1alpha1.ReasonMailFailed)
+	}
+	if len(w.mails) != 2 {
+		t.Fatalf("a failed resend repeated itself: %d mails", len(w.mails))
+	}
+	w.annotate(v1alpha1.AnnotationResend, "3")
+	w.ends(v1alpha1.PhaseMailSent, commonv1.ReasonAvailable)
+	if len(w.mails) != 3 {
+		t.Fatalf("%d mails, want 3", len(w.mails))
+	}
+
+	// None while nobody can say whether the person signed in, and none afterwards.
+	w.now = w.now.Add(time.Hour)
+	w.annotate(v1alpha1.AnnotationResend, "4")
+	w.down["check"] = true
+	w.ends(v1alpha1.PhaseMailSent, commonv1.ReasonAvailable)
+	delete(w.down, "check")
+	w.signedIn = true
+	w.ends(v1alpha1.PhaseSignedIn, commonv1.ReasonAvailable)
+	w.ends(v1alpha1.PhaseSignedIn, commonv1.ReasonAvailable)
+	if len(w.mails) != 3 {
+		t.Fatalf("a mail after the first sign-in: %d", len(w.mails))
+	}
+}
+
+func TestWithdraw(t *testing.T) {
+	mailed := func(t *testing.T) *world {
+		w := newWorld(t, nil)
+		w.until("mailed", phase(v1alpha1.PhaseMailSent))
+		return w
+	}
+	closed := func(t *testing.T, w *world, a *account) {
+		t.Helper()
+		if a.enabled || a.logouts == 0 || len(w.gms()) != 0 || w.accounts[a.id] != nil {
+			t.Fatalf("not withdrawn: %+v, %d memberships, still there %v", a, len(w.gms()), w.accounts[a.id] != nil)
+		}
+	}
+	t.Run("before the first sign-in", func(t *testing.T) {
+		w := mailed(t)
+		a := w.named("ada")
+		w.delete()
+		w.until("withdrawn", gone)
+		closed(t, w, a)
+	})
+	t.Run("the person signed in since the last look", func(t *testing.T) {
+		w := mailed(t)
+		a := w.named("ada")
+		w.signedIn = true
+		w.delete()
+		w.until("gone", gone)
+		if !a.enabled || a.logouts != 0 || len(w.gms()) != 2 {
+			t.Fatalf("touched: %+v, %d memberships", a, len(w.gms()))
+		}
+	})
+	t.Run("nobody can say whether the person signed in", func(t *testing.T) {
+		w := mailed(t)
+		a := w.named("ada")
+		w.down["check"] = true
+		w.delete()
+		if _, err := w.pass(); err == nil || !a.enabled || w.get() == nil {
+			t.Fatalf("decided without an answer: %v, %+v", err, a)
+		}
+		delete(w.down, "check")
+		w.until("withdrawn", gone)
+		closed(t, w, a)
+	})
+	// authn holds the name somebody signed in under, and that is the one the account has
+	// now, not the invitation's.
+	t.Run("the account was renamed and the person works with it", func(t *testing.T) {
+		for _, reserved := range []bool{false, true} {
+			w := newWorld(t, nil)
+			w.opts.NamesReserved = reserved
+			w.until("mailed", phase(v1alpha1.PhaseMailSent))
+			a := w.named("ada")
+			a.username = "ada.new"
+			w.signedIn, w.signedInAs = true, "ada.new"
+			w.delete()
+			w.until("gone", gone)
+			if !a.enabled || a.logouts != 0 || w.accounts[a.id] == nil || len(w.gms()) != 2 {
+				t.Fatalf("names reserved %v, touched: %+v, %d memberships", reserved, a, len(w.gms()))
+			}
+		}
+	})
+	t.Run("the person signed in and the account was renamed afterwards", func(t *testing.T) {
+		w := mailed(t)
+		a := w.named("ada")
+		w.signedIn, w.signedInAs = true, "ada"
+		a.username = "ada.new"
+		w.delete()
+		w.until("gone", gone)
+		if !a.enabled || a.logouts != 0 || w.accounts[a.id] == nil {
+			t.Fatalf("touched: %+v", a)
+		}
+	})
+	t.Run("the account was renamed and the person signs in while it is withdrawn", func(t *testing.T) {
+		w := mailed(t)
+		a := w.named("ada")
+		a.username = "ada.new"
+		w.onDisable = func() { w.signedIn, w.signedInAs = true, "ada.new" }
+		w.delete()
+		w.until("gone", gone)
+		if a.enabled || w.accounts[a.id] == nil || !strings.Contains(strings.Join(w.events, "\n"), "signed in while") {
+			t.Fatalf("want it disabled, kept, and said why: %+v", a)
+		}
+	})
+	t.Run("the account was renamed and nobody signed in", func(t *testing.T) {
+		w := mailed(t)
+		a := w.named("ada")
+		a.username = "ada2"
+		stranger := w.add("ada", "other@example.com")
+		w.delete()
+		w.until("withdrawn", gone)
+		if a.enabled || a.logouts == 0 || len(w.gms()) != 0 || w.accounts[a.id] == nil {
+			t.Fatalf("want it disabled and kept: %+v, %d memberships", a, len(w.gms()))
+		}
+		if said := strings.Join(w.events, "\n"); !strings.Contains(said, "not deleted, because the account was renamed") {
+			t.Fatalf("does not say why: %s", said)
+		}
+		if !stranger.enabled || stranger.logouts != 0 {
+			t.Fatalf("the stranger was touched: %+v", stranger)
+		}
+	})
+	t.Run("only the case of the name differs", func(t *testing.T) {
+		w := mailed(t)
+		a := w.named("ada")
+		a.username = "Ada"
+		w.delete()
+		w.until("withdrawn", gone)
+		closed(t, w, a)
+	})
+	// Known by its id alone: disabled, but nothing is deleted without the mark.
+	t.Run("the realm does not keep the attribute", func(t *testing.T) {
+		w := mailed(t)
+		a := w.named("ada")
+		a.uids = nil
+		w.delete()
+		w.until("withdrawn", gone)
+		if a.enabled || a.logouts == 0 || len(w.gms()) != 0 || w.accounts[a.id] == nil || w.count("delete user") != 0 {
+			t.Fatalf("want it disabled and kept: %+v, %d memberships", a, len(w.gms()))
+		}
+		if said := strings.Join(w.events, "\n"); !strings.Contains(said, "not deleted") {
+			t.Fatalf("does not say so: %s", said)
+		}
+	})
+	t.Run("signed in between the disabling and the last question", func(t *testing.T) {
+		for _, reserved := range []bool{false, true} {
+			w := newWorld(t, nil)
+			w.opts.NamesReserved = reserved
+			w.until("mailed", phase(v1alpha1.PhaseMailSent))
+			a := w.named("ada")
+			w.onDisable = func() { w.signedIn = true }
+			w.delete()
+			w.until("withdrawn", gone)
+			if a.enabled || w.accounts[a.id] == nil || w.count("delete user") != 0 {
+				t.Fatalf("names reserved %v: want it disabled and kept: %+v", reserved, a)
+			}
+		}
+	})
+	// authn said no, and a moment later the name is in use: the release is the surest sign.
+	t.Run("signed in between the last question and the release", func(t *testing.T) {
+		w := newWorld(t, nil)
+		w.opts.NamesReserved = true
+		w.until("mailed", phase(v1alpha1.PhaseMailSent))
+		a := w.named("ada")
+		w.before = map[string]func(){"release": func() { w.signedIn = true }}
+		w.delete()
+		w.until("withdrawn", gone)
+		if a.enabled || w.accounts[a.id] == nil || w.count("delete user") != 0 || w.reservedFor != a.id {
+			t.Fatalf("want it disabled and kept, with its name: %+v, reserved for %q", a, w.reservedFor)
+		}
+	})
+	t.Run("nobody can answer the last question", func(t *testing.T) {
+		w := mailed(t)
+		a := w.named("ada")
+		w.onDisable = func() { w.down["check"] = true }
+		w.delete()
+		for range 3 {
+			if _, err := w.pass(); err == nil || w.accounts[a.id] == nil || w.get() == nil {
+				t.Fatalf("decided without an answer: %v", err)
+			}
+		}
+		delete(w.down, "check")
+		w.until("withdrawn", gone)
+		closed(t, w, a)
+		if w.count("disable") != 1 {
+			t.Fatalf("disabled %d times", w.count("disable"))
+		}
+	})
+	t.Run("waits until the memberships are gone", func(t *testing.T) {
+		w := newWorld(t, nil)
+		w.holdGroups = true
+		w.until("mailed", phase(v1alpha1.PhaseMailSent))
+		a := w.named("ada")
+		w.delete()
+		for range 3 {
+			if _, err := w.pass(); err != nil || w.accounts[a.id] == nil || w.get() == nil {
+				t.Fatalf("did not wait: %v", err)
+			}
+		}
+		if got := w.get(); got.Status.Phase != v1alpha1.PhaseWithdrawn || !strings.Contains(got.GetCondition(commonv1.TypeReady).Message, "waiting for the group memberships") {
+			t.Fatalf("got %+v", got.Status)
+		}
+		w.memberships()
+		w.until("withdrawn", gone)
+		closed(t, w, a)
+	})
+	t.Run("the account is gone and a stranger has the name", func(t *testing.T) {
+		w := mailed(t)
+		delete(w.accounts, w.get().Status.KeycloakUserID)
+		stranger := &account{id: "id-9", username: "ada", enabled: true}
+		w.accounts[stranger.id] = stranger
+		w.delete()
+		w.until("withdrawn", gone)
+		if !stranger.enabled || stranger.logouts != 0 {
+			t.Fatalf("the stranger was touched: %+v", stranger)
+		}
+	})
+	t.Run("while a retry waits", func(t *testing.T) {
+		w := newWorld(t, nil)
+		w.down["mail"] = true
+		w.until("failing", func(i *v1alpha1.AccountInvitation) bool { return i.Status.Failures > 3 })
+		a := w.named("ada")
+		w.delete()
+		at := w.now
+		if _, err := w.pass(); err != nil || w.get() != nil || w.now != at {
+			t.Fatalf("the withdrawal waits for the retry: %v", err)
+		}
+		closed(t, w, a)
+	})
+	// How a mistake is corrected: withdraw, and invite the same person again.
+	t.Run("then again, with the address corrected", func(t *testing.T) {
+		w := mailed(t)
+		w.delete()
+		w.until("withdrawn", gone)
+		again := newWorld(t, func(i *v1alpha1.AccountInvitation) { i.UID, i.Spec.Email = "uid-again", "ada@corrected.example.com" })
+		again.accounts = w.accounts
+		again.until("mailed", phase(v1alpha1.PhaseMailSent))
+		if a := again.named("ada"); !a.enabled || a.email != "ada@corrected.example.com" || len(again.accounts) != 1 {
+			t.Fatalf("got %+v, %d accounts", a, len(again.accounts))
+		}
+	})
+}
+
+// The controller stops at every single request it makes, before the request has its
+// effect or after it, and starts again knowing only what is stored. The end is the same.
+func TestStoppedAtEveryStep(t *testing.T) {
+	invite := func(w *world) { w.until("mailed", phase(v1alpha1.PhaseMailSent)) }
+	for _, reserved := range []bool{false, true} {
+		calm := newWorld(t, nil)
+		calm.opts.NamesReserved = reserved
+		invite(calm)
+		steps := len(calm.calls)
+		calm.delete()
+		calm.until("withdrawn", gone)
+		all := len(calm.calls)
+		if steps < 10 || all < steps+6 || (calm.count("reserve") == 1) != reserved || (calm.count("release") == 1) != reserved {
+			t.Fatalf("%d and %d requests, names reserved %v: %v", steps, all, reserved, calm.calls)
+		}
+		for _, after := range []bool{false, true} {
+			for n := 1; n <= all; n++ {
+				t.Run(fmt.Sprintf("%s %d, after its effect: %v, names reserved: %v", calm.calls[n-1], n, after, reserved), func(t *testing.T) {
+					w := newWorld(t, nil)
+					w.opts.NamesReserved, w.trip, w.after = reserved, n, after
+					invite(w)
+					a := w.named("ada")
+					if len(w.accounts) != 1 || len(w.gms()) != 2 || (w.reservedFor == a.id) != reserved {
+						t.Fatalf("%d accounts, %d memberships, reserved for %q", len(w.accounts), len(w.gms()), w.reservedFor)
+					}
+					// Two mails only where nobody can know whether the first one went out.
+					if len(w.mails) != 1 && !(len(w.mails) == 2 && w.count("mail") == 2) {
+						t.Fatalf("%d mails", len(w.mails))
+					}
+					if len(w.mails) == 2 && w.mails[1].Sub(w.mails[0]) < 30*time.Second {
+						t.Fatalf("the second mail after %s", w.mails[1].Sub(w.mails[0]))
+					}
+					w.delete()
+					w.until("withdrawn", gone)
+					if a.enabled || a.logouts == 0 || len(w.gms()) != 0 || len(w.accounts) != 0 || w.reservedFor != "" {
+						t.Fatalf("not withdrawn: %+v, %d memberships, reserved for %q", a, len(w.gms()), w.reservedFor)
+					}
+				})
+			}
+		}
+	}
+}
+
+// Deleted while the account is being created: whatever came of it is closed.
+func TestDeletedAtEveryStep(t *testing.T) {
+	for _, reserved := range []bool{false, true} {
+		calm := newWorld(t, nil)
+		calm.opts.NamesReserved = reserved
+		calm.until("mailed", phase(v1alpha1.PhaseMailSent))
+		for n := 1; n <= len(calm.calls); n++ {
+			for _, after := range []bool{false, true} {
+				w := newWorld(t, nil)
+				w.opts.NamesReserved, w.trip, w.after = reserved, n, after
+				for len(w.calls) < n {
+					_, _ = w.pass()
+					w.memberships()
+					w.now = w.now.Add(time.Minute)
+				}
+				w.delete()
+				w.until("gone", gone)
+				if a := w.named("ada"); a != nil && (a.enabled || a.logouts == 0) || len(w.gms()) != 0 || w.reservedFor != "" {
+					t.Errorf("%s %d, after %v: left open: %+v, %d memberships, reserved for %q", calm.calls[n-1], n, after, a, len(w.gms()), w.reservedFor)
+				}
+			}
+		}
+	}
+}
+
+// Stopped at every step, and by the time it starts again an answer has changed that is
+// asked for before the account is created. An account that exists is never forgotten: it
+// is the invitation's, by its id and the finalizer, or it is disabled.
+func TestAnswersChangeWhileStopped(t *testing.T) {
+	calm := newWorld(t, nil)
+	calm.opts.NamesReserved = true
+	calm.until("mailed", phase(v1alpha1.PhaseMailSent))
+	for name, change := range map[string]func(*world){
+		"a group is gone":              func(w *world) { delete(w.groups, "/team-b") },
+		"a group is not allowed":       func(w *world) { w.opts.Rules.Allowed = []string{"/team-a"} },
+		"the name is claimed at authn": func(w *world) { w.unavailable, w.reserving = authn.ReasonNameClaimed, authn.Taken },
+	} {
+		for _, reserved := range []bool{false, true} {
+			for n := 1; n <= len(calm.calls); n++ {
+				for _, after := range []bool{false, true} {
+					t.Run(fmt.Sprintf("%s, names reserved %v, %d, after its effect %v", name, reserved, n, after), func(t *testing.T) {
+						w := newWorld(t, nil)
+						w.opts.NamesReserved, w.trip, w.after = reserved, n, after
+						for len(w.calls) < n && len(w.mails) == 0 {
+							_, _ = w.pass()
+							w.memberships()
+							w.now = w.now.Add(time.Minute)
+						}
+						change(w)
+						for range 4 {
+							_, _ = w.pass()
+							w.memberships()
+							w.now = w.now.Add(DefaultBackoffMax)
+						}
+						inv, a := w.get(), w.named("ada")
+						if a != nil && (inv.Status.KeycloakUserID != a.id || len(inv.Finalizers) != 1) {
+							t.Fatalf("the account %+v is forgotten: %v %+v", a, inv.Finalizers, inv.Status)
+						}
+						w.delete()
+						w.until("gone", gone)
+						if a != nil && a.enabled || len(w.gms()) != 0 {
+							t.Fatalf("left open: %+v, %d memberships", a, len(w.gms()))
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+// The identity provider finishes creating the account only after the controller gave up
+// waiting, and the invitation is deleted in between. It is looked for once more.
+func TestAccountAppearsLate(t *testing.T) {
+	start := func(t *testing.T) *world {
+		w := newWorld(t, nil)
+		w.late = true
+		w.ends(v1alpha1.PhaseCreating, v1alpha1.ReasonIdentityProviderUnavailable)
+		w.delete()
+		return w
+	}
+	look := func(w *world) time.Duration {
+		t.Helper()
+		res, err := w.pass()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.RequeueAfter
+	}
+	t.Run("after the first look", func(t *testing.T) {
+		w := start(t)
+		if d := look(w); d != 2*time.Minute || w.get() == nil {
+			t.Fatalf("again after %s", d)
+		}
+		if got := w.get().GetCondition(commonv1.TypeReady).Message; got != "checking that no account was created" {
+			t.Fatalf("says %q", got)
+		}
+		w.appear()
+		a := w.named("ada")
+		w.until("withdrawn", gone)
+		if a.enabled || a.logouts == 0 || len(w.accounts) != 0 {
+			t.Fatalf("left open: %+v", a)
+		}
+	})
+	// It appears at the worst moments of the next attempt: it is ours, not a stranger's.
+	for _, kind := range []string{"lookup", "create"} {
+		t.Run("right before the next "+kind, func(t *testing.T) {
+			w := newWorld(t, nil)
+			w.late = true
+			w.ends(v1alpha1.PhaseCreating, v1alpha1.ReasonIdentityProviderUnavailable)
+			w.late, w.before = false, map[string]func(){kind: w.appear}
+			w.now = w.now.Add(time.Minute)
+			w.until("mailed", phase(v1alpha1.PhaseMailSent))
+			if len(w.accounts) != 1 || w.get().Status.KeycloakUserID != w.named("ada").id {
+				t.Fatalf("%d accounts, %+v", len(w.accounts), w.get().Status)
+			}
+		})
+	}
+	// The next attempt fails for another reason, and only then the account appears.
+	t.Run("after the invitation failed", func(t *testing.T) {
+		w := newWorld(t, nil)
+		w.late = true
+		w.ends(v1alpha1.PhaseCreating, v1alpha1.ReasonIdentityProviderUnavailable)
+		delete(w.groups, "/team-b")
+		w.now = w.now.Add(time.Minute)
+		w.ends(v1alpha1.PhaseFailed, v1alpha1.ReasonGroupNotFound)
+		if d := look(w); d != lateAccountWait {
+			t.Fatalf("looked for again after %s", d)
+		}
+		w.appear()
+		w.now = w.now.Add(lateAccountWait)
+		look(w)
+		if a, inv := w.named("ada"), w.get(); a.enabled || inv.Status.KeycloakUserID != a.id || inv.GetCondition(commonv1.TypeReady).Reason != v1alpha1.ReasonGroupNotFound {
+			t.Fatalf("left open: %+v, %+v", a, inv.Status)
+		}
+		if d := look(w); d != 0 {
+			t.Fatalf("still looked for, after %s", d)
+		}
+		w.delete()
+		w.until("withdrawn", gone)
+	})
+	t.Run("whatever wakes it does not shorten the wait", func(t *testing.T) {
+		w := start(t)
+		look(w)
+		w.now = w.now.Add(90 * time.Second)
+		if d := look(w); d != 30*time.Second || w.get() == nil {
+			t.Fatalf("again after %s", d)
+		}
+	})
+	t.Run("never", func(t *testing.T) {
+		w := start(t)
+		look(w)
+		w.now = w.now.Add(2 * time.Minute)
+		look(w)
+		if w.get() != nil || len(w.accounts) != 0 {
+			t.Fatal("still held")
+		}
+		if said := strings.Join(w.events, "\n"); !strings.Contains(said, "no account was found") || strings.Contains(said, "disabled") || strings.Contains(said, "deleted") {
+			t.Fatalf("says of an account that never was: %s", said)
+		}
+	})
+}
+
+// The account was renamed and somebody else took the name: only our own is disabled.
+func TestOnlyTheOwnAccountIsDisabled(t *testing.T) {
+	for name, refuse := range map[string]func(*world){
+		"a group is not allowed any more": func(w *world) { w.opts.Rules.Allowed = nil },
+		"the reservation is refused":      func(w *world) { w.reserving = authn.Taken },
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newWorld(t, nil)
+			w.opts.NamesReserved = true
+			w.down["reserve"] = true
+			w.until("created", func(i *v1alpha1.AccountInvitation) bool { return i.Status.KeycloakUserID != "" })
+			delete(w.down, "reserve")
+			a := w.named("ada")
+			a.username = "ada2"
+			stranger := w.add("ada", "other@example.com")
+			refuse(w)
+			w.now = w.now.Add(time.Minute)
+			w.until("failed", phase(v1alpha1.PhaseFailed))
+			if a.enabled || !stranger.enabled || stranger.logouts != 0 {
+				t.Fatalf("ours %+v, the stranger's %+v", a, stranger)
+			}
+		})
+	}
+}
+
+// A release an operator has to make possible says what is missing.
+func TestReleaseNotAllowed(t *testing.T) {
+	w := newWorld(t, nil)
+	w.opts.NamesReserved = true
+	w.until("mailed", phase(v1alpha1.PhaseMailSent))
+	w.releasing = authn.NotAllowed
+	w.delete()
+	for range 2 {
+		if _, err := w.pass(); err == nil {
+			t.Fatal("want it tried again")
+		}
+		if got := w.get().GetCondition(commonv1.TypeReady); got.Reason != commonv1.ReasonDeleting || !strings.Contains(got.Message, "spec.usernameReserve.allowed") {
+			t.Fatalf("says %q", got.Message)
+		}
+	}
+	w.releasing = ""
+	w.until("withdrawn", gone)
+}
+
+// With names reserved, a reservation is not a sign-in, and an authn that does not tell
+// the two apart decides nothing.
+func TestReservedIsNotSignedIn(t *testing.T) {
+	reserved := func(t *testing.T) *world {
+		w := newWorld(t, nil)
+		w.opts.NamesReserved = true
+		w.until("mailed", phase(v1alpha1.PhaseMailSent))
+		return w
+	}
+	t.Run("only reserved", func(t *testing.T) {
+		w := reserved(t)
+		w.ends(v1alpha1.PhaseMailSent, commonv1.ReasonAvailable)
+		w.signedIn = true
+		w.ends(v1alpha1.PhaseSignedIn, commonv1.ReasonAvailable)
+	})
+	t.Run("an authn that does not say", func(t *testing.T) {
+		w := reserved(t)
+		a := w.named("ada")
+		w.silent = true
+		w.now = w.now.Add(time.Hour)
+		w.annotate(v1alpha1.AnnotationResend, "1")
+		w.ends(v1alpha1.PhaseMailSent, commonv1.ReasonAvailable)
+		if len(w.mails) != 1 {
+			t.Fatal("sent again without knowing whether the person signed in")
+		}
+		w.delete()
+		if _, err := w.pass(); err == nil || !a.enabled || w.get() == nil {
+			t.Fatalf("withdrawn without knowing: %v %+v", err, a)
+		}
+		w.silent = false
+		w.until("withdrawn", gone)
+		if a.enabled {
+			t.Fatal("still enabled")
+		}
+	})
+	t.Run("signs in while the invitation is withdrawn", func(t *testing.T) {
+		w := reserved(t)
+		a := w.named("ada")
+		w.delete()
+		w.onDisable = func() { w.signedIn = true }
+		w.until("withdrawn", gone)
+		if a.enabled || w.reservedFor != a.id {
+			t.Fatalf("want it disabled and the name kept: %+v, %q", a, w.reservedFor)
+		}
+	})
+}
+
+// The name goes to somebody else after the check: the account does not stay open.
+func TestReservationRefused(t *testing.T) {
+	for outcome, want := range map[authn.Outcome]commonv1.ConditionReason{authn.Taken: v1alpha1.ReasonUsernameTaken, authn.Invalid: v1alpha1.ReasonInvalidUsername} {
+		w := newWorld(t, nil)
+		w.opts.NamesReserved, w.reserving = true, outcome
+		inv := w.ends(v1alpha1.PhaseFailed, want)
+		if a := w.named("ada"); a == nil || a.enabled || len(inv.Finalizers) != 1 || len(w.mails) != 0 || len(w.gms()) != 0 {
+			t.Errorf("%s: %+v, %v, %d mails, %d memberships", outcome, a, inv.Finalizers, len(w.mails), len(w.gms()))
+		}
+	}
+	// An operator has to act: the longest wait at once, and it goes on by itself.
+	for _, outcome := range []authn.Outcome{authn.NotAllowed, authn.Misconfigured} {
+		w := newWorld(t, nil)
+		w.opts.NamesReserved, w.reserving = true, outcome
+		inv := w.ends(v1alpha1.PhaseCreating, v1alpha1.ReasonNameReservationRefused)
+		if got := inv.Status.NextAttemptAt.Sub(w.now); got != DefaultBackoffMax || !w.named("ada").enabled {
+			t.Errorf("%s: again after %s", outcome, got)
+		}
+		w.reserving = ""
+		w.until("mailed", phase(v1alpha1.PhaseMailSent))
+	}
+}
+
+func TestGroupRules(t *testing.T) {
+	r := GroupRules{Allowed: []string{"/team-a", "/platform"}, Protected: []string{"/team-a/leads", "admins", "eu/root", "/", ""}}
+	for group, want := range map[string]bool{
+		"/team-a": true, "/team-a/x": true, "/team-ab": false, "/Team-A": false, "/team-b": false, "/": false,
+		"/team-a/leads": false, "/team-a/LEADS/x": false, "/team-a/leadsmen": true,
+		"/platform/admins": false, "/platform/x/Admins/y": false, "/platform/adminsx": true,
+		"/platform/eu/root": false, "/platform/eu/roots": true, "/platform/eu": true,
+		"/platform/x~/admins": false, "/platform/admins~/x": false, "/team-a~/x": false, "/team-a/x~/y": true,
+	} {
+		if got := r.Admits(group); got != want {
+			t.Errorf("%s: got %v, want %v", group, got, want)
+		}
+	}
+}

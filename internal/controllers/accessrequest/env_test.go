@@ -45,6 +45,20 @@ func TestAccessRequestOptions(t *testing.T) {
 		t.Fatalf("defaults: %+v", o)
 	}
 
+	// The mail's actions: the checked list, the default filled in; an invalid list stops the start.
+	if strings.Join(o.EmailActions, ",") != "VERIFY_EMAIL,UPDATE_PASSWORD" {
+		t.Fatalf("the default list is filled in: %v", o.EmailActions)
+	}
+	t.Setenv(arEnv+"EMAIL_ACTIONS", "VERIFY_EMAIL, UPDATE_PASSWORD,CONFIGURE_TOTP")
+	if o2, err := OptionsFromEnv(); err != nil || strings.Join(o2.EmailActions, ",") != "VERIFY_EMAIL,UPDATE_PASSWORD,CONFIGURE_TOTP" {
+		t.Fatalf("a configured list is kept: %v %v", o2, err)
+	}
+	t.Setenv(arEnv+"EMAIL_ACTIONS", "VERIFY_EMAIL,CONFIGURE_TOTP")
+	if _, err := OptionsFromEnv(); err == nil || !strings.Contains(err.Error(), "UPDATE_PASSWORD") {
+		t.Fatalf("a list without a password is refused, not replaced by the default: %v", err)
+	}
+	t.Setenv(arEnv+"EMAIL_ACTIONS", "")
+
 	if o.Confirmation.Mail.TLS != mail.TLSStartTLS {
 		t.Fatalf("TLS defaults to starttls: %q", o.Confirmation.Mail.TLS)
 	}

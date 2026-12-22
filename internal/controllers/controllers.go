@@ -4,6 +4,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/accessrequest"
+	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/accountinvitation"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/agentclientrequest"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/agentregistration"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
@@ -18,6 +19,7 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 		userlifecycle.Setup,
 		groupmembership.Setup,
 		accessrequest.Setup,      // a no-op unless o.AccessRequest is set
+		accountinvitation.Setup,  // a no-op unless o.AccountInvitation is set
 		agentregistration.Setup,  // a no-op unless o.AgentRegistrationCleanup is set
 		agentclientrequest.Setup, // a no-op unless o.AgentClientRequest is set
 	} {

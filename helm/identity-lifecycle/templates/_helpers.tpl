@@ -61,6 +61,8 @@ Required values fail the render when the controller is enabled without them.
   value: {{ .email.clientId | quote }}
 - name: IDENTITY_LIFECYCLE_AR_EMAIL_REDIRECT_URI
   value: {{ .email.redirectUri | quote }}
+- name: IDENTITY_LIFECYCLE_AR_EMAIL_ACTIONS
+  value: {{ join "," (.email.actions | default (list "VERIFY_EMAIL" "UPDATE_PASSWORD")) | quote }}
 {{- if and (.authn.caBundle).configMap (not (hasPrefix "https://" (.authn.url | default ""))) }}
 {{- fail (printf "accessRequest.authn.caBundle is set but accessRequest.authn.url is not https:// (%q): a CA bundle only applies to authn's HTTPS internal listener" (.authn.url | default "")) }}
 {{- end }}

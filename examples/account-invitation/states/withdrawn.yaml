@@ -10,7 +10,7 @@ metadata:
   annotations:
     access.krateo.io/invited-by: grace
   finalizers:
-    - finalizer.managedresource.krateo.io
+    - identity.krateo.io/account-invitation
 spec:
   username: ada
   email: ada@example.com

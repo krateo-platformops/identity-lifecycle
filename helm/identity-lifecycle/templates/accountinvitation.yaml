@@ -269,6 +269,39 @@ subjects:
   {{- end }}
 {{- end }}
 ---
+# The controller's rights on invitations. NOT a Role in their namespace: when the namespace is
+# deleted its Roles go first, the controller could then not take its finalizer off, and the
+# namespace would hang for ever. It watches and acts in that one namespace only. No create and no
+# delete: only people do either.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $name }}-account-invitations-controller
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+rules:
+  - apiGroups: ["identity.krateo.io"]
+    resources: ["accountinvitations"]
+    verbs: ["get", "list", "watch", "update"]
+  - apiGroups: ["identity.krateo.io"]
+    resources: ["accountinvitations/status"]
+    verbs: ["update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $name }}-account-invitations-controller
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $name }}-account-invitations-controller
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "identity-lifecycle.serviceAccountName" $ }}
+    namespace: {{ $.Release.Namespace }}
+---
 # Kyverno's controllers read invitations to evaluate the policies: aggregated into their
 # ClusterRoles by Kyverno's own labels. Read only.
 apiVersion: rbac.authorization.k8s.io/v1

@@ -2,12 +2,13 @@
 
 ## Next release
 
-- AccountInvitation, step 1 (#129): the kind, its CRD, the admission policy and the rights; **no controller yet**. New values
-  `accountInvitation.enabled` (default false; needs `accessRequest.enabled`), `allowedGroups` and `protectedGroups`. Kyverno
-  policies stamp `access.krateo.io/invited-by`, admit only `accessRequest.deciders`, refuse groups outside the allowed ones and
-  protected ones (the deciders' groups always), and let anybody except the controller change only `access.krateo.io/resend`. The
-  deciders get the rights on the kind and on the ConfigMap `identity-lifecycle-invitation-groups`. With the feature off the main
-  chart renders what it did before. New e2e `hack/e2e-accountinvitation.sh`; `hack/e2e-gated-actions.sh` also covers creating and
+- AccountInvitation (#129): an administrator invites a person with one object; the controller creates the account, joins the
+  groups, has the mail sent and sees the first sign-in, and withdraws on deletion. Off by default. New values
+  `accountInvitation.enabled` (needs `accessRequest.enabled`), `allowedGroups` and `protectedGroups`. Kyverno policies stamp
+  `access.krateo.io/invited-by`, admit only `accessRequest.deciders`, refuse groups outside the allowed ones and protected ones
+  (the deciders' groups always), and let anybody except the controller change only `access.krateo.io/resend`. With the feature
+  off the main chart renders what it did before. The steps it shares with access requests are in `internal/provisioning`,
+  without a change in behaviour. New e2e `hack/e2e-accountinvitation.sh`; `hack/e2e-gated-actions.sh` also covers creating and
   deleting invitations.
 - AccessRequest mail sender: provider-neutral (unreleased; BREAKING for installs that set `accessRequest.smtp.tenantId`). The
   sender did Microsoft 365 XOAUTH2 or unauthenticated plain, with a Microsoft host default, token URL built from `tenantId`
