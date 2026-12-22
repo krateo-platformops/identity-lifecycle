@@ -70,6 +70,12 @@ type world struct {
 	after bool
 
 	onDisable func()
+	// late: a create runs into the controller's timeout, and the account appears only
+	// when the test calls appear.
+	late   bool
+	appear func()
+	// before runs right before a request of this kind takes effect.
+	before map[string]func()
 
 	events []string
 }
@@ -101,6 +107,10 @@ func newWorld(t *testing.T, change func(*v1alpha1.AccountInvitation)) *world {
 
 func (w *world) op(kind string, effect func() error) error {
 	w.calls = append(w.calls, kind)
+	if f := w.before[kind]; f != nil {
+		delete(w.before, kind)
+		f()
+	}
 	hit := len(w.calls) == w.trip
 	if w.down[kind] || hit && !w.after {
 		return errDown
@@ -163,6 +173,11 @@ func (w *world) UsersWithAttribute(_ context.Context, _, value string) (us []idp
 }
 
 func (w *world) CreateUser(_ context.Context, u idp.NewUser) (id string, wr idp.Write, err error) {
+	if w.late {
+		w.calls = append(w.calls, "create")
+		w.appear = func() { w.add(u.Username, u.Email, u.Attributes[AttributeInvitationUID]...) }
+		return "", idp.Write{Method: "POST"}, errDown
+	}
 	err = w.op("create", func() error {
 		for _, a := range w.accounts {
 			if a.username == u.Username || a.email == u.Email {
@@ -345,7 +360,8 @@ func (w *world) pass() (reconcile.Result, error) {
 		if (st.KeycloakUserID != "") != (a != nil && !a.enabled) {
 			w.t.Errorf("failed with user id %q: want one only for an account, and that disabled", st.KeycloakUserID)
 		}
-		if st.KeycloakUserID == "" && err == nil && len(inv.Finalizers) != 0 {
+		// Only a creation that never answered may hold a failed invitation without an account.
+		if st.KeycloakUserID == "" && err == nil && len(inv.Finalizers) != 0 && w.appear == nil && w.trip == 0 {
 			w.t.Error("failed without an account, but held by a finalizer")
 		}
 	}
@@ -418,9 +434,13 @@ func (w *world) annotate(k, v string) {
 	}
 }
 
+// delete asks for the deletion; from then on the clock counts from the API server's stamp.
 func (w *world) delete() {
 	if err := w.kube.Delete(context.Background(), w.get()); err != nil {
 		w.t.Fatal(err)
+	}
+	if inv := w.get(); inv != nil {
+		w.now = inv.DeletionTimestamp.Time
 	}
 }
 

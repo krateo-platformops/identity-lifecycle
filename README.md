@@ -1176,7 +1176,8 @@ accountInvitation:
 `status.phase` is `Creating`, `MailSent`, `SignedIn`, `Failed` or `Withdrawn`; the Ready condition says why.
 
 - **`Failed` needs an administrator.** `status.keycloakUserId` is set only when an account exists, and then it is disabled.
-  Without an account the invitation can be deleted and created again at once.
+  Without an account the invitation can be deleted and created again at once. The exception: when the identity provider never
+  answered whether it created the account, the deletion takes two minutes, in which the controller looks for it once more.
 - **Whatever does not answer is tried again** at `status.nextAttemptAt`, first after 30 seconds, doubling to 15 minutes. The
   phase stays `Creating`. Nothing is sent before that time, not even after a restart.
 - **A second mail is possible, a lost one is not:** if the controller stops between sending the mail and storing that, it
@@ -1189,6 +1190,7 @@ accountInvitation:
 Deleting an invitation before the first sign-in disables the account, ends its sessions, deletes the memberships of this
 invitation and releases the username. The account itself is not deleted; that is the leaver's decision. The controller asks
 authn right before it disables anything: somebody who has signed in keeps the account as it is. Without an answer it waits.
+If it never learned whether the account was created, it looks once more two minutes after the deletion before it lets go.
 
 Deleting an invitation after the first sign-in changes nothing.
 

@@ -328,8 +328,9 @@ func TestWithdraw(t *testing.T) {
 		w := newWorld(t, nil)
 		w.down["mail"] = true
 		w.until("failing", func(i *v1alpha1.AccountInvitation) bool { return i.Status.Failures > 3 })
-		a, at := w.named("ada"), w.now
+		a := w.named("ada")
 		w.delete()
+		at := w.now
 		if _, err := w.pass(); err != nil || w.get() != nil || w.now != at {
 			t.Fatalf("the withdrawal waits for the retry: %v", err)
 		}
@@ -457,6 +458,97 @@ func TestAnswersChangeWhileStopped(t *testing.T) {
 			}
 		}
 	}
+}
+
+// The identity provider finishes creating the account only after the controller gave up
+// waiting, and the invitation is deleted in between. It is looked for once more.
+func TestAccountAppearsLate(t *testing.T) {
+	start := func(t *testing.T) *world {
+		w := newWorld(t, nil)
+		w.late = true
+		w.ends(v1alpha1.PhaseCreating, v1alpha1.ReasonIdentityProviderUnavailable)
+		w.delete()
+		return w
+	}
+	look := func(w *world) time.Duration {
+		t.Helper()
+		res, err := w.pass()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.RequeueAfter
+	}
+	t.Run("after the first look", func(t *testing.T) {
+		w := start(t)
+		if d := look(w); d != 2*time.Minute || w.get() == nil {
+			t.Fatalf("again after %s", d)
+		}
+		if got := w.get().GetCondition(commonv1.TypeReady).Message; got != "checking that no account was created" {
+			t.Fatalf("says %q", got)
+		}
+		w.appear()
+		w.until("withdrawn", gone)
+		if a := w.named("ada"); a.enabled || a.logouts == 0 {
+			t.Fatalf("left open: %+v", a)
+		}
+	})
+	// It appears at the worst moments of the next attempt: it is ours, not a stranger's.
+	for _, kind := range []string{"lookup", "create"} {
+		t.Run("right before the next "+kind, func(t *testing.T) {
+			w := newWorld(t, nil)
+			w.late = true
+			w.ends(v1alpha1.PhaseCreating, v1alpha1.ReasonIdentityProviderUnavailable)
+			w.late, w.before = false, map[string]func(){kind: w.appear}
+			w.now = w.now.Add(time.Minute)
+			w.until("mailed", phase(v1alpha1.PhaseMailSent))
+			if len(w.accounts) != 1 || w.get().Status.KeycloakUserID != w.named("ada").id {
+				t.Fatalf("%d accounts, %+v", len(w.accounts), w.get().Status)
+			}
+		})
+	}
+	// The next attempt fails for another reason, and only then the account appears.
+	t.Run("after the invitation failed", func(t *testing.T) {
+		w := newWorld(t, nil)
+		w.late = true
+		w.ends(v1alpha1.PhaseCreating, v1alpha1.ReasonIdentityProviderUnavailable)
+		delete(w.groups, "/team-b")
+		w.now = w.now.Add(time.Minute)
+		w.ends(v1alpha1.PhaseFailed, v1alpha1.ReasonGroupNotFound)
+		if d := look(w); d != lateAccountWait {
+			t.Fatalf("looked for again after %s", d)
+		}
+		w.appear()
+		w.now = w.now.Add(lateAccountWait)
+		look(w)
+		if a, inv := w.named("ada"), w.get(); a.enabled || inv.Status.KeycloakUserID != a.id || inv.GetCondition(commonv1.TypeReady).Reason != v1alpha1.ReasonGroupNotFound {
+			t.Fatalf("left open: %+v, %+v", a, inv.Status)
+		}
+		if d := look(w); d != 0 {
+			t.Fatalf("still looked for, after %s", d)
+		}
+		w.delete()
+		w.until("withdrawn", gone)
+	})
+	t.Run("whatever wakes it does not shorten the wait", func(t *testing.T) {
+		w := start(t)
+		look(w)
+		w.now = w.now.Add(90 * time.Second)
+		if d := look(w); d != 30*time.Second || w.get() == nil {
+			t.Fatalf("again after %s", d)
+		}
+	})
+	t.Run("never", func(t *testing.T) {
+		w := start(t)
+		look(w)
+		w.now = w.now.Add(2 * time.Minute)
+		look(w)
+		if w.get() != nil || len(w.accounts) != 0 {
+			t.Fatal("still held")
+		}
+		if said := strings.Join(w.events, "\n"); !strings.Contains(said, "no account was found") || strings.Contains(said, "disabled") {
+			t.Fatalf("says of an account that never was: %s", said)
+		}
+	})
 }
 
 // The account was renamed and somebody else took the name: only our own is disabled.

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"time"
 
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -30,6 +31,10 @@ const (
 	AnnotationInvitation    = "access.krateo.io/account-invitation"
 	AnnotationInvitationUID = "access.krateo.io/account-invitation-uid"
 )
+
+// lateAccountWait is how long after the deletion an account may still appear whose
+// creation never answered. It counts from the deletion, so a restart changes nothing.
+const lateAccountWait = 2 * time.Minute
 
 // The krateo.action logical verbs of a withdrawal, as a leaver's.
 const (
@@ -80,7 +85,19 @@ func (r *Reconciler) withdraw(ctx context.Context, inv *v1alpha1.AccountInvitati
 	if err != nil {
 		return failed("the identity provider could not be asked for the account; it is tried again", err)
 	}
+	if own == nil && inv.Status.KeycloakUserID == "" {
+		// The controller was about to create the account and never learned what came of
+		// it. The identity provider may still be at it: look once more before letting go.
+		if wait := inv.DeletionTimestamp.Add(lateAccountWait).Sub(r.now()); wait > 0 {
+			if err := r.withdrawing(ctx, inv, "checking that no account was created"); err != nil {
+				return reconcile.Result{}, client.IgnoreNotFound(err)
+			}
+			return again(wait)
+		}
+	}
+	ended := "the invitation was withdrawn; no account was found"
 	if own != nil {
+		ended = "the invitation was withdrawn; the account is disabled"
 		// A pass may have stopped before it stored the id: authn is asked by it below.
 		if err := r.store(ctx, inv, func(st *v1alpha1.AccountInvitationStatus) { st.KeycloakUserID = own.ID }); err != nil {
 			return reconcile.Result{}, client.IgnoreNotFound(err)
@@ -118,11 +135,11 @@ func (r *Reconciler) withdraw(ctx context.Context, inv *v1alpha1.AccountInvitati
 	}
 	if err := r.store(ctx, inv, func(st *v1alpha1.AccountInvitationStatus) {
 		st.Phase = v1alpha1.PhaseWithdrawn
-		r.ready(st, metav1.ConditionFalse, commonv1.ReasonDeleting, "the invitation was withdrawn; the account is disabled")
+		r.ready(st, metav1.ConditionFalse, commonv1.ReasonDeleting, ended)
 	}); err != nil {
 		return reconcile.Result{}, client.IgnoreNotFound(err)
 	}
-	r.rec.Event(inv, plumbingevent.Normal(reasonWithdrawn, actionWithdraw, "the invitation was withdrawn"))
+	r.rec.Event(inv, plumbingevent.Normal(reasonWithdrawn, actionWithdraw, ended))
 	return reconcile.Result{}, r.release(ctx, inv)
 }
 

@@ -159,14 +159,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	// refuses it too.
 	by := inv.GetAnnotations()[v1alpha1.AnnotationInvitedBy]
 	if by == "" || strings.HasPrefix(by, "system:serviceaccount:") {
-		return r.fail(ctx, inv, v1alpha1.ReasonNotAttributed, "the invitation does not say who invited; nothing was done")
+		return r.fail(ctx, inv, v1alpha1.ReasonNotAttributed, "the invitation does not say who invited; nothing was done", true)
 	}
 	switch inv.Status.Phase {
 	case v1alpha1.PhaseSignedIn:
 		return reconcile.Result{}, r.release(ctx, inv)
 	case v1alpha1.PhaseFailed:
 		if owned && inv.Status.KeycloakUserID == "" {
-			return reconcile.Result{}, r.release(ctx, inv) // no account came of it
+			return r.lateAccount(ctx, inv)
 		}
 		return reconcile.Result{}, nil
 	}
@@ -182,7 +182,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 
 // provision brings the invitation to its first mail.
 func (r *Reconciler) provision(ctx context.Context, inv *v1alpha1.AccountInvitation) (reconcile.Result, error) {
-	if inv.Status.KeycloakUserID == "" && controllerutil.ContainsFinalizer(inv, v1alpha1.Finalizer) {
+	// A finalizer and no id: a creation was started, and nobody learned what came of it.
+	unanswered := inv.Status.KeycloakUserID == "" && controllerutil.ContainsFinalizer(inv, v1alpha1.Finalizer)
+	if unanswered {
 		// A pass stopped around the creation of the account. What came of it is found
 		// before anything else is asked: whatever the answers are now, an account that
 		// exists has to be known, or nobody would ever close it.
@@ -199,16 +201,16 @@ func (r *Reconciler) provision(ctx context.Context, inv *v1alpha1.AccountInvitat
 			continue
 		}
 		if inv.Status.KeycloakUserID == "" {
-			return r.fail(ctx, inv, v1alpha1.ReasonGroupNotAllowed, fmt.Sprintf("group %s is not allowed; no account was created", g))
+			return r.fail(ctx, inv, v1alpha1.ReasonGroupNotAllowed, fmt.Sprintf("group %s is not allowed; no account was created", g), !unanswered)
 		}
 		// The settings changed after the account was created: it does not stay open.
 		if err := r.closeOwn(ctx, inv); err != nil {
 			return r.later(ctx, inv, v1alpha1.ReasonIdentityProviderUnavailable, "the account could not be disabled", err)
 		}
-		return r.fail(ctx, inv, v1alpha1.ReasonGroupNotAllowed, fmt.Sprintf("group %s is not allowed any more; the account is disabled", g))
+		return r.fail(ctx, inv, v1alpha1.ReasonGroupNotAllowed, fmt.Sprintf("group %s is not allowed any more; the account is disabled", g), true)
 	}
 	if inv.Status.KeycloakUserID == "" {
-		if done, res, err := r.account(ctx, inv); !done || err != nil {
+		if done, res, err := r.account(ctx, inv, unanswered); !done || err != nil {
 			return res, err
 		}
 	}
@@ -223,14 +225,36 @@ func (r *Reconciler) provision(ctx context.Context, inv *v1alpha1.AccountInvitat
 	return r.firstMail(ctx, inv)
 }
 
-// account checks the name and the groups and creates the account. done is false when the
-// pass ends here, with res and err as its answer.
-func (r *Reconciler) account(ctx context.Context, inv *v1alpha1.AccountInvitation) (done bool, res reconcile.Result, err error) {
+// account checks the name and the groups and creates the account. unanswered says that an
+// earlier creation may still come to something. done is false when the pass ends here,
+// with res and err as its answer.
+func (r *Reconciler) account(ctx context.Context, inv *v1alpha1.AccountInvitation, unanswered bool) (done bool, res reconcile.Result, err error) {
 	stop := func(res reconcile.Result, err error) (bool, reconcile.Result, error) { return false, res, err }
 	p := request(inv)
 
+	refuse := func(reason commonv1.ConditionReason, msg string) (bool, reconcile.Result, error) {
+		return stop(r.fail(ctx, inv, reason, msg+"; no account was created", !unanswered))
+	}
+	// taken answers for a username somebody has: a stranger, or this invitation itself,
+	// when an earlier creation came to something only now.
+	taken := func() (bool, reconcile.Result, error) {
+		if unanswered {
+			own, err := r.ownAccount(ctx, inv)
+			if err == nil && own != nil {
+				err = r.created(ctx, inv, own.ID)
+			}
+			if err != nil {
+				return stop(r.later(ctx, inv, v1alpha1.ReasonIdentityProviderUnavailable, "the identity provider could not be asked for the account", err))
+			}
+			if own != nil {
+				return true, reconcile.Result{}, nil
+			}
+		}
+		return refuse(v1alpha1.ReasonUsernameTaken, "the username is taken")
+	}
+
 	if err := naming.CheckUsername(inv.Spec.Username); err != nil {
-		return stop(r.fail(ctx, inv, v1alpha1.ReasonInvalidUsername, fmt.Sprintf("%v; no account was created", err)))
+		return refuse(v1alpha1.ReasonInvalidUsername, err.Error())
 	}
 	for _, g := range inv.Spec.Groups {
 		ok, err := r.groups.GroupExists(ctx, g)
@@ -238,11 +262,8 @@ func (r *Reconciler) account(ctx context.Context, inv *v1alpha1.AccountInvitatio
 			return stop(r.later(ctx, inv, v1alpha1.ReasonIdentityProviderUnavailable, "the identity provider could not be asked for a group", err))
 		}
 		if !ok {
-			return stop(r.fail(ctx, inv, v1alpha1.ReasonGroupNotFound, fmt.Sprintf("group %s does not exist; no account was created", g)))
+			return refuse(v1alpha1.ReasonGroupNotFound, fmt.Sprintf("group %s does not exist", g))
 		}
-	}
-	taken := func() (bool, reconcile.Result, error) {
-		return stop(r.fail(ctx, inv, v1alpha1.ReasonUsernameTaken, "the username is taken; no account was created"))
 	}
 	holder, err := r.steps.Gateway.LookupUserID(ctx, p.Username)
 	if err != nil {
@@ -258,9 +279,9 @@ func (r *Reconciler) account(ctx context.Context, inv *v1alpha1.AccountInvitatio
 	switch {
 	case v.Available:
 	case v.Reason == authn.ReasonReserved, v.Reason == authn.ReasonInvalid:
-		return stop(r.fail(ctx, inv, v1alpha1.ReasonInvalidUsername, fmt.Sprintf("the username is refused (%s); no account was created", v.Reason)))
+		return refuse(v1alpha1.ReasonInvalidUsername, fmt.Sprintf("the username is refused (%s)", v.Reason))
 	default:
-		return taken()
+		return refuse(v1alpha1.ReasonUsernameTaken, "the username is taken")
 	}
 
 	// From here on there may be an account: deleting the invitation has to close it.
@@ -274,7 +295,7 @@ func (r *Reconciler) account(ctx context.Context, inv *v1alpha1.AccountInvitatio
 			if holder != "" {
 				return taken()
 			}
-			return stop(r.fail(ctx, inv, v1alpha1.ReasonEmailAlreadyUsed, "the e-mail address is already used; no account was created"))
+			return refuse(v1alpha1.ReasonEmailAlreadyUsed, "the e-mail address is already used")
 		}
 	}
 	if err != nil {
@@ -325,7 +346,7 @@ func (r *Reconciler) reserve(ctx context.Context, inv *v1alpha1.AccountInvitatio
 		if a.Outcome == authn.Invalid {
 			reason = v1alpha1.ReasonInvalidUsername
 		}
-		res, err = r.fail(ctx, inv, reason, a.Message()+"; the account is disabled")
+		res, err = r.fail(ctx, inv, reason, a.Message()+"; the account is disabled", true)
 		return false, res, err
 	case a.RetrySlowly():
 		if err := r.store(ctx, inv, func(st *v1alpha1.AccountInvitationStatus) {
@@ -492,8 +513,9 @@ func (r *Reconciler) claimant(inv *v1alpha1.AccountInvitation) *authn.Claimant {
 }
 
 // fail ends the invitation: an administrator has to act. Without an account the
-// finalizer goes too, so that a new invitation can take its place at once.
-func (r *Reconciler) fail(ctx context.Context, inv *v1alpha1.AccountInvitation, reason commonv1.ConditionReason, msg string) (reconcile.Result, error) {
+// finalizer goes too, so that a new invitation can take its place at once, unless a
+// creation never answered (settled false): then lateAccount goes on looking.
+func (r *Reconciler) fail(ctx context.Context, inv *v1alpha1.AccountInvitation, reason commonv1.ConditionReason, msg string, settled bool) (reconcile.Result, error) {
 	before := inv.GetCondition(commonv1.TypeReady).Reason
 	if err := r.store(ctx, inv, func(st *v1alpha1.AccountInvitationStatus) {
 		st.Phase = v1alpha1.PhaseFailed
@@ -505,10 +527,30 @@ func (r *Reconciler) fail(ctx context.Context, inv *v1alpha1.AccountInvitation, 
 	if before != reason {
 		r.rec.Event(inv, plumbingevent.Warning(plumbingevent.Reason(reason), actionProvision, errors.New(msg)))
 	}
-	if inv.Status.KeycloakUserID == "" {
+	switch {
+	case inv.Status.KeycloakUserID != "":
+		return reconcile.Result{}, nil
+	case settled:
 		return reconcile.Result{}, r.release(ctx, inv)
 	}
-	return reconcile.Result{}, nil
+	return again(lateAccountWait)
+}
+
+// lateAccount looks, for a failed invitation, whether a creation that never answered came
+// to something after all. Such an account is stored and disabled. Until the invitation is
+// deleted nobody can say that none will come, so it keeps looking.
+func (r *Reconciler) lateAccount(ctx context.Context, inv *v1alpha1.AccountInvitation) (reconcile.Result, error) {
+	own, err := r.ownAccount(ctx, inv)
+	if err != nil {
+		return reconcile.Result{}, err
+	}
+	if own == nil {
+		return again(lateAccountWait)
+	}
+	if err := r.closeAccount(ctx, inv, own.Username); err != nil {
+		return reconcile.Result{}, err
+	}
+	return reconcile.Result{}, r.store(ctx, inv, func(st *v1alpha1.AccountInvitationStatus) { st.KeycloakUserID = own.ID })
 }
 
 // later stores a failed attempt and the time of the next one.
