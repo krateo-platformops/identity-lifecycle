@@ -138,10 +138,10 @@ func (k *Keycloak) getJSON(ctx context.Context, tok, uri string, out any) error 
 	}
 	defer res.Body.Close()
 	if res.StatusCode == http.StatusNotFound {
-		return fmt.Errorf("unexpected status %s: %w", res.Status, errNotFound)
+		return fmt.Errorf("%w: %w", unexpectedStatus(res.StatusCode), errNotFound)
 	}
 	if res.StatusCode != http.StatusOK {
-		return fmt.Errorf("unexpected status %s", res.Status)
+		return unexpectedStatus(res.StatusCode)
 	}
 	return json.NewDecoder(res.Body).Decode(out)
 }
