@@ -25,7 +25,8 @@ Every action emits a Kubernetes event (`IdentityProviderUserDisabled`,
 `UserDeprovisioned`), so the whole flow is audited end-to-end.
 
 The poll interval (`-poll`, default `3m`) is the de-provisioning SLO window: a
-deactivated user is fully de-provisioned within this interval.
+deactivated user is looked at again within this interval, and what it still holds is removed (what is looked for is
+said by the `GrantsChecked` condition, see "What is checked" below).
 
 ### What deactivating does and does not do
 
@@ -183,6 +184,22 @@ processed (identity custom resources, labelled RoleBindings). RoleBindings and
 ClusterRoleBindings bound by a `User` subject with that exact name are still found
 and deleted (RoleBindings cluster-wide when `targetNamespaces` is empty, by listing
 them all and matching client-side).
+
+**What is checked.** The `GrantsChecked` condition, set on every observation of a deactivated user, says how far the
+RoleBindings were looked for. ClusterRoleBindings are always looked for, by subject and by label. For RoleBindings there are three
+cases:
+- `spec.targetNamespaces` listed: `True`, reason `TargetNamespaces`. Every RoleBinding in those namespaces that names the user or
+  carries the `identity.krateo.io/user` label is found. A RoleBinding in any other namespace is neither found nor deleted. Ready then
+  says "account disabled and sessions revoked; no grants left in the n target namespace(s), RoleBindings in other namespaces are not
+  checked".
+- the list is empty and the username is not a valid label value: `True`, reason `Checked`. Every RoleBinding in the cluster is
+  listed and matched by subject, and "user fully de-provisioned" is said.
+- the list is empty and the username is a label value: `False`, reason `NoTargetNamespaces`. RoleBindings are listed cluster-wide by
+  the label only, so one that names the user without the label is neither found nor deleted. Ready names that.
+
+The phase, Ready's status and reason, the remaining grants and the audit records are the same in all three. List **all** namespaces in
+which people are given access, or label every RoleBinding you create for a user. Access that comes through a group is not a
+RoleBinding of the person: it ends with the membership and, for certificates issued before, when they expire.
 
 ## Group membership (joiner)
 
