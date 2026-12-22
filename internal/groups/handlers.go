@@ -1,0 +1,592 @@
+package groups
+
+import (
+	"context"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+)
+
+type groupJSON struct {
+	ID               string   `json:"id"`
+	Name             string   `json:"name"`
+	ParentID         string   `json:"parentId"`
+	Description      string   `json:"description,omitempty"`
+	People           *int     `json:"people,omitempty"`
+	PeopleMore       bool     `json:"peopleMore"`
+	Bindings         int      `json:"bindings"`
+	Protected        bool     `json:"protected"`
+	FromInstallation bool     `json:"fromInstallation"`
+	Allows           []string `json:"allows"`
+}
+
+type ruleJSON struct {
+	Provider   providerJSON    `json:"provider"`
+	Conditions []conditionJSON `json:"conditions"`
+	Match      string          `json:"match"`
+	Decides    bool            `json:"decides"`
+}
+
+type providerJSON struct {
+	Name        string `json:"name"`
+	DisplayName string `json:"displayName"`
+}
+
+type conditionJSON struct {
+	Attribute string `json:"attribute"`
+	Value     string `json:"value"`
+}
+
+type boundJSON struct {
+	Kind      string `json:"kind"`
+	Name      string `json:"name"`
+	Namespace string `json:"namespace,omitempty"`
+}
+
+type canJSON struct {
+	Change bool `json:"change"`
+}
+
+type detailJSON struct {
+	groupJSON
+	Rules   []ruleJSON  `json:"rules"`
+	BoundTo []boundJSON `json:"boundTo"`
+	Can     canJSON     `json:"can"`
+}
+
+type personJSON struct {
+	ID           string `json:"id"`
+	Username     string `json:"username"`
+	DisplayName  string `json:"displayName"`
+	AtNextSignIn string `json:"atNextSignIn"`
+	Removable    bool   `json:"removable"`
+}
+
+// What a person's membership does at their next sign-in.
+const (
+	atStays       = "stays"
+	atRuleDecides = "ruleDecides"
+)
+
+// world is what the service reads from the cluster to describe groups.
+type world struct {
+	bindings map[string][]Binding
+	declared *Declared
+}
+
+func (s *Service) readWorld(ctx context.Context) (*world, *Refusal) {
+	b, err := s.Cluster.Bindings(ctx)
+	if err != nil {
+		return nil, s.unavailable(err, "the role bindings")
+	}
+	d, err := s.Cluster.Declared(ctx)
+	if err != nil {
+		return nil, s.unavailable(err, "the installation's settings")
+	}
+	return &world{bindings: b, declared: d}, nil
+}
+
+// bindingsOf: the bindings that name the group, by its full name with or without the leading slash.
+func (w *world) bindingsOf(name string) []Binding {
+	out := append([]Binding(nil), w.bindings[name]...)
+	out = append(out, w.bindings[strings.TrimPrefix(name, "/")]...)
+	return out
+}
+
+func (s *Service) allows(w *world, g Group) []string {
+	switch {
+	case s.Protected.Covers(g.Name):
+		return []string{}
+	case w.declared.HasGroup(g.Name):
+		return []string{"people", "createInside"}
+	}
+	return []string{"people", "describe", "delete", "createInside"}
+}
+
+func (s *Service) shape(w *world, g Group) groupJSON {
+	return groupJSON{
+		ID: g.ID, Name: g.Name, ParentID: g.ParentID, Description: g.Description,
+		Bindings: len(w.bindingsOf(g.Name)), Protected: s.Protected.Covers(g.Name),
+		FromInstallation: w.declared.HasGroup(g.Name), Allows: s.allows(w, g),
+	}
+}
+
+// count counts the people of a group up to cap; it returns nil when the count did not finish in time.
+func (s *Service) count(ctx context.Context, id string, limit int) (*int, bool) {
+	ctx, cancel := context.WithTimeout(ctx, s.Settings.CountTimeout)
+	defer cancel()
+	n, more, err := s.Provider.CountPeople(ctx, id, limit)
+	if err != nil {
+		s.Log.Info("groups: a count of people did not finish")
+		return nil, false
+	}
+	return &n, more
+}
+
+func (s *Service) list(w http.ResponseWriter, c *call) *Refusal {
+	limit, ok := intParam(c.r, "limit", 200, 1, 500)
+	if !ok {
+		return refuse(CodeBadRequest, "limit is a number from 1 to 500")
+	}
+	after, ok := decodeCursor(c.r.URL.Query().Get("after"))
+	if !ok {
+		return refuse(CodeBadRequest, "after is not a cursor this service gave")
+	}
+	wd, ref := s.readWorld(c.ctx)
+	if ref != nil {
+		return ref
+	}
+	gs, more, err := s.Provider.Groups(c.ctx, after, limit)
+	if err != nil {
+		return s.unavailable(err, "the groups")
+	}
+	can, err := s.canChange(c.ctx, c.id)
+	if err != nil {
+		return s.unavailable(err, "your rights")
+	}
+	items := make([]groupJSON, len(gs))
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 8)
+	for i, g := range gs {
+		items[i] = s.shape(wd, g)
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer func() { <-sem; wg.Done() }()
+			items[i].People, items[i].PeopleMore = s.count(c.ctx, g.ID, ListCountCap)
+		}()
+	}
+	wg.Wait()
+	next := ""
+	if more && len(gs) > 0 {
+		next = encodeCursor(gs[len(gs)-1].Name)
+	}
+	caps := s.Provider.Capabilities()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"items": items, "next": next, "can": canJSON{Change: can},
+		"effectiveWithinSeconds": s.Settings.EffectiveWithinSeconds,
+		"top":                    map[string]bool{"create": can},
+		"nested":                 caps.Nested,
+		"nameRule":               s.Names.String(),
+	})
+	return nil
+}
+
+func (s *Service) fetch(c *call) (Group, *Refusal) {
+	g, err := s.Provider.Group(c.ctx, c.r.PathValue("id"))
+	switch {
+	case err == nil:
+		return g, nil
+	case isErr(err, ErrNotFound):
+		return Group{}, refuse(CodeNotFound, "no such group")
+	}
+	return Group{}, s.unavailable(err, "the group")
+}
+
+func (s *Service) detail(w http.ResponseWriter, c *call) *Refusal {
+	g, ref := s.fetch(c)
+	if ref != nil {
+		return ref
+	}
+	wd, ref := s.readWorld(c.ctx)
+	if ref != nil {
+		return ref
+	}
+	rules, err := s.Provider.Rules(c.ctx)
+	if err != nil {
+		return s.unavailable(err, "the sign-in rules")
+	}
+	can, err := s.canChange(c.ctx, c.id)
+	if err != nil {
+		return s.unavailable(err, "your rights")
+	}
+	d := detailJSON{groupJSON: s.shape(wd, g), Rules: []ruleJSON{}, BoundTo: []boundJSON{}, Can: canJSON{Change: can}}
+	d.People, d.PeopleMore = s.count(c.ctx, g.ID, CountCap)
+	for _, r := range rules {
+		if r.Group == g.Name {
+			d.Rules = append(d.Rules, shapeRule(r))
+		}
+	}
+	for _, b := range wd.bindingsOf(g.Name) {
+		d.BoundTo = append(d.BoundTo, boundJSON{Kind: b.Kind, Name: b.Name, Namespace: b.Namespace})
+	}
+	writeJSON(w, http.StatusOK, d)
+	return nil
+}
+
+func shapeRule(r Rule) ruleJSON {
+	out := ruleJSON{Provider: providerJSON{Name: r.Provider, DisplayName: r.ProviderName}, Conditions: []conditionJSON{}, Match: r.Match, Decides: r.Decides}
+	for _, c := range r.Conditions {
+		out.Conditions = append(out.Conditions, conditionJSON{Attribute: c.Attribute, Value: c.Value})
+	}
+	return out
+}
+
+// deciders are the sign-in providers whose rules put people into the group at every sign-in.
+func deciders(rules []Rule, group string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, r := range rules {
+		if r.Group == group && r.Decides && !seen[r.Provider] {
+			seen[r.Provider] = true
+			out = append(out, r.Provider)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// atNextSignIn says, for each of the people, whether a rule decides their membership of the group. When the
+// provider cannot say who is linked (an incomplete listing), the answer is ruleDecides: the safe side, a
+// removal that may not stick is never promised.
+func (s *Service) atNextSignIn(ctx context.Context, group string, ids []string) (map[string]string, error) {
+	rules, err := s.Provider.Rules(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]string, len(ids))
+	for _, id := range ids {
+		out[id] = atStays
+	}
+	for _, alias := range deciders(rules, group) {
+		linked, complete, err := s.Provider.Linked(ctx, alias, CountCap)
+		if err != nil {
+			return nil, err
+		}
+		for _, id := range ids {
+			if linked[id] || !complete {
+				out[id] = atRuleDecides
+			}
+		}
+	}
+	return out, nil
+}
+
+func (s *Service) people(w http.ResponseWriter, c *call) *Refusal {
+	g, ref := s.fetch(c)
+	if ref != nil {
+		return ref
+	}
+	limit, ok := intParam(c.r, "limit", 50, 1, 200)
+	if !ok {
+		return refuse(CodeBadRequest, "limit is a number from 1 to 200")
+	}
+	wd, ref := s.readWorld(c.ctx)
+	if ref != nil {
+		return ref
+	}
+	ps, next, err := s.Provider.People(c.ctx, g.ID, c.r.URL.Query().Get("after"), limit)
+	if err != nil {
+		return s.unavailable(err, "the people")
+	}
+	ids := make([]string, len(ps))
+	for i, p := range ps {
+		ids[i] = p.ID
+	}
+	at, err := s.atNextSignIn(c.ctx, g.Name, ids)
+	if err != nil {
+		return s.unavailable(err, "the sign-in rules")
+	}
+	items := make([]personJSON, len(ps))
+	for i, p := range ps {
+		items[i] = personJSON{ID: p.ID, Username: p.Username, DisplayName: p.DisplayName, AtNextSignIn: at[p.ID],
+			Removable: !s.Protected.Covers(g.Name) && !wd.declared.HasMembership(g.Name, p.Username)}
+	}
+	total, more := s.count(c.ctx, g.ID, CountCap)
+	body := map[string]any{"items": items, "next": next, "peopleMore": more}
+	if total != nil {
+		body["total"] = *total
+	}
+	writeJSON(w, http.StatusOK, body)
+	return nil
+}
+
+// ---- changes ----
+
+// guard: the checks every change on an existing group shares, in the contract's order, after input:
+// protected, from the installation's settings.
+func (s *Service) guard(g Group, wd *world, what string, inSettingsRefused bool) *Refusal {
+	if s.Protected.Covers(g.Name) {
+		x := refuse(CodeProtected, "%s is a protected group and cannot be changed here", g.Name)
+		x.Name = g.Name
+		return x
+	}
+	if inSettingsRefused && wd.declared.HasGroup(g.Name) {
+		x := refuse(CodeFromSettings, "%s is declared by the installation's settings: %s there", g.Name, what)
+		x.Name = g.Name
+		return x
+	}
+	return nil
+}
+
+func (s *Service) create(c *call) (*plan, *Refusal) {
+	var in struct {
+		ParentID    string `json:"parentId"`
+		Name        string `json:"name"`
+		Description string `json:"description"`
+	}
+	if ref := decodeBody(c, &in); ref != nil {
+		return nil, ref
+	}
+	caps := s.Provider.Capabilities()
+	if in.Description != "" && !caps.Descriptions {
+		return nil, refuse(CodeBadRequest, "this identity provider keeps no description for a group")
+	}
+	if !DescriptionOK(in.Description) {
+		return nil, refuse(CodeBadRequest, "a description has at most %d characters", MaxDescription)
+	}
+	if !s.Names.Valid(in.Name) {
+		return nil, refuse(CodeInvalidName, "a name is lower-case letters, digits and dashes (%s)", s.Names.String())
+	}
+	parent := Group{}
+	if in.ParentID != "" {
+		if !caps.Nested {
+			return nil, refuse(CodeBadRequest, "this identity provider has no groups inside groups")
+		}
+		g, err := s.Provider.Group(c.ctx, in.ParentID)
+		if err != nil {
+			if isErr(err, ErrNotFound) {
+				return nil, refuse(CodeNotFound, "no such parent group")
+			}
+			return nil, s.unavailable(err, "the parent group")
+		}
+		parent = g
+	}
+	full := Join(parent.Name, in.Name)
+	if Depth(full) > MaxDepth {
+		return nil, refuse(CodeInvalidName, "groups go %d levels deep at most", MaxDepth)
+	}
+	if s.Protected.Covers(full) {
+		x := refuse(CodeProtected, "%s is protected and cannot be created or changed here", full)
+		x.Name = full
+		return nil, x
+	}
+	wd, ref := s.readWorld(c.ctx)
+	if ref != nil {
+		return nil, ref
+	}
+	if wd.declared.HasGroup(full) {
+		x := refuse(CodeFromSettings, "%s is declared by the installation's settings: create it there", full)
+		x.Name = full
+		return nil, x
+	}
+	return &plan{group: full, exec: func(ctx context.Context) (int, any, error) {
+		g, err := s.Provider.CreateGroup(ctx, parent.ID, in.Name, in.Description)
+		if err != nil {
+			return 0, nil, err
+		}
+		j := s.shape(wd, g)
+		n := 0
+		j.People = &n
+		return http.StatusCreated, j, nil
+	}}, nil
+}
+
+func (s *Service) describe(c *call) (*plan, *Refusal) {
+	var in struct {
+		Description *string `json:"description"`
+	}
+	if ref := decodeBody(c, &in); ref != nil {
+		return nil, ref
+	}
+	if in.Description == nil {
+		return nil, refuse(CodeBadRequest, "the body is {\"description\": \"...\"}")
+	}
+	if !s.Provider.Capabilities().Descriptions {
+		return nil, refuse(CodeBadRequest, "this identity provider keeps no description for a group")
+	}
+	if !DescriptionOK(*in.Description) {
+		return nil, refuse(CodeBadRequest, "a description has at most %d characters", MaxDescription)
+	}
+	g, ref := s.fetch(c)
+	if ref != nil {
+		return nil, ref
+	}
+	wd, ref := s.readWorld(c.ctx)
+	if ref != nil {
+		return nil, ref
+	}
+	if ref := s.guard(g, wd, "change the description", true); ref != nil {
+		return nil, ref
+	}
+	return &plan{group: g.Name, exec: func(ctx context.Context) (int, any, error) {
+		if err := s.Provider.SetDescription(ctx, g.ID, *in.Description); err != nil {
+			return 0, nil, err
+		}
+		g.Description = *in.Description
+		return http.StatusOK, s.shape(wd, g), nil
+	}}, nil
+}
+
+// inUse names everything that holds the group, or anything inside it: role bindings, cluster role bindings,
+// sign-in rules and groups inside. Keycloak deletes the whole subtree, so the walk goes down all of it, and an
+// unreadable level is an error: "in use by a group inside" is never skipped.
+func (s *Service) inUse(ctx context.Context, g Group, wd *world) ([]Cause, error) {
+	rules, err := s.Provider.Rules(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var causes []Cause
+	seen := 0
+	var walk func(x Group, top bool) error
+	walk = func(x Group, top bool) error {
+		if seen++; seen > 2000 {
+			return ErrUnavailable
+		}
+		for _, b := range wd.bindingsOf(x.Name) {
+			causes = append(causes, Cause{Reason: b.Kind, Field: b.Field(), Message: b.Kind + " " + b.Field() + " names " + x.Name})
+		}
+		for _, r := range rules {
+			if r.Group == x.Name {
+				causes = append(causes, Cause{Reason: "Rule", Field: r.Provider, Message: "a sign-in rule of " + r.Provider + " leads into " + x.Name})
+			}
+		}
+		kids, err := s.Provider.Children(ctx, x.ID)
+		if err != nil {
+			return err
+		}
+		for _, k := range kids {
+			causes = append(causes, Cause{Reason: "Group", Field: k.Name, Message: k.Name + " is inside " + x.Name})
+			if err := walk(k, false); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := walk(g, true); err != nil {
+		return nil, err
+	}
+	return causes, nil
+}
+
+func (s *Service) remove(c *call) (*plan, *Refusal) {
+	pv := c.r.URL.Query().Get("people")
+	want, err := strconv.Atoi(pv)
+	if pv == "" || err != nil || want < 0 || want > CountCap {
+		return nil, refuse(CodeBadRequest, "people is the number of people you saw in the group, 0 to %d", CountCap)
+	}
+	g, ref := s.fetch(c)
+	if ref != nil {
+		return nil, ref
+	}
+	wd, ref := s.readWorld(c.ctx)
+	if ref != nil {
+		return nil, ref
+	}
+	if ref := s.guard(g, wd, "remove it", true); ref != nil {
+		return nil, ref
+	}
+	causes, err := s.inUse(c.ctx, g, wd)
+	if err != nil {
+		return nil, s.unavailable(err, "what uses the group")
+	}
+	if len(causes) > 0 {
+		x := refuse(CodeInUse, "%s is in use and cannot be deleted", g.Name)
+		x.Name, x.Causes = g.Name, causes
+		return nil, x
+	}
+	now, _, err := s.Provider.CountPeople(c.ctx, g.ID, CountCap)
+	if err != nil {
+		return nil, s.unavailable(err, "the people of the group")
+	}
+	if now > want {
+		x := refuse(CodePeopleChanged, "people joined the group since you looked")
+		x.Name, x.Causes = g.Name, []Cause{{Reason: "FieldValueInvalid", Field: "people", Message: strconv.Itoa(now)}}
+		return nil, x
+	}
+	return &plan{group: g.Name, exec: func(ctx context.Context) (int, any, error) {
+		if err := s.Provider.DeleteGroup(ctx, g.ID); err != nil && !isErr(err, ErrNotFound) {
+			return 0, nil, err
+		}
+		return http.StatusNoContent, nil, nil
+	}}, nil
+}
+
+func (s *Service) addPerson(c *call) (*plan, *Refusal) {
+	var in struct {
+		Username string `json:"username"`
+	}
+	if ref := decodeBody(c, &in); ref != nil {
+		return nil, ref
+	}
+	if in.Username == "" || len(in.Username) > 255 {
+		return nil, refuse(CodeBadRequest, "the body is {\"username\": \"...\"}")
+	}
+	g, ref := s.fetch(c)
+	if ref != nil {
+		return nil, ref
+	}
+	wd, ref := s.readWorld(c.ctx)
+	if ref != nil {
+		return nil, ref
+	}
+	if ref := s.guard(g, wd, "", false); ref != nil {
+		return nil, ref
+	}
+	p, err := s.Provider.FindPerson(c.ctx, in.Username)
+	if err != nil {
+		if isErr(err, ErrPersonNotFound) {
+			x := refuse(CodePersonNotFound, "no person signs in as %s", in.Username)
+			x.Name = g.Name
+			return nil, x
+		}
+		return nil, s.unavailable(err, "the person")
+	}
+	return &plan{group: g.Name, person: p.Username, exec: func(ctx context.Context) (int, any, error) {
+		if err := s.Provider.AddPerson(ctx, g.ID, p.ID); err != nil {
+			return 0, nil, err
+		}
+		at := atStays
+		if m, err := s.atNextSignIn(ctx, g.Name, []string{p.ID}); err == nil {
+			at = m[p.ID]
+		}
+		return http.StatusOK, personJSON{ID: p.ID, Username: p.Username, DisplayName: p.DisplayName, AtNextSignIn: at,
+			Removable: !wd.declared.HasMembership(g.Name, p.Username)}, nil
+	}}, nil
+}
+
+func (s *Service) removePerson(c *call) (*plan, *Refusal) {
+	g, ref := s.fetch(c)
+	if ref != nil {
+		return nil, ref
+	}
+	wd, ref := s.readWorld(c.ctx)
+	if ref != nil {
+		return nil, ref
+	}
+	if ref := s.guard(g, wd, "", false); ref != nil {
+		return nil, ref
+	}
+	p, err := s.Provider.PersonByID(c.ctx, c.r.PathValue("personId"))
+	if err != nil {
+		if isErr(err, ErrPersonNotFound) {
+			x := refuse(CodePersonNotFound, "no such person")
+			x.Name = g.Name
+			return nil, x
+		}
+		return nil, s.unavailable(err, "the person")
+	}
+	if wd.declared.HasMembership(g.Name, p.Username) {
+		x := refuse(CodeFromSettings, "this membership is declared by the installation's settings: remove it there")
+		x.Name = g.Name
+		return nil, x
+	}
+	objs, err := s.Cluster.Memberships(c.ctx, g.Name, p.Username)
+	if err != nil {
+		return nil, s.unavailable(err, "the membership objects")
+	}
+	return &plan{group: g.Name, person: p.Username, exec: func(ctx context.Context) (int, any, error) {
+		// The access request's own object goes first: left in place, its controller would put the person back.
+		for _, o := range objs {
+			if err := s.Cluster.End(ctx, o); err != nil {
+				return 0, nil, err
+			}
+		}
+		if err := s.Provider.RemovePerson(ctx, g.ID, p.ID); err != nil {
+			return 0, nil, err
+		}
+		return http.StatusNoContent, nil, nil
+	}}, nil
+}

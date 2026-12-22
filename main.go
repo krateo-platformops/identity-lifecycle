@@ -24,11 +24,14 @@ import (
 	"github.com/krateo-platformops/audit"
 	"github.com/krateo-platformops/identity-lifecycle/apis"
 	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/accessrequest"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/agentclientrequest"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/groupmembership"
+	"github.com/krateo-platformops/identity-lifecycle/internal/groups"
+	groupskc "github.com/krateo-platformops/identity-lifecycle/internal/groups/provider/keycloak"
 	"github.com/krateo-platformops/identity-lifecycle/internal/intake"
 	"github.com/krateo-platformops/identity-lifecycle/internal/telemetry"
 	"github.com/krateo-platformops/provider-runtime/pkg/controller"
@@ -48,6 +51,14 @@ func main() {
 	// own Deployment with its own least-privilege ServiceAccount.
 	if len(os.Args) > 1 && os.Args[1] == "intake" {
 		os.Exit(intake.Main(os.Args[2:], build))
+	}
+
+	// `identity-lifecycle groups` runs the groups service: the identity provider's own groups,
+	// listed and changed live. Its own Deployment, with its own ServiceAccount.
+	if len(os.Args) > 1 && os.Args[1] == "groups" {
+		os.Exit(groups.Main(os.Args[2:], build, map[string]groups.ProviderFactory{
+			"keycloak": func(kc *idp.Keycloak) (groups.Provider, error) { return groupskc.New(kc), nil },
+		}))
 	}
 
 	if err := registerEventTypes(); err != nil {

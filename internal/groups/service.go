@@ -1,0 +1,364 @@
+package groups
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Settings of the service; every one has a chart value (values.yaml, groups.*).
+type Settings struct {
+	// Prefix is the route, "/identity/v1/groups". Empty: nothing is routed.
+	Prefix string
+	// Origin is the portal's address; a change must carry exactly it as its Origin header.
+	Origin string
+	// SecondFactorGroup is the group authn adds to a token after a second factor.
+	SecondFactorGroup string
+	// ACR is the assurance level the step-up marker asks for.
+	ACR string
+	// EffectiveWithinSeconds is how long a change may take to reach a person's token (authn's token lifetime).
+	EffectiveWithinSeconds int
+	// ReadsPerMinute and ChangesPerMinute limit one person; 0 is unlimited.
+	ReadsPerMinute, ChangesPerMinute int
+	// CountTimeout bounds one count of people; a count that takes longer is left out of the answer.
+	CountTimeout time.Duration
+}
+
+// Service is the groups service.
+type Service struct {
+	Settings  Settings
+	Provider  Provider
+	Tokens    TokenChecker
+	Auth      Authorizer
+	Cluster   Installation
+	Recorder  Recorder
+	Protected Protected
+	Names     NameRule
+	Log       *slog.Logger
+	Now       func() time.Time
+
+	once   sync.Once
+	reads  *limiter
+	writes *limiter
+}
+
+func (s *Service) init() {
+	s.once.Do(func() {
+		if s.Now == nil {
+			s.Now = time.Now
+		}
+		if s.Log == nil {
+			s.Log = slog.Default()
+		}
+		if s.Settings.CountTimeout <= 0 {
+			s.Settings.CountTimeout = 3 * time.Second
+		}
+		if s.Names.re == nil {
+			s.Names, _ = NewNameRule("")
+		}
+		s.reads = newLimiter(s.Settings.ReadsPerMinute, s.Now)
+		s.writes = newLimiter(s.Settings.ChangesPerMinute, s.Now)
+	})
+}
+
+// Handler routes the service under Settings.Prefix.
+func (s *Service) Handler() http.Handler {
+	s.init()
+	mux := http.NewServeMux()
+	p := strings.TrimSuffix(s.Settings.Prefix, "/")
+	if p == "" {
+		return mux
+	}
+	mux.HandleFunc("GET "+p, s.read(RightList, s.list))
+	mux.HandleFunc("GET "+p+"/{id}", s.read(RightGet, s.detail))
+	mux.HandleFunc("GET "+p+"/{id}/people", s.read(RightListPeople, s.people))
+	mux.HandleFunc("POST "+p, s.mutate(ActionCreate, s.create))
+	mux.HandleFunc("PATCH "+p+"/{id}", s.mutate(ActionDescribe, s.describe))
+	mux.HandleFunc("DELETE "+p+"/{id}", s.mutate(ActionDelete, s.remove))
+	mux.HandleFunc("POST "+p+"/{id}/people", s.mutate(ActionJoin, s.addPerson))
+	mux.HandleFunc("DELETE "+p+"/{id}/people/{personId}", s.mutate(ActionLeave, s.removePerson))
+	return mux
+}
+
+// RightListPeople: reading the people of a group.
+var RightListPeople = Right{verbList, subresPeople}
+
+func bearer(r *http.Request) string {
+	h := r.Header.Get("Authorization")
+	const p = "Bearer "
+	if len(h) > len(p) && strings.EqualFold(h[:len(p)], p) {
+		return strings.TrimSpace(h[len(p):])
+	}
+	return ""
+}
+
+// authenticate verifies the token. The refusal is ready to be written; the identity is set when it is known.
+func (s *Service) authenticate(r *http.Request, change bool) (Identity, *Refusal) {
+	tok := bearer(r)
+	if tok == "" {
+		return Identity{}, refuse(CodeNotSignedIn, "sign in first")
+	}
+	id, err := s.Tokens.Check(tok, change)
+	switch {
+	case err == nil:
+		return id, nil
+	case errors.Is(err, ErrKeysUnavailable):
+		ref := refuse(CodeUnavailable, "the sign-in service's keys cannot be read right now")
+		ref.RetryAfter = 5
+		return Identity{}, ref
+	default:
+		if change {
+			return id, refuse(CodeNotSignedIn, "this token cannot change groups; sign in again and confirm with a second factor")
+		}
+		return id, refuse(CodeNotSignedIn, "sign in again")
+	}
+}
+
+func (s *Service) unavailable(err error, what string) *Refusal {
+	s.Log.Warn("groups: provider or cluster did not answer", "what", what, "error", err.Error())
+	ref := refuse(CodeUnavailable, "%s cannot be read right now; nothing was changed", what)
+	ref.RetryAfter = 5
+	return ref
+}
+
+func (s *Service) refusal(w http.ResponseWriter, r *http.Request, id Identity, action, group string, ref *Refusal) {
+	if s.Recorder != nil && id.Username != "" {
+		e := Entry{Actor: id, Action: action, Group: group, Phase: PhaseRefused, Code: ref.Code, Status: ref.HTTP(), Method: r.Method, Path: r.URL.Path}
+		if err := s.Recorder.Record(r.Context(), e); err != nil {
+			s.Log.Error("groups: a refusal could not be recorded", "code", ref.Code)
+		}
+	}
+	s.Log.Info("groups: refused", "code", ref.Code, "method", r.Method)
+	ref.write(w)
+}
+
+// call is what a handler knows about the request.
+type call struct {
+	ctx  context.Context
+	r    *http.Request
+	id   Identity
+	can  bool // can.change, read handlers only
+	allR []Right
+}
+
+// read wraps a read handler: token, rights, rate limit.
+func (s *Service) read(right Right, h func(w http.ResponseWriter, c *call) *Refusal) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		s.init()
+		id, ref := s.authenticate(r, false)
+		if ref != nil {
+			s.refusal(w, r, id, "", "", ref)
+			return
+		}
+		if ok, retry := s.reads.allow(id.Username); !ok {
+			x := refuse(CodeTooMany, "slow down")
+			x.RetryAfter = retry
+			s.refusal(w, r, id, "", "", x)
+			return
+		}
+		allowed, err := s.Auth.Allowed(r.Context(), id, right)
+		if err != nil {
+			s.refusal(w, r, id, "", "", s.unavailable(err, "your rights"))
+			return
+		}
+		if !allowed {
+			s.refusal(w, r, id, "", "", refuse(CodeNotAdministrator, "you may not read groups"))
+			return
+		}
+		if ref := h(w, &call{ctx: r.Context(), r: r, id: id}); ref != nil {
+			s.refusal(w, r, id, "", ref.Name, ref)
+		}
+	}
+}
+
+// canChange: all five change rights. An error is an error: the page must not say "cannot" for "do not know".
+func (s *Service) canChange(ctx context.Context, id Identity) (bool, error) {
+	for _, right := range ChangeRights {
+		ok, err := s.Auth.Allowed(ctx, id, right)
+		if err != nil {
+			return false, err
+		}
+		if !ok {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// A plan is what a change is going to do, once every check has passed.
+type plan struct {
+	group  string // full name, for the audit record
+	person string // username, for membership changes
+	exec   func(ctx context.Context) (status int, body any, err error)
+}
+
+// mutate wraps a change: token, origin, rate limit, rights, second factor; then the handler's own checks
+// (input, protected, settings, in use); then the allowed record, the change, the result record.
+func (s *Service) mutate(action string, h func(c *call) (*plan, *Refusal)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		s.init()
+		id, ref := s.authenticate(r, true)
+		if ref != nil {
+			s.refusal(w, r, id, action, "", ref)
+			return
+		}
+		if s.Settings.Origin == "" || r.Header.Get("Origin") != s.Settings.Origin {
+			s.refusal(w, r, id, action, "", refuse(CodeWrongOrigin, "changes are only accepted from the portal"))
+			return
+		}
+		if ok, retry := s.writes.allow(id.Username); !ok {
+			x := refuse(CodeTooMany, "slow down")
+			x.RetryAfter = retry
+			s.refusal(w, r, id, action, "", x)
+			return
+		}
+		for _, right := range rightsOf(action) {
+			ok, err := s.Auth.Allowed(r.Context(), id, right)
+			if err != nil {
+				s.refusal(w, r, id, action, "", s.unavailable(err, "your rights"))
+				return
+			}
+			if !ok {
+				s.refusal(w, r, id, action, "", refuse(CodeNotAdministrator, "you may not change groups"))
+				return
+			}
+		}
+		if !freshSecondFactor(id, s.Settings.SecondFactorGroup, s.Now()) {
+			x := refuse(CodeSecondFactor, "a fresh second factor is needed")
+			x.Message = secondFactorMarker(s.Settings.ACR)
+			s.refusal(w, r, id, action, "", x)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, MaxBody)
+		c := &call{ctx: r.Context(), r: r, id: id}
+		p, ref := h(c)
+		if ref != nil {
+			s.refusal(w, r, id, action, ref.Name, ref)
+			return
+		}
+		entry := Entry{Actor: id, Action: action, Group: p.group, Person: p.person, Method: r.Method, Path: r.URL.Path}
+		entry.Phase = PhaseAllowed
+		if s.Recorder == nil || s.Recorder.Record(r.Context(), entry) != nil {
+			x := refuse(CodeUnavailable, "the audit trail did not take the record; nothing was changed")
+			x.RetryAfter = 5
+			s.Log.Error("groups: allowed record not handed over; change not made", "action", action)
+			x.write(w)
+			return
+		}
+		status, body, err := p.exec(r.Context())
+		entry.Phase, entry.Success = PhaseDone, err == nil
+		if err != nil {
+			x := s.execRefusal(err, p.group)
+			entry.Status = x.HTTP()
+			s.recordDone(r.Context(), entry)
+			x.write(w)
+			return
+		}
+		entry.Status = status
+		s.recordDone(r.Context(), entry)
+		if body == nil {
+			w.WriteHeader(status)
+			return
+		}
+		writeJSON(w, status, body)
+	}
+}
+
+func (s *Service) recordDone(ctx context.Context, e Entry) {
+	if err := s.Recorder.Record(context.WithoutCancel(ctx), e); err != nil {
+		s.Log.Error("groups: the result record could not be handed over", "action", e.Action)
+	}
+}
+
+func (s *Service) execRefusal(err error, group string) *Refusal {
+	var ref *Refusal
+	switch {
+	case errors.As(err, &ref):
+		return ref
+	case errors.Is(err, ErrNotFound):
+		ref = refuse(CodeNotFound, "the group is gone")
+	case errors.Is(err, ErrPersonNotFound):
+		ref = refuse(CodePersonNotFound, "no such person")
+	case errors.Is(err, ErrAlreadyExists):
+		ref = refuse(CodeAlreadyExists, "a group with that name already exists")
+	default:
+		return s.unavailable(err, "the identity provider")
+	}
+	ref.Name = group
+	return ref
+}
+
+func rightsOf(action string) []Right {
+	switch action {
+	case ActionCreate:
+		return []Right{RightCreateGroup}
+	case ActionDescribe:
+		return []Right{RightUpdateGroup}
+	case ActionDelete:
+		return []Right{RightDeleteGroup}
+	case ActionJoin:
+		return []Right{RightAddPerson}
+	case ActionLeave:
+		return []Right{RightRemovePerson}
+	}
+	return ChangeRights
+}
+
+func encodeCursor(name string) string {
+	if name == "" {
+		return ""
+	}
+	return base64.RawURLEncoding.EncodeToString([]byte(name))
+}
+
+func decodeCursor(c string) (string, bool) {
+	if c == "" {
+		return "", true
+	}
+	b, err := base64.RawURLEncoding.DecodeString(c)
+	if err != nil {
+		return "", false
+	}
+	if _, ok := Segments(string(b)); !ok {
+		return "", false
+	}
+	return string(b), true
+}
+
+func intParam(r *http.Request, name string, def, lo, hi int) (int, bool) {
+	v := r.URL.Query().Get(name)
+	if v == "" {
+		return def, true
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < lo || n > hi {
+		return 0, false
+	}
+	return n, true
+}
+
+// decodeBody reads a JSON body of at most MaxBody bytes with no field the contract does not know.
+func decodeBody(c *call, v any) *Refusal {
+	dec := json.NewDecoder(c.r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		var mb *http.MaxBytesError
+		if errors.As(err, &mb) {
+			return refuse(CodeBadRequest, "the request is larger than %d bytes", MaxBody)
+		}
+		return refuse(CodeBadRequest, "the request body is not what this call takes")
+	}
+	if dec.More() {
+		return refuse(CodeBadRequest, "the request body is not what this call takes")
+	}
+	return nil
+}
+
+func isErr(err, target error) bool { return errors.Is(err, target) }

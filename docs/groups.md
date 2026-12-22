@@ -1,0 +1,38 @@
+# Groups service
+
+`identity-lifecycle groups` is a small HTTP service for the identity provider's own groups: list them, read one, change a description, create and delete groups, add and remove people. There is no object per group in Kubernetes and no copy of a group anywhere: every answer is read live from the provider.
+
+Stage 1 (this change) is the code; the chart, values, route and network policy follow. Until then the service is started by hand.
+
+## Who may call
+
+| Call | Token |
+|---|---|
+| Read (`GET`) | a session token, or one made for this service |
+| Change (`POST`, `PATCH`, `DELETE`) | only a token from authn's `POST /exchange` made for this service's audience, carrying the second-factor group, with an `auth_time` at most 5 minutes old |
+
+Checked by the service itself: issuer `krateo.io`, no `act` claim, `principal` is `human`. Keys come from authn's JWKS, RS256 only. A change also needs an `Origin` equal to the portal's address.
+
+Rights are a `SubjectAccessReview` with the token's username and groups on the API group `identity.krateo.io`, resources `groups` and `groups/people`.
+
+## Order of a change
+
+token, origin, rate limit, rights, second factor, input, protected, from the installation's settings, in use, then (for a delete) the people count, then the audit record "allowed", the change, the audit record with the result. If the "allowed" record is not accepted by the audit exporter the change is not made. Every refusal is recorded too.
+
+## Providers
+
+`keycloak`: Keycloak's own admin API only. The client needs the roles `manage-users` and `view-identity-providers` and the `kc-admin-api` default client scope. `scim` (flat groups, any provider) comes in a later stage.
+
+## Running it by hand
+
+```
+identity-lifecycle groups \
+  --provider keycloak --prefix /identity/v1/groups \
+  --allowed-origin https://portal.example.com \
+  --token-jwks-url http://authn.krateo-system.svc.cluster.local:8082/.well-known/jwks.json \
+  --idp-base-url https://keycloak.example.com --idp-realm example \
+  --idp-client-id groups --idp-client-secret-file /path/to/secret \
+  --protected /admins,/devs
+```
+
+It needs a Kubernetes API (`KUBECONFIG` or in-cluster) that answers `SubjectAccessReview` and lists role bindings, cluster role bindings, `GroupMembership` and the keycloak-config-kog kinds. Changes are refused (503) unless `OTEL_ENABLED=true` and the audit exporter accepts records. Every flag has an `IDENTITY_LIFECYCLE_GROUPS_<NAME>` environment variable.
