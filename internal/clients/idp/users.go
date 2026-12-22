@@ -119,7 +119,7 @@ func (k *Keycloak) UsersWithAttribute(ctx context.Context, name, value string) (
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("keycloak: attribute search %q: unexpected status %s", name, res.Status)
+		return nil, fmt.Errorf("keycloak: attribute search %q: %w", name, unexpectedStatus(res.StatusCode))
 	}
 	all := []keycloakUser{}
 	if err := json.NewDecoder(res.Body).Decode(&all); err != nil {
@@ -176,7 +176,7 @@ func (k *Keycloak) CreateUser(ctx context.Context, u NewUser) (string, Write, er
 	case res.StatusCode == http.StatusConflict:
 		return "", w, fmt.Errorf("keycloak: create user: %w", ErrUserExists)
 	case res.StatusCode != http.StatusCreated:
-		return "", w, fmt.Errorf("keycloak: create user: unexpected status %s", res.Status)
+		return "", w, fmt.Errorf("keycloak: create user: %w", unexpectedStatus(res.StatusCode))
 	}
 	id, err := createdID(res.Header.Get("Location"))
 	if err != nil {
@@ -250,7 +250,7 @@ func (k *Keycloak) ExecuteActionsEmail(ctx context.Context, userID string, e Act
 	defer res.Body.Close()
 	w.Status = res.StatusCode
 	if res.StatusCode != http.StatusNoContent {
-		return w, fmt.Errorf("keycloak: execute actions email: unexpected status %s", strings.TrimSpace(res.Status))
+		return w, fmt.Errorf("keycloak: execute actions email: %w", unexpectedStatus(res.StatusCode))
 	}
 	return w, nil
 }

@@ -65,7 +65,7 @@ func (k *Keycloak) RevokeClientGrant(ctx context.Context, username, clientID str
 		return w, err
 	}
 	if w.Status >= 300 && w.Status != http.StatusNotFound {
-		return w, fmt.Errorf("keycloak: revoke the grant of client %q for user %q: unexpected status %d", clientID, username, w.Status)
+		return w, fmt.Errorf("keycloak: revoke the grant of client %q for user %q: %w", clientID, username, unexpectedStatus(w.Status))
 	}
 	return w, nil
 }

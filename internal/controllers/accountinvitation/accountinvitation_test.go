@@ -10,6 +10,7 @@ import (
 
 	"github.com/krateo-platformops/identity-lifecycle/apis/accountinvitation/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/authn"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
 )
 
 // The whole way: account, groups, mail, first sign-in, and a deletion that changes nothing.
@@ -201,6 +202,195 @@ func TestGroupNoLongerAllowed(t *testing.T) {
 	}
 }
 
+// The settings change while the person has the mail but has not signed in: the rules hold
+// until the first sign-in.
+func TestGroupNarrowedAfterTheMail(t *testing.T) {
+	mailed := func(t *testing.T) (*world, *account) {
+		w := newWorld(t, nil)
+		w.until("mailed", phase(v1alpha1.PhaseMailSent))
+		w.now = w.now.Add(time.Hour)
+		return w, w.named("ada")
+	}
+	narrow := map[string]func(*world){
+		"not allowed any more": func(w *world) { w.opts.Rules.Allowed = []string{"/team-a"} },
+		"protected now":        func(w *world) { w.opts.Rules.Protected = []string{"team-b"} },
+	}
+	for name, change := range narrow {
+		for _, resend := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, asked for the mail again %v", name, resend), func(t *testing.T) {
+				w, a := mailed(t)
+				change(w)
+				if resend {
+					w.annotate(v1alpha1.AnnotationResend, "1")
+				}
+				inv := w.ends(v1alpha1.PhaseFailed, v1alpha1.ReasonGroupNotAllowed)
+				if a.enabled || a.logouts != 1 || len(w.mails) != 1 || len(inv.Finalizers) != 1 {
+					t.Fatalf("got %+v, %d mails, %v", a, len(w.mails), inv.Finalizers)
+				}
+				if got := inv.GetCondition(commonv1.TypeReady).Message; got != "group /team-b is not allowed any more; the account is disabled" {
+					t.Fatalf("says %q", got)
+				}
+				w.delete()
+				w.until("withdrawn", gone)
+				if len(w.accounts) != 0 || len(w.gms()) != 0 {
+					t.Fatalf("left: %d accounts, %d memberships", len(w.accounts), len(w.gms()))
+				}
+			})
+		}
+	}
+	narrowed := narrow["not allowed any more"]
+	t.Run("signed in and only then narrowed", func(t *testing.T) {
+		w, a := mailed(t)
+		w.signedIn = true
+		narrowed(w) // the controller has not seen the sign-in yet
+		w.ends(v1alpha1.PhaseSignedIn, commonv1.ReasonAvailable)
+		w.ends(v1alpha1.PhaseSignedIn, commonv1.ReasonAvailable)
+		if !a.enabled || a.logouts != 0 || len(w.gms()) != 2 {
+			t.Fatalf("touched: %+v, %d memberships", a, len(w.gms()))
+		}
+	})
+	t.Run("renamed and at work under the new name", func(t *testing.T) {
+		w, a := mailed(t)
+		a.username = "ada.new"
+		w.signedIn, w.signedInAs = true, "ada.new"
+		narrowed(w)
+		w.ends(v1alpha1.PhaseSignedIn, commonv1.ReasonAvailable)
+		if !a.enabled || a.logouts != 0 {
+			t.Fatalf("touched: %+v", a)
+		}
+	})
+	t.Run("renamed, and a stranger has the name", func(t *testing.T) {
+		w, a := mailed(t)
+		a.username = "ada.new"
+		stranger := w.add("ada", "other@example.com")
+		narrowed(w)
+		w.ends(v1alpha1.PhaseFailed, v1alpha1.ReasonGroupNotAllowed)
+		if a.enabled || !stranger.enabled || stranger.logouts != 0 {
+			t.Fatalf("ours %+v, the stranger's %+v", a, stranger)
+		}
+	})
+	t.Run("authn is silent", func(t *testing.T) {
+		w, a := mailed(t)
+		narrowed(w)
+		w.annotate(v1alpha1.AnnotationResend, "1")
+		w.down["check"] = true
+		w.ends(v1alpha1.PhaseMailSent, commonv1.ReasonAvailable)
+		if !a.enabled || a.logouts != 0 || len(w.mails) != 1 {
+			t.Fatalf("decided without an answer: %+v, %d mails", a, len(w.mails))
+		}
+		delete(w.down, "check")
+		w.ends(v1alpha1.PhaseFailed, v1alpha1.ReasonGroupNotAllowed)
+	})
+	// authn answers for the invitation's name, and no more when it is asked for the present one.
+	t.Run("authn falls silent between the two questions", func(t *testing.T) {
+		w, a := mailed(t)
+		a.username = "ada.new"
+		w.signedIn, w.signedInAs = true, "ada.new"
+		narrowed(w)
+		w.before = map[string]func(){"search": func() { w.down["check"] = true }}
+		w.ends(v1alpha1.PhaseMailSent, commonv1.ReasonAvailable)
+		if !a.enabled || a.logouts != 0 {
+			t.Fatalf("somebody at work was locked out: %+v", a)
+		}
+		delete(w.down, "check")
+		w.ends(v1alpha1.PhaseSignedIn, commonv1.ReasonAvailable)
+	})
+	t.Run("authn is silent and the account is gone", func(t *testing.T) {
+		w, a := mailed(t)
+		delete(w.accounts, a.id)
+		narrowed(w)
+		w.down["check"] = true
+		w.ends(v1alpha1.PhaseMailSent, commonv1.ReasonAvailable)
+		delete(w.down, "check")
+		inv := w.ends(v1alpha1.PhaseFailed, v1alpha1.ReasonGroupNotAllowed)
+		if got := inv.GetCondition(commonv1.TypeReady).Message; got != "group /team-b is not allowed any more; the account no longer exists" {
+			t.Fatalf("says %q", got)
+		}
+		w.delete()
+		w.until("withdrawn", gone)
+		if len(w.gms()) != 0 {
+			t.Fatalf("left: %d memberships", len(w.gms()))
+		}
+	})
+	t.Run("the identity provider is silent", func(t *testing.T) {
+		for _, kind := range []string{"search", "disable", "logout"} {
+			w, a := mailed(t)
+			narrowed(w)
+			w.annotate(v1alpha1.AnnotationResend, "1")
+			w.down[kind] = true
+			for range 2 {
+				if _, err := w.pass(); err == nil {
+					t.Fatalf("%s: want it tried again", kind)
+				}
+			}
+			got := w.get().GetCondition(commonv1.TypeReady)
+			if w.get().Status.Phase != v1alpha1.PhaseMailSent || got.Reason != v1alpha1.ReasonIdentityProviderUnavailable || len(w.mails) != 1 {
+				t.Fatalf("%s: %s/%s, %d mails", kind, w.get().Status.Phase, got.Reason, len(w.mails))
+			}
+			delete(w.down, kind)
+			w.ends(v1alpha1.PhaseFailed, v1alpha1.ReasonGroupNotAllowed)
+			if a.enabled || a.logouts != 1 {
+				t.Fatalf("%s: left open: %+v", kind, a)
+			}
+		}
+	})
+}
+
+// The identity provider sent the mail, but its answer was lost: the status knows of no mail,
+// and the person has the link all the same.
+func TestGroupNarrowedAfterALostMailAnswer(t *testing.T) {
+	lost := func(t *testing.T, signedIn bool) (*world, *account) {
+		w := newWorld(t, nil)
+		w.before = map[string]func(){"mail": func() { w.trip, w.after = len(w.calls), true }}
+		w.until("sent without an answer", func(*v1alpha1.AccountInvitation) bool { return len(w.mails) == 1 })
+		st := w.get().Status
+		if st.Phase != v1alpha1.PhaseCreating || st.MailSentAt != nil || st.NextAttemptAt == nil {
+			t.Fatalf("the answer was not lost: %+v", st)
+		}
+		w.signedIn = signedIn
+		w.opts.Rules.Allowed = []string{"/team-a"}
+		w.now = st.NextAttemptAt.Time
+		return w, w.named("ada")
+	}
+	untouched := func(t *testing.T, w *world, a *account) {
+		t.Helper()
+		if !a.enabled || a.logouts != 0 || len(w.mails) != 1 {
+			t.Fatalf("touched: %+v, %d mails", a, len(w.mails))
+		}
+	}
+	for _, name := range []string{"ada", "ada.new"} {
+		t.Run("signed in as "+name, func(t *testing.T) {
+			w, a := lost(t, true)
+			a.username, w.signedInAs = name, name
+			inv := w.ends(v1alpha1.PhaseSignedIn, commonv1.ReasonAvailable)
+			untouched(t, w, a)
+			if len(inv.Finalizers) != 0 || inv.Status.SignedInAt == nil || inv.Status.Failures != 0 || inv.Status.NextAttemptAt != nil || len(w.gms()) != 2 {
+				t.Fatalf("not finished: %v, %+v, %d memberships", inv.Finalizers, inv.Status, len(w.gms()))
+			}
+		})
+	}
+	t.Run("signed in, and authn is silent", func(t *testing.T) {
+		w, a := lost(t, true)
+		w.down["check"] = true
+		inv := w.ends(v1alpha1.PhaseCreating, v1alpha1.ReasonNameCheckUnavailable)
+		untouched(t, w, a)
+		if n := inv.Status.NextAttemptAt; n == nil || !n.After(w.now) {
+			t.Fatalf("no next attempt: %v", n)
+		}
+		delete(w.down, "check")
+		w.now = inv.Status.NextAttemptAt.Time
+		w.ends(v1alpha1.PhaseSignedIn, commonv1.ReasonAvailable)
+		untouched(t, w, a)
+	})
+	t.Run("not signed in", func(t *testing.T) {
+		w, a := lost(t, false)
+		w.ends(v1alpha1.PhaseFailed, v1alpha1.ReasonGroupNotAllowed)
+		if a.enabled || a.logouts != 1 || len(w.mails) != 1 {
+			t.Fatalf("left open: %+v, %d mails", a, len(w.mails))
+		}
+	})
+}
+
 func TestResend(t *testing.T) {
 	w := newWorld(t, nil)
 	w.until("mailed", phase(v1alpha1.PhaseMailSent))
@@ -250,6 +440,30 @@ func TestResend(t *testing.T) {
 	if len(w.mails) != 3 {
 		t.Fatalf("a mail after the first sign-in: %d", len(w.mails))
 	}
+}
+
+// A Keycloak that refuses the client's token says so where an administrator looks, and
+// says nothing else of the cause.
+func TestMissingScopeIsNamed(t *testing.T) {
+	names := func(t *testing.T, w *world) {
+		t.Helper()
+		if got := w.get().GetCondition(commonv1.TypeReady).Message; !strings.Contains(got, "kc-admin-api") || strings.Contains(got, "user ada") {
+			t.Fatalf("says %q", got)
+		}
+	}
+	w := newWorld(t, nil)
+	w.refuses, w.down["group"] = idp.ErrAdminAPIRefusesToken, true
+	w.ends(v1alpha1.PhaseCreating, v1alpha1.ReasonIdentityProviderUnavailable)
+	names(t, w)
+
+	w = newWorld(t, nil)
+	w.until("mailed", phase(v1alpha1.PhaseMailSent))
+	w.refuses, w.down["search"] = idp.ErrAdminAPIRefusesToken, true
+	w.delete()
+	if _, err := w.pass(); err == nil {
+		t.Fatal("want it tried again")
+	}
+	names(t, w)
 }
 
 func TestWithdraw(t *testing.T) {
@@ -432,6 +646,20 @@ func TestWithdraw(t *testing.T) {
 		w.memberships()
 		w.until("withdrawn", gone)
 		closed(t, w, a)
+	})
+	// Another invitation's account, and one without any mark, beside our own.
+	t.Run("only the invitation's own account is deleted", func(t *testing.T) {
+		w := mailed(t)
+		a := w.named("ada")
+		other, plain := w.add("eve", "eve@example.com", "uid-of-another-invitation"), w.add("bob", "bob@example.com")
+		w.delete()
+		w.until("withdrawn", gone)
+		closed(t, w, a)
+		for _, s := range []*account{other, plain} {
+			if !s.enabled || s.logouts != 0 || w.accounts[s.id] == nil {
+				t.Fatalf("a stranger's account was touched: %+v", s)
+			}
+		}
 	})
 	t.Run("the account is gone and a stranger has the name", func(t *testing.T) {
 		w := mailed(t)

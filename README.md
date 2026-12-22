@@ -1196,11 +1196,11 @@ accountInvitation:
 4. The person joins each group through a `GroupMembership`.
 5. The identity provider mails a link to confirm the address and set a password, and, where `accessRequest.email.actions` says so,
    to set up an authenticator app in the same visit.
-6. The first sign-in ends the invitation.
+6. The first sign-in ends the invitation. `status.mailSentAt` can be missing then, if the mail went out but its answer was lost.
 
 `status.phase` is `Creating`, `MailSent`, `SignedIn`, `Failed` or `Withdrawn`; the Ready condition says why.
 
-- **`Failed` needs an administrator.** `status.keycloakUserId` is set only when an account exists, and then it is disabled.
+- **`Failed` needs an administrator.** `status.keycloakUserId` is set only when an account was created. It is then disabled, or, if somebody deleted it meanwhile, gone: the message says which.
   Without an account the invitation can be deleted and created again at once. The exception: when the identity provider never
   answered whether it created the account, the deletion takes two minutes, in which the controller looks for it once more.
 - **Whatever does not answer is tried again** at `status.nextAttemptAt`, first after 30 seconds, doubling to 15 minutes. The
@@ -1235,6 +1235,20 @@ Deleting an invitation after the first sign-in changes nothing.
 If `accessRequest.authn.usernameReserve.enabled` is switched off while invitations are open, withdrawing one no longer
 releases the username that was reserved for it. Withdraw them first, or release those names at authn by hand.
 
+**Withdraw the open invitations before you switch `accountInvitation.enabled` off.** Without the controller they stay as they are:
+the accounts stay enabled, the mailed links stay valid, nobody can withdraw them, and deleting one, or its namespace, waits.
+This lists the invitations the controller still has to finish:
+
+```sh
+kubectl get accountinvitations.identity.krateo.io -A -o json | jq -r '.items[]
+  | select(.metadata.finalizers // [] | index("identity.krateo.io/account-invitation"))
+  | [.metadata.namespace, .metadata.name, .status.phase // "-"] | @tsv'
+```
+
+Delete them and switch the feature off when the list is empty. If that was forgotten, switch it on again: the controller finishes
+every deletion that waits. Never remove the finalizer by hand: the account would stay, enabled, with nobody responsible for it.
+Invitations in phase `SignedIn` are not affected.
+
 ### Who may do what
 
 | who | may |
@@ -1265,6 +1279,11 @@ A group must be in `allowedGroups` or below one of them, compared segment by seg
 - Protected groups are compared without regard to case. Keycloak may write a slash inside a group's name as `~/`; for
   protection it counts as a slash, so `/x~/admins` is refused as well.
 - A group on both lists fails the render, naming it.
+
+**The lists hold until the first sign-in.** Taking a group off `allowedGroups`, or protecting it, ends every open invitation with
+that group at the next start of the controller: the account is disabled, the invitation is `Failed` with `GroupNotAllowed`, and no
+further mail goes out. A mistake in the list does the same. Correct it, delete those invitations and invite again. People who
+have signed in are not affected.
 
 The chart knows only the administrators' groups. If another group carries administrative roles in Keycloak or in the
 cluster, add it to `protectedGroups` or keep it out of `allowedGroups`.
@@ -1466,6 +1485,21 @@ controller creates such a CR only for a clientId the realm's events list as a ne
 registration, labels it and sets the request as its owner, and patches only a CR that carries that label and owner
 reference (a CR of the same name it did not create is ignored). Deciders cannot touch the CR at all: their one
 write is the decision of a request, which Kyverno attributes.
+
+## Keycloak 26.8.2 and later: the client needs `kc-admin-api`
+
+From 26.8.2 on Keycloak's Admin REST API accepts a token only if it was issued for that API. Every client identity-lifecycle
+uses at Keycloak therefore needs the built-in client scope **`kc-admin-api`** as a **default** client scope:
+`accessRequest.keycloak`, `agentRegistrationCleanup.keycloak`, `spec.identityProvider` of a `UserLifecycle` or a
+`GroupMembership`.
+
+- **Do it right after updating Keycloak.** The update creates the scope in every realm, but assigns it only to Keycloak's own
+  clients. Older versions don't have it.
+- **An optional scope is not enough.** Keycloak's notes allow it, but identity-lifecycle asks for its token without naming a
+  scope, so an optional one is not in it.
+- **How it shows:** the token is issued, and then every admin call answers **401**. A missing role answers 403. The error in
+  the log and in the conditions names the scope.
+- `krateo-keycloak-realm` from 0.19.0 on sets it (`identityLifecycle.extraDefaultClientScopes`).
 
 ## Install
 
