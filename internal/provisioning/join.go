@@ -1,0 +1,99 @@
+package provisioning
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/krateo-platformops/plumbing/usernames"
+	kerrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	groupmembershipv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/groupmembership/v1alpha1"
+	userlifecyclev1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/userlifecycle/v1alpha1"
+)
+
+// A group is joined through a GroupMembership, the kind whose
+// KeycloakUserGroupMembership of keycloak-config-kog is the only writer of memberships
+// to the identity provider: nothing here writes one itself.
+
+// A JoinState is what a GroupMembership says about the join.
+type JoinState int
+
+const (
+	// JoinPending: not a member yet; look again.
+	JoinPending JoinState = iota
+	// JoinMember: the user is a member, as read from the identity provider by the KOG.
+	JoinMember
+	// JoinNotAdmitted: the API server refuses the object that adds the user.
+	JoinNotAdmitted
+	// JoinConflict: a GroupMembership of this name asks for another membership. It is
+	// not overwritten.
+	JoinConflict
+)
+
+// A Join is the answer of Steps.Join.
+type Join struct {
+	State JoinState
+	// Created: this call created the GroupMembership.
+	Created bool
+	// Membership as the API server holds it.
+	Membership *groupmembershipv1alpha1.GroupMembership
+}
+
+// Join makes sure the GroupMembership want exists and answers what it says. Its name
+// must be the same on every pass, so that one that lost its answer finds it again.
+func (s *Steps) Join(ctx context.Context, want *groupmembershipv1alpha1.GroupMembership) (Join, error) {
+	j := Join{}
+	key := client.ObjectKeyFromObject(want)
+	gm := &groupmembershipv1alpha1.GroupMembership{}
+	err := s.Reader.Get(ctx, key, gm)
+	if kerrors.IsNotFound(err) {
+		switch err = s.Kube.Create(ctx, want.DeepCopy()); {
+		case err == nil:
+			j.Created = true
+		case kerrors.IsAlreadyExists(err):
+			err = nil // another pass created it in between
+		}
+		if err == nil {
+			// Read it as the apiserver holds it: the answer to a create carries no status.
+			err = s.Reader.Get(ctx, key, gm)
+		}
+	}
+	if err != nil {
+		return j, fmt.Errorf("cannot create or read the GroupMembership %s: %w", key.Name, err)
+	}
+	j.Membership = gm
+	admitted := gm.GetCondition(groupmembershipv1alpha1.TypeAdmitted)
+	switch m := gm.Status.Member; {
+	case !SameMembership(gm.Spec, want.Spec):
+		j.State = JoinConflict
+	case m != nil && *m && gm.Status.Phase == groupmembershipv1alpha1.PhaseMember:
+		j.State = JoinMember
+	case admitted.Status == metav1.ConditionFalse && admitted.Reason == groupmembershipv1alpha1.ReasonNotAdmitted:
+		j.State = JoinNotAdmitted
+	}
+	return j, nil
+}
+
+// SameMembership reports whether a GroupMembership asks for exactly the membership
+// wanted: user, group and realm.
+func SameMembership(have, want groupmembershipv1alpha1.GroupMembershipSpec) bool {
+	return have.Username == want.Username && have.Group == want.Group && have.IdentityProvider.Realm == want.IdentityProvider.Realm
+}
+
+// NewMembership is a GroupMembership without an ownerReference: the user stays in the
+// group when the object it was made for goes. It is labelled with the user (the bounded
+// form, the exact username as annotation), so that a UserLifecycle listing
+// `groupmemberships` in identityResources removes it when the user leaves.
+func NewMembership(namespace, name string, spec groupmembershipv1alpha1.GroupMembershipSpec) *groupmembershipv1alpha1.GroupMembership {
+	return &groupmembershipv1alpha1.GroupMembership{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        name,
+			Namespace:   namespace,
+			Labels:      map[string]string{userlifecyclev1alpha1.UserLabel: usernames.Bounded(spec.Username, userlifecyclev1alpha1.BoundedLabelMaxLen)},
+			Annotations: map[string]string{userlifecyclev1alpha1.UsernameAnnotation: spec.Username},
+		},
+		Spec: spec,
+	}
+}

@@ -49,9 +49,10 @@ func OptionsFromEnv() (*option.AccessRequestOptions, error) {
 		EmailRedirectURI: env.String(arEnv+"EMAIL_REDIRECT_URI", ""),
 
 		Authn: option.AuthnOptions{
-			URL:       env.String(arEnv+"AUTHN_URL", ""),
-			TokenFile: env.String(arEnv+"AUTHN_TOKEN_FILE", ""),
-			CAFile:    env.String(arEnv+"AUTHN_CA_FILE", ""),
+			URL:             env.String(arEnv+"AUTHN_URL", ""),
+			TokenFile:       env.String(arEnv+"AUTHN_TOKEN_FILE", ""),
+			CAFile:          env.String(arEnv+"AUTHN_CA_FILE", ""),
+			UsernameReserve: env.Bool(arEnv+"AUTHN_USERNAME_RESERVE", false),
 		},
 		Confirmation: option.ConfirmationOptions{
 			LinkBaseURL:     env.String(arEnv+"CONFIRM_LINK_BASE_URL", ""),
