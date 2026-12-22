@@ -7,8 +7,8 @@ import (
 	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/authn"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
+	"github.com/krateo-platformops/identity-lifecycle/internal/provisioning"
 	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
-	"go.opentelemetry.io/otel/baggage"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -76,29 +76,7 @@ const AttributeAccessRequestUID = "krateo-access-request-uid"
 // and this request's username. Two users carrying one UID is not a user of
 // this request's: nothing is adopted.
 func (e *external) ownUser(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest) (*idp.User, error) {
-	if cr.UID == "" {
-		return nil, nil
-	}
-	users, err := e.gw.UsersWithAttribute(ctx, AttributeAccessRequestUID, string(cr.UID))
-	if err != nil {
-		return nil, err
-	}
-	var own []idp.User
-	for i := range users {
-		if createdBy(&users[i], cr) {
-			own = append(own, users[i])
-		}
-	}
-	if len(own) != 1 || own[0].Username != cr.Spec.Username {
-		return nil, nil
-	}
-	return &own[0], nil
-}
-
-// createdBy reports whether the user carries exactly this request's UID.
-func createdBy(u *idp.User, cr *accessrequestv1alpha1.AccessRequest) bool {
-	v := u.Attributes[AttributeAccessRequestUID]
-	return cr.UID != "" && len(v) == 1 && v[0] == string(cr.UID)
+	return e.steps().OwnUser(ctx, provisioningRequest(cr))
 }
 
 // nameCheck asks authn and records the call: one controller audit row
@@ -112,10 +90,7 @@ func createdBy(u *idp.User, cr *accessrequestv1alpha1.AccessRequest) bool {
 func (e *external) nameCheck(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest, claimant *authn.Claimant, record bool) (authn.Verdict, error) {
 	ctx, end := e.span(ctx, "accessrequest.username_check")
 	defer end()
-	v, w, err := e.names.Check(withSession(ctx, string(cr.UID)), cr.Spec.Username, claimant)
-	if record {
-		e.emitExternal(ctx, cr, auditActionNameCheck, "post", e.names.Address(), idp.Write{Method: w.Method, Status: w.Status}, err)
-	}
+	v, err := e.steps().CheckName(ctx, provisioningRequest(cr), claimant, record)
 	if err != nil {
 		ae, _ := authn.AsError(err)
 		cause := "Unknown"
@@ -137,22 +112,7 @@ func (e *external) nameCheck(ctx context.Context, cr *accessrequestv1alpha1.Acce
 // and the final submit made before the request exists. Only the outbound call
 // carries it: the controller's own rows carry no session.id (not applicable
 // to the controller writer); they join authn's on trace_id and cause_ref.
-const BaggageSessionID = "session.id"
-
-func withSession(ctx context.Context, uid string) context.Context {
-	bg := baggage.FromContext(ctx)
-	if bg.Member(BaggageSessionID).Key() != "" {
-		return ctx
-	}
-	m, err := baggage.NewMember(BaggageSessionID, uid)
-	if err != nil {
-		return ctx
-	}
-	if bg, err = bg.SetMember(m); err != nil {
-		return ctx
-	}
-	return baggage.ContextWithBaggage(ctx, bg)
-}
+const BaggageSessionID = provisioning.BaggageSessionID
 
 // nameCheckReady is the Ready condition of a failed username check, distinct
 // by class: a misconfigured opt-in or caller (401, 403), a request authn
@@ -181,6 +141,5 @@ func (e *external) signedIn(ctx context.Context, cr *accessrequestv1alpha1.Acces
 	if id == "" || e.opts.KeycloakIssuer == "" {
 		return false
 	}
-	v, err := e.nameCheck(ctx, cr, &authn.Claimant{Strategy: "oidc", Issuer: e.opts.KeycloakIssuer, Subject: id}, false)
-	return err == nil && !v.Available && v.Reason == authn.ReasonNameClaimed && v.ClaimedBy == authn.ClaimedByYou
+	return provisioning.SignedIn(e.nameCheck(ctx, cr, &authn.Claimant{Strategy: "oidc", Issuer: e.opts.KeycloakIssuer, Subject: id}, false))
 }

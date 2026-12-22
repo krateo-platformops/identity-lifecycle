@@ -3,13 +3,13 @@ package accessrequest
 import (
 	"context"
 	"fmt"
-	"strconv"
 
 	"go.opentelemetry.io/otel"
 	otelattribute "go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
+	"github.com/krateo-platformops/identity-lifecycle/internal/provisioning"
 )
 
 // MetricEmailFailures counts the set-password emails Keycloak did not accept,
@@ -24,11 +24,7 @@ const MetricEmailFailures = "krateo.accessrequest.email.failures"
 // Reasons of MetricEmailFailures: http_<status> for an answer other than
 // 204, no_answer when the request was sent and nothing came back (a
 // transport error or a timeout), not_sent when it failed before the wire (no
-// token, say).
-const (
-	emailReasonNoAnswer = "no_answer"
-	emailReasonNotSent  = "not_sent"
-)
+// token, say). provisioning.MailFailureReason answers them.
 
 type emailFailures struct{ c metric.Int64Counter }
 
@@ -54,12 +50,4 @@ func (f *emailFailures) add(ctx context.Context, reason string) {
 }
 
 // emailFailureReason classifies a failed execute-actions email.
-func emailFailureReason(w idp.Write) string {
-	switch {
-	case !w.Sent():
-		return emailReasonNotSent
-	case w.Status == 0:
-		return emailReasonNoAnswer
-	}
-	return "http_" + strconv.Itoa(w.Status)
-}
+func emailFailureReason(w idp.Write) string { return provisioning.MailFailureReason(w) }

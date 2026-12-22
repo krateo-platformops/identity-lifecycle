@@ -24,6 +24,7 @@ import (
 	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
 	"github.com/krateo-platformops/identity-lifecycle/internal/naming"
+	"github.com/krateo-platformops/identity-lifecycle/internal/provisioning"
 	plumbingevent "github.com/krateo-platformops/plumbing/kubeutil/event"
 )
 
@@ -407,7 +408,7 @@ func (r *ConfirmationReconciler) available(ctx context.Context, sub *accessreque
 
 	ctx, sp := r.tracer.Start(ctx, "accessrequest.username_check")
 	defer sp.End()
-	v, w, err := r.names.Check(withSession(ctx, string(sub.UID)), username, nil)
+	v, w, err := r.names.Check(provisioning.WithSession(ctx, string(sub.UID)), username, nil)
 	outcome, status := auditing.IdPOutcome(idp.Write{Method: w.Method, Status: w.Status}, err)
 	r.audit.Emit(ctx, audit.Event{
 		Message:       submissionBody(auditActionNameCheck, outcome),

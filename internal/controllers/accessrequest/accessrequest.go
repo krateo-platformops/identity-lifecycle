@@ -43,6 +43,7 @@ import (
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/mail"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
 	"github.com/krateo-platformops/identity-lifecycle/internal/naming"
+	"github.com/krateo-platformops/identity-lifecycle/internal/provisioning"
 	plumbingevent "github.com/krateo-platformops/plumbing/kubeutil/event"
 	"github.com/krateo-platformops/plumbing/kubeutil/eventrecorder"
 	"go.opentelemetry.io/otel"
@@ -230,10 +231,7 @@ type connector struct {
 }
 
 // A NameChecker is authn's username check (authn.Client).
-type NameChecker interface {
-	Check(ctx context.Context, username string, claimant *authn.Claimant) (authn.Verdict, authn.Write, error)
-	Address() string
-}
+type NameChecker = provisioning.NameChecker
 
 func newConnector(kube client.Client, reader client.Reader, opts option.AccessRequestOptions, log logging.Logger,
 	rec plumbingevent.Recorder, em *audit.Emitter, excluded *auditing.Excluded) *connector {
@@ -360,6 +358,33 @@ type external struct {
 	// update on a first pass reloads the object (and so its status) from
 	// the apiserver; Update puts the observation back.
 	observed *accessrequestv1alpha1.AccessRequestStatus
+}
+
+// steps are the provisioning steps with this controller's clients.
+func (e *external) steps() *provisioning.Steps {
+	return &provisioning.Steps{Gateway: e.gw, Address: e.idpAddress, Names: e.names, Kube: e.kube, Reader: e.reader, Audit: e.audit}
+}
+
+// provisioningRequest is the person the request asks an account for, on behalf of the
+// request at the generation reconciled.
+func provisioningRequest(cr *accessrequestv1alpha1.AccessRequest) provisioning.Request {
+	gvk := accessrequestv1alpha1.AccessRequestGroupVersionKind
+	return provisioning.Request{
+		Cause: audit.CauseRef{
+			Group:      gvk.Group,
+			Version:    gvk.Version,
+			Resource:   accessrequestv1alpha1.AccessRequestResource,
+			Namespace:  cr.Namespace,
+			Name:       cr.Name,
+			UID:        string(cr.UID),
+			Generation: cr.Generation,
+		},
+		UIDAttribute: AttributeAccessRequestUID,
+		Username:     cr.Spec.Username,
+		Email:        cr.Spec.Email,
+		FirstName:    cr.Spec.FirstName,
+		LastName:     cr.Spec.LastName,
+	}
 }
 
 func (e *external) span(ctx context.Context, name string) (context.Context, func()) {
@@ -703,17 +728,8 @@ func (e *external) createUser(ctx context.Context, cr *accessrequestv1alpha1.Acc
 	ctx, end := e.span(ctx, "accessrequest.create_user")
 	defer end()
 
-	id, w, err := e.gw.CreateUser(ctx, idp.NewUser{
-		Username:  cr.Spec.Username,
-		Email:     cr.Spec.Email,
-		FirstName: cr.Spec.FirstName,
-		LastName:  cr.Spec.LastName,
-		// The binding a later pass recognises the user by, should this
-		// creation's answer be lost.
-		Attributes: map[string][]string{AttributeAccessRequestUID: {string(cr.UID)}},
-	})
-	e.emitIdP(ctx, cr, auditActionCreateUser, "post", w, err)
-	if errors.Is(err, idp.ErrUserExists) {
+	id, exists, err := e.steps().CreateUser(ctx, provisioningRequest(cr))
+	if exists {
 		why := fmt.Sprintf("the identity provider answered 409: a user named %q exists", cr.Spec.Username)
 		cr.SetConditions(e.conflicted(cr, accessrequestv1alpha1.ReasonUsernameTaken, why+"; nothing was written", e.now()))
 		e.rec.Event(cr, plumbingevent.Warning(reasonUsernameTaken, actionCreateUser, errors.New(why)))
@@ -740,18 +756,16 @@ func (e *external) sendEmail(ctx context.Context, cr *accessrequestv1alpha1.Acce
 	ctx, end := e.span(ctx, "accessrequest.actions_email")
 	defer end()
 
-	w, err := e.gw.ExecuteActionsEmail(ctx, cr.Status.KeycloakUserID, idp.ActionsEmail{
+	w, err := e.steps().SendMail(ctx, provisioningRequest(cr), cr.Status.KeycloakUserID, idp.ActionsEmail{
 		Actions:     []string{idp.ActionVerifyEmail, idp.ActionUpdatePassword},
 		Lifespan:    e.opts.EmailLifespan,
 		ClientID:    e.opts.EmailClientID,
 		RedirectURI: e.opts.EmailRedirectURI,
 	})
-	e.emitIdP(ctx, cr, auditActionActionsEmail, "put", w, err)
 	if err != nil {
-		// Keycloak records no event for an admin-triggered send: its answer
-		// is the only failure signal. The phase stays where it was (an
-		// email not queued is not EmailQueued); the runtime retries with
-		// backoff, sending only the email again.
+		// The phase stays where it was (an email not queued is not
+		// EmailQueued); the runtime retries with backoff, sending only the
+		// email again.
 		reason := emailFailureReason(w)
 		e.emails.add(ctx, reason)
 		msg := "the identity provider did not accept the set-password email"
