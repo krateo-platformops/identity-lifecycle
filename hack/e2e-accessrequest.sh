@@ -12,8 +12,9 @@
 # Required:
 #   IMAGE               the identity-lifecycle image under test, pinned by digest (CI-built).
 #   REALM_RENDERED      `helm template` output of the krateo-keycloak-realm chart (krateo-keycloak-realm
-#                       >= 0.5.3), ALWAYS rendered with `--api-versions oidc.authn.krateo.io/v1alpha1/OIDCConfig`
-#                       (else the OIDCConfig is not rendered), with identityLifecycle.enabled=true,
+#                       >= 0.26.0), ALWAYS rendered with `--api-versions oidc.authn.krateo.io/v1alpha1/OIDCConfig`
+#                       (else the OIDCConfig is not rendered) and the two kinds of keycloak-config-kog the
+#                       chart asks for (see .github/workflows/e2e-accessrequest.yaml), with identityLifecycle.enabled=true,
 #                       ideClient.enabled=true, mcp.audience=<MCP_AUD, default https://cmp.example.com/mcp>,
 #                       parentClient.redirectUris=<list> and oidcConfig.keycloakUrl=<url>. Its realm, groups,
 #                       identity-lifecycle client and IDE client are used verbatim.
@@ -123,7 +124,7 @@ ctx=$(kubectl config current-context 2>/dev/null || true)
 [ "$ctx" = "$EXPECT_CONTEXT" ] || { echo "refusing: current context '$ctx' is not '$EXPECT_CONTEXT'"; exit 2; }
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-KC_IMAGE="quay.io/keycloak/keycloak:26.6.3@sha256:9b0330756022422149aa6502eb2def8cd47c6e1b000c7c65cdb13e7c0133e992"
+KC_IMAGE="${KC_IMAGE:-quay.io/keycloak/keycloak:26.8.3@sha256:d4b6ba7b426d96b94d4b47d631d6eaa435c86a4857785491522aec92c51bc222}"
 MAILPIT_IMAGE="axllent/mailpit:v1.28.0@sha256:c076638db1e15662150be4fb62b8a6e96ef6ba5bde90c838a0239225854830f7"
 KYVERNO_CHART_VERSION=3.9.2 # Kyverno v1.19.2
 NS=krateo-access-requests
@@ -339,6 +340,33 @@ A -X POST "$KC/admin/realms/krateo/users/$SA/role-mappings/clients/$RM" -d "$ROL
   && pass "client identity-lifecycle: realm-management $CLIENT_ROLES only" || fail "client roles"
 expect "$(A "$KC/admin/realms/krateo/users/$SA/role-mappings/clients/$RM" | jq -r '[.[].name]|sort|join(",")')" \
   "$(tr ',' '\n' <<<"$CLIENT_ROLES" | sort | paste -sd, -)" "the client holds exactly those roles"
+
+# Keycloak >= 26.8.2 answers 401 at the admin API to a token without the client scope kc-admin-api. The realm chart
+# (>= 0.19.0) renders it as a default scope of identity-lifecycle's client (KeycloakClientDefaultClientScope); an older
+# Keycloak has no such scope, and the chart is then rendered with identityLifecycle.extraDefaultClientScopes=[].
+ADMIN_SCOPE=$(A "$KC/admin/realms/krateo/client-scopes" | jq -r '.[] | select(.name == "kc-admin-api") | .id')
+CHART_SCOPES=$(python3 -I - "$REALM_RENDERED" <<'PY'
+import sys, yaml
+for d in yaml.safe_load_all(open(sys.argv[1])):
+    if d and d.get("kind") == "KeycloakClientDefaultClientScope" and d["spec"].get("clientId") == "identity-lifecycle":
+        print(d["spec"]["clientScope"])
+PY
+)
+# admin_code <client>: what the admin API answers to that client's token; its secret comes on stdin.
+admin_code() {
+  local tok
+  tok=$(curl -s "$KC/realms/krateo/protocol/openid-connect/token" -d grant_type=client_credentials -d "client_id=$1" --data-urlencode "client_secret@-" | jq -r '.access_token // empty')
+  [ -n "$tok" ] || { echo "no token"; return; }
+  printf 'Authorization: Bearer %s\n' "$tok" | curl -s -o /dev/null -w '%{http_code}' -H @- "$KC/admin/realms/krateo/users?max=1"
+}
+if [ -n "$ADMIN_SCOPE" ]; then
+  expect "$CHART_SCOPES" "kc-admin-api" "the chart gives identity-lifecycle's client kc-admin-api as a default scope"
+  expect "$(printf %s "$CS" | admin_code identity-lifecycle)" 401 "control: without it this Keycloak issues the token and refuses it at the admin API"
+  A -X PUT "$KC/admin/realms/krateo/clients/$CID/default-client-scopes/$ADMIN_SCOPE" && pass "kc-admin-api assigned as the chart renders it" || fail "assign kc-admin-api"
+else
+  expect "$CHART_SCOPES" "" "this Keycloak has no kc-admin-api, and the chart renders none"
+fi
+expect "$(printf %s "$CS" | admin_code identity-lifecycle)" 200 "the admin API accepts identity-lifecycle's token"
 
 step "4. Kyverno chart $KYVERNO_CHART_VERSION (v1.19.2)"
 # KYVERNO_VALUES (optional, with TENANT_POLICY): the grants Kyverno's controllers need for that policy, in
@@ -585,6 +613,8 @@ KOG_SA=$(A "$KC/admin/realms/krateo/clients/$KOG_CID/service-account-user" | jq 
 KOG_ROLES=$(for r in manage-users view-users query-users query-groups view-realm; do A "$KC/admin/realms/krateo/clients/$RM/roles/$r"; done | jq -s -c .)
 A -X POST "$KC/admin/realms/krateo/users/$KOG_SA/role-mappings/clients/$RM" -d "$KOG_ROLES" \
   && pass "client e2e-kog: realm-management manage-users, view-users, query-users, query-groups, view-realm" || fail "e2e-kog roles"
+[ -z "$ADMIN_SCOPE" ] || A -X PUT "$KC/admin/realms/krateo/clients/$KOG_CID/default-client-scopes/$ADMIN_SCOPE" || fail "e2e-kog: assign kc-admin-api"
+expect "$(printf %s "$KOGSEC" | admin_code e2e-kog)" 200 "the admin API accepts the KOG's token"
 [ "$KOG_CID" != "$CID" ] && pass "the KOG's client is not identity-lifecycle's ($CID)" || fail "the KOG and identity-lifecycle share a client"
 # Admin events with their details: who wrote what (authDetails.clientId is the client's internal id).
 A "$KC/admin/realms/krateo/events/config" | jq -c '. + {adminEventsEnabled: true, adminEventsDetailsEnabled: true}' > "$W/events-config.json"
