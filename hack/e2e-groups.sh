@@ -122,6 +122,8 @@ G() { # G METHOD PATH TOKEN [ORIGIN [BODY]] -> HTTP in $H, body in $W/g.json, he
   [ -f "$EXFILE" ] && echo "$(basename "$EXFILE") $m $np -> $H" >> "$OUT/examples/index.txt"
 }
 J() { jq -r "$1" "$W/g.json"; }
+# savelog: the service's log so far goes to $OUT/groups-log-all.txt; a pod is replaced by every upgrade, so this runs before each
+savelog() { kubectl -n "$NS" logs deploy/identity-lifecycle-groups --all-containers --tail=-1 >> "$OUT/groups-log-all.txt" 2>&1 || true; }
 want() { # want LABEL STATUS CODE-PREFIX
   local msg; msg=$(J '.message // empty')
   exnote "$1"
@@ -762,7 +764,7 @@ adm GET "/groups/$AG" | jq -c '.attributes.manual=["set-by-hand"]' > "$W/ag.json
 adm POST /roles "$(jq -nc '{name:"attr-role",description:"a role of the group"}')" >/dev/null
 adm POST "/groups/$AG/role-mappings/realm" "[$(adm GET /roles/attr-role)]" >/dev/null
 BEFORE=$(adm GET "/groups/$AG"); RBEFORE=$(adm GET "/groups/$AG/role-mappings/realm")
-eq "$(jq -c '.attributes' <<<"$BEFORE")" '{"krateo.loa":["2"],"manual":["set-by-hand"],"owner":["example-team"]}' "the fixture: a group with three attributes"
+eq "$(jq -cS '.attributes' <<<"$BEFORE")" '{"krateo.loa":["2"],"manual":["set-by-hand"],"owner":["example-team"]}' "the fixture: a group with three attributes"
 eq "$(jq -r '.[0].name' <<<"$RBEFORE")" attr-role "the fixture: a group with a role mapping"
 G PATCH "/$AG" "$EXCH" "$ORIGIN" '{"description":"a new description"}'; eq "$H" 200 "the description is changed"
 AFTER=$(adm GET "/groups/$AG"); RAFTER=$(adm GET "/groups/$AG/role-mappings/realm")
@@ -924,6 +926,7 @@ groups:
   keycloak:
     url: http://kc-proxy.$NS.svc:8080
 YAML
+savelog
 helm upgrade il "$W/chart" -n "$NS" -f "$W/values.yaml" -f "$W/proxy.yaml" --wait --timeout 5m > "$W/il3.log" 2>&1 && pass "the service now reaches Keycloak through the proxy" || fail "upgrade to the proxy: $(tail -3 "$W/il3.log")"
 kubectl -n "$NS" rollout status deploy/identity-lifecycle-groups --timeout=180s >/dev/null
 kill "${PIDS[@]: -1}" 2>/dev/null; sleep 1
@@ -954,6 +957,7 @@ groups:
       name: gw
       namespace: gw-system
 YAML
+savelog
 helm upgrade il "$W/chart" -n "$NS" -f "$W/values.yaml" -f "$W/proxy.yaml" -f "$W/netpol.yaml" --wait --timeout 5m > "$W/il2.log" 2>&1 && pass "upgrade with groups.networkPolicy.enabled and the portal backend as extraFrom" || { fail "upgrade: $(tail -3 "$W/il2.log")"; }
 kubectl -n "$NS" get networkpolicy identity-lifecycle-groups >/dev/null 2>&1 && pass "the NetworkPolicy exists" || fail "no NetworkPolicy"
 CURLIMG=${CURL_IMAGE:-curlimages/curl:8.11.1}
@@ -973,6 +977,7 @@ groups:
   limits:
     changesPerMinute: 2
 YAML
+savelog
 helm upgrade il "$W/chart" -n "$NS" -f "$W/values.yaml" -f "$W/proxy.yaml" -f "$W/netpol.yaml" -f "$W/limits.yaml" --wait --timeout 5m > "$W/il4.log" 2>&1 && pass "upgrade with changesPerMinute 2" || fail "upgrade: $(tail -3 "$W/il4.log")"
 kubectl -n "$NS" rollout status deploy/identity-lifecycle-groups --timeout=180s >/dev/null
 kill "${PIDS[@]: -1}" 2>/dev/null; sleep 1
@@ -982,6 +987,7 @@ G PATCH "/$UK" "$EXCH" "$ORIGIN" '{"description":"one"}'; eq "$H" 200 "change 1 
 G PATCH "/$UK" "$EXCH" "$ORIGIN" '{"description":"two"}'; eq "$H" 200 "change 2 of 2 in the minute"
 G PATCH "/$UK" "$EXCH" "$ORIGIN" '{"description":"three"}'; want "change 3: too many requests" 429 too_many_requests
 grep -qi '^retry-after:' "$W/g.h" && pass "429 carries Retry-After" || fail "429 without Retry-After"
+savelog
 helm upgrade il "$W/chart" -n "$NS" -f "$W/values.yaml" -f "$W/proxy.yaml" -f "$W/netpol.yaml" --wait --timeout 5m > "$W/il5.log" 2>&1 && pass "limits back to the test's values" || fail "upgrade back: $(tail -3 "$W/il5.log")"
 kubectl -n "$NS" rollout status deploy/identity-lifecycle-groups --timeout=180s >/dev/null
 kill "${PIDS[@]: -1}" 2>/dev/null; sleep 1
@@ -1014,7 +1020,7 @@ eq "$(jq --arg id "$BIGID" '[.[]|select(.a["krateo.audit.request_id"]==$id and .
 eq "$(jq --arg id "$BIGID" '[.[]|select(.a["krateo.audit.request_id"]==$id and .a["krateo.audit.record_phase"]=="result")]|length' "$W/records-final.json")" 1 "audit: and ONE result"
 
 step "the log of the service names no person"
-kubectl -n "$NS" logs deploy/identity-lifecycle-groups --all-containers --tail=-1 > "$OUT/groups-log-all.txt" 2>&1 || true
+savelog
 [ "$(wc -l < "$OUT/groups-log-all.txt" | tr -d ' ')" -gt 20 ] && pass "the log of the service was read ($(wc -l < "$OUT/groups-log-all.txt" | tr -d ' ') lines)" || fail "the log of the service is empty: the check below proves nothing"
 for u in alice bob carol dave erin frank owner-one bulk1 bulk9999; do
   if grep -qiw -- "$u" "$OUT/groups-log-all.txt"; then fail "the log of the service names $u: $(grep -iw -- "$u" "$OUT/groups-log-all.txt" | head -1 | cut -c1-200)"; else pass "the log of the service does not name $u"; fi
