@@ -473,8 +473,11 @@ GM_RULE="self.group.startsWith('/') || (has(self.identityProvider.baseURL) && ha
 GM_MSG='a group given by bare name needs identityProvider.baseURL, clientID and clientSecretRef to be resolved to its path; give the group as a path (/parent/child) to omit them'
 GM_RULE2="has(self.expectedUserId) == has(oldSelf.expectedUserId)"
 GM_MSG2='expectedUserId can neither be added to nor removed from an existing membership'
+# before the upgrade: no rule at all up to 0.11.0, the bare-name rule alone from 0.12.0 on
+GM_PRIOR="$(jq -cn --arg r "$GM_RULE" --arg m "$GM_MSG" '[{message: $m, rule: $r}]')"
+case "$UPGRADE_FROM" in 0.[0-9].* | 0.10.* | 0.11.*) GM_PRIOR=null;; esac
 named "groupmemberships spec x-kubernetes-validations (the bare-name rule, and expectedUserId fixed once set)" $GM_CRD '["properties","spec","x-kubernetes-validations"]' \
-  "$(jq -cn --arg r "$GM_RULE" --arg m "$GM_MSG" --arg r2 "$GM_RULE2" --arg m2 "$GM_MSG2" '[{message: $m, rule: $r}, {message: $m2, rule: $r2}]')"
+  "$(jq -cn --arg r "$GM_RULE" --arg m "$GM_MSG" --arg r2 "$GM_RULE2" --arg m2 "$GM_MSG2" '[{message: $m, rule: $r}, {message: $m2, rule: $r2}]')" "$GM_PRIOR"
 named "groupmemberships spec.expectedUserId" $GM_CRD '["properties","spec","properties","expectedUserId"]' \
   '{"maxLength":255,"minLength":1,"type":"string","x-kubernetes-validations":[{"message":"expectedUserId is immutable","rule":"self == oldSelf"}]}'
 named "groupmemberships status.groupPath" $GM_CRD '["properties","status","properties","groupPath"]' '{"type":"string"}'
