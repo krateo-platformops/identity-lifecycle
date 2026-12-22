@@ -567,3 +567,62 @@ func TestInterruptedCleanupSendsNoSecondIntentAndSaysTheContactWasRemovedEarlier
 		t.Fatalf("the result: %q, %s, id %s", res.Message, res.Outcome, res.RequestID)
 	}
 }
+
+// The result of a cleanup has the verb of its intent: the two records share a request id and describe one change, and whoever
+// filters for changes must not see an intent without its result. KNOWN DIFFERENCES, as released: a cleared contact (result
+// patch, intent delete) and a contact not found (result get, intent delete). They are asserted as they are, so that a change
+// is noticed and decided, not made by accident.
+func TestCleanupResultVerbIsTheIntentsVerb(t *testing.T) {
+	form := at0(2 * retentionWindow)
+	for _, c := range []struct {
+		name        string
+		gw          *fakeGateway
+		resumed     bool
+		wantVerb    string
+		knownDiffer bool
+	}{
+		{"archived", &fakeGateway{contact: &hubspot.Contact{ID: "42", CreatedAt: form.Add(time.Second)}}, false, "delete", false},
+		{"removed earlier", &fakeGateway{}, true, "delete", false},
+		{"cleared (known difference)", &fakeGateway{contact: &hubspot.Contact{ID: "42", CreatedAt: form.Add(time.Second)}, subscribed: true}, false, "patch", true},
+		{"not found (known difference)", &fakeGateway{}, false, "get", true},
+	} {
+		h := hsRetHarness(t, c.gw, form, true)
+		var crBefore *accessrequestv1alpha1.AccessRequest
+		if c.resumed {
+			cr := h.mustExist("old")
+			crBefore = cr.DeepCopy()
+			acc := metav1.NewTime(h.now)
+			cr.Status.CRM.RetentionRequestID, cr.Status.CRM.RetentionIntentAt = "22222222-2222-4222-8222-222222222222", &acc
+			if err := h.kube.Status().Update(context.Background(), cr); err != nil {
+				t.Fatal(err)
+			}
+		}
+		h.sweep()
+		h.mustBeDeleted("old")
+		var intent, result *audit.Event
+		for i := range h.sink.events {
+			e := &h.sink.events[i]
+			if e.Action != auditActionCRMCleanup {
+				continue
+			}
+			if e.RecordPhase == audit.RecordPhaseIntent {
+				intent = e
+			} else {
+				result = e
+			}
+		}
+		if c.resumed {
+			// the intent of the interrupted attempt was sent by an earlier pass: the verb to compare with is the usual one
+			intent = &audit.Event{Verb: crmCleanupIntent(crBefore, "x").Verb}
+		}
+		if intent == nil || result == nil {
+			t.Fatalf("%s: intent %v, result %v", c.name, intent, result)
+		}
+		if result.Verb != c.wantVerb {
+			t.Errorf("%s: result verb %q, want %q", c.name, result.Verb, c.wantVerb)
+		}
+		if same := result.Verb == intent.Verb; same == c.knownDiffer {
+			t.Errorf("%s: result verb %q, intent verb %q (a known difference: %v)", c.name, result.Verb, intent.Verb, c.knownDiffer)
+		}
+	}
+}

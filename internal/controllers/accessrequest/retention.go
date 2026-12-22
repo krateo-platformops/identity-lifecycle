@@ -373,7 +373,8 @@ func (r *retention) patchStatus(ctx context.Context, cr *accessrequestv1alpha1.A
 // patchStatusAfterCRM stores what the cleanup did, from the moment its intent is accepted. The CRM may have acted by now, so the
 // patch carries no resource-version precondition: it names only the status.crm.retention* fields, which this controller alone
 // writes, and a conflict with another writer of the request must not lose it, or the next pass would repeat the cleanup. The
-// precondition that remains is the request's uid: the patch never lands on another object of the same name. A failure is logged
+// precondition that remains is the request's uid: the patch never lands on another object of the same name (a request deleted and
+// created again under that name while the CRM was being called would otherwise take this cleanup's result). A failure is logged
 // with its reason, so that it is known and not inferred.
 func (r *retention) patchStatusAfterCRM(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest, what string, mutate func(*accessrequestv1alpha1.AccessRequestStatus)) error {
 	base := cr.DeepCopy()
@@ -608,7 +609,7 @@ func crmCleanupEvent(cr *accessrequestv1alpha1.AccessRequest, provider string) a
 	case accessrequestv1alpha1.CRMCleanupCleared:
 		ev.Message, ev.Verb, ev.HTTPMethod = bodyCRMCleared, "patch", "PATCH"
 	case accessrequestv1alpha1.CRMCleanupRemovedEarlier:
-		ev.Message, ev.Verb, ev.HTTPMethod = bodyCRMRemovedEarlier, "get", "GET"
+		ev.Message, ev.Verb, ev.HTTPMethod = bodyCRMRemovedEarlier, "delete", "DELETE" // the intent's verb: intent and result describe one change (the body says this pass only read)
 	default:
 		ev.Message, ev.Verb, ev.HTTPMethod = bodyCRMNotFound, "get", "GET"
 	}
