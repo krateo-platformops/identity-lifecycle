@@ -31,6 +31,20 @@ import (
 // convention of the audit library's docs/schema.md.
 const Scope = "github.com/krateo-platformops/identity-lifecycle/audit"
 
+// ScopeAction is the instrumentation scope of the groups service: its records are written by the action writer
+// class, not the controller's. Whoever reads the records reads both scopes.
+const ScopeAction = "github.com/krateo-platformops/identity-lifecycle/audit/action"
+
+// NewActionEmitter builds the groups service's Emitter on lp's logger for ScopeAction: writer class action. The
+// actor is always the person of each Event, so none is bound to the Emitter.
+func NewActionEmitter(lp log.LoggerProvider, mp metric.MeterProvider) *audit.Emitter {
+	opts := []audit.Option{audit.WithWriter(audit.WriterAction)}
+	if mp != nil {
+		opts = append(opts, audit.WithMeterProvider(mp))
+	}
+	return audit.New(lp.Logger(ScopeAction), opts...)
+}
+
 // NewProviderEmitter builds the controller's Emitter on lp's logger for
 // Scope: the one place the scope is chosen.
 func NewProviderEmitter(lp log.LoggerProvider, actor string, mp metric.MeterProvider) *audit.Emitter {

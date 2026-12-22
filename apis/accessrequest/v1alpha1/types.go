@@ -369,6 +369,11 @@ type CRMStatus struct {
 	// RetentionRecordedAt: when the audit sink accepted the record of the cleanup.
 	RetentionRecordedAt *metav1.Time `json:"retentionRecordedAt,omitempty"`
 
+	// RetentionRequestID: the request id of the audit records of the cleanup that is under way (its intent and its
+	// result share it). It is stored before the intent is written, so that after a restart the result closes the same
+	// intent; cleared once the result is recorded, and by a failed attempt.
+	RetentionRequestID string `json:"retentionRequestId,omitempty"`
+
 	// RetentionFailures: consecutive failed cleanup attempts; reset by a success.
 	RetentionFailures int32 `json:"retentionFailures,omitempty"`
 
