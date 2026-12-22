@@ -199,14 +199,15 @@ pf mail svc/mailpit 18025 8025
 MP=http://localhost:18025
 waitFor 30 curl -sf -o /dev/null "$MP/api/v1/info" || { fail "mailpit port-forward"; exit 1; }
 mails() { curl -sf "$MP/api/v1/search?query=to:%22$1%22" | jq -r '.messages_count // 0'; }
-CONFIRM_SUBJECT="Confirm your Krateo account request"
+# A pattern: the upgrade arm files its fixtures on the released release, whose mail still says "access request".
+CONFIRM_SUBJECT="^Confirm your Krateo (account|access) request\$"
 # Keycloak's mails to an address (the set-password email), the confirmation left out.
 # (and the repeat-submission notices: repeatNotice is on by default, see repnmails).
 REPEAT_SUBJECTS='["You already have a Krateo account","Your Krateo request is already being reviewed"]'
-kcmails() { curl -sf "$MP/api/v1/search?query=to:%22$1%22&limit=200" | jq -r --arg c "$CONFIRM_SUBJECT" --argjson r "$REPEAT_SUBJECTS" '[.messages[] | select(.Subject != $c and (.Subject | IN($r[]) | not))] | length'; }
+kcmails() { curl -sf "$MP/api/v1/search?query=to:%22$1%22&limit=200" | jq -r --arg c "$CONFIRM_SUBJECT" --argjson r "$REPEAT_SUBJECTS" '[.messages[] | select((.Subject | test($c) | not) and (.Subject | IN($r[]) | not))] | length'; }
 # The notices sent to an address that filed again while it already had a request.
 repnmails() { curl -sf "$MP/api/v1/search?query=to:%22$1%22&limit=200" | jq -r --argjson r "$REPEAT_SUBJECTS" '[.messages[] | select(.Subject | IN($r[]))] | length'; }
-confmails() { curl -sf "$MP/api/v1/search?query=to:%22$1%22&limit=200" | jq -r --arg c "$CONFIRM_SUBJECT" '[.messages[] | select(.Subject == $c)] | length'; }
+confmails() { curl -sf "$MP/api/v1/search?query=to:%22$1%22&limit=200" | jq -r --arg c "$CONFIRM_SUBJECT" '[.messages[] | select((.Subject | test($c)))] | length'; }
 
 step "2. Keycloak ($KC_IMAGE) in namespace idp"
 kubectl create ns idp >/dev/null 2>&1
@@ -778,7 +779,7 @@ subname() { python3 -I -c 'import hashlib,sys; print("sub-"+hashlib.sha256(sys.a
 PAGE=http://localhost:18090/request-access/api/v1
 # confirmation_link <email>: the last confirmation email's link ("" when none).
 confirmation_link() {
-  local id; id=$(curl -sf "$MP/api/v1/search?query=to:%22$1%22&limit=200" | jq -r --arg c "$CONFIRM_SUBJECT" '[.messages[] | select(.Subject == $c)] | .[0].ID // ""')
+  local id; id=$(curl -sf "$MP/api/v1/search?query=to:%22$1%22&limit=200" | jq -r --arg c "$CONFIRM_SUBJECT" '[.messages[] | select((.Subject | test($c)))] | .[0].ID // ""')
   [ -n "$id" ] || return 0
   curl -sf "$MP/api/v1/message/$id" | jq -r .Text | grep -o 'https://cmp.e2e.invalid/request-access/confirm#s=[^& ]*&t=[A-Za-z0-9_-]*' | head -1
 }
@@ -966,7 +967,7 @@ expect "$(A "$KC/admin/realms/krateo/users/$ID/credentials" | jq -r 'length')" 0
 expect "$(A "$KC/admin/realms/krateo/users/$ID/groups" | jq -r '[.[].name]|join(",")')" "tenants" "the user is in group tenants"
 for i in $(seq 1 15); do [ "$(kcmails $E_ADA)" -ge 1 ] && break; sleep 2; done
 expect "$(kcmails $E_ADA)" 1 "the set-password email ARRIVED at the sink"
-MID=$(curl -sf "$MP/api/v1/search?query=to:%22$E_ADA%22&limit=200" | jq -r --arg c "$CONFIRM_SUBJECT" '[.messages[] | select(.Subject != $c)] | .[0].ID')
+MID=$(curl -sf "$MP/api/v1/search?query=to:%22$E_ADA%22&limit=200" | jq -r --arg c "$CONFIRM_SUBJECT" '[.messages[] | select((.Subject | test($c) | not))] | .[0].ID')
 curl -sf "$MP/api/v1/message/$MID" | jq -r '.Text' > "$W/mail.txt"
 grep -q 'execute-actions\|action-token' "$W/mail.txt" && pass "the email carries the action link" || fail "no action link in the email"
 expect "$(ar "$R" '{.status.conditions[?(@.type=="CRMSynced")].status}')" "False" "CRM (HubSpot) unreachable: CRMSynced=False, the request not blocked"
@@ -1091,14 +1092,14 @@ expect "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: appli
 resend_post() { curl -s -o "$W/rresp" -w '%{http_code}' -H 'Content-Type: application/json' -d "$(jq -nc --arg e "$1" '{email:$e}')" "$PAGE/resend"; }
 sha() { printf %s "$1" | openssl dgst -sha256 -r | cut -d' ' -f1; }
 rstat() { kubectl -n $NS get accessrequestsubmission $RSUB -o jsonpath="$1"; }
-confcount() { curl -sf "$MP/api/v1/search?query=to:%22$1%22&limit=200" | jq -r --arg c "$CONFIRM_SUBJECT" '[.messages[] | select(.Subject == $c)] | length'; }
+confcount() { curl -sf "$MP/api/v1/search?query=to:%22$1%22&limit=200" | jq -r --arg c "$CONFIRM_SUBJECT" '[.messages[] | select((.Subject | test($c)))] | length'; }
 E_RE=resend@e2e.example.invalid
 file_unconfirmed $E_RE e2eresend
 await_link $E_RE
 TOK0=$LTOK; RSUB=$LSUB
 # A pending request, one that never existed, and (below) one already confirmed answer alike.
 expect "$(resend_post $E_RE)/$(cat "$W/rresp")" "202/$ACCEPTED" "resend of a pending request: the generic 202"
-waitFor 60 sh -c "[ \"\$(curl -sf '$MP/api/v1/search?query=to:%22$E_RE%22&limit=200' | jq -r '[.messages[] | select(.Subject == \"$CONFIRM_SUBJECT\")] | length')\" = 2 ]" \
+waitFor 60 sh -c "[ \"\$(curl -sf '$MP/api/v1/search?query=to:%22$E_RE%22&limit=200' | jq -r '[.messages[] | select((.Subject | test(\"$CONFIRM_SUBJECT\")))] | length')\" = 2 ]" \
   && pass "a second confirmation email arrives" || fail "no resent email: $(confmails $E_RE) confirmation emails"
 link_parts $E_RE
 TOK1=$LTOK
@@ -1120,7 +1121,7 @@ expect "$(ask username-checks "$RSUB" "$TOK0" e2eresend)" expired "the first lin
 # After the interval a resend works again; the current link, used after it, clears the next one.
 sleep 22
 resend_post $E_RE >/dev/null
-waitFor 60 sh -c "[ \"\$(curl -sf '$MP/api/v1/search?query=to:%22$E_RE%22&limit=200' | jq -r '[.messages[] | select(.Subject == \"$CONFIRM_SUBJECT\")] | length')\" = 3 ]" \
+waitFor 60 sh -c "[ \"\$(curl -sf '$MP/api/v1/search?query=to:%22$E_RE%22&limit=200' | jq -r '[.messages[] | select((.Subject | test(\"$CONFIRM_SUBJECT\")))] | length')\" = 3 ]" \
   && pass "after the interval a third confirmation email arrives" || fail "no third email: $(confmails $E_RE)"
 link_parts $E_RE
 TOK2=$LTOK
@@ -1747,7 +1748,7 @@ waitFor 90 sh -c "[ \"\$(kubectl -n $NS get accessrequest $RJ -o jsonpath='{.sta
   && pass "approved: Keycloak user created, set-password email queued" || fail "phase after approval: $(ar "$RJ" '{.status.phase}')"
 journey_mail() { [ "$(kcmails "$JMAIL")" -ge 1 ]; }   # a function: waitFor runs it in this shell
 waitFor 60 journey_mail && pass "the set-password email arrived" || fail "no set-password email"
-MID=$(curl -sf "$MP/api/v1/search?query=to:%22$JMAIL%22&limit=50" | jq -r --arg c "$CONFIRM_SUBJECT" '[.messages[] | select(.Subject != $c)][0].ID')
+MID=$(curl -sf "$MP/api/v1/search?query=to:%22$JMAIL%22&limit=50" | jq -r --arg c "$CONFIRM_SUBJECT" '[.messages[] | select((.Subject | test($c) | not))][0].ID')
 LINK=$(curl -sf "$MP/api/v1/message/$MID" | jq -r '.HTML // .Text' | grep -oE "http://$KCH/realms/krateo/login-actions/action-token\?[^\"<> ]+" | head -1 | sed 's/&amp;/\&/g')
 [ -n "$LINK" ] && pass "the email carries Keycloak's action link" || fail "no action link in the email"
 # 5: the user opens the link and sets a password (Keycloak's own pages, followed like a browser).
