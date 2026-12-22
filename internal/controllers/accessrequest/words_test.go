@@ -13,13 +13,16 @@ import (
 // addresses and annotations keep their names; this is only about what an email or a notice says.
 var oldWords = regexp.MustCompile(`(?i)\baccess\b`)
 
+// links are not words: the route is /request-access/..., and keeps that name.
+var links = regexp.MustCompile(`https?://[^\s"'<>]*`)
+
 // saysAccountWords fails when a part of an email carries the old word, or lacks want.
 func saysAccountWords(t *testing.T, part, text, want string) {
 	t.Helper()
 	if want != "" && !strings.Contains(text, want) {
 		t.Errorf("%s lacks %q:\n%s", part, want, text)
 	}
-	if m := oldWords.FindString(text); m != "" {
+	if m := oldWords.FindString(links.ReplaceAllString(text, "")); m != "" {
 		t.Errorf("%s still says %q:\n%s", part, m, text)
 	}
 }
