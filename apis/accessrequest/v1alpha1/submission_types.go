@@ -96,6 +96,15 @@ type AccessRequestSubmissionStatus struct {
 	// EmailSentAt is when the SMTP server accepted the confirmation email.
 	EmailSentAt *metav1.Time `json:"emailSentAt,omitempty"`
 
+	// EmailAttempts counts the sends of the first confirmation email that
+	// failed. It sets the delay before the next one (doubling).
+	EmailAttempts int32 `json:"emailAttempts,omitempty"`
+
+	// NextEmailAttemptAt is when the first confirmation email may be tried
+	// again after a failure. It is stored, so that no wake-up of the controller
+	// (a status write, a restart) sends sooner.
+	NextEmailAttemptAt *metav1.Time `json:"nextEmailAttemptAt,omitempty"`
+
 	// ExpiresAt is when the link TokenHash belongs to stops working. A
 	// resend never extends it. The submission is deleted unconfirmed once
 	// every live link (this one and the next) has expired.

@@ -183,6 +183,12 @@ spec:
                   - type
                   type: object
                 type: array
+              emailAttempts:
+                description: |-
+                  EmailAttempts counts the sends of the first confirmation email that
+                  failed. It sets the delay before the next one (doubling).
+                format: int32
+                type: integer
               emailSentAt:
                 description: EmailSentAt is when the SMTP server accepted the confirmation
                   email.
@@ -223,6 +229,13 @@ spec:
                   spent; past the configured maximum a check is answered Limit.
                 format: int32
                 type: integer
+              nextEmailAttemptAt:
+                description: |-
+                  NextEmailAttemptAt is when the first confirmation email may be tried
+                  again after a failure. It is stored, so that no wake-up of the controller
+                  (a status write, a restart) sends sooner.
+                format: date-time
+                type: string
               nextExpiresAt:
                 description: NextExpiresAt is when the link NextTokenHash belongs
                   to stops working.
