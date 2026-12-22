@@ -41,6 +41,7 @@ type account struct {
 	uids                []string
 	enabled             bool
 	logouts             int
+	joined              []string // the groups a membership put it in
 }
 
 // world is the API server, the identity provider, authn and the GroupMembership
@@ -421,13 +422,25 @@ func (w *world) memberships() {
 			}
 			continue
 		}
-		ok := w.groups[gm.Spec.Group]
-		gm.Status.Member, gm.Status.Phase = ptr.To(ok), groupmembershipv1alpha1.PhasePending
+		holder := w.named(gm.Spec.Username)
+		why := commonv1.ConditionReason("")
+		switch {
+		case gm.Spec.ExpectedUserID == "":
+			w.t.Fatalf("GroupMembership %s says nothing about whose it is", gm.Name)
+		case holder == nil:
+			why = groupmembershipv1alpha1.ReasonUserNotFound
+		case holder.id != gm.Spec.ExpectedUserID:
+			why = groupmembershipv1alpha1.ReasonUserIDMismatch
+		case !w.groups[gm.Spec.Group]:
+			why = groupmembershipv1alpha1.ReasonGroupNotFound
+		}
+		gm.Status.Member, gm.Status.Phase = ptr.To(why == ""), groupmembershipv1alpha1.PhaseMember
 		gm.Status.Conditions = nil
-		if ok {
-			gm.Status.Phase = groupmembershipv1alpha1.PhaseMember
+		if why != "" {
+			gm.Status.Phase = groupmembershipv1alpha1.PhasePending
+			gm.Status.SetConditions(commonv1.Condition{Type: commonv1.TypeReady, Status: metav1.ConditionFalse, Reason: why})
 		} else {
-			gm.Status.SetConditions(commonv1.Condition{Type: commonv1.TypeReady, Status: metav1.ConditionFalse, Reason: groupmembershipv1alpha1.ReasonGroupNotFound})
+			holder.joined = append(holder.joined, gm.Spec.Group)
 		}
 		if err := w.kube.Status().Update(context.Background(), gm); err != nil {
 			w.t.Fatal(err)

@@ -11,7 +11,7 @@ const (
 	// PhaseCreating: the account, its group memberships or the mail are not complete yet.
 	// Also while a step is tried again by itself, with status.nextAttemptAt
 	// (ReasonMailFailed, ReasonNameCheckUnavailable, ReasonNameReservationRefused,
-	// ReasonIdentityProviderUnavailable, ReasonGroupNotFound).
+	// ReasonIdentityProviderUnavailable, ReasonGroupNotFound, ReasonUserIDMismatch).
 	PhaseCreating = "Creating"
 	// PhaseMailSent: the identity provider accepted the mail. Accepted is not delivered.
 	PhaseMailSent = "MailSent"
@@ -58,6 +58,10 @@ const (
 	// ReasonGroupNotAllowed: a group outside accountInvitation.allowedGroups, or a
 	// protected one. The admission policy refuses it first; this is the second check.
 	ReasonGroupNotAllowed prv1.ConditionReason = "GroupNotAllowed"
+	// ReasonUserIDMismatch: before the person had joined every group, the username went to
+	// another account, which joins nothing. Phase Creating, looked at again at
+	// status.nextAttemptAt; an administrator gives the name back or withdraws.
+	ReasonUserIDMismatch prv1.ConditionReason = "UserIDMismatch"
 	// ReasonMailFailed: the identity provider did not accept the mail. Tried again at
 	// status.nextAttemptAt.
 	ReasonMailFailed           prv1.ConditionReason = "MailFailed"

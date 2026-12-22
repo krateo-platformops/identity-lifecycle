@@ -408,7 +408,8 @@ func TestAnExistingGroupMembershipOfAnotherSpecIsAConflict(t *testing.T) {
 	h.decide(accessrequestv1alpha1.DecisionApproved, true)
 	h.reconcile()
 	cr := h.get()
-	if c := cr.GetCondition(commonv1.TypeReady); c.Reason != accessrequestv1alpha1.ReasonGroupMembershipConflict {
+	if c := cr.GetCondition(commonv1.TypeReady); c.Reason != accessrequestv1alpha1.ReasonGroupMembershipConflict ||
+		!strings.Contains(c.Message, `exists with another membership (user "someone-else", `) {
 		t.Fatalf("Ready must say the GroupMembership conflicts: %+v", c)
 	}
 	if h.fk.Calls(idptest.CallActions) != 0 || cr.Status.Group != "" {
@@ -438,8 +439,27 @@ func TestAnExistingGroupMembershipOfAnotherSpecIsAConflict(t *testing.T) {
 	h3.reconcile()
 	h3.decide(accessrequestv1alpha1.DecisionApproved, true)
 	h3.reconcile()
-	if c := h3.get().GetCondition(commonv1.TypeReady); c.Reason != accessrequestv1alpha1.ReasonGroupMembershipConflict {
+	c := h3.get().GetCondition(commonv1.TypeReady)
+	if c.Reason != accessrequestv1alpha1.ReasonGroupMembershipConflict {
 		t.Fatalf("a GroupMembership expecting another account must conflict: %+v", c)
+	}
+	// User, group and realm are the same: the message says what differs, and names no id.
+	if !strings.Contains(c.Message, `was made for an earlier account with the username "ada"`) || !strings.Contains(c.Message, "a cluster administrator deletes it") ||
+		strings.Contains(c.Message, "someone-elses-id") || strings.Contains(c.Message, "another membership") {
+		t.Fatalf("the message must say whose the GroupMembership is: %q", c.Message)
+	}
+	if h3.fk.Calls(idptest.CallActions) != 0 {
+		t.Fatal("no email on a conflict")
+	}
+	// Once somebody has deleted it, the request goes on with one of its own.
+	if err := h3.kube.Delete(context.Background(), &h3.memberships()[0]); err != nil {
+		t.Fatal(err)
+	}
+	h3.reconcile()
+	h3.gmBecomesMember()
+	h3.reconcile()
+	if cr, gms := h3.get(), h3.memberships(); cr.Status.Group != DefaultGroup || len(gms) != 1 || gms[0].Spec.ExpectedUserID != cr.Status.KeycloakUserID {
+		t.Fatalf("the request must go on: %+v, %d GroupMemberships", cr.Status, len(gms))
 	}
 }
 

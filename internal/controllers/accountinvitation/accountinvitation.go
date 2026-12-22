@@ -420,6 +420,10 @@ func (r *Reconciler) reserve(ctx context.Context, inv *v1alpha1.AccountInvitatio
 
 // join asks for every membership and goes on once each is in effect.
 func (r *Reconciler) join(ctx context.Context, inv *v1alpha1.AccountInvitation) (done bool, res reconcile.Result, err error) {
+	if inv.Status.KeycloakUserID == "" {
+		// The id cannot be added to a membership later: none is created without it.
+		return false, reconcile.Result{}, errors.New("no membership is asked for before the id of the account is stored")
+	}
 	waiting := ""
 	reason := commonv1.ReasonCreating
 	for _, want := range r.memberships(inv) {
@@ -428,13 +432,18 @@ func (r *Reconciler) join(ctx context.Context, inv *v1alpha1.AccountInvitation) 
 			return false, reconcile.Result{}, err
 		}
 		group := want.Spec.Group
+		if j.State == provisioning.JoinPending && waits(j.Membership, groupmembershipv1alpha1.ReasonUserIDMismatch) {
+			// The same for every group.
+			waiting, reason = fmt.Sprintf("the username %q now belongs to another account; the person was not added to group %s and no mail is sent. Give the name back to the person's account, or withdraw the invitation", inv.Spec.Username, group), v1alpha1.ReasonUserIDMismatch
+			break
+		}
 		switch {
 		case j.State == provisioning.JoinMember:
 		case j.State == provisioning.JoinConflict:
-			waiting = fmt.Sprintf("GroupMembership %s exists with another membership; it is not overwritten and no mail is sent", want.Name)
+			waiting = fmt.Sprintf("GroupMembership %s exists with another membership; it is not overwritten and no mail is sent. If the account it is for is gone, a cluster administrator deletes it and the invitation goes on", want.Name)
 		case j.State == provisioning.JoinNotAdmitted:
 			waiting = fmt.Sprintf("GroupMembership %s for group %s is not admitted by the API server; no mail is sent until it is", want.Name, group)
-		case missing(j.Membership):
+		case waits(j.Membership, groupmembershipv1alpha1.ReasonGroupNotFound):
 			// It existed before the account was created. The account stays, and so does
 			// the wish: the KOG asks again.
 			waiting, reason = fmt.Sprintf("group %s does not exist any more; no mail is sent until it does", group), v1alpha1.ReasonGroupNotFound
@@ -448,7 +457,7 @@ func (r *Reconciler) join(ctx context.Context, inv *v1alpha1.AccountInvitation) 
 	if err := r.store(ctx, inv, func(st *v1alpha1.AccountInvitationStatus) {
 		st.Phase = v1alpha1.PhaseCreating
 		st.Failures, st.NextAttemptAt = 0, nil
-		if reason == v1alpha1.ReasonGroupNotFound {
+		if reason != commonv1.ReasonCreating {
 			st.NextAttemptAt = &metav1.Time{Time: r.now().Add(membershipPoll)}
 		}
 		r.ready(st, metav1.ConditionFalse, reason, waiting)
@@ -459,10 +468,10 @@ func (r *Reconciler) join(ctx context.Context, inv *v1alpha1.AccountInvitation) 
 	return false, res, err
 }
 
-// missing reports whether a membership waits because its group is gone.
-func missing(gm *groupmembershipv1alpha1.GroupMembership) bool {
+// waits reports whether a membership waits for this reason.
+func waits(gm *groupmembershipv1alpha1.GroupMembership, reason commonv1.ConditionReason) bool {
 	for _, c := range gm.Status.Conditions {
-		if c.Status == metav1.ConditionFalse && c.Reason == groupmembershipv1alpha1.ReasonGroupNotFound {
+		if c.Status == metav1.ConditionFalse && c.Reason == reason {
 			return true
 		}
 	}

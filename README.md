@@ -719,7 +719,9 @@ ones before it):
    `identity.krateo.io/user` so the leaver removes it, and the controller waits for it to report the user `Member`
    (read from Keycloak by the KOG): `status.group` is set then, and no email goes out before. Until then Ready says
    `GroupMembershipPending` (a Warning event after 5 minutes); a `GroupMembership` of that name asking for another
-   membership is `GroupMembershipConflict`, never overwritten.
+   membership is `GroupMembershipConflict`, never overwritten. That is also what somebody meets who left, whose account
+   was deleted, and who asks again with the same address: the old GroupMembership is for the account of then. A cluster
+   administrator deletes it, and the request goes on; the chart gives the deciders no rights on GroupMemberships.
 3. **The set-password email**: `PUT .../users/{id}/execute-actions-email` with
    `["VERIFY_EMAIL","UPDATE_PASSWORD"]` (a list per installation, `accessRequest.email.actions`: a closed list
    of VERIFY_EMAIL, UPDATE_PASSWORD and CONFIGURE_TOTP, which also makes the person set up an authenticator app in the
@@ -1167,8 +1169,9 @@ person and the groups they join. The person sets their own password from a mail;
 Example: [examples/account-invitation/invite.yaml](examples/account-invitation/invite.yaml); one object per state, for tests of a page: [examples/account-invitation/states](examples/account-invitation/states).
 
 Off by default. It needs `accessRequest.enabled` (the render fails without it: the namespace, the deciders and the
-Keycloak settings come from there), the CRD from `identity-lifecycle-crds` and Kyverno >= 1.19. While it is off, an
-upgrade changes nothing except that the CRD is installed.
+Keycloak settings come from there), the CRD from `identity-lifecycle-crds`, Kyverno >= 1.19 and keycloak-config-kog >= 0.29.0
+(the first with `spec.expectedUserId`; with an older one nobody joins a group and no mail goes out). While it is off, an upgrade
+changes nothing except that the CRD is installed.
 
 ```yaml
 accountInvitation:
@@ -1193,7 +1196,8 @@ accountInvitation:
 2. The account is created, carrying the invitation's UID in the user attribute `krateo-access-request-uid`, the one access
    requests use. An account that exists already is never taken over.
 3. With `accessRequest.authn.usernameReserve.enabled`, the username is reserved at authn.
-4. The person joins each group through a `GroupMembership`.
+4. The person joins each group through a `GroupMembership` that carries the account's id (`spec.expectedUserId`). Should the
+   username go to another account first, that account joins nothing, no mail goes out, and the invitation says `UserIDMismatch`.
 5. The identity provider mails a link to confirm the address and set a password, and, where `accessRequest.email.actions` says so,
    to set up an authenticator app in the same visit.
 6. The first sign-in ends the invitation. `status.mailSentAt` can be missing then, if the mail went out but its answer was lost.
@@ -1230,7 +1234,10 @@ anything and once more before it deletes: somebody who has signed in keeps the a
 - If the controller never learned whether the account was created, it looks once more two minutes after the deletion before it
   lets go.
 
-Deleting an invitation after the first sign-in changes nothing.
+Deleting an invitation after the first sign-in changes nothing. Its GroupMemberships stay as well, and they are for that account
+only. If the account is deleted later and somebody is invited under the same username, the new invitation waits and names the old
+GroupMembership. A cluster administrator deletes it, and the invitation goes on; the chart gives the `accessRequest.deciders` no
+rights on GroupMemberships.
 
 If `accessRequest.authn.usernameReserve.enabled` is switched off while invitations are open, withdrawing one no longer
 releases the username that was reserved for it. Withdraw them first, or release those names at authn by hand.

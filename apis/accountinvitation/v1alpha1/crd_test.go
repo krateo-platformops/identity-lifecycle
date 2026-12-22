@@ -177,7 +177,7 @@ func TestExamples(t *testing.T) {
 		ready := inv.GetCondition(prv1.TypeReady)
 		phases[inv.Status.Phase], reasons[ready.Reason] = true, true
 		retried := inv.Status.Phase == v1alpha1.PhaseCreating && slices.Contains([]prv1.ConditionReason{v1alpha1.ReasonMailFailed,
-			v1alpha1.ReasonNameCheckUnavailable, v1alpha1.ReasonIdentityProviderUnavailable, v1alpha1.ReasonNameReservationRefused, v1alpha1.ReasonGroupNotFound}, ready.Reason)
+			v1alpha1.ReasonNameCheckUnavailable, v1alpha1.ReasonIdentityProviderUnavailable, v1alpha1.ReasonNameReservationRefused, v1alpha1.ReasonGroupNotFound, v1alpha1.ReasonUserIDMismatch}, ready.Reason)
 		if retried != (inv.Status.NextAttemptAt != nil) {
 			t.Errorf("%s: a next attempt goes with a step that is tried again, and only with that", filepath.Base(f))
 		}
@@ -196,7 +196,7 @@ func TestExamples(t *testing.T) {
 	}
 	for _, r := range []prv1.ConditionReason{v1alpha1.ReasonNotAttributed, v1alpha1.ReasonUsernameTaken, v1alpha1.ReasonInvalidUsername,
 		v1alpha1.ReasonEmailAlreadyUsed, v1alpha1.ReasonGroupNotFound, v1alpha1.ReasonGroupNotAllowed, v1alpha1.ReasonMailFailed,
-		v1alpha1.ReasonNameCheckUnavailable, v1alpha1.ReasonIdentityProviderUnavailable, v1alpha1.ReasonNameReservationRefused} {
+		v1alpha1.ReasonNameCheckUnavailable, v1alpha1.ReasonIdentityProviderUnavailable, v1alpha1.ReasonNameReservationRefused, v1alpha1.ReasonUserIDMismatch} {
 		if !reasons[r] {
 			t.Errorf("no example with reason %s", r)
 		}
