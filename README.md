@@ -440,7 +440,10 @@ is filed before the requester's email address is confirmed:
    `consentNewsletter` (optional).
 2. The controller emails a one-time link to the address: `<confirmation.linkBaseUrl>#s=<submission>&t=<token>`,
    a 256-bit token in the URL **fragment** (it reaches no server, access log or Referer). Only the
-   token's SHA-256 is stored (`status.tokenHash`); the link expires after `confirmation.ttl` (24h).
+   token's SHA-256 is stored (`status.tokenHash`); the link expires after `confirmation.ttl` (24h) counted from the
+   first **successful** send, as the mail says. If the mail server refuses, the send is retried with a stored, doubling delay
+   (`status.emailAttempts`, `status.nextEmailAttemptAt`: 30 s up to 10 min), whatever wakes the controller; a submission whose
+   mail never goes out is deleted `confirmation.ttl` after it was made.
 3. On that page the requester **chooses a username**. The page checks a name
    (`POST /request-access/api/v1/username-checks`) and submits the chosen one
    (`POST /request-access/api/v1/confirmations`), both with `{submission, token, username}`:
