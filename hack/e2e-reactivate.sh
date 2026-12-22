@@ -22,6 +22,12 @@
 #      lifecycle disabled the account, so the account stays disabled, with AccountEnabled=False reason
 #      NoDisableRecord, and no event or record.
 #   6. No Forbidden in the controller logs.
+#   7. A person with a password AND a code app (TOTP), one online and one offline session (the runbook of new
+#      administrators: Deactivated then Active ends ALL the person's sessions): Deactivated reaches Revoked; then
+#      Active: the account is enabled, the SAME code app credential is still there, the old online and offline
+#      refresh tokens are refused (before and after), the same password with a code from the same app signs in, the
+#      password alone does not, no group membership is left (none before), and the deactivate.user and
+#      reactivate.user audit records exist.
 # Secrets are generated per run, live only in variables and in the kind cluster, and are never printed.
 set -uo pipefail
 : "${KUBECONFIG:?point KUBECONFIG at a disposable kind cluster}"
@@ -358,6 +364,75 @@ setstate mario-rossi Deactivated
 waitFor 60 sh -c '[ "$(kubectl get userlifecycle mario-rossi -o jsonpath={.status.phase})" = Deprovisioned ]' && pass "Deprovisioned again" || fail "phase: $(phase mario-rossi)"
 expect "$(enabled mario.rossi)" "false" "mario's account disabled again"
 expect "$(disabledAt mario-rossi | grep -c 'Z$' | tr -d ' ')" "1" "status.accountDisabledAt recorded again"
+
+
+step "11. A person with a password AND a code app, an online and an offline session: Deactivated, then Active"
+# TOTP (RFC 6238, SHA1, 6 digits, 30 s), the key being the raw bytes of the seed as Keycloak stores them. Keycloak
+# refuses a code reused in its window, so every sign-in gets a code from a window not used before.
+LAST_STEP=0
+totp_code() { # <seed> <time step>
+  local key mac off
+  key=$(printf '%s' "$1" | od -An -tx1 | tr -d ' \n')
+  mac=$(printf "$(printf '%016x' "$2" | sed 's/../\\x&/g')" | openssl dgst -sha1 -mac HMAC -macopt "hexkey:$key" | awk '{print $NF}')
+  off=$(( 16#${mac:39:1} ))
+  printf '%06d' $(( (16#${mac:off*2:8} & 0x7fffffff) % 1000000 ))
+}
+next_otp() { # sets OTP
+  local now st; now=$(date +%s); st=$(( now / 30 ))
+  if (( st <= LAST_STEP )); then sleep $(( (LAST_STEP + 1) * 30 - now + 1 )); st=$(( $(date +%s) / 30 )); fi
+  LAST_STEP=$st; OTP=$(totp_code "$SEED" "$st")
+}
+SEED="$(openssl rand -hex 10)"
+A -X POST "$KC/admin/realms/c4/users" -d "$(jq -nc --arg p "$UPW" --arg seed "$SEED" '{username:"giulia.blu",enabled:true,email:"giulia.blu@example.invalid",emailVerified:true,firstName:"Giulia",lastName:"Blu",credentials:[{type:"password",value:$p,temporary:false},{type:"otp",userLabel:"e2e",secretData:({value:$seed}|tojson),credentialData:({subType:"totp",digits:6,counter:0,period:30,algorithm:"HmacSHA1"}|tojson)}]}')"
+GID="$(A "$KC/admin/realms/c4/users?username=giulia.blu&exact=true" | jq -r '.[0].id')"
+APPID="$(A "$KC/admin/realms/c4/clients?clientId=e2e-app" | jq -r '.[0].id')"
+otp_id() { A "$KC/admin/realms/c4/users/$GID/credentials" | jq -r '[.[] | select(.type=="otp")][0].id // "<none>"'; }
+ngroups() { A "$KC/admin/realms/c4/users/$GID/groups" | jq 'length'; }
+# tokens PASSWORD-ARGS...: the token endpoint's answer (body), the status in $TOKSTATUS
+tokens() { local out; out=$(curl -s -w '\n%{http_code}' "$KC/realms/c4/protocol/openid-connect/token" -d client_id=e2e-app "$@"); TOKSTATUS=${out##*$'\n'}; printf '%s' "${out%$'\n'*}"; }
+signin() { next_otp; tokens -d grant_type=password -d username=giulia.blu --data-urlencode "password=$UPW" -d "totp=$OTP" "$@"; }
+refresh() { tokens -d grant_type=refresh_token --data-urlencode "refresh_token=$1" >/dev/null; echo "$TOKSTATUS"; }
+
+CODEAPP_BEFORE="$(otp_id)"
+[ "$CODEAPP_BEFORE" != "<none>" ] && pass "giulia has a code app credential" || fail "no code app credential was created"
+tokens -d grant_type=password -d username=giulia.blu --data-urlencode "password=$UPW" >/dev/null
+[ "$TOKSTATUS" != 200 ] && pass "the password alone does not sign her in (the code app is required)" || fail "the password alone signed her in: the fixture proves nothing about the code app"
+ONLINE_RT="$(signin | jq -r '.refresh_token // empty')"
+expect "$TOKSTATUS" "200" "giulia signs in with her password and a code (an online session)"
+OFFLINE_RT="$(signin -d scope=offline_access | jq -r '.refresh_token // empty')"
+expect "$TOKSTATUS" "200" "giulia signs in again with scope offline_access (an offline session)"
+[ -n "$ONLINE_RT" ] && [ -n "$OFFLINE_RT" ] && [ "$ONLINE_RT" != "$OFFLINE_RT" ] && pass "two different refresh tokens" || fail "refresh tokens: online '${ONLINE_RT:+set}', offline '${OFFLINE_RT:+set}'"
+expect "$(refresh "$ONLINE_RT")" "200" "the online refresh token works before"
+expect "$(refresh "$OFFLINE_RT")" "200" "the offline refresh token works before"
+expect "$(A "$KC/admin/realms/c4/users/$GID/offline-sessions/$APPID" | jq 'length')" "1" "giulia has one offline session"
+expect "$(ngroups)" "0" "giulia is in no group before"
+
+ul giulia-blu giulia.blu Active | kubectl apply -f - >/dev/null
+waitFor 60 sh -c '[ "$(kubectl get userlifecycle giulia-blu -o jsonpath={.status.phase})" = Active ]' && pass "giulia's UserLifecycle is Active" || fail "giulia phase: $(phase giulia-blu)"
+setstate giulia-blu Deactivated
+waitFor 120 sh -c '[ "$(kubectl get userlifecycle giulia-blu -o jsonpath={.status.sessionsRevocation})" = Revoked ]' \
+  && pass "giulia: sessionsRevocation is Revoked" || fail "giulia sessionsRevocation: '$(kubectl get userlifecycle giulia-blu -o jsonpath='{.status.sessionsRevocation}')'"
+expect "$(phase giulia-blu)" "Deprovisioned" "giulia's UserLifecycle is Deprovisioned"
+expect "$(enabled giulia.blu)" "false" "giulia's account is disabled"
+expect "$(sessions giulia.blu)" "0" "giulia has no online session"
+expect "$(A "$KC/admin/realms/c4/users/$GID/offline-sessions/$APPID" | jq 'length')" "0" "giulia has no offline session"
+[ "$(refresh "$ONLINE_RT")" != 200 ] && pass "the old online refresh token is refused while Deactivated" || fail "the old online refresh token still works"
+[ "$(refresh "$OFFLINE_RT")" != 200 ] && pass "the old offline refresh token is refused while Deactivated" || fail "the old offline refresh token still works"
+
+setstate giulia-blu Active
+waitFor 60 sh -c '[ "$(kubectl get userlifecycle giulia-blu -o jsonpath={.status.phase})" = Active ]' && pass "giulia is Active again" || fail "giulia phase: $(phase giulia-blu)"
+expect "$(enabled giulia.blu)" "true" "giulia's account is enabled again"
+expect "$(otp_id)" "$CODEAPP_BEFORE" "the same code app credential is still there (same id)"
+[ "$(refresh "$ONLINE_RT")" != 200 ] && pass "the old online refresh token stays refused after Active" || fail "the old online refresh token works after Active"
+[ "$(refresh "$OFFLINE_RT")" != 200 ] && pass "the old offline refresh token stays refused after Active" || fail "the old offline refresh token works after Active"
+tokens -d grant_type=password -d username=giulia.blu --data-urlencode "password=$UPW" >/dev/null
+[ "$TOKSTATUS" != 200 ] && pass "after Active the password alone still does not sign her in" || fail "after Active the password alone signs her in"
+signin >/dev/null
+expect "$TOKSTATUS" "200" "the same password with a code from the same app signs her in"
+expect "$(ngroups)" "0" "no group membership is left (none before)"
+for _ in $(seq 1 30); do [ "$(nrec deactivate.user giulia.blu)" -ge 1 ] && [ "$(nrec reactivate.user giulia.blu)" -ge 1 ] && break; sleep 2; done
+expect "$(nrec deactivate.user giulia.blu)" "1" "OTLP: one deactivate.user record for giulia"
+expect "$(nrec reactivate.user giulia.blu)" "1" "OTLP: one reactivate.user record for giulia"
 
 if CTRL_LOGS="$(kubectl -n krateo-system logs deploy/identity-lifecycle-controller --all-containers --tail=-1 2>&1)" && [ -n "$CTRL_LOGS" ]; then
   expect "$(printf '%s\n' "$CTRL_LOGS" | grep -ci forbidden)" "0" "no Forbidden in the controller logs"
