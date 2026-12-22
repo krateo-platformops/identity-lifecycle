@@ -184,8 +184,8 @@ spec:
                 group as a path (/parent/child) to omit them
               rule: self.group.startsWith('/') || (has(self.identityProvider.baseURL)
                 && has(self.identityProvider.clientID) && has(self.identityProvider.clientSecretRef))
-            - message: expectedUserId can neither be added to nor removed from an existing
-                membership
+            - message: expectedUserId can neither be added to nor removed from an
+                existing membership
               rule: has(self.expectedUserId) == has(oldSelf.expectedUserId)
           status:
             description: A GroupMembershipStatus represents the observed membership.

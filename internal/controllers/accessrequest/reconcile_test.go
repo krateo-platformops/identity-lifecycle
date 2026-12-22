@@ -422,6 +422,10 @@ func TestAnExistingGroupMembershipOfAnotherSpecIsAConflict(t *testing.T) {
 	// The same membership already there (a pass that lost its answer): it is used, not made again.
 	same := other.DeepCopy()
 	same.ResourceVersion, same.Spec.Username = "", "ada"
+	// What the pass that lost its answer made: it expects the account the request created, whose id the fake
+	// Keycloak gives first (checked below).
+	const firstUserID = "user-0001-0000-4000-8000-000000000000"
+	same.Spec.ExpectedUserID = firstUserID
 	h2 := newHarness(t, nil, []client.Object{same}, withoutCRM)
 	h2.gmBecomesMember()
 	h2.reconcile()
@@ -429,6 +433,9 @@ func TestAnExistingGroupMembershipOfAnotherSpecIsAConflict(t *testing.T) {
 	h2.reconcile()
 	if cr := h2.get(); cr.Status.Group != DefaultGroup || h2.fk.Calls(idptest.CallActions) != 1 || len(h2.memberships()) != 1 {
 		t.Fatalf("the request's own GroupMembership must be used: %+v, %d GroupMemberships", cr.Status, len(h2.memberships()))
+	}
+	if h2.fk.UserID("ada") != firstUserID {
+		t.Fatalf("the fixture's id is out of date: Keycloak gave %q", h2.fk.UserID("ada"))
 	}
 }
 
