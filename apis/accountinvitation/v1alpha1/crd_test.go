@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -16,6 +18,10 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	celconfig "k8s.io/apiserver/pkg/apis/cel"
 	"sigs.k8s.io/yaml"
+
+	prv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
+
+	"github.com/krateo-platformops/identity-lifecycle/apis/accountinvitation/v1alpha1"
 )
 
 // The AccountInvitation CRD as the apiserver admits it: the generated manifest passes the
@@ -56,7 +62,9 @@ func TestCRDPassesApiserverValidation(t *testing.T) {
 	}
 }
 
-func TestInvitationRules(t *testing.T) {
+// validator returns what the apiserver answers to a create (old nil) or an update: "" when it accepts.
+func validator(t *testing.T) func(n, old map[string]any) string {
+	t.Helper()
 	crd := loadCRD(t)
 	s, err := schema.NewStructural(crd.Spec.Validation.OpenAPIV3Schema)
 	if err != nil {
@@ -67,7 +75,7 @@ func TestInvitationRules(t *testing.T) {
 		t.Fatal(err)
 	}
 	celv := cel.NewValidator(s, true, celconfig.PerCallLimit)
-	run := func(n, o map[string]any) string {
+	return func(n, o map[string]any) string {
 		var old any
 		if o != nil {
 			old = o
@@ -79,6 +87,10 @@ func TestInvitationRules(t *testing.T) {
 		}
 		return errs.ToAggregate().Error()
 	}
+}
+
+func TestInvitationRules(t *testing.T) {
+	run := validator(t)
 	set := func(k string, v any) func(_, spec map[string]any) {
 		return func(_, spec map[string]any) { spec[k] = v }
 	}
@@ -134,5 +146,51 @@ func TestInvitationRules(t *testing.T) {
 				t.Fatalf("want a refusal mentioning %q, got %q", c.want, got)
 			}
 		})
+	}
+}
+
+// The example objects a page is tested with: each is one the apiserver accepts, has no field the kind
+// does not know, and together they show every phase and every reason.
+func TestExamples(t *testing.T) {
+	files, err := filepath.Glob("../../../examples/account-invitation/states/*.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := validator(t)
+	phases, reasons := map[string]bool{}, map[prv1.ConditionReason]bool{}
+	for _, f := range append(files, "../../../examples/account-invitation/invite.yaml") {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		obj := map[string]any{}
+		if err := yaml.Unmarshal(b, &obj); err != nil {
+			t.Fatal(err)
+		}
+		if got := run(obj, nil); got != "" {
+			t.Errorf("%s: %s", filepath.Base(f), got)
+		}
+		inv := v1alpha1.AccountInvitation{}
+		if err := yaml.UnmarshalStrict(b, &inv); err != nil {
+			t.Errorf("%s: %v", filepath.Base(f), err)
+		}
+		ready := inv.GetCondition(prv1.TypeReady)
+		phases[inv.Status.Phase], reasons[ready.Reason] = true, true
+		retried := slices.Contains([]prv1.ConditionReason{v1alpha1.ReasonMailFailed, v1alpha1.ReasonNameCheckUnavailable}, ready.Reason)
+		if retried != (inv.Status.NextAttemptAt != nil) {
+			t.Errorf("%s: a next attempt goes with a step that is tried again, and only with that", filepath.Base(f))
+		}
+	}
+	for _, p := range []string{v1alpha1.PhaseCreating, v1alpha1.PhaseMailSent, v1alpha1.PhaseSignedIn, v1alpha1.PhaseFailed, v1alpha1.PhaseWithdrawn} {
+		if !phases[p] {
+			t.Errorf("no example with phase %s", p)
+		}
+	}
+	for _, r := range []prv1.ConditionReason{v1alpha1.ReasonNotAttributed, v1alpha1.ReasonUsernameTaken, v1alpha1.ReasonInvalidUsername,
+		v1alpha1.ReasonEmailAlreadyUsed, v1alpha1.ReasonGroupNotFound, v1alpha1.ReasonGroupNotAllowed, v1alpha1.ReasonMailFailed,
+		v1alpha1.ReasonNameCheckUnavailable} {
+		if !reasons[r] {
+			t.Errorf("no example with reason %s", r)
+		}
 	}
 }

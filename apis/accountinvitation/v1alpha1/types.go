@@ -8,13 +8,16 @@ import (
 
 // Phases (status.phase), observed.
 const (
-	// PhaseCreating: the account or its group memberships are not complete yet.
+	// PhaseCreating: the account, its group memberships or the mail are not complete yet.
+	// Also while a step is tried again by itself (ReasonMailFailed,
+	// ReasonNameCheckUnavailable, with status.nextAttemptAt).
 	PhaseCreating = "Creating"
 	// PhaseMailSent: the identity provider accepted the mail. Accepted is not delivered.
 	PhaseMailSent = "MailSent"
 	// PhaseSignedIn: the person signed in once. The invitation is finished.
 	PhaseSignedIn = "SignedIn"
-	// PhaseFailed: the invitation needs an administrator; the Ready condition says why.
+	// PhaseFailed: nothing more happens by itself, the invitation needs an administrator;
+	// the Ready condition says why.
 	PhaseFailed = "Failed"
 	// PhaseWithdrawn: deleted before the first sign-in; the account is disabled.
 	PhaseWithdrawn = "Withdrawn"

@@ -1135,7 +1135,7 @@ See [examples/accessrequest.yaml](examples/accessrequest.yaml).
 
 An `AccountInvitation` (`accountinvitations.identity.krateo.io`, namespaced, in `accessRequest.namespace`) names a
 person and the groups they join. The person sets their own password from a mail; no password passes through the object.
-Example: [examples/accountinvitation.yaml](examples/accountinvitation.yaml).
+Example: [examples/account-invitation/invite.yaml](examples/account-invitation/invite.yaml); one object per state, for tests of a page: [examples/account-invitation/states](examples/account-invitation/states).
 
 Off by default. It needs `accessRequest.enabled` (the render fails without it: the namespace, the deciders and the
 Keycloak settings come from there), the CRD from `identity-lifecycle-crds` and Kyverno >= 1.19. While it is off, an
