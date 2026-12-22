@@ -341,12 +341,23 @@ after the first login, and a group may be created by another component.
 | `status.phase`    | Ready                     | Meaning                                                  |
 | ----------------- | ------------------------- | -------------------------------------------------------- |
 | `WaitingForUser`  | False, `UserNotFound`     | no user with this username yet; retried every poll       |
+| `WaitingForUser`  | False, `UserIDMismatch`   | an account holds the username, but not `spec.expectedUserId`; nothing is joined |
 | `WaitingForGroup` | False, `GroupNotFound`    | no group with this path (or bare name) yet; retried every poll |
 | `Pending`         | False, `NotMember`        | the object is created, the KOG has not joined the user yet |
 | `Member`          | True, `Available`         | the user is a direct member of the group                 |
 
 The status follows the object at once (the controller watches the objects it owns), not only at
 the poll.
+
+**`spec.expectedUserId` (optional).** The user is found by name, and a name can later belong to somebody
+else (the account was deleted and the name taken again). With the id set, an account under the name
+with any other id is never joined and never touched: the membership says `UserIDMismatch` (no id in
+the message) and, when it is deleted, nothing is removed from the other account. It is passed on to the
+`KeycloakUserGroupMembership` (keycloak-provider-kog 0.28.0 or later). With an older provider, whose CRD
+would drop the field, the create is refused with an error that says so (checked with a dry run) rather
+than joining by name alone; an object that already exists without the id is an error too (the field is
+immutable there: delete it to have it created again). Immutable once set, and it cannot be added to an
+existing `GroupMembership`. The access request sets it from `status.keycloakUserId`.
 
 ### Upgrading from a release that wrote the membership itself
 

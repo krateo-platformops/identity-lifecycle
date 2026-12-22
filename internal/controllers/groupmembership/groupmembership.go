@@ -251,6 +251,11 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 			return reconciler.ExternalObservation{}, fmt.Errorf("a %s named %s/%s exists and was not created for this GroupMembership; it is left alone",
 				e.opts.KOGKind, cr.Namespace, cr.Name)
 		}
+		if want, have := cr.Spec.ExpectedUserID, expectedUserIDOf(kog); want != have {
+			// The object is immutable: it was created without the id (or with another), by an earlier
+			// release or a provider that does not have the field. It is said, never ignored.
+			return reconciler.ExternalObservation{}, fmt.Errorf("the %s %s/%s does not carry spec.expectedUserId of this GroupMembership (it is immutable there): delete the %s to have it created again with the id", e.opts.KOGKind, cr.Namespace, cr.Name, e.opts.KOGKind)
+		}
 		e.kog = kog
 		cr.Status.GroupPath, _, _ = unstructured.NestedString(kog.Object, "spec", "group")
 		st := readStatus(kog)
@@ -340,6 +345,13 @@ func (e *external) derive(ctx context.Context, cr *groupmembershipv1alpha1.Group
 			fmt.Sprintf("user %q does not exist in realm %q yet (e.g. before the first login); retried every poll", username, realm)))
 		e.excluded.Add(ctx, auditing.ActionReconcile, auditing.ReasonWaiting, 1)
 
+	case strings.HasPrefix(st.reason, reasonMismatchPrefix):
+		// An account holds the name with another id than spec.expectedUserId. No id is in the message.
+		cr.Status.Phase = groupmembershipv1alpha1.PhaseWaitingForUser
+		cr.SetConditions(notReady(groupmembershipv1alpha1.ReasonUserIDMismatch,
+			fmt.Sprintf("the account named %q in realm %q is not the one this membership is for (spec.expectedUserId); nothing is joined", username, realm)))
+		e.excluded.Add(ctx, auditing.ActionReconcile, auditing.ReasonWaiting, 1)
+
 	case strings.HasPrefix(st.reason, reasonGroupPrefix):
 		cr.Status.Phase = groupmembershipv1alpha1.PhaseWaitingForGroup
 		cr.SetConditions(notReady(groupmembershipv1alpha1.ReasonGroupNotFound,
@@ -366,6 +378,14 @@ func (e *external) Create(ctx context.Context, mg resource.Managed) error {
 	}
 
 	kog := buildKOG(cr, e.opts, e.path)
+	if cr.Spec.ExpectedUserID != "" {
+		// A provider whose CRD has no spec.expectedUserId would prune the field and join by name alone: the
+		// guard would be silently gone. A dry-run create shows what the API server keeps, before anything exists.
+		probe := kog.DeepCopy()
+		if err := e.kube.Create(ctx, probe, client.DryRunAll); err == nil && expectedUserIDOf(probe) != cr.Spec.ExpectedUserID {
+			return fmt.Errorf("the installed %s does not have spec.expectedUserId (keycloak-provider-kog 0.28.0 or later has it): not created, so that the membership is never joined by name alone", e.opts.KOGKind)
+		}
+	}
 	if err := e.kube.Create(ctx, kog); err != nil {
 		if kerrors.IsAlreadyExists(err) {
 			return nil // created since Observe: the next observation reads it

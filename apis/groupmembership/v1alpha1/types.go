@@ -45,6 +45,10 @@ const (
 	ReasonUserNotFound  prv1.ConditionReason = "UserNotFound"
 	ReasonGroupNotFound prv1.ConditionReason = "GroupNotFound"
 	ReasonNotMember     prv1.ConditionReason = "NotMember"
+	// ReasonUserIDMismatch: an account holds the username, but not the id in
+	// spec.expectedUserId. Nothing is joined; the phase is WaitingForUser (the
+	// right account has not appeared under the name).
+	ReasonUserIDMismatch prv1.ConditionReason = "UserIDMismatch"
 	// ReasonNotAdmitted: the API server refused the create of the
 	// KeycloakUserGroupMembership; the message carries its answer verbatim.
 	// It is the reason of the Admitted condition (False), a type the
@@ -93,6 +97,7 @@ type GroupMembershipIdentityProvider struct {
 // A GroupMembershipSpec defines a membership of a user in a group of the
 // identity provider (Keycloak).
 // +kubebuilder:validation:XValidation:rule="self.group.startsWith('/') || (has(self.identityProvider.baseURL) && has(self.identityProvider.clientID) && has(self.identityProvider.clientSecretRef))",message="a group given by bare name needs identityProvider.baseURL, clientID and clientSecretRef to be resolved to its path; give the group as a path (/parent/child) to omit them"
+// +kubebuilder:validation:XValidation:rule="has(self.expectedUserId) == has(oldSelf.expectedUserId)",message="expectedUserId can neither be added to nor removed from an existing membership"
 type GroupMembershipSpec struct {
 	// Username: the identity-provider username, matched exactly. The user
 	// may not exist yet: the controller waits for it (phase WaitingForUser).
@@ -118,6 +123,20 @@ type GroupMembershipSpec struct {
 	// IdentityProvider: the realm, and (deprecated, only for a bare-name group)
 	// the admin API connection.
 	IdentityProvider GroupMembershipIdentityProvider `json:"identityProvider"`
+
+	// ExpectedUserID: the identity-provider id of the account this membership is
+	// for. Optional. The user is found by username, and a username can later
+	// belong to somebody else (the account was deleted and the name taken
+	// again): with this set, an account under the username with ANY OTHER id is
+	// never joined and never touched, and the membership says UserIDMismatch.
+	// Passed on to the KeycloakUserGroupMembership (keycloak-provider-kog 0.28.0
+	// or later; an older provider is reported as an error, never ignored).
+	// Immutable once set, and it cannot be added to an existing membership.
+	// +immutable
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="expectedUserId is immutable"
+	ExpectedUserID string `json:"expectedUserId,omitempty"`
 }
 
 // A GroupMembershipStatus represents the observed membership.

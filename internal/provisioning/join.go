@@ -77,9 +77,10 @@ func (s *Steps) Join(ctx context.Context, want *groupmembershipv1alpha1.GroupMem
 }
 
 // SameMembership reports whether a GroupMembership asks for exactly the membership
-// wanted: user, group and realm.
+// wanted: user, group, realm and the id the user must have (empty when none).
 func SameMembership(have, want groupmembershipv1alpha1.GroupMembershipSpec) bool {
-	return have.Username == want.Username && have.Group == want.Group && have.IdentityProvider.Realm == want.IdentityProvider.Realm
+	return have.Username == want.Username && have.Group == want.Group && have.IdentityProvider.Realm == want.IdentityProvider.Realm &&
+		have.ExpectedUserID == want.ExpectedUserID
 }
 
 // NewMembership is a GroupMembership without an ownerReference: the user stays in the

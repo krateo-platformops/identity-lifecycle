@@ -88,6 +88,9 @@ func TestApproveHappyPath(t *testing.T) {
 		gm.Spec.IdentityProvider.Realm != idptest.Realm {
 		t.Fatalf("the GroupMembership asks for the wrong membership: %s/%s %+v", gm.Namespace, gm.Name, gm.Spec)
 	}
+	if gm.Spec.ExpectedUserID != id {
+		t.Fatalf("the GroupMembership must expect the user this request created (%q), got %q", id, gm.Spec.ExpectedUserID)
+	}
 	if len(gm.OwnerReferences) != 0 {
 		t.Fatalf("the GroupMembership must not be owned by the request: %+v", gm.OwnerReferences)
 	}

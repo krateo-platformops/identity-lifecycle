@@ -471,8 +471,12 @@ named "groupmemberships spec.identityProvider.required" $GM_CRD '["properties","
   '["realm"]' '["baseURL","clientID","clientSecretRef","realm"]'
 GM_RULE="self.group.startsWith('/') || (has(self.identityProvider.baseURL) && has(self.identityProvider.clientID) && has(self.identityProvider.clientSecretRef))"
 GM_MSG='a group given by bare name needs identityProvider.baseURL, clientID and clientSecretRef to be resolved to its path; give the group as a path (/parent/child) to omit them'
-named "groupmemberships spec x-kubernetes-validations (the bare-name rule)" $GM_CRD '["properties","spec","x-kubernetes-validations"]' \
-  "$(jq -cn --arg r "$GM_RULE" --arg m "$GM_MSG" '[{message: $m, rule: $r}]')"
+GM_RULE2="has(self.expectedUserId) == has(oldSelf.expectedUserId)"
+GM_MSG2='expectedUserId can neither be added to nor removed from an existing membership'
+named "groupmemberships spec x-kubernetes-validations (the bare-name rule, and expectedUserId fixed once set)" $GM_CRD '["properties","spec","x-kubernetes-validations"]' \
+  "$(jq -cn --arg r "$GM_RULE" --arg m "$GM_MSG" --arg r2 "$GM_RULE2" --arg m2 "$GM_MSG2" '[{message: $m, rule: $r}, {message: $m2, rule: $r2}]')"
+named "groupmemberships spec.expectedUserId" $GM_CRD '["properties","spec","properties","expectedUserId"]' \
+  '{"minLength":1,"type":"string","x-kubernetes-validations":[{"message":"expectedUserId is immutable","rule":"self == oldSelf"}]}'
 named "groupmemberships status.groupPath" $GM_CRD '["properties","status","properties","groupPath"]' '{"type":"string"}'
 jq -S "$NAMED_STRIP | $NODESC" "$CRD_BEFORE" > "$W/crds-before-nodesc.json"
 jq -S --argjson new "$NEW_CRDS" "select(.name as \$n | \$new | index(\$n) | not) | $NAMED_STRIP | $NODESC" "$CRD_AFTER" > "$W/crds-after-nodesc.json"
