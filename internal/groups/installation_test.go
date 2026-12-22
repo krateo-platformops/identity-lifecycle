@@ -3,6 +3,8 @@ package groups
 import (
 	"context"
 	"errors"
+	"log/slog"
+	"strings"
 	"testing"
 
 	rbacv1 "k8s.io/api/rbac/v1"
@@ -153,5 +155,31 @@ func TestDeclaredDiscovery(t *testing.T) {
 	refused(t, r.change("DELETE", "/"+g.ID+"?people=0", ""), 503, CodeUnavailable)
 	if r.prov.byName("/projects") == nil {
 		t.Fatal("deleted")
+	}
+}
+
+// A kind that is not served is said ONCE per kind (and again only when it changes), naming the group and the kind.
+func TestNotServedKindIsWarnedOnce(t *testing.T) {
+	s := runtime.NewScheme()
+	_ = clientgoscheme.AddToScheme(s)
+	_ = groupmembershipv1alpha1.SchemeBuilder.AddToScheme(s)
+	var buf lockedBuf
+	c := &Cluster{
+		Client:   fake.NewClientBuilder().WithScheme(s).WithRESTMapper(meta.NewDefaultRESTMapper(nil)).Build(),
+		KOGGroup: "wrong.example.io", Log: slog.New(slog.NewTextHandler(&buf, nil)),
+	}
+	c.Probe(context.Background())
+	for i := 0; i < 3; i++ {
+		if _, err := c.Declared(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, k := range []string{kogGroupKind, kogSubGroupKind, kogMembershipKind} {
+		if n := strings.Count(buf.String(), "kind="+k); n != 1 {
+			t.Fatalf("%s said %d times:\n%s", k, n, buf.String())
+		}
+	}
+	if !strings.Contains(buf.String(), "group=wrong.example.io") || strings.Count(buf.String(), "level=WARN") != 3 {
+		t.Fatal(buf.String())
 	}
 }

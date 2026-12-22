@@ -142,6 +142,9 @@ func TestRefusedTokensAreRecordedWithTheirTrueActor(t *testing.T) {
 			Act: &jwtutil.Actor{Sub: "helper-agent", Principal: jwtutil.PrincipalAgent}})
 		refused(t, r.do("POST", "", `{"name":"x"}`, tok, testOrigin), 401, CodeNotSignedIn)
 		e := lastEntry(r)
+		if len(e.Actor.Groups) != 0 {
+			t.Fatalf("user.roles of the agent carries the person's groups: %v", e.Actor.Groups)
+		}
 		if e.Phase != PhaseRefused || e.Actor.Username != "helper-agent" || e.Actor.Class != ClassAgent || e.Actor.OnBehalfOf != "alice" || e.Reason != ReasonHumanRequired {
 			t.Fatalf("%+v", e)
 		}
@@ -153,6 +156,21 @@ func TestRefusedTokensAreRecordedWithTheirTrueActor(t *testing.T) {
 		tok := opts(jwtutil.CreateTokenOptions{Username: "some-service", Principal: jwtutil.PrincipalService})
 		refused(t, r.do("POST", "", `{"name":"x"}`, tok, testOrigin), 401, CodeNotSignedIn)
 		if e := lastEntry(r); e.Actor.Username != "some-service" || e.Actor.Class != ClassService || e.Reason != ReasonHumanRequired || e.Actor.OnBehalfOf != "" {
+			t.Fatalf("%+v", e)
+		}
+	})
+	t.Run("a service's ordinary token has no audience: it is not a person's, not step up", func(t *testing.T) {
+		tok := r.iss.token(t, jwtutil.CreateTokenOptions{Username: "some-service", Principal: jwtutil.PrincipalService, Groups: []string{"svc-group"}})
+		refused(t, r.do("POST", "", `{"name":"x"}`, tok, testOrigin), 401, CodeNotSignedIn)
+		if e := lastEntry(r); e.Actor.Username != "some-service" || e.Actor.Class != ClassService || e.Reason != ReasonHumanRequired {
+			t.Fatalf("%+v", e)
+		}
+	})
+	t.Run("a delegated token with another audience is the agent's, not step up", func(t *testing.T) {
+		tok := r.iss.token(t, jwtutil.CreateTokenOptions{Username: "alice", Principal: jwtutil.PrincipalHuman, Audience: []string{"other"},
+			Groups: []string{"/example-admins"}, Act: &jwtutil.Actor{Sub: "helper-agent", Principal: jwtutil.PrincipalAgent}})
+		refused(t, r.do("POST", "", `{"name":"x"}`, tok, testOrigin), 401, CodeNotSignedIn)
+		if e := lastEntry(r); e.Actor.Username != "helper-agent" || e.Reason != ReasonHumanRequired || len(e.Actor.Groups) != 0 {
 			t.Fatalf("%+v", e)
 		}
 	})
@@ -223,7 +241,7 @@ func TestTooManyRequestsLeaveNoRecordAndOneCountedLine(t *testing.T) {
 	for _, l := range strings.Split(buf.String(), "\n") {
 		if strings.Contains(l, "too many requests") {
 			lines++
-			if !strings.Contains(l, "username=alice") || !strings.Contains(l, "refused=20") {
+			if strings.Contains(l, "alice") || !strings.Contains(l, "refused=20") || !strings.Contains(l, "people=1") {
 				t.Fatalf("%s", l)
 			}
 		}
@@ -346,8 +364,8 @@ func TestRefusalRecordsWhoWhenItCanBeLooked(t *testing.T) {
 				t.Fatalf("found: %+v", e)
 			}
 			refused(t, r.change("POST", "/"+g.ID+"/people", `{"username":"nobody"}`), 403, code)
-			if e := lastEntry(r); e.Person != "nobody" || e.PersonID != "" {
-				t.Fatalf("not found: %+v", e)
+			if e := lastEntry(r); e.Person != "" || e.PersonID != "" {
+				t.Fatalf("not found: what was typed is not a fact: %+v", e)
 			}
 			r.prov.fail["FindPerson"] = ErrUnavailable
 			add()

@@ -638,7 +638,7 @@ func (s *Service) addPerson(c *call) (*plan, *Refusal) {
 		ref = reservedRefusal(g.Name, "nobody can be added to it; people can only be taken out")
 	}
 	if ref != nil {
-		s.noteWho(c, ref, func(ctx context.Context) (Person, error) { return s.Provider.FindPerson(ctx, in.Username) }, in.Username)
+		s.noteWho(c, ref, func(ctx context.Context) (Person, error) { return s.Provider.FindPerson(ctx, in.Username) })
 		return nil, ref
 	}
 	p, err := s.Provider.FindPerson(c.ctx, in.Username)
@@ -674,7 +674,7 @@ func (s *Service) removePerson(c *call) (*plan, *Refusal) {
 	}
 	pid := c.r.PathValue("personId")
 	if ref := s.guard(g, wd, "", false); ref != nil {
-		s.noteWho(c, ref, func(ctx context.Context) (Person, error) { return s.Provider.PersonByID(ctx, pid) }, "")
+		s.noteWho(c, ref, func(ctx context.Context) (Person, error) { return s.Provider.PersonByID(ctx, pid) })
 		return nil, ref
 	}
 	if !ValidID(pid) {
@@ -740,9 +740,11 @@ func partly(err error) error {
 // declared, ...), so that the record says who should have been added or taken out: the library requires the person's id
 // on every such refusal that is not one of the early ones (not an administrator, human required, ...). The refusal itself never changes: a person who does not exist, or a
 // provider that does not answer, only leaves the person out of the record.
-func (s *Service) noteWho(c *call, ref *Refusal, find func(context.Context) (Person, error), fallback string) {
-	ref.person = fallback
-	if fallback == "" && !ValidID(c.r.PathValue("personId")) {
+//
+// Only what was found is recorded: a person who does not exist, or a provider that does not answer, leaves the person
+// out of the record (what was typed is not a fact).
+func (s *Service) noteWho(c *call, ref *Refusal, find func(context.Context) (Person, error)) {
+	if id := c.r.PathValue("personId"); id != "" && !ValidID(id) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(c.ctx, 3*time.Second)

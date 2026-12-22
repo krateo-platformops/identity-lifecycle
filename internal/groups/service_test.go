@@ -159,11 +159,17 @@ func TestRefusal_not_signed_in(t *testing.T) {
 	}
 }
 
-func TestRefusal_audience_mismatch_is_recorded(t *testing.T) {
+// A refused READ leaves no audit record (the library has no read action for this service); a refused CHANGE with a
+// person's token that was not made for this service is recorded with the person and the reason step_up_required.
+func TestRefusal_audience_mismatch_is_recorded_for_changes_only(t *testing.T) {
 	r := newRig(t)
-	w := r.do("GET", "", "", r.iss.token(t, jwtutil.CreateTokenOptions{Username: "alice", Audience: []string{"other"}}), "")
-	refused(t, w, 401, CodeNotSignedIn)
-	if len(r.rec.entries) != 1 || r.rec.entries[0].Phase != PhaseRefused || r.rec.entries[0].Actor.Username != "alice" {
+	tok := r.iss.token(t, jwtutil.CreateTokenOptions{Username: "alice", Audience: []string{"other"}, Groups: []string{"/example-admins"}})
+	refused(t, r.do("GET", "", "", tok, ""), 401, CodeNotSignedIn)
+	if len(r.rec.entries) != 0 {
+		t.Fatalf("a refused read was recorded: %+v", r.rec.entries)
+	}
+	refused(t, r.do("POST", "", `{"name":"x"}`, tok, testOrigin), 401, CodeNotSignedIn)
+	if len(r.rec.entries) != 1 || r.rec.entries[0].Phase != PhaseRefused || r.rec.entries[0].Actor.Username != "alice" || r.rec.entries[0].Reason != ReasonStepUpRequired {
 		t.Fatalf("records: %+v", r.rec.entries)
 	}
 }

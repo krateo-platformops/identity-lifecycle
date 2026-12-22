@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"log/slog"
 	"net"
 	"sort"
 	"strings"
+	"sync"
 
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -173,6 +175,41 @@ type Cluster struct {
 	// Realm is the service's realm: an object of another realm is not this realm's (a second realm has its own
 	// groups, declared and not). A KOG object that names no realm counts as this one's.
 	Realm string
+	// Log says, once per kind and whenever it changes, that a kind of keycloak-config-kog is not served (nil: silent).
+	Log *slog.Logger
+
+	mu     sync.Mutex
+	served map[string]bool
+}
+
+// noteKind logs ONE line when a kind is found not served (the first time, and again when it stops being served), and
+// one when it is served again after that. A wrong groupMemberships.kog.group looks exactly like an installation
+// without the KOG, and would switch the protection of declared groups off without a word.
+func (c *Cluster) noteKind(kind string, served bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.served == nil {
+		c.served = map[string]bool{}
+	}
+	was, seen := c.served[kind]
+	c.served[kind] = served
+	if c.Log == nil || (seen && was == served) {
+		return
+	}
+	if !served {
+		c.Log.Warn("groups: a kind of keycloak-config-kog is not served, so nothing is declared by it: check groupMemberships.kog.group if the installation uses the KOG",
+			"group", c.KOGGroup, "kind", kind)
+	} else if seen {
+		c.Log.Info("groups: a kind of keycloak-config-kog is served now", "group", c.KOGGroup, "kind", kind)
+	}
+}
+
+// Probe looks up the three kinds once, at start, so that a kind that is not served is said at once and not at the first
+// delete. It changes nothing and ignores errors (they are the reads' to report).
+func (c *Cluster) Probe(ctx context.Context) {
+	for _, k := range []string{kogGroupKind, kogSubGroupKind, kogMembershipKind} {
+		_, _ = c.listKOG(ctx, k)
+	}
 }
 
 var _ Installation = (*Cluster)(nil)
@@ -214,6 +251,7 @@ func (c *Cluster) listKOG(ctx context.Context, kind string) ([]unstructured.Unst
 	m, err := c.Client.RESTMapper().RESTMapping(schema.GroupKind{Group: c.KOGGroup, Kind: kind})
 	if err != nil {
 		if meta.IsNoMatchError(err) {
+			c.noteKind(kind, false)
 			return nil, nil // keycloak-config-kog does not serve this kind here: it declares nothing
 		}
 		return nil, fmt.Errorf("cannot look up %s: %w", kind, err)
@@ -222,10 +260,12 @@ func (c *Cluster) listKOG(ctx context.Context, kind string) ([]unstructured.Unst
 	l.SetGroupVersionKind(m.GroupVersionKind.GroupVersion().WithKind(kind + "List"))
 	if err := c.Client.List(ctx, l); err != nil {
 		if meta.IsNoMatchError(err) {
+			c.noteKind(kind, false)
 			return nil, nil
 		}
 		return nil, fmt.Errorf("cannot list %s: %w", kind, err)
 	}
+	c.noteKind(kind, true)
 	return l.Items, nil
 }
 

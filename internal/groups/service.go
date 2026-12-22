@@ -51,8 +51,9 @@ type Service struct {
 	reads  *limiter
 	writes *limiter
 
-	rateMu  sync.Mutex
-	refused map[string]*int // refused requests per person in the current window
+	rateMu     sync.Mutex
+	refusedN   int
+	refusedWho map[string]struct{} // refused requests per person in the current window
 }
 
 func (s *Service) init() {
@@ -151,8 +152,9 @@ func (s *Service) refusal(w http.ResponseWriter, r *http.Request, id Identity, a
 		return
 	}
 	// One record, a result with outcome denied and a reason. Only when there is a reason: an input error before
-	// anything was sent (a bad name, an unknown group) leaves no record.
-	if reason := reasonOf(ref); s.Recorder != nil && id.Username != "" && reason != "" {
+	// anything was sent (a bad name, an unknown group) leaves no record. Only for a change: the audit library has no
+	// read action for this service, so a refused READ leaves no record (the counted log line of a 429 is all there is).
+	if reason := reasonOf(ref); s.Recorder != nil && id.Username != "" && reason != "" && action != "" {
 		e := Entry{Actor: id, Action: action, Group: group, Person: ref.person, PersonID: ref.personID, Phase: PhaseRefused,
 			Code: ref.Code, Reason: reason, Status: ref.HTTP(), Method: r.Method, Path: r.URL.Path, RequestID: audit.NewRequestID()}
 		if err := s.Recorder.Record(traced(r), e); err != nil {
@@ -440,28 +442,25 @@ func traced(r *http.Request) context.Context {
 	return propagation.TraceContext{}.Extract(r.Context(), propagation.HeaderCarrier(r.Header))
 }
 
-// countRefused sums the 429s of one person: the first of a window starts it, and when it ends one line says how many.
+// countRefused counts the 429s of the whole service: the first of a window starts it, and when it ends ONE line says
+// how many requests were refused and how many different people asked them. No name: identities belong in audit records.
 func (s *Service) countRefused(user string) {
 	s.rateMu.Lock()
 	defer s.rateMu.Unlock()
-	if s.refused == nil {
-		s.refused = map[string]*int{}
+	if s.refusedWho == nil {
+		s.refusedWho = map[string]struct{}{}
+		win := s.Settings.RateLogWindow
+		if win <= 0 {
+			win = time.Minute
+		}
+		time.AfterFunc(win, func() {
+			s.rateMu.Lock()
+			n, who := s.refusedN, len(s.refusedWho)
+			s.refusedN, s.refusedWho = 0, nil
+			s.rateMu.Unlock()
+			s.Log.Warn("groups: requests refused for too many requests", "refused", n, "people", who, "window", win.String())
+		})
 	}
-	if n := s.refused[user]; n != nil {
-		*n++
-		return
-	}
-	n := 1
-	s.refused[user] = &n
-	win := s.Settings.RateLogWindow
-	if win <= 0 {
-		win = time.Minute
-	}
-	time.AfterFunc(win, func() {
-		s.rateMu.Lock()
-		c := *s.refused[user]
-		delete(s.refused, user)
-		s.rateMu.Unlock()
-		s.Log.Warn("groups: requests refused for too many requests", "username", user, "refused", c, "window", win.String())
-	})
+	s.refusedN++
+	s.refusedWho[user] = struct{}{}
 }

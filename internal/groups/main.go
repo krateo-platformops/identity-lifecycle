@@ -150,6 +150,9 @@ func Main(args []string, build string, providers map[string]ProviderFactory) int
 		logger.Warn("OTEL_ENABLED is off: changes are refused (503) because their audit record cannot be handed over")
 	}
 
+	cluster := &Cluster{Client: kube, KOGGroup: *kogGroup, Realm: *realm, Log: logger}
+	cluster.Probe(context.Background())
+
 	svc := &Service{
 		Settings: Settings{
 			Prefix: *prefix, Origin: *origin, ACR: *acr, EffectiveWithinSeconds: *effective,
@@ -161,7 +164,7 @@ func Main(args []string, build string, providers map[string]ProviderFactory) int
 			Audience: *audience, Issuer: *issuer,
 		},
 		Auth:      SAR{Client: kube},
-		Cluster:   &Cluster{Client: kube, KOGGroup: *kogGroup, Realm: *realm},
+		Cluster:   cluster,
 		Recorder:  rec,
 		Protected: prot,
 		Names:     names,

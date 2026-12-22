@@ -755,6 +755,21 @@ G POST "" "$BARE_EXCH" "$ORIGIN" '{"name":"bare-names"}'; want "a change with ba
 exnote "the refusal full_names_needed"
 G DELETE "/$TG/people/$OWNER" "$BARE_EXCH" "$ORIGIN"; want "taking out with bare names is refused as well" 403 full_names_needed
 
+step "changing a description touches nothing else of the group (attributes, role mappings): an attribute may soon switch on the second factor"
+AG=$(mkgroup attr-group)
+adm PUT "/groups/$AG" "$(jq -nc '{name:"attr-group",attributes:{owner:["example-team"],"krateo.loa":["2"]}}')" >/dev/null
+adm GET "/groups/$AG" | jq -c '.attributes.manual=["set-by-hand"]' > "$W/ag.json"; adm PUT "/groups/$AG" "$(cat "$W/ag.json")" >/dev/null
+adm POST /roles "$(jq -nc '{name:"attr-role",description:"a role of the group"}')" >/dev/null
+adm POST "/groups/$AG/role-mappings/realm" "[$(adm GET /roles/attr-role)]" >/dev/null
+BEFORE=$(adm GET "/groups/$AG"); RBEFORE=$(adm GET "/groups/$AG/role-mappings/realm")
+eq "$(jq -c '.attributes' <<<"$BEFORE")" '{"krateo.loa":["2"],"manual":["set-by-hand"],"owner":["example-team"]}' "the fixture: a group with three attributes"
+eq "$(jq -r '.[0].name' <<<"$RBEFORE")" attr-role "the fixture: a group with a role mapping"
+G PATCH "/$AG" "$EXCH" "$ORIGIN" '{"description":"a new description"}'; eq "$H" 200 "the description is changed"
+AFTER=$(adm GET "/groups/$AG"); RAFTER=$(adm GET "/groups/$AG/role-mappings/realm")
+eq "$(jq -r .description <<<"$AFTER")" "a new description" "the group has the new description"
+eq "$(jq -S 'del(.description)' <<<"$AFTER")" "$(jq -S 'del(.description)' <<<"$BEFORE")" "the whole group is as before, except the description"
+eq "$(jq -S . <<<"$RAFTER")" "$(jq -S . <<<"$RBEFORE")" "the role mappings are as before"
+
 step "no e-mail address anywhere in an answer"
 if grep -q '@example.com' "$W/all-responses.txt"; then fail "an e-mail address in an answer: $(grep -o '.\{60\}@example.com' "$W/all-responses.txt" | head -1)"; else pass "no answer carries an e-mail address"; fi
 
@@ -997,6 +1012,15 @@ BIGID=$(jq -r '[.[]|select(.a["krateo.action"]=="group.delete" and .a["krateo.au
 [ -n "$BIGID" ] && pass "audit: the deletion of 10,000 people has its result with member_count 10000" || fail "audit: no group.delete result with member_count 10000"
 eq "$(jq --arg id "$BIGID" '[.[]|select(.a["krateo.audit.request_id"]==$id and .a["krateo.audit.record_phase"]=="intent")]|length' "$W/records-final.json")" 10001 "audit: that request has 10,001 intents (the group and one membership.leave per person)"
 eq "$(jq --arg id "$BIGID" '[.[]|select(.a["krateo.audit.request_id"]==$id and .a["krateo.audit.record_phase"]=="result")]|length' "$W/records-final.json")" 1 "audit: and ONE result"
+
+step "the log of the service names no person"
+kubectl -n "$NS" logs deploy/identity-lifecycle-groups --all-containers --tail=-1 > "$OUT/groups-log-all.txt" 2>&1 || true
+[ "$(wc -l < "$OUT/groups-log-all.txt" | tr -d ' ')" -gt 20 ] && pass "the log of the service was read ($(wc -l < "$OUT/groups-log-all.txt" | tr -d ' ') lines)" || fail "the log of the service is empty: the check below proves nothing"
+for u in alice bob carol dave erin frank owner-one bulk1 bulk9999; do
+  if grep -qiw -- "$u" "$OUT/groups-log-all.txt"; then fail "the log of the service names $u: $(grep -iw -- "$u" "$OUT/groups-log-all.txt" | head -1 | cut -c1-200)"; else pass "the log of the service does not name $u"; fi
+done
+# a positive control: the same search finds a name where one is: the audit records of the run name alice
+grep -qiw alice "$OUT/action-records.json" && pass "control: the same search finds alice in the audit records" || fail "control: the search does not find alice where she is"
 
 echo
 echo "SUMMARY FAILS=${#FAILS[@]}"

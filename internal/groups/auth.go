@@ -105,6 +105,9 @@ func classOf(p jwtutil.Principal) string {
 func identityOf(claims jwtutil.KrateoClaims) Identity {
 	id := Identity{Username: claims.Username, Groups: slices.Clone(claims.Groups), Class: classOf(claims.Principal)}
 	if claims.Act != nil {
+		// user.roles means the groups of the principal in user.name: here that is the agent, whose groups the token
+		// does not carry. The person's groups are not the agent's.
+		id.Groups = nil
 		id.Username, id.Class = claims.Act.Sub, classOf(claims.Act.Principal)
 		for a := claims.Act; a != nil; a = a.Act {
 			id.Delegation = append(id.Delegation, Link{Class: classOf(a.Principal), Subject: a.Sub})
@@ -136,6 +139,12 @@ func (c JWKSChecker) Check(bearer string, change bool) (Identity, error) {
 			return Identity{}, ErrKeysUnavailable
 		}
 		if errors.Is(err, jwtutil.ErrAudienceMismatch) && claims.Issuer == c.Issuer && claims.Username != "" {
+			// A service's or an agent's token (act set, or a principal that is not a person) ends here too, since an
+			// ordinary service token has no audience: it is not a person's, whatever audience it has. Only a person's
+			// token that was not made for this service is "step up required".
+			if claims.Act != nil || claims.Principal != jwtutil.PrincipalHuman {
+				return identityOf(claims), ErrNotHuman
+			}
 			return identityOf(claims), ErrNotForUs
 		}
 		return Identity{}, ErrTokenInvalid
