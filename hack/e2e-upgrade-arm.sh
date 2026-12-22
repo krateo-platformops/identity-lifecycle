@@ -387,7 +387,11 @@ errs=$(kubectl -n $KS logs deploy/identity-lifecycle-controller 2>/dev/null | gr
 uexpect "$errs" 0 "the new controller logged no error line for the three requests"
 uexpect "$(kcusers upgappr)/$(kcuser upgappr)" "1/$UID_KC" "the Approved request's Keycloak user still exists, the same one"
 CRD_AFTER="$W/crds-after.json"; crd_shapes > "$CRD_AFTER"
-uexpect "$(jq -s 'length' "$CRD_AFTER")" 7 "seven identity.krateo.io CRDs after the upgrade"
+# A kind this tree adds is NAMED here, the same way as the additions to a kind below: it must be the only new one, and no
+# CRD may be gone. The seven of before are then compared one by one.
+NEW_CRDS='["accountinvitations.identity.krateo.io"]'
+uexpect "$(jq -nc --slurpfile b "$CRD_BEFORE" --slurpfile a "$CRD_AFTER" '[$a[].name] - [$b[].name]')" "$NEW_CRDS" "the upgrade adds exactly the named CRDs"
+uexpect "$(jq -nc --slurpfile b "$CRD_BEFORE" --slurpfile a "$CRD_AFTER" '[$b[].name] - [$a[].name]')" "[]" "no CRD is gone after the upgrade"
 # The intended changes of this tree's CRDs since the release under upgrade are additive, and each is NAMED below with its
 # path (from the schema root) and its exact served value. For each, on both sides: the value after the upgrade must be
 # exactly the named one; before the upgrade it must be ABSENT (the release under upgrade predates the addition, the upgrade
@@ -453,6 +457,9 @@ named "accessrequestsubmissions status.nextExpiresAt" $SUBM_CRD '["properties","
 named "accessrequestsubmissions status.nextTokenHash" $SUBM_CRD '["properties","status","properties","nextTokenHash"]' '{"type":"string"}'
 named "accessrequestsubmissions status.supersededHash" $SUBM_CRD '["properties","status","properties","supersededHash"]' '{"type":"string"}'
 named "accessrequestsubmissions status.resends" $SUBM_CRD '["properties","status","properties","resends"]' '{"format":"int32","type":"integer"}'
+# submissions: a refused first confirmation email is retried at a stored time
+named "accessrequestsubmissions status.emailAttempts" $SUBM_CRD '["properties","status","properties","emailAttempts"]' '{"format":"int32","type":"integer"}'
+named "accessrequestsubmissions status.nextEmailAttemptAt" $SUBM_CRD '["properties","status","properties","nextEmailAttemptAt"]' '{"format":"date-time","type":"string"}'
 # groupmemberships: the group is a PATH now and the keycloak KOG writes the membership. The admin-API connection of
 # spec.identityProvider is needed only for a legacy bare-name group (the CEL rule below keeps that requirement for exactly
 # those objects, so no object valid before the upgrade becomes invalid), realm is a non-empty immutable value (it is the
@@ -467,7 +474,8 @@ GM_MSG='a group given by bare name needs identityProvider.baseURL, clientID and 
 named "groupmemberships spec x-kubernetes-validations (the bare-name rule)" $GM_CRD '["properties","spec","x-kubernetes-validations"]' \
   "$(jq -cn --arg r "$GM_RULE" --arg m "$GM_MSG" '[{message: $m, rule: $r}]')"
 named "groupmemberships status.groupPath" $GM_CRD '["properties","status","properties","groupPath"]' '{"type":"string"}'
-jq -S "$NAMED_STRIP | $NODESC" "$CRD_BEFORE" > "$W/crds-before-nodesc.json"; jq -S "$NAMED_STRIP | $NODESC" "$CRD_AFTER" > "$W/crds-after-nodesc.json"
+jq -S "$NAMED_STRIP | $NODESC" "$CRD_BEFORE" > "$W/crds-before-nodesc.json"
+jq -S --argjson new "$NEW_CRDS" "select(.name as \$n | \$new | index(\$n) | not) | $NAMED_STRIP | $NODESC" "$CRD_AFTER" > "$W/crds-after-nodesc.json"
 if diff -u "$W/crds-before-nodesc.json" "$W/crds-after-nodesc.json" > "$W/crds.diff"; then upass "the CRDs' served schemas are identical across the upgrade, bar the named additions (diff empty)"; echo "      CRD DIFF: (empty)"
 else ufail "the CRDs changed across the upgrade"; echo "      CRD DIFF:"; sed 's/^/      /' "$W/crds.diff"; fi
 

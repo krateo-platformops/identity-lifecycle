@@ -13,6 +13,7 @@ import (
 	"encoding/base64"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"mime"
@@ -48,6 +49,8 @@ type fakeSMTP struct {
 	data  string
 	// rejectAuth answers 535 to AUTH.
 	rejectAuth bool
+	// rejectRcpt answers 550 to RCPT TO and repeats the recipient's address in the text, as many servers do.
+	rejectRcpt bool
 	// mechs is the AUTH line after TLS (default XOAUTH2); noStartTLS withholds STARTTLS;
 	// implicit serves TLS from the first byte.
 	mechs      string
@@ -245,7 +248,12 @@ func (f *fakeSMTP) serve(c net.Conn) {
 		case strings.HasPrefix(up, "RCPT TO:"):
 			f.mu.Lock()
 			f.rcpt = line[len("RCPT TO:"):]
+			reject := f.rejectRcpt
 			f.mu.Unlock()
+			if reject {
+				say("550 5.1.1 " + strings.TrimSpace(line[len("RCPT TO:"):]) + " unknown")
+				continue
+			}
 			say("250 ok")
 		case up == "DATA":
 			say("354 go")
@@ -367,6 +375,20 @@ func TestSendFailures(t *testing.T) {
 		}
 		if strings.Contains(err.Error(), "ms-access-token") {
 			t.Fatal("the token reached the error")
+		}
+	})
+	t.Run("recipient refused: the address is not in the error", func(t *testing.T) {
+		smtpd := newFakeSMTP(t, true)
+		smtpd.rejectRcpt = true
+		tok, _ := tokenServer(t, 200)
+		c := New(Config{Host: "localhost", Port: smtpd.port(), Mailbox: "n@example.com", SecretFile: secretFile(t),
+			TokenURL: tok.URL, Scope: testScope, CAFile: trustFile(t, smtpd, tok)})
+		w, err := c.Send(context.Background(), "ada@example.test", "s", Body{Text: "b"})
+		if e, ok := err.(*Error); !ok || e.Stage != "rcpt" || e.Code != 550 || w.Sent {
+			t.Fatalf("got %v %+v", err, w)
+		}
+		if strings.Contains(err.Error(), "ada") || strings.Contains(err.Error(), "example.test") || strings.Contains(fmt.Sprintf("%+v %#v", err, err), "ada@") {
+			t.Fatalf("the recipient's address reached the error: %v", err)
 		}
 	})
 	t.Run("server down", func(t *testing.T) {
