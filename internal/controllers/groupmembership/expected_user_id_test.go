@@ -102,6 +102,7 @@ func TestExistingObjectWithoutTheIDIsAnError(t *testing.T) {
 func TestDeletingWithAnObjectWithoutTheIDWorks(t *testing.T) {
 	cr := newGroupMembership("http://unused")
 	kog := ownedKOG(cr, testGroup) // made without the id
+	_ = unstructured.SetNestedMap(kog.Object, map[string]any{"member": false}, "status") // the KOG has reported once
 	cr.Spec.ExpectedUserID = wantID
 	now := metav1.Now()
 	cr.DeletionTimestamp = &now
