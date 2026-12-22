@@ -508,8 +508,8 @@ func TestSubmissionEmailFailureRetriesWithANewToken(t *testing.T) {
 	if sub.Status.TokenHash == first || sub.Status.TokenHash != hashOf(token) {
 		t.Fatal("the retry sends a new token, and the stored hash is the sent one's")
 	}
-	if !sub.Status.ExpiresAt.Equal(expiry) {
-		t.Fatal("a retry does not extend the expiry")
+	if sub.Status.ExpiresAt.Equal(expiry) || !sub.Status.ExpiresAt.Time.Equal(h.now.Add(DefaultConfirmationTTL).Truncate(time.Second)) {
+		t.Fatalf("the link lives the TTL from the first successful send, as the mail says: %v then %v", expiry, sub.Status.ExpiresAt)
 	}
 }
 
@@ -583,5 +583,17 @@ func TestSubmissionPersistKeepsTheNewerStatus(t *testing.T) {
 	got, _ := h.sub()
 	if got.Status.TokenHash != fresh.Status.TokenHash || got.Status.EmailSentAt == nil || got.Status.Failures != 1 {
 		t.Fatalf("want the newer status plus the change, got %+v", got.Status)
+	}
+}
+
+// A submission whose mail never goes out is deleted the TTL after it was made, and not kept alive by the retries.
+func TestSubmissionWithoutAnyMailExpires(t *testing.T) {
+	h := newSubHarness(t)
+	h.mail.fail = true
+	h.mustReconcile()
+	h.now = h.now.Add(DefaultConfirmationTTL + time.Minute)
+	h.mustReconcile()
+	if _, ok := h.sub(); ok {
+		t.Fatal("never sent, expired: deleted")
 	}
 }

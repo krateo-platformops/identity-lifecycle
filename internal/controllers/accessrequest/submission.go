@@ -392,6 +392,9 @@ func (r *SubmissionReconciler) send(ctx context.Context, sub *accessrequestv1alp
 	if err := r.persist(ctx, sub, func(s *accessrequestv1alpha1.AccessRequestSubmission) {
 		if s.Status.EmailSentAt == nil { // a resend keeps the first send's time (LastResendAt records it)
 			s.Status.EmailSentAt = &at
+			// The mail promises the link lives for the TTL: it counts from the first successful send, not from the
+			// first attempt (a submission whose mail never goes out is deleted at the first attempt's expiry).
+			s.Status.ExpiresAt = &metav1.Time{Time: at.Add(r.opts.TTL)}
 		}
 		s.Status.EmailAttempts, s.Status.NextEmailAttemptAt = 0, nil
 		s.SetConditions(r.condition(s, metav1.ConditionTrue, "Sent", "the confirmation email was accepted for sending"))

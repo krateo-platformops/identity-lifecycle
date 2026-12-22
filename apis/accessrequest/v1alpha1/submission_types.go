@@ -105,7 +105,9 @@ type AccessRequestSubmissionStatus struct {
 	// (a status write, a restart) sends sooner.
 	NextEmailAttemptAt *metav1.Time `json:"nextEmailAttemptAt,omitempty"`
 
-	// ExpiresAt is when the link TokenHash belongs to stops working. A
+	// ExpiresAt is when the link TokenHash belongs to stops working: the TTL
+	// after the first successful send (until then, after the first attempt,
+	// and a submission whose email never goes out is deleted then). A
 	// resend never extends it. The submission is deleted unconfirmed once
 	// every live link (this one and the next) has expired.
 	ExpiresAt *metav1.Time `json:"expiresAt,omitempty"`
