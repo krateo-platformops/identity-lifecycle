@@ -16,13 +16,13 @@ import (
 	"github.com/krateo-platformops/provider-runtime/pkg/meta"
 	"go.opentelemetry.io/otel"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/krateo-platformops/identity-lifecycle/apis/groupmembership/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
+	"github.com/krateo-platformops/identity-lifecycle/internal/provisioning"
 )
 
 // Adoption of the members of the join group.
@@ -256,15 +256,7 @@ func (c *connector) unfinished(gm *v1alpha1.GroupMembership) bool {
 // adoptMember creates the GroupMembership of a member that has none, paused,
 // and finishes the adoption.
 func (c *connector) adoptMember(ctx context.Context, r idp.GroupMemberReader, spec v1alpha1.GroupMembershipSpec) error {
-	gm := &v1alpha1.GroupMembership{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:        adoptName(spec),
-			Namespace:   c.opts.Namespace,
-			Labels:      membershipLabels(spec.Username),
-			Annotations: membershipAnnotations(spec.Username),
-		},
-		Spec: spec,
-	}
+	gm := provisioning.NewMembership(c.opts.Namespace, adoptName(spec), spec)
 	gm.Annotations[AnnotationAdopted] = spec.Group
 	gm.Annotations[meta.AnnotationKeyReconciliationPaused] = "true"
 	if err := c.kube.Create(ctx, gm); err != nil {
@@ -276,7 +268,7 @@ func (c *connector) adoptMember(ctx context.Context, r idp.GroupMemberReader, sp
 		if err := c.reader.Get(ctx, client.ObjectKeyFromObject(gm), gm); err != nil {
 			return fmt.Errorf("cannot read the GroupMembership: %w", err)
 		}
-		if !sameMembership(gm.Spec, spec) {
+		if !provisioning.SameMembership(gm.Spec, spec) {
 			return fmt.Errorf("GroupMembership %s exists with another membership; it is not touched", gm.Name)
 		}
 		if !c.unfinished(gm) {

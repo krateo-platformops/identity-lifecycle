@@ -1,0 +1,219 @@
+# accountInvitation: off by default and without effect; on, its policies, the deciders' rights and
+# the list of groups for the form. What the policies admit is tested in internal/chartpolicy.
+suite: accountInvitation
+templates:
+  - templates/accountinvitation.yaml
+release:
+  name: il
+  namespace: krateo-system
+set:
+  groupMemberships:
+    kog:
+      configurationRef: {name: keycloak-admin, namespace: krateo-system}
+  accessRequest:
+    enabled: true
+    authn: {usernameCheckCRDVerified: true}
+    keycloak: {url: "https://kc.example.com", realm: krateo, issuer: "https://kc.example.com/realms/krateo", clientId: il, clientSecretRef: {name: kc, key: secret}}
+    confirmation: {linkBaseUrl: "https://cmp.example.com/request-access/confirm"}
+    smtp: {mailbox: noreply@example.com, host: smtp.example.com, clientId: app, token: {url: "https://idp.example.com/oauth2/token", scope: smtp.send}}
+tests:
+  - it: renders nothing by default
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: renders nothing while off, whatever the lists say
+    set:
+      accountInvitation: {allowedGroups: [/a], protectedGroups: [b]}
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: is refused without accessRequest
+    set:
+      accountInvitation: {enabled: true}
+      accessRequest: {enabled: false}
+    asserts:
+      - failedTemplate:
+          errorPattern: accountInvitation.enabled needs accessRequest.enabled
+
+  - it: puts every namespaced object into the requests' namespace
+    set:
+      accountInvitation: {enabled: true}
+      accessRequest: {namespace: people}
+    asserts:
+      - hasDocuments:
+          count: 7
+      - equal:
+          path: metadata.namespace
+          value: people
+        documentIndex: 0
+      - equal:
+          path: metadata.namespace
+          value: people
+        documentIndex: 1
+      - equal:
+          path: metadata.namespace
+          value: people
+        documentIndex: 2
+      - equal:
+          path: metadata.namespace
+          value: people
+        documentIndex: 3
+      - equal:
+          path: metadata.namespace
+          value: people
+        documentIndex: 4
+      - equal:
+          path: metadata.namespace
+          value: people
+        documentIndex: 5
+      - equal:
+          path: kind
+          value: ClusterRole
+        documentIndex: 6
+
+  - it: gives the deciders the invitations and the one ConfigMap, nothing on the status
+    set:
+      accountInvitation: {enabled: true}
+    documentSelector:
+      path: kind
+      value: Role
+    asserts:
+      - equal:
+          path: rules
+          value:
+            - apiGroups: ["identity.krateo.io"]
+              resources: ["accountinvitations"]
+              verbs: ["get", "list", "watch", "create", "patch", "update", "delete"]
+            - apiGroups: [""]
+              resources: ["configmaps"]
+              resourceNames: ["identity-lifecycle-invitation-groups"]
+              verbs: ["get"]
+
+  - it: binds exactly the deciders
+    set:
+      accountInvitation: {enabled: true}
+      accessRequest: {deciders: {groups: [admins, leads], users: [carol]}}
+    documentSelector:
+      path: kind
+      value: RoleBinding
+    asserts:
+      - equal:
+          path: subjects
+          value:
+            - {kind: Group, apiGroup: rbac.authorization.k8s.io, name: admins}
+            - {kind: Group, apiGroup: rbac.authorization.k8s.io, name: leads}
+            - {kind: User, apiGroup: rbac.authorization.k8s.io, name: carol}
+
+  - it: grants nobody anything without deciders
+    set:
+      accountInvitation: {enabled: true}
+      accessRequest: {deciders: {groups: [], users: []}}
+    asserts:
+      - hasDocuments:
+          count: 5
+
+  - it: lists the allowed groups for the form, also next to protected ones
+    set:
+      accountInvitation:
+        enabled: true
+        allowedGroups: [/team-a, /team-ab, /org, /org/leadsmen, /team-a]
+        protectedGroups: [/org/leads/, ops]
+    documentSelector:
+      path: kind
+      value: ConfigMap
+    asserts:
+      - equal:
+          path: metadata.name
+          value: identity-lifecycle-invitation-groups
+      - equal:
+          path: data
+          value: {allowedGroups: '["/team-a","/team-ab","/org","/org/leadsmen"]'}
+
+  - it: "fails, naming the group: protected itself"
+    set:
+      accountInvitation: {enabled: true, allowedGroups: [/ok, "/org/leads"], protectedGroups: [/org/leads/, ops]}
+    asserts:
+      - failedTemplate:
+          errorPattern: allowedGroups has /org/leads, which is protected
+
+  - it: "fails, naming the group: below a protected one"
+    set:
+      accountInvitation: {enabled: true, allowedGroups: [/ok, "/org/leads/x"], protectedGroups: [/org/leads/, ops]}
+    asserts:
+      - failedTemplate:
+          errorPattern: allowedGroups has /org/leads/x, which is protected
+
+  - it: "fails, naming the group: the administrators' group in another case"
+    set:
+      accountInvitation: {enabled: true, allowedGroups: [/ok, "/platform/Admins"], protectedGroups: [/org/leads/, ops]}
+    asserts:
+      - failedTemplate:
+          errorPattern: allowedGroups has /platform/Admins, which is protected
+
+  - it: "fails, naming the group: a protected name as a segment"
+    set:
+      accountInvitation: {enabled: true, allowedGroups: [/ok, "/ops/eu"], protectedGroups: [/org/leads/, ops]}
+    asserts:
+      - failedTemplate:
+          errorPattern: allowedGroups has /ops/eu, which is protected
+
+  - it: "fails, naming the group: a protected name after an escaped slash"
+    set:
+      accountInvitation: {enabled: true, allowedGroups: [/ok, "/x~/ops"], protectedGroups: [/org/leads/, ops]}
+    asserts:
+      - failedTemplate:
+          errorPattern: allowedGroups has /x~/ops, which is protected
+
+  - it: renders an empty list, not null, without allowed groups
+    set:
+      accountInvitation: {enabled: true}
+    documentSelector:
+      path: kind
+      value: ConfigMap
+    asserts:
+      - equal:
+          path: data.allowedGroups
+          value: "[]"
+
+  - it: tells paths from names by the slash in front
+    set:
+      accountInvitation: {enabled: true}
+      accessRequest: {deciders: {groups: [/platform/admins, admins, org/leads]}}
+    # the one policy that matches UPDATE
+    documentSelector:
+      path: spec.matchConstraints.resourceRules[0].operations[1]
+      value: UPDATE
+    asserts:
+      - contains:
+          path: spec.variables
+          content: {name: protectedPaths, expression: '["platform/admins"]'}
+      - contains:
+          path: spec.variables
+          content: {name: protectedNames, expression: '["admins","org/leads"]'}
+
+  - it: names the controller by its real ServiceAccount
+    set:
+      accountInvitation: {enabled: true}
+      serviceAccount: {name: custom}
+    # the one policy that matches UPDATE
+    documentSelector:
+      path: spec.matchConstraints.resourceRules[0].operations[1]
+      value: UPDATE
+    asserts:
+      - contains:
+          path: spec.variables
+          content: {name: isController, expression: "request.userInfo.username == 'system:serviceaccount:krateo-system:custom'"}
+
+  - it: refuses an unknown key
+    set:
+      accountInvitation: {enabled: true, allowedGroup: /a}
+    asserts:
+      - failedTemplate: {}
+
+  - it: refuses an allowed group that is no full path
+    set:
+      accountInvitation: {enabled: true, allowedGroups: [team-a]}
+    asserts:
+      - failedTemplate: {}

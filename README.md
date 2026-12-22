@@ -440,7 +440,10 @@ is filed before the requester's email address is confirmed:
    `consentNewsletter` (optional).
 2. The controller emails a one-time link to the address: `<confirmation.linkBaseUrl>#s=<submission>&t=<token>`,
    a 256-bit token in the URL **fragment** (it reaches no server, access log or Referer). Only the
-   token's SHA-256 is stored (`status.tokenHash`); the link expires after `confirmation.ttl` (24h).
+   token's SHA-256 is stored (`status.tokenHash`); the link expires after `confirmation.ttl` (24h) counted from the
+   first **successful** send, as the mail says. If the mail server refuses, the send is retried with a stored, doubling delay
+   (`status.emailAttempts`, `status.nextEmailAttemptAt`: 30 s up to 10 min), whatever wakes the controller; a submission whose
+   mail never goes out is deleted `confirmation.ttl` after it was made.
 3. On that page the requester **chooses a username**. The page checks a name
    (`POST /request-access/api/v1/username-checks`) and submits the chosen one
    (`POST /request-access/api/v1/confirmations`), both with `{submission, token, username}`:
@@ -682,6 +685,15 @@ ones before it):
    adopts it without a second create. Any other user holding the name is a `Conflict`. The
    realm's user profile must declare the attribute, admin-only (krateo-keycloak-realm 0.3.0
    does); a realm that drops it never adopts.
+   **Reserving the name (opt-in, off by default).** With `accessRequest.authn.usernameReserve.enabled`
+   the client can also call authn's `POST /usernames/reserve` and `/usernames/release` (authn >= 0.82.0, and
+   authn-crds from authn's main so the mapping serves `spec.usernameReserve`, which the chart then sets;
+   `crdVerified: true` asserts it where there is no cluster to look in). Every answer is one of four
+   classes: go on (reserved, released, still in use, or reserving off), try again soon (authn undecided),
+   an operator must act (the mapping lacks the opt-in, or the credentials), or final (the name cannot be used).
+   With it on, "this user signed in" is taken from the check's `signedIn` field (a reserved name gives
+   `claimedBy: you` too): only `signedIn: true` counts, and an authn that does not send the field
+   counts as not signed in (one log line says so). Off, nothing is sent and the check reads as before.
 2. **The Keycloak user**: `POST /admin/realms/{realm}/users`, enabled, with the email not
    verified and no credential; `status.keycloakUserId` is the id of Keycloak's `201`. A `409`
    (taken in between) is a `Conflict`. Then a `GroupMembership` for the user and `accessRequest.group` (`/tenants`) is created, labelled
@@ -1126,6 +1138,77 @@ user, sends nothing, and frees the address to file again. See
 reason, the Conflict retry and deletion.
 
 See [examples/accessrequest.yaml](examples/accessrequest.yaml).
+
+## Invitations (an administrator invites a person)
+
+> **The controller for this kind is not in this release.** With `accountInvitation.enabled` an invitation is
+> admitted or refused by the rules below, and then nothing happens: it stays without a status. No account is
+> created and no mail is sent.
+
+An `AccountInvitation` (`accountinvitations.identity.krateo.io`, namespaced, in `accessRequest.namespace`) names a
+person and the groups they join. The person sets their own password from a mail; no password passes through the object.
+Example: [examples/account-invitation/invite.yaml](examples/account-invitation/invite.yaml); one object per state, for tests of a page: [examples/account-invitation/states](examples/account-invitation/states).
+
+Off by default. It needs `accessRequest.enabled` (the render fails without it: the namespace, the deciders and the
+Keycloak settings come from there), the CRD from `identity-lifecycle-crds` and Kyverno >= 1.19. While it is off, an
+upgrade changes nothing except that the CRD is installed.
+
+```yaml
+accountInvitation:
+  enabled: true                           # needs accessRequest.enabled and Kyverno >= 1.19
+  allowedGroups: [/team-a, /platform]     # and every group below them; empty: no group at all
+  protectedGroups: [/team-a/leads, ops]   # never, in addition to the administrators' groups
+```
+
+### The object
+
+- `metadata.name` is `spec.username`. The API server therefore keeps two invitations from asking for one username, also
+  when they are created at the same moment. After a withdrawal the name is free again.
+- The whole `spec` is immutable. A wrong invitation is deleted and created again.
+- `email` is in lower case. A second open invitation for the same address is refused (`EmailAlreadyUsed`, naming the open
+  one, never the address); open means before the first sign-in, a failed one included. Two created at the same moment can
+  both pass, so the controller has to check again.
+- `groups` are full paths, at most 20.
+
+### Who may do what
+
+| who | may |
+|---|---|
+| `accessRequest.deciders` | create, read and delete invitations; set `access.krateo.io/resend`; read the ConfigMap `identity-lifecycle-invitation-groups` |
+| the controller | finalizers, labels, annotations; never the stamp, and it never creates an invitation |
+| a ServiceAccount | delete, if RBAC allows it (the namespace controller and the garbage collector must be able to) |
+
+A Kyverno policy enforces this whatever RBAC grants, for cluster administrators too. It stamps
+`access.krateo.io/invited-by` with the user who creates the invitation, overwriting what the object says; the stamp
+never changes. **Only the controller changes finalizers:** removing its finalizer would skip the withdrawal and leave the
+account enabled.
+
+To ask for the mail again: `kubectl -n $NS annotate accountinvitation <name> access.krateo.io/resend="$(date +%s)" --overwrite`.
+
+### Which groups
+
+A group must be in `allowedGroups` or below one of them, compared segment by segment: `/team-a` covers `/team-a/x`, not
+`/team-ab`. A protected group is refused even then:
+
+- `accessRequest.deciders.groups` are always protected. Those are names from a token, so `admins` protects **every** path
+  with a segment `admins`, wherever the group is in the realm.
+- An entry of `protectedGroups` with a slash (`/team-a/leads`) protects that group and everything below it, because a
+  Keycloak subgroup inherits the roles of its parents. An entry without one works like `admins` above.
+- Protected groups are compared without regard to case. Keycloak may write a slash inside a group's name as `~/`; for
+  protection it counts as a slash, so `/x~/admins` is refused as well.
+- A group on both lists fails the render, naming it.
+
+The chart knows only the administrators' groups. If another group carries administrative roles in Keycloak or in the
+cluster, add it to `protectedGroups` or keep it out of `allowedGroups`.
+
+The ConfigMap `identity-lifecycle-invitation-groups` (key `allowedGroups`, a JSON list) is for a form that offers the
+groups. It doesn't show protected groups *below* an allowed one; the policy decides.
+
+### A second factor
+
+The step-up gate on creating and deleting invitations is not in this chart but in the installation's list of protected
+actions (`componentValues.gatedActions.actions` of the installer). `hack/e2e-gated-actions.sh` has the entry and tests it
+(`installer-invite.yaml`). It must exempt service accounts, or a namespace with an invitation in it can never be deleted.
 
 ## Never-enabled agent registrations (report only)
 

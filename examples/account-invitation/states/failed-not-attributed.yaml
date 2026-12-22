@@ -1,0 +1,22 @@
+# The admission policy did not see this object (no access.krateo.io/invited-by). Nothing is done for it.
+apiVersion: identity.krateo.io/v1alpha1
+kind: AccountInvitation
+metadata:
+  name: ada
+  namespace: krateo-access-requests
+  creationTimestamp: "2026-12-22T09:00:00Z"
+spec:
+  username: ada
+  email: ada@example.com
+  firstName: Ada
+  lastName: Example
+  groups:
+    - /team-a
+status:
+  phase: Failed
+  conditions:
+    - type: Ready
+      status: "False"
+      reason: NotAttributed
+      message: the invitation does not say who invited; nothing was done
+      lastTransitionTime: "2026-12-22T09:00:02Z"

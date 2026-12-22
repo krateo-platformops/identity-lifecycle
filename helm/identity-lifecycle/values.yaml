@@ -206,6 +206,15 @@ accessRequest:
     url: http://authn-internal.krateo-system.svc:8090
     namespace: krateo-system
     usernameCheckCRDVerified: false
+    # Reserve a name for an account before its first sign-in (authn's POST /usernames/reserve and /release;
+    # needs authn >= 0.82.0 AND authn-crds from authn's main: the mapping's spec.usernameReserve, which this chart
+    # then sets). OFF by default: nothing is reserved and everything works as before. With it on, "has signed in"
+    # is taken from the check's signedIn field, so authn's check must have that field (>= 0.82.0): without it
+    # no one counts as signed in. In production keep it off until authn names the version that writes the values
+    # of audit v0.27.0. crdVerified: true asserts the CRD where there is no cluster to look in (helm template, CI).
+    usernameReserve:
+      enabled: false
+      crdVerified: false
     # authn's internal listener over HTTPS (authn >= 0.49.0 with internal.tls): set url to
     # https://... and name the ConfigMap key holding the CA that signs authn's certificate, e.g. the
     # one a trust-manager Bundle publishes into this namespace. The controller trusts exactly that CA
@@ -503,6 +512,26 @@ accessRequest:
       limits:
         cpu: 200m
         memory: 64Mi
+
+# AccountInvitation: an administrator invites a person with one object in accessRequest.namespace;
+# the person sets their own password from a mail. OFF by default. Needs accessRequest.enabled
+# (namespace, deciders and Keycloak settings come from there; the render fails without it), the
+# AccountInvitation CRD from identity-lifecycle-crds and Kyverno >= 1.19 (policies.kyverno.io/v1).
+# THE CONTROLLER THAT ACTS ON AN INVITATION IS NOT IN THIS RELEASE: with the feature on, invitations
+# are admitted and refused by the rules below, and then stay without a status.
+# accessRequest.deciders may create, read, resend and delete invitations; a ServiceAccount never creates one.
+accountInvitation:
+  enabled: false
+  # The groups a person may be invited into, as full paths in the realm ("/org-a"). A group covers
+  # the ones below it. Empty: an invitation carries no group. A group that is also protected fails the
+  # render. The chart also renders this list as the ConfigMap <name>-invitation-groups for the form.
+  allowedGroups: []
+  # Groups nobody is ever invited into, also below an allowed one, IN ADDITION to
+  # accessRequest.deciders.groups, which are always protected. "/platform/ops" protects that group and
+  # everything below it (a Keycloak subgroup inherits the roles of its parents); "ops" protects every
+  # path with a segment of that name. Compared without regard to case; "~/" (Keycloak's way of writing
+  # a slash inside a name) counts as a slash.
+  protectedGroups: []
 
 # The groups service (`identity-lifecycle groups`): the identity provider's own groups, listed and changed
 # live behind one HTTP route. There is no object per group in Kubernetes and no copy of a group. Its own
