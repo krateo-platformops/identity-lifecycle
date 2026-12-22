@@ -88,6 +88,9 @@ func TestApproveHappyPath(t *testing.T) {
 		gm.Spec.IdentityProvider.Realm != idptest.Realm {
 		t.Fatalf("the GroupMembership asks for the wrong membership: %s/%s %+v", gm.Namespace, gm.Name, gm.Spec)
 	}
+	if gm.Spec.ExpectedUserID != id {
+		t.Fatalf("the GroupMembership must expect the user this request created (%q), got %q", id, gm.Spec.ExpectedUserID)
+	}
 	if len(gm.OwnerReferences) != 0 {
 		t.Fatalf("the GroupMembership must not be owned by the request: %+v", gm.OwnerReferences)
 	}
@@ -419,6 +422,7 @@ func TestAnExistingGroupMembershipOfAnotherSpecIsAConflict(t *testing.T) {
 	// The same membership already there (a pass that lost its answer): it is used, not made again.
 	same := other.DeepCopy()
 	same.ResourceVersion, same.Spec.Username = "", "ada"
+	// An object from the last release has no expected id: it is the request's own, as it was before the field.
 	h2 := newHarness(t, nil, []client.Object{same}, withoutCRM)
 	h2.gmBecomesMember()
 	h2.reconcile()
@@ -426,6 +430,16 @@ func TestAnExistingGroupMembershipOfAnotherSpecIsAConflict(t *testing.T) {
 	h2.reconcile()
 	if cr := h2.get(); cr.Status.Group != DefaultGroup || h2.fk.Calls(idptest.CallActions) != 1 || len(h2.memberships()) != 1 {
 		t.Fatalf("the request's own GroupMembership must be used: %+v, %d GroupMemberships", cr.Status, len(h2.memberships()))
+	}
+	// A request's GroupMembership that expects ANOTHER account is not this request's: a conflict, never used.
+	other2 := same.DeepCopy()
+	other2.Spec.ExpectedUserID = "someone-elses-id"
+	h3 := newHarness(t, nil, []client.Object{other2}, withoutCRM)
+	h3.reconcile()
+	h3.decide(accessrequestv1alpha1.DecisionApproved, true)
+	h3.reconcile()
+	if c := h3.get().GetCondition(commonv1.TypeReady); c.Reason != accessrequestv1alpha1.ReasonGroupMembershipConflict {
+		t.Fatalf("a GroupMembership expecting another account must conflict: %+v", c)
 	}
 }
 
