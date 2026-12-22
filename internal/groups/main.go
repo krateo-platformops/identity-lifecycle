@@ -61,7 +61,7 @@ func Main(args []string, build string, providers map[string]ProviderFactory) int
 	secretFile := fs.String("idp-client-secret-file", env.String(envPrefix+"IDP_CLIENT_SECRET_FILE", ""), "File holding the client's secret.")
 	insecure := fs.Bool("idp-insecure", env.Bool(envPrefix+"IDP_INSECURE", false), "Skip TLS verification of the identity provider (tests only).")
 	kogGroup := fs.String("kog-group", env.String(envPrefix+"KOG_GROUP", "keycloak.ogen.krateo.io"), "API group of keycloak-config-kog's kinds.")
-	kogVersion := fs.String("kog-version", env.String(envPrefix+"KOG_VERSION", "v1alpha1"), "API version of keycloak-config-kog's kinds.")
+	kogVersion := fs.String("kog-version", env.String(envPrefix+"KOG_VERSION", "v1"), "API version of keycloak-config-kog's kinds.")
 	debug := fs.Bool("debug", env.Bool(envPrefix+"DEBUG", false), "Debug logging.")
 	if err := fs.Parse(args); err != nil {
 		return 2

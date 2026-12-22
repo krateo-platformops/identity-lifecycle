@@ -2,7 +2,15 @@
 
 `identity-lifecycle groups` is a small HTTP service for the identity provider's own groups: list them, read one, change a description, create and delete groups, add and remove people. There is no object per group in Kubernetes and no copy of a group anywhere: every answer is read live from the provider.
 
-Stage 1 (this change) is the code; the chart, values, route and network policy follow. Until then the service is started by hand.
+It is off by default. The chart renders it from the `groups` values block (`helm/identity-lifecycle/templates/groups.yaml`): its own Deployment, ServiceAccount, ClusterRole, Services, NetworkPolicy and, where the chart routes, an HTTPRoute. It shares nothing with the controller.
+
+## Chart
+
+`groups.enabled: true` needs `provider`, `allowedOrigin`, the Keycloak client (`keycloak.url`, `realm`, `clientId`, `clientSecretRef`) and the audit plane (`extraEnv` `OTEL_ENABLED` and an OTLP endpoint): the render fails without them. The client's secret is a Secret in the release namespace, mounted, never read through the API. `protected` lists the groups nobody changes here. `token.audience` must be listed in authn's `audienceExchange.audiences`, and `effectiveWithinSeconds` should equal authn's token lifetime.
+
+The ClusterRole holds only: `create` on `subjectaccessreviews`; `list` on `rolebindings` and `clusterrolebindings`; `list` and `delete` on `groupmemberships`; `list` on the keycloak-config-kog group, subgroup and membership kinds. The NetworkPolicy admits only the route's Gateway pods (`route.parentRef`) and `networkPolicy.extraFrom` on the http port.
+
+The rights people need are RBAC on `identity.krateo.io`, resources `groups` and `groups/people` (verbs `get`, `list`, `create`, `update`, `delete`); no object stands behind them.
 
 ## Who may call
 

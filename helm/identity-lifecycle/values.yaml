@@ -503,3 +503,75 @@ accessRequest:
       limits:
         cpu: 200m
         memory: 64Mi
+
+# The groups service (`identity-lifecycle groups`): the identity provider's own groups, listed and changed
+# live behind one HTTP route. There is no object per group in Kubernetes and no copy of a group. Its own
+# Deployment, ServiceAccount, Service and NetworkPolicy: it shares nothing with the controller, and its
+# rights (see the ClusterRole it renders) are its own. OFF by default.
+groups:
+  enabled: false
+  # keycloak: Keycloak's admin API only. (scim, for any other provider, follows.)
+  provider: ""
+  replicas: 1
+  serviceAccountName: identity-lifecycle-groups
+  # The route. Without a prefix nothing is routed.
+  prefix: /identity/v1/groups
+  # The portal's address (scheme and host): a change must carry exactly it as its Origin header.
+  allowedOrigin: ""
+  # Groups nobody changes here, each with everything below it (by whole path segment): /admins covers
+  # /admins and /admins/x, not /adminsx. Full paths, with the leading slash.
+  protected: []
+  # Rule for the last part of a group name. Empty: ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$
+  nameRule: ""
+  # How long a change may take to reach a person's token: authn's token lifetime, in seconds.
+  effectiveWithinSeconds: 86400
+  token:
+    # The iss claim of authn's tokens.
+    issuer: krateo.io
+    # This service's name in a token's aud: a change takes only a token authn's /exchange made for it
+    # (authn audienceExchange.audiences must list it).
+    audience: krateo-groups
+    # authn's JWKS. Empty: http://authn.<release namespace>.svc.cluster.local:8082/.well-known/jwks.json
+    jwksUrl: ""
+  secondFactor:
+    # The group authn adds to a token after a second factor, and the assurance level the step-up asks for.
+    group: krateo:loa:2
+    acr: gold
+  limits:
+    # Per person.
+    readsPerMinute: 600
+    changesPerMinute: 30
+    # A count of people that takes longer is left out of the answer.
+    countTimeout: 3s
+  # The Keycloak client of this service: roles manage-users and view-identity-providers of realm-management,
+  # and the default client scope kc-admin-api. Its secret is a Secret in the release namespace, MOUNTED.
+  keycloak:
+    url: ""
+    realm: ""
+    clientId: ""
+    clientSecretRef:
+      name: ""
+      key: ""
+    insecure: false
+  # The route on the frontend's hostname (PathPrefix = prefix, no rewrite), for a host-mode gateway. Off by
+  # default: where the installer routes by path it renders nothing. parentRef names the Gateway that fronts
+  # the service in BOTH modes: the route's parent, and the NetworkPolicy's peer.
+  route:
+    enabled: false
+    hostname: ""
+    parentRef:
+      name: krateo-gateway
+      namespace: krateo-system
+      sectionName: ""
+  # Ingress to the pods: only the Gateway data-plane pods of route.parentRef, on the http port; extraFrom adds
+  # peers (a NetworkPolicyPeer list). The metrics port is not opened.
+  networkPolicy:
+    enabled: true
+    extraFrom: []
+  resources:
+    requests:
+      cpu: 20m
+      memory: 32Mi
+    limits:
+      cpu: 200m
+      memory: 128Mi

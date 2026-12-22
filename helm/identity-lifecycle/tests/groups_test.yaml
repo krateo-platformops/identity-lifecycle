@@ -1,0 +1,283 @@
+# The groups service: off by default; its own ServiceAccount and ClusterRole (the rights of the one
+# thing it does); ingress only from the route's gateway; the audit plane required.
+suite: groups service
+templates:
+  - templates/groups.yaml
+release:
+  name: il
+  namespace: krateo-system
+set:
+  groupMemberships:
+    kog:
+      configurationRef:
+        name: keycloak-admin
+        namespace: krateo-system
+  extraEnv:
+    - name: OTEL_ENABLED
+      value: "true"
+    - name: OTEL_EXPORTER_OTLP_ENDPOINT
+      value: http://otel.example.com:4318
+  groups:
+    enabled: true
+    provider: keycloak
+    allowedOrigin: https://portal.example.com
+    protected:
+      - /admins
+      - /devs
+    keycloak:
+      url: https://kc.example.com
+      realm: example
+      clientId: groups
+      clientSecretRef:
+        name: groups-idp
+        key: secret
+    route:
+      enabled: true
+      hostname: krateo.example.com
+      parentRef:
+        name: gw
+        namespace: gw-system
+tests:
+  - it: renders nothing by default
+    set:
+      groups:
+        enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: renders a ServiceAccount, ClusterRole, binding, Deployment, two Services, a NetworkPolicy and a route
+    asserts:
+      - hasDocuments:
+          count: 8
+      - containsDocument:
+          kind: ServiceAccount
+          apiVersion: v1
+          name: identity-lifecycle-groups
+          namespace: krateo-system
+        documentIndex: 0
+      - containsDocument:
+          kind: ClusterRole
+          apiVersion: rbac.authorization.k8s.io/v1
+          name: identity-lifecycle-groups
+        documentIndex: 1
+      - containsDocument:
+          kind: HTTPRoute
+          apiVersion: gateway.networking.k8s.io/v1
+          name: identity-lifecycle-groups
+          namespace: krateo-system
+        documentIndex: 7
+
+  - it: holds exactly the rights it uses, and no Secret, no create of a group object
+    documentIndex: 1
+    asserts:
+      - equal:
+          path: rules
+          value:
+            - apiGroups: ["authorization.k8s.io"]
+              resources: ["subjectaccessreviews"]
+              verbs: ["create"]
+            - apiGroups: ["rbac.authorization.k8s.io"]
+              resources: ["rolebindings", "clusterrolebindings"]
+              verbs: ["list"]
+            - apiGroups: ["identity.krateo.io"]
+              resources: ["groupmemberships"]
+              verbs: ["list", "delete"]
+            - apiGroups: ["keycloak.ogen.krateo.io"]
+              resources: ["keycloakgroups", "keycloaksubgroups", "keycloakusergroupmemberships"]
+              verbs: ["list"]
+
+  - it: runs as its own ServiceAccount, with the audit actor from the downward API
+    documentIndex: 3
+    asserts:
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: identity-lifecycle-groups
+      - equal:
+          path: spec.template.spec.containers[0].args
+          value: ["groups"]
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: POD_SERVICE_ACCOUNT
+            valueFrom:
+              fieldRef:
+                fieldPath: spec.serviceAccountName
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_GROUPS_PROTECTED
+            value: /admins,/devs
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_GROUPS_TOKEN_JWKS_URL
+            value: http://authn.krateo-system.svc.cluster.local:8082/.well-known/jwks.json
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_GROUPS_SECOND_FACTOR_GROUP
+            value: krateo:loa:2
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_GROUPS_KOG_VERSION
+            value: v1
+      - equal:
+          path: spec.template.spec.volumes[0].secret.secretName
+          value: groups-idp
+
+  - it: the JWKS address can be set
+    set:
+      groups:
+        token:
+          jwksUrl: http://authn.other.svc:8082/.well-known/jwks.json
+    documentIndex: 3
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_GROUPS_TOKEN_JWKS_URL
+            value: http://authn.other.svc:8082/.well-known/jwks.json
+
+  - it: admits only the route's gateway pods on the http port
+    documentIndex: 6
+    asserts:
+      - containsDocument:
+          kind: NetworkPolicy
+          apiVersion: networking.k8s.io/v1
+          name: identity-lifecycle-groups
+          namespace: krateo-system
+      - equal:
+          path: spec.ingress[0].from
+          value:
+            - namespaceSelector:
+                matchLabels:
+                  kubernetes.io/metadata.name: gw-system
+              podSelector:
+                matchLabels:
+                  gateway.networking.k8s.io/gateway-name: gw
+      - equal:
+          path: spec.ingress[0].ports[0].port
+          value: http
+
+  - it: routes the prefix with no rewrite
+    documentIndex: 7
+    asserts:
+      - equal:
+          path: spec.rules[0].matches[0].path
+          value:
+            type: PathPrefix
+            value: /identity/v1/groups
+      - equal:
+          path: spec.hostnames[0]
+          value: krateo.example.com
+      - notExists:
+          path: spec.rules[0].filters
+
+  - it: no route renders no HTTPRoute
+    set:
+      groups:
+        route:
+          enabled: false
+    asserts:
+      - hasDocuments:
+          count: 7
+
+  - it: refuses to render without a provider
+    set:
+      groups:
+        provider: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: groups.provider is required
+
+  - it: refuses to render without the portal's origin
+    set:
+      groups:
+        allowedOrigin: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: groups.allowedOrigin is required
+
+  - it: refuses to render without the Keycloak client
+    set:
+      groups:
+        keycloak:
+          clientSecretRef:
+            name: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: groups.keycloak.url, realm, clientId
+
+  - it: refuses to render with the audit plane off
+    set:
+      extraEnv: []
+    asserts:
+      - failedTemplate:
+          errorPattern: groups.enabled needs the audit plane
+
+  - it: refuses an extraEnv that names the audit actor
+    set:
+      extraEnv:
+        - name: OTEL_ENABLED
+          value: "true"
+        - name: OTEL_EXPORTER_OTLP_ENDPOINT
+          value: http://otel.example.com:4318
+        - name: POD_SERVICE_ACCOUNT
+          value: x
+    asserts:
+      - failedTemplate:
+          errorPattern: extraEnv may not set POD_SERVICE_ACCOUNT
+
+  - it: refuses a NetworkPolicy with no peer
+    set:
+      groups:
+        route:
+          parentRef:
+            name: ""
+            namespace: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: groups.networkPolicy.enabled needs a peer
+
+  - it: the schema refuses an unknown key
+    set:
+      groups:
+        surprise: true
+    asserts:
+      - failedTemplate:
+          errorPattern: surprise
+
+  - it: the schema refuses a prefix that is not a path, and a protected entry with no slash
+    set:
+      groups:
+        prefix: identity/v1/groups
+    asserts:
+      - failedTemplate:
+          errorPattern: prefix
+
+  - it: the schema refuses a protected entry that is not a full path
+    set:
+      groups:
+        protected:
+          - admins
+    asserts:
+      - failedTemplate:
+          errorPattern: protected
+
+  - it: the schema refuses an origin that is not an address
+    set:
+      groups:
+        allowedOrigin: portal.example.com
+    asserts:
+      - failedTemplate:
+          errorPattern: allowedOrigin
+
+  - it: the schema refuses a provider it does not know
+    set:
+      groups:
+        provider: ldap
+    asserts:
+      - failedTemplate:
+          errorPattern: provider
