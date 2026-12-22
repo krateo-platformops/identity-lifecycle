@@ -259,6 +259,10 @@ stringData:
 {{- if and $snow.enabled (not $snow.podLabels) }}
 {{- fail "groups.networkPolicy.snowplow.podLabels is required with groups.networkPolicy.snowplow.enabled: an empty selector would name every pod of the namespace" }}
 {{- end }}
+{{- $met := .metrics | default dict }}
+{{- if and $met.enabled (not $met.podLabels) }}
+{{- fail "groups.networkPolicy.metrics.podLabels is required with groups.networkPolicy.metrics.enabled: an empty selector would name every pod of the namespace" }}
+{{- end }}
 ---
 # Only the Gateway data-plane pods of route.parentRef (and any extraFrom peers) may reach the http port:
 # the service trusts the bearer token and nothing about where it came from, so no other pod needs to call it.
@@ -301,6 +305,19 @@ spec:
       ports:
         - protocol: TCP
           port: http
+    {{- if $met.enabled }}
+    # The metrics scraper, on the metrics port only (it never reaches the http port through this rule).
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $met.namespace | default $.Release.Namespace | quote }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $met.podLabels | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: metrics
+    {{- end }}
 {{- end }}
 {{- end }}
 {{- with .route }}

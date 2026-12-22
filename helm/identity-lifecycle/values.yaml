@@ -448,9 +448,16 @@ accessRequest:
     # (label gateway.networking.k8s.io/gateway-name=<parentRef.name>, in <parentRef.namespace>),
     # on the http port. trustedProxies has to be the whole pod CIDR, so without this any pod
     # could call the Service directly and choose the X-Forwarded-For key it is limited under.
-    # The metrics port is not opened (add a scraper under extraFrom if it needs one).
+    # The metrics port is opened only for the named scraper of networkPolicy.metrics (off by default).
     networkPolicy:
       enabled: true
+      # The metrics scraper (port 9090, the Service <release>-intake-metrics) as a named peer, on the metrics port
+      # ONLY. The pods are those of the namespace (default: the release's) that carry every one of podLabels,
+      # which are required with enabled.
+      metrics:
+        enabled: false
+        namespace: ""
+        podLabels: {}
       # Optional further peers (NetworkPolicyPeer list), appended to the gateway peer taken
       # from route.parentRef. The render fails only when there is no peer at all. Each peer is
       # checked against the Kubernetes API by values.schema.json: ipBlock (cidr required) alone,
@@ -640,6 +647,14 @@ groups:
       namespace: ""
       podLabels:
         app.kubernetes.io/name: snowplow
+    # The metrics scraper (port 9091, the Service <release>-groups-metrics) as a named peer, on the metrics port ONLY.
+    # Off by default: where network policies are enforced the counters are not scraped until you name the scraper.
+    # The pods are those of the namespace (default: the release's) that carry every one of podLabels, which are
+    # required with enabled (an empty selector would name every pod of the namespace).
+    metrics:
+      enabled: false
+      namespace: ""
+      podLabels: {}
   # The Krateo Endpoint the portal's groups page reads this service through (snowplow RESTActions, endpointRef): a
   # Secret in the release's namespace with the key server-url only, the in-cluster address of the Service with its
   # port, and no credentials (the person's own token is passed on by snowplow). The routes live under groups.prefix,
