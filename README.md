@@ -8,8 +8,10 @@ identity-provider group memberships ([GroupMembership](#group-membership-joiner)
 **deactivated** (leaver / mover), two layers kick in:
 
 1. **Immediate** — identity-provider hook points: disable the user account and
-   fire an **OIDC back-channel logout**, so every active session dies at once, and revoke
-   the clients the user consented to (agents).
+   fire an **OIDC back-channel logout**, so the identity provider refuses new sign-ins and
+   step-ups and its own session ends, and revoke the clients the user consented to (agents).
+   This does not end every session at once: see
+   [What deactivating does and does not do](#what-deactivating-does-and-does-not-do).
 2. **Within the reconcile window** — the reconcile loop deletes every grant
    still bound to the user:
    - `RoleBinding`s and `ClusterRoleBinding`s whose subjects include the RBAC
@@ -24,6 +26,17 @@ Every action emits a Kubernetes event (`IdentityProviderUserDisabled`,
 
 The poll interval (`-poll`, default `3m`) is the de-provisioning SLO window: a
 deactivated user is fully de-provisioned within this interval.
+
+### What deactivating does and does not do
+
+- **At once:** the identity provider refuses new sign-ins and step-ups, and its own session for the user ends. The grants
+  this controller removes (RoleBindings and ClusterRoleBindings) stop counting in Kubernetes immediately.
+- **Not at once:** the platform's own session token and the Kubernetes client certificate issued at the user's last
+  sign-in keep working until they expire. That lifetime is authn's `AUTHN_KUBECONFIG_CRT_EXPIRES_IN` (24 hours by
+  default); authn has no back-channel logout endpoint, and a certificate cannot be revoked. Applications that implement
+  the back-channel logout do end their sessions.
+- **So:** do not rely on a deactivation to cut off a person within seconds. Where that matters, set a short certificate
+  and session lifetime in authn.
 
 ## Releases
 
@@ -1351,8 +1364,10 @@ The hooks are defined by the `idp.Gateway` interface
 Keycloak admin REST API (client-credentials service account):
 
 - `Disable` → `PUT /admin/realms/{realm}/users/{id}` with `enabled=false`
-- `Logout`  → `POST /admin/realms/{realm}/users/{id}/logout` (removes all user
-  sessions and propagates the OIDC back-channel logout to registered clients)
+- `Logout`  → `POST /admin/realms/{realm}/users/{id}/logout` (removes all of the user's identity-provider
+  sessions and propagates the OIDC back-channel logout to the clients that registered for it; the platform's session
+  token and Kubernetes client certificate, issued by authn, are not among them: see
+  [What deactivating does and does not do](#what-deactivating-does-and-does-not-do))
 
 When no `identityProvider` is configured, session revocation is assumed to be
 handled out-of-band and the controller only performs the reconcile-window
