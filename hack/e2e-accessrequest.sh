@@ -568,6 +568,9 @@ pf krateo-system svc/authn 18191 8082
 waitFor 30 curl -s -o /dev/null http://localhost:18190/usernames/check || { fail "authn port-forwards"; exit 1; }
 expect "$(curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d '{"username":"x"}' http://localhost:18190/usernames/check)" 401 "authn internal: 401 without a Bearer token"
 expect "$(curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d '{"username":"x"}' http://localhost:18191/usernames/check)" 404 "authn public: no /usernames/check (404)"
+# One provider version for the whole run, also in the upgrade arms: it is installed here, before identity-lifecycle (the released one, then
+# this tree) and stays. Providers go first when upgrading (see the README, "Upgrading"), and the release under upgrade is then already
+# served by a provider that has spec.expectedUserId.
 step "5b. keycloak-config-kog $KOG_VERSION: the only writer of memberships, with its own Keycloak client (not identity-lifecycle's)"
 # The KOG's client: realm-management roles for what the membership kind does, a token lifespan longer than this run
 # (the chart's ESO rotation is not installed here: the token is minted once, in the cluster, so its issuer is the
