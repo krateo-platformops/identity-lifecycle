@@ -385,12 +385,13 @@ var storeBackoff = wait.Backoff{Steps: 10, Duration: 20 * time.Millisecond, Fact
 // its reason, so that it is known and not inferred. mutate runs on the fresh object: it sets the retention fields only.
 func (r *retention) patchStatusAfterCRM(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest, what string, mutate func(*accessrequestv1alpha1.AccessRequestStatus)) error {
 	var stored *accessrequestv1alpha1.AccessRequest
+	uid := cr.UID // kept before the first write: the comparison never depends on what a client does to cr on an error
 	err := retry.OnError(storeBackoff, kerrors.IsConflict, func() error {
 		fresh := &accessrequestv1alpha1.AccessRequest{}
 		if err := r.c.reader.Get(ctx, client.ObjectKeyFromObject(cr), fresh); err != nil {
 			return err
 		}
-		if fresh.UID != cr.UID {
+		if fresh.UID != uid {
 			return errRequestReplaced
 		}
 		base := fresh.DeepCopy()
