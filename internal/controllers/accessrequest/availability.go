@@ -136,10 +136,26 @@ func nameCheckReady(err error) commonv1.Condition {
 // name as claimed by the request's Keycloak user (strategy oidc, the realm
 // issuer, status.keycloakUserId). A name claimed by anyone else, held
 // without a claim, or a failed check is not this user's sign-in.
+//
+// With names reserved (authn.usernameReserve) "claimed by you" no longer means signed in: a reservation gives the
+// same answer. Then authn's signedIn field decides: only "yes" counts, "no" is a reservation never used, and a
+// missing field (an authn before 0.82.0) is never "signed in" (said once in the log). Off, as before.
 func (e *external) signedIn(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest) bool {
 	id := cr.Status.KeycloakUserID
 	if id == "" || e.opts.KeycloakIssuer == "" {
 		return false
 	}
-	return provisioning.SignedIn(e.nameCheck(ctx, cr, &authn.Claimant{Strategy: "oidc", Issuer: e.opts.KeycloakIssuer, Subject: id}, false))
+	v, err := e.nameCheck(ctx, cr, &authn.Claimant{Strategy: "oidc", Issuer: e.opts.KeycloakIssuer, Subject: id}, false)
+	switch provisioning.SignedIn(v, err, e.opts.Authn.UsernameReserve) {
+	case provisioning.HasSignedIn:
+		return true
+	case provisioning.SignInUnknown:
+		if err == nil && e.unknownSignedIn != nil {
+			e.unknownSignedIn.Do(func() {
+				e.log.Info("authn.usernameReserve is on, but authn's username check does not say signedIn: no one counts as signed in. " +
+					"It needs an authn whose check has that field (>= 0.82.0)")
+			})
+		}
+	}
+	return false
 }

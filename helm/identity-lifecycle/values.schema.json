@@ -834,6 +834,14 @@
             "usernameCheckCRDVerified": {
               "type": "boolean"
             },
+            "usernameReserve": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": {"type": "boolean"},
+                "crdVerified": {"type": "boolean"}
+              }
+            },
             "caBundle": {
               "type": "object",
               "additionalProperties": false,
