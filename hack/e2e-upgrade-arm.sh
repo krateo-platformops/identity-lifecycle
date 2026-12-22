@@ -95,6 +95,9 @@ file_unconfirmed $E_CONF upgconf
 await_link $E_CONF
 CONF_SUB=$LSUB; CONF_TOK=$LTOK
 uexpect "$CONF_SUB" "$S_CONF" "the unconfirmed fixture's link names its submission"
+# Confirmation mails to that address, counted per wording: the released release says "access request", this tree "account request".
+conf_counts() { echo "$(CONFIRM_SUBJECT=$CONFIRM_SUBJECT_OLD confmails $1)/$(CONFIRM_SUBJECT=$CONFIRM_SUBJECT_NEW confmails $1)"; }
+uexpect "$(conf_counts $E_CONF)" "1/0" "before the upgrade the unconfirmed fixture has one confirmation mail (old wording 1, new wording 0)"
 decide "$R_APPR" Approved >/dev/null && upass "the Approved fixture is decided by a decider through the gate" || ufail "approving the Approved fixture"
 decide "$R_REJ" Rejected >/dev/null && upass "the Rejected fixture is decided by a decider through the gate" || ufail "rejecting the Rejected fixture"
 waitFor 90 sh -c "[ \"\$(kubectl -n $NS get accessrequest $R_APPR -o jsonpath='{.status.phase}')\" = EmailQueued ]" \
@@ -362,6 +365,7 @@ for k in namespacedmutatingpolicy namespacedvalidatingpolicy; do
     && upass "$k ready after the upgrade" || ufail "$k not ready after the upgrade"
 done
 
+CONFIRM_SUBJECT="$CONFIRM_SUBJECT_NEW" # this tree is installed: its mails say "account request"
 step "U4. nothing recreated or changed; the CRDs are the same"
 sleep 20 # a pass or two of the new controller over the old objects (pollInterval 15s)
 snap accessrequest "$R_PEND" "$W/snap-pend-after.json"
@@ -435,8 +439,11 @@ case "$UPGRADE_FROM" in
   0.18.*) HS_PRIOR='{"properties":{"access":{"type":"string"},"failures":{"format":"int32","type":"integer"},"formSubmittedAt":{"format":"date-time","type":"string"},"nextAttemptAt":{"format":"date-time","type":"string"},"retentionDoneAt":{"format":"date-time","type":"string"},"retentionFailures":{"format":"int32","type":"integer"},"retentionNextAttemptAt":{"format":"date-time","type":"string"},"retentionRecordedAt":{"format":"date-time","type":"string"},"retentionResult":{"enum":["archived","cleared","notfound"],"type":"string"},"syncedAt":{"format":"date-time","type":"string"}},"type":"object"}' ;;
 esac
 named "accessrequests status.hubspot (renamed status.crm)" $AR_CRD '["properties","status","properties","hubspot"]' null "$HS_PRIOR"
+# status.crm is served from 0.19.0 on (the earlier releases have status.hubspot, above). 0.19.0 and 0.20.0 do not have retentionRequestId yet.
+CRM_PRIOR=null
+case "$UPGRADE_FROM" in 0.19.* | 0.20.*) CRM_PRIOR='{"properties":{"access":{"type":"string"},"copiedAt":{"format":"date-time","type":"string"},"failures":{"format":"int32","type":"integer"},"nextAttemptAt":{"format":"date-time","type":"string"},"provider":{"maxLength":64,"type":"string"},"retentionDoneAt":{"format":"date-time","type":"string"},"retentionFailures":{"format":"int32","type":"integer"},"retentionNextAttemptAt":{"format":"date-time","type":"string"},"retentionRecordedAt":{"format":"date-time","type":"string"},"retentionResult":{"enum":["archived","cleared","notfound"],"type":"string"},"syncedAt":{"format":"date-time","type":"string"}},"type":"object"}' ;; esac
 named "accessrequests status.crm" $AR_CRD '["properties","status","properties","crm"]' \
-  '{"properties":{"access":{"type":"string"},"copiedAt":{"format":"date-time","type":"string"},"failures":{"format":"int32","type":"integer"},"nextAttemptAt":{"format":"date-time","type":"string"},"provider":{"maxLength":64,"type":"string"},"retentionDoneAt":{"format":"date-time","type":"string"},"retentionFailures":{"format":"int32","type":"integer"},"retentionIntentAt":{"format":"date-time","type":"string"},"retentionNextAttemptAt":{"format":"date-time","type":"string"},"retentionRecordedAt":{"format":"date-time","type":"string"},"retentionRequestId":{"type":"string"},"retentionResult":{"enum":["archived","cleared","notfound","removedearlier"],"type":"string"},"syncedAt":{"format":"date-time","type":"string"}},"type":"object"}'
+  '{"properties":{"access":{"type":"string"},"copiedAt":{"format":"date-time","type":"string"},"failures":{"format":"int32","type":"integer"},"nextAttemptAt":{"format":"date-time","type":"string"},"provider":{"maxLength":64,"type":"string"},"retentionDoneAt":{"format":"date-time","type":"string"},"retentionFailures":{"format":"int32","type":"integer"},"retentionIntentAt":{"format":"date-time","type":"string"},"retentionNextAttemptAt":{"format":"date-time","type":"string"},"retentionRecordedAt":{"format":"date-time","type":"string"},"retentionRequestId":{"type":"string"},"retentionResult":{"enum":["archived","cleared","notfound","removedearlier"],"type":"string"},"syncedAt":{"format":"date-time","type":"string"}},"type":"object"}' "$CRM_PRIOR"
 # userlifecycles: foreground deletion of a user's bindings; the collision guard on the hashed label form
 named "userlifecycles status.pendingDependentDeletions" $UL_CRD '["properties","status","properties","pendingDependentDeletions"]' '{"type":"integer"}'
 named "userlifecycles status.skippedForeignMatches" $UL_CRD '["properties","status","properties","skippedForeignMatches"]' '{"type":"integer"}'
@@ -471,8 +478,15 @@ named "groupmemberships spec.identityProvider.required" $GM_CRD '["properties","
   '["realm"]' '["baseURL","clientID","clientSecretRef","realm"]'
 GM_RULE="self.group.startsWith('/') || (has(self.identityProvider.baseURL) && has(self.identityProvider.clientID) && has(self.identityProvider.clientSecretRef))"
 GM_MSG='a group given by bare name needs identityProvider.baseURL, clientID and clientSecretRef to be resolved to its path; give the group as a path (/parent/child) to omit them'
-named "groupmemberships spec x-kubernetes-validations (the bare-name rule)" $GM_CRD '["properties","spec","x-kubernetes-validations"]' \
-  "$(jq -cn --arg r "$GM_RULE" --arg m "$GM_MSG" '[{message: $m, rule: $r}]')"
+GM_RULE2="has(self.expectedUserId) == has(oldSelf.expectedUserId)"
+GM_MSG2='expectedUserId can neither be added to nor removed from an existing membership'
+# before the upgrade: no rule at all up to 0.11.0, the bare-name rule alone from 0.12.0 on
+GM_PRIOR="$(jq -cn --arg r "$GM_RULE" --arg m "$GM_MSG" '[{message: $m, rule: $r}]')"
+case "$UPGRADE_FROM" in 0.[0-9].* | 0.10.* | 0.11.*) GM_PRIOR=null;; esac
+named "groupmemberships spec x-kubernetes-validations (the bare-name rule, and expectedUserId fixed once set)" $GM_CRD '["properties","spec","x-kubernetes-validations"]' \
+  "$(jq -cn --arg r "$GM_RULE" --arg m "$GM_MSG" --arg r2 "$GM_RULE2" --arg m2 "$GM_MSG2" '[{message: $m, rule: $r}, {message: $m2, rule: $r2}]')" "$GM_PRIOR"
+named "groupmemberships spec.expectedUserId" $GM_CRD '["properties","spec","properties","expectedUserId"]' \
+  '{"maxLength":255,"minLength":1,"type":"string","x-kubernetes-validations":[{"message":"expectedUserId is immutable","rule":"self == oldSelf"}]}'
 named "groupmemberships status.groupPath" $GM_CRD '["properties","status","properties","groupPath"]' '{"type":"string"}'
 jq -S "$NAMED_STRIP | $NODESC" "$CRD_BEFORE" > "$W/crds-before-nodesc.json"
 jq -S --argjson new "$NEW_CRDS" "select(.name as \$n | \$new | index(\$n) | not) | $NAMED_STRIP | $NODESC" "$CRD_AFTER" > "$W/crds-after-nodesc.json"
@@ -610,10 +624,15 @@ repeat_submit() { # repeat_submit <email>: a second submission through the intak
 }
 uexpect "$(repeat_submit $E_PEND)" handled "a repeat submission from the Pending request's address: 202, handled and deleted by the controller"
 sleep 15 # a mail would be sent within the controller's pass
-uexpect "$(confmails $E_PEND)/$(mails $E_PEND)/$(repnmails $E_PEND)" "$M_CONF_PEND/$M_ALL_PEND/0" "repeatNotice disabled: NO mail was sent to that address (the confirmation it already had is the only one)"
+uexpect "$(CONFIRM_SUBJECT=$CONFIRM_SUBJECT_OLD confmails $E_PEND)/$(confmails $E_PEND)/$(mails $E_PEND)/$(repnmails $E_PEND)" "$M_CONF_PEND/0/$M_ALL_PEND/0" "repeatNotice disabled: NO mail was sent to that address (the confirmation it already had is the only one)"
 uexpect "$(ar "$R_PEND" '{.metadata.annotations.access\.krateo\.io/repeat-notice-at}')" "" "and no repeat-notice-at annotation was written"
 uexpect "$(kubectl -n $NS get accessrequests -o name | wc -l | tr -d ' ')" 2 "the repeat filed no request (the Pending and the Approved ones remain)"
 
+step "U6b. the unconfirmed submission gets no second confirmation mail through the upgrade"
+# #131 stores the retry of a refused first mail (status.emailAttempts, nextEmailAttemptAt). The object filed by the released release
+# has neither: it must not look like "never sent". The controller's poll is 15 s: 40 s are at least two passes of the new controller.
+sleep 40
+uexpect "$(conf_counts $E_CONF)" "1/0" "after two passes of the new controller: still one confirmation mail, in the old wording, none in the new"
 step "U7. the pre-upgrade confirmation link still confirms"
 uexpect "$(kubectl -n $NS get accessrequestsubmission $CONF_SUB -o jsonpath='{.metadata.uid}')" "$(field conf uid)" "the unconfirmed submission survived the upgrade (same UID)"
 uexpect "$(ask username-checks "$CONF_SUB" "$CONF_TOK" upgconf)" available "the old link's token checks a name on the new intake"
@@ -622,6 +641,7 @@ R_CONF=$(arname $E_CONF)
 waitFor 30 kubectl -n $NS get accessrequest "$R_CONF" && upass "the confirmed submission became an AccessRequest" || ufail "no request after the old link's submit"
 uexpect "$(ar "$R_CONF" '{.spec.decision}/{.spec.username}')" "Pending/upgconf" "it is Pending, with the chosen name"
 waitFor 30 sh -c "! kubectl -n $NS get accessrequestsubmission $CONF_SUB >/dev/null 2>&1" && upass "the submission is consumed" || ufail "the submission is still there"
+uexpect "$(conf_counts $E_CONF)" "1/0" "after the old link has confirmed: still one confirmation mail (old wording), none in the new wording"
 
 step "U8. positive control: the same repeat submission with repeatNotice enabled sends one mail"
 # Upgrade the release again, only repeatNotice flipped (the full values file again). The window is per address
@@ -632,7 +652,7 @@ intake_up && upass "the intake answers" || ufail "the intake does not answer"
 uexpect "$(repeat_submit $E_PEND)" handled "the same repeat submission, handled by the controller"
 for i in $(seq 1 30); do [ "$(repnmails $E_PEND)" -ge 1 ] && break; sleep 2; done
 uexpect "$(repnmails $E_PEND)" 1 "repeatNotice enabled: ONE notice mail arrived at the sink (so the sink and this check can see a notice)"
-uexpect "$(confmails $E_PEND)" "$M_CONF_PEND" "and it is not another confirmation mail"
+uexpect "$(CONFIRM_SUBJECT=$CONFIRM_SUBJECT_OLD confmails $E_PEND)/$(confmails $E_PEND)" "$M_CONF_PEND/0" "and it is not another confirmation mail (in either wording)"
 [ -n "$(ar "$R_PEND" '{.metadata.annotations.access\.krateo\.io/repeat-notice-at}')" ] && upass "the rate-limit annotation repeat-notice-at was written" || ufail "no repeat-notice-at annotation"
 
 step "U9. summary"

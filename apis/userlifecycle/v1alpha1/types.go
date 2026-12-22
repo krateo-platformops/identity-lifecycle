@@ -157,6 +157,23 @@ const (
 	// left as it is (False): the lifecycle was deactivated before the record existed, or the account
 	// was already disabled by someone else.
 	ReasonNoDisableRecord commonv1.ConditionReason = "NoDisableRecord"
+
+	// TypeGrantsChecked: how far the RoleBindings that name the user were looked for. Set on every
+	// observation of a Deactivated user, removed when it is Active again.
+	//   - True, reason TargetNamespaces: spec.targetNamespaces is listed, and the RoleBindings that name
+	//     the user or carry the user label were looked for in those namespaces only; one in another
+	//     namespace is neither found nor deleted.
+	//   - True, reason Checked: spec.targetNamespaces is empty and the username is not a valid label
+	//     value, so every RoleBinding in the cluster was listed and matched by subject.
+	//   - False, reason NoTargetNamespaces: spec.targetNamespaces is empty, so only the RoleBindings
+	//     that carry the user label were looked for, cluster-wide; one that names the user without the
+	//     label is neither found nor deleted.
+	// ClusterRoleBindings are always looked for, by subject and by label.
+	TypeGrantsChecked commonv1.ConditionType = "GrantsChecked"
+
+	ReasonGrantsChecked      commonv1.ConditionReason = "Checked"
+	ReasonTargetNamespaces   commonv1.ConditionReason = "TargetNamespaces"
+	ReasonNoTargetNamespaces commonv1.ConditionReason = "NoTargetNamespaces"
 )
 
 // A UserLifecycleStatus represents the observed lifecycle state of a user.

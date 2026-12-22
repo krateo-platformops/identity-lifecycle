@@ -71,6 +71,15 @@ func (e *external) join(ctx context.Context, cr *accessrequestv1alpha1.AccessReq
 	case provisioning.JoinConflict:
 		msg := fmt.Sprintf("GroupMembership %s exists with another membership (user %q, group %q, realm %q); it is not overwritten and no email is sent",
 			name, gm.Spec.Username, gm.Spec.Group, gm.Spec.IdentityProvider.Realm)
+		// A request's name comes from the e-mail address: a person who left and asks again
+		// finds the membership of then. User, group and realm are the same; the account is not.
+		if have := gm.Spec; have.ExpectedUserID != "" {
+			have.ExpectedUserID = ""
+			if provisioning.SameMembership(have, want.Spec) {
+				msg = fmt.Sprintf("GroupMembership %s was made for an earlier account with the username %q; it is not overwritten and no email is sent. If that account is gone, a cluster administrator deletes it and the request goes on",
+					name, gm.Spec.Username)
+			}
+		}
 		cr.SetConditions(notReady(accessrequestv1alpha1.ReasonGroupMembershipConflict, msg))
 		e.rec.Event(cr, plumbingevent.Warning(reasonGroupMembershipClash, actionJoinGroup, errors.New(msg)))
 		return false, nil
@@ -108,6 +117,8 @@ func (e *external) newMembership(cr *accessrequestv1alpha1.AccessRequest) *group
 		Username:         cr.Spec.Username,
 		Group:            e.opts.Group,
 		IdentityProvider: groupmembershipv1alpha1.GroupMembershipIdentityProvider{Realm: e.opts.KeycloakRealm},
+		// The account this request made: a name that later belongs to somebody else is never joined.
+		ExpectedUserID: cr.Status.KeycloakUserID,
 	})
 	gm.Annotations[AnnotationAccessRequest] = cr.Name
 	return gm

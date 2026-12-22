@@ -180,7 +180,7 @@ func (s *ConfirmationSettings) defaults() {
 		s.PortalURL = portalURLOf(s.LinkBaseURL)
 	}
 	if s.Subject == "" {
-		s.Subject = "Confirm your Krateo access request"
+		s.Subject = "Confirm your Krateo account request"
 	}
 }
 

@@ -88,6 +88,9 @@ func TestApproveHappyPath(t *testing.T) {
 		gm.Spec.IdentityProvider.Realm != idptest.Realm {
 		t.Fatalf("the GroupMembership asks for the wrong membership: %s/%s %+v", gm.Namespace, gm.Name, gm.Spec)
 	}
+	if gm.Spec.ExpectedUserID != id {
+		t.Fatalf("the GroupMembership must expect the user this request created (%q), got %q", id, gm.Spec.ExpectedUserID)
+	}
 	if len(gm.OwnerReferences) != 0 {
 		t.Fatalf("the GroupMembership must not be owned by the request: %+v", gm.OwnerReferences)
 	}
@@ -405,7 +408,8 @@ func TestAnExistingGroupMembershipOfAnotherSpecIsAConflict(t *testing.T) {
 	h.decide(accessrequestv1alpha1.DecisionApproved, true)
 	h.reconcile()
 	cr := h.get()
-	if c := cr.GetCondition(commonv1.TypeReady); c.Reason != accessrequestv1alpha1.ReasonGroupMembershipConflict {
+	if c := cr.GetCondition(commonv1.TypeReady); c.Reason != accessrequestv1alpha1.ReasonGroupMembershipConflict ||
+		!strings.Contains(c.Message, `exists with another membership (user "someone-else", `) {
 		t.Fatalf("Ready must say the GroupMembership conflicts: %+v", c)
 	}
 	if h.fk.Calls(idptest.CallActions) != 0 || cr.Status.Group != "" {
@@ -419,6 +423,7 @@ func TestAnExistingGroupMembershipOfAnotherSpecIsAConflict(t *testing.T) {
 	// The same membership already there (a pass that lost its answer): it is used, not made again.
 	same := other.DeepCopy()
 	same.ResourceVersion, same.Spec.Username = "", "ada"
+	// An object from the last release has no expected id: it is the request's own, as it was before the field.
 	h2 := newHarness(t, nil, []client.Object{same}, withoutCRM)
 	h2.gmBecomesMember()
 	h2.reconcile()
@@ -426,6 +431,35 @@ func TestAnExistingGroupMembershipOfAnotherSpecIsAConflict(t *testing.T) {
 	h2.reconcile()
 	if cr := h2.get(); cr.Status.Group != DefaultGroup || h2.fk.Calls(idptest.CallActions) != 1 || len(h2.memberships()) != 1 {
 		t.Fatalf("the request's own GroupMembership must be used: %+v, %d GroupMemberships", cr.Status, len(h2.memberships()))
+	}
+	// A request's GroupMembership that expects ANOTHER account is not this request's: a conflict, never used.
+	other2 := same.DeepCopy()
+	other2.Spec.ExpectedUserID = "someone-elses-id"
+	h3 := newHarness(t, nil, []client.Object{other2}, withoutCRM)
+	h3.reconcile()
+	h3.decide(accessrequestv1alpha1.DecisionApproved, true)
+	h3.reconcile()
+	c := h3.get().GetCondition(commonv1.TypeReady)
+	if c.Reason != accessrequestv1alpha1.ReasonGroupMembershipConflict {
+		t.Fatalf("a GroupMembership expecting another account must conflict: %+v", c)
+	}
+	// User, group and realm are the same: the message says what differs, and names no id.
+	if !strings.Contains(c.Message, `was made for an earlier account with the username "ada"`) || !strings.Contains(c.Message, "a cluster administrator deletes it") ||
+		strings.Contains(c.Message, "someone-elses-id") || strings.Contains(c.Message, "another membership") {
+		t.Fatalf("the message must say whose the GroupMembership is: %q", c.Message)
+	}
+	if h3.fk.Calls(idptest.CallActions) != 0 {
+		t.Fatal("no email on a conflict")
+	}
+	// Once somebody has deleted it, the request goes on with one of its own.
+	if err := h3.kube.Delete(context.Background(), &h3.memberships()[0]); err != nil {
+		t.Fatal(err)
+	}
+	h3.reconcile()
+	h3.gmBecomesMember()
+	h3.reconcile()
+	if cr, gms := h3.get(), h3.memberships(); cr.Status.Group != DefaultGroup || len(gms) != 1 || gms[0].Spec.ExpectedUserID != cr.Status.KeycloakUserID {
+		t.Fatalf("the request must go on: %+v, %d GroupMemberships", cr.Status, len(gms))
 	}
 }
 

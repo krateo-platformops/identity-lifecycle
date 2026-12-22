@@ -12,8 +12,9 @@
 # Required:
 #   IMAGE               the identity-lifecycle image under test, pinned by digest (CI-built).
 #   REALM_RENDERED      `helm template` output of the krateo-keycloak-realm chart (krateo-keycloak-realm
-#                       >= 0.5.3), ALWAYS rendered with `--api-versions oidc.authn.krateo.io/v1alpha1/OIDCConfig`
-#                       (else the OIDCConfig is not rendered), with identityLifecycle.enabled=true,
+#                       >= 0.26.0), ALWAYS rendered with `--api-versions oidc.authn.krateo.io/v1alpha1/OIDCConfig`
+#                       (else the OIDCConfig is not rendered) and the two kinds of keycloak-config-kog the
+#                       chart asks for (see .github/workflows/e2e-accessrequest.yaml), with identityLifecycle.enabled=true,
 #                       ideClient.enabled=true, mcp.audience=<MCP_AUD, default https://cmp.example.com/mcp>,
 #                       parentClient.redirectUris=<list> and oidcConfig.keycloakUrl=<url>. Its realm, groups,
 #                       identity-lifecycle client and IDE client are used verbatim.
@@ -123,11 +124,11 @@ ctx=$(kubectl config current-context 2>/dev/null || true)
 [ "$ctx" = "$EXPECT_CONTEXT" ] || { echo "refusing: current context '$ctx' is not '$EXPECT_CONTEXT'"; exit 2; }
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-KC_IMAGE="quay.io/keycloak/keycloak:26.6.3@sha256:9b0330756022422149aa6502eb2def8cd47c6e1b000c7c65cdb13e7c0133e992"
+KC_IMAGE="${KC_IMAGE:-quay.io/keycloak/keycloak:26.8.3@sha256:d4b6ba7b426d96b94d4b47d631d6eaa435c86a4857785491522aec92c51bc222}"
 MAILPIT_IMAGE="axllent/mailpit:v1.28.0@sha256:c076638db1e15662150be4fb62b8a6e96ef6ba5bde90c838a0239225854830f7"
 KYVERNO_CHART_VERSION=3.9.2 # Kyverno v1.19.2
 NS=krateo-access-requests
-KOG_VERSION="${KOG_VERSION:-0.23.0}" OASGEN_VERSION="${OASGEN_VERSION:-1.15.0}" SNOWPLOW_VERSION="${SNOWPLOW_VERSION:-1.12.90}"
+KOG_VERSION="${KOG_VERSION:-0.29.0}" OASGEN_VERSION="${OASGEN_VERSION:-1.15.0}" SNOWPLOW_VERSION="${SNOWPLOW_VERSION:-1.12.90}"
 W="$(mktemp -d)"
 export HELM_CONFIG_HOME="$W/helm/config" HELM_CACHE_HOME="$W/helm/cache" HELM_DATA_HOME="$W/helm/data"
 PFS=()
@@ -199,14 +200,19 @@ pf mail svc/mailpit 18025 8025
 MP=http://localhost:18025
 waitFor 30 curl -sf -o /dev/null "$MP/api/v1/info" || { fail "mailpit port-forward"; exit 1; }
 mails() { curl -sf "$MP/api/v1/search?query=to:%22$1%22" | jq -r '.messages_count // 0'; }
-CONFIRM_SUBJECT="Confirm your Krateo access request"
+# Exactly one wording per phase (matched as a pattern): this tree's mail says "account request". The upgrade arm files its fixtures on
+# the released release, whose mail still says "access request", and switches to the new wording once this tree is installed, so a mail
+# with the old words after the upgrade is not counted as a confirmation.
+CONFIRM_SUBJECT_OLD="^Confirm your Krateo access request\$"
+CONFIRM_SUBJECT_NEW="^Confirm your Krateo account request\$"
+CONFIRM_SUBJECT="$CONFIRM_SUBJECT_NEW"
 # Keycloak's mails to an address (the set-password email), the confirmation left out.
 # (and the repeat-submission notices: repeatNotice is on by default, see repnmails).
 REPEAT_SUBJECTS='["You already have a Krateo account","Your Krateo request is already being reviewed"]'
-kcmails() { curl -sf "$MP/api/v1/search?query=to:%22$1%22&limit=200" | jq -r --arg c "$CONFIRM_SUBJECT" --argjson r "$REPEAT_SUBJECTS" '[.messages[] | select(.Subject != $c and (.Subject | IN($r[]) | not))] | length'; }
+kcmails() { curl -sf "$MP/api/v1/search?query=to:%22$1%22&limit=200" | jq -r --arg c "$CONFIRM_SUBJECT" --argjson r "$REPEAT_SUBJECTS" '[.messages[] | select((.Subject | test($c) | not) and (.Subject | IN($r[]) | not))] | length'; }
 # The notices sent to an address that filed again while it already had a request.
 repnmails() { curl -sf "$MP/api/v1/search?query=to:%22$1%22&limit=200" | jq -r --argjson r "$REPEAT_SUBJECTS" '[.messages[] | select(.Subject | IN($r[]))] | length'; }
-confmails() { curl -sf "$MP/api/v1/search?query=to:%22$1%22&limit=200" | jq -r --arg c "$CONFIRM_SUBJECT" '[.messages[] | select(.Subject == $c)] | length'; }
+confmails() { curl -sf "$MP/api/v1/search?query=to:%22$1%22&limit=200" | jq -r --arg c "$CONFIRM_SUBJECT" '[.messages[] | select((.Subject | test($c)))] | length'; }
 
 step "2. Keycloak ($KC_IMAGE) in namespace idp"
 kubectl create ns idp >/dev/null 2>&1
@@ -334,6 +340,33 @@ A -X POST "$KC/admin/realms/krateo/users/$SA/role-mappings/clients/$RM" -d "$ROL
   && pass "client identity-lifecycle: realm-management $CLIENT_ROLES only" || fail "client roles"
 expect "$(A "$KC/admin/realms/krateo/users/$SA/role-mappings/clients/$RM" | jq -r '[.[].name]|sort|join(",")')" \
   "$(tr ',' '\n' <<<"$CLIENT_ROLES" | sort | paste -sd, -)" "the client holds exactly those roles"
+
+# Keycloak >= 26.8.2 answers 401 at the admin API to a token without the client scope kc-admin-api. The realm chart
+# (>= 0.19.0) renders it as a default scope of identity-lifecycle's client (KeycloakClientDefaultClientScope); an older
+# Keycloak has no such scope, and the chart is then rendered with identityLifecycle.extraDefaultClientScopes=[].
+ADMIN_SCOPE=$(A "$KC/admin/realms/krateo/client-scopes" | jq -r '.[] | select(.name == "kc-admin-api") | .id')
+CHART_SCOPES=$(python3 -I - "$REALM_RENDERED" <<'PY'
+import sys, yaml
+for d in yaml.safe_load_all(open(sys.argv[1])):
+    if d and d.get("kind") == "KeycloakClientDefaultClientScope" and d["spec"].get("clientId") == "identity-lifecycle":
+        print(d["spec"]["clientScope"])
+PY
+)
+# admin_code <client>: what the admin API answers to that client's token; its secret comes on stdin.
+admin_code() {
+  local tok
+  tok=$(curl -s "$KC/realms/krateo/protocol/openid-connect/token" -d grant_type=client_credentials -d "client_id=$1" --data-urlencode "client_secret@-" | jq -r '.access_token // empty')
+  [ -n "$tok" ] || { echo "no token"; return; }
+  printf 'Authorization: Bearer %s\n' "$tok" | curl -s -o /dev/null -w '%{http_code}' -H @- "$KC/admin/realms/krateo/users?max=1"
+}
+if [ -n "$ADMIN_SCOPE" ]; then
+  expect "$CHART_SCOPES" "kc-admin-api" "the chart gives identity-lifecycle's client kc-admin-api as a default scope"
+  expect "$(printf %s "$CS" | admin_code identity-lifecycle)" 401 "control: without it this Keycloak issues the token and refuses it at the admin API"
+  A -X PUT "$KC/admin/realms/krateo/clients/$CID/default-client-scopes/$ADMIN_SCOPE" && pass "kc-admin-api assigned as the chart renders it" || fail "assign kc-admin-api"
+else
+  expect "$CHART_SCOPES" "" "this Keycloak has no kc-admin-api, and the chart renders none"
+fi
+expect "$(printf %s "$CS" | admin_code identity-lifecycle)" 200 "the admin API accepts identity-lifecycle's token"
 
 step "4. Kyverno chart $KYVERNO_CHART_VERSION (v1.19.2)"
 # KYVERNO_VALUES (optional, with TENANT_POLICY): the grants Kyverno's controllers need for that policy, in
@@ -568,6 +601,9 @@ pf krateo-system svc/authn 18191 8082
 waitFor 30 curl -s -o /dev/null http://localhost:18190/usernames/check || { fail "authn port-forwards"; exit 1; }
 expect "$(curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d '{"username":"x"}' http://localhost:18190/usernames/check)" 401 "authn internal: 401 without a Bearer token"
 expect "$(curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d '{"username":"x"}' http://localhost:18191/usernames/check)" 404 "authn public: no /usernames/check (404)"
+# One provider version for the whole run, also in the upgrade arms: it is installed here, before identity-lifecycle (the released one, then
+# this tree) and stays. Providers go first when upgrading (see the README, "Upgrading"), and the release under upgrade is then already
+# served by a provider that has spec.expectedUserId.
 step "5b. keycloak-config-kog $KOG_VERSION: the only writer of memberships, with its own Keycloak client (not identity-lifecycle's)"
 # The KOG's client: realm-management roles for what the membership kind does, a token lifespan longer than this run
 # (the chart's ESO rotation is not installed here: the token is minted once, in the cluster, so its issuer is the
@@ -580,6 +616,8 @@ KOG_SA=$(A "$KC/admin/realms/krateo/clients/$KOG_CID/service-account-user" | jq 
 KOG_ROLES=$(for r in manage-users view-users query-users query-groups view-realm; do A "$KC/admin/realms/krateo/clients/$RM/roles/$r"; done | jq -s -c .)
 A -X POST "$KC/admin/realms/krateo/users/$KOG_SA/role-mappings/clients/$RM" -d "$KOG_ROLES" \
   && pass "client e2e-kog: realm-management manage-users, view-users, query-users, query-groups, view-realm" || fail "e2e-kog roles"
+[ -z "$ADMIN_SCOPE" ] || A -X PUT "$KC/admin/realms/krateo/clients/$KOG_CID/default-client-scopes/$ADMIN_SCOPE" || fail "e2e-kog: assign kc-admin-api"
+expect "$(printf %s "$KOGSEC" | admin_code e2e-kog)" 200 "the admin API accepts the KOG's token"
 [ "$KOG_CID" != "$CID" ] && pass "the KOG's client is not identity-lifecycle's ($CID)" || fail "the KOG and identity-lifecycle share a client"
 # Admin events with their details: who wrote what (authDetails.clientId is the client's internal id).
 A "$KC/admin/realms/krateo/events/config" | jq -c '. + {adminEventsEnabled: true, adminEventsDetailsEnabled: true}' > "$W/events-config.json"
@@ -671,8 +709,14 @@ if [ -n "${UPGRADE_FROM:-}" ]; then
     || { fail "starting values for $UPGRADE_FROM"; cat "$W/values-released.log"; exit 1; }
   grep '^DROPPED' "$W/values-released.log" | sed 's/^/      /'
   INSTALL_VALUES="$W/values-released.yaml"
+  # The CRM copy is OFF through the upgrade arm (the shared values file switches it on, unreachable, for the fresh arm): a release that
+  # has accessRequest.crm (0.19.0 and later) is installed with it off, so that no request carries a CRM status. A release that does not
+  # have the key drops it, and its copy is off by default.
+  printf 'accessRequest:\n  crm:\n    enabled: false\n' > "$W/crm-off-start.yaml"
+  "$ROOT/hack/values-for-schema.sh" "$W/crm-off-start.yaml" "$W/start-chart/identity-lifecycle/values.schema.json" > "$W/crm-off-released.yaml" 2> /dev/null \
+    || { fail "the CRM-off start values for $UPGRADE_FROM"; exit 1; }
 fi
-helm install il "$IL_CHART" ${IL_ARGS[@]+"${IL_ARGS[@]}"} -n krateo-system -f "$INSTALL_VALUES" --wait --timeout 5m > "$W/il.log" 2>&1 \
+helm install il "$IL_CHART" ${IL_ARGS[@]+"${IL_ARGS[@]}"} -n krateo-system -f "$INSTALL_VALUES" ${UPGRADE_FROM:+-f "$W/crm-off-released.yaml"} --wait --timeout 5m > "$W/il.log" 2>&1 \
   && pass "chart installed" || { fail "chart install"; cat "$W/il.log"; diagnose; exit 1; }
 if [ -z "${UPGRADE_FROM:-}" ]; then
 expect "$(kubectl -n krateo-system get deploy identity-lifecycle-controller -o jsonpath='{.spec.template.spec.containers[0].image}')" "$IMAGE" "controller runs the pinned image"
@@ -778,7 +822,7 @@ subname() { python3 -I -c 'import hashlib,sys; print("sub-"+hashlib.sha256(sys.a
 PAGE=http://localhost:18090/request-access/api/v1
 # confirmation_link <email>: the last confirmation email's link ("" when none).
 confirmation_link() {
-  local id; id=$(curl -sf "$MP/api/v1/search?query=to:%22$1%22&limit=200" | jq -r --arg c "$CONFIRM_SUBJECT" '[.messages[] | select(.Subject == $c)] | .[0].ID // ""')
+  local id; id=$(curl -sf "$MP/api/v1/search?query=to:%22$1%22&limit=200" | jq -r --arg c "$CONFIRM_SUBJECT" '[.messages[] | select((.Subject | test($c)))] | .[0].ID // ""')
   [ -n "$id" ] || return 0
   curl -sf "$MP/api/v1/message/$id" | jq -r .Text | grep -o 'https://cmp.e2e.invalid/request-access/confirm#s=[^& ]*&t=[A-Za-z0-9_-]*' | head -1
 }
@@ -818,6 +862,7 @@ confirm_by_email() { # confirm_by_email <email> <username>: the page checks the 
 file() { file_unconfirmed "$1" "$2"; confirm_by_email "$1" "$2"; }
 
 if [ -n "${UPGRADE_FROM:-}" ]; then
+  CONFIRM_SUBJECT="$CONFIRM_SUBJECT_OLD" # until the arm has installed this tree
   . "$ROOT/hack/e2e-upgrade-arm.sh"
   exit $?
 fi
@@ -966,7 +1011,7 @@ expect "$(A "$KC/admin/realms/krateo/users/$ID/credentials" | jq -r 'length')" 0
 expect "$(A "$KC/admin/realms/krateo/users/$ID/groups" | jq -r '[.[].name]|join(",")')" "tenants" "the user is in group tenants"
 for i in $(seq 1 15); do [ "$(kcmails $E_ADA)" -ge 1 ] && break; sleep 2; done
 expect "$(kcmails $E_ADA)" 1 "the set-password email ARRIVED at the sink"
-MID=$(curl -sf "$MP/api/v1/search?query=to:%22$E_ADA%22&limit=200" | jq -r --arg c "$CONFIRM_SUBJECT" '[.messages[] | select(.Subject != $c)] | .[0].ID')
+MID=$(curl -sf "$MP/api/v1/search?query=to:%22$E_ADA%22&limit=200" | jq -r --arg c "$CONFIRM_SUBJECT" '[.messages[] | select((.Subject | test($c) | not))] | .[0].ID')
 curl -sf "$MP/api/v1/message/$MID" | jq -r '.Text' > "$W/mail.txt"
 grep -q 'execute-actions\|action-token' "$W/mail.txt" && pass "the email carries the action link" || fail "no action link in the email"
 expect "$(ar "$R" '{.status.conditions[?(@.type=="CRMSynced")].status}')" "False" "CRM (HubSpot) unreachable: CRMSynced=False, the request not blocked"
@@ -1091,14 +1136,14 @@ expect "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: appli
 resend_post() { curl -s -o "$W/rresp" -w '%{http_code}' -H 'Content-Type: application/json' -d "$(jq -nc --arg e "$1" '{email:$e}')" "$PAGE/resend"; }
 sha() { printf %s "$1" | openssl dgst -sha256 -r | cut -d' ' -f1; }
 rstat() { kubectl -n $NS get accessrequestsubmission $RSUB -o jsonpath="$1"; }
-confcount() { curl -sf "$MP/api/v1/search?query=to:%22$1%22&limit=200" | jq -r --arg c "$CONFIRM_SUBJECT" '[.messages[] | select(.Subject == $c)] | length'; }
+confcount() { curl -sf "$MP/api/v1/search?query=to:%22$1%22&limit=200" | jq -r --arg c "$CONFIRM_SUBJECT" '[.messages[] | select((.Subject | test($c)))] | length'; }
 E_RE=resend@e2e.example.invalid
 file_unconfirmed $E_RE e2eresend
 await_link $E_RE
 TOK0=$LTOK; RSUB=$LSUB
 # A pending request, one that never existed, and (below) one already confirmed answer alike.
 expect "$(resend_post $E_RE)/$(cat "$W/rresp")" "202/$ACCEPTED" "resend of a pending request: the generic 202"
-waitFor 60 sh -c "[ \"\$(curl -sf '$MP/api/v1/search?query=to:%22$E_RE%22&limit=200' | jq -r '[.messages[] | select(.Subject == \"$CONFIRM_SUBJECT\")] | length')\" = 2 ]" \
+waitFor 60 sh -c "[ \"\$(curl -sf '$MP/api/v1/search?query=to:%22$E_RE%22&limit=200' | jq -r '[.messages[] | select((.Subject | test(\"$CONFIRM_SUBJECT\")))] | length')\" = 2 ]" \
   && pass "a second confirmation email arrives" || fail "no resent email: $(confmails $E_RE) confirmation emails"
 link_parts $E_RE
 TOK1=$LTOK
@@ -1120,7 +1165,7 @@ expect "$(ask username-checks "$RSUB" "$TOK0" e2eresend)" expired "the first lin
 # After the interval a resend works again; the current link, used after it, clears the next one.
 sleep 22
 resend_post $E_RE >/dev/null
-waitFor 60 sh -c "[ \"\$(curl -sf '$MP/api/v1/search?query=to:%22$E_RE%22&limit=200' | jq -r '[.messages[] | select(.Subject == \"$CONFIRM_SUBJECT\")] | length')\" = 3 ]" \
+waitFor 60 sh -c "[ \"\$(curl -sf '$MP/api/v1/search?query=to:%22$E_RE%22&limit=200' | jq -r '[.messages[] | select((.Subject | test(\"$CONFIRM_SUBJECT\")))] | length')\" = 3 ]" \
   && pass "after the interval a third confirmation email arrives" || fail "no third email: $(confmails $E_RE)"
 link_parts $E_RE
 TOK2=$LTOK
@@ -1747,7 +1792,7 @@ waitFor 90 sh -c "[ \"\$(kubectl -n $NS get accessrequest $RJ -o jsonpath='{.sta
   && pass "approved: Keycloak user created, set-password email queued" || fail "phase after approval: $(ar "$RJ" '{.status.phase}')"
 journey_mail() { [ "$(kcmails "$JMAIL")" -ge 1 ]; }   # a function: waitFor runs it in this shell
 waitFor 60 journey_mail && pass "the set-password email arrived" || fail "no set-password email"
-MID=$(curl -sf "$MP/api/v1/search?query=to:%22$JMAIL%22&limit=50" | jq -r --arg c "$CONFIRM_SUBJECT" '[.messages[] | select(.Subject != $c)][0].ID')
+MID=$(curl -sf "$MP/api/v1/search?query=to:%22$JMAIL%22&limit=50" | jq -r --arg c "$CONFIRM_SUBJECT" '[.messages[] | select((.Subject | test($c) | not))][0].ID')
 LINK=$(curl -sf "$MP/api/v1/message/$MID" | jq -r '.HTML // .Text' | grep -oE "http://$KCH/realms/krateo/login-actions/action-token\?[^\"<> ]+" | head -1 | sed 's/&amp;/\&/g')
 [ -n "$LINK" ] && pass "the email carries Keycloak's action link" || fail "no action link in the email"
 # 5: the user opens the link and sets a password (Keycloak's own pages, followed like a browser).

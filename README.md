@@ -25,7 +25,8 @@ Every action emits a Kubernetes event (`IdentityProviderUserDisabled`,
 `UserDeprovisioned`), so the whole flow is audited end-to-end.
 
 The poll interval (`-poll`, default `3m`) is the de-provisioning SLO window: a
-deactivated user is fully de-provisioned within this interval.
+deactivated user is looked at again within this interval, and what it still holds is removed (what is looked for is
+said by the `GrantsChecked` condition, see "What is checked" below).
 
 ### What deactivating does and does not do
 
@@ -184,6 +185,22 @@ ClusterRoleBindings bound by a `User` subject with that exact name are still fou
 and deleted (RoleBindings cluster-wide when `targetNamespaces` is empty, by listing
 them all and matching client-side).
 
+**What is checked.** The `GrantsChecked` condition, set on every observation of a deactivated user, says how far the
+RoleBindings were looked for. ClusterRoleBindings are always looked for, by subject and by label. For RoleBindings there are three
+cases:
+- `spec.targetNamespaces` listed: `True`, reason `TargetNamespaces`. Every RoleBinding in those namespaces that names the user or
+  carries the `identity.krateo.io/user` label is found. A RoleBinding in any other namespace is neither found nor deleted. Ready then
+  says "account disabled and sessions revoked; no grants left in the n target namespace(s), RoleBindings in other namespaces are not
+  checked".
+- the list is empty and the username is not a valid label value: `True`, reason `Checked`. Every RoleBinding in the cluster is
+  listed and matched by subject, and "user fully de-provisioned" is said.
+- the list is empty and the username is a label value: `False`, reason `NoTargetNamespaces`. RoleBindings are listed cluster-wide by
+  the label only, so one that names the user without the label is neither found nor deleted. Ready names that.
+
+The phase, Ready's status and reason, the remaining grants and the audit records are the same in all three. List **all** namespaces in
+which people are given access, or label every RoleBinding you create for a user. Access that comes through a group is not a
+RoleBinding of the person: it ends with the membership and, for certificates issued before, when they expire.
+
 ## Group membership (joiner)
 
 A namespaced `GroupMembership` makes a user a direct member of an
@@ -207,7 +224,7 @@ spec:
 
 **The controller writes no membership itself.** It creates one
 `KeycloakUserGroupMembership` of [keycloak-config-kog](https://github.com/krateo-blueprints/keycloak-provider-kog)
-(**>= 0.23.0**) per `GroupMembership`, with the same name and namespace, owned by it
+(**>= 0.29.0**, the first release that has `spec.expectedUserId` for the id guard, see Upgrading) per `GroupMembership`, with the same name and namespace, owned by it
 (`ownerReference` with `controller: true`), and derives the `GroupMembership`'s status from that
 object's. The KOG is the only writer of memberships to Keycloak. Deleting the `GroupMembership`
 deletes the object, which makes the KOG leave the group and verify it; the `GroupMembership`'s
@@ -341,12 +358,31 @@ after the first login, and a group may be created by another component.
 | `status.phase`    | Ready                     | Meaning                                                  |
 | ----------------- | ------------------------- | -------------------------------------------------------- |
 | `WaitingForUser`  | False, `UserNotFound`     | no user with this username yet; retried every poll       |
+| `WaitingForUser`  | False, `UserIDMismatch`   | an account holds the username, but not `spec.expectedUserId`; nothing is joined |
 | `WaitingForGroup` | False, `GroupNotFound`    | no group with this path (or bare name) yet; retried every poll |
 | `Pending`         | False, `NotMember`        | the object is created, the KOG has not joined the user yet |
 | `Member`          | True, `Available`         | the user is a direct member of the group                 |
 
 The status follows the object at once (the controller watches the objects it owns), not only at
 the poll.
+
+**`spec.expectedUserId` (optional).** The user is found by name, and a name can later belong to somebody
+else (the account was deleted and the name taken again). With the id set, an account under the name
+with any other id is never joined and never touched: the membership says `UserIDMismatch` (no id in
+the message) and, when it is deleted, nothing is removed from the other account. It is passed on to the
+`KeycloakUserGroupMembership` (keycloak-provider-kog 0.29.0 or later). With an older provider, whose CRD
+would drop the field, the create is refused with an error that says so (checked with a dry run) rather
+than joining by name alone; an object that already exists without the id is an error too (the field is
+immutable there: delete it to have it created again). Immutable once set, and it cannot be added to an
+existing `GroupMembership`. The access request sets it from `status.keycloakUserId`.
+
+### Upgrading to a release that sets `spec.expectedUserId`
+
+An access request always sets `spec.expectedUserId` on the `GroupMembership` it makes, so the provider
+must be upgraded **first**: keycloak-config-kog 0.29.0 is the first release that has the field, and with an older one
+installed a new membership waits with an error that names `spec.expectedUserId` (nothing is joined by name alone). Then upgrade
+identity-lifecycle. A `GroupMembership` made by an earlier release has no id and stays valid as it is, with the protection it
+had: it is the same membership for the request that is waiting on it.
 
 ### Upgrading from a release that wrote the membership itself
 
@@ -408,7 +444,7 @@ See [examples/groupmembership.yaml](examples/groupmembership.yaml).
 `accessRequest.group` to the group's full path (for the old default, `/tenants`; check the path in the realm if the group is not at the top).
 A bare name is never accepted or converted.
 
-Install **keycloak-config-kog >= 0.23.0** first (the chart annotation `krateo.io/requires-keycloak-config-kog` says so): every
+Install **keycloak-config-kog >= 0.29.0** first (the chart annotation `krateo.io/requires-keycloak-config-kog` says so): every
 membership, including the ones the AccessRequest join and the adoption create, is written through its `KeycloakUserGroupMembership`
 kind. Then:
 
@@ -427,7 +463,7 @@ kind. Then:
   core-provider (>= 2.13.172) can render the chart without a caller's values and record the images of both pods (the controller and the
   intake). Nothing to set. It holds placeholders and is never applied to a cluster.
 
-## Access requests (joiner, from a public form)
+## Account requests (joiner, from a public form)
 
 An `AccessRequest` (`accessrequests.identity.krateo.io`, namespaced, one namespace:
 `accessRequest.namespace`) asks for a platform account. Nobody files one by hand, and nothing
@@ -700,7 +736,9 @@ ones before it):
    `identity.krateo.io/user` so the leaver removes it, and the controller waits for it to report the user `Member`
    (read from Keycloak by the KOG): `status.group` is set then, and no email goes out before. Until then Ready says
    `GroupMembershipPending` (a Warning event after 5 minutes); a `GroupMembership` of that name asking for another
-   membership is `GroupMembershipConflict`, never overwritten.
+   membership is `GroupMembershipConflict`, never overwritten. That is also what somebody meets who left, whose account
+   was deleted, and who asks again with the same address: the old GroupMembership is for the account of then. A cluster
+   administrator deletes it, and the request goes on; the chart gives the deciders no rights on GroupMemberships.
 3. **The set-password email**: `PUT .../users/{id}/execute-actions-email` with
    `["VERIFY_EMAIL","UPDATE_PASSWORD"]` (a list per installation, `accessRequest.email.actions`: a closed list
    of VERIFY_EMAIL, UPDATE_PASSWORD and CONFIGURE_TOTP, which also makes the person set up an authenticator app in the
@@ -1148,8 +1186,9 @@ person and the groups they join. The person sets their own password from a mail;
 Example: [examples/account-invitation/invite.yaml](examples/account-invitation/invite.yaml); one object per state, for tests of a page: [examples/account-invitation/states](examples/account-invitation/states).
 
 Off by default. It needs `accessRequest.enabled` (the render fails without it: the namespace, the deciders and the
-Keycloak settings come from there), the CRD from `identity-lifecycle-crds` and Kyverno >= 1.19. While it is off, an
-upgrade changes nothing except that the CRD is installed.
+Keycloak settings come from there), the CRD from `identity-lifecycle-crds`, Kyverno >= 1.19 and keycloak-config-kog >= 0.29.0
+(the first with `spec.expectedUserId`; with an older one nobody joins a group and no mail goes out). While it is off, an upgrade
+changes nothing except that the CRD is installed.
 
 ```yaml
 accountInvitation:
@@ -1174,14 +1213,15 @@ accountInvitation:
 2. The account is created, carrying the invitation's UID in the user attribute `krateo-access-request-uid`, the one access
    requests use. An account that exists already is never taken over.
 3. With `accessRequest.authn.usernameReserve.enabled`, the username is reserved at authn.
-4. The person joins each group through a `GroupMembership`.
+4. The person joins each group through a `GroupMembership` that carries the account's id (`spec.expectedUserId`). Should the
+   username go to another account first, that account joins nothing, no mail goes out, and the invitation says `UserIDMismatch`.
 5. The identity provider mails a link to confirm the address and set a password, and, where `accessRequest.email.actions` says so,
    to set up an authenticator app in the same visit.
-6. The first sign-in ends the invitation.
+6. The first sign-in ends the invitation. `status.mailSentAt` can be missing then, if the mail went out but its answer was lost.
 
 `status.phase` is `Creating`, `MailSent`, `SignedIn`, `Failed` or `Withdrawn`; the Ready condition says why.
 
-- **`Failed` needs an administrator.** `status.keycloakUserId` is set only when an account exists, and then it is disabled.
+- **`Failed` needs an administrator.** `status.keycloakUserId` is set only when an account was created. It is then disabled, or, if somebody deleted it meanwhile, gone: the message says which.
   Without an account the invitation can be deleted and created again at once. The exception: when the identity provider never
   answered whether it created the account, the deletion takes two minutes, in which the controller looks for it once more.
 - **Whatever does not answer is tried again** at `status.nextAttemptAt`, first after 30 seconds, doubling to 15 minutes. The
@@ -1211,10 +1251,27 @@ anything and once more before it deletes: somebody who has signed in keeps the a
 - If the controller never learned whether the account was created, it looks once more two minutes after the deletion before it
   lets go.
 
-Deleting an invitation after the first sign-in changes nothing.
+Deleting an invitation after the first sign-in changes nothing. Its GroupMemberships stay as well, and they are for that account
+only. If the account is deleted later and somebody is invited under the same username, the new invitation waits and names the old
+GroupMembership. A cluster administrator deletes it, and the invitation goes on; the chart gives the `accessRequest.deciders` no
+rights on GroupMemberships.
 
 If `accessRequest.authn.usernameReserve.enabled` is switched off while invitations are open, withdrawing one no longer
 releases the username that was reserved for it. Withdraw them first, or release those names at authn by hand.
+
+**Withdraw the open invitations before you switch `accountInvitation.enabled` off.** Without the controller they stay as they are:
+the accounts stay enabled, the mailed links stay valid, nobody can withdraw them, and deleting one, or its namespace, waits.
+This lists the invitations the controller still has to finish:
+
+```sh
+kubectl get accountinvitations.identity.krateo.io -A -o json | jq -r '.items[]
+  | select(.metadata.finalizers // [] | index("identity.krateo.io/account-invitation"))
+  | [.metadata.namespace, .metadata.name, .status.phase // "-"] | @tsv'
+```
+
+Delete them and switch the feature off when the list is empty. If that was forgotten, switch it on again: the controller finishes
+every deletion that waits. Never remove the finalizer by hand: the account would stay, enabled, with nobody responsible for it.
+Invitations in phase `SignedIn` are not affected.
 
 ### Who may do what
 
@@ -1246,6 +1303,11 @@ A group must be in `allowedGroups` or below one of them, compared segment by seg
 - Protected groups are compared without regard to case. Keycloak may write a slash inside a group's name as `~/`; for
   protection it counts as a slash, so `/x~/admins` is refused as well.
 - A group on both lists fails the render, naming it.
+
+**The lists hold until the first sign-in.** Taking a group off `allowedGroups`, or protecting it, ends every open invitation with
+that group at the next start of the controller: the account is disabled, the invitation is `Failed` with `GroupNotAllowed`, and no
+further mail goes out. A mistake in the list does the same. Correct it, delete those invitations and invite again. People who
+have signed in are not affected.
 
 The chart knows only the administrators' groups. If another group carries administrative roles in Keycloak or in the
 cluster, add it to `protectedGroups` or keep it out of `allowedGroups`.
@@ -1447,6 +1509,21 @@ controller creates such a CR only for a clientId the realm's events list as a ne
 registration, labels it and sets the request as its owner, and patches only a CR that carries that label and owner
 reference (a CR of the same name it did not create is ignored). Deciders cannot touch the CR at all: their one
 write is the decision of a request, which Kyverno attributes.
+
+## Keycloak 26.8.2 and later: the client needs `kc-admin-api`
+
+From 26.8.2 on Keycloak's Admin REST API accepts a token only if it was issued for that API. Every client identity-lifecycle
+uses at Keycloak therefore needs the built-in client scope **`kc-admin-api`** as a **default** client scope:
+`accessRequest.keycloak`, `agentRegistrationCleanup.keycloak`, `spec.identityProvider` of a `UserLifecycle` or a
+`GroupMembership`.
+
+- **Do it right after updating Keycloak.** The update creates the scope in every realm, but assigns it only to Keycloak's own
+  clients. Older versions don't have it.
+- **An optional scope is not enough.** Keycloak's notes allow it, but identity-lifecycle asks for its token without naming a
+  scope, so an optional one is not in it.
+- **How it shows:** the token is issued, and then every admin call answers **401**. A missing role answers 403. The error in
+  the log and in the conditions names the scope.
+- `krateo-keycloak-realm` from 0.19.0 on sets it (`identityLifecycle.extraDefaultClientScopes`).
 
 ## Install
 

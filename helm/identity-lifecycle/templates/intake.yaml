@@ -241,6 +241,10 @@ spec:
 {{- fail "accessRequest.intake.route.parentRef.name and .namespace must be set together (both name the Gateway that fronts the intake, the NetworkPolicy's peer): set both, or set both empty and list accessRequest.intake.networkPolicy.extraFrom" }}
 {{- end }}
 {{- $gwPeer := and $gwName $gwNs }}
+{{- $met := .metrics | default dict }}
+{{- if and $met.enabled (not $met.podLabels) }}
+{{- fail "accessRequest.intake.networkPolicy.metrics.podLabels is required with accessRequest.intake.networkPolicy.metrics.enabled: an empty selector would name every pod of the namespace" }}
+{{- end }}
 {{- if and (not $gwPeer) (not .extraFrom) }}
 {{- fail "accessRequest.intake.networkPolicy.enabled needs a peer: set accessRequest.intake.route.parentRef.name and .namespace to the Gateway that fronts the intake (in path mode too, where the installer routes), or list accessRequest.intake.networkPolicy.extraFrom (an ingress with no peers blocks everything; an empty from allows everything)" }}
 {{- end }}
@@ -278,6 +282,19 @@ spec:
       ports:
         - protocol: TCP
           port: http
+    {{- if $met.enabled }}
+    # The metrics scraper, on the metrics port only (it never reaches the http port through this rule).
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $met.namespace | default $.Release.Namespace | quote }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $met.podLabels | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: metrics
+    {{- end }}
 {{- end }}
 {{- end }}
 {{- with $in.route }}

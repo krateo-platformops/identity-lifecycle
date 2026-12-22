@@ -41,6 +41,7 @@ type account struct {
 	uids                []string
 	enabled             bool
 	logouts             int
+	joined              []string // the groups a membership put it in
 }
 
 // world is the API server, the identity provider, authn and the GroupMembership
@@ -67,6 +68,8 @@ type world struct {
 	reservedFor string        // the subject the name is reserved for
 	// down makes a kind of request fail until it is taken away.
 	down map[string]bool
+	// refuses is what such a request answers; nil: errDown.
+	refuses error
 	// trip fails the request with this number once, before or after its effect.
 	trip  int
 	after bool
@@ -118,6 +121,9 @@ func (w *world) op(kind string, effect func() error) error {
 	}
 	hit := len(w.calls) == w.trip
 	if w.down[kind] || hit && !w.after {
+		if w.refuses != nil {
+			return fmt.Errorf("user ada: %w", w.refuses)
+		}
 		return errDown
 	}
 	if err := effect(); err != nil {
@@ -386,7 +392,10 @@ func (w *world) pass() (reconcile.Result, error) {
 	}
 	if st.Phase == v1alpha1.PhaseFailed {
 		a := w.accounts[st.KeycloakUserID]
-		if (st.KeycloakUserID != "") != (a != nil && !a.enabled) {
+		// Somebody may have deleted the account meanwhile: the message says so then, and the
+		// id stays, because the withdrawal needs it.
+		gone := a == nil && strings.HasSuffix(inv.GetCondition(commonv1.TypeReady).Message, "; the account no longer exists")
+		if (st.KeycloakUserID != "") != (a != nil && !a.enabled || gone) {
 			w.t.Errorf("failed with user id %q: want one only for an account, and that disabled", st.KeycloakUserID)
 		}
 		// Only a creation that never answered may hold a failed invitation without an account.
@@ -413,13 +422,25 @@ func (w *world) memberships() {
 			}
 			continue
 		}
-		ok := w.groups[gm.Spec.Group]
-		gm.Status.Member, gm.Status.Phase = ptr.To(ok), groupmembershipv1alpha1.PhasePending
+		holder := w.named(gm.Spec.Username)
+		why := commonv1.ConditionReason("")
+		switch {
+		case gm.Spec.ExpectedUserID == "":
+			w.t.Fatalf("GroupMembership %s says nothing about whose it is", gm.Name)
+		case holder == nil:
+			why = groupmembershipv1alpha1.ReasonUserNotFound
+		case holder.id != gm.Spec.ExpectedUserID:
+			why = groupmembershipv1alpha1.ReasonUserIDMismatch
+		case !w.groups[gm.Spec.Group]:
+			why = groupmembershipv1alpha1.ReasonGroupNotFound
+		}
+		gm.Status.Member, gm.Status.Phase = ptr.To(why == ""), groupmembershipv1alpha1.PhaseMember
 		gm.Status.Conditions = nil
-		if ok {
-			gm.Status.Phase = groupmembershipv1alpha1.PhaseMember
+		if why != "" {
+			gm.Status.Phase = groupmembershipv1alpha1.PhasePending
+			gm.Status.SetConditions(commonv1.Condition{Type: commonv1.TypeReady, Status: metav1.ConditionFalse, Reason: why})
 		} else {
-			gm.Status.SetConditions(commonv1.Condition{Type: commonv1.TypeReady, Status: metav1.ConditionFalse, Reason: groupmembershipv1alpha1.ReasonGroupNotFound})
+			holder.joined = append(holder.joined, gm.Spec.Group)
 		}
 		if err := w.kube.Status().Update(context.Background(), gm); err != nil {
 			w.t.Fatal(err)

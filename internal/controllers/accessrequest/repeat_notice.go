@@ -197,14 +197,14 @@ func (r *SubmissionReconciler) repeatBody(kind repeatKind) (string, mail.Body, e
 	case repeatAccount:
 		subject = "You already have a Krateo account"
 		n.Title = "You already have an account"
-		n.Lead = "We received a new access request for this address, but an account already exists for it."
+		n.Lead = "We received a new account request for this address, but an account already exists for it."
 		n.Links = []repeatLink{{"Sign in", r.opts.PortalURL}}
 		n.Lead += " Forgot your password? Choose \"Forgot password?\" on the sign-in page."
 		n.Foot = "If you did not make this request, you can ignore this email: nothing was changed."
 	default:
 		subject = "Your Krateo request is already being reviewed"
 		n.Title = "Your request is already being reviewed"
-		n.Lead = "We received a new access request for this address, but one is already being reviewed. There is nothing more to do: you will get an email when there is a decision."
+		n.Lead = "We received a new account request for this address, but one is already being reviewed. There is nothing more to do: you will get an email when there is a decision."
 		if r.opts.PortalURL != "" {
 			n.Links = []repeatLink{{"Open the portal", r.opts.PortalURL}}
 		}

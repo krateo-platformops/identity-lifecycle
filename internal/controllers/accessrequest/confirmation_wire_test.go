@@ -81,7 +81,7 @@ func TestConfirmationOnTheWire(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := mailclient.New(mailclient.Config{Mode: mailclient.ModePlain, Host: "127.0.0.1", Port: port, Mailbox: "noreply@example.com", FromName: "Krateo"})
-	if _, err := c.Send(context.Background(), "ada@example.com", "Confirm your Krateo access request", body); err != nil {
+	if _, err := c.Send(context.Background(), "ada@example.com", "Confirm your Krateo account request", body); err != nil {
 		t.Fatal(err)
 	}
 	var raw string

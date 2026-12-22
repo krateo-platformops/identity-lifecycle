@@ -55,6 +55,8 @@ func (r *Reconciler) memberships(inv *v1alpha1.AccountInvitation) []*groupmember
 			Username:         inv.Spec.Username,
 			Group:            g,
 			IdentityProvider: groupmembershipv1alpha1.GroupMembershipIdentityProvider{Realm: r.opts.Realm},
+			// This invitation's account: whoever has the name later joins nothing with it.
+			ExpectedUserID: inv.Status.KeycloakUserID,
 		})
 		gm.Annotations[AnnotationInvitation] = inv.Name
 		gm.Annotations[AnnotationInvitationUID] = string(inv.UID)
@@ -80,7 +82,7 @@ func (r *Reconciler) withdraw(ctx context.Context, inv *v1alpha1.AccountInvitati
 		}
 	}
 	failed := func(msg string, err error) (reconcile.Result, error) {
-		if serr := r.withdrawing(ctx, inv, msg); serr != nil {
+		if serr := r.withdrawing(ctx, inv, explained(msg, err)); serr != nil {
 			return reconcile.Result{}, client.IgnoreNotFound(serr)
 		}
 		return reconcile.Result{}, fmt.Errorf("%s: %w", msg, err)

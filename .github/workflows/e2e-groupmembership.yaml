@@ -9,13 +9,13 @@ name: e2e-groupmembership
 # No credentials: every Secret is generated per run, kept in the cluster and never printed.
 #
 # The KOG chart: the published keycloak-config-kog chart KOG_VERSION (oci://ghcr.io/krateo-blueprints/charts), the first
-# release that serves KeycloakUserGroupMembership; a workflow_dispatch input can try another published version.
+# release with spec.expectedUserId on KeycloakUserGroupMembership (0.23.0 was the first to serve the kind); a workflow_dispatch input can try another published version.
 on:
   workflow_dispatch:
     inputs:
       kog_version:
         description: Published keycloak-config-kog chart version
-        default: "0.23.0"
+        default: "0.29.0"
   pull_request:
     paths:
       - hack/e2e-groupmembership.sh
@@ -64,7 +64,7 @@ jobs:
             from: "0.11.0"
             min_pass: "40"
     env:
-      KOG_VERSION: ${{ inputs.kog_version || '0.23.0' }}
+      KOG_VERSION: ${{ inputs.kog_version || '0.29.0' }}
       OASGEN_VERSION: "1.15.0"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

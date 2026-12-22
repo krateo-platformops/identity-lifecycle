@@ -1,0 +1,29 @@
+# Needs an administrator: the allowed groups changed after the mail went out, before the first sign-in. The account is disabled (status.keycloakUserId is set).
+apiVersion: identity.krateo.io/v1alpha1
+kind: AccountInvitation
+metadata:
+  name: ada
+  namespace: krateo-access-requests
+  creationTimestamp: "2026-12-22T09:00:00Z"
+  annotations:
+    access.krateo.io/invited-by: grace
+  finalizers:
+    - identity.krateo.io/account-invitation
+spec:
+  username: ada
+  email: ada@example.com
+  firstName: Ada
+  lastName: Example
+  groups:
+    - /team-b
+status:
+  phase: Failed
+  invitedBy: grace
+  keycloakUserId: 6f1c1f0e-3f0b-4c55-9a0e-5b8f0f0a1b2c
+  mailSentAt: "2026-12-22T09:00:12Z"
+  conditions:
+    - type: Ready
+      status: "False"
+      reason: GroupNotAllowed
+      message: group /team-b is not allowed any more; the account is disabled
+      lastTransitionTime: "2026-12-22T10:30:00Z"
