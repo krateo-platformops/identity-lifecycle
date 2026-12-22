@@ -1,0 +1,98 @@
+name: e2e-groups
+
+# The groups service end to end (hack/e2e-groups.sh) on a throwaway kind cluster: this tree's chart and an image built
+# from it, a real Keycloak, and the real authn (published chart AUTHN_VERSION): a real sign-in, a real step-up with an
+# OTP, POST /exchange for the service's audience. The setup of authn, Keycloak and the realm is authn's own Keycloak
+# harness (go/authn/hack/e2e/keycloak of krateoplatformops/authn, the same tag as the chart), which runs this
+# script as its SCENARIO. No credentials: every Secret is generated per run, kept in the cluster and never printed.
+on:
+  workflow_dispatch:
+    inputs:
+      authn_version:
+        description: Published authn chart version (and the tag of the harness); 0.75.0 is the first with POST /exchange
+        default: "0.79.0"
+      keycloak_image:
+        description: Keycloak image
+        default: quay.io/keycloak/keycloak:26.8.3
+  pull_request:
+    paths:
+      - hack/e2e-groups.sh
+      - hack/audit-lines.sh
+      - .github/workflows/e2e-groups.yaml
+      - internal/groups/**
+      - internal/clients/idp/**
+      - main.go
+      - Dockerfile
+      - go.mod
+      - go.sum
+      - helm/identity-lifecycle/**
+      - helm/identity-lifecycle-crds/**
+  push:
+    branches:
+      - main
+    paths:
+      - hack/e2e-groups.sh
+      - .github/workflows/e2e-groups.yaml
+      - internal/groups/**
+      - helm/identity-lifecycle/**
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      AUTHN_VERSION: ${{ inputs.authn_version || '0.79.0' }}
+      KC_IMAGE: ${{ inputs.keycloak_image || 'quay.io/keycloak/keycloak:26.8.3' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v3.19.0
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          install_only: true
+      - name: build the image from this tree
+        run: docker build -t identity-lifecycle:e2e .
+      - name: authn's Keycloak harness, at the chart's tag
+        run: git clone --quiet --depth 1 --branch "$AUTHN_VERSION" https://github.com/krateoplatformops/authn.git "$RUNNER_TEMP/authn"
+      - name: e2e
+        env:
+          OUT: ${{ runner.temp }}/out
+        run: |
+          set -euo pipefail
+          export KUBECONFIG="$RUNNER_TEMP/kind.kubeconfig"
+          kind create cluster --name e2e --kubeconfig "$KUBECONFIG" --wait 120s
+          kind load docker-image identity-lifecycle:e2e --name e2e
+          docker pull -q "$KC_IMAGE" >/dev/null && kind load docker-image "$KC_IMAGE" --name e2e
+          H=$RUNNER_TEMP/authn/go/authn/hack/e2e/keycloak
+          export AUTHN_E2E_DIR=$H IL_CHART_DIR=$PWD/helm/identity-lifecycle IL_IMAGE=identity-lifecycle:e2e
+          export SCENARIO=$PWD/hack/e2e-groups.sh NS=krateo-system KC_PULL_POLICY=Never
+          # krateo-groups: the service's audience; the step-up it is exchanged from may be 15 minutes old (the service itself
+          # refuses one older than 5). krateo-other: another audience, to show it is refused.
+          export AUTHN_HELM_ARGS="--set audienceExchange.audiences[0].audience=krateo-groups --set audienceExchange.audiences[0].ttl=5m --set audienceExchange.audiences[0].stepUpMaxAge=15m --set audienceExchange.audiences[1].audience=krateo-other --set audienceExchange.audiences[1].ttl=5m"
+          mkdir -p "$OUT"
+          bash "$H/cluster.sh" 2>&1 | tee "$RUNNER_TEMP/e2e.log"
+      - name: the scenario ran and reported no failure
+        if: always()
+        run: |
+          set -euo pipefail
+          grep -E '^(PASS|FAIL|SUMMARY)' "$RUNNER_TEMP/e2e.log" | grep -vE '^PASS' || true
+          grep -qE '^SUMMARY FAILS=0$' "$RUNNER_TEMP/e2e.log"
+          n=$(grep -c '^PASS ' "$RUNNER_TEMP/e2e.log")
+          echo "$n PASS lines (floor 120)"
+          test "$n" -ge 120
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: e2e-groups
+          path: |
+            ${{ runner.temp }}/e2e.log
+            ${{ runner.temp }}/out/examples
+            ${{ runner.temp }}/out/*.log
+          if-no-files-found: warn
+      - name: delete the cluster
+        if: always()
+        run: kind delete cluster --name e2e --kubeconfig "$RUNNER_TEMP/kind.kubeconfig" || true
