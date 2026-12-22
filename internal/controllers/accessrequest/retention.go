@@ -367,6 +367,16 @@ func (r *retention) patchStatus(ctx context.Context, cr *accessrequestv1alpha1.A
 	return r.c.kube.Status().Patch(ctx, cr, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
 }
 
+// patchStatusAfterCRM stores what the CRM cleanup did. The CRM has acted by now, so the patch carries no resource-version
+// precondition: it names only the fields this controller alone writes (status.crm.retention*), and a conflict with another writer
+// of the request must not lose it, or the next pass would repeat the cleanup (a second intent under the same request id, and a
+// result about a contact that is already gone).
+func (r *retention) patchStatusAfterCRM(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest, mutate func(*accessrequestv1alpha1.AccessRequestStatus)) error {
+	base := cr.DeepCopy()
+	mutate(&cr.Status)
+	return r.c.kube.Status().Patch(ctx, cr, client.MergeFrom(base))
+}
+
 // withPreview marks the record with whether the namespace is the preview sandbox, read from
 // the apiserver, never from the object.
 func (r *retention) withPreview(ctx context.Context, ev audit.Event) audit.Event {
@@ -475,7 +485,7 @@ func (r *retention) cleanCRM(ctx context.Context, cr *accessrequestv1alpha1.Acce
 			failed.Message = bodyCRMCleanupFailed
 			r.sink.Record(ctx, resultOf(r.withPreview(ctx, failed), reqID, audit.OutcomeFailure))
 			next := metav1.NewTime(now)
-			perr := r.patchStatus(ctx, cr, func(s *accessrequestv1alpha1.AccessRequestStatus) {
+			perr := r.patchStatusAfterCRM(ctx, cr, func(s *accessrequestv1alpha1.AccessRequestStatus) {
 				if s.CRM == nil {
 					s.CRM = &accessrequestv1alpha1.CRMStatus{}
 				}
@@ -493,7 +503,7 @@ func (r *retention) cleanCRM(ctx context.Context, cr *accessrequestv1alpha1.Acce
 			return false, perr
 		}
 		at := metav1.NewTime(now)
-		if err := r.patchStatus(ctx, cr, func(s *accessrequestv1alpha1.AccessRequestStatus) {
+		if err := r.patchStatusAfterCRM(ctx, cr, func(s *accessrequestv1alpha1.AccessRequestStatus) {
 			if s.CRM == nil {
 				s.CRM = &accessrequestv1alpha1.CRMStatus{}
 			}
@@ -518,7 +528,7 @@ func (r *retention) cleanCRM(ctx context.Context, cr *accessrequestv1alpha1.Acce
 				"the audit record of the CRM cleanup is not confirmed: the audit plane is off or the sink did not accept it")
 		}
 		at := metav1.NewTime(now)
-		if err := r.patchStatus(ctx, cr, func(s *accessrequestv1alpha1.AccessRequestStatus) {
+		if err := r.patchStatusAfterCRM(ctx, cr, func(s *accessrequestv1alpha1.AccessRequestStatus) {
 			s.CRM.RetentionRecordedAt, s.CRM.RetentionRequestID = &at, ""
 		}); err != nil {
 			return false, fmt.Errorf("the CRM cleanup record was confirmed but cannot be persisted: %w", err)

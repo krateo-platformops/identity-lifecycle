@@ -38,6 +38,8 @@ type fakeGateway struct {
 	archiveErr error
 	updateErr  error
 	updated    map[string]string
+	// onArchive, when set, runs inside the archive call: another writer touching the request while HubSpot is being called.
+	onArchive func()
 }
 
 func (g *fakeGateway) rec(k, a string) {
@@ -66,6 +68,9 @@ func (g *fakeGateway) Subscribed(_ context.Context, _, _ string, _ int64) (bool,
 }
 func (g *fakeGateway) ArchiveContact(_ context.Context, _, id string) (hubspot.Write, error) {
 	g.rec("archive", id)
+	if g.onArchive != nil {
+		g.onArchive()
+	}
 	return hubspot.Write{Method: http.MethodDelete, Status: 204}, g.archiveErr
 }
 func (g *fakeGateway) UpdateContact(_ context.Context, _ string, ref hubspot.ContactRef, p map[string]string) (hubspot.Write, error) {
@@ -493,5 +498,47 @@ func TestCRMCleanupRecordCarriesTheProvider(t *testing.T) {
 		if e.CRMProvider != "" {
 			t.Fatalf("%s carries a CRM provider", e.Action)
 		}
+	}
+}
+
+// Another writer touches the request while HubSpot is being called: the CRM has acted, so the result is stored whatever the
+// request's resource version has become. The cleanup is not repeated (a second pass would find the contact gone), and its audit
+// trail is one intent and one result, of the archive, under one request id.
+func TestHubSpotCleanupIsStoredAfterAConcurrentWrite(t *testing.T) {
+	form := at0(2 * retentionWindow)
+	gw := &fakeGateway{contact: &hubspot.Contact{ID: "42", CreatedAt: form.Add(time.Second)}}
+	h := hsRetHarness(t, gw, form, true)
+	gw.onArchive = func() {
+		cur, ok := h.get("old")
+		if !ok {
+			t.Fatal("the request is gone")
+		}
+		cur.Annotations = map[string]string{"example.invalid/touched": "yes"}
+		if err := h.kube.Update(context.Background(), cur); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.sweep()
+	h.mustBeDeleted("old")
+	archives, intents, results := 0, 0, 0
+	for _, c := range gw.calls {
+		if c.kind == "archive" {
+			archives++
+		}
+	}
+	ids := map[string]bool{}
+	for _, e := range h.sink.events {
+		if e.Action != auditActionCRMCleanup {
+			continue
+		}
+		ids[e.RequestID] = true
+		if e.RecordPhase == audit.RecordPhaseIntent {
+			intents++
+		} else {
+			results++
+		}
+	}
+	if archives != 1 || intents != 1 || results != 1 || len(ids) != 1 {
+		t.Fatalf("archive calls %d, intents %d, results %d, request ids %d: want 1, 1, 1, 1", archives, intents, results, len(ids))
 	}
 }
