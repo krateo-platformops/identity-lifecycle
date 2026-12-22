@@ -77,6 +77,9 @@ type world struct {
 	// before runs right before a request of this kind takes effect.
 	before map[string]func()
 
+	// holdGroups: a GroupMembership ends only when memberships plays its controller.
+	holdGroups bool
+
 	events []string
 }
 
@@ -227,6 +230,25 @@ func (w *world) Logout(_ context.Context, username string) (idp.Write, error) {
 	return idp.Write{Method: "POST", Status: 204}, err
 }
 
+// DeleteUser refuses what must never happen: deleting an account that is still open, or
+// one whose memberships are still there.
+func (w *world) DeleteUser(_ context.Context, id string) (idp.Write, error) {
+	status := 204
+	err := w.op("delete user", func() error {
+		a := w.accounts[id]
+		if a == nil {
+			status = 404
+			return nil
+		}
+		if a.enabled || a.logouts == 0 || len(w.gms()) != 0 || w.signedIn {
+			w.t.Errorf("deleted too early or without right: %+v, %d memberships, signed in %v", a, len(w.gms()), w.signedIn)
+		}
+		delete(w.accounts, id)
+		return nil
+	})
+	return idp.Write{Method: "DELETE", Status: status}, err
+}
+
 func (w *world) GroupExists(_ context.Context, path string) (ok bool, err error) {
 	err = w.op("group", func() error { ok = w.groups[path]; return nil })
 	return ok, err
@@ -318,6 +340,9 @@ func (r recorder) WithAnnotations(...string) plumbingevent.Recorder { return r }
 func (w *world) reconciler() *Reconciler {
 	kube := interceptor.NewClient(w.kube.(client.WithWatch), interceptor.Funcs{
 		Create: func(ctx context.Context, c client.WithWatch, o client.Object, opts ...client.CreateOption) error {
+			if w.holdGroups {
+				o.SetFinalizers([]string{"test/leave"})
+			}
 			return w.op("k8s create", func() error { return c.Create(ctx, o, opts...) })
 		},
 		Update: func(ctx context.Context, c client.WithWatch, o client.Object, opts ...client.UpdateOption) error {
@@ -330,7 +355,7 @@ func (w *world) reconciler() *Reconciler {
 			return w.op("k8s status", func() error { return c.SubResource(sub).Update(ctx, o, opts...) })
 		},
 	})
-	r := NewReconciler(&provisioning.Steps{Gateway: w, Names: w, Reservations: w, Kube: kube, Reader: w.kube}, w, w, w.opts, logging.NewNopLogger(), recorder{w})
+	r := NewReconciler(&provisioning.Steps{Gateway: w, Names: w, Reservations: w, Kube: kube, Reader: w.kube}, w, w, w, w.opts, logging.NewNopLogger(), recorder{w})
 	r.now = func() time.Time { return w.now }
 	return r
 }
@@ -377,6 +402,13 @@ func (w *world) pass() (reconcile.Result, error) {
 // memberships plays the GroupMembership controller and the KOG.
 func (w *world) memberships() {
 	for _, gm := range w.gms() {
+		if !gm.DeletionTimestamp.IsZero() {
+			gm.Finalizers = nil
+			if err := w.kube.Update(context.Background(), gm); err != nil {
+				w.t.Fatal(err)
+			}
+			continue
+		}
 		ok := w.groups[gm.Spec.Group]
 		gm.Status.Member, gm.Status.Phase = ptr.To(ok), groupmembershipv1alpha1.PhasePending
 		gm.Status.Conditions = nil

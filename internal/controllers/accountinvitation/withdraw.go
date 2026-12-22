@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/http"
 	"time"
 
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
@@ -40,6 +41,7 @@ const lateAccountWait = 2 * time.Minute
 const (
 	auditActionDisable = "deactivate.user"
 	auditActionLogout  = "session.logout"
+	auditActionDelete  = "user.delete"
 )
 
 // memberships are the GroupMemberships the invitation asks for, one per group, each with
@@ -60,11 +62,13 @@ func (r *Reconciler) memberships(inv *v1alpha1.AccountInvitation) []*groupmember
 	return all
 }
 
-// withdraw ends an invitation that is being deleted. Before the first sign-in the account
-// is disabled, its sessions are ended and the memberships of this invitation deleted;
-// afterwards nothing is touched. The account itself is never deleted. Every step can be
-// repeated, and the finalizer goes last. A failure is returned: the queue's backoff tries
-// again (Setup), because a next attempt in the status belongs to phase Creating alone.
+// withdraw ends an invitation that is being deleted. After the first sign-in nothing is
+// touched. Before it, the account is disabled, its sessions and the memberships of this
+// invitation are ended, and an account nobody ever signed in to is deleted, so that the
+// person can be invited again, with the mistake corrected: a username and an address
+// belong to one account only. Every step can be repeated, and the finalizer goes last. A
+// failure is returned: the queue's backoff tries again (Setup), because a next attempt in
+// the status belongs to phase Creating alone.
 func (r *Reconciler) withdraw(ctx context.Context, inv *v1alpha1.AccountInvitation) (reconcile.Result, error) {
 	if inv.Status.SignedInAt != nil {
 		return reconcile.Result{}, r.release(ctx, inv)
@@ -95,21 +99,16 @@ func (r *Reconciler) withdraw(ctx context.Context, inv *v1alpha1.AccountInvitati
 			return again(wait)
 		}
 	}
-	ended := "the invitation was withdrawn; no account was found"
-	if own != nil {
-		ended = "the invitation was withdrawn; the account is disabled"
+	// Withdrawn means closed: from then on the account is this withdrawal's to end.
+	if own != nil && inv.Status.Phase != v1alpha1.PhaseWithdrawn {
 		// A pass may have stopped before it stored the id: authn is asked by it below.
 		if err := r.store(ctx, inv, func(st *v1alpha1.AccountInvitationStatus) { st.KeycloakUserID = own.ID }); err != nil {
 			return reconcile.Result{}, client.IgnoreNotFound(err)
 		}
 		// Asked now, not taken from an earlier look: somebody who has signed in keeps the
 		// account. Without an answer nothing is decided.
-		v, err := r.steps.CheckName(ctx, request(inv), r.claimant(inv), true)
-		switch provisioning.SignedIn(v, err, r.opts.NamesReserved) {
+		switch signIn, err := r.askSignedIn(ctx, inv); signIn {
 		case provisioning.SignInUnknown:
-			if err == nil {
-				err = errors.New("authn does not say signedIn: it needs 0.82.0 or later where names are reserved")
-			}
 			return failed("it could not be checked whether the person has signed in; it is tried again", err)
 		case provisioning.HasSignedIn:
 			r.rec.Event(inv, plumbingevent.Normal(reasonKept, actionWithdraw, "the person has signed in: the account stays as it is"))
@@ -118,19 +117,51 @@ func (r *Reconciler) withdraw(ctx context.Context, inv *v1alpha1.AccountInvitati
 		if err := r.closeAccount(ctx, inv, own.Username); err != nil {
 			return failed("the account could not be disabled; it is tried again", err)
 		}
+		if err := r.store(ctx, inv, func(st *v1alpha1.AccountInvitationStatus) {
+			st.Phase = v1alpha1.PhaseWithdrawn
+			r.ready(st, metav1.ConditionFalse, commonv1.ReasonDeleting, "the account is disabled; the withdrawal goes on")
+		}); err != nil {
+			return reconcile.Result{}, client.IgnoreNotFound(err)
+		}
 	}
-	if err := r.leave(ctx, inv); err != nil {
+
+	// The memberships go while the account still exists, and all the way: the next
+	// invitation of this name asks for memberships of the same names.
+	left, err := r.leave(ctx, inv)
+	if err != nil {
 		return failed("a group membership could not be deleted; it is tried again", err)
 	}
-	if r.opts.NamesReserved && inv.Status.KeycloakUserID != "" {
-		a := r.steps.Release(ctx, request(inv), *r.claimant(inv))
-		if !a.Done() {
-			return failed(a.Message(), errors.New(a.Cause)) // it says what an operator has to do
+	if left {
+		if err := r.withdrawing(ctx, inv, "waiting for the group memberships to end"); err != nil {
+			return reconcile.Result{}, client.IgnoreNotFound(err)
 		}
-		if a.Outcome == authn.InUse {
-			// Between the question above and the disabling. An administrator asked for the
-			// withdrawal: the account stays disabled, and the name stays with it.
+		return again(membershipPoll)
+	}
+
+	ended := "the invitation was withdrawn; no account was found"
+	if own == nil && inv.Status.KeycloakUserID != "" {
+		ended = "the invitation was withdrawn; the account no longer exists"
+	}
+	if inv.Status.KeycloakUserID != "" {
+		meanwhile, msg, err := r.signedInMeanwhile(ctx, inv, own != nil)
+		if err != nil {
+			return failed(msg, err)
+		}
+		switch {
+		case meanwhile:
+			// An administrator asked for the withdrawal: the account stays disabled, and
+			// the name stays with it.
+			ended = "the invitation was withdrawn; the account is disabled and kept, because the person signed in meanwhile"
 			r.rec.Event(inv, plumbingevent.Warning(reasonSignedInMeanwhile, actionWithdraw, errors.New("the person signed in while the invitation was withdrawn: the account stays disabled")))
+		case own != nil && !provisioning.CreatedFor(own, AttributeInvitationUID, string(inv.UID)):
+			// Known by its id alone, in a realm that drops the attribute. Enough to disable
+			// it, not to delete it.
+			ended = "the invitation was withdrawn; the account is disabled, but not deleted, because it does not carry the invitation's mark (the realm does not keep the user attribute " + AttributeInvitationUID + ")"
+		case own != nil:
+			if err := r.remove(ctx, inv, own.ID); err != nil {
+				return failed("the account could not be deleted; it is tried again", err)
+			}
+			ended = "the invitation was withdrawn; the account was deleted, nobody had signed in to it"
 		}
 	}
 	if err := r.store(ctx, inv, func(st *v1alpha1.AccountInvitationStatus) {
@@ -141,6 +172,48 @@ func (r *Reconciler) withdraw(ctx context.Context, inv *v1alpha1.AccountInvitati
 	}
 	r.rec.Event(inv, plumbingevent.Normal(reasonWithdrawn, actionWithdraw, ended))
 	return reconcile.Result{}, r.release(ctx, inv)
+}
+
+// askSignedIn asks authn whether the person has signed in. Unknown comes with an error.
+func (r *Reconciler) askSignedIn(ctx context.Context, inv *v1alpha1.AccountInvitation) (provisioning.SignIn, error) {
+	v, err := r.steps.CheckName(ctx, request(inv), r.claimant(inv), true)
+	signIn := provisioning.SignedIn(v, err, r.opts.NamesReserved)
+	if signIn == provisioning.SignInUnknown && err == nil {
+		err = errors.New("authn does not say signedIn: it needs 0.82.0 or later where names are reserved")
+	}
+	return signIn, err
+}
+
+// signedInMeanwhile asks once more, now that nobody can sign in to the account any more,
+// and gives up the reservation: a name that is in use answers so, and that is the surest
+// sign. Both come before the account is deleted. An error comes with what to say.
+func (r *Reconciler) signedInMeanwhile(ctx context.Context, inv *v1alpha1.AccountInvitation, exists bool) (yes bool, msg string, err error) {
+	if exists {
+		signIn, err := r.askSignedIn(ctx, inv)
+		if signIn == provisioning.SignInUnknown {
+			return false, "it could not be checked whether the person has signed in; it is tried again", err
+		}
+		yes = signIn == provisioning.HasSignedIn
+	}
+	if r.opts.NamesReserved {
+		a := r.steps.Release(ctx, request(inv), *r.claimant(inv))
+		if !a.Done() {
+			return false, a.Message(), errors.New(a.Cause) // it says what an operator has to do
+		}
+		yes = yes || a.Outcome == authn.InUse
+	}
+	return yes, "", nil
+}
+
+// remove deletes the account for good, with its own audit record. One that is gone
+// already gets none.
+func (r *Reconciler) remove(ctx context.Context, inv *v1alpha1.AccountInvitation, id string) error {
+	w, err := r.remover.DeleteUser(ctx, id)
+	if w.Status != http.StatusNotFound {
+		provisioning.Emit(ctx, r.audit, request(inv), provisioning.Record{Action: auditActionDelete, Verb: "delete", Address: r.steps.Address,
+			Success: "account deleted", Failure: "account deletion failed", Write: w, Err: err})
+	}
+	return err
 }
 
 // withdrawing says how far the withdrawal is. The wait of a step before it is over.
@@ -210,17 +283,25 @@ func (r *Reconciler) ownAccount(ctx context.Context, inv *v1alpha1.AccountInvita
 	return &idp.User{ID: id, Username: inv.Spec.Username}, nil
 }
 
-// leave deletes the GroupMemberships made for this invitation.
-func (r *Reconciler) leave(ctx context.Context, inv *v1alpha1.AccountInvitation) error {
+// leave deletes the GroupMemberships made for this invitation. left says that some are
+// still on their way out.
+func (r *Reconciler) leave(ctx context.Context, inv *v1alpha1.AccountInvitation) (left bool, err error) {
 	for _, want := range r.memberships(inv) {
+		key := client.ObjectKeyFromObject(want)
 		gm := &groupmembershipv1alpha1.GroupMembership{}
-		err := r.reader.Get(ctx, client.ObjectKeyFromObject(want), gm)
+		err := r.reader.Get(ctx, key, gm)
 		if err == nil && gm.Annotations[AnnotationInvitationUID] == string(inv.UID) {
-			err = r.kube.Delete(ctx, gm, client.Preconditions{UID: &gm.UID})
+			if gm.DeletionTimestamp.IsZero() {
+				err = r.kube.Delete(ctx, gm, client.Preconditions{UID: &gm.UID})
+			}
+			if err == nil {
+				err = r.reader.Get(ctx, key, gm)
+				left = left || err == nil
+			}
 		}
 		if err != nil && !kerrors.IsNotFound(err) {
-			return err
+			return false, err
 		}
 	}
-	return nil
+	return left, nil
 }

@@ -1190,12 +1190,21 @@ accountInvitation:
 - **`access.krateo.io/resend`** sends the mail once more per value, at least a minute after the last one, and not after the
   first sign-in. One that fails is not repeated by itself.
 
-### Withdrawing
+### Withdrawing, and correcting a mistake
 
-Deleting an invitation before the first sign-in disables the account, ends its sessions, deletes the memberships of this
-invitation and releases the username. The account itself is not deleted; that is the leaver's decision. The controller asks
-authn right before it disables anything: somebody who has signed in keeps the account as it is. Without an answer it waits.
-If it never learned whether the account was created, it looks once more two minutes after the deletion before it lets go.
+An invitation cannot be changed. To correct one, delete it and create it again; the same username and address can be used.
+
+Deleting an invitation before the first sign-in disables the account, ends its sessions, ends the memberships of this
+invitation, releases the username and then **deletes the account**. The controller asks authn right before it disables
+anything and once more before it deletes: somebody who has signed in keeps the account. Without an answer it waits.
+
+- **"Signed in" means at Krateo.** If other applications use the same realm, the person may have set the password from the
+  mail and used one of those. The controller does not see that.
+- Only an account that carries this invitation's UID is deleted. In a realm that does not keep the user attribute
+  `krateo-access-request-uid`, it is disabled and stays.
+- If the person signs in while the invitation is being withdrawn, the account stays, disabled.
+- If the controller never learned whether the account was created, it looks once more two minutes after the deletion before it
+  lets go.
 
 Deleting an invitation after the first sign-in changes nothing.
 

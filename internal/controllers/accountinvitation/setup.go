@@ -124,7 +124,7 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 			ClientSecret: secret, Insecure: ar.KeycloakInsecure})
 		steps := &provisioning.Steps{Gateway: kc, Address: ar.KeycloakBaseURL, Names: names, Reservations: names,
 			Kube: mgr.GetClient(), Reader: mgr.GetAPIReader(), Audit: o.Audit}
-		return NewReconciler(steps, kc, kc, settings, log, plumbingevent.NewAPIRecorder(events)).Reconcile(ctx, req)
+		return NewReconciler(steps, kc, kc, kc, settings, log, plumbingevent.NewAPIRecorder(events)).Reconcile(ctx, req)
 	})
 
 	opts := o.Controller.ForControllerRuntime()
@@ -159,7 +159,7 @@ func invitationOf(namespace string) handler.MapFunc {
 // member flag.
 var membershipReported = predicate.Funcs{
 	CreateFunc:  func(event.CreateEvent) bool { return false },
-	DeleteFunc:  func(event.DeleteEvent) bool { return false },
+	DeleteFunc:  func(event.DeleteEvent) bool { return true }, // a withdrawal waits for it
 	GenericFunc: func(event.GenericEvent) bool { return false },
 	UpdateFunc: func(e event.UpdateEvent) bool {
 		o, ok1 := e.ObjectOld.(*groupmembershipv1alpha1.GroupMembership)

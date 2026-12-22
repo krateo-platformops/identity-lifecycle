@@ -75,6 +75,9 @@ func TestWhatWakesIt(t *testing.T) {
 	if !membershipReported.Update(event.UpdateEvent{ObjectOld: gm, ObjectNew: now}) || membershipReported.Update(event.UpdateEvent{ObjectOld: gm, ObjectNew: gm}) {
 		t.Error("want a change of the member flag to wake it, and nothing else")
 	}
+	if !membershipReported.Delete(event.DeleteEvent{Object: gm}) {
+		t.Error("a membership that is gone does not wake a withdrawal")
+	}
 	if got := invitationOf(ns)(t.Context(), gm); len(got) != 1 || got[0].Name != "ada" {
 		t.Errorf("mapped to %v", got)
 	}

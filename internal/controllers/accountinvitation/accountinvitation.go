@@ -77,6 +77,12 @@ type Accounts interface {
 	Logout(ctx context.Context, username string) (idp.Write, error)
 }
 
+// Remover deletes an account for good (idp.Keycloak). Only a withdrawal uses it, for an
+// account of its own that nobody ever signed in to.
+type Remover interface {
+	DeleteUser(ctx context.Context, id string) (idp.Write, error)
+}
+
 // Groups tells whether a group exists (idp.Keycloak).
 type Groups interface {
 	GroupExists(ctx context.Context, path string) (bool, error)
@@ -106,6 +112,7 @@ type Reconciler struct {
 	reader   client.Reader // uncached: every decision is on the stored status
 	steps    *provisioning.Steps
 	accounts Accounts
+	remover  Remover
 	groups   Groups
 	opts     Settings
 	log      logging.Logger
@@ -116,7 +123,7 @@ type Reconciler struct {
 }
 
 // NewReconciler builds the reconciler. steps carries the clients.
-func NewReconciler(steps *provisioning.Steps, accounts Accounts, groups Groups, s Settings, log logging.Logger, rec plumbingevent.Recorder) *Reconciler {
+func NewReconciler(steps *provisioning.Steps, accounts Accounts, remover Remover, groups Groups, s Settings, log logging.Logger, rec plumbingevent.Recorder) *Reconciler {
 	if s.BackoffBase <= 0 {
 		s.BackoffBase = DefaultBackoffBase
 	}
@@ -129,7 +136,7 @@ func NewReconciler(steps *provisioning.Steps, accounts Accounts, groups Groups, 
 	if s.PollInterval <= 0 {
 		s.PollInterval = membershipPoll
 	}
-	return &Reconciler{kube: steps.Kube, reader: steps.Reader, steps: steps, accounts: accounts, groups: groups, opts: s,
+	return &Reconciler{kube: steps.Kube, reader: steps.Reader, steps: steps, accounts: accounts, remover: remover, groups: groups, opts: s,
 		log: log, rec: rec, audit: steps.Audit, tracer: otel.Tracer(tracerName), now: time.Now}
 }
 

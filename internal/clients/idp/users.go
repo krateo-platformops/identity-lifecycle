@@ -254,3 +254,28 @@ func (k *Keycloak) ExecuteActionsEmail(ctx context.Context, userID string, e Act
 	}
 	return w, nil
 }
+
+// DeleteUser deletes the user with this id for good. A user that does not exist is done:
+// the Write then carries the 404.
+//
+//	DELETE /admin/realms/{realm}/users/{id}
+//
+// Needs the realm-management role manage-users. It is on no interface of this package:
+// a caller that may delete says so with one of its own.
+func (k *Keycloak) DeleteUser(ctx context.Context, id string) (Write, error) {
+	if id == "" {
+		return Write{}, errors.New("keycloak: delete user: no id")
+	}
+	tok, err := k.token(ctx)
+	if err != nil {
+		return Write{}, err
+	}
+	w, err := k.do(ctx, tok, http.MethodDelete, fmt.Sprintf("%s/admin/realms/%s/users/%s", k.baseURL(), url.PathEscape(k.opts.Realm), url.PathEscape(id)))
+	switch {
+	case err != nil:
+		return w, err
+	case w.Status == http.StatusNoContent, w.Status == http.StatusNotFound:
+		return w, nil
+	}
+	return w, fmt.Errorf("keycloak: delete user %s: unexpected status %d", id, w.Status)
+}
