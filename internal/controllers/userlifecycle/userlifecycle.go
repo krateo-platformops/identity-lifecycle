@@ -459,7 +459,7 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 	if err != nil {
 		return reconciler.ExternalObservation{}, err
 	}
-	grantsChecked := setGrantsChecked(cr, found)
+	scope := setGrantsChecked(cr, found)
 
 	disabled, err := e.gw.IsDisabled(ctx, cr.Spec.Username)
 	if err != nil {
@@ -518,19 +518,19 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 			cr.Status.DeprovisionedAt = &now
 		}
 		msg := "user fully de-provisioned"
-		if !grantsChecked {
+		if scope.note != "" {
 			// Said only as far as it was looked: the account is disabled and (with the hook) the sessions are revoked;
-			// the RoleBindings that name the user without the label were not looked for.
+			// the RoleBindings that were not looked for are named.
 			msg = "account disabled and sessions revoked"
 		}
 		if revocation == userlifecyclev1alpha1.SessionsRevocationSkipped {
-			if !grantsChecked {
+			if scope.note != "" {
 				msg = "account disabled"
 			}
 			msg += " (session revocation skipped: no identityProvider hook configured)"
 		}
-		if !grantsChecked {
-			msg += "; " + grantsNotCheckedText
+		if scope.note != "" {
+			msg += "; " + scope.note
 		}
 		ready := commonv1.Available()
 		if found.labelUnsafe {
@@ -1009,25 +1009,31 @@ func skippedOf(kind, ns, name, uid string, annotations map[string]string) skippe
 // grantsNotCheckedText is what is not looked for when spec.targetNamespaces is empty.
 var grantsNotCheckedText = fmt.Sprintf("RoleBindings that name the user without the label %s are not checked: spec.targetNamespaces is empty", userlifecyclev1alpha1.UserLabel)
 
-// setGrantsChecked writes the GrantsChecked condition from what listGrants really did, and says whether every RoleBinding
-// that names the user was looked for. With target namespaces every RoleBinding of each is listed and matched by subject or
-// label; with none, they are listed cluster-wide by the label only, unless the username is not a valid label value, when
-// all are listed and matched by subject. ClusterRoleBindings are always listed.
-func setGrantsChecked(cr *userlifecyclev1alpha1.UserLifecycle, found grants) bool {
+// grantsScope is how far the RoleBindings were looked for: note is what Ready says about the rest ("" when everything was).
+type grantsScope struct{ note string }
+
+// setGrantsChecked writes the GrantsChecked condition from what listGrants really did. With target namespaces only those are
+// scanned (every RoleBinding of each, matched by subject or label); with none, RoleBindings are listed cluster-wide by the label
+// only, unless the username is not a valid label value, when all are listed and matched by subject. ClusterRoleBindings are always
+// listed.
+func setGrantsChecked(cr *userlifecyclev1alpha1.UserLifecycle, found grants) grantsScope {
 	cond := commonv1.Condition{Type: userlifecyclev1alpha1.TypeGrantsChecked, LastTransitionTime: metav1.Now()}
-	switch {
-	case len(cr.Spec.TargetNamespaces) > 0:
-		cond.Status, cond.Reason = metav1.ConditionTrue, userlifecyclev1alpha1.ReasonGrantsChecked
-		cond.Message = fmt.Sprintf("RoleBindings that name the user or carry the label %s were looked for in the %d target namespace(s); ClusterRoleBindings that name the user or carry the label were looked for", userlifecyclev1alpha1.UserLabel, len(cr.Spec.TargetNamespaces))
+	var scope grantsScope
+	switch n := len(cr.Spec.TargetNamespaces); {
+	case n > 0:
+		cond.Status, cond.Reason = metav1.ConditionTrue, userlifecyclev1alpha1.ReasonTargetNamespaces
+		cond.Message = fmt.Sprintf("RoleBindings that name the user or carry the label %s were looked for in the %d target namespace(s); RoleBindings in other namespaces are not checked; ClusterRoleBindings that name the user or carry the label were looked for", userlifecyclev1alpha1.UserLabel, n)
+		scope.note = fmt.Sprintf("no grants left in the %d target namespace(s), RoleBindings in other namespaces are not checked", n)
 	case found.labelUnsafe:
 		cond.Status, cond.Reason = metav1.ConditionTrue, userlifecyclev1alpha1.ReasonGrantsChecked
 		cond.Message = "the username is not a valid label value: every RoleBinding in the cluster was listed and matched by subject; ClusterRoleBindings that name the user were looked for"
 	default:
 		cond.Status, cond.Reason = metav1.ConditionFalse, userlifecyclev1alpha1.ReasonNoTargetNamespaces
 		cond.Message = grantsNotCheckedText
+		scope.note = grantsNotCheckedText
 	}
 	cr.SetConditions(cond)
-	return cond.Status == metav1.ConditionTrue
+	return scope
 }
 
 // labelUnsafeMessage explains the limit of a username neither of whose label

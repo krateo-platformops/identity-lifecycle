@@ -6,7 +6,9 @@ import (
 	"testing"
 
 	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	userlifecyclev1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/userlifecycle/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
@@ -59,7 +61,7 @@ func TestGrantsCheckedFalseWithoutTargetNamespaces(t *testing.T) {
 	}
 }
 
-// With target namespaces listed it is True, and the old sentence stays.
+// With target namespaces listed it is True with its own reason, and Ready says only those namespaces were looked at.
 func TestGrantsCheckedTrueWithTargetNamespaces(t *testing.T) {
 	e := newFixture(t, &fakeGateway{})
 	cr := newUserLifecycle(userlifecyclev1alpha1.StateDeactivated)
@@ -69,7 +71,8 @@ func TestGrantsCheckedTrueWithTargetNamespaces(t *testing.T) {
 	if _, err := e.Observe(ctx, cr); err != nil {
 		t.Fatal(err)
 	}
-	if c := grantsChecked(t, cr); c.Status != metav1.ConditionTrue || c.Reason != userlifecyclev1alpha1.ReasonGrantsChecked || !strings.Contains(c.Message, "2 target namespace") {
+	if c := grantsChecked(t, cr); c.Status != metav1.ConditionTrue || c.Reason != userlifecyclev1alpha1.ReasonTargetNamespaces ||
+		!strings.Contains(c.Message, "2 target namespace") || !strings.Contains(c.Message, "RoleBindings in other namespaces are not checked") {
 		t.Fatalf("GrantsChecked = %+v", c)
 	}
 	if err := e.Update(ctx, cr); err != nil {
@@ -78,7 +81,34 @@ func TestGrantsCheckedTrueWithTargetNamespaces(t *testing.T) {
 	if _, err := e.Observe(ctx, cr); err != nil {
 		t.Fatal(err)
 	}
-	if m := cr.GetCondition(commonv1.TypeReady).Message; !strings.HasPrefix(m, "user fully de-provisioned") {
+	want := "account disabled and sessions revoked; no grants left in the 2 target namespace(s), RoleBindings in other namespaces are not checked"
+	if m := cr.GetCondition(commonv1.TypeReady).Message; m != want {
+		t.Fatalf("Ready message = %q, want %q", m, want)
+	}
+}
+
+// A RoleBinding that names the user in a namespace that is not listed is neither found nor deleted, and Ready says so.
+func TestARoleBindingInAnUnlistedNamespaceIsLeftAndSaid(t *testing.T) {
+	e := newFixture(t, &fakeGateway{})
+	cr := newUserLifecycle(userlifecyclev1alpha1.StateDeactivated)
+	cr.Spec.IdentityProvider = hook()
+	cr.Spec.TargetNamespaces = []string{"tenant-b"} // the by-subject binding is in tenant-a
+	ctx := context.Background()
+	if _, err := e.Observe(ctx, cr); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Update(ctx, cr); err != nil {
+		t.Fatal(err)
+	}
+	obs, err := e.Observe(ctx, cr)
+	if err != nil || !obs.ResourceUpToDate {
+		t.Fatalf("observe after the update: %+v, %v", obs, err)
+	}
+	rb := &rbacv1.RoleBinding{}
+	if err := e.kube.Get(ctx, client.ObjectKey{Namespace: "tenant-a", Name: "grant-by-subject"}, rb); err != nil {
+		t.Fatalf("the RoleBinding in the unlisted namespace must still be there: %v", err)
+	}
+	if m := cr.GetCondition(commonv1.TypeReady).Message; !strings.Contains(m, "RoleBindings in other namespaces are not checked") || strings.Contains(m, "fully de-provisioned") {
 		t.Fatalf("Ready message = %q", m)
 	}
 }

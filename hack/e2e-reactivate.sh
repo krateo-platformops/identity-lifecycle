@@ -369,7 +369,9 @@ expect "$(kubectl -n tenant-a get rolebinding view-elena -o name 2>/dev/null)" "
 expect "$(kubectl get userlifecycle elena-riva -o jsonpath='{.status.conditions[?(@.type=="GrantsChecked")].status}/{.status.conditions[?(@.type=="GrantsChecked")].reason}')" "False/NoTargetNamespaces" "GrantsChecked is False, NoTargetNamespaces"
 ELENA_READY=$(kubectl get userlifecycle elena-riva -o jsonpath='{.status.conditions[?(@.type=="Ready")].message}')
 case "$ELENA_READY" in *"fully de-provisioned"*) fail "Ready says fully de-provisioned: $ELENA_READY" ;; *"are not checked: spec.targetNamespaces is empty"*) pass "Ready says what was not checked" ;; *) fail "Ready: $ELENA_READY" ;; esac
-expect "$(kubectl get userlifecycle mario-rossi -o jsonpath='{.status.conditions[?(@.type=="GrantsChecked")].status}')" "True" "with targetNamespaces listed (mario) GrantsChecked is True"
+expect "$(kubectl get userlifecycle mario-rossi -o jsonpath='{.status.conditions[?(@.type=="GrantsChecked")].status}/{.status.conditions[?(@.type=="GrantsChecked")].reason}')" "True/TargetNamespaces" "with targetNamespaces listed (mario) GrantsChecked is True, reason TargetNamespaces"
+MARIO_READY=$(kubectl get userlifecycle mario-rossi -o jsonpath='{.status.conditions[?(@.type=="Ready")].message}')
+case "$MARIO_READY" in *"fully de-provisioned"*) fail "mario's Ready says fully de-provisioned: $MARIO_READY" ;; *"RoleBindings in other namespaces are not checked"*) pass "mario's Ready says that RoleBindings in other namespaces are not checked" ;; *) fail "mario's Ready: $MARIO_READY" ;; esac
 
 if CTRL_LOGS="$(kubectl -n krateo-system logs deploy/identity-lifecycle-controller --all-containers --tail=-1 2>&1)" && [ -n "$CTRL_LOGS" ]; then
   expect "$(printf '%s\n' "$CTRL_LOGS" | grep -ci forbidden)" "0" "no Forbidden in the controller logs"
