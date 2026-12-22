@@ -363,7 +363,7 @@ type CRMStatus struct {
 	RetentionDoneAt *metav1.Time `json:"retentionDoneAt,omitempty"`
 
 	// RetentionResult: what the cleanup did: archived, cleared, notfound, or removedearlier (the contact was
-	// already gone when an interrupted cleanup was resumed: an earlier try of it removed the contact).
+	// already gone when an interrupted cleanup was resumed: an earlier try of it presumably removed the contact).
 	// +kubebuilder:validation:Enum=archived;cleared;notfound;removedearlier
 	RetentionResult string `json:"retentionResult,omitempty"`
 
@@ -392,7 +392,7 @@ const (
 	CRMCleanupArchived = "archived"
 	CRMCleanupCleared  = "cleared"
 	CRMCleanupNotFound = "notfound"
-	// CRMCleanupRemovedEarlier: a resumed cleanup (an intent was accepted already) found the contact gone.
+	// CRMCleanupRemovedEarlier: a resumed cleanup (an intent was accepted already) found the contact gone; presumably an earlier try removed it.
 	CRMCleanupRemovedEarlier = "removedearlier"
 )
 

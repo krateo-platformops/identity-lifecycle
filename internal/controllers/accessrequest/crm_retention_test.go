@@ -698,7 +698,9 @@ func TestHubSpotCleanupResultIsNotWrittenToAReplacedRequest(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	h.sweep()
+	if err := h.ret.sweep(context.Background()); !errors.Is(err, errRequestReplaced) {
+		t.Fatalf("sweep error = %v, want errRequestReplaced", err)
+	}
 	cur, ok := h.get("old")
 	if !ok {
 		t.Fatal("the new request was deleted")
@@ -721,6 +723,8 @@ func TestHubSpotCleanupResultOfAGoneRequestIsAnError(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	h.sweep()
+	if err := h.ret.sweep(context.Background()); !kerrors.IsNotFound(err) {
+		t.Fatalf("sweep error = %v, want a not found", err)
+	}
 	h.mustBeDeleted("old")
 }
