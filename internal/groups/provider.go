@@ -67,6 +67,8 @@ const (
 	MatchExact    = "exact"
 	MatchPattern  = "pattern"
 	MatchEveryone = "everyone"
+	// MatchOther: a rule that names the group but is not understood; it may admit anybody.
+	MatchOther = "other"
 )
 
 // A Rule is a sign-in rule of the provider that puts people into a group.

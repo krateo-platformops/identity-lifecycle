@@ -410,6 +410,8 @@ func TestRules(t *testing.T) {
 			"group": "/pat", "syncMode": "IMPORT", "are.claim.values.regex": "true", "claims": `[{"key":"dept","value":"^o.*"}]`}},
 		{"identityProviderMapper": "oidc-hardcoded-group-idp-mapper", "config": map[string]any{"group": "/everyone", "syncMode": "FORCE"}},
 		{"identityProviderMapper": "oidc-username-idp-mapper", "config": map[string]any{}},
+		{"identityProviderMapper": "example-new-group-mapper", "config": map[string]any{"group": "/unknown-type"}},
+		{"identityProviderMapper": "oidc-advanced-group-idp-mapper", "config": map[string]any{"group": "/malformed", "claims": "not json"}},
 	}
 	f.maps["saml"] = []map[string]any{
 		{"identityProviderMapper": "saml-advanced-group-idp-mapper", "config": map[string]any{
@@ -423,7 +425,7 @@ func TestRules(t *testing.T) {
 	for _, r := range rs {
 		by[r.Group] = r
 	}
-	if len(rs) != 4 {
+	if len(rs) != 6 {
 		t.Fatalf("%d rules", len(rs))
 	}
 	o := by["/projects/orders-team"]
@@ -435,6 +437,11 @@ func TestRules(t *testing.T) {
 	}
 	if by["/everyone"].Match != groups.MatchEveryone || !by["/everyone"].Decides || len(by["/everyone"].Conditions) != 0 {
 		t.Fatalf("%+v", by["/everyone"])
+	}
+	for _, g := range []string{"/unknown-type", "/malformed"} {
+		if by[g].Match != groups.MatchOther || len(by[g].Conditions) != 0 || by[g].Provider != "corp" {
+			t.Fatalf("%s: %+v", g, by[g])
+		}
 	}
 	if s := by["/s"]; s.Decides || s.ProviderName != "saml" || s.Conditions[0].Attribute != "role" {
 		t.Fatalf("%+v", s)

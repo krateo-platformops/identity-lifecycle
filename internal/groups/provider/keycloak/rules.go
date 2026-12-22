@@ -32,8 +32,9 @@ const (
 )
 
 // Rules implements groups.Provider: one call for the sign-in providers and one per provider for its mappers.
-// A mapper this provider does not understand is skipped (it puts nobody anywhere as far as this service knows);
-// a failed call is an error, never an empty list.
+// A mapper that names a group but is not understood (another type, claims that do not parse) is returned as
+// MatchOther without conditions: it may put anybody there, so it blocks the deletion. A failed call is an error,
+// never an empty list.
 func (p *Provider) Rules(ctx context.Context) ([]groups.Rule, error) {
 	var idps []kcIdP
 	if _, _, err := p.do(ctx, http.MethodGet, "/identity-provider/instances", nil, nil, &idps); err != nil {
@@ -82,7 +83,8 @@ func rule(i kcIdP, m kcMapper) (groups.Rule, bool) {
 			Value string `json:"value"`
 		}
 		if raw == "" || json.Unmarshal([]byte(raw), &kv) != nil || len(kv) == 0 {
-			return groups.Rule{}, false
+			r.Match = groups.MatchOther
+			return r, true
 		}
 		for _, c := range kv {
 			r.Conditions = append(r.Conditions, groups.Condition{Attribute: c.Key, Value: c.Value})
@@ -93,7 +95,8 @@ func rule(i kcIdP, m kcMapper) (groups.Rule, bool) {
 		}
 		return r, true
 	}
-	return groups.Rule{}, false
+	r.Match = groups.MatchOther
+	return r, true
 }
 
 // decides: the rule is applied at every sign-in. FORCE on the mapper, or INHERIT with the provider on FORCE.

@@ -70,6 +70,8 @@ type Refusal struct {
 	RetryAfter int
 	// Message overrides "code: sentence": only second_factor_needed does, with the platform's marker.
 	Message string
+	// unknown: a change was sent and its outcome is not known (recorded as such).
+	unknown bool
 }
 
 func (r *Refusal) Error() string { return r.Code + ": " + r.Sentence }

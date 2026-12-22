@@ -184,7 +184,7 @@ func TestRefusal_in_use(t *testing.T) {
 	t.Run("a role binding, a cluster role binding", func(t *testing.T) {
 		r, g := setup()
 		r.kube.bindings["/projects"] = []Binding{{Kind: "RoleBinding", Namespace: "ns1", Name: "rb"}}
-		r.kube.bindings["projects"] = []Binding{{Kind: "ClusterRoleBinding", Name: "crb"}}
+		r.kube.bindings["/projects"] = append(r.kube.bindings["/projects"], Binding{Kind: "ClusterRoleBinding", Name: "crb"})
 		m := refused(t, r.change("DELETE", "/"+g.ID+"?people=0", ""), 409, CodeInUse)
 		cs := causesOf(m)
 		got := fmt.Sprintf("%s:%s %s:%s", cs[0]["reason"], cs[0]["field"], cs[1]["reason"], cs[1]["field"])

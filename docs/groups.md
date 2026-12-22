@@ -6,9 +6,9 @@ It is off by default. The chart renders it from the `groups` values block (`helm
 
 ## Chart
 
-`groups.enabled: true` needs `provider`, `allowedOrigin`, the Keycloak client (`keycloak.url`, `realm`, `clientId`, `clientSecretRef`) and the audit plane (`extraEnv` `OTEL_ENABLED` and an OTLP endpoint): the render fails without them. The client's secret is a Secret in the release namespace, mounted, never read through the API. `protected` lists the groups nobody changes here. `token.audience` must be listed in authn's `audienceExchange.audiences`, and `effectiveWithinSeconds` should equal authn's token lifetime.
+`groups.enabled: true` needs `provider`, `allowedOrigin`, the Keycloak client (`keycloak.url`, `realm`, `clientId`, `clientSecretRef`) and the audit plane (`extraEnv` `OTEL_ENABLED` and an OTLP endpoint): the render fails without them. The client's secret is a Secret in the release namespace, mounted, never read through the API. `protected` lists the groups nobody changes here; it is required (an empty list protects nothing, so the render and the service both refuse it) and is passed to the service as a JSON array. Verification of the identity provider's certificate cannot be switched off. `token.audience` must be listed in authn's `audienceExchange.audiences`, and `effectiveWithinSeconds` should equal authn's token lifetime.
 
-The ClusterRole holds only: `create` on `subjectaccessreviews`; `list` on `rolebindings` and `clusterrolebindings`; `list` and `delete` on `groupmemberships`; `list` on the keycloak-config-kog group, subgroup and membership kinds. The NetworkPolicy admits only the route's Gateway pods (`route.parentRef`) and `networkPolicy.extraFrom` on the http port.
+The ClusterRole holds only: `create` on `subjectaccessreviews`; `list` on `rolebindings` and `clusterrolebindings`; `list` and `delete` on `groupmemberships`; `list` on the keycloak-config-kog group, subgroup and membership kinds. The NetworkPolicy admits only the route's Gateway pods (`route.parentRef`) and `networkPolicy.extraFrom` on the http port. `extraFrom` must also list the portal's backend (snowplow): it reads from inside the cluster, not through the Gateway, so with the Gateway alone every read is blocked.
 
 The rights people need are RBAC on `identity.krateo.io`, resources `groups` and `groups/people` (verbs `get`, `list`, `create`, `update`, `delete`); no object stands behind them.
 
@@ -40,7 +40,18 @@ identity-lifecycle groups \
   --token-jwks-url http://authn.krateo-system.svc.cluster.local:8082/.well-known/jwks.json \
   --idp-base-url https://keycloak.example.com --idp-realm example \
   --idp-client-id groups --idp-client-secret-file /path/to/secret \
-  --protected /admins,/devs
+  --protected '["/admins","/devs"]'
 ```
 
 It needs a Kubernetes API (`KUBECONFIG` or in-cluster) that answers `SubjectAccessReview` and lists role bindings, cluster role bindings, `GroupMembership` and the keycloak-config-kog kinds. Changes are refused (503) unless `OTEL_ENABLED=true` and the audit exporter accepts records. Every flag has an `IDENTITY_LIFECYCLE_GROUPS_<NAME>` environment variable.
+
+## Details that decide a refusal
+
+- Realm: a keycloak-config-kog object or a GroupMembership of another realm than the service's does not make a group or a membership "declared" here, and is never ended by this service.
+- Ids: `{id}` and `{personId}` match `^[A-Za-z0-9-]{1,64}$`, otherwise `not_found` / `person_not_found`; an answer for another id, or a person with no username, is a provider error (503).
+- A binding counts for a group only when it names the group's full path exactly (`/projects`, not `projects`).
+- A GroupMembership with a bare legacy group name is for the path in `status.groupPath`; while that is empty it is declared for every group with that last part.
+- Usernames are compared without case (Keycloak stores them in lower case).
+- A sign-in rule that names the group but is not understood is reported with `match: other` and no conditions, and blocks the deletion.
+- A change runs on a context of its own (60 s), not on the browser's. When it was sent and no clear answer came, the answer is 503 with `causes[0].reason` `OutcomeUnknown` and the audit record says the outcome is unknown.
+- People list: `limit` 1 to 500, default 100.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strings"
 
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -36,6 +37,7 @@ func (b Binding) Field() string {
 type Declared struct {
 	groups      map[string]bool
 	memberships map[string]bool
+	gms         []*groupmembershipv1alpha1.GroupMembership // Helm-owned, matched by group at query time
 }
 
 // NewDeclared builds a Declared; for tests and for the cluster reader.
@@ -47,14 +49,27 @@ func NewDeclared() *Declared {
 func (d *Declared) AddGroup(name string) { d.groups[name] = true }
 
 // AddMembership declares that username is a member of the group.
-func (d *Declared) AddMembership(group, username string) { d.memberships[group+"\x00"+username] = true }
+func (d *Declared) AddMembership(group, username string) {
+	d.memberships[group+"\x00"+strings.ToLower(username)] = true
+}
 
 // HasGroup reports whether the settings declare the group.
 func (d *Declared) HasGroup(name string) bool { return d != nil && d.groups[name] }
 
 // HasMembership reports whether the settings declare the membership.
 func (d *Declared) HasMembership(group, username string) bool {
-	return d != nil && d.memberships[group+"\x00"+username]
+	if d == nil {
+		return false
+	}
+	if d.memberships[group+"\x00"+strings.ToLower(username)] {
+		return true
+	}
+	for _, g := range d.gms {
+		if gmGroupIs(g, group) && strings.EqualFold(g.Spec.Username, username) {
+			return true
+		}
+	}
+	return false
 }
 
 // A MembershipObject is a GroupMembership that asks for a person's membership of a group.
@@ -91,6 +106,9 @@ type Cluster struct {
 	// KOGGroup and KOGVersion: the API group and version keycloak-config-kog serves its kinds in.
 	KOGGroup   string
 	KOGVersion string
+	// Realm is the service's realm: an object of another realm is not this realm's (a second realm has its own
+	// groups, declared and not). A KOG object that names no realm counts as this one's.
+	Realm string
 }
 
 var _ Installation = (*Cluster)(nil)
@@ -147,6 +165,32 @@ func helmOwned(o client.Object) bool {
 	return o.GetLabels()["app.kubernetes.io/managed-by"] == "Helm" || o.GetAnnotations()["meta.helm.sh/release-name"] != ""
 }
 
+// mine: the KOG object is of the service's realm (or names none).
+func (c *Cluster) mine(u *unstructured.Unstructured) bool {
+	r := str(u, "spec", "realm")
+	return c.Realm == "" || r == "" || r == c.Realm
+}
+
+func (c *Cluster) mineGM(g *groupmembershipv1alpha1.GroupMembership) bool {
+	return c.Realm == "" || g.Spec.IdentityProvider.Realm == c.Realm
+}
+
+// gmGroupIs: the GroupMembership is for the group. A path is compared whole; a legacy bare name resolved to a
+// path (status.groupPath) by that path; one not resolved yet is for every group with that last part, the safe side.
+func gmGroupIs(g *groupmembershipv1alpha1.GroupMembership, name string) bool {
+	switch {
+	case strings.HasPrefix(g.Spec.Group, "/"):
+		return g.Spec.Group == name
+	case g.Status.GroupPath != "":
+		return g.Status.GroupPath == name
+	}
+	return name[strings.LastIndexByte(name, '/')+1:] == g.Spec.Group
+}
+
+func (d *Declared) addGM(g *groupmembershipv1alpha1.GroupMembership) {
+	d.gms = append(d.gms, g.DeepCopy())
+}
+
 func ownedByGroupMembership(u *unstructured.Unstructured) bool {
 	for _, r := range u.GetOwnerReferences() {
 		if r.Kind == groupmembershipv1alpha1.GroupMembershipKind {
@@ -164,6 +208,9 @@ func (c *Cluster) Declared(ctx context.Context) (*Declared, error) {
 		return nil, err
 	}
 	for i := range gs {
+		if !c.mine(&gs[i]) {
+			continue
+		}
 		if n := str(&gs[i], "spec", "name"); n != "" {
 			if n[0] != '/' {
 				n = "/" + n
@@ -176,6 +223,9 @@ func (c *Cluster) Declared(ctx context.Context) (*Declared, error) {
 		return nil, err
 	}
 	for i := range subs {
+		if !c.mine(&subs[i]) {
+			continue
+		}
 		parent, n := str(&subs[i], "spec", "parent"), str(&subs[i], "spec", "name")
 		if parent != "" && n != "" {
 			d.AddGroup(Join(parent, n))
@@ -186,8 +236,8 @@ func (c *Cluster) Declared(ctx context.Context) (*Declared, error) {
 		return nil, err
 	}
 	for i := range ms {
-		if ownedByGroupMembership(&ms[i]) {
-			continue // the GroupMembership decides (below)
+		if ownedByGroupMembership(&ms[i]) || !c.mine(&ms[i]) {
+			continue // the GroupMembership decides (below), or another realm's
 		}
 		if g, u := str(&ms[i], "spec", "group"), str(&ms[i], "spec", "username"); g != "" && u != "" {
 			d.AddMembership(g, u)
@@ -198,9 +248,11 @@ func (c *Cluster) Declared(ctx context.Context) (*Declared, error) {
 		return nil, fmt.Errorf("cannot list GroupMemberships: %w", err)
 	}
 	for i := range gms.Items {
-		if helmOwned(&gms.Items[i]) {
-			d.AddMembership(gms.Items[i].Spec.Group, gms.Items[i].Spec.Username)
+		g := &gms.Items[i]
+		if !c.mineGM(g) || !helmOwned(g) {
+			continue
 		}
+		d.addGM(g)
 	}
 	return d, nil
 }
@@ -214,7 +266,7 @@ func (c *Cluster) Memberships(ctx context.Context, group, username string) ([]Me
 	var out []MembershipObject
 	for i := range gms.Items {
 		g := &gms.Items[i]
-		if g.Spec.Group == group && g.Spec.Username == username && !helmOwned(g) {
+		if c.mineGM(g) && gmGroupIs(g, group) && strings.EqualFold(g.Spec.Username, username) && !helmOwned(g) {
 			out = append(out, MembershipObject{Namespace: g.Namespace, Name: g.Name})
 		}
 	}

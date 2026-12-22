@@ -51,6 +51,8 @@ type Entry struct {
 	Status int
 	// Method and Path are the request's, the path without its query: url.path of the record.
 	Method, Path string
+	// Unknown: the change was sent and its outcome is not known.
+	Unknown bool
 }
 
 // A Recorder hands records to the audit trail. Record returns an error when the sink did not take the record.
@@ -103,6 +105,8 @@ func (r EmitterRecorder) Record(ctx context.Context, e Entry) error {
 		ev.StatusCode = e.Status
 		if e.Success {
 			ev.Message, ev.Outcome = "group change succeeded", audit.OutcomeSuccess
+		} else if e.Unknown {
+			ev.Message, ev.Outcome = "group change outcome unknown", audit.OutcomeFailure
 		} else {
 			ev.Message, ev.Outcome = "group change failed", audit.OutcomeFailure
 		}

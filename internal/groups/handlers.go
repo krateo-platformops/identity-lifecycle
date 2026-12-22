@@ -2,6 +2,7 @@ package groups
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"sort"
 	"strconv"
@@ -88,11 +89,11 @@ func (s *Service) readWorld(ctx context.Context) (*world, *Refusal) {
 	return &world{bindings: b, declared: d}, nil
 }
 
-// bindingsOf: the bindings that name the group, by its full name with or without the leading slash.
+// bindingsOf: the bindings that name the group by its full name, exactly. A binding that names the bare name
+// ("projects") is another group's as far as RBAC is concerned: the groups claim of a token carries full paths
+// where the installation wants them to count.
 func (w *world) bindingsOf(name string) []Binding {
-	out := append([]Binding(nil), w.bindings[name]...)
-	out = append(out, w.bindings[strings.TrimPrefix(name, "/")]...)
-	return out
+	return append([]Binding(nil), w.bindings[name]...)
 }
 
 func (s *Service) allows(w *world, g Group) []string {
@@ -175,10 +176,16 @@ func (s *Service) list(w http.ResponseWriter, c *call) *Refusal {
 }
 
 func (s *Service) fetch(c *call) (Group, *Refusal) {
-	g, err := s.Provider.Group(c.ctx, c.r.PathValue("id"))
+	id := c.r.PathValue("id")
+	if !ValidID(id) {
+		return Group{}, refuse(CodeNotFound, "no such group")
+	}
+	g, err := s.Provider.Group(c.ctx, id)
 	switch {
-	case err == nil:
+	case err == nil && g.ID == id:
 		return g, nil
+	case err == nil:
+		return Group{}, s.unavailable(errors.New("the provider answered another group"), "the group")
 	case isErr(err, ErrNotFound):
 		return Group{}, refuse(CodeNotFound, "no such group")
 	}
@@ -269,9 +276,9 @@ func (s *Service) people(w http.ResponseWriter, c *call) *Refusal {
 	if ref != nil {
 		return ref
 	}
-	limit, ok := intParam(c.r, "limit", 50, 1, 200)
+	limit, ok := intParam(c.r, "limit", 100, 1, 500)
 	if !ok {
-		return refuse(CodeBadRequest, "limit is a number from 1 to 200")
+		return refuse(CodeBadRequest, "limit is a number from 1 to 500")
 	}
 	wd, ref := s.readWorld(c.ctx)
 	if ref != nil {
@@ -440,7 +447,7 @@ func (s *Service) inUse(ctx context.Context, g Group, wd *world) ([]Cause, error
 		}
 		for _, r := range rules {
 			if r.Group == x.Name {
-				causes = append(causes, Cause{Reason: "Rule", Field: r.Provider, Message: "a sign-in rule of " + r.Provider + " leads into " + x.Name})
+				causes = append(causes, Cause{Reason: "Rule", Field: r.Provider, Message: ruleSentence(r) + " leads into " + x.Name})
 			}
 		}
 		kids, err := s.Provider.Children(ctx, x.ID)
@@ -459,6 +466,24 @@ func (s *Service) inUse(ctx context.Context, g Group, wd *world) ([]Cause, error
 		return nil, err
 	}
 	return causes, nil
+}
+
+// ruleSentence: "a sign-in rule of corp (department = orders and region = eu)".
+func ruleSentence(r Rule) string {
+	var cs []string
+	for _, c := range r.Conditions {
+		cs = append(cs, c.Attribute+" = "+c.Value)
+	}
+	out := "a sign-in rule of " + r.Provider
+	switch {
+	case r.Match == MatchEveryone:
+		out += " (everyone)"
+	case r.Match == MatchOther:
+		out += " (a rule this service does not understand)"
+	case len(cs) > 0:
+		out += " (" + strings.Join(cs, " and ") + ")"
+	}
+	return out
 }
 
 func (s *Service) remove(c *call) (*plan, *Refusal) {
@@ -559,7 +584,16 @@ func (s *Service) removePerson(c *call) (*plan, *Refusal) {
 	if ref := s.guard(g, wd, "", false); ref != nil {
 		return nil, ref
 	}
-	p, err := s.Provider.PersonByID(c.ctx, c.r.PathValue("personId"))
+	pid := c.r.PathValue("personId")
+	if !ValidID(pid) {
+		x := refuse(CodePersonNotFound, "no such person")
+		x.Name = g.Name
+		return nil, x
+	}
+	p, err := s.Provider.PersonByID(c.ctx, pid)
+	if err == nil && (p.ID != pid || p.Username == "") {
+		err = ErrUnavailable
+	}
 	if err != nil {
 		if isErr(err, ErrPersonNotFound) {
 			x := refuse(CodePersonNotFound, "no such person")

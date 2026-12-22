@@ -299,8 +299,7 @@
                 "name": {"type": "string", "maxLength": 253},
                 "key": {"type": "string", "maxLength": 253}
               }
-            },
-            "insecure": {"type": "boolean"}
+            }
           }
         },
         "route": {

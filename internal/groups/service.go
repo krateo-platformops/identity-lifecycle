@@ -252,11 +252,16 @@ func (s *Service) mutate(action string, h func(c *call) (*plan, *Refusal)) http.
 			x.write(w)
 			return
 		}
-		status, body, err := p.exec(r.Context())
+		// The change is made on a context of its own: a browser that goes away must not cut a call off half way and
+		// leave it recorded as failed when the provider may have done it.
+		ectx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), execTimeout)
+		status, body, err := p.exec(ectx)
+		cancel()
 		entry.Phase, entry.Success = PhaseDone, err == nil
 		if err != nil {
 			x := s.execRefusal(err, p.group)
 			entry.Status = x.HTTP()
+			entry.Unknown = x.unknown
 			s.recordDone(r.Context(), entry)
 			x.write(w)
 			return
@@ -277,6 +282,9 @@ func (s *Service) recordDone(ctx context.Context, e Entry) {
 	}
 }
 
+// execTimeout bounds one change at the provider.
+const execTimeout = 60 * time.Second
+
 func (s *Service) execRefusal(err error, group string) *Refusal {
 	var ref *Refusal
 	switch {
@@ -289,7 +297,12 @@ func (s *Service) execRefusal(err error, group string) *Refusal {
 	case errors.Is(err, ErrAlreadyExists):
 		ref = refuse(CodeAlreadyExists, "a group with that name already exists")
 	default:
-		return s.unavailable(err, "the identity provider")
+		// The change was sent and no clear answer came: it may have been made. "Nothing was changed" is not true.
+		s.Log.Warn("groups: a change was sent and its outcome is unknown", "error", err.Error())
+		ref = refuse(CodeUnavailable, "the identity provider did not answer clearly: the change may or may not have been made; read the group again before trying")
+		ref.RetryAfter = 5
+		ref.Causes = []Cause{{Reason: "OutcomeUnknown", Message: "the outcome of the change is unknown"}}
+		ref.unknown = true
 	}
 	ref.Name = group
 	return ref

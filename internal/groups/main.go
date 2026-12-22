@@ -2,6 +2,7 @@ package groups
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -44,7 +45,7 @@ func Main(args []string, build string, providers map[string]ProviderFactory) int
 	prov := fs.String("provider", env.String(envPrefix+"PROVIDER", ""), "Identity provider: keycloak. Empty: the service answers 501 not_configured.")
 	prefix := fs.String("prefix", env.String(envPrefix+"PREFIX", ""), "Route prefix, e.g. /identity/v1/groups. Empty: nothing is routed.")
 	origin := fs.String("allowed-origin", env.String(envPrefix+"ALLOWED_ORIGIN", ""), "The portal's address; a change must carry exactly it as Origin.")
-	protected := fs.String("protected", env.String(envPrefix+"PROTECTED", ""), "Comma-separated protected groups (each covers what is below it), e.g. /admins,/devs.")
+	protected := fs.String("protected", env.String(envPrefix+"PROTECTED", ""), "Protected groups as a JSON array of paths (each covers what is below it), e.g. [\"/admins\"]. Required when groups are enabled.")
 	nameRule := fs.String("name-rule", env.String(envPrefix+"NAME_RULE", ""), "Rule for the last part of a group name; empty: "+DefaultNameRule)
 	issuer := fs.String("token-issuer", env.String(envPrefix+"TOKEN_ISSUER", "krateo.io"), "The iss claim of the sign-in service's tokens.")
 	audience := fs.String("token-audience", env.String(envPrefix+"TOKEN_AUDIENCE", "krateo-groups"), "This service's audience name: changes accept only tokens made for it.")
@@ -59,7 +60,6 @@ func Main(args []string, build string, providers map[string]ProviderFactory) int
 	realm := fs.String("idp-realm", env.String(envPrefix+"IDP_REALM", ""), "Keycloak's realm.")
 	clientID := fs.String("idp-client-id", env.String(envPrefix+"IDP_CLIENT_ID", ""), "The service's client in the realm (roles manage-users and view-identity-providers).")
 	secretFile := fs.String("idp-client-secret-file", env.String(envPrefix+"IDP_CLIENT_SECRET_FILE", ""), "File holding the client's secret.")
-	insecure := fs.Bool("idp-insecure", env.Bool(envPrefix+"IDP_INSECURE", false), "Skip TLS verification of the identity provider (tests only).")
 	kogGroup := fs.String("kog-group", env.String(envPrefix+"KOG_GROUP", "keycloak.ogen.krateo.io"), "API group of keycloak-config-kog's kinds.")
 	kogVersion := fs.String("kog-version", env.String(envPrefix+"KOG_VERSION", "v1"), "API version of keycloak-config-kog's kinds.")
 	debug := fs.Bool("debug", env.Bool(envPrefix+"DEBUG", false), "Debug logging.")
@@ -72,11 +72,6 @@ func Main(args []string, build string, providers map[string]ProviderFactory) int
 	}
 	logger := slog.New(logging.NewOTelHandler(level, os.Stderr, "Identity Lifecycle Groups"))
 
-	prot, err := NewProtected(splitList(*protected))
-	if err != nil {
-		logger.Error("Invalid protected list", "error", err.Error())
-		return 2
-	}
 	names, err := NewNameRule(*nameRule)
 	if err != nil {
 		logger.Error("Invalid name rule", "error", err.Error())
@@ -85,6 +80,17 @@ func Main(args []string, build string, providers map[string]ProviderFactory) int
 	if *prov == "" || *prefix == "" {
 		logger.Info("Groups are not configured: provider or prefix is empty; every route answers 501 not_configured")
 		return serve(logger, *listen, *metricsListen, prometheus.NewRegistry(), notConfigured{}, build)
+	}
+	// An empty list would protect nothing, so groups that are enabled refuse to start without one.
+	list, err := parseProtected(*protected)
+	if err != nil || len(list) == 0 {
+		logger.Error("groups.protected must be a JSON array with at least one group (for example [\"/admins\"]): without it nothing is protected")
+		return 2
+	}
+	prot, err := NewProtected(list)
+	if err != nil {
+		logger.Error("Invalid protected list", "error", err.Error())
+		return 2
 	}
 	factory, ok := providers[*prov]
 	if !ok {
@@ -100,7 +106,7 @@ func Main(args []string, build string, providers map[string]ProviderFactory) int
 		logger.Error("Cannot read the identity provider's client secret file")
 		return 1
 	}
-	kc := idp.NewKeycloak(idp.KeycloakOpts{BaseURL: *baseURL, Realm: *realm, ClientID: *clientID, ClientSecret: strings.TrimSpace(string(secret)), Insecure: *insecure})
+	kc := idp.NewKeycloak(idp.KeycloakOpts{BaseURL: *baseURL, Realm: *realm, ClientID: *clientID, ClientSecret: strings.TrimSpace(string(secret))})
 	p, err := factory(kc)
 	if err != nil {
 		logger.Error("Cannot build the provider", "error", err.Error())
@@ -157,7 +163,7 @@ func Main(args []string, build string, providers map[string]ProviderFactory) int
 			Audience: *audience, Issuer: *issuer,
 		},
 		Auth:      SAR{Client: kube},
-		Cluster:   &Cluster{Client: kube, KOGGroup: *kogGroup, KOGVersion: *kogVersion},
+		Cluster:   &Cluster{Client: kube, KOGGroup: *kogGroup, KOGVersion: *kogVersion, Realm: *realm},
 		Recorder:  rec,
 		Protected: prot,
 		Names:     names,
@@ -166,14 +172,21 @@ func Main(args []string, build string, providers map[string]ProviderFactory) int
 	return serve(logger, *listen, *metricsListen, reg, svc.Handler(), build)
 }
 
-func splitList(s string) []string {
+// parseProtected reads the JSON array of protected groups; blank entries are an error, not skipped.
+func parseProtected(s string) ([]string, error) {
+	if strings.TrimSpace(s) == "" {
+		return nil, nil
+	}
 	var out []string
-	for _, p := range strings.Split(s, ",") {
-		if p = strings.TrimSpace(p); p != "" {
-			out = append(out, p)
+	if err := json.Unmarshal([]byte(s), &out); err != nil {
+		return nil, err
+	}
+	for _, g := range out {
+		if strings.TrimSpace(g) == "" {
+			return nil, errors.New("blank protected group")
 		}
 	}
-	return out
+	return out, nil
 }
 
 // notConfigured answers every route 501 not_configured.

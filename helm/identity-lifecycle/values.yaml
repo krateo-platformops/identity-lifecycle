@@ -519,7 +519,8 @@ groups:
   # The portal's address (scheme and host): a change must carry exactly it as its Origin header.
   allowedOrigin: ""
   # Groups nobody changes here, each with everything below it (by whole path segment): /admins covers
-  # /admins and /admins/x, not /adminsx. Full paths, with the leading slash.
+  # /admins and /admins/x, not /adminsx. Full paths, with the leading slash. REQUIRED (at least one) when groups
+  # are enabled: an empty list protects nothing, so the chart refuses to render and the service refuses to start.
   protected: []
   # Rule for the last part of a group name. Empty: ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$
   nameRule: ""
@@ -552,7 +553,6 @@ groups:
     clientSecretRef:
       name: ""
       key: ""
-    insecure: false
   # The route on the frontend's hostname (PathPrefix = prefix, no rewrite), for a host-mode gateway. Off by
   # default: where the installer routes by path it renders nothing. parentRef names the Gateway that fronts
   # the service in BOTH modes: the route's parent, and the NetworkPolicy's peer.
@@ -565,6 +565,16 @@ groups:
       sectionName: ""
   # Ingress to the pods: only the Gateway data-plane pods of route.parentRef, on the http port; extraFrom adds
   # peers (a NetworkPolicyPeer list). The metrics port is not opened.
+  # extraFrom MUST also list the pods the portal's READS come from: the portal's backend (snowplow) calls this
+  # service from inside the cluster, not through the Gateway, so with the Gateway as the only peer every read
+  # is blocked. Example:
+  #   extraFrom:
+  #     - namespaceSelector:
+  #         matchLabels:
+  #           kubernetes.io/metadata.name: krateo-system
+  #       podSelector:
+  #         matchLabels:
+  #           app.kubernetes.io/name: snowplow
   networkPolicy:
     enabled: true
     extraFrom: []

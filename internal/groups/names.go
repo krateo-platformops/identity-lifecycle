@@ -137,3 +137,9 @@ func Less(a, b string) bool {
 	}
 	return len(as) < len(bs)
 }
+
+var idRe = regexp.MustCompile(`^[A-Za-z0-9-]{1,64}$`)
+
+// ValidID: what a group or person id looks like (Keycloak's are UUIDs). Anything else never reaches the provider:
+// an id goes into the provider's URL, where "..", "count" or an encoded slash would name another resource.
+func ValidID(id string) bool { return idRe.MatchString(id) }

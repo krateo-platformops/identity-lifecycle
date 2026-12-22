@@ -107,7 +107,7 @@ tests:
           path: spec.template.spec.containers[0].env
           content:
             name: IDENTITY_LIFECYCLE_GROUPS_PROTECTED
-            value: /admins,/devs
+            value: '["/admins","/devs"]'
       - contains:
           path: spec.template.spec.containers[0].env
           content:
@@ -281,3 +281,29 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: provider
+
+  - it: refuses to render with no protected group, naming the key
+    set:
+      groups:
+        protected: []
+    asserts:
+      - failedTemplate:
+          errorPattern: groups.protected is required
+
+  - it: the schema has no way to switch off verification of the identity provider
+    set:
+      groups:
+        keycloak:
+          insecure: true
+    asserts:
+      - failedTemplate:
+          errorPattern: insecure
+
+  - it: does not pass an insecure switch to the service
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_GROUPS_IDP_INSECURE
+            value: "false"
+        documentIndex: 3

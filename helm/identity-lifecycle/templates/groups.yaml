@@ -14,6 +14,9 @@
 {{- if not (and .keycloak.url .keycloak.realm .keycloak.clientId .keycloak.clientSecretRef.name .keycloak.clientSecretRef.key) }}
 {{- fail "groups.keycloak.url, realm, clientId and clientSecretRef.name and .key are required with groups.enabled" }}
 {{- end }}
+{{- if not .protected }}
+{{- fail "groups.protected is required with groups.enabled: at least one full path (for example /admins); an empty list protects nothing" }}
+{{- end }}
 {{- $on := false }}
 {{- $ep := false }}
 {{- range $.Values.extraEnv }}
@@ -116,7 +119,7 @@ spec:
             - name: IDENTITY_LIFECYCLE_GROUPS_ALLOWED_ORIGIN
               value: {{ .allowedOrigin | quote }}
             - name: IDENTITY_LIFECYCLE_GROUPS_PROTECTED
-              value: {{ join "," .protected | quote }}
+              value: {{ toJson .protected | quote }}
             - name: IDENTITY_LIFECYCLE_GROUPS_NAME_RULE
               value: {{ .nameRule | quote }}
             - name: IDENTITY_LIFECYCLE_GROUPS_TOKEN_ISSUER
@@ -145,8 +148,6 @@ spec:
               value: {{ .keycloak.clientId | quote }}
             - name: IDENTITY_LIFECYCLE_GROUPS_IDP_CLIENT_SECRET_FILE
               value: /var/run/secrets/groups-idp/client-secret
-            - name: IDENTITY_LIFECYCLE_GROUPS_IDP_INSECURE
-              value: {{ .keycloak.insecure | quote }}
             - name: IDENTITY_LIFECYCLE_GROUPS_KOG_GROUP
               value: {{ $.Values.groupMemberships.kog.group | quote }}
             - name: IDENTITY_LIFECYCLE_GROUPS_KOG_VERSION
