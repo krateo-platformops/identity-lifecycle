@@ -93,19 +93,7 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 		return fmt.Errorf("failed to create event recorder: %w", err)
 	}
 	names := authn.New(authn.Config{URL: ar.Authn.URL, TokenFile: ar.Authn.TokenFile, CAFile: ar.Authn.CAFile, UsernameReserve: ar.Authn.UsernameReserve})
-	settings := Settings{
-		Rules:         GroupRules{Allowed: o.AccountInvitation.AllowedGroups, Protected: o.AccountInvitation.ProtectedGroups},
-		Realm:         ar.KeycloakRealm,
-		Issuer:        ar.KeycloakIssuer,
-		NamesReserved: ar.Authn.UsernameReserve,
-		Mail: idp.ActionsEmail{
-			Actions:     []string{idp.ActionVerifyEmail, idp.ActionUpdatePassword},
-			Lifespan:    ar.EmailLifespan,
-			ClientID:    ar.EmailClientID,
-			RedirectURI: ar.EmailRedirectURI,
-		},
-		PollInterval: o.Controller.PollInterval,
-	}
+	settings := settingsOf(ar, o.AccountInvitation, o.Controller.PollInterval)
 
 	// The reconciler keeps nothing between two passes, so each gets its own, with the
 	// client secret as the mounted file holds it now.
@@ -138,6 +126,25 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 		Watches(&groupmembershipv1alpha1.GroupMembership{}, handler.EnqueueRequestsFromMapFunc(invitationOf(ar.Namespace)),
 			builder.WithPredicates(membershipReported)).
 		Complete(reconcileOne)
+}
+
+// settingsOf are the reconciler's settings: the invitations' own two lists, and the access
+// requests' for everything else.
+func settingsOf(ar *option.AccessRequestOptions, ai *option.AccountInvitationOptions, poll time.Duration) Settings {
+	return Settings{
+		Rules:         GroupRules{Allowed: ai.AllowedGroups, Protected: ai.ProtectedGroups},
+		Realm:         ar.KeycloakRealm,
+		Issuer:        ar.KeycloakIssuer,
+		NamesReserved: ar.Authn.UsernameReserve,
+		Mail: idp.ActionsEmail{
+			// The checked list of the access requests: one setting per installation.
+			Actions:     append([]string(nil), ar.EmailActions...),
+			Lifespan:    ar.EmailLifespan,
+			ClientID:    ar.EmailClientID,
+			RedirectURI: ar.EmailRedirectURI,
+		},
+		PollInterval: poll,
+	}
 }
 
 // invitationEvents: a new object, a resend and a deletion wake the controller; its own

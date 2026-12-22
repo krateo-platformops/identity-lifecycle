@@ -56,6 +56,7 @@ type world struct {
 	accounts map[string]*account
 	groups   map[string]bool
 	mails    []time.Time
+	asked    idp.ActionsEmail // what the last mail asked for
 	// authn's answers.
 	unavailable string // a reason; empty: available
 	signedIn    bool
@@ -193,7 +194,8 @@ func (w *world) CreateUser(_ context.Context, u idp.NewUser) (id string, wr idp.
 	return id, idp.Write{Method: "POST"}, err
 }
 
-func (w *world) ExecuteActionsEmail(_ context.Context, id string, _ idp.ActionsEmail) (idp.Write, error) {
+func (w *world) ExecuteActionsEmail(_ context.Context, id string, mail idp.ActionsEmail) (idp.Write, error) {
+	w.asked = mail
 	err := w.op("mail", func() error {
 		if w.accounts[id] == nil {
 			w.t.Fatalf("a mail for an account that does not exist: %q", id)

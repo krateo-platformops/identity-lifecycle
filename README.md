@@ -1175,7 +1175,8 @@ accountInvitation:
    requests use. An account that exists already is never taken over.
 3. With `accessRequest.authn.usernameReserve.enabled`, the username is reserved at authn.
 4. The person joins each group through a `GroupMembership`.
-5. The identity provider mails a link to confirm the address and set a password.
+5. The identity provider mails a link to confirm the address and set a password, and, where `accessRequest.email.actions` says so,
+   to set up an authenticator app in the same visit.
 6. The first sign-in ends the invitation.
 
 `status.phase` is `Creating`, `MailSent`, `SignedIn`, `Failed` or `Withdrawn`; the Ready condition says why.

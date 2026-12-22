@@ -4,6 +4,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
@@ -43,6 +44,22 @@ func TestOptionsFromEnv(t *testing.T) {
 				t.Fatalf("got %+v, want %+v", got, c.want)
 			}
 		})
+	}
+}
+
+// The mail asks for what the installation sets, all of it, in that order.
+func TestMailActionsReachTheMail(t *testing.T) {
+	want := []string{"VERIFY_EMAIL", "UPDATE_PASSWORD", "CONFIGURE_TOTP"}
+	ar := &option.AccessRequestOptions{EmailActions: want, EmailLifespan: time.Hour, EmailClientID: "portal", KeycloakRealm: "r"}
+	w := newWorld(t, nil)
+	set := settingsOf(ar, &option.AccountInvitationOptions{AllowedGroups: []string{"/team-a", "/team-b"}}, time.Minute)
+	w.opts.Mail = set.Mail
+	w.until("mailed", phase(v1alpha1.PhaseMailSent))
+	if !reflect.DeepEqual(w.asked.Actions, want) || w.asked.Lifespan != time.Hour || w.asked.ClientID != "portal" {
+		t.Fatalf("the mail asks for %+v", w.asked)
+	}
+	if set.Realm != "r" || !set.Rules.Admits("/team-a/x") {
+		t.Fatalf("got %+v", set)
 	}
 }
 
