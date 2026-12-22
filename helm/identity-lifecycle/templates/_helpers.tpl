@@ -204,6 +204,15 @@ Required values fail the render when the controller is enabled without them.
 {{- end }}
 
 {{/*
+Groups service selector labels: a name of their own, so no other Deployment's selector
+(name + instance) matches a groups pod.
+*/}}
+{{- define "identity-lifecycle.groupsSelectorLabels" -}}
+app.kubernetes.io/name: {{ include "identity-lifecycle.name" . }}-groups
+app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end }}
+
+{{/*
 Intake selector labels: a name of their own, so the controller Deployment's selector
 (name + instance) never matches an intake pod.
 */}}

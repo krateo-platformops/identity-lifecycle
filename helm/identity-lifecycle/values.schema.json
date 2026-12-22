@@ -241,6 +241,135 @@
         }
       }
     },
+    "groups": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The groups service: the identity provider's own groups, listed and changed live. Off by default.",
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "provider": {"enum": ["", "keycloak"]},
+        "replicas": {"type": "integer", "minimum": 1, "maximum": 10},
+        "serviceAccountName": {"type": "string", "minLength": 1, "maxLength": 63, "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"},
+        "prefix": {"type": "string", "maxLength": 128, "pattern": "^(/[a-z0-9][-a-z0-9._]*)+$"},
+        "allowedOrigin": {"type": "string", "maxLength": 253, "pattern": "^(|https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?)$"},
+        "protected": {
+          "type": "array",
+          "maxItems": 100,
+          "items": {"type": "string", "minLength": 2, "maxLength": 1000, "pattern": "^(/[^/]+)+$"}
+        },
+        "nameRule": {"type": "string", "maxLength": 200},
+        "effectiveWithinSeconds": {"type": "integer", "minimum": 0, "maximum": 31536000},
+        "token": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "issuer": {"type": "string", "minLength": 1, "maxLength": 253},
+            "audience": {"type": "string", "minLength": 1, "maxLength": 253},
+            "jwksUrl": {"type": "string", "maxLength": 2000, "pattern": "^(|https?://.+)$"}
+          }
+        },
+        "secondFactor": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "acr": {"type": "string", "minLength": 1, "maxLength": 63, "pattern": "^[A-Za-z0-9._:-]+$"}
+          }
+        },
+        "limits": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "readsPerMinute": {"type": "integer", "minimum": 0, "maximum": 100000},
+            "changesPerMinute": {"type": "integer", "minimum": 0, "maximum": 100000},
+            "countTimeout": {"type": "string", "maxLength": 32, "pattern": "^([0-9]+(ns|us|ms|s|m|h))+$"}
+          }
+        },
+        "keycloak": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "url": {"type": "string", "maxLength": 2000, "pattern": "^(|https?://.+)$"},
+            "realm": {"type": "string", "maxLength": 253},
+            "clientId": {"type": "string", "maxLength": 253},
+            "clientSecretRef": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "name": {"type": "string", "maxLength": 253},
+                "key": {"type": "string", "maxLength": 253}
+              }
+            }
+          }
+        },
+        "route": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "hostname": {"type": "string", "maxLength": 253},
+            "parentRef": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "name": {"type": "string", "maxLength": 253},
+                "namespace": {"type": "string", "maxLength": 63},
+                "sectionName": {"type": "string", "maxLength": 253}
+              }
+            }
+          }
+        },
+        "networkPolicy": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "extraFrom": {
+              "type": "array",
+              "maxItems": 20,
+              "description": "Further ingress peers (networking.k8s.io/v1 NetworkPolicyPeer). The Kubernetes API checks that ipBlock stands alone.",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "minProperties": 1,
+                "properties": {
+                  "ipBlock": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["cidr"],
+                    "properties": {
+                      "cidr": {"type": "string", "minLength": 1, "maxLength": 64},
+                      "except": {"type": "array", "maxItems": 20, "items": {"type": "string", "maxLength": 64}}
+                    }
+                  },
+                  "namespaceSelector": {"$ref": "#/definitions/labelSelector"},
+                  "podSelector": {"$ref": "#/definitions/labelSelector"}
+                }
+              }
+            },
+            "snowplow": {
+              "type": "object",
+              "additionalProperties": false,
+              "description": "The portal's backend as a named ingress peer: the pods of namespace (default: the release's) that carry every one of podLabels.",
+              "properties": {
+                "enabled": {"type": "boolean"},
+                "namespace": {"type": "string", "maxLength": 63},
+                "podLabels": {"type": "object", "maxProperties": 10, "additionalProperties": {"type": "string", "maxLength": 63}}
+              }
+            }
+          }
+        },
+        "endpoint": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "The Krateo Endpoint (a Secret with server-url only) the portal's groups page reads the service through.",
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "name": {"type": "string", "maxLength": 253, "pattern": "^$|^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"}
+          }
+        },
+        "resources": {"type": "object"}
+      }
+    },
     "agentClientRequests": {
       "type": "object",
       "additionalProperties": false,

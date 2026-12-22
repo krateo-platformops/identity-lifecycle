@@ -65,6 +65,8 @@ const (
 	bodyRetentionDeleted                       = "access request data deleted after retention"
 	bodyCRMArchived                            = "crm contact archived after retention"
 	bodyCRMCleared                             = "crm contact properties cleared after retention"
+	bodyCRMCleanupStarted                      = "crm contact cleanup after retention started"
+	bodyCRMCleanupFailed                       = "crm contact cleanup after retention failed"
 	bodyCRMNotFound                            = "crm contact not found at retention: nothing to remove"
 	reasonRetentionBlock  plumbingevent.Reason = "RetentionBlocked"
 	reasonRetentionDelete plumbingevent.Reason = "RetentionDeleted"
@@ -81,6 +83,9 @@ const (
 // A decisionSink emits an audit record and says whether the audit sink ACCEPTED it.
 type decisionSink interface {
 	Confirm(ctx context.Context, ev audit.Event) bool
+	// Record writes a record whose acceptance nobody waits for: the result of a change that was made (or failed) is
+	// written after it, when there is nothing left to hold back.
+	Record(ctx context.Context, ev audit.Event)
 }
 
 // ackedSink confirms a record through the OTLP exporter's acknowledgements.
@@ -95,6 +100,10 @@ func (s ackedSink) Confirm(ctx context.Context, ev audit.Event) bool {
 		return false
 	}
 	key := auditing.AckKey(ev.Action, ev.ObjectUID, ev.ObjectResourceVersion)
+	if ev.RecordPhase != "" {
+		// A record of a change with an intent and a result (v0.25.0) is acknowledged under its record key.
+		key = ev.RecordKey()
+	}
 	s.acks.Forget(key)
 	if err := s.em.EmitChecked(ctx, ev); err != nil {
 		return false
@@ -113,6 +122,25 @@ func (s ackedSink) Confirm(ctx context.Context, ev audit.Event) bool {
 		}
 	}
 	return s.acks.Confirmed(key)
+}
+
+// Record emits ev without waiting for the sink: the result of a change already made.
+func (s ackedSink) Record(ctx context.Context, ev audit.Event) {
+	if s.em != nil {
+		_ = s.em.EmitChecked(ctx, ev)
+	}
+}
+
+// intentOf is ev as the INTENT of a change: written before it, with no outcome, under the request id of the change.
+func intentOf(ev audit.Event, requestID string) audit.Event {
+	ev.RequestID, ev.RecordPhase, ev.Outcome = requestID, audit.RecordPhaseIntent, ""
+	return ev
+}
+
+// resultOf is ev as the RESULT of the change an intent announced: the same request id, with the outcome.
+func resultOf(ev audit.Event, requestID, outcome string) audit.Event {
+	ev.RequestID, ev.RecordPhase, ev.Outcome = requestID, audit.RecordPhaseResult, outcome
+	return ev
 }
 
 type retentionMetrics struct {
@@ -270,17 +298,27 @@ func (r *retention) one(ctx context.Context, name string) error {
 			return err
 		}
 	}
-	if !r.sink.Confirm(ctx, r.withPreview(ctx, deletionEvent(cr))) {
+	// The deletion is recorded twice, with one request id: the intent, which the sink must accept BEFORE the request is
+	// deleted, and the result, after it.
+	reqID := audit.NewRequestID()
+	del := r.withPreview(ctx, deletionEvent(cr))
+	if !r.sink.Confirm(ctx, intentOf(del, reqID)) {
 		return r.hold(ctx, cr, now, accessrequestv1alpha1.ReasonAuditRecordNotConfirmed,
 			"the audit record of the deletion is not confirmed: the audit plane is off or the sink did not accept it")
 	}
 	uid := cr.UID
 	if err := r.c.kube.Delete(ctx, cr, client.Preconditions{UID: &uid}); err != nil {
+		// Not found: someone else deleted it; this controller did not, so the result is a failure all the same.
+		out, status := auditing.KubeOutcome(err)
+		failed := resultOf(del, reqID, out)
+		failed.StatusCode = status
+		r.sink.Record(ctx, failed)
 		if kerrors.IsNotFound(err) {
 			return nil
 		}
 		return fmt.Errorf("cannot delete: %w", err)
 	}
+	r.sink.Record(ctx, resultOf(del, reqID, audit.OutcomeSuccess))
 	r.m.deleted.Add(ctx, 1)
 	r.log.Info("Deleted a decided request after its retention", "request", cr.Name, "uid", string(cr.UID), "decision", cr.Spec.Decision)
 	return nil
@@ -405,14 +443,44 @@ func (r *retention) cleanCRM(ctx context.Context, cr *accessrequestv1alpha1.Acce
 			return false, r.hold(ctx, cr, now, accessrequestv1alpha1.ReasonCRMCleanupPending,
 				"the CRM copy of the request is not cleaned up yet (the CRM did not answer or refused): the request holds the only link to the contact")
 		}
+		// The cleanup is recorded twice, with one request id: the intent, which the sink must accept BEFORE the CRM is
+		// called, and the result, after it (below, once the request status holds it).
+		// The id is stored in the request's status BEFORE the intent: after a restart the result closes the same
+		// intent, never an intent of its own that nothing closes.
+		reqID := ""
+		if st != nil {
+			reqID = st.RetentionRequestID
+		}
+		if reqID == "" {
+			reqID = audit.NewRequestID()
+			if err := r.patchStatus(ctx, cr, func(s *accessrequestv1alpha1.AccessRequestStatus) {
+				if s.CRM == nil {
+					s.CRM = &accessrequestv1alpha1.CRMStatus{}
+				}
+				s.CRM.Provider = r.c.crm.Name()
+				s.CRM.RetentionRequestID = reqID
+			}); err != nil {
+				return false, fmt.Errorf("cannot store the request id of the CRM cleanup: %w", err)
+			}
+		}
+		intent := crmCleanupIntent(cr, r.c.crm.Name())
+		intent.ServerAddress = r.c.crm.CleanupAddress()
+		if !r.sink.Confirm(ctx, intentOf(r.withPreview(ctx, intent), reqID)) {
+			return false, r.hold(ctx, cr, now, accessrequestv1alpha1.ReasonAuditRecordNotConfirmed,
+				"the audit record of the CRM cleanup is not confirmed: the audit plane is off or the sink did not accept it")
+		}
 		result, err := r.crmCleanup(ctx, cr)
 		if err != nil {
+			failed := intent
+			failed.Message = bodyCRMCleanupFailed
+			r.sink.Record(ctx, resultOf(r.withPreview(ctx, failed), reqID, audit.OutcomeFailure))
 			next := metav1.NewTime(now)
 			perr := r.patchStatus(ctx, cr, func(s *accessrequestv1alpha1.AccessRequestStatus) {
 				if s.CRM == nil {
 					s.CRM = &accessrequestv1alpha1.CRMStatus{}
 				}
 				s.CRM.Provider = r.c.crm.Name()
+				s.CRM.RetentionRequestID = "" // the next attempt is a new cleanup: a new intent and its own id
 				s.CRM.RetentionFailures++
 				next = metav1.NewTime(now.Add(backoff(s.CRM.RetentionFailures)))
 				s.CRM.RetentionNextAttemptAt = &next
@@ -440,16 +508,35 @@ func (r *retention) cleanCRM(ctx context.Context, cr *accessrequestv1alpha1.Acce
 	if cr.Status.CRM.RetentionRecordedAt == nil {
 		ev := crmCleanupEvent(cr, r.c.crm.Name())
 		ev.ServerAddress = r.c.crm.CleanupAddress()
-		if !r.sink.Confirm(ctx, r.withPreview(ctx, ev)) {
+		reqID := cr.Status.CRM.RetentionRequestID
+		if reqID == "" {
+			// Only a request whose cleanup began before the id was stored: the result stands without its intent.
+			reqID = audit.NewRequestID()
+		}
+		if !r.sink.Confirm(ctx, resultOf(r.withPreview(ctx, ev), reqID, audit.OutcomeSuccess)) {
 			return false, r.hold(ctx, cr, now, accessrequestv1alpha1.ReasonAuditRecordNotConfirmed,
 				"the audit record of the CRM cleanup is not confirmed: the audit plane is off or the sink did not accept it")
 		}
 		at := metav1.NewTime(now)
-		if err := r.patchStatus(ctx, cr, func(s *accessrequestv1alpha1.AccessRequestStatus) { s.CRM.RetentionRecordedAt = &at }); err != nil {
+		if err := r.patchStatus(ctx, cr, func(s *accessrequestv1alpha1.AccessRequestStatus) {
+			s.CRM.RetentionRecordedAt, s.CRM.RetentionRequestID = &at, ""
+		}); err != nil {
 			return false, fmt.Errorf("the CRM cleanup record was confirmed but cannot be persisted: %w", err)
 		}
 	}
 	return true, nil
+}
+
+// crmCleanupIntent is the record that announces the cleanup, before the CRM is called: what will be done is not known
+// yet, so the body says only that it is started and the verb is the usual one (the result carries the one that was used).
+func crmCleanupIntent(cr *accessrequestv1alpha1.AccessRequest, provider string) audit.Event {
+	ev := requestEvent(cr)
+	ev.ObjectName = ""
+	ev.Cause.Name = string(cr.UID)
+	ev.Action = auditActionCRMCleanup
+	ev.Message, ev.Verb, ev.HTTPMethod = bodyCRMCleanupStarted, "delete", "DELETE"
+	ev.CRMProvider = provider
+	return ev
 }
 
 // crmCleanupEvent is the record of the cleanup: the controller acts, the request is named by
