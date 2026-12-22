@@ -427,7 +427,7 @@ kind. Then:
   core-provider (>= 2.13.172) can render the chart without a caller's values and record the images of both pods (the controller and the
   intake). Nothing to set. It holds placeholders and is never applied to a cluster.
 
-## Access requests (joiner, from a public form)
+## Account requests (joiner, from a public form)
 
 An `AccessRequest` (`accessrequests.identity.krateo.io`, namespaced, one namespace:
 `accessRequest.namespace`) asks for a platform account. Nobody files one by hand, and nothing
