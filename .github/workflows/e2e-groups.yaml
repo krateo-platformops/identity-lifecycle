@@ -54,6 +54,8 @@ jobs:
       - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
         with:
           install_only: true
+      - name: the scripts parse
+        run: for f in hack/*.sh; do bash -n "$f"; done
       - name: build the image from this tree
         run: docker build -t identity-lifecycle:e2e .
       - name: authn's Keycloak harness, at the chart's tag

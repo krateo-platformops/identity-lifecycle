@@ -722,7 +722,7 @@ exnote "a group that two objects declare (declaredBy with two entries)"
 eq "$(J '.allows|join(",")')" "people,createInside" "detail: a declared group allows people and createInside"
 G DELETE "/$TG?people=1" "$EXCH" "$ORIGIN"; want "delete: a declared group is refused" 403 from_installation_settings
 eq "$(J '[.details.causes[]|"\(.reason) \(.field)"]|join(",")')" "KeycloakGroup tenant-a/child-owner-one-member,KeycloakGroup tenant-b/second-declaration" "delete: the objects are in causes[]"
-eq "$(J '.message|contains("declared by KeycloakGroup tenant-a/child-owner-one-member") and (contains("installation's settings") | not)')" true "delete: the sentence names the object, not the installation's settings"
+eq "$(J '.message')" "from_installation_settings: /child:owner.one:member is declared by KeycloakGroup tenant-a/child-owner-one-member and KeycloakGroup tenant-b/second-declaration: change it there" "delete: the sentence names the objects (the contract's 'code: sentence')"
 G DELETE "/$TG/people/$OWNER" "$EXCH" "$ORIGIN"; want "take out: a declared membership is refused, naming the object" 403 from_installation_settings
 eq "$(J '[.details.causes[]|"\(.reason) \(.field)"]|join(",")')" "GroupMembership tenant-a/owner-one-member" "take out: the GroupMembership is in causes[]"
 exnote "the refusal when a declared membership is taken out, with the object in causes[]"
