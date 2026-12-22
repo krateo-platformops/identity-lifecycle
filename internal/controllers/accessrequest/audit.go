@@ -5,8 +5,8 @@ import (
 
 	"github.com/krateo-platformops/audit"
 	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
-	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
+	"github.com/krateo-platformops/identity-lifecycle/internal/provisioning"
 )
 
 // The audit record of each write site, schema v1 (writer class controller),
@@ -22,19 +22,19 @@ import (
 
 // Canonical krateo.action logical verbs.
 const (
-	auditActionCreateUser   = "user.create"
-	auditActionActionsEmail = "user.actions_email"
+	auditActionCreateUser   = provisioning.ActionCreateUser
+	auditActionActionsEmail = provisioning.ActionActionsEmail
 	auditActionCRMCopy      = audit.ActionCRMRequestCopy
 	auditActionCRMOutcome   = audit.ActionCRMOutcomeUpdate
-	auditActionNameCheck    = "username.check"
+	auditActionNameCheck    = provisioning.ActionNameCheck
 )
 
 // Closed-set record bodies.
 const (
-	bodyUserCreated       = "user created"
-	bodyUserCreateFailed  = "user creation failed"
-	bodyEmailQueued       = "set-password email queued"
-	bodyEmailFailed       = "set-password email failed"
+	bodyUserCreated       = provisioning.BodyUserCreated
+	bodyUserCreateFailed  = provisioning.BodyUserCreateFailed
+	bodyEmailQueued       = provisioning.BodyEmailQueued
+	bodyEmailFailed       = provisioning.BodyEmailFailed
 	bodyCopied            = "crm request copied"
 	bodyCopyFailed        = "crm request copy failed"
 	bodyOutcomeUpdated    = "crm outcome updated"
@@ -42,65 +42,15 @@ const (
 	bodyUnknownWriteState = "write recorded"
 )
 
-var bodies = map[string][2]string{ // action -> {success, failure}
-	auditActionCreateUser:   {bodyUserCreated, bodyUserCreateFailed},
-	auditActionActionsEmail: {bodyEmailQueued, bodyEmailFailed},
-	auditActionCRMCopy:      {bodyCopied, bodyCopyFailed},
-	auditActionCRMOutcome:   {bodyOutcomeUpdated, bodyOutcomeFailed},
-	auditActionNameCheck:    {"username check answered", "username check failed"},
-}
-
-func body(action, outcome string) string {
-	b, ok := bodies[action]
-	if !ok {
-		return bodyUnknownWriteState
-	}
-	if outcome == audit.OutcomeSuccess {
-		return b[0]
-	}
-	return b[1]
-}
-
-// emitIdP records a write sent to the identity provider.
-func (e *external) emitIdP(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest, action, verb string, w idp.Write, err error) {
-	e.emitExternal(ctx, cr, action, verb, e.idpAddress, w, err)
-}
-
-// emitExternal records a write sent to an external endpoint (or attempted: a
-// failure before the wire is still recorded, with the verb the site performs
-// and neither a method nor a status code).
-func (e *external) emitExternal(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest, action, verb, address string, w idp.Write, err error) {
-	e.emitExternalAs(ctx, cr, action, verb, address, w, err, "")
-}
-
-// emitExternalAs is emitExternal for a write whose body names the provider it went to ("" for none).
-func (e *external) emitExternalAs(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest, action, verb, address string, w idp.Write, err error, provider string) {
-	outcome, status := auditing.IdPOutcome(w, err)
-	msg := body(action, outcome)
-	gvk := accessrequestv1alpha1.AccessRequestGroupVersionKind
-	e.audit.Emit(ctx, audit.Event{
-		Message:       msg,
-		CRMProvider:   provider,
-		AffectedUser:  cr.Spec.Username,
-		ServerAddress: address,
-		Cause: audit.CauseRef{
-			Group:      gvk.Group,
-			Version:    gvk.Version,
-			Resource:   accessrequestv1alpha1.AccessRequestResource,
-			Namespace:  cr.Namespace,
-			Name:       cr.Name,
-			UID:        string(cr.UID),
-			Generation: cr.Generation,
-		},
-		Action:     action,
-		Verb:       verb,
-		HTTPMethod: w.Method, // only when the request was sent
-		StatusCode: status,
-		Outcome:    outcome,
-	})
-}
-
 // emitCRM records a write sent to the CRM, with the provider in krateo.audit.crm.provider.
 func (e *external) emitCRM(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest, action, verb, address string, w idp.Write, err error) {
-	e.emitExternalAs(ctx, cr, action, verb, address, w, err, e.crm.Name())
+	rec := provisioning.Record{Action: action, Verb: verb, Address: address, CRMProvider: e.crm.Name(), Write: w, Err: err,
+		Success: bodyUnknownWriteState, Failure: bodyUnknownWriteState}
+	switch action {
+	case auditActionCRMCopy:
+		rec.Success, rec.Failure = bodyCopied, bodyCopyFailed
+	case auditActionCRMOutcome:
+		rec.Success, rec.Failure = bodyOutcomeUpdated, bodyOutcomeFailed
+	}
+	provisioning.Emit(ctx, e.audit, provisioningRequest(cr), rec)
 }

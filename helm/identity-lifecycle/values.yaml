@@ -206,6 +206,15 @@ accessRequest:
     url: http://authn-internal.krateo-system.svc:8090
     namespace: krateo-system
     usernameCheckCRDVerified: false
+    # Reserve a name for an account before its first sign-in (authn's POST /usernames/reserve and /release;
+    # needs authn >= 0.82.0 AND authn-crds from authn's main: the mapping's spec.usernameReserve, which this chart
+    # then sets). OFF by default: nothing is reserved and everything works as before. With it on, "has signed in"
+    # is taken from the check's signedIn field, so authn's check must have that field (>= 0.82.0): without it
+    # no one counts as signed in. In production keep it off until authn names the version that writes the values
+    # of audit v0.27.0. crdVerified: true asserts the CRD where there is no cluster to look in (helm template, CI).
+    usernameReserve:
+      enabled: false
+      crdVerified: false
     # authn's internal listener over HTTPS (authn >= 0.49.0 with internal.tls): set url to
     # https://... and name the ConfigMap key holding the CA that signs authn's certificate, e.g. the
     # one a trust-manager Bundle publishes into this namespace. The controller trusts exactly that CA
@@ -503,3 +512,133 @@ accessRequest:
       limits:
         cpu: 200m
         memory: 64Mi
+
+# AccountInvitation: an administrator invites a person with one object in accessRequest.namespace;
+# the person sets their own password from a mail. OFF by default. Needs accessRequest.enabled
+# (namespace, deciders and Keycloak settings come from there; the render fails without it), the
+# AccountInvitation CRD from identity-lifecycle-crds and Kyverno >= 1.19 (policies.kyverno.io/v1).
+# THE CONTROLLER THAT ACTS ON AN INVITATION IS NOT IN THIS RELEASE: with the feature on, invitations
+# are admitted and refused by the rules below, and then stay without a status.
+# accessRequest.deciders may create, read, resend and delete invitations; a ServiceAccount never creates one.
+accountInvitation:
+  enabled: false
+  # The groups a person may be invited into, as full paths in the realm ("/org-a"). A group covers
+  # the ones below it. Empty: an invitation carries no group. A group that is also protected fails the
+  # render. The chart also renders this list as the ConfigMap <name>-invitation-groups for the form.
+  allowedGroups: []
+  # Groups nobody is ever invited into, also below an allowed one, IN ADDITION to
+  # accessRequest.deciders.groups, which are always protected. "/platform/ops" protects that group and
+  # everything below it (a Keycloak subgroup inherits the roles of its parents); "ops" protects every
+  # path with a segment of that name. Compared without regard to case; "~/" (Keycloak's way of writing
+  # a slash inside a name) counts as a slash.
+  protectedGroups: []
+
+# The groups service (`identity-lifecycle groups`): the identity provider's own groups, listed and changed
+# live behind one HTTP route. There is no object per group in Kubernetes and no copy of a group. Its own
+# Deployment, ServiceAccount, Service and NetworkPolicy: it shares nothing with the controller, and its
+# rights (see the ClusterRole it renders) are its own. OFF by default.
+#
+# Before you switch the groups service on, install the portal version that reads the scope
+# github.com/krateo-platformops/identity-lifecycle/audit/action. An older portal doesn't show the changes made
+# through this service on its Audit page.
+groups:
+  enabled: false
+  # keycloak: Keycloak's admin API only. (scim, for any other provider, follows.)
+  provider: ""
+  replicas: 1
+  serviceAccountName: identity-lifecycle-groups
+  # The route. Without a prefix nothing is routed.
+  prefix: /identity/v1/groups
+  # The portal's address (scheme and host): a change must carry exactly it as its Origin header.
+  allowedOrigin: ""
+  # Groups nobody changes here, each with everything below it (by whole path segment): /admins covers
+  # /admins and /admins/x, not /adminsx. Full paths, with the leading slash. REQUIRED (at least one) when groups
+  # are enabled: an empty list protects nothing, so the chart refuses to render and the service refuses to start.
+  protected: []
+  # Rule for the last part of a group name. Empty: ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$
+  nameRule: ""
+  # How long a change may take to reach a person's token: authn's token lifetime, in seconds.
+  effectiveWithinSeconds: 86400
+  token:
+    # The iss claim of authn's tokens.
+    issuer: krateo.io
+    # This service's name in a token's aud: a change takes only a token authn's /exchange made for it
+    # (authn audienceExchange.audiences must list it).
+    audience: krateo-groups
+    # authn's JWKS. Empty: http://authn.<release namespace>.svc.cluster.local:8082/.well-known/jwks.json
+    jwksUrl: ""
+  secondFactor:
+    # The assurance level the step-up marker asks for. (The group authn adds after a second factor, krateo:loa:2,
+    # and the 5 minutes are constants of the service, not settings.)
+    acr: gold
+  limits:
+    # Per person.
+    readsPerMinute: 600
+    changesPerMinute: 30
+    # A count of people that takes longer is left out of the answer.
+    countTimeout: 3s
+  # The Keycloak client of this service: roles manage-users and view-identity-providers of realm-management,
+  # and the default client scope kc-admin-api. Its secret is a Secret in the release namespace, MOUNTED.
+  # The realm chart (krateo-keycloak-realm) can make it: its defaults are clientId identity-lifecycle-groups and
+  # the Secret identity-lifecycle-groups-idp, key clientSecret. The defaults here stay empty on purpose.
+  #
+  # FULL GROUP NAMES: with a provider that has groups inside groups (Keycloak) a change needs a token whose groups
+  # are full paths ("/admins"), none bare ("admins"): otherwise a new /team/admins would count as "admins" in a role
+  # binding. Set the realm chart's groupsFullPath: true (the groups mapper's full.path) and write the role bindings
+  # with the full paths. Without it every change is refused with full_names_needed and the page says so.
+  keycloak:
+    url: ""
+    realm: ""
+    clientId: ""
+    clientSecretRef:
+      name: ""
+      key: ""
+  # The route on the frontend's hostname (PathPrefix = prefix, no rewrite), for a host-mode gateway. Off by
+  # default: where the installer routes by path it renders nothing. parentRef names the Gateway that fronts
+  # the service in BOTH modes: the route's parent, and the NetworkPolicy's peer.
+  route:
+    enabled: false
+    hostname: ""
+    parentRef:
+      name: krateo-gateway
+      namespace: krateo-system
+      sectionName: ""
+  # Ingress to the pods: only the Gateway data-plane pods of route.parentRef, on the http port; extraFrom adds
+  # peers (a NetworkPolicyPeer list). The metrics port is not opened.
+  # extraFrom MUST also list the pods the portal's READS come from: the portal's backend (snowplow) calls this
+  # service from inside the cluster, not through the Gateway, so with the Gateway as the only peer every read
+  # is blocked. Example:
+  #   extraFrom:
+  #     - namespaceSelector:
+  #         matchLabels:
+  #           kubernetes.io/metadata.name: krateo-system
+  #       podSelector:
+  #         matchLabels:
+  #           app.kubernetes.io/name: snowplow
+  networkPolicy:
+    enabled: true
+    extraFrom: []
+    # The portal's backend (snowplow), which reads this service from inside the cluster, as a named peer: with
+    # enabled it is added to the peers (same as an extraFrom entry for it). The pods are those of the namespace
+    # (default: the release's) that carry every one of podLabels (helm merges maps: labels you give are added to the
+    # default one; set app.kubernetes.io/name to null to drop it).
+    snowplow:
+      enabled: false
+      namespace: ""
+      podLabels:
+        app.kubernetes.io/name: snowplow
+  # The Krateo Endpoint the portal's groups page reads this service through (snowplow RESTActions, endpointRef): a
+  # Secret in the release's namespace with the key server-url only, the in-cluster address of the Service with its
+  # port, and no credentials (the person's own token is passed on by snowplow). The routes live under groups.prefix,
+  # which the RESTAction adds to server-url. Off by default.
+  endpoint:
+    enabled: false
+    # Empty: <release name>-groups-endpoint.
+    name: ""
+  resources:
+    requests:
+      cpu: 20m
+      memory: 32Mi
+    limits:
+      cpu: 200m
+      memory: 128Mi

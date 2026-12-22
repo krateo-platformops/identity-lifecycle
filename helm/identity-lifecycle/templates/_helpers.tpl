@@ -72,6 +72,10 @@ Required values fail the render when the controller is enabled without them.
 - name: IDENTITY_LIFECYCLE_AR_AUTHN_CA_FILE
   value: /etc/identity-lifecycle/authn-ca/ca.crt
 {{- end }}{{- end }}
+{{- if (.authn.usernameReserve).enabled }}
+- name: IDENTITY_LIFECYCLE_AR_AUTHN_USERNAME_RESERVE
+  value: "true"
+{{- end }}
 - name: IDENTITY_LIFECYCLE_AR_CONFIRM_LINK_BASE_URL
   value: {{ required "accessRequest.confirmation.linkBaseUrl is required (the requester's confirmation page, https://...)" .confirmation.linkBaseUrl | quote }}
 - name: IDENTITY_LIFECYCLE_AR_CONFIRM_TTL
@@ -197,6 +201,15 @@ Required values fail the render when the controller is enabled without them.
   value: /var/run/secrets/access-request/crm-hubspot/token
 {{- end }}
 {{- end }}
+{{- end }}
+
+{{/*
+Groups service selector labels: a name of their own, so no other Deployment's selector
+(name + instance) matches a groups pod.
+*/}}
+{{- define "identity-lifecycle.groupsSelectorLabels" -}}
+app.kubernetes.io/name: {{ include "identity-lifecycle.name" . }}-groups
+app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}
 
 {{/*

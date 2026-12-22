@@ -1,0 +1,342 @@
+{{- with .Values.groups }}
+{{- if .enabled }}
+{{- $name := include "identity-lifecycle.name" $ }}
+{{- $g := . }}
+{{- if not .provider }}
+{{- fail "groups.provider is required with groups.enabled (keycloak)" }}
+{{- end }}
+{{- if not .allowedOrigin }}
+{{- fail "groups.allowedOrigin is required with groups.enabled: the portal's address (https://<host>), the only Origin a change is accepted from" }}
+{{- end }}
+{{- if not .prefix }}
+{{- fail "groups.prefix is required with groups.enabled: without it nothing is routed" }}
+{{- end }}
+{{- if not (and .keycloak.url .keycloak.realm .keycloak.clientId .keycloak.clientSecretRef.name .keycloak.clientSecretRef.key) }}
+{{- fail "groups.keycloak.url, realm, clientId and clientSecretRef.name and .key are required with groups.enabled" }}
+{{- end }}
+{{- if not .protected }}
+{{- fail "groups.protected is required with groups.enabled: at least one full path (for example /admins); an empty list protects nothing" }}
+{{- end }}
+{{- $on := false }}
+{{- $ep := false }}
+{{- range $.Values.extraEnv }}
+{{- if and (eq .name "OTEL_ENABLED") (eq (toString .value) "true") }}{{ $on = true }}{{ end }}
+{{- if has .name (list "OTEL_EXPORTER_OTLP_ENDPOINT" "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT") }}{{ $ep = true }}{{ end }}
+{{- end }}
+{{- if not (and $on $ep) }}
+{{- fail "groups.enabled needs the audit plane: a change is made only once its audit record is accepted, so set extraEnv OTEL_ENABLED=\"true\" and OTEL_EXPORTER_OTLP_ENDPOINT (or OTEL_EXPORTER_OTLP_LOGS_ENDPOINT)" }}
+{{- end }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ .serviceAccountName }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+automountServiceAccountToken: true
+---
+# The groups service reads what it needs to refuse a change and describe a group, and ends one thing:
+#   subjectaccessreviews   the rights of the person who asks (create is the only verb the API has)
+#   rolebindings, clusterrolebindings   which groups a binding names (list, every namespace)
+#   groupmemberships   the access requests' memberships of a person it removes (list, and delete to end one)
+#   the keycloak-config-kog group, subgroup and membership kinds   what the installation declares (list)
+# It creates no group object, reads no Secret through the API and holds no other right.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $name }}-groups
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+rules:
+  - apiGroups: ["authorization.k8s.io"]
+    resources: ["subjectaccessreviews"]
+    verbs: ["create"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["rolebindings", "clusterrolebindings"]
+    verbs: ["list"]
+  - apiGroups: ["identity.krateo.io"]
+    resources: ["groupmemberships"]
+    verbs: ["list", "delete"]
+  - apiGroups: [{{ $.Values.groupMemberships.kog.group | quote }}]
+    resources: ["keycloakgroups", "keycloaksubgroups", "keycloakusergroupmemberships"]
+    verbs: ["list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $name }}-groups
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $name }}-groups
+subjects:
+  - kind: ServiceAccount
+    name: {{ .serviceAccountName }}
+    namespace: {{ $.Release.Namespace }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}-groups
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: groups
+spec:
+  replicas: {{ .replicas }}
+  selector:
+    matchLabels:
+      {{- include "identity-lifecycle.groupsSelectorLabels" $ | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "identity-lifecycle.groupsSelectorLabels" $ | nindent 8 }}
+        app.kubernetes.io/component: groups
+    spec:
+      serviceAccountName: {{ .serviceAccountName }}
+      securityContext:
+        {{- toYaml $.Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: groups
+          image: "{{ $.Values.image.repository }}:{{ $.Values.image.tag }}"
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          args:
+            - groups
+          securityContext:
+            {{- toYaml $.Values.securityContext | nindent 12 }}
+          env:
+            - name: IDENTITY_LIFECYCLE_GROUPS_LISTEN
+              value: ":8091"
+            - name: IDENTITY_LIFECYCLE_GROUPS_METRICS_LISTEN
+              value: ":9091"
+            - name: IDENTITY_LIFECYCLE_GROUPS_PROVIDER
+              value: {{ .provider | quote }}
+            - name: IDENTITY_LIFECYCLE_GROUPS_PREFIX
+              value: {{ .prefix | quote }}
+            - name: IDENTITY_LIFECYCLE_GROUPS_ALLOWED_ORIGIN
+              value: {{ .allowedOrigin | quote }}
+            - name: IDENTITY_LIFECYCLE_GROUPS_PROTECTED
+              value: {{ toJson .protected | quote }}
+            - name: IDENTITY_LIFECYCLE_GROUPS_NAME_RULE
+              value: {{ .nameRule | quote }}
+            - name: IDENTITY_LIFECYCLE_GROUPS_TOKEN_ISSUER
+              value: {{ .token.issuer | quote }}
+            - name: IDENTITY_LIFECYCLE_GROUPS_TOKEN_AUDIENCE
+              value: {{ .token.audience | quote }}
+            - name: IDENTITY_LIFECYCLE_GROUPS_TOKEN_JWKS_URL
+              value: {{ .token.jwksUrl | default (printf "http://authn.%s.svc.cluster.local:8082/.well-known/jwks.json" $.Release.Namespace) | quote }}
+            - name: IDENTITY_LIFECYCLE_GROUPS_STEP_UP_ACR
+              value: {{ .secondFactor.acr | quote }}
+            - name: IDENTITY_LIFECYCLE_GROUPS_EFFECTIVE_WITHIN_SECONDS
+              value: {{ .effectiveWithinSeconds | quote }}
+            - name: IDENTITY_LIFECYCLE_GROUPS_READS_PER_MINUTE
+              value: {{ .limits.readsPerMinute | quote }}
+            - name: IDENTITY_LIFECYCLE_GROUPS_CHANGES_PER_MINUTE
+              value: {{ .limits.changesPerMinute | quote }}
+            - name: IDENTITY_LIFECYCLE_GROUPS_COUNT_TIMEOUT
+              value: {{ .limits.countTimeout | quote }}
+            - name: IDENTITY_LIFECYCLE_GROUPS_IDP_BASE_URL
+              value: {{ .keycloak.url | quote }}
+            - name: IDENTITY_LIFECYCLE_GROUPS_IDP_REALM
+              value: {{ .keycloak.realm | quote }}
+            - name: IDENTITY_LIFECYCLE_GROUPS_IDP_CLIENT_ID
+              value: {{ .keycloak.clientId | quote }}
+            - name: IDENTITY_LIFECYCLE_GROUPS_IDP_CLIENT_SECRET_FILE
+              value: /var/run/secrets/groups-idp/client-secret
+            - name: IDENTITY_LIFECYCLE_GROUPS_KOG_GROUP
+              value: {{ $.Values.groupMemberships.kog.group | quote }}
+            # The audit actor and the audit plane (OTEL_*): the pod's own fields, never extraEnv.
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: POD_SERVICE_ACCOUNT
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.serviceAccountName
+            {{- range $.Values.extraEnv }}
+            {{- if has .name (list "POD_NAMESPACE" "POD_SERVICE_ACCOUNT") }}
+            {{- fail (printf "extraEnv may not set %s: it names the audit actor of every record, and comes only from the pod's own fields (downward API)" .name) }}
+            {{- end }}
+            {{- end }}
+            {{- with $.Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: 8091
+            - name: metrics
+              containerPort: 9091
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          resources:
+            {{- toYaml .resources | nindent 12 }}
+          volumeMounts:
+            - name: idp-client-secret
+              mountPath: /var/run/secrets/groups-idp
+              readOnly: true
+      volumes:
+        # The Keycloak client's secret, read once at start. Mounted, not passed in the environment.
+        - name: idp-client-secret
+          secret:
+            secretName: {{ .keycloak.clientSecretRef.name | quote }}
+            items:
+              - key: {{ .keycloak.clientSecretRef.key | quote }}
+                path: client-secret
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}-groups
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: groups
+spec:
+  selector:
+    {{- include "identity-lifecycle.groupsSelectorLabels" $ | nindent 4 }}
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+# The counters, on a Service of their own: the Service above carries only the routes.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}-groups-metrics
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: groups
+spec:
+  selector:
+    {{- include "identity-lifecycle.groupsSelectorLabels" $ | nindent 4 }}
+  ports:
+    - name: metrics
+      port: 9091
+      targetPort: metrics
+{{- with .endpoint }}
+{{- if .enabled }}
+---
+# The Krateo Endpoint the portal's groups page reads through (snowplow RESTActions, endpointRef): server-url only,
+# the in-cluster address of the Service with its port. No credentials: snowplow passes the person's own token on.
+# The routes live under groups.prefix, which the RESTAction adds.
+apiVersion: v1
+kind: Secret
+type: Opaque
+metadata:
+  name: {{ .name | default (printf "%s-groups-endpoint" $.Release.Name) }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: groups
+stringData:
+  server-url: {{ printf "http://%s-groups.%s.svc:80" $name $.Release.Namespace | quote }}
+{{- end }}
+{{- end }}
+{{- with .networkPolicy }}
+{{- if .enabled }}
+{{- $gwName := $g.route.parentRef.name | default "" }}
+{{- $gwNs := $g.route.parentRef.namespace | default "" }}
+{{- if and (or $gwName $gwNs) (not (and $gwName $gwNs)) }}
+{{- fail "groups.route.parentRef.name and .namespace must be set together (both name the Gateway that fronts the service, the NetworkPolicy's peer): set both, or set both empty and list groups.networkPolicy.extraFrom" }}
+{{- end }}
+{{- $gwPeer := and $gwName $gwNs }}
+{{- $snow := .snowplow | default dict }}
+{{- if and (not $gwPeer) (not .extraFrom) (not $snow.enabled) }}
+{{- fail "groups.networkPolicy.enabled needs a peer: set groups.route.parentRef.name and .namespace to the Gateway that fronts the service (in path mode too, where the installer routes), or list groups.networkPolicy.extraFrom or enable groups.networkPolicy.snowplow (an ingress with no peers blocks everything; an empty from allows everything)" }}
+{{- end }}
+{{- if and $snow.enabled (not $snow.podLabels) }}
+{{- fail "groups.networkPolicy.snowplow.podLabels is required with groups.networkPolicy.snowplow.enabled: an empty selector would name every pod of the namespace" }}
+{{- end }}
+---
+# Only the Gateway data-plane pods of route.parentRef (and any extraFrom peers) may reach the http port:
+# the service trusts the bearer token and nothing about where it came from, so no other pod needs to call it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}-groups
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: groups
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "identity-lifecycle.groupsSelectorLabels" $ | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        {{- if $gwPeer }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $gwNs | quote }}
+          podSelector:
+            matchLabels:
+              gateway.networking.k8s.io/gateway-name: {{ $gwName | quote }}
+        {{- end }}
+        {{- if $snow.enabled }}
+        # The portal's backend, which reads from inside the cluster, not through the Gateway.
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $snow.namespace | default $.Release.Namespace | quote }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $snow.podLabels | nindent 14 }}
+        {{- end }}
+        {{- with .extraFrom }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: http
+{{- end }}
+{{- end }}
+{{- with .route }}
+{{- if .enabled }}
+---
+# The routes on the frontend's own hostname (same origin): PathPrefix = groups.prefix, no rewrite. Gateway
+# API's longest-prefix precedence puts it ahead of the frontend's "/". Rendered only when route.enabled:
+# where the platform's installer owns routing (path mode), it renders nothing.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ $name }}-groups
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: groups
+spec:
+  parentRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: {{ required "groups.route.parentRef.name is required with the route" .parentRef.name | quote }}
+      namespace: {{ required "groups.route.parentRef.namespace is required with the route" .parentRef.namespace | quote }}
+      {{- with .parentRef.sectionName }}
+      sectionName: {{ . | quote }}
+      {{- end }}
+  hostnames:
+    - {{ required "groups.route.hostname is required with the route (the frontend's hostname)" .hostname | quote }}
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: {{ $g.prefix | quote }}
+      backendRefs:
+        - name: {{ $name }}-groups
+          port: 80
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}

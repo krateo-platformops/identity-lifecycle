@@ -204,6 +204,9 @@ type AuthnOptions struct {
 	TokenFile string
 	// CAFile, when set, is the CA bundle trusted for an https URL (authn's internal TLS).
 	CAFile string
+	// UsernameReserve: names are reserved for an account before its first sign-in (authn >= 0.82.0, whose check
+	// says signedIn). Off by default: a request then goes as before and nothing is reserved.
+	UsernameReserve bool
 }
 
 // ConfirmationOptions configure the confirmation email.

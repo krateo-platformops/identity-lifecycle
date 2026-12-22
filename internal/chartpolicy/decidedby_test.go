@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/google/cel-go/cel"
+	"github.com/google/cel-go/ext"
 	"sigs.k8s.io/yaml"
 )
 
@@ -35,6 +36,13 @@ type policy struct {
 // render returns the decided-by validating policy as the chart renders it.
 func render(t *testing.T) policy {
 	t.Helper()
+	return renderPolicy(t, "-access-request-decided-by", "accessRequest.deciders.groups={admins}")
+}
+
+// renderPolicy returns the validating policy whose name ends in suffix, from the chart rendered
+// with accessRequest on and the given extra --set values.
+func renderPolicy(t *testing.T, suffix string, sets ...string) policy {
+	t.Helper()
 	if _, err := exec.LookPath("helm"); err != nil {
 		t.Skip("helm is not installed")
 	}
@@ -54,7 +62,7 @@ func render(t *testing.T) policy {
 			t.Fatal(err)
 		}
 	}
-	out, err := exec.Command("helm", "template", "il", chart, "--namespace", "krateo-system",
+	args := []string{"template", "il", chart, "--namespace", "krateo-system",
 		// GroupMemberships stay on, as in production: the chart requires the KOG configuration they are written with.
 		"--set", "groupMemberships.kog.configurationRef.name=keycloak-admin",
 		"--set", "groupMemberships.kog.configurationRef.namespace=krateo-system",
@@ -72,19 +80,22 @@ func render(t *testing.T) policy {
 		"--set", "accessRequest.smtp.clientId=app",
 		"--set", "accessRequest.smtp.token.url=https://idp.example.com/oauth2/token",
 		"--set", "accessRequest.smtp.token.scope=smtp.send",
-		"--set", "accessRequest.deciders.groups={admins}",
-	).CombinedOutput()
+	}
+	for _, s := range sets {
+		args = append(args, "--set", s)
+	}
+	out, err := exec.Command("helm", args...).CombinedOutput()
 	if err != nil {
 		t.Fatalf("helm template: %v\n%s", err, out)
 	}
 	for _, doc := range strings.Split(string(out), "\n---\n") {
 		var p policy
-		if yaml.Unmarshal([]byte(doc), &p) == nil && p.Kind == "NamespacedValidatingPolicy" && strings.HasSuffix(p.Meta.Name, "-access-request-decided-by") &&
+		if yaml.Unmarshal([]byte(doc), &p) == nil && p.Kind == "NamespacedValidatingPolicy" && strings.HasSuffix(p.Meta.Name, suffix) &&
 			!strings.Contains(p.Meta.Name, "agent-client") {
 			return p
 		}
 	}
-	t.Fatal("the decided-by NamespacedValidatingPolicy is not rendered")
+	t.Fatalf("the NamespacedValidatingPolicy *%s is not rendered", suffix)
 	return policy{}
 }
 
@@ -98,6 +109,7 @@ func (p policy) admit(t *testing.T, req, object, oldObject map[string]any) []str
 		cel.Variable("object", cel.DynType),
 		cel.Variable("oldObject", cel.DynType),
 		cel.Variable("variables", cel.MapType(cel.StringType, cel.DynType)),
+		ext.Strings(), // lowerAscii and replace, which Kyverno's environment has too
 	)
 	if err != nil {
 		t.Fatal(err)

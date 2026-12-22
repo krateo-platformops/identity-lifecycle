@@ -46,6 +46,8 @@ type fakeSender struct {
 	mu   sync.Mutex
 	sent []sentMail
 	fail bool
+	// tries counts every send, failed or not.
+	tries int
 }
 
 type sentMail struct {
@@ -56,6 +58,7 @@ type sentMail struct {
 func (s *fakeSender) Send(_ context.Context, to, subject string, body mail.Body) (mail.Write, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.tries++
 	if s.fail {
 		return mail.Write{}, &mail.Error{Stage: "connect"}
 	}
@@ -64,6 +67,18 @@ func (s *fakeSender) Send(_ context.Context, to, subject string, body mail.Body)
 }
 
 func (s *fakeSender) Address() string { return "smtp.example.com:587" }
+
+func (s *fakeSender) triesSoFar() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.tries
+}
+
+func (s *fakeSender) setFail(f bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.fail = f
+}
 
 func (s *fakeSender) all() []sentMail {
 	s.mu.Lock()
@@ -115,6 +130,8 @@ type subHarness struct {
 	beforeSubStatus func()
 	// statusWrites lists the kinds whose status was written, in order.
 	statusWrites []string
+	// onSubUpdate, when set, sees every submission status write (old, new) as an informer would deliver it.
+	onSubUpdate func(oldSub, newSub client.Object)
 }
 
 const subEmail = "ada@example.com"
@@ -161,6 +178,15 @@ func newSubHarness(t *testing.T, objs ...client.Object) *subHarness {
 					f()
 				}
 				h.statusWrites = append(h.statusWrites, fmt.Sprintf("%T", obj))
+				if _, ok := obj.(*accessrequestv1alpha1.AccessRequestSubmission); ok && h.onSubUpdate != nil {
+					old := &accessrequestv1alpha1.AccessRequestSubmission{}
+					_ = c.Get(ctx, client.ObjectKeyFromObject(obj), old)
+					if err := c.SubResource(s).Update(ctx, obj, opts...); err != nil {
+						return err
+					}
+					h.onSubUpdate(old, obj.DeepCopyObject().(client.Object))
+					return nil
+				}
 				return c.SubResource(s).Update(ctx, obj, opts...)
 			},
 		}).Build()
@@ -465,8 +491,8 @@ func TestSignInURLUnsetFallbackDropsThePathPrefix(t *testing.T) {
 func TestSubmissionEmailFailureRetriesWithANewToken(t *testing.T) {
 	h := newSubHarness(t)
 	h.mail.fail = true
-	if _, err := h.reconcile(); err == nil {
-		t.Fatal("a failed email fails the reconcile (retried with backoff)")
+	if res, err := h.reconcile(); err != nil || res.RequeueAfter <= 0 {
+		t.Fatalf("a failed email is requeued at its stored time, not returned as an error (the runtime would retry at once): %v %v", res, err)
 	}
 	sub, _ := h.sub()
 	if sub.Status.EmailSentAt != nil || sub.GetCondition(TypeConfirmationEmail).Status != metav1.ConditionFalse {
@@ -475,14 +501,15 @@ func TestSubmissionEmailFailureRetriesWithANewToken(t *testing.T) {
 	first := sub.Status.TokenHash
 	expiry := sub.Status.ExpiresAt
 	h.mail.fail = false
+	h.now = h.now.Add(DefaultEmailBackoffBase + time.Second)
 	h.mustReconcile()
 	sub, _ = h.sub()
 	_, token := tokenOf(t, h.mail)
 	if sub.Status.TokenHash == first || sub.Status.TokenHash != hashOf(token) {
 		t.Fatal("the retry sends a new token, and the stored hash is the sent one's")
 	}
-	if !sub.Status.ExpiresAt.Equal(expiry) {
-		t.Fatal("a retry does not extend the expiry")
+	if sub.Status.ExpiresAt.Equal(expiry) || !sub.Status.ExpiresAt.Time.Equal(h.now.Add(DefaultConfirmationTTL).Truncate(time.Second)) {
+		t.Fatalf("the link lives the TTL from the first successful send, as the mail says: %v then %v", expiry, sub.Status.ExpiresAt)
 	}
 }
 
@@ -556,5 +583,17 @@ func TestSubmissionPersistKeepsTheNewerStatus(t *testing.T) {
 	got, _ := h.sub()
 	if got.Status.TokenHash != fresh.Status.TokenHash || got.Status.EmailSentAt == nil || got.Status.Failures != 1 {
 		t.Fatalf("want the newer status plus the change, got %+v", got.Status)
+	}
+}
+
+// A submission whose mail never goes out is deleted the TTL after it was made, and not kept alive by the retries.
+func TestSubmissionWithoutAnyMailExpires(t *testing.T) {
+	h := newSubHarness(t)
+	h.mail.fail = true
+	h.mustReconcile()
+	h.now = h.now.Add(DefaultConfirmationTTL + time.Minute)
+	h.mustReconcile()
+	if _, ok := h.sub(); ok {
+		t.Fatal("never sent, expired: deleted")
 	}
 }

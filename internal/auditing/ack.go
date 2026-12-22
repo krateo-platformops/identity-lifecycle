@@ -96,7 +96,9 @@ func (e *ackExporter) Export(ctx context.Context, recs []sdklog.Record) error {
 	}
 	for i := range recs {
 		var action, uid, rv string
+		var attrs []attribute.KeyValue
 		recs[i].WalkAttributes(func(kv attribute.KeyValue) bool {
+			attrs = append(attrs, kv)
 			switch kv.Key {
 			case audit.KeyAction:
 				action = kv.Value.AsString()
@@ -109,6 +111,11 @@ func (e *ackExporter) Export(ctx context.Context, recs []sdklog.Record) error {
 		})
 		if action != "" && uid != "" {
 			e.acks.Mark(AckKey(action, uid, rv))
+		}
+		// A record of the action or controller writer with a request id and a phase (v0.25.0) is acknowledged under
+		// its record key: the request id, the phase, the action and the person's id.
+		if k, ok := audit.RecordKeyOf(attrs); ok {
+			e.acks.Mark(k)
 		}
 	}
 	return nil

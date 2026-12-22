@@ -43,7 +43,7 @@ fail=0
 err() { echo "::error::$*"; fail=1; }
 
 default=$(helm template t "$tmp/chart" -f "$root/hack/ci-values.yaml")
-for k in accessrequests ClusterPolicy MutatingPolicy ValidatingPolicy ResourceQuota 'name: identity-lifecycle-intake' IDENTITY_LIFECYCLE_AR_ agentclientrequests keycloakclientenablements IDENTITY_LIFECYCLE_ACR_; do
+for k in accessrequests accountinvitations ClusterPolicy MutatingPolicy ValidatingPolicy ResourceQuota 'name: identity-lifecycle-intake' IDENTITY_LIFECYCLE_AR_ agentclientrequests keycloakclientenablements IDENTITY_LIFECYCLE_ACR_; do
   grep -q -- "$k" <<<"$default" && err "the default render has '$k': the feature must be off by default"
 done
 
