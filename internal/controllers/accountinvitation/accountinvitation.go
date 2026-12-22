@@ -203,18 +203,11 @@ func (r *Reconciler) provision(ctx context.Context, inv *v1alpha1.AccountInvitat
 			return r.later(ctx, inv, v1alpha1.ReasonIdentityProviderUnavailable, "the identity provider could not be asked for the account", err)
 		}
 	}
-	for _, g := range inv.Spec.Groups {
-		if r.opts.Rules.Admits(g) {
-			continue
-		}
+	if g := r.notAdmitted(inv); g != "" {
 		if inv.Status.KeycloakUserID == "" {
 			return r.fail(ctx, inv, v1alpha1.ReasonGroupNotAllowed, fmt.Sprintf("group %s is not allowed; no account was created", g), !unanswered)
 		}
-		// The settings changed after the account was created: it does not stay open.
-		if err := r.closeOwn(ctx, inv); err != nil {
-			return r.later(ctx, inv, v1alpha1.ReasonIdentityProviderUnavailable, "the account could not be disabled", err)
-		}
-		return r.fail(ctx, inv, v1alpha1.ReasonGroupNotAllowed, fmt.Sprintf("group %s is not allowed any more; the account is disabled", g), true)
+		return r.narrowed(ctx, inv, g)
 	}
 	if inv.Status.KeycloakUserID == "" {
 		if done, res, err := r.account(ctx, inv, unanswered); !done || err != nil {
@@ -230,6 +223,59 @@ func (r *Reconciler) provision(ctx context.Context, inv *v1alpha1.AccountInvitat
 		return res, err
 	}
 	return r.firstMail(ctx, inv)
+}
+
+// notAdmitted is the first group of the invitation the settings do not allow now, "" when
+// there is none.
+func (r *Reconciler) notAdmitted(inv *v1alpha1.AccountInvitation) string {
+	for _, g := range inv.Spec.Groups {
+		if !r.opts.Rules.Admits(g) {
+			return g
+		}
+	}
+	return ""
+}
+
+// narrowed ends an invitation whose group the settings allowed when it was admitted and do
+// not allow now: the account does not stay open. The rules hold until the first sign-in,
+// and a sign-in that came first wins.
+func (r *Reconciler) narrowed(ctx context.Context, inv *v1alpha1.AccountInvitation, group string) (reconcile.Result, error) {
+	mailed := inv.Status.MailSentAt != nil
+	unavailable := func(err error) (reconcile.Result, error) {
+		msg := fmt.Sprintf("group %s is not allowed any more, and the account could not be disabled", group)
+		if !mailed {
+			return r.later(ctx, inv, v1alpha1.ReasonIdentityProviderUnavailable, msg, err)
+		}
+		// A next attempt in the status belongs to phase Creating: here the queue tries again.
+		if serr := r.store(ctx, inv, func(st *v1alpha1.AccountInvitationStatus) {
+			r.ready(st, metav1.ConditionFalse, v1alpha1.ReasonIdentityProviderUnavailable, explained(msg+"; it is tried again", err))
+		}); serr != nil {
+			return reconcile.Result{}, serr
+		}
+		return reconcile.Result{}, fmt.Errorf("%s: %w", msg, err)
+	}
+	own, err := r.ownAccount(ctx, inv)
+	if err != nil {
+		return unavailable(err)
+	}
+	if own == nil {
+		return r.fail(ctx, inv, v1alpha1.ReasonGroupNotAllowed, fmt.Sprintf("group %s is not allowed any more; the account no longer exists", group), true)
+	}
+	if mailed {
+		// The caller asked under the invitation's name only. Before somebody's account is
+		// disabled it has to be known under the name it has now, too.
+		switch signIn, err := r.askSignedIn(ctx, inv, own); signIn {
+		case provisioning.HasSignedIn:
+			return r.signedIn(ctx, inv)
+		case provisioning.SignInUnknown:
+			r.log.Info("A group is not allowed any more, but authn does not say whether the person signed in; asked again", "invitation", inv.Name, "error", err)
+			return again(r.opts.PollInterval)
+		}
+	}
+	if err := r.closeAccount(ctx, inv, own.Username); err != nil {
+		return unavailable(err)
+	}
+	return r.fail(ctx, inv, v1alpha1.ReasonGroupNotAllowed, fmt.Sprintf("group %s is not allowed any more; the account is disabled", group), true)
 }
 
 // account checks the name and the groups and creates the account. unanswered says that an
@@ -485,24 +531,34 @@ func (r *Reconciler) mailed(ctx context.Context, inv *v1alpha1.AccountInvitation
 	return again(r.opts.PollInterval)
 }
 
+// signedIn ends the invitation well: nothing about the account is its business any more.
+func (r *Reconciler) signedIn(ctx context.Context, inv *v1alpha1.AccountInvitation) (reconcile.Result, error) {
+	if err := r.store(ctx, inv, func(st *v1alpha1.AccountInvitationStatus) {
+		st.SignedInAt = &metav1.Time{Time: r.now()}
+		st.Phase = v1alpha1.PhaseSignedIn
+		st.Failures, st.NextAttemptAt = 0, nil
+		r.ready(st, metav1.ConditionTrue, commonv1.ReasonAvailable, "the person signed in")
+	}); err != nil {
+		return reconcile.Result{}, err
+	}
+	r.rec.Event(inv, plumbingevent.Normal(reasonSignedIn, actionProvision, "the person signed in for the first time"))
+	return reconcile.Result{}, r.release(ctx, inv)
+}
+
 // await looks for the first sign-in, and sends the mail again when asked.
 func (r *Reconciler) await(ctx context.Context, inv *v1alpha1.AccountInvitation) (reconcile.Result, error) {
 	v, err := r.steps.CheckName(ctx, request(inv), r.claimant(inv), false)
 	signIn := provisioning.SignedIn(v, err, r.opts.NamesReserved)
 	if signIn == provisioning.HasSignedIn {
-		if err := r.store(ctx, inv, func(st *v1alpha1.AccountInvitationStatus) {
-			st.SignedInAt = &metav1.Time{Time: r.now()}
-			st.Phase = v1alpha1.PhaseSignedIn
-			st.Failures, st.NextAttemptAt = 0, nil
-			r.ready(st, metav1.ConditionTrue, commonv1.ReasonAvailable, "the person signed in")
-		}); err != nil {
-			return reconcile.Result{}, err
-		}
-		r.rec.Event(inv, plumbingevent.Normal(reasonSignedIn, actionProvision, "the person signed in for the first time"))
-		return reconcile.Result{}, r.release(ctx, inv)
+		return r.signedIn(ctx, inv)
 	}
 	if signIn == provisioning.SignInUnknown {
 		r.log.Info("authn does not say whether the person signed in; asked again", "invitation", inv.Name, "error", err)
+	}
+	if signIn == provisioning.NotSignedIn {
+		if g := r.notAdmitted(inv); g != "" {
+			return r.narrowed(ctx, inv, g)
+		}
 	}
 	resend := inv.GetAnnotations()[v1alpha1.AnnotationResend]
 	if resend == "" || resend == inv.Status.LastResend || signIn == provisioning.SignInUnknown {

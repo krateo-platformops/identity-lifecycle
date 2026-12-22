@@ -528,16 +528,22 @@ accessRequest:
 # AccountInvitation CRD from identity-lifecycle-crds and Kyverno >= 1.19 (policies.kyverno.io/v1).
 # accessRequest.deciders may create, read, resend and delete invitations; a ServiceAccount never creates one.
 accountInvitation:
+  # Before you switch it off, withdraw the open invitations (README, "Withdrawing", lists them): without
+  # the controller their accounts stay enabled, the mailed links valid, and a deletion waits. If that was
+  # forgotten, switch it on again. Never remove the finalizer by hand.
   enabled: false
   # The groups a person may be invited into, as full paths in the realm ("/org-a"). A group covers
   # the ones below it. Empty: an invitation carries no group. A group that is also protected fails the
   # render. The chart also renders this list as the ConfigMap <name>-invitation-groups for the form.
+  # Taking a group off the list, also by mistake, ends the open invitations with it: their accounts are
+  # disabled and the people have to be invited again. Nobody who has signed in is affected.
   allowedGroups: []
   # Groups nobody is ever invited into, also below an allowed one, IN ADDITION to
   # accessRequest.deciders.groups, which are always protected. "/platform/ops" protects that group and
   # everything below it (a Keycloak subgroup inherits the roles of its parents); "ops" protects every
   # path with a segment of that name. Compared without regard to case; "~/" (Keycloak's way of writing
-  # a slash inside a name) counts as a slash.
+  # a slash inside a name) counts as a slash. Adding a group ends the open invitations with it, as
+  # taking it off allowedGroups does. Nobody who has signed in is affected.
   protectedGroups: []
 
 # The groups service (`identity-lifecycle groups`): the identity provider's own groups, listed and changed

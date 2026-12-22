@@ -1181,7 +1181,7 @@ accountInvitation:
 
 `status.phase` is `Creating`, `MailSent`, `SignedIn`, `Failed` or `Withdrawn`; the Ready condition says why.
 
-- **`Failed` needs an administrator.** `status.keycloakUserId` is set only when an account exists, and then it is disabled.
+- **`Failed` needs an administrator.** `status.keycloakUserId` is set only when an account was created. It is then disabled, or, if somebody deleted it meanwhile, gone: the message says which.
   Without an account the invitation can be deleted and created again at once. The exception: when the identity provider never
   answered whether it created the account, the deletion takes two minutes, in which the controller looks for it once more.
 - **Whatever does not answer is tried again** at `status.nextAttemptAt`, first after 30 seconds, doubling to 15 minutes. The
@@ -1216,6 +1216,20 @@ Deleting an invitation after the first sign-in changes nothing.
 If `accessRequest.authn.usernameReserve.enabled` is switched off while invitations are open, withdrawing one no longer
 releases the username that was reserved for it. Withdraw them first, or release those names at authn by hand.
 
+**Withdraw the open invitations before you switch `accountInvitation.enabled` off.** Without the controller they stay as they are:
+the accounts stay enabled, the mailed links stay valid, nobody can withdraw them, and deleting one, or its namespace, waits.
+This lists the invitations the controller still has to finish:
+
+```sh
+kubectl get accountinvitations.identity.krateo.io -A -o json | jq -r '.items[]
+  | select(.metadata.finalizers // [] | index("identity.krateo.io/account-invitation"))
+  | [.metadata.namespace, .metadata.name, .status.phase // "-"] | @tsv'
+```
+
+Delete them and switch the feature off when the list is empty. If that was forgotten, switch it on again: the controller finishes
+every deletion that waits. Never remove the finalizer by hand: the account would stay, enabled, with nobody responsible for it.
+Invitations in phase `SignedIn` are not affected.
+
 ### Who may do what
 
 | who | may |
@@ -1246,6 +1260,11 @@ A group must be in `allowedGroups` or below one of them, compared segment by seg
 - Protected groups are compared without regard to case. Keycloak may write a slash inside a group's name as `~/`; for
   protection it counts as a slash, so `/x~/admins` is refused as well.
 - A group on both lists fails the render, naming it.
+
+**The lists hold until the first sign-in.** Taking a group off `allowedGroups`, or protecting it, ends every open invitation with
+that group at the next start of the controller: the account is disabled, the invitation is `Failed` with `GroupNotAllowed`, and no
+further mail goes out. A mistake in the list does the same. Correct it, delete those invitations and invite again. People who
+have signed in are not affected.
 
 The chart knows only the administrators' groups. If another group carries administrative roles in Keycloak or in the
 cluster, add it to `protectedGroups` or keep it out of `allowedGroups`.

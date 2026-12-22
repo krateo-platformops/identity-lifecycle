@@ -391,7 +391,10 @@ func (w *world) pass() (reconcile.Result, error) {
 	}
 	if st.Phase == v1alpha1.PhaseFailed {
 		a := w.accounts[st.KeycloakUserID]
-		if (st.KeycloakUserID != "") != (a != nil && !a.enabled) {
+		// Somebody may have deleted the account meanwhile: the message says so then, and the
+		// id stays, because the withdrawal needs it.
+		gone := a == nil && strings.HasSuffix(inv.GetCondition(commonv1.TypeReady).Message, "; the account no longer exists")
+		if (st.KeycloakUserID != "") != (a != nil && !a.enabled || gone) {
 			w.t.Errorf("failed with user id %q: want one only for an account, and that disabled", st.KeycloakUserID)
 		}
 		// Only a creation that never answered may hold a failed invitation without an account.
