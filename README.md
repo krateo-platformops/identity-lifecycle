@@ -207,7 +207,7 @@ spec:
 
 **The controller writes no membership itself.** It creates one
 `KeycloakUserGroupMembership` of [keycloak-config-kog](https://github.com/krateo-blueprints/keycloak-provider-kog)
-(**>= 0.23.0**) per `GroupMembership`, with the same name and namespace, owned by it
+(**>= 0.23.0**; the release that has `spec.expectedUserId` for the id guard, see Upgrading) per `GroupMembership`, with the same name and namespace, owned by it
 (`ownerReference` with `controller: true`), and derives the `GroupMembership`'s status from that
 object's. The KOG is the only writer of memberships to Keycloak. Deleting the `GroupMembership`
 deletes the object, which makes the KOG leave the group and verify it; the `GroupMembership`'s
@@ -358,6 +358,14 @@ would drop the field, the create is refused with an error that says so (checked 
 than joining by name alone; an object that already exists without the id is an error too (the field is
 immutable there: delete it to have it created again). Immutable once set, and it cannot be added to an
 existing `GroupMembership`. The access request sets it from `status.keycloakUserId`.
+
+### Upgrading to a release that sets `spec.expectedUserId`
+
+An access request always sets `spec.expectedUserId` on the `GroupMembership` it makes, so the provider
+must be upgraded **first**: keycloak-config-kog 0.28.0 does not have the field (it comes with the release after it), and with it
+installed a new membership waits with an error that names `spec.expectedUserId` (nothing is joined by name alone). Then upgrade
+identity-lifecycle. A `GroupMembership` made by an earlier release has no id and stays valid as it is, with the protection it
+had: it is the same membership for the request that is waiting on it.
 
 ### Upgrading from a release that wrote the membership itself
 

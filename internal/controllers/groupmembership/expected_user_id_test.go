@@ -95,14 +95,31 @@ func TestExistingObjectWithoutTheIDIsAnError(t *testing.T) {
 	}
 }
 
-func TestSameMembershipComparesTheExpectedID(t *testing.T) {
-	a := newGroupMembership("http://unused").Spec
-	b := a
-	if !provisioning.SameMembership(a, b) {
-		t.Fatal("equal specs")
+// An existing object without the id (the last release made it) is the same membership; with another id, or when the wanted
+// one has none, it is a conflict.
+func TestSameMembershipAndTheExpectedID(t *testing.T) {
+	none := newGroupMembership("http://unused").Spec
+	withID, otherID := none, none
+	withID.ExpectedUserID, otherID.ExpectedUserID = wantID, "another-id"
+	for _, c := range []struct {
+		name       string
+		have, want groupmembershipv1alpha1.GroupMembershipSpec
+		same       bool
+	}{
+		{"neither has an id", none, none, true},
+		{"existing without an id, an id wanted: the last release's object is the same", none, withID, true},
+		{"the same id", withID, withID, true},
+		{"existing with another id", otherID, withID, false},
+		{"existing with an id, none wanted", withID, none, false},
+	} {
+		if got := provisioning.SameMembership(c.have, c.want); got != c.same {
+			t.Errorf("%s: got %v, want %v", c.name, got, c.same)
+		}
 	}
-	b.ExpectedUserID = wantID
-	if provisioning.SameMembership(a, b) || provisioning.SameMembership(b, a) {
-		t.Fatal("a membership with another expected id is not the same membership")
+	// A different user is still another membership, whatever the ids.
+	other := withID
+	other.Username = "someone-else"
+	if provisioning.SameMembership(none, other) {
+		t.Error("another user is another membership")
 	}
 }

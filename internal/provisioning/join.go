@@ -77,10 +77,15 @@ func (s *Steps) Join(ctx context.Context, want *groupmembershipv1alpha1.GroupMem
 }
 
 // SameMembership reports whether a GroupMembership asks for exactly the membership
-// wanted: user, group, realm and the id the user must have (empty when none).
+// wanted: user, group and realm, and the id the user must have.
+//
+// An existing object WITHOUT an expected id is the same membership whatever is wanted: it
+// is what the last release made, and it keeps exactly the protection it has had (so a request
+// that was only waiting for its group does not turn into a conflict on upgrade). One WITH an
+// id is the same only when the wanted id is that id: another id, or none wanted, is a conflict.
 func SameMembership(have, want groupmembershipv1alpha1.GroupMembershipSpec) bool {
 	return have.Username == want.Username && have.Group == want.Group && have.IdentityProvider.Realm == want.IdentityProvider.Realm &&
-		have.ExpectedUserID == want.ExpectedUserID
+		(have.ExpectedUserID == "" || have.ExpectedUserID == want.ExpectedUserID)
 }
 
 // NewMembership is a GroupMembership without an ownerReference: the user stays in the

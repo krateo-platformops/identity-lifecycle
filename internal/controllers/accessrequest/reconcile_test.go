@@ -422,10 +422,7 @@ func TestAnExistingGroupMembershipOfAnotherSpecIsAConflict(t *testing.T) {
 	// The same membership already there (a pass that lost its answer): it is used, not made again.
 	same := other.DeepCopy()
 	same.ResourceVersion, same.Spec.Username = "", "ada"
-	// What the pass that lost its answer made: it expects the account the request created, whose id the fake
-	// Keycloak gives first (checked below).
-	const firstUserID = "user-0001-0000-4000-8000-000000000000"
-	same.Spec.ExpectedUserID = firstUserID
+	// An object from the last release has no expected id: it is the request's own, as it was before the field.
 	h2 := newHarness(t, nil, []client.Object{same}, withoutCRM)
 	h2.gmBecomesMember()
 	h2.reconcile()
@@ -434,8 +431,15 @@ func TestAnExistingGroupMembershipOfAnotherSpecIsAConflict(t *testing.T) {
 	if cr := h2.get(); cr.Status.Group != DefaultGroup || h2.fk.Calls(idptest.CallActions) != 1 || len(h2.memberships()) != 1 {
 		t.Fatalf("the request's own GroupMembership must be used: %+v, %d GroupMemberships", cr.Status, len(h2.memberships()))
 	}
-	if h2.fk.UserID("ada") != firstUserID {
-		t.Fatalf("the fixture's id is out of date: Keycloak gave %q", h2.fk.UserID("ada"))
+	// A request's GroupMembership that expects ANOTHER account is not this request's: a conflict, never used.
+	other2 := same.DeepCopy()
+	other2.Spec.ExpectedUserID = "someone-elses-id"
+	h3 := newHarness(t, nil, []client.Object{other2}, withoutCRM)
+	h3.reconcile()
+	h3.decide(accessrequestv1alpha1.DecisionApproved, true)
+	h3.reconcile()
+	if c := h3.get().GetCondition(commonv1.TypeReady); c.Reason != accessrequestv1alpha1.ReasonGroupMembershipConflict {
+		t.Fatalf("a GroupMembership expecting another account must conflict: %+v", c)
 	}
 }
 
