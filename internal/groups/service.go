@@ -149,7 +149,7 @@ func (s *Service) refusal(w http.ResponseWriter, r *http.Request, id Identity, a
 		return
 	}
 	if s.Recorder != nil && id.Username != "" {
-		e := Entry{Actor: id, Action: action, Group: group, Phase: PhaseRefused, Code: ref.Code, Reason: reasonOf(ref), Status: ref.HTTP(), Method: r.Method, Path: r.URL.Path}
+		e := Entry{Actor: id, Action: action, Group: group, Person: ref.person, PersonID: ref.personID, Phase: PhaseRefused, Code: ref.Code, Reason: reasonOf(ref), Status: ref.HTTP(), Method: r.Method, Path: r.URL.Path}
 		if err := s.Recorder.Record(r.Context(), e); err != nil {
 			s.Log.Error("groups: a refusal could not be recorded", "code", ref.Code)
 		}
@@ -213,8 +213,9 @@ func (s *Service) canChange(ctx context.Context, id Identity) (bool, error) {
 
 // A plan is what a change is going to do, once every check has passed.
 type plan struct {
-	group  string // full name, for the audit record
-	person string // username, for membership changes
+	group    string // full name, for the audit record
+	person   string // username, for membership changes
+	personID string // the provider's id of that person
 	// affected: the people who lose the group with a delete (for the audit records).
 	affected []Person
 	exec     func(ctx context.Context) (status int, body any, err error)
@@ -268,7 +269,7 @@ func (s *Service) mutate(action string, h func(c *call) (*plan, *Refusal)) http.
 			s.refusal(w, r, id, action, ref.Name, ref)
 			return
 		}
-		entry := Entry{Actor: id, Action: action, Group: p.group, Person: p.person, Method: r.Method, Path: r.URL.Path}
+		entry := Entry{Actor: id, Action: action, Group: p.group, Person: p.person, PersonID: p.personID, Method: r.Method, Path: r.URL.Path}
 		entry.Phase = PhaseAllowed
 		if s.Recorder == nil || s.Recorder.Record(r.Context(), entry) != nil {
 			x := refuse(CodeUnavailable, "the audit trail did not take the record; nothing was changed")

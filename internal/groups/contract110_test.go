@@ -309,3 +309,66 @@ func TestTooManyPeopleReason(t *testing.T) {
 		t.Fatalf("%+v", e)
 	}
 }
+
+// A refusal of a protected or reserved group says who should have been added or taken out, when the person can be
+// looked up; the refusal itself never depends on the lookup.
+func TestRefusalRecordsWhoWhenItCanBeLooked(t *testing.T) {
+	for _, grp := range []string{"/admins", "/krateo:pam:x"} {
+		code := CodeProtected
+		if grp != "/admins" {
+			code = CodeReserved
+		}
+		t.Run(grp, func(t *testing.T) {
+			r := newRig(t)
+			g := r.prov.add(grp)
+			bob := r.prov.person("bob")
+			r.prov.join(g, bob)
+			add := func() { refused(t, r.change("POST", "/"+g.ID+"/people", `{"username":"bob"}`), 403, code) }
+			if grp == "/admins" {
+				rm := func() { refused(t, r.change("DELETE", "/"+g.ID+"/people/"+bob.ID, ""), 403, code) }
+				rm()
+				if e := lastEntry(r); e.Person != "bob" || e.PersonID != bob.ID || e.Group != grp {
+					t.Fatalf("found: %+v", e)
+				}
+				r.prov.fail["PersonByID"] = ErrUnavailable
+				rm()
+				if e := lastEntry(r); e.Person != "" || e.PersonID != "" || e.Code != code {
+					t.Fatalf("provider down: %+v", e)
+				}
+				delete(r.prov.fail, "PersonByID")
+			}
+			add()
+			if e := lastEntry(r); e.Person != "bob" || e.PersonID != bob.ID || e.Group != grp {
+				t.Fatalf("found: %+v", e)
+			}
+			refused(t, r.change("POST", "/"+g.ID+"/people", `{"username":"nobody"}`), 403, code)
+			if e := lastEntry(r); e.Person != "nobody" || e.PersonID != "" {
+				t.Fatalf("not found: %+v", e)
+			}
+			r.prov.fail["FindPerson"] = ErrUnavailable
+			add()
+			if e := lastEntry(r); e.PersonID != "" || e.Code != code {
+				t.Fatalf("provider down: %+v", e)
+			}
+		})
+	}
+	t.Run("not found on a protected remove stays protected", func(t *testing.T) {
+		r := newRig(t)
+		g := r.prov.add("/admins")
+		refused(t, r.change("DELETE", "/"+g.ID+"/people/ffffffff", ""), 403, CodeProtected)
+		if e := lastEntry(r); e.Person != "" || e.PersonID != "" {
+			t.Fatalf("%+v", e)
+		}
+	})
+	t.Run("a done join carries the id", func(t *testing.T) {
+		r := newRig(t)
+		g := r.prov.add("/projects")
+		bob := r.prov.person("bob")
+		if w := r.change("POST", "/"+g.ID+"/people", `{"username":"bob"}`); w.Code != 200 {
+			t.Fatal(w.Code)
+		}
+		if e := lastEntry(r); e.PersonID != bob.ID {
+			t.Fatalf("%+v", e)
+		}
+	})
+}

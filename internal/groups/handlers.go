@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 type groupJSON struct {
@@ -632,11 +633,13 @@ func (s *Service) addPerson(c *call) (*plan, *Refusal) {
 	if ref != nil {
 		return nil, ref
 	}
-	if ref := s.guard(g, wd, "", false); ref != nil {
-		return nil, ref
+	ref = s.guard(g, wd, "", false)
+	if ref == nil && Reserved(g.Name) {
+		ref = reservedRefusal(g.Name, "nobody can be added to it; people can only be taken out")
 	}
-	if Reserved(g.Name) {
-		return nil, reservedRefusal(g.Name, "nobody can be added to it; people can only be taken out")
+	if ref != nil {
+		s.noteWho(c, ref, func(ctx context.Context) (Person, error) { return s.Provider.FindPerson(ctx, in.Username) }, in.Username)
+		return nil, ref
 	}
 	p, err := s.Provider.FindPerson(c.ctx, in.Username)
 	if err != nil {
@@ -647,7 +650,7 @@ func (s *Service) addPerson(c *call) (*plan, *Refusal) {
 		}
 		return nil, s.unavailable(err, "the person")
 	}
-	return &plan{group: g.Name, person: p.Username, exec: func(ctx context.Context) (int, any, error) {
+	return &plan{group: g.Name, person: p.Username, personID: p.ID, exec: func(ctx context.Context) (int, any, error) {
 		if err := s.Provider.AddPerson(ctx, g.ID, p.ID); err != nil {
 			return 0, nil, err
 		}
@@ -669,10 +672,11 @@ func (s *Service) removePerson(c *call) (*plan, *Refusal) {
 	if ref != nil {
 		return nil, ref
 	}
+	pid := c.r.PathValue("personId")
 	if ref := s.guard(g, wd, "", false); ref != nil {
+		s.noteWho(c, ref, func(ctx context.Context) (Person, error) { return s.Provider.PersonByID(ctx, pid) }, "")
 		return nil, ref
 	}
-	pid := c.r.PathValue("personId")
 	if !ValidID(pid) {
 		x := refuse(CodePersonNotFound, "no such person")
 		x.Name = g.Name
@@ -697,7 +701,7 @@ func (s *Service) removePerson(c *call) (*plan, *Refusal) {
 	if err != nil {
 		return nil, s.unavailable(err, "the membership objects")
 	}
-	return &plan{group: g.Name, person: p.Username, exec: func(ctx context.Context) (int, any, error) {
+	return &plan{group: g.Name, person: p.Username, personID: p.ID, exec: func(ctx context.Context) (int, any, error) {
 		// The access request's own object goes first: left in place, its controller would put the person back.
 		ended := 0
 		for _, o := range objs {
@@ -728,4 +732,24 @@ func partly(err error) error {
 		return err
 	}
 	return fmt.Errorf("%w: %w: %v", ErrUnavailable, ErrOutcomeUnknown, err)
+}
+
+// noteWho looks the person up for the audit record of a refusal of a protected or reserved group, so that the record
+// says who should have been added or taken out. The refusal itself never changes: a person who does not exist, or a
+// provider that does not answer, only leaves the person out of the record.
+func (s *Service) noteWho(c *call, ref *Refusal, find func(context.Context) (Person, error), fallback string) {
+	if ref.Code != CodeProtected && ref.Code != CodeReserved {
+		return
+	}
+	ref.person = fallback
+	if fallback == "" && !ValidID(c.r.PathValue("personId")) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.ctx, 3*time.Second)
+	defer cancel()
+	p, err := find(ctx)
+	if err != nil || p.ID == "" || p.Username == "" {
+		return
+	}
+	ref.person, ref.personID = p.Username, p.ID
 }

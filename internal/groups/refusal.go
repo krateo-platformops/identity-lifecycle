@@ -82,6 +82,8 @@ type Refusal struct {
 	unknown bool
 	// reason: the audit library's closed denial reason for this refusal (set by whoever knows why).
 	reason string
+	// person, personID: who the change was about, when it could be looked up (for the audit record only).
+	person, personID string
 }
 
 func (r *Refusal) Error() string { return r.Code + ": " + r.Sentence }

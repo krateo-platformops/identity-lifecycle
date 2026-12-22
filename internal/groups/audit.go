@@ -42,7 +42,9 @@ type Entry struct {
 	Group string
 	// Person is the username of the one person a membership change is about ("" otherwise).
 	Person string
-	Phase  string
+	// PersonID is the provider's id of that person (joins and leaves; also on a refusal when the person could be looked up).
+	PersonID string
+	Phase    string
 	// Success is the result for PhaseDone.
 	Success bool
 	// Code is the refusal's code for PhaseRefused.
