@@ -39,6 +39,27 @@ type fakeSink struct {
 	mu      sync.Mutex
 	confirm bool
 	events  []audit.Event
+	// recorded: what was written without waiting for the sink (the results of the retention deletes).
+	recorded []audit.Event
+}
+
+func (s *fakeSink) Record(_ context.Context, ev audit.Event) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.recorded = append(s.recorded, ev)
+}
+
+// result is the last record of action with the phase result, confirmed or merely recorded.
+func (s *fakeSink) result(action string) audit.Event {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out audit.Event
+	for _, e := range append(append([]audit.Event(nil), s.events...), s.recorded...) {
+		if e.Action == action && e.RecordPhase == audit.RecordPhaseResult {
+			out = e
+		}
+	}
+	return out
 }
 
 func (s *fakeSink) Confirm(_ context.Context, ev audit.Event) bool {
@@ -293,6 +314,8 @@ func (s *selectiveSink) Confirm(ctx context.Context, ev audit.Event) bool {
 	return ok && ev.Action != s.refuse
 }
 
+func (s *selectiveSink) Record(ctx context.Context, ev audit.Event) { s.inner.Record(ctx, ev) }
+
 // Retention off (zero): no sweep exists, so nothing is recorded or deleted.
 func TestRetentionOffDeletesNothing(t *testing.T) {
 	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
@@ -510,5 +533,31 @@ func setARTestEnv(t *testing.T) {
 		"SMTP_TOKEN_URL": "https://idp.example.com/oauth2/token", "SMTP_TOKEN_SCOPE": "smtp.send",
 	} {
 		t.Setenv(arEnv+k, v)
+	}
+}
+
+// The deletion is recorded twice with ONE request id: the intent (no outcome) confirmed before the request is
+// deleted, then the result (success) after it. The result is not waited for.
+func TestRetentionDeletionIsIntentThenResult(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	cr := decidedRequest("old", accessrequestv1alpha1.DecisionApproved, accessrequestv1alpha1.PhaseEmailQueued, 2*retentionWindow, now)
+	h := newRetHarness(t, retentionWindow, true, cr)
+	h.sweep()
+	h.mustBeDeleted("old")
+	var intent audit.Event
+	for _, e := range h.sink.events {
+		if e.Action == auditActionRetentionDelete {
+			intent = e
+		}
+	}
+	if intent.RecordPhase != audit.RecordPhaseIntent || intent.Outcome != "" || intent.RequestID == "" {
+		t.Fatalf("the intent: %+v", intent)
+	}
+	res := h.sink.result(auditActionRetentionDelete)
+	if res.RecordPhase != audit.RecordPhaseResult || res.Outcome != audit.OutcomeSuccess || res.RequestID != intent.RequestID {
+		t.Fatalf("the result: %+v (intent id %s)", res, intent.RequestID)
+	}
+	if res.RecordKey() == intent.RecordKey() {
+		t.Fatal("the intent and the result have the same record key")
 	}
 }

@@ -112,10 +112,10 @@ func TestHubSpotCleanupArchivesAContactOurFormCreated(t *testing.T) {
 	if got := gw.kinds(); got != "find,subscribed,archive" {
 		t.Fatalf("calls = %s, want find,subscribed,archive", got)
 	}
-	if got, want := strings.Join(h.sink.actions(), ","), auditActionDecision+","+auditActionCRMCleanup+","+auditActionRetentionDelete; got != want {
-		t.Fatalf("records = %s, want %s (the cleanup is recorded before the deletion)", got, want)
+	if got, want := strings.Join(h.sink.actions(), ","), auditActionDecision+","+auditActionCRMCleanup+","+auditActionCRMCleanup+","+auditActionRetentionDelete; got != want {
+		t.Fatalf("records = %s, want %s (the cleanup has its intent and its result before the deletion)", got, want)
 	}
-	if body := h.sink.events[1].Message; body != bodyCRMArchived {
+	if body := h.sink.result(auditActionCRMCleanup).Message; body != bodyCRMArchived {
 		t.Fatalf("body = %q", body)
 	}
 }
@@ -198,7 +198,7 @@ func TestHubSpotCleanupContactNotFoundIsDone(t *testing.T) {
 	if got := gw.kinds(); got != "find" {
 		t.Fatalf("calls = %s, want find only", got)
 	}
-	if body := h.sink.events[1].Message; body != bodyCRMNotFound {
+	if body := h.sink.result(auditActionCRMCleanup).Message; body != bodyCRMNotFound {
 		t.Fatalf("body = %q", body)
 	}
 }
@@ -235,10 +235,14 @@ func TestHubSpotDownKeepsTheRequestAndRetries(t *testing.T) {
 	if d1, d2 := first.Sub(time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)), cr.Status.CRM.RetentionNextAttemptAt.Sub(h.now); d2 <= d1 {
 		t.Fatalf("backoff %s then %s: not doubling", d1, d2)
 	}
-	for _, a := range h.sink.actions() {
-		if a == auditActionRetentionDelete || a == auditActionCRMCleanup {
-			t.Fatalf("record %s emitted while HubSpot is down", a)
+	for _, e := range h.sink.events {
+		// The intent of the cleanup is written before HubSpot is called; nothing says it was done, and the request stays.
+		if e.Action == auditActionRetentionDelete || (e.Action == auditActionCRMCleanup && e.RecordPhase != audit.RecordPhaseIntent) {
+			t.Fatalf("record %s (%s) confirmed while HubSpot is down", e.Action, e.RecordPhase)
 		}
+	}
+	if r := h.sink.result(auditActionCRMCleanup); r.Outcome != audit.OutcomeFailure {
+		t.Fatalf("the intent was left open: the result is %+v", r)
 	}
 	// HubSpot back.
 	gw.findErr = nil
