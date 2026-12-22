@@ -95,6 +95,9 @@ file_unconfirmed $E_CONF upgconf
 await_link $E_CONF
 CONF_SUB=$LSUB; CONF_TOK=$LTOK
 uexpect "$CONF_SUB" "$S_CONF" "the unconfirmed fixture's link names its submission"
+# Confirmation mails to that address, counted per wording: the released release says "access request", this tree "account request".
+conf_counts() { echo "$(CONFIRM_SUBJECT=$CONFIRM_SUBJECT_OLD confmails $1)/$(CONFIRM_SUBJECT=$CONFIRM_SUBJECT_NEW confmails $1)"; }
+uexpect "$(conf_counts $E_CONF)" "1/0" "before the upgrade the unconfirmed fixture has one confirmation mail (old wording 1, new wording 0)"
 decide "$R_APPR" Approved >/dev/null && upass "the Approved fixture is decided by a decider through the gate" || ufail "approving the Approved fixture"
 decide "$R_REJ" Rejected >/dev/null && upass "the Rejected fixture is decided by a decider through the gate" || ufail "rejecting the Rejected fixture"
 waitFor 90 sh -c "[ \"\$(kubectl -n $NS get accessrequest $R_APPR -o jsonpath='{.status.phase}')\" = EmailQueued ]" \
@@ -436,8 +439,11 @@ case "$UPGRADE_FROM" in
   0.18.*) HS_PRIOR='{"properties":{"access":{"type":"string"},"failures":{"format":"int32","type":"integer"},"formSubmittedAt":{"format":"date-time","type":"string"},"nextAttemptAt":{"format":"date-time","type":"string"},"retentionDoneAt":{"format":"date-time","type":"string"},"retentionFailures":{"format":"int32","type":"integer"},"retentionNextAttemptAt":{"format":"date-time","type":"string"},"retentionRecordedAt":{"format":"date-time","type":"string"},"retentionResult":{"enum":["archived","cleared","notfound"],"type":"string"},"syncedAt":{"format":"date-time","type":"string"}},"type":"object"}' ;;
 esac
 named "accessrequests status.hubspot (renamed status.crm)" $AR_CRD '["properties","status","properties","hubspot"]' null "$HS_PRIOR"
+# status.crm is served from 0.19.0 on (the earlier releases have status.hubspot, above). 0.19.0 and 0.20.0 do not have retentionRequestId yet.
+CRM_PRIOR=null
+case "$UPGRADE_FROM" in 0.19.* | 0.20.*) CRM_PRIOR='{"properties":{"access":{"type":"string"},"copiedAt":{"format":"date-time","type":"string"},"failures":{"format":"int32","type":"integer"},"nextAttemptAt":{"format":"date-time","type":"string"},"provider":{"maxLength":64,"type":"string"},"retentionDoneAt":{"format":"date-time","type":"string"},"retentionFailures":{"format":"int32","type":"integer"},"retentionNextAttemptAt":{"format":"date-time","type":"string"},"retentionRecordedAt":{"format":"date-time","type":"string"},"retentionResult":{"enum":["archived","cleared","notfound"],"type":"string"},"syncedAt":{"format":"date-time","type":"string"}},"type":"object"}' ;; esac
 named "accessrequests status.crm" $AR_CRD '["properties","status","properties","crm"]' \
-  '{"properties":{"access":{"type":"string"},"copiedAt":{"format":"date-time","type":"string"},"failures":{"format":"int32","type":"integer"},"nextAttemptAt":{"format":"date-time","type":"string"},"provider":{"maxLength":64,"type":"string"},"retentionDoneAt":{"format":"date-time","type":"string"},"retentionFailures":{"format":"int32","type":"integer"},"retentionNextAttemptAt":{"format":"date-time","type":"string"},"retentionRecordedAt":{"format":"date-time","type":"string"},"retentionRequestId":{"type":"string"},"retentionResult":{"enum":["archived","cleared","notfound"],"type":"string"},"syncedAt":{"format":"date-time","type":"string"}},"type":"object"}'
+  '{"properties":{"access":{"type":"string"},"copiedAt":{"format":"date-time","type":"string"},"failures":{"format":"int32","type":"integer"},"nextAttemptAt":{"format":"date-time","type":"string"},"provider":{"maxLength":64,"type":"string"},"retentionDoneAt":{"format":"date-time","type":"string"},"retentionFailures":{"format":"int32","type":"integer"},"retentionNextAttemptAt":{"format":"date-time","type":"string"},"retentionRecordedAt":{"format":"date-time","type":"string"},"retentionRequestId":{"type":"string"},"retentionResult":{"enum":["archived","cleared","notfound"],"type":"string"},"syncedAt":{"format":"date-time","type":"string"}},"type":"object"}' "$CRM_PRIOR"
 # userlifecycles: foreground deletion of a user's bindings; the collision guard on the hashed label form
 named "userlifecycles status.pendingDependentDeletions" $UL_CRD '["properties","status","properties","pendingDependentDeletions"]' '{"type":"integer"}'
 named "userlifecycles status.skippedForeignMatches" $UL_CRD '["properties","status","properties","skippedForeignMatches"]' '{"type":"integer"}'
@@ -622,6 +628,11 @@ uexpect "$(CONFIRM_SUBJECT=$CONFIRM_SUBJECT_OLD confmails $E_PEND)/$(confmails $
 uexpect "$(ar "$R_PEND" '{.metadata.annotations.access\.krateo\.io/repeat-notice-at}')" "" "and no repeat-notice-at annotation was written"
 uexpect "$(kubectl -n $NS get accessrequests -o name | wc -l | tr -d ' ')" 2 "the repeat filed no request (the Pending and the Approved ones remain)"
 
+step "U6b. the unconfirmed submission gets no second confirmation mail through the upgrade"
+# #131 stores the retry of a refused first mail (status.emailAttempts, nextEmailAttemptAt). The object filed by the released release
+# has neither: it must not look like "never sent". The controller's poll is 15 s: 40 s are at least two passes of the new controller.
+sleep 40
+uexpect "$(conf_counts $E_CONF)" "1/0" "after two passes of the new controller: still one confirmation mail, in the old wording, none in the new"
 step "U7. the pre-upgrade confirmation link still confirms"
 uexpect "$(kubectl -n $NS get accessrequestsubmission $CONF_SUB -o jsonpath='{.metadata.uid}')" "$(field conf uid)" "the unconfirmed submission survived the upgrade (same UID)"
 uexpect "$(ask username-checks "$CONF_SUB" "$CONF_TOK" upgconf)" available "the old link's token checks a name on the new intake"
@@ -630,6 +641,7 @@ R_CONF=$(arname $E_CONF)
 waitFor 30 kubectl -n $NS get accessrequest "$R_CONF" && upass "the confirmed submission became an AccessRequest" || ufail "no request after the old link's submit"
 uexpect "$(ar "$R_CONF" '{.spec.decision}/{.spec.username}')" "Pending/upgconf" "it is Pending, with the chosen name"
 waitFor 30 sh -c "! kubectl -n $NS get accessrequestsubmission $CONF_SUB >/dev/null 2>&1" && upass "the submission is consumed" || ufail "the submission is still there"
+uexpect "$(conf_counts $E_CONF)" "1/0" "after the old link has confirmed: still one confirmation mail (old wording), none in the new wording"
 
 step "U8. positive control: the same repeat submission with repeatNotice enabled sends one mail"
 # Upgrade the release again, only repeatNotice flipped (the full values file again). The window is per address

@@ -67,10 +67,13 @@ jobs:
             from: "0.10.0"
             min_pass: "155"
           - arm: upgrade
-            from: "0.17.0"
+            from: "0.18.0"
             min_pass: "155"
           - arm: upgrade
-            from: "0.18.0"
+            from: "0.19.0"
+            min_pass: "155"
+          - arm: upgrade
+            from: "0.20.0"
             min_pass: "155"
     env:
       UPGRADE_FROM: ${{ matrix.from && (inputs.from_version || matrix.from) || '' }}
