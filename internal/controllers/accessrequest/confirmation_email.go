@@ -43,7 +43,7 @@ var confirmationHTML = template.Must(template.New("confirmation").Parse(`<!DOCTY
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light only">
 <meta name="supported-color-schemes" content="light">
-<title>Confirm your access request</title>
+<title>Confirm your account request</title>
 </head>
 <body style="margin:0;padding:0;background-color:#F7F6FB;color-scheme:light only">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#F7F6FB" style="background-color:#F7F6FB">
@@ -55,7 +55,7 @@ var confirmationHTML = template.Must(template.New("confirmation").Parse(`<!DOCTY
 <img src="cid:` + logoCID + `" alt="Krateo PlatformOps" width="117" height="24" style="display:block;border:0;height:24px;width:117px;color:#FFFFFF;font-family:Arial,sans-serif;font-size:14px">
 </td></tr>
 <tr><td style="padding:28px 32px 32px;font-family:Inter,Roboto,'Helvetica Neue',Arial,sans-serif;color:#141414">
-<h1 style="margin:0 0 16px;font-family:Syne,'Helvetica Neue',Arial,sans-serif;font-size:22px;line-height:26px;font-weight:700;letter-spacing:-0.01em;color:#141414">Confirm your access request</h1>
+<h1 style="margin:0 0 16px;font-family:Syne,'Helvetica Neue',Arial,sans-serif;font-size:22px;line-height:26px;font-weight:700;letter-spacing:-0.01em;color:#141414">Confirm your account request</h1>
 <p style="margin:0 0 12px;font-size:15px;line-height:24px;color:#141414">Hello,</p>
 <p style="margin:0 0 24px;font-size:15px;line-height:24px;color:#141414">We received a request for a Krateo account for this address. To confirm it and choose your username, use this button within {{.TTL}}.</p>
 <table role="presentation" cellpadding="0" cellspacing="0" border="0">

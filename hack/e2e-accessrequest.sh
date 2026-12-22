@@ -199,7 +199,7 @@ pf mail svc/mailpit 18025 8025
 MP=http://localhost:18025
 waitFor 30 curl -sf -o /dev/null "$MP/api/v1/info" || { fail "mailpit port-forward"; exit 1; }
 mails() { curl -sf "$MP/api/v1/search?query=to:%22$1%22" | jq -r '.messages_count // 0'; }
-CONFIRM_SUBJECT="Confirm your Krateo access request"
+CONFIRM_SUBJECT="Confirm your Krateo account request"
 # Keycloak's mails to an address (the set-password email), the confirmation left out.
 # (and the repeat-submission notices: repeatNotice is on by default, see repnmails).
 REPEAT_SUBJECTS='["You already have a Krateo account","Your Krateo request is already being reviewed"]'

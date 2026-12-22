@@ -37,7 +37,7 @@ func TestConfirmationHTML(t *testing.T) {
 	if !strings.Contains(b.HTML, ">"+escaped+"</a>") {
 		t.Fatal("the link is not shown as text")
 	}
-	for _, want := range []string{"within 24 hours", "Confirm your access request", "Confirm and choose a username",
+	for _, want := range []string{"within 24 hours", "Confirm your account request", "Confirm and choose a username",
 		"Sent by Krateo PlatformOps", "#F7F6FB", "#E5E2F0", "#9E00FF", "#2213CF", "src=\"cid:krateo-logo\""} {
 		if !strings.Contains(b.HTML, want) {
 			t.Errorf("HTML lacks %q", want)
