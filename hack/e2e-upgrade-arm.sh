@@ -362,6 +362,7 @@ for k in namespacedmutatingpolicy namespacedvalidatingpolicy; do
     && upass "$k ready after the upgrade" || ufail "$k not ready after the upgrade"
 done
 
+CONFIRM_SUBJECT="$CONFIRM_SUBJECT_NEW" # this tree is installed: its mails say "account request"
 step "U4. nothing recreated or changed; the CRDs are the same"
 sleep 20 # a pass or two of the new controller over the old objects (pollInterval 15s)
 snap accessrequest "$R_PEND" "$W/snap-pend-after.json"
@@ -610,7 +611,7 @@ repeat_submit() { # repeat_submit <email>: a second submission through the intak
 }
 uexpect "$(repeat_submit $E_PEND)" handled "a repeat submission from the Pending request's address: 202, handled and deleted by the controller"
 sleep 15 # a mail would be sent within the controller's pass
-uexpect "$(confmails $E_PEND)/$(mails $E_PEND)/$(repnmails $E_PEND)" "$M_CONF_PEND/$M_ALL_PEND/0" "repeatNotice disabled: NO mail was sent to that address (the confirmation it already had is the only one)"
+uexpect "$(CONFIRM_SUBJECT=$CONFIRM_SUBJECT_OLD confmails $E_PEND)/$(confmails $E_PEND)/$(mails $E_PEND)/$(repnmails $E_PEND)" "$M_CONF_PEND/0/$M_ALL_PEND/0" "repeatNotice disabled: NO mail was sent to that address (the confirmation it already had is the only one)"
 uexpect "$(ar "$R_PEND" '{.metadata.annotations.access\.krateo\.io/repeat-notice-at}')" "" "and no repeat-notice-at annotation was written"
 uexpect "$(kubectl -n $NS get accessrequests -o name | wc -l | tr -d ' ')" 2 "the repeat filed no request (the Pending and the Approved ones remain)"
 
@@ -632,7 +633,7 @@ intake_up && upass "the intake answers" || ufail "the intake does not answer"
 uexpect "$(repeat_submit $E_PEND)" handled "the same repeat submission, handled by the controller"
 for i in $(seq 1 30); do [ "$(repnmails $E_PEND)" -ge 1 ] && break; sleep 2; done
 uexpect "$(repnmails $E_PEND)" 1 "repeatNotice enabled: ONE notice mail arrived at the sink (so the sink and this check can see a notice)"
-uexpect "$(confmails $E_PEND)" "$M_CONF_PEND" "and it is not another confirmation mail"
+uexpect "$(CONFIRM_SUBJECT=$CONFIRM_SUBJECT_OLD confmails $E_PEND)/$(confmails $E_PEND)" "$M_CONF_PEND/0" "and it is not another confirmation mail (in either wording)"
 [ -n "$(ar "$R_PEND" '{.metadata.annotations.access\.krateo\.io/repeat-notice-at}')" ] && upass "the rate-limit annotation repeat-notice-at was written" || ufail "no repeat-notice-at annotation"
 
 step "U9. summary"

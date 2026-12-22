@@ -199,8 +199,12 @@ pf mail svc/mailpit 18025 8025
 MP=http://localhost:18025
 waitFor 30 curl -sf -o /dev/null "$MP/api/v1/info" || { fail "mailpit port-forward"; exit 1; }
 mails() { curl -sf "$MP/api/v1/search?query=to:%22$1%22" | jq -r '.messages_count // 0'; }
-# A pattern: the upgrade arm files its fixtures on the released release, whose mail still says "access request".
-CONFIRM_SUBJECT="^Confirm your Krateo (account|access) request\$"
+# Exactly one wording per phase (matched as a pattern): this tree's mail says "account request". The upgrade arm files its fixtures on
+# the released release, whose mail still says "access request", and switches to the new wording once this tree is installed, so a mail
+# with the old words after the upgrade is not counted as a confirmation.
+CONFIRM_SUBJECT_OLD="^Confirm your Krateo access request\$"
+CONFIRM_SUBJECT_NEW="^Confirm your Krateo account request\$"
+CONFIRM_SUBJECT="$CONFIRM_SUBJECT_NEW"
 # Keycloak's mails to an address (the set-password email), the confirmation left out.
 # (and the repeat-submission notices: repeatNotice is on by default, see repnmails).
 REPEAT_SUBJECTS='["You already have a Krateo account","Your Krateo request is already being reviewed"]'
@@ -819,6 +823,7 @@ confirm_by_email() { # confirm_by_email <email> <username>: the page checks the 
 file() { file_unconfirmed "$1" "$2"; confirm_by_email "$1" "$2"; }
 
 if [ -n "${UPGRADE_FROM:-}" ]; then
+  CONFIRM_SUBJECT="$CONFIRM_SUBJECT_OLD" # until the arm has installed this tree
   . "$ROOT/hack/e2e-upgrade-arm.sh"
   exit $?
 fi
