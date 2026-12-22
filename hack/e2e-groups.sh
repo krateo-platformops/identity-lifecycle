@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The groups service end to end: this tree's chart and image, a real Keycloak, the real authn (its sign-in, step-up
 # and POST /exchange), and the OTLP audit plane. It is a SCENARIO of authn's Keycloak harness (cluster.sh of
-# krateoplatformops/authn, pinned by the workflow): that harness installs authn, Keycloak (start-dev) and the realm
+# krateo-platformops/authn, pinned by the workflow): that harness installs authn, Keycloak (start-dev) and the realm
 # krateo with the OIDC client portal, the LoA-2 step-up flow with an OTP, and the users alice and bob; this script then
 # installs identity-lifecycle with groups.enabled and drives the service with tokens authn issued.
 #

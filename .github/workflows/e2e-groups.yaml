@@ -3,7 +3,7 @@ name: e2e-groups
 # The groups service end to end (hack/e2e-groups.sh) on a throwaway kind cluster: this tree's chart and an image built
 # from it, a real Keycloak, and the real authn (published chart AUTHN_VERSION): a real sign-in, a real step-up with an
 # OTP, POST /exchange for the service's audience. The setup of authn, Keycloak and the realm is authn's own Keycloak
-# harness (go/authn/hack/e2e/keycloak of krateoplatformops/authn, the same tag as the chart), which runs this
+# harness (go/authn/hack/e2e/keycloak of krateo-platformops/authn, the same tag as the chart), which runs this
 # script as its SCENARIO. No credentials: every Secret is generated per run, kept in the cluster and never printed.
 on:
   workflow_dispatch:
@@ -57,7 +57,7 @@ jobs:
       - name: build the image from this tree
         run: docker build -t identity-lifecycle:e2e .
       - name: authn's Keycloak harness, at the chart's tag
-        run: git clone --quiet --depth 1 --branch "$AUTHN_VERSION" https://github.com/krateoplatformops/authn.git "$RUNNER_TEMP/authn"
+        run: git clone --quiet --depth 1 --branch "$AUTHN_VERSION" https://github.com/krateo-platformops/authn.git "$RUNNER_TEMP/authn"
       - name: e2e
         env:
           OUT: ${{ runner.temp }}/out
