@@ -823,8 +823,8 @@ func (s *suite) scenarioRights(ctx context.Context) {
 	}
 	probe("find a contact by address", "GET", "/crm/v3/objects/contacts/"+url.PathEscape(e1)+"?idProperty=email&properties=createdate", nil)
 	probe("update a contact's properties", "PATCH", "/crm/v3/objects/contacts/"+id1, map[string]any{"properties": map[string]string{hubspot.PropertyUseCase: ""}})
-	probe("read the subscription status (v3, as the controller does)", "GET", "/communication-preferences/v3/status/email/"+url.PathEscape(e1), nil)
-	probe("read the subscription status (2026-09)", "GET", "/communication-preferences/2026-09/statuses/"+url.PathEscape(e1)+"?channel=EMAIL", nil)
+	probe("for comparison only: the legacy v3 subscription status (the controller does not use it)", "GET", "/communication-preferences/v3/status/email/"+url.PathEscape(e1), nil)
+	probe("read the subscription status (2026-09, as the controller does)", "GET", "/communication-preferences/2026-09/statuses/"+url.PathEscape(e1)+"?channel=EMAIL", nil)
 	probe("archive a contact", "DELETE", "/crm/v3/objects/contacts/"+id1, nil)
 	probe("erase a contact by object id", "POST", hubspot.ErasePath, map[string]string{"objectId": id2})
 	s.rep.info(sec, "the form submission", "needs no token (the Forms API submit endpoint takes none)")

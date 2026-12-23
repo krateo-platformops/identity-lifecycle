@@ -102,7 +102,11 @@ func hsRetHarness(t *testing.T, gw *fakeGateway, formAt *time.Time, sinkConfirms
 func hsRetHarnessFor(t *testing.T, decision, before string, gw *fakeGateway, formAt *time.Time, sinkConfirms bool, cfgs ...func(*hubspot.Config)) *retHarness {
 	t.Helper()
 	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
-	cr := decidedRequest("old", decision, accessrequestv1alpha1.PhaseEmailQueued, 2*retentionWindow, now)
+	phase := accessrequestv1alpha1.PhaseEmailQueued
+	if decision == accessrequestv1alpha1.DecisionRejected {
+		phase = accessrequestv1alpha1.PhaseRejected // retention only acts on a rejected request in the rejected phase (decided())
+	}
+	cr := decidedRequest("old", decision, phase, 2*retentionWindow, now)
 	if formAt != nil {
 		cr.Status.CRM = &accessrequestv1alpha1.CRMStatus{CopiedAt: &metav1.Time{Time: *formAt}, ContactBeforeCopy: before}
 	}

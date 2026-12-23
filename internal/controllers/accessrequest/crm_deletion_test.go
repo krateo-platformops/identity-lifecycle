@@ -164,8 +164,11 @@ func TestDeletionByHandWaitsForTheCRM(t *testing.T) {
 	}
 	h.reconcile()
 	h.mustBeGone()
-	if body := sink.result(auditActionCRMCleanup).Message; body != bodyDelCRMErased {
-		t.Fatalf("audit result %q", body)
+	if body := sink.resultWith(auditActionCRMCleanup, audit.OutcomeSuccess).Message; body != bodyDelCRMErased {
+		t.Fatalf("success result %q", body)
+	}
+	if body := sink.resultWith(auditActionCRMCleanup, audit.OutcomeFailure).Message; body != bodyDelCRMCleanupFailed {
+		t.Fatalf("the failed attempt's result %q", body)
 	}
 }
 
@@ -252,6 +255,20 @@ func TestDeletionByHandUsesTheAttemptTimeWhenTheCopyIsNotConfirmed(t *testing.T)
 	if got := gw.kinds(); got != "find,subscribed,erase" {
 		t.Fatalf("with the attempt time: calls = %s", got)
 	}
+}
+
+// resultWith is the last result record of the action with the outcome (a failed attempt is merely recorded, a success is confirmed: the last
+// result overall is not a stable thing to ask for).
+func (s *fakeSink) resultWith(action string, outcome string) audit.Event {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out audit.Event
+	for _, e := range append(append([]audit.Event(nil), s.events...), s.recorded...) {
+		if e.Action == action && e.RecordPhase == audit.RecordPhaseResult && e.Outcome == outcome {
+			out = e
+		}
+	}
+	return out
 }
 
 // intentOf is the cleanup's intent record the sink was given.

@@ -34,7 +34,8 @@ func TestProviderCleanupContactRemoval(t *testing.T) {
 	}{
 		{"erase: created by the copy, not subscribed", &fake{contact: after}, cfg(RemovalErase, 7), portal, crm.ResultErased, "find,subscribed,erase"},
 		{"erase: created by the copy, no subscription type configured", &fake{contact: after}, cfg(RemovalErase, 0), portal, crm.ResultErased, "find,erase"},
-		{"erase: not found", &fake{}, cfg(RemovalErase, 7), portal, crm.ResultNotFound, "find"},
+		{"erase: not found by address, no stored id: may be in the recycle bin", &fake{}, cfg(RemovalErase, 7), portal, crm.ResultNotFoundRecoverable, "find"},
+		{"archive: not found", &fake{}, cfg(RemovalArchive, 7), portal, crm.ResultNotFound, "find"},
 		{"erase: subscribed contact is kept", &fake{contact: after, subscribed: true}, cfg(RemovalErase, 7), portal, crm.ResultCleared, "find,subscribed,update"},
 		{"erase: contact that existed before is kept", &fake{contact: before}, cfg(RemovalErase, 7), portal, crm.ResultCleared, "find,update"},
 		{"erase: creation not shown is kept", &fake{contact: &Contact{ID: "42"}}, cfg(RemovalErase, 7), portal, crm.ResultCleared, "find,update"},
