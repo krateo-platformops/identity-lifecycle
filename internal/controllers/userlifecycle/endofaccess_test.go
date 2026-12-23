@@ -34,6 +34,7 @@ import (
 // provider-runtime Reconciler over the fake API server, with a clock the test moves.
 
 const (
+	testPolicy  = "test-access-mark"
 	tenantLabel = "example.com/tenant"
 	ownerAnn    = "example.com/tenant-username"
 	markLabel   = "example.com/access"
@@ -47,7 +48,7 @@ func fullEnd() *option.UserLifecycleOptions {
 	return &option.UserLifecycleOptions{
 		Search:         option.SearchEverywhere,
 		SharedBindings: option.SharedDelete,
-		AccessMark:     option.AccessMarkOptions{Enabled: true, NamespaceSelector: map[string]string{tenantLabel: "true"}, OwnerAnnotation: ownerAnn, Label: markLabel, Value: markValue, TriggerAnnotation: trigger},
+		AccessMark:     option.AccessMarkOptions{Enabled: true, PolicyName: testPolicy, NamespaceSelector: map[string]string{tenantLabel: "true"}, OwnerAnnotation: ownerAnn, Label: markLabel, Value: markValue, TriggerAnnotation: trigger},
 	}
 }
 
@@ -121,6 +122,15 @@ func (x *endFx) funcs() *interceptor.Funcs {
 	return &interceptor.Funcs{
 		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, p client.Patch, opts ...client.PatchOption) error {
 			if _, ok := obj.(*corev1.Namespace); ok {
+				if po := (&client.PatchOptions{}); func() bool { po.ApplyOptions(opts); return len(po.DryRun) > 0 }() {
+					switch {
+					case x.noPolicy:
+						return nil // a dry run that nothing refuses
+					case x.policyElsewhere:
+						return apierrors.NewForbidden(corev1.Resource("namespaces"), obj.GetName(), errors.New("denied by some other rule"))
+					}
+					return apierrors.NewForbidden(corev1.Resource("namespaces"), obj.GetName(), errors.New("ValidatingAdmissionPolicy '"+testPolicy+"' with binding 'b' denied request: the controller may change the access mark label"))
+				}
 				if x.failPatch || (x.failName != "" && obj.GetName() == x.failName) {
 					return apierrors.NewForbidden(corev1.Resource("namespaces"), obj.GetName(), errors.New("refused: "+at.Identity))
 				}
@@ -379,8 +389,8 @@ func TestMarkFailureStillDeletes(t *testing.T) {
 	}
 	x.wantCond(t, "False", "MarkMissing")
 	cr, _ := x.get(t)
-	if m := cr.GetCondition(userlifecyclev1alpha1.TypeGrantsRemoved).Message; !strings.Contains(m, "owned") {
-		t.Fatalf("the message does not name the namespace: %q", m)
+	if m := cr.GetCondition(userlifecyclev1alpha1.TypeGrantsRemoved).Message; !strings.Contains(m, "owned") || !strings.Contains(m, "refuses the mark itself") {
+		t.Fatalf("the message does not name the namespace and say that the policy refuses the mark itself: %q", m)
 	}
 	if n := recordsOf(x.reconcileFixture, auditActionMarkSet, audit.OutcomeFailure); n == 0 {
 		t.Fatal("no failure record for the refused mark")
@@ -1075,7 +1085,7 @@ func TestDecideOrder(t *testing.T) {
 
 func TestOptionsFromEnv(t *testing.T) {
 	set := func(kv map[string]string) {
-		for _, k := range []string{"ACCESS_MARK", "OWNER_ANNOTATION", "NAMESPACE_SELECTOR", "MARK_LABEL", "MARK_VALUE", "TRIGGER_ANNOTATION", "SEARCH", "SHARED_BINDINGS", "SESSION_LIFETIME_SECONDS"} {
+		for _, k := range []string{"ACCESS_MARK", "OWNER_ANNOTATION", "POLICY_NAME", "NAMESPACE_SELECTOR", "MARK_LABEL", "MARK_VALUE", "TRIGGER_ANNOTATION", "SEARCH", "SHARED_BINDINGS", "SESSION_LIFETIME_SECONDS"} {
 			t.Setenv(EnvPrefix+k, kv[k])
 		}
 	}
@@ -1084,7 +1094,7 @@ func TestOptionsFromEnv(t *testing.T) {
 	if err != nil || o.AccessMark.Enabled || o.Search != option.SearchLabelled || o.SharedBindings != option.SharedDelete || o.SessionLifetimeSeconds != 0 {
 		t.Fatalf("unset must mean off: %+v, %v", o, err)
 	}
-	set(map[string]string{"ACCESS_MARK": "true", "OWNER_ANNOTATION": "example.com/owner", "NAMESPACE_SELECTOR": "example.com/tenant=true", "SEARCH": "everywhere", "SHARED_BINDINGS": "report", "SESSION_LIFETIME_SECONDS": "3600"})
+	set(map[string]string{"ACCESS_MARK": "true", "OWNER_ANNOTATION": "example.com/owner", "POLICY_NAME": "p", "NAMESPACE_SELECTOR": "example.com/tenant=true", "SEARCH": "everywhere", "SHARED_BINDINGS": "report", "SESSION_LIFETIME_SECONDS": "3600"})
 	o, err = OptionsFromEnv()
 	if err != nil || !o.AccessMark.Enabled || o.AccessMark.Label != DefaultMarkLabel || o.AccessMark.Value != DefaultMarkValue ||
 		o.Search != option.SearchEverywhere || o.SharedBindings != option.SharedReport || o.SessionLifetimeSeconds != 3600 {
@@ -1092,12 +1102,13 @@ func TestOptionsFromEnv(t *testing.T) {
 	}
 	for name, kv := range map[string]map[string]string{
 		"the mark without the owner annotation": {"ACCESS_MARK": "true", "NAMESPACE_SELECTOR": "example.com/tenant=true"},
+		"the mark without a policy name":        {"ACCESS_MARK": "true", "OWNER_ANNOTATION": "example.com/owner", "NAMESPACE_SELECTOR": "example.com/tenant=true", "POLICY_NAME": ""},
 		"the mark without a selector":           {"ACCESS_MARK": "true", "OWNER_ANNOTATION": "example.com/owner"},
-		"a mark that is not a label":            {"ACCESS_MARK": "true", "OWNER_ANNOTATION": "example.com/owner", "NAMESPACE_SELECTOR": "example.com/tenant=true", "MARK_LABEL": "not a label"},
-		"the mark in the selector":              {"ACCESS_MARK": "true", "OWNER_ANNOTATION": "example.com/owner", "NAMESPACE_SELECTOR": "example.com/tenant=true", "MARK_LABEL": "example.com/tenant"},
-		"the owner annotation as the trigger":   {"ACCESS_MARK": "true", "OWNER_ANNOTATION": "example.com/owner", "NAMESPACE_SELECTOR": "example.com/tenant=true", "TRIGGER_ANNOTATION": "example.com/owner"},
-		"a selector that is no pairs":           {"ACCESS_MARK": "true", "OWNER_ANNOTATION": "example.com/owner", "NAMESPACE_SELECTOR": "tenant"},
-		"a value that is not a value":           {"ACCESS_MARK": "true", "OWNER_ANNOTATION": "example.com/owner", "NAMESPACE_SELECTOR": "example.com/tenant=true", "MARK_VALUE": "no spaces allowed"},
+		"a mark that is not a label":            {"ACCESS_MARK": "true", "OWNER_ANNOTATION": "example.com/owner", "POLICY_NAME": "p", "NAMESPACE_SELECTOR": "example.com/tenant=true", "MARK_LABEL": "not a label"},
+		"the mark in the selector":              {"ACCESS_MARK": "true", "OWNER_ANNOTATION": "example.com/owner", "POLICY_NAME": "p", "NAMESPACE_SELECTOR": "example.com/tenant=true", "MARK_LABEL": "example.com/tenant"},
+		"the owner annotation as the trigger":   {"ACCESS_MARK": "true", "OWNER_ANNOTATION": "example.com/owner", "POLICY_NAME": "p", "NAMESPACE_SELECTOR": "example.com/tenant=true", "TRIGGER_ANNOTATION": "example.com/owner"},
+		"a selector that is no pairs":           {"ACCESS_MARK": "true", "OWNER_ANNOTATION": "example.com/owner", "POLICY_NAME": "p", "NAMESPACE_SELECTOR": "tenant"},
+		"a value that is not a value":           {"ACCESS_MARK": "true", "OWNER_ANNOTATION": "example.com/owner", "POLICY_NAME": "p", "NAMESPACE_SELECTOR": "example.com/tenant=true", "MARK_VALUE": "no spaces allowed"},
 		"a search that does not exist":          {"SEARCH": "mostly"},
 		"shared bindings, another word":         {"SHARED_BINDINGS": "ignore"},
 		"not a boolean":                         {"ACCESS_MARK": "sometimes"},
@@ -1329,5 +1340,35 @@ func TestWindowEnd(t *testing.T) {
 	cr.Status.AccountDisabledAt = &disabled
 	if end, _ := windowEnd(cr); !end.Equal(disabled.Add(signInWindow)) {
 		t.Fatalf("window from the disabling: %v", end)
+	}
+}
+
+// No policy in force (the dry run is accepted, or refused by something else): no mark is set, no write is tried, the bindings are
+// deleted all the same, and the message says the policy is not in force.
+func TestPolicyNotInForceNoMarkButDeletes(t *testing.T) {
+	for name, set := range map[string]func(*endFx){
+		"the dry run is accepted":        func(x *endFx) { x.noPolicy = true },
+		"refused, but not by our policy": func(x *endFx) { x.policyElsewhere = true },
+	} {
+		t.Run(name, func(t *testing.T) {
+			x := newEndFx(t, fullEnd())
+			set(x)
+			x.passes(t, 3)
+			if x.marked(t, "owned") {
+				t.Fatal("a namespace was marked without a policy in force")
+			}
+			if slices.Contains(x.calls, "patch ns/owned") {
+				t.Fatalf("a real write was tried: %v", x.calls)
+			}
+			if x.bindingsOfPerson(t) != 0 {
+				t.Fatal("bindings are left because no policy is in force")
+			}
+			x.wantCond(t, "False", "MarkMissing")
+			cr, _ := x.get(t)
+			if m := cr.GetCondition(userlifecyclev1alpha1.TypeGrantsRemoved).Message; !strings.Contains(m, "is not in force") {
+				t.Fatalf("message %q", m)
+			}
+			x.mustNotBeTrue(t, 3)
+		})
 	}
 }

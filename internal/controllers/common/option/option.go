@@ -124,6 +124,9 @@ type AccessMarkOptions struct {
 	// Label and Value are the mark itself.
 	Label string
 	Value string
+	// PolicyName is the name of the ValidatingAdmissionPolicy that limits the controller's writes to namespaces. Before a mark is set the
+	// controller proves that a policy of this name is in force, by a dry run of a write it must refuse.
+	PolicyName string
 	// TriggerAnnotation is the namespace annotation the controller changes when a binding came back, so that the policies look again.
 	TriggerAnnotation string
 }

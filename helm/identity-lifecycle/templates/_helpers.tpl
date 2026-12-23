@@ -357,6 +357,8 @@ setting that is at its default: the controller treats an unset variable as off, 
   value: "true"
 - name: IDENTITY_LIFECYCLE_UL_NAMESPACE_SELECTOR
   value: {{ join "," $pairs | quote }}
+- name: IDENTITY_LIFECYCLE_UL_POLICY_NAME
+  value: {{ printf "%s-access-mark" (include "identity-lifecycle.name" .) | quote }}
 - name: IDENTITY_LIFECYCLE_UL_OWNER_ANNOTATION
   value: {{ $mark.ownerAnnotation | quote }}
 - name: IDENTITY_LIFECYCLE_UL_MARK_LABEL

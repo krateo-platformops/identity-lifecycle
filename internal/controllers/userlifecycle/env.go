@@ -40,6 +40,7 @@ func OptionsFromEnv() (*option.UserLifecycleOptions, error) {
 		SecondLook:     DefaultSecondLook,
 		AccessMark: option.AccessMarkOptions{
 			OwnerAnnotation:   get("OWNER_ANNOTATION", ""),
+			PolicyName:        get("POLICY_NAME", ""),
 			Label:             get("MARK_LABEL", DefaultMarkLabel),
 			Value:             get("MARK_VALUE", DefaultMarkValue),
 			TriggerAnnotation: get("TRIGGER_ANNOTATION", DefaultTriggerAnnotation),
@@ -80,6 +81,9 @@ func validateOptions(o *option.UserLifecycleOptions) error {
 	}
 	if len(m.NamespaceSelector) == 0 {
 		return fmt.Errorf("%sNAMESPACE_SELECTOR is required with the access mark: it says which namespaces belong to people", EnvPrefix)
+	}
+	if m.PolicyName == "" {
+		return fmt.Errorf("%sPOLICY_NAME is required with the access mark: it is the admission policy that limits the controller's writes to namespaces", EnvPrefix)
 	}
 	if m.OwnerAnnotation == "" {
 		return fmt.Errorf("%sOWNER_ANNOTATION is required with the access mark: its value is the platform username of the owner", EnvPrefix)

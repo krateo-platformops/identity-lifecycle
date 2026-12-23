@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"slices"
 	"sort"
 	"strings"
@@ -330,6 +331,12 @@ func patchOf(lbls, annotations map[string]any) client.Patch {
 func (e *external) setMarks(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, nss []corev1.Namespace) (int, error) {
 	set := 0
 	var errs []error
+	// No mark before it is proven that the policy that limits the controller is in force.
+	if i := slices.IndexFunc(nss, func(ns corev1.Namespace) bool { return !e.isMarked(&ns) }); i >= 0 {
+		if err := e.policyInForce(ctx, &nss[i]); err != nil {
+			return 0, err
+		}
+	}
 	for i := range nss {
 		ns := &nss[i]
 		if e.isMarked(ns) {
@@ -338,7 +345,12 @@ func (e *external) setMarks(ctx context.Context, cr *userlifecyclev1alpha1.UserL
 		err := e.kube.Patch(ctx, ns, patchOf(map[string]any{e.ul.AccessMark.Label: e.ul.AccessMark.Value}, nil))
 		e.emitMark(ctx, cr, auditActionMarkSet, ns, err)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("cannot mark namespace %q: %w", ns.Name, err))
+			if apierrors.IsForbidden(err) || apierrors.IsInvalid(err) {
+				// The control for a policy that refuses everything, which would also pass the dry run: the real write.
+				errs = append(errs, fmt.Errorf("cannot mark namespace %q: the admission policy refuses the mark itself: %w", ns.Name, err))
+			} else {
+				errs = append(errs, fmt.Errorf("cannot mark namespace %q: %w", ns.Name, err))
+			}
 			continue // the others are tried all the same
 		}
 		set++
@@ -652,4 +664,22 @@ func joinSentences(parts ...string) string {
 func (e *external) setMarkListFailed(cr *userlifecyclev1alpha1.UserLifecycle, err error, now time.Time) {
 	cr.Status.GrantsRemovedObservedGeneration = cr.Generation
 	setGrantsRemoved(cr, verdict{status: metav1.ConditionFalse, reason: userlifecyclev1alpha1.ReasonMarkMissing, message: err.Error()}, metav1.NewTime(now))
+}
+
+// policyProbeLabel is a label the controller must not write: the admission policy allows it the mark label and the trigger annotation only.
+const policyProbeLabel = "identity.krateo.io/policy-probe"
+
+// policyInForce proves that the admission policy is in force: a server-side dry run of a write it must refuse. Only a refusal that names
+// the policy counts; accepted, or refused for another reason, is "not in force" and no mark is set (the deletions go on). This covers the
+// policy, its binding and its failure policy in one, changes nothing, and needs no right to read policies.
+func (e *external) policyInForce(ctx context.Context, ns *corev1.Namespace) error {
+	name := e.ul.AccessMark.PolicyName
+	err := e.kube.Patch(ctx, ns.DeepCopy(), patchOf(map[string]any{policyProbeLabel: "probe"}, nil), client.DryRunAll)
+	if err != nil && (apierrors.IsForbidden(err) || apierrors.IsInvalid(err)) && strings.Contains(err.Error(), "'"+name+"'") {
+		return nil
+	}
+	if err == nil {
+		return fmt.Errorf("the admission policy %q is not in force: a write it must refuse was accepted, so no mark is set", name)
+	}
+	return fmt.Errorf("the admission policy %q is not in force: a write it must refuse was refused for another reason (%v), so no mark is set", name, err)
 }
