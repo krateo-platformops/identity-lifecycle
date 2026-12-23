@@ -118,7 +118,9 @@ otherwise read everything again and write every record a second time.
   this way.
 - An event whose time is ahead of the reader's clock by more than 5 minutes is not written (the audit library refuses it). The reader
   holds it, and everything after it, back and tries again on each pass; after an hour it gives that event up (counted and logged) and goes on.
-- Admin events (what administrators change) are not read yet.
+- Admin events (what administrators change) are not read yet. One consequence for linked accounts: when an administrator removes a
+  person's link to an outside provider, the provider writes an admin event only, so that removal is not visible to the reader (a person
+  removing their own link is an ordinary event and is).
 
 ## Telling that it is behind
 
