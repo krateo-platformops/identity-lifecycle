@@ -272,7 +272,7 @@ membership_events() { # membership_events OPERATION SINCE_MS USERNAME...  (count
 now_ms() { echo $(( $(date +%s) * 1000 )); }
 
 # fixtures: users, groups; /org-a/dev and /org-b/dev share the name "dev"
-for u in il-alice il-bob il-carol il-dave il-erin il-frank il-leaver il-stays il-denied-user il-vap-user il-ctl-user il-idu il-rep il-rep2 il-gapctl2 il-twin1 il-twin2 il-twin3 il-gapctl il-up-id il.dot.user il-at@example.com il-at2@example.com rs.alpha rsalpha rs.beta rsbeta; do [ "$(mk_user $u)" = 201 ] || fatal "cannot create user $u"; done
+for u in il-alice il-bob il-carol il-dave il-erin il-frank il-leaver il-stays il-denied-user il-vap-user il-ctl-user il-idu il-rep il-rep2 il-gapctl2 il-wbctl il-twin1 il-twin2 il-twin3 il-gapctl il-up-id il.dot.user il-at@example.com il-at2@example.com rs.alpha rsalpha rs.beta rsbeta; do [ "$(mk_user $u)" = 201 ] || fatal "cannot create user $u"; done
 for g in org-a org-b il-flat tenants dup1 dup2; do [ "$(mk_group $g)" = 201 ] || fatal "cannot create group /$g"; done
 for g in "dev /org-a" "dev /org-b" "il-sub /tenants" "dup /dup1" "dup /dup2"; do set -- $g; [ "$(mk_group "$1" "$2")" = 201 ] || fatal "cannot create group $2/$1"; done
 [ -n "$(gid_by_path /org-a/dev)" ] && [ -n "$(gid_by_path /org-b/dev)" ] && [ "$(gid_by_path /org-a/dev)" != "$(gid_by_path /org-b/dev)" ] \
@@ -542,28 +542,49 @@ way_back() { # way_back BY_NAME_OBJECT (il-bob, /tenants/il-sub) DESCRIPTION: th
       sleep 90
       gm_gone w-id && fail "W. the object by accountId was released on $UPGRADE_FROM (expected it to stay on its finalizer: the old CRD requires spec.username)" \
         || pass "W. after: the object by accountId stays on its finalizer on $UPGRADE_FROM (delete these BEFORE going back)"
-      W_MSG=$(kc -n $NS get $GM w-id -o json | jq -r '[.status.conditions[]? | .type + ": " + (.message // "")] | join(" | ")')
-      case "$W_MSG" in
-        *spec.username*) pass "W. after: its conditions say why: spec.username is required by the old CRD";;
-        *) fail "W. after: no spec.username reason in its conditions: ${W_MSG:0:300}";;
+      # where the old controller writes the reason: the condition Synced (Ready only says Deleting)
+      echo "W. INFO conditions of the stuck object: $(kc -n $NS get $GM w-id -o json | jq -c '[.status.conditions[]? | {type, reason, message: ((.message // "")[0:140])}]')"
+      case "$(gm_field w-id '.status.conditions[?(@.type=="Synced")].message')" in
+        *spec.username*) pass "W. after: its Synced condition says why: spec.username is required by the old CRD (Ready only says Deleting)";;
+        *) fail "W. after: no spec.username reason in its Synced condition: $(gm_field w-id '.status.conditions[?(@.type=="Synced")].message' | cut -c1-200)";;
       esac
       in_group il-up-id /il-flat && fail "W. after: il-up-id is still in /il-flat although its KOG object went" || pass "W. after: il-up-id left /il-flat (the KOG object was deleted)"
       kc -n $NS patch $GM w-id --type=merge -p '{"metadata":{"finalizers":null}}' >/dev/null 2>&1; until_cmd 12 5 gm_gone w-id && pass "W. recovery: taking the finalizer off releases the stuck object" || fail "W. recovery: w-id remains"
-      # The documented order: forward to this tree again, an object by accountId, delete it BEFORE going back, then back.
+      LEAVE_UPID_BEFORE=$(records_for membership.leave il-up-id)
+      # The order that keeps everybody in the group: forward to this tree again; for the person of the object by accountId an object BY
+      # NAME is made and is a Member (with userId and groupPath); then the object by accountId is deleted (the person stays: the other one
+      # holds the membership); then the way back. The person is sampled once a second through all of it, with a control that sees a gap.
       helm upgrade il-crds "$W/identity-lifecycle-crds" -n $NS --wait > $W/wfw1.log 2>&1 && helm upgrade il "$W/identity-lifecycle" -n $NS -f $W/values.yaml --wait --timeout 5m > $W/wfw2.log 2>&1 \
         && pass "W. forward again to this tree" || fail "W. forward again: $(tail -3 $W/wfw1.log $W/wfw2.log)"
       until_cmd 24 5 il_ready
       gm_id_yaml w-id2 $NS "$WP_ID" /il-flat | kc apply -f - >/dev/null
       until_cmd 72 5 phase_is w-id2 Member && in_group il-up-id /il-flat && pass "W. order: the object by accountId is Member again" || fail "W. order: w-id2 $(gm_phase w-id2)"
+      gm_path_yaml w-bn $NS il-up-id /il-flat | kc apply -f - >/dev/null
+      until_cmd 72 5 phase_is w-bn Member && pass "W. order: an object by name for the same person is Member" || fail "W. order: w-bn $(gm_phase w-bn)"
+      [ "$(gm_field w-bn .status.userId)" = "$WP_ID" ] && [ -n "$(gm_field w-bn .status.groupPath)" ] && pass "W. order: it carries userId and groupPath" || fail "W. order: w-bn userId '$(gm_field w-bn .status.userId)' groupPath '$(gm_field w-bn .status.groupPath)'"
+      api PUT "/users/$(uid_of il-wbctl)/groups/$(gid_by_path /il-flat)" -o /dev/null
+      : > $OUT/watch-W.txt; : > $OUT/watch-W-ctl.txt
+      $W/watch.sh $LOCAL il-up-id /il-flat $OUT/watch-W.txt > $W/watchw1.log 2>&1 & WW1=$!
+      $W/watch.sh $LOCAL il-wbctl /il-flat $OUT/watch-W-ctl.txt > $W/watchw2.log 2>&1 & WW2=$!
+      until_cmd 30 2 eval 'test "$(wc -l < $OUT/watch-W.txt)" -ge 5' && pass "W. order: the samplers run" || fail "W. order: no samples"
+      sleep 3
+      T_W=$(now_ms)
       kc -n $NS delete $GM w-id2 --wait=false >/dev/null
-      until_cmd 120 5 gm_gone w-id2 && pass "W. order: deleted on this tree before going back" || fail "W. order: w-id2 stuck"
-      until_cmd 24 5 eval '! in_group il-up-id /il-flat' && pass "W. order: il-up-id left /il-flat with its last object" || fail "W. order: il-up-id holds $(held il-up-id)"
+      api DELETE "/users/$(uid_of il-wbctl)/groups/$(gid_by_path /il-flat)" -o /dev/null   # the control loses its membership now
+      until_cmd 120 5 gm_gone w-id2 && pass "W. order: the object by accountId is deleted" || fail "W. order: w-id2 stuck"
+      in_group il-up-id /il-flat && pass "W. order: the person stays: the object by name holds the membership" || fail "W. order: il-up-id left"
       helm upgrade il oci://ghcr.io/krateo-platformops/charts/identity-lifecycle --version "$UPGRADE_FROM" -n $NS -f $W/old-values.yaml --wait --timeout 5m > $W/wback2.log 2>&1 \
         && helm upgrade il-crds oci://ghcr.io/krateo-platformops/charts/identity-lifecycle-crds --version "$UPGRADE_FROM" -n $NS --wait > $W/wback2c.log 2>&1 \
-        && pass "W. order: back to the published $UPGRADE_FROM again, nothing by accountId left" || fail "W. order: back again: $(tail -3 $W/wback2.log)"
-      until_cmd 24 5 il_ready; sleep 30
-      expect "$(gm_phase $1)" Member "W. order: after the second way back the object by name is still Member"
-      in_group il-bob /tenants/il-sub && pass "W. order: and il-bob is still in /tenants/il-sub" || fail "W. order: il-bob left"
+        && pass "W. order: back to the published $UPGRADE_FROM, nothing by accountId left" || fail "W. order: back again: $(tail -3 $W/wback2.log)"
+      until_cmd 24 5 il_ready; sleep 40
+      kill $WW1 $WW2 2>/dev/null; wait $WW1 $WW2 2>/dev/null
+      WN=$(wc -l < $OUT/watch-W.txt | tr -d ' '); WG=$(awk '$2 != 1' $OUT/watch-W.txt | wc -l | tr -d ' '); WC=$(awk '$2 != 1' $OUT/watch-W-ctl.txt | wc -l | tr -d ' ')
+      echo "W. order: samples of the person: $WN, outside the group: $WG (control: $WC outside)"
+      expect "$WG" 0 "W. order: the person is NEVER out of the group, through the deletion and the way back (of $WN samples)"
+      [ "$WC" -ge 1 ] && pass "W. order: control: the same sampler sees $WC samples outside the group for a person who was removed" || fail "W. order: the control sampler saw no gap"
+      expect "$(gm_phase w-bn)" Member "W. order: the object by name is still Member on the published $UPGRADE_FROM"
+      expect "$(gm_phase $1)" Member "W. order: and the other object by name is still Member"
+      expect "$(records_for membership.leave il-up-id)" "$LEAVE_UPID_BEFORE" "W. order: no membership.leave record for the person"
       ;;
     *)
       until_cmd 60 5 gm_gone w-id && pass "W. the object by accountId can be deleted on $UPGRADE_FROM" || echo "W. INFO w-id remains after deletion on $UPGRADE_FROM: $(kc -n $NS get $GM w-id -o jsonpath='{.metadata.finalizers} {.status.conditions}' 2>&1 | cut -c1-300)"
