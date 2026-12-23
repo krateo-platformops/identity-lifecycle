@@ -9,7 +9,10 @@
   `platformUsernamesComplete`. What cannot be told apart is not deleted, and the de-provisioning is then not reported as complete; neither
   is it when the provider has no account of that username and none was disabled before. `status.accountID` pins the
   deactivation to one account: if the username later leads to another one, that one is left alone (`AccountChanged`). Without authn nothing changes. Needs no new
-  right: the permission is the one of the access requests (`usernameCheck`); authn 0.46.0 or later.
+  right: the permission is the one of the access requests (`usernameCheck`); authn 0.46.0 or later. authn writes a record for every question,
+  so an answer is used for an hour while the deactivation is not finished and for a day once it is; authn is asked again after an error,
+  when the object changes, after the account is disabled, and right before a grant is deleted. The names leave the status when the user is
+  Active again.
 - UserLifecycle: `status.deprovisionedAt` is removed when the user is Active again. It used to stay, so a second deactivation showed
   the date of the first.
 - AccessRequest mail: when the token endpoint or the SMTP server refuses the sign-in and the secret begins or ends with white space, the

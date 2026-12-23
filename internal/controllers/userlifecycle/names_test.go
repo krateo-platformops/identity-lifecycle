@@ -90,7 +90,7 @@ func namesFixture(t *testing.T, acc idp.Account, names nameChecker, change func(
 		change(cr)
 	}
 	f := newReconcileFixture(t, gw, nil, cr)
-	f.e.names = names
+	f.e.names, f.e.answers = names, &nameAnswers{}
 	for _, user := range append(bindings, "someone-else") {
 		if err := f.e.kube.Create(context.Background(), userBinding("of-"+user, user)); err != nil {
 			t.Fatal(err)
@@ -239,5 +239,115 @@ func TestSettledNamesAreAskedAgainOnlyForANewGrant(t *testing.T) {
 	f.passes(t, 4)
 	if !f.has(t, onPlatform) {
 		t.Fatal("another identity's grant was deleted")
+	}
+}
+
+// Every question leaves a record at authn: while a deactivation cannot be finished, the same question is asked once an hour, not at
+// every pass. An error is no answer, and another generation of the object is another question.
+func TestAuthnIsNotAskedAtEveryPass(t *testing.T) {
+	const round = 2 // the username as it is at the provider, and as it is on the platform
+	account := idp.Account{Found: true, ID: "id-1", Issuer: testIssuer}
+	taken := func() *fakeNames {
+		return &fakeNames{answers: map[string]authn.Verdict{onPlatform: claimedBy(authn.ClaimedByAnother)}}
+	}
+	asked := func(t *testing.T, names *fakeNames, want int, when string) {
+		t.Helper()
+		if n := len(names.asked); n != want {
+			t.Fatalf("%s: %d questions, want %d: %v", when, n, want, names.asked)
+		}
+	}
+
+	t.Run("another identity's name", func(t *testing.T) {
+		names := taken()
+		f := namesFixture(t, account, names, nil, onPlatform)
+		now := time.Now()
+		f.e.now = func() time.Time { return now }
+		f.passes(t, 6)
+		asked(t, names, round, "six passes")
+		now = now.Add(answersKept - time.Second)
+		f.passes(t, 3)
+		asked(t, names, round, "just before the hour is over")
+		now = now.Add(time.Second)
+		f.passes(t, 3)
+		asked(t, names, 2*round, "after the hour")
+		cr, err := f.get(t)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cr.Generation++
+		if err := f.e.kube.Update(t.Context(), cr); err != nil {
+			t.Fatal(err)
+		}
+		f.passes(t, 3)
+		asked(t, names, 3*round, "the object was changed")
+		if !f.has(t, onPlatform) {
+			t.Fatal("another identity's grant was deleted")
+		}
+	})
+
+	t.Run("asked again once the account is disabled", func(t *testing.T) {
+		names := taken()
+		f := namesFixture(t, account, names, nil, onPlatform)
+		f.e.gw.(*accountGateway).disabled = false
+		f.passes(t, 6)
+		asked(t, names, 2*round, "six passes, the account disabled in the first")
+	})
+
+	t.Run("an error is asked again", func(t *testing.T) {
+		names := taken()
+		names.err = errors.New("503")
+		f := namesFixture(t, account, names, nil, onPlatform)
+		f.passes(t, 6)
+		before := len(names.asked)
+		f.passes(t, 1)
+		if len(names.asked) == before {
+			t.Fatal("authn was not asked again after an error")
+		}
+	})
+}
+
+// The answer may have changed since: right before a grant is deleted authn is asked, however recent its last answer is.
+func TestAuthnIsAskedRightBeforeADeletion(t *testing.T) {
+	names := &fakeNames{answers: map[string]authn.Verdict{onPlatform: claimedBy(authn.ClaimedByYou)}}
+	f := namesFixture(t, idp.Account{Found: true, ID: "id-1", Issuer: testIssuer}, names, nil, onPlatform)
+	cr, err := f.get(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.e.Observe(t.Context(), cr); err != nil {
+		t.Fatal(err)
+	}
+	if len(names.asked) == 0 {
+		t.Fatal("the control: the observation asked nothing")
+	}
+	names.answers[onPlatform] = claimedBy(authn.ClaimedByAnother)
+	if err := f.e.Update(t.Context(), cr); err != nil {
+		t.Fatal(err)
+	}
+	if !f.has(t, onPlatform) {
+		t.Fatal("the grant was deleted on an answer that no longer holds")
+	}
+}
+
+// The names belong to the deactivation: a reader must not take them for those of somebody who is active.
+func TestNamesAreRemovedWhenActiveAgain(t *testing.T) {
+	names := &fakeNames{answers: map[string]authn.Verdict{onPlatform: claimedBy(authn.ClaimedByYou)}}
+	f := namesFixture(t, idp.Account{Found: true, ID: "id-1", Issuer: testIssuer}, names, nil, onPlatform)
+	f.e.gw.(*accountGateway).disabled = false
+	f.passes(t, 6)
+	cr, err := f.get(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(cr.Status.PlatformUsernames, []string{onPlatform}) || cr.Status.PlatformUsernamesDeterminedAt == nil {
+		t.Fatalf("the control: %v determined %v", cr.Status.PlatformUsernames, cr.Status.PlatformUsernamesDeterminedAt)
+	}
+	f.setState(t, userlifecyclev1alpha1.StateActive)
+	f.passes(t, 3)
+	if cr, err = f.get(t); err != nil {
+		t.Fatal(err)
+	}
+	if cr.Status.PlatformUsernames != nil || cr.Status.PlatformUsernamesDeterminedAt != nil || cr.Status.PlatformUsernamesComplete != nil {
+		t.Fatalf("still there: %v determined %v complete %v", cr.Status.PlatformUsernames, cr.Status.PlatformUsernamesDeterminedAt, cr.Status.PlatformUsernamesComplete)
 	}
 }

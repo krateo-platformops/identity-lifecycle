@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/krateo-platformops/plumbing/ptr"
 	"github.com/krateo-platformops/plumbing/usernames"
@@ -46,6 +49,84 @@ type personNames struct {
 // namesAskAgain is how long a settled answer is used: authn writes a record for every question, so a person who is long gone is not
 // asked about at every poll. Before anything is deleted authn is always asked.
 const namesAskAgain = 24 * time.Hour
+
+// answersKept is how long an answer of authn is used while a deactivation is not finished, for the same reason. An error is no answer.
+const answersKept = time.Hour
+
+// nameAnswers are authn's answers of the last hour, per UserLifecycle; they are gone after a restart. A nil *nameAnswers remembers nothing.
+type nameAnswers struct {
+	mu sync.Mutex
+	of map[types.UID]map[nameQuestion]nameAnswer
+}
+
+// nameQuestion: another generation of the object, another account or another issuer is another question.
+type nameQuestion struct {
+	generation int64
+	name       string
+	claimant   authn.Claimant
+}
+
+type nameAnswer struct {
+	verdict authn.Verdict
+	at      time.Time
+}
+
+func (a *nameAnswers) get(uid types.UID, q nameQuestion, now time.Time) (authn.Verdict, bool) {
+	if a == nil {
+		return authn.Verdict{}, false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	got, ok := a.of[uid][q]
+	if !ok || now.Sub(got.at) >= answersKept {
+		return authn.Verdict{}, false
+	}
+	return got.verdict, true
+}
+
+func (a *nameAnswers) put(uid types.UID, q nameQuestion, v authn.Verdict, now time.Time) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for id, answers := range a.of { // what is too old to be used is not kept
+		maps.DeleteFunc(answers, func(_ nameQuestion, old nameAnswer) bool { return now.Sub(old.at) >= answersKept })
+		if len(answers) == 0 {
+			delete(a.of, id)
+		}
+	}
+	if a.of == nil {
+		a.of = map[types.UID]map[nameQuestion]nameAnswer{}
+	}
+	if a.of[uid] == nil {
+		a.of[uid] = map[nameQuestion]nameAnswer{}
+	}
+	a.of[uid][q] = nameAnswer{verdict: v, at: now}
+}
+
+// forget makes the next question about this UserLifecycle go to authn.
+func (a *nameAnswers) forget(uid types.UID) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	delete(a.of, uid)
+}
+
+// askAuthn asks who holds the name, unless authn answered the same question within the hour.
+func (e *external) askAuthn(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, name string, claimant *authn.Claimant) (authn.Verdict, error) {
+	q := nameQuestion{generation: cr.Generation, name: name, claimant: *claimant}
+	if v, ok := e.answers.get(cr.UID, q, e.clock()); ok {
+		return v, nil
+	}
+	v, _, err := e.names.Check(ctx, name, claimant)
+	if err == nil && v.Reason != authn.ReasonUnknown {
+		e.answers.put(cr.UID, q, v, e.clock())
+	}
+	return v, err
+}
 
 // settledNames is the last answer of a person whose de-provisioning is complete, while it is recent.
 func settledNames(cr *userlifecyclev1alpha1.UserLifecycle, now time.Time) (personNames, bool) {
@@ -107,7 +188,7 @@ func (e *external) platformNames(ctx context.Context, cr *userlifecyclev1alpha1.
 			said = append(said, fmt.Sprintf("%q leaves no username on the platform", username))
 			continue
 		}
-		v, _, err := e.names.Check(ctx, name, claimant)
+		v, err := e.askAuthn(ctx, cr, name, claimant)
 		if err != nil {
 			return personNames{reason: userlifecyclev1alpha1.ReasonIdentityNotChecked,
 				message: fmt.Sprintf("authn did not say who holds the username %q: %v%s", name, err, notDone)}
@@ -138,6 +219,11 @@ func (e *external) platformNames(ctx context.Context, cr *userlifecyclev1alpha1.
 	return out
 }
 
+// clearNames takes the names out of the status: they belong to a deactivation.
+func clearNames(cr *userlifecyclev1alpha1.UserLifecycle) {
+	cr.Status.PlatformUsernames, cr.Status.PlatformUsernamesDeterminedAt, cr.Status.PlatformUsernamesComplete = nil, nil, nil
+}
+
 // setNames writes the NamesChecked condition and the names into the status.
 func setNames(cr *userlifecyclev1alpha1.UserLifecycle, n personNames, now metav1.Time) {
 	cond := commonv1.Condition{Type: userlifecyclev1alpha1.TypeNamesChecked, Status: metav1.ConditionFalse, Reason: n.reason, Message: n.message, LastTransitionTime: now}
@@ -150,7 +236,7 @@ func setNames(cr *userlifecyclev1alpha1.UserLifecycle, n personNames, now metav1
 	cr.SetConditions(cond)
 	if !n.determined {
 		// "Not determined" and "none" must never look the same to a reader: without the time the list says nothing.
-		cr.Status.PlatformUsernames, cr.Status.PlatformUsernamesDeterminedAt, cr.Status.PlatformUsernamesComplete = nil, nil, nil
+		clearNames(cr)
 		return
 	}
 	cr.Status.PlatformUsernamesDeterminedAt = &now

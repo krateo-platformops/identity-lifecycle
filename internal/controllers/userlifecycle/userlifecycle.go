@@ -139,6 +139,7 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 			tracer:   otel.Tracer(tracerName),
 
 			names:       names,
+			answers:     &nameAnswers{},
 			fgWarnAfter: o.Controller.ForegroundDeletionWarnAfter,
 			warned:      &onceSet{},
 		}),
@@ -165,7 +166,8 @@ type connector struct {
 	nsReader client.Reader      // uncached Namespace reads, for the records' preview key
 	tracer   trace.Tracer       // reconcile spans that carry TraceId/SpanId onto audit records
 
-	names nameChecker // authn's check of a username; nil = not asked (see names.go)
+	names   nameChecker  // authn's check of a username; nil = not asked (see names.go)
+	answers *nameAnswers // its recent answers, shared by every reconcile
 
 	fgWarnAfter time.Duration // see option.ControllerOptions.ForegroundDeletionWarnAfter
 	warned      *onceSet      // Warning events already emitted, shared by every reconcile
@@ -231,6 +233,7 @@ func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconcile
 		tracer:     c.tracer,
 
 		names:       c.names,
+		answers:     c.answers,
 		fgWarnAfter: c.fgWarnAfter,
 		warned:      c.warned,
 	}, nil
@@ -254,7 +257,8 @@ type external struct {
 	previews   *auditing.Previews // the preview key, memoized for this reconcile
 	tracer     trace.Tracer       // reconcile spans that carry TraceId/SpanId onto audit records
 
-	names nameChecker // authn's check of a username; nil = not asked (see names.go)
+	names   nameChecker  // authn's check of a username; nil = not asked (see names.go)
+	answers *nameAnswers // its recent answers (nil: none remembered)
 
 	fgWarnAfter time.Duration    // how long a binding may wait on dependents before a Warning; 0 = default
 	warned      *onceSet         // Warning events already emitted (nil: none remembered)
@@ -468,6 +472,7 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 		cr.Status.Conditions = slices.DeleteFunc(cr.Status.Conditions, func(c commonv1.Condition) bool {
 			return c.Type == userlifecyclev1alpha1.TypeGrantsChecked || c.Type == userlifecyclev1alpha1.TypeNamesChecked
 		})
+		clearNames(cr)
 		if cr.Status.AccountDisabledAt == nil {
 			cr.Status.AccountID = ""
 		}
@@ -522,7 +527,7 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 		return reconciler.ExternalObservation{}, err
 	}
 	if known && found.count() > 0 {
-		// Something is there again: whose it is, is asked anew.
+		// Something is there again: whose it is, is asked anew before it is deleted (see Update).
 		names = e.platformNames(ctx, cr)
 		setNames(cr, names, metav1.NewTime(e.clock()))
 		if found, err = e.listGrants(ctx, cr, names.search); err != nil {
@@ -675,7 +680,7 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 
 	username := cr.Spec.Username
 
-	// Asked again right before anything is written: the names, and whose account the username is, may be a poll old.
+	// Whose account the username is, is looked up again before anything is written: the last observation may be a poll old.
 	names := e.platformNames(ctx, cr)
 	if names.changed {
 		return nil
@@ -699,6 +704,8 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 			// Recorded (persisted with the status after this Update) so that a
 			// return to Active enables exactly what this lifecycle disabled.
 			cr.Status.AccountDisabledAt = ptr.To(metav1.Now())
+			// Until now the person could sign in for the first time and get a name: what authn said before is not used any more.
+			e.answers.forget(cr.UID)
 			e.rec.Event(cr, plumbingevent.Normal(reasonUserDisabled, actionDeactivateUser,
 				fmt.Sprintf("disabled user %q at the identity provider", username)))
 			e.emitIdP(ctx, cr, auditActionDeactivateUser, "put", w, nil)
@@ -764,6 +771,16 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 	found, err := e.listGrants(ctx, cr, names.search)
 	if err != nil {
 		return err
+	}
+	if found.count() > len(found.waiting()) {
+		// Something is about to be deleted: authn is asked again whose the names are, however recent its last answer is.
+		e.answers.forget(cr.UID)
+		if names = e.platformNames(ctx, cr); names.changed {
+			return nil
+		}
+		if found, err = e.listGrants(ctx, cr, names.search); err != nil {
+			return err
+		}
 	}
 
 	// Bindings are deleted with foreground propagation: a binding stays, with a

@@ -3504,7 +3504,10 @@ arm_names() {
   step "N2. the platform's username belongs to another identity: nothing under it is touched, and it is not called done"
   nm_ul nm-johndoe johndoe
   await 90 "johndoe (refused at sign-in) is not de-provisioned: another identity holds the name" Deprovisioning/False/NameHeldByAnother nm_state nm-johndoe
+  local asked; nm_nextpoll johndoe || fail "no further pass"; asked=$(px_count authn 'POST /usernames/check user=johndoe$')
   nm_nextpoll johndoe && nm_nextpoll johndoe && pass "two more passes went by" || fail "no further passes"
+  [ "$asked" -ge 1 ] 2>/dev/null && pass "control: authn was asked about the name ($asked)" || fail "control: no question about the name was recorded ($asked)"
+  expect "$(px_count authn 'POST /usernames/check user=johndoe$')" "$asked" "authn is not asked again at every pass"
   expect "$(nm_bound johndoe)/$(nm_enabled john.doe)" there/true "john.doe keeps the grant and the account"; expect "$(nm_enabled johndoe)" false "the account that was meant is disabled all the same"
 
   step "N3. nobody has signed in with the name"
