@@ -96,10 +96,20 @@ spec:
     - name: platformNames
       expression: >-
         oldObject != null && has(oldObject.status) && has(oldObject.status.platformUsernames) ? oldObject.status.platformUsernames : []
+    # The platform's form of spec.username, by the library's rule: lower case, only a-z 0-9 and "-", no leading "-", at most 63 characters.
+    # A guard that can only refuse; the controller never finds or deletes anything by this form. (A non-ASCII letter that Go's lower-casing
+    # turns into an ASCII one is the one known difference.)
+    - name: joinedName
+      expression: "object.spec.username.lowerAscii().findAll('[a-z0-9-]').join('')"
+    - name: trimmedName
+      expression: "variables.joinedName.find('[a-z0-9].*')"
+    - name: platformForm
+      expression: "size(variables.trimmedName) > 63 ? variables.trimmedName.substring(0, 63) : variables.trimmedName"
   validations:
     - expression: >-
         object.spec.state != 'Deactivated' ||
-        (request.userInfo.username != object.spec.username && !(request.userInfo.username in variables.platformNames))
+        (request.userInfo.username != object.spec.username && request.userInfo.username != variables.platformForm &&
+        !(request.userInfo.username in variables.platformNames))
       message: "a person cannot deactivate themselves"
       reason: Forbidden
 ---

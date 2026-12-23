@@ -27,7 +27,7 @@
 set -uo pipefail
 : "${KUBECONFIG:?point KUBECONFIG at a disposable kind cluster}"
 : "${IL_IMAGE:?the controller image loaded into the cluster (repository:tag)}"
-KC_IMAGE="${KC_IMAGE:-quay.io/keycloak/keycloak:26.6.3}"
+KC_IMAGE="${KC_IMAGE:-quay.io/keycloak/keycloak:26.8.3}"
 KC_READY_SECONDS="${KC_READY_SECONDS:-900}"
 OTEL_IMAGE="${OTEL_IMAGE:-ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.166.0}"
 READER_IMAGE="${READER_IMAGE:-busybox:1.37}"
@@ -322,6 +322,7 @@ roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: probe-na
 subjects:
   - {apiGroup: rbac.authorization.k8s.io, kind: User, name: eve}
   - {apiGroup: rbac.authorization.k8s.io, kind: User, name: mario.rossi}
+  - {apiGroup: rbac.authorization.k8s.io, kind: User, name: johndoe}
 PROBE_END
 refused() { # refused <text the refusal must carry> <kubectl args...>
   local want=$1 out; shift
@@ -347,6 +348,12 @@ ul self-probe mario.rossi Deactivated > "$W/self-deactivated.yaml"
 ul self-probe mario.rossi Active > "$W/self-active.yaml"
 refused "cannot deactivate themselves" --as=mario.rossi apply --dry-run=server -f "$W/self-deactivated.yaml" && pass "a person cannot deactivate themselves (kubectl)" || fail "mario deactivated himself"
 kubectl --as=eve apply --dry-run=server -f "$W/self-deactivated.yaml" >/dev/null && pass "another person can deactivate mario (dry run)" || fail "eve cannot deactivate mario"
+ul self-form john.doe Deactivated > "$W/form-deactivated.yaml"
+ul other-form jane.doe Deactivated > "$W/other-deactivated.yaml"
+refused "cannot deactivate themselves" --as=johndoe apply --dry-run=server -f "$W/form-deactivated.yaml" && pass "johndoe cannot deactivate john.doe (the platform's form of the name, before any name is noted)" || fail "johndoe deactivated john.doe"
+kubectl --as=eve apply --dry-run=server -f "$W/form-deactivated.yaml" >/dev/null && pass "another administrator can deactivate john.doe" || fail "eve cannot deactivate john.doe"
+kubectl --as=johndoe apply --dry-run=server -f "$W/other-deactivated.yaml" >/dev/null && pass "johndoe can deactivate jane.doe" || fail "johndoe cannot deactivate jane.doe"
+expect "$(kubectl get validatingadmissionpolicy -o json | jq '[.items[] | select(.status.typeChecking.expressionWarnings != null)] | length')" "0" "the policies have no type-checking warnings"
 kubectl --as=mario.rossi apply --dry-run=server -f "$W/self-active.yaml" >/dev/null && pass "a person can have their own UserLifecycle that is Active" || fail "mario cannot create his own Active UserLifecycle"
 
 step "7. (proof 7) mario is Active again, then deactivated a second time"
