@@ -119,7 +119,7 @@ func TestGrantsUnderThePlatformsUsername(t *testing.T) {
 			reason: "IdentityNotChecked"},
 		"authn does not answer":     {acc: found, names: &fakeNames{err: errors.New("503")}, reason: "IdentityNotChecked"},
 		"the issuer is not certain": {acc: idp.Account{Found: true, ID: "id-1"}, names: &fakeNames{}, reason: "IdentityNotChecked"},
-		"no such account":           {acc: idp.Account{}, names: &fakeNames{}, reason: "AccountNotFound"},
+		"no such account":           {acc: idp.Account{}, names: &fakeNames{}, reason: "UserNotFound"},
 		"no such account any more": {acc: idp.Account{}, names: &fakeNames{}, done: true, reason: "NotAsked",
 			change: func(cr *userlifecyclev1alpha1.UserLifecycle) {
 				at := metav1.NewTime(time.Now().Add(-time.Hour))

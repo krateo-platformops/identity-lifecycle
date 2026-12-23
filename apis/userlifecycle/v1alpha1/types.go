@@ -177,7 +177,7 @@ const (
 	//   - True, reason Confirmed: authn confirmed them for exactly this account (status.platformUsernames).
 	//   - False, reason NotAsked: authn is not asked (no identityProvider, or access requests are off); grants are looked for under
 	//     spec.username only, and the de-provisioning can complete, as it always could.
-	//   - False with any other reason: the de-provisioning does NOT complete. AccountNotFound: the provider has no account of this
+	//   - False with any other reason: the de-provisioning does NOT complete. UserNotFound: the provider has no account of this
 	//     username, so none was disabled. NameHeldByAnother: the platform's username belongs to another identity. OwnerUnknown: grants
 	//     carry a username nobody has signed in with. IdentityNotChecked: no answer. What cannot be told apart is never deleted.
 	TypeNamesChecked commonv1.ConditionType = "NamesChecked"
