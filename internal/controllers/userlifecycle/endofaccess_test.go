@@ -1539,3 +1539,67 @@ func TestMarkRecordsConform(t *testing.T) {
 		_ = n
 	})
 }
+
+// A sign-in that finishes at minute 4 writes a binding after the person was deactivated: it is found and deleted, GrantsRemoved is not
+// True before minute 10, and it is True afterwards with nothing left.
+func TestSignInFinishingInsideTheWindow(t *testing.T) {
+	x := newEndFx(t, fullEnd(), func(cr *userlifecyclev1alpha1.UserLifecycle) {
+		cr.Status.DeactivatedAt, cr.Status.AccountDisabledSeenAt = nil, nil
+	})
+	x.passes(t, 2)
+	x.clk.Advance(4 * time.Minute)
+	x.makeBinding(t, "owned")
+	x.pass(t)
+	if x.hasBinding(t, "owned", "generated") {
+		t.Fatal("the binding written by the sign-in was not deleted")
+	}
+	for _, m := range []int{2, 2, 1} {
+		x.clk.Advance(time.Duration(m) * time.Minute)
+		x.pass(t)
+		if s, _ := x.cond(t); s == "True" {
+			t.Fatal("True inside the window")
+		}
+	}
+	x.clk.Advance(3 * time.Minute) // minute 13
+	x.passes(t, 2)
+	x.wantCond(t, "True", "NothingLeft")
+	if x.hasBinding(t, "owned", "generated") {
+		t.Fatal("a binding is left")
+	}
+}
+
+// Disabling fails for two hours and then works: accessEndsBy and the window count from the success, not from the first try.
+func TestDisablingFailsThenWorks(t *testing.T) {
+	ul := fullEnd()
+	ul.SessionLifetimeSeconds, ul.SessionEndMarginSeconds = 3600, 900
+	x := newEndFx(t, ul, func(cr *userlifecyclev1alpha1.UserLifecycle) {
+		cr.Status.DeactivatedAt, cr.Status.AccountDisabledSeenAt = nil, nil
+	})
+	gw := x.e.gw.(*scriptGateway)
+	gw.disabled, gw.disableErr = false, errors.New("identity provider unreachable")
+	x.passes(t, 3)
+	if cr, _ := x.get(t); cr.Status.AccountDisabledAt != nil || cr.Status.AccessEndsBy != nil {
+		t.Fatalf("a time before the disabling worked: %v %v", cr.Status.AccountDisabledAt, cr.Status.AccessEndsBy)
+	}
+	x.clk.Advance(2 * time.Hour)
+	gw.disableErr = nil
+	worked := x.clk.Now()
+	x.pass(t)
+	gw.disabled = true
+	x.passes(t, 2)
+	cr, _ := x.get(t)
+	if cr.Status.AccountDisabledAt == nil || !cr.Status.AccountDisabledAt.Time.Equal(worked) {
+		t.Fatalf("accountDisabledAt %v, want %v", cr.Status.AccountDisabledAt, worked)
+	}
+	if want := worked.Add(75 * time.Minute); cr.Status.AccessEndsBy == nil || !cr.Status.AccessEndsBy.Time.Equal(want) {
+		t.Fatalf("accessEndsBy %v, want %v", cr.Status.AccessEndsBy, want)
+	}
+	x.clk.Advance(9 * time.Minute)
+	x.pass(t)
+	if s, _ := x.cond(t); s == "True" {
+		t.Fatal("True before the window of the success has ended")
+	}
+	x.clk.Advance(2 * time.Minute)
+	x.passes(t, 2)
+	x.wantCond(t, "True", "NothingLeft")
+}

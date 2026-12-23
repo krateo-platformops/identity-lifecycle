@@ -7,10 +7,12 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	userlifecyclev1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/userlifecycle/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/authn"
@@ -188,7 +190,16 @@ func namesFixture(t *testing.T, acc idp.Account, names nameChecker, change func(
 	if change != nil {
 		change(cr)
 	}
-	f := newReconcileFixture(t, gw, nil, cr)
+	// The API server refuses a write that the admission policy must refuse, as the policy does: the proof that it is in force.
+	funcs := &interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, p client.Patch, opts ...client.PatchOption) error {
+		if _, ok := obj.(*corev1.Namespace); ok {
+			if po := (&client.PatchOptions{}); func() bool { po.ApplyOptions(opts); return len(po.DryRun) > 0 }() {
+				return apierrors.NewForbidden(corev1.Resource("namespaces"), obj.GetName(), errors.New("ValidatingAdmissionPolicy '"+testPolicy+"' with binding 'b' denied request"))
+			}
+		}
+		return c.Patch(ctx, obj, p, opts...)
+	}}
+	f := newReconcileFixture(t, gw, funcs, cr)
 	f.e.names, f.e.answers = names, &nameAnswers{}
 	for _, user := range append(bindings, "someone-else") {
 		if err := f.e.kube.Create(context.Background(), userBinding("of-"+user, user)); err != nil {
