@@ -22,7 +22,8 @@ const (
 	DefaultTriggerAnnotation = "identity.krateo.io/access-rechecked-at"
 
 	// DefaultSecondLook is how long after the last deletion the bindings are searched again.
-	DefaultSecondLook = 10 * time.Second
+	DefaultSessionEndMargin = 900 // seconds
+	DefaultSecondLook       = 10 * time.Second
 )
 
 // OptionsFromEnv reads the settings. Unset is off: only the chart turns a part on. A value that does not mean anything is an error
@@ -53,11 +54,15 @@ func OptionsFromEnv() (*option.UserLifecycleOptions, error) {
 	o.AccessMark.NamespaceSelector = selector
 	enabled := get("ACCESS_MARK", "false")
 	lifetime := get("SESSION_LIFETIME_SECONDS", "0")
+	margin := get("SESSION_END_MARGIN_SECONDS", strconv.Itoa(DefaultSessionEndMargin))
 	if o.AccessMark.Enabled, err = strconv.ParseBool(enabled); err != nil {
 		return nil, fmt.Errorf("%sACCESS_MARK %q is not true or false", EnvPrefix, enabled)
 	}
 	if o.SessionLifetimeSeconds, err = strconv.ParseInt(lifetime, 10, 64); err != nil || o.SessionLifetimeSeconds < 0 {
 		return nil, fmt.Errorf("%sSESSION_LIFETIME_SECONDS %q is not a number of seconds, zero or more", EnvPrefix, lifetime)
+	}
+	if o.SessionEndMarginSeconds, err = strconv.ParseInt(margin, 10, 64); err != nil || o.SessionEndMarginSeconds < 0 {
+		return nil, fmt.Errorf("%sSESSION_END_MARGIN_SECONDS %q is not a number of seconds, zero or more", EnvPrefix, margin)
 	}
 	return o, validateOptions(o)
 }

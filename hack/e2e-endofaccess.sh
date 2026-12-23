@@ -235,6 +235,7 @@ userLifecycle:
   search: everywhere
   sharedBindings: report
   sessionLifetimeSeconds: 3600
+  sessionEndMarginSeconds: 900
 extraEnv:
   - name: OTEL_ENABLED
     value: "true"
@@ -289,7 +290,7 @@ expect "$(marked luigi.verdi)$(marked sara.gialli)$(marked elena.riva)" "000" "n
 expect "$(kubectl get userlifecycle mario-rossi -o jsonpath='{.status.grantsRemovedObservedGeneration}')" "$(kubectl get userlifecycle mario-rossi -o jsonpath='{.metadata.generation}')" "grantsRemovedObservedGeneration is the generation"
 expect "$(kubectl get userlifecycle mario-rossi -o jsonpath='{.status.leftTotal}')" "0" "status.leftTotal is 0 (written, not missing)"
 expect "$(kubectl get userlifecycle mario-rossi -o jsonpath='{.status.left}')" "" "status.left is empty"
-expect "$(kubectl get userlifecycle mario-rossi -o jsonpath='{.status.sessionLifetimeSeconds}')" "3600" "status.sessionLifetimeSeconds from the chart value"
+expect "$(kubectl get userlifecycle mario-rossi -o json | jq -r '(((.status.accessEndsBy | fromdate) - (.status.accountDisabledAt | fromdate)) | tostring)')" "4500" "status.accessEndsBy is the disabling plus 3600 plus 900 seconds"
 expect "$(kubectl get userlifecycle mario-rossi -o jsonpath='{.status.deactivatedAt}' | grep -c 'Z$' | tr -d ' ')" "1" "status.deactivatedAt is set"
 DEACT1="$(kubectl get userlifecycle mario-rossi -o jsonpath='{.status.deactivatedAt}')"
 TRUE_SINCE="$(gr mario-rossi lastTransitionTime)"
@@ -362,7 +363,7 @@ waitFor 60 sh -c '[ "$(kubectl get userlifecycle mario-rossi -o jsonpath={.statu
 expect "$(marked mario.rossi)" "0" "the mark is off mario's namespaces"
 expect "$(kubectl get ns person-mario-a -o jsonpath='{.metadata.annotations.example\.com/tenant-username}')" "mario.rossi" "the owner annotation is where it was"
 expect "$(gr mario-rossi status)" "" "GrantsRemoved is gone"
-expect "$(kubectl get userlifecycle mario-rossi -o jsonpath='{.status.leftTotal}{.status.grantsRemovedObservedGeneration}{.status.deactivatedAt}{.status.deprovisionedAt}{.status.sessionLifetimeSeconds}')" "" "leftTotal, grantsRemovedObservedGeneration, deactivatedAt, deprovisionedAt and sessionLifetimeSeconds are gone"
+expect "$(kubectl get userlifecycle mario-rossi -o jsonpath='{.status.leftTotal}{.status.grantsRemovedObservedGeneration}{.status.deactivatedAt}{.status.deprovisionedAt}{.status.accessEndsBy}')" "" "leftTotal, grantsRemovedObservedGeneration, deactivatedAt, deprovisionedAt and accessEndsBy are gone"
 expect "$(enabled mario.rossi)" "true" "mario's account is enabled again"
 for _ in $(seq 1 20); do [ "$(nrec access.mark.remove mario.rossi)" -ge 2 ] && break; sleep 2; done
 expect "$(nrec access.mark.remove mario.rossi)" "2" "OTLP: two access.mark.remove records for mario"

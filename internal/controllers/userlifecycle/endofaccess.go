@@ -75,6 +75,8 @@ func windowEnd(cr *userlifecyclev1alpha1.UserLifecycle) (time.Time, bool) {
 	switch {
 	case cr.Status.AccountDisabledAt != nil:
 		return cr.Status.AccountDisabledAt.Add(signInWindow), true
+	case cr.Status.AccountDisabledSeenAt != nil:
+		return cr.Status.AccountDisabledSeenAt.Add(signInWindow), true // somebody else disabled it: the first pass that found it so
 	case cr.Status.DeactivatedAt != nil:
 		return cr.Status.DeactivatedAt.Add(signInWindow), true
 	}
@@ -605,7 +607,7 @@ func (e *external) reportNotRemoved(ctx context.Context, cr *userlifecyclev1alph
 
 // clearEnd takes away what only a Deactivated person has.
 func clearEnd(cr *userlifecyclev1alpha1.UserLifecycle) {
-	cr.Status.DeactivatedAt, cr.Status.SessionLifetimeSeconds, cr.Status.LastGrantDeletedAt = nil, nil, nil
+	cr.Status.DeactivatedAt, cr.Status.AccessEndsBy, cr.Status.AccountDisabledSeenAt, cr.Status.LastGrantDeletedAt = nil, nil, nil, nil
 	cr.Status.GrantsRemovedObservedGeneration, cr.Status.Left, cr.Status.LeftTotal = 0, nil, nil
 	cr.Status.Conditions = slices.DeleteFunc(cr.Status.Conditions, func(c commonv1.Condition) bool {
 		return c.Type == userlifecyclev1alpha1.TypeGrantsRemoved
@@ -682,4 +684,28 @@ func (e *external) policyInForce(ctx context.Context, ns *corev1.Namespace) erro
 		return fmt.Errorf("the admission policy %q is not in force: a write it must refuse was accepted, so no mark is set", name)
 	}
 	return fmt.Errorf("the admission policy %q is not in force: a write it must refuse was refused for another reason (%v), so no mark is set", name, err)
+}
+
+// setAccessEndsBy works out status.accessEndsBy: the moment the account was really disabled, plus the session lifetime and the margin.
+// The moment is status.accountDisabledAt; when somebody else disabled the account it is the first pass that found it disabled, which is
+// kept. Missing while the account is not disabled, without an identity-provider hook, and with a lifetime of zero. Worked out at every
+// pass, so that a changed setting gives a new time.
+func (e *external) setAccessEndsBy(cr *userlifecyclev1alpha1.UserLifecycle, disabled bool) {
+	cr.Status.AccessEndsBy = nil
+	var from *metav1.Time
+	switch {
+	case cr.Status.AccountDisabledAt != nil:
+		from = cr.Status.AccountDisabledAt
+	case disabled && (e.endOn() || (e.ul != nil && e.ul.SessionLifetimeSeconds > 0)):
+		if cr.Status.AccountDisabledSeenAt == nil {
+			at := metav1.NewTime(e.clock())
+			cr.Status.AccountDisabledSeenAt = &at
+		}
+		from = cr.Status.AccountDisabledSeenAt
+	}
+	if from == nil || cr.Spec.IdentityProvider == nil || e.ul == nil || e.ul.SessionLifetimeSeconds <= 0 {
+		return
+	}
+	end := metav1.NewTime(from.Add(time.Duration(e.ul.SessionLifetimeSeconds+e.ul.SessionEndMarginSeconds) * time.Second))
+	cr.Status.AccessEndsBy = &end
 }

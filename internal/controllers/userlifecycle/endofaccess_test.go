@@ -179,7 +179,7 @@ func newEndFx(t *testing.T, ul *option.UserLifecycleOptions, change ...func(*use
 	cr := deactivated()
 	cr.Spec.IdentityResources = nil
 	over := metav1.NewTime(x.clk.Now().Add(-time.Hour))
-	cr.Status.DeactivatedAt = &over // the window of a sign-in in progress is over, unless a test says otherwise
+	cr.Status.DeactivatedAt, cr.Status.AccountDisabledSeenAt = &over, &over // the window of a sign-in in progress is over, unless a test says otherwise
 	for _, c := range change {
 		c(cr)
 	}
@@ -332,7 +332,7 @@ func TestEndOfAccessOffByDefault(t *testing.T) {
 			if c := cr.GetCondition(userlifecyclev1alpha1.TypeGrantsRemoved); c.Status != metav1.ConditionUnknown {
 				t.Fatalf("GrantsRemoved written with everything off: %+v", c)
 			}
-			if cr.Status.Left != nil || cr.Status.LeftTotal != nil || cr.Status.GrantsRemovedObservedGeneration != 0 || cr.Status.SessionLifetimeSeconds != nil {
+			if cr.Status.Left != nil || cr.Status.LeftTotal != nil || cr.Status.GrantsRemovedObservedGeneration != 0 || cr.Status.AccessEndsBy != nil {
 				t.Fatalf("end-of-access status written with everything off: %+v", cr.Status)
 			}
 			if after := x.ns(t, "owned"); x.marked(t, "owned") || !reflect.DeepEqual(after.Labels, before.Labels) || !reflect.DeepEqual(after.Annotations, before.Annotations) ||
@@ -863,7 +863,7 @@ func TestNotAskedButInThePlatformsForm(t *testing.T) {
 		func(cr *userlifecyclev1alpha1.UserLifecycle) {
 			cr.Spec.Username = onPlatform
 			over := metav1.NewTime(time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC))
-			cr.Status.DeactivatedAt = &over
+			cr.Status.DeactivatedAt, cr.Status.AccountDisabledSeenAt = &over, &over
 		}, onPlatform)
 	clk := &testClock{t: time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)}
 	f.e.ul, f.e.deletions, f.e.back, f.e.now = fullEnd(), &deletionClock{}, &passCounter{}, clk.Now
@@ -920,27 +920,35 @@ func TestMarkFollowsTheConfirmedNames(t *testing.T) {
 
 // --- the other status fields ------------------------------------------------
 
-// deactivatedAt: set once, from the account's disable time when it is known, kept over passes and over a change of reason,
-// removed with Active. The session lifetime is only said when it is set.
-func TestDeactivatedAtAndSessionLifetime(t *testing.T) {
+// deactivatedAt: set once, from the account's disable time when it is known, kept over passes and over a change of reason, removed with
+// Active. accessEndsBy: the moment the account was disabled plus the lifetime and the margin; from the first pass that found it disabled
+// when somebody else disabled it, and then it does not move; missing without a lifetime, whatever the margin is.
+func TestDeactivatedAtAndAccessEndsBy(t *testing.T) {
 	disabled := metav1.NewTime(time.Date(2026, 11, 3, 8, 0, 0, 0, time.UTC))
 	for name, c := range map[string]struct {
-		change func(*userlifecyclev1alpha1.UserLifecycle)
-		want   func(*testClock) time.Time
+		lifetime, margin int64
+		change           func(*userlifecyclev1alpha1.UserLifecycle)
+		wantDeactivated  func(*testClock) time.Time
+		wantEnds         func(*testClock) *time.Time
 	}{
-		"first pass":                    {nil, func(c *testClock) time.Time { return c.Now() }},
-		"deactivated by an old release": {func(cr *userlifecyclev1alpha1.UserLifecycle) { cr.Status.AccountDisabledAt = &disabled }, func(*testClock) time.Time { return disabled.Time }},
+		"found disabled at the first pass": {3600, 900, nil, func(c *testClock) time.Time { return c.Now() },
+			func(c *testClock) *time.Time { t := c.Now().Add(75 * time.Minute); return &t }},
+		"margin zero": {3600, 0, nil, func(c *testClock) time.Time { return c.Now() },
+			func(c *testClock) *time.Time { t := c.Now().Add(time.Hour); return &t }},
+		"lifetime zero, a margin": {0, 900, nil, func(c *testClock) time.Time { return c.Now() }, func(*testClock) *time.Time { return nil }},
+		"deactivated by an old release": {3600, 900, func(cr *userlifecyclev1alpha1.UserLifecycle) { cr.Status.AccountDisabledAt = &disabled },
+			func(*testClock) time.Time { return disabled.Time }, func(*testClock) *time.Time { t := disabled.Add(75 * time.Minute); return &t }},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ul := fullEnd()
-			ul.SessionLifetimeSeconds = 3600
+			ul.SessionLifetimeSeconds, ul.SessionEndMarginSeconds = c.lifetime, c.margin
 			x := newEndFx(t, ul, func(cr *userlifecyclev1alpha1.UserLifecycle) {
-				cr.Status.DeactivatedAt = nil
+				cr.Status.DeactivatedAt, cr.Status.AccountDisabledSeenAt = nil, nil
 				if c.change != nil {
 					c.change(cr)
 				}
 			})
-			want := c.want(x.clk)
+			wantDeactivated, wantEnds := c.wantDeactivated(x.clk), c.wantEnds(x.clk)
 			x.pass(t) // the runtime adds its finalizer first
 			x.pass(t)
 			for i := 0; i < 4; i++ {
@@ -949,26 +957,22 @@ func TestDeactivatedAtAndSessionLifetime(t *testing.T) {
 				x.pass(t)
 			}
 			cr, _ := x.get(t)
-			if cr.Status.DeactivatedAt == nil || !cr.Status.DeactivatedAt.Time.Equal(want) {
-				t.Fatalf("deactivatedAt %v, want %v", cr.Status.DeactivatedAt, want)
+			if cr.Status.DeactivatedAt == nil || !cr.Status.DeactivatedAt.Time.Equal(wantDeactivated) {
+				t.Fatalf("deactivatedAt %v, want %v", cr.Status.DeactivatedAt, wantDeactivated)
 			}
-			if cr.Status.SessionLifetimeSeconds == nil || *cr.Status.SessionLifetimeSeconds != 3600 {
-				t.Fatalf("sessionLifetimeSeconds %v", cr.Status.SessionLifetimeSeconds)
+			switch got := cr.Status.AccessEndsBy; {
+			case wantEnds == nil && got != nil:
+				t.Fatalf("accessEndsBy %v, want none", got)
+			case wantEnds != nil && (got == nil || !got.Time.Equal(*wantEnds)):
+				t.Fatalf("accessEndsBy %v, want %v (it must not move over passes)", got, wantEnds)
 			}
 		})
 	}
-	t.Run("not set", func(t *testing.T) {
-		x := newEndFx(t, fullEnd())
-		x.passes(t, 2)
-		if cr, _ := x.get(t); cr.Status.SessionLifetimeSeconds != nil || cr.Status.DeactivatedAt == nil {
-			t.Fatalf("sessionLifetimeSeconds %v deactivatedAt %v", cr.Status.SessionLifetimeSeconds, cr.Status.DeactivatedAt)
-		}
-	})
 	t.Run("without any end-of-access setting", func(t *testing.T) {
 		x := newEndFx(t, nil)
 		x.passes(t, 2)
-		if cr, _ := x.get(t); cr.Status.DeactivatedAt == nil {
-			t.Fatal("deactivatedAt is independent of the settings")
+		if cr, _ := x.get(t); cr.Status.DeactivatedAt == nil || cr.Status.AccessEndsBy != nil {
+			t.Fatalf("deactivatedAt %v accessEndsBy %v", cr.Status.DeactivatedAt, cr.Status.AccessEndsBy)
 		}
 	})
 }
@@ -1091,7 +1095,7 @@ func TestOptionsFromEnv(t *testing.T) {
 	}
 	set(nil)
 	o, err := OptionsFromEnv()
-	if err != nil || o.AccessMark.Enabled || o.Search != option.SearchLabelled || o.SharedBindings != option.SharedDelete || o.SessionLifetimeSeconds != 0 {
+	if err != nil || o.AccessMark.Enabled || o.Search != option.SearchLabelled || o.SharedBindings != option.SharedDelete || o.SessionLifetimeSeconds != 0 || o.SessionEndMarginSeconds != 900 {
 		t.Fatalf("unset must mean off: %+v, %v", o, err)
 	}
 	set(map[string]string{"ACCESS_MARK": "true", "OWNER_ANNOTATION": "example.com/owner", "POLICY_NAME": "p", "NAMESPACE_SELECTOR": "example.com/tenant=true", "SEARCH": "everywhere", "SHARED_BINDINGS": "report", "SESSION_LIFETIME_SECONDS": "3600"})
@@ -1311,7 +1315,9 @@ func TestNotAskedMarksOnlyAPlatformFormName(t *testing.T) {
 // A sign-in that was already in progress when the account was disabled may still finish and write a binding: for ten minutes after the
 // disabling GrantsRemoved cannot be True, whatever the passes find; the pass after the window can.
 func TestNotTrueInsideTheSignInWindow(t *testing.T) {
-	x := newEndFx(t, fullEnd(), func(cr *userlifecyclev1alpha1.UserLifecycle) { cr.Status.DeactivatedAt = nil })
+	x := newEndFx(t, fullEnd(), func(cr *userlifecyclev1alpha1.UserLifecycle) {
+		cr.Status.DeactivatedAt, cr.Status.AccountDisabledSeenAt = nil, nil
+	})
 	x.passes(t, 2)
 	for _, minutes := range []int{1, 2, 2, 3} {
 		x.clk.Advance(time.Minute * time.Duration(minutes))

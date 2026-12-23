@@ -104,7 +104,7 @@ lifecycle tracker, grants belong to the user.
 `userLifecycle.*` in the chart adds, each part on its own switch: a label on the person's namespaces before anything is deleted (the
 access mark), a search of every binding in the cluster (`search: everywhere`), a choice to leave a binding that names others too to an
 administrator (`sharedBindings: report`), a second look after the last deletion, and the condition `GrantsRemoved` with `status.left`,
-`status.deactivatedAt` and `status.sessionLifetimeSeconds`. See [docs/end-of-access.md](docs/end-of-access.md).
+`status.deactivatedAt` and `status.accessEndsBy`. See [docs/end-of-access.md](docs/end-of-access.md).
 
 ### Making a user's namespaced objects go with the user
 

@@ -35,7 +35,9 @@ controller:
 #   sharedBindings: `delete` deletes a binding that names others too (and the others lose it); `report` never touches such a binding, names
 #     it in the status, and leaves it to an administrator, with their own rights.
 #   sessionLifetimeSeconds: how long a session that is already open can last (the lifetime of authn's certificates); 0 = unknown, and
-#     nothing is written to the status.
+#     no status.accessEndsBy is written. It does not contain the margin below.
+#   sessionEndMarginSeconds: added to the lifetime for a sign-in that was in progress at the disabling and for clock differences; alone it
+#     never produces a time. status.accessEndsBy = the moment the account was disabled + both.
 userLifecycle:
   accessMark:
     enabled: false
@@ -58,6 +60,7 @@ userLifecycle:
   search: labelled
   sharedBindings: delete
   sessionLifetimeSeconds: 0
+  sessionEndMarginSeconds: 900
 
 # GroupMembership: the controller writes no membership itself. It creates one
 # KeycloakUserGroupMembership of keycloak-config-kog (>= 0.29.0: the first with spec.expectedUserId) per GroupMembership, in the

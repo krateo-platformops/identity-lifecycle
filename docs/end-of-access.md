@@ -5,7 +5,7 @@ to know that it is finished. Everything here is **off by default**: with the def
 chart renders what it always did. Each part is a value of `userLifecycle` (see `values.yaml`).
 
 This page is about people of the identity provider. `GrantsRemoved` is about bindings that **name the person**; it says nothing about rights
-the person has through a group, which last as long as the sessions that were open (`status.sessionLifetimeSeconds`).
+the person has through a group, which last as long as the sessions that were open (`status.accessEndsBy` says by when they have ended).
 
 ## The steps of a pass
 
@@ -52,7 +52,8 @@ finishes, which is the case this is for.
 | `userLifecycle.admissionPolicy.enabled` | `false` | the native ValidatingAdmissionPolicies, below. |
 | `userLifecycle.search` | `labelled` | `labelled`: bindings that carry the user label, and those in `spec.targetNamespaces`. `everywhere`: every RoleBinding and ClusterRoleBinding of the cluster, matched by subject or by label. What is found is deleted. |
 | `userLifecycle.sharedBindings` | `delete` | `delete`: a binding that names others too is deleted whole, as before (the others lose it). `report`: never touched, named in the status. |
-| `userLifecycle.sessionLifetimeSeconds` | `0` | how long a session that is already open can last; `0` is unknown and nothing is written. |
+| `userLifecycle.sessionLifetimeSeconds` | `0` | how long a session that is already open can last (the lifetime of authn's certificates), without any margin; `0` is unknown and `status.accessEndsBy` is not written. |
+| `userLifecycle.sessionEndMarginSeconds` | `900` | added to the lifetime for a sign-in that was in progress at the disabling and for clock differences; alone it never produces a time. |
 
 `report` is the safer setting. A controller cannot take one person out of a binding that names several: for every change of a RoleBinding
 Kubernetes demands the right to bind that role, so the controller would need the right to bind any role. Deleting needs none of that. An
@@ -94,7 +95,7 @@ and `status.leftTotal` counts them all; `0` is written, so that none left is not
 
 Other fields: `status.deactivatedAt` is when the deactivation took effect: the first pass that acted on `Deactivated` (the time the account
 was disabled, when an earlier release recorded it). It is kept over passes, restarts and changes of reason, does not wait for
-`GrantsRemoved`, and is removed when the person is `Active`. `status.sessionLifetimeSeconds` is the value above, when it is set.
+`GrantsRemoved`, and is removed when the person is `Active`. `status.accessEndsBy` is the moment the account was really disabled (`status.accountDisabledAt`; when somebody else disabled it, the first pass that found it disabled, kept in `status.accountDisabledSeenAt`) plus the lifetime and the margin above. It is missing while the account is not disabled, without an identity-provider hook, and with a lifetime of `0`; it is removed when the person is `Active`, and worked out anew when a setting changes. It does not cover a connection that is already open at that time (`kubectl exec`, `logs -f`), emergency access, which has its own end per grant, nor people who do not sign in through the identity provider.
 `status.deprovisionedAt` is removed when the person is `Active`.
 
 ### The alert

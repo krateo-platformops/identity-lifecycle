@@ -23,11 +23,11 @@
   mark and the trigger annotation, nobody else writes the mark, nobody deactivates themselves), `userLifecycle.search`
   (`labelled`, or `everywhere`: every binding of the cluster, matched by subject or label), `userLifecycle.sharedBindings` (`delete`,
   or `report`: a binding that names others too is never touched, only named; `report` is to become the default later) and
-  `userLifecycle.sessionLifetimeSeconds`. The bindings are searched again at least ten seconds after the last deletion; one that came
+  `userLifecycle.sessionLifetimeSeconds` and `userLifecycle.sessionEndMarginSeconds`. The bindings are searched again at least ten seconds after the last deletion; one that came
   back is deleted again and the namespace's trigger annotation changes so that the policies look again, with a Warning after five passes.
   New condition `GrantsRemoved` (`NothingLeft`, `Working`, `SharedBindings`, `MarkMissing`, `Limited`, `NameNotMapped`, and the reasons of
-  `NamesChecked`), `status.left`, `status.leftTotal`, `status.grantsRemovedObservedGeneration`, `status.sessionLifetimeSeconds` and
-  `status.deactivatedAt` (the last two are written whatever the settings are). One log line per pass while it is False, `grants not
+  `NamesChecked`), `status.left`, `status.leftTotal`, `status.grantsRemovedObservedGeneration`, `status.accessEndsBy` and
+  `status.deactivatedAt` (`deactivatedAt` is the one change that is written with every setting at its default, for a Deactivated object; `accessEndsBy` is written only with a session lifetime above zero, and `accountDisabledSeenAt` only with that or another end-of-access setting on). One log line per pass while it is False, `grants not
   removed`, with `reason`, `ageSeconds` and `uid`, for an alert on an hour. New audit actions `access.mark.set` and `access.mark.remove`.
   See [end-of-access.md](end-of-access.md).
 - UserLifecycle: an account that somebody enabled during a deactivation is disabled again, as before, and now its sessions are ended

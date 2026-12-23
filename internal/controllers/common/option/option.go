@@ -109,6 +109,10 @@ type UserLifecycleOptions struct {
 	// SessionLifetimeSeconds: how long a session that is open can last; 0 = unknown, nothing is written to the status.
 	SessionLifetimeSeconds int64
 
+	// SessionEndMarginSeconds: added to SessionLifetimeSeconds for a sign-in that was in progress at the disabling and for clock differences.
+	// It alone never produces a time.
+	SessionEndMarginSeconds int64
+
 	// SecondLook: how long after the last deletion the bindings are searched again; zero is the default, ten seconds.
 	SecondLook time.Duration
 }

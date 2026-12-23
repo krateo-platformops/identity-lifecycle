@@ -606,10 +606,7 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 		}
 		cr.Status.DeactivatedAt = &at
 	}
-	cr.Status.SessionLifetimeSeconds = nil
-	if e.ul != nil && e.ul.SessionLifetimeSeconds > 0 {
-		cr.Status.SessionLifetimeSeconds = ptr.To(e.ul.SessionLifetimeSeconds)
-	}
+	e.setAccessEndsBy(cr, disabled)
 
 	names, known := settledNames(cr, e.clock())
 	if known && e.inWindow(cr) {

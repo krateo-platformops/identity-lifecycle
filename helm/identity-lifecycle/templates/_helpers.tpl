@@ -376,6 +376,10 @@ setting that is at its default: the controller treats an unset variable as off, 
 - name: IDENTITY_LIFECYCLE_UL_SHARED_BINDINGS
   value: {{ $ul.sharedBindings | quote }}
 {{- end }}
+{{- if and (hasKey $ul "sessionEndMarginSeconds") (ne (int $ul.sessionEndMarginSeconds) 900) }}
+- name: IDENTITY_LIFECYCLE_UL_SESSION_END_MARGIN_SECONDS
+  value: {{ int $ul.sessionEndMarginSeconds | quote }}
+{{- end }}
 {{- if gt (int $ul.sessionLifetimeSeconds) 0 }}
 - name: IDENTITY_LIFECYCLE_UL_SESSION_LIFETIME_SECONDS
   value: {{ int $ul.sessionLifetimeSeconds | quote }}

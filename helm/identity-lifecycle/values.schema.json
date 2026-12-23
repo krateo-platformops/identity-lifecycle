@@ -250,7 +250,8 @@
         },
         "search": {"type": "string", "enum": ["labelled", "everywhere"]},
         "sharedBindings": {"type": "string", "enum": ["delete", "report"]},
-        "sessionLifetimeSeconds": {"type": "integer", "minimum": 0, "maximum": 31536000}
+        "sessionLifetimeSeconds": {"type": "integer", "minimum": 0, "maximum": 31536000},
+        "sessionEndMarginSeconds": {"type": "integer", "minimum": 0, "maximum": 86400}
       }
     },
     "groupMemberships": {

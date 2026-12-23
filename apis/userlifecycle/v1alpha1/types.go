@@ -351,10 +351,19 @@ type UserLifecycleStatus struct {
 	// +optional
 	LeftTotal *int `json:"leftTotal,omitempty"`
 
-	// SessionLifetimeSeconds: how long a session that is already open can last after the deactivation (the certificate lifetime of
-	// authn), from the controller's settings. Missing when it is not set: nobody can then name a number.
+	// AccessEndsBy is the time by which the person's access through sessions that were already open has ended: the moment the account was
+	// really disabled, plus the lifetime of a session (userLifecycle.sessionLifetimeSeconds) and the margin for a sign-in that was in
+	// progress (userLifecycle.sessionEndMarginSeconds). Missing while the account is not disabled, without an identity-provider hook, and
+	// when the lifetime is not set (zero): nobody can then name a time. It does NOT cover a connection that is already open at that time
+	// (kubectl exec, logs -f), emergency access, which has its own end per grant, nor people who do not sign in through the identity
+	// provider.
 	// +optional
-	SessionLifetimeSeconds *int64 `json:"sessionLifetimeSeconds,omitempty"`
+	AccessEndsBy *metav1.Time `json:"accessEndsBy,omitempty"`
+
+	// AccountDisabledSeenAt is the first pass that found the account disabled when this lifecycle did not disable it itself (somebody else
+	// did). It is kept, and does not move on later passes: it is where AccessEndsBy counts from in that case.
+	// +optional
+	AccountDisabledSeenAt *metav1.Time `json:"accountDisabledSeenAt,omitempty"`
 
 	// AccountID: the id of the account at the identity provider that this deactivation is about, noted when it was first found. The
 	// account is found by it from then on: renamed, it is still disabled. The username can later belong to another account (a rename, an
