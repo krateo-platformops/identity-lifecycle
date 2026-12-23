@@ -235,7 +235,8 @@ spec:
                   type: object
                 type: array
               deprovisionedAt:
-                description: 'DeprovisionedAt: when de-provisioning completed.'
+                description: 'DeprovisionedAt: when de-provisioning completed; removed
+                  when the user is Active again.'
                 format: date-time
                 type: string
               pendingDependentDeletions:

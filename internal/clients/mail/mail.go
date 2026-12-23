@@ -209,17 +209,37 @@ func (c *Client) Address() string { return net.JoinHostPort(c.cfg.Host, strconv.
 type Error struct {
 	Stage string // token, connect, starttls, auth, mail, rcpt, data, quit
 	Code  int
+	Hint  string // what may be behind it, for the operator; never a value
 }
 
+// HintSecretSpace is the hint on a refused sign-in when the secret begins or ends with white space: allowed (a password
+// may), but more often a slip of the copy.
+const HintSecretSpace = "the secret begins or ends with white space, which is sent as part of it"
+
 func (e *Error) Error() string {
+	msg := fmt.Sprintf("mail: %s failed", e.Stage)
 	if e.Code != 0 {
-		return fmt.Sprintf("mail: %s failed (SMTP %d)", e.Stage, e.Code)
+		msg += fmt.Sprintf(" (SMTP %d)", e.Code)
 	}
-	return fmt.Sprintf("mail: %s failed", e.Stage)
+	if e.Hint != "" {
+		msg += ": " + e.Hint
+	}
+	return msg
 }
 
 // Send implements Sender.
 func (c *Client) Send(ctx context.Context, to, subject string, body Body) (Write, error) {
+	w, err := c.send(ctx, to, subject, body)
+	var me *Error
+	if errors.As(err, &me) && (me.Stage == "token" || me.Stage == "auth") && c.cfg.Mode != ModePlain {
+		if s, serr := c.secret(); serr == nil && strings.TrimSpace(s) != s {
+			me.Hint = HintSecretSpace
+		}
+	}
+	return w, err
+}
+
+func (c *Client) send(ctx context.Context, to, subject string, body Body) (Write, error) {
 	var auth smtp.Auth
 	switch c.cfg.Mode {
 	case ModeXOAUTH2:

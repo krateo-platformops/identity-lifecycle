@@ -379,6 +379,9 @@ func (r *SubmissionReconciler) send(ctx context.Context, sub *accessrequestv1alp
 		stage := "send"
 		if errors.As(err, &me) {
 			stage = me.Stage
+			if me.Hint != "" {
+				stage += " (" + me.Hint + ")"
+			}
 		}
 		var msg string
 		_ = r.persist(ctx, sub, func(s *accessrequestv1alpha1.AccessRequestSubmission) {

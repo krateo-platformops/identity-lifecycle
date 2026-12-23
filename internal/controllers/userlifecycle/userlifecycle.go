@@ -418,6 +418,8 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 		// Active (again): a later deactivation must log the sessions out anew.
 		wasDeactivated := cr.Status.Phase != "" && cr.Status.Phase != userlifecyclev1alpha1.PhaseActive
 		cr.Status.SessionsLoggedOutAt = nil
+		// The date belongs to the deactivation that is over; the next one gets its own.
+		cr.Status.DeprovisionedAt = nil
 		cr.Status.Phase = userlifecyclev1alpha1.PhaseActive
 		cr.Status.Conditions = slices.DeleteFunc(cr.Status.Conditions, func(c commonv1.Condition) bool {
 			return c.Type == userlifecyclev1alpha1.TypeGrantsChecked

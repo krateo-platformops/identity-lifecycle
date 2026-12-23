@@ -915,3 +915,36 @@ func TestTokenHonoursProxyEnvironment(t *testing.T) {
 		t.Fatal("the token request did not go through HTTPS_PROXY")
 	}
 }
+
+// A refused sign-in says when the secret has white space around it; without any, or at another stage, it does not.
+func TestRefusedSignInHintsAtWhiteSpaceAroundTheSecret(t *testing.T) {
+	send := func(raw string, tokenStatus int) error {
+		tok, _ := tokenServer(t, tokenStatus)
+		c := New(Config{Host: "localhost", Port: 1, Mailbox: "n@example.com", SecretFile: secretFileRaw(t, raw), TokenURL: tok.URL,
+			Scope: testScope, CAFile: trustFile(t, newFakeSMTP(t, true), tok)})
+		_, err := c.Send(context.Background(), "a@example.com", "s", Body{Text: "b"})
+		return err
+	}
+	for name, c := range map[string]struct {
+		raw    string
+		status int
+		stage  string
+		hint   string
+	}{
+		"a space in front":       {" " + fixtureSecret, 401, "token", HintSecretSpace},
+		"a space at the end":     {fixtureSecret + " \n", 401, "token", HintSecretSpace},
+		"only the line ending":   {fixtureSecret + "\n", 401, "token", ""},
+		"another stage, no hint": {" " + fixtureSecret, 200, "connect", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := send(c.raw, c.status)
+			e, ok := err.(*Error)
+			if !ok || e.Stage != c.stage || e.Hint != c.hint {
+				t.Fatalf("got %#v, want stage %q and hint %q", err, c.stage, c.hint)
+			}
+			if strings.Contains(err.Error(), fixtureSecret) {
+				t.Fatal("the error carries the secret")
+			}
+		})
+	}
+}
