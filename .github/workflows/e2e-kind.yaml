@@ -3,12 +3,16 @@ name: e2e-kind
 # hack/e2e-kind.sh against a PUBLISHED chart on a throwaway kind cluster, with Keycloak running
 # in the cluster. No credentials: the script generates every Secret per run, keeps it in the
 # cluster and never prints it.
+# It runs by itself after every release, on the version just published.
 on:
+  workflow_run:
+    workflows: [release-tag]
+    types: [completed]
   workflow_dispatch:
     inputs:
       chart_version:
         description: Published identity-lifecycle chart version to test
-        default: "0.6.3"
+        default: "0.21.0"
       keycloak_image:
         description: Keycloak image the script deploys
         default: quay.io/keycloak/keycloak:26.6.3
@@ -24,10 +28,12 @@ permissions:
 
 jobs:
   e2e:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 40
     env:
-      CHART_VERSION: ${{ inputs.chart_version || '0.6.3' }}
+      # after a release: its tag
+      CHART_VERSION: ${{ github.event.workflow_run.head_branch || inputs.chart_version || '0.21.0' }}
       KC_IMAGE: ${{ inputs.keycloak_image || 'quay.io/keycloak/keycloak:26.6.3' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

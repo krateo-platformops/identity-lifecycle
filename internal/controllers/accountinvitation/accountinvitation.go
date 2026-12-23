@@ -20,6 +20,7 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/trace"
 	"k8s.io/apimachinery/pkg/api/equality"
+	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -61,6 +62,7 @@ const (
 // Event reasons and actions.
 const (
 	reasonAccountCreated    plumbingevent.Reason = "AccountCreated"
+	reasonAccountLeft       plumbingevent.Reason = "AccountLeftBehind"
 	reasonMailSent          plumbingevent.Reason = "InvitationMailSent"
 	reasonSignedIn          plumbingevent.Reason = "SignedIn"
 	reasonWithdrawn         plumbingevent.Reason = "InvitationWithdrawn"
@@ -340,8 +342,13 @@ func (r *Reconciler) account(ctx context.Context, inv *v1alpha1.AccountInvitatio
 	}
 
 	// From here on there may be an account: deleting the invitation has to close it.
-	if err := r.hold(ctx, inv); err != nil {
+	held, err := r.hold(ctx, inv)
+	if err != nil {
 		return stop(reconcile.Result{}, err)
+	}
+	if !held {
+		r.log.Info("The invitation was deleted before its account was created; none is", "invitation", inv.Name)
+		return stop(reconcile.Result{}, nil)
 	}
 	id, exists, err := r.steps.CreateUser(ctx, p)
 	if err == nil && exists {
@@ -371,6 +378,11 @@ func (r *Reconciler) created(ctx context.Context, inv *v1alpha1.AccountInvitatio
 		st.Failures, st.NextAttemptAt = 0, nil
 		r.ready(st, metav1.ConditionFalse, commonv1.ReasonCreating, "the account is being set up")
 	}); err != nil {
+		if kerrors.IsNotFound(err) {
+			// Gone in spite of the finalizer: somebody took it off by hand. The error below is
+			// logged once, with the id, and nothing comes after it: it is said here as well.
+			r.rec.Event(inv, plumbingevent.Warning(reasonAccountLeft, actionProvision, errors.New("an account was created, but its invitation is gone and nobody closes the account: disable or delete it at the identity provider (its id is in the log)")))
+		}
 		return fmt.Errorf("the account %s exists, but its id cannot be stored: %w", id, err)
 	}
 	r.log.Info("Account created", "invitation", inv.Name, "userId", id)
@@ -679,16 +691,26 @@ func (r *Reconciler) ready(st *v1alpha1.AccountInvitationStatus, status metav1.C
 	st.SetConditions(commonv1.Condition{Type: commonv1.TypeReady, Status: status, LastTransitionTime: at, Reason: reason, Message: msg})
 }
 
+// Three functions write to an invitation: store, hold and release. Each reads it again by
+// its name when it has to, and compares the UID before it writes: an invitation's name is
+// the username, so a corrected one has the name of the last. A fourth has to do the same.
+
 // store writes the status, if change changes it. On a conflict the object is read again
 // and the change made on what it says now: only this controller writes the status.
 func (r *Reconciler) store(ctx context.Context, inv *v1alpha1.AccountInvitation, change func(*v1alpha1.AccountInvitationStatus)) error {
-	invitedBy := inv.Status.InvitedBy
+	// Kept from before the first write: a refused one may leave inv changed.
+	uid, invitedBy := inv.UID, inv.Status.InvitedBy
 	first := true
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		if !first {
 			fresh := &v1alpha1.AccountInvitation{}
 			if err := r.reader.Get(ctx, client.ObjectKeyFromObject(inv), fresh); err != nil {
 				return err
+			}
+			if fresh.UID != uid {
+				// Deleted and written again under the same name: what this pass found out
+				// is not about that one, which gets its own.
+				return kerrors.NewNotFound(v1alpha1.AccountInvitationGroupVersionResource.GroupResource(), inv.Name)
 			}
 			*inv = *fresh
 			inv.Status.InvitedBy = invitedBy
@@ -703,17 +725,35 @@ func (r *Reconciler) store(ctx context.Context, inv *v1alpha1.AccountInvitation,
 	})
 }
 
-// hold sets the finalizer.
-func (r *Reconciler) hold(ctx context.Context, inv *v1alpha1.AccountInvitation) error {
-	return r.finalizer(ctx, inv, controllerutil.AddFinalizer)
+// hold sets the finalizer, right before the account is created. held is false when there
+// is nothing to hold any more: the invitation is deleted, or another one has its name. An
+// account created then would be nobody's to close.
+func (r *Reconciler) hold(ctx context.Context, inv *v1alpha1.AccountInvitation) (held bool, err error) {
+	status := inv.Status.DeepCopy()
+	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		held = false
+		fresh := &v1alpha1.AccountInvitation{}
+		if err := r.reader.Get(ctx, client.ObjectKeyFromObject(inv), fresh); err != nil {
+			return err
+		}
+		if fresh.UID != inv.UID || !fresh.DeletionTimestamp.IsZero() {
+			return nil
+		}
+		if controllerutil.AddFinalizer(fresh, v1alpha1.Finalizer) {
+			if err := r.kube.Update(ctx, fresh); err != nil {
+				return err
+			}
+		}
+		*inv, held = *fresh, true
+		return nil
+	})
+	inv.Status = *status // what this pass knows, stored or not
+	return held, client.IgnoreNotFound(err)
 }
 
-// release takes the finalizer off. The object may be gone after it.
+// release takes the finalizer off. The object may be gone after it, or before: then there
+// is nothing left to do.
 func (r *Reconciler) release(ctx context.Context, inv *v1alpha1.AccountInvitation) error {
-	return r.finalizer(ctx, inv, controllerutil.RemoveFinalizer)
-}
-
-func (r *Reconciler) finalizer(ctx context.Context, inv *v1alpha1.AccountInvitation, change func(client.Object, string) bool) error {
 	status := inv.Status.DeepCopy()
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		fresh := &v1alpha1.AccountInvitation{}
@@ -723,12 +763,10 @@ func (r *Reconciler) finalizer(ctx context.Context, inv *v1alpha1.AccountInvitat
 		if fresh.UID != inv.UID {
 			return nil // another object of the same name
 		}
-		if !change(fresh, v1alpha1.Finalizer) {
-			*inv = *fresh
-			return nil
-		}
-		if err := r.kube.Update(ctx, fresh); err != nil {
-			return err
+		if controllerutil.RemoveFinalizer(fresh, v1alpha1.Finalizer) {
+			if err := r.kube.Update(ctx, fresh); err != nil {
+				return err
+			}
 		}
 		*inv = *fresh
 		return nil
