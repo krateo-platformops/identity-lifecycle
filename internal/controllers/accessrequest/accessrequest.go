@@ -14,6 +14,7 @@ package accessrequest
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -369,6 +370,9 @@ type external struct {
 	// update on a first pass reloads the object (and so its status) from
 	// the apiserver; Update puts the observation back.
 	observed *accessrequestv1alpha1.AccessRequestStatus
+	// read is the status as this pass last knew the apiserver to hold it: what Observe was given, then what each write answered. A write
+	// carries what this pass changed since then, never the whole status (see persist).
+	read *accessrequestv1alpha1.AccessRequestStatus
 }
 
 // steps are the provisioning steps with this controller's clients.
@@ -417,6 +421,7 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 	if !ok {
 		return reconciler.ExternalObservation{}, errNotAccessRequest
 	}
+	e.read = cr.Status.DeepCopy()
 	if meta.WasDeleted(cr) {
 		cr.SetConditions(commonv1.Deleting())
 		// A request whose copy is in the CRM and not cleaned up yet is not released: Delete cleans the copy up first.
@@ -840,28 +845,98 @@ func (e *external) sendEmail(ctx context.Context, cr *accessrequestv1alpha1.Acce
 	return nil
 }
 
-// persist writes the status with mutate applied, at once: a step is done only
-// once its answer is in the apiserver. A conflict re-reads the request
-// (uncached) and applies this pass's status onto it.
+// persist writes the status with mutate applied, at once: a step is done only once its answer is in the apiserver.
+//
+// On a conflict the write is NOT this pass's whole status over the fresh object. Other writers own other fields of the same status: the
+// retention sweep's audit record and its cleanup of the CRM copy (status.crm.retention*, cleanupStartedBy). A copy of those that this
+// pass read earlier, put back, makes the sweep (or a deletion) repeat a cleanup it has done. What is carried over the fresh object is
+// what THIS pass changed since it last knew the stored status (e.read: what Observe was given, then what each write answered): the
+// planned changes of Observe, the conditions, and mutate, as a JSON merge patch applied to the fresh status. A field this pass did not
+// change stays as the apiserver has it. Without a conflict nothing differs: the write is the update at the resourceVersion read. Either
+// way the answer replaces cr: it is the request as the apiserver holds it, so a decision changed meanwhile shows (withdrawn). What two
+// writers both change is the later write's (the conditions are one list).
 func (e *external) persist(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest, mutate func(*accessrequestv1alpha1.AccessRequestStatus)) error {
+	base := e.read
+	if base == nil { // not observed (a caller outside a pass): what mutate changes
+		base = cr.Status.DeepCopy()
+	}
 	mutate(&cr.Status)
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		err := e.kube.Status().Update(ctx, cr)
-		if !kerrors.IsConflict(err) {
-			return err
-		}
+	was := cr.DeepCopy()
+	was.Status = *base.DeepCopy()
+	changes, err := client.MergeFrom(was).Data(cr)
+	if err != nil {
+		return fmt.Errorf("cannot work out what this pass changed in the status: %w", err)
+	}
+	err = e.kube.Status().Update(ctx, cr)
+	if err == nil {
+		e.read = cr.Status.DeepCopy()
+		return nil
+	}
+	if !kerrors.IsConflict(err) {
+		return err
+	}
+	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		fresh := &accessrequestv1alpha1.AccessRequest{}
 		if gerr := e.reader.Get(ctx, client.ObjectKeyFromObject(cr), fresh); gerr != nil {
 			return gerr
 		}
-		keep := fresh.Status.Audit // written by the retention sweep, not by this pass
-		fresh.Status = *cr.Status.DeepCopy()
-		if keep != nil {
-			fresh.Status.Audit = keep
+		merged, merr := applyMergePatch(fresh, changes)
+		if merr != nil {
+			return merr
 		}
-		*cr = *fresh
-		return err
+		if uerr := e.kube.Status().Update(ctx, merged); uerr != nil {
+			return uerr
+		}
+		*cr = *merged
+		return nil
 	})
+	if err == nil {
+		e.read = cr.Status.DeepCopy()
+	}
+	return err
+}
+
+// applyMergePatch returns obj with the JSON merge patch (RFC 7386) applied: an object member is merged, null deletes, anything else
+// (a list too) is replaced.
+func applyMergePatch(obj *accessrequestv1alpha1.AccessRequest, patch []byte) (*accessrequestv1alpha1.AccessRequest, error) {
+	raw, err := json.Marshal(obj)
+	if err != nil {
+		return nil, err
+	}
+	var doc, p map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(patch, &p); err != nil {
+		return nil, err
+	}
+	mergeInto(doc, p)
+	raw, err = json.Marshal(doc)
+	if err != nil {
+		return nil, err
+	}
+	out := &accessrequestv1alpha1.AccessRequest{}
+	if err := json.Unmarshal(raw, out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func mergeInto(dst, patch map[string]any) {
+	for k, v := range patch {
+		switch pv := v.(type) {
+		case nil:
+			delete(dst, k)
+		case map[string]any:
+			if dm, ok := dst[k].(map[string]any); ok {
+				mergeInto(dm, pv)
+			} else {
+				dst[k] = pv
+			}
+		default:
+			dst[k] = v
+		}
+	}
 }
 
 func notReady(reason commonv1.ConditionReason, msg string) commonv1.Condition {

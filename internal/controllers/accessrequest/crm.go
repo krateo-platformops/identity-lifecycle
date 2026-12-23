@@ -11,6 +11,7 @@ import (
 	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 // The CRM copy. Krateo is the source of truth; the CRM (a crm.Provider, selected by
@@ -126,6 +127,11 @@ func (e *external) syncCRM(ctx context.Context, cr *accessrequestv1alpha1.Access
 func (e *external) crmWrite(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest, step crmStep, access string, now time.Time) bool {
 	ctx, end := e.span(ctx, "accessrequest.crm")
 	defer end()
+	if why := e.crmHandedOver(ctx, cr); why != "" {
+		// Not a failure and not counted: the copy is no longer this pass's to write.
+		e.log.Info("The CRM write is not sent", "write", step, "reason", why)
+		return false
+	}
 
 	var (
 		w       crm.Write
@@ -227,6 +233,30 @@ func (e *external) crmWrite(ctx context.Context, cr *accessrequestv1alpha1.Acces
 		return false
 	}
 	return true
+}
+
+// crmHandedOver says why this pass may no longer write to the CRM copy of the request ("" when it may): from the end of the retention
+// window, and from the moment the retention cleanup has begun (or a deletion), the copy belongs to the cleanup. A write after it would
+// touch a contact the cleanup archived or erased, or (the copy) create one anew that nothing removes. The state is read again from
+// the apiserver just before the call, not taken from the pass's start. What is left is the time between this read and the call (the
+// cleanup records its start before it calls the CRM, so a cleanup that began earlier is seen here); closing that too would need a claim
+// that both sides take under the resourceVersion.
+func (e *external) crmHandedOver(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest) string {
+	if e.ret != nil && cr.Status.DecidedAt != nil && !e.now().Before(cr.Status.DecidedAt.Add(e.ret.after)) {
+		return "the request is past its retention window: its CRM copy belongs to the retention cleanup"
+	}
+	fresh := &accessrequestv1alpha1.AccessRequest{}
+	if err := e.reader.Get(ctx, client.ObjectKeyFromObject(cr), fresh); err != nil {
+		return "the request cannot be read again just before the CRM write: " + err.Error()
+	}
+	if fresh.UID != cr.UID || !fresh.DeletionTimestamp.IsZero() {
+		return "the request is being deleted: its CRM copy belongs to the cleanup that runs with the deletion"
+	}
+	if st := fresh.Status.CRM; st != nil && (st.RetentionRequestID != "" || st.RetentionIntentAt != nil || st.RetentionDoneAt != nil ||
+		st.RetentionNextAttemptAt != nil || st.RetentionFailures > 0 || st.CleanupStartedBy != "") {
+		return "the retention cleanup of the CRM copy has begun"
+	}
+	return ""
 }
 
 func backoff(failures int32) time.Duration {

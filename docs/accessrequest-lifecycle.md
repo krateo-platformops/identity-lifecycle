@@ -115,7 +115,10 @@ do (the controller treats any deletion the same way, whoever makes it):
 - leave the CRM contact as it is, if the copy is on: the contact is cleaned up by the request's decision (archived, erased or kept
   with our properties cleared, by `accessRequest.crm.hubspot.contactRemoval`), before the finalizer comes off. If the CRM does not
   answer, the request is kept (condition `CRMSynced` False, reason `CRMCleanupPending`, naming what it waits for) and retried on a
-  growing delay; it goes when the cleanup is done and recorded in the audit trail.
+  growing delay; it goes when the cleanup is done and recorded in the audit trail. From the end of the retention window, and from the
+  moment a cleanup has begun, the request's other work writes nothing more to that copy (an outcome update, or a copy not yet
+  sent): the apiserver is read again just before each CRM write, so a contact the cleanup archived or erased is not written to or
+  created anew. The two writers of the request's status do not overwrite each other: a write carries what its own pass changed.
 - keep the decision's record: afterwards the rejection or approval survives only in your
   apiserver audit log and, where it is on, HubSpot.
 
