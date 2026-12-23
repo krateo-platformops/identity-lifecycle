@@ -53,9 +53,40 @@ func (e *external) reportShared() bool {
 	return e.ul != nil && e.ul.SharedBindings == option.SharedReport
 }
 
+// windowOn is endOn for the options before an external exists.
+func windowOn(ul *option.UserLifecycleOptions) bool {
+	return ul != nil && (ul.AccessMark.Enabled || ul.Search == option.SearchEverywhere || ul.SharedBindings == option.SharedReport)
+}
+
 // endOn: some part of the end of access is switched on, so GrantsRemoved is computed.
 func (e *external) endOn() bool {
 	return e.markOn() || e.searchEverywhere() || e.reportShared()
+}
+
+// signInWindow is how long after the account was disabled a sign-in that was already in progress can still finish: authn finishes it all
+// the same and writes a binding under the platform's name at its very end, normally within seconds and at most about five minutes. For this
+// long an answer about the person's names is not settled (authn is asked at every pass), and GrantsRemoved cannot be True.
+const signInWindow = 10 * time.Minute
+
+// windowEnd is when the window of this deactivation ends: counted from the moment the account was disabled, or, until it is known, from
+// the first pass that saw the state.
+func windowEnd(cr *userlifecyclev1alpha1.UserLifecycle) (time.Time, bool) {
+	switch {
+	case cr.Status.AccountDisabledAt != nil:
+		return cr.Status.AccountDisabledAt.Add(signInWindow), true
+	case cr.Status.DeactivatedAt != nil:
+		return cr.Status.DeactivatedAt.Add(signInWindow), true
+	}
+	return time.Time{}, false
+}
+
+// inWindow: the end of access is on and the window of this deactivation is still open.
+func (e *external) inWindow(cr *userlifecyclev1alpha1.UserLifecycle) bool {
+	if !e.endOn() {
+		return false
+	}
+	end, ok := windowEnd(cr)
+	return ok && e.clock().Before(end)
 }
 
 func (e *external) secondLook() time.Duration {
@@ -380,6 +411,7 @@ type endState struct {
 	deletable  []grantRef // still there, and the controller deletes them
 	shared     []grantRef // still there, and the controller leaves them
 	pending    bool       // the second look is not due yet
+	window     bool       // a sign-in that was already in progress may still finish
 	look       time.Duration
 }
 
@@ -408,6 +440,8 @@ func decide(s endState) verdict {
 	case len(s.deletable) > 0:
 		return no(userlifecyclev1alpha1.ReasonWorking, fmt.Sprintf("%d grant(s) are still there and are being deleted: %s; the search is repeated at least %s after the last deletion",
 			len(s.deletable), refsText(s.deletable), s.look))
+	case s.window:
+		return no(userlifecyclev1alpha1.ReasonWorking, "a sign-in that was already in progress may still finish: the person's names are asked again at every pass until the window ends")
 	case s.pending:
 		return no(userlifecyclev1alpha1.ReasonWorking, fmt.Sprintf("nothing is left; the search is repeated once more, at least %s after the last change", s.look))
 	case len(s.shared) > 0:
@@ -517,7 +551,7 @@ func (e *external) observeEnd(ctx context.Context, cr *userlifecyclev1alpha1.Use
 	}
 
 	v := decide(endState{names: names, username: cr.Spec.Username, hasIdP: cr.Spec.IdentityProvider != nil, markOn: e.markOn(), everyWhere: e.searchEverywhere(),
-		unmarked: unmarked, deletable: deletable, shared: shared, pending: pending, look: e.secondLook()})
+		unmarked: unmarked, deletable: deletable, shared: shared, pending: pending, window: e.inWindow(cr), look: e.secondLook()})
 	if e.markOn() {
 		switch {
 		case len(unattributed) > 0:

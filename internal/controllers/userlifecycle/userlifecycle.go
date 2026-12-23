@@ -161,7 +161,15 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 		// A person whose bindings were just deleted is looked at again when the second look is due, not a poll later.
 		reconciler.WithPollIntervalHook(func(mg resource.Managed, poll time.Duration) time.Duration {
 			if next, ok := nextLook(deletions, mg.GetUID(), look, time.Now()); ok && next < poll {
-				return next
+				poll = next
+			}
+			// The window of a sign-in that was in progress ends without anything else happening: the object comes back by itself.
+			if cr, ok := mg.(*userlifecyclev1alpha1.UserLifecycle); ok && cr.Spec.State == userlifecyclev1alpha1.StateDeactivated && windowOn(o.UserLifecycle) {
+				if end, ok := windowEnd(cr); ok {
+					if left := time.Until(end) + time.Second; left > 0 && left < poll {
+						poll = left
+					}
+				}
 			}
 			return poll
 		}),
@@ -604,6 +612,9 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 	}
 
 	names, known := settledNames(cr, e.clock())
+	if known && e.inWindow(cr) {
+		known = false // a sign-in that was in progress may still finish: no answer from inside the window is settled
+	}
 	if known && !disabled {
 		known = false // the account is enabled again
 	}

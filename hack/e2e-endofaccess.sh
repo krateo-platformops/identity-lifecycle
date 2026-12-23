@@ -280,7 +280,7 @@ nrec() { audit_records | jq --arg act "$1" --arg u "$2" '[.[] | select(.a["krate
 
 step "5. (proof 1) Deactivate mario.rossi: every generated binding goes and stays gone"
 ul mario-rossi mario.rossi Deactivated | kubectl apply -f - >/dev/null
-waitFor 90 sh -c '[ "$(kubectl get userlifecycle mario-rossi -o jsonpath="{.status.conditions[?(@.type==\"GrantsRemoved\")].status}")" = True ]' \
+waitFor 450 sh -c '[ "$(kubectl get userlifecycle mario-rossi -o jsonpath="{.status.conditions[?(@.type==\"GrantsRemoved\")].status}")" = True ]' \
   && pass "GrantsRemoved is True" || { fail "GrantsRemoved: $(gr mario-rossi status)/$(gr mario-rossi reason): $(gr mario-rossi message)"; diagnose; }
 expect "$(gr mario-rossi reason)" "NothingLeft" "reason NothingLeft"
 expect "$(count_bindings mario.rossi)" "0" "no binding names mario any more: the 4 RoleBindings, the ClusterRoleBinding and the one made by hand are gone"
@@ -372,7 +372,7 @@ sleep 12
 expect "$(count_bindings mario.rossi)" "5" "the controller deletes none of them while mario is Active"
 sleep 5
 setstate mario-rossi Deactivated
-waitFor 90 sh -c '[ "$(kubectl get userlifecycle mario-rossi -o jsonpath="{.status.conditions[?(@.type==\"GrantsRemoved\")].status}")" = True ]' && pass "the second deactivation: GrantsRemoved is True again" || { fail "second deactivation: $(gr mario-rossi reason)"; diagnose; }
+waitFor 450 sh -c '[ "$(kubectl get userlifecycle mario-rossi -o jsonpath="{.status.conditions[?(@.type==\"GrantsRemoved\")].status}")" = True ]' && pass "the second deactivation: GrantsRemoved is True again" || { fail "second deactivation: $(gr mario-rossi reason)"; diagnose; }
 expect "$(count_bindings mario.rossi)" "0" "no binding of mario after the second deactivation"
 [ "$(kubectl get userlifecycle mario-rossi -o jsonpath='{.status.deactivatedAt}')" != "$DEACT1" ] && pass "the second deactivation has its own deactivatedAt" || fail "deactivatedAt is the first one"
 for _ in $(seq 1 20); do [ "$(nrec access.mark.set mario.rossi)" -ge 4 ] && break; sleep 2; done
@@ -381,7 +381,7 @@ expect "$(nrec access.mark.set mario.rossi)" "4" "OTLP: four access.mark.set rec
 step "8. (proof 4) A binding that names elena and a colleague"
 SHARED_RV="$(kubectl -n tenant-a get rolebinding team -o jsonpath='{.metadata.resourceVersion}')"
 ul elena-riva elena.riva Deactivated | kubectl apply -f - >/dev/null
-waitFor 90 sh -c '[ "$(kubectl get userlifecycle elena-riva -o jsonpath="{.status.conditions[?(@.type==\"GrantsRemoved\")].reason}")" = SharedBindings ]' && pass "GrantsRemoved is False, SharedBindings" || { fail "elena: $(gr elena-riva status)/$(gr elena-riva reason)"; diagnose; }
+waitFor 450 sh -c '[ "$(kubectl get userlifecycle elena-riva -o jsonpath="{.status.conditions[?(@.type==\"GrantsRemoved\")].reason}")" = SharedBindings ]' && pass "GrantsRemoved is False, SharedBindings" || { fail "elena: $(gr elena-riva status)/$(gr elena-riva reason)"; diagnose; }
 expect "$(kubectl -n tenant-a get rolebinding team -o jsonpath='{.metadata.resourceVersion}')" "$SHARED_RV" "the shared binding was not written (same resourceVersion)"
 expect "$(kubectl -n tenant-a get rolebinding team -o jsonpath='{.subjects[*].name}')" "elena.riva colleague" "both subjects are still in it"
 expect "$(kubectl auth can-i list pods -n tenant-a --as=colleague)" "yes" "the colleague keeps their access"
@@ -390,7 +390,7 @@ expect "$(count_bindings elena.riva)" "1" "the only binding left that names elen
 sleep 40
 expect "$(gr elena-riva status)" "False" "GrantsRemoved stays False while the shared binding is there (40 s later)"
 kubectl -n tenant-a patch rolebinding team --type json -p '[{"op":"remove","path":"/subjects/0"}]' >/dev/null
-waitFor 90 sh -c '[ "$(kubectl get userlifecycle elena-riva -o jsonpath="{.status.conditions[?(@.type==\"GrantsRemoved\")].status}")" = True ]' && pass "an administrator took elena out: GrantsRemoved is True" || { fail "elena after the edit: $(gr elena-riva reason)"; diagnose; }
+waitFor 450 sh -c '[ "$(kubectl get userlifecycle elena-riva -o jsonpath="{.status.conditions[?(@.type==\"GrantsRemoved\")].status}")" = True ]' && pass "an administrator took elena out: GrantsRemoved is True" || { fail "elena after the edit: $(gr elena-riva reason)"; diagnose; }
 expect "$(kubectl auth can-i list pods -n tenant-a --as=colleague)" "yes" "the colleague still has their access"
 
 step "9. (proof 2, negative control) the mark is switched off: GrantsRemoved is never True"

@@ -168,6 +168,8 @@ func newEndFx(t *testing.T, ul *option.UserLifecycleOptions, change ...func(*use
 	gw.disabled = true
 	cr := deactivated()
 	cr.Spec.IdentityResources = nil
+	over := metav1.NewTime(x.clk.Now().Add(-time.Hour))
+	cr.Status.DeactivatedAt = &over // the window of a sign-in in progress is over, unless a test says otherwise
 	for _, c := range change {
 		c(cr)
 	}
@@ -848,7 +850,11 @@ func TestNamesNeverReachTrue(t *testing.T) {
 // With authn not asked, a username that is already in authn's form is the platform's name: it can be True.
 func TestNotAskedButInThePlatformsForm(t *testing.T) {
 	f := namesFixture(t, idp.Account{Found: true, ID: "id-1", Issuer: testIssuer}, nil,
-		func(cr *userlifecyclev1alpha1.UserLifecycle) { cr.Spec.Username = onPlatform }, onPlatform)
+		func(cr *userlifecyclev1alpha1.UserLifecycle) {
+			cr.Spec.Username = onPlatform
+			over := metav1.NewTime(time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC))
+			cr.Status.DeactivatedAt = &over
+		}, onPlatform)
 	clk := &testClock{t: time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)}
 	f.e.ul, f.e.deletions, f.e.back, f.e.now = fullEnd(), &deletionClock{}, &passCounter{}, clk.Now
 	f.pass(t)
@@ -919,6 +925,7 @@ func TestDeactivatedAtAndSessionLifetime(t *testing.T) {
 			ul := fullEnd()
 			ul.SessionLifetimeSeconds = 3600
 			x := newEndFx(t, ul, func(cr *userlifecyclev1alpha1.UserLifecycle) {
+				cr.Status.DeactivatedAt = nil
 				if c.change != nil {
 					c.change(cr)
 				}
@@ -1287,5 +1294,40 @@ func TestNotAskedMarksOnlyAPlatformFormName(t *testing.T) {
 	}
 	if len(nss.Items) != 0 {
 		t.Fatalf("marked by a name that is not in the platform's form: %d namespace(s)", len(nss.Items))
+	}
+}
+
+// A sign-in that was already in progress when the account was disabled may still finish and write a binding: for ten minutes after the
+// disabling GrantsRemoved cannot be True, whatever the passes find; the pass after the window can.
+func TestNotTrueInsideTheSignInWindow(t *testing.T) {
+	x := newEndFx(t, fullEnd(), func(cr *userlifecyclev1alpha1.UserLifecycle) { cr.Status.DeactivatedAt = nil })
+	x.passes(t, 2)
+	for _, minutes := range []int{1, 2, 2, 3} {
+		x.clk.Advance(time.Minute * time.Duration(minutes))
+		x.pass(t)
+		x.wantCond(t, "False", "Working")
+		if cr, _ := x.get(t); !strings.Contains(cr.GetCondition(userlifecyclev1alpha1.TypeGrantsRemoved).Message, "sign-in") {
+			t.Fatalf("the message does not say why: %q", cr.GetCondition(userlifecyclev1alpha1.TypeGrantsRemoved).Message)
+		}
+	}
+	x.clk.Advance(5 * time.Minute) // past the window
+	x.pass(t)
+	x.wantCond(t, "True", "NothingLeft")
+}
+
+func TestWindowEnd(t *testing.T) {
+	disabled := metav1.NewTime(time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC))
+	seen := metav1.NewTime(time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC))
+	cr := &userlifecyclev1alpha1.UserLifecycle{}
+	if _, ok := windowEnd(cr); ok {
+		t.Fatal("a window without a start")
+	}
+	cr.Status.DeactivatedAt = &seen
+	if end, _ := windowEnd(cr); !end.Equal(seen.Add(signInWindow)) {
+		t.Fatalf("window from the first pass: %v", end)
+	}
+	cr.Status.AccountDisabledAt = &disabled
+	if end, _ := windowEnd(cr); !end.Equal(disabled.Add(signInWindow)) {
+		t.Fatalf("window from the disabling: %v", end)
 	}
 }

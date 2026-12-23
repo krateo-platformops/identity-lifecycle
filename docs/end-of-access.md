@@ -30,6 +30,15 @@ deleted, and `GrantsRemoved` says why.
 
 When the person is `Active` again the mark and the trigger annotation are taken off the namespaces. Rights given by hand do not come back.
 
+### The window of a sign-in in progress
+
+A sign-in that is being processed at the moment the account is disabled is finished all the same, and it writes a binding under the
+platform's name at its very end, normally within seconds and at most about five minutes later. So for ten minutes after the account was
+disabled (the moment `status.accountDisabledAt` records, or the first pass that saw the state until it is known) the person's names are
+asked again at every pass, never taken from an earlier answer, and `GrantsRemoved` stays `False` (`Working`) even when nothing is left. The
+controller comes back by itself when the window ends. A person who never signed in before has no platform name until that first sign-in
+finishes, which is the case this is for.
+
 ## Settings
 
 | value | default | meaning |
