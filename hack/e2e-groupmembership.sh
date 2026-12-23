@@ -271,7 +271,7 @@ membership_events() { # membership_events OPERATION SINCE_MS USERNAME...  (count
 now_ms() { echo $(( $(date +%s) * 1000 )); }
 
 # fixtures: users, groups; /org-a/dev and /org-b/dev share the name "dev"
-for u in il-alice il-bob il-carol il-dave il-erin il-frank il-leaver il-stays il-denied-user il-vap-user il-ctl-user il-idu il-rep il-twin1 il-twin2 il-twin3 il-gapctl il-up-id il.dot.user il-at@example.com rs.alpha rsalpha rs.beta rsbeta; do [ "$(mk_user $u)" = 201 ] || fatal "cannot create user $u"; done
+for u in il-alice il-bob il-carol il-dave il-erin il-frank il-leaver il-stays il-denied-user il-vap-user il-ctl-user il-idu il-rep il-twin1 il-twin2 il-twin3 il-gapctl il-up-id il.dot.user il-at@example.com il-at2@example.com rs.alpha rsalpha rs.beta rsbeta; do [ "$(mk_user $u)" = 201 ] || fatal "cannot create user $u"; done
 for g in org-a org-b il-flat tenants dup1 dup2; do [ "$(mk_group $g)" = 201 ] || fatal "cannot create group /$g"; done
 for g in "dev /org-a" "dev /org-b" "il-sub /tenants" "dup /dup1" "dup /dup2"; do set -- $g; [ "$(mk_group "$1" "$2")" = 201 ] || fatal "cannot create group $2/$1"; done
 [ -n "$(gid_by_path /org-a/dev)" ] && [ -n "$(gid_by_path /org-b/dev)" ] && [ "$(gid_by_path /org-a/dev)" != "$(gid_by_path /org-b/dev)" ] \
@@ -962,12 +962,14 @@ YAML
 }
 # usernames with a dot and with an @, by username with expectedUserId, up to Member and away again; the object name,
 # the label and the events must be able to hold such a name
-for pair in "dotname il.dot.user" "atname il-at@example.com"; do
+for pair in "dotname il.dot.user" "atname il-at@example.com" "atlabel il-at2@example.com"; do
   set -- $pair; GN=$1; UN=$2; UID_=$(uid_of "$UN")
   [ -n "$UID_" ] || { fail "K6. fixture $UN missing"; continue; }
   # a username with an @ cannot be a label value: it is applied WITHOUT the label and the controller sets its own bounded form
-  k6_label() { if [ "$GN" = atname ]; then sed '/identity.krateo.io\/user:/d;/^  labels:$/d'; else cat; fi; }
-  gm_path_yaml "n-$GN" $NS "$UN" /org-b/dev | k6_label | sed "s|^  group:|  expectedUserId: \"$UID_\"\n  group:|" | kc apply -f - > $W/k6.out 2>&1 && pass "K6. $UN: a membership by username with expectedUserId is admitted" || { fail "K6. $UN refused: $(cat $W/k6.out)"; continue; }
+  # atlabel: no expectedUserId and no accountId, the only link of the object to the person is the bounded label and its annotation
+  k6_id() { if [ "$GN" = atlabel ]; then cat; else sed "s|^  group:|  expectedUserId: \"$UID_\"\n  group:|"; fi; }
+  k6_label() { if [ "$GN" != dotname ]; then sed '/identity.krateo.io\/user:/d;/^  labels:$/d'; else cat; fi; }
+  gm_path_yaml "n-$GN" $NS "$UN" /org-b/dev | k6_label | k6_id | kc apply -f - > $W/k6.out 2>&1 && pass "K6. $UN: a membership by username with expectedUserId is admitted" || { fail "K6. $UN refused: $(cat $W/k6.out)"; continue; }
   until_cmd 72 5 phase_is "n-$GN" Member && in_group "$UN" /org-b/dev && pass "K6. $UN: Member, and in /org-b/dev (read from Keycloak)" || fail "K6. $UN: $(gm_phase n-$GN): $(gm_field n-$GN '.status.conditions[?(@.type=="Ready")].message')"
   expect "$(gm_field n-$GN .status.userId)" "$UID_" "K6. $UN: status.userId is its id"
   expect "$(gm_field n-$GN .status.username)" "$UN" "K6. $UN: status.username holds the name"
@@ -975,9 +977,9 @@ for pair in "dotname il.dot.user" "atname il-at@example.com"; do
   echo "K6. $UN: label=$(gm_label n-$GN) annotation=$(kc -n $NS get $GM n-$GN -o jsonpath='{.metadata.annotations.identity\.krateo\.io/username}')"
   [ -n "$(gm_label n-$GN)" ] && pass "K6. $UN: the user label is set (a form the label can hold)" || fail "K6. $UN: no user label"
   kc -n $NS get events --field-selector involvedObject.name=n-$GN -o json | jq -r '.items[] | .reason + ": " + .message' | head -5
-  if [ "$GN" = atname ]; then
-    # the leaver finds this object all the same (by its bounded label form, and by the id it declares)
-    ul_deactivate k6-at "$UN"
+  if [ "$GN" != dotname ]; then
+    # the leaver finds this object all the same: atname by the id it declares and by its bounded label form; atlabel by the bounded label form alone
+    ul_deactivate "k6-$GN" "$UN"
     until_cmd 120 5 gm_gone "n-$GN" && pass "K6. $UN: a UserLifecycle that deactivates the person deletes this membership" || fail "K6. n-$GN remains after the person left"
   else
     kc -n $NS delete $GM "n-$GN" --wait=false >/dev/null; until_cmd 120 5 gm_gone "n-$GN" && pass "K6. $UN: deleted" || fail "K6. n-$GN stuck"
