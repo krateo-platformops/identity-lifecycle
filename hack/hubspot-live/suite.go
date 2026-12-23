@@ -1,0 +1,722 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm/hubspot"
+)
+
+type row struct{ section, name, status, text string }
+
+type report struct{ rows []row }
+
+func (r *report) add(sec, name, status, text string) {
+	r.rows = append(r.rows, row{sec, name, status, text})
+}
+func (r *report) ok(sec, name, text string)   { r.add(sec, name, "OK", text) }
+func (r *report) fail(sec, name, text string) { r.add(sec, name, "FAIL", text) }
+func (r *report) info(sec, name, text string) { r.add(sec, name, "INFO", text) }
+func (r *report) failed() bool {
+	for _, x := range r.rows {
+		if x.status == "FAIL" {
+			return true
+		}
+	}
+	return false
+}
+
+// check is ok or fail by the condition.
+func (r *report) check(sec, name string, cond bool, text string) {
+	if cond {
+		r.ok(sec, name, text)
+	} else {
+		r.fail(sec, name, text)
+	}
+}
+
+type suite struct {
+	admin, ctrl *api
+	acc         account
+	domain      string
+	forms       string
+	apiBase     string
+	run         string
+	rep         *report
+	tokenFile   string
+	ctrlTok     string
+
+	seq     int
+	emails  []string // every address used: the clean-up erases what is left under them
+	ids     []string // contacts known by id only
+	formIDs []string // forms created (ids)
+	props   []string // properties created (names)
+
+	typeID                          int64
+	formExplicit, formNone, formLeg string
+	cfg                             hubspot.Config
+	gw                              *hubspot.Client
+	provArchive, provErase          crm.Provider
+	existA, existE                  string
+	erasedEmail, erasedID           string
+}
+
+func (s *suite) newEmail(label string) string {
+	s.seq++
+	e := fmt.Sprintf("krateo-live-%s-%s-%d@%s", s.run, label, s.seq, s.domain)
+	s.emails = append(s.emails, e)
+	return e
+}
+
+func (s *suite) token() string {
+	b, _ := os.ReadFile(s.tokenFile)
+	return strings.TrimSpace(string(b))
+}
+
+func jsonOf(b []byte) map[string]any {
+	var m map[string]any
+	_ = json.Unmarshal(b, &m)
+	return m
+}
+
+func str(m map[string]any, k string) string {
+	if v, ok := m[k]; ok && v != nil {
+		return fmt.Sprint(v)
+	}
+	return ""
+}
+
+// ---- set-up ----------------------------------------------------------------------------------------------------------
+
+func (s *suite) setup(ctx context.Context) error {
+	const sec = "set-up"
+	// A contact under the reserved domain: does HubSpot take the address at all?
+	s.existA = s.newEmail("exista")
+	if err := s.createContact(ctx, s.existA); err != nil {
+		return fmt.Errorf("HubSpot refused an address under the reserved domain %s (%v); no real address is used instead", s.domain, err)
+	}
+	s.rep.ok(sec, "reserved domain", "HubSpot accepts a contact under "+s.domain)
+	s.existE = s.newEmail("existe")
+	if err := s.createContact(ctx, s.existE); err != nil {
+		return err
+	}
+	// The properties the controller writes.
+	for _, p := range []struct{ name, typ, field string }{
+		{hubspot.PropertyAccess, "string", "text"}, {hubspot.PropertyUsername, "string", "text"},
+		{hubspot.PropertyUseCase, "string", "text"}, {hubspot.PropertyDecidedAt, "datetime", "date"},
+	} {
+		st, b, err := s.admin.do(ctx, "POST", "/crm/v3/properties/contacts", map[string]any{
+			"name": p.name, "label": p.name, "type": p.typ, "fieldType": p.field, "groupName": "contactinformation"})
+		switch {
+		case err != nil:
+			return err
+		case st == 201 || st == 200:
+			s.props = append(s.props, p.name)
+			s.rep.ok(sec, "property "+p.name, "created")
+		case st == 409:
+			s.rep.info(sec, "property "+p.name, "existed already: kept at the end")
+		default:
+			return fmt.Errorf("property %s: status %d %s", p.name, st, errText(b))
+		}
+	}
+	// The newsletter subscription type: one that exists (a type cannot be created by the API; EXPECTED).
+	if id := os.Getenv("HUBSPOT_SUBSCRIPTION_TYPE_ID"); id != "" {
+		n, err := strconv.ParseInt(id, 10, 64)
+		if err != nil {
+			return errors.New("HUBSPOT_SUBSCRIPTION_TYPE_ID is not a number")
+		}
+		s.typeID = n
+	} else {
+		st, b, err := s.admin.do(ctx, "GET", "/communication-preferences/v3/definitions", nil)
+		if err != nil || st != 200 {
+			return fmt.Errorf("the subscription types could not be read: status %d %s", st, errText(b))
+		}
+		var d struct {
+			Defs []struct {
+				ID     int64  `json:"id"`
+				Name   string `json:"name"`
+				Active bool   `json:"active"`
+			} `json:"subscriptionDefinitions"`
+		}
+		_ = json.Unmarshal(b, &d)
+		for _, x := range d.Defs {
+			if x.Active && !strings.EqualFold(x.Name, "One to One") {
+				s.typeID = x.ID
+				break
+			}
+		}
+		if s.typeID == 0 {
+			return errors.New("the account has no usable subscription type (set HUBSPOT_SUBSCRIPTION_TYPE_ID)")
+		}
+	}
+	s.rep.info(sec, "subscription type", "a type of the account is used as the newsletter (id withheld from the report)")
+	// The forms.
+	var err error
+	if s.formExplicit, err = s.createForm(ctx, "explicit", map[string]any{
+		"type": "explicit_consent_to_process", "privacyText": "Test notice.", "consentToProcessText": "I agree to the processing of my data.",
+		"consentToProcessCheckboxLabel": "I agree", "communicationConsentText": "Newsletter.",
+		"communicationsCheckboxes": []map[string]any{{"subscriptionTypeId": s.typeID, "label": "Newsletter", "required": false}},
+	}); err != nil {
+		return err
+	}
+	if s.formNone, err = s.createForm(ctx, "none", map[string]any{"type": "none"}); err != nil {
+		return err
+	}
+	if s.formLeg, err = s.createForm(ctx, "legit", map[string]any{
+		"type": "legitimate_interest", "lawfulBasis": "lead", "privacyText": "Test notice.", "subscriptionTypeIds": []int64{s.typeID},
+	}); err != nil {
+		return err
+	}
+	s.ctrlTok = s.token()
+	s.cfg = hubspot.Config{
+		PortalID: strconv.FormatInt(s.acc.PortalID, 10), FormGUID: s.formExplicit, FormsBaseURL: s.forms, APIBaseURL: s.apiBase,
+		ProcessingConsentText: "I agree to the processing of my data.", NewsletterSubscriptionTypeID: s.typeID,
+		NewsletterConsentText: "Newsletter.", PageURI: "https://example.com/request-access", PageName: "Request access",
+		ContactRemoval: hubspot.RemovalArchive,
+	}
+	s.gw = hubspot.New(s.cfg)
+	s.provArchive = hubspot.NewProviderOn(s.gw, s.cfg, s.tokenFile)
+	ecfg := s.cfg
+	ecfg.ContactRemoval = hubspot.RemovalErase
+	s.provErase = hubspot.NewProviderOn(hubspot.New(ecfg), ecfg, s.tokenFile)
+	return nil
+}
+
+func (s *suite) createContact(ctx context.Context, email string) error {
+	st, b, err := s.admin.do(ctx, "POST", "/crm/v3/objects/contacts", map[string]any{"properties": map[string]string{"email": email, "firstname": "Live", "lastname": "Existing"}})
+	if err != nil {
+		return err
+	}
+	if st != 201 && st != 200 {
+		return fmt.Errorf("status %d %s", st, errText(b))
+	}
+	return nil
+}
+
+func (s *suite) createForm(ctx context.Context, kind string, legal map[string]any) (string, error) {
+	field := func(name, label, typ string, req bool) map[string]any {
+		return map[string]any{"objectTypeId": "0-1", "name": name, "label": label, "required": req, "hidden": false, "fieldType": typ}
+	}
+	body := map[string]any{
+		"formType": "hubspot", "name": "krateo-live-" + s.run + "-" + kind,
+		"configuration": map[string]any{
+			"language": "en", "createNewContactForNewEmail": true, "editable": true, "archivable": true, "recaptchaEnabled": false,
+			"notifyContactOwner": false, "notifyRecipients": []string{}, "lifecycleStage": "subscriber", "cloneable": true,
+			"postSubmitAction": map[string]any{"type": "thank_you", "value": "Thank you."},
+		},
+		"displayOptions": map[string]any{"renderRawHtml": false, "theme": "default_style", "submitButtonText": "Send"},
+		"fieldGroups": []map[string]any{{"groupType": "default_group", "richTextType": "text", "fields": []map[string]any{
+			field("email", "Email", "email", true), field("firstname", "First name", "single_line_text", false),
+			field("lastname", "Last name", "single_line_text", false), field("company", "Company", "single_line_text", false),
+			field("country", "Country", "single_line_text", false), field(hubspot.PropertyUseCase, "Use case", "single_line_text", false),
+		}}},
+		"legalConsentOptions": legal,
+	}
+	st, b, err := s.admin.do(ctx, "POST", "/marketing/v3/forms", body)
+	if err != nil {
+		return "", err
+	}
+	if st != 201 && st != 200 {
+		return "", fmt.Errorf("form %s: status %d %s", kind, st, errText(b))
+	}
+	id := str(jsonOf(b), "id")
+	if id == "" {
+		return "", fmt.Errorf("form %s: no id in the answer", kind)
+	}
+	s.formIDs = append(s.formIDs, id)
+	s.rep.ok("set-up", "form "+kind, "created by the API (legalConsentOptions type "+str(legal, "type")+")")
+	return id, nil
+}
+
+// ---- read-backs --------------------------------------------------------------------------------------------------------
+
+// waitContact polls for the contact by address: a form submission is processed asynchronously.
+func (s *suite) waitContact(ctx context.Context, email string, d time.Duration) *hubspot.Contact {
+	deadline := time.Now().Add(d)
+	for {
+		ct, _, err := s.gw.FindContact(ctx, s.ctrlTok, hubspot.ContactRef{Email: email})
+		if err == nil && ct != nil {
+			return ct
+		}
+		if time.Now().After(deadline) || ctx.Err() != nil {
+			return nil
+		}
+		time.Sleep(3 * time.Second)
+	}
+}
+
+func (s *suite) contactProps(ctx context.Context, id string, names ...string) (map[string]string, int) {
+	st, b, err := s.admin.do(ctx, "GET", "/crm/v3/objects/contacts/"+url.PathEscape(id)+"?properties="+strings.Join(names, ","), nil)
+	if err != nil || st != 200 {
+		return nil, st
+	}
+	out := map[string]string{}
+	if p, ok := jsonOf(b)["properties"].(map[string]any); ok {
+		for k, v := range p {
+			if v != nil {
+				out[k] = fmt.Sprint(v)
+			}
+		}
+	}
+	return out, st
+}
+
+func (s *suite) found(ctx context.Context, email string) (*hubspot.Contact, error) {
+	ct, _, err := s.gw.FindContact(ctx, s.ctrlTok, hubspot.ContactRef{Email: email})
+	return ct, err
+}
+
+func (s *suite) subscribed(ctx context.Context, email string) (bool, error) {
+	ok, _, err := s.gw.Subscribed(ctx, s.ctrlTok, email, s.typeID)
+	return ok, err
+}
+
+func (s *suite) waitSubscribed(ctx context.Context, email string, want bool, d time.Duration) (bool, error) {
+	deadline := time.Now().Add(d)
+	for {
+		got, err := s.subscribed(ctx, email)
+		if err == nil && got == want {
+			return got, nil
+		}
+		if time.Now().After(deadline) || ctx.Err() != nil {
+			return got, err
+		}
+		time.Sleep(3 * time.Second)
+	}
+}
+
+// ---- scenarios -----------------------------------------------------------------------------------------------------------
+
+func (s *suite) created(ctx context.Context, sec, name string, p crm.Provider, label string, newsletter bool) (string, *hubspot.Contact, time.Time, bool) {
+	email := s.newEmail(label)
+	at, err := s.copyRequest(ctx, p, email, label, newsletter)
+	if err != nil {
+		s.rep.fail(sec, name+": copy", "the form submission failed: "+err.Error())
+		return email, nil, at, false
+	}
+	ct := s.waitContact(ctx, email, 120*time.Second)
+	if ct == nil {
+		s.rep.fail(sec, name+": copy", "the form submission was accepted but no contact appeared within 120 s")
+		return email, nil, at, false
+	}
+	s.rep.info(sec, name+": copy", fmt.Sprintf("accepted; the contact appeared, createdate minus the controller's copy time: %s (the cleanup judges 'created by this request' by this)", ct.CreatedAt.Sub(at).Round(time.Millisecond)))
+	return email, ct, at, true
+}
+
+func (s *suite) scenarioArchive(ctx context.Context) {
+	const sec = "archive"
+	email, ct, at, ok := s.created(ctx, sec, "a new person", s.provArchive, "arch", false)
+	if !ok {
+		return
+	}
+	if err := s.outcomeOf(ctx, s.provArchive, email, "arch"); err != nil {
+		s.rep.fail(sec, "outcome", err.Error())
+	}
+	res, err := s.cleanupOf(ctx, s.provArchive, email, at)
+	s.rep.check(sec, "cleanup of a contact this request created", err == nil && res == crm.ResultArchived, fmt.Sprintf("result %q, error %v", res, errOrNil(err)))
+	after, ferr := s.found(ctx, email)
+	s.rep.check(sec, "after the archive HubSpot finds no contact by address", ferr == nil && after == nil, "the contact is archived (restorable in HubSpot for 90 days, EXPECTED, not tested)")
+	res2, err2 := s.cleanupOf(ctx, s.provArchive, email, at)
+	s.rep.check(sec, "a second cleanup of the same request", err2 == nil && res2 == crm.ResultNotFound, fmt.Sprintf("result %q (the controller then reports removedearlier when an intent was accepted before)", res2))
+	s.ids = append(s.ids, ct.ID)
+	// MEASURED: what the erase endpoint answers for an id that is archived.
+	st, b, err := s.admin.do(ctx, "POST", hubspot.ErasePath, map[string]string{"objectId": ct.ID})
+	s.rep.info(sec, "erase of an ARCHIVED contact, by id", fmt.Sprintf("status %d %s %v", st, errText(b), errOrNil(err)))
+}
+
+func (s *suite) scenarioErase(ctx context.Context) {
+	const sec = "erase"
+	email, ct, at, ok := s.created(ctx, sec, "a new person", s.provErase, "erase", false)
+	if !ok {
+		return
+	}
+	if err := s.outcomeOf(ctx, s.provErase, email, "erase"); err != nil {
+		s.rep.fail(sec, "outcome", err.Error())
+	}
+	res, err := s.cleanupOf(ctx, s.provErase, email, at)
+	s.rep.check(sec, "cleanup of a contact this request created", err == nil && res == crm.ResultErased, fmt.Sprintf("result %q, error %v", res, errOrNil(err)))
+	s.erasedEmail, s.erasedID = email, ct.ID
+	var after *hubspot.Contact
+	deadline := time.Now().Add(90 * time.Second)
+	for {
+		after, _ = s.found(ctx, email)
+		if after == nil || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(5 * time.Second)
+	}
+	s.rep.info(sec, "after the erase, by address", fmt.Sprintf("contact found: %v (HubSpot may take up to 30 days to complete an erase: READ in its knowledge base, not measured here)", after != nil))
+	byID, _, _ := s.gw.FindContact(ctx, s.ctrlTok, hubspot.ContactRef{ID: ct.ID})
+	s.rep.info(sec, "after the erase, by object id", fmt.Sprintf("contact found: %v", byID != nil))
+	// MEASURED: a second erase of the same id and of an id that never existed. Never by address.
+	st, b, err := s.admin.do(ctx, "POST", hubspot.ErasePath, map[string]string{"objectId": ct.ID})
+	s.rep.info(sec, "second erase of the same id", fmt.Sprintf("status %d %s %v", st, errText(b), errOrNil(err)))
+	st, b, err = s.admin.do(ctx, "POST", hubspot.ErasePath, map[string]string{"objectId": "9" + ct.ID})
+	s.rep.info(sec, "erase of an id that does not exist", fmt.Sprintf("status %d %s %v", st, errText(b), errOrNil(err)))
+	res2, err2 := s.cleanupOf(ctx, s.provErase, email, at)
+	s.rep.info(sec, "the controller's cleanup run again for the same request", fmt.Sprintf("result %q, error %v", res2, errOrNil(err2)))
+}
+
+func (s *suite) scenarioExisting(ctx context.Context) {
+	const sec = "existing contact"
+	for _, m := range []struct {
+		mode  string
+		prov  crm.Provider
+		email string
+	}{{"archive", s.provArchive, s.existA}, {"erase", s.provErase, s.existE}} {
+		name := m.mode + ": a contact that existed before"
+		time.Sleep(3 * time.Second)
+		at, err := s.copyRequest(ctx, m.prov, m.email, "exist"+m.mode, false)
+		if err != nil {
+			s.rep.fail(sec, name, "copy: "+err.Error())
+			continue
+		}
+		ct := s.waitContact(ctx, m.email, 60*time.Second)
+		if ct == nil {
+			s.rep.fail(sec, name, "the contact is not found")
+			continue
+		}
+		if err := s.outcomeOf(ctx, m.prov, m.email, "exist"+m.mode); err != nil {
+			s.rep.fail(sec, name, "outcome: "+err.Error())
+			continue
+		}
+		before, _ := s.contactProps(ctx, ct.ID, hubspot.PropertyAccess)
+		res, err := s.cleanupOf(ctx, m.prov, m.email, at)
+		s.rep.check(sec, name+": result", err == nil && res == crm.ResultCleared, fmt.Sprintf("result %q, error %v; createdate is %s before the copy", res, errOrNil(err), at.Sub(ct.CreatedAt).Round(time.Second)))
+		again, _ := s.found(ctx, m.email)
+		props, _ := s.contactProps(ctx, ct.ID, hubspot.PropertyAccess, hubspot.PropertyUsername, hubspot.PropertyUseCase)
+		s.rep.check(sec, name+": it stays and our properties are empty", again != nil && props[hubspot.PropertyAccess] == "" && props[hubspot.PropertyUsername] == "" && before[hubspot.PropertyAccess] != "",
+			fmt.Sprintf("contact still there: %v; %s before: %q, after: %q", again != nil, hubspot.PropertyAccess, before[hubspot.PropertyAccess], props[hubspot.PropertyAccess]))
+	}
+}
+
+func (s *suite) scenarioSubscriber(ctx context.Context) {
+	const sec = "newsletter subscriber"
+	for _, m := range []struct {
+		mode string
+		prov crm.Provider
+		want string
+	}{{"archive", s.provArchive, crm.ResultArchived}, {"erase", s.provErase, crm.ResultErased}} {
+		name := m.mode + ": a subscriber"
+		email, ct, at, ok := s.created(ctx, sec, name, m.prov, "sub"+m.mode, true)
+		if !ok {
+			continue
+		}
+		got, err := s.waitSubscribed(ctx, email, true, 90*time.Second)
+		st, _, _ := s.ctrl.do(ctx, "GET", "/communication-preferences/v3/status/email/"+url.PathEscape(email), nil)
+		s.rep.check(sec, name+": the controller's subscription check sees the subscription", err == nil && got,
+			fmt.Sprintf("Subscribed() = %v, error %v; the v3 status endpoint answers %d. If this fails, the check would let a subscriber's contact be removed in real life", got, errOrNil(err), st))
+		if !got {
+			continue
+		}
+		res, err := s.cleanupOf(ctx, m.prov, email, at)
+		again, _ := s.found(ctx, email)
+		s.rep.check(sec, name+": kept and cleared", err == nil && res == crm.ResultCleared && again != nil, fmt.Sprintf("result %q, contact still there: %v, error %v", res, again != nil, errOrNil(err)))
+		un := s.unsubscribe(ctx, email)
+		s.rep.info(sec, name+": unsubscribe by API", un)
+		still, _ := s.waitSubscribed(ctx, email, false, 90*time.Second)
+		if still {
+			s.rep.info(sec, name+": after the unsubscribe", "still subscribed: the unsubscribe did not take; the second cleanup is skipped")
+			continue
+		}
+		res, err = s.cleanupOf(ctx, m.prov, email, at)
+		s.rep.check(sec, name+": once unsubscribed, the cleanup removes it", err == nil && res == m.want, fmt.Sprintf("result %q (want %q), error %v", res, m.want, errOrNil(err)))
+		_ = ct
+	}
+}
+
+// unsubscribe tries the v3 endpoint and then the dated one; it reports what each answered.
+func (s *suite) unsubscribe(ctx context.Context, email string) string {
+	st, b, _ := s.admin.do(ctx, "POST", "/communication-preferences/v3/unsubscribe", map[string]any{
+		"emailAddress": email, "subscriptionId": s.typeID, "legalBasis": "LEGITIMATE_INTEREST_OTHER", "legalBasisExplanation": "live test"})
+	if st >= 200 && st < 300 {
+		return fmt.Sprintf("v3 unsubscribe answered %d", st)
+	}
+	out := fmt.Sprintf("v3 unsubscribe answered %d %s; ", st, errText(b))
+	st, b, _ = s.admin.do(ctx, "POST", "/communication-preferences/2026-09/statuses/"+url.PathEscape(email), map[string]any{
+		"channel": "EMAIL", "subscriptionId": s.typeID, "statusState": "UNSUBSCRIBED", "legalBasis": "LEGITIMATE_INTEREST_OTHER", "legalBasisExplanation": "live test"})
+	return out + fmt.Sprintf("2026-09 status update answered %d %s", st, errText(b))
+}
+
+func (s *suite) scenarioComeBack(ctx context.Context) {
+	const sec = "an erased person requests again"
+	if s.erasedEmail == "" {
+		s.rep.info(sec, "skipped", "no erased person from the erase scenario")
+		return
+	}
+	at, err := s.copyRequest(ctx, s.provErase, s.erasedEmail, "back", false)
+	s.rep.check(sec, "the form takes the same address again", err == nil, fmt.Sprintf("error %v", errOrNil(err)))
+	if err != nil {
+		return
+	}
+	ct := s.waitContact(ctx, s.erasedEmail, 120*time.Second)
+	if ct == nil {
+		s.rep.info(sec, "the contact", "no contact appeared within 120 s (HubSpot may keep the erased address blocked or take time)")
+		return
+	}
+	s.rep.check(sec, "it is a new contact without history", ct.ID != s.erasedID, fmt.Sprintf("same object id as before: %v; createdate minus copy time %s", ct.ID == s.erasedID, ct.CreatedAt.Sub(at).Round(time.Millisecond)))
+	res, err := s.cleanupOf(ctx, s.provErase, s.erasedEmail, at)
+	s.rep.info(sec, "its cleanup", fmt.Sprintf("result %q, error %v", res, errOrNil(err)))
+}
+
+func errOrNil(err error) any {
+	if err == nil {
+		return "none"
+	}
+	return err.Error()
+}
+
+// ---- the legal-basis matrix --------------------------------------------------------------------------------------------
+
+type variant struct {
+	name  string
+	ticks []bool
+	body  func(typeID int64, tick bool) map[string]any
+}
+
+func (s *suite) scenarioLegalMatrix(ctx context.Context) {
+	const sec = "legal basis"
+	text := "Test notice."
+	vars := []variant{
+		{"a: no legalConsentOptions", []bool{false}, func(int64, bool) map[string]any { return nil }},
+		{"b1: consent{consentToProcess false, newsletter answer}", []bool{false, true}, func(id int64, t bool) map[string]any {
+			return map[string]any{"consent": map[string]any{"consentToProcess": false, "text": text, "communications": []map[string]any{{"value": t, "subscriptionTypeId": id, "text": "Newsletter."}}}}
+		}},
+		{"b2: consent{consentToProcess true, newsletter answer}", []bool{false, true}, func(id int64, t bool) map[string]any {
+			return map[string]any{"consent": map[string]any{"consentToProcess": true, "text": text, "communications": []map[string]any{{"value": t, "subscriptionTypeId": id, "text": "Newsletter."}}}}
+		}},
+		{"c1: legitimateInterest alone", []bool{false}, func(id int64, _ bool) map[string]any {
+			return map[string]any{"legitimateInterest": map[string]any{"value": true, "subscriptionTypeId": id, "legalBasis": "LEAD", "text": text}}
+		}},
+		{"c2: legitimateInterest + newsletter consent", []bool{false, true}, func(id int64, t bool) map[string]any {
+			return map[string]any{
+				"legitimateInterest": map[string]any{"value": true, "subscriptionTypeId": id, "legalBasis": "LEAD", "text": text},
+				"consent":            map[string]any{"consentToProcess": false, "text": text, "communications": []map[string]any{{"value": t, "subscriptionTypeId": id, "text": "Newsletter."}}},
+			}
+		}},
+	}
+	for _, f := range []struct{ kind, guid string }{{"form none", s.formNone}, {"form explicit", s.formExplicit}, {"form legitimate_interest", s.formLeg}} {
+		for _, v := range vars {
+			for _, tick := range v.ticks {
+				s.matrixCell(ctx, sec, f.kind, f.guid, v, tick)
+			}
+		}
+	}
+}
+
+func (s *suite) matrixCell(ctx context.Context, sec, formKind, guid string, v variant, tick bool) {
+	email := s.newEmail("lg")
+	name := fmt.Sprintf("%s | %s | newsletter ticked=%v", formKind, v.name, tick)
+	body := map[string]any{
+		"submittedAt": strconv.FormatInt(time.Now().UnixMilli(), 10),
+		"fields": []map[string]string{
+			{"objectTypeId": "0-1", "name": "email", "value": email}, {"objectTypeId": "0-1", "name": "firstname", "value": "Live"},
+			{"objectTypeId": "0-1", "name": "lastname", "value": "Matrix"},
+		},
+	}
+	if lc := v.body(s.typeID, tick); lc != nil {
+		body["legalConsentOptions"] = lc
+	}
+	st, rb := s.rawSubmit(ctx, guid, body)
+	if st != 200 {
+		s.rep.info(sec, name, fmt.Sprintf("form refused the submission: status %d %s", st, errText(rb)))
+		return
+	}
+	ct := s.waitContact(ctx, email, 60*time.Second)
+	if ct == nil {
+		s.rep.info(sec, name, "accepted (200) but no contact appeared within 60 s")
+		return
+	}
+	time.Sleep(8 * time.Second) // the subscription status is written a little after the contact
+	v3, v26 := s.statusCells(ctx, email)
+	subs, _ := s.subscribed(ctx, email)
+	props, _ := s.contactProps(ctx, ct.ID, "hs_legal_basis")
+	line := fmt.Sprintf("accepted (200) | v3 status: %s | 2026-09 status: %s | hs_legal_basis: %q | Subscribed() counts it: %v", v3, v26, props["hs_legal_basis"], subs)
+	if subs && !tick {
+		s.rep.fail(sec, name, line+" | VIOLATES THE RULE: a subscription without a tick, this way is out")
+		return
+	}
+	s.rep.info(sec, name, line)
+}
+
+func (s *suite) rawSubmit(ctx context.Context, guid string, body map[string]any) (int, []byte) {
+	b, _ := json.Marshal(body)
+	u := fmt.Sprintf("%s/submissions/v3/integration/submit/%d/%s", strings.TrimSuffix(s.forms, "/"), s.acc.PortalID, guid)
+	req, err := http.NewRequestWithContext(ctx, "POST", u, strings.NewReader(string(b)))
+	if err != nil {
+		return 0, nil
+	}
+	req.Header.Set("Content-Type", "application/json")
+	res, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
+	if err != nil {
+		return 0, nil
+	}
+	defer res.Body.Close()
+	out, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	return res.StatusCode, out
+}
+
+// statusCells reads the newsletter's subscription status of the address from both subscription APIs.
+func (s *suite) statusCells(ctx context.Context, email string) (v3, v26 string) {
+	v3, v26 = "none", "none"
+	st, b, _ := s.ctrl.do(ctx, "GET", "/communication-preferences/v3/status/email/"+url.PathEscape(email), nil)
+	if st != 200 {
+		v3 = fmt.Sprintf("HTTP %d", st)
+	} else {
+		var d struct {
+			S []map[string]any `json:"subscriptionStatuses"`
+		}
+		_ = json.Unmarshal(b, &d)
+		for _, x := range d.S {
+			if str(x, "id") == strconv.FormatInt(s.typeID, 10) {
+				v3 = str(x, "status") + " basis=" + str(x, "legalBasis")
+			}
+		}
+	}
+	st, b, _ = s.ctrl.do(ctx, "GET", "/communication-preferences/2026-09/statuses/"+url.PathEscape(email)+"?channel=EMAIL", nil)
+	if st != 200 {
+		return v3, fmt.Sprintf("HTTP %d", st)
+	}
+	var d struct {
+		R []map[string]any `json:"results"`
+	}
+	_ = json.Unmarshal(b, &d)
+	for _, x := range d.R {
+		if str(x, "subscriptionId") == strconv.FormatInt(s.typeID, 10) {
+			v26 = str(x, "status") + " basis=" + str(x, "legalBasis")
+		}
+	}
+	return v3, v26
+}
+
+// ---- the rights the token really needs -----------------------------------------------------------------------------------
+
+func (s *suite) scenarioRights(ctx context.Context) {
+	const sec = "rights of the controller's token"
+	mk := func(label string) (string, string) {
+		e := s.newEmail(label)
+		if err := s.createContact(ctx, e); err != nil {
+			return e, ""
+		}
+		ct, _ := s.found(ctx, e)
+		if ct == nil {
+			return e, ""
+		}
+		return e, ct.ID
+	}
+	e1, id1 := mk("rt1")
+	_, id2 := mk("rt2")
+	if id1 == "" || id2 == "" {
+		s.rep.info(sec, "probe", "the throw-away contacts could not be made")
+		return
+	}
+	s.ids = append(s.ids, id1) // archived by the probe below: erased at the end
+	probe := func(name, method, path string, body any) {
+		st, b, err := s.ctrl.do(ctx, method, path, body)
+		if err != nil {
+			s.rep.info(sec, name, "transport error")
+			return
+		}
+		txt := fmt.Sprintf("status %d", st)
+		if st == 403 {
+			txt += " " + errText(b)
+			if m := missingScopes(b); len(m) > 0 {
+				txt += " missing: " + strings.Join(m, ", ")
+			}
+		}
+		s.rep.info(sec, name, txt)
+	}
+	probe("find a contact by address", "GET", "/crm/v3/objects/contacts/"+url.PathEscape(e1)+"?idProperty=email&properties=createdate", nil)
+	probe("update a contact's properties", "PATCH", "/crm/v3/objects/contacts/"+id1, map[string]any{"properties": map[string]string{hubspot.PropertyUseCase: ""}})
+	probe("read the subscription status (v3, as the controller does)", "GET", "/communication-preferences/v3/status/email/"+url.PathEscape(e1), nil)
+	probe("read the subscription status (2026-09)", "GET", "/communication-preferences/2026-09/statuses/"+url.PathEscape(e1)+"?channel=EMAIL", nil)
+	probe("archive a contact", "DELETE", "/crm/v3/objects/contacts/"+id1, nil)
+	probe("erase a contact by object id", "POST", hubspot.ErasePath, map[string]string{"objectId": id2})
+	s.rep.info(sec, "the form submission", "needs no token (the Forms API submit endpoint takes none)")
+}
+
+// ---- clean-up and output -------------------------------------------------------------------------------------------------
+
+func (s *suite) cleanup(ctx context.Context) {
+	const sec = "clean-up"
+	erased, left := 0, 0
+	// The administrator's token does the clean-up, with the controller's own client code (erase by object id).
+	adm := s.admin.token
+	gw := hubspot.New(hubspot.Config{APIBaseURL: s.apiBase})
+	for _, id := range s.ids {
+		if _, err := gw.EraseContact(ctx, adm, id); err != nil {
+			left++
+		} else {
+			erased++
+		}
+	}
+	for _, e := range s.emails {
+		ct, _, err := gw.FindContact(ctx, adm, hubspot.ContactRef{Email: e})
+		if err != nil {
+			left++
+			continue
+		}
+		if ct == nil {
+			continue
+		}
+		if _, err := gw.EraseContact(ctx, adm, ct.ID); err != nil {
+			left++
+			continue
+		}
+		erased++
+	}
+	s.rep.info(sec, "contacts", fmt.Sprintf("%d erased, %d could not be removed", erased, left))
+	for _, id := range s.formIDs {
+		st, _, _ := s.admin.do(ctx, "DELETE", "/marketing/v3/forms/"+id, nil)
+		s.rep.info(sec, "form", fmt.Sprintf("archived, status %d (HubSpot deletes an archived form after 3 months)", st))
+	}
+	for _, p := range s.props {
+		st, _, _ := s.admin.do(ctx, "DELETE", "/crm/v3/properties/contacts/"+p, nil)
+		s.rep.info(sec, "property "+p, fmt.Sprintf("deleted, status %d", st))
+	}
+}
+
+func (s *suite) reportOut() {
+	var sb strings.Builder
+	sb.WriteString("## hubspot-live: what HubSpot answered\n\n")
+	fmt.Fprintf(&sb, "Account: developer test account (portal %d). Every line is MEASURED against it unless it says otherwise.\n\n", s.acc.PortalID)
+	sb.WriteString("| section | check | result | detail |\n|---|---|---|---|\n")
+	for _, r := range s.rep.rows {
+		fmt.Fprintf(&sb, "| %s | %s | %s | %s |\n", r.section, strings.ReplaceAll(r.name, "|", "/"), r.status, strings.ReplaceAll(r.text, "|", "/"))
+	}
+	sb.WriteString("\n### Endpoints the set-up and read-backs used (administrator token)\n\n")
+	for _, u := range s.admin.rights() {
+		fmt.Fprintf(&sb, "- %s: %s", u.Endpoint, statusText(u.Statuses))
+		if len(u.Missing) > 0 {
+			fmt.Fprintf(&sb, " (missing scopes named: %s)", strings.Join(u.Missing, ", "))
+		}
+		sb.WriteString("\n")
+	}
+	if s.ctrl != s.admin {
+		sb.WriteString("\n### Endpoints the controller token used\n\n")
+		for _, u := range s.ctrl.rights() {
+			fmt.Fprintf(&sb, "- %s: %s", u.Endpoint, statusText(u.Statuses))
+			if len(u.Missing) > 0 {
+				fmt.Fprintf(&sb, " (missing scopes named: %s)", strings.Join(u.Missing, ", "))
+			}
+			sb.WriteString("\n")
+		}
+	}
+	fmt.Print(sb.String())
+	if f := os.Getenv("GITHUB_STEP_SUMMARY"); f != "" {
+		if w, err := os.OpenFile(f, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o644); err == nil {
+			_, _ = w.WriteString(sb.String())
+			_ = w.Close()
+		}
+	}
+}
