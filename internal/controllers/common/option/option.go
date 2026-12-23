@@ -75,6 +75,54 @@ type SetupOptions struct {
 	// off (it is not configured: the controller logs why and reconciles
 	// nothing).
 	GroupMembership *GroupMembershipOptions
+
+	// UserLifecycle configures how a Deactivated person's access is ended; nil leaves everything at what it always did (labelled
+	// search, shared bindings deleted, no mark).
+	UserLifecycle *UserLifecycleOptions
+}
+
+// Searches of a person's bindings, and what is done with a binding that names others too.
+const (
+	// SearchLabelled: RoleBindings that carry the user label, cluster-wide, and every RoleBinding of the target namespaces.
+	SearchLabelled = "labelled"
+	// SearchEverywhere: every RoleBinding and ClusterRoleBinding in the cluster, matched by subject and by label.
+	SearchEverywhere = "everywhere"
+
+	// SharedDelete: a binding that names others too is deleted whole (the behaviour before the setting existed).
+	SharedDelete = "delete"
+	// SharedReport: such a binding is never touched, only named; an administrator takes the person out of it.
+	SharedReport = "report"
+)
+
+// UserLifecycleOptions configure the end of a person's access (the UserLifecycle controller).
+type UserLifecycleOptions struct {
+	// AccessMark: the person's namespaces carry a label before anything is deleted, so that the policies that make bindings do not
+	// make them again. Off by default.
+	AccessMark AccessMarkOptions
+
+	// Search is SearchLabelled (the default) or SearchEverywhere.
+	Search string
+
+	// SharedBindings is SharedDelete (the default) or SharedReport.
+	SharedBindings string
+
+	// SessionLifetimeSeconds: how long a session that is open can last; 0 = unknown, nothing is written to the status.
+	SessionLifetimeSeconds int64
+
+	// SecondLook: how long after the last deletion the bindings are searched again; zero is the default, ten seconds.
+	SecondLook time.Duration
+}
+
+// AccessMarkOptions: the label put on the namespaces of a Deactivated person.
+type AccessMarkOptions struct {
+	Enabled bool
+	// OwnerLabel is the namespace label whose value is the person's username: the namespaces the mark goes on.
+	OwnerLabel string
+	// Label and Value are the mark itself.
+	Label string
+	Value string
+	// TriggerAnnotation is the namespace annotation the controller changes when a binding came back, so that the policies look again.
+	TriggerAnnotation string
 }
 
 // AccountInvitationOptions configure the AccountInvitation controller.
