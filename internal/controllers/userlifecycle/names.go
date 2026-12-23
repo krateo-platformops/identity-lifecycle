@@ -11,6 +11,7 @@ import (
 	"time"
 
 	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
+	"golang.org/x/time/rate"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
@@ -69,6 +70,64 @@ const windowAnswerKept = 30 * time.Second
 type nameAnswers struct {
 	mu sync.Mutex
 	of map[types.UID]map[nameQuestion]nameAnswer
+	// limit is the one limit on the questions that the window asks, for all people together; nil: none. limited are the people whose
+	// last question could not be asked because it was reached: they come back soon.
+	limit   *rate.Limiter
+	limited map[types.UID]bool
+}
+
+// Every question about a free name makes authn read all the bindings of the cluster, and the window asks about every person who has
+// just left: about one question a second for everybody together, with a small burst, so that many people leaving at once do not flood it.
+const (
+	askRate  = rate.Limit(1)
+	askBurst = 5
+	// limitedRetry is when a person whose mandatory question could not be asked is looked at again.
+	limitedRetry = 5 * time.Second
+)
+
+func newNameAnswers() *nameAnswers {
+	return &nameAnswers{limit: rate.NewLimiter(askRate, askBurst)}
+}
+
+// errAskedTooOften: the limit on the questions to authn is reached; nothing is lost, the question is asked at a later pass.
+var errAskedTooOften = errors.New("authn is asked about many people at once: the question is asked again in a few seconds")
+
+// room takes one question out of the limit; it is true when there is none (or no limit).
+func (a *nameAnswers) room(now time.Time) bool {
+	return a == nil || a.limit == nil || a.limit.AllowN(now, 1)
+}
+
+func (a *nameAnswers) setLimited(uid types.UID, v bool) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !v {
+		delete(a.limited, uid)
+		return
+	}
+	if a.limited == nil {
+		a.limited = map[types.UID]bool{}
+	}
+	a.limited[uid] = true
+}
+
+// wasLimited: the last mandatory question of this person could not be asked for want of room.
+func (a *nameAnswers) wasLimited(uid types.UID) bool {
+	if a == nil {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.limited[uid]
+}
+
+type unlimitedKey struct{}
+
+// withoutLimit marks a question that is asked right before something is deleted: it is always asked, never held back.
+func withoutLimit(ctx context.Context) context.Context {
+	return context.WithValue(ctx, unlimitedKey{}, true)
 }
 
 // nameQuestion: another generation of the object, another account or another issuer is another question.
@@ -147,6 +206,20 @@ func (e *external) askAuthn(ctx context.Context, cr *userlifecyclev1alpha1.UserL
 	if v, ok := e.answers.getWithin(cr.UID, q, now, kept, notBefore); ok {
 		return v, nil
 	}
+	// The limit is for the questions of the window: inside it, and the first one after it.
+	_, windowed := windowEnd(cr)
+	if windowed && e.endOn() && ctx.Value(unlimitedKey{}) == nil && !e.answers.room(now) {
+		if notBefore.IsZero() {
+			// Inside the window: the answer there is is used, however old, and the question is asked at the next pass.
+			if old, ok := e.answers.getWithin(cr.UID, q, now, answersKept, time.Time{}); ok {
+				return old, nil
+			}
+		}
+		// The first question after the window cannot be skipped: nothing is reported as done until it is asked.
+		e.answers.setLimited(cr.UID, true)
+		return authn.Verdict{}, errAskedTooOften
+	}
+	e.answers.setLimited(cr.UID, false)
 	v, _, err := e.names.Check(ctx, name, claimant)
 	if err == nil && v.Reason != authn.ReasonUnknown {
 		e.answers.put(cr.UID, q, v, e.clock())

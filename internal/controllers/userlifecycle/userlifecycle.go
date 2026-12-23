@@ -131,6 +131,7 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 	}
 
 	deletions := &deletionClock{}
+	answers := newNameAnswers()
 	look := DefaultSecondLook
 	if o.UserLifecycle != nil && o.UserLifecycle.SecondLook > 0 {
 		look = o.UserLifecycle.SecondLook
@@ -149,7 +150,7 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 			tracer:   otel.Tracer(tracerName),
 
 			names:       names,
-			answers:     &nameAnswers{},
+			answers:     answers,
 			fgWarnAfter: o.Controller.ForegroundDeletionWarnAfter,
 			warned:      &onceSet{},
 
@@ -163,11 +164,14 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 			if next, ok := nextLook(deletions, mg.GetUID(), look, time.Now()); ok && next < poll {
 				poll = next
 			}
+			if answers.wasLimited(mg.GetUID()) && limitedRetry < poll {
+				poll = limitedRetry // its question could not be asked for want of room: the same people do not wait for ever
+			}
 			// The window of a sign-in that was in progress ends without anything else happening: the object comes back by itself.
 			if cr, ok := mg.(*userlifecyclev1alpha1.UserLifecycle); ok && cr.Spec.State == userlifecyclev1alpha1.StateDeactivated && windowOn(o.UserLifecycle) {
 				if end, ok := windowEnd(cr); ok {
-					if left := time.Until(end) + time.Second; left > 0 && left < poll {
-						poll = left
+					if left := time.Until(end) + time.Second; left > 0 {
+						poll = min(poll, left, windowAnswerKept+time.Second) // inside the window the names are asked again
 					}
 				}
 			}
@@ -795,7 +799,7 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 	username := cr.Spec.Username
 
 	// Whose account the username is, is looked up again before anything is written: the last observation may be a poll old.
-	names := e.platformNames(ctx, cr)
+	names := e.platformNames(withoutLimit(ctx), cr)
 	if names.err != nil {
 		return fmt.Errorf("cannot query identity provider: %w", names.err)
 	}
@@ -918,7 +922,7 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 	if found.count() > len(found.waiting()) {
 		// Something is about to be deleted: authn is asked again whose the names are, however recent its last answer is.
 		e.answers.forget(cr.UID)
-		if names = e.platformNames(ctx, cr); names.changed {
+		if names = e.platformNames(withoutLimit(ctx), cr); names.changed {
 			return nil
 		}
 		if found, err = e.listGrantsOfPerson(ctx, cr, names); err != nil {
