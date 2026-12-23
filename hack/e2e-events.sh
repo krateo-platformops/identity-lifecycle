@@ -17,6 +17,10 @@
 #      it is behind (metric), and when the collector is back every id is there.
 #   5. CRASH: the reader pod is killed without grace in the middle of sign-ins: nothing missing (a duplicate is allowed
 #      there and is only counted and printed, as the docs say).
+#   5b. HELM: a `helm upgrade` in the middle and an uninstall + reinstall (same release name; the position object is kept) go on where
+#      they were: nothing missing, no id twice, no backfill the second time.
+#   5c. SESSION ID: the session id of a stored LOGIN equals the `sid` of the token of that sign-in (first sign-in, and a silent
+#      sign-in to a second client); printed as equal / different, never the values. Brokered and step-up sign-ins are not covered here.
 #   6. PRIVACY: nothing typed by a person or secret-looking (the wrong password, the user names, the redirect address, the
 #      client secret) appears in a record or in the reader's log.
 #   7. No Forbidden in the reader's log.
@@ -95,7 +99,7 @@ tok() { curl -sf "$KC/realms/master/protocol/openid-connect/token" -d grant_type
 A() { curl -sf -H "Authorization: Bearer $(tok)" -H 'Content-Type: application/json' "$@"; }
 A -X POST "$KC/admin/realms" -d '{"realm":"'$REALM'","enabled":true,"eventsEnabled":true,"eventsExpiration":86400,"enabledEventTypes":["LOGIN","LOGIN_ERROR","LOGOUT","LOGOUT_ERROR","CODE_TO_TOKEN_ERROR","UPDATE_CREDENTIAL","UPDATE_CREDENTIAL_ERROR"]}' || { fail "realm"; exit 1; }
 for c in app-a app-b; do
-  A -X POST "$KC/admin/realms/$REALM/clients" -d '{"clientId":"'$c'","publicClient":true,"directAccessGrantsEnabled":true,"redirectUris":["https://'$c'.example.com/cb?code=PLANTED-REDIRECT"]}' || { fail "client $c"; exit 1; }
+  A -X POST "$KC/admin/realms/$REALM/clients" -d '{"clientId":"'$c'","publicClient":true,"directAccessGrantsEnabled":true,"redirectUris":["https://'$c'.example.com/cb"]}' || { fail "client $c"; exit 1; }
 done
 for u in ada bob cyd; do
   A -X POST "$KC/admin/realms/$REALM/users" -d '{"username":"'$u'.e2e","enabled":true,"email":"'$u'.e2e@example.com","emailVerified":true,"firstName":"'$u'","lastName":"E2e","credentials":[{"type":"password","value":"'$UPW'","temporary":false}]}' || { fail "user $u"; exit 1; }
@@ -279,6 +283,31 @@ expect "$R" "$K" "restart: distinct ids in the records ($R) equal Keycloak's ($K
 expect "$(missing)" "0" "restart: no id of Keycloak is missing"
 expect "$(dups)" "0" "restart: no id twice"
 
+step "8b. HELM UPGRADE in the middle: the position stays"
+cm_t() { kubectl -n $NS get cm il-events-position -o jsonpath="{.data.$REALM}" 2>/dev/null | jq -r '.t // 0'; }
+T0=$(cm_t)
+batch 3
+helm upgrade il "$W/chart" -n $NS -f "$W/values.yaml" --wait --timeout 5m > "$W/il-up.log" 2>&1 && pass "helm upgrade with the reader on" || { fail "helm upgrade: $(tail -5 "$W/il-up.log")"; diagnose; }
+kubectl -n $NS rollout status deploy/identity-lifecycle-events --timeout=180s >/dev/null || true
+batch 3
+read -r K R <<<"$(settle 120)"
+expect "$R" "$K" "upgrade: distinct ids in the records ($R) equal Keycloak's ($K)"
+expect "$(dups)" "0" "upgrade: no id twice"
+[ "$(cm_t)" -ge "$T0" ] && pass "upgrade: the position did not go back" || fail "upgrade: the position went back ($(cm_t) < $T0)"
+
+step "8c. UNINSTALL and REINSTALL (same release name): the kept position object is taken up again"
+T1=$(cm_t)
+helm uninstall il -n $NS --wait > "$W/il-un.log" 2>&1 && pass "helm uninstall" || fail "helm uninstall: $(tail -3 "$W/il-un.log")"
+[ -n "$(kubectl -n $NS get cm il-events-position -o jsonpath="{.data.$REALM}" 2>/dev/null)" ] && pass "the position object and its data survive the uninstall" || fail "the position object lost its data"
+batch 4
+helm install il "$W/chart" -n $NS -f "$W/values.yaml" --wait --timeout 5m > "$W/il-re.log" 2>&1 && pass "helm install again" || { fail "helm reinstall: $(tail -5 "$W/il-re.log")"; diagnose; }
+kubectl -n $NS rollout status deploy/identity-lifecycle-events --timeout=180s >/dev/null || true
+read -r K R <<<"$(settle 120)"
+expect "$R" "$K" "reinstall: distinct ids in the records ($R) equal Keycloak's ($K)"
+expect "$(dups)" "0" "reinstall: no id twice"
+expect "$(kubectl -n $NS logs deploy/identity-lifecycle-events 2>&1 | grep -c 'backfill from')" "0" "reinstall: no backfill (the reader found its position)"
+[ "$(cm_t)" -ge "$T1" ] && pass "reinstall: the position did not go back" || fail "reinstall: the position went back"
+
 step "9. COLLECTOR AWAY: switched off, sign-ins made, then switched on"
 RESTARTS_BEFORE=$(kubectl -n $NS get pods -l app.kubernetes.io/component=events -o jsonpath='{.items[0].status.containerStatuses[0].restartCount}')
 kubectl -n idp scale deploy/otel --replicas=0 >/dev/null
@@ -310,6 +339,48 @@ read -r K R <<<"$(settle 180)"
 expect "$R" "$K" "crash: distinct ids in the records ($R) equal Keycloak's ($K)"
 expect "$(missing)" "0" "crash: nothing missing"
 echo "INFO  crash: ids written more than once: $(dups) (allowed in this one case: the process died after the collector accepted a batch and before the position was stored)"
+
+step "10b. SESSION ID of a stored LOGIN against the token's sid (equal / different, never the values)"
+b64d() { local x=$1; x=${x//-/+}; x=${x//_/\/}; while [ $(( ${#x} % 4 )) -ne 0 ]; do x="$x="; done; printf '%s' "$x" | base64 -d 2>/dev/null; }
+hash8() { printf '%s' "$1" | shasum -a 256 | cut -c1-8; }
+tok_sid() { b64d "$(printf '%s' "$1" | cut -d. -f2)" | jq -r '.sid // empty'; }
+# browser_login <user> <client> <jar>: the authorization-code flow with a cookie jar; prints the access token. A second call with the same
+# jar for another client is a silent sign-in (no form).
+browser_login() {
+  local u=$1 c=$2 jar=$3 redir="https://$2.example.com/cb" page action loc code
+  page=$(curl -s -c "$jar" -b "$jar" -G "$KC/realms/$REALM/protocol/openid-connect/auth" --data-urlencode "client_id=$c" -d response_type=code -d scope=openid --data-urlencode "redirect_uri=$redir" -d state=s1 -d nonce=n1)
+  action=$(printf '%s' "$page" | grep -o 'action="[^"]*"' | head -1 | sed 's/^action="//; s/"$//; s/&amp;/\&/g')
+  if [ -n "$action" ]; then
+    loc=$(curl -s -i -c "$jar" -b "$jar" "$action" -d "username=$u.e2e" --data-urlencode "password=$UPW" -d credentialId= | tr -d '\r' | sed -n 's/^[Ll]ocation: //p' | head -1)
+  else
+    loc=$(curl -s -i -c "$jar" -b "$jar" -G "$KC/realms/$REALM/protocol/openid-connect/auth" --data-urlencode "client_id=$c" -d response_type=code -d scope=openid --data-urlencode "redirect_uri=$redir" -d state=s2 -d nonce=n2 -d prompt=none | tr -d '\r' | sed -n 's/^[Ll]ocation: //p' | head -1)
+  fi
+  code=$(printf '%s' "$loc" | sed -n 's/.*[?&]code=\([^&]*\).*/\1/p')
+  [ -n "$code" ] || return 1
+  curl -s "$KC/realms/$REALM/protocol/openid-connect/token" -d grant_type=authorization_code -d client_id="$c" -d code="$code" --data-urlencode "redirect_uri=$redir" | jq -r .access_token
+}
+last_login_session() { # <user> <client>: the sessionId of the newest stored LOGIN of that person at that client
+  local uid; uid=$(A "$KC/admin/realms/$REALM/users?username=$1.e2e&exact=true" | jq -r '.[0].id')
+  A "$KC/admin/realms/$REALM/events?type=LOGIN&user=$uid&client=$2&max=1" | jq -r '.[0].sessionId // empty'
+}
+JAR="$W/jar-ada"
+T=$(browser_login ada app-a "$JAR"); S=$(tok_sid "$T"); E=$(last_login_session ada app-a)
+if [ -n "$S" ] && [ -n "$E" ]; then
+  [ "$S" = "$E" ] && pass "(a) first sign-in: the LOGIN's session id equals the token's sid (equal)" || fail "(a) first sign-in: the LOGIN's session id and the token's sid are DIFFERENT"
+else fail "(a) first sign-in: no token sid ('${S:+set}') or no stored LOGIN ('${E:+set}')"; fi
+SA=$S
+sleep 1
+T=$(browser_login ada app-b "$JAR"); S=$(tok_sid "$T"); E=$(last_login_session ada app-b)
+if [ -n "$S" ] && [ -n "$E" ]; then
+  [ "$S" = "$E" ] && pass "(b) silent sign-in to a second client: the LOGIN's session id equals the token's sid (equal)" || fail "(b) silent sign-in: DIFFERENT"
+  [ "$S" = "$SA" ] && pass "(b) the silent sign-in is in the same session as the first (the session id is per session, not per sign-in)" || echo "INFO  (b) the silent sign-in is in ANOTHER session than the first"
+else fail "(b) silent sign-in: no token sid or no stored LOGIN"; fi
+LOGINS=$(A "$KC/admin/realms/$REALM/events?type=LOGIN&client=app-a&max=1" | jq -r '.[0].details.code_id // empty')
+[ -n "$LOGINS" ] && echo "INFO  LOGIN detail code_id (hash $(hash8 "$LOGINS")) is $([ "$LOGINS" = "$SA" ] && echo "equal to" || echo "different from") the session id" || echo "INFO  LOGIN carries no code_id detail"
+echo "INFO  (c) brokered and (d) step-up sign-ins are not covered by this script"
+read -r K R <<<"$(settle 90)"
+expect "$R" "$K" "after the browser sign-ins: distinct ids in the records ($R) equal Keycloak's ($K)"
+echo "INFO  Keycloak's stored events per type: $(A "$KC/admin/realms/$REALM/events?max=100000" | jq -r 'group_by(.type) | map("\(.[0].type)=\(length)") | join(" ")')"
 
 step "11. PRIVACY and the log"
 RAWALL=$(raw)
