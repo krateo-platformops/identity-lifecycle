@@ -51,6 +51,10 @@ waitFor() { local t=$1; shift; for _ in $(seq 1 "$t"); do "$@" >/dev/null 2>&1 &
 ADMINPW="$(openssl rand -hex 16)"; CS="$(openssl rand -hex 16)"; UPW="$(openssl rand -hex 12)Aa1!"
 # A value a person types that must never be written anywhere: the wrong password.
 WRONGPW="TYPED-$(openssl rand -hex 8)-Zz9!"
+# A name nobody has, typed at a sign-in: it must be in no record and no log. People are typed in upper case (Keycloak finds the account all
+# the same): the record names the ACCOUNT, in its own spelling, so the typed spelling must be in no record.
+NOBODY="TYPED-NOBODY-$(openssl rand -hex 4)"
+typed() { printf '%s' "$1" | tr 'a-z' 'A-Z'; }
 
 diagnose() {
   echo "--- diagnostics ($NS)"
@@ -116,7 +120,8 @@ SCOPE=$(A "$KC/admin/realms/$REALM/client-scopes" | jq -r '.[] | select(.name=="
 if [ -n "$SCOPE" ]; then A -X PUT "$KC/admin/realms/$REALM/clients/$CID/default-client-scopes/$SCOPE" && pass "kc-admin-api is a default scope of the reader's client" || fail "default scope"; else echo "NOTE  no kc-admin-api scope in this Keycloak: the version does not need it"; fi
 
 # signin <user> <client> [password]: a password-grant sign-in (a failure when the password is wrong). Returns nothing, the events are read back from Keycloak.
-signin() { curl -s -o /dev/null "$KC/realms/$REALM/protocol/openid-connect/token" -d grant_type=password -d client_id="$2" -d "username=$1.e2e" --data-urlencode "password=${3:-$UPW}"; }
+signin() { curl -s -o /dev/null "$KC/realms/$REALM/protocol/openid-connect/token" -d grant_type=password -d client_id="$2" -d "username=$(typed "$1").E2E" --data-urlencode "password=${3:-$UPW}"; }
+signin_nobody() { curl -s -o /dev/null "$KC/realms/$REALM/protocol/openid-connect/token" -d grant_type=password -d client_id=app-a -d "username=$NOBODY" --data-urlencode "password=$UPW"; }
 # kc_ids: the distinct ids of the realm's user events of the types this run makes, from Keycloak itself (the truth the records are counted against).
 kc_json() { A "$KC/admin/realms/$REALM/events?max=100000&type=LOGIN&type=LOGIN_ERROR"; }
 kc_ids() { kc_json | jq -r '.[].id' | sort -u; }
@@ -133,6 +138,7 @@ batch() { # batch <n>: n sign-ins alternating people and clients, a wrong passwo
     sleep 0.3
   done
   badredirect
+  signin_nobody
 }
 
 step "3. Sign-ins BEFORE the reader exists (two clients, successes and failures, spread over time)"
@@ -163,6 +169,7 @@ data:
       file/logs:
         path: /data/logs.json
         flush_interval: 1s
+        append: true
     service:
       pipelines:
         logs:
@@ -318,6 +325,7 @@ fi
 [ "$(cm_t)" -ge "$T1" ] && pass "reinstall: the position did not go back" || fail "reinstall: the position went back"
 
 step "9. COLLECTOR AWAY: switched off, sign-ins made, then switched on"
+PRE_AWAY=$(rec_distinct)
 RESTARTS_BEFORE=$(kubectl -n $NS get pods -l app.kubernetes.io/component=events -o jsonpath='{.items[0].status.containerStatuses[0].restartCount}')
 kubectl -n idp scale deploy/otel --replicas=0 >/dev/null
 kubectl -n idp wait --for=delete pod -l app=otel --timeout=120s >/dev/null 2>&1
@@ -330,6 +338,8 @@ expect "$BEHIND" "1" "with the collector away for 100s the reader reports 'behin
 expect "$(kubectl -n $NS get pods -l app.kubernetes.io/component=events -o jsonpath='{.items[0].status.containerStatuses[0].restartCount}')" "$RESTARTS_BEFORE" "the liveness probe did not restart the reader that was only waiting"
 kubectl -n idp scale deploy/otel --replicas=1 >/dev/null
 kubectl -n idp rollout status deploy/otel --timeout=300s >/dev/null && pass "collector back" || fail "collector did not come back"
+# Control: what the collector wrote before it was stopped is still on the volume (its file exporter must append, not start the file anew).
+[ "$PRE_AWAY" -gt 0 ] && [ "$(rec_distinct)" -ge "$PRE_AWAY" ] && pass "after the collector's restart the $PRE_AWAY ids from before are still readable" || fail "after the collector's restart only $(rec_distinct) of the $PRE_AWAY ids from before are readable: the file was emptied, so the rows below prove nothing about the reader"
 read -r K R <<<"$(settle 180)"
 expect "$R" "$K" "collector away: distinct ids in the records ($R) equal Keycloak's ($K)"
 expect "$(missing)" "0" "collector away: nothing skipped"
@@ -360,7 +370,7 @@ browser_login() {
   page=$(curl -s -c "$jar" -b "$jar" -G "$KC/realms/$REALM/protocol/openid-connect/auth" --data-urlencode "client_id=$c" -d response_type=code -d scope=openid --data-urlencode "redirect_uri=$redir" -d state=s1 -d nonce=n1)
   action=$(printf '%s' "$page" | grep -o 'action="[^"]*"' | head -1 | sed 's/^action="//; s/"$//; s/&amp;/\&/g')
   if [ -n "$action" ]; then
-    loc=$(curl -s -i -c "$jar" -b "$jar" "$action" -d "username=$u.e2e" --data-urlencode "password=$UPW" -d credentialId= | tr -d '\r' | sed -n 's/^[Ll]ocation: //p' | head -1)
+    loc=$(curl -s -i -c "$jar" -b "$jar" "$action" -d "username=$(typed "$u").E2E" --data-urlencode "password=$UPW" -d credentialId= | tr -d '\r' | sed -n 's/^[Ll]ocation: //p' | head -1)
   else
     loc=$(curl -s -i -c "$jar" -b "$jar" -G "$KC/realms/$REALM/protocol/openid-connect/auth" --data-urlencode "client_id=$c" -d response_type=code -d scope=openid --data-urlencode "redirect_uri=$redir" -d state=s2 -d nonce=n2 -d prompt=none | tr -d '\r' | sed -n 's/^[Ll]ocation: //p' | head -1)
   fi
@@ -398,13 +408,15 @@ echo "INFO  Keycloak's stored events per type: $(A "$KC/admin/realms/$REALM/even
 
 step "11. PRIVACY and the log"
 RAWALL=$(raw)
-for v in "$WRONGPW" "$UPW" "$CS" "PLANTED-REDIRECT" "ada.e2e" "bob.e2e" "cyd.e2e" "@example.com"; do
+for v in "$WRONGPW" "$UPW" "$CS" "PLANTED-REDIRECT" "$NOBODY" "$(typed ada).E2E" "$(typed bob).E2E" "$(typed cyd).E2E" "@example.com"; do
   if grep -qF -- "$v" <<<"$RAWALL"; then fail "a record holds a value that must never be written ($(printf '%s' "$v" | cut -c1-6)...)"; else pass "no record holds $(printf '%s' "$v" | cut -c1-6)..."; fi
 done
 # control: the search itself works, a value that IS in the records is found
 grep -qF -- "idp.signin" <<<"$RAWALL" && pass "control: the search finds the action that is written" || fail "control: the search found nothing, so the checks above prove nothing"
+# Positive control: the record names a known person by the ACCOUNT's name (looked up by id), in the account's own spelling.
+grep -qF -- '"ada.e2e"' <<<"$RAWALL" && pass "control: a known person is named by the account's name" || fail "control: no record names the account ada.e2e, so the typed-name rows above prove nothing"
 LOG=$(kubectl -n $NS logs deploy/identity-lifecycle-events 2>&1; kubectl -n $NS logs deploy/identity-lifecycle-events --previous 2>&1)
-for v in "$WRONGPW" "$UPW" "$CS" "PLANTED-REDIRECT" "ada.e2e" "bob.e2e" "cyd.e2e"; do
+for v in "$WRONGPW" "$UPW" "$CS" "PLANTED-REDIRECT" "$NOBODY" "$(typed ada).E2E" "ada.e2e" "bob.e2e" "cyd.e2e"; do
   if grep -qF -- "$v" <<<"$LOG"; then fail "the reader's log holds a value that must never be written ($(printf '%s' "$v" | cut -c1-6)...)"; else pass "the reader's log does not hold $(printf '%s' "$v" | cut -c1-6)..."; fi
 done
 grep -qi "forbidden" <<<"$LOG" && fail "Forbidden in the reader's log" || pass "no Forbidden in the reader's log"
