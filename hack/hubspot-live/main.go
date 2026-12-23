@@ -70,9 +70,17 @@ func run() int {
 		run: strconv.FormatInt(time.Now().Unix()%1000000, 36),
 		rep: &report{},
 	}
-	ctrlToken := strings.TrimSpace(os.Getenv("HUBSPOT_TEST_TOKEN_CONTROLLER"))
+	// Two keys: the set-up key (HUBSPOT_TEST_TOKEN) prepares and tidies up; the product key (HUBSPOT_TEST_TOKEN_PRODUCT) has exactly
+	// the rights the documentation demands and is the only one the controller's provider code runs with. There is no default:
+	// without a product key the program refuses, so the documented rights are always the ones tested.
+	ctrlToken := strings.TrimSpace(os.Getenv("HUBSPOT_TEST_TOKEN_PRODUCT"))
 	if ctrlToken == "" {
-		ctrlToken = token
+		fmt.Println("REFUSED: HUBSPOT_TEST_TOKEN_PRODUCT is not set (the key with exactly the documented rights)")
+		return 2
+	}
+	if ctrlToken == token {
+		fmt.Println("REFUSED: the product key must not be the set-up key")
+		return 2
 	}
 	s.ctrl = newAPI(apiBase, ctrlToken)
 	tf, err := os.CreateTemp("", "hs-token-*")
@@ -98,16 +106,23 @@ func run() int {
 			defer ccancel()
 			s.cleanup(cctx)
 		}()
+		s.sweepLeftovers(ctx) // what an earlier run that was killed left behind
 		if err := s.setup(ctx); err != nil {
 			s.rep.fail("setup", "set-up", err.Error())
 			code = 1
 			return
 		}
-		s.scenarioArchive(ctx)
-		s.scenarioErase(ctx)
-		s.scenarioExisting(ctx)
-		s.scenarioSubscriber(ctx)
-		s.scenarioComeBack(ctx)
+		// The first real check: a contact known to be subscribed is reported as subscribed by the controller's check. If it
+		// is not, no removal scenario means anything and none is run.
+		if s.scenarioSubscriber(ctx) {
+			s.scenarioArchive(ctx)
+			s.scenarioErase(ctx)
+			s.scenarioHandArchived(ctx)
+			s.scenarioExisting(ctx)
+			s.scenarioComeBack(ctx)
+		} else {
+			s.rep.fail("program", "subscriber check", "the controller's check did not report a subscribed contact as subscribed: the removal scenarios are skipped")
+		}
 		s.scenarioLegalMatrix(ctx)
 		s.scenarioRights(ctx)
 	}()

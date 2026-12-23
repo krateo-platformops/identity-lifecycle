@@ -17,6 +17,9 @@ import (
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm/hubspot"
 )
 
+// propertyMarker is the description of every property this program creates: a later run recognises its own leftovers by it.
+const propertyMarker = "hubspot-live test property (safe to delete)"
+
 type row struct{ section, name, status, text string }
 
 type report struct{ rows []row }
@@ -110,13 +113,24 @@ func (s *suite) setup(ctx context.Context) error {
 	if err := s.createContact(ctx, s.existE); err != nil {
 		return err
 	}
+	// The product key must belong to the same account: it finds the contact the set-up key just made. Another account, or a refusal,
+	// ends the program before any controller code runs.
+	pst, pb, perr := s.ctrl.do(ctx, "GET", "/crm/v3/objects/contacts/"+url.PathEscape(s.existA)+"?idProperty=email", nil)
+	if perr != nil || pst != 200 {
+		extra := ""
+		if m := missingScopes(pb); len(m) > 0 {
+			extra = " (the key lacks: " + strings.Join(m, ", ") + ")"
+		}
+		return fmt.Errorf("the product key cannot find a contact the set-up key made (status %d%s): it is another account or lacks the documented rights; nothing more is done", pst, extra)
+	}
+	s.rep.ok(sec, "product key", "belongs to the same account and can find a contact")
 	// The properties the controller writes.
 	for _, p := range []struct{ name, typ, field string }{
 		{hubspot.PropertyAccess, "string", "text"}, {hubspot.PropertyUsername, "string", "text"},
 		{hubspot.PropertyUseCase, "string", "text"}, {hubspot.PropertyDecidedAt, "datetime", "date"},
 	} {
 		st, b, err := s.admin.do(ctx, "POST", "/crm/v3/properties/contacts", map[string]any{
-			"name": p.name, "label": p.name, "type": p.typ, "fieldType": p.field, "groupName": "contactinformation"})
+			"name": p.name, "label": p.name, "type": p.typ, "fieldType": p.field, "groupName": "contactinformation", "description": propertyMarker})
 		switch {
 		case err != nil:
 			return err
@@ -124,7 +138,14 @@ func (s *suite) setup(ctx context.Context) error {
 			s.props = append(s.props, p.name)
 			s.rep.ok(sec, "property "+p.name, "created")
 		case st == 409:
-			s.rep.info(sec, "property "+p.name, "existed already: kept at the end")
+			// Made by an earlier run of this program (it carries its marker): ours, removed at the end. Otherwise not ours: kept.
+			gst, gb, _ := s.admin.do(ctx, "GET", "/crm/v3/properties/contacts/"+p.name, nil)
+			if gst == 200 && str(jsonOf(gb), "description") == propertyMarker {
+				s.props = append(s.props, p.name)
+				s.rep.info(sec, "property "+p.name, "left by an earlier run: taken over, removed at the end")
+			} else {
+				s.rep.info(sec, "property "+p.name, "existed already and is not ours: kept at the end")
+			}
 		default:
 			return fmt.Errorf("property %s: status %d %s", p.name, st, errText(b))
 		}
@@ -276,9 +297,10 @@ func (s *suite) found(ctx context.Context, email string) (*hubspot.Contact, erro
 	return ct, err
 }
 
+// subscribed asks the controller's own check. An unclear answer is an error here too.
 func (s *suite) subscribed(ctx context.Context, email string) (bool, error) {
-	ok, _, err := s.gw.Subscribed(ctx, s.ctrlTok, email, s.typeID)
-	return ok, err
+	sub, _, err := s.gw.Subscribed(ctx, s.ctrlTok, email, s.typeID)
+	return sub.Subscribed, err
 }
 
 func (s *suite) waitSubscribed(ctx context.Context, email string, want bool, d time.Duration) (bool, error) {
@@ -326,6 +348,8 @@ func (s *suite) scenarioArchive(ctx context.Context) {
 	s.rep.check(sec, "cleanup of a contact this request created", err == nil && res == crm.ResultArchived, fmt.Sprintf("result %q, error %v", res, errOrNil(err)))
 	after, ferr := s.found(ctx, email)
 	s.rep.check(sec, "after the archive HubSpot finds no contact by address", ferr == nil && after == nil, "the contact is archived (restorable in HubSpot for 90 days, EXPECTED, not tested)")
+	byID, _, _ := s.gw.FindContact(ctx, s.ctrlTok, hubspot.ContactRef{ID: ct.ID})
+	s.rep.info(sec, "after the archive, by object id with archived=true", fmt.Sprintf("found in the recycle bin: %v (the cleanup depends on this to tell 'archived' from 'never existed' by the stored id)", byID != nil && byID.Archived))
 	res2, err2 := s.cleanupOf(ctx, s.provArchive, email, at)
 	s.rep.check(sec, "a second cleanup of the same request", err2 == nil && res2 == crm.ResultNotFound, fmt.Sprintf("result %q (the controller then reports removedearlier when an intent was accepted before)", res2))
 	s.ids = append(s.ids, ct.ID)
@@ -367,6 +391,23 @@ func (s *suite) scenarioErase(ctx context.Context) {
 	s.rep.info(sec, "the controller's cleanup run again for the same request", fmt.Sprintf("result %q, error %v", res2, errOrNil(err2)))
 }
 
+// scenarioHandArchived: somebody archives a contact by hand before an erase cleanup. By address it cannot be found; by the stored id it can.
+func (s *suite) scenarioHandArchived(ctx context.Context) {
+	const sec = "archived by hand, then erase"
+	email, ct, at, ok := s.created(ctx, sec, "a new person", s.provErase, "hand", false)
+	if !ok {
+		return
+	}
+	st, b, _ := s.admin.do(ctx, "DELETE", "/crm/v3/objects/contacts/"+ct.ID, nil)
+	s.rep.info(sec, "archive by hand (API)", fmt.Sprintf("status %d %s", st, errText(b)))
+	s.ids = append(s.ids, ct.ID)
+	res, err := s.cleanupOf(ctx, s.provErase, email, at)
+	s.rep.check(sec, "cleanup by address, no stored id", err == nil && res == crm.ResultNotFoundRecoverable, fmt.Sprintf("result %q, error %v", res, errOrNil(err)))
+	copied := at
+	res, err = s.provErase.Cleanup(ctx, crm.Request{Email: email}, crm.Origin{Portal: true, CopiedAt: &copied, ContactID: ct.ID})
+	s.rep.info(sec, "cleanup by the stored id", fmt.Sprintf("result %q, error %v (erased = HubSpot erases an archived contact by its id; an error = it does not, and the request would be held)", res, errOrNil(err)))
+}
+
 func (s *suite) scenarioExisting(ctx context.Context) {
 	const sec = "existing contact"
 	for _, m := range []struct {
@@ -400,52 +441,61 @@ func (s *suite) scenarioExisting(ctx context.Context) {
 	}
 }
 
-func (s *suite) scenarioSubscriber(ctx context.Context) {
+// scenarioSubscriber returns whether the first subscriber was reported as subscribed by the controller's own check.
+func (s *suite) scenarioSubscriber(ctx context.Context) bool {
 	const sec = "newsletter subscriber"
+	first := true
 	for _, m := range []struct {
 		mode string
 		prov crm.Provider
 		want string
 	}{{"archive", s.provArchive, crm.ResultArchived}, {"erase", s.provErase, crm.ResultErased}} {
 		name := m.mode + ": a subscriber"
-		email, ct, at, ok := s.created(ctx, sec, name, m.prov, "sub"+m.mode, true)
+		email, _, at, ok := s.created(ctx, sec, name, m.prov, "sub"+m.mode, true)
 		if !ok {
+			if first {
+				return false
+			}
 			continue
 		}
 		got, err := s.waitSubscribed(ctx, email, true, 90*time.Second)
-		st, _, _ := s.ctrl.do(ctx, "GET", "/communication-preferences/v3/status/email/"+url.PathEscape(email), nil)
+		sub, _, serr := s.gw.Subscribed(ctx, s.ctrlTok, email, s.typeID)
 		s.rep.check(sec, name+": the controller's subscription check sees the subscription", err == nil && got,
-			fmt.Sprintf("Subscribed() = %v, error %v; the v3 status endpoint answers %d. If this fails, the check would let a subscriber's contact be removed in real life", got, errOrNil(err), st))
+			fmt.Sprintf("Subscribed() = %v, error %v; status %q, legal basis %q (read from the answer, not used for the decision), error of the last read: %v. If this fails, the check would let a subscriber's contact be removed in real life", got, errOrNil(err), sub.Status, sub.LegalBasis, errOrNil(serr)))
 		if !got {
+			if first {
+				return false
+			}
 			continue
 		}
+		first = false
 		res, err := s.cleanupOf(ctx, m.prov, email, at)
 		again, _ := s.found(ctx, email)
 		s.rep.check(sec, name+": kept and cleared", err == nil && res == crm.ResultCleared && again != nil, fmt.Sprintf("result %q, contact still there: %v, error %v", res, again != nil, errOrNil(err)))
 		un := s.unsubscribe(ctx, email)
 		s.rep.info(sec, name+": unsubscribe by API", un)
-		still, _ := s.waitSubscribed(ctx, email, false, 90*time.Second)
-		if still {
-			s.rep.info(sec, name+": after the unsubscribe", "still subscribed: the unsubscribe did not take; the second cleanup is skipped")
+		still, uerr := s.waitSubscribed(ctx, email, false, 90*time.Second)
+		if still || uerr != nil {
+			s.rep.info(sec, name+": after the unsubscribe", fmt.Sprintf("no clear 'not subscribed' answer (subscribed %v, error %v): the second cleanup is skipped", still, errOrNil(uerr)))
 			continue
 		}
 		res, err = s.cleanupOf(ctx, m.prov, email, at)
 		s.rep.check(sec, name+": once unsubscribed, the cleanup removes it", err == nil && res == m.want, fmt.Sprintf("result %q (want %q), error %v", res, m.want, errOrNil(err)))
-		_ = ct
 	}
+	return !first
 }
 
-// unsubscribe tries the v3 endpoint and then the dated one; it reports what each answered.
+// unsubscribe tries the dated endpoint and then the v3 one; it reports what each answered.
 func (s *suite) unsubscribe(ctx context.Context, email string) string {
-	st, b, _ := s.admin.do(ctx, "POST", "/communication-preferences/v3/unsubscribe", map[string]any{
-		"emailAddress": email, "subscriptionId": s.typeID, "legalBasis": "LEGITIMATE_INTEREST_OTHER", "legalBasisExplanation": "live test"})
-	if st >= 200 && st < 300 {
-		return fmt.Sprintf("v3 unsubscribe answered %d", st)
-	}
-	out := fmt.Sprintf("v3 unsubscribe answered %d %s; ", st, errText(b))
-	st, b, _ = s.admin.do(ctx, "POST", "/communication-preferences/2026-09/statuses/"+url.PathEscape(email), map[string]any{
+	st, b, _ := s.admin.do(ctx, "POST", "/communication-preferences/2026-09/statuses/"+url.PathEscape(email), map[string]any{
 		"channel": "EMAIL", "subscriptionId": s.typeID, "statusState": "UNSUBSCRIBED", "legalBasis": "LEGITIMATE_INTEREST_OTHER", "legalBasisExplanation": "live test"})
-	return out + fmt.Sprintf("2026-09 status update answered %d %s", st, errText(b))
+	if st >= 200 && st < 300 {
+		return fmt.Sprintf("2026-09 status update answered %d", st)
+	}
+	out := fmt.Sprintf("2026-09 status update answered %d %s; ", st, errText(b))
+	st, b, _ = s.admin.do(ctx, "POST", "/communication-preferences/v3/unsubscribe", map[string]any{
+		"emailAddress": email, "subscriptionId": s.typeID, "legalBasis": "LEGITIMATE_INTEREST_OTHER", "legalBasisExplanation": "live test"})
+	return out + fmt.Sprintf("v3 unsubscribe answered %d %s", st, errText(b))
 }
 
 func (s *suite) scenarioComeBack(ctx context.Context) {
@@ -643,6 +693,60 @@ func (s *suite) scenarioRights(ctx context.Context) {
 	probe("archive a contact", "DELETE", "/crm/v3/objects/contacts/"+id1, nil)
 	probe("erase a contact by object id", "POST", hubspot.ErasePath, map[string]string{"objectId": id2})
 	s.rep.info(sec, "the form submission", "needs no token (the Forms API submit endpoint takes none)")
+}
+
+// ownAddress reports whether the address is one this program makes: its prefix, under a reserved example or test domain.
+func ownAddress(email string) bool {
+	e := strings.ToLower(strings.TrimSpace(email))
+	at := strings.LastIndex(e, "@")
+	return at > 0 && strings.HasPrefix(e, "krateo-live-") && allowedDomain(e[at+1:])
+}
+
+// sweepLeftovers removes what an earlier run of this program left (a run that was killed): contacts whose address is one of ours, under a reserved
+// domain, and forms whose name starts with the program's. Contacts that sit in the recycle bin cannot be found by address and are left.
+func (s *suite) sweepLeftovers(ctx context.Context) {
+	const sec = "leftovers"
+	const prefix = "krateo-live-"
+	n, left := 0, 0
+	st, b, err := s.admin.do(ctx, "POST", "/crm/v3/objects/contacts/search", map[string]any{
+		"filterGroups": []map[string]any{{"filters": []map[string]any{{"propertyName": "email", "operator": "CONTAINS_TOKEN", "value": prefix + "*"}}}},
+		"properties":   []string{"email"}, "limit": 100,
+	})
+	if err == nil && st == 200 {
+		var d struct {
+			Results []struct {
+				ID         string            `json:"id"`
+				Properties map[string]string `json:"properties"`
+			} `json:"results"`
+		}
+		_ = json.Unmarshal(b, &d)
+		gw := hubspot.New(hubspot.Config{APIBaseURL: s.apiBase})
+		for _, r := range d.Results {
+			if !ownAddress(r.Properties["email"]) {
+				continue // not one of ours: never touched
+			}
+			if _, err := gw.EraseContact(ctx, s.admin.token, r.ID); err != nil {
+				left++
+			} else {
+				n++
+			}
+		}
+	}
+	forms := 0
+	if st, b, err := s.admin.do(ctx, "GET", "/marketing/v3/forms?limit=100", nil); err == nil && st == 200 {
+		var d struct {
+			Results []struct{ ID, Name string } `json:"results"`
+		}
+		_ = json.Unmarshal(b, &d)
+		for _, f := range d.Results {
+			if strings.HasPrefix(f.Name, prefix) {
+				if st, _, _ := s.admin.do(ctx, "DELETE", "/marketing/v3/forms/"+f.ID, nil); st == 204 || st == 200 {
+					forms++
+				}
+			}
+		}
+	}
+	s.rep.info(sec, "an earlier run's leftovers", fmt.Sprintf("%d contacts erased, %d could not be removed, %d forms archived (search status %d)", n, left, forms, st))
 }
 
 // ---- clean-up and output -------------------------------------------------------------------------------------------------

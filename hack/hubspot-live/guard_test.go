@@ -97,3 +97,14 @@ func TestFormsURL(t *testing.T) {
 		t.Fatal("forms host")
 	}
 }
+
+func TestOwnAddress(t *testing.T) {
+	for e, want := range map[string]bool{
+		"krateo-live-abc-x-1@example.com": true, "KRATEO-LIVE-abc@Example.org": true, "krateo-live-abc@x.test": true,
+		"krateo-live-abc@gmail.com": false, "someone@example.com": false, "krateo-live-@": false, "": false, "xkrateo-live-a@example.com": false,
+	} {
+		if ownAddress(e) != want {
+			t.Errorf("%q: want %v", e, want)
+		}
+	}
+}

@@ -15,18 +15,33 @@ the workflow `hubspot-live` (`workflow_dispatch`), never on a push or a schedule
 - The permanent delete is only ever sent with an object id (the client refuses anything that is not a numeric id).
 - The token is read from `HUBSPOT_TEST_TOKEN`, written to a mode 0600 temporary file for the provider, and never printed.
 
-## Configuration
+## Keys and account (once, by a person)
+
+Only a person can make these, in the HubSpot UI:
+
+1. A HubSpot **developer test account** (Development, Testing, Test accounts, from a standard account; up to 10 per standard
+   account; per HubSpot's documentation a test account expires after 90 days without API calls). Sandboxes are refused on
+   purpose: a sandbox belongs to a production account and may hold copies of real contacts.
+2. Two keys in it. Legacy private apps cannot be created since 26 October 2026 (HubSpot's documentation), so they are
+   **service keys** (Development, Keys, Service keys; a Bearer token like `pat-na1-...`, object-specific scopes). HubSpot's
+   documentation says nothing about whether a developer test account offers service keys: the first thing to see when the
+   account is made.
+   - the **set-up key**: `crm.objects.contacts.read`, `crm.objects.contacts.write`, `crm.schemas.contacts.read`,
+     `crm.schemas.contacts.write`, `forms`, and the communication-preferences rights to read and unsubscribe
+     (`communication_preferences.read`, and a write right for the unsubscribe step); it also needs to read the account type
+     (`GET /account-info/2026-09/details`, scope `oauth` EXPECTED). It only prepares and tidies up.
+   - the **product key**: exactly the rights the controller's documentation demands, `crm.objects.contacts.read`,
+     `crm.objects.contacts.write` and `communication_preferences.read`, and nothing else. The controller's real provider code
+     runs with this key only. If the run shows that it is not enough (a 403 names the missing scope), that is a finding about
+     the documentation, not a reason to widen the key.
 
 | name | kind | purpose |
 |---|---|---|
-| `HUBSPOT_TEST_TOKEN` | repository secret | token (private app or service key) of the test account, with the rights below |
-| `HUBSPOT_TEST_TOKEN_CONTROLLER` | repository secret, optional | a second token with only the rights the controller needs; the controller's own calls use it, the set-up uses the first |
+| `HUBSPOT_TEST_TOKEN` | repository secret | the set-up key |
+| `HUBSPOT_TEST_TOKEN_PRODUCT` | repository secret | the product key (required; the program refuses without it, and refuses a product key of another account) |
 | `HUBSPOT_TEST_PORTAL_ID` | repository variable, optional | the program refuses a different portal |
 | `HUBSPOT_TEST_SUBSCRIPTION_TYPE_ID` | repository variable, optional | the newsletter subscription type; without it the first active type of the account is used |
 | `HUBSPOT_TEST_DOMAIN` | repository variable, optional | reserved example or test domain for the made-up addresses |
-
-A test account is made in HubSpot (Development, Testing, Test accounts); the token is made there. Test accounts expire
-after 90 days without API calls.
 
 ## What it does
 
@@ -34,19 +49,28 @@ Set-up: the four contact properties the controller writes, three forms (legal co
 `none`, `legitimate_interest`), made by the API. Then, with the controller's real client:
 
 1. archive: a new person's copy, the outcome, the cleanup (archived), a second cleanup, an erase of the archived id;
-2. erase: the same with `contactRemoval: erase`; what HubSpot answers to a second erase and to an unknown id;
+2. erase: the same with `contactRemoval: erase`; what HubSpot answers to a second erase and to an unknown id; a contact archived by hand
+   before the cleanup, found by address (not found) and by its stored id (the recycle bin);
 3. a contact that existed before: kept and its properties emptied, with both settings;
 4. a newsletter subscriber: kept and cleared with both settings, then unsubscribed and removed;
 5. an erased person requesting again with the same address;
 6. a matrix of submissions (no `legalConsentOptions`; a newsletter answer alone; `legitimateInterest` alone and with a
    newsletter answer) against the three forms: whether HubSpot takes each, and the subscription status and legal basis
    afterwards, with the rule that only a ticked newsletter may lead to a subscription;
-7. the rights of the controller's token: each endpoint it uses, with the status and the scopes a 403 names.
+7. the rights of the product key: each endpoint the controller uses, with the status and the scopes a 403 names.
+
+The first real check is that a contact known to be subscribed is reported as subscribed by the controller's own check; if not,
+the removal scenarios are skipped. At the start the program removes what an earlier run that was killed left (contacts under its
+own address pattern and a reserved domain, forms with its name prefix, properties carrying its marker); it also tidies up when a
+scenario fails or panics. A contact left in HubSpot's recycle bin cannot be found by address and stays there.
 
 Clean-up: every contact made (erased by id), the forms (archived, HubSpot deletes them after 3 months), the properties.
 
-## Rights of the key
+## Paths and their end dates (READ, HubSpot's versioning page)
 
-Statements are to be confirmed by the run: `crm.objects.contacts.read`, `crm.objects.contacts.write` (find, update,
-archive, permanent delete), communication preferences read, and for the set-up only `crm.schemas.contacts.write`,
-`crm.schemas.contacts.read` and `forms`. The report lists, per endpoint, the status and the scopes a 403 names.
+Date-based API versions are released every six months, "Supported" after six months and "Unsupported" 18 months after general availability.
+`2026-09` (released September 2026) is therefore supported to about March 2028 (EXPECTED from the 18 months), `2026-03` to about
+September 2027. The paths used: the subscription status `/communication-preferences/2026-09/statuses/` and the account type
+`/account-info/2026-09/details` (dated, so with an end date); `/crm/v3/objects/contacts/...` including `gdpr-delete` (legacy semantic
+versions, which HubSpot says are "still supported and available at their previous URLs", no end date found; dated equivalents exist,
+for instance `/crm/objects/2026-09/contacts/gdpr-delete`).
