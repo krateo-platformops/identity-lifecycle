@@ -46,6 +46,21 @@ what `GET /request-access/api/v1/config` now offers.
 Go back to 1 between the cases. The answers' sentences are `the consent text has changed, please read it
 again` and `this consent is not offered`; the form shows its own wording for each code.
 
+## Request limit
+
+The chart's default is 10 requests a minute and a burst of 5 per client address, and every browser behind
+the port-forward is one address. The held installation already runs with the e2e values (600 a minute, burst
+100, see `accessRequest.intake.ratePerMinute` and `burst`), so a form test does not meet the limit. To set
+it for the held installation only, put the keys in a file and pass it to the next switch:
+`EXTRA_VALUES=<file> hack/consent-form/switch.sh 1`, with a file such as
+
+    accessRequest:
+      intake:
+        ratePerMinute: 10
+        burst: 5
+
+to run under the chart's own limit. Nothing outside the held installation changes.
+
 ## Notes
 
 - Every accepted submit leaves a request with a record (`spec.consent`: kind, version, the text's
