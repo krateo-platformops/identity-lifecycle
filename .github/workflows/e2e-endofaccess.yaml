@@ -1,0 +1,55 @@
+name: e2e-endofaccess
+
+# Ending a person's access end to end on a throwaway kind cluster (hack/e2e-endofaccess.sh): the controller image
+# is BUILT HERE from this tree, with the chart and CRDs; Keycloak and the audit plane are real. The policies that make
+# bindings are a stand-in (a loop in the script): the proof is of this controller's side. No credentials: every Secret
+# is generated per run, kept in the cluster and never printed.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - hack/e2e-endofaccess.sh
+      - hack/audit-lines.sh
+      - hack/audit-lines-selftest.sh
+      - .github/workflows/e2e-endofaccess.yaml
+      - internal/**
+      - apis/**
+      - main.go
+      - Dockerfile
+      - go.mod
+      - go.sum
+      - helm/identity-lifecycle/**
+      - helm/identity-lifecycle-crds/**
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: audit-file parser self-test
+        run: bash hack/audit-lines-selftest.sh
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          install_only: true
+      - name: build the controller image from this tree
+        run: docker build -t identity-lifecycle:e2e .
+      - name: e2e
+        run: |
+          set -euo pipefail
+          export KUBECONFIG="$RUNNER_TEMP/kind.kubeconfig"
+          kind create cluster --name endofaccess --kubeconfig "$KUBECONFIG" --wait 120s
+          kind load docker-image identity-lifecycle:e2e --name endofaccess
+          IL_IMAGE=identity-lifecycle:e2e bash hack/e2e-endofaccess.sh 2>&1 | tee "$RUNNER_TEMP/e2e.log"
+      - name: PASS and FAIL lines
+        if: always()
+        run: grep -E '^(PASS|FAIL|ALL PASS|[0-9]+ FAILED)' "$RUNNER_TEMP/e2e.log" || true
+      - name: delete the cluster
+        if: always()
+        run: kind delete cluster --name endofaccess --kubeconfig "$RUNNER_TEMP/kind.kubeconfig"
