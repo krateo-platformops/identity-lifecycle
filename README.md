@@ -412,6 +412,11 @@ The rule can be read from the running controller: its Deployment carries the lab
 membership, deleting one of them leaves the person in the group. Check it together with a complete rollout, because the label
 describes the Deployment, not a single pod.
 
+Going back to a version that does not know `spec.accountId`: (1) for each GroupMembership that has `spec.accountId`, create one by
+`spec.username` for the same person, group and realm (the name is `status.username`) and wait until it is a `Member`; (2) delete the
+one by account id: the person stays and no `membership.leave` record is written; (3) go back. Deleting the objects by account id
+without step (1) takes those people out of their groups.
+
 ### When the person leaves: memberships found by the account's id
 
 A UserLifecycle that is `Deactivated` finds a person's `GroupMembership`s by the label as before AND by the id of
