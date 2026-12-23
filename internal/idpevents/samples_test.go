@@ -177,7 +177,8 @@ func TestSamplesAreTheRecordsTheLibraryEmits(t *testing.T) {
 			}
 			want, err := os.ReadFile(path)
 			if err != nil {
-				t.Fatalf("%v (write the samples with IDPEVENTS_WRITE_SAMPLES=1)", err)
+				// The record is printed so that the file can be taken from the log of a run that has none.
+				t.Fatalf("%v (write the samples with IDPEVENTS_WRITE_SAMPLES=1)\nSAMPLE-BEGIN %s\n%sSAMPLE-END %s", err, path, out.Bytes(), path)
 			}
 			if !bytes.Equal(want, out.Bytes()) {
 				t.Fatalf("the record is not the sample %s any more:\nwant:\n%s\ngot:\n%s", path, want, out.Bytes())
