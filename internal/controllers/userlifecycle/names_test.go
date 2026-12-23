@@ -27,6 +27,22 @@ type accountGateway struct {
 	*scriptGateway
 	acc    idp.Account
 	accErr error
+	writes int // disables, enables and logouts
+}
+
+func (g *accountGateway) Disable(ctx context.Context, u string) (idp.Write, error) {
+	g.writes++
+	return g.scriptGateway.Disable(ctx, u)
+}
+
+func (g *accountGateway) Enable(context.Context, string) (idp.Write, error) {
+	g.writes++
+	return idp.Write{Method: "PUT", Status: 204}, nil
+}
+
+func (g *accountGateway) Logout(ctx context.Context, u string) (idp.Write, error) {
+	g.writes++
+	return g.scriptGateway.Logout(ctx, u)
 }
 
 func (g *accountGateway) Account(context.Context, string) (idp.Account, error) {
@@ -159,6 +175,40 @@ func TestGrantsUnderThePlatformsUsername(t *testing.T) {
 						t.Fatalf("asked with the claimant %+v", cl)
 					}
 				}
+			}
+		})
+	}
+}
+
+// The username was given to another account in the meantime: that account and its grants are left alone, in both directions.
+func TestAnotherAccountUnderTheUsernameIsLeftAlone(t *testing.T) {
+	for name, state := range map[string]string{"deactivated": userlifecyclev1alpha1.StateDeactivated, "back to active": userlifecyclev1alpha1.StateActive} {
+		t.Run(name, func(t *testing.T) {
+			names := &fakeNames{answers: map[string]authn.Verdict{onPlatform: claimedBy(authn.ClaimedByYou)}}
+			f := namesFixture(t, idp.Account{Found: true, ID: "id-1", Issuer: testIssuer}, names, nil, onPlatform)
+			gw := f.e.gw.(*accountGateway)
+			gw.disabled = false
+			f.passes(t, 2)
+			cr, _ := f.get(t)
+			if cr.Status.AccountID != "id-1" || cr.Status.AccountDisabledAt == nil || f.has(t, onPlatform) {
+				t.Fatalf("the control: account %q disabled at %v, grant there %v", cr.Status.AccountID, cr.Status.AccountDisabledAt, f.has(t, onPlatform))
+			}
+			gw.acc.ID, gw.writes = "id-2", 0
+			if err := f.e.kube.Create(context.Background(), userBinding("of-"+onPlatform, onPlatform)); err != nil {
+				t.Fatal(err)
+			}
+			f.setState(t, state)
+			f.passes(t, 5)
+			if gw.writes != 0 || !f.has(t, onPlatform) {
+				t.Fatalf("%d writes to the other account, its grant there: %v", gw.writes, f.has(t, onPlatform))
+			}
+			cr, _ = f.get(t)
+			cond := userlifecyclev1alpha1.TypeNamesChecked
+			if state == userlifecyclev1alpha1.StateActive {
+				cond = userlifecyclev1alpha1.TypeAccountEnabled
+			}
+			if got := cr.GetCondition(cond).Reason; got != userlifecyclev1alpha1.ReasonAccountChanged {
+				t.Fatalf("%s reason %q: %+v", cond, got, cr.Status.Conditions)
 			}
 		})
 	}

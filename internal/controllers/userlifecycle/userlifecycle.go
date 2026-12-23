@@ -466,6 +466,9 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 		cr.Status.Conditions = slices.DeleteFunc(cr.Status.Conditions, func(c commonv1.Condition) bool {
 			return c.Type == userlifecyclev1alpha1.TypeGrantsChecked || c.Type == userlifecyclev1alpha1.TypeNamesChecked
 		})
+		if cr.Status.AccountDisabledAt == nil {
+			cr.Status.AccountID = ""
+		}
 		cr.SetConditions(commonv1.Available().WithMessage("user is active"))
 		if cr.Status.AccountDisabledAt != nil {
 			// This UserLifecycle disabled the account: Update enables it again.
@@ -499,7 +502,15 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 		return c.Type == userlifecyclev1alpha1.TypeAccountEnabled
 	})
 
+	disabled, err := e.gw.IsDisabled(ctx, cr.Spec.Username)
+	if err != nil {
+		return reconciler.ExternalObservation{}, fmt.Errorf("cannot query identity provider: %w", err)
+	}
+
 	names, known := settledNames(cr, e.clock())
+	if known && !disabled {
+		known = false // the account is enabled again, or the username leads to another one
+	}
 	if !known {
 		names = e.platformNames(ctx, cr)
 		setNames(cr, names, metav1.NewTime(e.clock()))
@@ -529,11 +540,6 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 		}
 	}
 	scope := setGrantsChecked(cr, found)
-
-	disabled, err := e.gw.IsDisabled(ctx, cr.Spec.Username)
-	if err != nil {
-		return reconciler.ExternalObservation{}, fmt.Errorf("cannot query identity provider: %w", err)
-	}
 
 	// A sign-out keeps the consent the user gave each client (an agent): looked
 	// for on every pass, so one that comes back is revoked too.
@@ -667,6 +673,12 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 
 	username := cr.Spec.Username
 
+	// Asked again right before anything is written: the names, and whose account the username is, may be a poll old.
+	names := e.platformNames(ctx, cr)
+	if names.changed {
+		return nil
+	}
+
 	// 1. Identity provider hook points: disable the account, then fire the
 	// OIDC back-channel logout so every active session dies at once. Each
 	// write the gateway sends is one record, a failed one included; a call
@@ -747,8 +759,7 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 	// 2. Revoke every grant still bound to the user. Each delete is one
 	// record, a failed one included; one that finds the object already gone
 	// changed nothing and is counted.
-	// Asked again right before anything is deleted: the names of the observation may be a poll old.
-	found, err := e.listGrants(ctx, cr, e.platformNames(ctx, cr).search)
+	found, err := e.listGrants(ctx, cr, names.search)
 	if err != nil {
 		return err
 	}
@@ -853,6 +864,18 @@ func (e *external) reactivate(ctx context.Context, cr *userlifecyclev1alpha1.Use
 	defer end()
 
 	username := cr.Spec.Username
+	if id := cr.Status.AccountID; id != "" {
+		switch acc, err := e.gw.Account(ctx, username); {
+		case err != nil:
+			return fmt.Errorf("cannot query identity provider: %w", err)
+		case acc.Found && acc.ID != id:
+			cr.SetConditions(commonv1.Condition{Type: userlifecyclev1alpha1.TypeAccountEnabled, Status: metav1.ConditionFalse,
+				LastTransitionTime: metav1.Now(), Reason: userlifecyclev1alpha1.ReasonAccountChanged,
+				Message: "the username belongs to another account now than the one this lifecycle disabled: neither is touched"})
+			cr.Status.AccountDisabledAt, cr.Status.AccountID = nil, ""
+			return nil
+		}
+	}
 	w, err := e.gw.Enable(ctx, username)
 	switch {
 	case errors.Is(err, idp.ErrUserNotFound):

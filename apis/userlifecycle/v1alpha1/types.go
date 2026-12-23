@@ -179,12 +179,14 @@ const (
 	//     spec.username only, and the de-provisioning can complete, as it always could.
 	//   - False with any other reason: the de-provisioning does NOT complete. UserNotFound: the provider has no account of this
 	//     username, so none was disabled. NameHeldByAnother: the platform's username belongs to another identity. OwnerUnknown: grants
-	//     carry a username nobody has signed in with. IdentityNotChecked: no answer. What cannot be told apart is never deleted.
+	//     carry a username nobody has signed in with. AccountChanged: the username now belongs to another account than the one in
+	//     status.accountID; make a new UserLifecycle if that one is meant. IdentityNotChecked: no answer. What cannot be told apart is never deleted.
 	TypeNamesChecked commonv1.ConditionType = "NamesChecked"
 
 	ReasonNamesConfirmed     commonv1.ConditionReason = "Confirmed"
 	ReasonNamesNotAsked      commonv1.ConditionReason = "NotAsked"
 	ReasonNameHeldByAnother  commonv1.ConditionReason = "NameHeldByAnother"
+	ReasonAccountChanged     commonv1.ConditionReason = "AccountChanged"
 	ReasonOwnerUnknown       commonv1.ConditionReason = "OwnerUnknown"
 	ReasonIdentityNotChecked commonv1.ConditionReason = "IdentityNotChecked"
 
@@ -259,6 +261,12 @@ type UserLifecycleStatus struct {
 
 	// DeprovisionedAt: when de-provisioning completed.
 	DeprovisionedAt *metav1.Time `json:"deprovisionedAt,omitempty"`
+
+	// AccountID: the id of the account at the identity provider that this deactivation is about, noted when it was first found. The
+	// username can later belong to another account (a rename, an account made again): that one is never disabled, enabled or
+	// de-provisioned by this UserLifecycle. Removed when the user is Active again.
+	// +optional
+	AccountID string `json:"accountID,omitempty"`
 
 	// AccountDisabledAt: when THIS UserLifecycle disabled the account at the
 	// identity provider (the write was sent and answered). It is the only

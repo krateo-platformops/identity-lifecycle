@@ -39,6 +39,8 @@ type personNames struct {
 	// determined: authn answered for this account; platform is then the full result (possibly none).
 	determined bool
 	platform   []string
+	// changed: the username leads to another account than the one this deactivation is about. Nothing at all is done then.
+	changed bool
 }
 
 // namesAskAgain is how long a settled answer is used: authn writes a record for every question, so a person who is long gone is not
@@ -83,6 +85,12 @@ func (e *external) platformNames(ctx context.Context, cr *userlifecyclev1alpha1.
 			out.message = fmt.Sprintf("the identity provider has no account %q, so none was disabled: spec.username must be the username at the identity provider%s", username, notDone)
 		}
 		return out
+	case cr.Status.AccountID != "" && acc.ID != cr.Status.AccountID:
+		return personNames{changed: true, reason: userlifecyclev1alpha1.ReasonAccountChanged,
+			message: fmt.Sprintf("the username %q belongs to another account now than when this deactivation began: neither the account nor any grant is touched. If the new account is meant, make a new UserLifecycle for it%s", username, notDone)}
+	}
+	cr.Status.AccountID = acc.ID
+	switch {
 	case e.names == nil:
 		return asIs
 	case acc.Issuer == "":
