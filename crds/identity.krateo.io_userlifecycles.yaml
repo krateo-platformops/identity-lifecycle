@@ -275,6 +275,13 @@ spec:
                   that is True counts for the object as it is only when this equals metadata.generation. Set only together with GrantsRemoved.
                 format: int64
                 type: integer
+              identityResourceUsernames:
+                description: |-
+                  IdentityResourceUsernames: usernames under which only identity resources (spec.identityResources) are looked for, never role
+                  bindings. Read it together with platformUsernamesDeterminedAt.
+                items:
+                  type: string
+                type: array
               lastGrantDeletedAt:
                 description: |-
                   LastGrantDeletedAt is the time of the last deletion of a grant of this person. It is committed to the API server before the
