@@ -362,12 +362,18 @@ type CRMStatus struct {
 	// CRM copy is on): the request holds the only link to the contact.
 	RetentionDoneAt *metav1.Time `json:"retentionDoneAt,omitempty"`
 
-	// RetentionResult: what the cleanup did: archived, cleared or notfound.
-	// +kubebuilder:validation:Enum=archived;cleared;notfound
+	// RetentionResult: what the cleanup did: archived, cleared, notfound, or removedearlier (the contact was
+	// already gone when an interrupted cleanup was resumed: an earlier try of it presumably removed the contact).
+	// +kubebuilder:validation:Enum=archived;cleared;notfound;removedearlier
 	RetentionResult string `json:"retentionResult,omitempty"`
 
 	// RetentionRecordedAt: when the audit sink accepted the record of the cleanup.
 	RetentionRecordedAt *metav1.Time `json:"retentionRecordedAt,omitempty"`
+
+	// RetentionIntentAt: when the audit sink accepted the intent of the cleanup that is under way. A cleanup that finds
+	// it set was interrupted after the CRM may have been called: it writes no second intent under the same request id.
+	// Cleared together with retentionRequestId.
+	RetentionIntentAt *metav1.Time `json:"retentionIntentAt,omitempty"`
 
 	// RetentionRequestID: the request id of the audit records of the cleanup that is under way (its intent and its
 	// result share it). It is stored before the intent is written, so that after a restart the result closes the same
@@ -386,6 +392,8 @@ const (
 	CRMCleanupArchived = "archived"
 	CRMCleanupCleared  = "cleared"
 	CRMCleanupNotFound = "notfound"
+	// CRMCleanupRemovedEarlier: a resumed cleanup (an intent was accepted already) found the contact gone; presumably an earlier try removed it.
+	CRMCleanupRemovedEarlier = "removedearlier"
 )
 
 // ConflictStatus is the retry of a Conflict: the controller re-checks the

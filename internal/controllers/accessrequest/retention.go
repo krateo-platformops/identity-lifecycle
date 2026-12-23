@@ -14,6 +14,8 @@ import (
 	"go.opentelemetry.io/otel/metric"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
@@ -68,6 +70,7 @@ const (
 	bodyCRMCleanupStarted                      = "crm contact cleanup after retention started"
 	bodyCRMCleanupFailed                       = "crm contact cleanup after retention failed"
 	bodyCRMNotFound                            = "crm contact not found at retention: nothing to remove"
+	bodyCRMRemovedEarlier                      = "crm contact not found when an interrupted cleanup was resumed: an earlier attempt may have removed it"
 	reasonRetentionBlock  plumbingevent.Reason = "RetentionBlocked"
 	reasonRetentionDelete plumbingevent.Reason = "RetentionDeleted"
 	actionRetention       plumbingevent.Action = "Retention"
@@ -367,6 +370,61 @@ func (r *retention) patchStatus(ctx context.Context, cr *accessrequestv1alpha1.A
 	return r.c.kube.Status().Patch(ctx, cr, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
 }
 
+// errRequestReplaced: the request the cleanup was started for is gone and another one has its name.
+var errRequestReplaced = errors.New("the request was deleted and made again under the same name")
+
+// storeBackoff: a conflict only means "read again"; ten steps are far more than another writer of one request needs.
+var storeBackoff = wait.Backoff{Steps: 10, Duration: 20 * time.Millisecond, Factor: 1.5, Jitter: 0.1}
+
+// patchStatusAfterCRM stores what the cleanup did, from the moment its intent is accepted. The CRM may have acted by now, so the
+// result must not be lost to a conflict with another writer of the request, or the next pass would repeat the cleanup. Each try reads
+// the request FRESH (uncached): gone is an error (reason notfound); another uid is an error (reason replaced) and nothing is written,
+// so the result of this cleanup never lands on a request made again under the same name (the uid in a status patch would be dropped
+// by the API server, so it is checked here); then mutate is applied to the fresh status and patched with the resource version
+// checked, a conflict reading it again. The stored state is copied back into cr for the steps that follow. A failure is logged with
+// its reason, so that it is known and not inferred. mutate runs on the fresh object: it sets the retention fields only.
+func (r *retention) patchStatusAfterCRM(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest, what string, mutate func(*accessrequestv1alpha1.AccessRequestStatus)) error {
+	var stored *accessrequestv1alpha1.AccessRequest
+	uid := cr.UID // kept before the first write: the comparison never depends on what a client does to cr on an error
+	err := retry.OnError(storeBackoff, kerrors.IsConflict, func() error {
+		fresh := &accessrequestv1alpha1.AccessRequest{}
+		if err := r.c.reader.Get(ctx, client.ObjectKeyFromObject(cr), fresh); err != nil {
+			return err
+		}
+		if fresh.UID != uid {
+			return errRequestReplaced
+		}
+		base := fresh.DeepCopy()
+		mutate(&fresh.Status)
+		if err := r.c.kube.Status().Patch(ctx, fresh, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
+			return err
+		}
+		stored = fresh
+		return nil
+	})
+	if err != nil {
+		r.log.Info("Storing the state of the CRM cleanup failed", "request", cr.Name, "stored", what, "reason", storeFailureReason(err), "error", err.Error())
+		return err
+	}
+	stored.DeepCopyInto(cr)
+	return nil
+}
+
+// storeFailureReason names why a status store failed: replaced, conflict, timeout, notfound (the request is gone), or error.
+func storeFailureReason(err error) string {
+	switch {
+	case errors.Is(err, errRequestReplaced):
+		return "replaced"
+	case kerrors.IsConflict(err):
+		return "conflict"
+	case errors.Is(err, context.DeadlineExceeded), kerrors.IsTimeout(err), kerrors.IsServerTimeout(err):
+		return "timeout"
+	case kerrors.IsNotFound(err):
+		return "notfound"
+	}
+	return "error"
+}
+
 // withPreview marks the record with whether the namespace is the preview sandbox, read from
 // the apiserver, never from the object.
 func (r *retention) withPreview(ctx context.Context, ev audit.Event) audit.Event {
@@ -448,6 +506,7 @@ func (r *retention) cleanCRM(ctx context.Context, cr *accessrequestv1alpha1.Acce
 		// The id is stored in the request's status BEFORE the intent: after a restart the result closes the same
 		// intent, never an intent of its own that nothing closes.
 		reqID := ""
+		resumed := st != nil && st.RetentionIntentAt != nil // an intent was accepted already: an earlier pass may have called the CRM
 		if st != nil {
 			reqID = st.RetentionRequestID
 		}
@@ -465,22 +524,35 @@ func (r *retention) cleanCRM(ctx context.Context, cr *accessrequestv1alpha1.Acce
 		}
 		intent := crmCleanupIntent(cr, r.c.crm.Name())
 		intent.ServerAddress = r.c.crm.CleanupAddress()
-		if !r.sink.Confirm(ctx, intentOf(r.withPreview(ctx, intent), reqID)) {
-			return false, r.hold(ctx, cr, now, accessrequestv1alpha1.ReasonAuditRecordNotConfirmed,
-				"the audit record of the CRM cleanup is not confirmed: the audit plane is off or the sink did not accept it")
+		if !resumed {
+			if !r.sink.Confirm(ctx, intentOf(r.withPreview(ctx, intent), reqID)) {
+				return false, r.hold(ctx, cr, now, accessrequestv1alpha1.ReasonAuditRecordNotConfirmed,
+					"the audit record of the CRM cleanup is not confirmed: the audit plane is off or the sink did not accept it")
+			}
+			at := metav1.NewTime(now)
+			if err := r.patchStatusAfterCRM(ctx, cr, "intent", func(s *accessrequestv1alpha1.AccessRequestStatus) {
+				if s.CRM == nil {
+					s.CRM = &accessrequestv1alpha1.CRMStatus{}
+				}
+				s.CRM.RetentionIntentAt = &at
+			}); err != nil {
+				return false, fmt.Errorf("the audit intent of the CRM cleanup was confirmed but cannot be persisted: %w", err)
+			}
 		}
 		result, err := r.crmCleanup(ctx, cr)
 		if err != nil {
 			failed := intent
 			failed.Message = bodyCRMCleanupFailed
+			// Known and accepted: if storing this failed attempt fails afterwards (the API server away), the next pass writes a second
+			// result under the same request id.
 			r.sink.Record(ctx, resultOf(r.withPreview(ctx, failed), reqID, audit.OutcomeFailure))
 			next := metav1.NewTime(now)
-			perr := r.patchStatus(ctx, cr, func(s *accessrequestv1alpha1.AccessRequestStatus) {
+			perr := r.patchStatusAfterCRM(ctx, cr, "failed attempt", func(s *accessrequestv1alpha1.AccessRequestStatus) {
 				if s.CRM == nil {
 					s.CRM = &accessrequestv1alpha1.CRMStatus{}
 				}
 				s.CRM.Provider = r.c.crm.Name()
-				s.CRM.RetentionRequestID = "" // the next attempt is a new cleanup: a new intent and its own id
+				s.CRM.RetentionRequestID, s.CRM.RetentionIntentAt = "", nil // the next attempt is a new cleanup: a new intent and its own id
 				s.CRM.RetentionFailures++
 				next = metav1.NewTime(now.Add(backoff(s.CRM.RetentionFailures)))
 				s.CRM.RetentionNextAttemptAt = &next
@@ -492,8 +564,12 @@ func (r *retention) cleanCRM(ctx context.Context, cr *accessrequestv1alpha1.Acce
 			}
 			return false, perr
 		}
+		if resumed && result == accessrequestv1alpha1.CRMCleanupNotFound {
+			// The contact is gone, and an earlier try of this cleanup had been started: the CRM was probably called by it.
+			result = accessrequestv1alpha1.CRMCleanupRemovedEarlier
+		}
 		at := metav1.NewTime(now)
-		if err := r.patchStatus(ctx, cr, func(s *accessrequestv1alpha1.AccessRequestStatus) {
+		if err := r.patchStatusAfterCRM(ctx, cr, "result", func(s *accessrequestv1alpha1.AccessRequestStatus) {
 			if s.CRM == nil {
 				s.CRM = &accessrequestv1alpha1.CRMStatus{}
 			}
@@ -518,8 +594,11 @@ func (r *retention) cleanCRM(ctx context.Context, cr *accessrequestv1alpha1.Acce
 				"the audit record of the CRM cleanup is not confirmed: the audit plane is off or the sink did not accept it")
 		}
 		at := metav1.NewTime(now)
-		if err := r.patchStatus(ctx, cr, func(s *accessrequestv1alpha1.AccessRequestStatus) {
-			s.CRM.RetentionRecordedAt, s.CRM.RetentionRequestID = &at, ""
+		if err := r.patchStatusAfterCRM(ctx, cr, "record", func(s *accessrequestv1alpha1.AccessRequestStatus) {
+			if s.CRM == nil {
+				s.CRM = &accessrequestv1alpha1.CRMStatus{}
+			}
+			s.CRM.RetentionRecordedAt, s.CRM.RetentionRequestID, s.CRM.RetentionIntentAt = &at, "", nil
 		}); err != nil {
 			return false, fmt.Errorf("the CRM cleanup record was confirmed but cannot be persisted: %w", err)
 		}
@@ -553,6 +632,8 @@ func crmCleanupEvent(cr *accessrequestv1alpha1.AccessRequest, provider string) a
 		ev.Message, ev.Verb, ev.HTTPMethod = bodyCRMArchived, "delete", "DELETE"
 	case accessrequestv1alpha1.CRMCleanupCleared:
 		ev.Message, ev.Verb, ev.HTTPMethod = bodyCRMCleared, "patch", "PATCH"
+	case accessrequestv1alpha1.CRMCleanupRemovedEarlier:
+		ev.Message, ev.Verb, ev.HTTPMethod = bodyCRMRemovedEarlier, "delete", "DELETE" // the intent's verb: intent and result describe one change (the body says this pass only read)
 	default:
 		ev.Message, ev.Verb, ev.HTTPMethod = bodyCRMNotFound, "get", "GET"
 	}

@@ -15,7 +15,11 @@ import (
 	"github.com/krateo-platformops/audit"
 	"github.com/krateo-platformops/audit/audittest"
 	"go.opentelemetry.io/otel/sdk/log"
+	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
@@ -38,6 +42,8 @@ type fakeGateway struct {
 	archiveErr error
 	updateErr  error
 	updated    map[string]string
+	// onArchive, when set, runs inside the archive call: another writer touching the request while HubSpot is being called.
+	onArchive func()
 }
 
 func (g *fakeGateway) rec(k, a string) {
@@ -66,6 +72,9 @@ func (g *fakeGateway) Subscribed(_ context.Context, _, _ string, _ int64) (bool,
 }
 func (g *fakeGateway) ArchiveContact(_ context.Context, _, id string) (hubspot.Write, error) {
 	g.rec("archive", id)
+	if g.onArchive != nil {
+		g.onArchive()
+	}
 	return hubspot.Write{Method: http.MethodDelete, Status: 204}, g.archiveErr
 }
 func (g *fakeGateway) UpdateContact(_ context.Context, _ string, ref hubspot.ContactRef, p map[string]string) (hubspot.Write, error) {
@@ -494,4 +503,228 @@ func TestCRMCleanupRecordCarriesTheProvider(t *testing.T) {
 			t.Fatalf("%s carries a CRM provider", e.Action)
 		}
 	}
+}
+
+// Another writer touches the request while HubSpot is being called: the CRM has acted, so the result is stored whatever the
+// request's resource version has become. The cleanup is not repeated (a second pass would find the contact gone), and its audit
+// trail is one intent and one result, of the archive, under one request id.
+func TestHubSpotCleanupIsStoredAfterAConcurrentWrite(t *testing.T) {
+	form := at0(2 * retentionWindow)
+	gw := &fakeGateway{contact: &hubspot.Contact{ID: "42", CreatedAt: form.Add(time.Second)}}
+	h := hsRetHarness(t, gw, form, true)
+	gw.onArchive = func() {
+		cur, ok := h.get("old")
+		if !ok {
+			t.Fatal("the request is gone")
+		}
+		cur.Annotations = map[string]string{"example.invalid/touched": "yes"}
+		if err := h.kube.Update(context.Background(), cur); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.sweep()
+	h.mustBeDeleted("old")
+	archives, intents, results := 0, 0, 0
+	for _, c := range gw.calls {
+		if c.kind == "archive" {
+			archives++
+		}
+	}
+	ids := map[string]bool{}
+	for _, e := range h.sink.events {
+		if e.Action != auditActionCRMCleanup {
+			continue
+		}
+		ids[e.RequestID] = true
+		if e.RecordPhase == audit.RecordPhaseIntent {
+			intents++
+		} else {
+			results++
+		}
+	}
+	if archives != 1 || intents != 1 || results != 1 || len(ids) != 1 {
+		t.Fatalf("archive calls %d, intents %d, results %d, request ids %d: want 1, 1, 1, 1", archives, intents, results, len(ids))
+	}
+}
+
+// A pass that finds an accepted intent (status.crm.retentionIntentAt) was interrupted after the CRM may have been called: it
+// sends no second intent under the same request id, and a contact that is gone is said to have been removed by an earlier try.
+func TestInterruptedCleanupSendsNoSecondIntentAndSaysTheContactWasRemovedEarlier(t *testing.T) {
+	form := at0(2 * retentionWindow)
+	gw := &fakeGateway{} // no contact any more
+	h := hsRetHarness(t, gw, form, true)
+	cr := h.mustExist("old")
+	acc := metav1.NewTime(h.now)
+	cr.Status.CRM.RetentionRequestID, cr.Status.CRM.RetentionIntentAt = "11111111-1111-4111-8111-111111111111", &acc
+	if err := h.kube.Status().Update(context.Background(), cr); err != nil {
+		t.Fatal(err)
+	}
+	h.sweep()
+	h.mustBeDeleted("old")
+	for _, e := range h.sink.events {
+		if e.Action == auditActionCRMCleanup && e.RecordPhase == audit.RecordPhaseIntent {
+			t.Fatalf("a second intent was sent for the interrupted cleanup")
+		}
+	}
+	res := h.sink.result(auditActionCRMCleanup)
+	if res.Message != bodyCRMRemovedEarlier || res.Outcome != audit.OutcomeSuccess || res.RequestID != "11111111-1111-4111-8111-111111111111" {
+		t.Fatalf("the result: %q, %s, id %s", res.Message, res.Outcome, res.RequestID)
+	}
+}
+
+// The result of a cleanup has the verb of its intent: the two records share a request id and describe one change, and whoever
+// filters for changes must not see an intent without its result. KNOWN DIFFERENCES, as released: a cleared contact (result
+// patch, intent delete) and a contact not found (result get, intent delete). They are asserted as they are, so that a change
+// is noticed and decided, not made by accident.
+func TestCleanupResultVerbIsTheIntentsVerb(t *testing.T) {
+	form := at0(2 * retentionWindow)
+	for _, c := range []struct {
+		name        string
+		gw          *fakeGateway
+		resumed     bool
+		wantVerb    string
+		knownDiffer bool
+	}{
+		{"archived", &fakeGateway{contact: &hubspot.Contact{ID: "42", CreatedAt: form.Add(time.Second)}}, false, "delete", false},
+		{"removed earlier", &fakeGateway{}, true, "delete", false},
+		{"cleared (known difference)", &fakeGateway{contact: &hubspot.Contact{ID: "42", CreatedAt: form.Add(time.Second)}, subscribed: true}, false, "patch", true},
+		{"not found (known difference)", &fakeGateway{}, false, "get", true},
+	} {
+		h := hsRetHarness(t, c.gw, form, true)
+		var crBefore *accessrequestv1alpha1.AccessRequest
+		if c.resumed {
+			cr := h.mustExist("old")
+			crBefore = cr.DeepCopy()
+			acc := metav1.NewTime(h.now)
+			cr.Status.CRM.RetentionRequestID, cr.Status.CRM.RetentionIntentAt = "22222222-2222-4222-8222-222222222222", &acc
+			if err := h.kube.Status().Update(context.Background(), cr); err != nil {
+				t.Fatal(err)
+			}
+		}
+		h.sweep()
+		h.mustBeDeleted("old")
+		var intent, result *audit.Event
+		for i := range h.sink.events {
+			e := &h.sink.events[i]
+			if e.Action != auditActionCRMCleanup {
+				continue
+			}
+			if e.RecordPhase == audit.RecordPhaseIntent {
+				intent = e
+			} else {
+				result = e
+			}
+		}
+		if c.resumed {
+			// the intent of the interrupted attempt was sent by an earlier pass: the verb to compare with is the usual one
+			intent = &audit.Event{Verb: crmCleanupIntent(crBefore, "x").Verb}
+		}
+		if intent == nil || result == nil {
+			t.Fatalf("%s: intent %v, result %v", c.name, intent, result)
+		}
+		if result.Verb != c.wantVerb {
+			t.Errorf("%s: result verb %q, want %q", c.name, result.Verb, c.wantVerb)
+		}
+		if same := result.Verb == intent.Verb; same == c.knownDiffer {
+			t.Errorf("%s: result verb %q, intent verb %q (a known difference: %v)", c.name, result.Verb, intent.Verb, c.knownDiffer)
+		}
+	}
+}
+
+// intercepting wraps the harness's client so that a status patch can be refused.
+func (h *retHarness) interceptStatusPatch(f func() error) {
+	h.t.Helper()
+	wc, ok := h.kube.(client.WithWatch)
+	if !ok {
+		h.t.Fatal("the harness client cannot be wrapped")
+	}
+	h.ret.c.kube = interceptor.NewClient(wc, interceptor.Funcs{
+		SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			if err := f(); err != nil {
+				return err
+			}
+			return c.SubResource(sub).Patch(ctx, obj, patch, opts...)
+		},
+	})
+}
+
+// Three conflicts in a row after the CRM call: the result is read again and stored, never lost, and the cleanup is not repeated.
+func TestHubSpotCleanupIsStoredAfterThreeConflictsInARow(t *testing.T) {
+	form := at0(2 * retentionWindow)
+	gw := &fakeGateway{contact: &hubspot.Contact{ID: "42", CreatedAt: form.Add(time.Second)}}
+	h := hsRetHarness(t, gw, form, true)
+	archived, conflicts := false, 0
+	gw.onArchive = func() { archived = true }
+	h.interceptStatusPatch(func() error {
+		if archived && conflicts < 3 {
+			conflicts++
+			return kerrors.NewConflict(schema.GroupResource{Group: "identity.krateo.io", Resource: "accessrequests"}, "old", errors.New("the object has been modified"))
+		}
+		return nil
+	})
+	h.sweep()
+	h.mustBeDeleted("old")
+	if conflicts != 3 {
+		t.Fatalf("%d conflicts were returned, want 3", conflicts)
+	}
+	n := 0
+	for _, c := range gw.calls {
+		if c.kind == "archive" {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("%d archive calls, want 1 (the cleanup is not repeated)", n)
+	}
+	if body := h.sink.result(auditActionCRMCleanup).Message; body != bodyCRMArchived {
+		t.Fatalf("result body %q", body)
+	}
+}
+
+// The request is deleted and made again under the same name while the CRM is called: the result is not written to the new one.
+func TestHubSpotCleanupResultIsNotWrittenToAReplacedRequest(t *testing.T) {
+	form := at0(2 * retentionWindow)
+	gw := &fakeGateway{contact: &hubspot.Contact{ID: "42", CreatedAt: form.Add(time.Second)}}
+	h := hsRetHarness(t, gw, form, true)
+	gw.onArchive = func() {
+		old := h.mustExist("old")
+		if err := h.kube.Delete(context.Background(), old); err != nil {
+			t.Fatal(err)
+		}
+		now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+		fresh := decidedRequest("old", accessrequestv1alpha1.DecisionApproved, accessrequestv1alpha1.PhaseEmailQueued, 2*retentionWindow, now)
+		fresh.UID = "uid-another-request"
+		if err := h.kube.Create(context.Background(), fresh); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := h.ret.sweep(context.Background()); !errors.Is(err, errRequestReplaced) {
+		t.Fatalf("sweep error = %v, want errRequestReplaced", err)
+	}
+	cur, ok := h.get("old")
+	if !ok {
+		t.Fatal("the new request was deleted")
+	}
+	if string(cur.UID) != "uid-another-request" {
+		t.Fatalf("uid %s", cur.UID)
+	}
+	if st := cur.Status.CRM; st != nil && (st.RetentionDoneAt != nil || st.RetentionResult != "" || st.RetentionRecordedAt != nil) {
+		t.Fatalf("the result of the old request's cleanup was written to the new one: %+v", st)
+	}
+}
+
+// The request is gone when the result is to be stored: an error, nothing recreated.
+func TestHubSpotCleanupResultOfAGoneRequestIsAnError(t *testing.T) {
+	form := at0(2 * retentionWindow)
+	gw := &fakeGateway{contact: &hubspot.Contact{ID: "42", CreatedAt: form.Add(time.Second)}}
+	h := hsRetHarness(t, gw, form, true)
+	gw.onArchive = func() {
+		if err := h.kube.Delete(context.Background(), h.mustExist("old")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := h.ret.sweep(context.Background()); !kerrors.IsNotFound(err) {
+		t.Fatalf("sweep error = %v, want a not found", err)
+	}
+	h.mustBeDeleted("old")
 }
