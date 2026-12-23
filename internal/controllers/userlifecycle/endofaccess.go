@@ -65,9 +65,8 @@ func (e *external) endOn() bool {
 	return e.markOn() || e.searchEverywhere() || e.reportShared()
 }
 
-// signInWindow is how long after the account was disabled a sign-in that was already in progress can still finish: authn finishes it all
-// the same and writes a binding under the platform's name at its very end, normally within seconds and at most about five minutes. For this
-// long an answer about the person's names is not settled (authn is asked at every pass), and GrantsRemoved cannot be True.
+// signInWindow is how long after the account was disabled the person's names are asked again at every pass and GrantsRemoved cannot be
+// True, so that a sign-in that was being processed at that moment is covered too: what it writes is found and deleted.
 const signInWindow = 10 * time.Minute
 
 // windowEnd is when the window of this deactivation ends: counted from the moment the account was disabled, or, until it is known, from
@@ -329,8 +328,8 @@ func patchOf(lbls, annotations map[string]any) client.Patch {
 }
 
 // setMarks puts the mark on every namespace that lacks it, before anything is deleted. One record and one event per namespace really
-// changed; a namespace that has the mark is not written. It stops at the first failure, and the pass goes on with the deletions all
-// the same: a leaver must not keep access because a mark could not be set. GrantsRemoved says MarkMissing then.
+// changed; a namespace that has the mark is not written. Every namespace is tried and the failures are joined; the pass goes on with the deletions
+// all the same: a leaver must not keep access because a mark could not be set. GrantsRemoved says MarkMissing then.
 func (e *external) setMarks(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, nss []corev1.Namespace) (int, error) {
 	set := 0
 	var errs []error
@@ -615,7 +614,9 @@ func (e *external) observeEnd(ctx context.Context, cr *userlifecyclev1alpha1.Use
 
 	v := decide(endState{names: names, username: cr.Spec.Username, hasIdP: cr.Spec.IdentityProvider != nil, markOn: e.markOn(), everyWhere: e.searchEverywhere(),
 		unmarked: unmarked, deletable: deletable, shared: shared, pending: pending, window: e.inWindow(cr), look: e.secondLook()})
-	if v.status == metav1.ConditionTrue {
+	// The read from the API server is made when the condition becomes True (or the generation changed); afterwards the search in the cache
+	// is enough, and it sets the condition back to False when something appears.
+	if v.status == metav1.ConditionTrue && (prev.Status != metav1.ConditionTrue || cr.Status.GrantsRemovedObservedGeneration != cr.Generation) {
 		v = e.finalRead(ctx, names.search, v)
 	}
 	if e.markOn() {

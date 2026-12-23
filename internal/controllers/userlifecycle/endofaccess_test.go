@@ -1603,3 +1603,27 @@ func TestDisablingFailsThenWorks(t *testing.T) {
 	x.passes(t, 2)
 	x.wantCond(t, "True", "NothingLeft")
 }
+
+// The read from the API server is made when the condition becomes True: two more passes at True make none, and a binding that appears
+// is still found by the search in the cache and sets the condition back.
+func TestFinalReadOnlyWhenBecomingTrue(t *testing.T) {
+	x := newEndFx(t, fullEnd())
+	x.passes(t, 2)
+	x.clk.Advance(time.Minute)
+	x.passes(t, 2)
+	x.wantCond(t, "True", "NothingLeft")
+	reads := x.finalReads
+	if reads == 0 {
+		t.Fatal("no final read when it became True")
+	}
+	x.passes(t, 3)
+	x.wantCond(t, "True", "NothingLeft")
+	if x.finalReads != reads {
+		t.Fatalf("%d more final reads while it stayed True", x.finalReads-reads)
+	}
+	x.makeBinding(t, "owned")
+	x.pass(t)
+	if s, _ := x.cond(t); s == "True" {
+		t.Fatal("still True with a binding back")
+	}
+}

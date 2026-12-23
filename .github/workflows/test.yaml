@@ -62,6 +62,8 @@ jobs:
           version: v3.19.0
       - name: the chart renders under the values.yaml of its previous releases (an upgrade that carries old values)
         run: python3 hack/check-old-values.py
+      - name: generated files and both CRD copies are what the generator writes now
+        run: make generate && git diff --exit-code -- crds helm/identity-lifecycle-crds apis
       - name: CRDs in the CRD chart match crds/ (one source, no drift)
         run: diff -r crds helm/identity-lifecycle-crds/templates
       - name: helm lint --strict and render every chart (identity-lifecycle, identity-lifecycle-crds)
