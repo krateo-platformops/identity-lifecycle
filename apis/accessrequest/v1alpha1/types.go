@@ -385,6 +385,12 @@ type CRMStatus struct {
 	// Cleared together with retentionRequestId.
 	RetentionIntentAt *metav1.Time `json:"retentionIntentAt,omitempty"`
 
+	// CleanupStartedBy: how the cleanup of the CRM copy was started, retention's sweep or the request's deletion (a decider's delete). Set once
+	// when the cleanup begins, kept across failed attempts, cleared when the result is recorded. It decides the text of the audit records of the
+	// cleanup, so that a record never says something that did not happen. Empty is read as retention.
+	// +kubebuilder:validation:Enum=retention;deletion
+	CleanupStartedBy string `json:"cleanupStartedBy,omitempty"`
+
 	// RetentionContactID: the CRM's own id of the contact the cleanup found, stored before the cleanup changes anything. A later
 	// attempt (the first was interrupted) looks the contact up by this id and not by the address again, so that a contact that is
 	// gone, or that sits in the CRM's recycle bin, is told from one that never existed. Cleared when the result is recorded.
@@ -402,6 +408,12 @@ type CRMStatus struct {
 	// RetentionNextAttemptAt: the cleanup is not retried before this time (doubling backoff).
 	RetentionNextAttemptAt *metav1.Time `json:"retentionNextAttemptAt,omitempty"`
 }
+
+// The values of status.crm.cleanupStartedBy.
+const (
+	CRMCleanupStartedByRetention = "retention"
+	CRMCleanupStartedByDeletion  = "deletion"
+)
 
 // The values of status.crm.contactBeforeCopy.
 const (

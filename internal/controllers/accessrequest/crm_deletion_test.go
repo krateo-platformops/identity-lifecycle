@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/krateo-platformops/audit"
 	"github.com/krateo-platformops/provider-runtime/pkg/logging"
 	"github.com/krateo-platformops/provider-runtime/pkg/reconciler"
 	"go.opentelemetry.io/otel/sdk/metric"
@@ -84,7 +85,7 @@ func TestDeletionByHandErasesARejectedRequestsContact(t *testing.T) {
 	if got := gw.kinds(); got != "find,subscribed,erase" {
 		t.Fatalf("calls = %s", got)
 	}
-	if body := sink.result(auditActionCRMCleanup).Message; body != bodyCRMErased {
+	if body := sink.result(auditActionCRMCleanup).Message; body != bodyDelCRMErased {
 		t.Fatalf("audit result %q", body)
 	}
 	// What HubSpot then holds: nothing for the address, so a new request for it is asked "absent".
@@ -101,11 +102,11 @@ func TestDeletionByHandFollowsTheDecision(t *testing.T) {
 		decision, want, body string
 		cfg                  hubspot.Config
 	}{
-		{accessrequestv1alpha1.DecisionApproved, "find,subscribed,archive", bodyCRMArchived, eraseCfg(hubspot.RemovalErase, hubspot.RemovalArchive)},
-		{accessrequestv1alpha1.DecisionApproved, "find,clear", bodyCRMCleared, eraseCfg(hubspot.RemovalErase, hubspot.RemovalKeep)},
-		{accessrequestv1alpha1.DecisionRejected, "find,subscribed,erase", bodyCRMErased, eraseCfg(hubspot.RemovalErase, hubspot.RemovalKeep)},
+		{accessrequestv1alpha1.DecisionApproved, "find,subscribed,archive", bodyDelCRMArchived, eraseCfg(hubspot.RemovalErase, hubspot.RemovalArchive)},
+		{accessrequestv1alpha1.DecisionApproved, "find,clear", bodyDelCRMCleared, eraseCfg(hubspot.RemovalErase, hubspot.RemovalKeep)},
+		{accessrequestv1alpha1.DecisionRejected, "find,subscribed,erase", bodyDelCRMErased, eraseCfg(hubspot.RemovalErase, hubspot.RemovalKeep)},
 		// A decision that is not clearly approved or rejected keeps the contact: only our properties are cleared.
-		{accessrequestv1alpha1.DecisionPending, "find,clear", bodyCRMCleared, eraseCfg(hubspot.RemovalErase, hubspot.RemovalErase)},
+		{accessrequestv1alpha1.DecisionPending, "find,clear", bodyDelCRMCleared, eraseCfg(hubspot.RemovalErase, hubspot.RemovalErase)},
 	} {
 		t.Run(c.decision+" "+c.want, func(t *testing.T) {
 			gw := &eraseGateway{fakeGateway: &fakeGateway{contact: &hubspot.Contact{ID: "42", CreatedAt: copied.Add(time.Second)}}}
@@ -163,7 +164,7 @@ func TestDeletionByHandWaitsForTheCRM(t *testing.T) {
 	}
 	h.reconcile()
 	h.mustBeGone()
-	if body := sink.result(auditActionCRMCleanup).Message; body != bodyCRMErased {
+	if body := sink.result(auditActionCRMCleanup).Message; body != bodyDelCRMErased {
 		t.Fatalf("audit result %q", body)
 	}
 }
@@ -250,5 +251,103 @@ func TestDeletionByHandUsesTheAttemptTimeWhenTheCopyIsNotConfirmed(t *testing.T)
 	}
 	if got := gw.kinds(); got != "find,subscribed,erase" {
 		t.Fatalf("with the attempt time: calls = %s", got)
+	}
+}
+
+// intentOf is the cleanup's intent record the sink was given.
+func (s *fakeSink) intentOf(action string) audit.Event {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out audit.Event
+	for _, e := range s.events {
+		if e.Action == action && e.RecordPhase == audit.RecordPhaseIntent {
+			out = e
+		}
+	}
+	return out
+}
+
+// The records of a cleanup started by the deletion say "at the request's deletion", never "after retention"; those of a cleanup retention
+// started keep retention's texts even when the deletion finishes it.
+func TestAuditTextsFollowHowTheCleanupWasStarted(t *testing.T) {
+	copied := time.Now().Add(-time.Hour)
+	ours := &hubspot.Contact{ID: "42", CreatedAt: copied.Add(time.Second)}
+
+	gw := &eraseGateway{fakeGateway: &fakeGateway{contact: ours}}
+	h, sink := delHarness(t, delSeed(accessrequestv1alpha1.DecisionRejected, copied, nil), gw, eraseCfg(hubspot.RemovalErase, hubspot.RemovalErase), true)
+	h.deleteByHand()
+	h.reconcile()
+	if in, res := sink.intentOf(auditActionCRMCleanup).Message, sink.result(auditActionCRMCleanup).Message; in != bodyDelCRMCleanupStarted || res != bodyDelCRMErased || strings.Contains(in+res, "retention") {
+		t.Fatalf("deletion: intent %q, result %q", in, res)
+	}
+
+	// An interrupted cleanup that retention started (its intent was accepted) and a deletion finishes: retention's texts.
+	gw2 := &eraseGateway{fakeGateway: &fakeGateway{contact: ours}}
+	acc := metav1.Time{Time: copied}
+	h2, sink2 := delHarness(t, delSeed(accessrequestv1alpha1.DecisionRejected, copied, func(s *accessrequestv1alpha1.CRMStatus) {
+		s.RetentionRequestID, s.RetentionIntentAt, s.CleanupStartedBy = "11111111-1111-4111-8111-111111111111", &acc, accessrequestv1alpha1.CRMCleanupStartedByRetention
+	}), gw2, eraseCfg(hubspot.RemovalErase, hubspot.RemovalErase), true)
+	h2.deleteByHand()
+	h2.reconcile()
+	if res := sink2.result(auditActionCRMCleanup).Message; res != bodyCRMErased {
+		t.Fatalf("a retention cleanup finished by the deletion: result %q, want retention's text", res)
+	}
+}
+
+func TestDeletionTextsAreFixed(t *testing.T) {
+	for _, tx := range []crmTexts{crmTextsFor(&accessrequestv1alpha1.AccessRequest{Status: accessrequestv1alpha1.AccessRequestStatus{CRM: &accessrequestv1alpha1.CRMStatus{CleanupStartedBy: accessrequestv1alpha1.CRMCleanupStartedByDeletion}}})} {
+		for _, v := range []string{tx.archived, tx.erased, tx.notFoundRecoverable, tx.cleared, tx.started, tx.failed, tx.notFound} {
+			if !strings.Contains(v, "at the request's deletion") || strings.Contains(v, "after retention") || strings.Contains(v, "at retention") {
+				t.Fatalf("a text of the deletion says retention: %q", v)
+			}
+		}
+	}
+	r := crmTextsFor(&accessrequestv1alpha1.AccessRequest{})
+	if r.archived != "crm contact archived after retention" || r.erased != "crm contact erased permanently after retention" || r.cleared != "crm contact properties cleared after retention" ||
+		r.started != "crm contact cleanup after retention started" || r.failed != "crm contact cleanup after retention failed" || r.notFound != "crm contact not found at retention: nothing to remove" {
+		t.Fatalf("retention's published texts changed: %+v", r)
+	}
+}
+
+// The sweep and a deletion by hand meet: a decider deletes the request while the sweep is calling the CRM. The cleanup is done and recorded
+// once, and the sweep does not delete the request a second time (nor write its deletion records).
+func TestSweepMeetsADeletionByHand(t *testing.T) {
+	form := at0(2 * retentionWindow)
+	gw := &eraseGateway{fakeGateway: &fakeGateway{contact: &hubspot.Contact{ID: "42", CreatedAt: form.Add(time.Second)}}}
+	h := hsRetHarness(t, gw.fakeGateway, form, true)
+	h.ret.c.crm = hubspot.NewProviderOn(gw, eraseCfg(hubspot.RemovalErase, hubspot.RemovalErase), tokenPath(t))
+	cr := h.mustExist("old")
+	cr.Finalizers = []string{reconciler.FinalizerName}
+	if err := h.kube.Update(context.Background(), cr); err != nil {
+		t.Fatal(err)
+	}
+	gw.onFind = func() {
+		gw.onFind = nil
+		fresh, _ := h.get("old")
+		if err := h.kube.Delete(context.Background(), fresh); err != nil {
+			t.Error(err)
+		}
+	}
+	h.sweep()
+	got := h.mustExist("old")
+	if got.DeletionTimestamp.IsZero() {
+		t.Fatal("the decider's deletion must stand")
+	}
+	st := got.Status.CRM
+	if st.RetentionDoneAt == nil || st.RetentionRecordedAt == nil || st.RetentionResult != accessrequestv1alpha1.CRMCleanupErased {
+		t.Fatalf("status %+v", st)
+	}
+	if gw.kinds() != "find,subscribed,erase" {
+		t.Fatalf("one erase only: %s", gw.kinds())
+	}
+	for _, a := range h.sink.actions() {
+		if a == auditActionRetentionDelete {
+			t.Fatal("the sweep must not write the records of a deletion it did not make")
+		}
+	}
+	// A second run of the sweep (and the deletion's own cleanup) find nothing left to do.
+	h.sweep()
+	if gw.kinds() != "find,subscribed,erase" {
+		t.Fatalf("the sweep ran the cleanup again: %s", gw.kinds())
 	}
 }

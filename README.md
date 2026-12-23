@@ -1194,6 +1194,24 @@ the controller asks the provider to clean up the copy. HubSpot's cleanup:
   attempt erases it;
 - no contact found: done, with nothing to remove, and the request is **not** blocked.
 
+The texts of the cleanup's records, by how it was started. Retention's are the published ones, letter for letter; a deletion by hand (or a
+Reopen) has its own, which never say "retention". If retention started a cleanup and the deletion finishes it, the texts of the start count.
+
+| result | started by retention | started by the request's deletion |
+|---|---|---|
+| intent | `crm contact cleanup after retention started` | `crm contact cleanup at the request's deletion started` |
+| archived | `crm contact archived after retention` | `crm contact archived at the request's deletion` |
+| erased | `crm contact erased permanently after retention` | `crm contact erased permanently at the request's deletion` |
+| cleared | `crm contact properties cleared after retention` | `crm contact properties cleared at the request's deletion` |
+| not found | `crm contact not found at retention: nothing to remove` | `crm contact not found at the request's deletion: nothing to remove` |
+| not live, may be restorable | `crm contact not live at retention: it may still be restorable in the CRM's recycle bin, nothing was done` | `crm contact not live at the request's deletion: it may still be restorable in the CRM's recycle bin, nothing was done` |
+| failed attempt | `crm contact cleanup after retention failed` | `crm contact cleanup at the request's deletion failed` |
+| found gone when resumed | `crm contact not found when an interrupted cleanup was resumed: an earlier attempt may have removed it` | the same |
+
+The sweep and a deletion can meet on one request. The sweep starts no cleanup on a request that is being deleted, and after its own cleanup it does
+not delete a request that a decider has deleted meanwhile (it writes none of the deletion's records); the result of a cleanup is stored once, and
+the first one stored stands.
+
 The result is `status.crm.retentionResult` (`archived`, `erased`, `cleared`, `notfound`, or `removedearlier` when an interrupted cleanup finds the contact already gone) with `retentionDoneAt`, recorded **before**
 the deletion in its own audit record, `accessrequest.crm_cleanup` (body `crm contact archived after retention`, `crm contact erased permanently after retention`,
 `crm contact properties cleared after retention` or `crm contact not found at retention: nothing to remove`;
@@ -1206,8 +1224,9 @@ the controller writes nothing more to the CRM for that request.
 **A request deleted by hand** (a decider's Delete or Reopen of a rejected request) never reaches the retention sweep, so its contact and the
 properties the controller wrote would stay in the CRM for good. The deletion therefore runs the SAME cleanup as retention (one function,
 `cleanCRM`), before the finalizer comes off: by the request's decision, with the same proof (`status.crm.contactBeforeCopy` and the date
-rule), the same stored contact id and the same audit records (`accessrequest.crm_cleanup`, intent and result; the body still says "after
-retention"). A request that was never copied, a CRM that is off, and a cleanup already done and recorded are released at once. When the CRM
+rule), the same stored contact id and the same audit records (`accessrequest.crm_cleanup`, intent and result) with their own fixed texts, chosen in one place by how the cleanup
+was started (`status.crm.cleanupStartedBy`, `retention` or `deletion`, set once, kept across failed attempts, cleared when the result is
+recorded; table below). A request that was never copied, a CRM that is off, and a cleanup already done and recorded are released at once. When the CRM
 does not answer, refuses (an action a person has to take is named in the condition), or the audit sink does not accept the record, the
 request stays: `RetentionBlocked` is not used, because retention is not what holds it; the condition `CRMSynced` is False with reason
 `CRMCleanupPending` and a message that starts "the request is being deleted and waits for its CRM copy to be cleaned up first", a Warning
@@ -1215,7 +1234,10 @@ event is written, and the cleanup is retried on the same growing delay (`status.
 administrator who finds a deletion stuck looks at that condition, fixes what it names (HubSpot reachable, the token valid, the audit
 plane on, a contact restored from the recycle bin) and the next attempt finishes it. As a last resort, removing the finalizer by hand
 (`kubectl patch accessrequest <name> --type merge -p '{"metadata":{"finalizers":null}}'`) frees the request, and the contact then stays in the CRM,
-with the properties the controller wrote on it, until someone removes it there. A decision that is Pending when the request is deleted (only a
+with the properties the controller wrote on it, until someone removes it there BY HAND, in the CRM. Before removing the finalizer, note the contact's
+id: `kubectl -n <ns> get accessrequest <name> -o jsonpath='{.status.crm.retentionContactId}'` (stored as soon as a cleanup attempt found the
+contact; if it is empty, search the CRM for the request's address, which the request's `spec.email` holds), and, for a permanent removal, remove it
+in the CRM by that id, never by address. Once the finalizer is gone the request, and with it the only link to the contact, is gone too. A decision that is Pending when the request is deleted (only a
 cluster administrator can do that) is not read as approved or rejected, so the contact is kept and only our properties are cleared.
 To know whether a copy whose answer was lost may have created the contact, the controller stores the time of the first attempt to send the
 copy (`status.crm.copyAttemptedAt`) BEFORE it sends the form, and never replaces it: a cleanup uses it, when it is set, as the time the date

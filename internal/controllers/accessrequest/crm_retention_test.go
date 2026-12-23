@@ -45,6 +45,8 @@ type fakeGateway struct {
 	updated    map[string]string
 	// onArchive, when set, runs inside the archive call: another writer touching the request while HubSpot is being called.
 	onArchive func()
+	// onFind, when set, runs inside the find call: another writer touching the request while HubSpot is being called.
+	onFind func()
 }
 
 func (g *fakeGateway) rec(k, a string) {
@@ -65,6 +67,9 @@ func (g *fakeGateway) kinds() string {
 
 func (g *fakeGateway) FindContact(_ context.Context, _ string, ref hubspot.ContactRef) (*hubspot.Contact, hubspot.Write, error) {
 	g.rec("find", ref.ID+"|"+ref.Email)
+	if g.onFind != nil {
+		g.onFind()
+	}
 	return g.contact, hubspot.Write{}, g.findErr
 }
 func (g *fakeGateway) Subscribed(_ context.Context, _, _ string, _ int64) (hubspot.Subscription, hubspot.Write, error) {

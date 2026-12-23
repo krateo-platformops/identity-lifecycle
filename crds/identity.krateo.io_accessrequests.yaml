@@ -314,6 +314,16 @@ spec:
                     description: 'Access: the access value the CRM last accepted (approved,
                       rejected or active).'
                     type: string
+                  cleanupStartedBy:
+                    description: 'CleanupStartedBy: how the cleanup of the CRM copy was
+                      started, retention''s sweep or the request''s deletion. Set once when
+                      the cleanup begins, kept across failed attempts, cleared when the result
+                      is recorded; it decides the text of the cleanup''s audit records. Empty
+                      is read as retention.'
+                    enum:
+                    - retention
+                    - deletion
+                    type: string
                   contactBeforeCopy:
                     description: 'ContactBeforeCopy: whether the CRM already held a
                       contact for the address just before the copy was sent (present or
