@@ -384,6 +384,11 @@ if [ -n "$S" ] && [ -n "$E" ]; then
   [ "$S" = "$E" ] && pass "(b) silent sign-in to a second client: the LOGIN's session id equals the token's sid (equal)" || fail "(b) silent sign-in: DIFFERENT"
   [ "$S" = "$SA" ] && pass "(b) the silent sign-in is in the same session as the first (the session id is per session, not per sign-in)" || echo "INFO  (b) the silent sign-in is in ANOTHER session than the first"
 else fail "(b) silent sign-in: no token sid or no stored LOGIN"; fi
+# Negative control: the token's sid against the stored LOGIN of ANOTHER session (another person) must be different.
+OTHER=$(last_login_session bob app-a)
+if [ -n "$OTHER" ] && [ -n "$SA" ]; then
+  [ "$OTHER" != "$SA" ] && pass "negative control: the sid of one session and the LOGIN of another session are different" || fail "negative control: another session's LOGIN has the same session id, so 'equal' above proves nothing"
+else fail "negative control: no stored LOGIN of another session to compare with"; fi
 LOGINS=$(A "$KC/admin/realms/$REALM/events?type=LOGIN&client=app-a&max=1" | jq -r '.[0].details.code_id // empty')
 [ -n "$LOGINS" ] && echo "INFO  LOGIN detail code_id (hash $(hash8 "$LOGINS")) is $([ "$LOGINS" = "$SA" ] && echo "equal to" || echo "different from") the session id" || echo "INFO  LOGIN carries no code_id detail"
 echo "INFO  (c) brokered and (d) step-up sign-ins are not covered by this script"
