@@ -183,13 +183,13 @@ func TestSubmissionBodyFormUsernameProperty(t *testing.T) {
 	s := Submission{Email: "a@example.invalid", FirstName: "A", LastName: "B", Username: "user-1", UseCase: "uc"}
 
 	// unset: no username field, and the body is the same as before the value existed.
-	names, _ := fieldNames(t, New(Config{PortalID: "1", FormGUID: "g"}), s)
+	names, _ := fieldNames(t, New(Config{PortalID: "1", FormGUID: "g", ProcessingConsentText: "EXAMPLE processing text"}), s)
 	if strings.Join(names, ",") != "email,firstname,lastname,krateo_demo_use_case" {
 		t.Fatalf("unset: fields %v", names)
 	}
 
 	// set: one more field, last, in the configured property, objectTypeId 0-1.
-	c := New(Config{PortalID: "1", FormGUID: "g", FormUsernameProperty: "username"})
+	c := New(Config{PortalID: "1", FormGUID: "g", ProcessingConsentText: "EXAMPLE processing text", FormUsernameProperty: "username"})
 	names, values := fieldNames(t, c, s)
 	if strings.Join(names, ",") != "email,firstname,lastname,krateo_demo_use_case,username" || values["username"] != "user-1" {
 		t.Fatalf("set: fields %v values %v", names, values)

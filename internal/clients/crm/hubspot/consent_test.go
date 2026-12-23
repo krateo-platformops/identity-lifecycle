@@ -3,7 +3,10 @@ package hubspot
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -146,5 +149,26 @@ func TestNoticeIsNotCopiedAsConsent(t *testing.T) {
 	body, err := c.SubmissionBody(Submission{Email: "a@example.com", ConsentProcessing: true, ProcessingKind: "consent"}, time.Now())
 	if err != nil || !strings.Contains(string(body), `"consentToProcess":true`) {
 		t.Fatalf("%v %s", err, body)
+	}
+}
+
+// Without any text to show (the request records none and none is configured) nothing reaches
+// HubSpot: the submission is refused before the call is made.
+func TestNoProcessingTextSendsNothing(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1) }))
+	defer srv.Close()
+	c := New(Config{PortalID: "1", FormGUID: "g", FormsBaseURL: srv.URL})
+	if _, err := c.SubmitForm(context.Background(), Submission{Email: "a@example.invalid", ConsentProcessing: true}); err == nil {
+		t.Fatal("a submission without any text was accepted")
+	}
+	if n := calls.Load(); n != 0 {
+		t.Fatalf("%d call(s) reached HubSpot", n)
+	}
+	// The control: with a text the same client does send.
+	c = New(Config{PortalID: "1", FormGUID: "g", FormsBaseURL: srv.URL, ProcessingConsentText: "EXAMPLE processing text"})
+	_, _ = c.SubmitForm(context.Background(), Submission{Email: "a@example.invalid", ConsentProcessing: true})
+	if calls.Load() != 1 {
+		t.Fatalf("with a text the call was not made (%d)", calls.Load())
 	}
 }
