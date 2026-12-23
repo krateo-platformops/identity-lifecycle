@@ -97,6 +97,7 @@ step "2. Fixture: realm $REALM with stored events, two clients, three people, th
 # A fresh admin token per call: admin-cli tokens live 60s and this run lasts minutes.
 tok() { curl -sf "$KC/realms/master/protocol/openid-connect/token" -d grant_type=password -d client_id=admin-cli -d username=admin --data-urlencode "password=$ADMINPW" | jq -r .access_token; }
 A() { curl -sf -H "Authorization: Bearer $(tok)" -H 'Content-Type: application/json' "$@"; }
+# The realm is made through the admin API on purpose: no realm chart runs here that could put the stored event types back to its list.
 A -X POST "$KC/admin/realms" -d '{"realm":"'$REALM'","enabled":true,"eventsEnabled":true,"eventsExpiration":86400,"enabledEventTypes":["LOGIN","LOGIN_ERROR","LOGOUT","LOGOUT_ERROR","CODE_TO_TOKEN_ERROR","UPDATE_CREDENTIAL","UPDATE_CREDENTIAL_ERROR"]}' || { fail "realm"; exit 1; }
 for c in app-a app-b; do
   A -X POST "$KC/admin/realms/$REALM/clients" -d '{"clientId":"'$c'","publicClient":true,"directAccessGrantsEnabled":true,"redirectUris":["https://'$c'.example.com/cb"]}' || { fail "client $c"; exit 1; }
@@ -256,7 +257,9 @@ step "6. BACKFILL: the sign-ins from before are in the records, with Keycloak's 
 read -r K R <<<"$(settle 120)"
 expect "$R" "$K" "backfill: distinct ids in the records ($R) equal the distinct ids in Keycloak ($K)"
 expect "$(dups)" "0" "backfill: no id twice"
-kubectl -n $NS logs deploy/identity-lifecycle-events 2>&1 | grep -q "backfill from" && pass "the reader logged 'backfill from ... to ...'" || fail "no 'backfill from' line in the reader's log"
+RLOG=$(kubectl -n $NS logs deploy/identity-lifecycle-events 2>&1)
+[ -n "$RLOG" ] || fail "the reader's log could not be read"
+grep -q "backfill from" <<<"$RLOG" && pass "the reader logged 'backfill from ... to ...'" || fail "no 'backfill from' line in the reader's log"
 # true time: each record carries the time Keycloak stored, to the millisecond, not the time it was read
 kc_json | jq -c '.[] | {id, time}' > "$W/kc-times.json"
 records | jq -c '.[] | select(.a["krateo.audit.source_event.id"] != null) | {id: .a["krateo.audit.source_event.id"], t: (.t / 1000000 | floor)}' > "$W/rec-times.json"
@@ -305,7 +308,13 @@ kubectl -n $NS rollout status deploy/identity-lifecycle-events --timeout=180s >/
 read -r K R <<<"$(settle 120)"
 expect "$R" "$K" "reinstall: distinct ids in the records ($R) equal Keycloak's ($K)"
 expect "$(dups)" "0" "reinstall: no id twice"
-expect "$(kubectl -n $NS logs deploy/identity-lifecycle-events 2>&1 | grep -c 'backfill from')" "0" "reinstall: no backfill (the reader found its position)"
+RLOG=$(kubectl -n $NS logs deploy/identity-lifecycle-events 2>&1)
+# Control first: a log that could not be read has no "backfill" line either, and must not pass for "found its position".
+if grep -q "Starting the identity provider events reader" <<<"$RLOG"; then
+  expect "$(grep -c 'backfill from' <<<"$RLOG")" "0" "reinstall: no backfill (the reader found its position)"
+else
+  fail "reinstall: the reader's log is empty or has no start line, so 'no backfill' proves nothing"
+fi
 [ "$(cm_t)" -ge "$T1" ] && pass "reinstall: the position did not go back" || fail "reinstall: the position went back"
 
 step "9. COLLECTOR AWAY: switched off, sign-ins made, then switched on"
