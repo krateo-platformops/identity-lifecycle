@@ -284,7 +284,8 @@ accessRequest:
     maxAttempts: 8
   # Retention of DECIDED requests (data protection). A request holds the requester's personal data
   # (name, email, company, country, phone, use case, and a reject reason an administrator may have
-  # typed). With afterDecision set (a Go duration, e.g. 720h = 30 days, at least 1m; with the CRM copy on, longer than 160s: the controller refuses to start otherwise), a request is
+  # typed). With afterDecision set (a Go duration, e.g. 720h = 30 days, at least 1m; with the CRM copy on it must be longer, and
+  # the controller names the limit when it refuses to start), a request is
   # DELETED that long after its decision (approved or rejected). DELETION IS PERMANENT: the object
   # and its personal data are gone, and the same address can then file a new request. Nothing else
   # changes: the Keycloak user, the join GroupMembership and the username stay, and a request that
