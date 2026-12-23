@@ -240,11 +240,66 @@ spec:
                   - type
                   type: object
                 type: array
+              deactivatedAt:
+                description: |-
+                  DeactivatedAt: when the deactivation took effect: the first pass that acted on state Deactivated, or the time the account was
+                  disabled when that is known (an object deactivated by an earlier release). Kept over passes, restarts and changes of reason; it
+                  does not wait for GrantsRemoved, so an end of access that cannot be finished does not keep it from being used. Removed when the
+                  user is Active again.
+                format: date-time
+                type: string
               deprovisionedAt:
                 description: 'DeprovisionedAt: when de-provisioning completed; removed
                   when the user is Active again.'
                 format: date-time
                 type: string
+              left:
+                description: |-
+                  Left: up to 20 grants that are still there, each with the reason; leftTotal says how many there are. Set only with
+                  GrantsRemoved.
+                items:
+                  description: A Left is one grant that is still there.
+                  properties:
+                    apiVersion:
+                      description: APIVersion of the grant, e.g. rbac.authorization.k8s.io/v1.
+                      type: string
+                    kind:
+                      description: 'Kind of the grant: RoleBinding, ClusterRoleBinding
+                        or the kind of an identity resource.'
+                      type: string
+                    name:
+                      description: Name of the grant.
+                      type: string
+                    namespace:
+                      description: Namespace of the grant; empty for a cluster-scoped
+                        one.
+                      type: string
+                    reason:
+                      description: 'Reason it is still there: Shared or NotDeleted.'
+                      enum:
+                      - Shared
+                      - NotDeleted
+                      type: string
+                  required:
+                  - apiVersion
+                  - kind
+                  - name
+                  - reason
+                  type: object
+                maxItems: 20
+                type: array
+                x-kubernetes-list-type: atomic
+              leftTotal:
+                description: |-
+                  LeftTotal: how many grants are still there (the length of left is cut at 20). Zero is written, so that "none" and "not
+                  computed" differ.
+                type: integer
+              observedGeneration:
+                description: |-
+                  ObservedGeneration: the generation of the object the GrantsRemoved condition and left were last computed for. A GrantsRemoved
+                  that is True counts for the object as it is only when this equals metadata.generation. Set only together with GrantsRemoved.
+                format: int64
+                type: integer
               pendingDependentDeletions:
                 description: |-
                   PendingDependentDeletions: how many of the remaining RoleBindings and
@@ -287,6 +342,12 @@ spec:
                 description: |-
                   RemainingGrants: number of grants (RoleBindings, ClusterRoleBindings,
                   identity custom resources) still bound to the user.
+                type: integer
+              sessionLifetimeSeconds:
+                description: |-
+                  SessionLifetimeSeconds: how long a session that is already open can last after the deactivation (the certificate lifetime of
+                  authn), from the controller's settings. Missing when it is not set: nobody can then name a number.
+                format: int64
                 type: integer
               sessionsLoggedOutAt:
                 description: |-
