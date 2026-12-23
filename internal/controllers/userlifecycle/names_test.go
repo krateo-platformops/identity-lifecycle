@@ -18,6 +18,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
+	groupmembershipv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/groupmembership/v1alpha1"
 	userlifecyclev1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/userlifecycle/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/authn"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
@@ -663,21 +664,22 @@ func TestASettledPersonIsAskedAboutForThirtyDays(t *testing.T) {
 // it is spelled. If the shortened form is this person's, bindings under the spelled name are not theirs (never deleted, never a reason
 // to hold the end back), and identity resources under it are, as the name at the identity provider.
 func TestAShortenedUsernameIsNotAPlatformNameButStaysAnIdentityName(t *testing.T) {
+	gmGVR := groupmembershipv1alpha1.GroupMembershipGroupVersionResource // real GroupMembership objects: the case the second list is for
 	found := idp.Account{Found: true, ID: "id-1", Issuer: testIssuer}
 	legacy := authn.Verdict{Reason: authn.ReasonNameHeldLegacy}
 	mk := func(name, user string) *unstructured.Unstructured {
 		return &unstructured.Unstructured{Object: map[string]interface{}{
-			"apiVersion": identityGVR.Group + "/" + identityGVR.Version, "kind": "IdentityMapping",
+			"apiVersion": gmGVR.Group + "/" + gmGVR.Version, "kind": "GroupMembership",
 			"metadata": map[string]interface{}{"name": name, "namespace": "tenant-a", "uid": "uid-" + name,
 				"labels": map[string]interface{}{userlifecyclev1alpha1.UserLabel: user}}}}
 	}
 	spelled := userBinding("of-spelled", atProvider)
 	f := namesFixture(t, found, &fakeNames{answers: map[string]authn.Verdict{atProvider: legacy, onPlatform: claimedBy(authn.ClaimedByYou)}},
 		func(cr *userlifecyclev1alpha1.UserLifecycle) {
-			cr.Spec.IdentityResources = []userlifecyclev1alpha1.IdentityResourceRef{{Group: identityGVR.Group, Version: identityGVR.Version, Resource: identityGVR.Resource}}
+			cr.Spec.IdentityResources = []userlifecyclev1alpha1.IdentityResourceRef{{Group: gmGVR.Group, Version: gmGVR.Version, Resource: gmGVR.Resource}}
 		}, onPlatform)
 	f.e.dyn = dynfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
-		map[schema.GroupVersionResource]string{identityGVR: "IdentityMappingList"}, mk("spelled-identity", atProvider), mk("platform-identity", onPlatform))
+		map[schema.GroupVersionResource]string{gmGVR: "GroupMembershipList"}, mk("spelled-membership", atProvider), mk("platform-membership", onPlatform))
 	if err := f.e.kube.Create(context.Background(), spelled); err != nil {
 		t.Fatal(err)
 	}
@@ -706,7 +708,7 @@ func TestAShortenedUsernameIsNotAPlatformNameButStaysAnIdentityName(t *testing.T
 		ids = append(ids, it.name)
 	}
 	slices.Sort(ids)
-	if !slices.Equal(rbs, []string{"labelled-platform", "of-" + onPlatform}) || !slices.Equal(ids, []string{"platform-identity", "spelled-identity"}) {
+	if !slices.Equal(rbs, []string{"labelled-platform", "of-" + onPlatform}) || !slices.Equal(ids, []string{"platform-membership", "spelled-membership"}) {
 		t.Fatalf("found bindings %v, identity resources %v", rbs, ids)
 	}
 	f.passes(t, 4)
@@ -716,7 +718,7 @@ func TestAShortenedUsernameIsNotAPlatformNameButStaysAnIdentityName(t *testing.T
 	if f.has(t, onPlatform) {
 		t.Fatal("the binding to the platform name is left")
 	}
-	if _, err := f.e.dyn.Resource(identityGVR).Namespace("tenant-a").Get(context.Background(), "spelled-identity", metav1.GetOptions{}); err == nil {
+	if _, err := f.e.dyn.Resource(gmGVR).Namespace("tenant-a").Get(context.Background(), "spelled-membership", metav1.GetOptions{}); err == nil {
 		t.Fatal("the identity resource under the spelled name is left")
 	}
 }
