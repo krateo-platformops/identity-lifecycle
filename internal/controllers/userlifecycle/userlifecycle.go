@@ -327,6 +327,7 @@ type external struct {
 	back      *passCounter                 // passes in a row with a binding that came back (nil: not counted)
 	plainLog  logging.Logger               // the controller's log without this object's name and username: the line the alert reads
 	cameBack  bool                         // this pass found a binding that was deleted before (set by Observe, read by Update)
+	endNotes  string                       // this pass: what Observe said about the person's namespaces (owner unknown, none found), kept by Update's text
 }
 
 func (e *external) clock() time.Time {
@@ -1026,8 +1027,11 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 	// Only with a setting on, and only over a verdict that is about the work itself: a reason about the names, or about the settings, that
 	// Observe wrote is not hidden by what this pass did.
 	if e.endOn() && !markFailed && (marked > 0 || revoked > 0) && workReason(cr) {
-		setGrantsRemoved(cr, verdict{status: metav1.ConditionFalse, reason: userlifecyclev1alpha1.ReasonWorking, message: fmt.Sprintf(
-			"marked %d namespace(s) and deleted %d grant(s); the search is repeated at least %s after the last change", marked, revoked, e.secondLook())}, metav1.NewTime(e.clock()))
+		text := fmt.Sprintf("marked %d namespace(s) and deleted %d grant(s); the search is repeated at least %s after the last change", marked, revoked, e.secondLook())
+		if e.cameBack {
+			text = joinSentences(text, "they had come back since the last deletion: something makes them again")
+		}
+		setGrantsRemoved(cr, verdict{status: metav1.ConditionFalse, reason: userlifecyclev1alpha1.ReasonWorking, message: joinSentences(text, e.endNotes)}, metav1.NewTime(e.clock()))
 	}
 	// 4. (after the condition above, so that a trigger that fails does not hide what the pass did) A binding that was there again after an earlier deletion: the policies that make it are told to look at the namespace again.
 	if e.cameBack && e.markOn() && revoked > 0 {

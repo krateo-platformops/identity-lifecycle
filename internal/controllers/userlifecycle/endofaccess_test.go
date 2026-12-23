@@ -1729,3 +1729,68 @@ func TestAuthnErrorInsideTheWindowIsNeverTrue(t *testing.T) {
 	}
 	x.wantCond(t, "True", "NothingLeft")
 }
+
+// --- what the message of a deleting pass says ----------------------------------
+
+func (x *endFx) message(t *testing.T) string {
+	t.Helper()
+	cr, err := x.get(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cr.GetCondition(userlifecyclev1alpha1.TypeGrantsRemoved).Message
+}
+
+const cameBackText = "had come back since the last deletion"
+
+// A pass that deletes keeps what is known about the person's namespaces in its text: a namespace without an owner is named, with the
+// reason Working, and the end is never reported; then, when the bindings are made again at every pass, the text says that too.
+func TestTheMessageOfADeletingPassKeepsTheUnknownOwner(t *testing.T) {
+	x := newEndFx(t, fullEnd())
+	if err := x.e.kube.Create(context.Background(), tenantNS("no-annotation", "")); err != nil {
+		t.Fatal(err)
+	}
+	var messages []string
+	for i := 1; i <= 4; i++ {
+		x.makeBinding(t, "no-annotation") // the policies make it again: nobody marked the namespace
+		x.clk.Advance(11 * time.Second)
+		x.pass(t)
+		x.wantCond(t, "False", "Working")
+		m := x.message(t)
+		if !strings.Contains(m, "owner unknown") || !strings.Contains(m, "no-annotation") {
+			t.Fatalf("pass %d: the message does not name the namespace without an owner: %q", i, m)
+		}
+		switch {
+		case i == 1 && strings.Contains(m, cameBackText):
+			t.Fatalf("pass 1: nothing had come back yet: %q", m)
+		case i >= 3 && !strings.Contains(m, cameBackText):
+			t.Fatalf("pass %d: the bindings come back at every pass and the message does not say so: %q", i, m)
+		}
+		messages = append(messages, m)
+	}
+	// The same text from pass to pass while nothing changes: the status is not written for it.
+	if messages[2] != messages[3] {
+		t.Fatalf("the message changes from pass to pass:\n%q\n%q", messages[2], messages[3])
+	}
+}
+
+// Without an owner that is unknown the text is the one it always was, and a binding that came back says so.
+func TestTheMessageOfADeletingPassWithoutAnUnknownOwner(t *testing.T) {
+	x := newEndFx(t, fullEnd())
+	x.makeBinding(t, "owned")
+	x.pass(t)
+	if m := x.message(t); strings.Contains(m, "owner unknown") || strings.Contains(m, cameBackText) {
+		t.Fatalf("a first deletion: %q", m)
+	}
+	x.clk.Advance(11 * time.Second)
+	x.pass(t)
+	x.wantCond(t, "True", "NothingLeft")
+	x.clk.Advance(2 * time.Minute)
+	x.makeBinding(t, "owned")
+	x.pass(t)
+	x.wantCond(t, "False", "Working")
+	m := x.message(t)
+	if !strings.Contains(m, cameBackText) || strings.Contains(m, "owner unknown") || !strings.HasPrefix(m, "marked 0 namespace(s) and deleted 1 grant(s)") {
+		t.Fatalf("a binding that came back: %q", m)
+	}
+}

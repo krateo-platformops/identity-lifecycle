@@ -620,21 +620,27 @@ func (e *external) observeEnd(ctx context.Context, cr *userlifecyclev1alpha1.Use
 	if v.status == metav1.ConditionTrue && (prev.Status != metav1.ConditionTrue || cr.Status.GrantsRemovedObservedGeneration != cr.Generation) {
 		v = e.finalRead(ctx, names.search, v)
 	}
+	var notes []string
 	if e.markOn() {
 		switch {
 		case len(unattributed) > 0:
 			// Never marked, and named; it does not keep GrantsRemoved from being True by itself (one broken namespace would block every
 			// leaver): the second look is what catches bindings that come back there.
-			v.message = joinSentences(v.message, fmt.Sprintf("owner unknown (no %s): %s", e.ul.AccessMark.OwnerAnnotation, refsTextNames(unattributed)))
+			note := fmt.Sprintf("owner unknown (no %s): %s", e.ul.AccessMark.OwnerAnnotation, refsTextNames(unattributed))
+			v.message = joinSentences(v.message, note)
+			notes = append(notes, note)
 			if e.warned.changed("owner-unknown/"+string(cr.UID), strings.Join(unattributed, ",")) {
 				e.rec.Event(cr, plumbingevent.Warning(reasonOwnerNoAnnotation, actionMarkAccess,
 					fmt.Errorf("namespace(s) of people without %s are not marked: %s", e.ul.AccessMark.OwnerAnnotation, refsTextNames(unattributed))))
 			}
 		}
 		if owned == 0 {
-			v.message = joinSentences(v.message, fmt.Sprintf("no namespace of this person was found (owner annotation %s)", e.ul.AccessMark.OwnerAnnotation))
+			note := fmt.Sprintf("no namespace of this person was found (owner annotation %s)", e.ul.AccessMark.OwnerAnnotation)
+			v.message = joinSentences(v.message, note)
+			notes = append(notes, note)
 		}
 	}
+	e.endNotes = joinSentences(notes...) // the deleting pass of this same reconcile keeps them in its own text
 	cr.Status.GrantsRemovedObservedGeneration = cr.Generation
 	setLeft(cr, append(deletable, shared...))
 	setGrantsRemoved(cr, v, metav1.NewTime(now))
