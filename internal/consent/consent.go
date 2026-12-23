@@ -295,19 +295,28 @@ func (c *Catalog) Offer(purpose, id string) (Text, error) {
 	return c.Lookup(purpose, id)
 }
 
-// Record is the proof of the consent to the id's text, taken now. It fails unless the id belongs
+// Record is the proof of the consent to the id's text (the newsletter's; the first tick is RecordProcessing), taken now. It fails unless the id belongs
 // to the version offered now.
 func (c *Catalog) Record(purpose, id string, now time.Time) (*accessrequestv1alpha1.ConsentRecord, error) {
 	t, err := c.Offer(purpose, id)
 	if err != nil {
 		return nil, err
 	}
-	rec := &accessrequestv1alpha1.ConsentRecord{Version: id, SHA256: Hash(t.Text), At: metav1.NewTime(now)}
-	if purpose == Processing {
-		rec.Kind = c.Processing.Kind
-		rec.NoticeURL = t.NoticeURL
+	return &accessrequestv1alpha1.ConsentRecord{Version: id, SHA256: Hash(t.Text), At: metav1.NewTime(now)}, nil
+}
+
+// RecordProcessing is Record for the first tick: the record also carries what the tick meant (the
+// catalog's kind) and the address of the privacy notice of that text, when it has one.
+func (c *Catalog) RecordProcessing(id string, now time.Time) (*accessrequestv1alpha1.ProcessingRecord, error) {
+	r, err := c.Record(Processing, id, now)
+	if err != nil {
+		return nil, err
 	}
-	return rec, nil
+	t, err := c.Lookup(Processing, id)
+	if err != nil {
+		return nil, err
+	}
+	return &accessrequestv1alpha1.ProcessingRecord{ConsentRecord: *r, Kind: c.Processing.Kind, NoticeURL: t.NoticeURL}, nil
 }
 
 // Verify is the text a stored record refers to, after checking that it still has the fingerprint

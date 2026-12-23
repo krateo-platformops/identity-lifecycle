@@ -264,7 +264,7 @@ func TestRefusalShapeAndOrder(t *testing.T) {
 func TestRecordCarriesTheKind(t *testing.T) {
 	f := newFixture(t, withConsent(testCatalog()))
 	assertAccepted(t, f.post(PathRequests, consentForm(), nil))
-	if c := f.list()[0].Spec.Consent; c.Processing.Kind != consent.KindNotice || c.Newsletter.Kind != "" {
+	if c := f.list()[0].Spec.Consent; c.Processing.Kind != consent.KindNotice {
 		t.Fatalf("%+v", c)
 	}
 }
@@ -283,9 +283,6 @@ func TestNoticeURLComesFromTheCatalogOnly(t *testing.T) {
 	recs := map[string]string{}
 	for _, s := range f.list() {
 		recs[s.Spec.Consent.Processing.Version] = s.Spec.Consent.Processing.NoticeURL
-		if s.Spec.Consent.Newsletter != nil && s.Spec.Consent.Newsletter.NoticeURL != "" {
-			t.Fatalf("the newsletter record carries an address: %+v", s.Spec.Consent.Newsletter)
-		}
 	}
 	if recs["2026-12/en"] != "https://example.com/privacy" || recs["2026-12/it"] != "" || len(recs) != 2 {
 		t.Fatalf("%v", recs)

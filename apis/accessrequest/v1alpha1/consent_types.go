@@ -13,17 +13,8 @@ const (
 // A ConsentRecord is the proof of one tick: which text the requester was
 // shown and confirmed, and when the service accepted the form. It is written by the intake
 // (never taken from the form), copied unchanged from the submission into the
-// request, and cannot be changed afterwards.
+// request, and cannot be changed afterwards. The newsletter tick is exactly this.
 type ConsentRecord struct {
-	// Kind is what the tick meant, so that it is clear later: "notice" (the
-	// person confirmed having read a notice) or "consent". The intake always
-	// writes it on the processing record, which is refused without it (a
-	// missing kind is never read as one of the two); the newsletter tick is
-	// always a consent and carries none.
-	// +optional
-	// +kubebuilder:validation:Enum=notice;consent
-	Kind string `json:"kind,omitempty"`
-
 	// Version is the id of the text the requester was shown: the version's
 	// name and the text's language, "<name>/<language>" (for example
 	// "2026-12/it"). The texts live in accessRequest.consent of the chart's
@@ -37,17 +28,29 @@ type ConsentRecord struct {
 	// +kubebuilder:validation:Pattern=`^[0-9a-f]{64}$`
 	SHA256 string `json:"sha256"`
 
+	// At is when the intake accepted the form.
+	At metav1.Time `json:"at"`
+}
+
+// A ProcessingRecord is the record of the first tick: a ConsentRecord, and what the tick meant
+// and the privacy notice that went with the text.
+type ProcessingRecord struct {
+	ConsentRecord `json:",inline"`
+
+	// Kind is what the tick meant, so that it is clear later: "notice" (the
+	// person confirmed having read a notice) or "consent". The intake always
+	// writes it.
+	// +kubebuilder:validation:Enum=notice;consent
+	Kind string `json:"kind"`
+
 	// NoticeURL is the address of the privacy notice that goes with the text,
 	// as the catalog has it for that version; written by the intake, never
-	// taken from the form, only on the processing record and only when the
-	// text has one. A changed address is a new version, like a changed text:
-	// the record proves the address, not what was published there.
+	// taken from the form, and only when the text has one. A changed address
+	// is a new version, like a changed text: the record proves the address,
+	// not what was published there.
 	// +optional
 	// +kubebuilder:validation:MaxLength=2048
 	NoticeURL string `json:"noticeUrl,omitempty"`
-
-	// At is when the intake accepted the form.
-	At metav1.Time `json:"at"`
 }
 
 // A Consent holds the records of the ticks the requester made. It is
@@ -57,8 +60,7 @@ type Consent struct {
 	// Processing is the first tick: the text shown and confirmed before the
 	// request is processed (its kind says whether that is a notice read or a
 	// consent).
-	// +kubebuilder:validation:XValidation:rule="has(self.kind)",message="consent.processing.kind is required: it says whether the tick was a notice read or a consent"
-	Processing ConsentRecord `json:"processing"`
+	Processing ProcessingRecord `json:"processing"`
 
 	// Newsletter is the consent to marketing communications; present exactly
 	// when consentNewsletter is true.

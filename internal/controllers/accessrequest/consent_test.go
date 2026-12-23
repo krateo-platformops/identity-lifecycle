@@ -30,7 +30,7 @@ func withCatalog(c *consent.Catalog) harnessOpt {
 
 func consentRecord(c *consent.Catalog, newsletter bool) *accessrequestv1alpha1.Consent {
 	now := time.Now()
-	p, _ := c.Record(consent.Processing, "2026-12/en", now)
+	p, _ := c.RecordProcessing("2026-12/en", now)
 	rec := &accessrequestv1alpha1.Consent{Processing: *p}
 	if newsletter {
 		rec.Newsletter, _ = c.Record(consent.Newsletter, "2026-12/en", now)
@@ -128,7 +128,7 @@ func TestFilingCopiesTheRecordUnchanged(t *testing.T) {
 	same := func(a, b *accessrequestv1alpha1.ConsentRecord) bool {
 		return a != nil && b != nil && a.Version == b.Version && a.SHA256 == b.SHA256 && a.At.Equal(&b.At)
 	}
-	if !ok || ar.Spec.Consent == nil || !same(&ar.Spec.Consent.Processing, &sub.Spec.Consent.Processing) ||
+	if !ok || ar.Spec.Consent == nil || !same(&ar.Spec.Consent.Processing.ConsentRecord, &sub.Spec.Consent.Processing.ConsentRecord) ||
 		!same(ar.Spec.Consent.Newsletter, sub.Spec.Consent.Newsletter) {
 		t.Fatalf("%+v", ar.Spec.Consent)
 	}

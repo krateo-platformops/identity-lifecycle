@@ -183,13 +183,25 @@ func TestParseRefusesUnknownKeys(t *testing.T) {
 	}
 }
 
-// The record carries the kind of the first tick, and only that tick.
+// The first tick's record carries its kind; the newsletter's record has the type of the plain record, with no
+// field for a kind or an address, and so serializes to exactly version, sha256 and at.
 func TestRecordCarriesTheKindOfTheFirstTickOnly(t *testing.T) {
 	c := testCatalog()
-	p, _ := c.Record(Processing, "2026-12/en", time.Now())
+	p, _ := c.RecordProcessing("2026-12/en", time.Now())
 	n, _ := c.Record(Newsletter, "2026-12/en", time.Now())
-	if p.Kind != KindNotice || n.Kind != "" {
-		t.Fatalf("processing %q newsletter %q", p.Kind, n.Kind)
+	if p.Kind != KindNotice {
+		t.Fatalf("processing %q", p.Kind)
+	}
+	b, _ := json.Marshal(n)
+	var keys map[string]any
+	if err := json.Unmarshal(b, &keys); err != nil || len(keys) != 3 || keys["version"] == nil || keys["sha256"] == nil || keys["at"] == nil {
+		t.Fatalf("the newsletter record is %s", b)
+	}
+	b, _ = json.Marshal(p)
+	keys = nil
+	_ = json.Unmarshal(b, &keys)
+	if len(keys) != 4 || keys["kind"] != "notice" || keys["version"] != "2026-12/en" {
+		t.Fatalf("the processing record is %s (kind, version, sha256, at; noticeUrl only when set)", b)
 	}
 }
 
@@ -225,11 +237,11 @@ func TestTextSurvivesTheWholeChainByteForByte(t *testing.T) {
 		if err := json.Unmarshal(answer, &back); err != nil || back.Processing.Texts[0].Text != text {
 			t.Fatalf("a client reading the answer got a different text: %v", err)
 		}
-		rec, err := got.Record(Processing, "2026-12/en", time.Now())
+		rec, err := got.RecordProcessing("2026-12/en", time.Now())
 		if err != nil || rec.SHA256 != Hash(text) {
 			t.Fatalf("the stored fingerprint is not the text's: %v", err)
 		}
-		if _, err := got.Verify(Processing, *rec); err != nil {
+		if _, err := got.Verify(Processing, rec.ConsentRecord); err != nil {
 			t.Fatalf("the controller's check refuses the text: %v", err)
 		}
 	}
@@ -237,7 +249,7 @@ func TestTextSurvivesTheWholeChainByteForByte(t *testing.T) {
 
 func TestNoticeVersionOnlyForANotice(t *testing.T) {
 	c := testCatalog()
-	n, _ := c.Record(Processing, "2026-12/en", time.Now())
+	n, _ := c.RecordProcessing("2026-12/en", time.Now())
 	if got := NoticeVersion(&accessrequestv1alpha1.Consent{Processing: *n}); got != "2026-12/en" {
 		t.Fatalf("notice: %q", got)
 	}
@@ -255,11 +267,10 @@ func TestNoticeURLIsPerTextAndOutsideTheFingerprint(t *testing.T) {
 	if err := c.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	en, _ := c.Record(Processing, "2026-12/en", time.Now())
-	it, _ := c.Record(Processing, "2026-12/it", time.Now())
-	nl, _ := c.Record(Newsletter, "2026-12/en", time.Now())
-	if en.NoticeURL != "https://example.com/privacy" || it.NoticeURL != "" || nl.NoticeURL != "" {
-		t.Fatalf("en %q it %q newsletter %q", en.NoticeURL, it.NoticeURL, nl.NoticeURL)
+	en, _ := c.RecordProcessing("2026-12/en", time.Now())
+	it, _ := c.RecordProcessing("2026-12/it", time.Now())
+	if en.NoticeURL != "https://example.com/privacy" || it.NoticeURL != "" {
+		t.Fatalf("en %q it %q", en.NoticeURL, it.NoticeURL)
 	}
 	if en.SHA256 != Hash("EXAMPLE processing text") {
 		t.Fatal("the fingerprint is the text alone")
@@ -297,7 +308,7 @@ func TestNoticeURLIsPerTextAndOutsideTheFingerprint(t *testing.T) {
 	}
 	// A pin on the text does not cover the address: changing it still verifies the record's text.
 	c.Processing.Versions[1].Texts[0].NoticeURL = "https://example.com/other"
-	if _, err := c.Verify(Processing, *en); err != nil {
+	if _, err := c.Verify(Processing, en.ConsentRecord); err != nil {
 		t.Fatal(err)
 	}
 }

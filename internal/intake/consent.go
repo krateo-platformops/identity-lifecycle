@@ -30,7 +30,7 @@ func (s *Server) proveConsent(w http.ResponseWriter, f *Fields, inbound bool) bo
 	}
 	now := s.now()
 	var changed []string
-	proc, err := cat.Record(consent.Processing, f.ProcessingConsentVersion, now)
+	proc, err := cat.RecordProcessing(f.ProcessingConsentVersion, now)
 	if err != nil {
 		changed = append(changed, "processingConsentVersion")
 	}

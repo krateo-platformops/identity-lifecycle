@@ -232,7 +232,7 @@ func (e *external) crmRequestWithTexts(cr *accessrequestv1alpha1.AccessRequest) 
 		return r, &consentTextError{"the request records its consent texts, but the consent texts are not configured (accessRequest.consent): the CRM copy is held"}
 	}
 	var err error
-	if r.ProcessingConsentText, err = cat.Verify(consent.Processing, c.Processing); err != nil {
+	if r.ProcessingConsentText, err = cat.Verify(consent.Processing, c.Processing.ConsentRecord); err != nil {
 		return r, &consentTextError{err.Error() + ": the CRM copy is held"}
 	}
 	if c.Newsletter != nil {
