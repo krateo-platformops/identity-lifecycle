@@ -3,6 +3,7 @@ package userlifecycle
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -332,23 +333,34 @@ func TestObservedWithinTheMarginIsNotLater(t *testing.T) {
 }
 
 // The names the pass looks under only link an object to the person; an object found under a name of the identity-resource list
-// is decided by the account's id like any other, and the name is never added to the list of platform grants.
+// is decided by the account's id like any other, and the name is never added to the list of platform grants. As in real life the
+// platform's short form is in `search` and the spelling at the provider in `identity`; the other way round is tried too.
 func TestAnObjectFoundUnderAnIdentityNameIsDecidedByTheID(t *testing.T) {
-	f := newByIDFx(t, time.Now().Add(-time.Hour),
-		gm{name: "other-declared", ns: "t", realm: "realm-a", username: "alicesmith", label: "alicesmith", expectedID: idOther},
-		gm{name: "mine-declared", ns: "t", realm: "realm-a", username: "alicesmith", label: "alicesmith", expectedID: idAlice},
-		gm{name: "mine-by-id", ns: "t", realm: "realm-a", accountID: idAlice},
-	)
-	n := personNames{search: []string{"alice.smith"}, identity: []string{"alicesmith"}, ok: true, determined: true}
-	g, err := f.e.listGrantsOfPerson(context.Background(), f.cr, n)
-	if err != nil {
-		t.Fatal(err)
+	for _, c := range []struct {
+		name             string
+		search, identity []string
+	}{
+		{"short form searched, provider spelling in identity", []string{"alicesmith"}, []string{"alice.smith"}},
+		{"provider spelling searched, short form in identity", []string{"alice.smith"}, []string{"alicesmith"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newByIDFx(t, time.Now().Add(-time.Hour),
+				gm{name: "other-declared", ns: "t", realm: "realm-a", username: "alice.smith", label: "alice.smith", expectedID: idOther},
+				gm{name: "mine-declared", ns: "t", realm: "realm-a", username: "alice.smith", label: "alice.smith", expectedID: idAlice},
+				gm{name: "mine-by-id", ns: "t", realm: "realm-a", accountID: idAlice},
+			)
+			n := personNames{search: slices.Clone(c.search), identity: c.identity, ok: true, determined: true}
+			g, err := f.e.listGrantsOfPerson(context.Background(), f.cr, n)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var del []string
+			for _, it := range g.identities {
+				del = append(del, it.namespace+"/"+it.name)
+			}
+			sort.Strings(del)
+			eq(t, "deleted", del, []string{"t/mine-by-id", "t/mine-declared"})
+			eq(t, "the list of platform grants is unchanged", n.search, c.search)
+		})
 	}
-	var del []string
-	for _, it := range g.identities {
-		del = append(del, it.namespace+"/"+it.name)
-	}
-	sort.Strings(del)
-	eq(t, "deleted", del, []string{"t/mine-by-id", "t/mine-declared"})
-	eq(t, "the list of platform grants is unchanged", n.search, []string{"alice.smith"})
 }
