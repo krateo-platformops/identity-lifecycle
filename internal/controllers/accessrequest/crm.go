@@ -103,6 +103,15 @@ func (e *external) syncCRM(ctx context.Context, cr *accessrequestv1alpha1.Access
 			break
 		}
 	}
+	if e.crmHeld != "" {
+		// A write is due and was not sent because the copy now belongs to the retention cleanup: say so, and never wait for it.
+		cr.SetConditions(commonv1.Condition{
+			Type: accessrequestv1alpha1.TypeCRMSynced, Status: metav1.ConditionFalse,
+			LastTransitionTime: metav1.Now(), Reason: accessrequestv1alpha1.ReasonCRMHandedOver,
+			Message: "no further write to the CRM copy: " + e.crmHeld + "; the retention cleanup removes what the CRM holds of it",
+		})
+		return
+	}
 	if cr.Status.CRM == nil {
 		return
 	}
@@ -130,6 +139,7 @@ func (e *external) crmWrite(ctx context.Context, cr *accessrequestv1alpha1.Acces
 	if why := e.crmHandedOver(ctx, cr); why != "" {
 		// Not a failure and not counted: the copy is no longer this pass's to write.
 		e.log.Info("The CRM write is not sent", "write", step, "reason", why)
+		e.crmHeld = why
 		return false
 	}
 
@@ -142,10 +152,13 @@ func (e *external) crmWrite(ctx context.Context, cr *accessrequestv1alpha1.Acces
 		what    string
 	)
 	var present bool
+	// A call that runs longer than the provider's longest is cancelled: the margin before the cleanup is built on it.
+	cctx, cancel := context.WithTimeout(ctx, e.crm.WriteTimeout())
+	defer cancel()
 	switch step {
 	case crmLook:
 		what = "contact look-up before the copy"
-		present, err = e.crm.ContactBeforeCopy(ctx, crmRequest(cr))
+		present, err = e.crm.ContactBeforeCopy(cctx, crmRequest(cr))
 	case crmCopy:
 		// The time of the first attempt is stored BEFORE the form is sent and never replaced: a copy whose answer is lost may have created
 		// the contact without copiedAt being set, and a cleanup then judges "created by this request" against this time.
@@ -164,7 +177,7 @@ func (e *external) crmWrite(ctx context.Context, cr *accessrequestv1alpha1.Acces
 			}
 		}
 		action, verb, address, what = auditActionCRMCopy, "post", e.crm.CopyAddress(), "request copy"
-		w, err = e.crm.CopyRequest(ctx, crmRequest(cr))
+		w, err = e.crm.CopyRequest(cctx, crmRequest(cr))
 	case crmOutcome:
 		action, verb, address, what = auditActionCRMOutcome, "patch", e.crm.OutcomeAddress(), "outcome update"
 		o := crm.Outcome{Access: access}
@@ -172,7 +185,7 @@ func (e *external) crmWrite(ctx context.Context, cr *accessrequestv1alpha1.Acces
 			t := cr.Status.DecidedAt.Time
 			o.DecidedAt = &t
 		}
-		w, err = e.crm.RecordOutcome(ctx, crmRequest(cr), o)
+		w, err = e.crm.RecordOutcome(cctx, crmRequest(cr), o)
 	default:
 		return false
 	}
@@ -235,15 +248,16 @@ func (e *external) crmWrite(ctx context.Context, cr *accessrequestv1alpha1.Acces
 	return true
 }
 
-// crmHandedOver says why this pass may no longer write to the CRM copy of the request ("" when it may): from the end of the retention
-// window, and from the moment the retention cleanup has begun (or a deletion), the copy belongs to the cleanup. A write after it would
-// touch a contact the cleanup archived or erased, or (the copy) create one anew that nothing removes. The state is read again from
-// the apiserver just before the call, not taken from the pass's start. What is left is the time between this read and the call (the
-// cleanup records its start before it calls the CRM, so a cleanup that began earlier is seen here); closing that too would need a claim
-// that both sides take under the resourceVersion.
+// crmHandedOver says why this pass may no longer write to the CRM copy of the request ("" when it may). The copy belongs to the retention
+// cleanup from the moment it can begin, and the reconciler stops EARLIER than that by a margin: twice the provider's longest write
+// (WriteTimeout, which the call is also cancelled at), so a write that was sent just before the margin has ended, and been recorded,
+// before the cleanup can begin. The cleanup is never started later for it: it begins at decidedAt + the window, the only time trigger
+// (a deletion by hand is the other, and runs in this controller's own Delete, which the runtime serialises with this pass for the
+// request). Past the margin, and once the cleanup has begun (read again from the apiserver just before the call), a write would touch a
+// contact that the cleanup archived or erased, or create one anew (the copy) that nothing removes.
 func (e *external) crmHandedOver(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest) string {
-	if e.ret != nil && cr.Status.DecidedAt != nil && !e.now().Before(cr.Status.DecidedAt.Add(e.ret.after)) {
-		return "the request is past its retention window: its CRM copy belongs to the retention cleanup"
+	if e.ret != nil && cr.Status.DecidedAt != nil && !e.now().Add(crmMargin(e.crm)).Before(cr.Status.DecidedAt.Add(e.ret.after)) {
+		return "the request is within " + crmMargin(e.crm).String() + " of the end of its retention window: its CRM copy belongs to the retention cleanup"
 	}
 	fresh := &accessrequestv1alpha1.AccessRequest{}
 	if err := e.reader.Get(ctx, client.ObjectKeyFromObject(cr), fresh); err != nil {
@@ -258,6 +272,10 @@ func (e *external) crmHandedOver(ctx context.Context, cr *accessrequestv1alpha1.
 	}
 	return ""
 }
+
+// crmMargin is how long before the end of the retention window the reconciler stops writing to the copy: twice the provider's longest
+// write.
+func crmMargin(p crm.Provider) time.Duration { return 2 * p.WriteTimeout() }
 
 func backoff(failures int32) time.Duration {
 	d := crmBackoffBase

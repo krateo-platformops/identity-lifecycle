@@ -8,6 +8,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm"
 )
@@ -76,6 +77,9 @@ func FromEnv(e crm.Env) (crm.Provider, []string) {
 
 // Name implements crm.Provider.
 func (p *Provider) Name() string { return Name }
+
+// WriteTimeout implements crm.Provider: the most calls one operation makes, each at the client's longest.
+func (p *Provider) WriteTimeout() time.Duration { return MaxCallsPerOperation * CallTimeout }
 
 // CopyAddress implements crm.Provider.
 func (p *Provider) CopyAddress() string { return p.gw.FormsAddress() }

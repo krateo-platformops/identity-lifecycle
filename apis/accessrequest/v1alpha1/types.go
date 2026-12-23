@@ -159,6 +159,10 @@ const (
 	ReasonCRMSynced  prv1.ConditionReason = "Synced"
 	ReasonCRMPending prv1.ConditionReason = "Pending"
 	ReasonCRMFailed  prv1.ConditionReason = "Failed"
+	// ReasonCRMHandedOver: the request is within the margin before the end of its retention window (or its cleanup has begun): the
+	// controller writes nothing more to the CRM copy, whatever was not written stays unwritten, and the retention cleanup removes what
+	// the CRM holds of it.
+	ReasonCRMHandedOver prv1.ConditionReason = "HandedOver"
 
 	ReasonDecisionWithdrawn prv1.ConditionReason = "DecisionWithdrawn"
 

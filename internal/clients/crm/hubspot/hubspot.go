@@ -54,6 +54,13 @@ const (
 	RemovalErase = "erase"
 )
 
+// CallTimeout is the longest one HTTP call to HubSpot can take; the client gives up after it.
+const CallTimeout = 20 * time.Second
+
+// MaxCallsPerOperation is the most HTTP calls one write or look-up of the provider makes (the contact look-up asks twice: live, then
+// archived).
+const MaxCallsPerOperation = 2
+
 // Config configures the client.
 type Config struct {
 	// PortalID is the HubSpot account (portal) id.
@@ -174,7 +181,7 @@ func New(cfg Config) *Client {
 	}
 	cfg.FormsBaseURL = strings.TrimSuffix(cfg.FormsBaseURL, "/")
 	cfg.APIBaseURL = strings.TrimSuffix(cfg.APIBaseURL, "/")
-	return &Client{cfg: cfg, http: &http.Client{Timeout: 20 * time.Second, CheckRedirect: httpx.NoRedirect}}
+	return &Client{cfg: cfg, http: &http.Client{Timeout: CallTimeout, CheckRedirect: httpx.NoRedirect}}
 }
 
 // FormsAddress implements Gateway.

@@ -373,6 +373,8 @@ type external struct {
 	// read is the status as this pass last knew the apiserver to hold it: what Observe was given, then what each write answered. A write
 	// carries what this pass changed since then, never the whole status (see persist).
 	read *accessrequestv1alpha1.AccessRequestStatus
+	// crmHeld is why this pass did not write to the CRM copy (see crmHandedOver); empty when it did.
+	crmHeld string
 }
 
 // steps are the provisioning steps with this controller's clients.

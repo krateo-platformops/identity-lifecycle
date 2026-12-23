@@ -133,6 +133,9 @@ type Provider interface {
 	// returns what it did (ResultArchived, ResultErased, ResultCleared, ResultNotFound or ResultNotFoundRecoverable). Any error leaves the
 	// copy as it was, to be tried again.
 	Cleanup(ctx context.Context, r Request, o Origin) (string, error)
+	// WriteTimeout is the longest one write or look-up of the provider can take (the most calls it makes, each at its own longest). The
+	// controller cancels a call that runs longer, and stops writing to a copy that long before the retention cleanup of it can begin.
+	WriteTimeout() time.Duration
 	// CopyAddress, OutcomeAddress and CleanupAddress are the endpoints the three calls reach, for the
 	// audit records.
 	CopyAddress() string

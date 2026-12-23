@@ -244,3 +244,18 @@ func TestFromEnvEmptyFormsURLIsAStartupErrorWithNoRegionalFallback(t *testing.T)
 		t.Fatalf("an empty Forms host must stay empty, got %q", got)
 	}
 }
+
+// The longest a write or look-up can take is derived from the client's own timeout and its most calls, and the client really gives up
+// at that timeout: the controller's margin before the cleanup is built on both.
+func TestWriteTimeoutIsTheClientsLongestOperation(t *testing.T) {
+	if got := New(Config{}).http.Timeout; got != CallTimeout {
+		t.Fatalf("the client's timeout is %s, the constant %s", got, CallTimeout)
+	}
+	p := NewProviderOn(&fake{}, Config{}, "")
+	if got, want := p.WriteTimeout(), time.Duration(MaxCallsPerOperation)*CallTimeout; got != want {
+		t.Fatalf("WriteTimeout %s, want %s", got, want)
+	}
+	if p.WriteTimeout() < CallTimeout {
+		t.Fatalf("an operation takes at least one call: %s < %s", p.WriteTimeout(), CallTimeout)
+	}
+}

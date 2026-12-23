@@ -2,12 +2,14 @@ package accessrequest
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm/hubspot"
 )
 
 // The reconciler and the retention sweep write the same request's status. What the sweep stored in between must survive the
@@ -133,5 +135,80 @@ func TestNothingIsWrittenToTheCopyPastTheRetentionWindow(t *testing.T) {
 	h.reconcile()
 	if n := h.hs.Calls(hsContact); n != 0 {
 		t.Fatalf("an outcome update reached the CRM past the retention window: %d", n)
+	}
+}
+
+// The reconciler stops earlier than the window's end by the margin (twice the provider's longest write), so that a write sent just
+// before it has ended before the cleanup, which begins at the window's end, can begin. Just before the margin it writes; inside it does
+// not, says so in the CRMSynced condition, and counts no failure.
+func TestTheWriteStopsOneMarginBeforeTheWindowEnds(t *testing.T) {
+	margin := crmMargin(hubspot.NewProviderOn(&fakeGateway{}, hubspot.Config{}, ""))
+	if margin != 2*hubspot.MaxCallsPerOperation*hubspot.CallTimeout {
+		t.Fatalf("the margin is derived from the client: %s", margin)
+	}
+	for _, c := range []struct {
+		name  string
+		to    time.Duration // the time after the decision the write is attempted at
+		wants int
+	}{
+		{"just before the margin", retentionWindow - margin - 2*time.Second, 1},
+		{"inside the margin", retentionWindow - margin + 2*time.Second, 0},
+		{"at the window's end", retentionWindow, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := handoverHarness(t)
+			h.advance(c.to)
+			h.reconcile()
+			if n := h.hs.Calls(hsContact); n != c.wants {
+				t.Fatalf("outcome updates: %d, want %d", n, c.wants)
+			}
+			cr := h.get()
+			if c.wants == 0 {
+				cond := cr.GetCondition(accessrequestv1alpha1.TypeCRMSynced)
+				if cond.Reason != accessrequestv1alpha1.ReasonCRMHandedOver || !strings.Contains(cond.Message, "retention") {
+					t.Fatalf("CRMSynced must say the copy is handed to the cleanup: %s %q", cond.Reason, cond.Message)
+				}
+				if cr.Status.CRM.Failures != 0 {
+					t.Fatalf("holding back is not a failure: %d", cr.Status.CRM.Failures)
+				}
+			}
+		})
+	}
+}
+
+// The margin is longer than the longest a write can take: the client gives up at CallTimeout, the controller cancels the call at the
+// provider's WriteTimeout, and the margin is twice that.
+func TestTheMarginIsLongerThanTheLongestCall(t *testing.T) {
+	p := hubspot.NewProviderOn(&fakeGateway{}, hubspot.Config{}, "")
+	if crmMargin(p) <= p.WriteTimeout() || p.WriteTimeout() < hubspot.CallTimeout {
+		t.Fatalf("margin %s, write timeout %s, client call %s", crmMargin(p), p.WriteTimeout(), hubspot.CallTimeout)
+	}
+}
+
+// A copy that never got through before the margin: the reconciler stops (no further attempt, no failure counted) and the condition says
+// the copy is handed over, not that it is being updated; the request is deleted at the window's end like every other.
+func TestACopyThatNeverGotThroughIsHandedOverAndSaysSo(t *testing.T) {
+	h, _ := delHarness(t, newRequest("ada"), nil, eraseCfg("", ""), true)
+	h.hs.Force(hsForm, 503) // HubSpot never takes the copy
+	h.reconcile()
+	h.decide(accessrequestv1alpha1.DecisionApproved, true)
+	h.reconcile()
+	before := h.get().Status.CRM
+	if before == nil || before.CopiedAt != nil || before.Failures == 0 {
+		t.Fatalf("precondition: the copy failed, status %+v", before)
+	}
+	forms := h.hs.Calls(hsForm)
+	h.advance(retentionWindow - crmMargin(h.c.crm) + time.Second)
+	h.reconcile()
+	cr := h.get()
+	if got := h.hs.Calls(hsForm); got != forms {
+		t.Fatalf("a copy was tried inside the margin: %d form posts, %d before", got, forms)
+	}
+	if cr.Status.CRM.Failures != before.Failures {
+		t.Fatalf("holding back is not a failure: %d, was %d", cr.Status.CRM.Failures, before.Failures)
+	}
+	cond := cr.GetCondition(accessrequestv1alpha1.TypeCRMSynced)
+	if cond.Status != metav1.ConditionFalse || cond.Reason != accessrequestv1alpha1.ReasonCRMHandedOver {
+		t.Fatalf("CRMSynced must say that the copy is handed over: %s %s %q", cond.Status, cond.Reason, cond.Message)
 	}
 }
