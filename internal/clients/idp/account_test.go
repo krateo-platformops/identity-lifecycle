@@ -45,7 +45,7 @@ func TestAccountIssuer(t *testing.T) {
 			}
 			want := Account{Found: true, ID: "id-1", Issuer: c.want}
 			if c.noAccount {
-				want = Account{}
+				want = Account{Issuer: c.want}
 			}
 			if got != want {
 				t.Fatalf("got %+v, want %+v", got, want)

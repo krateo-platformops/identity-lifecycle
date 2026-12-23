@@ -27,7 +27,79 @@ type accountGateway struct {
 	*scriptGateway
 	acc    idp.Account
 	accErr error
-	writes int // disables, enables and logouts
+	fails  int    // so many calls of Account fail before the next one works
+	writes int    // disables, enables, logouts and revoked clients
+	client string // a client that holds the account's consent
+}
+
+// Pinned is what idp.Keycloak does: each call compares the id of the account it would act on.
+func (g *accountGateway) Pinned(id string) idp.Gateway { return &pinnedAccount{g, id} }
+
+type pinnedAccount struct {
+	*accountGateway
+	id string
+}
+
+func (p *pinnedAccount) check() error {
+	if p.acc.Found && p.acc.ID != p.id {
+		return idp.ErrAccountChanged
+	}
+	return nil
+}
+
+func (p *pinnedAccount) IsDisabled(ctx context.Context, u string) (bool, error) {
+	if err := p.check(); err != nil {
+		return false, err
+	}
+	return p.accountGateway.IsDisabled(ctx, u)
+}
+
+func (p *pinnedAccount) Disable(ctx context.Context, u string) (idp.Write, error) {
+	if err := p.check(); err != nil {
+		return idp.Write{}, err
+	}
+	return p.accountGateway.Disable(ctx, u)
+}
+
+func (p *pinnedAccount) Enable(ctx context.Context, u string) (idp.Write, error) {
+	if err := p.check(); err != nil {
+		return idp.Write{}, err
+	}
+	return p.accountGateway.Enable(ctx, u)
+}
+
+func (p *pinnedAccount) Logout(ctx context.Context, u string) (idp.Write, error) {
+	if err := p.check(); err != nil {
+		return idp.Write{}, err
+	}
+	return p.accountGateway.Logout(ctx, u)
+}
+
+func (p *pinnedAccount) ClientGrants(ctx context.Context, u string) ([]string, error) {
+	if err := p.check(); err != nil {
+		return nil, err
+	}
+	return p.accountGateway.ClientGrants(ctx, u)
+}
+
+func (p *pinnedAccount) RevokeClientGrant(ctx context.Context, u, c string) (idp.Write, error) {
+	if err := p.check(); err != nil {
+		return idp.Write{}, err
+	}
+	return p.accountGateway.RevokeClientGrant(ctx, u, c)
+}
+
+func (g *accountGateway) ClientGrants(context.Context, string) ([]string, error) {
+	if g.client == "" {
+		return nil, nil
+	}
+	return []string{g.client}, nil
+}
+
+func (g *accountGateway) RevokeClientGrant(context.Context, string, string) (idp.Write, error) {
+	g.writes++
+	g.client = ""
+	return idp.Write{Method: "DELETE", Status: 204}, nil
 }
 
 func (g *accountGateway) Disable(ctx context.Context, u string) (idp.Write, error) {
@@ -46,6 +118,10 @@ func (g *accountGateway) Logout(ctx context.Context, u string) (idp.Write, error
 }
 
 func (g *accountGateway) Account(context.Context, string) (idp.Account, error) {
+	if g.fails > 0 {
+		g.fails--
+		return idp.Account{}, errors.New("502")
+	}
 	return g.acc, g.accErr
 }
 
@@ -58,7 +134,10 @@ type fakeNames struct {
 }
 
 func (f *fakeNames) Check(_ context.Context, name string, c *authn.Claimant) (authn.Verdict, authn.Write, error) {
-	f.asked, f.claims = append(f.asked, name), append(f.claims, *c)
+	f.asked = append(f.asked, name)
+	if c != nil {
+		f.claims = append(f.claims, *c)
+	}
 	if f.err != nil {
 		return authn.Verdict{}, authn.Write{}, f.err
 	}
@@ -112,6 +191,11 @@ func (f *reconcileFixture) has(t *testing.T, user string) bool {
 // and is never reported as done.
 func TestGrantsUnderThePlatformsUsername(t *testing.T) {
 	found := idp.Account{Found: true, ID: "id-1", Issuer: testIssuer}
+	deleted := idp.Account{Issuer: testIssuer}
+	disabledBefore := func(cr *userlifecyclev1alpha1.UserLifecycle) {
+		at := metav1.NewTime(time.Now().Add(-time.Hour))
+		cr.Status.AccountDisabledAt, cr.Status.AccountID = &at, "id-1"
+	}
 	for name, c := range map[string]struct {
 		acc     idp.Account
 		names   nameChecker
@@ -141,6 +225,13 @@ func TestGrantsUnderThePlatformsUsername(t *testing.T) {
 				at := metav1.NewTime(time.Now().Add(-time.Hour))
 				cr.Status.DeprovisionedAt = &at
 			}},
+		"deleted since, confirmed": {acc: deleted, change: disabledBefore, names: &fakeNames{answers: map[string]authn.Verdict{onPlatform: claimedBy(authn.ClaimedByYou)}},
+			deleted: true, done: true, reason: "Confirmed", list: []string{onPlatform}, known: true},
+		"deleted since, another identity's": {acc: deleted, change: disabledBefore, names: &fakeNames{answers: map[string]authn.Verdict{onPlatform: claimedBy(authn.ClaimedByAnother)}},
+			reason: "NameHeldByAnother"},
+		"deleted since, authn does not answer": {acc: deleted, change: disabledBefore, names: &fakeNames{err: errors.New("503")}, reason: "IdentityNotChecked"},
+		"deleted since, its id was never noted": {acc: deleted, names: &fakeNames{}, reason: "OwnerUnknown",
+			change: func(cr *userlifecyclev1alpha1.UserLifecycle) { disabledBefore(cr); cr.Status.AccountID = "" }},
 		"authn is not asked": {acc: found, done: true, reason: "NotAsked"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -211,6 +302,81 @@ func TestAnotherAccountUnderTheUsernameIsLeftAlone(t *testing.T) {
 				t.Fatalf("%s reason %q: %+v", cond, got, cr.Status.Conditions)
 			}
 		})
+	}
+}
+
+// The provider fails once, at any of the lookups of a pass, while the username belongs to another account: that one is never written to.
+func TestOneFailedLookupNeverTouchesAnotherAccount(t *testing.T) {
+	for fails := 1; fails <= 4; fails++ {
+		names := &fakeNames{answers: map[string]authn.Verdict{onPlatform: claimedBy(authn.ClaimedByYou)}}
+		f := namesFixture(t, idp.Account{Found: true, ID: "id-2", Issuer: testIssuer}, names, func(cr *userlifecyclev1alpha1.UserLifecycle) {
+			cr.Status.AccountID = "id-1"
+		}, onPlatform)
+		gw := f.e.gw.(*accountGateway)
+		gw.disabled, gw.client, gw.fails = false, "agent", fails
+		// The update alone too: its own lookup is the one that fails.
+		cr, err := f.get(t)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.e.Update(t.Context(), cr); err == nil {
+			t.Fatal("the control: the failed lookup is not reported")
+		}
+		f.passes(t, 6)
+		if gw.fails != 0 {
+			t.Fatalf("the control: %d failures left", gw.fails)
+		}
+		if gw.writes != 0 || !f.has(t, onPlatform) {
+			t.Fatalf("%d failed lookups: %d writes to the other account, its grant there: %v", fails, gw.writes, f.has(t, onPlatform))
+		}
+	}
+}
+
+// The account is gone and its id was never noted: a grant under spec.username goes only if nobody ever signed in with that name.
+func TestWithoutAnIdAHeldNameIsNotDeleted(t *testing.T) {
+	for name, held := range map[string]bool{"held by somebody": true, "nobody's": false} {
+		t.Run(name, func(t *testing.T) {
+			names := &fakeNames{answers: map[string]authn.Verdict{}}
+			if held {
+				names.answers["johndoe"] = authn.Verdict{Reason: authn.ReasonNameClaimed}
+			}
+			f := namesFixture(t, idp.Account{Issuer: testIssuer}, names, func(cr *userlifecyclev1alpha1.UserLifecycle) {
+				cr.Spec.Username = "johndoe"
+				cr.Status.AccountDisabledAt = &metav1.Time{Time: time.Now().Add(-time.Hour)}
+			}, "johndoe")
+			f.passes(t, 6)
+			cr, err := f.get(t)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if done := cr.Status.Phase == userlifecyclev1alpha1.PhaseDeprovisioned; f.has(t, "johndoe") != held || done == held {
+				t.Fatalf("grant there %v, done %v: %+v", f.has(t, "johndoe"), done, cr.Status.Conditions)
+			}
+		})
+	}
+}
+
+// A binding that was changed after it was found may be somebody else's by now: it is deleted only as it was seen.
+func TestABindingChangedMeanwhileIsNotDeleted(t *testing.T) {
+	names := &fakeNames{answers: map[string]authn.Verdict{onPlatform: claimedBy(authn.ClaimedByYou)}}
+	f := namesFixture(t, idp.Account{Found: true, ID: "id-1", Issuer: testIssuer}, names, nil, onPlatform)
+	rb := &rbacv1.RoleBinding{}
+	if err := f.e.kube.Get(t.Context(), client.ObjectKey{Namespace: "tenant-a", Name: "of-" + onPlatform}, rb); err != nil {
+		t.Fatal(err)
+	}
+	seen := rb.DeepCopy()
+	rb.Subjects[0].Name = "someone-else"
+	if err := f.e.kube.Update(t.Context(), rb); err != nil {
+		t.Fatal(err)
+	}
+	if p := asSeen(seen); p.UID == nil || *p.UID != seen.UID {
+		t.Fatalf("the uid is not part of it: %+v", p)
+	}
+	if err := f.e.kube.Delete(t.Context(), seen, asSeen(seen)); !apierrors.IsConflict(err) {
+		t.Fatalf("err = %v, want a conflict", err)
+	}
+	if !f.has(t, onPlatform) {
+		t.Fatal("the changed binding was deleted")
 	}
 }
 

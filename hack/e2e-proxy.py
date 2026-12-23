@@ -9,7 +9,8 @@ unreachable.
   proxy.py <listen port=target url> [<listen port=target url> ...]   and the control port 9000
   GET    /log?target=<name>      one line per request: <epoch> <name> <METHOD> <path> user=<username or ->
   GET    /status?target=<name>   one line per answer: <epoch> <name> <METHOD> <path> <status> [www=<WWW-Authenticate, first 200 characters>]
-  POST   /rule                   {"target","method","path"(regex),"action":"pause|down|drop","ms","once","user"(the "username" in the JSON body, exact)}
+  POST   /rule                   {"target","method","path"(regex),"action":"pause|down|drop","ms","once","skip"(let so many matching requests pass first),"user"(the "username" in the JSON body, exact)}
+  GET    /rules?target=<name>    how many rules are left (a "once" rule is gone when it was used)
   DELETE /rules[?target=<name>]  forget all rules (or only those of that target)
 Actions: pause waits before forwarding; down closes the connection without forwarding; drop forwards the request, waits for the service's
 complete answer, and then closes the connection without sending it (the service did the work, the caller never hears of it; the answer's status is
@@ -25,6 +26,9 @@ def take_rule(target, method, path, user="-"):
     with LOCK:
         for r in RULES:
             if r["target"] == target and r["method"] in ("", method) and re.search(r["path"], path) and r.get("user", user) == user:
+                if r.get("skip", 0) > 0:
+                    r["skip"] -= 1
+                    return None
                 if r.get("once"):
                     RULES.remove(r)
                 return dict(r)
@@ -108,6 +112,10 @@ class Control(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
         t = q.get("target", [""])[0]
+        if self.path.startswith("/rules"):
+            with LOCK:
+                self.reply(200, "%d" % sum(1 for r in RULES if not t or r["target"] == t))
+            return
         src = STATUS if self.path.startswith("/status") else LOG
         with LOCK:
             self.reply(200, "".join(l + "\n" for l in src if (not t or (" %s " % t) in l)))

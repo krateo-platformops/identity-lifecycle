@@ -34,11 +34,13 @@ type nameChecker interface {
 
 // personNames is what is known of the names a person has on the platform.
 type personNames struct {
-	search  []string // the names whose grants are this person's: looked for and deleted
-	suspect string   // a name nobody has signed in with: grants that carry it are counted and named, never deleted
-	ok      bool     // false: nothing may be reported as done
-	reason  commonv1.ConditionReason
-	message string
+	search   []string // the names whose grants are this person's: looked for and deleted
+	suspects []string // names of which it cannot be told whose they are: grants that carry one are counted and named, never deleted
+	why      string   // why it cannot be told
+	ok       bool     // false: nothing may be reported as done
+	err      error    // the provider did not say whose account the username is: nothing may be written to it
+	reason   commonv1.ConditionReason
+	message  string
 	// determined: authn answered for this account; platform is then the full result (possibly none).
 	determined bool
 	platform   []string
@@ -67,7 +69,7 @@ type nameAnswers struct {
 type nameQuestion struct {
 	generation int64
 	name       string
-	claimant   authn.Claimant
+	claimant   authn.Claimant // zero: asked without one
 }
 
 type nameAnswer struct {
@@ -121,7 +123,10 @@ func (a *nameAnswers) forget(uid types.UID) {
 
 // askAuthn asks who holds the name, unless authn answered the same question within the hour.
 func (e *external) askAuthn(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, name string, claimant *authn.Claimant) (authn.Verdict, error) {
-	q := nameQuestion{generation: cr.Generation, name: name, claimant: *claimant}
+	q := nameQuestion{generation: cr.Generation, name: name}
+	if claimant != nil {
+		q.claimant = *claimant
+	}
 	if v, ok := e.answers.get(cr.UID, q, e.clock()); ok {
 		return v, nil
 	}
@@ -161,21 +166,17 @@ func (e *external) platformNames(ctx context.Context, cr *userlifecyclev1alpha1.
 	case errors.Is(err, idp.ErrNoAccounts):
 		return asIs
 	case err != nil:
-		return personNames{reason: userlifecyclev1alpha1.ReasonIdentityNotChecked,
+		return personNames{err: err, reason: userlifecyclev1alpha1.ReasonIdentityNotChecked,
 			message: fmt.Sprintf("the identity provider could not be asked for the account of %q: %v%s", username, err, notDone)}
-	case !acc.Found:
-		out := asIs
-		// An account this lifecycle disabled, or finished with, may have been deleted since: that is no surprise.
-		if cr.Status.AccountDisabledAt == nil && cr.Status.DeprovisionedAt == nil {
-			out.ok, out.reason = false, userlifecyclev1alpha1.ReasonAccountNotFound
-			out.message = fmt.Sprintf("the identity provider has no account %q, so none was disabled: spec.username must be the username at the identity provider%s", username, notDone)
-		}
-		return out
-	case cr.Status.AccountID != "" && acc.ID != cr.Status.AccountID:
+	case !acc.Found && cr.Status.AccountID == "":
+		return e.namesWithoutAccount(ctx, cr, asIs)
+	case acc.Found && cr.Status.AccountID != "" && acc.ID != cr.Status.AccountID:
 		return personNames{changed: true, reason: userlifecyclev1alpha1.ReasonAccountChanged,
 			message: fmt.Sprintf("the username %q belongs to another account now than when this deactivation began: neither the account nor any grant is touched. If the new account is meant, make a new UserLifecycle for it%s", username, notDone)}
 	}
-	cr.Status.AccountID = acc.ID
+	if acc.Found {
+		cr.Status.AccountID = acc.ID
+	}
 	switch {
 	case e.names == nil:
 		return asIs
@@ -184,7 +185,8 @@ func (e *external) platformNames(ctx context.Context, cr *userlifecyclev1alpha1.
 			message: "the issuer of the identity provider's tokens could not be read, or its discovery document names another one: authn is not asked" + notDone}
 	}
 
-	claimant := &authn.Claimant{Strategy: "oidc", Issuer: acc.Issuer, Subject: acc.ID}
+	// The account may be gone: what the person holds on the platform is under the id all the same.
+	claimant := &authn.Claimant{Strategy: "oidc", Issuer: acc.Issuer, Subject: cr.Status.AccountID}
 	out := personNames{ok: true, determined: true, reason: userlifecyclev1alpha1.ReasonNamesConfirmed}
 	var said []string
 	platform := usernames.Normalize(username)
@@ -216,11 +218,48 @@ func (e *external) platformNames(ctx context.Context, cr *userlifecyclev1alpha1.
 			out.search = append(out.search, name)
 			said = append(said, fmt.Sprintf("nobody has signed in as %q", name))
 		default:
-			out.suspect = name
+			out.suspects, out.why = []string{name}, "with which nobody has signed in yet: they may be meant for this person or for another one"
 			said = append(said, fmt.Sprintf("nobody has signed in as %q", name))
 		}
 	}
 	out.message = strings.Join(said, "; ")
+	if !acc.Found {
+		out.message = "the account does not exist any more; " + out.message
+	}
+	return out
+}
+
+// namesWithoutAccount: the provider has no such account and its id was never noted, so there is no identity to ask authn about. A grant
+// under spec.username is this person's only if nobody has signed in with that name; otherwise it cannot be told whose it is.
+func (e *external) namesWithoutAccount(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, out personNames) personNames {
+	username := cr.Spec.Username
+	if cr.Status.AccountDisabledAt == nil && cr.Status.DeprovisionedAt == nil {
+		out.ok, out.reason = false, userlifecyclev1alpha1.ReasonAccountNotFound
+		out.message = fmt.Sprintf("the identity provider has no account %q, so none was disabled: spec.username must be the username at the identity provider%s", username, notDone)
+	}
+	if e.names == nil {
+		return out
+	}
+	if platform := usernames.Normalize(username); cr.Status.DeprovisionedAt == nil && platform != username && platform != "" {
+		out.suspects = append(out.suspects, platform)
+	}
+	out.why = "and the account is gone, so it cannot be told whose they are"
+	// authn writes a record for every question: it is asked only when there is something to delete.
+	switch there, err := e.listGrants(ctx, cr, []string{username}); {
+	case err != nil:
+		return personNames{reason: userlifecyclev1alpha1.ReasonIdentityNotChecked,
+			message: fmt.Sprintf("the grants under %q could not be listed: %v%s", username, err, notDone)}
+	case there.count() == 0:
+		return out
+	}
+	v, err := e.askAuthn(ctx, cr, username, nil)
+	if err != nil {
+		return personNames{reason: userlifecyclev1alpha1.ReasonIdentityNotChecked,
+			message: fmt.Sprintf("authn did not say who holds the username %q: %v%s", username, err, notDone)}
+	}
+	if !v.Available {
+		out.search, out.suspects = nil, append(out.suspects, username)
+	}
 	return out
 }
 
@@ -247,4 +286,12 @@ func setNames(cr *userlifecyclev1alpha1.UserLifecycle, n personNames, now metav1
 	cr.Status.PlatformUsernamesDeterminedAt = &now
 	cr.Status.PlatformUsernames = n.platform
 	cr.Status.PlatformUsernamesComplete = ptr.To(false) // a name from before a rename at the provider is not known to this check
+}
+
+func quoted(names []string) string {
+	out := make([]string, len(names))
+	for i, n := range names {
+		out[i] = fmt.Sprintf("%q", n)
+	}
+	return strings.Join(out, " or ")
 }

@@ -41,6 +41,16 @@ type KeycloakOpts struct {
 type Keycloak struct {
 	opts KeycloakOpts
 	http *http.Client
+	pin  string // the only account id the username may lead to; empty: any (see Pinned)
+}
+
+var _ pinner = (*Keycloak)(nil)
+
+// Pinned is this gateway for the account with that id only (see the function Pinned).
+func (k *Keycloak) Pinned(id string) Gateway {
+	pinned := *k
+	pinned.pin = id
+	return &pinned
 }
 
 // NewKeycloak returns a Gateway backed by the Keycloak admin REST API.
@@ -95,11 +105,14 @@ func (k *Keycloak) Account(ctx context.Context, username string) (Account, error
 	if err != nil {
 		return Account{}, err
 	}
-	usr, err := k.lookupUser(ctx, tok, username)
-	if err != nil || usr == nil {
+	usr, err := k.findUser(ctx, tok, username)
+	if err != nil {
 		return Account{}, err
 	}
-	acc := Account{Found: true, ID: usr.ID}
+	var acc Account
+	if usr != nil {
+		acc.Found, acc.ID = true, usr.ID
+	}
 	if iss := k.discoveredIssuer(ctx); iss != "" && iss == issuerOf(tok) {
 		acc.Issuer = iss
 	}
@@ -274,7 +287,16 @@ func (k *Keycloak) token(ctx context.Context) (string, error) {
 	return out.AccessToken, nil
 }
 
+// lookupUser is findUser for the calls that act on the account: another account than the pinned one is ErrAccountChanged.
 func (k *Keycloak) lookupUser(ctx context.Context, tok, username string) (*keycloakUser, error) {
+	usr, err := k.findUser(ctx, tok, username)
+	if err == nil && usr != nil && k.pin != "" && usr.ID != k.pin {
+		return nil, ErrAccountChanged
+	}
+	return usr, err
+}
+
+func (k *Keycloak) findUser(ctx context.Context, tok, username string) (*keycloakUser, error) {
 	uri := fmt.Sprintf("%s/admin/realms/%s/users?username=%s&exact=true",
 		strings.TrimSuffix(k.opts.BaseURL, "/"), url.PathEscape(k.opts.Realm), url.QueryEscape(username))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, uri, nil)

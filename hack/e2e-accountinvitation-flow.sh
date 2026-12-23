@@ -727,6 +727,7 @@ PX=http://localhost:18300
 px_count() { local o; o=$(curl -sf "$PX/log?target=$1") || { echo ERR; return 1; }; grep -cE -- "$2" <<<"$o" || true; }
 px_rule() { curl -sf -X POST -d "$1" "$PX/rule" >/dev/null; }
 px_status() { curl -sf "$PX/status?target=$1"; }
+px_rules_left() { curl -sf "$PX/rules?target=$1" || echo ERR; }
 px_clear() { curl -sf -X DELETE "$PX/rules" >/dev/null; }
 px_clear_target() { curl -sf -X DELETE "$PX/rules?target=$1" >/dev/null; }
 authn_heard() { # authn_heard <label>: remember the status authn gives through the proxy BEFORE it is silenced (any status is an answer; which one depends on the port the proxy forwards to)
@@ -3478,6 +3479,7 @@ nm_nextpoll() { # nm_nextpoll <username>: a pass of the controller that began at
     o=$(curl -sf "$PX/log?target=kc") && awk -v f="$from" -v u="users?username=$1&" '$1 >= f && index($0, u) {ok = 1} END {exit !ok}' <<<"$o" && { sleep 3; return 0; }
     sleep 3
   done; return 1; }
+nm_delete() { local id; id=$(kcuid "$1"); [ -n "$id" ] && [ "$id" != ERR ] && A -X DELETE "$KC/admin/realms/$REALM/users/$id" -o /dev/null && [ -z "$(kcuid "$1")" ]; }
 nm_enabled() { kcget "$(kcuid "$1")" .enabled; }
 arm_names() {
   UL_SECRET=1 LEAK_NAME=e2e-ada; LEAK_MIN_STATUSES=1; LEAK_MIN_IDS=1; LEAK_MIN_MSGS=1; setup_stack; control_arm; smoke_stop && return 0; canary || return 0
@@ -3509,6 +3511,9 @@ arm_names() {
   [ "$asked" -ge 1 ] 2>/dev/null && pass "control: authn was asked about the name ($asked)" || fail "control: no question about the name was recorded ($asked)"
   expect "$(px_count authn 'POST /usernames/check user=johndoe$')" "$asked" "authn is not asked again at every pass"
   expect "$(nm_bound johndoe)/$(nm_enabled john.doe)" there/true "john.doe keeps the grant and the account"; expect "$(nm_enabled johndoe)" false "the account that was meant is disabled all the same"
+  nm_delete johndoe && pass "the disabled account johndoe is deleted at Keycloak" || die "delete johndoe"
+  nm_nextpoll johndoe && nm_nextpoll johndoe && pass "two passes went by after it" || fail "no further passes"
+  expect "$(nm_bound johndoe)/$(nm_state nm-johndoe)" there/Deprovisioning/False/NameHeldByAnother "john.doe still keeps the grant, and it is still not called done"
 
   step "N3. nobody has signed in with the name"
   nm_ul nm-evenew eve.new; nm_ul nm-evenone eve.none
@@ -3522,7 +3527,10 @@ arm_names() {
   await 90 "not done while authn is silent" Deprovisioning/False/IdentityNotChecked nm_state nm-carol
   nm_nextpoll carol.away && pass "another pass went by" || fail "no further pass"
   expect "$(nm_enabled carol.away)" false "the account is disabled without authn"; expect "$(nm_bound carolaway)/$(nm_list nm-carol)" there/not-determined "the grant is still there, the names say 'not determined'"
-  px_clear; await 200 "with authn back it finishes" Deprovisioned/True/Confirmed nm_state nm-carol; expect "$(nm_bound carolaway)" gone "and the grant is gone"
+  nm_delete carol.away && pass "the account is deleted at Keycloak while authn is silent" || die "delete carol.away"
+  nm_nextpoll carol.away && nm_nextpoll carol.away && pass "two passes went by after it" || fail "no further passes"
+  expect "$(nm_bound carolaway)/$(nm_state nm-carol)" there/Deprovisioning/False/IdentityNotChecked "the grant is still there and it is not called done"
+  px_clear; await 200 "with authn back it finishes, the account gone or not" Deprovisioned/True/Confirmed nm_state nm-carol; expect "$(nm_bound carolaway)" gone "and the grant is gone"
 
   step "N5. the platform's username in spec.username: Keycloak has no such account, so nothing was disabled and it is not done"
   nm_ul nm-dora doraplat
@@ -3540,6 +3548,12 @@ arm_names() {
   nm_bind ritaold && pass "with a grant of its own"
   await 90 "the object says that the username belongs to another account" Deprovisioning/False/AccountChanged nm_state nm-rita
   nm_nextpoll rita.old && pass "another pass went by" || fail "no further pass"; expect "$(nm_enabled rita.old)/$(nm_bound ritaold)" true/there "the new account is enabled and keeps its grant"
+  local k
+  for k in 0 1 2 3 4; do # Keycloak fails once, at each of the lookups of a pass in turn
+    px_rule "{\"target\":\"kc\",\"method\":\"GET\",\"path\":\"/users[?]username=rita.old&\",\"action\":\"down\",\"once\":true,\"skip\":$k}" || fail "the rule"
+    await 120 "one lookup failed, after $k that worked" 0 px_rules_left kc
+    nm_nextpoll rita.old || fail "no further pass"; expect "$(nm_enabled rita.old)/$(nm_bound ritaold)" true/there "the new account is still enabled and keeps its grant"
+  done
   nm_ul nm-rita rita.old Active; nm_ul nm-alice alice.smith Active
   await 90 "control: alice.smith comes back: the account is enabled again" true nm_enabled alice.smith
   await 60 "and the names are removed from the status" not-determined nm_list nm-alice

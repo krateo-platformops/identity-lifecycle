@@ -12,6 +12,9 @@ import (
 // ErrUserNotFound: the identity provider has no account of that username.
 var ErrUserNotFound = errors.New("the identity provider has no such user")
 
+// ErrAccountChanged: the username leads to another account than the one this gateway is pinned to (see Pinned).
+var ErrAccountChanged = errors.New("the username belongs to another account now")
+
 // ErrNoAccounts: this gateway knows no accounts (no identity-provider hook).
 var ErrNoAccounts = errors.New("no identity provider is configured")
 
@@ -21,6 +24,7 @@ type Account struct {
 	ID    string // the user's id, the sub of its tokens
 	// Issuer is the iss of the provider's tokens, as its discovery document names it. Empty when it could not be read, or when
 	// it is not the iss of the token the provider gave to this client: a wrong issuer makes every identity look like another one.
+	// It is there without an account too: an account that was deleted still has its names on the platform.
 	Issuer string
 }
 
@@ -71,6 +75,17 @@ type Gateway interface {
 	// them). A grant that is already gone answers 404.
 	RevokeClientGrant(ctx context.Context, username, clientID string) (Write, error)
 }
+
+// Pinned is gw for one account only, the one with this id: where the username leads to another account, every call but Account answers
+// ErrAccountChanged and sends nothing. The id is compared with the very lookup whose account the call would change. No id pins nothing.
+func Pinned(gw Gateway, id string) Gateway {
+	if p, ok := gw.(pinner); ok && id != "" {
+		return p.Pinned(id)
+	}
+	return gw
+}
+
+type pinner interface{ Pinned(id string) Gateway }
 
 // A NopGateway is used when no identity-provider hook is configured: the
 // account is considered already disabled (session revocation is handled

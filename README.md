@@ -175,6 +175,9 @@ object. Skipped objects are not counted in `remainingGrants`, so they never hold
 user in `Deprovisioning`; they stay reported until someone looks. Objects matched
 by the plain username, or by RBAC `User` subject, need no annotation, as before.
 
+A binding is deleted as a whole. One that names several subjects takes the access of the others with it, so give each person a binding of
+their own.
+
 **When neither form is a valid label value** (for instance a username that starts
 with `_` or a character outside `[A-Za-z0-9]`, such that its hashed form starts
 with `-`), the Ready condition has the reason `UsernameNotLabelSafe` and a

@@ -8,7 +8,9 @@
   the grants under it only then. New condition `NamesChecked`, new status `platformUsernames`, `platformUsernamesDeterminedAt`,
   `platformUsernamesComplete`. What cannot be told apart is not deleted, and the de-provisioning is then not reported as complete; neither
   is it when the provider has no account of that username and none was disabled before. `status.accountID` pins the
-  deactivation to one account: if the username later leads to another one, that one is left alone (`AccountChanged`). Without authn nothing changes. Needs no new
+  deactivation to one account: if the username later leads to another one, that one is left alone (`AccountChanged`): every
+  call to the provider compares the id. An account that is deleted after it was disabled does not end the search: authn is asked with the
+  noted id. A binding or an identity resource is deleted only as it was when it was found (uid and resourceVersion). Without authn nothing changes. Needs no new
   right: the permission is the one of the access requests (`usernameCheck`); authn 0.46.0 or later. authn writes a record for every question,
   so an answer is used for an hour while the deactivation is not finished and for a day once it is (after thirty days only a
   grant that is there again leads to a question); authn is asked again after an error,
