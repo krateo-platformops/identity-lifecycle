@@ -88,6 +88,13 @@ An Active person whose marked namespace is owned under a name that is not their 
 noted from an earlier deactivation, keeps that mark: the controller does not ask authn for an Active person and does not guess. An
 administrator removes such a mark by hand as above.
 
+### Usernames that authn shortens
+
+A username at the identity provider that authn shortens (capitals, dots) is found when exact names are on: authn then answers that the
+shortened name is held. When the shortened name is this person's, the spelled name is not a name of this person on the platform:
+bindings under it are not theirs and are never deleted. It stays the name at the identity provider, so identity resources under it are
+looked for and deleted (`status.identityResourceUsernames`). Any other answer leaves the person's names unclear, as before.
+
 ## GrantsRemoved
 
 A condition on the UserLifecycle, written while a Deactivated person has any of the settings above on, removed when the person is `Active`.

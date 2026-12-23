@@ -1724,6 +1724,8 @@ func TestAuthnErrorInsideTheWindowIsNeverTrue(t *testing.T) {
 	}
 	names.err = nil
 	x.clk.Advance(11 * time.Minute)
-	x.passes(t, 3)
+	for i := 0; i < 4; i++ {
+		x.clockPass(t, 11*time.Second) // the second look is at least ten seconds after the last change
+	}
 	x.wantCond(t, "True", "NothingLeft")
 }

@@ -456,6 +456,7 @@ named "userlifecycles status.accountDisabledAt" $UL_CRD '["properties","status",
 named "userlifecycles status.accountID" $UL_CRD '["properties","status","properties","accountID"]' '{"type":"string"}'
 named "userlifecycles status.platformUsernames" $UL_CRD '["properties","status","properties","platformUsernames"]' '{"items":{"type":"string"},"type":"array"}'
 named "userlifecycles status.platformUsernamesDeterminedAt" $UL_CRD '["properties","status","properties","platformUsernamesDeterminedAt"]' '{"format":"date-time","type":"string"}'
+named "userlifecycles status.identityResourceUsernames" $UL_CRD '["properties","status","properties","identityResourceUsernames"]' '{"items":{"type":"string"},"type":"array"}'
 named "userlifecycles status.platformUsernamesComplete" $UL_CRD '["properties","status","properties","platformUsernamesComplete"]' '{"type":"boolean"}'
 # userlifecycles: ending a person's access for good (the end-of-access settings): when it was noticed and ended, the last deletion, what is left
 named "userlifecycles status.deactivatedAt" $UL_CRD '["properties","status","properties","deactivatedAt"]' '{"format":"date-time","type":"string"}'

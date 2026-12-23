@@ -622,7 +622,7 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 		names = e.platformNames(ctx, cr)
 		setNames(cr, names, metav1.NewTime(e.clock()))
 	}
-	found, err := e.listGrants(ctx, cr, names.search)
+	found, err := e.listGrantsOfPerson(ctx, cr, names)
 	if err != nil {
 		return reconciler.ExternalObservation{}, err
 	}
@@ -630,7 +630,7 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 		// Something is there again: whose it is, is asked anew before it is deleted (see Update).
 		names = e.platformNames(ctx, cr)
 		setNames(cr, names, metav1.NewTime(e.clock()))
-		if found, err = e.listGrants(ctx, cr, names.search); err != nil {
+		if found, err = e.listGrantsOfPerson(ctx, cr, names); err != nil {
 			return reconciler.ExternalObservation{}, err
 		}
 	}
@@ -910,7 +910,7 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 	// 3. Revoke every grant still bound to the user. Each delete is one
 	// record, a failed one included; one that finds the object already gone
 	// changed nothing and is counted.
-	found, err := e.listGrants(ctx, cr, names.search)
+	found, err := e.listGrantsOfPerson(ctx, cr, names)
 	if err != nil {
 		return err
 	}
@@ -921,7 +921,7 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 		if names = e.platformNames(ctx, cr); names.changed {
 			return nil
 		}
-		if found, err = e.listGrants(ctx, cr, names.search); err != nil {
+		if found, err = e.listGrantsOfPerson(ctx, cr, names); err != nil {
 			return err
 		}
 		found, _ = e.splitShared(found, names.search)
@@ -1118,6 +1118,27 @@ func (e *external) listGrants(ctx context.Context, cr *userlifecyclev1alpha1.Use
 		if err != nil {
 			return grants{}, err
 		}
+		all.merge(g)
+	}
+	return all, nil
+}
+
+// listGrantsOfPerson finds the grants of a person: bindings and identity resources under the names that are theirs on the platform, and,
+// under the names that are theirs only at the identity provider, the identity resources alone.
+func (e *external) listGrantsOfPerson(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, n personNames) (grants, error) {
+	all, err := e.listGrants(ctx, cr, n.search)
+	if err != nil {
+		return grants{}, err
+	}
+	for _, name := range n.identity {
+		if slices.Contains(n.search, name) {
+			continue
+		}
+		g, err := e.listGrantsOf(ctx, cr, name)
+		if err != nil {
+			return grants{}, err
+		}
+		g.roleBindings, g.clusterRoleBindings = nil, nil
 		all.merge(g)
 	}
 	return all, nil

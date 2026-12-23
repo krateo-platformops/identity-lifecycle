@@ -35,6 +35,7 @@ type nameChecker interface {
 // personNames is what is known of the names a person has on the platform.
 type personNames struct {
 	search   []string // the names whose grants are this person's: looked for and deleted
+	identity []string // names under which only identity resources are looked for and deleted, never bindings
 	suspects []string // names of which it cannot be told whose they are: grants that carry one are counted and named, never deleted
 	why      string   // why it cannot be told
 	ok       bool     // false: nothing may be reported as done
@@ -165,9 +166,12 @@ func settledNames(cr *userlifecyclev1alpha1.UserLifecycle, now time.Time) (perso
 		cr.Status.GetCondition(userlifecyclev1alpha1.TypeNamesChecked).Status != metav1.ConditionTrue {
 		return personNames{}, false
 	}
-	search := append([]string{cr.Spec.Username}, cr.Status.PlatformUsernames...)
+	search := slices.Clone(cr.Status.PlatformUsernames)
+	if !slices.Contains(cr.Status.IdentityResourceUsernames, cr.Spec.Username) {
+		search = append(search, cr.Spec.Username)
+	}
 	slices.Sort(search)
-	return personNames{search: slices.Compact(search), ok: true, determined: true, platform: cr.Status.PlatformUsernames}, true
+	return personNames{search: slices.Compact(search), identity: cr.Status.IdentityResourceUsernames, ok: true, determined: true, platform: cr.Status.PlatformUsernames}, true
 }
 
 const notDone = "; nothing is reported as done until this is settled"
@@ -230,6 +234,22 @@ func (e *external) platformNames(ctx context.Context, cr *userlifecyclev1alpha1.
 		if err != nil {
 			return personNames{reason: userlifecyclev1alpha1.ReasonIdentityNotChecked,
 				message: fmt.Sprintf("authn did not say who holds the username %q: %v%s", name, err, notDone)}
+		}
+		if short := usernames.Normalize(name); v.Reason == authn.ReasonNameHeldLegacy && short != name && short != "" {
+			// A username that authn shortens is found when exact names are on: "held" then says that the shortened form is held, and
+			// nothing about the name as it is spelled. If the shortened form is this person's, the spelled name is not a name of this
+			// person on the platform (bindings under it are not theirs), but it is still the name at the identity provider, under
+			// which identity resources are looked for. Any other answer for the shortened form leaves it unclear, as before.
+			sv, err := e.askAuthn(ctx, cr, short, claimant)
+			if err != nil {
+				return personNames{reason: userlifecyclev1alpha1.ReasonIdentityNotChecked,
+					message: fmt.Sprintf("authn did not say who holds the username %q: %v%s", short, err, notDone)}
+			}
+			if holderOf(sv) == holderPerson {
+				out.identity = append(out.identity, name)
+				said = append(said, fmt.Sprintf("%q is not this person's name on the platform: it is held under its shortened form %q", name, short))
+				continue
+			}
 		}
 		switch who := holderOf(v); {
 		case who == holderPerson:
@@ -330,7 +350,7 @@ func holderOf(v authn.Verdict) holder {
 
 // clearNames takes the names out of the status: they belong to a deactivation.
 func clearNames(cr *userlifecyclev1alpha1.UserLifecycle) {
-	cr.Status.PlatformUsernames, cr.Status.PlatformUsernamesDeterminedAt, cr.Status.PlatformUsernamesComplete = nil, nil, nil
+	cr.Status.PlatformUsernames, cr.Status.IdentityResourceUsernames, cr.Status.PlatformUsernamesDeterminedAt, cr.Status.PlatformUsernamesComplete = nil, nil, nil, nil
 }
 
 // setNames writes the NamesChecked condition and the names into the status.
@@ -349,7 +369,7 @@ func setNames(cr *userlifecyclev1alpha1.UserLifecycle, n personNames, now metav1
 		return
 	}
 	cr.Status.PlatformUsernamesDeterminedAt = &now
-	cr.Status.PlatformUsernames = n.platform
+	cr.Status.PlatformUsernames, cr.Status.IdentityResourceUsernames = n.platform, n.identity
 	cr.Status.PlatformUsernamesComplete = ptr.To(false) // a name from before a rename at the provider is not known to this check
 }
 
