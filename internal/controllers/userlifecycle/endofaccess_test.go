@@ -1269,3 +1269,23 @@ func TestMarkListRefusedStillDeletes(t *testing.T) {
 	x.wantCond(t, "False", "MarkMissing")
 	x.mustNotBeTrue(t, 3)
 }
+
+// Without authn's answer a provider's name is the platform's only when it already is in the platform's form: a namespace whose owner is
+// that name in another spelling is never marked by the provider's name.
+func TestNotAskedMarksOnlyAPlatformFormName(t *testing.T) {
+	f := namesFixture(t, idp.Account{Found: true, ID: "id-1", Issuer: testIssuer}, nil,
+		func(cr *userlifecyclev1alpha1.UserLifecycle) { cr.Spec.Username = atProvider }, atProvider)
+	if err := f.e.kube.Create(context.Background(), tenantNS("ns-provider", atProvider)); err != nil {
+		t.Fatal(err)
+	}
+	clk := &testClock{t: time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)}
+	f.e.ul, f.e.deletions, f.e.back, f.e.now = fullEnd(), &deletionClock{}, &passCounter{}, clk.Now
+	f.passes(t, 3)
+	nss := &corev1.NamespaceList{}
+	if err := f.e.kube.List(context.Background(), nss, client.HasLabels{markLabel}); err != nil {
+		t.Fatal(err)
+	}
+	if len(nss.Items) != 0 {
+		t.Fatalf("marked by a name that is not in the platform's form: %d namespace(s)", len(nss.Items))
+	}
+}

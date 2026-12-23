@@ -247,9 +247,22 @@ func (n personNames) markNames() []string {
 		return n.platform
 	}
 	if n.ok {
-		return n.search
+		return inPlatformForm(n.search)
 	}
 	return nil
+}
+
+// inPlatformForm keeps the names that are already the platform's own form: without authn's answer that is the only case in which a
+// provider's name is taken to be the platform's (a name that is not in that form, and so would have to be rewritten, may be somebody
+// else's name once it is).
+func inPlatformForm(names []string) []string {
+	var out []string
+	for _, n := range names {
+		if n != "" && n == usernames.Normalize(n) {
+			out = append(out, n)
+		}
+	}
+	return out
 }
 
 // markNamesOf are the names that took the mark when the person was deactivated, read from the status.
@@ -258,7 +271,7 @@ func markNamesOf(cr *userlifecyclev1alpha1.UserLifecycle) []string {
 		return cr.Status.PlatformUsernames
 	}
 	if cr.Status.GetCondition(userlifecyclev1alpha1.TypeNamesChecked).Reason == userlifecyclev1alpha1.ReasonNamesNotAsked {
-		return []string{cr.Spec.Username}
+		return inPlatformForm([]string{cr.Spec.Username})
 	}
 	return nil
 }
