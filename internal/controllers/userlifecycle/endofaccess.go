@@ -1,0 +1,515 @@
+package userlifecycle
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	plumbingevent "github.com/krateo-platformops/plumbing/kubeutil/event"
+	"github.com/krateo-platformops/plumbing/usernames"
+	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
+	"go.opentelemetry.io/otel/trace"
+	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/selection"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	userlifecyclev1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/userlifecycle/v1alpha1"
+	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
+)
+
+// Ending a person's access. The grants that name a Deactivated person are deleted; with the access mark on, the person's
+// namespaces carry a label first, so that the policies that make bindings do not make them again; the bindings are searched again
+// after the last deletion, and only then is GrantsRemoved True. Everything here is off until the chart turns a part on (see
+// option.UserLifecycleOptions); with all of it off no line of this file runs.
+
+const (
+	reasonAccessMarked   plumbingevent.Reason = "AccessMarked"
+	reasonAccessUnmarked plumbingevent.Reason = "AccessUnmarked"
+	reasonGrantsCameBack plumbingevent.Reason = "GrantsCameBack"
+
+	actionMarkAccess plumbingevent.Action = "MarkAccess"
+
+	// backWarnAfter is after how many passes in a row with a binding that came back one Warning event names them.
+	backWarnAfter = 5
+
+	// namesInMessage is how many grants a condition message names; the rest are counted.
+	namesInMessage = 5
+)
+
+func (e *external) searchEverywhere() bool {
+	return e.ul != nil && e.ul.Search == option.SearchEverywhere
+}
+func (e *external) markOn() bool { return e.ul != nil && e.ul.AccessMark.Enabled }
+func (e *external) reportShared() bool {
+	return e.ul != nil && e.ul.SharedBindings == option.SharedReport
+}
+
+// endOn: some part of the end of access is switched on, so GrantsRemoved is computed.
+func (e *external) endOn() bool {
+	return e.markOn() || e.searchEverywhere() || e.reportShared()
+}
+
+func (e *external) secondLook() time.Duration {
+	if e.ul != nil && e.ul.SecondLook > 0 {
+		return e.ul.SecondLook
+	}
+	return DefaultSecondLook
+}
+
+// deletionClock remembers, per UserLifecycle, when the controller last changed something the policies may answer (a deletion, a
+// mark): the second look comes only after the second look time. It is gone after a restart; Observe then takes the persisted
+// condition for what it was (see observeEnd). A nil *deletionClock remembers nothing.
+type deletionClock struct {
+	mu sync.Mutex
+	at map[types.UID]time.Time
+}
+
+func (d *deletionClock) note(uid types.UID, t time.Time) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.at == nil {
+		d.at = map[types.UID]time.Time{}
+	}
+	d.at[uid] = t
+}
+
+func (d *deletionClock) last(uid types.UID) (time.Time, bool) {
+	if d == nil {
+		return time.Time{}, false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	t, ok := d.at[uid]
+	return t, ok
+}
+
+// passCounter counts, per UserLifecycle, the passes in a row in which a binding was found again after it was deleted.
+type passCounter struct {
+	mu sync.Mutex
+	n  map[types.UID]int
+}
+
+func (c *passCounter) add(uid types.UID) int {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.n == nil {
+		c.n = map[types.UID]int{}
+	}
+	c.n[uid]++
+	return c.n[uid]
+}
+
+func (c *passCounter) reset(uid types.UID) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.n, uid)
+}
+
+// nextLook is how long until the second look of the UserLifecycle is due, if it is waiting for one: the runtime asks again then, not at
+// the poll interval.
+func nextLook(d *deletionClock, uid types.UID, look time.Duration, now time.Time) (time.Duration, bool) {
+	last, ok := d.last(uid)
+	if !ok || now.Sub(last) >= look {
+		return 0, false
+	}
+	return look - now.Sub(last) + time.Second, true
+}
+
+// grantRef names a grant that is still there.
+type grantRef struct {
+	apiVersion, kind, namespace, name string
+	reason                            string // Shared or NotDeleted
+	waiting                           bool   // its deletion is in progress: the apiserver keeps it until the objects it owns are gone
+}
+
+func (r grantRef) String() string {
+	if r.namespace != "" {
+		return r.kind + " " + r.namespace + "/" + r.name
+	}
+	return r.kind + " " + r.name
+}
+
+func refsText(refs []grantRef) string {
+	names := make([]string, 0, len(refs))
+	for _, r := range refs {
+		names = append(names, r.String())
+	}
+	sort.Strings(names)
+	if len(names) > namesInMessage {
+		return strings.Join(names[:namesInMessage], ", ") + fmt.Sprintf(" and %d more", len(names)-namesInMessage)
+	}
+	return strings.Join(names, ", ")
+}
+
+// isShared: the binding names the person and somebody else (another user, a group, a ServiceAccount). The controller never edits
+// such a binding: changing a RoleBinding needs the right to bind its role, which the controller must not have.
+func isShared(subjects []rbacv1.Subject, names []string) bool {
+	person, other := false, false
+	for _, s := range subjects {
+		if s.Kind == rbacv1.UserKind && slices.Contains(names, s.Name) {
+			person = true
+		} else {
+			other = true
+		}
+	}
+	return person && other
+}
+
+// splitShared takes the bindings out of g that the controller does not delete: with sharedBindings=report, those that name others too.
+// Without it nothing is taken out and shared is empty.
+func (e *external) splitShared(g grants, names []string) (rest grants, shared []grantRef) {
+	if !e.reportShared() {
+		return g, nil
+	}
+	rest = g
+	rest.roleBindings, rest.clusterRoleBindings = nil, nil
+	for _, rb := range g.roleBindings {
+		if isShared(rb.Subjects, names) {
+			shared = append(shared, grantRef{apiVersion: rbacv1.SchemeGroupVersion.String(), kind: "RoleBinding", namespace: rb.Namespace, name: rb.Name, reason: userlifecyclev1alpha1.LeftShared})
+			continue
+		}
+		rest.roleBindings = append(rest.roleBindings, rb)
+	}
+	for _, crb := range g.clusterRoleBindings {
+		if isShared(crb.Subjects, names) {
+			shared = append(shared, grantRef{apiVersion: rbacv1.SchemeGroupVersion.String(), kind: "ClusterRoleBinding", name: crb.Name, reason: userlifecyclev1alpha1.LeftShared})
+			continue
+		}
+		rest.clusterRoleBindings = append(rest.clusterRoleBindings, crb)
+	}
+	return rest, shared
+}
+
+// refsOf lists the grants g, each with why it is still there.
+func refsOf(g grants) []grantRef {
+	var out []grantRef
+	for _, rb := range g.roleBindings {
+		out = append(out, grantRef{apiVersion: rbacv1.SchemeGroupVersion.String(), kind: "RoleBinding", namespace: rb.Namespace, name: rb.Name,
+			reason: userlifecyclev1alpha1.LeftNotDeleted, waiting: rb.DeletionTimestamp != nil})
+	}
+	for _, crb := range g.clusterRoleBindings {
+		out = append(out, grantRef{apiVersion: rbacv1.SchemeGroupVersion.String(), kind: "ClusterRoleBinding", name: crb.Name,
+			reason: userlifecyclev1alpha1.LeftNotDeleted, waiting: crb.DeletionTimestamp != nil})
+	}
+	for _, it := range g.identities {
+		out = append(out, grantRef{apiVersion: it.gvr.GroupVersion().String(), kind: it.kind, namespace: it.namespace, name: it.name, reason: userlifecyclev1alpha1.LeftNotDeleted})
+	}
+	return out
+}
+
+// --- the mark ---------------------------------------------------------------
+
+// ownerNamespaces are the namespaces whose owner label names one of the usernames. Read from the API server, never from a cache: it
+// is what decides whether a namespace is marked.
+func (e *external) ownerNamespaces(ctx context.Context, names []string) ([]corev1.Namespace, error) {
+	var values []string
+	for _, n := range names {
+		if labelSafe(n) && n != "" && !slices.Contains(values, n) {
+			values = append(values, n) // a name that is no label value cannot be the value of a label
+		}
+	}
+	if len(values) == 0 {
+		return nil, nil
+	}
+	req, err := labels.NewRequirement(e.ul.AccessMark.OwnerLabel, selection.In, values)
+	if err != nil {
+		return nil, fmt.Errorf("cannot build the selector of the person's namespaces: %w", err)
+	}
+	list := &corev1.NamespaceList{}
+	if err := e.nsReader.List(ctx, list, client.MatchingLabelsSelector{Selector: labels.NewSelector().Add(*req)}); err != nil {
+		return nil, fmt.Errorf("cannot list the person's namespaces: %w", err)
+	}
+	sort.Slice(list.Items, func(i, j int) bool { return list.Items[i].Name < list.Items[j].Name })
+	return list.Items, nil
+}
+
+func (e *external) isMarked(ns *corev1.Namespace) bool {
+	v, ok := ns.Labels[e.ul.AccessMark.Label]
+	return ok && v == e.ul.AccessMark.Value
+}
+
+func patchOf(lbls, annotations map[string]any) client.Patch {
+	meta := map[string]any{}
+	if lbls != nil {
+		meta["labels"] = lbls
+	}
+	if annotations != nil {
+		meta["annotations"] = annotations
+	}
+	body, _ := json.Marshal(map[string]any{"metadata": meta})
+	return client.RawPatch(types.MergePatchType, body)
+}
+
+// setMarks puts the mark on every namespace that lacks it, before anything is deleted. One record and one event per namespace really
+// changed; a namespace that has the mark is not written. It stops at the first failure: nothing is deleted then.
+func (e *external) setMarks(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, nss []corev1.Namespace) (int, error) {
+	set := 0
+	for i := range nss {
+		ns := &nss[i]
+		if e.isMarked(ns) {
+			continue
+		}
+		err := e.kube.Patch(ctx, ns, patchOf(map[string]any{e.ul.AccessMark.Label: e.ul.AccessMark.Value}, nil))
+		e.emitMark(ctx, cr, auditActionMarkSet, ns, err)
+		if err != nil {
+			return set, fmt.Errorf("cannot mark namespace %q: %w", ns.Name, err)
+		}
+		set++
+		e.log.Info("Marked namespace", "namespace", ns.Name)
+		e.rec.Event(cr, plumbingevent.Normal(reasonAccessMarked, actionMarkAccess,
+			fmt.Sprintf("marked namespace %q (%s=%s): policies that make bindings for user %q do not make them again", ns.Name, e.ul.AccessMark.Label, e.ul.AccessMark.Value, cr.Spec.Username)))
+	}
+	return set, nil
+}
+
+// removeMarks takes the mark (and the trigger annotation) off the namespaces that carry it.
+func (e *external) removeMarks(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, nss []corev1.Namespace) error {
+	m := e.ul.AccessMark
+	for i := range nss {
+		ns := &nss[i]
+		if !e.isMarked(ns) {
+			continue
+		}
+		var annotations map[string]any
+		if _, ok := ns.Annotations[m.TriggerAnnotation]; ok {
+			annotations = map[string]any{m.TriggerAnnotation: nil}
+		}
+		err := e.kube.Patch(ctx, ns, patchOf(map[string]any{m.Label: nil}, annotations))
+		e.emitMark(ctx, cr, auditActionMarkRemove, ns, err)
+		if err != nil {
+			return fmt.Errorf("cannot take the mark off namespace %q: %w", ns.Name, err)
+		}
+		e.log.Info("Took the mark off namespace", "namespace", ns.Name)
+		e.rec.Event(cr, plumbingevent.Normal(reasonAccessUnmarked, actionMarkAccess,
+			fmt.Sprintf("took the mark off namespace %q: user %q is Active again", ns.Name, cr.Spec.Username)))
+	}
+	return nil
+}
+
+// retrigger changes the trigger annotation of the namespaces, so that the policies that watch them look again: a policy that missed
+// the mark would otherwise not look at the namespace until something else changes it.
+func (e *external) retrigger(ctx context.Context, nss []corev1.Namespace) error {
+	for i := range nss {
+		ns := &nss[i]
+		stamp := e.clock().UTC().Format(time.RFC3339Nano)
+		if err := e.kube.Patch(ctx, ns, patchOf(nil, map[string]any{e.ul.AccessMark.TriggerAnnotation: stamp})); err != nil {
+			return fmt.Errorf("cannot change %s of namespace %q: %w", e.ul.AccessMark.TriggerAnnotation, ns.Name, err)
+		}
+	}
+	return nil
+}
+
+// markedOnActive are the namespaces that still carry the mark of a person who is Active again: found by the usernames this
+// deactivation noted (spec.username and status.platformUsernames), which stay in the status until the mark is off.
+func (e *external) markedOnActive(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle) ([]corev1.Namespace, error) {
+	nss, err := e.ownerNamespaces(ctx, append([]string{cr.Spec.Username}, cr.Status.PlatformUsernames...))
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(nss, func(ns corev1.Namespace) bool { return !e.isMarked(&ns) }), nil
+}
+
+// --- GrantsRemoved ----------------------------------------------------------
+
+// endState is what GrantsRemoved is decided from.
+type endState struct {
+	names      personNames
+	username   string
+	hasIdP     bool
+	markOn     bool
+	everyWhere bool
+	unmarked   []string   // the person's namespaces without the mark
+	deletable  []grantRef // still there, and the controller deletes them
+	shared     []grantRef // still there, and the controller leaves them
+	pending    bool       // the second look is not due yet
+	look       time.Duration
+}
+
+type verdict struct {
+	status          metav1.ConditionStatus
+	reason          commonv1.ConditionReason
+	message         string
+	limitedByConfig bool
+}
+
+// decide: True only when nothing is left, the mark is on every namespace of the person, the names are certain, nothing is limited by
+// the settings, and the second look is done. The first reason that applies wins, in this order.
+func decide(s endState) verdict {
+	no := func(r commonv1.ConditionReason, msg string) verdict {
+		return verdict{status: metav1.ConditionFalse, reason: r, message: msg}
+	}
+	switch {
+	case !s.names.ok:
+		return no(s.names.reason, s.names.message)
+	case s.hasIdP && s.names.reason == userlifecyclev1alpha1.ReasonNamesNotAsked && usernames.Normalize(s.username) != s.username:
+		return no(userlifecyclev1alpha1.ReasonNameNotMapped, fmt.Sprintf(
+			"authn is not asked which username the person has on the platform, and %q is not in the form authn gives (lower case, letters and digits): grants under another name may exist and are not looked for%s", s.username, notDone))
+	case len(s.unmarked) > 0:
+		return no(userlifecyclev1alpha1.ReasonMarkMissing, fmt.Sprintf(
+			"namespace(s) %s of the person are not marked: bindings that policies make would come back", strings.Join(s.unmarked, ", ")))
+	case len(s.deletable) > 0:
+		return no(userlifecyclev1alpha1.ReasonWorking, fmt.Sprintf("%d grant(s) are still there and are being deleted: %s; the search is repeated at least %s after the last deletion",
+			len(s.deletable), refsText(s.deletable), s.look))
+	case s.pending:
+		return no(userlifecyclev1alpha1.ReasonWorking, fmt.Sprintf("nothing is left; the search is repeated once more, at least %s after the last change", s.look))
+	case len(s.shared) > 0:
+		return no(userlifecyclev1alpha1.ReasonSharedBindings, fmt.Sprintf(
+			"%d binding(s) name the person and others, so they are not touched: an administrator takes the person out of them: %s", len(s.shared), refsText(s.shared)))
+	case !s.markOn || !s.everyWhere:
+		var not []string
+		if !s.markOn {
+			not = append(not, "the namespaces of the person are not marked (the access mark is off), so bindings that policies make may come back")
+		}
+		if !s.everyWhere {
+			not = append(not, "only bindings that carry the user label, and those in the target namespaces, were looked for (search is not everywhere)")
+		}
+		v := no(userlifecyclev1alpha1.ReasonLimited, strings.Join(not, "; "))
+		v.limitedByConfig = true
+		return v
+	}
+	return verdict{status: metav1.ConditionTrue, reason: userlifecyclev1alpha1.ReasonNothingLeft,
+		message: "nothing names the person any more, the person's namespaces are marked, and the search was repeated after the last change"}
+}
+
+// setGrantsRemoved writes the condition. Its lastTransitionTime moves only when the status does: the runtime's SetConditions writes a
+// new time when only the reason or the message changes, which would make an object that swings between two reasons look young for
+// ever, and the alert is about how long the end has been unfinished.
+func setGrantsRemoved(cr *userlifecyclev1alpha1.UserLifecycle, v verdict, now metav1.Time) {
+	cond := commonv1.Condition{Type: userlifecyclev1alpha1.TypeGrantsRemoved, Status: v.status, Reason: v.reason, Message: v.message, LastTransitionTime: now}
+	if old := cr.Status.GetCondition(userlifecyclev1alpha1.TypeGrantsRemoved); old.Status == cond.Status && !old.LastTransitionTime.IsZero() {
+		cond.LastTransitionTime = old.LastTransitionTime
+	}
+	cr.SetConditions(cond)
+}
+
+// setLeft writes what is still there: at most MaxLeft entries, and how many there are.
+func setLeft(cr *userlifecyclev1alpha1.UserLifecycle, refs []grantRef) {
+	sort.Slice(refs, func(i, j int) bool {
+		a, b := refs[i], refs[j]
+		if a.kind != b.kind {
+			return a.kind < b.kind
+		}
+		if a.namespace != b.namespace {
+			return a.namespace < b.namespace
+		}
+		return a.name < b.name
+	})
+	total := len(refs)
+	cr.Status.LeftTotal = &total
+	cr.Status.Left = nil
+	for _, r := range refs[:min(total, userlifecyclev1alpha1.MaxLeft)] {
+		cr.Status.Left = append(cr.Status.Left, userlifecyclev1alpha1.Left{APIVersion: r.apiVersion, Kind: r.kind, Namespace: r.namespace, Name: r.name, Reason: r.reason})
+	}
+}
+
+// observeEnd computes GrantsRemoved and what the page shows from it, once per pass. It reports whether a namespace of the person lacks
+// the mark, which the pass must then put right (Observe answers "not up to date").
+func (e *external) observeEnd(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, names personNames, found grants) (bool, error) {
+	ctx, end := e.span(ctx, "userlifecycle.grants-removed")
+	defer end()
+	now := e.clock()
+	prev := cr.Status.GetCondition(userlifecyclev1alpha1.TypeGrantsRemoved)
+
+	var unmarked []string
+	if e.markOn() {
+		nss, err := e.ownerNamespaces(ctx, names.search)
+		if err != nil {
+			return false, err
+		}
+		for i := range nss {
+			if !e.isMarked(&nss[i]) {
+				unmarked = append(unmarked, nss[i].Name)
+			}
+		}
+	}
+
+	rest, shared := e.splitShared(found, names.search)
+	deletable := refsOf(rest)
+	back := slices.ContainsFunc(deletable, func(r grantRef) bool { return !r.waiting }) // not one the apiserver already is deleting
+	wasWorking := prev.Status == metav1.ConditionFalse && prev.Reason == userlifecyclev1alpha1.ReasonWorking
+	// A binding that is there again after it was deleted: this is not the first pass to find it.
+	e.cameBack = back && (prev.Status == metav1.ConditionTrue || wasWorking)
+	switch {
+	case e.cameBack:
+		if e.back.add(cr.UID) == backWarnAfter {
+			e.rec.Event(cr, plumbingevent.Warning(reasonGrantsCameBack, actionRevokeGrant,
+				fmt.Errorf("grants of user %q came back in %d passes in a row, after they were deleted (something makes them again): %s",
+					cr.Spec.Username, backWarnAfter, refsText(deletable))))
+		}
+	case !back:
+		e.back.reset(cr.UID)
+	}
+
+	// The second look: not before the look time after the last change. After a restart nothing is remembered; a condition that was
+	// Working then says there was a change, and the time is taken from now.
+	pending := false
+	if last, ok := e.deletions.last(cr.UID); ok {
+		pending = now.Sub(last) < e.secondLook()
+	} else if wasWorking {
+		e.deletions.note(cr.UID, now)
+		pending = true
+	}
+
+	v := decide(endState{names: names, username: cr.Spec.Username, hasIdP: cr.Spec.IdentityProvider != nil, markOn: e.markOn(), everyWhere: e.searchEverywhere(),
+		unmarked: unmarked, deletable: deletable, shared: shared, pending: pending, look: e.secondLook()})
+	cr.Status.ObservedGeneration = cr.Generation
+	setLeft(cr, append(deletable, shared...))
+	setGrantsRemoved(cr, v, metav1.NewTime(now))
+	e.reportNotRemoved(ctx, cr, v, now)
+	return len(unmarked) > 0, nil
+}
+
+// reportNotRemoved writes the one line per pass and object that the alert reads: fixed text, the reason, how long GrantsRemoved has been
+// False, the uid, the trace. No name, no username, no namespace: the logger has none of the object's values.
+func (e *external) reportNotRemoved(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, v verdict, now time.Time) {
+	if v.status != metav1.ConditionFalse || e.plainLog == nil {
+		return
+	}
+	age := now.Sub(cr.Status.GetCondition(userlifecyclev1alpha1.TypeGrantsRemoved).LastTransitionTime.Time)
+	kv := []any{"reason", string(v.reason), "ageSeconds", int64(max(age, 0) / time.Second), "uid", string(cr.UID)}
+	if v.limitedByConfig {
+		kv = append(kv, "limitedByConfig", true)
+	}
+	if sc := trace.SpanContextFromContext(ctx); sc.HasTraceID() {
+		kv = append(kv, "traceId", sc.TraceID().String())
+	}
+	e.plainLog.Info("grants not removed", kv...)
+}
+
+// clearEnd takes away what only a Deactivated person has.
+func clearEnd(cr *userlifecyclev1alpha1.UserLifecycle) {
+	cr.Status.DeactivatedAt, cr.Status.SessionLifetimeSeconds = nil, nil
+	cr.Status.ObservedGeneration, cr.Status.Left, cr.Status.LeftTotal = 0, nil, nil
+	cr.Status.Conditions = slices.DeleteFunc(cr.Status.Conditions, func(c commonv1.Condition) bool {
+		return c.Type == userlifecyclev1alpha1.TypeGrantsRemoved
+	})
+}
+
+// workReason is whether the GrantsRemoved verdict of this pass is still the one about the work (nothing written yet, Working, or a mark that
+// was missing and has just been set), and not a reason about the names or the settings that the work does not change.
+func workReason(cr *userlifecyclev1alpha1.UserLifecycle) bool {
+	c := cr.GetCondition(userlifecyclev1alpha1.TypeGrantsRemoved)
+	switch c.Reason {
+	case "", userlifecyclev1alpha1.ReasonWorking, userlifecyclev1alpha1.ReasonMarkMissing:
+		return true
+	}
+	return false
+}

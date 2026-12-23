@@ -34,6 +34,7 @@ import (
 	"github.com/krateo-platformops/plumbing/usernames"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/trace"
+	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -99,6 +100,8 @@ const (
 	auditActionRevokeBinding  = "revoke.binding"
 	auditActionRevokeIdentity = "revoke.identity"
 	auditActionRevokeClient   = "revoke.client_grant"
+	auditActionMarkSet        = "access.mark.set"
+	auditActionMarkRemove     = "access.mark.remove"
 )
 
 // tracerName is the instrumentation scope for the reconcile spans that make
@@ -127,6 +130,12 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 		names = authn.New(authn.Config{URL: ar.Authn.URL, TokenFile: ar.Authn.TokenFile, CAFile: ar.Authn.CAFile})
 	}
 
+	deletions := &deletionClock{}
+	look := DefaultSecondLook
+	if o.UserLifecycle != nil && o.UserLifecycle.SecondLook > 0 {
+		look = o.UserLifecycle.SecondLook
+	}
+
 	r := reconciler.NewReconciler(mgr,
 		resource.ManagedKind(userlifecyclev1alpha1.UserLifecycleGroupVersionKind),
 		reconciler.WithExternalConnecter(&connector{
@@ -143,8 +152,19 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 			answers:     &nameAnswers{},
 			fgWarnAfter: o.Controller.ForegroundDeletionWarnAfter,
 			warned:      &onceSet{},
+
+			ul:        o.UserLifecycle,
+			deletions: deletions,
+			back:      &passCounter{},
 		}),
 		reconciler.WithPollInterval(o.Controller.PollInterval),
+		// A person whose bindings were just deleted is looked at again when the second look is due, not a poll later.
+		reconciler.WithPollIntervalHook(func(mg resource.Managed, poll time.Duration) time.Duration {
+			if next, ok := nextLook(deletions, mg.GetUID(), look, time.Now()); ok && next < poll {
+				return next
+			}
+			return poll
+		}),
 		reconciler.WithLogger(log),
 		reconciler.WithRecorder(plumbingevent.NewAPIRecorder(recorder)),
 		reconciler.WithTimeout(o.Controller.Timeout),
@@ -172,6 +192,10 @@ type connector struct {
 
 	fgWarnAfter time.Duration // see option.ControllerOptions.ForegroundDeletionWarnAfter
 	warned      *onceSet      // Warning events already emitted, shared by every reconcile
+
+	ul        *option.UserLifecycleOptions // the end of access (nil: all of it off)
+	deletions *deletionClock               // when each person's grants or namespaces were last changed, shared by every reconcile
+	back      *passCounter                 // passes in a row with a binding that came back, shared by every reconcile
 }
 
 // onceSet remembers keys, so that an event is emitted once per key for the
@@ -237,6 +261,11 @@ func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconcile
 		answers:     c.answers,
 		fgWarnAfter: c.fgWarnAfter,
 		warned:      c.warned,
+
+		ul:        c.ul,
+		deletions: c.deletions,
+		back:      c.back,
+		plainLog:  c.log,
 	}, nil
 }
 
@@ -264,6 +293,12 @@ type external struct {
 	fgWarnAfter time.Duration    // how long a binding may wait on dependents before a Warning; 0 = default
 	warned      *onceSet         // Warning events already emitted (nil: none remembered)
 	now         func() time.Time // the clock; nil = time.Now
+
+	ul        *option.UserLifecycleOptions // the end of access (nil: all of it off)
+	deletions *deletionClock               // when this person's grants or namespaces were last changed (nil: not remembered)
+	back      *passCounter                 // passes in a row with a binding that came back (nil: not counted)
+	plainLog  logging.Logger               // the controller's log without this object's name and username: the line the alert reads
+	cameBack  bool                         // this pass found a binding that was deleted before (set by Observe, read by Update)
 }
 
 func (e *external) clock() time.Time {
@@ -466,14 +501,26 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 	if cr.Spec.State != userlifecyclev1alpha1.StateDeactivated {
 		// Active (again): a later deactivation must log the sessions out anew.
 		wasDeactivated := cr.Status.Phase != "" && cr.Status.Phase != userlifecyclev1alpha1.PhaseActive
+		// The mark comes off before the names that find the person's namespaces leave the status: one that could not be taken
+		// off is looked for again at the next pass.
+		var marked []corev1.Namespace
+		if e.markOn() && wasDeactivated {
+			var err error
+			if marked, err = e.markedOnActive(ctx, cr); err != nil {
+				return reconciler.ExternalObservation{}, err
+			}
+		}
 		cr.Status.SessionsLoggedOutAt = nil
 		// The date belongs to the deactivation that is over; the next one gets its own.
 		cr.Status.DeprovisionedAt = nil
-		cr.Status.Phase = userlifecyclev1alpha1.PhaseActive
+		clearEnd(cr)
+		if len(marked) == 0 {
+			cr.Status.Phase = userlifecyclev1alpha1.PhaseActive
+			clearNames(cr)
+		}
 		cr.Status.Conditions = slices.DeleteFunc(cr.Status.Conditions, func(c commonv1.Condition) bool {
 			return c.Type == userlifecyclev1alpha1.TypeGrantsChecked || c.Type == userlifecyclev1alpha1.TypeNamesChecked
 		})
-		clearNames(cr)
 		if cr.Status.AccountDisabledAt == nil {
 			cr.Status.AccountID = ""
 		}
@@ -498,6 +545,13 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 				LastTransitionTime: metav1.Now(), Reason: userlifecyclev1alpha1.ReasonNoDisableRecord,
 				Message: "the account is left as it is: this lifecycle holds no record that it disabled it (deactivated before status.accountDisabledAt existed, or the account was already disabled by someone else)"})
 		}
+		if len(marked) > 0 {
+			return reconciler.ExternalObservation{
+				ResourceExists:   true,
+				ResourceUpToDate: false,
+				Diff:             fmt.Sprintf("the access mark of %d namespace(s) is to be taken off", len(marked)),
+			}, nil
+		}
 		e.excluded.Add(ctx, auditing.ActionReconcile, auditing.ReasonUnchanged, 1)
 		return reconciler.ExternalObservation{
 			ResourceExists:   true,
@@ -514,6 +568,20 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 	disabled, err := idp.Pinned(e.gw, cr.Status.AccountID).IsDisabled(ctx, cr.Spec.Username)
 	if err != nil {
 		return reconciler.ExternalObservation{}, fmt.Errorf("cannot query identity provider: %w", err)
+	}
+
+	// When the deactivation took effect: written once, at the first pass that sees the state, or the time the account was disabled when
+	// an earlier release recorded it. Not removed by a change of reason; GrantsRemoved does not wait for it either.
+	if cr.Status.DeactivatedAt == nil {
+		at := metav1.NewTime(e.clock())
+		if cr.Status.AccountDisabledAt != nil {
+			at = *cr.Status.AccountDisabledAt
+		}
+		cr.Status.DeactivatedAt = &at
+	}
+	cr.Status.SessionLifetimeSeconds = nil
+	if e.ul != nil && e.ul.SessionLifetimeSeconds > 0 {
+		cr.Status.SessionLifetimeSeconds = ptr.To(e.ul.SessionLifetimeSeconds)
 	}
 
 	names, known := settledNames(cr, e.clock())
@@ -552,7 +620,14 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 			setNames(cr, names, metav1.NewTime(e.clock()))
 		}
 	}
-	scope := setGrantsChecked(cr, found)
+	scope := setGrantsChecked(cr, found, e.searchEverywhere())
+	markMissing := false
+	if e.endOn() {
+		var err error
+		if markMissing, err = e.observeEnd(ctx, cr, names, found); err != nil {
+			return reconciler.ExternalObservation{}, err
+		}
+	}
 
 	// A sign-out keeps the consent the user gave each client (an agent): looked
 	// for on every pass, so one that comes back is revoked too.
@@ -599,7 +674,7 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 	cr.Status.SessionsRevoked = ptr.To(sessionsDone)
 	cr.Status.SessionsRevocation = revocation
 
-	if remaining == 0 && sessionsDone && names.ok {
+	if remaining == 0 && sessionsDone && names.ok && !markMissing {
 		cr.Status.Phase = userlifecyclev1alpha1.PhaseDeprovisioned
 		if cr.Status.DeprovisionedAt == nil {
 			now := metav1.Now()
@@ -648,6 +723,9 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 	if !names.ok {
 		ready.Reason = names.reason
 		msg += "; " + names.message
+	}
+	if markMissing {
+		msg += "; a namespace of the person is not marked yet (access mark)"
 	}
 	msg += skippedText(found.skipped)
 	cr.SetConditions(ready.WithMessage(msg))
@@ -779,13 +857,31 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 		return nil // the username is another account's now, so the grants under it may be too
 	}
 
-	// 2. Revoke every grant still bound to the user. Each delete is one
+	// 2. Mark the person's namespaces, before anything is deleted: the policies that make bindings leave a marked namespace alone.
+	// A namespace that cannot be marked stops the pass, so that nothing is deleted that would be made again.
+	var owned []corev1.Namespace
+	marked := 0
+	if e.markOn() {
+		if owned, err = e.ownerNamespaces(ctx, names.search); err != nil {
+			return err
+		}
+		if marked, err = e.setMarks(ctx, cr, owned); err != nil {
+			setGrantsRemoved(cr, verdict{status: metav1.ConditionFalse, reason: userlifecyclev1alpha1.ReasonMarkMissing, message: err.Error()}, metav1.NewTime(e.clock()))
+			return err
+		}
+		if marked > 0 {
+			e.deletions.note(cr.UID, e.clock()) // the policies may answer the mark: the second look waits for them
+		}
+	}
+
+	// 3. Revoke every grant still bound to the user. Each delete is one
 	// record, a failed one included; one that finds the object already gone
 	// changed nothing and is counted.
 	found, err := e.listGrants(ctx, cr, names.search)
 	if err != nil {
 		return err
 	}
+	found, _ = e.splitShared(found, names.search) // a binding that names others too is left for an administrator
 	if found.count() > len(found.waiting()) {
 		// Something is about to be deleted: authn is asked again whose the names are, however recent its last answer is.
 		e.answers.forget(cr.UID)
@@ -795,6 +891,7 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 		if found, err = e.listGrants(ctx, cr, names.search); err != nil {
 			return err
 		}
+		found, _ = e.splitShared(found, names.search)
 	}
 
 	// Bindings are deleted with foreground propagation: a binding stays, with a
@@ -879,6 +976,20 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 	if revoked > 0 {
 		e.rec.Event(cr, plumbingevent.Normal(reasonUserDeprovisioned, actionDeactivateUser,
 			fmt.Sprintf("revoked %d grant(s) of user %q", revoked, username)))
+		e.deletions.note(cr.UID, e.clock())
+	}
+
+	// 4. A binding that was there again after an earlier deletion: the policies that make it are told to look at the namespace again.
+	if e.cameBack && e.markOn() && revoked > 0 {
+		if err := e.retrigger(ctx, owned); err != nil {
+			return err
+		}
+	}
+	// Only with a setting on, and only over a verdict that is about the work itself: a reason about the names, or about the settings, that
+	// Observe wrote is not hidden by what this pass did.
+	if e.endOn() && (marked > 0 || revoked > 0) && workReason(cr) {
+		setGrantsRemoved(cr, verdict{status: metav1.ConditionFalse, reason: userlifecyclev1alpha1.ReasonWorking, message: fmt.Sprintf(
+			"marked %d namespace(s) and deleted %d grant(s); the search is repeated at least %s after the last change", marked, revoked, e.secondLook())}, metav1.NewTime(e.clock()))
 	}
 	return nil
 }
@@ -891,6 +1002,21 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 // The audit record is emitted as every other one is (fire and forget): the enable is an
 // un-revocation and is never held back by the audit sink.
 func (e *external) reactivate(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle) error {
+	if e.markOn() && cr.Status.Phase != "" && cr.Status.Phase != userlifecyclev1alpha1.PhaseActive {
+		// Taken away before the account is enabled: a person who can sign in again has no namespace that is still marked. The names
+		// that find the namespaces stay in the status until the mark is off.
+		ctx, end := e.span(ctx, "userlifecycle.unmark")
+		defer end()
+		nss, err := e.markedOnActive(ctx, cr)
+		if err == nil {
+			err = e.removeMarks(ctx, cr, nss)
+		}
+		if err != nil {
+			return err
+		}
+		cr.Status.Phase = userlifecyclev1alpha1.PhaseActive
+		clearNames(cr)
+	}
 	if cr.Status.AccountDisabledAt == nil {
 		return nil
 	}
@@ -992,7 +1118,22 @@ func (e *external) listGrantsOf(ctx context.Context, cr *userlifecyclev1alpha1.U
 	// label — the same server-side selection used for identity custom
 	// resources below. Subject-only bindings (no label) are therefore
 	// matched only within explicit target namespaces.
-	if len(cr.Spec.TargetNamespaces) == 0 {
+	if e.searchEverywhere() {
+		// Every RoleBinding of the cluster, matched by subject and by label; the target namespaces are inside it.
+		all := &rbacv1.RoleBindingList{}
+		if err := e.kube.List(ctx, all); err != nil {
+			return out, fmt.Errorf("cannot list rolebindings: %w", err)
+		}
+		for i := range all.Items {
+			rb := &all.Items[i]
+			switch m.classify(rb.Subjects, rb.Labels, rb.Annotations) {
+			case matchYes:
+				out.roleBindings = append(out.roleBindings, *rb)
+			case matchForeign:
+				out.skipped = append(out.skipped, skippedOf("RoleBinding", rb.Namespace, rb.Name, string(rb.UID), rb.Annotations))
+			}
+		}
+	} else if len(cr.Spec.TargetNamespaces) == 0 {
 		all := &rbacv1.RoleBindingList{}
 		if out.labelUnsafe {
 			if err := e.kube.List(ctx, all); err != nil {
@@ -1019,6 +1160,9 @@ func (e *external) listGrantsOf(ctx context.Context, cr *userlifecyclev1alpha1.U
 		}
 	}
 	for _, ns := range cr.Spec.TargetNamespaces {
+		if e.searchEverywhere() {
+			break // listed above, with all the others
+		}
 		all := &rbacv1.RoleBindingList{}
 		if err := e.kube.List(ctx, all, client.InNamespace(ns)); err != nil {
 			return out, fmt.Errorf("cannot list rolebindings in namespace %q: %w", ns, err)
@@ -1153,10 +1297,13 @@ type grantsScope struct{ note string }
 // scanned (every RoleBinding of each, matched by subject or label); with none, RoleBindings are listed cluster-wide by the label
 // only, unless the username is not a valid label value, when all are listed and matched by subject. ClusterRoleBindings are always
 // listed.
-func setGrantsChecked(cr *userlifecyclev1alpha1.UserLifecycle, found grants) grantsScope {
+func setGrantsChecked(cr *userlifecyclev1alpha1.UserLifecycle, found grants, everywhere bool) grantsScope {
 	cond := commonv1.Condition{Type: userlifecyclev1alpha1.TypeGrantsChecked, LastTransitionTime: metav1.Now()}
 	var scope grantsScope
 	switch n := len(cr.Spec.TargetNamespaces); {
+	case everywhere:
+		cond.Status, cond.Reason = metav1.ConditionTrue, userlifecyclev1alpha1.ReasonSearchedEverywhere
+		cond.Message = fmt.Sprintf("every RoleBinding and ClusterRoleBinding in the cluster was listed and matched by subject or by the label %s", userlifecyclev1alpha1.UserLabel)
 	case n > 0:
 		cond.Status, cond.Reason = metav1.ConditionTrue, userlifecyclev1alpha1.ReasonTargetNamespaces
 		cond.Message = fmt.Sprintf("RoleBindings that name the user or carry the label %s were looked for in the %d target namespace(s); RoleBindings in other namespaces are not checked; ClusterRoleBindings that name the user or carry the label were looked for", userlifecyclev1alpha1.UserLabel, n)
