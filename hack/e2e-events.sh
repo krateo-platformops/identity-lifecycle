@@ -1,0 +1,328 @@
+#!/usr/bin/env bash
+# The identity provider events reader end to end on a disposable kind cluster: every sign-in the provider stored
+# is found in the audit trail, once, with its true time.
+#
+#   usage: KUBECONFIG=<disposable kind cluster> IL_IMAGE=<image already loaded into the cluster> hack/e2e-events.sh
+#
+# The reader is the image built from THIS tree, with this tree's chart. Keycloak is real, the audit plane is real
+# (OTLP/HTTP to an OpenTelemetry Collector that writes a file on a volume this script reads). Two clients of one realm
+# are signed in to, so that the realm's own events, not the controller's, are what is counted.
+#
+# Proves (PASS/FAIL lines), each as a count of DISTINCT event ids in Keycloak against the ids found in the received records:
+#   1. BACKFILL: sign-ins made BEFORE the reader exists (two clients, successes and failures) are all in the records after
+#      the first start, each with the time Keycloak stored (not the time of reading), and the reader said "backfill from".
+#   2. LIVE: sign-ins made after it runs arrive, and no id is twice.
+#   3. RESTART in the middle: sign-ins before, during and after a graceful restart of the reader: nothing missing, no id twice.
+#   4. COLLECTOR AWAY: the collector is switched off, sign-ins are made, the reader is NOT restarted by its liveness probe, says
+#      it is behind (metric), and when the collector is back every id is there.
+#   5. CRASH: the reader pod is killed without grace in the middle of sign-ins: nothing missing (a duplicate is allowed
+#      there and is only counted and printed, as the docs say).
+#   6. PRIVACY: nothing typed by a person or secret-looking (the wrong password, the user names, the redirect address, the
+#      client secret) appears in a record or in the reader's log.
+#   7. No Forbidden in the reader's log.
+# Secrets are generated per run, live only in variables and in the kind cluster, and are never printed.
+set -uo pipefail
+: "${KUBECONFIG:?point KUBECONFIG at a disposable kind cluster}"
+: "${IL_IMAGE:?the reader image loaded into the cluster (repository:tag)}"
+KC_IMAGE="${KC_IMAGE:-quay.io/keycloak/keycloak:26.8.3}"
+KC_READY_SECONDS="${KC_READY_SECONDS:-900}"
+OTEL_IMAGE="${OTEL_IMAGE:-ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.166.0}"
+READER_IMAGE="${READER_IMAGE:-busybox:1.37}"
+REALM=ev
+NS=krateo-system
+PF_PORT=18092
+PM_PORT=19092
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+. "$ROOT/hack/audit-lines.sh"
+W="$(mktemp -d)"
+export HELM_CONFIG_HOME="$W/helm/config" HELM_CACHE_HOME="$W/helm/cache" HELM_DATA_HOME="$W/helm/data"
+PIDS=()
+trap 'for p in "${PIDS[@]:-}"; do [ -n "$p" ] && kill "$p" 2>/dev/null; done; rm -rf "$W"' EXIT
+FAILS=0
+pass() { echo "PASS  $*"; }
+fail() { echo "FAIL  $*"; FAILS=$((FAILS+1)); }
+expect() { if [ "$1" = "$2" ]; then pass "$3"; else fail "$3 (got '$1', want '$2')"; fi; }
+step() { echo; echo "== $(date -u +%H:%M:%SZ) $* =="; }
+waitFor() { local t=$1; shift; for _ in $(seq 1 "$t"); do "$@" >/dev/null 2>&1 && return 0; sleep 2; done; return 1; }
+ADMINPW="$(openssl rand -hex 16)"; CS="$(openssl rand -hex 16)"; UPW="$(openssl rand -hex 12)Aa1!"
+# A value a person types that must never be written anywhere: the wrong password.
+WRONGPW="TYPED-$(openssl rand -hex 8)-Zz9!"
+
+diagnose() {
+  echo "--- diagnostics ($NS)"
+  kubectl -n $NS get deploy,pods -o wide 2>&1 | head -20
+  kubectl -n $NS get events --sort-by=.lastTimestamp 2>&1 | tail -15
+  kubectl -n $NS logs deploy/identity-lifecycle-events --tail=60 2>&1 | tail -60
+  kubectl -n idp get pods 2>&1 | head
+}
+
+step "1. Keycloak ($KC_IMAGE) in namespace idp"
+kubectl create ns idp >/dev/null 2>&1
+kubectl -n idp create secret generic kc-admin --from-literal=password="$ADMINPW" >/dev/null
+kubectl -n idp apply -f - >/dev/null <<EOF
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: keycloak}
+spec:
+  progressDeadlineSeconds: $KC_READY_SECONDS
+  selector: {matchLabels: {app: keycloak}}
+  template:
+    metadata: {labels: {app: keycloak}}
+    spec:
+      containers:
+        - name: keycloak
+          image: $KC_IMAGE
+          args: [start-dev]
+          env:
+            - {name: KC_BOOTSTRAP_ADMIN_USERNAME, value: admin}
+            - {name: KC_BOOTSTRAP_ADMIN_PASSWORD, valueFrom: {secretKeyRef: {name: kc-admin, key: password}}}
+          ports: [{containerPort: 8080}]
+          readinessProbe: {httpGet: {path: /realms/master, port: 8080}, periodSeconds: 5, failureThreshold: 120}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: keycloak}
+spec: {selector: {app: keycloak}, ports: [{port: 8080, targetPort: 8080}]}
+EOF
+kubectl -n idp rollout status deploy/keycloak --timeout="${KC_READY_SECONDS}s" >/dev/null && pass "keycloak up" || { fail "keycloak"; diagnose; exit 1; }
+kubectl -n idp port-forward svc/keycloak $PF_PORT:8080 >/dev/null 2>&1 & PIDS+=($!)
+KC=http://localhost:$PF_PORT
+waitFor 30 curl -sf -o /dev/null "$KC/realms/master" || { fail "port-forward"; exit 1; }
+
+step "2. Fixture: realm $REALM with stored events, two clients, three people, the reader's client"
+# A fresh admin token per call: admin-cli tokens live 60s and this run lasts minutes.
+tok() { curl -sf "$KC/realms/master/protocol/openid-connect/token" -d grant_type=password -d client_id=admin-cli -d username=admin --data-urlencode "password=$ADMINPW" | jq -r .access_token; }
+A() { curl -sf -H "Authorization: Bearer $(tok)" -H 'Content-Type: application/json' "$@"; }
+A -X POST "$KC/admin/realms" -d '{"realm":"'$REALM'","enabled":true,"eventsEnabled":true,"eventsExpiration":86400,"enabledEventTypes":["LOGIN","LOGIN_ERROR","LOGOUT","LOGOUT_ERROR","CODE_TO_TOKEN_ERROR","UPDATE_CREDENTIAL","UPDATE_CREDENTIAL_ERROR"]}' || { fail "realm"; exit 1; }
+for c in app-a app-b; do
+  A -X POST "$KC/admin/realms/$REALM/clients" -d '{"clientId":"'$c'","publicClient":true,"directAccessGrantsEnabled":true,"redirectUris":["https://'$c'.example.com/cb?code=PLANTED-REDIRECT"]}' || { fail "client $c"; exit 1; }
+done
+for u in ada bob cyd; do
+  A -X POST "$KC/admin/realms/$REALM/users" -d '{"username":"'$u'.e2e","enabled":true,"email":"'$u'.e2e@example.com","emailVerified":true,"firstName":"'$u'","lastName":"E2e","credentials":[{"type":"password","value":"'$UPW'","temporary":false}]}' || { fail "user $u"; exit 1; }
+done
+# The reader's client: a service account holding exactly view-events and view-users, and the kc-admin-api scope.
+A -X POST "$KC/admin/realms/$REALM/clients" -d '{"clientId":"identity-lifecycle-events","publicClient":false,"serviceAccountsEnabled":true,"standardFlowEnabled":false,"directAccessGrantsEnabled":false,"secret":"'$CS'"}' || { fail "reader client"; exit 1; }
+CID=$(A "$KC/admin/realms/$REALM/clients?clientId=identity-lifecycle-events" | jq -r '.[0].id')
+SA=$(A "$KC/admin/realms/$REALM/clients/$CID/service-account-user" | jq -r .id)
+RM=$(A "$KC/admin/realms/$REALM/clients?clientId=realm-management" | jq -r '.[0].id')
+ROLES=$(for r in view-events view-users; do A "$KC/admin/realms/$REALM/clients/$RM/roles/$r"; done | jq -s -c .)
+A -X POST "$KC/admin/realms/$REALM/users/$SA/role-mappings/clients/$RM" -d "$ROLES" && pass "the reader's service account holds view-events and view-users" || fail "role mapping"
+SCOPE=$(A "$KC/admin/realms/$REALM/client-scopes" | jq -r '.[] | select(.name=="kc-admin-api") | .id')
+if [ -n "$SCOPE" ]; then A -X PUT "$KC/admin/realms/$REALM/clients/$CID/default-client-scopes/$SCOPE" && pass "kc-admin-api is a default scope of the reader's client" || fail "default scope"; else echo "NOTE  no kc-admin-api scope in this Keycloak: the version does not need it"; fi
+
+# signin <user> <client> [password]: a password-grant sign-in (a failure when the password is wrong). Returns nothing, the events are read back from Keycloak.
+signin() { curl -s -o /dev/null "$KC/realms/$REALM/protocol/openid-connect/token" -d grant_type=password -d client_id="$2" -d "username=$1.e2e" --data-urlencode "password=${3:-$UPW}"; }
+# kc_ids: the distinct ids of the realm's user events of the types this run makes, from Keycloak itself (the truth the records are counted against).
+kc_json() { A "$KC/admin/realms/$REALM/events?max=100000&type=LOGIN&type=LOGIN_ERROR"; }
+kc_ids() { kc_json | jq -r '.[].id' | sort -u; }
+kc_n() { kc_ids | grep -c .; }
+# badredirect: an authorization request whose redirect address is not registered: Keycloak stores a failed sign-in with
+# no person and with the address (and a code in it) among its details. The address must never reach a record.
+badredirect() { curl -s -o /dev/null -G "$KC/realms/$REALM/protocol/openid-connect/auth" --data-urlencode "client_id=app-a" -d response_type=code --data-urlencode "redirect_uri=https://evil.example.com/cb?code=PLANTED-REDIRECT"; }
+batch() { # batch <n>: n sign-ins alternating people and clients, a wrong password on every fourth
+  local i
+  for i in $(seq 1 "$1"); do
+    local u; u=$(echo ada bob cyd | tr ' ' '\n' | sed -n "$(( (i % 3) + 1 ))p")
+    local c; c=$([ $((i % 2)) = 0 ] && echo app-a || echo app-b)
+    if [ $((i % 4)) = 0 ]; then signin "$u" "$c" "$WRONGPW"; else signin "$u" "$c"; fi
+    sleep 0.3
+  done
+  badredirect
+}
+
+step "3. Sign-ins BEFORE the reader exists (two clients, successes and failures, spread over time)"
+batch 8; sleep 2; batch 8
+BEFORE=$(kc_n)
+[ "$BEFORE" -ge 16 ] && pass "Keycloak stored $BEFORE sign-in events before the reader exists" || { fail "Keycloak stored $BEFORE events, want >= 16"; exit 1; }
+
+step "4. The audit plane: an OpenTelemetry Collector (OTLP/HTTP in, file out, on a volume that survives a stop)"
+kubectl -n idp apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: otel-data}
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 1Gi}}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: otel-config}
+data:
+  config.yaml: |
+    receivers:
+      otlp:
+        protocols:
+          http:
+            endpoint: 0.0.0.0:4318
+    exporters:
+      file/logs:
+        path: /data/logs.json
+        flush_interval: 1s
+    service:
+      pipelines:
+        logs:
+          receivers: [otlp]
+          exporters: [file/logs]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: otel}
+spec:
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: otel}}
+  template:
+    metadata: {labels: {app: otel}}
+    spec:
+      volumes:
+        - {name: data, persistentVolumeClaim: {claimName: otel-data}}
+        - {name: config, configMap: {name: otel-config}}
+      containers:
+        - name: collector
+          image: $OTEL_IMAGE
+          args: [--config=/etc/otel/config.yaml]
+          ports: [{containerPort: 4318}]
+          volumeMounts:
+            - {name: data, mountPath: /data}
+            - {name: config, mountPath: /etc/otel}
+        - name: reader
+          image: $READER_IMAGE
+          command: [sleep, "86400"]
+          volumeMounts:
+            - {name: data, mountPath: /data}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: otel}
+spec: {selector: {app: otel}, ports: [{port: 4318, targetPort: 4318}]}
+EOF
+kubectl -n idp rollout status deploy/otel --timeout=300s >/dev/null && pass "OTLP collector up" || { fail "OTLP collector"; kubectl -n idp describe pods -l app=otel 2>&1 | tail -20; exit 1; }
+
+# The records the reader wrote: one JSON object per line of the collector's file, read line by line (audit_lines).
+raw() { kubectl -n idp exec deploy/otel -c reader -- cat /data/logs.json 2>/dev/null | audit_lines; }
+records() {
+  raw | jq -s '[.[] | .resourceLogs[]? | .scopeLogs[]? | .logRecords[]?
+    | {t: ((.timeUnixNano // "0") | tonumber), a: ((.attributes // []) | map({(.key): (.value | to_entries[0].value)}) | add // {}), body: (.body.stringValue // "")}]'
+}
+# The idp.signin records of this realm.
+rec_ids() { records | jq -r '[.[] | select(.a["krateo.audit.source_event.id"] != null)] | .[].a["krateo.audit.source_event.id"]'; }
+rec_distinct() { rec_ids | sort -u | grep -c .; }
+rec_total() { rec_ids | grep -c .; }
+# wait until the distinct ids of the records equal Keycloak's (or the time is up); prints the last two counts.
+settle() { local t=$1 i=0 k r; while :; do k=$(kc_n); r=$(rec_distinct); [ "$k" = "$r" ] && [ "$k" -gt 0 ] && break; [ "$i" -ge "$t" ] && break; sleep 3; i=$((i+3)); done; echo "$k $r"; }
+missing() { comm -23 <(kc_ids) <(rec_ids | sort -u) | grep -c .; }
+dups() { rec_ids | sort | uniq -d | grep -c .; }
+
+step "5. Install the reader (this tree's chart and image), AFTER the sign-ins above"
+kubectl create ns $NS >/dev/null 2>&1
+kubectl -n $NS create secret generic events-idp --from-literal=clientSecret="$CS" >/dev/null
+rm -rf "$W/chart" "$W/crds"; cp -R "$ROOT/helm/identity-lifecycle" "$W/chart"; cp -R "$ROOT/helm/identity-lifecycle-crds" "$W/crds"
+sed -i.bak 's/CHART_VERSION/0.0.0-e2e/g; s/APP_VERSION/0.0.0-e2e/g' "$W/chart/Chart.yaml" "$W/chart/values.yaml" "$W/crds/Chart.yaml" "$W/crds/values.yaml" 2>/dev/null
+cat > "$W/values.yaml" <<YAML
+image:
+  repository: ${IL_IMAGE%:*}
+  tag: "${IL_IMAGE##*:}"
+  pullPolicy: Never
+groupMemberships:
+  enabled: false
+extraEnv:
+  - name: OTEL_ENABLED
+    value: "true"
+  - name: OTEL_EXPORTER_OTLP_ENDPOINT
+    value: http://otel.idp.svc:4318
+eventsReader:
+  enabled: true
+  poll: 5s
+  overlap: 1m
+  behindAfter: 1m
+  maxAgeDays: 3
+  realms:
+    - realm: $REALM
+      url: http://keycloak.idp.svc:8080
+      clientId: identity-lifecycle-events
+      clientSecretRef:
+        name: events-idp
+        key: clientSecret
+YAML
+helm install il-crds "$W/crds" -n $NS --wait > "$W/crds.log" 2>&1 && pass "identity-lifecycle-crds" || { fail "crds chart: $(tail -3 "$W/crds.log")"; exit 1; }
+helm install il "$W/chart" -n $NS -f "$W/values.yaml" --wait --timeout 5m > "$W/il.log" 2>&1 && pass "identity-lifecycle (eventsReader.enabled)" || { fail "app chart: $(tail -5 "$W/il.log")"; diagnose; exit 1; }
+kubectl -n $NS rollout status deploy/identity-lifecycle-events --timeout=180s >/dev/null && pass "the reader is Ready" || { fail "the reader is not Ready"; diagnose; exit 1; }
+START_TS=$(date +%s)
+
+step "6. BACKFILL: the sign-ins from before are in the records, with Keycloak's time"
+read -r K R <<<"$(settle 120)"
+expect "$R" "$K" "backfill: distinct ids in the records ($R) equal the distinct ids in Keycloak ($K)"
+expect "$(dups)" "0" "backfill: no id twice"
+kubectl -n $NS logs deploy/identity-lifecycle-events 2>&1 | grep -q "backfill from" && pass "the reader logged 'backfill from ... to ...'" || fail "no 'backfill from' line in the reader's log"
+# true time: each record carries the time Keycloak stored, to the millisecond, not the time it was read
+kc_json | jq -c '.[] | {id, time}' > "$W/kc-times.json"
+records | jq -c '.[] | select(.a["krateo.audit.source_event.id"] != null) | {id: .a["krateo.audit.source_event.id"], t: (.t / 1000000 | floor)}' > "$W/rec-times.json"
+BAD=$(jq -s --slurpfile r <(jq -s . "$W/rec-times.json") '[.[] | . as $k | ($r[0][] | select(.id == $k.id)) as $x | select(($x.t - $k.time) | fabs > 1)] | length' "$W/kc-times.json")
+expect "$BAD" "0" "every record's time is the time Keycloak stored (within 1 ms)"
+OLDEST=$(jq -s 'map(.t) | min' "$W/rec-times.json")
+[ -n "$OLDEST" ] && [ "$OLDEST" -lt $(( START_TS * 1000 - 10000 )) ] && pass "the oldest record is older than the reader's start (backfilled, not stamped with the read time)" || fail "oldest record time $OLDEST is not before the start $START_TS"
+expect "$(records | jq '[.[] | select(.a["krateo.audit.source_event.type"] == "LOGIN_ERROR" or .a["krateo.audit.outcome"] == "failure" or .a["krateo.audit.outcome"] == "denied")] | length > 0')" "true" "failed sign-ins are recorded as such"
+
+step "7. LIVE: sign-ins while it runs"
+batch 8
+read -r K R <<<"$(settle 90)"
+expect "$R" "$K" "live: distinct ids in the records ($R) equal Keycloak's ($K)"
+expect "$(dups)" "0" "live: no id twice"
+
+step "8. RESTART in the middle of sign-ins (graceful)"
+batch 4
+kubectl -n $NS rollout restart deploy/identity-lifecycle-events >/dev/null
+batch 6
+kubectl -n $NS rollout status deploy/identity-lifecycle-events --timeout=180s >/dev/null && pass "the reader restarted and is Ready" || { fail "restart"; diagnose; }
+batch 4
+read -r K R <<<"$(settle 120)"
+expect "$R" "$K" "restart: distinct ids in the records ($R) equal Keycloak's ($K)"
+expect "$(missing)" "0" "restart: no id of Keycloak is missing"
+expect "$(dups)" "0" "restart: no id twice"
+
+step "9. COLLECTOR AWAY: switched off, sign-ins made, then switched on"
+RESTARTS_BEFORE=$(kubectl -n $NS get pods -l app.kubernetes.io/component=events -o jsonpath='{.items[0].status.containerStatuses[0].restartCount}')
+kubectl -n idp scale deploy/otel --replicas=0 >/dev/null
+kubectl -n idp wait --for=delete pod -l app=otel --timeout=120s >/dev/null 2>&1
+batch 6
+sleep 100
+kubectl -n $NS port-forward deploy/identity-lifecycle-events $PM_PORT:9092 >/dev/null 2>&1 & PMPID=$!; PIDS+=($PMPID)
+sleep 3
+BEHIND=$(curl -s "http://127.0.0.1:$PM_PORT/metrics" | grep '^identity_provider_events_behind{' | head -1 | awk '{print $2}')
+expect "$BEHIND" "1" "with the collector away for 100s the reader reports 'behind' (metric identity_provider_events_behind, behindAfter 1m)"
+expect "$(kubectl -n $NS get pods -l app.kubernetes.io/component=events -o jsonpath='{.items[0].status.containerStatuses[0].restartCount}')" "$RESTARTS_BEFORE" "the liveness probe did not restart the reader that was only waiting"
+kubectl -n idp scale deploy/otel --replicas=1 >/dev/null
+kubectl -n idp rollout status deploy/otel --timeout=300s >/dev/null && pass "collector back" || fail "collector did not come back"
+read -r K R <<<"$(settle 180)"
+expect "$R" "$K" "collector away: distinct ids in the records ($R) equal Keycloak's ($K)"
+expect "$(missing)" "0" "collector away: nothing skipped"
+echo "INFO  collector away: ids written more than once: $(dups) (the exporter's own retry and the reader's re-send may both arrive; no id is lost)"
+BEHIND=$(curl -s "http://127.0.0.1:$PM_PORT/metrics" | grep '^identity_provider_events_behind{' | head -1 | awk '{print $2}')
+expect "$BEHIND" "0" "after the collector is back the reader is no longer behind"
+
+step "10. CRASH: the pod is killed without grace in the middle of sign-ins"
+batch 4 &
+BP=$!
+kubectl -n $NS delete pod -l app.kubernetes.io/component=events --grace-period=0 --force >/dev/null 2>&1
+wait $BP
+kubectl -n $NS rollout status deploy/identity-lifecycle-events --timeout=240s >/dev/null && pass "a new reader pod is Ready" || { fail "no new reader pod"; diagnose; }
+batch 3
+read -r K R <<<"$(settle 180)"
+expect "$R" "$K" "crash: distinct ids in the records ($R) equal Keycloak's ($K)"
+expect "$(missing)" "0" "crash: nothing missing"
+echo "INFO  crash: ids written more than once: $(dups) (allowed in this one case: the process died after the collector accepted a batch and before the position was stored)"
+
+step "11. PRIVACY and the log"
+RAWALL=$(raw)
+for v in "$WRONGPW" "$UPW" "$CS" "PLANTED-REDIRECT" "ada.e2e" "bob.e2e" "cyd.e2e" "@example.com"; do
+  if grep -qF -- "$v" <<<"$RAWALL"; then fail "a record holds a value that must never be written ($(printf '%s' "$v" | cut -c1-6)...)"; else pass "no record holds $(printf '%s' "$v" | cut -c1-6)..."; fi
+done
+# control: the search itself works, a value that IS in the records is found
+grep -qF -- "idp.signin" <<<"$RAWALL" && pass "control: the search finds the action that is written" || fail "control: the search found nothing, so the checks above prove nothing"
+LOG=$(kubectl -n $NS logs deploy/identity-lifecycle-events 2>&1; kubectl -n $NS logs deploy/identity-lifecycle-events --previous 2>&1)
+for v in "$WRONGPW" "$UPW" "$CS" "PLANTED-REDIRECT" "ada.e2e" "bob.e2e" "cyd.e2e"; do
+  if grep -qF -- "$v" <<<"$LOG"; then fail "the reader's log holds a value that must never be written ($(printf '%s' "$v" | cut -c1-6)...)"; else pass "the reader's log does not hold $(printf '%s' "$v" | cut -c1-6)..."; fi
+done
+grep -qi "forbidden" <<<"$LOG" && fail "Forbidden in the reader's log" || pass "no Forbidden in the reader's log"
+
+echo
+if [ "$FAILS" -eq 0 ]; then echo "ALL PASS"; else echo "$FAILS FAILED"; diagnose; exit 1; fi
