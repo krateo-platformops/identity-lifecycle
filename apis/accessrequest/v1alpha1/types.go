@@ -209,7 +209,8 @@ const (
 // public intake (never by the requester directly). Every field but decision
 // is immutable.
 // +kubebuilder:validation:XValidation:rule="self.source != 'agentiko.eu' || has(self.hubspotContactId)",message="hubspotContactId is required for source agentiko.eu"
-// +kubebuilder:validation:XValidation:rule="self.firstName == oldSelf.firstName && self.lastName == oldSelf.lastName && self.email == oldSelf.email && self.company == oldSelf.company && self.country == oldSelf.country && self.username == oldSelf.username && self.useCase == oldSelf.useCase && self.consentProcessing == oldSelf.consentProcessing && self.source == oldSelf.source && has(self.phone) == has(oldSelf.phone) && (!has(self.phone) || self.phone == oldSelf.phone) && has(self.hubspotContactId) == has(oldSelf.hubspotContactId) && (!has(self.hubspotContactId) || self.hubspotContactId == oldSelf.hubspotContactId) && (has(self.consentNewsletter) && self.consentNewsletter) == (has(oldSelf.consentNewsletter) && oldSelf.consentNewsletter) && has(self.submissionUID) == has(oldSelf.submissionUID) && (!has(self.submissionUID) || self.submissionUID == oldSelf.submissionUID)",message="only spec.decision may change"
+// +kubebuilder:validation:XValidation:rule="self.firstName == oldSelf.firstName && self.lastName == oldSelf.lastName && self.email == oldSelf.email && self.company == oldSelf.company && self.country == oldSelf.country && self.username == oldSelf.username && self.useCase == oldSelf.useCase && self.consentProcessing == oldSelf.consentProcessing && self.source == oldSelf.source && has(self.phone) == has(oldSelf.phone) && (!has(self.phone) || self.phone == oldSelf.phone) && has(self.hubspotContactId) == has(oldSelf.hubspotContactId) && (!has(self.hubspotContactId) || self.hubspotContactId == oldSelf.hubspotContactId) && (has(self.consentNewsletter) && self.consentNewsletter) == (has(oldSelf.consentNewsletter) && oldSelf.consentNewsletter) && has(self.submissionUID) == has(oldSelf.submissionUID) && (!has(self.submissionUID) || self.submissionUID == oldSelf.submissionUID) && has(self.consent) == has(oldSelf.consent) && (!has(self.consent) || self.consent == oldSelf.consent)",message="only spec.decision may change"
+// +kubebuilder:validation:XValidation:rule="!has(self.consent) || has(self.consent.newsletter) == (has(self.consentNewsletter) && self.consentNewsletter)",message="consent.newsletter is present exactly when consentNewsletter is true"
 // +kubebuilder:validation:XValidation:rule="!has(self.priorTrialChoice) || self.decision != 'Pending'",message="spec.priorTrialChoice is part of an approval: it needs a decision"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.priorTrialChoice) || (has(self.priorTrialChoice) && self.priorTrialChoice == oldSelf.priorTrialChoice)",message="spec.priorTrialChoice cannot be changed or removed once set"
 type AccessRequestSpec struct {
@@ -254,14 +255,23 @@ type AccessRequestSpec struct {
 	// +kubebuilder:validation:MaxLength=2000
 	UseCase string `json:"useCase"`
 
-	// ConsentProcessing: consent to process the request's personal data.
-	// Must be true.
+	// ConsentProcessing: the first tick, the text shown and confirmed before
+	// the request is processed. Must be true. Its meaning follows the kind
+	// recorded in spec.consent.processing.kind (a notice read, or a consent);
+	// the name is kept for compatibility.
 	// +kubebuilder:validation:XValidation:rule="self == true",message="consentProcessing must be true"
 	ConsentProcessing bool `json:"consentProcessing"`
 
 	// ConsentNewsletter: consent to marketing communications.
 	// +optional
 	ConsentNewsletter bool `json:"consentNewsletter,omitempty"`
+
+	// Consent: the proof of each consent (text version, fingerprint, time),
+	// copied from the submission. Absent on a request filed before consent
+	// versions were turned on. Immutable, like every field but decision: it
+	// cannot be added, changed or removed.
+	// +optional
+	Consent *Consent `json:"consent,omitempty"`
 
 	// Source: where the request was filed.
 	// +kubebuilder:validation:Enum=agentiko.eu;portal

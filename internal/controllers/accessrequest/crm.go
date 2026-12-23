@@ -2,6 +2,7 @@ package accessrequest
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -11,6 +12,7 @@ import (
 	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
+	"github.com/krateo-platformops/identity-lifecycle/internal/consent"
 )
 
 // The CRM copy. Krateo is the source of truth; the CRM (a crm.Provider, selected by
@@ -132,7 +134,10 @@ func (e *external) crmWrite(ctx context.Context, cr *accessrequestv1alpha1.Acces
 	switch step {
 	case crmCopy:
 		action, verb, address, what = auditActionCRMCopy, "post", e.crm.CopyAddress(), "request copy"
-		w, err = e.crm.CopyRequest(ctx, crmRequest(cr))
+		var req crm.Request
+		if req, err = e.crmRequestWithTexts(cr); err == nil {
+			w, err = e.crm.CopyRequest(ctx, req)
+		}
 	case crmOutcome:
 		action, verb, address, what = auditActionCRMOutcome, "patch", e.crm.OutcomeAddress(), "outcome update"
 		o := crm.Outcome{Access: access}
@@ -170,6 +175,10 @@ func (e *external) crmWrite(ctx context.Context, cr *accessrequestv1alpha1.Acces
 	if err != nil {
 		mutate(&cr.Status)
 		msg := fmt.Sprintf("the CRM %s failed", what)
+		var cte *consentTextError
+		if errors.As(err, &cte) {
+			msg = cte.Error()
+		}
 		if w.Status != 0 {
 			msg += fmt.Sprintf(" (status %d)", w.Status)
 		}
@@ -201,13 +210,62 @@ func backoff(failures int32) time.Duration {
 	return d
 }
 
+// A consentTextError is a request whose recorded consent text cannot be shown to the CRM: its
+// version is gone from the catalog, or its text no longer has the recorded fingerprint. The copy is
+// not sent (never another text under the recorded version) and is retried; the message names the
+// versions only.
+type consentTextError struct{ msg string }
+
+func (e *consentTextError) Error() string { return e.msg }
+
+// crmRequestWithTexts is crmRequest with the consent texts the copy sends: those of the records
+// the request carries, verified against their fingerprints. A request without a record gets none
+// (the provider's own configured text applies).
+func (e *external) crmRequestWithTexts(cr *accessrequestv1alpha1.AccessRequest) (crm.Request, error) {
+	r := crmRequest(cr)
+	c := cr.Spec.Consent
+	if c == nil {
+		return r, nil
+	}
+	cat := e.opts.Consent
+	if cat == nil {
+		return r, &consentTextError{"the request records its consent texts, but the consent texts are not configured (accessRequest.consent): the CRM copy is held"}
+	}
+	var err error
+	if r.ProcessingConsentText, err = cat.Verify(consent.Processing, c.Processing); err != nil {
+		return r, &consentTextError{err.Error() + ": the CRM copy is held"}
+	}
+	if c.Newsletter != nil {
+		if r.NewsletterConsentText, err = cat.Verify(consent.Newsletter, *c.Newsletter); err != nil {
+			return r, &consentTextError{err.Error() + ": the CRM copy is held"}
+		}
+	}
+	return r, nil
+}
+
 // crmRequest is the request as the CRM provider is given it.
 func crmRequest(cr *accessrequestv1alpha1.AccessRequest) crm.Request {
 	s := cr.Spec
 	return crm.Request{
-		Email: s.Email, FirstName: s.FirstName, LastName: s.LastName, Company: s.Company,
+		NewsletterConsentVersion: newsletterVersion(s.Consent),
+		ProcessingKind:           processingKind(s.Consent),
+		Email:                    s.Email, FirstName: s.FirstName, LastName: s.LastName, Company: s.Company,
 		Country: s.Country, Phone: s.Phone, Username: s.Username, UseCase: s.UseCase,
 		ConsentProcessing: s.ConsentProcessing, ConsentNewsletter: s.ConsentNewsletter,
 		InboundContactID: s.HubSpotContactID,
 	}
+}
+
+func processingKind(c *accessrequestv1alpha1.Consent) string {
+	if c == nil {
+		return ""
+	}
+	return c.Processing.Kind
+}
+
+func newsletterVersion(c *accessrequestv1alpha1.Consent) string {
+	if c == nil || c.Newsletter == nil {
+		return ""
+	}
+	return c.Newsletter.Version
 }

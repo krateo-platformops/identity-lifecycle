@@ -14,6 +14,7 @@ import (
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm/providers"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/mail"
+	"github.com/krateo-platformops/identity-lifecycle/internal/consent"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
 	"github.com/krateo-platformops/identity-lifecycle/internal/provisioning"
 )
@@ -175,6 +176,14 @@ func OptionsFromEnv() (*option.AccessRequestOptions, error) {
 		need("PRIOR_TRIAL_NAMESPACE", o.PriorTrial.Namespace)
 		need("PRIOR_TRIAL_LEDGER", o.PriorTrial.LedgerName)
 		need("PRIOR_TRIAL_PLANS", o.PriorTrial.PlansName)
+	}
+
+	if f := env.String(arEnv+"CONSENT_FILE", ""); f != "" {
+		c, err := consent.Load(f)
+		if err != nil {
+			return nil, fmt.Errorf("%sCONSENT_FILE: %w", arEnv, err)
+		}
+		o.Consent = c
 	}
 
 	if env.Bool(arEnv+"CRM_ENABLED", false) {

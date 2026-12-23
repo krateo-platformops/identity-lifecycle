@@ -2152,6 +2152,10 @@ else
   echo "SKIPPED  steps 15, 15b and 15c (the whole journey, allowedGroups, the IDE sign-in): TENANT_POLICY is unset, and they need the tenant onboarding policy"
 fi
 
+# Consent versions: off at the start of this run, on, refusals, the record, off again.
+CONSENT_VALUES=(-f "$W/values.yaml")
+. "$ROOT/hack/e2e-consent.sh"
+
 echo
 kubectl -n $NS get accessrequests -o wide
 echo

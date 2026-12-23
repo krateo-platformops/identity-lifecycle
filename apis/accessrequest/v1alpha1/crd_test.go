@@ -233,6 +233,20 @@ func TestCRDRules(t *testing.T) {
 		{"a 500-character reason", with("decision", "Rejected", "rejectReason", strings.Repeat("x", 500)), spec(), ""},
 		{"a reason is not a change to another field", with("decision", "Rejected", "rejectReason", "r", "company", "X"), spec(), "only spec.decision may change"},
 		{"newsletter false = absent", with("consentNewsletter", false), spec(), ""},
+		{"consent recorded at creation", with("consent", testConsent(false)), nil, ""},
+		{"consent with a newsletter record", with("consent", testConsent(true), "consentNewsletter", true), nil, ""},
+		{"newsletter record without the newsletter consent", with("consent", testConsent(true)), nil, "present exactly when consentNewsletter is true"},
+		{"newsletter consent without its record", with("consent", testConsent(false), "consentNewsletter", true), nil, "present exactly when consentNewsletter is true"},
+		{"a request without a record stays valid", with("consentNewsletter", true), nil, ""},
+		{"consent kept through a decision", with("consent", testConsent(false), "decision", "Approved"), with("consent", testConsent(false)), ""},
+		{"consent added later", with("consent", testConsent(false)), spec(), "only spec.decision may change"},
+		{"consent removed", spec(), with("consent", testConsent(false)), "only spec.decision may change"},
+		{"consent version changed", with("consent", testConsentVersion("2027-01/en")), with("consent", testConsent(false)), "only spec.decision may change"},
+		{"consent fingerprint changed", with("consent", testConsentSHA(strings.Repeat("b", 64))), with("consent", testConsent(false)), "only spec.decision may change"},
+		{"consent time changed", with("consent", testConsentAt("2026-12-25T10:00:00Z")), with("consent", testConsent(false)), "only spec.decision may change"},
+		{"consent changed with an approval", with("consent", testConsentVersion("2027-01/en"), "decision", "Approved"), with("consent", testConsent(false)), "only spec.decision may change"},
+		{"consent kind changed", with("consent", testConsentKind("consent")), with("consent", testConsent(false)), "only spec.decision may change"},
+		{"consent kind removed", with("consent", testConsentKind("")), with("consent", testConsent(false)), "only spec.decision may change"},
 		{"contact changed", with("source", "agentiko.eu", "hubspotContactId", "2"), with("source", "agentiko.eu", "hubspotContactId", "1"), "only spec.decision may change"},
 	}
 	for _, c := range cases {
@@ -317,4 +331,38 @@ func TestRejectReasonSchema(t *testing.T) {
 			t.Fatal("spec.rejectReason is optional")
 		}
 	}
+}
+
+func testConsentRecord(version, sha, at string) map[string]any {
+	return map[string]any{"version": version, "sha256": sha, "at": at}
+}
+
+// testConsent is a consent record: processing, and the newsletter one when asked.
+func testConsent(newsletter bool) map[string]any {
+	c := map[string]any{"processing": testConsentRecord("2026-12/en", strings.Repeat("a", 64), "2026-12-24T10:00:00Z")}
+	c["processing"].(map[string]any)["kind"] = "notice"
+	if newsletter {
+		c["newsletter"] = testConsentRecord("2026-12/en", strings.Repeat("c", 64), "2026-12-24T10:00:00Z")
+	}
+	return c
+}
+
+func testConsentVersion(v string) map[string]any {
+	return map[string]any{"processing": testConsentRecord(v, strings.Repeat("a", 64), "2026-12-24T10:00:00Z")}
+}
+
+func testConsentSHA(h string) map[string]any {
+	return map[string]any{"processing": testConsentRecord("2026-12/en", h, "2026-12-24T10:00:00Z")}
+}
+
+func testConsentAt(at string) map[string]any {
+	return map[string]any{"processing": testConsentRecord("2026-12/en", strings.Repeat("a", 64), at)}
+}
+
+func testConsentKind(k string) map[string]any {
+	r := testConsentRecord("2026-12/en", strings.Repeat("a", 64), "2026-12-24T10:00:00Z")
+	if k != "" {
+		r["kind"] = k
+	}
+	return map[string]any{"processing": r}
 }

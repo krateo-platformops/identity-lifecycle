@@ -1,0 +1,146 @@
+# accessRequest.consent with the CRM copy: the HubSpot processing text is no longer required (the
+# catalog carries the texts; the setting stays the fallback for requests filed before), and the
+# newsletter version property is written only when named.
+suite: accessRequest consent versions and the CRM copy
+templates:
+  - templates/deployment.yaml
+release:
+  name: il
+  namespace: krateo-system
+set:
+  groupMemberships:
+    kog:
+      configurationRef:
+        name: keycloak-admin
+        namespace: krateo-system
+  accessRequest:
+    enabled: true
+    authn:
+      usernameCheckCRDVerified: true
+    keycloak:
+      url: https://kc.example.com
+      realm: krateo
+      issuer: https://kc.example.com/realms/krateo
+      clientId: il
+      clientSecretRef:
+        name: kc
+        key: secret
+    confirmation:
+      linkBaseUrl: https://cmp.example.com/request-access/confirm
+    smtp:
+      mailbox: noreply@example.invalid
+      host: smtp.example.com
+      clientId: app
+      token:
+        url: https://idp.example.com/oauth2/token
+        scope: smtp.send
+    crm:
+      enabled: true
+      provider: hubspot
+      hubspot:
+        portalId: "123"
+        formGuid: form-1
+        formsUrl: https://forms.example.com
+        newsletterSubscriptionTypeId: 7
+    retention:
+      afterDecision: 720h
+  extraEnv:
+    - name: OTEL_ENABLED
+      value: "true"
+    - name: OTEL_EXPORTER_OTLP_ENDPOINT
+      value: http://otel:4318
+tests:
+  - it: without consent versions the processing text is still required
+    asserts:
+      - failedTemplate:
+          errorPattern: 'processingConsentText is required'
+
+  - it: with consent versions it is not
+    set:
+      accessRequest.consent:
+        enabled: true
+        processing:
+          kind: consent
+          current: "2026-12"
+          versions:
+            - name: "2026-12"
+              texts:
+                - language: en
+                  text: "EXAMPLE processing text"
+    asserts:
+      - notFailedTemplate: {}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_PROCESSING_CONSENT_TEXT
+            value: ""
+
+  - it: with both set, both reach the controller (the old one is the fallback for older requests)
+    set:
+      accessRequest.crm.hubspot.processingConsentText: "EXAMPLE old setting"
+      accessRequest.consent:
+        enabled: true
+        processing:
+          kind: consent
+          current: "2026-12"
+          versions:
+            - name: "2026-12"
+              texts:
+                - language: en
+                  text: "EXAMPLE processing text"
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_PROCESSING_CONSENT_TEXT
+            value: "EXAMPLE old setting"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_AR_CONSENT_FILE
+            value: /etc/identity-lifecycle/consent/catalog.json
+
+  - it: the newsletter version property is not rendered unless named
+    set:
+      accessRequest.crm.hubspot.processingConsentText: "EXAMPLE old setting"
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_NEWSLETTER_CONSENT_VERSION_PROPERTY
+          any: true
+
+  - it: the newsletter version property is rendered when named
+    set:
+      accessRequest.crm.hubspot.processingConsentText: "EXAMPLE old setting"
+      accessRequest.crm.hubspot.newsletterConsentVersionProperty: newsletter_consent_version
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_NEWSLETTER_CONSENT_VERSION_PROPERTY
+            value: newsletter_consent_version
+
+  - it: a property name with an upper case letter is refused
+    set:
+      accessRequest.crm.hubspot.processingConsentText: "EXAMPLE old setting"
+      accessRequest.crm.hubspot.newsletterConsentVersionProperty: Newsletter
+    asserts:
+      - failedTemplate:
+          errorPattern: 'newsletterConsentVersionProperty'
+
+  - it: refuses the CRM copy together with kind notice
+    set:
+      accessRequest.consent:
+        enabled: true
+        processing:
+          kind: notice
+          current: "2026-12"
+          versions:
+            - name: "2026-12"
+              texts:
+                - language: en
+                  text: "EXAMPLE processing text"
+    asserts:
+      - failedTemplate:
+          errorPattern: 'cannot be combined with accessRequest.consent.processing.kind "notice"'

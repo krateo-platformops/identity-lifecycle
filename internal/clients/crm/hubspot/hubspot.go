@@ -61,6 +61,12 @@ type Config struct {
 	NewsletterSubscriptionTypeID int64
 	// NewsletterConsentText is the newsletter checkbox text.
 	NewsletterConsentText string
+	// NewsletterConsentVersionProperty is the contact property the outcome update writes the id of
+	// the newsletter text the person consented to in (consent versions). The contact outlives the
+	// request, so this is where the proof of that consent stays. Empty: nothing is written. A cleanup
+	// that keeps the contact because of its newsletter subscription leaves it (it is the proof);
+	// every other kept contact has it cleared with the other properties.
+	NewsletterConsentVersionProperty string
 
 	// FormUsernameProperty is the contact property the form's username field is mapped to (a form
 	// may require one). When set, the submission carries the request's username in it and a
@@ -81,6 +87,11 @@ type Submission struct {
 	Email, FirstName, LastName, Company, Country, Phone string
 	Username, UseCase                                   string
 	ConsentProcessing, ConsentNewsletter                bool
+	// ProcessingConsentText and NewsletterConsentText are the texts the person consented to, when
+	// the request records them; empty, the configured texts are sent.
+	ProcessingConsentText, NewsletterConsentText string
+	// ProcessingKind is what the first tick meant (see crm.Request.ProcessingKind).
+	ProcessingKind string
 }
 
 // A ContactRef addresses a contact: by id when known, else by email.
@@ -104,6 +115,9 @@ var ClearedProperties = []string{PropertyAccess, PropertyDecidedAt, PropertyUser
 // ClearedProperties, plus the form's username property when one is configured.
 func (c Config) ClearedProperties() []string {
 	out := append([]string(nil), ClearedProperties...)
+	if p := c.NewsletterConsentVersionProperty; p != "" {
+		out = append(out, p)
+	}
 	if p := c.FormUsernameProperty; p != "" {
 		for _, q := range out {
 			if q == p {
@@ -215,12 +229,11 @@ func (c *Client) SubmissionBody(s Submission, now time.Time) ([]byte, error) {
 	if len(ctx) > 0 {
 		b.Context = ctx
 	}
-	b.LegalConsentOptions.Consent = consent{ConsentToProcess: s.ConsentProcessing, Text: c.cfg.ProcessingConsentText}
-	if c.cfg.NewsletterSubscriptionTypeID != 0 {
-		b.LegalConsentOptions.Consent.Communications = []communication{{
-			Value: s.ConsentNewsletter, SubscriptionTypeID: c.cfg.NewsletterSubscriptionTypeID, Text: c.cfg.NewsletterConsentText,
-		}}
+	legal, err := c.legalConsent(s)
+	if err != nil {
+		return nil, err
 	}
+	b.LegalConsentOptions.Consent = legal
 	return json.Marshal(b)
 }
 
@@ -411,4 +424,11 @@ func (c *Client) get(ctx context.Context, uri, token, what string, want ...int) 
 		}
 	}
 	return w, nil, fmt.Errorf("hubspot: %s: unexpected status %d", what, res.StatusCode)
+}
+
+func firstNonEmpty(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
 }

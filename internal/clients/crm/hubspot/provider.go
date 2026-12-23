@@ -40,24 +40,31 @@ func NewProviderOn(gw Gateway, cfg Config, tokenFile string) *Provider {
 func FromEnv(e crm.Env) (crm.Provider, []string) {
 	k := e.Prefix + "CRM_HUBSPOT_"
 	cfg := Config{
-		PortalID:                     e.String(k+"PORTAL_ID", ""),
-		FormGUID:                     e.String(k+"FORM_GUID", ""),
-		FormsBaseURL:                 e.String(k+"FORMS_URL", ""),
-		APIBaseURL:                   e.String(k+"API_URL", DefaultAPIBaseURL),
-		ProcessingConsentText:        e.String(k+"PROCESSING_CONSENT_TEXT", ""),
-		NewsletterSubscriptionTypeID: int64(e.Int(k+"NEWSLETTER_SUBSCRIPTION_TYPE_ID", 0)),
-		NewsletterConsentText:        e.String(k+"NEWSLETTER_CONSENT_TEXT", ""),
-		FormUsernameProperty:         e.String(k+"FORM_USERNAME_PROPERTY", ""),
-		PageURI:                      e.String(k+"PAGE_URI", ""),
-		PageName:                     e.String(k+"PAGE_NAME", ""),
+		PortalID:                         e.String(k+"PORTAL_ID", ""),
+		FormGUID:                         e.String(k+"FORM_GUID", ""),
+		FormsBaseURL:                     e.String(k+"FORMS_URL", ""),
+		APIBaseURL:                       e.String(k+"API_URL", DefaultAPIBaseURL),
+		ProcessingConsentText:            e.String(k+"PROCESSING_CONSENT_TEXT", ""),
+		NewsletterSubscriptionTypeID:     int64(e.Int(k+"NEWSLETTER_SUBSCRIPTION_TYPE_ID", 0)),
+		NewsletterConsentText:            e.String(k+"NEWSLETTER_CONSENT_TEXT", ""),
+		FormUsernameProperty:             e.String(k+"FORM_USERNAME_PROPERTY", ""),
+		NewsletterConsentVersionProperty: e.String(k+"NEWSLETTER_CONSENT_VERSION_PROPERTY", ""),
+		PageURI:                          e.String(k+"PAGE_URI", ""),
+		PageName:                         e.String(k+"PAGE_NAME", ""),
 	}
 	tokenFile := e.String(k+"TOKEN_FILE", "")
 	var missing []string
-	for _, r := range []struct{ key, val string }{
-		{"CRM_HUBSPOT_PORTAL_ID", cfg.PortalID}, {"CRM_HUBSPOT_FORM_GUID", cfg.FormGUID}, {"CRM_HUBSPOT_FORMS_URL", cfg.FormsBaseURL},
-		{"CRM_HUBSPOT_PROCESSING_CONSENT_TEXT", cfg.ProcessingConsentText}, {"CRM_HUBSPOT_TOKEN_FILE", tokenFile},
+	// With consent versions on (the catalog file is set) the texts come from the catalog; the configured
+	// one is then only the fallback for requests filed before, so it is no longer required.
+	needText := e.String(e.Prefix+"CONSENT_FILE", "") == ""
+	for _, r := range []struct {
+		key, val string
+		need     bool
+	}{
+		{"CRM_HUBSPOT_PORTAL_ID", cfg.PortalID, true}, {"CRM_HUBSPOT_FORM_GUID", cfg.FormGUID, true}, {"CRM_HUBSPOT_FORMS_URL", cfg.FormsBaseURL, true},
+		{"CRM_HUBSPOT_PROCESSING_CONSENT_TEXT", cfg.ProcessingConsentText, needText}, {"CRM_HUBSPOT_TOKEN_FILE", tokenFile, true},
 	} {
-		if r.val == "" {
+		if r.val == "" && r.need {
 			missing = append(missing, r.key)
 		}
 	}
@@ -83,6 +90,8 @@ func (p *Provider) CopyRequest(ctx context.Context, r crm.Request) (crm.Write, e
 		Email: r.Email, FirstName: r.FirstName, LastName: r.LastName, Company: r.Company,
 		Country: r.Country, Phone: r.Phone, Username: r.Username, UseCase: r.UseCase,
 		ConsentProcessing: r.ConsentProcessing, ConsentNewsletter: r.ConsentNewsletter,
+		ProcessingConsentText: r.ProcessingConsentText, NewsletterConsentText: r.NewsletterConsentText,
+		ProcessingKind: r.ProcessingKind,
 	})
 }
 
@@ -94,6 +103,9 @@ func (p *Provider) RecordOutcome(ctx context.Context, r crm.Request, o crm.Outco
 		return crm.Write{}, err
 	}
 	props := map[string]string{PropertyAccess: o.Access, PropertyUsername: r.Username}
+	if p.cfg.NewsletterConsentVersionProperty != "" && r.NewsletterConsentVersion != "" {
+		props[p.cfg.NewsletterConsentVersionProperty] = r.NewsletterConsentVersion
+	}
 	if o.DecidedAt != nil {
 		props[PropertyDecidedAt] = strconv.FormatInt(o.DecidedAt.UnixMilli(), 10)
 	}
@@ -125,6 +137,9 @@ func (p *Provider) Cleanup(ctx context.Context, r crm.Request, o crm.Origin) (st
 		return crm.ResultNotFound, nil
 	}
 	byUs := o.Portal && o.CopiedAt != nil && !ct.CreatedAt.IsZero() && !ct.CreatedAt.Before(*o.CopiedAt)
+	// A contact kept because of its newsletter subscription keeps the id of the text it consented to:
+	// there the id is the proof, and the contact outlives the request.
+	keepsProof := false
 	if byUs {
 		subscribed := false
 		if id := p.cfg.NewsletterSubscriptionTypeID; id != 0 {
@@ -138,9 +153,13 @@ func (p *Provider) Cleanup(ctx context.Context, r crm.Request, o crm.Origin) (st
 			}
 			return crm.ResultArchived, nil
 		}
+		keepsProof = true
 	}
 	props := map[string]string{}
 	for _, name := range p.cfg.ClearedProperties() {
+		if keepsProof && name == p.cfg.NewsletterConsentVersionProperty {
+			continue
+		}
 		props[name] = ""
 	}
 	if _, err := p.gw.UpdateContact(ctx, tok, ContactRef{ID: ct.ID}, props); err != nil {

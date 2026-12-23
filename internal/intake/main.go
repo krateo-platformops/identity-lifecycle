@@ -21,6 +21,7 @@ import (
 	"github.com/krateo-platformops/provider-runtime/pkg/logging"
 
 	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
+	"github.com/krateo-platformops/identity-lifecycle/internal/consent"
 )
 
 const envPrefix = "IDENTITY_LIFECYCLE_INTAKE_"
@@ -60,6 +61,7 @@ func Main(args []string, build string) int {
 	allowV2 := fs.Bool("hubspot-allow-v2", env.Bool(envPrefix+"HUBSPOT_ALLOW_V2", true), "Accept HubSpot v2 signatures (workflow webhooks) on requests without a v3 signature; they must carry a fresh signed timestamp.")
 	v2Field := fs.String("hubspot-v2-timestamp-field", env.String(envPrefix+"HUBSPOT_V2_TIMESTAMP_FIELD", DefaultV2TimestampField), "Body key of a v2 request's signed timestamp (epoch ms or RFC 3339).")
 	v2Skew := fs.Duration("hubspot-v2-max-skew", env.Duration(envPrefix+"HUBSPOT_V2_MAX_SKEW", DefaultV2MaxSkew), "How far a v2 request's signed timestamp may be from now.")
+	consentFile := fs.String("consent-file", env.String(envPrefix+"CONSENT_FILE", ""), "The consent texts (JSON, rendered from accessRequest.consent); empty: consent versions are off.")
 	debug := fs.Bool("debug", env.Bool(envPrefix+"DEBUG", false), "Debug logging.")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -84,6 +86,16 @@ func Main(args []string, build string) int {
 	if *secretFile != "" && !strings.HasPrefix(*publicBase, "https://") {
 		logger.Error("The HubSpot webhook needs public-base-url (https://...): the signature covers the public URI")
 		return 2
+	}
+
+	var catalog *consent.Catalog
+	if *consentFile != "" {
+		c, err := consent.Load(*consentFile)
+		if err != nil {
+			logger.Error("Invalid consent texts", "error", err.Error())
+			return 2
+		}
+		catalog = c
 	}
 
 	cfg, err := ctrl.GetConfig()
@@ -143,6 +155,7 @@ func Main(args []string, build string) int {
 		TokenBurst:                *tokenBurst,
 		TrustedProxies:            nets,
 		HubSpotSecret:             secret,
+		Consent:                   catalog,
 		Verifier:                  Verifier{PublicBaseURL: *publicBase, AllowV2: *allowV2, V2TimestampField: *v2Field, V2MaxSkew: *v2Skew},
 	}, kube, func(msg string, kv ...any) { logger.Info(msg, kv...) })
 	srv.SetWarn(func(msg string, kv ...any) { logger.Warn(msg, kv...) })
@@ -174,7 +187,7 @@ func Main(args []string, build string) int {
 		_ = ms.Shutdown(sctx)
 	}()
 	logger.Info(fmt.Sprintf("Starting the access-request intake (%s)", build),
-		"listen", *listen, "namespace", *namespace, "hubspotWebhook", secret != nil)
+		"listen", *listen, "namespace", *namespace, "hubspotWebhook", secret != nil, "consentVersions", catalog != nil)
 	if err := hs.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		logger.Error("Intake server failed", "error", err.Error())
 		return 1

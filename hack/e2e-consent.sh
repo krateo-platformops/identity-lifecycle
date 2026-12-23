@@ -1,0 +1,223 @@
+# Consent versions (accessRequest.consent) end to end. Sourced by hack/e2e-accessrequest.sh (the fresh arm, at its end)
+# and by hack/e2e-upgrade-arm.sh (after the upgrade from the published release, where it also goes back to that
+# release). It needs the setup those scripts have built and their helpers, and the caller sets CONSENT_VALUES to the
+# array of `-f <file>` arguments that reproduce the values the release was last upgraded with.
+#
+# The texts here are EXAMPLES for this test, not consent wording.
+#
+# Proves, on the deployed intake and controller:
+#   C1  OFF (the state this run starts in): the config route carries no `consent` key, a form with no versions files as
+#       before, and a form that names a version is refused as an unknown key. Fixtures: one request filed and one
+#       submission left unconfirmed BEFORE the feature is on.
+#   C2  ON (helm upgrade, texts in the values): both pods roll with the same catalog checksum; the config route serves the
+#       offered texts of the current version only, and the newsletter only when the CRM can receive it.
+#   C3  refusals (409 with a code, nothing filed): a version no longer offered, no version (an older form), a language the
+#       version lacks, a newsletter consent that is not offered, a newsletter consent without its version.
+#   C4  a valid form is filed with the record the SERVICE made (version, the SHA-256 of that text, the time), and the
+#       confirmation copies it unchanged into the request.
+#   C5  nobody can change it: a decider's patch, a patch by the cluster administrator, adding it to a request that has none,
+#       removing it; a decision still goes through (the control).
+#   C6  a request filed before the feature was on stays decidable and deletable; so does a submission confirmed after.
+#   C7  OFF again: the config route is as in C1 and a form with no versions files again; a request that holds a record keeps it.
+if declare -F uexpect >/dev/null; then
+  cexpect() { uexpect "$@"; }; cpass() { upass "$@"; }; cfail() { ufail "$@"; }
+else
+  cexpect() { expect "$@"; }; cpass() { pass "$@"; }; cfail() { fail "$@"; }
+fi
+CFG=http://localhost:18090/request-access/api/v1/config
+CE=consent-e2e.example.invalid
+sha() { python3 -I -c 'import hashlib,sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest())' "$1"; }
+cbody() { # cbody <email> [processing-version] [newsletter-bool] [newsletter-version]: the form with the versions it showed
+  body "$1" | jq -c --arg p "${2:-}" --argjson n "${3:-false}" --arg v "${4:-}" \
+    '. + {consentNewsletter:$n} + (if $p != "" then {processingConsentVersion:$p} else {} end) + (if $v != "" then {newsletterConsentVersion:$v} else {} end)'
+}
+code_of() { jq -r '[.code // "", (.fields // [] | join(","))] | join("/")' "$W/resp"; }
+nosub() { [ -z "$(kubectl -n $NS get accessrequestsubmission "$(subname "$1")" -o name 2>/dev/null)" ]; }
+CRM_ON=$(helm -n krateo-system get values il -o json | jq -r '.accessRequest.crm.enabled // false')
+
+step "C1. consent versions OFF: the form, the config route and the fixtures"
+cexpect "$(curl -s "$CFG" | jq -r 'has("consent")')" false "off: the config route carries no consent key"
+cexpect "$(curl -s "$CFG" | jq -r '.confirmationTtlSeconds > 0')" true "off: the config route still serves the confirmation lifetime"
+cexpect "$(post "$(cbody old@$CE 2026-12/en)")/$(jq -r '.fields|join(",")' "$W/resp")" "400/body" "off: a form that names a version is refused as an unknown key"
+nosub old@$CE && cpass "off: and nothing was filed"
+E_OLD="legacy@$CE"; E_FLIGHT="inflight@$CE"
+file "$E_OLD" cleg
+R_OLD=$(arname "$E_OLD")
+cexpect "$(ar "$R_OLD" '{.spec.consent}')" "" "a request filed with the feature off carries no consent record"
+file_unconfirmed "$E_FLIGHT" cflight
+cexpect "$(post "$(body nobody@$CE)")" 202 "off: a form with no versions is filed as before"
+
+step "C2. consent versions ON (helm upgrade): the texts in the values, both pods on one catalog"
+T_NOW="EXAMPLE processing text (e2e)"; T_IT="ESEMPIO testo trattamento (e2e)"; T_OLD="EXAMPLE old processing text (e2e)"; T_NEWS="EXAMPLE newsletter text (e2e)"
+{
+  cat <<YAML
+accessRequest:
+  consent:
+    enabled: true
+    defaultLanguage: en
+    processing:
+      kind: consent
+      current: "2026-12"
+      versions:
+        - name: "2026-06"
+          texts:
+            - language: en
+              text: "$T_OLD"
+        - name: "2026-12"
+          texts:
+            - language: en
+              text: "$T_NOW"
+            - language: it
+              text: "$T_IT"
+YAML
+  if [ "$CRM_ON" = true ]; then cat <<YAML
+    newsletter:
+      current: "2026-12"
+      versions:
+        - name: "2026-12"
+          texts:
+            - language: en
+              text: "$T_NEWS"
+  crm:
+    hubspot:
+      newsletterSubscriptionTypeId: 7
+YAML
+  fi
+} > "$W/consent-on.yaml"
+helm upgrade il "$W/identity-lifecycle" -n krateo-system "${CONSENT_VALUES[@]}" -f "$W/consent-on.yaml" --wait --timeout 5m > "$W/consent-up.log" 2>&1 \
+  && cpass "helm upgrade with accessRequest.consent on" || { cfail "helm upgrade with consent on"; cat "$W/consent-up.log"; }
+for d in identity-lifecycle-controller identity-lifecycle-intake; do kubectl -n krateo-system rollout status deploy/$d --timeout=180s >/dev/null 2>&1; done
+waitFor 60 curl -sf -o /dev/null http://localhost:18090/healthz && cpass "the intake answers on its new pod" || cfail "the intake does not answer"
+SUMS=$(for d in identity-lifecycle-controller identity-lifecycle-intake; do kubectl -n krateo-system get deploy $d -o jsonpath='{.spec.template.metadata.annotations.checksum/consent}'; echo; done | sort -u | grep -c .)
+cexpect "$SUMS" 1 "the controller and the intake carry the same catalog checksum (one catalog)"
+cexpect "$(kubectl -n krateo-system get cm identity-lifecycle-consent -o jsonpath='{.data.catalog\.json}' | jq -r '.processing.versions|map(.name)|join(",")')" "2026-06,2026-12" "the ConfigMap keeps the old version beside the offered one"
+waitFor 30 sh -c "curl -sf $CFG | jq -e '.consent' >/dev/null" || true
+CJ=$(curl -s "$CFG")
+cexpect "$(jq -r '.consent.processing.current' <<<"$CJ")/$(jq -r '[.consent.processing.texts[].version]|join(",")' <<<"$CJ")" "2026-12/2026-12/en,2026-12/it" "the config route offers the texts of the current version, in both languages"
+cexpect "$(jq -r '.consent.defaultLanguage' <<<"$CJ")" en "and the default language"
+cexpect "$(jq -r '[.consent.processing.texts[].text|select(test("old"))]|length' <<<"$CJ")" 0 "no older text is served"
+cexpect "$(jq -r '.consent|has("newsletter")' <<<"$CJ")" "$CRM_ON" "the newsletter is offered exactly when the CRM can receive it (CRM on: $CRM_ON)"
+cexpect "$(jq -r '[.. | strings | select(test("^[0-9a-f]{64}$"))] | length' <<<"$CJ")" 0 "no fingerprint is served"
+
+step "C3. refusals: 409 with a code, nothing filed"
+r() { local code; code=$(curl -s -o "$W/resp" -w '%{http_code}' -H 'Content-Type: application/json' -d "$1" "$IN"); echo "$code/$(code_of)"; }
+cexpect "$(r "$(cbody a1@$CE 2026-06/en)")" "409/ConsentTextChanged/processingConsentVersion" "a version no longer offered is refused: ConsentTextChanged"
+cexpect "$(jq -r '.error' "$W/resp")" "the text has changed, please read it again" "and the sentence is for people"
+cexpect "$(r "$(cbody a2@$CE)")" "409/ConsentTextChanged/processingConsentVersion" "no version (an older form): ConsentTextChanged"
+cexpect "$(r "$(cbody a3@$CE 2026-12/de)")" "409/ConsentTextChanged/processingConsentVersion" "a language the version lacks: ConsentTextChanged"
+cexpect "$(r "$(cbody a4@$CE 2030-01/en)")" "409/ConsentTextChanged/processingConsentVersion" "an unknown version: ConsentTextChanged"
+if [ "$CRM_ON" = true ]; then
+  cexpect "$(r "$(cbody a5@$CE 2026-12/en true)")" "409/ConsentTextChanged/newsletterConsentVersion" "a newsletter consent without its version: ConsentTextChanged"
+  cexpect "$(r "$(cbody a6@$CE 2026-12/en true 2026-06/en)")" "409/ConsentTextChanged/newsletterConsentVersion" "a newsletter consent to a text no longer offered: ConsentTextChanged"
+else
+  cexpect "$(r "$(cbody a5@$CE 2026-12/en true 2026-12/en)")" "409/ConsentNotOffered/consentNewsletter" "a newsletter consent that is not offered: ConsentNotOffered (nothing receives it)"
+fi
+cexpect "$(for n in a1 a2 a3 a4 a5 a6; do nosub "$n@$CE" && echo -n x; done)" "$([ "$CRM_ON" = true ] && echo xxxxxx || echo xxxxx)" "none of the refused forms filed a submission"
+
+step "C4. a valid form: the service records the version, the fingerprint of that text and the time"
+E_C="consent@$CE"
+T0=$(date -u +%s)
+cexpect "$(post "$(cbody $E_C 2026-12/it)")" 202 "a form naming the offered Italian text is accepted"
+SUBC=$(subname "$E_C")
+waitFor 15 kubectl -n $NS get accessrequestsubmission "$SUBC" || cfail "no submission"
+cexpect "$(kubectl -n $NS get accessrequestsubmission "$SUBC" -o jsonpath='{.spec.consent.processing.version}')" 2026-12/it "the submission records the version id"
+cexpect "$(kubectl -n $NS get accessrequestsubmission "$SUBC" -o jsonpath='{.spec.consent.processing.sha256}')" "$(sha "$T_IT")" "and the SHA-256 of that very text"
+AT=$(kubectl -n $NS get accessrequestsubmission "$SUBC" -o jsonpath='{.spec.consent.processing.at}')
+cexpect "$([ $(( $(date -u -d "$AT" +%s) - T0 )) -ge -5 ] && [ $(( $(date -u -d "$AT" +%s) - T0 )) -le 120 ] && echo near)" near "and the time the intake accepted it ($AT)"
+cexpect "$(kubectl -n $NS get accessrequestsubmission "$SUBC" -o jsonpath='{.spec.consent.newsletter}')" "" "no newsletter record when none was given"
+if [ "$CRM_ON" = true ]; then
+  E_N="consentnews@$CE"
+  cexpect "$(post "$(cbody $E_N 2026-12/en true 2026-12/en)")" 202 "a newsletter consent to the offered text is accepted"
+  waitFor 15 kubectl -n $NS get accessrequestsubmission "$(subname $E_N)" || cfail "no submission"
+  cexpect "$(kubectl -n $NS get accessrequestsubmission "$(subname $E_N)" -o jsonpath='{.spec.consent.newsletter.version}/{.spec.consent.newsletter.sha256}')" "2026-12/en/$(sha "$T_NEWS")" "the newsletter record: its version and the fingerprint of its text"
+fi
+confirm_by_email "$E_C" cconsent
+R_C=$(arname "$E_C")
+cexpect "$(ar "$R_C" '{.spec.consent.processing.version}/{.spec.consent.processing.sha256}/{.spec.consent.processing.at}')" "2026-12/it/$(sha "$T_IT")/$AT" "the request carries the same record, unchanged"
+
+step "C5. nobody can change the record, administrators included"
+for patch in \
+  '{"spec":{"consent":{"processing":{"version":"2026-06/en","sha256":"'"$(sha "$T_OLD")"'","at":"'"$AT"'"}}}}' \
+  '{"spec":{"consent":{"processing":{"version":"2026-12/it","sha256":"'"$(sha "$T_IT")"'","at":"2020-01-01T00:00:00Z"}}}}' \
+  '{"spec":{"consent":null}}'; do
+  out=$(kubectl -n $NS "${ADMIN[@]}" patch accessrequest "$R_C" --type merge -p "$patch" 2>&1); rc=$?
+  [ $rc -ne 0 ] && grep -q 'only spec.decision may change' <<<"$out" && cpass "a decider's patch of the record is refused: only spec.decision may change" || cfail "a decider's patch was not refused: $out"
+  out=$(kubectl -n $NS patch accessrequest "$R_C" --type merge -p "$patch" 2>&1); rc=$?
+  [ $rc -ne 0 ] && grep -q 'only spec.decision may change' <<<"$out" && cpass "and the cluster administrator's" || cfail "the cluster administrator's patch was not refused: $out"
+done
+out=$(kubectl -n $NS patch accessrequest "$R_OLD" --type merge -p '{"spec":{"consent":{"processing":{"version":"2026-12/en","sha256":"'"$(sha "$T_NOW")"'","at":"'"$AT"'"}}}}' 2>&1); rc=$?
+[ $rc -ne 0 ] && grep -q 'only spec.decision may change' <<<"$out" && cpass "a record cannot be added to a request filed before (no after-the-fact proof)" || cfail "a record was added to an old request: $out"
+cexpect "$(ar "$R_C" '{.spec.consent.processing.version}/{.spec.consent.processing.sha256}/{.spec.consent.processing.at}')" "2026-12/it/$(sha "$T_IT")/$AT" "the record is what it was"
+decide "$R_C" Approved >/dev/null 2>&1 && cpass "control: a decision still goes through" || cfail "control: the decision was refused"
+cexpect "$(ar "$R_C" '{.spec.decision}')" Approved "the decision is Approved"
+cexpect "$(ar "$R_C" '{.spec.consent.processing.sha256}')" "$(sha "$T_IT")" "and the record is still the same after the decision"
+
+step "C6. what was filed before the feature was on"
+cexpect "$(ar "$R_OLD" '{.spec.decision}')" Pending "the request filed before is still Pending"
+decide "$R_OLD" Rejected >/dev/null 2>&1 && cpass "and decidable (Rejected)" || cfail "the old request cannot be decided"
+waitFor 30 sh -c "[ \"\$(kubectl -n $NS get accessrequest $R_OLD -o jsonpath='{.status.phase}')\" = Rejected ]" && cpass "it reaches Rejected" || cfail "the old request did not reach Rejected"
+kubectl -n $NS delete accessrequest "$R_OLD" --wait=true --timeout=60s >/dev/null 2>&1 && cpass "and is deleted normally" || cfail "the old request could not be deleted"
+link_parts "$E_FLIGHT"
+cexpect "$(ask username-checks "$LSUB" "$LTOK" cflight)" available "the submission left unconfirmed before is checked after"
+cexpect "$(ask confirmations "$LSUB" "$LTOK" cflight)" filed "and filed"
+waitFor 30 kubectl -n $NS get accessrequest "$(arname $E_FLIGHT)" && cpass "its request exists" || cfail "no request"
+cexpect "$(ar "$(arname $E_FLIGHT)" '{.spec.consent}')" "" "and carries no record (it was shown no versioned text)"
+
+step "C7. consent versions OFF again"
+helm upgrade il "$W/identity-lifecycle" -n krateo-system "${CONSENT_VALUES[@]}" --wait --timeout 5m > "$W/consent-down.log" 2>&1 \
+  && cpass "helm upgrade with the consent values removed" || { cfail "helm upgrade, consent off"; cat "$W/consent-down.log"; }
+for d in identity-lifecycle-controller identity-lifecycle-intake; do kubectl -n krateo-system rollout status deploy/$d --timeout=180s >/dev/null 2>&1; done
+waitFor 60 curl -sf -o /dev/null http://localhost:18090/healthz
+cexpect "$(curl -s "$CFG" | jq -r 'has("consent")')" false "the config route carries no consent key again"
+cexpect "$(post "$(body again@$CE)")" 202 "a form with no versions files again"
+cexpect "$(kubectl -n krateo-system get cm identity-lifecycle-consent -o name 2>/dev/null)" "" "the catalog ConfigMap is gone"
+cexpect "$(ar "$R_C" '{.spec.consent.processing.version}/{.spec.consent.processing.sha256}')" "2026-12/it/$(sha "$T_IT")" "a request that holds a record keeps it"
+
+if [ -n "${UPGRADE_FROM:-}" ]; then
+  step "C8. the way back: the published release $UPGRADE_FROM again, the CRDs of this tree kept"
+  # A submission with a record, filed by hand (as the cluster administrator: the intake of $UPGRADE_FROM files none), to MEASURE what a
+  # controller that does not know the field does with it.
+  E_BACK="back@$CE"; SUBB=$(subname "$E_BACK")
+  helm upgrade il oci://ghcr.io/krateo-platformops/charts/identity-lifecycle --version "$UPGRADE_FROM" -n krateo-system \
+    -f "$W/values-released.yaml" -f "$W/crm-off-released.yaml" --set image.repository=ghcr.io/krateo-platformops/identity-lifecycle \
+    --set "image.tag=$UPGRADE_FROM@$UPGRADE_FROM_IMAGE_DIGEST" --wait --timeout 5m > "$W/consent-back.log" 2>&1 \
+    && cpass "helm upgrade il to the published $UPGRADE_FROM" || { cfail "the way back"; cat "$W/consent-back.log"; }
+  cexpect "$(kubectl -n krateo-system get deploy identity-lifecycle-controller -o jsonpath='{.spec.template.spec.containers[0].image}')" "ghcr.io/krateo-platformops/identity-lifecycle:$UPGRADE_FROM@$UPGRADE_FROM_IMAGE_DIGEST" "the controller runs $UPGRADE_FROM"
+  cexpect "$(kubectl -n krateo-system get pods -l app.kubernetes.io/name=identity-lifecycle -o jsonpath='{.items[*].status.containerStatuses[0].restartCount}' | tr ' ' '\n' | sort -u | tr -d '\n')" 0 "and does not restart"
+  cexpect "$(ar "$R_C" '{.spec.consent.processing.sha256}')" "$(sha "$T_IT")" "the record on an existing request survives the old controller (the CRDs are this tree's)"
+  cexpect "$(ar "$R_C" '{.spec.decision}')" Approved "and the request is as it was"
+  cexpect "$(post "$(body backagain@$CE)")" 202 "the old intake files a form with no versions"
+  kubectl apply -f - >/dev/null <<YAML && cpass "a submission with a record filed by hand" || cfail "could not file the submission"
+apiVersion: identity.krateo.io/v1alpha1
+kind: AccessRequestSubmission
+metadata:
+  name: $SUBB
+  namespace: $NS
+spec:
+  firstName: E2E
+  lastName: Back
+  email: $E_BACK
+  company: e2e
+  country: IT
+  useCase: way back
+  consentProcessing: true
+  source: portal
+  consent:
+    processing:
+      kind: consent
+      version: 2026-12/en
+      sha256: $(sha "$T_NOW")
+      at: $AT
+YAML
+  waitFor 60 sh -c "[ -n \"\$(kubectl -n $NS get accessrequestsubmission $SUBB -o jsonpath='{.status.tokenHash}')\" ]" || true
+  link_parts "$E_BACK"
+  if [ -n "$LTOK" ]; then
+    ask username-checks "$LSUB" "$LTOK" cback >/dev/null; ask confirmations "$LSUB" "$LTOK" cback >/dev/null
+    waitFor 30 kubectl -n $NS get accessrequest "$(arname $E_BACK)" || true
+    # MEASURED, not asserted either way: a controller that does not know the field drops it. The way back is documented to wait for the
+    # submissions in flight (confirmation.ttl) for exactly this reason.
+    echo "      measured: the request filed by $UPGRADE_FROM from a submission with a record carries consent: '$(ar "$(arname $E_BACK)" '{.spec.consent}')' (empty = the record is lost)"
+  else
+    cfail "no confirmation mail for the way-back submission"
+  fi
+fi

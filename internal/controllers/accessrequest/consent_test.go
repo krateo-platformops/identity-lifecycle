@@ -1,0 +1,135 @@
+package accessrequest
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
+	"github.com/krateo-platformops/identity-lifecycle/internal/consent"
+	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
+)
+
+// The texts are EXAMPLES for tests, not consent wording.
+func consentCatalog() *consent.Catalog {
+	return &consent.Catalog{
+		DefaultLanguage: "en",
+		Processing: consent.Purpose{Kind: consent.KindConsent, Current: "2026-12", Versions: []consent.Version{
+			{Name: "2026-12", Texts: []consent.Text{{Language: "en", Text: "EXAMPLE processing text"}}},
+		}},
+		Newsletter: consent.Purpose{Current: "2026-12", Versions: []consent.Version{
+			{Name: "2026-12", Texts: []consent.Text{{Language: "en", Text: "EXAMPLE newsletter text"}}},
+		}},
+	}
+}
+
+func withCatalog(c *consent.Catalog) harnessOpt {
+	return func(o *option.AccessRequestOptions) { o.Consent = c }
+}
+
+func consentRecord(c *consent.Catalog, newsletter bool) *accessrequestv1alpha1.Consent {
+	now := time.Now()
+	p, _ := c.Record(consent.Processing, "2026-12/en", now)
+	rec := &accessrequestv1alpha1.Consent{Processing: *p}
+	if newsletter {
+		rec.Newsletter, _ = c.Record(consent.Newsletter, "2026-12/en", now)
+	}
+	return rec
+}
+
+func TestCopySendsTheRecordedTexts(t *testing.T) {
+	cat := consentCatalog()
+	cr := newRequest("ada")
+	cr.Spec.Consent = consentRecord(cat, true)
+	h := newHarness(t, cr, nil, withCatalog(cat))
+	h.reconcile()
+	body := string(h.hs.Body(hsForm))
+	if h.hs.Calls(hsForm) != 1 || !strings.Contains(body, "EXAMPLE processing text") || !strings.Contains(body, "EXAMPLE newsletter text") {
+		t.Fatalf("%d %s", h.hs.Calls(hsForm), body)
+	}
+	if strings.Contains(body, "I agree to the processing of my data.") || strings.Contains(body, "Send me news.") {
+		t.Fatalf("the configured texts were sent for a request that recorded its own: %s", body)
+	}
+}
+
+func TestCopyIsHeldWhenTheTextNoLongerMatchesItsFingerprint(t *testing.T) {
+	cat := consentCatalog()
+	cr := newRequest("ada")
+	cr.Spec.Consent = consentRecord(cat, false)
+	cat.Processing.Versions[0].Texts[0].Text = "EXAMPLE processing text, edited later"
+	h := newHarness(t, cr, nil, withCatalog(cat))
+	h.reconcile()
+	got := h.get()
+	c := got.GetCondition(accessrequestv1alpha1.TypeCRMSynced)
+	if h.hs.Calls(hsForm) != 0 || got.Status.CRM == nil || got.Status.CRM.Failures == 0 || got.Status.CRM.CopiedAt != nil ||
+		!strings.Contains(c.Message, "fingerprint") || strings.Contains(c.Message, "edited") {
+		t.Fatalf("calls %d crm %+v cond %+v", h.hs.Calls(hsForm), got.Status.CRM, c)
+	}
+	// The request itself is not blocked.
+	h.decide(accessrequestv1alpha1.DecisionApproved, true)
+	h.reconcile()
+	if h.get().Status.Phase != accessrequestv1alpha1.PhaseEmailQueued {
+		t.Fatalf("a held copy blocked the request: %q", h.get().Status.Phase)
+	}
+}
+
+func TestCopyIsHeldWhenTheVersionIsGone(t *testing.T) {
+	cat := consentCatalog()
+	cr := newRequest("ada")
+	cr.Spec.Consent = consentRecord(cat, false)
+	cr.Spec.Consent.Processing.Version = "2019-01/en"
+	h := newHarness(t, cr, nil, withCatalog(cat))
+	h.reconcile()
+	if c := h.get().GetCondition(accessrequestv1alpha1.TypeCRMSynced); h.hs.Calls(hsForm) != 0 || !strings.Contains(c.Message, "not in the catalog") {
+		t.Fatalf("calls %d cond %+v", h.hs.Calls(hsForm), c)
+	}
+}
+
+func TestRequestWithoutARecordStaysDecidableAndUsesTheConfiguredText(t *testing.T) {
+	h := newHarness(t, newRequest("ada"), nil, withCatalog(consentCatalog()))
+	h.reconcile()
+	if body := string(h.hs.Body(hsForm)); h.hs.Calls(hsForm) != 1 || !strings.Contains(body, "I agree to the processing of my data.") {
+		t.Fatalf("%s", body)
+	}
+	h.decide(accessrequestv1alpha1.DecisionApproved, true)
+	h.reconcile()
+	if h.get().Status.Phase != accessrequestv1alpha1.PhaseEmailQueued {
+		t.Fatalf("phase %q", h.get().Status.Phase)
+	}
+}
+
+func TestCopyHeldWhenTheCatalogIsMissing(t *testing.T) {
+	cat := consentCatalog()
+	cr := newRequest("ada")
+	cr.Spec.Consent = consentRecord(cat, false)
+	h := newHarness(t, cr, nil) // consent versions turned off again
+	h.hs.Force(hsForm, 0)
+	h.reconcile()
+	if c := h.get().GetCondition(accessrequestv1alpha1.TypeCRMSynced); h.hs.Calls(hsForm) != 0 || !strings.Contains(c.Message, "not configured") {
+		t.Fatalf("calls %d cond %+v", h.hs.Calls(hsForm), c)
+	}
+}
+
+func TestFilingCopiesTheRecordUnchanged(t *testing.T) {
+	h := newSubHarness(t)
+	sub, _ := h.sub()
+	cat := consentCatalog()
+	sub.Spec.ConsentNewsletter = true
+	sub.Spec.Consent = consentRecord(cat, true)
+	if err := h.kube.Update(context.Background(), sub); err != nil {
+		t.Fatal(err)
+	}
+	token := h.emailed()
+	if got := h.submit(token, "ada"); got != accessrequestv1alpha1.ResultFiled {
+		t.Fatalf("submit: %s", got)
+	}
+	ar, ok := h.request()
+	same := func(a, b *accessrequestv1alpha1.ConsentRecord) bool {
+		return a != nil && b != nil && a.Version == b.Version && a.SHA256 == b.SHA256 && a.At.Equal(&b.At)
+	}
+	if !ok || ar.Spec.Consent == nil || !same(&ar.Spec.Consent.Processing, &sub.Spec.Consent.Processing) ||
+		!same(ar.Spec.Consent.Newsletter, sub.Spec.Consent.Newsletter) {
+		t.Fatalf("%+v", ar.Spec.Consent)
+	}
+}

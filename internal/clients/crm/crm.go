@@ -30,6 +30,17 @@ type Request struct {
 	Email, FirstName, LastName, Company, Country, Phone string
 	Username, UseCase                                   string
 	ConsentProcessing, ConsentNewsletter                bool
+	// ProcessingConsentText and NewsletterConsentText are the texts the requester consented to (the
+	// catalog's text for the version the request records). Empty for a request filed before consent
+	// versions: the provider then sends its own configured text.
+	ProcessingConsentText, NewsletterConsentText string
+	// ProcessingKind is what the first tick meant ("notice" or "consent"), from the request's
+	// record; empty for a request without one (the tick is then taken as the consent it has always
+	// been called).
+	ProcessingKind string
+	// NewsletterConsentVersion is the id of the newsletter text consented to; empty when there is no
+	// newsletter consent or no record.
+	NewsletterConsentVersion string
 	// InboundContactID is the CRM-side contact the request came from, when it came from the CRM
 	// (spec.hubspotContactId, written by the CRM's inbound adapter); empty for a portal request.
 	InboundContactID string

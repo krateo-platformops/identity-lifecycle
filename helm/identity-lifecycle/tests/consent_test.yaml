@@ -1,0 +1,421 @@
+# accessRequest.consent: versioned consent texts. Off by default: nothing renders and the pods are as
+# before. On, one ConfigMap holds the catalog, both pods mount it and roll on a change.
+# The texts here are EXAMPLES for tests, not consent wording.
+suite: accessRequest consent versions
+templates:
+  - templates/consent.yaml
+  - templates/deployment.yaml
+  - templates/intake.yaml
+release:
+  name: il
+  namespace: krateo-system
+set:
+  groupMemberships:
+    kog:
+      configurationRef:
+        name: keycloak-admin
+        namespace: krateo-system
+  accessRequest:
+    enabled: true
+    authn:
+      url: http://authn-internal.krateo-system.svc:8090
+      usernameCheckCRDVerified: true
+    keycloak:
+      url: https://kc.example.com
+      realm: krateo
+      issuer: https://kc.example.com/realms/krateo
+      clientId: il
+      clientSecretRef:
+        name: kc
+        key: secret
+    confirmation:
+      linkBaseUrl: https://cmp.example.com/request-access/confirm
+    smtp:
+      mailbox: noreply@example.invalid
+      host: smtp.example.com
+      clientId: app
+      token:
+        url: https://idp.example.com/oauth2/token
+        scope: smtp.send
+    intake:
+      enabled: true
+      trustedProxies:
+        - 10.0.0.0/8
+    consent:
+      enabled: true
+      defaultLanguage: en
+      processing:
+        kind: consent
+        current: "2026-12"
+        versions:
+          - name: "2026-06"
+            texts:
+              - language: en
+                text: "EXAMPLE old processing text"
+          - name: "2026-12"
+            texts:
+              - language: en
+                text: "EXAMPLE processing text"
+              - language: it
+                text: "ESEMPIO testo trattamento"
+tests:
+  - it: renders the catalog in a ConfigMap, old versions included
+    template: templates/consent.yaml
+    asserts:
+      - isKind:
+          of: ConfigMap
+      - equal:
+          path: metadata.name
+          value: identity-lifecycle-consent
+      - matchRegex:
+          path: data["catalog.json"]
+          pattern: '"current":"2026-12"'
+      - matchRegex:
+          path: data["catalog.json"]
+          pattern: 'EXAMPLE old processing text'
+      - matchRegex:
+          path: data["catalog.json"]
+          pattern: '"defaultLanguage":"en"'
+
+  - it: off (the default), nothing renders and the pods carry nothing of it
+    set:
+      accessRequest.consent.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: templates/consent.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_AR_CONSENT_FILE
+          any: true
+        template: templates/deployment.yaml
+      - notExists:
+          path: spec.template.metadata.annotations
+        template: templates/deployment.yaml
+      - notExists:
+          path: spec.template.metadata.annotations
+        template: templates/intake.yaml
+        documentSelector:
+          path: kind
+          value: Deployment
+
+  - it: the controller reads the catalog from the mounted file and rolls with it
+    template: templates/deployment.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_AR_CONSENT_FILE
+            value: /etc/identity-lifecycle/consent/catalog.json
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: consent
+            mountPath: /etc/identity-lifecycle/consent
+            readOnly: true
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: consent
+            configMap:
+              name: identity-lifecycle-consent
+      - exists:
+          path: spec.template.metadata.annotations["checksum/consent"]
+
+  - it: the intake reads the same catalog and rolls with it
+    template: templates/intake.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_INTAKE_CONSENT_FILE
+            value: /etc/identity-lifecycle/consent/catalog.json
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: consent
+            configMap:
+              name: identity-lifecycle-consent
+      - exists:
+          path: spec.template.metadata.annotations["checksum/consent"]
+
+  - it: a new text changes the checksum of both pods
+    template: templates/deployment.yaml
+    set:
+      accessRequest.consent.processing.versions:
+        - name: "2026-12"
+          texts:
+            - language: en
+              text: "EXAMPLE processing text, a new version instead"
+    asserts:
+      - notEqual:
+          path: spec.template.metadata.annotations["checksum/consent"]
+          value: ""
+
+  - it: the intake keeps its HubSpot signing volume beside the consent one
+    template: templates/intake.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    set:
+      accessRequest.intake.publicBaseUrl: https://cmp.example.com
+      accessRequest.intake.hubspotWebhook.enabled: true
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: consent
+            configMap:
+              name: identity-lifecycle-consent
+      - exists:
+          path: spec.template.spec.volumes[?(@.name == 'hubspot-signing')]
+
+  - it: refuses a current version that is not listed
+    template: templates/consent.yaml
+    set:
+      accessRequest.consent.processing.current: "2030-01"
+    asserts:
+      - failedTemplate:
+          errorPattern: 'current "2030-01" is not in accessRequest.consent.processing.versions'
+
+  - it: refuses no processing version
+    template: templates/consent.yaml
+    set:
+      accessRequest.consent.processing.current: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: 'accessRequest.consent.processing.current is required'
+
+  - it: refuses an offered version without a text in the default language
+    template: templates/consent.yaml
+    set:
+      accessRequest.consent.defaultLanguage: de
+    asserts:
+      - failedTemplate:
+          errorPattern: 'has no text in accessRequest.consent.defaultLanguage \(de\)'
+
+  - it: refuses a version listed twice
+    template: templates/consent.yaml
+    set:
+      accessRequest.consent.processing.versions:
+        - name: "2026-12"
+          texts:
+            - language: en
+              text: "EXAMPLE one"
+        - name: "2026-12"
+          texts:
+            - language: en
+              text: "EXAMPLE two"
+    asserts:
+      - failedTemplate:
+          errorPattern: 'version "2026-12" is listed twice'
+
+  - it: refuses two texts in one language
+    template: templates/consent.yaml
+    set:
+      accessRequest.consent.processing.versions:
+        - name: "2026-12"
+          texts:
+            - language: en
+              text: "EXAMPLE one"
+            - language: en
+              text: "EXAMPLE two"
+    asserts:
+      - failedTemplate:
+          errorPattern: 'two texts in "en"'
+
+  - it: a pin that matches is accepted, one that does not is refused
+    template: templates/consent.yaml
+    set:
+      accessRequest.consent.processing.versions:
+        - name: "2026-12"
+          texts:
+            - language: en
+              text: abc
+              sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+    asserts:
+      - notFailedTemplate: {}
+  - it: a pin that no longer matches the text is refused
+    template: templates/consent.yaml
+    set:
+      accessRequest.consent.processing.versions:
+        - name: "2026-12"
+          texts:
+            - language: en
+              text: abd
+              sha256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+    asserts:
+      - failedTemplate:
+          errorPattern: 'no longer hashes to its sha256 pin'
+
+  - it: refuses a newsletter version that nothing receives
+    template: templates/consent.yaml
+    set:
+      accessRequest.consent.newsletter:
+        current: "2026-12"
+        versions:
+          - name: "2026-12"
+            texts:
+              - language: en
+                text: "EXAMPLE newsletter text"
+    asserts:
+      - failedTemplate:
+          errorPattern: 'nothing receives a newsletter consent'
+
+  - it: offers the newsletter when the CRM takes it
+    template: templates/consent.yaml
+    set:
+      accessRequest.consent.newsletter:
+        current: "2026-12"
+        versions:
+          - name: "2026-12"
+            texts:
+              - language: en
+                text: "EXAMPLE newsletter text"
+      accessRequest.retention.afterDecision: 720h
+      accessRequest.crm:
+        enabled: true
+        provider: hubspot
+        hubspot:
+          portalId: "123"
+          formGuid: form-1
+          formsUrl: https://forms.example.com
+          newsletterSubscriptionTypeId: 7
+      extraEnv:
+        - name: OTEL_ENABLED
+          value: "true"
+        - name: OTEL_EXPORTER_OTLP_ENDPOINT
+          value: http://otel:4318
+    asserts:
+      - matchRegex:
+          path: data["catalog.json"]
+          pattern: 'EXAMPLE newsletter text'
+
+  - it: a newsletter type id of 0 is not a receiver
+    template: templates/consent.yaml
+    set:
+      accessRequest.consent.newsletter:
+        current: "2026-12"
+        versions:
+          - name: "2026-12"
+            texts:
+              - language: en
+                text: "EXAMPLE newsletter text"
+      accessRequest.retention.afterDecision: 720h
+      accessRequest.crm:
+        enabled: true
+        provider: hubspot
+        hubspot:
+          portalId: "123"
+          formGuid: form-1
+          formsUrl: https://forms.example.com
+      extraEnv:
+        - name: OTEL_ENABLED
+          value: "true"
+        - name: OTEL_EXPORTER_OTLP_ENDPOINT
+          value: http://otel:4318
+    asserts:
+      - failedTemplate:
+          errorPattern: 'nothing receives a newsletter consent'
+
+  - it: the schema refuses a language that is not a lower case code
+    template: templates/consent.yaml
+    set:
+      accessRequest.consent.processing.versions:
+        - name: "2026-12"
+          texts:
+            - language: EN
+              text: "EXAMPLE one"
+    asserts:
+      - failedTemplate:
+          errorPattern: 'language'
+
+  - it: the schema refuses a version name with a slash (it would break the id)
+    template: templates/consent.yaml
+    set:
+      accessRequest.consent.processing.versions:
+        - name: "2026/12"
+          texts:
+            - language: en
+              text: "EXAMPLE one"
+    asserts:
+      - failedTemplate:
+          errorPattern: 'name'
+
+  - it: the schema refuses a key it does not know
+    template: templates/consent.yaml
+    set:
+      accessRequest.consent.surprise: true
+    asserts:
+      - failedTemplate:
+          errorPattern: 'surprise'
+
+  - it: refuses no kind
+    template: templates/consent.yaml
+    set:
+      accessRequest.consent.processing.kind: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: 'accessRequest.consent.processing.kind is required'
+
+  - it: the schema refuses a kind it does not know
+    template: templates/consent.yaml
+    set:
+      accessRequest.consent.processing.kind: agreement
+    asserts:
+      - failedTemplate:
+          errorPattern: 'kind'
+
+  - it: a notice is accepted, and its kind reaches the catalog
+    template: templates/consent.yaml
+    set:
+      accessRequest.consent.processing.kind: notice
+    asserts:
+      - matchRegex:
+          path: data["catalog.json"]
+          pattern: '"kind":"notice"'
+
+  - it: refuses a text that ends with a line break (a YAML | block), and one that begins with a space
+    template: templates/consent.yaml
+    set:
+      accessRequest.consent.processing.versions:
+        - name: "2026-12"
+          texts:
+            - language: en
+              text: "EXAMPLE text\n"
+    asserts:
+      - failedTemplate:
+          errorPattern: 'begins or ends with white space'
+
+  - it: refuses a text that begins with a space
+    template: templates/consent.yaml
+    set:
+      accessRequest.consent.processing.versions:
+        - name: "2026-12"
+          texts:
+            - language: en
+              text: " EXAMPLE text"
+    asserts:
+      - failedTemplate:
+          errorPattern: 'begins or ends with white space'
+
+  # Line breaks, accented letters, apostrophes and the characters a JSON encoder escapes go into
+  # the ConfigMap as JSON (helm's toJson writes < > & as \u003c \u003e \u0026 and the apostrophe
+  # stays as it is); read back, the text is the one written, so its fingerprint is the same. The Go suite
+  # checks the same chain from the ConfigMap's JSON to the stored fingerprint.
+  - it: a text with accents, apostrophes, line breaks and < > & is kept through the ConfigMap
+    template: templates/consent.yaml
+    set:
+      accessRequest.consent.processing.versions:
+        - name: "2026-12"
+          texts:
+            - language: en
+              text: "Sì, ho letto l'esempio <b>&</b>.\n\nSecondo paragrafo."
+    asserts:
+      - matchRegex:
+          path: data["catalog.json"]
+          pattern: 'Sì, ho letto l.esempio \\u003cb\\u003e\\u0026\\u003c/b\\u003e\.\\n\\nSecondo paragrafo'

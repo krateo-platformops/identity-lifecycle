@@ -663,6 +663,10 @@ uexpect "$(repnmails $E_PEND)" 1 "repeatNotice enabled: ONE notice mail arrived 
 uexpect "$(conf_counts $E_PEND)" "$CONF_ONE" "and it is not another confirmation mail (in either wording)"
 [ -n "$(ar "$R_PEND" '{.metadata.annotations.access\.krateo\.io/repeat-notice-at}')" ] && upass "the rate-limit annotation repeat-notice-at was written" || ufail "no repeat-notice-at annotation"
 
+# Consent versions on the upgraded cluster, and the way back to $UPGRADE_FROM (hack/e2e-consent.sh).
+CONSENT_VALUES=(-f "$W/values.yaml" -f "$W/adopt-values.yaml" -f "$W/crm-off.yaml" -f "$W/repeat-notice-true.yaml")
+. "$ROOT/hack/e2e-consent.sh"
+
 step "U9. summary"
 usummary
 exit $?

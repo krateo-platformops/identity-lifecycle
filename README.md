@@ -939,6 +939,69 @@ just-installed CRD can take the controller's full resync period. It is counted a
 krateo-access-requests get resourcequota -o yaml` shows a `status.used` entry for every counted
 resource once it has.
 
+### Consent texts and their versions (`accessRequest.consent`)
+
+Off by default: with it off, nothing here exists and the form, the config route and the CRM copy are as before.
+
+A consent can later be shown to have been given **to a given text** only if the request records which text. With
+`accessRequest.consent.enabled`, the texts live in one place, the values, and a request records, unchangeably, the
+**version id** of the text the requester was shown, the **SHA-256** of that text and the **time** the intake accepted
+the form, for each of the two ticks (the text shown and confirmed before the request is processed; the newsletter).
+
+- **What the first tick means (`processing.kind`).** Required, no default, when the feature is on: `notice` (the person confirms
+  having read the text) or `consent` (the person gives a consent). The kind is stored with the record, so it stays clear later what the
+  tick meant. The field `consentProcessing` keeps its name; its meaning follows the kind. The newsletter tick is always a consent.
+  The kind is not in the config answer. `crm.enabled` together with kind `notice` is refused by the render (what a CRM copy may say
+  for a text that was only read has not been measured), and the HubSpot provider refuses to copy such a request as a consent.
+- **The sentence at the tick.** The text from `/config` is the sentence shown AT the tick, so that what is ticked is what is stored. A
+  form built by somebody else shows exactly that sentence at the tick (no addresses in it: the form has its own link to the notice).
+
+- **Versions.** A version has a name (`2026-12`: the month it is published, `2026-12.1` for a second one in the same month) and one
+  text per language. The id of one text is `<name>/<language>`, for example `2026-12/it`. A new text is a new version, for every
+  language. Only the purpose's `current` version is **offered**; every older one stays listed, because a request or a CRM
+  copy made under it refers to it. A text that is offered is never edited: add a new version. Pin it with `sha256` and the render
+  fails if the text stops hashing to it. Until the first real request a text may still be corrected under the same name; after that
+  every change is a new version. The chart cannot know whether a request or a CRM contact still uses a version: keep it
+  as long as one may. A text is plain text; the service never interprets it (no HTML, no links), so the form shows its own link
+  to the privacy page. The text is never trimmed or normalised, in the config answer or before the fingerprint (an empty line is a
+  paragraph, a single line break a line break), and the render refuses one that begins or ends with white space. In a YAML block write
+  `|-` (no line break at the end); `|` adds one.
+- **Languages.** Every offered version has a text in `defaultLanguage` (the render refuses otherwise). The form shows the person's language
+  when the version has it, else `defaultLanguage`, and sends back the id of the text it **really** showed.
+- **The form** reads the offered texts from `GET /request-access/api/v1/config` (key `consent`: `defaultLanguage`, and per purpose
+  `current` and `texts` of the current version; the `newsletter` key is absent when it is not offered) and sends
+  `processingConsentVersion` with the request, and `newsletterConsentVersion` when `consentNewsletter` is true. The HubSpot webhook takes the
+  same two ids as the keys `consent_processing_version` and `consent_newsletter_version`.
+- **Refusals** are `409` with `{"error": <a sentence>, "code": ..., "fields": [...]}` and nothing is filed:
+  `"code":"ConsentTextChanged"` (`"error":"the consent text has changed, please read it again"`) when a version is missing, unknown or not
+  the one offered now, with `fields` naming every one that does not fit (`processingConsentVersion`, `newsletterConsentVersion`), and
+  `"code":"ConsentNotOffered"` (`"error":"this consent is not offered"`, `fields: ["consentNewsletter"]`) when `consentNewsletter` is true but
+  the newsletter is not offered. An invalid entry is answered first, with today's `400` and no `code`; then ConsentTextChanged, then
+  ConsentNotOffered; never two codes. A form that names a version
+  while the feature is off is refused like any unknown key (`400`). Only on the HubSpot webhook, a newsletter consent that is not offered
+  is recorded as `consentNewsletter: false` (nobody can read a refusal there) and the intake logs "newsletter consent not offered here".
+- **The newsletter** is offered only when `newsletter.current` is set **and** something receives it: `crm.enabled` and, for hubspot, a
+  `newsletterSubscriptionTypeId`. The render refuses a current newsletter version that nothing receives. The service decides, not the form.
+- **What is stored:** `spec.consent.processing` and `spec.consent.newsletter` (`version`, `sha256`, `at`, and `kind` on the processing one) on the submission and, copied by
+  the controller, on the request. The submission is immutable, and the request's rule "only `spec.decision` may change" covers `consent`:
+  a decider cannot add, change or remove it. What this does **not** stop: a cluster administrator who edits the CRD or deletes and
+  recreates an object; the SHA-256 and the kept texts are what shows a later change of a text. The audit record "access request filed"
+  does not carry the version (the audit schema has no field for it).
+- **Requests that exist already** have no `spec.consent` (their two booleans are all there is); they stay decidable and are cleaned up as
+  before. A request filed after the feature is turned on from a submission that was filed before it has none either.
+- **Rollout.** Deploy the form that reads `consent` from the config route first, and turn the feature on second: an older form sends no
+  version and is refused. To go back, turn it off first and let the submissions in flight end (at most `confirmation.ttl`); a controller
+  that does not know the field (a release before this one) does not copy it into the requests it files, so a submission filed with a record
+  and filed by that controller would lose it. Keep the CRDs of this release while you do.
+- **The CRM copy** sends the text the request recorded (verified against its SHA-256; a text that is gone or no longer matches holds the copy,
+  with a Warning and `CRMSynced=False`, and never sends another text under the recorded version). `accessRequest.crm.hubspot.processingConsentText` and
+  `newsletterConsentText` keep working: they are the text of a request that recorded none (filed before). Both set, each applies to its own
+  requests, and the render no longer requires `processingConsentText` with the feature on (a request without a record and without the setting
+  is held, and the condition says so). With `crm.hubspot.newsletterConsentVersionProperty` the outcome update writes the id of the newsletter
+  text on the contact, which outlives the request; a cleanup that keeps the contact because of its subscription leaves it, any other kept
+  contact has it cleared. The version of the processing consent is not sent to the CRM.
+- **The texts are not ours to word.** The example in `values.yaml` is a placeholder.
+
 ### One request per email address
 
 An email address has **one** request for as long as that request exists, whatever its phase.

@@ -1,0 +1,150 @@
+package hubspot
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm"
+)
+
+const versionProp = "newsletter_consent_version"
+
+func TestOutcomeWritesTheNewsletterVersionOnlyWhenConfigured(t *testing.T) {
+	for name, tc := range map[string]struct {
+		cfg     Config
+		version string
+		want    bool
+	}{
+		"configured and consented": {Config{NewsletterConsentVersionProperty: versionProp}, "2026-12/en", true},
+		"property not configured":  {Config{}, "2026-12/en", false},
+		"no newsletter consent":    {Config{NewsletterConsentVersionProperty: versionProp}, "", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := &fake{}
+			p := NewProviderOn(f, tc.cfg, tokenFile(t, "tok"))
+			if _, err := p.RecordOutcome(context.Background(), crm.Request{Email: "a@example.invalid", NewsletterConsentVersion: tc.version}, crm.Outcome{Access: crm.AccessApproved}); err != nil {
+				t.Fatal(err)
+			}
+			v, ok := f.updated[versionProp]
+			if ok != tc.want || (ok && v != "2026-12/en") {
+				t.Fatalf("props %v", f.updated)
+			}
+		})
+	}
+}
+
+func TestCleanupKeepsTheVersionOnlyForASubscriptionTheCopyCreated(t *testing.T) {
+	copied := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	after, before := &Contact{ID: "42", CreatedAt: copied.Add(time.Second)}, &Contact{ID: "42", CreatedAt: copied.Add(-time.Hour)}
+	portal := crm.Origin{Portal: true, CopiedAt: &copied}
+	cfg := Config{NewsletterSubscriptionTypeID: 7, NewsletterConsentVersionProperty: versionProp}
+
+	f := &fake{contact: after, subscribed: true}
+	if res, err := NewProviderOn(f, cfg, tokenFile(t, "tok")).Cleanup(context.Background(), crm.Request{}, portal); err != nil || res != crm.ResultCleared {
+		t.Fatalf("%q %v", res, err)
+	}
+	if _, cleared := f.updated[versionProp]; cleared || len(f.updated) != len(ClearedProperties) {
+		t.Fatalf("a contact kept for its subscription must keep the proof: %v", f.updated)
+	}
+
+	f = &fake{contact: before, subscribed: true}
+	if res, err := NewProviderOn(f, cfg, tokenFile(t, "tok")).Cleanup(context.Background(), crm.Request{}, portal); err != nil || res != crm.ResultCleared {
+		t.Fatalf("%q %v", res, err)
+	}
+	if v, cleared := f.updated[versionProp]; !cleared || v != "" {
+		t.Fatalf("every other kept contact has it cleared: %v", f.updated)
+	}
+}
+
+func submissionBody(t *testing.T, cfg Config, s Submission) (map[string]any, error) {
+	t.Helper()
+	b, err := New(cfg).SubmissionBody(s, time.UnixMilli(1700000000000))
+	if err != nil {
+		return nil, err
+	}
+	var m map[string]any
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatal(err)
+	}
+	return m, nil
+}
+
+func consentOf(m map[string]any) map[string]any {
+	return m["legalConsentOptions"].(map[string]any)["consent"].(map[string]any)
+}
+
+func TestSubmissionCarriesTheRecordedTexts(t *testing.T) {
+	cfg := Config{PortalID: "1", FormGUID: "g", ProcessingConsentText: "legacy processing", NewsletterSubscriptionTypeID: 7, NewsletterConsentText: "legacy news"}
+	m, err := submissionBody(t, cfg, Submission{ConsentProcessing: true, ConsentNewsletter: true,
+		ProcessingConsentText: "EXAMPLE recorded processing", NewsletterConsentText: "EXAMPLE recorded news"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := consentOf(m)
+	comm := c["communications"].([]any)[0].(map[string]any)
+	if c["text"] != "EXAMPLE recorded processing" || comm["text"] != "EXAMPLE recorded news" || comm["value"] != true {
+		t.Fatalf("%v", c)
+	}
+	// A request filed before consent versions: the configured texts.
+	m, err = submissionBody(t, cfg, Submission{ConsentProcessing: true, ConsentNewsletter: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c = consentOf(m)
+	if c["text"] != "legacy processing" || c["communications"].([]any)[0].(map[string]any)["text"] != "legacy news" {
+		t.Fatalf("%v", c)
+	}
+}
+
+func TestSubmissionWithoutAnyProcessingTextIsNotSent(t *testing.T) {
+	_, err := submissionBody(t, Config{PortalID: "1", FormGUID: "g"}, Submission{ConsentProcessing: true})
+	if err == nil || !strings.Contains(err.Error(), "no processing consent text") {
+		t.Fatalf("%v", err)
+	}
+}
+
+func TestDeclinedNewsletterWithoutATextIsNotSent(t *testing.T) {
+	cfg := Config{PortalID: "1", FormGUID: "g", NewsletterSubscriptionTypeID: 7}
+	m, err := submissionBody(t, cfg, Submission{ConsentProcessing: true, ProcessingConsentText: "EXAMPLE"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := consentOf(m)["communications"]; ok {
+		t.Fatalf("an empty text was sent for a declined consent: %v", consentOf(m))
+	}
+}
+
+func TestFromEnvNeedsNoProcessingTextWithConsentVersions(t *testing.T) {
+	vals := map[string]string{"P_CONSENT_FILE": "/etc/consent/catalog.json", "P_CRM_HUBSPOT_NEWSLETTER_CONSENT_VERSION_PROPERTY": versionProp}
+	e := crm.Env{Prefix: "P_",
+		String: func(k, d string) string {
+			if v, ok := vals[k]; ok {
+				return v
+			}
+			return d
+		},
+		Int: func(string, int) int { return 0 }}
+	_, missing := FromEnv(e)
+	if strings.Contains(strings.Join(missing, ","), "PROCESSING_CONSENT_TEXT") || len(missing) != 4 {
+		t.Fatalf("missing %v", missing)
+	}
+	p, _ := FromEnv(e)
+	if p.(*Provider).cfg.NewsletterConsentVersionProperty != versionProp {
+		t.Fatal("the property is not read")
+	}
+}
+
+// A first tick that was a notice is not copied as a consent to process.
+func TestNoticeIsNotCopiedAsConsent(t *testing.T) {
+	c := New(Config{ProcessingConsentText: "EXAMPLE"})
+	if _, err := c.SubmissionBody(Submission{Email: "a@example.com", ConsentProcessing: true, ProcessingKind: "notice"}, time.Now()); err == nil {
+		t.Fatal("a notice was copied as a consent")
+	}
+	body, err := c.SubmissionBody(Submission{Email: "a@example.com", ConsentProcessing: true, ProcessingKind: "consent"}, time.Now())
+	if err != nil || !strings.Contains(string(body), `"consentToProcess":true`) {
+		t.Fatalf("%v %s", err, body)
+	}
+}
