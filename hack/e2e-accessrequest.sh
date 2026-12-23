@@ -200,9 +200,9 @@ pf mail svc/mailpit 18025 8025
 MP=http://localhost:18025
 waitFor 30 curl -sf -o /dev/null "$MP/api/v1/info" || { fail "mailpit port-forward"; exit 1; }
 mails() { curl -sf "$MP/api/v1/search?query=to:%22$1%22" | jq -r '.messages_count // 0'; }
-# Exactly one wording per phase (matched as a pattern): this tree's mail says "account request". The upgrade arm files its fixtures on
-# the released release, whose mail still says "access request", and switches to the new wording once this tree is installed, so a mail
-# with the old words after the upgrade is not counted as a confirmation.
+# Exactly one wording per phase (matched as a pattern): this tree's mail says "account request", and so does every release from 0.21.0 on.
+# The upgrade arm files its fixtures on the released release; one before 0.21.0 still says "access request", and the arm switches to the new
+# wording once this tree is installed, so a mail with the old words after the upgrade is not counted as a confirmation.
 CONFIRM_SUBJECT_OLD="^Confirm your Krateo access request\$"
 CONFIRM_SUBJECT_NEW="^Confirm your Krateo account request\$"
 CONFIRM_SUBJECT="$CONFIRM_SUBJECT_NEW"
@@ -862,7 +862,11 @@ confirm_by_email() { # confirm_by_email <email> <username>: the page checks the 
 file() { file_unconfirmed "$1" "$2"; confirm_by_email "$1" "$2"; }
 
 if [ -n "${UPGRADE_FROM:-}" ]; then
-  CONFIRM_SUBJECT="$CONFIRM_SUBJECT_OLD" # until the arm has installed this tree
+  # until the arm has installed this tree: the wording of the release it starts from. CONF_ONE: one confirmation, as conf_counts prints it (old/new).
+  case "$UPGRADE_FROM" in
+    0.[0-9].* | 0.1[0-9].* | 0.20.*) CONFIRM_SUBJECT="$CONFIRM_SUBJECT_OLD"; CONF_ONE=1/0;;
+    *) CONF_ONE=0/1;;
+  esac
   . "$ROOT/hack/e2e-upgrade-arm.sh"
   exit $?
 fi
