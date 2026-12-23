@@ -1138,7 +1138,14 @@ the controller asks the provider to clean up the copy. HubSpot's cleanup:
   never erased. A contact archived earlier (the setting was changed later) is not touched again: the cleanup of a request
   already done is not repeated, and a restored contact stays as it is. The private app needs the permission to delete contacts
   permanently (`crm.objects.contacts.write`; whether the user behind the key also needs an account permission is not
-  documented);
+  documented). According to HubSpot's knowledge base (["Understand restorable and permanent contact deletions"](https://knowledge.hubspot.com/privacy-and-consent/understand-restorable-and-permanent-contact-deletions)
+  and ["Perform a permanent delete in HubSpot"](https://knowledge.hubspot.com/privacy-and-consent/how-do-i-perform-a-gdpr-delete-in-hubspot)):
+  a restorable delete moves a contact to the recycle bin for up to 90 days; a permanent delete cannot be restored and may take up
+  to 30 days to complete; a permanently deleted address is blocked from being added through the HubSpot UI or an import and can come
+  back only through a form submission, an email to a team inbox or an API request, as a new contact without the old history; and
+  a contact still in the recycle bin is made permanent by restoring it first in the UI. Whether the API's permanent delete accepts
+  the id of a contact in the recycle bin is not documented and is measured by `hack/hubspot-live`: if HubSpot refuses it, the
+  request is held with the warning and retried, never recorded as erased;
 - **any other contact is never archived or erased**: one that existed before the submission (an existing lead or customer whose address
   the form merged into), one subscribed to the newsletter, one whose creation cannot be shown (no submitted form, an
   unreadable `createdate`). Its `krateo_demo_*` properties (`krateo_demo_access`, `_decided_at`, `_username`, `_use_case`),
