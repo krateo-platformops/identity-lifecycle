@@ -612,6 +612,9 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 	if known && e.inWindow(cr) {
 		known = false // a sign-in that was in progress may still finish: no answer from inside the window is settled
 	}
+	if end, ok := windowEnd(cr); known && ok && e.endOn() && cr.Status.PlatformUsernamesDeterminedAt != nil && cr.Status.PlatformUsernamesDeterminedAt.Time.Before(end) {
+		known = false // the names were settled inside the window: asked once more after it
+	}
 	if known && !disabled {
 		known = false // the account is enabled again
 	}

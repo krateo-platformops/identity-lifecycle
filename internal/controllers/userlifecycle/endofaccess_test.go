@@ -1627,3 +1627,103 @@ func TestFinalReadOnlyWhenBecomingTrue(t *testing.T) {
 		t.Fatal("still True with a binding back")
 	}
 }
+
+// namesFx is an end-of-access fixture whose names are asked of authn; the person has the account's id and issuer, and the username is
+// already in the platform's form.
+func namesFx(t *testing.T, names *fakeNames) *endFx {
+	t.Helper()
+	x := newEndFx(t, fullEnd(), func(cr *userlifecyclev1alpha1.UserLifecycle) {
+		cr.Status.DeactivatedAt, cr.Status.AccountDisabledSeenAt = nil, nil
+	})
+	x.e.gw = &accountGateway{scriptGateway: x.e.gw.(*scriptGateway), acc: idp.Account{Found: true, ID: "id-1", Issuer: testIssuer}}
+	x.e.names, x.e.answers = names, &nameAnswers{}
+	return x
+}
+
+func (x *endFx) clockPass(t *testing.T, d time.Duration) {
+	t.Helper()
+	x.clk.Advance(d)
+	x.pass(t)
+}
+
+// Inside the window a kept answer is used for 30 seconds only: a claim that appears at 42 seconds is found within the next minute, the
+// mark is set and the bindings go, and True waits for the window to end.
+func TestALateSignInIsSeenInsideTheWindow(t *testing.T) {
+	names := &fakeNames{answers: map[string]authn.Verdict{}}
+	x := namesFx(t, names)
+	x.passes(t, 2)
+	names.answers[at.Affected] = claimedBy(authn.ClaimedByYou) // the sign-in finishes
+	x.clockPass(t, 42*time.Second)
+	x.makeBinding(t, "owned") // what it writes
+	x.clockPass(t, 20*time.Second)
+	x.passes(t, 2)
+	if !x.marked(t, "owned") {
+		t.Fatal("the late sign-in's name was not found: no mark")
+	}
+	if x.hasBinding(t, "owned", "generated") {
+		t.Fatal("the binding the sign-in wrote was not deleted")
+	}
+	if s, _ := x.cond(t); s == "True" {
+		t.Fatal("True inside the window")
+	}
+	x.clk.Advance(11 * time.Minute)
+	x.passes(t, 3)
+	x.wantCond(t, "True", "NothingLeft")
+}
+
+// A claim that appears at 9 minutes 50 seconds is found after the window: an answer from before its end is not used then.
+func TestAnAnswerFromInsideTheWindowIsNotUsedAfterIt(t *testing.T) {
+	names := &fakeNames{answers: map[string]authn.Verdict{}}
+	x := namesFx(t, names)
+	x.passes(t, 2)
+	for i := 0; i < 19; i++ { // 19 x 30 s = 9 minutes 30 s
+		x.clockPass(t, 30*time.Second)
+	}
+	names.answers[at.Affected] = claimedBy(authn.ClaimedByYou)
+	x.clockPass(t, 20*time.Second) // 9:50, an answer is kept until 10:20 at most
+	if s, _ := x.cond(t); s == "True" {
+		t.Fatal("True inside the window")
+	}
+	x.clockPass(t, 15*time.Second) // 10:05: after the window, an answer from before 10:00 is not used
+	x.clockPass(t, 5*time.Second)
+	x.passes(t, 2)
+	if !x.marked(t, "owned") {
+		t.Fatal("the claim that appeared before the window ended was not found after it")
+	}
+}
+
+// Questions inside a full window: at most two per name and minute at a pass every twenty seconds.
+func TestQuestionsInsideTheWindowAreLimited(t *testing.T) {
+	names := &fakeNames{answers: map[string]authn.Verdict{}}
+	x := namesFx(t, names)
+	x.passes(t, 2)
+	for i := 0; i < 30; i++ { // 10 minutes
+		x.clockPass(t, 20*time.Second)
+	}
+	if n := len(names.asked); n > 2*10+2 {
+		t.Fatalf("%d questions in a window of ten minutes: %v", n, names.asked)
+	}
+	if len(names.asked) < 10 {
+		t.Fatalf("only %d questions: the answer was kept for the whole window", len(names.asked))
+	}
+}
+
+// An error of authn inside the window is never True, and the question is asked again.
+func TestAuthnErrorInsideTheWindowIsNeverTrue(t *testing.T) {
+	names := &fakeNames{err: errors.New("503")}
+	x := namesFx(t, names)
+	x.passes(t, 2)
+	for i := 0; i < 4; i++ {
+		x.clockPass(t, 20*time.Second)
+		if s, _ := x.cond(t); s == "True" {
+			t.Fatal("True with authn not answering")
+		}
+	}
+	if len(names.asked) < 3 {
+		t.Fatalf("authn was asked %d times", len(names.asked))
+	}
+	names.err = nil
+	x.clk.Advance(11 * time.Minute)
+	x.passes(t, 3)
+	x.wantCond(t, "True", "NothingLeft")
+}

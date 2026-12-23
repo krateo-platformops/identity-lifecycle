@@ -59,6 +59,11 @@ const namesAskedFor = 30 * 24 * time.Hour
 // answersKept is how long an answer of authn is used while a deactivation is not finished, for the same reason. An error is no answer.
 const answersKept = time.Hour
 
+// windowAnswerKept is how long an answer is used inside the window after the account was disabled (signInWindow): a sign-in that was in
+// progress can still finish and give the person a name, so the question is asked again, but not at every pass: authn writes a record
+// for each question, so the same question is put about every second pass.
+const windowAnswerKept = 30 * time.Second
+
 // nameAnswers are authn's answers of the last hour, per UserLifecycle; they are gone after a restart. A nil *nameAnswers remembers nothing.
 type nameAnswers struct {
 	mu sync.Mutex
@@ -78,13 +83,18 @@ type nameAnswer struct {
 }
 
 func (a *nameAnswers) get(uid types.UID, q nameQuestion, now time.Time) (authn.Verdict, bool) {
+	return a.getWithin(uid, q, now, answersKept, time.Time{})
+}
+
+// getWithin is get for an answer that is used for `kept` at most, and not at all when it was given before notBefore (zero: any time).
+func (a *nameAnswers) getWithin(uid types.UID, q nameQuestion, now time.Time, kept time.Duration, notBefore time.Time) (authn.Verdict, bool) {
 	if a == nil {
 		return authn.Verdict{}, false
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	got, ok := a.of[uid][q]
-	if !ok || now.Sub(got.at) >= answersKept {
+	if !ok || now.Sub(got.at) >= kept || got.at.Before(notBefore) {
 		return authn.Verdict{}, false
 	}
 	return got.verdict, true
@@ -127,7 +137,17 @@ func (e *external) askAuthn(ctx context.Context, cr *userlifecyclev1alpha1.UserL
 	if claimant != nil {
 		q.claimant = *claimant
 	}
-	if v, ok := e.answers.get(cr.UID, q, e.clock()); ok {
+	now, kept, notBefore := e.clock(), answersKept, time.Time{}
+	if e.endOn() {
+		if end, ok := windowEnd(cr); ok {
+			if now.Before(end) {
+				kept = windowAnswerKept
+			} else {
+				notBefore = end // an answer from inside the window is not used after it: True follows from a question asked after it
+			}
+		}
+	}
+	if v, ok := e.answers.getWithin(cr.UID, q, now, kept, notBefore); ok {
 		return v, nil
 	}
 	v, _, err := e.names.Check(ctx, name, claimant)
