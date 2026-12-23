@@ -463,3 +463,39 @@ func TestWhatIsKnownOnBothSidesDecides(t *testing.T) {
 		t.Fatalf("after the id arrived: err %v annotation %q leave records %d", err, r.annotationAtDelete, r.left())
 	}
 }
+
+// The opposite order of the replacement: the object by account id is deleted first, the one by username (no expectedUserId, so
+// the person is told by status.userId alone) stays. And the same with the roles swapped in the first arm of
+// TestAnotherMemberMembershipKeepsThePerson (the deleted one is by username, the other by account id).
+func TestTheObjectByAccountIDGoesFirstTheOneByNameStays(t *testing.T) {
+	byName := other("by-name", func(o *groupmembershipv1alpha1.GroupMembership) { o.Spec.AccountID, o.Spec.Username = "", "alice" })
+	r := newLeaveRun(t, true, nil, byName)
+	r.cr.Spec.Username, r.cr.Spec.AccountID = "", personID
+	m := true
+	r.cr.Status.Member, r.cr.Status.UserID = &m, personID
+	if err := r.del(t); err != nil {
+		t.Fatal(err)
+	}
+	if !r.deleted || r.annotationAtDelete != orphanValue || !r.koGone(t) {
+		t.Fatalf("deleted %v, annotation at the delete %q, own object gone %v: it must go with %s=%s", r.deleted, r.annotationAtDelete, r.koGone(t), orphanAnnotation, orphanValue)
+	}
+	if n := r.left(); n != 0 || len(r.records()) != 0 {
+		t.Fatalf("%d leave records (%d in all): the person did not leave", n, len(r.records()))
+	}
+	if r.ev.has(reasonGroupLeft) || !r.ev.has(reasonGroupKept) {
+		t.Fatalf("events %v: want Kept, never Left", r.ev.reasons)
+	}
+	// Control: the one by username declares another id, so it does not cover: the person leaves.
+	byOther := other("by-other", func(o *groupmembershipv1alpha1.GroupMembership) {
+		o.Spec.AccountID, o.Spec.Username, o.Status.UserID = "", "alice", "another-id"
+	})
+	c := newLeaveRun(t, true, nil, byOther)
+	c.cr.Spec.Username, c.cr.Spec.AccountID = "", personID
+	c.cr.Status.Member, c.cr.Status.UserID = &m, personID
+	if err := c.del(t); err != nil {
+		t.Fatal(err)
+	}
+	if c.annotationAtDelete == orphanValue || c.left() != 1 {
+		t.Fatalf("control: annotation %q, %d leave records: another person's object must not keep this one", c.annotationAtDelete, c.left())
+	}
+}

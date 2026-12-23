@@ -6,6 +6,11 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "identity-lifecycle.labels" . | nindent 4 }}
+    {{- if .Values.groupMemberships.enabled }}
+    # A capability of the controller that is running: when two GroupMemberships declare the same membership, deleting one of them
+    # leaves the person in the group. On the Deployment only (not in the common labels, the selector or the pod template).
+    identity.krateo.io/shared-membership: "true"
+    {{- end }}
 spec:
   replicas: 1
   selector:

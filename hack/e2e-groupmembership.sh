@@ -272,7 +272,7 @@ membership_events() { # membership_events OPERATION SINCE_MS USERNAME...  (count
 now_ms() { echo $(( $(date +%s) * 1000 )); }
 
 # fixtures: users, groups; /org-a/dev and /org-b/dev share the name "dev"
-for u in il-alice il-bob il-carol il-dave il-erin il-frank il-leaver il-stays il-denied-user il-vap-user il-ctl-user il-idu il-rep il-twin1 il-twin2 il-twin3 il-gapctl il-up-id il.dot.user il-at@example.com il-at2@example.com rs.alpha rsalpha rs.beta rsbeta; do [ "$(mk_user $u)" = 201 ] || fatal "cannot create user $u"; done
+for u in il-alice il-bob il-carol il-dave il-erin il-frank il-leaver il-stays il-denied-user il-vap-user il-ctl-user il-idu il-rep il-rep2 il-gapctl2 il-twin1 il-twin2 il-twin3 il-gapctl il-up-id il.dot.user il-at@example.com il-at2@example.com rs.alpha rsalpha rs.beta rsbeta; do [ "$(mk_user $u)" = 201 ] || fatal "cannot create user $u"; done
 for g in org-a org-b il-flat tenants dup1 dup2; do [ "$(mk_group $g)" = 201 ] || fatal "cannot create group /$g"; done
 for g in "dev /org-a" "dev /org-b" "il-sub /tenants" "dup /dup1" "dup /dup2"; do set -- $g; [ "$(mk_group "$1" "$2")" = 201 ] || fatal "cannot create group $2/$1"; done
 [ -n "$(gid_by_path /org-a/dev)" ] && [ -n "$(gid_by_path /org-b/dev)" ] && [ "$(gid_by_path /org-a/dev)" != "$(gid_by_path /org-b/dev)" ] \
@@ -973,41 +973,52 @@ until_cmd 24 5 label_is id-join il-idu-renamed && pass "K3. the user label follo
 kc -n $NS delete $GM id-join --wait=false >/dev/null; until_cmd 120 5 gm_gone id-join && pass "K3. the renamed person's membership is deleted" || fail "K3. id-join stuck"
 in_group il-idu-renamed /org-a/dev && fail "K3. the person is still in the group after the only object was deleted" || pass "K3. the last object deleted: the person left"
 
-# two objects for one membership: a username object replaced by an accountId object, the person never out of the group
-REP_ID=$(uid_of il-rep)
-gm_path_yaml rep-name $NS il-rep /org-a/dev | kc apply -f - >/dev/null
-until_cmd 72 5 phase_is rep-name Member && in_group il-rep /org-a/dev && pass "K4. the object by username is Member and the person is in the group" || fail "K4. rep-name: $(gm_phase rep-name)"
-gm_id_yaml rep-id $NS "$REP_ID" /org-a/dev | kc apply -f - >/dev/null
-until_cmd 72 5 phase_is rep-id Member && pass "K4. the object by accountId for the same person is Member too" || fail "K4. rep-id: $(gm_phase rep-id)"
-expect "$(gm_field rep-id .status.userId)" "$(gm_field rep-name .status.userId)" "K4. both objects name the person by the same id (compared by status.userId)"
+# two objects for one membership: one object replaced by the other, the person never out of the group, and no DELETE of the
+# membership reaches Keycloak until the last object is deleted. k4_order LABEL PERSON CONTROL FIRST: FIRST is the one deleted first
+# (name: the object by username, id: the object by accountId); the other stays until the end.
+k4_order() {
+  local K=$1 P=$2 C=$3 FIRST=$4 NAMEOBJ="$1-name" IDOBJ="$1-id" FO LO
+  if [ "$FIRST" = name ]; then FO=$NAMEOBJ; LO=$IDOBJ; else FO=$IDOBJ; LO=$NAMEOBJ; fi
+gm_path_yaml $NAMEOBJ $NS $P /org-a/dev | kc apply -f - >/dev/null
+until_cmd 72 5 phase_is $NAMEOBJ Member && in_group $P /org-a/dev && pass "$K. the object by username is Member and the person is in the group" || fail "$K. $NAMEOBJ: $(gm_phase $NAMEOBJ)"
+gm_id_yaml $IDOBJ $NS "$(uid_of $P)" /org-a/dev | kc apply -f - >/dev/null
+until_cmd 72 5 phase_is $IDOBJ Member && pass "$K. the object by accountId for the same person is Member too" || fail "$K. $IDOBJ: $(gm_phase $IDOBJ)"
+expect "$(gm_field $IDOBJ .status.userId)" "$(gm_field $NAMEOBJ .status.userId)" "$K. both objects name the person by the same id (compared by status.userId)"
 # control person: the sampler must see a gap when there is one
-api PUT "/users/$(uid_of il-gapctl)/groups/$(gid_by_path /org-a/dev)" -o /dev/null
-: > $OUT/watch-rep.txt; : > $OUT/watch-ctl.txt
-$W/watch.sh $LOCAL il-rep /org-a/dev $OUT/watch-rep.txt > $W/watch1.log 2>&1 & W1=$!
-$W/watch.sh $LOCAL il-gapctl /org-a/dev $OUT/watch-ctl.txt > $W/watch2.log 2>&1 & W2=$!
-until_cmd 30 2 eval 'test "$(wc -l < $OUT/watch-rep.txt)" -ge 5' && pass "K4. the samplers run" || fail "K4. no samples: $(cat $W/watch1.log)"
+api PUT "/users/$(uid_of $C)/groups/$(gid_by_path /org-a/dev)" -o /dev/null
+: > $OUT/watch-$K.txt; : > $OUT/watch-$K-ctl.txt
+$W/watch.sh $LOCAL $P /org-a/dev $OUT/watch-$K.txt > $W/watch1.log 2>&1 & W1=$!
+$W/watch.sh $LOCAL $C /org-a/dev $OUT/watch-$K-ctl.txt > $W/watch2.log 2>&1 & W2=$!
+until_cmd 30 2 eval 'test "$(wc -l < $OUT/watch-$K.txt)" -ge 5' && pass "$K. the samplers run" || fail "$K. no samples: $(cat $W/watch1.log)"
 sleep 3
 T_DEL=$(now_ms)
-kc -n $NS delete $GM rep-name --wait=false >/dev/null
-api DELETE "/users/$(uid_of il-gapctl)/groups/$(gid_by_path /org-a/dev)" -o /dev/null   # the control loses its membership now
-until_cmd 120 5 gm_gone rep-name && pass "K4. the object by username is gone (finalizer released)" || fail "K4. rep-name stuck"
-kog_gone rep-name && pass "K4. its KOG object is gone" || fail "K4. the KOG object of rep-name remains"
+kc -n $NS delete $GM $FO --wait=false >/dev/null
+api DELETE "/users/$(uid_of $C)/groups/$(gid_by_path /org-a/dev)" -o /dev/null   # the control loses its membership now
+until_cmd 120 5 gm_gone $FO && pass "$K. the first object ($FO) is gone (finalizer released)" || fail "$K. $FO stuck"
+kog_gone $FO && pass "$K. its KOG object is gone" || fail "$K. the KOG object of $FO remains"
 sleep 25 # the other object's KOG object reconciles for a while after: a gap would show here
 kill $W1 $W2 2>/dev/null; wait $W1 $W2 2>/dev/null
-N=$(wc -l < $OUT/watch-rep.txt | tr -d ' '); GAPS=$(awk '$2 != 1' $OUT/watch-rep.txt | wc -l | tr -d ' ')
-echo "K4. samples of the person: $N, outside the group: $GAPS (first $(head -1 $OUT/watch-rep.txt | cut -d' ' -f1), last $(tail -1 $OUT/watch-rep.txt | cut -d' ' -f1), the delete at $((T_DEL/1000)))"
-[ "$N" -ge 30 ] && [ "$(awk -v t=$((T_DEL/1000)) '$1 >= t' $OUT/watch-rep.txt | wc -l | tr -d ' ')" -ge 20 ] && pass "K4. enough samples, $(awk -v t=$((T_DEL/1000)) '$1 >= t' $OUT/watch-rep.txt | wc -l | tr -d ' ') of them after the delete" || fail "K4. too few samples"
-expect "$GAPS" 0 "K4. the person is NEVER out of the group while one object is replaced by the other (of $N samples)"
-CG=$(awk '$2 != 1' $OUT/watch-ctl.txt | wc -l | tr -d ' ')
-[ "$CG" -ge 1 ] && pass "K4. control: the same sampler sees $CG samples outside the group for a person whose membership was removed" || fail "K4. the control sampler saw no gap: it could not have seen one"
-in_group il-rep /org-a/dev && pass "K4. after the replacement the person is in the group, held by the object by accountId" || fail "K4. the person is not in the group"
-expect "$(records_for membership.leave il-rep)" 0 "K4. audit: no membership.leave record: the person did not leave"
-expect "$(kc -n $NS get events --field-selector involvedObject.name=rep-name -o json | jq '[.items[] | select(.reason == "IdentityProviderGroupKept")] | length')" 1 "K4. the object by username says that the membership stays (event IdentityProviderGroupKept)"
-expect "$(kc -n $NS get events --field-selector involvedObject.name=rep-name -o json | jq '[.items[] | select(.reason == "IdentityProviderGroupLeft")] | length')" 0 "K4. (control) and never that it left"
-kc -n $NS delete $GM rep-id --wait=false >/dev/null; until_cmd 120 5 gm_gone rep-id && pass "K4. the last object is deleted" || fail "K4. rep-id stuck"
-in_group il-rep /org-a/dev && fail "K4. the person is still in the group after the last object was deleted" || pass "K4. deleting the last object leaves the group"
-until_cmd 24 5 eval 'test "$(records_for membership.leave il-rep)" -ge 1'
-expect "$(records_for membership.leave il-rep)" 1 "K4. audit: exactly one membership.leave record, for the last object (positive control for the zero above)"
+N=$(wc -l < $OUT/watch-$K.txt | tr -d ' '); GAPS=$(awk '$2 != 1' $OUT/watch-$K.txt | wc -l | tr -d ' ')
+echo "$K. samples of the person: $N, outside the group: $GAPS (first $(head -1 $OUT/watch-$K.txt | cut -d' ' -f1), last $(tail -1 $OUT/watch-$K.txt | cut -d' ' -f1), the delete at $((T_DEL/1000)))"
+[ "$N" -ge 30 ] && [ "$(awk -v t=$((T_DEL/1000)) '$1 >= t' $OUT/watch-$K.txt | wc -l | tr -d ' ')" -ge 20 ] && pass "$K. enough samples, $(awk -v t=$((T_DEL/1000)) '$1 >= t' $OUT/watch-$K.txt | wc -l | tr -d ' ') of them after the delete" || fail "$K. too few samples"
+expect "$GAPS" 0 "$K. the person is NEVER out of the group while one object is replaced by the other (of $N samples)"
+CG=$(awk '$2 != 1' $OUT/watch-$K-ctl.txt | wc -l | tr -d ' ')
+[ "$CG" -ge 1 ] && pass "$K. control: the same sampler sees $CG samples outside the group for a person whose membership was removed" || fail "$K. the control sampler saw no gap: it could not have seen one"
+in_group $P /org-a/dev && pass "$K. after the replacement the person is in the group, held by the object that was not deleted" || fail "$K. the person is not in the group"
+expect "$(records_for membership.leave $P)" 0 "$K. audit: no membership.leave record: the person did not leave"
+expect "$(kc -n $NS get events --field-selector involvedObject.name=$FO -o json | jq '[.items[] | select(.reason == "IdentityProviderGroupKept")] | length')" 1 "$K. the first object says that the membership stays (event IdentityProviderGroupKept)"
+expect "$(kc -n $NS get events --field-selector involvedObject.name=$FO -o json | jq '[.items[] | select(.reason == "IdentityProviderGroupLeft")] | length')" 0 "$K. (control) and never that it left"
+expect "$(membership_events DELETE $((T_DEL/1000*1000)) $P)" 0 "$K. no DELETE of the membership reached Keycloak while one object held it"
+kc -n $NS delete $GM $LO --wait=false >/dev/null; until_cmd 120 5 gm_gone $LO && pass "$K. the last object is deleted" || fail "$K. $LO stuck"
+in_group $P /org-a/dev && fail "$K. the person is still in the group after the last object was deleted" || pass "$K. deleting the last object leaves the group"
+until_cmd 24 5 eval 'test "$(records_for membership.leave $P)" -ge 1'
+expect "$(records_for membership.leave $P)" 1 "$K. audit: exactly one membership.leave record, for the last object (positive control for the zero above)"
+until_cmd 12 5 eval '[ "$(membership_events DELETE $((T_DEL/1000*1000)) $P)" -ge 1 ]' && pass "$K. positive control: a DELETE of the membership reached Keycloak after the last object was deleted" || fail "$K. no DELETE event after the last object: the detector could not have seen one"
+}
+
+# K4: the object by username goes first; K4b: the object by accountId goes first and the one by username stays
+k4_order K4 il-rep il-gapctl name
+k4_order K4b il-rep2 il-gapctl2 id
 
 # both deleted at the same moment: the person must leave (three rounds, each with its own person)
 for u in il-twin1 il-twin2 il-twin3; do

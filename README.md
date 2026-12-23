@@ -405,6 +405,13 @@ released; the pass is retried and the condition says so. The right it needs is `
 Only a deletion by the controller is covered: an object whose finalizer is removed by hand is garbage collected
 without the decision.
 
+To replace one object by another for the same person, wait until the new one is a `Member` before deleting the old one; versions
+before the one that introduced this rule do not have the protection, and deleting the old object takes the person out of the group.
+The rule can be read from the running controller: its Deployment carries the label `identity.krateo.io/shared-membership: "true"`
+(only while `groupMemberships.enabled`; on the Deployment, not on the pods). It means: when two GroupMemberships declare the same
+membership, deleting one of them leaves the person in the group. Check it together with a complete rollout, because the label
+describes the Deployment, not a single pod.
+
 ### When the person leaves: memberships found by the account's id
 
 A UserLifecycle that is `Deactivated` finds a person's `GroupMembership`s by the label as before AND by the id of
