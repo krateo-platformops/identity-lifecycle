@@ -201,8 +201,8 @@ if [ "$OLD_ADOPTS" = 1 ]; then
   # state before the upgrade is known and not raced: out of /tenants and no GroupMembership left. The audit sink does not exist
   # yet (the old release has no OTEL settings), so no leave record can exist for it, and none is expected below.
   deact_removed() { ! kc_in_tenants upgdeact && [ "$(gms_of upgdeact)" = 0 ]; }
-  waitFor "$ADOPT_WINDOW" deact_removed \
-    && upass "$UPGRADE_FROM (adopts) removed the deactivated upgdeact by itself: out of /tenants, no GroupMembership" || ufail "$UPGRADE_FROM adopts but upgdeact is still in /tenants or has a GroupMembership after $ADOPT_WINDOW s"
+  waitFor 180 deact_removed \
+    && upass "$UPGRADE_FROM (adopts) removed the deactivated upgdeact by itself: out of /tenants, no GroupMembership" || ufail "$UPGRADE_FROM adopts but upgdeact is still in /tenants or has a GroupMembership after 180 s"
 else
   kc_in_tenants upgdeact && upass "upgdeact is still in /tenants (the gap the adoption closes)" || ufail "upgdeact left /tenants on $UPGRADE_FROM"
 fi
@@ -456,6 +456,7 @@ named "userlifecycles status.accountDisabledAt" $UL_CRD '["properties","status",
 named "userlifecycles status.accountID" $UL_CRD '["properties","status","properties","accountID"]' '{"type":"string"}'
 named "userlifecycles status.platformUsernames" $UL_CRD '["properties","status","properties","platformUsernames"]' '{"items":{"type":"string"},"type":"array"}'
 named "userlifecycles status.platformUsernamesDeterminedAt" $UL_CRD '["properties","status","properties","platformUsernamesDeterminedAt"]' '{"format":"date-time","type":"string"}'
+named "userlifecycles status.identityResourceUsernames" $UL_CRD '["properties","status","properties","identityResourceUsernames"]' '{"items":{"type":"string"},"type":"array"}'
 named "userlifecycles status.platformUsernamesComplete" $UL_CRD '["properties","status","properties","platformUsernamesComplete"]' '{"type":"boolean"}'
 # userlifecycles: ending a person's access for good (the end-of-access settings): when it was noticed and ended, the last deletion, what is left
 named "userlifecycles status.deactivatedAt" $UL_CRD '["properties","status","properties","deactivatedAt"]' '{"format":"date-time","type":"string"}'
@@ -588,9 +589,17 @@ uexpect "$(records_for membership.join upgjoin)" 1 "positive control: exactly on
 uexpect "$(records_for membership.join upgadopt)/$(records_for membership.join upgstay)/$(records_for membership.join upgdeact)" "0/0/0" "no membership.join record for an adopted member (they were members already): read after the join record above, written later"
 
 # upgdeact was deactivated before the adoption: its adopted GroupMembership is found by the leaver on its next pass.
-waitFor 120 sh -c "[ \"\$(kubectl -n $NS get groupmembership -l identity.krateo.io/user=upgdeact -o name | wc -l | tr -d ' ')\" = 0 ] && ! kubectl -n $NS get keycloakusergroupmemberships.keycloak.ogen.krateo.io -o json | jq -e '[.items[] | select(.spec.username == \"upgdeact\")] | length > 0' >/dev/null" \
-  && upass "upgdeact (deactivated before the adoption): its adopted GroupMembership and KOG object are gone" || ufail "upgdeact still has GroupMemberships: $(gms_of upgdeact)"
-if kc_in_tenants upgdeact; then ufail "upgdeact is still in /tenants after the leaver"; else upass "upgdeact (deactivated before the adoption) is out of /tenants per Keycloak"; fi
+# The adoption can come after the first look: the person is first out of the group per Keycloak, and has no GroupMembership and no KOG
+# object, only after the adopted object was made and removed. All three are waited for together.
+kog_of_upgdeact() { kubectl -n $NS get keycloakusergroupmemberships.keycloak.ogen.krateo.io -o json | jq '[.items[] | select(.spec.username == "upgdeact")] | length'; }
+deact_gone() { ! kc_in_tenants upgdeact && [ "$(gms_of upgdeact)" = 0 ] && [ "$(kog_of_upgdeact)" = 0 ]; }
+if waitFor 180 deact_gone; then
+  upass "upgdeact (deactivated before the adoption): out of /tenants per Keycloak"
+  upass "upgdeact (deactivated before the adoption): its adopted GroupMembership and KOG object are gone"
+else
+  kc_in_tenants upgdeact && ufail "upgdeact is still in /tenants after the leaver" || upass "upgdeact is out of /tenants per Keycloak"
+  ufail "upgdeact still has GroupMemberships: $(gms_of upgdeact), KOG objects: $(kog_of_upgdeact), in /tenants: $(kc_in_tenants upgdeact && echo yes || echo no)"
+fi
 # The lifecycle sees the deletion on its next poll: waited for, not read once.
 waitFor 60 sh -c "[ \"\$(kubectl get userlifecycle upgdeact -o jsonpath='{.status.phase}')\" = Deprovisioned ]" \
   && upass "upgdeact: Deprovisioned again once the removal is done" || ufail "upgdeact: phase $(kubectl get userlifecycle upgdeact -o jsonpath='{.status.phase}') after the removal"

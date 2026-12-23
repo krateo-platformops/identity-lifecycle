@@ -131,6 +131,7 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 	}
 
 	deletions := &deletionClock{}
+	answers := newNameAnswers()
 	look := DefaultSecondLook
 	if o.UserLifecycle != nil && o.UserLifecycle.SecondLook > 0 {
 		look = o.UserLifecycle.SecondLook
@@ -149,7 +150,7 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 			tracer:   otel.Tracer(tracerName),
 
 			names:       names,
-			answers:     &nameAnswers{},
+			answers:     answers,
 			fgWarnAfter: o.Controller.ForegroundDeletionWarnAfter,
 			warned:      &onceSet{},
 
@@ -163,11 +164,12 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 			if next, ok := nextLook(deletions, mg.GetUID(), look, time.Now()); ok && next < poll {
 				poll = next
 			}
+			poll = limitedPoll(answers, mg, poll)
 			// The window of a sign-in that was in progress ends without anything else happening: the object comes back by itself.
 			if cr, ok := mg.(*userlifecyclev1alpha1.UserLifecycle); ok && cr.Spec.State == userlifecyclev1alpha1.StateDeactivated && windowOn(o.UserLifecycle) {
 				if end, ok := windowEnd(cr); ok {
-					if left := time.Until(end) + time.Second; left > 0 && left < poll {
-						poll = left
+					if left := time.Until(end) + time.Second; left > 0 {
+						poll = min(poll, left, windowAnswerKept+time.Second) // inside the window the names are asked again
 					}
 				}
 			}
@@ -521,6 +523,7 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 	// requeue (which kept the CR, and its finalizer, forever). Nothing is
 	// written or counted.
 	if meta.WasDeleted(cr) {
+		e.answers.forget(cr.UID)
 		e.log.Info("UserLifecycle removed, downstream grants left untouched", "username", cr.Spec.Username)
 		e.rec.Event(cr, plumbingevent.Normal(reasonLifecycleRemoved, actionDeactivateUser,
 			fmt.Sprintf("lifecycle tracking removed for user %q, downstream grants left untouched", cr.Spec.Username)))
@@ -528,6 +531,7 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 	}
 
 	if cr.Spec.State != userlifecyclev1alpha1.StateDeactivated {
+		e.answers.forget(cr.UID) // nothing is waiting for an answer for an active person
 		// Active (again): a later deactivation must log the sessions out anew.
 		wasDeactivated := cr.Status.Phase != "" && cr.Status.Phase != userlifecyclev1alpha1.PhaseActive
 		// The mark comes off before the names that find the person's namespaces leave the status: one that could not be taken
@@ -615,6 +619,9 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 	if known && e.inWindow(cr) {
 		known = false // a sign-in that was in progress may still finish: no answer from inside the window is settled
 	}
+	if end, ok := windowEnd(cr); known && ok && e.endOn() && cr.Status.PlatformUsernamesDeterminedAt != nil && cr.Status.PlatformUsernamesDeterminedAt.Time.Before(end) {
+		known = false // the names were settled inside the window: asked once more after it
+	}
 	if known && !disabled {
 		known = false // the account is enabled again
 	}
@@ -622,7 +629,7 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 		names = e.platformNames(ctx, cr)
 		setNames(cr, names, metav1.NewTime(e.clock()))
 	}
-	found, err := e.listGrants(ctx, cr, names.search)
+	found, err := e.listGrantsOfPerson(ctx, cr, names)
 	if err != nil {
 		return reconciler.ExternalObservation{}, err
 	}
@@ -630,7 +637,7 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 		// Something is there again: whose it is, is asked anew before it is deleted (see Update).
 		names = e.platformNames(ctx, cr)
 		setNames(cr, names, metav1.NewTime(e.clock()))
-		if found, err = e.listGrants(ctx, cr, names.search); err != nil {
+		if found, err = e.listGrantsOfPerson(ctx, cr, names); err != nil {
 			return reconciler.ExternalObservation{}, err
 		}
 	}
@@ -795,7 +802,7 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 	username := cr.Spec.Username
 
 	// Whose account the username is, is looked up again before anything is written: the last observation may be a poll old.
-	names := e.platformNames(ctx, cr)
+	names := e.platformNames(withoutLimit(ctx), cr)
 	if names.err != nil {
 		return fmt.Errorf("cannot query identity provider: %w", names.err)
 	}
@@ -910,7 +917,7 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 	// 3. Revoke every grant still bound to the user. Each delete is one
 	// record, a failed one included; one that finds the object already gone
 	// changed nothing and is counted.
-	found, err := e.listGrants(ctx, cr, names.search)
+	found, err := e.listGrantsOfPerson(ctx, cr, names)
 	if err != nil {
 		return err
 	}
@@ -918,10 +925,10 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 	if found.count() > len(found.waiting()) {
 		// Something is about to be deleted: authn is asked again whose the names are, however recent its last answer is.
 		e.answers.forget(cr.UID)
-		if names = e.platformNames(ctx, cr); names.changed {
+		if names = e.platformNames(withoutLimit(ctx), cr); names.changed {
 			return nil
 		}
-		if found, err = e.listGrants(ctx, cr, names.search); err != nil {
+		if found, err = e.listGrantsOfPerson(ctx, cr, names); err != nil {
 			return err
 		}
 		found, _ = e.splitShared(found, names.search)
@@ -1122,6 +1129,28 @@ func (e *external) listGrants(ctx context.Context, cr *userlifecyclev1alpha1.Use
 	}
 	if err := e.membershipsByID(ctx, cr, &all); err != nil {
 		return grants{}, err
+	}
+	return all, nil
+}
+
+// listGrantsOfPerson finds the grants of a person: bindings and identity resources under the names that are theirs on the platform, and,
+// under the names that are theirs only at the identity provider, the identity resources alone.
+func (e *external) listGrantsOfPerson(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, n personNames) (grants, error) {
+	all, err := e.listGrants(ctx, cr, n.search)
+	if err != nil {
+		return grants{}, err
+	}
+	for _, name := range n.identity {
+		if slices.Contains(n.search, name) {
+			continue
+		}
+		g, err := e.listGrantsOf(ctx, cr, name)
+		if err != nil {
+			return grants{}, err
+		}
+		g.roleBindings, g.clusterRoleBindings = nil, nil
+		g.skipped = slices.DeleteFunc(g.skipped, func(s skippedMatch) bool { return s.kind == "RoleBinding" || s.kind == "ClusterRoleBinding" })
+		all.merge(g)
 	}
 	return all, nil
 }
@@ -1393,4 +1422,12 @@ func skippedText(sk []skippedMatch) string {
 	sort.Strings(names)
 	return fmt.Sprintf("; %d object(s) skipped, not deleted: the %s label has the hashed form of this username but the %s annotation does not name it: %s",
 		len(sk), userlifecyclev1alpha1.UserLabel, userlifecyclev1alpha1.UsernameAnnotation, strings.Join(names, ", "))
+}
+
+// limitedPoll shortens the wait of a deactivated person whose mandatory question could not be asked for want of room; nobody else.
+func limitedPoll(answers *nameAnswers, mg resource.Managed, poll time.Duration) time.Duration {
+	if c, ok := mg.(*userlifecyclev1alpha1.UserLifecycle); ok && c.Spec.State == userlifecyclev1alpha1.StateDeactivated && answers.wasLimited(mg.GetUID()) && limitedRetry < poll {
+		return limitedRetry
+	}
+	return poll
 }

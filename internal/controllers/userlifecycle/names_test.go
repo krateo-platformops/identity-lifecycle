@@ -11,12 +11,18 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	dynfake "k8s.io/client-go/dynamic/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
+	groupmembershipv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/groupmembership/v1alpha1"
 	userlifecyclev1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/userlifecycle/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/authn"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
+	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
 )
 
 const (
@@ -651,5 +657,146 @@ func TestASettledPersonIsAskedAboutForThirtyDays(t *testing.T) {
 	f.passes(t, 4)
 	if f.has(t, onPlatform) || len(names.asked) == before {
 		t.Fatalf("a grant that came back after a year: there %v, new questions %d", f.has(t, onPlatform), len(names.asked)-before)
+	}
+}
+
+// With exact names on, "held" for a username that authn shortens says that the shortened form is held, and nothing about the name as
+// it is spelled. If the shortened form is this person's, bindings under the spelled name are not theirs (never deleted, never a reason
+// to hold the end back), and identity resources under it are, as the name at the identity provider.
+func TestAShortenedUsernameIsNotAPlatformNameButStaysAnIdentityName(t *testing.T) {
+	gmGVR := groupmembershipv1alpha1.GroupMembershipGroupVersionResource // real GroupMembership objects: the case the second list is for
+	found := idp.Account{Found: true, ID: "id-1", Issuer: testIssuer}
+	legacy := authn.Verdict{Reason: authn.ReasonNameHeldLegacy}
+	mk := func(name, user string) *unstructured.Unstructured {
+		return &unstructured.Unstructured{Object: map[string]interface{}{
+			"apiVersion": gmGVR.Group + "/" + gmGVR.Version, "kind": "GroupMembership",
+			"metadata": map[string]interface{}{"name": name, "namespace": "tenant-a", "uid": "uid-" + name,
+				"labels": map[string]interface{}{userlifecyclev1alpha1.UserLabel: user}}}}
+	}
+	spelled := userBinding("of-spelled", atProvider)
+	f := namesFixture(t, found, &fakeNames{answers: map[string]authn.Verdict{atProvider: legacy, onPlatform: claimedBy(authn.ClaimedByYou)}},
+		func(cr *userlifecyclev1alpha1.UserLifecycle) {
+			cr.Spec.IdentityResources = []userlifecyclev1alpha1.IdentityResourceRef{{Group: gmGVR.Group, Version: gmGVR.Version, Resource: gmGVR.Resource}}
+		}, onPlatform)
+	f.e.dyn = dynfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{gmGVR: "GroupMembershipList"}, mk("spelled-membership", atProvider), mk("platform-membership", onPlatform))
+	if err := f.e.kube.Create(context.Background(), spelled); err != nil {
+		t.Fatal(err)
+	}
+	labelled := userBinding("labelled-platform", onPlatform) // labelled with the spelled name, the subject is the platform name
+	labelled.Labels = map[string]string{userlifecyclev1alpha1.UserLabel: atProvider}
+	if err := f.e.kube.Create(context.Background(), labelled); err != nil {
+		t.Fatal(err)
+	}
+	cr, _ := f.get(t)
+	n := f.e.platformNames(context.Background(), cr)
+	if n.reason != userlifecyclev1alpha1.ReasonNamesConfirmed || !slices.Equal(n.platform, []string{onPlatform}) ||
+		!slices.Equal(n.identity, []string{atProvider}) || slices.Contains(n.search, atProvider) {
+		t.Fatalf("reason %q platform %v identity %v search %v (%s)", n.reason, n.platform, n.identity, n.search, n.message)
+	}
+	found2, err := f.e.listGrantsOfPerson(context.Background(), cr, n)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rbs []string
+	for _, rb := range found2.roleBindings {
+		rbs = append(rbs, rb.Name)
+	}
+	slices.Sort(rbs)
+	var ids []string
+	for _, it := range found2.identities {
+		ids = append(ids, it.name)
+	}
+	slices.Sort(ids)
+	if !slices.Equal(rbs, []string{"labelled-platform", "of-" + onPlatform}) || !slices.Equal(ids, []string{"platform-membership", "spelled-membership"}) {
+		t.Fatalf("found bindings %v, identity resources %v", rbs, ids)
+	}
+	f.passes(t, 4)
+	if !f.has(t, "spelled") {
+		t.Fatal("a binding to the spelled name was deleted")
+	}
+	if f.has(t, onPlatform) {
+		t.Fatal("the binding to the platform name is left")
+	}
+	if _, err := f.e.dyn.Resource(gmGVR).Namespace("tenant-a").Get(context.Background(), "spelled-membership", metav1.GetOptions{}); err == nil {
+		t.Fatal("the identity resource under the spelled name is left")
+	}
+}
+
+// Any other answer for the shortened form leaves it unclear, as it always was; a renamed account's new name is treated the same way.
+func TestAShortenedUsernameWhoseShortFormIsNotThePersonsStaysUnclear(t *testing.T) {
+	found := idp.Account{Found: true, ID: "id-1", Issuer: testIssuer}
+	legacy := authn.Verdict{Reason: authn.ReasonNameHeldLegacy}
+	for name, short := range map[string]*fakeNames{
+		"another's":     {answers: map[string]authn.Verdict{atProvider: legacy, onPlatform: claimedBy(authn.ClaimedByAnother)}},
+		"a local one":   {answers: map[string]authn.Verdict{atProvider: legacy, onPlatform: {Reason: authn.ReasonNameProvisioned}}},
+		"held that way": {answers: map[string]authn.Verdict{atProvider: legacy, onPlatform: legacy}},
+		"free":          {answers: map[string]authn.Verdict{atProvider: legacy}},
+		"an error":      {answers: map[string]authn.Verdict{atProvider: legacy}, err: errors.New("503")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := namesFixture(t, found, short, nil)
+			cr, _ := f.get(t)
+			if n := f.e.platformNames(context.Background(), cr); n.reason != userlifecyclev1alpha1.ReasonIdentityNotChecked || len(n.identity) > 0 {
+				t.Fatalf("reason %q identity %v", n.reason, n.identity)
+			}
+		})
+	}
+	t.Run("a name already in the shortened form held that way", func(t *testing.T) {
+		f := namesFixture(t, found, &fakeNames{answers: map[string]authn.Verdict{onPlatform: legacy}},
+			func(cr *userlifecyclev1alpha1.UserLifecycle) { cr.Spec.Username = onPlatform })
+		cr, _ := f.get(t)
+		if n := f.e.platformNames(context.Background(), cr); n.reason != userlifecyclev1alpha1.ReasonIdentityNotChecked {
+			t.Fatalf("reason %q", n.reason)
+		}
+	})
+}
+
+// A renamed account: the new name is held under its shortened form too, and is an identity name as well.
+func TestARenamedAccountsShortenedNameIsAnIdentityName(t *testing.T) {
+	legacy := authn.Verdict{Reason: authn.ReasonNameHeldLegacy}
+	acc := idp.Account{Found: true, ID: "id-1", Issuer: testIssuer, Username: "Bob.Jones"}
+	f := namesFixture(t, acc, &fakeNames{answers: map[string]authn.Verdict{
+		atProvider: legacy, "Bob.Jones": legacy, onPlatform: claimedBy(authn.ClaimedByYou), "bobjones": claimedBy(authn.ClaimedByYou)}}, nil)
+	cr, _ := f.get(t)
+	n := f.e.platformNames(context.Background(), cr)
+	if n.reason != userlifecyclev1alpha1.ReasonNamesConfirmed || !slices.Equal(n.identity, []string{atProvider, "Bob.Jones"}) ||
+		!slices.Equal(n.platform, []string{onPlatform, "bobjones"}) {
+		t.Fatalf("reason %q platform %v identity %v (%s)", n.reason, n.platform, n.identity, n.message)
+	}
+}
+
+// The settled answer keeps the two lists: the spelled name is not looked for among the bindings afterwards either.
+func TestSettledNamesKeepTheIdentityNames(t *testing.T) {
+	at := metav1.NewTime(time.Now())
+	cr := &userlifecyclev1alpha1.UserLifecycle{Spec: userlifecyclev1alpha1.UserLifecycleSpec{Username: atProvider}}
+	cr.Status.PlatformUsernames, cr.Status.IdentityResourceUsernames = []string{onPlatform}, []string{atProvider}
+	cr.Status.PlatformUsernamesDeterminedAt, cr.Status.DeprovisionedAt = &at, &at
+	cr.SetConditions(commonv1.Condition{Type: userlifecyclev1alpha1.TypeNamesChecked, Status: metav1.ConditionTrue})
+	n, ok := settledNames(cr, at.Time)
+	if !ok || slices.Contains(n.search, atProvider) || !slices.Equal(n.identity, []string{atProvider}) || !slices.Contains(n.search, onPlatform) {
+		t.Fatalf("settled %v: search %v identity %v", ok, n.search, n.identity)
+	}
+}
+
+// A status written without identityResourceUsernames says nothing about a username that differs from its shortened form: it is
+// asked about again, while the same status for a username that is its own shortened form is still settled.
+func TestAnEmptyIdentityListIsNotNoneForAShortenedUsername(t *testing.T) {
+	at := metav1.NewTime(time.Now())
+	mk := func(username string, platform []string) *userlifecyclev1alpha1.UserLifecycle {
+		cr := &userlifecyclev1alpha1.UserLifecycle{Spec: userlifecyclev1alpha1.UserLifecycleSpec{Username: username}}
+		cr.Status.PlatformUsernames = platform
+		cr.Status.PlatformUsernamesDeterminedAt, cr.Status.DeprovisionedAt = &at, &at
+		cr.SetConditions(commonv1.Condition{Type: userlifecyclev1alpha1.TypeNamesChecked, Status: metav1.ConditionTrue})
+		return cr
+	}
+	if _, ok := settledNames(mk(atProvider, []string{onPlatform}), at.Time); ok {
+		t.Fatal("a status without the identity list was taken as settled for a shortened username")
+	}
+	if _, ok := settledNames(mk(onPlatform, []string{onPlatform}), at.Time); !ok {
+		t.Fatal("a username that is its own shortened form must stay settled")
+	}
+	if _, ok := settledNames(mk(atProvider, []string{atProvider}), at.Time); !ok {
+		t.Fatal("a username confirmed as a platform name must stay settled")
 	}
 }

@@ -300,6 +300,11 @@ type UserLifecycleStatus struct {
 	// +optional
 	PlatformUsernames []string `json:"platformUsernames,omitempty"`
 
+	// IdentityResourceUsernames: usernames under which only identity resources (spec.identityResources) are looked for, never role
+	// bindings. Read it together with platformUsernamesDeterminedAt.
+	// +optional
+	IdentityResourceUsernames []string `json:"identityResourceUsernames,omitempty"`
+
 	// PlatformUsernamesDeterminedAt: when authn last confirmed platformUsernames. With this time and no list, nobody has signed in
 	// to the platform with this account.
 	// +optional

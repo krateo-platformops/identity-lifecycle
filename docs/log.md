@@ -39,6 +39,7 @@
   `NamesChecked`), `status.left`, `status.leftTotal`, `status.grantsRemovedObservedGeneration`, `status.accessEndsBy` and
   `status.deactivatedAt` (`deactivatedAt` is the one change that is written with every setting at its default, for a Deactivated object; `accessEndsBy` is written only with a session lifetime above zero, and `accountDisabledSeenAt` only with that or another end-of-access setting on). One log line per pass while it is False, `grants not
   removed`, with `reason`, `ageSeconds` and `uid`, for an alert on an hour. New audit actions `access.mark.set` and `access.mark.remove`.
+  New status `identityResourceUsernames`. Going back to an earlier release: its CRD does not know the field and drops it; nothing else changes.
   See [end-of-access.md](end-of-access.md).
 - UserLifecycle: an account that somebody enabled during a deactivation is disabled again, as before, and now its sessions are ended
   again too.

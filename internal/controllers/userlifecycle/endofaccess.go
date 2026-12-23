@@ -65,8 +65,9 @@ func (e *external) endOn() bool {
 	return e.markOn() || e.searchEverywhere() || e.reportShared()
 }
 
-// signInWindow is how long after the account was disabled the person's names are asked again at every pass and GrantsRemoved cannot be
-// True, so that a sign-in that was being processed at that moment is covered too: what it writes is found and deleted.
+// signInWindow is how long after the account was disabled the person's names are asked again (an answer counts for windowAnswerKept at
+// most) and GrantsRemoved cannot be True, so that a sign-in that was being processed at that moment is covered too: what it writes is
+// found and deleted. After the window one fresh answer is always needed.
 const signInWindow = 10 * time.Minute
 
 // windowEnd is when the window of this deactivation ends: counted from the moment the account was disabled, or, until it is known, from
@@ -507,7 +508,7 @@ func decide(s endState) verdict {
 		return no(userlifecyclev1alpha1.ReasonWorking, fmt.Sprintf("%d grant(s) are still there and are being deleted: %s; the search is repeated at least %s after the last deletion",
 			len(s.deletable), refsText(s.deletable), s.look))
 	case s.window:
-		return no(userlifecyclev1alpha1.ReasonWorking, "a sign-in that was already in progress may still finish: the person's names are asked again at every pass until the window ends")
+		return no(userlifecyclev1alpha1.ReasonWorking, "a sign-in that was already in progress may still finish: the person's names are asked again until the window ends")
 	case s.pending:
 		return no(userlifecyclev1alpha1.ReasonWorking, fmt.Sprintf("nothing is left; the search is repeated once more, at least %s after the last change", s.look))
 	case len(s.shared) > 0:

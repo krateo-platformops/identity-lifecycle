@@ -33,9 +33,12 @@ When the person is `Active` again the mark and the trigger annotation are taken 
 ### The window of a sign-in in progress
 
 For ten minutes after the account was disabled (the moment `status.accountDisabledAt` records, or the first pass that saw the state until
-it is known) the person's names are asked again at every pass, never taken from an earlier answer, and `GrantsRemoved` stays `False`
-(`Working`) even when nothing is left. So a sign-in that was being processed at that moment is covered too: what it writes is found and
-deleted. The controller comes back by itself when the window ends.
+it is known) the person's names are asked again, an answer of authn counting for 30 seconds at most, and `GrantsRemoved` stays `False`
+(`Working`) even when nothing is left. After the window one fresh answer is always needed: an answer given inside it is not used after
+it. So a sign-in that was being processed at that moment is covered too: what it writes is found and deleted. The controller comes back
+by itself when the window ends.
+
+Authn is asked about one question a second for all people together. With many people leaving at once the end is reported a few minutes later; nobody is skipped.
 
 ## Settings
 
@@ -86,6 +89,13 @@ Deactivated person stays and is not recorded a second time.
 An Active person whose marked namespace is owned under a name that is not their username in the platform's form, and who has no names
 noted from an earlier deactivation, keeps that mark: the controller does not ask authn for an Active person and does not guess. An
 administrator removes such a mark by hand as above.
+
+### Usernames that authn shortens
+
+A username at the identity provider that authn shortens (a dot, for example) is found when exact names are on: authn then answers that the
+shortened name is held. When the shortened name is this person's, the spelled name is not a name of this person on the platform:
+bindings under it are not theirs and are never deleted. It stays the name at the identity provider, so identity resources under it are
+looked for and deleted (`status.identityResourceUsernames`). Any other answer leaves the person's names unclear, as before.
 
 ## GrantsRemoved
 
