@@ -1119,6 +1119,18 @@ func asSeen(o client.Object) client.Preconditions {
 
 // listGrants finds the grants under each of the names, each object once.
 func (e *external) listGrants(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, names []string) (grants, error) {
+	all, err := e.listGrantsByName(ctx, cr, names)
+	if err != nil {
+		return grants{}, err
+	}
+	if err := e.membershipsByID(ctx, cr, &all, names); err != nil {
+		return grants{}, err
+	}
+	return all, nil
+}
+
+// listGrantsByName: the grants found under each of the names, without the memberships found by the id of the account.
+func (e *external) listGrantsByName(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, names []string) (grants, error) {
 	var all grants
 	for _, name := range names {
 		g, err := e.listGrantsOf(ctx, cr, name)
@@ -1127,16 +1139,13 @@ func (e *external) listGrants(ctx context.Context, cr *userlifecyclev1alpha1.Use
 		}
 		all.merge(g)
 	}
-	if err := e.membershipsByID(ctx, cr, &all); err != nil {
-		return grants{}, err
-	}
 	return all, nil
 }
 
 // listGrantsOfPerson finds the grants of a person: bindings and identity resources under the names that are theirs on the platform, and,
 // under the names that are theirs only at the identity provider, the identity resources alone.
 func (e *external) listGrantsOfPerson(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, n personNames) (grants, error) {
-	all, err := e.listGrants(ctx, cr, n.search)
+	all, err := e.listGrantsByName(ctx, cr, n.search)
 	if err != nil {
 		return grants{}, err
 	}
@@ -1151,6 +1160,11 @@ func (e *external) listGrantsOfPerson(ctx context.Context, cr *userlifecyclev1al
 		g.roleBindings, g.clusterRoleBindings = nil, nil
 		g.skipped = slices.DeleteFunc(g.skipped, func(s skippedMatch) bool { return s.kind == "RoleBinding" || s.kind == "ClusterRoleBinding" })
 		all.merge(g)
+	}
+	// Once, after every name: the memberships found by the id of the account are decided over what the names found, and the names
+	// only link an object to the person there (this is an identity-resource lookup: both lists count, never for bindings).
+	if err := e.membershipsByID(ctx, cr, &all, append(slices.Clone(n.search), n.identity...)); err != nil {
+		return grants{}, err
 	}
 	return all, nil
 }

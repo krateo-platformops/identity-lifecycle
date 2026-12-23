@@ -35,7 +35,7 @@ import (
 // The realm and the provider are compared as the controller resolves them (an empty provider is keycloak); an object whose
 // realm is empty is undecided. Not covered: KeycloakUserGroupMembership objects somebody declares without a GroupMembership,
 // which only a label finds.
-func (e *external) membershipsByID(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, g *grants) error {
+func (e *external) membershipsByID(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, g *grants, searched []string) error {
 	id := cr.Status.AccountID
 	hook := cr.Spec.IdentityProvider
 	if id == "" || hook == nil {
@@ -63,8 +63,8 @@ func (e *external) membershipsByID(ctx context.Context, cr *userlifecyclev1alpha
 		}
 	}
 
-	names := append([]string{cr.Spec.Username}, cr.Status.PlatformUsernames...)
-	byUID := map[string]identityItem{} // what the label (or a previous scope) already found
+	names := append(append([]string{cr.Spec.Username}, cr.Status.PlatformUsernames...), searched...) // only to link an object to the person; nothing is added to any list
+	byUID := map[string]identityItem{}                                                               // what the label (or a previous scope) already found
 	for _, it := range g.identities {
 		if it.gvr == gvr {
 			byUID[it.uid] = it
