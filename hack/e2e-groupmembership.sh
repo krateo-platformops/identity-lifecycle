@@ -32,7 +32,7 @@
 # Output: PASS / FAIL lines and one SUMMARY FAILS=N; exit status 1 on N > 0.
 set -uo pipefail
 
-ARM=${ARM:?ARM=fresh|upgrade}
+ARM=${ARM:?ARM=fresh|upgrade|back}
 IL_IMAGE=${IL_IMAGE:?IL_IMAGE}
 KOG_CHART=${KOG_CHART:?KOG_CHART (a keycloak-config-kog chart .tgz)}
 EXPECT_CONTEXT=${EXPECT_CONTEXT:?EXPECT_CONTEXT}
@@ -47,6 +47,7 @@ W=$(mktemp -d)
 export HELM_CONFIG_HOME=$W/helm/config HELM_CACHE_HOME=$W/helm/cache HELM_DATA_HOME=$W/helm/data
 [ "$(kubectl config current-context)" = "$EXPECT_CONTEXT" ] || { echo "wrong context: $(kubectl config current-context), want $EXPECT_CONTEXT"; exit 2; }
 [ "$ARM" = upgrade ] && [ -z "$UPGRADE_FROM" ] && { echo "ARM=upgrade needs UPGRADE_FROM"; exit 2; }
+[ "$ARM" = back ] && [ -z "$UPGRADE_FROM" ] && { echo "ARM=back needs UPGRADE_FROM"; exit 2; }
 
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 step() { echo; echo "== $(date -u +%H:%M:%SZ) $* =="; }
@@ -505,6 +506,37 @@ kog_gone() { [ -z "$(kc -n "${2:-$NS}" get $KM "$1" -o name 2>/dev/null)" ]; }
 phase_is() { [ "$(gm_phase "$1" "${3:-$NS}")" = "$2" ]; }
 il_ready() { [ "$(kc -n $NS get deploy identity-lifecycle-controller -o jsonpath='{.status.readyReplicas}' 2>/dev/null)" = 1 ]; }
 
+way_back() { # way_back BY_NAME_OBJECT (il-bob, /tenants/il-sub) DESCRIPTION: this tree back to the published UPGRADE_FROM
+  step "W. the way back: this tree to the PUBLISHED $UPGRADE_FROM, with a membership by name ($2) and one by accountId"
+  # Before: $1 (il-bob, by name, written by $UPGRADE_FROM) and w-id (il-up-id, by accountId, written by this tree).
+  WP_ID=$(uid_of il-up-id)
+  gm_id_yaml w-id $NS "$WP_ID" /il-flat | kc apply -f - >/dev/null
+  until_cmd 72 5 phase_is w-id Member && in_group il-up-id /il-flat && pass "W. before: the object by accountId is Member and il-up-id is in /il-flat" || fail "W. before: w-id $(gm_phase w-id)"
+  expect "$(gm_phase $1)" Member "W. before: the object by name is Member"
+  LEAVE_BOB_BEFORE=$(records_for membership.leave il-bob)
+  # The CRDs chart goes back with the app chart: the served schema is the old one again (no spec.accountId, spec.username required).
+  helm upgrade il oci://ghcr.io/krateo-platformops/charts/identity-lifecycle --version "$UPGRADE_FROM" -n $NS -f $W/old-values.yaml --wait --timeout 5m > $W/wback.log 2>&1 \
+    && pass "W. helm upgrade il back to the published $UPGRADE_FROM" || fail "W. helm upgrade il back: $(tail -3 $W/wback.log)"
+  helm upgrade il-crds oci://ghcr.io/krateo-platformops/charts/identity-lifecycle-crds --version "$UPGRADE_FROM" -n $NS --wait > $W/wbackcrds.log 2>&1 \
+    && pass "W. helm upgrade il-crds back to the published $UPGRADE_FROM" || fail "W. helm upgrade il-crds back: $(tail -3 $W/wbackcrds.log)"
+  until_cmd 24 5 il_ready && pass "W. the published $UPGRADE_FROM controller is Ready" || fail "W. the published $UPGRADE_FROM controller is not Ready"
+  sleep 45
+  # What happens, measured and printed. The object by name is the contract: it stays Member and its person stays in the group.
+  expect "$(gm_phase $1)" Member "W. after: the object by name is still Member"
+  in_group il-bob /tenants/il-sub && pass "W. after: il-bob (by name) is still in /tenants/il-sub" || fail "W. after: il-bob left /tenants/il-sub"
+  expect "$(records_for membership.leave il-bob)" "$LEAVE_BOB_BEFORE" "W. after: no membership.leave record for il-bob"
+  echo "W. INFO the object by accountId on $UPGRADE_FROM: phase=$(gm_phase w-id) spec=$(kc -n $NS get $GM w-id -o jsonpath='{.spec}' 2>&1 | cut -c1-200)"
+  echo "W. INFO il-up-id holds $(held il-up-id); the KOG object of w-id: spec.accountId=$(kc -n $NS get $KM w-id -o jsonpath='{.spec.accountId}' 2>&1 | cut -c1-80)"
+  echo "W. INFO controller log (errors about w-id): $(kc -n $NS logs deploy/identity-lifecycle-controller 2>&1 | grep -i 'w-id' | tail -3 | cut -c1-300)"
+  # A new membership by name on the published version, as the control that the old controller works.
+  gm_yaml w-new $NS il-erin il-flat | kc apply -f - >/dev/null
+  until_cmd 72 5 phase_is w-new Member && in_group il-erin /il-flat && pass "W. control: a new membership by name is Member on $UPGRADE_FROM" || fail "W. control: w-new $(gm_phase w-new)"
+  # The supported order: delete the objects by accountId BEFORE going back. Here it is done after, to show whether it still works.
+  kc -n $NS delete $GM w-id --wait=false >/dev/null
+  until_cmd 60 5 gm_gone w-id && pass "W. the object by accountId can be deleted on $UPGRADE_FROM" || echo "W. INFO w-id remains after deletion on $UPGRADE_FROM: $(kc -n $NS get $GM w-id -o jsonpath='{.metadata.finalizers} {.status.conditions}' 2>&1 | cut -c1-300)"
+  echo "W. INFO after: il-up-id holds $(held il-up-id)"
+  in_group il-bob /tenants/il-sub && pass "W. end: il-bob is still in /tenants/il-sub" || fail "W. end: il-bob left"
+}
 if [ "$ARM" = upgrade ]; then
   # -------------------------------------------------------------------------------------------------------------
   step "U1. the released identity-lifecycle $UPGRADE_FROM (charts from the registry), memberships written by it"
@@ -635,35 +667,7 @@ SAMPLER
   kc -n $NS delete $GM up-id --wait=false >/dev/null; until_cmd 120 5 gm_gone up-id
   in_group il-carol /il-flat && fail "U6. il-carol is still in /il-flat after the last object" || pass "U6. the last object deleted: il-carol left"
 
-  step "W. the way back: this tree to the PUBLISHED $UPGRADE_FROM, with a membership by name (written by $UPGRADE_FROM) and one by accountId"
-  # Before: up-sub (il-bob, by name, written by $UPGRADE_FROM) and w-id (il-up-id, by accountId, written by this tree).
-  WP_ID=$(uid_of il-up-id)
-  gm_id_yaml w-id $NS "$WP_ID" /il-flat | kc apply -f - >/dev/null
-  until_cmd 72 5 phase_is w-id Member && in_group il-up-id /il-flat && pass "W. before: the object by accountId is Member and il-up-id is in /il-flat" || fail "W. before: w-id $(gm_phase w-id)"
-  expect "$(gm_phase up-sub)" Member "W. before: the object by name is Member"
-  LEAVE_BOB_BEFORE=$(records_for membership.leave il-bob)
-  # The CRDs chart goes back with the app chart: the served schema is the old one again (no spec.accountId, spec.username required).
-  helm upgrade il oci://ghcr.io/krateo-platformops/charts/identity-lifecycle --version "$UPGRADE_FROM" -n $NS -f $W/old-values.yaml --wait --timeout 5m > $W/wback.log 2>&1 \
-    && pass "W. helm upgrade il back to the published $UPGRADE_FROM" || fail "W. helm upgrade il back: $(tail -3 $W/wback.log)"
-  helm upgrade il-crds oci://ghcr.io/krateo-platformops/charts/identity-lifecycle-crds --version "$UPGRADE_FROM" -n $NS --wait > $W/wbackcrds.log 2>&1 \
-    && pass "W. helm upgrade il-crds back to the published $UPGRADE_FROM" || fail "W. helm upgrade il-crds back: $(tail -3 $W/wbackcrds.log)"
-  until_cmd 24 5 il_ready && pass "W. the published $UPGRADE_FROM controller is Ready" || fail "W. the published $UPGRADE_FROM controller is not Ready"
-  sleep 45
-  # What happens, measured and printed. The object by name is the contract: it stays Member and its person stays in the group.
-  expect "$(gm_phase up-sub)" Member "W. after: the object by name is still Member"
-  in_group il-bob /tenants/il-sub && pass "W. after: il-bob (by name) is still in /tenants/il-sub" || fail "W. after: il-bob left /tenants/il-sub"
-  expect "$(records_for membership.leave il-bob)" "$LEAVE_BOB_BEFORE" "W. after: no membership.leave record for il-bob"
-  echo "W. INFO the object by accountId on $UPGRADE_FROM: phase=$(gm_phase w-id) spec=$(kc -n $NS get $GM w-id -o jsonpath='{.spec}' 2>&1 | cut -c1-200)"
-  echo "W. INFO il-up-id holds $(held il-up-id); the KOG object of w-id: spec.accountId=$(kc -n $NS get $KM w-id -o jsonpath='{.spec.accountId}' 2>&1 | cut -c1-80)"
-  echo "W. INFO controller log (errors about w-id): $(kc -n $NS logs deploy/identity-lifecycle-controller 2>&1 | grep -i 'w-id' | tail -3 | cut -c1-300)"
-  # A new membership by name on the published version, as the control that the old controller works.
-  gm_yaml w-new $NS il-erin il-flat | kc apply -f - >/dev/null
-  until_cmd 72 5 phase_is w-new Member && in_group il-erin /il-flat && pass "W. control: a new membership by name is Member on $UPGRADE_FROM" || fail "W. control: w-new $(gm_phase w-new)"
-  # The supported order: delete the objects by accountId BEFORE going back. Here it is done after, to show whether it still works.
-  kc -n $NS delete $GM w-id --wait=false >/dev/null
-  until_cmd 60 5 gm_gone w-id && pass "W. the object by accountId can be deleted on $UPGRADE_FROM" || echo "W. INFO w-id remains after deletion on $UPGRADE_FROM: $(kc -n $NS get $GM w-id -o jsonpath='{.metadata.finalizers} {.status.conditions}' 2>&1 | cut -c1-300)"
-  echo "W. INFO after: il-up-id holds $(held il-up-id)"
-  in_group il-bob /tenants/il-sub && pass "W. end: il-bob is still in /tenants/il-sub" || fail "W. end: il-bob left"
+  way_back up-sub "written by $UPGRADE_FROM"
   echo "SUMMARY FAILS=$FAILS PASSES=$PASSES"
   [ "$FAILS" = 0 ]; exit $?
 fi
@@ -677,6 +681,23 @@ helm install il "$W/identity-lifecycle" -n $NS -f $W/values.yaml --wait --timeou
 until_cmd 24 5 il_ready && pass "identity-lifecycle is Ready" || fatal "identity-lifecycle not Ready"
 sleep 5
 kc -n $NS logs deploy/identity-lifecycle-controller 2>&1 | grep -q "GroupMembership controller starting" && pass "the GroupMembership controller started (the KOG kind is served)" || fail "the GroupMembership controller did not start: $(kc -n $NS logs deploy/identity-lifecycle-controller 2>&1 | grep -i groupmembership | tail -3)"
+
+if [ "$ARM" = back ]; then
+  # ARM=back: this tree is installed (above); it goes back to the published UPGRADE_FROM, which already delegates to the KOG.
+  { helm_values_common; cat <<YAML
+groupMemberships:
+  kog:
+    configurationRef:
+      name: keycloak-admin
+      namespace: $NS
+YAML
+  } > $W/old-values.yaml
+  gm_yaml w-name $NS il-bob il-sub | kc apply -f - >/dev/null
+  until_cmd 72 5 phase_is w-name Member && in_group il-bob /tenants/il-sub && pass "W. before: the object by name is Member and il-bob is in /tenants/il-sub" || fatal "W. before: w-name $(gm_phase w-name)"
+  way_back w-name "written by this tree"
+  echo "SUMMARY FAILS=$FAILS PASSES=$PASSES"
+  [ "$FAILS" = 0 ]; exit $?
+fi
 
 step "a/b. a membership by PATH into /org-a/dev joins that group only; the status follows the KOG"
 gm_path_yaml il-alice-dev $NS il-alice /org-a/dev | kc apply -f - >/dev/null

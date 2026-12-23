@@ -5,7 +5,9 @@ name: e2e-groupmembership
 # and derives the status from it. "fresh": this tree's charts and an image built from it (path membership that does
 # not touch the same-named group of another parent, bare-name compatibility, delete, the leaver, the audit records, the
 # namespace allowlist, immutability, RBAC). "upgrade": a RELEASED identity-lifecycle that wrote the memberships itself,
-# upgraded to this tree while the membership is sampled once a second and the realm's admin events are counted.
+# upgraded to this tree while the membership is sampled once a second and the realm's admin events are counted. "back": this
+# tree installed, then the way back to the published 0.22.0 (the version people go back to), with a membership by name and one by
+# accountId: what happens to each and to the people.
 # No credentials: every Secret is generated per run, kept in the cluster and never printed.
 #
 # The KOG chart: the keycloak-config-kog chart packaged from source at KOG_REF, a full commit SHA of its repository, the
@@ -64,6 +66,9 @@ jobs:
           - arm: upgrade
             from: "0.11.0"
             min_pass: "40"
+          - arm: back
+            from: "0.22.0"
+            min_pass: "8"
     env:
       KOG_REF: ${{ inputs.kog_ref || '88a5d075c844001bd7f6e2c2365cb7003f1469c3' }}
       OASGEN_VERSION: "1.15.0"
