@@ -16,6 +16,20 @@
   grant that is there again leads to a question); authn is asked again after an error,
   when the object changes, after the account is disabled, and right before a grant is deleted. The names leave the status when the user is
   Active again.
+- UserLifecycle: ending a person's access for good, the first part (people of the identity provider). All of it is off by default and
+  the chart renders what it did before. New values `userLifecycle.accessMark` (the person's namespaces get a label before anything is
+  deleted, and lose it when the person is Active again; needs `ownerLabel` and the admission policies; adds `list` and `patch` on
+  namespaces, only with it on), `userLifecycle.admissionPolicy` (two native ValidatingAdmissionPolicies: the controller writes only the
+  mark and the trigger annotation, nobody else writes the mark, nobody deactivates themselves), `userLifecycle.search`
+  (`labelled`, or `everywhere`: every binding of the cluster, matched by subject or label), `userLifecycle.sharedBindings` (`delete`,
+  or `report`: a binding that names others too is never touched, only named; `report` is to become the default later) and
+  `userLifecycle.sessionLifetimeSeconds`. The bindings are searched again at least ten seconds after the last deletion; one that came
+  back is deleted again and the namespace's trigger annotation changes so that the policies look again, with a Warning after five passes.
+  New condition `GrantsRemoved` (`NothingLeft`, `Working`, `SharedBindings`, `MarkMissing`, `Limited`, `NameNotMapped`, and the reasons of
+  `NamesChecked`), `status.left`, `status.leftTotal`, `status.observedGeneration`, `status.sessionLifetimeSeconds` and
+  `status.deactivatedAt` (the last two are written whatever the settings are). One log line per pass while it is False, `grants not
+  removed`, with `reason`, `ageSeconds` and `uid`, for an alert on an hour. New audit actions `access.mark.set` and `access.mark.remove`.
+  See [end-of-access.md](end-of-access.md).
 - UserLifecycle: an account that somebody enabled during a deactivation is disabled again, as before, and now its sessions are ended
   again too.
 - UserLifecycle: `status.deprovisionedAt` is removed when the user is Active again. It used to stay, so a second deactivation showed

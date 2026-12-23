@@ -99,6 +99,13 @@ audit record, action `reactivate.user` (verb `put`, outcome `success` or `failur
 Deleting a `UserLifecycle` CR does **not** touch downstream grants: the CR is a
 lifecycle tracker, grants belong to the user.
 
+### Ending a person's access for good (off by default)
+
+`userLifecycle.*` in the chart adds, each part on its own switch: a label on the person's namespaces before anything is deleted (the
+access mark), a search of every binding in the cluster (`search: everywhere`), a choice to leave a binding that names others too to an
+administrator (`sharedBindings: report`), a second look after the last deletion, and the condition `GrantsRemoved` with `status.left`,
+`status.deactivatedAt` and `status.sessionLifetimeSeconds`. See [docs/end-of-access.md](docs/end-of-access.md).
+
 ### Making a user's namespaced objects go with the user
 
 The controller deletes only what it finds bound to the user: RoleBindings and
@@ -1606,6 +1613,8 @@ a failed de-provisioning step is what an auditor looks for. Records go out when
 | `revoke.client_grant` | IdP `DELETE /users/{id}/consents/{clientId}` | `delete` | same | `client access revoked`, `client access revocation failed` |
 | `revoke.binding` | delete a RoleBinding / ClusterRoleBinding of the user | `delete` | the binding | `grant revoked`, `grant revocation failed` |
 | `revoke.identity` | delete a downstream identity CR of the user | `delete` | the identity CR | `identity deleted`, `identity deletion failed` |
+| `access.mark.set` | set the access mark on a namespace of a Deactivated person (only with `userLifecycle.accessMark.enabled`) | `patch` | the namespace (`object_ref`); `cause_ref` the UserLifecycle | `access mark set`, `access mark setting failed` |
+| `access.mark.remove` | take the mark off when the person is Active again | `patch` | same | `access mark removed`, `access mark removal failed` |
 | `membership.join` | create the `KeycloakUserGroupMembership` the KOG joins the user with | `create` | the object (`object_ref`); `cause_ref` the GroupMembership | `membership requested`, `membership request failed` |
 | `membership.leave` | delete that object, which makes the KOG leave the group | `delete` | same | `membership withdrawn`, `membership withdrawal failed` |
 | `accessrequest.decision` | an AccessRequest was approved or rejected (only with `accessRequest.retention.afterDecision`) | `update` | the request (`object_ref`, uid); actor the decider | `access request approved`, `access request rejected` |

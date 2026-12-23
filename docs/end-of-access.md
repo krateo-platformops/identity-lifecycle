@@ -1,0 +1,107 @@
+# Ending a person's access
+
+What the UserLifecycle controller does for a person in state `Deactivated`, beyond disabling the account and ending its sessions, and how
+to know that it is finished. Everything here is **off by default**: with the defaults the controller does what it always did and the
+chart renders what it always did. Each part is a value of `userLifecycle` (see `values.yaml`).
+
+This page is about people of the identity provider. `GrantsRemoved` is about bindings that **name the person**; it says nothing about rights
+the person has through a group, which last as long as the sessions that were open (`status.sessionLifetimeSeconds`).
+
+## The steps of a pass
+
+At every pass over a Deactivated person, also after `GrantsRemoved` is `True`:
+
+1. The account is disabled and its sessions are ended (as before).
+2. **Mark** (`userLifecycle.accessMark`): the person's namespaces, the ones whose `ownerLabel` label has one of the person's platform
+   usernames as its value, get the label `identity.krateo.io/access=none` (name and value are values). It is set before anything is
+   deleted, and a namespace that cannot be marked stops the pass: nothing is deleted that a policy would make again. If somebody takes the
+   mark off, the next pass sets it again.
+3. **Delete**: RoleBindings and ClusterRoleBindings with a `User` subject that is one of the person's usernames (and, as before, the ones
+   that carry the user label, and the identity resources named in `spec.identityResources`). Never by group.
+4. **Look again** at least ten seconds after the last deletion or mark. The policies that make bindings may bring one back within seconds
+   when they do not know the mark. A binding that is there again is deleted once more, the trigger annotation of the namespace is changed
+   (`accessMark.triggerAnnotation`, the current time) so that the policies look at the namespace again, and after five passes in a row
+   with a binding that came back a `Warning` event (`GrantsCameBack`) names them. The count is kept in the process: a restart starts it
+   over.
+
+The usernames are the ones the controller found with authn for exactly this account (`status.platformUsernames`, condition
+`NamesChecked`), and `spec.username` when nobody signed in with it; a name that cannot be told to be the person's is not marked and not
+deleted, and `GrantsRemoved` says why.
+
+When the person is `Active` again the mark and the trigger annotation are taken off the namespaces. Rights given by hand do not come back.
+
+## Settings
+
+| value | default | meaning |
+|---|---|---|
+| `userLifecycle.accessMark.enabled` | `false` | mark the person's namespaces. Needs `ownerLabel` and `admissionPolicy.enabled`. |
+| `userLifecycle.accessMark.ownerLabel` | `""` | the namespace label whose value is a username. Required with the mark. |
+| `userLifecycle.accessMark.label`, `value` | `identity.krateo.io/access`, `none` | the mark. |
+| `userLifecycle.accessMark.triggerAnnotation` | `identity.krateo.io/access-rechecked-at` | changed when a binding came back. |
+| `userLifecycle.accessMark.administrators` | `groups: [system:masters]` | who else may write the mark (the admission policy). |
+| `userLifecycle.admissionPolicy.enabled` | `false` | the native ValidatingAdmissionPolicies, below. |
+| `userLifecycle.search` | `labelled` | `labelled`: bindings that carry the user label, and those in `spec.targetNamespaces`. `everywhere`: every RoleBinding and ClusterRoleBinding of the cluster, matched by subject or by label. What is found is deleted. |
+| `userLifecycle.sharedBindings` | `delete` | `delete`: a binding that names others too is deleted whole, as before (the others lose it). `report`: never touched, named in the status. |
+| `userLifecycle.sessionLifetimeSeconds` | `0` | how long a session that is already open can last; `0` is unknown and nothing is written. |
+
+`report` is the safer setting. A controller cannot take one person out of a binding that names several: for every change of a RoleBinding
+Kubernetes demands the right to bind that role, so the controller would need the right to bind any role. Deleting needs none of that. An
+administrator takes the person out, with their own rights.
+
+### Rights and policies
+
+- RoleBindings and ClusterRoleBindings: `get`, `list`, `watch`, `delete`, as before. No `create`, `update`, `patch`, `bind`, `escalate`.
+- Namespaces: `get` as before, and **only with the mark on** `list` (the person's namespaces are found by label, read from the API server)
+  and `patch`. No `watch`, `create`, `update`, `delete`.
+- `userLifecycle.admissionPolicy.enabled` renders two ValidatingAdmissionPolicies with their bindings (Kubernetes 1.30 or later):
+  - the controller may change the mark label and the trigger annotation of an existing namespace and nothing else of it; nobody but the
+    controller and the named administrators writes the mark (a namespace created with it included);
+  - nobody deactivates themselves: a request whose username is the `spec.username` of the object, or one of the platform usernames already
+    in its status, cannot set `state: Deactivated`, kubectl included.
+
+  The mark does not render without these policies. Enable them in the release before the mark where you can: the policies and the rights
+  of a single release arrive together, and the controller's rights should never be there without the policy that limits them.
+
+## GrantsRemoved
+
+A condition on the UserLifecycle, written while a Deactivated person has any of the settings above on, removed when the person is `Active`.
+`status.observedGeneration` is the generation it was computed for: read a `True` only when it equals `metadata.generation`.
+
+| status / reason | meaning |
+|---|---|
+| `True` / `NothingLeft` | the search was `everywhere` and nothing names the person any more; the person's namespaces carry the mark; the search was repeated at least ten seconds after the last change |
+| `False` / `Working` | still deleting, or waiting for the second look |
+| `False` / `SharedBindings` | only bindings are left that name others too; named in the message and in `status.left` |
+| `False` / `MarkMissing` | a namespace of the person could not be marked: bindings would come back |
+| `False` / `Limited` | the mark is off or the search is `labelled`: what was not looked at is said in the message. Never `True`. |
+| `False` / `NameNotMapped` | authn is not asked which username the person has, and `spec.username` is not in authn's form (lower case, letters and digits) |
+| `False` / `NameHeldByAnother`, `IdentityNotChecked`, `UserNotFound`, `OwnerUnknown`, `AccountChanged` | it is not certain which usernames are the person's (see `NamesChecked`): nothing is reported as done |
+
+`lastTransitionTime` moves only when the status moves, so it is how long the end has been unfinished, whatever the reason is by now.
+
+`status.left` lists up to 20 grants that are still there (`apiVersion`, `kind`, `namespace`, `name`, `reason`: `Shared` or `NotDeleted`)
+and `status.leftTotal` counts them all; `0` is written, so that none left is not "not computed".
+
+Other fields: `status.deactivatedAt` is when the deactivation took effect: the first pass that acted on `Deactivated` (the time the account
+was disabled, when an earlier release recorded it). It is kept over passes, restarts and changes of reason, does not wait for
+`GrantsRemoved`, and is removed when the person is `Active`. `status.sessionLifetimeSeconds` is the value above, when it is set.
+`status.deprovisionedAt` is removed when the person is `Active`.
+
+### The alert
+
+While `GrantsRemoved` is `False` the controller writes one line per pass and object: message `grants not removed`, with the keys `reason`,
+`ageSeconds` (since `lastTransitionTime`, so it survives a restart and a change of reason), `uid` of the UserLifecycle and `traceId` when
+there is one. No name, no username, no namespace. `Limited` carries `limitedByConfig: true`, so that an alert can leave out what the
+settings chose. An alert on an hour of this line opens an incident; a metric would not.
+
+### Audit
+
+`access.mark.set` and `access.mark.remove` (writer class controller): `object_ref` the namespace, `affected_user` the person, `cause_ref`
+the UserLifecycle, verb `patch`. One record per real change: a mark that somebody removed and the controller sets again is a record of its
+own, and a pass that finds the mark does not write and does not record. Changing the trigger annotation is not a change of the mark and is
+not recorded as one; a Warning event follows five passes with a binding that came back.
+
+## Not covered
+
+Rights through groups until the certificates end. Bindings that Helm or GitOps puts back: named again at every pass, not prevented.
+A binding made by policies that never look at the mark.
