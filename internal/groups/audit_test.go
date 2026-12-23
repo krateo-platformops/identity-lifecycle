@@ -400,3 +400,16 @@ func TestInputErrorsLeaveNoRecord(t *testing.T) {
 		t.Fatalf("records for input errors: %+v", r.rec.entries[before:])
 	}
 }
+
+// The person's id is carried by the membership actions only: on a group's creation, description or deletion the audit
+// library does not take it.
+func TestOnlyJoinAndLeaveCarryThePersonsID(t *testing.T) {
+	r := EmitterRecorder{}
+	for _, action := range []string{ActionCreate, ActionDescribe, ActionDelete, ActionJoin, ActionLeave, ""} {
+		ev := r.event(Entry{Action: action, PersonID: "id-1", Person: "alice", Group: "/example"})
+		want := action == ActionJoin || action == ActionLeave
+		if got := ev.AffectedUserUID != ""; got != want {
+			t.Errorf("action %q: AffectedUserUID set = %v, want %v", action, got, want)
+		}
+	}
+}
