@@ -83,11 +83,7 @@ type nameAnswer struct {
 	at      time.Time
 }
 
-func (a *nameAnswers) get(uid types.UID, q nameQuestion, now time.Time) (authn.Verdict, bool) {
-	return a.getWithin(uid, q, now, answersKept, time.Time{})
-}
-
-// getWithin is get for an answer that is used for `kept` at most, and not at all when it was given before notBefore (zero: any time).
+// getWithin finds an answer that is used for `kept` at most, and not at all when it was given before notBefore (zero: any time).
 func (a *nameAnswers) getWithin(uid types.UID, q nameQuestion, now time.Time, kept time.Duration, notBefore time.Time) (authn.Verdict, bool) {
 	if a == nil {
 		return authn.Verdict{}, false

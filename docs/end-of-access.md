@@ -33,10 +33,10 @@ When the person is `Active` again the mark and the trigger annotation are taken 
 ### The window of a sign-in in progress
 
 For ten minutes after the account was disabled (the moment `status.accountDisabledAt` records, or the first pass that saw the state until
-it is known) the person's names are asked again at every pass, never taken from an earlier answer, and `GrantsRemoved` stays `False`
-(`Working`) even when nothing is left. So a sign-in that was being processed at that moment is covered too: what it writes is found and
-deleted. An answer of authn is used for 30 seconds at most inside the window, and an answer given inside it is not used after it, so
-the last word is always one given after the window ended. The controller comes back by itself when the window ends.
+it is known) the person's names are asked again, an answer of authn counting for 30 seconds at most, and `GrantsRemoved` stays `False`
+(`Working`) even when nothing is left. After the window one fresh answer is always needed: an answer given inside it is not used after
+it. So a sign-in that was being processed at that moment is covered too: what it writes is found and deleted. The controller comes back
+by itself when the window ends.
 
 ## Settings
 
