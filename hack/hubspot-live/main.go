@@ -59,7 +59,7 @@ func run() int {
 		fmt.Println("REFUSED: the account is not the one expected (HUBSPOT_EXPECT_PORTAL_ID)")
 		return 2
 	}
-	fmt.Printf("account: developer test account, portal %d, data hosting %s\n", acc.PortalID, acc.Hosting)
+	fmt.Println("account: developer test account, confirmed")
 
 	forms := os.Getenv("HUBSPOT_FORMS_URL")
 	if forms == "" {

@@ -746,7 +746,7 @@ func ownAddress(email string) bool {
 func (s *suite) sweepLeftovers(ctx context.Context) {
 	const sec = "leftovers"
 	const prefix = "krateo-live-"
-	n, left := 0, 0
+	var t tally
 	st, b, err := s.admin.do(ctx, "POST", "/crm/v3/objects/contacts/search", map[string]any{
 		"filterGroups": []map[string]any{{"filters": []map[string]any{{"propertyName": "email", "operator": "CONTAINS_TOKEN", "value": prefix + "*"}}}},
 		"properties":   []string{"email"}, "limit": 100,
@@ -764,11 +764,7 @@ func (s *suite) sweepLeftovers(ctx context.Context) {
 			if !ownAddress(r.Properties["email"]) {
 				continue // not one of ours: never touched
 			}
-			if _, err := gw.EraseContact(ctx, s.admin.token, r.ID); err != nil {
-				left++
-			} else {
-				n++
-			}
+			s.eraseByID(ctx, gw, s.admin.token, r.ID, &t)
 		}
 	}
 	forms := 0
@@ -785,40 +781,67 @@ func (s *suite) sweepLeftovers(ctx context.Context) {
 			}
 		}
 	}
-	s.rep.info(sec, "an earlier run's leftovers", fmt.Sprintf("%d contacts erased, %d could not be removed, %d forms archived (search status %d)", n, left, forms, st))
+	s.rep.info(sec, "an earlier run's leftovers", fmt.Sprintf("contacts: %s; %d forms archived (search status %d)", t, forms, st))
 }
 
 // ---- clean-up and output -------------------------------------------------------------------------------------------------
 
+// eraseByID erases a contact by id with the controller's client and counts it by the same rule as the controller: erased after a 204, or
+// after a 404 when a new look by id finds it neither live nor archived. Still archived is counted on its own, never as erased.
+func (s *suite) eraseByID(ctx context.Context, gw *hubspot.Client, token, id string, c *tally) {
+	w, err := gw.EraseContact(ctx, token, id)
+	switch {
+	case err != nil:
+		c.left++
+	case w.Status != 404:
+		c.erased++
+	default:
+		ct, _, ferr := gw.FindContact(ctx, token, hubspot.ContactRef{ID: id})
+		switch {
+		case ferr != nil:
+			c.left++
+		case ct == nil:
+			c.erased++
+		case ct.Archived:
+			c.bin++
+		default:
+			c.left++
+		}
+	}
+}
+
+// A tally counts what the tidy-up did to contacts.
+type tally struct{ erased, bin, left int }
+
+func (t tally) String() string {
+	return fmt.Sprintf("%d erased, %d still in the recycle bin (not erased: HubSpot did not take them), %d could not be removed", t.erased, t.bin, t.left)
+}
+
 func (s *suite) cleanup(ctx context.Context) {
 	const sec = "clean-up"
-	erased, left := 0, 0
-	// The administrator's token does the clean-up, with the controller's own client code (erase by object id).
+	var t tally
+	// The set-up key does the clean-up, with the controller's own client code (erase by object id).
 	adm := s.admin.token
 	gw := hubspot.New(hubspot.Config{APIBaseURL: s.apiBase})
 	for _, id := range s.ids {
-		if _, err := gw.EraseContact(ctx, adm, id); err != nil {
-			left++
-		} else {
-			erased++
-		}
+		s.eraseByID(ctx, gw, adm, id, &t)
 	}
 	for _, e := range s.emails {
 		ct, _, err := gw.FindContact(ctx, adm, hubspot.ContactRef{Email: e})
 		if err != nil {
-			left++
+			t.left++
 			continue
 		}
 		if ct == nil {
 			continue
 		}
-		if _, err := gw.EraseContact(ctx, adm, ct.ID); err != nil {
-			left++
-			continue
-		}
-		erased++
+		s.eraseByID(ctx, gw, adm, ct.ID, &t)
 	}
-	s.rep.info(sec, "contacts", fmt.Sprintf("%d erased, %d could not be removed", erased, left))
+	if t.bin > 0 || t.left > 0 {
+		s.rep.fail(sec, "contacts", t.String())
+	} else {
+		s.rep.info(sec, "contacts", t.String())
+	}
 	for _, id := range s.formIDs {
 		st, _, _ := s.admin.do(ctx, "DELETE", "/marketing/v3/forms/"+id, nil)
 		s.rep.info(sec, "form", fmt.Sprintf("archived, status %d (HubSpot deletes an archived form after 3 months)", st))
@@ -832,7 +855,7 @@ func (s *suite) cleanup(ctx context.Context) {
 func (s *suite) reportOut() {
 	var sb strings.Builder
 	sb.WriteString("## hubspot-live: what HubSpot answered\n\n")
-	fmt.Fprintf(&sb, "Account: developer test account (portal %d). Every line is MEASURED against it unless it says otherwise.\n\n", s.acc.PortalID)
+	sb.WriteString("Account: developer test account, confirmed. Every line is MEASURED against it unless it says otherwise.\n\n")
 	sb.WriteString("| section | check | result | detail |\n|---|---|---|---|\n")
 	for _, r := range s.rep.rows {
 		fmt.Fprintf(&sb, "| %s | %s | %s | %s |\n", r.section, strings.ReplaceAll(r.name, "|", "/"), r.status, strings.ReplaceAll(r.text, "|", "/"))

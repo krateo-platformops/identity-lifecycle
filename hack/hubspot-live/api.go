@@ -138,9 +138,26 @@ func errText(b []byte) string {
 	for _, x := range e.Errors {
 		s += "; " + x.Message
 	}
+	return redact(s)
+}
+
+var (
+	reLongNumber = regexp.MustCompile(`[0-9]{5,}`)
+	reTokenLike  = regexp.MustCompile(`(?i)\b(pat|na1|eu1|ap1)-[A-Za-z0-9_-]{6,}`)
+	reQuoted     = regexp.MustCompile(`"[^"]*"|'[^']*'|\[[^\]]*\]`)
+	reAddress    = regexp.MustCompile(`[^\s@]+@[^\s@]+`)
+)
+
+// redact makes a HubSpot message safe for a public log: no number of five digits or more (a portal or object id), nothing that looks like a key,
+// no quoted or bracketed text (a key's, app's or property's name), no address; one line, at most 200 characters.
+func redact(s string) string {
+	s = reAddress.ReplaceAllString(s, "<address>")
+	s = reTokenLike.ReplaceAllString(s, "<key>")
+	s = reQuoted.ReplaceAllString(s, "<text>")
+	s = reLongNumber.ReplaceAllString(s, "<n>")
 	s = strings.Join(strings.Fields(s), " ")
-	if len(s) > 240 {
-		s = s[:240]
+	if len(s) > 200 {
+		s = s[:200]
 	}
 	return s
 }

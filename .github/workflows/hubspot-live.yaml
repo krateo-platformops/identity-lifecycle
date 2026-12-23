@@ -27,8 +27,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: the program is on this branch
+        # GitHub offers this workflow once its file is on the default branch; the program is on the branch that carries it. Started
+        # on a branch without it, fail here and say so (start it with `gh workflow run hubspot-live.yaml --ref <branch>`).
+        run: |
+          if [ ! -f hack/hubspot-live/main.go ]; then
+            echo "::error::hack/hubspot-live is not on this branch (${GITHUB_REF_NAME}): start the workflow on the branch that has it, with --ref"
+            exit 1
+          fi
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
       - name: the program's own tests (no network, no token)
