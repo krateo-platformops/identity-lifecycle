@@ -226,7 +226,7 @@ type UserLifecycleStatus struct {
 	// controller, revocation is expected to happen out-of-band).
 	SessionsRevocation string `json:"sessionsRevocation,omitempty"`
 
-	// DeprovisionedAt: when de-provisioning completed.
+	// DeprovisionedAt: when de-provisioning completed; removed when the user is Active again.
 	DeprovisionedAt *metav1.Time `json:"deprovisionedAt,omitempty"`
 
 	// AccountDisabledAt: when THIS UserLifecycle disabled the account at the
