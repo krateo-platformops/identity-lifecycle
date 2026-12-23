@@ -211,6 +211,9 @@ if [ -n "${UPGRADE_FROM:-}" ]; then
   cexpect "$(kubectl -n krateo-system get pods -l app.kubernetes.io/name=identity-lifecycle -o jsonpath='{.items[*].status.containerStatuses[0].restartCount}' | tr ' ' '\n' | sort -u | tr -d '\n')" 0 "and does not restart"
   cexpect "$(ar "$R_C" '{.spec.consent.processing.sha256}')" "$(sha "$T_IT")" "the record on an existing request survives the old controller (the CRDs are this tree's)"
   cexpect "$(ar "$R_C" '{.spec.decision}')" Approved "and the request is as it was"
+  # the old controller's mail has the old wording up to 0.20.0 (the same rule as the arm's start): look for that subject, and restore it at the end
+  CONFIRM_SUBJECT_C8_SAVED="$CONFIRM_SUBJECT"
+  case "$UPGRADE_FROM" in 0.[0-9].* | 0.1[0-9].* | 0.20.*) CONFIRM_SUBJECT="$CONFIRM_SUBJECT_OLD";; *) CONFIRM_SUBJECT="$CONFIRM_SUBJECT_NEW";; esac
   # the new pod must be up behind the port-forward before the old intake is asked (the forward is bound to a pod that is gone)
   for d in identity-lifecycle-controller identity-lifecycle-intake; do kubectl -n krateo-system rollout status deploy/$d --timeout=180s >/dev/null 2>&1; done
   waitFor 60 curl -sf -o /dev/null http://localhost:18090/healthz && cpass "the old intake answers on its new pod" || cfail "the old intake does not answer"
@@ -250,4 +253,5 @@ YAML
   else
     cfail "no confirmation mail for the way-back submission"
   fi
+  CONFIRM_SUBJECT="$CONFIRM_SUBJECT_C8_SAVED"
 fi
