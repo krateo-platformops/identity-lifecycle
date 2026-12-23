@@ -1162,6 +1162,17 @@ the controller asks the provider to clean up the copy. HubSpot's cleanup:
   legacy and replaced by the dated one; no fallback). With `newsletterSubscriptionTypeId: 0` no question is asked and a contact
   our request created is removed: if the CRM account sends newsletters by other ways (an import, another form, a sales
   action), a contact of ours that was subscribed through them is removed too, so set the type id when the account sends any;
+- every entry of the subscription type counts (an entry may exist per business unit): one `SUBSCRIBED` means subscribed whatever
+  the others say, otherwise one entry that is not clearly "no" is unclear, and an answer that reports errors (`numErrors` or a
+  non-empty `errors`) is unclear. **Open point, to be measured and not loosened before:** HubSpot's documentation does not say what
+  comes back for an address that has no status at all (entries with `NOT_SPECIFIED`, an empty list, or a 404). An empty list or a
+  404 is unclear here, so if that is the normal answer for a person who left the newsletter unticked, the cleanup would never remove
+  that person's contact. The first thing `hack/hubspot-live` shows after the known subscriber is exactly this: the HTTP code and the
+  list for a contact without any newsletter answer;
+- **an erase answered with 404 is not proof**: `erased` is recorded only after HubSpot's 204, or after a 404 when a new look by id
+  finds the contact neither live nor in the recycle bin. If it is still there (HubSpot may not erase one in the recycle bin), the
+  request stays with `RetentionBlocked` and a condition that says a person has to restore the contact in HubSpot, after which the next
+  attempt erases it;
 - no contact found: done, with nothing to remove, and the request is **not** blocked.
 
 The result is `status.crm.retentionResult` (`archived`, `erased`, `cleared`, `notfound`, or `removedearlier` when an interrupted cleanup finds the contact already gone) with `retentionDoneAt`, recorded **before**

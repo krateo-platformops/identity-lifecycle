@@ -25,6 +25,9 @@ type fake struct {
 	ref        ContactRef
 	erased     string
 	onCall     func(string)
+	// eraseStatus, when set, is what the permanent delete answers; vanishOnErase makes the contact unfindable once it was asked.
+	eraseStatus   int
+	vanishOnErase bool
 }
 
 func (f *fake) rec(k string) {
@@ -39,6 +42,9 @@ func (f *fake) FindContact(_ context.Context, tok string, ref ContactRef) (*Cont
 	if tok != "tok" {
 		return nil, Write{}, errors.New("wrong token")
 	}
+	if f.vanishOnErase && f.erased != "" {
+		return nil, Write{}, f.findErr
+	}
 	return f.contact, Write{}, f.findErr
 }
 func (f *fake) Subscribed(context.Context, string, string, int64) (Subscription, Write, error) {
@@ -52,6 +58,9 @@ func (f *fake) ArchiveContact(context.Context, string, string) (Write, error) {
 func (f *fake) EraseContact(_ context.Context, _ string, id string) (Write, error) {
 	f.rec("erase")
 	f.erased = id
+	if f.eraseStatus != 0 {
+		return Write{Method: http.MethodPost, Status: f.eraseStatus}, nil
+	}
 	return Write{Method: http.MethodPost, Status: 204}, nil
 }
 func (f *fake) UpdateContact(_ context.Context, _ string, ref ContactRef, p map[string]string) (Write, error) {

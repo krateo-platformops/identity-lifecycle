@@ -94,6 +94,12 @@ type UnclearError struct{ Reason string }
 
 func (e *UnclearError) Error() string { return "the CRM's answer is unclear: " + e.Reason }
 
+// An ActionError is a refusal the cleanup cannot get past by itself: the CRM did not do what was asked and a person has to act
+// (Needed says what). The request stays, with the hint in its condition, and the cleanup is tried again.
+type ActionError struct{ Needed string }
+
+func (e *ActionError) Error() string { return "the CRM did not remove the contact: " + e.Needed }
+
 // A Provider is a CRM the controller copies requests into.
 type Provider interface {
 	// Name is the provider's name, as `provider` is set in the values: "hubspot".

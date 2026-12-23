@@ -417,8 +417,10 @@ func (c *Client) Subscribed(ctx context.Context, token, email string, subscripti
 		return Subscription{}, w, err
 	}
 	var out struct {
-		Status  string `json:"status"`
-		Results []struct {
+		Status    string            `json:"status"`
+		NumErrors int               `json:"numErrors"`
+		Errors    []json.RawMessage `json:"errors"`
+		Results   []struct {
 			SubscriptionID flexID `json:"subscriptionId"`
 			Status         string `json:"status"`
 			LegalBasis     string `json:"legalBasis"`
@@ -430,21 +432,37 @@ func (c *Client) Subscribed(ctx context.Context, token, email string, subscripti
 	if out.Status != "COMPLETE" {
 		return Subscription{}, w, unclear("the subscription status answer is not complete")
 	}
+	// Every entry of the type counts (an entry may exist per business unit, and nothing says the type appears once): one
+	// SUBSCRIBED is subscribed whatever the others say; otherwise one entry that is not clearly "no" is unclear; only entries that
+	// are all NOT_SPECIFIED or UNSUBSCRIBED are "not subscribed".
 	want := fmt.Sprintf("%d", subscriptionTypeID)
+	var clear *Subscription
+	unknown, seen := false, false
 	for _, r := range out.Results {
 		if string(r.SubscriptionID) != want {
 			continue
 		}
+		seen = true
 		switch r.Status {
 		case "SUBSCRIBED":
 			return Subscription{Subscribed: true, Status: r.Status, LegalBasis: r.LegalBasis}, w, nil
 		case "NOT_SPECIFIED", "UNSUBSCRIBED":
-			return Subscription{Status: r.Status, LegalBasis: r.LegalBasis}, w, nil
+			if clear == nil {
+				clear = &Subscription{Status: r.Status, LegalBasis: r.LegalBasis}
+			}
 		default:
-			return Subscription{}, w, unclear("the subscription type has a status this code does not know")
+			unknown = true
 		}
 	}
-	return Subscription{}, w, unclear("the subscription type is not in the answer")
+	switch {
+	case out.NumErrors > 0 || len(out.Errors) > 0:
+		return Subscription{}, w, unclear("the subscription status answer reports errors")
+	case !seen:
+		return Subscription{}, w, unclear("the subscription type is not in the answer")
+	case unknown:
+		return Subscription{}, w, unclear("the subscription type has a status this code does not know")
+	}
+	return *clear, w, nil
 }
 
 // ArchiveContact implements Gateway.

@@ -67,7 +67,7 @@ const (
 	bodyRetentionDeleted                            = "access request data deleted after retention"
 	bodyCRMArchived                                 = "crm contact archived after retention"
 	bodyCRMErased                                   = "crm contact erased permanently after retention"
-	bodyCRMNotFoundRecoverable                      = "crm contact not found by its address at retention: it may still be restorable in the CRM's recycle bin, nothing was done"
+	bodyCRMNotFoundRecoverable                      = "crm contact not live at retention: it may still be restorable in the CRM's recycle bin, nothing was done"
 	bodyCRMCleared                                  = "crm contact properties cleared after retention"
 	bodyCRMCleanupStarted                           = "crm contact cleanup after retention started"
 	bodyCRMCleanupFailed                            = "crm contact cleanup after retention failed"
@@ -562,7 +562,10 @@ func (r *retention) cleanCRM(ctx context.Context, cr *accessrequestv1alpha1.Acce
 			r.log.Info("The CRM cleanup of a request past its retention failed; retried on backoff", "request", cr.Name, "error", err.Error())
 			msg := "the CRM copy of the request is not cleaned up yet (the CRM did not answer or refused): the request holds the only link to the contact"
 			var unclear *crm.UnclearError
-			if errors.As(err, &unclear) {
+			var action *crm.ActionError
+			if errors.As(err, &action) {
+				msg = "the CRM copy of the request is not cleaned up yet (" + action.Needed + "): the request holds the only link to the contact"
+			} else if errors.As(err, &unclear) {
 				msg = "the CRM copy of the request is not cleaned up yet (the CRM gave no clear answer whether the contact is subscribed to the newsletter, so it is left untouched): the request holds the only link to the contact"
 			}
 			if herr := r.hold(ctx, cr, now, accessrequestv1alpha1.ReasonCRMCleanupPending, msg); herr != nil {

@@ -767,7 +767,7 @@ done
 check_order hs-er-new "$UID_ERN" "$(em hs-er-new)" erase "crm contact erased permanently after retention"
 check_order hs-er-sub "$UID_ERS" "$(em hs-er-sub)" clear "crm contact properties cleared after retention"
 check_order hs-er-pre "$UID_ERP" "$(em hs-er-pre)" clear "crm contact properties cleared after retention"
-check_order hs-er-none "$UID_ERX" "$(em hs-er-none)" none "crm contact not found by its address at retention: it may still be restorable"
+check_order hs-er-none "$UID_ERX" "$(em hs-er-none)" none "crm contact not live at retention: it may still be restorable"
 expect "$(hs_n "$(em hs-er-none)" erase)" 0 "hs-er-none: nothing was erased (the contact may be in the recycle bin)"
 expect "$(audit_all | jq --arg n "$UID_ERN" '[.[] | select(.a["krateo.audit.cause_ref.uid"] == $n and .a["krateo.action"] == "accessrequest.crm_cleanup" and (.raw | contains("archived")))] | length')" 0 "hs-er-new: no cleanup record says archived"
 expect "$(audit_all | jq '[.[] | select(.raw | test("e2e.example.invalid"))] | length')" 0 "no record of the trail carries an email address (erase leg)"

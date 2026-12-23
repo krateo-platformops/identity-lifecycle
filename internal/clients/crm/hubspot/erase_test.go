@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -245,5 +246,73 @@ func TestFindContactArchivedLookup(t *testing.T) {
 	ct, _, err = c.FindContact(context.Background(), "tok", ContactRef{Email: "a@example.com"})
 	if err != nil || ct != nil || len(uris) != 1 || strings.Contains(uris[0], "archived") {
 		t.Fatalf("by address: %+v %v %v", ct, err, uris)
+	}
+}
+
+// An erase answered with 404 is not proof: it counts only when a new look by id finds the contact neither live nor archived.
+func TestEraseAnsweredWith404(t *testing.T) {
+	copied := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	for _, c := range []struct {
+		name       string
+		contact    *Contact
+		vanish     bool
+		wantErased bool
+		wantAction bool
+	}{
+		{"404 and the contact is gone everywhere: done", &Contact{ID: "42", CreatedAt: copied.Add(time.Second)}, true, true, false},
+		{"404 and the contact is still in the recycle bin: held", &Contact{ID: "42", CreatedAt: copied.Add(time.Second), Archived: true}, false, false, true},
+		{"404 and the contact is still live: held", &Contact{ID: "42", CreatedAt: copied.Add(time.Second)}, false, false, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := &fake{contact: c.contact, eraseStatus: http.StatusNotFound, vanishOnErase: c.vanish}
+			p := NewProviderOn(f, Config{ContactRemoval: RemovalErase}, tokenFile(t, "tok"))
+			res, err := p.Cleanup(context.Background(), crm.Request{Email: "a@example.invalid"}, crm.Origin{Portal: true, CopiedAt: &copied})
+			var act *crm.ActionError
+			if c.wantErased && (err != nil || res != crm.ResultErased) {
+				t.Fatalf("want erased: %q %v", res, err)
+			}
+			if c.wantAction && (!errors.As(err, &act) || res != "" || strings.Contains(err.Error(), "a@example") || act.Needed == "") {
+				t.Fatalf("want an action error that records nothing as erased: %q %v", res, err)
+			}
+		})
+	}
+}
+
+// Every entry of the type counts, in any order; errors listed with COMPLETE make the answer unclear.
+func TestSubscribedSeveralEntries(t *testing.T) {
+	body := ""
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(body)) }))
+	defer srv.Close()
+	c := New(Config{APIBaseURL: srv.URL})
+	e := func(id int, st string) string {
+		return `{"subscriptionId":` + strconv.Itoa(id) + `,"status":"` + st + `"}`
+	}
+	wrap := func(extra string, entries ...string) string {
+		return `{"status":"COMPLETE",` + extra + `"results":[` + strings.Join(entries, ",") + `]}`
+	}
+	for _, tc := range []struct {
+		name       string
+		body       string
+		subscribed bool
+		unclear    bool
+	}{
+		{"subscribed first", wrap("", e(7, "SUBSCRIBED"), e(7, "UNSUBSCRIBED")), true, false},
+		{"subscribed last", wrap("", e(7, "UNSUBSCRIBED"), e(7, "SUBSCRIBED")), true, false},
+		{"subscribed and unknown", wrap("", e(7, "PENDING"), e(7, "SUBSCRIBED")), true, false},
+		{"not subscribed in both", wrap("", e(7, "NOT_SPECIFIED"), e(7, "UNSUBSCRIBED")), false, false},
+		{"one no and one unknown, either order", wrap("", e(7, "UNSUBSCRIBED"), e(7, "PENDING")), false, true},
+		{"one unknown and one no", wrap("", e(7, "PENDING"), e(7, "UNSUBSCRIBED")), false, true},
+		{"errors counted", wrap(`"numErrors":1,`, e(7, "UNSUBSCRIBED")), false, true},
+		{"errors listed", wrap(`"errors":[{"message":"x"}],`, e(7, "UNSUBSCRIBED")), false, true},
+		{"another type subscribed does not count", wrap("", e(8, "SUBSCRIBED"), e(7, "UNSUBSCRIBED")), false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body = tc.body
+			sub, _, err := c.Subscribed(context.Background(), "tok", "a@example.com", 7)
+			var u *crm.UnclearError
+			if tc.unclear != errors.As(err, &u) || (!tc.unclear && err != nil) || sub.Subscribed != tc.subscribed {
+				t.Fatalf("%+v %v", sub, err)
+			}
+		})
 	}
 }

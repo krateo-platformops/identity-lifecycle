@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"strconv"
 	"strings"
@@ -167,7 +168,7 @@ func (p *Provider) Cleanup(ctx context.Context, r crm.Request, o crm.Origin) (st
 		case !byUs || subscribed:
 			return crm.ResultNotFoundRecoverable, nil
 		case erase:
-			if _, err := p.gw.EraseContact(ctx, tok, ct.ID); err != nil {
+			if err := p.erase(ctx, tok, ct.ID); err != nil {
 				return "", err
 			}
 			return crm.ResultErased, nil
@@ -177,7 +178,7 @@ func (p *Provider) Cleanup(ctx context.Context, r crm.Request, o crm.Origin) (st
 	}
 	if byUs && !subscribed {
 		if erase {
-			if _, err := p.gw.EraseContact(ctx, tok, ct.ID); err != nil {
+			if err := p.erase(ctx, tok, ct.ID); err != nil {
 				return "", err
 			}
 			return crm.ResultErased, nil
@@ -195,6 +196,31 @@ func (p *Provider) Cleanup(ctx context.Context, r crm.Request, o crm.Origin) (st
 		return "", err
 	}
 	return crm.ResultCleared, nil
+}
+
+// erase deletes the contact permanently. The result is "erased" only after HubSpot's 204, or after a 404 when a new look by id finds the
+// contact neither live nor in the recycle bin. A 404 for a contact that is still there (HubSpot may not erase one that is archived) is
+// not an erasure: it is an error that says what a person has to do, and the request stays.
+func (p *Provider) erase(ctx context.Context, tok, id string) error {
+	w, err := p.gw.EraseContact(ctx, tok, id)
+	if err != nil {
+		return err
+	}
+	if w.Status != http.StatusNotFound {
+		return nil
+	}
+	ct, _, err := p.gw.FindContact(ctx, tok, ContactRef{ID: id})
+	if err != nil {
+		return err
+	}
+	switch {
+	case ct == nil:
+		return nil // gone everywhere: done
+	case ct.Archived:
+		return &crm.ActionError{Needed: "HubSpot answered the permanent delete with 404 although the contact is still in its recycle bin: restore the contact in HubSpot, the next attempt erases it"}
+	default:
+		return &crm.ActionError{Needed: "HubSpot answered the permanent delete with 404 although the contact is still there: check the account's rights for permanent deletion"}
+	}
 }
 
 func contactRef(r crm.Request) ContactRef {

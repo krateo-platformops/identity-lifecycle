@@ -485,6 +485,45 @@ func (s *suite) scenarioSubscriber(ctx context.Context) bool {
 	return !first
 }
 
+// scenarioNoAnswer shows what the subscription API answers for a contact whose person left the newsletter unticked (and for an address HubSpot
+// knows nothing about), and whether the controller's check calls it clear. The rule is not loosened by this: it only measures.
+func (s *suite) scenarioNoAnswer(ctx context.Context) {
+	const sec = "no newsletter answer"
+	email, _, _, ok := s.created(ctx, sec, "newsletter unticked", s.provArchive, "noans", false)
+	if ok {
+		time.Sleep(8 * time.Second)
+		s.rep.info(sec, "a contact with the newsletter unticked", s.rawStatuses(ctx, email))
+		sub, _, err := s.gw.Subscribed(ctx, s.ctrlTok, email, s.typeID)
+		s.rep.info(sec, "the controller's check for it", fmt.Sprintf("subscribed %v, status %q, error %v (an unclear answer here means the cleanup would not remove such a contact)", sub.Subscribed, sub.Status, errOrNil(err)))
+	}
+	stranger := s.newEmail("stranger")
+	s.rep.info(sec, "an address HubSpot knows nothing about", s.rawStatuses(ctx, stranger))
+}
+
+// rawStatuses describes the dated status answer: the HTTP code, how many entries, and the status of each entry of the newsletter type.
+func (s *suite) rawStatuses(ctx context.Context, email string) string {
+	st, b, err := s.ctrl.do(ctx, "GET", hubspot.StatusesPath+url.PathEscape(email)+"?channel=EMAIL", nil)
+	if err != nil {
+		return "transport error"
+	}
+	if st != 200 {
+		return fmt.Sprintf("HTTP %d %s", st, errText(b))
+	}
+	var d struct {
+		Status    string           `json:"status"`
+		NumErrors int              `json:"numErrors"`
+		Results   []map[string]any `json:"results"`
+	}
+	_ = json.Unmarshal(b, &d)
+	var mine []string
+	for _, r := range d.Results {
+		if str(r, "subscriptionId") == strconv.FormatInt(s.typeID, 10) {
+			mine = append(mine, str(r, "status")+"/"+str(r, "legalBasis"))
+		}
+	}
+	return fmt.Sprintf("HTTP 200, status %s, numErrors %d, %d entries in all, entries of the newsletter type: %v", d.Status, d.NumErrors, len(d.Results), mine)
+}
+
 // unsubscribe tries the dated endpoint and then the v3 one; it reports what each answered.
 func (s *suite) unsubscribe(ctx context.Context, email string) string {
 	st, b, _ := s.admin.do(ctx, "POST", "/communication-preferences/2026-09/statuses/"+url.PathEscape(email), map[string]any{

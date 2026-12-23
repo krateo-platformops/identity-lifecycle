@@ -115,6 +115,8 @@ func run() int {
 		// The first real check: a contact known to be subscribed is reported as subscribed by the controller's check. If it
 		// is not, no removal scenario means anything and none is run.
 		if s.scenarioSubscriber(ctx) {
+			// The second thing: what HubSpot answers for a contact that has no newsletter answer at all.
+			s.scenarioNoAnswer(ctx)
 			s.scenarioArchive(ctx)
 			s.scenarioErase(ctx)
 			s.scenarioHandArchived(ctx)
