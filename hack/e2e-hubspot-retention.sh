@@ -66,6 +66,26 @@ diagnose() {
   kubectl -n "$NS" get accessrequests -o yaml 2>&1 | head -150
 }
 
+# keep <tag>: with KEEP_DIR set, the collector's file and the controller's whole log are copied there (the controller is replaced
+# by a rollout in step 6b, so its log of the earlier steps must be taken before). Nothing is done without KEEP_DIR.
+keep() {
+  [ -n "${KEEP_DIR:-}" ] || return 0
+  mkdir -p "$KEEP_DIR"
+  kubectl -n "$KS" exec deploy/otel -c reader -- cat /data/logs.json > "$KEEP_DIR/collector-$1.json" 2>/dev/null
+  kubectl -n "$KS" logs deploy/identity-lifecycle-controller --timestamps > "$KEEP_DIR/controller-$1.log" 2>&1
+  kubectl -n "$KS" get pods -o wide > "$KEEP_DIR/pods-$1.txt" 2>&1
+}
+# dump_cleanup <uid>: every crm_cleanup record of the request, one line each: time, observed time, phase, outcome, request id, body,
+# and the resource attributes of the record's batch (the pod that sent it).
+dump_cleanup() {
+  kubectl -n "$KS" exec deploy/otel -c reader -- cat /data/logs.json 2>/dev/null | audit_lines \
+  | jq -c --arg n "$1" '.resourceLogs[]? | .resource.attributes as $res | .scopeLogs[]? | .logRecords[]?
+      | . as $r | ((.attributes // []) | map({(.key): (.value | to_entries[0].value)}) | add // {}) as $a
+      | select($a["krateo.audit.cause_ref.uid"] == $n and $a["krateo.action"] == "accessrequest.crm_cleanup")
+      | {t: .timeUnixNano, observed: .observedTimeUnixNano, phase: $a["krateo.audit.record_phase"], outcome: $a["krateo.audit.outcome"],
+         id: $a["krateo.audit.request_id"], body: (.body.stringValue // .body), res: $res}' 2>&1 | sort
+}
+
 ADMIN=(--as=e2e-admin --as-group=admins)
 CTRL=system:serviceaccount:$KS:identity-lifecycle-controller
 ar() { kubectl -n "$NS" get accessrequest "$1" -o jsonpath="$2" 2>/dev/null; }
@@ -486,6 +506,9 @@ audit_all() {
 uid_rec_count() { # uid_rec_count <uid> <action>
   audit_all | jq --arg n "$1" --arg a "$2" '[.[] | select(.a["krateo.audit.cause_ref.uid"] == $n and .a["krateo.action"] == $a)] | length'
 }
+uid_rec_phase() { # uid_rec_phase <uid> <action> <phase>: the records of the action in the phase (intent or result)
+  audit_all | jq --arg n "$1" --arg a "$2" --arg p "$3" '[.[] | select(.a["krateo.audit.cause_ref.uid"] == $n and .a["krateo.action"] == $a and .a["krateo.audit.record_phase"] == $p)] | length'
+}
 uid_rec_ts() { # the earliest timestamp (ms) of the record
   audit_all | jq -r --arg n "$1" --arg a "$2" '[.[] | select(.a["krateo.audit.cause_ref.uid"] == $n and .a["krateo.action"] == $a) | .ts | tonumber / 1000000 | floor] | min // 0 | tostring'
 }
@@ -681,6 +704,8 @@ NI=$(crm_count "$UID_DOWN" intent); NF=$(crm_count "$UID_DOWN" result failure); 
 expect "$(audit_all | jq --arg n "$UID_DOWN" '[.[] | select(.a["krateo.audit.cause_ref.uid"] == $n and .a["krateo.action"] == "accessrequest.crm_cleanup") | .a["krateo.audit.request_id"]] | group_by(.) | map(length) | unique | join(",")' -r)" 2 "hs-down: every cleanup request id has exactly one intent and one result (a new id for each attempt)"
 expect "$(audit_all | jq '[.[] | select(.a["krateo.action"] == "accessrequest.crm_cleanup")] | group_by(.a["krateo.audit.request_id"]) | map(select((map(.a["krateo.audit.record_phase"]) | sort) != ["intent","result"])) | length')" 0 "no cleanup intent is left without its result, and no result without its intent, in the whole trail"
 exists hs-pend && pass "hs-pend (Pending) survived the whole run" || fail "a pending request was deleted"
+if [ "$FAILS" -ne 0 ]; then echo "--- hs-down: its crm_cleanup records"; dump_cleanup "$UID_DOWN"; fi
+keep after-step-6
 
 step "6b. formUsernameProperty=username: the submission carries the username; a kept contact has it cleared, an archived one is archived"
 # The chart value is the only switch: upgrade the release with it set (the upgrade resets the plain-http HubSpot URLs).
@@ -813,7 +838,10 @@ kubectl -n "$NS" "${ADMIN[@]}" delete accessrequest hs-del --wait=false >/dev/nu
 waitFor 120 gone hs-del && pass "hs-del: the request is gone (the finalizer came off after the cleanup)" || { fail "hs-del still there: $(ar hs-del '{.status.crm} {.status.conditions}')"; diagnose; }
 hs_has "$(em hs-del)" && fail "hs-del: its contact is still in HubSpot" || pass "hs-del: its contact was erased from HubSpot"
 expect "$(hs_n "$(em hs-del)" erase)" 1 "hs-del: erased once, by object id"
-expect "$(wait_count 60 uid_rec_has "$UID_DEL" accessrequest.crm_cleanup "crm contact erased permanently after retention")" 1 "hs-del: one crm_cleanup record says erased"
+# A cleanup that a deletion started has its own texts ("... at the request's deletion"), never retention's.
+expect "$(wait_count 60 uid_rec_has "$UID_DEL" accessrequest.crm_cleanup "crm contact erased permanently at the request's deletion")" 1 "hs-del: one crm_cleanup record says erased at the request's deletion"
+expect "$(uid_rec_has "$UID_DEL" accessrequest.crm_cleanup "crm contact erased permanently after retention")" 0 "hs-del: no crm_cleanup record carries retention's text (a deletion started the cleanup)"
+expect "$(uid_rec_has "$UID_DEL" accessrequest.crm_cleanup "crm contact cleanup at the request's deletion started")" 1 "hs-del: one crm_cleanup intent says the cleanup at the deletion started"
 # The person applies again with the same address: HubSpot holds nothing for it, so the answer is absent and the next rejection erases again.
 mkar hs-del hsdel2
 waitFor 60 phase_is hs-del Pending || fail "hs-del (again) never reached Pending"
@@ -825,7 +853,10 @@ waitFor $(( RET_S + 150 )) gone hs-del && pass "hs-del (again): deleted after th
 hs_has "$(em hs-del)" && fail "hs-del (again): its contact is still in HubSpot" || pass "hs-del (again): its contact was erased by retention"
 expect "$(hs_n "$(em hs-del)" erase)" 2 "hs-del: erased a second time, by retention"
 expect "$(wait_count 60 uid_rec_has "$UID_DEL2" accessrequest.crm_cleanup "crm contact erased permanently after retention")" 1 "hs-del (again): one crm_cleanup record says erased, before the retention deletion record"
-expect "$(wait_count 60 uid_rec_count "$UID_DEL2" accessrequest.retention_delete)" 1 "hs-del (again): the retention deletion record follows"
+# The deletion by retention is two records with one request id (the intent, then the result): one of each.
+expect "$(wait_count 60 uid_rec_phase "$UID_DEL2" accessrequest.retention_delete result)" 1 "hs-del (again): the retention deletion result record follows"
+expect "$(uid_rec_phase "$UID_DEL2" accessrequest.retention_delete intent)" 1 "hs-del (again): and one retention deletion intent record"
+expect "$(uid_rec_has "$UID_DEL2" accessrequest.crm_cleanup "at the request's deletion")" 0 "hs-del (again): no crm_cleanup record carries the deletion's texts (retention started the cleanup)"
 
 step "7. the render refuses the CRM copy without its deletion, and renders the token ExternalSecret"
 # helm template reads no cluster, so the authn CRD gate (a lookup) is told the CRD is verified.
@@ -846,5 +877,6 @@ printf '%s\n' "$es" | grep -q "apiVersion: external-secrets.io/v1" && pass "... 
 "${RENDER[@]}" 2>&1 | grep -qx "kind: ExternalSecret" && fail "an ExternalSecret rendered by default" || pass "control: off by default, no ExternalSecret"
 "${RENDER[@]}" --set accessRequest.crm.hubspot.externalSecret.enabled=true >/dev/null 2>&1 && fail "externalSecret without storeRef.name and remoteKey was accepted" || pass "externalSecret.enabled without storeRef.name and remoteKey is refused"
 
+keep end
 echo
 if [ "$FAILS" -eq 0 ]; then echo "ALL PASS"; else echo "$FAILS FAILED"; diagnose; exit 1; fi
