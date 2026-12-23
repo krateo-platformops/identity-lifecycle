@@ -95,7 +95,7 @@ PLAYWRIGHT_VERSION="${PLAYWRIGHT_VERSION:-1.49.1}"
 KYVERNO_CHART_VERSION="${KYVERNO_CHART_VERSION:-3.9.2}" # Kyverno v1.19.2 (policies.kyverno.io/v1)
 KOG_VERSION="${KOG_VERSION:-0.29.0}" OASGEN_VERSION="${OASGEN_VERSION:-1.18.0}" SNOWPLOW_VERSION="${SNOWPLOW_VERSION:-1.12.96}"   # the same as env: of the workflow (the render check compares them)
 REALM_CHART_VERSION="${REALM_CHART_VERSION:-0.26.0}" # only printed: the realm chart is rendered by the caller
-UPGRADE_FROM="${UPGRADE_FROM:-0.19.0}"               # the published release the upgrade arm starts from (pinned, not "the last one")
+UPGRADE_FROM="${UPGRADE_FROM:-0.20.0}"               # the last published release without AccountInvitation: the upgrade arm starts from it (pinned)
 AUTHN_VERSION="${AUTHN_VERSION:-0.81.0}"   # the reservation arm needs >= 0.82.0 (the workflow gives it AUTHN_VERSION_RESERVATION)
 NS="${NS:-krateo-access-requests}"            # accessRequest.namespace, where invitations live
 ALLOWED="${ALLOWED_GROUP:-/tenants}"          # a group of the realm chart; accountInvitation.allowedGroups

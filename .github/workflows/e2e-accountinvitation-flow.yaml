@@ -104,7 +104,7 @@ env:
   AUTHN_VERSION: "0.81.0"
   AUTHN_VERSION_RESERVATION: "0.83.0"     # the first authn that tells a reservation from a first sign-in is 0.82.0
   REALM_CHART_VERSION: "0.26.0"
-  UPGRADE_FROM: "0.19.0"                  # the published release the upgrade arm starts from (pinned, not "the last one")
+  UPGRADE_FROM: "0.20.0"                  # the last published release without AccountInvitation: the upgrade arm starts from it (pinned)
   HELM_VERSION: "v3.19.0"
   KIND_VERSION: "v0.33.0"
   KUBECTL_VERSION: "v1.36.8"
