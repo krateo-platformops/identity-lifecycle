@@ -55,16 +55,16 @@ func TestSubscribedUnclearCases(t *testing.T) {
 	}
 }
 
-// For every unclear answer nothing is removed: no archive request is sent, nothing is cleared.
+// For both settings and every unclear answer, nothing is removed: no archive and no erase request is sent, nothing is cleared.
 func TestUnclearAnswerRemovesNothing(t *testing.T) {
 	copied := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	ours := &Contact{ID: "42", CreatedAt: copied.Add(time.Second)}
 	unclearErr := &crm.UnclearError{Reason: "x"}
-	for _, removal := range []string{"archive"} {
+	for _, removal := range []string{RemovalArchive, RemovalErase} {
 		for name, serr := range map[string]error{"unclear": unclearErr, "transport": errors.New("hubspot: read communication preferences: timeout")} {
 			t.Run(removal+" "+name, func(t *testing.T) {
 				f := &fake{contact: ours, subErr: serr}
-				p := NewProviderOn(f, Config{NewsletterSubscriptionTypeID: 7}, tokenFile(t, "tok"))
+				p := NewProviderOn(f, Config{NewsletterSubscriptionTypeID: 7, ContactRemoval: removal}, tokenFile(t, "tok"))
 				res, err := p.Cleanup(context.Background(), crm.Request{Email: "a@example.invalid"}, crm.Origin{Portal: true, CopiedAt: &copied})
 				if err == nil || res != "" || strings.Join(f.calls, ",") != "find,subscribed" {
 					t.Fatalf("result %q err %v calls %v", res, err, f.calls)
