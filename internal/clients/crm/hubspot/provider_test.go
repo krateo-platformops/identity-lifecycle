@@ -24,9 +24,15 @@ type fake struct {
 	updated    map[string]string
 	ref        ContactRef
 	erased     string
+	onCall     func(string)
 }
 
-func (f *fake) rec(k string) { f.calls = append(f.calls, k) }
+func (f *fake) rec(k string) {
+	f.calls = append(f.calls, k)
+	if f.onCall != nil {
+		f.onCall(k)
+	}
+}
 func (f *fake) FindContact(_ context.Context, tok string, ref ContactRef) (*Contact, Write, error) {
 	f.rec("find")
 	f.ref = ref

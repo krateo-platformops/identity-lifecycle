@@ -333,6 +333,13 @@ spec:
                     description: 'Provider: the CRM the copy is in (accessRequest.crm.provider).'
                     maxLength: 64
                     type: string
+                  retentionContactId:
+                    description: |-
+                      RetentionContactID: the CRM's own id of the contact the cleanup found, stored before the cleanup changes anything. A later
+                      attempt (the first was interrupted) looks the contact up by this id and not by the address again, so that a contact that is
+                      gone, or that sits in the CRM's recycle bin, is told from one that never existed. Cleared when the result is recorded.
+                    maxLength: 64
+                    type: string
                   retentionDoneAt:
                     description: |-
                       RetentionDoneAt: when the retention cleanup of the CRM copy was done (the contact
@@ -371,13 +378,14 @@ spec:
                     type: string
                   retentionResult:
                     description: |-
-                      RetentionResult: what the cleanup did: archived, erased, cleared, notfound, or removedearlier (the contact was
+                      RetentionResult: what the cleanup did: archived, erased, cleared, notfound, notfoundrecoverable (see the constant), or removedearlier (the contact was
                       already gone when an interrupted cleanup was resumed: an earlier try of it presumably removed the contact).
                     enum:
                     - archived
                     - erased
                     - cleared
                     - notfound
+                    - notfoundrecoverable
                     - removedearlier
                     type: string
                   syncedAt:

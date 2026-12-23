@@ -110,6 +110,7 @@ func TestInterruptedEraseSaysRemovedEarlier(t *testing.T) {
 	cr := h.mustExist("old")
 	acc := metav1.NewTime(h.now)
 	cr.Status.CRM.RetentionRequestID, cr.Status.CRM.RetentionIntentAt = "11111111-1111-4111-8111-111111111111", &acc
+	cr.Status.CRM.RetentionContactID = "42"
 	if err := h.kube.Status().Update(context.Background(), cr); err != nil {
 		t.Fatal(err)
 	}
@@ -120,5 +121,68 @@ func TestInterruptedEraseSaysRemovedEarlier(t *testing.T) {
 	}
 	if res := h.sink.result(auditActionCRMCleanup); res.Message != bodyCRMRemovedEarlier || res.Outcome != audit.OutcomeSuccess {
 		t.Fatalf("result %q %s", res.Message, res.Outcome)
+	}
+}
+
+// The contact's id is stored before the CRM is changed, kept on a failed attempt, and cleared once the result is recorded.
+func TestEraseStoresTheContactIDBeforeTheCallAndKeepsItOnFailure(t *testing.T) {
+	form := at0(2 * retentionWindow)
+	gw := &eraseGateway{fakeGateway: &fakeGateway{contact: &hubspot.Contact{ID: "42", CreatedAt: form.Add(time.Second)}}, err: errors.New("hubspot: erase contact: unexpected status 503")}
+	h := hsRetHarness(t, gw.fakeGateway, form, true)
+	h.ret.c.crm = hubspot.NewProviderOn(gw, hubspot.Config{NewsletterSubscriptionTypeID: 7, ContactRemoval: hubspot.RemovalErase}, tokenPath(t))
+	h.sweep()
+	cr := h.mustExist("old")
+	if cr.Status.CRM.RetentionContactID != "42" || cr.Status.CRM.RetentionDoneAt != nil {
+		t.Fatalf("status %+v", cr.Status.CRM)
+	}
+	// the next attempt goes by the number
+	gw.err = nil
+	cr.Status.CRM.RetentionNextAttemptAt = nil
+	if err := h.kube.Status().Update(context.Background(), cr); err != nil {
+		t.Fatal(err)
+	}
+	gw.calls = nil
+	h.sweep()
+	h.mustBeDeleted("old")
+	if got := gw.kinds(); !strings.HasPrefix(got, "find") || gw.calls[0].arg != "42|" {
+		t.Fatalf("the second attempt looked the contact up by %q (calls %s), want the id", gw.calls[0].arg, got)
+	}
+}
+
+// Erase: a contact not found by address and with no stored id may sit in the recycle bin: a result of its own, nothing erased.
+func TestEraseNotFoundByAddressIsNotFoundRecoverable(t *testing.T) {
+	form := at0(2 * retentionWindow)
+	gw := &eraseGateway{fakeGateway: &fakeGateway{}}
+	h := hsRetHarness(t, gw.fakeGateway, form, true)
+	h.ret.c.crm = hubspot.NewProviderOn(gw, hubspot.Config{NewsletterSubscriptionTypeID: 7, ContactRemoval: hubspot.RemovalErase}, tokenPath(t))
+	h.sweep()
+	h.mustBeDeleted("old")
+	res := h.sink.result(auditActionCRMCleanup)
+	if res.Message != bodyCRMNotFoundRecoverable || strings.Contains(gw.kinds(), "erase") {
+		t.Fatalf("body %q calls %s", res.Message, gw.kinds())
+	}
+}
+
+func TestNotFoundRecoverableIsTheStatusEnum(t *testing.T) {
+	if crm.ResultNotFoundRecoverable != accessrequestv1alpha1.CRMCleanupNotFoundRecoverable {
+		t.Fatal("differs")
+	}
+}
+
+// An interrupted cleanup that never stored an id (the find failed) and finds nothing is `notfound`, not `removedearlier`.
+func TestInterruptedCleanupWithoutAStoredIDIsNotRemovedEarlier(t *testing.T) {
+	form := at0(2 * retentionWindow)
+	gw := &fakeGateway{}
+	h := hsRetHarness(t, gw, form, true)
+	cr := h.mustExist("old")
+	acc := metav1.NewTime(h.now)
+	cr.Status.CRM.RetentionRequestID, cr.Status.CRM.RetentionIntentAt = "11111111-1111-4111-8111-111111111111", &acc
+	if err := h.kube.Status().Update(context.Background(), cr); err != nil {
+		t.Fatal(err)
+	}
+	h.sweep()
+	h.mustBeDeleted("old")
+	if res := h.sink.result(auditActionCRMCleanup); res.Message != bodyCRMNotFound {
+		t.Fatalf("body %q", res.Message)
 	}
 }

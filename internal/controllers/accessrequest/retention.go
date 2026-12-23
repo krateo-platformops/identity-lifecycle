@@ -62,19 +62,20 @@ const (
 	auditActionRetentionDelete = "accessrequest.retention_delete"
 	auditActionCRMCleanup      = audit.ActionAccessRequestCRMCleanup
 
-	bodyDecisionApproved                       = "access request approved"
-	bodyDecisionRejected                       = "access request rejected"
-	bodyRetentionDeleted                       = "access request data deleted after retention"
-	bodyCRMArchived                            = "crm contact archived after retention"
-	bodyCRMErased                              = "crm contact erased permanently after retention"
-	bodyCRMCleared                             = "crm contact properties cleared after retention"
-	bodyCRMCleanupStarted                      = "crm contact cleanup after retention started"
-	bodyCRMCleanupFailed                       = "crm contact cleanup after retention failed"
-	bodyCRMNotFound                            = "crm contact not found at retention: nothing to remove"
-	bodyCRMRemovedEarlier                      = "crm contact not found when an interrupted cleanup was resumed: an earlier attempt may have removed it"
-	reasonRetentionBlock  plumbingevent.Reason = "RetentionBlocked"
-	reasonRetentionDelete plumbingevent.Reason = "RetentionDeleted"
-	actionRetention       plumbingevent.Action = "Retention"
+	bodyDecisionApproved                            = "access request approved"
+	bodyDecisionRejected                            = "access request rejected"
+	bodyRetentionDeleted                            = "access request data deleted after retention"
+	bodyCRMArchived                                 = "crm contact archived after retention"
+	bodyCRMErased                                   = "crm contact erased permanently after retention"
+	bodyCRMNotFoundRecoverable                      = "crm contact not found by its address at retention: it may still be restorable in the CRM's recycle bin, nothing was done"
+	bodyCRMCleared                                  = "crm contact properties cleared after retention"
+	bodyCRMCleanupStarted                           = "crm contact cleanup after retention started"
+	bodyCRMCleanupFailed                            = "crm contact cleanup after retention failed"
+	bodyCRMNotFound                                 = "crm contact not found at retention: nothing to remove"
+	bodyCRMRemovedEarlier                           = "crm contact not found when an interrupted cleanup was resumed: an earlier attempt may have removed it"
+	reasonRetentionBlock       plumbingevent.Reason = "RetentionBlocked"
+	reasonRetentionDelete      plumbingevent.Reason = "RetentionDeleted"
+	actionRetention            plumbingevent.Action = "Retention"
 
 	// MetricRetentionDeleted counts the requests deleted by retention; MetricRetentionBlocked
 	// the requests found past their window and kept, by reason. No identity in either.
@@ -569,8 +570,8 @@ func (r *retention) cleanCRM(ctx context.Context, cr *accessrequestv1alpha1.Acce
 			}
 			return false, perr
 		}
-		if resumed && result == accessrequestv1alpha1.CRMCleanupNotFound {
-			// The contact is gone, and an earlier try of this cleanup had been started: the CRM was probably called by it.
+		if resumed && result == accessrequestv1alpha1.CRMCleanupNotFound && st != nil && st.RetentionContactID != "" {
+			// The contact is gone, and an earlier try of this cleanup had found it (it stored its id): that try presumably removed it.
 			result = accessrequestv1alpha1.CRMCleanupRemovedEarlier
 		}
 		at := metav1.NewTime(now)
@@ -603,7 +604,7 @@ func (r *retention) cleanCRM(ctx context.Context, cr *accessrequestv1alpha1.Acce
 			if s.CRM == nil {
 				s.CRM = &accessrequestv1alpha1.CRMStatus{}
 			}
-			s.CRM.RetentionRecordedAt, s.CRM.RetentionRequestID, s.CRM.RetentionIntentAt = &at, "", nil
+			s.CRM.RetentionRecordedAt, s.CRM.RetentionRequestID, s.CRM.RetentionIntentAt, s.CRM.RetentionContactID = &at, "", nil, ""
 		}); err != nil {
 			return false, fmt.Errorf("the CRM cleanup record was confirmed but cannot be persisted: %w", err)
 		}
@@ -637,6 +638,8 @@ func crmCleanupEvent(cr *accessrequestv1alpha1.AccessRequest, provider string) a
 		ev.Message, ev.Verb, ev.HTTPMethod = bodyCRMArchived, "delete", "DELETE"
 	case accessrequestv1alpha1.CRMCleanupErased:
 		ev.Message, ev.Verb, ev.HTTPMethod = bodyCRMErased, "delete", "POST" // the permanent delete is a POST
+	case accessrequestv1alpha1.CRMCleanupNotFoundRecoverable:
+		ev.Message, ev.Verb, ev.HTTPMethod = bodyCRMNotFoundRecoverable, "get", "GET"
 	case accessrequestv1alpha1.CRMCleanupCleared:
 		ev.Message, ev.Verb, ev.HTTPMethod = bodyCRMCleared, "patch", "PATCH"
 	case accessrequestv1alpha1.CRMCleanupRemovedEarlier:
@@ -656,6 +659,21 @@ func (r *retention) crmCleanup(ctx context.Context, cr *accessrequestv1alpha1.Ac
 	if cr.Status.CRM != nil && cr.Status.CRM.CopiedAt != nil {
 		t := cr.Status.CRM.CopiedAt.Time
 		o.CopiedAt = &t
+	}
+	if cr.Status.CRM != nil {
+		o.ContactID = cr.Status.CRM.RetentionContactID
+	}
+	// The id of the contact is stored before the CRM is changed: a later attempt works by this number.
+	o.Found = func(ctx context.Context, id string) error {
+		if cr.Status.CRM != nil && cr.Status.CRM.RetentionContactID == id {
+			return nil
+		}
+		return r.patchStatusAfterCRM(ctx, cr, "contact id", func(s *accessrequestv1alpha1.AccessRequestStatus) {
+			if s.CRM == nil {
+				s.CRM = &accessrequestv1alpha1.CRMStatus{}
+			}
+			s.CRM.RetentionContactID = id
+		})
 	}
 	return r.c.crm.Cleanup(ctx, crmRequest(cr), o)
 }

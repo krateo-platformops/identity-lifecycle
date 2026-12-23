@@ -58,6 +58,12 @@ type Origin struct {
 	// CopiedAt is when the copy was sent (the controller's own clock, taken before the call); nil
 	// when it never was.
 	CopiedAt *time.Time
+	// ContactID is the CRM's id of the contact an earlier, interrupted attempt of this cleanup found and stored; empty on a first
+	// attempt. The contact is then looked up by it and not by the address.
+	ContactID string
+	// Found, when set, is called with the CRM's id of the contact as soon as it is found and BEFORE anything is changed there, so
+	// that the id is stored for a later attempt. An error from it stops the cleanup before any change.
+	Found func(ctx context.Context, id string) error
 }
 
 // The results of a cleanup.
@@ -74,6 +80,10 @@ const (
 	ResultCleared = "cleared"
 	// ResultNotFound: the CRM holds no contact: nothing to remove.
 	ResultNotFound = "notfound"
+	// ResultNotFoundRecoverable: no live contact was found by its address, and the CRM's restorable removal (its recycle bin) cannot be
+	// searched by address: a contact removed there, by hand say, may still be restorable. Only a provider whose cleanup removes
+	// permanently returns it; nothing was done.
+	ResultNotFoundRecoverable = "notfoundrecoverable"
 )
 
 // An UnclearError is the CRM's answer to a question a removal depends on that does not settle it (an
@@ -93,7 +103,7 @@ type Provider interface {
 	// RecordOutcome brings the request's copy to the outcome. Done only on the CRM's acceptance.
 	RecordOutcome(ctx context.Context, r Request, o Outcome) (Write, error)
 	// Cleanup removes what the copy left in the CRM, once, when retention deletes the request, and
-	// returns what it did (ResultArchived, ResultErased, ResultCleared or ResultNotFound). Any error leaves the
+	// returns what it did (ResultArchived, ResultErased, ResultCleared, ResultNotFound or ResultNotFoundRecoverable). Any error leaves the
 	// copy as it was, to be tried again.
 	Cleanup(ctx context.Context, r Request, o Origin) (string, error)
 	// CopyAddress, OutcomeAddress and CleanupAddress are the endpoints the three calls reach, for the

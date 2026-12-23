@@ -152,3 +152,98 @@ func TestFromEnvContactRemoval(t *testing.T) {
 		t.Fatalf("an unknown value must be refused: %v", missing)
 	}
 }
+
+// A contact found by id in the recycle bin: erase takes it out under the same rules; a contact that must be kept stays there.
+func TestProviderCleanupOfAnArchivedContact(t *testing.T) {
+	copied := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	ours := &Contact{ID: "42", CreatedAt: copied.Add(time.Second), Archived: true}
+	before := &Contact{ID: "42", CreatedAt: copied.Add(-time.Hour), Archived: true}
+	for _, c := range []struct {
+		name      string
+		f         *fake
+		removal   string
+		want      string
+		wantCalls string
+	}{
+		{"erase: ours, not subscribed", &fake{contact: ours}, RemovalErase, crm.ResultErased, "find,subscribed,erase"},
+		{"erase: ours but subscribed", &fake{contact: ours, subscribed: true}, RemovalErase, crm.ResultNotFoundRecoverable, "find,subscribed"},
+		{"erase: existed before", &fake{contact: before}, RemovalErase, crm.ResultNotFoundRecoverable, "find"},
+		{"archive: ours is in the bin already", &fake{contact: ours}, RemovalArchive, crm.ResultArchived, "find,subscribed"},
+		{"archive: existed before", &fake{contact: before}, RemovalArchive, crm.ResultNotFoundRecoverable, "find"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			p := NewProviderOn(c.f, Config{ContactRemoval: c.removal, NewsletterSubscriptionTypeID: 7}, tokenFile(t, "tok"))
+			got, err := p.Cleanup(context.Background(), crm.Request{Email: "a@example.invalid"}, crm.Origin{Portal: true, CopiedAt: &copied, ContactID: "42"})
+			if err != nil || got != c.want || strings.Join(c.f.calls, ",") != c.wantCalls {
+				t.Fatalf("result %q err %v calls %v", got, err, c.f.calls)
+			}
+			if c.f.ref.ID != "42" || c.f.ref.Email != "" {
+				t.Fatalf("looked up by %+v, want the stored id only", c.f.ref)
+			}
+		})
+	}
+}
+
+func TestProviderCleanupNotFoundByAddress(t *testing.T) {
+	copied := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	for removal, want := range map[string]string{RemovalArchive: crm.ResultNotFound, RemovalErase: crm.ResultNotFoundRecoverable} {
+		p := NewProviderOn(&fake{}, Config{ContactRemoval: removal}, tokenFile(t, "tok"))
+		if got, err := p.Cleanup(context.Background(), crm.Request{Email: "a@example.invalid"}, crm.Origin{Portal: true, CopiedAt: &copied}); err != nil || got != want {
+			t.Fatalf("%s: %q %v", removal, got, err)
+		}
+		// with the stored id the contact is known to have existed: plain notfound
+		p = NewProviderOn(&fake{}, Config{ContactRemoval: removal}, tokenFile(t, "tok"))
+		if got, err := p.Cleanup(context.Background(), crm.Request{}, crm.Origin{Portal: true, CopiedAt: &copied, ContactID: "42"}); err != nil || got != crm.ResultNotFound {
+			t.Fatalf("%s with an id: %q %v", removal, got, err)
+		}
+	}
+}
+
+// The id is stored (Found) before any change is made; a failure to store stops the cleanup.
+func TestProviderCleanupStoresTheIDFirst(t *testing.T) {
+	copied := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	f := &fake{contact: &Contact{ID: "42", CreatedAt: copied.Add(time.Second)}}
+	var order []string
+	f.onCall = func(k string) { order = append(order, k) }
+	p := NewProviderOn(f, Config{ContactRemoval: RemovalErase}, tokenFile(t, "tok"))
+	o := crm.Origin{Portal: true, CopiedAt: &copied, Found: func(_ context.Context, id string) error { order = append(order, "stored:"+id); return nil }}
+	if res, err := p.Cleanup(context.Background(), crm.Request{Email: "a@example.invalid"}, o); err != nil || res != crm.ResultErased {
+		t.Fatalf("%q %v", res, err)
+	}
+	if strings.Join(order, ",") != "find,stored:42,erase" {
+		t.Fatalf("order %v", order)
+	}
+	f2 := &fake{contact: f.contact}
+	o.Found = func(context.Context, string) error { return errors.New("cannot store") }
+	if _, err := p.Cleanup(context.Background(), crm.Request{}, o); err == nil {
+		t.Fatal("a failed store must stop the cleanup")
+	}
+	p = NewProviderOn(f2, Config{ContactRemoval: RemovalErase}, tokenFile(t, "tok"))
+	if _, err := p.Cleanup(context.Background(), crm.Request{}, o); err == nil || strings.Contains(strings.Join(f2.calls, ","), "erase") {
+		t.Fatalf("nothing may be changed when the id cannot be stored: %v", f2.calls)
+	}
+}
+
+// By id HubSpot is asked for the recycle bin too; by address it is not.
+func TestFindContactArchivedLookup(t *testing.T) {
+	var uris []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		uris = append(uris, r.URL.RequestURI())
+		if strings.Contains(r.URL.RawQuery, "archived=true") {
+			_, _ = w.Write([]byte(`{"id":"42","archived":true,"properties":{"createdate":"2026-12-20T10:00:00.123Z"}}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+	c := New(Config{APIBaseURL: srv.URL})
+	ct, _, err := c.FindContact(context.Background(), "tok", ContactRef{ID: "42"})
+	if err != nil || ct == nil || !ct.Archived || len(uris) != 2 {
+		t.Fatalf("%+v %v %v", ct, err, uris)
+	}
+	uris = nil
+	ct, _, err = c.FindContact(context.Background(), "tok", ContactRef{Email: "a@example.com"})
+	if err != nil || ct != nil || len(uris) != 1 || strings.Contains(uris[0], "archived") {
+		t.Fatalf("by address: %+v %v %v", ct, err, uris)
+	}
+}

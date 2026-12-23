@@ -1168,8 +1168,13 @@ the controller writes nothing more to the CRM for that request.
 
 The private-app token needs **`crm.objects.contacts.read`, `crm.objects.contacts.write`** (find, clear, archive) and the
 **communication preferences read** scope (`communication_preferences.read`, the newsletter subscription check; according to HubSpot's migration guide the older v3 status endpoint needed the legacy `communication_preferences.read_write` scope, the dated one needs only this granular read scope). An
-interrupted cleanup (the audit intent was accepted, the result not yet stored) looks for the contact again before it does anything: a
-contact HubSpot already removed is reported as `removedearlier` and the erase call is not repeated. What HubSpot answers to a
+interrupted cleanup (the audit intent was accepted, the result not yet stored) looks for the contact again before it does anything. The
+contact's HubSpot id is stored (`status.crm.retentionContactId`) as soon as it is found and before anything is changed, so a second
+attempt looks it up by that number and not by the address again (HubSpot's recycle bin cannot be searched by address, but a contact can
+be read by id with `archived=true`). A contact that is gone under its stored id is reported as `removedearlier` and the erase call is
+not repeated; a contact found in the recycle bin by its id is erased under the same rules (or left there when it must be kept). With
+`erase`, a contact that cannot be found by its address and has no stored id is reported as `notfoundrecoverable` (audit body: it may
+still be restorable in the recycle bin) and nothing is done: someone may have archived it by hand, and it can be restored for 90 days. What HubSpot answers to a
 second erase of the same id is not documented; a status other than 204 or 404 keeps the request and retries on backoff. The
 answers are measured by `hack/hubspot-live`. A
 CRM copy already made before this feature is cleaned up the same way, at its request's window.

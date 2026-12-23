@@ -557,6 +557,7 @@ func TestInterruptedCleanupSendsNoSecondIntentAndSaysTheContactWasRemovedEarlier
 	cr := h.mustExist("old")
 	acc := metav1.NewTime(h.now)
 	cr.Status.CRM.RetentionRequestID, cr.Status.CRM.RetentionIntentAt = "11111111-1111-4111-8111-111111111111", &acc
+	cr.Status.CRM.RetentionContactID = "42"
 	if err := h.kube.Status().Update(context.Background(), cr); err != nil {
 		t.Fatal(err)
 	}
@@ -598,6 +599,7 @@ func TestCleanupResultVerbIsTheIntentsVerb(t *testing.T) {
 			crBefore = cr.DeepCopy()
 			acc := metav1.NewTime(h.now)
 			cr.Status.CRM.RetentionRequestID, cr.Status.CRM.RetentionIntentAt = "22222222-2222-4222-8222-222222222222", &acc
+			cr.Status.CRM.RetentionContactID = "42"
 			if err := h.kube.Status().Update(context.Background(), cr); err != nil {
 				t.Fatal(err)
 			}

@@ -106,8 +106,11 @@ func (p *Provider) RecordOutcome(ctx context.Context, r crm.Request, o crm.Outco
 
 // Cleanup implements crm.Provider, in this order:
 //
-//  1. the contact is found NOW, by id when the request carries one (it came from HubSpot), else by
-//     email (idProperty=email). None found: done, notfound.
+//  1. the contact is found NOW, by id when the request carries one (it came from HubSpot) or when an
+//     earlier attempt of this cleanup found and stored it (Origin.ContactID), else by email
+//     (idProperty=email). None found: done, notfound; with "erase" and no stored id, notfoundrecoverable
+//     (a contact archived by hand cannot be found by address and may still be restorable). A contact found
+//     by id in the recycle bin is erased under the same rules, or left there.
 //  2. a contact this request's own form submission CREATED (a portal request, the copy sent, and the
 //     contact's createdate is not before the copy's time, the controller's own clock taken before
 //     the call) and that is not subscribed to the newsletter is ARCHIVED (HubSpot's recycle bin,
@@ -122,16 +125,31 @@ func (p *Provider) Cleanup(ctx context.Context, r crm.Request, o crm.Origin) (st
 	if err != nil {
 		return "", err
 	}
-	ct, _, err := p.gw.FindContact(ctx, tok, contactRef(r))
+	erase := p.cfg.ContactRemoval == RemovalErase
+	ref := contactRef(r)
+	if o.ContactID != "" {
+		ref = ContactRef{ID: o.ContactID} // an earlier attempt found it: by the number, not by the address again
+	}
+	ct, _, err := p.gw.FindContact(ctx, tok, ref)
 	if err != nil {
 		return "", err
 	}
 	if ct == nil {
+		if erase && o.ContactID == "" {
+			// Not found by address; a contact someone archived by hand cannot be found that way: it may still be restorable.
+			return crm.ResultNotFoundRecoverable, nil
+		}
 		return crm.ResultNotFound, nil
 	}
+	// The id is stored before anything is changed.
+	if o.Found != nil {
+		if err := o.Found(ctx, ct.ID); err != nil {
+			return "", err
+		}
+	}
 	byUs := o.Portal && o.CopiedAt != nil && !ct.CreatedAt.IsZero() && !ct.CreatedAt.Before(*o.CopiedAt)
+	subscribed := false
 	if byUs {
-		subscribed := false
 		if id := p.cfg.NewsletterSubscriptionTypeID; id != 0 {
 			// Removed only after a clear "not subscribed" for exactly this type: any other answer is an error and
 			// nothing is removed. (Without a subscription type the check is not made.)
@@ -141,18 +159,33 @@ func (p *Provider) Cleanup(ctx context.Context, r crm.Request, o crm.Origin) (st
 			}
 			subscribed = sub.Subscribed
 		}
-		if !subscribed {
-			if p.cfg.ContactRemoval == RemovalErase {
-				if _, err := p.gw.EraseContact(ctx, tok, ct.ID); err != nil {
-					return "", err
-				}
-				return crm.ResultErased, nil
-			}
-			if _, err := p.gw.ArchiveContact(ctx, tok, ct.ID); err != nil {
+	}
+	if ct.Archived {
+		// In the recycle bin already (found by the stored id): nothing is cleared there. Under the same rules, erase takes it out
+		// for good; archive has nothing left to do.
+		switch {
+		case !byUs || subscribed:
+			return crm.ResultNotFoundRecoverable, nil
+		case erase:
+			if _, err := p.gw.EraseContact(ctx, tok, ct.ID); err != nil {
 				return "", err
 			}
+			return crm.ResultErased, nil
+		default:
 			return crm.ResultArchived, nil
 		}
+	}
+	if byUs && !subscribed {
+		if erase {
+			if _, err := p.gw.EraseContact(ctx, tok, ct.ID); err != nil {
+				return "", err
+			}
+			return crm.ResultErased, nil
+		}
+		if _, err := p.gw.ArchiveContact(ctx, tok, ct.ID); err != nil {
+			return "", err
+		}
+		return crm.ResultArchived, nil
 	}
 	props := map[string]string{}
 	for _, name := range p.cfg.ClearedProperties() {

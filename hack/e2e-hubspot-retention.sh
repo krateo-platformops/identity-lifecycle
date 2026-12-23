@@ -737,16 +737,19 @@ hs_post seed "{\"email\":\"$(em hs-er-pre)\",\"createdate\":\"2020-01-01T00:00:0
 mkar hs-er-new hsernew
 mkar hs-er-sub hsersub true
 mkar hs-er-pre hserpre
-for r in hs-er-new hs-er-sub hs-er-pre; do
+mkar hs-er-none hsernone
+for r in hs-er-new hs-er-sub hs-er-pre hs-er-none; do
   waitFor 60 phase_is "$r" Pending || fail "$r never reached Pending"
   waitFor 60 sh -c "[ \"\$(kubectl -n $KS exec deploy/stub -- wget -qO- http://127.0.0.1:8080/__hs/state | jq --arg e $(em $r) '[.calls[] | select(.email == \$e and .kind == \"form\")] | length')\" = 1 ]" \
     && pass "$r: its form submission reached the stand-in" || fail "$r: no form submission"
   waitFor 45 sh -c "[ -n \"\$(kubectl -n $NS get accessrequest $r -o jsonpath='{.status.crm.copiedAt}')\" ]" && pass "$r: status.crm.copiedAt is set" || fail "$r: no copiedAt"
 done
-for r in hs-er-new hs-er-sub hs-er-pre; do decide "$r" Approved; done
-for r in hs-er-new hs-er-sub hs-er-pre; do waitFor 90 phase_is "$r" EmailQueued && pass "$r: user created, email queued" || { fail "$r: $(ar "$r" '{.status}')"; diagnose; }; done
+for r in hs-er-new hs-er-sub hs-er-pre hs-er-none; do decide "$r" Approved; done
+for r in hs-er-new hs-er-sub hs-er-pre hs-er-none; do waitFor 90 phase_is "$r" EmailQueued && pass "$r: user created, email queued" || { fail "$r: $(ar "$r" '{.status}')"; diagnose; }; done
+hs_post remove "{\"email\":\"$(em hs-er-none)\"}"   # removed by someone else before the window (an archive by hand looks the same by address)
+UID_ERX=$(ar hs-er-none '{.metadata.uid}')
 UID_ERN=$(ar hs-er-new '{.metadata.uid}'); UID_ERS=$(ar hs-er-sub '{.metadata.uid}'); UID_ERP=$(ar hs-er-pre '{.metadata.uid}')
-for r in hs-er-new hs-er-sub hs-er-pre; do
+for r in hs-er-new hs-er-sub hs-er-pre hs-er-none; do
   waitFor $(( RET_S + 150 )) gone "$r" && pass "$r: deleted after the window" || { fail "$r still there: $(ar "$r" '{.status.crm} {.status.conditions}')"; diagnose; }
 done
 hs_has "$(em hs-er-new)" && fail "hs-er-new: its contact is still in HubSpot" || pass "hs-er-new: its contact is gone from HubSpot"
@@ -764,6 +767,8 @@ done
 check_order hs-er-new "$UID_ERN" "$(em hs-er-new)" erase "crm contact erased permanently after retention"
 check_order hs-er-sub "$UID_ERS" "$(em hs-er-sub)" clear "crm contact properties cleared after retention"
 check_order hs-er-pre "$UID_ERP" "$(em hs-er-pre)" clear "crm contact properties cleared after retention"
+check_order hs-er-none "$UID_ERX" "$(em hs-er-none)" none "crm contact not found by its address at retention: it may still be restorable"
+expect "$(hs_n "$(em hs-er-none)" erase)" 0 "hs-er-none: nothing was erased (the contact may be in the recycle bin)"
 expect "$(audit_all | jq --arg n "$UID_ERN" '[.[] | select(.a["krateo.audit.cause_ref.uid"] == $n and .a["krateo.action"] == "accessrequest.crm_cleanup" and (.raw | contains("archived")))] | length')" 0 "hs-er-new: no cleanup record says archived"
 expect "$(audit_all | jq '[.[] | select(.raw | test("e2e.example.invalid"))] | length')" 0 "no record of the trail carries an email address (erase leg)"
 

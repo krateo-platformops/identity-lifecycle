@@ -362,9 +362,9 @@ type CRMStatus struct {
 	// CRM copy is on): the request holds the only link to the contact.
 	RetentionDoneAt *metav1.Time `json:"retentionDoneAt,omitempty"`
 
-	// RetentionResult: what the cleanup did: archived, erased, cleared, notfound, or removedearlier (the contact was
+	// RetentionResult: what the cleanup did: archived, erased, cleared, notfound, notfoundrecoverable (see the constant), or removedearlier (the contact was
 	// already gone when an interrupted cleanup was resumed: an earlier try of it presumably removed the contact).
-	// +kubebuilder:validation:Enum=archived;erased;cleared;notfound;removedearlier
+	// +kubebuilder:validation:Enum=archived;erased;cleared;notfound;notfoundrecoverable;removedearlier
 	RetentionResult string `json:"retentionResult,omitempty"`
 
 	// RetentionRecordedAt: when the audit sink accepted the record of the cleanup.
@@ -374,6 +374,12 @@ type CRMStatus struct {
 	// it set was interrupted after the CRM may have been called: it writes no second intent under the same request id.
 	// Cleared together with retentionRequestId.
 	RetentionIntentAt *metav1.Time `json:"retentionIntentAt,omitempty"`
+
+	// RetentionContactID: the CRM's own id of the contact the cleanup found, stored before the cleanup changes anything. A later
+	// attempt (the first was interrupted) looks the contact up by this id and not by the address again, so that a contact that is
+	// gone, or that sits in the CRM's recycle bin, is told from one that never existed. Cleared when the result is recorded.
+	// +kubebuilder:validation:MaxLength=64
+	RetentionContactID string `json:"retentionContactId,omitempty"`
 
 	// RetentionRequestID: the request id of the audit records of the cleanup that is under way (its intent and its
 	// result share it). It is stored before the intent is written, so that after a restart the result closes the same
@@ -394,6 +400,9 @@ const (
 	CRMCleanupErased   = "erased"
 	CRMCleanupCleared  = "cleared"
 	CRMCleanupNotFound = "notfound"
+	// CRMCleanupNotFoundRecoverable: no live contact was found by its address, and the CRM's recycle bin cannot be searched by address: a
+	// contact removed there in the restorable way (by hand, say) may still be restorable. Nothing more was done.
+	CRMCleanupNotFoundRecoverable = "notfoundrecoverable"
 	// CRMCleanupRemovedEarlier: a resumed cleanup (an intent was accepted already) found the contact gone; presumably an earlier try removed it.
 	CRMCleanupRemovedEarlier = "removedearlier"
 )

@@ -107,6 +107,8 @@ type Contact struct {
 	ID string
 	// CreatedAt is HubSpot's createdate; the zero time when it is absent or unreadable.
 	CreatedAt time.Time
+	// Archived is true for a contact found only in HubSpot's recycle bin (archived, still restorable): found by id, never by address.
+	Archived bool
 }
 
 // ClearedProperties are the contact properties the controller writes, so the ones a cleanup
@@ -135,7 +137,8 @@ type Gateway interface {
 	// UpdateContact sets the properties on the contact. Done only on 200.
 	UpdateContact(ctx context.Context, token string, ref ContactRef, props map[string]string) (Write, error)
 	// FindContact reads a contact (its id and creation time), by id or by email; nil when HubSpot
-	// has none (404).
+	// has none (404). By id, a contact that is not live but archived is found too (Contact.Archived):
+	// HubSpot cannot look an archived contact up by address.
 	FindContact(ctx context.Context, token string, ref ContactRef) (*Contact, Write, error)
 	// Subscribed reads the subscription type's status of the address (Communication Preferences 2026-09, by
 	// email). Only a clear answer returns without an error; anything else is a *crm.UnclearError (or a
@@ -331,8 +334,20 @@ func (c *Client) FindContact(ctx context.Context, token string, ref ContactRef) 
 	if err != nil {
 		return nil, w, err
 	}
+	archived := false
 	if w.Status == http.StatusNotFound {
-		return nil, w, nil
+		if ref.ID == "" {
+			return nil, w, nil
+		}
+		// By id only: the same contact in the recycle bin.
+		w, body, err = c.get(ctx, uri+"&archived=true", token, "find archived contact", http.StatusOK, http.StatusNotFound)
+		if err != nil {
+			return nil, w, err
+		}
+		if w.Status == http.StatusNotFound {
+			return nil, w, nil
+		}
+		archived = true
 	}
 	var out struct {
 		ID         string `json:"id"`
@@ -343,7 +358,7 @@ func (c *Client) FindContact(ctx context.Context, token string, ref ContactRef) 
 	if err := json.Unmarshal(body, &out); err != nil || out.ID == "" {
 		return nil, w, errors.New("hubspot: find contact: unreadable answer")
 	}
-	ct := &Contact{ID: out.ID}
+	ct := &Contact{ID: out.ID, Archived: archived}
 	if t, err := time.Parse(time.RFC3339, out.Properties.CreateDate); err == nil {
 		ct.CreatedAt = t
 	}
