@@ -1,0 +1,223 @@
+# The reader of the identity provider's stored events: off by default; one replica that is replaced, never run beside
+# another; its own ServiceAccount whose only rights are two objects by name; the audit plane required; a clear refusal
+# for what cannot work.
+suite: identity provider events reader
+templates:
+  - templates/events.yaml
+release:
+  name: il
+  namespace: krateo-system
+set:
+  groupMemberships:
+    kog:
+      configurationRef:
+        name: keycloak-admin
+        namespace: krateo-system
+  extraEnv:
+    - name: OTEL_ENABLED
+      value: "true"
+    - name: OTEL_EXPORTER_OTLP_ENDPOINT
+      value: http://otel.example.com:4318
+  eventsReader:
+    enabled: true
+    realms:
+      - realm: example
+        url: http://keycloak.example.svc:8080
+        clientId: reader
+        clientSecretRef:
+          name: reader-idp
+          key: clientSecret
+tests:
+  - it: renders nothing by default
+    set:
+      eventsReader:
+        enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: renders a ServiceAccount, the position and the lease, a Role and its binding, the Deployment and a metrics Service
+    asserts:
+      - hasDocuments:
+          count: 7
+      - containsDocument:
+          kind: ServiceAccount
+          apiVersion: v1
+          name: identity-lifecycle-events
+          namespace: krateo-system
+        documentIndex: 0
+      - containsDocument:
+          kind: ConfigMap
+          apiVersion: v1
+          name: il-events-position
+          namespace: krateo-system
+        documentIndex: 1
+      - containsDocument:
+          kind: Lease
+          apiVersion: coordination.k8s.io/v1
+          name: il-events-lease
+          namespace: krateo-system
+        documentIndex: 2
+      - containsDocument:
+          kind: Role
+          apiVersion: rbac.authorization.k8s.io/v1
+          name: identity-lifecycle-events
+          namespace: krateo-system
+        documentIndex: 3
+      - containsDocument:
+          kind: Deployment
+          apiVersion: apps/v1
+          name: identity-lifecycle-events
+          namespace: krateo-system
+        documentIndex: 5
+
+  - it: keeps the position and the lease when the release is uninstalled
+    asserts:
+      - equal:
+          path: metadata.annotations["helm.sh/resource-policy"]
+          value: keep
+        documentIndex: 1
+      - equal:
+          path: metadata.annotations["helm.sh/resource-policy"]
+          value: keep
+        documentIndex: 2
+
+  - it: has no right in the cluster but the position and the lease, by name
+    documentIndex: 3
+    asserts:
+      - equal:
+          path: rules
+          value:
+            - apiGroups:
+                - ""
+              resources:
+                - configmaps
+              resourceNames:
+                - il-events-position
+              verbs:
+                - get
+                - update
+            - apiGroups:
+                - coordination.k8s.io
+              resources:
+                - leases
+              resourceNames:
+                - il-events-lease
+              verbs:
+                - get
+                - update
+
+  - it: runs one replica that is replaced, never beside another
+    documentIndex: 5
+    asserts:
+      - equal:
+          path: spec.replicas
+          value: 1
+      - equal:
+          path: spec.strategy.type
+          value: Recreate
+      - equal:
+          path: spec.template.spec.containers[0].args
+          value:
+            - events
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: identity-lifecycle-events
+
+  - it: passes the realms to the reader and mounts each client secret, never in the environment
+    documentIndex: 5
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[0].env[2].value
+          pattern: '"realm":"example".*"secretFile":"/var/run/secrets/events-idp/0/client-secret"'
+      - equal:
+          path: spec.template.spec.volumes[0].secret.secretName
+          value: reader-idp
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].env[2].value
+          pattern: 'reader-idp'
+
+  - it: names the position and the lease as set
+    set:
+      eventsReader:
+        positionName: my-position
+        leaseName: my-lease
+    asserts:
+      - equal:
+          path: metadata.name
+          value: my-position
+        documentIndex: 1
+      - equal:
+          path: metadata.name
+          value: my-lease
+        documentIndex: 2
+
+  - it: refuses to render without a realm
+    set:
+      eventsReader:
+        realms: []
+    asserts:
+      - failedTemplate:
+          errorPattern: "eventsReader.realms is required"
+
+  - it: refuses a realm listed twice
+    set:
+      eventsReader:
+        realms:
+          - realm: example
+            url: http://keycloak.example.svc:8080
+            clientId: reader
+            clientSecretRef:
+              name: reader-idp
+              key: clientSecret
+          - realm: example
+            url: http://keycloak.example.svc:8080
+            clientId: reader
+            clientSecretRef:
+              name: reader-idp
+              key: clientSecret
+    asserts:
+      - failedTemplate:
+          errorPattern: "listed twice"
+
+  - it: refuses a realm without its secret
+    set:
+      eventsReader:
+        realms:
+          - realm: example
+            url: http://keycloak.example.svc:8080
+            clientId: reader
+            clientSecretRef:
+              name: ""
+              key: clientSecret
+    asserts:
+      - failedTemplate:
+          errorPattern: "clientSecretRef.name and .key are required"
+
+  - it: refuses to render without the audit plane
+    set:
+      extraEnv: []
+    asserts:
+      - failedTemplate:
+          errorPattern: "needs the audit plane"
+
+  - it: refuses an extraEnv that names the audit actor
+    set:
+      extraEnv:
+        - name: OTEL_ENABLED
+          value: "true"
+        - name: OTEL_EXPORTER_OTLP_ENDPOINT
+          value: http://otel.example.com:4318
+        - name: POD_NAMESPACE
+          value: elsewhere
+    asserts:
+      - failedTemplate:
+          errorPattern: "may not set POD_NAMESPACE"
+
+  - it: refuses a setting the schema does not know
+    set:
+      eventsReader:
+        unknown: true
+    asserts:
+      - failedTemplate:
+          errorPattern: "eventsReader"

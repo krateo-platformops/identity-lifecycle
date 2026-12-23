@@ -1,0 +1,234 @@
+{{- with .Values.eventsReader }}
+{{- if .enabled }}
+{{- $name := include "identity-lifecycle.name" $ }}
+{{- if not .realms }}
+{{- fail "eventsReader.realms is required with eventsReader.enabled: at least one realm, each with url, clientId and clientSecretRef.name and .key" }}
+{{- end }}
+{{- $seen := dict }}
+{{- $realms := list }}
+{{- range $i, $r := .realms }}
+{{- if not (and $r.url $r.clientId $r.clientSecretRef $r.clientSecretRef.name $r.clientSecretRef.key) }}
+{{- fail (printf "eventsReader.realms[%d] (%s): url, clientId and clientSecretRef.name and .key are required" $i $r.realm) }}
+{{- end }}
+{{- if hasKey $seen $r.realm }}
+{{- fail (printf "eventsReader.realms: the realm %q is listed twice" $r.realm) }}
+{{- end }}
+{{- $_ := set $seen $r.realm true }}
+{{- $realms = append $realms (dict "realm" $r.realm "url" $r.url "clientId" $r.clientId "secretFile" (printf "/var/run/secrets/events-idp/%d/client-secret" $i) "insecure" (default false $r.insecure)) }}
+{{- end }}
+{{- $on := false }}
+{{- $ep := false }}
+{{- range $.Values.extraEnv }}
+{{- if and (eq .name "OTEL_ENABLED") (eq (toString .value) "true") }}{{ $on = true }}{{ end }}
+{{- if has .name (list "OTEL_EXPORTER_OTLP_ENDPOINT" "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT") }}{{ $ep = true }}{{ end }}
+{{- end }}
+{{- if not (and $on $ep) }}
+{{- fail "eventsReader.enabled needs the audit plane: the reader's only output is the audit trail, so set extraEnv OTEL_ENABLED=\"true\" and OTEL_EXPORTER_OTLP_ENDPOINT (or OTEL_EXPORTER_OTLP_LOGS_ENDPOINT)" }}
+{{- end }}
+{{- $position := .positionName | default (printf "%s-events-position" $.Release.Name) }}
+{{- $lease := .leaseName | default (printf "%s-events-lease" $.Release.Name) }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ .serviceAccountName }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+automountServiceAccountToken: true
+---
+# Where the reader has got to in each realm. Made here, because the reader may not create objects: it can read and
+# update this one object by name. Kept when the release is uninstalled: a new install would read every stored event again.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $position }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: events
+  annotations:
+    helm.sh/resource-policy: keep
+---
+# The lease that keeps a second copy from reading at the same time. Made here for the same reason.
+apiVersion: coordination.k8s.io/v1
+kind: Lease
+metadata:
+  name: {{ $lease }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: events
+  annotations:
+    helm.sh/resource-policy: keep
+---
+# The only rights the reader has in the cluster: the position object and the lease, by name. It reads no Secret
+# through the API (the clients' secrets are mounted) and nothing else.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}-events
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - configmaps
+    resourceNames:
+      - {{ $position | quote }}
+    verbs:
+      - get
+      - update
+  - apiGroups:
+      - coordination.k8s.io
+    resources:
+      - leases
+    resourceNames:
+      - {{ $lease | quote }}
+    verbs:
+      - get
+      - update
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}-events
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}-events
+subjects:
+  - kind: ServiceAccount
+    name: {{ .serviceAccountName }}
+    namespace: {{ $.Release.Namespace }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}-events
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: events
+spec:
+  # One reader at a time: Recreate stops the old pod before the new one starts, and the lease holds if it does not.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "identity-lifecycle.eventsSelectorLabels" $ | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "identity-lifecycle.eventsSelectorLabels" $ | nindent 8 }}
+        app.kubernetes.io/component: events
+    spec:
+      serviceAccountName: {{ .serviceAccountName }}
+      securityContext:
+        {{- toYaml $.Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: events
+          image: "{{ $.Values.image.repository }}:{{ $.Values.image.tag }}"
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          args:
+            - events
+          securityContext:
+            {{- toYaml $.Values.securityContext | nindent 12 }}
+          env:
+            - name: IDENTITY_LIFECYCLE_EVENTS_LISTEN
+              value: ":8092"
+            - name: IDENTITY_LIFECYCLE_EVENTS_METRICS_LISTEN
+              value: ":9092"
+            - name: IDENTITY_LIFECYCLE_EVENTS_REALMS
+              value: {{ toJson $realms | quote }}
+            - name: IDENTITY_LIFECYCLE_EVENTS_POSITION_NAME
+              value: {{ $position | quote }}
+            - name: IDENTITY_LIFECYCLE_EVENTS_LEASE_NAME
+              value: {{ $lease | quote }}
+            - name: IDENTITY_LIFECYCLE_EVENTS_POLL
+              value: {{ .poll | quote }}
+            - name: IDENTITY_LIFECYCLE_EVENTS_OVERLAP
+              value: {{ .overlap | quote }}
+            - name: IDENTITY_LIFECYCLE_EVENTS_BATCH_SIZE
+              value: {{ .batchSize | quote }}
+            - name: IDENTITY_LIFECYCLE_EVENTS_MAX_BATCH_DAYS
+              value: {{ .maxBatchDays | quote }}
+            - name: IDENTITY_LIFECYCLE_EVENTS_MAX_AGE_DAYS
+              value: {{ .maxAgeDays | quote }}
+            - name: IDENTITY_LIFECYCLE_EVENTS_BEHIND_AFTER
+              value: {{ .behindAfter | quote }}
+            # The audit plane (OTEL_*): extraEnv. The pod's own fields are never extraEnv.
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: POD_SERVICE_ACCOUNT
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.serviceAccountName
+            {{- range $.Values.extraEnv }}
+            {{- if has .name (list "POD_NAMESPACE" "POD_SERVICE_ACCOUNT") }}
+            {{- fail (printf "extraEnv may not set %s: it comes only from the pod's own fields (downward API)" .name) }}
+            {{- end }}
+            {{- end }}
+            {{- with $.Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: 8092
+            - name: metrics
+              containerPort: 9092
+          # Liveness fails only for a loop that holds the lease and has not moved for a quarter of an hour: a reader
+          # that waits for an identity provider or a collector that is away is alive, and a restart would not help.
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          resources:
+            {{- toYaml .resources | nindent 12 }}
+          volumeMounts:
+            {{- range $i, $r := .realms }}
+            - name: idp-client-secret-{{ $i }}
+              mountPath: /var/run/secrets/events-idp/{{ $i }}
+              readOnly: true
+            {{- end }}
+      volumes:
+        # The realms' client secrets, each mounted, read once at start; never passed in the environment.
+        {{- range $i, $r := .realms }}
+        - name: idp-client-secret-{{ $i }}
+          secret:
+            secretName: {{ $r.clientSecretRef.name | quote }}
+            items:
+              - key: {{ $r.clientSecretRef.key | quote }}
+                path: client-secret
+        {{- end }}
+---
+# The counters, on a Service of their own, and GET /status on the other port.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}-events-metrics
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: events
+spec:
+  selector:
+    {{- include "identity-lifecycle.eventsSelectorLabels" $ | nindent 4 }}
+  ports:
+    - name: metrics
+      port: 9092
+      targetPort: metrics
+{{- end }}
+{{- end }}
