@@ -259,7 +259,7 @@ type UserLifecycleStatus struct {
 	// controller, revocation is expected to happen out-of-band).
 	SessionsRevocation string `json:"sessionsRevocation,omitempty"`
 
-	// DeprovisionedAt: when de-provisioning completed.
+	// DeprovisionedAt: when de-provisioning completed; removed when the user is Active again.
 	DeprovisionedAt *metav1.Time `json:"deprovisionedAt,omitempty"`
 
 	// AccountID: the id of the account at the identity provider that this deactivation is about, noted when it was first found. The

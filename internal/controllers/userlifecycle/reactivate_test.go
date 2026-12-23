@@ -118,6 +118,29 @@ func TestReactivationEnablesWhatThisLifecycleDisabled(t *testing.T) {
 	}
 }
 
+// The date of a deactivation goes with the return to Active, and the next deactivation gets its own.
+func TestDeprovisionedAtIsRemovedOnReturn(t *testing.T) {
+	gw := newEnableGateway()
+	f := deactivatedOnce(t, gw)
+	gw.disabled = true // the provider reports the account as disabled from here on, as it does after the disable
+	f.passes(t, 5)
+	cr, _ := f.get(t)
+	if cr.Status.DeprovisionedAt == nil {
+		t.Fatalf("no deprovisionedAt after the deactivation (the control): %+v", cr.Status)
+	}
+	f.setState(t, userlifecyclev1alpha1.StateActive)
+	f.passes(t, 5)
+	if cr, _ = f.get(t); cr.Status.DeprovisionedAt != nil {
+		t.Fatalf("deprovisionedAt %v is still there although the user is Active", cr.Status.DeprovisionedAt)
+	}
+	f.setState(t, userlifecyclev1alpha1.StateDeactivated)
+	gw.disabled = true
+	f.passes(t, 6)
+	if cr, _ = f.get(t); cr.Status.DeprovisionedAt == nil {
+		t.Fatalf("no deprovisionedAt after the second deactivation: %+v", cr.Status)
+	}
+}
+
 // Active from creation: the account is never touched.
 func TestActiveFromCreationNeverTouchesTheAccount(t *testing.T) {
 	gw := newEnableGateway()

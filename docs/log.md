@@ -10,6 +10,14 @@
   is it when the provider has no account of that username and none was disabled before. `status.accountID` pins the
   deactivation to one account: if the username later leads to another one, that one is left alone (`AccountChanged`). Without authn nothing changes. Needs no new
   right: the permission is the one of the access requests (`usernameCheck`); authn 0.46.0 or later.
+- UserLifecycle: `status.deprovisionedAt` is removed when the user is Active again. It used to stay, so a second deactivation showed
+  the date of the first.
+- AccessRequest mail: when the token endpoint or the SMTP server refuses the sign-in and the secret begins or ends with white space, the
+  `ConfirmationEmail` condition and the log say so (never the value). The white space is sent as part of the secret, since a password may
+  contain it; up to 0.19.0 it was cut off.
+
+## 0.21.0 and before
+
 - AccountInvitation (#129): an administrator invites a person with one object; the controller creates the account, joins the
   groups, has the mail sent and sees the first sign-in, and withdraws on deletion. Off by default. New values
   `accountInvitation.enabled` (needs `accessRequest.enabled`), `allowedGroups` and `protectedGroups`. Kyverno policies stamp
