@@ -22,7 +22,7 @@
 #      deactivation has dates of its own and marks again; the audit trail has access.mark.set/remove records, one per real change.
 #   8. The admission policies: the controller's ServiceAccount cannot change any other label or annotation of a namespace, nobody else
 #      writes the mark, an administrator can; a person cannot deactivate themselves (kubectl as that person).
-#   5. A username that is not in authn's form (a dot) and authn not asked: GrantsRemoved is False/NameNotMapped and never True, no
+#   9. A username that is not in authn's form (a dot) and authn not asked: GrantsRemoved is False/NameNotMapped and never True, no
 #      namespace is marked, the bindings under that name are still deleted. The other people's usernames are in the platform's form.
 #   And: no Forbidden in the controller logs; the "grants not removed" line has no name, username or namespace.
 # Secrets are generated per run, live only in variables and in the kind cluster, and are never printed.
@@ -45,7 +45,7 @@ pass() { echo "PASS  $*"; }
 fail() { echo "FAIL  $*"; FAILS=$((FAILS+1)); }
 expect() { if [ "$1" = "$2" ]; then pass "$3"; else fail "$3 (got '$1', want '$2')"; fi; }
 step() { MAIN_FAILED=0; echo; echo "== $(date -u +%H:%M:%SZ) $* =="; }
-# Every kubectl call is bounded. After the first failure of a group's main row the rows that depend on it wait only briefly (and do not sleep):
+# Every kubectl call is bounded; the port-forward and the rollouts, which last longer or bound themselves, use `command kubectl`. After the first failure of a group's main row the rows that depend on it wait only briefly (and do not sleep):
 # one cause must not cost an hour. MAIN_FAILED is set by waitMain.
 kubectl() { command timeout 180 kubectl "$@"; }
 MAIN_FAILED=0
@@ -96,8 +96,8 @@ kind: Service
 metadata: {name: keycloak}
 spec: {selector: {app: keycloak}, ports: [{port: 8080, targetPort: 8080}]}
 EOF
-kubectl -n idp rollout status deploy/keycloak --timeout="${KC_READY_SECONDS}s" >/dev/null && pass "keycloak up" || { fail "keycloak"; exit 1; }
-kubectl -n idp port-forward svc/keycloak $PF_PORT:8080 >/dev/null 2>&1 & PF=$!
+command kubectl -n idp rollout status deploy/keycloak --timeout="${KC_READY_SECONDS}s" >/dev/null && pass "keycloak up" || { fail "keycloak"; exit 1; }
+command kubectl -n idp port-forward svc/keycloak $PF_PORT:8080 >/dev/null 2>&1 & PF=$!
 KC=http://localhost:$PF_PORT
 waitFor 30 curl -sf -o /dev/null "$KC/realms/master" || { fail "port-forward"; exit 1; }
 
@@ -133,6 +133,7 @@ done
 mkns person-luigi luigiverdi
 mkns person-sara saragialli
 mkns person-elena elenariva
+mkns person-anna anna.bianchi
 kubectl create ns tenant-a >/dev/null
 kubectl create ns krateo-system >/dev/null 2>&1
 kubectl -n krateo-system create secret generic identity-lifecycle-idp --from-literal=clientSecret="$CS" >/dev/null
@@ -153,7 +154,6 @@ STANDIN=$!
 waitFor 30 sh -c '[ "$(kubectl get rolebinding -A -o name | grep -c generated)" -ge 12 ]' && pass "the stand-in made the bindings (6 namespaces x 2 RoleBindings)" || fail "the stand-in made no bindings"
 # A binding that names elena and a colleague (a shared binding), and a binding by hand of mario alone: no label, in a namespace nobody listed.
 kubectl -n tenant-a create rolebinding team --clusterrole=view --user=elenariva --user=colleague >/dev/null
-mkns person-anna anna.bianchi
 kubectl -n tenant-a create rolebinding anna-by-hand --clusterrole=view --user=anna.bianchi >/dev/null
 kubectl -n tenant-a create rolebinding mario-by-hand --clusterrole=view --user=mariorossi >/dev/null
 count_bindings() { # count_bindings <username>: RoleBindings and ClusterRoleBindings whose subjects include the user, wherever they are
@@ -221,7 +221,7 @@ kind: Service
 metadata: {name: otel}
 spec: {selector: {app: otel}, ports: [{port: 4318, targetPort: 4318}]}
 EOF
-kubectl -n idp rollout status deploy/otel --timeout=300s >/dev/null && pass "OTLP collector up" || { fail "OTLP collector"; kubectl -n idp describe pods -l app=otel 2>&1 | tail -20; exit 1; }
+command kubectl -n idp rollout status deploy/otel --timeout=300s >/dev/null && pass "OTLP collector up" || { fail "OTLP collector"; kubectl -n idp describe pods -l app=otel 2>&1 | tail -20; exit 1; }
 
 step "4. This tree's chart: CRDs, then the controller with everything on (mark, search everywhere, shared bindings reported)"
 for c in identity-lifecycle-crds identity-lifecycle; do
