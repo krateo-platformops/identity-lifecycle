@@ -396,8 +396,8 @@ func TestARenamedAccountIsDisabledAllTheSame(t *testing.T) {
 		gw.acc = idp.Account{Issuer: testIssuer}
 		gw.renamed = &renamedAccount{id: "id-1", username: "alice.jones"}
 		f.passes(t, 4)
-		if !gw.renamed.disabled || !done(t, f) {
-			t.Fatalf("%+v, done %v", gw.renamed, done(t, f))
+		if !gw.renamed.disabled || gw.renamed.logouts != 1 || !done(t, f) {
+			t.Fatalf("%+v (want disabled and signed out once more), done %v", gw.renamed, done(t, f))
 		}
 	})
 

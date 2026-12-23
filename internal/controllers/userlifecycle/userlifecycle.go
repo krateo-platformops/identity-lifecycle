@@ -714,6 +714,8 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 			// Recorded (persisted with the status after this Update) so that a
 			// return to Active enables exactly what this lifecycle disabled.
 			cr.Status.AccountDisabledAt = ptr.To(metav1.Now())
+			// The account was enabled until now, so there may be sessions from after an earlier logout.
+			cr.Status.SessionsLoggedOutAt = nil
 			e.rec.Event(cr, plumbingevent.Normal(reasonUserDisabled, actionDeactivateUser,
 				fmt.Sprintf("disabled user %q at the identity provider", username)))
 			e.emitIdP(ctx, cr, auditActionDeactivateUser, "put", w, nil)

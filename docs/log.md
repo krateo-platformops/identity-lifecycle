@@ -16,6 +16,8 @@
   grant that is there again leads to a question); authn is asked again after an error,
   when the object changes, after the account is disabled, and right before a grant is deleted. The names leave the status when the user is
   Active again.
+- UserLifecycle: an account that somebody enabled during a deactivation is disabled again, as before, and now its sessions are ended
+  again too.
 - UserLifecycle: `status.deprovisionedAt` is removed when the user is Active again. It used to stay, so a second deactivation showed
   the date of the first.
 - AccessRequest mail: when the token endpoint or the SMTP server refuses the sign-in and the secret begins or ends with white space, the

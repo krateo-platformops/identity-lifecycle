@@ -3570,8 +3570,10 @@ arm_names() {
   expect "$(nm_enabled finn.new)/$(nm_bound finnold)/$(uj nm-finn .status.phase)" true/there/Deprovisioning "still enabled, so it is not called done and the grant is still there"
   px_clear; await 200 "once Keycloak takes the change it finishes" Deprovisioned/True/Confirmed nm_state nm-finn
   expect "$(nm_enabled finn.new)/$(nm_bound finnold)" false/gone "finn.new is disabled, the grant is gone"
+  local outs; outs=$(px_count kc "POST .*/users/$FID/logout")
   nm_put "$FID" '.enabled = true' && pass "somebody enables finn.new by hand" || fail "enable by hand"
   await 120 "it is disabled again, under its new name" false nm_enabled finn.new
+  await 60 "and its sessions are ended once more" "$((outs + 1))" px_count kc "POST .*/users/$FID/logout"
 
   step "N8. after everything: the person who was never named is untouched"
   expect "$(nm_bound keepme)/$(nm_enabled keep.me)" there/true "keep.me has grant and account"
