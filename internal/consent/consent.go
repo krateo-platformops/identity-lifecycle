@@ -51,12 +51,20 @@ var Messages = map[string]string{
 // Limits, as in the values schema.
 const (
 	MaxTextLength = 4096
+	// MaxNoticeURLLength is the longest noticeUrl.
+	MaxNoticeURLLength = 2048
 )
+
+// NoticeURLPattern is the rule for the address of a privacy notice (a processing text's noticeUrl):
+// an absolute https address with a host, no user name or password, and no white space or control
+// character anywhere. The chart's render applies this very expression (a test keeps the two equal).
+const NoticeURLPattern = `^https://[^/?#@\\:\s\p{Z}\p{C}][^/?#@\\\s\p{Z}\p{C}]*([/?#][^\s\p{Z}\p{C}]*)?$`
 
 var (
 	namePattern     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 	languagePattern = regexp.MustCompile(`^[a-z]{2,3}(-[A-Za-z0-9]{2,8})?$`)
 	hashPattern     = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	noticeURLRe     = regexp.MustCompile(NoticeURLPattern)
 )
 
 // A Text is one version's text in one language.
@@ -65,6 +73,10 @@ type Text struct {
 	Text     string `json:"text"`
 	// SHA256 is an optional pin: the fingerprint the text must have.
 	SHA256 string `json:"sha256,omitempty"`
+	// NoticeURL is the address of the privacy notice that goes with this text (processing only). It
+	// is part of the version like the text: a changed address is a new version. It is not part of
+	// the fingerprint, which covers the text alone.
+	NoticeURL string `json:"noticeUrl,omitempty"`
 }
 
 // A Version is a named set of texts, one per language.
@@ -186,6 +198,14 @@ func (p *Purpose) validate(purpose, defaultLanguage string) error {
 			if r := []rune(t.Text); unicode.IsSpace(r[0]) || unicode.IsSpace(r[len(r)-1]) {
 				return fmt.Errorf("consent catalog: %s text %s begins or ends with white space (in a YAML block use |-, which adds no line break at the end)", purpose, ID(v.Name, t.Language))
 			}
+			if t.NoticeURL != "" {
+				if purpose != Processing {
+					return fmt.Errorf("consent catalog: %s text %s: noticeUrl is only for the processing texts", purpose, ID(v.Name, t.Language))
+				}
+				if err := checkNoticeURL(t.NoticeURL); err != nil {
+					return fmt.Errorf("consent catalog: %s text %s: noticeUrl %w", purpose, ID(v.Name, t.Language), err)
+				}
+			}
 			if t.SHA256 != "" {
 				if !hashPattern.MatchString(t.SHA256) {
 					return fmt.Errorf("consent catalog: %s text %s: the sha256 pin is not 64 hex characters", purpose, ID(v.Name, t.Language))
@@ -205,6 +225,16 @@ func (p *Purpose) validate(purpose, defaultLanguage string) error {
 	}
 	if _, ok := cur.text(defaultLanguage); !ok {
 		return fmt.Errorf("consent catalog: the offered %s version %q has no text in the default language %q", purpose, p.Current, defaultLanguage)
+	}
+	return nil
+}
+
+func checkNoticeURL(u string) error {
+	if len(u) > MaxNoticeURLLength {
+		return fmt.Errorf("is longer than %d characters", MaxNoticeURLLength)
+	}
+	if !noticeURLRe.MatchString(u) {
+		return errors.New("must be an absolute https address with a host, without a user name or password and without white space or control characters")
 	}
 	return nil
 }
@@ -275,6 +305,7 @@ func (c *Catalog) Record(purpose, id string, now time.Time) (*accessrequestv1alp
 	rec := &accessrequestv1alpha1.ConsentRecord{Version: id, SHA256: Hash(t.Text), At: metav1.NewTime(now)}
 	if purpose == Processing {
 		rec.Kind = c.Processing.Kind
+		rec.NoticeURL = t.NoticeURL
 	}
 	return rec, nil
 }
@@ -300,6 +331,8 @@ type TextView struct {
 	Version  string `json:"version"`
 	Language string `json:"language"`
 	Text     string `json:"text"`
+	// NoticeURL is present only when the text has one (processing only).
+	NoticeURL string `json:"noticeUrl,omitempty"`
 }
 
 // A PurposeView is the offered version of one consent.
@@ -330,7 +363,7 @@ func (p *Purpose) view() PurposeView {
 	out := PurposeView{Current: p.Current, Texts: []TextView{}}
 	if cur := p.version(p.Current); cur != nil {
 		for _, t := range cur.Texts {
-			out.Texts = append(out.Texts, TextView{Version: ID(cur.Name, t.Language), Language: t.Language, Text: t.Text})
+			out.Texts = append(out.Texts, TextView{Version: ID(cur.Name, t.Language), Language: t.Language, Text: t.Text, NoticeURL: t.NoticeURL})
 		}
 	}
 	return out

@@ -105,6 +105,15 @@ spec:
                         - notice
                         - consent
                         type: string
+                      noticeUrl:
+                        description: |-
+                          NoticeURL is the address of the privacy notice that goes with the text,
+                          as the catalog has it for that version; written by the intake, never
+                          taken from the form, only on the processing record and only when the
+                          text has one. A changed address is a new version, like a changed text:
+                          the record proves the address, not what was published there.
+                        maxLength: 2048
+                        type: string
                       sha256:
                         description: |-
                           SHA256 is the lowercase hex SHA-256 of that text's UTF-8 bytes, taken
@@ -145,6 +154,15 @@ spec:
                         enum:
                         - notice
                         - consent
+                        type: string
+                      noticeUrl:
+                        description: |-
+                          NoticeURL is the address of the privacy notice that goes with the text,
+                          as the catalog has it for that version; written by the intake, never
+                          taken from the form, only on the processing record and only when the
+                          text has one. A changed address is a new version, like a changed text:
+                          the record proves the address, not what was published there.
+                        maxLength: 2048
                         type: string
                       sha256:
                         description: |-

@@ -477,6 +477,12 @@ accessRequest:
   #             - language: en
   #               text: "EXAMPLE TEXT: I agree to the processing of my personal data to handle this request."
   #               sha256: ""   # optional: the render fails if the text stops hashing to it
+  #               noticeUrl: ""  # optional, processing texts only: the address of the privacy notice that
+  #                              # goes with this text (absolute https, a host, no user name or password, no
+  #                              # white space; at most 2048 characters; the render refuses anything else).
+  #                              # The form shows it with the text and the record keeps it. It is part of the
+  #                              # version like the text: a changed address is a NEW version. The
+  #                              # fingerprint covers the text only. Nothing of it goes to the CRM.
   consent:
     enabled: false
     defaultLanguage: en

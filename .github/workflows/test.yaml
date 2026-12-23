@@ -188,6 +188,7 @@ jobs:
               echo "::error::refused, but not for '$key': $json: $out"; exit 1
             fi
           }
+          refused noticeUrl  'accessRequest.consent.newsletter.versions=[{"name":"x","texts":[{"language":"en","text":"t","noticeUrl":"https://example.com/p"}]}]'
           refused notAKey    'resources={"notAKey":"x"}'
           refused notAKey    'resources={"limits":{"notAKey":"x"}}'
           refused notAKey    'resources={"requests":{"notAKey":"x"}}'

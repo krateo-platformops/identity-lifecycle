@@ -49,6 +49,7 @@ cexpect "$(post "$(body nobody@$CE)")" 202 "off: a form with no versions is file
 
 step "C2. consent versions ON (helm upgrade): the texts in the values, both pods on one catalog"
 T_NOW="EXAMPLE processing text (e2e)"; T_IT="ESEMPIO testo trattamento (e2e)"; T_OLD="EXAMPLE old processing text (e2e)"; T_NEWS="EXAMPLE newsletter text (e2e)"
+URL_EN="https://example.com/privacy/en"   # on the English text only: the Italian one has none
 {
   cat <<YAML
 accessRequest:
@@ -67,6 +68,7 @@ accessRequest:
           texts:
             - language: en
               text: "$T_NOW"
+              noticeUrl: "$URL_EN"
             - language: it
               text: "$T_IT"
 YAML
@@ -95,6 +97,9 @@ waitFor 30 sh -c "curl -sf $CFG | jq -e '.consent' >/dev/null" || true
 CJ=$(curl -s "$CFG")
 cexpect "$(jq -r '.consent.processing.current' <<<"$CJ")/$(jq -r '[.consent.processing.texts[].version]|join(",")' <<<"$CJ")" "2026-12/2026-12/en,2026-12/it" "the config route offers the texts of the current version, in both languages"
 cexpect "$(jq -r '.consent.defaultLanguage' <<<"$CJ")" en "and the default language"
+cexpect "$(jq -r '[.consent.processing.texts[]|select(has("noticeUrl"))|.language]|join(",")' <<<"$CJ")" en "the notice address is served on the text that has one, and on no other"
+cexpect "$(jq -r '.consent.processing.texts[]|select(.language=="en")|.noticeUrl' <<<"$CJ")" "$URL_EN" "and it is the address of the values"
+cexpect "$(jq -r '[.consent.newsletter.texts[]?|select(has("noticeUrl"))]|length' <<<"$CJ")" 0 "no newsletter text carries one"
 cexpect "$(jq -r '[.consent.processing.texts[].text|select(test("old"))]|length' <<<"$CJ")" 0 "no older text is served"
 cexpect "$(jq -r '.consent|has("newsletter")' <<<"$CJ")" "$CRM_ON" "the newsletter is offered exactly when the CRM can receive it (CRM on: $CRM_ON)"
 cexpect "$(jq -r '[.. | strings | select(test("^[0-9a-f]{64}$"))] | length' <<<"$CJ")" 0 "no fingerprint is served"
@@ -127,6 +132,14 @@ cexpect "$(kubectl -n $NS get accessrequestsubmission "$SUBC" -o jsonpath='{.spe
 AT=$(kubectl -n $NS get accessrequestsubmission "$SUBC" -o jsonpath='{.spec.consent.processing.at}')
 cexpect "$([ $(( $(date -u -d "$AT" +%s) - T0 )) -ge -5 ] && [ $(( $(date -u -d "$AT" +%s) - T0 )) -le 120 ] && echo near)" near "and the time the intake accepted it ($AT)"
 cexpect "$(kubectl -n $NS get accessrequestsubmission "$SUBC" -o jsonpath='{.spec.consent.newsletter}')" "" "no newsletter record when none was given"
+cexpect "$(kubectl -n $NS get accessrequestsubmission "$SUBC" -o jsonpath='{.spec.consent.processing.noticeUrl}')" "" "the Italian record has no notice address (its text has none)"
+E_EN="consenten@$CE"
+cexpect "$(post "$(cbody $E_EN 2026-12/en)")" 202 "a form naming the offered English text is accepted"
+waitFor 15 kubectl -n $NS get accessrequestsubmission "$(subname $E_EN)" || cfail "no submission"
+cexpect "$(kubectl -n $NS get accessrequestsubmission "$(subname $E_EN)" -o jsonpath='{.spec.consent.processing.noticeUrl}')" "$URL_EN" "the English record carries the notice address of that text"
+cexpect "$(kubectl -n $NS get accessrequestsubmission "$(subname $E_EN)" -o jsonpath='{.spec.consent.processing.sha256}')" "$(sha "$T_NOW")" "and the fingerprint is the text's alone"
+cexpect "$(post "$(cbody noticeform@$CE 2026-12/en | jq -c '. + {noticeUrl: "https://example.invalid/mine"}')")/$(jq -r '.fields|join(",")' "$W/resp")" "400/body" "a form that sends a notice address is refused like any unknown key"
+nosub "noticeform@$CE" && cpass "and nothing was filed"
 if [ "$CRM_ON" = true ]; then
   E_N="consentnews@$CE"
   cexpect "$(post "$(cbody $E_N 2026-12/en true 2026-12/en)")" 202 "a newsletter consent to the offered text is accepted"
@@ -135,6 +148,9 @@ if [ "$CRM_ON" = true ]; then
 fi
 confirm_by_email "$E_C" cconsent
 R_C=$(arname "$E_C")
+confirm_by_email "$E_EN" cconsenten
+R_EN=$(arname "$E_EN")
+cexpect "$(ar "$R_EN" '{.spec.consent.processing.noticeUrl}')" "$URL_EN" "the English request carries the same notice address, unchanged"
 cexpect "$(ar "$R_C" '{.spec.consent.processing.version}/{.spec.consent.processing.sha256}/{.spec.consent.processing.at}')" "2026-12/it/$(sha "$T_IT")/$AT" "the request carries the same record, unchanged"
 
 step "C5. nobody can change the record, administrators included"
@@ -147,6 +163,13 @@ for patch in \
   out=$(kubectl -n $NS patch accessrequest "$R_C" --type merge -p "$patch" 2>&1); rc=$?
   [ $rc -ne 0 ] && grep -q 'only spec.decision may change' <<<"$out" && cpass "and the cluster administrator's" || cfail "the cluster administrator's patch was not refused: $out"
 done
+for patch in \
+  '{"spec":{"consent":{"processing":{"version":"2026-12/en","sha256":"'"$(sha "$T_NOW")"'","at":"'"$AT"'","noticeUrl":"https://example.invalid/other"}}}}' \
+  '{"spec":{"consent":{"processing":{"version":"2026-12/en","sha256":"'"$(sha "$T_NOW")"'","at":"'"$AT"'","noticeUrl":null}}}}'; do
+  out=$(kubectl -n $NS patch accessrequest "$R_EN" --type merge -p "$patch" 2>&1); rc=$?
+  [ $rc -ne 0 ] && grep -q 'only spec.decision may change' <<<"$out" && cpass "the notice address of a record cannot be changed or removed" || cfail "a change of the notice address was not refused: $out"
+done
+cexpect "$(ar "$R_EN" '{.spec.consent.processing.noticeUrl}')" "$URL_EN" "the notice address is what it was"
 out=$(kubectl -n $NS patch accessrequest "$R_OLD" --type merge -p '{"spec":{"consent":{"processing":{"version":"2026-12/en","sha256":"'"$(sha "$T_NOW")"'","at":"'"$AT"'"}}}}' 2>&1); rc=$?
 [ $rc -ne 0 ] && grep -q 'only spec.decision may change' <<<"$out" && cpass "a record cannot be added to a request filed before (no after-the-fact proof)" || cfail "a record was added to an old request: $out"
 cexpect "$(ar "$R_C" '{.spec.consent.processing.version}/{.spec.consent.processing.sha256}/{.spec.consent.processing.at}')" "2026-12/it/$(sha "$T_IT")/$AT" "the record is what it was"

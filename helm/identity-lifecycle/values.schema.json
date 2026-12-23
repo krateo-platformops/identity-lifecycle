@@ -689,6 +689,10 @@
                               "type": "string",
                               "maxLength": 64,
                               "pattern": "^([0-9a-f]{64})?$"
+                            },
+                            "noticeUrl": {
+                              "type": "string",
+                              "maxLength": 2048
                             }
                           }
                         }

@@ -268,3 +268,64 @@ func TestRecordCarriesTheKind(t *testing.T) {
 		t.Fatalf("%+v", c)
 	}
 }
+
+// The address of the privacy notice comes from the catalog entry of the version named, for that
+// language only; the config shows it only where it is set; the form cannot send one.
+func TestNoticeURLComesFromTheCatalogOnly(t *testing.T) {
+	c := testCatalog()
+	c.Processing.Versions[1].Texts[0].NoticeURL = "https://example.com/privacy" // en; "it" has none
+	f := newFixture(t, func(c *Config) { c.ConfirmationTTL = time.Hour }, withConsent(c))
+
+	en := consentForm()
+	en["processingConsentVersion"] = "2026-12/en"
+	assertAccepted(t, f.post(PathRequests, en, nil))
+	assertAccepted(t, f.post(PathRequests, consentForm(), nil)) // 2026-12/it
+	recs := map[string]string{}
+	for _, s := range f.list() {
+		recs[s.Spec.Consent.Processing.Version] = s.Spec.Consent.Processing.NoticeURL
+		if s.Spec.Consent.Newsletter != nil && s.Spec.Consent.Newsletter.NoticeURL != "" {
+			t.Fatalf("the newsletter record carries an address: %+v", s.Spec.Consent.Newsletter)
+		}
+	}
+	if recs["2026-12/en"] != "https://example.com/privacy" || recs["2026-12/it"] != "" || len(recs) != 2 {
+		t.Fatalf("%v", recs)
+	}
+
+	w := f.get(PathConfig)
+	var got struct {
+		Consent struct {
+			Processing struct {
+				Texts []map[string]any `json:"texts"`
+			} `json:"processing"`
+			Newsletter struct {
+				Texts []map[string]any `json:"texts"`
+			} `json:"newsletter"`
+		} `json:"consent"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	for _, tx := range got.Consent.Processing.Texts {
+		u, has := tx["noticeUrl"]
+		if (tx["language"] == "en") != has || (has && u != "https://example.com/privacy") {
+			t.Errorf("%v", tx)
+		}
+	}
+	for _, tx := range got.Consent.Newsletter.Texts {
+		if _, has := tx["noticeUrl"]; has {
+			t.Errorf("newsletter text with an address: %v", tx)
+		}
+	}
+
+	// The form sends nothing new: such a field is an unknown key, refused like any other.
+	bad := consentForm()
+	bad["noticeUrl"] = "https://example.invalid/mine"
+	if w := f.post(PathRequests, bad, nil); w.Code != http.StatusBadRequest || strings.Contains(w.Body.String(), "code") {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+	bad = consentForm()
+	bad["consentNoticeUrl"] = "https://example.invalid/mine"
+	if w := f.post(PathRequests, bad, nil); w.Code != http.StatusBadRequest {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+}

@@ -405,6 +405,118 @@ tests:
       - failedTemplate:
           errorPattern: 'begins or ends with white space'
 
+  # The address of the privacy notice belongs to the text: it goes into the catalog for that
+  # language only. The same rule as the service's (a Go test keeps the two expressions equal).
+  - it: a noticeUrl on one language is in the catalog there and nowhere else
+    template: templates/consent.yaml
+    set:
+      accessRequest.consent.processing.versions:
+        - name: "2026-12"
+          texts:
+            - language: en
+              text: "EXAMPLE one"
+              noticeUrl: "https://example.com/privacy"
+            - language: it
+              text: "ESEMPIO due"
+    asserts:
+      - matchRegex:
+          path: data["catalog.json"]
+          pattern: '"language":"en","noticeUrl":"https://example.com/privacy","text":"EXAMPLE one"'
+      - matchRegex:
+          path: data["catalog.json"]
+          pattern: '"language":"it","text":"ESEMPIO due"'
+
+  - it: refuses a noticeUrl that is http
+    template: templates/intake.yaml
+    set:
+      accessRequest.consent.processing.versions:
+        - name: "2026-12"
+          texts:
+            - language: en
+              text: "EXAMPLE text"
+              noticeUrl: "http://example.com/privacy"
+    asserts:
+      - failedTemplate:
+          errorPattern: 'the noticeUrl of the text 2026-12/en must be an absolute https address'
+
+  - it: refuses a noticeUrl that is relative
+    template: templates/intake.yaml
+    set:
+      accessRequest.consent.processing.versions:
+        - name: "2026-12"
+          texts:
+            - language: en
+              text: "EXAMPLE text"
+              noticeUrl: "/privacy"
+    asserts:
+      - failedTemplate:
+          errorPattern: 'the noticeUrl of the text 2026-12/en must be an absolute https address'
+
+  - it: refuses a noticeUrl that is without a host
+    template: templates/intake.yaml
+    set:
+      accessRequest.consent.processing.versions:
+        - name: "2026-12"
+          texts:
+            - language: en
+              text: "EXAMPLE text"
+              noticeUrl: "https:///privacy"
+    asserts:
+      - failedTemplate:
+          errorPattern: 'the noticeUrl of the text 2026-12/en must be an absolute https address'
+
+  - it: refuses a noticeUrl that is with a user name and password
+    template: templates/intake.yaml
+    set:
+      accessRequest.consent.processing.versions:
+        - name: "2026-12"
+          texts:
+            - language: en
+              text: "EXAMPLE text"
+              noticeUrl: "https://user:pw@example.com/privacy"
+    asserts:
+      - failedTemplate:
+          errorPattern: 'the noticeUrl of the text 2026-12/en must be an absolute https address'
+
+  - it: refuses a noticeUrl that is with white space
+    template: templates/intake.yaml
+    set:
+      accessRequest.consent.processing.versions:
+        - name: "2026-12"
+          texts:
+            - language: en
+              text: "EXAMPLE text"
+              noticeUrl: "https://example.com/my privacy"
+    asserts:
+      - failedTemplate:
+          errorPattern: 'the noticeUrl of the text 2026-12/en must be an absolute https address'
+
+  - it: refuses a noticeUrl that is with a line break
+    template: templates/intake.yaml
+    set:
+      accessRequest.consent.processing.versions:
+        - name: "2026-12"
+          texts:
+            - language: en
+              text: "EXAMPLE text"
+              noticeUrl: "https://example.com/privacy\n"
+    asserts:
+      - failedTemplate:
+          errorPattern: 'the noticeUrl of the text 2026-12/en must be an absolute https address'
+
+  - it: refuses a noticeUrl that is with a backslash
+    template: templates/intake.yaml
+    set:
+      accessRequest.consent.processing.versions:
+        - name: "2026-12"
+          texts:
+            - language: en
+              text: "EXAMPLE text"
+              noticeUrl: "https://example.com\\@example.invalid/"
+    asserts:
+      - failedTemplate:
+          errorPattern: 'the noticeUrl of the text 2026-12/en must be an absolute https address'
+
   # Line breaks, accented letters, apostrophes and the characters a JSON encoder escapes go into
   # the ConfigMap as JSON (helm's toJson writes < > & as \u003c \u003e \u0026 and the apostrophe
   # stays as it is); read back, the text is the one written, so its fingerprint is the same. The Go suite

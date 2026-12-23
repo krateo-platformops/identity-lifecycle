@@ -3,6 +3,7 @@ package consent
 import (
 	"encoding/json"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -119,26 +120,46 @@ func TestValidate(t *testing.T) {
 		mutate func(*Catalog)
 		want   string
 	}{
-		"valid":                           {func(*Catalog) {}, ""},
-		"no current":                      {func(c *Catalog) { c.Processing.Current = "" }, "processing.current is required"},
-		"current not listed":              {func(c *Catalog) { c.Processing.Current = "2030-01" }, "not in its versions"},
-		"no default-language text":        {func(c *Catalog) { c.Processing.Versions[1].Texts = c.Processing.Versions[1].Texts[1:] }, "default language"},
-		"default language bad":            {func(c *Catalog) { c.DefaultLanguage = "EN" }, "defaultLanguage"},
-		"duplicate version":               {func(c *Catalog) { c.Processing.Versions[0].Name = "2026-12" }, "listed twice"},
-		"duplicate language":              {func(c *Catalog) { c.Processing.Versions[1].Texts[1].Language = "en" }, "two texts"},
-		"bad name":                        {func(c *Catalog) { c.Processing.Versions[0].Name = "a/b" }, "not valid"},
-		"empty text":                      {func(c *Catalog) { c.Processing.Versions[0].Texts[0].Text = "" }, "characters"},
-		"long text":                       {func(c *Catalog) { c.Processing.Versions[0].Texts[0].Text = strings.Repeat("x", MaxTextLength+1) }, "characters"},
-		"pin matches":                     {func(c *Catalog) { c.Processing.Versions[0].Texts[0].SHA256 = Hash("EXAMPLE old processing text") }, ""},
-		"pin broken":                      {func(c *Catalog) { c.Processing.Versions[0].Texts[0].SHA256 = strings.Repeat("0", 64) }, "no longer has its pinned sha256"},
-		"newsletter off":                  {func(c *Catalog) { c.Newsletter.Current = "" }, ""},
-		"no kind":                         {func(c *Catalog) { c.Processing.Kind = "" }, "processing.kind must be"},
-		"unknown kind":                    {func(c *Catalog) { c.Processing.Kind = "agreement" }, "processing.kind must be"},
-		"kind consent":                    {func(c *Catalog) { c.Processing.Kind = KindConsent }, ""},
-		"newsletter kind":                 {func(c *Catalog) { c.Newsletter.Kind = KindConsent }, "newsletter.kind is not a setting"},
-		"text ends with a line break":     {func(c *Catalog) { c.Processing.Versions[0].Texts[0].Text += "\n" }, "begins or ends with white space"},
-		"text begins with a space":        {func(c *Catalog) { c.Processing.Versions[0].Texts[0].Text = " x" }, "begins or ends with white space"},
-		"newsletter without default text": {func(c *Catalog) { c.Newsletter.Versions[0].Texts[0].Language = "it" }, "default language"},
+		"valid":                                {func(*Catalog) {}, ""},
+		"no current":                           {func(c *Catalog) { c.Processing.Current = "" }, "processing.current is required"},
+		"current not listed":                   {func(c *Catalog) { c.Processing.Current = "2030-01" }, "not in its versions"},
+		"no default-language text":             {func(c *Catalog) { c.Processing.Versions[1].Texts = c.Processing.Versions[1].Texts[1:] }, "default language"},
+		"default language bad":                 {func(c *Catalog) { c.DefaultLanguage = "EN" }, "defaultLanguage"},
+		"duplicate version":                    {func(c *Catalog) { c.Processing.Versions[0].Name = "2026-12" }, "listed twice"},
+		"duplicate language":                   {func(c *Catalog) { c.Processing.Versions[1].Texts[1].Language = "en" }, "two texts"},
+		"bad name":                             {func(c *Catalog) { c.Processing.Versions[0].Name = "a/b" }, "not valid"},
+		"empty text":                           {func(c *Catalog) { c.Processing.Versions[0].Texts[0].Text = "" }, "characters"},
+		"long text":                            {func(c *Catalog) { c.Processing.Versions[0].Texts[0].Text = strings.Repeat("x", MaxTextLength+1) }, "characters"},
+		"pin matches":                          {func(c *Catalog) { c.Processing.Versions[0].Texts[0].SHA256 = Hash("EXAMPLE old processing text") }, ""},
+		"pin broken":                           {func(c *Catalog) { c.Processing.Versions[0].Texts[0].SHA256 = strings.Repeat("0", 64) }, "no longer has its pinned sha256"},
+		"newsletter off":                       {func(c *Catalog) { c.Newsletter.Current = "" }, ""},
+		"no kind":                              {func(c *Catalog) { c.Processing.Kind = "" }, "processing.kind must be"},
+		"unknown kind":                         {func(c *Catalog) { c.Processing.Kind = "agreement" }, "processing.kind must be"},
+		"kind consent":                         {func(c *Catalog) { c.Processing.Kind = KindConsent }, ""},
+		"newsletter kind":                      {func(c *Catalog) { c.Newsletter.Kind = KindConsent }, "newsletter.kind is not a setting"},
+		"text ends with a line break":          {func(c *Catalog) { c.Processing.Versions[0].Texts[0].Text += "\n" }, "begins or ends with white space"},
+		"text begins with a space":             {func(c *Catalog) { c.Processing.Versions[0].Texts[0].Text = " x" }, "begins or ends with white space"},
+		"notice address set":                   {func(c *Catalog) { c.Processing.Versions[1].Texts[0].NoticeURL = "https://example.com/privacy" }, ""},
+		"notice address with a path":           {func(c *Catalog) { c.Processing.Versions[1].Texts[0].NoticeURL = "https://example.com:8443/a/b?x=1#top" }, ""},
+		"notice address on one language":       {func(c *Catalog) { c.Processing.Versions[1].Texts[1].NoticeURL = "https://example.invalid/it" }, ""},
+		"notice address http":                  {func(c *Catalog) { c.Processing.Versions[1].Texts[0].NoticeURL = "http://example.com/privacy" }, "noticeUrl must be an absolute https address"},
+		"notice address relative":              {func(c *Catalog) { c.Processing.Versions[1].Texts[0].NoticeURL = "/privacy" }, "noticeUrl must be"},
+		"notice address no host":               {func(c *Catalog) { c.Processing.Versions[1].Texts[0].NoticeURL = "https:///privacy" }, "noticeUrl must be"},
+		"notice address only a port":           {func(c *Catalog) { c.Processing.Versions[1].Texts[0].NoticeURL = "https://:443/privacy" }, "noticeUrl must be"},
+		"notice address with credentials":      {func(c *Catalog) { c.Processing.Versions[1].Texts[0].NoticeURL = "https://user:pw@example.com/privacy" }, "noticeUrl must be"},
+		"notice address with user only":        {func(c *Catalog) { c.Processing.Versions[1].Texts[0].NoticeURL = "https://user@example.com/privacy" }, "noticeUrl must be"},
+		"notice address with a space":          {func(c *Catalog) { c.Processing.Versions[1].Texts[0].NoticeURL = "https://example.com/pri vacy" }, "noticeUrl must be"},
+		"notice address with a tab":            {func(c *Catalog) { c.Processing.Versions[1].Texts[0].NoticeURL = "https://example.com/\tprivacy" }, "noticeUrl must be"},
+		"notice address with a line break":     {func(c *Catalog) { c.Processing.Versions[1].Texts[0].NoticeURL = "https://example.com/privacy\n" }, "noticeUrl must be"},
+		"notice address with a no-break space": {func(c *Catalog) { c.Processing.Versions[1].Texts[0].NoticeURL = "https://example.com/\u00a0privacy" }, "noticeUrl must be"},
+		"notice address with a backslash": {func(c *Catalog) {
+			c.Processing.Versions[1].Texts[0].NoticeURL = "https://example.com\\@evil.example.invalid/"
+		}, "noticeUrl must be"},
+		"notice address too long": {func(c *Catalog) {
+			c.Processing.Versions[1].Texts[0].NoticeURL = "https://example.com/" + strings.Repeat("a", MaxNoticeURLLength)
+		}, "longer than"},
+		"notice address on the newsletter": {func(c *Catalog) { c.Newsletter.Versions[0].Texts[0].NoticeURL = "https://example.com/privacy" }, "only for the processing texts"},
+		"newsletter without default text":  {func(c *Catalog) { c.Newsletter.Versions[0].Texts[0].Language = "it" }, "default language"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -223,5 +244,73 @@ func TestNoticeVersionOnlyForANotice(t *testing.T) {
 	n.Kind = KindConsent
 	if got := NoticeVersion(&accessrequestv1alpha1.Consent{Processing: *n}); got != "" || NoticeVersion(nil) != "" {
 		t.Fatalf("consent: %q", got)
+	}
+}
+
+// The address belongs to the text of its version: the record and the config view carry it for that
+// language only, never anything for a text without one, and the fingerprint is the text alone.
+func TestNoticeURLIsPerTextAndOutsideTheFingerprint(t *testing.T) {
+	c := testCatalog()
+	c.Processing.Versions[1].Texts[0].NoticeURL = "https://example.com/privacy"
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	en, _ := c.Record(Processing, "2026-12/en", time.Now())
+	it, _ := c.Record(Processing, "2026-12/it", time.Now())
+	nl, _ := c.Record(Newsletter, "2026-12/en", time.Now())
+	if en.NoticeURL != "https://example.com/privacy" || it.NoticeURL != "" || nl.NoticeURL != "" {
+		t.Fatalf("en %q it %q newsletter %q", en.NoticeURL, it.NoticeURL, nl.NoticeURL)
+	}
+	if en.SHA256 != Hash("EXAMPLE processing text") {
+		t.Fatal("the fingerprint is the text alone")
+	}
+	b, _ := json.Marshal(c.View())
+	var v struct {
+		Processing struct {
+			Texts []map[string]any `json:"texts"`
+		} `json:"processing"`
+		Newsletter struct {
+			Texts []map[string]any `json:"texts"`
+		} `json:"newsletter"`
+	}
+	if err := json.Unmarshal(b, &v); err != nil {
+		t.Fatal(err)
+	}
+	for _, tx := range v.Processing.Texts {
+		u, has := tx["noticeUrl"]
+		switch tx["language"] {
+		case "en":
+			if u != "https://example.com/privacy" {
+				t.Errorf("en: %v", tx)
+			}
+		case "it":
+			if has {
+				t.Errorf("it carries a noticeUrl key: %v", tx)
+			}
+		}
+	}
+	if len(v.Newsletter.Texts) != 1 {
+		t.Fatal(string(b))
+	}
+	if _, has := v.Newsletter.Texts[0]["noticeUrl"]; has {
+		t.Error("the newsletter text carries a noticeUrl key")
+	}
+	// A pin on the text does not cover the address: changing it still verifies the record's text.
+	c.Processing.Versions[1].Texts[0].NoticeURL = "https://example.com/other"
+	if _, err := c.Verify(Processing, *en); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The chart's render applies the same expression as the service: the pattern is in the helper
+// exactly as the template needs it (one more level of backslashes in a template string).
+func TestNoticeURLPatternIsTheChartsToo(t *testing.T) {
+	b, err := os.ReadFile("../../helm/identity-lifecycle/templates/_helpers.tpl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := strings.ReplaceAll(NoticeURLPattern, `\`, `\\`)
+	if !strings.Contains(string(b), want) {
+		t.Fatalf("the helper does not hold the pattern %s", want)
 	}
 }

@@ -349,7 +349,7 @@ off means nothing is rendered either way.
 {{/*
 The consent catalog as the intake and the controller read it (JSON), after the checks the
 render makes: the current version is listed, names and languages are unique, a pin matches its
-text, every offered version has a text in defaultLanguage, and a newsletter version is offered
+text, a processing text's noticeUrl is a clean https address, every offered version has a text in defaultLanguage, and a newsletter version is offered
 only when something receives it. The Go side repeats the checks at start.
 */}}
 {{- define "identity-lifecycle.consentCatalog" -}}
@@ -378,6 +378,14 @@ only when something receives it. The Go side repeats the checks at start.
 {{- $_ := set $langs $t.language true -}}
 {{- if regexMatch "^\\s|\\s$" $t.text -}}
 {{- fail (printf "accessRequest.consent.%s: the text %s/%s begins or ends with white space. In a YAML block use |- (no line break at the end); | adds one" $purpose $v.name $t.language) -}}
+{{- end -}}
+{{- if $t.noticeUrl -}}
+{{- if ne $purpose "processing" -}}
+{{- fail (printf "accessRequest.consent.%s: the text %s/%s has a noticeUrl, which is only for the processing texts" $purpose $v.name $t.language) -}}
+{{- end -}}
+{{- if or (gt (len $t.noticeUrl) 2048) (not (regexMatch "^https://[^/?#@\\\\:\\s\\p{Z}\\p{C}][^/?#@\\\\\\s\\p{Z}\\p{C}]*([/?#][^\\s\\p{Z}\\p{C}]*)?$" $t.noticeUrl)) -}}
+{{- fail (printf "accessRequest.consent.%s: the noticeUrl of the text %s/%s must be an absolute https address (at most 2048 characters) with a host, without a user name or password and without white space or control characters" $purpose $v.name $t.language) -}}
+{{- end -}}
 {{- end -}}
 {{- if and $t.sha256 (ne (sha256sum $t.text) $t.sha256) -}}
 {{- fail (printf "accessRequest.consent.%s: the text %s/%s no longer hashes to its sha256 pin (%s): an offered text is never edited, add a new version" $purpose $v.name $t.language (sha256sum $t.text)) -}}

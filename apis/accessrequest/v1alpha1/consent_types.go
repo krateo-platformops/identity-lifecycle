@@ -37,6 +37,15 @@ type ConsentRecord struct {
 	// +kubebuilder:validation:Pattern=`^[0-9a-f]{64}$`
 	SHA256 string `json:"sha256"`
 
+	// NoticeURL is the address of the privacy notice that goes with the text,
+	// as the catalog has it for that version; written by the intake, never
+	// taken from the form, only on the processing record and only when the
+	// text has one. A changed address is a new version, like a changed text:
+	// the record proves the address, not what was published there.
+	// +optional
+	// +kubebuilder:validation:MaxLength=2048
+	NoticeURL string `json:"noticeUrl,omitempty"`
+
 	// At is when the intake accepted the form.
 	At metav1.Time `json:"at"`
 }

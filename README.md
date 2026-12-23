@@ -966,6 +966,13 @@ the form, for each of the two ticks (the text shown and confirmed before the req
   to the privacy page. The text is never trimmed or normalised, in the config answer or before the fingerprint (an empty line is a
   paragraph, a single line break a line break), and the render refuses one that begins or ends with white space. In a YAML block write
   `|-` (no line break at the end); `|` adds one.
+- **The address of the privacy notice** (`noticeUrl`, optional, processing texts only) belongs to the text it is set on:
+  `accessRequest.consent.processing.versions[].texts[].noticeUrl`. It must be an absolute `https` address with a host, without user name or
+  password, without white space or control characters, at most 2048 characters; the render and the service both refuse anything else and name
+  the version and language. `/config` serves it as `noticeUrl` in `processing.texts[]` only where it is set, and the record keeps it as
+  `spec.consent.processing.noticeUrl`, written by the service from the catalog entry of the version named (the form sends nothing of it; a
+  field of that name is an unknown key). It is not part of the fingerprint, which covers the text alone: a changed address is a new version,
+  like a changed text. The record proves the address, not what was published there. It is not copied to the CRM.
 - **Languages.** Every offered version has a text in `defaultLanguage` (the render refuses otherwise). The form shows the person's language
   when the version has it, else `defaultLanguage`, and sends back the id of the text it **really** showed.
 - **The form** reads the offered texts from `GET /request-access/api/v1/config` (key `consent`: `defaultLanguage`, and per purpose
