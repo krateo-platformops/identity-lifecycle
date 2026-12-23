@@ -328,6 +328,13 @@ spec:
                       request (source portal).'
                     format: date-time
                     type: string
+                  copyAttemptedAt:
+                    description: 'CopyAttemptedAt: when the first attempt to send the
+                      copy began (the controller''s own clock), stored before the copy
+                      is sent and never replaced. A cleanup judges "created by this request"
+                      against it when copiedAt is missing.'
+                    format: date-time
+                    type: string
                   failures:
                     description: 'Failures: consecutive failed CRM writes; reset by
                       a success.'

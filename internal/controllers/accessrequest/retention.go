@@ -299,7 +299,7 @@ func (r *retention) one(ctx context.Context, name string) error {
 			"the request is approved and its user is still being provisioned: kept until provisioning has settled")
 	}
 	if r.c.crm != nil {
-		if ok, err := r.cleanCRM(ctx, cr, now); !ok {
+		if ok, err := r.cleanCRM(ctx, cr, now, func(reason commonv1.ConditionReason, why string) error { return r.hold(ctx, cr, now, reason, why) }); !ok {
 			return err
 		}
 	}
@@ -492,15 +492,19 @@ func deletionEvent(cr *accessrequestv1alpha1.AccessRequest) audit.Event {
 	return ev
 }
 
+// A holdFunc keeps the request for a reason and says why.
+type holdFunc func(reason commonv1.ConditionReason, why string) error
+
 // cleanCRM makes sure the CRM copy is cleaned up and the cleanup recorded in the audit
 // trail, before the request (which holds the only link to the contact) may be deleted. It
 // reports whether the request may go on to its deletion; when it may not, the request is kept
-// and says why.
-func (r *retention) cleanCRM(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest, now time.Time) (bool, error) {
+// and says why, through hold (retention's: the RetentionBlocked condition once the window has ended; a deletion by hand's: the reason is
+// returned to the caller, which keeps the finalizer). It is the one cleanup of both ways a request goes: retention's sweep and a deletion.
+func (r *retention) cleanCRM(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest, now time.Time, hold holdFunc) (bool, error) {
 	st := cr.Status.CRM
 	if st == nil || st.RetentionDoneAt == nil {
 		if st != nil && st.RetentionNextAttemptAt != nil && now.Before(st.RetentionNextAttemptAt.Time) {
-			return false, r.hold(ctx, cr, now, accessrequestv1alpha1.ReasonCRMCleanupPending,
+			return false, hold(accessrequestv1alpha1.ReasonCRMCleanupPending,
 				"the CRM copy of the request is not cleaned up yet (the CRM did not answer, refused, or gave no clear answer): the request holds the only link to the contact")
 		}
 		// The cleanup is recorded twice, with one request id: the intent, which the sink must accept BEFORE the CRM is
@@ -528,7 +532,7 @@ func (r *retention) cleanCRM(ctx context.Context, cr *accessrequestv1alpha1.Acce
 		intent.ServerAddress = r.c.crm.CleanupAddress()
 		if !resumed {
 			if !r.sink.Confirm(ctx, intentOf(r.withPreview(ctx, intent), reqID)) {
-				return false, r.hold(ctx, cr, now, accessrequestv1alpha1.ReasonAuditRecordNotConfirmed,
+				return false, hold(accessrequestv1alpha1.ReasonAuditRecordNotConfirmed,
 					"the audit record of the CRM cleanup is not confirmed: the audit plane is off or the sink did not accept it")
 			}
 			at := metav1.NewTime(now)
@@ -568,7 +572,7 @@ func (r *retention) cleanCRM(ctx context.Context, cr *accessrequestv1alpha1.Acce
 			} else if errors.As(err, &unclear) {
 				msg = "the CRM copy of the request is not cleaned up yet (the CRM gave no clear answer whether the contact is subscribed to the newsletter, so it is left untouched): the request holds the only link to the contact"
 			}
-			if herr := r.hold(ctx, cr, now, accessrequestv1alpha1.ReasonCRMCleanupPending, msg); herr != nil {
+			if herr := hold(accessrequestv1alpha1.ReasonCRMCleanupPending, msg); herr != nil {
 				return false, herr
 			}
 			return false, perr
@@ -599,7 +603,7 @@ func (r *retention) cleanCRM(ctx context.Context, cr *accessrequestv1alpha1.Acce
 			reqID = audit.NewRequestID()
 		}
 		if !r.sink.Confirm(ctx, resultOf(r.withPreview(ctx, ev), reqID, audit.OutcomeSuccess)) {
-			return false, r.hold(ctx, cr, now, accessrequestv1alpha1.ReasonAuditRecordNotConfirmed,
+			return false, hold(accessrequestv1alpha1.ReasonAuditRecordNotConfirmed,
 				"the audit record of the CRM cleanup is not confirmed: the audit plane is off or the sink did not accept it")
 		}
 		at := metav1.NewTime(now)
@@ -613,6 +617,26 @@ func (r *retention) cleanCRM(ctx context.Context, cr *accessrequestv1alpha1.Acce
 		}
 	}
 	return true, nil
+}
+
+// cleanOnDeletion is the same cleanup for a request that is being deleted by hand (a decider's delete, or a reopen that deletes): the
+// request holds the only link to the contact, so its finalizer stays until the cleanup is done and recorded. Nothing here is a second
+// implementation: it is cleanCRM, by the request's own decision, with the same proof, the same stored contact id and the same audit
+// records. When the CRM, the audit sink or a person is to be waited for, the error says what for; the runtime keeps the finalizer and
+// retries with its own growing delay (and cleanCRM's own, stored in the status).
+func (r *retention) cleanOnDeletion(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest) error {
+	why := ""
+	ok, err := r.cleanCRM(ctx, cr, r.c.now(), func(_ commonv1.ConditionReason, w string) error { why = w; return nil })
+	if err != nil {
+		return err
+	}
+	if !ok {
+		if why == "" {
+			why = "the CRM copy of the request is not cleaned up yet"
+		}
+		return errors.New("the request is being deleted and waits for its CRM copy to be cleaned up first: " + why)
+	}
+	return nil
 }
 
 // crmCleanupIntent is the record that announces the cleanup, before the CRM is called: what will be done is not known
@@ -659,9 +683,17 @@ func crmCleanupEvent(cr *accessrequestv1alpha1.AccessRequest, provider string) a
 // with the condition RetentionBlocked/CRMCleanupPending and a doubling backoff.
 func (r *retention) crmCleanup(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest) (string, error) {
 	o := crm.Origin{Portal: cr.Spec.Source == accessrequestv1alpha1.SourcePortal}
-	if cr.Status.CRM != nil && cr.Status.CRM.CopiedAt != nil {
-		t := cr.Status.CRM.CopiedAt.Time
-		o.CopiedAt = &t
+	if st := cr.Status.CRM; st != nil {
+		// The first attempt's time, stored before the form was sent, when there is one: a repeated copy or a lost answer may have created the
+		// contact before copiedAt. Else the time of the accepted copy.
+		switch {
+		case st.CopyAttemptedAt != nil:
+			t := st.CopyAttemptedAt.Time
+			o.CopiedAt = &t
+		case st.CopiedAt != nil:
+			t := st.CopiedAt.Time
+			o.CopiedAt = &t
+		}
 	}
 	switch cr.Spec.Decision {
 	case accessrequestv1alpha1.DecisionApproved:

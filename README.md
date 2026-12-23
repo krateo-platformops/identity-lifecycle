@@ -782,8 +782,9 @@ marks it `Onboarded`. A claim by anyone else, a legacy hold, or no answer leaves
 authn compares the issuer byte for byte with the one in the user's ID token, so
 `accessRequest.keycloak.issuer` must be the realm discovery document's `issuer` exactly (no
 trailing slash): a different value never reaches `Onboarded`. **On a rejection** nothing is written to Keycloak (phase
-`Rejected`). **Deleting** a request removes its finalizer and nothing else: the Keycloak user
-stays.
+`Rejected`). **Deleting** a request removes its finalizer: the Keycloak user stays. When the CRM copy is on and the request has a
+copy in the CRM, the finalizer comes off only after the CRM copy is cleaned up, with the same cleanup retention runs (see "The CRM
+copy goes with the request"); a request that was never copied, a CRM that is off and a copy already cleaned up are released at once.
 
 **CRM copy** (`accessRequest.crm`, optional, off by default) holds a copy of each request in a CRM; Krateo is the
 source of truth. `accessRequest.crm.enabled` turns it on and `accessRequest.crm.provider` names the CRM (`hubspot`, the
@@ -1045,7 +1046,9 @@ kubectl -n $NS annotate accessrequest <name> access.krateo.io/resend="$(date +%s
 
 **Allowing a re-apply.** Because a rejected request stays, its address can't file another one.
 To let it re-apply, an administrator **deletes the rejected request**:
-`kubectl -n $NS delete accessrequest <name>`. Do this only once its record is no longer needed:
+`kubectl -n $NS delete accessrequest <name>`. With the CRM copy on, that deletion first cleans the CRM copy up by the request's decision
+(a rejected request follows `contactRemoval.afterRejection`: archived, erased or kept with our properties cleared), and the request stays,
+with `CRMSynced` False and reason `CRMCleanupPending`, until that is done. Do this only once its record is no longer needed:
 after the deletion, the rejection survives only where your apiserver audit log keeps the
 update that made it (and in HubSpot's `krateo_demo_access`, when the copy is on). A rejection
 writes nothing to Keycloak, so the controller has no audit record of it. The next submission from that address files a new `Pending` request.
@@ -1194,6 +1197,24 @@ CRM cannot be reached or refuses (a 5xx, a missing or rejected token, the subscr
 with `RetentionBlocked` reason `CRMCleanupPending`, a Warning event, and the cleanup is retried on a doubling backoff
 (`status.crm.retentionFailures`, `retentionNextAttemptAt`): the request is never deleted first. Once the copy is cleaned up,
 the controller writes nothing more to the CRM for that request.
+
+**A request deleted by hand** (a decider's Delete or Reopen of a rejected request) never reaches the retention sweep, so its contact and the
+properties the controller wrote would stay in the CRM for good. The deletion therefore runs the SAME cleanup as retention (one function,
+`cleanCRM`), before the finalizer comes off: by the request's decision, with the same proof (`status.crm.contactBeforeCopy` and the date
+rule), the same stored contact id and the same audit records (`accessrequest.crm_cleanup`, intent and result; the body still says "after
+retention"). A request that was never copied, a CRM that is off, and a cleanup already done and recorded are released at once. When the CRM
+does not answer, refuses (an action a person has to take is named in the condition), or the audit sink does not accept the record, the
+request stays: `RetentionBlocked` is not used, because retention is not what holds it; the condition `CRMSynced` is False with reason
+`CRMCleanupPending` and a message that starts "the request is being deleted and waits for its CRM copy to be cleaned up first", a Warning
+event is written, and the cleanup is retried on the same growing delay (`status.crm.retentionFailures`, `retentionNextAttemptAt`). An
+administrator who finds a deletion stuck looks at that condition, fixes what it names (HubSpot reachable, the token valid, the audit
+plane on, a contact restored from the recycle bin) and the next attempt finishes it. As a last resort, removing the finalizer by hand
+(`kubectl patch accessrequest <name> --type merge -p '{"metadata":{"finalizers":null}}'`) frees the request, and the contact then stays in the CRM,
+with the properties the controller wrote on it, until someone removes it there. A decision that is Pending when the request is deleted (only a
+cluster administrator can do that) is not read as approved or rejected, so the contact is kept and only our properties are cleared.
+To know whether a copy whose answer was lost may have created the contact, the controller stores the time of the first attempt to send the
+copy (`status.crm.copyAttemptedAt`) BEFORE it sends the form, and never replaces it: a cleanup uses it, when it is set, as the time the date
+rule compares the contact's `createdate` with, instead of `copiedAt`.
 
 The private-app token needs **`crm.objects.contacts.read`, `crm.objects.contacts.write`** (`read` to look for the contact before the
 copy is sent and again at the cleanup; `write` to clear, archive and erase) and the

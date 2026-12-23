@@ -631,6 +631,10 @@ func (s *suite) scenarioComeBack(ctx context.Context) {
 		s.rep.info(sec, "skipped", "no erased person from the erase scenario")
 		return
 	}
+	// What the controller asks when the same address applies again after a rejected request was deleted by hand and its contact erased:
+	// HubSpot must say there is no contact, so that the new request is "absent" and a later rejection erases again.
+	present, perr := s.provErase.ContactBeforeCopy(ctx, crm.Request{Email: s.erasedEmail})
+	s.rep.check(sec, "the erased address is asked absent for the new request", perr == nil && !present, fmt.Sprintf("contact found by address: %v, error %v", present, errOrNil(perr)))
 	at, err := s.copyRequest(ctx, s.provErase, s.erasedEmail, "back", false)
 	s.rep.check(sec, "the form takes the same address again", err == nil, fmt.Sprintf("error %v", errOrNil(err)))
 	if err != nil {

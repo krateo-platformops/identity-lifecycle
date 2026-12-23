@@ -76,7 +76,7 @@ func TestCopyIsPrecededByTheLookUpAndStoresItsAnswer(t *testing.T) {
 			want = accessrequestv1alpha1.CRMContactPresent
 		}
 		st := h.get().Status.CRM
-		if st == nil || st.ContactBeforeCopy != want || st.CopiedAt == nil || h.hs.Calls(hsLook) != 1 || h.hs.Calls(hsForm) != 1 {
+		if st == nil || st.ContactBeforeCopy != want || st.CopiedAt == nil || st.CopyAttemptedAt == nil || st.CopyAttemptedAt.After(st.CopiedAt.Time) || h.hs.Calls(hsLook) != 1 || h.hs.Calls(hsForm) != 1 {
 			t.Fatalf("present=%v: status %+v, look-ups %d, forms %d", present, st, h.hs.Calls(hsLook), h.hs.Calls(hsForm))
 		}
 	}
@@ -89,7 +89,7 @@ func TestFailedLookUpHoldsTheCopyOnly(t *testing.T) {
 	h.reconcile()
 	cr := h.get()
 	st := cr.Status.CRM
-	if st == nil || st.ContactBeforeCopy != "" || st.CopiedAt != nil || st.Failures != 1 || st.NextAttemptAt == nil || h.hs.Calls(hsForm) != 0 {
+	if st == nil || st.ContactBeforeCopy != "" || st.CopiedAt != nil || st.CopyAttemptedAt != nil || st.Failures != 1 || st.NextAttemptAt == nil || h.hs.Calls(hsForm) != 0 {
 		t.Fatalf("status %+v, forms %d: the copy must wait for the look-up", st, h.hs.Calls(hsForm))
 	}
 	if c := cr.GetCondition(accessrequestv1alpha1.TypeCRMSynced); c.Reason != accessrequestv1alpha1.ReasonCRMFailed || strings.Contains(c.Message, hubspotToken) {
@@ -108,8 +108,9 @@ func TestRepeatedCopyKeepsTheFirstAnswer(t *testing.T) {
 	h := newHarness(t, nil, nil)
 	h.hs.Force(hsForm, http.StatusServiceUnavailable)
 	h.reconcile()
-	if st := h.get().Status.CRM; st.ContactBeforeCopy != accessrequestv1alpha1.CRMContactAbsent || st.CopiedAt != nil {
-		t.Fatalf("status %+v", st)
+	first := h.get().Status.CRM.CopyAttemptedAt
+	if st := h.get().Status.CRM; st.ContactBeforeCopy != accessrequestv1alpha1.CRMContactAbsent || st.CopiedAt != nil || first == nil {
+		t.Fatalf("status %+v: the attempt time must be stored before the form is sent", st)
 	}
 	// The first copy may have created the contact before the answer was lost: a look-up now would find it.
 	h.hs.SetLookPresent(true)
@@ -117,7 +118,7 @@ func TestRepeatedCopyKeepsTheFirstAnswer(t *testing.T) {
 	h.advance(10 * time.Minute)
 	h.reconcile()
 	st := h.get().Status.CRM
-	if st.ContactBeforeCopy != accessrequestv1alpha1.CRMContactAbsent || st.CopiedAt == nil || h.hs.Calls(hsLook) != 1 {
+	if st.ContactBeforeCopy != accessrequestv1alpha1.CRMContactAbsent || st.CopiedAt == nil || h.hs.Calls(hsLook) != 1 || !st.CopyAttemptedAt.Equal(first) {
 		t.Fatalf("the first answer must stand, with no second look-up: %+v, look-ups %d", st, h.hs.Calls(hsLook))
 	}
 }

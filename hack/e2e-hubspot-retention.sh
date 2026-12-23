@@ -28,6 +28,8 @@
 #      object id, never by address: the stand-in lists any address that would reach its block list, and the list must stay empty); a
 #      subscriber, a contact that existed before, one that existed before whose createdate looks new (clock ahead), and an APPROVED
 #      request's contact under keep are KEPT and CLEARED; the audit record says erased, the status says erased
+#  12. a REJECTED request deleted by hand: the deletion runs the same cleanup before the finalizer comes off (erased, by object id); the
+#      same address applying again is asked "absent" and is erased again by retention
 #  10. the render refuses the old accessRequest.hubspot key (naming accessRequest.crm.hubspot), accessRequest.crm.enabled without retention.afterDecision (naming both keys), renders the token's
 #      ExternalSecret when asked, and refuses it without storeRef.name and remoteKey; with the negative controls.
 set -uo pipefail
@@ -794,6 +796,36 @@ check_order hs-er-none "$UID_ERX" "$(em hs-er-none)" none "crm contact not live 
 expect "$(hs_n "$(em hs-er-none)" erase)" 0 "hs-er-none: nothing was erased (the contact may be in the recycle bin)"
 expect "$(audit_all | jq --arg n "$UID_ERN" '[.[] | select(.a["krateo.audit.cause_ref.uid"] == $n and .a["krateo.action"] == "accessrequest.crm_cleanup" and (.raw | contains("archived")))] | length')" 0 "hs-er-new: no cleanup record says archived"
 expect "$(audit_all | jq '[.[] | select(.raw | test("e2e.example.invalid"))] | length')" 0 "no record of the trail carries an email address (erase leg)"
+
+step "6d. a rejected request deleted by hand: its contact is erased before the request goes; a new request for the same address starts clean"
+# Still afterRejection=erase, afterApproval=keep. A decider deletes a REJECTED request (the page's Delete or Reopen): retention never sees it,
+# so the deletion itself runs the cleanup, by the request's decision, before the finalizer comes off.
+mkar hs-del hsdel
+waitFor 60 phase_is hs-del Pending || fail "hs-del never reached Pending"
+waitFor 45 sh -c "[ -n \"\$(kubectl -n $NS get accessrequest hs-del -o jsonpath='{.status.crm.copiedAt}')\" ]" && pass "hs-del: status.crm.copiedAt is set" || fail "hs-del: no copiedAt"
+expect "$(ar hs-del '{.status.crm.contactBeforeCopy}')" absent "hs-del: the answer stored before the copy is absent"
+[ -n "$(ar hs-del '{.status.crm.copyAttemptedAt}')" ] && pass "hs-del: the time of the copy attempt is stored" || fail "hs-del: no copyAttemptedAt"
+decide hs-del Rejected
+waitFor 90 phase_is hs-del Rejected && pass "hs-del: rejected" || fail "hs-del: $(ar hs-del '{.status}')"
+UID_DEL=$(ar hs-del '{.metadata.uid}')
+hs_has "$(em hs-del)" && pass "hs-del: its contact is in HubSpot before the deletion" || fail "hs-del: no contact"
+kubectl -n "$NS" "${ADMIN[@]}" delete accessrequest hs-del --wait=false >/dev/null && pass "hs-del: deleted by hand" || fail "hs-del: the delete was refused"
+waitFor 120 gone hs-del && pass "hs-del: the request is gone (the finalizer came off after the cleanup)" || { fail "hs-del still there: $(ar hs-del '{.status.crm} {.status.conditions}')"; diagnose; }
+hs_has "$(em hs-del)" && fail "hs-del: its contact is still in HubSpot" || pass "hs-del: its contact was erased from HubSpot"
+expect "$(hs_n "$(em hs-del)" erase)" 1 "hs-del: erased once, by object id"
+expect "$(wait_count 60 uid_rec_has "$UID_DEL" accessrequest.crm_cleanup "crm contact erased permanently after retention")" 1 "hs-del: one crm_cleanup record says erased"
+# The person applies again with the same address: HubSpot holds nothing for it, so the answer is absent and the next rejection erases again.
+mkar hs-del hsdel2
+waitFor 60 phase_is hs-del Pending || fail "hs-del (again) never reached Pending"
+waitFor 45 sh -c "[ -n \"\$(kubectl -n $NS get accessrequest hs-del -o jsonpath='{.status.crm.copiedAt}')\" ]" && pass "hs-del (again): status.crm.copiedAt is set" || fail "hs-del (again): no copiedAt"
+expect "$(ar hs-del '{.status.crm.contactBeforeCopy}')" absent "hs-del (again): the address was unknown to HubSpot, the answer is absent"
+decide hs-del Rejected
+UID_DEL2=$(ar hs-del '{.metadata.uid}')
+waitFor $(( RET_S + 150 )) gone hs-del && pass "hs-del (again): deleted after the window" || { fail "hs-del (again) still there: $(ar hs-del '{.status.crm} {.status.conditions}')"; diagnose; }
+hs_has "$(em hs-del)" && fail "hs-del (again): its contact is still in HubSpot" || pass "hs-del (again): its contact was erased by retention"
+expect "$(hs_n "$(em hs-del)" erase)" 2 "hs-del: erased a second time, by retention"
+expect "$(wait_count 60 uid_rec_has "$UID_DEL2" accessrequest.crm_cleanup "crm contact erased permanently after retention")" 1 "hs-del (again): one crm_cleanup record says erased, before the retention deletion record"
+expect "$(wait_count 60 uid_rec_count "$UID_DEL2" accessrequest.retention_delete)" 1 "hs-del (again): the retention deletion record follows"
 
 step "7. the render refuses the CRM copy without its deletion, and renders the token ExternalSecret"
 # helm template reads no cluster, so the authn CRD gate (a lookup) is told the CRD is verified.

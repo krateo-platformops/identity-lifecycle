@@ -141,6 +141,22 @@ func (e *external) crmWrite(ctx context.Context, cr *accessrequestv1alpha1.Acces
 		what = "contact look-up before the copy"
 		present, err = e.crm.ContactBeforeCopy(ctx, crmRequest(cr))
 	case crmCopy:
+		// The time of the first attempt is stored BEFORE the form is sent and never replaced: a copy whose answer is lost may have created
+		// the contact without copiedAt being set, and a cleanup then judges "created by this request" against this time.
+		if cr.Status.CRM == nil || cr.Status.CRM.CopyAttemptedAt == nil {
+			if perr := e.persist(ctx, cr, func(st *accessrequestv1alpha1.AccessRequestStatus) {
+				if st.CRM == nil {
+					st.CRM = &accessrequestv1alpha1.CRMStatus{}
+				}
+				if st.CRM.CopyAttemptedAt == nil {
+					st.CRM.Provider = e.crm.Name()
+					st.CRM.CopyAttemptedAt = &metav1.Time{Time: now}
+				}
+			}); perr != nil {
+				e.log.Info("The time of the CRM copy attempt cannot be stored; the copy is not sent yet", "error", perr.Error())
+				return false
+			}
+		}
 		action, verb, address, what = auditActionCRMCopy, "post", e.crm.CopyAddress(), "request copy"
 		w, err = e.crm.CopyRequest(ctx, crmRequest(cr))
 	case crmOutcome:

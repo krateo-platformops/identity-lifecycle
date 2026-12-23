@@ -349,6 +349,11 @@ type CRMStatus struct {
 	// CopiedAt: when the CRM accepted the copy of the request (source portal).
 	CopiedAt *metav1.Time `json:"copiedAt,omitempty"`
 
+	// CopyAttemptedAt: when the first attempt to send the copy began (the controller's own clock), stored BEFORE the copy is sent and
+	// never replaced. A copy whose answer was lost may have created the contact without copiedAt being set; a cleanup then judges
+	// "created by this request" against this time.
+	CopyAttemptedAt *metav1.Time `json:"copyAttemptedAt,omitempty"`
+
 	// Access: the access value the CRM last accepted (approved, rejected or active).
 	Access string `json:"access,omitempty"`
 
