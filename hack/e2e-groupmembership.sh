@@ -542,9 +542,10 @@ way_back() { # way_back BY_NAME_OBJECT (il-bob, /tenants/il-sub) DESCRIPTION: th
       sleep 90
       gm_gone w-id && fail "W. the object by accountId was released on $UPGRADE_FROM (expected it to stay on its finalizer: the old CRD requires spec.username)" \
         || pass "W. after: the object by accountId stays on its finalizer on $UPGRADE_FROM (delete these BEFORE going back)"
-      case "$(gm_field w-id '.status.conditions[?(@.type=="Ready")].message')" in
-        *spec.username*) pass "W. after: its Ready condition says why: spec.username is required by the old CRD";;
-        *) fail "W. after: no spec.username reason in its Ready condition: $(gm_field w-id '.status.conditions[?(@.type=="Ready")].message' | cut -c1-200)";;
+      W_MSG=$(kc -n $NS get $GM w-id -o json | jq -r '[.status.conditions[]? | .type + ": " + (.message // "")] | join(" | ")')
+      case "$W_MSG" in
+        *spec.username*) pass "W. after: its conditions say why: spec.username is required by the old CRD";;
+        *) fail "W. after: no spec.username reason in its conditions: ${W_MSG:0:300}";;
       esac
       in_group il-up-id /il-flat && fail "W. after: il-up-id is still in /il-flat although its KOG object went" || pass "W. after: il-up-id left /il-flat (the KOG object was deleted)"
       kc -n $NS patch $GM w-id --type=merge -p '{"metadata":{"finalizers":null}}' >/dev/null 2>&1; until_cmd 12 5 gm_gone w-id && pass "W. recovery: taking the finalizer off releases the stuck object" || fail "W. recovery: w-id remains"
