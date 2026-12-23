@@ -38,7 +38,7 @@ it is known) the person's names are asked again, an answer of authn counting for
 it. So a sign-in that was being processed at that moment is covered too: what it writes is found and deleted. The controller comes back
 by itself when the window ends.
 
-A sign-in in progress is ended by authn at most 40 seconds after the request, plus storing, from authn 0.90.0 on; with older versions it can take minutes. The window covers both. 0.90.0 or later is recommended, not required.
+authn 0.90.0 or later is recommended, not required: it limits how long a sign-in may take. The window is the same with every version.
 
 Authn is asked about one question a second for all people together. With many people leaving at once the end is reported a few minutes later; nobody is skipped.
 
