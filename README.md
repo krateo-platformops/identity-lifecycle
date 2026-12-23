@@ -1127,7 +1127,19 @@ the controller asks the provider to clean up the copy. HubSpot's cleanup:
   is **not subscribed** to `newsletterSubscriptionTypeId` is **archived**:
   `DELETE /crm/v3/objects/contacts/{id}`, HubSpot's normal archive (the recycle bin, restorable for 90 days), never the GDPR
   purge;
-- **any other contact is never archived**: one that existed before the submission (an existing lead or customer whose address
+- with `accessRequest.crm.hubspot.contactRemoval: erase` (default `archive`) that same contact, chosen by exactly the same
+  rules, is instead **erased permanently**: `POST /crm/v3/objects/contacts/gdpr-delete` with the contact's object id
+  (`{"objectId": "..."}`), always by id and never by email, because HubSpot's documentation says an address without a matching
+  contact is put on a block list. The client refuses a value that is not a numeric id before any request is sent. The two
+  settings differ as follows: **archive** can be restored in HubSpot for 90 days; **erase cannot be undone**, HubSpot may take
+  up to 30 days to complete it, and a person who was erased can come back through the form as a new contact without history.
+  Which contacts are removed is decided by the rules of the bullets before and after this one, so the safety rules hold under
+  both settings: a contact that existed before, whose creation cannot be shown, or that is subscribed is never archived and
+  never erased. A contact archived earlier (the setting was changed later) is not touched again: the cleanup of a request
+  already done is not repeated, and a restored contact stays as it is. The private app needs the permission to delete contacts
+  permanently (`crm.objects.contacts.write`; whether the user behind the key also needs an account permission is not
+  documented);
+- **any other contact is never archived or erased**: one that existed before the submission (an existing lead or customer whose address
   the form merged into), one subscribed to the newsletter, one whose creation cannot be shown (no submitted form, an
   unreadable `createdate`). Its `krateo_demo_*` properties (`krateo_demo_access`, `_decided_at`, `_username`, `_use_case`),
   and `formUsernameProperty` when one is configured, are **cleared** in one write and the contact is kept. A clock skew that
@@ -1145,8 +1157,8 @@ the controller asks the provider to clean up the copy. HubSpot's cleanup:
   action), a contact of ours that was subscribed through them is removed too, so set the type id when the account sends any;
 - no contact found: done, with nothing to remove, and the request is **not** blocked.
 
-The result is `status.crm.retentionResult` (`archived`, `cleared`, `notfound`) with `retentionDoneAt`, recorded **before**
-the deletion in its own audit record, `accessrequest.crm_cleanup` (body `crm contact archived after retention`,
+The result is `status.crm.retentionResult` (`archived`, `erased`, `cleared`, `notfound`, or `removedearlier` when an interrupted cleanup finds the contact already gone) with `retentionDoneAt`, recorded **before**
+the deletion in its own audit record, `accessrequest.crm_cleanup` (body `crm contact archived after retention`, `crm contact erased permanently after retention`,
 `crm contact properties cleared after retention` or `crm contact not found at retention: nothing to remove`;
 the request by uid only, no email; every CRM record carries the provider in `krateo.audit.crm.provider` (audit v0.23.0; `hubspot`, the same token as `accessRequest.crm.provider`); it is confirmed like the other two, `status.crm.retentionRecordedAt`). If the
 CRM cannot be reached or refuses (a 5xx, a missing or rejected token, the subscription check failing), the request is **kept**
@@ -1155,7 +1167,11 @@ with `RetentionBlocked` reason `CRMCleanupPending`, a Warning event, and the cle
 the controller writes nothing more to the CRM for that request.
 
 The private-app token needs **`crm.objects.contacts.read`, `crm.objects.contacts.write`** (find, clear, archive) and the
-**communication preferences read** scope (`communication_preferences.read`, the newsletter subscription check; according to HubSpot's migration guide the older v3 status endpoint needed the legacy `communication_preferences.read_write` scope, the dated one needs only this granular read scope). A
+**communication preferences read** scope (`communication_preferences.read`, the newsletter subscription check; according to HubSpot's migration guide the older v3 status endpoint needed the legacy `communication_preferences.read_write` scope, the dated one needs only this granular read scope). An
+interrupted cleanup (the audit intent was accepted, the result not yet stored) looks for the contact again before it does anything: a
+contact HubSpot already removed is reported as `removedearlier` and the erase call is not repeated. What HubSpot answers to a
+second erase of the same id is not documented; a status other than 204 or 404 keeps the request and retries on backoff. The
+answers are measured by `hack/hubspot-live`. A
 CRM copy already made before this feature is cleaned up the same way, at its request's window.
 
 The token Secret can be declared with the External Secrets Operator instead of created by hand:

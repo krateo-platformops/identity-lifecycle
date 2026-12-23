@@ -1,0 +1,124 @@
+package accessrequest
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/krateo-platformops/audit"
+	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm/hubspot"
+)
+
+// eraseGateway is the stand-in gateway with the permanent delete recorded (and refusable).
+type eraseGateway struct {
+	*fakeGateway
+	err error
+}
+
+func (g *eraseGateway) EraseContact(_ context.Context, _, id string) (hubspot.Write, error) {
+	g.rec("erase", id)
+	return hubspot.Write{Method: http.MethodPost, Status: 204}, g.err
+}
+
+// tokenPath is a token file the provider can read.
+func tokenPath(t *testing.T) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(p, []byte("a-token"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestCRMErasedResultIsTheStatusEnum(t *testing.T) {
+	if crm.ResultErased != accessrequestv1alpha1.CRMCleanupErased {
+		t.Fatalf("%q != %q", crm.ResultErased, accessrequestv1alpha1.CRMCleanupErased)
+	}
+}
+
+// With erase, a contact our form created and that is not subscribed is erased by object id; the audit
+// result and the status say erased, not archived.
+func TestHubSpotCleanupErasesAContactOurFormCreated(t *testing.T) {
+	form := at0(2 * retentionWindow)
+	gw := &eraseGateway{fakeGateway: &fakeGateway{contact: &hubspot.Contact{ID: "42", CreatedAt: form.Add(time.Second)}}}
+	h := hsRetHarness(t, gw.fakeGateway, form, true)
+	h.ret.c.crm = hubspot.NewProviderOn(gw, hubspot.Config{NewsletterSubscriptionTypeID: 7, ContactRemoval: hubspot.RemovalErase}, tokenPath(t))
+	h.sweep()
+	h.mustBeDeleted("old")
+	if got := gw.kinds(); got != "find,subscribed,erase" {
+		t.Fatalf("calls = %s", got)
+	}
+	if gw.calls[2].arg != "42" {
+		t.Fatalf("erase arg %q", gw.calls[2].arg)
+	}
+	res := h.sink.result(auditActionCRMCleanup)
+	if res.Message != bodyCRMErased || res.Verb != "delete" || res.HTTPMethod != "POST" || strings.Contains(res.Message, "archived") {
+		t.Fatalf("result record: %q %q %q", res.Message, res.Verb, res.HTTPMethod)
+	}
+}
+
+// Under erase, a subscriber and a contact that existed before are kept and cleared, never erased.
+func TestHubSpotEraseKeepsSubscribersAndExistingContacts(t *testing.T) {
+	form := at0(2 * retentionWindow)
+	for name, gw := range map[string]*fakeGateway{
+		"subscribed":     {contact: &hubspot.Contact{ID: "42", CreatedAt: form.Add(time.Second)}, subscribed: true},
+		"existed before": {contact: &hubspot.Contact{ID: "42", CreatedAt: form.Add(-1)}},
+		"creation shown": {contact: &hubspot.Contact{ID: "42"}},
+	} {
+		eg := &eraseGateway{fakeGateway: gw}
+		h := hsRetHarness(t, gw, form, true)
+		h.ret.c.crm = hubspot.NewProviderOn(eg, hubspot.Config{NewsletterSubscriptionTypeID: 7, ContactRemoval: hubspot.RemovalErase}, tokenPath(t))
+		h.sweep()
+		h.mustBeDeleted("old")
+		if strings.Contains(gw.kinds(), "erase") || !strings.Contains(gw.kinds(), "clear") {
+			t.Fatalf("%s: calls %s", name, gw.kinds())
+		}
+		if body := h.sink.result(auditActionCRMCleanup).Message; body != bodyCRMCleared {
+			t.Fatalf("%s: body %q", name, body)
+		}
+	}
+}
+
+// A refused erase keeps the request (held, retried on backoff): it is not recorded as erased.
+func TestHubSpotEraseFailureKeepsTheRequest(t *testing.T) {
+	form := at0(2 * retentionWindow)
+	gw := &eraseGateway{fakeGateway: &fakeGateway{contact: &hubspot.Contact{ID: "42", CreatedAt: form.Add(time.Second)}}, err: errors.New("hubspot: erase contact: unexpected status 400")}
+	h := hsRetHarness(t, gw.fakeGateway, form, true)
+	h.ret.c.crm = hubspot.NewProviderOn(gw, hubspot.Config{NewsletterSubscriptionTypeID: 7, ContactRemoval: hubspot.RemovalErase}, tokenPath(t))
+	h.sweep()
+	cr := h.mustExist("old")
+	if st := cr.Status.CRM; st == nil || st.RetentionDoneAt != nil || st.RetentionResult != "" || st.RetentionFailures != 1 {
+		t.Fatalf("status %+v", st)
+	}
+}
+
+// An interrupted erase (the intent was accepted) whose contact is gone when resumed says removedearlier,
+// and the erase endpoint is not called again.
+func TestInterruptedEraseSaysRemovedEarlier(t *testing.T) {
+	form := at0(2 * retentionWindow)
+	gw := &eraseGateway{fakeGateway: &fakeGateway{}} // the contact is gone
+	h := hsRetHarness(t, gw.fakeGateway, form, true)
+	h.ret.c.crm = hubspot.NewProviderOn(gw, hubspot.Config{NewsletterSubscriptionTypeID: 7, ContactRemoval: hubspot.RemovalErase}, tokenPath(t))
+	cr := h.mustExist("old")
+	acc := metav1.NewTime(h.now)
+	cr.Status.CRM.RetentionRequestID, cr.Status.CRM.RetentionIntentAt = "11111111-1111-4111-8111-111111111111", &acc
+	if err := h.kube.Status().Update(context.Background(), cr); err != nil {
+		t.Fatal(err)
+	}
+	h.sweep()
+	h.mustBeDeleted("old")
+	if strings.Contains(gw.kinds(), "erase") {
+		t.Fatalf("the erase endpoint was called again: %s", gw.kinds())
+	}
+	if res := h.sink.result(auditActionCRMCleanup); res.Message != bodyCRMRemovedEarlier || res.Outcome != audit.OutcomeSuccess {
+		t.Fatalf("result %q %s", res.Message, res.Outcome)
+	}
+}

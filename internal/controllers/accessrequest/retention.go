@@ -66,6 +66,7 @@ const (
 	bodyDecisionRejected                       = "access request rejected"
 	bodyRetentionDeleted                       = "access request data deleted after retention"
 	bodyCRMArchived                            = "crm contact archived after retention"
+	bodyCRMErased                              = "crm contact erased permanently after retention"
 	bodyCRMCleared                             = "crm contact properties cleared after retention"
 	bodyCRMCleanupStarted                      = "crm contact cleanup after retention started"
 	bodyCRMCleanupFailed                       = "crm contact cleanup after retention failed"
@@ -634,6 +635,8 @@ func crmCleanupEvent(cr *accessrequestv1alpha1.AccessRequest, provider string) a
 	switch cr.Status.CRM.RetentionResult {
 	case accessrequestv1alpha1.CRMCleanupArchived:
 		ev.Message, ev.Verb, ev.HTTPMethod = bodyCRMArchived, "delete", "DELETE"
+	case accessrequestv1alpha1.CRMCleanupErased:
+		ev.Message, ev.Verb, ev.HTTPMethod = bodyCRMErased, "delete", "POST" // the permanent delete is a POST
 	case accessrequestv1alpha1.CRMCleanupCleared:
 		ev.Message, ev.Verb, ev.HTTPMethod = bodyCRMCleared, "patch", "PATCH"
 	case accessrequestv1alpha1.CRMCleanupRemovedEarlier:

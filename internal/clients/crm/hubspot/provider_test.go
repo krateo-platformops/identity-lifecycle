@@ -23,6 +23,7 @@ type fake struct {
 	subErr     error
 	updated    map[string]string
 	ref        ContactRef
+	erased     string
 }
 
 func (f *fake) rec(k string) { f.calls = append(f.calls, k) }
@@ -41,6 +42,11 @@ func (f *fake) Subscribed(context.Context, string, string, int64) (Subscription,
 func (f *fake) ArchiveContact(context.Context, string, string) (Write, error) {
 	f.rec("archive")
 	return Write{Method: http.MethodDelete, Status: 204}, nil
+}
+func (f *fake) EraseContact(_ context.Context, _ string, id string) (Write, error) {
+	f.rec("erase")
+	f.erased = id
+	return Write{Method: http.MethodPost, Status: 204}, nil
 }
 func (f *fake) UpdateContact(_ context.Context, _ string, ref ContactRef, p map[string]string) (Write, error) {
 	f.rec("update")

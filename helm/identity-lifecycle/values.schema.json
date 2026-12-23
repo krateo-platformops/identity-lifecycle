@@ -677,6 +677,14 @@
                   "maxLength": 100,
                   "pattern": "^([a-z][a-z0-9_]*)?$"
                 },
+                "contactRemoval": {
+                  "type": "string",
+                  "enum": [
+                    "archive",
+                    "erase"
+                  ],
+                  "maxLength": 16
+                },
                 "pageUri": {
                   "type": "string",
                   "maxLength": 2048

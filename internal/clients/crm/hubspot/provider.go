@@ -48,6 +48,7 @@ func FromEnv(e crm.Env) (crm.Provider, []string) {
 		NewsletterSubscriptionTypeID: int64(e.Int(k+"NEWSLETTER_SUBSCRIPTION_TYPE_ID", 0)),
 		NewsletterConsentText:        e.String(k+"NEWSLETTER_CONSENT_TEXT", ""),
 		FormUsernameProperty:         e.String(k+"FORM_USERNAME_PROPERTY", ""),
+		ContactRemoval:               e.String(k+"CONTACT_REMOVAL", RemovalArchive),
 		PageURI:                      e.String(k+"PAGE_URI", ""),
 		PageName:                     e.String(k+"PAGE_NAME", ""),
 	}
@@ -60,6 +61,9 @@ func FromEnv(e crm.Env) (crm.Provider, []string) {
 		if r.val == "" {
 			missing = append(missing, r.key)
 		}
+	}
+	if cfg.ContactRemoval != RemovalArchive && cfg.ContactRemoval != RemovalErase {
+		missing = append(missing, "CRM_HUBSPOT_CONTACT_REMOVAL (archive or erase)")
 	}
 	return NewProvider(cfg, tokenFile), missing
 }
@@ -107,7 +111,8 @@ func (p *Provider) RecordOutcome(ctx context.Context, r crm.Request, o crm.Outco
 //  2. a contact this request's own form submission CREATED (a portal request, the copy sent, and the
 //     contact's createdate is not before the copy's time, the controller's own clock taken before
 //     the call) and that is not subscribed to the newsletter is ARCHIVED (HubSpot's recycle bin,
-//     restorable for 90 days; never the GDPR purge).
+//     restorable for 90 days; never the GDPR purge). With ContactRemoval "erase" the same contacts
+//     (chosen by exactly the same rules) are instead deleted permanently, by id.
 //  3. any other contact (one that existed before, whose address the form merged into; one subscribed
 //     to the newsletter; one whose creation cannot be shown) is KEPT and only the properties the
 //     controller wrote are CLEARED: the krateo_demo_* ones, and the form's username property when
@@ -137,6 +142,12 @@ func (p *Provider) Cleanup(ctx context.Context, r crm.Request, o crm.Origin) (st
 			subscribed = sub.Subscribed
 		}
 		if !subscribed {
+			if p.cfg.ContactRemoval == RemovalErase {
+				if _, err := p.gw.EraseContact(ctx, tok, ct.ID); err != nil {
+					return "", err
+				}
+				return crm.ResultErased, nil
+			}
 			if _, err := p.gw.ArchiveContact(ctx, tok, ct.ID); err != nil {
 				return "", err
 			}

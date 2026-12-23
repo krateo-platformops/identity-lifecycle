@@ -195,6 +195,10 @@ Required values fail the render when the controller is enabled without them.
 - name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_FORM_USERNAME_PROPERTY
   value: {{ $h.formUsernameProperty | quote }}
 {{- end }}
+{{- if eq (default "archive" $h.contactRemoval) "erase" }}
+- name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_CONTACT_REMOVAL
+  value: "erase"
+{{- end }}
 - name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_PAGE_URI
   value: {{ $h.pageUri | quote }}
 - name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_PAGE_NAME

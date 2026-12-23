@@ -371,10 +371,11 @@ spec:
                     type: string
                   retentionResult:
                     description: |-
-                      RetentionResult: what the cleanup did: archived, cleared, notfound, or removedearlier (the contact was
+                      RetentionResult: what the cleanup did: archived, erased, cleared, notfound, or removedearlier (the contact was
                       already gone when an interrupted cleanup was resumed: an earlier try of it presumably removed the contact).
                     enum:
                     - archived
+                    - erased
                     - cleared
                     - notfound
                     - removedearlier

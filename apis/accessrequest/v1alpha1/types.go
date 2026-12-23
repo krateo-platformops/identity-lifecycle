@@ -362,9 +362,9 @@ type CRMStatus struct {
 	// CRM copy is on): the request holds the only link to the contact.
 	RetentionDoneAt *metav1.Time `json:"retentionDoneAt,omitempty"`
 
-	// RetentionResult: what the cleanup did: archived, cleared, notfound, or removedearlier (the contact was
+	// RetentionResult: what the cleanup did: archived, erased, cleared, notfound, or removedearlier (the contact was
 	// already gone when an interrupted cleanup was resumed: an earlier try of it presumably removed the contact).
-	// +kubebuilder:validation:Enum=archived;cleared;notfound;removedearlier
+	// +kubebuilder:validation:Enum=archived;erased;cleared;notfound;removedearlier
 	RetentionResult string `json:"retentionResult,omitempty"`
 
 	// RetentionRecordedAt: when the audit sink accepted the record of the cleanup.
@@ -390,6 +390,8 @@ type CRMStatus struct {
 // The results of the CRM retention cleanup (status.crm.retentionResult).
 const (
 	CRMCleanupArchived = "archived"
+	// CRMCleanupErased: the contact the copy created was deleted permanently (accessRequest.crm.hubspot.contactRemoval erase).
+	CRMCleanupErased   = "erased"
 	CRMCleanupCleared  = "cleared"
 	CRMCleanupNotFound = "notfound"
 	// CRMCleanupRemovedEarlier: a resumed cleanup (an intent was accepted already) found the contact gone; presumably an earlier try removed it.

@@ -42,6 +42,15 @@ const (
 // contactsObjectType is the Forms API objectTypeId of a contact field.
 const contactsObjectType = "0-1"
 
+// The values of Config.ContactRemoval.
+const (
+	// RemovalArchive archives the contacts the copy created (HubSpot's recycle bin, restorable for
+	// 90 days). The default.
+	RemovalArchive = "archive"
+	// RemovalErase deletes them permanently (HubSpot's GDPR delete): not restorable.
+	RemovalErase = "erase"
+)
+
 // Config configures the client.
 type Config struct {
 	// PortalID is the HubSpot account (portal) id.
@@ -66,6 +75,10 @@ type Config struct {
 	// may require one). When set, the submission carries the request's username in it and a
 	// cleanup that keeps the contact clears it too; empty sends and clears nothing extra.
 	FormUsernameProperty string
+
+	// ContactRemoval is what a cleanup does to a contact this request's copy created: RemovalArchive
+	// (also when empty) or RemovalErase. A contact the cleanup keeps is never touched by either.
+	ContactRemoval string
 
 	// PageURI and PageName are the submission's context: the request page.
 	PageURI  string
@@ -131,6 +144,10 @@ type Gateway interface {
 	// ArchiveContact archives the contact by id: HubSpot's normal archive (the recycle bin,
 	// restorable for 90 days), never the GDPR purge. A contact already gone is done.
 	ArchiveContact(ctx context.Context, token, id string) (Write, error)
+	// EraseContact permanently deletes the contact by id (HubSpot's GDPR delete). Always by id,
+	// never by email: HubSpot puts an address without a matching contact on a block list. A
+	// contact already gone is done.
+	EraseContact(ctx context.Context, token, id string) (Write, error)
 	// FormsAddress and APIAddress are the endpoints, for the audit records.
 	FormsAddress() string
 	APIAddress() string
@@ -427,6 +444,41 @@ func (c *Client) ArchiveContact(ctx context.Context, token, id string) (Write, e
 	}
 	uri := fmt.Sprintf("%s/crm/v3/objects/contacts/%s", c.cfg.APIBaseURL, url.PathEscape(id))
 	w, err := c.send(ctx, http.MethodDelete, uri, token, nil, http.StatusNoContent, "archive contact")
+	if err != nil && w.Status == http.StatusNotFound {
+		return w, nil
+	}
+	return w, err
+}
+
+// ErasePath is the permanent-delete endpoint of the contacts API.
+const ErasePath = "/crm/v3/objects/contacts/gdpr-delete"
+
+// EraseContact implements Gateway.
+//
+//	POST {api}/crm/v3/objects/contacts/gdpr-delete   {"objectId": "<id>"}   -> 204 (404: already gone)
+//
+// The body carries objectId only: never idProperty, so that no address can reach the endpoint.
+func (c *Client) EraseContact(ctx context.Context, token, id string) (Write, error) {
+	if token == "" {
+		return Write{}, errors.New("hubspot: no private-app token")
+	}
+	if id == "" {
+		return Write{}, errors.New("hubspot: no contact id")
+	}
+	// A HubSpot object id is numeric. Anything else (an email address, above all) is refused before it
+	// can reach an endpoint that puts an unmatched address on a block list.
+	for _, r := range id {
+		if r < '0' || r > '9' {
+			return Write{}, errors.New("hubspot: erase contact: the contact id is not numeric")
+		}
+	}
+	body, err := json.Marshal(struct {
+		ObjectID string `json:"objectId"`
+	}{id})
+	if err != nil {
+		return Write{}, errors.New("hubspot: erase contact: cannot build the request")
+	}
+	w, err := c.send(ctx, http.MethodPost, c.cfg.APIBaseURL+ErasePath, token, body, http.StatusNoContent, "erase contact")
 	if err != nil && w.Status == http.StatusNotFound {
 		return w, nil
 	}

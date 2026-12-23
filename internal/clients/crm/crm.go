@@ -65,6 +65,10 @@ const (
 	// ResultArchived: the contact this request's copy created was removed (the CRM's normal, restorable
 	// removal, never an irreversible purge).
 	ResultArchived = "archived"
+	// ResultErased: the contact this request's copy created was removed permanently (the CRM's
+	// irreversible purge, which may take time to complete there). Chosen by the provider's setting;
+	// the contacts are the same ones ResultArchived applies to.
+	ResultErased = "erased"
 	// ResultCleared: the contact was kept (it existed before, or it holds a subscription) and the
 	// properties the controller wrote were emptied.
 	ResultCleared = "cleared"
@@ -89,7 +93,7 @@ type Provider interface {
 	// RecordOutcome brings the request's copy to the outcome. Done only on the CRM's acceptance.
 	RecordOutcome(ctx context.Context, r Request, o Outcome) (Write, error)
 	// Cleanup removes what the copy left in the CRM, once, when retention deletes the request, and
-	// returns what it did (ResultArchived, ResultCleared or ResultNotFound). Any error leaves the
+	// returns what it did (ResultArchived, ResultErased, ResultCleared or ResultNotFound). Any error leaves the
 	// copy as it was, to be tried again.
 	Cleanup(ctx context.Context, r Request, o Origin) (string, error)
 	// CopyAddress, OutcomeAddress and CleanupAddress are the endpoints the three calls reach, for the
