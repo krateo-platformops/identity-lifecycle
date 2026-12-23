@@ -402,10 +402,8 @@ accessRequest:
       newsletterConsentText: ""
       # The contact property (HubSpot's internal name, lower case) the outcome update writes the id of
       # the newsletter text the person consented to in (accessRequest.consent, for example 2026-12/en).
-      # The contact outlives the request, so this is where that proof stays: a cleanup that keeps the
-      # contact because of its newsletter subscription leaves it, every other kept contact has it
-      # cleared with the other properties. Empty (default): nothing is written. The processing text's
-      # version is not sent to the CRM (its text is).
+      # The contact outlives the request, so this is where that proof stays. Empty (default): nothing
+      # is written. The processing text's version is not sent to the CRM (its text is).
       newsletterConsentVersionProperty: ""
       # The contact property (HubSpot's internal name, lower case) the form's Username field is
       # mapped to, for a form that REQUIRES one: HubSpot rejects a submission without it. Set, the

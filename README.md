@@ -998,8 +998,7 @@ the form, for each of the two ticks (the text shown and confirmed before the req
   `newsletterConsentText` keep working: they are the text of a request that recorded none (filed before). Both set, each applies to its own
   requests, and the render no longer requires `processingConsentText` with the feature on (a request without a record and without the setting
   is held, and the condition says so). With `crm.hubspot.newsletterConsentVersionProperty` the outcome update writes the id of the newsletter
-  text on the contact, which outlives the request; a cleanup that keeps the contact because of its subscription leaves it, any other kept
-  contact has it cleared. The version of the processing consent is not sent to the CRM.
+  text on the contact, which outlives the request. The version of the processing consent is not sent to the CRM.
 - **The texts are not ours to word.** The example in `values.yaml` is a placeholder.
 
 ### One request per email address

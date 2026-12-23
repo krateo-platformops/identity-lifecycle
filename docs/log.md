@@ -8,7 +8,7 @@
   form reads the offered ones from `GET .../config` and names the one it showed; a version that is not offered, or a newsletter consent that
   is not offered, is refused with `409` and the code `ConsentTextChanged` or `ConsentNotOffered`. The HubSpot webhook takes the same version
   ids. The CRM copy sends the recorded text; new optional `crm.hubspot.newsletterConsentVersionProperty` (the outcome update writes the
-  newsletter text's version on the contact; a contact kept for its subscription keeps it); `crm.hubspot.processingConsentText` stays as
+  newsletter text's version on the contact); `crm.hubspot.processingConsentText` stays as
   the fallback for requests filed before, and is no longer required with the feature on. Deploy the form that reads the config first; see the README.
 
 - UserLifecycle: one person can have two usernames, the identity provider's and the platform's (authn makes `alicesmith` of
