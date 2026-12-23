@@ -370,7 +370,7 @@ func (e *external) derive(ctx context.Context, cr *groupmembershipv1alpha1.Group
 		// An account holds the name with another id than spec.expectedUserId. No id is in the message.
 		cr.Status.Phase = groupmembershipv1alpha1.PhaseWaitingForUser
 		cr.SetConditions(notReady(groupmembershipv1alpha1.ReasonUserIDMismatch,
-			fmt.Sprintf("the account named %q in realm %q is not the one this membership is for (spec.expectedUserId); nothing is joined", cr.Spec.Username, realm)))
+			fmt.Sprintf("the account found in realm %q for this membership is not the one it is for (spec.expectedUserId); nothing is joined", realm)))
 		e.excluded.Add(ctx, auditing.ActionReconcile, auditing.ReasonWaiting, 1)
 
 	case strings.HasPrefix(st.reason, reasonGroupPrefix):
