@@ -288,3 +288,18 @@ func TestAFailedStepOfABrokeredSignInIsAFailedSignInAndItsSuccessIsNoRecord(t *t
 		}
 	}
 }
+
+// The realm chart checks that a realm stores these types (its helper kr.eventsReaderTypes and its gate
+// hack/check-events-reader-client.py keep the same list): a change here is a change there.
+func TestWantedTypesAreExactlyTheListTheRealmChartChecks(t *testing.T) {
+	want := []string{
+		"CODE_TO_TOKEN_ERROR", "EXECUTE_ACTIONS_ERROR", "EXECUTE_ACTION_TOKEN_ERROR",
+		"IDENTITY_PROVIDER_FIRST_LOGIN_ERROR", "IDENTITY_PROVIDER_LOGIN_ERROR", "IDENTITY_PROVIDER_POST_LOGIN_ERROR", "IDENTITY_PROVIDER_RESPONSE_ERROR",
+		"LOGIN", "LOGIN_ERROR", "LOGOUT", "LOGOUT_ERROR", "REMOVE_CREDENTIAL", "REMOVE_CREDENTIAL_ERROR", "RESET_PASSWORD_ERROR",
+		"SEND_RESET_PASSWORD", "SEND_RESET_PASSWORD_ERROR", "UPDATE_CREDENTIAL", "UPDATE_CREDENTIAL_ERROR", "UPDATE_EMAIL", "UPDATE_EMAIL_ERROR",
+		"UPDATE_PROFILE", "UPDATE_PROFILE_ERROR", "VERIFY_EMAIL", "VERIFY_EMAIL_ERROR",
+	}
+	if got := WantedTypes(); !slices.Equal(got, want) {
+		t.Fatalf("got %v\nwant %v", got, want)
+	}
+}
