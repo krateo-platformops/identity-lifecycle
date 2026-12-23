@@ -114,6 +114,12 @@ type endFx struct {
 	ev              *eventLog
 	log             *recLog
 	failPatch       bool     // a write to a Namespace is refused
+	failName        string   // only a write to this Namespace is refused
+	failList        bool     // listing Namespaces is refused
+	noPolicy        bool     // the dry run is accepted: no policy is in force
+	policyElsewhere bool     // the dry run is refused, but not by our policy
+	failFinal       bool     // the paged read before True fails (410)
+	finalReads      int      // how many such pages were read
 	failStatusPatch bool     // a status patch of the UserLifecycle is refused
 	calls           []string // "patch ns/<name>" and "delete <name>", in order
 }
@@ -139,6 +145,12 @@ func (x *endFx) funcs() *interceptor.Funcs {
 			return c.Patch(ctx, obj, p, opts...)
 		},
 		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if lo := (&client.ListOptions{}); func() bool { lo.ApplyOptions(opts); return lo.Limit > 0 }() {
+				x.finalReads++
+				if x.failFinal {
+					return apierrors.NewResourceExpired("too old resource version")
+				}
+			}
 			if _, ok := list.(*corev1.NamespaceList); ok && x.failList {
 				return apierrors.NewServiceUnavailable("namespaces cannot be listed")
 			}
@@ -1376,5 +1388,34 @@ func TestPolicyNotInForceNoMarkButDeletes(t *testing.T) {
 			}
 			x.mustNotBeTrue(t, 3)
 		})
+	}
+}
+
+// The read before True goes to the API server in pages, and a page that fails (a 410 included) keeps it from being True; it is made only
+// when everything else already says True, so not at every pass while it is False.
+func TestFinalReadBeforeTrue(t *testing.T) {
+	x := newEndFx(t, fullEnd())
+	x.failFinal = true
+	x.passes(t, 2)
+	x.clk.Advance(time.Minute)
+	for i := 0; i < 3; i++ {
+		x.pass(t)
+		if s, _ := x.cond(t); s == "True" {
+			t.Fatal("True with the final read failing")
+		}
+	}
+	if x.finalReads == 0 {
+		t.Fatal("the final read was never made")
+	}
+	x.failFinal = false
+	x.pass(t)
+	x.wantCond(t, "True", "NothingLeft")
+}
+
+func TestFinalReadNotWhileFalse(t *testing.T) {
+	x := newEndFx(t, fullEnd())
+	x.passes(t, 2) // deleting: still Working
+	if x.finalReads != 0 {
+		t.Fatalf("%d final reads while it is not True yet", x.finalReads)
 	}
 }

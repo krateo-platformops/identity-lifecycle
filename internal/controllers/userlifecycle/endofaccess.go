@@ -566,6 +566,9 @@ func (e *external) observeEnd(ctx context.Context, cr *userlifecyclev1alpha1.Use
 
 	v := decide(endState{names: names, username: cr.Spec.Username, hasIdP: cr.Spec.IdentityProvider != nil, markOn: e.markOn(), everyWhere: e.searchEverywhere(),
 		unmarked: unmarked, deletable: deletable, shared: shared, pending: pending, window: e.inWindow(cr), look: e.secondLook()})
+	if v.status == metav1.ConditionTrue {
+		v = e.finalRead(ctx, names.search, v)
+	}
 	if e.markOn() {
 		switch {
 		case len(unattributed) > 0:
@@ -708,4 +711,56 @@ func (e *external) setAccessEndsBy(cr *userlifecyclev1alpha1.UserLifecycle, disa
 	}
 	end := metav1.NewTime(from.Add(time.Duration(e.ul.SessionLifetimeSeconds+e.ul.SessionEndMarginSeconds) * time.Second))
 	cr.Status.AccessEndsBy = &end
+}
+
+// finalPageSize is the page of the read that comes before True.
+const finalPageSize = 500
+
+// finalRead is the one read straight from the API server (never the cache) that comes before GrantsRemoved becomes True: every
+// RoleBinding and ClusterRoleBinding, in pages, looked at for a subject that is one of the person's names. A binding found, or a page
+// that fails (any error, a 410 included, ends the whole read; the next pass starts from the beginning), keeps it from being True. It runs
+// only when everything else says True, not at every pass while it is False.
+func (e *external) finalRead(ctx context.Context, names []string, v verdict) verdict {
+	working := func(msg string) verdict {
+		return verdict{status: metav1.ConditionFalse, reason: userlifecyclev1alpha1.ReasonWorking, message: msg}
+	}
+	named := func(subjects []rbacv1.Subject) bool {
+		return slices.ContainsFunc(subjects, func(s rbacv1.Subject) bool {
+			return s.Kind == rbacv1.UserKind && slices.Contains(names, s.Name)
+		})
+	}
+	var found []grantRef
+	token := ""
+	for {
+		list := &rbacv1.RoleBindingList{}
+		if err := e.nsReader.List(ctx, list, client.Limit(finalPageSize), client.Continue(token)); err != nil {
+			return working(fmt.Sprintf("the last read of all bindings from the API server failed (%v): nothing is reported as done until it has been read to the end", err))
+		}
+		for _, rb := range list.Items {
+			if named(rb.Subjects) {
+				found = append(found, grantRef{kind: "RoleBinding", namespace: rb.Namespace, name: rb.Name})
+			}
+		}
+		if token = list.Continue; token == "" {
+			break
+		}
+	}
+	for {
+		list := &rbacv1.ClusterRoleBindingList{}
+		if err := e.nsReader.List(ctx, list, client.Limit(finalPageSize), client.Continue(token)); err != nil {
+			return working(fmt.Sprintf("the last read of all bindings from the API server failed (%v): nothing is reported as done until it has been read to the end", err))
+		}
+		for _, crb := range list.Items {
+			if named(crb.Subjects) {
+				found = append(found, grantRef{kind: "ClusterRoleBinding", name: crb.Name})
+			}
+		}
+		if token = list.Continue; token == "" {
+			break
+		}
+	}
+	if len(found) > 0 {
+		return working(fmt.Sprintf("the last read of all bindings from the API server still finds %d: %s", len(found), refsText(found)))
+	}
+	return v
 }
