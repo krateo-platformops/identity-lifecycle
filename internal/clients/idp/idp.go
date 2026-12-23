@@ -12,9 +12,6 @@ import (
 // ErrUserNotFound: the identity provider has no account of that username.
 var ErrUserNotFound = errors.New("the identity provider has no such user")
 
-// ErrAccountChanged: the username leads to another account than the one this gateway is pinned to (see Pinned).
-var ErrAccountChanged = errors.New("the username belongs to another account now")
-
 // ErrNoAccounts: this gateway knows no accounts (no identity-provider hook).
 var ErrNoAccounts = errors.New("no identity provider is configured")
 
@@ -22,6 +19,8 @@ var ErrNoAccounts = errors.New("no identity provider is configured")
 type Account struct {
 	Found bool
 	ID    string // the user's id, the sub of its tokens
+	// Username is the account's username now: a pinned gateway (see Pinned) finds the account after a rename too.
+	Username string
 	// Issuer is the iss of the provider's tokens, as its discovery document names it. Empty when it could not be read, or when
 	// it is not the iss of the token the provider gave to this client: a wrong issuer makes every identity look like another one.
 	// It is there without an account too: an account that was deleted still has its names on the platform.
@@ -76,8 +75,8 @@ type Gateway interface {
 	RevokeClientGrant(ctx context.Context, username, clientID string) (Write, error)
 }
 
-// Pinned is gw for one account only, the one with this id: where the username leads to another account, every call but Account answers
-// ErrAccountChanged and sends nothing. The id is compared with the very lookup whose account the call would change. No id pins nothing.
+// Pinned is gw for one account only: every call finds the account by this id, whatever username it is given and whatever the account is
+// called by now. An account that was renamed is still found, and another one that has the username now is never reached. No id pins nothing.
 func Pinned(gw Gateway, id string) Gateway {
 	if p, ok := gw.(pinner); ok && id != "" {
 		return p.Pinned(id)

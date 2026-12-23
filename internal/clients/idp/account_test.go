@@ -20,7 +20,7 @@ func TestAccountIssuer(t *testing.T) {
 		"two different ones": {discovered: "http://keycloak.svc/realms/r", inToken: "https://sso.example.com/realms/r"},
 		"a slash at the end": {discovered: "https://sso.example.com/realms/r/", inToken: "https://sso.example.com/realms/r"},
 		"no discovery":       {inToken: "https://sso.example.com/realms/r"},
-		"no such account":    {discovered: "https://sso.example.com/realms/r", inToken: "https://sso.example.com/realms/r", noAccount: true},
+		"no such account":    {discovered: "https://sso.example.com/realms/r", inToken: "https://sso.example.com/realms/r", noAccount: true, want: "https://sso.example.com/realms/r"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -43,7 +43,7 @@ func TestAccountIssuer(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			want := Account{Found: true, ID: "id-1", Issuer: c.want}
+			want := Account{Found: true, ID: "id-1", Username: "alice.smith", Issuer: c.want}
 			if c.noAccount {
 				want = Account{Issuer: c.want}
 			}

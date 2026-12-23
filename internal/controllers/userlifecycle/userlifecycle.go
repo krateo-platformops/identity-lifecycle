@@ -510,17 +510,15 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 		return c.Type == userlifecyclev1alpha1.TypeAccountEnabled
 	})
 
+	// By the noted id: an account that was renamed is not gone.
 	disabled, err := idp.Pinned(e.gw, cr.Status.AccountID).IsDisabled(ctx, cr.Spec.Username)
-	if errors.Is(err, idp.ErrAccountChanged) {
-		disabled, err = false, nil // platformNames says so below
-	}
 	if err != nil {
 		return reconciler.ExternalObservation{}, fmt.Errorf("cannot query identity provider: %w", err)
 	}
 
 	names, known := settledNames(cr, e.clock())
 	if known && !disabled {
-		known = false // the account is enabled again, or the username leads to another one
+		known = false // the account is enabled again
 	}
 	if !known {
 		names = e.platformNames(ctx, cr)
@@ -559,9 +557,6 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 	// A sign-out keeps the consent the user gave each client (an agent): looked
 	// for on every pass, so one that comes back is revoked too.
 	clients, err := idp.Pinned(e.gw, cr.Status.AccountID).ClientGrants(ctx, cr.Spec.Username)
-	if errors.Is(err, idp.ErrAccountChanged) {
-		clients, err = nil, nil // another account's are not this person's
-	}
 	if err != nil {
 		return reconciler.ExternalObservation{}, fmt.Errorf("cannot list client grants at identity provider: %w", err)
 	}
@@ -693,14 +688,10 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 
 	// Whose account the username is, is looked up again before anything is written: the last observation may be a poll old.
 	names := e.platformNames(ctx, cr)
-	if names.changed {
-		return nil
-	}
 	if names.err != nil {
 		return fmt.Errorf("cannot query identity provider: %w", names.err)
 	}
-	// Every call below looks the username up once more. Pinned: one that leads to another account by then changes nothing there, and
-	// the pass ends (the next observation says why).
+	// Every call below finds the account by the noted id: the one this deactivation is about, renamed or not, and never another one.
 	gw := idp.Pinned(e.gw, cr.Status.AccountID)
 
 	// 1. Identity provider hook points: disable the account, then fire the
@@ -708,23 +699,17 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 	// write the gateway sends is one record, a failed one included; a call
 	// that finds its effect already there sends nothing and is counted.
 	disabled, err := gw.IsDisabled(ctx, username)
-	if errors.Is(err, idp.ErrAccountChanged) {
-		return nil
-	}
 	if err != nil {
 		return fmt.Errorf("cannot query identity provider: %w", err)
 	}
 	if !disabled {
-		// Until now the person could sign in for the first time and get a name: what authn said before is not used any more.
-		e.answers.forget(cr.UID)
 		w, err := gw.Disable(ctx, username)
-		if errors.Is(err, idp.ErrAccountChanged) {
-			return nil
-		}
 		if err != nil {
 			e.emitIdP(ctx, cr, auditActionDeactivateUser, "put", w, err)
 			return fmt.Errorf("cannot disable user at identity provider: %w", err)
 		}
+		// Until now the person could sign in for the first time and get a name: what authn said before is not used any more.
+		e.answers.forget(cr.UID)
 		if w.Sent() {
 			// Recorded (persisted with the status after this Update) so that a
 			// return to Active enables exactly what this lifecycle disabled.
@@ -749,9 +734,6 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 	// a hook: the NopGateway logs nobody out.
 	if cr.Spec.IdentityProvider != nil && cr.Status.SessionsLoggedOutAt == nil {
 		w, err := gw.Logout(ctx, username)
-		if errors.Is(err, idp.ErrAccountChanged) {
-			return nil
-		}
 		if err != nil {
 			e.emitIdP(ctx, cr, auditActionLogout, "post", w, err)
 			return fmt.Errorf("cannot fire back-channel logout: %w", err)
@@ -772,17 +754,11 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 	// in the second of the logout. Each revocation is one record, a failed one
 	// included; one already gone (404) is counted.
 	clients, err := gw.ClientGrants(ctx, username)
-	if errors.Is(err, idp.ErrAccountChanged) {
-		return nil
-	}
 	if err != nil {
 		return fmt.Errorf("cannot list client grants at identity provider: %w", err)
 	}
 	for _, clientID := range clients {
 		w, err := gw.RevokeClientGrant(ctx, username, clientID)
-		if errors.Is(err, idp.ErrAccountChanged) {
-			return nil
-		}
 		if err != nil {
 			e.emitIdP(ctx, cr, auditActionRevokeClient, "delete", w, err)
 			return fmt.Errorf("cannot revoke client grant: %w", err)
@@ -795,6 +771,10 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 		e.rec.Event(cr, plumbingevent.Normal(reasonClientGrantRevoked, actionRevokeGrant,
 			fmt.Sprintf("revoked client %q for user %q (consent and offline sessions)", clientID, username)))
 		e.emitIdP(ctx, cr, auditActionRevokeClient, "delete", w, nil)
+	}
+
+	if names.changed {
+		return nil // the username is another account's now, so the grants under it may be too
 	}
 
 	// 2. Revoke every grant still bound to the user. Each delete is one
@@ -918,19 +898,13 @@ func (e *external) reactivate(ctx context.Context, cr *userlifecyclev1alpha1.Use
 	username := cr.Spec.Username
 	w, err := idp.Pinned(e.gw, cr.Status.AccountID).Enable(ctx, username)
 	switch {
-	case errors.Is(err, idp.ErrAccountChanged):
-		cr.SetConditions(commonv1.Condition{Type: userlifecyclev1alpha1.TypeAccountEnabled, Status: metav1.ConditionFalse,
-			LastTransitionTime: metav1.Now(), Reason: userlifecyclev1alpha1.ReasonAccountChanged,
-			Message: "the username belongs to another account now than the one this lifecycle disabled: neither is touched"})
-		cr.Status.AccountDisabledAt, cr.Status.AccountID = nil, ""
-		return nil
 	case errors.Is(err, idp.ErrUserNotFound):
 		// Nothing to enable: said once, and the record is dropped (no retry loop).
 		e.rec.Event(cr, plumbingevent.Warning(reasonUserEnableNotFound, actionReactivateUser,
-			fmt.Errorf("user %q is back to Active but the identity provider has no such account: nothing to enable", username)))
+			fmt.Errorf("user %q is back to Active but the identity provider does not have the account any more: nothing to enable", username)))
 		cr.SetConditions(commonv1.Condition{Type: userlifecyclev1alpha1.TypeAccountEnabled, Status: metav1.ConditionFalse,
 			LastTransitionTime: metav1.Now(), Reason: userlifecyclev1alpha1.ReasonAccountNotFound,
-			Message: "the identity provider has no account of this user: nothing to enable"})
+			Message: "the identity provider does not have this user's account any more: nothing to enable"})
 		cr.Status.AccountDisabledAt = nil
 		return nil
 	case err != nil:

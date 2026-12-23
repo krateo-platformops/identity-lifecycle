@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -41,7 +42,7 @@ type KeycloakOpts struct {
 type Keycloak struct {
 	opts KeycloakOpts
 	http *http.Client
-	pin  string // the only account id the username may lead to; empty: any (see Pinned)
+	pin  string // the id of the only account this gateway acts on; empty: the one the username leads to (see Pinned)
 }
 
 var _ pinner = (*Keycloak)(nil)
@@ -105,13 +106,13 @@ func (k *Keycloak) Account(ctx context.Context, username string) (Account, error
 	if err != nil {
 		return Account{}, err
 	}
-	usr, err := k.findUser(ctx, tok, username)
+	usr, err := k.lookupUser(ctx, tok, username)
 	if err != nil {
 		return Account{}, err
 	}
 	var acc Account
 	if usr != nil {
-		acc.Found, acc.ID = true, usr.ID
+		acc.Found, acc.ID, acc.Username = true, usr.ID, usr.Username
 	}
 	if iss := k.discoveredIssuer(ctx); iss != "" && iss == issuerOf(tok) {
 		acc.Issuer = iss
@@ -287,13 +288,22 @@ func (k *Keycloak) token(ctx context.Context) (string, error) {
 	return out.AccessToken, nil
 }
 
-// lookupUser is findUser for the calls that act on the account: another account than the pinned one is ErrAccountChanged.
+// lookupUser finds the account a call acts on: the pinned one by its id, else by the username. None is nil, not an error.
 func (k *Keycloak) lookupUser(ctx context.Context, tok, username string) (*keycloakUser, error) {
-	usr, err := k.findUser(ctx, tok, username)
-	if err == nil && usr != nil && k.pin != "" && usr.ID != k.pin {
-		return nil, ErrAccountChanged
+	if k.pin == "" {
+		return k.findUser(ctx, tok, username)
 	}
-	return usr, err
+	var usr keycloakUser
+	err := k.getJSON(ctx, tok, fmt.Sprintf("%s/admin/realms/%s/users/%s", k.baseURL(), url.PathEscape(k.opts.Realm), url.PathEscape(k.pin)), &usr)
+	switch {
+	case errors.Is(err, errNotFound):
+		return nil, nil
+	case err != nil:
+		return nil, fmt.Errorf("keycloak: lookup user %q by id: %w", username, err)
+	case usr.ID != k.pin:
+		return nil, fmt.Errorf("keycloak: lookup user %q by id: the answer is about another account", username)
+	}
+	return &usr, nil
 }
 
 func (k *Keycloak) findUser(ctx context.Context, tok, username string) (*keycloakUser, error) {

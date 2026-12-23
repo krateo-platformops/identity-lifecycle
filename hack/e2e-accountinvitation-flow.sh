@@ -3480,6 +3480,8 @@ nm_nextpoll() { # nm_nextpoll <username>: a pass of the controller that began at
     sleep 3
   done; return 1; }
 nm_delete() { local id; id=$(kcuid "$1"); [ -n "$id" ] && [ "$id" != ERR ] && A -X DELETE "$KC/admin/realms/$REALM/users/$id" -o /dev/null && [ -z "$(kcuid "$1")" ]; }
+nm_put() { # nm_put <account id> <jq program>: the account as it is, with a change (a partial one would remove what it does not name)
+  A "$KC/admin/realms/$REALM/users/$1" | jq "$2" > "$W/nmput.json" && A -X PUT "$KC/admin/realms/$REALM/users/$1" -d @"$W/nmput.json" -o /dev/null; }
 nm_enabled() { kcget "$(kcuid "$1")" .enabled; }
 arm_names() {
   UL_SECRET=1 LEAK_NAME=e2e-ada; LEAK_MIN_STATUSES=1; LEAK_MIN_IDS=1; LEAK_MIN_MSGS=1; setup_stack; control_arm; smoke_stop && return 0; canary || return 0
@@ -3488,13 +3490,13 @@ arm_names() {
   local u
   kubectl create ns "$NN" >/dev/null
   step "N0. the people: two names each, and one who is never touched"
-  for u in alice.smith john.doe johndoe eve.new eve.none carol.away dora.plat plain-one keep.me rita.old; do nm_person "$u" || die "the account $u"; done; pass "ten accounts at Keycloak"
-  for u in alice.smith john.doe carol.away dora.plat plain-one keep.me rita.old; do expect "$(nm_signin "$u")" ok "$u signs in through Keycloak and authn"; done
-  for u in alicesmith johndoe carolaway doraplat plain-one keepme ritaold; do await 30 "authn issued the username $u" signed-in clientconfig "$u"; done
+  for u in alice.smith john.doe johndoe eve.new eve.none carol.away dora.plat plain-one keep.me rita.old finn.old; do nm_person "$u" || die "the account $u"; done; pass "eleven accounts at Keycloak"
+  for u in alice.smith john.doe carol.away dora.plat plain-one keep.me rita.old finn.old; do expect "$(nm_signin "$u")" ok "$u signs in through Keycloak and authn"; done
+  for u in alicesmith johndoe carolaway doraplat plain-one keepme ritaold finnold; do await 30 "authn issued the username $u" signed-in clientconfig "$u"; done
   local refusal; refusal=$(nm_signin johndoe)
   case "$refusal" in authn:4??) pass "johndoe, whose username would be the same as john.doe's, is refused by authn ($refusal)";; *) fail "johndoe was not refused: $refusal";; esac
   # the grants come AFTER the sign-ins, as in life: authn gives no new person a username that a grant already names
-  nm_bind keepme && nm_bind alicesmith && nm_bind johndoe && nm_bind evenew && nm_bind carolaway && nm_bind doraplat && nm_bind plain-one && nm_bind ritaold && pass "a grant for each, under the platform's username" || die "grants"
+  nm_bind keepme && nm_bind alicesmith && nm_bind johndoe && nm_bind evenew && nm_bind carolaway && nm_bind doraplat && nm_bind plain-one && nm_bind ritaold && nm_bind finnold && pass "a grant for each, under the platform's username" || die "grants"
 
   step "N1. confirmed: the account at Keycloak is disabled, the grant under the platform's username goes, nobody else's does"
   nm_ul nm-alice alice.smith
@@ -3549,8 +3551,8 @@ arm_names() {
   await 90 "the object says that the username belongs to another account" Deprovisioning/False/AccountChanged nm_state nm-rita
   nm_nextpoll rita.old && pass "another pass went by" || fail "no further pass"; expect "$(nm_enabled rita.old)/$(nm_bound ritaold)" true/there "the new account is enabled and keeps its grant"
   local k
-  for k in 0 1 2 3 4; do # Keycloak fails once, at each of the lookups of a pass in turn
-    px_rule "{\"target\":\"kc\",\"method\":\"GET\",\"path\":\"/users[?]username=rita.old&\",\"action\":\"down\",\"once\":true,\"skip\":$k}" || fail "the rule"
+  for k in 0 1 2 3 4 5 6; do # Keycloak fails once, at each of the lookups of a pass in turn
+    px_rule "{\"target\":\"kc\",\"method\":\"GET\",\"path\":\"/users([?]username=rita.old&|/$OLD\$)\",\"action\":\"down\",\"once\":true,\"skip\":$k}" || fail "the rule"
     await 120 "one lookup failed, after $k that worked" 0 px_rules_left kc
     nm_nextpoll rita.old || fail "no further pass"; expect "$(nm_enabled rita.old)/$(nm_bound ritaold)" true/there "the new account is still enabled and keeps its grant"
   done
@@ -3558,6 +3560,18 @@ arm_names() {
   await 90 "control: alice.smith comes back: the account is enabled again" true nm_enabled alice.smith
   await 60 "and the names are removed from the status" not-determined nm_list nm-alice
   expect "$(nm_enabled rita.old)" true "rita.old's new account is as it was"
+
+  step "N9. the account is renamed before it could be disabled: it is not taken for a deleted one, and it is disabled under its new name"
+  local FID; FID=$(kcuid finn.old)
+  px_rule "{\"target\":\"kc\",\"method\":\"PUT\",\"path\":\"/users/$FID\$\",\"action\":\"down\"}" && pass "disabling the account fails at the proxy"
+  nm_ul nm-finn finn.old; await 90 "the account's id is noted" "$FID" uj nm-finn .status.accountID
+  A -X PUT "$KC/admin/realms/$REALM" -d '{"editUsernameAllowed": true}' -o /dev/null && nm_put "$FID" '.username = "finn.new"' && [ "$(kcuid finn.new)" = "$FID" ] && [ -z "$(kcuid finn.old)" ] && pass "the account is renamed to finn.new" || die "the rename"
+  nm_nextpoll finn.old && nm_nextpoll finn.old && pass "two passes went by" || fail "no further passes"
+  expect "$(nm_enabled finn.new)/$(nm_bound finnold)/$(uj nm-finn .status.phase)" true/there/Deprovisioning "still enabled, so it is not called done and the grant is still there"
+  px_clear; await 200 "once Keycloak takes the change it finishes" Deprovisioned/True/Confirmed nm_state nm-finn
+  expect "$(nm_enabled finn.new)/$(nm_bound finnold)" false/gone "finn.new is disabled, the grant is gone"
+  nm_put "$FID" '.enabled = true' && pass "somebody enables finn.new by hand" || fail "enable by hand"
+  await 120 "it is disabled again, under its new name" false nm_enabled finn.new
 
   step "N8. after everything: the person who was never named is untouched"
   expect "$(nm_bound keepme)/$(nm_enabled keep.me)" there/true "keep.me has grant and account"

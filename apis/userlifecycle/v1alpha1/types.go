@@ -263,8 +263,8 @@ type UserLifecycleStatus struct {
 	DeprovisionedAt *metav1.Time `json:"deprovisionedAt,omitempty"`
 
 	// AccountID: the id of the account at the identity provider that this deactivation is about, noted when it was first found. The
-	// username can later belong to another account (a rename, an account made again): that one is never disabled, enabled or
-	// de-provisioned by this UserLifecycle. Removed when the user is Active again.
+	// account is found by it from then on: renamed, it is still disabled. The username can later belong to another account (a rename, an
+	// account made again): that one is never disabled, enabled or de-provisioned by this UserLifecycle. Removed when the user is Active again.
 	// +optional
 	AccountID string `json:"accountID,omitempty"`
 

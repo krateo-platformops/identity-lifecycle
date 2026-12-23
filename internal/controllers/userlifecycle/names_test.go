@@ -30,63 +30,83 @@ type accountGateway struct {
 	fails  int    // so many calls of Account fail before the next one works
 	writes int    // disables, enables, logouts and revoked clients
 	client string // a client that holds the account's consent
+	// renamed: an account the username does not lead to any more
+	renamed *renamedAccount
 }
 
-// Pinned is what idp.Keycloak does: each call compares the id of the account it would act on.
-func (g *accountGateway) Pinned(id string) idp.Gateway { return &pinnedAccount{g, id} }
+// renamedAccount is an account that has another username by now: found by its id only.
+type renamedAccount struct {
+	id, username string
+	disabled     bool
+	logouts      int
+}
 
+// Pinned is what idp.Keycloak does: the account is found by its id, under whatever username.
+func (g *accountGateway) Pinned(id string) idp.Gateway {
+	if g.acc.Found && g.acc.ID == id {
+		return g
+	}
+	return &pinnedAccount{g: g, id: id}
+}
+
+// pinnedAccount is an account the username does not lead to: renamed, or gone.
 type pinnedAccount struct {
-	*accountGateway
+	idp.NopGateway
+	g  *accountGateway
 	id string
 }
 
-func (p *pinnedAccount) check() error {
-	if p.acc.Found && p.acc.ID != p.id {
-		return idp.ErrAccountChanged
+func (p *pinnedAccount) it() *renamedAccount {
+	if r := p.g.renamed; r != nil && r.id == p.id {
+		return r
 	}
 	return nil
 }
 
-func (p *pinnedAccount) IsDisabled(ctx context.Context, u string) (bool, error) {
-	if err := p.check(); err != nil {
-		return false, err
+func (p *pinnedAccount) Account(ctx context.Context, u string) (idp.Account, error) {
+	if _, err := p.g.Account(ctx, u); err != nil {
+		return idp.Account{}, err
 	}
-	return p.accountGateway.IsDisabled(ctx, u)
+	acc := idp.Account{Issuer: p.g.acc.Issuer}
+	if r := p.it(); r != nil {
+		acc.Found, acc.ID, acc.Username = true, r.id, r.username
+	}
+	return acc, nil
 }
 
-func (p *pinnedAccount) Disable(ctx context.Context, u string) (idp.Write, error) {
-	if err := p.check(); err != nil {
-		return idp.Write{}, err
-	}
-	return p.accountGateway.Disable(ctx, u)
+func (p *pinnedAccount) IsDisabled(context.Context, string) (bool, error) {
+	r := p.it()
+	return r == nil || r.disabled, nil
 }
 
-func (p *pinnedAccount) Enable(ctx context.Context, u string) (idp.Write, error) {
-	if err := p.check(); err != nil {
-		return idp.Write{}, err
+func (p *pinnedAccount) Disable(context.Context, string) (idp.Write, error) {
+	r := p.it()
+	switch {
+	case r == nil:
+		return idp.Write{}, nil
+	case p.g.disableErr != nil:
+		return idp.Write{Method: "PUT", Status: 403}, p.g.disableErr
 	}
-	return p.accountGateway.Enable(ctx, u)
+	r.disabled = true
+	return idp.Write{Method: "PUT", Status: 204}, nil
 }
 
-func (p *pinnedAccount) Logout(ctx context.Context, u string) (idp.Write, error) {
-	if err := p.check(); err != nil {
-		return idp.Write{}, err
+func (p *pinnedAccount) Enable(context.Context, string) (idp.Write, error) {
+	r := p.it()
+	if r == nil {
+		return idp.Write{}, idp.ErrUserNotFound
 	}
-	return p.accountGateway.Logout(ctx, u)
+	r.disabled = false
+	return idp.Write{Method: "PUT", Status: 204}, nil
 }
 
-func (p *pinnedAccount) ClientGrants(ctx context.Context, u string) ([]string, error) {
-	if err := p.check(); err != nil {
-		return nil, err
+func (p *pinnedAccount) Logout(context.Context, string) (idp.Write, error) {
+	r := p.it()
+	if r == nil {
+		return idp.Write{}, nil
 	}
-	return p.accountGateway.ClientGrants(ctx, u)
-}
-
-func (p *pinnedAccount) RevokeClientGrant(ctx context.Context, u, c string) (idp.Write, error) {
-	if err := p.check(); err != nil {
-		return idp.Write{}, err
-	}
-	return p.accountGateway.RevokeClientGrant(ctx, u, c)
+	r.logouts++
+	return idp.Write{Method: "POST", Status: 204}, nil
 }
 
 func (g *accountGateway) ClientGrants(context.Context, string) ([]string, error) {
@@ -294,11 +314,11 @@ func TestAnotherAccountUnderTheUsernameIsLeftAlone(t *testing.T) {
 				t.Fatalf("%d writes to the other account, its grant there: %v", gw.writes, f.has(t, onPlatform))
 			}
 			cr, _ = f.get(t)
-			cond := userlifecyclev1alpha1.TypeNamesChecked
+			cond, want := userlifecyclev1alpha1.TypeNamesChecked, userlifecyclev1alpha1.ReasonAccountChanged
 			if state == userlifecyclev1alpha1.StateActive {
-				cond = userlifecyclev1alpha1.TypeAccountEnabled
+				cond, want = userlifecyclev1alpha1.TypeAccountEnabled, userlifecyclev1alpha1.ReasonAccountNotFound // the one it disabled is gone
 			}
-			if got := cr.GetCondition(cond).Reason; got != userlifecyclev1alpha1.ReasonAccountChanged {
+			if got := cr.GetCondition(cond).Reason; got != want {
 				t.Fatalf("%s reason %q: %+v", cond, got, cr.Status.Conditions)
 			}
 		})
@@ -332,11 +352,78 @@ func TestOneFailedLookupNeverTouchesAnotherAccount(t *testing.T) {
 	}
 }
 
+// An account that was renamed is not gone: it is the one this deactivation is about, and it is disabled whatever it is called.
+func TestARenamedAccountIsDisabledAllTheSame(t *testing.T) {
+	start := func(t *testing.T, disableErr error) (*reconcileFixture, *accountGateway) {
+		names := &fakeNames{answers: map[string]authn.Verdict{onPlatform: claimedBy(authn.ClaimedByYou)}}
+		f := namesFixture(t, idp.Account{Found: true, ID: "id-1", Issuer: testIssuer}, names, nil, onPlatform)
+		gw := f.e.gw.(*accountGateway)
+		gw.disabled, gw.disableErr = false, disableErr
+		return f, gw
+	}
+	done := func(t *testing.T, f *reconcileFixture) bool {
+		cr, err := f.get(t)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cr.Status.Phase == userlifecyclev1alpha1.PhaseDeprovisioned
+	}
+
+	t.Run("before it could be disabled", func(t *testing.T) {
+		f, gw := start(t, errors.New("403"))
+		f.passes(t, 3)
+		gw.acc = idp.Account{Issuer: testIssuer}
+		gw.renamed = &renamedAccount{id: "id-1", username: "alice.jones"}
+		gw.fails = 1 // and one lookup fails on the way
+		f.passes(t, 5)
+		if done(t, f) || !f.has(t, onPlatform) {
+			t.Fatalf("done %v, grant there %v, while the account cannot be disabled", done(t, f), f.has(t, onPlatform))
+		}
+		gw.disableErr = nil
+		f.passes(t, 6)
+		if !gw.renamed.disabled || gw.renamed.logouts == 0 || !done(t, f) || f.has(t, onPlatform) {
+			t.Fatalf("%+v, done %v, grant there %v", gw.renamed, done(t, f), f.has(t, onPlatform))
+		}
+	})
+
+	t.Run("finished, renamed and enabled again", func(t *testing.T) {
+		f, gw := start(t, nil)
+		gw.disabled = true
+		f.passes(t, 6)
+		if !done(t, f) {
+			t.Fatal("the control: not done")
+		}
+		gw.acc = idp.Account{Issuer: testIssuer}
+		gw.renamed = &renamedAccount{id: "id-1", username: "alice.jones"}
+		f.passes(t, 4)
+		if !gw.renamed.disabled || !done(t, f) {
+			t.Fatalf("%+v, done %v", gw.renamed, done(t, f))
+		}
+	})
+
+	t.Run("renamed, and the username is another account's", func(t *testing.T) {
+		f, gw := start(t, errors.New("403"))
+		f.passes(t, 3)
+		gw.acc.ID, gw.writes, gw.disableErr = "id-2", 0, nil
+		gw.renamed = &renamedAccount{id: "id-1", username: "alice.jones"}
+		f.passes(t, 5)
+		if !gw.renamed.disabled || gw.writes != 0 || !f.has(t, onPlatform) || done(t, f) {
+			t.Fatalf("%+v, %d writes to the other account, its grant there %v, done %v", gw.renamed, gw.writes, f.has(t, onPlatform), done(t, f))
+		}
+		f.setState(t, userlifecyclev1alpha1.StateActive)
+		f.passes(t, 3)
+		if gw.renamed.disabled || gw.writes != 0 {
+			t.Fatalf("back to Active: %+v, %d writes to the other account", gw.renamed, gw.writes)
+		}
+	})
+}
+
 // The account is gone and its id was never noted: a grant under spec.username goes only if nobody ever signed in with that name.
 func TestWithoutAnIdAHeldNameIsNotDeleted(t *testing.T) {
 	for name, held := range map[string]bool{"held by somebody": true, "nobody's": false} {
 		t.Run(name, func(t *testing.T) {
-			names := &fakeNames{answers: map[string]authn.Verdict{}}
+			// A grant that names the user is a reason for authn not to give the name away, and nothing more.
+			names := &fakeNames{answers: map[string]authn.Verdict{"johndoe": {Reason: authn.ReasonNameBound}}}
 			if held {
 				names.answers["johndoe"] = authn.Verdict{Reason: authn.ReasonNameClaimed}
 			}

@@ -166,13 +166,17 @@ func (e *external) platformNames(ctx context.Context, cr *userlifecyclev1alpha1.
 	case errors.Is(err, idp.ErrNoAccounts):
 		return asIs
 	case err != nil:
-		return personNames{err: err, reason: userlifecyclev1alpha1.ReasonIdentityNotChecked,
-			message: fmt.Sprintf("the identity provider could not be asked for the account of %q: %v%s", username, err, notDone)}
+		return unasked(username, err)
 	case !acc.Found && cr.Status.AccountID == "":
 		return e.namesWithoutAccount(ctx, cr, asIs)
 	case acc.Found && cr.Status.AccountID != "" && acc.ID != cr.Status.AccountID:
 		return personNames{changed: true, reason: userlifecyclev1alpha1.ReasonAccountChanged,
-			message: fmt.Sprintf("the username %q belongs to another account now than when this deactivation began: neither the account nor any grant is touched. If the new account is meant, make a new UserLifecycle for it%s", username, notDone)}
+			message: fmt.Sprintf("the username %q belongs to another account now than when this deactivation began: neither that account nor any grant is touched. The account it began with is disabled if it still exists. If the new account is meant, make a new UserLifecycle for it%s", username, notDone)}
+	case !acc.Found:
+		// Nobody has the username any more: the account was renamed, or it is gone.
+		if acc, err = idp.Pinned(e.gw, cr.Status.AccountID).Account(ctx, username); err != nil {
+			return unasked(username, err)
+		}
 	}
 	if acc.Found {
 		cr.Status.AccountID = acc.ID
@@ -190,7 +194,14 @@ func (e *external) platformNames(ctx context.Context, cr *userlifecyclev1alpha1.
 	out := personNames{ok: true, determined: true, reason: userlifecyclev1alpha1.ReasonNamesConfirmed}
 	var said []string
 	platform := usernames.Normalize(username)
-	for _, name := range slices.Compact([]string{username, platform}) {
+	candidates := []string{username, platform}
+	if acc.Found && acc.Username != "" {
+		candidates = append(candidates, acc.Username, usernames.Normalize(acc.Username)) // renamed since: a later sign-in used this one
+	}
+	for i, name := range candidates {
+		if slices.Contains(candidates[:i], name) {
+			continue
+		}
 		if name == "" {
 			said = append(said, fmt.Sprintf("%q leaves no username on the platform", username))
 			continue
@@ -200,31 +211,33 @@ func (e *external) platformNames(ctx context.Context, cr *userlifecyclev1alpha1.
 			return personNames{reason: userlifecyclev1alpha1.ReasonIdentityNotChecked,
 				message: fmt.Sprintf("authn did not say who holds the username %q: %v%s", name, err, notDone)}
 		}
-		own := name == platform // the name authn would give this person; the provider's own spelling is somebody else's business if taken
-		switch {
-		case v.Reason == authn.ReasonNameClaimed && v.ClaimedBy == authn.ClaimedByYou:
+		switch who := holderOf(v); {
+		case who == holderPerson:
 			out.search, out.platform = append(out.search, name), append(out.platform, name)
 			said = append(said, fmt.Sprintf("%q is this person's", name))
-		case v.Reason == authn.ReasonNameClaimed && own:
+		case who == holderAnother && name == platform:
+			// The name authn would give this person. Any other spelling is somebody else's business if taken.
 			return personNames{reason: userlifecyclev1alpha1.ReasonNameHeldByAnother,
 				message: fmt.Sprintf("the username %q belongs to another identity on the platform (or the issuer %q is not the one people sign in with): nothing under it was touched%s", name, acc.Issuer, notDone)}
-		case v.Reason == authn.ReasonNameHeldLegacy, v.Reason == authn.ReasonUnknown:
+		case who == holderUnclear:
 			return personNames{reason: userlifecyclev1alpha1.ReasonIdentityNotChecked,
 				message: fmt.Sprintf("authn does not know whose the username %q is (%s)%s", name, v.Reason, notDone)}
-		case v.Reason == authn.ReasonNameClaimed, v.Reason == authn.ReasonNameProvisioned, v.Reason == authn.ReasonReserved:
+		case who != holderNobody:
 			said = append(said, fmt.Sprintf("%q is not this person's (%s)", name, v.Reason))
 		case name == username:
 			// Nobody has signed in with it: a grant that carries exactly the name in spec.username is meant for this person.
 			out.search = append(out.search, name)
 			said = append(said, fmt.Sprintf("nobody has signed in as %q", name))
 		default:
-			out.suspects, out.why = []string{name}, "with which nobody has signed in yet: they may be meant for this person or for another one"
+			out.suspects, out.why = append(out.suspects, name), "with which nobody has signed in yet: they may be meant for this person or for another one"
 			said = append(said, fmt.Sprintf("nobody has signed in as %q", name))
 		}
 	}
 	out.message = strings.Join(said, "; ")
 	if !acc.Found {
 		out.message = "the account does not exist any more; " + out.message
+	} else if acc.Username != "" && acc.Username != username {
+		out.message = fmt.Sprintf("the account is called %q by now; %s", acc.Username, out.message)
 	}
 	return out
 }
@@ -257,10 +270,42 @@ func (e *external) namesWithoutAccount(ctx context.Context, cr *userlifecyclev1a
 		return personNames{reason: userlifecyclev1alpha1.ReasonIdentityNotChecked,
 			message: fmt.Sprintf("authn did not say who holds the username %q: %v%s", username, err, notDone)}
 	}
-	if !v.Available {
+	if holderOf(v) != holderNobody {
 		out.search, out.suspects = nil, append(out.suspects, username)
 	}
 	return out
+}
+
+func unasked(username string, err error) personNames {
+	return personNames{err: err, reason: userlifecyclev1alpha1.ReasonIdentityNotChecked,
+		message: fmt.Sprintf("the identity provider could not be asked for the account of %q: %v%s", username, err, notDone)}
+}
+
+// holder is whose a username on the platform is, for the claimant of the question.
+type holder int
+
+const (
+	holderNobody  holder = iota // nobody has signed in with it: free, not a name authn gives, or only named by a grant
+	holderPerson                // the claimant's
+	holderAnother               // another identity's (or somebody's, asked without a claimant)
+	holderLocal                 // a local account's or a reserved one
+	holderUnclear               // it cannot be told
+)
+
+func holderOf(v authn.Verdict) holder {
+	switch v.Reason {
+	case authn.ReasonNameClaimed:
+		if v.ClaimedBy == authn.ClaimedByYou {
+			return holderPerson
+		}
+		return holderAnother
+	case authn.ReasonNameProvisioned, authn.ReasonReserved:
+		return holderLocal
+	case authn.ReasonNameHeldLegacy, authn.ReasonUnknown:
+		return holderUnclear
+	default: // available, invalid, name_bound
+		return holderNobody
+	}
 }
 
 // clearNames takes the names out of the status: they belong to a deactivation.

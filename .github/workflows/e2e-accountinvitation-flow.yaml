@@ -144,7 +144,7 @@ jobs:
             {"arm":"browser",      "min_pass":128, "timeout":30},
             {"arm":"browser-totp", "min_pass":123, "timeout":30},
             {"arm":"reservation",  "min_pass":123, "timeout":40},
-            {"arm":"names",        "min_pass":100, "timeout":40},
+            {"arm":"names",        "min_pass":100, "timeout":55},
             {"arm":"upgrade-off",  "min_pass":287, "timeout":60}
           ]'
           arms=core
