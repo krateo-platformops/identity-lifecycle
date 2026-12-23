@@ -1,0 +1,39 @@
+# Consent form run
+
+For the form's real run against this service on a disposable cluster. It reuses the installation that
+`hack/e2e-accessrequest.sh` builds (Keycloak, Kyverno, authn, the SMTP sink, the CRM copy on) and
+does not install anything of its own. The texts are examples, not consent wording; the first tick is
+kind `consent` (a CRM copy of a `notice` is refused).
+
+## Install and hold
+
+Run `hack/e2e-accessrequest.sh` as its header says, with one more variable:
+
+    CONSENT_FORM_HOLD=<an empty directory> hack/e2e-accessrequest.sh
+
+After its checks (including the consent rows, which leave the feature OFF) it copies the chart and
+the values it used into that directory, prints the commands below and **waits** with the intake's
+port-forward open at `http://localhost:18090` (the form's backend address). It ends when
+`<directory>/stop` exists. The mail sink and the other ports are the ones the run prints.
+
+## The three cases
+
+Run `hack/consent-form/switch.sh <n>` with `CONSENT_FORM_DIR=<that directory>` and the cluster's
+`KUBECONFIG`. Each call is one `helm upgrade` (both pods roll, the port-forward follows) and prints
+what `GET /request-access/api/v1/config` now offers.
+
+| n | values | what the form sees |
+|---|--------|--------------------|
+| 1 | `values-1-normal.yaml` | text `2026-12` in English and Italian (accents, apostrophes), newsletter `2026-12`; a submit with the ids it showed is accepted (202) |
+| 2 | `values-2-new-version.yaml` | open the form under 1, switch to 2, submit: `409 {"code":"ConsentTextChanged","fields":["processingConsentVersion"]}`; reload and the form offers `2026-12.1` (the old text stays listed in the catalog, but is not offered) |
+| 3 | `values-3-newsletter-away.yaml` | open the form under 1, switch to 3, submit with the newsletter ticked: `409 {"code":"ConsentNotOffered","fields":["consentNewsletter"]}`; reload and the form no longer shows the newsletter |
+
+Go back to 1 between the cases. The answers' sentences are `the consent text has changed, please read it
+again` and `this consent is not offered`; the form shows its own wording for each code.
+
+## Notes
+
+- Every accepted submit leaves a request with a record (`spec.consent`: kind, version, the text's
+  SHA-256, time): `kubectl -n krateo-access-requests get accessrequestsubmission -o yaml`.
+- The CRM provider in this installation points at an address that does not answer: a copy is held
+  and retried, and never blocks the form or the request.

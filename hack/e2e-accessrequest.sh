@@ -2156,6 +2156,13 @@ fi
 CONSENT_VALUES=(-f "$W/values.yaml")
 . "$ROOT/hack/e2e-consent.sh"
 
+# CONSENT_FORM_HOLD=<empty directory>: keep this installation for the form's run (hack/consent-form/README.md).
+if [ -n "${CONSENT_FORM_HOLD:-}" ]; then
+  mkdir -p "$CONSENT_FORM_HOLD" && cp -R "$W/identity-lifecycle" "$W/values.yaml" "$W/helm" "$CONSENT_FORM_HOLD/"
+  echo "HELD  the installation is kept for the form run: export CONSENT_FORM_DIR=$CONSENT_FORM_HOLD and use hack/consent-form/switch.sh 1|2|3; the intake is at http://localhost:18090; touch $CONSENT_FORM_HOLD/stop to end"
+  while [ ! -e "$CONSENT_FORM_HOLD/stop" ]; do sleep 5; done
+fi
+
 echo
 kubectl -n $NS get accessrequests -o wide
 echo
