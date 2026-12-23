@@ -50,6 +50,10 @@ type personNames struct {
 // asked about at every poll. Before anything is deleted authn is always asked.
 const namesAskAgain = 24 * time.Hour
 
+// namesAskedFor is how long after the de-provisioning a settled person is still asked about, once a day. Afterwards only a grant that is
+// there again leads to a question.
+const namesAskedFor = 30 * 24 * time.Hour
+
 // answersKept is how long an answer of authn is used while a deactivation is not finished, for the same reason. An error is no answer.
 const answersKept = time.Hour
 
@@ -131,7 +135,8 @@ func (e *external) askAuthn(ctx context.Context, cr *userlifecyclev1alpha1.UserL
 // settledNames is the last answer of a person whose de-provisioning is complete, while it is recent.
 func settledNames(cr *userlifecyclev1alpha1.UserLifecycle, now time.Time) (personNames, bool) {
 	at := cr.Status.PlatformUsernamesDeterminedAt
-	if at == nil || cr.Status.DeprovisionedAt == nil || now.Sub(at.Time) >= namesAskAgain ||
+	done := cr.Status.DeprovisionedAt
+	if at == nil || done == nil || (now.Sub(at.Time) >= namesAskAgain && now.Sub(done.Time) < namesAskedFor) ||
 		cr.Status.GetCondition(userlifecyclev1alpha1.TypeNamesChecked).Status != metav1.ConditionTrue {
 		return personNames{}, false
 	}

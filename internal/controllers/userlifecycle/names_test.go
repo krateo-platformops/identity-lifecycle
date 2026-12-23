@@ -288,9 +288,18 @@ func TestAuthnIsNotAskedAtEveryPass(t *testing.T) {
 	t.Run("asked again once the account is disabled", func(t *testing.T) {
 		names := taken()
 		f := namesFixture(t, account, names, nil, onPlatform)
-		f.e.gw.(*accountGateway).disabled = false
-		f.passes(t, 6)
-		asked(t, names, 2*round, "six passes, the account disabled in the first")
+		gw := f.e.gw.(*accountGateway)
+		gw.disabled = false
+		for i := 0; i < 4 && gw.writes == 0; i++ {
+			f.pass(t)
+		}
+		if gw.writes == 0 {
+			t.Fatal("the control: the account was not disabled")
+		}
+		gw.disabled = true // the gateway of this test does not remember it by itself
+		asked(t, names, round, "up to the disabling")
+		f.passes(t, 5)
+		asked(t, names, 2*round, "five passes after it")
 	})
 
 	t.Run("an error is asked again", func(t *testing.T) {
@@ -349,5 +358,34 @@ func TestNamesAreRemovedWhenActiveAgain(t *testing.T) {
 	}
 	if cr.Status.PlatformUsernames != nil || cr.Status.PlatformUsernamesDeterminedAt != nil || cr.Status.PlatformUsernamesComplete != nil {
 		t.Fatalf("still there: %v determined %v complete %v", cr.Status.PlatformUsernames, cr.Status.PlatformUsernamesDeterminedAt, cr.Status.PlatformUsernamesComplete)
+	}
+}
+
+// A settled person is asked about once a day for thirty days; after that only a grant that is there again is a reason to ask.
+func TestASettledPersonIsAskedAboutForThirtyDays(t *testing.T) {
+	names := &fakeNames{answers: map[string]authn.Verdict{onPlatform: claimedBy(authn.ClaimedByYou)}}
+	f := namesFixture(t, idp.Account{Found: true, ID: "id-1", Issuer: testIssuer}, names, nil, onPlatform)
+	start := time.Now()
+	now := start
+	f.e.now = func() time.Time { return now }
+	f.passes(t, 6)
+	for _, c := range []struct {
+		after time.Duration
+		asks  bool
+	}{{23 * time.Hour, false}, {25 * time.Hour, true}, {29 * 24 * time.Hour, true}, {31 * 24 * time.Hour, false}, {400 * 24 * time.Hour, false}} {
+		now = start.Add(c.after)
+		before := len(names.asked)
+		f.passes(t, 3)
+		if asked := len(names.asked) > before; asked != c.asks {
+			t.Fatalf("after %s: asked %v, want %v", c.after, asked, c.asks)
+		}
+	}
+	if err := f.e.kube.Create(t.Context(), userBinding("of-"+onPlatform, onPlatform)); err != nil {
+		t.Fatal(err)
+	}
+	before := len(names.asked)
+	f.passes(t, 4)
+	if f.has(t, onPlatform) || len(names.asked) == before {
+		t.Fatalf("a grant that came back after a year: there %v, new questions %d", f.has(t, onPlatform), len(names.asked)-before)
 	}
 }
