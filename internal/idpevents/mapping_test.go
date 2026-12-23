@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/krateo-platformops/audit"
 )
@@ -257,5 +258,33 @@ func TestWantedTypesAreTheOnesWithARecordAndAreSorted(t *testing.T) {
 func TestTypeLabelRefusesWhatIsNotAType(t *testing.T) {
 	if TypeLabel("LOGIN_ERROR") != "LOGIN_ERROR" || TypeLabel("login\nerror") != "invalid" || TypeLabel("") != "invalid" {
 		t.Fatal("type labels")
+	}
+}
+
+func TestAFailedStepOfABrokeredSignInIsAFailedSignInAndItsSuccessIsNoRecord(t *testing.T) {
+	m := fixtureMapper()
+	for _, typ := range []string{"IDENTITY_PROVIDER_LOGIN", "IDENTITY_PROVIDER_FIRST_LOGIN", "IDENTITY_PROVIDER_POST_LOGIN", "IDENTITY_PROVIDER_RESPONSE"} {
+		ok, err := m.Map(context.Background(), "example", UserEvent{ID: "x1", Time: at(time.Second), Type: typ, ClientID: "example-portal"})
+		if err != nil || ok.Skip != SkipNoRecordOnSuccess {
+			t.Fatalf("%s: a step that succeeds is written beside the LOGIN and has no record: %+v %v", typ, ok, err)
+		}
+		bad, err := m.Map(context.Background(), "example", UserEvent{ID: "x2", Time: at(time.Second), Type: typ + "_ERROR", ClientID: "example-portal",
+			Error: "federated_identity_account_exists", Details: map[string]string{"identity_provider": "corp", "username": "TYPED.Alice", "redirect_uri": "https://app.example.com/cb?code=PLANTED-CODE"}})
+		if err != nil || bad.Skip != "" {
+			t.Fatalf("%s_ERROR: %+v %v", typ, bad, err)
+		}
+		ev := bad.Event
+		if ev.Action != audit.ActionIDPSignin || ev.Outcome != audit.OutcomeFailure || ev.IdentityProvider.ErrorCode != "federated_identity_account_exists" || ev.IdentityProvider.Broker != "corp" {
+			t.Fatalf("%s_ERROR: %+v", typ, ev)
+		}
+		if ev.UserID != "" || ev.UserName != "" {
+			t.Fatalf("a refused attempt has no account: %+v", ev)
+		}
+	}
+	for _, typ := range []string{"IDENTITY_PROVIDER_RETRIEVE_TOKEN", "IDENTITY_PROVIDER_LINK_ACCOUNT", "FEDERATED_IDENTITY_LINK", "FEDERATED_IDENTITY_LINK_ERROR", "REMOVE_FEDERATED_IDENTITY", "SEND_IDENTITY_PROVIDER_LINK"} {
+		got, _ := m.Map(context.Background(), "example", UserEvent{ID: "x3", Time: at(time.Second), Type: typ})
+		if got.Skip != SkipNotInTable {
+			t.Fatalf("%s is no sign-in and has no action: %+v", typ, got)
+		}
 	}
 }

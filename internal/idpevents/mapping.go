@@ -42,6 +42,16 @@ var userActions = map[string]string{
 // worked (the credential and address events that follow say what was done), so only their failures are recorded.
 var linkTypes = map[string]bool{"EXECUTE_ACTIONS": true, "EXECUTE_ACTION_TOKEN": true, "RESET_PASSWORD": true}
 
+// brokerSigninTypes are the steps of a sign-in through an outside identity provider. The provider writes the success of
+// each of them BESIDE the LOGIN of the same attempt, so a success gets no record (the LOGIN is the sign-in). Their
+// failures are the only event of a refused attempt (the provider writes no LOGIN_ERROR for it), so each is recorded as
+// a failed sign-in. The other broker types (retrieving a stored token, linking and unlinking an account) are no sign-in
+// and have no action: they are counted as not in the table.
+var brokerSigninTypes = map[string]bool{
+	"IDENTITY_PROVIDER_LOGIN": true, "IDENTITY_PROVIDER_FIRST_LOGIN": true,
+	"IDENTITY_PROVIDER_POST_LOGIN": true, "IDENTITY_PROVIDER_RESPONSE": true,
+}
+
 // duplicateTypes are older copies of UPDATE_CREDENTIAL and REMOVE_CREDENTIAL, which the provider still writes beside
 // them: recording both would show every change twice.
 var duplicateTypes = map[string]bool{"UPDATE_PASSWORD": true, "UPDATE_TOTP": true, "REMOVE_TOTP": true}
@@ -55,6 +65,9 @@ func WantedTypes() []string {
 		set[base+"_ERROR"] = true
 	}
 	for base := range linkTypes {
+		set[base+"_ERROR"] = true
+	}
+	for base := range brokerSigninTypes {
 		set[base+"_ERROR"] = true
 	}
 	out := make([]string, 0, len(set))
@@ -225,9 +238,8 @@ func (m *Mapper) Map(ctx context.Context, realm string, e UserEvent) (Mapped, er
 			return Mapped{Skip: SkipNoRecordOnSuccess}, nil
 		}
 		action = audit.ActionIDPSetupLinkUsed
-	case base == "CODE_TO_TOKEN":
-		// The last step of a sign-in failed: every failure is kept. A successful exchange is no record of its own:
-		// the sign-in (LOGIN) is.
+	case base == "CODE_TO_TOKEN" || brokerSigninTypes[base]:
+		// A step of a sign-in failed: every failure is kept. A success is no record of its own: the sign-in (LOGIN) is.
 		if !failed {
 			return Mapped{Skip: SkipNoRecordOnSuccess}, nil
 		}

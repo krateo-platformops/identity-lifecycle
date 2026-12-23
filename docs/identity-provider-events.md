@@ -42,6 +42,7 @@ with the controller. Everything is set through the values `eventsReader.*`.
 | LOGIN | `idp.signin` | success | the person | | the broker's alias if the person came through one |
 | LOGIN_ERROR | `idp.signin` | denied | the person, if the provider knows the account | | error code |
 | CODE_TO_TOKEN_ERROR | `idp.signin` | failure | the person, if known | | error code |
+| IDENTITY_PROVIDER_LOGIN_ERROR, IDENTITY_PROVIDER_FIRST_LOGIN_ERROR, IDENTITY_PROVIDER_POST_LOGIN_ERROR, IDENTITY_PROVIDER_RESPONSE_ERROR | `idp.signin` | failure | none (the account is usually not known) | | error code, the broker's alias |
 | LOGOUT | `idp.signout` | success | the person | | |
 | UPDATE_CREDENTIAL / REMOVE_CREDENTIAL | `idp.account.credential_set` / `credential_removed` | success | the person | the same | type: password, otp, webauthn, webauthn-passwordless, recovery-authn-codes, other |
 | SEND_RESET_PASSWORD | `idp.account.reset_requested` | success | none (anybody can ask) | the account | |
@@ -54,7 +55,10 @@ provider's own event id and type, the realm, the application (`client_id`) and, 
 
 What gets **no** record, and is counted per type (`identity_provider_events_skipped_total`) and named in one log line per type
 and hour: older copies of a credential event the provider still writes (UPDATE_PASSWORD, UPDATE_TOTP, REMOVE_TOTP); a successful
-CODE_TO_TOKEN (the LOGIN is the sign-in); a set-up or reset link that worked (the provider writes no event for it, and the credential
+CODE_TO_TOKEN (the LOGIN is the sign-in); the success of a step of a sign-in through an outside provider
+(IDENTITY_PROVIDER_LOGIN, _FIRST_LOGIN, _POST_LOGIN, _RESPONSE: the provider writes the LOGIN beside them, so the attempt would be two
+records; their failures are the only event of a refused attempt and are recorded); linking, unlinking and token retrieval of an outside
+account (no action exists for them in this version); a set-up or reset link that worked (the provider writes no event for it, and the credential
 and address events that follow say what was done); SEND_VERIFY_EMAIL; any type that is not in the table.
 
 **Sign-ins to an application that writes its own audit records** (the portal, for example) are not left out. The provider's record
