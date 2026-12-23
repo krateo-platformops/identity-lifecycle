@@ -72,6 +72,14 @@ const (
 	ResultNotFound = "notfound"
 )
 
+// An UnclearError is the CRM's answer to a question a removal depends on that does not settle it (an
+// error, a status the provider does not know, an answer that does not list the asked item). A cleanup
+// that gets one removes nothing: the copy stays as it was and the cleanup is tried again later. Never
+// read as "no".
+type UnclearError struct{ Reason string }
+
+func (e *UnclearError) Error() string { return "the CRM's answer is unclear: " + e.Reason }
+
 // A Provider is a CRM the controller copies requests into.
 type Provider interface {
 	// Name is the provider's name, as `provider` is set in the values: "hubspot".

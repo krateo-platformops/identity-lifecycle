@@ -34,9 +34,9 @@ func (f *fake) FindContact(_ context.Context, tok string, ref ContactRef) (*Cont
 	}
 	return f.contact, Write{}, f.findErr
 }
-func (f *fake) Subscribed(context.Context, string, string, int64) (bool, Write, error) {
+func (f *fake) Subscribed(context.Context, string, string, int64) (Subscription, Write, error) {
 	f.rec("subscribed")
-	return f.subscribed, Write{}, f.subErr
+	return Subscription{Subscribed: f.subscribed}, Write{}, f.subErr
 }
 func (f *fake) ArchiveContact(context.Context, string, string) (Write, error) {
 	f.rec("archive")

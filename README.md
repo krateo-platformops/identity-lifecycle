@@ -1124,7 +1124,7 @@ the controller asks the provider to clean up the copy. HubSpot's cleanup:
   one, is found by that id);
 - a contact **this request's own copy created** (source `portal`, the copy sent, and the contact's
   `createdate` **not before** `status.crm.copiedAt`, a time the controller took before it sent the form) **and** that
-  is **not subscribed** to `newsletterSubscriptionTypeId` (Communication Preferences v3, by email) is **archived**:
+  is **not subscribed** to `newsletterSubscriptionTypeId` is **archived**:
   `DELETE /crm/v3/objects/contacts/{id}`, HubSpot's normal archive (the recycle bin, restorable for 90 days), never the GDPR
   purge;
 - **any other contact is never archived**: one that existed before the submission (an existing lead or customer whose address
@@ -1132,6 +1132,17 @@ the controller asks the provider to clean up the copy. HubSpot's cleanup:
   unreadable `createdate`). Its `krateo_demo_*` properties (`krateo_demo_access`, `_decided_at`, `_username`, `_use_case`),
   and `formUsernameProperty` when one is configured, are **cleared** in one write and the contact is kept. A clock skew that
   puts HubSpot's `createdate` before the controller's submission time therefore errs on the side of keeping the contact;
+- **the subscription question** (`GET /communication-preferences/2026-09/statuses/{email}?channel=EMAIL`, right
+  `communication_preferences.read`) is asked only when `newsletterSubscriptionTypeId` is not 0, and a contact is removed **only
+  after a clear answer**: the answer lists exactly that type with `NOT_SPECIFIED` or `UNSUBSCRIBED`. `SUBSCRIBED` keeps the
+  contact. Everything else is **unclear** and never means "not subscribed": a 404, a 403 or any other status, an unreadable
+  answer, an answer that is not `COMPLETE`, an empty list, the type missing from the list, a status the controller does not
+  know. Then the contact stays untouched, the request stays with `RetentionBlocked` / `CRMCleanupPending` and a Warning event
+  that says no clear answer came, and the cleanup is retried on the growing delay. The legal basis HubSpot names with the status
+  is not used for the decision. The older `communication-preferences/v3/status` endpoint is not used (HubSpot lists it as
+  legacy and replaced by the dated one; no fallback). With `newsletterSubscriptionTypeId: 0` no question is asked and a contact
+  our request created is removed: if the CRM account sends newsletters by other ways (an import, another form, a sales
+  action), a contact of ours that was subscribed through them is removed too, so set the type id when the account sends any;
 - no contact found: done, with nothing to remove, and the request is **not** blocked.
 
 The result is `status.crm.retentionResult` (`archived`, `cleared`, `notfound`) with `retentionDoneAt`, recorded **before**
@@ -1144,7 +1155,7 @@ with `RetentionBlocked` reason `CRMCleanupPending`, a Warning event, and the cle
 the controller writes nothing more to the CRM for that request.
 
 The private-app token needs **`crm.objects.contacts.read`, `crm.objects.contacts.write`** (find, clear, archive) and the
-**communication preferences read** scope (`communication_preferences.read`, the newsletter subscription check). A
+**communication preferences read** scope (`communication_preferences.read`, the newsletter subscription check; according to HubSpot's migration guide the older v3 status endpoint needed the legacy `communication_preferences.read_write` scope, the dated one needs only this granular read scope). A
 CRM copy already made before this feature is cleaned up the same way, at its request's window.
 
 The token Secret can be declared with the External Secrets Operator instead of created by hand:

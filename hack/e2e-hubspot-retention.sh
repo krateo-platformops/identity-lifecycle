@@ -7,7 +7,7 @@
 #
 # The controller is the image built from THIS tree, the chart and CRDs are this tree's, Kyverno stamps the decisions, the audit
 # plane is real (OTLP to a collector that writes a file). HubSpot is a STAND-IN (no real HubSpot): the Forms API submit, the CRM
-# contact find/update/archive and the communication-preferences status, one pod with the Keycloak and authn stand-ins, logging every
+# contact find/update/archive and the communication-preferences 2026-09 statuses (the legacy v3 path answers 404), one pod with the Keycloak and authn stand-ins, logging every
 # call. The chart's HubSpot URLs are https-only, so the controller's two HubSpot URLs are pointed at the stand-in after the install.
 #
 # Proves (PASS/FAIL lines), with retention on and HubSpot on:
@@ -162,16 +162,27 @@ def hs_handle(h):
         if p.startswith(("/crm/", "/communication-preferences/")):
             if h.headers.get("Authorization") != "Bearer " + HS_TOKEN:
                 return h.send(401)
-            if p.startswith("/communication-preferences/v3/status/email/"):
+            if p.startswith("/communication-preferences/v3/"):
+                # the legacy endpoint: answered 404 and logged, so that nobody falls back to it unnoticed
+                hs_calls.append({"t": now, "kind": "oldpath", "email": ""})
+                return h.send(404)
+            if p.startswith("/communication-preferences/2026-09/statuses/"):
                 email = unquote(p.rsplit("/", 1)[1])
+                if q.get("channel", [""])[0] != "EMAIL":
+                    return h.send(400)
                 if email in hs_fail:
                     return h.send(503)
                 c = hs_contacts.get(email)
                 hs_calls.append({"t": now, "kind": "subscribed", "email": email})
                 if c is None:
                     return h.send(404)
-                return h.send(200, {"recipient": email, "subscriptionStatuses": [
-                    {"id": str(t), "status": "SUBSCRIBED"} for t in sorted(c["subscribed"])]})
+                # every type of the account is listed: type 7 (the one the e2e configures) and type 8, a type nobody asks about
+                results = [{"subscriberIdString": email, "channel": "EMAIL", "subscriptionId": t, "status": "SUBSCRIBED", "legalBasis": "CONSENT_WITH_NOTICE"}
+                           for t in sorted(c["subscribed"])]
+                for t in (7, 8):
+                    if t not in c["subscribed"]:
+                        results.append({"subscriberIdString": email, "channel": "EMAIL", "subscriptionId": t, "status": "NOT_SPECIFIED"})
+                return h.send(200, {"status": "COMPLETE", "results": results})
             key = unquote(p[len("/crm/v3/objects/contacts/"):])
             by_email = q.get("idProperty", [""])[0] == "email"
             email, c = hs_find(key, by_email)
@@ -518,6 +529,7 @@ for r in hs-new hs-sub hs-none hs-down hs-pend; do
 done
 expect "$(hs_state | jq --arg e "$(em hs-pre)" '[.calls[] | select(.email == $e and .kind == "form" and .created == false)] | length')" 1 "hs-pre: the form was submitted and merged into the existing contact (created: false)"
 expect "$(hs_state | jq --arg e "$(em hs-sub)" '.contacts[$e].subscribed | length')" 1 "hs-sub: the contact is subscribed to the newsletter"
+expect "$(hs_state | jq '[.calls[] | select(.kind == "oldpath")] | length')" 0 "nobody called the legacy communication-preferences v3 endpoint (the stand-in answers it 404)"
 expect "$(hs_state | jq --arg e "$(em hs-new)" '.contacts[$e].subscribed | length')" 0 "hs-new: the contact is not subscribed"
 for r in hs-new hs-sub hs-pre hs-none hs-down hs-pend; do
   waitFor 45 sh -c "[ -n \"\$(kubectl -n $NS get accessrequest $r -o jsonpath='{.status.crm.copiedAt}')\" ]" && pass "$r: status.crm.copiedAt is set" || fail "$r: no copiedAt"

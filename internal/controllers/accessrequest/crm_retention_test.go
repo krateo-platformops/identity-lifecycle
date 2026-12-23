@@ -41,6 +41,7 @@ type fakeGateway struct {
 	findErr    error
 	archiveErr error
 	updateErr  error
+	subErr     error
 	updated    map[string]string
 	// onArchive, when set, runs inside the archive call: another writer touching the request while HubSpot is being called.
 	onArchive func()
@@ -66,9 +67,9 @@ func (g *fakeGateway) FindContact(_ context.Context, _ string, ref hubspot.Conta
 	g.rec("find", ref.ID+"|"+ref.Email)
 	return g.contact, hubspot.Write{}, g.findErr
 }
-func (g *fakeGateway) Subscribed(_ context.Context, _, _ string, _ int64) (bool, hubspot.Write, error) {
+func (g *fakeGateway) Subscribed(_ context.Context, _, _ string, _ int64) (hubspot.Subscription, hubspot.Write, error) {
 	g.rec("subscribed", "")
-	return g.subscribed, hubspot.Write{}, nil
+	return hubspot.Subscription{Subscribed: g.subscribed}, hubspot.Write{}, g.subErr
 }
 func (g *fakeGateway) ArchiveContact(_ context.Context, _, id string) (hubspot.Write, error) {
 	g.rec("archive", id)

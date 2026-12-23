@@ -499,7 +499,7 @@ func (r *retention) cleanCRM(ctx context.Context, cr *accessrequestv1alpha1.Acce
 	if st == nil || st.RetentionDoneAt == nil {
 		if st != nil && st.RetentionNextAttemptAt != nil && now.Before(st.RetentionNextAttemptAt.Time) {
 			return false, r.hold(ctx, cr, now, accessrequestv1alpha1.ReasonCRMCleanupPending,
-				"the CRM copy of the request is not cleaned up yet (the CRM did not answer or refused): the request holds the only link to the contact")
+				"the CRM copy of the request is not cleaned up yet (the CRM did not answer, refused, or gave no clear answer): the request holds the only link to the contact")
 		}
 		// The cleanup is recorded twice, with one request id: the intent, which the sink must accept BEFORE the CRM is
 		// called, and the result, after it (below, once the request status holds it).
@@ -558,8 +558,12 @@ func (r *retention) cleanCRM(ctx context.Context, cr *accessrequestv1alpha1.Acce
 				s.CRM.RetentionNextAttemptAt = &next
 			})
 			r.log.Info("The CRM cleanup of a request past its retention failed; retried on backoff", "request", cr.Name, "error", err.Error())
-			if herr := r.hold(ctx, cr, now, accessrequestv1alpha1.ReasonCRMCleanupPending,
-				"the CRM copy of the request is not cleaned up yet (the CRM did not answer or refused): the request holds the only link to the contact"); herr != nil {
+			msg := "the CRM copy of the request is not cleaned up yet (the CRM did not answer or refused): the request holds the only link to the contact"
+			var unclear *crm.UnclearError
+			if errors.As(err, &unclear) {
+				msg = "the CRM copy of the request is not cleaned up yet (the CRM gave no clear answer whether the contact is subscribed to the newsletter, so it is left untouched): the request holds the only link to the contact"
+			}
+			if herr := r.hold(ctx, cr, now, accessrequestv1alpha1.ReasonCRMCleanupPending, msg); herr != nil {
 				return false, herr
 			}
 			return false, perr

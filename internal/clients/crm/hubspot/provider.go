@@ -128,9 +128,13 @@ func (p *Provider) Cleanup(ctx context.Context, r crm.Request, o crm.Origin) (st
 	if byUs {
 		subscribed := false
 		if id := p.cfg.NewsletterSubscriptionTypeID; id != 0 {
-			if subscribed, _, err = p.gw.Subscribed(ctx, tok, r.Email, id); err != nil {
+			// Removed only after a clear "not subscribed" for exactly this type: any other answer is an error and
+			// nothing is removed. (Without a subscription type the check is not made.)
+			sub, _, err := p.gw.Subscribed(ctx, tok, r.Email, id)
+			if err != nil {
 				return "", err
 			}
+			subscribed = sub.Subscribed
 		}
 		if !subscribed {
 			if _, err := p.gw.ArchiveContact(ctx, tok, ct.ID); err != nil {

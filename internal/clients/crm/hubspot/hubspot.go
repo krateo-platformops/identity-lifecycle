@@ -124,9 +124,10 @@ type Gateway interface {
 	// FindContact reads a contact (its id and creation time), by id or by email; nil when HubSpot
 	// has none (404).
 	FindContact(ctx context.Context, token string, ref ContactRef) (*Contact, Write, error)
-	// Subscribed reports whether the email holds the subscription type (SUBSCRIBED) in HubSpot's
-	// Communication Preferences. No status record for the email (404) is not subscribed.
-	Subscribed(ctx context.Context, token, email string, subscriptionTypeID int64) (bool, Write, error)
+	// Subscribed reads the subscription type's status of the address (Communication Preferences 2026-09, by
+	// email). Only a clear answer returns without an error; anything else is a *crm.UnclearError (or a
+	// transport error) and means "do not remove".
+	Subscribed(ctx context.Context, token, email string, subscriptionTypeID int64) (Subscription, Write, error)
 	// ArchiveContact archives the contact by id: HubSpot's normal archive (the recycle bin,
 	// restorable for 90 days), never the GDPR purge. A contact already gone is done.
 	ArchiveContact(ctx context.Context, token, id string) (Write, error)
@@ -332,37 +333,86 @@ func (c *Client) FindContact(ctx context.Context, token string, ref ContactRef) 
 	return ct, w, nil
 }
 
+// A Subscription is a CLEAR answer of the communication-preferences API for one subscription type of an address.
+type Subscription struct {
+	// Subscribed is true for SUBSCRIBED, false for NOT_SPECIFIED and UNSUBSCRIBED.
+	Subscribed bool
+	// Status is the status HubSpot named; LegalBasis is the legal basis it recorded with it (empty when it names none).
+	Status, LegalBasis string
+}
+
+// StatusesPath is the communication-preferences endpoint the subscription check reads (dated version 2026-09).
+const StatusesPath = "/communication-preferences/2026-09/statuses/"
+
+// flexID reads an id that HubSpot writes as a number or as a string.
+type flexID string
+
+func (f *flexID) UnmarshalJSON(b []byte) error {
+	var n json.Number
+	if err := json.Unmarshal(b, &n); err == nil {
+		*f = flexID(n.String())
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(b, &s); err != nil {
+		return err
+	}
+	*f = flexID(s)
+	return nil
+}
+
+func unclear(format string, a ...any) error {
+	return &crm.UnclearError{Reason: fmt.Sprintf(format, a...)}
+}
+
 // Subscribed implements Gateway.
 //
-//	GET {api}/communication-preferences/v3/status/email/{email}   -> 200 | 404
-func (c *Client) Subscribed(ctx context.Context, token, email string, subscriptionTypeID int64) (bool, Write, error) {
+//	GET {api}/communication-preferences/2026-09/statuses/{email}?channel=EMAIL   -> 200
+//
+// Only a clear answer is an answer: the type is listed with SUBSCRIBED, or with NOT_SPECIFIED or UNSUBSCRIBED. Everything
+// else (404, 403, any other status, an unreadable answer, an answer that is not COMPLETE, an empty list, the type missing
+// from the list, a status this code does not know) is an UnclearError: never "not subscribed" by default.
+func (c *Client) Subscribed(ctx context.Context, token, email string, subscriptionTypeID int64) (Subscription, Write, error) {
 	if token == "" {
-		return false, Write{}, errors.New("hubspot: no private-app token")
+		return Subscription{}, Write{}, errors.New("hubspot: no private-app token")
 	}
-	uri := fmt.Sprintf("%s/communication-preferences/v3/status/email/%s", c.cfg.APIBaseURL, url.PathEscape(email))
-	w, body, err := c.get(ctx, uri, token, "read communication preferences", http.StatusOK, http.StatusNotFound)
+	uri := fmt.Sprintf("%s%s%s?channel=EMAIL", c.cfg.APIBaseURL, StatusesPath, url.PathEscape(email))
+	w, body, err := c.get(ctx, uri, token, "read communication preferences", http.StatusOK)
 	if err != nil {
-		return false, w, err
-	}
-	if w.Status == http.StatusNotFound {
-		return false, w, nil
+		if w.Status != 0 {
+			return Subscription{}, w, unclear("the subscription status was refused (status %d)", w.Status)
+		}
+		return Subscription{}, w, err
 	}
 	var out struct {
-		SubscriptionStatuses []struct {
-			ID     json.Number `json:"id"`
-			Status string      `json:"status"`
-		} `json:"subscriptionStatuses"`
+		Status  string `json:"status"`
+		Results []struct {
+			SubscriptionID flexID `json:"subscriptionId"`
+			Status         string `json:"status"`
+			LegalBasis     string `json:"legalBasis"`
+		} `json:"results"`
 	}
 	if err := json.Unmarshal(body, &out); err != nil {
-		return false, w, errors.New("hubspot: read communication preferences: unreadable answer")
+		return Subscription{}, w, unclear("the subscription status is unreadable")
+	}
+	if out.Status != "COMPLETE" {
+		return Subscription{}, w, unclear("the subscription status answer is not complete")
 	}
 	want := fmt.Sprintf("%d", subscriptionTypeID)
-	for _, st := range out.SubscriptionStatuses {
-		if st.ID.String() == want && st.Status == "SUBSCRIBED" {
-			return true, w, nil
+	for _, r := range out.Results {
+		if string(r.SubscriptionID) != want {
+			continue
+		}
+		switch r.Status {
+		case "SUBSCRIBED":
+			return Subscription{Subscribed: true, Status: r.Status, LegalBasis: r.LegalBasis}, w, nil
+		case "NOT_SPECIFIED", "UNSUBSCRIBED":
+			return Subscription{Status: r.Status, LegalBasis: r.LegalBasis}, w, nil
+		default:
+			return Subscription{}, w, unclear("the subscription type has a status this code does not know")
 		}
 	}
-	return false, w, nil
+	return Subscription{}, w, unclear("the subscription type is not in the answer")
 }
 
 // ArchiveContact implements Gateway.
