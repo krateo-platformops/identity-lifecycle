@@ -3479,6 +3479,9 @@ nm_nextpoll() { # nm_nextpoll <username>: a pass of the controller that began at
     o=$(curl -sf "$PX/log?target=kc") && awk -v f="$from" -v u="users?username=$1&" '$1 >= f && index($0, u) {ok = 1} END {exit !ok}' <<<"$o" && { sleep 3; return 0; }
     sleep 3
   done; return 1; }
+nm_lookups() { # nm_lookups <since> <regex>: the most GET requests to Keycloak that one pass made since then (requests less than 6 s apart are one pass; the controller polls every 15 s)
+  local o; o=$(curl -sf "$PX/log?target=kc") || { echo 0; return; }
+  grep -E -- "GET [^ ]*$2" <<<"$o" | awk -v f="$1" '$1 < f {next} {if (t && $1 - t >= 6) c = 0; t = $1; if (++c > m) m = c} END {print m + 0}'; }
 nm_delete() { local id; id=$(kcuid "$1"); [ -n "$id" ] && [ "$id" != ERR ] && A -X DELETE "$KC/admin/realms/$REALM/users/$id" -o /dev/null && [ -z "$(kcuid "$1")" ]; }
 nm_put() { # nm_put <account id> <jq program>: the account as it is, with a change (a partial one would remove what it does not name)
   A "$KC/admin/realms/$REALM/users/$1" | jq "$2" > "$W/nmput.json" && A -X PUT "$KC/admin/realms/$REALM/users/$1" -d @"$W/nmput.json" -o /dev/null; }
@@ -3550,8 +3553,9 @@ arm_names() {
   nm_bind ritaold && pass "with a grant of its own"
   await 90 "the object says that the username belongs to another account" Deprovisioning/False/AccountChanged nm_state nm-rita
   nm_nextpoll rita.old && pass "another pass went by" || fail "no further pass"; expect "$(nm_enabled rita.old)/$(nm_bound ritaold)" true/there "the new account is enabled and keeps its grant"
-  local k
-  for k in 0 1 2 3 4 5 6; do # Keycloak fails once, at each of the lookups of a pass in turn
+  local k n since; since=$(date +%s); nm_nextpoll rita.old || fail "no further pass"
+  n=$(nm_lookups "$since" "/users([?]username=rita.old&|/$OLD )"); [ "$n" -ge 2 ] && pass "a pass looks the account up $n times" || die "the lookups of a pass: '$n', want at least 2"
+  for ((k = 0; k < n; k++)); do # Keycloak fails once, at each of the lookups of a pass in turn
     px_rule "{\"target\":\"kc\",\"method\":\"GET\",\"path\":\"/users([?]username=rita.old&|/$OLD\$)\",\"action\":\"down\",\"once\":true,\"skip\":$k}" || fail "the rule"
     await 120 "one lookup failed, after $k that worked" 0 px_rules_left kc
     nm_nextpoll rita.old || fail "no further pass"; expect "$(nm_enabled rita.old)/$(nm_bound ritaold)" true/there "the new account is still enabled and keeps its grant"
