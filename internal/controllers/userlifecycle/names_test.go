@@ -778,3 +778,25 @@ func TestSettledNamesKeepTheIdentityNames(t *testing.T) {
 		t.Fatalf("settled %v: search %v identity %v", ok, n.search, n.identity)
 	}
 }
+
+// A status written without identityResourceUsernames says nothing about a username that differs from its shortened form: it is
+// asked about again, while the same status for a username that is its own shortened form is still settled.
+func TestAnEmptyIdentityListIsNotNoneForAShortenedUsername(t *testing.T) {
+	at := metav1.NewTime(time.Now())
+	mk := func(username string, platform []string) *userlifecyclev1alpha1.UserLifecycle {
+		cr := &userlifecyclev1alpha1.UserLifecycle{Spec: userlifecyclev1alpha1.UserLifecycleSpec{Username: username}}
+		cr.Status.PlatformUsernames = platform
+		cr.Status.PlatformUsernamesDeterminedAt, cr.Status.DeprovisionedAt = &at, &at
+		cr.SetConditions(commonv1.Condition{Type: userlifecyclev1alpha1.TypeNamesChecked, Status: metav1.ConditionTrue})
+		return cr
+	}
+	if _, ok := settledNames(mk(atProvider, []string{onPlatform}), at.Time); ok {
+		t.Fatal("a status without the identity list was taken as settled for a shortened username")
+	}
+	if _, ok := settledNames(mk(onPlatform, []string{onPlatform}), at.Time); !ok {
+		t.Fatal("a username that is its own shortened form must stay settled")
+	}
+	if _, ok := settledNames(mk(atProvider, []string{atProvider}), at.Time); !ok {
+		t.Fatal("a username confirmed as a platform name must stay settled")
+	}
+}

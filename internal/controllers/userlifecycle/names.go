@@ -235,6 +235,12 @@ func settledNames(cr *userlifecyclev1alpha1.UserLifecycle, now time.Time) (perso
 		cr.Status.GetCondition(userlifecyclev1alpha1.TypeNamesChecked).Status != metav1.ConditionTrue {
 		return personNames{}, false
 	}
+	// A username that differs from its shortened form is either a platform name, or an identity-resource name, or asked about again:
+	// a status without either says nothing about it (an empty identityResourceUsernames is not "none" for such a username).
+	if cr.Spec.Username != usernames.Normalize(cr.Spec.Username) && !slices.Contains(cr.Status.PlatformUsernames, cr.Spec.Username) &&
+		!slices.Contains(cr.Status.IdentityResourceUsernames, cr.Spec.Username) {
+		return personNames{}, false
+	}
 	search := slices.Clone(cr.Status.PlatformUsernames)
 	if !slices.Contains(cr.Status.IdentityResourceUsernames, cr.Spec.Username) {
 		search = append(search, cr.Spec.Username)

@@ -297,9 +297,8 @@ type UserLifecycleStatus struct {
 	// +optional
 	PlatformUsernames []string `json:"platformUsernames,omitempty"`
 
-	// IdentityResourceUsernames: names under which only identity resources (spec.identityResources) are looked for, never bindings: the
-	// username at the identity provider when authn says it is held under its shortened form (the shortened form is in platformUsernames).
-	// Read it together with platformUsernamesDeterminedAt.
+	// IdentityResourceUsernames: usernames under which only identity resources (spec.identityResources) are looked for, never role
+	// bindings. Read it together with platformUsernamesDeterminedAt.
 	// +optional
 	IdentityResourceUsernames []string `json:"identityResourceUsernames,omitempty"`
 
