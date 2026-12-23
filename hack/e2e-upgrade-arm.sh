@@ -491,11 +491,34 @@ GM_MSG2='expectedUserId can neither be added to nor removed from an existing mem
 # before the upgrade: no rule at all up to 0.11.0, the bare-name rule alone from 0.12.0 on
 GM_PRIOR="$(jq -cn --arg r "$GM_RULE" --arg m "$GM_MSG" '[{message: $m, rule: $r}]')"
 case "$UPGRADE_FROM" in 0.[0-9].* | 0.10.* | 0.11.*) GM_PRIOR=null;; esac
-named "groupmemberships spec x-kubernetes-validations (the bare-name rule, and expectedUserId fixed once set)" $GM_CRD '["properties","spec","x-kubernetes-validations"]' \
-  "$(jq -cn --arg r "$GM_RULE" --arg m "$GM_MSG" --arg r2 "$GM_RULE2" --arg m2 "$GM_MSG2" '[{message: $m, rule: $r}, {message: $m2, rule: $r2}]')" "$GM_PRIOR"
+GM_RULE3='has(self.username) != has(self.accountId)'
+GM_MSG3='give exactly one of username and accountId'
+GM_RULE4='!has(self.expectedUserId) || has(self.username)'
+GM_MSG4='expectedUserId is allowed only together with username: an accountId already names the account'
+GM_RULE5='has(self.username) == has(oldSelf.username)'
+GM_MSG5='username can neither be added to nor removed from an existing membership'
+GM_RULE6='has(self.accountId) == has(oldSelf.accountId)'
+GM_MSG6='accountId can neither be added to nor removed from an existing membership'
+named "groupmemberships spec x-kubernetes-validations (the bare-name rule; one of username and accountId; expectedUserId only with a username, and fixed once set; username and accountId fixed once set)" $GM_CRD '["properties","spec","x-kubernetes-validations"]' \
+  "$(jq -cn --arg r "$GM_RULE" --arg m "$GM_MSG" --arg r3 "$GM_RULE3" --arg m3 "$GM_MSG3" --arg r4 "$GM_RULE4" --arg m4 "$GM_MSG4" --arg r2 "$GM_RULE2" --arg m2 "$GM_MSG2" --arg r5 "$GM_RULE5" --arg m5 "$GM_MSG5" --arg r6 "$GM_RULE6" --arg m6 "$GM_MSG6" \
+    '[{message: $m, rule: $r}, {message: $m3, rule: $r3}, {message: $m4, rule: $r4}, {message: $m2, rule: $r2}, {message: $m5, rule: $r5}, {message: $m6, rule: $r6}]')" "$GM_PRIOR"
+named "groupmemberships spec.accountId" $GM_CRD '["properties","spec","properties","accountId"]' \
+  '{"maxLength":255,"minLength":1,"type":"string","x-kubernetes-validations":[{"message":"accountId is immutable","rule":"self == oldSelf"}]}'
+named "groupmemberships spec.required (username is no longer required: a membership names a username or an accountId)" $GM_CRD '["properties","spec","required"]' \
+  '["group","identityProvider"]' '["group","identityProvider","username"]'
+named "groupmemberships status.username" $GM_CRD '["properties","status","properties","username"]' '{"type":"string"}'
+named "groupmemberships status.userIdObservedAt" $GM_CRD '["properties","status","properties","userIdObservedAt"]' '{"format":"date-time","type":"string"}'
 named "groupmemberships spec.expectedUserId" $GM_CRD '["properties","spec","properties","expectedUserId"]' \
   '{"maxLength":255,"minLength":1,"type":"string","x-kubernetes-validations":[{"message":"expectedUserId is immutable","rule":"self == oldSelf"}]}'
 named "groupmemberships status.groupPath" $GM_CRD '["properties","status","properties","groupPath"]' '{"type":"string"}'
+# groupmemberships printer columns: USERNAME reads status.username (what the account is called now, also for a membership by
+# accountId) and a column ACCOUNT-ID (priority 1) is added. Asserted as a whole list on both sides, then stripped from both.
+GM_COLS_AFTER='[{"jsonPath":".status.username","name":"USERNAME","type":"string"},{"jsonPath":".spec.accountId","name":"ACCOUNT-ID","priority":1,"type":"string"},{"jsonPath":".spec.group","name":"GROUP","type":"string"},{"jsonPath":".status.phase","name":"PHASE","type":"string"},{"jsonPath":".status.member","name":"MEMBER","type":"boolean"},{"jsonPath":".status.conditions[?(@.type==\u0027Ready\u0027)].status","name":"READY","type":"string"},{"jsonPath":".status.conditions[?(@.type==\u0027Synced\u0027)].status","name":"SYNCED","type":"string"},{"jsonPath":".metadata.creationTimestamp","name":"AGE","type":"date"}]'
+GM_COLS_BEFORE=$(jq -cS '[.[] | select(.name != "ACCOUNT-ID")] | map(if .name == "USERNAME" then .jsonPath = ".spec.username" else . end)' <<<"$GM_COLS_AFTER")
+gm_cols() { jq -cS --arg n "$GM_CRD" 'select(.name == $n) | [.versions[].additionalPrinterColumns]' "$1"; }
+uexpect "$(gm_cols "$CRD_AFTER")" "[$(jq -cS . <<<"$GM_COLS_AFTER")]" "groupmemberships printer columns: USERNAME from status.username, ACCOUNT-ID added"
+uexpect "$(gm_cols "$CRD_BEFORE")" "[$GM_COLS_BEFORE]" "groupmemberships printer columns before the upgrade: USERNAME from spec.username, no ACCOUNT-ID"
+NAMED_STRIP="$NAMED_STRIP | (select(.name == \"$GM_CRD\") | .versions[]) |= del(.additionalPrinterColumns)"
 jq -S "$NAMED_STRIP | $NODESC" "$CRD_BEFORE" > "$W/crds-before-nodesc.json"
 jq -S --argjson new "$NEW_CRDS" "select(.name as \$n | \$new | index(\$n) | not) | $NAMED_STRIP | $NODESC" "$CRD_AFTER" > "$W/crds-after-nodesc.json"
 if diff -u "$W/crds-before-nodesc.json" "$W/crds-after-nodesc.json" > "$W/crds.diff"; then upass "the CRDs' served schemas are identical across the upgrade, bar the named additions (diff empty)"; echo "      CRD DIFF: (empty)"
