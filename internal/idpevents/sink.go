@@ -37,6 +37,9 @@ func (s *AuditSink) Emit(ctx context.Context, ev audit.Event) error { return s.E
 // its own timer is not in its answer, so the reader also asks Accepted for every record.
 func (s *AuditSink) Flush(ctx context.Context) error { return s.FlushAll(ctx) }
 
+// Forget implements Sink.
+func (s *AuditSink) Forget(realm, id string) { s.Acks.Forget(auditing.AckKeyIDPEvent(realm, id)) }
+
 // Accepted implements Sink.
 func (s *AuditSink) Accepted(realm, id string) bool {
 	return s.Acks.Confirmed(auditing.AckKeyIDPEvent(realm, id))

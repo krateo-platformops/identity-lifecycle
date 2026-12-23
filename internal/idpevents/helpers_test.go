@@ -115,6 +115,7 @@ type fakeSink struct {
 	flushErr    error
 	dropOnFlush bool // the flush says nothing is wrong, but the records are lost
 	flushes     int
+	forgotten   int
 }
 
 func key(realm, id string) string { return realm + "/" + id }
@@ -171,6 +172,13 @@ func (s *fakeSink) Accepted(realm, id string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.accepted[key(realm, id)]
+}
+
+func (s *fakeSink) Forget(realm, id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.accepted, key(realm, id))
+	s.forgotten++
 }
 
 // ids returns the source ids of the records the sink accepted, in the order accepted.

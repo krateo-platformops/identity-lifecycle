@@ -38,6 +38,7 @@ func Wait(ctx context.Context, d time.Duration, beat func()) {
 // (2 seconds up to 5 minutes) and tries again from the stored position, so nothing is skipped. beat tells the health
 // check that the loop is alive; it is called at least every few seconds, also while waiting.
 func (r *RealmReader) Run(ctx context.Context, beat func()) {
+	r.Beat = beat
 	backoff := minBackoff
 	var lastBehind time.Time
 	for ctx.Err() == nil {

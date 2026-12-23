@@ -62,6 +62,8 @@ type RealmReader struct {
 	Now     func() time.Time
 	Log     *slog.Logger
 	Metrics *Metrics
+	// Beat, when set, is called after every page read and every batch stored, so that a long pass shows signs of life.
+	Beat func()
 
 	mu          sync.Mutex
 	caughtUpAt  time.Time
@@ -86,6 +88,12 @@ func (r *RealmReader) Lag() time.Duration {
 
 // PositionTime is the time (milliseconds) of the newest event dealt with, 0 before the first.
 func (r *RealmReader) PositionTime() int64 { return r.posTime.Load() }
+
+func (r *RealmReader) beat() {
+	if r.Beat != nil {
+		r.Beat()
+	}
+}
 
 func (r *RealmReader) markCaughtUp() {
 	r.mu.Lock()
@@ -149,6 +157,7 @@ func (r *RealmReader) Pass(ctx context.Context) (bool, error) {
 			r.Metrics.SourceFailure(r.Realm)
 			return false, fmt.Errorf("read the stored events: %w", err)
 		}
+		r.beat()
 		sort.SliceStable(page, func(i, j int) bool { return page[i].Time < page[j].Time })
 		if first && !announced {
 			announced = true
@@ -181,6 +190,7 @@ func (r *RealmReader) Pass(ctx context.Context) (bool, error) {
 			if err != nil {
 				return false, err
 			}
+			r.beat()
 			if n < k {
 				return false, nil
 			}
@@ -206,8 +216,10 @@ func (r *RealmReader) Pass(ctx context.Context) (bool, error) {
 		}
 	}
 	if first && len(committed) == 0 {
-		// Nothing stored: remember that the first start happened, so that this is not a backfill again.
-		pos.Time = now.UnixMilli()
+		// Nothing stored: remember that the first start happened, so that this is not a backfill again. What is stored is
+		// where the reading started, never this clock's now: a clock that is ahead would make the reader skip every event
+		// until the time it shows.
+		pos.Time = cursor
 		if err := r.Store.Save(ctx, r.Realm, pos); err != nil {
 			return false, fmt.Errorf("store the position: %w", err)
 		}
@@ -257,7 +269,10 @@ func (r *RealmReader) commit(ctx context.Context, mapper *Mapper, pos *Position,
 		for _, e := range batch[:done] {
 			committed[e.ID] = e.Time
 		}
-		pos.Time = max(pos.Time, last.Time)
+		// The position never goes past this clock: an event ahead of it that was given up has its id kept in the position
+		// (its time is at or after the floor), so it is not tried again, but it must not pull the position into the
+		// future, or the real events of the time in between would never be read.
+		pos.Time = max(pos.Time, min(last.Time, r.Now().UnixMilli()))
 		floor := pos.Time - r.Set.Overlap.Milliseconds()
 		ids := make([]Seen, 0, len(committed))
 		for id, t := range committed {
@@ -267,10 +282,12 @@ func (r *RealmReader) commit(ctx context.Context, mapper *Mapper, pos *Position,
 			}
 			ids = append(ids, Seen{ID: id, Time: t})
 		}
+		dropped := map[string]bool{}
 		if len(ids) > r.Set.MaxIDs {
 			sort.Slice(ids, func(i, j int) bool { return ids[i].Time > ids[j].Time })
 			for _, s := range ids[r.Set.MaxIDs:] {
 				delete(committed, s.ID)
+				dropped[s.ID] = true
 			}
 			ids = ids[:r.Set.MaxIDs]
 			r.logger().Warn("The overlap window holds more events than the position can keep: the oldest ids are dropped", "realm", r.Realm, "kept", r.Set.MaxIDs)
@@ -289,6 +306,14 @@ func (r *RealmReader) commit(ctx context.Context, mapper *Mapper, pos *Position,
 			return 0, fmt.Errorf("store the position: %w", err)
 		}
 		r.posTime.Store(pos.Time)
+		// The stored position now protects these events (the ones in its window by their ids, the older ones by being
+		// before where the next pass starts), so the sink need not remember them. An id the position could not keep
+		// stays remembered: that is what stops it being written twice.
+		for _, id := range queued {
+			if !dropped[id] {
+				r.Sink.Forget(r.Realm, id)
+			}
+		}
 		r.Metrics.Written(r.Realm, len(queued))
 	}
 	return done, failure

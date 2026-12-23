@@ -506,3 +506,69 @@ func TestTheReaderSaysItIsBehindOnlyAfterTheLimit(t *testing.T) {
 		t.Fatal("still behind after a pass reached the end")
 	}
 }
+
+// aheadOfTheClock makes the sink refuse, as the library does, an event more than five minutes after the harness clock.
+func aheadOfTheClock(h *harness) {
+	h.sink.emitErr = func(e audit.Event) error {
+		if e.Time.After(h.clock.now().Add(5 * time.Minute)) {
+			return audit.ErrTimeInFuture
+		}
+		return nil
+	}
+}
+
+func TestAGivenUpEventAheadOfTheClockDoesNotPullThePositionIntoTheFuture(t *testing.T) {
+	h := newHarness(t)
+	aheadOfTheClock(h)
+	base := h.clock.now().Sub(epoch)
+	h.src.add(ev(1, base-time.Minute))
+	h.src.add(ev(2, base+24*time.Hour)) // a day ahead of this clock
+	mustPass(t, h.r)
+	h.clock.advance(61 * time.Minute)
+	if !mustPass(t, h.r) {
+		t.Fatal("the event ahead of the clock is given up and the pass reaches the end")
+	}
+	if pos, _ := h.store.Get("example"); pos.Time > h.clock.now().UnixMilli() {
+		t.Fatalf("the position (%d) is ahead of the clock (%d)", pos.Time, h.clock.now().UnixMilli())
+	}
+	// A normal event now: it must be written, and the given-up one is not tried again.
+	h.src.add(ev(3, h.clock.now().Sub(epoch)-time.Second))
+	mustPass(t, h.r)
+	mustPass(t, h.r)
+	if got := h.sink.ids("example"); fmt.Sprint(got) != "[e00001 e00003]" {
+		t.Fatalf("got %v", got)
+	}
+	if n := strings.Count(h.logs.String(), "time_in_future"); n != 1 {
+		t.Fatalf("the refused event was dealt with %d times, want exactly once", n)
+	}
+}
+
+func TestAFirstStartWithAClockAheadDoesNotSkipTheEventsOfTheRealTime(t *testing.T) {
+	h := newHarness(t)
+	real := h.clock.now()
+	h.clock.advance(24 * time.Hour) // the clock is a day ahead at the first start
+	mustPass(t, h.r)
+	h.clock.advance(-24 * time.Hour) // and is corrected
+	h.src.add(ev(1, real.Sub(epoch)-30*time.Second))
+	mustPass(t, h.r)
+	if got := h.sink.ids("example"); fmt.Sprint(got) != "[e00001]" {
+		t.Fatalf("an event of the real time was skipped: %v", got)
+	}
+}
+
+func TestALongPassShowsSignsOfLifeAfterEveryPageAndEveryBatch(t *testing.T) {
+	h := newHarness(t)
+	for i := 0; i < 20; i++ {
+		h.src.add(ev(i, time.Duration(i)*time.Second))
+	}
+	beats := 0
+	h.r.Beat = func() { beats++ }
+	mustPass(t, h.r)
+	batches := len(h.sink.batches)
+	if batches < 3 {
+		t.Fatalf("the test needs several batches, got %d", batches)
+	}
+	if beats < batches {
+		t.Fatalf("%d beats for %d batches", beats, batches)
+	}
+}

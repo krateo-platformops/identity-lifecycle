@@ -83,7 +83,7 @@ func TestAnErrorNeverRepeatsTheValueItWasGiven(t *testing.T) {
 }
 
 func TestOnlyALoopThatHoldsTheLeaseCanBeStuck(t *testing.T) {
-	h := &Health{}
+	h := &Health{readers: []*RealmReader{{Realm: "one"}, {Realm: "two"}}}
 	if !h.Alive() {
 		t.Fatal("a process waiting for the lease is alive")
 	}
@@ -91,19 +91,24 @@ func TestOnlyALoopThatHoldsTheLeaseCanBeStuck(t *testing.T) {
 	if !h.Alive() {
 		t.Fatal("a loop that just started is alive")
 	}
+	old := time.Now().Add(-stuckAfter - time.Minute)
 	h.mu.Lock()
-	h.beat = time.Now().Add(-stuckAfter - time.Minute)
+	h.started = old
 	h.mu.Unlock()
 	if h.Alive() {
-		t.Fatal("a loop silent for a quarter of an hour is stuck")
+		t.Fatal("loops silent for a quarter of an hour are stuck")
 	}
-	h.Beat()
+	h.Beat("one")
+	if h.Alive() {
+		t.Fatal("a stuck realm is hidden behind a healthy one")
+	}
+	h.Beat("two")
 	if !h.Alive() {
-		t.Fatal("a beat makes it alive")
+		t.Fatal("a beat of every realm makes it alive")
 	}
 	h.SetLeading(false)
 	h.mu.Lock()
-	h.beat = time.Time{}
+	h.started, h.beats = time.Time{}, nil
 	h.mu.Unlock()
 	if !h.Alive() {
 		t.Fatal("having lost the lease is not a stuck loop: the process stops by itself")

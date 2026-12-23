@@ -29,6 +29,22 @@ type Acks struct {
 	mu  sync.Mutex
 	m   map[string]time.Time
 	now func() time.Time
+	// swept is when the expired entries were last removed.
+	swept time.Time
+}
+
+// ackSweepEvery is how often Mark removes the entries older than ackTTL: a sweep walks the whole map, so doing it for
+// every record would make a long backlog quadratic.
+const ackSweepEvery = time.Minute
+
+// Len is how many acknowledgements are held.
+func (a *Acks) Len() int {
+	if a == nil {
+		return 0
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return len(a.m)
 }
 
 // NewAcks returns an empty set of acknowledgements.
@@ -56,9 +72,12 @@ func (a *Acks) Mark(key string) {
 	defer a.mu.Unlock()
 	now := a.now()
 	a.m[key] = now
-	for k, t := range a.m {
-		if now.Sub(t) > ackTTL {
-			delete(a.m, k)
+	if now.Sub(a.swept) >= ackSweepEvery {
+		a.swept = now
+		for k, t := range a.m {
+			if now.Sub(t) > ackTTL {
+				delete(a.m, k)
+			}
 		}
 	}
 }

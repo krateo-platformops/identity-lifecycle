@@ -41,14 +41,18 @@ const stuckAfter = 15 * time.Minute
 type Health struct {
 	mu      sync.Mutex
 	leading bool
-	beat    time.Time
+	started time.Time
+	beats   map[string]time.Time
 	readers []*RealmReader
 }
 
-// Beat records a sign of life.
-func (h *Health) Beat() {
+// Beat records a sign of life of one realm's loop.
+func (h *Health) Beat(realm string) {
 	h.mu.Lock()
-	h.beat = time.Now()
+	if h.beats == nil {
+		h.beats = map[string]time.Time{}
+	}
+	h.beats[realm] = time.Now()
 	h.mu.Unlock()
 }
 
@@ -56,16 +60,29 @@ func (h *Health) Beat() {
 func (h *Health) SetLeading(v bool) {
 	h.mu.Lock()
 	h.leading = v
-	h.beat = time.Now()
+	h.started = time.Now()
 	h.mu.Unlock()
 }
 
-// Alive is false only for a process that holds the lease and whose loop has not moved for stuckAfter. Being behind
-// is not a reason to be killed: the pod is waiting for something, and a restart would not help.
+// Alive is false only for a process that holds the lease and in which the loop of some realm has not moved for
+// stuckAfter: one stuck realm is not hidden by a healthy one. Being behind is not a reason to be killed: the pod is
+// waiting for something, and a restart would not help.
 func (h *Health) Alive() bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return !h.leading || time.Since(h.beat) < stuckAfter
+	if !h.leading {
+		return true
+	}
+	for _, r := range h.readers {
+		last, ok := h.beats[r.Realm]
+		if !ok || last.Before(h.started) {
+			last = h.started
+		}
+		if time.Since(last) >= stuckAfter {
+			return false
+		}
+	}
+	return true
 }
 
 type realmStatus struct {
@@ -199,7 +216,7 @@ func Main(_ []string, build string) int {
 				var wg sync.WaitGroup
 				for _, r := range health.readers {
 					wg.Add(1)
-					go func() { defer wg.Done(); r.Run(lctx, health.Beat) }()
+					go func() { defer wg.Done(); r.Run(lctx, func() { health.Beat(r.Realm) }) }()
 				}
 				wg.Wait()
 			},
