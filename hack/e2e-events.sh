@@ -408,6 +408,13 @@ read -r K R <<<"$(settle 90)"
 expect "$R" "$K" "after the browser sign-ins: distinct ids in the records ($R) equal Keycloak's ($K)"
 echo "INFO  Keycloak's stored events per type: $(A "$KC/admin/realms/$REALM/events?max=100000" | jq -r 'group_by(.type) | map("\(.[0].type)=\(length)") | join(" ")')"
 
+# Size of what was sent: each record (the log record as the collector's file holds it, OTLP/JSON, without the batch's resource and scope), in bytes, per action.
+echo "INFO  bytes per record as OTLP/JSON (median / largest / count), per action: $(raw | jq -s -r '
+  [.[] | .resourceLogs[]? | .scopeLogs[]? | .logRecords[]?
+   | {a: ((.attributes // []) | map(select(.key == "krateo.action")) | .[0].value.stringValue // "?"), n: (tojson | utf8bytelength)}]
+  | group_by(.a) | map(. as $g | ($g | map(.n) | sort) as $n | "\($g[0].a)=\($n[($n | length) / 2 | floor]) / \($n | max) / \($n | length)") | join("; ")')"
+echo "INFO  records in the collector's file per batch line: $(raw | jq -s -r '[.[] | [.resourceLogs[]? | .scopeLogs[]? | .logRecords[]?] | length] | "lines=\(length) median=\(sort | .[length / 2 | floor]) largest=\(max)"')"
+
 step "11. PRIVACY and the log"
 RAWALL=$(raw)
 for v in "$WRONGPW" "$UPW" "$CS" "PLANTED-REDIRECT" "$NOBODY" "$(typed ada).E2E" "$(typed bob).E2E" "$(typed cyd).E2E" "@example.com"; do
