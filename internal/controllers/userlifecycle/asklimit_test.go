@@ -172,3 +172,25 @@ func TestNothingIsLimitedWithTheEndOfAccessOff(t *testing.T) {
 		t.Fatalf("%d questions for 50 people asked three times each", len(names.asked))
 	}
 }
+
+// A person whose question could not be asked is looked at again soon only while deactivated; once active, or forgotten, the normal
+// poll applies and nothing is kept.
+func TestALimitedPersonIsLookedAtSoonOnlyWhileDeactivated(t *testing.T) {
+	answers := newNameAnswers()
+	cr := windowPerson(1, time.Now())
+	cr.Spec.State = userlifecyclev1alpha1.StateDeactivated
+	answers.setLimited(cr.UID, true)
+	const poll = time.Minute
+	if got := limitedPoll(answers, cr, poll); got != limitedRetry {
+		t.Fatalf("deactivated and limited: %s", got)
+	}
+	cr.Spec.State = userlifecyclev1alpha1.StateActive
+	if got := limitedPoll(answers, cr, poll); got != poll {
+		t.Fatalf("active again: %s", got)
+	}
+	cr.Spec.State = userlifecyclev1alpha1.StateDeactivated
+	answers.forget(cr.UID)
+	if answers.wasLimited(cr.UID) || limitedPoll(answers, cr, poll) != poll {
+		t.Fatal("the flag is still there after forget")
+	}
+}

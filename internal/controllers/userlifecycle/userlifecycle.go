@@ -164,9 +164,7 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 			if next, ok := nextLook(deletions, mg.GetUID(), look, time.Now()); ok && next < poll {
 				poll = next
 			}
-			if answers.wasLimited(mg.GetUID()) && limitedRetry < poll {
-				poll = limitedRetry // its question could not be asked for want of room: the same people do not wait for ever
-			}
+			poll = limitedPoll(answers, mg, poll)
 			// The window of a sign-in that was in progress ends without anything else happening: the object comes back by itself.
 			if cr, ok := mg.(*userlifecyclev1alpha1.UserLifecycle); ok && cr.Spec.State == userlifecyclev1alpha1.StateDeactivated && windowOn(o.UserLifecycle) {
 				if end, ok := windowEnd(cr); ok {
@@ -522,6 +520,7 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 	// requeue (which kept the CR, and its finalizer, forever). Nothing is
 	// written or counted.
 	if meta.WasDeleted(cr) {
+		e.answers.forget(cr.UID)
 		e.log.Info("UserLifecycle removed, downstream grants left untouched", "username", cr.Spec.Username)
 		e.rec.Event(cr, plumbingevent.Normal(reasonLifecycleRemoved, actionDeactivateUser,
 			fmt.Sprintf("lifecycle tracking removed for user %q, downstream grants left untouched", cr.Spec.Username)))
@@ -529,6 +528,7 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 	}
 
 	if cr.Spec.State != userlifecyclev1alpha1.StateDeactivated {
+		e.answers.forget(cr.UID) // nothing is waiting for an answer for an active person
 		// Active (again): a later deactivation must log the sessions out anew.
 		wasDeactivated := cr.Status.Phase != "" && cr.Status.Phase != userlifecyclev1alpha1.PhaseActive
 		// The mark comes off before the names that find the person's namespaces leave the status: one that could not be taken
@@ -1143,6 +1143,7 @@ func (e *external) listGrantsOfPerson(ctx context.Context, cr *userlifecyclev1al
 			return grants{}, err
 		}
 		g.roleBindings, g.clusterRoleBindings = nil, nil
+		g.skipped = slices.DeleteFunc(g.skipped, func(s skippedMatch) bool { return s.kind == "RoleBinding" || s.kind == "ClusterRoleBinding" })
 		all.merge(g)
 	}
 	return all, nil
@@ -1415,4 +1416,12 @@ func skippedText(sk []skippedMatch) string {
 	sort.Strings(names)
 	return fmt.Sprintf("; %d object(s) skipped, not deleted: the %s label has the hashed form of this username but the %s annotation does not name it: %s",
 		len(sk), userlifecyclev1alpha1.UserLabel, userlifecyclev1alpha1.UsernameAnnotation, strings.Join(names, ", "))
+}
+
+// limitedPoll shortens the wait of a deactivated person whose mandatory question could not be asked for want of room; nobody else.
+func limitedPoll(answers *nameAnswers, mg resource.Managed, poll time.Duration) time.Duration {
+	if c, ok := mg.(*userlifecyclev1alpha1.UserLifecycle); ok && c.Spec.State == userlifecyclev1alpha1.StateDeactivated && answers.wasLimited(mg.GetUID()) && limitedRetry < poll {
+		return limitedRetry
+	}
+	return poll
 }

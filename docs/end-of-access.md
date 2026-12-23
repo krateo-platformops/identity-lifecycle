@@ -38,6 +38,8 @@ it is known) the person's names are asked again, an answer of authn counting for
 it. So a sign-in that was being processed at that moment is covered too: what it writes is found and deleted. The controller comes back
 by itself when the window ends.
 
+Authn is asked about one question a second for all people together. With many people leaving at once the end is reported a few minutes later; nobody is skipped.
+
 ## Settings
 
 | value | default | meaning |
@@ -90,7 +92,7 @@ administrator removes such a mark by hand as above.
 
 ### Usernames that authn shortens
 
-A username at the identity provider that authn shortens (capitals, dots) is found when exact names are on: authn then answers that the
+A username at the identity provider that authn shortens (a dot, for example) is found when exact names are on: authn then answers that the
 shortened name is held. When the shortened name is this person's, the spelled name is not a name of this person on the platform:
 bindings under it are not theirs and are never deleted. It stays the name at the identity provider, so identity resources under it are
 looked for and deleted (`status.identityResourceUsernames`). Any other answer leaves the person's names unclear, as before.

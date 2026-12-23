@@ -82,7 +82,7 @@ const (
 	askRate  = rate.Limit(1)
 	askBurst = 5
 	// limitedRetry is when a person whose mandatory question could not be asked is looked at again.
-	limitedRetry = 5 * time.Second
+	limitedRetry = 15 * time.Second
 )
 
 func newNameAnswers() *nameAnswers {
@@ -185,6 +185,7 @@ func (a *nameAnswers) forget(uid types.UID) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	delete(a.of, uid)
+	delete(a.limited, uid)
 }
 
 // askAuthn asks who holds the name, unless authn answered the same question within the hour.
