@@ -1,4 +1,4 @@
-# accessRequest.crm.hubspot.contactRemoval: archive (default, renders nothing new) or erase.
+# accessRequest.crm.hubspot.contactRemoval.afterRejection and .afterApproval: keep, archive (default, renders nothing new) or erase.
 suite: accessRequest crm.hubspot.contactRemoval
 templates:
 - templates/deployment.yaml
@@ -48,40 +48,83 @@ set:
   - name: OTEL_EXPORTER_OTLP_ENDPOINT
     value: http://otel:4318
 tests:
-- it: unset, the env var is not rendered (the render is that of an earlier release)
+- it: unset, no env var is rendered (the render is that of an earlier release)
   asserts:
   - notContains:
       path: spec.template.spec.containers[0].env
       content:
-        name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_CONTACT_REMOVAL
+        name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_CONTACT_REMOVAL_AFTER_REJECTION
       any: true
-- it: archive, the env var is not rendered
+  - notContains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_CONTACT_REMOVAL_AFTER_APPROVAL
+      any: true
+- it: archive for both, no env var is rendered
   set:
-    accessRequest.crm.hubspot.contactRemoval: archive
+    accessRequest.crm.hubspot.contactRemoval.afterRejection: archive
+    accessRequest.crm.hubspot.contactRemoval.afterApproval: archive
   asserts:
   - notContains:
       path: spec.template.spec.containers[0].env
       content:
-        name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_CONTACT_REMOVAL
+        name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_CONTACT_REMOVAL_AFTER_REJECTION
       any: true
-- it: erase, the env var carries it
+  - notContains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_CONTACT_REMOVAL_AFTER_APPROVAL
+      any: true
+- it: erase after a rejection only, one env var carries it
   set:
-    accessRequest.crm.hubspot.contactRemoval: erase
+    accessRequest.crm.hubspot.contactRemoval.afterRejection: erase
   asserts:
   - contains:
       path: spec.template.spec.containers[0].env
       content:
-        name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_CONTACT_REMOVAL
+        name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_CONTACT_REMOVAL_AFTER_REJECTION
         value: erase
+  - notContains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_CONTACT_REMOVAL_AFTER_APPROVAL
+      any: true
+- it: keep after an approval, erase after a rejection
+  set:
+    accessRequest.crm.hubspot.contactRemoval.afterRejection: erase
+    accessRequest.crm.hubspot.contactRemoval.afterApproval: keep
+  asserts:
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_CONTACT_REMOVAL_AFTER_REJECTION
+        value: erase
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_CONTACT_REMOVAL_AFTER_APPROVAL
+        value: keep
 - it: any other value is refused
   set:
-    accessRequest.crm.hubspot.contactRemoval: purge
+    accessRequest.crm.hubspot.contactRemoval.afterApproval: purge
   asserts:
   - failedTemplate:
-      errorPattern: contactRemoval
+      errorPattern: afterApproval
 - it: a long value is refused
   set:
-    accessRequest.crm.hubspot.contactRemoval: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    accessRequest.crm.hubspot.contactRemoval.afterRejection: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  asserts:
+  - failedTemplate:
+      errorPattern: afterRejection
+- it: the old single string is refused
+  set:
+    accessRequest.crm.hubspot.contactRemoval: erase
   asserts:
   - failedTemplate:
       errorPattern: contactRemoval
+- it: an unknown key is refused
+  set:
+    accessRequest.crm.hubspot.contactRemoval.afterExpiry: erase
+  asserts:
+  - failedTemplate:
+      errorPattern: afterExpiry

@@ -33,6 +33,9 @@ const copySettle = time.Minute
 
 const (
 	crmNone crmStep = iota
+	// crmLook is the question asked before the copy: does the CRM already hold a contact for the address? Its answer is stored
+	// before the copy is sent.
+	crmLook
 	crmCopy
 	crmOutcome
 )
@@ -51,6 +54,9 @@ func (e *external) crmNext(cr *accessrequestv1alpha1.AccessRequest) (crmStep, st
 		return crmNone, ""
 	}
 	if cr.Spec.Source == accessrequestv1alpha1.SourcePortal && st.CopiedAt == nil {
+		if st.ContactBeforeCopy == "" {
+			return crmLook, ""
+		}
 		return crmCopy, ""
 	}
 	var want string
@@ -129,7 +135,11 @@ func (e *external) crmWrite(ctx context.Context, cr *accessrequestv1alpha1.Acces
 		address string
 		what    string
 	)
+	var present bool
 	switch step {
+	case crmLook:
+		what = "contact look-up before the copy"
+		present, err = e.crm.ContactBeforeCopy(ctx, crmRequest(cr))
 	case crmCopy:
 		action, verb, address, what = auditActionCRMCopy, "post", e.crm.CopyAddress(), "request copy"
 		w, err = e.crm.CopyRequest(ctx, crmRequest(cr))
@@ -144,7 +154,9 @@ func (e *external) crmWrite(ctx context.Context, cr *accessrequestv1alpha1.Acces
 	default:
 		return false
 	}
-	e.emitCRM(ctx, cr, action, verb, address, idp.Write(w), err)
+	if step != crmLook { // the look-up is a read: nothing was written, so there is no write to record
+		e.emitCRM(ctx, cr, action, verb, address, idp.Write(w), err)
+	}
 
 	provider := e.crm.Name()
 	mutate := func(st *accessrequestv1alpha1.AccessRequestStatus) {
@@ -156,6 +168,17 @@ func (e *external) crmWrite(ctx context.Context, cr *accessrequestv1alpha1.Acces
 		if err != nil {
 			c.Failures++
 			c.NextAttemptAt = &metav1.Time{Time: now.Add(backoff(c.Failures))}
+			return
+		}
+		if step == crmLook {
+			// Written once: a copy that is repeated after an interruption keeps the first answer.
+			if c.ContactBeforeCopy == "" {
+				c.ContactBeforeCopy = accessrequestv1alpha1.CRMContactAbsent
+				if present {
+					c.ContactBeforeCopy = accessrequestv1alpha1.CRMContactPresent
+				}
+			}
+			c.Failures, c.NextAttemptAt = 0, nil
 			return
 		}
 		at := metav1.Time{Time: now}

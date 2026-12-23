@@ -70,6 +70,8 @@ type suite struct {
 	cfg                             hubspot.Config
 	gw                              *hubspot.Client
 	provArchive, provErase          crm.Provider
+	provMixed                       crm.Provider      // erase after a rejection, keep after an approval
+	before                          map[string]string // the answer to "did HubSpot hold the address before the copy", per address
 	existA, existE                  string
 	erasedEmail, erasedID           string
 }
@@ -203,13 +205,16 @@ func (s *suite) setup(ctx context.Context) error {
 		PortalID: strconv.FormatInt(s.acc.PortalID, 10), FormGUID: s.formExplicit, FormsBaseURL: s.forms, APIBaseURL: s.apiBase,
 		ProcessingConsentText: "I agree to the processing of my data.", NewsletterSubscriptionTypeID: s.typeID,
 		NewsletterConsentText: "Newsletter.", PageURI: "https://example.com/request-access", PageName: "Request access",
-		ContactRemoval: hubspot.RemovalArchive,
+		AfterRejection: hubspot.RemovalArchive, AfterApproval: hubspot.RemovalArchive,
 	}
 	s.gw = hubspot.New(s.cfg)
 	s.provArchive = hubspot.NewProviderOn(s.gw, s.cfg, s.tokenFile)
 	ecfg := s.cfg
-	ecfg.ContactRemoval = hubspot.RemovalErase
+	ecfg.AfterRejection, ecfg.AfterApproval = hubspot.RemovalErase, hubspot.RemovalErase
 	s.provErase = hubspot.NewProviderOn(hubspot.New(ecfg), ecfg, s.tokenFile)
+	mcfg := s.cfg
+	mcfg.AfterRejection, mcfg.AfterApproval = hubspot.RemovalErase, hubspot.RemovalKeep
+	s.provMixed = hubspot.NewProviderOn(hubspot.New(mcfg), mcfg, s.tokenFile)
 	return nil
 }
 
@@ -404,8 +409,91 @@ func (s *suite) scenarioHandArchived(ctx context.Context) {
 	res, err := s.cleanupOf(ctx, s.provErase, email, at)
 	s.rep.check(sec, "cleanup by address, no stored id", err == nil && res == crm.ResultNotFoundRecoverable, fmt.Sprintf("result %q, error %v", res, errOrNil(err)))
 	copied := at
-	res, err = s.provErase.Cleanup(ctx, crm.Request{Email: email}, crm.Origin{Portal: true, CopiedAt: &copied, ContactID: ct.ID})
+	res, err = s.provErase.Cleanup(ctx, crm.Request{Email: email}, crm.Origin{Decision: crm.DecisionRejected, ContactBeforeCopy: s.before[email], Portal: true, CopiedAt: &copied, ContactID: ct.ID})
 	s.rep.info(sec, "cleanup by the stored id", fmt.Sprintf("result %q, error %v (erased = HubSpot erases an archived contact by its id; an error = it does not, and the request would be held)", res, errOrNil(err)))
+}
+
+// scenarioDecisions: erase after a rejection and keep after an approval, for a new person, a person who was there before, and a person whose
+// earlier contact sits in the recycle bin (which HubSpot cannot find by address).
+func (s *suite) scenarioDecisions(ctx context.Context) {
+	const sec = "settings by decision"
+	// A new person: rejected is erased, approved is kept (cleared).
+	for _, d := range []struct{ decision, want string }{{crm.DecisionRejected, crm.ResultErased}, {crm.DecisionApproved, crm.ResultCleared}} {
+		name := "a new person, " + d.decision + " (erase after a rejection, keep after an approval)"
+		email, ct, at, ok := s.created(ctx, sec, name, s.provMixed, "mix"+d.decision, false)
+		if !ok {
+			continue
+		}
+		s.rep.check(sec, name+": asked before the copy", s.before[email] == crm.ContactAbsent, fmt.Sprintf("answer stored before the copy: %q", s.before[email]))
+		if err := s.outcomeOf(ctx, s.provMixed, email, "mix"+d.decision); err != nil {
+			s.rep.fail(sec, name+": outcome", err.Error())
+		}
+		res, err := s.cleanupAs(ctx, s.provMixed, email, at, d.decision)
+		after, _ := s.found(ctx, email)
+		s.rep.check(sec, name+": result", err == nil && res == d.want, fmt.Sprintf("result %q (want %q), error %v", res, d.want, errOrNil(err)))
+		if d.want == crm.ResultCleared {
+			props, _ := s.contactProps(ctx, ct.ID, hubspot.PropertyAccess, hubspot.PropertyUsername)
+			s.rep.check(sec, name+": the contact is there and our properties are empty", after != nil && props[hubspot.PropertyAccess] == "" && props[hubspot.PropertyUsername] == "", fmt.Sprintf("contact still there: %v", after != nil))
+		} else {
+			s.erasedID = ct.ID
+		}
+	}
+	// A person who was there before: kept, whatever the createdate says, because the answer stored before the copy is "present".
+	email := s.newEmail("mixpre")
+	if err := s.createContact(ctx, email); err != nil {
+		s.rep.fail(sec, "a person there before: set-up", err.Error())
+	} else if s.waitContact(ctx, email, 60*time.Second) == nil {
+		s.rep.fail(sec, "a person there before: set-up", "the contact is not found")
+	} else {
+		time.Sleep(3 * time.Second)
+		at, err := s.copyRequest(ctx, s.provMixed, email, "mixpre", false)
+		if err != nil {
+			s.rep.fail(sec, "a person there before: copy", err.Error())
+		} else {
+			s.rep.check(sec, "a person there before: asked before the copy", s.before[email] == crm.ContactPresent, fmt.Sprintf("answer stored before the copy: %q", s.before[email]))
+			time.Sleep(5 * time.Second)
+			res, err := s.cleanupAs(ctx, s.provMixed, email, at, crm.DecisionRejected)
+			again, _ := s.found(ctx, email)
+			s.rep.check(sec, "a person there before, rejected, erase: kept and cleared", err == nil && res == crm.ResultCleared && again != nil, fmt.Sprintf("result %q, contact still there: %v, error %v", res, again != nil, errOrNil(err)))
+		}
+	}
+	// A person whose earlier contact is in the recycle bin: HubSpot cannot find it by address, so the answer stored before the copy is "absent".
+	// What the form then does (a new contact, or the old one restored) is measured. If the old one comes back its createdate is old, and the
+	// date rule keeps it.
+	email = s.newEmail("mixbin")
+	if err := s.createContact(ctx, email); err != nil {
+		s.rep.fail(sec, "a person in the recycle bin: set-up", err.Error())
+		return
+	}
+	old := s.waitContact(ctx, email, 60*time.Second)
+	if old == nil {
+		s.rep.fail(sec, "a person in the recycle bin: set-up", "the contact is not found")
+		return
+	}
+	s.ids = append(s.ids, old.ID)
+	st, b, _ := s.admin.do(ctx, "DELETE", "/crm/v3/objects/contacts/"+old.ID, nil)
+	s.rep.info(sec, "a person in the recycle bin: archive by API", fmt.Sprintf("status %d %s", st, errText(b)))
+	time.Sleep(3 * time.Second)
+	at, err := s.copyRequest(ctx, s.provMixed, email, "mixbin", false)
+	if err != nil {
+		s.rep.fail(sec, "a person in the recycle bin: copy", err.Error())
+		return
+	}
+	s.rep.info(sec, "a person in the recycle bin: asked before the copy", fmt.Sprintf("answer stored before the copy: %q (HubSpot cannot find an archived contact by address)", s.before[email]))
+	ct := s.waitContact(ctx, email, 120*time.Second)
+	if ct == nil {
+		s.rep.info(sec, "a person in the recycle bin: the copy", "no contact appeared within 120 s")
+		return
+	}
+	restored := ct.ID == old.ID
+	s.rep.info(sec, "a person in the recycle bin: what the form did", fmt.Sprintf("the old contact came back: %v; createdate minus the copy time: %s", restored, ct.CreatedAt.Sub(at).Round(time.Second)))
+	time.Sleep(5 * time.Second)
+	res, err := s.cleanupAs(ctx, s.provMixed, email, at, crm.DecisionRejected)
+	want := crm.ResultErased
+	if restored {
+		want = crm.ResultCleared // its createdate is old: the date rule keeps it
+	}
+	s.rep.check(sec, "a person in the recycle bin: the cleanup", err == nil && res == want, fmt.Sprintf("result %q (want %q for this case), error %v", res, want, errOrNil(err)))
 }
 
 func (s *suite) scenarioExisting(ctx context.Context) {

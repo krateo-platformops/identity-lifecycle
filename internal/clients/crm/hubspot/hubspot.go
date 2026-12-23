@@ -42,8 +42,11 @@ const (
 // contactsObjectType is the Forms API objectTypeId of a contact field.
 const contactsObjectType = "0-1"
 
-// The values of Config.ContactRemoval.
+// The values of Config.AfterRejection and Config.AfterApproval.
 const (
+	// RemovalKeep leaves the contact: only the properties the controller wrote are cleared.
+	RemovalKeep = "keep"
+
 	// RemovalArchive archives the contacts the copy created (HubSpot's recycle bin, restorable for
 	// 90 days). The default.
 	RemovalArchive = "archive"
@@ -76,9 +79,9 @@ type Config struct {
 	// cleanup that keeps the contact clears it too; empty sends and clears nothing extra.
 	FormUsernameProperty string
 
-	// ContactRemoval is what a cleanup does to a contact this request's copy created: RemovalArchive
-	// (also when empty) or RemovalErase. A contact the cleanup keeps is never touched by either.
-	ContactRemoval string
+	// AfterRejection and AfterApproval are what a cleanup does to a contact this request's copy created, by the request's settled decision:
+	// RemovalKeep, RemovalArchive (also when empty) or RemovalErase. A contact the cleanup keeps is never touched by archive or erase.
+	AfterRejection, AfterApproval string
 
 	// PageURI and PageName are the submission's context: the request page.
 	PageURI  string

@@ -314,6 +314,15 @@ spec:
                     description: 'Access: the access value the CRM last accepted (approved,
                       rejected or active).'
                     type: string
+                  contactBeforeCopy:
+                    description: 'ContactBeforeCopy: whether the CRM already held a
+                      contact for the address just before the copy was sent (present or
+                      absent). Stored before the copy, written once and never replaced.
+                      Only absent lets a permanent removal happen.'
+                    enum:
+                    - absent
+                    - present
+                    type: string
                   copiedAt:
                     description: 'CopiedAt: when the CRM accepted the copy of the
                       request (source portal).'

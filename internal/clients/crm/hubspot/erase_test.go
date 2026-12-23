@@ -20,9 +20,9 @@ import (
 func TestProviderCleanupContactRemoval(t *testing.T) {
 	copied := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	after, before := &Contact{ID: "42", CreatedAt: copied.Add(time.Second)}, &Contact{ID: "42", CreatedAt: copied.Add(-time.Hour)}
-	portal := crm.Origin{Portal: true, CopiedAt: &copied}
+	portal := crm.Origin{Decision: crm.DecisionRejected, ContactBeforeCopy: crm.ContactAbsent, Portal: true, CopiedAt: &copied}
 	cfg := func(removal string, subType int64) Config {
-		return Config{ContactRemoval: removal, NewsletterSubscriptionTypeID: subType}
+		return Config{AfterRejection: removal, AfterApproval: removal, NewsletterSubscriptionTypeID: subType}
 	}
 	for _, c := range []struct {
 		name       string
@@ -38,8 +38,8 @@ func TestProviderCleanupContactRemoval(t *testing.T) {
 		{"erase: subscribed contact is kept", &fake{contact: after, subscribed: true}, cfg(RemovalErase, 7), portal, crm.ResultCleared, "find,subscribed,update"},
 		{"erase: contact that existed before is kept", &fake{contact: before}, cfg(RemovalErase, 7), portal, crm.ResultCleared, "find,update"},
 		{"erase: creation not shown is kept", &fake{contact: &Contact{ID: "42"}}, cfg(RemovalErase, 7), portal, crm.ResultCleared, "find,update"},
-		{"erase: the copy was never sent is kept", &fake{contact: after}, cfg(RemovalErase, 7), crm.Origin{Portal: true}, crm.ResultCleared, "find,update"},
-		{"erase: not a portal request is kept", &fake{contact: after}, cfg(RemovalErase, 7), crm.Origin{CopiedAt: &copied}, crm.ResultCleared, "find,update"},
+		{"erase: the copy was never sent is kept", &fake{contact: after}, cfg(RemovalErase, 7), crm.Origin{Decision: crm.DecisionRejected, ContactBeforeCopy: crm.ContactAbsent, Portal: true}, crm.ResultCleared, "find,update"},
+		{"erase: not a portal request is kept", &fake{contact: after}, cfg(RemovalErase, 7), crm.Origin{Decision: crm.DecisionRejected, ContactBeforeCopy: crm.ContactAbsent, CopiedAt: &copied}, crm.ResultCleared, "find,update"},
 		{"archive: created by the copy", &fake{contact: after}, cfg(RemovalArchive, 7), portal, crm.ResultArchived, "find,subscribed,archive"},
 		{"unset is archive", &fake{contact: after}, cfg("", 0), portal, crm.ResultArchived, "find,archive"},
 		{"an unknown value never erases", &fake{contact: after}, cfg("purge", 0), portal, crm.ResultArchived, "find,archive"},
@@ -63,8 +63,8 @@ func TestProviderCleanupContactRemoval(t *testing.T) {
 func TestProviderEraseFailsClosed(t *testing.T) {
 	copied := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	f := &fake{contact: &Contact{ID: "42", CreatedAt: copied.Add(time.Second)}, subErr: errors.New("hubspot: unexpected status 503")}
-	p := NewProviderOn(f, Config{ContactRemoval: RemovalErase, NewsletterSubscriptionTypeID: 7}, tokenFile(t, "tok"))
-	if res, err := p.Cleanup(context.Background(), crm.Request{}, crm.Origin{Portal: true, CopiedAt: &copied}); err == nil || res != "" || strings.Contains(strings.Join(f.calls, ","), "erase") {
+	p := NewProviderOn(f, Config{AfterRejection: RemovalErase, AfterApproval: RemovalErase, NewsletterSubscriptionTypeID: 7}, tokenFile(t, "tok"))
+	if res, err := p.Cleanup(context.Background(), crm.Request{}, crm.Origin{Decision: crm.DecisionRejected, ContactBeforeCopy: crm.ContactAbsent, Portal: true, CopiedAt: &copied}); err == nil || res != "" || strings.Contains(strings.Join(f.calls, ","), "erase") {
 		t.Fatalf("a failed subscription check must not erase: %q %v %v", res, err, f.calls)
 	}
 }
@@ -142,15 +142,106 @@ func TestFromEnvContactRemoval(t *testing.T) {
 	if _, missing := FromEnv(e); len(missing) != 0 {
 		t.Fatalf("unset is archive: %v", missing)
 	}
-	for _, v := range []string{"archive", "erase"} {
-		vals["P_CRM_HUBSPOT_CONTACT_REMOVAL"] = v
-		if p, missing := FromEnv(e); len(missing) != 0 || p.(*Provider).cfg.ContactRemoval != v {
-			t.Fatalf("%s: %v", v, missing)
+	for _, k := range []string{"CONTACT_REMOVAL_AFTER_REJECTION", "CONTACT_REMOVAL_AFTER_APPROVAL"} {
+		for _, v := range []string{"keep", "archive", "erase"} {
+			vals["P_CRM_HUBSPOT_"+k] = v
+			p, missing := FromEnv(e)
+			got := p.(*Provider).cfg.AfterRejection
+			if strings.HasSuffix(k, "APPROVAL") {
+				got = p.(*Provider).cfg.AfterApproval
+			}
+			if len(missing) != 0 || got != v {
+				t.Fatalf("%s=%s: %v %q", k, v, missing, got)
+			}
 		}
+		vals["P_CRM_HUBSPOT_"+k] = "purge"
+		if _, missing := FromEnv(e); len(missing) != 1 || !strings.Contains(missing[0], k) {
+			t.Fatalf("%s: an unknown value must be refused: %v", k, missing)
+		}
+		delete(vals, "P_CRM_HUBSPOT_"+k)
 	}
-	vals["P_CRM_HUBSPOT_CONTACT_REMOVAL"] = "purge"
-	if _, missing := FromEnv(e); len(missing) != 1 || !strings.Contains(missing[0], "CONTACT_REMOVAL") {
-		t.Fatalf("an unknown value must be refused: %v", missing)
+}
+
+// What is done follows the request's settled decision; no decision that can be read clearly keeps the contact, and so does a setting of keep.
+func TestRemovalByDecision(t *testing.T) {
+	copied := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	ours := &Contact{ID: "42", CreatedAt: copied.Add(time.Second)}
+	for _, c := range []struct {
+		name               string
+		afterRej, afterApp string
+		decision           string
+		want               string
+	}{
+		{"rejected follows afterRejection (erase)", RemovalErase, RemovalArchive, crm.DecisionRejected, crm.ResultErased},
+		{"approved follows afterApproval (archive)", RemovalErase, RemovalArchive, crm.DecisionApproved, crm.ResultArchived},
+		{"approved follows afterApproval (erase)", RemovalArchive, RemovalErase, crm.DecisionApproved, crm.ResultErased},
+		{"rejected, keep", RemovalKeep, RemovalErase, crm.DecisionRejected, crm.ResultCleared},
+		{"approved, keep", RemovalErase, RemovalKeep, crm.DecisionApproved, crm.ResultCleared},
+		{"no decision read clearly: keep, whatever the settings", RemovalErase, RemovalErase, "", crm.ResultCleared},
+		{"an unknown decision: keep", RemovalErase, RemovalErase, "pending", crm.ResultCleared},
+		{"unset settings are archive", "", "", crm.DecisionRejected, crm.ResultArchived},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := &fake{contact: ours}
+			p := NewProviderOn(f, Config{AfterRejection: c.afterRej, AfterApproval: c.afterApp}, tokenFile(t, "tok"))
+			o := crm.Origin{Decision: c.decision, ContactBeforeCopy: crm.ContactAbsent, Portal: true, CopiedAt: &copied}
+			if got, err := p.Cleanup(context.Background(), crm.Request{Email: "a@example.invalid"}, o); err != nil || got != c.want {
+				t.Fatalf("%q %v", got, err)
+			}
+		})
+	}
+}
+
+// The proof that the copy created the contact: erase needs the answer "absent" stored before the copy; archive refuses "present" and accepts a
+// copy sent before the answer was stored (the date rule alone, as before).
+func TestProofTheContactIsOurs(t *testing.T) {
+	copied := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	ahead := &Contact{ID: "42", CreatedAt: copied.Add(time.Second)} // what HubSpot's clock being ahead looks like for an old contact
+	for _, c := range []struct {
+		name, removal, before string
+		want                  string
+	}{
+		{"erase, absent", RemovalErase, crm.ContactAbsent, crm.ResultErased},
+		{"erase, present", RemovalErase, crm.ContactPresent, crm.ResultCleared},
+		{"erase, no answer", RemovalErase, "", crm.ResultCleared},
+		{"archive, absent", RemovalArchive, crm.ContactAbsent, crm.ResultArchived},
+		{"archive, present", RemovalArchive, crm.ContactPresent, crm.ResultCleared},
+		{"archive, no answer: the date rule", RemovalArchive, "", crm.ResultArchived},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := &fake{contact: ahead}
+			p := NewProviderOn(f, Config{AfterRejection: c.removal, AfterApproval: c.removal}, tokenFile(t, "tok"))
+			o := crm.Origin{Decision: crm.DecisionRejected, ContactBeforeCopy: c.before, Portal: true, CopiedAt: &copied}
+			if got, err := p.Cleanup(context.Background(), crm.Request{Email: "a@example.invalid"}, o); err != nil || got != c.want {
+				t.Fatalf("%q %v calls %v", got, err, f.calls)
+			}
+		})
+	}
+}
+
+// The look before the copy: a live contact for the address, found by the address; a failed look is an error (the copy is not sent).
+func TestContactBeforeCopy(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		f       *fake
+		want    bool
+		wantErr bool
+	}{
+		{"none", &fake{}, false, false},
+		{"one", &fake{contact: &Contact{ID: "42"}}, true, false},
+		{"fails", &fake{findErr: errors.New("hubspot: find contact: unexpected status 503")}, false, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			p := NewProviderOn(c.f, Config{}, tokenFile(t, "tok"))
+			got, err := p.ContactBeforeCopy(context.Background(), crm.Request{Email: "a@example.invalid"})
+			if got != c.want || (err != nil) != c.wantErr || c.f.ref.Email != "a@example.invalid" || c.f.ref.ID != "" {
+				t.Fatalf("%v %v by %+v", got, err, c.f.ref)
+			}
+		})
+	}
+	p := NewProviderOn(&fake{}, Config{}, "/nonexistent/token")
+	if _, err := p.ContactBeforeCopy(context.Background(), crm.Request{Email: "a@example.invalid"}); err == nil {
+		t.Fatal("no token: an error, so that the copy is not sent")
 	}
 }
 
@@ -173,8 +264,8 @@ func TestProviderCleanupOfAnArchivedContact(t *testing.T) {
 		{"archive: existed before", &fake{contact: before}, RemovalArchive, crm.ResultNotFoundRecoverable, "find"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			p := NewProviderOn(c.f, Config{ContactRemoval: c.removal, NewsletterSubscriptionTypeID: 7}, tokenFile(t, "tok"))
-			got, err := p.Cleanup(context.Background(), crm.Request{Email: "a@example.invalid"}, crm.Origin{Portal: true, CopiedAt: &copied, ContactID: "42"})
+			p := NewProviderOn(c.f, Config{AfterRejection: c.removal, AfterApproval: c.removal, NewsletterSubscriptionTypeID: 7}, tokenFile(t, "tok"))
+			got, err := p.Cleanup(context.Background(), crm.Request{Email: "a@example.invalid"}, crm.Origin{Decision: crm.DecisionRejected, ContactBeforeCopy: crm.ContactAbsent, Portal: true, CopiedAt: &copied, ContactID: "42"})
 			if err != nil || got != c.want || strings.Join(c.f.calls, ",") != c.wantCalls {
 				t.Fatalf("result %q err %v calls %v", got, err, c.f.calls)
 			}
@@ -188,13 +279,13 @@ func TestProviderCleanupOfAnArchivedContact(t *testing.T) {
 func TestProviderCleanupNotFoundByAddress(t *testing.T) {
 	copied := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	for removal, want := range map[string]string{RemovalArchive: crm.ResultNotFound, RemovalErase: crm.ResultNotFoundRecoverable} {
-		p := NewProviderOn(&fake{}, Config{ContactRemoval: removal}, tokenFile(t, "tok"))
-		if got, err := p.Cleanup(context.Background(), crm.Request{Email: "a@example.invalid"}, crm.Origin{Portal: true, CopiedAt: &copied}); err != nil || got != want {
+		p := NewProviderOn(&fake{}, Config{AfterRejection: removal, AfterApproval: removal}, tokenFile(t, "tok"))
+		if got, err := p.Cleanup(context.Background(), crm.Request{Email: "a@example.invalid"}, crm.Origin{Decision: crm.DecisionRejected, ContactBeforeCopy: crm.ContactAbsent, Portal: true, CopiedAt: &copied}); err != nil || got != want {
 			t.Fatalf("%s: %q %v", removal, got, err)
 		}
 		// with the stored id the contact is known to have existed: plain notfound
-		p = NewProviderOn(&fake{}, Config{ContactRemoval: removal}, tokenFile(t, "tok"))
-		if got, err := p.Cleanup(context.Background(), crm.Request{}, crm.Origin{Portal: true, CopiedAt: &copied, ContactID: "42"}); err != nil || got != crm.ResultNotFound {
+		p = NewProviderOn(&fake{}, Config{AfterRejection: removal, AfterApproval: removal}, tokenFile(t, "tok"))
+		if got, err := p.Cleanup(context.Background(), crm.Request{}, crm.Origin{Decision: crm.DecisionRejected, ContactBeforeCopy: crm.ContactAbsent, Portal: true, CopiedAt: &copied, ContactID: "42"}); err != nil || got != crm.ResultNotFound {
 			t.Fatalf("%s with an id: %q %v", removal, got, err)
 		}
 	}
@@ -206,8 +297,8 @@ func TestProviderCleanupStoresTheIDFirst(t *testing.T) {
 	f := &fake{contact: &Contact{ID: "42", CreatedAt: copied.Add(time.Second)}}
 	var order []string
 	f.onCall = func(k string) { order = append(order, k) }
-	p := NewProviderOn(f, Config{ContactRemoval: RemovalErase}, tokenFile(t, "tok"))
-	o := crm.Origin{Portal: true, CopiedAt: &copied, Found: func(_ context.Context, id string) error { order = append(order, "stored:"+id); return nil }}
+	p := NewProviderOn(f, Config{AfterRejection: RemovalErase, AfterApproval: RemovalErase}, tokenFile(t, "tok"))
+	o := crm.Origin{Decision: crm.DecisionRejected, ContactBeforeCopy: crm.ContactAbsent, Portal: true, CopiedAt: &copied, Found: func(_ context.Context, id string) error { order = append(order, "stored:"+id); return nil }}
 	if res, err := p.Cleanup(context.Background(), crm.Request{Email: "a@example.invalid"}, o); err != nil || res != crm.ResultErased {
 		t.Fatalf("%q %v", res, err)
 	}
@@ -219,7 +310,7 @@ func TestProviderCleanupStoresTheIDFirst(t *testing.T) {
 	if _, err := p.Cleanup(context.Background(), crm.Request{}, o); err == nil {
 		t.Fatal("a failed store must stop the cleanup")
 	}
-	p = NewProviderOn(f2, Config{ContactRemoval: RemovalErase}, tokenFile(t, "tok"))
+	p = NewProviderOn(f2, Config{AfterRejection: RemovalErase, AfterApproval: RemovalErase}, tokenFile(t, "tok"))
 	if _, err := p.Cleanup(context.Background(), crm.Request{}, o); err == nil || strings.Contains(strings.Join(f2.calls, ","), "erase") {
 		t.Fatalf("nothing may be changed when the id cannot be stored: %v", f2.calls)
 	}
@@ -265,8 +356,8 @@ func TestEraseAnsweredWith404(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := &fake{contact: c.contact, eraseStatus: http.StatusNotFound, vanishOnErase: c.vanish}
-			p := NewProviderOn(f, Config{ContactRemoval: RemovalErase}, tokenFile(t, "tok"))
-			res, err := p.Cleanup(context.Background(), crm.Request{Email: "a@example.invalid"}, crm.Origin{Portal: true, CopiedAt: &copied})
+			p := NewProviderOn(f, Config{AfterRejection: RemovalErase, AfterApproval: RemovalErase}, tokenFile(t, "tok"))
+			res, err := p.Cleanup(context.Background(), crm.Request{Email: "a@example.invalid"}, crm.Origin{Decision: crm.DecisionRejected, ContactBeforeCopy: crm.ContactAbsent, Portal: true, CopiedAt: &copied})
 			var act *crm.ActionError
 			if c.wantErased && (err != nil || res != crm.ResultErased) {
 				t.Fatalf("want erased: %q %v", res, err)

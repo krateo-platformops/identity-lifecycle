@@ -128,7 +128,7 @@ section "Retention of decided requests (data protection)".
 
 With the CRM copy on (`accessRequest.crm.enabled`, which requires retention), the retention sweep asks the provider to clean the
 copy up **before** it deletes the request, the request being the only link to it. HubSpot (the first provider): a contact the
-request's own copy created and that is not subscribed to the newsletter is archived (HubSpot's recycle bin, `crm.hubspot.contactRemoval: archive`, the default) or, with `contactRemoval: erase`, deleted permanently by object id (not restorable); any other contact
+request's own copy created (HubSpot held no contact for the address just before the copy, an answer the controller stores with the request before it sends the copy, `status.crm.contactBeforeCopy`; and the contact's creation date is not before the copy) and that is not subscribed to the newsletter is archived (HubSpot's recycle bin, `crm.hubspot.contactRemoval` `archive`, the default), deleted permanently by object id (`erase`, not restorable), or kept (`keep`), chosen by the request's decision (`afterRejection`, `afterApproval`); a decision that cannot be read clearly keeps the contact; any other contact
 is kept and its `krateo_demo_*` properties (and `crm.hubspot.formUsernameProperty`, when set) cleared; none found is done. The
 result is `status.crm.retentionResult` and the audit record `accessrequest.crm_cleanup`. The CRM unreachable keeps the request
 (`RetentionBlocked`, reason `CRMCleanupPending`) and retries on a doubling backoff. That cleanup is the retention's own and is not part of the ordinary deletion described above.

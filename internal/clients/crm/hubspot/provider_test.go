@@ -147,7 +147,7 @@ func TestProviderTokenUnreadableIsAnErrorBeforeTheWire(t *testing.T) {
 func TestProviderCleanup(t *testing.T) {
 	copied := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	after, before := &Contact{ID: "42", CreatedAt: copied.Add(time.Second)}, &Contact{ID: "42", CreatedAt: copied.Add(-time.Hour)}
-	portal := crm.Origin{Portal: true, CopiedAt: &copied}
+	portal := crm.Origin{Decision: crm.DecisionRejected, ContactBeforeCopy: crm.ContactAbsent, Portal: true, CopiedAt: &copied}
 	for _, c := range []struct {
 		name       string
 		f          *fake
@@ -162,8 +162,8 @@ func TestProviderCleanup(t *testing.T) {
 		{"created by the copy, no subscription type configured: archived, none asked", &fake{contact: after}, Config{}, portal, crm.ResultArchived, "find,archive", nil},
 		{"created by the copy, subscribed: kept and cleared", &fake{contact: after, subscribed: true}, Config{NewsletterSubscriptionTypeID: 7}, portal, crm.ResultCleared, "find,subscribed,update", ClearedProperties},
 		{"existed before: kept and cleared, subscription not asked", &fake{contact: before}, Config{NewsletterSubscriptionTypeID: 7}, portal, crm.ResultCleared, "find,update", ClearedProperties},
-		{"the copy was never sent: kept", &fake{contact: after}, Config{}, crm.Origin{Portal: true}, crm.ResultCleared, "find,update", ClearedProperties},
-		{"not a portal request: kept", &fake{contact: after}, Config{}, crm.Origin{CopiedAt: &copied}, crm.ResultCleared, "find,update", ClearedProperties},
+		{"the copy was never sent: kept", &fake{contact: after}, Config{}, crm.Origin{Decision: crm.DecisionRejected, ContactBeforeCopy: crm.ContactAbsent, Portal: true}, crm.ResultCleared, "find,update", ClearedProperties},
+		{"not a portal request: kept", &fake{contact: after}, Config{}, crm.Origin{Decision: crm.DecisionRejected, ContactBeforeCopy: crm.ContactAbsent, CopiedAt: &copied}, crm.ResultCleared, "find,update", ClearedProperties},
 		{"creation not shown: kept", &fake{contact: &Contact{ID: "42"}}, Config{}, portal, crm.ResultCleared, "find,update", ClearedProperties},
 		{"kept with the form's username property: it is cleared too", &fake{contact: before}, Config{FormUsernameProperty: "username"}, portal, crm.ResultCleared, "find,update", append(append([]string(nil), ClearedProperties...), "username")},
 		{"archived with the form's username property: no clearing write", &fake{contact: after}, Config{FormUsernameProperty: "username"}, portal, crm.ResultArchived, "find,archive", nil},
@@ -190,7 +190,7 @@ func TestProviderCleanupErrorsLeaveTheCopy(t *testing.T) {
 	copied := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	f := &fake{contact: &Contact{ID: "42", CreatedAt: copied.Add(time.Second)}, subErr: errors.New("hubspot: unexpected status 503")}
 	p := NewProviderOn(f, Config{NewsletterSubscriptionTypeID: 7}, tokenFile(t, "tok"))
-	if res, err := p.Cleanup(context.Background(), crm.Request{}, crm.Origin{Portal: true, CopiedAt: &copied}); err == nil || res != "" || strings.Contains(strings.Join(f.calls, ","), "archive") {
+	if res, err := p.Cleanup(context.Background(), crm.Request{}, crm.Origin{Decision: crm.DecisionRejected, ContactBeforeCopy: crm.ContactAbsent, Portal: true, CopiedAt: &copied}); err == nil || res != "" || strings.Contains(strings.Join(f.calls, ","), "archive") {
 		t.Fatalf("a failed subscription check must fail closed: %q %v %v", res, err, f.calls)
 	}
 	f = &fake{findErr: errors.New("hubspot: unexpected status 503")}

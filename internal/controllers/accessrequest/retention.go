@@ -663,8 +663,15 @@ func (r *retention) crmCleanup(ctx context.Context, cr *accessrequestv1alpha1.Ac
 		t := cr.Status.CRM.CopiedAt.Time
 		o.CopiedAt = &t
 	}
+	switch cr.Spec.Decision {
+	case accessrequestv1alpha1.DecisionApproved:
+		o.Decision = crm.DecisionApproved
+	case accessrequestv1alpha1.DecisionRejected:
+		o.Decision = crm.DecisionRejected
+	}
 	if cr.Status.CRM != nil {
 		o.ContactID = cr.Status.CRM.RetentionContactID
+		o.ContactBeforeCopy = cr.Status.CRM.ContactBeforeCopy
 	}
 	// The id of the contact is stored before the CRM is changed: a later attempt works by this number.
 	o.Found = func(ctx context.Context, id string) error {

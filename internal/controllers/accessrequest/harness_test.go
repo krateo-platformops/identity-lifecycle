@@ -65,11 +65,15 @@ type fakeHubSpot struct {
 	force  map[string]int
 	bodies map[string][]byte
 	paths  map[string]string
+	// lookPresent makes the look-up find a contact (it finds none by default).
+	lookPresent bool
 }
 
 const (
 	hsForm    = "form"
 	hsContact = "contact"
+	// hsLook is the look-up of the contact by its address, made before the copy is sent.
+	hsLook = "look"
 )
 
 func newFakeHubSpot(t *testing.T) *fakeHubSpot {
@@ -92,6 +96,12 @@ func (f *fakeHubSpot) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
+	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/crm/v3/objects/contacts/"):
+		kind = hsLook
+		if r.Header.Get("Authorization") != "Bearer "+hubspotToken {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
 	default:
 		f.t.Errorf("fake hubspot: unexpected %s %s", r.Method, r.URL)
 		w.WriteHeader(http.StatusNotFound)
@@ -105,8 +115,23 @@ func (f *fakeHubSpot) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(s)
 		return
 	}
+	if kind == hsLook {
+		if !f.lookPresent {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"42","properties":{"createdate":"2020-01-01T00:00:00.000Z"}}`))
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write([]byte(`{}`))
+}
+
+func (f *fakeHubSpot) SetLookPresent(v bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lookPresent = v
 }
 
 func (f *fakeHubSpot) Calls(kind string) int {

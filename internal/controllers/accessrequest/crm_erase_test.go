@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -55,7 +56,7 @@ func TestHubSpotCleanupErasesAContactOurFormCreated(t *testing.T) {
 	form := at0(2 * retentionWindow)
 	gw := &eraseGateway{fakeGateway: &fakeGateway{contact: &hubspot.Contact{ID: "42", CreatedAt: form.Add(time.Second)}}}
 	h := hsRetHarness(t, gw.fakeGateway, form, true)
-	h.ret.c.crm = hubspot.NewProviderOn(gw, hubspot.Config{NewsletterSubscriptionTypeID: 7, ContactRemoval: hubspot.RemovalErase}, tokenPath(t))
+	h.ret.c.crm = hubspot.NewProviderOn(gw, hubspot.Config{NewsletterSubscriptionTypeID: 7, AfterRejection: hubspot.RemovalErase, AfterApproval: hubspot.RemovalErase}, tokenPath(t))
 	h.sweep()
 	h.mustBeDeleted("old")
 	if got := gw.kinds(); got != "find,subscribed,erase" {
@@ -80,7 +81,7 @@ func TestHubSpotEraseKeepsSubscribersAndExistingContacts(t *testing.T) {
 	} {
 		eg := &eraseGateway{fakeGateway: gw}
 		h := hsRetHarness(t, gw, form, true)
-		h.ret.c.crm = hubspot.NewProviderOn(eg, hubspot.Config{NewsletterSubscriptionTypeID: 7, ContactRemoval: hubspot.RemovalErase}, tokenPath(t))
+		h.ret.c.crm = hubspot.NewProviderOn(eg, hubspot.Config{NewsletterSubscriptionTypeID: 7, AfterRejection: hubspot.RemovalErase, AfterApproval: hubspot.RemovalErase}, tokenPath(t))
 		h.sweep()
 		h.mustBeDeleted("old")
 		if strings.Contains(gw.kinds(), "erase") || !strings.Contains(gw.kinds(), "clear") {
@@ -97,7 +98,7 @@ func TestHubSpotEraseFailureKeepsTheRequest(t *testing.T) {
 	form := at0(2 * retentionWindow)
 	gw := &eraseGateway{fakeGateway: &fakeGateway{contact: &hubspot.Contact{ID: "42", CreatedAt: form.Add(time.Second)}}, err: errors.New("hubspot: erase contact: unexpected status 400")}
 	h := hsRetHarness(t, gw.fakeGateway, form, true)
-	h.ret.c.crm = hubspot.NewProviderOn(gw, hubspot.Config{NewsletterSubscriptionTypeID: 7, ContactRemoval: hubspot.RemovalErase}, tokenPath(t))
+	h.ret.c.crm = hubspot.NewProviderOn(gw, hubspot.Config{NewsletterSubscriptionTypeID: 7, AfterRejection: hubspot.RemovalErase, AfterApproval: hubspot.RemovalErase}, tokenPath(t))
 	h.sweep()
 	cr := h.mustExist("old")
 	if st := cr.Status.CRM; st == nil || st.RetentionDoneAt != nil || st.RetentionResult != "" || st.RetentionFailures != 1 {
@@ -111,7 +112,7 @@ func TestInterruptedEraseSaysRemovedEarlier(t *testing.T) {
 	form := at0(2 * retentionWindow)
 	gw := &eraseGateway{fakeGateway: &fakeGateway{}} // the contact is gone
 	h := hsRetHarness(t, gw.fakeGateway, form, true)
-	h.ret.c.crm = hubspot.NewProviderOn(gw, hubspot.Config{NewsletterSubscriptionTypeID: 7, ContactRemoval: hubspot.RemovalErase}, tokenPath(t))
+	h.ret.c.crm = hubspot.NewProviderOn(gw, hubspot.Config{NewsletterSubscriptionTypeID: 7, AfterRejection: hubspot.RemovalErase, AfterApproval: hubspot.RemovalErase}, tokenPath(t))
 	cr := h.mustExist("old")
 	acc := metav1.NewTime(h.now)
 	cr.Status.CRM.RetentionRequestID, cr.Status.CRM.RetentionIntentAt = "11111111-1111-4111-8111-111111111111", &acc
@@ -134,7 +135,7 @@ func TestEraseStoresTheContactIDBeforeTheCallAndKeepsItOnFailure(t *testing.T) {
 	form := at0(2 * retentionWindow)
 	gw := &eraseGateway{fakeGateway: &fakeGateway{contact: &hubspot.Contact{ID: "42", CreatedAt: form.Add(time.Second)}}, err: errors.New("hubspot: erase contact: unexpected status 503")}
 	h := hsRetHarness(t, gw.fakeGateway, form, true)
-	h.ret.c.crm = hubspot.NewProviderOn(gw, hubspot.Config{NewsletterSubscriptionTypeID: 7, ContactRemoval: hubspot.RemovalErase}, tokenPath(t))
+	h.ret.c.crm = hubspot.NewProviderOn(gw, hubspot.Config{NewsletterSubscriptionTypeID: 7, AfterRejection: hubspot.RemovalErase, AfterApproval: hubspot.RemovalErase}, tokenPath(t))
 	h.sweep()
 	cr := h.mustExist("old")
 	if cr.Status.CRM.RetentionContactID != "42" || cr.Status.CRM.RetentionDoneAt != nil {
@@ -159,7 +160,7 @@ func TestEraseNotFoundByAddressIsNotFoundRecoverable(t *testing.T) {
 	form := at0(2 * retentionWindow)
 	gw := &eraseGateway{fakeGateway: &fakeGateway{}}
 	h := hsRetHarness(t, gw.fakeGateway, form, true)
-	h.ret.c.crm = hubspot.NewProviderOn(gw, hubspot.Config{NewsletterSubscriptionTypeID: 7, ContactRemoval: hubspot.RemovalErase}, tokenPath(t))
+	h.ret.c.crm = hubspot.NewProviderOn(gw, hubspot.Config{NewsletterSubscriptionTypeID: 7, AfterRejection: hubspot.RemovalErase, AfterApproval: hubspot.RemovalErase}, tokenPath(t))
 	h.sweep()
 	h.mustBeDeleted("old")
 	res := h.sink.result(auditActionCRMCleanup)
@@ -198,7 +199,7 @@ func TestEraseRefusedWith404ForAnArchivedContactHoldsTheRequest(t *testing.T) {
 	form := at0(2 * retentionWindow)
 	gw := &eraseGateway{fakeGateway: &fakeGateway{contact: &hubspot.Contact{ID: "42", CreatedAt: form.Add(time.Second), Archived: true}}, status: 404}
 	h := hsRetHarness(t, gw.fakeGateway, form, true)
-	h.ret.c.crm = hubspot.NewProviderOn(gw, hubspot.Config{NewsletterSubscriptionTypeID: 7, ContactRemoval: hubspot.RemovalErase}, tokenPath(t))
+	h.ret.c.crm = hubspot.NewProviderOn(gw, hubspot.Config{NewsletterSubscriptionTypeID: 7, AfterRejection: hubspot.RemovalErase, AfterApproval: hubspot.RemovalErase}, tokenPath(t))
 	h.sweep()
 	cr := h.mustExist("old")
 	c := cr.GetCondition(accessrequestv1alpha1.TypeRetentionBlocked)

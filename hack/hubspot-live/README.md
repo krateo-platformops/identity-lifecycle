@@ -49,9 +49,13 @@ Set-up: the four contact properties the controller writes, three forms (legal co
 `none`, `legitimate_interest`), made by the API. Then, with the controller's real client:
 
 1. archive: a new person's copy, the outcome, the cleanup (archived), a second cleanup, an erase of the archived id;
-2. erase: the same with `contactRemoval: erase`; what HubSpot answers to a second erase and to an unknown id; a contact archived by hand
+2. erase: the same with `contactRemoval` `erase` for both decisions; what HubSpot answers to a second erase and to an unknown id; a contact archived by hand
    before the cleanup, found by address (not found) and by its stored id (the recycle bin);
 3. a contact that existed before: kept and its properties emptied, with both settings;
+3b. the two settings by decision (`afterRejection: erase`, `afterApproval: keep`): the question asked before the copy and its stored answer
+   (absent or present); a new person rejected (erased) and approved (kept, properties emptied); a person there before (kept); a person
+   whose earlier contact is in the recycle bin, which cannot be found by address, so the answer is absent: what the form does then (a new
+   contact, or the old one restored; if restored its createdate is old and the date rule keeps it) is measured in a row of its own;
 4. a newsletter subscriber: kept and cleared with both settings, then unsubscribed and removed;
 5. an erased person requesting again with the same address;
 6. a matrix of submissions (no `legalConsentOptions`; a newsletter answer alone; `legitimateInterest` alone and with a

@@ -341,6 +341,11 @@ type CRMStatus struct {
 	// +kubebuilder:validation:MaxLength=64
 	Provider string `json:"provider,omitempty"`
 
+	// ContactBeforeCopy: whether the CRM already held a contact for the address just before the copy was sent (present or
+	// absent). Stored before the copy, written once and never replaced. Only absent lets a permanent removal happen.
+	// +kubebuilder:validation:Enum=absent;present
+	ContactBeforeCopy string `json:"contactBeforeCopy,omitempty"`
+
 	// CopiedAt: when the CRM accepted the copy of the request (source portal).
 	CopiedAt *metav1.Time `json:"copiedAt,omitempty"`
 
@@ -393,10 +398,16 @@ type CRMStatus struct {
 	RetentionNextAttemptAt *metav1.Time `json:"retentionNextAttemptAt,omitempty"`
 }
 
+// The values of status.crm.contactBeforeCopy.
+const (
+	CRMContactAbsent  = "absent"
+	CRMContactPresent = "present"
+)
+
 // The results of the CRM retention cleanup (status.crm.retentionResult).
 const (
 	CRMCleanupArchived = "archived"
-	// CRMCleanupErased: the contact the copy created was deleted permanently (accessRequest.crm.hubspot.contactRemoval erase).
+	// CRMCleanupErased: the contact the copy created was deleted permanently (accessRequest.crm.hubspot.contactRemoval set to erase).
 	CRMCleanupErased   = "erased"
 	CRMCleanupCleared  = "cleared"
 	CRMCleanupNotFound = "notfound"

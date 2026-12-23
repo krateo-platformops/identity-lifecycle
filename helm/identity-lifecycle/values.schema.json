@@ -678,12 +678,28 @@
                   "pattern": "^([a-z][a-z0-9_]*)?$"
                 },
                 "contactRemoval": {
-                  "type": "string",
-                  "enum": [
-                    "archive",
-                    "erase"
-                  ],
-                  "maxLength": 16
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "afterRejection": {
+                      "type": "string",
+                      "enum": [
+                        "keep",
+                        "archive",
+                        "erase"
+                      ],
+                      "maxLength": 16
+                    },
+                    "afterApproval": {
+                      "type": "string",
+                      "enum": [
+                        "keep",
+                        "archive",
+                        "erase"
+                      ],
+                      "maxLength": 16
+                    }
+                  }
                 },
                 "pageUri": {
                   "type": "string",

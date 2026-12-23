@@ -64,8 +64,8 @@ func TestUnclearAnswerRemovesNothing(t *testing.T) {
 		for name, serr := range map[string]error{"unclear": unclearErr, "transport": errors.New("hubspot: read communication preferences: timeout")} {
 			t.Run(removal+" "+name, func(t *testing.T) {
 				f := &fake{contact: ours, subErr: serr}
-				p := NewProviderOn(f, Config{NewsletterSubscriptionTypeID: 7, ContactRemoval: removal}, tokenFile(t, "tok"))
-				res, err := p.Cleanup(context.Background(), crm.Request{Email: "a@example.invalid"}, crm.Origin{Portal: true, CopiedAt: &copied})
+				p := NewProviderOn(f, Config{NewsletterSubscriptionTypeID: 7, AfterRejection: removal, AfterApproval: removal}, tokenFile(t, "tok"))
+				res, err := p.Cleanup(context.Background(), crm.Request{Email: "a@example.invalid"}, crm.Origin{Decision: crm.DecisionRejected, ContactBeforeCopy: crm.ContactAbsent, Portal: true, CopiedAt: &copied})
 				if err == nil || res != "" || strings.Join(f.calls, ",") != "find,subscribed" {
 					t.Fatalf("result %q err %v calls %v", res, err, f.calls)
 				}

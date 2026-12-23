@@ -50,8 +50,26 @@ type Outcome struct {
 	DecidedAt *time.Time
 }
 
+// The decisions a cleanup is told of (Origin.Decision). A cleanup follows the request's settled decision; anything else is not read
+// as a decision.
+const (
+	DecisionApproved = "approved"
+	DecisionRejected = "rejected"
+)
+
+// The answers to "did the CRM hold a contact for the address before the copy was sent" (Origin.ContactBeforeCopy).
+const (
+	ContactAbsent  = "absent"
+	ContactPresent = "present"
+)
+
 // An Origin is what a cleanup needs to know of how the copy came about.
 type Origin struct {
+	// Decision is the request's settled decision (DecisionApproved or DecisionRejected); empty when it cannot be read clearly.
+	Decision string
+	// ContactBeforeCopy is what the CRM held just before the copy was sent, as stored then: ContactAbsent or ContactPresent; empty
+	// for a copy sent by a version that did not ask.
+	ContactBeforeCopy string
 	// Portal reports that the request came from the portal, so that the CRM's contact was created or
 	// merged by this controller's own copy.
 	Portal bool
@@ -106,6 +124,9 @@ type Provider interface {
 	Name() string
 	// CopyRequest copies a new request into the CRM. Done only on the CRM's acceptance.
 	CopyRequest(ctx context.Context, r Request) (Write, error)
+	// ContactBeforeCopy reports whether the CRM already holds a contact for the request's address. Asked before the copy is sent; an
+	// error means the copy is not sent yet.
+	ContactBeforeCopy(ctx context.Context, r Request) (present bool, err error)
 	// RecordOutcome brings the request's copy to the outcome. Done only on the CRM's acceptance.
 	RecordOutcome(ctx context.Context, r Request, o Outcome) (Write, error)
 	// Cleanup removes what the copy left in the CRM, once, when retention deletes the request, and

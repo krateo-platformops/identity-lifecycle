@@ -121,6 +121,7 @@ func run() int {
 			s.scenarioErase(ctx)
 			s.scenarioHandArchived(ctx)
 			s.scenarioExisting(ctx)
+			s.scenarioDecisions(ctx)
 			s.scenarioComeBack(ctx)
 		} else {
 			s.rep.fail("program", "subscriber check", "the controller's check did not report a subscribed contact as subscribed: the removal scenarios are skipped")
@@ -135,20 +136,39 @@ func run() int {
 	return code
 }
 
-// copyRequest sends the copy of a made-up request with the controller's own code, and returns the time the controller
-// takes before the call (Origin.CopiedAt).
+// copyRequest does what the controller does before and at the copy: asks whether HubSpot holds the address (and keeps the answer, as
+// the controller stores it with the request), then sends the copy of a made-up request with the controller's own code. It returns the
+// time the controller takes before the call (Origin.CopiedAt). A failed question means the copy is not sent.
 func (s *suite) copyRequest(ctx context.Context, p crm.Provider, email, label string, newsletter bool) (time.Time, error) {
-	at := time.Now()
-	_, err := p.CopyRequest(ctx, crm.Request{
+	r := crm.Request{
 		Email: email, FirstName: "Live", LastName: label, Company: "Example Co", Country: "IT",
 		Username: "live-" + label, UseCase: "live test", ConsentProcessing: true, ConsentNewsletter: newsletter,
-	})
+	}
+	present, err := p.ContactBeforeCopy(ctx, r)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if s.before == nil {
+		s.before = map[string]string{}
+	}
+	if _, kept := s.before[email]; !kept { // the first answer stands
+		s.before[email] = crm.ContactAbsent
+		if present {
+			s.before[email] = crm.ContactPresent
+		}
+	}
+	at := time.Now()
+	_, err = p.CopyRequest(ctx, r)
 	return at, err
 }
 
-// cleanupOf runs the controller's cleanup for the request.
+// cleanupOf runs the controller's cleanup for a rejected request; cleanupAs for the given decision.
 func (s *suite) cleanupOf(ctx context.Context, p crm.Provider, email string, copiedAt time.Time) (string, error) {
-	return p.Cleanup(ctx, crm.Request{Email: email}, crm.Origin{Portal: true, CopiedAt: &copiedAt})
+	return s.cleanupAs(ctx, p, email, copiedAt, crm.DecisionRejected)
+}
+
+func (s *suite) cleanupAs(ctx context.Context, p crm.Provider, email string, copiedAt time.Time, decision string) (string, error) {
+	return p.Cleanup(ctx, crm.Request{Email: email}, crm.Origin{Decision: decision, ContactBeforeCopy: s.before[email], Portal: true, CopiedAt: &copiedAt})
 }
 
 func (s *suite) outcomeOf(ctx context.Context, p crm.Provider, email, label string) error {

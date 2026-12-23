@@ -20,7 +20,7 @@ func TestHubSpotUnclearSubscriptionAnswerKeepsTheRequestAndTheContact(t *testing
 			form := at0(2 * retentionWindow)
 			gw := &fakeGateway{contact: &hubspot.Contact{ID: "42", CreatedAt: form.Add(time.Second)}, subErr: &crm.UnclearError{Reason: "the subscription type is not in the answer"}}
 			h := hsRetHarness(t, gw, form, true)
-			h.ret.c.crm = hubspot.NewProviderOn(&eraseGateway{fakeGateway: gw}, hubspot.Config{NewsletterSubscriptionTypeID: 7, ContactRemoval: removal}, tokenPath(t))
+			h.ret.c.crm = hubspot.NewProviderOn(&eraseGateway{fakeGateway: gw}, hubspot.Config{NewsletterSubscriptionTypeID: 7, AfterRejection: removal, AfterApproval: removal}, tokenPath(t))
 			h.sweep()
 			cr := h.mustExist("old")
 			if got := gw.kinds(); got != "find,subscribed" {

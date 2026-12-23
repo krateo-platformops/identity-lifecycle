@@ -89,10 +89,17 @@ func (g *fakeGateway) APIAddress() string { return "https://api.example.invalid"
 // form was submitted at formAt.
 func hsRetHarness(t *testing.T, gw *fakeGateway, formAt *time.Time, sinkConfirms bool, cfgs ...func(*hubspot.Config)) *retHarness {
 	t.Helper()
+	return hsRetHarnessFor(t, accessrequestv1alpha1.DecisionApproved, accessrequestv1alpha1.CRMContactAbsent, gw, formAt, sinkConfirms, cfgs...)
+}
+
+// hsRetHarnessFor is hsRetHarness for a request with the given decision, whose copy found the given answer (contactBeforeCopy; empty: a
+// copy sent by a version that did not ask).
+func hsRetHarnessFor(t *testing.T, decision, before string, gw *fakeGateway, formAt *time.Time, sinkConfirms bool, cfgs ...func(*hubspot.Config)) *retHarness {
+	t.Helper()
 	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
-	cr := decidedRequest("old", accessrequestv1alpha1.DecisionApproved, accessrequestv1alpha1.PhaseEmailQueued, 2*retentionWindow, now)
+	cr := decidedRequest("old", decision, accessrequestv1alpha1.PhaseEmailQueued, 2*retentionWindow, now)
 	if formAt != nil {
-		cr.Status.CRM = &accessrequestv1alpha1.CRMStatus{CopiedAt: &metav1.Time{Time: *formAt}}
+		cr.Status.CRM = &accessrequestv1alpha1.CRMStatus{CopiedAt: &metav1.Time{Time: *formAt}, ContactBeforeCopy: before}
 	}
 	h := newRetHarness(t, retentionWindow, sinkConfirms, cr)
 	tok := filepath.Join(t.TempDir(), "token")
