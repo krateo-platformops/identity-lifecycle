@@ -27,8 +27,10 @@ type sampleRecord struct {
 }
 
 type sampleFile struct {
-	Description string         `json:"description"`
-	Records     []sampleRecord `json:"records"`
+	Description string `json:"description"`
+	// NotYet says what the records do not hold yet.
+	NotYet  string         `json:"not_in_these_records_yet"`
+	Records []sampleRecord `json:"records"`
 }
 
 type sampleCase struct {
@@ -41,7 +43,7 @@ type sampleCase struct {
 func sampleCases() []sampleCase {
 	id := func(n string) string { return "00000000-0000-4000-8000-0000000000" + n }
 	login := UserEvent{
-		ID: id("01"), Time: at(10 * time.Hour), Type: "LOGIN", ClientID: "example-portal", UserID: "u-alice", IPAddress: "192.0.2.10",
+		ID: id("01"), Time: at(10 * time.Hour), Type: "LOGIN", ClientID: "example-portal", UserID: "u-alice", IPAddress: "192.0.2.10", SessionID: "example-session-1",
 		Details: map[string]string{"auth_method": "openid-connect", "auth_type": "code", "username": "TYPED.Alice", "redirect_uri": "https://app.example.com/cb?code=PLANTED-CODE"},
 	}
 	horizon := login
@@ -63,6 +65,16 @@ func sampleCases() []sampleCase {
 	}
 	job := login
 	job.ID, job.Time, job.ClientID, job.UserID = id("07"), at(13*time.Hour), "example-job", "u-svc"
+	again := login
+	again.ID, again.Time = id("16"), at(10*time.Hour+4*time.Minute) // the same person, application and session, a few minutes later
+	noSession := login
+	noSession.ID, noSession.Time, noSession.SessionID = id("17"), at(10*time.Hour+30*time.Minute), ""
+	exchangeFailed := UserEvent{
+		ID: id("18"), Time: at(16 * time.Hour), Type: "CODE_TO_TOKEN_ERROR", ClientID: "example-portal", UserID: "u-alice", IPAddress: "192.0.2.10", SessionID: "example-session-2", Error: "invalid_code",
+		Details: map[string]string{"grant_type": "authorization_code", "code_id": "PLANTED-CODE"},
+	}
+	afterFailure := login
+	afterFailure.ID, afterFailure.Time, afterFailure.SessionID = id("19"), at(16*time.Hour+2*time.Minute), "example-session-2"
 	account := func(n, typ string, d map[string]string) UserEvent {
 		return UserEvent{ID: id(n), Time: at(14 * time.Hour), Type: typ, ClientID: "account-console", UserID: "u-alice", IPAddress: "192.0.2.10", Details: d}
 	}
@@ -75,6 +87,10 @@ func sampleCases() []sampleCase {
 		{file: "06-signin-through-outside-provider-success", about: "A successful sign-in through an outside identity provider", event: broker},
 		{file: "07-signin-through-outside-provider-refused", about: "A refused first sign-in through an outside identity provider: the only event of that attempt", event: brokerFailed},
 		{file: "08-signin-service-account", about: "A sign-in of a service account (the client of a program): actor class service", event: job},
+		{file: "17-signin-same-session-again", about: "A second sign-in of the same person to the same application in the SAME session, a few minutes after the first (file 01): two event ids, one session id", event: again},
+		{file: "18-signin-without-session", about: "A sign-in whose event carries no session id", event: noSession},
+		{file: "19-code-exchange-failed", about: "The last step of a sign-in failed (CODE_TO_TOKEN_ERROR): kept, never hidden behind a success", event: exchangeFailed},
+		{file: "20-signin-after-failed-exchange", about: "Two minutes after file 19, a successful sign-in in the same session at the same application", event: afterFailure},
 		{file: "09-signout", about: "A sign-out", event: account("08", "LOGOUT", nil)},
 		{file: "10-credential-set", about: "A credential was set; only its kind is stated", event: account("09", "UPDATE_CREDENTIAL", map[string]string{"credential_type": "otp"})},
 		{file: "11-credential-removed", about: "A credential was removed; only its kind is stated", event: account("10", "REMOVE_CREDENTIAL", map[string]string{"credential_type": "webauthn"})},
@@ -114,7 +130,7 @@ func TestSamplesAreTheRecordsTheLibraryEmits(t *testing.T) {
 			if len(got.recs) != n {
 				t.Fatalf("%d records, want %d", len(got.recs), n)
 			}
-			file := sampleFile{Description: c.about}
+			file := sampleFile{Description: c.about, NotYet: "krateo.audit.identity_provider.session_sha256 (the hash of the provider's session id, which the fixture event carries) comes with audit library v0.32.0; the key appears when the library is raised"}
 			for i := range got.recs {
 				r := &got.recs[i]
 				rec := sampleRecord{

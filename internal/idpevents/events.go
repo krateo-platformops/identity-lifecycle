@@ -36,6 +36,9 @@ type UserEvent struct {
 	UserID string `json:"userId"`
 	// IPAddress is the exact address the provider saw.
 	IPAddress string `json:"ipAddress"`
+	// SessionID is the provider's id of the session the event belongs to, when it has one. It is carried so that the
+	// record's session hash is one line once the audit library has the key; it is never logged and never written as it is.
+	SessionID string `json:"sessionId,omitempty"`
 	// Error is the provider's code for why the event failed.
 	Error string `json:"error"`
 	// Details are the provider's free-form details. The mapping reads only the keys on its allow-list.
