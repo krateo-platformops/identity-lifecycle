@@ -232,7 +232,7 @@ func TestIdentityResourceGuard(t *testing.T) {
 	}
 	f := newFGFixture(t)
 	f.e.dyn = dynfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
-		map[schema.GroupVersionResource]string{identityGVR: "IdentityMappingList"},
+		map[schema.GroupVersionResource]string{identityGVR: "IdentityMappingList", gmGVR: "GroupMembershipList"},
 		mk("vouched", map[string]interface{}{userlifecyclev1alpha1.UsernameAnnotation: u}),
 		mk("bare", nil))
 	cr := newUserLifecycle(userlifecyclev1alpha1.StateDeactivated)

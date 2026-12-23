@@ -371,6 +371,8 @@ type grants struct {
 	roleBindings        []rbacv1.RoleBinding
 	clusterRoleBindings []rbacv1.ClusterRoleBinding
 	identities          []identityItem
+	// undecided: memberships found by account id that cannot be told to be the person's or somebody else's yet (see memberships_by_id.go).
+	undecided []string
 
 	// labelUnsafe: neither the username nor its bounded form is a valid label
 	// value, so nothing was selected by the identity.krateo.io/user label (see
@@ -409,6 +411,7 @@ func (g *grants) merge(o grants) {
 			g.identities = append(g.identities, x)
 		}
 	}
+	g.undecided = append(g.undecided, o.undecided...)
 	g.skipped = append(g.skipped, o.skipped...)
 	g.labelUnsafe = g.labelUnsafe || o.labelUnsafe
 }
@@ -503,7 +506,7 @@ func (e *external) warnStuck(cr *userlifecyclev1alpha1.UserLifecycle, g grants) 
 }
 
 func (g grants) count() int {
-	return len(g.roleBindings) + len(g.clusterRoleBindings) + len(g.identities)
+	return len(g.roleBindings) + len(g.clusterRoleBindings) + len(g.identities) + len(g.undecided)
 }
 
 func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler.ExternalObservation, error) {
@@ -1116,6 +1119,9 @@ func (e *external) listGrants(ctx context.Context, cr *userlifecyclev1alpha1.Use
 			return grants{}, err
 		}
 		all.merge(g)
+	}
+	if err := e.membershipsByID(ctx, cr, &all); err != nil {
+		return grants{}, err
 	}
 	return all, nil
 }

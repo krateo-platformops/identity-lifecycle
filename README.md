@@ -243,8 +243,9 @@ reported on it (`status.member` is set): until then the leave is held (the final
 says the leave waits for the KOG's first report on the object, nothing is recorded), because an
 object the KOG has not processed yet is removed at once without a leave reaching the identity
 provider. This applies to every `GroupMembership`, including the `<request>-join` ones an AccessRequest creates and the ones adopted from the join group. The controller never updates or patches the
-object (its `username`, `group` and `realm` are immutable there), and never sets
-`krateo.io/deletion-policy: orphan` on it (which would leave the membership in place).
+object (its `username`, `accountId`, `group` and `realm` are immutable there). Its one patch is the
+annotation `krateo.io/deletion-policy: orphan`, set only right before the delete of the object while another
+`GroupMembership` that is not being deleted declares the same membership (see "Two objects for one membership").
 
 > **AccessRequest joins go through a GroupMembership too.** On an approval the AccessRequest controller creates a
 > `GroupMembership` (named `<request>-join`, in the request's namespace, with NO ownerReference: deleting the request leaves the
@@ -349,9 +350,79 @@ needs the client's realm-management `view-users` and `query-groups`; `manage-use
 needed by this controller for memberships. `identityProvider.secretRefs` (below) is then only
 needed for bare-name groups.
 
+### Bound to an account id
+
+Memberships can be bound to an account id. Instead of `spec.username`, give `spec.accountId`: the id of the
+account at the identity provider. The person is found by this id, whatever the account is called, also after a
+rename; no lookup by name happens.
+
+```yaml
+spec:
+  accountId: 3f1c8a52-0a1e-4d3e-9a55-0d2f3c1b7e90
+  group: /org-a/dev
+  identityProvider:
+    realm: my-org
+```
+
+- Exactly one of `username` and `accountId` (a rule in the CRD says so). `spec.expectedUserId` is allowed only
+  with `username`, since an `accountId` already names the account. `accountId` is immutable, and none of
+  `username`, `accountId` and `expectedUserId` can be added to or removed from an existing membership.
+  A `GroupMembership` without `accountId` behaves exactly as before.
+- It is passed on to the `KeycloakUserGroupMembership` as `spec.accountId` (needs a keycloak-provider-kog whose
+  CRD has the field). With a provider that has not got it, the create is refused with an error that names
+  `spec.accountId` (checked with a dry run), never made by a name instead.
+- An id nobody has is like a user that does not exist yet: `WaitingForUser`, the reason says that no account has
+  that id, and it converges when the account exists.
+- `status.userId` is the id found; `status.username` (new) is what the account is called now, as the provider
+  reports it: for a membership by name it is `spec.username`, for one by id it follows a rename and is empty
+  until the provider has reported it (messages then name the account by its id and say that its name is not known
+  yet; the audit record leaves out `affected_user.name`, never a placeholder, and carries the id as
+  `affected_user.uid` from the join on). The `USERNAME` column shows it; `ACCOUNT-ID` shows with `-o wide`.
+  The `identity.krateo.io/user` label (what the leaver selects by) is set from that name once known and follows
+  a rename.
+- Nothing else here starts using it yet: the AccessRequest and AccountInvitation controllers keep `username` and
+  `expectedUserId`.
+
+### Two objects for one membership
+
+Deleting a `GroupMembership` does not take the person out of the group while **another** `GroupMembership` that
+is not being deleted declares the same membership (same realm, same group path, same person, compared by
+`status.userId`, so a membership by name and one by account id are the same person) and is a `Member`, in any
+namespace. The object goes, the membership stays, the Ready condition, an Event (`IdentityProviderGroupKept`) and
+the log say why, and **no** `membership.leave` audit record is written (the delete is counted in
+`krateo.audit.writes.excluded`, reason `already_applied`). When both are being deleted, or the other one is not
+yet a Member, is another person, group or realm, the person leaves as always.
+
+How: deleting the `KeycloakUserGroupMembership` is what makes the provider leave the group, and the provider
+honours `krateo.io/deletion-policy: orphan` on that delete. The controller sets that annotation on its own object
+immediately before the delete, and the decision is made again on every attempt from uncached reads, with the
+annotation brought to it (set when another object covers the membership, removed when none does). So a restart
+between the annotation and the delete, or a failed delete, never leaves an annotation that would make the last
+object keep the person in the group. Two objects deleted at the same moment cannot both stay: the one that reads
+the other as not deleted did so before that one's deletion timestamp existed, so the other reads it as deleted.
+If the answer cannot be told (a list that fails, the person's id not known yet) nothing is removed and nothing is
+released; the pass is retried and the condition says so. The right it needs is `patch` on that one kind.
+Only a deletion by the controller is covered: an object whose finalizer is removed by hand is garbage collected
+without the decision.
+
+### When the person leaves: memberships found by the account's id
+
+A UserLifecycle that is `Deactivated` finds a person's `GroupMembership`s by the label as before AND by the id of
+the account it is pinned to (`status.accountID`; nothing is asked of the identity provider or authn for this). It looks at the
+`groupmemberships` kind when `spec.identityResources` lists it (in that namespace, if one is named), or when the search
+is `everywhere`, and only for objects of the UserLifecycle's provider and realm. A declared id (`spec.accountId`, `spec.expectedUserId`) decides alone: the account's id is the person's, any
+other id is somebody else's and is never deleted, also when its label or username say otherwise. Without a declared id,
+`status.userId` is only an observation: equal, it is the person's; another id is somebody else's, unless the object
+is linked to the person (found by the label, or its username is one of the person's names) and the id was not observed
+later than five minutes after the account was disabled (`status.userIdObservedAt`): that one is undecided, nothing is
+deleted, `GrantsRemoved` says `MembershipUndecided` and names the object, and it settles at the provider's next report.
+An object that is linked to the person and whose realm cannot be told is undecided too; objects of other people are never. An
+object that names no id is found by the label only. Not covered: `KeycloakUserGroupMembership` objects declared directly
+without a `GroupMembership` are found only by their label, as before.
+
 ### Immutability
 
-`spec.username`, `spec.group` and `spec.identityProvider.realm` are immutable (CEL `self == oldSelf`
+`spec.username`, `spec.accountId`, `spec.group` and `spec.identityProvider.realm` are immutable (CEL `self == oldSelf`
 in the CRD), as `username` and `group` are on the KOG's kind: a change would join the new target
 and leave the old membership in place. To move a user, delete the `GroupMembership` and create
 another. `spec.group` was immutable before this release, so nothing that could be edited before
@@ -367,7 +438,7 @@ after the first login, and a group may be created by another component.
 
 | `status.phase`    | Ready                     | Meaning                                                  |
 | ----------------- | ------------------------- | -------------------------------------------------------- |
-| `WaitingForUser`  | False, `UserNotFound`     | no user with this username yet; retried every poll       |
+| `WaitingForUser`  | False, `UserNotFound`     | no user with this username (or no account with this `accountId`) yet; retried every poll |
 | `WaitingForUser`  | False, `UserIDMismatch`   | an account holds the username, but not `spec.expectedUserId`; nothing is joined |
 | `WaitingForGroup` | False, `GroupNotFound`    | no group with this path (or bare name) yet; retried every poll |
 | `Pending`         | False, `NotMember`        | the object is created, the KOG has not joined the user yet |

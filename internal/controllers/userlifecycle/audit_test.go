@@ -125,7 +125,7 @@ func newAuditFixture(t *testing.T, logger otellog.Logger, gw idp.Gateway, funcs 
 		},
 	}}
 	dyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
-		map[schema.GroupVersionResource]string{auditIdentityGVR: "IdentityMappingList"}, identity)
+		map[schema.GroupVersionResource]string{auditIdentityGVR: "IdentityMappingList", gmGVR: "GroupMembershipList"}, identity)
 
 	h := at.New(t, logger)
 	return &auditFixture{Harness: h, dyn: dyn, e: &external{

@@ -222,6 +222,9 @@ const (
 	ReasonMarkMissing    commonv1.ConditionReason = "MarkMissing"
 	ReasonLimited        commonv1.ConditionReason = "Limited"
 	ReasonNameNotMapped  commonv1.ConditionReason = "NameNotMapped"
+	// ReasonMembershipUndecided: a GroupMembership holds an observed account id that is not this person's and may be old
+	// (the account behind a name made again): it is neither deleted nor left, until the provider reports again.
+	ReasonMembershipUndecided commonv1.ConditionReason = "MembershipUndecided"
 )
 
 // Why a grant is listed in status.left.

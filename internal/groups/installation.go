@@ -106,7 +106,7 @@ func (d *Declared) HasMembership(group, username string) bool {
 		return true
 	}
 	for _, g := range d.gms {
-		if gmGroupIs(g, group) && strings.EqualFold(g.Spec.Username, username) {
+		if gmGroupIs(g, group) && strings.EqualFold(g.DeclaredUsername(), username) {
 			return true
 		}
 	}
@@ -120,7 +120,7 @@ func (d *Declared) MembershipBy(group, username string) []Object {
 	}
 	out := append([]Object(nil), d.memberships[group+"\x00"+strings.ToLower(username)]...)
 	for _, g := range d.gms {
-		if gmGroupIs(g, group) && strings.EqualFold(g.Spec.Username, username) {
+		if gmGroupIs(g, group) && strings.EqualFold(g.DeclaredUsername(), username) {
 			out = append(out, Object{Kind: groupmembershipv1alpha1.GroupMembershipKind, Namespace: g.Namespace, Name: g.Name})
 		}
 	}
@@ -383,7 +383,7 @@ func (c *Cluster) Memberships(ctx context.Context, group, username string) ([]Me
 	var out []MembershipObject
 	for i := range gms.Items {
 		g := &gms.Items[i]
-		if c.mineGM(g) && gmGroupIs(g, group) && strings.EqualFold(g.Spec.Username, username) && !helmOwned(g) {
+		if c.mineGM(g) && gmGroupIs(g, group) && strings.EqualFold(g.DeclaredUsername(), username) && !helmOwned(g) {
 			out = append(out, MembershipObject{Namespace: g.Namespace, Name: g.Name})
 		}
 	}

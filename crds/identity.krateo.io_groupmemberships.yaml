@@ -19,8 +19,12 @@ spec:
   scope: Namespaced
   versions:
   - additionalPrinterColumns:
-    - jsonPath: .spec.username
+    - jsonPath: .status.username
       name: USERNAME
+      type: string
+    - jsonPath: .spec.accountId
+      name: ACCOUNT-ID
+      priority: 1
       type: string
     - jsonPath: .spec.group
       name: GROUP
@@ -73,6 +77,22 @@ spec:
               A GroupMembershipSpec defines a membership of a user in a group of the
               identity provider (Keycloak).
             properties:
+              accountId:
+                description: |-
+                  AccountID: the id of the account at the identity provider. The person is
+                  found by this id, whatever the account is called, also after a rename;
+                  no lookup by name happens. An id nobody has is waited for like a user
+                  that does not exist yet (phase WaitingForUser). Exactly one of username
+                  and accountId. Passed on to the KeycloakUserGroupMembership, whose CRD
+                  must have spec.accountId (an older provider is reported as an error, the
+                  membership is never created by name instead). Immutable, and it can
+                  neither be added to nor removed from an existing membership.
+                maxLength: 255
+                minLength: 1
+                type: string
+                x-kubernetes-validations:
+                - message: accountId is immutable
+                  rule: self == oldSelf
               expectedUserId:
                 description: |-
                   ExpectedUserID: the identity-provider id of the account this membership is
@@ -169,6 +189,7 @@ spec:
                 description: |-
                   Username: the identity-provider username, matched exactly. The user
                   may not exist yet: the controller waits for it (phase WaitingForUser).
+                  Exactly one of username and accountId.
                 minLength: 1
                 type: string
                 x-kubernetes-validations:
@@ -177,7 +198,6 @@ spec:
             required:
             - group
             - identityProvider
-            - username
             type: object
             x-kubernetes-validations:
             - message: a group given by bare name needs identityProvider.baseURL,
@@ -185,9 +205,20 @@ spec:
                 group as a path (/parent/child) to omit them
               rule: self.group.startsWith('/') || (has(self.identityProvider.baseURL)
                 && has(self.identityProvider.clientID) && has(self.identityProvider.clientSecretRef))
+            - message: give exactly one of username and accountId
+              rule: has(self.username) != has(self.accountId)
+            - message: 'expectedUserId is allowed only together with username: an
+                accountId already names the account'
+              rule: '!has(self.expectedUserId) || has(self.username)'
             - message: expectedUserId can neither be added to nor removed from an
                 existing membership
               rule: has(self.expectedUserId) == has(oldSelf.expectedUserId)
+            - message: username can neither be added to nor removed from an existing
+                membership
+              rule: has(self.username) == has(oldSelf.username)
+            - message: accountId can neither be added to nor removed from an existing
+                membership
+              rule: has(self.accountId) == has(oldSelf.accountId)
           status:
             description: A GroupMembershipStatus represents the observed membership.
             properties:
@@ -244,8 +275,22 @@ spec:
                   WaitingForGroup, NotAdmitted).'
                 type: string
               userId:
-                description: 'UserID: the identity-provider id the username resolved
-                  to, if the user exists.'
+                description: |-
+                  UserID: the identity-provider id the username resolved to (or, with
+                  spec.accountId, the id found), if the user exists.
+                type: string
+              userIdObservedAt:
+                description: |-
+                  UserIDObservedAt: when this controller last read status.userId from the provider's object (refreshed at
+                  most every couple of minutes, and when the id changes). It says how fresh the id is: an id observed before an account
+                  was disabled may be the old one of a name that was made again.
+                format: date-time
+                type: string
+              username:
+                description: |-
+                  Username: what the account is called now, as the provider reports it. It
+                  is spec.username for a membership by name; for one by accountId it
+                  follows a rename, and is empty until the provider has reported it.
                 type: string
             type: object
         required:

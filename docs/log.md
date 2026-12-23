@@ -2,6 +2,16 @@
 
 ## Next release
 
+- UserLifecycle: when a person leaves, their GroupMemberships are also found by the id of the account (`spec.accountId`,
+  `spec.expectedUserId`, and `status.userId` as an observation), not only by the label; another account's objects are never
+  deleted, also with a matching label. New condition reason `MembershipUndecided`, new GroupMembership `status.userIdObservedAt`.
+- GroupMembership: memberships can be bound to an account id (`spec.accountId`, instead of `username`). The person is found by
+  the id, also after a rename. Exactly one of the two; passed on to the KeycloakUserGroupMembership, and a provider whose CRD
+  lacks the field is refused with an error, never joined by name. New `status.username` (what the account is called now,
+  empty until reported), new column. Deleting a GroupMembership no longer takes the person out of the group while another one,
+  not being deleted, declares the same membership and is a Member (the object goes, the membership stays, no leave record):
+  needs the right to `patch` the KeycloakUserGroupMembership, only for the `krateo.io/deletion-policy: orphan` annotation.
+  Existing objects stay valid as they are.
 - UserLifecycle: one person can have two usernames, the identity provider's and the platform's (authn makes `alicesmith` of
   `Alice.Smith`, and gives a name only to the first of two people it would fit). `spec.username` is the provider's. Where access
   requests are on, the controller asks authn whether the platform's name belongs to exactly this account, by issuer and id, and removes

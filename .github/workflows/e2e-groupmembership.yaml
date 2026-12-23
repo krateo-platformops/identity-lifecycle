@@ -8,14 +8,15 @@ name: e2e-groupmembership
 # upgraded to this tree while the membership is sampled once a second and the realm's admin events are counted.
 # No credentials: every Secret is generated per run, kept in the cluster and never printed.
 #
-# The KOG chart: the published keycloak-config-kog chart KOG_VERSION (oci://ghcr.io/krateo-blueprints/charts), the first
-# release with spec.expectedUserId on KeycloakUserGroupMembership (0.23.0 was the first to serve the kind); a workflow_dispatch input can try another published version.
+# The KOG chart: the keycloak-config-kog chart packaged from source at KOG_REF, a full commit SHA of its repository, the
+# first commit with spec.accountId on KeycloakUserGroupMembership. It becomes the published chart version once that is
+# released; the pin then moves to the version. A workflow_dispatch input can try another commit.
 on:
   workflow_dispatch:
     inputs:
-      kog_version:
-        description: Published keycloak-config-kog chart version
-        default: "0.29.0"
+      kog_ref:
+        description: Full commit SHA of the keycloak-config-kog repository to package the chart from
+        default: "88a5d075c844001bd7f6e2c2365cb7003f1469c3"
   pull_request:
     paths:
       - hack/e2e-groupmembership.sh
@@ -64,7 +65,7 @@ jobs:
             from: "0.11.0"
             min_pass: "40"
     env:
-      KOG_VERSION: ${{ inputs.kog_version || '0.29.0' }}
+      KOG_REF: ${{ inputs.kog_ref || '88a5d075c844001bd7f6e2c2365cb7003f1469c3' }}
       OASGEN_VERSION: "1.15.0"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -80,12 +81,16 @@ jobs:
         run: python3 -m pip install --quiet pyyaml
       - name: build the controller image from this tree
         run: docker build -t identity-lifecycle:e2e .
-      - name: pull the keycloak-config-kog chart
+      - name: check out the keycloak-config-kog repository at KOG_REF
         run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/kog"
-          helm pull oci://ghcr.io/krateo-blueprints/charts/keycloak-config-kog --version "$KOG_VERSION" --destination "$RUNNER_TEMP/kog"
-          mv "$RUNNER_TEMP/kog/keycloak-config-kog-$KOG_VERSION.tgz" "$RUNNER_TEMP/kog/kog.tgz"
+          [[ "$KOG_REF" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::kog_ref must be a full 40-character lowercase SHA"; exit 1; }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: krateo-blueprints/keycloak-provider-kog
+          ref: ${{ env.KOG_REF }}
+          path: kog-src
+      - name: package the keycloak-config-kog chart from source
+        run: hack/ci/kog-from-source.sh "$KOG_REF" kog-src "$RUNNER_TEMP/kog"
       - name: e2e
         env:
           OUT: ${{ runner.temp }}/out

@@ -472,6 +472,7 @@ type endState struct {
 	unmarked   []string   // the person's namespaces without the mark
 	deletable  []grantRef // still there, and the controller deletes them
 	shared     []grantRef // still there, and the controller leaves them
+	undecided  []string   // memberships found by account id that are not told apart yet
 	pending    bool       // the second look is not due yet
 	window     bool       // a sign-in that was already in progress may still finish
 	look       time.Duration
@@ -499,6 +500,9 @@ func decide(s endState) verdict {
 	case len(s.unmarked) > 0:
 		return no(userlifecyclev1alpha1.ReasonMarkMissing, fmt.Sprintf(
 			"namespace(s) %s of the person are not marked: bindings that policies make would come back", refsTextNames(s.unmarked)))
+	case len(s.undecided) > 0:
+		return no(userlifecyclev1alpha1.ReasonMembershipUndecided, fmt.Sprintf(
+			"%d GroupMembership(s) hold an account id that is not this person's and may be old, so nothing is deleted yet and the search is repeated: %s", len(s.undecided), undecidedText(s.undecided)))
 	case len(s.deletable) > 0:
 		return no(userlifecyclev1alpha1.ReasonWorking, fmt.Sprintf("%d grant(s) are still there and are being deleted: %s; the search is repeated at least %s after the last deletion",
 			len(s.deletable), refsText(s.deletable), s.look))
@@ -613,7 +617,7 @@ func (e *external) observeEnd(ctx context.Context, cr *userlifecyclev1alpha1.Use
 	}
 
 	v := decide(endState{names: names, username: cr.Spec.Username, hasIdP: cr.Spec.IdentityProvider != nil, markOn: e.markOn(), everyWhere: e.searchEverywhere(),
-		unmarked: unmarked, deletable: deletable, shared: shared, pending: pending, window: e.inWindow(cr), look: e.secondLook()})
+		unmarked: unmarked, undecided: found.undecided, deletable: deletable, shared: shared, pending: pending, window: e.inWindow(cr), look: e.secondLook()})
 	// The read from the API server is made when the condition becomes True (or the generation changed); afterwards the search in the cache
 	// is enough, and it sets the condition back to False when something appears.
 	if v.status == metav1.ConditionTrue && (prev.Status != metav1.ConditionTrue || cr.Status.GrantsRemovedObservedGeneration != cr.Generation) {

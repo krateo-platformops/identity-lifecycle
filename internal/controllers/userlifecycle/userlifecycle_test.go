@@ -102,7 +102,7 @@ func newFixture(t *testing.T, gw idp.Gateway) *external {
 	}
 
 	dyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
-		map[schema.GroupVersionResource]string{identityGVR: "IdentityMappingList"},
+		map[schema.GroupVersionResource]string{identityGVR: "IdentityMappingList", gmGVR: "GroupMembershipList"}, // a leaver that searches everywhere also lists the GroupMemberships (by id)
 		identity)
 
 	return &external{
