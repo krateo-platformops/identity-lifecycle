@@ -395,6 +395,8 @@ if [ -n "$S" ] && [ -n "$E" ]; then
   [ "$S" = "$SA" ] && pass "(b) the silent sign-in is in the same session as the first (the session id is per session, not per sign-in)" || echo "INFO  (b) the silent sign-in is in ANOTHER session than the first"
 else fail "(b) silent sign-in: no token sid or no stored LOGIN"; fi
 # Negative control: the token's sid against the stored LOGIN of ANOTHER session (another person) must be different.
+# (the batches never sign bob in to app-a with a right password, so he does it here, in a session of his own)
+browser_login bob app-a "$W/jar-bob" >/dev/null || true
 OTHER=$(last_login_session bob app-a)
 if [ -n "$OTHER" ] && [ -n "$SA" ]; then
   [ "$OTHER" != "$SA" ] && pass "negative control: the sid of one session and the LOGIN of another session are different" || fail "negative control: another session's LOGIN has the same session id, so 'equal' above proves nothing"
