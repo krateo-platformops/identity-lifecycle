@@ -10,6 +10,7 @@ on:
   pull_request:
     paths:
       - hack/e2e-smtp-tls.sh
+      - hack/oauth-mail.py
       - .github/workflows/e2e-smtp-tls.yaml
       - internal/**
       - apis/**

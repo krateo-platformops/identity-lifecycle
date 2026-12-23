@@ -15,7 +15,10 @@
 #   B. without the bundle (same server, same password) the send is REFUSED at the TLS stage: nothing reaches the inbox,
 #      the submission says the email failed at starttls;
 #   C. with the bundle and a host name the certificate does not carry, the send is REFUSED too;
-#   D. the password appears in no log, status or event.
+#   D. mode xoauth2, against a stand-in provider (hack/oauth-mail.py: a token endpoint over HTTPS and an SMTP server that takes
+#      only a token it issued): the email is DELIVERED, so the token request and the sign-in are what such a provider expects;
+#   E. xoauth2 with a scope the token endpoint refuses: no token, no sign-in, nothing delivered, and the submission says so;
+#   F. the password, the client secret and the tokens appear in no log, status or event.
 # Real providers' behaviour (their AUTH mechanisms, rate limits, token endpoints) is NOT proven here: only the protocol
 # and the verification against a private CA.
 set -uo pipefail
@@ -27,6 +30,7 @@ AUTHN_VERSION="${AUTHN_VERSION:-0.61.0}"                 # authn-crds: the mappi
 STUB_IMAGE="${STUB_IMAGE:-python:3.12-alpine}"
 MAILPIT_IMAGE="${MAILPIT_IMAGE:-axllent/mailpit:v1.28.0@sha256:c076638db1e15662150be4fb62b8a6e96ef6ba5bde90c838a0239225854830f7}"
 SMTP_HOST_OK=mailpit.mail.svc.cluster.local   # the name the certificate carries
+OAUTH_HOST=oauth-mail.mail.svc.cluster.local  # the stand-in OAuth2 provider: token endpoint and SMTP server
 SMTP_HOST_WRONG=mailpit.mail                  # resolves to the same server, but the certificate does not carry it
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -175,10 +179,14 @@ step "2. a private CA, a server certificate for $SMTP_HOST_OK, the SMTP password
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 -subj "/CN=e2e private CA" \
   -keyout "$W/ca.key" -out "$W/ca.crt" 2>/dev/null
 openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj "/CN=$SMTP_HOST_OK" -keyout "$W/tls.key" -out "$W/tls.csr" 2>/dev/null
-printf 'subjectAltName=DNS:%s\nextendedKeyUsage=serverAuth\n' "$SMTP_HOST_OK" > "$W/ext.cnf"
+# One certificate for both servers: Mailpit and the stand-in OAuth2 provider.
+printf 'subjectAltName=DNS:%s,DNS:%s\nextendedKeyUsage=serverAuth\n' "$SMTP_HOST_OK" "$OAUTH_HOST" > "$W/ext.cnf"
 openssl x509 -req -in "$W/tls.csr" -CA "$W/ca.crt" -CAkey "$W/ca.key" -CAcreateserial -days 1 -extfile "$W/ext.cnf" -out "$W/tls.crt" 2>/dev/null
 [ -s "$W/tls.crt" ] && pass "the certificate is issued by the private CA" || { fail "openssl"; exit 1; }
 SMTP_USER=e2e-mailer
+MAILBOX=noreply@e2e.example.invalid
+OAUTH_CLIENT=e2e-mail-client
+OAUTH_SCOPE=https://mail.e2e.example.invalid/.default
 openssl rand -hex 16 | tr -d '\n' > "$W/smtp-password"
 printf '%s:%s\n' "$SMTP_USER" "$(cat "$W/smtp-password")" > "$W/smtp-auth"
 kubectl create ns mail >/dev/null 2>&1
@@ -187,6 +195,9 @@ kubectl -n mail create secret generic mailpit-auth --from-file=auth="$W/smtp-aut
 kubectl -n "$KS" create secret generic smtp-password --from-file=password="$W/smtp-password" >/dev/null
 # The identity provider's client secret (a stand-in's): generated here, kept in the cluster, never printed.
 openssl rand -hex 16 | tr -d '\n' | kubectl -n "$KS" create secret generic ilc-secret --from-file=secret=/dev/stdin >/dev/null
+# The OAuth2 client's secret, for the controller and for the stand-in provider that checks it.
+openssl rand -hex 16 | tr -d '\n' > "$W/client-secret"
+for n in "$KS" mail; do kubectl -n "$n" create secret generic oauth-client --from-file=client-secret="$W/client-secret" >/dev/null; done
 kubectl -n "$KS" create configmap smtp-ca --from-file=ca.crt="$W/ca.crt" >/dev/null
 
 step "3. Mailpit: STARTTLS required, AUTH, the private CA's certificate"
@@ -218,6 +229,43 @@ spec:
   ports: [{name: smtp, port: 1025, targetPort: 1025}, {name: http, port: 8025, targetPort: 8025}]
 EOF
 kubectl -n mail rollout status deploy/mailpit --timeout=300s >/dev/null && pass "mailpit up" || { fail "mailpit"; diagnose; exit 1; }
+kubectl -n mail create configmap oauth-mail-src --from-file=oauth-mail.py="$ROOT/hack/oauth-mail.py" >/dev/null
+kubectl -n mail apply -f - >/dev/null <<EOF
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: oauth-mail}
+spec:
+  selector: {matchLabels: {app: oauth-mail}}
+  template:
+    metadata: {labels: {app: oauth-mail}}
+    spec:
+      containers:
+        - name: oauth-mail
+          image: $STUB_IMAGE
+          command: [python3, -u, /src/oauth-mail.py]
+          env:
+            - {name: CLIENT_ID, value: "$OAUTH_CLIENT"}
+            - {name: SCOPE, value: "$OAUTH_SCOPE"}
+            - {name: USER, value: "$MAILBOX"}
+          readinessProbe: {httpGet: {path: /counts, port: 8080}, periodSeconds: 3}
+          volumeMounts: [{name: src, mountPath: /src}, {name: tls, mountPath: /tls, readOnly: true}, {name: secret, mountPath: /secret, readOnly: true}]
+      volumes:
+        - {name: src, configMap: {name: oauth-mail-src}}
+        - {name: tls, secret: {secretName: mailpit-tls}}
+        - {name: secret, secret: {secretName: oauth-client}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: oauth-mail}
+spec:
+  selector: {app: oauth-mail}
+  ports: [{name: smtp, port: 1025}, {name: token, port: 8443}, {name: state, port: 8080}]
+EOF
+kubectl -n mail rollout status deploy/oauth-mail --timeout=180s >/dev/null && pass "stand-in OAuth2 mail provider up" \
+  || { fail "oauth-mail"; kubectl -n mail logs deploy/oauth-mail --tail=30; diagnose; exit 1; }
+oauth() { # oauth </messages|/counts|/tokens> <jq filter>
+  kubectl -n "$KS" exec deploy/stub -- wget -qO- "http://$OAUTH_HOST:8080$1" 2>/dev/null | jq -r "$2" 2>/dev/null || echo err
+}
 # Mailpit's API is read from inside the cluster (the stand-in pod has wget).
 inbox() { # inbox <address>: the number of messages to the address
   kubectl -n "$KS" exec deploy/stub -- wget -qO- "http://mailpit.mail.svc.cluster.local:8025/api/v1/search?query=to:%22$1%22&limit=50" 2>/dev/null | jq -r '.messages | length' 2>/dev/null || echo err
@@ -225,7 +273,14 @@ inbox() { # inbox <address>: the number of messages to the address
 
 step "4. the controller: mode basic, the password from the Secret, the CA from accessRequest.smtp.caBundle"
 REPO=${IL_IMAGE%:*}; TAG=${IL_IMAGE##*:}
-il_values() { # il_values <smtp host> <caBundle configMap, or empty>
+smtp_basic() { # smtp_basic <smtp host>
+  printf '    mode: basic\n    host: %s\n    username: %s\n    secretRef: {name: smtp-password, key: password}\n' "$1" "$SMTP_USER"
+}
+smtp_xoauth2() { # smtp_xoauth2 <scope>: the SMTP user is the mailbox, the default
+  printf '    mode: xoauth2\n    host: %s\n    clientId: %s\n    token: {url: "https://%s:8443/token", scope: "%s"}\n    secretRef: {name: oauth-client, key: client-secret}\n' \
+    "$OAUTH_HOST" "$OAUTH_CLIENT" "$OAUTH_HOST" "$1"
+}
+il_values() { # il_values <the lines of accessRequest.smtp that depend on the mode> <caBundle configMap, or empty>
 cat > "$W/il-values.yaml" <<VALEOF
 groupMemberships:
   kog:
@@ -253,17 +308,14 @@ accessRequest:
   confirmation:
     linkBaseUrl: https://portal.invalid/request-access/confirm
   smtp:
-    mode: basic
-    host: $1
+$1
     port: 1025
-    mailbox: noreply@e2e.example.invalid
-    username: $SMTP_USER
-    secretRef: {name: smtp-password, key: password}
+    mailbox: $MAILBOX
     caBundle: {configMap: "$2", key: ca.crt}
 VALEOF
 }
 quota_ready() { kubectl -n "$NS" get resourcequota identity-lifecycle-access-request-submissions -o json | jq -e '(.spec.hard|keys) - ((.status.used // {})|keys) | length == 0' >/dev/null; }
-il_install() { # il_install <smtp host> <caBundle configMap> <what>
+il_install() { # il_install <mode lines> <caBundle configMap> <what>
   il_values "$1" "$2"
   helm upgrade --install il "$W/identity-lifecycle" -n "$KS" -f "$W/il-values.yaml" --wait --timeout 5m > "$W/il.log" 2>&1 \
     && pass "identity-lifecycle installed: $3" || { fail "chart install ($3)"; cat "$W/il.log"; diagnose; exit 1; }
@@ -300,7 +352,7 @@ cond() { kubectl -n "$NS" get accessrequestsubmission "$1" -o jsonpath="{.status
 
 # =====================================================================================
 step "A. with the bundle: delivered over STARTTLS with basic auth"
-il_install "$SMTP_HOST_OK" smtp-ca "host $SMTP_HOST_OK, caBundle smtp-ca"
+il_install "$(smtp_basic "$SMTP_HOST_OK")" smtp-ca "host $SMTP_HOST_OK, caBundle smtp-ca"
 A=$(mksub a@e2e.example.invalid) || { fail "could not file a submission"; diagnose; exit 1; }
 waitFor 60 sh -c "[ \"\$(kubectl -n $NS get accessrequestsubmission $A -o jsonpath='{.status.conditions[?(@.type==\"ConfirmationEmail\")].status}')\" = True ]" \
   && pass "the confirmation email is recorded as sent" || { fail "no ConfirmationEmail=True: $(cond "$A" message)"; diagnose; }
@@ -308,7 +360,7 @@ expect "$(inbox a@e2e.example.invalid)" 1 "the message is in the inbox (STARTTLS
 
 # =====================================================================================
 step "B. without the bundle (same server, same password): refused at the TLS stage"
-il_install "$SMTP_HOST_OK" "" "host $SMTP_HOST_OK, no caBundle"
+il_install "$(smtp_basic "$SMTP_HOST_OK")" "" "host $SMTP_HOST_OK, no caBundle"
 B=$(mksub b@e2e.example.invalid) || { fail "could not file a submission"; diagnose; exit 1; }
 waitFor 60 sh -c "[ \"\$(kubectl -n $NS get accessrequestsubmission $B -o jsonpath='{.status.conditions[?(@.type==\"ConfirmationEmail\")].status}')\" = False ]" \
   && pass "the email is recorded as failed" || fail "no ConfirmationEmail=False"
@@ -319,7 +371,7 @@ attempts "$B" "B"
 
 # =====================================================================================
 step "C. with the bundle and a host name the certificate does not carry: refused"
-il_install "$SMTP_HOST_WRONG" smtp-ca "host $SMTP_HOST_WRONG, caBundle smtp-ca"
+il_install "$(smtp_basic "$SMTP_HOST_WRONG")" smtp-ca "host $SMTP_HOST_WRONG, caBundle smtp-ca"
 C=$(mksub c@e2e.example.invalid) || { fail "could not file a submission"; diagnose; exit 1; }
 waitFor 60 sh -c "[ \"\$(kubectl -n $NS get accessrequestsubmission $C -o jsonpath='{.status.conditions[?(@.type==\"ConfirmationEmail\")].status}')\" = False ]" \
   && pass "the email is recorded as failed" || fail "no ConfirmationEmail=False"
@@ -329,10 +381,37 @@ expect "$(inbox c@e2e.example.invalid)" 0 "nothing reached the inbox"
 attempts "$C" "C"
 
 # =====================================================================================
-step "D. the password appears in no log, status or event"
-PW=$(cat "$W/smtp-password")
-leak=$( { kubectl -n "$KS" logs deploy/identity-lifecycle-controller --tail=-1; kubectl -n "$NS" get accessrequestsubmissions -o yaml; kubectl get events -A -o yaml; } 2>/dev/null | grep -cF -- "$PW" )
-expect "$leak" 0 "the SMTP password is in no controller log, submission or event"
+step "D. mode xoauth2: a token from the token endpoint, and delivered with it"
+expect "$(oauth /counts '"\(.tokensIssued) \(.tokensRefused) \(.signInsRefused)"')" "0 0 0" "the stand-in provider was not asked before"
+il_install "$(smtp_xoauth2 "$OAUTH_SCOPE")" smtp-ca "xoauth2 against $OAUTH_HOST"
+D=$(mksub d@e2e.example.invalid) || { fail "could not file a submission"; diagnose; exit 1; }
+waitFor 60 sh -c "[ \"\$(kubectl -n $NS get accessrequestsubmission $D -o jsonpath='{.status.conditions[?(@.type==\"ConfirmationEmail\")].status}')\" = True ]" \
+  && pass "the confirmation email is recorded as sent" || { fail "no ConfirmationEmail=True: $(cond "$D" message)"; kubectl -n mail logs deploy/oauth-mail --tail=20; diagnose; }
+expect "$(oauth /messages '[.[]|select(.to==["d@e2e.example.invalid"])]|length')" 1 "the message arrived at the provider that takes only its own token"
+expect "$(oauth /messages '.[0]|"\(.from) \(.user)"')" "$MAILBOX $MAILBOX" "sent from the mailbox, signed in as the mailbox"
+expect "$(oauth /counts '"\(.tokensIssued > 0) \(.tokensRefused) \(.signInsRefused)"')" "true 0 0" "a token was issued, nothing was refused"
+
+# =====================================================================================
+step "E. mode xoauth2 with a scope the token endpoint refuses: no token, nothing delivered"
+issued=$(oauth /counts .tokensIssued)
+il_install "$(smtp_xoauth2 "$OAUTH_SCOPE.wrong")" smtp-ca "xoauth2, wrong scope"
+E=$(mksub e@e2e.example.invalid) || { fail "could not file a submission"; diagnose; exit 1; }
+waitFor 60 sh -c "[ \"\$(kubectl -n $NS get accessrequestsubmission $E -o jsonpath='{.status.conditions[?(@.type==\"ConfirmationEmail\")].status}')\" = False ]" \
+  && pass "the email is recorded as failed" || fail "no ConfirmationEmail=False"
+case "$(cond "$E" message)" in *token*) pass "it failed at the token stage";; *) fail "the failure is not at the token: $(cond "$E" message)";; esac
+expect "$(oauth /messages '[.[]|select(.to==["e@e2e.example.invalid"])]|length')" 0 "nothing arrived"
+expect "$(oauth /counts '"\(.tokensIssued) \(.tokensRefused > 0) \(.signInsRefused)"')" "$issued true 0" "the token was refused, and no sign-in was tried without one"
+attempts "$E" "E"
+
+# =====================================================================================
+step "F. the password, the client secret and the tokens appear in no log, status or event"
+where=$( { kubectl -n "$KS" logs deploy/identity-lifecycle-controller --tail=-1; kubectl -n "$NS" get accessrequestsubmissions -o yaml; kubectl get events -A -o yaml; } 2>/dev/null )
+expect "$(grep -c 'e@e2e.example.invalid' <<< "$where" | awk '{print ($1 > 0)}')" 1 "there is something to look through"
+expect "$(grep -cF -- "$(cat "$W/smtp-password")" <<< "$where")" 0 "the SMTP password is in no controller log, submission or event"
+expect "$(grep -cF -- "$(cat "$W/client-secret")" <<< "$where")" 0 "the client secret is in no controller log, submission or event"
+oauth /tokens '.[]' > "$W/tokens"
+[ -s "$W/tokens" ] && ! grep -q '^err$' "$W/tokens" && pass "$(wc -l < "$W/tokens" | tr -d ' ') issued token(s) to look for" || fail "the issued tokens could not be read"
+expect "$(grep -cF -f "$W/tokens" <<< "$where")" 0 "no issued token is in a controller log, submission or event"
 
 echo
 if [ "$FAILS" -eq 0 ]; then echo "ALL PASS"; else echo "$FAILS FAILED"; diagnose; exit 1; fi
