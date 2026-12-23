@@ -3,6 +3,7 @@ package userlifecycle
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"sort"
@@ -284,6 +285,7 @@ func patchOf(lbls, annotations map[string]any) client.Patch {
 // the same: a leaver must not keep access because a mark could not be set. GrantsRemoved says MarkMissing then.
 func (e *external) setMarks(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, nss []corev1.Namespace) (int, error) {
 	set := 0
+	var errs []error
 	for i := range nss {
 		ns := &nss[i]
 		if e.isMarked(ns) {
@@ -292,19 +294,21 @@ func (e *external) setMarks(ctx context.Context, cr *userlifecyclev1alpha1.UserL
 		err := e.kube.Patch(ctx, ns, patchOf(map[string]any{e.ul.AccessMark.Label: e.ul.AccessMark.Value}, nil))
 		e.emitMark(ctx, cr, auditActionMarkSet, ns, err)
 		if err != nil {
-			return set, fmt.Errorf("cannot mark namespace %q: %w", ns.Name, err)
+			errs = append(errs, fmt.Errorf("cannot mark namespace %q: %w", ns.Name, err))
+			continue // the others are tried all the same
 		}
 		set++
 		e.log.Info("Marked namespace", "namespace", ns.Name)
 		e.rec.Event(cr, plumbingevent.Normal(reasonAccessMarked, actionMarkAccess,
 			fmt.Sprintf("marked namespace %q (%s=%s): policies that make bindings for user %q do not make them again", ns.Name, e.ul.AccessMark.Label, e.ul.AccessMark.Value, cr.Spec.Username)))
 	}
-	return set, nil
+	return set, errors.Join(errs...)
 }
 
 // removeMarks takes the mark (and the trigger annotation) off the namespaces that carry it.
 func (e *external) removeMarks(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, nss []corev1.Namespace) error {
 	m := e.ul.AccessMark
+	var errs []error
 	for i := range nss {
 		ns := &nss[i]
 		if !e.isMarked(ns) {
@@ -317,13 +321,14 @@ func (e *external) removeMarks(ctx context.Context, cr *userlifecyclev1alpha1.Us
 		err := e.kube.Patch(ctx, ns, patchOf(map[string]any{m.Label: nil}, annotations))
 		e.emitMark(ctx, cr, auditActionMarkRemove, ns, err)
 		if err != nil {
-			return fmt.Errorf("cannot take the mark off namespace %q: %w", ns.Name, err)
+			errs = append(errs, fmt.Errorf("cannot take the mark off namespace %q: %w", ns.Name, err))
+			continue
 		}
 		e.log.Info("Took the mark off namespace", "namespace", ns.Name)
 		e.rec.Event(cr, plumbingevent.Normal(reasonAccessUnmarked, actionMarkAccess,
 			fmt.Sprintf("took the mark off namespace %q: user %q is Active again", ns.Name, cr.Spec.Username)))
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // retrigger changes the trigger annotation of the namespaces, so that the policies that watch them look again: a policy that missed
@@ -386,7 +391,7 @@ func decide(s endState) verdict {
 			"authn is not asked which username the person has on the platform, and %q is not in the form authn gives (lower case, letters and digits): grants under another name may exist and are not looked for%s", s.username, notDone))
 	case len(s.unmarked) > 0:
 		return no(userlifecyclev1alpha1.ReasonMarkMissing, fmt.Sprintf(
-			"namespace(s) %s of the person are not marked: bindings that policies make would come back", strings.Join(s.unmarked, ", ")))
+			"namespace(s) %s of the person are not marked: bindings that policies make would come back", refsTextNames(s.unmarked)))
 	case len(s.deletable) > 0:
 		return no(userlifecyclev1alpha1.ReasonWorking, fmt.Sprintf("%d grant(s) are still there and are being deleted: %s; the search is repeated at least %s after the last deletion",
 			len(s.deletable), refsText(s.deletable), s.look))
@@ -455,7 +460,9 @@ func (e *external) observeEnd(ctx context.Context, cr *userlifecyclev1alpha1.Use
 	if e.markOn() {
 		nss, un, err := e.ownerNamespaces(ctx, names.markNames())
 		if err != nil {
-			return false, err
+			// A leaver must not keep access because the namespaces cannot be listed: the pass goes on (Update deletes), and says so.
+			e.setMarkListFailed(cr, err, now)
+			return true, nil
 		}
 		unattributed, owned = un, len(nss)
 		for i := range nss {
@@ -503,14 +510,14 @@ func (e *external) observeEnd(ctx context.Context, cr *userlifecyclev1alpha1.Use
 		case len(unattributed) > 0:
 			// Never marked, and named; it does not keep GrantsRemoved from being True by itself (one broken namespace would block every
 			// leaver): the second look is what catches bindings that come back there.
-			v.message = strings.TrimSpace(v.message + fmt.Sprintf(" owner unknown (no %s): %s.", e.ul.AccessMark.OwnerAnnotation, refsTextNames(unattributed)))
-			if e.warned.first("owner-unknown/" + string(cr.UID) + "/" + strings.Join(unattributed, ",")) {
+			v.message = joinSentences(v.message, fmt.Sprintf("owner unknown (no %s): %s", e.ul.AccessMark.OwnerAnnotation, refsTextNames(unattributed)))
+			if e.warned.changed("owner-unknown/"+string(cr.UID), strings.Join(unattributed, ",")) {
 				e.rec.Event(cr, plumbingevent.Warning(reasonOwnerNoAnnotation, actionMarkAccess,
 					fmt.Errorf("namespace(s) of people without %s are not marked: %s", e.ul.AccessMark.OwnerAnnotation, refsTextNames(unattributed))))
 			}
 		}
 		if owned == 0 {
-			v.message = strings.TrimSpace(v.message + fmt.Sprintf(" No namespace of this person was found (owner annotation %s).", e.ul.AccessMark.OwnerAnnotation))
+			v.message = joinSentences(v.message, fmt.Sprintf("no namespace of this person was found (owner annotation %s)", e.ul.AccessMark.OwnerAnnotation))
 		}
 	}
 	cr.Status.GrantsRemovedObservedGeneration = cr.Generation
@@ -582,4 +589,20 @@ func (e *external) commitLastDeletion(ctx context.Context, cr *userlifecyclev1al
 	cr.SetResourceVersion(written.GetResourceVersion())
 	e.deletions.note(cr.UID, at.Time)
 	return nil
+}
+
+// joinSentences puts the parts of a message together with "; ", leaving out the empty ones.
+func joinSentences(parts ...string) string {
+	var out []string
+	for _, p := range parts {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return strings.Join(out, "; ")
+}
+
+func (e *external) setMarkListFailed(cr *userlifecyclev1alpha1.UserLifecycle, err error, now time.Time) {
+	cr.Status.GrantsRemovedObservedGeneration = cr.Generation
+	setGrantsRemoved(cr, verdict{status: metav1.ConditionFalse, reason: userlifecyclev1alpha1.ReasonMarkMissing, message: err.Error()}, metav1.NewTime(now))
 }

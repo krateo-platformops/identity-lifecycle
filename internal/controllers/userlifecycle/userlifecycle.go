@@ -203,6 +203,24 @@ type connector struct {
 type onceSet struct {
 	mu   sync.Mutex
 	seen map[string]struct{}
+	last map[string]string
+}
+
+// changed reports whether text differs from the last one recorded for key, and records it: one entry per key, however often it changes.
+func (s *onceSet) changed(key, text string) bool {
+	if s == nil {
+		return true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if old, ok := s.last[key]; ok && old == text {
+		return false
+	}
+	if s.last == nil {
+		s.last = map[string]string{}
+	}
+	s.last[key] = text
+	return true
 }
 
 // first reports whether key is seen for the first time, and records it.
@@ -519,7 +537,8 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 			clearNames(cr)
 		}
 		cr.Status.Conditions = slices.DeleteFunc(cr.Status.Conditions, func(c commonv1.Condition) bool {
-			return c.Type == userlifecyclev1alpha1.TypeGrantsChecked || c.Type == userlifecyclev1alpha1.TypeNamesChecked
+			// The names condition says how the person's namespaces are found: it stays until the mark is off.
+			return c.Type == userlifecyclev1alpha1.TypeGrantsChecked || (c.Type == userlifecyclev1alpha1.TypeNamesChecked && len(marked) == 0)
 		})
 		if cr.Status.AccountDisabledAt == nil {
 			cr.Status.AccountID = ""
@@ -989,17 +1008,17 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 		e.deletions.note(cr.UID, e.clock())
 	}
 
-	// 4. A binding that was there again after an earlier deletion: the policies that make it are told to look at the namespace again.
-	if e.cameBack && e.markOn() && revoked > 0 {
-		if err := e.retrigger(ctx, owned); err != nil {
-			return err
-		}
-	}
 	// Only with a setting on, and only over a verdict that is about the work itself: a reason about the names, or about the settings, that
 	// Observe wrote is not hidden by what this pass did.
 	if e.endOn() && !markFailed && (marked > 0 || revoked > 0) && workReason(cr) {
 		setGrantsRemoved(cr, verdict{status: metav1.ConditionFalse, reason: userlifecyclev1alpha1.ReasonWorking, message: fmt.Sprintf(
 			"marked %d namespace(s) and deleted %d grant(s); the search is repeated at least %s after the last change", marked, revoked, e.secondLook())}, metav1.NewTime(e.clock()))
+	}
+	// 4. (after the condition above, so that a trigger that fails does not hide what the pass did) A binding that was there again after an earlier deletion: the policies that make it are told to look at the namespace again.
+	if e.cameBack && e.markOn() && revoked > 0 {
+		if err := e.retrigger(ctx, owned); err != nil {
+			return err
+		}
 	}
 	return nil
 }

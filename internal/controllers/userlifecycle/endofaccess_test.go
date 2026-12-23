@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -120,12 +121,18 @@ func (x *endFx) funcs() *interceptor.Funcs {
 	return &interceptor.Funcs{
 		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, p client.Patch, opts ...client.PatchOption) error {
 			if _, ok := obj.(*corev1.Namespace); ok {
-				if x.failPatch {
+				if x.failPatch || (x.failName != "" && obj.GetName() == x.failName) {
 					return apierrors.NewForbidden(corev1.Resource("namespaces"), obj.GetName(), errors.New("refused: "+at.Identity))
 				}
 				x.calls = append(x.calls, "patch ns/"+obj.GetName())
 			}
 			return c.Patch(ctx, obj, p, opts...)
+		},
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if _, ok := list.(*corev1.NamespaceList); ok && x.failList {
+				return apierrors.NewServiceUnavailable("namespaces cannot be listed")
+			}
+			return c.List(ctx, list, opts...)
 		},
 		SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, p client.Patch, opts ...client.SubResourcePatchOption) error {
 			if _, ok := obj.(*userlifecyclev1alpha1.UserLifecycle); ok && sub == "status" {
@@ -165,7 +172,7 @@ func newEndFx(t *testing.T, ul *option.UserLifecycleOptions, change ...func(*use
 		c(cr)
 	}
 	x.reconcileFixture = newReconcileFixture(t, gw, x.funcs(), cr)
-	x.e.ul, x.e.deletions, x.e.back = ul, &deletionClock{}, &passCounter{}
+	x.e.ul, x.e.deletions, x.e.back, x.e.warned = ul, &deletionClock{}, &passCounter{}, &onceSet{}
 	x.e.now, x.e.rec, x.e.plainLog = x.clk.Now, x.ev, x.log
 	ctx := context.Background()
 	for _, ns := range []*corev1.Namespace{
@@ -307,6 +314,7 @@ func TestEndOfAccessOffByDefault(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			x := newEndFx(t, ul)
 			x.makeBinding(t, "owned")
+			before := x.ns(t, "owned")
 			x.passes(t, 5)
 			cr, _ := x.get(t)
 			if c := cr.GetCondition(userlifecyclev1alpha1.TypeGrantsRemoved); c.Status != metav1.ConditionUnknown {
@@ -315,8 +323,9 @@ func TestEndOfAccessOffByDefault(t *testing.T) {
 			if cr.Status.Left != nil || cr.Status.LeftTotal != nil || cr.Status.GrantsRemovedObservedGeneration != 0 || cr.Status.SessionLifetimeSeconds != nil {
 				t.Fatalf("end-of-access status written with everything off: %+v", cr.Status)
 			}
-			if x.marked(t, "owned") || len(x.ns(t, "owned").Annotations) != 0 {
-				t.Fatal("a namespace was written with the mark off")
+			if after := x.ns(t, "owned"); x.marked(t, "owned") || !reflect.DeepEqual(after.Labels, before.Labels) || !reflect.DeepEqual(after.Annotations, before.Annotations) ||
+				after.ResourceVersion != before.ResourceVersion {
+				t.Fatalf("a namespace was written with the mark off: %v -> %v", before.ObjectMeta, after.ObjectMeta)
 			}
 			if n := len(x.log.notRemoved()); n != 0 {
 				t.Fatalf("%d 'grants not removed' lines with everything off", n)
@@ -491,19 +500,32 @@ func TestSecondLookAndNothingLeft(t *testing.T) {
 	}
 }
 
-// A restart forgets when the last deletion was. The condition that was Working says there was one: the look is taken from the restart on,
-// never skipped.
+// A restart forgets the in-process clock, but the time of the last deletion is in the status: two seconds after it the look still waits,
+// an hour after it nothing is pending.
 func TestSecondLookAfterARestart(t *testing.T) {
-	x := newEndFx(t, fullEnd())
-	x.makeBinding(t, "owned")
-	x.pass(t)
-	x.clk.Advance(time.Hour) // far more than the look: only the restart can make the next pass wait
-	x.e.deletions, x.e.back = &deletionClock{}, &passCounter{}
-	x.pass(t)
-	x.wantCond(t, "False", "Working")
-	x.clk.Advance(11 * time.Second)
-	x.pass(t)
-	x.wantCond(t, "True", "NothingLeft")
+	for name, c := range map[string]struct {
+		after  time.Duration
+		status string
+		reason string
+	}{
+		"two seconds after the deletion": {2 * time.Second, "False", "Working"},
+		"an hour after the deletion":     {time.Hour, "True", "NothingLeft"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			x := newEndFx(t, fullEnd())
+			x.makeBinding(t, "owned")
+			x.passes(t, 2)
+			x.clk.Advance(c.after)
+			x.e.deletions, x.e.back = &deletionClock{}, &passCounter{}
+			x.pass(t)
+			x.wantCond(t, c.status, c.reason)
+			if c.status == "False" {
+				x.clk.Advance(11 * time.Second)
+				x.pass(t)
+				x.wantCond(t, "True", "NothingLeft")
+			}
+		})
+	}
 }
 
 // --- a binding that came back -----------------------------------------------
@@ -1167,7 +1189,7 @@ func TestNoNamespaceOfThePersonIsSaid(t *testing.T) {
 	}
 	x.passes(t, 3)
 	cr, _ := x.get(t)
-	if m := cr.GetCondition(userlifecyclev1alpha1.TypeGrantsRemoved).Message; !strings.Contains(m, "No namespace of this person was found") || !strings.Contains(m, ownerAnn) {
+	if m := cr.GetCondition(userlifecyclev1alpha1.TypeGrantsRemoved).Message; !strings.Contains(m, "no namespace of this person was found") || !strings.Contains(m, ownerAnn) {
 		t.Errorf("message %q", m)
 	}
 }
@@ -1213,4 +1235,37 @@ func TestSecondLookCountsFromTheCommittedTime(t *testing.T) {
 	x.clk.Advance(11 * time.Second)
 	x.pass(t)
 	x.wantCond(t, "True", "NothingLeft")
+}
+
+// A namespace that is refused does not leave the person's others unmarked, and the bindings are deleted all the same.
+func TestOneRefusedMarkDoesNotStopTheOthers(t *testing.T) {
+	x := newEndFx(t, fullEnd())
+	for _, n := range []string{"a-first", "b-second", "c-third"} {
+		if err := x.e.kube.Create(context.Background(), tenantNS(n, at.Affected)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	x.failName = "a-first"
+	x.passes(t, 3)
+	for n, want := range map[string]bool{"a-first": false, "b-second": true, "c-third": true, "owned": true} {
+		if x.marked(t, n) != want {
+			t.Errorf("namespace %s marked = %v, want %v", n, !want, want)
+		}
+	}
+	x.wantCond(t, "False", "MarkMissing")
+	if x.bindingsOfPerson(t) != 0 {
+		t.Fatal("bindings of the person are left")
+	}
+}
+
+// The namespaces cannot be listed: the bindings are deleted all the same, it is never True, and it says MarkMissing.
+func TestMarkListRefusedStillDeletes(t *testing.T) {
+	x := newEndFx(t, fullEnd())
+	x.failList = true
+	x.passes(t, 4)
+	if x.bindingsOfPerson(t) != 0 {
+		t.Fatal("bindings of the person are left because the namespaces cannot be listed")
+	}
+	x.wantCond(t, "False", "MarkMissing")
+	x.mustNotBeTrue(t, 3)
 }
