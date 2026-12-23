@@ -457,6 +457,14 @@ named "userlifecycles status.accountID" $UL_CRD '["properties","status","propert
 named "userlifecycles status.platformUsernames" $UL_CRD '["properties","status","properties","platformUsernames"]' '{"items":{"type":"string"},"type":"array"}'
 named "userlifecycles status.platformUsernamesDeterminedAt" $UL_CRD '["properties","status","properties","platformUsernamesDeterminedAt"]' '{"format":"date-time","type":"string"}'
 named "userlifecycles status.platformUsernamesComplete" $UL_CRD '["properties","status","properties","platformUsernamesComplete"]' '{"type":"boolean"}'
+# userlifecycles: ending a person's access for good (the end-of-access settings): when it was noticed and ended, the last deletion, what is left
+named "userlifecycles status.deactivatedAt" $UL_CRD '["properties","status","properties","deactivatedAt"]' '{"format":"date-time","type":"string"}'
+named "userlifecycles status.accountDisabledSeenAt" $UL_CRD '["properties","status","properties","accountDisabledSeenAt"]' '{"format":"date-time","type":"string"}'
+named "userlifecycles status.accessEndsBy" $UL_CRD '["properties","status","properties","accessEndsBy"]' '{"format":"date-time","type":"string"}'
+named "userlifecycles status.lastGrantDeletedAt" $UL_CRD '["properties","status","properties","lastGrantDeletedAt"]' '{"format":"date-time","type":"string"}'
+named "userlifecycles status.grantsRemovedObservedGeneration" $UL_CRD '["properties","status","properties","grantsRemovedObservedGeneration"]' '{"format":"int64","type":"integer"}'
+named "userlifecycles status.leftTotal" $UL_CRD '["properties","status","properties","leftTotal"]' '{"type":"integer"}'
+named "userlifecycles status.left" $UL_CRD '["properties","status","properties","left"]' '{"items":{"properties":{"apiVersion":{"type":"string"},"kind":{"type":"string"},"name":{"type":"string"},"namespace":{"type":"string"},"reason":{"enum":["Shared","NotDeleted"],"type":"string"}},"required":["apiVersion","kind","name","reason"],"type":"object"},"maxItems":20,"type":"array","x-kubernetes-list-type":"atomic"}'
 # confirmations: a resend carries neither tokenHash nor username, so spec.required is exactly [submission] now, and the CEL
 # rule below is added to spec's x-kubernetes-validations ("a confirmation is immutable" stays: it is part of the value).
 named "accessrequestconfirmations spec.resend" $CONF_CRD '["properties","spec","properties","resend"]' '{"type":"boolean"}'
