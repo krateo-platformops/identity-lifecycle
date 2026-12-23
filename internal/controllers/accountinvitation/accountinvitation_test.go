@@ -9,6 +9,8 @@ import (
 
 	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/krateo-platformops/identity-lifecycle/apis/accountinvitation/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/authn"
@@ -525,6 +527,139 @@ func TestNoMembershipWithoutTheAccountsID(t *testing.T) {
 	w := newWorld(t, nil)
 	if done, _, err := w.reconciler().join(context.Background(), w.get()); err == nil || done || len(w.gms()) != 0 {
 		t.Fatalf("done %v, err %v, %d memberships", done, err, len(w.gms()))
+	}
+}
+
+// replace deletes the invitation and, when next is true, writes a corrected one in its
+// place, as an administrator does after a typo in the address.
+func (w *world) replace(next bool) {
+	ctx, old := context.Background(), w.get()
+	if len(old.Finalizers) != 0 { // by hand
+		old.Finalizers = nil
+		if err := w.kube.Update(ctx, old); err != nil {
+			w.t.Fatal(err)
+		}
+	}
+	if err := w.kube.Delete(ctx, old); err != nil {
+		w.t.Fatal(err)
+	}
+	if !next {
+		return
+	}
+	inv := &v1alpha1.AccountInvitation{ObjectMeta: metav1.ObjectMeta{Name: old.Name, Namespace: old.Namespace, UID: "uid-of-the-next", Annotations: old.Annotations}, Spec: old.Spec}
+	inv.Spec.Email = corrected
+	if err := w.kube.Create(ctx, inv); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
+const corrected = "corrected@example.com"
+
+// While there is no account nothing holds the object: it can be deleted, and another one
+// written under its name, in the middle of a pass. That pass creates no account then, and
+// writes nothing to the next one.
+func TestDeletedOrReplacedDuringAPass(t *testing.T) {
+	untouched := func(t *testing.T, w *world, replaced bool) {
+		t.Helper()
+		inv := w.get()
+		if (inv != nil) != replaced {
+			t.Fatalf("got %+v", inv)
+		}
+		if replaced && (inv.UID != "uid-of-the-next" || inv.Status.Phase != "" || inv.Status.KeycloakUserID != "" || len(inv.Status.Conditions) != 0 || len(inv.Finalizers) != 0) {
+			t.Fatalf("the next invitation got what belongs to the last one: %+v, %v", inv.Status, inv.Finalizers)
+		}
+	}
+	for _, replaced := range []bool{false, true} {
+		for _, at := range []string{"group", "lookup", "check"} {
+			t.Run(fmt.Sprintf("before the account is created, at %s, replaced %v", at, replaced), func(t *testing.T) {
+				w := newWorld(t, nil)
+				w.before = map[string]func(){at: func() { w.replace(replaced) }}
+				if _, err := w.pass(); err != nil {
+					t.Errorf("the pass says %v", err)
+				}
+				untouched(t, w, replaced)
+				if len(w.accounts) != 0 {
+					t.Fatalf("an account nobody is responsible for: %+v", w.named("ada"))
+				}
+				if !replaced {
+					return
+				}
+				w.until("mailed", phase(v1alpha1.PhaseMailSent))
+				a := w.named("ada")
+				if len(w.accounts) != 1 || a.email != corrected || a.id != w.get().Status.KeycloakUserID || a.uids[0] != "uid-of-the-next" || len(w.mails) != 1 || len(w.gms()) != 2 {
+					t.Fatalf("%d accounts, %+v, %d mails, %d memberships", len(w.accounts), a, len(w.mails), len(w.gms()))
+				}
+				for _, gm := range w.gms() {
+					if gm.Spec.ExpectedUserID != a.id {
+						t.Fatalf("%s is for %q", gm.Name, gm.Spec.ExpectedUserID)
+					}
+				}
+			})
+		}
+		t.Run(fmt.Sprintf("while a failure is stored, replaced %v", replaced), func(t *testing.T) {
+			w := newWorld(t, nil)
+			w.unavailable = authn.ReasonReserved
+			w.before = map[string]func(){"check": func() { w.replace(replaced) }}
+			_, err := w.reconciler().Reconcile(context.Background(), reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: "ada"}})
+			t.Logf("the pass says: %v", err)
+			untouched(t, w, replaced)
+		})
+	}
+}
+
+// From the finalizer on, a deletion waits: the account is created and then ended by the
+// withdrawal, whoever asked for it in between.
+func TestDeletedWhileTheAccountIsCreated(t *testing.T) {
+	w := newWorld(t, nil)
+	var a *account
+	w.before = map[string]func(){"create": func() {
+		if inv := w.get(); len(inv.Finalizers) != 1 {
+			t.Fatalf("nothing holds the invitation: %v", inv.Finalizers)
+		}
+		w.delete()
+	}}
+	if _, err := w.pass(); err != nil {
+		t.Fatal(err)
+	}
+	if a = w.named("ada"); a == nil || w.get() == nil || w.get().DeletionTimestamp.IsZero() || w.get().Status.KeycloakUserID != a.id {
+		t.Fatalf("account %+v, invitation %+v", a, w.get())
+	}
+	w.until("withdrawn", gone)
+	if len(w.accounts) != 0 || a.enabled || a.logouts == 0 || len(w.gms()) != 0 || len(w.mails) != 0 {
+		t.Fatalf("left: %+v, %d memberships, %d mails", a, len(w.gms()), len(w.mails))
+	}
+}
+
+// Somebody takes the finalizer off by hand and deletes the invitation at that very moment.
+// Nobody can close the account then. It is said, nothing goes on without end, and an
+// invitation written in its place never gets that account.
+func TestAccountLeftBehindIsSaid(t *testing.T) {
+	for _, replaced := range []bool{false, true} {
+		t.Run(fmt.Sprintf("replaced %v", replaced), func(t *testing.T) {
+			w := newWorld(t, nil)
+			w.before = map[string]func(){"create": func() { w.replace(replaced) }}
+			_, err := w.reconciler().Reconcile(context.Background(), reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: "ada"}})
+			a := w.named("ada")
+			if a == nil || a.email != address || err == nil || !strings.Contains(err.Error(), a.id) {
+				t.Fatalf("account %+v, the pass says %v", a, err)
+			}
+			if said := strings.Join(w.events, "\n"); !strings.Contains(said, "AccountLeftBehind") || strings.Contains(said, a.id) {
+				t.Fatalf("events: %s", said)
+			}
+			if !replaced {
+				if res, err := w.pass(); err != nil || res != (reconcile.Result{}) || len(w.accounts) != 1 {
+					t.Fatalf("it goes on: %+v, %v", res, err)
+				}
+				return
+			}
+			if inv := w.get(); inv.Status.KeycloakUserID != "" || inv.Status.Phase != "" {
+				t.Fatalf("the next invitation got the account of the last one: %+v", inv.Status)
+			}
+			inv := w.ends(v1alpha1.PhaseFailed, v1alpha1.ReasonUsernameTaken)
+			if inv.Status.KeycloakUserID != "" || len(w.accounts) != 1 || len(w.mails) != 0 || len(w.gms()) != 0 {
+				t.Fatalf("%+v, %d accounts, %d mails, %d memberships", inv.Status, len(w.accounts), len(w.mails), len(w.gms()))
+			}
+		})
 	}
 }
 
