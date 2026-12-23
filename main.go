@@ -33,6 +33,7 @@ import (
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/groupmembership"
 	"github.com/krateo-platformops/identity-lifecycle/internal/groups"
 	groupskc "github.com/krateo-platformops/identity-lifecycle/internal/groups/provider/keycloak"
+	"github.com/krateo-platformops/identity-lifecycle/internal/idpevents"
 	"github.com/krateo-platformops/identity-lifecycle/internal/intake"
 	"github.com/krateo-platformops/identity-lifecycle/internal/telemetry"
 	"github.com/krateo-platformops/provider-runtime/pkg/controller"
@@ -60,6 +61,12 @@ func main() {
 		os.Exit(groups.Main(os.Args[2:], build, map[string]groups.ProviderFactory{
 			"keycloak": func(kc *idp.Keycloak) (groups.Provider, error) { return groupskc.New(kc), nil },
 		}))
+	}
+
+	// `identity-lifecycle events` runs the reader of the identity provider's own stored events, which it writes as
+	// audit records. Its own Deployment, with its own ServiceAccount.
+	if len(os.Args) > 1 && os.Args[1] == "events" {
+		os.Exit(idpevents.Main(os.Args[2:], build))
 	}
 
 	if err := registerEventTypes(); err != nil {

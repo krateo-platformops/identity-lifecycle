@@ -34,6 +34,12 @@ type Acks struct {
 // NewAcks returns an empty set of acknowledgements.
 func NewAcks() *Acks { return &Acks{m: map[string]time.Time{}, now: time.Now} }
 
+// AckKeyIDPEvent names the record of an identity provider's event for acknowledgement: the realm and the provider's own
+// id of the event. An identity_provider record has no object, so the other keys do not fit it.
+func AckKeyIDPEvent(realm, eventID string) string {
+	return "idp-event" + "\x00" + realm + "\x00" + eventID
+}
+
 // AckKey names a record for acknowledgement: its action, the uid and the resourceVersion of
 // the object it is about. A caller sets those on the Event, so the key is known before the
 // record is exported. It carries no personal data.
@@ -95,7 +101,7 @@ func (e *ackExporter) Export(ctx context.Context, recs []sdklog.Record) error {
 		return err
 	}
 	for i := range recs {
-		var action, uid, rv string
+		var action, uid, rv, idpRealm, idpEvent string
 		var attrs []attribute.KeyValue
 		recs[i].WalkAttributes(func(kv attribute.KeyValue) bool {
 			attrs = append(attrs, kv)
@@ -106,9 +112,16 @@ func (e *ackExporter) Export(ctx context.Context, recs []sdklog.Record) error {
 				uid = kv.Value.AsString()
 			case audit.KeyObjectResourceVersion:
 				rv = kv.Value.AsString()
+			case audit.KeyIdentityProviderRealm:
+				idpRealm = kv.Value.AsString()
+			case audit.KeySourceEventID:
+				idpEvent = kv.Value.AsString()
 			}
 			return true
 		})
+		if idpRealm != "" && idpEvent != "" {
+			e.acks.Mark(AckKeyIDPEvent(idpRealm, idpEvent))
+		}
 		if action != "" && uid != "" {
 			e.acks.Mark(AckKey(action, uid, rv))
 		}

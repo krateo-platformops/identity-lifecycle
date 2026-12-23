@@ -1,0 +1,240 @@
+package idpevents
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/krateo-platformops/provider-runtime/pkg/logging"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/tools/leaderelection"
+	"k8s.io/client-go/tools/leaderelection/resourcelock"
+	ctrl "sigs.k8s.io/controller-runtime"
+
+	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
+	"github.com/krateo-platformops/identity-lifecycle/internal/telemetry"
+)
+
+// auditQueue is the capacity of the audit log queue: it has to hold a whole batch twice over, because the SDK drops
+// what does not fit and a dropped record is never accepted.
+const auditQueue = 4096
+
+// stuckAfter is how long the loop may go without a sign of life before liveness fails. The loop beats every few
+// seconds, also while it waits for a provider or a collector that is away.
+const stuckAfter = 15 * time.Minute
+
+// Health is what the liveness and status answers say.
+type Health struct {
+	mu      sync.Mutex
+	leading bool
+	beat    time.Time
+	readers []*RealmReader
+}
+
+// Beat records a sign of life.
+func (h *Health) Beat() {
+	h.mu.Lock()
+	h.beat = time.Now()
+	h.mu.Unlock()
+}
+
+// SetLeading says whether this process holds the lease. A process that waits for it is healthy.
+func (h *Health) SetLeading(v bool) {
+	h.mu.Lock()
+	h.leading = v
+	h.beat = time.Now()
+	h.mu.Unlock()
+}
+
+// Alive is false only for a process that holds the lease and whose loop has not moved for stuckAfter. Being behind
+// is not a reason to be killed: the pod is waiting for something, and a restart would not help.
+func (h *Health) Alive() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return !h.leading || time.Since(h.beat) < stuckAfter
+}
+
+type realmStatus struct {
+	Realm              string `json:"realm"`
+	Behind             bool   `json:"behind"`
+	LagSeconds         int64  `json:"lagSeconds"`
+	PositionTime       string `json:"positionTime,omitempty"`
+	BehindLimitSeconds int64  `json:"behindLimitSeconds"`
+}
+
+// status is the readable condition: for each realm whether the reader is behind by more than its limit. It holds no
+// name, no address and no event.
+func (h *Health) status() []realmStatus {
+	out := make([]realmStatus, 0, len(h.readers))
+	for _, r := range h.readers {
+		s := realmStatus{Realm: r.Realm, Behind: r.Behind(), LagSeconds: int64(r.Lag().Seconds()), BehindLimitSeconds: int64(r.Set.BehindAfter.Seconds())}
+		if t := r.PositionTime(); t > 0 {
+			s.PositionTime = time.UnixMilli(t).UTC().Format(time.RFC3339)
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+// Handler serves GET /healthz (liveness: false only when the loop is stuck) and GET /status.
+func (h *Health) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		if !h.Alive() {
+			http.Error(w, "stuck", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("GET /status", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(h.status())
+	})
+	return mux
+}
+
+// Main runs the events reader until SIGTERM; it returns the exit code.
+func Main(_ []string, build string) int {
+	cfg, cfgErr := ConfigFromEnv()
+	level := slog.LevelInfo
+	if cfg.Debug {
+		level = slog.LevelDebug
+	}
+	logger := slog.New(logging.NewOTelHandler(level, os.Stderr, "Identity Lifecycle Events"))
+	if cfgErr != nil {
+		logger.Error("Invalid settings", "error", cfgErr.Error())
+		return 2
+	}
+
+	reg := prometheus.NewRegistry()
+	acks := auditing.NewAcks()
+	lp, shutdown, err := telemetry.Setup(context.Background(), build, telemetry.WithAcks(acks), telemetry.WithQueueSize(auditQueue))
+	if err != nil {
+		logger.Error("Cannot setup OTel telemetry", "error", err.Error())
+		return 1
+	}
+	defer func() { _ = shutdown(context.Background()) }()
+	if lp == nil {
+		logger.Error("OTEL_ENABLED is off: the reader's only output is the audit trail, so it does not start")
+		return 2
+	}
+	mp, err := auditing.MeterProvider(reg)
+	if err != nil {
+		logger.Error("Cannot setup the audit metrics", "error", err.Error())
+		return 1
+	}
+	defer func() { _ = mp.Shutdown(context.Background()) }()
+	metrics, err := NewMetrics(reg)
+	if err != nil {
+		logger.Error("Cannot register the metrics", "error", err.Error())
+		return 1
+	}
+	sink := &AuditSink{Em: NewEmitter(lp, mp), Acks: acks, FlushAll: lp.ForceFlush}
+
+	restCfg, err := ctrl.GetConfig()
+	if err != nil {
+		logger.Error("Cannot get the API server config", "error", err.Error())
+		return 1
+	}
+	cs, err := kubernetes.NewForConfig(restCfg)
+	if err != nil {
+		logger.Error("Cannot create the API client", "error", err.Error())
+		return 1
+	}
+	store := &KubeStore{ConfigMaps: cs.CoreV1().ConfigMaps(cfg.Namespace), Name: cfg.PositionName}
+
+	health := &Health{}
+	for _, rc := range cfg.Realms {
+		secret, err := os.ReadFile(rc.SecretFile)
+		if err != nil || strings.TrimSpace(string(secret)) == "" {
+			logger.Error("Cannot read a realm's client secret file", "realm", rc.Realm)
+			return 1
+		}
+		kc := idp.NewKeycloak(idp.KeycloakOpts{BaseURL: rc.URL, Realm: rc.Realm, ClientID: rc.ClientID, ClientSecret: strings.TrimSpace(string(secret)), Insecure: rc.Insecure})
+		r := NewRealmReader(rc.Realm, &KeycloakSource{KC: kc}, sink, store, cfg.Settings, logger, metrics)
+		if err := metrics.RegisterRealm(reg, r, cfg.Settings.BehindAfter); err != nil {
+			logger.Error("Cannot register the metrics of a realm", "realm", rc.Realm, "error", err.Error())
+			return 1
+		}
+		health.readers = append(health.readers, r)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+	servers := serve(logger, cfg, reg, health)
+	defer servers()
+
+	host, _ := os.Hostname()
+	lock := &resourcelock.LeaseLock{
+		LeaseMeta:  metav1.ObjectMeta{Name: cfg.LeaseName, Namespace: cfg.Namespace},
+		Client:     cs.CoordinationV1(),
+		LockConfig: resourcelock.ResourceLockConfig{Identity: fmt.Sprintf("%s-%d", host, time.Now().UnixNano())},
+	}
+	lost := false
+	le, err := leaderelection.NewLeaderElector(leaderelection.LeaderElectionConfig{
+		Lock: lock, LeaseDuration: 30 * time.Second, RenewDeadline: 20 * time.Second, RetryPeriod: 5 * time.Second,
+		ReleaseOnCancel: true, Name: "identity-provider-events",
+		Callbacks: leaderelection.LeaderCallbacks{
+			OnStartedLeading: func(lctx context.Context) {
+				health.SetLeading(true)
+				logger.Info(fmt.Sprintf("Starting the identity provider events reader (%s)", build), "realms", len(health.readers))
+				var wg sync.WaitGroup
+				for _, r := range health.readers {
+					wg.Add(1)
+					go func() { defer wg.Done(); r.Run(lctx, health.Beat) }()
+				}
+				wg.Wait()
+			},
+			OnStoppedLeading: func() {
+				health.SetLeading(false)
+				if ctx.Err() == nil {
+					lost = true
+				}
+			},
+		},
+	})
+	if err != nil {
+		logger.Error("Cannot set up the lease", "error", err.Error())
+		return 1
+	}
+	le.Run(ctx)
+	if lost {
+		logger.Error("The lease was lost: stopping, so that a single reader runs")
+		return 1
+	}
+	return 0
+}
+
+// serve starts the health and metrics listeners; the function it returns shuts them down.
+func serve(logger *slog.Logger, cfg Config, reg *prometheus.Registry, health *Health) func() {
+	mmux := http.NewServeMux()
+	mmux.Handle("GET /metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
+	ms := &http.Server{Addr: cfg.MetricsListen, Handler: mmux, ReadHeaderTimeout: 5 * time.Second}
+	hs := &http.Server{Addr: cfg.Listen, Handler: health.Handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second}
+	for _, s := range []*http.Server{ms, hs} {
+		go func() {
+			if err := s.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				logger.Error("A listener failed", "addr", s.Addr, "error", err.Error())
+			}
+		}()
+	}
+	return func() {
+		sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = hs.Shutdown(sctx)
+		_ = ms.Shutdown(sctx)
+	}
+}
