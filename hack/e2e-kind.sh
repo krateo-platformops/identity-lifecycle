@@ -224,7 +224,10 @@ if helm show chart "${CRDS_REF[@]}" >/dev/null 2>&1; then
 else
   echo "NOTE  no identity-lifecycle-crds $VERSION published (a release before the CRD chart): the CRD comes from the main chart's crds/"
 fi
+# groupMemberships off: this run has no keycloak-config-kog, and the chart refuses to render without its configurationRef.
 cat > "$W/values.yaml" <<EOF
+groupMemberships:
+  enabled: false
 identityProvider:
   secretNamespaces:
     - krateo-system

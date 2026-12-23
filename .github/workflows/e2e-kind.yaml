@@ -8,7 +8,7 @@ on:
     inputs:
       chart_version:
         description: Published identity-lifecycle chart version to test
-        default: "0.6.3"
+        default: "0.21.0"
       keycloak_image:
         description: Keycloak image the script deploys
         default: quay.io/keycloak/keycloak:26.6.3
@@ -27,7 +27,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     env:
-      CHART_VERSION: ${{ inputs.chart_version || '0.6.3' }}
+      CHART_VERSION: ${{ inputs.chart_version || '0.21.0' }}
       KC_IMAGE: ${{ inputs.keycloak_image || 'quay.io/keycloak/keycloak:26.6.3' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
