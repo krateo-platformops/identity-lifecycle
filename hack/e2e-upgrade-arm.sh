@@ -449,6 +449,11 @@ named "userlifecycles status.pendingDependentDeletions" $UL_CRD '["properties","
 named "userlifecycles status.skippedForeignMatches" $UL_CRD '["properties","status","properties","skippedForeignMatches"]' '{"type":"integer"}'
 # userlifecycles: the disable this UserLifecycle sent, so that a return to Active enables exactly that account
 named "userlifecycles status.accountDisabledAt" $UL_CRD '["properties","status","properties","accountDisabledAt"]' '{"format":"date-time","type":"string"}'
+# userlifecycles: the account a deactivation is about, and the usernames that person has on the platform
+named "userlifecycles status.accountID" $UL_CRD '["properties","status","properties","accountID"]' '{"type":"string"}'
+named "userlifecycles status.platformUsernames" $UL_CRD '["properties","status","properties","platformUsernames"]' '{"items":{"type":"string"},"type":"array"}'
+named "userlifecycles status.platformUsernamesDeterminedAt" $UL_CRD '["properties","status","properties","platformUsernamesDeterminedAt"]' '{"format":"date-time","type":"string"}'
+named "userlifecycles status.platformUsernamesComplete" $UL_CRD '["properties","status","properties","platformUsernamesComplete"]' '{"type":"boolean"}'
 # confirmations: a resend carries neither tokenHash nor username, so spec.required is exactly [submission] now, and the CEL
 # rule below is added to spec's x-kubernetes-validations ("a confirmation is immutable" stays: it is part of the value).
 named "accessrequestconfirmations spec.resend" $CONF_CRD '["properties","spec","properties","resend"]' '{"type":"boolean"}'
