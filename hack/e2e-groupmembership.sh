@@ -559,14 +559,14 @@ way_back() { # way_back BY_NAME_OBJECT (il-bob, /tenants/il-sub) DESCRIPTION: th
       until_cmd 24 5 il_ready
       gm_id_yaml w-id2 $NS "$WP_ID" /il-flat | kc apply -f - >/dev/null
       until_cmd 72 5 phase_is w-id2 Member && in_group il-up-id /il-flat && pass "W. order: the object by accountId is Member again" || fail "W. order: w-id2 $(gm_phase w-id2)"
-      gm_path_yaml w-bn $NS il-up-id /il-flat | kc apply -f - >/dev/null
-      until_cmd 72 5 phase_is w-bn Member && pass "W. order: an object by name for the same person is Member" || fail "W. order: w-bn $(gm_phase w-bn)"
-      [ "$(gm_field w-bn .status.userId)" = "$WP_ID" ] && [ -n "$(gm_field w-bn .status.groupPath)" ] && pass "W. order: it carries userId and groupPath" || fail "W. order: w-bn userId '$(gm_field w-bn .status.userId)' groupPath '$(gm_field w-bn .status.groupPath)'"
       api PUT "/users/$(uid_of il-wbctl)/groups/$(gid_by_path /il-flat)" -o /dev/null
       : > $OUT/watch-W.txt; : > $OUT/watch-W-ctl.txt
       $W/watch.sh $LOCAL il-up-id /il-flat $OUT/watch-W.txt > $W/watchw1.log 2>&1 & WW1=$!
       $W/watch.sh $LOCAL il-wbctl /il-flat $OUT/watch-W-ctl.txt > $W/watchw2.log 2>&1 & WW2=$!
       until_cmd 30 2 eval 'test "$(wc -l < $OUT/watch-W.txt)" -ge 5' && pass "W. order: the samplers run" || fail "W. order: no samples"
+      gm_path_yaml w-bn $NS il-up-id /il-flat | kc apply -f - >/dev/null
+      until_cmd 72 5 phase_is w-bn Member && pass "W. order: an object by name for the same person is Member" || fail "W. order: w-bn $(gm_phase w-bn)"
+      [ "$(gm_field w-bn .status.userId)" = "$WP_ID" ] && [ -n "$(gm_field w-bn .status.groupPath)" ] && pass "W. order: it carries userId and groupPath" || fail "W. order: w-bn userId '$(gm_field w-bn .status.userId)' groupPath '$(gm_field w-bn .status.groupPath)'"
       sleep 3
       T_W=$(now_ms)
       kc -n $NS delete $GM w-id2 --wait=false >/dev/null
