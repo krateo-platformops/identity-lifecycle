@@ -25,6 +25,8 @@
 #                 person who comes back, a membership of an earlier account, a namespace deleted with an invitation in it.
 #   browser       a real browser signs in (the set-up pages, the step-up levels, the realm's flow); browser-totp also asks for the code app in the mail.
 #   reservation   the name is reserved at authn (authn >= 0.82.0) and released on withdrawal.
+#   names         a UserLifecycle (not an invitation) and people whose username on the platform differs from the one at the identity provider: whose account
+#                 is disabled, whose grants go, and what is said when the owner of a name cannot be told.
 #   failures-gap  only the rows about an invitation deleted, or replaced under the same name, between the last check and the creation of
 #                 the account (prints PARTIAL; for a quick look, never a substitute).
 #   failures-14b  only the rows about group rules that change before the first sign-in (prints PARTIAL; for a quick look, never a substitute).
@@ -3435,6 +3437,107 @@ PYEOF
   DONE=1
 }
 
+# ---------------------------------------------------------------------------------------------------------------------
+# names: a UserLifecycle and a person whose username on the platform is not the one at the identity provider. Real Keycloak, authn and sign-ins.
+NN=e2e-names-ns
+nm_person() { # nm_person <username at Keycloak>: an account with a password, in the group authn admits
+  local u=$1 pw id; pw=$(pw_for "$u"); note_addr "nm-${u//./-}@e2e.example.com"
+  jq -n --arg u "$u" --arg p "$pw" --arg m "nm-${u//./-}@e2e.example.com" '{username: $u, email: $m, emailVerified: true, firstName: "E2E", lastName: "Names", enabled: true, credentials: [{type: "password", value: $p, temporary: false}]}' > "$W/nm.json"
+  A -X POST "$KC/admin/realms/$REALM/users" -d @"$W/nm.json" -o /dev/null || return 1
+  id=$(kcuid "$u"); [ -n "$id" ] && [ "$id" != ERR ] && A -X PUT "$KC/admin/realms/$REALM/users/$id/groups/$(kcgroupid "$ALLOWED")" -o /dev/null; }
+nm_signin() { signin "$1" "$(pw_for "$1")"; echo "$SIGNIN"; }
+nm_bind() { kubectl -n "$NN" create rolebinding "of-$1" --clusterrole=view --user="$1" >/dev/null 2>&1; }
+nm_bound() { local o; if o=$(kubectl -n "$NN" get rolebinding "of-$1" -o name 2>&1); then echo there; elif grep -q NotFound <<<"$o"; then echo gone; else echo ERR; fi; }
+nm_ul() { # nm_ul <object> <username> [Active|Deactivated]
+  kubectl apply -f - >/dev/null <<EOF
+apiVersion: identity.krateo.io/v1alpha1
+kind: UserLifecycle
+metadata: {name: $1}
+spec:
+  username: "$2"
+  state: ${3:-Deactivated}
+  targetNamespaces: [$NN]
+  identityProvider:
+    type: keycloak
+    baseURL: http://kcproxy.idp.svc.cluster.local:8080
+    realm: $REALM
+    clientID: identity-lifecycle
+    clientSecretRef: {name: "$ILC_SECRET_NAME", namespace: krateo-system, key: "$ILC_SECRET_KEY"}
+EOF
+}
+uj() { local o; o=$(kubectl get userlifecycle "$1" -o json 2>/dev/null) || { echo ERR; return 1; }; jq -r "$2" <<<"$o"; }
+# the state in one word: <phase>/<NamesChecked status>/<reason>
+nm_state() { uj "$1" '[.status.conditions[]? | select(.type == "NamesChecked")][0] as $n | "\(.status.phase // "none")/\($n.status // "none")/\($n.reason // "none")"'; }
+nm_list() { uj "$1" 'if .status.platformUsernamesDeterminedAt then ((.status.platformUsernames // []) | join(",") | if . == "" then "nobody" else . end) else "not-determined" end'; }
+nm_poll() { uj "$1" '.status.conditions[]? | select(.type == "GrantsChecked") | .lastTransitionTime'; }
+nm_nextpoll() { local a b i; a=$(nm_poll "$1"); for ((i = 0; i < 90; i += 3)); do b=$(nm_poll "$1"); [ -n "$b" ] && [ "$b" != ERR ] && [ "$b" != "$a" ] && return 0; sleep 3; done; return 1; }
+nm_enabled() { kcget "$(kcuid "$1")" .enabled; }
+arm_names() {
+  LEAK_NAME=e2e-ada; LEAK_MIN_STATUSES=1; LEAK_MIN_IDS=1; LEAK_MIN_MSGS=1; setup_stack; control_arm; smoke_stop && return 0; canary || return 0
+  # one invitation with an account: the leak search at the end needs its status and messages
+  await 150 "the invitation reaches MailSent" MailSent phase "$ADA"
+  local u
+  kubectl create ns "$NN" >/dev/null
+  step "N0. the people: two names each, and one who is never touched"
+  for u in alice.smith john.doe johndoe eve.new eve.none carol.away dora.plat plain-one keep.me rita.old; do nm_person "$u" || die "the account $u"; done; pass "ten accounts at Keycloak"
+  nm_bind keepme && nm_bind alicesmith && nm_bind johndoe && nm_bind evenew && nm_bind carolaway && nm_bind doraplat && nm_bind plain-one && nm_bind ritaold && pass "a grant for each, under the platform's username" || die "grants"
+  for u in alice.smith john.doe carol.away dora.plat plain-one keep.me rita.old; do expect "$(nm_signin "$u")" ok "$u signs in through Keycloak and authn"; done
+  for u in alicesmith johndoe carolaway doraplat plain-one keepme ritaold; do await 30 "authn issued the username $u" signed-in clientconfig "$u"; done
+  case "$(nm_signin johndoe)" in authn:4??) pass "johndoe, whose username would be the same as john.doe's, is refused by authn ($SIGNIN)";; *) fail "johndoe was not refused: $SIGNIN";; esac
+
+  step "N1. confirmed: the account at Keycloak is disabled, the grant under the platform's username goes, nobody else's does"
+  nm_ul nm-alice alice.smith
+  await 90 "alice.smith is de-provisioned, the names confirmed" Deprovisioned/True/Confirmed nm_state nm-alice
+  expect "$(nm_bound alicesmith)" gone "the grant of alicesmith is gone"; expect "$(nm_list nm-alice)" alicesmith "the status names the platform's username"
+  expect "$(nm_enabled alice.smith)" false "the account is disabled"; expect "$(nm_bound keepme)/$(nm_enabled keep.me)" there/true "control: another person's grant and account are untouched in the same pass"
+  expect "$(uj nm-alice .status.accountID)" "$(kcuid alice.smith)" "the status notes the account's id"
+
+  step "N2. the platform's username belongs to another identity: nothing under it is touched, and it is not called done"
+  nm_ul nm-johndoe johndoe
+  await 90 "johndoe (refused at sign-in) is not de-provisioned: another identity holds the name" Deprovisioning/False/NameHeldByAnother nm_state nm-johndoe
+  nm_nextpoll nm-johndoe && nm_nextpoll nm-johndoe && pass "two more passes went by" || fail "no further passes"
+  expect "$(nm_bound johndoe)/$(nm_enabled john.doe)" there/true "john.doe keeps the grant and the account"; expect "$(nm_enabled johndoe)" false "the account that was meant is disabled all the same"
+
+  step "N3. nobody has signed in with the name"
+  nm_ul nm-evenew eve.new; nm_ul nm-evenone eve.none
+  await 90 "a grant is there: left for a person to decide, not done" Deprovisioning/False/OwnerUnknown nm_state nm-evenew
+  await 90 "no grant is there: done" Deprovisioned/True/Confirmed nm_state nm-evenone
+  expect "$(nm_bound evenew)" there "the grant nobody owns is still there"; expect "$(nm_list nm-evenone)" nobody "'nobody signed in' is told from 'not determined'"
+
+  step "N4. authn does not answer: the account is disabled, no grant is touched; it finishes by itself afterwards"
+  authn_heard "N4"; px_rule '{"target":"authn","method":"POST","path":"/usernames/check","action":"down"}' && pass "authn's check is silenced at the proxy"
+  nm_ul nm-carol carol.away
+  await 90 "not done while authn is silent" Deprovisioning/False/IdentityNotChecked nm_state nm-carol
+  nm_nextpoll nm-carol && pass "another pass went by" || fail "no further pass"
+  expect "$(nm_enabled carol.away)" false "the account is disabled without authn"; expect "$(nm_bound carolaway)/$(nm_list nm-carol)" there/not-determined "the grant is still there, the names say 'not determined'"
+  px_clear; await 200 "with authn back it finishes" Deprovisioned/True/Confirmed nm_state nm-carol; expect "$(nm_bound carolaway)" gone "and the grant is gone"
+
+  step "N5. the platform's username in spec.username: Keycloak has no such account, so nothing was disabled and it is not done"
+  nm_ul nm-dora doraplat
+  await 90 "no such account at Keycloak: not done" Deprovisioning/False/UserNotFound nm_state nm-dora
+  expect "$(nm_enabled dora.plat)" true "the person's account is as it was"
+
+  step "N6. one name for both sides: as before"
+  nm_ul nm-plain plain-one
+  await 90 "plain-one is de-provisioned" Deprovisioned/True/Confirmed nm_state nm-plain; expect "$(nm_bound plain-one)/$(nm_enabled plain-one)" gone/false "grant gone, account disabled"
+
+  step "N7. the username is given to another account after the deactivation: that account and its grants are left alone"
+  nm_ul nm-rita rita.old; await 90 "rita.old is de-provisioned" Deprovisioned/True/Confirmed nm_state nm-rita
+  local OLD; OLD=$(kcuid rita.old)
+  A -X DELETE "$KC/admin/realms/$REALM/users/$OLD" -o /dev/null && nm_person rita.old && [ "$(kcuid rita.old)" != "$OLD" ] && pass "the account is made again: same username, another id" || die "the account made again"
+  nm_bind ritaold && pass "with a grant of its own"
+  await 90 "the object says that the username belongs to another account" Deprovisioning/False/AccountChanged nm_state nm-rita
+  nm_nextpoll nm-rita; expect "$(nm_enabled rita.old)/$(nm_bound ritaold)" true/there "the new account is enabled and keeps its grant"
+  nm_ul nm-rita rita.old Active; nm_ul nm-alice alice.smith Active
+  await 90 "control: alice.smith comes back: the account is enabled again" true nm_enabled alice.smith
+  await 60 "and the names are removed from the status" not-determined nm_list nm-alice
+  expect "$(nm_enabled rita.old)" true "rita.old's new account is as it was"
+
+  step "N8. after everything: the person who was never named is untouched"
+  expect "$(nm_bound keepme)/$(nm_enabled keep.me)" there/true "keep.me has grant and account"
+  check_ctrl_log "names"; collect statuses; leak_search
+}
+
 if [ -n "${RENDER_ONLY:-}" ]; then render_only; else
 case "$ARM" in
   core) : "${IMAGE:?}"; arm_core;;
@@ -3443,6 +3546,7 @@ case "$ARM" in
   failures-gap) : "${IMAGE:?}"; arm_failures_gap;;
   browser) : "${IMAGE:?}"; arm_browser;;
   reservation) arm_reservation;;
+  names) : "${IMAGE:?}"; arm_names;;
   upgrade-off) : "${IMAGE:?}" "${AUTHN_CHARTS:?}" "${AUTHN_IMAGE_DIGEST:?}"; arm_upgrade_off;;
   *) echo "unknown ARM '$ARM'"; exit 2;;
 esac

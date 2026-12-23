@@ -6,13 +6,15 @@ name: e2e-accountinvitation-flow
 #   failures     the ways the journey goes wrong or is cut short (the longest arm)
 #   browser      a real browser signs in; browser-totp also asks for the code app in the mail
 #   reservation  the name is reserved at authn
+#   names        a deactivation, for people whose username on the platform differs from the one at the identity provider
 #   upgrade-off  an earlier release (UPGRADE_FROM) runs with access requests in it; this tree goes over it with the feature off, then on, then off again
 # Every arm ends with a search of everything it produced for mail links, tokens, passwords, secrets, ids and addresses.
 #
 # WHICH ARMS RUN
 #   pull request   core always; when the invitation's own files change (its controller, API, chart templates, this test): browser,
 #                  browser-totp and reservation as well; when its controller, its API or internal/provisioning change: failures as well
-#                  (that is where its rows can break); when the chart changes: upgrade-off as well. The label e2e-full adds all of them, and runs them on a draft too.
+#                  (that is where its rows can break); when the UserLifecycle controller or the Keycloak client changes: names as well;
+#                  when the chart changes: upgrade-off as well. The label e2e-full adds all of them, and runs them on a draft too.
 #   push to main   core
 #   every night    all arms (on the default branch)
 #   by hand        all arms, or the one named in the input "arm"
@@ -30,7 +32,7 @@ on:
   workflow_dispatch:
     inputs:
       arm:
-        description: "one arm (core, failures, browser, browser-totp, reservation, upgrade-off), or all"
+        description: "one arm (core, failures, browser, browser-totp, reservation, names, upgrade-off), or all"
         default: all
       kog_version:
         description: "keycloak-config-kog chart version (empty: the env block)"
@@ -142,6 +144,7 @@ jobs:
             {"arm":"browser",      "min_pass":128, "timeout":30},
             {"arm":"browser-totp", "min_pass":123, "timeout":30},
             {"arm":"reservation",  "min_pass":123, "timeout":40},
+            {"arm":"names",        "min_pass":100, "timeout":40},
             {"arm":"upgrade-off",  "min_pass":287, "timeout":60}
           ]'
           arms=core
@@ -156,6 +159,9 @@ jobs:
               fi
               if grep -qE '^(internal/controllers/accountinvitation/|apis/accountinvitation/|internal/provisioning/)' <<<"$changed"; then
                 arms="$arms failures"
+              fi
+              if grep -qE '^(internal/controllers/userlifecycle/|apis/userlifecycle/|internal/clients/idp/|hack/e2e-accountinvitation-flow\.sh|\.github/workflows/e2e-accountinvitation-flow\.yaml)' <<<"$changed"; then
+                arms="$arms names"
               fi
               if grep -qE '^(helm/|hack/e2e-accountinvitation-flow\.sh|\.github/workflows/e2e-accountinvitation-flow\.yaml)' <<<"$changed"; then
                 arms="$arms upgrade-off"
