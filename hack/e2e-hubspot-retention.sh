@@ -74,6 +74,7 @@ keep() {
   kubectl -n "$KS" exec deploy/otel -c reader -- cat /data/logs.json > "$KEEP_DIR/collector-$1.json" 2>/dev/null
   kubectl -n "$KS" logs deploy/identity-lifecycle-controller --timestamps > "$KEEP_DIR/controller-$1.log" 2>&1
   kubectl -n "$KS" get pods -o wide > "$KEEP_DIR/pods-$1.txt" 2>&1
+  for v in $(compgen -v UID_); do printf '%s=%s\n' "$v" "${!v:-}"; done > "$KEEP_DIR/uids-$1.txt"
 }
 # dump_cleanup <uid>: every crm_cleanup record of the request, one line each: time, observed time, phase, outcome, request id, body,
 # and the resource attributes of the record's batch (the pod that sent it).
