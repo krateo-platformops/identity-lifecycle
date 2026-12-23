@@ -808,9 +808,18 @@ expect "$(sar delete widgets.templates.krateo.io tabs e2e-admin admins)" no "a d
 [ "$FAILS" = "$F0" ] || { echo "      last review reason: $(cat "$W/sar.reason")"; kubectl -n $NS get role,rolebinding identity-lifecycle-deciders -o yaml | grep -v "^  \(uid\|resourceVersion\|creationTimestamp\)" | sed 's/^/      /'; }
 fi
 
+# CONSENT_FORM_HOLD=<empty directory>: keep this installation for the form's run (hack/consent-form/README.md).
+# At the end of the run by default; CONSENT_FORM_HOLD_AT=start holds right after the installation and ends the run
+# when the hold ends (the rows are not run).
+hold_for_form() {
+  mkdir -p "$CONSENT_FORM_HOLD" && cp -R "$W/identity-lifecycle" "$W/values.yaml" "$W/helm" "$CONSENT_FORM_HOLD/"
+  echo "HELD  the installation is kept for the form run: export CONSENT_FORM_DIR=$CONSENT_FORM_HOLD and use hack/consent-form/switch.sh 1|2|3; the intake is at http://localhost:18090; touch $CONSENT_FORM_HOLD/stop to end"
+  while [ ! -e "$CONSENT_FORM_HOLD/stop" ]; do sleep 5; done
+}
 pf krateo-system svc/identity-lifecycle-intake 18090 80
 IN=http://localhost:18090/request-access/api/v1/requests
 waitFor 30 curl -sf -o /dev/null http://localhost:18090/healthz || { fail "intake port-forward"; exit 1; }
+[ -z "${CONSENT_FORM_HOLD:-}" ] || [ "${CONSENT_FORM_HOLD_AT:-}" != start ] || { hold_for_form; exit 0; }
 CTRL_POD=$(kubectl -n krateo-system get pod -l app.kubernetes.io/name=identity-lifecycle -o jsonpath='{.items[0].metadata.name}')
 pf krateo-system "pod/$CTRL_POD" 18081 8080
 body() { # body <email> [website]: the form, which carries no username
@@ -2156,12 +2165,8 @@ fi
 CONSENT_VALUES=(-f "$W/values.yaml")
 . "$ROOT/hack/e2e-consent.sh"
 
-# CONSENT_FORM_HOLD=<empty directory>: keep this installation for the form's run (hack/consent-form/README.md).
-if [ -n "${CONSENT_FORM_HOLD:-}" ]; then
-  mkdir -p "$CONSENT_FORM_HOLD" && cp -R "$W/identity-lifecycle" "$W/values.yaml" "$W/helm" "$CONSENT_FORM_HOLD/"
-  echo "HELD  the installation is kept for the form run: export CONSENT_FORM_DIR=$CONSENT_FORM_HOLD and use hack/consent-form/switch.sh 1|2|3; the intake is at http://localhost:18090; touch $CONSENT_FORM_HOLD/stop to end"
-  while [ ! -e "$CONSENT_FORM_HOLD/stop" ]; do sleep 5; done
-fi
+
+[ -z "${CONSENT_FORM_HOLD:-}" ] || hold_for_form
 
 echo
 kubectl -n $NS get accessrequests -o wide

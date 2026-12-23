@@ -5,13 +5,28 @@ For the form's real run against this service on a disposable cluster. It reuses 
 does not install anything of its own. The texts are examples, not consent wording; the first tick is
 kind `consent` (a CRM copy of a `notice` is refused).
 
+## Which commit, which image
+
+It belongs to the commit that holds this directory (the head of the branch it is handed over on): the chart
+the run installs is this tree's `helm/identity-lifecycle`, and the image must be built from the same
+commit, the way `.github/workflows/e2e-accessrequest.yaml` does it:
+
+    docker build -t identity-lifecycle:e2e .
+    kind create cluster --name e2e --kubeconfig "$KUBECONFIG" --wait 120s
+    kind load docker-image identity-lifecycle:e2e --name e2e
+
+then `EXPECT_CONTEXT=kind-e2e IMAGE=identity-lifecycle:e2e`, with the other inputs
+(`REALM_RENDERED`, `AUTHN_CHARTS`, ...) as that workflow prepares them.
+
 ## Install and hold
 
 Run `hack/e2e-accessrequest.sh` as its header says, with one more variable:
 
     CONSENT_FORM_HOLD=<an empty directory> hack/e2e-accessrequest.sh
 
-After its checks (including the consent rows, which leave the feature OFF) it copies the chart and
+Add `CONSENT_FORM_HOLD_AT=start` to hold right after the installation (the e2e rows are not run, and the
+run ends when the hold ends); without it the hold comes after all the rows, which takes much longer. Either way, with the
+consent feature OFF at that point, it copies the chart and
 the values it used into that directory, prints the commands below and **waits** with the intake's
 port-forward open at `http://localhost:18090` (the form's backend address). It ends when
 `<directory>/stop` exists. The mail sink and the other ports are the ones the run prints.
