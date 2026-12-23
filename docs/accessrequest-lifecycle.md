@@ -119,8 +119,9 @@ do (the controller treats any deletion the same way, whoever makes it):
   (twice the CRM client's longest write, so that a write begun just before has ended), and from the moment a cleanup has begun, the
   request's other work writes nothing more to that copy (an outcome update, or a copy not yet sent; condition `CRMSynced` False,
   reason `HandedOver`, no failure counted). The cleanup itself begins exactly at the end of the window, never later, and finds
-  nothing for a copy that never got through: the apiserver is read again just before each CRM write, so a contact the cleanup archived or erased is not written to or
-  created anew. The two writers of the request's status do not overwrite each other: a write carries what its own pass changed.
+  nothing for a copy that never got through. The apiserver is read again just before each CRM write, so a contact the cleanup archived
+  or erased is not written to or created anew. With the copy on, the controller refuses to start when the retention window is not
+  longer than twice that margin. The two writers of the request's status do not overwrite each other: a write carries what its own pass changed.
 - keep the decision's record: afterwards the rejection or approval survives only in your
   apiserver audit log and, where it is on, HubSpot.
 
