@@ -85,6 +85,10 @@ state. To remove one by hand, as an administrator the policy allows: `kubectl la
 in `userLifecycle.accessMark.label`). Switched on again, an Active person's mark is taken off at the next pass, and the mark of a
 Deactivated person stays and is not recorded a second time.
 
+An Active person whose marked namespace is owned under a name that is not their username in the platform's form, and who has no names
+noted from an earlier deactivation, keeps that mark: the controller does not ask authn for an Active person and does not guess. An
+administrator removes such a mark by hand as above.
+
 ## GrantsRemoved
 
 A condition on the UserLifecycle, written while a Deactivated person has any of the settings above on, removed when the person is `Active`.

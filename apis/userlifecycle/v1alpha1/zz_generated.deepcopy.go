@@ -201,6 +201,10 @@ func (in *UserLifecycleStatus) DeepCopyInto(out *UserLifecycleStatus) {
 		in, out := &in.DeactivatedAt, &out.DeactivatedAt
 		*out = (*in).DeepCopy()
 	}
+	if in.LastGrantDeletedAt != nil {
+		in, out := &in.LastGrantDeletedAt, &out.LastGrantDeletedAt
+		*out = (*in).DeepCopy()
+	}
 	if in.Left != nil {
 		in, out := &in.Left, &out.Left
 		*out = make([]Left, len(*in))
@@ -211,10 +215,13 @@ func (in *UserLifecycleStatus) DeepCopyInto(out *UserLifecycleStatus) {
 		*out = new(int)
 		**out = **in
 	}
-	if in.SessionLifetimeSeconds != nil {
-		in, out := &in.SessionLifetimeSeconds, &out.SessionLifetimeSeconds
-		*out = new(int64)
-		**out = **in
+	if in.AccessEndsBy != nil {
+		in, out := &in.AccessEndsBy, &out.AccessEndsBy
+		*out = (*in).DeepCopy()
+	}
+	if in.AccountDisabledSeenAt != nil {
+		in, out := &in.AccountDisabledSeenAt, &out.AccountDisabledSeenAt
+		*out = (*in).DeepCopy()
 	}
 	if in.AccountDisabledAt != nil {
 		in, out := &in.AccountDisabledAt, &out.AccountDisabledAt
