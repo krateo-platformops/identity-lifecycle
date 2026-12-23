@@ -116,8 +116,11 @@ type UserLifecycleOptions struct {
 // AccessMarkOptions: the label put on the namespaces of a Deactivated person.
 type AccessMarkOptions struct {
 	Enabled bool
-	// OwnerLabel is the namespace label whose value is the person's username: the namespaces the mark goes on.
-	OwnerLabel string
+	// NamespaceSelector (labels) says which namespaces belong to people at all; the person's own are among them.
+	NamespaceSelector map[string]string
+	// OwnerAnnotation is the namespace annotation whose value is the exact platform username of the owner. It alone decides whose a
+	// namespace is.
+	OwnerAnnotation string
 	// Label and Value are the mark itself.
 	Label string
 	Value string

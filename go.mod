@@ -7,7 +7,7 @@ toolchain go1.26.10
 require (
 	github.com/go-logr/logr v1.4.4
 	github.com/google/cel-go v0.29.0
-	github.com/krateo-platformops/audit v0.25.0
+	github.com/krateo-platformops/audit v0.30.0-rc.1
 	github.com/krateo-platformops/plumbing v1.145.0
 	github.com/krateo-platformops/provider-runtime v1.8.2
 	github.com/prometheus/client_golang v1.24.1

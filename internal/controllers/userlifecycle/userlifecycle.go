@@ -100,8 +100,8 @@ const (
 	auditActionRevokeBinding  = "revoke.binding"
 	auditActionRevokeIdentity = "revoke.identity"
 	auditActionRevokeClient   = "revoke.client_grant"
-	auditActionMarkSet        = "access.mark.set"
-	auditActionMarkRemove     = "access.mark.remove"
+	auditActionMarkSet        = audit.ActionAccessMarkSet
+	auditActionMarkRemove     = audit.ActionAccessMarkRemove
 )
 
 // tracerName is the instrumentation scope for the reconcile spans that make
@@ -858,16 +858,19 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 	}
 
 	// 2. Mark the person's namespaces, before anything is deleted: the policies that make bindings leave a marked namespace alone.
-	// A namespace that cannot be marked stops the pass, so that nothing is deleted that would be made again.
+	// A mark that cannot be set does not stop the deletions: a leaver must not keep access for that reason. GrantsRemoved says
+	// MarkMissing, with the answer, and the next pass tries again.
 	var owned []corev1.Namespace
 	marked := 0
+	markFailed := false
 	if e.markOn() {
-		if owned, err = e.ownerNamespaces(ctx, names.search); err != nil {
-			return err
-		}
-		if marked, err = e.setMarks(ctx, cr, owned); err != nil {
+		var err error
+		if owned, _, err = e.ownerNamespaces(ctx, names.markNames()); err != nil {
 			setGrantsRemoved(cr, verdict{status: metav1.ConditionFalse, reason: userlifecyclev1alpha1.ReasonMarkMissing, message: err.Error()}, metav1.NewTime(e.clock()))
-			return err
+			markFailed = true
+		} else if marked, err = e.setMarks(ctx, cr, owned); err != nil {
+			setGrantsRemoved(cr, verdict{status: metav1.ConditionFalse, reason: userlifecyclev1alpha1.ReasonMarkMissing, message: err.Error()}, metav1.NewTime(e.clock()))
+			markFailed = true
 		}
 		if marked > 0 {
 			e.deletions.note(cr.UID, e.clock()) // the policies may answer the mark: the second look waits for them
@@ -892,6 +895,13 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 			return err
 		}
 		found, _ = e.splitShared(found, names.search)
+	}
+
+	// The time of the deletion is committed before the first one is sent: a pass that dies in between only makes the second look wait.
+	if e.endOn() && found.count() > len(found.waiting()) {
+		if err := e.commitLastDeletion(ctx, cr); err != nil {
+			return err
+		}
 	}
 
 	// Bindings are deleted with foreground propagation: a binding stays, with a
@@ -987,7 +997,7 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 	}
 	// Only with a setting on, and only over a verdict that is about the work itself: a reason about the names, or about the settings, that
 	// Observe wrote is not hidden by what this pass did.
-	if e.endOn() && (marked > 0 || revoked > 0) && workReason(cr) {
+	if e.endOn() && !markFailed && (marked > 0 || revoked > 0) && workReason(cr) {
 		setGrantsRemoved(cr, verdict{status: metav1.ConditionFalse, reason: userlifecyclev1alpha1.ReasonWorking, message: fmt.Sprintf(
 			"marked %d namespace(s) and deleted %d grant(s); the search is repeated at least %s after the last change", marked, revoked, e.secondLook())}, metav1.NewTime(e.clock()))
 	}

@@ -334,19 +334,31 @@ setting that is at its default: the controller treats an unset variable as off, 
 {{- $ul := .Values.userLifecycle | default dict -}}
 {{- $mark := $ul.accessMark | default dict -}}
 {{- if $mark.enabled }}
-{{- if not $mark.ownerLabel }}
-{{- fail "userLifecycle.accessMark.ownerLabel is required with userLifecycle.accessMark.enabled: it is the namespace label whose value is the person's username, which is how the person's namespaces are found" }}
+{{- if not $mark.namespaceSelector }}
+{{- fail "userLifecycle.accessMark.namespaceSelector is required with userLifecycle.accessMark.enabled: it says which namespaces belong to people" }}
+{{- end }}
+{{- if not $mark.ownerAnnotation }}
+{{- fail "userLifecycle.accessMark.ownerAnnotation is required with userLifecycle.accessMark.enabled: its value is the platform username of the namespace's owner" }}
 {{- end }}
 {{- if not ($ul.admissionPolicy | default dict).enabled }}
 {{- fail "userLifecycle.accessMark.enabled requires userLifecycle.admissionPolicy.enabled: the controller may patch namespaces only under the policy that limits it to the mark label and the trigger annotation" }}
 {{- end }}
-{{- if eq $mark.ownerLabel $mark.label }}
-{{- fail "userLifecycle.accessMark.ownerLabel and userLifecycle.accessMark.label are the same label" }}
+{{- if hasKey $mark.namespaceSelector $mark.label }}
+{{- fail "userLifecycle.accessMark.label is in userLifecycle.accessMark.namespaceSelector: the mark would take a namespace out of the people's namespaces" }}
+{{- end }}
+{{- if eq $mark.ownerAnnotation $mark.triggerAnnotation }}
+{{- fail "userLifecycle.accessMark.ownerAnnotation and userLifecycle.accessMark.triggerAnnotation are the same annotation" }}
+{{- end }}
+{{- $pairs := list }}
+{{- range $k, $v := $mark.namespaceSelector }}
+{{- $pairs = append $pairs (printf "%s=%s" $k $v) }}
 {{- end }}
 - name: IDENTITY_LIFECYCLE_UL_ACCESS_MARK
   value: "true"
-- name: IDENTITY_LIFECYCLE_UL_OWNER_LABEL
-  value: {{ $mark.ownerLabel | quote }}
+- name: IDENTITY_LIFECYCLE_UL_NAMESPACE_SELECTOR
+  value: {{ join "," $pairs | quote }}
+- name: IDENTITY_LIFECYCLE_UL_OWNER_ANNOTATION
+  value: {{ $mark.ownerAnnotation | quote }}
 - name: IDENTITY_LIFECYCLE_UL_MARK_LABEL
   value: {{ $mark.label | quote }}
 - name: IDENTITY_LIFECYCLE_UL_MARK_VALUE

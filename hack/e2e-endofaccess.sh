@@ -6,14 +6,14 @@
 #   usage: KUBECONFIG=<disposable kind cluster> IL_IMAGE=<image already loaded into the cluster> hack/e2e-endofaccess.sh
 #
 # STAND-IN FOR THE POLICIES THAT MAKE BINDINGS. The platform's own policies are not public, so this script runs a loop (as the cluster
-# administrator, from this shell) that does what such a policy does: for every namespace that names a person (label example.com/owner)
+# administrator, from this shell) that does what such a policy does: for every namespace that is a person's (label example.com/tenant, annotation example.com/tenant-username)
 # and does not carry the mark label, it makes two RoleBindings in it and one ClusterRoleBinding for the person; a marked namespace gets
 # nothing. It proves the controller's side (the mark comes first, the bindings go and stay gone, the second look, GrantsRemoved). It does
 # NOT prove the real policies: that needs them (and, for "the policy engine is down while marking", the engine itself).
 #
 # Proves (PASS/FAIL lines), numbered 1 to 8, as the proofs of ending a person's access:
 #   1. mario's generated bindings (two RoleBindings in each of his two namespaces and a ClusterRoleBinding) are all gone, still gone
-#      after 60 s, GrantsRemoved is True/NothingLeft with observedGeneration = generation; luigi (control) is untouched, same UIDs.
+#      after 60 s, GrantsRemoved is True/NothingLeft with grantsRemovedObservedGeneration = generation; luigi (control) is untouched, same UIDs.
 #   2. NEGATIVE CONTROL: with the mark switched off GrantsRemoved is never True (sara), the stand-in makes the bindings again.
 #   3. (not run: needs the real policy engine, and the engine down.)
 #   4. A binding that names mario and a colleague is not touched (same resourceVersion), is named (SharedBindings, status.left), the
@@ -103,13 +103,16 @@ done
 enabled() { local v; v=$(A "$KC/admin/realms/c4/users?username=$1&exact=true" | jq -r '.[0].enabled'); echo "${v:-<read failed>}"; }
 expect "$(enabled mario.rossi)" "true" "mario.rossi exists and is enabled"
 
+mkns() { # mkns <namespace> <platform username of the owner>
+  kubectl create ns "$1" >/dev/null && kubectl label ns "$1" example.com/tenant=true >/dev/null && kubectl annotate ns "$1" "example.com/tenant-username=$2" >/dev/null
+}
 step "3. Namespaces of the people, a stand-in for the policies that make bindings, and the grants"
 for ns in person-mario-a person-mario-b; do
-  kubectl create ns "$ns" >/dev/null && kubectl label ns "$ns" example.com/owner=mario.rossi >/dev/null
+  mkns "$ns" mario.rossi
 done
-kubectl create ns person-luigi >/dev/null && kubectl label ns person-luigi example.com/owner=luigi.verdi >/dev/null
-kubectl create ns person-sara >/dev/null && kubectl label ns person-sara example.com/owner=sara.gialli >/dev/null
-kubectl create ns person-elena >/dev/null && kubectl label ns person-elena example.com/owner=elena.riva >/dev/null
+mkns person-luigi luigi.verdi
+mkns person-sara sara.gialli
+mkns person-elena elena.riva
 kubectl create ns tenant-a >/dev/null
 kubectl create ns krateo-system >/dev/null 2>&1
 kubectl -n krateo-system create secret generic identity-lifecycle-idp --from-literal=clientSecret="$CS" >/dev/null
@@ -117,7 +120,7 @@ kubectl -n krateo-system create secret generic identity-lifecycle-idp --from-lit
 # ClusterRoleBinding for the person; a marked namespace gets nothing. It runs once a second, as the cluster administrator.
 standin() {
   while :; do
-    for row in $(kubectl get ns -l example.com/owner -o json 2>/dev/null | jq -r '.items[] | select(.metadata.labels["example.com/access"] == null) | .metadata.name + ":" + .metadata.labels["example.com/owner"]'); do
+    for row in $(kubectl get ns -l example.com/tenant=true -o json 2>/dev/null | jq -r '.items[] | select(.metadata.labels["example.com/access"] == null) | .metadata.name + ":" + .metadata.annotations["example.com/tenant-username"]'); do
       ns=${row%%:*}; who=${row#*:}
       for n in 1 2; do kubectl -n "$ns" create rolebinding "generated-$n" --clusterrole=view --user="$who" >/dev/null 2>&1; done
       kubectl create clusterrolebinding "generated-${who//./-}" --clusterrole=view --user="$who" >/dev/null 2>&1
@@ -221,7 +224,9 @@ image:
 userLifecycle:
   accessMark:
     enabled: $1
-    ownerLabel: example.com/owner
+    namespaceSelector:
+      example.com/tenant: "true"
+    ownerAnnotation: example.com/tenant-username
     label: example.com/access
     value: none
     triggerAnnotation: example.com/rechecked-at
@@ -266,7 +271,7 @@ ULEOF
 }
 gr() { kubectl get userlifecycle "$1" -o jsonpath="{.status.conditions[?(@.type==\"GrantsRemoved\")].$2}"; }
 setstate() { kubectl patch userlifecycle "$1" --type merge -p "{\"spec\":{\"state\":\"$2\"}}" >/dev/null; }
-marked() { kubectl get ns -l "example.com/owner=$1,example.com/access=none" -o name | wc -l | tr -d ' '; }
+marked() { kubectl get ns -l "example.com/access=none" -o json | jq --arg u "$1" '[.items[] | select(.metadata.annotations["example.com/tenant-username"] == $u)] | length'; }
 audit_records() {
   kubectl -n idp exec deploy/otel -c reader -- cat /data/logs.json 2>/dev/null | audit_lines | jq -s '[.[] | .resourceLogs[]? | .scopeLogs[]? | .logRecords[]?
     | {a: ((.attributes // []) | map({(.key): (.value | to_entries[0].value)}) | add // {}), body: (.body.stringValue // "")}]'
@@ -281,7 +286,7 @@ expect "$(gr mario-rossi reason)" "NothingLeft" "reason NothingLeft"
 expect "$(count_bindings mario.rossi)" "0" "no binding names mario any more: the 4 RoleBindings, the ClusterRoleBinding and the one made by hand are gone"
 expect "$(marked mario.rossi)" "2" "both of mario's namespaces carry the mark"
 expect "$(marked luigi.verdi)$(marked sara.gialli)$(marked elena.riva)" "000" "nobody else's namespace is marked"
-expect "$(kubectl get userlifecycle mario-rossi -o jsonpath='{.status.observedGeneration}')" "$(kubectl get userlifecycle mario-rossi -o jsonpath='{.metadata.generation}')" "observedGeneration is the generation"
+expect "$(kubectl get userlifecycle mario-rossi -o jsonpath='{.status.grantsRemovedObservedGeneration}')" "$(kubectl get userlifecycle mario-rossi -o jsonpath='{.metadata.generation}')" "grantsRemovedObservedGeneration is the generation"
 expect "$(kubectl get userlifecycle mario-rossi -o jsonpath='{.status.leftTotal}')" "0" "status.leftTotal is 0 (written, not missing)"
 expect "$(kubectl get userlifecycle mario-rossi -o jsonpath='{.status.left}')" "" "status.left is empty"
 expect "$(kubectl get userlifecycle mario-rossi -o jsonpath='{.status.sessionLifetimeSeconds}')" "3600" "status.sessionLifetimeSeconds from the chart value"
@@ -348,9 +353,9 @@ step "7. (proof 7) mario is Active again, then deactivated a second time"
 setstate mario-rossi Active
 waitFor 60 sh -c '[ "$(kubectl get userlifecycle mario-rossi -o jsonpath={.status.phase})" = Active ]' && pass "mario-rossi is Active" || fail "phase: $(kubectl get userlifecycle mario-rossi -o jsonpath={.status.phase})"
 expect "$(marked mario.rossi)" "0" "the mark is off mario's namespaces"
-expect "$(kubectl get ns person-mario-a -o jsonpath='{.metadata.labels.example\.com/owner}')" "mario.rossi" "the owner label is where it was"
+expect "$(kubectl get ns person-mario-a -o jsonpath='{.metadata.annotations.example\.com/tenant-username}')" "mario.rossi" "the owner annotation is where it was"
 expect "$(gr mario-rossi status)" "" "GrantsRemoved is gone"
-expect "$(kubectl get userlifecycle mario-rossi -o jsonpath='{.status.leftTotal}{.status.observedGeneration}{.status.deactivatedAt}{.status.deprovisionedAt}{.status.sessionLifetimeSeconds}')" "" "leftTotal, observedGeneration, deactivatedAt, deprovisionedAt and sessionLifetimeSeconds are gone"
+expect "$(kubectl get userlifecycle mario-rossi -o jsonpath='{.status.leftTotal}{.status.grantsRemovedObservedGeneration}{.status.deactivatedAt}{.status.deprovisionedAt}{.status.sessionLifetimeSeconds}')" "" "leftTotal, grantsRemovedObservedGeneration, deactivatedAt, deprovisionedAt and sessionLifetimeSeconds are gone"
 expect "$(enabled mario.rossi)" "true" "mario's account is enabled again"
 for _ in $(seq 1 20); do [ "$(nrec access.mark.remove mario.rossi)" -ge 2 ] && break; sleep 2; done
 expect "$(nrec access.mark.remove mario.rossi)" "2" "OTLP: two access.mark.remove records for mario"

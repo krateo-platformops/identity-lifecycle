@@ -12,9 +12,9 @@ the person has through a group, which last as long as the sessions that were ope
 At every pass over a Deactivated person, also after `GrantsRemoved` is `True`:
 
 1. The account is disabled and its sessions are ended (as before).
-2. **Mark** (`userLifecycle.accessMark`): the person's namespaces, the ones whose `ownerLabel` label has one of the person's platform
-   usernames as its value, get the label `identity.krateo.io/access=none` (name and value are values). It is set before anything is
-   deleted, and a namespace that cannot be marked stops the pass: nothing is deleted that a policy would make again. If somebody takes the
+2. **Mark** (`userLifecycle.accessMark`): the person's namespaces, the ones that `namespaceSelector` finds whose `ownerAnnotation` annotation is exactly one of the person's
+   proven platform usernames (never the provider's name unless it is proven to be the platform's), get the label `identity.krateo.io/access=none` (name and value are values). It is set before anything is
+   deleted, and a mark that cannot be set does not stop the deletions (a leaver must not keep access for that reason); `GrantsRemoved` stays `False` with `MarkMissing`. If somebody takes the
    mark off, the next pass sets it again.
 3. **Delete**: RoleBindings and ClusterRoleBindings with a `User` subject that is one of the person's usernames (and, as before, the ones
    that carry the user label, and the identity resources named in `spec.identityResources`). Never by group.
@@ -34,8 +34,9 @@ When the person is `Active` again the mark and the trigger annotation are taken 
 
 | value | default | meaning |
 |---|---|---|
-| `userLifecycle.accessMark.enabled` | `false` | mark the person's namespaces. Needs `ownerLabel` and `admissionPolicy.enabled`. |
-| `userLifecycle.accessMark.ownerLabel` | `""` | the namespace label whose value is a username. Required with the mark. |
+| `userLifecycle.accessMark.enabled` | `false` | mark the person's namespaces. Needs `namespaceSelector`, `ownerAnnotation` and `admissionPolicy.enabled`. |
+| `userLifecycle.accessMark.namespaceSelector` | `{}` | labels that say which namespaces belong to people at all. Required with the mark; the mark label may not be in it. |
+| `userLifecycle.accessMark.ownerAnnotation` | `""` | the annotation whose value is the exact platform username of the owner; it alone decides whose a namespace is. Required with the mark. A selected namespace without it is never marked and is named in `GrantsRemoved` (and one Warning event); it does not keep `GrantsRemoved` from being True by itself, the second look catches bindings that come back there. |
 | `userLifecycle.accessMark.label`, `value` | `identity.krateo.io/access`, `none` | the mark. |
 | `userLifecycle.accessMark.triggerAnnotation` | `identity.krateo.io/access-rechecked-at` | changed when a binding came back. |
 | `userLifecycle.accessMark.administrators` | `groups: [system:masters]` | who else may write the mark (the admission policy). |
@@ -65,7 +66,7 @@ administrator takes the person out, with their own rights.
 ## GrantsRemoved
 
 A condition on the UserLifecycle, written while a Deactivated person has any of the settings above on, removed when the person is `Active`.
-`status.observedGeneration` is the generation it was computed for: read a `True` only when it equals `metadata.generation`.
+`status.grantsRemovedObservedGeneration` is the generation it was computed for: read a `True` only when it equals `metadata.generation`.
 
 | status / reason | meaning |
 |---|---|

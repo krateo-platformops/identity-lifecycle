@@ -23,8 +23,8 @@ controller:
 # Ending a Deactivated person's access (the UserLifecycle controller). Everything here is OFF by default: with the defaults the controller
 # does what it always did and the chart renders what it always did. Each part is its own switch.
 #
-#   accessMark: before anything is deleted, the namespaces that belong to the person (the ones whose `ownerLabel` label names the person's
-#     username) get a label, so that the policies that make bindings leave them alone; the label is taken off when the person is Active
+#   accessMark: before anything is deleted, the namespaces that belong to the person (the ones the `namespaceSelector` finds whose
+#     `ownerAnnotation` annotation is exactly one of the person's platform usernames) get a label, so that the policies that make bindings leave them alone; the label is taken off when the person is Active
 #     again. Needs the namespaces `list` and `patch` rights (rendered only with it on) and admissionPolicy.enabled, which limits what the
 #     controller may write there and who else may write the mark.
 #   admissionPolicy: native ValidatingAdmissionPolicies (Kubernetes 1.30 or later): the controller may change only the mark label and the
@@ -39,8 +39,11 @@ controller:
 userLifecycle:
   accessMark:
     enabled: false
-    # The namespace label whose value is the person's username. REQUIRED while the mark is enabled.
-    ownerLabel: ""
+    # Which namespaces belong to people at all (labels). REQUIRED while the mark is enabled, not empty.
+    namespaceSelector: {}
+    # The namespace annotation whose value is the exact platform username of the owner; it alone decides whose a namespace is.
+    # REQUIRED while the mark is enabled. A selected namespace without it is never marked and is named in GrantsRemoved.
+    ownerAnnotation: ""
     label: identity.krateo.io/access
     value: none
     # The annotation the controller changes on a namespace when a binding came back, so that the policies look at it again.

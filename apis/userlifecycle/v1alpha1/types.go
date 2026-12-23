@@ -329,10 +329,15 @@ type UserLifecycleStatus struct {
 	// +optional
 	DeactivatedAt *metav1.Time `json:"deactivatedAt,omitempty"`
 
-	// ObservedGeneration: the generation of the object the GrantsRemoved condition and left were last computed for. A GrantsRemoved
+	// LastGrantDeletedAt is the time of the last deletion of a grant of this person. It is committed to the API server before the
+	// deletion is sent, so that the second look counts from it also after a restart; a crash in between only makes the wait longer.
+	// +optional
+	LastGrantDeletedAt *metav1.Time `json:"lastGrantDeletedAt,omitempty"`
+
+	// GrantsRemovedObservedGeneration: the generation of the object the GrantsRemoved condition and left were last computed for. A GrantsRemoved
 	// that is True counts for the object as it is only when this equals metadata.generation. Set only together with GrantsRemoved.
 	// +optional
-	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+	GrantsRemovedObservedGeneration int64 `json:"grantsRemovedObservedGeneration,omitempty"`
 
 	// Left: up to 20 grants that are still there, each with the reason; leftTotal says how many there are. Set only with
 	// GrantsRemoved.

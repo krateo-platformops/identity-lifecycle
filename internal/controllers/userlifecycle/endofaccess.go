@@ -17,8 +17,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -32,9 +30,10 @@ import (
 // option.UserLifecycleOptions); with all of it off no line of this file runs.
 
 const (
-	reasonAccessMarked   plumbingevent.Reason = "AccessMarked"
-	reasonAccessUnmarked plumbingevent.Reason = "AccessUnmarked"
-	reasonGrantsCameBack plumbingevent.Reason = "GrantsCameBack"
+	reasonAccessMarked      plumbingevent.Reason = "AccessMarked"
+	reasonOwnerNoAnnotation plumbingevent.Reason = "NamespaceOwnerUnknown"
+	reasonAccessUnmarked    plumbingevent.Reason = "AccessUnmarked"
+	reasonGrantsCameBack    plumbingevent.Reason = "GrantsCameBack"
 
 	actionMarkAccess plumbingevent.Action = "MarkAccess"
 
@@ -217,28 +216,50 @@ func refsOf(g grants) []grantRef {
 
 // --- the mark ---------------------------------------------------------------
 
-// ownerNamespaces are the namespaces whose owner label names one of the usernames. Read from the API server, never from a cache: it
-// is what decides whether a namespace is marked.
-func (e *external) ownerNamespaces(ctx context.Context, names []string) ([]corev1.Namespace, error) {
-	var values []string
-	for _, n := range names {
-		if labelSafe(n) && n != "" && !slices.Contains(values, n) {
-			values = append(values, n) // a name that is no label value cannot be the value of a label
-		}
-	}
-	if len(values) == 0 {
-		return nil, nil
-	}
-	req, err := labels.NewRequirement(e.ul.AccessMark.OwnerLabel, selection.In, values)
-	if err != nil {
-		return nil, fmt.Errorf("cannot build the selector of the person's namespaces: %w", err)
-	}
+// ownerNamespaces reads the namespaces the selector finds (from the API server, never from a cache: it is what decides whether a
+// namespace is marked) and sorts them by the owner annotation, which alone says whose a namespace is. owned are the ones whose annotation
+// is exactly one of the names; unattributed are the ones that carry none (never marked, named in the status); the others are somebody
+// else's and are not looked at again.
+func (e *external) ownerNamespaces(ctx context.Context, names []string) (owned []corev1.Namespace, unattributed []string, err error) {
+	m := e.ul.AccessMark
 	list := &corev1.NamespaceList{}
-	if err := e.nsReader.List(ctx, list, client.MatchingLabelsSelector{Selector: labels.NewSelector().Add(*req)}); err != nil {
-		return nil, fmt.Errorf("cannot list the person's namespaces: %w", err)
+	if err := e.nsReader.List(ctx, list, client.MatchingLabels(m.NamespaceSelector)); err != nil {
+		return nil, nil, fmt.Errorf("cannot list the namespaces of people: %w", err)
 	}
 	sort.Slice(list.Items, func(i, j int) bool { return list.Items[i].Name < list.Items[j].Name })
-	return list.Items, nil
+	for _, ns := range list.Items {
+		switch who, ok := ns.Annotations[m.OwnerAnnotation]; {
+		case !ok || who == "":
+			unattributed = append(unattributed, ns.Name)
+		case slices.Contains(names, who):
+			owned = append(owned, ns)
+		}
+	}
+	return owned, unattributed, nil
+}
+
+// markNames are the names a mark is set or taken off by: only the ones that are proven to be this person's on the platform. spec.username
+// of a person of the identity provider is the provider's name, which may be somebody else's name on the platform, so it is not one of
+// them unless authn was not asked and the name is already the platform's form (the pass then says nothing more than that).
+func (n personNames) markNames() []string {
+	if n.determined {
+		return n.platform
+	}
+	if n.ok {
+		return n.search
+	}
+	return nil
+}
+
+// markNamesOf are the names that took the mark when the person was deactivated, read from the status.
+func markNamesOf(cr *userlifecyclev1alpha1.UserLifecycle) []string {
+	if len(cr.Status.PlatformUsernames) > 0 {
+		return cr.Status.PlatformUsernames
+	}
+	if cr.Status.GetCondition(userlifecyclev1alpha1.TypeNamesChecked).Reason == userlifecyclev1alpha1.ReasonNamesNotAsked {
+		return []string{cr.Spec.Username}
+	}
+	return nil
 }
 
 func (e *external) isMarked(ns *corev1.Namespace) bool {
@@ -259,7 +280,8 @@ func patchOf(lbls, annotations map[string]any) client.Patch {
 }
 
 // setMarks puts the mark on every namespace that lacks it, before anything is deleted. One record and one event per namespace really
-// changed; a namespace that has the mark is not written. It stops at the first failure: nothing is deleted then.
+// changed; a namespace that has the mark is not written. It stops at the first failure, and the pass goes on with the deletions all
+// the same: a leaver must not keep access because a mark could not be set. GrantsRemoved says MarkMissing then.
 func (e *external) setMarks(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, nss []corev1.Namespace) (int, error) {
 	set := 0
 	for i := range nss {
@@ -318,9 +340,9 @@ func (e *external) retrigger(ctx context.Context, nss []corev1.Namespace) error 
 }
 
 // markedOnActive are the namespaces that still carry the mark of a person who is Active again: found by the usernames this
-// deactivation noted (spec.username and status.platformUsernames), which stay in the status until the mark is off.
+// deactivation noted (status.platformUsernames), which stay in the status until the mark is off.
 func (e *external) markedOnActive(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle) ([]corev1.Namespace, error) {
-	nss, err := e.ownerNamespaces(ctx, append([]string{cr.Spec.Username}, cr.Status.PlatformUsernames...))
+	nss, _, err := e.ownerNamespaces(ctx, markNamesOf(cr))
 	if err != nil {
 		return nil, err
 	}
@@ -428,12 +450,14 @@ func (e *external) observeEnd(ctx context.Context, cr *userlifecyclev1alpha1.Use
 	now := e.clock()
 	prev := cr.Status.GetCondition(userlifecyclev1alpha1.TypeGrantsRemoved)
 
-	var unmarked []string
+	var unmarked, unattributed []string
+	owned := 0
 	if e.markOn() {
-		nss, err := e.ownerNamespaces(ctx, names.search)
+		nss, un, err := e.ownerNamespaces(ctx, names.markNames())
 		if err != nil {
 			return false, err
 		}
+		unattributed, owned = un, len(nss)
 		for i := range nss {
 			if !e.isMarked(&nss[i]) {
 				unmarked = append(unmarked, nss[i].Name)
@@ -461,7 +485,11 @@ func (e *external) observeEnd(ctx context.Context, cr *userlifecyclev1alpha1.Use
 	// The second look: not before the look time after the last change. After a restart nothing is remembered; a condition that was
 	// Working then says there was a change, and the time is taken from now.
 	pending := false
-	if last, ok := e.deletions.last(cr.UID); ok {
+	last, ok := e.deletions.last(cr.UID)
+	if at := cr.Status.LastGrantDeletedAt; at != nil && at.Time.After(last) {
+		last, ok = at.Time, true // committed before the deletion: also after a restart
+	}
+	if ok {
 		pending = now.Sub(last) < e.secondLook()
 	} else if wasWorking {
 		e.deletions.note(cr.UID, now)
@@ -470,7 +498,22 @@ func (e *external) observeEnd(ctx context.Context, cr *userlifecyclev1alpha1.Use
 
 	v := decide(endState{names: names, username: cr.Spec.Username, hasIdP: cr.Spec.IdentityProvider != nil, markOn: e.markOn(), everyWhere: e.searchEverywhere(),
 		unmarked: unmarked, deletable: deletable, shared: shared, pending: pending, look: e.secondLook()})
-	cr.Status.ObservedGeneration = cr.Generation
+	if e.markOn() {
+		switch {
+		case len(unattributed) > 0:
+			// Never marked, and named; it does not keep GrantsRemoved from being True by itself (one broken namespace would block every
+			// leaver): the second look is what catches bindings that come back there.
+			v.message = strings.TrimSpace(v.message + fmt.Sprintf(" owner unknown (no %s): %s.", e.ul.AccessMark.OwnerAnnotation, refsTextNames(unattributed)))
+			if e.warned.first("owner-unknown/" + string(cr.UID) + "/" + strings.Join(unattributed, ",")) {
+				e.rec.Event(cr, plumbingevent.Warning(reasonOwnerNoAnnotation, actionMarkAccess,
+					fmt.Errorf("namespace(s) of people without %s are not marked: %s", e.ul.AccessMark.OwnerAnnotation, refsTextNames(unattributed))))
+			}
+		}
+		if owned == 0 {
+			v.message = strings.TrimSpace(v.message + fmt.Sprintf(" No namespace of this person was found (owner annotation %s).", e.ul.AccessMark.OwnerAnnotation))
+		}
+	}
+	cr.Status.GrantsRemovedObservedGeneration = cr.Generation
 	setLeft(cr, append(deletable, shared...))
 	setGrantsRemoved(cr, v, metav1.NewTime(now))
 	e.reportNotRemoved(ctx, cr, v, now)
@@ -496,8 +539,8 @@ func (e *external) reportNotRemoved(ctx context.Context, cr *userlifecyclev1alph
 
 // clearEnd takes away what only a Deactivated person has.
 func clearEnd(cr *userlifecyclev1alpha1.UserLifecycle) {
-	cr.Status.DeactivatedAt, cr.Status.SessionLifetimeSeconds = nil, nil
-	cr.Status.ObservedGeneration, cr.Status.Left, cr.Status.LeftTotal = 0, nil, nil
+	cr.Status.DeactivatedAt, cr.Status.SessionLifetimeSeconds, cr.Status.LastGrantDeletedAt = nil, nil, nil
+	cr.Status.GrantsRemovedObservedGeneration, cr.Status.Left, cr.Status.LeftTotal = 0, nil, nil
 	cr.Status.Conditions = slices.DeleteFunc(cr.Status.Conditions, func(c commonv1.Condition) bool {
 		return c.Type == userlifecyclev1alpha1.TypeGrantsRemoved
 	})
@@ -512,4 +555,31 @@ func workReason(cr *userlifecyclev1alpha1.UserLifecycle) bool {
 		return true
 	}
 	return false
+}
+
+// refsTextNames lists at most five names and counts the rest.
+func refsTextNames(names []string) string {
+	if len(names) <= namesInMessage {
+		return strings.Join(names, ", ")
+	}
+	return fmt.Sprintf("%s and %d more", strings.Join(names[:namesInMessage], ", "), len(names)-namesInMessage)
+}
+
+// commitLastDeletion writes status.lastGrantDeletedAt to the API server, as a write of its own, before the first deletion of a pass is
+// sent: the status of Update is saved by the runtime only afterwards, and would be lost in a crash. When the write fails nothing is deleted
+// in this pass. The object in hand takes over the new resourceVersion, so that the runtime's own write after the pass does not conflict.
+func (e *external) commitLastDeletion(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle) error {
+	at := metav1.NewTime(e.clock())
+	body, err := json.Marshal(map[string]any{"status": map[string]any{"lastGrantDeletedAt": at}})
+	if err != nil {
+		return err
+	}
+	written := &userlifecyclev1alpha1.UserLifecycle{ObjectMeta: metav1.ObjectMeta{Name: cr.Name, Namespace: cr.Namespace}}
+	if err := e.kube.Status().Patch(ctx, written, client.RawPatch(types.MergePatchType, body)); err != nil {
+		return fmt.Errorf("cannot record the time of the deletion before it is sent, so nothing is deleted in this pass: %w", err)
+	}
+	cr.Status.LastGrantDeletedAt = &at
+	cr.SetResourceVersion(written.GetResourceVersion())
+	e.deletions.note(cr.UID, at.Time)
+	return nil
 }

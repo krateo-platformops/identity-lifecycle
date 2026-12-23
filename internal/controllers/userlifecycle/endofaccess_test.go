@@ -33,11 +33,12 @@ import (
 // provider-runtime Reconciler over the fake API server, with a clock the test moves.
 
 const (
-	ownerLabel = "example.com/owner"
-	markLabel  = "example.com/access"
-	markValue  = "none"
-	trigger    = "example.com/rechecked-at"
-	someoneNS  = "someone-ns"
+	tenantLabel = "example.com/tenant"
+	ownerAnn    = "example.com/tenant-username"
+	markLabel   = "example.com/access"
+	markValue   = "none"
+	trigger     = "example.com/rechecked-at"
+	someoneNS   = "someone-ns"
 )
 
 // fullEnd: everything on, as an installation that wants the end of access to be proven would run it.
@@ -45,7 +46,7 @@ func fullEnd() *option.UserLifecycleOptions {
 	return &option.UserLifecycleOptions{
 		Search:         option.SearchEverywhere,
 		SharedBindings: option.SharedDelete,
-		AccessMark:     option.AccessMarkOptions{Enabled: true, OwnerLabel: ownerLabel, Label: markLabel, Value: markValue, TriggerAnnotation: trigger},
+		AccessMark:     option.AccessMarkOptions{Enabled: true, NamespaceSelector: map[string]string{tenantLabel: "true"}, OwnerAnnotation: ownerAnn, Label: markLabel, Value: markValue, TriggerAnnotation: trigger},
 	}
 }
 
@@ -107,11 +108,12 @@ func (l *recLog) notRemoved() []logLine {
 
 type endFx struct {
 	*reconcileFixture
-	clk       *testClock
-	ev        *eventLog
-	log       *recLog
-	failPatch bool     // a write to a Namespace is refused
-	calls     []string // "patch ns/<name>" and "delete <name>", in order
+	clk             *testClock
+	ev              *eventLog
+	log             *recLog
+	failPatch       bool     // a write to a Namespace is refused
+	failStatusPatch bool     // a status patch of the UserLifecycle is refused
+	calls           []string // "patch ns/<name>" and "delete <name>", in order
 }
 
 func (x *endFx) funcs() *interceptor.Funcs {
@@ -125,6 +127,15 @@ func (x *endFx) funcs() *interceptor.Funcs {
 			}
 			return c.Patch(ctx, obj, p, opts...)
 		},
+		SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, p client.Patch, opts ...client.SubResourcePatchOption) error {
+			if _, ok := obj.(*userlifecyclev1alpha1.UserLifecycle); ok && sub == "status" {
+				if x.failStatusPatch {
+					return apierrors.NewServiceUnavailable("status write refused")
+				}
+				x.calls = append(x.calls, "status patch")
+			}
+			return c.SubResource(sub).Patch(ctx, obj, p, opts...)
+		},
 		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 			x.calls = append(x.calls, "delete "+obj.GetName())
 			return c.Delete(ctx, obj, opts...)
@@ -134,6 +145,15 @@ func (x *endFx) funcs() *interceptor.Funcs {
 
 // newEndFx is a person with three grants made by "policies" (labelled bindings, one of them a ClusterRoleBinding), a namespace of
 // her own and a namespace of somebody else, with a binding in it (the control).
+// tenantNS is a namespace of a person: the selector's label, and the owner annotation with the exact platform username.
+func tenantNS(name, owner string) *corev1.Namespace {
+	n := corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: map[string]string{tenantLabel: "true"}}}
+	if owner != "" {
+		n.Annotations = map[string]string{ownerAnn: owner}
+	}
+	return &n
+}
+
 func newEndFx(t *testing.T, ul *option.UserLifecycleOptions, change ...func(*userlifecyclev1alpha1.UserLifecycle)) *endFx {
 	t.Helper()
 	x := &endFx{clk: &testClock{t: time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)}, ev: &eventLog{}, log: newRecLog()}
@@ -149,8 +169,8 @@ func newEndFx(t *testing.T, ul *option.UserLifecycleOptions, change ...func(*use
 	x.e.now, x.e.rec, x.e.plainLog = x.clk.Now, x.ev, x.log
 	ctx := context.Background()
 	for _, ns := range []*corev1.Namespace{
-		{ObjectMeta: metav1.ObjectMeta{Name: "owned", Labels: map[string]string{ownerLabel: at.Affected}}},
-		{ObjectMeta: metav1.ObjectMeta{Name: someoneNS, Labels: map[string]string{ownerLabel: "someone-else"}}},
+		tenantNS("owned", at.Affected),
+		tenantNS(someoneNS, "someone-else"),
 	} {
 		if err := x.e.kube.Create(ctx, ns); err != nil {
 			t.Fatal(err)
@@ -172,11 +192,11 @@ func (x *endFx) bind(t *testing.T, rb *rbacv1.RoleBinding, ns string) {
 func (x *endFx) policy(t *testing.T) {
 	t.Helper()
 	nss := &corev1.NamespaceList{}
-	if err := x.e.kube.List(context.Background(), nss, client.MatchingLabels{ownerLabel: at.Affected}); err != nil {
+	if err := x.e.kube.List(context.Background(), nss, client.MatchingLabels{tenantLabel: "true"}); err != nil {
 		t.Fatal(err)
 	}
 	for _, ns := range nss.Items {
-		if _, marked := ns.Labels[markLabel]; !marked {
+		if _, marked := ns.Labels[markLabel]; !marked && ns.Annotations[ownerAnn] == at.Affected {
 			x.makeBinding(t, ns.Name)
 		}
 	}
@@ -282,7 +302,7 @@ func TestEndOfAccessOffByDefault(t *testing.T) {
 	for name, ul := range map[string]*option.UserLifecycleOptions{
 		"no options": nil,
 		"the defaults": {Search: option.SearchLabelled, SharedBindings: option.SharedDelete,
-			AccessMark: option.AccessMarkOptions{OwnerLabel: ownerLabel, Label: markLabel, Value: markValue}},
+			AccessMark: option.AccessMarkOptions{NamespaceSelector: map[string]string{tenantLabel: "true"}, OwnerAnnotation: ownerAnn, Label: markLabel, Value: markValue}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			x := newEndFx(t, ul)
@@ -292,7 +312,7 @@ func TestEndOfAccessOffByDefault(t *testing.T) {
 			if c := cr.GetCondition(userlifecyclev1alpha1.TypeGrantsRemoved); c.Status != metav1.ConditionUnknown {
 				t.Fatalf("GrantsRemoved written with everything off: %+v", c)
 			}
-			if cr.Status.Left != nil || cr.Status.LeftTotal != nil || cr.Status.ObservedGeneration != 0 || cr.Status.SessionLifetimeSeconds != nil {
+			if cr.Status.Left != nil || cr.Status.LeftTotal != nil || cr.Status.GrantsRemovedObservedGeneration != 0 || cr.Status.SessionLifetimeSeconds != nil {
 				t.Fatalf("end-of-access status written with everything off: %+v", cr.Status)
 			}
 			if x.marked(t, "owned") || len(x.ns(t, "owned").Annotations) != 0 {
@@ -339,16 +359,12 @@ func TestMarkIsSetBeforeAnythingIsDeleted(t *testing.T) {
 }
 
 // A namespace that cannot be marked stops the pass before the first deletion, is never reported as done, and is a failure record.
-func TestMarkFailureDeletesNothing(t *testing.T) {
+func TestMarkFailureStillDeletes(t *testing.T) {
 	x := newEndFx(t, fullEnd())
 	x.failPatch = true
-	before := x.bindingsOfPerson(t)
 	x.passes(t, 3)
-	if after := x.bindingsOfPerson(t); after != before {
-		t.Fatalf("bindings of the person went from %d to %d with the mark refused", before, after)
-	}
-	if slices.ContainsFunc(x.calls, func(c string) bool { return strings.HasPrefix(c, "delete") }) {
-		t.Fatalf("a delete was sent before the mark: %v", x.calls)
+	if after := x.bindingsOfPerson(t); after != 0 {
+		t.Fatalf("%d bindings of the person are left: a mark that is refused must not keep the access", after)
 	}
 	x.wantCond(t, "False", "MarkMissing")
 	cr, _ := x.get(t)
@@ -447,8 +463,8 @@ func TestSecondLookAndNothingLeft(t *testing.T) {
 	x.wantCond(t, "True", "NothingLeft")
 
 	cr, _ := x.get(t)
-	if cr.Status.ObservedGeneration != cr.Generation || cr.Generation == 0 {
-		t.Fatalf("observedGeneration %d, generation %d", cr.Status.ObservedGeneration, cr.Generation)
+	if cr.Status.GrantsRemovedObservedGeneration != cr.Generation || cr.Generation == 0 {
+		t.Fatalf("observedGeneration %d, generation %d", cr.Status.GrantsRemovedObservedGeneration, cr.Generation)
 	}
 	if cr.Status.LeftTotal == nil || *cr.Status.LeftTotal != 0 || len(cr.Status.Left) != 0 {
 		t.Fatalf("left %v total %v", cr.Status.Left, cr.Status.LeftTotal)
@@ -822,7 +838,7 @@ func TestNotAskedButInThePlatformsForm(t *testing.T) {
 	}
 }
 
-// The mark goes on the namespaces that carry a name of the confirmed list (and the provider's own), nobody else's; when the platform's
+// The mark goes on the namespaces whose owner annotation is exactly a name of the proven list, nobody else's (the provider's own name is not proven); when the platform's
 // name belongs to another identity nothing at all is marked.
 func TestMarkFollowsTheConfirmedNames(t *testing.T) {
 	found := idp.Account{Found: true, ID: "id-1", Issuer: testIssuer}
@@ -830,15 +846,15 @@ func TestMarkFollowsTheConfirmedNames(t *testing.T) {
 		names  nameChecker
 		marked []string
 	}{
-		"confirmed":         {&fakeNames{answers: map[string]authn.Verdict{onPlatform: claimedBy(authn.ClaimedByYou)}}, []string{"ns-platform", "ns-provider"}},
+		"confirmed":         {&fakeNames{answers: map[string]authn.Verdict{onPlatform: claimedBy(authn.ClaimedByYou)}}, []string{"ns-platform"}},
 		"another's":         {&fakeNames{answers: map[string]authn.Verdict{onPlatform: claimedBy(authn.ClaimedByAnother)}}, nil},
 		"authn is down":     {&fakeNames{err: errors.New("503")}, nil},
-		"nobody has signed": {&fakeNames{}, []string{"ns-provider"}}, // the platform's name is only suspected: not marked, not deleted
+		"nobody has signed": {&fakeNames{}, nil}, // nobody has signed in with the provider's name: it is not proven to be the platform's, so nothing is marked by it
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := namesFixture(t, found, c.names, nil, atProvider, onPlatform)
 			for ns, owner := range map[string]string{"ns-platform": onPlatform, "ns-provider": atProvider, "ns-other": "somebody"} {
-				if err := f.e.kube.Create(context.Background(), &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns, Labels: map[string]string{ownerLabel: owner}}}); err != nil {
+				if err := f.e.kube.Create(context.Background(), tenantNS(ns, owner)); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -954,8 +970,8 @@ func TestActiveTakesTheMarkOff(t *testing.T) {
 	if _, ok := ns.Annotations[trigger]; ok {
 		t.Fatal("the trigger annotation is still on")
 	}
-	if ns.Labels[ownerLabel] != at.Affected {
-		t.Fatalf("the owner label was touched: %v", ns.Labels)
+	if ns.Annotations[ownerAnn] != at.Affected || ns.Labels[tenantLabel] != "true" {
+		t.Fatalf("the owner annotation or the selector label was touched: %v %v", ns.Annotations, ns.Labels)
 	}
 	if n := recordsOf(x.reconcileFixture, auditActionMarkRemove, audit.OutcomeSuccess); n != 1 {
 		t.Fatalf("%d access.mark.remove records, want one", n)
@@ -963,7 +979,7 @@ func TestActiveTakesTheMarkOff(t *testing.T) {
 	cr, _ = x.get(t)
 	if cr.Status.Phase != userlifecyclev1alpha1.PhaseActive || cr.GetCondition(userlifecyclev1alpha1.TypeGrantsRemoved).Status != metav1.ConditionUnknown ||
 		cr.Status.Left != nil || cr.Status.LeftTotal != nil || cr.Status.DeactivatedAt != nil || cr.Status.DeprovisionedAt != nil ||
-		cr.Status.ObservedGeneration != 0 {
+		cr.Status.GrantsRemovedObservedGeneration != 0 {
 		t.Fatalf("what is left of the deactivation: %+v", cr.Status)
 	}
 	passesBefore := x.calls
@@ -1030,7 +1046,7 @@ func TestDecideOrder(t *testing.T) {
 
 func TestOptionsFromEnv(t *testing.T) {
 	set := func(kv map[string]string) {
-		for _, k := range []string{"ACCESS_MARK", "OWNER_LABEL", "MARK_LABEL", "MARK_VALUE", "TRIGGER_ANNOTATION", "SEARCH", "SHARED_BINDINGS", "SESSION_LIFETIME_SECONDS"} {
+		for _, k := range []string{"ACCESS_MARK", "OWNER_ANNOTATION", "NAMESPACE_SELECTOR", "MARK_LABEL", "MARK_VALUE", "TRIGGER_ANNOTATION", "SEARCH", "SHARED_BINDINGS", "SESSION_LIFETIME_SECONDS"} {
 			t.Setenv(EnvPrefix+k, kv[k])
 		}
 	}
@@ -1039,22 +1055,25 @@ func TestOptionsFromEnv(t *testing.T) {
 	if err != nil || o.AccessMark.Enabled || o.Search != option.SearchLabelled || o.SharedBindings != option.SharedDelete || o.SessionLifetimeSeconds != 0 {
 		t.Fatalf("unset must mean off: %+v, %v", o, err)
 	}
-	set(map[string]string{"ACCESS_MARK": "true", "OWNER_LABEL": "example.com/owner", "SEARCH": "everywhere", "SHARED_BINDINGS": "report", "SESSION_LIFETIME_SECONDS": "3600"})
+	set(map[string]string{"ACCESS_MARK": "true", "OWNER_ANNOTATION": "example.com/owner", "NAMESPACE_SELECTOR": "example.com/tenant=true", "SEARCH": "everywhere", "SHARED_BINDINGS": "report", "SESSION_LIFETIME_SECONDS": "3600"})
 	o, err = OptionsFromEnv()
 	if err != nil || !o.AccessMark.Enabled || o.AccessMark.Label != DefaultMarkLabel || o.AccessMark.Value != DefaultMarkValue ||
 		o.Search != option.SearchEverywhere || o.SharedBindings != option.SharedReport || o.SessionLifetimeSeconds != 3600 {
 		t.Fatalf("%+v, %v", o, err)
 	}
 	for name, kv := range map[string]map[string]string{
-		"the mark without the owner label": {"ACCESS_MARK": "true"},
-		"a mark that is not a label":       {"ACCESS_MARK": "true", "OWNER_LABEL": "example.com/owner", "MARK_LABEL": "not a label"},
-		"the owner label as the mark":      {"ACCESS_MARK": "true", "OWNER_LABEL": "example.com/owner", "MARK_LABEL": "example.com/owner"},
-		"a value that is not a value":      {"ACCESS_MARK": "true", "OWNER_LABEL": "example.com/owner", "MARK_VALUE": "no spaces allowed"},
-		"a search that does not exist":     {"SEARCH": "mostly"},
-		"shared bindings, another word":    {"SHARED_BINDINGS": "ignore"},
-		"not a boolean":                    {"ACCESS_MARK": "sometimes"},
-		"a negative lifetime":              {"SESSION_LIFETIME_SECONDS": "-1"},
-		"a lifetime that is not a number":  {"SESSION_LIFETIME_SECONDS": "an hour"},
+		"the mark without the owner annotation": {"ACCESS_MARK": "true", "NAMESPACE_SELECTOR": "example.com/tenant=true"},
+		"the mark without a selector":           {"ACCESS_MARK": "true", "OWNER_ANNOTATION": "example.com/owner"},
+		"a mark that is not a label":            {"ACCESS_MARK": "true", "OWNER_ANNOTATION": "example.com/owner", "NAMESPACE_SELECTOR": "example.com/tenant=true", "MARK_LABEL": "not a label"},
+		"the mark in the selector":              {"ACCESS_MARK": "true", "OWNER_ANNOTATION": "example.com/owner", "NAMESPACE_SELECTOR": "example.com/tenant=true", "MARK_LABEL": "example.com/tenant"},
+		"the owner annotation as the trigger":   {"ACCESS_MARK": "true", "OWNER_ANNOTATION": "example.com/owner", "NAMESPACE_SELECTOR": "example.com/tenant=true", "TRIGGER_ANNOTATION": "example.com/owner"},
+		"a selector that is no pairs":           {"ACCESS_MARK": "true", "OWNER_ANNOTATION": "example.com/owner", "NAMESPACE_SELECTOR": "tenant"},
+		"a value that is not a value":           {"ACCESS_MARK": "true", "OWNER_ANNOTATION": "example.com/owner", "NAMESPACE_SELECTOR": "example.com/tenant=true", "MARK_VALUE": "no spaces allowed"},
+		"a search that does not exist":          {"SEARCH": "mostly"},
+		"shared bindings, another word":         {"SHARED_BINDINGS": "ignore"},
+		"not a boolean":                         {"ACCESS_MARK": "sometimes"},
+		"a negative lifetime":                   {"SESSION_LIFETIME_SECONDS": "-1"},
+		"a lifetime that is not a number":       {"SESSION_LIFETIME_SECONDS": "an hour"},
 	} {
 		set(kv)
 		if _, err := OptionsFromEnv(); err == nil {
@@ -1090,4 +1109,108 @@ func TestNextLook(t *testing.T) {
 	if _, ok := nextLook(none, "u", 10*time.Second, now); ok {
 		t.Fatal("a nil clock remembers nothing")
 	}
+}
+
+// --- whose a namespace is ---------------------------------------------------
+
+// The owner annotation alone decides: another person's annotation, a namespace outside the selector with the right annotation, and a
+// namespace without any annotation are never marked; the last one is named, with one Warning event however many passes follow.
+func TestOwnerAnnotationDecides(t *testing.T) {
+	x := newEndFx(t, fullEnd())
+	outside := tenantNS("outside-the-selector", at.Affected)
+	outside.Labels = map[string]string{"example.com/other": "x"}
+	for _, ns := range []*corev1.Namespace{tenantNS("no-annotation", ""), tenantNS("long-name", at.Affected+at.Affected+at.Affected), outside} {
+		if err := x.e.kube.Create(context.Background(), ns); err != nil {
+			t.Fatal(err)
+		}
+	}
+	x.passes(t, 4)
+	for name, want := range map[string]bool{"owned": true, someoneNS: false, "no-annotation": false, "long-name": false, "outside-the-selector": false} {
+		if got := x.marked(t, name); got != want {
+			t.Errorf("namespace %s marked = %v, want %v", name, got, want)
+		}
+	}
+	cr, _ := x.get(t)
+	if m := cr.GetCondition(userlifecyclev1alpha1.TypeGrantsRemoved).Message; !strings.Contains(m, "owner unknown") || !strings.Contains(m, "no-annotation") {
+		t.Errorf("the message does not name the namespace without an owner: %q", m)
+	}
+	if n := x.ev.count(reasonOwnerNoAnnotation); n != 1 {
+		t.Errorf("%d Warning events for one namespace over four passes, want one", n)
+	}
+}
+
+// A namespace without an owner does not keep GrantsRemoved from being True, and a binding that comes back there is caught by the second
+// look: it is not True again until nothing is left.
+func TestUnattributedNamespaceDoesNotBlockButIsWatched(t *testing.T) {
+	x := newEndFx(t, fullEnd())
+	if err := x.e.kube.Create(context.Background(), tenantNS("no-annotation", "")); err != nil {
+		t.Fatal(err)
+	}
+	x.pass(t)
+	x.pass(t)
+	x.clk.Advance(11 * time.Second)
+	x.pass(t)
+	x.wantCond(t, "True", "NothingLeft")
+	x.makeBinding(t, "no-annotation") // a policy makes it: nobody marked the namespace
+	x.clk.Advance(time.Minute)
+	x.pass(t)
+	if s, _ := x.cond(t); s == "True" {
+		t.Fatal("GrantsRemoved stayed True with a binding that came back in a namespace without an owner")
+	}
+}
+
+// With no namespace of the person at all, the message says so (a wrong selector or annotation is then visible); it is not an error.
+func TestNoNamespaceOfThePersonIsSaid(t *testing.T) {
+	x := newEndFx(t, fullEnd())
+	if err := x.e.kube.Delete(context.Background(), x.ns(t, "owned")); err != nil {
+		t.Fatal(err)
+	}
+	x.passes(t, 3)
+	cr, _ := x.get(t)
+	if m := cr.GetCondition(userlifecyclev1alpha1.TypeGrantsRemoved).Message; !strings.Contains(m, "No namespace of this person was found") || !strings.Contains(m, ownerAnn) {
+		t.Errorf("message %q", m)
+	}
+}
+
+// The time of the last deletion is committed to the API server (a status write of its own) before the first delete is sent; when that
+// write fails nothing is deleted in the pass. The second look counts from it also when the process does not remember anything.
+func TestLastDeletionIsCommittedBeforeTheFirstDelete(t *testing.T) {
+	x := newEndFx(t, fullEnd())
+	x.passes(t, 2)
+	first := slices.IndexFunc(x.calls, func(c string) bool { return strings.HasPrefix(c, "delete") })
+	commit := slices.Index(x.calls, "status patch")
+	if first < 0 || commit < 0 || commit > first {
+		t.Fatalf("calls %v: the status write must come before the first delete", x.calls)
+	}
+	cr, _ := x.get(t)
+	if cr.Status.LastGrantDeletedAt == nil {
+		t.Fatal("status.lastGrantDeletedAt not written")
+	}
+}
+
+func TestLastDeletionFailureDeletesNothing(t *testing.T) {
+	x := newEndFx(t, fullEnd())
+	x.failStatusPatch = true
+	before := x.bindingsOfPerson(t)
+	x.passes(t, 3)
+	if after := x.bindingsOfPerson(t); after != before {
+		t.Fatalf("bindings went from %d to %d with the status write refused", before, after)
+	}
+	x.failStatusPatch = false
+	x.passes(t, 2)
+	if x.bindingsOfPerson(t) != 0 {
+		t.Fatal("nothing was deleted once the write works")
+	}
+}
+
+// After a restart (nothing in memory) the second look still counts from the committed time.
+func TestSecondLookCountsFromTheCommittedTime(t *testing.T) {
+	x := newEndFx(t, fullEnd())
+	x.passes(t, 2)
+	x.e.deletions = &deletionClock{} // a restart
+	x.pass(t)
+	x.wantCond(t, "False", "Working")
+	x.clk.Advance(11 * time.Second)
+	x.pass(t)
+	x.wantCond(t, "True", "NothingLeft")
 }

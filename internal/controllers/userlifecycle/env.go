@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -38,15 +39,19 @@ func OptionsFromEnv() (*option.UserLifecycleOptions, error) {
 		SharedBindings: get("SHARED_BINDINGS", option.SharedDelete),
 		SecondLook:     DefaultSecondLook,
 		AccessMark: option.AccessMarkOptions{
-			OwnerLabel:        get("OWNER_LABEL", ""),
+			OwnerAnnotation:   get("OWNER_ANNOTATION", ""),
 			Label:             get("MARK_LABEL", DefaultMarkLabel),
 			Value:             get("MARK_VALUE", DefaultMarkValue),
 			TriggerAnnotation: get("TRIGGER_ANNOTATION", DefaultTriggerAnnotation),
 		},
 	}
+	selector, err := parseSelector(get("NAMESPACE_SELECTOR", ""))
+	if err != nil {
+		return nil, err
+	}
+	o.AccessMark.NamespaceSelector = selector
 	enabled := get("ACCESS_MARK", "false")
 	lifetime := get("SESSION_LIFETIME_SECONDS", "0")
-	var err error
 	if o.AccessMark.Enabled, err = strconv.ParseBool(enabled); err != nil {
 		return nil, fmt.Errorf("%sACCESS_MARK %q is not true or false", EnvPrefix, enabled)
 	}
@@ -73,10 +78,13 @@ func validateOptions(o *option.UserLifecycleOptions) error {
 	if !m.Enabled {
 		return nil
 	}
-	if m.OwnerLabel == "" {
-		return fmt.Errorf("%sOWNER_LABEL is required with the access mark: it is the namespace label that names the person", EnvPrefix)
+	if len(m.NamespaceSelector) == 0 {
+		return fmt.Errorf("%sNAMESPACE_SELECTOR is required with the access mark: it says which namespaces belong to people", EnvPrefix)
 	}
-	for key, name := range map[string]string{"OWNER_LABEL": m.OwnerLabel, "MARK_LABEL": m.Label, "TRIGGER_ANNOTATION": m.TriggerAnnotation} {
+	if m.OwnerAnnotation == "" {
+		return fmt.Errorf("%sOWNER_ANNOTATION is required with the access mark: its value is the platform username of the owner", EnvPrefix)
+	}
+	for key, name := range map[string]string{"OWNER_ANNOTATION": m.OwnerAnnotation, "MARK_LABEL": m.Label, "TRIGGER_ANNOTATION": m.TriggerAnnotation} {
 		if errs := validation.IsQualifiedName(name); len(errs) > 0 {
 			return fmt.Errorf("%s%s %q is not a valid label or annotation name: %v", EnvPrefix, key, name, errs)
 		}
@@ -84,8 +92,35 @@ func validateOptions(o *option.UserLifecycleOptions) error {
 	if errs := validation.IsValidLabelValue(m.Value); len(errs) > 0 || m.Value == "" {
 		return fmt.Errorf("%sMARK_VALUE %q is not a valid label value", EnvPrefix, m.Value)
 	}
-	if m.Label == m.OwnerLabel {
-		return fmt.Errorf("%sMARK_LABEL and OWNER_LABEL are the same label", EnvPrefix)
+	for k, v := range m.NamespaceSelector {
+		if errs := validation.IsQualifiedName(k); len(errs) > 0 {
+			return fmt.Errorf("%sNAMESPACE_SELECTOR key %q is not a label name: %v", EnvPrefix, k, errs)
+		}
+		if errs := validation.IsValidLabelValue(v); len(errs) > 0 {
+			return fmt.Errorf("%sNAMESPACE_SELECTOR value %q of %q is not a label value", EnvPrefix, v, k)
+		}
+	}
+	if _, in := m.NamespaceSelector[m.Label]; in {
+		return fmt.Errorf("%sMARK_LABEL is in NAMESPACE_SELECTOR: the mark would take a namespace out of the people's namespaces", EnvPrefix)
+	}
+	if m.OwnerAnnotation == m.TriggerAnnotation {
+		return fmt.Errorf("%sOWNER_ANNOTATION and TRIGGER_ANNOTATION are the same annotation", EnvPrefix)
 	}
 	return nil
+}
+
+// parseSelector reads "key=value,key=value" (a label value never holds a comma). Empty is no selector.
+func parseSelector(s string) (map[string]string, error) {
+	if s == "" {
+		return nil, nil
+	}
+	out := map[string]string{}
+	for _, pair := range strings.Split(s, ",") {
+		k, v, ok := strings.Cut(pair, "=")
+		if !ok || k == "" {
+			return nil, fmt.Errorf("%sNAMESPACE_SELECTOR %q is not key=value pairs separated by commas", EnvPrefix, s)
+		}
+		out[k] = v
+	}
+	return out, nil
 }
