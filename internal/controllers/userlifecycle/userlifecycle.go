@@ -530,7 +530,7 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 		// The mark comes off before the names that find the person's namespaces leave the status: one that could not be taken
 		// off is looked for again at the next pass.
 		var marked []corev1.Namespace
-		if e.markOn() && wasDeactivated {
+		if e.markOn() {
 			var err error
 			if marked, err = e.markedOnActive(ctx, cr); err != nil {
 				return reconciler.ExternalObservation{}, err
@@ -1039,7 +1039,7 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 // The audit record is emitted as every other one is (fire and forget): the enable is an
 // un-revocation and is never held back by the audit sink.
 func (e *external) reactivate(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle) error {
-	if e.markOn() && cr.Status.Phase != "" && cr.Status.Phase != userlifecyclev1alpha1.PhaseActive {
+	if e.markOn() {
 		// Taken away before the account is enabled: a person who can sign in again has no namespace that is still marked. The names
 		// that find the namespaces stay in the status until the mark is off.
 		ctx, end := e.span(ctx, "userlifecycle.unmark")

@@ -15,6 +15,7 @@ import (
 	plumbingevent "github.com/krateo-platformops/plumbing/kubeutil/event"
 	"github.com/krateo-platformops/plumbing/usernames"
 	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
+	"github.com/krateo-platformops/provider-runtime/pkg/meta"
 	"go.opentelemetry.io/otel/trace"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
@@ -402,14 +403,62 @@ func (e *external) retrigger(ctx context.Context, nss []corev1.Namespace) error 
 	return nil
 }
 
-// markedOnActive are the namespaces that still carry the mark of a person who is Active again: found by the usernames this
-// deactivation noted (status.platformUsernames), which stay in the status until the mark is off.
+// markedOnActive are the namespaces that carry the mark of a person who is Active: read once per pass, from the API server, only the
+// namespaces of people that carry the mark (the mark label is a selector too), so that a pass over an Active person with no mark
+// anywhere costs one read of nothing. A marked namespace is this person's when its owner is one of the names noted in the status, or
+// the person's own username already in the platform's form; and not when a Deactivated person of another UserLifecycle has the same
+// name (that person's mark stays: Deactivated wins). A mark whose owner is neither is not touched.
 func (e *external) markedOnActive(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle) ([]corev1.Namespace, error) {
-	nss, _, err := e.ownerNamespaces(ctx, markNamesOf(cr))
+	m := e.ul.AccessMark
+	sel := map[string]string{m.Label: m.Value}
+	for k, v := range m.NamespaceSelector {
+		sel[k] = v
+	}
+	list := &corev1.NamespaceList{}
+	if err := e.nsReader.List(ctx, list, client.MatchingLabels(sel)); err != nil {
+		return nil, fmt.Errorf("cannot list the marked namespaces: %w", err)
+	}
+	if len(list.Items) == 0 {
+		return nil, nil
+	}
+	mine := append(slices.Clone(markNamesOf(cr)), inPlatformForm([]string{cr.Spec.Username})...)
+	kept, err := e.keptByOthers(ctx, cr)
 	if err != nil {
 		return nil, err
 	}
-	return slices.DeleteFunc(nss, func(ns corev1.Namespace) bool { return !e.isMarked(&ns) }), nil
+	sort.Slice(list.Items, func(i, j int) bool { return list.Items[i].Name < list.Items[j].Name })
+	var out []corev1.Namespace
+	for _, ns := range list.Items {
+		who := ns.Annotations[m.OwnerAnnotation]
+		if who != "" && slices.Contains(mine, who) && !slices.Contains(kept, who) {
+			out = append(out, ns)
+		}
+	}
+	return out, nil
+}
+
+// keptByOthers are the names whose mark another UserLifecycle that is Deactivated keeps: the names it noted, and, while its names are not
+// settled, its username in the platform's form and its account id.
+func (e *external) keptByOthers(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle) ([]string, error) {
+	list := &userlifecyclev1alpha1.UserLifecycleList{}
+	if err := e.kube.List(ctx, list); err != nil {
+		return nil, fmt.Errorf("cannot list the UserLifecycles: %w", err)
+	}
+	var kept []string
+	for i := range list.Items {
+		o := &list.Items[i]
+		if o.UID == cr.UID || o.Spec.State != userlifecyclev1alpha1.StateDeactivated || meta.WasDeleted(o) {
+			continue
+		}
+		kept = append(kept, markNamesOf(o)...)
+		if len(o.Status.PlatformUsernames) == 0 {
+			kept = append(kept, inPlatformForm([]string{o.Spec.Username})...)
+			if o.Status.AccountID != "" {
+				kept = append(kept, o.Status.AccountID)
+			}
+		}
+	}
+	return kept, nil
 }
 
 // --- GrantsRemoved ----------------------------------------------------------

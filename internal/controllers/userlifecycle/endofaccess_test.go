@@ -1419,3 +1419,88 @@ func TestFinalReadNotWhileFalse(t *testing.T) {
 		t.Fatalf("%d final reads while it is not True yet", x.finalReads)
 	}
 }
+
+// activeFx is an Active person whose namespace carries the mark, with no earlier deactivation in the status.
+func activeFx(t *testing.T, ul *option.UserLifecycleOptions, change ...func(*userlifecyclev1alpha1.UserLifecycle)) *endFx {
+	t.Helper()
+	all := append([]func(*userlifecyclev1alpha1.UserLifecycle){func(cr *userlifecyclev1alpha1.UserLifecycle) {
+		cr.Spec.Username, cr.Spec.State = "jane", userlifecyclev1alpha1.StateActive
+		cr.Spec.IdentityProvider = nil
+		cr.Status = userlifecyclev1alpha1.UserLifecycleStatus{}
+	}}, change...)
+	x := newEndFx(t, ul, all...)
+	ns := tenantNS("janes", "jane")
+	ns.Labels[markLabel] = markValue
+	if err := x.e.kube.Create(context.Background(), ns); err != nil {
+		t.Fatal(err)
+	}
+	return x
+}
+
+// A mark on an Active person is found without any earlier phase or noted names, and taken off.
+func TestActiveMarkWithoutHistoryIsTakenOff(t *testing.T) {
+	x := activeFx(t, fullEnd())
+	x.passes(t, 3)
+	if x.marked(t, "janes") {
+		t.Fatal("the mark of an Active person is still on")
+	}
+	if x.ns(t, "janes").Annotations[ownerAnn] != "jane" {
+		t.Fatal("the owner annotation was touched")
+	}
+}
+
+// Off with marks: nothing is written at all. Then on: the mark of the Active person goes.
+func TestActiveWhileOffThenOn(t *testing.T) {
+	off := fullEnd()
+	off.AccessMark.Enabled = false
+	x := activeFx(t, off)
+	before := x.ns(t, "janes").DeepCopy()
+	x.passes(t, 3)
+	if after := x.ns(t, "janes"); !reflect.DeepEqual(before.Labels, after.Labels) || before.ResourceVersion != after.ResourceVersion {
+		t.Fatal("a namespace was written while the mark is off")
+	}
+	x.e.ul = fullEnd()
+	x.passes(t, 3)
+	if x.marked(t, "janes") {
+		t.Fatal("the mark is still on after the switch is on")
+	}
+}
+
+// A person who was deactivated and is Active again after the switch went off and on keeps nothing: the Deactivated one, through off and
+// on, keeps the mark and gets no second record.
+func TestDeactivatedThroughOffAndOn(t *testing.T) {
+	x := newEndFx(t, fullEnd())
+	x.passes(t, 3)
+	if !x.marked(t, "owned") {
+		t.Fatal("not marked")
+	}
+	records := recordsOf(x.reconcileFixture, auditActionMarkSet, audit.OutcomeSuccess)
+	off := fullEnd()
+	off.AccessMark.Enabled = false
+	x.e.ul = off
+	x.passes(t, 2)
+	x.e.ul = fullEnd()
+	x.passes(t, 3)
+	if !x.marked(t, "owned") {
+		t.Fatal("the mark of a Deactivated person went")
+	}
+	if got := recordsOf(x.reconcileFixture, auditActionMarkSet, audit.OutcomeSuccess); got != records {
+		t.Fatalf("access.mark.set records %d, then %d: a second one", records, got)
+	}
+}
+
+// Two lifecycles with the same name: Deactivated wins, so the Active one does not take the mark off.
+func TestDeactivatedSiblingKeepsTheMark(t *testing.T) {
+	x := activeFx(t, fullEnd())
+	sibling := deactivated()
+	sibling.Name, sibling.UID = "offboarding-2", "uid-sibling"
+	sibling.Spec.Username = "jane"
+	sibling.Spec.IdentityProvider = nil
+	if err := x.e.kube.Create(context.Background(), sibling); err != nil {
+		t.Fatal(err)
+	}
+	x.passes(t, 3)
+	if !x.marked(t, "janes") {
+		t.Fatal("the Active lifecycle took the mark of the Deactivated one off")
+	}
+}
