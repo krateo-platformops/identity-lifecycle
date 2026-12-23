@@ -533,8 +533,41 @@ way_back() { # way_back BY_NAME_OBJECT (il-bob, /tenants/il-sub) DESCRIPTION: th
   until_cmd 72 5 phase_is w-new Member && in_group il-erin /il-flat && pass "W. control: a new membership by name is Member on $UPGRADE_FROM" || fail "W. control: w-new $(gm_phase w-new)"
   # The supported order: delete the objects by accountId BEFORE going back. Here it is done after, to show whether it still works.
   kc -n $NS delete $GM w-id --wait=false >/dev/null
-  until_cmd 60 5 gm_gone w-id && pass "W. the object by accountId can be deleted on $UPGRADE_FROM" || echo "W. INFO w-id remains after deletion on $UPGRADE_FROM: $(kc -n $NS get $GM w-id -o jsonpath='{.metadata.finalizers} {.status.conditions}' 2>&1 | cut -c1-300)"
-  echo "W. INFO after: il-up-id holds $(held il-up-id)"
+  case "$UPGRADE_FROM" in
+    0.2[0-9].*)
+      # MEASURED on the published 0.22.0 (CI, first run of this arm): the old CRD does not serve spec.accountId and requires spec.username, so
+      # the old controller cannot write the object any more: it stays on its finalizer after the delete, saying so. The person has left
+      # (the KOG object went), the objects by name are untouched. The way out is to delete the objects by accountId BEFORE going back, or to
+      # take the finalizer off the stuck ones.
+      sleep 90
+      gm_gone w-id && fail "W. the object by accountId was released on $UPGRADE_FROM (expected it to stay on its finalizer: the old CRD requires spec.username)" \
+        || pass "W. after: the object by accountId stays on its finalizer on $UPGRADE_FROM (delete these BEFORE going back)"
+      case "$(gm_field w-id '.status.conditions[?(@.type=="Ready")].message')" in
+        *spec.username*) pass "W. after: its Ready condition says why: spec.username is required by the old CRD";;
+        *) fail "W. after: no spec.username reason in its Ready condition: $(gm_field w-id '.status.conditions[?(@.type=="Ready")].message' | cut -c1-200)";;
+      esac
+      in_group il-up-id /il-flat && fail "W. after: il-up-id is still in /il-flat although its KOG object went" || pass "W. after: il-up-id left /il-flat (the KOG object was deleted)"
+      kc -n $NS patch $GM w-id --type=merge -p '{"metadata":{"finalizers":null}}' >/dev/null 2>&1; until_cmd 12 5 gm_gone w-id && pass "W. recovery: taking the finalizer off releases the stuck object" || fail "W. recovery: w-id remains"
+      # The documented order: forward to this tree again, an object by accountId, delete it BEFORE going back, then back.
+      helm upgrade il-crds "$W/identity-lifecycle-crds" -n $NS --wait > $W/wfw1.log 2>&1 && helm upgrade il "$W/identity-lifecycle" -n $NS -f $W/values.yaml --wait --timeout 5m > $W/wfw2.log 2>&1 \
+        && pass "W. forward again to this tree" || fail "W. forward again: $(tail -3 $W/wfw1.log $W/wfw2.log)"
+      until_cmd 24 5 il_ready
+      gm_id_yaml w-id2 $NS "$WP_ID" /il-flat | kc apply -f - >/dev/null
+      until_cmd 72 5 phase_is w-id2 Member && in_group il-up-id /il-flat && pass "W. order: the object by accountId is Member again" || fail "W. order: w-id2 $(gm_phase w-id2)"
+      kc -n $NS delete $GM w-id2 --wait=false >/dev/null
+      until_cmd 120 5 gm_gone w-id2 && pass "W. order: deleted on this tree before going back" || fail "W. order: w-id2 stuck"
+      until_cmd 24 5 eval '! in_group il-up-id /il-flat' && pass "W. order: il-up-id left /il-flat with its last object" || fail "W. order: il-up-id holds $(held il-up-id)"
+      helm upgrade il oci://ghcr.io/krateo-platformops/charts/identity-lifecycle --version "$UPGRADE_FROM" -n $NS -f $W/old-values.yaml --wait --timeout 5m > $W/wback2.log 2>&1 \
+        && helm upgrade il-crds oci://ghcr.io/krateo-platformops/charts/identity-lifecycle-crds --version "$UPGRADE_FROM" -n $NS --wait > $W/wback2c.log 2>&1 \
+        && pass "W. order: back to the published $UPGRADE_FROM again, nothing by accountId left" || fail "W. order: back again: $(tail -3 $W/wback2.log)"
+      until_cmd 24 5 il_ready; sleep 30
+      expect "$(gm_phase $1)" Member "W. order: after the second way back the object by name is still Member"
+      in_group il-bob /tenants/il-sub && pass "W. order: and il-bob is still in /tenants/il-sub" || fail "W. order: il-bob left"
+      ;;
+    *)
+      until_cmd 60 5 gm_gone w-id && pass "W. the object by accountId can be deleted on $UPGRADE_FROM" || echo "W. INFO w-id remains after deletion on $UPGRADE_FROM: $(kc -n $NS get $GM w-id -o jsonpath='{.metadata.finalizers} {.status.conditions}' 2>&1 | cut -c1-300)"
+      echo "W. INFO after: il-up-id holds $(held il-up-id)";;
+  esac
   in_group il-bob /tenants/il-sub && pass "W. end: il-bob is still in /tenants/il-sub" || fail "W. end: il-bob left"
 }
 if [ "$ARM" = upgrade ]; then
