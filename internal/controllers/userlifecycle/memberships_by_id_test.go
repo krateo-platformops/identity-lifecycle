@@ -138,7 +138,7 @@ func TestMembershipsByDeclaredID(t *testing.T) {
 		gm{name: "foreign-id-same-label", ns: "t", realm: "realm-a", accountID: idOther, label: "alice.smith"}, // declared another id: never
 		gm{name: "foreign-expected", ns: "t", realm: "realm-a", username: "alice.smith", expectedID: idOther, label: "alice.smith"},
 		gm{name: "other-own", ns: "t", realm: "realm-a", username: "alicesmith", label: "alicesmith", expectedID: idOther}, // somebody else's own
-		gm{name: "other-realm", ns: "t", realm: "realm-b", accountID: idAlice},                                                  // the id is in another realm
+		gm{name: "other-realm", ns: "t", realm: "realm-b", accountID: idAlice},                                             // the id is in another realm
 	)
 	del, undecided := f.found(t)
 	eq(t, "deleted", del, []string{"t/by-expected", "t/by-id", "t/label-only"})
