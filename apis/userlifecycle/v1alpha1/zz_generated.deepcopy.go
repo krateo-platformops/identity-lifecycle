@@ -179,6 +179,11 @@ func (in *UserLifecycleStatus) DeepCopyInto(out *UserLifecycleStatus) {
 		*out = make([]string, len(*in))
 		copy(*out, *in)
 	}
+	if in.IdentityResourceUsernames != nil {
+		in, out := &in.IdentityResourceUsernames, &out.IdentityResourceUsernames
+		*out = make([]string, len(*in))
+		copy(*out, *in)
+	}
 	if in.PlatformUsernamesDeterminedAt != nil {
 		in, out := &in.PlatformUsernamesDeterminedAt, &out.PlatformUsernamesDeterminedAt
 		*out = (*in).DeepCopy()
