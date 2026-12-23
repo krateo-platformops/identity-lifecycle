@@ -22,6 +22,7 @@ import (
 	userlifecyclev1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/userlifecycle/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/authn"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
+	"github.com/krateo-platformops/plumbing/usernames"
 	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
 )
 
@@ -779,24 +780,65 @@ func TestSettledNamesKeepTheIdentityNames(t *testing.T) {
 	}
 }
 
-// A status written without identityResourceUsernames says nothing about a username that differs from its shortened form: it is
-// asked about again, while the same status for a username that is its own shortened form is still settled.
-func TestAnEmptyIdentityListIsNotNoneForAShortenedUsername(t *testing.T) {
-	at := metav1.NewTime(time.Now())
-	mk := func(username string, platform []string) *userlifecyclev1alpha1.UserLifecycle {
-		cr := &userlifecyclev1alpha1.UserLifecycle{Spec: userlifecyclev1alpha1.UserLifecycleSpec{Username: username}}
-		cr.Status.PlatformUsernames = platform
-		cr.Status.PlatformUsernamesDeterminedAt, cr.Status.DeprovisionedAt = &at, &at
-		cr.SetConditions(commonv1.Condition{Type: userlifecyclev1alpha1.TypeNamesChecked, Status: metav1.ConditionTrue})
-		return cr
+// A person settled while the shortened username answered "invalid" (exact names off) has no identity-resource names, and the spelled
+// name is in the search. When exact names are on later and a binding to the spelled name appears, authn is asked anew before anything
+// is deleted: "held" with the shortened form being this person's leaves the binding alone, and the end is reported.
+func TestASettledStatusMeetsExactNamesLater(t *testing.T) {
+	invalid := authn.Verdict{Reason: authn.ReasonInvalid}
+	names := &fakeNames{answers: map[string]authn.Verdict{atProvider: invalid, onPlatform: claimedBy(authn.ClaimedByYou)}}
+	f := namesFixture(t, idp.Account{Found: true, ID: "id-1", Issuer: testIssuer}, names, nil)
+	now := time.Now()
+	f.e.now = func() time.Time { return now }
+	f.passes(t, 6)
+	cr, _ := f.get(t)
+	if len(cr.Status.IdentityResourceUsernames) != 0 || cr.Status.PlatformUsernamesDeterminedAt == nil {
+		t.Fatalf("before: identity %v determined %v", cr.Status.IdentityResourceUsernames, cr.Status.PlatformUsernamesDeterminedAt)
 	}
-	if _, ok := settledNames(mk(atProvider, []string{onPlatform}), at.Time); ok {
-		t.Fatal("a status without the identity list was taken as settled for a shortened username")
+	asked := len(names.asked)
+	now = now.Add(2 * time.Hour) // the answers of the first hour are not used any more
+	names.answers[atProvider] = authn.Verdict{Reason: authn.ReasonNameHeldLegacy}
+	if err := f.e.kube.Create(context.Background(), userBinding("of-spelled", atProvider)); err != nil {
+		t.Fatal(err)
 	}
-	if _, ok := settledNames(mk(onPlatform, []string{onPlatform}), at.Time); !ok {
-		t.Fatal("a username that is its own shortened form must stay settled")
+	f.passes(t, 6)
+	if len(names.asked) == asked {
+		t.Fatal("a binding under the spelled name appeared and authn was not asked")
 	}
-	if _, ok := settledNames(mk(atProvider, []string{atProvider}), at.Time); !ok {
-		t.Fatal("a username confirmed as a platform name must stay settled")
+	if !f.has(t, "spelled") {
+		t.Fatal("a binding under the spelled name was deleted")
+	}
+	cr, _ = f.get(t)
+	if !slices.Equal(cr.Status.IdentityResourceUsernames, []string{atProvider}) || cr.Status.GetCondition(userlifecyclev1alpha1.TypeNamesChecked).Status != metav1.ConditionTrue {
+		t.Fatalf("identity %v, NamesChecked %v", cr.Status.IdentityResourceUsernames, cr.Status.GetCondition(userlifecyclev1alpha1.TypeNamesChecked))
+	}
+}
+
+// A settled person whose username has an @ in it is asked about once a day for thirty days, as a person with a plain name is.
+func TestASettledPersonWithAnAtSignIsAskedOnceADay(t *testing.T) {
+	account := idp.Account{Found: true, ID: "id-1", Issuer: testIssuer}
+	events := func(username string, answers map[string]authn.Verdict) int {
+		names := &fakeNames{answers: answers}
+		f := namesFixture(t, account, names, func(cr *userlifecyclev1alpha1.UserLifecycle) { cr.Spec.Username = username })
+		start := time.Now()
+		now := start
+		f.e.now = func() time.Time { return now }
+		f.passes(t, 6)
+		n := 1
+		for h := 6; h <= 40*24; h += 6 {
+			now = start.Add(time.Duration(h) * time.Hour)
+			before := len(names.asked)
+			f.passes(t, 2)
+			if len(names.asked) > before {
+				n++
+			}
+		}
+		return n
+	}
+	const raw = "alice@example.com"
+	invalid := authn.Verdict{Reason: authn.ReasonInvalid}
+	withAt := events(raw, map[string]authn.Verdict{raw: invalid, usernames.Normalize(raw): invalid})
+	plain := events(atProvider, map[string]authn.Verdict{onPlatform: claimedBy(authn.ClaimedByYou)})
+	if withAt != plain || withAt < 29 || withAt > 31 {
+		t.Fatalf("days with questions in 40 days: %d with an @, %d with a plain name; want the same, about 30", withAt, plain)
 	}
 }
