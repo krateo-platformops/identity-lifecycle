@@ -122,9 +122,10 @@ func TestReactivationEnablesWhatThisLifecycleDisabled(t *testing.T) {
 func TestDeprovisionedAtIsRemovedOnReturn(t *testing.T) {
 	gw := newEnableGateway()
 	f := deactivatedOnce(t, gw)
+	f.passes(t, 5)
 	cr, _ := f.get(t)
 	if cr.Status.DeprovisionedAt == nil {
-		t.Fatal("no deprovisionedAt after the deactivation (the control)")
+		t.Fatalf("no deprovisionedAt after the deactivation (the control): %+v", cr.Status)
 	}
 	f.setState(t, userlifecyclev1alpha1.StateActive)
 	f.passes(t, 5)
