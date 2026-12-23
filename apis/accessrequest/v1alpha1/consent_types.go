@@ -16,9 +16,10 @@ const (
 // request, and cannot be changed afterwards.
 type ConsentRecord struct {
 	// Kind is what the tick meant, so that it is clear later: "notice" (the
-	// person confirmed having read a notice) or "consent". Set on the
-	// processing record; the newsletter tick is always a consent and carries
-	// none.
+	// person confirmed having read a notice) or "consent". The intake always
+	// writes it on the processing record, which is refused without it (a
+	// missing kind is never read as one of the two); the newsletter tick is
+	// always a consent and carries none.
 	// +optional
 	// +kubebuilder:validation:Enum=notice;consent
 	Kind string `json:"kind,omitempty"`
@@ -47,6 +48,7 @@ type Consent struct {
 	// Processing is the first tick: the text shown and confirmed before the
 	// request is processed (its kind says whether that is a notice read or a
 	// consent).
+	// +kubebuilder:validation:XValidation:rule="has(self.kind)",message="consent.processing.kind is required: it says whether the tick was a notice read or a consent"
 	Processing ConsentRecord `json:"processing"`
 
 	// Newsletter is the consent to marketing communications; present exactly

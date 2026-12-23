@@ -127,9 +127,10 @@ spec:
                       kind:
                         description: |-
                           Kind is what the tick meant, so that it is clear later: "notice" (the
-                          person confirmed having read a notice) or "consent". Set on the
-                          processing record; the newsletter tick is always a consent and carries
-                          none.
+                          person confirmed having read a notice) or "consent". The intake always
+                          writes it on the processing record, which is refused without it (a
+                          missing kind is never read as one of the two); the newsletter tick is
+                          always a consent and carries none.
                         enum:
                         - notice
                         - consent
@@ -154,6 +155,10 @@ spec:
                     - sha256
                     - version
                     type: object
+                    x-kubernetes-validations:
+                    - message: 'consent.processing.kind is required: it says whether the tick
+                        was a notice read or a consent'
+                      rule: has(self.kind)
                 required:
                 - processing
                 type: object

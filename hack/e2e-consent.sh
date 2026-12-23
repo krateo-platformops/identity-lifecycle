@@ -112,7 +112,9 @@ if [ "$CRM_ON" = true ]; then
 else
   cexpect "$(r "$(cbody a5@$CE 2026-12/en true 2026-12/en)")" "409/ConsentNotOffered/consentNewsletter" "a newsletter consent that is not offered: ConsentNotOffered (nothing receives it)"
 fi
-cexpect "$(for n in a1 a2 a3 a4 a5 a6; do nosub "$n@$CE" && echo -n x; done)" "$([ "$CRM_ON" = true ] && echo xxxxxx || echo xxxxx)" "none of the refused forms filed a submission"
+# a6 is sent only when the CRM copy is on (the form that names a newsletter text no longer offered)
+SENT="a1 a2 a3 a4 a5"; [ "$CRM_ON" = true ] && SENT="$SENT a6"
+cexpect "$(for n in $SENT; do nosub "$n@$CE" && echo -n x; done)" "$([ "$CRM_ON" = true ] && echo xxxxxx || echo xxxxx)" "none of the refused forms filed a submission"
 
 step "C4. a valid form: the service records the version, the fingerprint of that text and the time"
 E_C="consent@$CE"
@@ -186,6 +188,9 @@ if [ -n "${UPGRADE_FROM:-}" ]; then
   cexpect "$(kubectl -n krateo-system get pods -l app.kubernetes.io/name=identity-lifecycle -o jsonpath='{.items[*].status.containerStatuses[0].restartCount}' | tr ' ' '\n' | sort -u | tr -d '\n')" 0 "and does not restart"
   cexpect "$(ar "$R_C" '{.spec.consent.processing.sha256}')" "$(sha "$T_IT")" "the record on an existing request survives the old controller (the CRDs are this tree's)"
   cexpect "$(ar "$R_C" '{.spec.decision}')" Approved "and the request is as it was"
+  # the new pod must be up behind the port-forward before the old intake is asked (the forward is bound to a pod that is gone)
+  for d in identity-lifecycle-controller identity-lifecycle-intake; do kubectl -n krateo-system rollout status deploy/$d --timeout=180s >/dev/null 2>&1; done
+  waitFor 60 curl -sf -o /dev/null http://localhost:18090/healthz && cpass "the old intake answers on its new pod" || cfail "the old intake does not answer"
   cexpect "$(post "$(body backagain@$CE)")" 202 "the old intake files a form with no versions"
   kubectl apply -f - >/dev/null <<YAML && cpass "a submission with a record filed by hand" || cfail "could not file the submission"
 apiVersion: identity.krateo.io/v1alpha1
@@ -210,6 +215,8 @@ spec:
       at: $AT
 YAML
   waitFor 60 sh -c "[ -n \"\$(kubectl -n $NS get accessrequestsubmission $SUBB -o jsonpath='{.status.tokenHash}')\" ]" || true
+  # the old controller stores the token hash BEFORE it sends the mail: wait (bounded) for the mail, not only for the hash
+  for _ in $(seq 1 30); do [ "$(confmails "$E_BACK")" -ge 1 ] && break; sleep 2; done
   link_parts "$E_BACK"
   if [ -n "$LTOK" ]; then
     ask username-checks "$LSUB" "$LTOK" cback >/dev/null; ask confirmations "$LSUB" "$LTOK" cback >/dev/null
