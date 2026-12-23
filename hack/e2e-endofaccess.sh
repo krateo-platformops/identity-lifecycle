@@ -378,6 +378,8 @@ kubectl --as=eve apply --dry-run=server -f "$W/form-deactivated.yaml" >/dev/null
 kubectl --as=johndoe apply --dry-run=server -f "$W/other-deactivated.yaml" >/dev/null && pass "johndoe can deactivate jane.doe" || fail "johndoe cannot deactivate jane.doe"
 expect "$(kubectl get validatingadmissionpolicy -o json | jq '[.items[] | select(.status.typeChecking.expressionWarnings != null)] | length')" "0" "the policies have no type-checking warnings"
 kubectl --as=mariorossi apply --dry-run=server -f "$W/self-active.yaml" >/dev/null && pass "a person can have their own UserLifecycle that is Active" || fail "mario cannot create his own Active UserLifecycle"
+# The probe users are not part of the rest of the run: a binding that names mario (and others) would be a shared binding of his.
+kubectl delete clusterrolebinding,clusterrole probe-namespaces >/dev/null
 
 step "7. (proof 7) mario is Active again, then deactivated a second time"
 setstate mario-rossi Active
@@ -442,7 +444,9 @@ for _ in $(seq 1 15); do
   sleep 5
 done
 expect "$TRUE_SEEN" "0" "GrantsRemoved was never True for 75 s without the mark"
-expect "$(gr sara-gialli status)/$(gr sara-gialli reason)" "False/Limited" "it says Limited"
+expect "$(gr sara-gialli status)" "False" "it is False (inside the ten minutes after the disabling it says Working)"
+waitFor 330 sh -c '[ "$(kubectl get userlifecycle sara-gialli -o jsonpath="{.status.conditions[?(@.type==\"GrantsRemoved\")].reason}")" = Limited ]' && pass "after the ten minutes it says Limited" || fail "sara after the window: $(gr sara-gialli status)/$(gr sara-gialli reason)"
+expect "$(gr sara-gialli status)" "False" "and it is still False"
 expect "$(marked saragialli)" "0" "no namespace was marked"
 expect "$(kubectl -n krateo-system logs deploy/identity-lifecycle-controller 2>&1 | grep 'grants not removed' | grep -c 'limitedByConfig')" "$(kubectl -n krateo-system logs deploy/identity-lifecycle-controller 2>&1 | grep 'grants not removed' | grep -c 'Limited')" "every 'grants not removed' line with the reason Limited says limitedByConfig"
 
