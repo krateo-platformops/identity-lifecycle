@@ -998,7 +998,7 @@ in_group il-idu-renamed /org-a/dev && fail "K3. the person is still in the group
 # membership reaches Keycloak until the last object is deleted. k4_order LABEL PERSON CONTROL FIRST: FIRST is the one deleted first
 # (name: the object by username, id: the object by accountId); the other stays until the end.
 k4_order() {
-  local K=$1 P=$2 C=$3 FIRST=$4 NAMEOBJ="$1-name" IDOBJ="$1-id" FO LO
+  local K=$1 P=$2 C=$3 FIRST=$4 OBJ=$(echo "$1" | tr A-Z a-z) FO LO; local NAMEOBJ="$OBJ-name" IDOBJ="$OBJ-id" # object names are lower case
   if [ "$FIRST" = name ]; then FO=$NAMEOBJ; LO=$IDOBJ; else FO=$IDOBJ; LO=$NAMEOBJ; fi
 gm_path_yaml $NAMEOBJ $NS $P /org-a/dev | kc apply -f - >/dev/null
 until_cmd 72 5 phase_is $NAMEOBJ Member && in_group $P /org-a/dev && pass "$K. the object by username is Member and the person is in the group" || fail "$K. $NAMEOBJ: $(gm_phase $NAMEOBJ)"
