@@ -1,0 +1,201 @@
+# Ending a Deactivated person's access (userLifecycle.*): off by default, and with it off the chart renders what it did before. Each part
+# is its own switch; the mark needs its admission policy and its owner label, and its rights are rendered only with it on.
+suite: userLifecycle end of access
+templates:
+  - templates/deployment.yaml
+  - templates/rbac.yaml
+  - templates/userlifecycle-policy.yaml
+release:
+  name: il
+  namespace: krateo-system
+set:
+  groupMemberships:
+    kog:
+      configurationRef:
+        name: keycloak-admin
+        namespace: krateo-system
+tests:
+  - it: renders nothing of it by default
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_UL_ACCESS_MARK}
+          any: true
+        template: templates/deployment.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_UL_SEARCH}
+          any: true
+        template: templates/deployment.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_UL_SHARED_BINDINGS}
+          any: true
+        template: templates/deployment.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_UL_SESSION_LIFETIME_SECONDS}
+          any: true
+        template: templates/deployment.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/userlifecycle-policy.yaml
+      - notContains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["namespaces"]
+            verbs: ["list", "patch"]
+        template: templates/rbac.yaml
+        documentIndex: 0
+
+  - it: the namespaces stay get-only without the mark, whatever else is set
+    set:
+      userLifecycle:
+        search: everywhere
+        sharedBindings: report
+        sessionLifetimeSeconds: 3600
+        admissionPolicy: {enabled: true}
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["namespaces"]
+            verbs: ["get"]
+        template: templates/rbac.yaml
+        documentIndex: 0
+      - notContains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["namespaces"]
+            verbs: ["list", "patch"]
+        template: templates/rbac.yaml
+        documentIndex: 0
+
+  - it: takes the search, the shared bindings and the session lifetime from values
+    set:
+      userLifecycle:
+        search: everywhere
+        sharedBindings: report
+        sessionLifetimeSeconds: 3600
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_UL_SEARCH, value: everywhere}
+        template: templates/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_UL_SHARED_BINDINGS, value: report}
+        template: templates/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_UL_SESSION_LIFETIME_SECONDS, value: "3600"}
+        template: templates/deployment.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_UL_ACCESS_MARK}
+          any: true
+        template: templates/deployment.yaml
+
+  - it: the mark sets its env, adds list and patch on namespaces, and brings its admission policies
+    set:
+      userLifecycle:
+        accessMark:
+          enabled: true
+          ownerLabel: example.com/owner
+        admissionPolicy: {enabled: true}
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_UL_ACCESS_MARK, value: "true"}
+        template: templates/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_UL_OWNER_LABEL, value: example.com/owner}
+        template: templates/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_UL_MARK_LABEL, value: identity.krateo.io/access}
+        template: templates/deployment.yaml
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["namespaces"]
+            verbs: ["list", "patch"]
+        template: templates/rbac.yaml
+        documentIndex: 0
+      - hasDocuments:
+          count: 4
+        template: templates/userlifecycle-policy.yaml
+      - equal:
+          path: kind
+          value: ValidatingAdmissionPolicy
+        template: templates/userlifecycle-policy.yaml
+        documentIndex: 0
+      - matchRegex:
+          path: spec.variables[?(@.name == "isController")].expression
+          pattern: 'system:serviceaccount:krateo-system:identity-lifecycle-controller'
+        template: templates/userlifecycle-policy.yaml
+        documentIndex: 0
+
+  - it: the policies alone render without the mark (nobody deactivates themselves)
+    set:
+      userLifecycle:
+        admissionPolicy: {enabled: true}
+    asserts:
+      - hasDocuments:
+          count: 4
+        template: templates/userlifecycle-policy.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_UL_ACCESS_MARK}
+          any: true
+        template: templates/deployment.yaml
+
+  - it: refuses the mark without the label that names the person's namespaces
+    set:
+      userLifecycle:
+        accessMark: {enabled: true}
+        admissionPolicy: {enabled: true}
+    template: templates/deployment.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "userLifecycle.accessMark.ownerLabel is required"
+
+  - it: refuses the mark without the admission policy that limits the controller
+    set:
+      userLifecycle:
+        accessMark: {enabled: true, ownerLabel: example.com/owner}
+    template: templates/deployment.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "requires userLifecycle.admissionPolicy.enabled"
+
+  - it: refuses the owner label as the mark
+    set:
+      userLifecycle:
+        accessMark: {enabled: true, ownerLabel: identity.krateo.io/access}
+        admissionPolicy: {enabled: true}
+    template: templates/deployment.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "are the same label"
+
+  - it: the schema refuses a search and a shared-bindings word it does not know
+    set:
+      userLifecycle:
+        search: mostly
+    template: templates/deployment.yaml
+    asserts:
+      - failedTemplate: {}
+
+  - it: the schema refuses a mark label that is not a label name
+    set:
+      userLifecycle:
+        accessMark: {label: "not a label"}
+    template: templates/deployment.yaml
+    asserts:
+      - failedTemplate: {}

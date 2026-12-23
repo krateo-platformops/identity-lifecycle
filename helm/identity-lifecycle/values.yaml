@@ -20,6 +20,42 @@ controller:
   # this gets one Warning event (reason DependentDeletionStuck). Finalizers are never removed.
   foregroundDeletionWarnAfter: 10m
 
+# Ending a Deactivated person's access (the UserLifecycle controller). Everything here is OFF by default: with the defaults the controller
+# does what it always did and the chart renders what it always did. Each part is its own switch.
+#
+#   accessMark: before anything is deleted, the namespaces that belong to the person (the ones whose `ownerLabel` label names the person's
+#     username) get a label, so that the policies that make bindings leave them alone; the label is taken off when the person is Active
+#     again. Needs the namespaces `list` and `patch` rights (rendered only with it on) and admissionPolicy.enabled, which limits what the
+#     controller may write there and who else may write the mark.
+#   admissionPolicy: native ValidatingAdmissionPolicies (Kubernetes 1.30 or later): the controller may change only the mark label and the
+#     trigger annotation of a namespace; nobody but the controller and the named administrators writes the mark; nobody deactivates
+#     themselves (kubectl included).
+#   search: `labelled` (bindings that carry the user label, and those in spec.targetNamespaces) or `everywhere` (every RoleBinding and
+#     ClusterRoleBinding of the cluster, matched by subject or label). GrantsRemoved can be True only with `everywhere`.
+#   sharedBindings: `delete` deletes a binding that names others too (and the others lose it); `report` never touches such a binding, names
+#     it in the status, and leaves it to an administrator, with their own rights.
+#   sessionLifetimeSeconds: how long a session that is already open can last (the lifetime of authn's certificates); 0 = unknown, and
+#     nothing is written to the status.
+userLifecycle:
+  accessMark:
+    enabled: false
+    # The namespace label whose value is the person's username. REQUIRED while the mark is enabled.
+    ownerLabel: ""
+    label: identity.krateo.io/access
+    value: none
+    # The annotation the controller changes on a namespace when a binding came back, so that the policies look at it again.
+    triggerAnnotation: identity.krateo.io/access-rechecked-at
+    # Besides the controller, these may write the mark (admissionPolicy). A cluster-admin who must remove one by hand is in system:masters.
+    administrators:
+      users: []
+      groups:
+        - system:masters
+  admissionPolicy:
+    enabled: false
+  search: labelled
+  sharedBindings: delete
+  sessionLifetimeSeconds: 0
+
 # GroupMembership: the controller writes no membership itself. It creates one
 # KeycloakUserGroupMembership of keycloak-config-kog (>= 0.29.0: the first with spec.expectedUserId) per GroupMembership, in the
 # GroupMembership's namespace, and derives the status from it; the KOG is the only writer of

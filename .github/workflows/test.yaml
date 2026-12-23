@@ -131,6 +131,8 @@ jobs:
         # Every audit record names the controller's ServiceAccount, read from the pod's own
         # fields; the preview key needs a get on Namespaces and nothing more.
         run: hack/audit-chart-check.sh
+      - name: ending a person's access is off by default, and the mark renders its rights and policies only with it on
+        run: hack/end-of-access-chart-check.sh
       - name: access requests are off by default, the intake may only create, Secrets are get-only
         run: hack/access-request-chart-check.sh
       - name: the authn mapping CRD gate, both arms (helm-unittest, the lookup injected)

@@ -216,6 +216,42 @@
         }
       }
     },
+    "userLifecycle": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Ending a Deactivated person's access. Everything is off by default.",
+      "properties": {
+        "accessMark": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "ownerLabel": {"type": "string", "maxLength": 317, "pattern": "^([A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?(/[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?)?)?$"},
+            "label": {"type": "string", "minLength": 1, "maxLength": 317, "pattern": "^[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?(/[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?)?$"},
+            "value": {"type": "string", "minLength": 1, "maxLength": 63, "pattern": "^[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$"},
+            "triggerAnnotation": {"type": "string", "minLength": 1, "maxLength": 317, "pattern": "^[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?(/[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?)?$"},
+            "administrators": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "users": {"type": "array", "maxItems": 50, "items": {"type": "string", "minLength": 1, "maxLength": 253, "pattern": "^[A-Za-z0-9:@._-]+$"}},
+                "groups": {"type": "array", "maxItems": 50, "items": {"type": "string", "minLength": 1, "maxLength": 253, "pattern": "^[A-Za-z0-9:@._-]+$"}}
+              }
+            }
+          }
+        },
+        "admissionPolicy": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {"type": "boolean"}
+          }
+        },
+        "search": {"type": "string", "enum": ["labelled", "everywhere"]},
+        "sharedBindings": {"type": "string", "enum": ["delete", "report"]},
+        "sessionLifetimeSeconds": {"type": "integer", "minimum": 0, "maximum": 31536000}
+      }
+    },
     "groupMemberships": {
       "type": "object",
       "additionalProperties": false,
