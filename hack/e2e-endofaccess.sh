@@ -22,6 +22,8 @@
 #      deactivation has dates of its own and marks again; the audit trail has access.mark.set/remove records, one per real change.
 #   8. The admission policies: the controller's ServiceAccount cannot change any other label or annotation of a namespace, nobody else
 #      writes the mark, an administrator can; a person cannot deactivate themselves (kubectl as that person).
+#   5. A username that is not in authn's form (a dot) and authn not asked: GrantsRemoved is False/NameNotMapped and never True, no
+#      namespace is marked, the bindings under that name are still deleted. The other people's usernames are in the platform's form.
 #   And: no Forbidden in the controller logs; the "grants not removed" line has no name, username or namespace.
 # Secrets are generated per run, live only in variables and in the kind cluster, and are never printed.
 set -uo pipefail
@@ -42,7 +44,19 @@ FAILS=0
 pass() { echo "PASS  $*"; }
 fail() { echo "FAIL  $*"; FAILS=$((FAILS+1)); }
 expect() { if [ "$1" = "$2" ]; then pass "$3"; else fail "$3 (got '$1', want '$2')"; fi; }
-step() { echo; echo "== $(date -u +%H:%M:%SZ) $* =="; }
+step() { MAIN_FAILED=0; echo; echo "== $(date -u +%H:%M:%SZ) $* =="; }
+# Every kubectl call is bounded. After the first failure of a group's main row the rows that depend on it wait only briefly (and do not sleep):
+# one cause must not cost an hour. MAIN_FAILED is set by waitMain.
+kubectl() { command timeout 180 kubectl "$@"; }
+MAIN_FAILED=0
+nap() { [ "$MAIN_FAILED" = 1 ] || sleep "$1"; }
+waitMain() { # waitMain <tries> <command...>: the main row of a group; true when it held
+  local t=$1; shift
+  [ "$MAIN_FAILED" = 1 ] && t=5
+  echo "waiting for: $* (at most $((t*2)) s)"
+  waitFor "$t" "$@" && return 0
+  MAIN_FAILED=1; return 1
+}
 waitFor() { local t=$1; shift; for _ in $(seq 1 "$t"); do "$@" >/dev/null 2>&1 && return 0; sleep 2; done; return 1; }
 ADMINPW="$(openssl rand -hex 16)"; CS="$(openssl rand -hex 16)"; UPW="$(openssl rand -hex 12)Aa1!"
 
@@ -88,8 +102,8 @@ KC=http://localhost:$PF_PORT
 waitFor 30 curl -sf -o /dev/null "$KC/realms/master" || { fail "port-forward"; exit 1; }
 
 step "2. Fixture: realm c4, service-account client, the people"
-tok() { curl -sf "$KC/realms/master/protocol/openid-connect/token" -d grant_type=password -d client_id=admin-cli -d username=admin --data-urlencode "password=$ADMINPW" | jq -r .access_token; }
-A() { curl -sf -H "Authorization: Bearer $(tok)" -H 'Content-Type: application/json' "$@"; }
+tok() { curl -sf --max-time 60 "$KC/realms/master/protocol/openid-connect/token" -d grant_type=password -d client_id=admin-cli -d username=admin --data-urlencode "password=$ADMINPW" | jq -r .access_token; }
+A() { curl -sf --max-time 60 -H "Authorization: Bearer $(tok)" -H 'Content-Type: application/json' "$@"; }
 A -X POST "$KC/admin/realms" -d '{"realm":"c4","enabled":true}'
 A -X POST "$KC/admin/realms/c4/clients" -d "{\"clientId\":\"identity-lifecycle\",\"publicClient\":false,\"serviceAccountsEnabled\":true,\"secret\":\"$CS\"}"
 CID=$(A "$KC/admin/realms/c4/clients?clientId=identity-lifecycle" | jq -r '.[0].id')
@@ -103,22 +117,22 @@ ADMIN_SCOPE=$(A "$KC/admin/realms/c4/client-scopes" | jq -r '.[] | select(.name 
 # Control: with this client the controller can read a user. Without it every row below would fail for the same reason, an hour later.
 CTOK=$(curl -sf "$KC/realms/c4/protocol/openid-connect/token" -d grant_type=client_credentials -d client_id=identity-lifecycle --data-urlencode "client_secret=$CS" | jq -r .access_token)
 curl -sf -o /dev/null -H "Authorization: Bearer $CTOK" "$KC/admin/realms/c4/users?max=1" && pass "the controller's client can use the admin API" || { fail "the controller's client cannot use the admin API"; exit 1; }
-for u in mario.rossi luigi.verdi sara.gialli elena.riva; do
+for u in mariorossi luigiverdi saragialli elenariva anna.bianchi; do
   A -X POST "$KC/admin/realms/c4/users" -d "{\"username\":\"$u\",\"enabled\":true,\"email\":\"$u@example.invalid\",\"emailVerified\":true,\"credentials\":[{\"type\":\"password\",\"value\":\"$UPW\",\"temporary\":false}]}"
 done
 enabled() { local v; v=$(A "$KC/admin/realms/c4/users?username=$1&exact=true" | jq -r '.[0].enabled'); echo "${v:-<read failed>}"; }
-expect "$(enabled mario.rossi)" "true" "mario.rossi exists and is enabled"
+expect "$(enabled mariorossi)" "true" "mariorossi exists and is enabled"
 
 mkns() { # mkns <namespace> <platform username of the owner>
   kubectl create ns "$1" >/dev/null && kubectl label ns "$1" example.com/tenant=true >/dev/null && kubectl annotate ns "$1" "example.com/tenant-username=$2" >/dev/null
 }
 step "3. Namespaces of the people, a stand-in for the policies that make bindings, and the grants"
 for ns in person-mario-a person-mario-b; do
-  mkns "$ns" mario.rossi
+  mkns "$ns" mariorossi
 done
-mkns person-luigi luigi.verdi
-mkns person-sara sara.gialli
-mkns person-elena elena.riva
+mkns person-luigi luigiverdi
+mkns person-sara saragialli
+mkns person-elena elenariva
 kubectl create ns tenant-a >/dev/null
 kubectl create ns krateo-system >/dev/null 2>&1
 kubectl -n krateo-system create secret generic identity-lifecycle-idp --from-literal=clientSecret="$CS" >/dev/null
@@ -136,16 +150,18 @@ standin() {
 }
 standin &
 STANDIN=$!
-waitFor 30 sh -c '[ "$(kubectl get rolebinding -A -o name | grep -c generated)" -ge 10 ]' && pass "the stand-in made the bindings (5 namespaces x 2 RoleBindings)" || fail "the stand-in made no bindings"
+waitFor 30 sh -c '[ "$(kubectl get rolebinding -A -o name | grep -c generated)" -ge 12 ]' && pass "the stand-in made the bindings (6 namespaces x 2 RoleBindings)" || fail "the stand-in made no bindings"
 # A binding that names elena and a colleague (a shared binding), and a binding by hand of mario alone: no label, in a namespace nobody listed.
-kubectl -n tenant-a create rolebinding team --clusterrole=view --user=elena.riva --user=colleague >/dev/null
-kubectl -n tenant-a create rolebinding mario-by-hand --clusterrole=view --user=mario.rossi >/dev/null
+kubectl -n tenant-a create rolebinding team --clusterrole=view --user=elenariva --user=colleague >/dev/null
+mkns person-anna anna.bianchi
+kubectl -n tenant-a create rolebinding anna-by-hand --clusterrole=view --user=anna.bianchi >/dev/null
+kubectl -n tenant-a create rolebinding mario-by-hand --clusterrole=view --user=mariorossi >/dev/null
 count_bindings() { # count_bindings <username>: RoleBindings and ClusterRoleBindings whose subjects include the user, wherever they are
   { kubectl get rolebinding -A -o json; kubectl get clusterrolebinding -o json; } | jq -s --arg u "$1" '[.[].items[] | select((.subjects // []) | any(.kind == "User" and .name == $u))] | length'
 }
-LUIGI_BEFORE="$(kubectl get rolebinding,clusterrolebinding -A -o json | jq -r --arg u luigi.verdi '[.items[] | select((.subjects // []) | any(.kind == "User" and .name == $u)) | .metadata.uid] | sort | join(",")')"
+LUIGI_BEFORE="$(kubectl get rolebinding,clusterrolebinding -A -o json | jq -r --arg u luigiverdi '[.items[] | select((.subjects // []) | any(.kind == "User" and .name == $u)) | .metadata.uid] | sort | join(",")')"
 [ -n "$LUIGI_BEFORE" ] && pass "luigi has bindings before (control)" || fail "luigi has no bindings"
-expect "$(count_bindings mario.rossi)" "6" "mario has 6 bindings before: 4 RoleBindings and 1 ClusterRoleBinding the stand-in made, and one made by hand"
+expect "$(count_bindings mariorossi)" "6" "mario has 6 bindings before: 4 RoleBindings and 1 ClusterRoleBinding the stand-in made, and one made by hand"
 
 step "3b. OTLP sink: an OpenTelemetry Collector (OTLP/HTTP in, file out) in namespace idp"
 # The reader container shares the volume and only cats the file: the collector image has no shell.
@@ -285,14 +301,14 @@ audit_records() {
 }
 nrec() { audit_records | jq --arg act "$1" --arg u "$2" '[.[] | select(.a["krateo.action"] == $act and .a["krateo.audit.affected_user.name"] == $u)] | length'; }
 
-step "5. (proof 1) Deactivate mario.rossi: every generated binding goes and stays gone"
-ul mario-rossi mario.rossi Deactivated | kubectl apply -f - >/dev/null
-waitFor 450 sh -c '[ "$(kubectl get userlifecycle mario-rossi -o jsonpath="{.status.conditions[?(@.type==\"GrantsRemoved\")].status}")" = True ]' \
+step "5. (proof 1) Deactivate mariorossi: every generated binding goes and stays gone"
+ul mario-rossi mariorossi Deactivated | kubectl apply -f - >/dev/null
+waitMain 450 sh -c '[ "$(kubectl get userlifecycle mario-rossi -o jsonpath="{.status.conditions[?(@.type==\"GrantsRemoved\")].status}")" = True ]' \
   && pass "GrantsRemoved is True" || { fail "GrantsRemoved: $(gr mario-rossi status)/$(gr mario-rossi reason): $(gr mario-rossi message)"; diagnose; }
 expect "$(gr mario-rossi reason)" "NothingLeft" "reason NothingLeft"
-expect "$(count_bindings mario.rossi)" "0" "no binding names mario any more: the 4 RoleBindings, the ClusterRoleBinding and the one made by hand are gone"
-expect "$(marked mario.rossi)" "2" "both of mario's namespaces carry the mark"
-expect "$(marked luigi.verdi)$(marked sara.gialli)$(marked elena.riva)" "000" "nobody else's namespace is marked"
+expect "$(count_bindings mariorossi)" "0" "no binding names mario any more: the 4 RoleBindings, the ClusterRoleBinding and the one made by hand are gone"
+expect "$(marked mariorossi)" "2" "both of mario's namespaces carry the mark"
+expect "$(marked luigiverdi)$(marked saragialli)$(marked elenariva)" "000" "nobody else's namespace is marked"
 expect "$(kubectl get userlifecycle mario-rossi -o jsonpath='{.status.grantsRemovedObservedGeneration}')" "$(kubectl get userlifecycle mario-rossi -o jsonpath='{.metadata.generation}')" "grantsRemovedObservedGeneration is the generation"
 expect "$(kubectl get userlifecycle mario-rossi -o jsonpath='{.status.leftTotal}')" "0" "status.leftTotal is 0 (written, not missing)"
 expect "$(kubectl get userlifecycle mario-rossi -o jsonpath='{.status.left}')" "" "status.left is empty"
@@ -300,15 +316,15 @@ expect "$(kubectl get userlifecycle mario-rossi -o json | jq -r '(((.status.acce
 expect "$(kubectl get userlifecycle mario-rossi -o jsonpath='{.status.deactivatedAt}' | grep -c 'Z$' | tr -d ' ')" "1" "status.deactivatedAt is set"
 DEACT1="$(kubectl get userlifecycle mario-rossi -o jsonpath='{.status.deactivatedAt}')"
 TRUE_SINCE="$(gr mario-rossi lastTransitionTime)"
-expect "$(enabled mario.rossi)" "false" "mario's account is disabled"
+expect "$(enabled mariorossi)" "false" "mario's account is disabled"
 echo "waiting 60 s: the bindings must stay gone"
-sleep 60
-expect "$(count_bindings mario.rossi)" "0" "still no binding of mario after 60 s (the stand-in made nothing in a marked namespace)"
+nap 60
+expect "$(count_bindings mariorossi)" "0" "still no binding of mario after 60 s (the stand-in made nothing in a marked namespace)"
 expect "$(gr mario-rossi status)" "True" "GrantsRemoved still True after 60 s"
 expect "$(gr mario-rossi lastTransitionTime)" "$TRUE_SINCE" "its lastTransitionTime did not move"
-expect "$(kubectl get rolebinding,clusterrolebinding -A -o json | jq -r --arg u luigi.verdi '[.items[] | select((.subjects // []) | any(.kind == "User" and .name == $u)) | .metadata.uid] | sort | join(",")')" "$LUIGI_BEFORE" "luigi (control): the same bindings with the same UIDs"
-for _ in $(seq 1 20); do [ "$(nrec access.mark.set mario.rossi)" -ge 2 ] && break; sleep 2; done
-expect "$(nrec access.mark.set mario.rossi)" "2" "OTLP: two access.mark.set records for mario (one per namespace)"
+expect "$(kubectl get rolebinding,clusterrolebinding -A -o json | jq -r --arg u luigiverdi '[.items[] | select((.subjects // []) | any(.kind == "User" and .name == $u)) | .metadata.uid] | sort | join(",")')" "$LUIGI_BEFORE" "luigi (control): the same bindings with the same UIDs"
+for _ in $(seq 1 20); do [ "$(nrec access.mark.set mariorossi)" -ge 2 ] && break; sleep 2; done
+expect "$(nrec access.mark.set mariorossi)" "2" "OTLP: two access.mark.set records for mario (one per namespace)"
 expect "$(kubectl -n krateo-system logs deploy/identity-lifecycle-controller 2>&1 | grep 'grants not removed' | grep -ci 'mario')" "0" "the 'grants not removed' lines carry no name, username or namespace"
 [ "$(kubectl -n krateo-system logs deploy/identity-lifecycle-controller 2>&1 | grep -c 'grants not removed')" -ge 1 ] && pass "the 'grants not removed' line was written while it was False" || fail "no 'grants not removed' line"
 
@@ -328,7 +344,7 @@ metadata: {name: probe-namespaces}
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: probe-namespaces}
 subjects:
   - {apiGroup: rbac.authorization.k8s.io, kind: User, name: eve}
-  - {apiGroup: rbac.authorization.k8s.io, kind: User, name: mario.rossi}
+  - {apiGroup: rbac.authorization.k8s.io, kind: User, name: mariorossi}
   - {apiGroup: rbac.authorization.k8s.io, kind: User, name: johndoe}
 PROBE_END
 refused() { # refused <text the refusal must carry> <kubectl args...>
@@ -351,9 +367,9 @@ PROBE_END
 refused "the identity-lifecycle controller and the named administrators only" --as=eve apply -f "$W/probe-ns.yaml" && pass "nobody else creates a namespace with the mark" || fail "eve created a namespace with the mark"
 kubectl --as=an-administrator --as-group=system:masters label ns policy-probe example.com/access=none >/dev/null && pass "an administrator (system:masters) can set the mark" || fail "the administrator cannot set the mark"
 kubectl label ns policy-probe example.com/access- >/dev/null
-ul self-probe mario.rossi Deactivated > "$W/self-deactivated.yaml"
-ul self-probe mario.rossi Active > "$W/self-active.yaml"
-refused "cannot deactivate themselves" --as=mario.rossi apply --dry-run=server -f "$W/self-deactivated.yaml" && pass "a person cannot deactivate themselves (kubectl)" || fail "mario deactivated himself"
+ul self-probe mariorossi Deactivated > "$W/self-deactivated.yaml"
+ul self-probe mariorossi Active > "$W/self-active.yaml"
+refused "cannot deactivate themselves" --as=mariorossi apply --dry-run=server -f "$W/self-deactivated.yaml" && pass "a person cannot deactivate themselves (kubectl)" || fail "mario deactivated himself"
 kubectl --as=eve apply --dry-run=server -f "$W/self-deactivated.yaml" >/dev/null && pass "another person can deactivate mario (dry run)" || fail "eve cannot deactivate mario"
 ul self-form john.doe Deactivated > "$W/form-deactivated.yaml"
 ul other-form jane.doe Deactivated > "$W/other-deactivated.yaml"
@@ -361,50 +377,65 @@ refused "cannot deactivate themselves" --as=johndoe apply --dry-run=server -f "$
 kubectl --as=eve apply --dry-run=server -f "$W/form-deactivated.yaml" >/dev/null && pass "another administrator can deactivate john.doe" || fail "eve cannot deactivate john.doe"
 kubectl --as=johndoe apply --dry-run=server -f "$W/other-deactivated.yaml" >/dev/null && pass "johndoe can deactivate jane.doe" || fail "johndoe cannot deactivate jane.doe"
 expect "$(kubectl get validatingadmissionpolicy -o json | jq '[.items[] | select(.status.typeChecking.expressionWarnings != null)] | length')" "0" "the policies have no type-checking warnings"
-kubectl --as=mario.rossi apply --dry-run=server -f "$W/self-active.yaml" >/dev/null && pass "a person can have their own UserLifecycle that is Active" || fail "mario cannot create his own Active UserLifecycle"
+kubectl --as=mariorossi apply --dry-run=server -f "$W/self-active.yaml" >/dev/null && pass "a person can have their own UserLifecycle that is Active" || fail "mario cannot create his own Active UserLifecycle"
 
 step "7. (proof 7) mario is Active again, then deactivated a second time"
 setstate mario-rossi Active
 waitFor 60 sh -c '[ "$(kubectl get userlifecycle mario-rossi -o jsonpath={.status.phase})" = Active ]' && pass "mario-rossi is Active" || fail "phase: $(kubectl get userlifecycle mario-rossi -o jsonpath={.status.phase})"
-expect "$(marked mario.rossi)" "0" "the mark is off mario's namespaces"
-expect "$(kubectl get ns person-mario-a -o jsonpath='{.metadata.annotations.example\.com/tenant-username}')" "mario.rossi" "the owner annotation is where it was"
+expect "$(marked mariorossi)" "0" "the mark is off mario's namespaces"
+expect "$(kubectl get ns person-mario-a -o jsonpath='{.metadata.annotations.example\.com/tenant-username}')" "mariorossi" "the owner annotation is where it was"
 expect "$(gr mario-rossi status)" "" "GrantsRemoved is gone"
 expect "$(kubectl get userlifecycle mario-rossi -o jsonpath='{.status.leftTotal}{.status.grantsRemovedObservedGeneration}{.status.deactivatedAt}{.status.deprovisionedAt}{.status.accessEndsBy}')" "" "leftTotal, grantsRemovedObservedGeneration, deactivatedAt, deprovisionedAt and accessEndsBy are gone"
-expect "$(enabled mario.rossi)" "true" "mario's account is enabled again"
-for _ in $(seq 1 20); do [ "$(nrec access.mark.remove mario.rossi)" -ge 2 ] && break; sleep 2; done
-expect "$(nrec access.mark.remove mario.rossi)" "2" "OTLP: two access.mark.remove records for mario"
+expect "$(enabled mariorossi)" "true" "mario's account is enabled again"
+for _ in $(seq 1 20); do [ "$(nrec access.mark.remove mariorossi)" -ge 2 ] && break; sleep 2; done
+expect "$(nrec access.mark.remove mariorossi)" "2" "OTLP: two access.mark.remove records for mario"
 # The stand-in (the owner of such bindings) makes them again for a person who is Active: they are not restored by this controller.
 waitFor 30 sh -c '[ "$(kubectl get rolebinding -n person-mario-a -o name | grep -c generated)" -ge 2 ]' && pass "whoever makes the bindings makes them again for an Active person" || fail "no binding made for the Active person"
-sleep 12
-expect "$(count_bindings mario.rossi)" "5" "the controller deletes none of them while mario is Active"
-sleep 5
+nap 12
+expect "$(count_bindings mariorossi)" "5" "the controller deletes none of them while mario is Active"
+nap 5
 setstate mario-rossi Deactivated
-waitFor 450 sh -c '[ "$(kubectl get userlifecycle mario-rossi -o jsonpath="{.status.conditions[?(@.type==\"GrantsRemoved\")].status}")" = True ]' && pass "the second deactivation: GrantsRemoved is True again" || { fail "second deactivation: $(gr mario-rossi reason)"; diagnose; }
-expect "$(count_bindings mario.rossi)" "0" "no binding of mario after the second deactivation"
+waitMain 450 sh -c '[ "$(kubectl get userlifecycle mario-rossi -o jsonpath="{.status.conditions[?(@.type==\"GrantsRemoved\")].status}")" = True ]' && pass "the second deactivation: GrantsRemoved is True again" || { fail "second deactivation: $(gr mario-rossi reason)"; diagnose; }
+expect "$(count_bindings mariorossi)" "0" "no binding of mario after the second deactivation"
 [ "$(kubectl get userlifecycle mario-rossi -o jsonpath='{.status.deactivatedAt}')" != "$DEACT1" ] && pass "the second deactivation has its own deactivatedAt" || fail "deactivatedAt is the first one"
-for _ in $(seq 1 20); do [ "$(nrec access.mark.set mario.rossi)" -ge 4 ] && break; sleep 2; done
-expect "$(nrec access.mark.set mario.rossi)" "4" "OTLP: four access.mark.set records for mario over two deactivations (not one per pass)"
+for _ in $(seq 1 20); do [ "$(nrec access.mark.set mariorossi)" -ge 4 ] && break; sleep 2; done
+expect "$(nrec access.mark.set mariorossi)" "4" "OTLP: four access.mark.set records for mario over two deactivations (not one per pass)"
 
 step "8. (proof 4) A binding that names elena and a colleague"
 SHARED_RV="$(kubectl -n tenant-a get rolebinding team -o jsonpath='{.metadata.resourceVersion}')"
-ul elena-riva elena.riva Deactivated | kubectl apply -f - >/dev/null
-waitFor 450 sh -c '[ "$(kubectl get userlifecycle elena-riva -o jsonpath="{.status.conditions[?(@.type==\"GrantsRemoved\")].reason}")" = SharedBindings ]' && pass "GrantsRemoved is False, SharedBindings" || { fail "elena: $(gr elena-riva status)/$(gr elena-riva reason)"; diagnose; }
+ul elena-riva elenariva Deactivated | kubectl apply -f - >/dev/null
+waitMain 450 sh -c '[ "$(kubectl get userlifecycle elena-riva -o jsonpath="{.status.conditions[?(@.type==\"GrantsRemoved\")].reason}")" = SharedBindings ]' && pass "GrantsRemoved is False, SharedBindings" || { fail "elena: $(gr elena-riva status)/$(gr elena-riva reason)"; diagnose; }
 expect "$(kubectl -n tenant-a get rolebinding team -o jsonpath='{.metadata.resourceVersion}')" "$SHARED_RV" "the shared binding was not written (same resourceVersion)"
-expect "$(kubectl -n tenant-a get rolebinding team -o jsonpath='{.subjects[*].name}')" "elena.riva colleague" "both subjects are still in it"
+expect "$(kubectl -n tenant-a get rolebinding team -o jsonpath='{.subjects[*].name}')" "elenariva colleague" "both subjects are still in it"
 expect "$(kubectl auth can-i list pods -n tenant-a --as=colleague)" "yes" "the colleague keeps their access"
 expect "$(kubectl get userlifecycle elena-riva -o jsonpath='{.status.left[0].kind}/{.status.left[0].namespace}/{.status.left[0].name}/{.status.left[0].reason}/{.status.leftTotal}')" "RoleBinding/tenant-a/team/Shared/1" "status.left names the binding, reason Shared"
-expect "$(count_bindings elena.riva)" "1" "the only binding left that names elena is the shared one"
-sleep 40
+expect "$(count_bindings elenariva)" "1" "the only binding left that names elena is the shared one"
+nap 40
 expect "$(gr elena-riva status)" "False" "GrantsRemoved stays False while the shared binding is there (40 s later)"
 kubectl -n tenant-a patch rolebinding team --type json -p '[{"op":"remove","path":"/subjects/0"}]' >/dev/null
-waitFor 450 sh -c '[ "$(kubectl get userlifecycle elena-riva -o jsonpath="{.status.conditions[?(@.type==\"GrantsRemoved\")].status}")" = True ]' && pass "an administrator took elena out: GrantsRemoved is True" || { fail "elena after the edit: $(gr elena-riva reason)"; diagnose; }
+waitMain 450 sh -c '[ "$(kubectl get userlifecycle elena-riva -o jsonpath="{.status.conditions[?(@.type==\"GrantsRemoved\")].status}")" = True ]' && pass "an administrator took elena out: GrantsRemoved is True" || { fail "elena after the edit: $(gr elena-riva reason)"; diagnose; }
 expect "$(kubectl auth can-i list pods -n tenant-a --as=colleague)" "yes" "the colleague still has their access"
+
+step "8b. A username that is not in authn's form (a dot), authn not asked: nothing is reported as done"
+# The names are not certain here, so no namespace is marked and the stand-in keeps making bindings; the controller still deletes what
+# names the person, at every pass, and says NameNotMapped. Never True.
+ul anna-bianchi anna.bianchi Deactivated | kubectl apply -f - >/dev/null
+waitFor 60 sh -c '[ "$(kubectl get userlifecycle anna-bianchi -o jsonpath="{.status.conditions[?(@.type==\"GrantsRemoved\")].reason}")" = NameNotMapped ]' && pass "anna.bianchi: GrantsRemoved is False, NameNotMapped" || fail "anna: $(gr anna-bianchi status)/$(gr anna-bianchi reason)"
+waitFor 60 sh -c '! kubectl -n tenant-a get rolebinding anna-by-hand' && pass "the binding made by hand under that name is deleted all the same" || fail "the binding of anna made by hand is still there"
+TRUE_SEEN=0
+for _ in $(seq 1 15); do
+  [ "$(gr anna-bianchi status)" = True ] && TRUE_SEEN=1
+  nap 5
+done
+expect "$TRUE_SEEN" "0" "GrantsRemoved was never True for 75 s for a name that is not in authn's form"
+expect "$(gr anna-bianchi status)/$(gr anna-bianchi reason)" "False/NameNotMapped" "it still says NameNotMapped"
+expect "$(marked anna.bianchi)" "0" "no namespace of anna was marked"
 
 step "9. (proof 2, negative control) the mark is switched off: GrantsRemoved is never True"
 values false > "$W/values-off.yaml"
 helm upgrade il "$W/identity-lifecycle" -n krateo-system -f "$W/values-off.yaml" --wait --timeout 5m > "$W/h-off.log" 2>&1 \
   && pass "the controller is upgraded with the mark off" || { fail "upgrade with the mark off"; cat "$W/h-off.log"; diagnose; exit 1; }
-ul sara-gialli sara.gialli Deactivated | kubectl apply -f - >/dev/null
+ul sara-gialli saragialli Deactivated | kubectl apply -f - >/dev/null
 TRUE_SEEN=0
 for _ in $(seq 1 15); do
   [ "$(gr sara-gialli status)" = True ] && TRUE_SEEN=1
@@ -412,8 +443,8 @@ for _ in $(seq 1 15); do
 done
 expect "$TRUE_SEEN" "0" "GrantsRemoved was never True for 75 s without the mark"
 expect "$(gr sara-gialli status)/$(gr sara-gialli reason)" "False/Limited" "it says Limited"
-expect "$(marked sara.gialli)" "0" "no namespace was marked"
-expect "$(kubectl -n krateo-system logs deploy/identity-lifecycle-controller 2>&1 | grep 'grants not removed' | grep -c 'limitedByConfig')" "$(kubectl -n krateo-system logs deploy/identity-lifecycle-controller 2>&1 | grep -c 'grants not removed')" "every 'grants not removed' line of this controller says limitedByConfig"
+expect "$(marked saragialli)" "0" "no namespace was marked"
+expect "$(kubectl -n krateo-system logs deploy/identity-lifecycle-controller 2>&1 | grep 'grants not removed' | grep -c 'limitedByConfig')" "$(kubectl -n krateo-system logs deploy/identity-lifecycle-controller 2>&1 | grep 'grants not removed' | grep -c 'Limited')" "every 'grants not removed' line with the reason Limited says limitedByConfig"
 
 if CTRL_LOGS="$(kubectl -n krateo-system logs deploy/identity-lifecycle-controller --all-containers --tail=-1 2>&1)" && [ -n "$CTRL_LOGS" ]; then
   expect "$(printf '%s\n' "$CTRL_LOGS" | grep -ci forbidden)" "0" "no Forbidden in the controller logs"
