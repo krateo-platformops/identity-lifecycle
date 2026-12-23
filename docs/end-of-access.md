@@ -70,8 +70,20 @@ administrator takes the person out, with their own rights.
   - nobody deactivates themselves: a request whose username is the `spec.username` of the object, or one of the platform usernames already
     in its status, cannot set `state: Deactivated`, kubectl included.
 
+  A namespace that already carries the mark is restored (from a backup, a migration, a copy to another cluster) only by an identity that
+  may write the mark: name that identity in `userLifecycle.accessMark.administrators.users` (a ServiceAccount is
+  `system:serviceaccount:<namespace>:<name>`) or in `administrators.groups`. Anyone else is refused, and the namespace has to be
+  created without the mark and marked by the controller.
+
   The mark does not render without these policies. Enable them in the release before the mark where you can: the policies and the rights
   of a single release arrive together, and the controller's rights should never be there without the policy that limits them.
+
+### Switching the mark off
+
+With the mark off the controller does not touch namespaces at all: a mark that is there stays, whoever the person is and whatever their
+state. To remove one by hand, as an administrator the policy allows: `kubectl label namespace <name> <mark label>-` (the label named
+in `userLifecycle.accessMark.label`). Switched on again, an Active person's mark is taken off at the next pass, and the mark of a
+Deactivated person stays and is not recorded a second time.
 
 ## GrantsRemoved
 

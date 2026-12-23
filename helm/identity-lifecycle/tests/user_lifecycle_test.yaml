@@ -160,6 +160,25 @@ tests:
           any: true
         template: templates/deployment.yaml
 
+  - it: a ServiceAccount name passes the schema for the administrators who may write the mark
+    set:
+      userLifecycle:
+        accessMark:
+          enabled: true
+          namespaceSelector: {example.com/tenant: "true"}
+          ownerAnnotation: example.com/tenant-username
+          administrators:
+            users: ["system:serviceaccount:example-ns:restore-tool"]
+        admissionPolicy: {enabled: true}
+    template: templates/userlifecycle-policy.yaml
+    asserts:
+      - contains:
+          path: spec.variables
+          content:
+            name: isAdministrator
+            expression: 'request.userInfo.username in ["system:serviceaccount:example-ns:restore-tool"] || request.userInfo.groups.exists(g, g in ["system:masters"])'
+        documentIndex: 0
+
   - it: refuses the mark without the namespace selector and the owner annotation
     set:
       userLifecycle:
