@@ -499,6 +499,9 @@ GM_MSG2='expectedUserId can neither be added to nor removed from an existing mem
 # before the upgrade: no rule at all up to 0.11.0, the bare-name rule alone from 0.12.0 on
 GM_PRIOR="$(jq -cn --arg r "$GM_RULE" --arg m "$GM_MSG" '[{message: $m, rule: $r}]')"
 case "$UPGRADE_FROM" in 0.[0-9].* | 0.10.* | 0.11.*) GM_PRIOR=null;; esac
+# 0.21.0 serves the bare-name rule and the rule that fixes expectedUserId once set (checked against the tags' CRDs of every
+# version of the matrix: 0.8.1, 0.10.0 and 0.11.0 none; 0.18.0 to 0.20.0 the bare-name rule alone; 0.21.0 both)
+case "$UPGRADE_FROM" in 0.21.*) GM_PRIOR="$(jq -cn --arg r "$GM_RULE" --arg m "$GM_MSG" --arg r2 "$GM_RULE2" --arg m2 "$GM_MSG2" '[{message: $m, rule: $r}, {message: $m2, rule: $r2}]')";; esac
 GM_RULE3='has(self.username) != has(self.accountId)'
 GM_MSG3='give exactly one of username and accountId'
 GM_RULE4='!has(self.expectedUserId) || has(self.username)'

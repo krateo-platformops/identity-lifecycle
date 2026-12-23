@@ -936,26 +936,6 @@ for u in il-twin1 il-twin2 il-twin3; do
   kog_gone "$u-a" && kog_gone "$u-b" && pass "K5. $u: both KOG objects are gone" || fail "K5. $u: a KOG object remains"
 done
 
-# usernames with a dot and with an @, by username with expectedUserId, up to Member and away again; the object name,
-# the label and the events must be able to hold such a name
-for pair in "dotname il.dot.user" "atname il-at@example.com"; do
-  set -- $pair; GN=$1; UN=$2; UID_=$(uid_of "$UN")
-  [ -n "$UID_" ] || { fail "K6. fixture $UN missing"; continue; }
-  gm_path_yaml "n-$GN" $NS "$UN" /org-b/dev | sed "s|^  group:|  expectedUserId: \"$UID_\"\n  group:|" | kc apply -f - > $W/k6.out 2>&1 && pass "K6. $UN: a membership by username with expectedUserId is admitted" || { fail "K6. $UN refused: $(cat $W/k6.out)"; continue; }
-  until_cmd 72 5 phase_is "n-$GN" Member && in_group "$UN" /org-b/dev && pass "K6. $UN: Member, and in /org-b/dev (read from Keycloak)" || fail "K6. $UN: $(gm_phase n-$GN): $(gm_field n-$GN '.status.conditions[?(@.type=="Ready")].message')"
-  expect "$(gm_field n-$GN .status.userId)" "$UID_" "K6. $UN: status.userId is its id"
-  expect "$(gm_field n-$GN .status.username)" "$UN" "K6. $UN: status.username holds the name"
-  echo "K6. $UN: label=$(gm_label n-$GN) annotation=$(kc -n $NS get $GM n-$GN -o jsonpath='{.metadata.annotations.identity\.krateo\.io/username}')"
-  [ -n "$(gm_label n-$GN)" ] && pass "K6. $UN: the user label is set (a form the label can hold)" || fail "K6. $UN: no user label"
-  kc -n $NS get events --field-selector involvedObject.name=n-$GN -o json | jq -r '.items[] | .reason + ": " + .message' | head -5
-  kc -n $NS delete $GM "n-$GN" --wait=false >/dev/null; until_cmd 120 5 gm_gone "n-$GN" && pass "K6. $UN: deleted" || fail "K6. n-$GN stuck"
-  in_group "$UN" /org-b/dev && fail "K6. $UN is still in the group" || pass "K6. $UN left the group"
-done
-
-step "r. two people whose names differ only in a dot: the one who leaves loses their membership, the other one's stays"
-# rs.alpha / rsalpha and rs.beta / rsbeta differ only in a dot. Arm 1: the leaver's membership is by account id, the other
-# person's by username with expectedUserId. Arm 2: both are by username with expectedUserId. The control is a membership of
-# the leaver's own username with the user label and no id: the search must still find what the label finds.
 ul_deactivate() { # ul_deactivate NAME USERNAME
   kc apply -f - >/dev/null <<YAML
 apiVersion: identity.krateo.io/v1alpha1
@@ -980,6 +960,35 @@ spec:
       key: clientSecret
 YAML
 }
+# usernames with a dot and with an @, by username with expectedUserId, up to Member and away again; the object name,
+# the label and the events must be able to hold such a name
+for pair in "dotname il.dot.user" "atname il-at@example.com"; do
+  set -- $pair; GN=$1; UN=$2; UID_=$(uid_of "$UN")
+  [ -n "$UID_" ] || { fail "K6. fixture $UN missing"; continue; }
+  # a username with an @ cannot be a label value: it is applied WITHOUT the label and the controller sets its own bounded form
+  k6_label() { if [ "$GN" = atname ]; then sed '/identity.krateo.io\/user:/d;/^  labels:$/d'; else cat; fi; }
+  gm_path_yaml "n-$GN" $NS "$UN" /org-b/dev | k6_label | sed "s|^  group:|  expectedUserId: \"$UID_\"\n  group:|" | kc apply -f - > $W/k6.out 2>&1 && pass "K6. $UN: a membership by username with expectedUserId is admitted" || { fail "K6. $UN refused: $(cat $W/k6.out)"; continue; }
+  until_cmd 72 5 phase_is "n-$GN" Member && in_group "$UN" /org-b/dev && pass "K6. $UN: Member, and in /org-b/dev (read from Keycloak)" || fail "K6. $UN: $(gm_phase n-$GN): $(gm_field n-$GN '.status.conditions[?(@.type=="Ready")].message')"
+  expect "$(gm_field n-$GN .status.userId)" "$UID_" "K6. $UN: status.userId is its id"
+  expect "$(gm_field n-$GN .status.username)" "$UN" "K6. $UN: status.username holds the name"
+  until_cmd 24 5 eval '[ -n "$(gm_label n-$GN)" ]'
+  echo "K6. $UN: label=$(gm_label n-$GN) annotation=$(kc -n $NS get $GM n-$GN -o jsonpath='{.metadata.annotations.identity\.krateo\.io/username}')"
+  [ -n "$(gm_label n-$GN)" ] && pass "K6. $UN: the user label is set (a form the label can hold)" || fail "K6. $UN: no user label"
+  kc -n $NS get events --field-selector involvedObject.name=n-$GN -o json | jq -r '.items[] | .reason + ": " + .message' | head -5
+  if [ "$GN" = atname ]; then
+    # the leaver finds this object all the same (by its bounded label form, and by the id it declares)
+    ul_deactivate k6-at "$UN"
+    until_cmd 120 5 gm_gone "n-$GN" && pass "K6. $UN: a UserLifecycle that deactivates the person deletes this membership" || fail "K6. n-$GN remains after the person left"
+  else
+    kc -n $NS delete $GM "n-$GN" --wait=false >/dev/null; until_cmd 120 5 gm_gone "n-$GN" && pass "K6. $UN: deleted" || fail "K6. n-$GN stuck"
+  fi
+  in_group "$UN" /org-b/dev && fail "K6. $UN is still in the group" || pass "K6. $UN left the group"
+done
+
+step "r. two people whose names differ only in a dot: the one who leaves loses their membership, the other one's stays"
+# rs.alpha / rsalpha and rs.beta / rsbeta differ only in a dot. Arm 1: the leaver's membership is by account id, the other
+# person's by username with expectedUserId. Arm 2: both are by username with expectedUserId. The control is a membership of
+# the leaver's own username with the user label and no id: the search must still find what the label finds.
 gm_expected_yaml() { gm_path_yaml "$1" $NS "$2" "$4" | sed "s|^  group:|  expectedUserId: \"$3\"\n  group:|"; }
 RA_ID=$(uid_of rs.alpha); RB_ID=$(uid_of rs.beta); OA_ID=$(uid_of rsalpha); OB_ID=$(uid_of rsbeta)
 for v in "$RA_ID" "$RB_ID" "$OA_ID" "$OB_ID"; do [ -n "$v" ] || fatal "R7. a fixture user is missing"; done
