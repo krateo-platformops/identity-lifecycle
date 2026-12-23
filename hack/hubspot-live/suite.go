@@ -160,21 +160,25 @@ func (s *suite) setup(ctx context.Context) error {
 		}
 		s.typeID = n
 	} else {
-		st, b, err := s.admin.do(ctx, "GET", "/communication-preferences/v3/definitions", nil)
+		st, b, err := s.admin.do(ctx, "GET", "/communication-preferences/2026-09/definitions", nil)
 		if err != nil || st != 200 {
 			return fmt.Errorf("the subscription types could not be read: status %d %s", st, errText(b))
 		}
 		var d struct {
-			Defs []struct {
-				ID     int64  `json:"id"`
-				Name   string `json:"name"`
-				Active bool   `json:"active"`
-			} `json:"subscriptionDefinitions"`
+			Status string `json:"status"`
+			Defs   []struct {
+				ID     json.Number `json:"id"` // a string in the dated answer
+				Name   string      `json:"name"`
+				Active bool        `json:"isActive"`
+			} `json:"results"`
 		}
 		_ = json.Unmarshal(b, &d)
+		if d.Status != "COMPLETE" {
+			return fmt.Errorf("the subscription types answer is not complete (status %q): set HUBSPOT_SUBSCRIPTION_TYPE_ID", d.Status)
+		}
 		for _, x := range d.Defs {
-			if x.Active && !strings.EqualFold(x.Name, "One to One") {
-				s.typeID = x.ID
+			if n, err := x.ID.Int64(); err == nil && x.Active && !strings.EqualFold(x.Name, "One to One") {
+				s.typeID = n
 				break
 			}
 		}

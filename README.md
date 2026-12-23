@@ -795,8 +795,13 @@ surfaced as `CRMSynced=False` (`status.crm.provider` names the provider).
 
 With the **HubSpot provider** (`accessRequest.crm.hubspot`), a portal request is submitted once to a HubSpot form (Forms API
 v3, with the legal consent); the contact's `krateo_demo_access` (`approved` once the user exists, `rejected`, `active` on
-the first sign-in) and `krateo_demo_decided_at` are set with a private-app token read from a Secret on use (never logged,
-recorded or written to a status).
+the first sign-in) and `krateo_demo_decided_at` are set with an access key read from a Secret on use (never logged,
+recorded or written to a status). The key is a HubSpot **service key** (Development, Keys, Service keys, with the scopes below): according to
+HubSpot's documentation legacy private apps can no longer be created since 26 October 2026, and an existing one is still supported, so a
+private app's token that is already in the Secret keeps working. Leave the key's **automatic rotation off**: the rotated key is a new one,
+and the one stored in the Secret would stop working. To rotate by hand choose **Rotate and expire later** (the old key lasts 7 days),
+then replace the Secret's value. The controller reads the mounted file on every call and the chart mounts the Secret as a directory
+(never `subPath`), so a replaced value is followed without a restart, once the kubelet has updated the mounted file (usually within a minute or two).
 
 HubSpot prerequisites (in the HubSpot account, before enabling the copy): the contact properties
 `krateo_demo_username`, `krateo_demo_use_case`, `krateo_demo_access` and `krateo_demo_decided_at`,
@@ -805,7 +810,7 @@ fields (`accessRequest.crm.hubspot.formGuid`; the username is written to the con
 `krateo_demo_username`; a form that REQUIRES a username, mapped to a contact property, needs
 `accessRequest.crm.hubspot.formUsernameProperty` set to that property's internal name: the submission
 then carries `spec.username` in it, and the retention cleanup clears it from a contact it keeps; empty,
-the default, sends and clears nothing extra); and a private app with `crm.objects.contacts.read`,
+the default, sends and clears nothing extra); and a service key (or an existing private app) with `crm.objects.contacts.read`,
 `crm.objects.contacts.write` and the communication preferences read scope (see the retention below) (a portal request's contact is addressed by email,
 `PATCH /crm/v3/objects/contacts/{email}?idProperty=email`). The Forms host is
 `accessRequest.crm.hubspot.formsUrl`, required with the provider: the Forms API host of the HubSpot account's data region (the chart

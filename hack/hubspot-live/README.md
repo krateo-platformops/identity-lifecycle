@@ -28,7 +28,7 @@ Only a person can make these, in the HubSpot UI:
    account is made.
    - the **set-up key**: `crm.objects.contacts.read`, `crm.objects.contacts.write`, `crm.schemas.contacts.read`,
      `crm.schemas.contacts.write`, `forms`, and the communication-preferences rights to read and unsubscribe
-     (`communication_preferences.read`, and a write right for the unsubscribe step); it also needs to read the account type
+     (`communication_preferences.read`, and `communication_preferences.write` for the unsubscribe step); it also needs to read the account type
      (`GET /account-info/2026-09/details`, scope `oauth` EXPECTED). It only prepares and tidies up.
    - the **product key**: exactly the rights the controller's documentation demands, `crm.objects.contacts.read`,
      `crm.objects.contacts.write` and `communication_preferences.read`, and nothing else. The controller's real provider code
