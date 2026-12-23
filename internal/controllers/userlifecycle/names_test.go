@@ -672,12 +672,15 @@ func TestAShortenedUsernameIsNotAPlatformNameButStaysAnIdentityName(t *testing.T
 		return &unstructured.Unstructured{Object: map[string]interface{}{
 			"apiVersion": gmGVR.Group + "/" + gmGVR.Version, "kind": "GroupMembership",
 			"metadata": map[string]interface{}{"name": name, "namespace": "tenant-a", "uid": "uid-" + name,
-				"labels": map[string]interface{}{userlifecyclev1alpha1.UserLabel: user}}}}
+				"labels": map[string]interface{}{userlifecyclev1alpha1.UserLabel: user}},
+			// a GroupMembership always names its realm (the CRD requires it): the realm of the UserLifecycle's hook
+			"spec": map[string]interface{}{"identityProvider": map[string]interface{}{"realm": "krateo"}}}}
 	}
 	spelled := userBinding("of-spelled", atProvider)
 	f := namesFixture(t, found, &fakeNames{answers: map[string]authn.Verdict{atProvider: legacy, onPlatform: claimedBy(authn.ClaimedByYou)}},
 		func(cr *userlifecyclev1alpha1.UserLifecycle) {
 			cr.Spec.IdentityResources = []userlifecyclev1alpha1.IdentityResourceRef{{Group: gmGVR.Group, Version: gmGVR.Version, Resource: gmGVR.Resource}}
+			cr.Spec.IdentityProvider.Realm = "krateo" // the realm is required on the hook; the GroupMemberships below name the same one
 		}, onPlatform)
 	f.e.dyn = dynfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
 		map[schema.GroupVersionResource]string{gmGVR: "GroupMembershipList"}, mk("spelled-membership", atProvider), mk("platform-membership", onPlatform))
