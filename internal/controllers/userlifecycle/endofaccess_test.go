@@ -20,6 +20,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
@@ -176,7 +177,7 @@ func (x *endFx) funcs() *interceptor.Funcs {
 // her own and a namespace of somebody else, with a binding in it (the control).
 // tenantNS is a namespace of a person: the selector's label, and the owner annotation with the exact platform username.
 func tenantNS(name, owner string) *corev1.Namespace {
-	n := corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: map[string]string{tenantLabel: "true"}}}
+	n := corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name, UID: types.UID("uid-" + name), Labels: map[string]string{tenantLabel: "true"}}}
 	if owner != "" {
 		n.Annotations = map[string]string{ownerAnn: owner}
 	}
@@ -1503,4 +1504,38 @@ func TestDeactivatedSiblingKeepsTheMark(t *testing.T) {
 	if !x.marked(t, "janes") {
 		t.Fatal("the Active lifecycle took the mark of the Deactivated one off")
 	}
+}
+
+// The records of the mark conform to the library's schema for the controller writer (required keys, enums, the cause, the affected user,
+// the closed set of texts, the recorded span), for a success and for a failure; a pass that changes nothing writes none.
+func TestMarkRecordsConform(t *testing.T) {
+	t.Run("success and removal", func(t *testing.T) {
+		x := newEndFx(t, fullEnd())
+		x.passes(t, 3)
+		sets := at.Pick(x.records(), auditActionMarkSet, "patch", audit.OutcomeSuccess)
+		x.AssertRecords(t, sets, 1, allBodies)
+		x.setState(t, userlifecyclev1alpha1.StateActive)
+		x.passes(t, 3)
+		x.AssertRecords(t, at.Pick(x.records(), auditActionMarkRemove, "patch", audit.OutcomeSuccess), 1, allBodies)
+	})
+	t.Run("failure", func(t *testing.T) {
+		x := newEndFx(t, fullEnd())
+		x.failPatch = true
+		x.passes(t, 3)
+		recs := at.Pick(x.records(), auditActionMarkSet, "patch", audit.OutcomeFailure)
+		if len(recs) == 0 {
+			t.Fatal("no failure record")
+		}
+		x.AssertRecords(t, recs, len(recs), allBodies)
+	})
+	t.Run("a pass that changes nothing writes no record", func(t *testing.T) {
+		x := newEndFx(t, fullEnd())
+		x.passes(t, 3)
+		n := len(x.records())
+		x.passes(t, 3)
+		if got := len(at.Pick(x.records(), auditActionMarkSet, "patch", audit.OutcomeSuccess)) + len(at.Pick(x.records(), auditActionMarkRemove, "patch", audit.OutcomeSuccess)); got != 1 {
+			t.Fatalf("%d mark records after more passes, want the 1 of the change", got)
+		}
+		_ = n
+	})
 }
