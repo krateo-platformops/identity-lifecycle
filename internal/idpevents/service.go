@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -184,11 +185,15 @@ func Main(_ []string, build string) int {
 		LockConfig: resourcelock.ResourceLockConfig{Identity: fmt.Sprintf("%s-%d", host, time.Now().UnixNano())},
 	}
 	lost := false
+	var working atomic.Bool
+	finished := make(chan struct{})
 	le, err := leaderelection.NewLeaderElector(leaderelection.LeaderElectionConfig{
 		Lock: lock, LeaseDuration: 30 * time.Second, RenewDeadline: 20 * time.Second, RetryPeriod: 5 * time.Second,
 		ReleaseOnCancel: true, Name: "identity-provider-events",
 		Callbacks: leaderelection.LeaderCallbacks{
 			OnStartedLeading: func(lctx context.Context) {
+				working.Store(true)
+				defer close(finished)
 				health.SetLeading(true)
 				logger.Info(fmt.Sprintf("Starting the identity provider events reader (%s)", build), "realms", len(health.readers))
 				var wg sync.WaitGroup
@@ -211,6 +216,14 @@ func Main(_ []string, build string) int {
 		return 1
 	}
 	le.Run(ctx)
+	if working.Load() {
+		// The loops finish the batch they are in (flush and position) before they stop; the process waits for that.
+		select {
+		case <-finished:
+		case <-time.After(45 * time.Second):
+			logger.Warn("The reader did not finish its batch in time")
+		}
+	}
 	if lost {
 		logger.Error("The lease was lost: stopping, so that a single reader runs")
 		return 1

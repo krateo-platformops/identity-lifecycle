@@ -237,7 +237,9 @@ func (r *RealmReader) commit(ctx context.Context, mapper *Mapper, pos *Position,
 	}
 	if done > 0 {
 		if len(queued) > 0 {
-			fctx, cancel := context.WithTimeout(ctx, r.Set.FlushTimeout)
+			// A batch that was started is finished, also when the process is asked to stop: records handed over and a
+			// position not stored would be written again by the next start.
+			fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.Set.FlushTimeout)
 			err := r.Sink.Flush(fctx)
 			cancel()
 			if err != nil {
@@ -280,7 +282,10 @@ func (r *RealmReader) commit(ctx context.Context, mapper *Mapper, pos *Position,
 			return ids[i].ID < ids[j].ID
 		})
 		pos.IDs = ids
-		if err := r.Store.Save(ctx, r.Realm, *pos); err != nil {
+		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		err := r.Store.Save(sctx, r.Realm, *pos)
+		cancel()
+		if err != nil {
 			return 0, fmt.Errorf("store the position: %w", err)
 		}
 		r.posTime.Store(pos.Time)

@@ -129,6 +129,7 @@ spec:
         {{- include "identity-lifecycle.eventsSelectorLabels" $ | nindent 8 }}
         app.kubernetes.io/component: events
     spec:
+      terminationGracePeriodSeconds: 60
       serviceAccountName: {{ .serviceAccountName }}
       securityContext:
         {{- toYaml $.Values.podSecurityContext | nindent 8 }}
