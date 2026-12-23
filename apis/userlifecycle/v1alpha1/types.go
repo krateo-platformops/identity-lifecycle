@@ -110,8 +110,8 @@ type IdentityProviderHook struct {
 
 // A UserLifecycleSpec defines the desired lifecycle state of a platform user.
 type UserLifecycleSpec struct {
-	// Username: canonical user identifier across the platform (matches the
-	// RBAC `User` subject name and the `identity.krateo.io/user` label value).
+	// Username: the user's username at the identity provider. The username on the platform (the RBAC `User` subject name and the
+	// `identity.krateo.io/user` label value) is the same, or the one authn made of it: see status.platformUsernames.
 	// +immutable
 	Username string `json:"username"`
 
@@ -171,6 +171,23 @@ const (
 	// ClusterRoleBindings are always looked for, by subject and by label.
 	TypeGrantsChecked commonv1.ConditionType = "GrantsChecked"
 
+	// TypeNamesChecked: whether it is certain which usernames on the platform are this person's. The platform's username can differ
+	// from the identity provider's ("Alice.Smith" becomes "alicesmith"). Set on every observation of a Deactivated user, removed when
+	// it is Active again. Its lastTransitionTime moves only with its status.
+	//   - True, reason Confirmed: authn confirmed them for exactly this account (status.platformUsernames).
+	//   - False, reason NotAsked: authn is not asked (no identityProvider, or access requests are off); grants are looked for under
+	//     spec.username only, and the de-provisioning can complete, as it always could.
+	//   - False with any other reason: the de-provisioning does NOT complete. AccountNotFound: the provider has no account of this
+	//     username, so none was disabled. NameHeldByAnother: the platform's username belongs to another identity. OwnerUnknown: grants
+	//     carry a username nobody has signed in with. IdentityNotChecked: no answer. What cannot be told apart is never deleted.
+	TypeNamesChecked commonv1.ConditionType = "NamesChecked"
+
+	ReasonNamesConfirmed     commonv1.ConditionReason = "Confirmed"
+	ReasonNamesNotAsked      commonv1.ConditionReason = "NotAsked"
+	ReasonNameHeldByAnother  commonv1.ConditionReason = "NameHeldByAnother"
+	ReasonOwnerUnknown       commonv1.ConditionReason = "OwnerUnknown"
+	ReasonIdentityNotChecked commonv1.ConditionReason = "IdentityNotChecked"
+
 	ReasonGrantsChecked      commonv1.ConditionReason = "Checked"
 	ReasonTargetNamespaces   commonv1.ConditionReason = "TargetNamespaces"
 	ReasonNoTargetNamespaces commonv1.ConditionReason = "NoTargetNamespaces"
@@ -212,6 +229,20 @@ type UserLifecycleStatus struct {
 	// on deactivation; the user is not Deprovisioned while any is left.
 	// +optional
 	RemainingClientGrants *int `json:"remainingClientGrants,omitempty"`
+
+	// PlatformUsernames: the usernames this person has on the platform, as authn confirmed them. Read it only together with
+	// platformUsernamesDeterminedAt: without that time the names are not known, which is not the same as none.
+	// +optional
+	PlatformUsernames []string `json:"platformUsernames,omitempty"`
+
+	// PlatformUsernamesDeterminedAt: when authn last confirmed platformUsernames. With this time and no list, nobody has signed in
+	// to the platform with this account.
+	// +optional
+	PlatformUsernamesDeterminedAt *metav1.Time `json:"platformUsernamesDeterminedAt,omitempty"`
+
+	// PlatformUsernamesComplete: false when there may be more, such as a username from before a rename at the identity provider.
+	// +optional
+	PlatformUsernamesComplete *bool `json:"platformUsernamesComplete,omitempty"`
 
 	// SessionsRevoked: true once the identity provider reported the user
 	// disabled and the back-channel logout was fired. Kept true when no

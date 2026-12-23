@@ -3,8 +3,10 @@ package idp
 import (
 	"context"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -85,6 +87,64 @@ func (k *Keycloak) IsDisabled(ctx context.Context, username string) (bool, error
 		return true, nil
 	}
 	return !usr.Enabled, nil
+}
+
+// Account implements Gateway.
+func (k *Keycloak) Account(ctx context.Context, username string) (Account, error) {
+	tok, err := k.token(ctx)
+	if err != nil {
+		return Account{}, err
+	}
+	usr, err := k.lookupUser(ctx, tok, username)
+	if err != nil || usr == nil {
+		return Account{}, err
+	}
+	acc := Account{Found: true, ID: usr.ID}
+	if iss := k.discoveredIssuer(ctx); iss != "" && iss == issuerOf(tok) {
+		acc.Issuer = iss
+	}
+	return acc, nil
+}
+
+// discoveredIssuer is the issuer in the realm's discovery document, empty when it cannot be read.
+func (k *Keycloak) discoveredIssuer(ctx context.Context) string {
+	uri := fmt.Sprintf("%s/realms/%s/.well-known/openid-configuration", strings.TrimSuffix(k.opts.BaseURL, "/"), url.PathEscape(k.opts.Realm))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, uri, nil)
+	if err != nil {
+		return ""
+	}
+	res, err := k.http.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer res.Body.Close()
+	var doc struct {
+		Issuer string `json:"issuer"`
+	}
+	if res.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&doc) != nil {
+		return ""
+	}
+	return doc.Issuer
+}
+
+// issuerOf is the iss of a token this client was just given by the provider (read, not verified: it only has to agree with the
+// discovery document).
+func issuerOf(tok string) string {
+	parts := strings.Split(tok, ".")
+	if len(parts) != 3 {
+		return ""
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return ""
+	}
+	var c struct {
+		Issuer string `json:"iss"`
+	}
+	if json.Unmarshal(raw, &c) != nil {
+		return ""
+	}
+	return c.Issuer
 }
 
 // Disable implements Gateway.

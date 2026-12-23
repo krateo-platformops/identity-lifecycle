@@ -2,6 +2,13 @@
 
 ## Next release
 
+- UserLifecycle: one person can have two usernames, the identity provider's and the platform's (authn makes `alicesmith` of
+  `Alice.Smith`, and gives a name only to the first of two people it would fit). `spec.username` is the provider's. Where access
+  requests are on, the controller asks authn whether the platform's name belongs to exactly this account, by issuer and id, and removes
+  the grants under it only then. New condition `NamesChecked`, new status `platformUsernames`, `platformUsernamesDeterminedAt`,
+  `platformUsernamesComplete`. What cannot be told apart is not deleted, and the de-provisioning is then not reported as complete; neither
+  is it when the provider has no account of that username and none was disabled before. Without authn nothing changes. Needs no new
+  right: the permission is the one of the access requests (`usernameCheck`); authn 0.46.0 or later.
 - AccountInvitation (#129): an administrator invites a person with one object; the controller creates the account, joins the
   groups, has the mail sent and sees the first sign-in, and withdraws on deletion. Off by default. New values
   `accountInvitation.enabled` (needs `accessRequest.enabled`), `allowedGroups` and `protectedGroups`. Kyverno policies stamp

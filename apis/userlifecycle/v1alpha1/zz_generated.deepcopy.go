@@ -159,6 +159,20 @@ func (in *UserLifecycleStatus) DeepCopyInto(out *UserLifecycleStatus) {
 		*out = new(int)
 		**out = **in
 	}
+	if in.PlatformUsernames != nil {
+		in, out := &in.PlatformUsernames, &out.PlatformUsernames
+		*out = make([]string, len(*in))
+		copy(*out, *in)
+	}
+	if in.PlatformUsernamesDeterminedAt != nil {
+		in, out := &in.PlatformUsernamesDeterminedAt, &out.PlatformUsernamesDeterminedAt
+		*out = (*in).DeepCopy()
+	}
+	if in.PlatformUsernamesComplete != nil {
+		in, out := &in.PlatformUsernamesComplete, &out.PlatformUsernamesComplete
+		*out = new(bool)
+		**out = **in
+	}
 	if in.SessionsRevoked != nil {
 		in, out := &in.SessionsRevoked, &out.SessionsRevoked
 		*out = new(bool)

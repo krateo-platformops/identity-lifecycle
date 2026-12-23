@@ -12,6 +12,18 @@ import (
 // ErrUserNotFound: the identity provider has no account of that username.
 var ErrUserNotFound = errors.New("the identity provider has no such user")
 
+// ErrNoAccounts: this gateway knows no accounts (no identity-provider hook).
+var ErrNoAccounts = errors.New("no identity provider is configured")
+
+// An Account is the identity behind a username at the identity provider.
+type Account struct {
+	Found bool
+	ID    string // the user's id, the sub of its tokens
+	// Issuer is the iss of the provider's tokens, as its discovery document names it. Empty when it could not be read, or when
+	// it is not the iss of the token the provider gave to this client: a wrong issuer makes every identity look like another one.
+	Issuer string
+}
+
 // A Write is the admin write a gateway call sent to the identity provider,
 // for its audit record: the HTTP method and the status the provider answered.
 // The zero Write means nothing was sent (the call found its effect already
@@ -32,6 +44,9 @@ type Gateway interface {
 	// IsDisabled returns true if the user account is disabled at the
 	// identity provider (or does not exist there anymore).
 	IsDisabled(ctx context.Context, username string) (bool, error)
+
+	// Account looks the username up. No such account is Found false, not an error.
+	Account(ctx context.Context, username string) (Account, error)
 
 	// Disable disables the user account at the identity provider.
 	Disable(ctx context.Context, username string) (Write, error)
@@ -64,6 +79,11 @@ type NopGateway struct{}
 
 // IsDisabled always returns true.
 func (NopGateway) IsDisabled(_ context.Context, _ string) (bool, error) { return true, nil }
+
+// Account knows none.
+func (NopGateway) Account(_ context.Context, _ string) (Account, error) {
+	return Account{}, ErrNoAccounts
+}
 
 // Disable does nothing.
 func (NopGateway) Disable(_ context.Context, _ string) (Write, error) { return Write{}, nil }

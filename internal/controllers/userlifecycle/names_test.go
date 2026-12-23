@@ -1,0 +1,193 @@
+package userlifecycle
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"testing"
+	"time"
+
+	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	userlifecyclev1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/userlifecycle/v1alpha1"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/authn"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
+)
+
+const (
+	atProvider = "Alice.Smith" // the username at the identity provider
+	onPlatform = "alicesmith"  // what authn makes of it
+	testIssuer = "https://sso.example.com/realms/r"
+)
+
+type accountGateway struct {
+	*scriptGateway
+	acc    idp.Account
+	accErr error
+}
+
+func (g *accountGateway) Account(context.Context, string) (idp.Account, error) {
+	return g.acc, g.accErr
+}
+
+// fakeNames answers per username; a username that is not listed is available.
+type fakeNames struct {
+	answers map[string]authn.Verdict
+	err     error
+	asked   []string
+	claims  []authn.Claimant
+}
+
+func (f *fakeNames) Check(_ context.Context, name string, c *authn.Claimant) (authn.Verdict, authn.Write, error) {
+	f.asked, f.claims = append(f.asked, name), append(f.claims, *c)
+	if f.err != nil {
+		return authn.Verdict{}, authn.Write{}, f.err
+	}
+	if v, ok := f.answers[name]; ok {
+		return v, authn.Write{}, nil
+	}
+	return authn.Verdict{Available: true}, authn.Write{}, nil
+}
+
+func claimedBy(who string) authn.Verdict {
+	return authn.Verdict{Reason: authn.ReasonNameClaimed, ClaimedBy: who}
+}
+
+func userBinding(name, user string) *rbacv1.RoleBinding {
+	return &rbacv1.RoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "tenant-a", Name: name},
+		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "view"},
+		Subjects:   []rbacv1.Subject{{APIGroup: rbacv1.GroupName, Kind: rbacv1.UserKind, Name: user}},
+	}
+}
+
+func namesFixture(t *testing.T, acc idp.Account, names nameChecker, change func(*userlifecyclev1alpha1.UserLifecycle), bindings ...string) *reconcileFixture {
+	t.Helper()
+	gw := &accountGateway{scriptGateway: sent(), acc: acc}
+	gw.disabled = true
+	cr := deactivated()
+	cr.Spec.Username, cr.Spec.TargetNamespaces, cr.Spec.IdentityResources = atProvider, []string{"tenant-a"}, nil
+	if change != nil {
+		change(cr)
+	}
+	f := newReconcileFixture(t, gw, nil, cr)
+	f.e.names = names
+	for _, user := range append(bindings, "someone-else") {
+		if err := f.e.kube.Create(context.Background(), userBinding("of-"+user, user)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return f
+}
+
+func (f *reconcileFixture) has(t *testing.T, user string) bool {
+	t.Helper()
+	err := f.e.kube.Get(context.Background(), client.ObjectKey{Namespace: "tenant-a", Name: "of-" + user}, &rbacv1.RoleBinding{})
+	if err != nil && !apierrors.IsNotFound(err) {
+		t.Fatal(err)
+	}
+	return err == nil
+}
+
+// The grants under the platform's username go only when authn says the name is this account's; whatever cannot be told apart stays,
+// and is never reported as done.
+func TestGrantsUnderThePlatformsUsername(t *testing.T) {
+	found := idp.Account{Found: true, ID: "id-1", Issuer: testIssuer}
+	for name, c := range map[string]struct {
+		acc     idp.Account
+		names   nameChecker
+		change  func(*userlifecyclev1alpha1.UserLifecycle)
+		without bool // no binding under the platform's username
+		deleted bool
+		done    bool
+		reason  string
+		list    []string
+		known   bool // platformUsernamesDeterminedAt is set
+	}{
+		"confirmed": {acc: found, names: &fakeNames{answers: map[string]authn.Verdict{onPlatform: claimedBy(authn.ClaimedByYou)}},
+			deleted: true, done: true, reason: "Confirmed", list: []string{onPlatform}, known: true},
+		"another identity's": {acc: found, names: &fakeNames{answers: map[string]authn.Verdict{onPlatform: claimedBy(authn.ClaimedByAnother)}},
+			reason: "NameHeldByAnother"},
+		"nobody has signed in, a grant is there": {acc: found, names: &fakeNames{}, reason: "OwnerUnknown", known: true},
+		"nobody has signed in, no grant":         {acc: found, names: &fakeNames{}, without: true, done: true, reason: "Confirmed", known: true},
+		"a local account's": {acc: found, names: &fakeNames{answers: map[string]authn.Verdict{onPlatform: {Reason: authn.ReasonNameProvisioned}}},
+			done: true, reason: "Confirmed", known: true},
+		"held since before identities were recorded": {acc: found, names: &fakeNames{answers: map[string]authn.Verdict{onPlatform: {Reason: authn.ReasonNameHeldLegacy}}},
+			reason: "IdentityNotChecked"},
+		"authn does not answer":     {acc: found, names: &fakeNames{err: errors.New("503")}, reason: "IdentityNotChecked"},
+		"the issuer is not certain": {acc: idp.Account{Found: true, ID: "id-1"}, names: &fakeNames{}, reason: "IdentityNotChecked"},
+		"no such account":           {acc: idp.Account{}, names: &fakeNames{}, reason: "AccountNotFound"},
+		"no such account any more": {acc: idp.Account{}, names: &fakeNames{}, done: true, reason: "NotAsked",
+			change: func(cr *userlifecyclev1alpha1.UserLifecycle) {
+				at := metav1.NewTime(time.Now().Add(-time.Hour))
+				cr.Status.DeprovisionedAt = &at
+			}},
+		"authn is not asked": {acc: found, done: true, reason: "NotAsked"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bindings := []string{atProvider, onPlatform}
+			if c.without {
+				bindings = bindings[:1]
+			}
+			f := namesFixture(t, c.acc, c.names, c.change, bindings...)
+			f.passes(t, 6)
+			cr, err := f.get(t)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if gone := !c.without && !f.has(t, onPlatform); gone != c.deleted {
+				t.Fatalf("grant of %q deleted: %v, want %v", onPlatform, gone, c.deleted)
+			}
+			if !f.has(t, "someone-else") {
+				t.Fatal("somebody else's grant is gone (the control)")
+			}
+			if done := cr.Status.Phase == userlifecyclev1alpha1.PhaseDeprovisioned; done != c.done {
+				t.Fatalf("phase %q, want done %v: %+v", cr.Status.Phase, c.done, cr.Status.Conditions)
+			}
+			if got := string(cr.GetCondition(userlifecyclev1alpha1.TypeNamesChecked).Reason); got != c.reason {
+				t.Fatalf("NamesChecked reason %q, want %q (%s)", got, c.reason, cr.GetCondition(userlifecyclev1alpha1.TypeNamesChecked).Message)
+			}
+			if !slices.Equal(cr.Status.PlatformUsernames, c.list) || (cr.Status.PlatformUsernamesDeterminedAt != nil) != c.known {
+				t.Fatalf("platformUsernames %v determined %v, want %v and %v", cr.Status.PlatformUsernames, cr.Status.PlatformUsernamesDeterminedAt, c.list, c.known)
+			}
+			if fn, ok := c.names.(*fakeNames); ok {
+				for _, cl := range fn.claims {
+					if cl != (authn.Claimant{Strategy: "oidc", Issuer: testIssuer, Subject: "id-1"}) {
+						t.Fatalf("asked with the claimant %+v", cl)
+					}
+				}
+			}
+		})
+	}
+}
+
+// A person who is settled is not asked about at every poll, but a grant that comes back is: it is deleted after a new question.
+func TestSettledNamesAreAskedAgainOnlyForANewGrant(t *testing.T) {
+	names := &fakeNames{answers: map[string]authn.Verdict{onPlatform: claimedBy(authn.ClaimedByYou)}}
+	f := namesFixture(t, idp.Account{Found: true, ID: "id-1", Issuer: testIssuer}, names, nil, onPlatform)
+	f.passes(t, 6)
+	before := len(names.asked)
+	f.passes(t, 5)
+	if n := len(names.asked); n != before {
+		t.Fatalf("%d more questions while nothing changed", n-before)
+	}
+	if err := f.e.kube.Create(context.Background(), userBinding("of-"+onPlatform, onPlatform)); err != nil {
+		t.Fatal(err)
+	}
+	f.passes(t, 4)
+	if f.has(t, onPlatform) || len(names.asked) == before {
+		t.Fatalf("the grant that came back is there: %v, new questions %d", f.has(t, onPlatform), len(names.asked)-before)
+	}
+	// The same with a name that has meanwhile become another identity's: nothing is deleted.
+	names.answers[onPlatform] = claimedBy(authn.ClaimedByAnother)
+	if err := f.e.kube.Create(context.Background(), userBinding("of-"+onPlatform, onPlatform)); err != nil {
+		t.Fatal(err)
+	}
+	f.passes(t, 4)
+	if !f.has(t, onPlatform) {
+		t.Fatal("another identity's grant was deleted")
+	}
+}

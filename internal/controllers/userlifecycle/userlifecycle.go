@@ -25,6 +25,7 @@ import (
 	"github.com/krateo-platformops/audit"
 	userlifecyclev1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/userlifecycle/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/authn"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
 	plumbingevent "github.com/krateo-platformops/plumbing/kubeutil/event"
@@ -119,6 +120,12 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 		return fmt.Errorf("failed to create dynamic client: %w", err)
 	}
 
+	// authn is asked where the access requests ask it already: same address, same token, same permission.
+	var names nameChecker
+	if ar := o.AccessRequest; ar != nil {
+		names = authn.New(authn.Config{URL: ar.Authn.URL, TokenFile: ar.Authn.TokenFile, CAFile: ar.Authn.CAFile})
+	}
+
 	r := reconciler.NewReconciler(mgr,
 		resource.ManagedKind(userlifecyclev1alpha1.UserLifecycleGroupVersionKind),
 		reconciler.WithExternalConnecter(&connector{
@@ -131,6 +138,7 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 			nsReader: mgr.GetAPIReader(),
 			tracer:   otel.Tracer(tracerName),
 
+			names:       names,
 			fgWarnAfter: o.Controller.ForegroundDeletionWarnAfter,
 			warned:      &onceSet{},
 		}),
@@ -156,6 +164,8 @@ type connector struct {
 	excluded *auditing.Excluded // writes the AUDIT-7 predicate keeps out of the trail
 	nsReader client.Reader      // uncached Namespace reads, for the records' preview key
 	tracer   trace.Tracer       // reconcile spans that carry TraceId/SpanId onto audit records
+
+	names nameChecker // authn's check of a username; nil = not asked (see names.go)
 
 	fgWarnAfter time.Duration // see option.ControllerOptions.ForegroundDeletionWarnAfter
 	warned      *onceSet      // Warning events already emitted, shared by every reconcile
@@ -220,6 +230,7 @@ func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconcile
 		nsReader:   c.nsReader,
 		tracer:     c.tracer,
 
+		names:       c.names,
 		fgWarnAfter: c.fgWarnAfter,
 		warned:      c.warned,
 	}, nil
@@ -242,6 +253,8 @@ type external struct {
 	nsReader   client.Reader      // uncached Namespace reads, for the records' preview key
 	previews   *auditing.Previews // the preview key, memoized for this reconcile
 	tracer     trace.Tracer       // reconcile spans that carry TraceId/SpanId onto audit records
+
+	names nameChecker // authn's check of a username; nil = not asked (see names.go)
 
 	fgWarnAfter time.Duration    // how long a binding may wait on dependents before a Warning; 0 = default
 	warned      *onceSet         // Warning events already emitted (nil: none remembered)
@@ -301,6 +314,37 @@ type grants struct {
 	// skipped: label matches on the hashed form without the username
 	// annotation: never deleted, only reported.
 	skipped []skippedMatch
+}
+
+// merge adds what was found under another of the person's names; an object that both names lead to counts once.
+func (g *grants) merge(o grants) {
+	seen := map[string]bool{}
+	for _, x := range g.roleBindings {
+		seen[string(x.UID)+"/"+x.Namespace+"/"+x.Name] = true
+	}
+	for _, x := range o.roleBindings {
+		if !seen[string(x.UID)+"/"+x.Namespace+"/"+x.Name] {
+			g.roleBindings = append(g.roleBindings, x)
+		}
+	}
+	for _, x := range g.clusterRoleBindings {
+		seen[string(x.UID)+"//"+x.Name] = true
+	}
+	for _, x := range o.clusterRoleBindings {
+		if !seen[string(x.UID)+"//"+x.Name] {
+			g.clusterRoleBindings = append(g.clusterRoleBindings, x)
+		}
+	}
+	for _, x := range g.identities {
+		seen[x.gvr.String()+"/"+x.namespace+"/"+x.name] = true
+	}
+	for _, x := range o.identities {
+		if !seen[x.gvr.String()+"/"+x.namespace+"/"+x.name] {
+			g.identities = append(g.identities, x)
+		}
+	}
+	g.skipped = append(g.skipped, o.skipped...)
+	g.labelUnsafe = g.labelUnsafe || o.labelUnsafe
 }
 
 // skippedMatch is an object whose label carries the hashed form of the
@@ -420,7 +464,7 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 		cr.Status.SessionsLoggedOutAt = nil
 		cr.Status.Phase = userlifecyclev1alpha1.PhaseActive
 		cr.Status.Conditions = slices.DeleteFunc(cr.Status.Conditions, func(c commonv1.Condition) bool {
-			return c.Type == userlifecyclev1alpha1.TypeGrantsChecked
+			return c.Type == userlifecyclev1alpha1.TypeGrantsChecked || c.Type == userlifecyclev1alpha1.TypeNamesChecked
 		})
 		cr.SetConditions(commonv1.Available().WithMessage("user is active"))
 		if cr.Status.AccountDisabledAt != nil {
@@ -455,9 +499,34 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 		return c.Type == userlifecyclev1alpha1.TypeAccountEnabled
 	})
 
-	found, err := e.listGrants(ctx, cr)
+	names, known := settledNames(cr, e.clock())
+	if !known {
+		names = e.platformNames(ctx, cr)
+		setNames(cr, names, metav1.NewTime(e.clock()))
+	}
+	found, err := e.listGrants(ctx, cr, names.search)
 	if err != nil {
 		return reconciler.ExternalObservation{}, err
+	}
+	if known && found.count() > 0 {
+		// Something is there again: whose it is, is asked anew.
+		names = e.platformNames(ctx, cr)
+		setNames(cr, names, metav1.NewTime(e.clock()))
+		if found, err = e.listGrants(ctx, cr, names.search); err != nil {
+			return reconciler.ExternalObservation{}, err
+		}
+	}
+	if names.suspect != "" {
+		// Grants that carry a name nobody has signed in with: they may be meant for this person or for another one. Named, not touched.
+		other, err := e.listGrants(ctx, cr, []string{names.suspect})
+		if err != nil {
+			return reconciler.ExternalObservation{}, err
+		}
+		if n := other.count(); n > 0 {
+			names.ok, names.reason = false, userlifecyclev1alpha1.ReasonOwnerUnknown
+			names.message = fmt.Sprintf("%d grant(s) carry the username %q, with which nobody has signed in yet: they may be meant for this person or for another one, so they are left for an administrator to decide%s", n, names.suspect, notDone)
+			setNames(cr, names, metav1.NewTime(e.clock()))
+		}
 	}
 	scope := setGrantsChecked(cr, found)
 
@@ -511,7 +580,7 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 	cr.Status.SessionsRevoked = ptr.To(sessionsDone)
 	cr.Status.SessionsRevocation = revocation
 
-	if remaining == 0 && sessionsDone {
+	if remaining == 0 && sessionsDone && names.ok {
 		cr.Status.Phase = userlifecyclev1alpha1.PhaseDeprovisioned
 		if cr.Status.DeprovisionedAt == nil {
 			now := metav1.Now()
@@ -556,6 +625,10 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 	if found.labelUnsafe {
 		ready.Reason = ConditionReasonUsernameNotLabelSafe
 		msg += "; " + labelUnsafeMessage(cr.Spec.Username)
+	}
+	if !names.ok {
+		ready.Reason = names.reason
+		msg += "; " + names.message
 	}
 	msg += skippedText(found.skipped)
 	cr.SetConditions(ready.WithMessage(msg))
@@ -674,7 +747,8 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 	// 2. Revoke every grant still bound to the user. Each delete is one
 	// record, a failed one included; one that finds the object already gone
 	// changed nothing and is counted.
-	found, err := e.listGrants(ctx, cr)
+	// Asked again right before anything is deleted: the names of the observation may be a poll old.
+	found, err := e.listGrants(ctx, cr, e.platformNames(ctx, cr).search)
 	if err != nil {
 		return err
 	}
@@ -819,9 +893,21 @@ func (e *external) Delete(ctx context.Context, mg resource.Managed) error {
 	return nil
 }
 
-func (e *external) listGrants(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle) (grants, error) {
+// listGrants finds the grants under each of the names, each object once.
+func (e *external) listGrants(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, names []string) (grants, error) {
+	var all grants
+	for _, name := range names {
+		g, err := e.listGrantsOf(ctx, cr, name)
+		if err != nil {
+			return grants{}, err
+		}
+		all.merge(g)
+	}
+	return all, nil
+}
+
+func (e *external) listGrantsOf(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, username string) (grants, error) {
 	out := grants{}
-	username := cr.Spec.Username
 
 	// The label selects with a set of values (labelForms): the username when
 	// it is a valid label value, and its usernames.Bounded form when that is.
