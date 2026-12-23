@@ -177,8 +177,8 @@ spec:
                 type: array
               username:
                 description: |-
-                  Username: canonical user identifier across the platform (matches the
-                  RBAC `User` subject name and the `identity.krateo.io/user` label value).
+                  Username: the user's username at the identity provider. The username on the platform (the RBAC `User` subject name and the
+                  `identity.krateo.io/user` label value) is the same, or the one authn made of it: see status.platformUsernames.
                 type: string
             required:
             - state
@@ -197,6 +197,12 @@ spec:
                   disabled) is never enabled by it. Cleared once the account is enabled
                   again (or found already enabled, or gone).
                 format: date-time
+                type: string
+              accountID:
+                description: |-
+                  AccountID: the id of the account at the identity provider that this deactivation is about, noted when it was first found. The
+                  account is found by it from then on: renamed, it is still disabled. The username can later belong to another account (a rename, an
+                  account made again): that one is never disabled, enabled or de-provisioned by this UserLifecycle. Removed when the user is Active again.
                 type: string
               conditions:
                 description: Conditions of the resource.
@@ -253,6 +259,23 @@ spec:
               phase:
                 description: 'Phase: observed lifecycle phase (Active, Deprovisioning,
                   Deprovisioned).'
+                type: string
+              platformUsernames:
+                description: |-
+                  PlatformUsernames: the usernames this person has on the platform, as authn confirmed them. Read it only together with
+                  platformUsernamesDeterminedAt: without that time the names are not known, which is not the same as none.
+                items:
+                  type: string
+                type: array
+              platformUsernamesComplete:
+                description: 'PlatformUsernamesComplete: false when there may be more,
+                  such as a username from before a rename at the identity provider.'
+                type: boolean
+              platformUsernamesDeterminedAt:
+                description: |-
+                  PlatformUsernamesDeterminedAt: when authn last confirmed platformUsernames. With this time and no list, nobody has signed in
+                  to the platform with this account.
+                format: date-time
                 type: string
               remainingClientGrants:
                 description: |-

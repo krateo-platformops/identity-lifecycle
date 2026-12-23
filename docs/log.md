@@ -2,6 +2,22 @@
 
 ## Next release
 
+- UserLifecycle: one person can have two usernames, the identity provider's and the platform's (authn makes `alicesmith` of
+  `Alice.Smith`, and gives a name only to the first of two people it would fit). `spec.username` is the provider's. Where access
+  requests are on, the controller asks authn whether the platform's name belongs to exactly this account, by issuer and id, and removes
+  the grants under it only then. New condition `NamesChecked`, new status `platformUsernames`, `platformUsernamesDeterminedAt`,
+  `platformUsernamesComplete`. What cannot be told apart is not deleted, and the de-provisioning is then not reported as complete; neither
+  is it when the provider has no account of that username and none was disabled before. `status.accountID` pins the
+  deactivation to one account: if the username later leads to another one, that one is left alone (`AccountChanged`), and the
+  account it began with is found by its id: one that was renamed is disabled all the same. An account that is deleted after it was disabled does not end the search: authn is asked with the
+  noted id. A binding or an identity resource is deleted only as it was when it was found (uid and resourceVersion). Without authn nothing changes. Needs no new
+  right: the permission is the one of the access requests (`usernameCheck`); authn 0.46.0 or later. authn writes a record for every question,
+  so an answer is used for an hour while the deactivation is not finished and for a day once it is (after thirty days only a
+  grant that is there again leads to a question); authn is asked again after an error,
+  when the object changes, after the account is disabled, and right before a grant is deleted. The names leave the status when the user is
+  Active again.
+- UserLifecycle: an account that somebody enabled during a deactivation is disabled again, as before, and now its sessions are ended
+  again too.
 - UserLifecycle: `status.deprovisionedAt` is removed when the user is Active again. It used to stay, so a second deactivation showed
   the date of the first.
 - AccessRequest mail: when the token endpoint or the SMTP server refuses the sign-in and the secret begins or ends with white space, the

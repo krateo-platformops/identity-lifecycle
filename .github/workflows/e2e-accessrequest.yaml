@@ -76,6 +76,9 @@ jobs:
           - arm: upgrade
             from: "0.20.0"
             min_pass: "185"
+          - arm: upgrade
+            from: "0.21.0"
+            min_pass: "185"
     env:
       UPGRADE_FROM: ${{ matrix.from && (inputs.from_version || matrix.from) || '' }}
       SAAS_COMMIT: 0671dd0804e68a40408730de4664efdeb5028205

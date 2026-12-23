@@ -1,0 +1,342 @@
+package userlifecycle
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+
+	"github.com/krateo-platformops/plumbing/ptr"
+	"github.com/krateo-platformops/plumbing/usernames"
+
+	userlifecyclev1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/userlifecycle/v1alpha1"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/authn"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
+)
+
+// A person can have two names. authn does not issue the identity provider's username as it is: it rewrites it
+// (usernames.Normalize: "Alice.Smith" becomes "alicesmith"), and only the first of two people whose names become the same gets
+// it. Bindings carry the platform's name, the account carries the provider's. The platform's name is therefore calculated only
+// as a question to authn, and used only when authn confirms that it belongs to exactly this account (issuer and id).
+
+// A nameChecker is authn's answer to "who holds this username" (authn.Client).
+type nameChecker interface {
+	Check(ctx context.Context, username string, claimant *authn.Claimant) (authn.Verdict, authn.Write, error)
+}
+
+// personNames is what is known of the names a person has on the platform.
+type personNames struct {
+	search   []string // the names whose grants are this person's: looked for and deleted
+	suspects []string // names of which it cannot be told whose they are: grants that carry one are counted and named, never deleted
+	why      string   // why it cannot be told
+	ok       bool     // false: nothing may be reported as done
+	err      error    // the provider did not say whose account the username is: nothing may be written to it
+	reason   commonv1.ConditionReason
+	message  string
+	// determined: authn answered for this account; platform is then the full result (possibly none).
+	determined bool
+	platform   []string
+	// changed: the username leads to another account than the one this deactivation is about. Nothing at all is done then.
+	changed bool
+}
+
+// namesAskAgain is how long a settled answer is used: authn writes a record for every question, so a person who is long gone is not
+// asked about at every poll. Before anything is deleted authn is always asked.
+const namesAskAgain = 24 * time.Hour
+
+// namesAskedFor is how long after the de-provisioning a settled person is still asked about, once a day. Afterwards only a grant that is
+// there again leads to a question.
+const namesAskedFor = 30 * 24 * time.Hour
+
+// answersKept is how long an answer of authn is used while a deactivation is not finished, for the same reason. An error is no answer.
+const answersKept = time.Hour
+
+// nameAnswers are authn's answers of the last hour, per UserLifecycle; they are gone after a restart. A nil *nameAnswers remembers nothing.
+type nameAnswers struct {
+	mu sync.Mutex
+	of map[types.UID]map[nameQuestion]nameAnswer
+}
+
+// nameQuestion: another generation of the object, another account or another issuer is another question.
+type nameQuestion struct {
+	generation int64
+	name       string
+	claimant   authn.Claimant // zero: asked without one
+}
+
+type nameAnswer struct {
+	verdict authn.Verdict
+	at      time.Time
+}
+
+func (a *nameAnswers) get(uid types.UID, q nameQuestion, now time.Time) (authn.Verdict, bool) {
+	if a == nil {
+		return authn.Verdict{}, false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	got, ok := a.of[uid][q]
+	if !ok || now.Sub(got.at) >= answersKept {
+		return authn.Verdict{}, false
+	}
+	return got.verdict, true
+}
+
+func (a *nameAnswers) put(uid types.UID, q nameQuestion, v authn.Verdict, now time.Time) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for id, answers := range a.of { // what is too old to be used is not kept
+		maps.DeleteFunc(answers, func(_ nameQuestion, old nameAnswer) bool { return now.Sub(old.at) >= answersKept })
+		if len(answers) == 0 {
+			delete(a.of, id)
+		}
+	}
+	if a.of == nil {
+		a.of = map[types.UID]map[nameQuestion]nameAnswer{}
+	}
+	if a.of[uid] == nil {
+		a.of[uid] = map[nameQuestion]nameAnswer{}
+	}
+	a.of[uid][q] = nameAnswer{verdict: v, at: now}
+}
+
+// forget makes the next question about this UserLifecycle go to authn.
+func (a *nameAnswers) forget(uid types.UID) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	delete(a.of, uid)
+}
+
+// askAuthn asks who holds the name, unless authn answered the same question within the hour.
+func (e *external) askAuthn(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, name string, claimant *authn.Claimant) (authn.Verdict, error) {
+	q := nameQuestion{generation: cr.Generation, name: name}
+	if claimant != nil {
+		q.claimant = *claimant
+	}
+	if v, ok := e.answers.get(cr.UID, q, e.clock()); ok {
+		return v, nil
+	}
+	v, _, err := e.names.Check(ctx, name, claimant)
+	if err == nil && v.Reason != authn.ReasonUnknown {
+		e.answers.put(cr.UID, q, v, e.clock())
+	}
+	return v, err
+}
+
+// settledNames is the last answer of a person whose de-provisioning is complete, while it is recent.
+func settledNames(cr *userlifecyclev1alpha1.UserLifecycle, now time.Time) (personNames, bool) {
+	at := cr.Status.PlatformUsernamesDeterminedAt
+	done := cr.Status.DeprovisionedAt
+	if at == nil || done == nil || (now.Sub(at.Time) >= namesAskAgain && now.Sub(done.Time) < namesAskedFor) ||
+		cr.Status.GetCondition(userlifecyclev1alpha1.TypeNamesChecked).Status != metav1.ConditionTrue {
+		return personNames{}, false
+	}
+	search := append([]string{cr.Spec.Username}, cr.Status.PlatformUsernames...)
+	slices.Sort(search)
+	return personNames{search: slices.Compact(search), ok: true, determined: true, platform: cr.Status.PlatformUsernames}, true
+}
+
+const notDone = "; nothing is reported as done until this is settled"
+
+// platformNames finds the names under which the person has grants. Without an identity-provider hook, or without authn's check,
+// it is spec.username, as it always was.
+func (e *external) platformNames(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle) personNames {
+	username := cr.Spec.Username
+	asIs := personNames{search: []string{username}, ok: true, reason: userlifecyclev1alpha1.ReasonNamesNotAsked,
+		message: fmt.Sprintf("grants are looked for under %q only: authn is not asked which username the person has on the platform", username)}
+	if cr.Spec.IdentityProvider == nil {
+		return asIs
+	}
+	acc, err := e.gw.Account(ctx, username)
+	switch {
+	case errors.Is(err, idp.ErrNoAccounts):
+		return asIs
+	case err != nil:
+		return unasked(username, err)
+	case !acc.Found && cr.Status.AccountID == "":
+		return e.namesWithoutAccount(ctx, cr, asIs)
+	case acc.Found && cr.Status.AccountID != "" && acc.ID != cr.Status.AccountID:
+		return personNames{changed: true, reason: userlifecyclev1alpha1.ReasonAccountChanged,
+			message: fmt.Sprintf("the username %q belongs to another account now than when this deactivation began: neither that account nor any grant is touched. The account it began with is disabled if it still exists. If the new account is meant, make a new UserLifecycle for it%s", username, notDone)}
+	case !acc.Found:
+		// Nobody has the username any more: the account was renamed, or it is gone.
+		if acc, err = idp.Pinned(e.gw, cr.Status.AccountID).Account(ctx, username); err != nil {
+			return unasked(username, err)
+		}
+	}
+	if acc.Found {
+		cr.Status.AccountID = acc.ID
+	}
+	switch {
+	case e.names == nil:
+		return asIs
+	case acc.Issuer == "":
+		return personNames{reason: userlifecyclev1alpha1.ReasonIdentityNotChecked,
+			message: "the issuer of the identity provider's tokens could not be read, or its discovery document names another one: authn is not asked" + notDone}
+	}
+
+	// The account may be gone: what the person holds on the platform is under the id all the same.
+	claimant := &authn.Claimant{Strategy: "oidc", Issuer: acc.Issuer, Subject: cr.Status.AccountID}
+	out := personNames{ok: true, determined: true, reason: userlifecyclev1alpha1.ReasonNamesConfirmed}
+	var said []string
+	platform := usernames.Normalize(username)
+	candidates := []string{username, platform}
+	if acc.Found && acc.Username != "" {
+		candidates = append(candidates, acc.Username, usernames.Normalize(acc.Username)) // renamed since: a later sign-in used this one
+	}
+	for i, name := range candidates {
+		if slices.Contains(candidates[:i], name) {
+			continue
+		}
+		if name == "" {
+			said = append(said, fmt.Sprintf("%q leaves no username on the platform", username))
+			continue
+		}
+		v, err := e.askAuthn(ctx, cr, name, claimant)
+		if err != nil {
+			return personNames{reason: userlifecyclev1alpha1.ReasonIdentityNotChecked,
+				message: fmt.Sprintf("authn did not say who holds the username %q: %v%s", name, err, notDone)}
+		}
+		switch who := holderOf(v); {
+		case who == holderPerson:
+			out.search, out.platform = append(out.search, name), append(out.platform, name)
+			said = append(said, fmt.Sprintf("%q is this person's", name))
+		case who == holderAnother && name == platform:
+			// The name authn would give this person. Any other spelling is somebody else's business if taken.
+			return personNames{reason: userlifecyclev1alpha1.ReasonNameHeldByAnother,
+				message: fmt.Sprintf("the username %q belongs to another identity on the platform (or the issuer %q is not the one people sign in with): nothing under it was touched%s", name, acc.Issuer, notDone)}
+		case who == holderUnclear:
+			return personNames{reason: userlifecyclev1alpha1.ReasonIdentityNotChecked,
+				message: fmt.Sprintf("authn does not know whose the username %q is (%s)%s", name, v.Reason, notDone)}
+		case who != holderNobody:
+			said = append(said, fmt.Sprintf("%q is not this person's (%s)", name, v.Reason))
+		case name == username:
+			// Nobody has signed in with it: a grant that carries exactly the name in spec.username is meant for this person.
+			out.search = append(out.search, name)
+			said = append(said, fmt.Sprintf("nobody has signed in as %q", name))
+		default:
+			out.suspects, out.why = append(out.suspects, name), "with which nobody has signed in yet: they may be meant for this person or for another one"
+			said = append(said, fmt.Sprintf("nobody has signed in as %q", name))
+		}
+	}
+	out.message = strings.Join(said, "; ")
+	if !acc.Found {
+		out.message = "the account does not exist any more; " + out.message
+	} else if acc.Username != "" && acc.Username != username {
+		out.message = fmt.Sprintf("the account is called %q by now; %s", acc.Username, out.message)
+	}
+	return out
+}
+
+// namesWithoutAccount: the provider has no such account and its id was never noted, so there is no identity to ask authn about. A grant
+// under spec.username is this person's only if nobody has signed in with that name; otherwise it cannot be told whose it is.
+func (e *external) namesWithoutAccount(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, out personNames) personNames {
+	username := cr.Spec.Username
+	if cr.Status.AccountDisabledAt == nil && cr.Status.DeprovisionedAt == nil {
+		out.ok, out.reason = false, userlifecyclev1alpha1.ReasonAccountNotFound
+		out.message = fmt.Sprintf("the identity provider has no account %q, so none was disabled: spec.username must be the username at the identity provider%s", username, notDone)
+	}
+	if e.names == nil {
+		return out
+	}
+	if platform := usernames.Normalize(username); cr.Status.DeprovisionedAt == nil && platform != username && platform != "" {
+		out.suspects = append(out.suspects, platform)
+	}
+	out.why = "and the account is gone, so it cannot be told whose they are"
+	// authn writes a record for every question: it is asked only when there is something to delete.
+	switch there, err := e.listGrants(ctx, cr, []string{username}); {
+	case err != nil:
+		return personNames{reason: userlifecyclev1alpha1.ReasonIdentityNotChecked,
+			message: fmt.Sprintf("the grants under %q could not be listed: %v%s", username, err, notDone)}
+	case there.count() == 0:
+		return out
+	}
+	v, err := e.askAuthn(ctx, cr, username, nil)
+	if err != nil {
+		return personNames{reason: userlifecyclev1alpha1.ReasonIdentityNotChecked,
+			message: fmt.Sprintf("authn did not say who holds the username %q: %v%s", username, err, notDone)}
+	}
+	if holderOf(v) != holderNobody {
+		out.search, out.suspects = nil, append(out.suspects, username)
+	}
+	return out
+}
+
+func unasked(username string, err error) personNames {
+	return personNames{err: err, reason: userlifecyclev1alpha1.ReasonIdentityNotChecked,
+		message: fmt.Sprintf("the identity provider could not be asked for the account of %q: %v%s", username, err, notDone)}
+}
+
+// holder is whose a username on the platform is, for the claimant of the question.
+type holder int
+
+const (
+	holderNobody  holder = iota // nobody has signed in with it: free, not a name authn gives, or only named by a grant
+	holderPerson                // the claimant's
+	holderAnother               // another identity's (or somebody's, asked without a claimant)
+	holderLocal                 // a local account's or a reserved one
+	holderUnclear               // it cannot be told
+)
+
+func holderOf(v authn.Verdict) holder {
+	switch v.Reason {
+	case authn.ReasonNameClaimed:
+		if v.ClaimedBy == authn.ClaimedByYou {
+			return holderPerson
+		}
+		return holderAnother
+	case authn.ReasonNameProvisioned, authn.ReasonReserved:
+		return holderLocal
+	case authn.ReasonNameHeldLegacy, authn.ReasonUnknown:
+		return holderUnclear
+	default: // available, invalid, name_bound
+		return holderNobody
+	}
+}
+
+// clearNames takes the names out of the status: they belong to a deactivation.
+func clearNames(cr *userlifecyclev1alpha1.UserLifecycle) {
+	cr.Status.PlatformUsernames, cr.Status.PlatformUsernamesDeterminedAt, cr.Status.PlatformUsernamesComplete = nil, nil, nil
+}
+
+// setNames writes the NamesChecked condition and the names into the status.
+func setNames(cr *userlifecyclev1alpha1.UserLifecycle, n personNames, now metav1.Time) {
+	cond := commonv1.Condition{Type: userlifecyclev1alpha1.TypeNamesChecked, Status: metav1.ConditionFalse, Reason: n.reason, Message: n.message, LastTransitionTime: now}
+	if n.determined && n.ok {
+		cond.Status = metav1.ConditionTrue
+	}
+	if old := cr.Status.GetCondition(userlifecyclev1alpha1.TypeNamesChecked); old.Status == cond.Status && !old.LastTransitionTime.IsZero() {
+		cond.LastTransitionTime = old.LastTransitionTime // how long it has been so, whatever the reason is by now
+	}
+	cr.SetConditions(cond)
+	if !n.determined {
+		// "Not determined" and "none" must never look the same to a reader: without the time the list says nothing.
+		clearNames(cr)
+		return
+	}
+	cr.Status.PlatformUsernamesDeterminedAt = &now
+	cr.Status.PlatformUsernames = n.platform
+	cr.Status.PlatformUsernamesComplete = ptr.To(false) // a name from before a rename at the provider is not known to this check
+}
+
+func quoted(names []string) string {
+	out := make([]string, len(names))
+	for i, n := range names {
+		out[i] = fmt.Sprintf("%q", n)
+	}
+	return strings.Join(out, " or ")
+}

@@ -25,6 +25,7 @@ import (
 	"github.com/krateo-platformops/audit"
 	userlifecyclev1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/userlifecycle/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/authn"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
 	plumbingevent "github.com/krateo-platformops/plumbing/kubeutil/event"
@@ -40,6 +41,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/selection"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/dynamic"
 )
@@ -119,6 +121,12 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 		return fmt.Errorf("failed to create dynamic client: %w", err)
 	}
 
+	// authn is asked where the access requests ask it already: same address, same token, same permission.
+	var names nameChecker
+	if ar := o.AccessRequest; ar != nil {
+		names = authn.New(authn.Config{URL: ar.Authn.URL, TokenFile: ar.Authn.TokenFile, CAFile: ar.Authn.CAFile})
+	}
+
 	r := reconciler.NewReconciler(mgr,
 		resource.ManagedKind(userlifecyclev1alpha1.UserLifecycleGroupVersionKind),
 		reconciler.WithExternalConnecter(&connector{
@@ -131,6 +139,8 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 			nsReader: mgr.GetAPIReader(),
 			tracer:   otel.Tracer(tracerName),
 
+			names:       names,
+			answers:     &nameAnswers{},
 			fgWarnAfter: o.Controller.ForegroundDeletionWarnAfter,
 			warned:      &onceSet{},
 		}),
@@ -156,6 +166,9 @@ type connector struct {
 	excluded *auditing.Excluded // writes the AUDIT-7 predicate keeps out of the trail
 	nsReader client.Reader      // uncached Namespace reads, for the records' preview key
 	tracer   trace.Tracer       // reconcile spans that carry TraceId/SpanId onto audit records
+
+	names   nameChecker  // authn's check of a username; nil = not asked (see names.go)
+	answers *nameAnswers // its recent answers, shared by every reconcile
 
 	fgWarnAfter time.Duration // see option.ControllerOptions.ForegroundDeletionWarnAfter
 	warned      *onceSet      // Warning events already emitted, shared by every reconcile
@@ -220,6 +233,8 @@ func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconcile
 		nsReader:   c.nsReader,
 		tracer:     c.tracer,
 
+		names:       c.names,
+		answers:     c.answers,
 		fgWarnAfter: c.fgWarnAfter,
 		warned:      c.warned,
 	}, nil
@@ -242,6 +257,9 @@ type external struct {
 	nsReader   client.Reader      // uncached Namespace reads, for the records' preview key
 	previews   *auditing.Previews // the preview key, memoized for this reconcile
 	tracer     trace.Tracer       // reconcile spans that carry TraceId/SpanId onto audit records
+
+	names   nameChecker  // authn's check of a username; nil = not asked (see names.go)
+	answers *nameAnswers // its recent answers (nil: none remembered)
 
 	fgWarnAfter time.Duration    // how long a binding may wait on dependents before a Warning; 0 = default
 	warned      *onceSet         // Warning events already emitted (nil: none remembered)
@@ -301,6 +319,37 @@ type grants struct {
 	// skipped: label matches on the hashed form without the username
 	// annotation: never deleted, only reported.
 	skipped []skippedMatch
+}
+
+// merge adds what was found under another of the person's names; an object that both names lead to counts once.
+func (g *grants) merge(o grants) {
+	seen := map[string]bool{}
+	for _, x := range g.roleBindings {
+		seen[string(x.UID)+"/"+x.Namespace+"/"+x.Name] = true
+	}
+	for _, x := range o.roleBindings {
+		if !seen[string(x.UID)+"/"+x.Namespace+"/"+x.Name] {
+			g.roleBindings = append(g.roleBindings, x)
+		}
+	}
+	for _, x := range g.clusterRoleBindings {
+		seen[string(x.UID)+"//"+x.Name] = true
+	}
+	for _, x := range o.clusterRoleBindings {
+		if !seen[string(x.UID)+"//"+x.Name] {
+			g.clusterRoleBindings = append(g.clusterRoleBindings, x)
+		}
+	}
+	for _, x := range g.identities {
+		seen[x.gvr.String()+"/"+x.namespace+"/"+x.name] = true
+	}
+	for _, x := range o.identities {
+		if !seen[x.gvr.String()+"/"+x.namespace+"/"+x.name] {
+			g.identities = append(g.identities, x)
+		}
+	}
+	g.skipped = append(g.skipped, o.skipped...)
+	g.labelUnsafe = g.labelUnsafe || o.labelUnsafe
 }
 
 // skippedMatch is an object whose label carries the hashed form of the
@@ -422,8 +471,12 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 		cr.Status.DeprovisionedAt = nil
 		cr.Status.Phase = userlifecyclev1alpha1.PhaseActive
 		cr.Status.Conditions = slices.DeleteFunc(cr.Status.Conditions, func(c commonv1.Condition) bool {
-			return c.Type == userlifecyclev1alpha1.TypeGrantsChecked
+			return c.Type == userlifecyclev1alpha1.TypeGrantsChecked || c.Type == userlifecyclev1alpha1.TypeNamesChecked
 		})
+		clearNames(cr)
+		if cr.Status.AccountDisabledAt == nil {
+			cr.Status.AccountID = ""
+		}
 		cr.SetConditions(commonv1.Available().WithMessage("user is active"))
 		if cr.Status.AccountDisabledAt != nil {
 			// This UserLifecycle disabled the account: Update enables it again.
@@ -457,20 +510,53 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 		return c.Type == userlifecyclev1alpha1.TypeAccountEnabled
 	})
 
-	found, err := e.listGrants(ctx, cr)
-	if err != nil {
-		return reconciler.ExternalObservation{}, err
-	}
-	scope := setGrantsChecked(cr, found)
-
-	disabled, err := e.gw.IsDisabled(ctx, cr.Spec.Username)
+	// By the noted id: an account that was renamed is not gone.
+	disabled, err := idp.Pinned(e.gw, cr.Status.AccountID).IsDisabled(ctx, cr.Spec.Username)
 	if err != nil {
 		return reconciler.ExternalObservation{}, fmt.Errorf("cannot query identity provider: %w", err)
 	}
 
+	names, known := settledNames(cr, e.clock())
+	if known && !disabled {
+		known = false // the account is enabled again
+	}
+	if !known {
+		names = e.platformNames(ctx, cr)
+		setNames(cr, names, metav1.NewTime(e.clock()))
+	}
+	found, err := e.listGrants(ctx, cr, names.search)
+	if err != nil {
+		return reconciler.ExternalObservation{}, err
+	}
+	if known && found.count() > 0 {
+		// Something is there again: whose it is, is asked anew before it is deleted (see Update).
+		names = e.platformNames(ctx, cr)
+		setNames(cr, names, metav1.NewTime(e.clock()))
+		if found, err = e.listGrants(ctx, cr, names.search); err != nil {
+			return reconciler.ExternalObservation{}, err
+		}
+	}
+	if len(names.suspects) > 0 {
+		// Named, not touched.
+		other, err := e.listGrants(ctx, cr, names.suspects)
+		if err != nil {
+			return reconciler.ExternalObservation{}, err
+		}
+		if n := other.count(); n > 0 {
+			said := fmt.Sprintf("%d grant(s) carry the username %s, %s, so they are left for an administrator to decide%s", n, quoted(names.suspects), names.why, notDone)
+			if names.ok {
+				names.ok, names.reason, names.message = false, userlifecyclev1alpha1.ReasonOwnerUnknown, said
+			} else {
+				names.message += "; " + said
+			}
+			setNames(cr, names, metav1.NewTime(e.clock()))
+		}
+	}
+	scope := setGrantsChecked(cr, found)
+
 	// A sign-out keeps the consent the user gave each client (an agent): looked
 	// for on every pass, so one that comes back is revoked too.
-	clients, err := e.gw.ClientGrants(ctx, cr.Spec.Username)
+	clients, err := idp.Pinned(e.gw, cr.Status.AccountID).ClientGrants(ctx, cr.Spec.Username)
 	if err != nil {
 		return reconciler.ExternalObservation{}, fmt.Errorf("cannot list client grants at identity provider: %w", err)
 	}
@@ -513,7 +599,7 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 	cr.Status.SessionsRevoked = ptr.To(sessionsDone)
 	cr.Status.SessionsRevocation = revocation
 
-	if remaining == 0 && sessionsDone {
+	if remaining == 0 && sessionsDone && names.ok {
 		cr.Status.Phase = userlifecyclev1alpha1.PhaseDeprovisioned
 		if cr.Status.DeprovisionedAt == nil {
 			now := metav1.Now()
@@ -559,6 +645,10 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 		ready.Reason = ConditionReasonUsernameNotLabelSafe
 		msg += "; " + labelUnsafeMessage(cr.Spec.Username)
 	}
+	if !names.ok {
+		ready.Reason = names.reason
+		msg += "; " + names.message
+	}
 	msg += skippedText(found.skipped)
 	cr.SetConditions(ready.WithMessage(msg))
 	return reconciler.ExternalObservation{
@@ -596,24 +686,36 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 
 	username := cr.Spec.Username
 
+	// Whose account the username is, is looked up again before anything is written: the last observation may be a poll old.
+	names := e.platformNames(ctx, cr)
+	if names.err != nil {
+		return fmt.Errorf("cannot query identity provider: %w", names.err)
+	}
+	// Every call below finds the account by the noted id: the one this deactivation is about, renamed or not, and never another one.
+	gw := idp.Pinned(e.gw, cr.Status.AccountID)
+
 	// 1. Identity provider hook points: disable the account, then fire the
 	// OIDC back-channel logout so every active session dies at once. Each
 	// write the gateway sends is one record, a failed one included; a call
 	// that finds its effect already there sends nothing and is counted.
-	disabled, err := e.gw.IsDisabled(ctx, username)
+	disabled, err := gw.IsDisabled(ctx, username)
 	if err != nil {
 		return fmt.Errorf("cannot query identity provider: %w", err)
 	}
 	if !disabled {
-		w, err := e.gw.Disable(ctx, username)
+		w, err := gw.Disable(ctx, username)
 		if err != nil {
 			e.emitIdP(ctx, cr, auditActionDeactivateUser, "put", w, err)
 			return fmt.Errorf("cannot disable user at identity provider: %w", err)
 		}
+		// Until now the person could sign in for the first time and get a name: what authn said before is not used any more.
+		e.answers.forget(cr.UID)
 		if w.Sent() {
 			// Recorded (persisted with the status after this Update) so that a
 			// return to Active enables exactly what this lifecycle disabled.
 			cr.Status.AccountDisabledAt = ptr.To(metav1.Now())
+			// The account was enabled until now, so there may be sessions from after an earlier logout.
+			cr.Status.SessionsLoggedOutAt = nil
 			e.rec.Event(cr, plumbingevent.Normal(reasonUserDisabled, actionDeactivateUser,
 				fmt.Sprintf("disabled user %q at the identity provider", username)))
 			e.emitIdP(ctx, cr, auditActionDeactivateUser, "put", w, nil)
@@ -633,7 +735,7 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 	// as the failure it is, the logout stays pending and is retried. Only with
 	// a hook: the NopGateway logs nobody out.
 	if cr.Spec.IdentityProvider != nil && cr.Status.SessionsLoggedOutAt == nil {
-		w, err := e.gw.Logout(ctx, username)
+		w, err := gw.Logout(ctx, username)
 		if err != nil {
 			e.emitIdP(ctx, cr, auditActionLogout, "post", w, err)
 			return fmt.Errorf("cannot fire back-channel logout: %w", err)
@@ -653,12 +755,12 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 	// consent (enabled again, the user would not be asked), and a token issued
 	// in the second of the logout. Each revocation is one record, a failed one
 	// included; one already gone (404) is counted.
-	clients, err := e.gw.ClientGrants(ctx, username)
+	clients, err := gw.ClientGrants(ctx, username)
 	if err != nil {
 		return fmt.Errorf("cannot list client grants at identity provider: %w", err)
 	}
 	for _, clientID := range clients {
-		w, err := e.gw.RevokeClientGrant(ctx, username, clientID)
+		w, err := gw.RevokeClientGrant(ctx, username, clientID)
 		if err != nil {
 			e.emitIdP(ctx, cr, auditActionRevokeClient, "delete", w, err)
 			return fmt.Errorf("cannot revoke client grant: %w", err)
@@ -673,12 +775,26 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 		e.emitIdP(ctx, cr, auditActionRevokeClient, "delete", w, nil)
 	}
 
+	if names.changed {
+		return nil // the username is another account's now, so the grants under it may be too
+	}
+
 	// 2. Revoke every grant still bound to the user. Each delete is one
 	// record, a failed one included; one that finds the object already gone
 	// changed nothing and is counted.
-	found, err := e.listGrants(ctx, cr)
+	found, err := e.listGrants(ctx, cr, names.search)
 	if err != nil {
 		return err
+	}
+	if found.count() > len(found.waiting()) {
+		// Something is about to be deleted: authn is asked again whose the names are, however recent its last answer is.
+		e.answers.forget(cr.UID)
+		if names = e.platformNames(ctx, cr); names.changed {
+			return nil
+		}
+		if found, err = e.listGrants(ctx, cr, names.search); err != nil {
+			return err
+		}
 	}
 
 	// Bindings are deleted with foreground propagation: a binding stays, with a
@@ -696,7 +812,7 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 		}
 		ref := objectRef{group: rbacv1.GroupName, version: "v1", resource: "rolebindings", kind: "RoleBinding",
 			namespace: rb.Namespace, name: rb.Name, uid: string(rb.UID), resourceVersion: rb.ResourceVersion}
-		err := e.kube.Delete(ctx, rb, foreground)
+		err := e.kube.Delete(ctx, rb, foreground, asSeen(rb))
 		if apierrors.IsNotFound(err) {
 			e.excluded.Add(ctx, auditActionRevokeBinding, auditing.ReasonAlreadyApplied, 1)
 			continue
@@ -718,7 +834,7 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 		}
 		ref := objectRef{group: rbacv1.GroupName, version: "v1", resource: "clusterrolebindings", kind: "ClusterRoleBinding",
 			name: crb.Name, uid: string(crb.UID), resourceVersion: crb.ResourceVersion}
-		err := e.kube.Delete(ctx, crb, foreground)
+		err := e.kube.Delete(ctx, crb, foreground, asSeen(crb))
 		if apierrors.IsNotFound(err) {
 			e.excluded.Add(ctx, auditActionRevokeBinding, auditing.ReasonAlreadyApplied, 1)
 			continue
@@ -735,11 +851,12 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 
 	for _, item := range found.identities {
 		ri := e.dyn.Resource(item.gvr)
+		seen := metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: ptr.To(types.UID(item.uid)), ResourceVersion: ptr.To(item.resourceVersion)}}
 		var err error
 		if item.namespace != "" {
-			err = ri.Namespace(item.namespace).Delete(ctx, item.name, metav1.DeleteOptions{})
+			err = ri.Namespace(item.namespace).Delete(ctx, item.name, seen)
 		} else {
-			err = ri.Delete(ctx, item.name, metav1.DeleteOptions{})
+			err = ri.Delete(ctx, item.name, seen)
 		}
 		if apierrors.IsNotFound(err) {
 			e.excluded.Add(ctx, auditActionRevokeIdentity, auditing.ReasonAlreadyApplied, 1)
@@ -781,15 +898,15 @@ func (e *external) reactivate(ctx context.Context, cr *userlifecyclev1alpha1.Use
 	defer end()
 
 	username := cr.Spec.Username
-	w, err := e.gw.Enable(ctx, username)
+	w, err := idp.Pinned(e.gw, cr.Status.AccountID).Enable(ctx, username)
 	switch {
 	case errors.Is(err, idp.ErrUserNotFound):
 		// Nothing to enable: said once, and the record is dropped (no retry loop).
 		e.rec.Event(cr, plumbingevent.Warning(reasonUserEnableNotFound, actionReactivateUser,
-			fmt.Errorf("user %q is back to Active but the identity provider has no such account: nothing to enable", username)))
+			fmt.Errorf("user %q is back to Active but the identity provider does not have the account any more: nothing to enable", username)))
 		cr.SetConditions(commonv1.Condition{Type: userlifecyclev1alpha1.TypeAccountEnabled, Status: metav1.ConditionFalse,
 			LastTransitionTime: metav1.Now(), Reason: userlifecyclev1alpha1.ReasonAccountNotFound,
-			Message: "the identity provider has no account of this user: nothing to enable"})
+			Message: "the identity provider does not have this user's account any more: nothing to enable"})
 		cr.Status.AccountDisabledAt = nil
 		return nil
 	case err != nil:
@@ -821,9 +938,27 @@ func (e *external) Delete(ctx context.Context, mg resource.Managed) error {
 	return nil
 }
 
-func (e *external) listGrants(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle) (grants, error) {
+// asSeen deletes the object only as it was when it was found to be this person's: one that was changed or made again since then may be
+// somebody else's. The API server answers a conflict, and the next pass looks again.
+func asSeen(o client.Object) client.Preconditions {
+	return client.Preconditions{UID: ptr.To(o.GetUID()), ResourceVersion: ptr.To(o.GetResourceVersion())}
+}
+
+// listGrants finds the grants under each of the names, each object once.
+func (e *external) listGrants(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, names []string) (grants, error) {
+	var all grants
+	for _, name := range names {
+		g, err := e.listGrantsOf(ctx, cr, name)
+		if err != nil {
+			return grants{}, err
+		}
+		all.merge(g)
+	}
+	return all, nil
+}
+
+func (e *external) listGrantsOf(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, username string) (grants, error) {
 	out := grants{}
-	username := cr.Spec.Username
 
 	// The label selects with a set of values (labelForms): the username when
 	// it is a valid label value, and its usernames.Bounded form when that is.

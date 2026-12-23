@@ -3,8 +3,11 @@ package idp
 import (
 	"context"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -39,6 +42,16 @@ type KeycloakOpts struct {
 type Keycloak struct {
 	opts KeycloakOpts
 	http *http.Client
+	pin  string // the id of the only account this gateway acts on; empty: the one the username leads to (see Pinned)
+}
+
+var _ pinner = (*Keycloak)(nil)
+
+// Pinned is this gateway for the account with that id only (see the function Pinned).
+func (k *Keycloak) Pinned(id string) Gateway {
+	pinned := *k
+	pinned.pin = id
+	return &pinned
 }
 
 // NewKeycloak returns a Gateway backed by the Keycloak admin REST API.
@@ -85,6 +98,67 @@ func (k *Keycloak) IsDisabled(ctx context.Context, username string) (bool, error
 		return true, nil
 	}
 	return !usr.Enabled, nil
+}
+
+// Account implements Gateway.
+func (k *Keycloak) Account(ctx context.Context, username string) (Account, error) {
+	tok, err := k.token(ctx)
+	if err != nil {
+		return Account{}, err
+	}
+	usr, err := k.lookupUser(ctx, tok, username)
+	if err != nil {
+		return Account{}, err
+	}
+	var acc Account
+	if usr != nil {
+		acc.Found, acc.ID, acc.Username = true, usr.ID, usr.Username
+	}
+	if iss := k.discoveredIssuer(ctx); iss != "" && iss == issuerOf(tok) {
+		acc.Issuer = iss
+	}
+	return acc, nil
+}
+
+// discoveredIssuer is the issuer in the realm's discovery document, empty when it cannot be read.
+func (k *Keycloak) discoveredIssuer(ctx context.Context) string {
+	uri := fmt.Sprintf("%s/realms/%s/.well-known/openid-configuration", strings.TrimSuffix(k.opts.BaseURL, "/"), url.PathEscape(k.opts.Realm))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, uri, nil)
+	if err != nil {
+		return ""
+	}
+	res, err := k.http.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer res.Body.Close()
+	var doc struct {
+		Issuer string `json:"issuer"`
+	}
+	if res.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&doc) != nil {
+		return ""
+	}
+	return doc.Issuer
+}
+
+// issuerOf is the iss of a token this client was just given by the provider (read, not verified: it only has to agree with the
+// discovery document).
+func issuerOf(tok string) string {
+	parts := strings.Split(tok, ".")
+	if len(parts) != 3 {
+		return ""
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return ""
+	}
+	var c struct {
+		Issuer string `json:"iss"`
+	}
+	if json.Unmarshal(raw, &c) != nil {
+		return ""
+	}
+	return c.Issuer
 }
 
 // Disable implements Gateway.
@@ -214,7 +288,25 @@ func (k *Keycloak) token(ctx context.Context) (string, error) {
 	return out.AccessToken, nil
 }
 
+// lookupUser finds the account a call acts on: the pinned one by its id, else by the username. None is nil, not an error.
 func (k *Keycloak) lookupUser(ctx context.Context, tok, username string) (*keycloakUser, error) {
+	if k.pin == "" {
+		return k.findUser(ctx, tok, username)
+	}
+	var usr keycloakUser
+	err := k.getJSON(ctx, tok, fmt.Sprintf("%s/admin/realms/%s/users/%s", k.baseURL(), url.PathEscape(k.opts.Realm), url.PathEscape(k.pin)), &usr)
+	switch {
+	case errors.Is(err, errNotFound):
+		return nil, nil
+	case err != nil:
+		return nil, fmt.Errorf("keycloak: lookup user %q by id: %w", username, err)
+	case usr.ID != k.pin:
+		return nil, fmt.Errorf("keycloak: lookup user %q by id: the answer is about another account", username)
+	}
+	return &usr, nil
+}
+
+func (k *Keycloak) findUser(ctx context.Context, tok, username string) (*keycloakUser, error) {
 	uri := fmt.Sprintf("%s/admin/realms/%s/users?username=%s&exact=true",
 		strings.TrimSuffix(k.opts.BaseURL, "/"), url.PathEscape(k.opts.Realm), url.QueryEscape(username))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, uri, nil)

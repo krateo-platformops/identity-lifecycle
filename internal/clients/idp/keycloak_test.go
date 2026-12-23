@@ -39,6 +39,7 @@ type fakeKeycloak struct {
 
 	tokenCalls   int
 	lookupCalls  int
+	byIDCalls    int
 	disableCalls int
 	logoutCalls  int
 
@@ -77,6 +78,24 @@ func (f *fakeKeycloak) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(f.users)
+
+	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/admin/realms/"+testRealm+"/users/") && strings.Count(r.URL.Path, "/") == 5:
+		f.byIDCalls++
+		if f.lookupStatus != 0 {
+			w.WriteHeader(f.lookupStatus)
+			return
+		}
+		for _, u := range f.users {
+			if u.ID == strings.TrimPrefix(r.URL.Path, "/admin/realms/"+testRealm+"/users/") {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(u)
+				return
+			}
+		}
+		w.WriteHeader(http.StatusNotFound)
+
+	case r.Method == http.MethodGet && r.URL.Path == "/realms/"+testRealm+"/.well-known/openid-configuration":
+		w.WriteHeader(http.StatusNotFound)
 
 	case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/admin/realms/"+testRealm+"/users/"):
 		f.disableCalls++
