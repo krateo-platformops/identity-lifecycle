@@ -164,6 +164,8 @@ tests:
     set:
       accessRequest.intake.publicBaseUrl: https://cmp.example.com
       accessRequest.intake.hubspotWebhook.enabled: true
+      accessRequest.intake.hubspotWebhook.secretName: hubspot-signing
+      accessRequest.intake.hubspotWebhook.secretKey: secret
     asserts:
       - contains:
           path: spec.template.spec.volumes
@@ -175,7 +177,7 @@ tests:
           path: spec.template.spec.volumes[?(@.name == 'hubspot-signing')]
 
   - it: refuses a current version that is not listed
-    template: templates/consent.yaml
+    template: templates/intake.yaml
     set:
       accessRequest.consent.processing.current: "2030-01"
     asserts:
@@ -183,7 +185,7 @@ tests:
           errorPattern: 'current "2030-01" is not in accessRequest.consent.processing.versions'
 
   - it: refuses no processing version
-    template: templates/consent.yaml
+    template: templates/intake.yaml
     set:
       accessRequest.consent.processing.current: ""
     asserts:
@@ -191,7 +193,7 @@ tests:
           errorPattern: 'accessRequest.consent.processing.current is required'
 
   - it: refuses an offered version without a text in the default language
-    template: templates/consent.yaml
+    template: templates/intake.yaml
     set:
       accessRequest.consent.defaultLanguage: de
     asserts:
@@ -199,7 +201,7 @@ tests:
           errorPattern: 'has no text in accessRequest.consent.defaultLanguage \(de\)'
 
   - it: refuses a version listed twice
-    template: templates/consent.yaml
+    template: templates/intake.yaml
     set:
       accessRequest.consent.processing.versions:
         - name: "2026-12"
@@ -215,7 +217,7 @@ tests:
           errorPattern: 'version "2026-12" is listed twice'
 
   - it: refuses two texts in one language
-    template: templates/consent.yaml
+    template: templates/intake.yaml
     set:
       accessRequest.consent.processing.versions:
         - name: "2026-12"
@@ -240,7 +242,7 @@ tests:
     asserts:
       - notFailedTemplate: {}
   - it: a pin that no longer matches the text is refused
-    template: templates/consent.yaml
+    template: templates/intake.yaml
     set:
       accessRequest.consent.processing.versions:
         - name: "2026-12"
@@ -253,7 +255,7 @@ tests:
           errorPattern: 'no longer hashes to its sha256 pin'
 
   - it: refuses a newsletter version that nothing receives
-    template: templates/consent.yaml
+    template: templates/intake.yaml
     set:
       accessRequest.consent.newsletter:
         current: "2026-12"
@@ -296,7 +298,7 @@ tests:
           pattern: 'EXAMPLE newsletter text'
 
   - it: a newsletter type id of 0 is not a receiver
-    template: templates/consent.yaml
+    template: templates/intake.yaml
     set:
       accessRequest.consent.newsletter:
         current: "2026-12"
@@ -323,7 +325,7 @@ tests:
           errorPattern: 'nothing receives a newsletter consent'
 
   - it: the schema refuses a language that is not a lower case code
-    template: templates/consent.yaml
+    template: templates/intake.yaml
     set:
       accessRequest.consent.processing.versions:
         - name: "2026-12"
@@ -335,7 +337,7 @@ tests:
           errorPattern: 'language'
 
   - it: the schema refuses a version name with a slash (it would break the id)
-    template: templates/consent.yaml
+    template: templates/intake.yaml
     set:
       accessRequest.consent.processing.versions:
         - name: "2026/12"
@@ -347,7 +349,7 @@ tests:
           errorPattern: 'name'
 
   - it: the schema refuses a key it does not know
-    template: templates/consent.yaml
+    template: templates/intake.yaml
     set:
       accessRequest.consent.surprise: true
     asserts:
@@ -355,7 +357,7 @@ tests:
           errorPattern: 'surprise'
 
   - it: refuses no kind
-    template: templates/consent.yaml
+    template: templates/intake.yaml
     set:
       accessRequest.consent.processing.kind: ""
     asserts:
@@ -363,7 +365,7 @@ tests:
           errorPattern: 'accessRequest.consent.processing.kind is required'
 
   - it: the schema refuses a kind it does not know
-    template: templates/consent.yaml
+    template: templates/intake.yaml
     set:
       accessRequest.consent.processing.kind: agreement
     asserts:
@@ -380,7 +382,7 @@ tests:
           pattern: '"kind":"notice"'
 
   - it: refuses a text that ends with a line break (a YAML | block), and one that begins with a space
-    template: templates/consent.yaml
+    template: templates/intake.yaml
     set:
       accessRequest.consent.processing.versions:
         - name: "2026-12"
@@ -392,7 +394,7 @@ tests:
           errorPattern: 'begins or ends with white space'
 
   - it: refuses a text that begins with a space
-    template: templates/consent.yaml
+    template: templates/intake.yaml
     set:
       accessRequest.consent.processing.versions:
         - name: "2026-12"

@@ -132,6 +132,12 @@ func TestValidate(t *testing.T) {
 		"pin matches":                     {func(c *Catalog) { c.Processing.Versions[0].Texts[0].SHA256 = Hash("EXAMPLE old processing text") }, ""},
 		"pin broken":                      {func(c *Catalog) { c.Processing.Versions[0].Texts[0].SHA256 = strings.Repeat("0", 64) }, "no longer has its pinned sha256"},
 		"newsletter off":                  {func(c *Catalog) { c.Newsletter.Current = "" }, ""},
+		"no kind":                         {func(c *Catalog) { c.Processing.Kind = "" }, "processing.kind must be"},
+		"unknown kind":                    {func(c *Catalog) { c.Processing.Kind = "agreement" }, "processing.kind must be"},
+		"kind consent":                    {func(c *Catalog) { c.Processing.Kind = KindConsent }, ""},
+		"newsletter kind":                 {func(c *Catalog) { c.Newsletter.Kind = KindConsent }, "newsletter.kind is not a setting"},
+		"text ends with a line break":     {func(c *Catalog) { c.Processing.Versions[0].Texts[0].Text += "\n" }, "begins or ends with white space"},
+		"text begins with a space":        {func(c *Catalog) { c.Processing.Versions[0].Texts[0].Text = " x" }, "begins or ends with white space"},
 		"newsletter without default text": {func(c *Catalog) { c.Newsletter.Versions[0].Texts[0].Language = "it" }, "default language"},
 	}
 	for name, tc := range cases {

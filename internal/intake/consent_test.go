@@ -76,6 +76,7 @@ func TestRefusedVersions(t *testing.T) {
 		"no version (an older form)":     {map[string]any{"processingConsentVersion": nil}, consent.CodeTextChanged, "processingConsentVersion"},
 		"newsletter text of another one": {map[string]any{"newsletterConsentVersion": "2026-06/en"}, consent.CodeTextChanged, "newsletterConsentVersion"},
 		"newsletter given, no version":   {map[string]any{"newsletterConsentVersion": nil}, consent.CodeTextChanged, "newsletterConsentVersion"},
+		"both versions do not fit":       {map[string]any{"processingConsentVersion": "2026-06/en", "newsletterConsentVersion": "2030-01/en"}, consent.CodeTextChanged, "processingConsentVersion,newsletterConsentVersion"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newFixture(t, withConsent(testCatalog()))
