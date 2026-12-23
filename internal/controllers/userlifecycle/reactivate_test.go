@@ -122,6 +122,7 @@ func TestReactivationEnablesWhatThisLifecycleDisabled(t *testing.T) {
 func TestDeprovisionedAtIsRemovedOnReturn(t *testing.T) {
 	gw := newEnableGateway()
 	f := deactivatedOnce(t, gw)
+	gw.disabled = true // the provider reports the account as disabled from here on, as it does after the disable
 	f.passes(t, 5)
 	cr, _ := f.get(t)
 	if cr.Status.DeprovisionedAt == nil {
@@ -133,9 +134,10 @@ func TestDeprovisionedAtIsRemovedOnReturn(t *testing.T) {
 		t.Fatalf("deprovisionedAt %v is still there although the user is Active", cr.Status.DeprovisionedAt)
 	}
 	f.setState(t, userlifecyclev1alpha1.StateDeactivated)
-	f.passes(t, 5)
+	gw.disabled = true
+	f.passes(t, 6)
 	if cr, _ = f.get(t); cr.Status.DeprovisionedAt == nil {
-		t.Fatal("no deprovisionedAt after the second deactivation")
+		t.Fatalf("no deprovisionedAt after the second deactivation: %+v", cr.Status)
 	}
 }
 
