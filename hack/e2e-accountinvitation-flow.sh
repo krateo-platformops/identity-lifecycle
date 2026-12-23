@@ -339,16 +339,18 @@ spec: {authentication: {bearer: {tokenRef: {name: keycloak-admin-token, namespac
 EOF
 }
 gen_il_values() {
-  local RSV="" ACT="" IMG_REPO="${IMAGE%%:*}" IMG_TAG="${IMAGE#*:}" AIB
+  local RSV="" ACT="" IDPS="" IMG_REPO="${IMAGE%%:*}" IMG_TAG="${IMAGE#*:}" AIB
   [ -z "${START_RELEASED:-}" ] || { IMG_REPO=$REL_REPO; IMG_TAG=$REL_TAG; }   # the release the upgrade arm starts from runs its own image
   AIB=$(printf 'accountInvitation:\n  enabled: true\n  allowedGroups: ["%s"]\n  protectedGroups: ["%s"]' "$ALLOWED" "$PROT")
   [ "${AI_ON:-1}" = 1 ] || AIB='accountInvitation: {enabled: false}'
   [ -z "${RESERVE:-}" ] || RSV=", usernameReserve: {enabled: true}"
+  [ -z "${UL_SECRET:-}" ] || IDPS="identityProvider: {secretRefs: [{namespace: krateo-system, name: \"$ILC_SECRET_NAME\"}]}"   # a UserLifecycle names its client Secret; the chart grants `get` on declared ones only
   [ -z "${BROWSER_TOTP:-}" ] || ACT="  email: {actions: [VERIFY_EMAIL, UPDATE_PASSWORD, CONFIGURE_TOTP]}"
   cat <<EOF
 groupMemberships: {kog: {configurationRef: {name: keycloak-admin, namespace: krateo-system}}}
 image: {repository: "$IMG_REPO", tag: "$IMG_TAG", pullPolicy: IfNotPresent}
 controller: {pollInterval: 15s}
+${IDPS}
 extraEnv:
   - {name: OTEL_ENABLED, value: "true"}
   - {name: OTEL_EXPORTER_OTLP_ENDPOINT, value: "http://otel.obs.svc.cluster.local:4318"}
@@ -727,6 +729,14 @@ px_rule() { curl -sf -X POST -d "$1" "$PX/rule" >/dev/null; }
 px_status() { curl -sf "$PX/status?target=$1"; }
 px_clear() { curl -sf -X DELETE "$PX/rules" >/dev/null; }
 px_clear_target() { curl -sf -X DELETE "$PX/rules?target=$1" >/dev/null; }
+authn_heard() { # authn_heard <label>: remember the status authn gives through the proxy BEFORE it is silenced (any status is an answer; which one depends on the port the proxy forwards to)
+  AUTHN_HEARD=$(authn_proxy_code); case "$AUTHN_HEARD" in [1-5][0-9][0-9]) pass "$1: control: authn answers through the proxy before it is silenced (status $AUTHN_HEARD)";; *) fail "$1: authn does not answer through the proxy even before it is silenced ($AUTHN_HEARD)";; esac
+}
+authn_proxy_code() { # what the controller would get from authn through the recording proxy: an HTTP status, or down
+  kubectl -n idp exec deploy/kcproxy -- python3 -I -c 'import urllib.request, urllib.error
+try: print(urllib.request.urlopen("http://127.0.0.1:8090/strategies", timeout=8).status)
+except urllib.error.HTTPError as e: print(e.code)
+except Exception: print("down")' 2>/dev/null || echo ERR; }
 # audit_count <name> <ERE over the action>: audit records of the invitation, from the audit sink (waits for the collector)
 audit_recs() { kubectl -n obs exec deploy/otel -c reader -- cat /data/logs.json 2>/dev/null | audit_lines | jq -r --arg n "$1" '.resourceLogs[]? | .scopeLogs[]? | .logRecords[]?
   | ((.attributes // []) | map({(.key): (.value | to_entries[0].value)}) | add // {}) | select(.["krateo.audit.cause_ref.name"] == $n) | .["krateo.action"]'; }
@@ -2120,14 +2130,6 @@ gp_session_ended() { # gp_session_ended <name> <label>: the cookie gets no code,
 gp_base() { local n; for n in $GPLIVE; do mails "$(gpmail "$n")" > "$W/gp-$n.mails"; done; }
 gp_view() { local n o=""; for n in $GPLIVE; do o="$o$(phase "$n"):$(kcget "$(gpid "$n")" .enabled):$(mails "$(gpmail "$n")") "; done; echo "$o"; }
 gp_want() { local n o=""; for n in $GPLIVE; do o="${o}MailSent:true:$(cat "$W/gp-$n.mails") "; done; echo "$o"; }
-authn_heard() { # authn_heard <label>: remember the status authn gives through the proxy BEFORE it is silenced (any status is an answer; which one depends on the port the proxy forwards to)
-  AUTHN_HEARD=$(authn_proxy_code); case "$AUTHN_HEARD" in [1-5][0-9][0-9]) pass "$1: control: authn answers through the proxy before it is silenced (status $AUTHN_HEARD)";; *) fail "$1: authn does not answer through the proxy even before it is silenced ($AUTHN_HEARD)";; esac
-}
-authn_proxy_code() { # what the controller would get from authn through the recording proxy: an HTTP status, or down
-  kubectl -n idp exec deploy/kcproxy -- python3 -I -c 'import urllib.request, urllib.error
-try: print(urllib.request.urlopen("http://127.0.0.1:8090/strategies", timeout=8).status)
-except urllib.error.HTTPError as e: print(e.code)
-except Exception: print("down")' 2>/dev/null || echo ERR; }
 narrow_held() { # narrow_held <env var> <word that must be in it> <helm args...>: upgrade with the controller rendered at zero replicas, then PROVE it is down
   local var=$1 word=$2 n; shift 2
   ctrl_scale 0 || { echo "      the controller would not stop"; return 1; }
@@ -2847,6 +2849,7 @@ PY
   RESERVE="" chk il_values values gen_il_values
   RESERVE=1 chk il_values_reserve values gen_il_values
   BROWSER_TOTP=1 chk il_values_totp values gen_il_values
+  UL_SECRET=1 chk il_values_names values gen_il_values
   [ "$(python3 -I -c 'import yaml,sys;print(yaml.safe_load(open(sys.argv[1]))["accessRequest"].get("email",{}).get("actions",[]))' "$d/il_values.yaml")" = "[]" ] \
     && [ "$(python3 -I -c 'import yaml,sys;print("CONFIGURE_TOTP" in yaml.safe_load(open(sys.argv[1]))["accessRequest"]["email"]["actions"])' "$d/il_values_totp.yaml")" = True ] \
     && pass "the code-app action is off by default and on with BROWSER_TOTP" || fail "the code-app action does not follow BROWSER_TOTP"
@@ -3079,7 +3082,7 @@ VEOF
   # the chart of this tree with each set of values
   cp -R "$ROOT/helm/identity-lifecycle" "$d/chart"; sed -i.bak 's/CHART_VERSION/0.0.0-e2e/g' "$d/chart/Chart.yaml" "$d/chart/values.yaml"
   local v
-  for v in il_values il_values_reserve il_values_totp; do
+  for v in il_values il_values_reserve il_values_totp il_values_names; do
     helm template il "$d/chart" -n krateo-system --set accessRequest.authn.usernameCheckCRDVerified=true --set accessRequest.authn.usernameReserve.crdVerified=true -f "$d/$v.yaml" > "$d/$v.rendered" 2> "$d/$v.herr" && python3 -I -c 'import sys,yaml;d=[x for x in yaml.safe_load_all(open(sys.argv[1])) if x];k={x["kind"] for x in d};assert "Deployment" in k, k;assert any(x["kind"].endswith("Policy") for x in d), "no invitation policy"' "$d/$v.rendered" 2>"$d/$v.perr" \
       && pass "helm template of this tree's chart with $v works and holds the controller and the invitation policies" || fail "helm template with $v: $(tail -c 400 "$d/$v.herr") $(tail -c 200 "$d/$v.perr")"
   done
@@ -3469,21 +3472,27 @@ uj() { local o; o=$(kubectl get userlifecycle "$1" -o json 2>/dev/null) || { ech
 # the state in one word: <phase>/<NamesChecked status>/<reason>
 nm_state() { uj "$1" '[.status.conditions[]? | select(.type == "NamesChecked")][0] as $n | "\(.status.phase // "none")/\($n.status // "none")/\($n.reason // "none")"'; }
 nm_list() { uj "$1" 'if .status.platformUsernamesDeterminedAt then ((.status.platformUsernames // []) | join(",") | if . == "" then "nobody" else . end) else "not-determined" end'; }
-nm_poll() { uj "$1" '.status.conditions[]? | select(.type == "GrantsChecked") | .lastTransitionTime'; }
-nm_nextpoll() { local a b i; a=$(nm_poll "$1"); for ((i = 0; i < 90; i += 3)); do b=$(nm_poll "$1"); [ -n "$b" ] && [ "$b" != ERR ] && [ "$b" != "$a" ] && return 0; sleep 3; done; return 1; }
+nm_nextpoll() { # nm_nextpoll <username>: a pass of the controller that began at least 5 s from now (every pass looks the name up at Keycloak; the proxy notes when)
+  local from i o; from=$(($(date +%s) + 5))
+  for ((i = 0; i < 90; i += 3)); do
+    o=$(curl -sf "$PX/log?target=kc") && awk -v f="$from" -v u="users?username=$1&" '$1 >= f && index($0, u) {ok = 1} END {exit !ok}' <<<"$o" && { sleep 3; return 0; }
+    sleep 3
+  done; return 1; }
 nm_enabled() { kcget "$(kcuid "$1")" .enabled; }
 arm_names() {
-  LEAK_NAME=e2e-ada; LEAK_MIN_STATUSES=1; LEAK_MIN_IDS=1; LEAK_MIN_MSGS=1; setup_stack; control_arm; smoke_stop && return 0; canary || return 0
+  UL_SECRET=1 LEAK_NAME=e2e-ada; LEAK_MIN_STATUSES=1; LEAK_MIN_IDS=1; LEAK_MIN_MSGS=1; setup_stack; control_arm; smoke_stop && return 0; canary || return 0
   # one invitation with an account: the leak search at the end needs its status and messages
   await 150 "the invitation reaches MailSent" MailSent phase "$ADA"
   local u
   kubectl create ns "$NN" >/dev/null
   step "N0. the people: two names each, and one who is never touched"
   for u in alice.smith john.doe johndoe eve.new eve.none carol.away dora.plat plain-one keep.me rita.old; do nm_person "$u" || die "the account $u"; done; pass "ten accounts at Keycloak"
-  nm_bind keepme && nm_bind alicesmith && nm_bind johndoe && nm_bind evenew && nm_bind carolaway && nm_bind doraplat && nm_bind plain-one && nm_bind ritaold && pass "a grant for each, under the platform's username" || die "grants"
   for u in alice.smith john.doe carol.away dora.plat plain-one keep.me rita.old; do expect "$(nm_signin "$u")" ok "$u signs in through Keycloak and authn"; done
   for u in alicesmith johndoe carolaway doraplat plain-one keepme ritaold; do await 30 "authn issued the username $u" signed-in clientconfig "$u"; done
-  case "$(nm_signin johndoe)" in authn:4??) pass "johndoe, whose username would be the same as john.doe's, is refused by authn ($SIGNIN)";; *) fail "johndoe was not refused: $SIGNIN";; esac
+  local refusal; refusal=$(nm_signin johndoe)
+  case "$refusal" in authn:4??) pass "johndoe, whose username would be the same as john.doe's, is refused by authn ($refusal)";; *) fail "johndoe was not refused: $refusal";; esac
+  # the grants come AFTER the sign-ins, as in life: authn gives no new person a username that a grant already names
+  nm_bind keepme && nm_bind alicesmith && nm_bind johndoe && nm_bind evenew && nm_bind carolaway && nm_bind doraplat && nm_bind plain-one && nm_bind ritaold && pass "a grant for each, under the platform's username" || die "grants"
 
   step "N1. confirmed: the account at Keycloak is disabled, the grant under the platform's username goes, nobody else's does"
   nm_ul nm-alice alice.smith
@@ -3495,7 +3504,7 @@ arm_names() {
   step "N2. the platform's username belongs to another identity: nothing under it is touched, and it is not called done"
   nm_ul nm-johndoe johndoe
   await 90 "johndoe (refused at sign-in) is not de-provisioned: another identity holds the name" Deprovisioning/False/NameHeldByAnother nm_state nm-johndoe
-  nm_nextpoll nm-johndoe && nm_nextpoll nm-johndoe && pass "two more passes went by" || fail "no further passes"
+  nm_nextpoll johndoe && nm_nextpoll johndoe && pass "two more passes went by" || fail "no further passes"
   expect "$(nm_bound johndoe)/$(nm_enabled john.doe)" there/true "john.doe keeps the grant and the account"; expect "$(nm_enabled johndoe)" false "the account that was meant is disabled all the same"
 
   step "N3. nobody has signed in with the name"
@@ -3508,7 +3517,7 @@ arm_names() {
   authn_heard "N4"; px_rule '{"target":"authn","method":"POST","path":"/usernames/check","action":"down"}' && pass "authn's check is silenced at the proxy"
   nm_ul nm-carol carol.away
   await 90 "not done while authn is silent" Deprovisioning/False/IdentityNotChecked nm_state nm-carol
-  nm_nextpoll nm-carol && pass "another pass went by" || fail "no further pass"
+  nm_nextpoll carol.away && pass "another pass went by" || fail "no further pass"
   expect "$(nm_enabled carol.away)" false "the account is disabled without authn"; expect "$(nm_bound carolaway)/$(nm_list nm-carol)" there/not-determined "the grant is still there, the names say 'not determined'"
   px_clear; await 200 "with authn back it finishes" Deprovisioned/True/Confirmed nm_state nm-carol; expect "$(nm_bound carolaway)" gone "and the grant is gone"
 
@@ -3527,7 +3536,7 @@ arm_names() {
   A -X DELETE "$KC/admin/realms/$REALM/users/$OLD" -o /dev/null && nm_person rita.old && [ "$(kcuid rita.old)" != "$OLD" ] && pass "the account is made again: same username, another id" || die "the account made again"
   nm_bind ritaold && pass "with a grant of its own"
   await 90 "the object says that the username belongs to another account" Deprovisioning/False/AccountChanged nm_state nm-rita
-  nm_nextpoll nm-rita; expect "$(nm_enabled rita.old)/$(nm_bound ritaold)" true/there "the new account is enabled and keeps its grant"
+  nm_nextpoll rita.old && pass "another pass went by" || fail "no further pass"; expect "$(nm_enabled rita.old)/$(nm_bound ritaold)" true/there "the new account is enabled and keeps its grant"
   nm_ul nm-rita rita.old Active; nm_ul nm-alice alice.smith Active
   await 90 "control: alice.smith comes back: the account is enabled again" true nm_enabled alice.smith
   await 60 "and the names are removed from the status" not-determined nm_list nm-alice
