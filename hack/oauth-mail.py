@@ -24,12 +24,19 @@ from urllib.parse import parse_qs
 CLIENT_ID, SCOPE, USER = os.environ["CLIENT_ID"], os.environ["SCOPE"], os.environ["USER"]
 with open("/secret/client-secret") as f:
     CLIENT_SECRET = f.read().strip()
-TLS = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-TLS.minimum_version = ssl.TLSVersion.TLSv1_2
-TLS.load_cert_chain("/tls/tls.crt", "/tls/tls.key")
 lock = threading.Lock()
 tokens, messages = [], []
 counts = {"tokensIssued": 0, "tokensRefused": 0, "signInsRefused": 0}
+
+
+def tls_context():
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_cert_chain("/tls/tls.crt", "/tls/tls.key")
+    return context
+
+
+TLS = tls_context()
 
 
 def count(key):
