@@ -97,6 +97,12 @@ SA=$(A "$KC/admin/realms/c4/clients/$CID/service-account-user" | jq -r .id)
 RM=$(A "$KC/admin/realms/c4/clients?clientId=realm-management" | jq -r '.[0].id')
 ROLES=$(for r in manage-users view-users; do A "$KC/admin/realms/c4/clients/$RM/roles/$r"; done | jq -s -c .)
 A -X POST "$KC/admin/realms/c4/users/$SA/role-mappings/clients/$RM" -d "$ROLES"
+# Keycloak >= 26.8.2 answers 401 at the admin API to a token without the client scope kc-admin-api (the realm chart gives it to this client).
+ADMIN_SCOPE=$(A "$KC/admin/realms/c4/client-scopes" | jq -r '.[] | select(.name == "kc-admin-api") | .id')
+[ -z "$ADMIN_SCOPE" ] || A -X PUT "$KC/admin/realms/c4/clients/$CID/default-client-scopes/$ADMIN_SCOPE" || { fail "assign kc-admin-api"; exit 1; }
+# Control: with this client the controller can read a user. Without it every row below would fail for the same reason, an hour later.
+CTOK=$(curl -sf "$KC/realms/c4/protocol/openid-connect/token" -d grant_type=client_credentials -d client_id=identity-lifecycle --data-urlencode "client_secret=$CS" | jq -r .access_token)
+curl -sf -o /dev/null -H "Authorization: Bearer $CTOK" "$KC/admin/realms/c4/users?max=1" && pass "the controller's client can use the admin API" || { fail "the controller's client cannot use the admin API"; exit 1; }
 for u in mario.rossi luigi.verdi sara.gialli elena.riva; do
   A -X POST "$KC/admin/realms/c4/users" -d "{\"username\":\"$u\",\"enabled\":true,\"email\":\"$u@example.invalid\",\"emailVerified\":true,\"credentials\":[{\"type\":\"password\",\"value\":\"$UPW\",\"temporary\":false}]}"
 done
@@ -335,15 +341,15 @@ refused "and nothing else" --as="$CTRL_SA" annotate ns policy-probe other=1 && p
 kubectl --as="$CTRL_SA" label ns policy-probe example.com/access=none >/dev/null && pass "the controller can set the mark" || fail "the controller cannot set the mark"
 kubectl --as="$CTRL_SA" annotate ns policy-probe example.com/rechecked-at=now --overwrite >/dev/null && pass "the controller can change the trigger annotation" || fail "the controller cannot change the trigger annotation"
 kubectl --as="$CTRL_SA" label ns policy-probe example.com/access- >/dev/null && pass "the controller can take the mark off" || fail "the controller cannot take the mark off"
-refused "the controller and the named administrators only" --as=eve label ns policy-probe example.com/access=none && pass "nobody else sets the mark (eve may patch namespaces)" || fail "eve set the mark"
+refused "the identity-lifecycle controller and the named administrators only" --as=eve label ns policy-probe example.com/access=none && pass "nobody else sets the mark (eve may patch namespaces)" || fail "eve set the mark"
 kubectl --as=eve label ns policy-probe harmless=1 >/dev/null && pass "eve can still change other labels (the policy limits the mark, not namespaces)" || fail "eve cannot change another label"
 cat > "$W/probe-ns.yaml" <<PROBE_END
 apiVersion: v1
 kind: Namespace
 metadata: {name: policy-probe-2, labels: {example.com/access: none}}
 PROBE_END
-refused "the controller and the named administrators only" --as=eve apply -f "$W/probe-ns.yaml" && pass "nobody else creates a namespace with the mark" || fail "eve created a namespace with the mark"
-kubectl label ns policy-probe example.com/access=none >/dev/null && pass "an administrator (system:masters) can set the mark" || fail "the administrator cannot set the mark"
+refused "the identity-lifecycle controller and the named administrators only" --as=eve apply -f "$W/probe-ns.yaml" && pass "nobody else creates a namespace with the mark" || fail "eve created a namespace with the mark"
+kubectl --as=an-administrator --as-group=system:masters label ns policy-probe example.com/access=none >/dev/null && pass "an administrator (system:masters) can set the mark" || fail "the administrator cannot set the mark"
 kubectl label ns policy-probe example.com/access- >/dev/null
 ul self-probe mario.rossi Deactivated > "$W/self-deactivated.yaml"
 ul self-probe mario.rossi Active > "$W/self-active.yaml"

@@ -50,7 +50,8 @@ userLifecycle:
     value: none
     # The annotation the controller changes on a namespace when a binding came back, so that the policies look at it again.
     triggerAnnotation: identity.krateo.io/access-rechecked-at
-    # Besides the controller, these may write the mark (admissionPolicy). A cluster-admin who must remove one by hand is in system:masters.
+    # Besides the controller, these may write the mark (admissionPolicy). Name the group your administrators really have: being cluster-admin is
+    # not enough. On a kubeadm cluster of Kubernetes 1.29 or later admin.conf is in kubeadm:cluster-admins, not in system:masters.
     administrators:
       users: []
       groups:
