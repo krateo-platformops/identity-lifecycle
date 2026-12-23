@@ -8,7 +8,9 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -36,6 +38,11 @@ func (e *StatusError) Error() string {
 // KeycloakSource is a Source on Keycloak's admin API, for one realm, with the realm's own client.
 type KeycloakSource struct {
 	KC *idp.Keycloak
+	// SecretFile, when set, is read again each time a new token is asked for (every tokenLife): a secret that was
+	// changed in the provider and in the file takes effect without restarting the reader. Opts are the settings the
+	// client is rebuilt with.
+	SecretFile string
+	Opts       idp.KeycloakOpts
 
 	mu    sync.Mutex
 	tok   string
@@ -50,12 +57,38 @@ func (s *KeycloakSource) token(ctx context.Context, fresh bool) (string, error) 
 	if !fresh && s.tok != "" && time.Since(s.tokAt) < tokenLife {
 		return s.tok, nil
 	}
+	s.refreshSecret()
 	t, err := s.KC.Token(ctx)
 	if err != nil {
 		return "", err
 	}
 	s.tok, s.tokAt = t, time.Now()
 	return t, nil
+}
+
+// refreshSecret rebuilds the client when the secret file now holds another secret. A file that cannot be read, or is
+// empty, leaves the client as it is. The caller holds s.mu.
+func (s *KeycloakSource) refreshSecret() {
+	if s.SecretFile == "" {
+		return
+	}
+	raw, err := os.ReadFile(s.SecretFile)
+	if err != nil {
+		return
+	}
+	sec := strings.TrimSpace(string(raw))
+	if sec == "" || sec == s.Opts.ClientSecret {
+		return
+	}
+	s.Opts.ClientSecret = sec
+	s.KC = idp.NewKeycloak(s.Opts)
+}
+
+// client is the current client of the provider.
+func (s *KeycloakSource) client() *idp.Keycloak {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.KC
 }
 
 // get reads one resource of the realm's admin API. A 404 is ErrNotFound; any other status that is not 200 is a
@@ -66,13 +99,13 @@ func (s *KeycloakSource) get(ctx context.Context, rel string, out any) error {
 		if err != nil {
 			return err
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.KC.AdminURL()+rel, nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.client().AdminURL()+rel, nil)
 		if err != nil {
 			return err
 		}
 		req.Header.Set("Authorization", "Bearer "+tok)
 		req.Header.Set("Accept", "application/json")
-		res, err := s.KC.HTTPClient().Do(req)
+		res, err := s.client().HTTPClient().Do(req)
 		if err != nil {
 			return err
 		}

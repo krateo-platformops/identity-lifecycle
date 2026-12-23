@@ -572,3 +572,31 @@ func TestALongPassShowsSignsOfLifeAfterEveryPageAndEveryBatch(t *testing.T) {
 		t.Fatalf("%d beats for %d batches", beats, batches)
 	}
 }
+
+func TestABurstBeyondThePositionShortensTheWindowAndNothingIsWrittenTwiceAfterARestart(t *testing.T) {
+	h := newHarness(t, func(s *Settings) { s.MaxIDs = 5; s.BatchSize = 100; s.PageSize = 100 })
+	for i := 0; i < 20; i++ {
+		h.src.add(ev(i, time.Duration(i)*time.Second))
+	}
+	mustPass(t, h.r)
+	pos, _ := h.store.Get("example")
+	if len(pos.IDs) != 5 || pos.From == 0 {
+		t.Fatalf("the window was not shortened: ids %d, from %d", len(pos.IDs), pos.From)
+	}
+	if !strings.Contains(h.logs.String(), "window is shortened") {
+		t.Fatal("shortening the window is not logged")
+	}
+	// A restart with a sink that remembers nothing: the shortened window must be enough to write nothing twice.
+	h.sink = &fakeSink{}
+	r2 := h.reader("example", h.r.Set)
+	mustPass(t, r2)
+	if got := h.sink.ids("example"); len(got) != 0 {
+		t.Fatalf("written again after a restart: %v", got)
+	}
+	// And a new event after the burst is still written.
+	h.src.add(ev(99, 30*time.Second))
+	mustPass(t, r2)
+	if got := h.sink.ids("example"); fmt.Sprint(got) != "[e00099]" {
+		t.Fatalf("got %v", got)
+	}
+}

@@ -15,6 +15,7 @@ type Metrics struct {
 	flushFailures  *prometheus.CounterVec
 	sourceFailures *prometheus.CounterVec
 	futureWaiting  *prometheus.CounterVec
+	windowShort    *prometheus.CounterVec
 }
 
 // NewMetrics registers the counters on reg.
@@ -30,8 +31,9 @@ func NewMetrics(reg prometheus.Registerer) (*Metrics, error) {
 		flushFailures:  vec("flush_failures_total", "Batches the collector did not accept (tried again), by realm.", "realm"),
 		sourceFailures: vec("source_failures_total", "Reads of the provider that failed (tried again), by realm.", "realm"),
 		futureWaiting:  vec("future_time_total", "Events held back because their time is ahead of this clock, by realm.", "realm"),
+		windowShort:    vec("window_shortened_total", "Times the overlap window was shortened because it held more events than the position keeps, by realm.", "realm"),
 	}
-	for _, c := range []prometheus.Collector{m.written, m.omitted, m.skipped, m.refused, m.flushFailures, m.sourceFailures, m.futureWaiting} {
+	for _, c := range []prometheus.Collector{m.windowShort, m.written, m.omitted, m.skipped, m.refused, m.flushFailures, m.sourceFailures, m.futureWaiting} {
 		if err := reg.Register(c); err != nil {
 			return nil, err
 		}
@@ -109,6 +111,13 @@ func (m *Metrics) SourceFailure(realm string) {
 func (m *Metrics) FutureWaiting(realm string) {
 	if m != nil {
 		add(m.futureWaiting, 1, realm)
+	}
+}
+
+// WindowShortened counts a position whose overlap window was cut short.
+func (m *Metrics) WindowShortened(realm string) {
+	if m != nil {
+		add(m.windowShort, 1, realm)
 	}
 }
 

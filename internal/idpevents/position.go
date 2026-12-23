@@ -26,6 +26,9 @@ type Position struct {
 	Version int    `json:"v"`
 	Time    int64  `json:"t"`
 	IDs     []Seen `json:"ids"`
+	// From, when above zero, is the earliest time a pass may start at: the window was shortened because it held more
+	// events than the position can keep, so the pass does not start before the oldest id that was kept.
+	From int64 `json:"f,omitempty"`
 }
 
 const positionVersion = 1

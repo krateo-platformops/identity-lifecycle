@@ -136,7 +136,7 @@ func (r *RealmReader) Pass(ctx context.Context) (bool, error) {
 			cursor = now.Add(-r.Set.MaxAge).UnixMilli()
 		}
 	} else {
-		cursor = max(0, pos.Time-r.Set.Overlap.Milliseconds())
+		cursor = max(0, pos.Time-r.Set.Overlap.Milliseconds(), pos.From)
 		for _, s := range pos.IDs {
 			committed[s.ID] = s.Time
 		}
@@ -282,15 +282,24 @@ func (r *RealmReader) commit(ctx context.Context, mapper *Mapper, pos *Position,
 			}
 			ids = append(ids, Seen{ID: id, Time: t})
 		}
-		dropped := map[string]bool{}
 		if len(ids) > r.Set.MaxIDs {
+			// More events in the window than the position can keep. Never drop ids and go on reading from the old start:
+			// that would write them twice after a restart. Shorten the window instead: it starts after the newest id that
+			// does not fit (whole milliseconds, and never after the position's own time), and a pass starts there.
 			sort.Slice(ids, func(i, j int) bool { return ids[i].Time > ids[j].Time })
-			for _, s := range ids[r.Set.MaxIDs:] {
-				delete(committed, s.ID)
-				dropped[s.ID] = true
+			from := min(ids[r.Set.MaxIDs].Time+1, pos.Time)
+			kept := ids[:0]
+			for _, s := range ids {
+				if s.Time >= from {
+					kept = append(kept, s)
+				} else {
+					delete(committed, s.ID)
+				}
 			}
-			ids = ids[:r.Set.MaxIDs]
-			r.logger().Warn("The overlap window holds more events than the position can keep: the oldest ids are dropped", "realm", r.Realm, "kept", r.Set.MaxIDs)
+			ids = kept
+			pos.From = max(pos.From, from)
+			r.Metrics.WindowShortened(r.Realm)
+			r.logger().Warn("The overlap window holds more events than the position can keep: the window is shortened", "realm", r.Realm, "kept", len(ids), "limit", r.Set.MaxIDs)
 		}
 		sort.Slice(ids, func(i, j int) bool {
 			if ids[i].Time != ids[j].Time {
@@ -307,12 +316,9 @@ func (r *RealmReader) commit(ctx context.Context, mapper *Mapper, pos *Position,
 		}
 		r.posTime.Store(pos.Time)
 		// The stored position now protects these events (the ones in its window by their ids, the older ones by being
-		// before where the next pass starts), so the sink need not remember them. An id the position could not keep
-		// stays remembered: that is what stops it being written twice.
+		// before where the next pass starts), so the sink need not remember them.
 		for _, id := range queued {
-			if !dropped[id] {
-				r.Sink.Forget(r.Realm, id)
-			}
+			r.Sink.Forget(r.Realm, id)
 		}
 		r.Metrics.Written(r.Realm, len(queued))
 	}

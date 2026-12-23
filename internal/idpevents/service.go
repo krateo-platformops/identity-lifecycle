@@ -181,8 +181,9 @@ func Main(_ []string, build string) int {
 			logger.Error("Cannot read a realm's client secret file", "realm", rc.Realm)
 			return 1
 		}
-		kc := idp.NewKeycloak(idp.KeycloakOpts{BaseURL: rc.URL, Realm: rc.Realm, ClientID: rc.ClientID, ClientSecret: strings.TrimSpace(string(secret)), Insecure: rc.Insecure})
-		r := NewRealmReader(rc.Realm, &KeycloakSource{KC: kc}, sink, store, cfg.Settings, logger, metrics)
+		kcOpts := idp.KeycloakOpts{BaseURL: rc.URL, Realm: rc.Realm, ClientID: rc.ClientID, ClientSecret: strings.TrimSpace(string(secret)), Insecure: rc.Insecure}
+		kc := idp.NewKeycloak(kcOpts)
+		r := NewRealmReader(rc.Realm, &KeycloakSource{KC: kc, SecretFile: rc.SecretFile, Opts: kcOpts}, sink, store, cfg.Settings, logger, metrics)
 		if err := metrics.RegisterRealm(reg, r, cfg.Settings.BehindAfter); err != nil {
 			logger.Error("Cannot register the metrics of a realm", "realm", rc.Realm, "error", err.Error())
 			return 1

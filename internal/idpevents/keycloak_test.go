@@ -23,6 +23,7 @@ type fakeKeycloak struct {
 	events   []byte
 	requests []string // "METHOD path?query" of every admin call
 	auths    []string
+	secrets  []string // the client secret of every token request
 }
 
 func (f *fakeKeycloak) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -30,6 +31,8 @@ func (f *fakeKeycloak) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer f.mu.Unlock()
 	if strings.HasSuffix(r.URL.Path, "/protocol/openid-connect/token") {
 		f.tokens++
+		_ = r.ParseForm()
+		f.secrets = append(f.secrets, r.PostForm.Get("client_secret"))
 		_ = json.NewEncoder(w).Encode(map[string]string{"access_token": "token-" + string(rune('0'+f.tokens))})
 		return
 	}
@@ -133,5 +136,33 @@ func TestAnExpiredTokenIsReplacedOnceAndAnythingElseIsAnErrorNamingTheRoles(t *t
 	f.events = nil // the path now answers an empty body: not JSON
 	if _, err := src.UserEvents(context.Background(), 0, 10); err == nil {
 		t.Fatal("an empty answer is not a list of events")
+	}
+}
+
+func TestAChangedSecretFileIsReadAgainWhenTheNextTokenIsAsked(t *testing.T) {
+	f := &fakeKeycloak{events: []byte("[]")}
+	src := newKeycloakSource(t, f)
+	file := t.TempDir() + "/client-secret"
+	if err := os.WriteFile(file, []byte("first-secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	src.SecretFile = file
+	src.Opts = idp.KeycloakOpts{BaseURL: src.KC.AdminURL()[:strings.Index(src.KC.AdminURL(), "/admin")], Realm: "example", ClientID: "reader", ClientSecret: "not-a-real-secret"}
+	if _, err := src.UserEvents(context.Background(), 0, 10); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte("second-secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	src.mu.Lock()
+	src.tokAt = src.tokAt.Add(-2 * tokenLife) // the token is old: a new one is asked for
+	src.mu.Unlock()
+	if _, err := src.UserEvents(context.Background(), 0, 10); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.secrets) != 2 || f.secrets[0] != "first-secret" || f.secrets[1] != "second-secret" {
+		t.Fatalf("secrets used: %v", f.secrets)
 	}
 }

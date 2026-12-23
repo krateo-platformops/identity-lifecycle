@@ -5,6 +5,9 @@ one as an audit record with the event's own time. Every sign-in to every applica
 audit trail, the failed ones too, and so can the other things a person does to their own account: a changed password,
 a removed credential, a reset asked for, an address verified, a profile changed.
 
+**Changes made by administrators in the identity provider are NOT in these records in this version** (the provider's admin events are not
+read). The absence of such a change from the audit trail does not mean that nothing was changed.
+
 It is off by default (`eventsReader.enabled`), has a Deployment of its own with a ServiceAccount of its own, and shares nothing
 with the controller. Everything is set through the values `eventsReader.*`.
 
@@ -23,6 +26,12 @@ with the controller. Everything is set through the values `eventsReader.*`.
 - A provider or a collector that is away: nothing is skipped. The reader tries again from its stored position, with a back-off
   from 2 seconds to 5 minutes. Its probes do not fail for waiting; only a loop that holds the lease and has not moved for a
   quarter of an hour is restarted.
+- The client secret is read from its file again each time a new token is asked for (every 30 seconds at most), so a secret that was changed
+  in the provider and in the Secret takes effect without restarting the reader (the Secret's volume follows the Secret within the kubelet's
+  sync time, a minute or so).
+- The position never goes past the reader's own clock. An event dated ahead of that clock is held back, and given up after an hour (counted,
+  logged by id and type); its id stays in the position so that it is not tried again, but the position does not move into the future.
+  On a first start with nothing stored the position is where the reading started, never the clock's "now".
 - One reader runs at a time: the Deployment has one replica with the `Recreate` strategy, and a Lease (`eventsReader.leaseName`) keeps
   a second copy from reading if one ever starts. A reader that loses the lease stops.
 
@@ -98,7 +107,11 @@ otherwise read everything again and write every record a second time.
   count **distinct** event ids per realm; nothing in the trail depends on a record being unique.
 - **An event the provider stores later than `overlap` after its own time is not found.** The window is 5 minutes by default.
 - **A provider that stores more than about ten thousand events in the overlap window** (shared between the realms) cannot have all their ids
-  kept; the oldest ids are dropped from the position and the reader logs it. Events of that window can then be written again after a restart.
+  kept (a ConfigMap holds 1 MiB; ten thousand ids take about 650 KB). The reader then **shortens the window** instead of dropping ids: it
+  keeps the newest ids that fit (whole milliseconds), stores the earliest time a pass may start at, counts it
+  (`identity_provider_events_window_shortened_total`) and logs it. Nothing is written twice for that; what is given up is only that an
+  event stored late with a time before the shortened window is not found. A burst of 20,000 failed sign-ins in five minutes is handled
+  this way.
 - An event whose time is ahead of the reader's clock by more than 5 minutes is not written (the audit library refuses it). The reader
   holds it, and everything after it, back and tries again on each pass; after an hour it gives that event up (counted and logged) and goes on.
 - Admin events (what administrators change) are not read yet.
