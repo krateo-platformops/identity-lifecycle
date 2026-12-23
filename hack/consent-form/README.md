@@ -46,6 +46,18 @@ what `GET /request-access/api/v1/config` now offers.
 Go back to 1 between the cases. The answers' sentences are `the consent text has changed, please read it
 again` and `this consent is not offered`; the form shows its own wording for each code.
 
+## The three cases as a script
+
+`hack/consent-form/cases.sh` (with `CONSENT_FORM_DIR` and `KUBECONFIG` set) switches through the three cases and sends
+the requests with curl: it expects 202 for a normal request in both languages, 409 `ConsentTextChanged` on
+`processingConsentVersion` for the text that was open when the new version became current (and 202 with the new id), and
+409 `ConsentNotOffered` on `consentNewsletter` once the newsletter is gone (and 202 without it). It prints PASS or FAIL
+lines and leaves its example submissions behind.
+
+With `CONSENT_FORM_HOLD_AT=start` and without `CONSENT_FORM_HOLD_EXIT=1`, the e2e goes on with all its rows after the
+hold ends (`touch <dir>/stop`), after putting the installation back to the values it was installed with (consent off).
+With `CONSENT_FORM_HOLD_EXIT=1` it ends there.
+
 ## Request limit
 
 The chart's default is 10 requests a minute and a burst of 5 per client address, and every browser behind

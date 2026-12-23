@@ -809,17 +809,25 @@ expect "$(sar delete widgets.templates.krateo.io tabs e2e-admin admins)" no "a d
 fi
 
 # CONSENT_FORM_HOLD=<empty directory>: keep this installation for the form's run (hack/consent-form/README.md).
-# At the end of the run by default; CONSENT_FORM_HOLD_AT=start holds right after the installation and ends the run
-# when the hold ends (the rows are not run).
+# At the end of the run by default; CONSENT_FORM_HOLD_AT=start holds right after the installation. When that hold ends
+# the run goes on with all its rows (the installation is first put back to the values it was installed with, consent
+# OFF), or ends there with CONSENT_FORM_HOLD_EXIT=1.
 hold_for_form() {
   mkdir -p "$CONSENT_FORM_HOLD" && cp -R "$W/identity-lifecycle" "$W/values.yaml" "$W/helm" "$CONSENT_FORM_HOLD/"
   echo "HELD  the installation is kept for the form run: export CONSENT_FORM_DIR=$CONSENT_FORM_HOLD and use hack/consent-form/switch.sh 1|2|3; the intake is at http://localhost:18090; touch $CONSENT_FORM_HOLD/stop to end"
   while [ ! -e "$CONSENT_FORM_HOLD/stop" ]; do sleep 5; done
+  [ "${CONSENT_FORM_HOLD_AT:-}" = start ] && [ -z "${CONSENT_FORM_HOLD_EXIT:-}" ] || return 0
+  # Back to the installation the rows expect (consent off), then on with them.
+  helm upgrade il "$W/identity-lifecycle" -n krateo-system -f "$W/values.yaml" --wait --timeout 5m > "$W/hold-back.log" 2>&1 \
+    && pass "the held installation is back to its install values" || { fail "helm upgrade back from the form run"; cat "$W/hold-back.log"; exit 1; }
+  for d in identity-lifecycle-controller identity-lifecycle-intake; do kubectl -n krateo-system rollout status "deploy/$d" --timeout=180s >/dev/null 2>&1; done
+  waitFor 60 curl -sf -o /dev/null http://localhost:18090/healthz || { fail "the intake does not answer after the form run"; exit 1; }
+  kubectl -n "$NS" delete accessrequestsubmission --all --wait=false >/dev/null 2>&1 || true
 }
 pf krateo-system svc/identity-lifecycle-intake 18090 80
 IN=http://localhost:18090/request-access/api/v1/requests
 waitFor 30 curl -sf -o /dev/null http://localhost:18090/healthz || { fail "intake port-forward"; exit 1; }
-[ -z "${CONSENT_FORM_HOLD:-}" ] || [ "${CONSENT_FORM_HOLD_AT:-}" != start ] || { hold_for_form; exit 0; }
+[ -z "${CONSENT_FORM_HOLD:-}" ] || [ "${CONSENT_FORM_HOLD_AT:-}" != start ] || { hold_for_form; [ -z "${CONSENT_FORM_HOLD_EXIT:-}" ] || exit 0; }
 CTRL_POD=$(kubectl -n krateo-system get pod -l app.kubernetes.io/name=identity-lifecycle -o jsonpath='{.items[0].metadata.name}')
 pf krateo-system "pod/$CTRL_POD" 18081 8080
 body() { # body <email> [website]: the form, which carries no username
@@ -2166,7 +2174,7 @@ CONSENT_VALUES=(-f "$W/values.yaml")
 . "$ROOT/hack/e2e-consent.sh"
 
 
-[ -z "${CONSENT_FORM_HOLD:-}" ] || hold_for_form
+[ -z "${CONSENT_FORM_HOLD:-}" ] || [ "${CONSENT_FORM_HOLD_AT:-}" = start ] || hold_for_form
 
 echo
 kubectl -n $NS get accessrequests -o wide
