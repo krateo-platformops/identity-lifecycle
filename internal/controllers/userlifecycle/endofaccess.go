@@ -150,35 +150,61 @@ type passCounter struct {
 	mu      sync.Mutex
 	n       map[types.UID]int
 	refused map[types.UID]map[string]bool
-	failed  map[string]string // the kind of the last failure that was recorded in the audit trail, per UserLifecycle, action and object
+	failed  map[types.UID]map[string]string // per UserLifecycle: action and object -> the kind of the last failure recorded in the audit trail
 }
 
 // sameFailure says whether a failure of this kind is the one that was recorded last for the key; if it is not, it is noted as the one
 // recorded now. An unchanged refusal is recorded once, not on every try. Memory only: after a restart one record is written again.
-func (c *passCounter) sameFailure(key, kind string) bool {
+func (c *passCounter) sameFailure(uid types.UID, key, kind string) bool {
 	if c == nil {
 		return false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.failed[key] == kind {
+	if last, ok := c.failed[uid][key]; ok && last == kind {
 		return true
 	}
 	if c.failed == nil {
-		c.failed = map[string]string{}
+		c.failed = map[types.UID]map[string]string{}
 	}
-	c.failed[key] = kind
+	if c.failed[uid] == nil {
+		c.failed[uid] = map[string]string{}
+	}
+	c.failed[uid][key] = kind
 	return false
 }
 
 // clearFailure: the write worked, or the object is gone: the next failure for the key is recorded again.
-func (c *passCounter) clearFailure(key string) {
+func (c *passCounter) clearFailure(uid types.UID, key string) {
 	if c == nil {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	delete(c.failed, key)
+	delete(c.failed[uid], key)
+	if len(c.failed[uid]) == 0 {
+		delete(c.failed, uid)
+	}
+}
+
+// keepFailed forgets the refusals of deletions of objects that are not listed any more, so that the set cannot grow: only the keys of
+// the actions given are looked at.
+func (c *passCounter) keepFailed(uid types.UID, actions []string, there map[string]bool) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for key := range c.failed[uid] {
+		for _, a := range actions {
+			if object, ok := strings.CutPrefix(key, a+"/"); ok && !there[object] {
+				delete(c.failed[uid], key)
+			}
+		}
+	}
+	if len(c.failed[uid]) == 0 {
+		delete(c.failed, uid)
+	}
 }
 
 // refuse notes a grant whose deletion failed.
@@ -223,7 +249,9 @@ func (c *passCounter) keepRefused(uid types.UID, there []grantRef) {
 	}
 }
 
-// forget drops everything about the person.
+// forget drops what belonged to the leaving of the person: the counts, the refused grants and the refusals that were recorded. The
+// refusal of taking the mark off stays while it lasts, as the mark is taken off in the passes of an Active person: one record, not one
+// per pass.
 func (c *passCounter) forget(uid types.UID) {
 	if c == nil {
 		return
@@ -232,6 +260,26 @@ func (c *passCounter) forget(uid types.UID) {
 	defer c.mu.Unlock()
 	delete(c.n, uid)
 	delete(c.refused, uid)
+	for key := range c.failed[uid] {
+		if !strings.HasPrefix(key, auditActionMarkRemove+"/") {
+			delete(c.failed[uid], key)
+		}
+	}
+	if len(c.failed[uid]) == 0 {
+		delete(c.failed, uid)
+	}
+}
+
+// drop drops everything about the person, the refusal of taking the mark off included (the object is gone).
+func (c *passCounter) drop(uid types.UID) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.n, uid)
+	delete(c.refused, uid)
+	delete(c.failed, uid)
 }
 
 func (c *passCounter) add(uid types.UID) int {
@@ -756,6 +804,11 @@ func (e *external) observeEnd(ctx context.Context, cr *userlifecyclev1alpha1.Use
 		e.back.reset(cr.UID) // "in a row" is in a row
 	}
 	e.back.keepRefused(cr.UID, deletable)
+	thereNow := map[string]bool{}
+	for _, g := range deletable {
+		thereNow[g.uid] = true
+	}
+	e.back.keepFailed(cr.UID, []string{auditActionRevokeBinding, auditActionRevokeIdentity}, thereNow)
 
 	// The second look: not before the look time after the last change. After a restart nothing is remembered; a condition that was
 	// Working then says there was a change, and the time is taken from now.

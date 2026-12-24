@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/krateo-platformops/audit"
+	userlifecyclev1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/userlifecycle/v1alpha1"
 	at "github.com/krateo-platformops/identity-lifecycle/internal/auditing/auditingtest"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
 	rbacv1 "k8s.io/api/rbac/v1"
@@ -120,4 +121,79 @@ func TestARefusedClientRevocationIsRecordedOnce(t *testing.T) {
 	if n := failures(f, auditActionRevokeClient); n != 3 {
 		t.Fatalf("%d records after another status, want 3", n)
 	}
+}
+
+// The person leaves, a refusal is recorded once, the person comes back (an Active pass forgets what belonged to the leaving) and leaves
+// again: the same refusal is a new event and is recorded again.
+func TestTheSameRefusalIsRecordedAgainWhenThePersonLeavesAgain(t *testing.T) {
+	cr := deactivated()
+	f := newAuditFixture(t, nil, sent(), nil)
+	f.e.back = &passCounter{}
+	ctx := context.Background()
+	ref := objectRef{group: rbacv1.GroupName, version: "v1", resource: "rolebindings", kind: "RoleBinding", namespace: "tenant-b", name: "a", uid: "uid-a"}
+	f.e.emitDelete(ctx, cr, auditActionRevokeBinding, ref, forbidden("a"))
+	f.e.emitDelete(ctx, cr, auditActionRevokeBinding, ref, forbidden("a"))
+	if n := failures(f, auditActionRevokeBinding); n != 1 {
+		t.Fatalf("%d records, want 1", n)
+	}
+	f.e.back.forget(cr.UID) // an Active pass
+	f.e.emitDelete(ctx, cr, auditActionRevokeBinding, ref, forbidden("a"))
+	f.e.emitDelete(ctx, cr, auditActionRevokeBinding, ref, forbidden("a"))
+	if n := failures(f, auditActionRevokeBinding); n != 2 {
+		t.Fatalf("%d records after the person left again, want 2", n)
+	}
+	f.e.back.drop(cr.UID)
+	if len(f.e.back.failed) != 0 {
+		t.Fatalf("the memory holds %v for a person that is gone", f.e.back.failed)
+	}
+}
+
+// The refusal of grants of a person that are not listed any more goes away, and the refusal of taking the mark off stays while it lasts.
+func TestRefusalsOfObjectsThatAreGoneGoAwayAndTheMarkRemovalStays(t *testing.T) {
+	c := &passCounter{}
+	c.sameFailure("u", failureKey(auditActionRevokeBinding, "uid-a"), "403/Forbidden")
+	c.sameFailure("u", failureKey(auditActionRevokeBinding, "uid-b"), "403/Forbidden")
+	c.sameFailure("u", failureKey(auditActionMarkRemove, "namespace/n"), "403/Forbidden")
+	c.keepFailed("u", []string{auditActionRevokeBinding, auditActionRevokeIdentity}, map[string]bool{"uid-b": true})
+	if len(c.failed["u"]) != 2 {
+		t.Fatalf("kept %v, want uid-b and the mark removal", c.failed["u"])
+	}
+	c.forget("u")
+	if len(c.failed["u"]) != 1 || !c.sameFailure("u", failureKey(auditActionMarkRemove, "namespace/n"), "403/Forbidden") {
+		t.Fatalf("after an Active pass the memory holds %v, want only the mark removal", c.failed["u"])
+	}
+	c.drop("u")
+	if len(c.failed) != 0 {
+		t.Fatalf("%v is left after the object is gone", c.failed)
+	}
+}
+
+// Whole passes: the mark of a namespace that is refused at every pass of the leaving is recorded once; after the person came back and left
+// again it is recorded once more; and the removal of the mark that is refused at every Active pass is recorded once.
+func TestAMarkThatIsRefusedAtEveryPassIsRecordedOnce(t *testing.T) {
+	t.Run("setting it while leaving, and leaving again", func(t *testing.T) {
+		x := newEndFx(t, fullEnd())
+		x.failPatch = true
+		x.passes(t, 3)
+		if n := len(at.Pick(x.records(), auditActionMarkSet, "patch", audit.OutcomeFailure)); n != 1 {
+			t.Fatalf("%d failure records after three passes, want 1", n)
+		}
+		x.setState(t, userlifecyclev1alpha1.StateActive)
+		x.passes(t, 2)
+		x.setState(t, userlifecyclev1alpha1.StateDeactivated)
+		x.passes(t, 3)
+		if n := len(at.Pick(x.records(), auditActionMarkSet, "patch", audit.OutcomeFailure)); n != 2 {
+			t.Fatalf("%d failure records after the person left again, want 2", n)
+		}
+	})
+	t.Run("taking it off while Active", func(t *testing.T) {
+		x := newEndFx(t, fullEnd())
+		x.passes(t, 3)
+		x.setState(t, userlifecyclev1alpha1.StateActive)
+		x.failPatch = true
+		x.passes(t, 3)
+		if n := len(at.Pick(x.records(), auditActionMarkRemove, "patch", audit.OutcomeFailure)); n != 1 {
+			t.Fatalf("%d failure records for a removal refused at three passes, want 1", n)
+		}
+	})
 }

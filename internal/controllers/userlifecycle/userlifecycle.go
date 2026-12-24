@@ -554,7 +554,7 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 	// written or counted.
 	if meta.WasDeleted(cr) {
 		e.answers.forget(cr.UID)
-		e.back.forget(cr.UID)
+		e.back.drop(cr.UID)
 		e.log.Info("UserLifecycle removed, downstream grants left untouched", "username", cr.Spec.Username)
 		e.rec.Event(cr, plumbingevent.Normal(reasonLifecycleRemoved, actionDeactivateUser,
 			fmt.Sprintf("lifecycle tracking removed for user %q, downstream grants left untouched", cr.Spec.Username)))

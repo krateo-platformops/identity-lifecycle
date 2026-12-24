@@ -95,33 +95,33 @@ func (e *external) preview(ctx context.Context, namespace string) audit.Preview 
 }
 
 // failureKey names what a refusal is remembered for: the UserLifecycle, the action and the object.
-func failureKey(cr *userlifecyclev1alpha1.UserLifecycle, action, object string) string {
-	return string(cr.UID) + "/" + action + "/" + object
+func failureKey(action, object string) string {
+	return action + "/" + object
 }
 
 // forgetFailure: the object is gone (or the write worked): its next refusal is recorded again.
 func (e *external) forgetFailure(cr *userlifecyclev1alpha1.UserLifecycle, action, object string) {
-	e.back.clearFailure(failureKey(cr, action, object))
+	e.back.clearFailure(cr.UID, failureKey(action, object))
 }
 
 // repeatedKube says whether a failed write to the apiserver is a refusal of the kind that was recorded last for this object: the status
 // and the reason are compared, never the text (it can hold values that change at every try). A write that worked clears it.
 func (e *external) repeatedKube(cr *userlifecyclev1alpha1.UserLifecycle, action, object string, err error) bool {
-	key := failureKey(cr, action, object)
+	key := failureKey(action, object)
 	if err == nil {
-		e.back.clearFailure(key)
+		e.back.clearFailure(cr.UID, key)
 		return false
 	}
-	return e.back.sameFailure(key, fmt.Sprintf("%d/%s", auditing.StatusCode(err), apierrors.ReasonForError(err)))
+	return e.back.sameFailure(cr.UID, key, fmt.Sprintf("%d/%s", auditing.StatusCode(err), apierrors.ReasonForError(err)))
 }
 
 // emitIdPOnce is emitIdP for a write about one object (a client) that is tried again at every pass: a refusal of the kind that was recorded
 // last (the status the provider answered) is not recorded again.
 func (e *external) emitIdPOnce(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, action, verb, object string, w idp.Write, err error) {
-	key := failureKey(cr, action, object)
+	key := failureKey(action, object)
 	if err == nil {
-		e.back.clearFailure(key)
-	} else if e.back.sameFailure(key, fmt.Sprintf("%d", w.Status)) {
+		e.back.clearFailure(cr.UID, key)
+	} else if e.back.sameFailure(cr.UID, key, fmt.Sprintf("%d", w.Status)) {
 		return
 	}
 	e.emitIdP(ctx, cr, action, verb, w, err)
