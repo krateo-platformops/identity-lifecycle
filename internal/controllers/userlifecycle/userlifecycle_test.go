@@ -83,7 +83,8 @@ func newFixture(t *testing.T, gw idp.Gateway) *external {
 	}
 
 	kube := fake.NewClientBuilder().
-		WithScheme(scheme).
+		WithScheme(withUL(scheme)).
+		WithStatusSubresource(&userlifecyclev1alpha1.UserLifecycle{}).
 		WithObjects(rbBySubject, rbByLabel, rbOtherUser, crb).
 		Build()
 
