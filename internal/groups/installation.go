@@ -14,6 +14,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	rbacv1 "k8s.io/api/rbac/v1"
@@ -149,6 +150,7 @@ func sortedObjects(in []Object) []Object {
 type MembershipObject struct {
 	Namespace string
 	Name      string
+	UID       types.UID
 }
 
 // Installation is what the service reads from the cluster, and the one thing it ends there.
@@ -161,7 +163,8 @@ type Installation interface {
 	// Memberships lists the GroupMemberships of the person in the group that the installation does NOT own
 	// (no Helm ownership): the ones an access request made, which end with the person's removal.
 	Memberships(ctx context.Context, group, username string) ([]MembershipObject, error)
-	// End deletes one such GroupMembership. One already gone is not an error.
+	// End deletes one such GroupMembership, the object that was listed. One already gone is not an error; another one
+	// made under its name since is a conflict, and stays.
 	End(ctx context.Context, m MembershipObject) error
 }
 
@@ -391,7 +394,7 @@ func (c *Cluster) Memberships(ctx context.Context, group, username string) ([]Me
 	for i := range gms.Items {
 		g := &gms.Items[i]
 		if c.mineGM(g) && gmGroupIs(g, group) && declaresName(g, username) && !helmOwned(g) {
-			out = append(out, MembershipObject{Namespace: g.Namespace, Name: g.Name})
+			out = append(out, MembershipObject{Namespace: g.Namespace, Name: g.Name, UID: g.UID})
 		}
 	}
 	return out, nil
@@ -401,7 +404,7 @@ func (c *Cluster) Memberships(ctx context.Context, group, username string) ([]Me
 func (c *Cluster) End(ctx context.Context, m MembershipObject) error {
 	gm := &groupmembershipv1alpha1.GroupMembership{}
 	gm.Namespace, gm.Name = m.Namespace, m.Name
-	if err := c.Client.Delete(ctx, gm); err != nil && !isNotFound(err) {
+	if err := c.Client.Delete(ctx, gm, client.Preconditions{UID: &m.UID}); err != nil && !isNotFound(err) {
 		return fmt.Errorf("cannot end GroupMembership %s/%s: %w", m.Namespace, m.Name, err)
 	}
 	return nil
