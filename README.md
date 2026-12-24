@@ -252,6 +252,11 @@ annotation `krateo.io/deletion-policy: orphan`, set only right before the delete
 > membership and the user in the group), so the KOG is the only writer of memberships to Keycloak. Its `membership.join` record is the
 > `GroupMembership`'s (see the audit table). It needs `groupMemberships.enabled` and `accessRequest.namespace` admitted by the KOG's
 > `admission.allowedNamespaces`; `accessRequest.group` is the group's **full path** (default `/tenants`), a bare name is refused.
+>
+> It names the request it was created for: annotation `access.krateo.io/access-request` (the name) and
+> `access.krateo.io/access-request-uid` (the UID: a request made again under the same name is another request). Both are written
+> once, when the membership is created; a membership that exists already is not patched. They are information, not a binding: a
+> reader that decides something by them reads the request and compares the UID, the username and the group first.
 
 > **Members of the join group are adopted.** A user joined before the join went through a `GroupMembership` was written to
 > Keycloak directly and has no object, so the leaver (below) could never remove the membership. While `accessRequest.enabled`
@@ -1459,9 +1464,9 @@ accessRequest:
         refreshInterval: 1h
 ```
 
-**Not covered.** The join GroupMembership keeps its annotation `access.krateo.io/access-request` and its name
-`<request>-join`, which carry the request's name (a hash of the email address): a pseudonymous identifier that stays with
-the membership for as long as it exists (the user account it belongs to still exists). Kubernetes Events name the username, not the requester.
+**Not covered.** The join GroupMembership keeps its annotations `access.krateo.io/access-request` and
+`access.krateo.io/access-request-uid` and its name `<request>-join`. They carry the request's name (a hash of the email
+address) and its UID: pseudonymous identifiers that stay with the membership for as long as it exists (the user account it belongs to still exists). Kubernetes Events name the username, not the requester.
 
 The controller's Role gains `delete` on `accessrequests` and `patch` on `accessrequests/status` **only when
 `afterDecision` is set**. The window is measured from `status.decidedAt`, the time the controller first acted on the
