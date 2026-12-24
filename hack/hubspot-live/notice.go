@@ -682,6 +682,7 @@ func (s *suite) scenarioNotice(ctx context.Context) {
 	n.names = n.propertyNames(ctx)
 	s.legalSetting(ctx)
 	n.runControls(ctx)
+	s.noticeWait = n.wait() // the section on people who were there before waits as long
 
 	// The legal basis property was read first (legalBasisDefinition): its options are HubSpot's own and each is tried afterwards.
 	options := s.legalOptions
@@ -806,7 +807,7 @@ func (s *suite) scenarioBasisKept(ctx context.Context) {
 			s.rep.info(sec, v.name, fmt.Sprintf("the form refused the submission: status %d %s | the basis cannot have changed", fst, errText(fb)))
 			continue
 		}
-		time.Sleep(noticeSettle)
+		time.Sleep(maxDur(noticeSettle, s.noticeWait))
 		after, gst := s.contactPropsOf(ctx, s.admin, id, "hs_legal_basis")
 		switch {
 		case gst != 200:
