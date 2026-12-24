@@ -213,6 +213,8 @@ if [ -n "${UPGRADE_FROM:-}" ]; then
   # A submission with a record, filed by hand (as the cluster administrator: the intake of $UPGRADE_FROM files none), to MEASURE what a
   # controller that does not know the field does with it.
   E_BACK="back@$CE"; SUBB=$(subname "$E_BACK")
+  # The request that holds a record and is Rejected, so that a decider may delete it on the old release (C8b below).
+  decide "$R_EN" Rejected >/dev/null 2>&1 && cpass "before the way back: the request that holds a record is Rejected" || cfail "the request with a record could not be rejected"
   helm upgrade il oci://ghcr.io/krateo-platformops/charts/identity-lifecycle --version "$UPGRADE_FROM" -n krateo-system \
     -f "$W/values-released.yaml" -f "$W/crm-off-released.yaml" --set image.repository=ghcr.io/krateo-platformops/identity-lifecycle \
     --set "image.tag=$UPGRADE_FROM@$UPGRADE_FROM_IMAGE_DIGEST" --wait --timeout 5m > "$W/consent-back.log" 2>&1 \
@@ -264,4 +266,64 @@ YAML
     cfail "no confirmation mail for the way-back submission"
   fi
   CONFIRM_SUBJECT="$CONFIRM_SUBJECT_C8_SAVED"
+
+  step "C8b. what $UPGRADE_FROM does with a request that holds a record (this tree's CRDs kept)"
+  # A controller whose Go type has no spec.consent writes a request back WITHOUT it: the removal of its finalizer is an update of the
+  # whole object, and the rule "only spec.decision may change" refuses that. Where the old release knows the field (or does not write the
+  # whole object) the request goes. Either way the answer is MEASURED and printed; what is asserted is the control and the roll forward.
+  T_C8B=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  kubectl -n $NS "${DEC[@]}" delete accessrequest "$R_EN" --wait=false >/dev/null 2>&1 \
+    && cpass "a decider's delete of the Rejected request that holds a record is accepted" || cfail "the delete of the request that holds a record was refused at once"
+  HUNG=0
+  if waitFor 60 sh -c "! kubectl -n $NS get accessrequest $R_EN >/dev/null 2>&1"; then
+    echo "      measured: $UPGRADE_FROM finished the deletion of a request that holds a record"
+  else
+    HUNG=1
+    cexpect "$([ -n "$(ar "$R_EN" '{.metadata.deletionTimestamp}')" ] && echo deleting)" deleting "the request that holds a record stays in deletion on $UPGRADE_FROM"
+    MSGL=$(kubectl -n krateo-system logs deploy/identity-lifecycle-controller --since-time="$T_C8B" 2>&1 | grep -m1 'only spec.decision may change' | cut -c1-500)
+    [ -n "$MSGL" ] && cpass "and the API server's reason is the rule: only spec.decision may change" || cfail "the request hangs, but the controller log has no such refusal"
+    echo "      measured: $UPGRADE_FROM's log: $MSGL"
+  fi
+  # Control: a request WITHOUT a record (the one $UPGRADE_FROM filed above) is deleted normally by the same release.
+  R_BK=$(arname "$E_BACK")
+  if [ -n "$(ar "$R_BK" '{.metadata.name}')" ]; then
+    decide "$R_BK" Rejected >/dev/null 2>&1 || cfail "control: the request without a record could not be rejected"
+    kubectl -n $NS "${DEC[@]}" delete accessrequest "$R_BK" --wait=false >/dev/null 2>&1 || cfail "control: the delete was refused"
+    waitFor 90 sh -c "! kubectl -n $NS get accessrequest $R_BK >/dev/null 2>&1" \
+      && cpass "control: a request without a record is deleted normally on $UPGRADE_FROM" || cfail "control: a request without a record did not go on $UPGRADE_FROM"
+  else
+    cfail "control: no request without a record to delete (the way-back mail row above failed)"
+  fi
+  # A second form from the address of a request that holds a record: once confirmed, the repeat notice updates the whole request.
+  # It goes through the old intake (its pod answers again: checked at the start of C8).
+  T_REP=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  REPEAT_UID=""
+  if [ "$(post "$(body "$E_C")")" = 202 ]; then
+    cpass "the old intake files a second form from the address of a request that holds a record"
+    for _ in $(seq 1 30); do [ "$(confmails "$E_C")" -ge 1 ] && break; sleep 2; done
+    link_parts "$E_C"
+    if [ -n "$LTOK" ]; then
+      ask confirmations "$LSUB" "$LTOK" crep >/dev/null
+      sleep 45
+      REPEAT_UID=$(kubectl -n $NS get accessrequestsubmission "$LSUB" -o jsonpath='{.metadata.uid}' 2>/dev/null)
+    else
+      cfail "no confirmation mail for the second form"
+    fi
+  else
+    cfail "the old intake did not accept the second form (HTTP $(cat "$W/resp" 2>/dev/null | cut -c1-200))"
+  fi
+  echo "      measured: 45 s after the confirmation the second submission is $([ -n "$REPEAT_UID" ] && echo STILL THERE || echo gone); refusals in the controller log since the form: $(kubectl -n krateo-system logs deploy/identity-lifecycle-controller --since-time="$T_REP" 2>&1 | grep -c 'only spec.decision may change')"
+  # Forward again to this tree (the feature off, as before the way back): everything that hung finishes by itself.
+  helm upgrade il "$W/identity-lifecycle" -n krateo-system "${CONSENT_VALUES[@]}" --wait --timeout 5m > "$W/consent-fwd.log" 2>&1 \
+    && cpass "helm upgrade il forward again to this tree" || { cfail "the roll forward"; cat "$W/consent-fwd.log"; }
+  for d in identity-lifecycle-controller identity-lifecycle-intake; do kubectl -n krateo-system rollout status deploy/$d --timeout=180s >/dev/null 2>&1; done
+  waitFor 60 curl -sf -o /dev/null http://localhost:18090/healthz || true
+  if [ "$HUNG" = 1 ]; then
+    waitFor 150 sh -c "! kubectl -n $NS get accessrequest $R_EN >/dev/null 2>&1" \
+      && cpass "after the roll forward the deletion that hung finishes by itself" || cfail "the deletion that hung did not finish after the roll forward"
+  fi
+  if [ -n "$REPEAT_UID" ]; then
+    waitFor 150 sh -c "[ \"\$(kubectl -n $NS get accessrequestsubmission $LSUB -o jsonpath='{.metadata.uid}' 2>/dev/null)\" != \"$REPEAT_UID\" ]" \
+      && cpass "after the roll forward the second submission that stayed finishes by itself" || cfail "the second submission that stayed was not finished after the roll forward"
+  fi
 fi
