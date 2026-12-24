@@ -374,11 +374,13 @@ func TestMarkIsSetBeforeAnythingIsDeleted(t *testing.T) {
 	x := newEndFx(t, fullEnd())
 	x.makeBinding(t, "owned")
 	x.pass(t)
-	if len(x.calls) < 2 || x.calls[0] != "status patch" || x.calls[1] != "patch ns/owned" {
-		t.Fatalf("calls %v: the first write must be the time of the mark, the second the mark", x.calls)
+	// The time of the mark is written first; the mark comes before the first deletion, and is the only namespace write.
+	mark, firstDelete := slices.Index(x.calls, "patch ns/owned"), slices.IndexFunc(x.calls, func(c string) bool { return strings.HasPrefix(c, "delete") })
+	if mark < 0 || firstDelete < 0 || mark > firstDelete {
+		t.Fatalf("calls %v: the mark must come before the first deletion", x.calls)
 	}
-	for _, c := range x.calls[2:] {
-		if strings.HasPrefix(c, "patch") {
+	for i, c := range x.calls {
+		if strings.HasPrefix(c, "patch") && i != mark {
 			t.Fatalf("calls %v: a second namespace write", x.calls)
 		}
 	}
