@@ -140,6 +140,11 @@ tests:
           value: ValidatingAdmissionPolicy
         template: templates/userlifecycle-policy.yaml
         documentIndex: 0
+      - equal:
+          path: spec.matchConstraints.resourceRules[0].resources
+          value: ["namespaces", "namespaces/status", "namespaces/finalize"]
+        template: templates/userlifecycle-policy.yaml
+        documentIndex: 0
       - matchRegex:
           path: spec.variables[?(@.name == "isController")].expression
           pattern: 'system:serviceaccount:krateo-system:identity-lifecycle-controller'

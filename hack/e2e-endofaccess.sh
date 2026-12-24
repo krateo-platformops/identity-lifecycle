@@ -336,6 +336,7 @@ kind: ClusterRole
 metadata: {name: probe-namespaces}
 rules:
   - {apiGroups: [""], resources: [namespaces], verbs: [get, patch, create]}
+  - {apiGroups: [""], resources: [namespaces/status, namespaces/finalize], verbs: [get, update, patch]}
   - {apiGroups: [identity.krateo.io], resources: [userlifecycles], verbs: [get, create, update, patch]}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -366,7 +367,20 @@ metadata: {name: policy-probe-2, labels: {example.com/access: none}}
 PROBE_END
 refused "the identity-lifecycle controller and the named administrators only" --as=eve apply -f "$W/probe-ns.yaml" && pass "nobody else creates a namespace with the mark" || fail "eve created a namespace with the mark"
 kubectl --as=an-administrator --as-group=system:masters label ns policy-probe example.com/access=none >/dev/null && pass "an administrator (system:masters) can set the mark" || fail "the administrator cannot set the mark"
-kubectl label ns policy-probe example.com/access- >/dev/null
+kubectl --as=an-administrator --as-group=system:masters label ns policy-probe example.com/access=none --overwrite >/dev/null
+# The labels of a namespace can be written through its subresources too: the mark is protected there as well.
+refused "the identity-lifecycle controller and the named administrators only" --as=eve patch ns policy-probe --subresource=status --type merge -p '{"metadata":{"labels":{"example.com/access":null}}}' \
+  && pass "nobody else takes the mark off through namespaces/status (eve may update it)" || fail "eve took the mark off through namespaces/status"
+kubectl get ns policy-probe -o json | jq 'del(.metadata.labels["example.com/access"])' > "$W/probe-finalize.json"
+refused "the identity-lifecycle controller and the named administrators only" --as=eve replace --raw /api/v1/namespaces/policy-probe/finalize -f "$W/probe-finalize.json" \
+  && pass "nobody else takes the mark off through namespaces/finalize (eve may update it)" || fail "eve took the mark off through namespaces/finalize"
+kubectl --as=an-administrator --as-group=system:masters patch ns policy-probe --subresource=status --type merge -p '{"metadata":{"labels":{"example.com/access":null}}}' >/dev/null \
+  && pass "an administrator takes the mark off through namespaces/status" || fail "the administrator cannot take the mark off through namespaces/status"
+expect "$(kubectl get ns policy-probe -o json | jq -r '.metadata.labels["example.com/access"] // "none-set"')" "none-set" "the mark is off after the administrator's write"
+# A marked namespace can still be deleted: the namespace controller's own writes to status and finalize do not change the mark.
+kubectl create ns policy-probe-3 >/dev/null
+kubectl --as=an-administrator --as-group=system:masters label ns policy-probe-3 example.com/access=none >/dev/null
+kubectl delete ns policy-probe-3 --wait=true --timeout=180s >/dev/null 2>&1 && pass "a marked namespace can be deleted" || fail "a marked namespace could not be deleted"
 ul self-probe mariorossi Deactivated > "$W/self-deactivated.yaml"
 ul self-probe mariorossi Active > "$W/self-active.yaml"
 refused "cannot deactivate themselves" --as=mariorossi apply --dry-run=server -f "$W/self-deactivated.yaml" && pass "a person cannot deactivate themselves (kubectl)" || fail "mario deactivated himself"

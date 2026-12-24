@@ -28,6 +28,10 @@ The usernames are the ones the controller found with authn for exactly this acco
 `NamesChecked`), and `spec.username` when nobody signed in with it; a name that cannot be told to be the person's is not marked and not
 deleted, and `GrantsRemoved` says why.
 
+The names are confirmed before anything is deleted: when the identity provider or authn cannot be asked, no binding is deleted in that pass and `GrantsRemoved` says why.
+
+The `ownerAnnotation` of a namespace decides whose it is, so who may write it has to be protected by the installation: the chart's policy protects the mark, not the owner annotation.
+
 When the person is `Active` again the mark and the trigger annotation are taken off the namespaces. Rights given by hand do not come back.
 
 ### The window of a sign-in in progress
@@ -113,6 +117,8 @@ A condition on the UserLifecycle, written while a Deactivated person has any of 
 | `False` / `Limited` | the mark is off or the search is `labelled`: what was not looked at is said in the message. Never `True`. |
 | `False` / `NameNotMapped` | authn is not asked which username the person has, and `spec.username` is not in authn's form (lower case, letters and digits) |
 | `False` / `NameHeldByAnother`, `IdentityNotChecked`, `UserNotFound`, `OwnerUnknown`, `AccountChanged` | it is not certain which usernames are the person's (see `NamesChecked`): nothing is reported as done |
+
+After `True` nothing watches the bindings between passes: the person is looked at again at the poll interval (`controller.pollInterval`, three minutes by default), and `False` comes back at that pass if a binding appeared.
 
 `lastTransitionTime` moves only when the status moves, so it is how long the end has been unfinished, whatever the reason is by now.
 
