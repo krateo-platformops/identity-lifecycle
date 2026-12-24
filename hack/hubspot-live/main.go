@@ -155,6 +155,9 @@ func run() int {
 		if on["notice"] {
 			s.scenarioNoticeFlow(ctx)
 		}
+		if on["readback"] {
+			s.scenarioReadback(ctx)
+		}
 		if on["rights"] {
 			s.scenarioRights(ctx)
 		}
@@ -215,7 +218,7 @@ func (s *suite) outcomeOf(ctx context.Context, p crm.Provider, email, label stri
 }
 
 // allSections are the sections a run can have; the default is the small run.
-var allSections = []string{"context", "removal", "rights", "legal", "noticeprobes", "notice"}
+var allSections = []string{"context", "removal", "rights", "legal", "noticeprobes", "notice", "readback"}
 
 // sectionsFromEnv reads a comma list; empty means the small run (context, removal, rights). An unknown name is ignored.
 func sectionsFromEnv(v string) map[string]bool {
