@@ -1,9 +1,28 @@
 # Log
 
-## Next release
+## 0.23.0
 
+- UserLifecycle: ending a person's access for good, the first part (people of the identity provider). All of it is off by default and
+  the chart renders what it did before. New values `userLifecycle.accessMark` (the person's namespaces get a label before anything is
+  deleted, and lose it when the person is Active again; needs `namespaceSelector`, `ownerAnnotation` and the admission policies; adds `list` and `patch` on
+  namespaces, only with it on), `userLifecycle.admissionPolicy` (two native ValidatingAdmissionPolicies: the controller writes only the
+  mark and the trigger annotation, nobody else writes the mark, nobody deactivates themselves), `userLifecycle.search`
+  (`labelled`, or `everywhere`: every binding of the cluster, matched by subject or label), `userLifecycle.sharedBindings` (`delete`,
+  or `report`: a binding that names others too is never touched, only named; `report` is to become the default later) and
+  `userLifecycle.sessionLifetimeSeconds` and `userLifecycle.sessionEndMarginSeconds`. The bindings are searched again at least ten seconds after the last deletion; one that came
+  back is deleted again and the namespace's trigger annotation changes so that the policies look again, with a Warning after five passes.
+  New condition `GrantsRemoved` (`NothingLeft`, `Working`, `SharedBindings`, `MarkMissing`, `Limited`, `NameNotMapped`, and the reasons of
+  `NamesChecked`), `status.left`, `status.leftTotal`, `status.grantsRemovedObservedGeneration`, `status.accessEndsBy` and
+  `status.deactivatedAt` (`deactivatedAt` is the one change that is written with every setting at its default, for a Deactivated object; `accessEndsBy` is written only with a session lifetime above zero, and `accountDisabledSeenAt` only with that or another end-of-access setting on). One log line per pass while it is False, `grants not
+  removed`, with `reason`, `ageSeconds` and `uid`, for an alert on an hour. New audit actions `access.mark.set` and `access.mark.remove`.
+  With any of these on, `GrantsRemoved` is not `True` before ten minutes have passed since the account was disabled, and in that time the names are asked again (an answer counts 30 seconds at most); after it one fresh answer is needed. Authn is asked about one question a second for all people together; with many people leaving at once the end is reported a few minutes later, nobody is skipped. authn 0.90.0 or later is recommended, not required. New statuses `identityResourceUsernames` and `lastMarkSetAt` (the time of the last mark, written before it is set, like `lastGrantDeletedAt` for deletions). Going back to an earlier release: its CRD does not know the field and drops it; nothing else changes.
+  The time an account was disabled (`status.accountDisabledAt`, with `status.accountID`) is stored at once, right after the disabling, whatever the settings are.
+  See [end-of-access.md](end-of-access.md).
 - Built with Go 1.26.12 and golang.org/x/net v0.64.0.
 - CI: a manual workflow `hubspot-live` (workflow_dispatch only, needs the typed confirmation `test-account`) that runs a check program against a HubSpot developer test account with two keys held as repository secrets. It only exists on the default branch so that GitHub offers it; the program is on the branch it is started on, and on a branch without it the workflow fails at its first step. It never runs on a push, a pull request, a tag or a schedule.
+
+## 0.22.0
+
 - UserLifecycle: one person can have two usernames, the identity provider's and the platform's (authn makes `alicesmith` of
   `Alice.Smith`, and gives a name only to the first of two people it would fit). `spec.username` is the provider's. Where access
   requests are on, the controller asks authn whether the platform's name belongs to exactly this account, by issuer and id, and removes

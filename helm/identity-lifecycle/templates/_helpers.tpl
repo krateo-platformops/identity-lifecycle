@@ -325,3 +325,63 @@ defaulted to ("tenants") and stored in existing installs. The test is the one th
 {{- fail (printf "accessRequest.group must be the group's full path in the realm (for example /tenants or /parent/child). A bare name (here %q) is no longer accepted: releases up to 0.12.0 defaulted to the bare name \"tenants\" and stored it in existing installs. Before upgrading, set accessRequest.group to that group's full path (for the old default, usually /tenants: check the group's path in the realm)." $g) -}}
 {{- end -}}
 {{- end -}}
+
+{{/*
+The settings that end a Deactivated person's access (IDENTITY_LIFECYCLE_UL_*), from .Values.userLifecycle. Nothing is rendered for a
+setting that is at its default: the controller treats an unset variable as off, and the Deployment stays as it was.
+*/}}
+{{- define "identity-lifecycle.userLifecycleEnv" -}}
+{{- $ul := .Values.userLifecycle | default dict -}}
+{{- $mark := $ul.accessMark | default dict -}}
+{{- if $mark.enabled }}
+{{- if not $mark.namespaceSelector }}
+{{- fail "userLifecycle.accessMark.namespaceSelector is required with userLifecycle.accessMark.enabled: it says which namespaces belong to people" }}
+{{- end }}
+{{- if not $mark.ownerAnnotation }}
+{{- fail "userLifecycle.accessMark.ownerAnnotation is required with userLifecycle.accessMark.enabled: its value is the platform username of the namespace's owner" }}
+{{- end }}
+{{- if not ($ul.admissionPolicy | default dict).enabled }}
+{{- fail "userLifecycle.accessMark.enabled requires userLifecycle.admissionPolicy.enabled: the controller may patch namespaces only under the policy that limits it to the mark label and the trigger annotation" }}
+{{- end }}
+{{- if hasKey $mark.namespaceSelector $mark.label }}
+{{- fail "userLifecycle.accessMark.label is in userLifecycle.accessMark.namespaceSelector: the mark would take a namespace out of the people's namespaces" }}
+{{- end }}
+{{- if eq $mark.ownerAnnotation $mark.triggerAnnotation }}
+{{- fail "userLifecycle.accessMark.ownerAnnotation and userLifecycle.accessMark.triggerAnnotation are the same annotation" }}
+{{- end }}
+{{- $pairs := list }}
+{{- range $k, $v := $mark.namespaceSelector }}
+{{- $pairs = append $pairs (printf "%s=%s" $k $v) }}
+{{- end }}
+- name: IDENTITY_LIFECYCLE_UL_ACCESS_MARK
+  value: "true"
+- name: IDENTITY_LIFECYCLE_UL_NAMESPACE_SELECTOR
+  value: {{ join "," $pairs | quote }}
+- name: IDENTITY_LIFECYCLE_UL_POLICY_NAME
+  value: {{ printf "%s-access-mark" (include "identity-lifecycle.name" .) | quote }}
+- name: IDENTITY_LIFECYCLE_UL_OWNER_ANNOTATION
+  value: {{ $mark.ownerAnnotation | quote }}
+- name: IDENTITY_LIFECYCLE_UL_MARK_LABEL
+  value: {{ $mark.label | quote }}
+- name: IDENTITY_LIFECYCLE_UL_MARK_VALUE
+  value: {{ $mark.value | quote }}
+- name: IDENTITY_LIFECYCLE_UL_TRIGGER_ANNOTATION
+  value: {{ $mark.triggerAnnotation | quote }}
+{{- end }}
+{{- if and $ul.search (ne $ul.search "labelled") }}
+- name: IDENTITY_LIFECYCLE_UL_SEARCH
+  value: {{ $ul.search | quote }}
+{{- end }}
+{{- if and $ul.sharedBindings (ne $ul.sharedBindings "delete") }}
+- name: IDENTITY_LIFECYCLE_UL_SHARED_BINDINGS
+  value: {{ $ul.sharedBindings | quote }}
+{{- end }}
+{{- if and (hasKey $ul "sessionEndMarginSeconds") (ne (int $ul.sessionEndMarginSeconds) 900) }}
+- name: IDENTITY_LIFECYCLE_UL_SESSION_END_MARGIN_SECONDS
+  value: {{ int $ul.sessionEndMarginSeconds | quote }}
+{{- end }}
+{{- if gt (int $ul.sessionLifetimeSeconds) 0 }}
+- name: IDENTITY_LIFECYCLE_UL_SESSION_LIFETIME_SECONDS
+  value: {{ int $ul.sessionLifetimeSeconds | quote }}
+{{- end }}
+{{- end }}

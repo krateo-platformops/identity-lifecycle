@@ -1,0 +1,135 @@
+package userlifecycle
+
+import (
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"k8s.io/apimachinery/pkg/util/validation"
+
+	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
+)
+
+// EnvPrefix is the prefix of the settings that end a person's access (the chart maps values.userLifecycle onto them).
+const EnvPrefix = "IDENTITY_LIFECYCLE_UL_"
+
+// Defaults of the mark: the label and its value, and the annotation changed when a binding came back.
+const (
+	DefaultMarkLabel         = "identity.krateo.io/access"
+	DefaultMarkValue         = "none"
+	DefaultTriggerAnnotation = "identity.krateo.io/access-rechecked-at"
+
+	// DefaultSecondLook is how long after the last deletion the bindings are searched again.
+	DefaultSessionEndMargin = 900 // seconds
+	DefaultSecondLook       = 10 * time.Second
+)
+
+// OptionsFromEnv reads the settings. Unset is off: only the chart turns a part on. A value that does not mean anything is an error
+// at start, never a silent fallback to a safer or a riskier setting.
+func OptionsFromEnv() (*option.UserLifecycleOptions, error) {
+	get := func(key, def string) string {
+		if v, ok := os.LookupEnv(EnvPrefix + key); ok && v != "" {
+			return v
+		}
+		return def
+	}
+	o := &option.UserLifecycleOptions{
+		Search:         get("SEARCH", option.SearchLabelled),
+		SharedBindings: get("SHARED_BINDINGS", option.SharedDelete),
+		SecondLook:     DefaultSecondLook,
+		AccessMark: option.AccessMarkOptions{
+			OwnerAnnotation:   get("OWNER_ANNOTATION", ""),
+			PolicyName:        get("POLICY_NAME", ""),
+			Label:             get("MARK_LABEL", DefaultMarkLabel),
+			Value:             get("MARK_VALUE", DefaultMarkValue),
+			TriggerAnnotation: get("TRIGGER_ANNOTATION", DefaultTriggerAnnotation),
+		},
+	}
+	selector, err := parseSelector(get("NAMESPACE_SELECTOR", ""))
+	if err != nil {
+		return nil, err
+	}
+	o.AccessMark.NamespaceSelector = selector
+	enabled := get("ACCESS_MARK", "false")
+	lifetime := get("SESSION_LIFETIME_SECONDS", "0")
+	margin := get("SESSION_END_MARGIN_SECONDS", strconv.Itoa(DefaultSessionEndMargin))
+	if o.AccessMark.Enabled, err = strconv.ParseBool(enabled); err != nil {
+		return nil, fmt.Errorf("%sACCESS_MARK %q is not true or false", EnvPrefix, enabled)
+	}
+	if o.SessionLifetimeSeconds, err = strconv.ParseInt(lifetime, 10, 64); err != nil || o.SessionLifetimeSeconds < 0 {
+		return nil, fmt.Errorf("%sSESSION_LIFETIME_SECONDS %q is not a number of seconds, zero or more", EnvPrefix, lifetime)
+	}
+	if o.SessionEndMarginSeconds, err = strconv.ParseInt(margin, 10, 64); err != nil || o.SessionEndMarginSeconds < 0 {
+		return nil, fmt.Errorf("%sSESSION_END_MARGIN_SECONDS %q is not a number of seconds, zero or more", EnvPrefix, margin)
+	}
+	return o, validateOptions(o)
+}
+
+// validateOptions refuses what cannot work: the mark without the label that names the person's namespaces, a label that is not a
+// label, a setting that is none of the known ones.
+func validateOptions(o *option.UserLifecycleOptions) error {
+	switch o.Search {
+	case option.SearchLabelled, option.SearchEverywhere:
+	default:
+		return fmt.Errorf("%sSEARCH %q is neither %q nor %q", EnvPrefix, o.Search, option.SearchLabelled, option.SearchEverywhere)
+	}
+	switch o.SharedBindings {
+	case option.SharedDelete, option.SharedReport:
+	default:
+		return fmt.Errorf("%sSHARED_BINDINGS %q is neither %q nor %q", EnvPrefix, o.SharedBindings, option.SharedDelete, option.SharedReport)
+	}
+	m := o.AccessMark
+	if !m.Enabled {
+		return nil
+	}
+	if len(m.NamespaceSelector) == 0 {
+		return fmt.Errorf("%sNAMESPACE_SELECTOR is required with the access mark: it says which namespaces belong to people", EnvPrefix)
+	}
+	if m.PolicyName == "" {
+		return fmt.Errorf("%sPOLICY_NAME is required with the access mark: it is the admission policy that limits the controller's writes to namespaces", EnvPrefix)
+	}
+	if m.OwnerAnnotation == "" {
+		return fmt.Errorf("%sOWNER_ANNOTATION is required with the access mark: its value is the platform username of the owner", EnvPrefix)
+	}
+	for key, name := range map[string]string{"OWNER_ANNOTATION": m.OwnerAnnotation, "MARK_LABEL": m.Label, "TRIGGER_ANNOTATION": m.TriggerAnnotation} {
+		if errs := validation.IsQualifiedName(name); len(errs) > 0 {
+			return fmt.Errorf("%s%s %q is not a valid label or annotation name: %v", EnvPrefix, key, name, errs)
+		}
+	}
+	if errs := validation.IsValidLabelValue(m.Value); len(errs) > 0 || m.Value == "" {
+		return fmt.Errorf("%sMARK_VALUE %q is not a valid label value", EnvPrefix, m.Value)
+	}
+	for k, v := range m.NamespaceSelector {
+		if errs := validation.IsQualifiedName(k); len(errs) > 0 {
+			return fmt.Errorf("%sNAMESPACE_SELECTOR key %q is not a label name: %v", EnvPrefix, k, errs)
+		}
+		if errs := validation.IsValidLabelValue(v); len(errs) > 0 {
+			return fmt.Errorf("%sNAMESPACE_SELECTOR value %q of %q is not a label value", EnvPrefix, v, k)
+		}
+	}
+	if _, in := m.NamespaceSelector[m.Label]; in {
+		return fmt.Errorf("%sMARK_LABEL is in NAMESPACE_SELECTOR: the mark would take a namespace out of the people's namespaces", EnvPrefix)
+	}
+	if m.OwnerAnnotation == m.TriggerAnnotation {
+		return fmt.Errorf("%sOWNER_ANNOTATION and TRIGGER_ANNOTATION are the same annotation", EnvPrefix)
+	}
+	return nil
+}
+
+// parseSelector reads "key=value,key=value" (a label value never holds a comma). Empty is no selector.
+func parseSelector(s string) (map[string]string, error) {
+	if s == "" {
+		return nil, nil
+	}
+	out := map[string]string{}
+	for _, pair := range strings.Split(s, ",") {
+		k, v, ok := strings.Cut(pair, "=")
+		if !ok || k == "" {
+			return nil, fmt.Errorf("%sNAMESPACE_SELECTOR %q is not key=value pairs separated by commas", EnvPrefix, s)
+		}
+		out[k] = v
+	}
+	return out, nil
+}

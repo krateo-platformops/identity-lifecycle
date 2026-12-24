@@ -7,6 +7,7 @@ import (
 	userlifecyclev1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/userlifecycle/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
+	corev1 "k8s.io/api/core/v1"
 )
 
 // The audit record of each write site, schema v1 (krateo-platformops/audit
@@ -34,6 +35,8 @@ var bodies = map[string][2]string{ // action -> {success, failure}
 	auditActionRevokeBinding:  {"grant revoked", "grant revocation failed"},
 	auditActionRevokeIdentity: {"identity deleted", "identity deletion failed"},
 	auditActionRevokeClient:   {"client access revoked", "client access revocation failed"},
+	auditActionMarkSet:        {"access mark set", "access mark setting failed"},
+	auditActionMarkRemove:     {"access mark removed", "access mark removal failed"},
 }
 
 func body(action, outcome string) string {
@@ -75,7 +78,7 @@ func (e *external) preview(ctx context.Context, namespace string) audit.Preview 
 	if e.previews == nil {
 		e.previews = &auditing.Previews{}
 	}
-	return e.previews.Get(ctx, e.nsReader, namespace)
+	return e.previews.Get(ctx, e.apiReader, namespace)
 }
 
 // emitIdP records a write sent to the identity provider (or attempted: a
@@ -120,6 +123,31 @@ func (e *external) emitDelete(ctx context.Context, cr *userlifecyclev1alpha1.Use
 		Action:                action,
 		Verb:                  "delete",
 		HTTPMethod:            "DELETE",
+		StatusCode:            status,
+		Outcome:               outcome,
+	})
+}
+
+// emitMark records a change of the access mark of a namespace: the namespace is the object, the person the affected user, the
+// UserLifecycle the cause. One record per change that was really made (or tried): a namespace that already has the mark is not
+// written, so it is not recorded.
+func (e *external) emitMark(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, action string, ns *corev1.Namespace, err error) {
+	outcome, status := auditing.KubeOutcome(err)
+	e.audit.Emit(ctx, audit.Event{
+		Message:               body(action, outcome),
+		AffectedUser:          cr.Spec.Username,
+		Group:                 "",
+		Version:               "v1",
+		Resource:              "namespaces",
+		Kind:                  "Namespace",
+		ObjectName:            ns.Name,
+		ObjectUID:             string(ns.UID),
+		ObjectResourceVersion: ns.ResourceVersion,
+		Preview:               e.preview(ctx, ns.Name),
+		Cause:                 causeOf(cr),
+		Action:                action,
+		Verb:                  "patch",
+		HTTPMethod:            "PATCH",
 		StatusCode:            status,
 		Outcome:               outcome,
 	})

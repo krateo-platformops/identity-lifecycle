@@ -224,7 +224,7 @@ func TestPreviewIsReadOncePerNamespacePerReconcile(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.e.Update(context.Background(), cr); err != nil {
+	if err := f.e.Update(context.Background(), stored(t, f.e.kube, cr)); err != nil {
 		t.Fatal(err)
 	}
 	inSandbox := 0
@@ -246,7 +246,7 @@ func TestMethodOnlyOnIdPWritesThatWereSent(t *testing.T) {
 	gw := sent()
 	gw.disable, gw.disableErr = idp.Write{}, errors.New(upstreamText()) // e.g. no token
 	f := newAuditFixture(t, nil, gw, nil)
-	_ = f.e.Update(context.Background(), deactivated())
+	_ = f.e.Update(context.Background(), stored(t, f.e.kube, deactivated()))
 	recs := at.Pick(f.records(), auditActionDeactivateUser, "put", audit.OutcomeFailure)
 	f.AssertRecords(t, recs, 1, allBodies)
 	if _, ok := at.Attrs(recs[0])[audit.KeyHTTPMethod]; ok {
@@ -312,4 +312,34 @@ func TestReconcileLogoutDoneWithoutRequestOnlyOnNoAccount(t *testing.T) {
 			t.Fatalf("excluded{session.logout,already_applied} = %d, want 1", n)
 		}
 	})
+}
+
+// stored makes the object exist in the fake apiserver, with the resourceVersion it has there, as it is for an object that was read: what
+// Update records about the disabling is written to the stored object.
+func stored(t *testing.T, k client.Client, cr *userlifecyclev1alpha1.UserLifecycle) *userlifecyclev1alpha1.UserLifecycle {
+	t.Helper()
+	if err := k.Get(context.Background(), client.ObjectKeyFromObject(cr), &userlifecyclev1alpha1.UserLifecycle{}); err != nil {
+		if !apierrors.IsNotFound(err) {
+			t.Fatal(err)
+		}
+		cp := cr.DeepCopy()
+		cp.ResourceVersion = ""
+		if err := k.Create(context.Background(), cp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cur := &userlifecyclev1alpha1.UserLifecycle{}
+	if err := k.Get(context.Background(), client.ObjectKeyFromObject(cr), cur); err != nil {
+		t.Fatal(err)
+	}
+	cr.SetResourceVersion(cur.GetResourceVersion())
+	return cr
+}
+
+// withUL adds the UserLifecycle to a scheme, so that the fake apiserver can store the object an Update records the disabling on.
+func withUL(s *runtime.Scheme) *runtime.Scheme {
+	if err := userlifecyclev1alpha1.SchemeBuilder.AddToScheme(s); err != nil {
+		panic(err)
+	}
+	return s
 }

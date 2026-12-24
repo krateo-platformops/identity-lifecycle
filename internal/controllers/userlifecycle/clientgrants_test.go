@@ -79,7 +79,7 @@ func TestUserWithClientGrantsIsNotDeprovisioned(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 2; i++ { // everything else converges
-		if err := f.e.Update(context.Background(), cr); err != nil {
+		if err := f.e.Update(context.Background(), stored(t, f.e.kube, cr)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -118,7 +118,7 @@ func TestClientGrantAlreadyGoneIsNotRecorded(t *testing.T) {
 	gw := withGrants("agent")
 	gw.goneOn = "agent"
 	f := newAuditFixture(t, nil, gw, nil)
-	if err := f.e.Update(context.Background(), deactivated()); err != nil {
+	if err := f.e.Update(context.Background(), stored(t, f.e.kube, deactivated())); err != nil {
 		t.Fatal(err)
 	}
 	for _, outcome := range []string{audit.OutcomeSuccess, audit.OutcomeFailure} {
@@ -139,7 +139,7 @@ func TestUnreadableClientGrantsAreAnError(t *testing.T) {
 	if _, err := f.e.Observe(context.Background(), deactivated()); err == nil {
 		t.Fatal("Observe must fail when the grants cannot be listed")
 	}
-	if err := f.e.Update(context.Background(), deactivated()); err == nil {
+	if err := f.e.Update(context.Background(), stored(t, f.e.kube, deactivated())); err == nil {
 		t.Fatal("Update must fail when the grants cannot be listed")
 	}
 }
@@ -153,7 +153,7 @@ func TestActiveUserKeepsClientGrants(t *testing.T) {
 	if _, err := f.e.Observe(context.Background(), cr); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.e.Update(context.Background(), cr); err != nil {
+	if err := f.e.Update(context.Background(), stored(t, f.e.kube, cr)); err != nil {
 		t.Fatal(err)
 	}
 	if gw.lists != 0 || len(gw.revoked) != 0 {

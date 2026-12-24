@@ -83,7 +83,8 @@ func newFixture(t *testing.T, gw idp.Gateway) *external {
 	}
 
 	kube := fake.NewClientBuilder().
-		WithScheme(scheme).
+		WithScheme(withUL(scheme)).
+		WithStatusSubresource(&userlifecyclev1alpha1.UserLifecycle{}).
 		WithObjects(rbBySubject, rbByLabel, rbOtherUser, crb).
 		Build()
 
@@ -177,7 +178,7 @@ func TestDeactivationDeprovisionsGrants(t *testing.T) {
 	}
 
 	// Update pass: disable + back-channel logout + delete every grant.
-	if err := e.Update(context.Background(), cr); err != nil {
+	if err := e.Update(context.Background(), stored(t, e.kube, cr)); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if gw.disableCalls != 1 {

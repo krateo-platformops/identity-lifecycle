@@ -58,6 +58,14 @@ rules:
   - apiGroups: [""]
     resources: ["namespaces"]
     verbs: ["get"]
+  {{- if (($.Values.userLifecycle | default dict).accessMark | default dict).enabled }}
+  # The access mark (userLifecycle.accessMark): the namespaces that belong to a Deactivated person are found by the namespace selector (list, read
+  # from the API server, never from a cache) and get the mark label, and the trigger annotation when a binding came back (patch). The
+  # admission policy of this chart limits the patch to that one label and that one annotation. No watch, no create, no delete, no update.
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["list", "patch"]
+  {{- end }}
   # Audit trail: every lifecycle step emits an event.
   - apiGroups: ["", "events.k8s.io"]
     resources: ["events"]

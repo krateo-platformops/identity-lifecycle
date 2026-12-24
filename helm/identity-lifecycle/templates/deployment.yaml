@@ -38,6 +38,9 @@ spec:
               value: {{ .Values.controller.leaderElection | quote }}
             - name: IDENTITY_LIFECYCLE_FOREGROUND_DELETION_WARN_AFTER
               value: {{ .Values.controller.foregroundDeletionWarnAfter | default "10m" | quote }}
+            {{- with include "identity-lifecycle.userLifecycleEnv" . }}
+            {{- . | trim | nindent 12 }}
+            {{- end }}
             {{- if (.Values.agentRegistrationCleanup | default dict).enabled }}
             - name: IDENTITY_LIFECYCLE_AGENT_REGISTRATION_CLEANUP
               value: "true"

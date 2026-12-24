@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/reference"
@@ -106,5 +107,28 @@ func TestManagerOptionsScopesTheMembershipCache(t *testing.T) {
 	}
 	if has(true) {
 		t.Error("GroupMembership controller on: the membership cache must stay cluster-wide")
+	}
+}
+
+// The search "everywhere" finds a binding that carries no label: the cache of RoleBindings and ClusterRoleBindings carries no selector
+// and no namespace limit, whatever else is switched on. A cache scoped by a label would give the same answer as the labelled search,
+// with every test that labels its fixtures green.
+func TestRoleBindingCachesAreNotScoped(t *testing.T) {
+	for name, ar := range map[string]*option.AccessRequestOptions{"AccessRequest off": nil, "AccessRequest on": {Namespace: "krateo-access-requests"}} {
+		t.Run(name, func(t *testing.T) {
+			o, err := managerOptions(ar, &option.AgentClientRequestOptions{Namespace: "agent-requests"}, true, time.Hour, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c := o.Cache; c.DefaultLabelSelector != nil && !c.DefaultLabelSelector.Empty() || len(c.DefaultNamespaces) > 0 {
+				t.Fatalf("the default cache is scoped: %+v", c)
+			}
+			for obj, by := range o.Cache.ByObject {
+				switch obj.(type) {
+				case *rbacv1.RoleBinding, *rbacv1.ClusterRoleBinding:
+					t.Fatalf("%T has its own cache settings: %+v", obj, by)
+				}
+			}
+		})
 	}
 }
