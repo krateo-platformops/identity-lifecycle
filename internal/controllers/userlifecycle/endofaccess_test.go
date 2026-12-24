@@ -194,7 +194,7 @@ func newEndFx(t *testing.T, ul *option.UserLifecycleOptions, change ...func(*use
 	cr := deactivated()
 	cr.Spec.IdentityResources = nil
 	over := metav1.NewTime(x.clk.Now().Add(-time.Hour))
-	cr.Status.DeactivatedAt, cr.Status.AccountDisabledSeenAt = &over, &over // the window of a sign-in in progress is over, unless a test says otherwise
+	cr.Status.DeactivatedAt, cr.Status.AccountDisabledSeenAt, cr.Status.SessionsLoggedOutAt = &over, &over, &over // the window of a sign-in in progress is over, unless a test says otherwise
 	for _, c := range change {
 		c(cr)
 	}
@@ -374,10 +374,10 @@ func TestMarkIsSetBeforeAnythingIsDeleted(t *testing.T) {
 	x := newEndFx(t, fullEnd())
 	x.makeBinding(t, "owned")
 	x.pass(t)
-	if len(x.calls) < 2 || x.calls[0] != "patch ns/owned" {
-		t.Fatalf("calls %v: the first write must be the mark", x.calls)
+	if len(x.calls) < 2 || x.calls[0] != "status patch" || x.calls[1] != "patch ns/owned" {
+		t.Fatalf("calls %v: the first write must be the time of the mark, the second the mark", x.calls)
 	}
-	for _, c := range x.calls[1:] {
+	for _, c := range x.calls[2:] {
 		if strings.HasPrefix(c, "patch") {
 			t.Fatalf("calls %v: a second namespace write", x.calls)
 		}

@@ -870,7 +870,7 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 		} else {
 			e.excluded.Add(ctx, auditActionLogout, auditing.ReasonAlreadyApplied, 1)
 		}
-		cr.Status.SessionsLoggedOutAt = ptr.To(metav1.Now())
+		cr.Status.SessionsLoggedOutAt = ptr.To(metav1.NewTime(e.clock()))
 	}
 
 	// The clients that still hold the user's consent or an offline session
