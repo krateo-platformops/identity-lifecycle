@@ -2,6 +2,7 @@ package userlifecycle
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -73,6 +74,14 @@ func membershipsFx(t *testing.T, objs ...gm) (*endFx, *fakeNames) {
 	return x, names
 }
 
+// found is what a listing of the person's grants holds now, for the message of a failed test.
+func (x *endFx) found(t *testing.T) string {
+	t.Helper()
+	cr, _ := x.get(t)
+	g, err := x.e.listGrantsOfPerson(context.Background(), cr, personNames{ok: true, search: []string{at.Affected}})
+	return fmt.Sprintf("roleBindings %d, clusterRoleBindings %d, identities %+v, undecided %v, toDelete %d, err %v", len(g.roleBindings), len(g.clusterRoleBindings), g.identities, g.undecided, g.toDelete(), err)
+}
+
 func (x *endFx) deletesOfMemberships() int {
 	n := 0
 	for _, a := range x.e.dyn.(*dynfake.FakeDynamicClient).Actions() {
@@ -87,15 +96,23 @@ func (x *endFx) deletesOfMemberships() int {
 // every pass.
 func TestOnlyUndecidedMembershipsWriteNoDeletionTimeAndAskNothingAnew(t *testing.T) {
 	x, names := membershipsFx(t, gm{name: "old", ns: "t", realm: "realm-a", username: at.Affected, label: at.Affected, statusUserID: idOther})
-	x.pass(t)
+	x.pass(t)                // the grants the fixture starts with are deleted here, and their time written
+	for i := 0; i < 2; i++ { // the second look of what was deleted, and the answers it asks for
+		x.clk.Advance(time.Minute)
+		x.pass(t)
+	}
+	settled, _ := x.get(t)
 	asked := len(names.asked)
-	x.passes(t, 2)
+	for i := 0; i < 3; i++ {
+		x.clk.Advance(time.Minute)
+		x.pass(t)
+	}
 	cr, _ := x.get(t)
-	if cr.Status.LastGrantDeletedAt != nil {
-		t.Fatalf("lastGrantDeletedAt %v, nothing was deleted", cr.Status.LastGrantDeletedAt)
+	if !cr.Status.LastGrantDeletedAt.Equal(settled.Status.LastGrantDeletedAt) {
+		t.Fatalf("lastGrantDeletedAt moved from %v to %v with only an undecided membership left (%s)", settled.Status.LastGrantDeletedAt, cr.Status.LastGrantDeletedAt, x.found(t))
 	}
 	if len(names.asked) != asked {
-		t.Fatalf("authn was asked %d time(s) at the first pass and %d in all", asked, len(names.asked))
+		t.Fatalf("authn was asked %d time(s) up to the second pass and %d in all", asked, len(names.asked))
 	}
 	if c := cr.GetCondition(userlifecyclev1alpha1.TypeGrantsRemoved); c.Reason != userlifecyclev1alpha1.ReasonMembershipUndecided {
 		t.Fatalf("GrantsRemoved %s/%s (%s)", c.Status, c.Reason, c.Message)
@@ -134,15 +151,23 @@ func TestAClearBindingIsDeletedAndTheUndecidedMembershipStays(t *testing.T) {
 // A membership whose deletion is in progress is not deleted again, and does not make the pass write a deletion time or ask authn anew.
 func TestAMembershipThatIsBeingDeletedIsNotAboutToBeDeleted(t *testing.T) {
 	x, names := membershipsFx(t, gm{name: "going", ns: "t", realm: "realm-a", accountID: idAlice, terminating: true})
-	x.pass(t)
+	x.pass(t)                // the grants the fixture starts with are deleted here, and their time written
+	for i := 0; i < 2; i++ { // the second look of what was deleted, and the answers it asks for
+		x.clk.Advance(time.Minute)
+		x.pass(t)
+	}
+	settled, _ := x.get(t)
 	asked := len(names.asked)
-	x.passes(t, 2)
+	for i := 0; i < 3; i++ {
+		x.clk.Advance(time.Minute)
+		x.pass(t)
+	}
 	cr, _ := x.get(t)
-	if cr.Status.LastGrantDeletedAt != nil {
-		t.Fatalf("lastGrantDeletedAt %v, nothing was deleted", cr.Status.LastGrantDeletedAt)
+	if !cr.Status.LastGrantDeletedAt.Equal(settled.Status.LastGrantDeletedAt) {
+		t.Fatalf("lastGrantDeletedAt moved from %v to %v with only a membership that is being deleted (%s)", settled.Status.LastGrantDeletedAt, cr.Status.LastGrantDeletedAt, x.found(t))
 	}
 	if len(names.asked) != asked {
-		t.Fatalf("authn was asked %d time(s) at the first pass and %d in all", asked, len(names.asked))
+		t.Fatalf("authn was asked %d time(s) up to the second pass and %d in all", asked, len(names.asked))
 	}
 	if n := x.deletesOfMemberships(); n != 0 {
 		t.Fatalf("%d delete(s) of a membership that is already being deleted", n)
