@@ -245,6 +245,15 @@ func (s *suite) createForm(ctx context.Context, kind string, legal map[string]an
 		}
 		return f
 	}
+	// One field per group: HubSpot refuses a group with more than three.
+	var groups []map[string]any
+	for _, f := range []map[string]any{
+		field("email", "Email", "email", true), field("firstname", "First name", "single_line_text", false),
+		field("lastname", "Last name", "single_line_text", false), field("company", "Company", "single_line_text", false),
+		field("country", "Country", "single_line_text", false), field(hubspot.PropertyUseCase, "Use case", "single_line_text", false),
+	} {
+		groups = append(groups, map[string]any{"groupType": "default_group", "richTextType": "text", "fields": []map[string]any{f}})
+	}
 	// Every property that HubSpot's published specification of the forms API marks as required is sent, at every level: the API answers 400
 	// ("Some required fields were not set") for a missing one, also where the documentation page speaks of a default.
 	now := time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
@@ -264,11 +273,7 @@ func (s *suite) createForm(ctx context.Context, kind string, legal map[string]an
 				"submitColor": "#ff7a59", "submitAlignment": "left", "submitFontColor": "#ffffff", "submitSize": "12px",
 			},
 		},
-		"fieldGroups": []map[string]any{{"groupType": "default_group", "richTextType": "text", "fields": []map[string]any{
-			field("email", "Email", "email", true), field("firstname", "First name", "single_line_text", false),
-			field("lastname", "Last name", "single_line_text", false), field("company", "Company", "single_line_text", false),
-			field("country", "Country", "single_line_text", false), field(hubspot.PropertyUseCase, "Use case", "single_line_text", false),
-		}}},
+		"fieldGroups": groups,
 		"legalConsentOptions": legal,
 	}
 	st, b, err := s.admin.do(ctx, "POST", "/marketing/v3/forms", body)
