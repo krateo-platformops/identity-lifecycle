@@ -116,7 +116,7 @@ for instance `/crm/objects/2026-09/contacts/gdpr-delete`).
 12. sections: `HUBSPOT_LIVE_SECTIONS` is a comma list of `context`, `removal`, `rights`, `legal`, `noticeprobes`, `notice`; empty means the small run
     (`context,removal,rights`, about 21 made-up addresses). Every address is counted and the program stops, the clean-up still running,
     when the next one would be the 51st. Addresses per section: `context` and `removal` and `rights` together about 21 (see their rows),
-    `notice` 4, the others as their rows say. (`noticeprobes` is what this list called `notice` until 0.25.0: the probes of item 7.)
+    `notice` 4, the others as their rows say. The workflow passes the list from its optional input `sections`. (`noticeprobes` is what this list called `notice` until 0.25.0: the probes of item 7.)
 13. the errors of a status answer (`errors[]`) are printed by shape (category, subCategory, status, the keys of the context, the message
     with addresses and ids hidden) where the status answer is read raw; the controller's own check is not changed by it.
 14. section `notice` (4 made-up addresses): the controller's OWN provider code, with the product key, for a request whose first tick is a

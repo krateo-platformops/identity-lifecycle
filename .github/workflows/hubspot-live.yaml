@@ -13,6 +13,11 @@ on:
         description: 'Type "test-account" to confirm that HUBSPOT_TEST_TOKEN belongs to a HubSpot developer test account'
         required: true
         type: string
+      sections:
+        description: 'Optional comma list of sections (context, removal, rights, legal, noticeprobes, notice); empty is the small run (context, removal, rights)'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read
@@ -53,4 +58,6 @@ jobs:
           HUBSPOT_EXPECT_PORTAL_ID: ${{ vars.HUBSPOT_TEST_PORTAL_ID }}
           HUBSPOT_SUBSCRIPTION_TYPE_ID: ${{ vars.HUBSPOT_TEST_SUBSCRIPTION_TYPE_ID }}
           HUBSPOT_TEST_DOMAIN: ${{ vars.HUBSPOT_TEST_DOMAIN }}
+          # read by the program from the environment (never put in the command line); an unknown name is ignored
+          HUBSPOT_LIVE_SECTIONS: ${{ inputs.sections }}
         run: go run ./hack/hubspot-live
