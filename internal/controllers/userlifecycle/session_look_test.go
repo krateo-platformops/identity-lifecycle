@@ -7,8 +7,10 @@ import (
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/equality"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
+	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
 )
 
 // sessionGateway has sessions open at the identity provider; a sign-out ends them.
@@ -44,7 +46,12 @@ func (g *sessionGateway) Logout(ctx context.Context, u string) (idp.Write, error
 // finished is a person whose end is complete: GrantsRemoved True, the sign-out recorded long ago.
 func finished(t *testing.T) (*endFx, *sessionGateway) {
 	t.Helper()
-	x := newEndFx(t, fullEnd())
+	return finishedWith(t, fullEnd())
+}
+
+func finishedWith(t *testing.T, ul *option.UserLifecycleOptions) (*endFx, *sessionGateway) {
+	t.Helper()
+	x := newEndFx(t, ul)
 	x.makeBinding(t, "owned")
 	g := &sessionGateway{scriptGateway: x.gateway(t)}
 	x.e.gw = g
@@ -156,4 +163,32 @@ func TestAPendingOrFailedSignOutIsNeverAnEnd(t *testing.T) {
 	x.clk.Advance(signInWindow + time.Minute)
 	x.passes(t, 2)
 	x.wantCond(t, "True", "NothingLeft")
+}
+
+// While the new sign-out is pending there is no end time (none is better than one that counts from the old sign-out); once it is made the
+// end time counts from the new time.
+func TestAccessEndsByCountsFromTheNewSignOut(t *testing.T) {
+	ul := fullEnd()
+	ul.SessionLifetimeSeconds, ul.SessionEndMarginSeconds = 3600, 900
+	x, g := finishedWith(t, ul)
+	if cr, _ := x.get(t); cr.Status.AccessEndsBy == nil {
+		t.Fatal("no end time before the new session")
+	}
+	g.open = 1
+	x.clk.Advance(5 * time.Minute)
+	x.pass(t)
+	cr, _ := x.get(t)
+	if cr.Status.AccessEndsBy != nil {
+		t.Fatalf("accessEndsBy %v in the pass that found the session", cr.Status.AccessEndsBy)
+	}
+	x.wantCond(t, "False", "Working")
+	x.clk.Advance(time.Minute)
+	x.pass(t)
+	cr, _ = x.get(t)
+	if cr.Status.SessionsLoggedOutAt == nil || cr.Status.AccessEndsBy == nil {
+		t.Fatalf("logged out %v, accessEndsBy %v", cr.Status.SessionsLoggedOutAt, cr.Status.AccessEndsBy)
+	}
+	if want := cr.Status.SessionsLoggedOutAt.Add(4500 * time.Second); !cr.Status.AccessEndsBy.Time.Equal(want) {
+		t.Fatalf("accessEndsBy %v, want %v (the new sign-out plus lifetime and margin)", cr.Status.AccessEndsBy, metav1.NewTime(want))
+	}
 }
