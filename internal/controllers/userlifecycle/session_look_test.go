@@ -16,20 +16,24 @@ import (
 // sessionGateway has sessions open at the identity provider; a sign-out ends them.
 type sessionGateway struct {
 	*scriptGateway
-	open    int
-	listErr error
-	asked   int
-	logouts int
+	open       int
+	listErr    error
+	accountErr error // the read of the account itself fails
+	asked      int
+	logouts    int
 }
 
 func (g *sessionGateway) AccountState(ctx context.Context, u string, withSessions bool) (idp.State, error) {
+	if g.accountErr != nil {
+		return idp.State{}, g.accountErr
+	}
 	disabled, err := g.scriptGateway.IsDisabled(ctx, u)
 	if err != nil || !disabled || !withSessions {
 		return idp.State{Disabled: disabled}, err
 	}
 	g.asked++
 	if g.listErr != nil {
-		return idp.State{}, g.listErr
+		return idp.State{Disabled: true, SessionsErr: g.listErr}, nil
 	}
 	return idp.State{Disabled: true, Sessions: g.open}, nil
 }

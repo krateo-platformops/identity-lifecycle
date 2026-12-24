@@ -105,7 +105,7 @@ func (k *Keycloak) IsDisabled(ctx context.Context, username string) (bool, error
 //
 //	GET /admin/realms/{realm}/users/{id}/sessions
 //
-// An answer that cannot be read is an error, never "no sessions".
+// An answer that cannot be read is State.SessionsErr, never "no sessions".
 func (k *Keycloak) AccountState(ctx context.Context, username string, withSessions bool) (State, error) {
 	tok, err := k.token(ctx)
 	if err != nil {
@@ -127,7 +127,8 @@ func (k *Keycloak) AccountState(ctx context.Context, username string, withSessio
 	}
 	uri := fmt.Sprintf("%s/admin/realms/%s/users/%s/sessions", k.baseURL(), url.PathEscape(k.opts.Realm), url.PathEscape(usr.ID))
 	if err := k.getJSON(ctx, tok, uri, &sessions); err != nil {
-		return State{}, fmt.Errorf("keycloak: list sessions of user %q: %w", username, err)
+		st.SessionsErr = fmt.Errorf("keycloak: list sessions of user %q: %w", username, err)
+		return st, nil
 	}
 	st.Sessions = len(sessions)
 	return st, nil

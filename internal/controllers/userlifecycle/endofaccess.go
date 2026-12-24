@@ -619,22 +619,23 @@ func (e *external) keptByOthers(ctx context.Context, cr *userlifecyclev1alpha1.U
 
 // endState is what GrantsRemoved is decided from.
 type endState struct {
-	names       personNames
-	username    string
-	hasIdP      bool
-	enabled     bool // the account exists and is not disabled (at this moment): nothing has ended yet
-	signedOut   bool // the sign-out of the account is recorded
-	markOn      bool
-	everyWhere  bool
-	unmarked    []string   // the person's namespaces without the mark
-	deletable   []grantRef // still there, and the controller deletes them
-	shared      []grantRef // still there, and the controller leaves them
-	undecided   []string   // memberships found by account id that are not told apart yet
-	pending     bool       // the second look is not due yet
-	prevLimited bool       // the verdict of the pass before was Limited: it does not swing back to Working because a second look is due
-	came        []grantRef // the grants that were made again after the last deletion
-	window      bool       // a sign-in that was already in progress may still finish
-	look        time.Duration
+	names          personNames
+	username       string
+	hasIdP         bool
+	enabled        bool // the account exists and is not disabled (at this moment): nothing has ended yet
+	signedOut      bool // the sign-out of the account is recorded
+	sessionsUnread bool // the open sessions of the account could not be read: it is not known whether the sign-out holds
+	markOn         bool
+	everyWhere     bool
+	unmarked       []string   // the person's namespaces without the mark
+	deletable      []grantRef // still there, and the controller deletes them
+	shared         []grantRef // still there, and the controller leaves them
+	undecided      []string   // memberships found by account id that are not told apart yet
+	pending        bool       // the second look is not due yet
+	prevLimited    bool       // the verdict of the pass before was Limited: it does not swing back to Working because a second look is due
+	came           []grantRef // the grants that were made again after the last deletion
+	window         bool       // a sign-in that was already in progress may still finish
+	look           time.Duration
 }
 
 type verdict struct {
@@ -656,6 +657,8 @@ func decide(s endState) verdict {
 		return no(userlifecyclev1alpha1.ReasonWorking, "the account is not disabled at the identity provider (yet, or again): it is disabled at the next pass, and the window of a sign-in in progress counts from then")
 	case s.hasIdP && !s.signedOut:
 		return no(userlifecyclev1alpha1.ReasonWorking, "the sign-out of the sessions is not recorded yet")
+	case s.sessionsUnread:
+		return no(userlifecyclev1alpha1.ReasonWorking, "the account or its sessions could not be read at the identity provider, so it is not known whether the sign-out holds")
 	case !s.names.ok:
 		return no(s.names.reason, s.names.message)
 	case s.hasIdP && s.names.reason == userlifecyclev1alpha1.ReasonNamesNotAsked && usernames.Normalize(s.username) != s.username:
@@ -762,7 +765,7 @@ func cameBack(lastDeletion *metav1.Time, refs []grantRef, refused func(uid strin
 
 // observeEnd computes GrantsRemoved and what the page shows from it, once per pass. It reports whether a namespace of the person lacks
 // the mark, which the pass must then put right (Observe answers "not up to date").
-func (e *external) observeEnd(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, names personNames, found grants, disabled bool) (bool, error) {
+func (e *external) observeEnd(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, names personNames, found grants, disabled, sessionsUnread bool) (bool, error) {
 	ctx, end := e.span(ctx, "userlifecycle.grants-removed")
 	defer end()
 	now := e.clock()
@@ -828,7 +831,7 @@ func (e *external) observeEnd(ctx context.Context, cr *userlifecyclev1alpha1.Use
 		pending = now.Sub(last) < e.secondLook()
 	}
 
-	v := decide(endState{names: names, username: cr.Spec.Username, hasIdP: cr.Spec.IdentityProvider != nil, enabled: !disabled, signedOut: cr.Status.SessionsLoggedOutAt != nil, markOn: e.markOn(), everyWhere: e.searchEverywhere(),
+	v := decide(endState{names: names, username: cr.Spec.Username, hasIdP: cr.Spec.IdentityProvider != nil, enabled: !disabled, signedOut: cr.Status.SessionsLoggedOutAt != nil, sessionsUnread: sessionsUnread, markOn: e.markOn(), everyWhere: e.searchEverywhere(),
 		unmarked: unmarked, undecided: found.undecided, deletable: deletable, shared: shared, pending: pending, prevLimited: prev.Status == metav1.ConditionFalse && prev.Reason == userlifecyclev1alpha1.ReasonLimited, came: came, window: e.inWindow(cr), look: e.secondLook()})
 	// The read from the API server is made when the condition becomes True (or the generation changed); afterwards the search in the cache
 	// is enough, and it sets the condition back to False when something appears.

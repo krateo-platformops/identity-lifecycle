@@ -152,12 +152,12 @@ func TestAccountStateRequestCounts(t *testing.T) {
 	}
 }
 
-func TestAccountStateSessionsRefusedIsAnError(t *testing.T) {
+func TestAccountStateSessionsRefusedIsASessionsError(t *testing.T) {
 	for _, s := range []int{http.StatusForbidden, http.StatusNotFound, http.StatusBadGateway} {
 		c := &consentsServer{users: map[string]string{"alice": "u-1"}, sessionsStatus: s}
 		kc := grantsKeycloak(t, c)
-		if st, err := kc.AccountState(context.Background(), "alice", true); err == nil {
-			t.Fatalf("HTTP %d read as %+v", s, st)
+		if st, err := kc.AccountState(context.Background(), "alice", true); err != nil || st.SessionsErr == nil || !st.Disabled || st.Sessions != 0 {
+			t.Fatalf("HTTP %d read as %+v, %v: want the account read and an error of the sessions", s, st, err)
 		}
 	}
 }

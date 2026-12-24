@@ -96,6 +96,9 @@ type State struct {
 	Disabled bool
 	// Sessions: how many sessions of the account are open; asked only for a disabled account, and only when the caller wants them.
 	Sessions int
+	// SessionsErr: the sessions were asked for and could not be read. The account itself was read: Disabled is true, Sessions is not known.
+	// An error of the read of the account is the error of AccountState, not this.
+	SessionsErr error
 }
 
 // A NopGateway is used when no identity-provider hook is configured: the

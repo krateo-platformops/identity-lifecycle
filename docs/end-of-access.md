@@ -15,7 +15,8 @@ At every pass over a Deactivated person, also after `GrantsRemoved` is `True`:
    At every pass over a Deactivated person the identity provider is asked for the person's open sessions (one extra read per person and pass, in the same pass over the account
    that says whether it is disabled: with 1,000 Deactivated people and the default poll of three minutes that is about 5.6 reads a second). If there is one, the person is signed out again
    and `status.sessionsLoggedOutAt` takes the new time, from which the window and `status.accessEndsBy` count; `GrantsRemoved` is `False` until the window has passed. If the sessions cannot be read,
-   `GrantsRemoved` is `False` (`Working`) and no time changes. A sign-out that is not made leaves the time unset until it is, and a pass that is cut off is repeated by the next one.
+   `GrantsRemoved` is `False` (`Working`) and no time changes; the search and the deletion of grants go on as usual, and the pass ends with an error that says only that
+   the sessions could not be read (what the server said is in the log), so that it is repeated with a back-off. An unread account (not only its sessions) ends the pass before anything is deleted. A sign-out that is not made leaves the time unset until it is, and a pass that is cut off is repeated by the next one.
    Only online sessions are looked at here; the consent and offline sessions of the clients are handled by the client-grant step.
 2. **Mark** (`userLifecycle.accessMark`): the person's namespaces, the ones that `namespaceSelector` finds whose `ownerAnnotation` annotation is exactly one of the person's
    proven platform usernames (never the provider's name unless it is proven to be the platform's), get the label `identity.krateo.io/access=none` (name and value are values). It is set before anything is
