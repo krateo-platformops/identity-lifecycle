@@ -273,8 +273,8 @@ YAML
 
   step "C8b. what $UPGRADE_FROM does with a request that holds a record (this tree's CRDs kept)"
   # A controller whose Go type has no spec.consent writes a request back WITHOUT it: the removal of its finalizer is an update of the
-  # whole object, and the rule "only spec.decision may change" refuses that. Where the old release knows the field (or does not write the
-  # whole object) the request goes. Either way the answer is MEASURED and printed; what is asserted is the control and the roll forward.
+  # whole object, and the rule "only spec.decision may change" refuses that. A start version below 0.24.0 is asserted to hang with that
+  # refusal; from 0.24.0 on (it declares the fields) the request must go. KNOWS says which, from the version compared as numbers.
   T_C8B=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   kubectl -n $NS "${DEC[@]}" delete accessrequest "$R_EN" --wait=false >/dev/null 2>&1 \
     && cpass "a decider's delete of the Rejected request that holds a record is accepted" || cfail "the delete of the request that holds a record was refused at once"
@@ -282,7 +282,7 @@ YAML
   if waitFor 60 sh -c "! kubectl -n $NS get accessrequest $R_EN >/dev/null 2>&1"; then
     echo "      measured: $UPGRADE_FROM finished the deletion of a request that holds a record"
     [ "$KNOWS" = 1 ] && cpass "$UPGRADE_FROM declares the field: the request that holds a record is deleted normally" \
-      || echo "      measured: (a start version that does not declare the field would be expected to hang here)"
+      || cfail "$UPGRADE_FROM does not declare the field and should hang on the deletion of a request that holds a record: it finished it"
   else
     [ "$KNOWS" = 1 ] && cfail "$UPGRADE_FROM should delete a request that holds a record normally, and it hangs"
     HUNG=1
@@ -315,14 +315,23 @@ YAML
   fi
   # A second form from the address of a request that holds a record: once confirmed, the repeat notice updates the whole request.
   # It goes through the old intake (its pod answers again: checked at the start of C8).
+  # This address already got a confirmation mail from this tree: count the mails of the START version's wording before the form (N0), wait
+  # for N0+1, and take the newest (the search lists the newest first); the subject is the start version's, by the same rule as above.
+  CONFIRM_SUBJECT_C8B_SAVED="$CONFIRM_SUBJECT"
+  case "$UPGRADE_FROM" in 0.[0-9].* | 0.1[0-9].* | 0.20.*) CONFIRM_SUBJECT="$CONFIRM_SUBJECT_OLD";; *) CONFIRM_SUBJECT="$CONFIRM_SUBJECT_NEW";; esac
+  N0=$(confmails "$E_C")
   T_REP=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   REPEAT_UID=""
   if [ "$(post "$(body "$E_C")")" = 202 ]; then
     cpass "the old intake files a second form from the address of a request that holds a record"
-    for _ in $(seq 1 30); do [ "$(confmails "$E_C")" -ge 1 ] && break; sleep 2; done
+    for _ in $(seq 1 30); do [ "$(confmails "$E_C")" -ge $((N0 + 1)) ] && break; sleep 2; done
+    cexpect "$([ "$(confmails "$E_C")" -ge $((N0 + 1)) ] && echo arrived)" arrived "a new confirmation mail arrived for the second form"
     link_parts "$E_C"
     if [ -n "$LTOK" ]; then
-      ask confirmations "$LSUB" "$LTOK" crep >/dev/null
+      cexpect "$(ask username-checks "$LSUB" "$LTOK" crep)" available "the second form's confirmation page accepts the name"
+      CONF_ANS=$(ask confirmations "$LSUB" "$LTOK" crep)
+      echo "      measured: the confirmation of the second form answers: $CONF_ANS"
+      case "$CONF_ANS" in http_*|"") cfail "the confirmation of the second form was not accepted ($CONF_ANS)";; *) cpass "the confirmation of the second form was accepted ($CONF_ANS)";; esac
       sleep 45
       REPEAT_UID=$(kubectl -n $NS get accessrequestsubmission "$LSUB" -o jsonpath='{.metadata.uid}' 2>/dev/null)
     else
@@ -331,8 +340,12 @@ YAML
   else
     cfail "the old intake did not accept the second form (HTTP $(cat "$W/resp" 2>/dev/null | cut -c1-200))"
   fi
+  CONFIRM_SUBJECT="$CONFIRM_SUBJECT_C8B_SAVED"
+  echo "      measured: 45 s after the confirmation the second submission is $([ -n "$REPEAT_UID" ] && echo STILL THERE || echo gone); refusals in the controller log since the form: $(kubectl -n krateo-system logs deploy/identity-lifecycle-controller --since-time="$T_REP" 2>&1 | grep -c 'only spec.decision may change')"
   if [ "$KNOWS" = 1 ]; then
     [ -z "$REPEAT_UID" ] && cpass "$UPGRADE_FROM declares the field: the repeated form is finished normally" || cfail "$UPGRADE_FROM left the repeated form in place"
+  else
+    [ -n "$REPEAT_UID" ] && cpass "$UPGRADE_FROM does not declare the field: the repeated form stays, as documented" || cfail "$UPGRADE_FROM finished the repeated form, which the documentation says it cannot"
   fi
   echo "      measured: 45 s after the confirmation the second submission is $([ -n "$REPEAT_UID" ] && echo STILL THERE || echo gone); refusals in the controller log since the form: $(kubectl -n krateo-system logs deploy/identity-lifecycle-controller --since-time="$T_REP" 2>&1 | grep -c 'only spec.decision may change')"
   # Forward again to this tree (the feature off, as before the way back): everything that hung finishes by itself.
