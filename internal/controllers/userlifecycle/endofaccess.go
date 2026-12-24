@@ -818,14 +818,19 @@ func (e *external) observeEnd(ctx context.Context, cr *userlifecyclev1alpha1.Use
 	// is taken from now. An empty condition (the first pass) and a True one do not wait longer.
 	pending := false
 	last, ok := e.deletions.last(cr.UID)
+	remembered := ok
 	if !ok && prev.Status == metav1.ConditionFalse {
 		e.deletions.note(cr.UID, now)
-		last, ok = now, true
+		last, ok, remembered = now, true, true
 	}
 	for _, at := range []*metav1.Time{cr.Status.LastGrantDeletedAt, cr.Status.LastMarkSetAt} {
 		if at != nil && at.Time.After(last) {
 			last, ok = at.Time, true // committed before the deletion or the mark: also after a restart
 		}
+	}
+	if ok && !remembered {
+		// Taken from the stored times: remembered, so that the rule above is only for the first pass of a process.
+		e.deletions.note(cr.UID, last)
 	}
 	if ok {
 		pending = now.Sub(last) < e.secondLook()
