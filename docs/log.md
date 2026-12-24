@@ -2,6 +2,7 @@
 
 ## Next release
 
+- CI: a manual workflow `hubspot-live` (workflow_dispatch only, needs the typed confirmation `test-account`) that runs a check program against a HubSpot developer test account with two keys held as repository secrets. It only exists on the default branch so that GitHub offers it; the program is on the branch it is started on, and on a branch without it the workflow fails at its first step. It never runs on a push, a pull request, a tag or a schedule.
 - UserLifecycle: when a person leaves, their GroupMemberships are also found by the id of the account (`spec.accountId`,
   `spec.expectedUserId`, and `status.userId` as an observation), not only by the label; another account's objects are never
   deleted, also with a matching label. New condition reason `MembershipUndecided`, new GroupMembership `status.userIdObservedAt`.
