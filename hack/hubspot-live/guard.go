@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 )
 
@@ -50,6 +51,29 @@ func checkAccount(ctx context.Context, a *api) (account, error) {
 		return account{}, errors.New("the account answered without a portal id: nothing was done")
 	}
 	return account{PortalID: d.PortalID, Type: d.AccountType, Hosting: d.DataHostingLocation, UIDomain: d.UIDomain}, nil
+}
+
+// allowedBase reports whether an address from the environment (HUBSPOT_API_URL, HUBSPOT_FORMS_URL) may receive the token and the test data: https
+// and a HubSpot host (hubapi.com, hubspot.com, hsforms.com), or a plain http address on this machine for a local test server. No user
+// information, query or fragment.
+func allowedBase(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Hostname() == "" {
+		return false
+	}
+	h := strings.ToLower(u.Hostname())
+	if u.Scheme == "http" {
+		return h == "localhost" || h == "127.0.0.1" || h == "::1"
+	}
+	if u.Scheme != "https" {
+		return false
+	}
+	for _, d := range []string{"hubapi.com", "hubspot.com", "hsforms.com"} {
+		if h == d || strings.HasSuffix(h, "."+d) {
+			return true
+		}
+	}
+	return false
 }
 
 // allowedDomain reports whether the domain is reserved for examples and tests (RFC 2606 / RFC 6761): no address of

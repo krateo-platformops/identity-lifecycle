@@ -43,6 +43,11 @@ func run() int {
 	if apiBase == "" {
 		apiBase = hubspot.DefaultAPIBaseURL
 	}
+	// The token is sent to this address: only HubSpot's own hosts over https (or a local test server).
+	if !allowedBase(apiBase) {
+		fmt.Println("REFUSED: HUBSPOT_API_URL is not https on a HubSpot host (or a local test server)")
+		return 2
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Minute)
@@ -64,6 +69,10 @@ func run() int {
 	forms := os.Getenv("HUBSPOT_FORMS_URL")
 	if forms == "" {
 		forms = formsURL(acc.Hosting)
+	}
+	if !allowedBase(forms) {
+		fmt.Println("REFUSED: HUBSPOT_FORMS_URL is not https on a HubSpot host (or a local test server)")
+		return 2
 	}
 	s := &suite{
 		admin: admin, acc: acc, domain: domain, forms: forms, apiBase: apiBase,

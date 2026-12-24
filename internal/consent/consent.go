@@ -124,9 +124,10 @@ func Hash(text string) string {
 	return hex.EncodeToString(h[:])
 }
 
-// Load reads and checks a catalog file.
+// Load reads and checks a catalog file. The path comes from the caller: the --consent-file flag or the CONSENT_FILE setting of a component,
+// which the chart sets to the mounted ConfigMap file.
 func Load(path string) (*Catalog, error) {
-	b, err := os.ReadFile(path)
+	b, err := os.ReadFile(path) // #nosec G304 -- operator-set path (flag or environment of the component), never request input
 	if err != nil {
 		return nil, fmt.Errorf("consent catalog: %w", err)
 	}

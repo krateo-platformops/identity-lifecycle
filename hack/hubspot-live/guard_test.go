@@ -127,3 +127,26 @@ func TestRedact(t *testing.T) {
 		t.Fatal("too long")
 	}
 }
+
+func TestAllowedBase(t *testing.T) {
+	for raw, want := range map[string]bool{
+		"https://api.hubapi.com":             true,
+		"https://api.hubspot.com/":           true,
+		"https://api-eu1.hsforms.com":        true,
+		"http://127.0.0.1:8080":              true,
+		"http://localhost:1":                 true,
+		"http://api.hubapi.com":              false,
+		"https://example.com":                false,
+		"https://api.hubapi.com.example.com": false,
+		"https://nothubapi.com":              false,
+		"https://user:pw@api.hubapi.com":     false,
+		"https://api.hubapi.com/?x=1":        false,
+		"ftp://api.hubapi.com":               false,
+		"":                                   false,
+		"https://":                           false,
+	} {
+		if got := allowedBase(raw); got != want {
+			t.Errorf("allowedBase(%q) = %v, want %v", raw, got, want)
+		}
+	}
+}

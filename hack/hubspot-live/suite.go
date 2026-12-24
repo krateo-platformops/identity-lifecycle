@@ -98,7 +98,7 @@ func (s *suite) newEmail(label string) string {
 }
 
 func (s *suite) token() string {
-	b, _ := os.ReadFile(s.tokenFile)
+	b, _ := os.ReadFile(s.tokenFile) // #nosec G304 -- the path is the temporary file this program created itself (os.CreateTemp, mode 0600)
 	return strings.TrimSpace(string(b))
 }
 
@@ -771,12 +771,12 @@ func (s *suite) matrixCell(ctx context.Context, sec, formKind, guid string, v va
 func (s *suite) rawSubmit(ctx context.Context, guid string, body map[string]any) (int, []byte) {
 	b, _ := json.Marshal(body)
 	u := fmt.Sprintf("%s/submissions/v3/integration/submit/%d/%s", strings.TrimSuffix(s.forms, "/"), s.acc.PortalID, guid)
-	req, err := http.NewRequestWithContext(ctx, "POST", u, strings.NewReader(string(b)))
+	req, err := http.NewRequestWithContext(ctx, "POST", u, strings.NewReader(string(b))) // #nosec G704 -- s.forms is checked by allowedBase (https on a HubSpot host, or a local test server)
 	if err != nil {
 		return 0, nil
 	}
 	req.Header.Set("Content-Type", "application/json")
-	res, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
+	res, err := (&http.Client{Timeout: 30 * time.Second}).Do(req) // #nosec G704 -- same address as the line above
 	if err != nil {
 		return 0, nil
 	}
@@ -1010,7 +1010,8 @@ func (s *suite) reportOut() {
 	}
 	fmt.Print(sb.String())
 	if f := os.Getenv("GITHUB_STEP_SUMMARY"); f != "" {
-		if w, err := os.OpenFile(f, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o644); err == nil {
+		// The runner sets GITHUB_STEP_SUMMARY to a file it has already created: the mode counts only if the file is new.
+		if w, err := os.OpenFile(f, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o600); err == nil { // #nosec G304 G703 -- the path is the runner's own summary file, set by the CI environment, not by input of the tests
 			_, _ = w.WriteString(sb.String())
 			_ = w.Close()
 		}

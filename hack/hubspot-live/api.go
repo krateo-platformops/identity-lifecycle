@@ -64,7 +64,7 @@ func (a *api) do(ctx context.Context, method, path string, body any) (int, []byt
 		}
 		rd = bytes.NewReader(b)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, a.base+path, rd)
+	req, err := http.NewRequestWithContext(ctx, method, a.base+path, rd) // #nosec G704 -- a.base is checked by allowedBase (https on a HubSpot host, or a local test server) before newAPI; path is built by this program
 	if err != nil {
 		return 0, nil, errors.New("cannot build the request")
 	}
@@ -72,7 +72,7 @@ func (a *api) do(ctx context.Context, method, path string, body any) (int, []byt
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	res, err := a.hc.Do(req)
+	res, err := a.hc.Do(req) // #nosec G704 -- same address as the line above: a.base is checked by allowedBase
 	if err != nil {
 		return 0, nil, errors.New("transport error")
 	}
