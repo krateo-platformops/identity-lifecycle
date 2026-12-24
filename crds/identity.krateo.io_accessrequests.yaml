@@ -411,20 +411,18 @@ spec:
                       rejected or active).'
                     type: string
                   cleanupStartedBy:
-                    description: 'CleanupStartedBy: how the cleanup of the CRM copy was
-                      started, retention''s sweep or the request''s deletion. Set once when
-                      the cleanup begins, kept across failed attempts, cleared when the result
-                      is recorded; it decides the text of the cleanup''s audit records. Empty
-                      is read as retention.'
+                    description: |-
+                      CleanupStartedBy: how the cleanup of the CRM copy was started, retention's sweep or the request's deletion (a decider's delete). Set once
+                      when the cleanup begins, kept across failed attempts, cleared when the result is recorded. It decides the text of the audit records of the
+                      cleanup, so that a record never says something that did not happen. Empty is read as retention.
                     enum:
                     - retention
                     - deletion
                     type: string
                   contactBeforeCopy:
-                    description: 'ContactBeforeCopy: whether the CRM already held a
-                      contact for the address just before the copy was sent (present or
-                      absent). Stored before the copy, written once and never replaced.
-                      Only absent lets a permanent removal happen.'
+                    description: |-
+                      ContactBeforeCopy: whether the CRM already held a contact for the address just before the copy was sent (present or
+                      absent). Stored before the copy, written once and never replaced. Only absent lets a permanent removal happen.
                     enum:
                     - absent
                     - present
@@ -435,10 +433,10 @@ spec:
                     format: date-time
                     type: string
                   copyAttemptedAt:
-                    description: 'CopyAttemptedAt: when the first attempt to send the
-                      copy began (the controller''s own clock), stored before the copy
-                      is sent and never replaced. A cleanup judges "created by this request"
-                      against it when copiedAt is missing.'
+                    description: |-
+                      CopyAttemptedAt: when the first attempt to send the copy began (the controller's own clock), stored BEFORE the copy is sent and
+                      never replaced. A copy whose answer was lost may have created the contact without copiedAt being set; a cleanup then judges
+                      "created by this request" against this time.
                     format: date-time
                     type: string
                   failures:
