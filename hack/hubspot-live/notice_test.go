@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -120,14 +121,19 @@ type standIn struct {
 	contacts  map[string]map[string]string // email -> properties
 	subs      map[string]bool
 	explained map[string]string
-	noConsent bool              // the stand-in never shows a consent to process
-	v3Status  int               // when set, the v3 status API answers with this status
-	needBasis bool              // a status update without a legal basis is refused
-	overwrite bool              // a submission with a legitimate-interest part changes the basis of a contact that was there
-	keepText  bool              // the stand-in keeps a legitimate-interest text in the explanation of the status
-	failBasis bool              // the stand-in refuses to set a legal basis afterwards
-	ids       map[string]string // object id -> email
-	idOf      map[string]string // email -> object id
+	v3Always  bool                        // the v3 status API says SUBSCRIBED for everybody
+	idNum     int64                       // when set, the subscription id is written as this JSON number
+	subPosts  map[string][]map[string]any // the SUBSCRIBED status calls received, by address
+	hideFor   time.Duration               // a contact is not found until this long after it was made
+	born      map[string]time.Time        // when each contact was made
+	noConsent bool                        // the stand-in never shows a consent to process
+	v3Status  int                         // when set, the v3 status API answers with this status
+	needBasis bool                        // a status update without a legal basis is refused
+	overwrite bool                        // a submission with a legitimate-interest part changes the basis of a contact that was there
+	keepText  bool                        // the stand-in keeps a legitimate-interest text in the explanation of the status
+	failBasis bool                        // the stand-in refuses to set a legal basis afterwards
+	ids       map[string]string           // object id -> email
+	idOf      map[string]string           // email -> object id
 }
 
 func (f *standIn) typeID() any {
@@ -145,6 +151,10 @@ func newStandIn() *standIn {
 func (f *standIn) ensure(email string) string {
 	if f.contacts[email] == nil {
 		f.contacts[email] = map[string]string{"createdate": "2026-01-01T00:00:00.000Z"}
+		if f.born == nil {
+			f.born = map[string]time.Time{}
+		}
+		f.born[email] = time.Now()
 	}
 	if f.idOf[email] == "" {
 		id := itoa(len(f.ids) + 2001)
@@ -241,6 +251,9 @@ func (f *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			key = e
 		}
 		props := f.contacts[key]
+		if f.hideFor > 0 && time.Since(f.born[key]) < f.hideFor {
+			props = nil
+		}
 		if props == nil {
 			write(404, map[string]string{"message": "not found"})
 			return
@@ -748,5 +761,52 @@ func TestTheStatusNoticeProbeRunsWithBothKeysAndThePersonWhoUnsubscribed(t *test
 	}
 	if !strings.Contains(got["a person who unsubscribed earlier"], "the same call again: status 200") {
 		t.Errorf("%s", got["a person who unsubscribed earlier"])
+	}
+}
+
+// The late search runs beside the other scenarios and shares the client: the probe is run with a contact that appears late, and under
+// -race its goroutine and the main one must not share a write.
+func TestTheCopyPathProbeWaitsForALateContactInTheBackgroundAndPrintsWhenItCame(t *testing.T) {
+	copyPathWait, copyPathPoll = 5*time.Millisecond, time.Millisecond
+	copyPathLate, copyPathLatePoll = 3*time.Second, 20*time.Millisecond
+	f := newStandIn()
+	f.hideFor = 300 * time.Millisecond
+	s := noticeSuite(t, f)
+	s.cfg = hubspot.Config{PortalID: "1", FormGUID: "ge", FormsBaseURL: s.forms, APIBaseURL: s.apiBase, ProcessingConsentText: "I agree.",
+		NewsletterSubscriptionTypeID: 5, NewsletterConsentText: "Newsletter.", PageURI: "https://example.com/r", PageName: "r"}
+	s.gw = hubspot.New(s.cfg)
+	f2, err := os.CreateTemp(t.TempDir(), "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f2.WriteString("prod")
+	_ = f2.Close()
+	s.tokenFile = f2.Name()
+	s.provArchive = hubspot.NewProviderOn(s.gw, s.cfg, s.tokenFile)
+	finish := s.scenarioCopyPath(context.Background())
+	// meanwhile another scenario uses the same client
+	for i := 0; i < 20; i++ {
+		_, _ = s.gw.Subscribed(context.Background(), s.ctrlTok, "x@example.com", s.typeID)
+		time.Sleep(10 * time.Millisecond)
+	}
+	finish()
+	var diff string
+	found := 0
+	for _, r := range s.rep.rows {
+		if r.section != "copy path" {
+			continue
+		}
+		if r.status == "FAIL" {
+			t.Errorf("%s: %s", r.name, r.text)
+		}
+		if r.name == "difference" {
+			diff = r.text
+		}
+		if strings.Contains(r.text, "seconds after the first send") {
+			found++
+		}
+	}
+	if found != 9 || !strings.Contains(diff, "every send got its contact") {
+		t.Fatalf("found %d, difference %q", found, diff)
 	}
 }
