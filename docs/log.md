@@ -2,6 +2,7 @@
 
 ## Next release
 
+- CI: a manual workflow `hubspot-live` (workflow_dispatch only, needs the typed confirmation `test-account`) that runs a check program against a HubSpot developer test account with two keys held as repository secrets. It only exists on the default branch so that GitHub offers it; the program is on the branch it is started on, and on a branch without it the workflow fails at its first step. It never runs on a push, a pull request, a tag or a schedule.
 - New, off by default: `identity-lifecycle events`, a reader that writes the identity provider's own stored events (Keycloak's user
   events: sign-ins and their failures, sign-outs, credential, address and profile changes, reset requests, outside providers linked and unlinked, accounts created) as audit records with
   the event's own time (`eventsReader.*`, docs/identity-provider-events.md). It needs the audit library v0.32.0 (this release raises the
