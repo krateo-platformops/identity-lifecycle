@@ -326,6 +326,11 @@ func TestTheNewsletterStepGivenUpAtTheMarginSaysSo(t *testing.T) {
 				if got > wantWake {
 					t.Fatalf("the poll hook waits %s, the margin is in %s", got, wantWake)
 				}
+			} else {
+				h.reconcile() // the decision is seen (the window starts here); the copy has not settled, so nothing is written for it yet
+				if cr := h.get(); cr.Status.DecidedAt == nil || cr.Status.CRM.Access != "" || cr.Status.CRM.NewsletterResult != "" {
+					t.Fatalf("precondition: decided, and neither the outcome nor the step written, status %+v", cr.Status)
+				}
 			}
 			writes := h.hs.Calls(hsSubscribe)
 			h.advance(retentionWindow - crmMargin(h.c.crm) + time.Second)
