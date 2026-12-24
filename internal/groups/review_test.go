@@ -354,7 +354,9 @@ func TestAMembershipByAccountIDIsDeclaredUnderTheReportedName(t *testing.T) {
 	byID.Spec.Username, byID.Spec.AccountID, byID.Status.Username = "", "id-1", "alice"
 	unknown := gm("by-id-unknown", "/tenants", "bob", true)
 	unknown.Spec.Username, unknown.Spec.AccountID = "", "id-2"
-	c := newClusterOn(t, byID, unknown)
+	loose := gm("by-id-not-helm", "/tenants", "carol", false) // the removal's own kind of object, by account id, with no name yet
+	loose.Spec.Username, loose.Spec.AccountID = "", "id-3"
+	c := newClusterOn(t, byID, unknown, loose)
 	d, _ := c.Declared(context.Background())
 	if !d.HasMembership("/tenants", "alice") {
 		t.Error("the name the provider reports is the declared name")
@@ -364,5 +366,11 @@ func TestAMembershipByAccountIDIsDeclaredUnderTheReportedName(t *testing.T) {
 	}
 	if ms := d.MembershipBy("/tenants", "alice"); len(ms) != 1 || ms[0].Name != "by-id" {
 		t.Errorf("by: %+v", ms)
+	}
+	if ms := d.MembershipBy("/tenants", ""); len(ms) != 0 {
+		t.Errorf("an empty name is nobody's: %+v", ms)
+	}
+	if ms, err := c.Memberships(context.Background(), "/tenants", ""); err != nil || len(ms) != 0 {
+		t.Errorf("the removal for an empty name ends nothing: %+v %v", ms, err)
 	}
 }
