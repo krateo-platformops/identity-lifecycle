@@ -141,6 +141,7 @@ hs_lock = threading.Lock()
 hs_contacts = {}   # email -> {"id", "createdate" (ISO), "props", "subscribed" (set of type ids)}
 hs_calls = []
 hs_fail = set()    # emails whose every call answers 503
+hs_staterr = set() # emails whose subscription status answers an error other than "no entry"
 hs_ids = itertools.count(1000)
 hs_blocked = []    # addresses a permanent delete by idProperty would have put on HubSpot's block list (must stay empty)
 
@@ -167,6 +168,10 @@ def hs_handle(h):
             return h.send(200, {})
         if p == "/__hs/remove":
             hs_contacts.pop(json.loads(raw)["email"], None)
+            return h.send(200, {})
+        if p == "/__hs/statuserr":
+            r = json.loads(raw)
+            (hs_staterr.add if r.get("on") else hs_staterr.discard)(r["email"])
             return h.send(200, {})
         if p == "/__hs/fail":
             r = json.loads(raw)
@@ -203,11 +208,16 @@ def hs_handle(h):
                     return h.send(503)
                 c = hs_contacts.get(email)
                 hs_calls.append({"t": now, "kind": "subscribed", "email": email})
-                if c is None:
-                    return h.send(404)
-                # every type of the account is listed: type 7 (the one the e2e configures) and type 8, a type nobody asks about
+                if email in hs_staterr:
+                    # an error that is NOT the "no entry" one: the controller must read it as no clear answer and remove nothing
+                    return h.send(200, {"status": "COMPLETE", "numErrors": 1, "results": [], "errors": [{"category": "VALIDATION_ERROR", "subCategory": "INVALID_SUBSCRIBER", "status": "error", "context": {"subscriberIdString": [email]}}]})
+                if c is None or not c["subscribed"]:
+                    # as measured on a real account: an address with no entry at all (an unknown address, or a contact nobody subscribed) answers 200,
+                    # COMPLETE, one error OBJECT_NOT_FOUND without a subCategory, and no entry
+                    return h.send(200, {"status": "COMPLETE", "numErrors": 1, "results": [], "errors": [{"category": "OBJECT_NOT_FOUND", "status": "error", "context": {"subscriberIdString": [email]}}]})
                 results = [{"subscriberIdString": email, "channel": "EMAIL", "subscriptionId": t, "status": "SUBSCRIBED", "legalBasis": "CONSENT_WITH_NOTICE"}
                            for t in sorted(c["subscribed"])]
+                # a subscriber also has the other types listed: type 7 (the one the e2e configures) and type 8, a type nobody asks about
                 for t in (7, 8):
                     if t not in c["subscribed"]:
                         results.append({"subscriberIdString": email, "channel": "EMAIL", "subscriptionId": t, "status": "NOT_SPECIFIED"})
@@ -721,7 +731,9 @@ expect "$(kubectl -n "$KS" get deploy identity-lifecycle-controller -o json | jq
 #   hs-us-new  a contact our submission creates, not subscribed -> ARCHIVED (no clearing write)
 mkar hs-us-sub hsussub true
 mkar hs-us-new hsusnew
-for r in hs-us-sub hs-us-new; do
+#   hs-us-oe   a contact our submission creates, the status answers an error that is NOT "no entry" -> KEPT (no clear answer), blocked, then ARCHIVED once it answers cleanly
+mkar hs-us-oe hsusoe
+for r in hs-us-sub hs-us-new hs-us-oe; do
   waitFor 60 phase_is "$r" Pending || fail "$r never reached Pending"
   waitFor 60 sh -c "[ \"\$(kubectl -n $KS exec deploy/stub -- wget -qO- http://127.0.0.1:8080/__hs/state | jq --arg e $(em $r) '[.calls[] | select(.email == \$e and .kind == \"form\")] | length')\" = 1 ]" \
     && pass "$r: its form submission reached the stand-in" || fail "$r: no form submission"
@@ -738,14 +750,16 @@ expect "$(hs_state | jq -c --arg e "$(em hs-us-sub)" '[.calls[] | select(.email 
 # So the decision is made once the copy has settled: the write then has the poll and the queue, and the window less the margin,
 # about 100 s, to come in. The wait is part of the arm's time and is not a pause for the sake of it: nothing else here waits for it.
 COPY_SETTLE_S=60
-for r in hs-us-sub hs-us-new; do
+for r in hs-us-sub hs-us-new hs-us-oe; do
   CA=$(date -d "$(ar "$r" '{.status.crm.copiedAt}')" +%s 2>/dev/null || echo 0)
   while [ "$(date +%s)" -lt $(( CA + COPY_SETTLE_S + 2 )) ]; do sleep 1; done
 done
 decide hs-us-sub Approved
 decide hs-us-new Approved
-for r in hs-us-sub hs-us-new; do waitFor 90 phase_is "$r" EmailQueued && pass "$r: user created, email queued" || { fail "$r: $(ar "$r" '{.status}')"; diagnose; }; done
-UID_USS=$(ar hs-us-sub '{.metadata.uid}'); UID_USN=$(ar hs-us-new '{.metadata.uid}')
+hs_post statuserr "{\"email\":\"$(em hs-us-oe)\",\"on\":true}"
+decide hs-us-oe Approved
+for r in hs-us-sub hs-us-new hs-us-oe; do waitFor 90 phase_is "$r" EmailQueued && pass "$r: user created, email queued" || { fail "$r: $(ar "$r" '{.status}')"; diagnose; }; done
+UID_USS=$(ar hs-us-sub '{.metadata.uid}'); UID_USN=$(ar hs-us-new '{.metadata.uid}'); UID_USO=$(ar hs-us-oe '{.metadata.uid}')
 waitFor 60 sh -c "[ \"\$(kubectl -n $KS exec deploy/stub -- wget -qO- http://127.0.0.1:8080/__hs/state | jq --arg e $(em hs-us-sub) '[.calls[] | select(.email == \$e and .kind == \"patch\")] | length')\" -ge 1 ]" || { fail "hs-us-sub: no decision-time update"
   echo "--- hs-us-sub at the moment of the failure ($(date -u +%FT%TZ)): status.crm, conditions, its lines in the controller's log"
   ar hs-us-sub '{.status.crm}{"\n"}{.status.conditions}{"\n"}'
@@ -756,6 +770,15 @@ expect "$(hs_state | jq -c --arg e "$(em hs-us-sub)" '[.calls[] | select(.email 
 for r in hs-us-sub hs-us-new; do
   waitFor $(( RET_S + 150 )) gone "$r" && pass "$r: deleted after the window" || { fail "$r still there: $(ar "$r" '{.status.crm} {.status.conditions}')"; diagnose; }
 done
+# hs-us-oe: the window is over, the status of its address answers an error that is not "no entry": nothing is removed, the request is held and says why
+waitFor $(( RET_S + 150 )) sh -c "[ \"\$(kubectl -n $NS get accessrequest hs-us-oe -o jsonpath='{.status.conditions[?(@.type==\"RetentionBlocked\")].reason}')\" = CRMCleanupPending ]" \
+  && pass "hs-us-oe: RetentionBlocked, reason CRMCleanupPending" || fail "hs-us-oe: reason '$(blocked hs-us-oe reason)'"
+exists hs-us-oe && pass "hs-us-oe: KEPT past the window" || fail "hs-us-oe was deleted although the status answer was not clear"
+case "$(blocked hs-us-oe message)" in *"no clear answer"*) pass "hs-us-oe: the condition says that the CRM gave no clear answer";; *) fail "hs-us-oe: message '$(blocked hs-us-oe message)'";; esac
+expect "$(( $(hs_n "$(em hs-us-oe)" archive) + $(hs_n "$(em hs-us-oe)" clear) ))" 0 "hs-us-oe: nothing was archived or cleared while the answer was not clear"
+hs_post statuserr "{\"email\":\"$(em hs-us-oe)\",\"on\":false}"
+waitFor 180 gone hs-us-oe && pass "hs-us-oe: once the answer is clear ('no entry'), it is archived and deleted" || { fail "hs-us-oe still there: $(ar hs-us-oe '{.status.crm} {.status.conditions}')"; diagnose; }
+expect "$(hs_n "$(em hs-us-oe)" archive)" 1 "hs-us-oe: its contact was ARCHIVED, once"
 hs_has "$(em hs-us-sub)" && pass "hs-us-sub: its contact is KEPT in HubSpot" || fail "hs-us-sub: its contact is gone"
 expect "$(hs_n "$(em hs-us-sub)" archive)" 0 "hs-us-sub (subscribed): NOT archived"
 expect "$(hs_n "$(em hs-us-sub)" clear)" 1 "hs-us-sub: one clearing update"

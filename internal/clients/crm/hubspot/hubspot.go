@@ -414,6 +414,22 @@ func (f *flexID) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
+// The one error HubSpot answers (status COMPLETE, HTTP 200) for an address that has no subscription entry at all, as measured: the category
+// OBJECT_NOT_FOUND and no subCategory. Any other error, or one with a subCategory, stays unclear.
+const noEntryCategory = "OBJECT_NOT_FOUND"
+
+// noEntryAnswer: exactly one error, exactly the measured category with no subCategory, and no entry of any type.
+func noEntryAnswer(numErrors, entries int, errs []struct {
+	Category    string `json:"category"`
+	SubCategory any    `json:"subCategory"`
+}) bool {
+	if numErrors != 1 || len(errs) != 1 || entries != 0 || errs[0].Category != noEntryCategory {
+		return false
+	}
+	sub := errs[0].SubCategory
+	return sub == nil || sub == ""
+}
+
 func unclear(format string, a ...any) error {
 	return &crm.UnclearError{Reason: fmt.Sprintf(format, a...)}
 }
@@ -438,10 +454,13 @@ func (c *Client) Subscribed(ctx context.Context, token, email string, subscripti
 		return Subscription{}, w, err
 	}
 	var out struct {
-		Status    string            `json:"status"`
-		NumErrors int               `json:"numErrors"`
-		Errors    []json.RawMessage `json:"errors"`
-		Results   []struct {
+		Status    string `json:"status"`
+		NumErrors int    `json:"numErrors"`
+		Errors    []struct {
+			Category    string `json:"category"`
+			SubCategory any    `json:"subCategory"`
+		} `json:"errors"`
+		Results []struct {
 			SubscriptionID flexID `json:"subscriptionId"`
 			Status         string `json:"status"`
 			LegalBasis     string `json:"legalBasis"`
@@ -474,6 +493,10 @@ func (c *Client) Subscribed(ctx context.Context, token, email string, subscripti
 		default:
 			unknown = true
 		}
+	}
+	if noEntryAnswer(out.NumErrors, len(out.Results), out.Errors) {
+		// HubSpot's own way to say that the address has no entry for any type: nothing was ever answered, so it is not subscribed.
+		return Subscription{Status: "NO_ENTRY"}, w, nil
 	}
 	switch {
 	case out.NumErrors > 0 || len(out.Errors) > 0:

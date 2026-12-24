@@ -73,3 +73,44 @@ func TestUnclearAnswerRemovesNothing(t *testing.T) {
 		}
 	}
 }
+
+// The one measured error with no entry at all is "not subscribed"; every other shape stays unclear.
+func TestSubscribedNoEntryIsRecognisedOnlyByTheExactMeasuredShape(t *testing.T) {
+	status, body := http.StatusOK, ""
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+	c := New(Config{APIBaseURL: srv.URL})
+	one := `{"category":"OBJECT_NOT_FOUND","status":"error","message":"x","context":{"subscriberIdString":["a"]}}`
+	for _, tc := range []struct {
+		name, body string
+		clear      bool
+	}{
+		{"the measured error and no entry", `{"status":"COMPLETE","numErrors":1,"errors":[` + one + `],"results":[]}`, true},
+		{"two errors", `{"status":"COMPLETE","numErrors":2,"errors":[` + one + `,` + one + `],"results":[]}`, false},
+		{"another category", `{"status":"COMPLETE","numErrors":1,"errors":[{"category":"OTHER"}],"results":[]}`, false},
+		{"another subCategory", `{"status":"COMPLETE","numErrors":1,"errors":[{"category":"OBJECT_NOT_FOUND","subCategory":"OTHER"}],"results":[]}`, false},
+		{"the category with an empty subCategory", `{"status":"COMPLETE","numErrors":1,"errors":[{"category":"OBJECT_NOT_FOUND","subCategory":""}],"results":[]}`, true},
+		{"the error and an entry of another type", `{"status":"COMPLETE","numErrors":1,"errors":[` + one + `],"results":[{"subscriptionId":8,"status":"SUBSCRIBED"}]}`, false},
+		{"the error and an entry of the type", `{"status":"COMPLETE","numErrors":1,"errors":[` + one + `],"results":[{"subscriptionId":7,"status":"UNSUBSCRIBED"}]}`, false},
+		{"the error but not complete", `{"status":"PENDING","numErrors":1,"errors":[` + one + `],"results":[]}`, false},
+		{"numErrors 1 and no error listed", `{"status":"COMPLETE","numErrors":1,"results":[]}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body = tc.body
+			sub, _, err := c.Subscribed(context.Background(), "tok", "a@example.com", 7)
+			if tc.clear {
+				if err != nil || sub.Subscribed {
+					t.Fatalf("want a clear 'not subscribed', got %+v %v", sub, err)
+				}
+				return
+			}
+			var u *crm.UnclearError
+			if err == nil || !errors.As(err, &u) || sub.Status != "" {
+				t.Fatalf("want an unclear error, got %+v %v", sub, err)
+			}
+		})
+	}
+}
