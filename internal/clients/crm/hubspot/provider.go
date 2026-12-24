@@ -102,33 +102,23 @@ func (p *Provider) CleanupAddress() string { return p.gw.APIAddress() }
 // CopyRequest implements crm.Provider: the Forms API submission, from which HubSpot creates or
 // updates the contact.
 func (p *Provider) CopyRequest(ctx context.Context, r crm.Request) (crm.Write, error) {
-	sub := Submission{
+	return p.gw.SubmitForm(ctx, submissionOf(r))
+}
+
+func submissionOf(r crm.Request) Submission {
+	return Submission{
 		Email: r.Email, FirstName: r.FirstName, LastName: r.LastName, Company: r.Company,
 		Country: r.Country, Phone: r.Phone, Username: r.Username, UseCase: r.UseCase,
 		ConsentProcessing: r.ConsentProcessing, ConsentNewsletter: r.ConsentNewsletter,
 		ProcessingConsentText: r.ProcessingConsentText, NewsletterConsentText: r.NewsletterConsentText,
 		ProcessingKind: r.ProcessingKind,
 	}
-	w, err := p.gw.SubmitForm(ctx, sub)
-	if err != nil || sub.ProcessingKind != ProcessingNotice || p.notice.after == nil {
-		return w, err
-	}
-	// A notice whose form does not carry its legal basis: the basis is set on the contact now that the form was accepted. The contact
-	// may not be there yet (HubSpot makes it a moment after the form): then the copy is retried, the form is accepted again and the
-	// basis tried again, and the condition says so.
-	props := p.notice.after(sub)
-	if len(props) == 0 {
-		return w, nil
-	}
-	tok, terr := p.token()
-	if terr != nil {
-		return w, &crm.CopyError{Reason: "the notice was copied but the legal basis cannot be set on the contact: the private-app token is unreadable; the copy is retried", Sent: true}
-	}
-	uw, uerr := p.gw.UpdateContact(ctx, tok, ContactRef{Email: r.Email}, props)
-	if uerr != nil {
-		return uw, &crm.CopyError{Reason: "the notice was copied but its legal basis is not set on the contact yet (the contact may not exist yet); the copy is retried", Sent: true}
-	}
-	return uw, nil
+}
+
+// CanCopy implements crm.Provider: the legal part of the form can be formed, with no call to HubSpot.
+func (p *Provider) CanCopy(r crm.Request) error {
+	_, err := legalPartOf(p.cfg, p.notice, submissionOf(r))
+	return err
 }
 
 // ContactBeforeCopy implements crm.Provider: a live contact for the address, found by the address (a contact in the recycle bin
@@ -176,6 +166,13 @@ func (p *Provider) RecordOutcome(ctx context.Context, r crm.Request, o crm.Outco
 	}
 	if o.DecidedAt != nil {
 		props[PropertyDecidedAt] = strconv.FormatInt(o.DecidedAt.UnixMilli(), 10)
+	}
+	// The legal basis of a notice, for the forms that do not carry it: only on a contact this request's copy created. A contact
+	// that was there before may hold another basis ("customer"); no answer is taken as that.
+	if r.ProcessingKind == ProcessingNotice && o.ContactBeforeCopy == crm.ContactAbsent && p.notice.after != nil {
+		for k, v := range p.notice.after(submissionOf(r)) {
+			props[k] = v
+		}
 	}
 	return p.gw.UpdateContact(ctx, token, contactRef(r), props)
 }

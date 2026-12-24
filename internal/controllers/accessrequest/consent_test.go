@@ -223,4 +223,9 @@ func TestCopyOfANoticeThatCannotBeFormedSaysWhy(t *testing.T) {
 		!strings.Contains(c.Message, "newsletterSubscriptionTypeId") {
 		t.Fatalf("calls %d crm %+v cond %+v", h.hs.Calls(hsForm), got.Status.CRM, c)
 	}
+	// A copy that cannot be formed is no attempt: the time a cleanup reads as "a contact may have been created" is not stored, and no
+	// call of any kind reached the CRM for the form.
+	if got.Status.CRM.CopyAttemptedAt != nil {
+		t.Fatalf("a copy that cannot be formed counts as attempted: %+v", got.Status.CRM)
+	}
 }

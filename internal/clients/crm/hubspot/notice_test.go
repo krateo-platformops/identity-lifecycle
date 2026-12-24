@@ -68,8 +68,8 @@ func TestNoticeBodiesNeverClaimConsent(t *testing.T) {
 						body, err := noticeClient(form, cfg).SubmissionBody(sub, time.Now())
 						if err != nil {
 							var ce *crm.CopyError
-							if !errors.As(err, &ce) || ce.Sent || ce.Reason == "" {
-								t.Fatalf("%s: a refusal must be a copy error that sent nothing and says why: %v", name, err)
+							if !errors.As(err, &ce) || ce.Reason == "" {
+								t.Fatalf("%s: a refusal must be a copy error that says why: %v", name, err)
 							}
 							continue
 						}
@@ -141,7 +141,7 @@ func TestNoticeAsLegitimateInterest(t *testing.T) {
 	// Without a subscription type the legal basis has nothing to hang on: held, and the reason names the key.
 	_, err = noticeClient(noticeAsLegitimateInterest, Config{ProcessingConsentText: noticeText}).SubmissionBody(Submission{Email: "a@example.invalid", ProcessingKind: ProcessingNotice}, time.Now())
 	var ce *crm.CopyError
-	if !errors.As(err, &ce) || ce.Sent || !strings.Contains(ce.Reason, "newsletterSubscriptionTypeId") {
+	if !errors.As(err, &ce) || !strings.Contains(ce.Reason, "newsletterSubscriptionTypeId") {
 		t.Fatalf("a notice without a subscription type must say which key is missing: %v", err)
 	}
 }
@@ -160,55 +160,93 @@ func TestNoticeWithoutLegalPart(t *testing.T) {
 		t.Fatalf("%v %s", err, body)
 	}
 
-	// The provider: the basis is written to the contact once the form was accepted.
-	f := &fake{}
-	p := NewProviderOn(f, Config{ProcessingConsentText: noticeText}, tokenFile(t, "TOKEN"))
-	p.notice = noticeWithoutLegalPart
+}
+
+// Outcome B at the provider: the copy is ONE call (the form), whatever HubSpot does with the contact afterwards, so a contact that is
+// not there yet cannot make the form go twice; the legal basis is written with the outcome update, and only to a contact this request's
+// copy created.
+func TestNoticeWithoutLegalPartWritesTheBasisWithTheOutcome(t *testing.T) {
 	r := crm.Request{Email: "a@example.invalid", Username: "u", ProcessingKind: ProcessingNotice, ProcessingConsentText: noticeText}
-	if _, err := p.CopyRequest(context.Background(), r); err != nil {
+	newP := func(f *fake) *Provider {
+		p := NewProviderOn(f, Config{ProcessingConsentText: noticeText}, tokenFile(t, "TOKEN"))
+		p.notice = noticeWithoutLegalPart
+		return p
+	}
+	// The copy: exactly the form, and nothing else, even though the contact would not be found yet.
+	f := &fake{updateErr: errors.New("not found"), findErr: errors.New("not found")}
+	p := newP(f)
+	for i := 0; i < 10; i++ {
+		if _, err := p.CopyRequest(context.Background(), r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := strings.Join(f.calls, ","); got != strings.Repeat("submit,", 9)+"submit" {
+		t.Fatalf("a copy made calls other than the form: %s", got)
+	}
+	// The outcome: the basis only when the answer stored before the copy is "absent".
+	for answer, want := range map[string]bool{crm.ContactAbsent: true, crm.ContactPresent: false, "": false} {
+		f := &fake{}
+		if _, err := newP(f).RecordOutcome(context.Background(), r, crm.Outcome{Access: crm.AccessApproved, ContactBeforeCopy: answer}); err != nil {
+			t.Fatal(err)
+		}
+		if _, has := f.updated[PropertyLegalBasis]; has != want || (want && f.updated[PropertyLegalBasis] != legalBasisLeadValue) {
+			t.Fatalf("answer %q: legal basis written = %v, want %v (%v)", answer, has, want, f.updated)
+		}
+	}
+	// A request whose first tick was a consent never gets it (control).
+	f = &fake{}
+	rc := r
+	rc.ProcessingKind = "consent"
+	if _, err := newP(f).RecordOutcome(context.Background(), rc, crm.Outcome{Access: crm.AccessApproved, ContactBeforeCopy: crm.ContactAbsent}); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Join(f.calls, ",") != "submit,update" || f.updated[PropertyLegalBasis] != legalBasisLeadValue || f.ref.Email != "a@example.invalid" {
-		t.Fatalf("%v %v %v", f.calls, f.updated, f.ref)
-	}
-	// A request whose first tick was a consent writes nothing more (control).
-	f = &fake{}
-	p = NewProviderOn(f, Config{ProcessingConsentText: "EXAMPLE consent"}, tokenFile(t, "TOKEN"))
-	p.notice = noticeWithoutLegalPart
-	if _, err := p.CopyRequest(context.Background(), crm.Request{Email: "a@example.invalid", Username: "u", ProcessingKind: "consent"}); err != nil || strings.Join(f.calls, ",") != "submit" {
-		t.Fatalf("%v %v", err, f.calls)
-	}
-	// The contact may not exist yet: the copy says that the form went and the basis is missing, so that it is retried and not lost.
-	f = &fake{updateErr: errors.New("not found")}
-	p = NewProviderOn(f, Config{ProcessingConsentText: noticeText}, tokenFile(t, "TOKEN"))
-	p.notice = noticeWithoutLegalPart
-	_, err = p.CopyRequest(context.Background(), r)
-	var ce *crm.CopyError
-	if !errors.As(err, &ce) || !ce.Sent || !strings.Contains(ce.Reason, "legal basis") {
-		t.Fatalf("a basis that could not be set must be said, as a copy that was sent: %v", err)
+	if _, has := f.updated[PropertyLegalBasis]; has {
+		t.Fatalf("a consent got a legal basis: %v", f.updated)
 	}
 }
 
-// Outcome A writes nothing after the form (control for the test above).
-func TestNoticeAsLegitimateInterestWritesNothingAfter(t *testing.T) {
+// Outcome A writes no legal basis with the outcome (control for the test above).
+func TestNoticeAsLegitimateInterestWritesNoBasisWithTheOutcome(t *testing.T) {
 	f := &fake{}
 	p := NewProviderOn(f, Config{ProcessingConsentText: noticeText, NewsletterSubscriptionTypeID: typeID}, tokenFile(t, "TOKEN"))
 	p.notice = noticeAsLegitimateInterest
-	if _, err := p.CopyRequest(context.Background(), crm.Request{Email: "a@example.invalid", Username: "u", ProcessingKind: ProcessingNotice, ProcessingConsentText: noticeText}); err != nil {
+	r := crm.Request{Email: "a@example.invalid", Username: "u", ProcessingKind: ProcessingNotice, ProcessingConsentText: noticeText}
+	if _, err := p.RecordOutcome(context.Background(), r, crm.Outcome{Access: crm.AccessApproved, ContactBeforeCopy: crm.ContactAbsent}); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Join(f.calls, ",") != "submit" {
-		t.Fatalf("%v", f.calls)
+	if _, has := f.updated[PropertyLegalBasis]; has {
+		t.Fatalf("%v", f.updated)
 	}
 }
 
-// Without any text a notice is not sent, in either form, and the reason says so.
-func TestNoticeWithoutTextIsHeldAndSaysSo(t *testing.T) {
-	for name, form := range noticeForms {
-		_, err := noticeClient(form, Config{NewsletterSubscriptionTypeID: typeID}).SubmissionBody(Submission{Email: "a@example.invalid", ProcessingKind: ProcessingNotice}, time.Now())
-		var ce *crm.CopyError
-		if !errors.As(err, &ce) || ce.Sent || !strings.Contains(ce.Reason, "no notice text") {
-			t.Fatalf("%s: %v", name, err)
-		}
+// CanCopy forms the legal part without any call, and says why a copy cannot be made.
+func TestCanCopyAnswersWithoutACall(t *testing.T) {
+	f := &fake{}
+	p := NewProviderOn(f, Config{NewsletterSubscriptionTypeID: typeID}, tokenFile(t, "TOKEN"))
+	p.notice = noticeAsLegitimateInterest
+	var ce *crm.CopyError
+	if err := p.CanCopy(crm.Request{Email: "a@example.invalid", ProcessingKind: ProcessingNotice}); !errors.As(err, &ce) || !strings.Contains(ce.Reason, "no notice text") {
+		t.Fatalf("%v", err)
+	}
+	if err := p.CanCopy(crm.Request{Email: "a@example.invalid", ProcessingKind: "consent", ConsentProcessing: true}); !errors.As(err, &ce) || !strings.Contains(ce.Reason, "no processing consent text") {
+		t.Fatalf("the case of a request that records no text must be held too: %v", err)
+	}
+	if err := p.CanCopy(crm.Request{Email: "a@example.invalid", ProcessingKind: ProcessingNotice, ProcessingConsentText: noticeText}); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.calls) != 0 {
+		t.Fatalf("CanCopy called HubSpot: %v", f.calls)
+	}
+}
+
+// Without any text form A does not send a notice, and the reason says so; form B does not send the text, so it needs none.
+func TestNoticeWithoutTextIsHeldByFormAAndSaysSo(t *testing.T) {
+	_, err := noticeClient(noticeAsLegitimateInterest, Config{NewsletterSubscriptionTypeID: typeID}).SubmissionBody(Submission{Email: "a@example.invalid", ProcessingKind: ProcessingNotice}, time.Now())
+	var ce *crm.CopyError
+	if !errors.As(err, &ce) || !strings.Contains(ce.Reason, "no notice text") {
+		t.Fatalf("%v", err)
+	}
+	if _, err := noticeClient(noticeWithoutLegalPart, Config{}).SubmissionBody(Submission{Email: "a@example.invalid", ProcessingKind: ProcessingNotice}, time.Now()); err != nil {
+		t.Fatalf("form B needs no text: %v", err)
 	}
 }

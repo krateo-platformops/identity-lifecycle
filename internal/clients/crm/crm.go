@@ -59,6 +59,9 @@ type Outcome struct {
 	Access string
 	// DecidedAt is when the decision was made; nil when not known.
 	DecidedAt *time.Time
+	// ContactBeforeCopy is the answer stored before the copy (ContactAbsent, ContactPresent; empty when there is none). A provider
+	// that sets a property on a contact only the copy created reads it here.
+	ContactBeforeCopy string
 }
 
 // The decisions a cleanup is told of (Origin.Decision). A cleanup follows the request's settled decision; anything else is not read
@@ -129,13 +132,10 @@ type ActionError struct{ Needed string }
 
 func (e *ActionError) Error() string { return "the CRM did not remove the contact: " + e.Needed }
 
-// A CopyError is a copy that the provider cannot make, or cannot finish, for a reason the person who runs the installation can act
-// on: Reason says it, names no person and no address, and goes into the request's condition as it is. Sent is false when nothing
-// reached the CRM (no write happened, so none is recorded) and true when the first write was made and a later one failed.
-type CopyError struct {
-	Reason string
-	Sent   bool
-}
+// A CopyError is a copy that the provider cannot make: Reason says why, names no person and no address, and goes into the
+// request's condition as it is. Nothing reached the CRM and no attempt is recorded: it is returned by Provider.CanCopy, before
+// the time of the first attempt is stored.
+type CopyError struct{ Reason string }
 
 func (e *CopyError) Error() string { return e.Reason }
 
@@ -143,6 +143,10 @@ func (e *CopyError) Error() string { return e.Reason }
 type Provider interface {
 	// Name is the provider's name, as `provider` is set in the values: "hubspot".
 	Name() string
+	// CanCopy reports, without any call to the CRM, whether the request can be copied as it is (its texts, the provider's settings).
+	// A *CopyError says why not. Asked before the time of the first attempt is stored: a copy that cannot be formed is no attempt,
+	// and a cleanup reads that time as "this request may have created the contact".
+	CanCopy(r Request) error
 	// CopyRequest copies a new request into the CRM. Done only on the CRM's acceptance.
 	CopyRequest(ctx context.Context, r Request) (Write, error)
 	// ContactBeforeCopy reports whether the CRM already holds a contact for the request's address. Asked before the copy is sent; an

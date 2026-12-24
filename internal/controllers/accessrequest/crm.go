@@ -175,6 +175,12 @@ func (e *external) crmWrite(ctx context.Context, cr *accessrequestv1alpha1.Acces
 		if req, err = e.crmRequestWithTexts(cr); err != nil {
 			break
 		}
+		// A copy that cannot be formed (a text, a setting) is held HERE, before the time of the first attempt is stored: it is no
+		// attempt, and a cleanup that read the time as "a contact may have been created" could take a contact that somebody else
+		// creates later for ours.
+		if err = e.crm.CanCopy(req); err != nil {
+			break
+		}
 		// The time of the first attempt is stored BEFORE the form is sent and never replaced: a copy whose answer is lost may have created
 		// the contact without copiedAt being set, and a cleanup then judges "created by this request" against this time.
 		if cr.Status.CRM == nil || cr.Status.CRM.CopyAttemptedAt == nil {
@@ -199,6 +205,9 @@ func (e *external) crmWrite(ctx context.Context, cr *accessrequestv1alpha1.Acces
 			t := cr.Status.DecidedAt.Time
 			o.DecidedAt = &t
 		}
+		if cr.Status.CRM != nil {
+			o.ContactBeforeCopy = cr.Status.CRM.ContactBeforeCopy
+		}
 		w, err = e.crm.RecordOutcome(cctx, crmRequest(cr), o)
 	default:
 		return false
@@ -208,7 +217,7 @@ func (e *external) crmWrite(ctx context.Context, cr *accessrequestv1alpha1.Acces
 	var cte *consentTextError
 	var cpe *crm.CopyError
 	asCopy := errors.As(err, &cpe)
-	held := errors.As(err, &cte) || (asCopy && !cpe.Sent)
+	held := errors.As(err, &cte) || asCopy
 	if step != crmLook && !held { // the look-up is a read: nothing was written, so there is no write to record
 		e.emitCRM(ctx, cr, action, verb, address, idp.Write(w), err)
 	}
