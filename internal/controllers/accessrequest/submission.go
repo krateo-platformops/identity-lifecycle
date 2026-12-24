@@ -453,6 +453,7 @@ func (r *SubmissionReconciler) persist(ctx context.Context, sub *accessrequestv1
 func persistSubmission(ctx context.Context, kube client.Client, reader client.Reader, sub *accessrequestv1alpha1.AccessRequestSubmission,
 	mutate func(*accessrequestv1alpha1.AccessRequestSubmission)) error {
 	mutate(sub)
+	uid := sub.UID // from before the first write: a refused one may leave sub changed
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		err := kube.Status().Update(ctx, sub)
 		if !kerrors.IsConflict(err) {
@@ -461,6 +462,9 @@ func persistSubmission(ctx context.Context, kube client.Client, reader client.Re
 		fresh := &accessrequestv1alpha1.AccessRequestSubmission{}
 		if gerr := reader.Get(ctx, client.ObjectKeyFromObject(sub), fresh); gerr != nil {
 			return gerr
+		}
+		if fresh.UID != uid { // another submission of the same name: nothing of this one is written to it
+			return kerrors.NewNotFound(accessrequestv1alpha1.SchemeGroupVersion.WithResource(accessrequestv1alpha1.AccessRequestSubmissionResource).GroupResource(), sub.Name)
 		}
 		mutate(fresh)
 		*sub = *fresh
