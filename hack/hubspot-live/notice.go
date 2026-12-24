@@ -25,6 +25,10 @@ const noticeSec = "notice cells"
 // How long the cells wait for HubSpot to write the subscription status and the properties after the contact exists (the tests shorten them).
 var noticeSettle, noticeSettleAfterSet = 8 * time.Second, 3 * time.Second
 
+// The controls measure how long a trace takes to become visible: they poll every noticeMeasurePoll for up to noticeMeasureMax, and every
+// other cell then waits at least twice the longest time measured, and never less than noticeSettle.
+var noticeMeasurePoll, noticeMeasureMax = 4 * time.Second, 120 * time.Second
+
 // noticeText is the made-up notice a cell sends; it never contains the word the detector looks for.
 const noticeText = "Test notice text, made up for the live run: it only says that the person has read a notice."
 
@@ -105,11 +109,39 @@ func consentFindings(props map[string]string, st []statusEntry) []string {
 		}
 	}
 	for _, x := range st {
-		if strings.EqualFold(x.Basis, "CONSENT_WITH_NOTICE") {
+		if isConsentBasis(x.Basis) {
 			out = append(out, "subscription status ("+x.API+") with legal basis "+x.Basis)
 		}
 	}
 	return out
+}
+
+// isConsentBasis: the status bases that say consent. PROCESS_AND_STORE ("process and store the person's data") is the one that sounds
+// most like a consent to process, so it counts as one.
+func isConsentBasis(b string) bool {
+	return strings.EqualFold(b, "CONSENT_WITH_NOTICE") || strings.EqualFold(b, "PROCESS_AND_STORE")
+}
+
+// knownBases are the status legal bases the documentation lists; any other found is printed.
+var knownBases = map[string]bool{"CONSENT_WITH_NOTICE": true, "LEGITIMATE_INTEREST_CLIENT": true, "LEGITIMATE_INTEREST_OTHER": true,
+	"LEGITIMATE_INTEREST_PQL": true, "NON_GDPR": true, "PERFORMANCE_OF_CONTRACT": true, "PROCESS_AND_STORE": true}
+
+// basesOf lists every status basis found, and those that are not in the documented list.
+func basesOf(st []statusEntry) (found, unknown []string) {
+	seen := map[string]bool{}
+	for _, x := range st {
+		if x.Basis == "" || seen[x.Basis] {
+			continue
+		}
+		seen[x.Basis] = true
+		found = append(found, x.Basis)
+		if !knownBases[strings.ToUpper(x.Basis)] {
+			unknown = append(unknown, x.Basis)
+		}
+	}
+	sort.Strings(found)
+	sort.Strings(unknown)
+	return
 }
 
 // subscribedIn lists the subscription statuses that say SUBSCRIBED, whichever type.
@@ -132,11 +164,41 @@ type cellResult struct {
 	subscribed []string
 	textIn     []string
 	note       string
+	unread     []string // reads HubSpot did not answer: what they would have shown is unknown
+	blindCons  bool     // the controls showed no consent to process anywhere: "no consent" proves nothing
+	blindSub   bool     // the controls showed no subscription: "nobody subscribed" proves nothing
+	seen       bool     // a control: its trace became visible
+	seenAfter  time.Duration
 }
 
-// usable is the hard criterion: the contact was made, HubSpot nowhere records a consent, and nobody is subscribed.
-func (c cellResult) usable() bool {
-	return c.refused == "" && c.made && len(c.consent) == 0 && len(c.subscribed) == 0
+// verdict is yes, no or UNDECIDED. Yes is proof: the contact was made, every read was answered, the controls showed that a consent and a
+// subscription would have been seen, and none was. A consent or a subscription found is no, whatever else was not read.
+func (c cellResult) verdict() string {
+	switch {
+	case c.refused != "" || !c.made:
+		return "no"
+	case len(c.consent) > 0 || len(c.subscribed) > 0:
+		return "no"
+	case len(c.unread) > 0 || c.blindCons || c.blindSub:
+		return "UNDECIDED"
+	}
+	return "yes"
+}
+
+// usable is the hard criterion; only the verdict "yes" is usable.
+func (c cellResult) usable() bool { return c.verdict() == "yes" }
+
+// why says what an UNDECIDED verdict lacks.
+func (c cellResult) why() string {
+	var w []string
+	if c.blindCons {
+		w = append(w, "HubSpot showed no consent in the control: not visible")
+	}
+	if c.blindSub {
+		w = append(w, "HubSpot showed no subscription in the control: not visible")
+	}
+	w = append(w, c.unread...)
+	return strings.Join(w, "; ")
 }
 
 func yn(b bool) string {
@@ -156,14 +218,33 @@ func listIf(l []string) string {
 // line is the last line of a cell.
 func (c cellResult) line() string {
 	if c.refused != "" {
-		return "refused by HubSpot: " + c.refused + " | contact made: no | consent shown by HubSpot: no | subscription: no | usable: no" + noteIf(c.note)
+		return "refused by HubSpot: " + c.refused + " | contact made: no | consent shown by HubSpot: - | subscription: - | usable: no" + noteIf(c.note)
 	}
 	where := "stored nowhere readable"
 	if len(c.textIn) > 0 {
 		where = strings.Join(c.textIn, ", ")
 	}
+	cons, sub := yn(len(c.consent) > 0), yn(len(c.subscribed) > 0)
+	if len(c.consent) == 0 && c.blindCons {
+		cons = "not visible"
+	}
+	if len(c.subscribed) == 0 && c.blindSub {
+		sub = "not visible"
+	}
+	if len(c.unread) > 0 {
+		if len(c.consent) == 0 {
+			cons += " (some reads not answered)"
+		}
+		if len(c.subscribed) == 0 {
+			sub += " (some reads not answered)"
+		}
+	}
+	v := c.verdict()
+	if v == "UNDECIDED" {
+		v += " (" + c.why() + ")"
+	}
 	return fmt.Sprintf("contact made: %s | consent shown by HubSpot: %s%s | subscription: %s%s | notice text: %s | usable: %s%s",
-		yn(c.made), yn(len(c.consent) > 0), listIf(c.consent), yn(len(c.subscribed) > 0), listIf(c.subscribed), where, yn(c.usable()), noteIf(c.note))
+		yn(c.made), cons, listIf(c.consent), sub, listIf(c.subscribed), where, v, noteIf(c.note))
 }
 
 func noteIf(n string) string {
@@ -255,12 +336,25 @@ type noticeSpec struct {
 	exists  bool           // the person already has a contact
 	twice   bool           // the same person submits twice
 	basis   string         // set the contact's legal basis afterwards, by the product key
-	control string         // "refused": HubSpot must refuse; "detected": a consent must be seen (the detector works)
+	control string         // "refused": HubSpot must refuse; "consent", "subscription", "both": the controls that show what the detector can see
+	want    string         // a control: poll until this trace is visible ("consent", "subscription", "both")
 }
 
 type noticeRun struct {
-	s     *suite
-	names []string // the contact property names of the account
+	s             *suite
+	names         []string // the contact property names of the account
+	namesFallback bool     // the list could not be read: only hs_legal_basis is read back, so no cell can be decided
+	blindCons     bool     // control (i) did not show a consent
+	blindSub      bool     // control (ii) did not show a subscription
+	measured      time.Duration
+}
+
+// wait is how long a cell waits for HubSpot to write its traces: twice the longest time a control needed, never less than noticeSettle.
+func (n *noticeRun) wait() time.Duration {
+	if d := 2 * n.measured; d > noticeSettle {
+		return d
+	}
+	return noticeSettle
 }
 
 // propertyNames lists the contact properties of the account (set-up key); the fallback is the one property the cells need.
@@ -284,24 +378,30 @@ func (n *noticeRun) propertyNames(ctx context.Context) []string {
 			}
 		}
 	}
-	n.s.rep.info(noticeSec, "property list", fmt.Sprintf("the contact properties could not be listed (status %d): only hs_legal_basis is read back", st))
+	n.s.rep.info(noticeSec, "property list", fmt.Sprintf("the contact properties could not be listed (status %d): only hs_legal_basis is read back, so no cell can be decided", st))
+	n.namesFallback = true
 	return []string{"hs_legal_basis"}
 }
 
-// allProps reads every property of the contact that has a value (set-up key), in groups of 80 names.
-func (n *noticeRun) allProps(ctx context.Context, id string) map[string]string {
-	out := map[string]string{}
+// allProps reads every property of the contact that has a value (set-up key), in groups of 80 names. A read that was not answered with
+// 200 is reported in unread: the properties it would have shown are unknown.
+func (n *noticeRun) allProps(ctx context.Context, id string) (out map[string]string, unread []string) {
+	out = map[string]string{}
 	for i := 0; i < len(n.names); i += 80 {
 		j := i + 80
 		if j > len(n.names) {
 			j = len(n.names)
 		}
-		props, _ := n.s.contactPropsOf(ctx, n.s.admin, id, n.names[i:j]...)
+		props, st := n.s.contactPropsOf(ctx, n.s.admin, id, n.names[i:j]...)
+		if st != 200 {
+			unread = append(unread, fmt.Sprintf("contact properties not read (status %d)", st))
+			continue
+		}
 		for k, v := range props {
 			out[k] = v
 		}
 	}
-	return out
+	return out, unread
 }
 
 // contactPropsOf is contactProps with the key of the caller.
@@ -322,29 +422,47 @@ func (s *suite) contactPropsOf(ctx context.Context, a *api, id string, names ...
 }
 
 // statusEntries reads every subscription status of the address from both subscription APIs, with the product key (the controller's own).
-func (s *suite) statusEntries(ctx context.Context, email string) []statusEntry {
-	var out []statusEntry
-	st, b, _ := s.ctrl.do(ctx, "GET", "/communication-preferences/v3/status/email/"+url.PathEscape(email), nil)
-	if st == 200 {
-		var d struct {
-			S []map[string]any `json:"subscriptionStatuses"`
+// A read that was not answered is reported in unread. A 404 means "none" only for an API that answered 200 before (in a control).
+func (s *suite) statusEntries(ctx context.Context, email string) (out []statusEntry, unread []string) {
+	apis := []struct{ name, path, key string }{
+		{"v3", "/communication-preferences/v3/status/email/" + url.PathEscape(email), "subscriptionStatuses"},
+		{"2026-09", "/communication-preferences/2026-09/statuses/" + url.PathEscape(email) + "?channel=EMAIL", "results"},
+	}
+	for _, a := range apis {
+		st, b, err := s.ctrl.do(ctx, "GET", a.path, nil)
+		switch {
+		case err != nil:
+			unread = append(unread, "subscription status ("+a.name+") not read: "+redact(err.Error()))
+			continue
+		case st == 404 && s.apiOK[a.name]:
+			continue // this API has answered before: the address has no status
+		case st != 200:
+			unread = append(unread, fmt.Sprintf("subscription status (%s) not read (status %d%s)", a.name, st, scopeNote(b)))
+			continue
 		}
+		if s.apiOK == nil {
+			s.apiOK = map[string]bool{}
+		}
+		s.apiOK[a.name] = true
+		var d map[string][]map[string]any
 		_ = json.Unmarshal(b, &d)
-		for _, x := range d.S {
-			out = append(out, statusEntry{"v3", str(x, "id"), str(x, "status"), str(x, "legalBasis"), str(x, "legalBasisExplanation")})
+		for _, x := range d[a.key] {
+			id := str(x, "id")
+			if a.name == "2026-09" {
+				id = str(x, "subscriptionId")
+			}
+			out = append(out, statusEntry{a.name, id, str(x, "status"), str(x, "legalBasis"), str(x, "legalBasisExplanation")})
 		}
 	}
-	st, b, _ = s.ctrl.do(ctx, "GET", "/communication-preferences/2026-09/statuses/"+url.PathEscape(email)+"?channel=EMAIL", nil)
-	if st == 200 {
-		var d struct {
-			R []map[string]any `json:"results"`
-		}
-		_ = json.Unmarshal(b, &d)
-		for _, x := range d.R {
-			out = append(out, statusEntry{"2026-09", str(x, "subscriptionId"), str(x, "status"), str(x, "legalBasis"), str(x, "legalBasisExplanation")})
-		}
+	return out, unread
+}
+
+// scopeNote names the scopes a 403 asks for.
+func scopeNote(b []byte) string {
+	if m := missingScopes(b); len(m) > 0 {
+		return ", missing: " + strings.Join(m, ", ")
 	}
-	return out
+	return ""
 }
 
 // submissionValues reads the form's submissions back (set-up key, scope forms) and returns the values of the one with this address,
@@ -394,6 +512,7 @@ func (n *noticeRun) cell(ctx context.Context, sp noticeSpec) cellResult {
 	s := n.s
 	res := cellResult{name: sp.name}
 	email := s.newEmail("nt")
+	t0 := time.Now()
 	if sp.exists {
 		if err := s.createContact(ctx, email); err != nil {
 			res.refused = "the existing contact could not be made: " + redact(err.Error())
@@ -422,7 +541,10 @@ func (n *noticeRun) cell(ctx context.Context, sp noticeSpec) cellResult {
 		st2, _ := submit()
 		res.note = noteJoin(res.note, fmt.Sprintf("second submission by the same person: status %d", st2))
 	}
-	time.Sleep(noticeSettle) // the subscription status and the properties are written a little after the contact
+	res.blindCons, res.blindSub = n.blindCons, n.blindSub
+	if sp.want == "" {
+		time.Sleep(n.wait()) // the subscription status and the properties are written a little after the contact
+	}
 	if sp.basis != "" {
 		// What the product code would do: ONE update with the outcome's own properties and the legal basis, by the product key, on a
 		// contact the form has just made. First what HubSpot holds of the basis between the form and the update.
@@ -448,15 +570,36 @@ func (n *noticeRun) cell(ctx context.Context, sp noticeSpec) cellResult {
 			msg += "; read back by the product key: " + s.shown(got["hs_legal_basis"]) + "; our outcome property: " + yn(got[hubspot.PropertyAccess] == "approved")
 		}
 		res.note = noteJoin(res.note, msg)
-		time.Sleep(noticeSettleAfterSet)
+		time.Sleep(maxDur(noticeSettleAfterSet, n.wait()))
 	}
-	props := n.allProps(ctx, ct.ID)
-	ents := s.statusEntries(ctx, email)
+	var o observation
+	if sp.want != "" {
+		// A control: poll until its trace is visible, to measure how long HubSpot needs.
+		for {
+			o = n.observe(ctx, email, ct.ID)
+			res.seen = traceSeen(sp.want, o)
+			res.seenAfter = time.Since(t0)
+			if res.seen || res.seenAfter >= noticeMeasureMax || ctx.Err() != nil {
+				break
+			}
+			time.Sleep(noticeMeasurePoll)
+		}
+		if res.seen {
+			if res.seenAfter > n.measured {
+				n.measured = res.seenAfter
+			}
+			res.note = noteJoin(res.note, fmt.Sprintf("the trace was visible %s after the submission", res.seenAfter.Round(time.Second)))
+		} else {
+			res.note = noteJoin(res.note, fmt.Sprintf("the trace was NOT visible within %s", res.seenAfter.Round(time.Second)))
+		}
+	} else {
+		o = n.observe(ctx, email, ct.ID)
+	}
 	places := map[string]string{}
-	for k, v := range props {
+	for k, v := range o.props {
 		places["contact property "+k] = v
 	}
-	for _, x := range ents {
+	for _, x := range o.ents {
 		places["subscription status ("+x.API+") explanation"] = x.Explanation
 	}
 	vals, found, sst := s.submissionValues(ctx, sp.guid, email)
@@ -464,13 +607,65 @@ func (n *noticeRun) cell(ctx context.Context, sp noticeSpec) cellResult {
 		places[k] = v
 	}
 	res.note = noteJoin(res.note, fmt.Sprintf("form submissions read back: status %d, this one found: %s", sst, yn(found)))
-	res.consent = consentFindings(props, ents)
-	res.subscribed = subscribedIn(ents)
-	if subs, err := s.subscribed(ctx, email); err == nil && subs && len(res.subscribed) == 0 {
-		res.subscribed = append(res.subscribed, "the controller's own check says subscribed")
+	if f, u := basesOf(o.ents); len(f) > 0 {
+		res.note = noteJoin(res.note, "status legal bases found: "+strings.Join(f, ", "))
+		if len(u) > 0 {
+			res.note = noteJoin(res.note, "NOT IN OUR LIST: "+strings.Join(u, ", "))
+		}
 	}
+	res.consent, res.subscribed, res.unread = o.consent, o.subscribed, o.unread
 	res.textIn = textLocations(places, sp.text)
 	return res
+}
+
+// An observation is everything read about one address and contact, and what could not be read.
+type observation struct {
+	props      map[string]string
+	ents       []statusEntry
+	consent    []string
+	subscribed []string
+	unread     []string
+}
+
+// observe reads the contact's properties, both subscription APIs and the controller's own check.
+func (n *noticeRun) observe(ctx context.Context, email, id string) observation {
+	var o observation
+	if n.namesFallback {
+		o.unread = append(o.unread, "the property list was not read, only hs_legal_basis")
+	}
+	var un []string
+	o.props, un = n.allProps(ctx, id)
+	o.unread = append(o.unread, un...)
+	o.ents, un = n.s.statusEntries(ctx, email)
+	o.unread = append(o.unread, un...)
+	o.consent = consentFindings(o.props, o.ents)
+	o.subscribed = subscribedIn(o.ents)
+	subs, err := n.s.subscribed(ctx, email)
+	switch {
+	case err != nil:
+		o.unread = append(o.unread, "the controller's own check not answered: "+redact(err.Error()))
+	case subs && len(o.subscribed) == 0:
+		o.subscribed = append(o.subscribed, "the controller's own check says subscribed")
+	}
+	return o
+}
+
+// traceSeen says whether the trace a control sends is visible.
+func traceSeen(want string, o observation) bool {
+	switch want {
+	case "consent":
+		return len(o.consent) > 0
+	case "subscription":
+		return len(o.subscribed) > 0
+	}
+	return len(o.consent) > 0 && len(o.subscribed) > 0
+}
+
+func maxDur(a, b time.Duration) time.Duration {
+	if a > b {
+		return a
+	}
+	return b
 }
 
 func noteJoin(a, b string) string {
@@ -485,6 +680,8 @@ func (s *suite) scenarioNotice(ctx context.Context) {
 	sec := noticeSec
 	n := &noticeRun{s: s}
 	n.names = n.propertyNames(ctx)
+	s.legalSetting(ctx)
+	n.runControls(ctx)
 
 	// The legal basis property was read first (legalBasisDefinition): its options are HubSpot's own and each is tried afterwards.
 	options := s.legalOptions
@@ -517,17 +714,14 @@ func (s *suite) scenarioNotice(ctx context.Context) {
 		{name: "the person already has a contact, legalBasis LEAD", guid: s.formNone, legal: li("LEAD", true, noticeText), text: noticeText, exists: true},
 		{name: "the same person submits twice, no legal part", guid: s.formNone, twice: true},
 		{name: "the same person submits twice, legalBasis LEAD", guid: s.formNone, legal: li("LEAD", true, noticeText), text: noticeText, twice: true},
-		{name: "control: a real consent and a newsletter tick (the detector must see them)", guid: s.formExplicit, control: "detected", text: noticeText,
-			legal: map[string]any{"consent": map[string]any{"consentToProcess": true, "text": noticeText,
-				"communications": []map[string]any{{"value": true, "subscriptionTypeId": s.typeID, "text": "Newsletter."}}}}},
 	}
 	for _, o := range options {
 		specs = append(specs, noticeSpec{name: "d: no legal part, then the legal basis " + o + " set by the product key", guid: s.formNone, basis: o})
 	}
 
 	type verdict struct {
-		name   string
-		usable bool
+		name string
+		v    string
 	}
 	var table []verdict
 	for _, sp := range specs {
@@ -539,27 +733,27 @@ func (s *suite) scenarioNotice(ctx context.Context) {
 		if sp.text != "" && r.made {
 			extra = " | the text sent: " + fingerprint(sp.text)
 		}
-		switch sp.control {
-		case "refused":
+		if sp.control == "refused" {
 			s.rep.check(sec, sp.name, r.refused != "", r.line()+extra)
-		case "detected":
-			s.rep.check(sec, sp.name, !r.usable() && (len(r.consent) > 0 || len(r.subscribed) > 0), r.line()+extra)
-		default:
+		} else {
 			s.rep.info(sec, sp.name, r.line()+extra)
 		}
 		if sp.control == "" {
-			table = append(table, verdict{sp.name, r.usable()})
+			table = append(table, verdict{sp.name, r.verdict()})
 		}
 	}
 	var yes []string
+	if n.blindCons {
+		s.rep.info(sec, "MOST IMPORTANT", "HubSpot showed no consent to process anywhere in control (i): no cell can say 'no consent', every cell is UNDECIDED at best")
+	}
 	for _, v := range table {
-		s.rep.info(sec, "usable for a notice: "+v.name, yn(v.usable))
-		if v.usable {
+		s.rep.info(sec, "usable for a notice: "+v.name, v.v)
+		if v.v == "yes" {
 			yes = append(yes, v.name)
 		}
 	}
 	if len(yes) == 0 {
-		s.rep.info(sec, "usable for a notice: summary", "none of the cells")
+		s.rep.info(sec, "usable for a notice: summary", "none of the cells is proven usable (only a verdict yes counts; UNDECIDED does not)")
 	} else {
 		s.rep.info(sec, "usable for a notice: summary", strings.Join(yes, "; "))
 	}
@@ -622,5 +816,70 @@ func (s *suite) scenarioBasisKept(ctx context.Context) {
 		default:
 			s.rep.info(sec, v.name, "THE FORM CHANGED THE BASIS: before "+s.shown(pre)+", after "+s.shown(after["hs_legal_basis"])+" | usable for people who were there before: NO")
 		}
+	}
+}
+
+// runControls sends the three controls first and measures how long each trace takes to become visible: (i) consentToProcess true with no
+// newsletter, which must be seen as a consent (and where is printed); (ii) a newsletter tick only, which must be seen as a subscription;
+// (iii) both. If (i) shows no consent anywhere, HubSpot shows no consent to process at all and every cell is undecided.
+func (n *noticeRun) runControls(ctx context.Context) {
+	s := n.s
+	sec := noticeSec
+	tick := []map[string]any{{"value": true, "subscriptionTypeId": s.typeID, "text": "Newsletter."}}
+	proc := func(v bool, comm []map[string]any) map[string]any {
+		c := map[string]any{"consentToProcess": v, "text": noticeText}
+		if comm != nil {
+			c["communications"] = comm
+		}
+		return map[string]any{"consent": c}
+	}
+	ctl := []noticeSpec{
+		{name: "control (i): consentToProcess true, no newsletter (a consent must be seen)", guid: s.formExplicit, legal: proc(true, nil), want: "consent", control: "consent"},
+		{name: "control (ii): a newsletter tick only (a subscription must be seen)", guid: s.formExplicit, legal: proc(false, tick), want: "subscription", control: "subscription"},
+		{name: "control (iii): both", guid: s.formExplicit, legal: proc(true, tick), want: "both", control: "both"},
+	}
+	for _, sp := range ctl {
+		r := n.cell(ctx, sp)
+		var found []string
+		found = append(found, r.consent...)
+		found = append(found, r.subscribed...)
+		line := r.line()
+		if len(found) > 0 {
+			line += " | seen at: " + strings.Join(found, "; ")
+		}
+		switch sp.control {
+		case "consent":
+			n.blindCons = !r.seen
+			if !r.seen {
+				s.rep.info(sec, sp.name, line)
+				s.rep.info(sec, "MOST IMPORTANT", "after consentToProcess true HubSpot shows NO consent to process anywhere that this program can read: every cell says 'not visible', never 'no consent'")
+			} else {
+				s.rep.ok(sec, sp.name, line)
+			}
+		case "subscription":
+			n.blindSub = !r.seen
+			s.rep.check(sec, sp.name, r.seen, line)
+		default:
+			s.rep.check(sec, sp.name, r.seen, line)
+		}
+	}
+	s.rep.info(sec, "wait of every cell", fmt.Sprintf("twice the longest trace time measured (%s), never less than %s: %s", n.measured.Round(time.Second), noticeSettle, n.wait()))
+}
+
+// legalSetting finds out by itself whether the account requires a legal basis ("data privacy settings"): a subscription status update
+// WITHOUT a legal basis, for a made-up address. Refused means the setting is on. The result is the first line of the section.
+func (s *suite) legalSetting(ctx context.Context) {
+	email := s.newEmail("lb")
+	st, b, err := s.admin.do(ctx, "POST", "/communication-preferences/2026-09/statuses/"+url.PathEscape(email), map[string]any{
+		"channel": "EMAIL", "subscriptionId": s.typeID, "statusState": "SUBSCRIBED"})
+	switch {
+	case err != nil:
+		s.rep.info(noticeSec, "account setting: legal basis required", "UNDECIDED: the probe was not answered: "+redact(err.Error()))
+	case st >= 200 && st < 300:
+		s.rep.info(noticeSec, "account setting: legal basis required", "OFF (data privacy settings): a status update without a legal basis was accepted; made-up address, unsubscribed again: "+s.unsubscribe(ctx, email))
+	case st == 400 || st == 422:
+		s.rep.info(noticeSec, "account setting: legal basis required", "ON (data privacy settings): a status update without a legal basis was refused: "+errText(b))
+	default:
+		s.rep.info(noticeSec, "account setting: legal basis required", fmt.Sprintf("UNDECIDED: the probe answered %d %s%s", st, errText(b), scopeNote(b)))
 	}
 }

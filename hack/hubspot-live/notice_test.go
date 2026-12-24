@@ -119,6 +119,9 @@ type standIn struct {
 	contacts  map[string]map[string]string // email -> properties
 	subs      map[string]bool
 	explained map[string]string
+	noConsent bool              // the stand-in never shows a consent to process
+	v3Status  int               // when set, the v3 status API answers with this status
+	needBasis bool              // a status update without a legal basis is refused
 	overwrite bool              // a submission with a legitimate-interest part changes the basis of a contact that was there
 	keepText  bool              // the stand-in keeps a legitimate-interest text in the explanation of the status
 	failBasis bool              // the stand-in refuses to set a legal basis afterwards
@@ -189,7 +192,9 @@ func (f *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				f.explained[email], _ = li["text"].(string)
 			}
 		}
+		consentSeen := false
 		if c, ok := in.Legal["consent"].(map[string]any); ok {
+			consentSeen = c["consentToProcess"] == true && !f.noConsent
 			if comm, ok := c["communications"].([]any); ok {
 				for _, x := range comm {
 					if m, ok := x.(map[string]any); ok && m["value"] == true {
@@ -203,7 +208,7 @@ func (f *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if _, ok := in.Legal["legitimateInterest"]; ok && f.overwrite && had {
 			f.contacts[email]["hs_legal_basis"] = "Basis_A"
 		}
-		if f.subs[email] {
+		if f.subs[email] || consentSeen {
 			f.contacts[email]["hs_consent_x"] = "yes"
 		}
 		write(200, map[string]string{"inlineMessage": "ok"})
@@ -247,6 +252,16 @@ func (f *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			f.contacts[f.ids[id]][k] = v
 		}
 		write(200, map[string]string{"id": id})
+	case r.Method == "POST" && strings.HasPrefix(p, "/communication-preferences/2026-09/statuses/"):
+		var in map[string]any
+		_ = json.Unmarshal(b, &in)
+		if in["legalBasis"] == nil && f.needBasis {
+			write(400, map[string]string{"message": "a legal basis is required"})
+			return
+		}
+		write(200, map[string]string{"status": "ok"})
+	case r.Method == "GET" && strings.HasPrefix(p, "/communication-preferences/v3/status/email/") && f.v3Status != 0:
+		write(f.v3Status, map[string]any{"message": "no", "context": map[string][]string{"requiredScopes": {"communication_preferences.read"}}})
 	case r.Method == "GET" && strings.HasPrefix(p, "/communication-preferences/v3/status/email/"):
 		e := emailOf("/communication-preferences/v3/status/email/")
 		st := "NOT_SPECIFIED"
@@ -276,6 +291,7 @@ func (f *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func noticeSuite(t *testing.T, f *standIn) *suite {
 	t.Helper()
 	noticeSettle, noticeSettleAfterSet = time.Millisecond, time.Millisecond
+	noticeMeasurePoll, noticeMeasureMax = time.Millisecond, 30*time.Millisecond
 	srv := httptest.NewServer(f)
 	t.Cleanup(srv.Close)
 	return &suite{
@@ -383,7 +399,8 @@ func TestTheScenarioRunsEveryCellAndPrintsTheTableAndKeepsTheControlsHonest(t *t
 	for _, want := range []string{
 		"legalBasis CUSTOMER, form without legal part", "legalBasis LEAD, legitimate-interest form", "control: a legalBasis HubSpot does not allow",
 		"no newsletter configured: legitimate interest without a subscription type", "a long text: 4096 characters", "control: 4097 characters",
-		"the person already has a contact", "the same person submits twice", "control: a real consent and a newsletter tick",
+		"the person already has a contact", "the same person submits twice", "control (i): consentToProcess true", "control (ii): a newsletter tick only", "control (iii): both",
+		"account setting: legal basis required",
 		"d: no legal part, then the legal basis Basis_A set by the product key", "d: no legal part, then the legal basis Basis_B set by the product key",
 		"usable for a notice: summary",
 	} {
@@ -451,5 +468,137 @@ func TestTheDefinitionIsReadFirstAndPrintedWholeWithTheReadOnlyFlag(t *testing.T
 	}
 	if len(s.rep.rows) != 2 || !strings.Contains(s.rep.rows[0].text, `"Basis_A" (label`) || !strings.Contains(s.rep.rows[1].text, "no (modificationMetadata.readOnlyValue)") {
 		t.Fatalf("%v", s.rep.rows)
+	}
+}
+
+func TestAFailedReadMakesTheCellUndecidedNeverUsable(t *testing.T) {
+	for _, code := range []int{403, 429, 500} {
+		f := newStandIn()
+		f.v3Status = code
+		s := noticeSuite(t, f)
+		n := &noticeRun{s: s, names: []string{"hs_legal_basis", "hs_consent_x", "email"}}
+		r := n.cell(context.Background(), noticeSpec{name: "x", guid: "gn"})
+		if r.verdict() != "UNDECIDED" || r.usable() || len(r.unread) == 0 {
+			t.Errorf("status %d: want UNDECIDED, got %s: %s", code, r.verdict(), r.line())
+		}
+		if code == 403 && !strings.Contains(r.line(), "missing: communication_preferences.read") {
+			t.Errorf("the missing scope is named: %s", r.line())
+		}
+	}
+}
+
+func TestAConsentOrASubscriptionFoundIsNoEvenWhenAnotherReadFailed(t *testing.T) {
+	f := newStandIn()
+	f.v3Status = 403
+	s := noticeSuite(t, f)
+	n := &noticeRun{s: s, names: []string{"hs_legal_basis", "hs_consent_x", "email"}}
+	ticked := map[string]any{"consent": map[string]any{"consentToProcess": true, "text": noticeText,
+		"communications": []map[string]any{{"value": true, "subscriptionTypeId": 5, "text": "n"}}}}
+	r := n.cell(context.Background(), noticeSpec{name: "c", guid: "ge", legal: ticked})
+	if r.verdict() != "no" {
+		t.Fatalf("a trace found is no: %s", r.line())
+	}
+}
+
+func TestWithoutThePropertyListNoCellCanBeDecided(t *testing.T) {
+	s := noticeSuite(t, newStandIn())
+	n := &noticeRun{s: s, names: []string{"hs_legal_basis"}, namesFallback: true}
+	r := n.cell(context.Background(), noticeSpec{name: "x", guid: "gn"})
+	if r.verdict() != "UNDECIDED" {
+		t.Fatalf("%s", r.line())
+	}
+}
+
+func TestA404CountsAsNoneOnlyForAnApiThatAnsweredBefore(t *testing.T) {
+	s := noticeSuite(t, newStandIn())
+	s.ctrl = newAPI(s.apiBase, "prod")
+	// an address the stand-in does not know answers 200 with no entry; a 404 is simulated by an API that never answered
+	_, un := s.statusEntries(context.Background(), "nobody@example.com")
+	if len(un) != 0 || !s.apiOK["v3"] || !s.apiOK["2026-09"] {
+		t.Fatalf("answered 200: %v %v", un, s.apiOK)
+	}
+}
+
+func TestWhenTheControlShowsNoConsentNoCellSaysYesAndTheLineIsPrintedFirst(t *testing.T) {
+	f := newStandIn()
+	f.noConsent = true
+	s := noticeSuite(t, f)
+	s.legalBasisDefinition(context.Background())
+	s.scenarioNotice(context.Background())
+	var important, summary string
+	for _, r := range s.rep.rows {
+		if r.name == "MOST IMPORTANT" && important == "" {
+			important = r.text
+		}
+		if r.name == "usable for a notice: summary" {
+			summary = r.text
+		}
+		if strings.HasPrefix(r.name, "usable for a notice: ") && r.name != "usable for a notice: summary" && r.text == "yes" {
+			t.Errorf("a cell says yes with no consent visible: %s", r.name)
+		}
+	}
+	if !strings.Contains(important, "NO consent to process") || !strings.Contains(summary, "none of the cells") {
+		t.Fatalf("important %q, summary %q", important, summary)
+	}
+}
+
+func TestTheControlsAreMeasuredFirstAndTheSummaryListsOnlyYes(t *testing.T) {
+	s := noticeSuite(t, newStandIn())
+	s.legalBasisDefinition(context.Background())
+	s.scenarioNotice(context.Background())
+	var names []string
+	for _, r := range s.rep.rows {
+		if r.section == noticeSec {
+			names = append(names, r.name)
+		}
+		if r.status == "FAIL" {
+			t.Errorf("%s: %s", r.name, r.text)
+		}
+	}
+	if len(names) < 5 || names[0] != "account setting: legal basis required" || !strings.HasPrefix(names[1], "control (i)") ||
+		!strings.HasPrefix(names[2], "control (ii)") || !strings.HasPrefix(names[3], "control (iii)") {
+		t.Fatalf("the order: %v", names[:5])
+	}
+	for _, r := range s.rep.rows {
+		if r.name == "control (i): consentToProcess true, no newsletter (a consent must be seen)" && !strings.Contains(r.text, "seen at:") {
+			t.Errorf("the control says where: %s", r.text)
+		}
+	}
+}
+
+func TestTheAccountSettingIsFoundByAStatusUpdateWithoutALegalBasis(t *testing.T) {
+	for _, on := range []bool{true, false} {
+		f := newStandIn()
+		f.needBasis = on
+		s := noticeSuite(t, f)
+		s.legalSetting(context.Background())
+		got := s.rep.rows[0].text
+		if on && !strings.HasPrefix(got, "ON") || !on && !strings.HasPrefix(got, "OFF") {
+			t.Errorf("needBasis=%v: %s", on, got)
+		}
+	}
+}
+
+func TestPROCESSANDSTOREIsAConsentAndUnknownBasesArePrinted(t *testing.T) {
+	st := []statusEntry{{"v3", "1", "SUBSCRIBED", "PROCESS_AND_STORE", ""}, {"v3", "2", "NOT_SPECIFIED", "SOMETHING_NEW", ""}}
+	if len(consentFindings(map[string]string{}, st)) != 1 {
+		t.Fatal("PROCESS_AND_STORE counts as a consent")
+	}
+	f, u := basesOf(st)
+	if len(f) != 2 || len(u) != 1 || u[0] != "SOMETHING_NEW" {
+		t.Fatalf("%v %v", f, u)
+	}
+}
+
+func TestA404IsUnreadUntilTheApiAnsweredAndNoneAfterwards(t *testing.T) {
+	f := newStandIn()
+	f.v3Status = 404
+	s := noticeSuite(t, f)
+	if _, un := s.statusEntries(context.Background(), "x@example.com"); len(un) != 1 || !strings.Contains(un[0], "(v3)") {
+		t.Fatalf("a 404 from an API that never answered is not 'none': %v", un)
+	}
+	s.apiOK = map[string]bool{"v3": true}
+	if _, un := s.statusEntries(context.Background(), "x@example.com"); len(un) != 0 {
+		t.Fatalf("a 404 from an API that answered in a control is none: %v", un)
 	}
 }

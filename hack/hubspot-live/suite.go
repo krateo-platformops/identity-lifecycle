@@ -76,6 +76,7 @@ type suite struct {
 	erasedEmail, erasedID           string
 	legalOptions                    []string // the option values of the contact property hs_legal_basis, read first
 	legalReadOnly, legalKnown       bool
+	apiOK                           map[string]bool // subscription APIs that answered 200 at least once (in a control)
 }
 
 func (s *suite) newEmail(label string) string {
