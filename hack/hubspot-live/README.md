@@ -61,7 +61,32 @@ Set-up: the four contact properties the controller writes, three forms (legal co
 6. a matrix of submissions (no `legalConsentOptions`; a newsletter answer alone; `legitimateInterest` alone and with a
    newsletter answer) against the three forms: whether HubSpot takes each, and the subscription status and legal basis
    afterwards, with the rule that only a ticked newsletter may lead to a subscription;
-7. the rights of the product key: each endpoint the controller uses, with the status and the scopes a 403 names.
+7. the notice cells (`notice.go`): a request whose first tick is a notice, not a consent, with the copy to the CRM on. Cells: no legal part
+   in the submission; every `legitimateInterest.legalBasis` value the Forms API documents (`CUSTOMER`, `LEAD`) and one it does not (a
+   control: it must be refused), on a form without a legal part and on a legitimate-interest form; no subscription type at all; a
+   consent block without communications; a text of 4096 characters with umlauts, accents and line breaks, and 4097 as a control; a
+   person who already has a contact; the same person submitting twice; and, after a submission with no legal part, the contact's legal
+   basis set afterwards by the product key. That last cell does what the product would do: after the form (no legal part) and the contact,
+   it reads `hs_legal_basis` (does HubSpot fill something itself?), then sends ONE update with the outcome's own properties plus
+   `hs_legal_basis`, with the product key, reads it back and names the missing scope from a 403. The property's definition (every option
+   string in full, and the read-only flag) is printed FIRST, before any contact is made; if it is read-only the cell is over and says so.
+   A further section, "existing legal basis kept", makes a contact that already has another basis, sends the form for the same address in
+   the variants a, b1, c1 and c2, and reads the basis again: a variant that changes it is unusable. Three controls run FIRST: (i) `consentToProcess` true with no
+   newsletter, which must be seen as a consent (where it is seen is printed; if it is seen nowhere, HubSpot shows no consent to process at
+   all and the most important line of the run says so: no cell may then say "consent: no", only "not visible"); (ii) a newsletter tick only,
+   which must be seen as a subscription; (iii) both. They also measure how long each trace takes to become visible (polled up to 120 s);
+   every other cell waits at least twice the longest time measured, and at least 8 s. The first line of the section says whether the
+   account requires a legal basis ("data privacy settings"), found by a status update without one (refused = on): run the program once for
+   each setting if the real account's differs from the test account's. Each cell ends with one line: contact made yes/no; a consent shown by
+   HubSpot anywhere (a contact property about consent, a subscription status whose legal basis is `CONSENT_WITH_NOTICE` or
+   `PROCESS_AND_STORE`; every other basis found that is not in the documented list is printed); a subscription (any type, either
+   subscription API, and the controller's own check); where the notice text is stored (the status explanation, a contact property, the
+   form's submission read back, or "stored nowhere readable": only a length and the start of a hash are printed, never the text); and the
+   verdict: yes, no or UNDECIDED. UNDECIDED as soon as one read was not answered (property list, contact properties, either status API,
+   the controller's own check: a 403, 429, 5xx or transport error; a 404 counts as "none" only for an API that answered 200 in a control)
+   or a control was blind; the missing scope is named from the 403. Only "yes" is proof: HubSpot recorded no consent and nobody is
+   subscribed without a tick. A consent or a subscription found is "no" whatever else was not read. At the end a row per cell says whether it is usable, and one row lists the usable ones;
+8. the rights of the product key: each endpoint the controller uses, with the status and the scopes a 403 names.
 
 The first real check is that a contact known to be subscribed is reported as subscribed by the controller's own check; if not,
 the removal scenarios are skipped. At the start the program removes what an earlier run that was killed left (contacts under its
