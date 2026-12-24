@@ -914,6 +914,9 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 			setGrantsRemoved(cr, verdict{status: metav1.ConditionFalse, reason: userlifecyclev1alpha1.ReasonMarkMissing, message: err.Error()}, metav1.NewTime(e.clock()))
 			markFailed = true
 		} else if marked, err = e.setMarks(ctx, cr, owned); err != nil {
+			if apierrors.IsConflict(err) {
+				return err // the object is not the stored one any more: nothing is done in this pass, as at the first deletion
+			}
 			setGrantsRemoved(cr, verdict{status: metav1.ConditionFalse, reason: userlifecyclev1alpha1.ReasonMarkMissing, message: err.Error()}, metav1.NewTime(e.clock()))
 			markFailed = true
 		}

@@ -2108,3 +2108,72 @@ func TestTheFixtureEnforcesResourceVersions(t *testing.T) {
 		t.Fatalf("a status update with an old resourceVersion: %v, want a conflict", err)
 	}
 }
+
+// A pass from an older object ends at the conflict of the mark's time: no mark, and no MarkMissing either.
+func TestAStaleObjectSetsNoMark(t *testing.T) {
+	x := newEndFx(t, fullEnd())
+	ctx := context.Background()
+	rbs := &rbacv1.RoleBindingList{}
+	if err := x.e.kube.List(ctx, rbs); err != nil {
+		t.Fatal(err)
+	}
+	for i := range rbs.Items {
+		for _, s := range rbs.Items[i].Subjects {
+			if s.Name == at.Affected {
+				if err := x.e.kube.Delete(ctx, &rbs.Items[i]); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+	crbs := &rbacv1.ClusterRoleBindingList{}
+	if err := x.e.kube.List(ctx, crbs); err != nil {
+		t.Fatal(err)
+	}
+	for i := range crbs.Items {
+		for _, s := range crbs.Items[i].Subjects {
+			if s.Name == at.Affected {
+				if err := x.e.kube.Delete(ctx, &crbs.Items[i]); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+	if x.bindingsOfPerson(t) != 0 {
+		t.Fatal("the person still has bindings")
+	}
+	stale, _ := x.get(t)
+	newer, _ := x.get(t)
+	when := metav1.NewTime(x.clk.Now().Add(-time.Minute))
+	newer.Status.LastGrantDeletedAt = &when
+	if err := x.e.kube.Status().Update(ctx, newer); err != nil {
+		t.Fatal(err)
+	}
+	if err := x.e.Update(ctx, stale); !apierrors.IsConflict(err) {
+		t.Fatalf("Update from an older object: %v, want a conflict", err)
+	}
+	if x.marked(t, "owned") {
+		t.Fatal("a mark was set by a pass that started from an older object")
+	}
+	if c := stale.GetCondition(userlifecyclev1alpha1.TypeGrantsRemoved); c.Reason == userlifecyclev1alpha1.ReasonMarkMissing {
+		t.Fatalf("the conflict was taken for a mark that could not be set: %q", c.Message)
+	}
+}
+
+// Every path that stores the names has the time of the answer: the names that are determined carry one; a person without an account
+// has none stored (nothing is determined).
+func TestDeterminedNamesCarryTheTimeOfTheAnswer(t *testing.T) {
+	names := &fakeNames{answers: map[string]authn.Verdict{onPlatform: claimedBy(authn.ClaimedByYou)}}
+	f := namesFixture(t, idp.Account{Found: true, ID: "id-1", Issuer: testIssuer}, names, nil, onPlatform)
+	now := time.Now().Truncate(time.Second)
+	f.e.now = func() time.Time { return now }
+	cr, _ := f.get(t)
+	if n := f.e.platformNames(context.Background(), cr); !n.determined || !n.answeredAt.Equal(now) {
+		t.Fatalf("determined %v, answered at %v, want %v", n.determined, n.answeredAt, now)
+	}
+	none := namesFixture(t, idp.Account{}, &fakeNames{}, nil)
+	cr2, _ := none.get(t)
+	if n := none.e.platformNames(context.Background(), cr2); n.determined {
+		t.Fatalf("names of a person without an account are determined: %+v", n)
+	}
+}
