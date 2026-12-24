@@ -827,11 +827,14 @@ func (e *external) commitDisabled(ctx context.Context, cr *userlifecyclev1alpha1
 		cr.SetResourceVersion(newRV)
 		return nil
 	}
-	if !apierrors.IsConflict(err) {
-		return fmt.Errorf("cannot record that the account was disabled: %w", err)
-	}
 	stale := func(why string) error {
 		return &staleObjectError{what: "that the account was disabled", err: errors.New(why)}
+	}
+	if apierrors.IsNotFound(err) {
+		return stale("the object is gone")
+	}
+	if !apierrors.IsConflict(err) {
+		return fmt.Errorf("cannot record that the account was disabled: %w", err)
 	}
 	for try := 0; try < disabledTries; try++ {
 		fresh := &userlifecyclev1alpha1.UserLifecycle{}

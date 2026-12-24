@@ -13,6 +13,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
+	"github.com/krateo-platformops/provider-runtime/pkg/reconciler"
+
 	userlifecyclev1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/userlifecycle/v1alpha1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 )
@@ -120,7 +122,12 @@ func (d *disablingFx) change(t *testing.T, f func(*userlifecyclev1alpha1.UserLif
 		t.Fatal(err)
 	}
 	f(cur)
+	status := cur.Status.DeepCopy()
 	if err := d.e.kube.Update(context.Background(), cur); err != nil {
+		t.Fatal(err)
+	}
+	cur.Status = *status
+	if err := d.e.kube.Status().Update(context.Background(), cur); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -286,9 +293,10 @@ func TestComingBackWithTheMarkOffIsNotLeftOutOfTheAlert(t *testing.T) {
 }
 
 // The status that Observe wrote in a pass that also deletes is saved by the runtime after that pass: the object in hand took over the
-// version of the writes of the pass, so the runtime's write does not conflict.
+// version of the writes of the pass, so the runtime's write does not conflict. (In the very first pass the runtime adds its finalizer, and
+// the object it gets back from that write replaces what Observe wrote: the object here has the finalizer already.)
 func TestADeletingPassSavesWhatObserveWrote(t *testing.T) {
-	x := newEndFx(t, fullEnd())
+	x := newEndFx(t, fullEnd(), func(cr *userlifecyclev1alpha1.UserLifecycle) { cr.Finalizers = []string{reconciler.FinalizerName} })
 	x.failList = true
 	_, err := x.r.Reconcile(context.Background(), reconcile.Request{NamespacedName: x.key})
 	t.Logf("Reconcile: %v", err)

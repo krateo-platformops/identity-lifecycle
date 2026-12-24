@@ -2027,9 +2027,7 @@ func TestAStaleObjectStillRecordsTheDisabling(t *testing.T) {
 	if err := x.e.kube.Status().Update(context.Background(), newer); err != nil {
 		t.Fatal(err)
 	}
-	if err := x.e.Update(context.Background(), stale); !apierrors.IsConflict(err) {
-		t.Fatalf("Update from an older object: %v, want a conflict", err)
-	}
+	wantStale(t, x.e.Update(context.Background(), stale))
 	if !x.hasBinding(t, "owned", "generated") {
 		t.Fatal("a binding was deleted by a pass that started from an older object")
 	}
@@ -2065,9 +2063,7 @@ func TestAnEditBetweenTheDisablingAndTheDeletionKeepsTheRecord(t *testing.T) {
 	}
 	x.makeBinding(t, "owned")
 	cr, _ := x.get(t)
-	if err := x.e.Update(context.Background(), cr); !apierrors.IsConflict(err) {
-		t.Fatalf("Update with an edit in between: %v, want a conflict", err)
-	}
+	wantStale(t, x.e.Update(context.Background(), cr))
 	if !x.hasBinding(t, "owned", "generated") {
 		t.Fatal("a binding was deleted by a pass whose object was edited meanwhile")
 	}
