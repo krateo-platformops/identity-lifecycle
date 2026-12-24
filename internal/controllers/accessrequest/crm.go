@@ -177,15 +177,17 @@ func (e *external) syncCRM(ctx context.Context, cr *accessrequestv1alpha1.Access
 				Message: fmt.Sprintf("the CRM newsletter subscription failed; retried at %s; the request is not blocked", cr.Status.CRM.NewsletterNextAttemptAt.UTC().Format(time.RFC3339)),
 			})
 		}
+	case step == crmNone && e.newsletterGivenUp(cr, e.now()):
+		if !newsletterGivenUpShown(cr) {
+			cr.SetConditions(commonv1.Condition{
+				Type: accessrequestv1alpha1.TypeCRMSynced, Status: metav1.ConditionFalse,
+				LastTransitionTime: metav1.Now(), Reason: accessrequestv1alpha1.ReasonCRMHandedOver,
+				Message: newsletterGivenUpText + ": the request is at the end of its retention window or being deleted; the retention cleanup of the CRM copy takes over",
+			})
+		}
 	case step == crmNone && contactNotSeenStands(cr):
 		// The look found no contact: its condition stays as it is until the contact is seen, an outcome is written or the cleanup is done.
 		// Setting "synced" here and the look setting it back would change the status at every pass.
-	case step == crmNone && e.newsletterGivenUp(cr, e.now()):
-		cr.SetConditions(commonv1.Condition{
-			Type: accessrequestv1alpha1.TypeCRMSynced, Status: metav1.ConditionFalse,
-			LastTransitionTime: metav1.Now(), Reason: accessrequestv1alpha1.ReasonCRMHandedOver,
-			Message: "the newsletter subscription is no longer sent: the request is at the end of its retention window or being deleted; the retention cleanup of the CRM copy takes over",
-		})
 	case step == crmNone && e.newsletterOpen(cr, e.now()):
 		cr.SetConditions(commonv1.Condition{
 			Type: accessrequestv1alpha1.TypeCRMSynced, Status: metav1.ConditionFalse,

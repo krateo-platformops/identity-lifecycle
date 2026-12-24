@@ -113,7 +113,7 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 		resource.ManagedKind(accessrequestv1alpha1.AccessRequestGroupVersionKind),
 		reconciler.WithExternalConnecter(c),
 		reconciler.WithPollInterval(o.Controller.PollInterval),
-		reconciler.WithPollIntervalHook(PollIntervalHook(time.Now)),
+		reconciler.WithPollIntervalHook(c.pollHook(time.Now)),
 		reconciler.WithLogger(log),
 		reconciler.WithRecorder(plumbingevent.NewAPIRecorder(recorder)),
 		reconciler.WithTimeout(o.Controller.Timeout),
@@ -184,6 +184,28 @@ func CacheByObject(namespace string) map[client.Object]cache.ByObject {
 		&accessrequestv1alpha1.AccessRequest{}:             {Namespaces: ns},
 		&accessrequestv1alpha1.AccessRequestSubmission{}:   {Namespaces: ns},
 		&accessrequestv1alpha1.AccessRequestConfirmation{}: {Namespaces: ns},
+	}
+}
+
+// pollHook is PollIntervalHook plus the wake at the margin before the end of a request's retention window, when the newsletter step is
+// still wanted: that pass is the one that says the step is given up (see newsletterHandOverDue).
+func (c *connector) pollHook(now func() time.Time) reconciler.PollIntervalHook {
+	base := PollIntervalHook(now)
+	return func(mg resource.Managed, poll time.Duration) time.Duration {
+		next := base(mg, poll)
+		cr, ok := mg.(*accessrequestv1alpha1.AccessRequest)
+		if !ok || c.crm == nil || c.ret == nil || cr.Status.DecidedAt == nil {
+			return next
+		}
+		e := &external{crm: c.crm, ret: c.ret}
+		if !e.newsletterPending(cr) {
+			return next
+		}
+		margin := cr.Status.DecidedAt.Add(c.ret.after).Add(-crmMargin(c.crm))
+		if d := margin.Sub(now()) + time.Second; d > 0 && d < next {
+			next = d
+		}
+		return next
 	}
 }
 
@@ -500,7 +522,7 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 	cr.SetConditions(ready)
 	e.duplicates(ctx, cr)
 
-	e.plan.crm = e.crmDue(cr, now) || e.contactLookDue(cr, now) || e.newsletterDue(cr, now)
+	e.plan.crm = e.crmDue(cr, now) || e.contactLookDue(cr, now) || e.newsletterDue(cr, now) || e.newsletterHandOverDue(cr, now)
 	e.observed = cr.Status.DeepCopy()
 	if len(cr.GetFinalizers()) == 0 {
 		// First pass: the runtime adds its finalizer, which reloads the

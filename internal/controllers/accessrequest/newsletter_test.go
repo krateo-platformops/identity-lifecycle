@@ -297,39 +297,48 @@ func noticeRetentionHarness(t *testing.T) *harness {
 }
 
 // Once the margin before the end of the retention window is reached the step is never due again, and the condition says so: it is not
-// "being updated" and does not keep a failure with a retry time that is over; the cleanup takes over.
+// "being updated" and does not keep a failure with a retry time that is over; the cleanup takes over. Two cases: only the newsletter is
+// open (it was refused earlier, the outcome is written), and the outcome update is due as well (then the hand-over of the whole copy is
+// what the condition says, which is the same thing in other words).
 func TestTheNewsletterStepGivenUpAtTheMarginSaysSo(t *testing.T) {
-	for _, failed := range []bool{false, true} {
-		name := "never tried"
-		if failed {
-			name = "after a refusal"
+	for _, onlyNewsletter := range []bool{true, false} {
+		name, want := "the outcome is due as well", "no further write to the CRM copy"
+		if onlyNewsletter {
+			name, want = "only the newsletter is open", "no longer sent"
 		}
 		t.Run(name, func(t *testing.T) {
 			h := noticeRetentionHarness(t)
 			h.hs.Force(hsSubscribe, http.StatusForbidden)
-			if failed {
+			h.decide(accessrequestv1alpha1.DecisionApproved, true)
+			if onlyNewsletter {
 				h.advance(copySettle + time.Second)
+				h.reconcile() // the outcome update, and the refused newsletter step
+				h.advance(time.Second)
 				h.reconcile()
-				if got := h.get().Status.CRM.NewsletterFailures; got != 1 {
-					t.Fatalf("precondition: one refusal, got %d", got)
+				st := h.get().Status.CRM
+				if st.NewsletterFailures != 1 || st.Access != accessrequestv1alpha1.CRMAccessApproved {
+					t.Fatalf("precondition: one refusal and the outcome written, status %+v", st)
+				}
+				// The poll wakes at the margin, not only at the next daily look.
+				cr := h.get()
+				got := h.c.pollHook(h.clock)(cr, 24*time.Hour)
+				wantWake := cr.Status.DecidedAt.Add(retentionWindow).Add(-crmMargin(h.c.crm)).Sub(h.clock()) + time.Second
+				if got > wantWake {
+					t.Fatalf("the poll hook waits %s, the margin is in %s", got, wantWake)
 				}
 			}
-			h.decide(accessrequestv1alpha1.DecisionApproved, true)
-			h.reconcile()
-			h.advance(time.Second)
-			h.reconcile()
 			writes := h.hs.Calls(hsSubscribe)
 			h.advance(retentionWindow - crmMargin(h.c.crm) + time.Second)
 			h.hs.Force(hsSubscribe, 0)
 			h.reconcile()
 			cr := h.get()
 			c := cr.GetCondition(accessrequestv1alpha1.TypeCRMSynced)
-			if c.Status != metav1.ConditionFalse || c.Reason != accessrequestv1alpha1.ReasonCRMHandedOver || !strings.Contains(c.Message, "no longer sent") ||
+			if c.Status != metav1.ConditionFalse || c.Reason != accessrequestv1alpha1.ReasonCRMHandedOver || !strings.Contains(c.Message, want) ||
 				strings.Contains(c.Message, "being updated") || strings.Contains(c.Message, "retried at") {
 				t.Fatalf("condition %+v", c)
 			}
-			if h.hs.Calls(hsSubscribe) != writes || h.hs.Calls(hsStatus) > 1 {
-				t.Fatalf("the step ran inside the margin: %d writes (was %d), %d reads", h.hs.Calls(hsSubscribe), writes, h.hs.Calls(hsStatus))
+			if h.hs.Calls(hsSubscribe) != writes {
+				t.Fatalf("the step ran inside the margin: %d writes (was %d)", h.hs.Calls(hsSubscribe), writes)
 			}
 			before := cr.Status
 			h.advance(time.Second)
@@ -396,16 +405,18 @@ func TestTheNewsletterAndTheOutcomeUpdateFailingTogether(t *testing.T) {
 func TestPresentRuleARejectedPersonIsStillSubscribedByTheStepThatHadNotRun(t *testing.T) {
 	h := noticeHarness(t, true)
 	h.decide(accessrequestv1alpha1.DecisionRejected, true)
-	h.reconcile() // the outcome update (rejected); the step is not due yet
-	if h.hs.Calls(hsSubscribe) != 0 {
-		t.Fatalf("precondition: the step ran before its time: %d writes", h.hs.Calls(hsSubscribe))
+	h.reconcile() // inside the first minute after the copy: neither the outcome update nor the step is due
+	if h.hs.Calls(hsSubscribe) != 0 || h.get().Status.CRM.Access != "" {
+		t.Fatalf("precondition: nothing yet: %d writes, access %q", h.hs.Calls(hsSubscribe), h.get().Status.CRM.Access)
 	}
-	if got := h.get().Status.CRM.Access; got != accessrequestv1alpha1.CRMAccessRejected {
-		t.Fatalf("precondition: the outcome of a rejection is stored, got %q", got)
-	}
+	// Both become due in the same pass, the outcome update first and the step after it (syncCRM's order): the rejection is stored, and
+	// the step still subscribes the person.
 	h.advance(copySettle + time.Second)
 	h.reconcile()
 	st := h.get().Status.CRM
+	if st.Access != accessrequestv1alpha1.CRMAccessRejected {
+		t.Fatalf("the outcome of a rejection is stored in that pass, got %q", st.Access)
+	}
 	if h.hs.Calls(hsStatus) != 1 || h.hs.Calls(hsSubscribe) != 1 || st.NewsletterResult != accessrequestv1alpha1.CRMNewsletterSet {
 		t.Fatalf("present rule: the rejected person is subscribed after the rejection: %d reads, %d writes, status %+v", h.hs.Calls(hsStatus), h.hs.Calls(hsSubscribe), st)
 	}

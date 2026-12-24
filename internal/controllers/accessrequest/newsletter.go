@@ -29,6 +29,9 @@ import (
 // longer sent and the cleanup takes over), or once the cleanup has begun (the
 // same hand-over as every CRM write, crmHandedOver), and never again once a result is stored.
 
+// newsletterGivenUpText is the part of the condition's message that tells the step is no longer sent.
+const newsletterGivenUpText = "the newsletter subscription is no longer sent"
+
 const (
 	bodyNewsletterSet    = "crm newsletter subscription set"
 	bodyNewsletterFailed = "crm newsletter subscription failed"
@@ -88,6 +91,25 @@ func (e *external) newsletterOpen(cr *accessrequestv1alpha1.AccessRequest, now t
 // newsletterGivenUp: the step was wanted and not done, and can no longer be sent: the cleanup of the copy has the contact now.
 func (e *external) newsletterGivenUp(cr *accessrequestv1alpha1.AccessRequest, now time.Time) bool {
 	return e.newsletterPending(cr) && !e.newsletterInWindow(cr, now)
+}
+
+// newsletterHandOverDue: the step is given up, nothing else of the CRM is due, and the condition does not say so yet. It makes the pass that
+// sets the condition (given up means never due, so without it no pass would reach the switch of syncCRM); once the condition says it, it is
+// false and the passes are quiet again.
+func (e *external) newsletterHandOverDue(cr *accessrequestv1alpha1.AccessRequest, now time.Time) bool {
+	if e.crm == nil || cr.Status.CRM == nil || !e.newsletterGivenUp(cr, now) {
+		return false
+	}
+	if step, _ := e.crmNext(cr); step != crmNone {
+		return false
+	}
+	return !newsletterGivenUpShown(cr)
+}
+
+// newsletterGivenUpShown: the condition is the "no longer sent" one.
+func newsletterGivenUpShown(cr *accessrequestv1alpha1.AccessRequest) bool {
+	c := cr.GetCondition(accessrequestv1alpha1.TypeCRMSynced)
+	return c.Reason == accessrequestv1alpha1.ReasonCRMHandedOver && strings.Contains(c.Message, newsletterGivenUpText)
 }
 
 // newsletterDue: the step is open and its time has come.
