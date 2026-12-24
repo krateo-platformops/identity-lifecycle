@@ -399,10 +399,11 @@ func TestTheNewsletterAndTheOutcomeUpdateFailingTogether(t *testing.T) {
 	}
 }
 
-// PRESENT RULE, not a decision for ever: the step does not look at the decision. A person rejected before the step ran (its 60 seconds, or
-// a missing right for days) is still subscribed by it, and a contact that is subscribed is kept by the cleanup instead of removed. This test
-// pins down what the code does today, so that a change of the rule is made on purpose and changes this test with it.
-func TestPresentRuleARejectedPersonIsStillSubscribedByTheStepThatHadNotRun(t *testing.T) {
+// DECIDED: a refused person who ticked the newsletter stays a subscriber. The step does not look at the decision: a person rejected before
+// the step ran (its 60 seconds, or a missing right for days) is still subscribed by it, and a contact that is subscribed is kept by the
+// cleanup instead of removed. The notice tells the person so ("If you ticked the newsletter, we keep your name and email for it until you
+// unsubscribe"). This test pins that down.
+func TestARejectedPersonWhoTickedStaysSubscribedByTheStepThatHadNotRun(t *testing.T) {
 	h := noticeHarness(t, true)
 	h.decide(accessrequestv1alpha1.DecisionRejected, true)
 	h.reconcile() // inside the first minute after the copy: neither the outcome update nor the step is due
@@ -418,7 +419,7 @@ func TestPresentRuleARejectedPersonIsStillSubscribedByTheStepThatHadNotRun(t *te
 		t.Fatalf("the outcome of a rejection is stored in that pass, got %q", st.Access)
 	}
 	if h.hs.Calls(hsStatus) != 1 || h.hs.Calls(hsSubscribe) != 1 || st.NewsletterResult != accessrequestv1alpha1.CRMNewsletterSet {
-		t.Fatalf("present rule: the rejected person is subscribed after the rejection: %d reads, %d writes, status %+v", h.hs.Calls(hsStatus), h.hs.Calls(hsSubscribe), st)
+		t.Fatalf("decided: the rejected person is subscribed after the rejection: %d reads, %d writes, status %+v", h.hs.Calls(hsStatus), h.hs.Calls(hsSubscribe), st)
 	}
 	if got := h.hs.SubStatus(); got != "SUBSCRIBED" {
 		t.Fatalf("the CRM holds %q for the person", got)
