@@ -409,6 +409,21 @@ func TestSubscribedSeveralEntries(t *testing.T) {
 	}
 }
 
+// Several entries of one type: an UNSUBSCRIBED is what the answer says whatever its place, because the newsletter step writes for
+// NOT_SPECIFIED and a write would go over the person's own choice.
+func TestAnUnsubscribeWinsOverNotSpecifiedInAnyOrder(t *testing.T) {
+	for _, order := range [][2]string{{"NOT_SPECIFIED", "UNSUBSCRIBED"}, {"UNSUBSCRIBED", "NOT_SPECIFIED"}} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{"status":"COMPLETE","results":[{"subscriptionId":7,"status":"` + order[0] + `"},{"subscriptionId":7,"status":"` + order[1] + `"}]}`))
+		}))
+		sub, _, err := New(Config{APIBaseURL: srv.URL}).Subscribed(context.Background(), "tok", "a@example.com", 7)
+		srv.Close()
+		if err != nil || sub.Subscribed || sub.Status != "UNSUBSCRIBED" {
+			t.Fatalf("%v: %+v %v", order, sub, err)
+		}
+	}
+}
+
 // HubSpot's createdate is the submission's own time in milliseconds; the copy time the controller stores is in whole seconds. A copy time with
 // a finer part must not put the contact "before" the copy; a contact a second or more before still is not ours, and a contact that was
 // there before the copy is never ours, whatever its date says.

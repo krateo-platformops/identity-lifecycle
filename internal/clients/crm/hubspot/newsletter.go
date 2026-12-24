@@ -66,7 +66,7 @@ func (p *Provider) SetNewsletter(ctx context.Context, r crm.Request) (string, cr
 		return crm.NewsletterAlready, crm.Write{}, nil
 	case sub.Status == "UNSUBSCRIBED":
 		return crm.NewsletterLeftAlone, crm.Write{}, nil
-	case sub.Status == "NO_ENTRY" || sub.Status == "NOT_SPECIFIED" || sub.Status == "":
+	case sub.Status == "NO_ENTRY" || sub.Status == "NOT_SPECIFIED":
 	default:
 		return "", crm.Write{}, &crm.UnclearError{Reason: "the subscription type has a status this code does not know"}
 	}

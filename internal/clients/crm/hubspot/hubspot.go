@@ -478,7 +478,9 @@ func (c *Client) Subscribed(ctx context.Context, token, email string, subscripti
 		case "SUBSCRIBED":
 			return Subscription{Subscribed: true, Status: r.Status, LegalBasis: r.LegalBasis}, w, nil
 		case "NOT_SPECIFIED", "UNSUBSCRIBED":
-			if clear == nil {
+			// UNSUBSCRIBED wins over NOT_SPECIFIED whatever their order: it is the person's own choice, and the newsletter step
+			// must never write over it.
+			if clear == nil || r.Status == "UNSUBSCRIBED" {
 				clear = &Subscription{Status: r.Status, LegalBasis: r.LegalBasis}
 			}
 		default:
