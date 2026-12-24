@@ -213,6 +213,9 @@ if [ -n "${UPGRADE_FROM:-}" ]; then
   # A submission with a record, filed by hand (as the cluster administrator: the intake of $UPGRADE_FROM files none), to MEASURE what a
   # controller that does not know the field does with it.
   E_BACK="back@$CE"; SUBB=$(subname "$E_BACK")
+  # Does the start version DECLARE spec.consent and the new status fields (0.24.0 and later, compared as numbers)? Then the way back
+  # loses nothing and what is REQUIRED is the opposite of what an older release does. Derived from the version, not from the arm's name.
+  if [ "$(printf '%s\n%s\n' "$UPGRADE_FROM" 0.24.0 | sort -V | head -1)" = 0.24.0 ]; then KNOWS=1; else KNOWS=0; fi
   # The request that holds a record and is Rejected, so that a decider may delete it on the old release (C8b below).
   decide "$R_EN" Rejected >/dev/null 2>&1 && cpass "before the way back: the request that holds a record is Rejected" || cfail "the request with a record could not be rejected"
   helm upgrade il oci://ghcr.io/krateo-platformops/charts/identity-lifecycle --version "$UPGRADE_FROM" -n krateo-system \
@@ -259,9 +262,10 @@ YAML
   if [ -n "$LTOK" ]; then
     ask username-checks "$LSUB" "$LTOK" cback >/dev/null; ask confirmations "$LSUB" "$LTOK" cback >/dev/null
     waitFor 30 kubectl -n $NS get accessrequest "$(arname $E_BACK)" || true
-    # MEASURED, not asserted either way: a controller that does not know the field drops it. The way back is documented to wait for the
-    # submissions in flight (confirmation.ttl) for exactly this reason.
-    echo "      measured: the request filed by $UPGRADE_FROM from a submission with a record carries consent: '$(ar "$(arname $E_BACK)" '{.spec.consent}')' (empty = the record is lost)"
+    # A start version that does not declare the field drops it (printed); one that declares it keeps it (required).
+    GOT_REC=$(ar "$(arname $E_BACK)" '{.spec.consent.processing.version}')
+    echo "      measured: the request filed by $UPGRADE_FROM from a submission with a record carries consent version: '$GOT_REC' (empty = the record is lost)"
+    [ "$KNOWS" = 1 ] && { [ -n "$GOT_REC" ] && cpass "$UPGRADE_FROM declares the field: the request it filed carries the record" || cfail "$UPGRADE_FROM should keep the record and lost it"; }
   else
     cfail "no confirmation mail for the way-back submission"
   fi
@@ -277,7 +281,10 @@ YAML
   HUNG=0
   if waitFor 60 sh -c "! kubectl -n $NS get accessrequest $R_EN >/dev/null 2>&1"; then
     echo "      measured: $UPGRADE_FROM finished the deletion of a request that holds a record"
+    [ "$KNOWS" = 1 ] && cpass "$UPGRADE_FROM declares the field: the request that holds a record is deleted normally" \
+      || echo "      measured: (a start version that does not declare the field would be expected to hang here)"
   else
+    [ "$KNOWS" = 1 ] && cfail "$UPGRADE_FROM should delete a request that holds a record normally, and it hangs"
     HUNG=1
     cexpect "$([ -n "$(ar "$R_EN" '{.metadata.deletionTimestamp}')" ] && echo deleting)" deleting "the request that holds a record stays in deletion on $UPGRADE_FROM"
     MSGL=$(kubectl -n krateo-system logs deploy/identity-lifecycle-controller --since-time="$T_C8B" 2>&1 | grep -m1 'only spec.decision may change' | cut -c1-500)
@@ -287,7 +294,19 @@ YAML
   # Control: a request WITHOUT a record (the one $UPGRADE_FROM filed above) is deleted normally by the same release.
   R_BK=$(arname "$E_BACK")
   if [ -n "$(ar "$R_BK" '{.metadata.name}')" ]; then
+    # The silent case: a status field the release does not declare is dropped by its next status write. contactBeforeCopy is set by hand
+    # through the status subresource, then a decision makes the release write the status once.
+    kubectl -n $NS patch accessrequest "$R_BK" --subresource=status --type merge -p '{"status":{"crm":{"contactBeforeCopy":"absent"}}}' >/dev/null 2>&1 \
+      && cexpect "$(ar "$R_BK" '{.status.crm.contactBeforeCopy}')" absent "control: contactBeforeCopy is set on the request" || cfail "contactBeforeCopy could not be set through the status subresource"
     decide "$R_BK" Rejected >/dev/null 2>&1 || cfail "control: the request without a record could not be rejected"
+    waitFor 60 sh -c "[ \"\$(kubectl -n $NS get accessrequest $R_BK -o jsonpath='{.status.phase}' 2>/dev/null)\" = Rejected ]" || echo "      (the status did not reach Rejected within 60 s)"
+    KEPT_CBC=$(ar "$R_BK" '{.status.crm.contactBeforeCopy}')
+    echo "      measured: after one status write by $UPGRADE_FROM, status.crm.contactBeforeCopy is '$KEPT_CBC' (empty = lost)"
+    if [ "$KNOWS" = 1 ]; then
+      cexpect "$KEPT_CBC" absent "$UPGRADE_FROM declares the status field: it stays after the release wrote the status"
+    else
+      cexpect "$KEPT_CBC" "" "a release that does not declare the status field loses it at its next status write"
+    fi
     kubectl -n $NS "${DEC[@]}" delete accessrequest "$R_BK" --wait=false >/dev/null 2>&1 || cfail "control: the delete was refused"
     waitFor 90 sh -c "! kubectl -n $NS get accessrequest $R_BK >/dev/null 2>&1" \
       && cpass "control: a request without a record is deleted normally on $UPGRADE_FROM" || cfail "control: a request without a record did not go on $UPGRADE_FROM"
@@ -311,6 +330,9 @@ YAML
     fi
   else
     cfail "the old intake did not accept the second form (HTTP $(cat "$W/resp" 2>/dev/null | cut -c1-200))"
+  fi
+  if [ "$KNOWS" = 1 ]; then
+    [ -z "$REPEAT_UID" ] && cpass "$UPGRADE_FROM declares the field: the repeated form is finished normally" || cfail "$UPGRADE_FROM left the repeated form in place"
   fi
   echo "      measured: 45 s after the confirmation the second submission is $([ -n "$REPEAT_UID" ] && echo STILL THERE || echo gone); refusals in the controller log since the form: $(kubectl -n krateo-system logs deploy/identity-lifecycle-controller --since-time="$T_REP" 2>&1 | grep -c 'only spec.decision may change')"
   # Forward again to this tree (the feature off, as before the way back): everything that hung finishes by itself.
