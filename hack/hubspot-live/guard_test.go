@@ -111,12 +111,13 @@ func TestOwnAddress(t *testing.T) {
 
 func TestRedact(t *testing.T) {
 	for in, want := range map[string]string{
-		"Portal 12345678 is not allowed":                 "Portal <n> is not allowed",
-		`The key "My service key" lacks scope`:           "The key <text> lacks scope",
-		"token pat-na1-abcdef123456 refused":             "token <key> refused",
-		"contact a@example.com not found":                "contact <address> not found",
-		"missing [crm.objects.contacts.write, secret.x]": "missing <text>",
-		"plain message":                                  "plain message",
+		"Portal 12345678 is not allowed":                                               "Portal <n> is not allowed",
+		`The key "My service key" lacks scope`:                                         "The key <text> lacks scope",
+		"token pat-na1-abcdef123456 refused":                                           "token <key> refused",
+		"contact a@example.com not found":                                              "contact <address> not found",
+		"missing [crm.objects.contacts.write, secret.x]":                               "missing <text>",
+		"plain message":                                                                "plain message",
+		"Some required fields were not set: [createdAt, HubSpotForm.style, my_secret]": "Some required fields were not set: createdAt, style, other",
 	} {
 		if got := redact(in); got != want {
 			t.Errorf("%q -> %q, want %q", in, got, want)

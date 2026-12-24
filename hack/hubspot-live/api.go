@@ -146,13 +146,49 @@ var (
 	reTokenLike  = regexp.MustCompile(`(?i)\b(pat|na1|eu1|ap1)-[A-Za-z0-9_-]{6,}`)
 	reQuoted     = regexp.MustCompile(`"[^"]*"|'[^']*'|\[[^\]]*\]`)
 	reAddress    = regexp.MustCompile(`[^\s@]+@[^\s@]+`)
+	reUnset      = regexp.MustCompile(`(required fields were not set: )\[([^\]]*)\]`)
 )
 
+// formWords are the property names of HubSpot's published forms API. Only these are repeated from a "required fields were not set" answer.
+var formWords = map[string]bool{}
+
+func init() {
+	for _, w := range strings.Fields(`allowLinkToResetKnownValues archivable archived backgroundWidth blockedEmailDomains cloneable
+		communicationConsentText communicationsCheckboxes configuration consentToProcessCheckboxLabel consentToProcessFooterText consentToProcessText
+		createNewContactForNewEmail createdAt cssClass dependentFields displayOptions editable fieldGroups fieldType fields fontFamily formType groupType
+		helpTextColor helpTextSize hidden label labelTextColor labelTextSize language lawfulBasis legalConsentOptions legalConsentTextColor
+		legalConsentTextSize lifecycleStages name notifyContactOwner notifyRecipients objectTypeId postSubmitAction prePopulateKnownValues privacyText
+		recaptchaEnabled renderRawHtml required richTextType style submitAlignment submitButtonText submitColor submitFontColor submitSize
+		subscriptionTypeId subscriptionTypeIds theme type updatedAt useDefaultBlockList validation value`) {
+		formWords[w] = true
+	}
+}
+
+// unsetFields keeps the names of unset fields readable: known words of the forms API as they are, anything else as "other".
+func unsetFields(s string) string {
+	return reUnset.ReplaceAllStringFunc(s, func(m string) string {
+		p := reUnset.FindStringSubmatch(m)
+		var out []string
+		for _, w := range strings.FieldsFunc(p[2], func(r rune) bool { return r == ',' || r == ' ' || r == '"' }) {
+			if i := strings.LastIndex(w, "."); i >= 0 {
+				w = w[i+1:]
+			}
+			if !formWords[w] {
+				w = "other"
+			}
+			out = append(out, w)
+		}
+		return p[1] + strings.Join(out, ", ")
+	})
+}
+
 // redact makes a HubSpot message safe for a public log: no number of five digits or more (a portal or object id), nothing that looks like a key,
-// no quoted or bracketed text (a key's, app's or property's name), no address; one line, at most 200 characters.
+// no quoted or bracketed text (a key's, app's or property's name), no address; one line, at most 200 characters. The names of unset fields
+// stay when they are words of the published forms API.
 func redact(s string) string {
 	s = reAddress.ReplaceAllString(s, "<address>")
 	s = reTokenLike.ReplaceAllString(s, "<key>")
+	s = unsetFields(s)
 	s = reQuoted.ReplaceAllString(s, "<text>")
 	s = reLongNumber.ReplaceAllString(s, "<n>")
 	s = strings.Join(strings.Fields(s), " ")

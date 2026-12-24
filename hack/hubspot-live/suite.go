@@ -239,16 +239,31 @@ func (s *suite) createContact(ctx context.Context, email string) error {
 
 func (s *suite) createForm(ctx context.Context, kind string, legal map[string]any) (string, error) {
 	field := func(name, label, typ string, req bool) map[string]any {
-		return map[string]any{"objectTypeId": "0-1", "name": name, "label": label, "required": req, "hidden": false, "fieldType": typ}
+		f := map[string]any{"objectTypeId": "0-1", "name": name, "label": label, "required": req, "hidden": false, "fieldType": typ, "dependentFields": []any{}}
+		if typ == "email" {
+			f["validation"] = map[string]any{"blockedEmailDomains": []string{}, "useDefaultBlockList": false}
+		}
+		return f
 	}
+	// Every property that HubSpot's published specification of the forms API marks as required is sent, at every level: the API answers 400
+	// ("Some required fields were not set") for a missing one, also where the documentation page speaks of a default.
+	now := time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
 	body := map[string]any{
-		"formType": "hubspot", "name": "krateo-live-" + s.run + "-" + kind,
+		"formType": "hubspot", "name": "krateo-live-" + s.run + "-" + kind, "createdAt": now, "updatedAt": now, "archived": false,
 		"configuration": map[string]any{
 			"language": "en", "createNewContactForNewEmail": true, "editable": true, "archivable": true, "recaptchaEnabled": false,
-			"notifyContactOwner": false, "notifyRecipients": []string{}, "lifecycleStage": "subscriber", "cloneable": true,
+			"notifyContactOwner": false, "notifyRecipients": []string{}, "lifecycleStages": []any{}, "cloneable": true,
+			"allowLinkToResetKnownValues": false, "prePopulateKnownValues": false,
 			"postSubmitAction": map[string]any{"type": "thank_you", "value": "Thank you."},
 		},
-		"displayOptions": map[string]any{"renderRawHtml": false, "theme": "default_style", "submitButtonText": "Send"},
+		"displayOptions": map[string]any{
+			"renderRawHtml": false, "theme": "default_style", "submitButtonText": "Send",
+			"style": map[string]any{
+				"fontFamily": "arial, helvetica, sans-serif", "backgroundWidth": "100%", "labelTextColor": "#33475b", "labelTextSize": "11px",
+				"helpTextColor": "#7C98B6", "helpTextSize": "11px", "legalConsentTextColor": "#33475b", "legalConsentTextSize": "14px",
+				"submitColor": "#ff7a59", "submitAlignment": "left", "submitFontColor": "#ffffff", "submitSize": "12px",
+			},
+		},
 		"fieldGroups": []map[string]any{{"groupType": "default_group", "richTextType": "text", "fields": []map[string]any{
 			field("email", "Email", "email", true), field("firstname", "First name", "single_line_text", false),
 			field("lastname", "Last name", "single_line_text", false), field("company", "Company", "single_line_text", false),
