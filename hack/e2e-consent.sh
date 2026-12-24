@@ -170,7 +170,8 @@ for patch in \
   [ $rc -ne 0 ] && grep -q 'only spec.decision may change' <<<"$out" && cpass "the notice address of a record cannot be changed or removed" || cfail "a change of the notice address was not refused: $out"
 done
 cexpect "$(ar "$R_EN" '{.spec.consent.processing.noticeUrl}')" "$URL_EN" "the notice address is what it was"
-out=$(kubectl -n $NS patch accessrequest "$R_OLD" --type merge -p '{"spec":{"consent":{"processing":{"version":"2026-12/en","sha256":"'"$(sha "$T_NOW")"'","at":"'"$AT"'"}}}}' 2>&1); rc=$?
+# a complete record (kind included), so that it is the rule that refuses it and not a missing field
+out=$(kubectl -n $NS patch accessrequest "$R_OLD" --type merge -p '{"spec":{"consent":{"processing":{"kind":"notice","version":"2026-12/en","sha256":"'"$(sha "$T_NOW")"'","at":"'"$AT"'"}}}}' 2>&1); rc=$?
 [ $rc -ne 0 ] && grep -q 'only spec.decision may change' <<<"$out" && cpass "a record cannot be added to a request filed before (no after-the-fact proof)" || cfail "a record was added to an old request: $out"
 cexpect "$(ar "$R_C" '{.spec.consent.processing.version}/{.spec.consent.processing.sha256}/{.spec.consent.processing.at}')" "2026-12/it/$(sha "$T_IT")/$AT" "the record is what it was"
 decide "$R_C" Approved >/dev/null 2>&1 && cpass "control: a decision still goes through" || cfail "control: the decision was refused"
