@@ -183,3 +183,32 @@ func TestARestartDoesNotMakeATrueOrAnEmptyConditionWait(t *testing.T) {
 	x.pass(t)
 	x.wantCond(t, "True", "NothingLeft")
 }
+
+// The process keeps running: the deletion of a refused grant works, but its time is not recorded (the write fails or conflicts), or the
+// answer of the deletion is lost although it was carried out. The memory holds the time of the try, so the next pass is not True.
+func TestAnUnrecordedDeletionStillMakesTheSecondLookWait(t *testing.T) {
+	for name, setup := range map[string]func(x *endFx){
+		"the write fails":     func(x *endFx) { x.refuse = nil; x.failStatusPatch = true },
+		"the write conflicts": func(x *endFx) { x.refuse = nil; x.statusConflicts = 1 },
+		"the answer is lost":  func(x *endFx) { x.refuse = nil; x.lost = map[string]bool{"generated": true} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			x := refusedFx(t)
+			x.clk.Advance(time.Hour)
+			setup(x)
+			x.pass(t)
+			x.failStatusPatch, x.statusConflicts, x.lost = false, 0, nil
+			if x.bindingsOfPerson(t) != 0 {
+				t.Fatal("SETUP: the binding was not deleted")
+			}
+			x.clk.Advance(time.Second)
+			x.pass(t)
+			if s, r := x.cond(t); s == "True" {
+				t.Fatalf("GrantsRemoved is True/%s at the pass after a deletion whose time was not recorded", r)
+			}
+			x.clk.Advance(11 * time.Second)
+			x.pass(t)
+			x.wantCond(t, "True", "NothingLeft")
+		})
+	}
+}

@@ -123,6 +123,7 @@ type endFx struct {
 	uidSeq          int
 	serverBehind    time.Duration   // the clock of the API server is this far behind: bindings made by makeBinding carry its time
 	refuse          map[string]bool // the deletion of these bindings is refused
+	lost            map[string]bool // these bindings are deleted, and the answer is a timeout
 	statusConflicts int             // this many status patches of the UserLifecycle answer a conflict
 	noPolicy        bool            // the dry run is accepted: no policy is in force
 	policyElsewhere bool            // the dry run is refused, but not by our policy
@@ -183,6 +184,10 @@ func (x *endFx) funcs() *interceptor.Funcs {
 		},
 		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 			x.calls = append(x.calls, "delete "+obj.GetName())
+			if x.lost[obj.GetName()] {
+				_ = c.Delete(ctx, obj, opts...)
+				return apierrors.NewTimeoutError("the answer is lost", 1)
+			}
 			if x.refuse[obj.GetName()] {
 				return apierrors.NewForbidden(rbacv1.Resource("rolebindings"), obj.GetName(), errors.New("refused: "+at.Identity))
 			}

@@ -995,6 +995,11 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 	// The time of the deletion is committed before the first one is sent: a pass that dies in between only makes the second look wait.
 	// When every grant to delete was refused the last time, nothing is written before the try (a refusal that repeats changes nothing);
 	// the time is then committed right after the first deletion that works, before the next one is sent.
+	// Whatever happens next (a write that fails after a deletion that worked, an answer that is lost for one that was carried out), the
+	// second look counts from this try: in memory only, no write. While a grant is there the verdict is False anyway.
+	if found.toDelete() > 0 {
+		e.deletions.note(cr.UID, e.clock())
+	}
 	committed := false
 	commit := func() error {
 		if committed || !e.endOn() {

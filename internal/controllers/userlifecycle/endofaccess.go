@@ -925,7 +925,7 @@ func (e *external) commitChange(ctx context.Context, cr *userlifecyclev1alpha1.U
 	at := metav1.NewTime(e.clock())
 	rv := cr.GetResourceVersion()
 	if rv == "" {
-		return fmt.Errorf("cannot record the time of the %s: the object has no resourceVersion, so nothing is changed in this pass", what)
+		return fmt.Errorf("cannot record the time of the %s: the object has no resourceVersion; the pass ends here", what)
 	}
 	// Only on the object as it was read: a status that was written since (a return to Active, the time of a disabling) is not
 	// overwritten, and nothing is changed by a pass that started from an older state. The conflict ends the pass; the next one
@@ -940,7 +940,7 @@ func (e *external) commitChange(ctx context.Context, cr *userlifecyclev1alpha1.U
 		if apierrors.IsConflict(err) {
 			return &staleObjectError{what: "the time of the " + what, err: err}
 		}
-		return fmt.Errorf("cannot record the time of the %s before it is made, so nothing is changed in this pass: %w", what, err)
+		return fmt.Errorf("cannot record the time of the %s; the pass ends here: %w", what, err)
 	}
 	keep(&at)
 	cr.SetResourceVersion(written.GetResourceVersion())
@@ -960,7 +960,7 @@ func (e *staleObjectError) Error() string {
 	if e.recorded {
 		return e.err.Error()
 	}
-	return fmt.Sprintf("cannot record %s: the object is not the stored one any more, so nothing is changed in this pass: %v", e.what, e.err)
+	return fmt.Sprintf("cannot record %s: the object is not the stored one any more; the pass ends here: %v", e.what, e.err)
 }
 
 func (e *staleObjectError) Unwrap() error { return e.err }
