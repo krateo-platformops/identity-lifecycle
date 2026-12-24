@@ -153,7 +153,7 @@ func (f *auditFixture) records() []sdklog.Record { return f.Rec.Records() }
 
 func TestAuditIdPWritesSuccess(t *testing.T) {
 	f := newAuditFixture(t, nil, sent(), nil)
-	if err := f.e.Update(context.Background(), deactivated()); err != nil {
+	if err := f.e.Update(context.Background(), stored(t, f.e.kube, deactivated())); err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range []struct{ action, verb, method string }{
@@ -189,7 +189,7 @@ func TestAuditDeactivateFailure(t *testing.T) {
 			gw := sent()
 			gw.disable, gw.disableErr = w, errors.New(upstreamText())
 			f := newAuditFixture(t, nil, gw, nil)
-			if err := f.e.Update(context.Background(), deactivated()); err == nil {
+			if err := f.e.Update(context.Background(), stored(t, f.e.kube, deactivated())); err == nil {
 				t.Fatal("Update succeeded, want the IdP failure")
 			}
 			recs := at.Pick(f.records(), auditActionDeactivateUser, "put", audit.OutcomeFailure)
@@ -208,7 +208,7 @@ func TestAuditLogoutFailure(t *testing.T) {
 	gw := sent()
 	gw.logout, gw.logoutErr = idp.Write{Method: http.MethodPost, Status: http.StatusBadGateway}, errors.New(upstreamText())
 	f := newAuditFixture(t, nil, gw, nil)
-	if err := f.e.Update(context.Background(), deactivated()); err == nil {
+	if err := f.e.Update(context.Background(), stored(t, f.e.kube, deactivated())); err == nil {
 		t.Fatal("Update succeeded, want the logout failure")
 	}
 	f.AssertRecords(t, at.Pick(f.records(), auditActionLogout, "post", audit.OutcomeFailure), 1, allBodies)
@@ -220,7 +220,7 @@ func TestAuditDeactivateAlreadyAppliedCounts(t *testing.T) {
 	gw := sent()
 	gw.disable, gw.logout = idp.Write{}, idp.Write{}
 	f := newAuditFixture(t, nil, gw, nil)
-	if err := f.e.Update(context.Background(), deactivated()); err != nil {
+	if err := f.e.Update(context.Background(), stored(t, f.e.kube, deactivated())); err != nil {
 		t.Fatal(err)
 	}
 	for _, action := range []string{auditActionDeactivateUser, auditActionLogout} {
@@ -239,7 +239,7 @@ func TestAuditDeactivateAlreadyAppliedCounts(t *testing.T) {
 
 func TestAuditRevokeSuccess(t *testing.T) {
 	f := newAuditFixture(t, nil, sent(), nil)
-	if err := f.e.Update(context.Background(), deactivated()); err != nil {
+	if err := f.e.Update(context.Background(), stored(t, f.e.kube, deactivated())); err != nil {
 		t.Fatal(err)
 	}
 	bindings := at.Pick(f.records(), auditActionRevokeBinding, "delete", audit.OutcomeSuccess)
@@ -271,7 +271,7 @@ func TestAuditRevokeBindingFailure(t *testing.T) {
 			return apierrors.NewForbidden(schema.GroupResource{Group: rbacv1.GroupName, Resource: "rolebindings"}, obj.GetName(), errors.New(upstreamText()))
 		},
 	})
-	if err := f.e.Update(context.Background(), deactivated()); err == nil {
+	if err := f.e.Update(context.Background(), stored(t, f.e.kube, deactivated())); err == nil {
 		t.Fatal("Update succeeded, want the delete failure")
 	}
 	recs := at.Pick(f.records(), auditActionRevokeBinding, "delete", audit.OutcomeFailure)
@@ -286,7 +286,7 @@ func TestAuditRevokeIdentityFailure(t *testing.T) {
 	f.dyn.PrependReactor("delete", auditIdentityGVR.Resource, func(k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, apierrors.NewInternalError(errors.New(upstreamText()))
 	})
-	if err := f.e.Update(context.Background(), deactivated()); err == nil {
+	if err := f.e.Update(context.Background(), stored(t, f.e.kube, deactivated())); err == nil {
 		t.Fatal("Update succeeded, want the identity delete failure")
 	}
 	recs := at.Pick(f.records(), auditActionRevokeIdentity, "delete", audit.OutcomeFailure)
@@ -304,7 +304,7 @@ func TestAuditRevokeAlreadyGoneCounts(t *testing.T) {
 			return apierrors.NewNotFound(schema.GroupResource{Group: rbacv1.GroupName, Resource: "rolebindings"}, obj.GetName())
 		},
 	})
-	if err := f.e.Update(context.Background(), deactivated()); err != nil {
+	if err := f.e.Update(context.Background(), stored(t, f.e.kube, deactivated())); err != nil {
 		t.Fatal(err)
 	}
 	if n := len(at.Pick(f.records(), auditActionRevokeBinding, "delete", audit.OutcomeSuccess)); n != 0 {
@@ -372,7 +372,7 @@ func TestRecordsPassAuditschema(t *testing.T) {
 	for _, s := range scenarios {
 		before := col.Count()
 		f := newAuditFixture(t, logger, s.gw, s.funcs)
-		_ = f.e.Update(ctx, deactivated())
+		_ = f.e.Update(ctx, stored(t, f.e.kube, deactivated()))
 		if got := col.Count() - before; got != s.want {
 			t.Fatalf("%s: %d record(s) reached the collector, want %d", s.name, got, s.want)
 		}

@@ -357,7 +357,7 @@ func TestOneFailedLookupNeverTouchesAnotherAccount(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := f.e.Update(t.Context(), cr); err == nil {
+		if err := f.e.Update(t.Context(), stored(t, f.e.kube, cr)); err == nil {
 			t.Fatal("the control: the failed lookup is not reported")
 		}
 		f.passes(t, 6)
@@ -601,7 +601,7 @@ func TestAuthnIsAskedRightBeforeADeletion(t *testing.T) {
 		t.Fatal("the control: the observation asked nothing")
 	}
 	names.answers[onPlatform] = claimedBy(authn.ClaimedByAnother)
-	if err := f.e.Update(t.Context(), cr); err != nil {
+	if err := f.e.Update(t.Context(), stored(t, f.e.kube, cr)); err != nil {
 		t.Fatal(err)
 	}
 	if !f.has(t, onPlatform) {

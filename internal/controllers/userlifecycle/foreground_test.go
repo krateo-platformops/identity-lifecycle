@@ -147,7 +147,7 @@ func TestForegroundIsRequestedAndDeprovisionedWaitsForTheBinding(t *testing.T) {
 	ctx := context.Background()
 	cr := deactivatedUser()
 
-	if err := f.e.Update(ctx, cr); err != nil {
+	if err := f.e.Update(ctx, stored(t, f.e.kube, cr)); err != nil {
 		t.Fatal(err)
 	}
 	if len(f.policies) != 2 {
@@ -182,7 +182,7 @@ func TestForegroundIsRequestedAndDeprovisionedWaitsForTheBinding(t *testing.T) {
 
 	// Another pass: the terminating bindings are not deleted again.
 	before := len(f.policies)
-	if err := f.e.Update(ctx, cr); err != nil {
+	if err := f.e.Update(ctx, stored(t, f.e.kube, cr)); err != nil {
 		t.Fatal(err)
 	}
 	if len(f.policies) != before {
@@ -227,7 +227,7 @@ func TestStuckBindingWarnsOnce(t *testing.T) {
 	f := newFGFixture(t, rb)
 	ctx := context.Background()
 	cr := deactivatedUser()
-	if err := f.e.Update(ctx, cr); err != nil {
+	if err := f.e.Update(ctx, stored(t, f.e.kube, cr)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -321,7 +321,7 @@ func TestLabelUnsafeUsernameIsVisibleAndSubjectMatchesStillProcessed(t *testing.
 				t.Fatalf("expected one Warning event, got %d", n)
 			}
 
-			if err := f.e.Update(ctx, cr); err != nil {
+			if err := f.e.Update(ctx, stored(t, f.e.kube, cr)); err != nil {
 				t.Fatalf("an unsafe username must not fail the delete pass: %v", err)
 			}
 			if len(f.policies) != 2 {

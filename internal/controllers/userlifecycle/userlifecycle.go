@@ -717,7 +717,7 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 	if remaining == 0 && sessionsDone && names.ok && !markMissing {
 		cr.Status.Phase = userlifecyclev1alpha1.PhaseDeprovisioned
 		if cr.Status.DeprovisionedAt == nil {
-			now := metav1.Now()
+			now := metav1.NewTime(e.clock())
 			cr.Status.DeprovisionedAt = &now
 		}
 		msg := "user fully de-provisioned"
@@ -840,7 +840,7 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 		} else {
 			e.excluded.Add(ctx, auditActionDeactivateUser, auditing.ReasonAlreadyApplied, 1)
 		}
-		if w.Sent() && e.endOn() {
+		if w.Sent() {
 			// That this lifecycle disabled the account is a fact the status must keep, whatever happens to the rest of the pass.
 			if err := e.commitDisabled(ctx, cr); err != nil {
 				return err
@@ -914,7 +914,8 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 			setGrantsRemoved(cr, verdict{status: metav1.ConditionFalse, reason: userlifecyclev1alpha1.ReasonMarkMissing, message: err.Error()}, metav1.NewTime(e.clock()))
 			markFailed = true
 		} else if marked, err = e.setMarks(ctx, cr, owned); err != nil {
-			if apierrors.IsConflict(err) {
+			var stale *staleObjectError
+			if errors.As(err, &stale) {
 				return err // the object is not the stored one any more: nothing is done in this pass, as at the first deletion
 			}
 			setGrantsRemoved(cr, verdict{status: metav1.ConditionFalse, reason: userlifecyclev1alpha1.ReasonMarkMissing, message: err.Error()}, metav1.NewTime(e.clock()))

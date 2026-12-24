@@ -119,6 +119,7 @@ type endFx struct {
 	failPatch       bool     // a write to a Namespace is refused
 	failName        string   // only a write to this Namespace is refused
 	failList        bool     // listing Namespaces is refused
+	conflictNS      bool     // a write to a Namespace answers a conflict
 	noPolicy        bool     // the dry run is accepted: no policy is in force
 	policyElsewhere bool     // the dry run is refused, but not by our policy
 	failFinal       bool     // the paged read before True fails (410)
@@ -139,6 +140,9 @@ func (x *endFx) funcs() *interceptor.Funcs {
 						return apierrors.NewForbidden(corev1.Resource("namespaces"), obj.GetName(), errors.New("denied by some other rule"))
 					}
 					return apierrors.NewForbidden(corev1.Resource("namespaces"), obj.GetName(), errors.New("ValidatingAdmissionPolicy '"+testPolicy+"' with binding 'b' denied request: the controller may change the access mark label"))
+				}
+				if x.conflictNS {
+					return apierrors.NewConflict(corev1.Resource("namespaces"), obj.GetName(), errors.New("the object has been modified"))
 				}
 				if x.failPatch || (x.failName != "" && obj.GetName() == x.failName) {
 					return apierrors.NewForbidden(corev1.Resource("namespaces"), obj.GetName(), errors.New("refused: "+at.Identity))
@@ -165,6 +169,23 @@ func (x *endFx) funcs() *interceptor.Funcs {
 					return apierrors.NewServiceUnavailable("status write refused")
 				}
 				x.calls = append(x.calls, "status patch")
+				// What the apiserver does with metadata.uid in a patch: it must be the uid of the stored object.
+				if body, err := p.Data(obj); err == nil {
+					var in struct {
+						Metadata struct {
+							UID string `json:"uid"`
+						} `json:"metadata"`
+					}
+					if json.Unmarshal(body, &in) == nil && in.Metadata.UID != "" {
+						cur := &userlifecyclev1alpha1.UserLifecycle{}
+						if err := c.Get(ctx, client.ObjectKeyFromObject(obj), cur); err != nil {
+							return err
+						}
+						if string(cur.GetUID()) != in.Metadata.UID {
+							return apierrors.NewConflict(userlifecyclev1alpha1.SchemeGroupVersion.WithResource("userlifecycles").GroupResource(), obj.GetName(), errors.New("the uid is not the one of the stored object"))
+						}
+					}
+				}
 			}
 			return c.SubResource(sub).Patch(ctx, obj, p, opts...)
 		},
@@ -1934,21 +1955,22 @@ func TestTheSecondLookCountsFromTheMarkAfterARestart(t *testing.T) {
 // When the namespaces cannot be listed, what is still there is in status.left of the same pass, not what an earlier pass left.
 func TestMarkListRefusedStillSaysWhatIsLeft(t *testing.T) {
 	x := newEndFx(t, fullEnd())
-	want := x.bindingsOfPerson(t)
-	if want == 0 {
-		t.Fatal("the person has no bindings")
-	}
 	x.failList = true
 	cr, err := x.get(t)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cr.Status.LeftTotal = nil
+	cr.Status.Left, cr.Status.LeftTotal = nil, nil
 	if _, err := x.e.Observe(context.Background(), cr); err != nil {
 		t.Fatal(err)
 	}
-	if cr.Status.LeftTotal == nil || *cr.Status.LeftTotal < 1 {
-		t.Fatalf("leftTotal %v: what is still there is not said although the list of namespaces was refused", cr.Status.LeftTotal)
+	var got []string
+	for _, l := range cr.Status.Left {
+		got = append(got, l.Kind+"/"+l.Namespace+"/"+l.Name)
+	}
+	want := []string{"ClusterRoleBinding//cluster-grant", "RoleBinding/" + at.SandboxNamespace + "/grant-sandbox", "RoleBinding/tenant-b/grant-b"}
+	if !slices.Equal(got, want) || cr.Status.LeftTotal == nil || *cr.Status.LeftTotal != len(want) {
+		t.Fatalf("left %v (total %v), want %v", got, cr.Status.LeftTotal, want)
 	}
 	if c := cr.GetCondition(userlifecyclev1alpha1.TypeGrantsRemoved); c.Reason != userlifecyclev1alpha1.ReasonMarkMissing {
 		t.Fatalf("GrantsRemoved %s/%s, want MarkMissing", c.Status, c.Reason)

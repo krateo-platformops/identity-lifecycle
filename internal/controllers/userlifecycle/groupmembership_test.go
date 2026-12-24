@@ -78,7 +78,7 @@ func TestDeactivationDeletesLabelledGroupMemberships(t *testing.T) {
 		t.Fatalf("want alice's 2 GroupMemberships selected by label, got %d", got)
 	}
 
-	if err := e.Update(context.Background(), cr); err != nil {
+	if err := e.Update(context.Background(), stored(t, e.kube, cr)); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	for _, key := range [][2]string{{"tenant-acme", "alice-acme"}, {"tenant-beta", "alice-beta"}} {
@@ -141,7 +141,7 @@ func TestHandCreatedGroupMembershipIsRemovedOnceLabelled(t *testing.T) {
 	}
 
 	// Negative control: unlabelled, it is invisible and survives the deactivation.
-	if err := e.Update(ctx, cr); err != nil {
+	if err := e.Update(ctx, stored(t, e.kube, cr)); err != nil {
 		t.Fatal(err)
 	}
 	if !exists() {
@@ -153,7 +153,7 @@ func TestHandCreatedGroupMembershipIsRemovedOnceLabelled(t *testing.T) {
 	if _, err := dyn.Resource(gvr).Namespace("tenant-one").Patch(ctx, "alice-by-hand", types.MergePatchType, []byte(patch), metav1.PatchOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.Update(ctx, cr); err != nil {
+	if err := e.Update(ctx, stored(t, e.kube, cr)); err != nil {
 		t.Fatal(err)
 	}
 	if exists() {

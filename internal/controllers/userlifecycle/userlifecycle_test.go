@@ -177,7 +177,7 @@ func TestDeactivationDeprovisionsGrants(t *testing.T) {
 	}
 
 	// Update pass: disable + back-channel logout + delete every grant.
-	if err := e.Update(context.Background(), cr); err != nil {
+	if err := e.Update(context.Background(), stored(t, e.kube, cr)); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if gw.disableCalls != 1 {
