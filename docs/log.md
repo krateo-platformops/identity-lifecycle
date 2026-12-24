@@ -30,6 +30,7 @@
   `status.deactivatedAt` (`deactivatedAt` is the one change that is written with every setting at its default, for a Deactivated object; `accessEndsBy` is written only with a session lifetime above zero, and `accountDisabledSeenAt` only with that or another end-of-access setting on). One log line per pass while it is False, `grants not
   removed`, with `reason`, `ageSeconds` and `uid`, for an alert on an hour. New audit actions `access.mark.set` and `access.mark.remove`.
   With any of these on, `GrantsRemoved` is not `True` before ten minutes have passed since the account was disabled, and in that time the names are asked again (an answer counts 30 seconds at most); after it one fresh answer is needed. Authn is asked about one question a second for all people together; with many people leaving at once the end is reported a few minutes later, nobody is skipped. authn 0.90.0 or later is recommended, not required. New statuses `identityResourceUsernames` and `lastMarkSetAt` (the time of the last mark, written before it is set, like `lastGrantDeletedAt` for deletions). Going back to an earlier release: its CRD does not know the field and drops it; nothing else changes.
+  The time an account was disabled (`status.accountDisabledAt`, with `status.accountID`) is stored at once, right after the disabling, whatever the settings are.
   See [end-of-access.md](end-of-access.md).
 - UserLifecycle: an account that somebody enabled during a deactivation is disabled again, as before, and now its sessions are ended
   again too.

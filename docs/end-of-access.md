@@ -36,11 +36,12 @@ When the person is `Active` again the mark and the trigger annotation are taken 
 
 ### The window of a sign-in in progress
 
-For ten minutes after the account was disabled (the moment `status.accountDisabledAt` records, or the first pass that saw the state until
-it is known) the person's names are asked again, an answer of authn counting for 30 seconds at most, and `GrantsRemoved` stays `False`
+For ten minutes after the account was disabled (counted from the latest of `status.accountDisabledAt`, `status.accountDisabledSeenAt` and `status.sessionsLoggedOutAt`) the person's names are asked again, an answer of authn counting for 30 seconds at most, and `GrantsRemoved` stays `False`
 (`Working`) even when nothing is left. After the window one fresh answer is always needed: an answer given inside it is not used after
 it. So a sign-in that was being processed at that moment is covered too: what it writes is found and deleted. The controller comes back
 by itself when the window ends.
+
+With an identity-provider hook `GrantsRemoved` is not `True` before the sign-out is recorded (`status.sessionsLoggedOutAt`).
 
 authn 0.90.0 or later is recommended, not required: it limits how long a sign-in may take. The window is the same with every version.
 
@@ -120,6 +121,8 @@ A condition on the UserLifecycle, written while a Deactivated person has any of 
 
 After `True` nothing watches the bindings between passes: the person is looked at again at the poll interval (`controller.pollInterval`, three minutes by default), and `False` comes back at that pass if a binding appeared.
 
+The controller knows the account's state at the times it looks: for a person who is `Deactivated`, at the poll interval (`controller.pollInterval`, three minutes by default), and sooner while the window of a sign-in is open (about every 30 seconds) or a second look is due. An account that is enabled at the provider is noticed at the next look; until then the condition shows the earlier state. The end time it shows is counted from the last disabling it has seen.
+
 `lastTransitionTime` moves only when the status moves, so it is how long the end has been unfinished, whatever the reason is by now.
 
 `status.left` lists up to 20 grants that are still there (`apiVersion`, `kind`, `namespace`, `name`, `reason`: `Shared` or `NotDeleted`)
@@ -127,7 +130,7 @@ and `status.leftTotal` counts them all; `0` is written, so that none left is not
 
 Other fields: `status.deactivatedAt` is when the deactivation took effect: the first pass that acted on `Deactivated` (the time the account
 was disabled, when an earlier release recorded it). It is kept over passes, restarts and changes of reason, does not wait for
-`GrantsRemoved`, and is removed when the person is `Active`. `status.accessEndsBy` is the moment the account was really disabled (`status.accountDisabledAt`; when somebody else disabled it, the first pass that found it disabled, kept in `status.accountDisabledSeenAt`) plus the lifetime and the margin above. It is missing while the account is not disabled, without an identity-provider hook, and with a lifetime of `0`; it is removed when the person is `Active`, and worked out anew when a setting changes. It does not cover a connection that is already open at that time (`kubectl exec`, `logs -f`), emergency access, which has its own end per grant, nor people who do not sign in through the identity provider.
+`GrantsRemoved`, and is removed when the person is `Active`. `status.accessEndsBy` is the latest of the times the account was disabled (`status.accountDisabledAt`; when somebody else disabled it, the first pass that found it disabled, kept in `status.accountDisabledSeenAt`) and its sessions were logged out (`status.sessionsLoggedOutAt`), plus the lifetime and the margin above. It is missing while the account is not disabled, after a new disabling until the sign-out is recorded, without an identity-provider hook, and with a lifetime of `0`; it is removed when the person is `Active`, and worked out anew when a setting changes. It does not cover a connection that is already open at that time (`kubectl exec`, `logs -f`), emergency access, which has its own end per grant, nor people who do not sign in through the identity provider.
 `status.deprovisionedAt` is removed when the person is `Active`.
 
 ### The alert
@@ -135,7 +138,7 @@ was disabled, when an earlier release recorded it). It is kept over passes, rest
 While `GrantsRemoved` is `False` the controller writes one line per pass and object: message `grants not removed`, with the keys `reason`,
 `ageSeconds` (since `lastTransitionTime`, so it survives a restart and a change of reason), `uid` of the UserLifecycle and `traceId` when
 there is one. No name, no username, no namespace. `Limited` carries `limitedByConfig: true`, so that an alert can leave out what the
-settings chose. An alert on an hour of this line opens an incident; a metric would not.
+settings chose, except when grants of the person came back after they were deleted: that line does not carry it, because the person has access. An alert on an hour of this line opens an incident; a metric would not.
 
 ### Audit
 
