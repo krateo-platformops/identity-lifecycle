@@ -146,5 +146,5 @@ otherwise read everything again and write every record a second time.
   `behindAfter` (10 minutes), else 0. `identity_provider_events_behind_seconds{realm}` is the time itself.
 - A warning line in its log every five minutes while it is behind, and `GET /status` on the pod's http port: one entry per realm with
   `behind`, `lagSeconds` and the time of the position.
-- Other counters: `identity_provider_events_written_total`, `..._skipped_total{type,reason}`, `..._refused_total{reason}`,
+- Other counters: `identity_provider_events_written_total`, `..._skipped_total{realm,type,reason}` (reasons: `duplicate_of_another_type`, `no_record_on_success`, `not_in_table`, and the two an operator should watch, `no_provider_alias` and `no_account`: a success of a link, an unlink or an account made through an outside provider that names no provider, or an account action that names no account, which the schema would refuse), `..._refused_total{reason}`,
   `..._omitted_keys_total`, `..._flush_failures_total`, `..._source_failures_total`, `..._future_time_total`.
