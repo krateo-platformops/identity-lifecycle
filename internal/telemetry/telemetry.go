@@ -23,15 +23,18 @@ package telemetry
 
 import (
 	"context"
+	"log/slog"
 	"net/url"
 	"time"
 
+	"github.com/krateo-platformops/audit"
 	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
 	"github.com/krateo-platformops/plumbing/env"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
+	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/propagation"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
 	"go.opentelemetry.io/otel/sdk/resource"
@@ -77,7 +80,30 @@ type ShutdownFunc func(context.Context) error
 type setupOptions struct {
 	acks      *auditing.Acks
 	queueSize int
+	queue     *auditQueue
+	mp        metric.MeterProvider
 }
+
+// auditQueue is what WithAuditQueue asks for.
+type auditQueue struct {
+	writer               audit.Writer
+	gap                  func(context.Context, audit.Gap)
+	maxBytes, maxRecords int
+}
+
+// WithAuditQueue sends the audit records through the audit library's export queue of the given writer class instead of the SDK's batch
+// processor: what cannot be sent is kept and repeated, and what is lost is counted and reported. gap, when not nil, is given what could not
+// be sent so that the writer's own Emitter records it (a writer that has no audit.gap record passes nil). The queue holds at most maxBytes
+// (the library's estimate of the records' size; the encoding of one request comes on top) and maxRecords; the exporter's own repeats are
+// switched off, so that the queue is the one that repeats. It replaces WithQueueSize.
+func WithAuditQueue(w audit.Writer, gap func(context.Context, audit.Gap), maxBytes, maxRecords int) Option {
+	return func(o *setupOptions) {
+		o.queue = &auditQueue{writer: w, gap: gap, maxBytes: maxBytes, maxRecords: maxRecords}
+	}
+}
+
+// WithMeterProvider is where the audit queue counts what it could not send (krateo.audit.queue.not_sent).
+func WithMeterProvider(mp metric.MeterProvider) Option { return func(o *setupOptions) { o.mp = mp } }
 
 // Option configures Setup.
 type Option func(*setupOptions)
@@ -159,6 +185,10 @@ func Setup(ctx context.Context, build string, opts ...Option) (*sdklog.LoggerPro
 	if ep, ok := endpointURL(EnvOTLPLogsEndpoint, LogsPath); ok {
 		logOpts = append(logOpts, otlploghttp.WithEndpointURL(ep))
 	}
+	if so.queue != nil {
+		// The queue repeats, and says when it gives up: the exporter's own repeats would hide that from it.
+		logOpts = append(logOpts, otlploghttp.WithRetry(otlploghttp.RetryConfig{Enabled: false}))
+	}
 	logExp, err := otlploghttp.New(ctx, logOpts...)
 	if err != nil {
 		// Best effort: tear down the trace pipeline we already stood up so
@@ -170,13 +200,26 @@ func Setup(ctx context.Context, build string, opts ...Option) (*sdklog.LoggerPro
 	if so.acks != nil {
 		exporter = auditing.AckExporter(logExp, so.acks)
 	}
-	var batchOpts []sdklog.BatchProcessorOption
-	if so.queueSize > 0 {
-		batchOpts = append(batchOpts, sdklog.WithMaxQueueSize(so.queueSize))
+	var processor sdklog.Processor
+	if q := so.queue; q != nil {
+		qo := []audit.QueueOption{audit.WithQueueWriter(q.writer), audit.WithQueueLimits(q.maxBytes, q.maxRecords), audit.WithQueueLogger(slog.Default())}
+		if q.gap != nil {
+			qo = append(qo, audit.WithQueueGapReporter(q.gap))
+		}
+		if so.mp != nil {
+			qo = append(qo, audit.WithQueueMeterProvider(so.mp))
+		}
+		processor = audit.NewQueue(exporter, qo...)
+	} else {
+		var batchOpts []sdklog.BatchProcessorOption
+		if so.queueSize > 0 {
+			batchOpts = append(batchOpts, sdklog.WithMaxQueueSize(so.queueSize))
+		}
+		processor = sdklog.NewBatchProcessor(exporter, batchOpts...)
 	}
 	lp := sdklog.NewLoggerProvider(
 		sdklog.WithResource(res),
-		sdklog.WithProcessor(sdklog.NewBatchProcessor(exporter, batchOpts...)),
+		sdklog.WithProcessor(processor),
 	)
 
 	shutdown := func(c context.Context) error {

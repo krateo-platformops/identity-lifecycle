@@ -43,6 +43,15 @@ import (
 const (
 	providerName = "Identity Lifecycle"
 	envVarPrefix = "IDENTITY_LIFECYCLE"
+
+	// The audit export queue holds at most this much (the library's estimate of the records' size, 512 bytes of framing each) and this many
+	// records. The library's default is 64 MiB, which does not fit the controller's memory limit (128Mi in the chart): a quarter of the limit
+	// holds the records the controller writes in minutes of a busy hour, and what does not fit is counted and reported as a gap.
+	auditQueueBytes   = 16 << 20
+	auditQueueRecords = 20000
+	// How long the queue may take to send what is left at shutdown: less than the 30 s of the pod's terminationGracePeriodSeconds (the
+	// kubelet's default, the chart sets none for the controller).
+	auditShutdownTimeout = 20 * time.Second
 )
 
 // build is the service.version stamped on spans and audit records. Overridden
@@ -171,21 +180,32 @@ func main() {
 	// disabled; a nil *audit.Emitter is a safe no-op at every call site.
 	telemetryCtx := context.Background()
 	acks := auditing.NewAcks()
-	lp, shutdown, err := telemetry.Setup(telemetryCtx, build, telemetry.WithAcks(acks))
-	if err != nil {
-		log.Error(err, "Cannot setup OTel telemetry")
-		os.Exit(1)
-	}
-	defer func() { _ = shutdown(context.Background()) }()
-
 	// The audit counters (excluded writes, incomplete records, unattached
-	// recorded markers) are served with the controller metrics on :8080.
+	// recorded markers, records the export queue could not send) are served
+	// with the controller metrics on :8080.
 	mp, err := auditing.MeterProvider(metrics.Registry)
 	if err != nil {
 		log.Error(err, "Cannot setup the audit metrics")
 		os.Exit(1)
 	}
 	defer func() { _ = mp.Shutdown(context.Background()) }()
+
+	// The audit records go through the library's export queue (writer class controller): what the receiver does not take is kept and
+	// repeated, and what is lost is counted and written as an audit.gap record by this controller's own Emitter (set below).
+	gaps := &auditing.GapSink{}
+	lp, shutdown, err := telemetry.Setup(telemetryCtx, build, telemetry.WithAcks(acks), telemetry.WithMeterProvider(mp),
+		telemetry.WithAuditQueue(audit.WriterController, gaps.Report, auditQueueBytes, auditQueueRecords))
+	if err != nil {
+		log.Error(err, "Cannot setup OTel telemetry")
+		os.Exit(1)
+	}
+	defer func() {
+		// The pod has terminationGracePeriodSeconds (the kubelet's 30 s unless the chart sets one): the queue is given less, so that what
+		// it cannot send is counted and logged and the process ends by itself.
+		sctx, cancel := context.WithTimeout(context.Background(), auditShutdownTimeout)
+		defer cancel()
+		_ = shutdown(sctx)
+	}()
 
 	excluded, err := auditing.NewExcluded(mp)
 	if err != nil {
@@ -205,6 +225,7 @@ func main() {
 				" is unset or not a Kubernetes name, so every audit record is marked krateo.audit.incomplete=actor")
 		}
 		auditEmitter = auditing.NewProviderEmitter(lp, actor, mp)
+		gaps.Set(auditEmitter)
 		auditAcks, auditFlush = acks, lp.ForceFlush
 		log.Info("OTel audit plane enabled", "service", telemetry.ServiceName)
 	}

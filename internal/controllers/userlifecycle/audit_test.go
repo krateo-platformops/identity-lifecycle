@@ -260,6 +260,16 @@ func TestAuditRevokeSuccess(t *testing.T) {
 	for _, r := range bindings {
 		a := at.Attrs(r)
 		preview[a[audit.KeyObjectName]] = a[audit.KeyPreview]
+		// The role a binding granted and who it was granted to are on the record (audit v0.33.0), read from the binding before the delete.
+		if a[audit.KeyAccessRoleKind] == "" || a[audit.KeyAccessRoleName] == "" || a[audit.KeyAccessBasis] != "cached" {
+			t.Errorf("binding %s: role kind %q name %q basis %q", a[audit.KeyObjectName], a[audit.KeyAccessRoleKind], a[audit.KeyAccessRoleName], a[audit.KeyAccessBasis])
+		}
+		if _, ok := a[audit.KeyAccessRecipients]; !ok {
+			t.Errorf("binding %s: no recipients", a[audit.KeyObjectName])
+		}
+		if _, ok := a[audit.KeyIncomplete]; ok {
+			t.Errorf("binding %s: gap marked %q", a[audit.KeyObjectName], a[audit.KeyIncomplete])
+		}
 	}
 	if preview["grant-sandbox"] != "true" || preview["grant-b"] != "false" || preview["cluster-grant"] != "false" {
 		t.Errorf("preview by binding = %v, want sandbox true, the others false", preview)

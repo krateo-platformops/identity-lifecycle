@@ -9,6 +9,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"sync/atomic"
 
 	"github.com/krateo-platformops/audit"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
@@ -167,6 +169,35 @@ func MeterProvider(reg prometheus.Registerer) (*sdkmetric.MeterProvider, error) 
 	return sdkmetric.NewMeterProvider(sdkmetric.WithReader(exp)), nil
 }
 
+// KubeErrorType is error.type of a failed write to the API server, from the closed list of the audit library and never from the error's
+// text: an answer 4xx (429 apart) is delegated_refused, 429 rate_limited, 5xx delegated_failed; a connection that never came about is
+// transport, a request sent without an answer in time is no_answer; anything else is other. "" for no error.
+func KubeErrorType(err error) string {
+	if err == nil {
+		return ""
+	}
+	var s apierrors.APIStatus
+	if errors.As(err, &s) {
+		switch code := int(s.Status().Code); {
+		case code == 429:
+			return audit.ErrorTypeRateLimited
+		case code >= 500:
+			return audit.ErrorTypeDelegatedFailed
+		case code >= 400:
+			return audit.ErrorTypeDelegatedRefused
+		}
+	}
+	var op *net.OpError
+	if errors.As(err, &op) && op.Op == "dial" {
+		return audit.ErrorTypeTransport
+	}
+	var ne net.Error
+	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout()) {
+		return audit.ErrorTypeNoAnswer
+	}
+	return audit.ErrorTypeOther
+}
+
 // KubeOutcome maps an apiserver write's error to the record's outcome and
 // status code. A success carries no code: the client does not surface it.
 func KubeOutcome(err error) (string, int) {
@@ -205,4 +236,19 @@ func (p *Previews) Get(ctx context.Context, r client.Reader, namespace string) a
 		p.m[namespace] = v
 	}
 	return v
+}
+
+// A GapSink hands what the audit queue could not send (audit.Gap) to the writer's Emitter, which exists only after the queue does: the queue is
+// built first, with Report, and Set is called once the Emitter is. Before Set, or with a nil Emitter, a gap is not recorded (it stays counted in
+// the queue's metric).
+type GapSink struct{ em atomic.Pointer[audit.Emitter] }
+
+// Set is the Emitter the gaps are written with.
+func (g *GapSink) Set(e *audit.Emitter) { g.em.Store(e) }
+
+// Report writes the record of the gap.
+func (g *GapSink) Report(ctx context.Context, gap audit.Gap) {
+	if e := g.em.Load(); e != nil {
+		e.Emit(ctx, audit.GapEvent(gap))
+	}
 }

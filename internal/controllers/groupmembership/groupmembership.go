@@ -85,18 +85,23 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 		return fmt.Errorf("failed to create event recorder: %w", err)
 	}
 
+	requestGroup := ""
+	if o.AccessRequest != nil {
+		requestGroup = o.AccessRequest.Group
+	}
 	start := func(context.Context) error {
 		r := reconciler.NewReconciler(mgr,
 			resource.ManagedKind(groupmembershipv1alpha1.GroupMembershipGroupVersionKind),
 			reconciler.WithExternalConnecter(&connector{
-				kube:     mgr.GetClient(),
-				nsReader: mgr.GetAPIReader(),
-				opts:     opts,
-				log:      log,
-				rec:      plumbingevent.NewAPIRecorder(recorder),
-				audit:    o.Audit,
-				excluded: o.Excluded,
-				tracer:   otel.Tracer(tracerName),
+				kube:         mgr.GetClient(),
+				nsReader:     mgr.GetAPIReader(),
+				requestGroup: requestGroup,
+				opts:         opts,
+				log:          log,
+				rec:          plumbingevent.NewAPIRecorder(recorder),
+				audit:        o.Audit,
+				excluded:     o.Excluded,
+				tracer:       otel.Tracer(tracerName),
 			}),
 			reconciler.WithPollInterval(o.Controller.PollInterval),
 			reconciler.WithLogger(log),
@@ -118,12 +123,15 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 type connector struct {
 	kube     client.Client
 	nsReader client.Reader // uncached Namespace reads, for the records' preview key
-	opts     *option.GroupMembershipOptions
-	log      logging.Logger
-	rec      plumbingevent.Recorder
-	audit    *audit.Emitter     // OTLP AuditEvent system of record (D19a); nil => no-op
-	excluded *auditing.Excluded // writes the AUDIT-7 predicate keeps out of the trail
-	tracer   trace.Tracer
+	// requestGroup is the group the AccessRequest controller joins approved users to ("" when it is off):
+	// a membership claiming to come from a request is believed only when it is in this group.
+	requestGroup string
+	opts         *option.GroupMembershipOptions
+	log          logging.Logger
+	rec          plumbingevent.Recorder
+	audit        *audit.Emitter     // OTLP AuditEvent system of record (D19a); nil => no-op
+	excluded     *auditing.Excluded // writes the AUDIT-7 predicate keeps out of the trail
+	tracer       trace.Tracer
 }
 
 func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconciler.ExternalClient, error) {
@@ -140,15 +148,16 @@ func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconcile
 		c.rec.Event(cr, plumbingevent.Warning(reasonUserLabelSet, actionLabelUser, err))
 	}
 	return &external{
-		kube:     c.kube,
-		nsReader: c.nsReader,
-		opts:     c.opts,
-		resolver: func(ctx context.Context) (idp.GroupResolver, error) { return c.resolver(ctx, cr) },
-		log:      c.log.WithValues("name", cr.Name, "namespace", cr.Namespace, "username", cr.DeclaredUsername(), "accountId", cr.Spec.AccountID, "group", cr.Spec.Group),
-		rec:      c.rec,
-		audit:    c.audit,
-		excluded: c.excluded,
-		tracer:   c.tracer,
+		kube:         c.kube,
+		nsReader:     c.nsReader,
+		requestGroup: c.requestGroup,
+		opts:         c.opts,
+		resolver:     func(ctx context.Context) (idp.GroupResolver, error) { return c.resolver(ctx, cr) },
+		log:          c.log.WithValues("name", cr.Name, "namespace", cr.Namespace, "username", cr.DeclaredUsername(), "accountId", cr.Spec.AccountID, "group", cr.Spec.Group),
+		rec:          c.rec,
+		audit:        c.audit,
+		excluded:     c.excluded,
+		tracer:       c.tracer,
 	}, nil
 }
 
@@ -181,7 +190,9 @@ func (c *connector) resolver(ctx context.Context, cr *groupmembershipv1alpha1.Gr
 type external struct {
 	kube     client.Client
 	nsReader client.Reader
-	opts     *option.GroupMembershipOptions
+	// requestGroup: see connector.
+	requestGroup string
+	opts         *option.GroupMembershipOptions
 	// resolver builds the lookup of a bare group name, on first use.
 	resolver func(context.Context) (idp.GroupResolver, error)
 	log      logging.Logger

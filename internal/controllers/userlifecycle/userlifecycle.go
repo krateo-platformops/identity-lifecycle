@@ -1047,6 +1047,7 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 		}
 		ref := objectRef{group: rbacv1.GroupName, version: "v1", resource: "rolebindings", kind: "RoleBinding",
 			namespace: rb.Namespace, name: rb.Name, uid: string(rb.UID), resourceVersion: rb.ResourceVersion}
+		ref = bindingGrant(ref, rb.RoleRef, rb.Subjects)
 		err := e.kube.Delete(ctx, rb, foreground, asSeen(rb))
 		if apierrors.IsNotFound(err) {
 			e.forgetFailure(cr, auditActionRevokeBinding, objectKey(ref))
@@ -1074,6 +1075,7 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 		}
 		ref := objectRef{group: rbacv1.GroupName, version: "v1", resource: "clusterrolebindings", kind: "ClusterRoleBinding",
 			name: crb.Name, uid: string(crb.UID), resourceVersion: crb.ResourceVersion}
+		ref = bindingGrant(ref, crb.RoleRef, crb.Subjects)
 		err := e.kube.Delete(ctx, crb, foreground, asSeen(crb))
 		if apierrors.IsNotFound(err) {
 			e.forgetFailure(cr, auditActionRevokeBinding, objectKey(ref))

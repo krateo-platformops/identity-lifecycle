@@ -1907,6 +1907,8 @@ a failed de-provisioning step is what an auditor looks for. Records go out when
 | `access.mark.remove` | take the mark off when the person is Active again | `patch` | same | `access mark removed`, `access mark removal failed` |
 | `membership.join` | create the `KeycloakUserGroupMembership` the KOG joins the user with | `create` | the object (`object_ref`); `cause_ref` the GroupMembership | `membership requested`, `membership request failed` |
 | `membership.leave` | delete that object, which makes the KOG leave the group | `delete` | same | `membership withdrawn`, `membership withdrawal failed` |
+| `membership.request` | an invitation or an access request creates the GroupMembership it asks for | `create` | the GroupMembership (`object_ref`, uid and resourceVersion as the API server answered); `cause_ref` the invitation or request, at its generation | `membership object created`, `membership object creation failed` |
+| `membership.withdraw` | an invitation's withdrawal deletes the GroupMemberships it made | `delete` | same | `membership object deleted`, `membership object deletion failed` |
 | `accessrequest.decision` | an AccessRequest was approved or rejected (only with `accessRequest.retention.afterDecision`) | `update` | the request (`object_ref`, uid); actor the decider | `access request approved`, `access request rejected` |
 | `crm.request_copy` | a new request is copied into the CRM (only with `accessRequest.crm.enabled`) | `post` | `server.address` the CRM's forms host; `cause_ref` the request | `crm request copied`, `crm request copy failed` |
 | `crm.outcome_update` | the request's outcome (approved, rejected, active) is recorded on the CRM's copy | `patch` | `server.address` the CRM's API; `cause_ref` the request | `crm outcome updated`, `crm outcome update failed` |
@@ -1938,7 +1940,24 @@ a failed de-provisioning step is what an auditor looks for. Records go out when
 - **Membership group.** A `membership.join` / `membership.leave` record names the group in
   `krateo.audit.membership.group`, as its full path (`/tenants/team-a`): `spec.group` when it is a path, else
   `status.groupPath` or the path on the KOG object (the path a bare name resolved to; a leave reads the one recorded on the object, since the group may
-  be gone). When neither is a path the key is left out (it is optional on the controller writer), never built from a name.
+  be gone). When none is a path, `spec.group` is handed over as it is: the library leaves the key out and the record names the gap (`krateo.audit.incomplete`
+  `membership_group`), so a check answers "incomplete" and not "missing". A path is never built from a name.
+- **Origin of a membership** (`krateo.audit.membership.origin`: `invitation`, `access_request` or `direct`, with `origin_ref.api_group`, `.resource`, `.uid`; the invitation's name
+  and namespace only for an invitation, never an access request's name, which can be a person's address). `membership.request` and `membership.withdraw` always have it:
+  the controller has the invitation or the request in hand. A `membership.join` / `membership.leave` takes it from the annotations of the GroupMembership; a claim counts only after the object it names is read (not through the cache) and found to fit (same uid, same username, a group
+  the object asks for). A claim that does not hold or cannot be checked, an adopted membership and one that claims both are NOT known: the key is left out and
+  the record names the gap (`membership_origin`), never the claimed origin and never `direct`. A GroupMembership with none of the annotations is `direct`.
+- **Why a change did not complete.** A failed `membership.request`, `membership.withdraw`, `membership.join` or `membership.leave` carries `error.type`, from the library's closed list and
+  never from the error's text: an API answer 4xx is `delegated_refused`, 429 `rate_limited`, 5xx `delegated_failed`, a connection that never came about `transport`, no answer in time `no_answer`, anything else `other`.
+  A `membership.leave` does not know who caused it to end and says so (`acted_by_name` in `krateo.audit.incomplete`).
+- **What the export queue could not send.** The controller sends its records through the library's export queue (the identity provider events reader through its own). A receiver that is away or slow
+  does not lose records: they wait, up to `16 MiB` (the controller) or `32 MiB` (the reader) of the library's estimate, and are sent in order when it is back. What cannot be kept or is refused is counted
+  (`krateo.audit.queue.not_sent`, by reason) and the controller writes one `audit.gap` record (count, first and last time, reason). The reader writes none: it reads the provider's events again until every record was accepted.
+  At shutdown the queue gets 20 s (controller) and 10 s (reader), less than the pod's grace period (30 s, the kubelet's default, and 60 s).
+- **From an invitation or a request to its membership.** The records of the two rows above that name an invitation or a request as `cause_ref` have the
+  GroupMembership in `object_ref` (`membership.request`, `membership.withdraw`); the GroupMembership controller's own `membership.join` record has that GroupMembership as `cause_ref`. The trail is joined by
+  uid in two steps: invitation or request, GroupMembership, the object the KOG joins with. A create that finds the object there, or a delete of what is gone,
+  sends no record and is counted in `krateo.audit.writes.excluded` (`already_applied`).
 - **Outcome.** An IdP write takes the provider's answer at the protocol level:
   only a 2xx is `success`. A write that fails before reaching the wire (no
   token, user gone) is a `failure` with the verb the site performs and neither

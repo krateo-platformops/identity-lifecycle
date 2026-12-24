@@ -411,7 +411,7 @@ type external struct {
 
 // steps are the provisioning steps with this controller's clients.
 func (e *external) steps() *provisioning.Steps {
-	return &provisioning.Steps{Gateway: e.gw, Address: e.idpAddress, Names: e.names, Kube: e.kube, Reader: e.reader, Audit: e.audit}
+	return &provisioning.Steps{Gateway: e.gw, Address: e.idpAddress, Names: e.names, Kube: e.kube, Reader: e.reader, Audit: e.audit, Excluded: e.excluded}
 }
 
 // provisioningRequest is the person the request asks an account for, on behalf of the
@@ -429,6 +429,7 @@ func provisioningRequest(cr *accessrequestv1alpha1.AccessRequest) provisioning.R
 			Generation: cr.Generation,
 		},
 		UIDAttribute: AttributeAccessRequestUID,
+		Origin:       provisioning.OriginAccessRequest,
 		Username:     cr.Spec.Username,
 		Email:        cr.Spec.Email,
 		FirstName:    cr.Spec.FirstName,

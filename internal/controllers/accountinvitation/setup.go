@@ -111,7 +111,7 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 		kc := idp.NewKeycloak(idp.KeycloakOpts{BaseURL: ar.KeycloakBaseURL, Realm: ar.KeycloakRealm, ClientID: ar.KeycloakClient,
 			ClientSecret: secret, Insecure: ar.KeycloakInsecure})
 		steps := &provisioning.Steps{Gateway: kc, Address: ar.KeycloakBaseURL, Names: names, Reservations: names,
-			Kube: mgr.GetClient(), Reader: mgr.GetAPIReader(), Audit: o.Audit}
+			Kube: mgr.GetClient(), Reader: mgr.GetAPIReader(), Audit: o.Audit, Excluded: o.Excluded}
 		return NewReconciler(steps, kc, kc, kc, settings, log, plumbingevent.NewAPIRecorder(events)).Reconcile(ctx, req)
 	})
 

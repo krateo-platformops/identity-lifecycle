@@ -748,6 +748,17 @@ audit_recs() { kubectl -n obs exec deploy/otel -c reader -- cat /data/logs.json 
   | ((.attributes // []) | map({(.key): (.value | to_entries[0].value)}) | add // {}) | select(.["krateo.audit.cause_ref.name"] == $n) | .["krateo.action"]'; }
 audit_count() { local o; o=$(audit_recs "$1") || { echo ERR; return 1; }; grep -ciE -- "$2" <<<"$o" || true; }
 epoch() { jq -rn --arg t "$1" '$t | fromdateiso8601'; }
+# audit_rows <cause uid> <action>: the object_ref uid and kind of the audit records whose cause_ref is the object with that uid, one "uid kind" line each, sorted
+audit_rows() { kubectl -n obs exec deploy/otel -c reader -- cat /data/logs.json 2>/dev/null | audit_lines | jq -r --arg c "$1" --arg a "$2" '.resourceLogs[]? | .scopeLogs[]? | .logRecords[]?
+  | ((.attributes // []) | map({(.key): (.value | to_entries[0].value)}) | add // {})
+  | select(.["krateo.audit.cause_ref.uid"] == $c and .["krateo.action"] == $a and .["krateo.audit.outcome"] == "success")
+  | "\(.["krateo.audit.object_ref.uid"] // "-") \(.["krateo.audit.object_ref.kind"] // "-")"' | sort -u; }
+# request_rows <cause uid>: audit_rows of membership.request on one line
+request_rows() { audit_rows "$1" membership.request | paste -sd, -; }
+# withdraw_rows <cause uid>: audit_rows of membership.withdraw on one line, only the rows of a GroupMembership
+withdraw_rows() { audit_rows "$1" membership.withdraw | grep " GroupMembership$" | paste -sd, -; }
+# gm_uids <invitation uid>: the uids of the GroupMemberships made for the invitation, sorted
+gm_uids() { kubectl -n "$NS" get groupmembership -o json | jq -r --arg u "$1" '[.items[] | select(.metadata.annotations["access.krateo.io/account-invitation-uid"] == $u) | .metadata.uid] | sort | .[]'; }
 refused() { # refused <label> <text> <command...>: the command is refused and says <text>
   local l=$1 t=$2 o; shift 2
   if o=$("$@" 2>&1); then fail "$l: it was ADMITTED"; elif grep -qF -- "$t" <<<"$o"; then pass "$l"; else fail "$l: refused, but not with '$t': $(redact <<<"$o" | head -c 300)"; fi; }
@@ -1575,6 +1586,14 @@ expect "$(ij "$ADA" '(.status.signedInAt // "") != ""')" true "status.signedInAt
 await 60 "the finalizer is OFF after the first sign-in" 0 fins "$ADA"
 expect "$(ge_ids "$ADA")" "$ADAID" "the person's GroupMembership carries the account's id (spec.expectedUserId = status.keycloakUserId)"
 ge_check "after the core journey"
+# The audit trail joins by uid from the invitation to the GroupMembership it made, and on to the record of the GroupMembership controller.
+ADAUID=$(ij "$ADA" .metadata.uid)
+GMU=$(gm_uids "$ADAUID")
+[ -n "$GMU" ] && pass "the invitation made GroupMemberships (found by the invitation's uid)" || fail "no GroupMembership carries the invitation's uid"
+await 60 "the join records with the invitation as cause name exactly its GroupMemberships (uid and kind GroupMembership)" "$(for u in $GMU; do echo "$u GroupMembership"; done | sort | paste -sd, -)" request_rows "$ADAUID"
+for u in $GMU; do
+  expect "$(audit_rows "$u" membership.join | grep -c ' KeycloakUserGroupMembership$' || true)" 1 "the GroupMembership $u has one record of its own that names the object the KOG joins with (the chain closes: invitation, GroupMembership, KOG object)"
+done
 
 # =====================================================================================================================
 step "6b. authn admits only the groups of its own list: a person invited into a group that is not on it is refused at sign-in, and the invitation stays MailSent"
@@ -1612,6 +1631,7 @@ expect "$(kcgroups "$BOBID" | tr ',' '\n' | sort | paste -sd, -)" "$(printf '%s\
 expect "$(fins "$BOB")" 1 "before: the finalizer is there"
 expect "$(kcusers "$BOB")" 1 "control: the lookup by name finds the account before the withdrawal"
 BOB_MAILS=$(mails "$BOBMAIL")
+BOBUID=$(ij "$BOB" .metadata.uid); BOBGMU=$(gm_uids "$BOBUID")
 stranger_make bob
 withdraw "$BOB"
 watch_withdrawal "$BOB" "$BOBID" 150
@@ -1621,6 +1641,7 @@ stranger_check bob "$BOB"
 expect "$(kc_sso "$BOB")" login "the old session (cookie) gives no code any more: the person must log in again"
 if [ "$BOBTOK" = 200 ]; then expect "$(kc_refresh "$BOB")" 400 "the old refresh token is refused"; fi
 await 60 "no GroupMembership of $BOB is left" 0 sh -c "kubectl -n $NS get groupmembership -o json | jq '[.items[] | select(.spec.username == \"$BOB\")] | length'"
+await 60 "the withdrawal left one membership.withdraw record for each GroupMembership it deleted, with the invitation as cause (uid and kind GroupMembership)" "$(for u in $BOBGMU; do echo "$u GroupMembership"; done | sort | paste -sd, -)" withdraw_rows "$BOBUID"
 signin "$BOB" "$BOBPW"; expect "$SIGNIN" badcreds "sign-in is refused: the account does not exist (reason: $SIGNIN)"
 expect "$(clientconfig "$BOB")" never "authn still holds no credential for $BOB"
 expect "$(mails "$BOBMAIL")" "$BOB_MAILS" "withdrawing sent no mail"

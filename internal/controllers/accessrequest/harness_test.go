@@ -32,6 +32,7 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -425,6 +426,10 @@ func newHarness(t *testing.T, cr *accessrequestv1alpha1.AccessRequest, objs []cl
 				gm, ok := obj.(*groupmembershipv1alpha1.GroupMembership)
 				if ok && h.onGMCreate != nil {
 					h.onGMCreate(ctx)
+				}
+				if ok && gm.UID == "" {
+					// A real API server gives every object a uid; the fake does not, and the record of the create carries it.
+					gm.UID = types.UID("uid-" + gm.Name)
 				}
 				if err := c.Create(ctx, obj, opts...); !ok || err != nil {
 					return err

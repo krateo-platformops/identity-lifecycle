@@ -320,7 +320,7 @@ func (r *Reconciler) leave(ctx context.Context, inv *v1alpha1.AccountInvitation)
 		err := r.reader.Get(ctx, key, gm)
 		if err == nil && gm.Annotations[AnnotationInvitationUID] == string(inv.UID) {
 			if gm.DeletionTimestamp.IsZero() {
-				err = r.kube.Delete(ctx, gm, client.Preconditions{UID: &gm.UID})
+				err = r.steps.Leave(ctx, request(inv), gm)
 			}
 			if err == nil {
 				err = r.reader.Get(ctx, key, gm)

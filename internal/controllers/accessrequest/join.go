@@ -61,7 +61,7 @@ func (e *external) join(ctx context.Context, cr *accessrequestv1alpha1.AccessReq
 
 	want := e.newMembership(cr)
 	name, group := want.Name, want.Spec.Group
-	j, err := e.steps().Join(ctx, want)
+	j, err := e.steps().Join(ctx, provisioningRequest(cr), want)
 	if j.Created {
 		e.log.Info("Created the GroupMembership of the request", "groupMembership", name, "group", group)
 		e.rec.Event(cr, plumbingevent.Normal(reasonGroupMembershipCreated, actionJoinGroup,
