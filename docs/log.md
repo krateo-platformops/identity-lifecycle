@@ -1,6 +1,16 @@
 # Log
 
-## Next release
+## 0.26.0
+
+- New, off by default: `identity-lifecycle events`, a reader that writes the identity provider's own stored events (Keycloak's user
+  events: sign-ins and their failures, sign-outs, credential, address and profile changes, reset requests, outside providers linked and unlinked, accounts created) as audit records with
+  the event's own time (`eventsReader.*`, docs/identity-provider-events.md). It needs the audit library v0.32.0 (this release raises the
+  controller's from v0.30.0), the audit plane, and a client per realm with `view-events` and `view-users`. Changes made by
+  administrators in the identity provider are NOT in these records in this version: their absence does not mean that nothing was changed.
+
+## 0.25.0
+
+- CRM (HubSpot), what is done to a contact the request created: `accessRequest.crm.hubspot.contactRemoval.afterRejection` and `.afterApproval`, each `keep`, `archive` (the default of both) or `erase`, by the request's settled decision. Deleting a request by hand (a decider's Delete or Reopen of a rejected request) runs the same cleanup first, with its own audit records (`accessrequest.crm_cleanup`), before the request goes; if the CRM does not answer, the request stays with the condition `CRMSynced` False, reason `CRMCleanupPending`.
 
 - Patches and deletions apply only to the object that was read: ending a person's membership names the UID of the GroupMembership that was listed (another object of that name answers 409 `membership_changed`, nothing is changed), and the access mark of a namespace and the notice about a repeated request name the UID of the object they were read from. Another object of the same name is left alone; the next pass reads it.
 

@@ -222,7 +222,10 @@ if [ -n "${UPGRADE_FROM:-}" ]; then
   E_BACK="back@$CE"; SUBB=$(subname "$E_BACK")
   # Does the start version DECLARE spec.consent and the new status fields (0.24.0 and later, compared as numbers)? Then the way back
   # loses nothing and what is REQUIRED is the opposite of what an older release does. Derived from the version, not from the arm's name.
+  # Two different facts, each compared as numbers: KNOWS = the release DECLARES the field (0.24.0 and later: nothing is lost on a whole-object
+  # write, a deletion finishes); COPIES = its controller also COPIES the record from a submission into the request it files (0.25.0 and later).
   if [ "$(printf '%s\n%s\n' "$UPGRADE_FROM" 0.24.0 | sort -V | head -1)" = 0.24.0 ]; then KNOWS=1; else KNOWS=0; fi
+  if [ "$(printf '%s\n%s\n' "$UPGRADE_FROM" 0.25.0 | sort -V | head -1)" = 0.25.0 ]; then COPIES=1; else COPIES=0; fi
   # The request that holds a record and is Rejected, so that a decider may delete it on the old release (C8b below).
   decide "$R_EN" Rejected >/dev/null 2>&1 && cpass "before the way back: the request that holds a record is Rejected" || cfail "the request with a record could not be rejected"
   helm upgrade il oci://ghcr.io/krateo-platformops/charts/identity-lifecycle --version "$UPGRADE_FROM" -n krateo-system \
@@ -235,7 +238,7 @@ if [ -n "${UPGRADE_FROM:-}" ]; then
   cexpect "$(ar "$R_C" '{.spec.decision}')" Approved "and the request is as it was"
   # the old controller's mail has the old wording up to 0.20.0 (the same rule as the arm's start): look for that subject, and restore it at the end
   CONFIRM_SUBJECT_C8_SAVED="$CONFIRM_SUBJECT"
-  case "$UPGRADE_FROM" in 0.[0-9].* | 0.1[0-9].* | 0.20.*) CONFIRM_SUBJECT="$CONFIRM_SUBJECT_OLD";; *) CONFIRM_SUBJECT="$CONFIRM_SUBJECT_NEW";; esac
+  if from_ge 0.21.0; then CONFIRM_SUBJECT="$CONFIRM_SUBJECT_NEW"; else CONFIRM_SUBJECT="$CONFIRM_SUBJECT_OLD"; fi
   # the new pod must be up behind the port-forward before the old intake is asked (the forward is bound to a pod that is gone)
   for d in identity-lifecycle-controller identity-lifecycle-intake; do kubectl -n krateo-system rollout status deploy/$d --timeout=180s >/dev/null 2>&1; done
   waitFor 60 curl -sf -o /dev/null http://localhost:18090/healthz && cpass "the old intake answers on its new pod" || cfail "the old intake does not answer"
@@ -272,7 +275,12 @@ YAML
     # A start version that does not declare the field drops it (printed); one that declares it keeps it (required).
     GOT_REC=$(ar "$(arname $E_BACK)" '{.spec.consent.processing.version}')
     echo "      measured: the request filed by $UPGRADE_FROM from a submission with a record carries consent version: '$GOT_REC' (empty = the record is lost)"
-    [ "$KNOWS" = 1 ] && { [ -n "$GOT_REC" ] && cpass "$UPGRADE_FROM declares the field: the request it filed carries the record" || cfail "$UPGRADE_FROM should keep the record and lost it"; }
+    if [ "$COPIES" = 1 ]; then
+      [ -n "$GOT_REC" ] && cpass "$UPGRADE_FROM copies the record: the request it filed carries it" || cfail "$UPGRADE_FROM should copy the record into the request it files, and did not"
+    elif [ "$KNOWS" = 1 ]; then
+      # declares the field but does not copy it from a submission (README, "Rollout"): the record must be EMPTY, so that this row stays a real check
+      [ -z "$GOT_REC" ] && cpass "$UPGRADE_FROM declares the field but does not copy it: the request it filed carries no record" || cfail "$UPGRADE_FROM does not copy a record from a submission and the request carries '$GOT_REC'"
+    fi
   else
     cfail "no confirmation mail for the way-back submission"
   fi
@@ -328,7 +336,7 @@ YAML
   # Releases before 0.9.0 have no repeat notice: they drop the submission and touch nothing.
   if [ "$(printf '%s\n%s\n' "$UPGRADE_FROM" 0.9.0 | sort -V | head -1)" = 0.9.0 ]; then HASREP=1; else HASREP=0; fi
   CONFIRM_SUBJECT_C8B_SAVED="$CONFIRM_SUBJECT"
-  case "$UPGRADE_FROM" in 0.[0-9].* | 0.1[0-9].* | 0.20.*) CONFIRM_SUBJECT="$CONFIRM_SUBJECT_OLD";; *) CONFIRM_SUBJECT="$CONFIRM_SUBJECT_NEW";; esac
+  if from_ge 0.21.0; then CONFIRM_SUBJECT="$CONFIRM_SUBJECT_NEW"; else CONFIRM_SUBJECT="$CONFIRM_SUBJECT_OLD"; fi
   # Control: a form from a fresh address gets its confirmation mail from this release (so that "no mail" below means something).
   E_FRESH="fresh@$CE"
   if [ "$(post "$(body "$E_FRESH")")" = 202 ]; then

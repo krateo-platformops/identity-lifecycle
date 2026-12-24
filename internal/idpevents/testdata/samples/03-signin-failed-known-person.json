@@ -1,0 +1,27 @@
+{
+  "description": "A failed sign-in of a person the provider knows: the person is named from the account's id, never from what was typed",
+  "records": [
+    {
+      "timestamp": "2026-12-01T11:00:00Z",
+      "observed_timestamp": "<the time of the call: not fixed>",
+      "event_name": "audit",
+      "severity": "ERROR",
+      "body": "idp.signin denied",
+      "attributes": {
+        "event.name": "audit",
+        "krateo.action": "idp.signin",
+        "krateo.audit.actor_class": "human",
+        "krateo.audit.identity_provider.client_id": "example-portal",
+        "krateo.audit.identity_provider.error_code": "invalid_user_credentials",
+        "krateo.audit.identity_provider.realm": "example",
+        "krateo.audit.outcome": "denied",
+        "krateo.audit.schema_version": "1",
+        "krateo.audit.source_event.id": "00000000-0000-4000-8000-000000000003",
+        "krateo.audit.source_event.type": "LOGIN_ERROR",
+        "krateo.request.client_address": "192.0.2.10",
+        "user.id": "u-alice",
+        "user.name": "alice"
+      }
+    }
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "description": "A failed sign-in with a name nobody has: no name and no id, nothing that was typed",
+  "records": [
+    {
+      "timestamp": "2026-12-01T11:01:00Z",
+      "observed_timestamp": "<the time of the call: not fixed>",
+      "event_name": "audit",
+      "severity": "ERROR",
+      "body": "idp.signin denied",
+      "attributes": {
+        "event.name": "audit",
+        "krateo.action": "idp.signin",
+        "krateo.audit.identity_provider.client_id": "example-portal",
+        "krateo.audit.identity_provider.error_code": "user_not_found",
+        "krateo.audit.identity_provider.realm": "example",
+        "krateo.audit.outcome": "denied",
+        "krateo.audit.schema_version": "1",
+        "krateo.audit.source_event.id": "00000000-0000-4000-8000-000000000004",
+        "krateo.audit.source_event.type": "LOGIN_ERROR",
+        "krateo.request.client_address": "2001:db8::10"
+      }
+    }
+  ]
+}

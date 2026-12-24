@@ -418,6 +418,114 @@
         "resources": {"type": "object"}
       }
     },
+    "eventsReader": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The reader of the identity provider's own stored events, written as audit records. Off by default.",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "serviceAccountName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 63,
+          "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+        },
+        "positionName": {
+          "type": "string",
+          "maxLength": 253,
+          "pattern": "^([a-z0-9]([-a-z0-9.]*[a-z0-9])?)?$"
+        },
+        "leaseName": {
+          "type": "string",
+          "maxLength": 253,
+          "pattern": "^([a-z0-9]([-a-z0-9.]*[a-z0-9])?)?$"
+        },
+        "realms": {
+          "type": "array",
+          "maxItems": 20,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "realm",
+              "url",
+              "clientId",
+              "clientSecretRef"
+            ],
+            "properties": {
+              "realm": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 253,
+                "pattern": "^[-._a-zA-Z0-9]+$"
+              },
+              "url": {
+                "type": "string",
+                "maxLength": 2000,
+                "pattern": "^https?://.+$"
+              },
+              "clientId": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 253
+              },
+              "clientSecretRef": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "maxLength": 253
+                  },
+                  "key": {
+                    "type": "string",
+                    "maxLength": 253
+                  }
+                }
+              },
+              "insecure": {
+                "type": "boolean"
+              }
+            }
+          }
+        },
+        "poll": {
+          "type": "string",
+          "maxLength": 32,
+          "pattern": "^([0-9]+(ns|us|ms|s|m|h))+$"
+        },
+        "overlap": {
+          "type": "string",
+          "maxLength": 32,
+          "pattern": "^([0-9]+(ns|us|ms|s|m|h))+$"
+        },
+        "behindAfter": {
+          "type": "string",
+          "maxLength": 32,
+          "pattern": "^([0-9]+(ns|us|ms|s|m|h))+$"
+        },
+        "batchSize": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2000
+        },
+        "maxBatchDays": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 90
+        },
+        "maxAgeDays": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 36500
+        },
+        "resources": {
+          "type": "object"
+        }
+      }
+    },
     "agentClientRequests": {
       "type": "object",
       "additionalProperties": false,

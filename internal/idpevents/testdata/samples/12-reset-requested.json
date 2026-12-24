@@ -1,0 +1,25 @@
+{
+  "description": "A password reset was asked for: no actor (anybody can ask), the account is what it is about",
+  "records": [
+    {
+      "timestamp": "2026-12-01T14:00:00Z",
+      "observed_timestamp": "<the time of the call: not fixed>",
+      "event_name": "audit",
+      "severity": "INFO",
+      "body": "idp.account.reset_requested success",
+      "attributes": {
+        "event.name": "audit",
+        "krateo.action": "idp.account.reset_requested",
+        "krateo.audit.affected_user.name": "alice",
+        "krateo.audit.affected_user.uid": "u-alice",
+        "krateo.audit.identity_provider.client_id": "account-console",
+        "krateo.audit.identity_provider.realm": "example",
+        "krateo.audit.outcome": "success",
+        "krateo.audit.schema_version": "1",
+        "krateo.audit.source_event.id": "00000000-0000-4000-8000-000000000011",
+        "krateo.audit.source_event.type": "SEND_RESET_PASSWORD",
+        "krateo.request.client_address": "192.0.2.10"
+      }
+    }
+  ]
+}

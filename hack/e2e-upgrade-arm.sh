@@ -35,6 +35,7 @@ usummary() {
   echo "all upgrade checks passed"
 }
 ufatal() { ufail "$*"; usummary; exit 1; }
+# from_ge X (the start version as a number, defined in hack/e2e-accessrequest.sh) is used below for every expectation that depends on UPGRADE_FROM.
 
 KS=krateo-system
 OLD_IMAGE="ghcr.io/krateo-platformops/identity-lifecycle:$UPGRADE_FROM@$UPGRADE_FROM_IMAGE_DIGEST"
@@ -132,7 +133,21 @@ for r in descriptions alerts segmenteds; do
   esac
 done
 CRD_BEFORE="$W/crds-before.json"; crd_shapes > "$CRD_BEFORE"
-CRDS_BEFORE=7; case "$UPGRADE_FROM" in 0.21.*) CRDS_BEFORE=8;; esac   # 0.21.0 brought the eighth, AccountInvitation
+# The CRDs of this tree and the FIRST release that has each (one line each; a new CRD is one more line, nothing else changes). What a start version
+# must hold before the upgrade, and what the upgrade must add, follow from it: no per-version count or name below. 0.0.0: there since before the
+# oldest start version. The last control of U4 requires this table to name exactly the CRDs the upgraded cluster serves.
+CRD_FIRST_VERSION='
+accessrequestconfirmations 0.0.0
+accessrequests 0.0.0
+accessrequestsubmissions 0.0.0
+agentclientrequests 0.0.0
+agentregistrationcleanups 0.0.0
+groupmemberships 0.0.0
+userlifecycles 0.0.0
+accountinvitations 0.21.0
+'
+crds_since() { while read -r n v; do [ -n "$n" ] && if [ "$1" = has ]; then vge "$UPGRADE_FROM" "$v" && echo "$n.identity.krateo.io"; else vge "$UPGRADE_FROM" "$v" || echo "$n.identity.krateo.io"; fi; done <<<"$CRD_FIRST_VERSION"; return 0; }
+CRDS_BEFORE=$(crds_since has | wc -l | tr -d ' ')
 uexpect "$(jq -s 'length' "$CRD_BEFORE")" $CRDS_BEFORE "the CRD shapes are recorded: $CRDS_BEFORE identity.krateo.io CRDs before the upgrade"
 M_CONF_PEND=$(confmails $E_PEND); M_ALL_PEND=$(mails $E_PEND)
 echo "      mail to the Pending fixture's address before the upgrade: $M_CONF_PEND confirmation, $M_ALL_PEND in all"
@@ -394,8 +409,8 @@ uexpect "$(kcusers upgappr)/$(kcuser upgappr)" "1/$UID_KC" "the Approved request
 CRD_AFTER="$W/crds-after.json"; crd_shapes > "$CRD_AFTER"
 # A kind this tree adds is NAMED here, the same way as the additions to a kind below: it must be the only new one, and no
 # CRD may be gone. Those of before are then compared one by one.
-NEW_CRDS='["accountinvitations.identity.krateo.io"]'
-case "$UPGRADE_FROM" in 0.21.*) NEW_CRDS='[]';; esac   # 0.21.0 brought it
+NEW_CRDS=$(crds_since new | jq -R . | jq -sc 'sort')   # the CRDs of the table whose first release is after the start version
+uexpect "$({ crds_since has; crds_since new; } | sort)" "$(jq -r '.name' "$CRD_AFTER" | sort)" "control: the table of CRDs names exactly the CRDs the upgraded cluster serves (a CRD without a line turns this red)"
 uexpect "$(jq -nc --slurpfile b "$CRD_BEFORE" --slurpfile a "$CRD_AFTER" '[$a[].name] - [$b[].name]')" "$NEW_CRDS" "the upgrade adds exactly the named CRDs"
 uexpect "$(jq -nc --slurpfile b "$CRD_BEFORE" --slurpfile a "$CRD_AFTER" '[$b[].name] - [$a[].name]')" "[]" "no CRD is gone after the upgrade"
 # The intended changes of this tree's CRDs since the release under upgrade are additive, and each is NAMED below with its
@@ -437,14 +452,19 @@ named "accessrequests status.audit" $AR_CRD '["properties","status","properties"
 # stored objects carry none; the removed schema is named with its exact prior value. That value differs by start
 # version: the 5-field schema up to 0.17.0, and from 0.18.0 the same plus the retention* fields.
 HS_PRIOR='{"properties":{"access":{"type":"string"},"failures":{"format":"int32","type":"integer"},"formSubmittedAt":{"format":"date-time","type":"string"},"nextAttemptAt":{"format":"date-time","type":"string"},"syncedAt":{"format":"date-time","type":"string"}},"type":"object"}'
-case "$UPGRADE_FROM" in
-  0.18.*) HS_PRIOR='{"properties":{"access":{"type":"string"},"failures":{"format":"int32","type":"integer"},"formSubmittedAt":{"format":"date-time","type":"string"},"nextAttemptAt":{"format":"date-time","type":"string"},"retentionDoneAt":{"format":"date-time","type":"string"},"retentionFailures":{"format":"int32","type":"integer"},"retentionNextAttemptAt":{"format":"date-time","type":"string"},"retentionRecordedAt":{"format":"date-time","type":"string"},"retentionResult":{"enum":["archived","cleared","notfound"],"type":"string"},"syncedAt":{"format":"date-time","type":"string"}},"type":"object"}' ;;
-esac
+if from_ge 0.18.0; then HS_PRIOR='{"properties":{"access":{"type":"string"},"failures":{"format":"int32","type":"integer"},"formSubmittedAt":{"format":"date-time","type":"string"},"nextAttemptAt":{"format":"date-time","type":"string"},"retentionDoneAt":{"format":"date-time","type":"string"},"retentionFailures":{"format":"int32","type":"integer"},"retentionNextAttemptAt":{"format":"date-time","type":"string"},"retentionRecordedAt":{"format":"date-time","type":"string"},"retentionResult":{"enum":["archived","cleared","notfound"],"type":"string"},"syncedAt":{"format":"date-time","type":"string"}},"type":"object"}'; fi
 named "accessrequests status.hubspot (renamed status.crm)" $AR_CRD '["properties","status","properties","hubspot"]' null "$HS_PRIOR"
 # status.crm is served from 0.19.0 on (the earlier releases have status.hubspot, above). 0.19.0 and 0.20.0 do not have retentionRequestId yet.
 CRM_PRIOR=null
-case "$UPGRADE_FROM" in 0.19.* | 0.20.*) CRM_PRIOR='{"properties":{"access":{"type":"string"},"copiedAt":{"format":"date-time","type":"string"},"failures":{"format":"int32","type":"integer"},"nextAttemptAt":{"format":"date-time","type":"string"},"provider":{"maxLength":64,"type":"string"},"retentionDoneAt":{"format":"date-time","type":"string"},"retentionFailures":{"format":"int32","type":"integer"},"retentionNextAttemptAt":{"format":"date-time","type":"string"},"retentionRecordedAt":{"format":"date-time","type":"string"},"retentionResult":{"enum":["archived","cleared","notfound"],"type":"string"},"syncedAt":{"format":"date-time","type":"string"}},"type":"object"}' ;; esac
-case "$UPGRADE_FROM" in 0.21.*) CRM_PRIOR='{"properties":{"access":{"type":"string"},"copiedAt":{"format":"date-time","type":"string"},"failures":{"format":"int32","type":"integer"},"nextAttemptAt":{"format":"date-time","type":"string"},"provider":{"maxLength":64,"type":"string"},"retentionDoneAt":{"format":"date-time","type":"string"},"retentionFailures":{"format":"int32","type":"integer"},"retentionNextAttemptAt":{"format":"date-time","type":"string"},"retentionRecordedAt":{"format":"date-time","type":"string"},"retentionRequestId":{"type":"string"},"retentionResult":{"enum":["archived","cleared","notfound"],"type":"string"},"syncedAt":{"format":"date-time","type":"string"}},"type":"object"}';; esac
+if from_ge 0.19.0 && ! from_ge 0.21.0; then CRM_PRIOR='{"properties":{"access":{"type":"string"},"copiedAt":{"format":"date-time","type":"string"},"failures":{"format":"int32","type":"integer"},"nextAttemptAt":{"format":"date-time","type":"string"},"provider":{"maxLength":64,"type":"string"},"retentionDoneAt":{"format":"date-time","type":"string"},"retentionFailures":{"format":"int32","type":"integer"},"retentionNextAttemptAt":{"format":"date-time","type":"string"},"retentionRecordedAt":{"format":"date-time","type":"string"},"retentionResult":{"enum":["archived","cleared","notfound"],"type":"string"},"syncedAt":{"format":"date-time","type":"string"}},"type":"object"}'; fi
+if from_ge 0.21.0 && ! from_ge 0.22.0; then CRM_PRIOR='{"properties":{"access":{"type":"string"},"copiedAt":{"format":"date-time","type":"string"},"failures":{"format":"int32","type":"integer"},"nextAttemptAt":{"format":"date-time","type":"string"},"provider":{"maxLength":64,"type":"string"},"retentionDoneAt":{"format":"date-time","type":"string"},"retentionFailures":{"format":"int32","type":"integer"},"retentionNextAttemptAt":{"format":"date-time","type":"string"},"retentionRecordedAt":{"format":"date-time","type":"string"},"retentionRequestId":{"type":"string"},"retentionResult":{"enum":["archived","cleared","notfound"],"type":"string"},"syncedAt":{"format":"date-time","type":"string"}},"type":"object"}'; fi
+# 0.22.0 and 0.23.0 serve the same schema (retentionIntentAt, and the result removedearlier), read from the CRDs of their tags
+if from_ge 0.22.0 && ! from_ge 0.24.0; then CRM_PRIOR='{"properties":{"access":{"type":"string"},"copiedAt":{"format":"date-time","type":"string"},"failures":{"format":"int32","type":"integer"},"nextAttemptAt":{"format":"date-time","type":"string"},"provider":{"maxLength":64,"type":"string"},"retentionDoneAt":{"format":"date-time","type":"string"},"retentionFailures":{"format":"int32","type":"integer"},"retentionIntentAt":{"format":"date-time","type":"string"},"retentionNextAttemptAt":{"format":"date-time","type":"string"},"retentionRecordedAt":{"format":"date-time","type":"string"},"retentionRequestId":{"type":"string"},"retentionResult":{"enum":["archived","cleared","notfound","removedearlier"],"type":"string"},"syncedAt":{"format":"date-time","type":"string"}},"type":"object"}'; fi
+# From 0.25.0 the schema is the one of this tree (the newsletter step's fields and the contact looks): the value before equals the named one,
+# named() takes its "already served" branch, and no prior is set. Read from the CRD files of the 0.25.0 tag: the only change since 0.24.0 is in
+# status.crm (six fields added); this tree's CRDs equal the tag's.
+# 0.24.0 declares the fields of the later releases ahead (status.crm without the newsletter step's fields): the schema it serves, as measured
+if from_ge 0.24.0 && ! from_ge 0.25.0; then CRM_PRIOR='{"properties":{"access":{"type":"string"},"cleanupStartedBy":{"enum":["retention","deletion"],"type":"string"},"contactBeforeCopy":{"enum":["absent","present"],"type":"string"},"copiedAt":{"format":"date-time","type":"string"},"copyAttemptedAt":{"format":"date-time","type":"string"},"failures":{"format":"int32","type":"integer"},"nextAttemptAt":{"format":"date-time","type":"string"},"provider":{"maxLength":64,"type":"string"},"retentionContactId":{"maxLength":64,"type":"string"},"retentionDoneAt":{"format":"date-time","type":"string"},"retentionFailures":{"format":"int32","type":"integer"},"retentionIntentAt":{"format":"date-time","type":"string"},"retentionNextAttemptAt":{"format":"date-time","type":"string"},"retentionRecordedAt":{"format":"date-time","type":"string"},"retentionRequestId":{"type":"string"},"retentionResult":{"enum":["archived","erased","cleared","notfound","notfoundrecoverable","removedearlier"],"type":"string"},"syncedAt":{"format":"date-time","type":"string"}},"type":"object"}'; fi
 named "accessrequests status.crm" $AR_CRD '["properties","status","properties","crm"]' \
   '{"properties":{"access":{"type":"string"},"cleanupStartedBy":{"enum":["retention","deletion"],"type":"string"},"contactBeforeCopy":{"enum":["absent","present"],"type":"string"},"contactCheckedAt":{"format":"date-time","type":"string"},"contactSeenAt":{"format":"date-time","type":"string"},"copiedAt":{"format":"date-time","type":"string"},"copyAttemptedAt":{"format":"date-time","type":"string"},"failures":{"format":"int32","type":"integer"},"newsletterAt":{"format":"date-time","type":"string"},"newsletterFailures":{"format":"int32","type":"integer"},"newsletterNextAttemptAt":{"format":"date-time","type":"string"},"newsletterResult":{"enum":["already","set","leftalone"],"type":"string"},"nextAttemptAt":{"format":"date-time","type":"string"},"provider":{"maxLength":64,"type":"string"},"retentionContactId":{"maxLength":64,"type":"string"},"retentionDoneAt":{"format":"date-time","type":"string"},"retentionFailures":{"format":"int32","type":"integer"},"retentionIntentAt":{"format":"date-time","type":"string"},"retentionNextAttemptAt":{"format":"date-time","type":"string"},"retentionRecordedAt":{"format":"date-time","type":"string"},"retentionRequestId":{"type":"string"},"retentionResult":{"enum":["archived","erased","cleared","notfound","notfoundrecoverable","removedearlier"],"type":"string"},"syncedAt":{"format":"date-time","type":"string"}},"type":"object"}' "$CRM_PRIOR"
 # consent versions: the proof of each tick (the version id, the fingerprint of that text, the time, and for the first tick what it meant).
@@ -461,8 +481,13 @@ NEWS_RULE='{"message":"consent.newsletter is present exactly when consentNewslet
 spec_rules_before() { jq -cS --arg n "$1" "$NODESC | select(.name == \$n) | [.versions[].schema.openAPIV3Schema.properties.spec[\"x-kubernetes-validations\"]] | .[0]" "$CRD_BEFORE"; }
 AR_RULES_BEFORE=$(spec_rules_before $AR_CRD)
 SUBM_RULES_BEFORE=$(spec_rules_before $SUBM_CRD)
-AR_RULES_AFTER=$(jq -cS --arg c "$CONSENT_CLAUSE" --argjson nr "$NEWS_RULE" 'reduce .[] as $r ([]; . + [if $r.message == "only spec.decision may change" then ($r | .rule += $c) else $r end] + (if $r.message == "only spec.decision may change" then [$nr] else [] end))' <<<"$AR_RULES_BEFORE")
-SUBM_RULES_AFTER=$(jq -cS --argjson nr "$NEWS_RULE" '. + [$nr]' <<<"$SUBM_RULES_BEFORE")
+# Added only where it is not there yet: a start version that already serves the clause and the rule (0.24.0 declares them ahead) must not get
+# them twice. Each is computed from the rules of the release under upgrade, and applying the computation to its own result changes nothing (control below).
+rules_after_ar() { jq -cS --arg c "$CONSENT_CLAUSE" --argjson nr "$NEWS_RULE" '(map(.message) | index($nr.message) != null) as $has | reduce .[] as $r ([]; . + [if $r.message == "only spec.decision may change" and (($r.rule | endswith($c)) | not) then ($r | .rule += $c) else $r end] + (if $r.message == "only spec.decision may change" and ($has | not) then [$nr] else [] end))' <<<"$1"; }
+rules_after_subm() { jq -cS --argjson nr "$NEWS_RULE" 'if any(.[]; .message == $nr.message) then . else . + [$nr] end' <<<"$1"; }
+AR_RULES_AFTER=$(rules_after_ar "$AR_RULES_BEFORE")
+SUBM_RULES_AFTER=$(rules_after_subm "$SUBM_RULES_BEFORE")
+uexpect "$(rules_after_ar "$AR_RULES_AFTER")|$(rules_after_subm "$SUBM_RULES_AFTER")" "$AR_RULES_AFTER|$SUBM_RULES_AFTER" "control: the computed rules gain nothing when the computation is applied to its own result (no clause or rule twice)"
 named "accessrequests spec x-kubernetes-validations (the consent clause and the newsletter rule)" $AR_CRD '["properties","spec","x-kubernetes-validations"]' "$AR_RULES_AFTER" "$AR_RULES_BEFORE"
 named "accessrequestsubmissions spec x-kubernetes-validations (the newsletter rule)" $SUBM_CRD '["properties","spec","x-kubernetes-validations"]' "$SUBM_RULES_AFTER" "$SUBM_RULES_BEFORE"
 # userlifecycles: foreground deletion of a user's bindings; the collision guard on the hashed label form
@@ -518,10 +543,13 @@ GM_RULE2="has(self.expectedUserId) == has(oldSelf.expectedUserId)"
 GM_MSG2='expectedUserId can neither be added to nor removed from an existing membership'
 # before the upgrade: no rule at all up to 0.11.0, the bare-name rule alone from 0.12.0 on
 GM_PRIOR="$(jq -cn --arg r "$GM_RULE" --arg m "$GM_MSG" '[{message: $m, rule: $r}]')"
-case "$UPGRADE_FROM" in 0.[0-9].* | 0.10.* | 0.11.*) GM_PRIOR=null;; esac
+! from_ge 0.12.0 && GM_PRIOR=null
 # 0.21.0 serves the bare-name rule and the rule that fixes expectedUserId once set (checked against the tags' CRDs of every
 # version of the matrix: 0.8.1, 0.10.0 and 0.11.0 none; 0.18.0 to 0.20.0 the bare-name rule alone; 0.21.0 both)
-case "$UPGRADE_FROM" in 0.21.*) GM_PRIOR="$(jq -cn --arg r "$GM_RULE" --arg m "$GM_MSG" --arg r2 "$GM_RULE2" --arg m2 "$GM_MSG2" '[{message: $m, rule: $r}, {message: $m2, rule: $r2}]')";; esac
+if from_ge 0.21.0 && ! from_ge 0.24.0; then GM_PRIOR="$(jq -cn --arg r "$GM_RULE" --arg m "$GM_MSG" --arg r2 "$GM_RULE2" --arg m2 "$GM_MSG2" '[{message: $m, rule: $r}, {message: $m2, rule: $r2}]')"; fi
+# From 0.24.0 the release serves every rule of this tree already: named() then takes its "already served" branch (the value before equals the named
+# one, the prior is not compared), so no prior is set for it. Measured: the run from 0.24.0 printed "case ALREADY SERVED" for this item.
+from_ge 0.24.0 && GM_PRIOR=null
 GM_RULE3='has(self.username) != has(self.accountId)'
 GM_MSG3='give exactly one of username and accountId'
 GM_RULE4='!has(self.expectedUserId) || has(self.username)'
@@ -546,14 +574,19 @@ named "groupmemberships status.groupPath" $GM_CRD '["properties","status","prope
 # accountId) and a column ACCOUNT-ID (priority 1) is added. Asserted as a whole list on both sides, then stripped from both.
 GM_COLS_AFTER='[{"jsonPath":".status.username","name":"USERNAME","type":"string"},{"jsonPath":".spec.accountId","name":"ACCOUNT-ID","priority":1,"type":"string"},{"jsonPath":".spec.group","name":"GROUP","type":"string"},{"jsonPath":".status.phase","name":"PHASE","type":"string"},{"jsonPath":".status.member","name":"MEMBER","type":"boolean"},{"jsonPath":".status.conditions[?(@.type==\u0027Ready\u0027)].status","name":"READY","type":"string"},{"jsonPath":".status.conditions[?(@.type==\u0027Synced\u0027)].status","name":"SYNCED","type":"string"},{"jsonPath":".metadata.creationTimestamp","name":"AGE","type":"date"}]'
 GM_COLS_BEFORE=$(jq -cS '[.[] | select(.name != "ACCOUNT-ID")] | map(if .name == "USERNAME" then .jsonPath = ".spec.username" else . end)' <<<"$GM_COLS_AFTER")
+# 0.24.0 and later already serve the columns of this tree (USERNAME from status.username, ACCOUNT-ID): nothing to change for them
+from_ge 0.24.0 && GM_COLS_BEFORE=$(jq -cS . <<<"$GM_COLS_AFTER")
 gm_cols() { jq -cS --arg n "$GM_CRD" 'select(.name == $n) | [.versions[].additionalPrinterColumns]' "$1"; }
 uexpect "$(gm_cols "$CRD_AFTER")" "[$(jq -cS . <<<"$GM_COLS_AFTER")]" "groupmemberships printer columns: USERNAME from status.username, ACCOUNT-ID added"
-uexpect "$(gm_cols "$CRD_BEFORE")" "[$GM_COLS_BEFORE]" "groupmemberships printer columns before the upgrade: USERNAME from spec.username, no ACCOUNT-ID"
+uexpect "$(gm_cols "$CRD_BEFORE")" "[$GM_COLS_BEFORE]" "groupmemberships printer columns before the upgrade: the shape of $UPGRADE_FROM (before 0.24.0: USERNAME from spec.username, no ACCOUNT-ID)"
 NAMED_STRIP="$NAMED_STRIP | (select(.name == \"$GM_CRD\") | .versions[]) |= del(.additionalPrinterColumns)"
 jq -S "$NAMED_STRIP | $NODESC" "$CRD_BEFORE" > "$W/crds-before-nodesc.json"
 jq -S --argjson new "$NEW_CRDS" "select(.name as \$n | \$new | index(\$n) | not) | $NAMED_STRIP | $NODESC" "$CRD_AFTER" > "$W/crds-after-nodesc.json"
 if diff -u "$W/crds-before-nodesc.json" "$W/crds-after-nodesc.json" > "$W/crds.diff"; then upass "the CRDs' served schemas are identical across the upgrade, bar the named additions (diff empty)"; echo "      CRD DIFF: (empty)"
 else ufail "the CRDs changed across the upgrade"; echo "      CRD DIFF:"; sed 's/^/      /' "$W/crds.diff"; fi
+# Negative control: the same comparison must turn red on a change nobody named (one served field of one CRD altered in the "after" side).
+jq -S '(select(.name == "'"$AR_CRD"'") | .versions[0].schema.openAPIV3Schema.properties.spec.properties.useCase.maxLength) |= ((. // 0) + 1)' "$W/crds-after-nodesc.json" > "$W/crds-after-mutated.json"
+if diff -q "$W/crds-before-nodesc.json" "$W/crds-after-mutated.json" >/dev/null 2>&1; then ufail "control: an unnamed change of one served field did NOT turn the comparison red"; else upass "control: an unnamed change of one served field (accessrequests spec.useCase.maxLength) turns the comparison red"; fi
 
 step "U4b. the members of tenants are adopted: Member already, no join, then the leaver removes them"
 # The controller reads the members of accessRequest.group and creates a GroupMembership for each that has none. The
@@ -705,7 +738,11 @@ sleep 40
 uexpect "$(conf_counts $E_CONF)" "$CONF_ONE" "after two passes of the new controller: still the one confirmation mail of before, no other in either wording"
 step "U7. the pre-upgrade confirmation link still confirms"
 uexpect "$(kubectl -n $NS get accessrequestsubmission $CONF_SUB -o jsonpath='{.metadata.uid}')" "$(field conf uid)" "the unconfirmed submission survived the upgrade (same UID)"
-uexpect "$(ask username-checks "$CONF_SUB" "$CONF_TOK" upgconf)" available "the old link's token checks a name on the new intake"
+# "retry" is the documented answer when the check runs past its deadline (a name search on a cluster that has just been upgraded can be slow): asked
+# again, at most 5 times 4 s apart, and the number of extra asks is printed.
+ask_retrying() { local r n=0; r=$(ask "$@"); while [ "$r" = retry ] && [ "$n" -lt 5 ]; do n=$((n+1)); sleep 4; r=$(ask "$@"); done; echo "      INFO ask $1: $n extra ask(s) after 'retry' (limit 5)" >&2; echo "$r"; }
+uexpect "$(ask_retrying username-checks "$CONF_SUB" "$CONF_TOK" upgconf)" available "the old link's token checks a name on the new intake"
+
 uexpect "$(ask confirmations "$CONF_SUB" "$CONF_TOK" upgconf)/$(jq -c . "$W/presp")" 'filed/{"status":"filed","username":"upgconf"}' "the old link's submit files the request"
 R_CONF=$(arname $E_CONF)
 waitFor 30 kubectl -n $NS get accessrequest "$R_CONF" && upass "the confirmed submission became an AccessRequest" || ufail "no request after the old link's submit"

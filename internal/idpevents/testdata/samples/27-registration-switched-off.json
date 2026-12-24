@@ -1,0 +1,24 @@
+{
+  "description": "A registration was tried while registration is switched off: anybody can make it, so no actor and no account",
+  "records": [
+    {
+      "timestamp": "2026-12-01T17:00:00Z",
+      "observed_timestamp": "<the time of the call: not fixed>",
+      "event_name": "audit",
+      "severity": "ERROR",
+      "body": "idp.account.created denied",
+      "attributes": {
+        "event.name": "audit",
+        "krateo.action": "idp.account.created",
+        "krateo.audit.identity_provider.client_id": "example-portal",
+        "krateo.audit.identity_provider.error_code": "registration_disabled",
+        "krateo.audit.identity_provider.realm": "example",
+        "krateo.audit.outcome": "denied",
+        "krateo.audit.schema_version": "1",
+        "krateo.audit.source_event.id": "00000000-0000-4000-8000-000000000026",
+        "krateo.audit.source_event.type": "REGISTER_ERROR",
+        "krateo.request.client_address": "192.0.2.12"
+      }
+    }
+  ]
+}

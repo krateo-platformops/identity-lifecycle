@@ -1,0 +1,26 @@
+{
+  "description": "A sign-in whose event carries no session id",
+  "records": [
+    {
+      "timestamp": "2026-12-01T10:30:00Z",
+      "observed_timestamp": "<the time of the call: not fixed>",
+      "event_name": "audit",
+      "severity": "INFO",
+      "body": "idp.signin success",
+      "attributes": {
+        "event.name": "audit",
+        "krateo.action": "idp.signin",
+        "krateo.audit.actor_class": "human",
+        "krateo.audit.identity_provider.client_id": "example-portal",
+        "krateo.audit.identity_provider.realm": "example",
+        "krateo.audit.outcome": "success",
+        "krateo.audit.schema_version": "1",
+        "krateo.audit.source_event.id": "00000000-0000-4000-8000-000000000017",
+        "krateo.audit.source_event.type": "LOGIN",
+        "krateo.request.client_address": "192.0.2.10",
+        "user.id": "u-alice",
+        "user.name": "alice"
+      }
+    }
+  ]
+}

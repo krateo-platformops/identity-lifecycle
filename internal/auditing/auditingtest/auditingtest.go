@@ -228,6 +228,14 @@ type Collector struct {
 // exports to it, record by record.
 func NewCollector(t testing.TB) (*Collector, otellog.Logger) {
 	t.Helper()
+	c, lp := NewCollectorProvider(t)
+	return c, lp.Logger(auditing.Scope)
+}
+
+// NewCollectorProvider starts a Collector and returns the provider that exports to it, record by record, for a writer
+// that makes its own logger (the identity provider events reader).
+func NewCollectorProvider(t testing.TB) (*Collector, *sdklog.LoggerProvider) {
+	t.Helper()
 	c := &Collector{}
 	srv := httptest.NewServer(c)
 	t.Cleanup(srv.Close)
@@ -237,7 +245,7 @@ func NewCollector(t testing.TB) (*Collector, otellog.Logger) {
 	}
 	lp := sdklog.NewLoggerProvider(sdklog.WithProcessor(sdklog.NewSimpleProcessor(exp)))
 	t.Cleanup(func() { _ = lp.Shutdown(context.Background()) })
-	return c, lp.Logger(auditing.Scope)
+	return c, lp
 }
 
 func (c *Collector) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -301,6 +309,13 @@ func (c *Collector) merged(drop string) *collogspb.ExportLogsServiceRequest {
 // file without user.name on one record must fail the check.
 func (c *Collector) CheckAuditschema(t testing.TB, want int) {
 	t.Helper()
+	c.CheckAuditschemaFor(t, audit.WriterController, want, audit.KeyUserName)
+}
+
+// CheckAuditschemaFor is CheckAuditschema for the records of another writer. The control removes the key drop (one the
+// schema requires of that writer on the first record) and must fail, naming it missing.
+func (c *Collector) CheckAuditschemaFor(t testing.TB, writer audit.Writer, want int, drop string) {
+	t.Helper()
 	gobin, err := exec.LookPath("go")
 	if err != nil {
 		if os.Getenv("CI") != "" {
@@ -312,17 +327,17 @@ func (c *Collector) CheckAuditschema(t testing.TB, want int) {
 
 	good := filepath.Join(dir, "records.json")
 	writeJSON(t, good, c.merged(""))
-	out, code := run(t, gobin, good)
-	if code != 0 || !strings.Contains(out, "0 of "+strconv.Itoa(want)+" record(s) break schema 1 for writer controller") {
+	out, code := run(t, gobin, writer, good)
+	if code != 0 || !strings.Contains(out, "0 of "+strconv.Itoa(want)+" record(s) break schema 1 for writer "+string(writer)) {
 		t.Fatalf("auditschema check exit %d, want 0 over %d records:\n%s", code, want, out)
 	}
 	t.Logf("auditschema: %s", strings.TrimSpace(out))
 
 	bad := filepath.Join(dir, "control.json")
-	writeJSON(t, bad, c.merged(audit.KeyUserName))
-	out, code = run(t, gobin, bad)
-	if code != 1 || !strings.Contains(out, "record 0: "+audit.KeyUserName+": missing") {
-		t.Fatalf("control: auditschema check exit %d, want 1 naming %s missing:\n%s", code, audit.KeyUserName, out)
+	writeJSON(t, bad, c.merged(drop))
+	out, code = run(t, gobin, writer, bad)
+	if code != 1 || !strings.Contains(out, "record 0: "+drop+": missing") {
+		t.Fatalf("control: auditschema check exit %d, want 1 naming %s missing:\n%s", code, drop, out)
 	}
 	t.Logf("auditschema, control: %s", strings.ReplaceAll(strings.TrimSpace(out), "\n", " | "))
 }
@@ -338,10 +353,10 @@ func writeJSON(t testing.TB, path string, req *collogspb.ExportLogsServiceReques
 	}
 }
 
-func run(t testing.TB, gobin, path string) (string, int) {
+func run(t testing.TB, gobin string, writer audit.Writer, path string) (string, int) {
 	t.Helper()
 	var buf bytes.Buffer
-	cmd := exec.Command(gobin, "tool", "auditschema", "check", "-writer", string(audit.WriterController), path)
+	cmd := exec.Command(gobin, "tool", "auditschema", "check", "-writer", string(writer), path) // #nosec G204 -- test helper: gobin is exec.LookPath("go"), writer is a constant of the audit library chosen by the test, path is a file in t.TempDir(); no input from outside the test
 	cmd.Stdout, cmd.Stderr = &buf, &buf
 	err := cmd.Run()
 	if ee, ok := err.(*exec.ExitError); ok {

@@ -29,10 +29,32 @@ type Acks struct {
 	mu  sync.Mutex
 	m   map[string]time.Time
 	now func() time.Time
+	// swept is when the expired entries were last removed.
+	swept time.Time
+}
+
+// ackSweepEvery is how often Mark removes the entries older than ackTTL: a sweep walks the whole map, so doing it for
+// every record would make a long backlog quadratic.
+const ackSweepEvery = time.Minute
+
+// Len is how many acknowledgements are held.
+func (a *Acks) Len() int {
+	if a == nil {
+		return 0
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return len(a.m)
 }
 
 // NewAcks returns an empty set of acknowledgements.
 func NewAcks() *Acks { return &Acks{m: map[string]time.Time{}, now: time.Now} }
+
+// AckKeyIDPEvent names the record of an identity provider's event for acknowledgement: the realm and the provider's own
+// id of the event. An identity_provider record has no object, so the other keys do not fit it.
+func AckKeyIDPEvent(realm, eventID string) string {
+	return "idp-event" + "\x00" + realm + "\x00" + eventID
+}
 
 // AckKey names a record for acknowledgement: its action, the uid and the resourceVersion of
 // the object it is about. A caller sets those on the Event, so the key is known before the
@@ -50,9 +72,12 @@ func (a *Acks) Mark(key string) {
 	defer a.mu.Unlock()
 	now := a.now()
 	a.m[key] = now
-	for k, t := range a.m {
-		if now.Sub(t) > ackTTL {
-			delete(a.m, k)
+	if now.Sub(a.swept) >= ackSweepEvery {
+		a.swept = now
+		for k, t := range a.m {
+			if now.Sub(t) > ackTTL {
+				delete(a.m, k)
+			}
 		}
 	}
 }
@@ -95,7 +120,7 @@ func (e *ackExporter) Export(ctx context.Context, recs []sdklog.Record) error {
 		return err
 	}
 	for i := range recs {
-		var action, uid, rv string
+		var action, uid, rv, idpRealm, idpEvent string
 		var attrs []attribute.KeyValue
 		recs[i].WalkAttributes(func(kv attribute.KeyValue) bool {
 			attrs = append(attrs, kv)
@@ -106,9 +131,16 @@ func (e *ackExporter) Export(ctx context.Context, recs []sdklog.Record) error {
 				uid = kv.Value.AsString()
 			case audit.KeyObjectResourceVersion:
 				rv = kv.Value.AsString()
+			case audit.KeyIdentityProviderRealm:
+				idpRealm = kv.Value.AsString()
+			case audit.KeySourceEventID:
+				idpEvent = kv.Value.AsString()
 			}
 			return true
 		})
+		if idpRealm != "" && idpEvent != "" {
+			e.acks.Mark(AckKeyIDPEvent(idpRealm, idpEvent))
+		}
 		if action != "" && uid != "" {
 			e.acks.Mark(AckKey(action, uid, rv))
 		}

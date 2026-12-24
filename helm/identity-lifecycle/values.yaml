@@ -804,3 +804,53 @@ groups:
     limits:
       cpu: 200m
       memory: 128Mi
+
+# The reader of the identity provider's own stored events (`identity-lifecycle events`): it fetches the events a
+# realm's identity provider kept (Keycloak's user events: sign-ins and their failures, sign-outs, credential, e-mail and
+# profile changes, reset requests) through the provider's admin API and writes each as an audit record with the event's
+# own time, so that every sign-in to every application of the realm can be found in the audit trail. Its own
+# Deployment (one replica, Recreate) and ServiceAccount; a Lease keeps a second copy from reading at the same time; its
+# position per realm is kept in a ConfigMap of the release's namespace, and the only rights it has are those two
+# objects by name (get, update). OFF by default. Needs the audit plane (extraEnv OTEL_ENABLED and an OTLP endpoint).
+#
+# Each realm needs a client of its own in that realm with the roles view-events and view-users of its management
+# client (view-users because a person's name is looked up by id, never taken from an event) and the client scope
+# kc-admin-api; the realm chart (krateo-keycloak-realm) can make it (eventsReaderClient). The realm has to store
+# the event types the reader writes records for (the realm chart checks that). Docs: docs/identity-provider-events.md.
+eventsReader:
+  enabled: false
+  serviceAccountName: identity-lifecycle-events
+  # The realms to read, one entry each, with that realm's own client.
+  #   - realm: krateo
+  #     url: http://keycloak-service.keycloak-system.svc:8080
+  #     clientId: identity-lifecycle-events
+  #     clientSecretRef:
+  #       name: identity-lifecycle-events-idp
+  #       key: clientSecret
+  #     insecure: false
+  realms: []
+  # The objects the chart makes for the position and the lease. Empty: <release name>-events-position and
+  # <release name>-events-lease. Both are kept when the release is uninstalled: a new install would otherwise read
+  # everything again and write every record a second time (same ids).
+  positionName: ""
+  leaseName: ""
+  # How long to wait between two reads once the reader has caught up.
+  poll: 30s
+  # How far before its position each read starts, so that an event stored late is still seen.
+  overlap: 5m
+  # Records handed to the collector before the position moves, at most.
+  batchSize: 500
+  # The most days one batch may cover: the audit store refuses an insert that touches more than 100 days at once.
+  maxBatchDays: 30
+  # How far back the FIRST start reads, in days. 0: everything the identity provider still holds.
+  maxAgeDays: 0
+  # The reader says it is behind (metric identity_provider_events_behind, a line in its log, GET /status) when it
+  # has not read a realm's stored events to their end for this long.
+  behindAfter: 10m
+  resources:
+    requests:
+      cpu: 20m
+      memory: 48Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi

@@ -1,0 +1,300 @@
+[
+ {
+  "id": "00000000-0000-4000-8000-000000000001",
+  "time": 1796083201000,
+  "type": "LOGIN",
+  "realmId": "example-realm-id",
+  "clientId": "example-portal",
+  "userId": "u-alice",
+  "sessionId": "PLANTED-SESSION",
+  "ipAddress": "192.0.2.10",
+  "details": {
+   "auth_method": "openid-connect",
+   "auth_type": "code",
+   "redirect_uri": "https://app.example.com/cb?code=PLANTED-CODE&state=PLANTED-STATE",
+   "consent": "no_consent_required",
+   "code_id": "PLANTED-CODE-ID",
+   "username": "TYPED.Alice"
+  }
+ },
+ {
+  "id": "00000000-0000-4000-8000-000000000002",
+  "time": 1796083202000,
+  "type": "LOGIN",
+  "realmId": "example-realm-id",
+  "clientId": "example-wiki",
+  "userId": "u-bob",
+  "sessionId": "PLANTED-SESSION",
+  "ipAddress": "2001:db8:0:0:0:0:0:1",
+  "details": {
+   "auth_method": "openid-connect",
+   "auth_type": "code",
+   "redirect_uri": "https://app.example.com/cb?code=PLANTED-CODE&state=PLANTED-STATE",
+   "consent": "no_consent_required",
+   "code_id": "PLANTED-CODE-ID",
+   "username": "TYPED.Bob",
+   "identity_provider": "example-upstream"
+  }
+ },
+ {
+  "id": "00000000-0000-4000-8000-000000000003",
+  "time": 1796083203000,
+  "type": "LOGIN_ERROR",
+  "realmId": "example-realm-id",
+  "clientId": "example-portal",
+  "userId": "",
+  "sessionId": "PLANTED-SESSION",
+  "ipAddress": "192.0.2.10",
+  "details": {
+   "auth_method": "openid-connect",
+   "username": "TYPED.Nobody",
+   "redirect_uri": "https://app.example.com/cb?token=PLANTED-TOKEN"
+  },
+  "error": "user_not_found"
+ },
+ {
+  "id": "00000000-0000-4000-8000-000000000004",
+  "time": 1796083204000,
+  "type": "LOGIN_ERROR",
+  "realmId": "example-realm-id",
+  "clientId": "example-portal",
+  "userId": "u-alice",
+  "sessionId": "PLANTED-SESSION",
+  "ipAddress": "192.0.2.10",
+  "details": {
+   "username": "TYPED.Alice",
+   "redirect_uri": "https://app.example.com/cb"
+  },
+  "error": "invalid_user_credentials"
+ },
+ {
+  "id": "00000000-0000-4000-8000-000000000005",
+  "time": 1796083205000,
+  "type": "CODE_TO_TOKEN",
+  "realmId": "example-realm-id",
+  "clientId": "example-portal",
+  "userId": "u-alice",
+  "sessionId": "PLANTED-SESSION",
+  "ipAddress": "192.0.2.10",
+  "details": {
+   "token_id": "PLANTED-TOKEN-ID",
+   "grant_type": "authorization_code",
+   "refresh_token_type": "Refresh",
+   "client_auth_method": "client-secret"
+  }
+ },
+ {
+  "id": "00000000-0000-4000-8000-000000000006",
+  "time": 1796083206000,
+  "type": "CODE_TO_TOKEN_ERROR",
+  "realmId": "example-realm-id",
+  "clientId": "example-portal",
+  "userId": "u-alice",
+  "sessionId": "PLANTED-SESSION",
+  "ipAddress": "192.0.2.10",
+  "details": {
+   "grant_type": "authorization_code",
+   "code_id": "PLANTED-CODE-ID"
+  },
+  "error": "invalid_code"
+ },
+ {
+  "id": "00000000-0000-4000-8000-000000000007",
+  "time": 1796083207000,
+  "type": "LOGOUT",
+  "realmId": "example-realm-id",
+  "clientId": "example-portal",
+  "userId": "u-alice",
+  "sessionId": "PLANTED-SESSION",
+  "ipAddress": "192.0.2.10",
+  "details": {
+   "redirect_uri": "https://app.example.com/bye?id_token_hint=PLANTED-TOKEN"
+  }
+ },
+ {
+  "id": "00000000-0000-4000-8000-000000000008",
+  "time": 1796083208000,
+  "type": "UPDATE_CREDENTIAL",
+  "realmId": "example-realm-id",
+  "clientId": "account-console",
+  "userId": "u-alice",
+  "sessionId": "PLANTED-SESSION",
+  "ipAddress": "192.0.2.10",
+  "details": {
+   "credential_type": "password",
+   "username": "TYPED.Alice"
+  }
+ },
+ {
+  "id": "00000000-0000-4000-8000-000000000009",
+  "time": 1796083208001,
+  "type": "UPDATE_PASSWORD",
+  "realmId": "example-realm-id",
+  "clientId": "account-console",
+  "userId": "u-alice",
+  "sessionId": "PLANTED-SESSION",
+  "ipAddress": "192.0.2.10",
+  "details": {
+   "credential_type": "password"
+  }
+ },
+ {
+  "id": "00000000-0000-4000-8000-000000000010",
+  "time": 1796083209000,
+  "type": "REMOVE_CREDENTIAL",
+  "realmId": "example-realm-id",
+  "clientId": "account-console",
+  "userId": "u-alice",
+  "sessionId": "PLANTED-SESSION",
+  "ipAddress": "192.0.2.10",
+  "details": {
+   "credential_type": "otp",
+   "credential_id": "PLANTED-CREDENTIAL-ID"
+  }
+ },
+ {
+  "id": "00000000-0000-4000-8000-000000000011",
+  "time": 1796083210000,
+  "type": "SEND_RESET_PASSWORD",
+  "realmId": "example-realm-id",
+  "clientId": "example-portal",
+  "userId": "u-alice",
+  "sessionId": "PLANTED-SESSION",
+  "ipAddress": "192.0.2.10",
+  "details": {
+   "username": "TYPED.Alice",
+   "email": "alice@example.com"
+  }
+ },
+ {
+  "id": "00000000-0000-4000-8000-000000000012",
+  "time": 1796083211000,
+  "type": "UPDATE_EMAIL",
+  "realmId": "example-realm-id",
+  "clientId": "account-console",
+  "userId": "u-alice",
+  "sessionId": "PLANTED-SESSION",
+  "ipAddress": "192.0.2.10",
+  "details": {
+   "previous_email": "old@example.com",
+   "updated_email": "alice@example.com"
+  }
+ },
+ {
+  "id": "00000000-0000-4000-8000-000000000013",
+  "time": 1796083212000,
+  "type": "VERIFY_EMAIL",
+  "realmId": "example-realm-id",
+  "clientId": "example-portal",
+  "userId": "u-alice",
+  "sessionId": "PLANTED-SESSION",
+  "ipAddress": "192.0.2.10",
+  "details": {
+   "email": "alice@example.com"
+  }
+ },
+ {
+  "id": "00000000-0000-4000-8000-000000000014",
+  "time": 1796083213000,
+  "type": "UPDATE_PROFILE",
+  "realmId": "example-realm-id",
+  "clientId": "account-console",
+  "userId": "u-alice",
+  "sessionId": "PLANTED-SESSION",
+  "ipAddress": "192.0.2.10",
+  "details": {
+   "previous_first_name": "PLANTED-OLD-VALUE",
+   "updated_first_name": "PLANTED-NEW-VALUE",
+   "previous_department": "PLANTED-DEPT-A",
+   "updated_department": "PLANTED-DEPT-B",
+   "previous_x=y": "v"
+  }
+ },
+ {
+  "id": "00000000-0000-4000-8000-000000000015",
+  "time": 1796083214000,
+  "type": "EXECUTE_ACTIONS",
+  "realmId": "example-realm-id",
+  "clientId": "example-portal",
+  "userId": "u-alice",
+  "sessionId": "PLANTED-SESSION",
+  "ipAddress": "192.0.2.10",
+  "details": {
+   "token_id": "PLANTED-TOKEN-ID",
+   "action": "execute-actions"
+  }
+ },
+ {
+  "id": "00000000-0000-4000-8000-000000000016",
+  "time": 1796083215000,
+  "type": "EXECUTE_ACTION_TOKEN_ERROR",
+  "realmId": "example-realm-id",
+  "clientId": "example-portal",
+  "userId": "u-alice",
+  "sessionId": "PLANTED-SESSION",
+  "ipAddress": "192.0.2.10",
+  "details": {
+   "token_id": "PLANTED-TOKEN-ID",
+   "action": "execute-actions"
+  },
+  "error": "expired_code"
+ },
+ {
+  "id": "00000000-0000-4000-8000-000000000017",
+  "time": 1796083216000,
+  "type": "RESET_PASSWORD_ERROR",
+  "realmId": "example-realm-id",
+  "clientId": "example-portal",
+  "userId": "u-alice",
+  "sessionId": "PLANTED-SESSION",
+  "ipAddress": "192.0.2.10",
+  "details": {
+   "token_id": "PLANTED-TOKEN-ID"
+  },
+  "error": "invalid_code"
+ },
+ {
+  "id": "00000000-0000-4000-8000-000000000018",
+  "time": 1796083217000,
+  "type": "SEND_VERIFY_EMAIL",
+  "realmId": "example-realm-id",
+  "clientId": "example-portal",
+  "userId": "u-alice",
+  "sessionId": "PLANTED-SESSION",
+  "ipAddress": "192.0.2.10",
+  "details": {
+   "email": "alice@example.com"
+  }
+ },
+ {
+  "id": "00000000-0000-4000-8000-000000000019",
+  "time": 1796083218000,
+  "type": "LOGIN",
+  "realmId": "example-realm-id",
+  "clientId": "example-portal",
+  "userId": "u-gone",
+  "sessionId": "PLANTED-SESSION",
+  "ipAddress": "not an address",
+  "details": {
+   "auth_method": "openid-connect",
+   "auth_type": "code",
+   "redirect_uri": "https://app.example.com/cb?code=PLANTED-CODE&state=PLANTED-STATE",
+   "consent": "no_consent_required",
+   "code_id": "PLANTED-CODE-ID",
+   "username": "TYPED.Alice"
+  }
+ },
+ {
+  "id": "00000000-0000-4000-8000-000000000020",
+  "time": 1796083219000,
+  "type": "LOGIN",
+  "realmId": "example-realm-id",
+  "clientId": "example-job",
+  "userId": "u-svc",
+  "sessionId": "PLANTED-SESSION",
+  "ipAddress": "::ffff:192.0.2.77",
+  "details": {
+   "auth_method": "openid-connect"
+  }
+ }
+]

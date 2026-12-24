@@ -163,10 +163,10 @@ func (r EmitterRecorder) event(e Entry) audit.Event {
 		ServerAddress:   r.Server,
 		RequestID:       e.RequestID,
 		MembershipGroup: e.Group,
-		AffectedUserUID: e.PersonID,
 	}
 	if action == ActionJoin || action == ActionLeave {
 		ev.AffectedUser = e.Person
+		ev.AffectedUserUID = e.PersonID
 	}
 	if action == ActionDelete && e.MemberCount != nil {
 		n := int64(*e.MemberCount)

@@ -1,0 +1,64 @@
+name: e2e-events
+
+# The identity provider events reader (identity-lifecycle events) end to end on a throwaway kind cluster
+# (hack/e2e-events.sh): the image is BUILT HERE from this tree, with the chart; Keycloak 26.8.3 and the audit plane
+# (OTLP to an OpenTelemetry Collector writing a file) are real. Sign-ins before and after the reader exists, a restart,
+# a crash and a collector that is away: the distinct ids in Keycloak equal the distinct ids in the records.
+# No credentials: every Secret is generated per run, kept in the cluster and never printed.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - hack/e2e-events.sh
+      - hack/audit-lines.sh
+      - hack/audit-lines-selftest.sh
+      - .github/workflows/e2e-events.yaml
+      - internal/**
+      - apis/**
+      - main.go
+      - Dockerfile
+      - go.mod
+      - go.sum
+      - helm/identity-lifecycle/**
+      - helm/identity-lifecycle-crds/**
+  push:
+    branches:
+      - main
+
+# A newer push to a pull request cancels the run of the commit before it. Everything else (main, a schedule, a manual run) has a group of
+# its own, so it never cancels another run and is never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: audit-file parser self-test
+        run: bash hack/audit-lines-selftest.sh
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          install_only: true
+      - name: build the controller image from this tree
+        run: docker build -t identity-lifecycle:e2e .
+      - name: e2e
+        run: |
+          set -euo pipefail
+          export KUBECONFIG="$RUNNER_TEMP/kind.kubeconfig"
+          kind create cluster --name events --kubeconfig "$KUBECONFIG" --wait 120s
+          kind load docker-image identity-lifecycle:e2e --name events
+          # The published chart the way back goes to: the last one WITHOUT the eventsReader key. Unset, the script takes the latest published one,
+          # which has the key as soon as the reader is released.
+          OLD_CHART_VERSION=0.25.0 IL_IMAGE=identity-lifecycle:e2e bash hack/e2e-events.sh 2>&1 | tee "$RUNNER_TEMP/e2e.log"
+      - name: PASS and FAIL lines
+        if: always()
+        run: grep -E '^(PASS|FAIL|ALL PASS|[0-9]+ FAILED)' "$RUNNER_TEMP/e2e.log" || true
+      - name: delete the cluster
+        if: always()
+        run: kind delete cluster --name events --kubeconfig "$RUNNER_TEMP/kind.kubeconfig"

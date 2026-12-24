@@ -232,6 +232,15 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}
 
 {{/*
+Identity provider events reader selector labels: a name of their own, so no other Deployment's selector
+(name + instance) matches a reader pod.
+*/}}
+{{- define "identity-lifecycle.eventsSelectorLabels" -}}
+app.kubernetes.io/name: {{ include "identity-lifecycle.name" . }}-events
+app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end }}
+
+{{/*
 Intake selector labels: a name of their own, so the controller Deployment's selector
 (name + instance) never matches an intake pod.
 */}}
