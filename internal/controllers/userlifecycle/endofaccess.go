@@ -486,9 +486,10 @@ type endState struct {
 	username   string
 	hasIdP     bool
 	enabled    bool // the account exists and is not disabled (at this moment): nothing has ended yet
+	signedOut  bool // the sign-out of the account is recorded
 	markOn     bool
 	everyWhere bool
-	unmarked   []string   // the person's namespaces without the mark
+	unmarked  []string   // the person's namespaces without the mark
 	deletable  []grantRef // still there, and the controller deletes them
 	shared     []grantRef // still there, and the controller leaves them
 	pending    bool       // the second look is not due yet
