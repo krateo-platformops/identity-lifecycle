@@ -257,3 +257,45 @@ func TestAPassFromAnOlderObjectDoesNotSendTheCopyAgain(t *testing.T) {
 		t.Fatalf("the stored copy record must be as the first pass left it: %+v", c)
 	}
 }
+
+// A decision made while the copy is still settling: the pass that provisions the user ends with a requeue time, and following exactly
+// the requeue times the runtime was given writes the outcome at the first pass after the settle time, not a poll later.
+func TestADecisionInsideTheSettleTimeIsFollowedByAPassAtItsEndThatWrites(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		membershipLate bool
+	}{{"the membership is a member at once", false}, {"the membership turns member in between", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, nil, nil)
+			start := h.clock()
+			h.reconcile() // the look-up and the copy
+			if h.hs.Calls(hsForm) != 1 {
+				t.Fatalf("precondition: one form, got %d", h.hs.Calls(hsForm))
+			}
+			if tc.membershipLate {
+				h.gmWaits("")
+			}
+			h.advance(5 * time.Second)
+			h.decide(accessrequestv1alpha1.DecisionApproved, true)
+			res := h.reconcile() // the user is created
+			if tc.membershipLate {
+				h.advance(3 * time.Second)
+				h.gmBecomesMember()
+				res = h.reconcile() // woken by the membership: the email
+			}
+			for i := 0; i < 20 && h.hs.Calls(hsContact) == 0; i++ {
+				if res.RequeueAfter <= 0 || res.RequeueAfter > copySettle {
+					t.Fatalf("pass %d: requeue after %s at %s after the copy; the next pass must be the one that ends the settle time", i, res.RequeueAfter, h.clock().Sub(start))
+				}
+				h.advance(res.RequeueAfter)
+				res = h.reconcile()
+			}
+			if h.hs.Calls(hsContact) != 1 {
+				t.Fatalf("no outcome update after following the requeue times, now %s after the copy", h.clock().Sub(start))
+			}
+			if d := h.clock().Sub(start); d > copySettle+3*time.Second {
+				t.Fatalf("the outcome came %s after the copy, want within %s", d, copySettle+3*time.Second)
+			}
+		})
+	}
+}
