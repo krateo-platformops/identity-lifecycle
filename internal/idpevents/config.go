@@ -25,11 +25,14 @@ type RealmConfig struct {
 
 // Config is what the reader is started with.
 type Config struct {
-	Realms        []RealmConfig
-	Settings      Settings
-	PositionName  string
-	LeaseName     string
-	Namespace     string
+	Realms       []RealmConfig
+	Settings     Settings
+	PositionName string
+	LeaseName    string
+	Namespace    string
+	// CAFile is a PEM bundle of a private CA, trusted in addition to the system roots for the realms whose address is https and not
+	// insecure (see RealmOpts). Empty: the system roots only.
+	CAFile        string
 	Listen        string
 	MetricsListen string
 	Debug         bool
@@ -152,6 +155,7 @@ func ConfigFrom(get func(string) string) (Config, error) {
 	c.PositionName = envString(get, "POSITION_NAME", "")
 	c.LeaseName = envString(get, "LEASE_NAME", "")
 	c.Namespace = strings.TrimSpace(get("POD_NAMESPACE"))
+	c.CAFile = envString(get, "CA_FILE", "")
 	c.Listen = envString(get, "LISTEN", ":8092")
 	c.MetricsListen = envString(get, "METRICS_LISTEN", ":9092")
 	c.Debug = strings.EqualFold(strings.TrimSpace(get(EnvPrefix+"DEBUG")), "true")

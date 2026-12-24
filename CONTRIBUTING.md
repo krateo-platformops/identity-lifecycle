@@ -17,3 +17,8 @@ The checks the owner runs before tagging:
 - `check-schema-global`
 - the access-request chart check (`hack/access-request-chart-check.sh`)
 - a render of the chart with the installer's values (path mode: `route.enabled: false`)
+
+The end-to-end suites (`.github/workflows/e2e-*.yaml`, except `e2e-kind`, which tests a published chart after the release) run on the pull request, and
+by hand (`workflow_dispatch`) on the commit that gets the tag; they do not run on every push to main, where the content is the one the pull request
+tested. `lint`, `test` and `security` do run on every push to main. Before tagging, every workflow of the commit must have a successful run on that exact
+commit; start the missing ones by hand on main's tip and wait for them.

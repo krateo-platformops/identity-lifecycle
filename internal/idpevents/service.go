@@ -181,7 +181,7 @@ func Main(_ []string, build string) int {
 			logger.Error("Cannot read a realm's client secret file", "realm", rc.Realm)
 			return 1
 		}
-		kcOpts := idp.KeycloakOpts{BaseURL: rc.URL, Realm: rc.Realm, ClientID: rc.ClientID, ClientSecret: strings.TrimSpace(string(secret)), Insecure: rc.Insecure}
+		kcOpts := RealmOpts(rc, strings.TrimSpace(string(secret)), cfg.CAFile)
 		kc := idp.NewKeycloak(kcOpts)
 		r := NewRealmReader(rc.Realm, &KeycloakSource{KC: kc, SecretFile: rc.SecretFile, Opts: kcOpts}, sink, store, cfg.Settings, logger, metrics)
 		if err := metrics.RegisterRealm(reg, r, cfg.Settings.BehindAfter); err != nil {
@@ -268,4 +268,15 @@ func serve(logger *slog.Logger, cfg Config, reg *prometheus.Registry, health *He
 		_ = hs.Shutdown(sctx)
 		_ = ms.Shutdown(sctx)
 	}
+}
+
+// RealmOpts are the settings of a realm's client. The CA bundle is given to a realm whose address is https and which is not insecure,
+// and to no other: a reader has several realms, and they move to https one by one, so a realm that is still http:// or insecure keeps
+// working as it did.
+func RealmOpts(rc RealmConfig, secret, caFile string) idp.KeycloakOpts {
+	o := idp.KeycloakOpts{BaseURL: rc.URL, Realm: rc.Realm, ClientID: rc.ClientID, ClientSecret: secret, Insecure: rc.Insecure}
+	if caFile != "" && !rc.Insecure && strings.HasPrefix(strings.ToLower(rc.URL), "https://") {
+		o.CAFile = caFile
+	}
+	return o
 }

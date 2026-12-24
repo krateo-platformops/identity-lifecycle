@@ -1,0 +1,182 @@
+# TLS for internal connections, an option: identityProvider.caBundle names the ConfigMap key that holds the CA for every call to
+# Keycloak. The controller gets the file path in its env and the ConfigMap as a DIRECTORY mount (never subPath, which the kubelet does
+# not update); an https address is required where the chart knows it, and so is no insecure; no bundle renders none of it.
+suite: keycloak CA bundle, the controller
+templates:
+  - templates/deployment.yaml
+release:
+  name: il
+  namespace: krateo-system
+set:
+  groupMemberships:
+    kog:
+      configurationRef:
+        name: keycloak-admin
+        namespace: krateo-system
+tests:
+  - it: renders nothing by default
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_KEYCLOAK_CA_FILE, value: /etc/identity-lifecycle/keycloak-ca/ca.crt}
+      - notExists:
+          path: spec.template.spec.volumes
+      - notExists:
+          path: spec.template.spec.containers[0].volumeMounts
+
+  - it: mounts the CA and points the controller at it, with the access request off
+    set:
+      identityProvider.caBundle.configMap: platform-ca
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_KEYCLOAK_CA_FILE, value: /etc/identity-lifecycle/keycloak-ca/ca.crt}
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: keycloak-ca, mountPath: /etc/identity-lifecycle/keycloak-ca, readOnly: true}
+      - contains:
+          path: spec.template.spec.volumes
+          content: {name: keycloak-ca, configMap: {name: platform-ca, items: [{key: ca.crt, path: ca.crt}]}}
+
+  - it: names another key
+    set:
+      identityProvider.caBundle.configMap: platform-ca
+      identityProvider.caBundle.key: bundle.pem
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content: {name: keycloak-ca, configMap: {name: platform-ca, items: [{key: bundle.pem, path: ca.crt}]}}
+
+  - it: keeps the access request's mounts and adds its own
+    set:
+      identityProvider.caBundle.configMap: platform-ca
+      accessRequest:
+        enabled: true
+        keycloak: {url: "https://kc.example.com", realm: krateo, issuer: "https://kc.example.com/realms/krateo", clientId: il, clientSecretRef: {name: kc, key: secret}}
+        confirmation: {linkBaseUrl: "https://cmp.example.com/public/request-access-confirm"}
+        smtp: {mailbox: noreply@example.com, host: smtp.example.com, clientId: app, token: {url: "https://idp.example.com/oauth2/token", scope: smtp.send}}
+        authn: {url: "https://authn-internal.krateo-system.svc:8090", usernameCheckCRDVerified: true}
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: keycloak-ca, mountPath: /etc/identity-lifecycle/keycloak-ca, readOnly: true}
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: ar-keycloak, mountPath: /var/run/secrets/access-request/keycloak, readOnly: true}
+
+  - it: refuses a bundle with an access request whose Keycloak address is not https
+    set:
+      identityProvider.caBundle.configMap: platform-ca
+      accessRequest:
+        enabled: true
+        keycloak: {url: "http://kc.example.com", realm: krateo, issuer: "https://kc.example.com/realms/krateo", clientId: il, clientSecretRef: {name: kc, key: secret}}
+        confirmation: {linkBaseUrl: "https://cmp.example.com/public/request-access-confirm"}
+        smtp: {mailbox: noreply@example.com, host: smtp.example.com, clientId: app, token: {url: "https://idp.example.com/oauth2/token", scope: smtp.send}}
+        authn: {usernameCheckCRDVerified: true}
+    asserts:
+      - failedTemplate:
+          errorPattern: "identityProvider.caBundle is set but accessRequest.keycloak.url does not start with https://"
+
+  - it: refuses a bundle together with accessRequest.keycloak.insecure
+    set:
+      identityProvider.caBundle.configMap: platform-ca
+      accessRequest:
+        enabled: true
+        keycloak: {url: "https://kc.example.com", realm: krateo, issuer: "https://kc.example.com/realms/krateo", clientId: il, clientSecretRef: {name: kc, key: secret}, insecure: true}
+        confirmation: {linkBaseUrl: "https://cmp.example.com/public/request-access-confirm"}
+        smtp: {mailbox: noreply@example.com, host: smtp.example.com, clientId: app, token: {url: "https://idp.example.com/oauth2/token", scope: smtp.send}}
+        authn: {usernameCheckCRDVerified: true}
+    asserts:
+      - failedTemplate:
+          errorPattern: "identityProvider.caBundle is set together with accessRequest.keycloak.insecure"
+
+  - it: refuses a bundle with a groups service whose Keycloak address is not https
+    set:
+      identityProvider.caBundle.configMap: platform-ca
+      extraEnv:
+        - name: OTEL_ENABLED
+          value: "true"
+        - name: OTEL_EXPORTER_OTLP_ENDPOINT
+          value: http://otel.example.com:4318
+      groups:
+        enabled: true
+        provider: keycloak
+        allowedOrigin: https://portal.example.com
+        protected: [/admins]
+        keycloak: {url: "http://kc.example.com", realm: example, clientId: groups, clientSecretRef: {name: groups-idp, key: secret}}
+        route: {enabled: true, hostname: krateo.example.com, parentRef: {name: gw, namespace: gw-system}}
+    asserts:
+      - failedTemplate:
+          errorPattern: "identityProvider.caBundle is set but groups.keycloak.url does not start with https://"
+
+  - it: refuses a configMap name that is not a name
+    set:
+      identityProvider.caBundle.configMap: "Not A Name"
+    asserts:
+      - failedTemplate:
+          errorPattern: "caBundle"
+---
+suite: keycloak CA bundle, the groups service
+templates:
+  - templates/groups.yaml
+release:
+  name: il
+  namespace: krateo-system
+set:
+  groupMemberships:
+    kog:
+      configurationRef:
+        name: keycloak-admin
+        namespace: krateo-system
+  extraEnv:
+    - name: OTEL_ENABLED
+      value: "true"
+    - name: OTEL_EXPORTER_OTLP_ENDPOINT
+      value: http://otel.example.com:4318
+  groups:
+    enabled: true
+    provider: keycloak
+    allowedOrigin: https://portal.example.com
+    protected:
+      - /admins
+    keycloak:
+      url: https://kc.example.com
+      realm: example
+      clientId: groups
+      clientSecretRef:
+        name: groups-idp
+        key: secret
+    route:
+      enabled: true
+      hostname: krateo.example.com
+      parentRef:
+        name: gw
+        namespace: gw-system
+tests:
+  - it: renders no CA by default
+    template: templates/groups.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_GROUPS_IDP_CA_FILE, value: /etc/identity-lifecycle/keycloak-ca/ca.crt}
+
+  - it: mounts the CA and points the service at it
+    set:
+      identityProvider.caBundle.configMap: platform-ca
+    template: templates/groups.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_GROUPS_IDP_CA_FILE, value: /etc/identity-lifecycle/keycloak-ca/ca.crt}
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: keycloak-ca, mountPath: /etc/identity-lifecycle/keycloak-ca, readOnly: true}
+      - contains:
+          path: spec.template.spec.volumes
+          content: {name: keycloak-ca, configMap: {name: platform-ca, items: [{key: ca.crt, path: ca.crt}]}}

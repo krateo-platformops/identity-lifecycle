@@ -58,6 +58,7 @@ func Main(args []string, build string, providers map[string]ProviderFactory) int
 	realm := fs.String("idp-realm", env.String(envPrefix+"IDP_REALM", ""), "Keycloak's realm.")
 	clientID := fs.String("idp-client-id", env.String(envPrefix+"IDP_CLIENT_ID", ""), "The service's client in the realm (roles manage-users and view-identity-providers).")
 	secretFile := fs.String("idp-client-secret-file", env.String(envPrefix+"IDP_CLIENT_SECRET_FILE", ""), "File holding the client's secret.")
+	caFile := fs.String("idp-ca-file", env.String(envPrefix+"IDP_CA_FILE", ""), "A PEM bundle of a private CA, trusted in addition to the system roots for every call to Keycloak. Empty: the system roots only.")
 	kogGroup := fs.String("kog-group", env.String(envPrefix+"KOG_GROUP", "keycloak.ogen.krateo.io"), "API group of keycloak-config-kog's kinds.")
 	debug := fs.Bool("debug", env.Bool(envPrefix+"DEBUG", false), "Debug logging.")
 	if err := fs.Parse(args); err != nil {
@@ -103,7 +104,7 @@ func Main(args []string, build string, providers map[string]ProviderFactory) int
 		logger.Error("Cannot read the identity provider's client secret file")
 		return 1
 	}
-	kc := idp.NewKeycloak(idp.KeycloakOpts{BaseURL: *baseURL, Realm: *realm, ClientID: *clientID, ClientSecret: strings.TrimSpace(string(secret))})
+	kc := idp.NewKeycloak(idp.KeycloakOpts{BaseURL: *baseURL, Realm: *realm, ClientID: *clientID, ClientSecret: strings.TrimSpace(string(secret)), CAFile: *caFile})
 	p, err := factory(kc)
 	if err != nil {
 		logger.Error("Cannot build the provider", "error", err.Error())

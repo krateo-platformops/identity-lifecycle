@@ -29,6 +29,8 @@
 #   6. PRIVACY: nothing typed by a person or secret-looking (the wrong password, the user names, the redirect address, the
 #      client secret) appears in a record or in the reader's log.
 #   7. No Forbidden in the reader's log.
+#   12. TLS for internal connections, an option (identityProvider.caBundle): the realm over https with a private CA. COUNTER-CHECK first: without the
+#      bundle nothing arrives and the log says the certificate is not trusted; with it the reader catches up, nothing missing, no id twice.
 # Secrets are generated per run, live only in variables and in the kind cluster, and are never printed.
 set -uo pipefail
 : "${KUBECONFIG:?point KUBECONFIG at a disposable kind cluster}"
@@ -627,6 +629,74 @@ for v in "$WRONGPW" "$UPW" "$CS" "PLANTED-REDIRECT" "$NOBODY" "$(typed ada).E2E"
   if grep -qF -- "$v" <<<"$LOG"; then fail "the reader's log holds a value that must never be written ($(printf '%s' "$v" | cut -c1-6)...)"; else pass "the reader's log does not hold $(printf '%s' "$v" | cut -c1-6)..."; fi
 done
 grep -qi "forbidden" <<<"$LOG" && fail "Forbidden in the reader's log" || pass "no Forbidden in the reader's log"
+
+step "12. TLS for internal connections, an option: the reader's realm over https with a private CA (identityProvider.caBundle)"
+# The same Keycloak behind a TLS front whose certificate a CA made here signs. The reader is pointed at the https address FIRST without the
+# bundle (the counter-check: nothing is read, the log says the certificate is not trusted), then the bundle is set and the reader catches up.
+openssl ecparam -name prime256v1 -genkey -noout -out "$W/ca.key" 2>/dev/null
+openssl req -x509 -new -key "$W/ca.key" -sha256 -days 2 -subj "/CN=e2e-internal-ca" -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign" -out "$W/ca.crt" 2>/dev/null
+openssl ecparam -name prime256v1 -genkey -noout -out "$W/tls.key" 2>/dev/null
+openssl req -new -key "$W/tls.key" -subj "/CN=keycloak-tls.idp.svc" -out "$W/tls.csr" 2>/dev/null
+printf 'subjectAltName=DNS:keycloak-tls.idp.svc,DNS:keycloak-tls.idp.svc.cluster.local\nextendedKeyUsage=serverAuth\nbasicConstraints=CA:FALSE\n' > "$W/ext.cnf"
+openssl x509 -req -in "$W/tls.csr" -CA "$W/ca.crt" -CAkey "$W/ca.key" -CAcreateserial -days 2 -sha256 -extfile "$W/ext.cnf" -out "$W/tls.crt" 2>/dev/null
+[ -s "$W/tls.crt" ] && pass "a CA and a certificate signed by it were made" || { fail "the certificate was not made"; exit 1; }
+kubectl -n idp create secret generic keycloak-tls --from-file=tls.crt="$W/tls.crt" --from-file=tls.key="$W/tls.key" >/dev/null
+kubectl -n $NS create configmap platform-ca --from-file=ca.crt="$W/ca.crt" >/dev/null
+kubectl -n idp apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: keycloak-tls-conf}
+data:
+  default.conf: |
+    server {
+      listen 8443 ssl;
+      ssl_certificate /tls/tls.crt;
+      ssl_certificate_key /tls/tls.key;
+      location / {
+        proxy_pass http://keycloak.idp.svc:8080;
+        proxy_set_header Host keycloak.idp.svc:8080;
+        proxy_set_header X-Forwarded-Proto https;
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: keycloak-tls}
+spec:
+  selector: {matchLabels: {app: keycloak-tls}}
+  template:
+    metadata: {labels: {app: keycloak-tls}}
+    spec:
+      volumes:
+        - {name: tls, secret: {secretName: keycloak-tls}}
+        - {name: conf, configMap: {name: keycloak-tls-conf}}
+      containers:
+        - name: nginx
+          image: ${NGINX_IMAGE:-nginx:1.27-alpine}
+          ports: [{containerPort: 8443}]
+          volumeMounts:
+            - {name: tls, mountPath: /tls, readOnly: true}
+            - {name: conf, mountPath: /etc/nginx/conf.d}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: keycloak-tls}
+spec: {selector: {app: keycloak-tls}, ports: [{port: 8443, targetPort: 8443}]}
+EOF
+command kubectl -n idp rollout status deploy/keycloak-tls --timeout=300s >/dev/null && pass "the TLS front is up" || { fail "the TLS front"; exit 1; }
+sed "s#url: http://keycloak.idp.svc:8080#url: https://keycloak-tls.idp.svc:8443#" "$W/values.yaml" > "$W/values-tls.yaml"
+helm upgrade il "$W/chart" -n $NS -f "$W/values-tls.yaml" --wait --timeout 5m > "$W/h-tls.log" 2>&1 && pass "the reader is pointed at the https address, without the bundle" || { fail "upgrade to the https address: $(tail -3 "$W/h-tls.log")"; exit 1; }
+batch 2
+sleep 40
+[ "$(missing)" -ge 1 ] && pass "COUNTER-CHECK: without the bundle the new sign-ins do not arrive ($(missing) missing)" || fail "COUNTER-CHECK: the sign-ins arrived without the bundle"
+kubectl -n $NS logs deploy/identity-lifecycle-events 2>&1 | grep -qiE "x509|certificate" && pass "COUNTER-CHECK: the reader's log says the certificate is not trusted" || fail "COUNTER-CHECK: no certificate error in the reader's log"
+helm upgrade il "$W/chart" -n $NS -f "$W/values-tls.yaml" --set identityProvider.caBundle.configMap=platform-ca --wait --timeout 5m > "$W/h-tls-ca.log" 2>&1 && pass "the reader is upgraded with identityProvider.caBundle" || { fail "upgrade with the bundle: $(tail -3 "$W/h-tls-ca.log")"; exit 1; }
+expect "$(kubectl -n $NS get deploy identity-lifecycle-events -o json | jq -r '[.spec.template.spec.containers[0].env[] | select(.name == "IDENTITY_LIFECYCLE_EVENTS_CA_FILE") | .value] | join("")')" "/etc/identity-lifecycle/keycloak-ca/ca.crt" "the reader is pointed at the mounted CA file"
+kubectl -n $NS rollout status deploy/identity-lifecycle-events --timeout=180s >/dev/null || fail "the reader is not Ready"
+read -r K R <<<"$(settle 120)"
+expect "$R" "$K" "WITH the bundle the reader catches up over https: distinct ids in the records ($R) equal Keycloak's ($K)"
+expect "$(missing)" "0" "WITH the bundle: no id of Keycloak is missing"
+expect "$(dups)" "0" "WITH the bundle: no id twice"
 
 echo
 if [ "$FAILS" -eq 0 ]; then echo "ALL PASS"; else echo "$FAILS FAILED"; diagnose; exit 1; fi

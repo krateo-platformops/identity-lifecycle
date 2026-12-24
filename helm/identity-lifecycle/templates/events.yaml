@@ -164,6 +164,11 @@ spec:
               value: {{ .maxAgeDays | quote }}
             - name: IDENTITY_LIFECYCLE_EVENTS_BEHIND_AFTER
               value: {{ .behindAfter | quote }}
+            {{- if include "identity-lifecycle.keycloakCA" $ }}
+            # The private CA, for the realms whose address is https and not insecure; another realm works as before.
+            - name: IDENTITY_LIFECYCLE_EVENTS_CA_FILE
+              value: /etc/identity-lifecycle/keycloak-ca/ca.crt
+            {{- end }}
             # The audit plane (OTEL_*): extraEnv. The pod's own fields are never extraEnv.
             - name: POD_NAMESPACE
               valueFrom:
@@ -204,6 +209,11 @@ spec:
               mountPath: /var/run/secrets/events-idp/{{ $i }}
               readOnly: true
             {{- end }}
+            {{- if include "identity-lifecycle.keycloakCA" $ }}
+            - name: keycloak-ca
+              mountPath: /etc/identity-lifecycle/keycloak-ca
+              readOnly: true
+            {{- end }}
       volumes:
         # The realms' client secrets, each mounted, read once at start; never passed in the environment.
         {{- range $i, $r := .realms }}
@@ -213,6 +223,14 @@ spec:
             items:
               - key: {{ $r.clientSecretRef.key | quote }}
                 path: client-secret
+        {{- end }}
+        {{- if include "identity-lifecycle.keycloakCA" $ }}
+        - name: keycloak-ca
+          configMap:
+            name: {{ include "identity-lifecycle.keycloakCA" $ | quote }}
+            items:
+              - key: {{ required "identityProvider.caBundle.key is required with caBundle.configMap" $.Values.identityProvider.caBundle.key | quote }}
+                path: ca.crt
         {{- end }}
 ---
 # The counters, on a Service of their own, and GET /status on the other port.

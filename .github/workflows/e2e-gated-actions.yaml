@@ -16,9 +16,6 @@ on:
       - .github/workflows/e2e-gated-actions.yaml
       - helm/identity-lifecycle/**
       - helm/identity-lifecycle-crds/**
-  push:
-    branches:
-      - main
 
 # A newer push to a pull request cancels the run of the commit before it. Everything else (main, a schedule, a manual run) has a group of
 # its own, so it never cancels another run and is never cancelled.

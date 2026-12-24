@@ -146,6 +146,10 @@ spec:
               value: {{ .keycloak.clientId | quote }}
             - name: IDENTITY_LIFECYCLE_GROUPS_IDP_CLIENT_SECRET_FILE
               value: /var/run/secrets/groups-idp/client-secret
+            {{- if include "identity-lifecycle.keycloakCA" $ }}
+            - name: IDENTITY_LIFECYCLE_GROUPS_IDP_CA_FILE
+              value: /etc/identity-lifecycle/keycloak-ca/ca.crt
+            {{- end }}
             - name: IDENTITY_LIFECYCLE_GROUPS_KOG_GROUP
               value: {{ $.Values.groupMemberships.kog.group | quote }}
             # The audit actor and the audit plane (OTEL_*): the pod's own fields, never extraEnv.
@@ -184,6 +188,11 @@ spec:
             - name: idp-client-secret
               mountPath: /var/run/secrets/groups-idp
               readOnly: true
+            {{- if include "identity-lifecycle.keycloakCA" $ }}
+            - name: keycloak-ca
+              mountPath: /etc/identity-lifecycle/keycloak-ca
+              readOnly: true
+            {{- end }}
       volumes:
         # The Keycloak client's secret, read once at start. Mounted, not passed in the environment.
         - name: idp-client-secret
@@ -192,6 +201,14 @@ spec:
             items:
               - key: {{ .keycloak.clientSecretRef.key | quote }}
                 path: client-secret
+        {{- if include "identity-lifecycle.keycloakCA" $ }}
+        - name: keycloak-ca
+          configMap:
+            name: {{ include "identity-lifecycle.keycloakCA" $ | quote }}
+            items:
+              - key: {{ required "identityProvider.caBundle.key is required with caBundle.configMap" $.Values.identityProvider.caBundle.key | quote }}
+                path: ca.crt
+        {{- end }}
 ---
 apiVersion: v1
 kind: Service

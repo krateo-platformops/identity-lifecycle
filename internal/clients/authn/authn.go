@@ -30,6 +30,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/cabundle"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/httpx"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
@@ -155,7 +156,7 @@ type Config struct {
 // A Client calls authn's username check.
 type Client struct {
 	cfg Config
-	ca  *caTransport
+	ca  *cabundle.Transport
 }
 
 // New returns a Client.
@@ -171,7 +172,7 @@ func New(cfg Config) *Client {
 		c.cfg.HTTP = &h
 	}
 	if cfg.CAFile != "" {
-		c.ca = newCATransport(cfg.CAFile)
+		c.ca = cabundle.New(cfg.CAFile, false) // authn's internal listener: exactly its CA, never the system roots
 		h := *c.cfg.HTTP
 		h.Transport = c.ca
 		c.cfg.HTTP = &h
@@ -228,7 +229,7 @@ func (c *Client) post(ctx context.Context, path string, body []byte) (answer, *E
 	if c.ca != nil {
 		// A missing or empty CA bundle is a misconfiguration, not authn being unavailable: say so
 		// before dialling, rather than as an opaque transport error.
-		if _, err := c.ca.current(); err != nil {
+		if _, err := c.ca.Current(); err != nil {
 			return a, &Error{Class: ClassMisconfigured, Cause: "CABundle"}
 		}
 	}

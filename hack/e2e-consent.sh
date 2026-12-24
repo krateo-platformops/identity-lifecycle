@@ -107,7 +107,7 @@ cexpect "$(jq -r '[.. | strings | select(test("^[0-9a-f]{64}$"))] | length' <<<"
 step "C3. refusals: 409 with a code, nothing filed"
 r() { local code; code=$(curl -s -o "$W/resp" -w '%{http_code}' -H 'Content-Type: application/json' -d "$1" "$IN"); echo "$code/$(code_of)"; }
 cexpect "$(r "$(cbody a1@$CE 2026-06/en)")" "409/ConsentTextChanged/processingConsentVersion" "a version no longer offered is refused: ConsentTextChanged"
-cexpect "$(jq -r '.error' "$W/resp")" "the consent text has changed, please read it again" "and the sentence is for people"
+cexpect "$(jq -r '.error' "$W/resp")" "the text has changed, please read it again" "and the sentence is for people"
 cexpect "$(r "$(cbody a2@$CE)")" "409/ConsentTextChanged/processingConsentVersion" "no version (an older form): ConsentTextChanged"
 cexpect "$(r "$(cbody a3@$CE 2026-12/de)")" "409/ConsentTextChanged/processingConsentVersion" "a language the version lacks: ConsentTextChanged"
 cexpect "$(r "$(cbody a4@$CE 2030-01/en)")" "409/ConsentTextChanged/processingConsentVersion" "an unknown version: ConsentTextChanged"

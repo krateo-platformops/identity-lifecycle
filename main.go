@@ -84,6 +84,7 @@ func main() {
 	minErrorRetryInterval := flag.Duration("min-error-retry-interval", env.Duration(fmt.Sprintf("%s_MIN_ERROR_RETRY_INTERVAL", envVarPrefix), 1*time.Second), "The minimum interval between retries when an error occurs. This should be less than max-error-retry-interval.")
 	agentRegistrationCleanup := flag.Bool("agent-registration-cleanup", env.Bool(fmt.Sprintf("%s_AGENT_REGISTRATION_CLEANUP", envVarPrefix), false), "Reconcile AgentRegistrationCleanups (its CRD must be installed).")
 	fgWarnAfter := flag.Duration("foreground-deletion-warn-after", env.Duration(fmt.Sprintf("%s_FOREGROUND_DELETION_WARN_AFTER", envVarPrefix), 10*time.Minute), "How long a RoleBinding or ClusterRoleBinding of a deactivated user may wait on its dependents (foreground deletion) before one Warning event names it.")
+	keycloakCAFile := flag.String("keycloak-ca-file", env.String(fmt.Sprintf("%s_KEYCLOAK_CA_FILE", envVarPrefix), ""), "A PEM bundle of a private CA, trusted in addition to the system roots for every https call to Keycloak (TLS for internal connections); an http:// or insecure address is not affected. Empty: the system roots only.")
 	timeout := flag.Duration("timeout", env.Duration(fmt.Sprintf("%s_TIMEOUT", envVarPrefix), 4*time.Minute), "The timeout for each reconcile.")
 
 	flag.Parse()
@@ -207,6 +208,11 @@ func main() {
 		auditEmitter = auditing.NewProviderEmitter(lp, actor, mp)
 		auditAcks, auditFlush = acks, lp.ForceFlush
 		log.Info("OTel audit plane enabled", "service", telemetry.ServiceName)
+	}
+
+	idp.SetDefaultCAFile(*keycloakCAFile)
+	if *keycloakCAFile != "" {
+		log.Info("Calls to Keycloak trust the CA bundle in addition to the system roots (the file is read again at every call)")
 	}
 
 	if err := controllers.Setup(mgr, option.SetupOptions{

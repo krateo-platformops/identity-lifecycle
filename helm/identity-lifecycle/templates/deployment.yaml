@@ -48,6 +48,12 @@ spec:
               value: {{ .Values.controller.leaderElection | quote }}
             - name: IDENTITY_LIFECYCLE_FOREGROUND_DELETION_WARN_AFTER
               value: {{ .Values.controller.foregroundDeletionWarnAfter | default "10m" | quote }}
+            {{- include "identity-lifecycle.keycloakCACheck" . }}
+            {{- if include "identity-lifecycle.keycloakCA" . }}
+            # TLS for internal connections: the CA for every call to Keycloak, mounted as a directory (never subPath), so a renewed one arrives without a restart.
+            - name: IDENTITY_LIFECYCLE_KEYCLOAK_CA_FILE
+              value: /etc/identity-lifecycle/keycloak-ca/ca.crt
+            {{- end }}
             {{- with include "identity-lifecycle.userLifecycleEnv" . }}
             {{- . | trim | nindent 12 }}
             {{- end }}
@@ -149,21 +155,39 @@ spec:
               containerPort: 8080
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
-          {{- if .Values.accessRequest.enabled }}
+          {{- if or .Values.accessRequest.enabled (include "identity-lifecycle.keycloakCA" .) }}
           volumeMounts:
+            {{- if .Values.accessRequest.enabled }}
             {{- include "identity-lifecycle.accessRequestMounts" .Values.accessRequest | nindent 12 }}
             {{- if include "identity-lifecycle.consentActive" . }}
             - name: consent
               mountPath: /etc/identity-lifecycle/consent
               readOnly: true
             {{- end }}
+            {{- end }}
+            {{- if include "identity-lifecycle.keycloakCA" . }}
+            - name: keycloak-ca
+              mountPath: /etc/identity-lifecycle/keycloak-ca
+              readOnly: true
+            {{- end }}
           {{- end }}
-      {{- if .Values.accessRequest.enabled }}
+      {{- if or .Values.accessRequest.enabled (include "identity-lifecycle.keycloakCA" .) }}
       volumes:
+        {{- if .Values.accessRequest.enabled }}
         {{- include "identity-lifecycle.accessRequestVolumes" .Values.accessRequest | nindent 8 }}
         {{- if include "identity-lifecycle.consentActive" . }}
         - name: consent
           configMap:
             name: {{ include "identity-lifecycle.name" . }}-consent
+        {{- end }}
+        {{- end }}
+        {{- if include "identity-lifecycle.keycloakCA" . }}
+        # The CA that signs Keycloak's certificate (a trust-manager Bundle's ConfigMap): public data.
+        - name: keycloak-ca
+          configMap:
+            name: {{ include "identity-lifecycle.keycloakCA" . | quote }}
+            items:
+              - key: {{ required "identityProvider.caBundle.key is required with caBundle.configMap" .Values.identityProvider.caBundle.key | quote }}
+                path: ca.crt
         {{- end }}
       {{- end }}

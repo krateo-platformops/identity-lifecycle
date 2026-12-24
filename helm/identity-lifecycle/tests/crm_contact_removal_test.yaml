@@ -77,6 +77,7 @@ tests:
       any: true
 - it: erase after a rejection only, one env var carries it
   set:
+    accessRequest.crm.hubspot.newsletterSubscriptionTypeId: 1234
     accessRequest.crm.hubspot.contactRemoval.afterRejection: erase
   asserts:
   - contains:
@@ -91,6 +92,7 @@ tests:
       any: true
 - it: keep after an approval, erase after a rejection
   set:
+    accessRequest.crm.hubspot.newsletterSubscriptionTypeId: 1234
     accessRequest.crm.hubspot.contactRemoval.afterRejection: erase
     accessRequest.crm.hubspot.contactRemoval.afterApproval: keep
   asserts:
@@ -99,6 +101,27 @@ tests:
       content:
         name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_CONTACT_REMOVAL_AFTER_REJECTION
         value: erase
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_CONTACT_REMOVAL_AFTER_APPROVAL
+        value: keep
+- it: erase after an approval with a subscription type id renders
+  set:
+    accessRequest.crm.hubspot.contactRemoval.afterApproval: erase
+    accessRequest.crm.hubspot.newsletterSubscriptionTypeId: 1234
+  asserts:
+  - contains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_CONTACT_REMOVAL_AFTER_APPROVAL
+        value: erase
+- it: archive and keep without a subscription type id render
+  set:
+    accessRequest.crm.hubspot.contactRemoval.afterRejection: archive
+    accessRequest.crm.hubspot.contactRemoval.afterApproval: keep
+    accessRequest.crm.hubspot.newsletterSubscriptionTypeId: 0
+  asserts:
   - contains:
       path: spec.template.spec.containers[0].env
       content:

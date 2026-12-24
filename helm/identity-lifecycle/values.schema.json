@@ -103,6 +103,15 @@
           "description": "BROAD: `get` on every Secret in each of these namespaces. Prefer secretRefs where the namespace holds other Secrets.",
           "items": { "type": "string", "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", "maxLength": 63 },
           "uniqueItems": true
+        },
+        "caBundle": {
+          "type": "object",
+          "description": "A private CA for every https call to Keycloak, trusted in addition to the system roots: the ConfigMap and the key that hold it. Empty configMap: system roots only.",
+          "additionalProperties": false,
+          "properties": {
+            "configMap": { "type": "string", "pattern": "^([a-z0-9]([-a-z0-9.]*[a-z0-9])?)?$", "maxLength": 253 },
+            "key": { "type": "string", "pattern": "^[-._a-zA-Z0-9]+$", "maxLength": 253 }
+          }
         }
       }
     },

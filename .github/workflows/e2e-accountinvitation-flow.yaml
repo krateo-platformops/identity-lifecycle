@@ -15,9 +15,8 @@ name: e2e-accountinvitation-flow
 #                  browser-totp and reservation as well; when its controller, its API or internal/provisioning change: failures as well
 #                  (that is where its rows can break); when the UserLifecycle controller or the Keycloak client changes: names as well;
 #                  when the chart changes: upgrade-off as well. The label e2e-full adds all of them, and runs them on a draft too.
-#   push to main   core
 #   every night    all arms (on the default branch)
-#   by hand        all arms, or the one named in the input "arm"
+#   by hand        all arms, or the one named in the input "arm" (also how the commit that gets the tag is tested: a push to main starts no end-to-end suite)
 #
 # TIMES, on the 4 CPUs of a standard runner: failures 79 minutes, upgrade-off 29, core 21, browser 15, browser-totp 15, reservation 19.
 # The timeouts below are about twice that.
@@ -72,18 +71,6 @@ on:
       - go.sum
       - helm/identity-lifecycle/**
       - helm/identity-lifecycle-crds/**
-  push:
-    branches:
-      - main
-    paths:
-      - hack/e2e-accountinvitation-flow.sh
-      - hack/e2e-proxy.py
-      - hack/e2e-browse.js
-      - .github/workflows/e2e-accountinvitation-flow.yaml
-      - internal/**
-      - apis/**
-      - helm/identity-lifecycle/**
-      - helm/identity-lifecycle-crds/**
   schedule:
     - cron: "23 2 * * *"
 
@@ -92,7 +79,7 @@ permissions:
 
 # One round per pull request: a newer push cancels the round before it. A label other than e2e-full does nothing, and must not cancel a round that is
 # running either: concurrency is decided before any job's "if", so such an event is put in a group of its own (its run id), where nothing runs and nothing
-# is cancelled. A push to main, the night and a run by hand get a group of their own as well: in a shared one, GitHub drops a waiting run when another arrives.
+# is cancelled. The night and a run by hand get a group of their own as well: in a shared one, GitHub drops a waiting run when another arrives.
 concurrency:
   group: e2e-accountinvitation-flow-${{ (github.event_name == 'pull_request' && (github.event.action != 'labeled' || github.event.label.name == 'e2e-full')) && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}

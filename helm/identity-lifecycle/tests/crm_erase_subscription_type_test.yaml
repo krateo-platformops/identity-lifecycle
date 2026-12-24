@@ -1,0 +1,85 @@
+# Erase after a decision needs accessRequest.crm.hubspot.newsletterSubscriptionTypeId: a contact is erased permanently only after its
+# subscription to that type has been checked. The refusal is made by templates/crm-validate.yaml, which renders nothing.
+suite: accessRequest crm.hubspot.contactRemoval needs the subscription type
+templates:
+- templates/crm-validate.yaml
+release:
+  name: il
+  namespace: krateo-system
+set:
+  groupMemberships:
+    kog:
+      configurationRef:
+        name: keycloak-admin
+        namespace: krateo-system
+  accessRequest:
+    enabled: true
+    authn:
+      usernameCheckCRDVerified: true
+    keycloak:
+      url: https://kc.example.com
+      realm: krateo
+      issuer: https://kc.example.com/realms/krateo
+      clientId: il
+      clientSecretRef:
+        name: kc
+        key: secret
+    confirmation:
+      linkBaseUrl: https://cmp.example.com/request-access/confirm
+    smtp:
+      mailbox: noreply@example.invalid
+      host: smtp.example.com
+      clientId: app
+      token:
+        url: https://idp.example.com/oauth2/token
+        scope: smtp.send
+    crm:
+      enabled: true
+      provider: hubspot
+      hubspot:
+        portalId: '123'
+        formGuid: form-1
+        formsUrl: https://forms.example.com
+        processingConsentText: I agree
+    retention:
+      afterDecision: 720h
+  extraEnv:
+  - name: OTEL_ENABLED
+    value: 'true'
+  - name: OTEL_EXPORTER_OTLP_ENDPOINT
+    value: http://otel:4318
+tests:
+- it: erase after a rejection without a subscription type id is refused
+  set:
+    accessRequest.crm.hubspot.contactRemoval.afterRejection: erase
+  asserts:
+  - failedTemplate:
+      errorPattern: afterRejection or accessRequest.crm.hubspot.contactRemoval.afterApproval is erase, but accessRequest.crm.hubspot.newsletterSubscriptionTypeId is 0
+- it: erase after an approval without a subscription type id is refused
+  set:
+    accessRequest.crm.hubspot.contactRemoval.afterApproval: erase
+  asserts:
+  - failedTemplate:
+      errorPattern: afterRejection or accessRequest.crm.hubspot.contactRemoval.afterApproval is erase, but accessRequest.crm.hubspot.newsletterSubscriptionTypeId is 0
+- it: erase after both decisions without a subscription type id is refused
+  set:
+    accessRequest.crm.hubspot.contactRemoval.afterRejection: erase
+    accessRequest.crm.hubspot.contactRemoval.afterApproval: erase
+  asserts:
+  - failedTemplate:
+      errorPattern: newsletterSubscriptionTypeId is 0
+- it: erase after an approval with a subscription type id is accepted
+  set:
+    accessRequest.crm.hubspot.contactRemoval.afterApproval: erase
+    accessRequest.crm.hubspot.newsletterSubscriptionTypeId: 1234
+  asserts:
+  - hasDocuments:
+      count: 0
+- it: archive and keep without a subscription type id are accepted
+  set:
+    accessRequest.crm.hubspot.contactRemoval.afterRejection: archive
+    accessRequest.crm.hubspot.contactRemoval.afterApproval: keep
+    accessRequest.crm.hubspot.newsletterSubscriptionTypeId: 0
+  asserts:
+  - hasDocuments:
+      count: 0

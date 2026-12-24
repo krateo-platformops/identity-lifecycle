@@ -9,11 +9,19 @@ The provider (required with accessRequest.crm.enabled) and the retention require
 controller's env is built and next to the retention gates, in deployment.yaml.
   - accessRequest.crm.hubspot.pageUri or pageName set: retired keys. Empty (the default, and what every earlier release's
     values.yaml carries) is accepted and ignored; a set value is refused, and the message does not repeat it.
+  - accessRequest.crm.hubspot.contactRemoval.afterRejection or .afterApproval "erase" with newsletterSubscriptionTypeId 0: a
+    contact is erased permanently only after its subscription to that one type has been checked, so the id is required.
+    "archive" and "keep" need no id.
 */ -}}
 {{- with .Values.accessRequest }}
 {{- $hs := ((.crm | default dict).hubspot | default dict) }}
 {{- if or $hs.pageUri $hs.pageName }}
 {{- fail "accessRequest.crm.hubspot.pageUri and accessRequest.crm.hubspot.pageName are no longer used: the copy's form submission carries no page context, because HubSpot creates no contact for a submission with a page address. Set both to an empty string (or remove them) before the update" }}
+{{- end }}
+{{- $removal := dict }}
+{{- if kindIs "map" $hs.contactRemoval }}{{- $removal = $hs.contactRemoval }}{{- end }}
+{{- if and (.crm | default dict).enabled (eq ((.crm | default dict).provider | default "") "hubspot") (not $hs.newsletterSubscriptionTypeId) (or (eq ($removal.afterRejection | default "") "erase") (eq ($removal.afterApproval | default "") "erase")) }}
+{{- fail "accessRequest.crm.hubspot.contactRemoval.afterRejection or accessRequest.crm.hubspot.contactRemoval.afterApproval is erase, but accessRequest.crm.hubspot.newsletterSubscriptionTypeId is 0: a contact is erased permanently only after its subscription to that newsletter type has been checked. Set newsletterSubscriptionTypeId to the id of that subscription type, or set the removal to archive" }}
 {{- end }}
 {{- if and (hasKey . "hubspot") (kindIs "map" .hubspot) .hubspot.enabled }}
 {{- fail "accessRequest.hubspot.enabled is true, but accessRequest.hubspot was renamed: the CRM copy is configured under accessRequest.crm. Move every key of accessRequest.hubspot to accessRequest.crm.hubspot (portalId, formGuid, formsUrl, apiUrl, processingConsentText, newsletterSubscriptionTypeId, newsletterConsentText, tokenSecretRef, externalSecret; pageUri and pageName are retired: leave them out or empty), and replace accessRequest.hubspot.enabled by accessRequest.crm.enabled with accessRequest.crm.provider: hubspot" }}

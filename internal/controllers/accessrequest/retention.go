@@ -465,8 +465,11 @@ func requestCause(cr *accessrequestv1alpha1.AccessRequest) audit.CauseRef {
 	}
 }
 
-// requestEvent is what the two retention records share: the request as the object they are
-// about. No name, email, company, reason or phone is written.
+// requestEvent is what the retention records share: the request as the object they are about,
+// by uid and by its name (derived from the email address), and the username the requester
+// chose as the affected user. No person's name, email address, company, reason or phone is
+// written. The records of the deletion and of the CRM cleanup then drop the request's name
+// (object and cause_ref carry the uid only).
 func requestEvent(cr *accessrequestv1alpha1.AccessRequest) audit.Event {
 	return audit.Event{
 		AffectedUser:          cr.Spec.Username,

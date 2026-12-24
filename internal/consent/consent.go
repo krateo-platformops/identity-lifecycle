@@ -44,7 +44,7 @@ const (
 
 // Messages is the sentence of each code, for people.
 var Messages = map[string]string{
-	CodeTextChanged: "the consent text has changed, please read it again",
+	CodeTextChanged: "the text has changed, please read it again",
 	CodeNotOffered:  "this consent is not offered",
 }
 
@@ -326,10 +326,10 @@ func (c *Catalog) RecordProcessing(id string, now time.Time) (*accessrequestv1al
 func (c *Catalog) Verify(purpose string, r accessrequestv1alpha1.ConsentRecord) (string, error) {
 	t, err := c.Lookup(purpose, r.Version)
 	if err != nil {
-		return "", fmt.Errorf("the %s consent text %s is not in the catalog", purpose, r.Version)
+		return "", fmt.Errorf("the %s text %s is not in the catalog", purpose, r.Version)
 	}
 	if Hash(t.Text) != r.SHA256 {
-		return "", fmt.Errorf("the %s consent text %s no longer has the fingerprint recorded with the request", purpose, r.Version)
+		return "", fmt.Errorf("the %s text %s no longer has the fingerprint recorded with the request", purpose, r.Version)
 	}
 	return t.Text, nil
 }
