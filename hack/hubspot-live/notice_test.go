@@ -117,23 +117,24 @@ func TestACellIsUsableOnlyWithoutAConsentAndWithoutASubscription(t *testing.T) {
 // submission carries a ticked communication, keeps the legitimate-interest text in the subscription's explanation when asked to,
 // and refuses a legalBasis it does not know.
 type standIn struct {
-	mu        sync.Mutex
-	contacts  map[string]map[string]string // email -> properties
-	subs      map[string]bool
-	explained map[string]string
-	v3Always  bool                        // the v3 status API says SUBSCRIBED for everybody
-	idNum     int64                       // when set, the subscription id is written as this JSON number
-	subPosts  map[string][]map[string]any // the SUBSCRIBED status calls received, by address
-	hideFor   time.Duration               // a contact is not found until this long after it was made
-	born      map[string]time.Time        // when each contact was made
-	noConsent bool                        // the stand-in never shows a consent to process
-	v3Status  int                         // when set, the v3 status API answers with this status
-	needBasis bool                        // a status update without a legal basis is refused
-	overwrite bool                        // a submission with a legitimate-interest part changes the basis of a contact that was there
-	keepText  bool                        // the stand-in keeps a legitimate-interest text in the explanation of the status
-	failBasis bool                        // the stand-in refuses to set a legal basis afterwards
-	ids       map[string]string           // object id -> email
-	idOf      map[string]string           // email -> object id
+	mu          sync.Mutex
+	contacts    map[string]map[string]string // email -> properties
+	subs        map[string]bool
+	explained   map[string]string
+	v3Always    bool                        // the v3 status API says SUBSCRIBED for everybody
+	idNum       int64                       // when set, the subscription id is written as this JSON number
+	subPosts    map[string][]map[string]any // the SUBSCRIBED status calls received, by address
+	dropContext bool                        // a submission that carries a page context is accepted and makes no contact
+	hideFor     time.Duration               // a contact is not found until this long after it was made
+	born        map[string]time.Time        // when each contact was made
+	noConsent   bool                        // the stand-in never shows a consent to process
+	v3Status    int                         // when set, the v3 status API answers with this status
+	needBasis   bool                        // a status update without a legal basis is refused
+	overwrite   bool                        // a submission with a legitimate-interest part changes the basis of a contact that was there
+	keepText    bool                        // the stand-in keeps a legitimate-interest text in the explanation of the status
+	failBasis   bool                        // the stand-in refuses to set a legal basis afterwards
+	ids         map[string]string           // object id -> email
+	idOf        map[string]string           // email -> object id
 }
 
 func (f *standIn) typeID() any {
@@ -193,8 +194,13 @@ func (f *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var in struct {
 			Fields []map[string]string `json:"fields"`
 			Legal  map[string]any      `json:"legalConsentOptions"`
+			Ctx    map[string]any      `json:"context"`
 		}
 		_ = json.Unmarshal(b, &in)
+		if f.dropContext && len(in.Ctx) > 0 {
+			write(200, map[string]string{"inlineMessage": "ok"}) // accepted, and no contact is ever made
+			return
+		}
 		email := ""
 		for _, x := range in.Fields {
 			if x["name"] == "email" {
@@ -696,32 +702,87 @@ func TestControlTwoIsOnlyInformationAndTheSubscriptionControlIsTheOneThatWorks(t
 	}
 }
 
-func TestTheBodyVariantsLeaveOutOnePartAtATime(t *testing.T) {
-	cl := hubspot.New(hubspot.Config{PageURI: "https://example.com/p", PageName: "n", ProcessingConsentText: "p", NewsletterSubscriptionTypeID: 5, NewsletterConsentText: "n"})
-	body, err := cl.SubmissionBody(hubspot.Submission{Email: "a@example.com", FirstName: "A", Company: "C", Country: "IT", UseCase: "u", ConsentProcessing: true, ConsentNewsletter: true}, time.Now())
-	if err != nil {
-		t.Fatal(err)
+func TestTheErrorsOfAStatusAnswerAreShownByShapeWithAddressesAndIdsHidden(t *testing.T) {
+	b := []byte(`{"status":"COMPLETE","numErrors":1,"errors":[{"category":"VALIDATION_ERROR","subCategory":"NOT_FOUND","status":"404","message":"No entry for a@example.com and subscription 12345678","context":{"emails":["a@example.com"],"ids":["1"]}}]}`)
+	got := describeStatusErrors(b)
+	for _, w := range []string{`category "VALIDATION_ERROR"`, "subCategory NOT_FOUND", "status 404", "context keys [emails,ids]", "<text>"} {
+		if !strings.Contains(got, w) {
+			t.Errorf("%q missing from %s", w, got)
+		}
 	}
-	for _, c := range []struct {
-		name string
-		got  []byte
-		must []string
-		not  []string
-	}{
-		{"context", bodyVariant(body, true, nil, false), []string{"company", "communications"}, []string{"pageUri"}},
-		{"fields", bodyVariant(body, false, []string{"company", "country"}, false), []string{"pageUri", "krateo_demo_use_case"}, []string{"\"company\"", "\"country\""}},
-		{"comms", bodyVariant(body, false, nil, true), []string{"consentToProcess"}, []string{"communications"}},
-	} {
-		for _, m := range c.must {
-			if !strings.Contains(string(c.got), m) {
-				t.Errorf("%s: %q must stay in %s", c.name, m, c.got)
-			}
+	if strings.Contains(got, "a@example.com") || strings.Contains(got, "12345678") {
+		t.Errorf("an address or an id is shown: %s", got)
+	}
+	if describeStatusErrors([]byte(`{"status":"COMPLETE","results":[]}`)) != "" {
+		t.Error("no errors, nothing shown")
+	}
+}
+
+func TestPropertyNamesGoIntoTheAddressLineInGroupsThatStayShort(t *testing.T) {
+	var names []string
+	for i := 0; i < 400; i++ {
+		names = append(names, "hs_some_long_property_name_"+itoa(i))
+	}
+	g := nameGroups(names, 1500)
+	total := 0
+	for _, x := range g {
+		if l := len(strings.Join(x, ",")); l > 1500 {
+			t.Errorf("a group of %d characters", l)
 		}
-		for _, m := range c.not {
-			if strings.Contains(string(c.got), m) {
-				t.Errorf("%s: %q must go from %s", c.name, m, c.got)
-			}
+		total += len(x)
+	}
+	if total != 400 || len(g) < 2 {
+		t.Fatalf("%d names in %d groups", total, len(g))
+	}
+}
+
+func TestTheBudgetStopsTheProgramAtFiftyAddresses(t *testing.T) {
+	s := noticeSuite(t, newStandIn())
+	defer func() {
+		if r := recover(); r != errBudget || len(s.emails) != addressBudget {
+			t.Fatalf("recovered %v after %d addresses", r, len(s.emails))
 		}
+	}()
+	for i := 0; i < addressBudget+1; i++ {
+		s.newEmail("x")
+	}
+	t.Fatal("the 51st address was made")
+}
+
+func TestSectionsDefaultToTheSmallRunAndIgnoreUnknownNames(t *testing.T) {
+	d := sectionsFromEnv("")
+	if !d["context"] || !d["removal"] || !d["rights"] || d["legal"] || d["notice"] {
+		t.Fatalf("%v", d)
+	}
+	o := sectionsFromEnv("notice, nonsense ,legal")
+	if len(o) != 2 || !o["notice"] || !o["legal"] {
+		t.Fatalf("%v", o)
+	}
+}
+
+func TestAContextThatKeepsTheContactAwayIsNamedByTheProbe(t *testing.T) {
+	copyPathWait, copyPathPoll = 5*time.Millisecond, time.Millisecond
+	copyPathLate, copyPathLatePoll = 50*time.Millisecond, 10*time.Millisecond
+	f := newStandIn()
+	f.dropContext = true
+	s := probeSuite(t, f)
+	s.scenarioContext(context.Background())()
+	var diff string
+	for _, r := range s.rep.rows {
+		if r.name == "difference" {
+			diff = r.text
+		}
+		if strings.HasPrefix(r.name, "the controller's copy path") && r.status == "FAIL" {
+			t.Errorf("the copy path without context must get its contact: %s", r.text)
+		}
+	}
+	for _, w := range []string{"pageUri only", "pageName only", "pageUri and pageName", "another reserved name"} {
+		if !strings.Contains(diff, w) {
+			t.Errorf("%q must be named as without contact: %s", w, diff)
+		}
+	}
+	if strings.Contains(diff, "no page context") {
+		t.Errorf("a body without context got its contact: %s", diff)
 	}
 }
 
@@ -766,14 +827,11 @@ func TestTheStatusNoticeProbeRunsWithBothKeysAndThePersonWhoUnsubscribed(t *test
 
 // The late search runs beside the other scenarios and shares the client: the probe is run with a contact that appears late, and under
 // -race its goroutine and the main one must not share a write.
-func TestTheCopyPathProbeWaitsForALateContactInTheBackgroundAndPrintsWhenItCame(t *testing.T) {
-	copyPathWait, copyPathPoll = 5*time.Millisecond, time.Millisecond
-	copyPathLate, copyPathLatePoll = 3*time.Second, 20*time.Millisecond
-	f := newStandIn()
-	f.hideFor = 300 * time.Millisecond
+// probeSuite is a suite whose provider talks to the stand-in.
+func probeSuite(t *testing.T, f *standIn) *suite {
 	s := noticeSuite(t, f)
 	s.cfg = hubspot.Config{PortalID: "1", FormGUID: "ge", FormsBaseURL: s.forms, APIBaseURL: s.apiBase, ProcessingConsentText: "I agree.",
-		NewsletterSubscriptionTypeID: 5, NewsletterConsentText: "Newsletter.", PageURI: "https://example.com/r", PageName: "r"}
+		NewsletterSubscriptionTypeID: 5, NewsletterConsentText: "Newsletter."}
 	s.gw = hubspot.New(s.cfg)
 	f2, err := os.CreateTemp(t.TempDir(), "tok")
 	if err != nil {
@@ -783,8 +841,17 @@ func TestTheCopyPathProbeWaitsForALateContactInTheBackgroundAndPrintsWhenItCame(
 	_ = f2.Close()
 	s.tokenFile = f2.Name()
 	s.provArchive = hubspot.NewProviderOn(s.gw, s.cfg, s.tokenFile)
-	finish := s.scenarioCopyPath(context.Background())
-	// meanwhile another scenario uses the same client
+	return s
+}
+
+// The late search runs beside the other scenarios and shares the client; under -race its goroutine and the main one must not share a write.
+func TestTheContactProbeWaitsForALateContactInTheBackgroundAndPrintsWhenItCame(t *testing.T) {
+	copyPathWait, copyPathPoll = 5*time.Millisecond, time.Millisecond
+	copyPathLate, copyPathLatePoll = 3*time.Second, 20*time.Millisecond
+	f := newStandIn()
+	f.hideFor = 300 * time.Millisecond
+	s := probeSuite(t, f)
+	finish := s.scenarioContext(context.Background())
 	for i := 0; i < 20; i++ {
 		_, _, _ = s.gw.Subscribed(context.Background(), s.ctrlTok, "x@example.com", s.typeID)
 		time.Sleep(10 * time.Millisecond)
@@ -793,7 +860,7 @@ func TestTheCopyPathProbeWaitsForALateContactInTheBackgroundAndPrintsWhenItCame(
 	var diff string
 	found := 0
 	for _, r := range s.rep.rows {
-		if r.section != "copy path" {
+		if r.section != "page context" {
 			continue
 		}
 		if r.status == "FAIL" {
@@ -806,7 +873,7 @@ func TestTheCopyPathProbeWaitsForALateContactInTheBackgroundAndPrintsWhenItCame(
 			found++
 		}
 	}
-	if found != 9 || !strings.Contains(diff, "every send got its contact") {
+	if found != 6 || !strings.Contains(diff, "every send got its contact") {
 		t.Fatalf("found %d, difference %q", found, diff)
 	}
 }

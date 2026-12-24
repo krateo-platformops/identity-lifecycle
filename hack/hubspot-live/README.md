@@ -105,12 +105,16 @@ September 2027. The paths used: the subscription status `/communication-preferen
 `/account-info/2026-09/details` (dated, so with an end date); `/crm/v3/objects/contacts/...` including `gdpr-delete` (legacy semantic
 versions, which HubSpot says are "still supported and available at their previous URLs", no end date found; dated equivalents exist,
 for instance `/crm/objects/2026-09/contacts/gdpr-delete`).
-9. "copy path": the controller's own copy (company, country, use case, page context, a ticked newsletter) is sent through the provider code
-   and the same body is sent raw, in both orders, and then with one part left out at a time (without the context, without company and
-   country, without the use-case field, with only address and names, without the newsletter answer). For each the answer and the status of
-   the contact search are printed, and which sends got no contact.
+9. "page context": the same body is sent with each part of the page context (`pageUri`, `pageName`) on its own, with both, and with a
+   `pageUri` of another reserved name, and the controller's own copy path is sent with no context. For each the answer and the contact
+   search (two minutes) are printed, and which sends got no contact. The controller's configuration for the run has no page context.
 10. "newsletter under a notice, by the status API": a form with no legal part, then the subscription set through the status API with the basis
    `CONSENT_WITH_NOTICE` and the newsletter text as the explanation, with the set-up key and with the product key (a refusal names the
    missing right). Afterwards: the controller's own check, `hs_legal_basis`, any consent shown by a contact property, the bases found. And a
    person who unsubscribed earlier: does the same call subscribe them again.
 11. every removal scenario runs on its own made-up contacts, whatever another one found.
+12. sections: `HUBSPOT_LIVE_SECTIONS` is a comma list of `context`, `removal`, `rights`, `legal`, `notice`; empty means the small run
+    (`context,removal,rights`, about 21 made-up addresses). Every address is counted and the program stops, the clean-up still running,
+    when the next one would be the 51st.
+13. the errors of a status answer (`errors[]`) are printed by shape (category, subCategory, status, the keys of the context, the message
+    with addresses and ids hidden) where the status answer is read raw; the controller's own check is not changed by it.

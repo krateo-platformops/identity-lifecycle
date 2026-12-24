@@ -80,7 +80,16 @@ type suite struct {
 	apiOK                           map[string]bool // subscription APIs that answered 200 at least once (in a control)
 }
 
+// addressBudget is the most made-up addresses one run may use: the program stops when the next one would be the 51st.
+const addressBudget = 50
+
+// errBudget is what the program panics with when the budget is used up; the recover in main reports it and the clean-up still runs.
+var errBudget = errors.New("the budget of made-up addresses is used up")
+
 func (s *suite) newEmail(label string) string {
+	if len(s.emails) >= addressBudget {
+		panic(errBudget)
+	}
 	s.seq++
 	e := fmt.Sprintf("krateo-live-%s-%s-%d@%s", s.run, label, s.seq, s.domain)
 	s.emails = append(s.emails, e)
@@ -212,8 +221,8 @@ func (s *suite) setup(ctx context.Context) error {
 	s.cfg = hubspot.Config{
 		PortalID: strconv.FormatInt(s.acc.PortalID, 10), FormGUID: s.formExplicit, FormsBaseURL: s.forms, APIBaseURL: s.apiBase,
 		ProcessingConsentText: "I agree to the processing of my data.", NewsletterSubscriptionTypeID: s.typeID,
-		NewsletterConsentText: "Newsletter.", PageURI: "https://example.com/request-access", PageName: "Request access",
-		AfterRejection: hubspot.RemovalArchive, AfterApproval: hubspot.RemovalArchive,
+		NewsletterConsentText: "Newsletter.", // no page context: HubSpot kept the contact of every submission that carried one away (run 4)
+		AfterRejection:        hubspot.RemovalArchive, AfterApproval: hubspot.RemovalArchive,
 	}
 	s.gw = hubspot.New(s.cfg)
 	s.provArchive = hubspot.NewProviderOn(s.gw, s.cfg, s.tokenFile)
@@ -637,7 +646,7 @@ func (s *suite) rawStatuses(ctx context.Context, email string) string {
 			mine = append(mine, str(r, "status")+"/"+str(r, "legalBasis"))
 		}
 	}
-	return fmt.Sprintf("HTTP 200, status %s, numErrors %d, %d entries in all, entries of the newsletter type: %v", d.Status, d.NumErrors, len(d.Results), mine)
+	return fmt.Sprintf("HTTP 200, status %s, numErrors %d, %d entries in all, entries of the newsletter type: %v%s", d.Status, d.NumErrors, len(d.Results), mine, describeStatusErrors(b))
 }
 
 // unsubscribe tries the dated endpoint and then the v3 one; it reports what each answered.

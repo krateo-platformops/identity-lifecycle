@@ -1,11 +1,10 @@
 package main
 
-// Two probes that settle what the matrix could not.
+// Two probes.
 //
-// scenarioCopyPath: the one submission that went through the controller's own copy path was accepted and no contact appeared, while every
-// raw submission of the matrix got its contact. The matrix sent only the address and two names; the controller's body also carries
-// company, country, a use-case field and a page context. The same body is sent raw and through the copy path, in both orders, and then
-// with one part left out at a time, and HubSpot's answer and the status of the contact search are printed for each.
+// scenarioContext: in run 4 every submission whose body carried the page context (pageUri, pageName) was accepted with 200 and made no
+// contact, within 15 minutes, while the same body without it made one in seconds. The same body is sent with each part of the context on
+// its own, with both, and with a pageUri of another reserved name, and the controller's own copy path is sent without any context.
 //
 // statusNotice: a person who ticked the newsletter under a NOTICE (no consent to process): the form is sent without any legal part and
 // the subscription is set through the status API with the basis CONSENT_WITH_NOTICE and the newsletter text as the explanation.
@@ -15,6 +14,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -23,46 +24,11 @@ import (
 )
 
 // How long the copy-path probe waits for each contact, and how often it asks.
-var copyPathWait, copyPathPoll = 120 * time.Second, 4 * time.Second
+var copyPathWait, copyPathPoll = 120 * time.Second, 4 * time.Second // two minutes are enough: a contact comes in seconds or not at all
 
 // A contact that has not appeared by then is waited for in the background, up to copyPathLate, with one search a minute whose HTTP status is
 // kept; the scenarios that follow go on meanwhile and the result is printed at the end.
-var copyPathLate, copyPathLatePoll = 15 * time.Minute, time.Minute
-
-// bodyVariant returns the body with some parts left out: the context, the named fields, the communications.
-func bodyVariant(body []byte, dropContext bool, dropFields []string, dropComms bool) []byte {
-	var m map[string]any
-	if json.Unmarshal(body, &m) != nil {
-		return body
-	}
-	if dropContext {
-		delete(m, "context")
-	}
-	if len(dropFields) > 0 {
-		var keep []any
-		drop := map[string]bool{}
-		for _, f := range dropFields {
-			drop[f] = true
-		}
-		fs, _ := m["fields"].([]any)
-		for _, f := range fs {
-			if fm, ok := f.(map[string]any); ok && drop[fmt.Sprint(fm["name"])] {
-				continue
-			}
-			keep = append(keep, f)
-		}
-		m["fields"] = keep
-	}
-	if dropComms {
-		if lc, ok := m["legalConsentOptions"].(map[string]any); ok {
-			if c, ok := lc["consent"].(map[string]any); ok {
-				delete(c, "communications")
-			}
-		}
-	}
-	out, _ := json.Marshal(m)
-	return out
-}
+var copyPathLate, copyPathLatePoll = 120 * time.Second, time.Minute
 
 type probeSend struct {
 	name, email, answer string
@@ -73,22 +39,22 @@ type probeSend struct {
 	lastErr             string
 }
 
-// scenarioCopyPath returns a function that waits for the late contacts, prints their rows and must be called once before the clean-up.
-func (s *suite) scenarioCopyPath(ctx context.Context) (finish func()) {
-	const sec = "copy path"
-	cl := hubspot.New(s.cfg)
-	full := func(email string) []byte {
-		b, _ := cl.SubmissionBody(hubspot.Submission{Email: email, FirstName: "Live", LastName: "cp", Company: "Example Co", Country: "IT",
+// scenarioContext returns a function that waits for the late contacts, prints their rows and must be called once before the clean-up.
+func (s *suite) scenarioContext(ctx context.Context) (finish func()) {
+	cl := hubspot.New(s.cfg) // the controller's own configuration: no page context
+	bodyWith := func(uri, name, email string) []byte {
+		c := s.cfg
+		c.PageURI, c.PageName = uri, name
+		b, _ := hubspot.New(c).SubmissionBody(hubspot.Submission{Email: email, FirstName: "Live", LastName: "cp", Company: "Example Co", Country: "IT",
 			UseCase: "live test", ConsentProcessing: true, ConsentNewsletter: true}, time.Now())
 		return b
 	}
 	var sends []*probeSend
 	start := time.Now()
-	raw := func(name string, mut func([]byte) []byte) {
+	raw := func(name, uri, pageName string) {
 		email := s.newEmail("cp")
 		var m map[string]any
-		b := mut(full(email))
-		_ = json.Unmarshal(b, &m)
+		_ = json.Unmarshal(bodyWith(uri, pageName, email), &m)
 		st, rb := s.rawSubmit(ctx, s.formExplicit, m)
 		sends = append(sends, &probeSend{name: name, email: email, answer: fmt.Sprintf("raw: status %d %s", st, errText(rb))})
 	}
@@ -101,18 +67,12 @@ func (s *suite) scenarioCopyPath(ctx context.Context) (finish func()) {
 		}
 		sends = append(sends, &probeSend{name: name, email: email, answer: ans, control: true})
 	}
-	same := func(b []byte) []byte { return b }
-	copyPath("order 1, first: the controller's copy path")
-	raw("order 1, then: the same body, raw", same)
-	raw("order 2, first: the same body, raw", same)
-	copyPath("order 2, then: the controller's copy path")
-	raw("the body without the page context", func(b []byte) []byte { return bodyVariant(b, true, nil, false) })
-	raw("the body without company and country", func(b []byte) []byte { return bodyVariant(b, false, []string{"company", "country"}, false) })
-	raw("the body without the use-case field", func(b []byte) []byte { return bodyVariant(b, false, []string{hubspot.PropertyUseCase}, false) })
-	raw("the body with only address and names, as the matrix sends", func(b []byte) []byte {
-		return bodyVariant(b, true, []string{"company", "country", hubspot.PropertyUseCase}, false)
-	})
-	raw("the body without the newsletter answer", func(b []byte) []byte { return bodyVariant(b, false, nil, true) })
+	copyPath("the controller's copy path, no page context")
+	raw("the same body, raw, no page context", "", "")
+	raw("page context: pageUri only", "https://example.com/request-access", "")
+	raw("page context: pageName only", "", "Request access")
+	raw("page context: pageUri and pageName", "https://example.com/request-access", "Request access")
+	raw("page context: pageUri of another reserved name", "https://portal.example.org/request-access", "")
 
 	// One round of searches after the other: every address is asked every few seconds until it is found or the time is up.
 	for {
@@ -177,7 +137,7 @@ func (s *suite) scenarioCopyPath(ctx context.Context) (finish func()) {
 }
 
 func (s *suite) copyPathRows(sends []*probeSend, lateLog []string) {
-	const sec = "copy path"
+	const sec = "page context"
 	var missing []string
 	for _, p := range sends {
 		res := fmt.Sprintf("NOT WITHIN %s; last search status %d%s", copyPathLate, p.lastStatus, noteIf(p.lastErr))
@@ -243,11 +203,15 @@ func (n *noticeRun) statusNotice(ctx context.Context) {
 		sub, _, err := s.gw.Subscribed(ctx, s.ctrlTok, email, s.typeID)
 		var found []string
 		if ct := s.waitContact(ctx, email, 5*time.Second); ct != nil {
-			props, st := s.contactPropsOf(ctx, s.admin, ct.ID, n.names...)
+			props, un0 := n.allProps(ctx, ct.ID)
+			read := "all properties read"
+			if len(un0) > 0 {
+				read = strings.Join(un0, "; ")
+			}
 			ents, un := s.statusEntries(ctx, email)
 			bs, unk := basesOf(ents)
 			propFound := consentFindings(props, nil)
-			found = append(found, fmt.Sprintf("hs_legal_basis %q (contact read: status %d)", props["hs_legal_basis"], st),
+			found = append(found, fmt.Sprintf("hs_legal_basis %q (%s)", props["hs_legal_basis"], read),
 				"consent shown by a contact property: "+listOrNone(propFound), "status bases found: "+listOrNone(bs))
 			if len(unk) > 0 {
 				found = append(found, "NOT IN OUR LIST: "+strings.Join(unk, ", "))
@@ -310,4 +274,40 @@ func listOrNone(l []string) string {
 		return "none"
 	}
 	return strings.Join(l, "; ")
+}
+
+var (
+	emailRe = regexp.MustCompile(`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+`)
+	idRe    = regexp.MustCompile(`\d{3,}`)
+)
+
+// describeStatusErrors prints the shape of the errors[] of a status answer: category, subCategory, status, the keys of the context, and the
+// message with addresses and ids replaced by <text>. Nothing else of the answer is shown.
+func describeStatusErrors(b []byte) string {
+	var d struct {
+		Errors []struct {
+			Category    string         `json:"category"`
+			SubCategory any            `json:"subCategory"`
+			Status      any            `json:"status"`
+			Message     string         `json:"message"`
+			Context     map[string]any `json:"context"`
+		} `json:"errors"`
+	}
+	if json.Unmarshal(b, &d) != nil || len(d.Errors) == 0 {
+		return ""
+	}
+	var out []string
+	for i, e := range d.Errors {
+		keys := make([]string, 0, len(e.Context))
+		for k := range e.Context {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		msg := idRe.ReplaceAllString(emailRe.ReplaceAllString(e.Message, "<text>"), "<text>")
+		if len(msg) > 300 {
+			msg = msg[:300]
+		}
+		out = append(out, fmt.Sprintf("error %d: category %q, subCategory %v, status %v, context keys [%s], message %q", i+1, e.Category, e.SubCategory, e.Status, strings.Join(keys, ","), msg))
+	}
+	return " | " + strings.Join(out, " | ")
 }

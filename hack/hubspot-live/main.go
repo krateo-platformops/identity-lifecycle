@@ -99,7 +99,11 @@ func run() int {
 		// Whatever happens, what was created is removed.
 		defer func() {
 			if r := recover(); r != nil {
-				s.rep.fail("program", "panic", "a scenario panicked; the clean-up still runs")
+				if r == errBudget {
+					s.rep.fail("program", "address budget", fmt.Sprintf("stopped: %d made-up addresses were used and no more are made; the clean-up still runs", addressBudget))
+				} else {
+					s.rep.fail("program", "panic", "a scenario panicked; the clean-up still runs")
+				}
 				code = 1
 			}
 			cctx, ccancel := context.WithTimeout(context.Background(), 10*time.Minute)
@@ -113,24 +117,36 @@ func run() int {
 			code = 1
 			return
 		}
-		// The controller's own copy path first, then the checks that depend on it. Each scenario makes its own contacts, so one that fails
-		// does not stop the others.
-		finishCopy := s.scenarioCopyPath(ctx)
-		if !s.scenarioSubscriber(ctx) {
-			s.rep.fail("program", "subscriber check", "the controller's check did not report a subscribed contact as subscribed (or its set-up failed): read the rows of its section; the other removal scenarios run on their own set-up")
+		// Each section makes its own contacts, so one that fails does not stop the others. The default is the small run.
+		on := sectionsFromEnv(os.Getenv("HUBSPOT_LIVE_SECTIONS"))
+		s.rep.info("program", "sections", sectionList(on))
+		finishCtx := func() {}
+		if on["context"] {
+			finishCtx = s.scenarioContext(ctx)
 		}
-		s.scenarioNoAnswer(ctx)
-		s.scenarioArchive(ctx)
-		s.scenarioErase(ctx)
-		s.scenarioHandArchived(ctx)
-		s.scenarioExisting(ctx)
-		s.scenarioDecisions(ctx)
-		s.scenarioComeBack(ctx)
-		s.scenarioLegalMatrix(ctx)
-		s.scenarioNotice(ctx)
-		s.scenarioBasisKept(ctx)
-		s.scenarioRights(ctx)
-		finishCopy() // the late contacts of the copy-path probe, waited for in the background up to 15 minutes
+		if on["removal"] {
+			if !s.scenarioSubscriber(ctx) {
+				s.rep.fail("program", "subscriber check", "the controller's check did not report a subscribed contact as subscribed (or its set-up failed): read the rows of its section; the other removal scenarios run on their own set-up")
+			}
+			s.scenarioNoAnswer(ctx)
+			s.scenarioArchive(ctx)
+			s.scenarioErase(ctx)
+			s.scenarioHandArchived(ctx)
+			s.scenarioExisting(ctx)
+			s.scenarioDecisions(ctx)
+			s.scenarioComeBack(ctx)
+		}
+		if on["legal"] {
+			s.scenarioLegalMatrix(ctx)
+		}
+		if on["notice"] {
+			s.scenarioNotice(ctx)
+			s.scenarioBasisKept(ctx)
+		}
+		if on["rights"] {
+			s.scenarioRights(ctx)
+		}
+		finishCtx() // the contacts the context cells still wait for
 		s.rep.info("program", "made-up addresses used", fmt.Sprintf("%d (every one is erased again by the clean-up)", len(s.emails)))
 	}()
 	s.reportOut()
@@ -179,4 +195,34 @@ func (s *suite) outcomeOf(ctx context.Context, p crm.Provider, email, label stri
 	now := time.Now()
 	_, err := p.RecordOutcome(ctx, crm.Request{Email: email, Username: "live-" + label}, crm.Outcome{Access: crm.AccessApproved, DecidedAt: &now})
 	return err
+}
+
+// allSections are the sections a run can have; the default is the small run.
+var allSections = []string{"context", "removal", "rights", "legal", "notice"}
+
+// sectionsFromEnv reads a comma list; empty means the small run (context, removal, rights). An unknown name is ignored.
+func sectionsFromEnv(v string) map[string]bool {
+	on := map[string]bool{}
+	if strings.TrimSpace(v) == "" {
+		v = "context,removal,rights"
+	}
+	for _, n := range strings.Split(v, ",") {
+		n = strings.TrimSpace(n)
+		for _, k := range allSections {
+			if n == k {
+				on[k] = true
+			}
+		}
+	}
+	return on
+}
+
+func sectionList(on map[string]bool) string {
+	var l []string
+	for _, k := range allSections {
+		if on[k] {
+			l = append(l, k)
+		}
+	}
+	return strings.Join(l, ", ") + " (HUBSPOT_LIVE_SECTIONS; every address made is counted, the limit is " + fmt.Sprint(addressBudget) + ")"
 }

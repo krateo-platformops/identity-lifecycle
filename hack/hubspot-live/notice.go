@@ -412,12 +412,8 @@ func (n *noticeRun) propertyNames(ctx context.Context) []string {
 // 200 is reported in unread: the properties it would have shown are unknown.
 func (n *noticeRun) allProps(ctx context.Context, id string) (out map[string]string, unread []string) {
 	out = map[string]string{}
-	for i := 0; i < len(n.names); i += 80 {
-		j := i + 80
-		if j > len(n.names) {
-			j = len(n.names)
-		}
-		props, st := n.s.contactPropsOf(ctx, n.s.admin, id, n.names[i:j]...)
+	for _, g := range nameGroups(n.names, 1500) {
+		props, st := n.s.contactPropsOf(ctx, n.s.admin, id, g...)
 		if st != 200 {
 			unread = append(unread, fmt.Sprintf("contact properties not read (status %d)", st))
 			continue
@@ -427,6 +423,26 @@ func (n *noticeRun) allProps(ctx context.Context, id string) (out map[string]str
 		}
 	}
 	return out, unread
+}
+
+// nameGroups splits property names into groups whose comma-joined length stays under max characters: the names go into the address line
+// and HubSpot answers 431 (request header fields too large) for a long one.
+func nameGroups(names []string, max int) [][]string {
+	var out [][]string
+	var cur []string
+	n := 0
+	for _, x := range names {
+		if len(cur) > 0 && n+len(x)+1 > max {
+			out = append(out, cur)
+			cur, n = nil, 0
+		}
+		cur = append(cur, x)
+		n += len(x) + 1
+	}
+	if len(cur) > 0 {
+		out = append(out, cur)
+	}
+	return out
 }
 
 // contactPropsOf is contactProps with the key of the caller.
