@@ -72,6 +72,16 @@ rules:
     {{- else }}
     verbs: ["get", "update"]
     {{- end }}
+  {{- if and (.retention).afterDecision (.crm).enabled }}
+  # The contacts a refused request's CRM cleanup keeps for the newsletter, one small object each (the contact id and the removal; no name,
+  # no address): written by the cleanup, read and deleted by the watcher, its status patched. No watch: the watcher lists once a minute.
+  - apiGroups: ["identity.krateo.io"]
+    resources: ["crmsubscribers"]
+    verbs: ["get", "list", "create", "delete"]
+  - apiGroups: ["identity.krateo.io"]
+    resources: ["crmsubscribers/status"]
+    verbs: ["get", "patch"]
+  {{- end }}
   # The confirmation: submissions carry the token's hash, the check budget and the failures
   # (status), and are deleted once filed or expired; confirmations (checks and submits) are
   # answered (status) and deleted after their TTL. A submitted, available username becomes

@@ -343,6 +343,9 @@ func (e *external) crmWrite(ctx context.Context, cr *accessrequestv1alpha1.Acces
 			o.ContactBeforeCopy = cr.Status.CRM.ContactBeforeCopy
 		}
 		w, err = e.crm.RecordOutcome(cctx, crmRequest(cr), o)
+		if err == nil && (access == crm.AccessApproved || access == crm.AccessActive) {
+			e.endWatchingOnApproval(cctx, cr)
+		}
 	default:
 		return false
 	}
@@ -466,6 +469,23 @@ func crmStepDone(step crmStep, access string, fresh *accessrequestv1alpha1.Acces
 // crmMargin is how long before the end of the retention window the reconciler stops writing to the copy: twice the provider's longest
 // write.
 func crmMargin(p crm.Provider) time.Duration { return 2 * p.WriteTimeout() }
+
+// endWatchingOnApproval ends the watching of the contact of an approved request: an earlier request of the same person was refused and left
+// the contact under watch for the newsletter, and an approved person's contact is kept. Best effort here (a failure is logged): the
+// look reads the access the outcome just wrote and ends the watching too, and the request's cleanup is the last net.
+func (e *external) endWatchingOnApproval(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest) {
+	keeper, ok := e.crm.(crm.SubscriberKeeper)
+	if !ok {
+		return
+	}
+	ended, err := endWatchingOfRequest(ctx, e.kube, e.reader, keeper, e.crm.Name(), cr.Namespace, crmRequest(cr))
+	switch {
+	case err != nil:
+		e.log.Info("Ending the watching of an approved person's contact failed; the next look and the cleanup end it", "error", err.Error())
+	case ended:
+		e.log.Info("The watching of an approved person's contact ended: an approved request is kept")
+	}
+}
 
 func backoff(failures int32) time.Duration {
 	d := crmBackoffBase

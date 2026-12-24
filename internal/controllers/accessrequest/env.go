@@ -98,6 +98,13 @@ func OptionsFromEnv() (*option.AccessRequestOptions, error) {
 		}
 		o.RetentionAfterDecision = d
 	}
+	if v := strings.TrimSpace(env.String(arEnv+"CRM_SUBSCRIBERS_LOOK_EVERY", "")); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d < MinSubscriberLookEvery {
+			return nil, fmt.Errorf("%sCRM_SUBSCRIBERS_LOOK_EVERY %q must be a Go duration of at least %s (for example 24h)", arEnv, v, MinSubscriberLookEvery)
+		}
+		o.SubscriberLookEvery = d
+	}
 	if o.RetentionAfterDecision < 0 {
 		return nil, fmt.Errorf("%sRETENTION_AFTER_DECISION must not be negative", arEnv)
 	}

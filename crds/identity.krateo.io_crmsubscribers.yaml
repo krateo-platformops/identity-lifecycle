@@ -1,0 +1,147 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.20.1
+    helm.sh/resource-policy: keep
+  name: crmsubscribers.identity.krateo.io
+spec:
+  group: identity.krateo.io
+  names:
+    categories:
+    - identity
+    - krateo
+    kind: CRMSubscriber
+    listKind: CRMSubscriberList
+    plural: crmsubscribers
+    singular: crmsubscriber
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.provider
+      name: PROVIDER
+      type: string
+    - jsonPath: .spec.removal
+      name: REMOVAL
+      type: string
+    - jsonPath: .status.nextLookAt
+      name: NEXT LOOK
+      type: date
+    - jsonPath: .status.failures
+      name: FAILURES
+      type: integer
+    - jsonPath: .metadata.creationTimestamp
+      name: AGE
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          A CRMSubscriber is a contact that the CRM keeps for the newsletter after a request was refused, because the person ticked it. The
+          controller reads the contact by its id once a day, and removes it as spec.removal says once the person has unsubscribed. Never on an
+          unclear answer, and never a contact that became more than ours. The object holds no name and no address.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              A CRMSubscriberSpec names a contact the CRM keeps for the newsletter after a request was refused: only its id and what to do with it
+              once its owner has unsubscribed. No name and no address are kept here: the address is read from the CRM by the id at each look.
+            properties:
+              contactId:
+                description: 'ContactID: the provider''s id of the contact.'
+                maxLength: 64
+                minLength: 1
+                type: string
+              keptAt:
+                description: 'KeptAt: when the request''s clean-up kept the contact
+                  for the newsletter.'
+                format: date-time
+                type: string
+              provider:
+                description: 'Provider: the CRM provider that holds the contact (for
+                  example hubspot).'
+                maxLength: 64
+                minLength: 1
+                type: string
+              removal:
+                description: 'Removal: what is done to the contact once the person
+                  has unsubscribed: archive (the CRM''s recycle bin) or erase (permanent).'
+                enum:
+                - archive
+                - erase
+                type: string
+            required:
+            - contactId
+            - keptAt
+            - provider
+            - removal
+            type: object
+          status:
+            description: A CRMSubscriberStatus is the progress of the watching.
+            properties:
+              doneAt:
+                description: 'DoneAt: when the result was reached.'
+                format: date-time
+                type: string
+              failures:
+                description: 'Failures: looks in a row that gave no clear answer or
+                  failed.'
+                format: int32
+                type: integer
+              intentAt:
+                description: 'IntentAt: when the audit record that announces the removal
+                  was accepted.'
+                format: date-time
+                type: string
+              lastLookAt:
+                description: 'LastLookAt: when the contact was last read.'
+                format: date-time
+                type: string
+              nextLookAt:
+                description: 'NextLookAt: when it is read next.'
+                format: date-time
+                type: string
+              requestId:
+                description: 'RequestID: the id the audit records of the removal share;
+                  set before the removal is announced.'
+                maxLength: 64
+                type: string
+              result:
+                description: 'Result: how the watching ended; the object is deleted
+                  once its record is accepted by the audit sink.'
+                enum:
+                - archived
+                - erased
+                - gone
+                - adopted
+                type: string
+              unclearSince:
+                description: 'UnclearSince: when the first of the looks in a row without
+                  a clear answer was made. Nothing is ever removed on an unclear answer.'
+                format: date-time
+                type: string
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

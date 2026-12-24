@@ -435,6 +435,12 @@ accessRequest:
   crm:
     enabled: false
     provider: ""   # hubspot; required when enabled
+    # People refused after ticking the newsletter stay subscribers: with contactRemoval archive or erase for the refusal, the CRM contact is kept
+    # for the newsletter, and the controller reads it once a day until the person unsubscribes, then removes it as the setting says (never on
+    # an unclear answer, never a contact that became more than ours). Needs retention (the cleanup is where it begins).
+    subscribers:
+      # How often one kept contact is read (a Go duration, at least 1h). Empty: 24h.
+      lookEvery: ""
     hubspot:
       portalId: ""
       formGuid: ""

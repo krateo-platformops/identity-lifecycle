@@ -122,7 +122,7 @@ func newRetHarness(t *testing.T, after time.Duration, sinkConfirms bool, objs ..
 		t.Fatal(err)
 	}
 	kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).
-		WithStatusSubresource(&accessrequestv1alpha1.AccessRequest{}).Build()
+		WithStatusSubresource(&accessrequestv1alpha1.AccessRequest{}, &accessrequestv1alpha1.CRMSubscriber{}).Build()
 	h := &retHarness{t: t, kube: kube, sink: &fakeSink{confirm: sinkConfirms}, rec: &recEvents{}, now: time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)}
 	c := newConnector(kube, kube, option.AccessRequestOptions{Namespace: testNamespace, RetentionAfterDecision: after},
 		logging.NewNopLogger(), h.rec, nil, nil)

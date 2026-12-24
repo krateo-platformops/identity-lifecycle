@@ -537,8 +537,9 @@ spec:
                     type: string
                   retentionResult:
                     description: |-
-                      RetentionResult: what the cleanup did: archived, erased, cleared, notfound, notfoundrecoverable (see the constant), or removedearlier (the contact was
-                      already gone when an interrupted cleanup was resumed: an earlier try of it presumably removed the contact).
+                      RetentionResult: what the cleanup did: archived, erased, cleared, notfound, notfoundrecoverable (see the constant), removedearlier (the contact was
+                      already gone when an interrupted cleanup was resumed: an earlier try of it presumably removed the contact), or keptsubscriber (the contact stays
+                      for the newsletter and is watched until its owner unsubscribes).
                     enum:
                     - archived
                     - erased
@@ -546,6 +547,7 @@ spec:
                     - notfound
                     - notfoundrecoverable
                     - removedearlier
+                    - keptsubscriber
                     type: string
                   syncedAt:
                     description: 'SyncedAt: when the CRM last accepted a write.'

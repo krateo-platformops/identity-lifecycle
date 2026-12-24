@@ -415,9 +415,10 @@ type CRMStatus struct {
 	// CRM copy is on): the request holds the only link to the contact.
 	RetentionDoneAt *metav1.Time `json:"retentionDoneAt,omitempty"`
 
-	// RetentionResult: what the cleanup did: archived, erased, cleared, notfound, notfoundrecoverable (see the constant), or removedearlier (the contact was
-	// already gone when an interrupted cleanup was resumed: an earlier try of it presumably removed the contact).
-	// +kubebuilder:validation:Enum=archived;erased;cleared;notfound;notfoundrecoverable;removedearlier
+	// RetentionResult: what the cleanup did: archived, erased, cleared, notfound, notfoundrecoverable (see the constant), removedearlier (the contact was
+	// already gone when an interrupted cleanup was resumed: an earlier try of it presumably removed the contact), or keptsubscriber (the contact stays
+	// for the newsletter and is watched until its owner unsubscribes).
+	// +kubebuilder:validation:Enum=archived;erased;cleared;notfound;notfoundrecoverable;removedearlier;keptsubscriber
 	RetentionResult string `json:"retentionResult,omitempty"`
 
 	// RetentionRecordedAt: when the audit sink accepted the record of the cleanup.
@@ -483,6 +484,10 @@ const (
 	CRMCleanupNotFoundRecoverable = "notfoundrecoverable"
 	// CRMCleanupRemovedEarlier: a resumed cleanup (an intent was accepted already) found the contact gone; presumably an earlier try removed it.
 	CRMCleanupRemovedEarlier = "removedearlier"
+	// CRMCleanupKeptSubscriber: the contact was kept only because it holds the newsletter subscription (its owner ticked it), the
+	// request's own standard fields were emptied where nobody had changed them since, and a CRMSubscriber object watches the contact until
+	// the person unsubscribes.
+	CRMCleanupKeptSubscriber = "keptsubscriber"
 )
 
 // ConflictStatus is the retry of a Conflict: the controller re-checks the

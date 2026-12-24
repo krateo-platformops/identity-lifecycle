@@ -257,6 +257,10 @@ type AccessRequestOptions struct {
 	// before it is deleted, once the decision's audit record is confirmed. Zero
 	// (the default) is off: nothing is deleted.
 	RetentionAfterDecision time.Duration
+
+	// SubscriberLookEvery is how often a contact kept for the newsletter after a refusal is read (a contact is watched until its owner
+	// unsubscribes); 0 is the default of a day.
+	SubscriberLookEvery time.Duration
 }
 
 // ConflictRetryOptions bound the re-checks of a Conflict: delays double from
