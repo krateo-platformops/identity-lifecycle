@@ -129,6 +129,16 @@ type ActionError struct{ Needed string }
 
 func (e *ActionError) Error() string { return "the CRM did not remove the contact: " + e.Needed }
 
+// A CopyError is a copy that the provider cannot make, or cannot finish, for a reason the person who runs the installation can act
+// on: Reason says it, names no person and no address, and goes into the request's condition as it is. Sent is false when nothing
+// reached the CRM (no write happened, so none is recorded) and true when the first write was made and a later one failed.
+type CopyError struct {
+	Reason string
+	Sent   bool
+}
+
+func (e *CopyError) Error() string { return e.Reason }
+
 // A Provider is a CRM the controller copies requests into.
 type Provider interface {
 	// Name is the provider's name, as `provider` is set in the values: "hubspot".

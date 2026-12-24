@@ -368,9 +368,6 @@ only when something receives it. The Go side repeats the checks at start.
 {{- if not (has $c.processing.kind (list "notice" "consent")) -}}
 {{- fail "accessRequest.consent.processing.kind is required with accessRequest.consent.enabled: \"notice\" (the person confirms having read the text) or \"consent\" (the person gives a consent). It decides what the first tick means and is stored with every record" -}}
 {{- end -}}
-{{- if and (eq $c.processing.kind "notice") ($ar.crm).enabled -}}
-{{- fail "accessRequest.crm.enabled cannot be combined with accessRequest.consent.processing.kind \"notice\" yet: what the copy to the CRM may say about a text that was only read has not been measured. Use kind \"consent\", or leave the CRM copy off" -}}
-{{- end -}}
 {{- range $purpose := list "processing" "newsletter" -}}
 {{- $p := index $c $purpose -}}
 {{- $names := dict -}}

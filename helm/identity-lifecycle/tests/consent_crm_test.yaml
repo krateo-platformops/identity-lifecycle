@@ -129,7 +129,7 @@ tests:
       - failedTemplate:
           errorPattern: 'newsletterConsentVersionProperty'
 
-  - it: refuses the CRM copy together with kind notice
+  - it: renders the CRM copy together with kind notice (what the copy says for a notice is decided in the controller)
     set:
       accessRequest.consent:
         enabled: true
@@ -142,5 +142,9 @@ tests:
                 - language: en
                   text: "EXAMPLE processing text"
     asserts:
-      - failedTemplate:
-          errorPattern: 'cannot be combined with accessRequest.consent.processing.kind "notice"'
+      - notFailedTemplate: {}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_PORTAL_ID
+            value: "123"

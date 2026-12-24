@@ -186,7 +186,7 @@ def hs_handle(h):
             for comm in body.get("legalConsentOptions", {}).get("consent", {}).get("communications", []):
                 if comm.get("value"):
                     c["subscribed"].add(comm["subscriptionTypeId"])
-            hs_calls.append({"t": now, "kind": "form", "email": email, "created": created, "fields": sorted(f), "username": f.get("username")})
+            hs_calls.append({"t": now, "kind": "form", "email": email, "created": created, "fields": sorted(f), "username": f.get("username"), "legal": body.get("legalConsentOptions")})
             return h.send(200, {"inlineMessage": "ok"})
         if p.startswith(("/crm/", "/communication-preferences/")):
             if h.headers.get("Authorization") != "Bearer " + HS_TOKEN:
@@ -875,6 +875,68 @@ expect "$(wait_count 60 uid_rec_has "$UID_DEL2" accessrequest.crm_cleanup "crm c
 expect "$(wait_count 60 uid_rec_phase "$UID_DEL2" accessrequest.retention_delete result)" 1 "hs-del (again): the retention deletion result record follows"
 expect "$(uid_rec_phase "$UID_DEL2" accessrequest.retention_delete intent)" 1 "hs-del (again): and one retention deletion intent record"
 expect "$(uid_rec_has "$UID_DEL2" accessrequest.crm_cleanup "at the request's deletion")" 0 "hs-del (again): no crm_cleanup record carries the deletion's texts (retention started the cleanup)"
+
+step "6e. a request whose first tick was a notice: its copy to HubSpot never claims a consent to process"
+# What the copy of a notice says is one function of the HubSpot provider (the form is chosen after the measurement in the HubSpot test
+# account); what holds for every form is checked here against the stand-in: no body carries consentToProcess true, and the notice text is
+# never sent as a consent text. The control is a request that records no kind (filed before the feature): its copy does claim consent.
+T_NOTICE="EXAMPLE notice text (e2e)"
+cat > "$W/notice-values.yaml" <<YAML
+accessRequest:
+  consent:
+    enabled: true
+    defaultLanguage: en
+    processing:
+      kind: notice
+      current: "2026-12"
+      versions:
+        - name: "2026-12"
+          texts:
+            - language: en
+              text: "$T_NOTICE"
+YAML
+kubectl -n "$KS" set env deploy/identity-lifecycle-controller IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_FORMS_URL- IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_API_URL- >/dev/null
+helm upgrade il "$W/identity-lifecycle" -n "$KS" -f "$W/il-values.yaml" -f "$W/notice-values.yaml" --wait --timeout 5m > "$W/il-up.log" 2>&1 \
+  && pass "helm upgrade with consent versions, kind notice, and the CRM copy on" || { fail "helm upgrade"; cat "$W/il-up.log"; diagnose; exit 1; }
+kubectl -n "$KS" set env deploy/identity-lifecycle-controller IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_FORMS_URL=http://stub.$KS.svc:8080 IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_API_URL=http://stub.$KS.svc:8080 >/dev/null
+kubectl -n "$KS" rollout status deploy/identity-lifecycle-controller --timeout=180s >/dev/null && pass "the controller talks to the HubSpot stand-in again" || { fail "controller rollout"; diagnose; exit 1; }
+NSHA=$(printf '%s' "$T_NOTICE" | sha256sum | cut -d' ' -f1)
+for i in $(seq 1 30); do
+  out=$(kubectl -n "$NS" create -f - 2>&1 <<MKEOF
+apiVersion: identity.krateo.io/v1alpha1
+kind: AccessRequest
+metadata: {name: hs-notice, namespace: $NS}
+spec:
+  firstName: Ex
+  lastName: Why
+  email: "hs-notice@e2e.example.invalid"
+  company: C
+  country: IT
+  username: hsnotice
+  useCase: u
+  consentProcessing: true
+  consentNewsletter: false
+  source: portal
+  decision: Pending
+  consent:
+    processing:
+      kind: notice
+      version: 2026-12/en
+      sha256: $NSHA
+      at: "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+MKEOF
+) && break
+  sleep 2
+done
+waitFor 60 phase_is hs-notice Pending || fail "hs-notice never reached Pending"
+waitFor 60 sh -c "[ -n \"\$(kubectl -n $NS get accessrequest hs-notice -o jsonpath='{.status.crm.copiedAt}')\" ]" \
+  && pass "hs-notice: status.crm.copiedAt is set (the copy of a notice was made)" || { fail "hs-notice: no copiedAt: $(ar hs-notice '{.status.conditions}')"; diagnose; }
+LEGAL=$(hs_state | jq -c --arg e "$(em hs-notice)" '[.calls[] | select(.email == $e and .kind == "form")][0].legal')
+echo "      measured: the legal part the stand-in received for the notice: $LEGAL"
+expect "$(jq '[.. | .consentToProcess? // empty | select(. == true)] | length' <<<"$LEGAL")" 0 "hs-notice: no body part claims consentToProcess true"
+expect "$(jq --arg t "$T_NOTICE" '[.consent.text? // empty | select(. == $t)] | length' <<<"$LEGAL")" 0 "hs-notice: the notice text is not sent as a consent text"
+# The control: the copy of a request that records no kind (a request filed before the feature) does claim the consent.
+expect "$(hs_state | jq -r --arg e "$(em hs-us-sub)" '[.calls[] | select(.email == $e and .kind == "form")][0].legal.consent.consentToProcess')" true "control: a request that records no kind is copied as a consent to process"
 
 step "7. the render refuses the CRM copy without its deletion, and renders the token ExternalSecret"
 # helm template reads no cluster, so the authn CRD gate (a lookup) is told the CRD is verified.

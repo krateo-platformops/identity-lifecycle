@@ -182,6 +182,8 @@ type Gateway interface {
 type Client struct {
 	cfg  Config
 	http *http.Client
+	// notice is how a copy of a notice is formed (activeNotice; the tests set the other form).
+	notice noticeForm
 }
 
 var _ Gateway = (*Client)(nil)
@@ -193,7 +195,7 @@ func New(cfg Config) *Client {
 	}
 	cfg.FormsBaseURL = strings.TrimSuffix(cfg.FormsBaseURL, "/")
 	cfg.APIBaseURL = strings.TrimSuffix(cfg.APIBaseURL, "/")
-	return &Client{cfg: cfg, http: &http.Client{Timeout: CallTimeout, CheckRedirect: httpx.NoRedirect}}
+	return &Client{cfg: cfg, http: &http.Client{Timeout: CallTimeout, CheckRedirect: httpx.NoRedirect}, notice: activeNotice}
 }
 
 // FormsAddress implements Gateway.
@@ -224,9 +226,20 @@ type submission struct {
 	SubmittedAt         string            `json:"submittedAt,omitempty"`
 	Fields              []field           `json:"fields"`
 	Context             map[string]string `json:"context,omitempty"`
-	LegalConsentOptions struct {
-		Consent consent `json:"consent"`
-	} `json:"legalConsentOptions"`
+	LegalConsentOptions *legalOptions     `json:"legalConsentOptions,omitempty"`
+}
+
+// legalOptions is the legal part of the body. A consent request carries only Consent; what a notice carries is decided in legal.go.
+type legalOptions struct {
+	Consent            *consent            `json:"consent,omitempty"`
+	LegitimateInterest *legitimateInterest `json:"legitimateInterest,omitempty"`
+}
+
+type legitimateInterest struct {
+	Value              bool   `json:"value"`
+	SubscriptionTypeID int64  `json:"subscriptionTypeId"`
+	LegalBasis         string `json:"legalBasis"`
+	Text               string `json:"text"`
 }
 
 // SubmissionBody is the Forms API v3 body for s (exported for the tests).
@@ -258,11 +271,11 @@ func (c *Client) SubmissionBody(s Submission, now time.Time) ([]byte, error) {
 	if len(ctx) > 0 {
 		b.Context = ctx
 	}
-	legal, err := c.legalConsent(s)
+	legal, err := c.legalPart(s)
 	if err != nil {
 		return nil, err
 	}
-	b.LegalConsentOptions.Consent = legal
+	b.LegalConsentOptions = legal
 	return json.Marshal(b)
 }
 

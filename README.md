@@ -957,8 +957,11 @@ the form, for each of the two ticks (the text shown and confirmed before the req
 - **What the first tick means (`processing.kind`).** Required, no default, when the feature is on: `notice` (the person confirms
   having read the text) or `consent` (the person gives a consent). The kind is stored with the record, so it stays clear later what the
   tick meant. The field `consentProcessing` keeps its name; its meaning follows the kind. The newsletter tick is always a consent.
-  The kind is not in the config answer. `crm.enabled` together with kind `notice` is refused by the render (what a CRM copy may say
-  for a text that was only read has not been measured), and the HubSpot provider refuses to copy such a request as a consent.
+  The kind is not in the config answer. With the CRM copy on, a request of kind `notice` is copied WITHOUT ever saying that the person
+  consented to the processing: no copy of it carries `consentToProcess: true`, and the notice text is never sent as a consent text.
+  How the copy says "the text was read" is one function of the HubSpot provider. A notice that cannot be copied (no notice text, or no
+  `newsletterSubscriptionTypeId` for the legal basis to hang on) is held: nothing is sent, and the request's CRM condition names the
+  missing setting; the request itself is not blocked.
 - **The sentence at the tick.** The text from `/config` is the sentence shown AT the tick, so that what is ticked is what is stored. A
   form built by somebody else shows exactly that sentence at the tick (no addresses in it: the form has its own link to the notice).
 

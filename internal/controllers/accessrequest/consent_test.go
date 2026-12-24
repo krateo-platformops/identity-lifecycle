@@ -2,11 +2,14 @@ package accessrequest
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm/hubspot"
 	"github.com/krateo-platformops/identity-lifecycle/internal/consent"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
 )
@@ -164,5 +167,60 @@ func TestNoticeURLIsNeverSentToTheCRM(t *testing.T) {
 		if strings.Contains(string(h.hs.Body(k)), "privacy-notice-marker") {
 			t.Fatalf("the notice address reached the CRM in %v: %s", k, h.hs.Body(k))
 		}
+	}
+}
+
+// A request whose first tick was a notice is copied without ever saying that the person consented to the processing, and the notice
+// text is never sent as a consent text; the control (kind consent) says it.
+func TestCopyOfANoticeNeverClaimsConsent(t *testing.T) {
+	cat := consentCatalog()
+	cat.Processing.Kind = consent.KindNotice
+	cr := newRequest("ada")
+	cr.Spec.Consent = consentRecord(cat, true)
+	if cr.Spec.Consent.Processing.Kind != consent.KindNotice {
+		t.Fatalf("the record does not carry the kind: %+v", cr.Spec.Consent.Processing)
+	}
+	h := newHarness(t, cr, nil, withCatalog(cat))
+	h.reconcile()
+	body := string(h.hs.Body(hsForm))
+	if h.hs.Calls(hsForm) != 1 || strings.Contains(body, `"consentToProcess":true`) || !strings.Contains(body, "EXAMPLE processing text") {
+		t.Fatalf("%d %s", h.hs.Calls(hsForm), body)
+	}
+	// The control: the same request with a consent says it.
+	cat2 := consentCatalog()
+	cr2 := newRequest("grace")
+	cr2.Spec.Consent = consentRecord(cat2, true)
+	h2 := newHarness(t, cr2, nil, withCatalog(cat2))
+	h2.reconcile()
+	if b := string(h2.hs.Body(hsForm)); !strings.Contains(b, `"consentToProcess":true`) {
+		t.Fatalf("the control does not claim consent: %s", b)
+	}
+}
+
+// A notice whose copy cannot be formed is not lost silently: nothing is sent, no write is recorded, and the condition says which
+// setting is missing.
+func TestCopyOfANoticeThatCannotBeFormedSaysWhy(t *testing.T) {
+	cat := consentCatalog()
+	cat.Processing.Kind = consent.KindNotice
+	cr := newRequest("ada")
+	cr.Spec.Consent = consentRecord(cat, false)
+	tok := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tok, []byte("TOKEN\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The same stand-in, but no newsletter subscription type is configured.
+	noType := func(o *option.AccessRequestOptions) {
+		o.CRM = hubspot.NewProvider(hubspot.Config{
+			PortalID: "146", FormGUID: "form-guid", FormsBaseURL: o.CRM.CopyAddress(), APIBaseURL: o.CRM.OutcomeAddress(),
+			ProcessingConsentText: "I agree to the processing of my data.",
+		}, tok)
+	}
+	h := newHarness(t, cr, nil, withCatalog(cat), noType)
+	h.reconcile()
+	got := h.get()
+	c := got.GetCondition(accessrequestv1alpha1.TypeCRMSynced)
+	if h.hs.Calls(hsForm) != 0 || got.Status.CRM == nil || got.Status.CRM.Failures == 0 || got.Status.CRM.CopiedAt != nil ||
+		!strings.Contains(c.Message, "newsletterSubscriptionTypeId") {
+		t.Fatalf("calls %d crm %+v cond %+v", h.hs.Calls(hsForm), got.Status.CRM, c)
 	}
 }

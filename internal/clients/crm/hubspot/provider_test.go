@@ -28,6 +28,8 @@ type fake struct {
 	// eraseStatus, when set, is what the permanent delete answers; vanishOnErase makes the contact unfindable once it was asked.
 	eraseStatus   int
 	vanishOnErase bool
+	// updateErr, when set, is what the contact update answers.
+	updateErr error
 }
 
 func (f *fake) rec(k string) {
@@ -66,6 +68,9 @@ func (f *fake) EraseContact(_ context.Context, _ string, id string) (Write, erro
 func (f *fake) UpdateContact(_ context.Context, _ string, ref ContactRef, p map[string]string) (Write, error) {
 	f.rec("update")
 	f.ref, f.updated = ref, p
+	if f.updateErr != nil {
+		return Write{Method: http.MethodPatch, Status: 404}, f.updateErr
+	}
 	return Write{Method: http.MethodPatch, Status: 200}, nil
 }
 func (f *fake) FormsAddress() string { return "https://forms.example.invalid" }

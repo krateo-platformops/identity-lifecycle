@@ -23,6 +23,8 @@ type Provider struct {
 	// recorded or written to a status.
 	tokenFile string
 	gw        Gateway
+	// notice is how a copy of a notice is formed (activeNotice; the tests set the other form).
+	notice noticeForm
 }
 
 var _ crm.Provider = (*Provider)(nil)
@@ -34,7 +36,7 @@ func NewProvider(cfg Config, tokenFile string) *Provider {
 
 // NewProviderOn returns the provider on a Gateway (the tests' fake).
 func NewProviderOn(gw Gateway, cfg Config, tokenFile string) *Provider {
-	return &Provider{cfg: cfg, tokenFile: tokenFile, gw: gw}
+	return &Provider{cfg: cfg, tokenFile: tokenFile, gw: gw, notice: activeNotice}
 }
 
 // FromEnv builds the provider from the controller's settings (IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_*)
@@ -100,13 +102,33 @@ func (p *Provider) CleanupAddress() string { return p.gw.APIAddress() }
 // CopyRequest implements crm.Provider: the Forms API submission, from which HubSpot creates or
 // updates the contact.
 func (p *Provider) CopyRequest(ctx context.Context, r crm.Request) (crm.Write, error) {
-	return p.gw.SubmitForm(ctx, Submission{
+	sub := Submission{
 		Email: r.Email, FirstName: r.FirstName, LastName: r.LastName, Company: r.Company,
 		Country: r.Country, Phone: r.Phone, Username: r.Username, UseCase: r.UseCase,
 		ConsentProcessing: r.ConsentProcessing, ConsentNewsletter: r.ConsentNewsletter,
 		ProcessingConsentText: r.ProcessingConsentText, NewsletterConsentText: r.NewsletterConsentText,
 		ProcessingKind: r.ProcessingKind,
-	})
+	}
+	w, err := p.gw.SubmitForm(ctx, sub)
+	if err != nil || sub.ProcessingKind != ProcessingNotice || p.notice.after == nil {
+		return w, err
+	}
+	// A notice whose form does not carry its legal basis: the basis is set on the contact now that the form was accepted. The contact
+	// may not be there yet (HubSpot makes it a moment after the form): then the copy is retried, the form is accepted again and the
+	// basis tried again, and the condition says so.
+	props := p.notice.after(sub)
+	if len(props) == 0 {
+		return w, nil
+	}
+	tok, terr := p.token()
+	if terr != nil {
+		return w, &crm.CopyError{Reason: "the notice was copied but the legal basis cannot be set on the contact: the private-app token is unreadable; the copy is retried", Sent: true}
+	}
+	uw, uerr := p.gw.UpdateContact(ctx, tok, ContactRef{Email: r.Email}, props)
+	if uerr != nil {
+		return uw, &crm.CopyError{Reason: "the notice was copied but its legal basis is not set on the contact yet (the contact may not exist yet); the copy is retried", Sent: true}
+	}
+	return uw, nil
 }
 
 // ContactBeforeCopy implements crm.Provider: a live contact for the address, found by the address (a contact in the recycle bin

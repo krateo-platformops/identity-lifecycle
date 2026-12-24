@@ -475,8 +475,8 @@ accessRequest:
   # It is stored with every record. Wording elsewhere stays neutral ("text shown and confirmed"):
   # the field consentProcessing keeps its name, its meaning follows the kind. The text served on
   # /config is the sentence AT the tick, so that what is ticked is what is stored; a form built by
-  # somebody else shows exactly that sentence at the tick. crm.enabled together with kind
-  # "notice" is refused by the render until what a CRM copy may say for a notice is measured.
+  # somebody else shows exactly that sentence at the tick. With the CRM copy on, a request of kind
+  # "notice" is never copied as a consent to process: the copy says it was a text that was read (see the README).
   # In YAML write a text as a block with |- : "|" adds a line break at the end, and the render
   # refuses a text that begins or ends with white space (it would change the fingerprint).
   # Until the first real request a text may still be corrected under the same name; after that

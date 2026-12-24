@@ -2,7 +2,7 @@
 
 ## Next release
 
-- AccessRequest: consent texts (new required setting `processing.kind`: `notice` or `consent`, stored with the record; the render refuses `crm.enabled` with `notice`) with versions (`accessRequest.consent`, off by default; the render with it off is unchanged). A request
+- AccessRequest: consent texts (new required setting `processing.kind`: `notice` or `consent`, stored with the record; with the CRM copy on, a `notice` is copied without ever claiming consent to process) with versions (`accessRequest.consent`, off by default; the render with it off is unchanged). A request
   records, unchangeably, the version id, the SHA-256 and the time of the text each consent was given to (`spec.consent`, on the submission
   and the request; the request's immutability rule covers it). The texts live in the values, in several languages, old versions are kept; the
   form reads the offered ones from `GET .../config` and names the one it showed; a version that is not offered, or a newsletter consent that
