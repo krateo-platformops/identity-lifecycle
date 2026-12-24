@@ -1932,15 +1932,26 @@ func TestTheSecondLookCountsFromTheMarkAfterARestart(t *testing.T) {
 // When the namespaces cannot be listed, what is still there is in status.left of the same pass, not what an earlier pass left.
 func TestMarkListRefusedStillSaysWhatIsLeft(t *testing.T) {
 	x := newEndFx(t, fullEnd())
-	before := x.bindingsOfPerson(t)
-	if before == 0 {
-		t.Fatal("the person has no bindings")
-	}
 	x.failList = true
-	x.passes(t, 2)
+	x.pass(t) // the runtime adds its finalizer first
+	x.calls = nil
+	x.pass(t)
+	deleted := 0
+	for _, c := range x.calls {
+		if strings.HasPrefix(c, "delete") {
+			deleted++
+		}
+	}
+	if deleted == 0 {
+		t.Fatalf("calls %v: nothing was deleted although the list of namespaces was refused", x.calls)
+	}
 	cr, _ := x.get(t)
-	if cr.Status.LeftTotal == nil || *cr.Status.LeftTotal != before {
-		t.Fatalf("leftTotal = %v, want %d", cr.Status.LeftTotal, before)
+	if cr.Status.LeftTotal == nil || *cr.Status.LeftTotal != deleted {
+		got := -1
+		if cr.Status.LeftTotal != nil {
+			got = *cr.Status.LeftTotal
+		}
+		t.Fatalf("leftTotal = %d, want %d (what the pass found and deleted)", got, deleted)
 	}
 }
 
