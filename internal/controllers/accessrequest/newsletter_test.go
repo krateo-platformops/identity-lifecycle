@@ -389,3 +389,27 @@ func TestTheNewsletterAndTheOutcomeUpdateFailingTogether(t *testing.T) {
 		})
 	}
 }
+
+// PRESENT RULE, not a decision for ever: the step does not look at the decision. A person rejected before the step ran (its 60 seconds, or
+// a missing right for days) is still subscribed by it, and a contact that is subscribed is kept by the cleanup instead of removed. This test
+// pins down what the code does today, so that a change of the rule is made on purpose and changes this test with it.
+func TestPresentRuleARejectedPersonIsStillSubscribedByTheStepThatHadNotRun(t *testing.T) {
+	h := noticeHarness(t, true)
+	h.decide(accessrequestv1alpha1.DecisionRejected, true)
+	h.reconcile() // the outcome update (rejected); the step is not due yet
+	if h.hs.Calls(hsSubscribe) != 0 {
+		t.Fatalf("precondition: the step ran before its time: %d writes", h.hs.Calls(hsSubscribe))
+	}
+	if got := h.get().Status.CRM.Access; got != accessrequestv1alpha1.CRMAccessRejected {
+		t.Fatalf("precondition: the outcome of a rejection is stored, got %q", got)
+	}
+	h.advance(copySettle + time.Second)
+	h.reconcile()
+	st := h.get().Status.CRM
+	if h.hs.Calls(hsStatus) != 1 || h.hs.Calls(hsSubscribe) != 1 || st.NewsletterResult != accessrequestv1alpha1.CRMNewsletterSet {
+		t.Fatalf("present rule: the rejected person is subscribed after the rejection: %d reads, %d writes, status %+v", h.hs.Calls(hsStatus), h.hs.Calls(hsSubscribe), st)
+	}
+	if got := h.hs.SubStatus(); got != "SUBSCRIBED" {
+		t.Fatalf("the CRM holds %q for the person", got)
+	}
+}
