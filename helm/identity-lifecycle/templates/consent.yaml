@@ -1,0 +1,14 @@
+{{- if include "identity-lifecycle.consentActive" . }}
+# The consent texts and their versions (accessRequest.consent), read by the intake and the controller.
+# Public text, no secret. A text is never edited: a new text is a new version in the values.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "identity-lifecycle.name" . }}-consent
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" . | nindent 4 }}
+data:
+  catalog.json: |
+    {{- include "identity-lifecycle.consentCatalog" . | nindent 4 }}
+{{- end }}

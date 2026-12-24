@@ -808,9 +808,26 @@ expect "$(sar delete widgets.templates.krateo.io tabs e2e-admin admins)" no "a d
 [ "$FAILS" = "$F0" ] || { echo "      last review reason: $(cat "$W/sar.reason")"; kubectl -n $NS get role,rolebinding identity-lifecycle-deciders -o yaml | grep -v "^  \(uid\|resourceVersion\|creationTimestamp\)" | sed 's/^/      /'; }
 fi
 
+# CONSENT_FORM_HOLD=<empty directory>: keep this installation for the form's run (hack/consent-form/README.md).
+# At the end of the run by default; CONSENT_FORM_HOLD_AT=start holds right after the installation. When that hold ends
+# the run goes on with all its rows (the installation is first put back to the values it was installed with, consent
+# OFF), or ends there with CONSENT_FORM_HOLD_EXIT=1.
+hold_for_form() {
+  mkdir -p "$CONSENT_FORM_HOLD" && cp -R "$W/identity-lifecycle" "$W/values.yaml" "$W/helm" "$CONSENT_FORM_HOLD/"
+  echo "HELD  the installation is kept for the form run: export CONSENT_FORM_DIR=$CONSENT_FORM_HOLD and use hack/consent-form/switch.sh 1|2|3; the intake is at http://localhost:18090; touch $CONSENT_FORM_HOLD/stop to end"
+  while [ ! -e "$CONSENT_FORM_HOLD/stop" ]; do sleep 5; done
+  [ "${CONSENT_FORM_HOLD_AT:-}" = start ] && [ -z "${CONSENT_FORM_HOLD_EXIT:-}" ] || return 0
+  # Back to the installation the rows expect (consent off), then on with them.
+  helm upgrade il "$W/identity-lifecycle" -n krateo-system -f "$W/values.yaml" --wait --timeout 5m > "$W/hold-back.log" 2>&1 \
+    && pass "the held installation is back to its install values" || { fail "helm upgrade back from the form run"; cat "$W/hold-back.log"; exit 1; }
+  for d in identity-lifecycle-controller identity-lifecycle-intake; do kubectl -n krateo-system rollout status "deploy/$d" --timeout=180s >/dev/null 2>&1; done
+  waitFor 60 curl -sf -o /dev/null http://localhost:18090/healthz || { fail "the intake does not answer after the form run"; exit 1; }
+  kubectl -n "$NS" delete accessrequestsubmission --all --wait=false >/dev/null 2>&1 || true
+}
 pf krateo-system svc/identity-lifecycle-intake 18090 80
 IN=http://localhost:18090/request-access/api/v1/requests
 waitFor 30 curl -sf -o /dev/null http://localhost:18090/healthz || { fail "intake port-forward"; exit 1; }
+[ -z "${CONSENT_FORM_HOLD:-}" ] || [ "${CONSENT_FORM_HOLD_AT:-}" != start ] || { hold_for_form; [ -z "${CONSENT_FORM_HOLD_EXIT:-}" ] || exit 0; }
 CTRL_POD=$(kubectl -n krateo-system get pod -l app.kubernetes.io/name=identity-lifecycle -o jsonpath='{.items[0].metadata.name}')
 pf krateo-system "pod/$CTRL_POD" 18081 8080
 body() { # body <email> [website]: the form, which carries no username
@@ -1027,6 +1044,9 @@ expect "$(gmj '{.spec.username}/{.spec.group}/{.spec.identityProvider.realm}')" 
 expect "$(gmj '{.metadata.ownerReferences}')" "" "the GroupMembership has no ownerReference (the request owns nothing its deletion removes)"
 expect "$(gmj '{.metadata.labels.identity\.krateo\.io/user}/{.metadata.annotations.identity\.krateo\.io/username}/{.metadata.annotations.access\.krateo\.io/access-request}')" \
   "e2eada/e2eada/$R" "labelled for the leaver (user label and username annotation) and naming the request"
+R_UID=$(ar "$R" '{.metadata.uid}')
+[ -n "$R_UID" ] && pass "control: the request has a UID ($R_UID)" || fail "the request's UID could not be read"
+expect "$(gmj '{.metadata.annotations.access\.krateo\.io/access-request-uid}')" "$R_UID" "and its UID"
 expect "$(gmj '{.status.phase}/{.status.member}')" "Member/true" "the GroupMembership reports Member (read from Keycloak by the KOG)"
 expect "$(ar "$R" '{.status.group}')" "/tenants" "status.group is the path"
 expect "$(kubectl -n $NS get keycloakusergroupmemberships.keycloak.ogen.krateo.io "$GMN" -o jsonpath='{.spec.group}/{.status.member}' 2>/dev/null)" "/tenants/true" "the KOG object of keycloak-config-kog exists for it and reports the member"
@@ -1554,6 +1574,25 @@ expect "$(kubectl -n krateo-system logs "$CTRL_POD" 2>/dev/null | grep -i forbid
 expect "$(kubectl -n krateo-system logs deploy/identity-lifecycle-intake 2>/dev/null | grep -ci forbidden)" 0 "no Forbidden in the intake log"
 expect "$(kubectl -n krateo-system logs "$CTRL_POD" 2>/dev/null | grep -ci 'denied the request')" 0 "no admission denial of the controller's writes"
 
+# wait_leader <seconds> <what>: after a rollout the new controller pod is Ready before it leads: the old pod does not release the leader
+# lease (it expires, 15 s after the last renewal), and no ticket, request or membership is answered by a pod that does not hold it. A step
+# that needs the controller waits here, bounded, for the lease's holder to be a Ready pod of the deployment (a Ready pod that is not
+# deleting), and says how long it took.
+wait_leader() {
+  local t=$1 what=$2 n=0 pods holder
+  while [ "$n" -lt "$t" ]; do
+    pods=$(kubectl -n krateo-system get pods -o json 2>/dev/null | jq -r '.items[] | select(.metadata.name | startswith("identity-lifecycle-controller-"))
+      | select(.metadata.deletionTimestamp == null) | select(any(.status.conditions[]?; .type == "Ready" and .status == "True")) | .metadata.name')
+    holder=$(kubectl -n krateo-system get lease leader-election-identity-lifecycle-controller -o jsonpath='{.spec.holderIdentity}' 2>/dev/null)
+    for p in $pods; do
+      case "$holder" in "${p}_"*) pass "$what: the new controller pod holds the leader lease (after $n s)"; return 0;; esac
+    done
+    sleep 1; n=$((n+1))
+  done
+  fail "$what: no Ready controller pod holds the leader lease after $t s (holder '$holder', pods: $(echo $pods))"
+  return 1
+}
+
 step "14a. the request wakes when its membership turns Member: the watch, not the poll"
 # The poll interval is raised to 10m for this arm only, so that a prompt email can only be the watch on the
 # GroupMembership (it has no ownerReference to the request): the membership turning Member must wake the request.
@@ -1563,6 +1602,7 @@ IL_ENV=IDENTITY_LIFECYCLE_POLL_INTERVAL; HS_ENV=IDENTITY_LIFECYCLE_AR_CRM_ENABLE
 kubectl -n krateo-system set env deploy/identity-lifecycle-controller $IL_ENV=10m $HS_ENV=false >/dev/null
 kubectl -n krateo-system rollout status deploy/identity-lifecycle-controller --timeout=180s >/dev/null 2>&1 \
   && pass "the controller runs with a 10m poll interval and no HubSpot for this arm" || fail "rollout with the 10m poll"
+wait_leader 90 "the 10m poll"
 expect "$(kubectl -n krateo-system get deploy identity-lifecycle-controller -o jsonpath="{.spec.template.spec.containers[0].env[?(@.name==\"$IL_ENV\")].value}")" 10m "the poll interval is 10m"
 E_WM=watchjoin@e2e.example.invalid; R_WM=$(arname $E_WM)
 file $E_WM e2ewatchjoin
@@ -1580,6 +1620,7 @@ expect "$(kcmails $E_WM)" 1 "one set-password email"
 kubectl -n krateo-system set env deploy/identity-lifecycle-controller $IL_ENV=15s $HS_ENV=true >/dev/null
 kubectl -n krateo-system rollout status deploy/identity-lifecycle-controller --timeout=180s >/dev/null 2>&1 \
   && pass "the poll interval (15s) and HubSpot are restored" || fail "rollout restoring the poll interval"
+wait_leader 90 "the restored poll"
 
 step "14b. a leaver: Deprovisioned only after the objects a RoleBinding owns are gone (foreground deletion)"
 # What an adapter does to make namespaced objects deletable on deprovision without granting the
@@ -2061,6 +2102,8 @@ testmap "$NS0" '.delegation.subjectTokens = []'
 refuse_as "$NS0" "403/DelegationNotAllowed" "a mapping with an empty subjectTokens list refuses every subject token (403 DelegationNotAllowed)"
 # Chaining: the token /delegate itself issued (it carries act) offered back as the subject. Whatever the
 # cause, it must be refused with no token: the bridge's maxDepth is 1. The cause is recorded, not assumed.
+# NOT pinned yet: this block runs only with BRIDGE_RENDERED (see the head of this file), so the usual runs do not print the
+# cause that comes back; pin it here (per arm if it differs) from the first run that prints it, never from a guess.
 DTOK=$(cat "$W/delegated-token"); rm -f "$W/delegated-token"
 expect "$(printf %s "$DTOK" | jwt_claims | jq -r '.act.sub')" "$BRIDGE" "precondition: the re-offered token is the delegated one (act.sub $BRIDGE)"
 delegate "$DTOK" "$ISSUED_AUD"
@@ -2151,6 +2194,13 @@ unset OPW
 else
   echo "SKIPPED  steps 15, 15b and 15c (the whole journey, allowedGroups, the IDE sign-in): TENANT_POLICY is unset, and they need the tenant onboarding policy"
 fi
+
+# Consent versions: off at the start of this run, on, refusals, the record, off again.
+CONSENT_VALUES=(-f "$W/values.yaml")
+. "$ROOT/hack/e2e-consent.sh"
+
+
+[ -z "${CONSENT_FORM_HOLD:-}" ] || [ "${CONSENT_FORM_HOLD_AT:-}" = start ] || hold_for_form
 
 echo
 kubectl -n $NS get accessrequests -o wide

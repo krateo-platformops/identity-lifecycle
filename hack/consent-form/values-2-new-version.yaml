@@ -1,0 +1,40 @@
+# Consent texts for the form run: a new processing text version is current while the form is still open on the first: the form's submit gets 409 ConsentTextChanged
+# The texts are EXAMPLES for a test, not consent wording.
+accessRequest:
+  consent:
+    enabled: true
+    defaultLanguage: en
+    processing:
+      kind: consent
+      current: "2026-12.1"
+      versions:
+        - name: "2026-12"
+          texts:
+            - language: en
+              text: |-
+                EXAMPLE: I have read the example notice and I agree to the processing of my example data.
+            - language: it
+              text: |-
+                ESEMPIO: Sì, ho letto l'esempio e acconsento al trattamento dei miei dati di prova, perché è così.
+        - name: "2026-12.1"
+          texts:
+            - language: en
+              text: |-
+                EXAMPLE (second text): I have read the NEW example notice and I agree.
+            - language: it
+              text: |-
+                ESEMPIO (secondo testo): Sì, ho letto il NUOVO esempio e acconsento.
+    newsletter:
+      current: "2026-12"
+      versions:
+        - name: "2026-12"
+          texts:
+            - language: en
+              text: |-
+                EXAMPLE: send me the example newsletter.
+            - language: it
+              text: |-
+                ESEMPIO: Sì, inviatemi la newsletter d'esempio.
+  crm:
+    hubspot:
+      newsletterSubscriptionTypeId: 7

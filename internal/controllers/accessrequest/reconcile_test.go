@@ -95,7 +95,7 @@ func TestApproveHappyPath(t *testing.T) {
 		t.Fatalf("the GroupMembership must not be owned by the request: %+v", gm.OwnerReferences)
 	}
 	if gm.Labels["identity.krateo.io/user"] != "ada" || gm.Annotations["identity.krateo.io/username"] != "ada" ||
-		gm.Annotations[AnnotationAccessRequest] != testName {
+		gm.Annotations[AnnotationAccessRequest] != testName || gm.Annotations[AnnotationAccessRequestUID] != testUID {
 		t.Fatalf("the GroupMembership is not labelled for the leaver, or does not name the request: %v %v", gm.Labels, gm.Annotations)
 	}
 	if h.fk.Calls(idptest.CallJoin) != 0 {

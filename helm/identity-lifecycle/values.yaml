@@ -328,7 +328,8 @@ accessRequest:
     maxAttempts: 8
   # Retention of DECIDED requests (data protection). A request holds the requester's personal data
   # (name, email, company, country, phone, use case, and a reject reason an administrator may have
-  # typed). With afterDecision set (a Go duration, e.g. 720h = 30 days, at least 1m), a request is
+  # typed). With afterDecision set (a Go duration, e.g. 720h = 30 days, at least 1m; with the CRM copy on it must be longer, and
+  # the controller names the limit when it refuses to start), a request is
   # DELETED that long after its decision (approved or rejected). DELETION IS PERMANENT: the object
   # and its personal data are gone, and the same address can then file a new request. Nothing else
   # changes: the Keycloak user, the join GroupMembership and the username stay, and a request that
@@ -440,18 +441,44 @@ accessRequest:
       # The Forms API host of the HubSpot account's data region (https://...). Required with provider hubspot:
       # the chart carries no default, as the host depends on where the account is hosted.
       formsUrl: ""
+      # Retired: the form submission carries no page context any more. Empty is accepted and ignored; a set value is refused by the
+      # render (HubSpot creates no contact for a submission with a page address).
+      pageUri: ""
+      pageName: ""
       apiUrl: https://api.hubapi.com
       processingConsentText: ""
+      # With a first tick of kind "notice" the newsletter tick is not in the form: a step after the copy reads the status of this
+      # type and subscribes the person (legal basis CONSENT_WITH_NOTICE, newsletterConsentText or the recorded text as its explanation)
+      # unless they are subscribed or had unsubscribed. Without this id that step does not exist.
       newsletterSubscriptionTypeId: 0
       newsletterConsentText: ""
+      # The contact property (HubSpot's internal name, lower case) the outcome update writes the id of
+      # the newsletter text the person consented to in (accessRequest.consent, for example 2026-12/en).
+      # The contact outlives the request, so this is where that proof stays. Empty (default): nothing
+      # is written. The processing text's version is not sent to the CRM (its text is).
+      newsletterConsentVersionProperty: ""
       # The contact property (HubSpot's internal name, lower case) the form's Username field is
       # mapped to, for a form that REQUIRES one: HubSpot rejects a submission without it. Set, the
       # submission carries the request's spec.username in it, and a retention cleanup that keeps the
       # contact clears it with the krateo_demo_* properties. Empty (default): nothing is sent or
       # cleared extra.
       formUsernameProperty: ""
-      pageUri: ""
-      pageName: ""
+      # What the retention cleanup does to a contact that this request's own form submission created, by the
+      # request's decision. Every other contact is kept and only the properties the controller wrote are emptied,
+      # under every value. A contact counts as created by the request only when HubSpot held no contact for the
+      # address just before the copy was sent (asked then, with crm.objects.contacts.read) and its creation date is
+      # not before the copy, and it is not subscribed to the newsletter.
+      #   keep:    the contact stays; only the properties the controller wrote are emptied.
+      #   archive (default): HubSpot's archive. The contact can be restored in HubSpot for 90 days.
+      #   erase:   HubSpot's permanent delete (GDPR delete), by the contact's object id. It CANNOT be undone,
+      #            and HubSpot may take up to 30 days to complete it. The person can come back through the
+      #            form as a new contact without history. The private app also needs the permission to
+      #            delete contacts permanently.
+      # A request whose decision cannot be read clearly keeps the contact. A contact archived earlier (the
+      # value changed later) is not touched again.
+      contactRemoval:
+        afterRejection: archive
+        afterApproval: archive
       # Private app (contacts read and write) token: a Secret in the release namespace, mounted
       # read-only; read on use, never logged or recorded.
       tokenSecretRef:
@@ -462,8 +489,9 @@ accessRequest:
       # ExternalSecret in the release namespace whose target is tokenSecretRef.name, with the value
       # written under tokenSecretRef.key, read from remoteKey in the store. Needs crm.enabled with
       # provider hubspot, storeRef.name and remoteKey. The token needs the scopes
-      # crm.objects.contacts.read and crm.objects.contacts.write (find, update, archive) and
-      # communication preferences read (the newsletter subscription check): see the README.
+      # crm.objects.contacts.read and crm.objects.contacts.write (find, also before the copy is sent, update, archive, and the permanent delete with contactRemoval erase) and
+      # communication preferences read (the newsletter subscription check), and, ONLY when the first tick is a notice (consent.processing.kind
+      # "notice") and the person ticks the newsletter, communication_preferences.write (the newsletter is then set by a step of its own after the copy; measured: a token without this right is refused with 403; the scope's name as HubSpot gives it is not yet measured): see the README.
       externalSecret:
         enabled: false
         storeRef:
@@ -471,6 +499,67 @@ accessRequest:
           name: ""                   # required when enabled
         remoteKey: ""                # required when enabled
         refreshInterval: 1h
+  # Consent texts and their versions, so that a consent can be shown to have been given to a
+  # given text (a request records the version, the text's SHA-256 and the time, unchangeably).
+  # OFF by default: nothing below renders, the intake and the form are as before, and the CRM copy
+  # uses crm.hubspot.processingConsentText / newsletterConsentText.
+  # On, the intake serves the offered texts on GET /request-access/api/v1/config, and a form must
+  # send the id of the text it showed ("<version name>/<language>", for example 2026-12/it) as
+  # processingConsentVersion, and newsletterConsentVersion when it sends consentNewsletter true.
+  # A form that names a version that is not offered now is refused with 409
+  # {"code":"ConsentTextChanged"} and nothing is filed; a newsletter consent that is not offered
+  # is refused with 409 {"code":"ConsentNotOffered"}. So deploy the form that reads the config
+  # first, and turn this on second.
+  # Rules (the render refuses a breach): only the purpose's `current` version is offered; every
+  # older version stays listed (a request or a CRM copy made under it refers to it) and is never
+  # edited, a new text is a new version; every offered version has a text in defaultLanguage, and
+  # the form shows the person's language when the version has it, else defaultLanguage, and sends
+  # back the id of the text it REALLY showed. A version name covers every language. A text is plain
+  # text: the service never interprets it (no HTML, no links); the form has its own privacy link.
+  # The newsletter is offered only when `newsletter.current` is set, and then only if something
+  # receives it (accessRequest.crm.enabled, and for hubspot a newsletterSubscriptionTypeId); the
+  # render refuses a current newsletter version that nothing receives. A request filed before this
+  # was turned on has no record (its two booleans are all there is) and is handled as before.
+  # processing.kind says what the first tick means, and is REQUIRED (no default) when this is on:
+  # "notice" (the person confirms having read the text) or "consent" (the person gives a consent).
+  # It is stored with every record. Wording elsewhere stays neutral ("text shown and confirmed"):
+  # the field consentProcessing keeps its name, its meaning follows the kind. The text served on
+  # /config is the sentence AT the tick, so that what is ticked is what is stored; a form built by
+  # somebody else shows exactly that sentence at the tick. With the CRM copy on, a request of kind
+  # "notice" is never copied as a consent to process: the copy says it was a text that was read (see the README).
+  # In YAML write a text as a block with |- : "|" adds a line break at the end, and the render
+  # refuses a text that begins or ends with white space (it would change the fingerprint).
+  # Until the first real request a text may still be corrected under the same name; after that
+  # every change is a new version (the optional sha256 pin makes the render refuse an edit).
+  # Example, not wording to use (the texts are the deployer's to word):
+  #   consent:
+  #     enabled: true
+  #     defaultLanguage: en
+  #     processing:
+  #       kind: consent          # or notice: required, no default (see below)
+  #       current: "2026-12"
+  #       versions:
+  #         - name: "2026-12"
+  #           texts:
+  #             - language: en
+  #               text: "EXAMPLE TEXT: I agree to the processing of my personal data to handle this request."
+  #               sha256: ""   # optional: the render fails if the text stops hashing to it
+  #               noticeUrl: ""  # optional, processing texts only: the address of the privacy notice that
+  #                              # goes with this text (absolute https, a host, no user name or password, no
+  #                              # white space; at most 2048 characters; the render refuses anything else).
+  #                              # The form shows it with the text and the record keeps it. It is part of the
+  #                              # version like the text: a changed address is a NEW version. The
+  #                              # fingerprint covers the text only. Nothing of it goes to the CRM.
+  consent:
+    enabled: false
+    defaultLanguage: en
+    processing:
+      kind: ""
+      current: ""
+      versions: []
+    newsletter:
+      current: ""
+      versions: []
   # The public intake: its own Deployment and ServiceAccount, allowed only to create
   # submissions and confirmations in `namespace`.
   intake:

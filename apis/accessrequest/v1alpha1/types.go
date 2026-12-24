@@ -159,6 +159,10 @@ const (
 	ReasonCRMSynced  prv1.ConditionReason = "Synced"
 	ReasonCRMPending prv1.ConditionReason = "Pending"
 	ReasonCRMFailed  prv1.ConditionReason = "Failed"
+	// ReasonContactNotSeen: the CRM accepted the copy and a look by the person's address, made some minutes later, found no contact. Nothing
+	// is sent again by this; the looks go on with a growing gap until the contact is seen, an outcome is written, the cleanup begins, or 24
+	// hours after the copy.
+	ReasonContactNotSeen prv1.ConditionReason = "ContactNotSeen"
 	// ReasonCRMHandedOver: the request is within the margin before the end of its retention window (or its cleanup has begun): the
 	// controller writes nothing more to the CRM copy, whatever was not written stays unwritten, and the retention cleanup removes what
 	// the CRM holds of it.
@@ -360,6 +364,14 @@ type CRMStatus struct {
 	// +kubebuilder:validation:Enum=absent;present
 	ContactBeforeCopy string `json:"contactBeforeCopy,omitempty"`
 
+	// ContactSeenAt: when a look by the person's address found the contact the CRM was told to make.
+	// Set once; the looks stop then. Empty while no look has found it.
+	ContactSeenAt *metav1.Time `json:"contactSeenAt,omitempty"`
+
+	// ContactCheckedAt: when the last look by the person's address was made (found or not).
+	// The next look comes after a gap that grows with the time since the copy.
+	ContactCheckedAt *metav1.Time `json:"contactCheckedAt,omitempty"`
+
 	// CopiedAt: when the CRM accepted the copy of the request (source portal).
 	CopiedAt *metav1.Time `json:"copiedAt,omitempty"`
 
@@ -376,6 +388,23 @@ type CRMStatus struct {
 
 	// Failures: consecutive failed CRM writes; reset by a success.
 	Failures int32 `json:"failures,omitempty"`
+
+	// NewsletterResult: what the newsletter step did, for a request whose first tick was a notice and whose person ticked the newsletter: already
+	// (the CRM already held the subscription), set (the CRM accepted it) or leftalone (the person had unsubscribed: nothing was sent). Empty until done.
+	// +kubebuilder:validation:Enum=already;set;leftalone
+	NewsletterResult string `json:"newsletterResult,omitempty"`
+
+	// NewsletterAt: when the newsletter step was done (the time of newsletterResult).
+	// Set together with it.
+	NewsletterAt *metav1.Time `json:"newsletterAt,omitempty"`
+
+	// NewsletterFailures: consecutive failed attempts of the newsletter step; reset by a success.
+	// Kept apart from failures so that the step never holds up the outcome update.
+	NewsletterFailures int32 `json:"newsletterFailures,omitempty"`
+
+	// NewsletterNextAttemptAt: the newsletter step is not retried before this time (doubling backoff).
+	// Kept apart from nextAttemptAt so that the step never holds up the outcome update.
+	NewsletterNextAttemptAt *metav1.Time `json:"newsletterNextAttemptAt,omitempty"`
 
 	// NextAttemptAt: no CRM write is retried before this time.
 	NextAttemptAt *metav1.Time `json:"nextAttemptAt,omitempty"`
@@ -427,6 +456,13 @@ type CRMStatus struct {
 const (
 	CRMCleanupStartedByRetention = "retention"
 	CRMCleanupStartedByDeletion  = "deletion"
+)
+
+// The values of status.crm.newsletterResult.
+const (
+	CRMNewsletterAlready   = "already"
+	CRMNewsletterSet       = "set"
+	CRMNewsletterLeftAlone = "leftalone"
 )
 
 // The values of status.crm.contactBeforeCopy.

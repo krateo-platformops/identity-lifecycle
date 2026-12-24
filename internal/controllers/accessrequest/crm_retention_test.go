@@ -41,9 +41,12 @@ type fakeGateway struct {
 	findErr    error
 	archiveErr error
 	updateErr  error
+	subErr     error
 	updated    map[string]string
 	// onArchive, when set, runs inside the archive call: another writer touching the request while HubSpot is being called.
 	onArchive func()
+	// onFind, when set, runs inside the find call: another writer touching the request while HubSpot is being called.
+	onFind func()
 }
 
 func (g *fakeGateway) rec(k, a string) {
@@ -64,11 +67,14 @@ func (g *fakeGateway) kinds() string {
 
 func (g *fakeGateway) FindContact(_ context.Context, _ string, ref hubspot.ContactRef) (*hubspot.Contact, hubspot.Write, error) {
 	g.rec("find", ref.ID+"|"+ref.Email)
+	if g.onFind != nil {
+		g.onFind()
+	}
 	return g.contact, hubspot.Write{}, g.findErr
 }
-func (g *fakeGateway) Subscribed(_ context.Context, _, _ string, _ int64) (bool, hubspot.Write, error) {
+func (g *fakeGateway) Subscribed(_ context.Context, _, _ string, _ int64) (hubspot.Subscription, hubspot.Write, error) {
 	g.rec("subscribed", "")
-	return g.subscribed, hubspot.Write{}, nil
+	return hubspot.Subscription{Subscribed: g.subscribed}, hubspot.Write{}, g.subErr
 }
 func (g *fakeGateway) ArchiveContact(_ context.Context, _, id string) (hubspot.Write, error) {
 	g.rec("archive", id)
@@ -88,10 +94,21 @@ func (g *fakeGateway) APIAddress() string { return "https://api.example.invalid"
 // form was submitted at formAt.
 func hsRetHarness(t *testing.T, gw *fakeGateway, formAt *time.Time, sinkConfirms bool, cfgs ...func(*hubspot.Config)) *retHarness {
 	t.Helper()
+	return hsRetHarnessFor(t, accessrequestv1alpha1.DecisionApproved, accessrequestv1alpha1.CRMContactAbsent, gw, formAt, sinkConfirms, cfgs...)
+}
+
+// hsRetHarnessFor is hsRetHarness for a request with the given decision, whose copy found the given answer (contactBeforeCopy; empty: a
+// copy sent by a version that did not ask).
+func hsRetHarnessFor(t *testing.T, decision, before string, gw *fakeGateway, formAt *time.Time, sinkConfirms bool, cfgs ...func(*hubspot.Config)) *retHarness {
+	t.Helper()
 	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
-	cr := decidedRequest("old", accessrequestv1alpha1.DecisionApproved, accessrequestv1alpha1.PhaseEmailQueued, 2*retentionWindow, now)
+	phase := accessrequestv1alpha1.PhaseEmailQueued
+	if decision == accessrequestv1alpha1.DecisionRejected {
+		phase = accessrequestv1alpha1.PhaseRejected // retention only acts on a rejected request in the rejected phase (decided())
+	}
+	cr := decidedRequest("old", decision, phase, 2*retentionWindow, now)
 	if formAt != nil {
-		cr.Status.CRM = &accessrequestv1alpha1.CRMStatus{CopiedAt: &metav1.Time{Time: *formAt}}
+		cr.Status.CRM = &accessrequestv1alpha1.CRMStatus{CopiedAt: &metav1.Time{Time: *formAt}, ContactBeforeCopy: before}
 	}
 	h := newRetHarness(t, retentionWindow, sinkConfirms, cr)
 	tok := filepath.Join(t.TempDir(), "token")
@@ -556,6 +573,7 @@ func TestInterruptedCleanupSendsNoSecondIntentAndSaysTheContactWasRemovedEarlier
 	cr := h.mustExist("old")
 	acc := metav1.NewTime(h.now)
 	cr.Status.CRM.RetentionRequestID, cr.Status.CRM.RetentionIntentAt = "11111111-1111-4111-8111-111111111111", &acc
+	cr.Status.CRM.RetentionContactID = "42"
 	if err := h.kube.Status().Update(context.Background(), cr); err != nil {
 		t.Fatal(err)
 	}
@@ -597,6 +615,7 @@ func TestCleanupResultVerbIsTheIntentsVerb(t *testing.T) {
 			crBefore = cr.DeepCopy()
 			acc := metav1.NewTime(h.now)
 			cr.Status.CRM.RetentionRequestID, cr.Status.CRM.RetentionIntentAt = "22222222-2222-4222-8222-222222222222", &acc
+			cr.Status.CRM.RetentionContactID = "42"
 			if err := h.kube.Status().Update(context.Background(), cr); err != nil {
 				t.Fatal(err)
 			}

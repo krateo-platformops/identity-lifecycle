@@ -13,7 +13,7 @@
 //	POST /request-access/api/v1/username-checks   check a username (the link's token)
 //	POST /request-access/api/v1/confirmations     submit the chosen username
 //	POST /request-access/api/v1/resend            email the confirmation link again (always 202)
-//	GET  /request-access/api/v1/config            the confirmation link's lifetime (not secret)
+//	GET  /request-access/api/v1/config            the confirmation link's lifetime, and the consent texts offered (not secret)
 //
 // No CORS headers are ever sent: a cross-origin browser request fails its
 // preflight.
@@ -32,6 +32,7 @@ import (
 	"time"
 
 	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
+	"github.com/krateo-platformops/identity-lifecycle/internal/consent"
 	"github.com/krateo-platformops/identity-lifecycle/internal/naming"
 	"golang.org/x/time/rate"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
@@ -138,6 +139,9 @@ type Config struct {
 	HubSpotSecret func() ([]byte, error)
 	// Verifier checks the webhook's signature.
 	Verifier Verifier
+	// Consent is the catalog of consent texts. Nil: consent versions are off, the config route and
+	// every form are exactly as before; set, a form must name the version it showed (consent.go).
+	Consent *consent.Catalog
 }
 
 // A Server is the intake's HTTP handler.
@@ -154,6 +158,7 @@ type Server struct {
 	metrics       *Metrics
 	log           func(msg string, kv ...any)
 	warn          func(msg string, kv ...any)
+	now           func() time.Time
 }
 
 // SetWarn sets the WARN-level logger (the info logger when unset).
@@ -235,7 +240,7 @@ func New(cfg Config, kube Kube, log func(msg string, kv ...any)) *Server {
 		hubspotBucket: bucketPair{global: rate.NewLimiter(rate.Limit(cfg.HubSpotRatePerMinute/60), cfg.HubSpotBurst)},
 		token:         newLimiter(cfg.TokenChecksPerMinute, cfg.TokenBurst),
 		holds:         make(chan struct{}, cfg.MaxHolds),
-		metrics:       NewMetrics(), log: log,
+		metrics:       NewMetrics(), log: log, now: time.Now,
 	}
 }
 
@@ -371,6 +376,9 @@ type portalRequest struct {
 	UseCase           string `json:"useCase"`
 	ConsentProcessing bool   `json:"consentProcessing"`
 	ConsentNewsletter bool   `json:"consentNewsletter"`
+	// The version ids of the texts shown (consent versions on): see consent.go.
+	ProcessingConsentVersion string `json:"processingConsentVersion"`
+	NewsletterConsentVersion string `json:"newsletterConsentVersion"`
 	// Website is the honeypot: hidden on the form, filled only by bots.
 	Website string `json:"website"`
 }
@@ -393,8 +401,17 @@ func (s *Server) portal(w http.ResponseWriter, r *http.Request, body []byte) {
 		Country: in.Country, Phone: in.Phone, UseCase: in.UseCase,
 		ConsentProcessing: in.ConsentProcessing, ConsentNewsletter: in.ConsentNewsletter,
 	}
+	f.ProcessingConsentVersion, f.NewsletterConsentVersion = in.ProcessingConsentVersion, in.NewsletterConsentVersion
+	if s.cfg.Consent == nil && (f.ProcessingConsentVersion != "" || f.NewsletterConsentVersion != "") {
+		// Consent versions are off: the form knows no such key, as before.
+		s.invalid(w, []string{"body"})
+		return
+	}
 	if bad := Validate(&f, false); len(bad) > 0 {
 		s.invalid(w, bad)
+		return
+	}
+	if !s.proveConsent(w, &f, false) {
 		return
 	}
 	s.file(r.Context(), w, f, accessrequestv1alpha1.SourcePortal, "portal")
@@ -415,6 +432,9 @@ const (
 	hsUseCase    = "krateo_demo_use_case"
 	hsConsent    = "consent_processing"
 	hsNewsletter = "consent_newsletter"
+	// The version ids of the texts the contact was shown (consent versions on).
+	hsConsentVersion    = "consent_processing_version"
+	hsNewsletterVersion = "consent_newsletter_version"
 )
 
 func (s *Server) hubspot(w http.ResponseWriter, r *http.Request, body []byte) {
@@ -469,10 +489,14 @@ func (s *Server) hubspot(w http.ResponseWriter, r *http.Request, body []byte) {
 		FirstName: str(hsFirstName), LastName: str(hsLastName), Email: str(hsEmail), Company: str(hsCompany),
 		Country: str(hsCountry), Phone: str(hsPhone), UseCase: str(hsUseCase),
 		ConsentProcessing: truthy(hsConsent), ConsentNewsletter: truthy(hsNewsletter),
-		HubSpotContactID: str(hsContactID),
+		HubSpotContactID:         str(hsContactID),
+		ProcessingConsentVersion: str(hsConsentVersion), NewsletterConsentVersion: str(hsNewsletterVersion),
 	}
 	if bad := Validate(&f, true); len(bad) > 0 {
 		s.invalid(w, bad)
+		return
+	}
+	if !s.proveConsent(w, &f, true) {
 		return
 	}
 	s.file(r.Context(), w, f, accessrequestv1alpha1.SourceAgentiko, "hubspot")
@@ -492,7 +516,7 @@ func (s *Server) file(ctx context.Context, w http.ResponseWriter, f Fields, sour
 		Spec: accessrequestv1alpha1.AccessRequestSubmissionSpec{
 			FirstName: f.FirstName, LastName: f.LastName, Email: f.Email, Company: f.Company,
 			Country: f.Country, Phone: f.Phone, UseCase: f.UseCase,
-			ConsentProcessing: f.ConsentProcessing, ConsentNewsletter: f.ConsentNewsletter,
+			ConsentProcessing: f.ConsentProcessing, ConsentNewsletter: f.ConsentNewsletter, Consent: f.Consent,
 			Source: source, HubSpotContactID: f.HubSpotContactID,
 		},
 	}

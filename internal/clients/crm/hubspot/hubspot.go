@@ -42,6 +42,25 @@ const (
 // contactsObjectType is the Forms API objectTypeId of a contact field.
 const contactsObjectType = "0-1"
 
+// The values of Config.AfterRejection and Config.AfterApproval.
+const (
+	// RemovalKeep leaves the contact: only the properties the controller wrote are cleared.
+	RemovalKeep = "keep"
+
+	// RemovalArchive archives the contacts the copy created (HubSpot's recycle bin, restorable for
+	// 90 days). The default.
+	RemovalArchive = "archive"
+	// RemovalErase deletes them permanently (HubSpot's GDPR delete): not restorable.
+	RemovalErase = "erase"
+)
+
+// CallTimeout is the longest one HTTP call to HubSpot can take; the client gives up after it.
+const CallTimeout = 20 * time.Second
+
+// MaxCallsPerOperation is the most HTTP calls one write or look-up of the provider makes (the contact look-up asks twice: live, then
+// archived).
+const MaxCallsPerOperation = 2
+
 // Config configures the client.
 type Config struct {
 	// PortalID is the HubSpot account (portal) id.
@@ -61,15 +80,22 @@ type Config struct {
 	NewsletterSubscriptionTypeID int64
 	// NewsletterConsentText is the newsletter checkbox text.
 	NewsletterConsentText string
+	// NewsletterConsentVersionProperty is the contact property the outcome update writes the id of
+	// the newsletter text the person consented to in (consent versions). The contact outlives the
+	// request, so this is where the proof of that consent stays. Empty: nothing is written. It is
+	// written only with a newsletter consent, never cleared by a cleanup that keeps the contact
+	// (whatever the reason it is kept, and not in ClearedProperties), and it goes with a contact
+	// that is archived or erased.
+	NewsletterConsentVersionProperty string
 
 	// FormUsernameProperty is the contact property the form's username field is mapped to (a form
 	// may require one). When set, the submission carries the request's username in it and a
 	// cleanup that keeps the contact clears it too; empty sends and clears nothing extra.
 	FormUsernameProperty string
 
-	// PageURI and PageName are the submission's context: the request page.
-	PageURI  string
-	PageName string
+	// AfterRejection and AfterApproval are what a cleanup does to a contact this request's copy created, by the request's settled decision:
+	// RemovalKeep, RemovalArchive (also when empty) or RemovalErase. A contact the cleanup keeps is never touched by archive or erase.
+	AfterRejection, AfterApproval string
 }
 
 // A Write is the write a call sent: the HTTP method, and the status HubSpot answered (0 when it did
@@ -81,6 +107,11 @@ type Submission struct {
 	Email, FirstName, LastName, Company, Country, Phone string
 	Username, UseCase                                   string
 	ConsentProcessing, ConsentNewsletter                bool
+	// ProcessingConsentText and NewsletterConsentText are the texts the person consented to, when
+	// the request records them; empty, the configured texts are sent.
+	ProcessingConsentText, NewsletterConsentText string
+	// ProcessingKind is what the first tick meant (see crm.Request.ProcessingKind).
+	ProcessingKind string
 }
 
 // A ContactRef addresses a contact: by id when known, else by email.
@@ -94,6 +125,8 @@ type Contact struct {
 	ID string
 	// CreatedAt is HubSpot's createdate; the zero time when it is absent or unreadable.
 	CreatedAt time.Time
+	// Archived is true for a contact found only in HubSpot's recycle bin (archived, still restorable): found by id, never by address.
+	Archived bool
 }
 
 // ClearedProperties are the contact properties the controller writes, so the ones a cleanup
@@ -122,14 +155,23 @@ type Gateway interface {
 	// UpdateContact sets the properties on the contact. Done only on 200.
 	UpdateContact(ctx context.Context, token string, ref ContactRef, props map[string]string) (Write, error)
 	// FindContact reads a contact (its id and creation time), by id or by email; nil when HubSpot
-	// has none (404).
+	// has none (404). By id, a contact that is not live but archived is found too (Contact.Archived):
+	// HubSpot cannot look an archived contact up by address.
 	FindContact(ctx context.Context, token string, ref ContactRef) (*Contact, Write, error)
-	// Subscribed reports whether the email holds the subscription type (SUBSCRIBED) in HubSpot's
-	// Communication Preferences. No status record for the email (404) is not subscribed.
-	Subscribed(ctx context.Context, token, email string, subscriptionTypeID int64) (bool, Write, error)
+	// Subscribed reads the subscription type's status of the address (Communication Preferences 2026-09, by
+	// email). Only a clear answer returns without an error; anything else is a *crm.UnclearError (or a
+	// transport error) and means "do not remove".
+	Subscribed(ctx context.Context, token, email string, subscriptionTypeID int64) (Subscription, Write, error)
 	// ArchiveContact archives the contact by id: HubSpot's normal archive (the recycle bin,
 	// restorable for 90 days), never the GDPR purge. A contact already gone is done.
 	ArchiveContact(ctx context.Context, token, id string) (Write, error)
+	// EraseContact permanently deletes the contact by id (HubSpot's GDPR delete). Always by id,
+	// never by email: HubSpot puts an address without a matching contact on a block list. A
+	// contact already gone is done.
+	EraseContact(ctx context.Context, token, id string) (Write, error)
+	// SetSubscription subscribes the address to the subscription type, with the legal basis CONSENT_WITH_NOTICE and the explanation
+	// (Communication Preferences 2026-09, POST by email). Done only on 200. The caller has read the status first.
+	SetSubscription(ctx context.Context, token, email string, subscriptionTypeID int64, explanation string) (Write, error)
 	// FormsAddress and APIAddress are the endpoints, for the audit records.
 	FormsAddress() string
 	APIAddress() string
@@ -150,7 +192,7 @@ func New(cfg Config) *Client {
 	}
 	cfg.FormsBaseURL = strings.TrimSuffix(cfg.FormsBaseURL, "/")
 	cfg.APIBaseURL = strings.TrimSuffix(cfg.APIBaseURL, "/")
-	return &Client{cfg: cfg, http: &http.Client{Timeout: 20 * time.Second, CheckRedirect: httpx.NoRedirect}}
+	return &Client{cfg: cfg, http: &http.Client{Timeout: CallTimeout, CheckRedirect: httpx.NoRedirect}}
 }
 
 // FormsAddress implements Gateway.
@@ -178,12 +220,14 @@ type consent struct {
 }
 
 type submission struct {
-	SubmittedAt         string            `json:"submittedAt,omitempty"`
-	Fields              []field           `json:"fields"`
-	Context             map[string]string `json:"context,omitempty"`
-	LegalConsentOptions struct {
-		Consent consent `json:"consent"`
-	} `json:"legalConsentOptions"`
+	SubmittedAt         string        `json:"submittedAt,omitempty"`
+	Fields              []field       `json:"fields"`
+	LegalConsentOptions *legalOptions `json:"legalConsentOptions,omitempty"`
+}
+
+// legalOptions is the legal part of the body. Only a consent request has one (see legal.go).
+type legalOptions struct {
+	Consent *consent `json:"consent,omitempty"`
 }
 
 // SubmissionBody is the Forms API v3 body for s (exported for the tests).
@@ -205,22 +249,11 @@ func (c *Client) SubmissionBody(s Submission, now time.Time) ([]byte, error) {
 		add(c.cfg.FormUsernameProperty, s.Username)
 	}
 
-	ctx := map[string]string{}
-	if c.cfg.PageURI != "" {
-		ctx["pageUri"] = c.cfg.PageURI
+	legal, err := c.legalPart(s)
+	if err != nil {
+		return nil, err
 	}
-	if c.cfg.PageName != "" {
-		ctx["pageName"] = c.cfg.PageName
-	}
-	if len(ctx) > 0 {
-		b.Context = ctx
-	}
-	b.LegalConsentOptions.Consent = consent{ConsentToProcess: s.ConsentProcessing, Text: c.cfg.ProcessingConsentText}
-	if c.cfg.NewsletterSubscriptionTypeID != 0 {
-		b.LegalConsentOptions.Consent.Communications = []communication{{
-			Value: s.ConsentNewsletter, SubscriptionTypeID: c.cfg.NewsletterSubscriptionTypeID, Text: c.cfg.NewsletterConsentText,
-		}}
-	}
+	b.LegalConsentOptions = legal
 	return json.Marshal(b)
 }
 
@@ -313,8 +346,20 @@ func (c *Client) FindContact(ctx context.Context, token string, ref ContactRef) 
 	if err != nil {
 		return nil, w, err
 	}
+	archived := false
 	if w.Status == http.StatusNotFound {
-		return nil, w, nil
+		if ref.ID == "" {
+			return nil, w, nil
+		}
+		// By id only: the same contact in the recycle bin.
+		w, body, err = c.get(ctx, uri+"&archived=true", token, "find archived contact", http.StatusOK, http.StatusNotFound)
+		if err != nil {
+			return nil, w, err
+		}
+		if w.Status == http.StatusNotFound {
+			return nil, w, nil
+		}
+		archived = true
 	}
 	var out struct {
 		ID         string `json:"id"`
@@ -325,44 +370,154 @@ func (c *Client) FindContact(ctx context.Context, token string, ref ContactRef) 
 	if err := json.Unmarshal(body, &out); err != nil || out.ID == "" {
 		return nil, w, errors.New("hubspot: find contact: unreadable answer")
 	}
-	ct := &Contact{ID: out.ID}
+	ct := &Contact{ID: out.ID, Archived: archived}
 	if t, err := time.Parse(time.RFC3339, out.Properties.CreateDate); err == nil {
 		ct.CreatedAt = t
 	}
 	return ct, w, nil
 }
 
+// A Subscription is a CLEAR answer of the communication-preferences API for one subscription type of an address.
+type Subscription struct {
+	// Subscribed is true for SUBSCRIBED, false for NOT_SPECIFIED and UNSUBSCRIBED.
+	Subscribed bool
+	// Status is the status HubSpot named; LegalBasis is the legal basis it recorded with it (empty when it names none).
+	Status, LegalBasis string
+}
+
+// StatusesPath is the communication-preferences endpoint the subscription check reads (dated version 2026-09).
+const StatusesPath = "/communication-preferences/2026-09/statuses/"
+
+// flexID reads an id that HubSpot writes as a number or as a string.
+type flexID string
+
+func (f *flexID) UnmarshalJSON(b []byte) error {
+	var n json.Number
+	if err := json.Unmarshal(b, &n); err == nil {
+		*f = flexID(n.String())
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(b, &s); err != nil {
+		return err
+	}
+	*f = flexID(s)
+	return nil
+}
+
+// The one error HubSpot answers (status COMPLETE, HTTP 200) for an address that has no subscription entry at all, as measured: the category
+// OBJECT_NOT_FOUND and no subCategory. Any other error, or one with a subCategory, stays unclear.
+const noEntryCategory = "OBJECT_NOT_FOUND"
+
+// noEntryAnswer: exactly one error, exactly the measured category with no subCategory, and no entry of any type.
+func noEntryAnswer(numErrors, entries int, errs []struct {
+	Category    string `json:"category"`
+	SubCategory any    `json:"subCategory"`
+}) bool {
+	if numErrors != 1 || len(errs) != 1 || entries != 0 || errs[0].Category != noEntryCategory {
+		return false
+	}
+	sub := errs[0].SubCategory
+	return sub == nil || sub == ""
+}
+
+func unclear(format string, a ...any) error {
+	return &crm.UnclearError{Reason: fmt.Sprintf(format, a...)}
+}
+
 // Subscribed implements Gateway.
 //
-//	GET {api}/communication-preferences/v3/status/email/{email}   -> 200 | 404
-func (c *Client) Subscribed(ctx context.Context, token, email string, subscriptionTypeID int64) (bool, Write, error) {
+//	GET {api}/communication-preferences/2026-09/statuses/{email}?channel=EMAIL   -> 200
+//
+// Only a clear answer is an answer: the type is listed with SUBSCRIBED, or with NOT_SPECIFIED or UNSUBSCRIBED. Everything
+// else (404, 403, any other status, an unreadable answer, an answer that is not COMPLETE, an empty list, the type missing
+// from the list, a status this code does not know) is an UnclearError: never "not subscribed" by default.
+func (c *Client) Subscribed(ctx context.Context, token, email string, subscriptionTypeID int64) (Subscription, Write, error) {
 	if token == "" {
-		return false, Write{}, errors.New("hubspot: no private-app token")
+		return Subscription{}, Write{}, errors.New("hubspot: no private-app token")
 	}
-	uri := fmt.Sprintf("%s/communication-preferences/v3/status/email/%s", c.cfg.APIBaseURL, url.PathEscape(email))
-	w, body, err := c.get(ctx, uri, token, "read communication preferences", http.StatusOK, http.StatusNotFound)
+	uri := fmt.Sprintf("%s%s%s?channel=EMAIL", c.cfg.APIBaseURL, StatusesPath, url.PathEscape(email))
+	w, body, err := c.get(ctx, uri, token, "read communication preferences", http.StatusOK)
 	if err != nil {
-		return false, w, err
-	}
-	if w.Status == http.StatusNotFound {
-		return false, w, nil
+		if w.Status != 0 {
+			return Subscription{}, w, unclear("the subscription status was refused (status %d)", w.Status)
+		}
+		return Subscription{}, w, err
 	}
 	var out struct {
-		SubscriptionStatuses []struct {
-			ID     json.Number `json:"id"`
-			Status string      `json:"status"`
-		} `json:"subscriptionStatuses"`
+		Status    string `json:"status"`
+		NumErrors int    `json:"numErrors"`
+		Errors    []struct {
+			Category    string `json:"category"`
+			SubCategory any    `json:"subCategory"`
+		} `json:"errors"`
+		Results []struct {
+			SubscriptionID flexID `json:"subscriptionId"`
+			Status         string `json:"status"`
+			LegalBasis     string `json:"legalBasis"`
+		} `json:"results"`
 	}
 	if err := json.Unmarshal(body, &out); err != nil {
-		return false, w, errors.New("hubspot: read communication preferences: unreadable answer")
+		return Subscription{}, w, unclear("the subscription status is unreadable")
 	}
+	if out.Status != "COMPLETE" {
+		return Subscription{}, w, unclear("the subscription status answer is not complete")
+	}
+	// Every entry of the type counts (an entry may exist per business unit, and nothing says the type appears once): one
+	// SUBSCRIBED is subscribed whatever the others say; otherwise one entry that is not clearly "no" is unclear; only entries that
+	// are all NOT_SPECIFIED or UNSUBSCRIBED are "not subscribed".
 	want := fmt.Sprintf("%d", subscriptionTypeID)
-	for _, st := range out.SubscriptionStatuses {
-		if st.ID.String() == want && st.Status == "SUBSCRIBED" {
-			return true, w, nil
+	var clear *Subscription
+	unknown, seen := false, false
+	for _, r := range out.Results {
+		if string(r.SubscriptionID) != want {
+			continue
+		}
+		seen = true
+		switch r.Status {
+		case "SUBSCRIBED":
+			return Subscription{Subscribed: true, Status: r.Status, LegalBasis: r.LegalBasis}, w, nil
+		case "NOT_SPECIFIED", "UNSUBSCRIBED":
+			// UNSUBSCRIBED wins over NOT_SPECIFIED whatever their order: it is the person's own choice, and the newsletter step
+			// must never write over it.
+			if clear == nil || r.Status == "UNSUBSCRIBED" {
+				clear = &Subscription{Status: r.Status, LegalBasis: r.LegalBasis}
+			}
+		default:
+			unknown = true
 		}
 	}
-	return false, w, nil
+	if noEntryAnswer(out.NumErrors, len(out.Results), out.Errors) {
+		// HubSpot's own way to say that the address has no entry for any type: nothing was ever answered, so it is not subscribed.
+		return Subscription{Status: "NO_ENTRY"}, w, nil
+	}
+	switch {
+	case out.NumErrors > 0 || len(out.Errors) > 0:
+		return Subscription{}, w, unclear("the subscription status answer reports errors")
+	case !seen:
+		return Subscription{}, w, unclear("the subscription type is not in the answer")
+	case unknown:
+		return Subscription{}, w, unclear("the subscription type has a status this code does not know")
+	}
+	return *clear, w, nil
+}
+
+// SetSubscription implements Gateway.
+//
+//	POST {api}/communication-preferences/2026-09/statuses/{email}   -> 200
+func (c *Client) SetSubscription(ctx context.Context, token, email string, subscriptionTypeID int64, explanation string) (Write, error) {
+	if token == "" {
+		return Write{}, errors.New("hubspot: no private-app token")
+	}
+	body, err := json.Marshal(map[string]any{
+		"channel": "EMAIL", "subscriptionId": subscriptionTypeID, "statusState": "SUBSCRIBED",
+		"legalBasis": LegalBasisConsentWithNotice, "legalBasisExplanation": explanation,
+	})
+	if err != nil {
+		return Write{}, err
+	}
+	uri := fmt.Sprintf("%s%s%s", c.cfg.APIBaseURL, StatusesPath, url.PathEscape(email))
+	return c.send(ctx, http.MethodPost, uri, token, body, http.StatusOK, "set subscription")
 }
 
 // ArchiveContact implements Gateway.
@@ -377,6 +532,41 @@ func (c *Client) ArchiveContact(ctx context.Context, token, id string) (Write, e
 	}
 	uri := fmt.Sprintf("%s/crm/v3/objects/contacts/%s", c.cfg.APIBaseURL, url.PathEscape(id))
 	w, err := c.send(ctx, http.MethodDelete, uri, token, nil, http.StatusNoContent, "archive contact")
+	if err != nil && w.Status == http.StatusNotFound {
+		return w, nil
+	}
+	return w, err
+}
+
+// ErasePath is the permanent-delete endpoint of the contacts API.
+const ErasePath = "/crm/v3/objects/contacts/gdpr-delete"
+
+// EraseContact implements Gateway.
+//
+//	POST {api}/crm/v3/objects/contacts/gdpr-delete   {"objectId": "<id>"}   -> 204 (404: already gone)
+//
+// The body carries objectId only: never idProperty, so that no address can reach the endpoint.
+func (c *Client) EraseContact(ctx context.Context, token, id string) (Write, error) {
+	if token == "" {
+		return Write{}, errors.New("hubspot: no private-app token")
+	}
+	if id == "" {
+		return Write{}, errors.New("hubspot: no contact id")
+	}
+	// A HubSpot object id is numeric. Anything else (an email address, above all) is refused before it
+	// can reach an endpoint that puts an unmatched address on a block list.
+	for _, r := range id {
+		if r < '0' || r > '9' {
+			return Write{}, errors.New("hubspot: erase contact: the contact id is not numeric")
+		}
+	}
+	body, err := json.Marshal(struct {
+		ObjectID string `json:"objectId"`
+	}{id})
+	if err != nil {
+		return Write{}, errors.New("hubspot: erase contact: cannot build the request")
+	}
+	w, err := c.send(ctx, http.MethodPost, c.cfg.APIBaseURL+ErasePath, token, body, http.StatusNoContent, "erase contact")
 	if err != nil && w.Status == http.StatusNotFound {
 		return w, nil
 	}
@@ -411,4 +601,11 @@ func (c *Client) get(ctx context.Context, uri, token, what string, want ...int) 
 		}
 	}
 	return w, nil, fmt.Errorf("hubspot: %s: unexpected status %d", what, res.StatusCode)
+}
+
+func firstNonEmpty(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
 }
