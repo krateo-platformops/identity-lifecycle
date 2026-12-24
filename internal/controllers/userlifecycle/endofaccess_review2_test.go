@@ -13,6 +13,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	userlifecyclev1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/userlifecycle/v1alpha1"
+	at "github.com/krateo-platformops/identity-lifecycle/internal/auditing/auditingtest"
 )
 
 func (x *endFx) clusterBindingExists(t *testing.T, name string) bool {
