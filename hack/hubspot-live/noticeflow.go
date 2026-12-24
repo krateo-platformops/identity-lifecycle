@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -189,17 +191,47 @@ func (n *noticeFlow) explanation(ctx context.Context, email string) string {
 	if err != nil || st != 200 {
 		return fmt.Sprintf("not read (status %d)", st)
 	}
+	e, found := explanationOf(b, s.typeID)
+	if found {
+		return fmt.Sprintf("the answer carries an explanation of %d characters, equal to the text sent: %v", len(e), e == liveNewsText)
+	}
+	return "the type is not in the answer"
+}
+
+// explanationOf reads the explanation of the subscription type in a status answer. The id is a JSON number: it is read as one and
+// compared as an integer (a float printed with fmt would give "1.234567e+06" for an id of seven digits).
+func explanationOf(body []byte, typeID int64) (string, bool) {
 	var d struct {
 		Results []map[string]any `json:"results"`
 	}
-	_ = json.Unmarshal(b, &d)
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	if err := dec.Decode(&d); err != nil {
+		return "", false
+	}
 	for _, r := range d.Results {
-		if str(r, "subscriptionId") == fmt.Sprint(s.typeID) {
-			e := str(r, "legalBasisExplanation")
-			return fmt.Sprintf("the answer carries an explanation of %d characters, equal to the text sent: %v", len(e), e == liveNewsText)
+		var id int64
+		switch v := r["subscriptionId"].(type) {
+		case json.Number:
+			n, err := v.Int64()
+			if err != nil {
+				continue
+			}
+			id = n
+		case string:
+			n, err := strconv.ParseInt(v, 10, 64)
+			if err != nil {
+				continue
+			}
+			id = n
+		default:
+			continue
+		}
+		if id == typeID {
+			return str(r, "legalBasisExplanation"), true
 		}
 	}
-	return "the type is not in the answer"
+	return "", false
 }
 
 func (n *noticeFlow) unsubscribedBefore(ctx context.Context) {

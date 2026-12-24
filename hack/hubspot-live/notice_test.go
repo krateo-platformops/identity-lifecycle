@@ -877,3 +877,21 @@ func TestTheContactProbeWaitsForALateContactInTheBackgroundAndPrintsWhenItCame(t
 		t.Fatalf("found %d, difference %q", found, diff)
 	}
 }
+
+// The explanation is found by the subscription type's id, which HubSpot sends as a JSON number: an id of seven digits must not be
+// printed as "1.234567e+06" and so missed.
+func TestExplanationOfFindsATypeWhoseIdIsANumber(t *testing.T) {
+	body := []byte(`{"results":[{"subscriptionId":1111111,"legalBasisExplanation":"other"},{"subscriptionId":1234567,"legalBasisExplanation":"the text"}]}`)
+	if e, ok := explanationOf(body, 1234567); !ok || e != "the text" {
+		t.Fatalf("got %q, %v", e, ok)
+	}
+	if _, ok := explanationOf(body, 42); ok {
+		t.Fatal("a type that is not in the answer was found")
+	}
+	if e, ok := explanationOf([]byte(`{"results":[{"subscriptionId":"7","legalBasisExplanation":"x"}]}`), 7); !ok || e != "x" {
+		t.Fatalf("an id sent as a string: %q, %v", e, ok)
+	}
+	if _, ok := explanationOf([]byte(`not json`), 1); ok {
+		t.Fatal("an unreadable answer was taken as found")
+	}
+}
