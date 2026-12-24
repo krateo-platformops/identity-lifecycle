@@ -34,7 +34,7 @@ func TestGroupMembershipAppearingAfterDeprovisionIsRemoved(t *testing.T) {
 		groupMembership("bob-one", "tenant-one", "bob"), // another user's, the control
 	)
 	e := &external{
-		kube: fake.NewClientBuilder().WithScheme(scheme).Build(),
+		kube: fake.NewClientBuilder().WithScheme(withUL(scheme)).WithStatusSubresource(&userlifecyclev1alpha1.UserLifecycle{}).Build(),
 		dyn:  dyn,
 		gw:   idp.NopGateway{},
 		log:  logging.NewNopLogger(),

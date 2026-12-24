@@ -53,7 +53,7 @@ func TestDeactivationDeletesLabelledGroupMemberships(t *testing.T) {
 		groupMembership("bob-acme", "tenant-acme", "bob"),
 	)
 	e := &external{
-		kube: fake.NewClientBuilder().WithScheme(scheme).Build(),
+		kube: fake.NewClientBuilder().WithScheme(withUL(scheme)).WithStatusSubresource(&userlifecyclev1alpha1.UserLifecycle{}).Build(),
 		dyn:  dyn,
 		gw:   idp.NopGateway{},
 		log:  logging.NewNopLogger(),
@@ -118,7 +118,7 @@ func TestHandCreatedGroupMembershipIsRemovedOnceLabelled(t *testing.T) {
 		map[schema.GroupVersionResource]string{gvr: groupmembershipv1alpha1.GroupMembershipKind + "List"},
 		byHand)
 	e := &external{
-		kube: fake.NewClientBuilder().WithScheme(scheme).Build(),
+		kube: fake.NewClientBuilder().WithScheme(withUL(scheme)).WithStatusSubresource(&userlifecyclev1alpha1.UserLifecycle{}).Build(),
 		dyn:  dyn,
 		gw:   idp.NopGateway{},
 		log:  logging.NewNopLogger(),

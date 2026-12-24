@@ -1968,7 +1968,7 @@ func TestMarkListRefusedStillSaysWhatIsLeft(t *testing.T) {
 	for _, l := range cr.Status.Left {
 		got = append(got, l.Kind+"/"+l.Namespace+"/"+l.Name)
 	}
-	want := []string{"ClusterRoleBinding//cluster-grant", "RoleBinding/" + at.SandboxNamespace + "/grant-sandbox", "RoleBinding/tenant-b/grant-b"}
+	want := []string{"ClusterRoleBinding//cluster-grant", "RoleBinding/tenant-b/grant-b", "RoleBinding/" + at.SandboxNamespace + "/grant-sandbox"}
 	if !slices.Equal(got, want) || cr.Status.LeftTotal == nil || *cr.Status.LeftTotal != len(want) {
 		t.Fatalf("left %v (total %v), want %v", got, cr.Status.LeftTotal, want)
 	}

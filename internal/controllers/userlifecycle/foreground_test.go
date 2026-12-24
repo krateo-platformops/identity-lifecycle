@@ -95,7 +95,7 @@ func newFGFixture(t *testing.T, objs ...client.Object) *fgFixture {
 			return c.Delete(ctx, obj)
 		},
 	}
-	f.kube = fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).WithInterceptorFuncs(funcs).Build()
+	f.kube = fake.NewClientBuilder().WithScheme(withUL(scheme)).WithStatusSubresource(&userlifecyclev1alpha1.UserLifecycle{}).WithObjects(objs...).WithInterceptorFuncs(funcs).Build()
 	f.e = &external{
 		kube:        f.kube,
 		gw:          idp.NopGateway{},

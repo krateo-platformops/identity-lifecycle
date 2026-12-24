@@ -335,3 +335,11 @@ func stored(t *testing.T, k client.Client, cr *userlifecyclev1alpha1.UserLifecyc
 	cr.SetResourceVersion(cur.GetResourceVersion())
 	return cr
 }
+
+// withUL adds the UserLifecycle to a scheme, so that the fake apiserver can store the object an Update records the disabling on.
+func withUL(s *runtime.Scheme) *runtime.Scheme {
+	if err := userlifecyclev1alpha1.SchemeBuilder.AddToScheme(s); err != nil {
+		panic(err)
+	}
+	return s
+}
