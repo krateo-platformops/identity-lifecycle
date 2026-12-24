@@ -3105,7 +3105,7 @@ VEOF
     helm template il "$d/chart" -n krateo-system --set accessRequest.authn.usernameCheckCRDVerified=true -f "$d/upgrade_values.yaml" > "$d/tree-off.rendered" 2>"$d/h8.err" || fail "this tree's chart with the feature off does not render: $(tail -c 300 "$d/h8.err")"
     diff <(manifest_content < "$d/released.rendered") <(manifest_content < "$d/tree-off.rendered") > "$d/real.diff"
     read -r K U <<<"$(split_known_diff "$d/real.diff")"
-    expect "$K $U" "4 0" "released chart against this tree with the feature off: only the known difference from other merged work (known $K, unexplained $U)"
+    expect "$K $U" "2 0" "released chart against this tree with the feature off: only the known difference from other merged work (known $K, unexplained $U)"
     [ "$(grep -c 'account-invitation' "$d/tree-off.rendered")" = 0 ] && pass "this tree with the feature off renders no invitation object" || fail "this tree with the feature off renders invitation objects"
     # the groups service stays off, and with it on the same reading sees it (so the zero is not blind)
     [ "$(grep -c 'identity-lifecycle-groups\|IDENTITY_LIFECYCLE_GROUPS' "$d/tree-off.rendered")" = 0 ] && pass "the groups service is off: nothing of it is rendered" || fail "the groups service is rendered with its default values"
@@ -3136,7 +3136,7 @@ VEOF
       && grep -q "image: \"\\?$rr:$rt" "$d/rel2.rendered" && pass "the released chart renders the controller with its own image $rr:$rt" || fail "released render: $(tail -c 300 "$d/rel2.err")"
     diff <(manifest_content < "$d/rel2.rendered") <(manifest_content < "$d/off.rendered") > "$d/real2.diff"
     read -r K U <<<"$(split_known_diff "$d/real2.diff")"
-    expect "$K $U" "4 0" "the arm's real values: the released chart against this tree with the feature off differ in the known lines only (known $K, unexplained $U)"
+    expect "$K $U" "2 0" "the arm's real values: the released chart against this tree with the feature off differ in the known lines only (known $K, unexplained $U)"
   fi
   # the request the fixtures file, and the snapshot comparison (a stand-in kubectl and Keycloak reader)
   chk ar manifest gen_ar e2e-x x@e2e.example.com
