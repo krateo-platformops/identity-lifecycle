@@ -275,9 +275,12 @@ func TestAuditRevokeBindingFailure(t *testing.T) {
 		t.Fatal("Update succeeded, want the delete failure")
 	}
 	recs := at.Pick(f.records(), auditActionRevokeBinding, "delete", audit.OutcomeFailure)
-	f.AssertRecords(t, recs, 1, allBodies)
-	if s := at.Attrs(recs[0])[audit.KeyHTTPStatusCode]; s != "403" {
-		t.Errorf("status = %q, want the apiserver's 403", s)
+	// Every grant is tried: one failure record each (two RoleBindings and a ClusterRoleBinding).
+	f.AssertRecords(t, recs, 3, allBodies)
+	for _, r := range recs {
+		if s := at.Attrs(r)[audit.KeyHTTPStatusCode]; s != "403" {
+			t.Errorf("status = %q, want the apiserver's 403", s)
+		}
 	}
 }
 
@@ -366,7 +369,7 @@ func TestRecordsPassAuditschema(t *testing.T) {
 		{"full de-provisioning", sent(), nil, 2 + 3 + 1},
 		{"disable refused", failDisable, nil, 1},
 		{"logout transport error", failLogout, nil, 2},
-		{"binding delete refused", sent(), failDelete, 2 + 1},
+		{"binding delete refused", sent(), failDelete, 2 + 3 + 1}, // the three refused, and the identity resource behind them is tried too
 	}
 	want := 0
 	for _, s := range scenarios {
