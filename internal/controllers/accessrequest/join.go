@@ -30,6 +30,11 @@ const (
 	// created for. It is information, never a binding: nothing is owned by it.
 	AnnotationAccessRequest = "access.krateo.io/access-request"
 
+	// AnnotationAccessRequestUID says which one of that name: a request deleted
+	// and made again under the same name is another request. Memberships made
+	// before this annotation existed do not carry it and are not patched.
+	AnnotationAccessRequestUID = "access.krateo.io/access-request-uid"
+
 	// joinWait is how long a created GroupMembership may stay short of Member
 	// before the request says so with a Warning event; it keeps waiting, and
 	// the set-password email is not sent, until the membership is in effect.
@@ -121,5 +126,6 @@ func (e *external) newMembership(cr *accessrequestv1alpha1.AccessRequest) *group
 		ExpectedUserID: cr.Status.KeycloakUserID,
 	})
 	gm.Annotations[AnnotationAccessRequest] = cr.Name
+	gm.Annotations[AnnotationAccessRequestUID] = string(cr.UID)
 	return gm
 }
