@@ -883,6 +883,9 @@ first). With it off nothing is sent to a CRM and `status.crm` is never written. 
 provider-neutral verbs: **copy** a new request, **record the outcome** on the copy, and **clean up** at retention. The CRM
 itself failing never blocks the request: it is recorded, retried on a doubling backoff (`status.crm.nextAttemptAt`) and
 surfaced as `CRMSynced=False` (`status.crm.provider` names the provider).
+Switching `accessRequest.crm.enabled` on also copies the requests from the portal that already exist (undecided, approved or refused),
+exactly once each, unless their data has been cleaned up already or their retention window is at its end; whoever wants to avoid that
+must delete those requests before switching it on.
 
 With the **HubSpot provider** (`accessRequest.crm.hubspot`), a portal request is submitted once to a HubSpot form (Forms API
 v3, with the legal consent); the contact's `krateo_demo_access` (`approved` once the user exists, `rejected`, `active` on
