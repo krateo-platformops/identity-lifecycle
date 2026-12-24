@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -268,6 +269,10 @@ func (f *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		switch in["statusState"] {
 		case "SUBSCRIBED":
+			if f.subPosts == nil {
+				f.subPosts = map[string][]map[string]any{}
+			}
+			f.subPosts[emailOf("/communication-preferences/2026-09/statuses/")] = append(f.subPosts[emailOf("/communication-preferences/2026-09/statuses/")], in)
 			f.subs[emailOf("/communication-preferences/2026-09/statuses/")] = true
 		case "UNSUBSCRIBED":
 			delete(f.subs, emailOf("/communication-preferences/2026-09/statuses/"))
@@ -708,7 +713,9 @@ func TestTheBodyVariantsLeaveOutOnePartAtATime(t *testing.T) {
 }
 
 func TestTheStatusNoticeProbeRunsWithBothKeysAndThePersonWhoUnsubscribed(t *testing.T) {
-	s := noticeSuite(t, newStandIn())
+	f := newStandIn()
+	f.needBasis = true // HubSpot does not catch a missing basis for us (it accepted one even with the setting on): the call must carry one
+	s := noticeSuite(t, f)
 	s.cfg = hubspot.Config{NewsletterConsentText: "Newsletter."}
 	n := &noticeRun{s: s, names: []string{"hs_legal_basis", "hs_consent_x", "email"}}
 	n.statusNotice(context.Background())
@@ -720,6 +727,24 @@ func TestTheStatusNoticeProbeRunsWithBothKeysAndThePersonWhoUnsubscribed(t *test
 		if !strings.Contains(got[k], "status 200") || !strings.Contains(got[k], "subscribed true") || !strings.Contains(got[k], "hs_legal_basis \"\"") {
 			t.Errorf("%s: %s", k, got[k])
 		}
+	}
+	if n.notTicked == "" || len(f.subPosts[strings.ToLower(n.notTicked)]) != 0 {
+		t.Errorf("no status call for a person who did not tick: %q %v", n.notTicked, f.subPosts[strings.ToLower(n.notTicked)])
+	}
+	if !strings.Contains(got["newsletter not ticked"], "no status call is made") || !strings.Contains(got["newsletter not ticked"], "subscribed false") {
+		t.Errorf("%s", got["newsletter not ticked"])
+	}
+	calls := 0
+	for e, l := range f.subPosts {
+		for _, in := range l {
+			calls++
+			if in["legalBasis"] != "CONSENT_WITH_NOTICE" || strings.TrimSpace(fmt.Sprint(in["legalBasisExplanation"])) == "" {
+				t.Errorf("a subscription call for %s carries no legal basis or no explanation: %v", e, in)
+			}
+		}
+	}
+	if calls < 3 {
+		t.Errorf("both keys and the person who unsubscribed: %d calls", calls)
 	}
 	if !strings.Contains(got["a person who unsubscribed earlier"], "the same call again: status 200") {
 		t.Errorf("%s", got["a person who unsubscribed earlier"])

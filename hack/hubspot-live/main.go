@@ -115,7 +115,7 @@ func run() int {
 		}
 		// The controller's own copy path first, then the checks that depend on it. Each scenario makes its own contacts, so one that fails
 		// does not stop the others.
-		s.scenarioCopyPath(ctx)
+		finishCopy := s.scenarioCopyPath(ctx)
 		if !s.scenarioSubscriber(ctx) {
 			s.rep.fail("program", "subscriber check", "the controller's check did not report a subscribed contact as subscribed (or its set-up failed): read the rows of its section; the other removal scenarios run on their own set-up")
 		}
@@ -130,6 +130,7 @@ func run() int {
 		s.scenarioNotice(ctx)
 		s.scenarioBasisKept(ctx)
 		s.scenarioRights(ctx)
+		finishCopy() // the late contacts of the copy-path probe, waited for in the background up to 15 minutes
 		s.rep.info("program", "made-up addresses used", fmt.Sprintf("%d (every one is erased again by the clean-up)", len(s.emails)))
 	}()
 	s.reportOut()

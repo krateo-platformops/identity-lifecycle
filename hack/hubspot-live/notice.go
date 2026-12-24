@@ -370,6 +370,7 @@ type noticeRun struct {
 	blindCons     bool     // control (i) did not show a consent
 	blindSub      bool     // control (ii) did not show a subscription
 	measured      time.Duration
+	notTicked     string          // the address of the person who did not tick the newsletter (a test reads it)
 	v3Baseline    map[string]bool // the v3 status lines of a contact made only through the contacts API
 }
 

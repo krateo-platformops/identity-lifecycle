@@ -25,6 +25,10 @@ import (
 // How long the copy-path probe waits for each contact, and how often it asks.
 var copyPathWait, copyPathPoll = 120 * time.Second, 4 * time.Second
 
+// A contact that has not appeared by then is waited for in the background, up to copyPathLate, with one search a minute whose HTTP status is
+// kept; the scenarios that follow go on meanwhile and the result is printed at the end.
+var copyPathLate, copyPathLatePoll = 15 * time.Minute, time.Minute
+
 // bodyVariant returns the body with some parts left out: the context, the named fields, the communications.
 func bodyVariant(body []byte, dropContext bool, dropFields []string, dropComms bool) []byte {
 	var m map[string]any
@@ -69,7 +73,8 @@ type probeSend struct {
 	lastErr             string
 }
 
-func (s *suite) scenarioCopyPath(ctx context.Context) {
+// scenarioCopyPath returns a function that waits for the late contacts, prints their rows and must be called once before the clean-up.
+func (s *suite) scenarioCopyPath(ctx context.Context) (finish func()) {
 	const sec = "copy path"
 	cl := hubspot.New(s.cfg)
 	full := func(email string) []byte {
@@ -132,11 +137,52 @@ func (s *suite) scenarioCopyPath(ctx context.Context) {
 		}
 		time.Sleep(copyPathPoll)
 	}
+	late := make(chan struct{})
+	var lateLog []string // written only by the goroutine, read after it is done
+	go func() {
+		defer close(late)
+		for time.Since(start) < copyPathLate && ctx.Err() == nil {
+			open := 0
+			for _, p := range sends {
+				if !p.seen {
+					open++
+				}
+			}
+			if open == 0 {
+				return
+			}
+			time.Sleep(copyPathLatePoll)
+			var st []string
+			for _, p := range sends {
+				if p.seen {
+					continue
+				}
+				ct, w, err := cl.FindContact(ctx, s.ctrlTok, hubspot.ContactRef{Email: p.email})
+				p.lastStatus, p.lastErr = w.Status, ""
+				if err != nil {
+					p.lastErr = redact(err.Error())
+				}
+				if err == nil && ct != nil {
+					p.seen, p.seenAfter = true, time.Since(start)
+				}
+				st = append(st, fmt.Sprintf("%s: %d", p.name, p.lastStatus))
+			}
+			lateLog = append(lateLog, fmt.Sprintf("%s after the first send: search status %s", time.Since(start).Round(time.Second), strings.Join(st, ", ")))
+		}
+	}()
+	return func() {
+		<-late
+		s.copyPathRows(sends, lateLog)
+	}
+}
+
+func (s *suite) copyPathRows(sends []*probeSend, lateLog []string) {
+	const sec = "copy path"
 	var missing []string
 	for _, p := range sends {
-		res := fmt.Sprintf("the contact search never found it within %s; last search status %d%s", copyPathWait, p.lastStatus, noteIf(p.lastErr))
+		res := fmt.Sprintf("NOT WITHIN %s; last search status %d%s", copyPathLate, p.lastStatus, noteIf(p.lastErr))
 		if p.seen {
-			res = "contact found " + p.seenAfter.Round(time.Second).String() + " after the first send"
+			res = fmt.Sprintf("contact found %d seconds after the first send", int(p.seenAfter.Seconds()))
 		} else {
 			missing = append(missing, p.name)
 		}
@@ -146,6 +192,9 @@ func (s *suite) scenarioCopyPath(ctx context.Context) {
 		} else {
 			s.rep.info(sec, p.name, line)
 		}
+	}
+	if len(lateLog) > 0 {
+		s.rep.info(sec, "searches while waiting", strings.Join(lateLog, " | "))
 	}
 	if len(missing) == 0 {
 		s.rep.info(sec, "difference", "every send got its contact: the copy path's body is not what keeps the contact away")
@@ -208,6 +257,13 @@ func (n *noticeRun) statusNotice(ctx context.Context) {
 			}
 		}
 		return fmt.Sprintf("the controller's own check: subscribed %v, error %v | %s", sub.Subscribed, errOrNil(err), strings.Join(found, " | "))
+	}
+	// Not ticked: no such call is made. The form is sent with no legal part and nothing else; the status is only read.
+	if email, why := person("nn"); email == "" {
+		s.rep.info(sec, "newsletter not ticked", why)
+	} else {
+		n.notTicked = email
+		s.rep.info(sec, "newsletter not ticked", "no status call is made for this person | afterwards: "+afterwards(email))
 	}
 	for _, k := range []struct {
 		who string
