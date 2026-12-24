@@ -1044,6 +1044,9 @@ expect "$(gmj '{.spec.username}/{.spec.group}/{.spec.identityProvider.realm}')" 
 expect "$(gmj '{.metadata.ownerReferences}')" "" "the GroupMembership has no ownerReference (the request owns nothing its deletion removes)"
 expect "$(gmj '{.metadata.labels.identity\.krateo\.io/user}/{.metadata.annotations.identity\.krateo\.io/username}/{.metadata.annotations.access\.krateo\.io/access-request}')" \
   "e2eada/e2eada/$R" "labelled for the leaver (user label and username annotation) and naming the request"
+R_UID=$(ar "$R" '{.metadata.uid}')
+[ -n "$R_UID" ] && pass "control: the request has a UID ($R_UID)" || fail "the request's UID could not be read"
+expect "$(gmj '{.metadata.annotations.access\.krateo\.io/access-request-uid}')" "$R_UID" "and its UID"
 expect "$(gmj '{.status.phase}/{.status.member}')" "Member/true" "the GroupMembership reports Member (read from Keycloak by the KOG)"
 expect "$(ar "$R" '{.status.group}')" "/tenants" "status.group is the path"
 expect "$(kubectl -n $NS get keycloakusergroupmemberships.keycloak.ogen.krateo.io "$GMN" -o jsonpath='{.spec.group}/{.status.member}' 2>/dev/null)" "/tenants/true" "the KOG object of keycloak-config-kog exists for it and reports the member"
