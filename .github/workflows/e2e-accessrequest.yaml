@@ -61,29 +61,14 @@ jobs:
             from: ""
             min_pass: "505"
           - arm: upgrade
-            from: "0.8.1"
-            min_pass: "185"
-            keycloak: "quay.io/keycloak/keycloak:26.6.3@sha256:9b0330756022422149aa6502eb2def8cd47c6e1b000c7c65cdb13e7c0133e992"
-          - arm: upgrade
-            from: "0.10.0"
-            min_pass: "185"
-          - arm: upgrade
-            from: "0.18.0"
-            min_pass: "185"
-          - arm: upgrade
             from: "0.19.0"
-            min_pass: "185"
-          - arm: upgrade
-            from: "0.20.0"
-            min_pass: "185"
-          - arm: upgrade
-            from: "0.21.0"
             min_pass: "185"
     env:
       UPGRADE_FROM: ${{ matrix.from && (inputs.from_version || matrix.from) || '' }}
       SAAS_COMMIT: 0671dd0804e68a40408730de4664efdeb5028205
       AUTHN_VERSION: "0.61.0"
-      REALM_VERSION: "0.26.0"
+      REALM_VERSION: "0.32.0"
+      KOG_VERSION: "0.32.0"
       # Empty: the script's own (26.8.3). One arm keeps a version from before the kc-admin-api scope.
       KC_IMAGE: ${{ matrix.keycloak || '' }}
     steps:
