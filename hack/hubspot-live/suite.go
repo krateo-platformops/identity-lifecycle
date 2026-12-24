@@ -273,7 +273,7 @@ func (s *suite) createForm(ctx context.Context, kind string, legal map[string]an
 				"submitColor": "#ff7a59", "submitAlignment": "left", "submitFontColor": "#ffffff", "submitSize": "12px",
 			},
 		},
-		"fieldGroups": groups,
+		"fieldGroups":         groups,
 		"legalConsentOptions": legal,
 	}
 	st, b, err := s.admin.do(ctx, "POST", "/marketing/v3/forms", body)
