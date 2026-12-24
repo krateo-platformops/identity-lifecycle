@@ -1055,7 +1055,7 @@ the form, for each of the two ticks (the text shown and confirmed before the req
   person ticked it and `newsletterSubscriptionTypeId` is set: the controller READS the status of that subscription type first
   (`communication_preferences.read`); SUBSCRIBED: nothing is sent; no entry or not specified: ONE write subscribes the address with the
   legal basis `CONSENT_WITH_NOTICE` and the recorded newsletter text as its explanation (`communication_preferences.write`, the
-  **fourth right** of the token, needed only for a notice with the newsletter); UNSUBSCRIBED: never written, the person's own choice
+  **fourth right** of the token, needed only for a notice with the newsletter; measured in a test account: a token with the three other rights is refused for this write with 403, and a token with a wider set-up key is accepted (the write answered 200, the status then read SUBSCRIBED with the basis `CONSENT_WITH_NOTICE`); that the name `communication_preferences.write` is the one HubSpot gives the scope is not yet measured); UNSUBSCRIBED: never written, the person's own choice
   stays; anything unclear or an error: nothing is sent and it is tried again on the usual back-off. A read comes before every write,
   so a restart or a lost answer never sends it twice blindly. The result is `status.crm.newsletterResult` (`already`, `set`,
   `leftalone`) with `newsletterAt`; its failures (`newsletterFailures`, `newsletterNextAttemptAt`) are kept apart, so that it never

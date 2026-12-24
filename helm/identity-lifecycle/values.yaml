@@ -491,7 +491,7 @@ accessRequest:
       # provider hubspot, storeRef.name and remoteKey. The token needs the scopes
       # crm.objects.contacts.read and crm.objects.contacts.write (find, also before the copy is sent, update, archive, and the permanent delete with contactRemoval erase) and
       # communication preferences read (the newsletter subscription check), and, ONLY when the first tick is a notice (consent.processing.kind
-      # "notice") and the person ticks the newsletter, communication_preferences.write (the newsletter is then set by a step of its own after the copy): see the README.
+      # "notice") and the person ticks the newsletter, communication_preferences.write (the newsletter is then set by a step of its own after the copy; measured: a token without this right is refused with 403; the scope's name as HubSpot gives it is not yet measured): see the README.
       externalSecret:
         enabled: false
         storeRef:
