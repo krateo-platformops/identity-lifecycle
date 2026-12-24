@@ -488,8 +488,9 @@ BID=$(A "$KC/admin/realms/$REALM/users?username=bob.e2e&exact=true" | jq -r '.[0
 expect "$(ev_of FEDERATED_IDENTITY_LINK | jq -r --arg u "$BID" '[.[] | select(.userId == $u and .details.identity_provider == "corp")] | length')" "1" "Keycloak stored one FEDERATED_IDENTITY_LINK for the existing person"
 expect "$(ev_of REGISTER | jq -r --arg u "$BID" '[.[] | select(.userId == $u)] | length')" "0" "the existing person got no REGISTER"
 # The person removes their own link through the account API.
+# (Without "Accept: application/json" the same address answers as the account page, and a DELETE is a 405.)
 BT=$(curl -s "$KC/realms/$REALM/protocol/openid-connect/token" -d grant_type=password -d client_id=app-a -d "username=$(typed bob).E2E" --data-urlencode "password=$UPW" | jq -r '.access_token // empty')
-CODE=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: Bearer $BT" "$KC/realms/$REALM/account/linked-accounts/corp")
+CODE=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE -H "Accept: application/json" -H "Authorization: Bearer $BT" "$KC/realms/$REALM/account/linked-accounts/corp")
 expect "$CODE" "204" "the person removes the link through the account API"
 expect "$(ev_of REMOVE_FEDERATED_IDENTITY | jq -r --arg u "$BID" '[.[] | select(.userId == $u and .details.identity_provider == "corp")] | length')" "1" "Keycloak stored one REMOVE_FEDERATED_IDENTITY"
 read -r K R <<<"$(settle 180)"
