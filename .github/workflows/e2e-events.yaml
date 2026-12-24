@@ -53,7 +53,9 @@ jobs:
           export KUBECONFIG="$RUNNER_TEMP/kind.kubeconfig"
           kind create cluster --name events --kubeconfig "$KUBECONFIG" --wait 120s
           kind load docker-image identity-lifecycle:e2e --name events
-          IL_IMAGE=identity-lifecycle:e2e bash hack/e2e-events.sh 2>&1 | tee "$RUNNER_TEMP/e2e.log"
+          # The published chart the way back goes to: the last one WITHOUT the eventsReader key. Unset, the script takes the latest published one,
+          # which has the key as soon as the reader is released.
+          OLD_CHART_VERSION=0.25.0 IL_IMAGE=identity-lifecycle:e2e bash hack/e2e-events.sh 2>&1 | tee "$RUNNER_TEMP/e2e.log"
       - name: PASS and FAIL lines
         if: always()
         run: grep -E '^(PASS|FAIL|ALL PASS|[0-9]+ FAILED)' "$RUNNER_TEMP/e2e.log" || true
