@@ -1,5 +1,17 @@
 # Log
 
+## 0.27.0
+
+- TLS for internal connections, an option: `identityProvider.caBundle` (a ConfigMap and a key, default empty) is a private CA for every call to
+  Keycloak (all controllers, the groups service and the events reader), trusted in addition to the system roots and re-read at every call. It applies to `https://`
+  addresses without `insecure` only: an object (or a realm of `eventsReader.realms`) whose own address is `http://` or has `insecure: true` works as before. The chart refuses the bundle
+  together with a non-https `accessRequest.keycloak.url` or `groups.keycloak.url`, or with `accessRequest.keycloak.insecure`. With the default the render
+  and the calls are the same as before. Order: bundle on, addresses to https one by one, then the http listener off in Keycloak.
+
+- BREAKING, CRM (HubSpot): `contactRemoval` with `erase` needs `newsletterSubscriptionTypeId`; the render refuses it without (a setting that was accepted before is refused now), and the controller refuses to start with it.
+
+- The 409 sentence for a changed consent text no longer says "consent": it says "text", because the first tick may be a notice.
+
 ## 0.26.0
 
 - New, off by default: `identity-lifecycle events`, a reader that writes the identity provider's own stored events (Keycloak's user

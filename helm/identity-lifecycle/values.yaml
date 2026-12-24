@@ -112,6 +112,16 @@ identityProvider:
   # keeps the broad grant until secretNamespaces is removed (in the same change). Through
   # the installer that removal needs an explicit unset, since an omitted key is preserved.
   secretNamespaces: []
+  # TLS for internal connections, an option: a private CA for EVERY https call to Keycloak, whoever makes it (the controllers, whatever
+  # object names the address, the groups service and the events reader). Name the ConfigMap key that holds it, for example the one a trust-manager Bundle
+  # publishes into this namespace. It is trusted IN ADDITION to the system roots, verification is never skipped, and the file is read
+  # again at every call (a renewed CA needs no restart). The render fails when it is set with an address that is not https:// (the
+  # accessRequest and the groups address) or with accessRequest.keycloak.insecure. A UserLifecycle, GroupMembership or
+  # AgentRegistrationCleanup, or a realm of eventsReader.realms, whose own address is still http://, or that sets insecure, keeps working as before. Order: set the bundle,
+  # move the addresses to https one by one, then switch the http listener off in Keycloak. Empty configMap = the system roots only, as before.
+  caBundle:
+    configMap: ""
+    key: ca.crt
 
 # Downstream identity custom resources the controller may de-provision
 # (UserLifecycle spec.identityResources). Each entry grants list + delete on exactly
@@ -338,7 +348,7 @@ accessRequest:
   # A request is deleted only once its decision (who decided, the outcome) is CONFIRMED in the
   # audit trail: the controller emits the decision record and waits for the OTLP endpoint to
   # accept it (a 2xx), then stores that in status.audit.decisionRecordedAt. It emits a second
-  # record ("access request data deleted after retention", the request's uid, no personal data)
+  # record ("access request data deleted after retention", the request's uid and the chosen username: pseudonymous, no name, email address, company, phone or reason)
   # and waits for its acceptance too, before it deletes. If either cannot be confirmed (the audit
   # plane is off: OTEL_ENABLED unset, or the endpoint is down) the request is KEPT, past the window if need be,
   # with the condition RetentionBlocked and a Warning event, and retried. Retention without the audit
@@ -468,6 +478,8 @@ accessRequest:
       # under every value. A contact counts as created by the request only when HubSpot held no contact for the
       # address just before the copy was sent (asked then, with crm.objects.contacts.read) and its creation date is
       # not before the copy, and it is not subscribed to the newsletter.
+      # Without newsletterSubscriptionTypeId (0) no subscription is checked; only this ONE type is ever checked. archive and keep work
+      # without it; erase needs it (the render refuses erase while the number is 0).
       #   keep:    the contact stays; only the properties the controller wrote are emptied.
       #   archive (default): HubSpot's archive. The contact can be restored in HubSpot for 90 days.
       #   erase:   HubSpot's permanent delete (GDPR delete), by the contact's object id. It CANNOT be undone,
@@ -499,8 +511,8 @@ accessRequest:
           name: ""                   # required when enabled
         remoteKey: ""                # required when enabled
         refreshInterval: 1h
-  # Consent texts and their versions, so that a consent can be shown to have been given to a
-  # given text (a request records the version, the text's SHA-256 and the time, unchangeably).
+  # Consent texts and their versions, so that it can later be shown which text a person was shown
+  # and confirmed (a request records the version, the text's SHA-256 and the time, unchangeably).
   # OFF by default: nothing below renders, the intake and the form are as before, and the CRM copy
   # uses crm.hubspot.processingConsentText / newsletterConsentText.
   # On, the intake serves the offered texts on GET /request-access/api/v1/config, and a form must
@@ -536,13 +548,13 @@ accessRequest:
   #     enabled: true
   #     defaultLanguage: en
   #     processing:
-  #       kind: consent          # or notice: required, no default (see below)
+  #       kind: notice           # "consent" is the other possible value: required, no default (see above)
   #       current: "2026-12"
   #       versions:
   #         - name: "2026-12"
   #           texts:
   #             - language: en
-  #               text: "EXAMPLE TEXT: I agree to the processing of my personal data to handle this request."
+  #               text: "EXAMPLE TEXT: I have read the privacy notice and understand how my details are used to handle my request."
   #               sha256: ""   # optional: the render fails if the text stops hashing to it
   #               noticeUrl: ""  # optional, processing texts only: the address of the privacy notice that
   #                              # goes with this text (absolute https, a host, no user name or password, no

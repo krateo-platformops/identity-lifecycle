@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/cabundle"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/httpx"
 )
 
@@ -28,6 +29,11 @@ type KeycloakOpts struct {
 	ClientSecret string
 	// Insecure skips TLS verification.
 	Insecure bool
+	// CAFile is a PEM bundle of a private CA, trusted IN ADDITION to the system roots for every call to Keycloak (TLS for internal
+	// connections, an option). The file is read again at every call, so a renewed CA is followed without a restart. Empty: the process's
+	// default (SetDefaultCAFile) for an https address without Insecure, and otherwise the system roots only, as ever. A file given here is
+	// refused together with Insecure and with an address that is not https://, and a file that is missing or holds no certificate stops the call before anything is sent: no call is made.
+	CAFile string
 	// PageSize is how many members GroupMembers asks for at a time; 0 is
 	// DefaultMemberPageSize.
 	PageSize int
@@ -56,8 +62,23 @@ func (k *Keycloak) Pinned(id string) Gateway {
 
 // NewKeycloak returns a Gateway backed by the Keycloak admin REST API.
 func NewKeycloak(opts KeycloakOpts) *Keycloak {
+	// The process's default bundle serves an https address that verifies, and nothing else: an address that is http:// or insecure
+	// works exactly as without the option (so addresses can be moved to https one by one, in any order). Only a file asked for
+	// explicitly is refused together with either.
+	if opts.CAFile == "" && !opts.Insecure && strings.HasPrefix(strings.ToLower(opts.BaseURL), "https://") {
+		opts.CAFile = DefaultCAFile()
+	}
 	transport := http.DefaultTransport
-	if opts.Insecure {
+	switch {
+	case opts.CAFile != "" && opts.Insecure:
+		transport = refusingTransport{errCAWithInsecure}
+	case opts.CAFile != "" && !strings.HasPrefix(strings.ToLower(opts.BaseURL), "https://"):
+		transport = refusingTransport{errCANotHTTPS}
+	case opts.CAFile != "":
+		// In addition to the system roots: an installation may have a public certificate on Keycloak and switch over later. The default
+		// transport is cloned, so HTTPS_PROXY and NO_PROXY are honoured; no redirect is followed (below).
+		transport = cabundle.New(opts.CAFile, true)
+	case opts.Insecure:
 		// The default transport, so HTTPS_PROXY and NO_PROXY are honoured here too; only the verification is changed.
 		tr := http.DefaultTransport.(*http.Transport).Clone()
 		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec // opt-in via spec.identityProvider.insecure

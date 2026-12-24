@@ -1048,7 +1048,7 @@ resource once it has.
 
 Off by default: with it off, nothing here exists and the form, the config route and the CRM copy are as before.
 
-A consent can later be shown to have been given **to a given text** only if the request records which text. With
+It can later be shown which text a person was shown and confirmed only if the request records **which text**. With
 `accessRequest.consent.enabled`, the texts live in one place, the values, and a request records, unchangeably, the
 **version id** of the text the requester was shown, the **SHA-256** of that text and the **time** the intake accepted
 the form, for each of the two ticks (the text shown and confirmed before the request is processed; the newsletter).
@@ -1097,7 +1097,7 @@ the form, for each of the two ticks (the text shown and confirmed before the req
   `processingConsentVersion` with the request, and `newsletterConsentVersion` when `consentNewsletter` is true. The HubSpot webhook takes the
   same two ids as the keys `consent_processing_version` and `consent_newsletter_version`.
 - **Refusals** are `409` with `{"error": <a sentence>, "code": ..., "fields": [...]}` and nothing is filed:
-  `"code":"ConsentTextChanged"` (`"error":"the consent text has changed, please read it again"`) when a version is missing, unknown or not
+  `"code":"ConsentTextChanged"` (`"error":"the text has changed, please read it again"`) when a version is missing, unknown or not
   the one offered now, with `fields` naming every one that does not fit (`processingConsentVersion`, `newsletterConsentVersion`), and
   `"code":"ConsentNotOffered"` (`"error":"this consent is not offered"`, `fields: ["consentNewsletter"]`) when `consentNewsletter` is true but
   the newsletter is not offered. An invalid entry is answered first, with today's `400` and no `code`; then ConsentTextChanged, then
@@ -1278,11 +1278,13 @@ provisioning has settled.
 
 1. the controller emits the record `accessrequest.decision` (actor: the decider, from the server-side stamp, so a
    decision stamped by Kyverno is covered; body `access request approved` or `access request rejected`; the object is
-   the request, by uid; no name, email, company, phone or reason), and waits until the OTLP exporter reports that the
+   the request: its uid and its name, which is derived from the email address; the
+   affected user is the username the requester chose. The record is pseudonymous: it holds no person's name, email
+   address, company, phone or reason), and waits until the OTLP exporter reports that the
    endpoint **accepted** it (an HTTP 2xx). Only then does it write `status.audit.decisionRecordedAt` (and
    `status.audit.recordedDecidedAt`, the `status.decidedAt` it stands for: a later decision needs its own record);
 2. once `now - status.decidedAt` reaches the window, it emits a second record, `accessrequest.retention_delete`
-   (`access request data deleted after retention`; the request is named by its uid only, not its name, which is a hash of the email address; no personal data), waits for its acceptance too,
+   (`access request data deleted after retention`; the request is named by its uid only, not by its name, which is derived from the email address; the affected user is the username the requester chose, as in the decision record and in the records of the CRM cleanup; the record is pseudonymous and holds no person's name, email address, company, phone or reason), waits for its acceptance too,
    and only then deletes the request. The record comes first: a delete that then fails is retried and records again.
 
 If either cannot be confirmed (the audit plane is off because `OTEL_ENABLED` is unset, or the endpoint is down or
@@ -1293,7 +1295,9 @@ recorded. **Retention without the audit plane is refused at render time**: the c
 `accessRequest.retention.afterDecision` is set without `extraEnv` `OTEL_ENABLED=true` and an OTLP endpoint
 (`OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`); a sink that is down at run time is the keep-and-warn case above. A request decided before retention was turned on has no `status.audit`: its decision is recorded on the
 first pass, and it is deleted only after that, never silently. `krateo_accessrequest_retention_deleted_total` counts
-deletions. Logs and metrics carry no personal data.
+deletions. Metrics carry nothing about a person: their labels are closed sets (a reason, a kind and a result, an audit action and a reason), never a
+name or a username. Logs carry the request's name (derived from the email address) and, for GroupMemberships and UserLifecycles, the username they work on;
+they are written not to carry a person's name, email address, company, phone or reason.
 
 What "confirmed" means: the OTLP endpoint answered 2xx for the record. That is the strongest answer available to a
 component today: the audit library offers no read path (a query or lookup of the audit store; its conformance queries
@@ -1365,9 +1369,9 @@ the controller asks the provider to clean up the copy. HubSpot's cleanup:
   know. Then the contact stays untouched, the request stays with `RetentionBlocked` / `CRMCleanupPending` and a Warning event
   that says no clear answer came, and the cleanup is retried on the growing delay. The legal basis HubSpot names with the status
   is not used for the decision. The older `communication-preferences/v3/status` endpoint is not used (HubSpot lists it as
-  legacy and replaced by the dated one; no fallback). With `newsletterSubscriptionTypeId: 0` no question is asked and a contact
-  our request created is removed: if the CRM account sends newsletters by other ways (an import, another form, a sales
-  action), a contact of ours that was subscribed through them is removed too, so set the type id when the account sends any;
+  legacy and replaced by the dated one; no fallback). With `newsletterSubscriptionTypeId: 0` no question is asked, so no subscription is checked and
+  a contact our request created is archived (`archive`) or kept (`keep`); `erase` needs the number: the render and the controller refuse
+  `contactRemoval` `erase` while it is 0. Only this ONE subscription type is ever checked: a subscription to any other type is not seen;
 - every entry of the subscription type counts (an entry may exist per business unit): one `SUBSCRIBED` means subscribed whatever
   the others say, otherwise one entry that is not clearly "no" is unclear, and an answer that reports errors (`numErrors` or a
   non-empty `errors`) is unclear. **Open point, to be measured and not loosened before:** HubSpot's documentation does not say what
@@ -1466,7 +1470,7 @@ accessRequest:
 
 **Not covered.** The join GroupMembership keeps its annotations `access.krateo.io/access-request` and
 `access.krateo.io/access-request-uid` and its name `<request>-join`. They carry the request's name (a hash of the email
-address) and its UID: pseudonymous identifiers that stay with the membership for as long as it exists (the user account it belongs to still exists). Kubernetes Events name the username, not the requester.
+address) and its UID: pseudonymous identifiers that stay with the membership for as long as it exists (the user account it belongs to still exists). Kubernetes Events on a request are recorded on it, so they carry its name, and their text names the username, not the requester's name or email address.
 
 The controller's Role gains `delete` on `accessrequests` and `patch` on `accessrequests/status` **only when
 `afterDecision` is set**. The window is measured from `status.decidedAt`, the time the controller first acted on the
@@ -1886,6 +1890,26 @@ Keycloak admin REST API (client-credentials service account):
 When no `identityProvider` is configured, session revocation is assumed to be
 handled out-of-band and the controller only performs the reconcile-window
 de-provisioning.
+
+### TLS for internal connections (an option)
+
+`identityProvider.caBundle` (`configMap`, `key`, default empty) names a ConfigMap key that holds a private CA, for EVERY https call to Keycloak, whoever makes
+it: the controllers (UserLifecycle, GroupMembership, AccessRequest and the others that read or write the realm, whatever object names the address), the
+groups service and the events reader (`identity-lifecycle events`, with its own realms: each realm whose `url` is `https://` and has no `insecure` uses it,
+a realm that is still `http://` or sets `insecure` goes on as before). The CA is trusted IN ADDITION to the system roots, so a Keycloak that later gets a publicly signed certificate needs no change;
+verification is never skipped; proxy settings (`HTTPS_PROXY`, `NO_PROXY`) are honoured and no redirect is followed. The ConfigMap is mounted as a
+directory and the file is read again at every call, so a renewed CA arrives without a restart. Empty (the default): the system roots only, and the
+rendered chart is the same as without the key.
+
+What the bundle applies to: an address that is `https://` and does not set `insecure`. A UserLifecycle, GroupMembership or AgentRegistrationCleanup whose
+own address is still `http://`, or that sets `insecure: true`, goes on working exactly as without the option: nothing is refused and nothing changes
+for it. What the chart refuses is only what its own values put side by side: the bundle together with a `accessRequest.keycloak.url` or
+`groups.keycloak.url` that is not `https://`, and the bundle together with `accessRequest.keycloak.insecure` (change them in the same upgrade). A bundle
+file that is missing, empty or without a certificate stops the call to an https address before anything is sent. The CA of authn's internal listener
+(`accessRequest.authn.caBundle`) and of the mail server (`accessRequest.smtp.caBundle`) are separate settings.
+
+The order on a running installation, in three steps: (1) set the bundle; (2) move the addresses to `https://` one by one (an object that is still on
+`http://` is not affected meanwhile); (3) only then switch the http listener off in Keycloak.
 
 ## Audit trail
 

@@ -43,7 +43,7 @@ what `GET /request-access/api/v1/config` now offers.
 | 2 | `values-2-new-version.yaml` | open the form under 1, switch to 2, submit: `409 {"code":"ConsentTextChanged","fields":["processingConsentVersion"]}`; reload and the form offers `2026-12.1` (the old text stays listed in the catalog, but is not offered) |
 | 3 | `values-3-newsletter-away.yaml` | open the form under 1, switch to 3, submit with the newsletter ticked: `409 {"code":"ConsentNotOffered","fields":["consentNewsletter"]}`; reload and the form no longer shows the newsletter |
 
-Go back to 1 between the cases. The answers' sentences are `the consent text has changed, please read it
+Go back to 1 between the cases. The answers' sentences are `the text has changed, please read it
 again` and `this consent is not offered`; the form shows its own wording for each code.
 
 ## The three cases as a script

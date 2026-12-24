@@ -77,6 +77,10 @@ func FromEnv(e crm.Env) (crm.Provider, []string) {
 			missing = append(missing, r.key+" (keep, archive or erase)")
 		}
 	}
+	// A contact is erased for good only after its subscription to the one newsletter type has been checked: erase needs the id.
+	if cfg.NewsletterSubscriptionTypeID == 0 && (cfg.AfterRejection == RemovalErase || cfg.AfterApproval == RemovalErase) {
+		missing = append(missing, "CRM_HUBSPOT_NEWSLETTER_SUBSCRIPTION_TYPE_ID (required with contact removal erase: set the id of the subscription type, or use archive)")
+	}
 	return NewProvider(cfg, tokenFile), missing
 }
 

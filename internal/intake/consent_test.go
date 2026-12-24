@@ -243,7 +243,7 @@ func TestRefusalShapeAndOrder(t *testing.T) {
 	var raw map[string]any
 	_ = json.Unmarshal(w.Body.Bytes(), &raw)
 	if w.Code != http.StatusConflict || len(raw) != 3 || raw["code"] != consent.CodeTextChanged ||
-		raw["error"] != "the consent text has changed, please read it again" {
+		raw["error"] != "the text has changed, please read it again" {
 		t.Fatalf("%d %s", w.Code, w.Body.String())
 	}
 	w = f.post(PathRequests, consentForm(), nil)

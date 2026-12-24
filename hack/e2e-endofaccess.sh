@@ -24,6 +24,9 @@
 #      writes the mark, an administrator can; a person cannot deactivate themselves (kubectl as that person).
 #   9. A username that is not in authn's form (a dot) and authn not asked: GrantsRemoved is False/NameNotMapped and never True, no
 #      namespace is marked, the bindings under that name are still deleted. The other people's usernames are in the platform's form.
+#  10. TLS for internal connections, an option (identityProvider.caBundle): the same Keycloak behind a TLS front whose certificate a CA made here
+#      signs. COUNTER-CHECK first: without the bundle the account is not touched and nothing reaches the front; with it the account is disabled
+#      through the https address; an object that is still on the http address is processed as before with the bundle on (the safe order).
 #   And: no Forbidden in the controller logs; the "grants not removed" line has no name, username or namespace.
 # Secrets are generated per run, live only in variables and in the kind cluster, and are never printed.
 set -uo pipefail
@@ -470,6 +473,89 @@ kubectl -n krateo-system logs deploy/identity-lifecycle-controller --tail=-1 2>/
 expect "$([ "$(grep -vc "$SARA_UID" "$W/limited.txt")" -gt 0 ] && echo some)" "some" "there are Limited lines of people whose grants stayed away"
 expect "$(grep -v "$SARA_UID" "$W/limited.txt" | grep -vc 'limitedByConfig')" "0" "each of those lines says limitedByConfig"
 expect "$([ "$(grep "$SARA_UID" "$W/limited.txt" | grep -vc 'limitedByConfig')" -gt 0 ] && echo some)" "some" "a Limited line of the person whose grants came back does not say it: the alert sees the line"
+
+step "10. TLS for internal connections, an option: a CA bundle for the calls to Keycloak (identityProvider.caBundle)"
+# The same Keycloak (its realm is in its memory) behind a TLS front whose certificate is signed by a CA made here. A person is deactivated
+# through the https address: first WITHOUT the bundle (the counter-check: the system roots do not trust that CA, nothing reaches Keycloak),
+# then with it (the account is disabled, over a verified connection).
+openssl ecparam -name prime256v1 -genkey -noout -out "$W/ca.key" 2>/dev/null
+openssl req -x509 -new -key "$W/ca.key" -sha256 -days 2 -subj "/CN=e2e-internal-ca" -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign" -out "$W/ca.crt" 2>/dev/null
+openssl ecparam -name prime256v1 -genkey -noout -out "$W/tls.key" 2>/dev/null
+openssl req -new -key "$W/tls.key" -subj "/CN=keycloak-tls.idp.svc" -out "$W/tls.csr" 2>/dev/null
+printf 'subjectAltName=DNS:keycloak-tls.idp.svc,DNS:keycloak-tls.idp.svc.cluster.local\nextendedKeyUsage=serverAuth\nbasicConstraints=CA:FALSE\n' > "$W/ext.cnf"
+openssl x509 -req -in "$W/tls.csr" -CA "$W/ca.crt" -CAkey "$W/ca.key" -CAcreateserial -days 2 -sha256 -extfile "$W/ext.cnf" -out "$W/tls.crt" 2>/dev/null
+[ -s "$W/tls.crt" ] && pass "a CA and a certificate signed by it were made" || { fail "the certificate was not made"; exit 1; }
+kubectl -n idp create secret generic keycloak-tls --from-file=tls.crt="$W/tls.crt" --from-file=tls.key="$W/tls.key" >/dev/null
+kubectl -n krateo-system create configmap platform-ca --from-file=ca.crt="$W/ca.crt" >/dev/null
+kubectl -n idp apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: keycloak-tls-conf}
+data:
+  default.conf: |
+    server {
+      listen 8443 ssl;
+      ssl_certificate /tls/tls.crt;
+      ssl_certificate_key /tls/tls.key;
+      location / {
+        proxy_pass http://keycloak.idp.svc:8080;
+        proxy_set_header Host keycloak.idp.svc:8080;
+        proxy_set_header X-Forwarded-Proto https;
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: keycloak-tls}
+spec:
+  selector: {matchLabels: {app: keycloak-tls}}
+  template:
+    metadata: {labels: {app: keycloak-tls}}
+    spec:
+      volumes:
+        - {name: tls, secret: {secretName: keycloak-tls}}
+        - {name: conf, configMap: {name: keycloak-tls-conf}}
+      containers:
+        - name: nginx
+          image: ${NGINX_IMAGE:-nginx:1.27-alpine}
+          ports: [{containerPort: 8443}]
+          volumeMounts:
+            - {name: tls, mountPath: /tls, readOnly: true}
+            - {name: conf, mountPath: /etc/nginx/conf.d}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: keycloak-tls}
+spec: {selector: {app: keycloak-tls}, ports: [{port: 8443, targetPort: 8443}]}
+EOF
+command kubectl -n idp rollout status deploy/keycloak-tls --timeout=300s >/dev/null && pass "the TLS front is up" || { fail "the TLS front"; kubectl -n idp describe pods -l app=keycloak-tls 2>&1 | tail -20; exit 1; }
+A -X POST "$KC/admin/realms/c4/users" -d "{\"username\":\"tlsperson\",\"enabled\":true,\"email\":\"tlsperson@example.invalid\",\"emailVerified\":true}"
+expect "$(enabled tlsperson)" "true" "tlsperson exists and is enabled"
+tls_requests() { kubectl -n idp logs deploy/keycloak-tls 2>/dev/null | grep -c 'openid-connect/token' || true; }
+synced() { kubectl get userlifecycle "$1" -o json | jq -r '[.status.conditions[]? | select(.type == "Synced") | .message] | join(" ")'; }
+ulat() { ul "$1" "$2" "$3" | sed "s#baseURL: http://keycloak.idp.svc:8080#baseURL: https://keycloak-tls.idp.svc:8443#"; }
+ulat tls-person tlsperson Deactivated | kubectl apply -f - >/dev/null
+nap 45
+expect "$(enabled tlsperson)" "true" "COUNTER-CHECK: without the bundle the account is not touched (the system roots do not trust the CA)"
+expect "$(tls_requests)" "0" "COUNTER-CHECK: no request reached Keycloak through the front (the handshake failed)"
+expect "$(synced tls-person | grep -c 'x509')" "1" "COUNTER-CHECK: the condition says the certificate is not trusted"
+values false > "$W/values-ca.yaml"
+helm upgrade il "$W/identity-lifecycle" -n krateo-system -f "$W/values-ca.yaml" --set identityProvider.caBundle.configMap=platform-ca --wait --timeout 5m > "$W/h-ca.log" 2>&1 \
+  && pass "the controller is upgraded with identityProvider.caBundle" || { fail "upgrade with the CA bundle"; cat "$W/h-ca.log"; diagnose; exit 1; }
+expect "$(kubectl -n krateo-system get deploy identity-lifecycle-controller -o json | jq -r '[.spec.template.spec.containers[0].env[] | select(.name == "IDENTITY_LIFECYCLE_KEYCLOAK_CA_FILE") | .value] | join("")')" "/etc/identity-lifecycle/keycloak-ca/ca.crt" "the controller is pointed at the mounted bundle"
+tls_disabled() { [ "$(enabled tlsperson)" = false ]; }
+waitFor 60 tls_disabled \
+  && pass "WITH the bundle the account is disabled through the https address" || fail "tlsperson is still enabled: $(synced tls-person | cut -c1-300)"
+expect "$([ "$(tls_requests)" -ge 1 ] && echo yes)" "yes" "the requests went through the TLS front (the front logged the token request)"
+# The safe order: with the bundle on, an object whose own address is still http:// goes on working exactly as before (no refusal). A new
+# person on the http address is deactivated and processed now, with the bundle already on.
+A -X POST "$KC/admin/realms/c4/users" -d "{\"username\":\"httpperson\",\"enabled\":true,\"email\":\"httpperson@example.invalid\",\"emailVerified\":true}"
+expect "$(enabled httpperson)" "true" "httpperson exists and is enabled"
+ul http-person httpperson Deactivated | kubectl apply -f - >/dev/null
+http_disabled() { [ "$(enabled httpperson)" = false ]; }
+waitFor 60 http_disabled \
+  && pass "WITH the bundle on, an object on the http address is still processed (the account is disabled)" || fail "httpperson is still enabled: $(synced http-person | cut -c1-300)"
+expect "$(synced http-person | grep -c 'https://')" "0" "and no condition complains about the address"
 
 if CTRL_LOGS="$(kubectl -n krateo-system logs deploy/identity-lifecycle-controller --all-containers --tail=-1 2>&1)" && [ -n "$CTRL_LOGS" ]; then
   expect "$(printf '%s\n' "$CTRL_LOGS" | grep -ci forbidden)" "0" "no Forbidden in the controller logs"

@@ -221,3 +221,47 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: "eventsReader"
+
+  - it: gives no CA to the reader without a bundle
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_EVENTS_CA_FILE, value: /etc/identity-lifecycle/keycloak-ca/ca.crt}
+          documentSelector:
+            path: kind
+            value: Deployment
+      - notContains:
+          path: spec.template.spec.volumes
+          content: {name: keycloak-ca, configMap: {name: platform-ca, items: [{key: ca.crt, path: ca.crt}]}}
+          documentSelector:
+            path: kind
+            value: Deployment
+
+  - it: mounts the CA as a directory and points the reader at it, whatever the realms' addresses
+    set:
+      identityProvider.caBundle.configMap: platform-ca
+      eventsReader.realms:
+        - realm: example
+          url: https://keycloak.example.svc:8443
+          clientId: reader
+          clientSecretRef: {name: reader-idp, key: clientSecret}
+        - realm: other
+          url: http://keycloak.example.svc:8080
+          clientId: reader
+          clientSecretRef: {name: reader-idp, key: clientSecret}
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_EVENTS_CA_FILE, value: /etc/identity-lifecycle/keycloak-ca/ca.crt}
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: keycloak-ca, mountPath: /etc/identity-lifecycle/keycloak-ca, readOnly: true}
+      - contains:
+          path: spec.template.spec.volumes
+          content: {name: keycloak-ca, configMap: {name: platform-ca, items: [{key: ca.crt, path: ca.crt}]}}
+      - matchRegex:
+          path: spec.template.spec.containers[0].env[?(@.name == "IDENTITY_LIFECYCLE_EVENTS_REALMS")].value
+          pattern: '"url":"http://keycloak.example.svc:8080"'

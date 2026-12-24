@@ -98,6 +98,9 @@ KYVERNO_CHART_VERSION="${KYVERNO_CHART_VERSION:-3.9.2}" # Kyverno v1.19.2 (polic
 KOG_VERSION="${KOG_VERSION:-0.32.0}" OASGEN_VERSION="${OASGEN_VERSION:-1.18.0}" SNOWPLOW_VERSION="${SNOWPLOW_VERSION:-1.12.96}"   # the same as env: of the workflow (the render check compares them)
 REALM_CHART_VERSION="${REALM_CHART_VERSION:-0.26.0}" # only printed: the realm chart is rendered by the caller
 UPGRADE_FROM="${UPGRADE_FROM:-0.20.0}"               # the last published release without AccountInvitation: the upgrade arm starts from it (pinned)
+vge() { [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -1)" = "$1" ]; }   # vge A B: version A >= B
+from_ge() { vge "$UPGRADE_FROM" "$1"; }                                          # the start version is at least $1
+if from_ge 0.22.0; then KNOWN_LINES=2; else KNOWN_LINES=4; fi   # lines of the known difference left against the start version (the GroupMembership controller's two are in it from 0.22.0)
 AUTHN_VERSION="${AUTHN_VERSION:-0.81.0}"   # the reservation arm needs >= 0.82.0 (the workflow gives it AUTHN_VERSION_RESERVATION)
 NS="${NS:-krateo-access-requests}"            # accessRequest.namespace, where invitations live
 ALLOWED="${ALLOWED_GROUP:-/tenants}"          # a group of the realm chart; accountInvitation.allowedGroups
@@ -976,7 +979,9 @@ arm_upgrade_off() {
   mansnap() { helm get manifest "$1" -n krateo-system | manifest_content; kubectl -n krateo-system get role,rolebinding,clusterrole,clusterrolebinding -o name 2>/dev/null | grep -i 'identity-lifecycle'; }
   mansnap il > "$W/before.txt"
   [ "$(wc -l < "$W/before.txt")" -gt 100 ] && pass "the release's manifest was read ($(wc -l < "$W/before.txt") lines)" || die "the released manifest is too short to compare"
-  expect "$(kubectl get crd accountinvitations.identity.krateo.io -o name 2>&1 | grep -c NotFound)" 1 "release $UPGRADE_FROM has no AccountInvitation CRD"
+  # The invitation CRD is in every release from 0.21.0 on; the start versions before it have none.
+  if from_ge 0.21.0; then WANT_NOTFOUND=0 WORD="has the"; else WANT_NOTFOUND=1 WORD="has no"; fi
+  expect "$(kubectl get crd accountinvitations.identity.krateo.io -o name 2>&1 | grep -c NotFound)" "$WANT_NOTFOUND" "release $UPGRADE_FROM $WORD AccountInvitation CRD"
 
   step "U2. before the upgrade, on release $UPGRADE_FROM: one request completed up to the signed-in person, one still open"
   ar_to_mail "$AR_DONE"; ar_to_signed_in "$AR_DONE"
@@ -3105,7 +3110,7 @@ VEOF
     helm template il "$d/chart" -n krateo-system --set accessRequest.authn.usernameCheckCRDVerified=true -f "$d/upgrade_values.yaml" > "$d/tree-off.rendered" 2>"$d/h8.err" || fail "this tree's chart with the feature off does not render: $(tail -c 300 "$d/h8.err")"
     diff <(manifest_content < "$d/released.rendered") <(manifest_content < "$d/tree-off.rendered") > "$d/real.diff"
     read -r K U <<<"$(split_known_diff "$d/real.diff")"
-    expect "$K $U" "4 0" "released chart against this tree with the feature off: only the known difference from other merged work (known $K, unexplained $U)"
+    expect "$K $U" "$KNOWN_LINES 0" "released chart against this tree with the feature off: only the known difference from other merged work (known $K, unexplained $U)"
     [ "$(grep -c 'account-invitation' "$d/tree-off.rendered")" = 0 ] && pass "this tree with the feature off renders no invitation object" || fail "this tree with the feature off renders invitation objects"
     # the groups service stays off, and with it on the same reading sees it (so the zero is not blind)
     [ "$(grep -c 'identity-lifecycle-groups\|IDENTITY_LIFECYCLE_GROUPS' "$d/tree-off.rendered")" = 0 ] && pass "the groups service is off: nothing of it is rendered" || fail "the groups service is rendered with its default values"
@@ -3136,7 +3141,7 @@ VEOF
       && grep -q "image: \"\\?$rr:$rt" "$d/rel2.rendered" && pass "the released chart renders the controller with its own image $rr:$rt" || fail "released render: $(tail -c 300 "$d/rel2.err")"
     diff <(manifest_content < "$d/rel2.rendered") <(manifest_content < "$d/off.rendered") > "$d/real2.diff"
     read -r K U <<<"$(split_known_diff "$d/real2.diff")"
-    expect "$K $U" "4 0" "the arm's real values: the released chart against this tree with the feature off differ in the known lines only (known $K, unexplained $U)"
+    expect "$K $U" "$KNOWN_LINES 0" "the arm's real values: the released chart against this tree with the feature off differ in the known lines only (known $K, unexplained $U)"
   fi
   # the request the fixtures file, and the snapshot comparison (a stand-in kubectl and Keycloak reader)
   chk ar manifest gen_ar e2e-x x@e2e.example.com

@@ -2,14 +2,23 @@ package idpevents
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
 )
@@ -164,5 +173,110 @@ func TestAChangedSecretFileIsReadAgainWhenTheNextTokenIsAsked(t *testing.T) {
 	defer f.mu.Unlock()
 	if len(f.secrets) != 2 || f.secrets[0] != "first-secret" || f.secrets[1] != "second-secret" {
 		t.Fatalf("secrets used: %v", f.secrets)
+	}
+}
+
+// pemOf is the certificate of a test server as a PEM bundle: the server's own certificate stands in for a private CA.
+func pemOf(srv *httptest.Server) []byte {
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+}
+
+func tlsSource(t *testing.T, caFile string) (*KeycloakSource, *httptest.Server) {
+	t.Helper()
+	srv := httptest.NewTLSServer(&fakeKeycloak{events: []byte("[]")})
+	t.Cleanup(srv.Close)
+	rc := RealmConfig{Realm: "example", URL: srv.URL, ClientID: "reader"}
+	return &KeycloakSource{KC: idp.NewKeycloak(RealmOpts(rc, "not-a-real-secret", caFile))}, srv
+}
+
+func TestARealmOverHTTPSWithAPrivateCAIsReadWithTheFileAndNotWithout(t *testing.T) {
+	_, srv := tlsSource(t, "")
+	file := filepath.Join(t.TempDir(), "ca.crt")
+	if err := os.WriteFile(file, pemOf(srv), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rc := RealmConfig{Realm: "example", URL: srv.URL, ClientID: "reader"}
+	with := &KeycloakSource{KC: idp.NewKeycloak(RealmOpts(rc, "not-a-real-secret", file))}
+	if _, err := with.UserEvents(context.Background(), 0, 10); err != nil {
+		t.Fatalf("with the CA file: %v", err)
+	}
+	none := &KeycloakSource{KC: idp.NewKeycloak(RealmOpts(rc, "not-a-real-secret", ""))}
+	if _, err := none.UserEvents(context.Background(), 0, 10); err == nil {
+		t.Fatal("control: without the CA file the private certificate was accepted")
+	}
+}
+
+// otherCA is a self-signed CA certificate made here, as a PEM: a CA that is not the test server's.
+func otherCA(t *testing.T) []byte {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(7), Subject: pkix.Name{CommonName: "another-ca.example.invalid"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+}
+
+func TestARenewedCAFileIsUsedWithoutARestart(t *testing.T) {
+	src, srv := tlsSource(t, "")
+	file := filepath.Join(t.TempDir(), "ca.crt")
+	if err := os.WriteFile(file, otherCA(t), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	src.KC = idp.NewKeycloak(RealmOpts(RealmConfig{Realm: "example", URL: srv.URL, ClientID: "reader"}, "not-a-real-secret", file))
+	if _, err := src.UserEvents(context.Background(), 0, 10); err == nil {
+		t.Fatal("control: the file holds another CA and the read worked")
+	}
+	if err := os.WriteFile(file, pemOf(srv), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	src.mu.Lock()
+	src.tokAt = time.Time{}
+	src.mu.Unlock()
+	if _, err := src.UserEvents(context.Background(), 0, 10); err != nil {
+		t.Fatalf("after the file was renewed, the same client: %v", err)
+	}
+}
+
+func TestTheCAFileIsGivenOnlyToAnHTTPSRealmThatIsNotInsecure(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		rc   RealmConfig
+		want string
+	}{
+		{"https", RealmConfig{URL: "https://kc.example.invalid"}, "/ca.crt"},
+		{"https upper case", RealmConfig{URL: "HTTPS://kc.example.invalid"}, "/ca.crt"},
+		{"http", RealmConfig{URL: "http://kc.example.invalid"}, ""},
+		{"https insecure", RealmConfig{URL: "https://kc.example.invalid", Insecure: true}, ""},
+	} {
+		if got := RealmOpts(c.rc, "x", "/ca.crt").CAFile; got != c.want {
+			t.Errorf("%s: CAFile %q, want %q", c.name, got, c.want)
+		}
+	}
+	if got := RealmOpts(RealmConfig{URL: "https://kc.example.invalid"}, "x", "").CAFile; got != "" {
+		t.Errorf("without a file: %q", got)
+	}
+}
+
+func TestTheCAFileComesFromTheEnvironment(t *testing.T) {
+	env := map[string]string{
+		EnvPrefix + "REALMS":        `[{"realm":"example","url":"https://kc.example.invalid","clientId":"reader","secretFile":"/s"}]`,
+		EnvPrefix + "POSITION_NAME": "p", EnvPrefix + "LEASE_NAME": "l", "POD_NAMESPACE": "ns",
+	}
+	c, err := ConfigFrom(func(k string) string { return env[k] })
+	if err != nil || c.CAFile != "" {
+		t.Fatalf("default: %v %q", err, c.CAFile)
+	}
+	env[EnvPrefix+"CA_FILE"] = "/etc/identity-lifecycle/keycloak-ca/ca.crt"
+	if c, err = ConfigFrom(func(k string) string { return env[k] }); err != nil || c.CAFile != "/etc/identity-lifecycle/keycloak-ca/ca.crt" {
+		t.Fatalf("set: %v %q", err, c.CAFile)
 	}
 }

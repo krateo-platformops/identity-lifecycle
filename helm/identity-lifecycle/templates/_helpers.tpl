@@ -35,6 +35,28 @@ Service account name
 The AccessRequest controller's settings (IDENTITY_LIFECYCLE_AR_*), from .Values.accessRequest.
 Required values fail the render when the controller is enabled without them.
 */}}
+{{/*
+TLS for internal connections: the ConfigMap that holds the CA for every call to Keycloak ("" = none), and the refusals that go with it.
+The messages name the key, never a value the installer typed.
+*/}}
+{{- define "identity-lifecycle.keycloakCA" -}}
+{{- (((.Values.identityProvider).caBundle).configMap) | default "" -}}
+{{- end }}
+
+{{- define "identity-lifecycle.keycloakCACheck" -}}
+{{- if include "identity-lifecycle.keycloakCA" . }}
+{{- if and .Values.accessRequest.enabled (not (hasPrefix "https://" (.Values.accessRequest.keycloak.url | default ""))) }}
+{{- fail "identityProvider.caBundle is set but accessRequest.keycloak.url does not start with https://: a CA bundle only applies to an HTTPS address" }}
+{{- end }}
+{{- if and .Values.accessRequest.enabled .Values.accessRequest.keycloak.insecure }}
+{{- fail "identityProvider.caBundle is set together with accessRequest.keycloak.insecure: the verification is either skipped or done against the bundle, not both" }}
+{{- end }}
+{{- if and .Values.groups.enabled (not (hasPrefix "https://" (.Values.groups.keycloak.url | default ""))) }}
+{{- fail "identityProvider.caBundle is set but groups.keycloak.url does not start with https://: a CA bundle only applies to an HTTPS address" }}
+{{- end }}
+{{- end }}
+{{- end }}
+
 {{- define "identity-lifecycle.accessRequestEnv" -}}
 - name: IDENTITY_LIFECYCLE_AR_ENABLED
   value: "true"
