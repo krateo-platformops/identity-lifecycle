@@ -120,6 +120,7 @@ type endFx struct {
 	failName        string   // only a write to this Namespace is refused
 	failList        bool     // listing Namespaces is refused
 	conflictNS      bool     // a write to a Namespace answers a conflict
+	statusConflicts int      // this many status patches of the UserLifecycle answer a conflict
 	noPolicy        bool     // the dry run is accepted: no policy is in force
 	policyElsewhere bool     // the dry run is refused, but not by our policy
 	failFinal       bool     // the paged read before True fails (410)
@@ -169,22 +170,10 @@ func (x *endFx) funcs() *interceptor.Funcs {
 					return apierrors.NewServiceUnavailable("status write refused")
 				}
 				x.calls = append(x.calls, "status patch")
-				// What the apiserver does with metadata.uid in a patch: it must be the uid of the stored object.
-				if body, err := p.Data(obj); err == nil {
-					var in struct {
-						Metadata struct {
-							UID string `json:"uid"`
-						} `json:"metadata"`
-					}
-					if json.Unmarshal(body, &in) == nil && in.Metadata.UID != "" {
-						cur := &userlifecyclev1alpha1.UserLifecycle{}
-						if err := c.Get(ctx, client.ObjectKeyFromObject(obj), cur); err != nil {
-							return err
-						}
-						if string(cur.GetUID()) != in.Metadata.UID {
-							return apierrors.NewConflict(userlifecyclev1alpha1.SchemeGroupVersion.WithResource("userlifecycles").GroupResource(), obj.GetName(), errors.New("the uid is not the one of the stored object"))
-						}
-					}
+				// A patch of the status of a custom resource has no precondition on metadata.uid: the apiserver ignores it, and so does the fixture.
+				if x.statusConflicts > 0 {
+					x.statusConflicts--
+					return apierrors.NewConflict(userlifecyclev1alpha1.SchemeGroupVersion.WithResource("userlifecycles").GroupResource(), obj.GetName(), errors.New("the object has been modified"))
 				}
 			}
 			return c.SubResource(sub).Patch(ctx, obj, p, opts...)
@@ -1989,7 +1978,7 @@ func TestTheLastReadLooksForTheNamesOfUnknownOwners(t *testing.T) {
 	if err := x.e.kube.Create(context.Background(), rb); err != nil {
 		t.Fatal(err)
 	}
-	x.e.nsReader = x.e.kube
+	x.e.apiReader = x.e.kube
 	v := x.e.finalRead(context.Background(), finalReadNames(names), verdict{status: metav1.ConditionTrue, reason: userlifecyclev1alpha1.ReasonNothingLeft})
 	if v.status == metav1.ConditionTrue {
 		t.Fatal("True with a binding under the name of an unknown owner")

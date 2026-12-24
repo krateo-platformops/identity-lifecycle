@@ -129,7 +129,7 @@ func newAuditFixture(t *testing.T, logger otellog.Logger, gw idp.Gateway, funcs 
 
 	h := at.New(t, logger)
 	return &auditFixture{Harness: h, dyn: dyn, e: &external{
-		kube: kube, dyn: dyn, gw: gw, idpAddress: testIdPURL, nsReader: kube,
+		kube: kube, dyn: dyn, gw: gw, idpAddress: testIdPURL, apiReader: kube,
 		log: logging.NewNopLogger(), rec: plumbingevent.NewNopRecorder(),
 		audit: h.Emitter, excluded: h.Excluded, tracer: h.Tracer,
 	}}

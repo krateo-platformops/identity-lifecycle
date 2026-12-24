@@ -270,7 +270,7 @@ func refsOf(g grants) []grantRef {
 func (e *external) ownerNamespaces(ctx context.Context, names []string) (owned []corev1.Namespace, unattributed []string, err error) {
 	m := e.ul.AccessMark
 	list := &corev1.NamespaceList{}
-	if err := e.nsReader.List(ctx, list, client.MatchingLabels(m.NamespaceSelector)); err != nil {
+	if err := e.apiReader.List(ctx, list, client.MatchingLabels(m.NamespaceSelector)); err != nil {
 		return nil, nil, fmt.Errorf("cannot list the namespaces of people: %w", err)
 	}
 	sort.Slice(list.Items, func(i, j int) bool { return list.Items[i].Name < list.Items[j].Name })
@@ -432,7 +432,7 @@ func (e *external) markedOnActive(ctx context.Context, cr *userlifecyclev1alpha1
 		sel[k] = v
 	}
 	list := &corev1.NamespaceList{}
-	if err := e.nsReader.List(ctx, list, client.MatchingLabels(sel)); err != nil {
+	if err := e.apiReader.List(ctx, list, client.MatchingLabels(sel)); err != nil {
 		return nil, fmt.Errorf("cannot list the marked namespaces: %w", err)
 	}
 	if len(list.Items) == 0 {
@@ -530,8 +530,7 @@ func decide(s endState) verdict {
 		// Deleting does not finish this by itself: with the settings as they are, whatever makes the bindings makes them again.
 		v := no(userlifecyclev1alpha1.ReasonLimited, fmt.Sprintf("%d grant(s) are there again after they were deleted: something makes them again, and the settings do not stop that (%s): %s",
 			len(s.deletable), limitedText(s), refsText(s.deletable)))
-		v.limitedByConfig = true
-		return v
+		return v // not limitedByConfig: the person has access, and the alert must see this line
 	case len(s.deletable) > 0:
 		return no(userlifecyclev1alpha1.ReasonWorking, fmt.Sprintf("%d grant(s) are still there and are being deleted: %s; the search is repeated at least %s after the last deletion",
 			len(s.deletable), refsText(s.deletable), s.look))
@@ -625,7 +624,6 @@ func (e *external) observeEnd(ctx context.Context, cr *userlifecyclev1alpha1.Use
 	deletable := refsOf(rest)
 	back := slices.ContainsFunc(deletable, func(r grantRef) bool { return !r.waiting }) // not one the apiserver already is deleting
 	wasWorking := prev.Status == metav1.ConditionFalse && prev.Reason == userlifecyclev1alpha1.ReasonWorking
-	// A binding that is there again after it was deleted: this is not the first pass to find it.
 	// Came back: something that is not waiting to go is there, and a deletion was committed before (status.lastGrantDeletedAt). A binding that
 	// is simply still there, because the disabling or the sign-out has not worked yet, has not come back.
 	e.cameBack = back && cr.Status.LastGrantDeletedAt != nil
@@ -758,7 +756,7 @@ func (e *external) commitChange(ctx context.Context, cr *userlifecyclev1alpha1.U
 	// Only on the object as it was read: a status that was written since (a return to Active, the time of a disabling) is not
 	// overwritten, and nothing is changed by a pass that started from an older state. The conflict ends the pass; the next one
 	// starts from the newer object.
-	patch := map[string]any{"status": map[string]any{field: at}, "metadata": map[string]any{"resourceVersion": rv, "uid": cr.GetUID()}}
+	patch := map[string]any{"status": map[string]any{field: at}, "metadata": map[string]any{"resourceVersion": rv}}
 	body, err := json.Marshal(patch)
 	if err != nil {
 		return err
@@ -789,22 +787,34 @@ func (e *staleObjectError) Error() string {
 
 func (e *staleObjectError) Unwrap() error { return e.err }
 
-// commitDisabled stores at once that this lifecycle disabled the account: status.accountDisabledAt, and sessionsLoggedOutAt removed (there
-// may be sessions from after an earlier logout). First on the object as it was read. When the stored object is newer the same two fields are
-// written once more without the version (they overwrite nothing else, and they are a fact that cannot be found out again), the version is
-// not taken over, and the conflict is returned: the pass ends before anything else is done.
+// disabledTries is how often commitDisabled reads the stored object and writes again, when the object keeps changing.
+const disabledTries = 5
+
+// commitDisabled stores at once that this lifecycle disabled the account: status.accountDisabledAt, status.accountID (the account belongs to
+// the fact: a return to Active enables that account), and sessionsLoggedOutAt removed (there may be sessions from after an earlier logout).
+//
+// First on the object as it was read, with its resourceVersion. When the stored object is newer, the fact is still stored, because it cannot
+// be found out again, and it is stored on the object that is there now: that object is read from the API server (never from the cache), and
+// written only if it is the same object (the uid; an object of the same name made anew is another one, and nothing is written), if its
+// status.accountID is empty or this account, and without replacing a later accountDisabledAt that is stored (that one stays, and counts as
+// recorded). It is written with the resourceVersion of what was read, and when that conflicts too it is read again, disabledTries times,
+// then the pass fails. The object may be Active again by then (spec.state): the fact is written all the same, since it is what lets the
+// return enable the account.
+//
+// Whatever the way, once the object in hand was not the stored one the version is not taken over, and an error ends the pass before
+// anything else is done: the next pass starts from the stored object.
 func (e *external) commitDisabled(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle) error {
 	rv := cr.GetResourceVersion()
 	if rv == "" {
 		return errors.New("cannot record that the account was disabled: the object has no resourceVersion")
 	}
-	// The id of the account belongs to the fact: a return to Active enables that account, also after a pass that ended early.
-	status := map[string]any{"accountDisabledAt": cr.Status.AccountDisabledAt, "sessionsLoggedOutAt": nil}
-	if cr.Status.AccountID != "" {
-		status["accountID"] = cr.Status.AccountID
-	}
-	write := func(patch map[string]any) (string, error) {
-		body, err := json.Marshal(patch)
+	at, id := cr.Status.AccountDisabledAt, cr.Status.AccountID
+	write := func(version string) (string, error) {
+		status := map[string]any{"accountDisabledAt": at, "sessionsLoggedOutAt": nil}
+		if id != "" {
+			status["accountID"] = id
+		}
+		body, err := json.Marshal(map[string]any{"status": status, "metadata": map[string]any{"resourceVersion": version}})
 		if err != nil {
 			return "", err
 		}
@@ -812,7 +822,7 @@ func (e *external) commitDisabled(ctx context.Context, cr *userlifecyclev1alpha1
 		err = e.kube.Status().Patch(ctx, written, client.RawPatch(types.MergePatchType, body))
 		return written.GetResourceVersion(), err
 	}
-	newRV, err := write(map[string]any{"status": status, "metadata": map[string]any{"resourceVersion": rv, "uid": cr.GetUID()}})
+	newRV, err := write(rv)
 	if err == nil {
 		cr.SetResourceVersion(newRV)
 		return nil
@@ -820,10 +830,33 @@ func (e *external) commitDisabled(ctx context.Context, cr *userlifecyclev1alpha1
 	if !apierrors.IsConflict(err) {
 		return fmt.Errorf("cannot record that the account was disabled: %w", err)
 	}
-	if _, err2 := write(map[string]any{"status": status, "metadata": map[string]any{"uid": cr.GetUID()}}); err2 != nil {
-		return fmt.Errorf("cannot record that the account was disabled (%v), after a conflict: %w", err2, err)
+	stale := func(why string) error {
+		return &staleObjectError{what: "that the account was disabled", err: errors.New(why)}
 	}
-	return fmt.Errorf("the object changed during the pass; that the account was disabled is recorded, nothing else is done in this pass: %w", err)
+	for try := 0; try < disabledTries; try++ {
+		fresh := &userlifecyclev1alpha1.UserLifecycle{}
+		if err := e.apiReader.Get(ctx, client.ObjectKeyFromObject(cr), fresh); err != nil {
+			if apierrors.IsNotFound(err) {
+				return stale("the object is gone")
+			}
+			return fmt.Errorf("cannot record that the account was disabled: the stored object cannot be read: %w", err)
+		}
+		if fresh.GetUID() != cr.GetUID() {
+			return stale("an object of the same name was made anew, and it is not written to")
+		}
+		if fresh.Status.AccountID != "" && id != "" && fresh.Status.AccountID != id {
+			return fmt.Errorf("cannot record that the account was disabled: the stored object is about another account, and it is not written to")
+		}
+		if fresh.Status.AccountDisabledAt != nil && at != nil && fresh.Status.AccountDisabledAt.Time.After(at.Time) {
+			return stale("a later disabling is stored and is kept")
+		}
+		if _, err := write(fresh.GetResourceVersion()); err == nil {
+			return stale("it was recorded on the stored object")
+		} else if !apierrors.IsConflict(err) {
+			return fmt.Errorf("cannot record that the account was disabled: %w", err)
+		}
+	}
+	return fmt.Errorf("cannot record that the account was disabled: the object changed %d times in a row, so nothing else is done in this pass", disabledTries)
 }
 
 // joinSentences puts the parts of a message together with "; ", leaving out the empty ones.
@@ -909,7 +942,7 @@ func (e *external) finalRead(ctx context.Context, names []string, v verdict) ver
 	token := ""
 	for {
 		list := &rbacv1.RoleBindingList{}
-		if err := e.nsReader.List(ctx, list, client.Limit(finalPageSize), client.Continue(token)); err != nil {
+		if err := e.apiReader.List(ctx, list, client.Limit(finalPageSize), client.Continue(token)); err != nil {
 			return working(fmt.Sprintf("the last read of all bindings from the API server failed (%v): nothing is reported as done until it has been read to the end", err))
 		}
 		for _, rb := range list.Items {
@@ -923,7 +956,7 @@ func (e *external) finalRead(ctx context.Context, names []string, v verdict) ver
 	}
 	for {
 		list := &rbacv1.ClusterRoleBindingList{}
-		if err := e.nsReader.List(ctx, list, client.Limit(finalPageSize), client.Continue(token)); err != nil {
+		if err := e.apiReader.List(ctx, list, client.Limit(finalPageSize), client.Continue(token)); err != nil {
 			return working(fmt.Sprintf("the last read of all bindings from the API server failed (%v): nothing is reported as done until it has been read to the end", err))
 		}
 		for _, crb := range list.Items {
