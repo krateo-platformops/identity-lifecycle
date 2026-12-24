@@ -28,9 +28,12 @@ const (
 // annotation vouches for it).
 //
 // It is a metadata merge patch (labels and annotations only), never an update
-// of the object, and it does nothing when the label is right, or while the
-// GroupMembership is being deleted. A membership by account id is labelled with the name the provider
-// reports, once known, and relabelled when it changes. spec.username is immutable, so a wrong
+// of the object. It names the UID, which the API server never changes, so it
+// is refused when the object is another one of the name now, and it does not
+// collide with the other writers of a new GroupMembership. It does nothing
+// when the label is right, or while the GroupMembership is being deleted.
+// A membership by account id is labelled with the name the provider reports,
+// once known, and relabelled when it changes. spec.username is immutable, so a wrong
 // value can only come from a hand edit: it is corrected, and the Event says so.
 // No audit record: it is bookkeeping on the object this controller owns, not a
 // change to a user's access.
@@ -70,7 +73,9 @@ func (c *connector) ensureUserLabel(ctx context.Context, cr *groupmembershipv1al
 		}
 		cr.Annotations[userlifecyclev1alpha1.UsernameAnnotation] = username
 	}
-	if err := c.kube.Patch(ctx, cr, client.MergeFrom(before)); err != nil {
+	base := before.DeepCopy()
+	base.UID = "" // so that the patch says which UID it is for
+	if err := c.kube.Patch(ctx, cr, client.MergeFrom(base)); err != nil {
 		before.DeepCopyInto(cr) // what was not written is not what the pass goes on with
 		return fmt.Errorf("cannot set the %s label: %w", userlifecyclev1alpha1.UserLabel, err)
 	}

@@ -7,6 +7,9 @@ import (
 	"testing"
 	"time"
 
+	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	userlifecyclev1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/userlifecycle/v1alpha1"
@@ -52,7 +55,8 @@ func TestAFailedSessionsReadStillDeletesGrantsAndIsNotAnEnd(t *testing.T) {
 }
 
 func TestAFailedSessionsReadWithTheEndOfAccessOffStillDeletesAndTouchesNoCondition(t *testing.T) {
-	x := newEndFx(t, nil)
+	// With the search setting off, a binding without the label is looked for in the namespaces the lifecycle names.
+	x := newEndFx(t, nil, func(cr *userlifecyclev1alpha1.UserLifecycle) { cr.Spec.TargetNamespaces = []string{"owned"} })
 	g := &sessionGateway{scriptGateway: x.gateway(t), listErr: errors.New(sessionsServerText)}
 	x.e.gw = g
 	x.makeBinding(t, "owned")
@@ -60,12 +64,15 @@ func TestAFailedSessionsReadWithTheEndOfAccessOffStillDeletesAndTouchesNoConditi
 	if err == nil || !strings.Contains(err.Error(), "open sessions of the account could not be read") {
 		t.Fatalf("the pass ended with %v", err)
 	}
-	if x.bindingsOfPerson(t) != 0 {
-		t.Fatal("the grant was not deleted")
+	// This one, not all of the person: the others of the fixture are in namespaces this lifecycle does not name.
+	if err := x.e.kube.Get(context.Background(), client.ObjectKey{Namespace: "owned", Name: "generated"}, &rbacv1.RoleBinding{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("the grant was not deleted: %v", err)
 	}
 	cr, _ := x.get(t)
-	if c := cr.GetCondition(userlifecyclev1alpha1.TypeGrantsRemoved); c.Status != "" {
-		t.Fatalf("GrantsRemoved was written with the end of access off: %+v", c)
+	for _, c := range cr.Status.Conditions {
+		if c.Type == userlifecyclev1alpha1.TypeGrantsRemoved {
+			t.Fatalf("GrantsRemoved was written with the end of access off: %+v", c)
+		}
 	}
 }
 

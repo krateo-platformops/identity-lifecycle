@@ -879,6 +879,7 @@ func (e *external) persist(ctx context.Context, cr *accessrequestv1alpha1.Access
 	if err != nil {
 		return fmt.Errorf("cannot work out what this pass changed in the status: %w", err)
 	}
+	uid := cr.UID // from before the first write: a refused one may leave cr changed
 	err = e.kube.Status().Update(ctx, cr)
 	if err == nil {
 		e.read = cr.Status.DeepCopy()
@@ -891,6 +892,9 @@ func (e *external) persist(ctx context.Context, cr *accessrequestv1alpha1.Access
 		fresh := &accessrequestv1alpha1.AccessRequest{}
 		if gerr := e.reader.Get(ctx, client.ObjectKeyFromObject(cr), fresh); gerr != nil {
 			return gerr
+		}
+		if fresh.UID != uid { // another request of the same name: nothing of this one is written to it
+			return kerrors.NewNotFound(accessrequestv1alpha1.SchemeGroupVersion.WithResource(accessrequestv1alpha1.AccessRequestResource).GroupResource(), cr.Name)
 		}
 		merged, merr := applyMergePatch(fresh, changes)
 		if merr != nil {
