@@ -768,6 +768,8 @@ check_order hs-us-sub "$UID_USS" "$(em hs-us-sub)" clear "crm contact properties
 check_order hs-us-new "$UID_USN" "$(em hs-us-new)" archive "crm contact archived after retention"
 expect "$(audit_all | jq '[.[] | select(.a["krateo.action"] == "accessrequest.crm_cleanup" and (.raw | test("username|krateo_demo_")))] | length')" 0 "no cleanup record names the form's username property or a CRM property (the affected user is the requester's own username, as in every record of the request)"
 
+keep after-step-6b   # the controller of 6b is replaced by the rollout of 6c: its log (one line per pass of every request) is taken first
+
 step "6c. contactRemoval afterRejection=erase, afterApproval=keep: rejected new contacts are erased by object id; an existing contact, a subscriber and an approved request's contact are kept"
 kubectl -n "$KS" set env deploy/identity-lifecycle-controller IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_FORMS_URL- IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_API_URL- >/dev/null
 helm upgrade il "$W/identity-lifecycle" -n "$KS" -f "$W/il-values.yaml" --set accessRequest.crm.hubspot.contactRemoval.afterRejection=erase --set accessRequest.crm.hubspot.contactRemoval.afterApproval=keep --wait --timeout 5m > "$W/il-up2.log" 2>&1 \
