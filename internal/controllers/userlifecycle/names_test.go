@@ -7,14 +7,23 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	dynfake "k8s.io/client-go/dynamic/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
+	groupmembershipv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/groupmembership/v1alpha1"
 	userlifecyclev1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/userlifecycle/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/authn"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
+	"github.com/krateo-platformops/plumbing/usernames"
+	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
 )
 
 const (
@@ -77,6 +86,10 @@ func (p *pinnedAccount) Account(ctx context.Context, u string) (idp.Account, err
 func (p *pinnedAccount) IsDisabled(context.Context, string) (bool, error) {
 	r := p.it()
 	return r == nil || r.disabled, nil
+}
+
+func (p *pinnedAccount) AccountState(ctx context.Context, u string, _ bool) (idp.State, error) {
+	return stateOf(p, ctx, u)
 }
 
 func (p *pinnedAccount) Disable(context.Context, string) (idp.Write, error) {
@@ -188,7 +201,16 @@ func namesFixture(t *testing.T, acc idp.Account, names nameChecker, change func(
 	if change != nil {
 		change(cr)
 	}
-	f := newReconcileFixture(t, gw, nil, cr)
+	// The API server refuses a write that the admission policy must refuse, as the policy does: the proof that it is in force.
+	funcs := &interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, p client.Patch, opts ...client.PatchOption) error {
+		if _, ok := obj.(*corev1.Namespace); ok {
+			if po := (&client.PatchOptions{}); func() bool { po.ApplyOptions(opts); return len(po.DryRun) > 0 }() {
+				return apierrors.NewForbidden(corev1.Resource("namespaces"), obj.GetName(), errors.New("ValidatingAdmissionPolicy '"+testPolicy+"' with binding 'b' denied request"))
+			}
+		}
+		return c.Patch(ctx, obj, p, opts...)
+	}}
+	f := newReconcileFixture(t, gw, funcs, cr)
 	f.e.names, f.e.answers = names, &nameAnswers{}
 	for _, user := range append(bindings, "someone-else") {
 		if err := f.e.kube.Create(context.Background(), userBinding("of-"+user, user)); err != nil {
@@ -339,7 +361,7 @@ func TestOneFailedLookupNeverTouchesAnotherAccount(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := f.e.Update(t.Context(), cr); err == nil {
+		if err := f.e.Update(t.Context(), stored(t, f.e.kube, cr)); err == nil {
 			t.Fatal("the control: the failed lookup is not reported")
 		}
 		f.passes(t, 6)
@@ -583,7 +605,7 @@ func TestAuthnIsAskedRightBeforeADeletion(t *testing.T) {
 		t.Fatal("the control: the observation asked nothing")
 	}
 	names.answers[onPlatform] = claimedBy(authn.ClaimedByAnother)
-	if err := f.e.Update(t.Context(), cr); err != nil {
+	if err := f.e.Update(t.Context(), stored(t, f.e.kube, cr)); err != nil {
 		t.Fatal(err)
 	}
 	if !f.has(t, onPlatform) {
@@ -640,5 +662,222 @@ func TestASettledPersonIsAskedAboutForThirtyDays(t *testing.T) {
 	f.passes(t, 4)
 	if f.has(t, onPlatform) || len(names.asked) == before {
 		t.Fatalf("a grant that came back after a year: there %v, new questions %d", f.has(t, onPlatform), len(names.asked)-before)
+	}
+}
+
+// With exact names on, "held" for a username that authn shortens says that the shortened form is held, and nothing about the name as
+// it is spelled. If the shortened form is this person's, bindings under the spelled name are not theirs (never deleted, never a reason
+// to hold the end back), and identity resources under it are, as the name at the identity provider.
+func TestAShortenedUsernameIsNotAPlatformNameButStaysAnIdentityName(t *testing.T) {
+	gmGVR := groupmembershipv1alpha1.GroupMembershipGroupVersionResource // real GroupMembership objects: the case the second list is for
+	found := idp.Account{Found: true, ID: "id-1", Issuer: testIssuer}
+	legacy := authn.Verdict{Reason: authn.ReasonNameHeldLegacy}
+	mk := func(name, user string) *unstructured.Unstructured {
+		return &unstructured.Unstructured{Object: map[string]interface{}{
+			"apiVersion": gmGVR.Group + "/" + gmGVR.Version, "kind": "GroupMembership",
+			"metadata": map[string]interface{}{"name": name, "namespace": "tenant-a", "uid": "uid-" + name,
+				"labels": map[string]interface{}{userlifecyclev1alpha1.UserLabel: user}},
+			// a GroupMembership always names its realm (the CRD requires it): the realm of the UserLifecycle's hook
+			"spec": map[string]interface{}{"identityProvider": map[string]interface{}{"realm": "krateo"}}}}
+	}
+	spelled := userBinding("of-spelled", atProvider)
+	f := namesFixture(t, found, &fakeNames{answers: map[string]authn.Verdict{atProvider: legacy, onPlatform: claimedBy(authn.ClaimedByYou)}},
+		func(cr *userlifecyclev1alpha1.UserLifecycle) {
+			cr.Spec.IdentityResources = []userlifecyclev1alpha1.IdentityResourceRef{{Group: gmGVR.Group, Version: gmGVR.Version, Resource: gmGVR.Resource}}
+			cr.Spec.IdentityProvider.Realm = "krateo" // the realm is required on the hook; the GroupMemberships below name the same one
+		}, onPlatform)
+	f.e.dyn = dynfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{gmGVR: "GroupMembershipList"}, mk("spelled-membership", atProvider), mk("platform-membership", onPlatform))
+	if err := f.e.kube.Create(context.Background(), spelled); err != nil {
+		t.Fatal(err)
+	}
+	labelled := userBinding("labelled-platform", onPlatform) // labelled with the spelled name, the subject is the platform name
+	labelled.Labels = map[string]string{userlifecyclev1alpha1.UserLabel: atProvider}
+	if err := f.e.kube.Create(context.Background(), labelled); err != nil {
+		t.Fatal(err)
+	}
+	cr, _ := f.get(t)
+	n := f.e.platformNames(context.Background(), cr)
+	if n.reason != userlifecyclev1alpha1.ReasonNamesConfirmed || !slices.Equal(n.platform, []string{onPlatform}) ||
+		!slices.Equal(n.identity, []string{atProvider}) || slices.Contains(n.search, atProvider) {
+		t.Fatalf("reason %q platform %v identity %v search %v (%s)", n.reason, n.platform, n.identity, n.search, n.message)
+	}
+	found2, err := f.e.listGrantsOfPerson(context.Background(), cr, n)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rbs []string
+	for _, rb := range found2.roleBindings {
+		rbs = append(rbs, rb.Name)
+	}
+	slices.Sort(rbs)
+	var ids []string
+	for _, it := range found2.identities {
+		ids = append(ids, it.name)
+	}
+	slices.Sort(ids)
+	if !slices.Equal(rbs, []string{"labelled-platform", "of-" + onPlatform}) || !slices.Equal(ids, []string{"platform-membership", "spelled-membership"}) {
+		t.Fatalf("found bindings %v, identity resources %v", rbs, ids)
+	}
+	f.passes(t, 4)
+	if !f.has(t, "spelled") {
+		t.Fatal("a binding to the spelled name was deleted")
+	}
+	if f.has(t, onPlatform) {
+		t.Fatal("the binding to the platform name is left")
+	}
+	if _, err := f.e.dyn.Resource(gmGVR).Namespace("tenant-a").Get(context.Background(), "spelled-membership", metav1.GetOptions{}); err == nil {
+		t.Fatal("the identity resource under the spelled name is left")
+	}
+}
+
+// Any other answer for the shortened form leaves it unclear, as it always was; a renamed account's new name is treated the same way.
+func TestAShortenedUsernameWhoseShortFormIsNotThePersonsStaysUnclear(t *testing.T) {
+	found := idp.Account{Found: true, ID: "id-1", Issuer: testIssuer}
+	legacy := authn.Verdict{Reason: authn.ReasonNameHeldLegacy}
+	for name, short := range map[string]*fakeNames{
+		"another's":     {answers: map[string]authn.Verdict{atProvider: legacy, onPlatform: claimedBy(authn.ClaimedByAnother)}},
+		"a local one":   {answers: map[string]authn.Verdict{atProvider: legacy, onPlatform: {Reason: authn.ReasonNameProvisioned}}},
+		"held that way": {answers: map[string]authn.Verdict{atProvider: legacy, onPlatform: legacy}},
+		"free":          {answers: map[string]authn.Verdict{atProvider: legacy}},
+		"an error":      {answers: map[string]authn.Verdict{atProvider: legacy}, err: errors.New("503")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := namesFixture(t, found, short, nil)
+			cr, _ := f.get(t)
+			if n := f.e.platformNames(context.Background(), cr); n.reason != userlifecyclev1alpha1.ReasonIdentityNotChecked || len(n.identity) > 0 {
+				t.Fatalf("reason %q identity %v", n.reason, n.identity)
+			}
+		})
+	}
+	t.Run("a name already in the shortened form held that way", func(t *testing.T) {
+		f := namesFixture(t, found, &fakeNames{answers: map[string]authn.Verdict{onPlatform: legacy}},
+			func(cr *userlifecyclev1alpha1.UserLifecycle) { cr.Spec.Username = onPlatform })
+		cr, _ := f.get(t)
+		if n := f.e.platformNames(context.Background(), cr); n.reason != userlifecyclev1alpha1.ReasonIdentityNotChecked {
+			t.Fatalf("reason %q", n.reason)
+		}
+	})
+}
+
+// A renamed account: the new name is held under its shortened form too, and is an identity name as well.
+func TestARenamedAccountsShortenedNameIsAnIdentityName(t *testing.T) {
+	legacy := authn.Verdict{Reason: authn.ReasonNameHeldLegacy}
+	acc := idp.Account{Found: true, ID: "id-1", Issuer: testIssuer, Username: "Bob.Jones"}
+	f := namesFixture(t, acc, &fakeNames{answers: map[string]authn.Verdict{
+		atProvider: legacy, "Bob.Jones": legacy, onPlatform: claimedBy(authn.ClaimedByYou), "bobjones": claimedBy(authn.ClaimedByYou)}}, nil)
+	cr, _ := f.get(t)
+	n := f.e.platformNames(context.Background(), cr)
+	if n.reason != userlifecyclev1alpha1.ReasonNamesConfirmed || !slices.Equal(n.identity, []string{atProvider, "Bob.Jones"}) ||
+		!slices.Equal(n.platform, []string{onPlatform, "bobjones"}) {
+		t.Fatalf("reason %q platform %v identity %v (%s)", n.reason, n.platform, n.identity, n.message)
+	}
+}
+
+// The settled answer keeps the two lists: the spelled name is not looked for among the bindings afterwards either.
+func TestSettledNamesKeepTheIdentityNames(t *testing.T) {
+	at := metav1.NewTime(time.Now())
+	cr := &userlifecyclev1alpha1.UserLifecycle{Spec: userlifecyclev1alpha1.UserLifecycleSpec{Username: atProvider}}
+	cr.Status.PlatformUsernames, cr.Status.IdentityResourceUsernames = []string{onPlatform}, []string{atProvider}
+	cr.Status.PlatformUsernamesDeterminedAt, cr.Status.DeprovisionedAt = &at, &at
+	cr.SetConditions(commonv1.Condition{Type: userlifecyclev1alpha1.TypeNamesChecked, Status: metav1.ConditionTrue})
+	n, ok := settledNames(cr, at.Time)
+	if !ok || slices.Contains(n.search, atProvider) || !slices.Equal(n.identity, []string{atProvider}) || !slices.Contains(n.search, onPlatform) {
+		t.Fatalf("settled %v: search %v identity %v", ok, n.search, n.identity)
+	}
+}
+
+// A person settled while the shortened username answered "invalid" (exact names off) has no identity-resource names, and the spelled
+// name is in the search. When exact names are on later and a binding to the spelled name appears, authn is asked anew before anything
+// is deleted: "held" with the shortened form being this person's leaves the binding alone, and the end is reported.
+func TestASettledStatusMeetsExactNamesLater(t *testing.T) {
+	invalid := authn.Verdict{Reason: authn.ReasonInvalid}
+	names := &fakeNames{answers: map[string]authn.Verdict{atProvider: invalid, onPlatform: claimedBy(authn.ClaimedByYou)}}
+	f := namesFixture(t, idp.Account{Found: true, ID: "id-1", Issuer: testIssuer}, names, nil)
+	now := time.Now()
+	f.e.now = func() time.Time { return now }
+	f.passes(t, 6)
+	cr, _ := f.get(t)
+	if len(cr.Status.IdentityResourceUsernames) != 0 || cr.Status.PlatformUsernamesDeterminedAt == nil {
+		t.Fatalf("before: identity %v determined %v", cr.Status.IdentityResourceUsernames, cr.Status.PlatformUsernamesDeterminedAt)
+	}
+	asked := len(names.asked)
+	now = now.Add(2 * time.Hour) // the answers of the first hour are not used any more
+	names.answers[atProvider] = authn.Verdict{Reason: authn.ReasonNameHeldLegacy}
+	if err := f.e.kube.Create(context.Background(), userBinding("of-spelled", atProvider)); err != nil {
+		t.Fatal(err)
+	}
+	f.passes(t, 6)
+	if len(names.asked) == asked {
+		t.Fatal("a binding under the spelled name appeared and authn was not asked")
+	}
+	if !f.has(t, "spelled") {
+		t.Fatal("a binding under the spelled name was deleted")
+	}
+	cr, _ = f.get(t)
+	if !slices.Equal(cr.Status.IdentityResourceUsernames, []string{atProvider}) || cr.Status.GetCondition(userlifecyclev1alpha1.TypeNamesChecked).Status != metav1.ConditionTrue {
+		t.Fatalf("identity %v, NamesChecked %v", cr.Status.IdentityResourceUsernames, cr.Status.GetCondition(userlifecyclev1alpha1.TypeNamesChecked))
+	}
+}
+
+// A settled person whose username has an @ in it is asked about once a day for thirty days, as a person with a plain name is.
+func TestASettledPersonWithAnAtSignIsAskedOnceADay(t *testing.T) {
+	account := idp.Account{Found: true, ID: "id-1", Issuer: testIssuer}
+	events := func(username string, answers map[string]authn.Verdict) int {
+		names := &fakeNames{answers: answers}
+		f := namesFixture(t, account, names, func(cr *userlifecyclev1alpha1.UserLifecycle) { cr.Spec.Username = username })
+		start := time.Now()
+		now := start
+		f.e.now = func() time.Time { return now }
+		f.passes(t, 6)
+		n := 1
+		for h := 6; h <= 40*24; h += 6 {
+			now = start.Add(time.Duration(h) * time.Hour)
+			before := len(names.asked)
+			f.passes(t, 2)
+			if len(names.asked) > before {
+				n++
+			}
+		}
+		return n
+	}
+	const raw = "alice@example.com"
+	invalid := authn.Verdict{Reason: authn.ReasonInvalid}
+	withAt := events(raw, map[string]authn.Verdict{raw: invalid, usernames.Normalize(raw): invalid})
+	plain := events(atProvider, map[string]authn.Verdict{onPlatform: claimedBy(authn.ClaimedByYou)})
+	if withAt != plain || withAt < 29 || withAt > 31 {
+		t.Fatalf("days with questions in 40 days: %d with an @, %d with a plain name; want the same, about 30", withAt, plain)
+	}
+}
+
+// The time written with the names is the time at which authn answered: a remembered answer is written the same at every pass, so the
+// controller's own status write does not start the next pass.
+func TestTheTimeOfTheNamesIsTheTimeOfTheAnswer(t *testing.T) {
+	names := &fakeNames{answers: map[string]authn.Verdict{onPlatform: claimedBy(authn.ClaimedByYou)}}
+	f := namesFixture(t, idp.Account{Found: true, ID: "id-1", Issuer: testIssuer}, names, nil, onPlatform)
+	now := time.Now().Truncate(time.Second)
+	f.e.now = func() time.Time { return now }
+	cr, _ := f.get(t)
+	written := func() time.Time {
+		t.Helper()
+		n := f.e.platformNames(context.Background(), cr)
+		if !n.determined {
+			t.Fatalf("names not determined: %s", n.message)
+		}
+		setNames(cr, n, metav1.NewTime(now))
+		return cr.Status.PlatformUsernamesDeterminedAt.Time
+	}
+	first := written()
+	if !first.Equal(now) {
+		t.Fatalf("the first time %v, want the time of the answer %v", first, now)
+	}
+	asked := len(names.asked)
+	now = now.Add(20 * time.Minute)
+	if again := written(); !again.Equal(first) || len(names.asked) != asked {
+		t.Fatalf("a remembered answer: time %v (was %v), %d new questions", again, first, len(names.asked)-asked)
+	}
+	now = now.Add(2 * time.Hour)
+	if later := written(); !later.Equal(now) || len(names.asked) == asked {
+		t.Fatalf("an answer asked again: time %v, want %v, questions %d", later, now, len(names.asked)-asked)
 	}
 }

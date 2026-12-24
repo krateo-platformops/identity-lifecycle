@@ -577,6 +577,39 @@ G POST "/$RQ/people" "$EXCH" "$ORIGIN" '{"username":"frank"}'
 G DELETE "/$RQ/people/$(uid_of frank)" "$EXCH" "$ORIGIN"; want "remove: a Helm-owned GroupMembership is the installation's" 403 from_installation_settings
 kubectl -n "$NS" delete groupmembership frank-requested-helm >/dev/null
 
+step "a membership that carries only the account id is the person's under the name the provider reports; one whose name is not known is nobody's"
+# The GroupMembership controller is off in this suite, so the status the provider's name would have filled is written as the fixture.
+kubectl apply -f - >/dev/null <<YAML
+apiVersion: identity.krateo.io/v1alpha1
+kind: GroupMembership
+metadata:
+  name: frank-requested-id
+  namespace: $NS
+spec:
+  accountId: "$(uid_of frank)"
+  group: /requested
+  identityProvider:
+    realm: $REALM
+YAML
+kubectl apply -f - >/dev/null <<YAML
+apiVersion: identity.krateo.io/v1alpha1
+kind: GroupMembership
+metadata:
+  name: erin-requested-id-unnamed
+  namespace: $NS
+spec:
+  accountId: "$(uid_of erin)"
+  group: /requested
+  identityProvider:
+    realm: $REALM
+YAML
+kubectl -n "$NS" patch groupmembership frank-requested-id --subresource=status --type=merge -p '{"status":{"username":"frank"}}' >/dev/null && pass "the name the provider reports is on the object by account id" || fail "cannot write the fixture's status"
+G POST "/$RQ/people" "$EXCH" "$ORIGIN" '{"username":"frank"}'
+G DELETE "/$RQ/people/$(uid_of frank)" "$EXCH" "$ORIGIN"; eq "$H" 204 "remove frank from /requested, whose only object is by account id"
+kubectl -n "$NS" get groupmembership frank-requested-id >/dev/null 2>&1 && fail "the object by account id is still there" || pass "the object by account id ended with the removal, listed under the name the provider reports"
+kubectl -n "$NS" get groupmembership erin-requested-id-unnamed >/dev/null 2>&1 && pass "control: an object by account id whose name is not known is nobody's: it was left alone" || fail "control: an object whose name is not known was ended"
+kubectl -n "$NS" delete groupmembership erin-requested-id-unnamed >/dev/null 2>&1
+
 step "review round: ids, realm, exact bindings, rules that are not understood, people limit, the chart's refusals"
 RG=$(mkgroup review)
 G GET "/a.b" "$SESSION";                          want "an id that is not an id is not_found" 404 not_found

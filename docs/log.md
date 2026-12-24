@@ -6,7 +6,6 @@
 
 - CRM copy: a look for the contact after the copy. The CRM can accept a submission and make no contact (measured), and nothing showed it. Now, when the CRM copy is on, the controller looks for the contact by the person's address 5 minutes after the copy was accepted, then again after a gap that is half the time since the copy (at most an hour), until 24 hours after the copy. A contact found is stored in the new `status.crm.contactSeenAt` and the looks stop; one not found sets `CRMSynced` to False with reason `ContactNotSeen` and the message "the CRM accepted the copy at <time>; no contact was found by the person's address <N> minutes later". The look is a read: nothing is sent again, no failure is counted, no audit record is written. No look is made after an outcome write (it proves the contact), once the retention cleanup has begun, for a request being deleted, or with the copy off. New optional status fields `contactSeenAt` and `contactCheckedAt` (no values key; the CRDs chart must be upgraded before the controller).
 
-- CI: a manual workflow `hubspot-live` (workflow_dispatch only, needs the typed confirmation `test-account`) that runs a check program against a HubSpot developer test account with two keys held as repository secrets. It only exists on the default branch so that GitHub offers it; the program is on the branch it is started on, and on a branch without it the workflow fails at its first step. It never runs on a push, a pull request, a tag or a schedule.
 - AccessRequest: consent texts (new required setting `processing.kind`: `notice` or `consent`, stored with the record; the render refuses `crm.enabled` with `notice`) with versions (`accessRequest.consent`, off by default; the render with it off is unchanged). A request
   records, unchangeably, the version id, the SHA-256 and the time of the text each consent was given to (`spec.consent`, on the submission
   and the request; the request's immutability rule covers it). The texts live in the values, in several languages, old versions are kept; the
@@ -15,6 +14,46 @@
   ids. The CRM copy sends the recorded text; new optional `crm.hubspot.newsletterConsentVersionProperty` (the outcome update writes the
   newsletter text's version on the contact); `crm.hubspot.processingConsentText` stays as
   the fallback for requests filed before, and is no longer required with the feature on. Deploy the form that reads the config first; see the README.
+
+## 0.24.0
+
+- UserLifecycle: when a person leaves, their GroupMemberships are also found by the id of the account (`spec.accountId`,
+  `spec.expectedUserId`, and `status.userId` as an observation), not only by the label; another account's objects are never
+  deleted, also with a matching label. New condition reason `MembershipUndecided`, new GroupMembership `status.userIdObservedAt`.
+  `MembershipUndecided` is said after grants that came back (which name the undecided memberships as well). An identity resource whose deletion is in progress is not deleted
+  again and no longer writes a record at every pass; the time of the last deletion is written only when something is deleted, and a deletion that is refused again does not change the status.
+  A read of the open sessions that fails no longer holds up the deletion of grants: the pass goes on, `GrantsRemoved` is not `True`, and the pass ends with an error.
+  A refusal that is tried again and does not change (same object, same status and reason) is recorded once in the audit trail, not on every try.
+- GroupMembership: memberships can be bound to an account id (`spec.accountId`, instead of `username`). The person is found by
+  the id, also after a rename. Exactly one of the two; passed on to the KeycloakUserGroupMembership, and a provider whose CRD
+  lacks the field is refused with an error, never joined by name. New `status.username` (what the account is called now,
+  empty until reported), new column. Deleting a GroupMembership no longer takes the person out of the group while another one,
+  not being deleted, declares the same membership and is a Member (the object goes, the membership stays, no leave record):
+  needs the right to `patch` the KeycloakUserGroupMembership, only for the `krateo.io/deletion-policy: orphan` annotation.
+  Existing objects stay valid as they are.
+
+## 0.23.0
+
+- UserLifecycle: ending a person's access for good, the first part (people of the identity provider). All of it is off by default and
+  the chart renders what it did before. New values `userLifecycle.accessMark` (the person's namespaces get a label before anything is
+  deleted, and lose it when the person is Active again; needs `namespaceSelector`, `ownerAnnotation` and the admission policies; adds `list` and `patch` on
+  namespaces, only with it on), `userLifecycle.admissionPolicy` (two native ValidatingAdmissionPolicies: the controller writes only the
+  mark and the trigger annotation, nobody else writes the mark, nobody deactivates themselves), `userLifecycle.search`
+  (`labelled`, or `everywhere`: every binding of the cluster, matched by subject or label), `userLifecycle.sharedBindings` (`delete`,
+  or `report`: a binding that names others too is never touched, only named; `report` is to become the default later) and
+  `userLifecycle.sessionLifetimeSeconds` and `userLifecycle.sessionEndMarginSeconds`. The bindings are searched again at least ten seconds after the last deletion; one that came
+  back is deleted again and the namespace's trigger annotation changes so that the policies look again, with a Warning after five passes.
+  New condition `GrantsRemoved` (`NothingLeft`, `Working`, `SharedBindings`, `MarkMissing`, `Limited`, `NameNotMapped`, and the reasons of
+  `NamesChecked`), `status.left`, `status.leftTotal`, `status.grantsRemovedObservedGeneration`, `status.accessEndsBy` and
+  `status.deactivatedAt` (`deactivatedAt` is the one change that is written with every setting at its default, for a Deactivated object; `accessEndsBy` is written only with a session lifetime above zero, and `accountDisabledSeenAt` only with that or another end-of-access setting on). One log line per pass while it is False, `grants not
+  removed`, with `reason`, `ageSeconds` and `uid`, for an alert on an hour. New audit actions `access.mark.set` and `access.mark.remove`.
+  With any of these on, `GrantsRemoved` is not `True` before ten minutes have passed since the account was disabled, and in that time the names are asked again (an answer counts 30 seconds at most); after it one fresh answer is needed. Authn is asked about one question a second for all people together; with many people leaving at once the end is reported a few minutes later, nobody is skipped. authn 0.90.0 or later is recommended, not required. New statuses `identityResourceUsernames` and `lastMarkSetAt` (the time of the last mark, written before it is set, like `lastGrantDeletedAt` for deletions). Going back to an earlier release: its CRD does not know the field and drops it; nothing else changes.
+  The time an account was disabled (`status.accountDisabledAt`, with `status.accountID`) is stored at once, right after the disabling, whatever the settings are.
+  See [end-of-access.md](end-of-access.md).
+- Built with Go 1.26.12 and golang.org/x/net v0.64.0.
+- CI: a manual workflow `hubspot-live` (workflow_dispatch only, needs the typed confirmation `test-account`) that runs a check program against a HubSpot developer test account with two keys held as repository secrets. It only exists on the default branch so that GitHub offers it; the program is on the branch it is started on, and on a branch without it the workflow fails at its first step. It never runs on a push, a pull request, a tag or a schedule.
+
+## 0.22.0
 
 - UserLifecycle: one person can have two usernames, the identity provider's and the platform's (authn makes `alicesmith` of
   `Alice.Smith`, and gives a name only to the first of two people it would fit). `spec.username` is the provider's. Where access

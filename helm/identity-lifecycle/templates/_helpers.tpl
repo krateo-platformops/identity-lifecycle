@@ -64,7 +64,7 @@ Required values fail the render when the controller is enabled without them.
 - name: IDENTITY_LIFECYCLE_AR_EMAIL_ACTIONS
   value: {{ join "," (.email.actions | default (list "VERIFY_EMAIL" "UPDATE_PASSWORD")) | quote }}
 {{- if and (.authn.caBundle).configMap (not (hasPrefix "https://" (.authn.url | default ""))) }}
-{{- fail (printf "accessRequest.authn.caBundle is set but accessRequest.authn.url is not https:// (%q): a CA bundle only applies to authn's HTTPS internal listener" (.authn.url | default "")) }}
+{{- fail "accessRequest.authn.caBundle is set but accessRequest.authn.url does not start with https://: a CA bundle only applies to authn's HTTPS internal listener" }}
 {{- end }}
 - name: IDENTITY_LIFECYCLE_AR_AUTHN_URL
   value: {{ required "accessRequest.authn.url is required" .authn.url | quote }}
@@ -98,7 +98,7 @@ Required values fail the render when the controller is enabled without them.
   value: {{ .repeatNotice.enabled | quote }}
 {{- if .repeatNotice.signInUrl }}
 {{- if not (regexMatch "^https://[^/ #]+[^ #]*$" .repeatNotice.signInUrl) }}
-{{- fail (printf "accessRequest.repeatNotice.signInUrl must be an absolute https URL (%q)" .repeatNotice.signInUrl) }}
+{{- fail "accessRequest.repeatNotice.signInUrl must be an absolute https URL" }}
 {{- end }}
 - name: IDENTITY_LIFECYCLE_AR_REPEAT_NOTICE_SIGN_IN_URL
   value: {{ .repeatNotice.signInUrl | quote }}
@@ -126,7 +126,7 @@ Required values fail the render when the controller is enabled without them.
 {{- fail "accessRequest.smtp.caBundle is set but accessRequest.smtp.mode is plain, which has no TLS: a CA bundle only applies to xoauth2 and basic" }}
 {{- end }}
 {{- if and (eq .smtp.mode "xoauth2") .smtp.tenantId (not $tok.url) }}
-{{- fail (printf "accessRequest.smtp.tenantId (%s) is no longer used: the OAuth2 token endpoint and scope are set explicitly, whatever the provider. Set accessRequest.smtp.token.url and accessRequest.smtp.token.scope. For the values tenantId gave: token.url: https://login.microsoftonline.com/%s/oauth2/v2.0/token and token.scope: https://outlook.office365.com/.default (then clear tenantId)" .smtp.tenantId .smtp.tenantId) }}
+{{- fail "accessRequest.smtp.tenantId is no longer used: the OAuth2 token endpoint and scope are set explicitly, whatever the provider. Set accessRequest.smtp.token.url and accessRequest.smtp.token.scope. For the values tenantId gave: token.url: https://login.microsoftonline.com/<tenantId>/oauth2/v2.0/token (with the tenant id in place of <tenantId>) and token.scope: https://outlook.office365.com/.default (then clear tenantId)" }}
 {{- end }}
 - name: IDENTITY_LIFECYCLE_AR_SMTP_MODE
   value: {{ .smtp.mode | quote }}
@@ -418,3 +418,63 @@ only when something receives it. The Go side repeats the checks at start.
 {{- end -}}
 {{- dict "defaultLanguage" $dl "processing" $c.processing "newsletter" $c.newsletter | toJson -}}
 {{- end -}}
+
+{{/*
+The settings that end a Deactivated person's access (IDENTITY_LIFECYCLE_UL_*), from .Values.userLifecycle. Nothing is rendered for a
+setting that is at its default: the controller treats an unset variable as off, and the Deployment stays as it was.
+*/}}
+{{- define "identity-lifecycle.userLifecycleEnv" -}}
+{{- $ul := .Values.userLifecycle | default dict -}}
+{{- $mark := $ul.accessMark | default dict -}}
+{{- if $mark.enabled }}
+{{- if not $mark.namespaceSelector }}
+{{- fail "userLifecycle.accessMark.namespaceSelector is required with userLifecycle.accessMark.enabled: it says which namespaces belong to people" }}
+{{- end }}
+{{- if not $mark.ownerAnnotation }}
+{{- fail "userLifecycle.accessMark.ownerAnnotation is required with userLifecycle.accessMark.enabled: its value is the platform username of the namespace's owner" }}
+{{- end }}
+{{- if not ($ul.admissionPolicy | default dict).enabled }}
+{{- fail "userLifecycle.accessMark.enabled requires userLifecycle.admissionPolicy.enabled: the controller may patch namespaces only under the policy that limits it to the mark label and the trigger annotation" }}
+{{- end }}
+{{- if hasKey $mark.namespaceSelector $mark.label }}
+{{- fail "userLifecycle.accessMark.label is in userLifecycle.accessMark.namespaceSelector: the mark would take a namespace out of the people's namespaces" }}
+{{- end }}
+{{- if eq $mark.ownerAnnotation $mark.triggerAnnotation }}
+{{- fail "userLifecycle.accessMark.ownerAnnotation and userLifecycle.accessMark.triggerAnnotation are the same annotation" }}
+{{- end }}
+{{- $pairs := list }}
+{{- range $k, $v := $mark.namespaceSelector }}
+{{- $pairs = append $pairs (printf "%s=%s" $k $v) }}
+{{- end }}
+- name: IDENTITY_LIFECYCLE_UL_ACCESS_MARK
+  value: "true"
+- name: IDENTITY_LIFECYCLE_UL_NAMESPACE_SELECTOR
+  value: {{ join "," $pairs | quote }}
+- name: IDENTITY_LIFECYCLE_UL_POLICY_NAME
+  value: {{ printf "%s-access-mark" (include "identity-lifecycle.name" .) | quote }}
+- name: IDENTITY_LIFECYCLE_UL_OWNER_ANNOTATION
+  value: {{ $mark.ownerAnnotation | quote }}
+- name: IDENTITY_LIFECYCLE_UL_MARK_LABEL
+  value: {{ $mark.label | quote }}
+- name: IDENTITY_LIFECYCLE_UL_MARK_VALUE
+  value: {{ $mark.value | quote }}
+- name: IDENTITY_LIFECYCLE_UL_TRIGGER_ANNOTATION
+  value: {{ $mark.triggerAnnotation | quote }}
+{{- end }}
+{{- if and $ul.search (ne $ul.search "labelled") }}
+- name: IDENTITY_LIFECYCLE_UL_SEARCH
+  value: {{ $ul.search | quote }}
+{{- end }}
+{{- if and $ul.sharedBindings (ne $ul.sharedBindings "delete") }}
+- name: IDENTITY_LIFECYCLE_UL_SHARED_BINDINGS
+  value: {{ $ul.sharedBindings | quote }}
+{{- end }}
+{{- if and (hasKey $ul "sessionEndMarginSeconds") (ne (int $ul.sessionEndMarginSeconds) 900) }}
+- name: IDENTITY_LIFECYCLE_UL_SESSION_END_MARGIN_SECONDS
+  value: {{ int $ul.sessionEndMarginSeconds | quote }}
+{{- end }}
+{{- if gt (int $ul.sessionLifetimeSeconds) 0 }}
+- name: IDENTITY_LIFECYCLE_UL_SESSION_LIFETIME_SECONDS
+  value: {{ int $ul.sessionLifetimeSeconds | quote }}
+{{- end }}
+{{- end }}

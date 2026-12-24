@@ -20,8 +20,51 @@ controller:
   # this gets one Warning event (reason DependentDeletionStuck). Finalizers are never removed.
   foregroundDeletionWarnAfter: 10m
 
+# Ending a Deactivated person's access (the UserLifecycle controller). Everything here is OFF by default: with the defaults the controller
+# does what it always did and the chart renders what it always did. Each part is its own switch.
+#
+#   accessMark: before anything is deleted, the namespaces that belong to the person (the ones the `namespaceSelector` finds whose
+#     `ownerAnnotation` annotation is exactly one of the person's platform usernames) get a label, so that the policies that make bindings leave them alone; the label is taken off when the person is Active
+#     again. Needs the namespaces `list` and `patch` rights (rendered only with it on) and admissionPolicy.enabled, which limits what the
+#     controller may write there and who else may write the mark.
+#   admissionPolicy: native ValidatingAdmissionPolicies (Kubernetes 1.30 or later): the controller may change only the mark label and the
+#     trigger annotation of a namespace; nobody but the controller and the named administrators writes the mark; nobody deactivates
+#     themselves (kubectl included).
+#   search: `labelled` (bindings that carry the user label, and those in spec.targetNamespaces) or `everywhere` (every RoleBinding and
+#     ClusterRoleBinding of the cluster, matched by subject or label). GrantsRemoved can be True only with `everywhere`.
+#   sharedBindings: `delete` deletes a binding that names others too (and the others lose it); `report` never touches such a binding, names
+#     it in the status, and leaves it to an administrator, with their own rights.
+#   sessionLifetimeSeconds: how long a session that is already open can last (the lifetime of authn's certificates); 0 = unknown, and
+#     no status.accessEndsBy is written. It does not contain the margin below.
+#   sessionEndMarginSeconds: added to the lifetime for a sign-in that was in progress at the disabling and for clock differences; alone it
+#     never produces a time. status.accessEndsBy = the moment the account was disabled + both.
+userLifecycle:
+  accessMark:
+    enabled: false
+    # Which namespaces belong to people at all (labels). REQUIRED while the mark is enabled, not empty.
+    namespaceSelector: {}
+    # The namespace annotation whose value is the exact platform username of the owner; it alone decides whose a namespace is.
+    # REQUIRED while the mark is enabled. A selected namespace without it is never marked and is named in GrantsRemoved.
+    ownerAnnotation: ""
+    label: identity.krateo.io/access
+    value: none
+    # The annotation the controller changes on a namespace when a binding came back, so that the policies look at it again.
+    triggerAnnotation: identity.krateo.io/access-rechecked-at
+    # Besides the controller, these may write the mark (admissionPolicy). Name the group your administrators really have: being cluster-admin is
+    # not enough. On a kubeadm cluster of Kubernetes 1.29 or later admin.conf is in kubeadm:cluster-admins, not in system:masters.
+    administrators:
+      users: []
+      groups:
+        - system:masters
+  admissionPolicy:
+    enabled: false
+  search: labelled
+  sharedBindings: delete
+  sessionLifetimeSeconds: 0
+  sessionEndMarginSeconds: 900
+
 # GroupMembership: the controller writes no membership itself. It creates one
-# KeycloakUserGroupMembership of keycloak-config-kog (>= 0.29.0: the first with spec.expectedUserId) per GroupMembership, in the
+# KeycloakUserGroupMembership of keycloak-config-kog (>= 0.32.0; 0.29.0 was the first with spec.expectedUserId) per GroupMembership, in the
 # GroupMembership's namespace, and derives the status from it; the KOG is the only writer of
 # memberships to Keycloak.
 #
@@ -236,7 +279,8 @@ accessRequest:
   # Email confirmation before a request exists: the intake files a submission (the form, no
   # username), the controller emails a one-time link to the address, and on that page the
   # requester chooses a username; only a submitted, available username files an
-  # AccessRequest. linkBaseUrl is the confirmation page (the token rides in its fragment).
+  # AccessRequest. linkBaseUrl is the confirmation page, <portal>/public/request-access-confirm
+  # (the token rides in its fragment).
   confirmation:
     linkBaseUrl: ""
     ttl: 24h
@@ -614,7 +658,7 @@ accessRequest:
 # the person sets their own password from a mail. OFF by default. Needs accessRequest.enabled
 # (namespace, deciders and Keycloak settings come from there; the render fails without it), the
 # AccountInvitation CRD from identity-lifecycle-crds and Kyverno >= 1.19 (policies.kyverno.io/v1),
-# and keycloak-config-kog >= 0.29.0 (spec.expectedUserId).
+# and keycloak-config-kog >= 0.32.0 (0.29.0 was the first with spec.expectedUserId).
 # accessRequest.deciders may create, read, resend and delete invitations; a ServiceAccount never creates one.
 accountInvitation:
   # Before you switch it off, withdraw the open invitations (README, "Withdrawing", lists them): without

@@ -25,5 +25,5 @@ status:
     - type: Ready
       status: "False"
       reason: UserIDMismatch
-      message: 'the username "ada" now belongs to another account; the person was not added to group /team-a and no mail is sent. Give the name back to the person''s account, or withdraw the invitation'
+      message: 'the account found for the username "ada" is not the one this invitation is for; the person was not added to group /team-a and no mail is sent. Withdraw the invitation, or restore the person''s own account'
       lastTransitionTime: "2026-12-22T09:00:12Z"

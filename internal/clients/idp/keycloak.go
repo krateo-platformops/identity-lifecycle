@@ -100,6 +100,40 @@ func (k *Keycloak) IsDisabled(ctx context.Context, username string) (bool, error
 	return !usr.Enabled, nil
 }
 
+// AccountState implements Gateway: one token, one read of the account and, for a disabled account when withSessions is set, one read of
+// its sessions:
+//
+//	GET /admin/realms/{realm}/users/{id}/sessions
+//
+// An answer that cannot be read is State.SessionsErr, never "no sessions".
+func (k *Keycloak) AccountState(ctx context.Context, username string, withSessions bool) (State, error) {
+	tok, err := k.token(ctx)
+	if err != nil {
+		return State{}, err
+	}
+	usr, err := k.lookupUser(ctx, tok, username)
+	if err != nil {
+		return State{}, err
+	}
+	if usr == nil {
+		return State{Disabled: true}, nil // the account does not exist anymore
+	}
+	st := State{Disabled: !usr.Enabled}
+	if !st.Disabled || !withSessions {
+		return st, nil
+	}
+	var sessions []struct {
+		ID string `json:"id"`
+	}
+	uri := fmt.Sprintf("%s/admin/realms/%s/users/%s/sessions", k.baseURL(), url.PathEscape(k.opts.Realm), url.PathEscape(usr.ID))
+	if err := k.getJSON(ctx, tok, uri, &sessions); err != nil {
+		st.SessionsErr = fmt.Errorf("keycloak: list sessions of user %q: %w", username, err)
+		return st, nil
+	}
+	st.Sessions = len(sessions)
+	return st, nil
+}
+
 // Account implements Gateway.
 func (k *Keycloak) Account(ctx context.Context, username string) (Account, error) {
 	tok, err := k.token(ctx)

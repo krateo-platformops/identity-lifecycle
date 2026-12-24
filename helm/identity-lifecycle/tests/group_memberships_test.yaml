@@ -1,5 +1,6 @@
 # The GroupMembership controller creates the KeycloakUserGroupMembership of keycloak-config-kog and
-# nothing broader: get/list/watch to read its status, create, delete -- never update, patch or
+# nothing broader: get/list/watch to read its status, create, delete, and patch (only for the deletion-policy annotation
+# set right before a delete that must leave the person in the group) -- never update or
 # deletecollection -- on exactly that resource, in the group and kind the values name.
 # And it never stops silently: enabled without the configurationRef the render fails, naming the key.
 suite: GroupMembership KOG object grants
@@ -16,7 +17,7 @@ set:
         name: keycloak-admin
         namespace: krateo-system
 tests:
-  - it: grants exactly get, list, watch, create, delete on the default kind
+  - it: grants exactly get, list, watch, create, patch, delete on the default kind
     template: templates/rbac.yaml
     documentSelector:
       path: kind
@@ -34,6 +35,7 @@ tests:
               - list
               - watch
               - create
+              - patch
               - delete
   - it: follows the kind and the group the KOG is configured with
     template: templates/rbac.yaml
@@ -56,6 +58,7 @@ tests:
               - list
               - watch
               - create
+              - patch
               - delete
       - notContains:
           path: rules
@@ -69,6 +72,7 @@ tests:
               - list
               - watch
               - create
+              - patch
               - delete
   - it: hands the controller enabled, the configuration, kind and group
     template: templates/deployment.yaml
@@ -125,6 +129,7 @@ tests:
               - list
               - watch
               - create
+              - patch
               - delete
         template: templates/rbac.yaml
         documentSelector:

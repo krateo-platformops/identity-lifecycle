@@ -31,6 +31,7 @@ import (
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/agentclientrequest"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/groupmembership"
+	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/userlifecycle"
 	"github.com/krateo-platformops/identity-lifecycle/internal/groups"
 	groupskc "github.com/krateo-platformops/identity-lifecycle/internal/groups/provider/keycloak"
 	"github.com/krateo-platformops/identity-lifecycle/internal/intake"
@@ -114,6 +115,11 @@ func main() {
 		os.Exit(1)
 	}
 	gmOpts := groupmembership.OptionsFromEnv()
+	ulOpts, err := userlifecycle.OptionsFromEnv()
+	if err != nil {
+		log.Error(err, "Cannot configure the UserLifecycle controller")
+		os.Exit(1)
+	}
 	acrOpts, err := agentclientrequest.OptionsFromEnv(arOpts)
 	if err != nil {
 		log.Error(err, "Cannot configure the AgentClientRequest controller")
@@ -211,6 +217,7 @@ func main() {
 		AccountInvitation:  aiOpts,
 		AgentClientRequest: acrOpts,
 		GroupMembership:    gmOpts,
+		UserLifecycle:      ulOpts,
 		MeterProvider:      mp,
 
 		AgentRegistrationCleanup: *agentRegistrationCleanup,

@@ -116,7 +116,7 @@ type SubmissionReconciler struct {
 // ConfirmationSettings configure the confirmation.
 type ConfirmationSettings struct {
 	// LinkBaseURL is the requester's confirmation page, e.g.
-	// https://cmp.example.com/request-access/confirm.
+	// https://cmp.example.com/public/request-access-confirm.
 	LinkBaseURL string
 	TTL         time.Duration
 	// MaxNameChecks is how many username checks one token may spend.

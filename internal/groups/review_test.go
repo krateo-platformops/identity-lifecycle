@@ -346,3 +346,31 @@ func TestRemovalAfterAnEndedObjectIsUnknown(t *testing.T) {
 		}
 	})
 }
+
+// A membership that carries only the account id is the person's under the name the provider reports (status.username); until the
+// provider has reported it, it declares no name and is not listed under any.
+func TestAMembershipByAccountIDIsDeclaredUnderTheReportedName(t *testing.T) {
+	byID := gm("by-id", "/tenants", "alice", true)
+	byID.Spec.Username, byID.Spec.AccountID, byID.Status.Username = "", "id-1", "alice"
+	unknown := gm("by-id-unknown", "/tenants", "bob", true)
+	unknown.Spec.Username, unknown.Spec.AccountID = "", "id-2"
+	loose := gm("by-id-not-helm", "/tenants", "carol", false) // the removal's own kind of object, by account id, with no name yet
+	loose.Spec.Username, loose.Spec.AccountID = "", "id-3"
+	c := newClusterOn(t, byID, unknown, loose)
+	d, _ := c.Declared(context.Background())
+	if !d.HasMembership("/tenants", "alice") {
+		t.Error("the name the provider reports is the declared name")
+	}
+	if d.HasMembership("/tenants", "bob") || d.HasMembership("/tenants", "") {
+		t.Error("an account id whose name is not known yet declares no name")
+	}
+	if ms := d.MembershipBy("/tenants", "alice"); len(ms) != 1 || ms[0].Name != "by-id" {
+		t.Errorf("by: %+v", ms)
+	}
+	if ms := d.MembershipBy("/tenants", ""); len(ms) != 0 {
+		t.Errorf("an empty name is nobody's: %+v", ms)
+	}
+	if ms, err := c.Memberships(context.Background(), "/tenants", ""); err != nil || len(ms) != 0 {
+		t.Errorf("the removal for an empty name ends nothing: %+v %v", ms, err)
+	}
+}

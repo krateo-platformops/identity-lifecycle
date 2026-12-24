@@ -95,7 +95,7 @@ PROXY_IMAGE="${PROXY_IMAGE:-python:3.13.1-slim@sha256:031ebf3cde9f3719d2db385233
 BROWSER_IMAGE="${BROWSER_IMAGE:-mcr.microsoft.com/playwright:v1.49.1-noble@sha256:70e367e0cbf60340a5b5fd562f6247a34eb3196efab9f88a3dd56482d9fe09d2}" # index digest: amd64 and arm64
 PLAYWRIGHT_VERSION="${PLAYWRIGHT_VERSION:-1.49.1}"
 KYVERNO_CHART_VERSION="${KYVERNO_CHART_VERSION:-3.9.2}" # Kyverno v1.19.2 (policies.kyverno.io/v1)
-KOG_VERSION="${KOG_VERSION:-0.29.0}" OASGEN_VERSION="${OASGEN_VERSION:-1.18.0}" SNOWPLOW_VERSION="${SNOWPLOW_VERSION:-1.12.96}"   # the same as env: of the workflow (the render check compares them)
+KOG_VERSION="${KOG_VERSION:-0.32.0}" OASGEN_VERSION="${OASGEN_VERSION:-1.18.0}" SNOWPLOW_VERSION="${SNOWPLOW_VERSION:-1.12.96}"   # the same as env: of the workflow (the render check compares them)
 REALM_CHART_VERSION="${REALM_CHART_VERSION:-0.26.0}" # only printed: the realm chart is rendered by the caller
 UPGRADE_FROM="${UPGRADE_FROM:-0.20.0}"               # the last published release without AccountInvitation: the upgrade arm starts from it (pinned)
 AUTHN_VERSION="${AUTHN_VERSION:-0.81.0}"   # the reservation arm needs >= 0.82.0 (the workflow gives it AUTHN_VERSION_RESERVATION)
@@ -1751,7 +1751,7 @@ uid_start() {
   fi
   ctrl_scale 1 || { fail "$l: the controller would not start"; return 1; }
 }
-uid_mismatch_text() { printf 'the username "%s" now belongs to another account; the person was not added to group %s and no mail is sent. Give the name back to the person'"'"'s account, or withdraw the invitation' "$1" "$ALLOWED"; }
+uid_mismatch_text() { printf 'the account found for the username "%s" is not the one this invitation is for; the person was not added to group %s and no mail is sent. Withdraw the invitation, or restore the person'"'"'s own account' "$1" "$ALLOWED"; }
 failure_rows() {
 # =====================================================================================================================
 step "9. name taken: an existing account is never adopted or touched; no finalizer; the name is free to try again"
@@ -2427,7 +2427,7 @@ else
 fi
 
 # =====================================================================================================================
-step "14d. the name belongs to another account when the group is joined: nobody is added, no mail goes out, the invitation says so and looks again every minute"
+step "14d. the account found for the name is not the invitation's when the group is joined: nobody is added, no mail goes out, the invitation says so and looks again every minute"
 UB=e2e-uid-b UB2=e2e-uid-b2 UCN=e2e-uid-c UD=e2e-uid-d UD2=e2e-uid-d2 UX=e2e-uid-x
 stranger_make uid
 if uid_start "$UB" yes "row B"; then
@@ -3012,7 +3012,7 @@ VEOF
   WF="$ROOT/.github/workflows/e2e-accountinvitation-flow.yaml"
   if [ -f "$WF" ]; then
     expect "$(versions_equal "$ROOT/hack/e2e-accountinvitation-flow.sh" "$WF")" "" "the versions in the script's defaults are the workflow's env block (kog, oasgen, snowplow, authn, realm chart, upgrade-from)"
-    sed 's/KOG_VERSION: "0.29.0"/KOG_VERSION: "0.0.1"/' "$WF" > "$d/wf-changed.yaml"
+    sed 's/KOG_VERSION: "0.32.0"/KOG_VERSION: "0.0.1"/' "$WF" > "$d/wf-changed.yaml"
     expect "$(versions_equal "$ROOT/hack/e2e-accountinvitation-flow.sh" "$d/wf-changed.yaml" | cut -c1-12)" "KOG_VERSION " "control: a changed version in the workflow is found"
   else
     skip "versions equal to the workflow's" "no workflow file in this tree"
@@ -3353,7 +3353,7 @@ PYEOF
   expect "$(ge_calc "$GEI" "{\"items\":[$(gem a id-a),$(gem b id-a)]}")" "2 1" "control: a membership with another account's id is counted as wrong"
   expect "$(ge_calc "$GEI" "{\"items\":[$(gem zz id-a)]}")" "0 0" "a membership of no invitation is not looked at (and zero looked at is not a pass: ge_check fails on it)"
   expect "$(ge_calc '{"items":[{"metadata":{"name":"a"},"status":{}}]}' "{\"items\":[$(gem a x)]}")" "1 1" "control: an invitation without a stored id cannot match any membership"
-  expect "$(ALLOWED=/tenants uid_mismatch_text e2e-x)" 'the username "e2e-x" now belongs to another account; the person was not added to group /tenants and no mail is sent. Give the name back to the person'"'"'s account, or withdraw the invitation' "the mismatch message is the contract's, character for character"
+  expect "$(ALLOWED=/tenants uid_mismatch_text e2e-x)" 'the account found for the username "e2e-x" is not the one this invitation is for; the person was not added to group /tenants and no mail is sent. Withdraw the invitation, or restore the person'"'"'s own account' "the mismatch message is the contract's, character for character"
   # gp_wait_attempt and gp_dropped (cases i to l) against stand-ins: the wait is until nextAttemptAt plus 60 s, an empty one is a failure, never a skip
   ( date() { echo 1700000000; }; sleep() { echo "SLEPT $1"; }; fail() { echo "FAILED"; }; ij() { echo "$GPNEXT"; }
     tstamp() { python3 -I -c 'import datetime,sys; print(datetime.datetime.fromtimestamp(int(sys.argv[1]), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))' "$1"; }

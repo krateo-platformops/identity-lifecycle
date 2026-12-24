@@ -89,8 +89,9 @@ func (e *external) emitKOG(ctx context.Context, cr *groupmembershipv1alpha1.Grou
 	// The person's id at the identity provider: a leave carries it (the KOG object's status.userId, the id the username
 	// resolved to; the GroupMembership's own copy when the KOG object has none); a join may not have it yet (the person
 	// is looked up later), so the key is left out and the library does not mark it.
-	var uid string
-	if action == auditActionLeaveGroup {
+	// A membership by account id knows the id from the start, on a join as well.
+	uid := cr.Spec.AccountID
+	if uid == "" && action == auditActionLeaveGroup {
 		uid, _, _ = unstructured.NestedString(kog.Object, "status", "userId")
 		if uid == "" {
 			uid = cr.Status.UserID
@@ -100,7 +101,7 @@ func (e *external) emitKOG(ctx context.Context, cr *groupmembershipv1alpha1.Grou
 	kg := kog.GroupVersionKind()
 	e.audit.Emit(ctx, audit.Event{
 		Message:               body(action, outcome),
-		AffectedUser:          cr.Spec.Username,
+		AffectedUser:          cr.DeclaredUsername(), // empty (the key is omitted, never a placeholder) while an account id's name is not known
 		AffectedUserUID:       uid,
 		MembershipGroup:       membershipGroup(cr, kog),
 		Namespace:             kog.GetNamespace(),

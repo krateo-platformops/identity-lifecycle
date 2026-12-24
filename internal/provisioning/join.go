@@ -86,7 +86,7 @@ func (s *Steps) Join(ctx context.Context, want *groupmembershipv1alpha1.GroupMem
 // that was only waiting for its group does not turn into a conflict on upgrade). One WITH an
 // id is the same only when the wanted id is that id: another id, or none wanted, is a conflict.
 func SameMembership(have, want groupmembershipv1alpha1.GroupMembershipSpec) bool {
-	return have.Username == want.Username && have.Group == want.Group && have.IdentityProvider.Realm == want.IdentityProvider.Realm &&
+	return have.Username == want.Username && have.AccountID == want.AccountID && have.Group == want.Group && have.IdentityProvider.Realm == want.IdentityProvider.Realm &&
 		(have.ExpectedUserID == "" || have.ExpectedUserID == want.ExpectedUserID)
 }
 
