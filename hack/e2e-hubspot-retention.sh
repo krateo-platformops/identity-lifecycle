@@ -57,6 +57,11 @@ fail() { echo "FAIL  $*"; FAILS=$((FAILS+1)); }
 expect() { if [ "$1" = "$2" ]; then pass "$3"; else fail "$3 (got '$1', want '$2')"; fi; }
 has() { if grep -qF -- "$2" <<<"$1"; then pass "$3"; else fail "$3 (missing '$2' in: $1)"; fi; }
 step() { echo; echo "== $(date -u +%H:%M:%SZ) $* =="; }
+# Helm 4 applies server-side and refuses to take over a field that kubectl set (the controller's two HubSpot addresses, set by hand to the
+# stand-in): its upgrade then needs --force-conflicts, which Helm 3 does not have (and does not need: it merges client-side).
+HELM_FC=()
+helm upgrade --help 2>&1 | grep -q -- '--force-conflicts' && HELM_FC=(--force-conflicts)
+echo "helm: $(helm version --short) (upgrade flags added: ${HELM_FC[*]:-none})"
 waitFor() { local t=$1; shift; for _ in $(seq 1 "$t"); do "$@" >/dev/null 2>&1 && return 0; sleep 2; done; return 1; }
 diagnose() {
   echo "--- diagnostics"
@@ -498,7 +503,8 @@ accessRequest:
     hubspot:
       portalId: "1"
       formGuid: form-e2e
-      formsUrl: https://forms.example.com
+      formsUrl: https://hubspot-forms.invalid
+      apiUrl: https://hubspot-api.invalid
       processingConsentText: I agree
       newsletterSubscriptionTypeId: 7
       newsletterConsentText: Newsletter
@@ -759,9 +765,9 @@ keep after-step-6
 
 step "6b. formUsernameProperty=username: the submission carries the username; a kept contact has it cleared, an archived one is archived"
 # The chart value is the only switch: upgrade the release with it set (the upgrade resets the plain-http HubSpot URLs).
-# The two URLs set by hand are removed first: helm applies server-side and refuses to take over a field kubectl set.
-kubectl -n "$KS" set env deploy/identity-lifecycle-controller IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_FORMS_URL- IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_API_URL- >/dev/null
-helm upgrade il "$W/identity-lifecycle" -n "$KS" -f "$W/il-values.yaml" --set accessRequest.crm.hubspot.formUsernameProperty=username --wait --timeout 5m > "$W/il-up.log" 2>&1 \
+# The upgrade takes the two addresses over from kubectl (HELM_FC), so that between the upgrade and the `set env` the chart's own addresses
+# (.invalid, reaching nothing) are in force, and never the default of the real HubSpot.
+helm upgrade il "${HELM_FC[@]}" "$W/identity-lifecycle" -n "$KS" -f "$W/il-values.yaml" --set accessRequest.crm.hubspot.formUsernameProperty=username --wait --timeout 5m > "$W/il-up.log" 2>&1 \
   && pass "helm upgrade with accessRequest.crm.hubspot.formUsernameProperty=username" || { fail "helm upgrade"; cat "$W/il-up.log"; diagnose; exit 1; }
 kubectl -n "$KS" set env deploy/identity-lifecycle-controller IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_FORMS_URL=http://stub.$KS.svc:8080 IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_API_URL=http://stub.$KS.svc:8080 >/dev/null
 kubectl -n "$KS" rollout status deploy/identity-lifecycle-controller --timeout=180s >/dev/null && pass "the controller talks to the HubSpot stand-in again" || { fail "controller rollout"; diagnose; exit 1; }
@@ -849,8 +855,7 @@ waitFor 120 gone hs-nc && pass "hs-nc: deleted (nothing of it in the CRM to remo
 keep after-step-6b   # the controller of 6b is replaced by the rollout of 6c: its log (one line per pass of every request) is taken first
 
 step "6c. contactRemoval afterRejection=erase, afterApproval=keep: rejected new contacts are erased by object id; an existing contact, a subscriber and an approved request's contact are kept"
-kubectl -n "$KS" set env deploy/identity-lifecycle-controller IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_FORMS_URL- IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_API_URL- >/dev/null
-helm upgrade il "$W/identity-lifecycle" -n "$KS" -f "$W/il-values.yaml" --set accessRequest.crm.hubspot.contactRemoval.afterRejection=erase --set accessRequest.crm.hubspot.contactRemoval.afterApproval=keep --wait --timeout 5m > "$W/il-up2.log" 2>&1 \
+helm upgrade il "${HELM_FC[@]}" "$W/identity-lifecycle" -n "$KS" -f "$W/il-values.yaml" --set accessRequest.crm.hubspot.contactRemoval.afterRejection=erase --set accessRequest.crm.hubspot.contactRemoval.afterApproval=keep --wait --timeout 5m > "$W/il-up2.log" 2>&1 \
   && pass "helm upgrade with accessRequest.crm.hubspot.contactRemoval afterRejection=erase, afterApproval=keep" || { fail "helm upgrade"; cat "$W/il-up2.log"; diagnose; exit 1; }
 kubectl -n "$KS" set env deploy/identity-lifecycle-controller IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_FORMS_URL=http://stub.$KS.svc:8080 IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_API_URL=http://stub.$KS.svc:8080 >/dev/null
 kubectl -n "$KS" rollout status deploy/identity-lifecycle-controller --timeout=180s >/dev/null && pass "the controller talks to the HubSpot stand-in again" || { fail "controller rollout"; diagnose; exit 1; }
@@ -981,8 +986,7 @@ accessRequest:
             - language: en
               text: "$T_NEWS"
 YAML
-kubectl -n "$KS" set env deploy/identity-lifecycle-controller IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_FORMS_URL- IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_API_URL- >/dev/null
-helm upgrade il "$W/identity-lifecycle" -n "$KS" -f "$W/il-values.yaml" -f "$W/notice-values.yaml" --wait --timeout 5m > "$W/il-up.log" 2>&1 \
+helm upgrade il "${HELM_FC[@]}" "$W/identity-lifecycle" -n "$KS" -f "$W/il-values.yaml" -f "$W/notice-values.yaml" --wait --timeout 5m > "$W/il-up.log" 2>&1 \
   && pass "helm upgrade with consent versions, kind notice, and the CRM copy on" || { fail "helm upgrade"; cat "$W/il-up.log"; diagnose; exit 1; }
 kubectl -n "$KS" set env deploy/identity-lifecycle-controller IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_FORMS_URL=http://stub.$KS.svc:8080 IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_API_URL=http://stub.$KS.svc:8080 >/dev/null
 kubectl -n "$KS" rollout status deploy/identity-lifecycle-controller --timeout=180s >/dev/null && pass "the controller talks to the HubSpot stand-in again" || { fail "controller rollout"; diagnose; exit 1; }
@@ -1097,11 +1101,9 @@ for r in hs-nt hs-nn hs-nu hs-n403; do waitFor 120 gone "$r" && pass "$r: delete
 
 step "6e. the copy switched on later: a request that came in while it was off is copied exactly once"
 # The release is upgraded with the copy off, a portal request is filed, and the release is upgraded with the copy on again (the upgrade
-# resets the plain-http HubSpot URLs, so they are removed first and set again). The controller is then restarted once more.
-swap_urls() { kubectl -n "$KS" set env deploy/identity-lifecycle-controller IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_FORMS_URL- IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_API_URL- >/dev/null; }
+# resets the plain-http HubSpot URLs to the chart's .invalid ones, so they are set again). The controller is then restarted once more.
 set_urls() { kubectl -n "$KS" set env deploy/identity-lifecycle-controller IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_FORMS_URL=http://stub.$KS.svc:8080 IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_API_URL=http://stub.$KS.svc:8080 >/dev/null; }
-swap_urls
-helm upgrade il "$W/identity-lifecycle" -n "$KS" -f "$W/il-values.yaml" --set accessRequest.crm.enabled=false --wait --timeout 5m > "$W/il-off.log" 2>&1 \
+helm upgrade il "${HELM_FC[@]}" "$W/identity-lifecycle" -n "$KS" -f "$W/il-values.yaml" --set accessRequest.crm.enabled=false --wait --timeout 5m > "$W/il-off.log" 2>&1 \
   && pass "helm upgrade with the CRM copy OFF" || { fail "helm upgrade (copy off)"; cat "$W/il-off.log"; diagnose; exit 1; }
 kubectl -n "$KS" rollout status deploy/identity-lifecycle-controller --timeout=180s >/dev/null || { fail "controller rollout (copy off)"; diagnose; exit 1; }
 mkar hs-late hslate true
@@ -1109,11 +1111,11 @@ waitFor 60 phase_is hs-late Pending && pass "hs-late: filed with the copy off" |
 sleep 20
 expect "$(ar hs-late '{.status.crm}')" "" "hs-late: status.crm stays empty while the copy is off"
 expect "$(hs_n "$(em hs-late)" form)" 0 "hs-late: nothing was sent while the copy was off"
-helm upgrade il "$W/identity-lifecycle" -n "$KS" -f "$W/il-values.yaml" --wait --timeout 5m > "$W/il-on.log" 2>&1 \
+helm upgrade il "${HELM_FC[@]}" "$W/identity-lifecycle" -n "$KS" -f "$W/il-values.yaml" --wait --timeout 5m > "$W/il-on.log" 2>&1 \
   && pass "helm upgrade with the CRM copy ON again" || { fail "helm upgrade (copy on)"; cat "$W/il-on.log"; diagnose; exit 1; }
 set_urls
 kubectl -n "$KS" rollout status deploy/identity-lifecycle-controller --timeout=180s >/dev/null && pass "the controller talks to the HubSpot stand-in again" || { fail "controller rollout"; diagnose; exit 1; }
-waitFor 90 sh -c "[ -n \"\$(kubectl -n $NS get accessrequest hs-late -o jsonpath='{.status.crm.copiedAt}')\" ]" \
+waitFor 180 sh -c "[ -n \"\$(kubectl -n $NS get accessrequest hs-late -o jsonpath='{.status.crm.copiedAt}')\" ]" \
   && pass "hs-late: copied after the switch" || { fail "hs-late: no copiedAt: $(ar hs-late '{.status.crm} {.status.conditions}')"; diagnose; }
 expect "$(ar hs-late '{.status.crm.contactBeforeCopy}')" absent "hs-late: the look came first and is stored"
 expect "$(hs_n "$(em hs-late)" form)" 1 "hs-late: exactly ONE form submission"
@@ -1142,6 +1144,54 @@ printf '%s\n' "$es" | grep -qx "kind: ExternalSecret" && pass "externalSecret.en
 printf '%s\n' "$es" | grep -q "apiVersion: external-secrets.io/v1" && pass "... external-secrets.io/v1" || fail "wrong apiVersion"
 "${RENDER[@]}" 2>&1 | grep -qx "kind: ExternalSecret" && fail "an ExternalSecret rendered by default" || pass "control: off by default, no ExternalSecret"
 "${RENDER[@]}" --set accessRequest.crm.hubspot.externalSecret.enabled=true >/dev/null 2>&1 && fail "externalSecret without storeRef.name and remoteKey was accepted" || pass "externalSecret.enabled without storeRef.name and remoteKey is refused"
+
+step "8. nothing in this suite can reach the real HubSpot"
+# Over ALL ReplicaSets of the controller (every revision the suite went through), the two HubSpot addresses are, where the copy is on,
+# present, not empty, and the stand-in or a .invalid host; where it is off they are absent or the same. Over the specs and the log of every
+# controller pod still there, the real hosts appear nowhere. (A pod that was replaced leaves its spec in its ReplicaSet and its log nowhere:
+# the log check covers the pods that are still there; the spec check covers every revision.)
+url_violations() { # url_violations <ReplicaSet list as json>: one line per violation
+  jq -r --arg ok "^(http://stub\\.[a-z0-9-]+\\.svc:8080|https://[a-z0-9.-]*\\.invalid)$" '
+    .items[] | select(any(.metadata.ownerReferences[]?; .name == "identity-lifecycle-controller")) | .metadata.name as $n
+    | (.spec.template.spec.containers[0].env // []) as $env
+    | ([$env[] | select(.name == "IDENTITY_LIFECYCLE_AR_CRM_ENABLED" and .value == "true")] | length > 0) as $on
+    | ("IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_FORMS_URL", "IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_API_URL") as $k
+    | ([$env[] | select(.name == $k)] | first // null) as $e
+    | if $e == null then (if $on then "\($n): \($k) is missing while the copy is on" else empty end)
+      elif (($e.value // "") == "") then "\($n): \($k) is empty (an empty value means the real default)"
+      elif (($e.value | test($ok)) | not) then "\($n): \($k) points to \($e.value)"
+      else empty end,
+      (tojson | select(test("hubapi\\.com|hsforms\\.com")) | "\($n): the spec names a real HubSpot host")' <<<"$1" | sort -u
+}
+RS_JSON=$(kubectl -n "$KS" get rs -o json)
+VIOL=$(url_violations "$RS_JSON")
+[ -z "$VIOL" ] && pass "every ReplicaSet of the controller points the copy at the stand-in or a .invalid host ($(jq '[.items[] | select(any(.metadata.ownerReferences[]?; .name == "identity-lifecycle-controller"))] | length' <<<"$RS_JSON") revisions)" || fail "a revision could reach the real HubSpot: $VIOL"
+expect "$(jq '[.items[] | select(any(.metadata.ownerReferences[]?; .name == "identity-lifecycle-controller"))] | length >= 3' <<<"$RS_JSON")" true "control: the check looked at several revisions"
+# Negative controls: fabricated ReplicaSets, one with the real default, one with an empty value, one with a missing one while the copy is on.
+FAB='{"items":[
+ {"metadata":{"name":"fab-real","ownerReferences":[{"name":"identity-lifecycle-controller"}]},"spec":{"template":{"spec":{"containers":[{"env":[
+   {"name":"IDENTITY_LIFECYCLE_AR_CRM_ENABLED","value":"true"},
+   {"name":"IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_FORMS_URL","value":"https://forms.hsforms.com"},
+   {"name":"IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_API_URL","value":"https://api.hubapi.com"}]}]}}}},
+ {"metadata":{"name":"fab-empty","ownerReferences":[{"name":"identity-lifecycle-controller"}]},"spec":{"template":{"spec":{"containers":[{"env":[
+   {"name":"IDENTITY_LIFECYCLE_AR_CRM_ENABLED","value":"true"},
+   {"name":"IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_FORMS_URL","value":"https://hubspot-forms.invalid"},
+   {"name":"IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_API_URL","value":""}]}]}}}},
+ {"metadata":{"name":"fab-missing","ownerReferences":[{"name":"identity-lifecycle-controller"}]},"spec":{"template":{"spec":{"containers":[{"env":[
+   {"name":"IDENTITY_LIFECYCLE_AR_CRM_ENABLED","value":"true"},
+   {"name":"IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_FORMS_URL","value":"http://stub.krateo-system.svc:8080"}]}]}}}},
+ {"metadata":{"name":"fab-fine","ownerReferences":[{"name":"identity-lifecycle-controller"}]},"spec":{"template":{"spec":{"containers":[{"env":[
+   {"name":"IDENTITY_LIFECYCLE_AR_CRM_ENABLED","value":"true"},
+   {"name":"IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_FORMS_URL","value":"http://stub.krateo-system.svc:8080"},
+   {"name":"IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_API_URL","value":"https://hubspot-api.invalid"}]}]}}}}]}'
+FABV=$(url_violations "$FAB")
+expect "$(grep -c '^fab-real' <<<"$FABV")/$(grep -c '^fab-empty' <<<"$FABV")/$(grep -c '^fab-missing' <<<"$FABV")/$(grep -c '^fab-fine' <<<"$FABV")" "3/1/1/0" "negative control: the check hits the real hosts, the empty and the missing value, and passes the fine one"
+LOGHIT=0
+for pod in $(kubectl -n "$KS" get pods -o name | grep identity-lifecycle-controller); do
+  kubectl -n "$KS" logs "$pod" 2>/dev/null | grep -qE 'hubapi\.com|hsforms\.com' && LOGHIT=$((LOGHIT+1))
+done
+expect "$LOGHIT" 0 "no log of a controller pod that is still there names a real HubSpot host"
+printf 'a line naming api.hubapi.com\n' | grep -qE 'hubapi\.com|hsforms\.com' && pass "negative control: the log pattern hits a fabricated line" || fail "negative control: the log pattern misses a fabricated line"
 
 keep end
 echo
