@@ -88,6 +88,10 @@ func (p *pinnedAccount) IsDisabled(context.Context, string) (bool, error) {
 	return r == nil || r.disabled, nil
 }
 
+func (p *pinnedAccount) AccountState(ctx context.Context, u string, _ bool) (idp.State, error) {
+	return stateOf(p, ctx, u)
+}
+
 func (p *pinnedAccount) Disable(context.Context, string) (idp.Write, error) {
 	r := p.it()
 	switch {

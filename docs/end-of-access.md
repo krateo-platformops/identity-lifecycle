@@ -12,6 +12,11 @@ the person has through a group, which last as long as the sessions that were ope
 At every pass over a Deactivated person, also after `GrantsRemoved` is `True`:
 
 1. The account is disabled and its sessions are ended (as before).
+   At every pass over a Deactivated person the identity provider is asked for the person's open sessions (one extra read per person and pass, in the same pass over the account
+   that says whether it is disabled: with 1,000 Deactivated people and the default poll of three minutes that is about 5.6 reads a second). If there is one, the person is signed out again
+   and `status.sessionsLoggedOutAt` takes the new time, from which the window and `status.accessEndsBy` count; `GrantsRemoved` is `False` until the window has passed. If the sessions cannot be read,
+   `GrantsRemoved` is `False` (`Working`) and no time changes. A sign-out that is not made leaves the time unset until it is, and a pass that is cut off is repeated by the next one.
+   Only online sessions are looked at here; the consent and offline sessions of the clients are handled by the client-grant step.
 2. **Mark** (`userLifecycle.accessMark`): the person's namespaces, the ones that `namespaceSelector` finds whose `ownerAnnotation` annotation is exactly one of the person's
    proven platform usernames (never the provider's name unless it is proven to be the platform's), get the label `identity.krateo.io/access=none` (name and value are values). It is set before anything is
    deleted, and a mark that cannot be set does not stop the deletions (a leaver must not keep access for that reason); `GrantsRemoved` stays `False` with `MarkMissing`. If somebody takes the

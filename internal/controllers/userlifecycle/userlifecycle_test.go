@@ -44,6 +44,10 @@ func (f *fakeGateway) Disable(_ context.Context, _ string) (idp.Write, error) {
 	f.disabled = true
 	return idp.Write{Method: "PUT", Status: 204}, nil
 }
+
+func (f *fakeGateway) AccountState(ctx context.Context, u string, _ bool) (idp.State, error) {
+	return stateOf(f, ctx, u)
+}
 func (f *fakeGateway) Logout(_ context.Context, _ string) (idp.Write, error) {
 	f.logoutCalls++
 	return idp.Write{Method: "POST", Status: 204}, nil

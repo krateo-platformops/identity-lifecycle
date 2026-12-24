@@ -13,28 +13,39 @@ import (
 
 // consentsServer is Keycloak's consents API as measured on 26.6.3.
 type consentsServer struct {
-	users   map[string]string // username -> id
-	grants  []map[string]any
-	status  int // forced answer of the consents endpoints
-	deleted []string
+	users          map[string]string // username -> id
+	grants         []map[string]any
+	sessions       []map[string]any
+	sessionsStatus int  // forced answer of the sessions endpoint
+	enabled        bool // the account is enabled (default: disabled)
+	requests       int
+	status         int // forced answer of the consents endpoints
+	deleted        []string
 }
 
 func (c *consentsServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	const admin = "/admin/realms/krateo/users"
 	out := func(v any) { _ = json.NewEncoder(w).Encode(v) }
+	c.requests++
+	if c.sessionsStatus != 0 && r.URL.Path == admin+"/u-1/sessions" {
+		w.WriteHeader(c.sessionsStatus)
+		return
+	}
 	switch {
 	case r.Method == http.MethodPost && r.URL.Path == "/realms/krateo/protocol/openid-connect/token":
 		out(map[string]string{"access_token": "t"})
 	case r.Method == http.MethodGet && r.URL.Path == admin:
 		l := []map[string]any{}
 		for n, id := range c.users {
-			l = append(l, map[string]any{"id": id, "username": n, "enabled": false})
+			l = append(l, map[string]any{"id": id, "username": n, "enabled": c.enabled})
 		}
 		out(l)
 	case c.status != 0:
 		w.WriteHeader(c.status)
 	case r.Method == http.MethodGet && r.URL.Path == admin+"/u-1/consents":
 		out(c.grants)
+	case r.Method == http.MethodGet && r.URL.Path == admin+"/u-1/sessions":
+		out(append([]map[string]any{}, c.sessions...))
 	case r.Method == http.MethodDelete && r.URL.EscapedPath() == admin+"/u-1/consents/a%2Fb":
 		c.deleted = append(c.deleted, "a/b")
 		w.WriteHeader(http.StatusNoContent)
@@ -100,5 +111,53 @@ func TestRevokeClientGrant(t *testing.T) {
 	c.status = http.StatusForbidden
 	if w, err := kc.RevokeClientGrant(context.Background(), "alice", "agent"); err == nil || w.Status != http.StatusForbidden {
 		t.Fatalf("a refused revocation must be an error: %+v %v", w, err)
+	}
+}
+
+func TestAccountStateReadsTheSessionsOfADisabledAccountOnly(t *testing.T) {
+	c := &consentsServer{users: map[string]string{"alice": "u-1"}}
+	kc := grantsKeycloak(t, c)
+	ctx := context.Background()
+	st, err := kc.AccountState(ctx, "alice", true)
+	if err != nil || !st.Disabled || st.Sessions != 0 {
+		t.Fatalf("want disabled, no session, got %+v %v", st, err)
+	}
+	c.sessions = []map[string]any{{"id": "s1", "start": 1}, {"id": "s2", "start": 2}}
+	if st, err = kc.AccountState(ctx, "alice", true); err != nil || !st.Disabled || st.Sessions != 2 {
+		t.Fatalf("want two sessions, got %+v %v", st, err)
+	}
+	if st, err = kc.AccountState(ctx, "nobody", true); err != nil || !st.Disabled || st.Sessions != 0 {
+		t.Fatalf("an account that does not exist is disabled with no session, got %+v %v", st, err)
+	}
+}
+
+// One token and one read of the account, and the sessions only for a disabled account when they are asked for: 3 requests, else 2.
+func TestAccountStateRequestCounts(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		enabled  bool
+		sessions bool
+		want     int
+	}{{"disabled, with sessions", false, true, 3}, {"disabled, without sessions", false, false, 2}, {"enabled, with sessions", true, true, 2}} {
+		t.Run(c.name, func(t *testing.T) {
+			srv := &consentsServer{users: map[string]string{"alice": "u-1"}, enabled: c.enabled}
+			kc := grantsKeycloak(t, srv)
+			if _, err := kc.AccountState(context.Background(), "alice", c.sessions); err != nil {
+				t.Fatal(err)
+			}
+			if srv.requests != c.want {
+				t.Fatalf("%d requests, want %d", srv.requests, c.want)
+			}
+		})
+	}
+}
+
+func TestAccountStateSessionsRefusedIsAnError(t *testing.T) {
+	for _, s := range []int{http.StatusForbidden, http.StatusNotFound, http.StatusBadGateway} {
+		c := &consentsServer{users: map[string]string{"alice": "u-1"}, sessionsStatus: s}
+		kc := grantsKeycloak(t, c)
+		if st, err := kc.AccountState(context.Background(), "alice", true); err == nil {
+			t.Fatalf("HTTP %d read as %+v", s, st)
+		}
 	}
 }

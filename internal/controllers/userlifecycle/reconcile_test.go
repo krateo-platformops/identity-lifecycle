@@ -126,6 +126,10 @@ func (f *flakyLogout) Disable(context.Context, string) (idp.Write, error) {
 	f.disabled = true
 	return idp.Write{Method: "PUT", Status: 204}, nil
 }
+
+func (f *flakyLogout) AccountState(ctx context.Context, u string, _ bool) (idp.State, error) {
+	return stateOf(f, ctx, u)
+}
 func (f *flakyLogout) Logout(context.Context, string) (idp.Write, error) {
 	f.logoutCalls++
 	if f.logoutCalls == 1 {
@@ -312,4 +316,8 @@ func TestReconcileLogoutDoneWithoutRequestOnlyOnNoAccount(t *testing.T) {
 			t.Fatalf("excluded{session.logout,already_applied} = %d, want 1", n)
 		}
 	})
+}
+
+func (g *logoutGateway) AccountState(ctx context.Context, u string, _ bool) (idp.State, error) {
+	return stateOf(g, ctx, u)
 }

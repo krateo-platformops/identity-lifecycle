@@ -60,8 +60,20 @@ func (g *scriptGateway) IsDisabled(context.Context, string) (bool, error) { retu
 func (g *scriptGateway) Disable(context.Context, string) (idp.Write, error) {
 	return g.disable, g.disableErr
 }
+
+func (g *scriptGateway) AccountState(ctx context.Context, u string, _ bool) (idp.State, error) {
+	return stateOf(g, ctx, u)
+}
 func (g *scriptGateway) Logout(context.Context, string) (idp.Write, error) {
 	return g.logout, g.logoutErr
+}
+
+// stateOf is what a fake's IsDisabled says, and no session.
+func stateOf(g interface {
+	IsDisabled(context.Context, string) (bool, error)
+}, ctx context.Context, u string) (idp.State, error) {
+	d, err := g.IsDisabled(ctx, u)
+	return idp.State{Disabled: d}, err
 }
 
 // sent is a gateway whose disable and logout both reach the IdP and succeed.

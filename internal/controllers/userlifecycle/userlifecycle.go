@@ -596,10 +596,21 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 		return c.Type == userlifecyclev1alpha1.TypeAccountEnabled
 	})
 
-	// By the noted id: an account that was renamed is not gone.
-	disabled, err := idp.Pinned(e.gw, cr.Status.AccountID).IsDisabled(ctx, cr.Spec.Username)
+	// By the noted id: an account that was renamed is not gone. Once the sign-out is recorded the open sessions are read in the same pass over
+	// the account: one that is there is signed out again by Update, which takes the time anew (the recorded one is unset until then, the
+	// state "sign-out pending": GrantsRemoved is not True, and a pass that is cut off is repeated by the next one).
+	wantSessions := cr.Spec.IdentityProvider != nil && cr.Status.SessionsLoggedOutAt != nil
+	state, err := idp.Pinned(e.gw, cr.Status.AccountID).AccountState(ctx, cr.Spec.Username, wantSessions)
 	if err != nil {
+		if wantSessions && e.endOn() {
+			setGrantsRemoved(cr, verdict{status: metav1.ConditionFalse, reason: userlifecyclev1alpha1.ReasonWorking,
+				message: "the account or its sessions could not be read at the identity provider, so it is not known whether the sign-out holds"}, metav1.NewTime(e.clock()))
+		}
 		return reconciler.ExternalObservation{}, fmt.Errorf("cannot query identity provider: %w", err)
+	}
+	disabled := state.Disabled
+	if wantSessions && disabled && state.Sessions > 0 {
+		cr.Status.SessionsLoggedOutAt = nil
 	}
 
 	if !disabled && cr.Spec.IdentityProvider != nil {
