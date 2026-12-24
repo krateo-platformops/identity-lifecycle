@@ -303,8 +303,9 @@ YAML
   if [ -n "$(ar "$R_BK" '{.metadata.name}')" ]; then
     # The silent case: a status field the release does not declare is dropped by its next status write. contactBeforeCopy is set by hand
     # through the status subresource, then a decision makes the release write the status once.
-    kubectl -n $NS patch accessrequest "$R_BK" --subresource=status --type merge -p '{"status":{"crm":{"contactBeforeCopy":"absent"}}}' >/dev/null 2>&1 \
-      && cexpect "$(ar "$R_BK" '{.status.crm.contactBeforeCopy}')" absent "control: contactBeforeCopy is set on the request" || cfail "contactBeforeCopy could not be set through the status subresource"
+    # The control is the API server's answer to the write itself: a second read could already see the next status write of $UPGRADE_FROM.
+    SET_CBC=$(kubectl -n $NS patch accessrequest "$R_BK" --subresource=status --type merge -p '{"status":{"crm":{"contactBeforeCopy":"absent"}}}' -o jsonpath='{.status.crm.contactBeforeCopy}' 2>&1) \
+      && cexpect "$SET_CBC" absent "control: contactBeforeCopy is set on the request" || cfail "contactBeforeCopy could not be set through the status subresource: $SET_CBC"
     decide "$R_BK" Rejected >/dev/null 2>&1 || cfail "control: the request without a record could not be rejected"
     waitFor 60 sh -c "[ \"\$(kubectl -n $NS get accessrequest $R_BK -o jsonpath='{.status.phase}' 2>/dev/null)\" = Rejected ]" || echo "      (the status did not reach Rejected within 60 s)"
     KEPT_CBC=$(ar "$R_BK" '{.status.crm.contactBeforeCopy}')
