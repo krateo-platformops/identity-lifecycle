@@ -2,6 +2,7 @@
 
 ## Next release
 
+- CI: a manual workflow `hubspot-live` (workflow_dispatch only, needs the typed confirmation `test-account`) that runs a check program against a HubSpot developer test account with two keys held as repository secrets. It only exists on the default branch so that GitHub offers it; the program is on the branch it is started on, and on a branch without it the workflow fails at its first step. It never runs on a push, a pull request, a tag or a schedule.
 - AccessRequest: consent texts (new required setting `processing.kind`: `notice` or `consent`, stored with the record; the render refuses `crm.enabled` with `notice`) with versions (`accessRequest.consent`, off by default; the render with it off is unchanged). A request
   records, unchangeably, the version id, the SHA-256 and the time of the text each consent was given to (`spec.consent`, on the submission
   and the request; the request's immutability rule covers it). The texts live in the values, in several languages, old versions are kept; the
