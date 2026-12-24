@@ -817,6 +817,30 @@
                   "maxLength": 100,
                   "pattern": "^([a-z][a-z0-9_]*)?$"
                 },
+                "contactRemoval": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "afterRejection": {
+                      "type": "string",
+                      "enum": [
+                        "keep",
+                        "archive",
+                        "erase"
+                      ],
+                      "maxLength": 16
+                    },
+                    "afterApproval": {
+                      "type": "string",
+                      "enum": [
+                        "keep",
+                        "archive",
+                        "erase"
+                      ],
+                      "maxLength": 16
+                    }
+                  }
+                },
                 "pageUri": {
                   "type": "string",
                   "maxLength": 2048

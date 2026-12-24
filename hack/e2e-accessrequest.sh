@@ -1571,6 +1571,25 @@ expect "$(kubectl -n krateo-system logs "$CTRL_POD" 2>/dev/null | grep -i forbid
 expect "$(kubectl -n krateo-system logs deploy/identity-lifecycle-intake 2>/dev/null | grep -ci forbidden)" 0 "no Forbidden in the intake log"
 expect "$(kubectl -n krateo-system logs "$CTRL_POD" 2>/dev/null | grep -ci 'denied the request')" 0 "no admission denial of the controller's writes"
 
+# wait_leader <seconds> <what>: after a rollout the new controller pod is Ready before it leads: the old pod does not release the leader
+# lease (it expires, 15 s after the last renewal), and no ticket, request or membership is answered by a pod that does not hold it. A step
+# that needs the controller waits here, bounded, for the lease's holder to be a Ready pod of the deployment (a Ready pod that is not
+# deleting), and says how long it took.
+wait_leader() {
+  local t=$1 what=$2 n=0 pods holder
+  while [ "$n" -lt "$t" ]; do
+    pods=$(kubectl -n krateo-system get pods -o json 2>/dev/null | jq -r '.items[] | select(.metadata.name | startswith("identity-lifecycle-controller-"))
+      | select(.metadata.deletionTimestamp == null) | select(any(.status.conditions[]?; .type == "Ready" and .status == "True")) | .metadata.name')
+    holder=$(kubectl -n krateo-system get lease leader-election-identity-lifecycle-controller -o jsonpath='{.spec.holderIdentity}' 2>/dev/null)
+    for p in $pods; do
+      case "$holder" in "${p}_"*) pass "$what: the new controller pod holds the leader lease (after $n s)"; return 0;; esac
+    done
+    sleep 1; n=$((n+1))
+  done
+  fail "$what: no Ready controller pod holds the leader lease after $t s (holder '$holder', pods: $(echo $pods))"
+  return 1
+}
+
 step "14a. the request wakes when its membership turns Member: the watch, not the poll"
 # The poll interval is raised to 10m for this arm only, so that a prompt email can only be the watch on the
 # GroupMembership (it has no ownerReference to the request): the membership turning Member must wake the request.
@@ -1580,6 +1599,7 @@ IL_ENV=IDENTITY_LIFECYCLE_POLL_INTERVAL; HS_ENV=IDENTITY_LIFECYCLE_AR_CRM_ENABLE
 kubectl -n krateo-system set env deploy/identity-lifecycle-controller $IL_ENV=10m $HS_ENV=false >/dev/null
 kubectl -n krateo-system rollout status deploy/identity-lifecycle-controller --timeout=180s >/dev/null 2>&1 \
   && pass "the controller runs with a 10m poll interval and no HubSpot for this arm" || fail "rollout with the 10m poll"
+wait_leader 90 "the 10m poll"
 expect "$(kubectl -n krateo-system get deploy identity-lifecycle-controller -o jsonpath="{.spec.template.spec.containers[0].env[?(@.name==\"$IL_ENV\")].value}")" 10m "the poll interval is 10m"
 E_WM=watchjoin@e2e.example.invalid; R_WM=$(arname $E_WM)
 file $E_WM e2ewatchjoin
@@ -1597,6 +1617,7 @@ expect "$(kcmails $E_WM)" 1 "one set-password email"
 kubectl -n krateo-system set env deploy/identity-lifecycle-controller $IL_ENV=15s $HS_ENV=true >/dev/null
 kubectl -n krateo-system rollout status deploy/identity-lifecycle-controller --timeout=180s >/dev/null 2>&1 \
   && pass "the poll interval (15s) and HubSpot are restored" || fail "rollout restoring the poll interval"
+wait_leader 90 "the restored poll"
 
 step "14b. a leaver: Deprovisioned only after the objects a RoleBinding owns are gone (foreground deletion)"
 # What an adapter does to make namespaced objects deletable on deprovision without granting the

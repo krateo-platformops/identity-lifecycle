@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"testing"
 
@@ -176,8 +177,11 @@ func TestAuditFailuresAreRecorded(t *testing.T) {
 	})
 	t.Run("hubspot token missing, before the wire", func(t *testing.T) {
 		h := newAuditHarness(t)
-		h.c.crm = sentinelCRM{hubspot.NewProvider(hubspot.Config{PortalID: "146", FormGUID: "form-guid", FormsBaseURL: h.hs.srv.URL, APIBaseURL: h.hs.srv.URL, ProcessingConsentText: "x"}, "/nonexistent/hubspot-token")}
-		h.reconcile()
+		h.c.crm = sentinelCRM{hubspot.NewProvider(hubspot.Config{PortalID: "146", FormGUID: "form-guid", FormsBaseURL: h.hs.srv.URL, APIBaseURL: h.hs.srv.URL, ProcessingConsentText: "x"}, h.hsTokenFile)}
+		h.reconcile() // the look-up and the copy need the token too: it is there for them
+		if err := os.Remove(h.hsTokenFile); err != nil {
+			t.Fatal(err)
+		}
 		h.decide(accessrequestv1alpha1.DecisionRejected, true)
 		h.settle()
 		recs := at.Pick(h.records(), auditActionCRMOutcome, "patch", audit.OutcomeFailure)

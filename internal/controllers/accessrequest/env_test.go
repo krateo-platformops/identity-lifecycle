@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/mail"
 )
 
@@ -156,7 +157,27 @@ func TestAccessRequestOptions(t *testing.T) {
 	if o, err := OptionsFromEnv(); err != nil || o.CRM == nil || o.CRM.Name() != "hubspot" {
 		t.Fatalf("a complete HubSpot setting builds the provider: %v %v", o, err)
 	}
+	// The retention window must leave time for the copy's writes: longer than twice the margin when the copy is on.
+	need := 2 * crmMargin(func() crm.Provider { o, _ := OptionsFromEnv(); return o.CRM }())
+	for _, c := range []struct {
+		window time.Duration
+		ok     bool
+	}{{need - time.Second, false}, {need, false}, {need + time.Second, true}} {
+		t.Setenv(arEnv+"RETENTION_AFTER_DECISION", c.window.String())
+		o, err := OptionsFromEnv()
+		if c.ok != (err == nil) || (err != nil && (!strings.Contains(err.Error(), "RETENTION_AFTER_DECISION") || !strings.Contains(err.Error(), "CRM_ENABLED"))) {
+			t.Fatalf("window %s with the copy on: accepted=%v, error %v", c.window, err == nil, err)
+		}
+		if err == nil && o.RetentionAfterDecision != c.window {
+			t.Fatalf("window %s read as %s", c.window, o.RetentionAfterDecision)
+		}
+	}
 	t.Setenv(arEnv+"CRM_ENABLED", "false")
+	t.Setenv(arEnv+"RETENTION_AFTER_DECISION", time.Minute.String()) // copy off: the shortest window is still accepted
+	if _, err := OptionsFromEnv(); err != nil {
+		t.Fatalf("1m with the copy off: %v", err)
+	}
+	t.Setenv(arEnv+"RETENTION_AFTER_DECISION", "")
 
 	// authn's internal TLS: a CA bundle only means something for https.
 	t.Setenv(arEnv+"AUTHN_CA_FILE", "/etc/identity-lifecycle/authn-ca/ca.crt")

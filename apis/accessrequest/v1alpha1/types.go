@@ -159,6 +159,10 @@ const (
 	ReasonCRMSynced  prv1.ConditionReason = "Synced"
 	ReasonCRMPending prv1.ConditionReason = "Pending"
 	ReasonCRMFailed  prv1.ConditionReason = "Failed"
+	// ReasonCRMHandedOver: the request is within the margin before the end of its retention window (or its cleanup has begun): the
+	// controller writes nothing more to the CRM copy, whatever was not written stays unwritten, and the retention cleanup removes what
+	// the CRM holds of it.
+	ReasonCRMHandedOver prv1.ConditionReason = "HandedOver"
 
 	ReasonDecisionWithdrawn prv1.ConditionReason = "DecisionWithdrawn"
 
@@ -351,8 +355,18 @@ type CRMStatus struct {
 	// +kubebuilder:validation:MaxLength=64
 	Provider string `json:"provider,omitempty"`
 
+	// ContactBeforeCopy: whether the CRM already held a contact for the address just before the copy was sent (present or
+	// absent). Stored before the copy, written once and never replaced. Only absent lets a permanent removal happen.
+	// +kubebuilder:validation:Enum=absent;present
+	ContactBeforeCopy string `json:"contactBeforeCopy,omitempty"`
+
 	// CopiedAt: when the CRM accepted the copy of the request (source portal).
 	CopiedAt *metav1.Time `json:"copiedAt,omitempty"`
+
+	// CopyAttemptedAt: when the first attempt to send the copy began (the controller's own clock), stored BEFORE the copy is sent and
+	// never replaced. A copy whose answer was lost may have created the contact without copiedAt being set; a cleanup then judges
+	// "created by this request" against this time.
+	CopyAttemptedAt *metav1.Time `json:"copyAttemptedAt,omitempty"`
 
 	// Access: the access value the CRM last accepted (approved, rejected or active).
 	Access string `json:"access,omitempty"`
@@ -372,9 +386,9 @@ type CRMStatus struct {
 	// CRM copy is on): the request holds the only link to the contact.
 	RetentionDoneAt *metav1.Time `json:"retentionDoneAt,omitempty"`
 
-	// RetentionResult: what the cleanup did: archived, cleared, notfound, or removedearlier (the contact was
+	// RetentionResult: what the cleanup did: archived, erased, cleared, notfound, notfoundrecoverable (see the constant), or removedearlier (the contact was
 	// already gone when an interrupted cleanup was resumed: an earlier try of it presumably removed the contact).
-	// +kubebuilder:validation:Enum=archived;cleared;notfound;removedearlier
+	// +kubebuilder:validation:Enum=archived;erased;cleared;notfound;notfoundrecoverable;removedearlier
 	RetentionResult string `json:"retentionResult,omitempty"`
 
 	// RetentionRecordedAt: when the audit sink accepted the record of the cleanup.
@@ -384,6 +398,18 @@ type CRMStatus struct {
 	// it set was interrupted after the CRM may have been called: it writes no second intent under the same request id.
 	// Cleared together with retentionRequestId.
 	RetentionIntentAt *metav1.Time `json:"retentionIntentAt,omitempty"`
+
+	// CleanupStartedBy: how the cleanup of the CRM copy was started, retention's sweep or the request's deletion (a decider's delete). Set once
+	// when the cleanup begins, kept across failed attempts, cleared when the result is recorded. It decides the text of the audit records of the
+	// cleanup, so that a record never says something that did not happen. Empty is read as retention.
+	// +kubebuilder:validation:Enum=retention;deletion
+	CleanupStartedBy string `json:"cleanupStartedBy,omitempty"`
+
+	// RetentionContactID: the CRM's own id of the contact the cleanup found, stored before the cleanup changes anything. A later
+	// attempt (the first was interrupted) looks the contact up by this id and not by the address again, so that a contact that is
+	// gone, or that sits in the CRM's recycle bin, is told from one that never existed. Cleared when the result is recorded.
+	// +kubebuilder:validation:MaxLength=64
+	RetentionContactID string `json:"retentionContactId,omitempty"`
 
 	// RetentionRequestID: the request id of the audit records of the cleanup that is under way (its intent and its
 	// result share it). It is stored before the intent is written, so that after a restart the result closes the same
@@ -397,11 +423,28 @@ type CRMStatus struct {
 	RetentionNextAttemptAt *metav1.Time `json:"retentionNextAttemptAt,omitempty"`
 }
 
+// The values of status.crm.cleanupStartedBy.
+const (
+	CRMCleanupStartedByRetention = "retention"
+	CRMCleanupStartedByDeletion  = "deletion"
+)
+
+// The values of status.crm.contactBeforeCopy.
+const (
+	CRMContactAbsent  = "absent"
+	CRMContactPresent = "present"
+)
+
 // The results of the CRM retention cleanup (status.crm.retentionResult).
 const (
 	CRMCleanupArchived = "archived"
+	// CRMCleanupErased: the contact the copy created was deleted permanently (accessRequest.crm.hubspot.contactRemoval set to erase).
+	CRMCleanupErased   = "erased"
 	CRMCleanupCleared  = "cleared"
 	CRMCleanupNotFound = "notfound"
+	// CRMCleanupNotFoundRecoverable: no live contact was found by its address, and the CRM's recycle bin cannot be searched by address: a
+	// contact removed there in the restorable way (by hand, say) may still be restorable. Nothing more was done.
+	CRMCleanupNotFoundRecoverable = "notfoundrecoverable"
 	// CRMCleanupRemovedEarlier: a resumed cleanup (an intent was accepted already) found the contact gone; presumably an earlier try removed it.
 	CRMCleanupRemovedEarlier = "removedearlier"
 )

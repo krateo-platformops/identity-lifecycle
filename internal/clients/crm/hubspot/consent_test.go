@@ -39,26 +39,53 @@ func TestOutcomeWritesTheNewsletterVersionOnlyWhenConfigured(t *testing.T) {
 	}
 }
 
-func TestCleanupKeepsTheVersionOnlyForASubscriptionTheCopyCreated(t *testing.T) {
+// The newsletter version property is the proof of a consent that outlives the request: a cleanup that
+// keeps the contact never clears it, whatever the reason the contact is kept; a contact that is archived
+// or erased takes it along, and no update is made for it.
+func TestCleanupNeverClearsTheVersionOfAKeptContact(t *testing.T) {
 	copied := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	after, before := &Contact{ID: "42", CreatedAt: copied.Add(time.Second)}, &Contact{ID: "42", CreatedAt: copied.Add(-time.Hour)}
-	portal := crm.Origin{Portal: true, CopiedAt: &copied}
-	cfg := Config{NewsletterSubscriptionTypeID: 7, NewsletterConsentVersionProperty: versionProp}
-
-	f := &fake{contact: after, subscribed: true}
-	if res, err := NewProviderOn(f, cfg, tokenFile(t, "tok")).Cleanup(context.Background(), crm.Request{}, portal); err != nil || res != crm.ResultCleared {
-		t.Fatalf("%q %v", res, err)
+	origin := func(o crm.Origin) crm.Origin {
+		o.Decision, o.Portal, o.CopiedAt, o.ContactBeforeCopy = crm.DecisionRejected, true, &copied, crm.ContactAbsent
+		return o
 	}
-	if _, cleared := f.updated[versionProp]; cleared || len(f.updated) != len(ClearedProperties) {
-		t.Fatalf("a contact kept for its subscription must keep the proof: %v", f.updated)
+	cases := map[string]struct {
+		f      *fake
+		cfg    Config
+		o      crm.Origin
+		result string
+	}{
+		"kept for its subscription":         {&fake{contact: after, subscribed: true}, Config{NewsletterSubscriptionTypeID: 7}, origin(crm.Origin{}), crm.ResultCleared},
+		"existed before the copy":           {&fake{contact: before, subscribed: true}, Config{NewsletterSubscriptionTypeID: 7}, origin(crm.Origin{ContactBeforeCopy: crm.ContactPresent}), crm.ResultCleared},
+		"kept by the setting":               {&fake{contact: after}, Config{NewsletterSubscriptionTypeID: 7, AfterRejection: RemovalKeep}, origin(crm.Origin{}), crm.ResultCleared},
+		"not created by the copy, no proof": {&fake{contact: after}, Config{}, crm.Origin{Decision: crm.DecisionRejected}, crm.ResultCleared},
+		"no subscription type, not ours":    {&fake{contact: before}, Config{}, origin(crm.Origin{ContactBeforeCopy: crm.ContactPresent}), crm.ResultCleared},
 	}
-
-	f = &fake{contact: before, subscribed: true}
-	if res, err := NewProviderOn(f, cfg, tokenFile(t, "tok")).Cleanup(context.Background(), crm.Request{}, portal); err != nil || res != crm.ResultCleared {
-		t.Fatalf("%q %v", res, err)
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			tc.cfg.NewsletterConsentVersionProperty = versionProp
+			res, err := NewProviderOn(tc.f, tc.cfg, tokenFile(t, "tok")).Cleanup(context.Background(), crm.Request{}, tc.o)
+			if err != nil || res != tc.result {
+				t.Fatalf("%q %v", res, err)
+			}
+			if _, cleared := tc.f.updated[versionProp]; cleared || len(tc.f.updated) != len(ClearedProperties) {
+				t.Fatalf("the version property must stay on a kept contact: %v", tc.f.updated)
+			}
+		})
 	}
-	if v, cleared := f.updated[versionProp]; !cleared || v != "" {
-		t.Fatalf("every other kept contact has it cleared: %v", f.updated)
+	withProp := Config{NewsletterConsentVersionProperty: versionProp}
+	for _, c := range withProp.ClearedProperties() {
+		if c == versionProp {
+			t.Fatal("the version property is in ClearedProperties")
+		}
+	}
+	for _, mode := range []string{RemovalArchive, RemovalErase} {
+		f := &fake{contact: after}
+		cfg := Config{NewsletterSubscriptionTypeID: 7, NewsletterConsentVersionProperty: versionProp, AfterRejection: mode}
+		res, err := NewProviderOn(f, cfg, tokenFile(t, "tok")).Cleanup(context.Background(), crm.Request{}, origin(crm.Origin{}))
+		if err != nil || (res != crm.ResultArchived && res != crm.ResultErased) || f.updated != nil {
+			t.Fatalf("%s: %q %v updated %v", mode, res, err, f.updated)
+		}
 	}
 }
 

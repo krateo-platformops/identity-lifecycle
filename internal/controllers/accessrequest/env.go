@@ -198,6 +198,12 @@ func OptionsFromEnv() (*option.AccessRequestOptions, error) {
 				need(m, "")
 			}
 			o.CRM = p
+			// The copy is written to until one margin before the window ends (crmHandedOver): a window not longer than twice the
+			// margin leaves no time for the outcome to be written, silently.
+			if need := 2 * crmMargin(p); o.RetentionAfterDecision > 0 && o.RetentionAfterDecision <= need && len(miss) == 0 {
+				return nil, fmt.Errorf("%sRETENTION_AFTER_DECISION (%s) must be longer than %s when the CRM copy is on (%sCRM_ENABLED): the copy is no longer written to the last %s of the window",
+					arEnv, o.RetentionAfterDecision, need, arEnv, crmMargin(p))
+			}
 		}
 	}
 	if len(missing) > 0 {

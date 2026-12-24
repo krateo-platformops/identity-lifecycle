@@ -51,6 +51,9 @@ func TestCopySendsTheRecordedTexts(t *testing.T) {
 	if strings.Contains(body, "I agree to the processing of my data.") || strings.Contains(body, "Send me news.") {
 		t.Fatalf("the configured texts were sent for a request that recorded its own: %s", body)
 	}
+	if st := h.get().Status.CRM; st == nil || st.CopyAttemptedAt == nil {
+		t.Fatalf("a copy that was sent has its attempt time stored first: %+v", st)
+	}
 }
 
 func TestCopyIsHeldWhenTheTextNoLongerMatchesItsFingerprint(t *testing.T) {
@@ -65,6 +68,9 @@ func TestCopyIsHeldWhenTheTextNoLongerMatchesItsFingerprint(t *testing.T) {
 	if h.hs.Calls(hsForm) != 0 || got.Status.CRM == nil || got.Status.CRM.Failures == 0 || got.Status.CRM.CopiedAt != nil ||
 		!strings.Contains(c.Message, "fingerprint") || strings.Contains(c.Message, "edited") {
 		t.Fatalf("calls %d crm %+v cond %+v", h.hs.Calls(hsForm), got.Status.CRM, c)
+	}
+	if got.Status.CRM.CopyAttemptedAt != nil {
+		t.Fatalf("a copy that was held before any send counts as attempted: %+v", got.Status.CRM)
 	}
 	// The request itself is not blocked.
 	h.decide(accessrequestv1alpha1.DecisionApproved, true)
@@ -83,6 +89,9 @@ func TestCopyIsHeldWhenTheVersionIsGone(t *testing.T) {
 	h.reconcile()
 	if c := h.get().GetCondition(accessrequestv1alpha1.TypeCRMSynced); h.hs.Calls(hsForm) != 0 || !strings.Contains(c.Message, "not in the catalog") {
 		t.Fatalf("calls %d cond %+v", h.hs.Calls(hsForm), c)
+	}
+	if st := h.get().Status.CRM; st != nil && st.CopyAttemptedAt != nil {
+		t.Fatalf("a copy held because its text is not in the catalog counts as attempted: %+v", st)
 	}
 }
 
@@ -109,6 +118,9 @@ func TestCopyHeldWhenTheCatalogIsMissing(t *testing.T) {
 	if c := h.get().GetCondition(accessrequestv1alpha1.TypeCRMSynced); h.hs.Calls(hsForm) != 0 || !strings.Contains(c.Message, "not configured") {
 		t.Fatalf("calls %d cond %+v", h.hs.Calls(hsForm), c)
 	}
+	if st := h.get().Status.CRM; st != nil && st.CopyAttemptedAt != nil {
+		t.Fatalf("a copy held because the catalog is missing counts as attempted: %+v", st)
+	}
 }
 
 func TestFilingCopiesTheRecordUnchanged(t *testing.T) {
@@ -131,5 +143,26 @@ func TestFilingCopiesTheRecordUnchanged(t *testing.T) {
 	if !ok || ar.Spec.Consent == nil || !same(&ar.Spec.Consent.Processing.ConsentRecord, &sub.Spec.Consent.Processing.ConsentRecord) ||
 		!same(ar.Spec.Consent.Newsletter, sub.Spec.Consent.Newsletter) {
 		t.Fatalf("%+v", ar.Spec.Consent)
+	}
+}
+
+// The address of the privacy notice is the form's business: nothing of it goes to the CRM, in any
+// write (the copy and the outcome update).
+func TestNoticeURLIsNeverSentToTheCRM(t *testing.T) {
+	cat := consentCatalog()
+	cr := newRequest("ada")
+	cr.Spec.Consent = consentRecord(cat, true)
+	cr.Spec.Consent.Processing.NoticeURL = "https://example.com/privacy-notice-marker"
+	h := newHarness(t, cr, nil, withCatalog(cat))
+	h.reconcile()
+	h.decide(accessrequestv1alpha1.DecisionApproved, true)
+	h.reconcile()
+	if h.hs.Calls(hsForm) != 1 {
+		t.Fatalf("the copy was not sent: %d", h.hs.Calls(hsForm))
+	}
+	for _, k := range []string{hsForm, hsContact, hsLook} {
+		if strings.Contains(string(h.hs.Body(k)), "privacy-notice-marker") {
+			t.Fatalf("the notice address reached the CRM in %v: %s", k, h.hs.Body(k))
+		}
 	}
 }

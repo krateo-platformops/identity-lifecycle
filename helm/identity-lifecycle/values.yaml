@@ -284,7 +284,8 @@ accessRequest:
     maxAttempts: 8
   # Retention of DECIDED requests (data protection). A request holds the requester's personal data
   # (name, email, company, country, phone, use case, and a reject reason an administrator may have
-  # typed). With afterDecision set (a Go duration, e.g. 720h = 30 days, at least 1m), a request is
+  # typed). With afterDecision set (a Go duration, e.g. 720h = 30 days, at least 1m; with the CRM copy on it must be longer, and
+  # the controller names the limit when it refuses to start), a request is
   # DELETED that long after its decision (approved or rejected). DELETION IS PERMANENT: the object
   # and its personal data are gone, and the same address can then file a new request. Nothing else
   # changes: the Keycloak user, the join GroupMembership and the username stay, and a request that
@@ -413,6 +414,22 @@ accessRequest:
       formUsernameProperty: ""
       pageUri: ""
       pageName: ""
+      # What the retention cleanup does to a contact that this request's own form submission created, by the
+      # request's decision. Every other contact is kept and only the properties the controller wrote are emptied,
+      # under every value. A contact counts as created by the request only when HubSpot held no contact for the
+      # address just before the copy was sent (asked then, with crm.objects.contacts.read) and its creation date is
+      # not before the copy, and it is not subscribed to the newsletter.
+      #   keep:    the contact stays; only the properties the controller wrote are emptied.
+      #   archive (default): HubSpot's archive. The contact can be restored in HubSpot for 90 days.
+      #   erase:   HubSpot's permanent delete (GDPR delete), by the contact's object id. It CANNOT be undone,
+      #            and HubSpot may take up to 30 days to complete it. The person can come back through the
+      #            form as a new contact without history. The private app also needs the permission to
+      #            delete contacts permanently.
+      # A request whose decision cannot be read clearly keeps the contact. A contact archived earlier (the
+      # value changed later) is not touched again.
+      contactRemoval:
+        afterRejection: archive
+        afterApproval: archive
       # Private app (contacts read and write) token: a Secret in the release namespace, mounted
       # read-only; read on use, never logged or recorded.
       tokenSecretRef:
@@ -423,7 +440,7 @@ accessRequest:
       # ExternalSecret in the release namespace whose target is tokenSecretRef.name, with the value
       # written under tokenSecretRef.key, read from remoteKey in the store. Needs crm.enabled with
       # provider hubspot, storeRef.name and remoteKey. The token needs the scopes
-      # crm.objects.contacts.read and crm.objects.contacts.write (find, update, archive) and
+      # crm.objects.contacts.read and crm.objects.contacts.write (find, also before the copy is sent, update, archive, and the permanent delete with contactRemoval erase) and
       # communication preferences read (the newsletter subscription check): see the README.
       externalSecret:
         enabled: false

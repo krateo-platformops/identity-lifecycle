@@ -125,20 +125,19 @@ func TestRetentionCalls(t *testing.T) {
 	}
 
 	status = http.StatusOK
-	body = `{"subscriptionStatuses":[{"id":6,"status":"SUBSCRIBED"},{"id":7,"status":"NOT_SUBSCRIBED"}]}`
-	if ok, _, err := c.Subscribed(ctx, token, "a@example.com", 7); err != nil || ok {
-		t.Fatalf("type 7 not subscribed: %v %v", ok, err)
+	body = `{"status":"COMPLETE","results":[{"subscriberIdString":"a@example.com","channel":"EMAIL","subscriptionId":6,"status":"SUBSCRIBED","legalBasis":"CONSENT_WITH_NOTICE"},{"subscriptionId":"7","status":"UNSUBSCRIBED"},{"subscriptionId":8,"status":"NOT_SPECIFIED"}]}`
+	calls = nil
+	if sub, _, err := c.Subscribed(ctx, token, "a@example.com", 7); err != nil || sub.Subscribed || sub.Status != "UNSUBSCRIBED" {
+		t.Fatalf("type 7 unsubscribed: %+v %v", sub, err)
 	}
-	if ok, _, err := c.Subscribed(ctx, token, "a@example.com", 6); err != nil || !ok {
-		t.Fatalf("type 6 subscribed: %v %v", ok, err)
+	if got := calls[0]; got.method != "GET" || got.auth != "Bearer "+token || got.uri != StatusesPath+"a@example.com?channel=EMAIL" && got.uri != StatusesPath+"a%40example.com?channel=EMAIL" {
+		t.Fatalf("subscription call %+v", got)
 	}
-	status = http.StatusNotFound
-	if ok, _, err := c.Subscribed(ctx, token, "a@example.com", 6); err != nil || ok {
-		t.Fatalf("no status record is not subscribed: %v %v", ok, err)
+	if sub, _, err := c.Subscribed(ctx, token, "a@example.com", 6); err != nil || !sub.Subscribed || sub.LegalBasis != "CONSENT_WITH_NOTICE" {
+		t.Fatalf("type 6 subscribed, with its legal basis: %+v %v", sub, err)
 	}
-	status = http.StatusBadGateway
-	if _, _, err := c.Subscribed(ctx, token, "a@example.com", 6); err == nil {
-		t.Fatal("a 502 must be an error: the check fails closed")
+	if sub, _, err := c.Subscribed(ctx, token, "a@example.com", 8); err != nil || sub.Subscribed || sub.Status != "NOT_SPECIFIED" {
+		t.Fatalf("type 8 not specified is a clear no: %+v %v", sub, err)
 	}
 
 	calls = nil
