@@ -443,6 +443,9 @@ accessRequest:
       formsUrl: ""
       apiUrl: https://api.hubapi.com
       processingConsentText: ""
+      # With a first tick of kind "notice" the newsletter tick is not in the form: a step after the copy reads the status of this
+      # type and subscribes the person (legal basis CONSENT_WITH_NOTICE, newsletterConsentText or the recorded text as its explanation)
+      # unless they are subscribed or had unsubscribed. Without this id that step does not exist.
       newsletterSubscriptionTypeId: 0
       newsletterConsentText: ""
       # The contact property (HubSpot's internal name, lower case) the outcome update writes the id of
@@ -483,7 +486,8 @@ accessRequest:
       # written under tokenSecretRef.key, read from remoteKey in the store. Needs crm.enabled with
       # provider hubspot, storeRef.name and remoteKey. The token needs the scopes
       # crm.objects.contacts.read and crm.objects.contacts.write (find, also before the copy is sent, update, archive, and the permanent delete with contactRemoval erase) and
-      # communication preferences read (the newsletter subscription check): see the README.
+      # communication preferences read (the newsletter subscription check), and, ONLY when the first tick is a notice (consent.processing.kind
+      # "notice") and the person ticks the newsletter, communication_preferences.write (the newsletter is then set by a step of its own after the copy): see the README.
       externalSecret:
         enabled: false
         storeRef:

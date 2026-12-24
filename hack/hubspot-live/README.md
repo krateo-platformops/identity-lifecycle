@@ -113,8 +113,21 @@ for instance `/crm/objects/2026-09/contacts/gdpr-delete`).
    missing right). Afterwards: the controller's own check, `hs_legal_basis`, any consent shown by a contact property, the bases found. And a
    person who unsubscribed earlier: does the same call subscribe them again.
 11. every removal scenario runs on its own made-up contacts, whatever another one found.
-12. sections: `HUBSPOT_LIVE_SECTIONS` is a comma list of `context`, `removal`, `rights`, `legal`, `notice`; empty means the small run
+12. sections: `HUBSPOT_LIVE_SECTIONS` is a comma list of `context`, `removal`, `rights`, `legal`, `noticeprobes`, `notice`; empty means the small run
     (`context,removal,rights`, about 21 made-up addresses). Every address is counted and the program stops, the clean-up still running,
-    when the next one would be the 51st.
+    when the next one would be the 51st. Addresses per section: `context` and `removal` and `rights` together about 21 (see their rows),
+    `notice` 4, the others as their rows say. (`noticeprobes` is what this list called `notice` until 0.25.0: the probes of item 7.)
 13. the errors of a status answer (`errors[]`) are printed by shape (category, subCategory, status, the keys of the context, the message
     with addresses and ids hidden) where the status answer is read raw; the controller's own check is not changed by it.
+14. section `notice` (4 made-up addresses): the controller's OWN provider code, with the product key, for a request whose first tick is a
+    notice: (a) a person who did not tick the newsletter: the copy is a form with no legal part, the contact is there, the controller's check
+    says "not subscribed", HubSpot shows no consent (`hs_legal_basis` empty), there is no newsletter step, the outcome update sets the legal
+    basis of the contact (only because the answer stored before the copy is "absent"), and a rejection ERASES the contact; (b) a person who
+    ticked: the same copy, then the newsletter step (a read, then one write with the basis `CONSENT_WITH_NOTICE` and the newsletter text as
+    its explanation), the controller's check now says subscribed with that basis, the explanation read back, the step run again reads
+    first and sends nothing, and a rejection KEEPS the contact and clears our properties; (c) a person who had unsubscribed before the
+    request: the step leaves them alone (no write) and they are still unsubscribed afterwards; (d) a newsletter text of 4096 characters as the
+    explanation (HubSpot's reference gives no maximum length). If the product key gets a 403 for the subscription read or write, the row says
+    "RIGHT MISSING" and names the right (`communication_preferences.write` is not one of the three documented rights: it is the fourth, needed
+    only for a notice with the newsletter), and the rows that follow show the step with the SET-UP key, each labelled so.
+

@@ -190,7 +190,7 @@ func TestNewsletterStepNamesTheMissingRight(t *testing.T) {
 		p := NewProviderOn(c.f, Config{NewsletterSubscriptionTypeID: typeID}, tokenFile(t, "tok"))
 		_, _, err := p.SetNewsletter(context.Background(), r)
 		var mr *crm.MissingRightError
-		if !errors.As(err, &mr) || mr.Right != c.right || strings.Contains(err.Error(), "refused") || !strings.Contains(err.Error(), c.right) {
+		if !errors.As(err, &mr) || mr.Right != c.right || strings.Contains(err.Error(), "403") || strings.Contains(err.Error(), "unexpected") || !strings.Contains(err.Error(), c.right) {
 			t.Fatalf("%v", err)
 		}
 	}
