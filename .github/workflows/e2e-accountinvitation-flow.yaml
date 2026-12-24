@@ -227,7 +227,7 @@ jobs:
           sudo install -m 0755 "$RUNNER_TEMP/yq" /usr/local/bin/yq
           for t in jq openssl curl python3 node docker; do command -v "$t" >/dev/null || { echo "::error::$t is not on this runner"; exit 1; }; done
           python3 -I -c 'import yaml'
-          kubectl version --client | head -1; kind version; helm version --short; yq --version; node --version; jq --version
+          kubectl version --client; kind version; helm version --short; yq --version; node --version; jq --version
       - name: build the controller image from this tree
         run: docker build -t identity-lifecycle:e2e .
       - name: inputs (the realm chart's renders, authn's charts and digest, the released chart; all pulled anonymously)
