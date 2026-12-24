@@ -116,17 +116,19 @@ type endFx struct {
 	clk             *testClock
 	ev              *eventLog
 	log             *recLog
-	failPatch       bool     // a write to a Namespace is refused
-	failName        string   // only a write to this Namespace is refused
-	failList        bool     // listing Namespaces is refused
-	conflictNS      bool     // a write to a Namespace answers a conflict
-	statusConflicts int      // this many status patches of the UserLifecycle answer a conflict
-	noPolicy        bool     // the dry run is accepted: no policy is in force
-	policyElsewhere bool     // the dry run is refused, but not by our policy
-	failFinal       bool     // the paged read before True fails (410)
-	finalReads      int      // how many such pages were read
-	failStatusPatch bool     // a status patch of the UserLifecycle is refused
-	calls           []string // "patch ns/<name>" and "delete <name>", in order
+	failPatch       bool            // a write to a Namespace is refused
+	failName        string          // only a write to this Namespace is refused
+	failList        bool            // listing Namespaces is refused
+	conflictNS      bool            // a write to a Namespace answers a conflict
+	serverBehind    time.Duration   // the clock of the API server is this far behind: bindings made by makeBinding carry its time
+	refuse          map[string]bool // the deletion of these bindings is refused
+	statusConflicts int             // this many status patches of the UserLifecycle answer a conflict
+	noPolicy        bool            // the dry run is accepted: no policy is in force
+	policyElsewhere bool            // the dry run is refused, but not by our policy
+	failFinal       bool            // the paged read before True fails (410)
+	finalReads      int             // how many such pages were read
+	failStatusPatch bool            // a status patch of the UserLifecycle is refused
+	calls           []string        // "patch ns/<name>" and "delete <name>", in order
 }
 
 func (x *endFx) funcs() *interceptor.Funcs {
@@ -180,6 +182,9 @@ func (x *endFx) funcs() *interceptor.Funcs {
 		},
 		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 			x.calls = append(x.calls, "delete "+obj.GetName())
+			if x.refuse[obj.GetName()] {
+				return apierrors.NewForbidden(rbacv1.Resource("rolebindings"), obj.GetName(), errors.New("refused: "+at.Identity))
+			}
 			return c.Delete(ctx, obj, opts...)
 		},
 	}
@@ -251,6 +256,7 @@ func (x *endFx) makeBinding(t *testing.T, ns string) {
 	t.Helper()
 	rb := userBinding("generated", at.Affected)
 	rb.Namespace = ns
+	rb.CreationTimestamp = metav1.NewTime(x.clk.Now().Add(-x.serverBehind))
 	if err := x.e.kube.Create(context.Background(), rb); err != nil && !apierrors.IsAlreadyExists(err) {
 		t.Fatal(err)
 	}

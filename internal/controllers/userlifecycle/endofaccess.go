@@ -184,6 +184,7 @@ type grantRef struct {
 	apiVersion, kind, namespace, name string
 	reason                            string // Shared or NotDeleted
 	waiting                           bool   // its deletion is in progress: the apiserver keeps it until the objects it owns are gone
+	created                           time.Time
 }
 
 func (r grantRef) String() string {
@@ -249,14 +250,14 @@ func refsOf(g grants) []grantRef {
 	var out []grantRef
 	for _, rb := range g.roleBindings {
 		out = append(out, grantRef{apiVersion: rbacv1.SchemeGroupVersion.String(), kind: "RoleBinding", namespace: rb.Namespace, name: rb.Name,
-			reason: userlifecyclev1alpha1.LeftNotDeleted, waiting: rb.DeletionTimestamp != nil})
+			reason: userlifecyclev1alpha1.LeftNotDeleted, waiting: rb.DeletionTimestamp != nil, created: rb.CreationTimestamp.Time})
 	}
 	for _, crb := range g.clusterRoleBindings {
 		out = append(out, grantRef{apiVersion: rbacv1.SchemeGroupVersion.String(), kind: "ClusterRoleBinding", name: crb.Name,
-			reason: userlifecyclev1alpha1.LeftNotDeleted, waiting: crb.DeletionTimestamp != nil})
+			reason: userlifecyclev1alpha1.LeftNotDeleted, waiting: crb.DeletionTimestamp != nil, created: crb.CreationTimestamp.Time})
 	}
 	for _, it := range g.identities {
-		out = append(out, grantRef{apiVersion: it.gvr.GroupVersion().String(), kind: it.kind, namespace: it.namespace, name: it.name, reason: userlifecyclev1alpha1.LeftNotDeleted})
+		out = append(out, grantRef{apiVersion: it.gvr.GroupVersion().String(), kind: it.kind, namespace: it.namespace, name: it.name, reason: userlifecyclev1alpha1.LeftNotDeleted, created: it.created})
 	}
 	return out
 }
@@ -593,6 +594,22 @@ func setLeft(cr *userlifecyclev1alpha1.UserLifecycle, refs []grantRef) {
 	}
 }
 
+// cameBackTolerance is how far before our own record of the last deletion a binding may have been made by the API server's clock and still
+// count as made again. The two clocks are not the same: without it a binding made again within the second of the deletion would count as an
+// old one for ever when the server's clock is behind. A binding that comes back and is made earlier than that by the server's clock is
+// reported as Working, never as True, so nothing is reported as done too early.
+const cameBackTolerance = 30 * time.Second
+
+// cameBack: a binding that is not being deleted already, and was made (by the API server's clock) not before the last deletion we recorded
+// minus the tolerance. One that is simply still there, because its deletion was refused or has not happened, is older than that.
+func cameBack(lastDeletion *metav1.Time, refs []grantRef) bool {
+	if lastDeletion == nil {
+		return false
+	}
+	cut := lastDeletion.Add(-cameBackTolerance)
+	return slices.ContainsFunc(refs, func(r grantRef) bool { return !r.waiting && !r.created.Before(cut) })
+}
+
 // observeEnd computes GrantsRemoved and what the page shows from it, once per pass. It reports whether a namespace of the person lacks
 // the mark, which the pass must then put right (Observe answers "not up to date").
 func (e *external) observeEnd(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, names personNames, found grants, disabled bool) (bool, error) {
@@ -622,11 +639,10 @@ func (e *external) observeEnd(ctx context.Context, cr *userlifecyclev1alpha1.Use
 
 	rest, shared := e.splitShared(found, names.search)
 	deletable := refsOf(rest)
-	back := slices.ContainsFunc(deletable, func(r grantRef) bool { return !r.waiting }) // not one the apiserver already is deleting
 	wasWorking := prev.Status == metav1.ConditionFalse && prev.Reason == userlifecyclev1alpha1.ReasonWorking
-	// Came back: something that is not waiting to go is there, and a deletion was committed before (status.lastGrantDeletedAt). A binding that
-	// is simply still there, because the disabling or the sign-out has not worked yet, has not come back.
-	e.cameBack = back && cr.Status.LastGrantDeletedAt != nil
+	// Came back: a binding made after the last deletion we recorded (status.lastGrantDeletedAt). One that is simply still there, because the
+	// disabling or the sign-out has not worked yet, or because its deletion was refused, has not come back.
+	e.cameBack = cameBack(cr.Status.LastGrantDeletedAt, deletable)
 	switch {
 	case e.cameBack:
 		if e.back.add(cr.UID) == backWarnAfter {
@@ -634,7 +650,7 @@ func (e *external) observeEnd(ctx context.Context, cr *userlifecyclev1alpha1.Use
 				fmt.Errorf("grants of user %q came back in %d passes in a row, after they were deleted (something makes them again): %s",
 					cr.Spec.Username, backWarnAfter, refsText(deletable))))
 		}
-	case !back:
+	case !slices.ContainsFunc(deletable, func(r grantRef) bool { return !r.waiting }):
 		e.back.reset(cr.UID)
 	}
 
@@ -777,11 +793,15 @@ func (e *external) commitChange(ctx context.Context, cr *userlifecyclev1alpha1.U
 // staleObjectError is a pass that started from an object that is not the stored one any more (another version, or another object of the
 // same name): nothing is changed in that pass. It is not a failure of the work, and it is not the refusal of a namespace.
 type staleObjectError struct {
-	what string
-	err  error
+	what     string
+	err      error
+	recorded bool // what the pass wanted to record is stored on the newer object
 }
 
 func (e *staleObjectError) Error() string {
+	if e.recorded {
+		return e.err.Error()
+	}
 	return fmt.Sprintf("cannot record %s: the object is not the stored one any more, so nothing is changed in this pass: %v", e.what, e.err)
 }
 
@@ -847,14 +867,14 @@ func (e *external) commitDisabled(ctx context.Context, cr *userlifecyclev1alpha1
 		if fresh.GetUID() != cr.GetUID() {
 			return stale("an object of the same name was made anew, and it is not written to")
 		}
-		if fresh.Status.AccountID != "" && id != "" && fresh.Status.AccountID != id {
+		if fresh.Status.AccountID != "" && fresh.Status.AccountID != id {
 			return fmt.Errorf("cannot record that the account was disabled: the stored object is about another account, and it is not written to")
 		}
 		if fresh.Status.AccountDisabledAt != nil && at != nil && fresh.Status.AccountDisabledAt.Time.After(at.Time) {
 			return stale("a later disabling is stored and is kept")
 		}
 		if _, err := write(fresh.GetResourceVersion()); err == nil {
-			return stale("it was recorded on the stored object")
+			return &staleObjectError{what: "that the account was disabled", err: errors.New("the disabling was recorded on the newer object; this pass ends here"), recorded: true}
 		} else if !apierrors.IsConflict(err) {
 			return fmt.Errorf("cannot record that the account was disabled: %w", err)
 		}
@@ -914,6 +934,9 @@ func (e *external) setAccessEndsBy(cr *userlifecyclev1alpha1.UserLifecycle, disa
 	from, ok := disabledFrom(cr)
 	if !ok || cr.Spec.IdentityProvider == nil || e.ul == nil || e.ul.SessionLifetimeSeconds <= 0 {
 		return
+	}
+	if cr.Status.SessionsLoggedOutAt == nil {
+		return // the time counts from the sign-out too: there is none until it is recorded
 	}
 	end := metav1.NewTime(from.Add(time.Duration(e.ul.SessionLifetimeSeconds+e.ul.SessionEndMarginSeconds) * time.Second))
 	cr.Status.AccessEndsBy = &end

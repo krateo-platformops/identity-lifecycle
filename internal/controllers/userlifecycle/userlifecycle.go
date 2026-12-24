@@ -367,6 +367,7 @@ type identityItem struct {
 	name            string
 	uid             string
 	resourceVersion string
+	created         time.Time
 }
 
 // grants is the observed set of resources still bound to the user.
@@ -958,7 +959,9 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 	// that name it as owner (blockOwnerDeletion: true) are gone, so it is still
 	// listed and counted, and the user is not Deprovisioned meanwhile. One that
 	// already has a deletionTimestamp is in progress: not deleted again.
+	// Every grant is tried, whatever happened to the ones before it: the errors are collected and the pass ends with them.
 	revoked := 0
+	var errs []error
 	foreground := client.PropagationPolicy(metav1.DeletePropagationForeground)
 
 	for i := range found.roleBindings {
@@ -975,7 +978,8 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 		}
 		e.emitDelete(ctx, cr, auditActionRevokeBinding, ref, err)
 		if err != nil {
-			return fmt.Errorf("cannot delete rolebinding %s/%s: %w", rb.Namespace, rb.Name, err)
+			errs = append(errs, fmt.Errorf("cannot delete rolebinding %s/%s: %w", rb.Namespace, rb.Name, err))
+			continue
 		}
 		revoked++
 		e.log.Info("Revoked grant", "kind", "RoleBinding", "namespace", rb.Namespace, "name", rb.Name)
@@ -997,7 +1001,8 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 		}
 		e.emitDelete(ctx, cr, auditActionRevokeBinding, ref, err)
 		if err != nil {
-			return fmt.Errorf("cannot delete clusterrolebinding %s: %w", crb.Name, err)
+			errs = append(errs, fmt.Errorf("cannot delete clusterrolebinding %s: %w", crb.Name, err))
+			continue
 		}
 		revoked++
 		e.log.Info("Revoked grant", "kind", "ClusterRoleBinding", "name", crb.Name)
@@ -1022,8 +1027,9 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 			namespace: item.namespace, name: item.name, uid: item.uid, resourceVersion: item.resourceVersion}
 		e.emitDelete(ctx, cr, auditActionRevokeIdentity, ref, err)
 		if err != nil {
-			return fmt.Errorf("cannot delete identity resource %s %s/%s: %w",
-				item.gvr.String(), item.namespace, item.name, err)
+			errs = append(errs, fmt.Errorf("cannot delete identity resource %s %s/%s: %w",
+				item.gvr.String(), item.namespace, item.name, err))
+			continue
 		}
 		revoked++
 		e.log.Info("De-provisioned identity", "gvr", item.gvr.String(), "namespace", item.namespace, "name", item.name)
@@ -1040,20 +1046,23 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 
 	// Only with a setting on, and only over a verdict that is about the work itself: a reason about the names, or about the settings, that
 	// Observe wrote is not hidden by what this pass did.
-	if e.endOn() && !markFailed && (marked > 0 || revoked > 0) && workReason(cr) {
+	if e.endOn() && !markFailed && (marked > 0 || revoked > 0 || len(errs) > 0) && workReason(cr) {
 		text := fmt.Sprintf("marked %d namespace(s) and deleted %d grant(s); the search is repeated at least %s after the last change", marked, revoked, e.secondLook())
 		if e.cameBack {
 			text = joinSentences(text, "they had come back since the last deletion: something makes them again")
+		}
+		if len(errs) > 0 {
+			text = joinSentences(text, "not deleted: "+errors.Join(errs...).Error())
 		}
 		setGrantsRemoved(cr, verdict{status: metav1.ConditionFalse, reason: userlifecyclev1alpha1.ReasonWorking, message: joinSentences(text, e.endNotes)}, metav1.NewTime(e.clock()))
 	}
 	// 4. (after the condition above, so that a trigger that fails does not hide what the pass did) A binding that was there again after an earlier deletion: the policies that make it are told to look at the namespace again.
 	if e.cameBack && e.markOn() && revoked > 0 {
 		if err := e.retrigger(ctx, owned); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // reactivate enables the account this UserLifecycle disabled (status.accountDisabledAt),
@@ -1316,6 +1325,7 @@ func (e *external) listGrantsOf(ctx context.Context, cr *userlifecyclev1alpha1.U
 				name:            list.Items[i].GetName(),
 				uid:             string(list.Items[i].GetUID()),
 				resourceVersion: list.Items[i].GetResourceVersion(),
+				created:         list.Items[i].GetCreationTimestamp().Time,
 			})
 		}
 	}
