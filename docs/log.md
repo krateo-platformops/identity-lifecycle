@@ -2,6 +2,8 @@
 
 ## Next release
 
+- Patches and deletions apply only to the object that was read: ending a person's membership names the UID of the GroupMembership that was listed (another object of that name answers 409 `membership_changed`, nothing is changed), and the access mark of a namespace and the notice about a repeated request name the UID of the object they were read from. Another object of the same name is left alone; the next pass reads it.
+
 - AccessRequest: the GroupMembership a request creates also carries the request's UID (annotation `access.krateo.io/access-request-uid`), next to its name. Written once, at creation; a membership that exists already is not patched. No effect on memberships or rights.
 
 - BREAKING, CRM (HubSpot): the values `accessRequest.crm.hubspot.pageUri` and `accessRequest.crm.hubspot.pageName` are removed (and the controller's `..._PAGE_URI` and `..._PAGE_NAME` settings), and the copy's form submission no longer carries a page context. Reason: HubSpot accepts a submission with a page address and creates no contact (measured: the answer is 200 and no contact appears; without the context the contact is there within seconds), and a submission lost this way shows nowhere. Both keys stay in values.yaml as retired, empty strings (like `smtp.tenantId`), so every earlier release's values file still validates: empty is accepted and ignored, and only a SET value is refused at render (the message does not repeat it), so empty it before the update. Nothing else changes.
