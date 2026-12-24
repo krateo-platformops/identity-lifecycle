@@ -2,11 +2,14 @@ package accessrequest
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm/hubspot"
 	"github.com/krateo-platformops/identity-lifecycle/internal/consent"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
 )
@@ -164,5 +167,54 @@ func TestNoticeURLIsNeverSentToTheCRM(t *testing.T) {
 		if strings.Contains(string(h.hs.Body(k)), "privacy-notice-marker") {
 			t.Fatalf("the notice address reached the CRM in %v: %s", k, h.hs.Body(k))
 		}
+	}
+}
+
+// A request whose first tick was a notice is copied with NO legal part at all (the form never says the person consented, never carries the
+// notice text, and has no newsletter answer: that is a step of its own); the control (kind consent) says it.
+func TestCopyOfANoticeNeverClaimsConsent(t *testing.T) {
+	cat := consentCatalog()
+	cat.Processing.Kind = consent.KindNotice
+	cr := newRequest("ada")
+	cr.Spec.Consent = consentRecord(cat, true)
+	if cr.Spec.Consent.Processing.Kind != consent.KindNotice {
+		t.Fatalf("the record does not carry the kind: %+v", cr.Spec.Consent.Processing)
+	}
+	h := newHarness(t, cr, nil, withCatalog(cat))
+	h.reconcile()
+	body := string(h.hs.Body(hsForm))
+	if h.hs.Calls(hsForm) != 1 || strings.Contains(body, "consentToProcess") || strings.Contains(body, "legalConsentOptions") ||
+		strings.Contains(body, "EXAMPLE processing text") || strings.Contains(body, "EXAMPLE newsletter text") {
+		t.Fatalf("%d %s", h.hs.Calls(hsForm), body)
+	}
+	// The control: the same request with a consent says it.
+	cat2 := consentCatalog()
+	cr2 := newRequest("grace")
+	cr2.Spec.Consent = consentRecord(cat2, true)
+	h2 := newHarness(t, cr2, nil, withCatalog(cat2))
+	h2.reconcile()
+	if b := string(h2.hs.Body(hsForm)); !strings.Contains(b, `"consentToProcess":true`) || !strings.Contains(b, "EXAMPLE newsletter text") {
+		t.Fatalf("the control does not claim consent: %s", b)
+	}
+}
+
+// A notice needs no text and no subscription type to be copied: the form has no legal part.
+func TestCopyOfANoticeNeedsNoTextAndNoType(t *testing.T) {
+	cat := consentCatalog()
+	cat.Processing.Kind = consent.KindNotice
+	cr := newRequest("ada")
+	cr.Spec.Consent = consentRecord(cat, false)
+	tok := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tok, []byte(hubspotToken+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	noType := func(o *option.AccessRequestOptions) {
+		o.CRM = hubspot.NewProvider(hubspot.Config{PortalID: "146", FormGUID: "form-guid", FormsBaseURL: o.CRM.CopyAddress(), APIBaseURL: o.CRM.OutcomeAddress()}, tok)
+	}
+	h := newHarness(t, cr, nil, withCatalog(cat), noType)
+	h.reconcile()
+	got := h.get()
+	if h.hs.Calls(hsForm) != 1 || got.Status.CRM == nil || got.Status.CRM.Failures != 0 || got.Status.CRM.CopiedAt == nil {
+		t.Fatalf("calls %d crm %+v", h.hs.Calls(hsForm), got.Status.CRM)
 	}
 }

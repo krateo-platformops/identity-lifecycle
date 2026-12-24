@@ -152,6 +152,7 @@ func (e *external) syncCRM(ctx context.Context, cr *accessrequestv1alpha1.Access
 		}
 	}
 	e.contactLook(ctx, cr)
+	e.newsletterStep(ctx, cr)
 	if e.crmHeld != "" {
 		// A write is due and was not sent because the copy now belongs to the retention cleanup: say so, and never wait for it.
 		cr.SetConditions(commonv1.Condition{
@@ -165,9 +166,18 @@ func (e *external) syncCRM(ctx context.Context, cr *accessrequestv1alpha1.Access
 		return
 	}
 	switch step, _ := e.crmNext(cr); {
+	case newsletterFailing(cr):
+		// The newsletter step failed and says why in the condition: left alone until its next attempt (setting another text here, and the
+		// attempt setting this one again, would change the status at every pass).
 	case step == crmNone && contactNotSeenStands(cr):
 		// The look found no contact: its condition stays as it is until the contact is seen, an outcome is written or the cleanup is done.
 		// Setting "synced" here and the look setting it back would change the status at every pass.
+	case step == crmNone && e.newsletterOpen(cr):
+		cr.SetConditions(commonv1.Condition{
+			Type: accessrequestv1alpha1.TypeCRMSynced, Status: metav1.ConditionFalse,
+			LastTransitionTime: metav1.Now(), Reason: accessrequestv1alpha1.ReasonCRMPending,
+			Message: "the CRM copy is being updated",
+		})
 	case step == crmNone:
 		cr.SetConditions(commonv1.Condition{
 			Type: accessrequestv1alpha1.TypeCRMSynced, Status: metav1.ConditionTrue,
@@ -283,6 +293,12 @@ func (e *external) crmWrite(ctx context.Context, cr *accessrequestv1alpha1.Acces
 		if req, err = e.crmRequestWithTexts(cr); err != nil {
 			break
 		}
+		// A copy that cannot be formed (a text, a setting) is held HERE, before the time of the first attempt is stored: it is no
+		// attempt, and a cleanup that read the time as "a contact may have been created" could take a contact that somebody else
+		// creates later for ours.
+		if err = e.crm.CanCopy(req); err != nil {
+			break
+		}
 		// The time of the first attempt is stored BEFORE the form is sent and never replaced: a copy whose answer is lost may have created
 		// the contact without copiedAt being set, and a cleanup then judges "created by this request" against this time.
 		if cr.Status.CRM == nil || cr.Status.CRM.CopyAttemptedAt == nil {
@@ -307,6 +323,9 @@ func (e *external) crmWrite(ctx context.Context, cr *accessrequestv1alpha1.Acces
 			t := cr.Status.DecidedAt.Time
 			o.DecidedAt = &t
 		}
+		if cr.Status.CRM != nil {
+			o.ContactBeforeCopy = cr.Status.CRM.ContactBeforeCopy
+		}
 		w, err = e.crm.RecordOutcome(cctx, crmRequest(cr), o)
 	default:
 		return false
@@ -314,7 +333,9 @@ func (e *external) crmWrite(ctx context.Context, cr *accessrequestv1alpha1.Acces
 	// A copy held because its consent text cannot be resolved never left: no write happened, so there is no write to record (the
 	// condition and the Warning say why, at every retry).
 	var cte *consentTextError
-	held := errors.As(err, &cte)
+	var cpe *crm.CopyError
+	asCopy := errors.As(err, &cpe)
+	held := errors.As(err, &cte) || asCopy
 	if step != crmLook && !held { // the look-up is a read: nothing was written, so there is no write to record
 		e.emitCRM(ctx, cr, action, verb, address, idp.Write(w), err)
 	}
@@ -354,8 +375,11 @@ func (e *external) crmWrite(ctx context.Context, cr *accessrequestv1alpha1.Acces
 	if err != nil {
 		mutate(&cr.Status)
 		msg := fmt.Sprintf("the CRM %s failed", what)
-		if held {
+		switch {
+		case errors.As(err, &cte):
 			msg = cte.Error()
+		case asCopy:
+			msg = cpe.Reason
 		}
 		if w.Status != 0 {
 			msg += fmt.Sprintf(" (status %d)", w.Status)

@@ -167,18 +167,6 @@ func TestFromEnvNeedsNoProcessingTextWithConsentVersions(t *testing.T) {
 	}
 }
 
-// A first tick that was a notice is not copied as a consent to process.
-func TestNoticeIsNotCopiedAsConsent(t *testing.T) {
-	c := New(Config{ProcessingConsentText: "EXAMPLE"})
-	if _, err := c.SubmissionBody(Submission{Email: "a@example.com", ConsentProcessing: true, ProcessingKind: "notice"}, time.Now()); err == nil {
-		t.Fatal("a notice was copied as a consent")
-	}
-	body, err := c.SubmissionBody(Submission{Email: "a@example.com", ConsentProcessing: true, ProcessingKind: "consent"}, time.Now())
-	if err != nil || !strings.Contains(string(body), `"consentToProcess":true`) {
-		t.Fatalf("%v %s", err, body)
-	}
-}
-
 // Without any text to show (the request records none and none is configured) nothing reaches
 // HubSpot: the submission is refused before the call is made.
 func TestNoProcessingTextSendsNothing(t *testing.T) {

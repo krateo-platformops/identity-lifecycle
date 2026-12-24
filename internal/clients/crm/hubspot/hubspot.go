@@ -169,6 +169,9 @@ type Gateway interface {
 	// never by email: HubSpot puts an address without a matching contact on a block list. A
 	// contact already gone is done.
 	EraseContact(ctx context.Context, token, id string) (Write, error)
+	// SetSubscription subscribes the address to the subscription type, with the legal basis CONSENT_WITH_NOTICE and the explanation
+	// (Communication Preferences 2026-09, POST by email). Done only on 200. The caller has read the status first.
+	SetSubscription(ctx context.Context, token, email string, subscriptionTypeID int64, explanation string) (Write, error)
 	// FormsAddress and APIAddress are the endpoints, for the audit records.
 	FormsAddress() string
 	APIAddress() string
@@ -217,11 +220,14 @@ type consent struct {
 }
 
 type submission struct {
-	SubmittedAt         string  `json:"submittedAt,omitempty"`
-	Fields              []field `json:"fields"`
-	LegalConsentOptions struct {
-		Consent consent `json:"consent"`
-	} `json:"legalConsentOptions"`
+	SubmittedAt         string        `json:"submittedAt,omitempty"`
+	Fields              []field       `json:"fields"`
+	LegalConsentOptions *legalOptions `json:"legalConsentOptions,omitempty"`
+}
+
+// legalOptions is the legal part of the body. Only a consent request has one (see legal.go).
+type legalOptions struct {
+	Consent *consent `json:"consent,omitempty"`
 }
 
 // SubmissionBody is the Forms API v3 body for s (exported for the tests).
@@ -243,11 +249,11 @@ func (c *Client) SubmissionBody(s Submission, now time.Time) ([]byte, error) {
 		add(c.cfg.FormUsernameProperty, s.Username)
 	}
 
-	legal, err := c.legalConsent(s)
+	legal, err := c.legalPart(s)
 	if err != nil {
 		return nil, err
 	}
-	b.LegalConsentOptions.Consent = legal
+	b.LegalConsentOptions = legal
 	return json.Marshal(b)
 }
 
@@ -492,6 +498,24 @@ func (c *Client) Subscribed(ctx context.Context, token, email string, subscripti
 		return Subscription{}, w, unclear("the subscription type has a status this code does not know")
 	}
 	return *clear, w, nil
+}
+
+// SetSubscription implements Gateway.
+//
+//	POST {api}/communication-preferences/2026-09/statuses/{email}   -> 200
+func (c *Client) SetSubscription(ctx context.Context, token, email string, subscriptionTypeID int64, explanation string) (Write, error) {
+	if token == "" {
+		return Write{}, errors.New("hubspot: no private-app token")
+	}
+	body, err := json.Marshal(map[string]any{
+		"channel": "EMAIL", "subscriptionId": subscriptionTypeID, "statusState": "SUBSCRIBED",
+		"legalBasis": LegalBasisConsentWithNotice, "legalBasisExplanation": explanation,
+	})
+	if err != nil {
+		return Write{}, err
+	}
+	uri := fmt.Sprintf("%s%s%s", c.cfg.APIBaseURL, StatusesPath, url.PathEscape(email))
+	return c.send(ctx, http.MethodPost, uri, token, body, http.StatusOK, "set subscription")
 }
 
 // ArchiveContact implements Gateway.

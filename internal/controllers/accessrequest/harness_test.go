@@ -67,6 +67,10 @@ type fakeHubSpot struct {
 	paths  map[string]string
 	// lookPresent makes the look-up find a contact (it finds none by default).
 	lookPresent bool
+	// subStatus is what the subscription status of the newsletter type answers: SUBSCRIBED, UNSUBSCRIBED, NOT_SPECIFIED or NO_ENTRY (the
+	// default). An accepted subscription write sets it to SUBSCRIBED, unless subWriteKeeps is set (the write is accepted and has no effect).
+	subStatus    string
+	subWriteKeep bool
 }
 
 const (
@@ -74,6 +78,9 @@ const (
 	hsContact = "contact"
 	// hsLook is the look-up of the contact by its address, made before the copy is sent.
 	hsLook = "look"
+	// hsStatus is the read of the newsletter type's subscription status, hsSubscribe the write of the subscription.
+	hsStatus    = "status"
+	hsSubscribe = "subscribe"
 )
 
 func newFakeHubSpot(t *testing.T) *fakeHubSpot {
@@ -102,6 +109,18 @@ func (f *fakeHubSpot) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
+	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/communication-preferences/2026-09/statuses/"):
+		kind = hsStatus
+		if r.Header.Get("Authorization") != "Bearer "+hubspotToken {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+	case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/communication-preferences/2026-09/statuses/"):
+		kind = hsSubscribe
+		if r.Header.Get("Authorization") != "Bearer "+hubspotToken {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
 	default:
 		f.t.Errorf("fake hubspot: unexpected %s %s", r.Method, r.URL)
 		w.WriteHeader(http.StatusNotFound)
@@ -113,6 +132,24 @@ func (f *fakeHubSpot) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.paths[kind] = r.URL.RequestURI()
 	if s := f.force[kind]; s != 0 {
 		w.WriteHeader(s)
+		return
+	}
+	if kind == hsStatus {
+		w.Header().Set("Content-Type", "application/json")
+		switch f.subStatus {
+		case "", "NO_ENTRY":
+			_, _ = w.Write([]byte(`{"status":"COMPLETE","numErrors":1,"results":[],"errors":[{"category":"OBJECT_NOT_FOUND","status":"error"}]}`))
+		default:
+			_, _ = w.Write([]byte(`{"status":"COMPLETE","results":[{"subscriptionId":42,"channel":"EMAIL","status":"` + f.subStatus + `"}]}`))
+		}
+		return
+	}
+	if kind == hsSubscribe {
+		if !f.subWriteKeep {
+			f.subStatus = "SUBSCRIBED"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"COMPLETE","results":[]}`))
 		return
 	}
 	if kind == hsLook {
@@ -132,6 +169,18 @@ func (f *fakeHubSpot) SetLookPresent(v bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.lookPresent = v
+}
+
+func (f *fakeHubSpot) SetSubStatus(v string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.subStatus = v
+}
+
+func (f *fakeHubSpot) SubStatus() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.subStatus
 }
 
 func (f *fakeHubSpot) Calls(kind string) int {

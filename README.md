@@ -902,7 +902,7 @@ fields (`accessRequest.crm.hubspot.formGuid`; the username is written to the con
 `accessRequest.crm.hubspot.formUsernameProperty` set to that property's internal name: the submission
 then carries `spec.username` in it, and the retention cleanup clears it from a contact it keeps; empty,
 the default, sends and clears nothing extra); and a service key (or an existing private app) with `crm.objects.contacts.read`,
-`crm.objects.contacts.write` and the communication preferences read scope (see the retention below) (a portal request's contact is addressed by email,
+`crm.objects.contacts.write` and the communication preferences read scope (see the retention below), and, ONLY for a request whose first tick was a notice with the newsletter ticked, a fourth right, `communication_preferences.write` (a portal request's contact is addressed by email,
 `PATCH /crm/v3/objects/contacts/{email}?idProperty=email`). The Forms host is
 `accessRequest.crm.hubspot.formsUrl`, required with the provider: the Forms API host of the HubSpot account's data region (the chart
 and the controller carry no regional default; the render refuses it empty, and the controller refuses to start without it). **The copy needs retention**: see
@@ -1048,8 +1048,20 @@ the form, for each of the two ticks (the text shown and confirmed before the req
 - **What the first tick means (`processing.kind`).** Required, no default, when the feature is on: `notice` (the person confirms
   having read the text) or `consent` (the person gives a consent). The kind is stored with the record, so it stays clear later what the
   tick meant. The field `consentProcessing` keeps its name; its meaning follows the kind. The newsletter tick is always a consent.
-  The kind is not in the config answer. `crm.enabled` together with kind `notice` is refused by the render (what a CRM copy may say
-  for a text that was only read has not been measured), and the HubSpot provider refuses to copy such a request as a consent.
+  The kind is not in the config answer. With the CRM copy on, a request of kind `notice` is copied with **no legal part in the form at
+  all** (HubSpot accepts that and records no consent; measured in a test account): no copy of it carries `consentToProcess: true`, and
+  the notice text is never sent. The contact's legal basis (`hs_legal_basis`) is set with the outcome update, only on a contact this
+  request created. **The newsletter tick of a notice is a step of its own** after the copy was accepted (a minute later), only when the
+  person ticked it and `newsletterSubscriptionTypeId` is set: the controller READS the status of that subscription type first
+  (`communication_preferences.read`); SUBSCRIBED: nothing is sent; no entry or not specified: ONE write subscribes the address with the
+  legal basis `CONSENT_WITH_NOTICE` and the recorded newsletter text as its explanation (`communication_preferences.write`, the
+  **fourth right** of the token, needed only for a notice with the newsletter); UNSUBSCRIBED: never written, the person's own choice
+  stays; anything unclear or an error: nothing is sent and it is tried again on the usual back-off. A read comes before every write,
+  so a restart or a lost answer never sends it twice blindly. The result is `status.crm.newsletterResult` (`already`, `set`,
+  `leftalone`) with `newsletterAt`; its failures (`newsletterFailures`, `newsletterNextAttemptAt`) are kept apart, so that it never
+  holds up the outcome update or the cleanup. A 403 puts the missing right, and not the server's words, into the `CRMSynced`
+  condition. Nothing of this is sent within the margin before the end of the retention window or once the cleanup has begun. A
+  request whose first tick was a consent is copied as before, the newsletter answer in the form.
 - **The sentence at the tick.** The text from `/config` is the sentence shown AT the tick, so that what is ticked is what is stored. A
   form built by somebody else shows exactly that sentence at the tick (no addresses in it: the form has its own link to the notice).
 

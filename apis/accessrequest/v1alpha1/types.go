@@ -389,6 +389,23 @@ type CRMStatus struct {
 	// Failures: consecutive failed CRM writes; reset by a success.
 	Failures int32 `json:"failures,omitempty"`
 
+	// NewsletterResult: what the newsletter step did, for a request whose first tick was a notice and whose person ticked the newsletter: already
+	// (the CRM already held the subscription), set (the CRM accepted it) or leftalone (the person had unsubscribed: nothing was sent). Empty until done.
+	// +kubebuilder:validation:Enum=already;set;leftalone
+	NewsletterResult string `json:"newsletterResult,omitempty"`
+
+	// NewsletterAt: when the newsletter step was done (the time of newsletterResult).
+	// Set together with it.
+	NewsletterAt *metav1.Time `json:"newsletterAt,omitempty"`
+
+	// NewsletterFailures: consecutive failed attempts of the newsletter step; reset by a success.
+	// Kept apart from failures so that the step never holds up the outcome update.
+	NewsletterFailures int32 `json:"newsletterFailures,omitempty"`
+
+	// NewsletterNextAttemptAt: the newsletter step is not retried before this time (doubling backoff).
+	// Kept apart from nextAttemptAt so that the step never holds up the outcome update.
+	NewsletterNextAttemptAt *metav1.Time `json:"newsletterNextAttemptAt,omitempty"`
+
 	// NextAttemptAt: no CRM write is retried before this time.
 	NextAttemptAt *metav1.Time `json:"nextAttemptAt,omitempty"`
 
@@ -439,6 +456,13 @@ type CRMStatus struct {
 const (
 	CRMCleanupStartedByRetention = "retention"
 	CRMCleanupStartedByDeletion  = "deletion"
+)
+
+// The values of status.crm.newsletterResult.
+const (
+	CRMNewsletterAlready   = "already"
+	CRMNewsletterSet       = "set"
+	CRMNewsletterLeftAlone = "leftalone"
 )
 
 // The values of status.crm.contactBeforeCopy.

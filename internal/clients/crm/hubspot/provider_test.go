@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -28,6 +29,15 @@ type fake struct {
 	// eraseStatus, when set, is what the permanent delete answers; vanishOnErase makes the contact unfindable once it was asked.
 	eraseStatus   int
 	vanishOnErase bool
+	// updateErr, when set, is what the contact update answers.
+	updateErr error
+	// subStatus is the status the subscription read names (empty: SUBSCRIBED when subscribed is set, else no status); subReadStatus,
+	// when set, is the HTTP status of that read, which is then an error; setStatus, when set, is the HTTP status of the subscription
+	// write, which is then an error; set records the writes (email, type, explanation).
+	subStatus     string
+	subReadStatus int
+	setStatus     int
+	set           []string
 }
 
 func (f *fake) rec(k string) {
@@ -49,7 +59,18 @@ func (f *fake) FindContact(_ context.Context, tok string, ref ContactRef) (*Cont
 }
 func (f *fake) Subscribed(context.Context, string, string, int64) (Subscription, Write, error) {
 	f.rec("subscribed")
-	return Subscription{Subscribed: f.subscribed}, Write{}, f.subErr
+	if f.subReadStatus != 0 {
+		return Subscription{}, Write{Method: http.MethodGet, Status: f.subReadStatus}, &crm.UnclearError{Reason: "refused"}
+	}
+	return Subscription{Subscribed: f.subscribed || f.subStatus == "SUBSCRIBED", Status: f.subStatus}, Write{}, f.subErr
+}
+func (f *fake) SetSubscription(_ context.Context, tok, email string, typ int64, explanation string) (Write, error) {
+	f.rec("set")
+	f.set = append(f.set, email+"|"+strconv.FormatInt(typ, 10)+"|"+explanation)
+	if f.setStatus != 0 {
+		return Write{Method: http.MethodPost, Status: f.setStatus}, errors.New("refused")
+	}
+	return Write{Method: http.MethodPost, Status: 200}, nil
 }
 func (f *fake) ArchiveContact(context.Context, string, string) (Write, error) {
 	f.rec("archive")
@@ -66,6 +87,9 @@ func (f *fake) EraseContact(_ context.Context, _ string, id string) (Write, erro
 func (f *fake) UpdateContact(_ context.Context, _ string, ref ContactRef, p map[string]string) (Write, error) {
 	f.rec("update")
 	f.ref, f.updated = ref, p
+	if f.updateErr != nil {
+		return Write{Method: http.MethodPatch, Status: 404}, f.updateErr
+	}
 	return Write{Method: http.MethodPatch, Status: 200}, nil
 }
 func (f *fake) FormsAddress() string { return "https://forms.example.invalid" }

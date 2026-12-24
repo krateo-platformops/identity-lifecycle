@@ -456,6 +456,33 @@ spec:
                       a success.'
                     format: int32
                     type: integer
+                  newsletterAt:
+                    description: |-
+                      NewsletterAt: when the newsletter step was done (the time of newsletterResult).
+                      Set together with it.
+                    format: date-time
+                    type: string
+                  newsletterFailures:
+                    description: |-
+                      NewsletterFailures: consecutive failed attempts of the newsletter step; reset by a success.
+                      Kept apart from failures so that the step never holds up the outcome update.
+                    format: int32
+                    type: integer
+                  newsletterNextAttemptAt:
+                    description: |-
+                      NewsletterNextAttemptAt: the newsletter step is not retried before this time (doubling backoff).
+                      Kept apart from nextAttemptAt so that the step never holds up the outcome update.
+                    format: date-time
+                    type: string
+                  newsletterResult:
+                    description: |-
+                      NewsletterResult: what the newsletter step did, for a request whose first tick was a notice and whose person ticked the newsletter: already
+                      (the CRM already held the subscription), set (the CRM accepted it) or leftalone (the person had unsubscribed: nothing was sent). Empty until done.
+                    enum:
+                    - already
+                    - set
+                    - leftalone
+                    type: string
                   nextAttemptAt:
                     description: 'NextAttemptAt: no CRM write is retried before this
                       time.'

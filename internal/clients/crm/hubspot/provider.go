@@ -98,13 +98,23 @@ func (p *Provider) CleanupAddress() string { return p.gw.APIAddress() }
 // CopyRequest implements crm.Provider: the Forms API submission, from which HubSpot creates or
 // updates the contact.
 func (p *Provider) CopyRequest(ctx context.Context, r crm.Request) (crm.Write, error) {
-	return p.gw.SubmitForm(ctx, Submission{
+	return p.gw.SubmitForm(ctx, submissionOf(r))
+}
+
+func submissionOf(r crm.Request) Submission {
+	return Submission{
 		Email: r.Email, FirstName: r.FirstName, LastName: r.LastName, Company: r.Company,
 		Country: r.Country, Phone: r.Phone, Username: r.Username, UseCase: r.UseCase,
 		ConsentProcessing: r.ConsentProcessing, ConsentNewsletter: r.ConsentNewsletter,
 		ProcessingConsentText: r.ProcessingConsentText, NewsletterConsentText: r.NewsletterConsentText,
 		ProcessingKind: r.ProcessingKind,
-	})
+	}
+}
+
+// CanCopy implements crm.Provider: the legal part of the form can be formed, with no call to HubSpot.
+func (p *Provider) CanCopy(r crm.Request) error {
+	_, err := legalPartOf(p.cfg, submissionOf(r))
+	return err
 }
 
 // ContactBeforeCopy implements crm.Provider: a live contact for the address, found by the address (a contact in the recycle bin
@@ -152,6 +162,11 @@ func (p *Provider) RecordOutcome(ctx context.Context, r crm.Request, o crm.Outco
 	}
 	if o.DecidedAt != nil {
 		props[PropertyDecidedAt] = strconv.FormatInt(o.DecidedAt.UnixMilli(), 10)
+	}
+	// The legal basis of a notice (its form carries no legal part): only on a contact this request's copy created. A contact that
+	// was there before may hold another basis ("customer"); no answer is taken as that.
+	if r.ProcessingKind == ProcessingNotice && o.ContactBeforeCopy == crm.ContactAbsent {
+		props[PropertyLegalBasis] = legalBasisLeadValue
 	}
 	return p.gw.UpdateContact(ctx, token, contactRef(r), props)
 }

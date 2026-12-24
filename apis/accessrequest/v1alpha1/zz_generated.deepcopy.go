@@ -391,6 +391,14 @@ func (in *CRMStatus) DeepCopyInto(out *CRMStatus) {
 		in, out := &in.SyncedAt, &out.SyncedAt
 		*out = (*in).DeepCopy()
 	}
+	if in.NewsletterAt != nil {
+		in, out := &in.NewsletterAt, &out.NewsletterAt
+		*out = (*in).DeepCopy()
+	}
+	if in.NewsletterNextAttemptAt != nil {
+		in, out := &in.NewsletterNextAttemptAt, &out.NewsletterNextAttemptAt
+		*out = (*in).DeepCopy()
+	}
 	if in.NextAttemptAt != nil {
 		in, out := &in.NextAttemptAt, &out.NextAttemptAt
 		*out = (*in).DeepCopy()

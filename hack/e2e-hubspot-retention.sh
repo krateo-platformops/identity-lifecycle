@@ -142,6 +142,9 @@ hs_contacts = {}   # email -> {"id", "createdate" (ISO), "props", "subscribed" (
 hs_calls = []
 hs_fail = set()    # emails whose every call answers 503
 hs_staterr = set() # emails whose subscription status answers an error other than "no entry"
+hs_unsub = set()   # emails that unsubscribed from the newsletter type (status UNSUBSCRIBED)
+hs_forbid = set()  # emails whose subscription write answers 403 (the token lacks communication_preferences.write)
+hs_subs = {}       # email -> type ids subscribed by the status API (a subscription needs no contact)
 hs_nocontact = set() # emails whose form submission is accepted (200) and makes no contact, as measured for a submission HubSpot accepts and drops
 hs_ids = itertools.count(1000)
 hs_blocked = []    # addresses a permanent delete by idProperty would have put on HubSpot's block list (must stay empty)
@@ -178,6 +181,14 @@ def hs_handle(h):
             r = json.loads(raw)
             (hs_nocontact.add if r.get("on") else hs_nocontact.discard)(r["email"])
             return h.send(200, {})
+        if p == "/__hs/unsub":
+            r = json.loads(raw)
+            (hs_unsub.add if r.get("on") else hs_unsub.discard)(r["email"])
+            return h.send(200, {})
+        if p == "/__hs/forbid":
+            r = json.loads(raw)
+            (hs_forbid.add if r.get("on") else hs_forbid.discard)(r["email"])
+            return h.send(200, {})
         if p == "/__hs/fail":
             r = json.loads(raw)
             (hs_fail.add if r.get("on") else hs_fail.discard)(r["email"])
@@ -188,6 +199,10 @@ def hs_handle(h):
             email = f.get("email", "")
             if email in hs_fail:
                 return h.send(503)
+            # as HubSpot does (MEASURED): a consent part whose consentToProcess is not true is refused
+            lc = body.get("legalConsentOptions") or {}
+            if "consent" in lc and lc["consent"].get("consentToProcess") is not True:
+                return h.send(400, {"status": "error", "message": "The request is not valid; Missing consent to process submission"})
             if email in hs_nocontact:
                 hs_calls.append({"t": now, "kind": "form", "email": email, "created": False, "fields": sorted(f), "username": f.get("username")})
                 return h.send(200, {"inlineMessage": "ok"})
@@ -199,7 +214,7 @@ def hs_handle(h):
             for comm in body.get("legalConsentOptions", {}).get("consent", {}).get("communications", []):
                 if comm.get("value"):
                     c["subscribed"].add(comm["subscriptionTypeId"])
-            hs_calls.append({"t": now, "kind": "form", "email": email, "created": created, "fields": sorted(f), "username": f.get("username")})
+            hs_calls.append({"t": now, "kind": "form", "email": email, "created": created, "fields": sorted(f), "username": f.get("username"), "legal": body.get("legalConsentOptions")})
             return h.send(200, {"inlineMessage": "ok"})
         if p.startswith(("/crm/", "/communication-preferences/")):
             if h.headers.get("Authorization") != "Bearer " + HS_TOKEN:
@@ -208,6 +223,16 @@ def hs_handle(h):
                 # the legacy endpoint: answered 404 and logged, so that nobody falls back to it unnoticed
                 hs_calls.append({"t": now, "kind": "oldpath", "email": ""})
                 return h.send(404)
+            if p.startswith("/communication-preferences/2026-09/statuses/") and h.command == "POST":
+                email = unquote(p.rsplit("/", 1)[1])
+                sb = json.loads(raw or b"{}")
+                hs_calls.append({"t": now, "kind": "subscribe", "email": email, "state": sb.get("statusState"), "basis": sb.get("legalBasis"),
+                                 "explanation": sb.get("legalBasisExplanation"), "type": sb.get("subscriptionId"), "channel": sb.get("channel")})
+                if email in hs_forbid:
+                    return h.send(403, {"status": "error", "category": "MISSING_SCOPES", "message": "STUB-SERVER-WORDS-MUST-NOT-REACH-A-CONDITION"})
+                hs_subs.setdefault(email, set()).add(sb.get("subscriptionId"))
+                hs_unsub.discard(email)
+                return h.send(200, {"status": "COMPLETE", "results": []})
             if p.startswith("/communication-preferences/2026-09/statuses/"):
                 email = unquote(p.rsplit("/", 1)[1])
                 if q.get("channel", [""])[0] != "EMAIL":
@@ -219,6 +244,12 @@ def hs_handle(h):
                 if email in hs_staterr:
                     # an error that is NOT the "no entry" one: the controller must read it as no clear answer and remove nothing
                     return h.send(200, {"status": "COMPLETE", "numErrors": 1, "results": [], "errors": [{"category": "VALIDATION_ERROR", "subCategory": "INVALID_SUBSCRIBER", "status": "error", "context": {"subscriberIdString": [email]}}]})
+                if email in hs_unsub:
+                    return h.send(200, {"status": "COMPLETE", "results": [{"subscriberIdString": email, "channel": "EMAIL", "subscriptionId": 7, "status": "UNSUBSCRIBED"}]})
+                if c is not None and hs_subs.get(email):
+                    c["subscribed"] |= hs_subs[email]
+                if c is None and hs_subs.get(email):
+                    return h.send(200, {"status": "COMPLETE", "results": [{"subscriberIdString": email, "channel": "EMAIL", "subscriptionId": t, "status": "SUBSCRIBED", "legalBasis": "CONSENT_WITH_NOTICE"} for t in sorted(hs_subs[email])]})
                 if c is None or not c["subscribed"]:
                     # as measured on a real account: an address with no entry at all (an unknown address, or a contact nobody subscribed) answers 200,
                     # COMPLETE, one error OBJECT_NOT_FOUND without a subCategory, and no entry
@@ -922,6 +953,147 @@ expect "$(wait_count 60 uid_rec_has "$UID_DEL2" accessrequest.crm_cleanup "crm c
 expect "$(wait_count 60 uid_rec_phase "$UID_DEL2" accessrequest.retention_delete result)" 1 "hs-del (again): the retention deletion result record follows"
 expect "$(uid_rec_phase "$UID_DEL2" accessrequest.retention_delete intent)" 1 "hs-del (again): and one retention deletion intent record"
 expect "$(uid_rec_has "$UID_DEL2" accessrequest.crm_cleanup "at the request's deletion")" 0 "hs-del (again): no crm_cleanup record carries the deletion's texts (retention started the cleanup)"
+
+step "6e. a request whose first tick was a notice: its copy to HubSpot never claims a consent to process"
+# What the copy of a notice says is one function of the HubSpot provider (the form is chosen after the measurement in the HubSpot test
+# account); what holds for every form is checked here against the stand-in: no body carries consentToProcess true, and the notice text is
+# never sent as a consent text. The control is a request that records no kind (filed before the feature): its copy does claim consent.
+T_NOTICE="EXAMPLE notice text (e2e)"
+T_NEWS="EXAMPLE newsletter text (e2e)"
+cat > "$W/notice-values.yaml" <<YAML
+accessRequest:
+  consent:
+    enabled: true
+    defaultLanguage: en
+    processing:
+      kind: notice
+      current: "2026-12"
+      versions:
+        - name: "2026-12"
+          texts:
+            - language: en
+              text: "$T_NOTICE"
+    newsletter:
+      current: "2026-12"
+      versions:
+        - name: "2026-12"
+          texts:
+            - language: en
+              text: "$T_NEWS"
+YAML
+kubectl -n "$KS" set env deploy/identity-lifecycle-controller IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_FORMS_URL- IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_API_URL- >/dev/null
+helm upgrade il "$W/identity-lifecycle" -n "$KS" -f "$W/il-values.yaml" -f "$W/notice-values.yaml" --wait --timeout 5m > "$W/il-up.log" 2>&1 \
+  && pass "helm upgrade with consent versions, kind notice, and the CRM copy on" || { fail "helm upgrade"; cat "$W/il-up.log"; diagnose; exit 1; }
+kubectl -n "$KS" set env deploy/identity-lifecycle-controller IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_FORMS_URL=http://stub.$KS.svc:8080 IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_API_URL=http://stub.$KS.svc:8080 >/dev/null
+kubectl -n "$KS" rollout status deploy/identity-lifecycle-controller --timeout=180s >/dev/null && pass "the controller talks to the HubSpot stand-in again" || { fail "controller rollout"; diagnose; exit 1; }
+NSHA=$(printf '%s' "$T_NOTICE" | sha256sum | cut -d' ' -f1)
+for i in $(seq 1 30); do
+  out=$(kubectl -n "$NS" create -f - 2>&1 <<MKEOF
+apiVersion: identity.krateo.io/v1alpha1
+kind: AccessRequest
+metadata: {name: hs-notice, namespace: $NS}
+spec:
+  firstName: Ex
+  lastName: Why
+  email: "hs-notice@e2e.example.invalid"
+  company: C
+  country: IT
+  username: hsnotice
+  useCase: u
+  consentProcessing: true
+  consentNewsletter: false
+  source: portal
+  decision: Pending
+  consent:
+    processing:
+      kind: notice
+      version: 2026-12/en
+      sha256: $NSHA
+      at: "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+MKEOF
+) && break
+  sleep 2
+done
+waitFor 60 phase_is hs-notice Pending || fail "hs-notice never reached Pending"
+waitFor 60 sh -c "[ -n \"\$(kubectl -n $NS get accessrequest hs-notice -o jsonpath='{.status.crm.copiedAt}')\" ]" \
+  && pass "hs-notice: status.crm.copiedAt is set (the copy of a notice was made)" || { fail "hs-notice: no copiedAt: $(ar hs-notice '{.status.conditions}')"; diagnose; }
+LEGAL=$(hs_state | jq -c --arg e "$(em hs-notice)" '[.calls[] | select(.email == $e and .kind == "form")][0].legal')
+echo "      measured: the legal part the stand-in received for the notice: $LEGAL"
+expect "$(jq '[.. | .consentToProcess? // empty | select(. == true)] | length' <<<"$LEGAL")" 0 "hs-notice: no body part claims consentToProcess true"
+expect "$(jq --arg t "$T_NOTICE" '[.consent.text? // empty | select(. == $t)] | length' <<<"$LEGAL")" 0 "hs-notice: the notice text is not sent as a consent text"
+# The control: the copy of a request that records no kind (a request filed before the feature) does claim the consent.
+expect "$(hs_state | jq -r --arg e "$(em hs-us-sub)" '[.calls[] | select(.email == $e and .kind == "form")][0].legal.consent.consentToProcess')" true "control: a request that records no kind is copied as a consent to process"
+
+# The newsletter tick of a notice is a step of its own (the form carries none): a read of the status, then a write only when nothing is
+# subscribed or unsubscribed. The stand-in refuses a consent part whose consentToProcess is not true, as HubSpot does.
+#   hs-nt   notice, newsletter ticked                       -> the form has no legal part; one subscription write (CONSENT_WITH_NOTICE, the newsletter text); result "set"
+#   hs-nn   notice, newsletter not ticked                   -> no status read, no write
+#   hs-nu   notice, ticked, the person had unsubscribed     -> never written; result "leftalone"
+#   hs-n403 notice, ticked, the token lacks the right       -> the condition names communication_preferences.write and not the server's words; once the right is there the step is made
+NSHA_N=$(printf '%s' "$T_NEWS" | sha256sum | cut -d' ' -f1)
+mknotice() { # mknotice <name> <username> <consentNewsletter true|false>
+  local out i nl=""
+  [ "$3" = true ] && nl="    newsletter: {version: 2026-12/en, sha256: $NSHA_N, at: \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}"
+  for i in $(seq 1 30); do
+    out=$(kubectl -n "$NS" create -f - 2>&1 <<MKEOF
+apiVersion: identity.krateo.io/v1alpha1
+kind: AccessRequest
+metadata: {name: $1, namespace: $NS}
+spec:
+  firstName: Ex
+  lastName: Why
+  email: "$1@e2e.example.invalid"
+  company: C
+  country: IT
+  username: $2
+  useCase: u
+  consentProcessing: true
+  consentNewsletter: $3
+  source: portal
+  decision: Pending
+  consent:
+    processing: {kind: notice, version: 2026-12/en, sha256: $NSHA, at: "$(date -u +%Y-%m-%dT%H:%M:%SZ)"}
+$nl
+MKEOF
+) && return 0
+    sleep 2
+  done
+  fail "mknotice $1: $out"
+}
+hs_post unsub "{\"email\":\"$(em hs-nu)\",\"on\":true}"
+hs_post forbid "{\"email\":\"$(em hs-n403)\",\"on\":true}"
+mknotice hs-nt hsnt true
+mknotice hs-nn hsnn false
+mknotice hs-nu hsnu true
+mknotice hs-n403 hsn403 true
+for r in hs-nt hs-nn hs-nu hs-n403; do
+  waitFor 60 sh -c "[ -n \"\$(kubectl -n $NS get accessrequest $r -o jsonpath='{.status.crm.copiedAt}')\" ]" && pass "$r: copied" || { fail "$r: no copiedAt: $(ar $r '{.status.conditions}')"; diagnose; }
+  expect "$(hs_state | jq -c --arg e "$(em $r)" '[.calls[] | select(.email == $e and .kind == "form")][0].legal')" null "$r: the form has no legal part (also with the newsletter ticked)"
+done
+waitFor 150 sh -c "[ \"\$(kubectl -n $NS get accessrequest hs-nt -o jsonpath='{.status.crm.newsletterResult}')\" = set ]" \
+  && pass "hs-nt: status.crm.newsletterResult is set" || { fail "hs-nt: no newsletter result: $(ar hs-nt '{.status.crm} {.status.conditions}')"; diagnose; }
+expect "$(hs_n "$(em hs-nt)" subscribe)" 1 "hs-nt: ONE subscription write"
+expect "$(hs_state | jq -c --arg e "$(em hs-nt)" '[.calls[] | select(.email == $e and .kind == "subscribe")][0] | [.state, .basis, .explanation, .type, .channel]')" "[\"SUBSCRIBED\",\"CONSENT_WITH_NOTICE\",\"$T_NEWS\",7,\"EMAIL\"]" "hs-nt: SUBSCRIBED, CONSENT_WITH_NOTICE, the recorded newsletter text, type 7, EMAIL"
+expect "$(ar hs-nt '{.status.conditions[?(@.type=="CRMSynced")].status}')" True "hs-nt: CRMSynced is True once the step is done"
+# hs-nn: nothing, ever (the others have been through their step by now)
+expect "$(hs_n "$(em hs-nn)" subscribe)" 0 "hs-nn (no tick): no subscription write"
+expect "$(hs_n "$(em hs-nn)" subscribed)" 0 "hs-nn (no tick): no status read for the step"
+expect "$(ar hs-nn '{.status.crm.newsletterResult}')" "" "hs-nn: no newsletter result"
+waitFor 150 sh -c "[ \"\$(kubectl -n $NS get accessrequest hs-nu -o jsonpath='{.status.crm.newsletterResult}')\" = leftalone ]" \
+  && pass "hs-nu: the person had unsubscribed: result leftalone" || { fail "hs-nu: no result: $(ar hs-nu '{.status.crm} {.status.conditions}')"; diagnose; }
+expect "$(hs_n "$(em hs-nu)" subscribe)" 0 "hs-nu: never subscribed again"
+waitFor 150 sh -c "[ \"\$(kubectl -n $NS get accessrequest hs-n403 -o jsonpath='{.status.crm.newsletterFailures}')\" -ge 1 ] 2>/dev/null" \
+  && pass "hs-n403: the step failed and is counted apart from the other writes" || { fail "hs-n403: no failure: $(ar hs-n403 '{.status.crm} {.status.conditions}')"; diagnose; }
+MSG=$(ar hs-n403 '{.status.conditions[?(@.type=="CRMSynced")].message}')
+case "$MSG" in *communication_preferences.write*) pass "hs-n403: the condition names the missing right";; *) fail "hs-n403: message '$MSG'";; esac
+case "$MSG" in *STUB-SERVER-WORDS*|*MISSING_SCOPES*) fail "hs-n403: the server's words reached the condition: '$MSG'";; *) pass "hs-n403: the server's words are not in the condition";; esac
+expect "$(ar hs-n403 '{.status.crm.failures}')" "" "hs-n403: the main failure count is untouched (the step does not hold up the other writes)"
+hs_post forbid "{\"email\":\"$(em hs-n403)\",\"on\":false}"
+waitFor 180 sh -c "[ \"\$(kubectl -n $NS get accessrequest hs-n403 -o jsonpath='{.status.crm.newsletterResult}')\" = set ]" \
+  && pass "hs-n403: once the right is there the step is made (result set)" || { fail "hs-n403: still no result: $(ar hs-n403 '{.status.crm} {.status.conditions}')"; diagnose; }
+expect "$(hs_n "$(em hs-n403)" subscribe)" 2 "hs-n403: the refused write and the one that was accepted"
+for r in hs-nt hs-nn hs-nu hs-n403; do kubectl -n "$NS" delete accessrequest "$r" --wait=false >/dev/null; done
+for r in hs-nt hs-nn hs-nu hs-n403; do waitFor 120 gone "$r" && pass "$r: deleted" || { fail "$r still there: $(ar $r '{.status.crm} {.status.conditions}')"; diagnose; }; done
 
 step "7. the render refuses the CRM copy without its deletion, and renders the token ExternalSecret"
 # helm template reads no cluster, so the authn CRD gate (a lookup) is told the CRD is verified.

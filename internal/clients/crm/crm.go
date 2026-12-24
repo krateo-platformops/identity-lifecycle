@@ -59,6 +59,9 @@ type Outcome struct {
 	Access string
 	// DecidedAt is when the decision was made; nil when not known.
 	DecidedAt *time.Time
+	// ContactBeforeCopy is the answer stored before the copy (ContactAbsent, ContactPresent; empty when there is none). A provider
+	// that sets a property on a contact only the copy created reads it here.
+	ContactBeforeCopy string
 }
 
 // The decisions a cleanup is told of (Origin.Decision). A cleanup follows the request's settled decision; anything else is not read
@@ -129,10 +132,21 @@ type ActionError struct{ Needed string }
 
 func (e *ActionError) Error() string { return "the CRM did not remove the contact: " + e.Needed }
 
+// A CopyError is a copy that the provider cannot make: Reason says why, names no person and no address, and goes into the
+// request's condition as it is. Nothing reached the CRM and no attempt is recorded: it is returned by Provider.CanCopy, before
+// the time of the first attempt is stored.
+type CopyError struct{ Reason string }
+
+func (e *CopyError) Error() string { return e.Reason }
+
 // A Provider is a CRM the controller copies requests into.
 type Provider interface {
 	// Name is the provider's name, as `provider` is set in the values: "hubspot".
 	Name() string
+	// CanCopy reports, without any call to the CRM, whether the request can be copied as it is (its texts, the provider's settings).
+	// A *CopyError says why not. Asked before the time of the first attempt is stored: a copy that cannot be formed is no attempt,
+	// and a cleanup reads that time as "this request may have created the contact".
+	CanCopy(r Request) error
 	// CopyRequest copies a new request into the CRM. Done only on the CRM's acceptance.
 	CopyRequest(ctx context.Context, r Request) (Write, error)
 	// ContactBeforeCopy reports whether the CRM already holds a contact for the request's address. Asked before the copy is sent; an
@@ -152,6 +166,40 @@ type Provider interface {
 	CopyAddress() string
 	OutcomeAddress() string
 	CleanupAddress() string
+}
+
+// The results of the newsletter step (NewsletterProvider.SetNewsletter).
+const (
+	// NewsletterAlready: the subscription was found subscribed (set earlier, perhaps by an attempt whose answer was lost): nothing was sent.
+	NewsletterAlready = "already"
+	// NewsletterSet: the subscription was not there and the CRM accepted it.
+	NewsletterSet = "set"
+	// NewsletterLeftAlone: the person had unsubscribed: the CRM was never asked to subscribe them.
+	NewsletterLeftAlone = "leftalone"
+)
+
+// A MissingRightError is a refusal that only a person can end: the CRM's token lacks Right. It names the right and never the CRM's own words.
+type MissingRightError struct{ Right string }
+
+func (e *MissingRightError) Error() string {
+	return "the CRM refused the call: the token lacks the right " + e.Right
+}
+
+// A NewsletterProvider is a Provider whose copy of a NOTICE cannot carry the newsletter tick (the CRM refuses a form that has one), so that
+// the tick is a step of its own after the copy was accepted. The step is one read and, only when it is needed, one write.
+type NewsletterProvider interface {
+	// NewsletterStepNeeded reports, without any call, whether the request has a newsletter step: its first tick was a notice, the person
+	// ticked the newsletter, and the provider has a subscription to set.
+	NewsletterStepNeeded(r Request) bool
+	// CanSetNewsletter reports, without any call, whether the step can be formed (the text to record with it is there). A *CopyError
+	// says why not.
+	CanSetNewsletter(r Request) error
+	// SetNewsletter reads the subscription's status first, then writes only when nothing is subscribed or unsubscribed: it returns
+	// NewsletterAlready, NewsletterSet or NewsletterLeftAlone. The Write is the write that was sent (the zero Write when none was); a
+	// *MissingRightError, an *UnclearError or any other error means nothing is done and the step is tried again later.
+	SetNewsletter(ctx context.Context, r Request) (result string, w Write, err error)
+	// NewsletterAddress is the endpoint the write reaches, for the audit record.
+	NewsletterAddress() string
 }
 
 // Env reads the controller's settings: every provider reads its own keys through it, under Prefix.
