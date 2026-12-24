@@ -21,6 +21,11 @@
 #      they were: nothing missing, no id twice, no backfill the second time.
 #   5c. SESSION ID: the session id of a stored LOGIN equals the `sid` of the token of that sign-in (first sign-in, and a silent
 #      sign-in to a second client); printed as equal / different, never the values. Brokered and step-up sign-ins are not covered here.
+#   5d. OUTSIDE PROVIDER (a second realm of the same Keycloak): a person who signs in through it for the first time gets an account
+#      (REGISTER with register_method broker), an existing person is linked (FEDERATED_IDENTITY_LINK), and removes the link
+#      through the account API (REMOVE_FEDERATED_IDENTITY): each is in Keycloak and in the records, once, with the provider's alias,
+#      the person's account, and never the person's id at the outside provider. The hash of a LOGIN's session id in the record is
+#      compared with one computed here from the event's own session id.
 #   6. PRIVACY: nothing typed by a person or secret-looking (the wrong password, the user names, the redirect address, the
 #      client secret) appears in a record or in the reader's log.
 #   7. No Forbidden in the reader's log.
@@ -102,7 +107,7 @@ step "2. Fixture: realm $REALM with stored events, two clients, three people, th
 tok() { curl -sf "$KC/realms/master/protocol/openid-connect/token" -d grant_type=password -d client_id=admin-cli -d username=admin --data-urlencode "password=$ADMINPW" | jq -r .access_token; }
 A() { curl -sf -H "Authorization: Bearer $(tok)" -H 'Content-Type: application/json' "$@"; }
 # The realm is made through the admin API on purpose: no realm chart runs here that could put the stored event types back to its list.
-A -X POST "$KC/admin/realms" -d '{"realm":"'$REALM'","enabled":true,"eventsEnabled":true,"eventsExpiration":86400,"enabledEventTypes":["LOGIN","LOGIN_ERROR","LOGOUT","LOGOUT_ERROR","CODE_TO_TOKEN_ERROR","UPDATE_CREDENTIAL","UPDATE_CREDENTIAL_ERROR"]}' || { fail "realm"; exit 1; }
+A -X POST "$KC/admin/realms" -d '{"realm":"'$REALM'","enabled":true,"eventsEnabled":true,"eventsExpiration":86400,"enabledEventTypes":["LOGIN","LOGIN_ERROR","LOGOUT","LOGOUT_ERROR","CODE_TO_TOKEN_ERROR","UPDATE_CREDENTIAL","UPDATE_CREDENTIAL_ERROR","REGISTER","REGISTER_ERROR","FEDERATED_IDENTITY_LINK","FEDERATED_IDENTITY_LINK_ERROR","FEDERATED_IDENTITY_OVERRIDE_LINK","REMOVE_FEDERATED_IDENTITY"]}' || { fail "realm"; exit 1; }
 for c in app-a app-b; do
   A -X POST "$KC/admin/realms/$REALM/clients" -d '{"clientId":"'$c'","publicClient":true,"directAccessGrantsEnabled":true,"redirectUris":["https://'$c'.example.com/cb"]}' || { fail "client $c"; exit 1; }
 done
@@ -123,7 +128,7 @@ if [ -n "$SCOPE" ]; then A -X PUT "$KC/admin/realms/$REALM/clients/$CID/default-
 signin() { curl -s -o /dev/null "$KC/realms/$REALM/protocol/openid-connect/token" -d grant_type=password -d client_id="$2" -d "username=$(typed "$1").E2E" --data-urlencode "password=${3:-$UPW}"; }
 signin_nobody() { curl -s -o /dev/null "$KC/realms/$REALM/protocol/openid-connect/token" -d grant_type=password -d client_id=app-a -d "username=$NOBODY" --data-urlencode "password=$UPW"; }
 # kc_ids: the distinct ids of the realm's user events of the types this run makes, from Keycloak itself (the truth the records are counted against).
-kc_json() { A "$KC/admin/realms/$REALM/events?max=100000&type=LOGIN&type=LOGIN_ERROR"; }
+kc_json() { A "$KC/admin/realms/$REALM/events?max=100000&type=LOGIN&type=LOGIN_ERROR&type=REGISTER&type=FEDERATED_IDENTITY_LINK&type=REMOVE_FEDERATED_IDENTITY"; }
 kc_ids() { kc_json | jq -r '.[].id' | sort -u; }
 kc_n() { kc_ids | grep -c .; }
 # badredirect: an authorization request whose redirect address is not registered: Keycloak stores a failed sign-in with
@@ -415,17 +420,128 @@ echo "INFO  bytes per record as OTLP/JSON (median / largest / count), per action
   | group_by(.a) | map(. as $g | ($g | map(.n) | sort) as $n | "\($g[0].a)=\($n[($n | length) / 2 | floor]) / \($n | max) / \($n | length)") | join("; ")')"
 echo "INFO  records in the collector's file per batch line: $(raw | jq -s -r '[.[] | [.resourceLogs[]? | .scopeLogs[]? | .logRecords[]?] | length] | "lines=\(length) median=\(sort | .[length / 2 | floor]) largest=\(max)"')"
 
+
+step "10c. OUTSIDE PROVIDER: an account made, a link made and removed through a second realm; the session hash"
+UP=up
+A -X POST "$KC/admin/realms" -d '{"realm":"'$UP'","enabled":true}' || fail "outside provider realm"
+A -X POST "$KC/admin/realms/$UP/clients" -d '{"clientId":"downstream","publicClient":false,"secret":"'$CS'","standardFlowEnabled":true,"redirectUris":["'$KC'/realms/'$REALM'/broker/corp/endpoint"]}' || fail "outside provider client"
+for u in zoe.up bob.e2e; do
+  A -X POST "$KC/admin/realms/$UP/users" -d '{"username":"'$u'","enabled":true,"email":"'$u'@example.com","emailVerified":true,"firstName":"'${u%%.*}'","lastName":"Up","credentials":[{"type":"password","value":"'$UPW'","temporary":false}]}' || fail "outside provider user $u"
+done
+ZUP=$(A "$KC/admin/realms/$UP/users?username=zoe.up&exact=true" | jq -r '.[0].id')
+BUP=$(A "$KC/admin/realms/$UP/users?username=bob.e2e&exact=true" | jq -r '.[0].id')
+# The first sign-in flow of the realm's provider: create the account when the person is new, link to the account that has the same
+# name or address when there is one (no page, so that the whole sign-in is a few redirects).
+FL="$KC/admin/realms/$REALM/authentication/flows"
+A -X POST "$FL" -d '{"alias":"auto-link","description":"","providerId":"basic-flow","topLevel":true,"builtIn":false}' || fail "flow auto-link"
+A -X POST "$FL/auto-link/executions/execution" -d '{"provider":"idp-create-user-if-unique"}' || fail "execution create-user"
+A -X POST "$FL/auto-link/executions/flow" -d '{"alias":"auto-link-existing","type":"basic-flow","description":""}' || fail "subflow"
+A -X POST "$FL/auto-link-existing/executions/execution" -d '{"provider":"idp-auto-link"}' || fail "execution auto-link"
+for f in auto-link auto-link-existing; do
+  R=ALTERNATIVE; [ "$f" = auto-link-existing ] && R=REQUIRED
+  A "$FL/$f/executions" | jq -c --arg r "$R" '.[] | select(.level == 0) | .requirement = $r' | while read -r e; do
+    A -X PUT "$FL/$f/executions" -d "$e" >/dev/null || echo "FAIL  requirement of an execution of $f"
+  done
+done
+A -X POST "$KC/admin/realms/$REALM/identity-provider/instances" -d '{"alias":"corp","providerId":"oidc","enabled":true,"firstBrokerLoginFlowAlias":"auto-link","config":{"clientId":"downstream","clientSecret":"'$CS'","clientAuthMethod":"client_secret_post","authorizationUrl":"'$KC'/realms/'$UP'/protocol/openid-connect/auth","tokenUrl":"http://keycloak.idp.svc:8080/realms/'$UP'/protocol/openid-connect/token","defaultScope":"openid profile email","validateSignature":"false","syncMode":"IMPORT"}}' && pass "the outside provider is set up (alias corp)" || fail "identity provider corp"
+
+# follow <jar> <url>: follows the redirects that stay on Keycloak. FBODY is the last page (headers and body); FLOC the redirect that left
+# Keycloak (the application's address with the code), empty when the flow stopped on a page.
+follow() {
+  local jar=$1 url=$2 out loc n=0
+  FLOC=""; FBODY=""
+  while [ $n -lt 20 ]; do
+    n=$((n+1))
+    out=$(curl -s -i -c "$jar" -b "$jar" "$url" | tr -d '\r')
+    loc=$(printf '%s\n' "$out" | sed -n 's/^[Ll]ocation: //p' | head -1)
+    case "$loc" in
+      "") FBODY=$out; return 0 ;;
+      "$KC"/*) url=$loc ;;
+      /*) url="$KC$loc" ;;
+      *) FLOC=$loc; FBODY=$out; return 0 ;;
+    esac
+  done
+  return 1
+}
+# broker_login <upstream user> <jar>: a sign-in to app-a through the outside provider; prints the access token (nothing when it fails).
+broker_login() {
+  local u=$1 jar=$2 action loc code
+  follow "$jar" "$KC/realms/$REALM/protocol/openid-connect/auth?client_id=app-a&response_type=code&scope=openid&redirect_uri=https%3A%2F%2Fapp-a.example.com%2Fcb&state=s1&nonce=n1&kc_idp_hint=corp" || return 1
+  action=$(printf '%s' "$FBODY" | grep -o 'action="[^"]*"' | head -1 | sed 's/^action="//; s/"$//; s/&amp;/\&/g')
+  if [ -n "$action" ]; then
+    loc=$(curl -s -i -c "$jar" -b "$jar" "$action" -d "username=$u" --data-urlencode "password=$UPW" -d credentialId= | tr -d '\r' | sed -n 's/^[Ll]ocation: //p' | head -1)
+    [ -n "$loc" ] || { echo "INFO  the outside provider's login page gave no redirect" >&2; return 1; }
+    follow "$jar" "$loc" || return 1
+  fi
+  code=$(printf '%s' "$FLOC" | sed -n 's/.*[?&]code=\([^&]*\).*/\1/p')
+  [ -n "$code" ] || { echo "INFO  the brokered sign-in stopped on a page: $(printf '%s' "$FBODY" | grep -io '<title>[^<]*' | head -1)" >&2; return 1; }
+  curl -s "$KC/realms/$REALM/protocol/openid-connect/token" -d grant_type=authorization_code -d client_id=app-a -d code="$code" --data-urlencode "redirect_uri=https://app-a.example.com/cb" | jq -r '.access_token // empty'
+}
+ev_of() { A "$KC/admin/realms/$REALM/events?max=100000&type=$1"; }
+
+TZ_=$(broker_login zoe.up "$W/jar-zoe") ; [ -n "$TZ_" ] && pass "a new person signs in through the outside provider and gets a token" || fail "the new person's brokered sign-in gave no token"
+ZID=$(A "$KC/admin/realms/$REALM/users?username=zoe.up&exact=true" | jq -r '.[0].id // empty')
+[ -n "$ZID" ] && pass "the account was made in the realm" || fail "no account for the new person"
+expect "$(ev_of REGISTER | jq -r --arg u "$ZID" '[.[] | select(.userId == $u and .details.register_method == "broker" and .details.identity_provider == "corp")] | length')" "1" "Keycloak stored one REGISTER (register_method broker, provider corp) for the new person"
+TB=$(broker_login bob.e2e "$W/jar-bob2") ; [ -n "$TB" ] && pass "an existing person signs in through the outside provider and gets a token" || fail "the existing person's brokered sign-in gave no token"
+BID=$(A "$KC/admin/realms/$REALM/users?username=bob.e2e&exact=true" | jq -r '.[0].id // empty')
+expect "$(ev_of FEDERATED_IDENTITY_LINK | jq -r --arg u "$BID" '[.[] | select(.userId == $u and .details.identity_provider == "corp")] | length')" "1" "Keycloak stored one FEDERATED_IDENTITY_LINK for the existing person"
+expect "$(ev_of REGISTER | jq -r --arg u "$BID" '[.[] | select(.userId == $u)] | length')" "0" "the existing person got no REGISTER"
+# The person removes their own link through the account API.
+BT=$(curl -s "$KC/realms/$REALM/protocol/openid-connect/token" -d grant_type=password -d client_id=app-a -d "username=$(typed bob).E2E" --data-urlencode "password=$UPW" | jq -r '.access_token // empty')
+CODE=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: Bearer $BT" "$KC/realms/$REALM/account/linked-accounts/corp")
+expect "$CODE" "204" "the person removes the link through the account API"
+expect "$(ev_of REMOVE_FEDERATED_IDENTITY | jq -r --arg u "$BID" '[.[] | select(.userId == $u and .details.identity_provider == "corp")] | length')" "1" "Keycloak stored one REMOVE_FEDERATED_IDENTITY"
+read -r K R <<<"$(settle 180)"
+expect "$R" "$K" "outside provider: distinct ids in the records ($R) equal Keycloak's ($K)"
+expect "$(missing)" "0" "outside provider: nothing missing"
+echo "INFO  outside provider: ids written more than once so far: $(dups)"
+
+# rec_of <source event type> <user id>: the attributes of the records of that provider type for that account, as a JSON list.
+rec_of() { records | jq -c --arg t "$1" --arg u "$2" '[.[] | select(.a["krateo.audit.source_event.type"] == $t and .a["user.id"] == $u) | .a]'; }
+R1=$(rec_of REGISTER "$ZID")
+expect "$(printf '%s' "$R1" | jq -r 'length')" "1" "one record of the REGISTER"
+expect "$(printf '%s' "$R1" | jq -r '.[0]["krateo.action"] + " " + .[0]["krateo.audit.outcome"] + " " + (.[0]["krateo.audit.identity_provider.broker"] // "-") + " " + (.[0]["krateo.audit.affected_user.uid"] // "-")')" "idp.account.created success corp $ZID" "the account was created: action, outcome, the provider's alias, the new account"
+R2=$(rec_of FEDERATED_IDENTITY_LINK "$BID")
+expect "$(printf '%s' "$R2" | jq -r 'length')" "1" "one record of the link"
+expect "$(printf '%s' "$R2" | jq -r '.[0]["krateo.action"] + " " + .[0]["krateo.audit.outcome"] + " " + (.[0]["krateo.audit.identity_provider.broker"] // "-") + " " + (.[0]["krateo.audit.affected_user.uid"] // "-")')" "idp.account.provider_linked success corp $BID" "the link: action, outcome, the provider's alias, the account"
+R3=$(rec_of REMOVE_FEDERATED_IDENTITY "$BID")
+expect "$(printf '%s' "$R3" | jq -r 'length')" "1" "one record of the unlink"
+expect "$(printf '%s' "$R3" | jq -r '.[0]["krateo.action"] + " " + .[0]["krateo.audit.outcome"] + " " + (.[0]["krateo.audit.identity_provider.broker"] // "-") + " " + (.[0]["krateo.audit.affected_user.uid"] // "-")')" "idp.account.provider_unlinked success corp $BID" "the unlink: action, outcome, the provider's alias, the account"
+# The records of the brokered LOGINs carry the alias too.
+expect "$(records | jq -r --arg u "$ZID" '[.[] | select(.a["krateo.audit.source_event.type"] == "LOGIN" and .a["user.id"] == $u and .a["krateo.audit.identity_provider.broker"] == "corp")] | length')" "1" "the brokered LOGIN of the new person names the provider"
+
+# The hash of the session id: the record's value against the one computed here from the stored event's own session id.
+sha() { printf '%s' "$1" | shasum -a 256 | cut -d' ' -f1; }
+hash_row() { # <label> <stored LOGIN as JSON>
+  local id sid want got
+  id=$(printf '%s' "$2" | jq -r '.id // empty'); sid=$(printf '%s' "$2" | jq -r '.sessionId // empty')
+  if [ -z "$id" ] || [ -z "$sid" ]; then fail "$1: no stored LOGIN with a session id to compare"; return; fi
+  want=$(sha "$sid"); got=$(records | jq -r --arg id "$id" '[.[] | select(.a["krateo.audit.source_event.id"] == $id)][0].a["krateo.audit.identity_provider.session_sha256"] // empty')
+  [ -n "$got" ] && [ "$got" = "$want" ] && pass "$1: the record's session hash equals the hash computed here from the event's session id" || fail "$1: the record's session hash ('${got:0:8}') is not the hash computed from the session id ('${want:0:8}')"
+  [ "$got" != "$sid" ] && pass "$1: the record does not hold the session id itself" || fail "$1: the record holds the session id"
+}
+hash_row "first sign-in (password and browser flow, ada)" "$(A "$KC/admin/realms/$REALM/events?type=LOGIN&client=app-a&max=100000" | jq -c --arg s "$SA" '[.[] | select(.sessionId == $s)][0] // {}')"
+hash_row "brokered sign-in of the new person" "$(A "$KC/admin/realms/$REALM/events?type=LOGIN&user=$ZID&max=1" | jq -c '.[0] // {}')"
+SID_ZOE=$(A "$KC/admin/realms/$REALM/events?type=LOGIN&user=$ZID&max=1" | jq -r '.[0].sessionId // empty')
+
 step "11. PRIVACY and the log"
 RAWALL=$(raw)
 for v in "$WRONGPW" "$UPW" "$CS" "PLANTED-REDIRECT" "$NOBODY" "$(typed ada).E2E" "$(typed bob).E2E" "$(typed cyd).E2E" "@example.com"; do
   if grep -qF -- "$v" <<<"$RAWALL"; then fail "a record holds a value that must never be written ($(printf '%s' "$v" | cut -c1-6)...)"; else pass "no record holds $(printf '%s' "$v" | cut -c1-6)..."; fi
+done
+# What identifies a person at the outside provider, and the sessions' own ids, are in no record (only the hash of a session id is).
+for v in "$ZUP" "$BUP" "$SA" "$SID_ZOE"; do
+  if [ -z "$v" ]; then fail "a value to search for is missing (the outside provider fixture did not run)"; continue; fi
+  if grep -qF -- "$v" <<<"$RAWALL"; then fail "a record holds an id of the outside provider or a session id ($(printf '%s' "$v" | cut -c1-6)...)"; else pass "no record holds $(printf '%s' "$v" | cut -c1-6)... (outside id or session id)"; fi
 done
 # control: the search itself works, a value that IS in the records is found
 grep -qF -- "idp.signin" <<<"$RAWALL" && pass "control: the search finds the action that is written" || fail "control: the search found nothing, so the checks above prove nothing"
 # Positive control: the record names a known person by the ACCOUNT's name (looked up by id), in the account's own spelling.
 grep -qF -- '"ada.e2e"' <<<"$RAWALL" && pass "control: a known person is named by the account's name" || fail "control: no record names the account ada.e2e, so the typed-name rows above prove nothing"
 LOG=$(kubectl -n $NS logs deploy/identity-lifecycle-events 2>&1; kubectl -n $NS logs deploy/identity-lifecycle-events --previous 2>&1)
-for v in "$WRONGPW" "$UPW" "$CS" "PLANTED-REDIRECT" "$NOBODY" "$(typed ada).E2E" "ada.e2e" "bob.e2e" "cyd.e2e"; do
+for v in "$WRONGPW" "$UPW" "$CS" "PLANTED-REDIRECT" "$NOBODY" "$(typed ada).E2E" "ada.e2e" "bob.e2e" "cyd.e2e" "zoe.up" "$ZUP" "$BUP" "$SA" "$SID_ZOE"; do
+  [ -n "$v" ] || continue
   if grep -qF -- "$v" <<<"$LOG"; then fail "the reader's log holds a value that must never be written ($(printf '%s' "$v" | cut -c1-6)...)"; else pass "the reader's log does not hold $(printf '%s' "$v" | cut -c1-6)..."; fi
 done
 grep -qi "forbidden" <<<"$LOG" && fail "Forbidden in the reader's log" || pass "no Forbidden in the reader's log"
