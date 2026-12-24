@@ -567,7 +567,8 @@ is filed before the requester's email address is confirmed:
    the same fields, and **no username**: `firstName`, `lastName`, `email`, `company`,
    `country`, `phone` (optional), `useCase`, `consentProcessing` (required),
    `consentNewsletter` (optional).
-2. The controller emails a one-time link to the address: `<confirmation.linkBaseUrl>#s=<submission>&t=<token>`,
+2. The controller emails a one-time link to the address: `<confirmation.linkBaseUrl>#s=<submission>&t=<token>`
+   (`linkBaseUrl` is the portal's page `<portal>/public/request-access-confirm`),
    a 256-bit token in the URL **fragment** (it reaches no server, access log or Referer). Only the
    token's SHA-256 is stored (`status.tokenHash`); the link expires after `confirmation.ttl` (24h) counted from the
    first **successful** send, as the mail says. If the mail server refuses, the send is retried with a stored, doubling delay
