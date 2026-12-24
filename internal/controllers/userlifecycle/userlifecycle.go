@@ -864,6 +864,7 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 
 	// Whose account the username is, is looked up again before anything is written: the last observation may be a poll old.
 	names := e.platformNames(withoutLimit(ctx), cr)
+	noteNames(cr, names) // stored with the first mark or deletion of this pass
 	if names.err != nil {
 		return fmt.Errorf("cannot query identity provider: %w", names.err)
 	}
@@ -999,6 +1000,7 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 		if names = e.platformNames(withoutLimit(ctx), cr); names.changed {
 			return nil
 		}
+		noteNames(cr, names)
 		if found, err = e.listGrantsOfPerson(ctx, cr, names); err != nil {
 			return err
 		}

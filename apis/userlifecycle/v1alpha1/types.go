@@ -300,6 +300,14 @@ type UserLifecycleStatus struct {
 	// +optional
 	PlatformUsernames []string `json:"platformUsernames,omitempty"`
 
+	// NotedUsernames: the usernames noted for the person during a deactivation; kept until the person is active again. A name is
+	// added when authn confirms it at a pass, and none is taken out before then.
+	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:MaxLength=253
+	// +listType=atomic
+	// +optional
+	NotedUsernames []string `json:"notedUsernames,omitempty"`
+
 	// IdentityResourceUsernames: usernames under which only identity resources (spec.identityResources) are looked for, never role
 	// bindings. Read it together with platformUsernamesDeterminedAt.
 	// +optional

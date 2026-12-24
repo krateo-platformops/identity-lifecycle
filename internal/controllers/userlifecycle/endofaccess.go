@@ -426,13 +426,15 @@ func (e *external) ownerNamespaces(ctx context.Context, names []string) (owned [
 // of a person of the identity provider is the provider's name, which may be somebody else's name on the platform, so it is not one of
 // them unless authn was not asked and the name is already the platform's form (the pass then says nothing more than that).
 func (n personNames) markNames() []string {
-	if n.determined {
-		return n.platform
+	var names []string
+	switch {
+	case n.determined:
+		names = n.platform
+	case n.ok:
+		names = inPlatformForm(n.search)
 	}
-	if n.ok {
-		return inPlatformForm(n.search)
-	}
-	return nil
+	// A name that could not be noted is not marked: its mark could not be found again.
+	return slices.DeleteFunc(slices.Clone(names), func(x string) bool { return slices.Contains(n.over, x) })
 }
 
 // inPlatformForm keeps the names that are already the platform's own form: without authn's answer that is the only case in which a
@@ -448,10 +450,11 @@ func inPlatformForm(names []string) []string {
 	return out
 }
 
-// markNamesOf are the names that took the mark when the person was deactivated, read from the status.
+// markNamesOf are the names under which the person's namespaces are looked for when a mark is taken off: every name noted during the
+// deactivation (status.notedUsernames) and the ones authn confirmed at the last pass that determined them.
 func markNamesOf(cr *userlifecyclev1alpha1.UserLifecycle) []string {
-	if len(cr.Status.PlatformUsernames) > 0 {
-		return cr.Status.PlatformUsernames
+	if len(cr.Status.NotedUsernames) > 0 || len(cr.Status.PlatformUsernames) > 0 {
+		return unionOfNames(cr.Status.NotedUsernames, cr.Status.PlatformUsernames)
 	}
 	if cr.Status.GetCondition(userlifecyclev1alpha1.TypeNamesChecked).Reason == userlifecyclev1alpha1.ReasonNamesNotAsked {
 		return inPlatformForm([]string{cr.Spec.Username})
@@ -941,7 +944,7 @@ func (e *external) commitLastDeletion(ctx context.Context, cr *userlifecyclev1al
 	return e.commitChange(ctx, cr, "lastGrantDeletedAt", "deletion", func(at *metav1.Time) { cr.Status.LastGrantDeletedAt = at })
 }
 
-// commitLastMark is the same for the first mark of a pass: status.lastMarkSetAt, before the mark is set.
+// commitLastMark is the same for the first mark of a pass: status.lastMarkSetAt, before the mark is set. Both also store status.notedUsernames.
 func (e *external) commitLastMark(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle) error {
 	return e.commitChange(ctx, cr, "lastMarkSetAt", "mark", func(at *metav1.Time) { cr.Status.LastMarkSetAt = at })
 }
@@ -955,7 +958,13 @@ func (e *external) commitChange(ctx context.Context, cr *userlifecyclev1alpha1.U
 	// Only on the object as it was read: a status that was written since (a return to Active, the time of a disabling) is not
 	// overwritten, and nothing is changed by a pass that started from an older state. The conflict ends the pass; the next one
 	// starts from the newer object.
-	patch := map[string]any{"status": map[string]any{field: at}, "metadata": map[string]any{"resourceVersion": rv}}
+	status := map[string]any{field: at}
+	if len(cr.Status.NotedUsernames) > 0 {
+		// The names noted at this pass are stored before anything is marked or deleted on their account: the status of Update is saved by
+		// the runtime only afterwards.
+		status["notedUsernames"] = cr.Status.NotedUsernames
+	}
+	patch := map[string]any{"status": status, "metadata": map[string]any{"resourceVersion": rv}}
 	body, err := json.Marshal(patch)
 	if err != nil {
 		return err

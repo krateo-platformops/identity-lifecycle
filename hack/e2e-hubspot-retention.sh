@@ -231,8 +231,10 @@ def hs_handle(h):
             if p.startswith("/communication-preferences/2026-09/statuses/") and h.command == "POST":
                 email = unquote(p.rsplit("/", 1)[1])
                 sb = json.loads(raw or b"{}")
-                hs_calls.append({"t": now, "kind": "subscribe", "email": email, "state": sb.get("statusState"), "basis": sb.get("legalBasis"),
-                                 "explanation": sb.get("legalBasisExplanation"), "type": sb.get("subscriptionId"), "channel": sb.get("channel")})
+                call = {"t": now, "kind": "subscribe", "email": email, "state": sb.get("statusState"), "basis": sb.get("legalBasis"),
+                        "explanation": sb.get("legalBasisExplanation"), "type": sb.get("subscriptionId"), "channel": sb.get("channel"),
+                        "answer": 403 if email in hs_forbid else 200}
+                hs_calls.append(call)
                 if email in hs_forbid:
                     return h.send(403, {"status": "error", "category": "MISSING_SCOPES", "message": "STUB-SERVER-WORDS-MUST-NOT-REACH-A-CONDITION"})
                 hs_subs.setdefault(email, set()).add(sb.get("subscriptionId"))
@@ -1095,7 +1097,12 @@ expect "$(ar hs-n403 '{.status.crm.failures}')" "" "hs-n403: the main failure co
 hs_post forbid "{\"email\":\"$(em hs-n403)\",\"on\":false}"
 waitFor 180 sh -c "[ \"\$(kubectl -n $NS get accessrequest hs-n403 -o jsonpath='{.status.crm.newsletterResult}')\" = set ]" \
   && pass "hs-n403: once the right is there the step is made (result set)" || { fail "hs-n403: still no result: $(ar hs-n403 '{.status.crm} {.status.conditions}')"; diagnose; }
-expect "$(hs_n "$(em hs-n403)" subscribe)" 2 "hs-n403: the refused write and the one that was accepted"
+# The step is tried again after a refusal (after 30 s, then 60 s), so how many refusals there were depends on the speed of the runner: exactly one write
+# was accepted, at least one was refused, and no call came after the accepted one.
+N403=$(hs_state | jq --arg e "$(em hs-n403)" '[.calls[] | select(.kind == "subscribe" and .email == $e)]')
+expect "$(jq '[.[] | select(.answer == 200)] | length' <<<"$N403")" 1 "hs-n403: exactly one write was accepted"
+expect "$(jq '[.[] | select(.answer == 403)] | length >= 1' <<<"$N403")" true "hs-n403: at least one write was refused"
+expect "$(jq 'if length > 0 then (.[-1].answer == 200) else false end' <<<"$N403")" true "hs-n403: no call came after the accepted one"
 for r in hs-nt hs-nn hs-nu hs-n403; do kubectl -n "$NS" delete accessrequest "$r" --wait=false >/dev/null; done
 for r in hs-nt hs-nn hs-nu hs-n403; do waitFor 120 gone "$r" && pass "$r: deleted" || { fail "$r still there: $(ar $r '{.status.crm} {.status.conditions}')"; diagnose; }; done
 

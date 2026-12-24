@@ -36,6 +36,8 @@ The usernames are the ones the controller found with authn for exactly this acco
 `NamesChecked`), and `spec.username` when nobody signed in with it; a name that cannot be told to be the person's is not marked and not
 deleted, and `GrantsRemoved` says why.
 
+`status.notedUsernames` holds the usernames noted for the person during a deactivation: every name authn confirms at a pass is added (up to 64; when the list is full the name that does not fit is named in `NamesChecked` and nothing is reported as done), and none is taken out until the person is active again. The mark is taken off under these names as well as under the confirmed ones.
+
 The names are confirmed before anything is deleted: when the identity provider or authn cannot be asked, no binding is deleted in that pass and `GrantsRemoved` says why.
 
 The `ownerAnnotation` of a namespace decides whose it is, so who may write it has to be protected by the installation: the chart's policy protects the mark, not the owner annotation.
