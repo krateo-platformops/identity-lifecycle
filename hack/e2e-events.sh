@@ -345,7 +345,8 @@ awk '/^eventsReader:/{exit} {print}' "$W/values.yaml" > "$W/values-nokey.yaml"
 grep -q '^eventsReader' "$W/values-nokey.yaml" && fail "the values without the key still hold it"
 sed 's/enabled: true/enabled: false/' <(awk '/^eventsReader:/{f=1} f{print}' "$W/values.yaml") > "$W/values-off-block.yaml"
 { cat "$W/values-nokey.yaml"; cat "$W/values-off-block.yaml"; } > "$W/values-off.yaml"
-expect "$(grep -c 'enabled: false' "$W/values-off.yaml")" "1" "the values for the switch-off hold exactly one 'enabled: false' (the reader's)"
+expect "$(diff "$W/values.yaml" "$W/values-off.yaml" | grep -c '^[<>]')" "2" "the values for the switch-off differ in exactly one line"
+expect "$(diff "$W/values.yaml" "$W/values-off.yaml" | grep '^>' | tr -d ' >')" "enabled:false" "and that line switches the reader off"
 # quiet first: the position must be still before it is compared
 read -r K R <<<"$(settle 90)"; sleep 12
 T0OFF=$(cm_t); C0=$(ctrl_state); OBJ0=$(evobjs); REC0=$(rec_distinct); K0=$(kc_n)
