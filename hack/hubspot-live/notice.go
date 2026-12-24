@@ -18,6 +18,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm/hubspot"
 )
 
 const noticeSec = "notice cells"
