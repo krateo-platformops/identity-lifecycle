@@ -64,7 +64,7 @@ Required values fail the render when the controller is enabled without them.
 - name: IDENTITY_LIFECYCLE_AR_EMAIL_ACTIONS
   value: {{ join "," (.email.actions | default (list "VERIFY_EMAIL" "UPDATE_PASSWORD")) | quote }}
 {{- if and (.authn.caBundle).configMap (not (hasPrefix "https://" (.authn.url | default ""))) }}
-{{- fail (printf "accessRequest.authn.caBundle is set but accessRequest.authn.url is not https:// (%q): a CA bundle only applies to authn's HTTPS internal listener" (.authn.url | default "")) }}
+{{- fail "accessRequest.authn.caBundle is set but accessRequest.authn.url does not start with https://: a CA bundle only applies to authn's HTTPS internal listener" }}
 {{- end }}
 - name: IDENTITY_LIFECYCLE_AR_AUTHN_URL
   value: {{ required "accessRequest.authn.url is required" .authn.url | quote }}
@@ -98,7 +98,7 @@ Required values fail the render when the controller is enabled without them.
   value: {{ .repeatNotice.enabled | quote }}
 {{- if .repeatNotice.signInUrl }}
 {{- if not (regexMatch "^https://[^/ #]+[^ #]*$" .repeatNotice.signInUrl) }}
-{{- fail (printf "accessRequest.repeatNotice.signInUrl must be an absolute https URL (%q)" .repeatNotice.signInUrl) }}
+{{- fail "accessRequest.repeatNotice.signInUrl must be an absolute https URL" }}
 {{- end }}
 - name: IDENTITY_LIFECYCLE_AR_REPEAT_NOTICE_SIGN_IN_URL
   value: {{ .repeatNotice.signInUrl | quote }}
@@ -126,7 +126,7 @@ Required values fail the render when the controller is enabled without them.
 {{- fail "accessRequest.smtp.caBundle is set but accessRequest.smtp.mode is plain, which has no TLS: a CA bundle only applies to xoauth2 and basic" }}
 {{- end }}
 {{- if and (eq .smtp.mode "xoauth2") .smtp.tenantId (not $tok.url) }}
-{{- fail (printf "accessRequest.smtp.tenantId (%s) is no longer used: the OAuth2 token endpoint and scope are set explicitly, whatever the provider. Set accessRequest.smtp.token.url and accessRequest.smtp.token.scope. For the values tenantId gave: token.url: https://login.microsoftonline.com/%s/oauth2/v2.0/token and token.scope: https://outlook.office365.com/.default (then clear tenantId)" .smtp.tenantId .smtp.tenantId) }}
+{{- fail "accessRequest.smtp.tenantId is no longer used: the OAuth2 token endpoint and scope are set explicitly, whatever the provider. Set accessRequest.smtp.token.url and accessRequest.smtp.token.scope. For the values tenantId gave: token.url: https://login.microsoftonline.com/<tenantId>/oauth2/v2.0/token (with the tenant id in place of <tenantId>) and token.scope: https://outlook.office365.com/.default (then clear tenantId)" }}
 {{- end }}
 - name: IDENTITY_LIFECYCLE_AR_SMTP_MODE
   value: {{ .smtp.mode | quote }}

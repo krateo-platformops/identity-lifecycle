@@ -147,7 +147,7 @@ tests:
     accessRequest.smtp.token.url: ''
   asserts:
   - failedTemplate:
-      errorPattern: accessRequest\.smtp\.tenantId \(contoso\) is no longer used.*token\.url.*token\.scope.*https://login\.microsoftonline\.com/contoso/oauth2/v2\.0/token.*https://outlook\.office365\.com/\.default
+      errorPattern: accessRequest\.smtp\.tenantId is no longer used.*token\.url.*token\.scope.*https://login\.microsoftonline\.com/<tenantId>/oauth2/v2\.0/token.*https://outlook\.office365\.com/\.default
 - it: tenantId empty (the old default) is accepted and ignored
   set:
     accessRequest.smtp.tenantId: ''

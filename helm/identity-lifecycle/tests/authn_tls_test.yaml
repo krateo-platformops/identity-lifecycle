@@ -45,7 +45,7 @@ tests:
       accessRequest.authn.caBundle.configMap: platform-ca
     asserts:
       - failedTemplate:
-          errorPattern: "caBundle is set but accessRequest.authn.url is not https://"
+          errorPattern: "caBundle is set but accessRequest.authn.url does not start with https://"
 
   - it: renders no CA bundle by default
     asserts:
