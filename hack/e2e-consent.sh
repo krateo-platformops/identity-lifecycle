@@ -347,7 +347,6 @@ YAML
   else
     [ -n "$REPEAT_UID" ] && cpass "$UPGRADE_FROM does not declare the field: the repeated form stays, as documented" || cfail "$UPGRADE_FROM finished the repeated form, which the documentation says it cannot"
   fi
-  echo "      measured: 45 s after the confirmation the second submission is $([ -n "$REPEAT_UID" ] && echo STILL THERE || echo gone); refusals in the controller log since the form: $(kubectl -n krateo-system logs deploy/identity-lifecycle-controller --since-time="$T_REP" 2>&1 | grep -c 'only spec.decision may change')"
   # Forward again to this tree (the feature off, as before the way back): everything that hung finishes by itself.
   helm upgrade il "$W/identity-lifecycle" -n krateo-system "${CONSENT_VALUES[@]}" --wait --timeout 5m > "$W/consent-fwd.log" 2>&1 \
     && cpass "helm upgrade il forward again to this tree" || { cfail "the roll forward"; cat "$W/consent-fwd.log"; }
