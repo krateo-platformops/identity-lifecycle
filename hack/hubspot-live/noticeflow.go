@@ -43,6 +43,21 @@ type noticeFlow struct {
 
 func (s *suite) scenarioNoticeFlow(ctx context.Context) {
 	const sec = noticeFlowSec
+	n, done := s.newNoticeFlow(sec)
+	if n == nil {
+		return
+	}
+	defer done()
+	n.unticked(ctx)
+	n.ticked(ctx)
+	n.unsubscribedBefore(ctx)
+	n.longText(ctx)
+	s.rep.info(sec, "addresses made by this section", "4")
+}
+
+// newNoticeFlow builds the two providers of a notice flow (the product key's and the set-up key's); done removes the set-up key's token
+// file. A nil flow means it could not be built (a row says why).
+func (s *suite) newNoticeFlow(sec string) (*noticeFlow, func()) {
 	cfg := s.cfg
 	cfg.FormGUID = s.formNone // a form with no legal part: what a notice needs
 	cfg.ProcessingConsentText = ""
@@ -51,9 +66,8 @@ func (s *suite) scenarioNoticeFlow(ctx context.Context) {
 	f, err := os.CreateTemp("", "hs-setup-token-*")
 	if err != nil {
 		s.rep.fail(sec, "set-up key file", "cannot create the token file for the set-up key")
-		return
+		return nil, func() {}
 	}
-	defer os.Remove(f.Name())
 	_ = f.Chmod(0o600)
 	_, _ = f.WriteString(s.admin.token)
 	_ = f.Close()
@@ -62,11 +76,7 @@ func (s *suite) scenarioNoticeFlow(ctx context.Context) {
 		ctrl:  hubspot.NewProviderOn(hubspot.New(cfg), cfg, s.tokenFile),
 		setup: hubspot.NewProviderOn(hubspot.New(cfg), cfg, f.Name()),
 	}
-	n.unticked(ctx)
-	n.ticked(ctx)
-	n.unsubscribedBefore(ctx)
-	n.longText(ctx)
-	s.rep.info(sec, "addresses made by this section", "4")
+	return n, func() { _ = os.Remove(f.Name()) }
 }
 
 func (n *noticeFlow) request(email, label string, tick bool) crm.Request {

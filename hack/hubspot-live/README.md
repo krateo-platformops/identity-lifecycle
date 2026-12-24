@@ -113,7 +113,7 @@ for instance `/crm/objects/2026-09/contacts/gdpr-delete`).
    missing right). Afterwards: the controller's own check, `hs_legal_basis`, any consent shown by a contact property, the bases found. And a
    person who unsubscribed earlier: does the same call subscribe them again.
 11. every removal scenario runs on its own made-up contacts, whatever another one found.
-12. sections: `HUBSPOT_LIVE_SECTIONS` is a comma list of `context`, `removal`, `rights`, `legal`, `noticeprobes`, `notice`, `readback` (2 made-up addresses); empty means the small run
+12. sections: `HUBSPOT_LIVE_SECTIONS` is a comma list of `context`, `removal`, `rights`, `legal`, `noticeprobes`, `notice`, `readback` (3 made-up addresses); empty means the small run
     (`context,removal,rights`, about 21 made-up addresses). Every address is counted and the program stops, the clean-up still running,
     when the next one would be the 51st. Addresses per section: `context` and `removal` and `rights` together about 21 (see their rows),
     `notice` 4, the others as their rows say. The workflow passes the list from its optional input `sections`. (`noticeprobes` is what this list called `notice` until 0.25.0: the probes of item 7.)
@@ -130,9 +130,11 @@ for instance `/crm/objects/2026-09/contacts/gdpr-delete`).
     explanation (HubSpot's reference gives no maximum length). If the product key gets a 403 for the subscription read or write, the row says
     "RIGHT MISSING" and names the right (`communication_preferences.write` is not one of the three documented rights: it is the fourth, needed
     only for a notice with the newsletter), and the rows that follow show the step with the SET-UP key, each labelled so.
-15. section `readback` (2 made-up addresses; a measurement, only rows, a yes is never a failure): what can still be read from HubSpot after a
-    cleanup, once for a person who STAYS (approved, keep: the properties the controller wrote are emptied) and once for a person who is
-    ERASED (rejected, erase). (a) the history: the contact is read with `propertiesWithHistory` for `krateo_demo_use_case`,
+15. section `readback` (3 made-up addresses; a measurement, only rows, a yes is never a failure): what can still be read from HubSpot after a
+    cleanup, once for a person who STAYS (approved, keep: the properties the controller wrote are emptied), once for a person who is
+    ERASED (rejected, erase), and once for a REFUSED person who ticked the newsletter under a notice (the newsletter step subscribes them;
+    the rejection keeps the contact because it is subscribed: a control says subscribed before and still subscribed after; company and country
+    are only read, as this cleanup does not empty them: a row says whether a value is there before and after). (a) the history: the contact is read with `propertiesWithHistory` for `krateo_demo_use_case`,
     `krateo_demo_username`, `krateo_demo_access`, `krateo_demo_decided_at` and `phone` (a made-up number set on the contact, as the live forms
     have no phone field), before the cleanup (the current value has to be there: a control) and after it (the current value of the four
     properties has to be empty for the person who stays: a control); the row says whether an old value is still in the history, and how many

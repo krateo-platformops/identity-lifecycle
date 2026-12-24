@@ -12,8 +12,9 @@ import (
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm/hubspot"
 )
 
-// Section "readback" (2 made-up addresses): what can still be read from HubSpot AFTER a cleanup, for a person who stays (an approved
-// request under keep: the properties we wrote are emptied) and for a person who is erased (a rejected request under erase).
+// Section "readback" (3 made-up addresses): what can still be read from HubSpot AFTER a cleanup, for a person who stays (an approved
+// request under keep: the properties we wrote are emptied), for a person who is erased (a rejected request under erase), and for a refused
+// person who ticked the newsletter (the contact stays: it is subscribed).
 //
 // Two things are read, each before and after the cleanup, and only recorded as rows (a yes is a finding, not a failure; the only checks are
 // the controls: before the cleanup the current values are there, after it the emptied ones are empty):
@@ -157,10 +158,47 @@ func yesNo(b bool) string {
 	return "no"
 }
 
+// readbackProps are the properties read: the four the controller writes, and the phone number.
+var readbackProps = []string{hubspot.PropertyUseCase, hubspot.PropertyUsername, hubspot.PropertyAccess, hubspot.PropertyDecidedAt, "phone"}
+
 func (s *suite) scenarioReadback(ctx context.Context) {
 	const sec = "readback"
 	s.readbackPerson(ctx, sec, "a person who stays (approved, keep)", crm.DecisionApproved, "rbk")
 	s.readbackPerson(ctx, sec, "a person who is erased (rejected, erase)", crm.DecisionRejected, "rbe")
+	s.readbackSubscriber(ctx, sec)
+	s.rep.info(sec, "addresses made by this section", "3")
+}
+
+// readbackBefore sets the made-up phone number on the contact and reads it before the cleanup: the controls (the current value of each
+// property is there) and the submitted form. It returns false when the measurement cannot be made.
+func (s *suite) readbackBefore(ctx context.Context, sec, name, formGUID, email string, ct *hubspot.Contact) bool {
+	// A phone number is not a field of the live forms: it is set on the contact (a made-up number), so there is a value and a history for it.
+	st, _, _ := s.admin.do(ctx, "PATCH", "/crm/v3/objects/contacts/"+url.PathEscape(ct.ID), map[string]any{"properties": map[string]string{"phone": madeUpPhone}})
+	s.rep.info(sec, name+": a made-up phone number set on the contact", fmt.Sprintf("status %d", st))
+	time.Sleep(3 * time.Second)
+	before, st := s.historyOf(ctx, ct.ID, readbackProps)
+	if before == nil {
+		s.rep.fail(sec, name+": read with history before the cleanup", fmt.Sprintf("status %d: the measurement cannot be made", st))
+		return false
+	}
+	for _, p := range readbackProps {
+		s.rep.check(sec, name+": before the cleanup, the current value of "+p+" is there (control)", before[p].Current, fmt.Sprintf("history entries %d", before[p].Entries))
+	}
+	subBefore, sst := s.waitSubmission(ctx, formGUID, email, 60*time.Second)
+	s.rep.info(sec, name+": the submitted form, before the cleanup (control)", submissionText(subBefore, sst))
+	return true
+}
+
+// readbackStays reads a contact that stays after the cleanup, and the submitted form.
+func (s *suite) readbackStays(ctx context.Context, sec, name, formGUID, email string, ct *hubspot.Contact) {
+	after, st := s.historyOf(ctx, ct.ID, readbackProps)
+	if after == nil {
+		s.rep.fail(sec, name+": read with history after the cleanup", fmt.Sprintf("status %d", st))
+	} else {
+		s.readbackAfter(sec, name, readbackProps, after, true)
+	}
+	subAfter, sst := s.readSubmission(ctx, formGUID, email)
+	s.rep.info(sec, name+": the submitted form, after the cleanup", submissionText(subAfter, sst))
 }
 
 func (s *suite) readbackPerson(ctx context.Context, sec, name, decision, label string) {
@@ -173,24 +211,9 @@ func (s *suite) readbackPerson(ctx context.Context, sec, name, decision, label s
 		s.rep.fail(sec, name+": outcome", err.Error())
 		return
 	}
-	// A phone number is not a field of the live forms: it is set on the contact (a made-up number), so there is a value and a history for it.
-	st, _, _ := s.admin.do(ctx, "PATCH", "/crm/v3/objects/contacts/"+url.PathEscape(ct.ID), map[string]any{"properties": map[string]string{"phone": madeUpPhone}})
-	s.rep.info(sec, name+": a made-up phone number set on the contact", fmt.Sprintf("status %d", st))
-	props := []string{hubspot.PropertyUseCase, hubspot.PropertyUsername, hubspot.PropertyAccess, hubspot.PropertyDecidedAt, "phone"}
-
-	// Before: the controls.
-	time.Sleep(3 * time.Second)
-	before, st := s.historyOf(ctx, ct.ID, props)
-	if before == nil {
-		s.rep.fail(sec, name+": read with history before the cleanup", fmt.Sprintf("status %d: the measurement cannot be made", st))
+	if !s.readbackBefore(ctx, sec, name, s.formExplicit, email, ct) {
 		return
 	}
-	for _, p := range props {
-		s.rep.check(sec, name+": before the cleanup, the current value of "+p+" is there (control)", before[p].Current, fmt.Sprintf("history entries %d", before[p].Entries))
-	}
-	subBefore, sst := s.waitSubmission(ctx, s.formExplicit, email, 60*time.Second)
-	s.rep.info(sec, name+": the submitted form, before the cleanup (control)", submissionText(subBefore, sst))
-
 	// The cleanup the controller runs.
 	want := crm.ResultCleared
 	if !stays {
@@ -201,37 +224,72 @@ func (s *suite) readbackPerson(ctx context.Context, sec, name, decision, label s
 	if err != nil || res != want {
 		return
 	}
-
-	// After.
 	if stays {
-		after, st := s.historyOf(ctx, ct.ID, props)
-		if after == nil {
-			s.rep.fail(sec, name+": read with history after the cleanup", fmt.Sprintf("status %d", st))
-		} else {
-			s.readbackAfter(sec, name, props, after, true)
+		s.readbackStays(ctx, sec, name, s.formExplicit, email, ct)
+		return
+	}
+	var found *hubspot.Contact
+	deadline := time.Now().Add(90 * time.Second)
+	for {
+		found, _ = s.found(ctx, email)
+		if found == nil || time.Now().After(deadline) {
+			break
 		}
+		time.Sleep(5 * time.Second)
+	}
+	s.rep.info(sec, name+": after the erase, found by address", yesNo(found != nil))
+	byID, _, _ := s.gw.FindContact(ctx, s.ctrlTok, hubspot.ContactRef{ID: ct.ID})
+	s.rep.info(sec, name+": after the erase, found by object id (product key)", yesNo(byID != nil))
+	after, st := s.historyOf(ctx, ct.ID, readbackProps)
+	if after == nil {
+		s.rep.info(sec, name+": after the erase, a read with history by object id (set-up key)", fmt.Sprintf("status %d: nothing to read", st))
 	} else {
-		var found *hubspot.Contact
-		deadline := time.Now().Add(90 * time.Second)
-		for {
-			found, _ = s.found(ctx, email)
-			if found == nil || time.Now().After(deadline) {
-				break
-			}
-			time.Sleep(5 * time.Second)
-		}
-		s.rep.info(sec, name+": after the erase, found by address", yesNo(found != nil))
-		byID, _, _ := s.gw.FindContact(ctx, s.ctrlTok, hubspot.ContactRef{ID: ct.ID})
-		s.rep.info(sec, name+": after the erase, found by object id (product key)", yesNo(byID != nil))
-		after, st := s.historyOf(ctx, ct.ID, props)
-		if after == nil {
-			s.rep.info(sec, name+": after the erase, a read with history by object id (set-up key)", fmt.Sprintf("status %d: nothing to read", st))
-		} else {
-			s.readbackAfter(sec, name, props, after, false)
-		}
+		s.readbackAfter(sec, name, readbackProps, after, false)
 	}
 	subAfter, sst := s.readSubmission(ctx, s.formExplicit, email)
 	s.rep.info(sec, name+": the submitted form, after the cleanup", submissionText(subAfter, sst))
+}
+
+// readbackSubscriber: a refused person who ticked the newsletter under a notice. The copy is a form with no legal part, the newsletter step
+// subscribes the person, the rejection (erase after a rejection) keeps the contact because it is subscribed and clears our properties. The
+// controls: subscribed before, and still subscribed afterwards. Company and country are only read: this cleanup does not empty them.
+func (s *suite) readbackSubscriber(ctx context.Context, sec string) {
+	const name = "a refused person who ticked the newsletter (stays as a subscriber)"
+	n, done := s.newNoticeFlow(sec)
+	if n == nil {
+		return
+	}
+	defer done()
+	email := s.newEmail("rbs")
+	r := n.request(email, "rbs", true)
+	at, ct, ok := n.copy(ctx, name, r)
+	if !ok {
+		return
+	}
+	res, w, key, err := n.step(ctx, name, r)
+	s.rep.check(sec, name+": the newsletter step subscribes", err == nil && res == crm.NewsletterSet && w.Sent(), fmt.Sprintf("by the %s: result %q, error %v", key, res, errOrNil(err)))
+	got, gerr := s.waitSubscribed(ctx, email, true, 60*time.Second)
+	s.rep.check(sec, name+": subscribed before the cleanup (control)", gerr == nil && got, fmt.Sprintf("subscribed %v, error %v", got, errOrNil(gerr)))
+	now := time.Now()
+	if _, err := n.ctrl.RecordOutcome(ctx, r, crm.Outcome{Access: crm.AccessRejected, DecidedAt: &now, ContactBeforeCopy: s.before[email]}); err != nil {
+		s.rep.fail(sec, name+": outcome update", err.Error())
+		return
+	}
+	if !s.readbackBefore(ctx, sec, name, s.formNone, email, ct) {
+		return
+	}
+	cp, _ := s.contactProps(ctx, ct.ID, "company", "country")
+	s.rep.info(sec, name+": before the cleanup, the current value of company, country is there", yesNo(cp["company"] != "")+", "+yesNo(cp["country"] != ""))
+	cres, cerr := n.ctrl.Cleanup(ctx, r, crm.Origin{Decision: crm.DecisionRejected, ContactBeforeCopy: s.before[email], Portal: true, CopiedAt: &at})
+	s.rep.check(sec, name+": cleanup keeps the contact", cerr == nil && cres == crm.ResultCleared, fmt.Sprintf("result %q (want %q), error %v", cres, crm.ResultCleared, errOrNil(cerr)))
+	if cerr != nil || cres != crm.ResultCleared {
+		return
+	}
+	still, serr := s.waitSubscribed(ctx, email, true, 30*time.Second)
+	s.rep.check(sec, name+": still subscribed after the cleanup (control)", serr == nil && still, fmt.Sprintf("subscribed %v, error %v", still, errOrNil(serr)))
+	cp, _ = s.contactProps(ctx, ct.ID, "company", "country")
+	s.rep.info(sec, name+": after the cleanup, the current value of company, country is there", yesNo(cp["company"] != "")+", "+yesNo(cp["country"] != ""))
+	s.readbackStays(ctx, sec, name, s.formNone, email, ct)
 }
 
 // readbackAfter records the read after the cleanup: the controls (the properties we wrote are empty on a person who stays) and the findings
