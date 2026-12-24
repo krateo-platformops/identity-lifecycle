@@ -1,0 +1,56 @@
+name: hubspot-live
+
+# Shows, against a REAL HubSpot developer TEST account, what the controller's own HubSpot client does at the retention
+# cleanup (copy of a request, archive, erase, a contact that existed before or was archived by hand, a newsletter subscriber,
+# an erased person who requests again, the legal-basis entries, whether the documented rights are enough) and removes everything it created. See hack/hubspot-live/README.md.
+#
+# Starts only by hand. Never on a push, a pull request, a tag or a schedule. The program itself refuses to run unless
+# GET /account-info/2026-09/details says accountType DEVELOPER_TEST, before it sends anything else.
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type "test-account" to confirm that HUBSPOT_TEST_TOKEN belongs to a HubSpot developer test account'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hubspot-live
+  cancel-in-progress: false
+
+jobs:
+  live:
+    if: ${{ inputs.confirm == 'test-account' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: the program is on this branch
+        # GitHub offers this workflow once its file is on the default branch; the program is on the branch that carries it. Started
+        # on a branch without it, fail here and say so (start it with `gh workflow run hubspot-live.yaml --ref <branch>`).
+        run: |
+          if [ ! -f hack/hubspot-live/main.go ]; then
+            echo "::error::hack/hubspot-live is not on this branch (${GITHUB_REF_NAME}): start the workflow on the branch that has it, with --ref"
+            exit 1
+          fi
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+      - name: the program's own tests (no network, no token)
+        run: go test -count=1 ./hack/hubspot-live/
+      - name: run against the test account
+        # The token is read from the repository secret into the program's environment only: it is not an argument, not
+        # echoed, and the program never prints it.
+        env:
+          # the set-up key: properties, forms, contacts, subscriptions; only prepares and tidies up
+          HUBSPOT_TEST_TOKEN: ${{ secrets.HUBSPOT_TEST_TOKEN }}
+          # the product key: exactly the rights the documentation demands; the controller's provider code runs with it
+          HUBSPOT_TEST_TOKEN_PRODUCT: ${{ secrets.HUBSPOT_TEST_TOKEN_PRODUCT }}
+          # optional repository variables
+          HUBSPOT_EXPECT_PORTAL_ID: ${{ vars.HUBSPOT_TEST_PORTAL_ID }}
+          HUBSPOT_SUBSCRIPTION_TYPE_ID: ${{ vars.HUBSPOT_TEST_SUBSCRIPTION_TYPE_ID }}
+          HUBSPOT_TEST_DOMAIN: ${{ vars.HUBSPOT_TEST_DOMAIN }}
+        run: go run ./hack/hubspot-live
