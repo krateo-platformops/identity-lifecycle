@@ -441,6 +441,10 @@ accessRequest:
       # The Forms API host of the HubSpot account's data region (https://...). Required with provider hubspot:
       # the chart carries no default, as the host depends on where the account is hosted.
       formsUrl: ""
+      # Retired: the form submission carries no page context any more. Empty is accepted and ignored; a set value is refused by the
+      # render (HubSpot creates no contact for a submission with a page address).
+      pageUri: ""
+      pageName: ""
       apiUrl: https://api.hubapi.com
       processingConsentText: ""
       # With a first tick of kind "notice" the newsletter tick is not in the form: a step after the copy reads the status of this

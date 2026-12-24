@@ -828,6 +828,14 @@
                   "pattern": "^(https://.*)?$",
                   "maxLength": 2048
                 },
+                "pageUri": {
+                  "type": "string",
+                  "maxLength": 2048
+                },
+                "pageName": {
+                  "type": "string",
+                  "maxLength": 256
+                },
                 "apiUrl": {
                   "type": "string",
                   "pattern": "^https://",
