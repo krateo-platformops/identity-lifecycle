@@ -2,6 +2,7 @@
 
 ## Next release
 
+- Built with Go 1.26.12 and golang.org/x/net v0.64.0.
 - CI: a manual workflow `hubspot-live` (workflow_dispatch only, needs the typed confirmation `test-account`) that runs a check program against a HubSpot developer test account with two keys held as repository secrets. It only exists on the default branch so that GitHub offers it; the program is on the branch it is started on, and on a branch without it the workflow fails at its first step. It never runs on a push, a pull request, a tag or a schedule.
 - UserLifecycle: one person can have two usernames, the identity provider's and the platform's (authn makes `alicesmith` of
   `Alice.Smith`, and gives a name only to the first of two people it would fit). `spec.username` is the provider's. Where access
