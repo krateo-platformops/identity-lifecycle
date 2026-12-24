@@ -133,7 +133,21 @@ for r in descriptions alerts segmenteds; do
   esac
 done
 CRD_BEFORE="$W/crds-before.json"; crd_shapes > "$CRD_BEFORE"
-CRDS_BEFORE=7; from_ge 0.21.0 && CRDS_BEFORE=8   # 0.21.0 brought the eighth, AccountInvitation
+# The CRDs of this tree and the FIRST release that has each (one line each; a new CRD is one more line, nothing else changes). What a start version
+# must hold before the upgrade, and what the upgrade must add, follow from it: no per-version count or name below. 0.0.0: there since before the
+# oldest start version. The last control of U4 requires this table to name exactly the CRDs the upgraded cluster serves.
+CRD_FIRST_VERSION='
+accessrequestconfirmations 0.0.0
+accessrequests 0.0.0
+accessrequestsubmissions 0.0.0
+agentclientrequests 0.0.0
+agentregistrationcleanups 0.0.0
+groupmemberships 0.0.0
+userlifecycles 0.0.0
+accountinvitations 0.21.0
+'
+crds_since() { while read -r n v; do [ -n "$n" ] && if [ "$1" = has ]; then vge "$UPGRADE_FROM" "$v" && echo "$n.identity.krateo.io"; else vge "$UPGRADE_FROM" "$v" || echo "$n.identity.krateo.io"; fi; done <<<"$CRD_FIRST_VERSION"; }
+CRDS_BEFORE=$(crds_since has | wc -l | tr -d ' ')
 uexpect "$(jq -s 'length' "$CRD_BEFORE")" $CRDS_BEFORE "the CRD shapes are recorded: $CRDS_BEFORE identity.krateo.io CRDs before the upgrade"
 M_CONF_PEND=$(confmails $E_PEND); M_ALL_PEND=$(mails $E_PEND)
 echo "      mail to the Pending fixture's address before the upgrade: $M_CONF_PEND confirmation, $M_ALL_PEND in all"
@@ -395,8 +409,8 @@ uexpect "$(kcusers upgappr)/$(kcuser upgappr)" "1/$UID_KC" "the Approved request
 CRD_AFTER="$W/crds-after.json"; crd_shapes > "$CRD_AFTER"
 # A kind this tree adds is NAMED here, the same way as the additions to a kind below: it must be the only new one, and no
 # CRD may be gone. Those of before are then compared one by one.
-NEW_CRDS='["accountinvitations.identity.krateo.io"]'
-from_ge 0.21.0 && NEW_CRDS='[]'   # 0.21.0 brought it
+NEW_CRDS=$(crds_since new | jq -R . | jq -sc 'sort')   # the CRDs of the table whose first release is after the start version
+uexpect "$({ crds_since has; crds_since new; } | sort)" "$(jq -r '.name' "$CRD_AFTER" | sort)" "control: the table of CRDs names exactly the CRDs the upgraded cluster serves (a CRD without a line turns this red)"
 uexpect "$(jq -nc --slurpfile b "$CRD_BEFORE" --slurpfile a "$CRD_AFTER" '[$a[].name] - [$b[].name]')" "$NEW_CRDS" "the upgrade adds exactly the named CRDs"
 uexpect "$(jq -nc --slurpfile b "$CRD_BEFORE" --slurpfile a "$CRD_AFTER" '[$b[].name] - [$a[].name]')" "[]" "no CRD is gone after the upgrade"
 # The intended changes of this tree's CRDs since the release under upgrade are additive, and each is NAMED below with its
