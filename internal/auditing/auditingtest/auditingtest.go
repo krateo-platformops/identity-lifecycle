@@ -356,7 +356,7 @@ func writeJSON(t testing.TB, path string, req *collogspb.ExportLogsServiceReques
 func run(t testing.TB, gobin string, writer audit.Writer, path string) (string, int) {
 	t.Helper()
 	var buf bytes.Buffer
-	cmd := exec.Command(gobin, "tool", "auditschema", "check", "-writer", string(writer), path)
+	cmd := exec.Command(gobin, "tool", "auditschema", "check", "-writer", string(writer), path) // #nosec G204 -- test helper: gobin is exec.LookPath("go"), writer is a constant of the audit library chosen by the test, path is a file in t.TempDir(); no input from outside the test
 	cmd.Stdout, cmd.Stderr = &buf, &buf
 	err := cmd.Run()
 	if ee, ok := err.(*exec.ExitError); ok {
