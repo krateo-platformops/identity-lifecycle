@@ -462,7 +462,14 @@ expect "$(gr sara-gialli status)" "False" "it is False (inside the ten minutes a
 waitFor 330 sh -c '[ "$(kubectl get userlifecycle sara-gialli -o jsonpath="{.status.conditions[?(@.type==\"GrantsRemoved\")].reason}")" = Limited ]' && pass "after the ten minutes it says Limited" || fail "sara after the window: $(gr sara-gialli status)/$(gr sara-gialli reason)"
 expect "$(gr sara-gialli status)" "False" "and it is still False"
 expect "$(marked saragialli)" "0" "no namespace was marked"
-expect "$(kubectl -n krateo-system logs deploy/identity-lifecycle-controller 2>&1 | grep 'grants not removed' | grep -c 'limitedByConfig')" "$(kubectl -n krateo-system logs deploy/identity-lifecycle-controller 2>&1 | grep 'grants not removed' | grep -c 'Limited')" "every 'grants not removed' line with the reason Limited says limitedByConfig"
+# Limited says limitedByConfig, so that an alert can leave out what the settings chose. The one exception: grants that came back after they were deleted. The
+# person has access then, and the alert must see the line. Sara is that case (the mark is off and the stand-in makes the bindings again), everybody else is not.
+SARA_UID="$(kubectl get userlifecycle sara-gialli -o jsonpath='{.metadata.uid}')"
+kubectl -n krateo-system logs deploy/identity-lifecycle-controller --tail=-1 2>/dev/null | grep 'grants not removed' | grep '"reason":"Limited"' > "$W/limited.txt" || true
+[ -n "$SARA_UID" ] && pass "sara's object has a uid" || fail "sara's object has no uid"
+expect "$([ "$(grep -vc "$SARA_UID" "$W/limited.txt")" -gt 0 ] && echo some)" "some" "there are Limited lines of people whose grants stayed away"
+expect "$(grep -v "$SARA_UID" "$W/limited.txt" | grep -vc 'limitedByConfig')" "0" "each of those lines says limitedByConfig"
+expect "$([ "$(grep "$SARA_UID" "$W/limited.txt" | grep -vc 'limitedByConfig')" -gt 0 ] && echo some)" "some" "a Limited line of the person whose grants came back does not say it: the alert sees the line"
 
 if CTRL_LOGS="$(kubectl -n krateo-system logs deploy/identity-lifecycle-controller --all-containers --tail=-1 2>&1)" && [ -n "$CTRL_LOGS" ]; then
   expect "$(printf '%s\n' "$CTRL_LOGS" | grep -ci forbidden)" "0" "no Forbidden in the controller logs"
