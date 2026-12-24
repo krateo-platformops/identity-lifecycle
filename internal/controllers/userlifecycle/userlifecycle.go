@@ -993,8 +993,21 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 	}
 
 	// The time of the deletion is committed before the first one is sent: a pass that dies in between only makes the second look wait.
-	if e.endOn() && found.toDelete() > 0 {
+	// When every grant to delete was refused the last time, nothing is written before the try (a refusal that repeats changes nothing);
+	// the time is then committed right after the first deletion that works, before the next one is sent.
+	committed := false
+	commit := func() error {
+		if committed || !e.endOn() {
+			return nil
+		}
 		if err := e.commitLastDeletion(ctx, cr); err != nil {
+			return err
+		}
+		committed = true
+		return nil
+	}
+	if found.toDelete() > 0 && !e.onlyRefused(cr, found) {
+		if err := commit(); err != nil {
 			return err
 		}
 	}
@@ -1024,11 +1037,13 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 		}
 		e.emitDelete(ctx, cr, auditActionRevokeBinding, ref, err)
 		if err != nil {
-			errs = append(errs, e.notDeleted(cr, "RoleBinding", rb.Namespace, rb.Name, string(rb.UID),
-				fmt.Errorf("cannot delete rolebinding %s/%s: %w", rb.Namespace, rb.Name, err)))
+			errs = append(errs, e.notDeleted(cr, "RoleBinding", rb.Namespace, rb.Name, string(rb.UID), err))
 			continue
 		}
 		revoked++
+		if err := commit(); err != nil {
+			return err
+		}
 		e.log.Info("Revoked grant", "kind", "RoleBinding", "namespace", rb.Namespace, "name", rb.Name)
 		e.rec.Event(cr, plumbingevent.Normal(reasonGrantRevoked, actionRevokeGrant,
 			fmt.Sprintf("deleted RoleBinding %s/%s bound to user %q", rb.Namespace, rb.Name, username)))
@@ -1049,11 +1064,13 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 		}
 		e.emitDelete(ctx, cr, auditActionRevokeBinding, ref, err)
 		if err != nil {
-			errs = append(errs, e.notDeleted(cr, "ClusterRoleBinding", "", crb.Name, string(crb.UID),
-				fmt.Errorf("cannot delete clusterrolebinding %s: %w", crb.Name, err)))
+			errs = append(errs, e.notDeleted(cr, "ClusterRoleBinding", "", crb.Name, string(crb.UID), err))
 			continue
 		}
 		revoked++
+		if err := commit(); err != nil {
+			return err
+		}
 		e.log.Info("Revoked grant", "kind", "ClusterRoleBinding", "name", crb.Name)
 		e.rec.Event(cr, plumbingevent.Normal(reasonGrantRevoked, actionRevokeGrant,
 			fmt.Sprintf("deleted ClusterRoleBinding %s bound to user %q", crb.Name, username)))
@@ -1080,11 +1097,13 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 		}
 		e.emitDelete(ctx, cr, auditActionRevokeIdentity, ref, err)
 		if err != nil {
-			errs = append(errs, e.notDeleted(cr, item.kind, item.namespace, item.name, item.uid,
-				fmt.Errorf("cannot delete identity resource %s %s/%s: %w", item.gvr.String(), item.namespace, item.name, err)))
+			errs = append(errs, e.notDeleted(cr, item.kind, item.namespace, item.name, item.uid, err))
 			continue
 		}
 		revoked++
+		if err := commit(); err != nil {
+			return err
+		}
 		e.log.Info("De-provisioned identity", "gvr", item.gvr.String(), "namespace", item.namespace, "name", item.name)
 		e.rec.Event(cr, plumbingevent.Normal(reasonIdentityDeprovisioned, actionRevokeGrant,
 			fmt.Sprintf("deleted identity resource %s %s/%s of user %q; the owning adapter de-provisions the native identity",
@@ -1118,12 +1137,63 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 	return collect(errs)
 }
 
-// notDeleted notes that the deletion of a grant failed (it is not a come back when it is still there), gives the failure its own log line,
-// and returns the error for the pass.
+// notDeleted notes that the deletion of a grant failed (it is not a come back when it is still there), gives the failure its own log line
+// with the full answer, and returns the error for the pass. The error says the kind, the name and the API's reason only: the text of
+// the server stays in the log, so that a refusal that repeats says the same every time.
 func (e *external) notDeleted(cr *userlifecyclev1alpha1.UserLifecycle, kind, namespace, name, uid string, err error) error {
 	e.back.refuse(cr.UID, uid)
 	e.log.Info("Cannot delete grant", "kind", kind, "namespace", namespace, "name", name, "error", err.Error())
-	return err
+	what := name
+	if namespace != "" {
+		what = namespace + "/" + name
+	}
+	return &grantNotDeleted{what: fmt.Sprintf("cannot delete %s %s", kind, what), err: err}
+}
+
+// grantNotDeleted is the refusal of the deletion of one grant, in fixed words; the answer of the server is wrapped, not printed.
+type grantNotDeleted struct {
+	what string
+	err  error
+}
+
+func (g *grantNotDeleted) Error() string {
+	reason := string(apierrors.ReasonForError(g.err))
+	if reason == "" {
+		reason = "failed"
+	}
+	return g.what + ": " + reason
+}
+
+func (g *grantNotDeleted) Unwrap() error { return g.err }
+
+// onlyRefused says whether every grant that is to be deleted is one whose deletion was refused at an earlier pass.
+func (e *external) onlyRefused(cr *userlifecyclev1alpha1.UserLifecycle, g grants) bool {
+	n := 0
+	for i := range g.roleBindings {
+		if g.roleBindings[i].DeletionTimestamp != nil {
+			continue
+		}
+		if n++; !e.back.wasRefused(cr.UID, string(g.roleBindings[i].UID)) {
+			return false
+		}
+	}
+	for i := range g.clusterRoleBindings {
+		if g.clusterRoleBindings[i].DeletionTimestamp != nil {
+			continue
+		}
+		if n++; !e.back.wasRefused(cr.UID, string(g.clusterRoleBindings[i].UID)) {
+			return false
+		}
+	}
+	for _, item := range g.identities {
+		if item.terminating {
+			continue
+		}
+		if n++; !e.back.wasRefused(cr.UID, item.uid) {
+			return false
+		}
+	}
+	return n > 0
 }
 
 // reactivate enables the account this UserLifecycle disabled (status.accountDisabledAt),

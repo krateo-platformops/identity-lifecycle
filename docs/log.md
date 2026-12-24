@@ -6,7 +6,7 @@
   `spec.expectedUserId`, and `status.userId` as an observation), not only by the label; another account's objects are never
   deleted, also with a matching label. New condition reason `MembershipUndecided`, new GroupMembership `status.userIdObservedAt`.
   `MembershipUndecided` is said after grants that came back (which name the undecided memberships as well). An identity resource whose deletion is in progress is not deleted
-  again and no longer writes a record at every pass; the time of the last deletion is written only when something is deleted.
+  again and no longer writes a record at every pass; the time of the last deletion is written only when something is deleted, and a deletion that is refused again does not change the status.
   A refusal that is tried again and does not change (same object, same status and reason) is recorded once in the audit trail, not on every try.
 - GroupMembership: memberships can be bound to an account id (`spec.accountId`, instead of `username`). The person is found by
   the id, also after a rename. Exactly one of the two; passed on to the KeycloakUserGroupMembership, and a provider whose CRD

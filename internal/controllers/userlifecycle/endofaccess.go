@@ -789,7 +789,6 @@ func (e *external) observeEnd(ctx context.Context, cr *userlifecyclev1alpha1.Use
 
 	rest, shared := e.splitShared(found, names.search)
 	deletable := refsOf(rest)
-	wasWorking := prev.Status == metav1.ConditionFalse && prev.Reason == userlifecyclev1alpha1.ReasonWorking
 	// Came back: a binding made after the last deletion we recorded (status.lastGrantDeletedAt). One that is simply still there, because the
 	// disabling or the sign-out has not worked yet, or because its deletion was refused, has not come back.
 	came := cameBack(cr.Status.LastGrantDeletedAt, deletable, func(g string) bool { return e.back.wasRefused(cr.UID, g) })
@@ -810,10 +809,16 @@ func (e *external) observeEnd(ctx context.Context, cr *userlifecyclev1alpha1.Use
 	}
 	e.back.keepFailed(cr.UID, []string{auditActionRevokeBinding, auditActionRevokeIdentity}, thereNow)
 
-	// The second look: not before the look time after the last change. After a restart nothing is remembered; a condition that was
-	// Working then says there was a change, and the time is taken from now.
+	// The second look: not before the look time after the last change. After a restart nothing is remembered, and a stored time may be
+	// older than a deletion whose time was not written yet (a refused deletion that works now is committed only after it is made): a
+	// condition that is False, whatever its reason, then says the end was not finished, so there may have been a change, and the time
+	// is taken from now. An empty condition (the first pass) and a True one do not wait longer.
 	pending := false
 	last, ok := e.deletions.last(cr.UID)
+	if !ok && prev.Status == metav1.ConditionFalse {
+		e.deletions.note(cr.UID, now)
+		last, ok = now, true
+	}
 	for _, at := range []*metav1.Time{cr.Status.LastGrantDeletedAt, cr.Status.LastMarkSetAt} {
 		if at != nil && at.Time.After(last) {
 			last, ok = at.Time, true // committed before the deletion or the mark: also after a restart
@@ -821,9 +826,6 @@ func (e *external) observeEnd(ctx context.Context, cr *userlifecyclev1alpha1.Use
 	}
 	if ok {
 		pending = now.Sub(last) < e.secondLook()
-	} else if wasWorking {
-		e.deletions.note(cr.UID, now)
-		pending = true
 	}
 
 	v := decide(endState{names: names, username: cr.Spec.Username, hasIdP: cr.Spec.IdentityProvider != nil, enabled: !disabled, signedOut: cr.Status.SessionsLoggedOutAt != nil, markOn: e.markOn(), everyWhere: e.searchEverywhere(),

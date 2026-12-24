@@ -25,11 +25,11 @@ At every pass over a Deactivated person, also after `GrantsRemoved` is `True`:
    that carry the user label, and the identity resources named in `spec.identityResources`). Never by group.
    A deletion, a mark or a revocation that is refused and tried again at the next pass is recorded in the audit trail once, as long as the refusal does not change (same object, same
    status and reason): a success, the object being gone, or another kind of refusal records the next one. The log of the controller has a line for every try. (Kept in memory: after a restart one record is written again.)
-4. **Look again** at least ten seconds after the last deletion or mark. The policies that make bindings may bring one back within seconds
+4. **Look again** at least ten seconds after the last deletion or mark (and after a restart, when the end was not finished, ten seconds from the first pass). The policies that make bindings may bring one back within seconds
    when they do not know the mark. A binding that is there again is deleted once more, the trigger annotation of the namespace is changed
    (`accessMark.triggerAnnotation`, the current time) so that the policies look at the namespace again, and after five passes in a row
    with a binding that came back a `Warning` event (`GrantsCameBack`) names them. The count is kept in the process: a restart starts it
-   over.
+   over. A deletion that is refused again does not change the status.
 
 The usernames are the ones the controller found with authn for exactly this account (`status.platformUsernames`, condition
 `NamesChecked`), and `spec.username` when nobody signed in with it; a name that cannot be told to be the person's is not marked and not
