@@ -45,7 +45,7 @@ func run() int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	ctx, cancel := context.WithTimeout(ctx, 45*time.Minute)
+	ctx, cancel := context.WithTimeout(ctx, 90*time.Minute)
 	defer cancel()
 
 	admin := newAPI(apiBase, token)
@@ -106,7 +106,8 @@ func run() int {
 			defer ccancel()
 			s.cleanup(cctx)
 		}()
-		s.sweepLeftovers(ctx) // what an earlier run that was killed left behind
+		s.legalBasisDefinition(ctx) // first of all, before any contact is made
+		s.sweepLeftovers(ctx)       // what an earlier run that was killed left behind
 		if err := s.setup(ctx); err != nil {
 			s.rep.fail("setup", "set-up", err.Error())
 			code = 1
@@ -127,6 +128,8 @@ func run() int {
 			s.rep.fail("program", "subscriber check", "the controller's check did not report a subscribed contact as subscribed: the removal scenarios are skipped")
 		}
 		s.scenarioLegalMatrix(ctx)
+		s.scenarioNotice(ctx)
+		s.scenarioBasisKept(ctx)
 		s.scenarioRights(ctx)
 	}()
 	s.reportOut()
