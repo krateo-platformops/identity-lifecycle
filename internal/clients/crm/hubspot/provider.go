@@ -207,7 +207,9 @@ func (p *Provider) Cleanup(ctx context.Context, r crm.Request, o crm.Origin) (st
 	// BEFORE the copy. A permanent removal needs that answer to be "absent"; an archive also accepts a copy that was sent before the
 	// answer was stored (no answer).
 	proven := o.ContactBeforeCopy == crm.ContactAbsent || (!erase && o.ContactBeforeCopy == "")
-	byUs := mode != RemovalKeep && proven && o.Portal && o.CopiedAt != nil && !ct.CreatedAt.IsZero() && !ct.CreatedAt.Before(*o.CopiedAt)
+	// The date rule compares to the whole second: the controller stores the time in seconds, and HubSpot's createdate is the submission's own
+	// time in milliseconds, so a copy time with a finer part would put the contact a fraction of a second "before" the copy.
+	byUs := mode != RemovalKeep && proven && o.Portal && o.CopiedAt != nil && !ct.CreatedAt.IsZero() && !ct.CreatedAt.Before(o.CopiedAt.Truncate(time.Second))
 	subscribed := false
 	if byUs {
 		if id := p.cfg.NewsletterSubscriptionTypeID; id != 0 {

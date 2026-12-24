@@ -177,9 +177,14 @@ func (s *suite) copyRequest(ctx context.Context, p crm.Provider, email, label st
 			s.before[email] = crm.ContactPresent
 		}
 	}
-	at := time.Now()
+	raw := time.Now() // taken before the call, as the controller takes its own
+	if s.rawCopyAt == nil {
+		s.rawCopyAt = map[string]time.Time{}
+	}
+	s.rawCopyAt[email] = raw
 	_, err = p.CopyRequest(ctx, r)
-	return at, err
+	// What the controller stores is whole seconds (a metav1.Time): that is what the cleanup is handed.
+	return raw.Truncate(time.Second), err
 }
 
 // cleanupOf runs the controller's cleanup for a rejected request; cleanupAs for the given decision.

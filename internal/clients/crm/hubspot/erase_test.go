@@ -408,3 +408,31 @@ func TestSubscribedSeveralEntries(t *testing.T) {
 		})
 	}
 }
+
+// HubSpot's createdate is the submission's own time in milliseconds; the copy time the controller stores is in whole seconds. A copy time with
+// a finer part must not put the contact "before" the copy; a contact a second or more before still is not ours, and a contact that was
+// there before the copy is never ours, whatever its date says.
+func TestTheDateRuleComparesToTheWholeSecond(t *testing.T) {
+	copied := time.Date(2026, 12, 1, 10, 0, 0, 123456789, time.UTC)
+	for _, c := range []struct {
+		name    string
+		created time.Time
+		before  string
+		want    string
+	}{
+		{"created at the copy time cut to milliseconds", copied.Truncate(time.Millisecond), crm.ContactAbsent, crm.ResultArchived},
+		{"created at the whole second of the copy", copied.Truncate(time.Second), crm.ContactAbsent, crm.ResultArchived},
+		{"created a second before the whole second", copied.Truncate(time.Second).Add(-time.Second), crm.ContactAbsent, crm.ResultCleared},
+		{"created an hour before", copied.Add(-time.Hour), crm.ContactAbsent, crm.ResultCleared},
+		{"there before the copy, whatever the date says", copied.Add(time.Second), crm.ContactPresent, crm.ResultCleared},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := &fake{contact: &Contact{ID: "42", CreatedAt: c.created}}
+			p := NewProviderOn(f, Config{AfterRejection: RemovalArchive, AfterApproval: RemovalArchive}, tokenFile(t, "tok"))
+			o := crm.Origin{Decision: crm.DecisionRejected, ContactBeforeCopy: c.before, Portal: true, CopiedAt: &copied}
+			if got, err := p.Cleanup(context.Background(), crm.Request{Email: "a@example.invalid"}, o); err != nil || got != c.want {
+				t.Fatalf("%q %v", got, err)
+			}
+		})
+	}
+}

@@ -74,7 +74,8 @@ type suite struct {
 	before                          map[string]string // the answer to "did HubSpot hold the address before the copy", per address
 	existA, existE                  string
 	erasedEmail, erasedID           string
-	legalOptions                    []string // the option values of the contact property hs_legal_basis, read first
+	rawCopyAt                       map[string]time.Time // the copy's time before the call, with its fractions, by address
+	legalOptions                    []string             // the option values of the contact property hs_legal_basis, read first
 	legalReadOnly, legalKnown       bool
 	noticeWait                      time.Duration   // how long a notice cell waits for HubSpot's traces, measured by the controls
 	apiOK                           map[string]bool // subscription APIs that answered 200 at least once (in a control)
@@ -373,7 +374,7 @@ func (s *suite) created(ctx context.Context, sec, name string, p crm.Provider, l
 		s.rep.fail(sec, name+": copy", "the form submission was accepted but no contact appeared within 120 s")
 		return email, nil, at, false
 	}
-	s.rep.info(sec, name+": copy", fmt.Sprintf("accepted; the contact appeared, createdate minus the controller's copy time: %s (the cleanup judges 'created by this request' by this)", ct.CreatedAt.Sub(at).Round(time.Millisecond)))
+	s.rep.info(sec, name+": copy", fmt.Sprintf("accepted; the contact appeared, createdate minus the copy time taken before the call: %s, minus the same cut to the second as the controller stores it (what the cleanup is handed): %s", ct.CreatedAt.Sub(s.rawCopyAt[email]).Round(time.Millisecond), ct.CreatedAt.Sub(at).Round(time.Millisecond)))
 	return email, ct, at, true
 }
 
