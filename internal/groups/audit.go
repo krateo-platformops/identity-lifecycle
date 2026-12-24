@@ -92,7 +92,7 @@ func reasonOf(r *Refusal) string {
 		return ReasonGroupDeclared
 	case CodeInUse:
 		return ReasonGroupInUse
-	case CodePeopleChanged:
+	case CodePeopleChanged, CodeMembership:
 		return ReasonGroupChanged
 	case CodeTooManyPeople:
 		return ReasonGroupTooLarge
