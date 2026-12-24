@@ -325,7 +325,7 @@ type external struct {
 	ul        *option.UserLifecycleOptions // the end of access (nil: all of it off)
 	deletions *deletionClock               // when this person's grants or namespaces were last changed (nil: not remembered)
 	back      *passCounter                 // passes in a row with a binding that came back (nil: not counted)
-	sessErr   passErrors                   // the failed read of the sessions of a person, from Observe to the end of the Update of the same reconcile
+	sessErr   error                        // this pass: the open sessions could not be read (set by Observe, returned at the end of Update)
 	plainLog  logging.Logger               // the controller's log without this object's name and username: the line the alert reads
 	cameBack  bool                         // this pass found a binding that was deleted before (set by Observe, read by Update)
 	endNotes  string                       // this pass: what Observe said about the person's namespaces (owner unknown, none found), kept by Update's text
@@ -647,11 +647,10 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 	// Only the sessions could not be read: the pass goes on (grants are searched and deleted as usual, the recorded sign-out stays as it
 	// is), GrantsRemoved cannot be True, and the pass ends with the error, so that it is repeated with a back-off.
 	sessionsUnread := wantSessions && state.SessionsErr != nil
+	e.sessErr = nil
 	if sessionsUnread {
 		e.log.Info("Cannot read the open sessions of the account", "error", state.SessionsErr.Error())
-		e.sessErr.set(cr.UID, &sessionsUnreadError{err: state.SessionsErr})
-	} else {
-		e.sessErr.take(cr.UID)
+		e.sessErr = &sessionsUnreadError{err: state.SessionsErr}
 	}
 	if wantSessions && disabled && !sessionsUnread && state.Sessions > 0 {
 		cr.Status.SessionsLoggedOutAt = nil
@@ -862,7 +861,6 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 	defer end()
 
 	username := cr.Spec.Username
-	sessErr := e.sessErr.take(cr.UID) // returned at the end of the pass, whatever the pass did
 
 	// Whose account the username is, is looked up again before anything is written: the last observation may be a poll old.
 	names := e.platformNames(withoutLimit(ctx), cr)
@@ -1154,8 +1152,8 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 			errs = append(errs, err)
 		}
 	}
-	if sessErr != nil {
-		errs = append(errs, sessErr)
+	if e.sessErr != nil {
+		errs = append(errs, e.sessErr) // the pass did its work; it is repeated with a back-off
 	}
 	return collect(errs)
 }
@@ -1635,27 +1633,3 @@ func (s *sessionsUnreadError) Error() string {
 }
 
 func (s *sessionsUnreadError) Unwrap() error { return s.err }
-
-// passErrors carries an error from Observe to the end of the Update of the same reconcile, per person. The zero value is ready.
-type passErrors struct {
-	mu sync.Mutex
-	m  map[types.UID]error
-}
-
-func (p *passErrors) set(uid types.UID, err error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.m == nil {
-		p.m = map[types.UID]error{}
-	}
-	p.m[uid] = err
-}
-
-// take returns the error of the person and forgets it.
-func (p *passErrors) take(uid types.UID) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	err := p.m[uid]
-	delete(p.m, uid)
-	return err
-}
