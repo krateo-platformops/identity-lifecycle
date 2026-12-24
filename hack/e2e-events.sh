@@ -329,6 +329,83 @@ else
 fi
 [ "$(cm_t)" -ge "$T1" ] && pass "reinstall: the position did not go back" || fail "reinstall: the position went back"
 
+step "8d. SWITCH OFF by helm upgrade, sign-ins while it is off, ON again; then the published chart without the key, and forward again"
+OLD_CHART_REF="${OLD_CHART_REF:-oci://ghcr.io/krateo-platformops/charts/identity-lifecycle}"
+evobjs() { # the objects the reader's part of the chart makes, by kind and name (the label of the part)
+  kubectl -n $NS get deploy,svc,sa,role,rolebinding,cm,lease -l app.kubernetes.io/component=events -o json 2>/dev/null | jq -r '.items[] | "\(.kind)/\(.metadata.name)"' | sort | tr '\n' ' '
+}
+ctrl_state() { # the main controller: its pods (name, uid, restarts), the Deployment's generation and a hash of its pod template
+  local sel; sel=$(kubectl -n $NS get deploy identity-lifecycle-controller -o json 2>/dev/null | jq -r '.spec.selector.matchLabels | to_entries | map("\(.key)=\(.value)") | join(",")')
+  [ -n "$sel" ] || { echo "none"; return; }
+  echo "$(kubectl -n $NS get pods -l "$sel" -o json | jq -c '[.items[] | {n: .metadata.name, u: .metadata.uid, r: ([.status.containerStatuses[]?.restartCount] | add)}]') gen=$(kubectl -n $NS get deploy identity-lifecycle-controller -o jsonpath='{.metadata.generation}') tpl=$(kubectl -n $NS get deploy identity-lifecycle-controller -o json | jq -S -c .spec.template | shasum -a 256 | cut -c1-12)"
+}
+pos_data() { kubectl -n $NS get cm il-events-position -o json 2>/dev/null | jq -S -c .data; }
+# values without the key: this file up to the eventsReader block (it is the last block of values.yaml)
+awk '/^eventsReader:/{exit} {print}' "$W/values.yaml" > "$W/values-nokey.yaml"
+grep -q '^eventsReader' "$W/values-nokey.yaml" && fail "the values without the key still hold it"
+sed 's/enabled: true/enabled: false/' <(awk '/^eventsReader:/{f=1} f{print}' "$W/values.yaml") > "$W/values-off-block.yaml"
+{ cat "$W/values-nokey.yaml"; cat "$W/values-off-block.yaml"; } > "$W/values-off.yaml"
+expect "$(grep -c 'enabled: false' "$W/values-off.yaml")" "1" "the values for the switch-off hold exactly one 'enabled: false' (the reader's)"
+# quiet first: the position must be still before it is compared
+read -r K R <<<"$(settle 90)"; sleep 12
+P0=$(pos_data); C0=$(ctrl_state); OBJ0=$(evobjs); REC0=$(rec_distinct); K0=$(kc_n)
+[ "$C0" != "none" ] && pass "the main controller runs ($C0)" || fail "no main controller Deployment to compare: the 'no restart' row proves nothing"
+echo "INFO  objects of the reader's part before the switch-off: $OBJ0"
+echo "INFO  records before: $REC0, events in Keycloak: $K0"
+helm upgrade il "$W/chart" -n $NS -f "$W/values-off.yaml" --wait --timeout 5m > "$W/il-off.log" 2>&1 && pass "helm upgrade with eventsReader.enabled=false" || { fail "helm upgrade (off): $(tail -5 "$W/il-off.log")"; diagnose; }
+sleep 5
+for o in deploy/identity-lifecycle-events svc/identity-lifecycle-events-metrics sa/identity-lifecycle-events role/identity-lifecycle-events rolebinding/identity-lifecycle-events; do
+  [ -z "$(kubectl -n $NS get "$o" --ignore-not-found -o name 2>/dev/null)" ] && pass "switched off: $o is gone" || fail "switched off: $o is still there"
+done
+[ -n "$(kubectl -n $NS get pods -l app.kubernetes.io/component=events -o name 2>/dev/null)" ] && fail "a pod of the reader is still there" || pass "switched off: no pod of the reader"
+expect "$(kubectl -n $NS get cm il-events-position --ignore-not-found -o name)" "configmap/il-events-position" "switched off: the position ConfigMap stays"
+expect "$(kubectl -n $NS get lease il-events-lease --ignore-not-found -o name)" "lease.coordination.k8s.io/il-events-lease" "switched off: the Lease stays"
+expect "$(pos_data)" "$P0" "switched off: the position's data is byte for byte the same as before"
+expect "$(ctrl_state)" "$C0" "the main controller was not restarted (same pods, uids, restart counts, Deployment generation and pod template: the upgrade changed nothing in its pod template, which holds only controller.*, image and extraEnv)"
+OBJ1=$(evobjs); echo "INFO  objects of the reader's part after the switch-off: $OBJ1"
+expect "$OBJ1" "configmap/il-events-position lease.coordination.k8s.io/il-events-lease " "switched off: of the reader's part exactly the ConfigMap and the Lease are left"
+# While it is off: a sign-in and a wrong password. Keycloak stores them; nothing is written.
+signin ada app-a; signin ada app-a "$WRONGPW"; sleep 20
+K1=$(kc_n)
+expect "$((K1 - K0))" "2" "while it is off Keycloak stored the two new events (the check sees what the reader does not read)"
+expect "$(rec_distinct)" "$REC0" "while it is off nothing is written (records still $REC0)"
+[ "$REC0" -gt 0 ] && pass "control: the same check finds the $REC0 records of before" || fail "control: the check found no records of before, so 'nothing is written' proves nothing"
+# On again
+helm upgrade il "$W/chart" -n $NS -f "$W/values.yaml" --wait --timeout 5m > "$W/il-on.log" 2>&1 && pass "helm upgrade with eventsReader.enabled=true again" || { fail "helm upgrade (on): $(tail -5 "$W/il-on.log")"; diagnose; }
+kubectl -n $NS rollout status deploy/identity-lifecycle-events --timeout=180s >/dev/null && pass "the reader is back and Ready" || { fail "the reader did not come back"; diagnose; }
+read -r K R <<<"$(settle 120)"
+expect "$R" "$K" "switched on again: distinct ids in the records ($R) equal Keycloak's ($K)"
+expect "$(missing)" "0" "switched on again: nothing missing (the two events of the time it was off are written)"
+expect "$(dups)" "0" "switched on again: no id twice (nothing from before is written a second time)"
+RLOG=$(kubectl -n $NS logs deploy/identity-lifecycle-events 2>&1)
+if grep -q "Starting the identity provider events reader" <<<"$RLOG"; then
+  expect "$(grep -c 'backfill from' <<<"$RLOG")" "0" "switched on again: no backfill (it went on at its position)"
+else fail "switched on again: the reader's log has no start line, so 'no backfill' proves nothing"; fi
+# The published chart, which has no eventsReader key at all: the key is out of the values.
+rm -rf "$W/old" && mkdir -p "$W/old" && helm pull "$OLD_CHART_REF" ${OLD_CHART_VERSION:+--version "$OLD_CHART_VERSION"} -d "$W/old" > "$W/old.log" 2>&1 && pass "the last published chart is pulled ($(ls "$W/old" | head -1))" || { fail "the published chart could not be pulled: $(tail -3 "$W/old.log")"; }
+OLDTGZ=$(ls "$W"/old/*.tgz 2>/dev/null | head -1)
+if [ -n "$OLDTGZ" ]; then
+  helm show values "$OLDTGZ" | grep -q '^eventsReader' && fail "control: the published chart already has an eventsReader key, so it is not 'the version without the key'" || pass "control: the published chart has no eventsReader key"
+  batch 2
+  P2=$(pos_data)
+  helm upgrade il "$OLDTGZ" -n $NS -f "$W/values-nokey.yaml" --wait --timeout 5m > "$W/il-old.log" 2>&1 && pass "helm upgrade to the published chart, key out of the values: succeeds" || { fail "helm upgrade to the published chart: $(tail -5 "$W/il-old.log")"; }
+  sleep 5
+  OBJ2=$(evobjs); echo "INFO  objects of the reader's part under the published chart: $OBJ2"
+  expect "$OBJ2" "configmap/il-events-position lease.coordination.k8s.io/il-events-lease " "under the published chart: of the reader's part exactly the ConfigMap and the Lease are left"
+  expect "$(pos_data)" "$P2" "under the published chart: the position's data is untouched"
+  # forward again: the kept objects have no release owner now (a finding if helm refuses them)
+  helm upgrade il "$W/chart" -n $NS -f "$W/values.yaml" --wait --timeout 5m > "$W/il-fwd.log" 2>&1 && pass "forward again to this chart with the reader on: helm takes the kept objects up" || { fail "FINDING: forward again is refused: $(tail -5 "$W/il-fwd.log")"; diagnose; }
+  kubectl -n $NS rollout status deploy/identity-lifecycle-events --timeout=180s >/dev/null && pass "the reader is Ready after the way forward" || fail "no reader after the way forward"
+  read -r K R <<<"$(settle 120)"
+  expect "$R" "$K" "forward again: distinct ids in the records ($R) equal Keycloak's ($K)"
+  expect "$(missing)" "0" "forward again: nothing missing (the sign-ins made under the published chart are written)"
+  expect "$(dups)" "0" "forward again: no id twice"
+  RLOG=$(kubectl -n $NS logs deploy/identity-lifecycle-events 2>&1)
+  if grep -q "Starting the identity provider events reader" <<<"$RLOG"; then
+    expect "$(grep -c 'backfill from' <<<"$RLOG")" "0" "forward again: no backfill (it goes on at the position)"
+  else fail "forward again: no start line in the reader's log"; fi
+fi
+
 step "9. COLLECTOR AWAY: switched off, sign-ins made, then switched on"
 PRE_AWAY=$(rec_distinct)
 RESTARTS_BEFORE=$(kubectl -n $NS get pods -l app.kubernetes.io/component=events -o jsonpath='{.items[0].status.containerStatuses[0].restartCount}')
