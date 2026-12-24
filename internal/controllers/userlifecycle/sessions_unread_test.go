@@ -52,7 +52,8 @@ func TestAFailedSessionsReadStillDeletesGrantsAndIsNotAnEnd(t *testing.T) {
 }
 
 func TestAFailedSessionsReadWithTheEndOfAccessOffStillDeletesAndTouchesNoCondition(t *testing.T) {
-	x := newEndFx(t, nil)
+	// With the search setting off, a binding without the label is looked for in the namespaces the lifecycle names.
+	x := newEndFx(t, nil, func(cr *userlifecyclev1alpha1.UserLifecycle) { cr.Spec.TargetNamespaces = []string{"owned"} })
 	g := &sessionGateway{scriptGateway: x.gateway(t), listErr: errors.New(sessionsServerText)}
 	x.e.gw = g
 	x.makeBinding(t, "owned")
