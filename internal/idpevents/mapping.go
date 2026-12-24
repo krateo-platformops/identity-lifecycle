@@ -24,6 +24,12 @@ const (
 	SkipNoRecordOnSuccess = "no_record_on_success"
 	// SkipNotInTable: no action is defined for the type.
 	SkipNotInTable = "not_in_table"
+	// SkipNoProviderAlias: a success of a link, an unlink or an account made through an outside provider that does not
+	// name the provider. The audit schema requires the alias on those, so a record without it would be refused; the
+	// event is counted instead of being given a made-up alias.
+	SkipNoProviderAlias = "no_provider_alias"
+	// SkipNoAccount: a success of an account action that names no account (the schema requires the affected account).
+	SkipNoAccount = "no_account"
 )
 
 // userActions are the base types (without the _ERROR suffix) that have an action of their own.
@@ -38,6 +44,27 @@ var userActions = map[string]string{
 	"UPDATE_PROFILE":      audit.ActionIDPProfileChanged,
 }
 
+// accountTypes are the types of an account that gains or loses a way to sign in, or comes into being. Each is one
+// event of the provider and gets at most one record, never two: the type names the action, and a failure is the same
+// action with an outcome of failure.
+//   - FEDERATED_IDENTITY_LINK: an outside provider was linked to an account (a first sign-in into an existing account,
+//     or a person adding one); its _ERROR is a link that failed.
+//   - FEDERATED_IDENTITY_OVERRIDE_LINK: the old link of an account to that provider was removed so that a new one can
+//     be made. It is one unlink. A link event follows only when the new link worked, so an unlink without a following
+//     link is a fact: the old link was removed and the new one failed.
+//   - REMOVE_FEDERATED_IDENTITY: a person removed a link. (The provider writes no failure of it; an administrator's
+//     removal is an admin event, which this reader does not read.)
+//   - REGISTER and REGISTER_ERROR: an account came into being by self-registration, or through an outside provider
+//     (the detail register_method says which); the error is a failed attempt at the registration form.
+var accountTypes = map[string]string{
+	"FEDERATED_IDENTITY_LINK":          audit.ActionIDPProviderLinked,
+	"FEDERATED_IDENTITY_LINK_ERROR":    audit.ActionIDPProviderLinked,
+	"FEDERATED_IDENTITY_OVERRIDE_LINK": audit.ActionIDPProviderUnlinked,
+	"REMOVE_FEDERATED_IDENTITY":        audit.ActionIDPProviderUnlinked,
+	"REGISTER":                         audit.ActionIDPAccountCreated,
+	"REGISTER_ERROR":                   audit.ActionIDPAccountCreated,
+}
+
 // linkTypes are the types of a set-up or reset link that is used. The provider writes none of them when the link
 // worked (the credential and address events that follow say what was done), so only their failures are recorded.
 var linkTypes = map[string]bool{"EXECUTE_ACTIONS": true, "EXECUTE_ACTION_TOKEN": true, "RESET_PASSWORD": true}
@@ -45,8 +72,8 @@ var linkTypes = map[string]bool{"EXECUTE_ACTIONS": true, "EXECUTE_ACTION_TOKEN":
 // brokerSigninTypes are the steps of a sign-in through an outside identity provider. The provider writes the success of
 // each of them BESIDE the LOGIN of the same attempt, so a success gets no record (the LOGIN is the sign-in). Their
 // failures are the only event of a refused attempt (the provider writes no LOGIN_ERROR for it), so each is recorded as
-// a failed sign-in. The other broker types (retrieving a stored token, linking and unlinking an account) are no sign-in
-// and have no action: they are counted as not in the table.
+// a failed sign-in. The other broker types (retrieving a stored token, sending a link by mail) are no sign-in and have
+// no action: they are counted as not in the table. Linking and unlinking an account are in accountTypes.
 var brokerSigninTypes = map[string]bool{
 	"IDENTITY_PROVIDER_LOGIN": true, "IDENTITY_PROVIDER_FIRST_LOGIN": true,
 	"IDENTITY_PROVIDER_POST_LOGIN": true, "IDENTITY_PROVIDER_RESPONSE": true,
@@ -69,6 +96,9 @@ func WantedTypes() []string {
 	}
 	for base := range brokerSigninTypes {
 		set[base+"_ERROR"] = true
+	}
+	for t := range accountTypes {
+		set[t] = true
 	}
 	out := make([]string, 0, len(set))
 	for t := range set {
@@ -232,7 +262,10 @@ func (m *Mapper) Map(ctx context.Context, realm string, e UserEvent) (Mapped, er
 		return Mapped{Skip: SkipDuplicate}, nil
 	}
 	var action string
+	acct, isAccountType := accountTypes[e.Type]
 	switch {
+	case isAccountType:
+		action = acct
 	case linkTypes[base]:
 		if !failed {
 			return Mapped{Skip: SkipNoRecordOnSuccess}, nil
@@ -255,16 +288,20 @@ func (m *Mapper) Map(ctx context.Context, realm string, e UserEvent) (Mapped, er
 	outcome := audit.OutcomeSuccess
 	if failed {
 		outcome = audit.OutcomeFailure
-		if base == "LOGIN" {
+		// A refused sign-in is denied. So is an attempt at registering while registration is switched off: anybody can
+		// make it without an account, and it is the same kind of record as a sign-in with a name nobody has.
+		if base == "LOGIN" || e.Error == "registration_disabled" {
 			outcome = audit.OutcomeDenied
 		}
 	}
 	out := audit.Event{
-		Time:             time.UnixMilli(e.Time).UTC(),
-		Action:           action,
-		Outcome:          outcome,
-		SourceEvent:      audit.SourceEvent{ID: e.ID, Type: e.Type},
-		IdentityProvider: audit.IdentityProvider{Realm: realm, ClientID: e.ClientID},
+		Time:        time.UnixMilli(e.Time).UTC(),
+		Action:      action,
+		Outcome:     outcome,
+		SourceEvent: audit.SourceEvent{ID: e.ID, Type: e.Type},
+		// The session id is never written, only its hash (the audit library's own function, so that the sign-in service's
+		// record of the same sign-in carries the same value). Every action of this reader may carry it.
+		IdentityProvider: audit.IdentityProvider{Realm: realm, ClientID: e.ClientID, SessionSHA256: audit.IdentityProviderSessionHash(e.SessionID)},
 		ClientAddress:    address(e.IPAddress),
 	}
 	if failed {
@@ -296,7 +333,11 @@ func (m *Mapper) Map(ctx context.Context, realm string, e UserEvent) (Mapped, er
 		}
 	}
 
-	// The allow-list of details: identity_provider, credential_type, and the NAMES of changed profile fields. Nothing
+	if isAccountType && outcome == audit.OutcomeSuccess && out.UserID == "" {
+		return Mapped{Skip: SkipNoAccount}, nil
+	}
+
+	// The allow-list of details: identity_provider (the alias, on a sign-in, a link, an unlink and an account made through a provider), register_method, credential_type, and the NAMES of changed profile fields. Nothing
 	// else of the event's details is read.
 	d := e.Details
 	res := Mapped{}
@@ -309,6 +350,22 @@ func (m *Mapper) Map(ctx context.Context, realm string, e UserEvent) (Mapped, er
 				out.AuthenticationMethods = []string{audit.AuthenticationMethodExternalIDP}
 			} else if am := methodOf(d["credential_type"]); am != "" {
 				out.AuthenticationMethods = []string{am}
+			}
+		}
+	case audit.ActionIDPProviderLinked, audit.ActionIDPProviderUnlinked:
+		// The alias of the outside provider: the only detail read. The person's name or id at that provider (and the
+		// one the old link had) are in other details and are never read.
+		out.IdentityProvider.Broker = d["identity_provider"]
+		if outcome == audit.OutcomeSuccess && out.IdentityProvider.Broker == "" {
+			return Mapped{Skip: SkipNoProviderAlias}, nil
+		}
+	case audit.ActionIDPAccountCreated:
+		// Only an account that came through an outside provider names it; a self-registered one never does, even if the
+		// event carried a provider detail.
+		if d["register_method"] == "broker" {
+			out.IdentityProvider.Broker = d["identity_provider"]
+			if outcome == audit.OutcomeSuccess && out.IdentityProvider.Broker == "" {
+				return Mapped{Skip: SkipNoProviderAlias}, nil
 			}
 		}
 	case audit.ActionIDPCredentialSet, audit.ActionIDPCredentialRemoved:

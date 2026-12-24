@@ -3,8 +3,8 @@
 ## Next release
 
 - New, off by default: `identity-lifecycle events`, a reader that writes the identity provider's own stored events (Keycloak's user
-  events: sign-ins and their failures, sign-outs, credential, address and profile changes, reset requests) as audit records with
-  the event's own time (`eventsReader.*`, docs/identity-provider-events.md). It needs the audit library v0.29.0 (this release raises the
+  events: sign-ins and their failures, sign-outs, credential, address and profile changes, reset requests, outside providers linked and unlinked, accounts created) as audit records with
+  the event's own time (`eventsReader.*`, docs/identity-provider-events.md). It needs the audit library v0.32.0 (this release raises the
   controller's from v0.25.0), the audit plane, and a client per realm with `view-events` and `view-users`. Changes made by
   administrators in the identity provider are NOT in these records in this version: their absence does not mean that nothing was changed.
 - UserLifecycle: one person can have two usernames, the identity provider's and the platform's (authn makes `alicesmith` of

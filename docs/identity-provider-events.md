@@ -49,16 +49,31 @@ with the controller. Everything is set through the values `eventsReader.*`.
 | UPDATE_EMAIL / VERIFY_EMAIL | `idp.account.email_changed` / `email_verified` | success | the person | the same | never the address |
 | UPDATE_PROFILE | `idp.account.profile_changed` | success | the person | the same | the **names** of the changed fields, never a value |
 | EXECUTE_ACTIONS_ERROR, EXECUTE_ACTION_TOKEN_ERROR, RESET_PASSWORD_ERROR | `idp.account.setup_link_used` | failure | the person, if known | the same | error code |
+| FEDERATED_IDENTITY_LINK | `idp.account.provider_linked` | success | the person | the same | the alias of the outside provider (required) |
+| FEDERATED_IDENTITY_LINK_ERROR | `idp.account.provider_linked` | failure | the person, if known | the same, if known | error code, the alias if the event has one |
+| FEDERATED_IDENTITY_OVERRIDE_LINK | `idp.account.provider_unlinked` | success | the person | the same | the alias (required); see below |
+| REMOVE_FEDERATED_IDENTITY | `idp.account.provider_unlinked` | success | the person | the same | the alias (required) |
+| REGISTER | `idp.account.created` | success | the new account | the same | the alias of the outside provider when the account came through one (the event's `register_method` is `broker`), none for self-registration |
+| REGISTER_ERROR | `idp.account.created` | failure (denied when registration is switched off: `registration_disabled`) | none | none | error code |
 
 Every other `..._ERROR` of the types above is the same action with outcome `failure` and the error code. Every record carries the
-provider's own event id and type, the realm, the application (`client_id`) and, when the provider saw one, the exact address.
+provider's own event id and type, the realm, the application (`client_id`), when the provider saw one the exact address, and, when the
+event names a session, the **hash** of the session id (`session_sha256`, made with the audit library's own function so that the sign-in
+service's record of the same sign-in carries the same value; the id itself is never written).
+
+**One event, one record.** A link that replaces an older one of the same account to the same outside provider is two events of the provider:
+FEDERATED_IDENTITY_OVERRIDE_LINK (the old link was removed) and, when the new link worked, FEDERATED_IDENTITY_LINK. The first is one
+`provider_unlinked` record and the second one `provider_linked` record. The second event does not always follow: if adding the new link
+fails, only the first is stored. The trail then shows an **unlink without a following link**: the old link was removed and the new one failed.
 
 What gets **no** record, and is counted per type (`identity_provider_events_skipped_total`) and named in one log line per type
 and hour: older copies of a credential event the provider still writes (UPDATE_PASSWORD, UPDATE_TOTP, REMOVE_TOTP); a successful
 CODE_TO_TOKEN (the LOGIN is the sign-in); the success of a step of a sign-in through an outside provider
 (IDENTITY_PROVIDER_LOGIN, _FIRST_LOGIN, _POST_LOGIN, _RESPONSE: the provider writes the LOGIN beside them, so the attempt would be two
-records; their failures are the only event of a refused attempt and are recorded); linking, unlinking and token retrieval of an outside
-account (no action exists for them in this version); a set-up or reset link that worked (the provider writes no event for it, and the credential
+records; their failures are the only event of a refused attempt and are recorded); token retrieval of an outside account, the mail that
+carries a link to one, and the start of a client-initiated link; a success of a link, an unlink or an account made through an outside
+provider that does not name the provider, and a success that names no account (the audit schema requires both; the events are counted as
+`no_provider_alias` and `no_account`, never given a made-up value); a set-up or reset link that worked (the provider writes no event for it, and the credential
 and address events that follow say what was done); SEND_VERIFY_EMAIL; any type that is not in the table.
 
 **Sign-ins to an application that writes its own audit records** (the portal, for example) are not left out. The provider's record
@@ -74,9 +89,11 @@ factor was used is in the sign-in service's own record.
 - What somebody **typed** as a user name. The provider stores it in the event's details, also on success; the reader never takes a name from
   an event. The person's name is looked up by the account's id and is the name **at the time of reading**; for an account that is gone only
   the id is written, and the actor class is marked as not established.
-- Tokens, codes, cookies, session ids, redirect addresses and everything else in an event's details that is not on the
-  allow-list. The allow-list is three things: the broker's alias (`identity_provider`), the credential type (`credential_type`), and the
-  **names** that follow `previous_` and `updated_` in a profile change.
+- Tokens, codes, cookies, session ids (only their hash is written), redirect addresses and everything else in an event's details that is
+  not on the allow-list. The allow-list is four things: the outside provider's alias (`identity_provider`), whether an account came through
+  one (`register_method`), the credential type (`credential_type`), and the **names** that follow `previous_` and `updated_` in a profile change.
+- The person's name or id **at the outside provider**, and the one an old link had: in no field, also not in a detail or an error code. A test
+  puts a marker in every such place of every event of the table and searches the whole of every record for it.
 - E-mail addresses: neither the old nor the new one.
 - The log lines hold the realm, the event's type and id, counts and error texts of the reader itself; never an event's details.
   The unit tests plant such values in the events and search the records and the log output for them, with a control that shows the search
@@ -120,7 +137,8 @@ otherwise read everything again and write every record a second time.
   holds it, and everything after it, back and tries again on each pass; after an hour it gives that event up (counted and logged) and goes on.
 - Admin events (what administrators change) are not read yet. One consequence for linked accounts: when an administrator removes a
   person's link to an outside provider, the provider writes an admin event only, so that removal is not visible to the reader (a person
-  removing their own link is an ordinary event and is).
+  removing their own link is an ordinary event and is). The same holds for an account an administrator creates: it is not an
+  `idp.account.created`.
 
 ## Telling that it is behind
 

@@ -29,7 +29,7 @@ type sampleRecord struct {
 type sampleFile struct {
 	Description string `json:"description"`
 	// NotYet says what the records do not hold yet.
-	NotYet  string         `json:"not_in_these_records_yet"`
+	NotYet  string         `json:"not_in_these_records_yet,omitempty"`
 	Records []sampleRecord `json:"records"`
 }
 
@@ -78,6 +78,14 @@ func sampleCases() []sampleCase {
 	account := func(n, typ string, d map[string]string) UserEvent {
 		return UserEvent{ID: id(n), Time: at(14 * time.Hour), Type: typ, ClientID: "account-console", UserID: "u-alice", IPAddress: "192.0.2.10", Details: d}
 	}
+	// link is an event about an account and an outside provider (Keycloak's own detail names; the person's name at that provider is planted).
+	link := func(n, typ, errCode string, extra map[string]string) UserEvent {
+		det := map[string]string{"identity_provider": "corp", "identity_provider_identity": "TYPED.Alice", "previous_identity_provider_identity": "TYPED.OldAlice", "username": "TYPED.Alice", "email": "alice@example.com"}
+		for k, v := range extra {
+			det[k] = v
+		}
+		return UserEvent{ID: id(n), Time: at(14*time.Hour + 30*time.Minute), Type: typ, ClientID: "account-console", UserID: "u-alice", IPAddress: "192.0.2.10", SessionID: "example-session-1", Error: errCode, Details: det}
+	}
 	return []sampleCase{
 		{file: "01-signin-portal-success", about: "A successful sign-in to a portal client (the application that writes its own audit records too)", event: login},
 		{file: "02-signin-other-application-success", about: "A successful sign-in of the same person to another application: the same user.id, another client_id", event: horizon},
@@ -98,6 +106,14 @@ func sampleCases() []sampleCase {
 		{file: "13-email-changed", about: "An address was changed; never the address", event: account("12", "UPDATE_EMAIL", map[string]string{"previous_email": "old@example.com", "updated_email": "alice@example.com"})},
 		{file: "14-email-verified", about: "An address was verified; never the address", event: account("13", "VERIFY_EMAIL", map[string]string{"email": "alice@example.com"})},
 		{file: "15-profile-changed", about: "A profile was changed; only the names of the changed fields", event: account("14", "UPDATE_PROFILE", map[string]string{"previous_firstName": "PLANTED-OLD-VALUE", "updated_firstName": "PLANTED-NEW-VALUE"})},
+		{file: "21-provider-linked", about: "An outside identity provider was linked to an account (a first sign-in into an existing account, or a person adding one): the alias of the provider, never the person's name or id at that provider", event: link("20", "FEDERATED_IDENTITY_LINK", "", nil)},
+		{file: "22-provider-linked-failed", about: "A link to an outside identity provider failed: the provider's code for why", event: link("21", "FEDERATED_IDENTITY_LINK_ERROR", "session_expired", nil)},
+		{file: "23-provider-unlinked-by-override", about: "The old link of an account to an outside provider was removed so that a new one could be made: exactly one unlink. A link record follows (file 21) only if the new link worked", event: link("22", "FEDERATED_IDENTITY_OVERRIDE_LINK", "", nil)},
+		{file: "24-provider-unlinked-by-the-person", about: "A person removed the link of their account to an outside provider", event: link("23", "REMOVE_FEDERATED_IDENTITY", "", nil)},
+		{file: "25-account-created-through-outside-provider", about: "An account came into being through a first sign-in through an outside provider: the alias of that provider", event: link("24", "REGISTER", "", map[string]string{"register_method": "broker"})},
+		{file: "26-account-created-by-self-registration", about: "An account came into being by self-registration: no provider", event: link("25", "REGISTER", "", map[string]string{"register_method": "form"})},
+		{file: "27-registration-switched-off", about: "A registration was tried while registration is switched off: anybody can make it, so no actor and no account", event: UserEvent{ID: id("26"), Time: at(17 * time.Hour), Type: "REGISTER_ERROR", ClientID: "example-portal", IPAddress: "192.0.2.12", Error: "registration_disabled", Details: map[string]string{"register_method": "form", "username": "TYPED.Nobody", "email": "nobody@example.com"}}},
+		{file: "28-registration-failed", about: "A registration that failed (the address is already in use): no account, nothing that was typed", event: UserEvent{ID: id("27"), Time: at(17*time.Hour + time.Minute), Type: "REGISTER_ERROR", ClientID: "example-portal", IPAddress: "192.0.2.12", Error: "email_in_use", Details: map[string]string{"register_method": "form", "username": "TYPED.Nobody", "email": "alice@example.com"}}},
 		{file: "16-setup-link-refused", about: "A set-up or reset link that was refused: an expired one", event: UserEvent{ID: id("15"), Time: at(15 * time.Hour), Type: "EXECUTE_ACTION_TOKEN_ERROR", ClientID: "account-console", UserID: "u-alice", IPAddress: "192.0.2.10", Error: "expired_code"}},
 	}
 }
@@ -130,7 +146,7 @@ func TestSamplesAreTheRecordsTheLibraryEmits(t *testing.T) {
 			if len(got.recs) != n {
 				t.Fatalf("%d records, want %d", len(got.recs), n)
 			}
-			file := sampleFile{Description: c.about, NotYet: "krateo.audit.identity_provider.session_sha256 (the hash of the provider's session id, which the fixture event carries) comes with audit library v0.32.0; the key appears when the library is raised"}
+			file := sampleFile{Description: c.about}
 			for i := range got.recs {
 				r := &got.recs[i]
 				rec := sampleRecord{

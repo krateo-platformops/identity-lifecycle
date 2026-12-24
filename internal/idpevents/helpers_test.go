@@ -290,10 +290,11 @@ func loadFixture(t *testing.T) []UserEvent {
 	return out
 }
 
-// planted are the values that must never reach a record or a log line. Each occurs in testdata/user-events.json.
+// planted are the values that must never reach a record or a log line. Most occur in testdata/user-events.json; the rest in the sample cases and the table of accounts_test.go.
 var planted = []string{
 	"TYPED.Alice", "TYPED.Bob", "TYPED.Nobody", "PLANTED-CODE", "PLANTED-STATE", "PLANTED-TOKEN", "PLANTED-SESSION",
 	"PLANTED-CREDENTIAL-ID", "PLANTED-OLD-VALUE", "PLANTED-NEW-VALUE", "PLANTED-DEPT", "https://app.example.com", "alice@example.com", "old@example.com", "x=y",
+	"TYPED.OldAlice", "nobody@example.com", "example-session-1", "example-session-2",
 }
 
 // leaks returns the planted values found in text.
