@@ -210,3 +210,22 @@ func TestAuditRecordsPassAuditschema(t *testing.T) {
 	}
 	col.CheckAuditschema(t, 5)
 }
+
+// A copy held because its consent text cannot be resolved was never sent: it leaves no audit record of a write (the
+// condition says why), while a copy that goes out and fails still does (the 503 case above).
+func TestHeldCopyLeavesNoWriteRecord(t *testing.T) {
+	cat := consentCatalog()
+	cr := newRequest(at.Affected)
+	cr.Spec.Consent = consentRecord(cat, false)
+	cat.Processing.Versions[0].Texts[0].Text = "EXAMPLE processing text, edited later"
+	h := newHarness(t, cr, nil, withCatalog(cat))
+	h.reconcile()
+	if c := h.get().GetCondition(accessrequestv1alpha1.TypeCRMSynced); h.hs.Calls(hsForm) != 0 || !strings.Contains(c.Message, "fingerprint") {
+		t.Fatalf("calls %d cond %+v", h.hs.Calls(hsForm), c)
+	}
+	for _, o := range []string{audit.OutcomeFailure, audit.OutcomeSuccess} {
+		if recs := at.Pick(h.records(), auditActionCRMCopy, "post", o); len(recs) != 0 {
+			t.Fatalf("%d %s record(s) for a copy that was never sent", len(recs), o)
+		}
+	}
+}

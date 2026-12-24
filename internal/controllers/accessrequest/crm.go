@@ -197,7 +197,11 @@ func (e *external) crmWrite(ctx context.Context, cr *accessrequestv1alpha1.Acces
 	default:
 		return false
 	}
-	if step != crmLook { // the look-up is a read: nothing was written, so there is no write to record
+	// A copy held because its consent text cannot be resolved never left: no write happened, so there is no write to record (the
+	// condition and the Warning say why, at every retry).
+	var cte *consentTextError
+	held := errors.As(err, &cte)
+	if step != crmLook && !held { // the look-up is a read: nothing was written, so there is no write to record
 		e.emitCRM(ctx, cr, action, verb, address, idp.Write(w), err)
 	}
 
@@ -236,8 +240,7 @@ func (e *external) crmWrite(ctx context.Context, cr *accessrequestv1alpha1.Acces
 	if err != nil {
 		mutate(&cr.Status)
 		msg := fmt.Sprintf("the CRM %s failed", what)
-		var cte *consentTextError
-		if errors.As(err, &cte) {
+		if held {
 			msg = cte.Error()
 		}
 		if w.Status != 0 {
