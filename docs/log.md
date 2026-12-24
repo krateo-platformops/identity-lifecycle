@@ -1,9 +1,7 @@
 # Log
 
-## Next release
+## 0.24.0
 
-- Built with Go 1.26.12 and golang.org/x/net v0.64.0.
-- CI: a manual workflow `hubspot-live` (workflow_dispatch only, needs the typed confirmation `test-account`) that runs a check program against a HubSpot developer test account with two keys held as repository secrets. It only exists on the default branch so that GitHub offers it; the program is on the branch it is started on, and on a branch without it the workflow fails at its first step. It never runs on a push, a pull request, a tag or a schedule.
 - UserLifecycle: when a person leaves, their GroupMemberships are also found by the id of the account (`spec.accountId`,
   `spec.expectedUserId`, and `status.userId` as an observation), not only by the label; another account's objects are never
   deleted, also with a matching label. New condition reason `MembershipUndecided`, new GroupMembership `status.userIdObservedAt`.
@@ -17,20 +15,9 @@
   not being deleted, declares the same membership and is a Member (the object goes, the membership stays, no leave record):
   needs the right to `patch` the KeycloakUserGroupMembership, only for the `krateo.io/deletion-policy: orphan` annotation.
   Existing objects stay valid as they are.
-- UserLifecycle: one person can have two usernames, the identity provider's and the platform's (authn makes `alicesmith` of
-  `Alice.Smith`, and gives a name only to the first of two people it would fit). `spec.username` is the provider's. Where access
-  requests are on, the controller asks authn whether the platform's name belongs to exactly this account, by issuer and id, and removes
-  the grants under it only then. New condition `NamesChecked`, new status `platformUsernames`, `platformUsernamesDeterminedAt`,
-  `platformUsernamesComplete`. What cannot be told apart is not deleted, and the de-provisioning is then not reported as complete; neither
-  is it when the provider has no account of that username and none was disabled before. `status.accountID` pins the
-  deactivation to one account: if the username later leads to another one, that one is left alone (`AccountChanged`), and the
-  account it began with is found by its id: one that was renamed is disabled all the same. An account that is deleted after it was disabled does not end the search: authn is asked with the
-  noted id. A binding or an identity resource is deleted only as it was when it was found (uid and resourceVersion). Without authn nothing changes. Needs no new
-  right: the permission is the one of the access requests (`usernameCheck`); authn 0.46.0 or later. authn writes a record for every question,
-  so an answer is used for an hour while the deactivation is not finished and for a day once it is (after thirty days only a
-  grant that is there again leads to a question); authn is asked again after an error,
-  when the object changes, after the account is disabled, and right before a grant is deleted. The names leave the status when the user is
-  Active again.
+
+## 0.23.0
+
 - UserLifecycle: ending a person's access for good, the first part (people of the identity provider). All of it is off by default and
   the chart renders what it did before. New values `userLifecycle.accessMark` (the person's namespaces get a label before anything is
   deleted, and lose it when the person is Active again; needs `namespaceSelector`, `ownerAnnotation` and the admission policies; adds `list` and `patch` on
@@ -47,6 +34,25 @@
   With any of these on, `GrantsRemoved` is not `True` before ten minutes have passed since the account was disabled, and in that time the names are asked again (an answer counts 30 seconds at most); after it one fresh answer is needed. Authn is asked about one question a second for all people together; with many people leaving at once the end is reported a few minutes later, nobody is skipped. authn 0.90.0 or later is recommended, not required. New statuses `identityResourceUsernames` and `lastMarkSetAt` (the time of the last mark, written before it is set, like `lastGrantDeletedAt` for deletions). Going back to an earlier release: its CRD does not know the field and drops it; nothing else changes.
   The time an account was disabled (`status.accountDisabledAt`, with `status.accountID`) is stored at once, right after the disabling, whatever the settings are.
   See [end-of-access.md](end-of-access.md).
+- Built with Go 1.26.12 and golang.org/x/net v0.64.0.
+- CI: a manual workflow `hubspot-live` (workflow_dispatch only, needs the typed confirmation `test-account`) that runs a check program against a HubSpot developer test account with two keys held as repository secrets. It only exists on the default branch so that GitHub offers it; the program is on the branch it is started on, and on a branch without it the workflow fails at its first step. It never runs on a push, a pull request, a tag or a schedule.
+
+## 0.22.0
+
+- UserLifecycle: one person can have two usernames, the identity provider's and the platform's (authn makes `alicesmith` of
+  `Alice.Smith`, and gives a name only to the first of two people it would fit). `spec.username` is the provider's. Where access
+  requests are on, the controller asks authn whether the platform's name belongs to exactly this account, by issuer and id, and removes
+  the grants under it only then. New condition `NamesChecked`, new status `platformUsernames`, `platformUsernamesDeterminedAt`,
+  `platformUsernamesComplete`. What cannot be told apart is not deleted, and the de-provisioning is then not reported as complete; neither
+  is it when the provider has no account of that username and none was disabled before. `status.accountID` pins the
+  deactivation to one account: if the username later leads to another one, that one is left alone (`AccountChanged`), and the
+  account it began with is found by its id: one that was renamed is disabled all the same. An account that is deleted after it was disabled does not end the search: authn is asked with the
+  noted id. A binding or an identity resource is deleted only as it was when it was found (uid and resourceVersion). Without authn nothing changes. Needs no new
+  right: the permission is the one of the access requests (`usernameCheck`); authn 0.46.0 or later. authn writes a record for every question,
+  so an answer is used for an hour while the deactivation is not finished and for a day once it is (after thirty days only a
+  grant that is there again leads to a question); authn is asked again after an error,
+  when the object changes, after the account is disabled, and right before a grant is deleted. The names leave the status when the user is
+  Active again.
 - UserLifecycle: an account that somebody enabled during a deactivation is disabled again, as before, and now its sessions are ended
   again too.
 - UserLifecycle: `status.deprovisionedAt` is removed when the user is Active again. It used to stay, so a second deactivation showed
