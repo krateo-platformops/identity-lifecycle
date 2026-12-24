@@ -11,6 +11,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm/hubspot"
 	"github.com/krateo-platformops/identity-lifecycle/internal/consent"
 )
 
@@ -274,6 +275,116 @@ func TestNewsletterAtTable(t *testing.T) {
 			got, ok := newsletterAt(c.st)
 			if ok != c.ok || (ok && !got.Equal(c.want)) {
 				t.Fatalf("got %s %v, want %s %v", got, ok, c.want, c.ok)
+			}
+		})
+	}
+}
+
+// noticeRetentionHarness is noticeHarness with the retention window in place (the margin before its end applies to the step).
+func noticeRetentionHarness(t *testing.T) *harness {
+	t.Helper()
+	cat := consentCatalog()
+	cat.Processing.Kind = consent.KindNotice
+	cr := newRequest("ada")
+	cr.Spec.ConsentNewsletter = true
+	cr.Spec.Consent = consentRecord(cat, true)
+	h, _ := delHarness(t, cr, nil, hubspot.Config{}, true, withCatalog(cat))
+	h.reconcile() // the look-up and the copy
+	if h.hs.Calls(hsForm) != 1 {
+		t.Fatalf("precondition: one copy, got %d", h.hs.Calls(hsForm))
+	}
+	return h
+}
+
+// Once the margin before the end of the retention window is reached the step is never due again, and the condition says so: it is not
+// "being updated" and does not keep a failure with a retry time that is over; the cleanup takes over.
+func TestTheNewsletterStepGivenUpAtTheMarginSaysSo(t *testing.T) {
+	for _, failed := range []bool{false, true} {
+		name := "never tried"
+		if failed {
+			name = "after a refusal"
+		}
+		t.Run(name, func(t *testing.T) {
+			h := noticeRetentionHarness(t)
+			h.hs.Force(hsSubscribe, http.StatusForbidden)
+			if failed {
+				h.advance(copySettle + time.Second)
+				h.reconcile()
+				if got := h.get().Status.CRM.NewsletterFailures; got != 1 {
+					t.Fatalf("precondition: one refusal, got %d", got)
+				}
+			}
+			h.decide(accessrequestv1alpha1.DecisionApproved, true)
+			h.reconcile()
+			h.advance(time.Second)
+			h.reconcile()
+			writes := h.hs.Calls(hsSubscribe)
+			h.advance(retentionWindow - crmMargin(h.c.crm) + time.Second)
+			h.hs.Force(hsSubscribe, 0)
+			h.reconcile()
+			cr := h.get()
+			c := cr.GetCondition(accessrequestv1alpha1.TypeCRMSynced)
+			if c.Status != metav1.ConditionFalse || c.Reason != accessrequestv1alpha1.ReasonCRMHandedOver || !strings.Contains(c.Message, "no longer sent") ||
+				strings.Contains(c.Message, "being updated") || strings.Contains(c.Message, "retried at") {
+				t.Fatalf("condition %+v", c)
+			}
+			if h.hs.Calls(hsSubscribe) != writes || h.hs.Calls(hsStatus) > 1 {
+				t.Fatalf("the step ran inside the margin: %d writes (was %d), %d reads", h.hs.Calls(hsSubscribe), writes, h.hs.Calls(hsStatus))
+			}
+			before := cr.Status
+			h.advance(time.Second)
+			h.reconcile()
+			if got := h.get().Status; !reflect.DeepEqual(got, before) {
+				t.Fatalf("a pass after the hand-over changed the status:\nbefore %+v\nafter  %+v", before.CRM, got.CRM)
+			}
+		})
+	}
+}
+
+// A failed outcome update is not hidden behind the newsletter's sentence, nor the other way round, and two failures do not make the
+// condition change from pass to pass.
+func TestTheNewsletterAndTheOutcomeUpdateFailingTogether(t *testing.T) {
+	for _, first := range []string{"outcome first", "newsletter first"} {
+		t.Run(first, func(t *testing.T) {
+			h := noticeHarness(t, true)
+			h.hs.Force(hsSubscribe, http.StatusForbidden)
+			h.hs.Force(hsContact, http.StatusServiceUnavailable)
+			h.decide(accessrequestv1alpha1.DecisionApproved, true)
+			if first == "outcome first" {
+				h.reconcile() // the outcome update fails
+				h.advance(copySettle + time.Second)
+				h.reconcile() // the newsletter step fails
+			} else {
+				h.advance(copySettle + time.Second)
+				h.reconcile() // the newsletter step fails (and the outcome update, in the same pass or the next)
+				h.advance(time.Second)
+				h.reconcile()
+			}
+			cr := h.get()
+			st := cr.Status.CRM
+			if st.Failures == 0 || st.NewsletterFailures == 0 {
+				t.Fatalf("precondition: both failed, status %+v", st)
+			}
+			c := cr.GetCondition(accessrequestv1alpha1.TypeCRMSynced)
+			if c.Status != metav1.ConditionFalse || c.Reason != accessrequestv1alpha1.ReasonCRMFailed || strings.Contains(c.Message, "communication_preferences") {
+				t.Fatalf("the outcome update's failure is hidden: %+v", c)
+			}
+			before := cr.Status
+			for i := 0; i < 3; i++ {
+				h.advance(time.Second)
+				h.reconcile()
+				if got := h.get().Status; !reflect.DeepEqual(got, before) {
+					t.Fatalf("pass %d changed the status:\nbefore %+v\nafter  %+v", i, before.CRM, got.CRM)
+				}
+			}
+			// The outcome update goes through: the newsletter's failure is shown again, with its retry time.
+			h.hs.Force(hsContact, 0)
+			h.advance(2 * crmBackoffBase)
+			h.reconcile()
+			cr = h.get()
+			c = cr.GetCondition(accessrequestv1alpha1.TypeCRMSynced)
+			if cr.Status.CRM.Access != accessrequestv1alpha1.CRMAccessApproved || c.Reason != accessrequestv1alpha1.ReasonCRMFailed || !strings.Contains(c.Message, "newsletter") {
+				t.Fatalf("access %q, condition %+v", cr.Status.CRM.Access, c)
 			}
 		})
 	}

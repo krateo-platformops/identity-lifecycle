@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
@@ -24,7 +25,8 @@ import (
 // Crash safety: every attempt READS first, so an attempt that was interrupted after the write, or whose answer was lost, finds the
 // subscription and sends nothing again; the result and its time are stored at once after the answer.
 //
-// Never sent: for a request being deleted, within the margin before the end of the retention window, or once the cleanup has begun (the
+// Never sent: for a request being deleted, within the margin before the end of the retention window (the condition then says the step is no
+// longer sent and the cleanup takes over), or once the cleanup has begun (the
 // same hand-over as every CRM write, crmHandedOver), and never again once a result is stored.
 
 const (
@@ -58,21 +60,8 @@ func newsletterAt(st *accessrequestv1alpha1.CRMStatus) (time.Time, bool) {
 	return due, true
 }
 
-// newsletterDue: the request has the step, it is wanted and its time has come. Never for a request being deleted or inside the margin before
-// the end of the retention window.
-func (e *external) newsletterDue(cr *accessrequestv1alpha1.AccessRequest, now time.Time) bool {
-	if _, ok := e.newsletterProvider(cr); !ok || !cr.DeletionTimestamp.IsZero() {
-		return false
-	}
-	if e.ret != nil && cr.Status.DecidedAt != nil && !now.Add(crmMargin(e.crm)).Before(cr.Status.DecidedAt.Add(e.ret.after)) {
-		return false
-	}
-	due, ok := newsletterAt(cr.Status.CRM)
-	return ok && !now.Before(due)
-}
-
-// newsletterOpen: the step is wanted and not yet done (its time may not have come).
-func (e *external) newsletterOpen(cr *accessrequestv1alpha1.AccessRequest) bool {
+// newsletterPending: the request has the step, the copy was accepted and no result is stored, whatever the time (see newsletterAt).
+func (e *external) newsletterPending(cr *accessrequestv1alpha1.AccessRequest) bool {
 	if _, ok := e.newsletterProvider(cr); !ok {
 		return false
 	}
@@ -80,10 +69,51 @@ func (e *external) newsletterOpen(cr *accessrequestv1alpha1.AccessRequest) bool 
 	return ok
 }
 
-// newsletterFailing: an attempt failed and none has succeeded since; the condition then says why and is left alone until the next attempt.
-func newsletterFailing(cr *accessrequestv1alpha1.AccessRequest) bool {
+// newsletterInWindow: a write to the CRM copy may still be sent for the request: it is not being deleted and it is not within the margin
+// before the end of its retention window (the same rule as every CRM write, crmHandedOver, minus the read of the apiserver).
+func (e *external) newsletterInWindow(cr *accessrequestv1alpha1.AccessRequest, now time.Time) bool {
+	if !cr.DeletionTimestamp.IsZero() {
+		return false
+	}
+	return e.ret == nil || cr.Status.DecidedAt == nil || now.Add(crmMargin(e.crm)).Before(cr.Status.DecidedAt.Add(e.ret.after))
+}
+
+// newsletterOpen: the step is wanted, not yet done, and can still be sent (its time may not have come). It is the ONE rule behind "due",
+// the condition's "being updated" and the failure text: once the window's margin is reached the step is never due again, and none of them
+// says it is still to come.
+func (e *external) newsletterOpen(cr *accessrequestv1alpha1.AccessRequest, now time.Time) bool {
+	return e.newsletterPending(cr) && e.newsletterInWindow(cr, now)
+}
+
+// newsletterGivenUp: the step was wanted and not done, and can no longer be sent: the cleanup of the copy has the contact now.
+func (e *external) newsletterGivenUp(cr *accessrequestv1alpha1.AccessRequest, now time.Time) bool {
+	return e.newsletterPending(cr) && !e.newsletterInWindow(cr, now)
+}
+
+// newsletterDue: the step is open and its time has come.
+func (e *external) newsletterDue(cr *accessrequestv1alpha1.AccessRequest, now time.Time) bool {
+	if !e.newsletterOpen(cr, now) {
+		return false
+	}
+	due, _ := newsletterAt(cr.Status.CRM)
+	return !now.Before(due)
+}
+
+// newsletterFailing: an attempt failed, none has succeeded since, and the step can still be sent: the condition then says why and is left
+// alone until the next attempt.
+func (e *external) newsletterFailing(cr *accessrequestv1alpha1.AccessRequest, now time.Time) bool {
 	st := cr.Status.CRM
-	return st != nil && st.NewsletterResult == "" && st.NewsletterFailures > 0 && st.RetentionDoneAt == nil
+	return st != nil && st.NewsletterFailures > 0 && st.NewsletterNextAttemptAt != nil && e.newsletterOpen(cr, now)
+}
+
+// newsletterShown: the condition is the newsletter step's own failure text (it names the time of the step's next attempt).
+func newsletterShown(cr *accessrequestv1alpha1.AccessRequest) bool {
+	st := cr.Status.CRM
+	if st == nil || st.NewsletterNextAttemptAt == nil {
+		return false
+	}
+	c := cr.GetCondition(accessrequestv1alpha1.TypeCRMSynced)
+	return c.Reason == accessrequestv1alpha1.ReasonCRMFailed && strings.Contains(c.Message, "retried at "+st.NewsletterNextAttemptAt.UTC().Format(time.RFC3339))
 }
 
 // newsletterStep makes the step when it is due: one read, and at most one write.
@@ -144,11 +174,14 @@ func (e *external) newsletterStep(ctx context.Context, cr *accessrequestv1alpha1
 		if w.Status != 0 && !errors.As(err, &mre) {
 			msg += fmt.Sprintf(" (status %d)", w.Status)
 		}
-		cr.SetConditions(commonv1.Condition{
-			Type: accessrequestv1alpha1.TypeCRMSynced, Status: metav1.ConditionFalse,
-			LastTransitionTime: metav1.Now(), Reason: accessrequestv1alpha1.ReasonCRMFailed,
-			Message: fmt.Sprintf("%s; retried at %s; the request is not blocked", msg, c.NewsletterNextAttemptAt.UTC().Format(time.RFC3339)),
-		})
+		if c.Failures == 0 {
+			// An open failure of the copy or the outcome update keeps the condition: it blocks more than this step does.
+			cr.SetConditions(commonv1.Condition{
+				Type: accessrequestv1alpha1.TypeCRMSynced, Status: metav1.ConditionFalse,
+				LastTransitionTime: metav1.Now(), Reason: accessrequestv1alpha1.ReasonCRMFailed,
+				Message: fmt.Sprintf("%s; retried at %s; the request is not blocked", msg, c.NewsletterNextAttemptAt.UTC().Format(time.RFC3339)),
+			})
+		}
 		e.log.Info("The newsletter step failed; retried on backoff", "provider", provider, "status", w.Status, "failures", c.NewsletterFailures)
 		return
 	}
