@@ -61,7 +61,19 @@ Set-up: the four contact properties the controller writes, three forms (legal co
 6. a matrix of submissions (no `legalConsentOptions`; a newsletter answer alone; `legitimateInterest` alone and with a
    newsletter answer) against the three forms: whether HubSpot takes each, and the subscription status and legal basis
    afterwards, with the rule that only a ticked newsletter may lead to a subscription;
-7. the rights of the product key: each endpoint the controller uses, with the status and the scopes a 403 names.
+7. the notice cells (`notice.go`): a request whose first tick is a notice, not a consent, with the copy to the CRM on. Cells: no legal part
+   in the submission; every `legitimateInterest.legalBasis` value the Forms API documents (`CUSTOMER`, `LEAD`) and one it does not (a
+   control: it must be refused), on a form without a legal part and on a legitimate-interest form; no subscription type at all; a
+   consent block without communications; a text of 4096 characters with umlauts, accents and line breaks, and 4097 as a control; a
+   person who already has a contact; the same person submitting twice; and, after a submission with no legal part, the contact's legal
+   basis set afterwards by the product key (`hs_legal_basis`, each option value the account's property definition lists). One control
+   sends a real consent and a ticked newsletter: the detector must see both, otherwise it is blind. Each cell ends with one line:
+   contact made yes/no; a consent shown by HubSpot anywhere yes/no (a contact property about consent, a subscription status whose legal
+   basis is `CONSENT_WITH_NOTICE`); a subscription yes/no (any type, either subscription API, and the controller's own check); where
+   the notice text is stored (the status explanation, a contact property, the form's submission read back, or "stored nowhere
+   readable": only a length and the start of a hash are printed, never the text); usable yes/no. A cell is usable only if HubSpot nowhere
+   records a consent and nobody is subscribed without a tick. At the end a row per cell says whether it is usable, and one row lists the usable ones;
+8. the rights of the product key: each endpoint the controller uses, with the status and the scopes a 403 names.
 
 The first real check is that a contact known to be subscribed is reported as subscribed by the controller's own check; if not,
 the removal scenarios are skipped. At the start the program removes what an earlier run that was killed left (contacts under its

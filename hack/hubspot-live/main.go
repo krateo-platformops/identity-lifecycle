@@ -127,6 +127,7 @@ func run() int {
 			s.rep.fail("program", "subscriber check", "the controller's check did not report a subscribed contact as subscribed: the removal scenarios are skipped")
 		}
 		s.scenarioLegalMatrix(ctx)
+		s.scenarioNotice(ctx)
 		s.scenarioRights(ctx)
 	}()
 	s.reportOut()
