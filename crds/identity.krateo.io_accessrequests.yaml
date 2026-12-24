@@ -427,6 +427,18 @@ spec:
                     - absent
                     - present
                     type: string
+                  contactCheckedAt:
+                    description: |-
+                      ContactCheckedAt: when the last look by the person's address was made (found or not).
+                      The next look comes after a gap that grows with the time since the copy.
+                    format: date-time
+                    type: string
+                  contactSeenAt:
+                    description: |-
+                      ContactSeenAt: when a look by the person's address found the contact the CRM was told to make.
+                      Set once; the looks stop then. Empty while no look has found it.
+                    format: date-time
+                    type: string
                   copiedAt:
                     description: 'CopiedAt: when the CRM accepted the copy of the
                       request (source portal).'

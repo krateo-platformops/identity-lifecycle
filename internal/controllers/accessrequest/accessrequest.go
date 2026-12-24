@@ -202,6 +202,11 @@ func PollIntervalHook(now func() time.Time) reconciler.PollIntervalHook {
 				next = d
 			}
 		}
+		if due, ok := contactLookAt(cr.Status.CRM); ok {
+			if d := due.Sub(now()) + time.Second; d > 0 && d < next {
+				next = d
+			}
+		}
 		// The next backed-off re-check of a Conflict.
 		if d, ok := conflictResume(cr, now()); ok && d > 0 && d < next {
 			next = d
@@ -490,7 +495,7 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 	cr.SetConditions(ready)
 	e.duplicates(ctx, cr)
 
-	e.plan.crm = e.crmDue(cr, now)
+	e.plan.crm = e.crmDue(cr, now) || e.contactLookDue(cr, now)
 	e.observed = cr.Status.DeepCopy()
 	if len(cr.GetFinalizers()) == 0 {
 		// First pass: the runtime adds its finalizer, which reloads the

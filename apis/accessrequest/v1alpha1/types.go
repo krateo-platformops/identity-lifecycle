@@ -159,6 +159,10 @@ const (
 	ReasonCRMSynced  prv1.ConditionReason = "Synced"
 	ReasonCRMPending prv1.ConditionReason = "Pending"
 	ReasonCRMFailed  prv1.ConditionReason = "Failed"
+	// ReasonContactNotSeen: the CRM accepted the copy and a look by the person's address, made some minutes later, found no contact. Nothing
+	// is sent again by this; the looks go on with a growing gap until the contact is seen, an outcome is written, the cleanup begins, or 24
+	// hours after the copy.
+	ReasonContactNotSeen prv1.ConditionReason = "ContactNotSeen"
 	// ReasonCRMHandedOver: the request is within the margin before the end of its retention window (or its cleanup has begun): the
 	// controller writes nothing more to the CRM copy, whatever was not written stays unwritten, and the retention cleanup removes what
 	// the CRM holds of it.
@@ -359,6 +363,14 @@ type CRMStatus struct {
 	// absent). Stored before the copy, written once and never replaced. Only absent lets a permanent removal happen.
 	// +kubebuilder:validation:Enum=absent;present
 	ContactBeforeCopy string `json:"contactBeforeCopy,omitempty"`
+
+	// ContactSeenAt: when a look by the person's address found the contact the CRM was told to make.
+	// Set once; the looks stop then. Empty while no look has found it.
+	ContactSeenAt *metav1.Time `json:"contactSeenAt,omitempty"`
+
+	// ContactCheckedAt: when the last look by the person's address was made (found or not).
+	// The next look comes after a gap that grows with the time since the copy.
+	ContactCheckedAt *metav1.Time `json:"contactCheckedAt,omitempty"`
 
 	// CopiedAt: when the CRM accepted the copy of the request (source portal).
 	CopiedAt *metav1.Time `json:"copiedAt,omitempty"`

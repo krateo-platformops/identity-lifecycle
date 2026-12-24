@@ -79,6 +79,52 @@ func (e *external) crmNext(cr *accessrequestv1alpha1.AccessRequest) (crmStep, st
 	return crmOutcome, want
 }
 
+// The looks for the contact after an accepted copy: the first one this long after copiedAt, then after a gap that is half the time since the
+// copy (never under the first gap, never over the longest), and none at all from the end of the period on.
+const (
+	contactFirstLook = 5 * time.Minute
+	contactLookGap   = time.Hour
+	contactLookEnd   = 24 * time.Hour
+)
+
+// contactLookAt is when the next look by the person's address is due, and whether one is wanted at all. One is wanted while the copy was
+// accepted, no look has seen the contact, no outcome was written (an accepted update proves the contact), the retention cleanup has not
+// begun, and the period after the copy has not ended.
+func contactLookAt(st *accessrequestv1alpha1.CRMStatus) (time.Time, bool) {
+	if st == nil || st.CopiedAt == nil || st.ContactSeenAt != nil || st.Access != "" || st.RetentionDoneAt != nil || st.CleanupStartedBy != "" ||
+		st.RetentionRequestID != "" || st.RetentionIntentAt != nil {
+		return time.Time{}, false
+	}
+	copied := st.CopiedAt.Time
+	due := copied.Add(contactFirstLook)
+	if st.ContactCheckedAt != nil {
+		gap := st.ContactCheckedAt.Sub(copied) / 2
+		if gap < contactFirstLook {
+			gap = contactFirstLook
+		}
+		if gap > contactLookGap {
+			gap = contactLookGap
+		}
+		due = st.ContactCheckedAt.Add(gap)
+	}
+	if !due.Before(copied.Add(contactLookEnd)) {
+		return time.Time{}, false
+	}
+	return due, true
+}
+
+// contactLookDue: a look is wanted and its time has come. Never with the CRM copy off, for a request being deleted, or for one without a copy.
+func (e *external) contactLookDue(cr *accessrequestv1alpha1.AccessRequest, now time.Time) bool {
+	if e.crm == nil || !cr.DeletionTimestamp.IsZero() {
+		return false
+	}
+	if e.ret != nil && cr.Status.DecidedAt != nil && !now.Add(crmMargin(e.crm)).Before(cr.Status.DecidedAt.Add(e.ret.after)) {
+		return false // the copy belongs to the retention cleanup by now
+	}
+	due, ok := contactLookAt(cr.Status.CRM)
+	return ok && !now.Before(due)
+}
+
 // crmDue reports whether a CRM write is needed and its backoff has elapsed.
 func (e *external) crmDue(cr *accessrequestv1alpha1.AccessRequest, now time.Time) bool {
 	step, _ := e.crmNext(cr)
@@ -105,6 +151,7 @@ func (e *external) syncCRM(ctx context.Context, cr *accessrequestv1alpha1.Access
 			break
 		}
 	}
+	e.contactLook(ctx, cr)
 	if e.crmHeld != "" {
 		// A write is due and was not sent because the copy now belongs to the retention cleanup: say so, and never wait for it.
 		cr.SetConditions(commonv1.Condition{
@@ -118,6 +165,9 @@ func (e *external) syncCRM(ctx context.Context, cr *accessrequestv1alpha1.Access
 		return
 	}
 	switch step, _ := e.crmNext(cr); {
+	case step == crmNone && contactNotSeenStands(cr):
+		// The look found no contact: its condition stays as it is until the contact is seen, an outcome is written or the cleanup is done.
+		// Setting "synced" here and the look setting it back would change the status at every pass.
 	case step == crmNone:
 		cr.SetConditions(commonv1.Condition{
 			Type: accessrequestv1alpha1.TypeCRMSynced, Status: metav1.ConditionTrue,
@@ -129,6 +179,64 @@ func (e *external) syncCRM(ctx context.Context, cr *accessrequestv1alpha1.Access
 			Type: accessrequestv1alpha1.TypeCRMSynced, Status: metav1.ConditionFalse,
 			LastTransitionTime: metav1.Now(), Reason: accessrequestv1alpha1.ReasonCRMPending,
 			Message: "the CRM copy is being updated",
+		})
+	}
+}
+
+// contactNotSeenStands: the last look found no contact, and nothing since has changed that.
+func contactNotSeenStands(cr *accessrequestv1alpha1.AccessRequest) bool {
+	st := cr.Status.CRM
+	if st == nil || st.ContactSeenAt != nil || st.ContactCheckedAt == nil || st.Access != "" {
+		return false
+	}
+	c := cr.GetCondition(accessrequestv1alpha1.TypeCRMSynced)
+	return c.Status == metav1.ConditionFalse && c.Reason == accessrequestv1alpha1.ReasonContactNotSeen
+}
+
+// contactLook is one read, by the person's address, for the contact the accepted copy was meant to make. It is not a write: no audit
+// record, no failure counted, nothing sent again. Found, the time is stored and the looks stop. Not found, the look is stored and the
+// condition CRMSynced says so (the message changes with each look, so the status changes once per look and not between). A look that could
+// not be answered is stored as a look (no condition change), so that it is not repeated at every pass.
+func (e *external) contactLook(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest) {
+	now := e.now()
+	if !e.contactLookDue(cr, now) {
+		return
+	}
+	why, fresh := e.crmHandedOver(ctx, cr)
+	if why != "" {
+		return
+	}
+	if due, ok := contactLookAt(fresh.Status.CRM); !ok || now.Before(due) {
+		return // the request as the apiserver holds it needs no look now (this pass read an older object)
+	}
+	ctx, end := e.span(ctx, "accessrequest.crm")
+	defer end()
+	cctx, cancel := context.WithTimeout(ctx, e.crm.WriteTimeout())
+	defer cancel()
+	present, err := e.crm.ContactBeforeCopy(cctx, crmRequest(cr))
+	at := metav1.Time{Time: now}
+	copied := cr.Status.CRM.CopiedAt.Time
+	perr := e.persist(ctx, cr, func(st *accessrequestv1alpha1.AccessRequestStatus) {
+		st.CRM.ContactCheckedAt = &at
+		if err == nil && present {
+			st.CRM.ContactSeenAt = &at
+		}
+	})
+	if perr != nil {
+		e.log.Info("The look for the contact is done but not persisted; it may be made again", "error", perr.Error())
+		return
+	}
+	switch {
+	case err != nil:
+		e.log.Info("The look for the contact was not answered", "provider", e.crm.Name())
+	case present:
+		// Seen: the closing part of syncCRM sets the condition again by the usual rule (the "not seen" one no longer stands).
+	default:
+		cr.SetConditions(commonv1.Condition{
+			Type: accessrequestv1alpha1.TypeCRMSynced, Status: metav1.ConditionFalse,
+			LastTransitionTime: metav1.Now(), Reason: accessrequestv1alpha1.ReasonContactNotSeen,
+			Message: fmt.Sprintf("the CRM accepted the copy at %s; no contact was found by the person's address %d minutes later",
+				copied.UTC().Format(time.RFC3339), int(now.Sub(copied)/time.Minute)),
 		})
 	}
 }

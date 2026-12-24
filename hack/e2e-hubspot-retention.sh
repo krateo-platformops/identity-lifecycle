@@ -142,6 +142,7 @@ hs_contacts = {}   # email -> {"id", "createdate" (ISO), "props", "subscribed" (
 hs_calls = []
 hs_fail = set()    # emails whose every call answers 503
 hs_staterr = set() # emails whose subscription status answers an error other than "no entry"
+hs_nocontact = set() # emails whose form submission is accepted (200) and makes no contact, as measured for a submission HubSpot accepts and drops
 hs_ids = itertools.count(1000)
 hs_blocked = []    # addresses a permanent delete by idProperty would have put on HubSpot's block list (must stay empty)
 
@@ -173,6 +174,10 @@ def hs_handle(h):
             r = json.loads(raw)
             (hs_staterr.add if r.get("on") else hs_staterr.discard)(r["email"])
             return h.send(200, {})
+        if p == "/__hs/nocontact":
+            r = json.loads(raw)
+            (hs_nocontact.add if r.get("on") else hs_nocontact.discard)(r["email"])
+            return h.send(200, {})
         if p == "/__hs/fail":
             r = json.loads(raw)
             (hs_fail.add if r.get("on") else hs_fail.discard)(r["email"])
@@ -183,6 +188,9 @@ def hs_handle(h):
             email = f.get("email", "")
             if email in hs_fail:
                 return h.send(503)
+            if email in hs_nocontact:
+                hs_calls.append({"t": now, "kind": "form", "email": email, "created": False, "fields": sorted(f), "username": f.get("username")})
+                return h.send(200, {"inlineMessage": "ok"})
             c = hs_contacts.get(email)
             created = c is None
             if created:
@@ -733,6 +741,10 @@ mkar hs-us-sub hsussub true
 mkar hs-us-new hsusnew
 #   hs-us-oe   a contact our submission creates, the status answers an error that is NOT "no entry" -> KEPT (no clear answer), blocked, then ARCHIVED once it answers cleanly
 mkar hs-us-oe hsusoe
+# hs-nc: a submission the CRM accepts and drops (no contact is made), never decided: the controller's look by the address, five minutes after
+# the copy, finds nothing and the condition CRMSynced says so (checked at the end of this step, which lasts longer than five minutes)
+hs_post nocontact "{\"email\":\"$(em hs-nc)\",\"on\":true}"
+mkar hs-nc hsnc
 for r in hs-us-sub hs-us-new hs-us-oe; do
   waitFor 60 phase_is "$r" Pending || fail "$r never reached Pending"
   waitFor 60 sh -c "[ \"\$(kubectl -n $KS exec deploy/stub -- wget -qO- http://127.0.0.1:8080/__hs/state | jq --arg e $(em $r) '[.calls[] | select(.email == \$e and .kind == \"form\")] | length')\" = 1 ]" \
@@ -790,6 +802,18 @@ expect "$(hs_n "$(em hs-us-new)" clear)" 0 "hs-us-new: an archived contact gets 
 check_order hs-us-sub "$UID_USS" "$(em hs-us-sub)" clear "crm contact properties cleared after retention"
 check_order hs-us-new "$UID_USN" "$(em hs-us-new)" archive "crm contact archived after retention"
 expect "$(audit_all | jq '[.[] | select(.a["krateo.action"] == "accessrequest.crm_cleanup" and (.raw | test("username|krateo_demo_")))] | length')" 0 "no cleanup record names the form's username property or a CRM property (the affected user is the requester's own username, as in every record of the request)"
+
+# hs-nc: the look came five minutes after the copy (waits for it if this step was quicker)
+waitFor 330 sh -c "[ \"\$(kubectl -n $NS get accessrequest hs-nc -o jsonpath='{.status.conditions[?(@.type==\"CRMSynced\")].reason}')\" = ContactNotSeen ]" \
+  && pass "hs-nc: CRMSynced says ContactNotSeen" || { fail "hs-nc: condition '$(ar hs-nc '{.status.conditions[?(@.type=="CRMSynced")]}')'"; diagnose; }
+case "$(ar hs-nc '{.status.conditions[?(@.type=="CRMSynced")].message}')" in
+  "the CRM accepted the copy at "*"; no contact was found by the person's address "*" minutes later") pass "hs-nc: the message says that the CRM accepted the copy and that no contact was found";;
+  *) fail "hs-nc: message '$(ar hs-nc '{.status.conditions[?(@.type=="CRMSynced")].message}')'";; esac
+expect "$(ar hs-nc '{.status.crm.failures}')" "" "hs-nc: no failure counted"
+expect "$(hs_n "$(em hs-nc)" form)" 1 "hs-nc: no second submission was sent"
+expect "$(ar hs-nc '{.status.crm.contactSeenAt}')" "" "hs-nc: no contactSeenAt"
+kubectl -n "$NS" delete accessrequest hs-nc --wait=false >/dev/null
+waitFor 120 gone hs-nc && pass "hs-nc: deleted (nothing of it in the CRM to remove)" || { fail "hs-nc still there: $(ar hs-nc '{.status.crm} {.status.conditions}')"; diagnose; }
 
 keep after-step-6b   # the controller of 6b is replaced by the rollout of 6c: its log (one line per pass of every request) is taken first
 

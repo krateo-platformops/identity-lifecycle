@@ -1203,6 +1203,13 @@ the controller asks the provider to clean up the copy. HubSpot's cleanup:
   and `.afterApproval`, each `keep`, `archive` (the default of both) or `erase`. A request whose decision cannot be read clearly
   keeps the contact (the code has one place that maps a decision to a setting, so a request that expires undecided can follow
   `afterRejection` with one more case);
+- **a look after the copy**: HubSpot can accept a submission and make no contact (measured), and the answer says nothing of it. Five minutes
+  after `status.crm.copiedAt` the controller reads the contact by the person's address (the same read as above, no audit record), then
+  again after a gap of half the time since the copy (at most one hour), until 24 hours after the copy. A contact found is stored in
+  `status.crm.contactSeenAt` and the looks stop. One not found sets the condition `CRMSynced` to False, reason `ContactNotSeen`, with
+  the time of the copy and the minutes since; nothing is sent again, no failure is counted, and the condition is not set to "synced" and
+  back between two looks. No look is made after an outcome was written (it proves the contact), once the retention cleanup has begun,
+  for a request being deleted, or with the copy off. `status.crm.contactCheckedAt` is the time of the last look;
 - a contact **this request's own copy created** is one for which all of these hold: the request came from the portal and its copy
   was sent; **HubSpot held no contact for the address just before the copy was sent** (the controller asks first, with
   `GET /crm/v3/objects/contacts/{email}?idProperty=email`, and stores the answer in `status.crm.contactBeforeCopy`, `absent` or
