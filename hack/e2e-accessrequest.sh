@@ -2099,6 +2099,8 @@ testmap "$NS0" '.delegation.subjectTokens = []'
 refuse_as "$NS0" "403/DelegationNotAllowed" "a mapping with an empty subjectTokens list refuses every subject token (403 DelegationNotAllowed)"
 # Chaining: the token /delegate itself issued (it carries act) offered back as the subject. Whatever the
 # cause, it must be refused with no token: the bridge's maxDepth is 1. The cause is recorded, not assumed.
+# NOT pinned yet: this block runs only with BRIDGE_RENDERED (see the head of this file), so the usual runs do not print the
+# cause that comes back; pin it here (per arm if it differs) from the first run that prints it, never from a guess.
 DTOK=$(cat "$W/delegated-token"); rm -f "$W/delegated-token"
 expect "$(printf %s "$DTOK" | jwt_claims | jq -r '.act.sub')" "$BRIDGE" "precondition: the re-offered token is the delegated one (act.sub $BRIDGE)"
 delegate "$DTOK" "$ISSUED_AUD"

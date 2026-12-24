@@ -38,7 +38,7 @@ CRM_ON=$(helm -n krateo-system get values il -o json | jq -r '.accessRequest.crm
 step "C1. consent versions OFF: the form, the config route and the fixtures"
 cexpect "$(curl -s "$CFG" | jq -r 'has("consent")')" false "off: the config route carries no consent key"
 cexpect "$(curl -s "$CFG" | jq -r '.confirmationTtlSeconds > 0')" true "off: the config route still serves the confirmation lifetime"
-cexpect "$(post "$(cbody old@$CE 2026-12/en)")/$(jq -r '.fields|join(",")' "$W/resp")" "400/body" "off: a form that names a version is refused as an unknown key"
+cexpect "$(post "$(cbody old@$CE 2026-12/en)")/$(jq -r '.fields|join(",")' "$W/resp")" "400/body" "off: a form that names a version is refused as an unknown key (the 400 does not name the key, by design: the same form without it is filed above and below, and that is the control)"
 nosub old@$CE && cpass "off: and nothing was filed"
 E_OLD="legacy@$CE"; E_FLIGHT="inflight@$CE"
 file "$E_OLD" cleg
@@ -138,7 +138,7 @@ cexpect "$(post "$(cbody $E_EN 2026-12/en)")" 202 "a form naming the offered Eng
 waitFor 15 kubectl -n $NS get accessrequestsubmission "$(subname $E_EN)" || cfail "no submission"
 cexpect "$(kubectl -n $NS get accessrequestsubmission "$(subname $E_EN)" -o jsonpath='{.spec.consent.processing.noticeUrl}')" "$URL_EN" "the English record carries the notice address of that text"
 cexpect "$(kubectl -n $NS get accessrequestsubmission "$(subname $E_EN)" -o jsonpath='{.spec.consent.processing.sha256}')" "$(sha "$T_NOW")" "and the fingerprint is the text's alone"
-cexpect "$(post "$(cbody noticeform@$CE 2026-12/en | jq -c '. + {noticeUrl: "https://example.invalid/mine"}')")/$(jq -r '.fields|join(",")' "$W/resp")" "400/body" "a form that sends a notice address is refused like any unknown key"
+cexpect "$(post "$(cbody noticeform@$CE 2026-12/en | jq -c '. + {noticeUrl: "https://example.invalid/mine"}')")/$(jq -r '.fields|join(",")' "$W/resp")" "400/body" "a form that sends a notice address is refused like any unknown key (the 400 does not name the key, by design: the same form without it is accepted above, and that is the control)"
 nosub "noticeform@$CE" && cpass "and nothing was filed"
 if [ "$CRM_ON" = true ]; then
   E_N="consentnews@$CE"
@@ -163,6 +163,15 @@ for patch in \
   out=$(kubectl -n $NS patch accessrequest "$R_C" --type merge -p "$patch" 2>&1); rc=$?
   [ $rc -ne 0 ] && grep -q 'only spec.decision may change' <<<"$out" && cpass "and the cluster administrator's" || cfail "the cluster administrator's patch was not refused: $out"
 done
+# Controls: the same records, patched with their own values, are accepted (a rule that refused every patch of the record would
+# pass every refusal row below and above). A patch that changes nothing may be answered "no change" without the rule being
+# evaluated: this proves "not refused", not that the rule ran (the refusal rows prove that).
+out=$(kubectl -n $NS patch accessrequest "$R_C" --type merge -p '{"spec":{"consent":{"processing":{"version":"2026-12/it","sha256":"'"$(sha "$T_IT")"'","at":"'"$AT"'"}}}}' 2>&1) \
+  && cpass "control: a patch that repeats the record's own values is accepted (the cluster administrator's)" || cfail "control: the record's own values were refused: $out"
+out=$(kubectl -n $NS "${ADMIN[@]}" patch accessrequest "$R_C" --type merge -p '{"spec":{"consent":{"processing":{"version":"2026-12/it","sha256":"'"$(sha "$T_IT")"'","at":"'"$AT"'"}}}}' 2>&1) \
+  && cpass "control: and a decider's" || cfail "control: the record's own values were refused to a decider: $out"
+out=$(kubectl -n $NS patch accessrequest "$R_EN" --type merge -p '{"spec":{"consent":{"processing":{"noticeUrl":"'"$URL_EN"'"}}}}' 2>&1) \
+  && cpass "control: the notice address, patched with its own value, is accepted" || cfail "control: the notice address' own value was refused: $out"
 for patch in \
   '{"spec":{"consent":{"processing":{"version":"2026-12/en","sha256":"'"$(sha "$T_NOW")"'","at":"'"$AT"'","noticeUrl":"https://example.invalid/other"}}}}' \
   '{"spec":{"consent":{"processing":{"version":"2026-12/en","sha256":"'"$(sha "$T_NOW")"'","at":"'"$AT"'","noticeUrl":null}}}}'; do
