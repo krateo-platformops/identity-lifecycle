@@ -96,7 +96,8 @@ func TestFieldsOfTheNextReleaseSurviveTheTypedWrites(t *testing.T) {
 			t.Errorf("%v was lost by this release's writes", path)
 		}
 	}
-	// The control: a field that no release declares is dropped by the same writes. If it survived, the test could not see a loss.
+	// The control: a field that no release declares does not get through the typed model (the fake client converts the stored
+	// object into the typed one, as the API machinery does for a controller's typed write). If it survived, the test could not see a loss.
 	if _, found, _ := unstructured.NestedFieldNoCopy(got.Object, "spec", "undeclaredByAnyRelease"); found {
 		t.Error("the control field survived: this test would not see a lost field")
 	}
