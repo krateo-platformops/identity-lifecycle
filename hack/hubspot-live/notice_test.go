@@ -119,6 +119,7 @@ type standIn struct {
 	contacts  map[string]map[string]string // email -> properties
 	subs      map[string]bool
 	explained map[string]string
+	overwrite bool              // a submission with a legitimate-interest part changes the basis of a contact that was there
 	keepText  bool              // the stand-in keeps a legitimate-interest text in the explanation of the status
 	failBasis bool              // the stand-in refuses to set a legal basis afterwards
 	ids       map[string]string // object id -> email
@@ -197,7 +198,11 @@ func (f *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+		had := f.contacts[email] != nil
 		f.ensure(email)
+		if _, ok := in.Legal["legitimateInterest"]; ok && f.overwrite && had {
+			f.contacts[email]["hs_legal_basis"] = "Basis_A"
+		}
 		if f.subs[email] {
 			f.contacts[email]["hs_consent_x"] = "yes"
 		}
@@ -207,7 +212,12 @@ func (f *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Properties map[string]string `json:"properties"`
 		}
 		_ = json.Unmarshal(b, &in)
-		write(201, map[string]string{"id": f.ensure(strings.ToLower(in.Properties["email"]))})
+		email := strings.ToLower(in.Properties["email"])
+		id := f.ensure(email)
+		if v := in.Properties["hs_legal_basis"]; v != "" {
+			f.contacts[email]["hs_legal_basis"] = v
+		}
+		write(201, map[string]string{"id": id})
 	case r.Method == "GET" && p == "/crm/v3/properties/contacts":
 		write(200, map[string]any{"results": []map[string]string{{"name": "hs_legal_basis"}, {"name": "hs_consent_x"}, {"name": "email"}}})
 	case r.Method == "GET" && p == "/crm/v3/properties/contacts/hs_legal_basis":
@@ -340,7 +350,8 @@ func TestTheLegalBasisSetAfterwardsIsReportedAcceptedOrRefusedWithTheMissingRigh
 	s := noticeSuite(t, f)
 	n := &noticeRun{s: s, names: []string{"hs_legal_basis", "email"}}
 	r := n.cell(context.Background(), noticeSpec{name: "d", guid: "gn", basis: "Basis_A"})
-	if !strings.Contains(r.note, "legal basis set by the product key: status 200") || !strings.Contains(r.note, "read back: the same value") {
+	if !strings.Contains(r.note, "after the form, hs_legal_basis is empty") || !strings.Contains(r.note, "the basis: status 200") ||
+		!strings.Contains(r.note, "read back by the product key: the same value; our outcome property: yes") {
 		t.Fatalf("accepted and readable: %s", r.note)
 	}
 	f.failBasis = true
@@ -353,9 +364,13 @@ func TestTheLegalBasisSetAfterwardsIsReportedAcceptedOrRefusedWithTheMissingRigh
 func TestTheScenarioRunsEveryCellAndPrintsTheTableAndKeepsTheControlsHonest(t *testing.T) {
 	f := newStandIn()
 	s := noticeSuite(t, f)
+	s.legalBasisDefinition(context.Background())
 	s.scenarioNotice(context.Background())
 	var rows []string
 	for _, r := range s.rep.rows {
+		if r.section == "hs_legal_basis" {
+			continue
+		}
 		if r.section != noticeSec {
 			t.Fatalf("a row of another section: %v", r)
 		}
@@ -375,5 +390,66 @@ func TestTheScenarioRunsEveryCellAndPrintsTheTableAndKeepsTheControlsHonest(t *t
 		if !strings.Contains(all, want) {
 			t.Errorf("no row for %q", want)
 		}
+	}
+}
+
+func TestTheFormAloneMustNotChangeTheBasisOfAPersonWhoWasThere(t *testing.T) {
+	for _, overwrite := range []bool{false, true} {
+		f := newStandIn()
+		f.overwrite = overwrite
+		s := noticeSuite(t, f)
+		s.legalOptions, s.legalKnown = []string{"Basis_A", "Existing_customer"}, true
+		s.scenarioBasisKept(context.Background())
+		changed := 0
+		for _, r := range s.rep.rows {
+			if strings.Contains(r.text, "THE FORM CHANGED THE BASIS") {
+				changed++
+				if !strings.Contains(r.text, `before "Existing_customer"`) || !strings.Contains(r.text, "NO") {
+					t.Errorf("the row names what changed: %s", r.text)
+				}
+			} else if !strings.Contains(r.text, "usable for people who were there before: yes") {
+				t.Errorf("a variant without a verdict: %s: %s", r.name, r.text)
+			}
+		}
+		want := 0
+		if overwrite {
+			want = 2 // c1 and c2 carry a legitimate-interest part
+		}
+		if changed != want || len(s.rep.rows) != 4 {
+			t.Errorf("overwrite=%v: %d variants changed the basis (want %d) in %d rows", overwrite, changed, want, len(s.rep.rows))
+		}
+	}
+}
+
+func TestAReadOnlyBasisEndsTheCellsThatSetItAndSaysSo(t *testing.T) {
+	s := noticeSuite(t, newStandIn())
+	s.legalOptions, s.legalReadOnly, s.legalKnown = []string{"Basis_A"}, true, true
+	s.scenarioNotice(context.Background())
+	over := false
+	for _, r := range s.rep.rows {
+		if strings.HasPrefix(r.name, "d: no legal part, then") {
+			t.Errorf("a cell that sets a read-only property: %s", r.name)
+		}
+		over = over || strings.Contains(r.text, "cell d is over")
+	}
+	if !over {
+		t.Error("the report must say that cell d is over")
+	}
+	s2 := noticeSuite(t, newStandIn())
+	s2.legalOptions, s2.legalKnown, s2.legalReadOnly = []string{"Basis_A"}, true, true
+	s2.scenarioBasisKept(context.Background())
+	if len(s2.rep.rows) != 1 || !strings.Contains(s2.rep.rows[0].text, "read-only") {
+		t.Errorf("the kept-basis cells are skipped: %v", s2.rep.rows)
+	}
+}
+
+func TestTheDefinitionIsReadFirstAndPrintedWholeWithTheReadOnlyFlag(t *testing.T) {
+	s := noticeSuite(t, newStandIn())
+	s.legalBasisDefinition(context.Background())
+	if !s.legalKnown || s.legalReadOnly || strings.Join(s.legalOptions, ",") != "Basis_A,Basis_B" {
+		t.Fatalf("%v %v %v", s.legalKnown, s.legalReadOnly, s.legalOptions)
+	}
+	if len(s.rep.rows) != 2 || !strings.Contains(s.rep.rows[0].text, `"Basis_A" (label`) || !strings.Contains(s.rep.rows[1].text, "no (modificationMetadata.readOnlyValue)") {
+		t.Fatalf("%v", s.rep.rows)
 	}
 }

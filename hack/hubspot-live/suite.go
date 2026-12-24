@@ -74,6 +74,8 @@ type suite struct {
 	before                          map[string]string // the answer to "did HubSpot hold the address before the copy", per address
 	existA, existE                  string
 	erasedEmail, erasedID           string
+	legalOptions                    []string // the option values of the contact property hs_legal_basis, read first
+	legalReadOnly, legalKnown       bool
 }
 
 func (s *suite) newEmail(label string) string {

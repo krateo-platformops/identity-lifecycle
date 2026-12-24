@@ -195,6 +195,57 @@ func optionValues(b []byte) (values []string, readOnly bool) {
 	return values, d.Meta.ReadOnly
 }
 
+// optionPairs lists the options of a property definition as HubSpot writes them: "value (label)", whole, hidden ones marked.
+func optionPairs(b []byte) []string {
+	var d struct {
+		Options []struct {
+			Value  string `json:"value"`
+			Label  string `json:"label"`
+			Hidden bool   `json:"hidden"`
+		} `json:"options"`
+	}
+	if json.Unmarshal(b, &d) != nil {
+		return nil
+	}
+	var out []string
+	for _, o := range d.Options {
+		x := fmt.Sprintf("%q (label %q)", o.Value, o.Label)
+		if o.Hidden {
+			x += " [hidden]"
+		}
+		out = append(out, x)
+	}
+	return out
+}
+
+// shown prints a value of hs_legal_basis: whole when it is one of the property's options (HubSpot's own strings), else only its length.
+func (s *suite) shown(v string) string {
+	if v == "" {
+		return "empty"
+	}
+	for _, o := range s.legalOptions {
+		if o == v {
+			return strconv.Quote(v)
+		}
+	}
+	return fmt.Sprintf("a value that is not an option (%d characters)", utf8.RuneCountInString(v))
+}
+
+// legalBasisDefinition reads the definition of the contact property hs_legal_basis FIRST, before any contact is made, and prints it:
+// every option as HubSpot writes it, and whether the property is read-only. A read-only property ends the cells that set it.
+func (s *suite) legalBasisDefinition(ctx context.Context) {
+	const sec = "hs_legal_basis"
+	st, b, err := s.admin.do(ctx, "GET", "/crm/v3/properties/contacts/hs_legal_basis", nil)
+	if err != nil || st != 200 {
+		s.rep.info(sec, "definition", fmt.Sprintf("could not be read (status %d %s): no cell sets or reads it by option", st, errText(b)))
+		return
+	}
+	s.legalOptions, s.legalReadOnly = optionValues(b)
+	s.legalKnown = true
+	s.rep.info(sec, "definition: options", strings.Join(optionPairs(b), "; "))
+	s.rep.info(sec, "definition: read-only", yn(s.legalReadOnly)+" (modificationMetadata.readOnlyValue)")
+}
+
 // A noticeSpec is one cell.
 type noticeSpec struct {
 	name    string
@@ -373,22 +424,28 @@ func (n *noticeRun) cell(ctx context.Context, sp noticeSpec) cellResult {
 	}
 	time.Sleep(noticeSettle) // the subscription status and the properties are written a little after the contact
 	if sp.basis != "" {
-		pst, pb, _ := s.ctrl.do(ctx, "PATCH", "/crm/v3/objects/contacts/"+ct.ID, map[string]any{"properties": map[string]string{"hs_legal_basis": sp.basis}})
-		msg := fmt.Sprintf("legal basis set by the product key: status %d", pst)
+		// What the product code would do: ONE update with the outcome's own properties and the legal basis, by the product key, on a
+		// contact the form has just made. First what HubSpot holds of the basis between the form and the update.
+		before, _ := s.contactPropsOf(ctx, s.admin, ct.ID, "hs_legal_basis")
+		msg := "after the form, hs_legal_basis is " + s.shown(before["hs_legal_basis"])
+		pst, pb, _ := s.ctrl.do(ctx, "PATCH", "/crm/v3/objects/contacts/"+ct.ID, map[string]any{"properties": map[string]string{
+			hubspot.PropertyAccess: "approved", hubspot.PropertyUsername: "live-notice",
+			hubspot.PropertyDecidedAt: strconv.FormatInt(time.Now().UnixMilli(), 10), "hs_legal_basis": sp.basis}})
+		msg += fmt.Sprintf("; one update by the product key with the outcome properties and the basis: status %d", pst)
 		if pst != 200 {
 			msg += " " + errText(pb)
 			if m := missingScopes(pb); len(m) > 0 {
 				msg += " missing: " + strings.Join(m, ", ")
 			}
 		}
-		got, gst := s.contactPropsOf(ctx, s.ctrl, ct.ID, "hs_legal_basis")
+		got, gst := s.contactPropsOf(ctx, s.ctrl, ct.ID, "hs_legal_basis", hubspot.PropertyAccess)
 		switch {
 		case gst != 200:
 			msg += fmt.Sprintf("; read back by the product key: status %d", gst)
 		case got["hs_legal_basis"] == sp.basis:
-			msg += "; read back: the same value"
+			msg += "; read back by the product key: the same value; our outcome property: " + yn(got[hubspot.PropertyAccess] == "approved")
 		default:
-			msg += "; read back: a different value (" + strconv.Itoa(len(got["hs_legal_basis"])) + " characters)"
+			msg += "; read back by the product key: " + s.shown(got["hs_legal_basis"]) + "; our outcome property: " + yn(got[hubspot.PropertyAccess] == "approved")
 		}
 		res.note = noteJoin(res.note, msg)
 		time.Sleep(noticeSettleAfterSet)
@@ -429,14 +486,11 @@ func (s *suite) scenarioNotice(ctx context.Context) {
 	n := &noticeRun{s: s}
 	n.names = n.propertyNames(ctx)
 
-	// The legal basis property: its options are HubSpot's own, read from the account; each is tried afterwards, by the product key.
-	var options []string
-	if st, b, err := s.admin.do(ctx, "GET", "/crm/v3/properties/contacts/hs_legal_basis", nil); err == nil && st == 200 {
-		var ro bool
-		options, ro = optionValues(b)
-		s.rep.info(sec, "property hs_legal_basis", fmt.Sprintf("%d option values (%s), HubSpot's read-only flag: %s", len(options), strings.Join(options, ", "), yn(ro)))
-	} else {
-		s.rep.info(sec, "property hs_legal_basis", fmt.Sprintf("its definition could not be read (status %d): no cell sets it afterwards", st))
+	// The legal basis property was read first (legalBasisDefinition): its options are HubSpot's own and each is tried afterwards.
+	options := s.legalOptions
+	if s.legalReadOnly {
+		options = nil
+		s.rep.info(sec, "d: set afterwards", "cell d is over: HubSpot says the property is read-only")
 	}
 
 	li := func(basis string, withType bool, text string) map[string]any {
@@ -508,5 +562,65 @@ func (s *suite) scenarioNotice(ctx context.Context) {
 		s.rep.info(sec, "usable for a notice: summary", "none of the cells")
 	} else {
 		s.rep.info(sec, "usable for a notice: summary", strings.Join(yes, "; "))
+	}
+}
+
+// scenarioBasisKept measures what mattered for people who were there before: a contact that already has another legal basis must not
+// have it changed by the form alone. For each variant of the submission, a contact is made with a basis (an option that says customer when
+// the account has one), the form is sent for the same address, and the basis is read again.
+func (s *suite) scenarioBasisKept(ctx context.Context) {
+	const sec = "existing legal basis kept"
+	if !s.legalKnown || s.legalReadOnly || len(s.legalOptions) == 0 {
+		s.rep.info(sec, "skipped", "the property's definition is not known, or it is read-only: no contact can be made with a basis")
+		return
+	}
+	pre := s.legalOptions[0]
+	for _, o := range s.legalOptions {
+		if strings.Contains(strings.ToLower(o), "customer") {
+			pre = o
+			break
+		}
+	}
+	tick := func(v bool) []map[string]any {
+		return []map[string]any{{"value": v, "subscriptionTypeId": s.typeID, "text": "Newsletter."}}
+	}
+	li := map[string]any{"value": true, "legalBasis": "LEAD", "subscriptionTypeId": s.typeID, "text": noticeText}
+	variants := []struct {
+		name  string
+		legal map[string]any
+	}{
+		{"a: no legal part", nil},
+		{"b1: consent block, processing and newsletter not ticked", map[string]any{"consent": map[string]any{"consentToProcess": false, "text": noticeText, "communications": tick(false)}}},
+		{"c1: legitimate interest alone", map[string]any{"legitimateInterest": li}},
+		{"c2: legitimate interest and a newsletter answer not ticked", map[string]any{"legitimateInterest": li, "consent": map[string]any{"consentToProcess": false, "text": noticeText, "communications": tick(false)}}},
+	}
+	for _, v := range variants {
+		email := s.newEmail("kb")
+		st, b, err := s.admin.do(ctx, "POST", "/crm/v3/objects/contacts", map[string]any{"properties": map[string]string{
+			"email": email, "firstname": "Live", "lastname": "Before", "hs_legal_basis": pre}})
+		if err != nil || (st != 200 && st != 201) {
+			s.rep.info(sec, v.name, fmt.Sprintf("the contact with a basis could not be made: status %d %s", st, errText(b)))
+			continue
+		}
+		id := str(jsonOf(b), "id")
+		body := map[string]any{"submittedAt": strconv.FormatInt(time.Now().UnixMilli(), 10), "fields": s.noticeFields(email)}
+		if v.legal != nil {
+			body["legalConsentOptions"] = v.legal
+		}
+		fst, fb := s.rawSubmit(ctx, s.formNone, body)
+		if fst != 200 {
+			s.rep.info(sec, v.name, fmt.Sprintf("the form refused the submission: status %d %s | the basis cannot have changed", fst, errText(fb)))
+			continue
+		}
+		time.Sleep(noticeSettle)
+		after, gst := s.contactPropsOf(ctx, s.admin, id, "hs_legal_basis")
+		switch {
+		case gst != 200:
+			s.rep.info(sec, v.name, fmt.Sprintf("the contact could not be read again: status %d", gst))
+		case after["hs_legal_basis"] == pre:
+			s.rep.info(sec, v.name, "the basis is the same after the form: "+s.shown(pre)+" | usable for people who were there before: yes")
+		default:
+			s.rep.info(sec, v.name, "THE FORM CHANGED THE BASIS: before "+s.shown(pre)+", after "+s.shown(after["hs_legal_basis"])+" | usable for people who were there before: NO")
+		}
 	}
 }
