@@ -11,6 +11,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	userlifecyclev1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/userlifecycle/v1alpha1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -281,5 +282,21 @@ func TestComingBackWithTheMarkOffIsNotLeftOutOfTheAlert(t *testing.T) {
 		if _, ok := l.kv["limitedByConfig"]; ok {
 			t.Fatalf("line %+v says limitedByConfig although grants came back", l)
 		}
+	}
+}
+
+// The status that Observe wrote in a pass that also deletes is saved by the runtime after that pass: the object in hand took over the
+// version of the writes of the pass, so the runtime's write does not conflict.
+func TestADeletingPassSavesWhatObserveWrote(t *testing.T) {
+	x := newEndFx(t, fullEnd())
+	x.failList = true
+	_, err := x.r.Reconcile(context.Background(), reconcile.Request{NamespacedName: x.key})
+	t.Logf("Reconcile: %v", err)
+	if err != nil {
+		t.Fatalf("the pass ended with an error: %v", err)
+	}
+	got, _ := x.get(t)
+	if got.Status.LeftTotal == nil || *got.Status.LeftTotal != 3 {
+		t.Fatalf("saved leftTotal %v, calls %v", got.Status.LeftTotal, x.calls)
 	}
 }
