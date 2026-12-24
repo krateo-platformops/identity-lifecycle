@@ -348,7 +348,7 @@ sed 's/enabled: true/enabled: false/' <(awk '/^eventsReader:/{f=1} f{print}' "$W
 expect "$(grep -c 'enabled: false' "$W/values-off.yaml")" "1" "the values for the switch-off hold exactly one 'enabled: false' (the reader's)"
 # quiet first: the position must be still before it is compared
 read -r K R <<<"$(settle 90)"; sleep 12
-P0=$(pos_data); C0=$(ctrl_state); OBJ0=$(evobjs); REC0=$(rec_distinct); K0=$(kc_n)
+T0OFF=$(cm_t); C0=$(ctrl_state); OBJ0=$(evobjs); REC0=$(rec_distinct); K0=$(kc_n)
 [ "$C0" != "none" ] && pass "the main controller runs ($C0)" || fail "no main controller Deployment to compare: the 'no restart' row proves nothing"
 echo "INFO  objects of the reader's part before the switch-off: $OBJ0"
 echo "INFO  records before: $REC0, events in Keycloak: $K0"
@@ -360,15 +360,18 @@ done
 [ -n "$(kubectl -n $NS get pods -l app.kubernetes.io/component=events -o name 2>/dev/null)" ] && fail "a pod of the reader is still there" || pass "switched off: no pod of the reader"
 expect "$(kubectl -n $NS get cm il-events-position --ignore-not-found -o name)" "configmap/il-events-position" "switched off: the position ConfigMap stays"
 expect "$(kubectl -n $NS get lease il-events-lease --ignore-not-found -o name)" "lease.coordination.k8s.io/il-events-lease" "switched off: the Lease stays"
-expect "$(pos_data)" "$P0" "switched off: the position's data is byte for byte the same as before"
+# the reader may have written its position once more while it stopped: from here on nobody may touch it
+[ "$(cm_t)" -ge "$T0OFF" ] && pass "switched off: the position did not go back" || fail "switched off: the position went back"
+P0=$(pos_data); [ -n "$P0" ] && [ "$P0" != "null" ] && pass "control: the position holds data" || fail "control: the position holds no data"
 expect "$(ctrl_state)" "$C0" "the main controller was not restarted (same pods, uids, restart counts, Deployment generation and pod template: the upgrade changed nothing in its pod template, which holds only controller.*, image and extraEnv)"
 OBJ1=$(evobjs); echo "INFO  objects of the reader's part after the switch-off: $OBJ1"
-expect "$OBJ1" "configmap/il-events-position lease.coordination.k8s.io/il-events-lease " "switched off: of the reader's part exactly the ConfigMap and the Lease are left"
+expect "$OBJ1" "ConfigMap/il-events-position Lease/il-events-lease " "switched off: of the reader's part exactly the ConfigMap and the Lease are left"
 # While it is off: a sign-in and a wrong password. Keycloak stores them; nothing is written.
 signin ada app-a; signin ada app-a "$WRONGPW"; sleep 20
 K1=$(kc_n)
 expect "$((K1 - K0))" "2" "while it is off Keycloak stored the two new events (the check sees what the reader does not read)"
 expect "$(rec_distinct)" "$REC0" "while it is off nothing is written (records still $REC0)"
+expect "$(pos_data)" "$P0" "while it is off the position's data stays byte for byte the same"
 [ "$REC0" -gt 0 ] && pass "control: the same check finds the $REC0 records of before" || fail "control: the check found no records of before, so 'nothing is written' proves nothing"
 # On again
 helm upgrade il "$W/chart" -n $NS -f "$W/values.yaml" --wait --timeout 5m > "$W/il-on.log" 2>&1 && pass "helm upgrade with eventsReader.enabled=true again" || { fail "helm upgrade (on): $(tail -5 "$W/il-on.log")"; diagnose; }
@@ -386,12 +389,12 @@ rm -rf "$W/old" && mkdir -p "$W/old" && helm pull "$OLD_CHART_REF" ${OLD_CHART_V
 OLDTGZ=$(ls "$W"/old/*.tgz 2>/dev/null | head -1)
 if [ -n "$OLDTGZ" ]; then
   helm show values "$OLDTGZ" | grep -q '^eventsReader' && fail "control: the published chart already has an eventsReader key, so it is not 'the version without the key'" || pass "control: the published chart has no eventsReader key"
-  batch 2
-  P2=$(pos_data)
   helm upgrade il "$OLDTGZ" -n $NS -f "$W/values-nokey.yaml" --wait --timeout 5m > "$W/il-old.log" 2>&1 && pass "helm upgrade to the published chart, key out of the values: succeeds" || { fail "helm upgrade to the published chart: $(tail -5 "$W/il-old.log")"; }
   sleep 5
+  P2=$(pos_data)
+  batch 2; sleep 20
   OBJ2=$(evobjs); echo "INFO  objects of the reader's part under the published chart: $OBJ2"
-  expect "$OBJ2" "configmap/il-events-position lease.coordination.k8s.io/il-events-lease " "under the published chart: of the reader's part exactly the ConfigMap and the Lease are left"
+  expect "$OBJ2" "ConfigMap/il-events-position Lease/il-events-lease " "under the published chart: of the reader's part exactly the ConfigMap and the Lease are left"
   expect "$(pos_data)" "$P2" "under the published chart: the position's data is untouched"
   # forward again: the kept objects have no release owner now (a finding if helm refuses them)
   helm upgrade il "$W/chart" -n $NS -f "$W/values.yaml" --wait --timeout 5m > "$W/il-fwd.log" 2>&1 && pass "forward again to this chart with the reader on: helm takes the kept objects up" || { fail "FINDING: forward again is refused: $(tail -5 "$W/il-fwd.log")"; diagnose; }
