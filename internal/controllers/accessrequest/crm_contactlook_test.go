@@ -25,6 +25,8 @@ func TestAContactNotSeenIsShownByTheConditionAndSendsNothingAgain(t *testing.T) 
 	if h.hs.Calls(hsLook) != 1 {
 		t.Fatalf("a look before the first gap is over: %d look-ups", h.hs.Calls(hsLook))
 	}
+	// The copy itself reserves a minute for the outcome (copySettle in nextAttemptAt): that time is there before the look and the look leaves it.
+	beforeNext := h.get().Status.CRM.NextAttemptAt
 	h.advance(time.Minute + time.Second)
 	h.reconcile()
 	if h.hs.Calls(hsLook) != 2 {
@@ -40,8 +42,8 @@ func TestAContactNotSeenIsShownByTheConditionAndSendsNothingAgain(t *testing.T) 
 		t.Fatalf("the message names the address or says lost: %q", c.Message)
 	}
 	st := cr.Status.CRM
-	if st.Failures != 0 || st.NextAttemptAt != nil || st.ContactSeenAt != nil || st.ContactCheckedAt == nil || h.hs.Calls(hsForm) != 1 {
-		t.Fatalf("status %+v, forms %d: no failure, no retry time, no second form", st, h.hs.Calls(hsForm))
+	if st.Failures != 0 || !reflect.DeepEqual(st.NextAttemptAt, beforeNext) || st.ContactSeenAt != nil || st.ContactCheckedAt == nil || h.hs.Calls(hsForm) != 1 {
+		t.Fatalf("status %+v, forms %d: no failure, nextAttemptAt as the copy left it, no second form", st, h.hs.Calls(hsForm))
 	}
 }
 
