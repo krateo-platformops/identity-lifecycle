@@ -65,6 +65,7 @@ func request(clientID string, age time.Duration) *v1alpha1.AgentClientRequest {
 
 func (e *harness) kog(r *v1alpha1.AgentClientRequest, mutate func(*unstructured.Unstructured)) *unstructured.Unstructured {
 	u := buildKOG(r, ptr(opts()))
+	u.SetUID("kog-1")
 	if mutate != nil {
 		mutate(u)
 	}

@@ -809,6 +809,7 @@ func (e *external) sendEmail(ctx context.Context, cr *accessrequestv1alpha1.Acce
 // (uncached) and applies this pass's status onto it.
 func (e *external) persist(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest, mutate func(*accessrequestv1alpha1.AccessRequestStatus)) error {
 	mutate(&cr.Status)
+	uid := cr.UID // from before the first write: a refused one may leave cr changed
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		err := e.kube.Status().Update(ctx, cr)
 		if !kerrors.IsConflict(err) {
@@ -817,6 +818,9 @@ func (e *external) persist(ctx context.Context, cr *accessrequestv1alpha1.Access
 		fresh := &accessrequestv1alpha1.AccessRequest{}
 		if gerr := e.reader.Get(ctx, client.ObjectKeyFromObject(cr), fresh); gerr != nil {
 			return gerr
+		}
+		if fresh.UID != uid { // another request of the same name: nothing of this one is written to it
+			return kerrors.NewNotFound(accessrequestv1alpha1.SchemeGroupVersion.WithResource(accessrequestv1alpha1.AccessRequestResource).GroupResource(), cr.Name)
 		}
 		keep := fresh.Status.Audit // written by the retention sweep, not by this pass
 		fresh.Status = *cr.Status.DeepCopy()

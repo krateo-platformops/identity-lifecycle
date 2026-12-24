@@ -110,6 +110,10 @@ func (in *GroupMembershipSpec) DeepCopy() *GroupMembershipSpec {
 func (in *GroupMembershipStatus) DeepCopyInto(out *GroupMembershipStatus) {
 	*out = *in
 	in.ConditionedStatus.DeepCopyInto(&out.ConditionedStatus)
+	if in.UserIDObservedAt != nil {
+		in, out := &in.UserIDObservedAt, &out.UserIDObservedAt
+		*out = (*in).DeepCopy()
+	}
 	if in.Member != nil {
 		in, out := &in.Member, &out.Member
 		*out = new(bool)

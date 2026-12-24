@@ -27,7 +27,7 @@ set:
         name: kc
         key: secret
     confirmation:
-      linkBaseUrl: "https://cmp.example.com/request-access/confirm"
+      linkBaseUrl: "https://cmp.example.com/public/request-access-confirm"
     smtp:
       mailbox: noreply@example.com
       host: smtp.example.com

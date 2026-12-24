@@ -16,6 +16,7 @@ import (
 	"github.com/krateo-platformops/provider-runtime/pkg/meta"
 	"go.opentelemetry.io/otel"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -184,7 +185,7 @@ func (c *connector) adopt(ctx context.Context) error {
 			// Any GroupMembership of any namespace (the realm chart's, a tenant's)
 			// already asserts the membership it names: a second one would make
 			// two owners of one membership.
-			k := memberKey(gm.Spec.Username, coveredPath(gm, group), gm.Spec.IdentityProvider.Realm)
+			k := memberKey(gm.DeclaredUsername(), coveredPath(gm, group), gm.Spec.IdentityProvider.Realm)
 			if have[k] == nil || c.unfinished(gm) {
 				have[k] = gm
 			}
@@ -237,7 +238,7 @@ func (c *connector) adopt(ctx context.Context) error {
 		inGroup[n] = true
 	}
 	for _, gm := range have {
-		if c.unfinished(gm) && !inGroup[gm.Spec.Username] {
+		if c.unfinished(gm) && !inGroup[gm.DeclaredUsername()] {
 			if err := c.withdrawAdoption(ctx, gm); err != nil {
 				errs = append(errs, fmt.Errorf("user %q: %w", gm.Spec.Username, err))
 			}
@@ -247,7 +248,7 @@ func (c *connector) adopt(ctx context.Context) error {
 }
 
 // unfinished is a GroupMembership made by the adoption whose
-// reconciliation is still paused.
+// reconciliation is still paused, and that nobody is deleting.
 func (c *connector) unfinished(gm *v1alpha1.GroupMembership) bool {
 	_, ours := gm.Annotations[AnnotationAdopted]
 	return ours && gm.Namespace == c.opts.Namespace && meta.IsPaused(gm) && gm.DeletionTimestamp.IsZero()
@@ -292,15 +293,19 @@ func (c *connector) finishAdoption(ctx context.Context, r idp.GroupMemberReader,
 		return c.withdrawAdoption(ctx, gm)
 	}
 	if !(gm.Status.Member != nil && *gm.Status.Member && gm.Status.Phase == v1alpha1.PhaseMember) {
-		base := gm.DeepCopy()
-		gm.Status.Member = ptr.To(true)
-		gm.Status.Phase = v1alpha1.PhaseMember
-		gm.Status.GroupPath = gm.Spec.Group
-		if err := c.kube.Status().Patch(ctx, gm, client.MergeFrom(base)); err != nil {
+		wrote, err := c.patchAsRead(ctx, gm, c.unfinished, func(next *v1alpha1.GroupMembership) {
+			next.Status.Member = ptr.To(true)
+			next.Status.Phase = v1alpha1.PhaseMember
+			next.Status.GroupPath = next.Spec.Group
+		}, func(next *v1alpha1.GroupMembership, p client.Patch) error { return c.kube.Status().Patch(ctx, next, p) })
+		if err != nil {
 			return fmt.Errorf("cannot record the membership on GroupMembership %s: %w", gm.Name, err)
 		}
+		if !wrote {
+			return nil // finished, taken over or replaced since it was read: nothing to adopt
+		}
 	}
-	if err := c.unpause(ctx, gm); err != nil {
+	if resumed, err := c.unpause(ctx, gm, c.unfinished); err != nil || !resumed {
 		return err
 	}
 	c.log.Info("Adopted a member of the join group", "groupMembership", gm.Name, "group", gm.Spec.Group)
@@ -310,13 +315,49 @@ func (c *connector) finishAdoption(ctx context.Context, r idp.GroupMemberReader,
 	return nil
 }
 
-func (c *connector) unpause(ctx context.Context, gm *v1alpha1.GroupMembership) error {
-	base := gm.DeepCopy()
-	delete(gm.Annotations, meta.AnnotationKeyReconciliationPaused)
-	if err := c.kube.Patch(ctx, gm, client.MergeFrom(base)); err != nil {
-		return fmt.Errorf("cannot resume GroupMembership %s: %w", gm.Name, err)
+// unpause resumes the reconciliation of gm. It is false, and nothing is
+// written, when gm changed and is not to be resumed any more (patchAsRead).
+func (c *connector) unpause(ctx context.Context, gm *v1alpha1.GroupMembership, still func(*v1alpha1.GroupMembership) bool) (bool, error) {
+	wrote, err := c.patchAsRead(ctx, gm, still, func(next *v1alpha1.GroupMembership) {
+		delete(next.Annotations, meta.AnnotationKeyReconciliationPaused)
+	}, func(next *v1alpha1.GroupMembership, p client.Patch) error { return c.kube.Patch(ctx, next, p) })
+	if err != nil {
+		return false, fmt.Errorf("cannot resume GroupMembership %s: %w", gm.Name, err)
 	}
-	return nil
+	return wrote, nil
+}
+
+// patchAsRead patches gm only as it was read: the patch carries the
+// resourceVersion. A conflict is expected (the GroupMembership controller
+// writes its paused condition at about this time), so gm is read again
+// (uncached) and patched again, in the same pass. It is false, and nothing is
+// written, when what is read then is another object of the name, is for another
+// membership, or is not what still asks for.
+func (c *connector) patchAsRead(ctx context.Context, gm *v1alpha1.GroupMembership, still func(*v1alpha1.GroupMembership) bool,
+	mutate func(*v1alpha1.GroupMembership), patch func(*v1alpha1.GroupMembership, client.Patch) error) (bool, error) {
+	uid, spec, wrote := gm.UID, *gm.Spec.DeepCopy(), false
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		next := gm.DeepCopy()
+		mutate(next)
+		err := patch(next, client.MergeFromWithOptions(gm, client.MergeFromWithOptimisticLock{}))
+		if err == nil {
+			*gm, wrote = *next, true
+			return nil
+		}
+		if !kerrors.IsConflict(err) {
+			return err
+		}
+		fresh := &v1alpha1.GroupMembership{}
+		if gerr := c.reader.Get(ctx, client.ObjectKeyFromObject(gm), fresh); gerr != nil {
+			return gerr
+		}
+		if fresh.UID != uid || !provisioning.SameMembership(fresh.Spec, spec) || !still(fresh) {
+			return nil
+		}
+		*gm = *fresh
+		return err
+	})
+	return wrote, err
 }
 
 // withdrawAdoption removes an adoption of a user who is not a member (any
@@ -325,9 +366,10 @@ func (c *connector) unpause(ctx context.Context, gm *v1alpha1.GroupMembership) e
 // controller then runs its deletion path, whose Observe, finding no KOG object
 // for a deleted GroupMembership, reports it gone without reaching Create, so
 // no KOG object is made and the KOG never writes the membership. Nothing is
-// audited: nothing was done to the identity provider.
+// audited: nothing was done to the identity provider. Another object made
+// under the name since is neither deleted nor resumed.
 func (c *connector) withdrawAdoption(ctx context.Context, gm *v1alpha1.GroupMembership) error {
-	if err := c.kube.Delete(ctx, gm); err != nil && !kerrors.IsNotFound(err) {
+	if err := c.kube.Delete(ctx, gm, client.Preconditions{UID: &gm.UID}); err != nil && !kerrors.IsNotFound(err) {
 		return fmt.Errorf("cannot withdraw GroupMembership %s: %w", gm.Name, err)
 	}
 	cur := &v1alpha1.GroupMembership{}
@@ -335,8 +377,8 @@ func (c *connector) withdrawAdoption(ctx context.Context, gm *v1alpha1.GroupMemb
 	case kerrors.IsNotFound(err):
 	case err != nil:
 		return fmt.Errorf("cannot read GroupMembership %s: %w", gm.Name, err)
-	case meta.IsPaused(cur):
-		if err := c.unpause(ctx, cur); err != nil {
+	case cur.UID == gm.UID && meta.IsPaused(cur):
+		if _, err := c.unpause(ctx, cur, func(now *v1alpha1.GroupMembership) bool { return meta.IsPaused(now) }); err != nil {
 			return err
 		}
 	}

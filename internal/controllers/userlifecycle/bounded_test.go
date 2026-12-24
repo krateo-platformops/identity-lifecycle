@@ -140,7 +140,7 @@ func TestHashedLabelIsDeletedOnlyWithTheMatchingAnnotation(t *testing.T) {
 		}
 	}
 
-	if err := f.e.Update(ctx, cr); err != nil {
+	if err := f.e.Update(ctx, stored(t, f.e.kube, cr)); err != nil {
 		t.Fatal(err)
 	}
 	if len(f.policies) != 1 {
@@ -185,7 +185,7 @@ func TestPlainLabelNeedsNoAnnotation(t *testing.T) {
 	rb := labelledRB("grant") // labelled with testUser, no annotation
 	f := newFGFixture(t, rb)
 	cr := deactivatedUser()
-	if err := f.e.Update(context.Background(), cr); err != nil {
+	if err := f.e.Update(context.Background(), stored(t, f.e.kube, cr)); err != nil {
 		t.Fatal(err)
 	}
 	if len(f.policies) != 1 {
@@ -232,7 +232,7 @@ func TestIdentityResourceGuard(t *testing.T) {
 	}
 	f := newFGFixture(t)
 	f.e.dyn = dynfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
-		map[schema.GroupVersionResource]string{identityGVR: "IdentityMappingList"},
+		map[schema.GroupVersionResource]string{identityGVR: "IdentityMappingList", gmGVR: "GroupMembershipList"},
 		mk("vouched", map[string]interface{}{userlifecyclev1alpha1.UsernameAnnotation: u}),
 		mk("bare", nil))
 	cr := newUserLifecycle(userlifecyclev1alpha1.StateDeactivated)
@@ -243,7 +243,7 @@ func TestIdentityResourceGuard(t *testing.T) {
 	if *cr.Status.RemainingGrants != 1 || *cr.Status.SkippedForeignMatches != 1 {
 		t.Fatalf("remaining %d skipped %d, want 1 and 1", *cr.Status.RemainingGrants, *cr.Status.SkippedForeignMatches)
 	}
-	if err := f.e.Update(context.Background(), cr); err != nil {
+	if err := f.e.Update(context.Background(), stored(t, f.e.kube, cr)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.e.dyn.Resource(identityGVR).Namespace("tenant-a").Get(context.Background(), "bare", metav1.GetOptions{}); err != nil {

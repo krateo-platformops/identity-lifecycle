@@ -446,7 +446,7 @@ func (r *Reconciler) join(ctx context.Context, inv *v1alpha1.AccountInvitation) 
 		group := want.Spec.Group
 		if j.State == provisioning.JoinPending && waits(j.Membership, groupmembershipv1alpha1.ReasonUserIDMismatch) {
 			// The same for every group.
-			waiting, reason = fmt.Sprintf("the username %q now belongs to another account; the person was not added to group %s and no mail is sent. Give the name back to the person's account, or withdraw the invitation", inv.Spec.Username, group), v1alpha1.ReasonUserIDMismatch
+			waiting, reason = fmt.Sprintf("the account found for the username %q is not the one this invitation is for; the person was not added to group %s and no mail is sent. Withdraw the invitation, or restore the person's own account", inv.Spec.Username, group), v1alpha1.ReasonUserIDMismatch
 			break
 		}
 		switch {

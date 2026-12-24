@@ -6,6 +6,10 @@
 #  3. deletes the downstream identity custom resources labelled
 #     `identity.krateo.io/user=<username>`, so each service adapter
 #     de-provisions the native identity within the reconcile window.
+# With the userLifecycle settings of the chart on (docs/end-of-access.md) it also
+# marks the person's namespaces first, searches every binding of the cluster,
+# and says in the condition GrantsRemoved, status.left and status.leftTotal
+# when nothing names the person any more.
 apiVersion: identity.krateo.io/v1alpha1
 kind: UserLifecycle
 metadata:

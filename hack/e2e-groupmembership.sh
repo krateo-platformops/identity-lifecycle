@@ -25,14 +25,14 @@
 #      (Admitted=False NotAdmitted, the refusal verbatim); g2: a ValidatingAdmissionPolicy of this test denies the kind
 #      in one namespace: NotAdmitted shows, a control namespace never does, and lifting the policy converges to Member
 #   h. immutability: spec.group / spec.username / identityProvider.realm refuse an edit; the same value is accepted
-#   i. RBAC: exactly get/list/watch/create/delete on the KOG kind, no update, no patch
+#   i. RBAC: exactly get/list/watch/create/patch/delete on the KOG kind (patch only for the orphan annotation), no update
 # ARM=upgrade the released identity-lifecycle (UPGRADE_FROM) with memberships it wrote itself, then this tree:
 #   the membership is sampled once a second from before the upgrade to after it, the realm's admin events are
 #   counted, and the new objects are created: no sample reads "not a member", no DELETE reaches Keycloak.
 # Output: PASS / FAIL lines and one SUMMARY FAILS=N; exit status 1 on N > 0.
 set -uo pipefail
 
-ARM=${ARM:?ARM=fresh|upgrade}
+ARM=${ARM:?ARM=fresh|upgrade|back}
 IL_IMAGE=${IL_IMAGE:?IL_IMAGE}
 KOG_CHART=${KOG_CHART:?KOG_CHART (a keycloak-config-kog chart .tgz)}
 EXPECT_CONTEXT=${EXPECT_CONTEXT:?EXPECT_CONTEXT}
@@ -47,6 +47,7 @@ W=$(mktemp -d)
 export HELM_CONFIG_HOME=$W/helm/config HELM_CACHE_HOME=$W/helm/cache HELM_DATA_HOME=$W/helm/data
 [ "$(kubectl config current-context)" = "$EXPECT_CONTEXT" ] || { echo "wrong context: $(kubectl config current-context), want $EXPECT_CONTEXT"; exit 2; }
 [ "$ARM" = upgrade ] && [ -z "$UPGRADE_FROM" ] && { echo "ARM=upgrade needs UPGRADE_FROM"; exit 2; }
+[ "$ARM" = back ] && [ -z "$UPGRADE_FROM" ] && { echo "ARM=back needs UPGRADE_FROM"; exit 2; }
 
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 step() { echo; echo "== $(date -u +%H:%M:%SZ) $* =="; }
@@ -271,7 +272,7 @@ membership_events() { # membership_events OPERATION SINCE_MS USERNAME...  (count
 now_ms() { echo $(( $(date +%s) * 1000 )); }
 
 # fixtures: users, groups; /org-a/dev and /org-b/dev share the name "dev"
-for u in il-alice il-bob il-carol il-dave il-erin il-frank il-leaver il-stays il-denied-user il-vap-user il-ctl-user; do [ "$(mk_user $u)" = 201 ] || fatal "cannot create user $u"; done
+for u in il-alice il-bob il-carol il-dave il-erin il-frank il-leaver il-stays il-denied-user il-vap-user il-ctl-user il-idu il-rep il-rep2 il-gapctl2 il-wbctl il-twin1 il-twin2 il-twin3 il-gapctl il-up-id il.dot.user il-at@example.com il-at2@example.com rs.alpha rsalpha rs.beta rsbeta; do [ "$(mk_user $u)" = 201 ] || fatal "cannot create user $u"; done
 for g in org-a org-b il-flat tenants dup1 dup2; do [ "$(mk_group $g)" = 201 ] || fatal "cannot create group /$g"; done
 for g in "dev /org-a" "dev /org-b" "il-sub /tenants" "dup /dup1" "dup /dup2"; do set -- $g; [ "$(mk_group "$1" "$2")" = 201 ] || fatal "cannot create group $2/$1"; done
 [ -n "$(gid_by_path /org-a/dev)" ] && [ -n "$(gid_by_path /org-b/dev)" ] && [ "$(gid_by_path /org-a/dev)" != "$(gid_by_path /org-b/dev)" ] \
@@ -457,6 +458,47 @@ spec:
     realm: ${5:-$REALM}
 YAML
 }
+gm_id_yaml() { # gm_id_yaml NAME NAMESPACE ACCOUNT_ID GROUP: a membership by account id (no username, no label: the controller labels it)
+  cat <<YAML
+apiVersion: identity.krateo.io/v1alpha1
+kind: GroupMembership
+metadata:
+  name: $1
+  namespace: $2
+spec:
+  accountId: "$3"
+  group: "$4"
+  identityProvider:
+    realm: $REALM
+YAML
+}
+# the status field of the KeycloakUserGroupMembership that carries the account's current name (by account id)
+KOG_NAME_FIELD=.status.username
+records_for_uid() { # records_for_uid ACTION ACCOUNT_ID -> count of audit records of the action about that account id
+  audit_records | jq --arg a "$1" --arg u "$2" '[.[] | select(.a["krateo.action"] == $a and .a["krateo.audit.affected_user.uid"] == $u)] | length'
+}
+# watch_member USER GROUP_PATH OUTFILE: once a second, "<epoch> <1|0>" for "the user is in the group", until killed
+cat > $W/watch.sh <<'WATCH'
+#!/usr/bin/env bash
+set -u
+LOCAL=$1; USERNAME=$2; GROUP=$3; OUTF=$4
+tok=""; tokat=0
+gettok() {
+  local id sec
+  id=$(kubectl -n keycloak-system get secret keycloak-bootstrap-service -o jsonpath='{.data.client-id}' | base64 -d)
+  sec=$(kubectl -n keycloak-system get secret keycloak-bootstrap-service -o jsonpath='{.data.client-secret}' | base64 -d)
+  tok=$(curl -fsS "$LOCAL/realms/master/protocol/openid-connect/token" -d grant_type=client_credentials --data-urlencode "client_id=$id" --data-urlencode "client_secret=$sec" | jq -r .access_token); tokat=$(date +%s)
+}
+uid=""
+while :; do
+  [ $(( $(date +%s) - tokat )) -ge 40 ] && gettok
+  [ -z "$uid" ] && uid=$(curl -fsS -H "Authorization: Bearer $tok" "$LOCAL/admin/realms/master/users?username=$USERNAME&exact=true" | jq -r '.[0].id // empty')
+  inn=$(curl -fsS -H "Authorization: Bearer $tok" "$LOCAL/admin/realms/master/users/$uid/groups" 2>/dev/null | jq --arg p "$GROUP" '[.[] | select(.path == $p)] | length')
+  echo "$(date +%s) ${inn:-err}" >> "$OUTF"
+  sleep 1
+done
+WATCH
+chmod +x $W/watch.sh
 gm_field() { kc -n "${3:-$NS}" get $GM "$1" -o jsonpath="{$2}" 2>/dev/null; }
 gm_phase() { gm_field "$1" .status.phase "${2:-$NS}"; }
 gm_gone() { [ -z "$(kc -n "${2:-$NS}" get $GM "$1" -o name 2>/dev/null)" ]; }
@@ -464,6 +506,92 @@ kog_gone() { [ -z "$(kc -n "${2:-$NS}" get $KM "$1" -o name 2>/dev/null)" ]; }
 phase_is() { [ "$(gm_phase "$1" "${3:-$NS}")" = "$2" ]; }
 il_ready() { [ "$(kc -n $NS get deploy identity-lifecycle-controller -o jsonpath='{.status.readyReplicas}' 2>/dev/null)" = 1 ]; }
 
+way_back() { # way_back BY_NAME_OBJECT (il-bob, /tenants/il-sub) DESCRIPTION: this tree back to the published UPGRADE_FROM
+  step "W. the way back: this tree to the PUBLISHED $UPGRADE_FROM, with a membership by name ($2) and one by accountId"
+  # Before: $1 (il-bob, by name, written by $UPGRADE_FROM) and w-id (il-up-id, by accountId, written by this tree).
+  WP_ID=$(uid_of il-up-id)
+  gm_id_yaml w-id $NS "$WP_ID" /il-flat | kc apply -f - >/dev/null
+  until_cmd 72 5 phase_is w-id Member && in_group il-up-id /il-flat && pass "W. before: the object by accountId is Member and il-up-id is in /il-flat" || fail "W. before: w-id $(gm_phase w-id)"
+  expect "$(gm_phase $1)" Member "W. before: the object by name is Member"
+  LEAVE_BOB_BEFORE=$(records_for membership.leave il-bob)
+  # The CRDs chart goes back with the app chart: the served schema is the old one again (no spec.accountId, spec.username required).
+  helm upgrade il oci://ghcr.io/krateo-platformops/charts/identity-lifecycle --version "$UPGRADE_FROM" -n $NS -f $W/old-values.yaml --wait --timeout 5m > $W/wback.log 2>&1 \
+    && pass "W. helm upgrade il back to the published $UPGRADE_FROM" || fail "W. helm upgrade il back: $(tail -3 $W/wback.log)"
+  helm upgrade il-crds oci://ghcr.io/krateo-platformops/charts/identity-lifecycle-crds --version "$UPGRADE_FROM" -n $NS --wait > $W/wbackcrds.log 2>&1 \
+    && pass "W. helm upgrade il-crds back to the published $UPGRADE_FROM" || fail "W. helm upgrade il-crds back: $(tail -3 $W/wbackcrds.log)"
+  until_cmd 24 5 il_ready && pass "W. the published $UPGRADE_FROM controller is Ready" || fail "W. the published $UPGRADE_FROM controller is not Ready"
+  sleep 45
+  # What happens, measured and printed. The object by name is the contract: it stays Member and its person stays in the group.
+  expect "$(gm_phase $1)" Member "W. after: the object by name is still Member"
+  in_group il-bob /tenants/il-sub && pass "W. after: il-bob (by name) is still in /tenants/il-sub" || fail "W. after: il-bob left /tenants/il-sub"
+  expect "$(records_for membership.leave il-bob)" "$LEAVE_BOB_BEFORE" "W. after: no membership.leave record for il-bob"
+  echo "W. INFO the object by accountId on $UPGRADE_FROM: phase=$(gm_phase w-id) spec=$(kc -n $NS get $GM w-id -o jsonpath='{.spec}' 2>&1 | cut -c1-200)"
+  echo "W. INFO il-up-id holds $(held il-up-id); the KOG object of w-id: spec.accountId=$(kc -n $NS get $KM w-id -o jsonpath='{.spec.accountId}' 2>&1 | cut -c1-80)"
+  echo "W. INFO controller log (errors about w-id): $(kc -n $NS logs deploy/identity-lifecycle-controller 2>&1 | grep -i 'w-id' | tail -3 | cut -c1-300)"
+  # A new membership by name on the published version, as the control that the old controller works.
+  gm_yaml w-new $NS il-erin il-flat | kc apply -f - >/dev/null
+  until_cmd 72 5 phase_is w-new Member && in_group il-erin /il-flat && pass "W. control: a new membership by name is Member on $UPGRADE_FROM" || fail "W. control: w-new $(gm_phase w-new)"
+  # The supported order: delete the objects by accountId BEFORE going back. Here it is done after, to show whether it still works.
+  kc -n $NS delete $GM w-id --wait=false >/dev/null
+  case "$UPGRADE_FROM" in
+    0.2[0-9].*)
+      # MEASURED on the published 0.22.0 (CI, first run of this arm): the old CRD does not serve spec.accountId and requires spec.username, so
+      # the old controller cannot write the object any more: it stays on its finalizer after the delete, saying so. The person has left
+      # (the KOG object went), the objects by name are untouched. The way out is to delete the objects by accountId BEFORE going back, or to
+      # take the finalizer off the stuck ones.
+      sleep 90
+      gm_gone w-id && fail "W. the object by accountId was released on $UPGRADE_FROM (expected it to stay on its finalizer: the old CRD requires spec.username)" \
+        || pass "W. after: the object by accountId stays on its finalizer on $UPGRADE_FROM (delete these BEFORE going back)"
+      # where the old controller writes the reason: the condition Synced (Ready only says Deleting)
+      echo "W. INFO conditions of the stuck object: $(kc -n $NS get $GM w-id -o json | jq -c '[.status.conditions[]? | {type, reason, message: ((.message // "")[0:140])}]')"
+      case "$(gm_field w-id '.status.conditions[?(@.type=="Synced")].message')" in
+        *spec.username*) pass "W. after: its Synced condition says why: spec.username is required by the old CRD (Ready only says Deleting)";;
+        *) fail "W. after: no spec.username reason in its Synced condition: $(gm_field w-id '.status.conditions[?(@.type=="Synced")].message' | cut -c1-200)";;
+      esac
+      in_group il-up-id /il-flat && fail "W. after: il-up-id is still in /il-flat although its KOG object went" || pass "W. after: il-up-id left /il-flat (the KOG object was deleted)"
+      kc -n $NS patch $GM w-id --type=merge -p '{"metadata":{"finalizers":null}}' >/dev/null 2>&1; until_cmd 12 5 gm_gone w-id && pass "W. recovery: taking the finalizer off releases the stuck object" || fail "W. recovery: w-id remains"
+      LEAVE_UPID_BEFORE=$(records_for membership.leave il-up-id)
+      # The order that keeps everybody in the group: forward to this tree again; for the person of the object by accountId an object BY
+      # NAME is made and is a Member (with userId and groupPath); then the object by accountId is deleted (the person stays: the other one
+      # holds the membership); then the way back. The person is sampled once a second through all of it, with a control that sees a gap.
+      helm upgrade il-crds "$W/identity-lifecycle-crds" -n $NS --wait > $W/wfw1.log 2>&1 && helm upgrade il "$W/identity-lifecycle" -n $NS -f $W/values.yaml --wait --timeout 5m > $W/wfw2.log 2>&1 \
+        && pass "W. forward again to this tree" || fail "W. forward again: $(tail -3 $W/wfw1.log $W/wfw2.log)"
+      until_cmd 24 5 il_ready
+      gm_id_yaml w-id2 $NS "$WP_ID" /il-flat | kc apply -f - >/dev/null
+      until_cmd 72 5 phase_is w-id2 Member && in_group il-up-id /il-flat && pass "W. order: the object by accountId is Member again" || fail "W. order: w-id2 $(gm_phase w-id2)"
+      api PUT "/users/$(uid_of il-wbctl)/groups/$(gid_by_path /il-flat)" -o /dev/null
+      : > $OUT/watch-W.txt; : > $OUT/watch-W-ctl.txt
+      $W/watch.sh $LOCAL il-up-id /il-flat $OUT/watch-W.txt > $W/watchw1.log 2>&1 & WW1=$!
+      $W/watch.sh $LOCAL il-wbctl /il-flat $OUT/watch-W-ctl.txt > $W/watchw2.log 2>&1 & WW2=$!
+      until_cmd 30 2 eval 'test "$(wc -l < $OUT/watch-W.txt)" -ge 5' && pass "W. order: the samplers run" || fail "W. order: no samples"
+      gm_path_yaml w-bn $NS il-up-id /il-flat | kc apply -f - >/dev/null
+      until_cmd 72 5 phase_is w-bn Member && pass "W. order: an object by name for the same person is Member" || fail "W. order: w-bn $(gm_phase w-bn)"
+      [ "$(gm_field w-bn .status.userId)" = "$WP_ID" ] && [ -n "$(gm_field w-bn .status.groupPath)" ] && pass "W. order: it carries userId and groupPath" || fail "W. order: w-bn userId '$(gm_field w-bn .status.userId)' groupPath '$(gm_field w-bn .status.groupPath)'"
+      sleep 3
+      T_W=$(now_ms)
+      kc -n $NS delete $GM w-id2 --wait=false >/dev/null
+      api DELETE "/users/$(uid_of il-wbctl)/groups/$(gid_by_path /il-flat)" -o /dev/null   # the control loses its membership now
+      until_cmd 120 5 gm_gone w-id2 && pass "W. order: the object by accountId is deleted" || fail "W. order: w-id2 stuck"
+      in_group il-up-id /il-flat && pass "W. order: the person stays: the object by name holds the membership" || fail "W. order: il-up-id left"
+      helm upgrade il oci://ghcr.io/krateo-platformops/charts/identity-lifecycle --version "$UPGRADE_FROM" -n $NS -f $W/old-values.yaml --wait --timeout 5m > $W/wback2.log 2>&1 \
+        && helm upgrade il-crds oci://ghcr.io/krateo-platformops/charts/identity-lifecycle-crds --version "$UPGRADE_FROM" -n $NS --wait > $W/wback2c.log 2>&1 \
+        && pass "W. order: back to the published $UPGRADE_FROM, nothing by accountId left" || fail "W. order: back again: $(tail -3 $W/wback2.log)"
+      until_cmd 24 5 il_ready; sleep 40
+      kill $WW1 $WW2 2>/dev/null; wait $WW1 $WW2 2>/dev/null
+      WN=$(wc -l < $OUT/watch-W.txt | tr -d ' '); WG=$(awk '$2 != 1' $OUT/watch-W.txt | wc -l | tr -d ' '); WC=$(awk '$2 != 1' $OUT/watch-W-ctl.txt | wc -l | tr -d ' ')
+      echo "W. order: samples of the person: $WN, outside the group: $WG (control: $WC outside)"
+      expect "$WG" 0 "W. order: the person is NEVER out of the group, through the deletion and the way back (of $WN samples)"
+      [ "$WC" -ge 1 ] && pass "W. order: control: the same sampler sees $WC samples outside the group for a person who was removed" || fail "W. order: the control sampler saw no gap"
+      expect "$(gm_phase w-bn)" Member "W. order: the object by name is still Member on the published $UPGRADE_FROM"
+      expect "$(gm_phase $1)" Member "W. order: and the other object by name is still Member"
+      expect "$(records_for membership.leave il-up-id)" "$LEAVE_UPID_BEFORE" "W. order: no membership.leave record for the person"
+      ;;
+    *)
+      until_cmd 60 5 gm_gone w-id && pass "W. the object by accountId can be deleted on $UPGRADE_FROM" || echo "W. INFO w-id remains after deletion on $UPGRADE_FROM: $(kc -n $NS get $GM w-id -o jsonpath='{.metadata.finalizers} {.status.conditions}' 2>&1 | cut -c1-300)"
+      echo "W. INFO after: il-up-id holds $(held il-up-id)";;
+  esac
+  in_group il-bob /tenants/il-sub && pass "W. end: il-bob is still in /tenants/il-sub" || fail "W. end: il-bob left"
+}
 if [ "$ARM" = upgrade ]; then
   # -------------------------------------------------------------------------------------------------------------
   step "U1. the released identity-lifecycle $UPGRADE_FROM (charts from the registry), memberships written by it"
@@ -579,6 +707,22 @@ SAMPLER
   await_record membership.leave il-alice
   expect "$(records_for membership.leave il-alice)" 1 "audit: one membership.leave record for il-alice"
   expect "$(audit_records | jq -r '[.[] | select(.a["krateo.action"] == "membership.leave" and .a["krateo.audit.affected_user.name"] == "il-alice")][0].a["krateo.audit.membership.group"]')" /il-flat "audit: the membership.leave record names the group by its full path"
+
+  step "U6. objects of the released chart stay valid and Member; one is replaced by an object by accountId without the person leaving"
+  for g in up-sub up-flat2 up-new; do expect "$(gm_phase $g)" Member "U6. $g (written by $UPGRADE_FROM or by this tree) is Member under the new CRD"; done
+  expect "$(gm_field up-sub .spec.accountId)" "" "U6. an object of the released chart carries no accountId and was not changed by the upgrade"
+  expect "$(gm_field up-sub .status.username)" il-bob "U6. status.username is filled for an object of the released chart"
+  UP_ID=$(uid_of il-carol)
+  gm_id_yaml up-id $NS "$UP_ID" /il-flat | kc apply -f - >/dev/null
+  until_cmd 72 5 phase_is up-id Member && pass "U6. the object by accountId for il-carol is Member" || fail "U6. up-id: $(gm_phase up-id)"
+  kc -n $NS delete $GM up-flat2 --wait=false >/dev/null
+  until_cmd 120 5 gm_gone up-flat2 && pass "U6. the object written by $UPGRADE_FROM is deleted" || fail "U6. up-flat2 stuck"
+  in_group il-carol /il-flat && pass "U6. il-carol is still in /il-flat: the object by accountId holds the membership" || fail "U6. il-carol left the group while another object declared it"
+  expect "$(records_for membership.leave il-carol)" 0 "U6. audit: no membership.leave record for il-carol"
+  kc -n $NS delete $GM up-id --wait=false >/dev/null; until_cmd 120 5 gm_gone up-id
+  in_group il-carol /il-flat && fail "U6. il-carol is still in /il-flat after the last object" || pass "U6. the last object deleted: il-carol left"
+
+  way_back up-sub "written by $UPGRADE_FROM"
   echo "SUMMARY FAILS=$FAILS PASSES=$PASSES"
   [ "$FAILS" = 0 ]; exit $?
 fi
@@ -592,6 +736,23 @@ helm install il "$W/identity-lifecycle" -n $NS -f $W/values.yaml --wait --timeou
 until_cmd 24 5 il_ready && pass "identity-lifecycle is Ready" || fatal "identity-lifecycle not Ready"
 sleep 5
 kc -n $NS logs deploy/identity-lifecycle-controller 2>&1 | grep -q "GroupMembership controller starting" && pass "the GroupMembership controller started (the KOG kind is served)" || fail "the GroupMembership controller did not start: $(kc -n $NS logs deploy/identity-lifecycle-controller 2>&1 | grep -i groupmembership | tail -3)"
+
+if [ "$ARM" = back ]; then
+  # ARM=back: this tree is installed (above); it goes back to the published UPGRADE_FROM, which already delegates to the KOG.
+  { helm_values_common; cat <<YAML
+groupMemberships:
+  kog:
+    configurationRef:
+      name: keycloak-admin
+      namespace: $NS
+YAML
+  } > $W/old-values.yaml
+  gm_yaml w-name $NS il-bob il-sub | kc apply -f - >/dev/null
+  until_cmd 72 5 phase_is w-name Member && in_group il-bob /tenants/il-sub && pass "W. before: the object by name is Member and il-bob is in /tenants/il-sub" || fatal "W. before: w-name $(gm_phase w-name)"
+  way_back w-name "written by this tree"
+  echo "SUMMARY FAILS=$FAILS PASSES=$PASSES"
+  [ "$FAILS" = 0 ]; exit $?
+fi
 
 step "a/b. a membership by PATH into /org-a/dev joins that group only; the status follows the KOG"
 gm_path_yaml il-alice-dev $NS il-alice /org-a/dev | kc apply -f - >/dev/null
@@ -719,8 +880,8 @@ out=$(gm_yaml bad-bare $NS il-dave nosuchgroup | sed '/baseURL/d' | kc apply -f 
 [ $rc != 0 ] && echo "$out" | grep -q "bare name" && pass "a bare-name group without the credentials to resolve it is refused at admission" || fail "bare name without credentials was not refused (rc=$rc): $out"
 SA=system:serviceaccount:$NS:identity-lifecycle-controller
 can() { kc auth can-i "$1" "$2.keycloak.ogen.krateo.io" --as "$SA" -n $NS 2>/dev/null; }
-for v in get list watch create delete; do expect "$(can $v keycloakusergroupmemberships)" yes "RBAC: the controller may $v keycloakusergroupmemberships"; done
-for v in update patch deletecollection; do expect "$(can $v keycloakusergroupmemberships)" no "RBAC: the controller may NOT $v keycloakusergroupmemberships"; done
+for v in get list watch create patch delete; do expect "$(can $v keycloakusergroupmemberships)" yes "RBAC: the controller may $v keycloakusergroupmemberships (patch only for the orphan annotation)"; done
+for v in update deletecollection; do expect "$(can $v keycloakusergroupmemberships)" no "RBAC: the controller may NOT $v keycloakusergroupmemberships"; done
 expect "$(can create keycloakusers)" no "RBAC (negative control): the controller may not create another KOG kind (keycloakusers)"
 
 step "d. deleting a GroupMembership leaves the group, and only that one"
@@ -781,6 +942,195 @@ until_cmd 60 5 eval 'test "$(kc get userlifecycles.identity.krateo.io il-leaver 
 [ "$(user_enabled il-leaver)" = false ] && pass "LEAVER: the account is disabled" || fail "the account is not disabled"
 in_group il-stays /org-a/dev && gm_field st-a .metadata.name >/dev/null && pass "LEAVER (control): il-stays is still in /org-a/dev and his GroupMembership remains" || fail "LEAVER (control): il-stays lost his membership"
 expect "$(gm_phase st-a)" Member "LEAVER (control): st-a is still Member"
+
+step "k. memberships bound to an account id: the join, the admission rules, a rename, two objects for one membership"
+SA_ID=$(uid_of il-idu)
+gm_id_yaml id-join $NS "$SA_ID" /org-a/dev | kc apply -f - >/dev/null
+until_cmd 72 5 phase_is id-join Member && pass "K1. a membership by accountId is Member" || fail "K1. id-join phase $(gm_phase id-join): $(gm_field id-join '.status.conditions[?(@.type=="Ready")].message')"
+in_group il-idu /org-a/dev && pass "K1. the person is in /org-a/dev (read from Keycloak)" || fail "K1. il-idu holds $(held il-idu)"
+expect "$(gm_field id-join .status.userId)" "$SA_ID" "K1. status.userId is the id the person was found by"
+expect "$(gm_field id-join .status.username)" il-idu "K1. status.username is what the account is called"
+KOGJ=$(kc -n $NS get $KM id-join -o json)
+expect "$(echo "$KOGJ" | jq -r '.spec.accountId // "none"')" "$SA_ID" "K1. the KOG object carries spec.accountId"
+expect "$(echo "$KOGJ" | jq -r '.spec.username // "none"')" none "K1. the KOG object carries no spec.username (the person is found by the id alone)"
+gm_label() { kc -n $NS get $GM "$1" -o jsonpath='{.metadata.labels.identity\.krateo\.io/user}' 2>/dev/null; }
+label_is() { [ "$(gm_label "$1")" = "$2" ]; }
+until_cmd 24 5 label_is id-join il-idu; expect "$(gm_label id-join)" il-idu "K1. the user label is the name the provider reports (the leaver finds it by it)"
+has_join_record() { test "$(records_for_uid membership.join "$1")" -ge 1; }
+until_cmd 24 5 has_join_record "$SA_ID"
+expect "$(records_for_uid membership.join "$SA_ID")" 1 "K1. audit: one membership.join record, carrying the account id as affected_user.uid"
+expect "$(audit_records | jq -r --arg u "$SA_ID" '[.[] | select(.a["krateo.action"] == "membership.join" and .a["krateo.audit.affected_user.uid"] == $u)][0].a["krateo.audit.incomplete"] // "none"')" none "K1. audit: a join without the name yet is not marked incomplete"
+BOGUS=00000000-0000-4000-8000-00000000dead
+gm_id_yaml id-nobody $NS "$BOGUS" /org-a/dev | kc apply -f - >/dev/null
+until_cmd 36 5 phase_is id-nobody WaitingForUser && pass "K1. an id nobody has: WaitingForUser, not an error" || fail "K1. id-nobody phase $(gm_phase id-nobody)"
+gm_field id-nobody '.status.conditions[?(@.type=="Ready")].message' | grep -q "no account with id" && pass "K1. the reason says that no account has that id" || fail "K1. the reason: $(gm_field id-nobody '.status.conditions[?(@.type=="Ready")].message')"
+expect "$(gm_field id-nobody .status.username)" "" "K1. no name is invented for an account that is not there"
+kc -n $NS delete $GM id-nobody --wait=false >/dev/null; until_cmd 36 5 gm_gone id-nobody && pass "K1. a membership waiting for an id can be deleted" || fail "K1. id-nobody stuck"
+# the admission rules
+adm_try() { # adm_try EXPECTED_WORDS YAML...  (the object must be refused, with these words)
+  local words=$1; shift; local out rc; out=$(printf '%s\n' "$@" | kc apply -f - 2>&1); rc=$?
+  [ $rc != 0 ] && echo "$out" | grep -q "$words" && pass "K2. refused: $words" || fail "K2. not refused with '$words' (rc=$rc): $out"
+}
+adm_try "exactly one of username and accountId" "$(gm_id_yaml bad-both $NS "$SA_ID" /org-a/dev | sed 's/^spec:/spec:\n  username: il-idu/')"
+adm_try "exactly one of username and accountId" "$(gm_id_yaml bad-none $NS "$SA_ID" /org-a/dev | sed '/accountId/d')"
+adm_try "expectedUserId is allowed only together with username" "$(gm_id_yaml bad-exp $NS "$SA_ID" /org-a/dev | sed 's/^spec:/spec:\n  expectedUserId: "x"/')"
+out=$(kc -n $NS patch $GM id-join --type merge -p '{"spec":{"accountId":"other"}}' 2>&1); rc=$?
+[ $rc != 0 ] && echo "$out" | grep -q "accountId is immutable" && pass "K2. spec.accountId is immutable" || fail "K2. accountId change not refused (rc=$rc): $out"
+out=$(kc -n $NS patch $GM il-bob-dev --type merge -p "{\"spec\":{\"accountId\":\"$SA_ID\"}}" 2>&1); rc=$?
+[ $rc != 0 ] && pass "K2. an accountId cannot be added to an existing membership by name" || fail "K2. accountId was added to a membership by name"
+out=$(kc -n $NS patch $GM id-join --type merge -p '{"spec":{"username":"il-idu"}}' 2>&1); rc=$?
+[ $rc != 0 ] && pass "K2. a username cannot be added to an existing membership by id" || fail "K2. username was added to a membership by id"
+kc -n $NS patch $GM id-join --type merge -p "{\"spec\":{\"accountId\":\"$SA_ID\",\"group\":\"/org-a/dev\"}}" >/dev/null 2>&1 && pass "K2. positive control: patching the same values is accepted" || fail "K2. the same values were refused"
+
+# a rename: the account is found by its id, whatever it is called
+api PUT "" -d "$(api GET "" | jq -c '. + {editUsernameAllowed: true}')" -o /dev/null -w ''
+api PUT "/users/$SA_ID" -d '{"username":"il-idu-renamed"}' -o /dev/null
+[ "$(api GET "/users/$SA_ID" | jq -r .username)" = il-idu-renamed ] && pass "K3. precondition: the account is now called il-idu-renamed (read from Keycloak)" || fail "K3. the rename did not take: $(api GET "/users/$SA_ID" | jq -r .username)"
+renamed() { [ "$(gm_field id-join .status.username)" = il-idu-renamed ]; }
+until_cmd 72 5 renamed && pass "K3. status.username follows the rename" || fail "K3. status.username is $(gm_field id-join .status.username) (kog: $(kc -n $NS get $KM id-join -o jsonpath="{$KOG_NAME_FIELD}"))"
+expect "$(gm_phase id-join)" Member "K3. still Member after the rename"
+in_group il-idu-renamed /org-a/dev && pass "K3. the renamed person is still in the group" || fail "K3. not in the group"
+until_cmd 24 5 label_is id-join il-idu-renamed && pass "K3. the user label follows the new name" || fail "K3. the label is $(gm_label id-join)"
+kc -n $NS delete $GM id-join --wait=false >/dev/null; until_cmd 120 5 gm_gone id-join && pass "K3. the renamed person's membership is deleted" || fail "K3. id-join stuck"
+in_group il-idu-renamed /org-a/dev && fail "K3. the person is still in the group after the only object was deleted" || pass "K3. the last object deleted: the person left"
+
+# two objects for one membership: one object replaced by the other, the person never out of the group, and no DELETE of the
+# membership reaches Keycloak until the last object is deleted. k4_order LABEL PERSON CONTROL FIRST: FIRST is the one deleted first
+# (name: the object by username, id: the object by accountId); the other stays until the end.
+k4_order() {
+  local K=$1 P=$2 C=$3 FIRST=$4 OBJ=$(echo "$1" | tr A-Z a-z) FO LO; local NAMEOBJ="$OBJ-name" IDOBJ="$OBJ-id" # object names are lower case
+  if [ "$FIRST" = name ]; then FO=$NAMEOBJ; LO=$IDOBJ; else FO=$IDOBJ; LO=$NAMEOBJ; fi
+gm_path_yaml $NAMEOBJ $NS $P /org-a/dev | kc apply -f - >/dev/null
+until_cmd 72 5 phase_is $NAMEOBJ Member && in_group $P /org-a/dev && pass "$K. the object by username is Member and the person is in the group" || fail "$K. $NAMEOBJ: $(gm_phase $NAMEOBJ)"
+gm_id_yaml $IDOBJ $NS "$(uid_of $P)" /org-a/dev | kc apply -f - >/dev/null
+until_cmd 72 5 phase_is $IDOBJ Member && pass "$K. the object by accountId for the same person is Member too" || fail "$K. $IDOBJ: $(gm_phase $IDOBJ)"
+expect "$(gm_field $IDOBJ .status.userId)" "$(gm_field $NAMEOBJ .status.userId)" "$K. both objects name the person by the same id (compared by status.userId)"
+# control person: the sampler must see a gap when there is one
+api PUT "/users/$(uid_of $C)/groups/$(gid_by_path /org-a/dev)" -o /dev/null
+: > $OUT/watch-$K.txt; : > $OUT/watch-$K-ctl.txt
+$W/watch.sh $LOCAL $P /org-a/dev $OUT/watch-$K.txt > $W/watch1.log 2>&1 & W1=$!
+$W/watch.sh $LOCAL $C /org-a/dev $OUT/watch-$K-ctl.txt > $W/watch2.log 2>&1 & W2=$!
+until_cmd 30 2 eval 'test "$(wc -l < $OUT/watch-$K.txt)" -ge 5' && pass "$K. the samplers run" || fail "$K. no samples: $(cat $W/watch1.log)"
+sleep 3
+T_DEL=$(now_ms)
+kc -n $NS delete $GM $FO --wait=false >/dev/null
+api DELETE "/users/$(uid_of $C)/groups/$(gid_by_path /org-a/dev)" -o /dev/null   # the control loses its membership now
+until_cmd 120 5 gm_gone $FO && pass "$K. the first object ($FO) is gone (finalizer released)" || fail "$K. $FO stuck"
+kog_gone $FO && pass "$K. its KOG object is gone" || fail "$K. the KOG object of $FO remains"
+sleep 25 # the other object's KOG object reconciles for a while after: a gap would show here
+kill $W1 $W2 2>/dev/null; wait $W1 $W2 2>/dev/null
+N=$(wc -l < $OUT/watch-$K.txt | tr -d ' '); GAPS=$(awk '$2 != 1' $OUT/watch-$K.txt | wc -l | tr -d ' ')
+echo "$K. samples of the person: $N, outside the group: $GAPS (first $(head -1 $OUT/watch-$K.txt | cut -d' ' -f1), last $(tail -1 $OUT/watch-$K.txt | cut -d' ' -f1), the delete at $((T_DEL/1000)))"
+[ "$N" -ge 30 ] && [ "$(awk -v t=$((T_DEL/1000)) '$1 >= t' $OUT/watch-$K.txt | wc -l | tr -d ' ')" -ge 20 ] && pass "$K. enough samples, $(awk -v t=$((T_DEL/1000)) '$1 >= t' $OUT/watch-$K.txt | wc -l | tr -d ' ') of them after the delete" || fail "$K. too few samples"
+expect "$GAPS" 0 "$K. the person is NEVER out of the group while one object is replaced by the other (of $N samples)"
+CG=$(awk '$2 != 1' $OUT/watch-$K-ctl.txt | wc -l | tr -d ' ')
+[ "$CG" -ge 1 ] && pass "$K. control: the same sampler sees $CG samples outside the group for a person whose membership was removed" || fail "$K. the control sampler saw no gap: it could not have seen one"
+in_group $P /org-a/dev && pass "$K. after the replacement the person is in the group, held by the object that was not deleted" || fail "$K. the person is not in the group"
+expect "$(records_for membership.leave $P)" 0 "$K. audit: no membership.leave record: the person did not leave"
+expect "$(kc -n $NS get events --field-selector involvedObject.name=$FO -o json | jq '[.items[] | select(.reason == "IdentityProviderGroupKept")] | length')" 1 "$K. the first object says that the membership stays (event IdentityProviderGroupKept)"
+expect "$(kc -n $NS get events --field-selector involvedObject.name=$FO -o json | jq '[.items[] | select(.reason == "IdentityProviderGroupLeft")] | length')" 0 "$K. (control) and never that it left"
+expect "$(membership_events DELETE $((T_DEL/1000*1000)) $P)" 0 "$K. no DELETE of the membership reached Keycloak while one object held it"
+kc -n $NS delete $GM $LO --wait=false >/dev/null; until_cmd 120 5 gm_gone $LO && pass "$K. the last object is deleted" || fail "$K. $LO stuck"
+in_group $P /org-a/dev && fail "$K. the person is still in the group after the last object was deleted" || pass "$K. deleting the last object leaves the group"
+until_cmd 24 5 eval 'test "$(records_for membership.leave $P)" -ge 1'
+expect "$(records_for membership.leave $P)" 1 "$K. audit: exactly one membership.leave record, for the last object (positive control for the zero above)"
+until_cmd 12 5 eval '[ "$(membership_events DELETE $((T_DEL/1000*1000)) $P)" -ge 1 ]' && pass "$K. positive control: a DELETE of the membership reached Keycloak after the last object was deleted" || fail "$K. no DELETE event after the last object: the detector could not have seen one"
+}
+
+# K4: the object by username goes first; K4b: the object by accountId goes first and the one by username stays
+k4_order K4 il-rep il-gapctl name
+k4_order K4b il-rep2 il-gapctl2 id
+
+# both deleted at the same moment: the person must leave (three rounds, each with its own person)
+for u in il-twin1 il-twin2 il-twin3; do
+  TID=$(uid_of $u)
+  gm_path_yaml "$u-a" $NS $u /il-flat | kc apply -f - >/dev/null
+  gm_id_yaml "$u-b" $NS "$TID" /il-flat | kc apply -f - >/dev/null
+  until_cmd 72 5 phase_is "$u-a" Member && until_cmd 72 5 phase_is "$u-b" Member && in_group $u /il-flat && pass "K5. $u: both objects are Member and the person is in /il-flat" || fail "K5. $u: $(gm_phase $u-a) $(gm_phase $u-b)"
+  kc -n $NS delete $GM "$u-a" "$u-b" --wait=false >/dev/null
+  until_cmd 120 5 eval "gm_gone $u-a && gm_gone $u-b" && pass "K5. $u: both objects released" || fail "K5. $u: stuck: $(kc -n $NS get $GM -o name | tr '\n' ' ')"
+  in_group $u /il-flat && fail "K5. $u is still in /il-flat after BOTH objects were deleted" || pass "K5. $u left the group: both deleted at the same moment, the person leaves"
+  kog_gone "$u-a" && kog_gone "$u-b" && pass "K5. $u: both KOG objects are gone" || fail "K5. $u: a KOG object remains"
+done
+
+ul_deactivate() { # ul_deactivate NAME USERNAME
+  kc apply -f - >/dev/null <<YAML
+apiVersion: identity.krateo.io/v1alpha1
+kind: UserLifecycle
+metadata:
+  name: $1
+spec:
+  username: $2
+  state: Deactivated
+  identityResources:
+    - group: identity.krateo.io
+      version: v1alpha1
+      resource: groupmemberships
+  identityProvider:
+    type: keycloak
+    baseURL: $KC_URL
+    realm: $REALM
+    clientID: $IDP_CLIENT_ID
+    clientSecretRef:
+      name: identity-lifecycle-idp
+      namespace: krateo-system
+      key: clientSecret
+YAML
+}
+# usernames with a dot and with an @, by username with expectedUserId, up to Member and away again; the object name,
+# the label and the events must be able to hold such a name
+for pair in "dotname il.dot.user" "atname il-at@example.com" "atlabel il-at2@example.com"; do
+  set -- $pair; GN=$1; UN=$2; UID_=$(uid_of "$UN")
+  [ -n "$UID_" ] || { fail "K6. fixture $UN missing"; continue; }
+  # a username with an @ cannot be a label value: it is applied WITHOUT the label and the controller sets its own bounded form
+  # atlabel: no expectedUserId and no accountId, the only link of the object to the person is the bounded label and its annotation
+  k6_id() { if [ "$GN" = atlabel ]; then cat; else sed "s|^  group:|  expectedUserId: \"$UID_\"\n  group:|"; fi; }
+  k6_label() { if [ "$GN" != dotname ]; then sed '/identity.krateo.io\/user:/d;/^  labels:$/d'; else cat; fi; }
+  gm_path_yaml "n-$GN" $NS "$UN" /org-b/dev | k6_label | k6_id | kc apply -f - > $W/k6.out 2>&1 && pass "K6. $UN: a membership by username with expectedUserId is admitted" || { fail "K6. $UN refused: $(cat $W/k6.out)"; continue; }
+  until_cmd 72 5 phase_is "n-$GN" Member && in_group "$UN" /org-b/dev && pass "K6. $UN: Member, and in /org-b/dev (read from Keycloak)" || fail "K6. $UN: $(gm_phase n-$GN): $(gm_field n-$GN '.status.conditions[?(@.type=="Ready")].message')"
+  expect "$(gm_field n-$GN .status.userId)" "$UID_" "K6. $UN: status.userId is its id"
+  expect "$(gm_field n-$GN .status.username)" "$UN" "K6. $UN: status.username holds the name"
+  until_cmd 24 5 eval '[ -n "$(gm_label n-$GN)" ]'
+  echo "K6. $UN: label=$(gm_label n-$GN) annotation=$(kc -n $NS get $GM n-$GN -o jsonpath='{.metadata.annotations.identity\.krateo\.io/username}')"
+  [ -n "$(gm_label n-$GN)" ] && pass "K6. $UN: the user label is set (a form the label can hold)" || fail "K6. $UN: no user label"
+  kc -n $NS get events --field-selector involvedObject.name=n-$GN -o json | jq -r '.items[] | .reason + ": " + .message' | head -5
+  if [ "$GN" != dotname ]; then
+    # the leaver finds this object all the same: atname by the id it declares and by its bounded label form; atlabel by the bounded label form alone
+    ul_deactivate "k6-$GN" "$UN"
+    until_cmd 120 5 gm_gone "n-$GN" && pass "K6. $UN: a UserLifecycle that deactivates the person deletes this membership" || fail "K6. n-$GN remains after the person left"
+  else
+    kc -n $NS delete $GM "n-$GN" --wait=false >/dev/null; until_cmd 120 5 gm_gone "n-$GN" && pass "K6. $UN: deleted" || fail "K6. n-$GN stuck"
+  fi
+  in_group "$UN" /org-b/dev && fail "K6. $UN is still in the group" || pass "K6. $UN left the group"
+done
+
+step "r. two people whose names differ only in a dot: the one who leaves loses their membership, the other one's stays"
+# rs.alpha / rsalpha and rs.beta / rsbeta differ only in a dot. Arm 1: the leaver's membership is by account id, the other
+# person's by username with expectedUserId. Arm 2: both are by username with expectedUserId. The control is a membership of
+# the leaver's own username with the user label and no id: the search must still find what the label finds.
+gm_expected_yaml() { gm_path_yaml "$1" $NS "$2" "$4" | sed "s|^  group:|  expectedUserId: \"$3\"\n  group:|"; }
+RA_ID=$(uid_of rs.alpha); RB_ID=$(uid_of rs.beta); OA_ID=$(uid_of rsalpha); OB_ID=$(uid_of rsbeta)
+for v in "$RA_ID" "$RB_ID" "$OA_ID" "$OB_ID"; do [ -n "$v" ] || fatal "R7. a fixture user is missing"; done
+gm_id_yaml r7-a-leaver $NS "$RA_ID" /org-a/dev | kc apply -f - >/dev/null
+gm_expected_yaml r7-a-other rsalpha "$OA_ID" /org-a/dev | kc apply -f - >/dev/null
+gm_expected_yaml r7-b-leaver rs.beta "$RB_ID" /org-b/dev | kc apply -f - >/dev/null
+gm_expected_yaml r7-b-other rsbeta "$OB_ID" /org-b/dev | kc apply -f - >/dev/null
+gm_path_yaml r7-b-label $NS rs.beta /il-flat | kc apply -f - >/dev/null
+for o in r7-a-leaver r7-a-other r7-b-leaver r7-b-other r7-b-label; do
+  until_cmd 72 5 phase_is $o Member && pass "R7. $o is Member" || fail "R7. $o: $(gm_phase $o)"
+done
+in_group rs.alpha /org-a/dev && in_group rsalpha /org-a/dev && in_group rs.beta /org-b/dev && in_group rsbeta /org-b/dev && pass "R7. all four people are in their groups (read from Keycloak)" || fail "R7. precondition: $(held rs.alpha) $(held rsalpha) $(held rs.beta) $(held rsbeta)"
+echo "R7. labels: leaver-a=$(gm_label r7-a-leaver) other-a=$(gm_label r7-a-other) leaver-b=$(gm_label r7-b-leaver) other-b=$(gm_label r7-b-other)"
+ul_deactivate r7-alpha rs.alpha; ul_deactivate r7-beta rs.beta
+r7_done() { ! in_group rs.alpha /org-a/dev && ! in_group rs.beta /org-b/dev && ! in_group rs.beta /il-flat; }
+until_cmd 120 5 r7_done && pass "R7. both leavers are out of their groups" || fail "R7. leavers still hold $(held rs.alpha) $(held rs.beta)"
+for o in r7-a-leaver r7-b-leaver r7-b-label; do until_cmd 60 5 gm_gone $o && pass "R7. the leaver's membership $o was deleted" || fail "R7. $o remains"; done
+for o in r7-a-other r7-b-other; do
+  gm_gone $o && fail "R7. $o, the other person's membership, was deleted" || pass "R7. $o, the other person's membership, stays"
+done
+in_group rsalpha /org-a/dev && in_group rsbeta /org-b/dev && pass "R7. the other people are still in their groups" || fail "R7. the other people lost a group: $(held rsalpha) $(held rsbeta)"
+expect "$(gm_phase r7-a-other)" Member "R7. the other person's membership is still Member (arm 1)"
+expect "$(gm_phase r7-b-other)" Member "R7. the other person's membership is still Member (arm 2)"
 
 step "f. audit records"
 until_cmd 24 5 eval 'test "$(records_for membership.leave il-leaver)" -ge 3'

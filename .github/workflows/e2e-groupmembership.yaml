@@ -5,17 +5,19 @@ name: e2e-groupmembership
 # and derives the status from it. "fresh": this tree's charts and an image built from it (path membership that does
 # not touch the same-named group of another parent, bare-name compatibility, delete, the leaver, the audit records, the
 # namespace allowlist, immutability, RBAC). "upgrade": a RELEASED identity-lifecycle that wrote the memberships itself,
-# upgraded to this tree while the membership is sampled once a second and the realm's admin events are counted.
+# upgraded to this tree while the membership is sampled once a second and the realm's admin events are counted. "back": this
+# tree installed, then the way back to the published 0.22.0 (the version people go back to), with a membership by name and one by
+# accountId: what happens to each and to the people.
 # No credentials: every Secret is generated per run, kept in the cluster and never printed.
 #
 # The KOG chart: the published keycloak-config-kog chart KOG_VERSION (oci://ghcr.io/krateo-blueprints/charts), the first
-# release with spec.expectedUserId on KeycloakUserGroupMembership (0.23.0 was the first to serve the kind); a workflow_dispatch input can try another published version.
+# release with spec.accountId on KeycloakUserGroupMembership is 0.32.0; a workflow_dispatch input can try another published version.
 on:
   workflow_dispatch:
     inputs:
       kog_version:
         description: Published keycloak-config-kog chart version
-        default: "0.29.0"
+        default: "0.32.0"
   pull_request:
     paths:
       - hack/e2e-groupmembership.sh
@@ -69,8 +71,11 @@ jobs:
           - arm: upgrade
             from: "0.11.0"
             min_pass: "40"
+          - arm: back
+            from: "0.22.0"
+            min_pass: "8"
     env:
-      KOG_VERSION: ${{ inputs.kog_version || '0.29.0' }}
+      KOG_VERSION: ${{ inputs.kog_version || '0.32.0' }}
       OASGEN_VERSION: "1.15.0"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

@@ -434,6 +434,15 @@ func TestRecordsPassAuditschema(t *testing.T) {
 		{"leave refused", func() *auditFixture {
 			return newAuditFixture(t, logger, map[string]bool{"delete": true}, memberKOG(newAuditFixture(t, nil, nil), true))
 		}, func(f *auditFixture) { f.settle(t); _ = f.e.Delete(ctx, f.cr) }, 1},
+		{"join by account id (name not known yet)", func() *auditFixture { return byIDFixture(newAuditFixture(t, logger, nil)) },
+			func(f *auditFixture) { f.settle(t); _ = f.e.Create(ctx, f.cr) }, 1},
+		{"leave by account id", func() *auditFixture {
+			f0 := newAuditFixture(t, nil, nil)
+			f0.cr.Spec.Username, f0.cr.Spec.AccountID = "", acct
+			k := memberKOG(f0, true)
+			_ = unstructured.SetNestedMap(k.Object, map[string]any{"member": true, "userId": acct, "username": "alice"}, "status")
+			return byIDFixture(newAuditFixture(t, logger, nil, k))
+		}, func(f *auditFixture) { f.settle(t); _ = f.e.Delete(ctx, f.cr) }, 1},
 		{"leave of a non-member", func() *auditFixture {
 			return newAuditFixture(t, logger, nil, memberKOG(newAuditFixture(t, nil, nil), false))
 		}, func(f *auditFixture) { f.settle(t); _ = f.e.Delete(ctx, f.cr) }, 0},
@@ -449,4 +458,10 @@ func TestRecordsPassAuditschema(t *testing.T) {
 		want += s.want
 	}
 	col.CheckAuditschema(t, want)
+}
+
+// byIDFixture makes the fixture's membership one by account id.
+func byIDFixture(f *auditFixture) *auditFixture {
+	f.cr.Spec.Username, f.cr.Spec.AccountID = "", acct
+	return f
 }

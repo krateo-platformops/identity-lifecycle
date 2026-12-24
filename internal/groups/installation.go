@@ -98,6 +98,13 @@ func (d *Declared) GroupBy(name string) []Object {
 	return sortedObjects(d.groups[name])
 }
 
+// declaresName: the object names its person, and by this name. A membership by account id whose name the provider has not reported
+// yet names nobody: it must never match an empty username.
+func declaresName(g *groupmembershipv1alpha1.GroupMembership, username string) bool {
+	n := g.DeclaredUsername()
+	return n != "" && strings.EqualFold(n, username)
+}
+
 // HasMembership reports whether the cluster declares the membership.
 func (d *Declared) HasMembership(group, username string) bool {
 	if d == nil {
@@ -107,7 +114,7 @@ func (d *Declared) HasMembership(group, username string) bool {
 		return true
 	}
 	for _, g := range d.gms {
-		if gmGroupIs(g, group) && strings.EqualFold(g.Spec.Username, username) {
+		if gmGroupIs(g, group) && declaresName(g, username) {
 			return true
 		}
 	}
@@ -121,7 +128,7 @@ func (d *Declared) MembershipBy(group, username string) []Object {
 	}
 	out := append([]Object(nil), d.memberships[group+"\x00"+strings.ToLower(username)]...)
 	for _, g := range d.gms {
-		if gmGroupIs(g, group) && strings.EqualFold(g.Spec.Username, username) {
+		if gmGroupIs(g, group) && declaresName(g, username) {
 			out = append(out, Object{Kind: groupmembershipv1alpha1.GroupMembershipKind, Namespace: g.Namespace, Name: g.Name})
 		}
 	}
@@ -386,7 +393,7 @@ func (c *Cluster) Memberships(ctx context.Context, group, username string) ([]Me
 	var out []MembershipObject
 	for i := range gms.Items {
 		g := &gms.Items[i]
-		if c.mineGM(g) && gmGroupIs(g, group) && strings.EqualFold(g.Spec.Username, username) && !helmOwned(g) {
+		if c.mineGM(g) && gmGroupIs(g, group) && declaresName(g, username) && !helmOwned(g) {
 			out = append(out, MembershipObject{Namespace: g.Namespace, Name: g.Name, UID: g.UID})
 		}
 	}

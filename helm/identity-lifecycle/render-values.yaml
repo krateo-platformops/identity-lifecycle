@@ -23,7 +23,7 @@ accessRequest:
   authn:
     usernameCheckCRDVerified: true
   confirmation:
-    linkBaseUrl: https://portal.example.invalid/request-access/confirm
+    linkBaseUrl: https://portal.example.invalid/public/request-access-confirm
   smtp:
     mailbox: noreply@example.invalid
     host: smtp.example.invalid
