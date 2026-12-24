@@ -2,6 +2,7 @@
 
 ## Next release
 
+- CI: a manual workflow `hubspot-live` (workflow_dispatch only, needs the typed confirmation `test-account`) that runs a check program against a HubSpot developer test account with two keys held as repository secrets. It only exists on the default branch so that GitHub offers it; the program is on the branch it is started on, and on a branch without it the workflow fails at its first step. It never runs on a push, a pull request, a tag or a schedule.
 - UserLifecycle: one person can have two usernames, the identity provider's and the platform's (authn makes `alicesmith` of
   `Alice.Smith`, and gives a name only to the first of two people it would fit). `spec.username` is the provider's. Where access
   requests are on, the controller asks authn whether the platform's name belongs to exactly this account, by issuer and id, and removes
@@ -30,6 +31,7 @@
   `status.deactivatedAt` (`deactivatedAt` is the one change that is written with every setting at its default, for a Deactivated object; `accessEndsBy` is written only with a session lifetime above zero, and `accountDisabledSeenAt` only with that or another end-of-access setting on). One log line per pass while it is False, `grants not
   removed`, with `reason`, `ageSeconds` and `uid`, for an alert on an hour. New audit actions `access.mark.set` and `access.mark.remove`.
   With any of these on, `GrantsRemoved` is not `True` before ten minutes have passed since the account was disabled, and in that time the names are asked again (an answer counts 30 seconds at most); after it one fresh answer is needed. Authn is asked about one question a second for all people together; with many people leaving at once the end is reported a few minutes later, nobody is skipped. authn 0.90.0 or later is recommended, not required. New statuses `identityResourceUsernames` and `lastMarkSetAt` (the time of the last mark, written before it is set, like `lastGrantDeletedAt` for deletions). Going back to an earlier release: its CRD does not know the field and drops it; nothing else changes.
+  The time an account was disabled (`status.accountDisabledAt`, with `status.accountID`) is stored at once, right after the disabling, whatever the settings are.
   See [end-of-access.md](end-of-access.md).
 - UserLifecycle: an account that somebody enabled during a deactivation is disabled again, as before, and now its sessions are ended
   again too.

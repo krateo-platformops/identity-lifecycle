@@ -44,7 +44,7 @@ func TestReadyWhenFullyDeprovisioned(t *testing.T) {
 	e := newFixture(t, gw)
 	cr := newUserLifecycle(userlifecyclev1alpha1.StateDeactivated)
 	cr.Spec.TargetNamespaces = []string{"tenant-a", "tenant-b"}
-	if err := e.Update(context.Background(), cr); err != nil {
+	if err := e.Update(context.Background(), stored(t, e.kube, cr)); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	c := observeReady(t, e, cr)

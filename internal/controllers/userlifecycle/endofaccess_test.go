@@ -116,15 +116,20 @@ type endFx struct {
 	clk             *testClock
 	ev              *eventLog
 	log             *recLog
-	failPatch       bool     // a write to a Namespace is refused
-	failName        string   // only a write to this Namespace is refused
-	failList        bool     // listing Namespaces is refused
-	noPolicy        bool     // the dry run is accepted: no policy is in force
-	policyElsewhere bool     // the dry run is refused, but not by our policy
-	failFinal       bool     // the paged read before True fails (410)
-	finalReads      int      // how many such pages were read
-	failStatusPatch bool     // a status patch of the UserLifecycle is refused
-	calls           []string // "patch ns/<name>" and "delete <name>", in order
+	failPatch       bool   // a write to a Namespace is refused
+	failName        string // only a write to this Namespace is refused
+	failList        bool   // listing Namespaces is refused
+	conflictNS      bool   // a write to a Namespace answers a conflict
+	uidSeq          int
+	serverBehind    time.Duration   // the clock of the API server is this far behind: bindings made by makeBinding carry its time
+	refuse          map[string]bool // the deletion of these bindings is refused
+	statusConflicts int             // this many status patches of the UserLifecycle answer a conflict
+	noPolicy        bool            // the dry run is accepted: no policy is in force
+	policyElsewhere bool            // the dry run is refused, but not by our policy
+	failFinal       bool            // the paged read before True fails (410)
+	finalReads      int             // how many such pages were read
+	failStatusPatch bool            // a status patch of the UserLifecycle is refused
+	calls           []string        // "patch ns/<name>" and "delete <name>", in order
 }
 
 func (x *endFx) funcs() *interceptor.Funcs {
@@ -139,6 +144,9 @@ func (x *endFx) funcs() *interceptor.Funcs {
 						return apierrors.NewForbidden(corev1.Resource("namespaces"), obj.GetName(), errors.New("denied by some other rule"))
 					}
 					return apierrors.NewForbidden(corev1.Resource("namespaces"), obj.GetName(), errors.New("ValidatingAdmissionPolicy '"+testPolicy+"' with binding 'b' denied request: the controller may change the access mark label"))
+				}
+				if x.conflictNS {
+					return apierrors.NewConflict(corev1.Resource("namespaces"), obj.GetName(), errors.New("the object has been modified"))
 				}
 				if x.failPatch || (x.failName != "" && obj.GetName() == x.failName) {
 					return apierrors.NewForbidden(corev1.Resource("namespaces"), obj.GetName(), errors.New("refused: "+at.Identity))
@@ -165,11 +173,19 @@ func (x *endFx) funcs() *interceptor.Funcs {
 					return apierrors.NewServiceUnavailable("status write refused")
 				}
 				x.calls = append(x.calls, "status patch")
+				// A patch of the status of a custom resource has no precondition on metadata.uid: the apiserver ignores it, and so does the fixture.
+				if x.statusConflicts > 0 {
+					x.statusConflicts--
+					return apierrors.NewConflict(userlifecyclev1alpha1.SchemeGroupVersion.WithResource("userlifecycles").GroupResource(), obj.GetName(), errors.New("the object has been modified"))
+				}
 			}
 			return c.SubResource(sub).Patch(ctx, obj, p, opts...)
 		},
 		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 			x.calls = append(x.calls, "delete "+obj.GetName())
+			if x.refuse[obj.GetName()] {
+				return apierrors.NewForbidden(rbacv1.Resource("rolebindings"), obj.GetName(), errors.New("refused: "+at.Identity))
+			}
 			return c.Delete(ctx, obj, opts...)
 		},
 	}
@@ -241,6 +257,9 @@ func (x *endFx) makeBinding(t *testing.T, ns string) {
 	t.Helper()
 	rb := userBinding("generated", at.Affected)
 	rb.Namespace = ns
+	rb.CreationTimestamp = metav1.NewTime(x.clk.Now().Add(-x.serverBehind))
+	x.uidSeq++
+	rb.UID = types.UID(fmt.Sprintf("binding-uid-%d", x.uidSeq))
 	if err := x.e.kube.Create(context.Background(), rb); err != nil && !apierrors.IsAlreadyExists(err) {
 		t.Fatal(err)
 	}
@@ -374,11 +393,13 @@ func TestMarkIsSetBeforeAnythingIsDeleted(t *testing.T) {
 	x := newEndFx(t, fullEnd())
 	x.makeBinding(t, "owned")
 	x.pass(t)
-	if len(x.calls) < 2 || x.calls[0] != "status patch" || x.calls[1] != "patch ns/owned" {
-		t.Fatalf("calls %v: the first write must be the time of the mark, the second the mark", x.calls)
+	// The time of the mark is written first; the mark comes before the first deletion, and is the only namespace write.
+	mark, firstDelete := slices.Index(x.calls, "patch ns/owned"), slices.IndexFunc(x.calls, func(c string) bool { return strings.HasPrefix(c, "delete") })
+	if mark < 0 || firstDelete < 0 || mark > firstDelete {
+		t.Fatalf("calls %v: the mark must come before the first deletion", x.calls)
 	}
-	for _, c := range x.calls[2:] {
-		if strings.HasPrefix(c, "patch") {
+	for i, c := range x.calls {
+		if strings.HasPrefix(c, "patch") && i != mark {
 			t.Fatalf("calls %v: a second namespace write", x.calls)
 		}
 	}
@@ -1933,23 +1954,24 @@ func TestTheSecondLookCountsFromTheMarkAfterARestart(t *testing.T) {
 func TestMarkListRefusedStillSaysWhatIsLeft(t *testing.T) {
 	x := newEndFx(t, fullEnd())
 	x.failList = true
-	x.pass(t)
-	deleted := 0
-	for _, c := range x.calls {
-		if strings.HasPrefix(c, "delete") {
-			deleted++
-		}
+	cr, err := x.get(t)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if deleted == 0 {
-		t.Fatalf("calls %v: nothing was deleted although the list of namespaces was refused", x.calls)
+	cr.Status.Left, cr.Status.LeftTotal = nil, nil
+	if _, err := x.e.Observe(context.Background(), cr); err != nil {
+		t.Fatal(err)
 	}
-	cr, _ := x.get(t)
-	if cr.Status.LeftTotal == nil || *cr.Status.LeftTotal != deleted {
-		got := -1
-		if cr.Status.LeftTotal != nil {
-			got = *cr.Status.LeftTotal
-		}
-		t.Fatalf("leftTotal = %d, want %d (what the pass found and deleted)", got, deleted)
+	var got []string
+	for _, l := range cr.Status.Left {
+		got = append(got, l.Kind+"/"+l.Namespace+"/"+l.Name)
+	}
+	want := []string{"ClusterRoleBinding//cluster-grant", "RoleBinding/tenant-b/grant-b", "RoleBinding/" + at.SandboxNamespace + "/grant-sandbox"}
+	if !slices.Equal(got, want) || cr.Status.LeftTotal == nil || *cr.Status.LeftTotal != len(want) {
+		t.Fatalf("left %v (total %v), want %v", got, cr.Status.LeftTotal, want)
+	}
+	if c := cr.GetCondition(userlifecyclev1alpha1.TypeGrantsRemoved); c.Reason != userlifecyclev1alpha1.ReasonMarkMissing {
+		t.Fatalf("GrantsRemoved %s/%s, want MarkMissing", c.Status, c.Reason)
 	}
 }
 
@@ -1965,7 +1987,7 @@ func TestTheLastReadLooksForTheNamesOfUnknownOwners(t *testing.T) {
 	if err := x.e.kube.Create(context.Background(), rb); err != nil {
 		t.Fatal(err)
 	}
-	x.e.nsReader = x.e.kube
+	x.e.apiReader = x.e.kube
 	v := x.e.finalRead(context.Background(), finalReadNames(names), verdict{status: metav1.ConditionTrue, reason: userlifecyclev1alpha1.ReasonNothingLeft})
 	if v.status == metav1.ConditionTrue {
 		t.Fatal("True with a binding under the name of an unknown owner")
@@ -2014,9 +2036,7 @@ func TestAStaleObjectStillRecordsTheDisabling(t *testing.T) {
 	if err := x.e.kube.Status().Update(context.Background(), newer); err != nil {
 		t.Fatal(err)
 	}
-	if err := x.e.Update(context.Background(), stale); !apierrors.IsConflict(err) {
-		t.Fatalf("Update from an older object: %v, want a conflict", err)
-	}
+	wantStale(t, x.e.Update(context.Background(), stale))
 	if !x.hasBinding(t, "owned", "generated") {
 		t.Fatal("a binding was deleted by a pass that started from an older object")
 	}
@@ -2052,9 +2072,7 @@ func TestAnEditBetweenTheDisablingAndTheDeletionKeepsTheRecord(t *testing.T) {
 	}
 	x.makeBinding(t, "owned")
 	cr, _ := x.get(t)
-	if err := x.e.Update(context.Background(), cr); !apierrors.IsConflict(err) {
-		t.Fatalf("Update with an edit in between: %v, want a conflict", err)
-	}
+	wantStale(t, x.e.Update(context.Background(), cr))
 	if !x.hasBinding(t, "owned", "generated") {
 		t.Fatal("a binding was deleted by a pass whose object was edited meanwhile")
 	}

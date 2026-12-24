@@ -312,7 +312,7 @@ expect "$(marked luigiverdi)$(marked saragialli)$(marked elenariva)" "000" "nobo
 expect "$(kubectl get userlifecycle mario-rossi -o jsonpath='{.status.grantsRemovedObservedGeneration}')" "$(kubectl get userlifecycle mario-rossi -o jsonpath='{.metadata.generation}')" "grantsRemovedObservedGeneration is the generation"
 expect "$(kubectl get userlifecycle mario-rossi -o jsonpath='{.status.leftTotal}')" "0" "status.leftTotal is 0 (written, not missing)"
 expect "$(kubectl get userlifecycle mario-rossi -o jsonpath='{.status.left}')" "" "status.left is empty"
-expect "$(kubectl get userlifecycle mario-rossi -o json | jq -r '(((.status.accessEndsBy | fromdate) - (.status.accountDisabledAt | fromdate)) | tostring)')" "4500" "status.accessEndsBy is the disabling plus 3600 plus 900 seconds"
+expect "$(kubectl get userlifecycle mario-rossi -o json | jq -r '(((.status.accessEndsBy | fromdate) - ([.status.accountDisabledAt, .status.accountDisabledSeenAt, .status.sessionsLoggedOutAt] | map(select(. != null) | fromdate) | max)) | tostring)')" "4500" "status.accessEndsBy is the latest of the disabling and sign-out times plus 3600 plus 900 seconds"
 expect "$(kubectl get userlifecycle mario-rossi -o jsonpath='{.status.deactivatedAt}' | grep -c 'Z$' | tr -d ' ')" "1" "status.deactivatedAt is set"
 DEACT1="$(kubectl get userlifecycle mario-rossi -o jsonpath='{.status.deactivatedAt}')"
 TRUE_SINCE="$(gr mario-rossi lastTransitionTime)"

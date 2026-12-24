@@ -142,9 +142,67 @@ func (d *deletionClock) last(uid types.UID) (time.Time, bool) {
 }
 
 // passCounter counts, per UserLifecycle, the passes in a row in which a binding was found again after it was deleted.
+//
+// It also remembers, per UserLifecycle, the uids of the bindings whose deletion failed: such a binding is still there, it has not come back.
+// This is in memory only: after a restart the set is empty, and it costs one pass in which a binding made shortly before the deletion that
+// is refused counts as come back once.
 type passCounter struct {
-	mu sync.Mutex
-	n  map[types.UID]int
+	mu      sync.Mutex
+	n       map[types.UID]int
+	refused map[types.UID]map[string]bool
+}
+
+// refuse notes a grant whose deletion failed.
+func (c *passCounter) refuse(uid types.UID, grant string) {
+	if c == nil || grant == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.refused == nil {
+		c.refused = map[types.UID]map[string]bool{}
+	}
+	if c.refused[uid] == nil {
+		c.refused[uid] = map[string]bool{}
+	}
+	c.refused[uid][grant] = true
+}
+
+func (c *passCounter) wasRefused(uid types.UID, grant string) bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.refused[uid][grant]
+}
+
+// keepRefused forgets the grants that are not there any more, so that the set cannot grow.
+func (c *passCounter) keepRefused(uid types.UID, there []grantRef) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for g := range c.refused[uid] {
+		if !slices.ContainsFunc(there, func(r grantRef) bool { return r.uid == g }) {
+			delete(c.refused[uid], g)
+		}
+	}
+	if len(c.refused[uid]) == 0 {
+		delete(c.refused, uid)
+	}
+}
+
+// forget drops everything about the person.
+func (c *passCounter) forget(uid types.UID) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.n, uid)
+	delete(c.refused, uid)
 }
 
 func (c *passCounter) add(uid types.UID) int {
@@ -184,6 +242,8 @@ type grantRef struct {
 	apiVersion, kind, namespace, name string
 	reason                            string // Shared or NotDeleted
 	waiting                           bool   // its deletion is in progress: the apiserver keeps it until the objects it owns are gone
+	created                           time.Time
+	uid                               string
 }
 
 func (r grantRef) String() string {
@@ -249,14 +309,14 @@ func refsOf(g grants) []grantRef {
 	var out []grantRef
 	for _, rb := range g.roleBindings {
 		out = append(out, grantRef{apiVersion: rbacv1.SchemeGroupVersion.String(), kind: "RoleBinding", namespace: rb.Namespace, name: rb.Name,
-			reason: userlifecyclev1alpha1.LeftNotDeleted, waiting: rb.DeletionTimestamp != nil})
+			reason: userlifecyclev1alpha1.LeftNotDeleted, waiting: rb.DeletionTimestamp != nil, created: rb.CreationTimestamp.Time, uid: string(rb.UID)})
 	}
 	for _, crb := range g.clusterRoleBindings {
 		out = append(out, grantRef{apiVersion: rbacv1.SchemeGroupVersion.String(), kind: "ClusterRoleBinding", name: crb.Name,
-			reason: userlifecyclev1alpha1.LeftNotDeleted, waiting: crb.DeletionTimestamp != nil})
+			reason: userlifecyclev1alpha1.LeftNotDeleted, waiting: crb.DeletionTimestamp != nil, created: crb.CreationTimestamp.Time, uid: string(crb.UID)})
 	}
 	for _, it := range g.identities {
-		out = append(out, grantRef{apiVersion: it.gvr.GroupVersion().String(), kind: it.kind, namespace: it.namespace, name: it.name, reason: userlifecyclev1alpha1.LeftNotDeleted})
+		out = append(out, grantRef{apiVersion: it.gvr.GroupVersion().String(), kind: it.kind, namespace: it.namespace, name: it.name, reason: userlifecyclev1alpha1.LeftNotDeleted, created: it.created, uid: it.uid})
 	}
 	return out
 }
@@ -270,7 +330,7 @@ func refsOf(g grants) []grantRef {
 func (e *external) ownerNamespaces(ctx context.Context, names []string) (owned []corev1.Namespace, unattributed []string, err error) {
 	m := e.ul.AccessMark
 	list := &corev1.NamespaceList{}
-	if err := e.nsReader.List(ctx, list, client.MatchingLabels(m.NamespaceSelector)); err != nil {
+	if err := e.apiReader.List(ctx, list, client.MatchingLabels(m.NamespaceSelector)); err != nil {
 		return nil, nil, fmt.Errorf("cannot list the namespaces of people: %w", err)
 	}
 	sort.Slice(list.Items, func(i, j int) bool { return list.Items[i].Name < list.Items[j].Name })
@@ -432,7 +492,7 @@ func (e *external) markedOnActive(ctx context.Context, cr *userlifecyclev1alpha1
 		sel[k] = v
 	}
 	list := &corev1.NamespaceList{}
-	if err := e.nsReader.List(ctx, list, client.MatchingLabels(sel)); err != nil {
+	if err := e.apiReader.List(ctx, list, client.MatchingLabels(sel)); err != nil {
 		return nil, fmt.Errorf("cannot list the marked namespaces: %w", err)
 	}
 	if len(list.Items) == 0 {
@@ -482,19 +542,21 @@ func (e *external) keptByOthers(ctx context.Context, cr *userlifecyclev1alpha1.U
 
 // endState is what GrantsRemoved is decided from.
 type endState struct {
-	names      personNames
-	username   string
-	hasIdP     bool
-	enabled    bool // the account exists and is not disabled (at this moment): nothing has ended yet
-	signedOut  bool // the sign-out of the account is recorded
-	markOn     bool
-	everyWhere bool
-	unmarked   []string   // the person's namespaces without the mark
-	deletable  []grantRef // still there, and the controller deletes them
-	shared     []grantRef // still there, and the controller leaves them
-	pending    bool       // the second look is not due yet
-	window     bool       // a sign-in that was already in progress may still finish
-	look       time.Duration
+	names       personNames
+	username    string
+	hasIdP      bool
+	enabled     bool // the account exists and is not disabled (at this moment): nothing has ended yet
+	signedOut   bool // the sign-out of the account is recorded
+	markOn      bool
+	everyWhere  bool
+	unmarked    []string   // the person's namespaces without the mark
+	deletable   []grantRef // still there, and the controller deletes them
+	shared      []grantRef // still there, and the controller leaves them
+	pending     bool       // the second look is not due yet
+	prevLimited bool       // the verdict of the pass before was Limited: it does not swing back to Working because a second look is due
+	came        []grantRef // the grants that were made again after the last deletion
+	window      bool       // a sign-in that was already in progress may still finish
+	look        time.Duration
 }
 
 type verdict struct {
@@ -524,30 +586,40 @@ func decide(s endState) verdict {
 	case len(s.unmarked) > 0:
 		return no(userlifecyclev1alpha1.ReasonMarkMissing, fmt.Sprintf(
 			"namespace(s) %s of the person are not marked: bindings that policies make would come back", refsTextNames(s.unmarked)))
+	case len(s.came) > 0 && !s.window && (!s.markOn || !s.everyWhere):
+		// Deleting does not finish this by itself: with the settings as they are, whatever makes the bindings makes them again.
+		v := no(userlifecyclev1alpha1.ReasonLimited, fmt.Sprintf("%d grant(s) are there again after they were deleted: something makes them again, and the settings do not stop that (%s): %s",
+			len(s.came), limitedText(s), refsText(s.came)))
+		return v // not limitedByConfig: the person has access, and the alert must see this line
 	case len(s.deletable) > 0:
 		return no(userlifecyclev1alpha1.ReasonWorking, fmt.Sprintf("%d grant(s) are still there and are being deleted: %s; the search is repeated at least %s after the last deletion",
 			len(s.deletable), refsText(s.deletable), s.look))
 	case s.window:
 		return no(userlifecyclev1alpha1.ReasonWorking, "a sign-in that was already in progress may still finish: the person's names are asked again until the window ends")
-	case s.pending:
+	case s.pending && !(s.prevLimited && (!s.markOn || !s.everyWhere)):
 		return no(userlifecyclev1alpha1.ReasonWorking, fmt.Sprintf("nothing is left; the search is repeated once more, at least %s after the last change", s.look))
 	case len(s.shared) > 0:
 		return no(userlifecyclev1alpha1.ReasonSharedBindings, fmt.Sprintf(
 			"%d binding(s) name the person and others, so they are not touched: an administrator takes the person out of them: %s", len(s.shared), refsText(s.shared)))
 	case !s.markOn || !s.everyWhere:
-		var not []string
-		if !s.markOn {
-			not = append(not, "the namespaces of the person are not marked (the access mark is off), so bindings that policies make may come back")
-		}
-		if !s.everyWhere {
-			not = append(not, "only bindings that carry the user label, and those in the target namespaces, were looked for (search is not everywhere)")
-		}
-		v := no(userlifecyclev1alpha1.ReasonLimited, strings.Join(not, "; "))
+		v := no(userlifecyclev1alpha1.ReasonLimited, limitedText(s))
 		v.limitedByConfig = true
 		return v
 	}
 	return verdict{status: metav1.ConditionTrue, reason: userlifecyclev1alpha1.ReasonNothingLeft,
 		message: "nothing names the person any more, the person's namespaces are marked, and the search was repeated after the last change"}
+}
+
+// limitedText says which settings leave the end open.
+func limitedText(s endState) string {
+	var not []string
+	if !s.markOn {
+		not = append(not, "the namespaces of the person are not marked (the access mark is off), so bindings that policies make may come back")
+	}
+	if !s.everyWhere {
+		not = append(not, "only bindings that carry the user label, and those in the target namespaces, were looked for (search is not everywhere)")
+	}
+	return strings.Join(not, "; ")
 }
 
 // setGrantsRemoved writes the condition. Its lastTransitionTime moves only when the status does: the runtime's SetConditions writes a
@@ -581,6 +653,29 @@ func setLeft(cr *userlifecyclev1alpha1.UserLifecycle, refs []grantRef) {
 	}
 }
 
+// cameBackTolerance is how far before our own record of the last deletion a binding may have been made by the API server's clock and still
+// count as made again. The two clocks are not the same: without it a binding made again within the second of the deletion would count as an
+// old one for ever when the server's clock is behind. A binding that comes back and is made earlier than that by the server's clock is
+// reported as Working, never as True, so nothing is reported as done too early.
+const cameBackTolerance = 30 * time.Second
+
+// cameBack: a binding that is not being deleted already, and was made (by the API server's clock) not before the last deletion we recorded
+// minus the tolerance, and whose deletion did not fail. One that is simply still there, because its deletion was refused or has not
+// happened, has not come back.
+func cameBack(lastDeletion *metav1.Time, refs []grantRef, refused func(uid string) bool) []grantRef {
+	if lastDeletion == nil {
+		return nil
+	}
+	cut := lastDeletion.Add(-cameBackTolerance)
+	var out []grantRef
+	for _, r := range refs {
+		if !r.waiting && !r.created.Before(cut) && !refused(r.uid) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
 // observeEnd computes GrantsRemoved and what the page shows from it, once per pass. It reports whether a namespace of the person lacks
 // the mark, which the pass must then put right (Observe answers "not up to date").
 func (e *external) observeEnd(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, names personNames, found grants, disabled bool) (bool, error) {
@@ -610,20 +705,21 @@ func (e *external) observeEnd(ctx context.Context, cr *userlifecyclev1alpha1.Use
 
 	rest, shared := e.splitShared(found, names.search)
 	deletable := refsOf(rest)
-	back := slices.ContainsFunc(deletable, func(r grantRef) bool { return !r.waiting }) // not one the apiserver already is deleting
 	wasWorking := prev.Status == metav1.ConditionFalse && prev.Reason == userlifecyclev1alpha1.ReasonWorking
-	// A binding that is there again after it was deleted: this is not the first pass to find it.
-	e.cameBack = back && (prev.Status == metav1.ConditionTrue || wasWorking)
-	switch {
-	case e.cameBack:
+	// Came back: a binding made after the last deletion we recorded (status.lastGrantDeletedAt). One that is simply still there, because the
+	// disabling or the sign-out has not worked yet, or because its deletion was refused, has not come back.
+	came := cameBack(cr.Status.LastGrantDeletedAt, deletable, func(g string) bool { return e.back.wasRefused(cr.UID, g) })
+	e.cameBack = len(came) > 0
+	if e.cameBack {
 		if e.back.add(cr.UID) == backWarnAfter {
 			e.rec.Event(cr, plumbingevent.Warning(reasonGrantsCameBack, actionRevokeGrant,
 				fmt.Errorf("grants of user %q came back in %d passes in a row, after they were deleted (something makes them again): %s",
-					cr.Spec.Username, backWarnAfter, refsText(deletable))))
+					cr.Spec.Username, backWarnAfter, refsText(came))))
 		}
-	case !back:
-		e.back.reset(cr.UID)
+	} else {
+		e.back.reset(cr.UID) // "in a row" is in a row
 	}
+	e.back.keepRefused(cr.UID, deletable)
 
 	// The second look: not before the look time after the last change. After a restart nothing is remembered; a condition that was
 	// Working then says there was a change, and the time is taken from now.
@@ -642,7 +738,7 @@ func (e *external) observeEnd(ctx context.Context, cr *userlifecyclev1alpha1.Use
 	}
 
 	v := decide(endState{names: names, username: cr.Spec.Username, hasIdP: cr.Spec.IdentityProvider != nil, enabled: !disabled, signedOut: cr.Status.SessionsLoggedOutAt != nil, markOn: e.markOn(), everyWhere: e.searchEverywhere(),
-		unmarked: unmarked, deletable: deletable, shared: shared, pending: pending, window: e.inWindow(cr), look: e.secondLook()})
+		unmarked: unmarked, deletable: deletable, shared: shared, pending: pending, prevLimited: prev.Status == metav1.ConditionFalse && prev.Reason == userlifecyclev1alpha1.ReasonLimited, came: came, window: e.inWindow(cr), look: e.secondLook()})
 	// The read from the API server is made when the condition becomes True (or the generation changed); afterwards the search in the cache
 	// is enough, and it sets the condition back to False when something appears.
 	if v.status == metav1.ConditionTrue && (prev.Status != metav1.ConditionTrue || cr.Status.GrantsRemovedObservedGeneration != cr.Generation) {
@@ -750,6 +846,9 @@ func (e *external) commitChange(ctx context.Context, cr *userlifecyclev1alpha1.U
 	}
 	written := &userlifecyclev1alpha1.UserLifecycle{ObjectMeta: metav1.ObjectMeta{Name: cr.Name, Namespace: cr.Namespace}}
 	if err := e.kube.Status().Patch(ctx, written, client.RawPatch(types.MergePatchType, body)); err != nil {
+		if apierrors.IsConflict(err) {
+			return &staleObjectError{what: "the time of the " + what, err: err}
+		}
 		return fmt.Errorf("cannot record the time of the %s before it is made, so nothing is changed in this pass: %w", what, err)
 	}
 	keep(&at)
@@ -758,18 +857,51 @@ func (e *external) commitChange(ctx context.Context, cr *userlifecyclev1alpha1.U
 	return nil
 }
 
-// commitDisabled stores at once that this lifecycle disabled the account: status.accountDisabledAt, and sessionsLoggedOutAt removed (there
-// may be sessions from after an earlier logout). First on the object as it was read. When the stored object is newer the same two fields are
-// written once more without the version (they overwrite nothing else, and they are a fact that cannot be found out again), the version is
-// not taken over, and the conflict is returned: the pass ends before anything else is done.
+// staleObjectError is a pass that started from an object that is not the stored one any more (another version, or another object of the
+// same name): nothing is changed in that pass. It is not a failure of the work, and it is not the refusal of a namespace.
+type staleObjectError struct {
+	what     string
+	err      error
+	recorded bool // what the pass wanted to record is stored on the newer object
+}
+
+func (e *staleObjectError) Error() string {
+	if e.recorded {
+		return e.err.Error()
+	}
+	return fmt.Sprintf("cannot record %s: the object is not the stored one any more, so nothing is changed in this pass: %v", e.what, e.err)
+}
+
+func (e *staleObjectError) Unwrap() error { return e.err }
+
+// disabledTries is how often commitDisabled reads the stored object and writes again, when the object keeps changing.
+const disabledTries = 5
+
+// commitDisabled stores at once that this lifecycle disabled the account: status.accountDisabledAt, status.accountID (the account belongs to
+// the fact: a return to Active enables that account), and sessionsLoggedOutAt removed (there may be sessions from after an earlier logout).
+//
+// First on the object as it was read, with its resourceVersion. When the stored object is newer, the fact is still stored, because it cannot
+// be found out again, and it is stored on the object that is there now: that object is read from the API server (never from the cache), and
+// written only if it is the same object (the uid; an object of the same name made anew is another one, and nothing is written), if its
+// status.accountID is empty or this account, and without replacing a later accountDisabledAt that is stored (that one stays, and counts as
+// recorded). It is written with the resourceVersion of what was read, and when that conflicts too it is read again, disabledTries times,
+// then the pass fails. The object may be Active again by then (spec.state): the fact is written all the same, since it is what lets the
+// return enable the account.
+//
+// Whatever the way, once the object in hand was not the stored one the version is not taken over, and an error ends the pass before
+// anything else is done: the next pass starts from the stored object.
 func (e *external) commitDisabled(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle) error {
 	rv := cr.GetResourceVersion()
 	if rv == "" {
 		return errors.New("cannot record that the account was disabled: the object has no resourceVersion")
 	}
-	status := map[string]any{"accountDisabledAt": cr.Status.AccountDisabledAt, "sessionsLoggedOutAt": nil}
-	write := func(patch map[string]any) (string, error) {
-		body, err := json.Marshal(patch)
+	at, id := cr.Status.AccountDisabledAt, cr.Status.AccountID
+	write := func(version string) (string, error) {
+		status := map[string]any{"accountDisabledAt": at, "sessionsLoggedOutAt": nil}
+		if id != "" {
+			status["accountID"] = id
+		}
+		body, err := json.Marshal(map[string]any{"status": status, "metadata": map[string]any{"resourceVersion": version}})
 		if err != nil {
 			return "", err
 		}
@@ -777,18 +909,44 @@ func (e *external) commitDisabled(ctx context.Context, cr *userlifecyclev1alpha1
 		err = e.kube.Status().Patch(ctx, written, client.RawPatch(types.MergePatchType, body))
 		return written.GetResourceVersion(), err
 	}
-	newRV, err := write(map[string]any{"status": status, "metadata": map[string]any{"resourceVersion": rv}})
+	newRV, err := write(rv)
 	if err == nil {
 		cr.SetResourceVersion(newRV)
 		return nil
 	}
+	stale := func(why string) error {
+		return &staleObjectError{what: "that the account was disabled", err: errors.New(why)}
+	}
+	if apierrors.IsNotFound(err) {
+		return stale("the object is gone")
+	}
 	if !apierrors.IsConflict(err) {
 		return fmt.Errorf("cannot record that the account was disabled: %w", err)
 	}
-	if _, err2 := write(map[string]any{"status": status}); err2 != nil {
-		return fmt.Errorf("cannot record that the account was disabled (%v), after a conflict: %w", err2, err)
+	for try := 0; try < disabledTries; try++ {
+		fresh := &userlifecyclev1alpha1.UserLifecycle{}
+		if err := e.apiReader.Get(ctx, client.ObjectKeyFromObject(cr), fresh); err != nil {
+			if apierrors.IsNotFound(err) {
+				return stale("the object is gone")
+			}
+			return fmt.Errorf("cannot record that the account was disabled: the stored object cannot be read: %w", err)
+		}
+		if fresh.GetUID() != cr.GetUID() {
+			return stale("an object of the same name was made anew, and it is not written to")
+		}
+		if fresh.Status.AccountID != "" && fresh.Status.AccountID != id {
+			return fmt.Errorf("cannot record that the account was disabled: the stored object is about another account, and it is not written to")
+		}
+		if fresh.Status.AccountDisabledAt != nil && at != nil && fresh.Status.AccountDisabledAt.Time.After(at.Time) {
+			return stale("a later disabling is stored and is kept")
+		}
+		if _, err := write(fresh.GetResourceVersion()); err == nil {
+			return &staleObjectError{what: "that the account was disabled", err: errors.New("the disabling was recorded on the newer object; this pass ends here"), recorded: true}
+		} else if !apierrors.IsConflict(err) {
+			return fmt.Errorf("cannot record that the account was disabled: %w", err)
+		}
 	}
-	return fmt.Errorf("the object changed during the pass; that the account was disabled is recorded, nothing else is done in this pass: %w", err)
+	return fmt.Errorf("cannot record that the account was disabled: the object changed %d times in a row, so nothing else is done in this pass", disabledTries)
 }
 
 // joinSentences puts the parts of a message together with "; ", leaving out the empty ones.
@@ -844,6 +1002,9 @@ func (e *external) setAccessEndsBy(cr *userlifecyclev1alpha1.UserLifecycle, disa
 	if !ok || cr.Spec.IdentityProvider == nil || e.ul == nil || e.ul.SessionLifetimeSeconds <= 0 {
 		return
 	}
+	if cr.Status.SessionsLoggedOutAt == nil {
+		return // the time counts from the sign-out too: there is none until it is recorded
+	}
 	end := metav1.NewTime(from.Add(time.Duration(e.ul.SessionLifetimeSeconds+e.ul.SessionEndMarginSeconds) * time.Second))
 	cr.Status.AccessEndsBy = &end
 }
@@ -874,7 +1035,7 @@ func (e *external) finalRead(ctx context.Context, names []string, v verdict) ver
 	token := ""
 	for {
 		list := &rbacv1.RoleBindingList{}
-		if err := e.nsReader.List(ctx, list, client.Limit(finalPageSize), client.Continue(token)); err != nil {
+		if err := e.apiReader.List(ctx, list, client.Limit(finalPageSize), client.Continue(token)); err != nil {
 			return working(fmt.Sprintf("the last read of all bindings from the API server failed (%v): nothing is reported as done until it has been read to the end", err))
 		}
 		for _, rb := range list.Items {
@@ -888,7 +1049,7 @@ func (e *external) finalRead(ctx context.Context, names []string, v verdict) ver
 	}
 	for {
 		list := &rbacv1.ClusterRoleBindingList{}
-		if err := e.nsReader.List(ctx, list, client.Limit(finalPageSize), client.Continue(token)); err != nil {
+		if err := e.apiReader.List(ctx, list, client.Limit(finalPageSize), client.Continue(token)); err != nil {
 			return working(fmt.Sprintf("the last read of all bindings from the API server failed (%v): nothing is reported as done until it has been read to the end", err))
 		}
 		for _, crb := range list.Items {
@@ -905,3 +1066,45 @@ func (e *external) finalRead(ctx context.Context, names []string, v verdict) ver
 	}
 	return v
 }
+
+// errorTextLimit is how many characters of one error a message keeps.
+const errorTextLimit = 300
+
+// collectedErrors is what a pass that tried every grant returns: the first namesInMessage errors, each cut, and how many more there are. The
+// text is the same in the condition and in the error; errors.Is and errors.As find every one of them. The order is stable (by text, the
+// conflicts last: an API error found first in the tree is not a conflict while another kind is there), so the text does not change from one
+// pass to the next.
+type collectedErrors struct{ errs []error }
+
+func collect(errs []error) error {
+	if len(errs) == 0 {
+		return nil
+	}
+	sorted := slices.Clone(errs)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		ci, cj := apierrors.IsConflict(sorted[i]), apierrors.IsConflict(sorted[j])
+		if ci != cj {
+			return !ci
+		}
+		return sorted[i].Error() < sorted[j].Error()
+	})
+	return &collectedErrors{errs: sorted}
+}
+
+func (c *collectedErrors) Error() string {
+	var parts []string
+	for _, err := range c.errs[:min(len(c.errs), namesInMessage)] {
+		text := err.Error()
+		if r := []rune(text); len(r) > errorTextLimit {
+			text = string(r[:errorTextLimit]) + "..."
+		}
+		parts = append(parts, text)
+	}
+	out := strings.Join(parts, "; ")
+	if len(c.errs) > namesInMessage {
+		out += fmt.Sprintf("; and %d more", len(c.errs)-namesInMessage)
+	}
+	return out
+}
+
+func (c *collectedErrors) Unwrap() []error { return c.errs }
