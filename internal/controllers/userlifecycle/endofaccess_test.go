@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"reflect"
 	"slices"
 	"strings"
@@ -1956,5 +1957,154 @@ func TestTheLastReadLooksForTheNamesOfUnknownOwners(t *testing.T) {
 	v := x.e.finalRead(context.Background(), finalReadNames(names), verdict{status: metav1.ConditionTrue, reason: userlifecyclev1alpha1.ReasonNothingLeft})
 	if v.status == metav1.ConditionTrue {
 		t.Fatal("True with a binding under the name of an unknown owner")
+	}
+}
+
+// --- the facts of a pass that is cut short -----------------------------------------
+
+// hookedDisable runs something right before the account is disabled (somebody edits the object meanwhile).
+type hookedDisable struct {
+	*enableGateway
+	before func()
+}
+
+func (h *hookedDisable) Disable(ctx context.Context, username string) (idp.Write, error) {
+	if h.before != nil {
+		h.before()
+	}
+	return h.enableGateway.Disable(ctx, username)
+}
+
+func (x *endFx) enablingGateway(t *testing.T) *enableGateway {
+	t.Helper()
+	g := x.gateway(t)
+	eg := &enableGateway{scriptGateway: g, enable: idp.Write{Method: http.MethodPut, Status: http.StatusNoContent}}
+	x.e.gw = eg
+	return eg
+}
+
+// A pass from an older object disables the account and then stops at the conflict: that the account was disabled is stored all the
+// same, what was written meanwhile stays, and the return to Active enables the account again.
+func TestAStaleObjectStillRecordsTheDisabling(t *testing.T) {
+	x := newEndFx(t, fullEnd(), func(cr *userlifecyclev1alpha1.UserLifecycle) {
+		cr.Status.AccountDisabledAt, cr.Status.SessionsLoggedOutAt = nil, nil
+	})
+	x.gateway(t).disabled = false
+	eg := x.enablingGateway(t)
+	x.makeBinding(t, "owned")
+	stale, err := x.get(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newer, _ := x.get(t)
+	when := metav1.NewTime(x.clk.Now().Add(-time.Minute))
+	newer.Status.LastGrantDeletedAt = &when
+	if err := x.e.kube.Status().Update(context.Background(), newer); err != nil {
+		t.Fatal(err)
+	}
+	if err := x.e.Update(context.Background(), stale); !apierrors.IsConflict(err) {
+		t.Fatalf("Update from an older object: %v, want a conflict", err)
+	}
+	if !x.hasBinding(t, "owned", "generated") {
+		t.Fatal("a binding was deleted by a pass that started from an older object")
+	}
+	got, _ := x.get(t)
+	if got.Status.AccountDisabledAt == nil || !got.Status.AccountDisabledAt.Time.Equal(x.clk.Now()) || got.Status.SessionsLoggedOutAt != nil {
+		t.Fatalf("the disabling is not recorded: disabledAt %v, loggedOutAt %v", got.Status.AccountDisabledAt, got.Status.SessionsLoggedOutAt)
+	}
+	if got.Status.LastGrantDeletedAt == nil || !got.Status.LastGrantDeletedAt.Time.Equal(when.Time) {
+		t.Fatalf("what was written meanwhile did not stay: %v", got.Status.LastGrantDeletedAt)
+	}
+	x.setState(t, userlifecyclev1alpha1.StateActive)
+	x.passes(t, 3)
+	if eg.enables != 1 {
+		t.Fatalf("%d enables after the return to Active, want 1", eg.enables)
+	}
+}
+
+// The object is edited between the disabling and the first deletion: the same.
+func TestAnEditBetweenTheDisablingAndTheDeletionKeepsTheRecord(t *testing.T) {
+	x := newEndFx(t, fullEnd(), func(cr *userlifecyclev1alpha1.UserLifecycle) {
+		cr.Status.AccountDisabledAt, cr.Status.SessionsLoggedOutAt = nil, nil
+	})
+	x.gateway(t).disabled = false
+	eg := x.enablingGateway(t)
+	hook := &hookedDisable{enableGateway: eg}
+	x.e.gw = hook
+	hook.before = func() {
+		cr, _ := x.get(t)
+		cr.Labels = map[string]string{"edited": "meanwhile"}
+		if err := x.e.kube.Update(context.Background(), cr); err != nil {
+			t.Error(err)
+		}
+	}
+	x.makeBinding(t, "owned")
+	cr, _ := x.get(t)
+	if err := x.e.Update(context.Background(), cr); !apierrors.IsConflict(err) {
+		t.Fatalf("Update with an edit in between: %v, want a conflict", err)
+	}
+	if !x.hasBinding(t, "owned", "generated") {
+		t.Fatal("a binding was deleted by a pass whose object was edited meanwhile")
+	}
+	got, _ := x.get(t)
+	if got.Status.AccountDisabledAt == nil || got.Labels["edited"] != "meanwhile" {
+		t.Fatalf("disabledAt %v, labels %v", got.Status.AccountDisabledAt, got.Labels)
+	}
+}
+
+// The window and the end of the sessions count from the latest of the times that mark a disabling.
+func TestTheWindowCountsFromTheLatestDisablingTime(t *testing.T) {
+	base := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	ts := func(d time.Duration) *metav1.Time { m := metav1.NewTime(base.Add(d)); return &m }
+	cr := &userlifecyclev1alpha1.UserLifecycle{}
+	cr.Status.AccountDisabledAt, cr.Status.AccountDisabledSeenAt, cr.Status.SessionsLoggedOutAt = ts(-time.Hour), ts(-30*time.Minute), ts(-time.Minute)
+	end, ok := windowEnd(cr)
+	if !ok || !end.Equal(base.Add(-time.Minute+signInWindow)) {
+		t.Fatalf("window end %v (%v), want one minute before base plus the window", end, ok)
+	}
+	cr.Status.SessionsLoggedOutAt = nil
+	if end, _ = windowEnd(cr); !end.Equal(base.Add(-30*time.Minute + signInWindow)) {
+		t.Fatalf("window end %v without a sign-out time", end)
+	}
+}
+
+// With a hook, nothing is reported as ended before the sign-out is recorded.
+func TestTheEndWaitsForTheSignOutToBeRecorded(t *testing.T) {
+	x := newEndFx(t, fullEnd(), func(cr *userlifecyclev1alpha1.UserLifecycle) { cr.Status.SessionsLoggedOutAt = nil })
+	g := x.gateway(t)
+	g.logoutErr = errors.New("the identity provider is down")
+	for i := 0; i < 3; i++ {
+		x.clk.Advance(5 * time.Minute)
+		x.pass(t)
+		x.wantCond(t, "False", "Working")
+	}
+	g.logoutErr = nil
+	x.passes(t, 3)
+	x.clk.Advance(11 * time.Minute)
+	x.passes(t, 3)
+	x.wantCond(t, "True", "NothingLeft")
+}
+
+// The control for the tests above: the fixture itself refuses a status patch and a status update that carry an old resourceVersion.
+func TestTheFixtureEnforcesResourceVersions(t *testing.T) {
+	x := newEndFx(t, fullEnd())
+	old, err := x.get(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newer, _ := x.get(t)
+	when := metav1.NewTime(x.clk.Now())
+	newer.Status.LastGrantDeletedAt = &when
+	if err := x.e.kube.Status().Update(context.Background(), newer); err != nil {
+		t.Fatal(err)
+	}
+	body := fmt.Sprintf(`{"metadata":{"resourceVersion":%q},"status":{"lastMarkSetAt":%q}}`, old.GetResourceVersion(), when.Format(time.RFC3339))
+	written := &userlifecyclev1alpha1.UserLifecycle{ObjectMeta: metav1.ObjectMeta{Name: old.Name}}
+	if err := x.e.kube.Status().Patch(context.Background(), written, client.RawPatch(types.MergePatchType, []byte(body))); !apierrors.IsConflict(err) {
+		t.Fatalf("a status patch with an old resourceVersion: %v, want a conflict", err)
+	}
+	old.Status.LastMarkSetAt = &when
+	if err := x.e.kube.Status().Update(context.Background(), old); !apierrors.IsConflict(err) {
+		t.Fatalf("a status update with an old resourceVersion: %v, want a conflict", err)
 	}
 }

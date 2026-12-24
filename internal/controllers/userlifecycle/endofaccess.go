@@ -70,18 +70,29 @@ func (e *external) endOn() bool {
 // found and deleted. After the window one fresh answer is always needed.
 const signInWindow = 10 * time.Minute
 
-// windowEnd is when the window of this deactivation ends: counted from the moment the account was disabled, or, until it is known, from
-// the first pass that saw the state.
-func windowEnd(cr *userlifecyclev1alpha1.UserLifecycle) (time.Time, bool) {
-	switch {
-	case cr.Status.AccountDisabledAt != nil:
-		return cr.Status.AccountDisabledAt.Add(signInWindow), true
-	case cr.Status.AccountDisabledSeenAt != nil:
-		return cr.Status.AccountDisabledSeenAt.Add(signInWindow), true // somebody else disabled it: the first pass that found it so
-	case cr.Status.DeactivatedAt != nil:
-		return cr.Status.DeactivatedAt.Add(signInWindow), true
+// disabledFrom is the moment from which the account has been disabled, as far as it is known: the latest of the time the lifecycle
+// disabled it, the first pass that found somebody else's disabling, and the time the sessions were ended after it. Until one of them is
+// known, the first pass that saw the state.
+func disabledFrom(cr *userlifecyclev1alpha1.UserLifecycle) (time.Time, bool) {
+	var from time.Time
+	for _, t := range []*metav1.Time{cr.Status.AccountDisabledAt, cr.Status.AccountDisabledSeenAt, cr.Status.SessionsLoggedOutAt} {
+		if t != nil && t.Time.After(from) {
+			from = t.Time
+		}
 	}
-	return time.Time{}, false
+	if from.IsZero() && cr.Status.DeactivatedAt != nil {
+		from = cr.Status.DeactivatedAt.Time
+	}
+	return from, !from.IsZero()
+}
+
+// windowEnd is when the window of this deactivation ends: counted from the moment the account was disabled (see disabledFrom).
+func windowEnd(cr *userlifecyclev1alpha1.UserLifecycle) (time.Time, bool) {
+	from, ok := disabledFrom(cr)
+	if !ok {
+		return time.Time{}, false
+	}
+	return from.Add(signInWindow), true
 }
 
 // inWindow: the end of access is on and the window of this deactivation is still open.
@@ -502,6 +513,8 @@ func decide(s endState) verdict {
 	case s.hasIdP && s.enabled:
 		// An account that can sign in has not ended anything, whatever was true before: the next pass disables it and the window counts from then.
 		return no(userlifecyclev1alpha1.ReasonWorking, "the account is not disabled at the identity provider (yet, or again): it is disabled at the next pass, and the window of a sign-in in progress counts from then")
+	case s.hasIdP && !s.signedOut:
+		return no(userlifecyclev1alpha1.ReasonWorking, "the sign-out of the sessions is not recorded yet")
 	case !s.names.ok:
 		return no(s.names.reason, s.names.message)
 	case s.hasIdP && s.names.reason == userlifecyclev1alpha1.ReasonNamesNotAsked && usernames.Normalize(s.username) != s.username:
@@ -627,7 +640,7 @@ func (e *external) observeEnd(ctx context.Context, cr *userlifecyclev1alpha1.Use
 		pending = true
 	}
 
-	v := decide(endState{names: names, username: cr.Spec.Username, hasIdP: cr.Spec.IdentityProvider != nil, enabled: !disabled, markOn: e.markOn(), everyWhere: e.searchEverywhere(),
+	v := decide(endState{names: names, username: cr.Spec.Username, hasIdP: cr.Spec.IdentityProvider != nil, enabled: !disabled, signedOut: cr.Status.SessionsLoggedOutAt != nil, markOn: e.markOn(), everyWhere: e.searchEverywhere(),
 		unmarked: unmarked, deletable: deletable, shared: shared, pending: pending, window: e.inWindow(cr), look: e.secondLook()})
 	// The read from the API server is made when the condition becomes True (or the generation changed); afterwards the search in the cache
 	// is enough, and it sets the condition back to False when something appears.
@@ -722,13 +735,14 @@ func (e *external) commitLastMark(ctx context.Context, cr *userlifecyclev1alpha1
 
 func (e *external) commitChange(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, field, what string, keep func(*metav1.Time)) error {
 	at := metav1.NewTime(e.clock())
-	patch := map[string]any{"status": map[string]any{field: at}}
-	if rv := cr.GetResourceVersion(); rv != "" {
-		// Only on the object as it was read: a status that was written since (a return to Active, the time of a disabling) is not
-		// overwritten, and nothing is changed by a pass that started from an older state. The conflict ends the pass; the next one
-		// starts from the newer object.
-		patch["metadata"] = map[string]any{"resourceVersion": rv}
+	rv := cr.GetResourceVersion()
+	if rv == "" {
+		return fmt.Errorf("cannot record the time of the %s: the object has no resourceVersion, so nothing is changed in this pass", what)
 	}
+	// Only on the object as it was read: a status that was written since (a return to Active, the time of a disabling) is not
+	// overwritten, and nothing is changed by a pass that started from an older state. The conflict ends the pass; the next one
+	// starts from the newer object.
+	patch := map[string]any{"status": map[string]any{field: at}, "metadata": map[string]any{"resourceVersion": rv}}
 	body, err := json.Marshal(patch)
 	if err != nil {
 		return err
@@ -741,6 +755,39 @@ func (e *external) commitChange(ctx context.Context, cr *userlifecyclev1alpha1.U
 	cr.SetResourceVersion(written.GetResourceVersion())
 	e.deletions.note(cr.UID, at.Time)
 	return nil
+}
+
+// commitDisabled stores at once that this lifecycle disabled the account: status.accountDisabledAt, and sessionsLoggedOutAt removed (there
+// may be sessions from after an earlier logout). First on the object as it was read. When the stored object is newer the same two fields are
+// written once more without the version (they overwrite nothing else, and they are a fact that cannot be found out again), the version is
+// not taken over, and the conflict is returned: the pass ends before anything else is done.
+func (e *external) commitDisabled(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle) error {
+	rv := cr.GetResourceVersion()
+	if rv == "" {
+		return errors.New("cannot record that the account was disabled: the object has no resourceVersion")
+	}
+	status := map[string]any{"accountDisabledAt": cr.Status.AccountDisabledAt, "sessionsLoggedOutAt": nil}
+	write := func(patch map[string]any) (string, error) {
+		body, err := json.Marshal(patch)
+		if err != nil {
+			return "", err
+		}
+		written := &userlifecyclev1alpha1.UserLifecycle{ObjectMeta: metav1.ObjectMeta{Name: cr.Name, Namespace: cr.Namespace}}
+		err = e.kube.Status().Patch(ctx, written, client.RawPatch(types.MergePatchType, body))
+		return written.GetResourceVersion(), err
+	}
+	newRV, err := write(map[string]any{"status": status, "metadata": map[string]any{"resourceVersion": rv}})
+	if err == nil {
+		cr.SetResourceVersion(newRV)
+		return nil
+	}
+	if !apierrors.IsConflict(err) {
+		return fmt.Errorf("cannot record that the account was disabled: %w", err)
+	}
+	if _, err2 := write(map[string]any{"status": status}); err2 != nil {
+		return fmt.Errorf("cannot record that the account was disabled (%v), after a conflict: %w", err2, err)
+	}
+	return fmt.Errorf("the object changed during the pass; that the account was disabled is recorded, nothing else is done in this pass: %w", err)
 }
 
 // joinSentences puts the parts of a message together with "; ", leaving out the empty ones.
@@ -788,18 +835,12 @@ func (e *external) setAccessEndsBy(cr *userlifecyclev1alpha1.UserLifecycle, disa
 		cr.Status.AccountDisabledSeenAt = nil
 		return
 	}
-	var from *metav1.Time
-	switch {
-	case cr.Status.AccountDisabledAt != nil:
-		from = cr.Status.AccountDisabledAt
-	case disabled && (e.endOn() || (e.ul != nil && e.ul.SessionLifetimeSeconds > 0)):
-		if cr.Status.AccountDisabledSeenAt == nil {
-			at := metav1.NewTime(e.clock())
-			cr.Status.AccountDisabledSeenAt = &at
-		}
-		from = cr.Status.AccountDisabledSeenAt
+	if cr.Status.AccountDisabledAt == nil && cr.Status.AccountDisabledSeenAt == nil && (e.endOn() || (e.ul != nil && e.ul.SessionLifetimeSeconds > 0)) {
+		at := metav1.NewTime(e.clock())
+		cr.Status.AccountDisabledSeenAt = &at // somebody else disabled it: the first pass that found it so
 	}
-	if from == nil || cr.Spec.IdentityProvider == nil || e.ul == nil || e.ul.SessionLifetimeSeconds <= 0 {
+	from, ok := disabledFrom(cr)
+	if !ok || cr.Spec.IdentityProvider == nil || e.ul == nil || e.ul.SessionLifetimeSeconds <= 0 {
 		return
 	}
 	end := metav1.NewTime(from.Add(time.Duration(e.ul.SessionLifetimeSeconds+e.ul.SessionEndMarginSeconds) * time.Second))

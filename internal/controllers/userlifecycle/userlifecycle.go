@@ -602,6 +602,11 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 		return reconciler.ExternalObservation{}, fmt.Errorf("cannot query identity provider: %w", err)
 	}
 
+	if !disabled && cr.Spec.IdentityProvider != nil {
+		// An account that can sign in again has sessions that were never ended: the sign-out is made anew once it is disabled.
+		cr.Status.SessionsLoggedOutAt = nil
+	}
+
 	// When the deactivation took effect: written once, at the first pass that sees the state, or the time the account was disabled when
 	// an earlier release recorded it. Not removed by a change of reason; GrantsRemoved does not wait for it either.
 	if cr.Status.DeactivatedAt == nil {
@@ -835,7 +840,12 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 		} else {
 			e.excluded.Add(ctx, auditActionDeactivateUser, auditing.ReasonAlreadyApplied, 1)
 		}
-
+		if w.Sent() && e.endOn() {
+			// That this lifecycle disabled the account is a fact the status must keep, whatever happens to the rest of the pass.
+			if err := e.commitDisabled(ctx, cr); err != nil {
+				return err
+			}
+		}
 	}
 
 	// The back-channel logout, until it is recorded as done: whether or not
