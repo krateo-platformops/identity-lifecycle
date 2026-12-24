@@ -279,7 +279,10 @@ func TestNoticeURLComesFromTheCatalogOnly(t *testing.T) {
 	en := consentForm()
 	en["processingConsentVersion"] = "2026-12/en"
 	assertAccepted(t, f.post(PathRequests, en, nil))
-	assertAccepted(t, f.post(PathRequests, consentForm(), nil)) // 2026-12/it
+	// Another address: the intake keeps one open request per address, so the same one would be accepted and not stored.
+	it := consentForm()
+	it["email"] = "grace@example.com"
+	assertAccepted(t, f.post(PathRequests, it, nil)) // 2026-12/it
 	recs := map[string]string{}
 	for _, s := range f.list() {
 		recs[s.Spec.Consent.Processing.Version] = s.Spec.Consent.Processing.NoticeURL
