@@ -100,7 +100,7 @@ concurrency:
 env:
   # The versions (see above). The Keycloak, Mailpit, proxy and browser images, Kyverno and the tools have their own defaults in the script,
   # all pinned there.
-  KOG_VERSION: "0.29.0"
+  KOG_VERSION: "0.32.0"
   OASGEN_VERSION: "1.18.0"
   SNOWPLOW_VERSION: "1.12.96"
   AUTHN_VERSION: "0.81.0"

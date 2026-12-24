@@ -95,7 +95,7 @@ PROXY_IMAGE="${PROXY_IMAGE:-python:3.13.1-slim@sha256:031ebf3cde9f3719d2db385233
 BROWSER_IMAGE="${BROWSER_IMAGE:-mcr.microsoft.com/playwright:v1.49.1-noble@sha256:70e367e0cbf60340a5b5fd562f6247a34eb3196efab9f88a3dd56482d9fe09d2}" # index digest: amd64 and arm64
 PLAYWRIGHT_VERSION="${PLAYWRIGHT_VERSION:-1.49.1}"
 KYVERNO_CHART_VERSION="${KYVERNO_CHART_VERSION:-3.9.2}" # Kyverno v1.19.2 (policies.kyverno.io/v1)
-KOG_VERSION="${KOG_VERSION:-0.29.0}" OASGEN_VERSION="${OASGEN_VERSION:-1.18.0}" SNOWPLOW_VERSION="${SNOWPLOW_VERSION:-1.12.96}"   # the same as env: of the workflow (the render check compares them)
+KOG_VERSION="${KOG_VERSION:-0.32.0}" OASGEN_VERSION="${OASGEN_VERSION:-1.18.0}" SNOWPLOW_VERSION="${SNOWPLOW_VERSION:-1.12.96}"   # the same as env: of the workflow (the render check compares them)
 REALM_CHART_VERSION="${REALM_CHART_VERSION:-0.26.0}" # only printed: the realm chart is rendered by the caller
 UPGRADE_FROM="${UPGRADE_FROM:-0.20.0}"               # the last published release without AccountInvitation: the upgrade arm starts from it (pinned)
 AUTHN_VERSION="${AUTHN_VERSION:-0.81.0}"   # the reservation arm needs >= 0.82.0 (the workflow gives it AUTHN_VERSION_RESERVATION)
@@ -3012,7 +3012,7 @@ VEOF
   WF="$ROOT/.github/workflows/e2e-accountinvitation-flow.yaml"
   if [ -f "$WF" ]; then
     expect "$(versions_equal "$ROOT/hack/e2e-accountinvitation-flow.sh" "$WF")" "" "the versions in the script's defaults are the workflow's env block (kog, oasgen, snowplow, authn, realm chart, upgrade-from)"
-    sed 's/KOG_VERSION: "0.29.0"/KOG_VERSION: "0.0.1"/' "$WF" > "$d/wf-changed.yaml"
+    sed 's/KOG_VERSION: "0.32.0"/KOG_VERSION: "0.0.1"/' "$WF" > "$d/wf-changed.yaml"
     expect "$(versions_equal "$ROOT/hack/e2e-accountinvitation-flow.sh" "$d/wf-changed.yaml" | cut -c1-12)" "KOG_VERSION " "control: a changed version in the workflow is found"
   else
     skip "versions equal to the workflow's" "no workflow file in this tree"

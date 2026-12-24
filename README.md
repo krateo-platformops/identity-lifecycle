@@ -537,7 +537,7 @@ See [examples/groupmembership.yaml](examples/groupmembership.yaml).
 `accessRequest.group` to the group's full path (for the old default, `/tenants`; check the path in the realm if the group is not at the top).
 A bare name is never accepted or converted.
 
-Install **keycloak-config-kog >= 0.29.0** first (the chart annotation `krateo.io/requires-keycloak-config-kog` says so): every
+Install **keycloak-config-kog >= 0.32.0** first (the chart annotation `krateo.io/requires-keycloak-config-kog` says so): every
 membership, including the ones the AccessRequest join and the adoption create, is written through its `KeycloakUserGroupMembership`
 kind. Then:
 
@@ -1280,8 +1280,8 @@ person and the groups they join. The person sets their own password from a mail;
 Example: [examples/account-invitation/invite.yaml](examples/account-invitation/invite.yaml); one object per state, for tests of a page: [examples/account-invitation/states](examples/account-invitation/states).
 
 Off by default. It needs `accessRequest.enabled` (the render fails without it: the namespace, the deciders and the
-Keycloak settings come from there), the CRD from `identity-lifecycle-crds`, Kyverno >= 1.19 and keycloak-config-kog >= 0.29.0
-(the first with `spec.expectedUserId`; with an older one nobody joins a group and no mail goes out). While it is off, an upgrade
+Keycloak settings come from there), the CRD from `identity-lifecycle-crds`, Kyverno >= 1.19 and keycloak-config-kog >= 0.32.0
+(0.29.0 was the first with `spec.expectedUserId`; with an older one nobody joins a group and no mail goes out). While it is off, an upgrade
 changes nothing except that the CRD is installed.
 
 ```yaml
