@@ -731,11 +731,26 @@ expect "$(hs_state | jq -r --arg e "$(em hs-us-sub)" '[.calls[] | select(.email 
 expect "$(hs_state | jq -r --arg e "$(em hs-us-new)" '[.calls[] | select(.email == $e and .kind == "form")][0].username')" hsusnew "hs-us-new: the form submission carries username=<spec.username>"
 expect "$(hs_state | jq -r --arg e "$(em hs-us-sub)" '.contacts[$e].props.username')" hsussub "hs-us-sub: the contact's username property holds the username"
 expect "$(hs_state | jq -c --arg e "$(em hs-us-sub)" '[.calls[] | select(.email == $e and .kind == "form")][0].fields')" '["company","country","email","firstname","krateo_demo_use_case","lastname","username"]' "hs-us-sub: the other fields are unchanged, plus username"
+# The decision-time update is written once the copy has settled (the controller's copySettle, 60 s after copiedAt), and the controller
+# writes nothing more to a copy during the last 80 s of the window (twice the HubSpot client's longest operation). The window of this
+# arm is 180 s from the decision, so deciding right after the copy would leave 100 s - 60 s = 40 s for the write, minus a poll (10 s)
+# and the queue behind the other requests (measured: the write came 79 s after the copy on a machine): too little on a slow runner.
+# So the decision is made once the copy has settled: the write then has the poll and the queue, and the window less the margin,
+# about 100 s, to come in. The wait is part of the arm's time and is not a pause for the sake of it: nothing else here waits for it.
+COPY_SETTLE_S=60
+for r in hs-us-sub hs-us-new; do
+  CA=$(date -d "$(ar "$r" '{.status.crm.copiedAt}')" +%s 2>/dev/null || echo 0)
+  while [ "$(date +%s)" -lt $(( CA + COPY_SETTLE_S + 2 )) ]; do sleep 1; done
+done
 decide hs-us-sub Approved
 decide hs-us-new Approved
 for r in hs-us-sub hs-us-new; do waitFor 90 phase_is "$r" EmailQueued && pass "$r: user created, email queued" || { fail "$r: $(ar "$r" '{.status}')"; diagnose; }; done
 UID_USS=$(ar hs-us-sub '{.metadata.uid}'); UID_USN=$(ar hs-us-new '{.metadata.uid}')
-waitFor 60 sh -c "[ \"\$(kubectl -n $KS exec deploy/stub -- wget -qO- http://127.0.0.1:8080/__hs/state | jq --arg e $(em hs-us-sub) '[.calls[] | select(.email == \$e and .kind == \"patch\")] | length')\" -ge 1 ]" || fail "hs-us-sub: no decision-time update"
+waitFor 60 sh -c "[ \"\$(kubectl -n $KS exec deploy/stub -- wget -qO- http://127.0.0.1:8080/__hs/state | jq --arg e $(em hs-us-sub) '[.calls[] | select(.email == \$e and .kind == \"patch\")] | length')\" -ge 1 ]" || { fail "hs-us-sub: no decision-time update"
+  echo "--- hs-us-sub at the moment of the failure ($(date -u +%FT%TZ)): status.crm, conditions, its lines in the controller's log"
+  ar hs-us-sub '{.status.crm}{"\n"}{.status.conditions}{"\n"}'
+  kubectl -n "$KS" logs deploy/identity-lifecycle-controller --since=10m --timestamps 2>&1 | grep -E 'hs-us-sub|CRM write|leader' | tail -60 | cut -c1-400
+  kubectl -n "$KS" get lease -o wide 2>&1 | head -5; }
 # The decision-time write is unchanged: it writes krateo_demo_username, never the form's property.
 expect "$(hs_state | jq -c --arg e "$(em hs-us-sub)" '[.calls[] | select(.email == $e and .kind == "patch")][0].keys | (index("krateo_demo_username") != null) and (index("username") == null)')" true "hs-us-sub: the decision-time update writes krateo_demo_username, not username"
 for r in hs-us-sub hs-us-new; do
