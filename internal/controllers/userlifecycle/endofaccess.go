@@ -581,6 +581,8 @@ func (e *external) observeEnd(ctx context.Context, cr *userlifecyclev1alpha1.Use
 		nss, un, err := e.ownerNamespaces(ctx, names.markNames())
 		if err != nil {
 			// A leaver must not keep access because the namespaces cannot be listed: the pass goes on (Update deletes), and says so.
+			rest, shared := e.splitShared(found, names.search)
+			setLeft(cr, append(refsOf(rest), shared...)) // what is still there is said in this pass too
 			e.setMarkListFailed(cr, err, now)
 			return true, nil
 		}
@@ -630,7 +632,7 @@ func (e *external) observeEnd(ctx context.Context, cr *userlifecyclev1alpha1.Use
 	// The read from the API server is made when the condition becomes True (or the generation changed); afterwards the search in the cache
 	// is enough, and it sets the condition back to False when something appears.
 	if v.status == metav1.ConditionTrue && (prev.Status != metav1.ConditionTrue || cr.Status.GrantsRemovedObservedGeneration != cr.Generation) {
-		v = e.finalRead(ctx, names.search, v)
+		v = e.finalRead(ctx, finalReadNames(names), v)
 	}
 	var notes []string
 	if e.markOn() {
@@ -802,6 +804,12 @@ func (e *external) setAccessEndsBy(cr *userlifecyclev1alpha1.UserLifecycle, disa
 	}
 	end := metav1.NewTime(from.Add(time.Duration(e.ul.SessionLifetimeSeconds+e.ul.SessionEndMarginSeconds) * time.Second))
 	cr.Status.AccessEndsBy = &end
+}
+
+// finalReadNames: the names the last read looks for: the person's, and the ones of which it cannot be told whose they are (a binding
+// under one of those keeps the end from being reported either).
+func finalReadNames(n personNames) []string {
+	return append(slices.Clone(n.search), n.suspects...)
 }
 
 // finalPageSize is the page of the read that comes before True.

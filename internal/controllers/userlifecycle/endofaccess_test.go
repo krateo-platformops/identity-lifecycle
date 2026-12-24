@@ -1924,3 +1924,37 @@ func TestTheSecondLookCountsFromTheMarkAfterARestart(t *testing.T) {
 	x.pass(t)
 	x.wantCond(t, "True", "NothingLeft")
 }
+
+// When the namespaces cannot be listed, what is still there is in status.left of the same pass, not what an earlier pass left.
+func TestMarkListRefusedStillSaysWhatIsLeft(t *testing.T) {
+	x := newEndFx(t, fullEnd())
+	before := x.bindingsOfPerson(t)
+	if before == 0 {
+		t.Fatal("the person has no bindings")
+	}
+	x.failList = true
+	x.pass(t)
+	cr, _ := x.get(t)
+	if cr.Status.LeftTotal == nil || *cr.Status.LeftTotal != before {
+		t.Fatalf("leftTotal = %v, want %d", cr.Status.LeftTotal, before)
+	}
+}
+
+// The last read looks for the names of which it cannot be told whose they are as well.
+func TestTheLastReadLooksForTheNamesOfUnknownOwners(t *testing.T) {
+	x := newEndFx(t, fullEnd())
+	names := personNames{search: []string{"alice"}, suspects: []string{"alicia"}}
+	if got := finalReadNames(names); !slices.Equal(got, []string{"alice", "alicia"}) {
+		t.Fatalf("names of the last read: %v", got)
+	}
+	rb := userBinding("of-suspect", "alicia")
+	rb.Namespace = "owned"
+	if err := x.e.kube.Create(context.Background(), rb); err != nil {
+		t.Fatal(err)
+	}
+	x.e.nsReader = x.e.kube
+	v := x.e.finalRead(context.Background(), finalReadNames(names), verdict{status: metav1.ConditionTrue, reason: userlifecyclev1alpha1.ReasonNothingLeft})
+	if v.status == metav1.ConditionTrue {
+		t.Fatal("True with a binding under the name of an unknown owner")
+	}
+}
