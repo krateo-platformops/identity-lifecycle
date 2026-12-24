@@ -1933,8 +1933,6 @@ func TestTheSecondLookCountsFromTheMarkAfterARestart(t *testing.T) {
 func TestMarkListRefusedStillSaysWhatIsLeft(t *testing.T) {
 	x := newEndFx(t, fullEnd())
 	x.failList = true
-	x.pass(t) // the runtime adds its finalizer first
-	x.calls = nil
 	x.pass(t)
 	deleted := 0
 	for _, c := range x.calls {
