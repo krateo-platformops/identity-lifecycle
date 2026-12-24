@@ -36,6 +36,15 @@ var (
 	AccessRequestGroupVersionResource = SchemeGroupVersion.WithResource(AccessRequestResource)
 )
 
+var (
+	CRMSubscriberKind             = reflect.TypeOf(CRMSubscriber{}).Name()
+	CRMSubscriberGroupVersionKind = SchemeGroupVersion.WithKind(CRMSubscriberKind)
+
+	// CRMSubscriberResource is the plural resource name.
+	CRMSubscriberResource = "crmsubscribers"
+)
+
 func init() {
+	SchemeBuilder.Register(&CRMSubscriber{}, &CRMSubscriberList{})
 	SchemeBuilder.Register(&AccessRequest{}, &AccessRequestList{})
 }

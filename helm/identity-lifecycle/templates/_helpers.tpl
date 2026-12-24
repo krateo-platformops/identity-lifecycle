@@ -179,6 +179,10 @@ Required values fail the render when the controller is enabled without them.
   value: "true"
 - name: IDENTITY_LIFECYCLE_AR_CRM_PROVIDER
   value: {{ required "accessRequest.crm.provider is required when accessRequest.crm.enabled (one of: hubspot)" .crm.provider | quote }}
+{{- if (.crm.subscribers).lookEvery }}
+- name: IDENTITY_LIFECYCLE_AR_CRM_SUBSCRIBERS_LOOK_EVERY
+  value: {{ .crm.subscribers.lookEvery | quote }}
+{{- end }}
 {{- if eq .crm.provider "hubspot" }}
 {{- $h := .crm.hubspot }}
 - name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_PORTAL_ID

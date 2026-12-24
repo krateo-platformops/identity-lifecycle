@@ -169,6 +169,13 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 		if err := mgr.Add(ret); err != nil {
 			return err
 		}
+		if w := newSubscriberWatch(ret, o.AccessRequest.SubscriberLookEvery); w != nil {
+			log.Info("Contacts kept for the newsletter after a refusal are watched until their owner unsubscribed",
+				"lookEvery", w.every.String())
+			if err := mgr.Add(w); err != nil {
+				return err
+			}
+		}
 	}
 	// The adoption of the members of the join group, on the poll interval.
 	return mgr.Add(newAdopter(c, o.Controller.PollInterval, log.WithValues("controller", name+"-adoption")))

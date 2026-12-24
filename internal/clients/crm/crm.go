@@ -96,6 +96,10 @@ type Origin struct {
 	// Found, when set, is called with the CRM's id of the contact as soon as it is found and BEFORE anything is changed there, so
 	// that the id is stored for a later attempt. An error from it stops the cleanup before any change.
 	Found func(ctx context.Context, id string) error
+	// Watched, when set, reports whether the contact with this id is already watched until its owner unsubscribes (a request refused
+	// earlier kept it for the newsletter): a contact that existed before is then treated like the first time. Set only for a request
+	// that was refused; an approved person's contact is never watched.
+	Watched func(ctx context.Context, id string) bool
 }
 
 // The results of a cleanup.
@@ -116,6 +120,11 @@ const (
 	// searched by address: a contact removed there, by hand say, may still be restorable. Only a provider whose cleanup removes
 	// permanently returns it; nothing was done.
 	ResultNotFoundRecoverable = "notfoundrecoverable"
+	// ResultKeptSubscriber: the contact is kept only because it holds a newsletter subscription, and it is watched until the person
+	// unsubscribes (SubscriberKeeper): the request's own standard fields were emptied where nobody had changed them since, and the
+	// properties the controller wrote were emptied. Only a provider with subscriptions returns it, and only when the setting for the
+	// request's decision removes contacts.
+	ResultKeptSubscriber = "keptsubscriber"
 )
 
 // An UnclearError is the CRM's answer to a question a removal depends on that does not settle it (an
@@ -200,6 +209,40 @@ type NewsletterProvider interface {
 	SetNewsletter(ctx context.Context, r Request) (result string, w Write, err error)
 	// NewsletterAddress is the endpoint the write reaches, for the audit record.
 	NewsletterAddress() string
+}
+
+// The answers of SubscriberKeeper.Look, and the results of SubscriberKeeper.Remove that are not a removal.
+const (
+	// SubscriberSubscribed: still subscribed; look again later.
+	SubscriberSubscribed = "subscribed"
+	// SubscriberUnsubscribed: the person unsubscribed (the type's status or an opt-out of all mail): the contact may be removed.
+	SubscriberUnsubscribed = "unsubscribed"
+	// SubscriberBusy: a request of the same person is being handled (its outcome is on the contact): look again later, remove nothing.
+	SubscriberBusy = "busy"
+	// SubscriberGone: the contact is not there any more (or, for an archive, it is archived): the watching ends.
+	SubscriberGone = "gone"
+	// SubscriberAdopted: the contact is more than ours now (an approved request, a lifecycle stage beyond lead, a deal): the watching
+	// ends for good and nothing is removed.
+	SubscriberAdopted = "adopted"
+)
+
+// A SubscriberKeeper is a Provider that keeps a contact for the newsletter after a refusal and removes it once the person has
+// unsubscribed. The controller keeps one small object per contact (the provider's contact id and the removal to apply, nothing else) and
+// asks the provider once a day.
+type SubscriberKeeper interface {
+	// RemovalFor is the removal ("keep", "archive" or "erase") the provider's settings give a contact for the decision (DecisionApproved,
+	// DecisionRejected).
+	RemovalFor(decision string) string
+	// ContactID is the provider's id of the live contact for the request's address; empty when there is none.
+	ContactID(ctx context.Context, r Request) (string, error)
+	// Look reads the contact by id and says SubscriberSubscribed, SubscriberUnsubscribed, SubscriberBusy, SubscriberGone or
+	// SubscriberAdopted. Anything unclear is an *UnclearError (or another error): the controller removes nothing and looks again later.
+	Look(ctx context.Context, id, removal string) (string, error)
+	// Remove reads the guard again, then removes the contact by id as the removal says, and returns ResultArchived or ResultErased;
+	// SubscriberAdopted, SubscriberBusy or SubscriberGone when the guard stops it (nothing is removed).
+	Remove(ctx context.Context, id, removal string) (string, error)
+	// SubscriberAddress is the endpoint the calls reach, for the audit records.
+	SubscriberAddress() string
 }
 
 // Env reads the controller's settings: every provider reads its own keys through it, under Prefix.
