@@ -142,9 +142,67 @@ func (d *deletionClock) last(uid types.UID) (time.Time, bool) {
 }
 
 // passCounter counts, per UserLifecycle, the passes in a row in which a binding was found again after it was deleted.
+//
+// It also remembers, per UserLifecycle, the uids of the bindings whose deletion failed: such a binding is still there, it has not come back.
+// This is in memory only: after a restart the set is empty, and it costs one pass in which a binding made shortly before the deletion that
+// is refused counts as come back once.
 type passCounter struct {
-	mu sync.Mutex
-	n  map[types.UID]int
+	mu      sync.Mutex
+	n       map[types.UID]int
+	refused map[types.UID]map[string]bool
+}
+
+// refuse notes a grant whose deletion failed.
+func (c *passCounter) refuse(uid types.UID, grant string) {
+	if c == nil || grant == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.refused == nil {
+		c.refused = map[types.UID]map[string]bool{}
+	}
+	if c.refused[uid] == nil {
+		c.refused[uid] = map[string]bool{}
+	}
+	c.refused[uid][grant] = true
+}
+
+func (c *passCounter) wasRefused(uid types.UID, grant string) bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.refused[uid][grant]
+}
+
+// keepRefused forgets the grants that are not there any more, so that the set cannot grow.
+func (c *passCounter) keepRefused(uid types.UID, there []grantRef) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for g := range c.refused[uid] {
+		if !slices.ContainsFunc(there, func(r grantRef) bool { return r.uid == g }) {
+			delete(c.refused[uid], g)
+		}
+	}
+	if len(c.refused[uid]) == 0 {
+		delete(c.refused, uid)
+	}
+}
+
+// forget drops everything about the person.
+func (c *passCounter) forget(uid types.UID) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.n, uid)
+	delete(c.refused, uid)
 }
 
 func (c *passCounter) add(uid types.UID) int {
@@ -185,6 +243,7 @@ type grantRef struct {
 	reason                            string // Shared or NotDeleted
 	waiting                           bool   // its deletion is in progress: the apiserver keeps it until the objects it owns are gone
 	created                           time.Time
+	uid                               string
 }
 
 func (r grantRef) String() string {
@@ -250,14 +309,14 @@ func refsOf(g grants) []grantRef {
 	var out []grantRef
 	for _, rb := range g.roleBindings {
 		out = append(out, grantRef{apiVersion: rbacv1.SchemeGroupVersion.String(), kind: "RoleBinding", namespace: rb.Namespace, name: rb.Name,
-			reason: userlifecyclev1alpha1.LeftNotDeleted, waiting: rb.DeletionTimestamp != nil, created: rb.CreationTimestamp.Time})
+			reason: userlifecyclev1alpha1.LeftNotDeleted, waiting: rb.DeletionTimestamp != nil, created: rb.CreationTimestamp.Time, uid: string(rb.UID)})
 	}
 	for _, crb := range g.clusterRoleBindings {
 		out = append(out, grantRef{apiVersion: rbacv1.SchemeGroupVersion.String(), kind: "ClusterRoleBinding", name: crb.Name,
-			reason: userlifecyclev1alpha1.LeftNotDeleted, waiting: crb.DeletionTimestamp != nil, created: crb.CreationTimestamp.Time})
+			reason: userlifecyclev1alpha1.LeftNotDeleted, waiting: crb.DeletionTimestamp != nil, created: crb.CreationTimestamp.Time, uid: string(crb.UID)})
 	}
 	for _, it := range g.identities {
-		out = append(out, grantRef{apiVersion: it.gvr.GroupVersion().String(), kind: it.kind, namespace: it.namespace, name: it.name, reason: userlifecyclev1alpha1.LeftNotDeleted, created: it.created})
+		out = append(out, grantRef{apiVersion: it.gvr.GroupVersion().String(), kind: it.kind, namespace: it.namespace, name: it.name, reason: userlifecyclev1alpha1.LeftNotDeleted, created: it.created, uid: it.uid})
 	}
 	return out
 }
@@ -495,7 +554,7 @@ type endState struct {
 	shared      []grantRef // still there, and the controller leaves them
 	pending     bool       // the second look is not due yet
 	prevLimited bool       // the verdict of the pass before was Limited: it does not swing back to Working because a second look is due
-	cameBack    bool       // something that is not waiting to go is there, and a deletion was made before
+	came        []grantRef // the grants that were made again after the last deletion
 	window      bool       // a sign-in that was already in progress may still finish
 	look        time.Duration
 }
@@ -527,10 +586,10 @@ func decide(s endState) verdict {
 	case len(s.unmarked) > 0:
 		return no(userlifecyclev1alpha1.ReasonMarkMissing, fmt.Sprintf(
 			"namespace(s) %s of the person are not marked: bindings that policies make would come back", refsTextNames(s.unmarked)))
-	case len(s.deletable) > 0 && s.cameBack && !s.window && (!s.markOn || !s.everyWhere):
+	case len(s.came) > 0 && !s.window && (!s.markOn || !s.everyWhere):
 		// Deleting does not finish this by itself: with the settings as they are, whatever makes the bindings makes them again.
 		v := no(userlifecyclev1alpha1.ReasonLimited, fmt.Sprintf("%d grant(s) are there again after they were deleted: something makes them again, and the settings do not stop that (%s): %s",
-			len(s.deletable), limitedText(s), refsText(s.deletable)))
+			len(s.came), limitedText(s), refsText(s.came)))
 		return v // not limitedByConfig: the person has access, and the alert must see this line
 	case len(s.deletable) > 0:
 		return no(userlifecyclev1alpha1.ReasonWorking, fmt.Sprintf("%d grant(s) are still there and are being deleted: %s; the search is repeated at least %s after the last deletion",
@@ -601,13 +660,20 @@ func setLeft(cr *userlifecyclev1alpha1.UserLifecycle, refs []grantRef) {
 const cameBackTolerance = 30 * time.Second
 
 // cameBack: a binding that is not being deleted already, and was made (by the API server's clock) not before the last deletion we recorded
-// minus the tolerance. One that is simply still there, because its deletion was refused or has not happened, is older than that.
-func cameBack(lastDeletion *metav1.Time, refs []grantRef) bool {
+// minus the tolerance, and whose deletion did not fail. One that is simply still there, because its deletion was refused or has not
+// happened, has not come back.
+func cameBack(lastDeletion *metav1.Time, refs []grantRef, refused func(uid string) bool) []grantRef {
 	if lastDeletion == nil {
-		return false
+		return nil
 	}
 	cut := lastDeletion.Add(-cameBackTolerance)
-	return slices.ContainsFunc(refs, func(r grantRef) bool { return !r.waiting && !r.created.Before(cut) })
+	var out []grantRef
+	for _, r := range refs {
+		if !r.waiting && !r.created.Before(cut) && !refused(r.uid) {
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 // observeEnd computes GrantsRemoved and what the page shows from it, once per pass. It reports whether a namespace of the person lacks
@@ -642,17 +708,18 @@ func (e *external) observeEnd(ctx context.Context, cr *userlifecyclev1alpha1.Use
 	wasWorking := prev.Status == metav1.ConditionFalse && prev.Reason == userlifecyclev1alpha1.ReasonWorking
 	// Came back: a binding made after the last deletion we recorded (status.lastGrantDeletedAt). One that is simply still there, because the
 	// disabling or the sign-out has not worked yet, or because its deletion was refused, has not come back.
-	e.cameBack = cameBack(cr.Status.LastGrantDeletedAt, deletable)
-	switch {
-	case e.cameBack:
+	came := cameBack(cr.Status.LastGrantDeletedAt, deletable, func(g string) bool { return e.back.wasRefused(cr.UID, g) })
+	e.cameBack = len(came) > 0
+	if e.cameBack {
 		if e.back.add(cr.UID) == backWarnAfter {
 			e.rec.Event(cr, plumbingevent.Warning(reasonGrantsCameBack, actionRevokeGrant,
 				fmt.Errorf("grants of user %q came back in %d passes in a row, after they were deleted (something makes them again): %s",
-					cr.Spec.Username, backWarnAfter, refsText(deletable))))
+					cr.Spec.Username, backWarnAfter, refsText(came))))
 		}
-	case !slices.ContainsFunc(deletable, func(r grantRef) bool { return !r.waiting }):
-		e.back.reset(cr.UID)
+	} else {
+		e.back.reset(cr.UID) // "in a row" is in a row
 	}
+	e.back.keepRefused(cr.UID, deletable)
 
 	// The second look: not before the look time after the last change. After a restart nothing is remembered; a condition that was
 	// Working then says there was a change, and the time is taken from now.
@@ -671,7 +738,7 @@ func (e *external) observeEnd(ctx context.Context, cr *userlifecyclev1alpha1.Use
 	}
 
 	v := decide(endState{names: names, username: cr.Spec.Username, hasIdP: cr.Spec.IdentityProvider != nil, enabled: !disabled, signedOut: cr.Status.SessionsLoggedOutAt != nil, markOn: e.markOn(), everyWhere: e.searchEverywhere(),
-		unmarked: unmarked, deletable: deletable, shared: shared, pending: pending, prevLimited: prev.Status == metav1.ConditionFalse && prev.Reason == userlifecyclev1alpha1.ReasonLimited, cameBack: e.cameBack, window: e.inWindow(cr), look: e.secondLook()})
+		unmarked: unmarked, deletable: deletable, shared: shared, pending: pending, prevLimited: prev.Status == metav1.ConditionFalse && prev.Reason == userlifecyclev1alpha1.ReasonLimited, came: came, window: e.inWindow(cr), look: e.secondLook()})
 	// The read from the API server is made when the condition becomes True (or the generation changed); afterwards the search in the cache
 	// is enough, and it sets the condition back to False when something appears.
 	if v.status == metav1.ConditionTrue && (prev.Status != metav1.ConditionTrue || cr.Status.GrantsRemovedObservedGeneration != cr.Generation) {
@@ -999,3 +1066,45 @@ func (e *external) finalRead(ctx context.Context, names []string, v verdict) ver
 	}
 	return v
 }
+
+// errorTextLimit is how many characters of one error a message keeps.
+const errorTextLimit = 300
+
+// collectedErrors is what a pass that tried every grant returns: the first namesInMessage errors, each cut, and how many more there are. The
+// text is the same in the condition and in the error; errors.Is and errors.As find every one of them. The order is stable (by text, the
+// conflicts last: an API error found first in the tree is not a conflict while another kind is there), so the text does not change from one
+// pass to the next.
+type collectedErrors struct{ errs []error }
+
+func collect(errs []error) error {
+	if len(errs) == 0 {
+		return nil
+	}
+	sorted := slices.Clone(errs)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		ci, cj := apierrors.IsConflict(sorted[i]), apierrors.IsConflict(sorted[j])
+		if ci != cj {
+			return !ci
+		}
+		return sorted[i].Error() < sorted[j].Error()
+	})
+	return &collectedErrors{errs: sorted}
+}
+
+func (c *collectedErrors) Error() string {
+	var parts []string
+	for _, err := range c.errs[:min(len(c.errs), namesInMessage)] {
+		text := err.Error()
+		if r := []rune(text); len(r) > errorTextLimit {
+			text = string(r[:errorTextLimit]) + "..."
+		}
+		parts = append(parts, text)
+	}
+	out := strings.Join(parts, "; ")
+	if len(c.errs) > namesInMessage {
+		out += fmt.Sprintf("; and %d more", len(c.errs)-namesInMessage)
+	}
+	return out
+}
+
+func (c *collectedErrors) Unwrap() []error { return c.errs }

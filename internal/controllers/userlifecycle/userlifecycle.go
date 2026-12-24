@@ -523,6 +523,7 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 	// written or counted.
 	if meta.WasDeleted(cr) {
 		e.answers.forget(cr.UID)
+		e.back.forget(cr.UID)
 		e.log.Info("UserLifecycle removed, downstream grants left untouched", "username", cr.Spec.Username)
 		e.rec.Event(cr, plumbingevent.Normal(reasonLifecycleRemoved, actionDeactivateUser,
 			fmt.Sprintf("lifecycle tracking removed for user %q, downstream grants left untouched", cr.Spec.Username)))
@@ -531,6 +532,7 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 
 	if cr.Spec.State != userlifecyclev1alpha1.StateDeactivated {
 		e.answers.forget(cr.UID) // nothing is waiting for an answer for an active person
+		e.back.forget(cr.UID)
 		// Active (again): a later deactivation must log the sessions out anew.
 		wasDeactivated := cr.Status.Phase != "" && cr.Status.Phase != userlifecyclev1alpha1.PhaseActive
 		// The mark comes off before the names that find the person's namespaces leave the status: one that could not be taken
@@ -978,7 +980,8 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 		}
 		e.emitDelete(ctx, cr, auditActionRevokeBinding, ref, err)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("cannot delete rolebinding %s/%s: %w", rb.Namespace, rb.Name, err))
+			errs = append(errs, e.notDeleted(cr, "RoleBinding", rb.Namespace, rb.Name, string(rb.UID),
+				fmt.Errorf("cannot delete rolebinding %s/%s: %w", rb.Namespace, rb.Name, err)))
 			continue
 		}
 		revoked++
@@ -1001,7 +1004,8 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 		}
 		e.emitDelete(ctx, cr, auditActionRevokeBinding, ref, err)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("cannot delete clusterrolebinding %s: %w", crb.Name, err))
+			errs = append(errs, e.notDeleted(cr, "ClusterRoleBinding", "", crb.Name, string(crb.UID),
+				fmt.Errorf("cannot delete clusterrolebinding %s: %w", crb.Name, err)))
 			continue
 		}
 		revoked++
@@ -1027,8 +1031,8 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 			namespace: item.namespace, name: item.name, uid: item.uid, resourceVersion: item.resourceVersion}
 		e.emitDelete(ctx, cr, auditActionRevokeIdentity, ref, err)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("cannot delete identity resource %s %s/%s: %w",
-				item.gvr.String(), item.namespace, item.name, err))
+			errs = append(errs, e.notDeleted(cr, item.kind, item.namespace, item.name, item.uid,
+				fmt.Errorf("cannot delete identity resource %s %s/%s: %w", item.gvr.String(), item.namespace, item.name, err)))
 			continue
 		}
 		revoked++
@@ -1052,7 +1056,7 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 			text = joinSentences(text, "they had come back since the last deletion: something makes them again")
 		}
 		if len(errs) > 0 {
-			text = joinSentences(text, "not deleted: "+errors.Join(errs...).Error())
+			text = joinSentences(text, "not deleted: "+collect(errs).Error())
 		}
 		setGrantsRemoved(cr, verdict{status: metav1.ConditionFalse, reason: userlifecyclev1alpha1.ReasonWorking, message: joinSentences(text, e.endNotes)}, metav1.NewTime(e.clock()))
 	}
@@ -1062,7 +1066,15 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 			errs = append(errs, err)
 		}
 	}
-	return errors.Join(errs...)
+	return collect(errs)
+}
+
+// notDeleted notes that the deletion of a grant failed (it is not a come back when it is still there), gives the failure its own log line,
+// and returns the error for the pass.
+func (e *external) notDeleted(cr *userlifecyclev1alpha1.UserLifecycle, kind, namespace, name, uid string, err error) error {
+	e.back.refuse(cr.UID, uid)
+	e.log.Info("Cannot delete grant", "kind", kind, "namespace", namespace, "name", name, "error", err.Error())
+	return err
 }
 
 // reactivate enables the account this UserLifecycle disabled (status.accountDisabledAt),

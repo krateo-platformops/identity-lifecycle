@@ -116,10 +116,11 @@ type endFx struct {
 	clk             *testClock
 	ev              *eventLog
 	log             *recLog
-	failPatch       bool            // a write to a Namespace is refused
-	failName        string          // only a write to this Namespace is refused
-	failList        bool            // listing Namespaces is refused
-	conflictNS      bool            // a write to a Namespace answers a conflict
+	failPatch       bool   // a write to a Namespace is refused
+	failName        string // only a write to this Namespace is refused
+	failList        bool   // listing Namespaces is refused
+	conflictNS      bool   // a write to a Namespace answers a conflict
+	uidSeq          int
 	serverBehind    time.Duration   // the clock of the API server is this far behind: bindings made by makeBinding carry its time
 	refuse          map[string]bool // the deletion of these bindings is refused
 	statusConflicts int             // this many status patches of the UserLifecycle answer a conflict
@@ -257,6 +258,8 @@ func (x *endFx) makeBinding(t *testing.T, ns string) {
 	rb := userBinding("generated", at.Affected)
 	rb.Namespace = ns
 	rb.CreationTimestamp = metav1.NewTime(x.clk.Now().Add(-x.serverBehind))
+	x.uidSeq++
+	rb.UID = types.UID(fmt.Sprintf("binding-uid-%d", x.uidSeq))
 	if err := x.e.kube.Create(context.Background(), rb); err != nil && !apierrors.IsAlreadyExists(err) {
 		t.Fatal(err)
 	}
