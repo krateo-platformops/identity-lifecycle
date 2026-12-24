@@ -12,17 +12,25 @@ the person has through a group, which last as long as the sessions that were ope
 At every pass over a Deactivated person, also after `GrantsRemoved` is `True`:
 
 1. The account is disabled and its sessions are ended (as before).
+   At every pass over a Deactivated person the identity provider is asked for the person's open sessions (one extra read per person and pass, in the same pass over the account
+   that says whether it is disabled: with 1,000 Deactivated people and the default poll of three minutes that is about 5.6 reads a second). If there is one, the person is signed out again
+   and `status.sessionsLoggedOutAt` takes the new time, from which the window and `status.accessEndsBy` count; `GrantsRemoved` is `False` until the window has passed. If the sessions cannot be read,
+   `GrantsRemoved` is `False` (`Working`) and no time changes; the search and the deletion of grants go on as usual, and the pass ends with an error that says only that
+   the sessions could not be read (what the server said is in the log), so that it is repeated with a back-off. An unread account (not only its sessions) ends the pass before anything is deleted. A sign-out that is not made leaves the time unset until it is, and a pass that is cut off is repeated by the next one.
+   Only online sessions are looked at here; the consent and offline sessions of the clients are handled by the client-grant step.
 2. **Mark** (`userLifecycle.accessMark`): the person's namespaces, the ones that `namespaceSelector` finds whose `ownerAnnotation` annotation is exactly one of the person's
    proven platform usernames (never the provider's name unless it is proven to be the platform's), get the label `identity.krateo.io/access=none` (name and value are values). It is set before anything is
    deleted, and a mark that cannot be set does not stop the deletions (a leaver must not keep access for that reason); `GrantsRemoved` stays `False` with `MarkMissing`. If somebody takes the
    mark off, the next pass sets it again.
 3. **Delete**: RoleBindings and ClusterRoleBindings with a `User` subject that is one of the person's usernames (and, as before, the ones
    that carry the user label, and the identity resources named in `spec.identityResources`). Never by group.
-4. **Look again** at least ten seconds after the last deletion or mark. The policies that make bindings may bring one back within seconds
+   A deletion, a mark or a revocation that is refused and tried again at the next pass is recorded in the audit trail once, as long as the refusal does not change (same object, same
+   status and reason): a success, the object being gone, or another kind of refusal records the next one. The log of the controller has a line for every try. (Kept in memory: after a restart one record is written again.)
+4. **Look again** at least ten seconds after the last deletion or mark (and after a restart, when the end was not finished, ten seconds from the first pass). The policies that make bindings may bring one back within seconds
    when they do not know the mark. A binding that is there again is deleted once more, the trigger annotation of the namespace is changed
    (`accessMark.triggerAnnotation`, the current time) so that the policies look at the namespace again, and after five passes in a row
    with a binding that came back a `Warning` event (`GrantsCameBack`) names them. The count is kept in the process: a restart starts it
-   over.
+   over. A deletion that is refused again does not change the status.
 
 The usernames are the ones the controller found with authn for exactly this account (`status.platformUsernames`, condition
 `NamesChecked`), and `spec.username` when nobody signed in with it; a name that cannot be told to be the person's is not marked and not

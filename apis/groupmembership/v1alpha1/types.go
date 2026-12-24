@@ -97,14 +97,35 @@ type GroupMembershipIdentityProvider struct {
 // A GroupMembershipSpec defines a membership of a user in a group of the
 // identity provider (Keycloak).
 // +kubebuilder:validation:XValidation:rule="self.group.startsWith('/') || (has(self.identityProvider.baseURL) && has(self.identityProvider.clientID) && has(self.identityProvider.clientSecretRef))",message="a group given by bare name needs identityProvider.baseURL, clientID and clientSecretRef to be resolved to its path; give the group as a path (/parent/child) to omit them"
+// +kubebuilder:validation:XValidation:rule="has(self.username) != has(self.accountId)",message="give exactly one of username and accountId"
+// +kubebuilder:validation:XValidation:rule="!has(self.expectedUserId) || has(self.username)",message="expectedUserId is allowed only together with username: an accountId already names the account"
 // +kubebuilder:validation:XValidation:rule="has(self.expectedUserId) == has(oldSelf.expectedUserId)",message="expectedUserId can neither be added to nor removed from an existing membership"
+// +kubebuilder:validation:XValidation:rule="has(self.username) == has(oldSelf.username)",message="username can neither be added to nor removed from an existing membership"
+// +kubebuilder:validation:XValidation:rule="has(self.accountId) == has(oldSelf.accountId)",message="accountId can neither be added to nor removed from an existing membership"
 type GroupMembershipSpec struct {
 	// Username: the identity-provider username, matched exactly. The user
 	// may not exist yet: the controller waits for it (phase WaitingForUser).
+	// Exactly one of username and accountId.
 	// +immutable
+	// +optional
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="username is immutable"
-	Username string `json:"username"`
+	Username string `json:"username,omitempty"`
+
+	// AccountID: the id of the account at the identity provider. The person is
+	// found by this id, whatever the account is called, also after a rename;
+	// no lookup by name happens. An id nobody has is waited for like a user
+	// that does not exist yet (phase WaitingForUser). Exactly one of username
+	// and accountId. Passed on to the KeycloakUserGroupMembership, whose CRD
+	// must have spec.accountId (an older provider is reported as an error, the
+	// membership is never created by name instead). Immutable, and it can
+	// neither be added to nor removed from an existing membership.
+	// +immutable
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=255
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="accountId is immutable"
+	AccountID string `json:"accountId,omitempty"`
 
 	// Group: the group, as its full path in the realm ("/org-a/dev": a name is
 	// unique only among the groups of one parent, a path is unique). The group
@@ -151,8 +172,20 @@ type GroupMembershipStatus struct {
 	// it is a path, else the path the bare name resolved to.
 	GroupPath string `json:"groupPath,omitempty"`
 
-	// UserID: the identity-provider id the username resolved to, if the user exists.
+	// UserID: the identity-provider id the username resolved to (or, with
+	// spec.accountId, the id found), if the user exists.
 	UserID string `json:"userId,omitempty"`
+
+	// UserIDObservedAt: when this controller last read status.userId from the provider's object (refreshed at
+	// most every couple of minutes, and when the id changes). It says how fresh the id is: an id observed before an account
+	// was disabled may be the old one of a name that was made again.
+	// +optional
+	UserIDObservedAt *metav1.Time `json:"userIdObservedAt,omitempty"`
+
+	// Username: what the account is called now, as the provider reports it. It
+	// is spec.username for a membership by name; for one by accountId it
+	// follows a rename, and is empty until the provider has reported it.
+	Username string `json:"username,omitempty"`
 
 	// GroupID: the identity-provider id the group name resolved to, if the group exists.
 	GroupID string `json:"groupId,omitempty"`
@@ -169,7 +202,8 @@ type GroupMembershipStatus struct {
 // `identity.krateo.io/user=<username>` and list `groupmemberships` in a
 // UserLifecycle's spec.identityResources: deactivating the user then deletes
 // the GroupMembership, which removes the membership (leaver).
-// +kubebuilder:printcolumn:name="USERNAME",type="string",JSONPath=".spec.username"
+// +kubebuilder:printcolumn:name="USERNAME",type="string",JSONPath=".status.username"
+// +kubebuilder:printcolumn:name="ACCOUNT-ID",type="string",JSONPath=".spec.accountId",priority=1
 // +kubebuilder:printcolumn:name="GROUP",type="string",JSONPath=".spec.group"
 // +kubebuilder:printcolumn:name="PHASE",type="string",JSONPath=".status.phase"
 // +kubebuilder:printcolumn:name="MEMBER",type="boolean",JSONPath=".status.member"
@@ -194,6 +228,16 @@ type GroupMembershipList struct {
 	metav1.TypeMeta `json:",inline"`
 	metav1.ListMeta `json:"metadata,omitempty"`
 	Items           []GroupMembership `json:"items"`
+}
+
+// DeclaredUsername is what the membership calls its person: spec.username, or,
+// for a membership by accountId, the name the provider last reported
+// (status.username). Empty while that is not known: it is never made up.
+func (mg *GroupMembership) DeclaredUsername() string {
+	if mg.Spec.Username != "" {
+		return mg.Spec.Username
+	}
+	return mg.Status.Username
 }
 
 // GetCondition of this GroupMembership.

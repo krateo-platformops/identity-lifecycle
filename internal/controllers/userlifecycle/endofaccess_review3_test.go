@@ -21,8 +21,8 @@ const withFinalizer = "finalizer.managedresource.krateo.io"
 
 func hasFinalizer(cr *userlifecyclev1alpha1.UserLifecycle) { cr.Finalizers = []string{withFinalizer} }
 
-// A binding made shortly before the first deletion and refused every time is retried at growing intervals, and each pass commits a new
-// time of deletion: it has not come back at any of them.
+// A binding made shortly before the first deletion and refused every time is retried at growing intervals: it has not come back at
+// any of them.
 func TestABindingThatIsAlwaysRefusedNeverCountsAsComeBack(t *testing.T) {
 	x := newEndFx(t, fullEnd(), hasFinalizer)
 	x.makeBinding(t, "owned")

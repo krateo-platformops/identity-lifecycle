@@ -24,6 +24,7 @@ const (
 // (chosen on the confirmation page) and without a decision. It is immutable.
 // +kubebuilder:validation:XValidation:rule="self.source != 'agentiko.eu' || has(self.hubspotContactId)",message="hubspotContactId is required for source agentiko.eu"
 // +kubebuilder:validation:XValidation:rule="self == oldSelf",message="a submission is immutable"
+// +kubebuilder:validation:XValidation:rule="!has(self.consent) || has(self.consent.newsletter) == (has(self.consentNewsletter) && self.consentNewsletter)",message="consent.newsletter is present exactly when consentNewsletter is true"
 type AccessRequestSubmissionSpec struct {
 	// FirstName of the requester.
 	// +kubebuilder:validation:MinLength=1
@@ -60,14 +61,21 @@ type AccessRequestSubmissionSpec struct {
 	// +kubebuilder:validation:MaxLength=2000
 	UseCase string `json:"useCase"`
 
-	// ConsentProcessing: consent to process the request's personal data.
-	// Must be true.
+	// ConsentProcessing: the first tick, the text shown and confirmed before
+	// the request is processed. Must be true. Its meaning follows the kind
+	// recorded in spec.consent.processing.kind (a notice read, or a consent);
+	// the name is kept for compatibility.
 	// +kubebuilder:validation:XValidation:rule="self == true",message="consentProcessing must be true"
 	ConsentProcessing bool `json:"consentProcessing"`
 
 	// ConsentNewsletter: consent to marketing communications.
 	// +optional
 	ConsentNewsletter bool `json:"consentNewsletter,omitempty"`
+
+	// Consent: the proof of each consent (text version, fingerprint, time).
+	// Set by the intake when consent versions are on; absent otherwise.
+	// +optional
+	Consent *Consent `json:"consent,omitempty"`
 
 	// Source: where the request was filed.
 	// +kubebuilder:validation:Enum=agentiko.eu;portal

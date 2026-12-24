@@ -1,0 +1,55 @@
+# The label identity.krateo.io/shared-membership names a capability of the controller that is running: when two GroupMemberships
+# declare the same membership, deleting one of them leaves the person in the group. It is on the metadata of the controller's
+# Deployment ONLY: not in the selector (immutable), not in the pod template (no extra restart), on no other object.
+suite: shared-membership label
+templates:
+  - templates/deployment.yaml
+  - templates/serviceaccount.yaml
+  - templates/rbac.yaml
+release:
+  name: il
+  namespace: krateo-system
+set:
+  groupMemberships:
+    kog:
+      configurationRef:
+        name: keycloak-admin
+        namespace: krateo-system
+tests:
+  - it: the Deployment carries the label
+    template: templates/deployment.yaml
+    asserts:
+      - equal:
+          path: metadata.labels["identity.krateo.io/shared-membership"]
+          value: "true"
+  - it: it is not in the selector
+    template: templates/deployment.yaml
+    asserts:
+      - notExists:
+          path: spec.selector.matchLabels["identity.krateo.io/shared-membership"]
+  - it: it is not in the pod template
+    template: templates/deployment.yaml
+    asserts:
+      - notExists:
+          path: spec.template.metadata.labels["identity.krateo.io/shared-membership"]
+  - it: no other object carries it (the service account and the cluster role)
+    template: templates/serviceaccount.yaml
+    asserts:
+      - notExists:
+          path: metadata.labels["identity.krateo.io/shared-membership"]
+  - it: no other object carries it (rbac)
+    template: templates/rbac.yaml
+    documentSelector:
+      path: kind
+      value: ClusterRole
+    asserts:
+      - notExists:
+          path: metadata.labels["identity.krateo.io/shared-membership"]
+  - it: it is not rendered when the GroupMembership controller is switched off
+    template: templates/deployment.yaml
+    set:
+      groupMemberships:
+        enabled: false
+    asserts:
+      - notExists:
+          path: metadata.labels["identity.krateo.io/shared-membership"]

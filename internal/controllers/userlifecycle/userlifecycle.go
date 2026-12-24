@@ -325,6 +325,7 @@ type external struct {
 	ul        *option.UserLifecycleOptions // the end of access (nil: all of it off)
 	deletions *deletionClock               // when this person's grants or namespaces were last changed (nil: not remembered)
 	back      *passCounter                 // passes in a row with a binding that came back (nil: not counted)
+	sessErr   error                        // this pass: the open sessions could not be read (set by Observe, returned at the end of Update)
 	plainLog  logging.Logger               // the controller's log without this object's name and username: the line the alert reads
 	cameBack  bool                         // this pass found a binding that was deleted before (set by Observe, read by Update)
 	endNotes  string                       // this pass: what Observe said about the person's namespaces (owner unknown, none found), kept by Update's text
@@ -368,6 +369,7 @@ type identityItem struct {
 	uid             string
 	resourceVersion string
 	created         time.Time
+	terminating     bool // its deletion is in progress: it is not deleted again
 }
 
 // grants is the observed set of resources still bound to the user.
@@ -375,6 +377,8 @@ type grants struct {
 	roleBindings        []rbacv1.RoleBinding
 	clusterRoleBindings []rbacv1.ClusterRoleBinding
 	identities          []identityItem
+	// undecided: memberships found by account id that cannot be told to be the person's or somebody else's yet (see memberships_by_id.go).
+	undecided []string
 
 	// labelUnsafe: neither the username nor its bounded form is a valid label
 	// value, so nothing was selected by the identity.krateo.io/user label (see
@@ -413,6 +417,7 @@ func (g *grants) merge(o grants) {
 			g.identities = append(g.identities, x)
 		}
 	}
+	g.undecided = append(g.undecided, o.undecided...)
 	g.skipped = append(g.skipped, o.skipped...)
 	g.labelUnsafe = g.labelUnsafe || o.labelUnsafe
 }
@@ -506,8 +511,35 @@ func (e *external) warnStuck(cr *userlifecyclev1alpha1.UserLifecycle, g grants) 
 	}
 }
 
+// toDelete is how many of the grants are really about to be deleted in a pass: not the ones whose deletion is in progress, and not the
+// memberships that are not decided.
+func (g grants) toDelete() int {
+	n := len(g.identities) - len(g.waitingIdentities())
+	for i := range g.roleBindings {
+		if g.roleBindings[i].DeletionTimestamp == nil {
+			n++
+		}
+	}
+	for i := range g.clusterRoleBindings {
+		if g.clusterRoleBindings[i].DeletionTimestamp == nil {
+			n++
+		}
+	}
+	return n
+}
+
+func (g grants) waitingIdentities() []identityItem {
+	var out []identityItem
+	for _, it := range g.identities {
+		if it.terminating {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
 func (g grants) count() int {
-	return len(g.roleBindings) + len(g.clusterRoleBindings) + len(g.identities)
+	return len(g.roleBindings) + len(g.clusterRoleBindings) + len(g.identities) + len(g.undecided)
 }
 
 func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler.ExternalObservation, error) {
@@ -523,7 +555,7 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 	// written or counted.
 	if meta.WasDeleted(cr) {
 		e.answers.forget(cr.UID)
-		e.back.forget(cr.UID)
+		e.back.drop(cr.UID)
 		e.log.Info("UserLifecycle removed, downstream grants left untouched", "username", cr.Spec.Username)
 		e.rec.Event(cr, plumbingevent.Normal(reasonLifecycleRemoved, actionDeactivateUser,
 			fmt.Sprintf("lifecycle tracking removed for user %q, downstream grants left untouched", cr.Spec.Username)))
@@ -599,10 +631,29 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 		return c.Type == userlifecyclev1alpha1.TypeAccountEnabled
 	})
 
-	// By the noted id: an account that was renamed is not gone.
-	disabled, err := idp.Pinned(e.gw, cr.Status.AccountID).IsDisabled(ctx, cr.Spec.Username)
+	// By the noted id: an account that was renamed is not gone. Once the sign-out is recorded the open sessions are read in the same pass over
+	// the account: one that is there is signed out again by Update, which takes the time anew (the recorded one is unset until then, the
+	// state "sign-out pending": GrantsRemoved is not True, and a pass that is cut off is repeated by the next one).
+	wantSessions := cr.Spec.IdentityProvider != nil && cr.Status.SessionsLoggedOutAt != nil
+	state, err := idp.Pinned(e.gw, cr.Status.AccountID).AccountState(ctx, cr.Spec.Username, wantSessions)
 	if err != nil {
+		if wantSessions && e.endOn() {
+			setGrantsRemoved(cr, verdict{status: metav1.ConditionFalse, reason: userlifecyclev1alpha1.ReasonWorking,
+				message: "the account or its sessions could not be read at the identity provider, so it is not known whether the sign-out holds"}, metav1.NewTime(e.clock()))
+		}
 		return reconciler.ExternalObservation{}, fmt.Errorf("cannot query identity provider: %w", err)
+	}
+	disabled := state.Disabled
+	// Only the sessions could not be read: the pass goes on (grants are searched and deleted as usual, the recorded sign-out stays as it
+	// is), GrantsRemoved cannot be True, and the pass ends with the error, so that it is repeated with a back-off.
+	sessionsUnread := wantSessions && state.SessionsErr != nil
+	e.sessErr = nil
+	if sessionsUnread {
+		e.log.Info("Cannot read the open sessions of the account", "error", state.SessionsErr.Error())
+		e.sessErr = &sessionsUnreadError{err: state.SessionsErr}
+	}
+	if wantSessions && disabled && !sessionsUnread && state.Sessions > 0 {
+		cr.Status.SessionsLoggedOutAt = nil
 	}
 
 	if !disabled && cr.Spec.IdentityProvider != nil {
@@ -667,7 +718,7 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 	markMissing := false
 	if e.endOn() {
 		var err error
-		if markMissing, err = e.observeEnd(ctx, cr, names, found, disabled); err != nil {
+		if markMissing, err = e.observeEnd(ctx, cr, names, found, disabled, sessionsUnread); err != nil {
 			return reconciler.ExternalObservation{}, err
 		}
 	}
@@ -717,6 +768,10 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 	cr.Status.SessionsRevoked = ptr.To(sessionsDone)
 	cr.Status.SessionsRevocation = revocation
 
+	if sessionsUnread && remaining == 0 && sessionsDone && names.ok && !markMissing {
+		// Nothing changes in the status; Update runs so that the failure is returned and the pass is repeated.
+		return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: false, Diff: "the open sessions of the account could not be read"}, nil
+	}
 	if remaining == 0 && sessionsDone && names.ok && !markMissing {
 		cr.Status.Phase = userlifecyclev1alpha1.PhaseDeprovisioned
 		if cr.Status.DeprovisionedAt == nil {
@@ -888,17 +943,18 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 	for _, clientID := range clients {
 		w, err := gw.RevokeClientGrant(ctx, username, clientID)
 		if err != nil {
-			e.emitIdP(ctx, cr, auditActionRevokeClient, "delete", w, err)
+			e.emitIdPOnce(ctx, cr, auditActionRevokeClient, "delete", clientID, w, err)
 			return fmt.Errorf("cannot revoke client grant: %w", err)
 		}
 		if !w.Sent() || w.Status == http.StatusNotFound {
+			e.forgetFailure(cr, auditActionRevokeClient, clientID)
 			e.excluded.Add(ctx, auditActionRevokeClient, auditing.ReasonAlreadyApplied, 1)
 			continue
 		}
 		e.log.Info("Revoked client grant", "clientId", clientID)
 		e.rec.Event(cr, plumbingevent.Normal(reasonClientGrantRevoked, actionRevokeGrant,
 			fmt.Sprintf("revoked client %q for user %q (consent and offline sessions)", clientID, username)))
-		e.emitIdP(ctx, cr, auditActionRevokeClient, "delete", w, nil)
+		e.emitIdPOnce(ctx, cr, auditActionRevokeClient, "delete", clientID, w, nil)
 	}
 
 	if names.changed {
@@ -937,7 +993,7 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 		return err
 	}
 	found, _ = e.splitShared(found, names.search) // a binding that names others too is left for an administrator
-	if found.count() > len(found.waiting()) {
+	if found.toDelete() > 0 {
 		// Something is about to be deleted: authn is asked again whose the names are, however recent its last answer is.
 		e.answers.forget(cr.UID)
 		if names = e.platformNames(withoutLimit(ctx), cr); names.changed {
@@ -950,8 +1006,26 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 	}
 
 	// The time of the deletion is committed before the first one is sent: a pass that dies in between only makes the second look wait.
-	if e.endOn() && found.count() > len(found.waiting()) {
+	// When every grant to delete was refused the last time, nothing is written before the try (a refusal that repeats changes nothing);
+	// the time is then committed right after the first deletion that works, before the next one is sent.
+	// Whatever happens next (a write that fails after a deletion that worked, an answer that is lost for one that was carried out), the
+	// second look counts from this try: in memory only, no write. While a grant is there the verdict is False anyway.
+	if found.toDelete() > 0 {
+		e.deletions.note(cr.UID, e.clock())
+	}
+	committed := false
+	commit := func() error {
+		if committed || !e.endOn() {
+			return nil
+		}
 		if err := e.commitLastDeletion(ctx, cr); err != nil {
+			return err
+		}
+		committed = true
+		return nil
+	}
+	if found.toDelete() > 0 && !e.onlyRefused(cr, found) {
+		if err := commit(); err != nil {
 			return err
 		}
 	}
@@ -975,16 +1049,19 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 			namespace: rb.Namespace, name: rb.Name, uid: string(rb.UID), resourceVersion: rb.ResourceVersion}
 		err := e.kube.Delete(ctx, rb, foreground, asSeen(rb))
 		if apierrors.IsNotFound(err) {
+			e.forgetFailure(cr, auditActionRevokeBinding, objectKey(ref))
 			e.excluded.Add(ctx, auditActionRevokeBinding, auditing.ReasonAlreadyApplied, 1)
 			continue
 		}
 		e.emitDelete(ctx, cr, auditActionRevokeBinding, ref, err)
 		if err != nil {
-			errs = append(errs, e.notDeleted(cr, "RoleBinding", rb.Namespace, rb.Name, string(rb.UID),
-				fmt.Errorf("cannot delete rolebinding %s/%s: %w", rb.Namespace, rb.Name, err)))
+			errs = append(errs, e.notDeleted(cr, "RoleBinding", rb.Namespace, rb.Name, string(rb.UID), err))
 			continue
 		}
 		revoked++
+		if err := commit(); err != nil {
+			return err
+		}
 		e.log.Info("Revoked grant", "kind", "RoleBinding", "namespace", rb.Namespace, "name", rb.Name)
 		e.rec.Event(cr, plumbingevent.Normal(reasonGrantRevoked, actionRevokeGrant,
 			fmt.Sprintf("deleted RoleBinding %s/%s bound to user %q", rb.Namespace, rb.Name, username)))
@@ -999,22 +1076,28 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 			name: crb.Name, uid: string(crb.UID), resourceVersion: crb.ResourceVersion}
 		err := e.kube.Delete(ctx, crb, foreground, asSeen(crb))
 		if apierrors.IsNotFound(err) {
+			e.forgetFailure(cr, auditActionRevokeBinding, objectKey(ref))
 			e.excluded.Add(ctx, auditActionRevokeBinding, auditing.ReasonAlreadyApplied, 1)
 			continue
 		}
 		e.emitDelete(ctx, cr, auditActionRevokeBinding, ref, err)
 		if err != nil {
-			errs = append(errs, e.notDeleted(cr, "ClusterRoleBinding", "", crb.Name, string(crb.UID),
-				fmt.Errorf("cannot delete clusterrolebinding %s: %w", crb.Name, err)))
+			errs = append(errs, e.notDeleted(cr, "ClusterRoleBinding", "", crb.Name, string(crb.UID), err))
 			continue
 		}
 		revoked++
+		if err := commit(); err != nil {
+			return err
+		}
 		e.log.Info("Revoked grant", "kind", "ClusterRoleBinding", "name", crb.Name)
 		e.rec.Event(cr, plumbingevent.Normal(reasonGrantRevoked, actionRevokeGrant,
 			fmt.Sprintf("deleted ClusterRoleBinding %s bound to user %q", crb.Name, username)))
 	}
 
 	for _, item := range found.identities {
+		if item.terminating {
+			continue // in progress: not deleted again
+		}
 		ri := e.dyn.Resource(item.gvr)
 		seen := metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: ptr.To(types.UID(item.uid)), ResourceVersion: ptr.To(item.resourceVersion)}}
 		var err error
@@ -1023,19 +1106,22 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 		} else {
 			err = ri.Delete(ctx, item.name, seen)
 		}
+		ref := objectRef{group: item.gvr.Group, version: item.gvr.Version, resource: item.gvr.Resource, kind: item.kind,
+			namespace: item.namespace, name: item.name, uid: item.uid, resourceVersion: item.resourceVersion}
 		if apierrors.IsNotFound(err) {
+			e.forgetFailure(cr, auditActionRevokeIdentity, objectKey(ref))
 			e.excluded.Add(ctx, auditActionRevokeIdentity, auditing.ReasonAlreadyApplied, 1)
 			continue
 		}
-		ref := objectRef{group: item.gvr.Group, version: item.gvr.Version, resource: item.gvr.Resource, kind: item.kind,
-			namespace: item.namespace, name: item.name, uid: item.uid, resourceVersion: item.resourceVersion}
 		e.emitDelete(ctx, cr, auditActionRevokeIdentity, ref, err)
 		if err != nil {
-			errs = append(errs, e.notDeleted(cr, item.kind, item.namespace, item.name, item.uid,
-				fmt.Errorf("cannot delete identity resource %s %s/%s: %w", item.gvr.String(), item.namespace, item.name, err)))
+			errs = append(errs, e.notDeleted(cr, item.kind, item.namespace, item.name, item.uid, err))
 			continue
 		}
 		revoked++
+		if err := commit(); err != nil {
+			return err
+		}
 		e.log.Info("De-provisioned identity", "gvr", item.gvr.String(), "namespace", item.namespace, "name", item.name)
 		e.rec.Event(cr, plumbingevent.Normal(reasonIdentityDeprovisioned, actionRevokeGrant,
 			fmt.Sprintf("deleted identity resource %s %s/%s of user %q; the owning adapter de-provisions the native identity",
@@ -1066,15 +1152,69 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 			errs = append(errs, err)
 		}
 	}
+	if e.sessErr != nil {
+		errs = append(errs, e.sessErr) // the pass did its work; it is repeated with a back-off
+	}
 	return collect(errs)
 }
 
-// notDeleted notes that the deletion of a grant failed (it is not a come back when it is still there), gives the failure its own log line,
-// and returns the error for the pass.
+// notDeleted notes that the deletion of a grant failed (it is not a come back when it is still there), gives the failure its own log line
+// with the full answer, and returns the error for the pass. The error says the kind, the name and the API's reason only: the text of
+// the server stays in the log, so that a refusal that repeats says the same every time.
 func (e *external) notDeleted(cr *userlifecyclev1alpha1.UserLifecycle, kind, namespace, name, uid string, err error) error {
 	e.back.refuse(cr.UID, uid)
 	e.log.Info("Cannot delete grant", "kind", kind, "namespace", namespace, "name", name, "error", err.Error())
-	return err
+	what := name
+	if namespace != "" {
+		what = namespace + "/" + name
+	}
+	return &grantNotDeleted{what: fmt.Sprintf("cannot delete %s %s", kind, what), err: err}
+}
+
+// grantNotDeleted is the refusal of the deletion of one grant, in fixed words; the answer of the server is wrapped, not printed.
+type grantNotDeleted struct {
+	what string
+	err  error
+}
+
+func (g *grantNotDeleted) Error() string {
+	reason := string(apierrors.ReasonForError(g.err))
+	if reason == "" {
+		reason = "failed"
+	}
+	return g.what + ": " + reason
+}
+
+func (g *grantNotDeleted) Unwrap() error { return g.err }
+
+// onlyRefused says whether every grant that is to be deleted is one whose deletion was refused at an earlier pass.
+func (e *external) onlyRefused(cr *userlifecyclev1alpha1.UserLifecycle, g grants) bool {
+	n := 0
+	for i := range g.roleBindings {
+		if g.roleBindings[i].DeletionTimestamp != nil {
+			continue
+		}
+		if n++; !e.back.wasRefused(cr.UID, string(g.roleBindings[i].UID)) {
+			return false
+		}
+	}
+	for i := range g.clusterRoleBindings {
+		if g.clusterRoleBindings[i].DeletionTimestamp != nil {
+			continue
+		}
+		if n++; !e.back.wasRefused(cr.UID, string(g.clusterRoleBindings[i].UID)) {
+			return false
+		}
+	}
+	for _, item := range g.identities {
+		if item.terminating {
+			continue
+		}
+		if n++; !e.back.wasRefused(cr.UID, item.uid) {
+			return false
+		}
+	}
+	return n > 0
 }
 
 // reactivate enables the account this UserLifecycle disabled (status.accountDisabledAt),
@@ -1155,6 +1295,18 @@ func asSeen(o client.Object) client.Preconditions {
 
 // listGrants finds the grants under each of the names, each object once.
 func (e *external) listGrants(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, names []string) (grants, error) {
+	all, err := e.listGrantsByName(ctx, cr, names)
+	if err != nil {
+		return grants{}, err
+	}
+	if err := e.membershipsByID(ctx, cr, &all, names); err != nil {
+		return grants{}, err
+	}
+	return all, nil
+}
+
+// listGrantsByName: the grants found under each of the names, without the memberships found by the id of the account.
+func (e *external) listGrantsByName(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, names []string) (grants, error) {
 	var all grants
 	for _, name := range names {
 		g, err := e.listGrantsOf(ctx, cr, name)
@@ -1169,7 +1321,7 @@ func (e *external) listGrants(ctx context.Context, cr *userlifecyclev1alpha1.Use
 // listGrantsOfPerson finds the grants of a person: bindings and identity resources under the names that are theirs on the platform, and,
 // under the names that are theirs only at the identity provider, the identity resources alone.
 func (e *external) listGrantsOfPerson(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, n personNames) (grants, error) {
-	all, err := e.listGrants(ctx, cr, n.search)
+	all, err := e.listGrantsByName(ctx, cr, n.search)
 	if err != nil {
 		return grants{}, err
 	}
@@ -1184,6 +1336,11 @@ func (e *external) listGrantsOfPerson(ctx context.Context, cr *userlifecyclev1al
 		g.roleBindings, g.clusterRoleBindings = nil, nil
 		g.skipped = slices.DeleteFunc(g.skipped, func(s skippedMatch) bool { return s.kind == "RoleBinding" || s.kind == "ClusterRoleBinding" })
 		all.merge(g)
+	}
+	// Once, after every name: the memberships found by the id of the account are decided over what the names found, and the names
+	// only link an object to the person there (this is an identity-resource lookup: both lists count, never for bindings).
+	if err := e.membershipsByID(ctx, cr, &all, append(slices.Clone(n.search), n.identity...)); err != nil {
+		return grants{}, err
 	}
 	return all, nil
 }
@@ -1338,6 +1495,7 @@ func (e *external) listGrantsOf(ctx context.Context, cr *userlifecyclev1alpha1.U
 				uid:             string(list.Items[i].GetUID()),
 				resourceVersion: list.Items[i].GetResourceVersion(),
 				created:         list.Items[i].GetCreationTimestamp().Time,
+				terminating:     list.Items[i].GetDeletionTimestamp() != nil,
 			})
 		}
 	}
@@ -1465,3 +1623,13 @@ func limitedPoll(answers *nameAnswers, mg resource.Managed, poll time.Duration) 
 	}
 	return poll
 }
+
+// sessionsUnreadError is the failed read of the open sessions of an account, in fixed words; the answer of the server is wrapped, not
+// printed (it is in the log), so that the same failure says the same at every pass.
+type sessionsUnreadError struct{ err error }
+
+func (s *sessionsUnreadError) Error() string {
+	return "the open sessions of the account could not be read at the identity provider"
+}
+
+func (s *sessionsUnreadError) Unwrap() error { return s.err }

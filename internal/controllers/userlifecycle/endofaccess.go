@@ -150,6 +150,61 @@ type passCounter struct {
 	mu      sync.Mutex
 	n       map[types.UID]int
 	refused map[types.UID]map[string]bool
+	failed  map[types.UID]map[string]string // per UserLifecycle: action and object -> the kind of the last failure recorded in the audit trail
+}
+
+// sameFailure says whether a failure of this kind is the one that was recorded last for the key; if it is not, it is noted as the one
+// recorded now. An unchanged refusal is recorded once, not on every try. Memory only: after a restart one record is written again.
+func (c *passCounter) sameFailure(uid types.UID, key, kind string) bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if last, ok := c.failed[uid][key]; ok && last == kind {
+		return true
+	}
+	if c.failed == nil {
+		c.failed = map[types.UID]map[string]string{}
+	}
+	if c.failed[uid] == nil {
+		c.failed[uid] = map[string]string{}
+	}
+	c.failed[uid][key] = kind
+	return false
+}
+
+// clearFailure: the write worked, or the object is gone: the next failure for the key is recorded again.
+func (c *passCounter) clearFailure(uid types.UID, key string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.failed[uid], key)
+	if len(c.failed[uid]) == 0 {
+		delete(c.failed, uid)
+	}
+}
+
+// keepFailed forgets the refusals of deletions of objects that are not listed any more, so that the set cannot grow: only the keys of
+// the actions given are looked at.
+func (c *passCounter) keepFailed(uid types.UID, actions []string, there map[string]bool) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for key := range c.failed[uid] {
+		for _, a := range actions {
+			if object, ok := strings.CutPrefix(key, a+"/"); ok && !there[object] {
+				delete(c.failed[uid], key)
+			}
+		}
+	}
+	if len(c.failed[uid]) == 0 {
+		delete(c.failed, uid)
+	}
 }
 
 // refuse notes a grant whose deletion failed.
@@ -194,7 +249,9 @@ func (c *passCounter) keepRefused(uid types.UID, there []grantRef) {
 	}
 }
 
-// forget drops everything about the person.
+// forget drops what belonged to the leaving of the person: the counts, the refused grants and the refusals that were recorded. The
+// refusal of taking the mark off stays while it lasts, as the mark is taken off in the passes of an Active person: one record, not one
+// per pass.
 func (c *passCounter) forget(uid types.UID) {
 	if c == nil {
 		return
@@ -203,6 +260,26 @@ func (c *passCounter) forget(uid types.UID) {
 	defer c.mu.Unlock()
 	delete(c.n, uid)
 	delete(c.refused, uid)
+	for key := range c.failed[uid] {
+		if !strings.HasPrefix(key, auditActionMarkRemove+"/") {
+			delete(c.failed[uid], key)
+		}
+	}
+	if len(c.failed[uid]) == 0 {
+		delete(c.failed, uid)
+	}
+}
+
+// drop drops everything about the person, the refusal of taking the mark off included (the object is gone).
+func (c *passCounter) drop(uid types.UID) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.n, uid)
+	delete(c.refused, uid)
+	delete(c.failed, uid)
 }
 
 func (c *passCounter) add(uid types.UID) int {
@@ -542,21 +619,23 @@ func (e *external) keptByOthers(ctx context.Context, cr *userlifecyclev1alpha1.U
 
 // endState is what GrantsRemoved is decided from.
 type endState struct {
-	names       personNames
-	username    string
-	hasIdP      bool
-	enabled     bool // the account exists and is not disabled (at this moment): nothing has ended yet
-	signedOut   bool // the sign-out of the account is recorded
-	markOn      bool
-	everyWhere  bool
-	unmarked    []string   // the person's namespaces without the mark
-	deletable   []grantRef // still there, and the controller deletes them
-	shared      []grantRef // still there, and the controller leaves them
-	pending     bool       // the second look is not due yet
-	prevLimited bool       // the verdict of the pass before was Limited: it does not swing back to Working because a second look is due
-	came        []grantRef // the grants that were made again after the last deletion
-	window      bool       // a sign-in that was already in progress may still finish
-	look        time.Duration
+	names          personNames
+	username       string
+	hasIdP         bool
+	enabled        bool // the account exists and is not disabled (at this moment): nothing has ended yet
+	signedOut      bool // the sign-out of the account is recorded
+	sessionsUnread bool // the open sessions of the account could not be read: it is not known whether the sign-out holds
+	markOn         bool
+	everyWhere     bool
+	unmarked       []string   // the person's namespaces without the mark
+	deletable      []grantRef // still there, and the controller deletes them
+	shared         []grantRef // still there, and the controller leaves them
+	undecided      []string   // memberships found by account id that are not told apart yet
+	pending        bool       // the second look is not due yet
+	prevLimited    bool       // the verdict of the pass before was Limited: it does not swing back to Working because a second look is due
+	came           []grantRef // the grants that were made again after the last deletion
+	window         bool       // a sign-in that was already in progress may still finish
+	look           time.Duration
 }
 
 type verdict struct {
@@ -578,6 +657,8 @@ func decide(s endState) verdict {
 		return no(userlifecyclev1alpha1.ReasonWorking, "the account is not disabled at the identity provider (yet, or again): it is disabled at the next pass, and the window of a sign-in in progress counts from then")
 	case s.hasIdP && !s.signedOut:
 		return no(userlifecyclev1alpha1.ReasonWorking, "the sign-out of the sessions is not recorded yet")
+	case s.sessionsUnread:
+		return no(userlifecyclev1alpha1.ReasonWorking, "the account or its sessions could not be read at the identity provider, so it is not known whether the sign-out holds")
 	case !s.names.ok:
 		return no(s.names.reason, s.names.message)
 	case s.hasIdP && s.names.reason == userlifecyclev1alpha1.ReasonNamesNotAsked && usernames.Normalize(s.username) != s.username:
@@ -590,7 +671,13 @@ func decide(s endState) verdict {
 		// Deleting does not finish this by itself: with the settings as they are, whatever makes the bindings makes them again.
 		v := no(userlifecyclev1alpha1.ReasonLimited, fmt.Sprintf("%d grant(s) are there again after they were deleted: something makes them again, and the settings do not stop that (%s): %s",
 			len(s.came), limitedText(s), refsText(s.came)))
+		if n := len(s.undecided); n > 0 {
+			v.message += fmt.Sprintf("; %d more GroupMembership(s) are not decided yet", n)
+		}
 		return v // not limitedByConfig: the person has access, and the alert must see this line
+	case len(s.undecided) > 0:
+		return no(userlifecyclev1alpha1.ReasonMembershipUndecided, fmt.Sprintf(
+			"%d GroupMembership(s) hold an account id that is not this person's and may be old, so these are not deleted yet and the search is repeated: %s", len(s.undecided), undecidedText(s.undecided)))
 	case len(s.deletable) > 0:
 		return no(userlifecyclev1alpha1.ReasonWorking, fmt.Sprintf("%d grant(s) are still there and are being deleted: %s; the search is repeated at least %s after the last deletion",
 			len(s.deletable), refsText(s.deletable), s.look))
@@ -678,7 +765,7 @@ func cameBack(lastDeletion *metav1.Time, refs []grantRef, refused func(uid strin
 
 // observeEnd computes GrantsRemoved and what the page shows from it, once per pass. It reports whether a namespace of the person lacks
 // the mark, which the pass must then put right (Observe answers "not up to date").
-func (e *external) observeEnd(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, names personNames, found grants, disabled bool) (bool, error) {
+func (e *external) observeEnd(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, names personNames, found grants, disabled, sessionsUnread bool) (bool, error) {
 	ctx, end := e.span(ctx, "userlifecycle.grants-removed")
 	defer end()
 	now := e.clock()
@@ -705,7 +792,6 @@ func (e *external) observeEnd(ctx context.Context, cr *userlifecyclev1alpha1.Use
 
 	rest, shared := e.splitShared(found, names.search)
 	deletable := refsOf(rest)
-	wasWorking := prev.Status == metav1.ConditionFalse && prev.Reason == userlifecyclev1alpha1.ReasonWorking
 	// Came back: a binding made after the last deletion we recorded (status.lastGrantDeletedAt). One that is simply still there, because the
 	// disabling or the sign-out has not worked yet, or because its deletion was refused, has not come back.
 	came := cameBack(cr.Status.LastGrantDeletedAt, deletable, func(g string) bool { return e.back.wasRefused(cr.UID, g) })
@@ -720,25 +806,38 @@ func (e *external) observeEnd(ctx context.Context, cr *userlifecyclev1alpha1.Use
 		e.back.reset(cr.UID) // "in a row" is in a row
 	}
 	e.back.keepRefused(cr.UID, deletable)
+	thereNow := map[string]bool{}
+	for _, g := range deletable {
+		thereNow[g.uid] = true
+	}
+	e.back.keepFailed(cr.UID, []string{auditActionRevokeBinding, auditActionRevokeIdentity}, thereNow)
 
-	// The second look: not before the look time after the last change. After a restart nothing is remembered; a condition that was
-	// Working then says there was a change, and the time is taken from now.
+	// The second look: not before the look time after the last change. After a restart nothing is remembered, and a stored time may be
+	// older than a deletion whose time was not written yet (a refused deletion that works now is committed only after it is made): a
+	// condition that is False, whatever its reason, then says the end was not finished, so there may have been a change, and the time
+	// is taken from now. An empty condition (the first pass) and a True one do not wait longer.
 	pending := false
 	last, ok := e.deletions.last(cr.UID)
+	remembered := ok
+	if !ok && prev.Status == metav1.ConditionFalse {
+		e.deletions.note(cr.UID, now)
+		last, ok, remembered = now, true, true
+	}
 	for _, at := range []*metav1.Time{cr.Status.LastGrantDeletedAt, cr.Status.LastMarkSetAt} {
 		if at != nil && at.Time.After(last) {
 			last, ok = at.Time, true // committed before the deletion or the mark: also after a restart
 		}
 	}
+	if ok && !remembered {
+		// Taken from the stored times: remembered, so that the rule above is only for the first pass of a process.
+		e.deletions.note(cr.UID, last)
+	}
 	if ok {
 		pending = now.Sub(last) < e.secondLook()
-	} else if wasWorking {
-		e.deletions.note(cr.UID, now)
-		pending = true
 	}
 
-	v := decide(endState{names: names, username: cr.Spec.Username, hasIdP: cr.Spec.IdentityProvider != nil, enabled: !disabled, signedOut: cr.Status.SessionsLoggedOutAt != nil, markOn: e.markOn(), everyWhere: e.searchEverywhere(),
-		unmarked: unmarked, deletable: deletable, shared: shared, pending: pending, prevLimited: prev.Status == metav1.ConditionFalse && prev.Reason == userlifecyclev1alpha1.ReasonLimited, came: came, window: e.inWindow(cr), look: e.secondLook()})
+	v := decide(endState{names: names, username: cr.Spec.Username, hasIdP: cr.Spec.IdentityProvider != nil, enabled: !disabled, signedOut: cr.Status.SessionsLoggedOutAt != nil, sessionsUnread: sessionsUnread, markOn: e.markOn(), everyWhere: e.searchEverywhere(),
+		unmarked: unmarked, undecided: found.undecided, deletable: deletable, shared: shared, pending: pending, prevLimited: prev.Status == metav1.ConditionFalse && prev.Reason == userlifecyclev1alpha1.ReasonLimited, came: came, window: e.inWindow(cr), look: e.secondLook()})
 	// The read from the API server is made when the condition becomes True (or the generation changed); afterwards the search in the cache
 	// is enough, and it sets the condition back to False when something appears.
 	if v.status == metav1.ConditionTrue && (prev.Status != metav1.ConditionTrue || cr.Status.GrantsRemovedObservedGeneration != cr.Generation) {
@@ -834,7 +933,7 @@ func (e *external) commitChange(ctx context.Context, cr *userlifecyclev1alpha1.U
 	at := metav1.NewTime(e.clock())
 	rv := cr.GetResourceVersion()
 	if rv == "" {
-		return fmt.Errorf("cannot record the time of the %s: the object has no resourceVersion, so nothing is changed in this pass", what)
+		return fmt.Errorf("cannot record the time of the %s: the object has no resourceVersion; the pass ends here", what)
 	}
 	// Only on the object as it was read: a status that was written since (a return to Active, the time of a disabling) is not
 	// overwritten, and nothing is changed by a pass that started from an older state. The conflict ends the pass; the next one
@@ -849,7 +948,7 @@ func (e *external) commitChange(ctx context.Context, cr *userlifecyclev1alpha1.U
 		if apierrors.IsConflict(err) {
 			return &staleObjectError{what: "the time of the " + what, err: err}
 		}
-		return fmt.Errorf("cannot record the time of the %s before it is made, so nothing is changed in this pass: %w", what, err)
+		return fmt.Errorf("cannot record the time of the %s; the pass ends here: %w", what, err)
 	}
 	keep(&at)
 	cr.SetResourceVersion(written.GetResourceVersion())
@@ -869,7 +968,7 @@ func (e *staleObjectError) Error() string {
 	if e.recorded {
 		return e.err.Error()
 	}
-	return fmt.Sprintf("cannot record %s: the object is not the stored one any more, so nothing is changed in this pass: %v", e.what, e.err)
+	return fmt.Sprintf("cannot record %s: the object is not the stored one any more; the pass ends here: %v", e.what, e.err)
 }
 
 func (e *staleObjectError) Unwrap() error { return e.err }

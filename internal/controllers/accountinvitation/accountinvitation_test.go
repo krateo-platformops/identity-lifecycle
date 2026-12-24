@@ -446,7 +446,7 @@ func TestNameLostBeforeJoining(t *testing.T) {
 			looks(w)
 			inv := w.ends(v1alpha1.PhaseCreating, v1alpha1.ReasonUserIDMismatch)
 			got := inv.GetCondition(commonv1.TypeReady).Message
-			if want := `the username "ada" now belongs to another account; the person was not added to group `; !strings.HasPrefix(got, want) {
+			if want := `the account found for the username "ada" is not the one this invitation is for; the person was not added to group `; !strings.HasPrefix(got, want) {
 				t.Fatalf("says %q", got)
 			}
 			if strings.Contains(got, s.id) || strings.Contains(got, s.email) || strings.Contains(got, a.id) {

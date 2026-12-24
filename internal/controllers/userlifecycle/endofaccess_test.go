@@ -123,6 +123,7 @@ type endFx struct {
 	uidSeq          int
 	serverBehind    time.Duration   // the clock of the API server is this far behind: bindings made by makeBinding carry its time
 	refuse          map[string]bool // the deletion of these bindings is refused
+	lost            map[string]bool // these bindings are deleted, and the answer is a timeout
 	statusConflicts int             // this many status patches of the UserLifecycle answer a conflict
 	noPolicy        bool            // the dry run is accepted: no policy is in force
 	policyElsewhere bool            // the dry run is refused, but not by our policy
@@ -183,6 +184,10 @@ func (x *endFx) funcs() *interceptor.Funcs {
 		},
 		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 			x.calls = append(x.calls, "delete "+obj.GetName())
+			if x.lost[obj.GetName()] {
+				_ = c.Delete(ctx, obj, opts...)
+				return apierrors.NewTimeoutError("the answer is lost", 1)
+			}
 			if x.refuse[obj.GetName()] {
 				return apierrors.NewForbidden(rbacv1.Resource("rolebindings"), obj.GetName(), errors.New("refused: "+at.Identity))
 			}
@@ -548,30 +553,25 @@ func TestSecondLookAndNothingLeft(t *testing.T) {
 	}
 }
 
-// A restart forgets the in-process clock, but the time of the last deletion is in the status: two seconds after it the look still waits,
-// an hour after it nothing is pending.
+// A restart forgets the in-process clock: a condition that is False says the end was not finished, so the look time counts from the first
+// pass after the restart, whatever the stored time of the last deletion says (the one of a deletion that was made after it may not be
+// written). Two seconds or an hour after the stored time, the first pass waits, and the look is done once the look time has passed.
 func TestSecondLookAfterARestart(t *testing.T) {
-	for name, c := range map[string]struct {
-		after  time.Duration
-		status string
-		reason string
-	}{
-		"two seconds after the deletion": {2 * time.Second, "False", "Working"},
-		"an hour after the deletion":     {time.Hour, "True", "NothingLeft"},
+	for name, after := range map[string]time.Duration{
+		"two seconds after the deletion": 2 * time.Second,
+		"an hour after the deletion":     time.Hour,
 	} {
 		t.Run(name, func(t *testing.T) {
 			x := newEndFx(t, fullEnd())
 			x.makeBinding(t, "owned")
 			x.passes(t, 2)
-			x.clk.Advance(c.after)
+			x.clk.Advance(after)
 			x.e.deletions, x.e.back = &deletionClock{}, &passCounter{}
 			x.pass(t)
-			x.wantCond(t, c.status, c.reason)
-			if c.status == "False" {
-				x.clk.Advance(11 * time.Second)
-				x.pass(t)
-				x.wantCond(t, "True", "NothingLeft")
-			}
+			x.wantCond(t, "False", "Working")
+			x.clk.Advance(11 * time.Second)
+			x.pass(t)
+			x.wantCond(t, "True", "NothingLeft")
 		})
 	}
 }

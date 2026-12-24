@@ -185,7 +185,7 @@ func (c *connector) adopt(ctx context.Context) error {
 			// Any GroupMembership of any namespace (the realm chart's, a tenant's)
 			// already asserts the membership it names: a second one would make
 			// two owners of one membership.
-			k := memberKey(gm.Spec.Username, coveredPath(gm, group), gm.Spec.IdentityProvider.Realm)
+			k := memberKey(gm.DeclaredUsername(), coveredPath(gm, group), gm.Spec.IdentityProvider.Realm)
 			if have[k] == nil || c.unfinished(gm) {
 				have[k] = gm
 			}
@@ -238,7 +238,7 @@ func (c *connector) adopt(ctx context.Context) error {
 		inGroup[n] = true
 	}
 	for _, gm := range have {
-		if c.unfinished(gm) && !inGroup[gm.Spec.Username] {
+		if c.unfinished(gm) && !inGroup[gm.DeclaredUsername()] {
 			if err := c.withdrawAdoption(ctx, gm); err != nil {
 				errs = append(errs, fmt.Errorf("user %q: %w", gm.Spec.Username, err))
 			}

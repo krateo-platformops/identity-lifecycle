@@ -1,5 +1,22 @@
 # Log
 
+## 0.24.0
+
+- UserLifecycle: when a person leaves, their GroupMemberships are also found by the id of the account (`spec.accountId`,
+  `spec.expectedUserId`, and `status.userId` as an observation), not only by the label; another account's objects are never
+  deleted, also with a matching label. New condition reason `MembershipUndecided`, new GroupMembership `status.userIdObservedAt`.
+  `MembershipUndecided` is said after grants that came back (which name the undecided memberships as well). An identity resource whose deletion is in progress is not deleted
+  again and no longer writes a record at every pass; the time of the last deletion is written only when something is deleted, and a deletion that is refused again does not change the status.
+  A read of the open sessions that fails no longer holds up the deletion of grants: the pass goes on, `GrantsRemoved` is not `True`, and the pass ends with an error.
+  A refusal that is tried again and does not change (same object, same status and reason) is recorded once in the audit trail, not on every try.
+- GroupMembership: memberships can be bound to an account id (`spec.accountId`, instead of `username`). The person is found by
+  the id, also after a rename. Exactly one of the two; passed on to the KeycloakUserGroupMembership, and a provider whose CRD
+  lacks the field is refused with an error, never joined by name. New `status.username` (what the account is called now,
+  empty until reported), new column. Deleting a GroupMembership no longer takes the person out of the group while another one,
+  not being deleted, declares the same membership and is a Member (the object goes, the membership stays, no leave record):
+  needs the right to `patch` the KeycloakUserGroupMembership, only for the `krateo.io/deletion-policy: orphan` annotation.
+  Existing objects stay valid as they are.
+
 ## 0.23.0
 
 - UserLifecycle: ending a person's access for good, the first part (people of the identity provider). All of it is off by default and

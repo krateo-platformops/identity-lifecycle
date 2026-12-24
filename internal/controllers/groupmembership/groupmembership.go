@@ -47,6 +47,7 @@ var errNotGroupMembership = errors.New("managed resource is not a GroupMembershi
 const (
 	reasonGroupJoined plumbingevent.Reason = "IdentityProviderGroupJoined"
 	reasonGroupLeft   plumbingevent.Reason = "IdentityProviderGroupLeft"
+	reasonGroupKept   plumbingevent.Reason = "IdentityProviderGroupKept"
 	// reasonNotAdmitted: the API server refused to create the KOG object.
 	reasonNotAdmitted plumbingevent.Reason = "KOGObjectNotAdmitted"
 
@@ -143,7 +144,7 @@ func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconcile
 		nsReader: c.nsReader,
 		opts:     c.opts,
 		resolver: func(ctx context.Context) (idp.GroupResolver, error) { return c.resolver(ctx, cr) },
-		log:      c.log.WithValues("name", cr.Name, "namespace", cr.Namespace, "username", cr.Spec.Username, "group", cr.Spec.Group),
+		log:      c.log.WithValues("name", cr.Name, "namespace", cr.Namespace, "username", cr.DeclaredUsername(), "accountId", cr.Spec.AccountID, "group", cr.Spec.Group),
 		rec:      c.rec,
 		audit:    c.audit,
 		excluded: c.excluded,
@@ -241,7 +242,7 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 	if !ok {
 		return reconciler.ExternalObservation{}, errNotGroupMembership
 	}
-	username, realm := cr.Spec.Username, cr.Spec.IdentityProvider.Realm
+	realm := cr.Spec.IdentityProvider.Realm
 
 	kog := newKOG(e.opts)
 	err := e.kube.Get(ctx, types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}, kog)
@@ -255,10 +256,23 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 		cr.Status.GroupPath, _, _ = unstructured.NestedString(kog.Object, "spec", "group")
 		st := readStatus(kog)
 		if st.userID != "" || st.groupID != "" {
+			changed := cr.Status.UserID != st.userID
 			cr.Status.UserID, cr.Status.GroupID = st.userID, st.groupID
+			// The time the id was read, refreshed at most every userIDObservedEvery (each write of the status wakes this
+			// controller again), and at once when the id changes.
+			if st.userID != "" && (changed || cr.Status.UserIDObservedAt == nil || time.Since(cr.Status.UserIDObservedAt.Time) >= userIDObservedEvery) {
+				cr.Status.UserIDObservedAt = ptr.To(metav1.Now())
+			}
 		}
 		if st.member != nil {
 			cr.Status.Member = ptr.To(*st.member)
+		}
+		// What the account is called now: the name a membership by name asks for, or what the provider reports.
+		switch {
+		case cr.Spec.Username != "":
+			cr.Status.Username = cr.Spec.Username
+		case st.name != "":
+			cr.Status.Username = st.name
 		}
 		if meta.WasDeleted(cr) {
 			// Ready reads Deleting on the deletion path (the runtime writes it too).
@@ -270,6 +284,9 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 			// The object is immutable: it was created without the id (or with another), by an earlier
 			// release or a provider that does not have the field. It is said, never ignored.
 			return reconciler.ExternalObservation{}, fmt.Errorf("the %s %s/%s does not carry spec.expectedUserId of this GroupMembership (it is immutable there): delete the %s to have it created again with the id", e.opts.KOGKind, cr.Namespace, cr.Name, e.opts.KOGKind)
+		}
+		if want, have := cr.Spec.AccountID, accountIDOf(kog); want != have {
+			return reconciler.ExternalObservation{}, fmt.Errorf("the %s %s/%s does not carry spec.accountId of this GroupMembership (it is immutable there): delete the %s to have it created again", e.opts.KOGKind, cr.Namespace, cr.Name, e.opts.KOGKind)
 		}
 		if cr.GetCondition(groupmembershipv1alpha1.TypeAdmitted).Status == metav1.ConditionFalse {
 			// The object exists: the API server admitted it.
@@ -310,11 +327,11 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 		// object (the upgrade of a GroupMembership that is a member already):
 		// it does not leave Member while the KOG reads it for the first time.
 		cr.SetConditions(commonv1.Available().WithMessage(
-			fmt.Sprintf("user %q is a member of group %q (as observed before the membership was handed to the KOG)", username, path)))
+			fmt.Sprintf("%s is a member of group %q (as observed before the membership was handed to the KOG)", who(cr), path)))
 	} else {
 		cr.Status.Phase = groupmembershipv1alpha1.PhasePending
 		cr.SetConditions(notReady(groupmembershipv1alpha1.ReasonNotMember,
-			fmt.Sprintf("the membership of user %q in group %q is not requested yet", username, path)))
+			fmt.Sprintf("the membership of %s in group %q is not requested yet", who(cr), path)))
 	}
 	return reconciler.ExternalObservation{ResourceExists: false}, nil
 }
@@ -325,12 +342,12 @@ func isMember(cr *groupmembershipv1alpha1.GroupMembership) bool {
 
 // derive sets the phase and the conditions from the KOG's status.
 func (e *external) derive(ctx context.Context, cr *groupmembershipv1alpha1.GroupMembership, st kogStatus, realm string) {
-	username, group := cr.Spec.Username, cr.Status.GroupPath
+	group := cr.Status.GroupPath
 	switch {
 	case st.member != nil && *st.member:
 		cr.Status.Phase = groupmembershipv1alpha1.PhaseMember
 		cr.SetConditions(commonv1.Available().WithMessage(
-			fmt.Sprintf("user %q is a member of group %q", username, group)))
+			fmt.Sprintf("%s is a member of group %q", who(cr), group)))
 		e.excluded.Add(ctx, auditing.ActionReconcile, auditing.ReasonUnchanged, 1)
 
 	case st.member == nil && isMember(cr):
@@ -338,19 +355,22 @@ func (e *external) derive(ctx context.Context, cr *groupmembershipv1alpha1.Group
 		// (status written by the previous release); the KOG has not observed
 		// it yet. Keep Member until it says otherwise.
 		cr.SetConditions(commonv1.Available().WithMessage(
-			fmt.Sprintf("user %q is a member of group %q (as observed before the membership was handed to the KOG)", username, group)))
+			fmt.Sprintf("%s is a member of group %q (as observed before the membership was handed to the KOG)", who(cr), group)))
 
 	case strings.HasPrefix(st.reason, reasonUserPrefix):
 		cr.Status.Phase = groupmembershipv1alpha1.PhaseWaitingForUser
-		cr.SetConditions(notReady(groupmembershipv1alpha1.ReasonUserNotFound,
-			fmt.Sprintf("user %q does not exist in realm %q yet (e.g. before the first login); retried every poll", username, realm)))
+		msg := fmt.Sprintf("user %q does not exist in realm %q yet (e.g. before the first login); retried every poll", cr.Spec.Username, realm)
+		if cr.Spec.AccountID != "" {
+			msg = fmt.Sprintf("no account with id %q exists in realm %q yet; retried every poll", cr.Spec.AccountID, realm)
+		}
+		cr.SetConditions(notReady(groupmembershipv1alpha1.ReasonUserNotFound, msg))
 		e.excluded.Add(ctx, auditing.ActionReconcile, auditing.ReasonWaiting, 1)
 
 	case strings.HasPrefix(st.reason, reasonMismatchPrefix):
 		// An account holds the name with another id than spec.expectedUserId. No id is in the message.
 		cr.Status.Phase = groupmembershipv1alpha1.PhaseWaitingForUser
 		cr.SetConditions(notReady(groupmembershipv1alpha1.ReasonUserIDMismatch,
-			fmt.Sprintf("the account named %q in realm %q is not the one this membership is for (spec.expectedUserId); nothing is joined", username, realm)))
+			fmt.Sprintf("the account found in realm %q for this membership is not the one it is for (spec.expectedUserId); nothing is joined", realm)))
 		e.excluded.Add(ctx, auditing.ActionReconcile, auditing.ReasonWaiting, 1)
 
 	case strings.HasPrefix(st.reason, reasonGroupPrefix):
@@ -362,7 +382,7 @@ func (e *external) derive(ctx context.Context, cr *groupmembershipv1alpha1.Group
 	default:
 		cr.Status.Phase = groupmembershipv1alpha1.PhasePending
 		cr.SetConditions(notReady(groupmembershipv1alpha1.ReasonNotMember,
-			fmt.Sprintf("user %q is not a member of group %q yet", username, group)))
+			fmt.Sprintf("%s is not a member of group %q yet", who(cr), group)))
 	}
 }
 
@@ -385,6 +405,15 @@ func (e *external) Create(ctx context.Context, mg resource.Managed) error {
 		probe := kog.DeepCopy()
 		if err := e.kube.Create(ctx, probe, client.DryRunAll); err == nil && expectedUserIDOf(probe) != cr.Spec.ExpectedUserID {
 			return fmt.Errorf("the installed %s does not have spec.expectedUserId (keycloak-provider-kog 0.29.0 or later has it): not created, so that the membership is never joined by name alone", e.opts.KOGKind)
+		}
+	}
+	if cr.Spec.AccountID != "" {
+		// The same guard for the account id: a provider whose CRD has no spec.accountId would prune it and
+		// leave an object that names nobody. Refused here, never created by a name.
+		probe := kog.DeepCopy()
+		err := e.kube.Create(ctx, probe, client.DryRunAll)
+		if (err == nil && accountIDOf(probe) != cr.Spec.AccountID) || wantsUsername(err) {
+			return fmt.Errorf("the installed %s does not have spec.accountId (a keycloak-provider-kog that binds memberships to an account id has it): not created, so that the membership is never made by a name", e.opts.KOGKind)
 		}
 	}
 	if err := e.kube.Create(ctx, kog); err != nil {
@@ -432,7 +461,7 @@ func (e *external) Create(ctx context.Context, mg resource.Managed) error {
 		e.log.Info("Handed an existing membership to the KOG", "group", e.path)
 		return nil
 	}
-	msg := fmt.Sprintf("asked the KOG to add user %q to group %q", cr.Spec.Username, e.path)
+	msg := fmt.Sprintf("asked the KOG to add %s to group %q", who(cr), e.path)
 	e.log.Info("Requested group membership", "group", e.path)
 	e.rec.Event(cr, plumbingevent.Normal(reasonGroupJoined, actionJoinGroup, msg))
 	e.emitKOG(ctx, cr, kog, auditActionJoinGroup, "create", "POST", nil)
@@ -475,6 +504,21 @@ func (e *external) Delete(ctx context.Context, mg resource.Managed) error {
 		cr.SetConditions(commonv1.Deleting().WithMessage(msg))
 		return errors.New(msg)
 	}
+	// Another GroupMembership that is not being deleted may declare the same membership: then this object goes
+	// and the membership stays. Decided again on every attempt, and the annotation follows the decision.
+	var keeper *groupmembershipv1alpha1.GroupMembership
+	if m := readStatus(kog).member; m != nil && *m {
+		var err error
+		if keeper, err = e.coveredBy(ctx, cr, kog); err != nil {
+			msg := fmt.Sprintf("the leave waits: %s; the membership is kept until it can be told", err.Error())
+			cr.SetConditions(commonv1.Deleting().WithMessage(msg))
+			return errors.New(msg)
+		}
+	}
+	if err := e.setOrphan(ctx, kog, keeper != nil); err != nil {
+		cr.SetConditions(commonv1.Deleting().WithMessage(err.Error()))
+		return err
+	}
 	uid := kog.GetUID()
 	err := e.kube.Delete(ctx, kog, client.Preconditions{UID: &uid})
 	if kerrors.IsNotFound(err) {
@@ -484,12 +528,22 @@ func (e *external) Delete(ctx context.Context, mg resource.Managed) error {
 		e.emitKOG(ctx, cr, kog, auditActionLeaveGroup, "delete", "DELETE", err)
 		return fmt.Errorf("cannot delete the %s: %w", e.opts.KOGKind, err)
 	}
+	if keeper != nil {
+		// The person stays in the group: no "left the group" record, and the delete write is counted as excluded.
+		msg := fmt.Sprintf("the membership of %s in group %q stays: GroupMembership %s/%s, which is not being deleted, declares it too; only this object is removed",
+			who(cr), cr.Status.GroupPath, keeper.Namespace, keeper.Name)
+		cr.SetConditions(commonv1.Deleting().WithMessage(msg))
+		e.log.Info("Membership kept: another GroupMembership declares it", "other", keeper.Namespace+"/"+keeper.Name)
+		e.rec.Event(cr, plumbingevent.Normal(reasonGroupKept, actionLeaveGroup, msg))
+		e.excluded.Add(ctx, auditActionLeaveGroup, auditing.ReasonAlreadyApplied, 1)
+		return nil
+	}
 	if st := readStatus(kog); st.member != nil && !*st.member {
 		e.excluded.Add(ctx, auditActionLeaveGroup, auditing.ReasonAlreadyApplied, 1)
 		e.log.Info("Membership was not in effect")
 		return nil
 	}
-	msg := fmt.Sprintf("asked the KOG to remove user %q from group %q", cr.Spec.Username, cr.Status.GroupPath)
+	msg := fmt.Sprintf("asked the KOG to remove %s from group %q", who(cr), cr.Status.GroupPath)
 	e.log.Info("Requested leaving the group")
 	e.rec.Event(cr, plumbingevent.Normal(reasonGroupLeft, actionLeaveGroup, msg))
 	e.emitKOG(ctx, cr, kog, auditActionLeaveGroup, "delete", "DELETE", nil)
@@ -512,3 +566,31 @@ func notReady(reason commonv1.ConditionReason, msg string) commonv1.Condition {
 
 // gateInterval is how often the gate looks again for the kind.
 const gateInterval = 30 * time.Second
+
+// userIDObservedEvery is how often status.userIdObservedAt is refreshed while the id stays the same.
+const userIDObservedEvery = 2 * time.Minute
+
+// who names the person of a membership in a message: the name when it is known
+// (spec.username, or what the provider reported for an account id), otherwise
+// the account id and that its name is not known yet. Never a placeholder name.
+func who(cr *groupmembershipv1alpha1.GroupMembership) string {
+	if n := cr.DeclaredUsername(); n != "" {
+		return fmt.Sprintf("user %q", n)
+	}
+	return fmt.Sprintf("the account with id %q (its name is not known yet)", cr.Spec.AccountID)
+}
+
+// wantsUsername: the API server refused an object that has only an account id because spec.username is
+// required, which is what a provider whose CRD has not got spec.accountId says (it pruned the field).
+func wantsUsername(err error) bool {
+	var se *kerrors.StatusError
+	if !errors.As(err, &se) || !kerrors.IsInvalid(se) || se.ErrStatus.Details == nil {
+		return false
+	}
+	for _, c := range se.ErrStatus.Details.Causes {
+		if c.Field == "spec.username" && c.Type == metav1.CauseTypeFieldValueRequired {
+			return true
+		}
+	}
+	return false
+}
