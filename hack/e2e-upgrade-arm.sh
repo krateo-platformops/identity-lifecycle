@@ -146,7 +146,7 @@ groupmemberships 0.0.0
 userlifecycles 0.0.0
 accountinvitations 0.21.0
 '
-crds_since() { while read -r n v; do [ -n "$n" ] && if [ "$1" = has ]; then vge "$UPGRADE_FROM" "$v" && echo "$n.identity.krateo.io"; else vge "$UPGRADE_FROM" "$v" || echo "$n.identity.krateo.io"; fi; done <<<"$CRD_FIRST_VERSION"; }
+crds_since() { while read -r n v; do [ -n "$n" ] && if [ "$1" = has ]; then vge "$UPGRADE_FROM" "$v" && echo "$n.identity.krateo.io"; else vge "$UPGRADE_FROM" "$v" || echo "$n.identity.krateo.io"; fi; done <<<"$CRD_FIRST_VERSION"; return 0; }
 CRDS_BEFORE=$(crds_since has | wc -l | tr -d ' ')
 uexpect "$(jq -s 'length' "$CRD_BEFORE")" $CRDS_BEFORE "the CRD shapes are recorded: $CRDS_BEFORE identity.krateo.io CRDs before the upgrade"
 M_CONF_PEND=$(confmails $E_PEND); M_ALL_PEND=$(mails $E_PEND)
