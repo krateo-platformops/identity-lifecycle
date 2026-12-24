@@ -7,6 +7,9 @@ import (
 	"testing"
 	"time"
 
+	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	userlifecyclev1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/userlifecycle/v1alpha1"
@@ -61,8 +64,9 @@ func TestAFailedSessionsReadWithTheEndOfAccessOffStillDeletesAndTouchesNoConditi
 	if err == nil || !strings.Contains(err.Error(), "open sessions of the account could not be read") {
 		t.Fatalf("the pass ended with %v", err)
 	}
-	if x.bindingsOfPerson(t) != 0 {
-		t.Fatal("the grant was not deleted")
+	// This one, not all of the person: the others of the fixture are in namespaces this lifecycle does not name.
+	if err := x.e.kube.Get(context.Background(), client.ObjectKey{Namespace: "owned", Name: "generated"}, &rbacv1.RoleBinding{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("the grant was not deleted: %v", err)
 	}
 	cr, _ := x.get(t)
 	if c := cr.GetCondition(userlifecyclev1alpha1.TypeGrantsRemoved); c.Status != "" {
