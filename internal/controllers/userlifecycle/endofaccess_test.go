@@ -1794,3 +1794,67 @@ func TestTheMessageOfADeletingPassWithoutAnUnknownOwner(t *testing.T) {
 		t.Fatalf("a binding that came back: %q", m)
 	}
 }
+
+// --- an account that can sign in has not ended anything -------------------------
+
+func (x *endFx) gateway(t *testing.T) *scriptGateway {
+	t.Helper()
+	g, ok := x.e.gw.(*scriptGateway)
+	if !ok {
+		t.Fatalf("the gateway is %T", x.e.gw)
+	}
+	return g
+}
+
+// The account is enabled again after GrantsRemoved was True, and disabling it fails: the condition says so at every pass, never True.
+func TestAnEnabledAccountIsNeverReportedAsEnded(t *testing.T) {
+	x := newEndFx(t, fullEnd())
+	x.passes(t, 2)
+	x.clk.Advance(11 * time.Second)
+	x.pass(t)
+	x.wantCond(t, "True", "NothingLeft")
+	g := x.gateway(t)
+	g.disabled, g.disableErr = false, errors.New("the identity provider is down")
+	for i := 0; i < 3; i++ {
+		x.clk.Advance(time.Minute)
+		x.pass(t)
+		x.wantCond(t, "False", "Working")
+	}
+}
+
+// The first deactivation, disabling fails for longer than the window, and nothing of the person is there: not True, and the end of
+// the window counts from the disabling that finally happens, not from the first pass.
+func TestTheWindowCountsFromTheDisablingThatHappened(t *testing.T) {
+	x := newEndFx(t, fullEnd(), func(cr *userlifecyclev1alpha1.UserLifecycle) {
+		cr.Status.AccountDisabledAt = nil
+	})
+	g := x.gateway(t)
+	g.disabled, g.disableErr = false, errors.New("the identity provider is down")
+	for i := 0; i < 4; i++ {
+		x.clk.Advance(5 * time.Minute) // twenty minutes: longer than the window counted from the first pass
+		x.pass(t)
+		x.wantCond(t, "False", "Working")
+	}
+	cr, _ := x.get(t)
+	if cr.Status.AccountDisabledSeenAt != nil || cr.Status.AccessEndsBy != nil {
+		t.Fatalf("an account that is not disabled has a time of its disabling: %v %v", cr.Status.AccountDisabledSeenAt, cr.Status.AccessEndsBy)
+	}
+	g.disableErr = nil // it works again: the lifecycle disables the account
+	x.clk.Advance(time.Minute)
+	x.pass(t)
+	cr, _ = x.get(t)
+	if cr.Status.AccountDisabledAt == nil || !cr.Status.AccountDisabledAt.Time.Equal(x.clk.Now()) {
+		t.Fatalf("accountDisabledAt = %v, want now", cr.Status.AccountDisabledAt)
+	}
+	g.disabled = true
+	for i := 0; i < 4; i++ {
+		x.clk.Advance(2 * time.Minute)
+		x.pass(t)
+		if s, _ := x.cond(t); s == "True" {
+			t.Fatalf("True %d minutes after the account was disabled", 2*(i+1))
+		}
+	}
+	x.clk.Advance(3 * time.Minute)
+	x.passes(t, 3)
+	x.wantCond(t, "True", "NothingLeft")
+}

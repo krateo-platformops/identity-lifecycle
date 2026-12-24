@@ -659,7 +659,7 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 	markMissing := false
 	if e.endOn() {
 		var err error
-		if markMissing, err = e.observeEnd(ctx, cr, names, found); err != nil {
+		if markMissing, err = e.observeEnd(ctx, cr, names, found, disabled); err != nil {
 			return reconciler.ExternalObservation{}, err
 		}
 	}

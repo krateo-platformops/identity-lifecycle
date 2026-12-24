@@ -468,6 +468,7 @@ type endState struct {
 	names      personNames
 	username   string
 	hasIdP     bool
+	enabled    bool // the account exists and is not disabled (at this moment): nothing has ended yet
 	markOn     bool
 	everyWhere bool
 	unmarked   []string   // the person's namespaces without the mark
@@ -492,6 +493,9 @@ func decide(s endState) verdict {
 		return verdict{status: metav1.ConditionFalse, reason: r, message: msg}
 	}
 	switch {
+	case s.hasIdP && s.enabled:
+		// An account that can sign in has not ended anything, whatever was true before: the next pass disables it and the window counts from then.
+		return no(userlifecyclev1alpha1.ReasonWorking, "the account is not disabled at the identity provider (yet, or again): it is disabled at the next pass, and the window of a sign-in in progress counts from then")
 	case !s.names.ok:
 		return no(s.names.reason, s.names.message)
 	case s.hasIdP && s.names.reason == userlifecyclev1alpha1.ReasonNamesNotAsked && usernames.Normalize(s.username) != s.username:
@@ -559,7 +563,7 @@ func setLeft(cr *userlifecyclev1alpha1.UserLifecycle, refs []grantRef) {
 
 // observeEnd computes GrantsRemoved and what the page shows from it, once per pass. It reports whether a namespace of the person lacks
 // the mark, which the pass must then put right (Observe answers "not up to date").
-func (e *external) observeEnd(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, names personNames, found grants) (bool, error) {
+func (e *external) observeEnd(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, names personNames, found grants, disabled bool) (bool, error) {
 	ctx, end := e.span(ctx, "userlifecycle.grants-removed")
 	defer end()
 	now := e.clock()
@@ -613,7 +617,7 @@ func (e *external) observeEnd(ctx context.Context, cr *userlifecyclev1alpha1.Use
 		pending = true
 	}
 
-	v := decide(endState{names: names, username: cr.Spec.Username, hasIdP: cr.Spec.IdentityProvider != nil, markOn: e.markOn(), everyWhere: e.searchEverywhere(),
+	v := decide(endState{names: names, username: cr.Spec.Username, hasIdP: cr.Spec.IdentityProvider != nil, enabled: !disabled, markOn: e.markOn(), everyWhere: e.searchEverywhere(),
 		unmarked: unmarked, deletable: deletable, shared: shared, pending: pending, window: e.inWindow(cr), look: e.secondLook()})
 	// The read from the API server is made when the condition becomes True (or the generation changed); afterwards the search in the cache
 	// is enough, and it sets the condition back to False when something appears.
@@ -752,6 +756,11 @@ func (e *external) policyInForce(ctx context.Context, ns *corev1.Namespace) erro
 // pass, so that a changed setting gives a new time.
 func (e *external) setAccessEndsBy(cr *userlifecyclev1alpha1.UserLifecycle, disabled bool) {
 	cr.Status.AccessEndsBy = nil
+	if !disabled {
+		// Nothing has ended while the account can sign in: a time noted for an earlier disabling by somebody else is not this one's.
+		cr.Status.AccountDisabledSeenAt = nil
+		return
+	}
 	var from *metav1.Time
 	switch {
 	case cr.Status.AccountDisabledAt != nil:
