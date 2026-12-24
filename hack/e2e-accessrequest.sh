@@ -878,12 +878,14 @@ confirm_by_email() { # confirm_by_email <email> <username>: the page checks the 
 }
 file() { file_unconfirmed "$1" "$2"; confirm_by_email "$1" "$2"; }
 
+# The start version as a NUMBER, never a name: from_ge X is true when UPGRADE_FROM is X or later ("0.8.1" < "0.10.0" < "0.24.0").
+# Every expectation that depends on the start version below is a threshold on it (the release that brought the thing), so that a
+# new start version needs no new line here unless it changes what the arm expects.
+vge() { [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -1)" = "$1" ]; }   # vge A B: version A >= B
+from_ge() { vge "$UPGRADE_FROM" "$1"; }
 if [ -n "${UPGRADE_FROM:-}" ]; then
   # until the arm has installed this tree: the wording of the release it starts from. CONF_ONE: one confirmation, as conf_counts prints it (old/new).
-  case "$UPGRADE_FROM" in
-    0.[0-9].* | 0.1[0-9].* | 0.20.*) CONFIRM_SUBJECT="$CONFIRM_SUBJECT_OLD"; CONF_ONE=1/0;;
-    *) CONF_ONE=0/1;;
-  esac
+  if from_ge 0.21.0; then CONF_ONE=0/1; else CONFIRM_SUBJECT="$CONFIRM_SUBJECT_OLD"; CONF_ONE=1/0; fi   # the "account request" wording is from 0.21.0 on
   . "$ROOT/hack/e2e-upgrade-arm.sh"
   exit $?
 fi
