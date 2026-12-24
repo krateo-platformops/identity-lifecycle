@@ -96,10 +96,6 @@ type Config struct {
 	// AfterRejection and AfterApproval are what a cleanup does to a contact this request's copy created, by the request's settled decision:
 	// RemovalKeep, RemovalArchive (also when empty) or RemovalErase. A contact the cleanup keeps is never touched by archive or erase.
 	AfterRejection, AfterApproval string
-
-	// PageURI and PageName are the submission's context: the request page.
-	PageURI  string
-	PageName string
 }
 
 // A Write is the write a call sent: the HTTP method, and the status HubSpot answered (0 when it did
@@ -221,9 +217,8 @@ type consent struct {
 }
 
 type submission struct {
-	SubmittedAt         string            `json:"submittedAt,omitempty"`
-	Fields              []field           `json:"fields"`
-	Context             map[string]string `json:"context,omitempty"`
+	SubmittedAt         string  `json:"submittedAt,omitempty"`
+	Fields              []field `json:"fields"`
 	LegalConsentOptions struct {
 		Consent consent `json:"consent"`
 	} `json:"legalConsentOptions"`
@@ -248,16 +243,6 @@ func (c *Client) SubmissionBody(s Submission, now time.Time) ([]byte, error) {
 		add(c.cfg.FormUsernameProperty, s.Username)
 	}
 
-	ctx := map[string]string{}
-	if c.cfg.PageURI != "" {
-		ctx["pageUri"] = c.cfg.PageURI
-	}
-	if c.cfg.PageName != "" {
-		ctx["pageName"] = c.cfg.PageName
-	}
-	if len(ctx) > 0 {
-		b.Context = ctx
-	}
 	legal, err := c.legalConsent(s)
 	if err != nil {
 		return nil, err

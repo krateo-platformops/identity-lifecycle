@@ -841,14 +841,6 @@
                     }
                   }
                 },
-                "pageUri": {
-                  "type": "string",
-                  "maxLength": 2048
-                },
-                "pageName": {
-                  "type": "string",
-                  "maxLength": 256
-                },
                 "tokenSecretRef": {
                   "type": "object",
                   "additionalProperties": false,

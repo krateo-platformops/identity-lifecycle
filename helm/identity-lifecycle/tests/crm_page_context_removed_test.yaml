@@ -1,0 +1,78 @@
+# accessRequest.crm.hubspot.pageUri and pageName are gone: HubSpot accepts a submission with a page address and creates no contact. The
+# schema is closed, so a values file that still sets either one is refused, and the controller gets no setting for them.
+suite: accessRequest crm.hubspot page context removed
+templates:
+- templates/deployment.yaml
+release:
+  name: il
+  namespace: krateo-system
+set:
+  groupMemberships:
+    kog:
+      configurationRef:
+        name: keycloak-admin
+        namespace: krateo-system
+  accessRequest:
+    enabled: true
+    authn:
+      usernameCheckCRDVerified: true
+    keycloak:
+      url: https://kc.example.com
+      realm: krateo
+      issuer: https://kc.example.com/realms/krateo
+      clientId: il
+      clientSecretRef:
+        name: kc
+        key: secret
+    confirmation:
+      linkBaseUrl: https://cmp.example.com/request-access/confirm
+    smtp:
+      mailbox: noreply@example.invalid
+      host: smtp.example.com
+      clientId: app
+      token:
+        url: https://idp.example.com/oauth2/token
+        scope: smtp.send
+    crm:
+      enabled: true
+      provider: hubspot
+      hubspot:
+        portalId: '123'
+        formGuid: form-1
+        formsUrl: https://forms.example.com
+        processingConsentText: I agree
+    retention:
+      afterDecision: 720h
+  extraEnv:
+  - name: OTEL_ENABLED
+    value: 'true'
+  - name: OTEL_EXPORTER_OTLP_ENDPOINT
+    value: http://otel:4318
+tests:
+- it: the controller gets no page setting
+  template: templates/deployment.yaml
+  asserts:
+  - notContains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_PAGE_URI
+      any: true
+  - notContains:
+      path: spec.template.spec.containers[0].env
+      content:
+        name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_PAGE_NAME
+      any: true
+- it: pageUri under crm.hubspot is refused
+  template: templates/deployment.yaml
+  set:
+    accessRequest.crm.hubspot.pageUri: https://cmp.example.com/request-access
+  asserts:
+  - failedTemplate:
+      errorPattern: pageUri
+- it: pageName under crm.hubspot is refused
+  template: templates/deployment.yaml
+  set:
+    accessRequest.crm.hubspot.pageName: Request access
+  asserts:
+  - failedTemplate:
+      errorPattern: pageName

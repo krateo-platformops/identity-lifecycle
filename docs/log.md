@@ -2,6 +2,8 @@
 
 ## Next release
 
+- BREAKING, CRM (HubSpot): the values `accessRequest.crm.hubspot.pageUri` and `accessRequest.crm.hubspot.pageName` are removed (and the controller's `..._PAGE_URI` and `..._PAGE_NAME` settings), and the copy's form submission no longer carries a page context. Reason: HubSpot accepts a submission with a page address and creates no contact (measured: the answer is 200 and no contact appears; without the context the contact is there within seconds), and a submission lost this way shows nowhere. The schema is closed, so a values file that sets either key is refused at render: delete the two keys before the upgrade. Nothing else changes.
+
 - CI: a manual workflow `hubspot-live` (workflow_dispatch only, needs the typed confirmation `test-account`) that runs a check program against a HubSpot developer test account with two keys held as repository secrets. It only exists on the default branch so that GitHub offers it; the program is on the branch it is started on, and on a branch without it the workflow fails at its first step. It never runs on a push, a pull request, a tag or a schedule.
 - AccessRequest: consent texts (new required setting `processing.kind`: `notice` or `consent`, stored with the record; the render refuses `crm.enabled` with `notice`) with versions (`accessRequest.consent`, off by default; the render with it off is unchanged). A request
   records, unchangeably, the version id, the SHA-256 and the time of the text each consent was given to (`spec.consent`, on the submission

@@ -10,6 +10,6 @@ controller's env is built and next to the retention gates, in deployment.yaml.
 */ -}}
 {{- with .Values.accessRequest }}
 {{- if and (hasKey . "hubspot") (kindIs "map" .hubspot) .hubspot.enabled }}
-{{- fail "accessRequest.hubspot.enabled is true, but accessRequest.hubspot was renamed: the CRM copy is configured under accessRequest.crm. Move every key of accessRequest.hubspot to accessRequest.crm.hubspot (portalId, formGuid, formsUrl, apiUrl, processingConsentText, newsletterSubscriptionTypeId, newsletterConsentText, pageUri, pageName, tokenSecretRef, externalSecret), and replace accessRequest.hubspot.enabled by accessRequest.crm.enabled with accessRequest.crm.provider: hubspot" }}
+{{- fail "accessRequest.hubspot.enabled is true, but accessRequest.hubspot was renamed: the CRM copy is configured under accessRequest.crm. Move every key of accessRequest.hubspot to accessRequest.crm.hubspot (portalId, formGuid, formsUrl, apiUrl, processingConsentText, newsletterSubscriptionTypeId, newsletterConsentText, tokenSecretRef, externalSecret; pageUri and pageName are not keys any more, leave them out), and replace accessRequest.hubspot.enabled by accessRequest.crm.enabled with accessRequest.crm.provider: hubspot" }}
 {{- end }}
 {{- end }}

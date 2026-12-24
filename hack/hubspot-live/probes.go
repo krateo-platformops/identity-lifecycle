@@ -41,21 +41,30 @@ type probeSend struct {
 
 // scenarioContext returns a function that waits for the late contacts, prints their rows and must be called once before the clean-up.
 func (s *suite) scenarioContext(ctx context.Context) (finish func()) {
-	cl := hubspot.New(s.cfg) // the controller's own configuration: no page context
-	bodyWith := func(uri, name, email string) []byte {
-		c := s.cfg
-		c.PageURI, c.PageName = uri, name
-		b, _ := hubspot.New(c).SubmissionBody(hubspot.Submission{Email: email, FirstName: "Live", LastName: "cp", Company: "Example Co", Country: "IT",
+	cl := hubspot.New(s.cfg)
+	// The product no longer sends a page context: the probe adds the parts to the raw body itself.
+	bodyWith := func(uri, name, email string) map[string]any {
+		b, _ := cl.SubmissionBody(hubspot.Submission{Email: email, FirstName: "Live", LastName: "cp", Company: "Example Co", Country: "IT",
 			UseCase: "live test", ConsentProcessing: true, ConsentNewsletter: true}, time.Now())
-		return b
+		var m map[string]any
+		_ = json.Unmarshal(b, &m)
+		c := map[string]string{}
+		if uri != "" {
+			c["pageUri"] = uri
+		}
+		if name != "" {
+			c["pageName"] = name
+		}
+		if len(c) > 0 {
+			m["context"] = c
+		}
+		return m
 	}
 	var sends []*probeSend
 	start := time.Now()
 	raw := func(name, uri, pageName string) {
 		email := s.newEmail("cp")
-		var m map[string]any
-		_ = json.Unmarshal(bodyWith(uri, pageName, email), &m)
-		st, rb := s.rawSubmit(ctx, s.formExplicit, m)
+		st, rb := s.rawSubmit(ctx, s.formExplicit, bodyWith(uri, pageName, email))
 		sends = append(sends, &probeSend{name: name, email: email, answer: fmt.Sprintf("raw: status %d %s", st, errText(rb))})
 	}
 	copyPath := func(name string) {

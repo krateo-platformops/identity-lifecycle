@@ -13,7 +13,7 @@ import (
 
 func TestSubmissionBody(t *testing.T) {
 	c := New(Config{PortalID: "146", FormGUID: "g", ProcessingConsentText: "I agree", NewsletterSubscriptionTypeID: 7,
-		NewsletterConsentText: "News", PageURI: "https://cmp.example.com/request-access", PageName: "Request access"})
+		NewsletterConsentText: "News"})
 	b, err := c.SubmissionBody(Submission{Email: "a@example.com", FirstName: "A", Username: "a", Phone: "",
 		ConsentProcessing: true, ConsentNewsletter: false}, time.UnixMilli(1700000000000))
 	if err != nil {
@@ -22,7 +22,6 @@ func TestSubmissionBody(t *testing.T) {
 	var got struct {
 		SubmittedAt         string
 		Fields              []struct{ ObjectTypeID, Name, Value string }
-		Context             map[string]string
 		LegalConsentOptions struct {
 			Consent struct {
 				ConsentToProcess bool
@@ -53,8 +52,9 @@ func TestSubmissionBody(t *testing.T) {
 		len(lc.Communications) != 1 || lc.Communications[0].SubscriptionTypeID != 7 || lc.Communications[0].Value {
 		t.Fatalf("body %s", b)
 	}
-	if got.Context["pageUri"] != "https://cmp.example.com/request-access" {
-		t.Fatalf("context %v", got.Context)
+	// HubSpot accepts a submission with a page address and creates no contact: the body never carries a context.
+	if strings.Contains(string(b), "context") || strings.Contains(string(b), "pageUri") || strings.Contains(string(b), "pageName") {
+		t.Fatalf("the body carries a page context: %s", b)
 	}
 }
 

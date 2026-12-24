@@ -53,8 +53,6 @@ func FromEnv(e crm.Env) (crm.Provider, []string) {
 		NewsletterConsentVersionProperty: e.String(k+"NEWSLETTER_CONSENT_VERSION_PROPERTY", ""),
 		AfterRejection:                   e.String(k+"CONTACT_REMOVAL_AFTER_REJECTION", RemovalArchive),
 		AfterApproval:                    e.String(k+"CONTACT_REMOVAL_AFTER_APPROVAL", RemovalArchive),
-		PageURI:                          e.String(k+"PAGE_URI", ""),
-		PageName:                         e.String(k+"PAGE_NAME", ""),
 	}
 	tokenFile := e.String(k+"TOKEN_FILE", "")
 	var missing []string

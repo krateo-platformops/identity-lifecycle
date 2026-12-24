@@ -216,10 +216,6 @@ Required values fail the render when the controller is enabled without them.
 - name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_CONTACT_REMOVAL_AFTER_APPROVAL
   value: {{ $removal.afterApproval | quote }}
 {{- end }}
-- name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_PAGE_URI
-  value: {{ $h.pageUri | quote }}
-- name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_PAGE_NAME
-  value: {{ $h.pageName | quote }}
 - name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_TOKEN_FILE
   value: /var/run/secrets/access-request/crm-hubspot/token
 {{- end }}
