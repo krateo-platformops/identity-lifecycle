@@ -138,7 +138,13 @@ func (e *external) syncCRM(ctx context.Context, cr *accessrequestv1alpha1.Access
 func (e *external) crmWrite(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest, step crmStep, access string, now time.Time) bool {
 	ctx, end := e.span(ctx, "accessrequest.crm")
 	defer end()
-	if why := e.crmHandedOver(ctx, cr); why != "" {
+	why, fresh := e.crmHandedOver(ctx, cr)
+	if why == "" && crmStepDone(step, access, fresh) {
+		// Not a failure, not counted, and not a hand-over: the next pass goes on from the newer object.
+		e.log.Info("The CRM write is not sent: the request already records it as done (this pass read an older object)", "write", step)
+		return false
+	}
+	if why != "" {
 		// Not a failure and not counted: the copy is no longer this pass's to write.
 		e.log.Info("The CRM write is not sent", "write", step, "reason", why)
 		e.crmHeld = why
@@ -270,22 +276,43 @@ func (e *external) crmWrite(ctx context.Context, cr *accessrequestv1alpha1.Acces
 // (a deletion by hand is the other, and runs in this controller's own Delete, which the runtime serialises with this pass for the
 // request). Past the margin, and once the cleanup has begun (read again from the apiserver just before the call), a write would touch a
 // contact that the cleanup archived or erased, or create one anew (the copy) that nothing removes.
-func (e *external) crmHandedOver(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest) string {
+//
+// It also returns the request as the apiserver holds it just now (nil when the answer is a reason that was found before the read).
+func (e *external) crmHandedOver(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest) (string, *accessrequestv1alpha1.AccessRequest) {
 	if e.ret != nil && cr.Status.DecidedAt != nil && !e.now().Add(crmMargin(e.crm)).Before(cr.Status.DecidedAt.Add(e.ret.after)) {
-		return "the request is within " + crmMargin(e.crm).String() + " of the end of its retention window: its CRM copy belongs to the retention cleanup"
+		return "the request is within " + crmMargin(e.crm).String() + " of the end of its retention window: its CRM copy belongs to the retention cleanup", nil
 	}
 	fresh := &accessrequestv1alpha1.AccessRequest{}
 	if err := e.reader.Get(ctx, client.ObjectKeyFromObject(cr), fresh); err != nil {
-		return "the request cannot be read again just before the CRM write: " + err.Error()
+		return "the request cannot be read again just before the CRM write: " + err.Error(), nil
 	}
 	if fresh.UID != cr.UID || !fresh.DeletionTimestamp.IsZero() {
-		return "the request is being deleted: its CRM copy belongs to the cleanup that runs with the deletion"
+		return "the request is being deleted: its CRM copy belongs to the cleanup that runs with the deletion", nil
 	}
 	if st := fresh.Status.CRM; st != nil && (st.RetentionRequestID != "" || st.RetentionIntentAt != nil || st.RetentionDoneAt != nil ||
 		st.RetentionNextAttemptAt != nil || st.RetentionFailures > 0 || st.CleanupStartedBy != "") {
-		return "the retention cleanup of the CRM copy has begun"
+		return "the retention cleanup of the CRM copy has begun", nil
 	}
-	return ""
+	return "", fresh
+}
+
+// crmStepDone reports whether the request as the apiserver holds it now already records the step as done: this pass was planned from an
+// older object (the cache had not yet seen the write of an earlier pass), and sending it again would send the form twice. A copy that was
+// attempted and not recorded (a lost answer) is not "done": it is repeated, as before.
+func crmStepDone(step crmStep, access string, fresh *accessrequestv1alpha1.AccessRequest) bool {
+	st := fresh.Status.CRM
+	if st == nil {
+		return false
+	}
+	switch step {
+	case crmLook:
+		return st.ContactBeforeCopy != "" || st.CopiedAt != nil
+	case crmCopy:
+		return st.CopiedAt != nil
+	case crmOutcome:
+		return st.Access == access
+	}
+	return false
 }
 
 // crmMargin is how long before the end of the retention window the reconciler stops writing to the copy: twice the provider's longest

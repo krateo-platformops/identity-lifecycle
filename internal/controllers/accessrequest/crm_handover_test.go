@@ -212,3 +212,48 @@ func TestACopyThatNeverGotThroughIsHandedOverAndSaysSo(t *testing.T) {
 		t.Fatalf("CRMSynced must say that the copy is handed over: %s %s %q", cond.Status, cond.Reason, cond.Message)
 	}
 }
+
+// A pass planned from an older object (the cache had not yet seen the write of the pass before) must not send the form again: the
+// apiserver is read just before each CRM write, and a step it records as done is not repeated. No failure is counted, no audit
+// write record is made, and it is not reported as a hand-over to the cleanup.
+func TestAPassFromAnOlderObjectDoesNotSendTheCopyAgain(t *testing.T) {
+	h := newHarness(t, nil, nil)
+	ctx := context.Background()
+	stale := h.get() // before the first pass: no look-up, no copy recorded
+	h.reconcile()    // the look-up and the copy
+	if h.hs.Calls(hsForm) != 1 {
+		t.Fatalf("precondition: one form, got %d", h.hs.Calls(hsForm))
+	}
+	looks, recs := h.hs.Calls(hsLook), len(h.records())
+
+	// The next pass reads the older object from the cache and plans the look-up and the copy again.
+	ex, err := h.c.Connect(ctx, stale)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := ex.(*external)
+	if _, err := e.Observe(ctx, stale); err != nil {
+		t.Fatal(err)
+	}
+	if !e.plan.crm {
+		t.Fatal("precondition: the older object plans a CRM write")
+	}
+	if err := e.Update(ctx, stale); err != nil {
+		t.Fatal(err)
+	}
+	if n := h.hs.Calls(hsForm); n != 1 {
+		t.Fatalf("the form was sent %d times", n)
+	}
+	if n := h.hs.Calls(hsLook); n != looks {
+		t.Fatalf("the contact was looked up again: %d calls, %d before", n, looks)
+	}
+	if n := len(h.records()); n != recs {
+		t.Fatalf("an audit record was made for a write that was not sent: %d records, %d before", n, recs)
+	}
+	if e.crmHeld != "" {
+		t.Fatalf("a step that was already done is not a hand-over: %q", e.crmHeld)
+	}
+	if c := h.get().Status.CRM; c == nil || c.CopiedAt == nil || c.Failures != 0 {
+		t.Fatalf("the stored copy record must be as the first pass left it: %+v", c)
+	}
+}

@@ -749,7 +749,7 @@ UID_USS=$(ar hs-us-sub '{.metadata.uid}'); UID_USN=$(ar hs-us-new '{.metadata.ui
 waitFor 60 sh -c "[ \"\$(kubectl -n $KS exec deploy/stub -- wget -qO- http://127.0.0.1:8080/__hs/state | jq --arg e $(em hs-us-sub) '[.calls[] | select(.email == \$e and .kind == \"patch\")] | length')\" -ge 1 ]" || { fail "hs-us-sub: no decision-time update"
   echo "--- hs-us-sub at the moment of the failure ($(date -u +%FT%TZ)): status.crm, conditions, its lines in the controller's log"
   ar hs-us-sub '{.status.crm}{"\n"}{.status.conditions}{"\n"}'
-  kubectl -n "$KS" logs deploy/identity-lifecycle-controller --since=10m --timestamps 2>&1 | grep -E 'hs-us-sub|CRM write|leader' | tail -60 | cut -c1-400
+  kubectl -n "$KS" logs deploy/identity-lifecycle-controller --since=10m --timestamps 2>&1 | grep -E 'hs-us-sub|CRM write|Reconciler error|onflict|leader' | tail -60 | cut -c1-400
   kubectl -n "$KS" get lease -o wide 2>&1 | head -5; }
 # The decision-time write is unchanged: it writes krateo_demo_username, never the form's property.
 expect "$(hs_state | jq -c --arg e "$(em hs-us-sub)" '[.calls[] | select(.email == $e and .kind == "patch")][0].keys | (index("krateo_demo_username") != null) and (index("username") == null)')" true "hs-us-sub: the decision-time update writes krateo_demo_username, not username"
