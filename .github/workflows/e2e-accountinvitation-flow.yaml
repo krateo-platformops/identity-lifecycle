@@ -90,17 +90,17 @@ on:
 permissions:
   contents: read
 
-# One round per branch: a newer push cancels the round before it. A label other than e2e-full does nothing, and must not cancel a round that is
+# One round per pull request: a newer push cancels the round before it. A label other than e2e-full does nothing, and must not cancel a round that is
 # running either: concurrency is decided before any job's "if", so such an event is put in a group of its own (its run id), where nothing runs and nothing
-# is cancelled.
+# is cancelled. A push to main, the night and a run by hand get a group of their own as well: in a shared one, GitHub drops a waiting run when another arrives.
 concurrency:
-  group: e2e-accountinvitation-flow-${{ github.ref }}-${{ (github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'e2e-full') && github.run_id || 'round' }}
+  group: e2e-accountinvitation-flow-${{ (github.event_name == 'pull_request' && (github.event.action != 'labeled' || github.event.label.name == 'e2e-full')) && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   # The versions (see above). The Keycloak, Mailpit, proxy and browser images, Kyverno and the tools have their own defaults in the script,
   # all pinned there.
-  KOG_VERSION: "0.29.0"
+  KOG_VERSION: "0.32.0"
   OASGEN_VERSION: "1.18.0"
   SNOWPLOW_VERSION: "1.12.96"
   AUTHN_VERSION: "0.81.0"
@@ -227,7 +227,7 @@ jobs:
           sudo install -m 0755 "$RUNNER_TEMP/yq" /usr/local/bin/yq
           for t in jq openssl curl python3 node docker; do command -v "$t" >/dev/null || { echo "::error::$t is not on this runner"; exit 1; }; done
           python3 -I -c 'import yaml'
-          kubectl version --client | head -1; kind version; helm version --short; yq --version; node --version; jq --version
+          kubectl version --client; kind version; helm version --short; yq --version; node --version; jq --version
       - name: build the controller image from this tree
         run: docker build -t identity-lifecycle:e2e .
       - name: inputs (the realm chart's renders, authn's charts and digest, the released chart; all pulled anonymously)

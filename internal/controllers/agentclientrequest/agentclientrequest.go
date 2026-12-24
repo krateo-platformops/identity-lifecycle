@@ -14,6 +14,7 @@ package agentclientrequest
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
@@ -24,6 +25,7 @@ import (
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -419,13 +421,22 @@ func (r *Reconciler) revoke(ctx context.Context, kog *unstructured.Unstructured,
 	return 0, nil
 }
 
-// setEnabled patches `spec.enabled` of a CR that is this request's.
+// setEnabled patches `spec.enabled` of a CR that is this request's. The patch
+// tests the UID, so it is refused when the CR is another one of the name now,
+// and the next pass reads that one. It does not carry the resourceVersion: a
+// revocation must not wait because the KOG has just written the status.
 func (r *Reconciler) setEnabled(ctx context.Context, kog *unstructured.Unstructured, enabled bool) error {
-	patch := client.MergeFrom(kog.DeepCopy())
-	if err := unstructured.SetNestedField(kog.Object, enabled, "spec", "enabled"); err != nil {
+	patch, err := json.Marshal([]map[string]any{
+		{"op": "test", "path": "/metadata/uid", "value": kog.GetUID()},
+		{"op": "add", "path": "/spec/enabled", "value": enabled}, // add also replaces
+	})
+	if err != nil {
 		return err
 	}
-	if err := r.kube.Patch(ctx, kog, patch); err != nil {
+	if err := r.kube.Patch(ctx, kog, client.RawPatch(types.JSONPatchType, patch)); err != nil {
+		if kerrors.IsInvalid(err) { // the API server does not say which operation it refused
+			return fmt.Errorf("KeycloakClientEnablement %s is another object since it was read, or cannot have enabled=%t; it is read again: %w", kog.GetName(), enabled, err)
+		}
 		return fmt.Errorf("cannot set enabled=%t on KeycloakClientEnablement %s: %w", enabled, kog.GetName(), err)
 	}
 	r.log.Info("KeycloakClientEnablement enabled set", "name", kog.GetName(), "enabled", enabled)

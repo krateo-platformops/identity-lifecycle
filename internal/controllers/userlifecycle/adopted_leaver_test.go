@@ -34,7 +34,7 @@ func TestGroupMembershipAppearingAfterDeprovisionIsRemoved(t *testing.T) {
 		groupMembership("bob-one", "tenant-one", "bob"), // another user's, the control
 	)
 	e := &external{
-		kube: fake.NewClientBuilder().WithScheme(scheme).Build(),
+		kube: fake.NewClientBuilder().WithScheme(withUL(scheme)).WithStatusSubresource(&userlifecyclev1alpha1.UserLifecycle{}).Build(),
 		dyn:  dyn,
 		gw:   idp.NopGateway{},
 		log:  logging.NewNopLogger(),
@@ -70,7 +70,7 @@ func TestGroupMembershipAppearingAfterDeprovisionIsRemoved(t *testing.T) {
 	if obs.ResourceUpToDate || cr.Status.Phase != userlifecyclev1alpha1.PhaseDeprovisioning || *cr.Status.RemainingGrants != 1 {
 		t.Fatalf("the late GroupMembership is found: want Deprovisioning with 1 grant, got %s remaining %d (%+v)", cr.Status.Phase, *cr.Status.RemainingGrants, obs)
 	}
-	if err := e.Update(ctx, cr); err != nil {
+	if err := e.Update(ctx, stored(t, e.kube, cr)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := dyn.Resource(gvr).Namespace("tenant-one").Get(ctx, "adopted-alice-0123456789", metav1.GetOptions{}); !kerrors.IsNotFound(err) {

@@ -165,6 +165,8 @@ const (
 	//     namespace is neither found nor deleted.
 	//   - True, reason Checked: spec.targetNamespaces is empty and the username is not a valid label
 	//     value, so every RoleBinding in the cluster was listed and matched by subject.
+	//   - True, reason SearchedEverywhere: the controller's search is set to everywhere: every RoleBinding and ClusterRoleBinding in the
+	//     cluster was listed and matched by subject or by label.
 	//   - False, reason NoTargetNamespaces: spec.targetNamespaces is empty, so only the RoleBindings
 	//     that carry the user label were looked for, cluster-wide; one that names the user without the
 	//     label is neither found nor deleted.
@@ -193,7 +195,68 @@ const (
 	ReasonGrantsChecked      commonv1.ConditionReason = "Checked"
 	ReasonTargetNamespaces   commonv1.ConditionReason = "TargetNamespaces"
 	ReasonNoTargetNamespaces commonv1.ConditionReason = "NoTargetNamespaces"
+	ReasonSearchedEverywhere commonv1.ConditionReason = "SearchedEverywhere"
+
+	// TypeGrantsRemoved: whether the grants that name the person are gone. It is about bindings that name the person, not about
+	// rights through groups. Set on every observation of a Deactivated user while an end-of-access setting is on (the controller's
+	// accessMark, search or sharedBindings), removed when the user is Active again. Its lastTransitionTime moves only with its status,
+	// whatever the reason is by now, so it says how long the end has been unfinished.
+	//   - True, reason NothingLeft: every namespace was searched by subject, nothing names the person any more, the namespaces
+	//     that belong to the person carry the access mark, and the search was repeated after the last deletion.
+	//   - False, reason Working: still deleting, or waiting for the second look.
+	//   - False, reason SharedBindings: only bindings are left that name others too; they are named in the message and listed in
+	//     status.left.
+	//   - False, reason MarkMissing: a namespace of the person could not be marked, so bindings made by policies would come back.
+	//   - False, reason Limited: the search or the marking is switched off in the controller's settings; what was not done is said
+	//     in the message. It never becomes True.
+	//   - False, with a reason of NamesChecked (NameHeldByAnother, IdentityNotChecked, UserNotFound, OwnerUnknown, AccountChanged): it
+	//     is not certain which usernames are this person's, so nothing is reported as done.
+	//   - False, reason NameNotMapped: authn is not asked which username the person has on the platform, and spec.username is not
+	//     in the form authn gives (lower case, letters and digits), so grants under another name may exist.
+	// status.observedGeneration says for which generation of the object it was computed.
+	TypeGrantsRemoved commonv1.ConditionType = "GrantsRemoved"
+
+	ReasonNothingLeft    commonv1.ConditionReason = "NothingLeft"
+	ReasonWorking        commonv1.ConditionReason = "Working"
+	ReasonSharedBindings commonv1.ConditionReason = "SharedBindings"
+	ReasonMarkMissing    commonv1.ConditionReason = "MarkMissing"
+	ReasonLimited        commonv1.ConditionReason = "Limited"
+	ReasonNameNotMapped  commonv1.ConditionReason = "NameNotMapped"
+	// ReasonMembershipUndecided: a GroupMembership holds an observed account id that is not this person's and may be old
+	// (the account behind a name made again): it is not deleted until the provider reports again.
+	ReasonMembershipUndecided commonv1.ConditionReason = "MembershipUndecided"
 )
+
+// Why a grant is listed in status.left.
+const (
+	// LeftShared: a binding that names other subjects too: never edited by the controller, taken out by an administrator.
+	LeftShared = "Shared"
+	// LeftNotDeleted: a grant that is still there: its deletion is not done yet (or waits on the objects it owns).
+	LeftNotDeleted = "NotDeleted"
+)
+
+// MaxLeft is how many grants status.left lists; status.leftTotal says how many there are.
+const MaxLeft = 20
+
+// A Left is one grant that is still there.
+type Left struct {
+	// APIVersion of the grant, e.g. rbac.authorization.k8s.io/v1.
+	APIVersion string `json:"apiVersion"`
+
+	// Kind of the grant: RoleBinding, ClusterRoleBinding or the kind of an identity resource.
+	Kind string `json:"kind"`
+
+	// Namespace of the grant; empty for a cluster-scoped one.
+	// +optional
+	Namespace string `json:"namespace,omitempty"`
+
+	// Name of the grant.
+	Name string `json:"name"`
+
+	// Reason it is still there: Shared or NotDeleted.
+	// +kubebuilder:validation:Enum=Shared;NotDeleted
+	Reason string `json:"reason"`
+}
 
 // A UserLifecycleStatus represents the observed lifecycle state of a user.
 type UserLifecycleStatus struct {
@@ -237,6 +300,11 @@ type UserLifecycleStatus struct {
 	// +optional
 	PlatformUsernames []string `json:"platformUsernames,omitempty"`
 
+	// IdentityResourceUsernames: usernames under which only identity resources (spec.identityResources) are looked for, never role
+	// bindings. Read it together with platformUsernamesDeterminedAt.
+	// +optional
+	IdentityResourceUsernames []string `json:"identityResourceUsernames,omitempty"`
+
 	// PlatformUsernamesDeterminedAt: when authn last confirmed platformUsernames. With this time and no list, nobody has signed in
 	// to the platform with this account.
 	// +optional
@@ -262,6 +330,56 @@ type UserLifecycleStatus struct {
 	// DeprovisionedAt: when de-provisioning completed; removed when the user is Active again.
 	DeprovisionedAt *metav1.Time `json:"deprovisionedAt,omitempty"`
 
+	// DeactivatedAt: when the deactivation took effect: the first pass that acted on state Deactivated, or the time the account was
+	// disabled when that is known (an object deactivated by an earlier release). Kept over passes, restarts and changes of reason; it
+	// does not wait for GrantsRemoved, so an end of access that cannot be finished does not keep it from being used. Removed when the
+	// user is Active again.
+	// +optional
+	DeactivatedAt *metav1.Time `json:"deactivatedAt,omitempty"`
+
+	// LastGrantDeletedAt is the time of the last deletion of a grant of this person. It is committed to the API server before the
+	// deletion is sent, so that the second look counts from it also after a restart; a crash in between only makes the wait longer.
+	// +optional
+	LastGrantDeletedAt *metav1.Time `json:"lastGrantDeletedAt,omitempty"`
+
+	// LastMarkSetAt is the time of the last access mark set on a namespace of this person. It is committed to the API server before the
+	// mark is set, so that the second look counts from it also after a restart; a crash in between only makes the wait longer.
+	// +optional
+	LastMarkSetAt *metav1.Time `json:"lastMarkSetAt,omitempty"`
+
+	// GrantsRemovedObservedGeneration: the generation of the object the GrantsRemoved condition and left were last computed for. A GrantsRemoved
+	// that is True counts for the object as it is only when this equals metadata.generation. Set only together with GrantsRemoved.
+	// +optional
+	GrantsRemovedObservedGeneration int64 `json:"grantsRemovedObservedGeneration,omitempty"`
+
+	// Left: up to 20 grants that are still there, each with the reason; leftTotal says how many there are. Set only with
+	// GrantsRemoved.
+	// +kubebuilder:validation:MaxItems=20
+	// +listType=atomic
+	// +optional
+	Left []Left `json:"left,omitempty"`
+
+	// LeftTotal: how many grants are still there (the length of left is cut at 20). Zero is written, so that "none" and "not
+	// computed" differ.
+	// +optional
+	LeftTotal *int `json:"leftTotal,omitempty"`
+
+	// AccessEndsBy is the time by which the person's access through sessions that were already open has ended: the latest of the times
+	// the account was disabled (accountDisabledAt, accountDisabledSeenAt) and its sessions were logged out (sessionsLoggedOutAt), plus
+	// the lifetime of a session (userLifecycle.sessionLifetimeSeconds) and the margin for a sign-in that was in progress
+	// (userLifecycle.sessionEndMarginSeconds). Missing while the account is not disabled, after a new disabling until the sign-out is
+	// recorded, without an identity-provider hook, and when the lifetime is not set (zero): nobody can then name a time. It does NOT
+	// cover a connection that is already open at that time (kubectl exec, logs -f), emergency access, which has its own end per grant,
+	// nor people who do not sign in through the identity provider.
+	// +optional
+	AccessEndsBy *metav1.Time `json:"accessEndsBy,omitempty"`
+
+	// AccountDisabledSeenAt is the first pass that found the account disabled when this lifecycle did not disable it itself (somebody else
+	// did). It is kept, and does not move on later passes: it is one of the times AccessEndsBy and the
+	// window of a sign-in count from.
+	// +optional
+	AccountDisabledSeenAt *metav1.Time `json:"accountDisabledSeenAt,omitempty"`
+
 	// AccountID: the id of the account at the identity provider that this deactivation is about, noted when it was first found. The
 	// account is found by it from then on: renamed, it is still disabled. The username can later belong to another account (a rename, an
 	// account made again): that one is never disabled, enabled or de-provisioned by this UserLifecycle. Removed when the user is Active again.
@@ -272,15 +390,16 @@ type UserLifecycleStatus struct {
 	// identity provider (the write was sent and answered). It is the only
 	// thing that lets a return to Active re-enable the account: an account the
 	// controller did not disable (already disabled by someone else, or never
-	// disabled) is never enabled by it. Cleared once the account is enabled
-	// again (or found already enabled, or gone).
+	// disabled) is never enabled by it. It is stored at once, right after the disabling, together with accountID. Cleared once the
+	// account is enabled again (or found already enabled, or gone).
 	// +optional
 	AccountDisabledAt *metav1.Time `json:"accountDisabledAt,omitempty"`
 
 	// SessionsLoggedOutAt: when the back-channel logout of the user's
 	// sessions completed at the identity provider (or it reported no account,
 	// so no session). Set only by the controller, after the logout call
-	// succeeded; sessionsRevocation is Revoked only once it is set, never
+	// succeeded; it is one of the times AccessEndsBy and the window of a sign-in count from, and GrantsRemoved is not True without
+	// it when an identity-provider hook is set. sessionsRevocation is Revoked only once it is set, never
 	// inferred from the account being disabled. Cleared when the user is
 	// active again.
 	// +optional

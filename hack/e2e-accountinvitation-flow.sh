@@ -95,7 +95,7 @@ PROXY_IMAGE="${PROXY_IMAGE:-python:3.13.1-slim@sha256:031ebf3cde9f3719d2db385233
 BROWSER_IMAGE="${BROWSER_IMAGE:-mcr.microsoft.com/playwright:v1.49.1-noble@sha256:70e367e0cbf60340a5b5fd562f6247a34eb3196efab9f88a3dd56482d9fe09d2}" # index digest: amd64 and arm64
 PLAYWRIGHT_VERSION="${PLAYWRIGHT_VERSION:-1.49.1}"
 KYVERNO_CHART_VERSION="${KYVERNO_CHART_VERSION:-3.9.2}" # Kyverno v1.19.2 (policies.kyverno.io/v1)
-KOG_VERSION="${KOG_VERSION:-0.29.0}" OASGEN_VERSION="${OASGEN_VERSION:-1.18.0}" SNOWPLOW_VERSION="${SNOWPLOW_VERSION:-1.12.96}"   # the same as env: of the workflow (the render check compares them)
+KOG_VERSION="${KOG_VERSION:-0.32.0}" OASGEN_VERSION="${OASGEN_VERSION:-1.18.0}" SNOWPLOW_VERSION="${SNOWPLOW_VERSION:-1.12.96}"   # the same as env: of the workflow (the render check compares them)
 REALM_CHART_VERSION="${REALM_CHART_VERSION:-0.26.0}" # only printed: the realm chart is rendered by the caller
 UPGRADE_FROM="${UPGRADE_FROM:-0.20.0}"               # the last published release without AccountInvitation: the upgrade arm starts from it (pinned)
 AUTHN_VERSION="${AUTHN_VERSION:-0.81.0}"   # the reservation arm needs >= 0.82.0 (the workflow gives it AUTHN_VERSION_RESERVATION)
@@ -690,7 +690,9 @@ write_zero_replicas() { printf '#!/bin/sh\nsed "s/^  replicas: 1$/  replicas: 0/
 # split_known_diff <diff file>: "<known> <unexplained>". The upgrade arm compares what the chart owns before and after the upgrade. A line that other merged
 # work adds, and that is not part of the invitation feature, is listed here with where it comes from, counted apart, and printed: never hidden.
 #   the access-request controller's env var IDENTITY_LIFECYCLE_AR_EMAIL_ACTIONS (accessRequest.email.actions), now always rendered with its default
-#   VERIFY_EMAIL,UPDATE_PASSWORD, which is what the controller used when the variable was absent.
+#   VERIFY_EMAIL,UPDATE_PASSWORD, which is what the controller used when the variable was absent;
+#   the GroupMembership controller: the label identity.krateo.io/shared-membership on its Deployment, and the verb patch on the membership object.
+# Each of the three is known only whole and only once; a second line of the same text is unexplained.
 manifest_content() {
   python3 -I -c '
 import sys, yaml
@@ -707,7 +709,9 @@ for d in docs: sys.stdout.write("---\n" + yaml.safe_dump(clean(d), sort_keys=Fal
 split_known_diff() {
   python3 -I - "$1" <<'PY'
 import sys
-known = ['- name: IDENTITY_LIFECYCLE_AR_EMAIL_ACTIONS', 'value: VERIFY_EMAIL,UPDATE_PASSWORD']
+groups = [['- name: IDENTITY_LIFECYCLE_AR_EMAIL_ACTIONS', 'value: VERIFY_EMAIL,UPDATE_PASSWORD'],
+          ["identity.krateo.io/shared-membership: 'true'"], ['- patch']]
+known = [line for g in groups for line in g]
 seen, other = [], 0
 for line in open(sys.argv[1]):
     if line[:1] not in "<>":
@@ -717,7 +721,8 @@ for line in open(sys.argv[1]):
         seen.append(body)
     else:
         other += 1
-print(len(seen) if len(seen) in (0, len(known)) else 0, other + (len(seen) if len(seen) not in (0, len(known)) else 0))
+whole = sum(len(g) for g in groups if all(line in seen for line in g))
+print(whole, other + len(seen) - whole)
 PY
 }
 ctrl_scale() { kubectl -n krateo-system scale deploy/identity-lifecycle-controller --replicas="$1" >/dev/null || return 1; if [ "$1" = 0 ]; then await_pods_gone; else ctrl_ready; fi; }
@@ -995,8 +1000,8 @@ arm_upgrade_off() {
   read -r KNOWN UNEXPLAINED <<<"$(split_known_diff "$W/diff.txt")"
   if [ "$rc" = 0 ]; then pass "nothing but the version, the image and the checksums changed in what the chart owns"
   elif [ "$UNEXPLAINED" = 0 ] && [ "$KNOWN" -gt 0 ]; then
-    pass "nothing of the invitation feature changed in what the chart owns; the only other change is the one known difference from other merged work (below)"
-    echo "      info: known difference from other merged work, not this feature: the access-request controller's IDENTITY_LIFECYCLE_AR_EMAIL_ACTIONS is now rendered with its default (VERIFY_EMAIL,UPDATE_PASSWORD):"; grep '^[<>]' "$W/diff.txt" | sed 's/^/        /'
+    pass "nothing of the invitation feature changed in what the chart owns; the only other change is the known difference from other merged work (below)"
+    echo "      info: known difference from other merged work, not this feature: the access-request controller's IDENTITY_LIFECYCLE_AR_EMAIL_ACTIONS is now rendered with its default (VERIFY_EMAIL,UPDATE_PASSWORD), and the GroupMembership controller has a label and the verb patch:"; grep '^[<>]' "$W/diff.txt" | sed 's/^/        /'
   else fail "the upgrade changed more than the version, the image and the known difference ($UNEXPLAINED line(s) unexplained)"; head -30 "$W/diff.txt" | redact; fi
   expect "$(kubectl get crd accountinvitations.identity.krateo.io -o name 2>/dev/null)" "customresourcedefinition.apiextensions.k8s.io/accountinvitations.identity.krateo.io" "the AccountInvitation CRD is the one new thing"
   expect "$(kubectl -n "$NS" get namespacedvalidatingpolicies,namespacedmutatingpolicies -o name 2>/dev/null | grep -c account-invitation)" 0 "no invitation policy exists"
@@ -1751,7 +1756,7 @@ uid_start() {
   fi
   ctrl_scale 1 || { fail "$l: the controller would not start"; return 1; }
 }
-uid_mismatch_text() { printf 'the username "%s" now belongs to another account; the person was not added to group %s and no mail is sent. Give the name back to the person'"'"'s account, or withdraw the invitation' "$1" "$ALLOWED"; }
+uid_mismatch_text() { printf 'the account found for the username "%s" is not the one this invitation is for; the person was not added to group %s and no mail is sent. Withdraw the invitation, or restore the person'"'"'s own account' "$1" "$ALLOWED"; }
 failure_rows() {
 # =====================================================================================================================
 step "9. name taken: an existing account is never adopted or touched; no finalizer; the name is free to try again"
@@ -2427,7 +2432,7 @@ else
 fi
 
 # =====================================================================================================================
-step "14d. the name belongs to another account when the group is joined: nobody is added, no mail goes out, the invitation says so and looks again every minute"
+step "14d. the account found for the name is not the invitation's when the group is joined: nobody is added, no mail goes out, the invitation says so and looks again every minute"
 UB=e2e-uid-b UB2=e2e-uid-b2 UCN=e2e-uid-c UD=e2e-uid-d UD2=e2e-uid-d2 UX=e2e-uid-x
 stranger_make uid
 if uid_start "$UB" yes "row B"; then
@@ -3012,7 +3017,7 @@ VEOF
   WF="$ROOT/.github/workflows/e2e-accountinvitation-flow.yaml"
   if [ -f "$WF" ]; then
     expect "$(versions_equal "$ROOT/hack/e2e-accountinvitation-flow.sh" "$WF")" "" "the versions in the script's defaults are the workflow's env block (kog, oasgen, snowplow, authn, realm chart, upgrade-from)"
-    sed 's/KOG_VERSION: "0.29.0"/KOG_VERSION: "0.0.1"/' "$WF" > "$d/wf-changed.yaml"
+    sed 's/KOG_VERSION: "0.32.0"/KOG_VERSION: "0.0.1"/' "$WF" > "$d/wf-changed.yaml"
     expect "$(versions_equal "$ROOT/hack/e2e-accountinvitation-flow.sh" "$d/wf-changed.yaml" | cut -c1-12)" "KOG_VERSION " "control: a changed version in the workflow is found"
   else
     skip "versions equal to the workflow's" "no workflow file in this tree"
@@ -3070,6 +3075,10 @@ VEOF
   expect "$(split_known_diff "$d/removed.diff")" "0 2" "control: the same lines REMOVED are not the known difference"
   printf '> value: VERIFY_EMAIL,UPDATE_PASSWORD\n' > "$d/half.diff"
   expect "$(split_known_diff "$d/half.diff")" "0 1" "control: half of the known difference is not accepted"
+  { cat "$d/known.diff"; printf "> identity.krateo.io/shared-membership: 'true'\n> - patch\n"; } > "$d/known4.diff"
+  expect "$(split_known_diff "$d/known4.diff")" "4 0" "the known difference with the GroupMembership controller's two lines is recognised (4 lines known, none unexplained)"
+  { cat "$d/known4.diff"; printf '> - patch\n'; } > "$d/patch2.diff"
+  expect "$(split_known_diff "$d/patch2.diff")" "4 1" "control: the verb patch added a second time is NOT explained"
   # manifest_content: a comment is not a change; a changed value and a "#" line inside a value are
   printf 'kind: A\nmetadata: {labels: {helm.sh/chart: x-1, app: a}}\nspec: {n: 1}\ndata:\n  s: |\n    # one\n    run\n' > "$d/m1"; { echo '# a comment (>= 0.29.0)'; sed 's/x-1/x-2/' "$d/m1"; } > "$d/m2"
   expect "$(diff <(manifest_content < "$d/m1") <(manifest_content < "$d/m2") | grep -c '^[<>]')" 0 "a comment and the chart's version label are not a change"
@@ -3096,7 +3105,7 @@ VEOF
     helm template il "$d/chart" -n krateo-system --set accessRequest.authn.usernameCheckCRDVerified=true -f "$d/upgrade_values.yaml" > "$d/tree-off.rendered" 2>"$d/h8.err" || fail "this tree's chart with the feature off does not render: $(tail -c 300 "$d/h8.err")"
     diff <(manifest_content < "$d/released.rendered") <(manifest_content < "$d/tree-off.rendered") > "$d/real.diff"
     read -r K U <<<"$(split_known_diff "$d/real.diff")"
-    expect "$K $U" "2 0" "released chart against this tree with the feature off: only the known difference from other merged work (known $K, unexplained $U)"
+    expect "$K $U" "4 0" "released chart against this tree with the feature off: only the known difference from other merged work (known $K, unexplained $U)"
     [ "$(grep -c 'account-invitation' "$d/tree-off.rendered")" = 0 ] && pass "this tree with the feature off renders no invitation object" || fail "this tree with the feature off renders invitation objects"
     # the groups service stays off, and with it on the same reading sees it (so the zero is not blind)
     [ "$(grep -c 'identity-lifecycle-groups\|IDENTITY_LIFECYCLE_GROUPS' "$d/tree-off.rendered")" = 0 ] && pass "the groups service is off: nothing of it is rendered" || fail "the groups service is rendered with its default values"
@@ -3127,7 +3136,7 @@ VEOF
       && grep -q "image: \"\\?$rr:$rt" "$d/rel2.rendered" && pass "the released chart renders the controller with its own image $rr:$rt" || fail "released render: $(tail -c 300 "$d/rel2.err")"
     diff <(manifest_content < "$d/rel2.rendered") <(manifest_content < "$d/off.rendered") > "$d/real2.diff"
     read -r K U <<<"$(split_known_diff "$d/real2.diff")"
-    expect "$K $U" "2 0" "the arm's real values: the released chart against this tree with the feature off differ in the known lines only (known $K, unexplained $U)"
+    expect "$K $U" "4 0" "the arm's real values: the released chart against this tree with the feature off differ in the known lines only (known $K, unexplained $U)"
   fi
   # the request the fixtures file, and the snapshot comparison (a stand-in kubectl and Keycloak reader)
   chk ar manifest gen_ar e2e-x x@e2e.example.com
@@ -3353,7 +3362,7 @@ PYEOF
   expect "$(ge_calc "$GEI" "{\"items\":[$(gem a id-a),$(gem b id-a)]}")" "2 1" "control: a membership with another account's id is counted as wrong"
   expect "$(ge_calc "$GEI" "{\"items\":[$(gem zz id-a)]}")" "0 0" "a membership of no invitation is not looked at (and zero looked at is not a pass: ge_check fails on it)"
   expect "$(ge_calc '{"items":[{"metadata":{"name":"a"},"status":{}}]}' "{\"items\":[$(gem a x)]}")" "1 1" "control: an invitation without a stored id cannot match any membership"
-  expect "$(ALLOWED=/tenants uid_mismatch_text e2e-x)" 'the username "e2e-x" now belongs to another account; the person was not added to group /tenants and no mail is sent. Give the name back to the person'"'"'s account, or withdraw the invitation' "the mismatch message is the contract's, character for character"
+  expect "$(ALLOWED=/tenants uid_mismatch_text e2e-x)" 'the account found for the username "e2e-x" is not the one this invitation is for; the person was not added to group /tenants and no mail is sent. Withdraw the invitation, or restore the person'"'"'s own account' "the mismatch message is the contract's, character for character"
   # gp_wait_attempt and gp_dropped (cases i to l) against stand-ins: the wait is until nextAttemptAt plus 60 s, an empty one is a failure, never a skip
   ( date() { echo 1700000000; }; sleep() { echo "SLEPT $1"; }; fail() { echo "FAILED"; }; ij() { echo "$GPNEXT"; }
     tstamp() { python3 -I -c 'import datetime,sys; print(datetime.datetime.fromtimestamp(int(sys.argv[1]), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))' "$1"; }

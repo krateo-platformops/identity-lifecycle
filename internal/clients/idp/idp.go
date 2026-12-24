@@ -48,6 +48,10 @@ type Gateway interface {
 	// identity provider (or does not exist there anymore).
 	IsDisabled(ctx context.Context, username string) (bool, error)
 
+	// AccountState answers IsDisabled and, for a disabled account when withSessions is set, the number of its open sessions, with one
+	// token and one read of the account. A session count that cannot be read is an error, never none.
+	AccountState(ctx context.Context, username string, withSessions bool) (State, error)
+
 	// Account looks the username up. No such account is Found false, not an error.
 	Account(ctx context.Context, username string) (Account, error)
 
@@ -86,10 +90,26 @@ func Pinned(gw Gateway, id string) Gateway {
 
 type pinner interface{ Pinned(id string) Gateway }
 
+// State is what one read of an account says.
+type State struct {
+	// Disabled: the account is disabled, or does not exist.
+	Disabled bool
+	// Sessions: how many sessions of the account are open; asked only for a disabled account, and only when the caller wants them.
+	Sessions int
+	// SessionsErr: the sessions were asked for and could not be read. The account itself was read: Disabled is true, Sessions is not known.
+	// An error of the read of the account is the error of AccountState, not this.
+	SessionsErr error
+}
+
 // A NopGateway is used when no identity-provider hook is configured: the
 // account is considered already disabled (session revocation is handled
 // out-of-band) and hooks are no-ops.
 type NopGateway struct{}
+
+// AccountState says disabled, with no session.
+func (NopGateway) AccountState(_ context.Context, _ string, _ bool) (State, error) {
+	return State{Disabled: true}, nil
+}
 
 // IsDisabled always returns true.
 func (NopGateway) IsDisabled(_ context.Context, _ string) (bool, error) { return true, nil }

@@ -1,0 +1,125 @@
+{{- $ul := .Values.userLifecycle | default dict }}
+{{- if ($ul.admissionPolicy | default dict).enabled }}
+{{- $mark := $ul.accessMark | default dict }}
+{{- $admin := $mark.administrators | default dict }}
+{{- $sa := printf "system:serviceaccount:%s:%s" .Release.Namespace (include "identity-lifecycle.serviceAccountName" .) }}
+{{- /*
+  Native ValidatingAdmissionPolicies (admissionregistration.k8s.io/v1, Kubernetes 1.30 or later) for ending a person's access.
+  Every value that reaches an expression is a label or annotation name, a label value, a user or a group name, which the values schema
+  limits to characters that cannot end a string literal; they are quoted with toJson all the same.
+*/}}
+---
+# 1. The access mark of a namespace: written by the controller and the named administrators, nobody else. The controller may change the
+# mark label and the trigger annotation of an existing namespace, and nothing else of it.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ include "identity-lifecycle.name" . }}-access-mark
+  labels:
+    {{- include "identity-lifecycle.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        # The labels of a namespace can be written through its subresources as well.
+        resources: ["namespaces", "namespaces/status", "namespaces/finalize"]
+  variables:
+    - name: markLabel
+      expression: {{ ($mark.label | default "identity.krateo.io/access") | toJson | quote }}
+    - name: triggerAnnotation
+      expression: {{ ($mark.triggerAnnotation | default "identity.krateo.io/access-rechecked-at") | toJson | quote }}
+    - name: newLabels
+      expression: "has(object.metadata.labels) ? object.metadata.labels : {}"
+    - name: oldLabels
+      expression: "oldObject != null && has(oldObject.metadata.labels) ? oldObject.metadata.labels : {}"
+    - name: newAnnotations
+      expression: "has(object.metadata.annotations) ? object.metadata.annotations : {}"
+    - name: oldAnnotations
+      expression: "oldObject != null && has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}"
+    - name: markChanged
+      expression: >-
+        (variables.markLabel in variables.newLabels ? variables.newLabels[variables.markLabel] : "<none>") !=
+        (variables.markLabel in variables.oldLabels ? variables.oldLabels[variables.markLabel] : "<none>")
+    - name: isController
+      expression: {{ printf "request.userInfo.username == %s" ($sa | toJson) | toJson }}
+    - name: isAdministrator
+      expression: {{ printf "request.userInfo.username in %s || request.userInfo.groups.exists(g, g in %s)" (($admin.users | default list) | toJson) (($admin.groups | default list) | toJson) | toJson }}
+  validations:
+    - expression: "!variables.markChanged || variables.isController || variables.isAdministrator"
+      message: "the access mark of a namespace is written by the identity-lifecycle controller and the named administrators only"
+      reason: Forbidden
+    - expression: >-
+        !variables.isController || request.operation != 'CREATE'
+      message: "the identity-lifecycle controller does not create namespaces"
+      reason: Forbidden
+    - expression: >-
+        !variables.isController || variables.isAdministrator ||
+        (variables.newLabels.all(k, k == variables.markLabel || (k in variables.oldLabels && variables.oldLabels[k] == variables.newLabels[k])) &&
+         variables.oldLabels.all(k, k == variables.markLabel || k in variables.newLabels) &&
+         variables.newAnnotations.all(k, k == variables.triggerAnnotation || (k in variables.oldAnnotations && variables.oldAnnotations[k] == variables.newAnnotations[k])) &&
+         variables.oldAnnotations.all(k, k == variables.triggerAnnotation || k in variables.newAnnotations) &&
+         object.spec == oldObject.spec &&
+         (has(object.metadata.finalizers) ? object.metadata.finalizers : []) == (has(oldObject.metadata.finalizers) ? oldObject.metadata.finalizers : []) &&
+         (has(object.metadata.ownerReferences) ? object.metadata.ownerReferences : []) == (has(oldObject.metadata.ownerReferences) ? oldObject.metadata.ownerReferences : []))
+      message: "the identity-lifecycle controller may change the access mark label and the trigger annotation of a namespace, and nothing else"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "identity-lifecycle.name" . }}-access-mark
+  labels:
+    {{- include "identity-lifecycle.labels" . | nindent 4 }}
+spec:
+  policyName: {{ include "identity-lifecycle.name" . }}-access-mark
+  validationActions: ["Deny"]
+---
+# 2. Nobody deactivates themselves: the username of the request is neither the spec.username of the object nor one of the platform usernames
+# the status already holds for it. Provider and local people alike, kubectl included.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ include "identity-lifecycle.name" . }}-no-self-deactivation
+  labels:
+    {{- include "identity-lifecycle.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["identity.krateo.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["userlifecycles"]
+  variables:
+    - name: platformNames
+      expression: >-
+        oldObject != null && has(oldObject.status) && has(oldObject.status.platformUsernames) ? oldObject.status.platformUsernames : []
+    # The platform's form of spec.username, by the library's rule: lower case, only a-z 0-9 and "-", no leading "-", at most 63 characters.
+    # A guard that can only refuse; the controller never finds or deletes anything by this form.
+    - name: joinedName
+      expression: "object.spec.username.lowerAscii().findAll('[a-z0-9-]').join('')"
+    - name: trimmedName
+      expression: "variables.joinedName.find('[a-z0-9].*')"
+    - name: platformForm
+      expression: "size(variables.trimmedName) > 63 ? variables.trimmedName.substring(0, 63) : variables.trimmedName"
+  validations:
+    - expression: >-
+        object.spec.state != 'Deactivated' ||
+        (request.userInfo.username != object.spec.username && request.userInfo.username != variables.platformForm &&
+        !(request.userInfo.username in variables.platformNames))
+      message: "a person cannot deactivate themselves"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "identity-lifecycle.name" . }}-no-self-deactivation
+  labels:
+    {{- include "identity-lifecycle.labels" . | nindent 4 }}
+spec:
+  policyName: {{ include "identity-lifecycle.name" . }}-no-self-deactivation
+  validationActions: ["Deny"]
+{{- end }}

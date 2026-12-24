@@ -17,7 +17,7 @@ set:
   accessRequest:
     enabled: true
     keycloak: {url: "https://kc.example.com", realm: krateo, issuer: "https://kc.example.com/realms/krateo", clientId: il, clientSecretRef: {name: kc, key: secret}}
-    confirmation: {linkBaseUrl: "https://cmp.example.com/request-access/confirm"}
+    confirmation: {linkBaseUrl: "https://cmp.example.com/public/request-access-confirm"}
     smtp: {mailbox: noreply@example.com, host: smtp.example.com, clientId: app, token: {url: "https://idp.example.com/oauth2/token", scope: smtp.send}}
     authn: {usernameCheckCRDVerified: true}
 tests:
@@ -45,7 +45,7 @@ tests:
       accessRequest.authn.caBundle.configMap: platform-ca
     asserts:
       - failedTemplate:
-          errorPattern: "caBundle is set but accessRequest.authn.url is not https://"
+          errorPattern: "caBundle is set but accessRequest.authn.url does not start with https://"
 
   - it: renders no CA bundle by default
     asserts:
