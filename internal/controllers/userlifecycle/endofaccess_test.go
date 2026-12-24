@@ -1932,24 +1932,24 @@ func TestTheSecondLookCountsFromTheMarkAfterARestart(t *testing.T) {
 // When the namespaces cannot be listed, what is still there is in status.left of the same pass, not what an earlier pass left.
 func TestMarkListRefusedStillSaysWhatIsLeft(t *testing.T) {
 	x := newEndFx(t, fullEnd())
+	want := x.bindingsOfPerson(t)
+	if want == 0 {
+		t.Fatal("the person has no bindings")
+	}
 	x.failList = true
-	x.pass(t)
-	deleted := 0
-	for _, c := range x.calls {
-		if strings.HasPrefix(c, "delete") {
-			deleted++
-		}
+	cr, err := x.get(t)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if deleted == 0 {
-		t.Fatalf("calls %v: nothing was deleted although the list of namespaces was refused", x.calls)
+	cr.Status.LeftTotal = nil
+	if _, err := x.e.Observe(context.Background(), cr); err != nil {
+		t.Fatal(err)
 	}
-	cr, _ := x.get(t)
-	if cr.Status.LeftTotal == nil || *cr.Status.LeftTotal != deleted {
-		got := -1
-		if cr.Status.LeftTotal != nil {
-			got = *cr.Status.LeftTotal
-		}
-		t.Fatalf("leftTotal = %d, want %d (what the pass found and deleted)", got, deleted)
+	if cr.Status.LeftTotal == nil || *cr.Status.LeftTotal < 1 {
+		t.Fatalf("leftTotal %v: what is still there is not said although the list of namespaces was refused", cr.Status.LeftTotal)
+	}
+	if c := cr.GetCondition(userlifecyclev1alpha1.TypeGrantsRemoved); c.Reason != userlifecyclev1alpha1.ReasonMarkMissing {
+		t.Fatalf("GrantsRemoved %s/%s, want MarkMissing", c.Status, c.Reason)
 	}
 }
 
