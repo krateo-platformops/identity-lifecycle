@@ -340,6 +340,12 @@ func (e *external) setMarks(ctx context.Context, cr *userlifecyclev1alpha1.UserL
 			return 0, err
 		}
 	}
+	if slices.ContainsFunc(nss, func(ns corev1.Namespace) bool { return !e.isMarked(&ns) }) {
+		// The time of the first mark is on the object before it is set: after a restart the second look still counts from it.
+		if err := e.commitLastMark(ctx, cr); err != nil {
+			return 0, err
+		}
+	}
 	for i := range nss {
 		ns := &nss[i]
 		if e.isMarked(ns) {
@@ -607,8 +613,10 @@ func (e *external) observeEnd(ctx context.Context, cr *userlifecyclev1alpha1.Use
 	// Working then says there was a change, and the time is taken from now.
 	pending := false
 	last, ok := e.deletions.last(cr.UID)
-	if at := cr.Status.LastGrantDeletedAt; at != nil && at.Time.After(last) {
-		last, ok = at.Time, true // committed before the deletion: also after a restart
+	for _, at := range []*metav1.Time{cr.Status.LastGrantDeletedAt, cr.Status.LastMarkSetAt} {
+		if at != nil && at.Time.After(last) {
+			last, ok = at.Time, true // committed before the deletion or the mark: also after a restart
+		}
 	}
 	if ok {
 		pending = now.Sub(last) < e.secondLook()
@@ -671,7 +679,7 @@ func (e *external) reportNotRemoved(ctx context.Context, cr *userlifecyclev1alph
 
 // clearEnd takes away what only a Deactivated person has.
 func clearEnd(cr *userlifecyclev1alpha1.UserLifecycle) {
-	cr.Status.DeactivatedAt, cr.Status.AccessEndsBy, cr.Status.AccountDisabledSeenAt, cr.Status.LastGrantDeletedAt = nil, nil, nil, nil
+	cr.Status.DeactivatedAt, cr.Status.AccessEndsBy, cr.Status.AccountDisabledSeenAt, cr.Status.LastGrantDeletedAt, cr.Status.LastMarkSetAt = nil, nil, nil, nil, nil
 	cr.Status.GrantsRemovedObservedGeneration, cr.Status.Left, cr.Status.LeftTotal = 0, nil, nil
 	cr.Status.Conditions = slices.DeleteFunc(cr.Status.Conditions, func(c commonv1.Condition) bool {
 		return c.Type == userlifecyclev1alpha1.TypeGrantsRemoved
@@ -702,11 +710,20 @@ func refsTextNames(names []string) string {
 // object in hand: when the stored object is newer, or the write fails for any other reason, nothing is deleted in this pass. The object in
 // hand takes over the new resourceVersion, so that the runtime's own write after the pass does not conflict.
 func (e *external) commitLastDeletion(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle) error {
+	return e.commitChange(ctx, cr, "lastGrantDeletedAt", "deletion", func(at *metav1.Time) { cr.Status.LastGrantDeletedAt = at })
+}
+
+// commitLastMark is the same for the first mark of a pass: status.lastMarkSetAt, before the mark is set.
+func (e *external) commitLastMark(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle) error {
+	return e.commitChange(ctx, cr, "lastMarkSetAt", "mark", func(at *metav1.Time) { cr.Status.LastMarkSetAt = at })
+}
+
+func (e *external) commitChange(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, field, what string, keep func(*metav1.Time)) error {
 	at := metav1.NewTime(e.clock())
-	patch := map[string]any{"status": map[string]any{"lastGrantDeletedAt": at}}
+	patch := map[string]any{"status": map[string]any{field: at}}
 	if rv := cr.GetResourceVersion(); rv != "" {
 		// Only on the object as it was read: a status that was written since (a return to Active, the time of a disabling) is not
-		// overwritten, and nothing is deleted from a pass that started from an older state. The conflict ends the pass; the next one
+		// overwritten, and nothing is changed by a pass that started from an older state. The conflict ends the pass; the next one
 		// starts from the newer object.
 		patch["metadata"] = map[string]any{"resourceVersion": rv}
 	}
@@ -716,9 +733,9 @@ func (e *external) commitLastDeletion(ctx context.Context, cr *userlifecyclev1al
 	}
 	written := &userlifecyclev1alpha1.UserLifecycle{ObjectMeta: metav1.ObjectMeta{Name: cr.Name, Namespace: cr.Namespace}}
 	if err := e.kube.Status().Patch(ctx, written, client.RawPatch(types.MergePatchType, body)); err != nil {
-		return fmt.Errorf("cannot record the time of the deletion before it is sent, so nothing is deleted in this pass: %w", err)
+		return fmt.Errorf("cannot record the time of the %s before it is made, so nothing is changed in this pass: %w", what, err)
 	}
-	cr.Status.LastGrantDeletedAt = &at
+	keep(&at)
 	cr.SetResourceVersion(written.GetResourceVersion())
 	e.deletions.note(cr.UID, at.Time)
 	return nil

@@ -339,6 +339,11 @@ type UserLifecycleStatus struct {
 	// +optional
 	LastGrantDeletedAt *metav1.Time `json:"lastGrantDeletedAt,omitempty"`
 
+	// LastMarkSetAt is the time of the last access mark set on a namespace of this person. It is committed to the API server before the
+	// mark is set, so that the second look counts from it also after a restart; a crash in between only makes the wait longer.
+	// +optional
+	LastMarkSetAt *metav1.Time `json:"lastMarkSetAt,omitempty"`
+
 	// GrantsRemovedObservedGeneration: the generation of the object the GrantsRemoved condition and left were last computed for. A GrantsRemoved
 	// that is True counts for the object as it is only when this equals metadata.generation. Set only together with GrantsRemoved.
 	// +optional

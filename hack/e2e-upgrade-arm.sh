@@ -463,6 +463,7 @@ named "userlifecycles status.deactivatedAt" $UL_CRD '["properties","status","pro
 named "userlifecycles status.accountDisabledSeenAt" $UL_CRD '["properties","status","properties","accountDisabledSeenAt"]' '{"format":"date-time","type":"string"}'
 named "userlifecycles status.accessEndsBy" $UL_CRD '["properties","status","properties","accessEndsBy"]' '{"format":"date-time","type":"string"}'
 named "userlifecycles status.lastGrantDeletedAt" $UL_CRD '["properties","status","properties","lastGrantDeletedAt"]' '{"format":"date-time","type":"string"}'
+named "userlifecycles status.lastMarkSetAt" $UL_CRD '["properties","status","properties","lastMarkSetAt"]' '{"format":"date-time","type":"string"}'
 named "userlifecycles status.grantsRemovedObservedGeneration" $UL_CRD '["properties","status","properties","grantsRemovedObservedGeneration"]' '{"format":"int64","type":"integer"}'
 named "userlifecycles status.leftTotal" $UL_CRD '["properties","status","properties","leftTotal"]' '{"type":"integer"}'
 named "userlifecycles status.left" $UL_CRD '["properties","status","properties","left"]' '{"items":{"properties":{"apiVersion":{"type":"string"},"kind":{"type":"string"},"name":{"type":"string"},"namespace":{"type":"string"},"reason":{"enum":["Shared","NotDeleted"],"type":"string"}},"required":["apiVersion","kind","name","reason"],"type":"object"},"maxItems":20,"type":"array","x-kubernetes-list-type":"atomic"}'

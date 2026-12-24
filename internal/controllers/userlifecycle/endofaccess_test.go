@@ -14,6 +14,7 @@ import (
 
 	"github.com/krateo-platformops/audit"
 	plumbingevent "github.com/krateo-platformops/plumbing/kubeutil/event"
+	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
 	"github.com/krateo-platformops/provider-runtime/pkg/logging"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
@@ -1893,4 +1894,33 @@ func TestAPassFromAnOlderObjectDeletesNothing(t *testing.T) {
 	if x.hasBinding(t, "owned", "generated") {
 		t.Fatal("the next pass did not delete the binding")
 	}
+}
+
+// The time of a mark is on the object before the mark is set, so that after a restart (nothing remembered, no condition that says
+// Working) the second look still counts from it.
+func TestTheSecondLookCountsFromTheMarkAfterARestart(t *testing.T) {
+	x := newEndFx(t, fullEnd())
+	x.pass(t) // marks the namespaces of the person
+	cr, err := x.get(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cr.Status.LastMarkSetAt == nil || !cr.Status.LastMarkSetAt.Time.Equal(x.clk.Now()) {
+		t.Fatalf("lastMarkSetAt = %v, want the time of the mark", cr.Status.LastMarkSetAt)
+	}
+	if !x.marked(t, "owned") {
+		t.Fatal("the namespace is not marked")
+	}
+	// A restart: the memory of the controller is gone, and the object has no condition of an earlier pass.
+	cr.Status.Conditions = slices.DeleteFunc(cr.Status.Conditions, func(c commonv1.Condition) bool { return c.Type == userlifecyclev1alpha1.TypeGrantsRemoved })
+	if err := x.e.kube.Status().Update(context.Background(), cr); err != nil {
+		t.Fatal(err)
+	}
+	x.e.deletions = &deletionClock{}
+	x.clk.Advance(3 * time.Second)
+	x.pass(t)
+	x.wantCond(t, "False", "Working")
+	x.clk.Advance(11 * time.Second)
+	x.pass(t)
+	x.wantCond(t, "True", "NothingLeft")
 }
