@@ -1,6 +1,6 @@
 # Log
 
-## Next release
+## 0.26.0
 
 - New, off by default: `identity-lifecycle events`, a reader that writes the identity provider's own stored events (Keycloak's user
   events: sign-ins and their failures, sign-outs, credential, address and profile changes, reset requests, outside providers linked and unlinked, accounts created) as audit records with
