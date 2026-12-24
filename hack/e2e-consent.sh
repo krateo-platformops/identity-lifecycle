@@ -348,14 +348,14 @@ YAML
     cexpect "$(confmails "$E_REP")" "$N0" "by design no confirmation mail goes out for an address that has a request"
     STAYS=$([ -n "$REPEAT_UID" ] && [ "$(kubectl -n $NS get accessrequestsubmission "$SUBREP" -o jsonpath='{.metadata.uid}' 2>/dev/null)" = "$REPEAT_UID" ] && echo yes || echo no)
     MARK=$(ar "$R_REP" '{.metadata.annotations.access\.krateo\.io/repeat-notice-at}')
-    REFUSED=$(kubectl -n krateo-system logs deploy/identity-lifecycle-controller --since-time="$T_REP" 2>&1 | grep -c 'only spec.decision may change')
-    echo "      measured: 45 s after the second form the submission stays: $STAYS; the request's repeat-notice mark: '${MARK}'; refusals in the controller log since the form: $REFUSED"
+    REFUSED=$(kubectl -n krateo-system logs deploy/identity-lifecycle-controller --since-time="$T_REP" 2>&1 | grep 'cannot record the repeat notice' | grep -c 'only spec.decision may change')
+    echo "      measured: 45 s after the second form the submission stays: $STAYS; the request's repeat-notice mark: '${MARK}'; repeat notices refused in the controller log since the form: $REFUSED"
     if [ "$KNOWS" = 1 ] && [ "$HASREP" = 1 ]; then
       cexpect "$STAYS" no "$UPGRADE_FROM declares the fields: the repeated form is finished"
       [ -n "$MARK" ] && cpass "and the request carries the repeat-notice mark" || cfail "the request has no repeat-notice mark"
     elif [ "$HASREP" = 1 ]; then
       cexpect "$STAYS" yes "$UPGRADE_FROM does not declare the fields: the repeated form stays and is retried, as documented"
-      [ "$REFUSED" -ge 1 ] && cpass "and the reason is the rule: only spec.decision may change" || cfail "the form stays, but the controller log has no such refusal"
+      [ "$REFUSED" -ge 1 ] && cpass "and the reason is the rule: only spec.decision may change" || cfail "the form stays, but the controller log has no refused repeat notice"
     else
       cexpect "$STAYS" no "$UPGRADE_FROM has no repeat notice: the repeated form is dropped and the request is not touched"
     fi
