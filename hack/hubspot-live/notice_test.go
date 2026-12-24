@@ -786,7 +786,7 @@ func TestTheCopyPathProbeWaitsForALateContactInTheBackgroundAndPrintsWhenItCame(
 	finish := s.scenarioCopyPath(context.Background())
 	// meanwhile another scenario uses the same client
 	for i := 0; i < 20; i++ {
-		_, _ = s.gw.Subscribed(context.Background(), s.ctrlTok, "x@example.com", s.typeID)
+		_, _, _ = s.gw.Subscribed(context.Background(), s.ctrlTok, "x@example.com", s.typeID)
 		time.Sleep(10 * time.Millisecond)
 	}
 	finish()
