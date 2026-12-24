@@ -170,6 +170,10 @@ Required values fail the render when the controller is enabled without them.
 - name: IDENTITY_LIFECYCLE_AR_PRIOR_TRIAL_PLANS
   value: {{ required "accessRequest.priorTrial.plansName is required" .plansName | quote }}
 {{- end }}{{- end }}
+{{- if (.consent).enabled }}
+- name: IDENTITY_LIFECYCLE_AR_CONSENT_FILE
+  value: /etc/identity-lifecycle/consent/catalog.json
+{{- end }}
 {{- if (.crm).enabled }}
 - name: IDENTITY_LIFECYCLE_AR_CRM_ENABLED
   value: "true"
@@ -186,14 +190,31 @@ Required values fail the render when the controller is enabled without them.
 - name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_API_URL
   value: {{ $h.apiUrl | quote }}
 - name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_PROCESSING_CONSENT_TEXT
+{{- if (.consent).enabled }}
+  value: {{ $h.processingConsentText | quote }}
+{{- else }}
   value: {{ required "accessRequest.crm.hubspot.processingConsentText is required" $h.processingConsentText | quote }}
+{{- end }}
 - name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_NEWSLETTER_SUBSCRIPTION_TYPE_ID
   value: {{ $h.newsletterSubscriptionTypeId | quote }}
 - name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_NEWSLETTER_CONSENT_TEXT
   value: {{ $h.newsletterConsentText | quote }}
+{{- if $h.newsletterConsentVersionProperty }}
+- name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_NEWSLETTER_CONSENT_VERSION_PROPERTY
+  value: {{ $h.newsletterConsentVersionProperty | quote }}
+{{- end }}
 {{- if $h.formUsernameProperty }}
 - name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_FORM_USERNAME_PROPERTY
   value: {{ $h.formUsernameProperty | quote }}
+{{- end }}
+{{- $removal := default dict $h.contactRemoval }}
+{{- if ne (default "archive" $removal.afterRejection) "archive" }}
+- name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_CONTACT_REMOVAL_AFTER_REJECTION
+  value: {{ $removal.afterRejection | quote }}
+{{- end }}
+{{- if ne (default "archive" $removal.afterApproval) "archive" }}
+- name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_CONTACT_REMOVAL_AFTER_APPROVAL
+  value: {{ $removal.afterApproval | quote }}
 {{- end }}
 - name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_PAGE_URI
   value: {{ $h.pageUri | quote }}
@@ -324,4 +345,77 @@ defaulted to ("tenants") and stored in existing installs. The test is the one th
 {{- if not (regexMatch "^(/[^/]+)+$" $g) -}}
 {{- fail (printf "accessRequest.group must be the group's full path in the realm (for example /tenants or /parent/child). A bare name (here %q) is no longer accepted: releases up to 0.12.0 defaulted to the bare name \"tenants\" and stored it in existing installs. Before upgrading, set accessRequest.group to that group's full path (for the old default, usually /tenants: check the group's path in the realm)." $g) -}}
 {{- end -}}
+{{- end -}}
+
+{{/*
+Consent versions (accessRequest.consent): "true" when they are on, else nothing. Access requests
+off means nothing is rendered either way.
+*/}}
+{{- define "identity-lifecycle.consentActive" -}}
+{{- if and .Values.accessRequest.enabled (.Values.accessRequest.consent).enabled -}}true{{- end -}}
+{{- end -}}
+
+{{/*
+The consent catalog as the intake and the controller read it (JSON), after the checks the
+render makes: the current version is listed, names and languages are unique, a pin matches its
+text, a processing text's noticeUrl is a clean https address, every offered version has a text in defaultLanguage, and a newsletter version is offered
+only when something receives it. The Go side repeats the checks at start.
+*/}}
+{{- define "identity-lifecycle.consentCatalog" -}}
+{{- $ar := .Values.accessRequest -}}
+{{- $c := $ar.consent -}}
+{{- $dl := $c.defaultLanguage -}}
+{{- if not (has $c.processing.kind (list "notice" "consent")) -}}
+{{- fail "accessRequest.consent.processing.kind is required with accessRequest.consent.enabled: \"notice\" (the person confirms having read the text) or \"consent\" (the person gives a consent). It decides what the first tick means and is stored with every record" -}}
+{{- end -}}
+{{- range $purpose := list "processing" "newsletter" -}}
+{{- $p := index $c $purpose -}}
+{{- $names := dict -}}
+{{- range $v := $p.versions -}}
+{{- if hasKey $names $v.name -}}
+{{- fail (printf "accessRequest.consent.%s: version %q is listed twice" $purpose $v.name) -}}
+{{- end -}}
+{{- $_ := set $names $v.name (dict) -}}
+{{- $langs := dict -}}
+{{- range $t := $v.texts -}}
+{{- if hasKey $langs $t.language -}}
+{{- fail (printf "accessRequest.consent.%s: version %q has two texts in %q" $purpose $v.name $t.language) -}}
+{{- end -}}
+{{- $_ := set $langs $t.language true -}}
+{{- if regexMatch "^\\s|\\s$" $t.text -}}
+{{- fail (printf "accessRequest.consent.%s: the text %s/%s begins or ends with white space. In a YAML block use |- (no line break at the end); | adds one" $purpose $v.name $t.language) -}}
+{{- end -}}
+{{- if $t.noticeUrl -}}
+{{- if ne $purpose "processing" -}}
+{{- fail (printf "accessRequest.consent.%s: the text %s/%s has a noticeUrl, which is only for the processing texts" $purpose $v.name $t.language) -}}
+{{- end -}}
+{{- if or (gt (len $t.noticeUrl) 2048) (not (regexMatch "^https://[^/?#@\\\\:\\s\\p{Z}\\p{C}][^/?#@\\\\\\s\\p{Z}\\p{C}]*([/?#][^\\s\\p{Z}\\p{C}]*)?$" $t.noticeUrl)) -}}
+{{- fail (printf "accessRequest.consent.%s: the noticeUrl of the text %s/%s must be an absolute https address (at most 2048 characters) with a host, without a user name or password and without white space or control characters" $purpose $v.name $t.language) -}}
+{{- end -}}
+{{- end -}}
+{{- if and $t.sha256 (ne (sha256sum $t.text) $t.sha256) -}}
+{{- fail (printf "accessRequest.consent.%s: the text %s/%s no longer hashes to its sha256 pin (%s): an offered text is never edited, add a new version" $purpose $v.name $t.language (sha256sum $t.text)) -}}
+{{- end -}}
+{{- end -}}
+{{- $_ := set $names $v.name $langs -}}
+{{- end -}}
+{{- if and (eq $purpose "processing") (not $p.current) -}}
+{{- fail "accessRequest.consent.processing.current is required with accessRequest.consent.enabled: the version of the processing text offered now" -}}
+{{- end -}}
+{{- if $p.current -}}
+{{- if not (hasKey $names $p.current) -}}
+{{- fail (printf "accessRequest.consent.%s.current %q is not in accessRequest.consent.%s.versions" $purpose $p.current $purpose) -}}
+{{- end -}}
+{{- if not (hasKey (get $names $p.current) $dl) -}}
+{{- fail (printf "accessRequest.consent.%s: the offered version %q has no text in accessRequest.consent.defaultLanguage (%s)" $purpose $p.current $dl) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if $c.newsletter.current -}}
+{{- $h := ($ar.crm).hubspot | default dict -}}
+{{- if not (and ($ar.crm).enabled (eq (($ar.crm).provider | default "") "hubspot") $h.newsletterSubscriptionTypeId) -}}
+{{- fail "accessRequest.consent.newsletter.current is set, but nothing receives a newsletter consent: it needs accessRequest.crm.enabled with a provider that takes one (hubspot with newsletterSubscriptionTypeId). Leave newsletter.current empty to not offer it" -}}
+{{- end -}}
+{{- end -}}
+{{- dict "defaultLanguage" $dl "processing" $c.processing "newsletter" $c.newsletter | toJson -}}
 {{- end -}}

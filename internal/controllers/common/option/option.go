@@ -9,6 +9,7 @@ import (
 
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/mail"
+	"github.com/krateo-platformops/identity-lifecycle/internal/consent"
 
 	"github.com/krateo-platformops/audit"
 	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
@@ -183,6 +184,10 @@ type AccessRequestOptions struct {
 	// CRM is the CRM the requests are copied into; nil when the CRM copy is off (the default), and
 	// then no CRM write is ever sent and no status.crm is ever written.
 	CRM crm.Provider
+
+	// Consent is the catalog of consent texts (accessRequest.consent); nil when consent versions are
+	// off. The CRM copy takes the texts of a request's consent records from it.
+	Consent *consent.Catalog
 
 	// PriorTrial is nil when the prior-trial check is off (no trial-reaper).
 	PriorTrial *PriorTrialOptions

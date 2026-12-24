@@ -8,6 +8,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/naming"
 )
 
@@ -53,6 +54,10 @@ type Fields struct {
 	FirstName, LastName, Email, Company, Country, Phone, UseCase string
 	ConsentProcessing, ConsentNewsletter                         bool
 	HubSpotContactID                                             string
+	// ProcessingConsentVersion and NewsletterConsentVersion are the ids of the texts the person
+	// was shown, as the form sent them; Consent is the proof the service made of them (consent.go).
+	ProcessingConsentVersion, NewsletterConsentVersion string
+	Consent                                            *accessrequestv1alpha1.Consent
 }
 
 // Validate normalizes f (trimmed text, lowercase email, uppercase country)

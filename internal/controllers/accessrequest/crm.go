@@ -2,6 +2,7 @@ package accessrequest
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -11,6 +12,8 @@ import (
 	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
+	"github.com/krateo-platformops/identity-lifecycle/internal/consent"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 // The CRM copy. Krateo is the source of truth; the CRM (a crm.Provider, selected by
@@ -33,6 +36,9 @@ const copySettle = time.Minute
 
 const (
 	crmNone crmStep = iota
+	// crmLook is the question asked before the copy: does the CRM already hold a contact for the address? Its answer is stored
+	// before the copy is sent.
+	crmLook
 	crmCopy
 	crmOutcome
 )
@@ -51,6 +57,9 @@ func (e *external) crmNext(cr *accessrequestv1alpha1.AccessRequest) (crmStep, st
 		return crmNone, ""
 	}
 	if cr.Spec.Source == accessrequestv1alpha1.SourcePortal && st.CopiedAt == nil {
+		if st.ContactBeforeCopy == "" {
+			return crmLook, ""
+		}
 		return crmCopy, ""
 	}
 	var want string
@@ -96,6 +105,15 @@ func (e *external) syncCRM(ctx context.Context, cr *accessrequestv1alpha1.Access
 			break
 		}
 	}
+	if e.crmHeld != "" {
+		// A write is due and was not sent because the copy now belongs to the retention cleanup: say so, and never wait for it.
+		cr.SetConditions(commonv1.Condition{
+			Type: accessrequestv1alpha1.TypeCRMSynced, Status: metav1.ConditionFalse,
+			LastTransitionTime: metav1.Now(), Reason: accessrequestv1alpha1.ReasonCRMHandedOver,
+			Message: "no further write to the CRM copy: " + e.crmHeld + "; the retention cleanup removes what the CRM holds of it",
+		})
+		return
+	}
 	if cr.Status.CRM == nil {
 		return
 	}
@@ -120,6 +138,18 @@ func (e *external) syncCRM(ctx context.Context, cr *accessrequestv1alpha1.Access
 func (e *external) crmWrite(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest, step crmStep, access string, now time.Time) bool {
 	ctx, end := e.span(ctx, "accessrequest.crm")
 	defer end()
+	why, fresh := e.crmHandedOver(ctx, cr)
+	if why == "" && crmStepDone(step, access, fresh) {
+		// Not a failure, not counted, and not a hand-over: the next pass goes on from the newer object.
+		e.log.Info("The CRM write is not sent: the request already records it as done (this pass read an older object)", "write", step)
+		return false
+	}
+	if why != "" {
+		// Not a failure and not counted: the copy is no longer this pass's to write.
+		e.log.Info("The CRM write is not sent", "write", step, "reason", why)
+		e.crmHeld = why
+		return false
+	}
 
 	var (
 		w       crm.Write
@@ -129,10 +159,45 @@ func (e *external) crmWrite(ctx context.Context, cr *accessrequestv1alpha1.Acces
 		address string
 		what    string
 	)
+	var present bool
+	// A call that runs longer than the provider's longest is cancelled: the margin before the cleanup is built on it.
+	cctx, cancel := context.WithTimeout(ctx, e.crm.WriteTimeout())
+	defer cancel()
 	switch step {
+	case crmLook:
+		what = "contact look-up before the copy"
+		present, err = e.crm.ContactBeforeCopy(cctx, crmRequest(cr))
 	case crmCopy:
 		action, verb, address, what = auditActionCRMCopy, "post", e.crm.CopyAddress(), "request copy"
-		w, err = e.crm.CopyRequest(ctx, crmRequest(cr))
+		// The texts the person consented to are resolved FIRST: a request whose text is not in the catalog (or was edited) is held and
+		// must not count as "copy attempted", which a cleanup reads as "a contact may have been created".
+		var req crm.Request
+		if req, err = e.crmRequestWithTexts(cr); err != nil {
+			break
+		}
+		// A copy that cannot be formed (a text, a setting) is held HERE, before the time of the first attempt is stored: it is no
+		// attempt, and a cleanup that read the time as "a contact may have been created" could take a contact that somebody else
+		// creates later for ours.
+		if err = e.crm.CanCopy(req); err != nil {
+			break
+		}
+		// The time of the first attempt is stored BEFORE the form is sent and never replaced: a copy whose answer is lost may have created
+		// the contact without copiedAt being set, and a cleanup then judges "created by this request" against this time.
+		if cr.Status.CRM == nil || cr.Status.CRM.CopyAttemptedAt == nil {
+			if perr := e.persist(ctx, cr, func(st *accessrequestv1alpha1.AccessRequestStatus) {
+				if st.CRM == nil {
+					st.CRM = &accessrequestv1alpha1.CRMStatus{}
+				}
+				if st.CRM.CopyAttemptedAt == nil {
+					st.CRM.Provider = e.crm.Name()
+					st.CRM.CopyAttemptedAt = &metav1.Time{Time: now}
+				}
+			}); perr != nil {
+				e.log.Info("The time of the CRM copy attempt cannot be stored; the copy is not sent yet", "error", perr.Error())
+				return false
+			}
+		}
+		w, err = e.crm.CopyRequest(cctx, req)
 	case crmOutcome:
 		action, verb, address, what = auditActionCRMOutcome, "patch", e.crm.OutcomeAddress(), "outcome update"
 		o := crm.Outcome{Access: access}
@@ -140,11 +205,22 @@ func (e *external) crmWrite(ctx context.Context, cr *accessrequestv1alpha1.Acces
 			t := cr.Status.DecidedAt.Time
 			o.DecidedAt = &t
 		}
-		w, err = e.crm.RecordOutcome(ctx, crmRequest(cr), o)
+		if cr.Status.CRM != nil {
+			o.ContactBeforeCopy = cr.Status.CRM.ContactBeforeCopy
+		}
+		w, err = e.crm.RecordOutcome(cctx, crmRequest(cr), o)
 	default:
 		return false
 	}
-	e.emitCRM(ctx, cr, action, verb, address, idp.Write(w), err)
+	// A copy held because its consent text cannot be resolved never left: no write happened, so there is no write to record (the
+	// condition and the Warning say why, at every retry).
+	var cte *consentTextError
+	var cpe *crm.CopyError
+	asCopy := errors.As(err, &cpe)
+	held := errors.As(err, &cte) || asCopy
+	if step != crmLook && !held { // the look-up is a read: nothing was written, so there is no write to record
+		e.emitCRM(ctx, cr, action, verb, address, idp.Write(w), err)
+	}
 
 	provider := e.crm.Name()
 	mutate := func(st *accessrequestv1alpha1.AccessRequestStatus) {
@@ -156,6 +232,17 @@ func (e *external) crmWrite(ctx context.Context, cr *accessrequestv1alpha1.Acces
 		if err != nil {
 			c.Failures++
 			c.NextAttemptAt = &metav1.Time{Time: now.Add(backoff(c.Failures))}
+			return
+		}
+		if step == crmLook {
+			// Written once: a copy that is repeated after an interruption keeps the first answer.
+			if c.ContactBeforeCopy == "" {
+				c.ContactBeforeCopy = accessrequestv1alpha1.CRMContactAbsent
+				if present {
+					c.ContactBeforeCopy = accessrequestv1alpha1.CRMContactPresent
+				}
+			}
+			c.Failures, c.NextAttemptAt = 0, nil
 			return
 		}
 		at := metav1.Time{Time: now}
@@ -170,6 +257,12 @@ func (e *external) crmWrite(ctx context.Context, cr *accessrequestv1alpha1.Acces
 	if err != nil {
 		mutate(&cr.Status)
 		msg := fmt.Sprintf("the CRM %s failed", what)
+		switch {
+		case errors.As(err, &cte):
+			msg = cte.Error()
+		case asCopy:
+			msg = cpe.Reason
+		}
 		if w.Status != 0 {
 			msg += fmt.Sprintf(" (status %d)", w.Status)
 		}
@@ -190,6 +283,56 @@ func (e *external) crmWrite(ctx context.Context, cr *accessrequestv1alpha1.Acces
 	return true
 }
 
+// crmHandedOver says why this pass may no longer write to the CRM copy of the request ("" when it may). The copy belongs to the retention
+// cleanup from the moment it can begin, and the reconciler stops EARLIER than that by a margin: twice the provider's longest write
+// (WriteTimeout, which the call is also cancelled at), so a write that was sent just before the margin has ended, and been recorded,
+// before the cleanup can begin. The cleanup is never started later for it: it begins at decidedAt + the window, the only time trigger
+// (a deletion by hand is the other, and runs in this controller's own Delete, which the runtime serialises with this pass for the
+// request). Past the margin, and once the cleanup has begun (read again from the apiserver just before the call), a write would touch a
+// contact that the cleanup archived or erased, or create one anew (the copy) that nothing removes.
+//
+// It also returns the request as the apiserver holds it just now (nil when the answer is a reason that was found before the read).
+func (e *external) crmHandedOver(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest) (string, *accessrequestv1alpha1.AccessRequest) {
+	if e.ret != nil && cr.Status.DecidedAt != nil && !e.now().Add(crmMargin(e.crm)).Before(cr.Status.DecidedAt.Add(e.ret.after)) {
+		return "the request is within " + crmMargin(e.crm).String() + " of the end of its retention window: its CRM copy belongs to the retention cleanup", nil
+	}
+	fresh := &accessrequestv1alpha1.AccessRequest{}
+	if err := e.reader.Get(ctx, client.ObjectKeyFromObject(cr), fresh); err != nil {
+		return "the request cannot be read again just before the CRM write: " + err.Error(), nil
+	}
+	if fresh.UID != cr.UID || !fresh.DeletionTimestamp.IsZero() {
+		return "the request is being deleted: its CRM copy belongs to the cleanup that runs with the deletion", nil
+	}
+	if st := fresh.Status.CRM; st != nil && (st.RetentionRequestID != "" || st.RetentionIntentAt != nil || st.RetentionDoneAt != nil ||
+		st.RetentionNextAttemptAt != nil || st.RetentionFailures > 0 || st.CleanupStartedBy != "") {
+		return "the retention cleanup of the CRM copy has begun", nil
+	}
+	return "", fresh
+}
+
+// crmStepDone reports whether the request as the apiserver holds it now already records the step as done: this pass was planned from an
+// older object (the cache had not yet seen the write of an earlier pass), and sending it again would send the form twice. A copy that was
+// attempted and not recorded (a lost answer) is not "done": it is repeated, as before.
+func crmStepDone(step crmStep, access string, fresh *accessrequestv1alpha1.AccessRequest) bool {
+	st := fresh.Status.CRM
+	if st == nil {
+		return false
+	}
+	switch step {
+	case crmLook:
+		return st.ContactBeforeCopy != "" || st.CopiedAt != nil
+	case crmCopy:
+		return st.CopiedAt != nil
+	case crmOutcome:
+		return st.Access == access
+	}
+	return false
+}
+
+// crmMargin is how long before the end of the retention window the reconciler stops writing to the copy: twice the provider's longest
+// write.
+func crmMargin(p crm.Provider) time.Duration { return 2 * p.WriteTimeout() }
+
 func backoff(failures int32) time.Duration {
 	d := crmBackoffBase
 	for i := int32(1); i < failures && d < crmBackoffMax; i++ {
@@ -201,13 +344,62 @@ func backoff(failures int32) time.Duration {
 	return d
 }
 
+// A consentTextError is a request whose recorded consent text cannot be shown to the CRM: its
+// version is gone from the catalog, or its text no longer has the recorded fingerprint. The copy is
+// not sent (never another text under the recorded version) and is retried; the message names the
+// versions only.
+type consentTextError struct{ msg string }
+
+func (e *consentTextError) Error() string { return e.msg }
+
+// crmRequestWithTexts is crmRequest with the consent texts the copy sends: those of the records
+// the request carries, verified against their fingerprints. A request without a record gets none
+// (the provider's own configured text applies).
+func (e *external) crmRequestWithTexts(cr *accessrequestv1alpha1.AccessRequest) (crm.Request, error) {
+	r := crmRequest(cr)
+	c := cr.Spec.Consent
+	if c == nil {
+		return r, nil
+	}
+	cat := e.opts.Consent
+	if cat == nil {
+		return r, &consentTextError{"the request records its consent texts, but the consent texts are not configured (accessRequest.consent): the CRM copy is held"}
+	}
+	var err error
+	if r.ProcessingConsentText, err = cat.Verify(consent.Processing, c.Processing.ConsentRecord); err != nil {
+		return r, &consentTextError{err.Error() + ": the CRM copy is held"}
+	}
+	if c.Newsletter != nil {
+		if r.NewsletterConsentText, err = cat.Verify(consent.Newsletter, *c.Newsletter); err != nil {
+			return r, &consentTextError{err.Error() + ": the CRM copy is held"}
+		}
+	}
+	return r, nil
+}
+
 // crmRequest is the request as the CRM provider is given it.
 func crmRequest(cr *accessrequestv1alpha1.AccessRequest) crm.Request {
 	s := cr.Spec
 	return crm.Request{
-		Email: s.Email, FirstName: s.FirstName, LastName: s.LastName, Company: s.Company,
+		NewsletterConsentVersion: newsletterVersion(s.Consent),
+		ProcessingKind:           processingKind(s.Consent),
+		Email:                    s.Email, FirstName: s.FirstName, LastName: s.LastName, Company: s.Company,
 		Country: s.Country, Phone: s.Phone, Username: s.Username, UseCase: s.UseCase,
 		ConsentProcessing: s.ConsentProcessing, ConsentNewsletter: s.ConsentNewsletter,
 		InboundContactID: s.HubSpotContactID,
 	}
+}
+
+func processingKind(c *accessrequestv1alpha1.Consent) string {
+	if c == nil {
+		return ""
+	}
+	return c.Processing.Kind
+}
+
+func newsletterVersion(c *accessrequestv1alpha1.Consent) string {
+	if c == nil || c.Newsletter == nil {
+		return ""
+	}
+	return c.Newsletter.Version
 }

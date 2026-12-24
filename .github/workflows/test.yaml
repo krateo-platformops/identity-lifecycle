@@ -49,6 +49,27 @@ jobs:
       - name: unit
         run: go test -race -count=1 ./...
 
+  generated:
+    # The deepcopy files and the CRDs are generated (make generate: controller-gen, the version pinned in go.mod,
+    # then the copy into the CRD chart). Run it as a person would and require the tree to be unchanged:
+    # a hand edit, or a type changed without regenerating, shows here. Untracked files count too.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: generated files equal a fresh generation
+        run: |
+          set -euo pipefail
+          make generate
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "::error::generated files differ from a fresh 'make generate' (the diff and the files are below)"
+            git status --porcelain
+            git --no-pager diff
+            exit 1
+          fi
+
   chart:
     runs-on: ubuntu-latest
     steps:
@@ -167,6 +188,7 @@ jobs:
               echo "::error::refused, but not for '$key': $json: $out"; exit 1
             fi
           }
+          refused noticeUrl  'accessRequest.consent.newsletter.versions=[{"name":"x","texts":[{"language":"en","text":"t","noticeUrl":"https://example.com/p"}]}]'
           refused notAKey    'resources={"notAKey":"x"}'
           refused notAKey    'resources={"limits":{"notAKey":"x"}}'
           refused notAKey    'resources={"requests":{"notAKey":"x"}}'

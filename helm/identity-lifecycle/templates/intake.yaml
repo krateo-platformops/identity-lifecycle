@@ -86,6 +86,10 @@ spec:
       {{- include "identity-lifecycle.intakeSelectorLabels" $ | nindent 6 }}
   template:
     metadata:
+      {{- if include "identity-lifecycle.consentActive" $ }}
+      annotations:
+        checksum/consent: {{ include "identity-lifecycle.consentCatalog" $ | sha256sum }}
+      {{- end }}
       labels:
         {{- include "identity-lifecycle.intakeSelectorLabels" $ | nindent 8 }}
         app.kubernetes.io/component: intake
@@ -167,6 +171,10 @@ spec:
             - name: IDENTITY_LIFECYCLE_INTAKE_HUBSPOT_V2_MAX_SKEW
               value: {{ $in.hubspotWebhook.v2MaxSkew | quote }}
             {{- end }}
+            {{- if include "identity-lifecycle.consentActive" $ }}
+            - name: IDENTITY_LIFECYCLE_INTAKE_CONSENT_FILE
+              value: /etc/identity-lifecycle/consent/catalog.json
+            {{- end }}
           ports:
             - name: http
               containerPort: 8090
@@ -182,14 +190,27 @@ spec:
               port: http
           resources:
             {{- toYaml $in.resources | nindent 12 }}
-          {{- if $in.hubspotWebhook.enabled }}
+          {{- if or $in.hubspotWebhook.enabled (include "identity-lifecycle.consentActive" $) }}
           volumeMounts:
+            {{- if $in.hubspotWebhook.enabled }}
             - name: hubspot-signing
               mountPath: /var/run/secrets/hubspot
               readOnly: true
+            {{- end }}
+            {{- if include "identity-lifecycle.consentActive" $ }}
+            - name: consent
+              mountPath: /etc/identity-lifecycle/consent
+              readOnly: true
+            {{- end }}
           {{- end }}
-      {{- if $in.hubspotWebhook.enabled }}
+      {{- if or $in.hubspotWebhook.enabled (include "identity-lifecycle.consentActive" $) }}
       volumes:
+        {{- if include "identity-lifecycle.consentActive" $ }}
+        - name: consent
+          configMap:
+            name: {{ include "identity-lifecycle.name" $ }}-consent
+        {{- end }}
+        {{- if $in.hubspotWebhook.enabled }}
         # The HubSpot app's client secret (the webhook's signing secret), read on each request
         # so a rotation needs no restart. Mounted, not passed in the environment.
         - name: hubspot-signing
@@ -198,6 +219,7 @@ spec:
             items:
               - key: {{ required "accessRequest.intake.hubspotWebhook.secretKey is required" $in.hubspotWebhook.secretKey | quote }}
                 path: signing-secret
+        {{- end }}
       {{- end }}
 ---
 apiVersion: v1

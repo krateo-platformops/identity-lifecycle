@@ -782,8 +782,9 @@ marks it `Onboarded`. A claim by anyone else, a legacy hold, or no answer leaves
 authn compares the issuer byte for byte with the one in the user's ID token, so
 `accessRequest.keycloak.issuer` must be the realm discovery document's `issuer` exactly (no
 trailing slash): a different value never reaches `Onboarded`. **On a rejection** nothing is written to Keycloak (phase
-`Rejected`). **Deleting** a request removes its finalizer and nothing else: the Keycloak user
-stays.
+`Rejected`). **Deleting** a request removes its finalizer: the Keycloak user stays. When the CRM copy is on and the request has a
+copy in the CRM, the finalizer comes off only after the CRM copy is cleaned up, with the same cleanup retention runs (see "The CRM
+copy goes with the request"); a request that was never copied, a CRM that is off and a copy already cleaned up are released at once.
 
 **CRM copy** (`accessRequest.crm`, optional, off by default) holds a copy of each request in a CRM; Krateo is the
 source of truth. `accessRequest.crm.enabled` turns it on and `accessRequest.crm.provider` names the CRM (`hubspot`, the
@@ -794,8 +795,13 @@ surfaced as `CRMSynced=False` (`status.crm.provider` names the provider).
 
 With the **HubSpot provider** (`accessRequest.crm.hubspot`), a portal request is submitted once to a HubSpot form (Forms API
 v3, with the legal consent); the contact's `krateo_demo_access` (`approved` once the user exists, `rejected`, `active` on
-the first sign-in) and `krateo_demo_decided_at` are set with a private-app token read from a Secret on use (never logged,
-recorded or written to a status).
+the first sign-in) and `krateo_demo_decided_at` are set with an access key read from a Secret on use (never logged,
+recorded or written to a status). The key is a HubSpot **service key** (Development, Keys, Service keys, with the scopes below): according to
+HubSpot's documentation legacy private apps can no longer be created since 26 October 2026, and an existing one is still supported, so a
+private app's token that is already in the Secret keeps working. Leave the key's **automatic rotation off**: the rotated key is a new one,
+and the one stored in the Secret would stop working. To rotate by hand choose **Rotate and expire later** (the old key lasts 7 days),
+then replace the Secret's value. The controller reads the mounted file on every call and the chart mounts the Secret as a directory
+(never `subPath`), so a replaced value is followed without a restart, once the kubelet has updated the mounted file (usually within a minute or two).
 
 HubSpot prerequisites (in the HubSpot account, before enabling the copy): the contact properties
 `krateo_demo_username`, `krateo_demo_use_case`, `krateo_demo_access` and `krateo_demo_decided_at`,
@@ -804,7 +810,7 @@ fields (`accessRequest.crm.hubspot.formGuid`; the username is written to the con
 `krateo_demo_username`; a form that REQUIRES a username, mapped to a contact property, needs
 `accessRequest.crm.hubspot.formUsernameProperty` set to that property's internal name: the submission
 then carries `spec.username` in it, and the retention cleanup clears it from a contact it keeps; empty,
-the default, sends and clears nothing extra); and a private app with `crm.objects.contacts.read`,
+the default, sends and clears nothing extra); and a service key (or an existing private app) with `crm.objects.contacts.read`,
 `crm.objects.contacts.write` and the communication preferences read scope (see the retention below) (a portal request's contact is addressed by email,
 `PATCH /crm/v3/objects/contacts/{email}?idProperty=email`). The Forms host is
 `accessRequest.crm.hubspot.formsUrl`, required with the provider: the Forms API host of the HubSpot account's data region (the chart
@@ -939,6 +945,78 @@ just-installed CRD can take the controller's full resync period. It is counted a
 krateo-access-requests get resourcequota -o yaml` shows a `status.used` entry for every counted
 resource once it has.
 
+### Consent texts and their versions (`accessRequest.consent`)
+
+Off by default: with it off, nothing here exists and the form, the config route and the CRM copy are as before.
+
+A consent can later be shown to have been given **to a given text** only if the request records which text. With
+`accessRequest.consent.enabled`, the texts live in one place, the values, and a request records, unchangeably, the
+**version id** of the text the requester was shown, the **SHA-256** of that text and the **time** the intake accepted
+the form, for each of the two ticks (the text shown and confirmed before the request is processed; the newsletter).
+
+- **What the first tick means (`processing.kind`).** Required, no default, when the feature is on: `notice` (the person confirms
+  having read the text) or `consent` (the person gives a consent). The kind is stored with the record, so it stays clear later what the
+  tick meant. The field `consentProcessing` keeps its name; its meaning follows the kind. The newsletter tick is always a consent.
+  The kind is not in the config answer. With the CRM copy on, a request of kind `notice` is copied WITHOUT ever saying that the person
+  consented to the processing: no copy of it carries `consentToProcess: true`, and the notice text is never sent as a consent text.
+  How the copy says "the text was read" is one function of the HubSpot provider. A notice that cannot be copied (no notice text, or no
+  `newsletterSubscriptionTypeId` for the legal basis to hang on) is held: nothing is sent, and the request's CRM condition names the
+  missing setting; the request itself is not blocked.
+- **The sentence at the tick.** The text from `/config` is the sentence shown AT the tick, so that what is ticked is what is stored. A
+  form built by somebody else shows exactly that sentence at the tick (no addresses in it: the form has its own link to the notice).
+
+- **Versions.** A version has a name (`2026-12`: the month it is published, `2026-12.1` for a second one in the same month) and one
+  text per language. The id of one text is `<name>/<language>`, for example `2026-12/it`. A new text is a new version, for every
+  language. Only the purpose's `current` version is **offered**; every older one stays listed, because a request or a CRM
+  copy made under it refers to it. A text that is offered is never edited: add a new version. Pin it with `sha256` and the render
+  fails if the text stops hashing to it. Until the first real request a text may still be corrected under the same name; after that
+  every change is a new version. The chart cannot know whether a request or a CRM contact still uses a version: keep it
+  as long as one may. A text is plain text; the service never interprets it (no HTML, no links), so the form shows its own link
+  to the privacy page. The text is never trimmed or normalised, in the config answer or before the fingerprint (an empty line is a
+  paragraph, a single line break a line break), and the render refuses one that begins or ends with white space. In a YAML block write
+  `|-` (no line break at the end); `|` adds one.
+- **The address of the privacy notice** (`noticeUrl`, optional, processing texts only) belongs to the text it is set on:
+  `accessRequest.consent.processing.versions[].texts[].noticeUrl`. It must be an absolute `https` address with a host, without user name or
+  password, without white space or control characters, at most 2048 characters; the render and the service both refuse anything else and name
+  the version and language. `/config` serves it as `noticeUrl` in `processing.texts[]` only where it is set, and the record keeps it as
+  `spec.consent.processing.noticeUrl`, written by the service from the catalog entry of the version named (the form sends nothing of it; a
+  field of that name is an unknown key). It is not part of the fingerprint, which covers the text alone: a changed address is a new version,
+  like a changed text. The record proves the address, not what was published there. It is not copied to the CRM.
+- **Languages.** Every offered version has a text in `defaultLanguage` (the render refuses otherwise). The form shows the person's language
+  when the version has it, else `defaultLanguage`, and sends back the id of the text it **really** showed.
+- **The form** reads the offered texts from `GET /request-access/api/v1/config` (key `consent`: `defaultLanguage`, and per purpose
+  `current` and `texts` of the current version; the `newsletter` key is absent when it is not offered) and sends
+  `processingConsentVersion` with the request, and `newsletterConsentVersion` when `consentNewsletter` is true. The HubSpot webhook takes the
+  same two ids as the keys `consent_processing_version` and `consent_newsletter_version`.
+- **Refusals** are `409` with `{"error": <a sentence>, "code": ..., "fields": [...]}` and nothing is filed:
+  `"code":"ConsentTextChanged"` (`"error":"the consent text has changed, please read it again"`) when a version is missing, unknown or not
+  the one offered now, with `fields` naming every one that does not fit (`processingConsentVersion`, `newsletterConsentVersion`), and
+  `"code":"ConsentNotOffered"` (`"error":"this consent is not offered"`, `fields: ["consentNewsletter"]`) when `consentNewsletter` is true but
+  the newsletter is not offered. An invalid entry is answered first, with today's `400` and no `code`; then ConsentTextChanged, then
+  ConsentNotOffered; never two codes. A form that names a version
+  while the feature is off is refused like any unknown key (`400`). Only on the HubSpot webhook, a newsletter consent that is not offered
+  is recorded as `consentNewsletter: false` (nobody can read a refusal there) and the intake logs "newsletter consent not offered here".
+- **The newsletter** is offered only when `newsletter.current` is set **and** something receives it: `crm.enabled` and, for hubspot, a
+  `newsletterSubscriptionTypeId`. The render refuses a current newsletter version that nothing receives. The service decides, not the form.
+- **What is stored:** `spec.consent.processing` and `spec.consent.newsletter` (`version`, `sha256`, `at`, and `kind` on the processing one) on the submission and, copied by
+  the controller, on the request. The submission is immutable, and the request's rule "only `spec.decision` may change" covers `consent`:
+  a decider cannot add, change or remove it. What this does **not** stop: a cluster administrator who edits the CRD or deletes and
+  recreates an object; the SHA-256 and the kept texts are what shows a later change of a text. The audit record "access request filed"
+  does not carry the version (the audit schema has no field for it).
+- **Requests that exist already** have no `spec.consent` (their two booleans are all there is); they stay decidable and are cleaned up as
+  before. A request filed after the feature is turned on from a submission that was filed before it has none either.
+- **Rollout.** Deploy the form that reads `consent` from the config route first, and turn the feature on second: an older form sends no
+  version and is refused. To go back, turn it off first and let the submissions in flight end (at most `confirmation.ttl`); a controller
+  that does not know the field (a release before this one) does not copy it into the requests it files, so a submission filed with a record
+  and filed by that controller would lose it. Keep the CRDs of this release while you do.
+- **The CRM copy** sends the text the request recorded (verified against its SHA-256; a text that is gone or no longer matches holds the copy,
+  with a Warning and `CRMSynced=False`, and never sends another text under the recorded version). `accessRequest.crm.hubspot.processingConsentText` and
+  `newsletterConsentText` keep working: they are the text of a request that recorded none (filed before). Both set, each applies to its own
+  requests, and the render no longer requires `processingConsentText` with the feature on (a request without a record and without the setting
+  is held, and the condition says so). With `crm.hubspot.newsletterConsentVersionProperty` the outcome update writes the id of the newsletter
+  text on the contact, which outlives the request: only with a newsletter consent, never cleared by a cleanup that keeps the contact (for any reason it is kept), and it goes with a contact that is archived or erased. The version of the processing consent and the address of the privacy notice are not sent to the CRM.
+- **The texts are not ours to word.** The example in `values.yaml` is a placeholder.
+
 ### One request per email address
 
 An email address has **one** request for as long as that request exists, whatever its phase.
@@ -1045,7 +1123,9 @@ kubectl -n $NS annotate accessrequest <name> access.krateo.io/resend="$(date +%s
 
 **Allowing a re-apply.** Because a rejected request stays, its address can't file another one.
 To let it re-apply, an administrator **deletes the rejected request**:
-`kubectl -n $NS delete accessrequest <name>`. Do this only once its record is no longer needed:
+`kubectl -n $NS delete accessrequest <name>`. With the CRM copy on, that deletion first cleans the CRM copy up by the request's decision
+(a rejected request follows `contactRemoval.afterRejection`: archived, erased or kept with our properties cleared), and the request stays,
+with `CRMSynced` False and reason `CRMCleanupPending`, until that is done. Do this only once its record is no longer needed:
 after the deletion, the rejection survives only where your apiserver audit log keeps the
 update that made it (and in HubSpot's `krateo_demo_access`, when the copy is on). A rejection
 writes nothing to Keycloak, so the controller has no audit record of it. The next submission from that address files a new `Pending` request.
@@ -1122,20 +1202,90 @@ the controller asks the provider to clean up the copy. HubSpot's cleanup:
 - the contact is found **at cleanup time** (`GET /crm/v3/objects/contacts/{email}?idProperty=email`, never from a stored id: a
   portal request stores none, the form creates the contact. A request that carries `spec.hubspotContactId`, an agentiko.eu
   one, is found by that id);
-- a contact **this request's own copy created** (source `portal`, the copy sent, and the contact's
-  `createdate` **not before** `status.crm.copiedAt`, a time the controller took before it sent the form) **and** that
-  is **not subscribed** to `newsletterSubscriptionTypeId` (Communication Preferences v3, by email) is **archived**:
-  `DELETE /crm/v3/objects/contacts/{id}`, HubSpot's normal archive (the recycle bin, restorable for 90 days), never the GDPR
-  purge;
-- **any other contact is never archived**: one that existed before the submission (an existing lead or customer whose address
-  the form merged into), one subscribed to the newsletter, one whose creation cannot be shown (no submitted form, an
+- what is done to a contact depends on the request's **settled decision**: `accessRequest.crm.hubspot.contactRemoval.afterRejection`
+  and `.afterApproval`, each `keep`, `archive` (the default of both) or `erase`. A request whose decision cannot be read clearly
+  keeps the contact (the code has one place that maps a decision to a setting, so a request that expires undecided can follow
+  `afterRejection` with one more case);
+- a contact **this request's own copy created** is one for which all of these hold: the request came from the portal and its copy
+  was sent; **HubSpot held no contact for the address just before the copy was sent** (the controller asks first, with
+  `GET /crm/v3/objects/contacts/{email}?idProperty=email`, and stores the answer in `status.crm.contactBeforeCopy`, `absent` or
+  `present`, BEFORE it submits the form; if that question fails the form is not sent yet and the step is retried on the usual
+  delay, the request itself is not blocked; this question is a read, so it has no audit record of its own; a copy that is repeated after an interruption keeps the first stored answer and never
+  overwrites it); and the contact's `createdate` is **not before** `status.crm.copiedAt`, a time the controller took before it sent
+  the form (that date rule alone compares HubSpot's clock with ours and is too weak for a permanent deletion, which is why the answer
+  stored before the copy is required too). A contact that is also **not subscribed** to `newsletterSubscriptionTypeId` is **archived**
+  with `archive` (`DELETE /crm/v3/objects/contacts/{id}`, HubSpot's normal archive: the recycle bin, restorable for 90 days, never
+  the GDPR purge), **erased permanently** with `erase`, or kept with `keep`. `erase` needs `contactBeforeCopy: absent`; `archive`
+  needs it not to be `present` (a copy sent by an earlier version has no stored answer, and the date rule alone applies as it did,
+  so installations that already have requests behave as before). The permanent delete is `POST /crm/v3/objects/contacts/gdpr-delete` with the contact's object id
+  (`{"objectId": "..."}`), always by id and never by email, because HubSpot's documentation says an address without a matching
+  contact is put on a block list. The client refuses a value that is not a numeric id before any request is sent. The two
+  settings differ as follows: **archive** can be restored in HubSpot for 90 days; **erase cannot be undone**, HubSpot may take
+  up to 30 days to complete it, and a person who was erased can come back through the form as a new contact without history.
+  Which contacts are removed is decided by the rules of the bullets before and after this one, so the safety rules hold under
+  every setting: a contact that existed before (or whose earlier existence cannot be excluded), whose creation cannot be shown, or that is
+  subscribed is never archived and never erased. A contact that sat in the recycle bin before the copy cannot be found by its address, so the
+  question before the copy says `absent` for it: what HubSpot does then (a new contact, or the old one restored) is measured by
+  `hack/hubspot-live` in a row of its own; if the old one comes back, its `createdate` is old and the date rule keeps it. A contact archived earlier (the setting was changed later) is not touched again: the cleanup of a request
+  already done is not repeated, and a restored contact stays as it is. The private app needs the permission to delete contacts
+  permanently (`crm.objects.contacts.write`; whether the user behind the key also needs an account permission is not
+  documented). According to HubSpot's knowledge base (["Understand restorable and permanent contact deletions"](https://knowledge.hubspot.com/privacy-and-consent/understand-restorable-and-permanent-contact-deletions)
+  and ["Perform a permanent delete in HubSpot"](https://knowledge.hubspot.com/privacy-and-consent/how-do-i-perform-a-gdpr-delete-in-hubspot)):
+  a restorable delete moves a contact to the recycle bin for up to 90 days; a permanent delete cannot be restored and may take up
+  to 30 days to complete; a permanently deleted address is blocked from being added through the HubSpot UI or an import and can come
+  back only through a form submission, an email to a team inbox or an API request, as a new contact without the old history; and
+  a contact still in the recycle bin is made permanent by restoring it first in the UI. Whether the API's permanent delete accepts
+  the id of a contact in the recycle bin is not documented and is measured by `hack/hubspot-live`: if HubSpot refuses it, the
+  request is held with the warning and retried, never recorded as erased;
+- **any other contact is never archived or erased**: one that existed before the submission (an existing lead or customer whose address
+  the form merged into), one of a request whose settings say `keep`, one subscribed to the newsletter, one whose creation cannot be shown (no submitted form, an
   unreadable `createdate`). Its `krateo_demo_*` properties (`krateo_demo_access`, `_decided_at`, `_username`, `_use_case`),
   and `formUsernameProperty` when one is configured, are **cleared** in one write and the contact is kept. A clock skew that
   puts HubSpot's `createdate` before the controller's submission time therefore errs on the side of keeping the contact;
+- **the subscription question** (`GET /communication-preferences/2026-09/statuses/{email}?channel=EMAIL`, right
+  `communication_preferences.read`) is asked only when `newsletterSubscriptionTypeId` is not 0, and a contact is removed **only
+  after a clear answer**: the answer lists exactly that type with `NOT_SPECIFIED` or `UNSUBSCRIBED`. `SUBSCRIBED` keeps the
+  contact. Everything else is **unclear** and never means "not subscribed": a 404, a 403 or any other status, an unreadable
+  answer, an answer that is not `COMPLETE`, an empty list, the type missing from the list, a status the controller does not
+  know. Then the contact stays untouched, the request stays with `RetentionBlocked` / `CRMCleanupPending` and a Warning event
+  that says no clear answer came, and the cleanup is retried on the growing delay. The legal basis HubSpot names with the status
+  is not used for the decision. The older `communication-preferences/v3/status` endpoint is not used (HubSpot lists it as
+  legacy and replaced by the dated one; no fallback). With `newsletterSubscriptionTypeId: 0` no question is asked and a contact
+  our request created is removed: if the CRM account sends newsletters by other ways (an import, another form, a sales
+  action), a contact of ours that was subscribed through them is removed too, so set the type id when the account sends any;
+- every entry of the subscription type counts (an entry may exist per business unit): one `SUBSCRIBED` means subscribed whatever
+  the others say, otherwise one entry that is not clearly "no" is unclear, and an answer that reports errors (`numErrors` or a
+  non-empty `errors`) is unclear. **Open point, to be measured and not loosened before:** HubSpot's documentation does not say what
+  comes back for an address that has no status at all (entries with `NOT_SPECIFIED`, an empty list, or a 404). An empty list or a
+  404 is unclear here, so if that is the normal answer for a person who left the newsletter unticked, the cleanup would never remove
+  that person's contact. The first thing `hack/hubspot-live` shows after the known subscriber is exactly this: the HTTP code and the
+  list for a contact without any newsletter answer;
+- **an erase answered with 404 is not proof**: `erased` is recorded only after HubSpot's 204, or after a 404 when a new look by id
+  finds the contact neither live nor in the recycle bin. If it is still there (HubSpot may not erase one in the recycle bin), the
+  request stays with `RetentionBlocked` and a condition that says a person has to restore the contact in HubSpot, after which the next
+  attempt erases it;
 - no contact found: done, with nothing to remove, and the request is **not** blocked.
 
-The result is `status.crm.retentionResult` (`archived`, `cleared`, `notfound`) with `retentionDoneAt`, recorded **before**
-the deletion in its own audit record, `accessrequest.crm_cleanup` (body `crm contact archived after retention`,
+The texts of the cleanup's records, by how it was started. Retention's are the published ones, letter for letter; a deletion by hand (or a
+Reopen) has its own, which never say "retention". If retention started a cleanup and the deletion finishes it, the texts of the start count.
+
+| result | started by retention | started by the request's deletion |
+|---|---|---|
+| intent | `crm contact cleanup after retention started` | `crm contact cleanup at the request's deletion started` |
+| archived | `crm contact archived after retention` | `crm contact archived at the request's deletion` |
+| erased | `crm contact erased permanently after retention` | `crm contact erased permanently at the request's deletion` |
+| cleared | `crm contact properties cleared after retention` | `crm contact properties cleared at the request's deletion` |
+| not found | `crm contact not found at retention: nothing to remove` | `crm contact not found at the request's deletion: nothing to remove` |
+| not live, may be restorable | `crm contact not live at retention: it may still be restorable in the CRM's recycle bin, nothing was done` | `crm contact not live at the request's deletion: it may still be restorable in the CRM's recycle bin, nothing was done` |
+| failed attempt | `crm contact cleanup after retention failed` | `crm contact cleanup at the request's deletion failed` |
+| found gone when resumed | `crm contact not found when an interrupted cleanup was resumed: an earlier attempt may have removed it` | the same |
+
+The sweep and a deletion can meet on one request. The sweep starts no cleanup on a request that is being deleted, and after its own cleanup it does
+not delete a request that a decider has deleted meanwhile (it writes none of the deletion's records); the result of a cleanup is stored once, and
+the first one stored stands.
+
+The result is `status.crm.retentionResult` (`archived`, `erased`, `cleared`, `notfound`, or `removedearlier` when an interrupted cleanup finds the contact already gone) with `retentionDoneAt`, recorded **before**
+the deletion in its own audit record, `accessrequest.crm_cleanup` (body `crm contact archived after retention`, `crm contact erased permanently after retention`,
 `crm contact properties cleared after retention` or `crm contact not found at retention: nothing to remove`;
 the request by uid only, no email; every CRM record carries the provider in `krateo.audit.crm.provider` (audit v0.23.0; `hubspot`, the same token as `accessRequest.crm.provider`); it is confirmed like the other two, `status.crm.retentionRecordedAt`). If the
 CRM cannot be reached or refuses (a 5xx, a missing or rejected token, the subscription check failing), the request is **kept**
@@ -1143,8 +1293,40 @@ with `RetentionBlocked` reason `CRMCleanupPending`, a Warning event, and the cle
 (`status.crm.retentionFailures`, `retentionNextAttemptAt`): the request is never deleted first. Once the copy is cleaned up,
 the controller writes nothing more to the CRM for that request.
 
-The private-app token needs **`crm.objects.contacts.read`, `crm.objects.contacts.write`** (find, clear, archive) and the
-**communication preferences read** scope (`communication_preferences.read`, the newsletter subscription check). A
+**A request deleted by hand** (a decider's Delete or Reopen of a rejected request) never reaches the retention sweep, so its contact and the
+properties the controller wrote would stay in the CRM for good. The deletion therefore runs the SAME cleanup as retention (one function,
+`cleanCRM`), before the finalizer comes off: by the request's decision, with the same proof (`status.crm.contactBeforeCopy` and the date
+rule), the same stored contact id and the same audit records (`accessrequest.crm_cleanup`, intent and result) with their own fixed texts, chosen in one place by how the cleanup
+was started (`status.crm.cleanupStartedBy`, `retention` or `deletion`, set once, kept across failed attempts, cleared when the result is
+recorded; table below). A request that was never copied, a CRM that is off, and a cleanup already done and recorded are released at once. When the CRM
+does not answer, refuses (an action a person has to take is named in the condition), or the audit sink does not accept the record, the
+request stays: `RetentionBlocked` is not used, because retention is not what holds it; the condition `CRMSynced` is False with reason
+`CRMCleanupPending` and a message that starts "the request is being deleted and waits for its CRM copy to be cleaned up first", a Warning
+event is written, and the cleanup is retried on the same growing delay (`status.crm.retentionFailures`, `retentionNextAttemptAt`). An
+administrator who finds a deletion stuck looks at that condition, fixes what it names (HubSpot reachable, the token valid, the audit
+plane on, a contact restored from the recycle bin) and the next attempt finishes it. As a last resort, removing the finalizer by hand
+(`kubectl patch accessrequest <name> --type merge -p '{"metadata":{"finalizers":null}}'`) frees the request, and the contact then stays in the CRM,
+with the properties the controller wrote on it, until someone removes it there BY HAND, in the CRM. Before removing the finalizer, note the contact's
+id: `kubectl -n <ns> get accessrequest <name> -o jsonpath='{.status.crm.retentionContactId}'` (stored as soon as a cleanup attempt found the
+contact; if it is empty, search the CRM for the request's address, which the request's `spec.email` holds), and, for a permanent removal, remove it
+in the CRM by that id, never by address. Once the finalizer is gone the request, and with it the only link to the contact, is gone too. A decision that is Pending when the request is deleted (only a
+cluster administrator can do that) is not read as approved or rejected, so the contact is kept and only our properties are cleared.
+To know whether a copy whose answer was lost may have created the contact, the controller stores the time of the first attempt to send the
+copy (`status.crm.copyAttemptedAt`) BEFORE it sends the form, and never replaces it: a cleanup uses it, when it is set, as the time the date
+rule compares the contact's `createdate` with, instead of `copiedAt`.
+
+The private-app token needs **`crm.objects.contacts.read`, `crm.objects.contacts.write`** (`read` to look for the contact before the
+copy is sent and again at the cleanup; `write` to clear, archive and erase) and the
+**communication preferences read** scope (`communication_preferences.read`, the newsletter subscription check; according to HubSpot's migration guide the older v3 status endpoint needed the legacy `communication_preferences.read_write` scope, the dated one needs only this granular read scope). An
+interrupted cleanup (the audit intent was accepted, the result not yet stored) looks for the contact again before it does anything. The
+contact's HubSpot id is stored (`status.crm.retentionContactId`) as soon as it is found and before anything is changed, so a second
+attempt looks it up by that number and not by the address again (HubSpot's recycle bin cannot be searched by address, but a contact can
+be read by id with `archived=true`). A contact that is gone under its stored id is reported as `removedearlier` and the erase call is
+not repeated; a contact found in the recycle bin by its id is erased under the same rules (or left there when it must be kept). With
+`erase`, a contact that cannot be found by its address and has no stored id is reported as `notfoundrecoverable` (audit body: it may
+still be restorable in the recycle bin) and nothing is done: someone may have archived it by hand, and it can be restored for 90 days. What HubSpot answers to a
+second erase of the same id is not documented; a status other than 204 or 404 keeps the request and retries on backoff. The
+answers are measured by `hack/hubspot-live`. A
 CRM copy already made before this feature is cleaned up the same way, at its request's window.
 
 The token Secret can be declared with the External Secrets Operator instead of created by hand:
@@ -1611,7 +1793,7 @@ a failed de-provisioning step is what an auditor looks for. Records go out when
 | `accessrequest.decision` | an AccessRequest was approved or rejected (only with `accessRequest.retention.afterDecision`) | `update` | the request (`object_ref`, uid); actor the decider | `access request approved`, `access request rejected` |
 | `crm.request_copy` | a new request is copied into the CRM (only with `accessRequest.crm.enabled`) | `post` | `server.address` the CRM's forms host; `cause_ref` the request | `crm request copied`, `crm request copy failed` |
 | `crm.outcome_update` | the request's outcome (approved, rejected, active) is recorded on the CRM's copy | `patch` | `server.address` the CRM's API; `cause_ref` the request | `crm outcome updated`, `crm outcome update failed` |
-| `accessrequest.crm_cleanup` | the CRM copy of a request is cleaned up at its retention, recorded before the delete (only with `accessRequest.crm.enabled`) | `delete` (archived), `patch` (cleared), `get` (not found) | the request (`object_ref`, uid, no name); `server.address` the CRM's API | `crm contact archived after retention`, `crm contact properties cleared after retention`, `crm contact not found at retention: nothing to remove` (and `krateo.audit.crm.provider`) |
+| `accessrequest.crm_cleanup` | the CRM copy of a request is cleaned up at its retention, recorded before the delete (only with `accessRequest.crm.enabled`) | `delete` (archived), `patch` (cleared), `get` (not found) | the request (`object_ref`, uid, no name); `server.address` the CRM's API | `crm contact archived after retention`, `crm contact properties cleared after retention`, `crm contact not found at retention: nothing to remove` (and `krateo.audit.crm.provider`); a cleanup started by a request's deletion has its own texts, see the table in the CRM section |
 | `accessrequest.retention_delete` | the request's data is deleted after its retention, recorded before the delete | `delete` | the request (`object_ref`, uid) | `access request data deleted after retention` |
 
 - `ClientGrants` / `RevokeClientGrant` → `GET` / `DELETE /admin/realms/{realm}/users/{id}/consents[/{clientId}]`
