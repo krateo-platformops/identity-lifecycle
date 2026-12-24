@@ -426,7 +426,7 @@ is `everywhere`, and only for objects of the UserLifecycle's provider and realm.
 other id is somebody else's and is never deleted, also when its label or username say otherwise. Without a declared id,
 `status.userId` is only an observation: equal, it is the person's; another id is somebody else's, unless the object
 is linked to the person (found by the label, or its username is one of the person's names) and the id was not observed
-later than five minutes after the account was disabled (`status.userIdObservedAt`): that one is undecided, nothing is
+later than five minutes after the account was disabled (`status.userIdObservedAt`): that one is undecided and is not
 deleted, `GrantsRemoved` says `MembershipUndecided` and names the object, and it settles at the provider's next report.
 An object that is linked to the person and whose realm cannot be told is undecided too; objects of other people are never. An
 object that names no id is found by the label only. Not covered: `KeycloakUserGroupMembership` objects declared directly

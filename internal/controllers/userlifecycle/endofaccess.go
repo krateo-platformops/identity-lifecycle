@@ -587,14 +587,17 @@ func decide(s endState) verdict {
 	case len(s.unmarked) > 0:
 		return no(userlifecyclev1alpha1.ReasonMarkMissing, fmt.Sprintf(
 			"namespace(s) %s of the person are not marked: bindings that policies make would come back", refsTextNames(s.unmarked)))
-	case len(s.undecided) > 0:
-		return no(userlifecyclev1alpha1.ReasonMembershipUndecided, fmt.Sprintf(
-			"%d GroupMembership(s) hold an account id that is not this person's and may be old, so nothing is deleted yet and the search is repeated: %s", len(s.undecided), undecidedText(s.undecided)))
 	case len(s.came) > 0 && !s.window && (!s.markOn || !s.everyWhere):
 		// Deleting does not finish this by itself: with the settings as they are, whatever makes the bindings makes them again.
 		v := no(userlifecyclev1alpha1.ReasonLimited, fmt.Sprintf("%d grant(s) are there again after they were deleted: something makes them again, and the settings do not stop that (%s): %s",
 			len(s.came), limitedText(s), refsText(s.came)))
+		if n := len(s.undecided); n > 0 {
+			v.message += fmt.Sprintf("; %d more GroupMembership(s) are not decided yet", n)
+		}
 		return v // not limitedByConfig: the person has access, and the alert must see this line
+	case len(s.undecided) > 0:
+		return no(userlifecyclev1alpha1.ReasonMembershipUndecided, fmt.Sprintf(
+			"%d GroupMembership(s) hold an account id that is not this person's and may be old, so these are not deleted yet and the search is repeated: %s", len(s.undecided), undecidedText(s.undecided)))
 	case len(s.deletable) > 0:
 		return no(userlifecyclev1alpha1.ReasonWorking, fmt.Sprintf("%d grant(s) are still there and are being deleted: %s; the search is repeated at least %s after the last deletion",
 			len(s.deletable), refsText(s.deletable), s.look))

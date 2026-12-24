@@ -223,7 +223,7 @@ const (
 	ReasonLimited        commonv1.ConditionReason = "Limited"
 	ReasonNameNotMapped  commonv1.ConditionReason = "NameNotMapped"
 	// ReasonMembershipUndecided: a GroupMembership holds an observed account id that is not this person's and may be old
-	// (the account behind a name made again): it is neither deleted nor left, until the provider reports again.
+	// (the account behind a name made again): it is not deleted until the provider reports again.
 	ReasonMembershipUndecided commonv1.ConditionReason = "MembershipUndecided"
 )
 

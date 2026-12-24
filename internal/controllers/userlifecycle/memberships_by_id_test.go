@@ -38,6 +38,7 @@ type gm struct {
 	realm                           string
 	statusUserID                    string
 	observedAt                      *time.Time
+	terminating                     bool // its deletion is in progress (the test sets deletionTimestamp)
 }
 
 func (g gm) object() *unstructured.Unstructured {

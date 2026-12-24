@@ -368,6 +368,7 @@ type identityItem struct {
 	uid             string
 	resourceVersion string
 	created         time.Time
+	terminating     bool // its deletion is in progress: it is not deleted again
 }
 
 // grants is the observed set of resources still bound to the user.
@@ -507,6 +508,33 @@ func (e *external) warnStuck(cr *userlifecyclev1alpha1.UserLifecycle, g grants) 
 		crb := &g.clusterRoleBindings[i]
 		check("ClusterRoleBinding", "", crb.Name, string(crb.UID), crb.DeletionTimestamp)
 	}
+}
+
+// toDelete is how many of the grants are really about to be deleted in a pass: not the ones whose deletion is in progress, and not the
+// memberships that are not decided.
+func (g grants) toDelete() int {
+	n := len(g.identities) - len(g.waitingIdentities())
+	for i := range g.roleBindings {
+		if g.roleBindings[i].DeletionTimestamp == nil {
+			n++
+		}
+	}
+	for i := range g.clusterRoleBindings {
+		if g.clusterRoleBindings[i].DeletionTimestamp == nil {
+			n++
+		}
+	}
+	return n
+}
+
+func (g grants) waitingIdentities() []identityItem {
+	var out []identityItem
+	for _, it := range g.identities {
+		if it.terminating {
+			out = append(out, it)
+		}
+	}
+	return out
 }
 
 func (g grants) count() int {
@@ -951,7 +979,7 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 		return err
 	}
 	found, _ = e.splitShared(found, names.search) // a binding that names others too is left for an administrator
-	if found.count() > len(found.waiting()) {
+	if found.toDelete() > 0 {
 		// Something is about to be deleted: authn is asked again whose the names are, however recent its last answer is.
 		e.answers.forget(cr.UID)
 		if names = e.platformNames(withoutLimit(ctx), cr); names.changed {
@@ -964,7 +992,7 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 	}
 
 	// The time of the deletion is committed before the first one is sent: a pass that dies in between only makes the second look wait.
-	if e.endOn() && found.count() > len(found.waiting()) {
+	if e.endOn() && found.toDelete() > 0 {
 		if err := e.commitLastDeletion(ctx, cr); err != nil {
 			return err
 		}
@@ -1029,6 +1057,9 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 	}
 
 	for _, item := range found.identities {
+		if item.terminating {
+			continue // in progress: not deleted again
+		}
 		ri := e.dyn.Resource(item.gvr)
 		seen := metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: ptr.To(types.UID(item.uid)), ResourceVersion: ptr.To(item.resourceVersion)}}
 		var err error
@@ -1369,6 +1400,7 @@ func (e *external) listGrantsOf(ctx context.Context, cr *userlifecyclev1alpha1.U
 				uid:             string(list.Items[i].GetUID()),
 				resourceVersion: list.Items[i].GetResourceVersion(),
 				created:         list.Items[i].GetCreationTimestamp().Time,
+				terminating:     list.Items[i].GetDeletionTimestamp() != nil,
 			})
 		}
 	}
