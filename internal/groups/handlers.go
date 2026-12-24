@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 )
 
 type groupJSON struct {
@@ -710,6 +712,10 @@ func (s *Service) removePerson(c *call) (*plan, *Refusal) {
 			if err := s.Cluster.End(ctx, o); err != nil {
 				if ended > 0 || endUnknown(err) {
 					return 0, nil, partly(err)
+				}
+				if apierrors.IsConflict(err) {
+					// Another object of the name: somebody gave the membership again. It is not what was looked at.
+					return 0, nil, refuse(CodeMembership, "the membership was changed in the meantime; nothing was changed")
 				}
 				return 0, nil, err
 			}
