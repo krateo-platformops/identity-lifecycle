@@ -10,6 +10,7 @@ import (
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	userlifecyclev1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/userlifecycle/v1alpha1"
@@ -74,7 +75,7 @@ func TestManyRefusedDeletionsGiveABoundedMessage(t *testing.T) {
 	for i := 0; i < 50; i++ {
 		name := fmt.Sprintf("bulk-%02d", i)
 		rb := userBinding(name, at.Affected)
-		rb.UID = "uid-" + name
+		rb.UID = types.UID("uid-" + name)
 		x.bind(t, rb, "owned")
 		x.refuse[name] = true
 	}
