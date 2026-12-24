@@ -1,0 +1,32 @@
+# Consent texts for the form run: the normal case: one processing text and one newsletter text, each in English and Italian
+# The texts are EXAMPLES for a test, not consent wording.
+accessRequest:
+  consent:
+    enabled: true
+    defaultLanguage: en
+    processing:
+      kind: consent
+      current: "2026-12"
+      versions:
+        - name: "2026-12"
+          texts:
+            - language: en
+              text: |-
+                EXAMPLE: I have read the example notice and I agree to the processing of my example data.
+            - language: it
+              text: |-
+                ESEMPIO: Sì, ho letto l'esempio e acconsento al trattamento dei miei dati di prova, perché è così.
+    newsletter:
+      current: "2026-12"
+      versions:
+        - name: "2026-12"
+          texts:
+            - language: en
+              text: |-
+                EXAMPLE: send me the example newsletter.
+            - language: it
+              text: |-
+                ESEMPIO: Sì, inviatemi la newsletter d'esempio.
+  crm:
+    hubspot:
+      newsletterSubscriptionTypeId: 7

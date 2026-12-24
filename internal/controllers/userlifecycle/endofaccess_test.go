@@ -130,6 +130,7 @@ type endFx struct {
 	failFinal       bool            // the paged read before True fails (410)
 	finalReads      int             // how many such pages were read
 	failStatusPatch bool            // a status patch of the UserLifecycle is refused
+	beforeNSWrite   func()          // runs once, right before a Namespace is written
 	calls           []string        // "patch ns/<name>" and "delete <name>", in order
 }
 
@@ -151,6 +152,13 @@ func (x *endFx) funcs() *interceptor.Funcs {
 				}
 				if x.failPatch || (x.failName != "" && obj.GetName() == x.failName) {
 					return apierrors.NewForbidden(corev1.Resource("namespaces"), obj.GetName(), errors.New("refused: "+at.Identity))
+				}
+				if f := x.beforeNSWrite; f != nil {
+					x.beforeNSWrite = nil
+					f()
+				}
+				if err := sameUID(ctx, c, obj, p); err != nil {
+					return err
 				}
 				x.calls = append(x.calls, "patch ns/"+obj.GetName())
 			}

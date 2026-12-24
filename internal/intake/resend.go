@@ -9,6 +9,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
+	"github.com/krateo-platformops/identity-lifecycle/internal/consent"
 	"github.com/krateo-platformops/identity-lifecycle/internal/naming"
 )
 
@@ -35,6 +36,8 @@ type configBody struct {
 	// ResendEnabled is false when the resend route is retracted; ResendIntervalSeconds is then omitted.
 	ResendEnabled         bool  `json:"resendEnabled"`
 	ResendIntervalSeconds int64 `json:"resendIntervalSeconds,omitempty"`
+	// Consent is the consent texts offered now; absent when consent versions are off.
+	Consent *consent.View `json:"consent,omitempty"`
 }
 
 // config answers GET /request-access/api/v1/config: the settings the public
@@ -56,6 +59,9 @@ func (s *Server) config(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body := configBody{ConfirmationTTLSeconds: int64(s.cfg.ConfirmationTTL / time.Second), ResendEnabled: !s.cfg.ResendDisabled}
+	if s.cfg.Consent != nil {
+		body.Consent = s.cfg.Consent.View()
+	}
 	if body.ResendEnabled {
 		body.ResendIntervalSeconds = int64(s.cfg.ResendInterval / time.Second)
 	}

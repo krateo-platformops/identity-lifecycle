@@ -18,6 +18,11 @@ spec:
       {{- include "identity-lifecycle.selectorLabels" . | nindent 6 }}
   template:
     metadata:
+      {{- if include "identity-lifecycle.consentActive" . }}
+      annotations:
+        # A change of a text rolls the controller and the intake together: both hold the same catalog.
+        checksum/consent: {{ include "identity-lifecycle.consentCatalog" . | sha256sum }}
+      {{- end }}
       labels:
         {{- include "identity-lifecycle.selectorLabels" . | nindent 8 }}
     spec:
@@ -147,8 +152,18 @@ spec:
           {{- if .Values.accessRequest.enabled }}
           volumeMounts:
             {{- include "identity-lifecycle.accessRequestMounts" .Values.accessRequest | nindent 12 }}
+            {{- if include "identity-lifecycle.consentActive" . }}
+            - name: consent
+              mountPath: /etc/identity-lifecycle/consent
+              readOnly: true
+            {{- end }}
           {{- end }}
       {{- if .Values.accessRequest.enabled }}
       volumes:
         {{- include "identity-lifecycle.accessRequestVolumes" .Values.accessRequest | nindent 8 }}
+        {{- if include "identity-lifecycle.consentActive" . }}
+        - name: consent
+          configMap:
+            name: {{ include "identity-lifecycle.name" . }}-consent
+        {{- end }}
       {{- end }}

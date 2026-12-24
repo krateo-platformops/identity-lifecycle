@@ -7,7 +7,7 @@
 #
 # The controller is the image built from THIS tree, the chart and CRDs are this tree's, Kyverno stamps the decisions, the audit
 # plane is real (OTLP to a collector that writes a file). HubSpot is a STAND-IN (no real HubSpot): the Forms API submit, the CRM
-# contact find/update/archive and the communication-preferences status, one pod with the Keycloak and authn stand-ins, logging every
+# contact find/update/archive and the communication-preferences 2026-09 statuses (the legacy v3 path answers 404), one pod with the Keycloak and authn stand-ins, logging every
 # call. The chart's HubSpot URLs are https-only, so the controller's two HubSpot URLs are pointed at the stand-in after the install.
 #
 # Proves (PASS/FAIL lines), with retention on and HubSpot on:
@@ -23,6 +23,13 @@
 #   9. formUsernameProperty: the default leg sends NO username field; with accessRequest.crm.hubspot.formUsernameProperty=username the
 #      submission carries spec.username, a KEPT (subscribed) contact has username plus the four krateo_demo_* CLEARED in one write, an
 #      ARCHIVED one gets no clearing write, and the decision-time update still writes krateo_demo_username only
+#  11. contactRemoval afterRejection=erase, afterApproval=keep: before the form is sent HubSpot is asked whether the address is known and
+#      the answer is stored (status.crm.contactBeforeCopy); a REJECTED request's new contact is erased permanently (POST gdpr-delete by
+#      object id, never by address: the stand-in lists any address that would reach its block list, and the list must stay empty); a
+#      subscriber, a contact that existed before, one that existed before whose createdate looks new (clock ahead), and an APPROVED
+#      request's contact under keep are KEPT and CLEARED; the audit record says erased, the status says erased
+#  12. a REJECTED request deleted by hand: the deletion runs the same cleanup before the finalizer comes off (erased, by object id); the
+#      same address applying again is asked "absent" and is erased again by retention
 #  10. the render refuses the old accessRequest.hubspot key (naming accessRequest.crm.hubspot), accessRequest.crm.enabled without retention.afterDecision (naming both keys), renders the token's
 #      ExternalSecret when asked, and refuses it without storeRef.name and remoteKey; with the negative controls.
 set -uo pipefail
@@ -50,6 +57,11 @@ fail() { echo "FAIL  $*"; FAILS=$((FAILS+1)); }
 expect() { if [ "$1" = "$2" ]; then pass "$3"; else fail "$3 (got '$1', want '$2')"; fi; }
 has() { if grep -qF -- "$2" <<<"$1"; then pass "$3"; else fail "$3 (missing '$2' in: $1)"; fi; }
 step() { echo; echo "== $(date -u +%H:%M:%SZ) $* =="; }
+# Helm 4 applies server-side and refuses to take over a field that kubectl set (the controller's two HubSpot addresses, set by hand to the
+# stand-in): its upgrade then needs --force-conflicts, which Helm 3 does not have (and does not need: it merges client-side).
+HELM_FC=()
+helm upgrade --help 2>&1 | grep -q -- '--force-conflicts' && HELM_FC=(--force-conflicts)
+echo "helm: $(helm version --short) (upgrade flags added: ${HELM_FC[*]:-none})"
 waitFor() { local t=$1; shift; for _ in $(seq 1 "$t"); do "$@" >/dev/null 2>&1 && return 0; sleep 2; done; return 1; }
 diagnose() {
   echo "--- diagnostics"
@@ -57,6 +69,27 @@ diagnose() {
   kubectl -n "$KS" logs deploy/identity-lifecycle-controller --tail=80 2>&1 | tail -80
   kubectl -n "$KS" logs deploy/stub --tail=30 2>&1 | tail -30
   kubectl -n "$NS" get accessrequests -o yaml 2>&1 | head -150
+}
+
+# keep <tag>: with KEEP_DIR set, the collector's file and the controller's whole log are copied there (the controller is replaced
+# by a rollout in step 6b, so its log of the earlier steps must be taken before). Nothing is done without KEEP_DIR.
+keep() {
+  [ -n "${KEEP_DIR:-}" ] || return 0
+  mkdir -p "$KEEP_DIR"
+  kubectl -n "$KS" exec deploy/otel -c reader -- cat /data/logs.json > "$KEEP_DIR/collector-$1.json" 2>/dev/null
+  kubectl -n "$KS" logs deploy/identity-lifecycle-controller --timestamps > "$KEEP_DIR/controller-$1.log" 2>&1
+  kubectl -n "$KS" get pods -o wide > "$KEEP_DIR/pods-$1.txt" 2>&1
+  for v in $(compgen -v UID_); do printf '%s=%s\n' "$v" "${!v:-}"; done > "$KEEP_DIR/uids-$1.txt"
+}
+# dump_cleanup <uid>: every crm_cleanup record of the request, one line each: time, observed time, phase, outcome, request id, body,
+# and the resource attributes of the record's batch (the pod that sent it).
+dump_cleanup() {
+  kubectl -n "$KS" exec deploy/otel -c reader -- cat /data/logs.json 2>/dev/null | audit_lines \
+  | jq -c --arg n "$1" '.resourceLogs[]? | .resource.attributes as $res | .scopeLogs[]? | .logRecords[]?
+      | . as $r | ((.attributes // []) | map({(.key): (.value | to_entries[0].value)}) | add // {}) as $a
+      | select($a["krateo.audit.cause_ref.uid"] == $n and $a["krateo.action"] == "accessrequest.crm_cleanup")
+      | {t: .timeUnixNano, observed: .observedTimeUnixNano, phase: $a["krateo.audit.record_phase"], outcome: $a["krateo.audit.outcome"],
+         id: $a["krateo.audit.request_id"], body: (.body.stringValue // .body), res: $res}' 2>&1 | sort
 }
 
 ADMIN=(--as=e2e-admin --as-group=admins)
@@ -113,7 +146,13 @@ hs_lock = threading.Lock()
 hs_contacts = {}   # email -> {"id", "createdate" (ISO), "props", "subscribed" (set of type ids)}
 hs_calls = []
 hs_fail = set()    # emails whose every call answers 503
+hs_staterr = set() # emails whose subscription status answers an error other than "no entry"
+hs_unsub = set()   # emails that unsubscribed from the newsletter type (status UNSUBSCRIBED)
+hs_forbid = set()  # emails whose subscription write answers 403 (the token lacks communication_preferences.write)
+hs_subs = {}       # email -> type ids subscribed by the status API (a subscription needs no contact)
+hs_nocontact = set() # emails whose form submission is accepted (200) and makes no contact, as measured for a submission HubSpot accepts and drops
 hs_ids = itertools.count(1000)
+hs_blocked = []    # addresses a permanent delete by idProperty would have put on HubSpot's block list (must stay empty)
 
 def hs_iso(ms):
     return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(ms / 1000)) + ".%03dZ" % (ms % 1000)
@@ -131,13 +170,29 @@ def hs_handle(h):
     raw = h.body()
     with hs_lock:
         if p == "/__hs/state":
-            return h.send(200, {"contacts": {e: dict(c, subscribed=sorted(c["subscribed"])) for e, c in hs_contacts.items()}, "calls": hs_calls, "fail": sorted(hs_fail)})
+            return h.send(200, {"contacts": {e: dict(c, subscribed=sorted(c["subscribed"])) for e, c in hs_contacts.items()}, "calls": hs_calls, "fail": sorted(hs_fail), "blocked": hs_blocked})
         if p == "/__hs/seed":
             r = json.loads(raw)
             hs_contacts[r["email"]] = {"id": str(next(hs_ids)), "createdate": r["createdate"], "props": {}, "subscribed": set(r.get("subscribed", []))}
             return h.send(200, {})
         if p == "/__hs/remove":
             hs_contacts.pop(json.loads(raw)["email"], None)
+            return h.send(200, {})
+        if p == "/__hs/statuserr":
+            r = json.loads(raw)
+            (hs_staterr.add if r.get("on") else hs_staterr.discard)(r["email"])
+            return h.send(200, {})
+        if p == "/__hs/nocontact":
+            r = json.loads(raw)
+            (hs_nocontact.add if r.get("on") else hs_nocontact.discard)(r["email"])
+            return h.send(200, {})
+        if p == "/__hs/unsub":
+            r = json.loads(raw)
+            (hs_unsub.add if r.get("on") else hs_unsub.discard)(r["email"])
+            return h.send(200, {})
+        if p == "/__hs/forbid":
+            r = json.loads(raw)
+            (hs_forbid.add if r.get("on") else hs_forbid.discard)(r["email"])
             return h.send(200, {})
         if p == "/__hs/fail":
             r = json.loads(raw)
@@ -149,6 +204,13 @@ def hs_handle(h):
             email = f.get("email", "")
             if email in hs_fail:
                 return h.send(503)
+            # as HubSpot does (MEASURED): a consent part whose consentToProcess is not true is refused
+            lc = body.get("legalConsentOptions") or {}
+            if "consent" in lc and lc["consent"].get("consentToProcess") is not True:
+                return h.send(400, {"status": "error", "message": "The request is not valid; Missing consent to process submission"})
+            if email in hs_nocontact:
+                hs_calls.append({"t": now, "kind": "form", "email": email, "created": False, "fields": sorted(f), "username": f.get("username")})
+                return h.send(200, {"inlineMessage": "ok"})
             c = hs_contacts.get(email)
             created = c is None
             if created:
@@ -157,21 +219,67 @@ def hs_handle(h):
             for comm in body.get("legalConsentOptions", {}).get("consent", {}).get("communications", []):
                 if comm.get("value"):
                     c["subscribed"].add(comm["subscriptionTypeId"])
-            hs_calls.append({"t": now, "kind": "form", "email": email, "created": created, "fields": sorted(f), "username": f.get("username")})
+            hs_calls.append({"t": now, "kind": "form", "email": email, "created": created, "fields": sorted(f), "username": f.get("username"), "legal": body.get("legalConsentOptions")})
             return h.send(200, {"inlineMessage": "ok"})
         if p.startswith(("/crm/", "/communication-preferences/")):
             if h.headers.get("Authorization") != "Bearer " + HS_TOKEN:
                 return h.send(401)
-            if p.startswith("/communication-preferences/v3/status/email/"):
+            if p.startswith("/communication-preferences/v3/"):
+                # the legacy endpoint: answered 404 and logged, so that nobody falls back to it unnoticed
+                hs_calls.append({"t": now, "kind": "oldpath", "email": ""})
+                return h.send(404)
+            if p.startswith("/communication-preferences/2026-09/statuses/") and h.command == "POST":
                 email = unquote(p.rsplit("/", 1)[1])
+                sb = json.loads(raw or b"{}")
+                hs_calls.append({"t": now, "kind": "subscribe", "email": email, "state": sb.get("statusState"), "basis": sb.get("legalBasis"),
+                                 "explanation": sb.get("legalBasisExplanation"), "type": sb.get("subscriptionId"), "channel": sb.get("channel")})
+                if email in hs_forbid:
+                    return h.send(403, {"status": "error", "category": "MISSING_SCOPES", "message": "STUB-SERVER-WORDS-MUST-NOT-REACH-A-CONDITION"})
+                hs_subs.setdefault(email, set()).add(sb.get("subscriptionId"))
+                hs_unsub.discard(email)
+                return h.send(200, {"status": "COMPLETE", "results": []})
+            if p.startswith("/communication-preferences/2026-09/statuses/"):
+                email = unquote(p.rsplit("/", 1)[1])
+                if q.get("channel", [""])[0] != "EMAIL":
+                    return h.send(400)
                 if email in hs_fail:
                     return h.send(503)
                 c = hs_contacts.get(email)
                 hs_calls.append({"t": now, "kind": "subscribed", "email": email})
+                if email in hs_staterr:
+                    # an error that is NOT the "no entry" one: the controller must read it as no clear answer and remove nothing
+                    return h.send(200, {"status": "COMPLETE", "numErrors": 1, "results": [], "errors": [{"category": "VALIDATION_ERROR", "subCategory": "INVALID_SUBSCRIBER", "status": "error", "context": {"subscriberIdString": [email]}}]})
+                if email in hs_unsub:
+                    return h.send(200, {"status": "COMPLETE", "results": [{"subscriberIdString": email, "channel": "EMAIL", "subscriptionId": 7, "status": "UNSUBSCRIBED"}]})
+                if c is not None and hs_subs.get(email):
+                    c["subscribed"] |= hs_subs[email]
+                if c is None and hs_subs.get(email):
+                    return h.send(200, {"status": "COMPLETE", "results": [{"subscriberIdString": email, "channel": "EMAIL", "subscriptionId": t, "status": "SUBSCRIBED", "legalBasis": "CONSENT_WITH_NOTICE"} for t in sorted(hs_subs[email])]})
+                if c is None or not c["subscribed"]:
+                    # as measured on a real account: an address with no entry at all (an unknown address, or a contact nobody subscribed) answers 200,
+                    # COMPLETE, one error OBJECT_NOT_FOUND without a subCategory, and no entry
+                    return h.send(200, {"status": "COMPLETE", "numErrors": 1, "results": [], "errors": [{"category": "OBJECT_NOT_FOUND", "status": "error", "context": {"subscriberIdString": [email]}}]})
+                results = [{"subscriberIdString": email, "channel": "EMAIL", "subscriptionId": t, "status": "SUBSCRIBED", "legalBasis": "CONSENT_WITH_NOTICE"}
+                           for t in sorted(c["subscribed"])]
+                # a subscriber also has the other types listed: type 7 (the one the e2e configures) and type 8, a type nobody asks about
+                for t in (7, 8):
+                    if t not in c["subscribed"]:
+                        results.append({"subscriberIdString": email, "channel": "EMAIL", "subscriptionId": t, "status": "NOT_SPECIFIED"})
+                return h.send(200, {"status": "COMPLETE", "results": results})
+            if p == "/crm/v3/objects/contacts/gdpr-delete" and h.command == "POST":
+                body = json.loads(raw or b"{}")
+                if "idProperty" in body:
+                    hs_blocked.append(body.get("objectId", ""))
+                    hs_calls.append({"t": now, "kind": "erase-by-property", "email": body.get("objectId", "")})
+                    return h.send(204)
+                email, c = hs_find(body.get("objectId", ""), False)
+                if email in hs_fail:
+                    return h.send(503)
+                hs_calls.append({"t": now, "kind": "erase", "email": email or body.get("objectId", ""), "keys": sorted(body)})
                 if c is None:
                     return h.send(404)
-                return h.send(200, {"recipient": email, "subscriptionStatuses": [
-                    {"id": str(t), "status": "SUBSCRIBED"} for t in sorted(c["subscribed"])]})
+                del hs_contacts[email]
+                return h.send(204)
             key = unquote(p[len("/crm/v3/objects/contacts/"):])
             by_email = q.get("idProperty", [""])[0] == "email"
             email, c = hs_find(key, by_email)
@@ -395,7 +503,8 @@ accessRequest:
     hubspot:
       portalId: "1"
       formGuid: form-e2e
-      formsUrl: https://forms.example.com
+      formsUrl: https://hubspot-forms.invalid
+      apiUrl: https://hubspot-api.invalid
       processingConsentText: I agree
       newsletterSubscriptionTypeId: 7
       newsletterConsentText: Newsletter
@@ -452,6 +561,9 @@ audit_all() {
 }
 uid_rec_count() { # uid_rec_count <uid> <action>
   audit_all | jq --arg n "$1" --arg a "$2" '[.[] | select(.a["krateo.audit.cause_ref.uid"] == $n and .a["krateo.action"] == $a)] | length'
+}
+uid_rec_phase() { # uid_rec_phase <uid> <action> <phase>: the records of the action in the phase (intent or result)
+  audit_all | jq --arg n "$1" --arg a "$2" --arg p "$3" '[.[] | select(.a["krateo.audit.cause_ref.uid"] == $n and .a["krateo.action"] == $a and .a["krateo.audit.record_phase"] == $p)] | length'
 }
 uid_rec_ts() { # the earliest timestamp (ms) of the record
   audit_all | jq -r --arg n "$1" --arg a "$2" '[.[] | select(.a["krateo.audit.cause_ref.uid"] == $n and .a["krateo.action"] == $a) | .ts | tonumber / 1000000 | floor] | min // 0 | tostring'
@@ -518,6 +630,7 @@ for r in hs-new hs-sub hs-none hs-down hs-pend; do
 done
 expect "$(hs_state | jq --arg e "$(em hs-pre)" '[.calls[] | select(.email == $e and .kind == "form" and .created == false)] | length')" 1 "hs-pre: the form was submitted and merged into the existing contact (created: false)"
 expect "$(hs_state | jq --arg e "$(em hs-sub)" '.contacts[$e].subscribed | length')" 1 "hs-sub: the contact is subscribed to the newsletter"
+expect "$(hs_state | jq '[.calls[] | select(.kind == "oldpath")] | length')" 0 "nobody called the legacy communication-preferences v3 endpoint (the stand-in answers it 404)"
 expect "$(hs_state | jq --arg e "$(em hs-new)" '.contacts[$e].subscribed | length')" 0 "hs-new: the contact is not subscribed"
 for r in hs-new hs-sub hs-pre hs-none hs-down hs-pend; do
   waitFor 45 sh -c "[ -n \"\$(kubectl -n $NS get accessrequest $r -o jsonpath='{.status.crm.copiedAt}')\" ]" && pass "$r: status.crm.copiedAt is set" || fail "$r: no copiedAt"
@@ -647,12 +760,14 @@ NI=$(crm_count "$UID_DOWN" intent); NF=$(crm_count "$UID_DOWN" result failure); 
 expect "$(audit_all | jq --arg n "$UID_DOWN" '[.[] | select(.a["krateo.audit.cause_ref.uid"] == $n and .a["krateo.action"] == "accessrequest.crm_cleanup") | .a["krateo.audit.request_id"]] | group_by(.) | map(length) | unique | join(",")' -r)" 2 "hs-down: every cleanup request id has exactly one intent and one result (a new id for each attempt)"
 expect "$(audit_all | jq '[.[] | select(.a["krateo.action"] == "accessrequest.crm_cleanup")] | group_by(.a["krateo.audit.request_id"]) | map(select((map(.a["krateo.audit.record_phase"]) | sort) != ["intent","result"])) | length')" 0 "no cleanup intent is left without its result, and no result without its intent, in the whole trail"
 exists hs-pend && pass "hs-pend (Pending) survived the whole run" || fail "a pending request was deleted"
+if [ "$FAILS" -ne 0 ]; then echo "--- hs-down: its crm_cleanup records"; dump_cleanup "$UID_DOWN"; fi
+keep after-step-6
 
 step "6b. formUsernameProperty=username: the submission carries the username; a kept contact has it cleared, an archived one is archived"
 # The chart value is the only switch: upgrade the release with it set (the upgrade resets the plain-http HubSpot URLs).
-# The two URLs set by hand are removed first: helm applies server-side and refuses to take over a field kubectl set.
-kubectl -n "$KS" set env deploy/identity-lifecycle-controller IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_FORMS_URL- IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_API_URL- >/dev/null
-helm upgrade il "$W/identity-lifecycle" -n "$KS" -f "$W/il-values.yaml" --set accessRequest.crm.hubspot.formUsernameProperty=username --wait --timeout 5m > "$W/il-up.log" 2>&1 \
+# The upgrade takes the two addresses over from kubectl (HELM_FC), so that between the upgrade and the `set env` the chart's own addresses
+# (.invalid, reaching nothing) are in force, and never the default of the real HubSpot.
+helm upgrade il "${HELM_FC[@]}" "$W/identity-lifecycle" -n "$KS" -f "$W/il-values.yaml" --set accessRequest.crm.hubspot.formUsernameProperty=username --wait --timeout 5m > "$W/il-up.log" 2>&1 \
   && pass "helm upgrade with accessRequest.crm.hubspot.formUsernameProperty=username" || { fail "helm upgrade"; cat "$W/il-up.log"; diagnose; exit 1; }
 kubectl -n "$KS" set env deploy/identity-lifecycle-controller IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_FORMS_URL=http://stub.$KS.svc:8080 IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_API_URL=http://stub.$KS.svc:8080 >/dev/null
 kubectl -n "$KS" rollout status deploy/identity-lifecycle-controller --timeout=180s >/dev/null && pass "the controller talks to the HubSpot stand-in again" || { fail "controller rollout"; diagnose; exit 1; }
@@ -661,7 +776,13 @@ expect "$(kubectl -n "$KS" get deploy identity-lifecycle-controller -o json | jq
 #   hs-us-new  a contact our submission creates, not subscribed -> ARCHIVED (no clearing write)
 mkar hs-us-sub hsussub true
 mkar hs-us-new hsusnew
-for r in hs-us-sub hs-us-new; do
+#   hs-us-oe   a contact our submission creates, the status answers an error that is NOT "no entry" -> KEPT (no clear answer), blocked, then ARCHIVED once it answers cleanly
+mkar hs-us-oe hsusoe
+# hs-nc: a submission the CRM accepts and drops (no contact is made), never decided: the controller's look by the address, five minutes after
+# the copy, finds nothing and the condition CRMSynced says so (checked at the end of this step, which lasts longer than five minutes)
+hs_post nocontact "{\"email\":\"$(em hs-nc)\",\"on\":true}"
+mkar hs-nc hsnc
+for r in hs-us-sub hs-us-new hs-us-oe; do
   waitFor 60 phase_is "$r" Pending || fail "$r never reached Pending"
   waitFor 60 sh -c "[ \"\$(kubectl -n $KS exec deploy/stub -- wget -qO- http://127.0.0.1:8080/__hs/state | jq --arg e $(em $r) '[.calls[] | select(.email == \$e and .kind == \"form\")] | length')\" = 1 ]" \
     && pass "$r: its form submission reached the stand-in" || fail "$r: no form submission"
@@ -671,16 +792,42 @@ expect "$(hs_state | jq -r --arg e "$(em hs-us-sub)" '[.calls[] | select(.email 
 expect "$(hs_state | jq -r --arg e "$(em hs-us-new)" '[.calls[] | select(.email == $e and .kind == "form")][0].username')" hsusnew "hs-us-new: the form submission carries username=<spec.username>"
 expect "$(hs_state | jq -r --arg e "$(em hs-us-sub)" '.contacts[$e].props.username')" hsussub "hs-us-sub: the contact's username property holds the username"
 expect "$(hs_state | jq -c --arg e "$(em hs-us-sub)" '[.calls[] | select(.email == $e and .kind == "form")][0].fields')" '["company","country","email","firstname","krateo_demo_use_case","lastname","username"]' "hs-us-sub: the other fields are unchanged, plus username"
+# The decision-time update is written once the copy has settled (the controller's copySettle, 60 s after copiedAt), and the controller
+# writes nothing more to a copy during the last 80 s of the window (twice the HubSpot client's longest operation). The window of this
+# arm is 180 s from the decision, so deciding right after the copy would leave 100 s - 60 s = 40 s for the write, minus a poll (10 s)
+# and the queue behind the other requests (measured: the write came 79 s after the copy on a machine): too little on a slow runner.
+# So the decision is made once the copy has settled: the write then has the poll and the queue, and the window less the margin,
+# about 100 s, to come in. The wait is part of the arm's time and is not a pause for the sake of it: nothing else here waits for it.
+COPY_SETTLE_S=60
+for r in hs-us-sub hs-us-new hs-us-oe; do
+  CA=$(date -d "$(ar "$r" '{.status.crm.copiedAt}')" +%s 2>/dev/null || echo 0)
+  while [ "$(date +%s)" -lt $(( CA + COPY_SETTLE_S + 2 )) ]; do sleep 1; done
+done
 decide hs-us-sub Approved
 decide hs-us-new Approved
-for r in hs-us-sub hs-us-new; do waitFor 90 phase_is "$r" EmailQueued && pass "$r: user created, email queued" || { fail "$r: $(ar "$r" '{.status}')"; diagnose; }; done
-UID_USS=$(ar hs-us-sub '{.metadata.uid}'); UID_USN=$(ar hs-us-new '{.metadata.uid}')
-waitFor 60 sh -c "[ \"\$(kubectl -n $KS exec deploy/stub -- wget -qO- http://127.0.0.1:8080/__hs/state | jq --arg e $(em hs-us-sub) '[.calls[] | select(.email == \$e and .kind == \"patch\")] | length')\" -ge 1 ]" || fail "hs-us-sub: no decision-time update"
+hs_post statuserr "{\"email\":\"$(em hs-us-oe)\",\"on\":true}"
+decide hs-us-oe Approved
+for r in hs-us-sub hs-us-new hs-us-oe; do waitFor 90 phase_is "$r" EmailQueued && pass "$r: user created, email queued" || { fail "$r: $(ar "$r" '{.status}')"; diagnose; }; done
+UID_USS=$(ar hs-us-sub '{.metadata.uid}'); UID_USN=$(ar hs-us-new '{.metadata.uid}'); UID_USO=$(ar hs-us-oe '{.metadata.uid}')
+waitFor 60 sh -c "[ \"\$(kubectl -n $KS exec deploy/stub -- wget -qO- http://127.0.0.1:8080/__hs/state | jq --arg e $(em hs-us-sub) '[.calls[] | select(.email == \$e and .kind == \"patch\")] | length')\" -ge 1 ]" || { fail "hs-us-sub: no decision-time update"
+  echo "--- hs-us-sub at the moment of the failure ($(date -u +%FT%TZ)): status.crm, conditions, its lines in the controller's log"
+  ar hs-us-sub '{.status.crm}{"\n"}{.status.conditions}{"\n"}'
+  kubectl -n "$KS" logs deploy/identity-lifecycle-controller --since=10m --timestamps 2>&1 | grep -E 'hs-us-sub|CRM write|Reconciler error|onflict|leader' | tail -60 | cut -c1-400
+  kubectl -n "$KS" get lease -o wide 2>&1 | head -5; }
 # The decision-time write is unchanged: it writes krateo_demo_username, never the form's property.
 expect "$(hs_state | jq -c --arg e "$(em hs-us-sub)" '[.calls[] | select(.email == $e and .kind == "patch")][0].keys | (index("krateo_demo_username") != null) and (index("username") == null)')" true "hs-us-sub: the decision-time update writes krateo_demo_username, not username"
 for r in hs-us-sub hs-us-new; do
   waitFor $(( RET_S + 150 )) gone "$r" && pass "$r: deleted after the window" || { fail "$r still there: $(ar "$r" '{.status.crm} {.status.conditions}')"; diagnose; }
 done
+# hs-us-oe: the window is over, the status of its address answers an error that is not "no entry": nothing is removed, the request is held and says why
+waitFor $(( RET_S + 150 )) sh -c "[ \"\$(kubectl -n $NS get accessrequest hs-us-oe -o jsonpath='{.status.conditions[?(@.type==\"RetentionBlocked\")].reason}')\" = CRMCleanupPending ]" \
+  && pass "hs-us-oe: RetentionBlocked, reason CRMCleanupPending" || fail "hs-us-oe: reason '$(blocked hs-us-oe reason)'"
+exists hs-us-oe && pass "hs-us-oe: KEPT past the window" || fail "hs-us-oe was deleted although the status answer was not clear"
+case "$(blocked hs-us-oe message)" in *"no clear answer"*) pass "hs-us-oe: the condition says that the CRM gave no clear answer";; *) fail "hs-us-oe: message '$(blocked hs-us-oe message)'";; esac
+expect "$(( $(hs_n "$(em hs-us-oe)" archive) + $(hs_n "$(em hs-us-oe)" clear) ))" 0 "hs-us-oe: nothing was archived or cleared while the answer was not clear"
+hs_post statuserr "{\"email\":\"$(em hs-us-oe)\",\"on\":false}"
+waitFor 180 gone hs-us-oe && pass "hs-us-oe: once the answer is clear ('no entry'), it is archived and deleted" || { fail "hs-us-oe still there: $(ar hs-us-oe '{.status.crm} {.status.conditions}')"; diagnose; }
+expect "$(hs_n "$(em hs-us-oe)" archive)" 1 "hs-us-oe: its contact was ARCHIVED, once"
 hs_has "$(em hs-us-sub)" && pass "hs-us-sub: its contact is KEPT in HubSpot" || fail "hs-us-sub: its contact is gone"
 expect "$(hs_n "$(em hs-us-sub)" archive)" 0 "hs-us-sub (subscribed): NOT archived"
 expect "$(hs_n "$(em hs-us-sub)" clear)" 1 "hs-us-sub: one clearing update"
@@ -692,6 +839,292 @@ expect "$(hs_n "$(em hs-us-new)" clear)" 0 "hs-us-new: an archived contact gets 
 check_order hs-us-sub "$UID_USS" "$(em hs-us-sub)" clear "crm contact properties cleared after retention"
 check_order hs-us-new "$UID_USN" "$(em hs-us-new)" archive "crm contact archived after retention"
 expect "$(audit_all | jq '[.[] | select(.a["krateo.action"] == "accessrequest.crm_cleanup" and (.raw | test("username|krateo_demo_")))] | length')" 0 "no cleanup record names the form's username property or a CRM property (the affected user is the requester's own username, as in every record of the request)"
+
+# hs-nc: the look came five minutes after the copy (waits for it if this step was quicker)
+waitFor 330 sh -c "[ \"\$(kubectl -n $NS get accessrequest hs-nc -o jsonpath='{.status.conditions[?(@.type==\"CRMSynced\")].reason}')\" = ContactNotSeen ]" \
+  && pass "hs-nc: CRMSynced says ContactNotSeen" || { fail "hs-nc: condition '$(ar hs-nc '{.status.conditions[?(@.type=="CRMSynced")]}')'"; diagnose; }
+case "$(ar hs-nc '{.status.conditions[?(@.type=="CRMSynced")].message}')" in
+  "the CRM accepted the copy at "*"; no contact was found by the person's address "*" minutes later") pass "hs-nc: the message says that the CRM accepted the copy and that no contact was found";;
+  *) fail "hs-nc: message '$(ar hs-nc '{.status.conditions[?(@.type=="CRMSynced")].message}')'";; esac
+expect "$(ar hs-nc '{.status.crm.failures}')" "" "hs-nc: no failure counted"
+expect "$(hs_n "$(em hs-nc)" form)" 1 "hs-nc: no second submission was sent"
+expect "$(ar hs-nc '{.status.crm.contactSeenAt}')" "" "hs-nc: no contactSeenAt"
+kubectl -n "$NS" delete accessrequest hs-nc --wait=false >/dev/null
+waitFor 120 gone hs-nc && pass "hs-nc: deleted (nothing of it in the CRM to remove)" || { fail "hs-nc still there: $(ar hs-nc '{.status.crm} {.status.conditions}')"; diagnose; }
+
+keep after-step-6b   # the controller of 6b is replaced by the rollout of 6c: its log (one line per pass of every request) is taken first
+
+step "6c. contactRemoval afterRejection=erase, afterApproval=keep: rejected new contacts are erased by object id; an existing contact, a subscriber and an approved request's contact are kept"
+helm upgrade il "${HELM_FC[@]}" "$W/identity-lifecycle" -n "$KS" -f "$W/il-values.yaml" --set accessRequest.crm.hubspot.contactRemoval.afterRejection=erase --set accessRequest.crm.hubspot.contactRemoval.afterApproval=keep --wait --timeout 5m > "$W/il-up2.log" 2>&1 \
+  && pass "helm upgrade with accessRequest.crm.hubspot.contactRemoval afterRejection=erase, afterApproval=keep" || { fail "helm upgrade"; cat "$W/il-up2.log"; diagnose; exit 1; }
+kubectl -n "$KS" set env deploy/identity-lifecycle-controller IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_FORMS_URL=http://stub.$KS.svc:8080 IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_API_URL=http://stub.$KS.svc:8080 >/dev/null
+kubectl -n "$KS" rollout status deploy/identity-lifecycle-controller --timeout=180s >/dev/null && pass "the controller talks to the HubSpot stand-in again" || { fail "controller rollout"; diagnose; exit 1; }
+envval() { kubectl -n "$KS" get deploy identity-lifecycle-controller -o json | jq -r --arg n "$1" '[.spec.template.spec.containers[0].env[] | select(.name == $n) | .value] | join(",")'; }
+expect "$(envval IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_CONTACT_REMOVAL_AFTER_REJECTION)" erase "the chart rendered ..._CONTACT_REMOVAL_AFTER_REJECTION=erase"
+expect "$(envval IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_CONTACT_REMOVAL_AFTER_APPROVAL)" keep "the chart rendered ..._CONTACT_REMOVAL_AFTER_APPROVAL=keep"
+#   hs-er-new   REJECTED, a contact our submission creates, not subscribed         -> ERASED (by object id)
+#   hs-er-sub   REJECTED, a contact our submission creates, subscribed             -> KEPT, CLEARED, never erased
+#   hs-er-pre   REJECTED, a contact that existed before (seeded, an old date)      -> KEPT, CLEARED, never erased
+#   hs-er-ahead REJECTED, a contact that existed before whose createdate looks NEW (HubSpot's clock ahead of ours: seeded in 2099)
+#                                                                                  -> KEPT, CLEARED, never erased
+#   hs-er-none  REJECTED, a contact removed from HubSpot before the window         -> nothing erased (it may be in the recycle bin)
+#   hs-er-keep  APPROVED, a contact our submission creates, not subscribed         -> KEPT, CLEARED (afterApproval keep)
+hs_post seed "{\"email\":\"$(em hs-er-pre)\",\"createdate\":\"2020-01-01T00:00:00.000Z\"}"
+hs_post seed "{\"email\":\"$(em hs-er-ahead)\",\"createdate\":\"2099-01-01T00:00:00.000Z\"}"
+mkar hs-er-new hsernew
+mkar hs-er-sub hsersub true
+mkar hs-er-pre hserpre
+mkar hs-er-ahead hserahead
+mkar hs-er-none hsernone
+mkar hs-er-keep hserkeep
+ER_ALL="hs-er-new hs-er-sub hs-er-pre hs-er-ahead hs-er-none hs-er-keep"
+for r in $ER_ALL; do
+  waitFor 60 phase_is "$r" Pending || fail "$r never reached Pending"
+  waitFor 60 sh -c "[ \"\$(kubectl -n $KS exec deploy/stub -- wget -qO- http://127.0.0.1:8080/__hs/state | jq --arg e $(em $r) '[.calls[] | select(.email == \$e and .kind == \"form\")] | length')\" = 1 ]" \
+    && pass "$r: its form submission reached the stand-in" || fail "$r: no form submission"
+  waitFor 45 sh -c "[ -n \"\$(kubectl -n $NS get accessrequest $r -o jsonpath='{.status.crm.copiedAt}')\" ]" && pass "$r: status.crm.copiedAt is set" || fail "$r: no copiedAt"
+done
+for r in hs-er-new hs-er-sub hs-er-none hs-er-keep; do expect "$(ar "$r" '{.status.crm.contactBeforeCopy}')" absent "$r: the answer stored before the copy is absent"; done
+for r in hs-er-pre hs-er-ahead; do expect "$(ar "$r" '{.status.crm.contactBeforeCopy}')" present "$r: the answer stored before the copy is present"; done
+# The look-up came before the form, for every request.
+for r in $ER_ALL; do
+  expect "$(hs_state | jq --arg e "$(em $r)" '[.calls[] | select(.email == $e and (.kind == "find" or .kind == "form"))] | .[0].kind')" '"find"' "$r: HubSpot was asked for the address BEFORE the form was submitted"
+done
+for r in hs-er-new hs-er-sub hs-er-pre hs-er-ahead hs-er-none; do decide "$r" Rejected; done
+decide hs-er-keep Approved
+for r in hs-er-new hs-er-sub hs-er-pre hs-er-ahead hs-er-none; do waitFor 90 phase_is "$r" Rejected && pass "$r: rejected" || { fail "$r: $(ar "$r" '{.status}')"; diagnose; }; done
+waitFor 90 phase_is hs-er-keep EmailQueued && pass "hs-er-keep: user created, email queued" || { fail "hs-er-keep: $(ar hs-er-keep '{.status}')"; diagnose; }
+hs_post remove "{\"email\":\"$(em hs-er-none)\"}"   # removed by someone else before the window (an archive by hand looks the same by address)
+UID_ERX=$(ar hs-er-none '{.metadata.uid}')
+UID_ERN=$(ar hs-er-new '{.metadata.uid}'); UID_ERS=$(ar hs-er-sub '{.metadata.uid}'); UID_ERP=$(ar hs-er-pre '{.metadata.uid}'); UID_ERA=$(ar hs-er-ahead '{.metadata.uid}'); UID_ERK=$(ar hs-er-keep '{.metadata.uid}')
+for r in $ER_ALL; do
+  waitFor $(( RET_S + 150 )) gone "$r" && pass "$r: deleted after the window" || { fail "$r still there: $(ar "$r" '{.status.crm} {.status.conditions}')"; diagnose; }
+done
+hs_has "$(em hs-er-new)" && fail "hs-er-new: its contact is still in HubSpot" || pass "hs-er-new: its contact is gone from HubSpot"
+expect "$(hs_n "$(em hs-er-new)" erase)" 1 "hs-er-new: its contact was ERASED, once"
+expect "$(hs_n "$(em hs-er-new)" archive)" 0 "hs-er-new: and not archived"
+expect "$(hs_state | jq -c '[.calls[] | select(.kind == "erase")] | map(.keys) | unique')" '[["objectId"]]' "every erase call carried objectId and nothing else"
+expect "$(hs_state | jq -c '.blocked')" '[]' "no address reached HubSpot's block list (no erase by idProperty)"
+expect "$(hs_n "$(em hs-er-new)" erase-by-property)" 0 "hs-er-new: no erase by idProperty"
+for r in hs-er-sub hs-er-pre hs-er-ahead hs-er-keep; do
+  hs_has "$(em $r)" && pass "$r: its contact is KEPT in HubSpot" || fail "$r: its contact is gone"
+  expect "$(hs_n "$(em $r)" erase)" 0 "$r: NEVER erased"
+  expect "$(hs_n "$(em $r)" archive)" 0 "$r: NEVER archived"
+  hs_props_cleared "$(em $r)" && pass "$r: its krateo_demo_* properties are CLEARED" || fail "$r: krateo_demo_* not cleared"
+done
+expect "$(hs_n "$(em hs-er-ahead)" subscribed)" 0 "hs-er-ahead: not even a subscription lookup (the answer stored before the copy already says it is not ours)"
+check_order hs-er-new "$UID_ERN" "$(em hs-er-new)" erase "crm contact erased permanently after retention"
+check_order hs-er-sub "$UID_ERS" "$(em hs-er-sub)" clear "crm contact properties cleared after retention"
+check_order hs-er-pre "$UID_ERP" "$(em hs-er-pre)" clear "crm contact properties cleared after retention"
+check_order hs-er-ahead "$UID_ERA" "$(em hs-er-ahead)" clear "crm contact properties cleared after retention"
+check_order hs-er-keep "$UID_ERK" "$(em hs-er-keep)" clear "crm contact properties cleared after retention"
+check_order hs-er-none "$UID_ERX" "$(em hs-er-none)" none "crm contact not live at retention: it may still be restorable"
+expect "$(hs_n "$(em hs-er-none)" erase)" 0 "hs-er-none: nothing was erased (the contact may be in the recycle bin)"
+expect "$(audit_all | jq --arg n "$UID_ERN" '[.[] | select(.a["krateo.audit.cause_ref.uid"] == $n and .a["krateo.action"] == "accessrequest.crm_cleanup" and (.raw | contains("archived")))] | length')" 0 "hs-er-new: no cleanup record says archived"
+expect "$(audit_all | jq '[.[] | select(.raw | test("e2e.example.invalid"))] | length')" 0 "no record of the trail carries an email address (erase leg)"
+
+step "6d. a rejected request deleted by hand: its contact is erased before the request goes; a new request for the same address starts clean"
+# Still afterRejection=erase, afterApproval=keep. A decider deletes a REJECTED request (the page's Delete or Reopen): retention never sees it,
+# so the deletion itself runs the cleanup, by the request's decision, before the finalizer comes off.
+mkar hs-del hsdel
+waitFor 60 phase_is hs-del Pending || fail "hs-del never reached Pending"
+waitFor 45 sh -c "[ -n \"\$(kubectl -n $NS get accessrequest hs-del -o jsonpath='{.status.crm.copiedAt}')\" ]" && pass "hs-del: status.crm.copiedAt is set" || fail "hs-del: no copiedAt"
+expect "$(ar hs-del '{.status.crm.contactBeforeCopy}')" absent "hs-del: the answer stored before the copy is absent"
+[ -n "$(ar hs-del '{.status.crm.copyAttemptedAt}')" ] && pass "hs-del: the time of the copy attempt is stored" || fail "hs-del: no copyAttemptedAt"
+decide hs-del Rejected
+waitFor 90 phase_is hs-del Rejected && pass "hs-del: rejected" || fail "hs-del: $(ar hs-del '{.status}')"
+UID_DEL=$(ar hs-del '{.metadata.uid}')
+hs_has "$(em hs-del)" && pass "hs-del: its contact is in HubSpot before the deletion" || fail "hs-del: no contact"
+kubectl -n "$NS" "${ADMIN[@]}" delete accessrequest hs-del --wait=false >/dev/null && pass "hs-del: deleted by hand" || fail "hs-del: the delete was refused"
+waitFor 120 gone hs-del && pass "hs-del: the request is gone (the finalizer came off after the cleanup)" || { fail "hs-del still there: $(ar hs-del '{.status.crm} {.status.conditions}')"; diagnose; }
+hs_has "$(em hs-del)" && fail "hs-del: its contact is still in HubSpot" || pass "hs-del: its contact was erased from HubSpot"
+expect "$(hs_n "$(em hs-del)" erase)" 1 "hs-del: erased once, by object id"
+# A cleanup that a deletion started has its own texts ("... at the request's deletion"), never retention's.
+expect "$(wait_count 60 uid_rec_has "$UID_DEL" accessrequest.crm_cleanup "crm contact erased permanently at the request's deletion")" 1 "hs-del: one crm_cleanup record says erased at the request's deletion"
+expect "$(uid_rec_has "$UID_DEL" accessrequest.crm_cleanup "crm contact erased permanently after retention")" 0 "hs-del: no crm_cleanup record carries retention's text (a deletion started the cleanup)"
+expect "$(uid_rec_has "$UID_DEL" accessrequest.crm_cleanup "crm contact cleanup at the request's deletion started")" 1 "hs-del: one crm_cleanup intent says the cleanup at the deletion started"
+# The person applies again with the same address: HubSpot holds nothing for it, so the answer is absent and the next rejection erases again.
+mkar hs-del hsdel2
+waitFor 60 phase_is hs-del Pending || fail "hs-del (again) never reached Pending"
+waitFor 45 sh -c "[ -n \"\$(kubectl -n $NS get accessrequest hs-del -o jsonpath='{.status.crm.copiedAt}')\" ]" && pass "hs-del (again): status.crm.copiedAt is set" || fail "hs-del (again): no copiedAt"
+expect "$(ar hs-del '{.status.crm.contactBeforeCopy}')" absent "hs-del (again): the address was unknown to HubSpot, the answer is absent"
+decide hs-del Rejected
+UID_DEL2=$(ar hs-del '{.metadata.uid}')
+waitFor $(( RET_S + 150 )) gone hs-del && pass "hs-del (again): deleted after the window" || { fail "hs-del (again) still there: $(ar hs-del '{.status.crm} {.status.conditions}')"; diagnose; }
+hs_has "$(em hs-del)" && fail "hs-del (again): its contact is still in HubSpot" || pass "hs-del (again): its contact was erased by retention"
+expect "$(hs_n "$(em hs-del)" erase)" 2 "hs-del: erased a second time, by retention"
+expect "$(wait_count 60 uid_rec_has "$UID_DEL2" accessrequest.crm_cleanup "crm contact erased permanently after retention")" 1 "hs-del (again): one crm_cleanup record says erased, before the retention deletion record"
+# The deletion by retention is two records with one request id (the intent, then the result): one of each.
+expect "$(wait_count 60 uid_rec_phase "$UID_DEL2" accessrequest.retention_delete result)" 1 "hs-del (again): the retention deletion result record follows"
+expect "$(uid_rec_phase "$UID_DEL2" accessrequest.retention_delete intent)" 1 "hs-del (again): and one retention deletion intent record"
+expect "$(uid_rec_has "$UID_DEL2" accessrequest.crm_cleanup "at the request's deletion")" 0 "hs-del (again): no crm_cleanup record carries the deletion's texts (retention started the cleanup)"
+
+step "6e. a request whose first tick was a notice: its copy to HubSpot never claims a consent to process"
+# What the copy of a notice says is one function of the HubSpot provider (the form is chosen after the measurement in the HubSpot test
+# account); what holds for every form is checked here against the stand-in: no body carries consentToProcess true, and the notice text is
+# never sent as a consent text. The control is a request that records no kind (filed before the feature): its copy does claim consent.
+T_NOTICE="EXAMPLE notice text (e2e)"
+T_NEWS="EXAMPLE newsletter text (e2e)"
+cat > "$W/notice-values.yaml" <<YAML
+accessRequest:
+  consent:
+    enabled: true
+    defaultLanguage: en
+    processing:
+      kind: notice
+      current: "2026-12"
+      versions:
+        - name: "2026-12"
+          texts:
+            - language: en
+              text: "$T_NOTICE"
+    newsletter:
+      current: "2026-12"
+      versions:
+        - name: "2026-12"
+          texts:
+            - language: en
+              text: "$T_NEWS"
+YAML
+helm upgrade il "${HELM_FC[@]}" "$W/identity-lifecycle" -n "$KS" -f "$W/il-values.yaml" -f "$W/notice-values.yaml" --wait --timeout 5m > "$W/il-up.log" 2>&1 \
+  && pass "helm upgrade with consent versions, kind notice, and the CRM copy on" || { fail "helm upgrade"; cat "$W/il-up.log"; diagnose; exit 1; }
+kubectl -n "$KS" set env deploy/identity-lifecycle-controller IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_FORMS_URL=http://stub.$KS.svc:8080 IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_API_URL=http://stub.$KS.svc:8080 >/dev/null
+kubectl -n "$KS" rollout status deploy/identity-lifecycle-controller --timeout=180s >/dev/null && pass "the controller talks to the HubSpot stand-in again" || { fail "controller rollout"; diagnose; exit 1; }
+NSHA=$(printf '%s' "$T_NOTICE" | sha256sum | cut -d' ' -f1)
+for i in $(seq 1 30); do
+  out=$(kubectl -n "$NS" create -f - 2>&1 <<MKEOF
+apiVersion: identity.krateo.io/v1alpha1
+kind: AccessRequest
+metadata: {name: hs-notice, namespace: $NS}
+spec:
+  firstName: Ex
+  lastName: Why
+  email: "hs-notice@e2e.example.invalid"
+  company: C
+  country: IT
+  username: hsnotice
+  useCase: u
+  consentProcessing: true
+  consentNewsletter: false
+  source: portal
+  decision: Pending
+  consent:
+    processing:
+      kind: notice
+      version: 2026-12/en
+      sha256: $NSHA
+      at: "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+MKEOF
+) && break
+  sleep 2
+done
+waitFor 60 phase_is hs-notice Pending || fail "hs-notice never reached Pending"
+waitFor 60 sh -c "[ -n \"\$(kubectl -n $NS get accessrequest hs-notice -o jsonpath='{.status.crm.copiedAt}')\" ]" \
+  && pass "hs-notice: status.crm.copiedAt is set (the copy of a notice was made)" || { fail "hs-notice: no copiedAt: $(ar hs-notice '{.status.conditions}')"; diagnose; }
+LEGAL=$(hs_state | jq -c --arg e "$(em hs-notice)" '[.calls[] | select(.email == $e and .kind == "form")][0].legal')
+echo "      measured: the legal part the stand-in received for the notice: $LEGAL"
+expect "$(jq '[.. | .consentToProcess? // empty | select(. == true)] | length' <<<"$LEGAL")" 0 "hs-notice: no body part claims consentToProcess true"
+expect "$(jq --arg t "$T_NOTICE" '[.consent.text? // empty | select(. == $t)] | length' <<<"$LEGAL")" 0 "hs-notice: the notice text is not sent as a consent text"
+# The control: the copy of a request that records no kind (a request filed before the feature) does claim the consent.
+expect "$(hs_state | jq -r --arg e "$(em hs-us-sub)" '[.calls[] | select(.email == $e and .kind == "form")][0].legal.consent.consentToProcess')" true "control: a request that records no kind is copied as a consent to process"
+
+# The newsletter tick of a notice is a step of its own (the form carries none): a read of the status, then a write only when nothing is
+# subscribed or unsubscribed. The stand-in refuses a consent part whose consentToProcess is not true, as HubSpot does.
+#   hs-nt   notice, newsletter ticked                       -> the form has no legal part; one subscription write (CONSENT_WITH_NOTICE, the newsletter text); result "set"
+#   hs-nn   notice, newsletter not ticked                   -> no status read, no write
+#   hs-nu   notice, ticked, the person had unsubscribed     -> never written; result "leftalone"
+#   hs-n403 notice, ticked, the token lacks the right       -> the condition names communication_preferences.write and not the server's words; once the right is there the step is made
+NSHA_N=$(printf '%s' "$T_NEWS" | sha256sum | cut -d' ' -f1)
+mknotice() { # mknotice <name> <username> <consentNewsletter true|false>
+  local out i nl=""
+  [ "$3" = true ] && nl="    newsletter: {version: 2026-12/en, sha256: $NSHA_N, at: \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}"
+  for i in $(seq 1 30); do
+    out=$(kubectl -n "$NS" create -f - 2>&1 <<MKEOF
+apiVersion: identity.krateo.io/v1alpha1
+kind: AccessRequest
+metadata: {name: $1, namespace: $NS}
+spec:
+  firstName: Ex
+  lastName: Why
+  email: "$1@e2e.example.invalid"
+  company: C
+  country: IT
+  username: $2
+  useCase: u
+  consentProcessing: true
+  consentNewsletter: $3
+  source: portal
+  decision: Pending
+  consent:
+    processing: {kind: notice, version: 2026-12/en, sha256: $NSHA, at: "$(date -u +%Y-%m-%dT%H:%M:%SZ)"}
+$nl
+MKEOF
+) && return 0
+    sleep 2
+  done
+  fail "mknotice $1: $out"
+}
+hs_post unsub "{\"email\":\"$(em hs-nu)\",\"on\":true}"
+hs_post forbid "{\"email\":\"$(em hs-n403)\",\"on\":true}"
+mknotice hs-nt hsnt true
+mknotice hs-nn hsnn false
+mknotice hs-nu hsnu true
+mknotice hs-n403 hsn403 true
+for r in hs-nt hs-nn hs-nu hs-n403; do
+  waitFor 60 sh -c "[ -n \"\$(kubectl -n $NS get accessrequest $r -o jsonpath='{.status.crm.copiedAt}')\" ]" && pass "$r: copied" || { fail "$r: no copiedAt: $(ar $r '{.status.conditions}')"; diagnose; }
+  expect "$(hs_state | jq -c --arg e "$(em $r)" '[.calls[] | select(.email == $e and .kind == "form")][0].legal')" null "$r: the form has no legal part (also with the newsletter ticked)"
+done
+waitFor 150 sh -c "[ \"\$(kubectl -n $NS get accessrequest hs-nt -o jsonpath='{.status.crm.newsletterResult}')\" = set ]" \
+  && pass "hs-nt: status.crm.newsletterResult is set" || { fail "hs-nt: no newsletter result: $(ar hs-nt '{.status.crm} {.status.conditions}')"; diagnose; }
+expect "$(hs_n "$(em hs-nt)" subscribe)" 1 "hs-nt: ONE subscription write"
+expect "$(hs_state | jq -c --arg e "$(em hs-nt)" '[.calls[] | select(.email == $e and .kind == "subscribe")][0] | [.state, .basis, .explanation, .type, .channel]')" "[\"SUBSCRIBED\",\"CONSENT_WITH_NOTICE\",\"$T_NEWS\",7,\"EMAIL\"]" "hs-nt: SUBSCRIBED, CONSENT_WITH_NOTICE, the recorded newsletter text, type 7, EMAIL"
+expect "$(ar hs-nt '{.status.conditions[?(@.type=="CRMSynced")].status}')" True "hs-nt: CRMSynced is True once the step is done"
+# hs-nn: nothing, ever (the others have been through their step by now)
+expect "$(hs_n "$(em hs-nn)" subscribe)" 0 "hs-nn (no tick): no subscription write"
+expect "$(hs_n "$(em hs-nn)" subscribed)" 0 "hs-nn (no tick): no status read for the step"
+expect "$(ar hs-nn '{.status.crm.newsletterResult}')" "" "hs-nn: no newsletter result"
+waitFor 150 sh -c "[ \"\$(kubectl -n $NS get accessrequest hs-nu -o jsonpath='{.status.crm.newsletterResult}')\" = leftalone ]" \
+  && pass "hs-nu: the person had unsubscribed: result leftalone" || { fail "hs-nu: no result: $(ar hs-nu '{.status.crm} {.status.conditions}')"; diagnose; }
+expect "$(hs_n "$(em hs-nu)" subscribe)" 0 "hs-nu: never subscribed again"
+waitFor 150 sh -c "[ \"\$(kubectl -n $NS get accessrequest hs-n403 -o jsonpath='{.status.crm.newsletterFailures}')\" -ge 1 ] 2>/dev/null" \
+  && pass "hs-n403: the step failed and is counted apart from the other writes" || { fail "hs-n403: no failure: $(ar hs-n403 '{.status.crm} {.status.conditions}')"; diagnose; }
+MSG=$(ar hs-n403 '{.status.conditions[?(@.type=="CRMSynced")].message}')
+case "$MSG" in *communication_preferences.write*) pass "hs-n403: the condition names the missing right";; *) fail "hs-n403: message '$MSG'";; esac
+case "$MSG" in *STUB-SERVER-WORDS*|*MISSING_SCOPES*) fail "hs-n403: the server's words reached the condition: '$MSG'";; *) pass "hs-n403: the server's words are not in the condition";; esac
+expect "$(ar hs-n403 '{.status.crm.failures}')" "" "hs-n403: the main failure count is untouched (the step does not hold up the other writes)"
+hs_post forbid "{\"email\":\"$(em hs-n403)\",\"on\":false}"
+waitFor 180 sh -c "[ \"\$(kubectl -n $NS get accessrequest hs-n403 -o jsonpath='{.status.crm.newsletterResult}')\" = set ]" \
+  && pass "hs-n403: once the right is there the step is made (result set)" || { fail "hs-n403: still no result: $(ar hs-n403 '{.status.crm} {.status.conditions}')"; diagnose; }
+expect "$(hs_n "$(em hs-n403)" subscribe)" 2 "hs-n403: the refused write and the one that was accepted"
+for r in hs-nt hs-nn hs-nu hs-n403; do kubectl -n "$NS" delete accessrequest "$r" --wait=false >/dev/null; done
+for r in hs-nt hs-nn hs-nu hs-n403; do waitFor 120 gone "$r" && pass "$r: deleted" || { fail "$r still there: $(ar $r '{.status.crm} {.status.conditions}')"; diagnose; }; done
+
+step "6e. the copy switched on later: a request that came in while it was off is copied exactly once"
+# The release is upgraded with the copy off, a portal request is filed, and the release is upgraded with the copy on again (the upgrade
+# resets the plain-http HubSpot URLs to the chart's .invalid ones, so they are set again). The controller is then restarted once more.
+set_urls() { kubectl -n "$KS" set env deploy/identity-lifecycle-controller IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_FORMS_URL=http://stub.$KS.svc:8080 IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_API_URL=http://stub.$KS.svc:8080 >/dev/null; }
+helm upgrade il "${HELM_FC[@]}" "$W/identity-lifecycle" -n "$KS" -f "$W/il-values.yaml" --set accessRequest.crm.enabled=false --wait --timeout 5m > "$W/il-off.log" 2>&1 \
+  && pass "helm upgrade with the CRM copy OFF" || { fail "helm upgrade (copy off)"; cat "$W/il-off.log"; diagnose; exit 1; }
+kubectl -n "$KS" rollout status deploy/identity-lifecycle-controller --timeout=180s >/dev/null || { fail "controller rollout (copy off)"; diagnose; exit 1; }
+mkar hs-late hslate true
+waitFor 60 phase_is hs-late Pending && pass "hs-late: filed with the copy off" || fail "hs-late never reached Pending"
+sleep 20
+expect "$(ar hs-late '{.status.crm}')" "" "hs-late: status.crm stays empty while the copy is off"
+expect "$(hs_n "$(em hs-late)" form)" 0 "hs-late: nothing was sent while the copy was off"
+helm upgrade il "${HELM_FC[@]}" "$W/identity-lifecycle" -n "$KS" -f "$W/il-values.yaml" --wait --timeout 5m > "$W/il-on.log" 2>&1 \
+  && pass "helm upgrade with the CRM copy ON again" || { fail "helm upgrade (copy on)"; cat "$W/il-on.log"; diagnose; exit 1; }
+set_urls
+kubectl -n "$KS" rollout status deploy/identity-lifecycle-controller --timeout=180s >/dev/null && pass "the controller talks to the HubSpot stand-in again" || { fail "controller rollout"; diagnose; exit 1; }
+waitFor 180 sh -c "[ -n \"\$(kubectl -n $NS get accessrequest hs-late -o jsonpath='{.status.crm.copiedAt}')\" ]" \
+  && pass "hs-late: copied after the switch" || { fail "hs-late: no copiedAt: $(ar hs-late '{.status.crm} {.status.conditions}')"; diagnose; }
+expect "$(ar hs-late '{.status.crm.contactBeforeCopy}')" absent "hs-late: the look came first and is stored"
+expect "$(hs_n "$(em hs-late)" form)" 1 "hs-late: exactly ONE form submission"
+kubectl -n "$KS" rollout restart deploy/identity-lifecycle-controller >/dev/null
+kubectl -n "$KS" rollout status deploy/identity-lifecycle-controller --timeout=180s >/dev/null && pass "the controller restarted once more" || { fail "controller rollout"; diagnose; exit 1; }
+sleep 45
+expect "$(hs_n "$(em hs-late)" form)" 1 "hs-late: still ONE form submission after another restart"
+kubectl -n "$NS" delete accessrequest hs-late --wait=false >/dev/null
+waitFor 120 gone hs-late && pass "hs-late: deleted" || { fail "hs-late still there"; diagnose; }
 
 step "7. the render refuses the CRM copy without its deletion, and renders the token ExternalSecret"
 # helm template reads no cluster, so the authn CRD gate (a lookup) is told the CRD is verified.
@@ -712,5 +1145,54 @@ printf '%s\n' "$es" | grep -q "apiVersion: external-secrets.io/v1" && pass "... 
 "${RENDER[@]}" 2>&1 | grep -qx "kind: ExternalSecret" && fail "an ExternalSecret rendered by default" || pass "control: off by default, no ExternalSecret"
 "${RENDER[@]}" --set accessRequest.crm.hubspot.externalSecret.enabled=true >/dev/null 2>&1 && fail "externalSecret without storeRef.name and remoteKey was accepted" || pass "externalSecret.enabled without storeRef.name and remoteKey is refused"
 
+step "8. nothing in this suite can reach the real HubSpot"
+# Over ALL ReplicaSets of the controller (every revision the suite went through), the two HubSpot addresses are, where the copy is on,
+# present, not empty, and the stand-in or a .invalid host; where it is off they are absent or the same. Over the specs and the log of every
+# controller pod still there, the real hosts appear nowhere. (A pod that was replaced leaves its spec in its ReplicaSet and its log nowhere:
+# the log check covers the pods that are still there; the spec check covers every revision.)
+url_violations() { # url_violations <ReplicaSet list as json>: one line per violation
+  jq -r --arg ok "^(http://stub\\.[a-z0-9-]+\\.svc:8080|https://[a-z0-9.-]*\\.invalid)$" '
+    .items[] | select(any(.metadata.ownerReferences[]?; .name == "identity-lifecycle-controller")) | .metadata.name as $n
+    | (.spec.template.spec.containers[0].env // []) as $env
+    | ([$env[] | select(.name == "IDENTITY_LIFECYCLE_AR_CRM_ENABLED" and .value == "true")] | length > 0) as $on
+    | ("IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_FORMS_URL", "IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_API_URL") as $k
+    | ([$env[] | select(.name == $k)] | first // null) as $e
+    | if $e == null then (if $on then "\($n): \($k) is missing while the copy is on" else empty end)
+      elif (($e.value // "") == "") then "\($n): \($k) is empty (an empty value means the real default)"
+      elif (($e.value | test($ok)) | not) then "\($n): \($k) points to \($e.value)"
+      else empty end,
+      (tojson | select(test("hubapi\\.com|hsforms\\.com")) | "\($n): the spec names a real HubSpot host")' <<<"$1" | sort -u
+}
+RS_JSON=$(kubectl -n "$KS" get rs -o json)
+VIOL=$(url_violations "$RS_JSON")
+[ -z "$VIOL" ] && pass "every ReplicaSet of the controller points the copy at the stand-in or a .invalid host ($(jq '[.items[] | select(any(.metadata.ownerReferences[]?; .name == "identity-lifecycle-controller"))] | length' <<<"$RS_JSON") revisions)" || fail "a revision could reach the real HubSpot: $VIOL"
+expect "$(jq '[.items[] | select(any(.metadata.ownerReferences[]?; .name == "identity-lifecycle-controller"))] | length >= 3' <<<"$RS_JSON")" true "control: the check looked at several revisions"
+# Negative controls: fabricated ReplicaSets, one with the real default, one with an empty value, one with a missing one while the copy is on.
+FAB='{"items":[
+ {"metadata":{"name":"fab-real","ownerReferences":[{"name":"identity-lifecycle-controller"}]},"spec":{"template":{"spec":{"containers":[{"env":[
+   {"name":"IDENTITY_LIFECYCLE_AR_CRM_ENABLED","value":"true"},
+   {"name":"IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_FORMS_URL","value":"https://forms.hsforms.com"},
+   {"name":"IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_API_URL","value":"https://api.hubapi.com"}]}]}}}},
+ {"metadata":{"name":"fab-empty","ownerReferences":[{"name":"identity-lifecycle-controller"}]},"spec":{"template":{"spec":{"containers":[{"env":[
+   {"name":"IDENTITY_LIFECYCLE_AR_CRM_ENABLED","value":"true"},
+   {"name":"IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_FORMS_URL","value":"https://hubspot-forms.invalid"},
+   {"name":"IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_API_URL","value":""}]}]}}}},
+ {"metadata":{"name":"fab-missing","ownerReferences":[{"name":"identity-lifecycle-controller"}]},"spec":{"template":{"spec":{"containers":[{"env":[
+   {"name":"IDENTITY_LIFECYCLE_AR_CRM_ENABLED","value":"true"},
+   {"name":"IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_FORMS_URL","value":"http://stub.krateo-system.svc:8080"}]}]}}}},
+ {"metadata":{"name":"fab-fine","ownerReferences":[{"name":"identity-lifecycle-controller"}]},"spec":{"template":{"spec":{"containers":[{"env":[
+   {"name":"IDENTITY_LIFECYCLE_AR_CRM_ENABLED","value":"true"},
+   {"name":"IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_FORMS_URL","value":"http://stub.krateo-system.svc:8080"},
+   {"name":"IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_API_URL","value":"https://hubspot-api.invalid"}]}]}}}}]}'
+FABV=$(url_violations "$FAB")
+expect "$(grep -c '^fab-real' <<<"$FABV")/$(grep -c '^fab-empty' <<<"$FABV")/$(grep -c '^fab-missing' <<<"$FABV")/$(grep -c '^fab-fine' <<<"$FABV")" "3/1/1/0" "negative control: the check hits the real hosts, the empty and the missing value, and passes the fine one"
+LOGHIT=0
+for pod in $(kubectl -n "$KS" get pods -o name | grep identity-lifecycle-controller); do
+  kubectl -n "$KS" logs "$pod" 2>/dev/null | grep -qE 'hubapi\.com|hsforms\.com' && LOGHIT=$((LOGHIT+1))
+done
+expect "$LOGHIT" 0 "no log of a controller pod that is still there names a real HubSpot host"
+printf 'a line naming api.hubapi.com\n' | grep -qE 'hubapi\.com|hsforms\.com' && pass "negative control: the log pattern hits a fabricated line" || fail "negative control: the log pattern misses a fabricated line"
+
+keep end
 echo
 if [ "$FAILS" -eq 0 ]; then echo "ALL PASS"; else echo "$FAILS FAILED"; diagnose; exit 1; fi

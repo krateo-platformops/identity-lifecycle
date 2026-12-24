@@ -232,7 +232,7 @@ func TestEndGuarantee_3a_RestartAfterAMarkIsSetAgainIsNotTrue(t *testing.T) {
 	}
 	x.clk.Advance(time.Hour)
 	ns := x.ns(t, "owned")
-	if err := x.e.kube.Patch(context.Background(), ns, patchOf(map[string]any{markLabel: nil}, nil)); err != nil { // the mark is taken off
+	if err := x.e.kube.Patch(context.Background(), ns, patchOf(ns, map[string]any{markLabel: nil}, nil)); err != nil { // the mark is taken off
 		t.Fatal(err)
 	}
 	x.pass(t) // a pass sets it again
@@ -257,7 +257,7 @@ func TestEndGuarantee_3b_RestartAfterAMarkWasSetBeforeTheStatusIsNotTrue(t *test
 	x.pass(t)
 	x.wantCond(t, "False", "MarkMissing") // stored
 	x.failPatch = false
-	if err := x.e.kube.Patch(context.Background(), x.ns(t, "owned"), patchOf(map[string]any{markLabel: markValue}, nil)); err != nil { // set, status lost
+	if err := x.e.kube.Patch(context.Background(), x.ns(t, "owned"), patchOf(x.ns(t, "owned"), map[string]any{markLabel: markValue}, nil)); err != nil { // set, status lost
 		t.Fatal(err)
 	}
 	x.e.deletions, x.e.back = &deletionClock{}, &passCounter{} // a restart

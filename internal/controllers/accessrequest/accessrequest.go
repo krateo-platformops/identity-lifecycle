@@ -14,6 +14,7 @@ package accessrequest
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -112,7 +113,7 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 		resource.ManagedKind(accessrequestv1alpha1.AccessRequestGroupVersionKind),
 		reconciler.WithExternalConnecter(c),
 		reconciler.WithPollInterval(o.Controller.PollInterval),
-		reconciler.WithPollIntervalHook(PollIntervalHook(time.Now)),
+		reconciler.WithPollIntervalHook(c.pollHook(time.Now)),
 		reconciler.WithLogger(log),
 		reconciler.WithRecorder(plumbingevent.NewAPIRecorder(recorder)),
 		reconciler.WithTimeout(o.Controller.Timeout),
@@ -158,6 +159,7 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 	if err != nil {
 		return err
 	}
+	c.ret = ret
 	if ret != nil {
 		log.Info("Retention of decided requests is ON: a request is deleted, permanently, after its decision plus the window, once its decision record is confirmed in the audit trail",
 			"afterDecision", o.AccessRequest.RetentionAfterDecision.String())
@@ -185,6 +187,28 @@ func CacheByObject(namespace string) map[client.Object]cache.ByObject {
 	}
 }
 
+// pollHook is PollIntervalHook plus the wake at the margin before the end of a request's retention window, when the newsletter step is
+// still wanted: that pass is the one that says the step is given up (see newsletterHandOverDue).
+func (c *connector) pollHook(now func() time.Time) reconciler.PollIntervalHook {
+	base := PollIntervalHook(now)
+	return func(mg resource.Managed, poll time.Duration) time.Duration {
+		next := base(mg, poll)
+		cr, ok := mg.(*accessrequestv1alpha1.AccessRequest)
+		if !ok || c.crm == nil || c.ret == nil || cr.Status.DecidedAt == nil {
+			return next
+		}
+		e := &external{crm: c.crm, ret: c.ret}
+		if !e.newsletterPending(cr) {
+			return next
+		}
+		margin := cr.Status.DecidedAt.Add(c.ret.after).Add(-crmMargin(c.crm))
+		if d := margin.Sub(now()) + time.Second; d > 0 && d < next {
+			next = d
+		}
+		return next
+	}
+}
+
 // PollIntervalHook shortens the poll to the next CRM retry and to the next
 // backed-off re-check of a Conflict, so that each runs on its own backoff and
 // not only on the next poll.
@@ -197,6 +221,16 @@ func PollIntervalHook(now func() time.Time) reconciler.PollIntervalHook {
 		next := poll
 		if cr.Status.CRM != nil && cr.Status.CRM.NextAttemptAt != nil {
 			if d := cr.Status.CRM.NextAttemptAt.Sub(now()) + time.Second; d > 0 && d < next {
+				next = d
+			}
+		}
+		if due, ok := contactLookAt(cr.Status.CRM); ok {
+			if d := due.Sub(now()) + time.Second; d > 0 && d < next {
+				next = d
+			}
+		}
+		if due, ok := newsletterAt(cr.Status.CRM); ok && cr.Status.CRM.NewsletterNextAttemptAt != nil {
+			if d := due.Sub(now()) + time.Second; d > 0 && d < next {
 				next = d
 			}
 		}
@@ -228,7 +262,9 @@ type connector struct {
 	// newMembers reads the members of the join group (adoption).
 	newMembers func(idp.KeycloakOpts) idp.GroupMemberReader
 	crm        crm.Provider
-	names      NameChecker
+	// ret is the retention sweep; its cleanup of the CRM copy is also the one a deletion by hand runs. Nil when retention is off.
+	ret   *retention
+	names NameChecker
 	// unknownSignedIn makes the log line about an authn that does not say signedIn appear once, not on every poll.
 	unknownSignedIn sync.Once
 }
@@ -273,6 +309,7 @@ func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconcile
 		gw:              gw,
 		idpAddress:      c.opts.KeycloakBaseURL,
 		crm:             c.crm,
+		ret:             c.ret,
 		names:           c.names,
 		unknownSignedIn: &c.unknownSignedIn,
 		log:             c.log.WithValues("name", cr.Name, "namespace", cr.Namespace),
@@ -344,6 +381,7 @@ type external struct {
 	// host[:port] only (server.address).
 	idpAddress string
 	crm        crm.Provider
+	ret        *retention
 	names      NameChecker
 	// unknownSignedIn is the connector's, shared by every pass.
 	unknownSignedIn *sync.Once
@@ -364,6 +402,11 @@ type external struct {
 	// update on a first pass reloads the object (and so its status) from
 	// the apiserver; Update puts the observation back.
 	observed *accessrequestv1alpha1.AccessRequestStatus
+	// read is the status as this pass last knew the apiserver to hold it: what Observe was given, then what each write answered. A write
+	// carries what this pass changed since then, never the whole status (see persist).
+	read *accessrequestv1alpha1.AccessRequestStatus
+	// crmHeld is why this pass did not write to the CRM copy (see crmHandedOver); empty when it did.
+	crmHeld string
 }
 
 // steps are the provisioning steps with this controller's clients.
@@ -412,9 +455,11 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 	if !ok {
 		return reconciler.ExternalObservation{}, errNotAccessRequest
 	}
+	e.read = cr.Status.DeepCopy()
 	if meta.WasDeleted(cr) {
 		cr.SetConditions(commonv1.Deleting())
-		return reconciler.ExternalObservation{ResourceExists: false}, nil
+		// A request whose copy is in the CRM and not cleaned up yet is not released: Delete cleans the copy up first.
+		return reconciler.ExternalObservation{ResourceExists: e.crmCleanupDue(cr)}, nil
 	}
 	e.cap.check(ctx)
 	e.plan = plan{}
@@ -477,7 +522,7 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 	cr.SetConditions(ready)
 	e.duplicates(ctx, cr)
 
-	e.plan.crm = e.crmDue(cr, now)
+	e.plan.crm = e.crmDue(cr, now) || e.contactLookDue(cr, now) || e.newsletterDue(cr, now) || e.newsletterHandOverDue(cr, now)
 	e.observed = cr.Status.DeepCopy()
 	if len(cr.GetFinalizers()) == 0 {
 		// First pass: the runtime adds its finalizer, which reloads the
@@ -726,9 +771,39 @@ func (e *external) withdrawn(cr *accessrequestv1alpha1.AccessRequest, after stri
 	return true
 }
 
-// Delete is never called (Observe reports no external resource on deletion):
-// a request owns nothing that its deletion removes.
-func (e *external) Delete(context.Context, resource.Managed) error { return nil }
+// Delete runs only for a request being deleted that has a CRM copy: a request owns nothing else that its deletion removes. It runs when a request that has a CRM copy is being deleted and the copy is not cleaned up yet: the one cleanup of retention,
+// before the finalizer comes off. Deleting a request still never deletes the Keycloak user.
+func (e *external) Delete(ctx context.Context, mg resource.Managed) error {
+	cr, ok := mg.(*accessrequestv1alpha1.AccessRequest)
+	if !ok {
+		return errNotAccessRequest
+	}
+	if !e.crmCleanupDue(cr) {
+		return nil
+	}
+	if err := e.ret.cleanOnDeletion(ctx, cr); err != nil {
+		cr.SetConditions(commonv1.Condition{
+			Type: accessrequestv1alpha1.TypeCRMSynced, Status: metav1.ConditionFalse, LastTransitionTime: metav1.Now(),
+			Reason: accessrequestv1alpha1.ReasonCRMCleanupPending, Message: err.Error(),
+		})
+		return err
+	}
+	return nil
+}
+
+// crmCleanupDue reports whether a request being deleted still has a CRM copy to clean up: the CRM is on (with retention, which it
+// requires), the copy was attempted or the request's outcome was written (or an earlier cleanup began), and the cleanup is not done and
+// recorded. A request never copied, a CRM that is off, and a cleanup already done are released at once.
+func (e *external) crmCleanupDue(cr *accessrequestv1alpha1.AccessRequest) bool {
+	st := cr.Status.CRM
+	if e.crm == nil || e.ret == nil || st == nil {
+		return false
+	}
+	if st.RetentionDoneAt != nil && st.RetentionRecordedAt != nil {
+		return false
+	}
+	return st.CopyAttemptedAt != nil || st.CopiedAt != nil || st.Access != "" || st.SyncedAt != nil || st.RetentionIntentAt != nil || st.RetentionContactID != ""
+}
 
 func (e *external) createUser(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest) (bool, error) {
 	ctx, end := e.span(ctx, "accessrequest.create_user")
@@ -804,17 +879,38 @@ func (e *external) sendEmail(ctx context.Context, cr *accessrequestv1alpha1.Acce
 	return nil
 }
 
-// persist writes the status with mutate applied, at once: a step is done only
-// once its answer is in the apiserver. A conflict re-reads the request
-// (uncached) and applies this pass's status onto it.
+// persist writes the status with mutate applied, at once: a step is done only once its answer is in the apiserver.
+//
+// On a conflict the write is NOT this pass's whole status over the fresh object. Other writers own other fields of the same status: the
+// retention sweep's audit record and its cleanup of the CRM copy (status.crm.retention*, cleanupStartedBy). A copy of those that this
+// pass read earlier, put back, makes the sweep (or a deletion) repeat a cleanup it has done. What is carried over the fresh object is
+// what THIS pass changed since it last knew the stored status (e.read: what Observe was given, then what each write answered): the
+// planned changes of Observe, the conditions, and mutate, as a JSON merge patch applied to the fresh status. A field this pass did not
+// change stays as the apiserver has it. Without a conflict nothing differs: the write is the update at the resourceVersion read. Either
+// way the answer replaces cr: it is the request as the apiserver holds it, so a decision changed meanwhile shows (withdrawn). What two
+// writers both change is the later write's (the conditions are one list).
 func (e *external) persist(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest, mutate func(*accessrequestv1alpha1.AccessRequestStatus)) error {
+	base := e.read
+	if base == nil { // not observed (a caller outside a pass): what mutate changes
+		base = cr.Status.DeepCopy()
+	}
 	mutate(&cr.Status)
+	was := cr.DeepCopy()
+	was.Status = *base.DeepCopy()
+	changes, err := client.MergeFrom(was).Data(cr)
+	if err != nil {
+		return fmt.Errorf("cannot work out what this pass changed in the status: %w", err)
+	}
 	uid := cr.UID // from before the first write: a refused one may leave cr changed
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		err := e.kube.Status().Update(ctx, cr)
-		if !kerrors.IsConflict(err) {
-			return err
-		}
+	err = e.kube.Status().Update(ctx, cr)
+	if err == nil {
+		e.read = cr.Status.DeepCopy()
+		return nil
+	}
+	if !kerrors.IsConflict(err) {
+		return err
+	}
+	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		fresh := &accessrequestv1alpha1.AccessRequest{}
 		if gerr := e.reader.Get(ctx, client.ObjectKeyFromObject(cr), fresh); gerr != nil {
 			return gerr
@@ -822,14 +918,63 @@ func (e *external) persist(ctx context.Context, cr *accessrequestv1alpha1.Access
 		if fresh.UID != uid { // another request of the same name: nothing of this one is written to it
 			return kerrors.NewNotFound(accessrequestv1alpha1.SchemeGroupVersion.WithResource(accessrequestv1alpha1.AccessRequestResource).GroupResource(), cr.Name)
 		}
-		keep := fresh.Status.Audit // written by the retention sweep, not by this pass
-		fresh.Status = *cr.Status.DeepCopy()
-		if keep != nil {
-			fresh.Status.Audit = keep
+		merged, merr := applyMergePatch(fresh, changes)
+		if merr != nil {
+			return merr
 		}
-		*cr = *fresh
-		return err
+		if uerr := e.kube.Status().Update(ctx, merged); uerr != nil {
+			return uerr
+		}
+		*cr = *merged
+		return nil
 	})
+	if err == nil {
+		e.read = cr.Status.DeepCopy()
+	}
+	return err
+}
+
+// applyMergePatch returns obj with the JSON merge patch (RFC 7386) applied: an object member is merged, null deletes, anything else
+// (a list too) is replaced.
+func applyMergePatch(obj *accessrequestv1alpha1.AccessRequest, patch []byte) (*accessrequestv1alpha1.AccessRequest, error) {
+	raw, err := json.Marshal(obj)
+	if err != nil {
+		return nil, err
+	}
+	var doc, p map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(patch, &p); err != nil {
+		return nil, err
+	}
+	mergeInto(doc, p)
+	raw, err = json.Marshal(doc)
+	if err != nil {
+		return nil, err
+	}
+	out := &accessrequestv1alpha1.AccessRequest{}
+	if err := json.Unmarshal(raw, out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func mergeInto(dst, patch map[string]any) {
+	for k, v := range patch {
+		switch pv := v.(type) {
+		case nil:
+			delete(dst, k)
+		case map[string]any:
+			if dm, ok := dst[k].(map[string]any); ok {
+				mergeInto(dm, pv)
+			} else {
+				dst[k] = pv
+			}
+		default:
+			dst[k] = v
+		}
+	}
 }
 
 func notReady(reason commonv1.ConditionReason, msg string) commonv1.Condition {
