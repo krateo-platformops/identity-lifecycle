@@ -1095,6 +1095,35 @@ expect "$(hs_n "$(em hs-n403)" subscribe)" 2 "hs-n403: the refused write and the
 for r in hs-nt hs-nn hs-nu hs-n403; do kubectl -n "$NS" delete accessrequest "$r" --wait=false >/dev/null; done
 for r in hs-nt hs-nn hs-nu hs-n403; do waitFor 120 gone "$r" && pass "$r: deleted" || { fail "$r still there: $(ar $r '{.status.crm} {.status.conditions}')"; diagnose; }; done
 
+step "6e. the copy switched on later: a request that came in while it was off is copied exactly once"
+# The release is upgraded with the copy off, a portal request is filed, and the release is upgraded with the copy on again (the upgrade
+# resets the plain-http HubSpot URLs, so they are removed first and set again). The controller is then restarted once more.
+swap_urls() { kubectl -n "$KS" set env deploy/identity-lifecycle-controller IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_FORMS_URL- IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_API_URL- >/dev/null; }
+set_urls() { kubectl -n "$KS" set env deploy/identity-lifecycle-controller IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_FORMS_URL=http://stub.$KS.svc:8080 IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_API_URL=http://stub.$KS.svc:8080 >/dev/null; }
+swap_urls
+helm upgrade il "$W/identity-lifecycle" -n "$KS" -f "$W/il-values.yaml" --set accessRequest.crm.enabled=false --wait --timeout 5m > "$W/il-off.log" 2>&1 \
+  && pass "helm upgrade with the CRM copy OFF" || { fail "helm upgrade (copy off)"; cat "$W/il-off.log"; diagnose; exit 1; }
+kubectl -n "$KS" rollout status deploy/identity-lifecycle-controller --timeout=180s >/dev/null || { fail "controller rollout (copy off)"; diagnose; exit 1; }
+mkar hs-late hslate true
+waitFor 60 phase_is hs-late Pending && pass "hs-late: filed with the copy off" || fail "hs-late never reached Pending"
+sleep 20
+expect "$(ar hs-late '{.status.crm}')" "" "hs-late: status.crm stays empty while the copy is off"
+expect "$(hs_n "$(em hs-late)" form)" 0 "hs-late: nothing was sent while the copy was off"
+helm upgrade il "$W/identity-lifecycle" -n "$KS" -f "$W/il-values.yaml" --wait --timeout 5m > "$W/il-on.log" 2>&1 \
+  && pass "helm upgrade with the CRM copy ON again" || { fail "helm upgrade (copy on)"; cat "$W/il-on.log"; diagnose; exit 1; }
+set_urls
+kubectl -n "$KS" rollout status deploy/identity-lifecycle-controller --timeout=180s >/dev/null && pass "the controller talks to the HubSpot stand-in again" || { fail "controller rollout"; diagnose; exit 1; }
+waitFor 90 sh -c "[ -n \"\$(kubectl -n $NS get accessrequest hs-late -o jsonpath='{.status.crm.copiedAt}')\" ]" \
+  && pass "hs-late: copied after the switch" || { fail "hs-late: no copiedAt: $(ar hs-late '{.status.crm} {.status.conditions}')"; diagnose; }
+expect "$(ar hs-late '{.status.crm.contactBeforeCopy}')" absent "hs-late: the look came first and is stored"
+expect "$(hs_n "$(em hs-late)" form)" 1 "hs-late: exactly ONE form submission"
+kubectl -n "$KS" rollout restart deploy/identity-lifecycle-controller >/dev/null
+kubectl -n "$KS" rollout status deploy/identity-lifecycle-controller --timeout=180s >/dev/null && pass "the controller restarted once more" || { fail "controller rollout"; diagnose; exit 1; }
+sleep 45
+expect "$(hs_n "$(em hs-late)" form)" 1 "hs-late: still ONE form submission after another restart"
+kubectl -n "$NS" delete accessrequest hs-late --wait=false >/dev/null
+waitFor 120 gone hs-late && pass "hs-late: deleted" || { fail "hs-late still there"; diagnose; }
+
 step "7. the render refuses the CRM copy without its deletion, and renders the token ExternalSecret"
 # helm template reads no cluster, so the authn CRD gate (a lookup) is told the CRD is verified.
 RENDER=(helm template il "$W/identity-lifecycle" -n "$KS" -f "$W/il-values.yaml" --set accessRequest.authn.usernameCheckCRDVerified=true)
