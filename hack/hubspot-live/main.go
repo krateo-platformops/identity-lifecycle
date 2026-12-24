@@ -113,24 +113,24 @@ func run() int {
 			code = 1
 			return
 		}
-		// The first real check: a contact known to be subscribed is reported as subscribed by the controller's check. If it
-		// is not, no removal scenario means anything and none is run.
-		if s.scenarioSubscriber(ctx) {
-			// The second thing: what HubSpot answers for a contact that has no newsletter answer at all.
-			s.scenarioNoAnswer(ctx)
-			s.scenarioArchive(ctx)
-			s.scenarioErase(ctx)
-			s.scenarioHandArchived(ctx)
-			s.scenarioExisting(ctx)
-			s.scenarioDecisions(ctx)
-			s.scenarioComeBack(ctx)
-		} else {
-			s.rep.fail("program", "subscriber check", "the controller's check did not report a subscribed contact as subscribed: the removal scenarios are skipped")
+		// The controller's own copy path first, then the checks that depend on it. Each scenario makes its own contacts, so one that fails
+		// does not stop the others.
+		s.scenarioCopyPath(ctx)
+		if !s.scenarioSubscriber(ctx) {
+			s.rep.fail("program", "subscriber check", "the controller's check did not report a subscribed contact as subscribed (or its set-up failed): read the rows of its section; the other removal scenarios run on their own set-up")
 		}
+		s.scenarioNoAnswer(ctx)
+		s.scenarioArchive(ctx)
+		s.scenarioErase(ctx)
+		s.scenarioHandArchived(ctx)
+		s.scenarioExisting(ctx)
+		s.scenarioDecisions(ctx)
+		s.scenarioComeBack(ctx)
 		s.scenarioLegalMatrix(ctx)
 		s.scenarioNotice(ctx)
 		s.scenarioBasisKept(ctx)
 		s.scenarioRights(ctx)
+		s.rep.info("program", "made-up addresses used", fmt.Sprintf("%d (every one is erased again by the clean-up)", len(s.emails)))
 	}()
 	s.reportOut()
 	if s.rep.failed() {

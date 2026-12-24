@@ -74,10 +74,12 @@ Set-up: the four contact properties the controller writes, three forms (legal co
    the variants a, b1, c1 and c2, and reads the basis again: a variant that changes it is unusable. Three controls run FIRST: (i) `consentToProcess` true with no
    newsletter, which must be seen as a consent (where it is seen is printed; if it is seen nowhere, HubSpot shows no consent to process at
    all and the most important line of the run says so: no cell may then say "consent: no", only "not visible"); (ii) a newsletter tick only,
-   which must be seen as a subscription; (iii) both. They also measure how long each trace takes to become visible (polled up to 120 s);
-   every other cell waits at least twice the longest time measured, and at least 8 s. The first line of the section says whether the
-   account requires a legal basis ("data privacy settings"), found by a status update without one (refused = on): run the program once for
-   each setting if the real account's differs from the test account's. Each cell ends with one line: contact made yes/no; a consent shown by
+   which HubSpot refuses by design (printed, not checked); (iii) both, the control for a subscription. Before them, control (0) makes a
+   contact only through the contacts API and reads it in both subscription APIs: the legacy v3 lines that say SUBSCRIBED there (it may mean
+   only "has not opted out") are not counted as a subscription in any cell, whereas a 2026-09 line or a v3 line that differs always counts. They also measure how long each trace takes to become visible (polled up to 120 s);
+   every other cell waits at least twice the longest time measured, and at least 8 s. The first line of the section prints what a status
+   update without a legal basis answers (accepted or refused); it draws no conclusion about the account's data privacy setting, which
+   somebody looks up in the real account. Each cell ends with one line: contact made yes/no; a consent shown by
    HubSpot anywhere (a contact property about consent, a subscription status whose legal basis is `CONSENT_WITH_NOTICE` or
    `PROCESS_AND_STORE`; every other basis found that is not in the documented list is printed); a subscription (any type, either
    subscription API, and the controller's own check); where the notice text is stored (the status explanation, a contact property, the
@@ -103,3 +105,12 @@ September 2027. The paths used: the subscription status `/communication-preferen
 `/account-info/2026-09/details` (dated, so with an end date); `/crm/v3/objects/contacts/...` including `gdpr-delete` (legacy semantic
 versions, which HubSpot says are "still supported and available at their previous URLs", no end date found; dated equivalents exist,
 for instance `/crm/objects/2026-09/contacts/gdpr-delete`).
+9. "copy path": the controller's own copy (company, country, use case, page context, a ticked newsletter) is sent through the provider code
+   and the same body is sent raw, in both orders, and then with one part left out at a time (without the context, without company and
+   country, without the use-case field, with only address and names, without the newsletter answer). For each the answer and the status of
+   the contact search are printed, and which sends got no contact.
+10. "newsletter under a notice, by the status API": a form with no legal part, then the subscription set through the status API with the basis
+   `CONSENT_WITH_NOTICE` and the newsletter text as the explanation, with the set-up key and with the product key (a refusal names the
+   missing right). Afterwards: the controller's own check, `hs_legal_basis`, any consent shown by a contact property, the bases found. And a
+   person who unsubscribed earlier: does the same call subscribe them again.
+11. every removal scenario runs on its own made-up contacts, whatever another one found.

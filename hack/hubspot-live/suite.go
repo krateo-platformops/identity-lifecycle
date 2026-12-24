@@ -787,7 +787,7 @@ func (s *suite) statusCells(ctx context.Context, email string) (v3, v26 string) 
 		}
 		_ = json.Unmarshal(b, &d)
 		for _, x := range d.S {
-			if str(x, "id") == strconv.FormatInt(s.typeID, 10) {
+			if idString(x, "id") == strconv.FormatInt(s.typeID, 10) {
 				v3 = str(x, "status") + " basis=" + str(x, "legalBasis")
 			}
 		}
@@ -801,7 +801,7 @@ func (s *suite) statusCells(ctx context.Context, email string) (v3, v26 string) 
 	}
 	_ = json.Unmarshal(b, &d)
 	for _, x := range d.R {
-		if str(x, "subscriptionId") == strconv.FormatInt(s.typeID, 10) {
+		if idString(x, "subscriptionId") == strconv.FormatInt(s.typeID, 10) {
 			v26 = str(x, "status") + " basis=" + str(x, "legalBasis")
 		}
 	}

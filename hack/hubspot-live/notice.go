@@ -146,10 +146,31 @@ func basesOf(st []statusEntry) (found, unknown []string) {
 	return
 }
 
-// subscribedIn lists the subscription statuses that say SUBSCRIBED, whichever type.
-func subscribedIn(st []statusEntry) []string {
+// statusSig identifies a status line by its API, type, status and basis.
+func statusSig(x statusEntry) string { return x.API + "|" + x.ID + "|" + x.Status + "|" + x.Basis }
+
+// idString is an id as text, whether HubSpot wrote it as a string or as a JSON number (fmt.Sprint would turn a large number into 1.2e+07).
+func idString(m map[string]any, k string) string {
+	switch v := m[k].(type) {
+	case nil:
+		return ""
+	case float64:
+		return strconv.FormatFloat(v, 'f', -1, 64)
+	case json.Number:
+		return v.String()
+	}
+	return fmt.Sprint(m[k])
+}
+
+// subscribedIn lists the subscription statuses that say SUBSCRIBED, whichever type. A line of the legacy v3 API that is the same as a line
+// the control (a contact made only through the contacts API, never through a form) shows is not counted: the legacy API may say SUBSCRIBED
+// for "has not opted out". A line of the 2026-09 API always counts.
+func subscribedIn(st []statusEntry, baseline map[string]bool) []string {
 	var out []string
 	for _, x := range st {
+		if x.API == "v3" && baseline[statusSig(x)] {
+			continue
+		}
 		if strings.EqualFold(x.Status, "SUBSCRIBED") {
 			out = append(out, "subscription status ("+x.API+") SUBSCRIBED")
 		}
@@ -349,6 +370,7 @@ type noticeRun struct {
 	blindCons     bool     // control (i) did not show a consent
 	blindSub      bool     // control (ii) did not show a subscription
 	measured      time.Duration
+	v3Baseline    map[string]bool // the v3 status lines of a contact made only through the contacts API
 }
 
 // wait is how long a cell waits for HubSpot to write its traces: twice the longest time a control needed, never less than noticeSettle.
@@ -449,9 +471,9 @@ func (s *suite) statusEntries(ctx context.Context, email string) (out []statusEn
 		var d map[string][]map[string]any
 		_ = json.Unmarshal(b, &d)
 		for _, x := range d[a.key] {
-			id := str(x, "id")
+			id := idString(x, "id")
 			if a.name == "2026-09" {
-				id = str(x, "subscriptionId")
+				id = idString(x, "subscriptionId")
 			}
 			out = append(out, statusEntry{a.name, id, str(x, "status"), str(x, "legalBasis"), str(x, "legalBasisExplanation")})
 		}
@@ -641,7 +663,7 @@ func (n *noticeRun) observe(ctx context.Context, email, id string) observation {
 	o.ents, un = n.s.statusEntries(ctx, email)
 	o.unread = append(o.unread, un...)
 	o.consent = consentFindings(o.props, o.ents)
-	o.subscribed = subscribedIn(o.ents)
+	o.subscribed = subscribedIn(o.ents, n.v3Baseline)
 	subs, err := n.s.subscribed(ctx, email)
 	switch {
 	case err != nil:
@@ -760,6 +782,7 @@ func (s *suite) scenarioNotice(ctx context.Context) {
 	} else {
 		s.rep.info(sec, "usable for a notice: summary", strings.Join(yes, "; "))
 	}
+	n.statusNotice(ctx)
 }
 
 // scenarioBasisKept measures what mattered for people who were there before: a contact that already has another legal basis must not
@@ -838,9 +861,10 @@ func (n *noticeRun) runControls(ctx context.Context) {
 	}
 	ctl := []noticeSpec{
 		{name: "control (i): consentToProcess true, no newsletter (a consent must be seen)", guid: s.formExplicit, legal: proc(true, nil), want: "consent", control: "consent"},
-		{name: "control (ii): a newsletter tick only (a subscription must be seen)", guid: s.formExplicit, legal: proc(false, tick), want: "subscription", control: "subscription"},
+		{name: "control (ii): a newsletter tick only (HubSpot is expected to refuse it)", guid: s.formExplicit, legal: proc(false, tick), want: "subscription", control: "subscription"},
 		{name: "control (iii): both", guid: s.formExplicit, legal: proc(true, tick), want: "both", control: "both"},
 	}
+	n.runContactsControl(ctx)
 	for _, sp := range ctl {
 		r := n.cell(ctx, sp)
 		var found []string
@@ -860,29 +884,61 @@ func (n *noticeRun) runControls(ctx context.Context) {
 				s.rep.ok(sec, sp.name, line)
 			}
 		case "subscription":
-			n.blindSub = !r.seen
-			s.rep.check(sec, sp.name, r.seen, line)
+			// HubSpot refuses a newsletter tick without a consent to process, by design: what it answered is printed, nothing is checked.
+			s.rep.info(sec, sp.name, line)
 		default:
+			// The subscription control is the way that works: consent to process true and the tick.
+			n.blindSub = len(r.subscribed) == 0
 			s.rep.check(sec, sp.name, r.seen, line)
 		}
 	}
 	s.rep.info(sec, "wait of every cell", fmt.Sprintf("twice the longest trace time measured (%s), never less than %s: %s", n.measured.Round(time.Second), noticeSettle, n.wait()))
 }
 
-// legalSetting finds out by itself whether the account requires a legal basis ("data privacy settings"): a subscription status update
-// WITHOUT a legal basis, for a made-up address. Refused means the setting is on. The result is the first line of the section.
+// legalSetting prints what a status update WITHOUT a legal basis, for a made-up address, answers. It draws no conclusion about the
+// account's data privacy setting: an accepted update does not prove that the setting is off.
 func (s *suite) legalSetting(ctx context.Context) {
 	email := s.newEmail("lb")
+	const name = "status update without a legal basis"
 	st, b, err := s.admin.do(ctx, "POST", "/communication-preferences/2026-09/statuses/"+url.PathEscape(email), map[string]any{
 		"channel": "EMAIL", "subscriptionId": s.typeID, "statusState": "SUBSCRIBED"})
 	switch {
 	case err != nil:
-		s.rep.info(noticeSec, "account setting: legal basis required", "UNDECIDED: the probe was not answered: "+redact(err.Error()))
+		s.rep.info(noticeSec, name, "not answered: "+redact(err.Error()))
 	case st >= 200 && st < 300:
-		s.rep.info(noticeSec, "account setting: legal basis required", "OFF (data privacy settings): a status update without a legal basis was accepted; made-up address, unsubscribed again: "+s.unsubscribe(ctx, email))
-	case st == 400 || st == 422:
-		s.rep.info(noticeSec, "account setting: legal basis required", "ON (data privacy settings): a status update without a legal basis was refused: "+errText(b))
+		s.rep.info(noticeSec, name, fmt.Sprintf("an update without a legal basis was accepted (status %d); this says nothing about the account's setting; made-up address, unsubscribed again: %s", st, s.unsubscribe(ctx, email)))
 	default:
-		s.rep.info(noticeSec, "account setting: legal basis required", fmt.Sprintf("UNDECIDED: the probe answered %d %s%s", st, errText(b), scopeNote(b)))
+		s.rep.info(noticeSec, name, fmt.Sprintf("an update without a legal basis was refused (status %d %s%s); this alone does not name the setting", st, errText(b), scopeNote(b)))
 	}
+}
+
+// runContactsControl makes a contact only through the contacts API, never through a form, and reads it in both subscription APIs. The
+// legacy v3 lines it shows are the baseline: a cell counts as subscribed only by the 2026-09 API or by a v3 line that differs.
+func (n *noticeRun) runContactsControl(ctx context.Context) {
+	s := n.s
+	const name = "control (0): a contact made only through the contacts API"
+	email := s.newEmail("ctl0")
+	if err := s.createContact(ctx, email); err != nil {
+		s.rep.info(noticeSec, name, "the contact could not be made: "+redact(err.Error())+" | no baseline: every v3 line counts")
+		return
+	}
+	time.Sleep(n.wait())
+	ents, unread := s.statusEntries(ctx, email)
+	var lines []string
+	for _, x := range ents {
+		lines = append(lines, fmt.Sprintf("%s id %s %s basis %q", x.API, x.ID, x.Status, x.Basis))
+	}
+	if len(unread) > 0 {
+		s.rep.info(noticeSec, name, "not every read was answered ("+strings.Join(unread, "; ")+") | no baseline: every v3 line counts | seen: "+strings.Join(lines, "; "))
+		return
+	}
+	n.v3Baseline = map[string]bool{}
+	same := 0
+	for _, x := range ents {
+		if x.API == "v3" && strings.EqualFold(x.Status, "SUBSCRIBED") {
+			n.v3Baseline[statusSig(x)] = true
+			same++
+		}
+	}
+	s.rep.info(noticeSec, name, fmt.Sprintf("%d status lines, %d of them v3 lines that say SUBSCRIBED: those are not counted as a subscription in any cell; 2026-09 lines always count | seen: %s", len(ents), same, strings.Join(lines, "; ")))
 }

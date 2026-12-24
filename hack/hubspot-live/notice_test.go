@@ -129,6 +129,13 @@ type standIn struct {
 	idOf      map[string]string // email -> object id
 }
 
+func (f *standIn) typeID() any {
+	if f.idNum != 0 {
+		return f.idNum
+	}
+	return "5"
+}
+
 func newStandIn() *standIn {
 	return &standIn{contacts: map[string]map[string]string{}, subs: map[string]bool{}, explained: map[string]string{}, ids: map[string]string{}, idOf: map[string]string{}}
 }
@@ -259,6 +266,12 @@ func (f *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			write(400, map[string]string{"message": "a legal basis is required"})
 			return
 		}
+		switch in["statusState"] {
+		case "SUBSCRIBED":
+			f.subs[emailOf("/communication-preferences/2026-09/statuses/")] = true
+		case "UNSUBSCRIBED":
+			delete(f.subs, emailOf("/communication-preferences/2026-09/statuses/"))
+		}
 		write(200, map[string]string{"status": "ok"})
 	case r.Method == "GET" && strings.HasPrefix(p, "/communication-preferences/v3/status/email/") && f.v3Status != 0:
 		write(f.v3Status, map[string]any{"message": "no", "context": map[string][]string{"requiredScopes": {"communication_preferences.read"}}})
@@ -268,14 +281,17 @@ func (f *standIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if f.subs[e] {
 			st = "SUBSCRIBED"
 		}
-		write(200, map[string]any{"subscriptionStatuses": []map[string]string{{"id": "5", "status": st, "legalBasis": "", "legalBasisExplanation": f.explained[e]}}})
+		if f.v3Always {
+			st = "SUBSCRIBED" // the legacy API says SUBSCRIBED for "has not opted out", form or no form
+		}
+		write(200, map[string]any{"subscriptionStatuses": []map[string]any{{"id": f.typeID(), "status": st, "legalBasis": "", "legalBasisExplanation": f.explained[e]}}})
 	case r.Method == "GET" && strings.HasPrefix(p, "/communication-preferences/2026-09/statuses/"):
 		e := emailOf("/communication-preferences/2026-09/statuses/")
 		st, basis := "NOT_SPECIFIED", ""
 		if f.subs[e] {
 			st, basis = "SUBSCRIBED", "CONSENT_WITH_NOTICE"
 		}
-		write(200, map[string]any{"status": "COMPLETE", "numErrors": 0, "results": []map[string]string{{"subscriptionId": "5", "status": st, "legalBasis": basis, "legalBasisExplanation": f.explained[e]}}})
+		write(200, map[string]any{"status": "COMPLETE", "numErrors": 0, "results": []map[string]any{{"subscriptionId": f.typeID(), "status": st, "legalBasis": basis, "legalBasisExplanation": f.explained[e]}}})
 	case r.Method == "GET" && strings.HasPrefix(p, "/form-integrations/v1/submissions/forms/"):
 		var res []map[string]any
 		for e := range f.contacts {
@@ -384,7 +400,7 @@ func TestTheScenarioRunsEveryCellAndPrintsTheTableAndKeepsTheControlsHonest(t *t
 	s.scenarioNotice(context.Background())
 	var rows []string
 	for _, r := range s.rep.rows {
-		if r.section == "hs_legal_basis" {
+		if r.section == "hs_legal_basis" || strings.HasPrefix(r.section, "newsletter under a notice") {
 			continue
 		}
 		if r.section != noticeSec {
@@ -400,7 +416,7 @@ func TestTheScenarioRunsEveryCellAndPrintsTheTableAndKeepsTheControlsHonest(t *t
 		"legalBasis CUSTOMER, form without legal part", "legalBasis LEAD, legitimate-interest form", "control: a legalBasis HubSpot does not allow",
 		"no newsletter configured: legitimate interest without a subscription type", "a long text: 4096 characters", "control: 4097 characters",
 		"the person already has a contact", "the same person submits twice", "control (i): consentToProcess true", "control (ii): a newsletter tick only", "control (iii): both",
-		"account setting: legal basis required",
+		"status update without a legal basis", "control (0): a contact made only through the contacts API",
 		"d: no legal part, then the legal basis Basis_A set by the product key", "d: no legal part, then the legal basis Basis_B set by the product key",
 		"usable for a notice: summary",
 	} {
@@ -555,9 +571,9 @@ func TestTheControlsAreMeasuredFirstAndTheSummaryListsOnlyYes(t *testing.T) {
 			t.Errorf("%s: %s", r.name, r.text)
 		}
 	}
-	if len(names) < 5 || names[0] != "account setting: legal basis required" || !strings.HasPrefix(names[1], "control (i)") ||
-		!strings.HasPrefix(names[2], "control (ii)") || !strings.HasPrefix(names[3], "control (iii)") {
-		t.Fatalf("the order: %v", names[:5])
+	if len(names) < 6 || names[0] != "status update without a legal basis" || !strings.HasPrefix(names[1], "control (0)") ||
+		!strings.HasPrefix(names[2], "control (i)") || !strings.HasPrefix(names[3], "control (ii)") || !strings.HasPrefix(names[4], "control (iii)") {
+		t.Fatalf("the order: %v", names[:6])
 	}
 	for _, r := range s.rep.rows {
 		if r.name == "control (i): consentToProcess true, no newsletter (a consent must be seen)" && !strings.Contains(r.text, "seen at:") {
@@ -566,15 +582,19 @@ func TestTheControlsAreMeasuredFirstAndTheSummaryListsOnlyYes(t *testing.T) {
 	}
 }
 
-func TestTheAccountSettingIsFoundByAStatusUpdateWithoutALegalBasis(t *testing.T) {
-	for _, on := range []bool{true, false} {
+func TestTheStatusUpdateWithoutALegalBasisPrintsTheAnswerAndNoConclusionAboutTheSetting(t *testing.T) {
+	for _, refuse := range []bool{true, false} {
 		f := newStandIn()
-		f.needBasis = on
+		f.needBasis = refuse
 		s := noticeSuite(t, f)
 		s.legalSetting(context.Background())
 		got := s.rep.rows[0].text
-		if on && !strings.HasPrefix(got, "ON") || !on && !strings.HasPrefix(got, "OFF") {
-			t.Errorf("needBasis=%v: %s", on, got)
+		want := "was accepted"
+		if refuse {
+			want = "was refused"
+		}
+		if !strings.Contains(got, want) || strings.Contains(got, "ON") || strings.Contains(got, "OFF") {
+			t.Errorf("refuse=%v: %s", refuse, got)
 		}
 	}
 }
@@ -600,5 +620,108 @@ func TestA404IsUnreadUntilTheApiAnsweredAndNoneAfterwards(t *testing.T) {
 	s.apiOK = map[string]bool{"v3": true}
 	if _, un := s.statusEntries(context.Background(), "x@example.com"); len(un) != 0 {
 		t.Fatalf("a 404 from an API that answered in a control is none: %v", un)
+	}
+}
+
+func TestAStatusCellReadsANumericSubscriptionId(t *testing.T) {
+	f := newStandIn()
+	f.idNum = 12345678 // fmt.Sprint of this as a float64 is 1.2345678e+07
+	s := noticeSuite(t, f)
+	s.typeID = 12345678
+	f.subs["a@example.com"] = true
+	v3, v26 := s.statusCells(context.Background(), "a@example.com")
+	if !strings.HasPrefix(v3, "SUBSCRIBED") || !strings.HasPrefix(v26, "SUBSCRIBED") {
+		t.Fatalf("v3 %q, 2026-09 %q", v3, v26)
+	}
+	if got := idString(map[string]any{"id": float64(12345678)}, "id"); got != "12345678" {
+		t.Fatalf("%q", got)
+	}
+}
+
+func TestAV3LineThatTheContactsApiControlAlsoShowsIsNotASubscription(t *testing.T) {
+	f := newStandIn()
+	f.v3Always = true
+	s := noticeSuite(t, f)
+	n := &noticeRun{s: s, names: []string{"hs_legal_basis", "hs_consent_x", "email"}}
+	n.runContactsControl(context.Background())
+	if len(n.v3Baseline) == 0 {
+		t.Fatal("the control shows v3 lines that say SUBSCRIBED: they are the baseline")
+	}
+	r := n.cell(context.Background(), noticeSpec{name: "x", guid: "gn"})
+	if len(r.subscribed) != 0 || r.verdict() != "yes" {
+		t.Fatalf("a v3 line like the control's is not a subscription: %s", r.line())
+	}
+	ticked := map[string]any{"consent": map[string]any{"consentToProcess": true, "text": noticeText,
+		"communications": []map[string]any{{"value": true, "subscriptionTypeId": 5, "text": "n"}}}}
+	r = n.cell(context.Background(), noticeSpec{name: "t", guid: "ge", legal: ticked})
+	if len(r.subscribed) == 0 || r.verdict() != "no" {
+		t.Fatalf("the 2026-09 line still counts: %s", r.line())
+	}
+	// without the baseline the same untouched contact is "subscribed" by the v3 line
+	n2 := &noticeRun{s: s, names: []string{"hs_legal_basis", "email"}}
+	if r := n2.cell(context.Background(), noticeSpec{name: "y", guid: "gn"}); len(r.subscribed) == 0 {
+		t.Fatalf("with no baseline every v3 line counts: %s", r.line())
+	}
+}
+
+func TestControlTwoIsOnlyInformationAndTheSubscriptionControlIsTheOneThatWorks(t *testing.T) {
+	s := noticeSuite(t, newStandIn())
+	n := &noticeRun{s: s, names: []string{"hs_legal_basis", "hs_consent_x", "email"}}
+	n.runControls(context.Background())
+	for _, r := range s.rep.rows {
+		if strings.HasPrefix(r.name, "control (ii)") && r.status != "INFO" {
+			t.Errorf("control (ii) is information: %s %s", r.status, r.text)
+		}
+	}
+	if n.blindSub || n.blindCons {
+		t.Error("the stand-in shows a consent and a subscription")
+	}
+}
+
+func TestTheBodyVariantsLeaveOutOnePartAtATime(t *testing.T) {
+	cl := hubspot.New(hubspot.Config{PageURI: "https://example.com/p", PageName: "n", ProcessingConsentText: "p", NewsletterSubscriptionTypeID: 5, NewsletterConsentText: "n"})
+	body, err := cl.SubmissionBody(hubspot.Submission{Email: "a@example.com", FirstName: "A", Company: "C", Country: "IT", UseCase: "u", ConsentProcessing: true, ConsentNewsletter: true}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name string
+		got  []byte
+		must []string
+		not  []string
+	}{
+		{"context", bodyVariant(body, true, nil, false), []string{"company", "communications"}, []string{"pageUri"}},
+		{"fields", bodyVariant(body, false, []string{"company", "country"}, false), []string{"pageUri", "krateo_demo_use_case"}, []string{"\"company\"", "\"country\""}},
+		{"comms", bodyVariant(body, false, nil, true), []string{"consentToProcess"}, []string{"communications"}},
+	} {
+		for _, m := range c.must {
+			if !strings.Contains(string(c.got), m) {
+				t.Errorf("%s: %q must stay in %s", c.name, m, c.got)
+			}
+		}
+		for _, m := range c.not {
+			if strings.Contains(string(c.got), m) {
+				t.Errorf("%s: %q must go from %s", c.name, m, c.got)
+			}
+		}
+	}
+}
+
+func TestTheStatusNoticeProbeRunsWithBothKeysAndThePersonWhoUnsubscribed(t *testing.T) {
+	s := noticeSuite(t, newStandIn())
+	s.cfg = hubspot.Config{NewsletterConsentText: "Newsletter."}
+	n := &noticeRun{s: s, names: []string{"hs_legal_basis", "hs_consent_x", "email"}}
+	n.statusNotice(context.Background())
+	got := map[string]string{}
+	for _, r := range s.rep.rows {
+		got[r.name] = r.text
+	}
+	for _, k := range []string{"set-up key", "product key"} {
+		if !strings.Contains(got[k], "status 200") || !strings.Contains(got[k], "subscribed true") || !strings.Contains(got[k], "hs_legal_basis \"\"") {
+			t.Errorf("%s: %s", k, got[k])
+		}
+	}
+	if !strings.Contains(got["a person who unsubscribed earlier"], "the same call again: status 200") {
+		t.Errorf("%s", got["a person who unsubscribed earlier"])
 	}
 }
