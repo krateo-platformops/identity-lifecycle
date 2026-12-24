@@ -930,17 +930,18 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 	for _, clientID := range clients {
 		w, err := gw.RevokeClientGrant(ctx, username, clientID)
 		if err != nil {
-			e.emitIdP(ctx, cr, auditActionRevokeClient, "delete", w, err)
+			e.emitIdPOnce(ctx, cr, auditActionRevokeClient, "delete", clientID, w, err)
 			return fmt.Errorf("cannot revoke client grant: %w", err)
 		}
 		if !w.Sent() || w.Status == http.StatusNotFound {
+			e.forgetFailure(cr, auditActionRevokeClient, clientID)
 			e.excluded.Add(ctx, auditActionRevokeClient, auditing.ReasonAlreadyApplied, 1)
 			continue
 		}
 		e.log.Info("Revoked client grant", "clientId", clientID)
 		e.rec.Event(cr, plumbingevent.Normal(reasonClientGrantRevoked, actionRevokeGrant,
 			fmt.Sprintf("revoked client %q for user %q (consent and offline sessions)", clientID, username)))
-		e.emitIdP(ctx, cr, auditActionRevokeClient, "delete", w, nil)
+		e.emitIdPOnce(ctx, cr, auditActionRevokeClient, "delete", clientID, w, nil)
 	}
 
 	if names.changed {
@@ -1017,6 +1018,7 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 			namespace: rb.Namespace, name: rb.Name, uid: string(rb.UID), resourceVersion: rb.ResourceVersion}
 		err := e.kube.Delete(ctx, rb, foreground, asSeen(rb))
 		if apierrors.IsNotFound(err) {
+			e.forgetFailure(cr, auditActionRevokeBinding, objectKey(ref))
 			e.excluded.Add(ctx, auditActionRevokeBinding, auditing.ReasonAlreadyApplied, 1)
 			continue
 		}
@@ -1041,6 +1043,7 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 			name: crb.Name, uid: string(crb.UID), resourceVersion: crb.ResourceVersion}
 		err := e.kube.Delete(ctx, crb, foreground, asSeen(crb))
 		if apierrors.IsNotFound(err) {
+			e.forgetFailure(cr, auditActionRevokeBinding, objectKey(ref))
 			e.excluded.Add(ctx, auditActionRevokeBinding, auditing.ReasonAlreadyApplied, 1)
 			continue
 		}
@@ -1068,12 +1071,13 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 		} else {
 			err = ri.Delete(ctx, item.name, seen)
 		}
+		ref := objectRef{group: item.gvr.Group, version: item.gvr.Version, resource: item.gvr.Resource, kind: item.kind,
+			namespace: item.namespace, name: item.name, uid: item.uid, resourceVersion: item.resourceVersion}
 		if apierrors.IsNotFound(err) {
+			e.forgetFailure(cr, auditActionRevokeIdentity, objectKey(ref))
 			e.excluded.Add(ctx, auditActionRevokeIdentity, auditing.ReasonAlreadyApplied, 1)
 			continue
 		}
-		ref := objectRef{group: item.gvr.Group, version: item.gvr.Version, resource: item.gvr.Resource, kind: item.kind,
-			namespace: item.namespace, name: item.name, uid: item.uid, resourceVersion: item.resourceVersion}
 		e.emitDelete(ctx, cr, auditActionRevokeIdentity, ref, err)
 		if err != nil {
 			errs = append(errs, e.notDeleted(cr, item.kind, item.namespace, item.name, item.uid,

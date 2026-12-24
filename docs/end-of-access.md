@@ -23,6 +23,8 @@ At every pass over a Deactivated person, also after `GrantsRemoved` is `True`:
    mark off, the next pass sets it again.
 3. **Delete**: RoleBindings and ClusterRoleBindings with a `User` subject that is one of the person's usernames (and, as before, the ones
    that carry the user label, and the identity resources named in `spec.identityResources`). Never by group.
+   A deletion, a mark or a revocation that is refused and tried again at the next pass is recorded in the audit trail once, as long as the refusal does not change (same object, same
+   status and reason): a success, the object being gone, or another kind of refusal records the next one. The log of the controller has a line for every try. (Kept in memory: after a restart one record is written again.)
 4. **Look again** at least ten seconds after the last deletion or mark. The policies that make bindings may bring one back within seconds
    when they do not know the mark. A binding that is there again is deleted once more, the trigger annotation of the namespace is changed
    (`accessMark.triggerAnnotation`, the current time) so that the policies look at the namespace again, and after five passes in a row

@@ -2,12 +2,14 @@ package userlifecycle
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/krateo-platformops/audit"
 	userlifecyclev1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/userlifecycle/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 )
 
 // The audit record of each write site, schema v1 (krateo-platformops/audit
@@ -20,7 +22,10 @@ import (
 // apiserver error text.
 //
 // Every write is recorded, a failed one included: a failed de-provisioning
-// step is what an auditor looks for. A write that finds its effect already
+// step is what an auditor looks for. A refusal that is tried again and does not
+// change (same object, same status and reason) is recorded once, not on every
+// try; a success, the object being gone, or another kind of refusal records the
+// next one (in memory: after a restart one record is written again). A write that finds its effect already
 // there sends nothing (the IdP gateway is idempotent) or answers NotFound
 // (an object already deleted): it changed nothing, so it is counted under
 // auditing.MetricExcluded and not recorded (the AUDIT-7 predicate,
@@ -62,6 +67,14 @@ func causeOf(cr *userlifecyclev1alpha1.UserLifecycle) audit.CauseRef {
 	}
 }
 
+// objectKey is what a refused delete is remembered by: the object's uid, else its place.
+func objectKey(ref objectRef) string {
+	if ref.uid != "" {
+		return ref.uid
+	}
+	return ref.resource + "/" + ref.namespace + "/" + ref.name
+}
+
 // objectRef names the Kubernetes object a delete record is about.
 type objectRef struct {
 	group, version, resource, kind string
@@ -79,6 +92,39 @@ func (e *external) preview(ctx context.Context, namespace string) audit.Preview 
 		e.previews = &auditing.Previews{}
 	}
 	return e.previews.Get(ctx, e.apiReader, namespace)
+}
+
+// failureKey names what a refusal is remembered for: the UserLifecycle, the action and the object.
+func failureKey(cr *userlifecyclev1alpha1.UserLifecycle, action, object string) string {
+	return string(cr.UID) + "/" + action + "/" + object
+}
+
+// forgetFailure: the object is gone (or the write worked): its next refusal is recorded again.
+func (e *external) forgetFailure(cr *userlifecyclev1alpha1.UserLifecycle, action, object string) {
+	e.back.clearFailure(failureKey(cr, action, object))
+}
+
+// repeatedKube says whether a failed write to the apiserver is a refusal of the kind that was recorded last for this object: the status
+// and the reason are compared, never the text (it can hold values that change at every try). A write that worked clears it.
+func (e *external) repeatedKube(cr *userlifecyclev1alpha1.UserLifecycle, action, object string, err error) bool {
+	key := failureKey(cr, action, object)
+	if err == nil {
+		e.back.clearFailure(key)
+		return false
+	}
+	return e.back.sameFailure(key, fmt.Sprintf("%d/%s", auditing.StatusCode(err), apierrors.ReasonForError(err)))
+}
+
+// emitIdPOnce is emitIdP for a write about one object (a client) that is tried again at every pass: a refusal of the kind that was recorded
+// last (the status the provider answered) is not recorded again.
+func (e *external) emitIdPOnce(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, action, verb, object string, w idp.Write, err error) {
+	key := failureKey(cr, action, object)
+	if err == nil {
+		e.back.clearFailure(key)
+	} else if e.back.sameFailure(key, fmt.Sprintf("%d", w.Status)) {
+		return
+	}
+	e.emitIdP(ctx, cr, action, verb, w, err)
 }
 
 // emitIdP records a write sent to the identity provider (or attempted: a
@@ -106,6 +152,9 @@ func (e *external) emitIdP(ctx context.Context, cr *userlifecyclev1alpha1.UserLi
 // emitDelete records a delete sent to the apiserver: the object deleted, the
 // user it belonged to as the affected user.
 func (e *external) emitDelete(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, action string, ref objectRef, err error) {
+	if e.repeatedKube(cr, action, objectKey(ref), err) {
+		return
+	}
 	outcome, status := auditing.KubeOutcome(err)
 	e.audit.Emit(ctx, audit.Event{
 		Message:               body(action, outcome),
@@ -132,6 +181,9 @@ func (e *external) emitDelete(ctx context.Context, cr *userlifecyclev1alpha1.Use
 // UserLifecycle the cause. One record per change that was really made (or tried): a namespace that already has the mark is not
 // written, so it is not recorded.
 func (e *external) emitMark(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, action string, ns *corev1.Namespace, err error) {
+	if e.repeatedKube(cr, action, "namespace/"+ns.Name, err) {
+		return
+	}
 	outcome, status := auditing.KubeOutcome(err)
 	e.audit.Emit(ctx, audit.Event{
 		Message:               body(action, outcome),

@@ -150,6 +150,35 @@ type passCounter struct {
 	mu      sync.Mutex
 	n       map[types.UID]int
 	refused map[types.UID]map[string]bool
+	failed  map[string]string // the kind of the last failure that was recorded in the audit trail, per UserLifecycle, action and object
+}
+
+// sameFailure says whether a failure of this kind is the one that was recorded last for the key; if it is not, it is noted as the one
+// recorded now. An unchanged refusal is recorded once, not on every try. Memory only: after a restart one record is written again.
+func (c *passCounter) sameFailure(key, kind string) bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.failed[key] == kind {
+		return true
+	}
+	if c.failed == nil {
+		c.failed = map[string]string{}
+	}
+	c.failed[key] = kind
+	return false
+}
+
+// clearFailure: the write worked, or the object is gone: the next failure for the key is recorded again.
+func (c *passCounter) clearFailure(key string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.failed, key)
 }
 
 // refuse notes a grant whose deletion failed.
