@@ -62,29 +62,23 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # The released versions the upgrade arm starts from: ONE line each. Adding the next release is one more line here
+        # (the script derives what it expects from the version as a number, hack/e2e-upgrade-arm.sh).
+        arm:
+          - upgrade
+        from:
+          - "0.8.1"
+          - "0.10.0"
+          - "0.18.0"
+          - "0.19.0"
+          - "0.20.0"
+          - "0.21.0"
+          - "0.24.0"
         include:
           - arm: fresh
             from: ""
-            min_pass: "505"
-          - arm: upgrade
-            from: "0.8.1"
-            min_pass: "185"
+          - from: "0.8.1"
             keycloak: "quay.io/keycloak/keycloak:26.6.3@sha256:9b0330756022422149aa6502eb2def8cd47c6e1b000c7c65cdb13e7c0133e992"
-          - arm: upgrade
-            from: "0.10.0"
-            min_pass: "185"
-          - arm: upgrade
-            from: "0.18.0"
-            min_pass: "185"
-          - arm: upgrade
-            from: "0.19.0"
-            min_pass: "185"
-          - arm: upgrade
-            from: "0.20.0"
-            min_pass: "185"
-          - arm: upgrade
-            from: "0.21.0"
-            min_pass: "185"
     env:
       UPGRADE_FROM: ${{ matrix.from && (inputs.from_version || matrix.from) || '' }}
       SAAS_COMMIT: 0671dd0804e68a40408730de4664efdeb5028205
@@ -160,8 +154,8 @@ jobs:
           grep -qE '^SUMMARY FAILS=0( |$)' "$RUNNER_TEMP/e2e.log"
           if [ -n "$UPGRADE_FROM" ]; then pat='^UPGRADE PASS'; else pat='^PASS '; fi
           n=$(grep -c "$pat" "$RUNNER_TEMP/e2e.log")
-          echo "$n lines match $pat (floor ${{ matrix.min_pass }})"
-          test "$n" -ge "${{ matrix.min_pass }}"
+          echo "$n lines match $pat (floor ${{ matrix.arm == 'fresh' && '505' || '185' }})"
+          test "$n" -ge "${{ matrix.arm == 'fresh' && '505' || '185' }}"
           # Only the IDE sign-in blocks may be skipped, for the one stated reason; any other SKIPPED line fails.
           grep '^SKIPPED' "$RUNNER_TEMP/e2e.log" || true
           if grep '^SKIPPED' "$RUNNER_TEMP/e2e.log" | grep -qv 'BRIDGE_RENDERED is unset'; then echo "::error::an unexpected skip"; exit 1; fi
