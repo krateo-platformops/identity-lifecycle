@@ -698,11 +698,19 @@ func refsTextNames(names []string) string {
 }
 
 // commitLastDeletion writes status.lastGrantDeletedAt to the API server, as a write of its own, before the first deletion of a pass is
-// sent: the status of Update is saved by the runtime only afterwards, and would be lost in a crash. When the write fails nothing is deleted
-// in this pass. The object in hand takes over the new resourceVersion, so that the runtime's own write after the pass does not conflict.
+// sent: the status of Update is saved by the runtime only afterwards, and would be lost in a crash. The write carries the resourceVersion of the
+// object in hand: when the stored object is newer, or the write fails for any other reason, nothing is deleted in this pass. The object in
+// hand takes over the new resourceVersion, so that the runtime's own write after the pass does not conflict.
 func (e *external) commitLastDeletion(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle) error {
 	at := metav1.NewTime(e.clock())
-	body, err := json.Marshal(map[string]any{"status": map[string]any{"lastGrantDeletedAt": at}})
+	patch := map[string]any{"status": map[string]any{"lastGrantDeletedAt": at}}
+	if rv := cr.GetResourceVersion(); rv != "" {
+		// Only on the object as it was read: a status that was written since (a return to Active, the time of a disabling) is not
+		// overwritten, and nothing is deleted from a pass that started from an older state. The conflict ends the pass; the next one
+		// starts from the newer object.
+		patch["metadata"] = map[string]any{"resourceVersion": rv}
+	}
+	body, err := json.Marshal(patch)
 	if err != nil {
 		return err
 	}

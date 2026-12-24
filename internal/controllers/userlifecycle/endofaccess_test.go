@@ -1858,3 +1858,39 @@ func TestTheWindowCountsFromTheDisablingThatHappened(t *testing.T) {
 	x.passes(t, 3)
 	x.wantCond(t, "True", "NothingLeft")
 }
+
+// The time of a deletion is written to the object as it was read: when the stored object is newer, the pass ends before anything is
+// deleted, and what was written meanwhile stays.
+func TestAPassFromAnOlderObjectDeletesNothing(t *testing.T) {
+	x := newEndFx(t, fullEnd())
+	x.makeBinding(t, "owned")
+	stale, err := x.get(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newer, _ := x.get(t)
+	when := metav1.NewTime(x.clk.Now().Add(-time.Minute))
+	newer.Status.AccountDisabledAt, newer.Status.SessionsLoggedOutAt = &when, &when
+	if err := x.e.kube.Status().Update(context.Background(), newer); err != nil {
+		t.Fatal(err)
+	}
+	err = x.e.Update(context.Background(), stale)
+	if !apierrors.IsConflict(err) {
+		t.Fatalf("Update from an older object: %v, want a conflict", err)
+	}
+	if !x.hasBinding(t, "owned", "generated") {
+		t.Fatal("a binding was deleted by a pass that started from an older object")
+	}
+	got, _ := x.get(t)
+	if got.Status.AccountDisabledAt == nil || !got.Status.AccountDisabledAt.Time.Equal(when.Time) || got.Status.SessionsLoggedOutAt == nil || !got.Status.SessionsLoggedOutAt.Time.Equal(when.Time) {
+		t.Fatalf("the newer status was overwritten: disabled %v, logged out %v", got.Status.AccountDisabledAt, got.Status.SessionsLoggedOutAt)
+	}
+	if got.Status.LastGrantDeletedAt != nil {
+		t.Fatal("the time of a deletion was written although nothing was deleted")
+	}
+	// The next pass starts from the newer object and deletes.
+	x.pass(t)
+	if x.hasBinding(t, "owned", "generated") {
+		t.Fatal("the next pass did not delete the binding")
+	}
+}
