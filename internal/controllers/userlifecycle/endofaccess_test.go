@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"reflect"
 	"slices"
 	"strings"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/krateo-platformops/audit"
 	plumbingevent "github.com/krateo-platformops/plumbing/kubeutil/event"
+	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
 	"github.com/krateo-platformops/provider-runtime/pkg/logging"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
@@ -114,15 +116,20 @@ type endFx struct {
 	clk             *testClock
 	ev              *eventLog
 	log             *recLog
-	failPatch       bool     // a write to a Namespace is refused
-	failName        string   // only a write to this Namespace is refused
-	failList        bool     // listing Namespaces is refused
-	noPolicy        bool     // the dry run is accepted: no policy is in force
-	policyElsewhere bool     // the dry run is refused, but not by our policy
-	failFinal       bool     // the paged read before True fails (410)
-	finalReads      int      // how many such pages were read
-	failStatusPatch bool     // a status patch of the UserLifecycle is refused
-	calls           []string // "patch ns/<name>" and "delete <name>", in order
+	failPatch       bool   // a write to a Namespace is refused
+	failName        string // only a write to this Namespace is refused
+	failList        bool   // listing Namespaces is refused
+	conflictNS      bool   // a write to a Namespace answers a conflict
+	uidSeq          int
+	serverBehind    time.Duration   // the clock of the API server is this far behind: bindings made by makeBinding carry its time
+	refuse          map[string]bool // the deletion of these bindings is refused
+	statusConflicts int             // this many status patches of the UserLifecycle answer a conflict
+	noPolicy        bool            // the dry run is accepted: no policy is in force
+	policyElsewhere bool            // the dry run is refused, but not by our policy
+	failFinal       bool            // the paged read before True fails (410)
+	finalReads      int             // how many such pages were read
+	failStatusPatch bool            // a status patch of the UserLifecycle is refused
+	calls           []string        // "patch ns/<name>" and "delete <name>", in order
 }
 
 func (x *endFx) funcs() *interceptor.Funcs {
@@ -137,6 +144,9 @@ func (x *endFx) funcs() *interceptor.Funcs {
 						return apierrors.NewForbidden(corev1.Resource("namespaces"), obj.GetName(), errors.New("denied by some other rule"))
 					}
 					return apierrors.NewForbidden(corev1.Resource("namespaces"), obj.GetName(), errors.New("ValidatingAdmissionPolicy '"+testPolicy+"' with binding 'b' denied request: the controller may change the access mark label"))
+				}
+				if x.conflictNS {
+					return apierrors.NewConflict(corev1.Resource("namespaces"), obj.GetName(), errors.New("the object has been modified"))
 				}
 				if x.failPatch || (x.failName != "" && obj.GetName() == x.failName) {
 					return apierrors.NewForbidden(corev1.Resource("namespaces"), obj.GetName(), errors.New("refused: "+at.Identity))
@@ -163,11 +173,19 @@ func (x *endFx) funcs() *interceptor.Funcs {
 					return apierrors.NewServiceUnavailable("status write refused")
 				}
 				x.calls = append(x.calls, "status patch")
+				// A patch of the status of a custom resource has no precondition on metadata.uid: the apiserver ignores it, and so does the fixture.
+				if x.statusConflicts > 0 {
+					x.statusConflicts--
+					return apierrors.NewConflict(userlifecyclev1alpha1.SchemeGroupVersion.WithResource("userlifecycles").GroupResource(), obj.GetName(), errors.New("the object has been modified"))
+				}
 			}
 			return c.SubResource(sub).Patch(ctx, obj, p, opts...)
 		},
 		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 			x.calls = append(x.calls, "delete "+obj.GetName())
+			if x.refuse[obj.GetName()] {
+				return apierrors.NewForbidden(rbacv1.Resource("rolebindings"), obj.GetName(), errors.New("refused: "+at.Identity))
+			}
 			return c.Delete(ctx, obj, opts...)
 		},
 	}
@@ -192,7 +210,7 @@ func newEndFx(t *testing.T, ul *option.UserLifecycleOptions, change ...func(*use
 	cr := deactivated()
 	cr.Spec.IdentityResources = nil
 	over := metav1.NewTime(x.clk.Now().Add(-time.Hour))
-	cr.Status.DeactivatedAt, cr.Status.AccountDisabledSeenAt = &over, &over // the window of a sign-in in progress is over, unless a test says otherwise
+	cr.Status.DeactivatedAt, cr.Status.AccountDisabledSeenAt, cr.Status.SessionsLoggedOutAt = &over, &over, &over // the window of a sign-in in progress is over, unless a test says otherwise
 	for _, c := range change {
 		c(cr)
 	}
@@ -239,6 +257,9 @@ func (x *endFx) makeBinding(t *testing.T, ns string) {
 	t.Helper()
 	rb := userBinding("generated", at.Affected)
 	rb.Namespace = ns
+	rb.CreationTimestamp = metav1.NewTime(x.clk.Now().Add(-x.serverBehind))
+	x.uidSeq++
+	rb.UID = types.UID(fmt.Sprintf("binding-uid-%d", x.uidSeq))
 	if err := x.e.kube.Create(context.Background(), rb); err != nil && !apierrors.IsAlreadyExists(err) {
 		t.Fatal(err)
 	}
@@ -372,11 +393,13 @@ func TestMarkIsSetBeforeAnythingIsDeleted(t *testing.T) {
 	x := newEndFx(t, fullEnd())
 	x.makeBinding(t, "owned")
 	x.pass(t)
-	if len(x.calls) < 2 || x.calls[0] != "patch ns/owned" {
-		t.Fatalf("calls %v: the first write must be the mark", x.calls)
+	// The time of the mark is written first; the mark comes before the first deletion, and is the only namespace write.
+	mark, firstDelete := slices.Index(x.calls, "patch ns/owned"), slices.IndexFunc(x.calls, func(c string) bool { return strings.HasPrefix(c, "delete") })
+	if mark < 0 || firstDelete < 0 || mark > firstDelete {
+		t.Fatalf("calls %v: the mark must come before the first deletion", x.calls)
 	}
-	for _, c := range x.calls[1:] {
-		if strings.HasPrefix(c, "patch") {
+	for i, c := range x.calls {
+		if strings.HasPrefix(c, "patch") && i != mark {
 			t.Fatalf("calls %v: a second namespace write", x.calls)
 		}
 	}
@@ -876,7 +899,7 @@ func TestNotAskedButInThePlatformsForm(t *testing.T) {
 		func(cr *userlifecyclev1alpha1.UserLifecycle) {
 			cr.Spec.Username = onPlatform
 			over := metav1.NewTime(time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC))
-			cr.Status.DeactivatedAt, cr.Status.AccountDisabledSeenAt = &over, &over
+			cr.Status.DeactivatedAt, cr.Status.AccountDisabledSeenAt, cr.Status.SessionsLoggedOutAt = &over, &over, &over
 		}, onPlatform)
 	clk := &testClock{t: time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)}
 	f.e.ul, f.e.deletions, f.e.back, f.e.now = fullEnd(), &deletionClock{}, &passCounter{}, clk.Now
@@ -949,14 +972,16 @@ func TestDeactivatedAtAndAccessEndsBy(t *testing.T) {
 		"margin zero": {3600, 0, nil, func(c *testClock) time.Time { return c.Now() },
 			func(c *testClock) *time.Time { t := c.Now().Add(time.Hour); return &t }},
 		"lifetime zero, a margin": {0, 900, nil, func(c *testClock) time.Time { return c.Now() }, func(*testClock) *time.Time { return nil }},
-		"deactivated by an old release": {3600, 900, func(cr *userlifecyclev1alpha1.UserLifecycle) { cr.Status.AccountDisabledAt = &disabled },
+		"deactivated by an old release": {3600, 900, func(cr *userlifecyclev1alpha1.UserLifecycle) {
+			cr.Status.AccountDisabledAt, cr.Status.SessionsLoggedOutAt = &disabled, &disabled
+		},
 			func(*testClock) time.Time { return disabled.Time }, func(*testClock) *time.Time { t := disabled.Add(75 * time.Minute); return &t }},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ul := fullEnd()
 			ul.SessionLifetimeSeconds, ul.SessionEndMarginSeconds = c.lifetime, c.margin
 			x := newEndFx(t, ul, func(cr *userlifecyclev1alpha1.UserLifecycle) {
-				cr.Status.DeactivatedAt, cr.Status.AccountDisabledSeenAt = nil, nil
+				cr.Status.DeactivatedAt, cr.Status.AccountDisabledSeenAt, cr.Status.SessionsLoggedOutAt = nil, nil, nil
 				if c.change != nil {
 					c.change(cr)
 				}
@@ -1064,7 +1089,7 @@ func TestActiveTakesTheMarkOff(t *testing.T) {
 
 func TestDecideOrder(t *testing.T) {
 	ok := personNames{ok: true, reason: userlifecyclev1alpha1.ReasonNamesConfirmed}
-	base := endState{names: ok, username: "alice", markOn: true, everyWhere: true, look: DefaultSecondLook}
+	base := endState{names: ok, username: "alice", signedOut: true, markOn: true, everyWhere: true, look: DefaultSecondLook}
 	ref := grantRef{kind: "RoleBinding", namespace: "n", name: "b"}
 	for name, c := range map[string]struct {
 		mutate func(*endState)
@@ -1728,4 +1753,458 @@ func TestAuthnErrorInsideTheWindowIsNeverTrue(t *testing.T) {
 		x.clockPass(t, 11*time.Second) // the second look is at least ten seconds after the last change
 	}
 	x.wantCond(t, "True", "NothingLeft")
+}
+
+// --- what the message of a deleting pass says ----------------------------------
+
+func (x *endFx) message(t *testing.T) string {
+	t.Helper()
+	cr, err := x.get(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cr.GetCondition(userlifecyclev1alpha1.TypeGrantsRemoved).Message
+}
+
+const cameBackText = "had come back since the last deletion"
+
+// A pass that deletes keeps what is known about the person's namespaces in its text: a namespace without an owner is named, with the
+// reason Working, and the end is never reported; then, when the bindings are made again at every pass, the text says that too.
+func TestTheMessageOfADeletingPassKeepsTheUnknownOwner(t *testing.T) {
+	x := newEndFx(t, fullEnd())
+	if err := x.e.kube.Create(context.Background(), tenantNS("no-annotation", "")); err != nil {
+		t.Fatal(err)
+	}
+	var messages []string
+	for i := 1; i <= 4; i++ {
+		x.makeBinding(t, "no-annotation") // the policies make it again: nobody marked the namespace
+		x.clk.Advance(11 * time.Second)
+		x.pass(t)
+		x.wantCond(t, "False", "Working")
+		m := x.message(t)
+		if !strings.Contains(m, "owner unknown") || !strings.Contains(m, "no-annotation") {
+			t.Fatalf("pass %d: the message does not name the namespace without an owner: %q", i, m)
+		}
+		switch {
+		case i == 1 && strings.Contains(m, cameBackText):
+			t.Fatalf("pass 1: nothing had come back yet: %q", m)
+		case i >= 3 && !strings.Contains(m, cameBackText):
+			t.Fatalf("pass %d: the bindings come back at every pass and the message does not say so: %q", i, m)
+		}
+		messages = append(messages, m)
+	}
+	// The same text from pass to pass while nothing changes: the status is not written for it.
+	if messages[2] != messages[3] {
+		t.Fatalf("the message changes from pass to pass:\n%q\n%q", messages[2], messages[3])
+	}
+}
+
+// Without an owner that is unknown the text is the one it always was, and a binding that came back says so.
+func TestTheMessageOfADeletingPassWithoutAnUnknownOwner(t *testing.T) {
+	x := newEndFx(t, fullEnd())
+	x.makeBinding(t, "owned")
+	x.pass(t)
+	if m := x.message(t); strings.Contains(m, "owner unknown") || strings.Contains(m, cameBackText) {
+		t.Fatalf("a first deletion: %q", m)
+	}
+	x.clk.Advance(11 * time.Second)
+	x.pass(t)
+	x.wantCond(t, "True", "NothingLeft")
+	x.clk.Advance(2 * time.Minute)
+	x.makeBinding(t, "owned")
+	x.pass(t)
+	x.wantCond(t, "False", "Working")
+	m := x.message(t)
+	if !strings.Contains(m, cameBackText) || strings.Contains(m, "owner unknown") || !strings.HasPrefix(m, "marked 0 namespace(s) and deleted 1 grant(s)") {
+		t.Fatalf("a binding that came back: %q", m)
+	}
+}
+
+// --- an account that can sign in has not ended anything -------------------------
+
+func (x *endFx) gateway(t *testing.T) *scriptGateway {
+	t.Helper()
+	g, ok := x.e.gw.(*scriptGateway)
+	if !ok {
+		t.Fatalf("the gateway is %T", x.e.gw)
+	}
+	return g
+}
+
+// The account is enabled again after GrantsRemoved was True, and disabling it fails: the condition says so at every pass, never True.
+func TestAnEnabledAccountIsNeverReportedAsEnded(t *testing.T) {
+	x := newEndFx(t, fullEnd())
+	x.passes(t, 2)
+	x.clk.Advance(11 * time.Second)
+	x.pass(t)
+	x.wantCond(t, "True", "NothingLeft")
+	g := x.gateway(t)
+	g.disabled, g.disableErr = false, errors.New("the identity provider is down")
+	for i := 0; i < 3; i++ {
+		x.clk.Advance(time.Minute)
+		x.pass(t)
+		x.wantCond(t, "False", "Working")
+	}
+}
+
+// The first deactivation, disabling fails for longer than the window, and nothing of the person is there: not True, and the end of
+// the window counts from the disabling that finally happens, not from the first pass.
+func TestTheWindowCountsFromTheDisablingThatHappened(t *testing.T) {
+	x := newEndFx(t, fullEnd(), func(cr *userlifecyclev1alpha1.UserLifecycle) {
+		cr.Status.AccountDisabledAt = nil
+	})
+	g := x.gateway(t)
+	g.disabled, g.disableErr = false, errors.New("the identity provider is down")
+	x.pass(t) // the runtime adds its finalizer first
+	for i := 0; i < 4; i++ {
+		x.clk.Advance(5 * time.Minute) // twenty minutes: longer than the window counted from the first pass
+		x.pass(t)
+		x.wantCond(t, "False", "Working")
+	}
+	cr, _ := x.get(t)
+	if cr.Status.AccountDisabledSeenAt != nil || cr.Status.AccessEndsBy != nil {
+		t.Fatalf("an account that is not disabled has a time of its disabling: %v %v", cr.Status.AccountDisabledSeenAt, cr.Status.AccessEndsBy)
+	}
+	g.disableErr = nil // it works again: the lifecycle disables the account
+	x.clk.Advance(time.Minute)
+	x.pass(t)
+	cr, _ = x.get(t)
+	if cr.Status.AccountDisabledAt == nil || !cr.Status.AccountDisabledAt.Time.Equal(x.clk.Now()) {
+		t.Fatalf("accountDisabledAt = %v, want now", cr.Status.AccountDisabledAt)
+	}
+	g.disabled = true
+	for i := 0; i < 4; i++ {
+		x.clk.Advance(2 * time.Minute)
+		x.pass(t)
+		if s, _ := x.cond(t); s == "True" {
+			t.Fatalf("True %d minutes after the account was disabled", 2*(i+1))
+		}
+	}
+	x.clk.Advance(3 * time.Minute)
+	x.passes(t, 3)
+	x.wantCond(t, "True", "NothingLeft")
+}
+
+// The time of a deletion is written to the object as it was read: when the stored object is newer, the pass ends before anything is
+// deleted, and what was written meanwhile stays.
+func TestAPassFromAnOlderObjectDeletesNothing(t *testing.T) {
+	x := newEndFx(t, fullEnd())
+	x.makeBinding(t, "owned")
+	stale, err := x.get(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newer, _ := x.get(t)
+	when := metav1.NewTime(x.clk.Now().Add(-time.Minute))
+	newer.Status.AccountDisabledAt, newer.Status.SessionsLoggedOutAt = &when, &when
+	if err := x.e.kube.Status().Update(context.Background(), newer); err != nil {
+		t.Fatal(err)
+	}
+	err = x.e.Update(context.Background(), stale)
+	if !apierrors.IsConflict(err) {
+		t.Fatalf("Update from an older object: %v, want a conflict", err)
+	}
+	if !x.hasBinding(t, "owned", "generated") {
+		t.Fatal("a binding was deleted by a pass that started from an older object")
+	}
+	got, _ := x.get(t)
+	if got.Status.AccountDisabledAt == nil || !got.Status.AccountDisabledAt.Time.Equal(when.Time) || got.Status.SessionsLoggedOutAt == nil || !got.Status.SessionsLoggedOutAt.Time.Equal(when.Time) {
+		t.Fatalf("the newer status was overwritten: disabled %v, logged out %v", got.Status.AccountDisabledAt, got.Status.SessionsLoggedOutAt)
+	}
+	if got.Status.LastGrantDeletedAt != nil {
+		t.Fatal("the time of a deletion was written although nothing was deleted")
+	}
+	// The next pass starts from the newer object and deletes.
+	x.pass(t)
+	if x.hasBinding(t, "owned", "generated") {
+		t.Fatal("the next pass did not delete the binding")
+	}
+}
+
+// The time of a mark is on the object before the mark is set, so that after a restart (nothing remembered, no condition that says
+// Working) the second look still counts from it.
+func TestTheSecondLookCountsFromTheMarkAfterARestart(t *testing.T) {
+	x := newEndFx(t, fullEnd())
+	x.pass(t) // marks the namespaces of the person
+	cr, err := x.get(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cr.Status.LastMarkSetAt == nil || !cr.Status.LastMarkSetAt.Time.Equal(x.clk.Now()) {
+		t.Fatalf("lastMarkSetAt = %v, want the time of the mark", cr.Status.LastMarkSetAt)
+	}
+	if !x.marked(t, "owned") {
+		t.Fatal("the namespace is not marked")
+	}
+	// A restart: the memory of the controller is gone, and the object has no condition of an earlier pass.
+	cr.Status.Conditions = slices.DeleteFunc(cr.Status.Conditions, func(c commonv1.Condition) bool { return c.Type == userlifecyclev1alpha1.TypeGrantsRemoved })
+	if err := x.e.kube.Status().Update(context.Background(), cr); err != nil {
+		t.Fatal(err)
+	}
+	x.e.deletions = &deletionClock{}
+	x.clk.Advance(3 * time.Second)
+	x.pass(t)
+	x.wantCond(t, "False", "Working")
+	x.clk.Advance(11 * time.Second)
+	x.pass(t)
+	x.wantCond(t, "True", "NothingLeft")
+}
+
+// When the namespaces cannot be listed, what is still there is in status.left of the same pass, not what an earlier pass left.
+func TestMarkListRefusedStillSaysWhatIsLeft(t *testing.T) {
+	x := newEndFx(t, fullEnd())
+	x.failList = true
+	cr, err := x.get(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cr.Status.Left, cr.Status.LeftTotal = nil, nil
+	if _, err := x.e.Observe(context.Background(), cr); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, l := range cr.Status.Left {
+		got = append(got, l.Kind+"/"+l.Namespace+"/"+l.Name)
+	}
+	want := []string{"ClusterRoleBinding//cluster-grant", "RoleBinding/tenant-b/grant-b", "RoleBinding/" + at.SandboxNamespace + "/grant-sandbox"}
+	if !slices.Equal(got, want) || cr.Status.LeftTotal == nil || *cr.Status.LeftTotal != len(want) {
+		t.Fatalf("left %v (total %v), want %v", got, cr.Status.LeftTotal, want)
+	}
+	if c := cr.GetCondition(userlifecyclev1alpha1.TypeGrantsRemoved); c.Reason != userlifecyclev1alpha1.ReasonMarkMissing {
+		t.Fatalf("GrantsRemoved %s/%s, want MarkMissing", c.Status, c.Reason)
+	}
+}
+
+// The last read looks for the names of which it cannot be told whose they are as well.
+func TestTheLastReadLooksForTheNamesOfUnknownOwners(t *testing.T) {
+	x := newEndFx(t, fullEnd())
+	names := personNames{search: []string{"alice"}, suspects: []string{"alicia"}}
+	if got := finalReadNames(names); !slices.Equal(got, []string{"alice", "alicia"}) {
+		t.Fatalf("names of the last read: %v", got)
+	}
+	rb := userBinding("of-suspect", "alicia")
+	rb.Namespace = "owned"
+	if err := x.e.kube.Create(context.Background(), rb); err != nil {
+		t.Fatal(err)
+	}
+	x.e.apiReader = x.e.kube
+	v := x.e.finalRead(context.Background(), finalReadNames(names), verdict{status: metav1.ConditionTrue, reason: userlifecyclev1alpha1.ReasonNothingLeft})
+	if v.status == metav1.ConditionTrue {
+		t.Fatal("True with a binding under the name of an unknown owner")
+	}
+}
+
+// --- the facts of a pass that is cut short -----------------------------------------
+
+// hookedDisable runs something right before the account is disabled (somebody edits the object meanwhile).
+type hookedDisable struct {
+	*enableGateway
+	before func()
+}
+
+func (h *hookedDisable) Disable(ctx context.Context, username string) (idp.Write, error) {
+	if h.before != nil {
+		h.before()
+	}
+	return h.enableGateway.Disable(ctx, username)
+}
+
+func (x *endFx) enablingGateway(t *testing.T) *enableGateway {
+	t.Helper()
+	g := x.gateway(t)
+	eg := &enableGateway{scriptGateway: g, enable: idp.Write{Method: http.MethodPut, Status: http.StatusNoContent}}
+	x.e.gw = eg
+	return eg
+}
+
+// A pass from an older object disables the account and then stops at the conflict: that the account was disabled is stored all the
+// same, what was written meanwhile stays, and the return to Active enables the account again.
+func TestAStaleObjectStillRecordsTheDisabling(t *testing.T) {
+	x := newEndFx(t, fullEnd(), func(cr *userlifecyclev1alpha1.UserLifecycle) {
+		cr.Status.AccountDisabledAt, cr.Status.SessionsLoggedOutAt = nil, nil
+	})
+	x.gateway(t).disabled = false
+	eg := x.enablingGateway(t)
+	x.makeBinding(t, "owned")
+	stale, err := x.get(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newer, _ := x.get(t)
+	when := metav1.NewTime(x.clk.Now().Add(-time.Minute))
+	newer.Status.LastGrantDeletedAt = &when
+	if err := x.e.kube.Status().Update(context.Background(), newer); err != nil {
+		t.Fatal(err)
+	}
+	wantStale(t, x.e.Update(context.Background(), stale))
+	if !x.hasBinding(t, "owned", "generated") {
+		t.Fatal("a binding was deleted by a pass that started from an older object")
+	}
+	got, _ := x.get(t)
+	if got.Status.AccountDisabledAt == nil || !got.Status.AccountDisabledAt.Time.Equal(x.clk.Now()) || got.Status.SessionsLoggedOutAt != nil {
+		t.Fatalf("the disabling is not recorded: disabledAt %v, loggedOutAt %v", got.Status.AccountDisabledAt, got.Status.SessionsLoggedOutAt)
+	}
+	if got.Status.LastGrantDeletedAt == nil || !got.Status.LastGrantDeletedAt.Time.Equal(when.Time) {
+		t.Fatalf("what was written meanwhile did not stay: %v", got.Status.LastGrantDeletedAt)
+	}
+	x.setState(t, userlifecyclev1alpha1.StateActive)
+	x.passes(t, 3)
+	if eg.enables != 1 {
+		t.Fatalf("%d enables after the return to Active, want 1", eg.enables)
+	}
+}
+
+// The object is edited between the disabling and the first deletion: the same.
+func TestAnEditBetweenTheDisablingAndTheDeletionKeepsTheRecord(t *testing.T) {
+	x := newEndFx(t, fullEnd(), func(cr *userlifecyclev1alpha1.UserLifecycle) {
+		cr.Status.AccountDisabledAt, cr.Status.SessionsLoggedOutAt = nil, nil
+	})
+	x.gateway(t).disabled = false
+	eg := x.enablingGateway(t)
+	hook := &hookedDisable{enableGateway: eg}
+	x.e.gw = hook
+	hook.before = func() {
+		cr, _ := x.get(t)
+		cr.Labels = map[string]string{"edited": "meanwhile"}
+		if err := x.e.kube.Update(context.Background(), cr); err != nil {
+			t.Error(err)
+		}
+	}
+	x.makeBinding(t, "owned")
+	cr, _ := x.get(t)
+	wantStale(t, x.e.Update(context.Background(), cr))
+	if !x.hasBinding(t, "owned", "generated") {
+		t.Fatal("a binding was deleted by a pass whose object was edited meanwhile")
+	}
+	got, _ := x.get(t)
+	if got.Status.AccountDisabledAt == nil || got.Labels["edited"] != "meanwhile" {
+		t.Fatalf("disabledAt %v, labels %v", got.Status.AccountDisabledAt, got.Labels)
+	}
+}
+
+// The window and the end of the sessions count from the latest of the times that mark a disabling.
+func TestTheWindowCountsFromTheLatestDisablingTime(t *testing.T) {
+	base := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	ts := func(d time.Duration) *metav1.Time { m := metav1.NewTime(base.Add(d)); return &m }
+	cr := &userlifecyclev1alpha1.UserLifecycle{}
+	cr.Status.AccountDisabledAt, cr.Status.AccountDisabledSeenAt, cr.Status.SessionsLoggedOutAt = ts(-time.Hour), ts(-30*time.Minute), ts(-time.Minute)
+	end, ok := windowEnd(cr)
+	if !ok || !end.Equal(base.Add(-time.Minute+signInWindow)) {
+		t.Fatalf("window end %v (%v), want one minute before base plus the window", end, ok)
+	}
+	cr.Status.SessionsLoggedOutAt = nil
+	if end, _ = windowEnd(cr); !end.Equal(base.Add(-30*time.Minute + signInWindow)) {
+		t.Fatalf("window end %v without a sign-out time", end)
+	}
+}
+
+// With a hook, nothing is reported as ended before the sign-out is recorded.
+func TestTheEndWaitsForTheSignOutToBeRecorded(t *testing.T) {
+	x := newEndFx(t, fullEnd(), func(cr *userlifecyclev1alpha1.UserLifecycle) { cr.Status.SessionsLoggedOutAt = nil })
+	g := x.gateway(t)
+	g.logoutErr = errors.New("the identity provider is down")
+	x.pass(t) // the runtime adds its finalizer first
+	for i := 0; i < 3; i++ {
+		x.clk.Advance(5 * time.Minute)
+		x.pass(t)
+		x.wantCond(t, "False", "Working")
+	}
+	g.logoutErr = nil
+	x.passes(t, 3)
+	x.clk.Advance(11 * time.Minute)
+	x.passes(t, 3)
+	x.wantCond(t, "True", "NothingLeft")
+}
+
+// The control for the tests above: the fixture itself refuses a status patch and a status update that carry an old resourceVersion.
+func TestTheFixtureEnforcesResourceVersions(t *testing.T) {
+	x := newEndFx(t, fullEnd())
+	old, err := x.get(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newer, _ := x.get(t)
+	when := metav1.NewTime(x.clk.Now())
+	newer.Status.LastGrantDeletedAt = &when
+	if err := x.e.kube.Status().Update(context.Background(), newer); err != nil {
+		t.Fatal(err)
+	}
+	body := fmt.Sprintf(`{"metadata":{"resourceVersion":%q},"status":{"lastMarkSetAt":%q}}`, old.GetResourceVersion(), when.Format(time.RFC3339))
+	written := &userlifecyclev1alpha1.UserLifecycle{ObjectMeta: metav1.ObjectMeta{Name: old.Name}}
+	if err := x.e.kube.Status().Patch(context.Background(), written, client.RawPatch(types.MergePatchType, []byte(body))); !apierrors.IsConflict(err) {
+		t.Fatalf("a status patch with an old resourceVersion: %v, want a conflict", err)
+	}
+	old.Status.LastMarkSetAt = &when
+	if err := x.e.kube.Status().Update(context.Background(), old); !apierrors.IsConflict(err) {
+		t.Fatalf("a status update with an old resourceVersion: %v, want a conflict", err)
+	}
+}
+
+// A pass from an older object ends at the conflict of the mark's time: no mark, and no MarkMissing either.
+func TestAStaleObjectSetsNoMark(t *testing.T) {
+	x := newEndFx(t, fullEnd())
+	ctx := context.Background()
+	rbs := &rbacv1.RoleBindingList{}
+	if err := x.e.kube.List(ctx, rbs); err != nil {
+		t.Fatal(err)
+	}
+	for i := range rbs.Items {
+		for _, s := range rbs.Items[i].Subjects {
+			if s.Name == at.Affected {
+				if err := x.e.kube.Delete(ctx, &rbs.Items[i]); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+	crbs := &rbacv1.ClusterRoleBindingList{}
+	if err := x.e.kube.List(ctx, crbs); err != nil {
+		t.Fatal(err)
+	}
+	for i := range crbs.Items {
+		for _, s := range crbs.Items[i].Subjects {
+			if s.Name == at.Affected {
+				if err := x.e.kube.Delete(ctx, &crbs.Items[i]); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+	if x.bindingsOfPerson(t) != 0 {
+		t.Fatal("the person still has bindings")
+	}
+	stale, _ := x.get(t)
+	newer, _ := x.get(t)
+	when := metav1.NewTime(x.clk.Now().Add(-time.Minute))
+	newer.Status.LastGrantDeletedAt = &when
+	if err := x.e.kube.Status().Update(ctx, newer); err != nil {
+		t.Fatal(err)
+	}
+	if err := x.e.Update(ctx, stale); !apierrors.IsConflict(err) {
+		t.Fatalf("Update from an older object: %v, want a conflict", err)
+	}
+	if x.marked(t, "owned") {
+		t.Fatal("a mark was set by a pass that started from an older object")
+	}
+	if c := stale.GetCondition(userlifecyclev1alpha1.TypeGrantsRemoved); c.Reason == userlifecyclev1alpha1.ReasonMarkMissing {
+		t.Fatalf("the conflict was taken for a mark that could not be set: %q", c.Message)
+	}
+}
+
+// Every path that stores the names has the time of the answer: the names that are determined carry one; a person without an account
+// has none stored (nothing is determined).
+func TestDeterminedNamesCarryTheTimeOfTheAnswer(t *testing.T) {
+	names := &fakeNames{answers: map[string]authn.Verdict{onPlatform: claimedBy(authn.ClaimedByYou)}}
+	f := namesFixture(t, idp.Account{Found: true, ID: "id-1", Issuer: testIssuer}, names, nil, onPlatform)
+	now := time.Now().Truncate(time.Second)
+	f.e.now = func() time.Time { return now }
+	cr, _ := f.get(t)
+	if n := f.e.platformNames(context.Background(), cr); !n.determined || !n.answeredAt.Equal(now) {
+		t.Fatalf("determined %v, answered at %v, want %v", n.determined, n.answeredAt, now)
+	}
+	none := namesFixture(t, idp.Account{}, &fakeNames{}, nil)
+	cr2, _ := none.get(t)
+	if n := none.e.platformNames(context.Background(), cr2); n.determined {
+		t.Fatalf("names of a person without an account are determined: %+v", n)
+	}
 }

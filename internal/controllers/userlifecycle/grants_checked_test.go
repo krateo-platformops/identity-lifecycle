@@ -41,7 +41,7 @@ func TestGrantsCheckedFalseWithoutTargetNamespaces(t *testing.T) {
 		!strings.Contains(c.Message, "spec.targetNamespaces is empty") || !strings.Contains(c.Message, userlifecyclev1alpha1.UserLabel) {
 		t.Fatalf("GrantsChecked = %+v", c)
 	}
-	if err := e.Update(ctx, cr); err != nil {
+	if err := e.Update(ctx, stored(t, e.kube, cr)); err != nil {
 		t.Fatal(err)
 	}
 	obs, err := e.Observe(ctx, cr)
@@ -75,7 +75,7 @@ func TestGrantsCheckedTrueWithTargetNamespaces(t *testing.T) {
 		!strings.Contains(c.Message, "2 target namespace") || !strings.Contains(c.Message, "RoleBindings in other namespaces are not checked") {
 		t.Fatalf("GrantsChecked = %+v", c)
 	}
-	if err := e.Update(ctx, cr); err != nil {
+	if err := e.Update(ctx, stored(t, e.kube, cr)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := e.Observe(ctx, cr); err != nil {
@@ -97,7 +97,7 @@ func TestARoleBindingInAnUnlistedNamespaceIsLeftAndSaid(t *testing.T) {
 	if _, err := e.Observe(ctx, cr); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.Update(ctx, cr); err != nil {
+	if err := e.Update(ctx, stored(t, e.kube, cr)); err != nil {
 		t.Fatal(err)
 	}
 	obs, err := e.Observe(ctx, cr)

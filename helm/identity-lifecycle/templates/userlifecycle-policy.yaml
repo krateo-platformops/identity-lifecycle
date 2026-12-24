@@ -24,7 +24,8 @@ spec:
       - apiGroups: [""]
         apiVersions: ["v1"]
         operations: ["CREATE", "UPDATE"]
-        resources: ["namespaces"]
+        # The labels of a namespace can be written through its subresources as well.
+        resources: ["namespaces", "namespaces/status", "namespaces/finalize"]
   variables:
     - name: markLabel
       expression: {{ ($mark.label | default "identity.krateo.io/access") | toJson | quote }}

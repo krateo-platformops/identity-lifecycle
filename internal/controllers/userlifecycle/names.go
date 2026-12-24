@@ -46,6 +46,8 @@ type personNames struct {
 	// determined: authn answered for this account; platform is then the full result (possibly none).
 	determined bool
 	platform   []string
+	// answeredAt: when authn gave the oldest answer these names are made of (zero: not asked).
+	answeredAt time.Time
 	// changed: the username leads to another account than the one this deactivation is about. Nothing at all is done then.
 	changed bool
 }
@@ -144,16 +146,22 @@ type nameAnswer struct {
 
 // getWithin finds an answer that is used for `kept` at most, and not at all when it was given before notBefore (zero: any time).
 func (a *nameAnswers) getWithin(uid types.UID, q nameQuestion, now time.Time, kept time.Duration, notBefore time.Time) (authn.Verdict, bool) {
+	v, _, ok := a.getWithinAt(uid, q, now, kept, notBefore)
+	return v, ok
+}
+
+// getWithinAt is getWithin with the time at which authn gave the answer.
+func (a *nameAnswers) getWithinAt(uid types.UID, q nameQuestion, now time.Time, kept time.Duration, notBefore time.Time) (authn.Verdict, time.Time, bool) {
 	if a == nil {
-		return authn.Verdict{}, false
+		return authn.Verdict{}, time.Time{}, false
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	got, ok := a.of[uid][q]
 	if !ok || now.Sub(got.at) >= kept || got.at.Before(notBefore) {
-		return authn.Verdict{}, false
+		return authn.Verdict{}, time.Time{}, false
 	}
-	return got.verdict, true
+	return got.verdict, got.at, true
 }
 
 func (a *nameAnswers) put(uid types.UID, q nameQuestion, v authn.Verdict, now time.Time) {
@@ -190,6 +198,13 @@ func (a *nameAnswers) forget(uid types.UID) {
 
 // askAuthn asks who holds the name, unless authn answered the same question within the hour.
 func (e *external) askAuthn(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, name string, claimant *authn.Claimant) (authn.Verdict, error) {
+	v, _, err := e.askAuthnAt(ctx, cr, name, claimant)
+	return v, err
+}
+
+// askAuthnAt is askAuthn with the time at which authn gave the answer: now for a question that was asked, the time of the remembered
+// answer for one that was not.
+func (e *external) askAuthnAt(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, name string, claimant *authn.Claimant) (authn.Verdict, time.Time, error) {
 	q := nameQuestion{generation: cr.Generation, name: name}
 	if claimant != nil {
 		q.claimant = *claimant
@@ -204,28 +219,29 @@ func (e *external) askAuthn(ctx context.Context, cr *userlifecyclev1alpha1.UserL
 			}
 		}
 	}
-	if v, ok := e.answers.getWithin(cr.UID, q, now, kept, notBefore); ok {
-		return v, nil
+	if v, at, ok := e.answers.getWithinAt(cr.UID, q, now, kept, notBefore); ok {
+		return v, at, nil
 	}
 	// The limit is for the questions of the window: inside it, and the first one after it.
 	_, windowed := windowEnd(cr)
 	if windowed && e.endOn() && ctx.Value(unlimitedKey{}) == nil && !e.answers.room(now) {
 		if notBefore.IsZero() {
 			// Inside the window: the answer there is is used, however old, and the question is asked at the next pass.
-			if old, ok := e.answers.getWithin(cr.UID, q, now, answersKept, time.Time{}); ok {
-				return old, nil
+			if old, at, ok := e.answers.getWithinAt(cr.UID, q, now, answersKept, time.Time{}); ok {
+				return old, at, nil
 			}
 		}
 		// The first question after the window cannot be skipped: nothing is reported as done until it is asked.
 		e.answers.setLimited(cr.UID, true)
-		return authn.Verdict{}, errAskedTooOften
+		return authn.Verdict{}, time.Time{}, errAskedTooOften
 	}
 	e.answers.setLimited(cr.UID, false)
 	v, _, err := e.names.Check(ctx, name, claimant)
+	answered := e.clock()
 	if err == nil && v.Reason != authn.ReasonUnknown {
-		e.answers.put(cr.UID, q, v, e.clock())
+		e.answers.put(cr.UID, q, v, answered)
 	}
-	return v, err
+	return v, answered, err
 }
 
 // settledNames is the last answer of a person whose de-provisioning is complete, while it is recent.
@@ -300,21 +316,23 @@ func (e *external) platformNames(ctx context.Context, cr *userlifecyclev1alpha1.
 			said = append(said, fmt.Sprintf("%q leaves no username on the platform", username))
 			continue
 		}
-		v, err := e.askAuthn(ctx, cr, name, claimant)
+		v, vat, err := e.askAuthnAt(ctx, cr, name, claimant)
 		if err != nil {
 			return personNames{reason: userlifecyclev1alpha1.ReasonIdentityNotChecked,
 				message: fmt.Sprintf("authn did not say who holds the username %q: %v%s", name, err, notDone)}
 		}
+		out.answeredAt = olderOf(out.answeredAt, vat)
 		if short := usernames.Normalize(name); v.Reason == authn.ReasonNameHeldLegacy && short != name && short != "" {
 			// A username that authn shortens is found when exact names are on: "held" then says that the shortened form is held, and
 			// nothing about the name as it is spelled. If the shortened form is this person's, the spelled name is not a name of this
 			// person on the platform (bindings under it are not theirs), but it is still the name at the identity provider, under
 			// which identity resources are looked for. Any other answer for the shortened form leaves it unclear, as before.
-			sv, err := e.askAuthn(ctx, cr, short, claimant)
+			sv, svat, err := e.askAuthnAt(ctx, cr, short, claimant)
 			if err != nil {
 				return personNames{reason: userlifecyclev1alpha1.ReasonIdentityNotChecked,
 					message: fmt.Sprintf("authn did not say who holds the username %q: %v%s", short, err, notDone)}
 			}
+			out.answeredAt = olderOf(out.answeredAt, svat)
 			if holderOf(sv) == holderPerson {
 				out.identity = append(out.identity, name)
 				said = append(said, fmt.Sprintf("%q is not this person's name on the platform: it is held under its shortened form %q", name, short))
@@ -418,6 +436,14 @@ func holderOf(v authn.Verdict) holder {
 	}
 }
 
+// olderOf is the earlier of two times, a zero one not counting.
+func olderOf(a, b time.Time) time.Time {
+	if a.IsZero() || (!b.IsZero() && b.Before(a)) {
+		return b
+	}
+	return a
+}
+
 // clearNames takes the names out of the status: they belong to a deactivation.
 func clearNames(cr *userlifecyclev1alpha1.UserLifecycle) {
 	cr.Status.PlatformUsernames, cr.Status.IdentityResourceUsernames, cr.Status.PlatformUsernamesDeterminedAt, cr.Status.PlatformUsernamesComplete = nil, nil, nil, nil
@@ -437,6 +463,10 @@ func setNames(cr *userlifecyclev1alpha1.UserLifecycle, n personNames, now metav1
 		// "Not determined" and "none" must never look the same to a reader: without the time the list says nothing.
 		clearNames(cr)
 		return
+	}
+	// The time at which authn really answered, not the time of this pass: a remembered answer is written the same at every pass.
+	if !n.answeredAt.IsZero() && n.answeredAt.Before(now.Time) {
+		now = metav1.NewTime(n.answeredAt)
 	}
 	cr.Status.PlatformUsernamesDeterminedAt = &now
 	cr.Status.PlatformUsernames, cr.Status.IdentityResourceUsernames = n.platform, n.identity

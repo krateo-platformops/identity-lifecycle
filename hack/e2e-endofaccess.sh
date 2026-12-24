@@ -312,7 +312,7 @@ expect "$(marked luigiverdi)$(marked saragialli)$(marked elenariva)" "000" "nobo
 expect "$(kubectl get userlifecycle mario-rossi -o jsonpath='{.status.grantsRemovedObservedGeneration}')" "$(kubectl get userlifecycle mario-rossi -o jsonpath='{.metadata.generation}')" "grantsRemovedObservedGeneration is the generation"
 expect "$(kubectl get userlifecycle mario-rossi -o jsonpath='{.status.leftTotal}')" "0" "status.leftTotal is 0 (written, not missing)"
 expect "$(kubectl get userlifecycle mario-rossi -o jsonpath='{.status.left}')" "" "status.left is empty"
-expect "$(kubectl get userlifecycle mario-rossi -o json | jq -r '(((.status.accessEndsBy | fromdate) - (.status.accountDisabledAt | fromdate)) | tostring)')" "4500" "status.accessEndsBy is the disabling plus 3600 plus 900 seconds"
+expect "$(kubectl get userlifecycle mario-rossi -o json | jq -r '(((.status.accessEndsBy | fromdate) - ([.status.accountDisabledAt, .status.accountDisabledSeenAt, .status.sessionsLoggedOutAt] | map(select(. != null) | fromdate) | max)) | tostring)')" "4500" "status.accessEndsBy is the latest of the disabling and sign-out times plus 3600 plus 900 seconds"
 expect "$(kubectl get userlifecycle mario-rossi -o jsonpath='{.status.deactivatedAt}' | grep -c 'Z$' | tr -d ' ')" "1" "status.deactivatedAt is set"
 DEACT1="$(kubectl get userlifecycle mario-rossi -o jsonpath='{.status.deactivatedAt}')"
 TRUE_SINCE="$(gr mario-rossi lastTransitionTime)"
@@ -336,6 +336,7 @@ kind: ClusterRole
 metadata: {name: probe-namespaces}
 rules:
   - {apiGroups: [""], resources: [namespaces], verbs: [get, patch, create]}
+  - {apiGroups: [""], resources: [namespaces/status, namespaces/finalize], verbs: [get, update, patch]}
   - {apiGroups: [identity.krateo.io], resources: [userlifecycles], verbs: [get, create, update, patch]}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -366,7 +367,20 @@ metadata: {name: policy-probe-2, labels: {example.com/access: none}}
 PROBE_END
 refused "the identity-lifecycle controller and the named administrators only" --as=eve apply -f "$W/probe-ns.yaml" && pass "nobody else creates a namespace with the mark" || fail "eve created a namespace with the mark"
 kubectl --as=an-administrator --as-group=system:masters label ns policy-probe example.com/access=none >/dev/null && pass "an administrator (system:masters) can set the mark" || fail "the administrator cannot set the mark"
-kubectl label ns policy-probe example.com/access- >/dev/null
+kubectl --as=an-administrator --as-group=system:masters label ns policy-probe example.com/access=none --overwrite >/dev/null
+# The labels of a namespace can be written through its subresources too: the mark is protected there as well.
+refused "the identity-lifecycle controller and the named administrators only" --as=eve patch ns policy-probe --subresource=status --type merge -p '{"metadata":{"labels":{"example.com/access":null}}}' \
+  && pass "nobody else takes the mark off through namespaces/status (eve may update it)" || fail "eve took the mark off through namespaces/status"
+kubectl get ns policy-probe -o json | jq 'del(.metadata.labels["example.com/access"])' > "$W/probe-finalize.json"
+refused "the identity-lifecycle controller and the named administrators only" --as=eve replace --raw /api/v1/namespaces/policy-probe/finalize -f "$W/probe-finalize.json" \
+  && pass "nobody else takes the mark off through namespaces/finalize (eve may update it)" || fail "eve took the mark off through namespaces/finalize"
+kubectl --as=an-administrator --as-group=system:masters patch ns policy-probe --subresource=status --type merge -p '{"metadata":{"labels":{"example.com/access":null}}}' >/dev/null \
+  && pass "an administrator takes the mark off through namespaces/status" || fail "the administrator cannot take the mark off through namespaces/status"
+expect "$(kubectl get ns policy-probe -o json | jq -r '.metadata.labels["example.com/access"] // "none-set"')" "none-set" "the mark is off after the administrator's write"
+# A marked namespace can still be deleted: the namespace controller's own writes to status and finalize do not change the mark.
+kubectl create ns policy-probe-3 >/dev/null
+kubectl --as=an-administrator --as-group=system:masters label ns policy-probe-3 example.com/access=none >/dev/null
+kubectl delete ns policy-probe-3 --wait=true --timeout=180s >/dev/null 2>&1 && pass "a marked namespace can be deleted" || fail "a marked namespace could not be deleted"
 ul self-probe mariorossi Deactivated > "$W/self-deactivated.yaml"
 ul self-probe mariorossi Active > "$W/self-active.yaml"
 refused "cannot deactivate themselves" --as=mariorossi apply --dry-run=server -f "$W/self-deactivated.yaml" && pass "a person cannot deactivate themselves (kubectl)" || fail "mario deactivated himself"
@@ -378,6 +392,8 @@ kubectl --as=eve apply --dry-run=server -f "$W/form-deactivated.yaml" >/dev/null
 kubectl --as=johndoe apply --dry-run=server -f "$W/other-deactivated.yaml" >/dev/null && pass "johndoe can deactivate jane.doe" || fail "johndoe cannot deactivate jane.doe"
 expect "$(kubectl get validatingadmissionpolicy -o json | jq '[.items[] | select(.status.typeChecking.expressionWarnings != null)] | length')" "0" "the policies have no type-checking warnings"
 kubectl --as=mariorossi apply --dry-run=server -f "$W/self-active.yaml" >/dev/null && pass "a person can have their own UserLifecycle that is Active" || fail "mario cannot create his own Active UserLifecycle"
+# The probe users are not part of the rest of the run: a binding that names mario (and others) would be a shared binding of his.
+kubectl delete clusterrolebinding,clusterrole probe-namespaces >/dev/null
 
 step "7. (proof 7) mario is Active again, then deactivated a second time"
 setstate mario-rossi Active
@@ -442,7 +458,9 @@ for _ in $(seq 1 15); do
   sleep 5
 done
 expect "$TRUE_SEEN" "0" "GrantsRemoved was never True for 75 s without the mark"
-expect "$(gr sara-gialli status)/$(gr sara-gialli reason)" "False/Limited" "it says Limited"
+expect "$(gr sara-gialli status)" "False" "it is False (inside the ten minutes after the disabling it says Working)"
+waitFor 330 sh -c '[ "$(kubectl get userlifecycle sara-gialli -o jsonpath="{.status.conditions[?(@.type==\"GrantsRemoved\")].reason}")" = Limited ]' && pass "after the ten minutes it says Limited" || fail "sara after the window: $(gr sara-gialli status)/$(gr sara-gialli reason)"
+expect "$(gr sara-gialli status)" "False" "and it is still False"
 expect "$(marked saragialli)" "0" "no namespace was marked"
 expect "$(kubectl -n krateo-system logs deploy/identity-lifecycle-controller 2>&1 | grep 'grants not removed' | grep -c 'limitedByConfig')" "$(kubectl -n krateo-system logs deploy/identity-lifecycle-controller 2>&1 | grep 'grants not removed' | grep -c 'Limited')" "every 'grants not removed' line with the reason Limited says limitedByConfig"
 

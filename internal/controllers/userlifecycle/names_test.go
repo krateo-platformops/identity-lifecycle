@@ -88,6 +88,10 @@ func (p *pinnedAccount) IsDisabled(context.Context, string) (bool, error) {
 	return r == nil || r.disabled, nil
 }
 
+func (p *pinnedAccount) AccountState(ctx context.Context, u string, _ bool) (idp.State, error) {
+	return stateOf(p, ctx, u)
+}
+
 func (p *pinnedAccount) Disable(context.Context, string) (idp.Write, error) {
 	r := p.it()
 	switch {
@@ -357,7 +361,7 @@ func TestOneFailedLookupNeverTouchesAnotherAccount(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := f.e.Update(t.Context(), cr); err == nil {
+		if err := f.e.Update(t.Context(), stored(t, f.e.kube, cr)); err == nil {
 			t.Fatal("the control: the failed lookup is not reported")
 		}
 		f.passes(t, 6)
@@ -601,7 +605,7 @@ func TestAuthnIsAskedRightBeforeADeletion(t *testing.T) {
 		t.Fatal("the control: the observation asked nothing")
 	}
 	names.answers[onPlatform] = claimedBy(authn.ClaimedByAnother)
-	if err := f.e.Update(t.Context(), cr); err != nil {
+	if err := f.e.Update(t.Context(), stored(t, f.e.kube, cr)); err != nil {
 		t.Fatal(err)
 	}
 	if !f.has(t, onPlatform) {
@@ -843,5 +847,37 @@ func TestASettledPersonWithAnAtSignIsAskedOnceADay(t *testing.T) {
 	plain := events(atProvider, map[string]authn.Verdict{onPlatform: claimedBy(authn.ClaimedByYou)})
 	if withAt != plain || withAt < 29 || withAt > 31 {
 		t.Fatalf("days with questions in 40 days: %d with an @, %d with a plain name; want the same, about 30", withAt, plain)
+	}
+}
+
+// The time written with the names is the time at which authn answered: a remembered answer is written the same at every pass, so the
+// controller's own status write does not start the next pass.
+func TestTheTimeOfTheNamesIsTheTimeOfTheAnswer(t *testing.T) {
+	names := &fakeNames{answers: map[string]authn.Verdict{onPlatform: claimedBy(authn.ClaimedByYou)}}
+	f := namesFixture(t, idp.Account{Found: true, ID: "id-1", Issuer: testIssuer}, names, nil, onPlatform)
+	now := time.Now().Truncate(time.Second)
+	f.e.now = func() time.Time { return now }
+	cr, _ := f.get(t)
+	written := func() time.Time {
+		t.Helper()
+		n := f.e.platformNames(context.Background(), cr)
+		if !n.determined {
+			t.Fatalf("names not determined: %s", n.message)
+		}
+		setNames(cr, n, metav1.NewTime(now))
+		return cr.Status.PlatformUsernamesDeterminedAt.Time
+	}
+	first := written()
+	if !first.Equal(now) {
+		t.Fatalf("the first time %v, want the time of the answer %v", first, now)
+	}
+	asked := len(names.asked)
+	now = now.Add(20 * time.Minute)
+	if again := written(); !again.Equal(first) || len(names.asked) != asked {
+		t.Fatalf("a remembered answer: time %v (was %v), %d new questions", again, first, len(names.asked)-asked)
+	}
+	now = now.Add(2 * time.Hour)
+	if later := written(); !later.Equal(now) || len(names.asked) == asked {
+		t.Fatalf("an answer asked again: time %v, want %v, questions %d", later, now, len(names.asked)-asked)
 	}
 }

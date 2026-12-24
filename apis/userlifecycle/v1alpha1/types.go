@@ -342,6 +342,11 @@ type UserLifecycleStatus struct {
 	// +optional
 	LastGrantDeletedAt *metav1.Time `json:"lastGrantDeletedAt,omitempty"`
 
+	// LastMarkSetAt is the time of the last access mark set on a namespace of this person. It is committed to the API server before the
+	// mark is set, so that the second look counts from it also after a restart; a crash in between only makes the wait longer.
+	// +optional
+	LastMarkSetAt *metav1.Time `json:"lastMarkSetAt,omitempty"`
+
 	// GrantsRemovedObservedGeneration: the generation of the object the GrantsRemoved condition and left were last computed for. A GrantsRemoved
 	// that is True counts for the object as it is only when this equals metadata.generation. Set only together with GrantsRemoved.
 	// +optional
@@ -359,17 +364,19 @@ type UserLifecycleStatus struct {
 	// +optional
 	LeftTotal *int `json:"leftTotal,omitempty"`
 
-	// AccessEndsBy is the time by which the person's access through sessions that were already open has ended: the moment the account was
-	// really disabled, plus the lifetime of a session (userLifecycle.sessionLifetimeSeconds) and the margin for a sign-in that was in
-	// progress (userLifecycle.sessionEndMarginSeconds). Missing while the account is not disabled, without an identity-provider hook, and
-	// when the lifetime is not set (zero): nobody can then name a time. It does NOT cover a connection that is already open at that time
-	// (kubectl exec, logs -f), emergency access, which has its own end per grant, nor people who do not sign in through the identity
-	// provider.
+	// AccessEndsBy is the time by which the person's access through sessions that were already open has ended: the latest of the times
+	// the account was disabled (accountDisabledAt, accountDisabledSeenAt) and its sessions were logged out (sessionsLoggedOutAt), plus
+	// the lifetime of a session (userLifecycle.sessionLifetimeSeconds) and the margin for a sign-in that was in progress
+	// (userLifecycle.sessionEndMarginSeconds). Missing while the account is not disabled, after a new disabling until the sign-out is
+	// recorded, without an identity-provider hook, and when the lifetime is not set (zero): nobody can then name a time. It does NOT
+	// cover a connection that is already open at that time (kubectl exec, logs -f), emergency access, which has its own end per grant,
+	// nor people who do not sign in through the identity provider.
 	// +optional
 	AccessEndsBy *metav1.Time `json:"accessEndsBy,omitempty"`
 
 	// AccountDisabledSeenAt is the first pass that found the account disabled when this lifecycle did not disable it itself (somebody else
-	// did). It is kept, and does not move on later passes: it is where AccessEndsBy counts from in that case.
+	// did). It is kept, and does not move on later passes: it is one of the times AccessEndsBy and the
+	// window of a sign-in count from.
 	// +optional
 	AccountDisabledSeenAt *metav1.Time `json:"accountDisabledSeenAt,omitempty"`
 
@@ -383,15 +390,16 @@ type UserLifecycleStatus struct {
 	// identity provider (the write was sent and answered). It is the only
 	// thing that lets a return to Active re-enable the account: an account the
 	// controller did not disable (already disabled by someone else, or never
-	// disabled) is never enabled by it. Cleared once the account is enabled
-	// again (or found already enabled, or gone).
+	// disabled) is never enabled by it. It is stored at once, right after the disabling, together with accountID. Cleared once the
+	// account is enabled again (or found already enabled, or gone).
 	// +optional
 	AccountDisabledAt *metav1.Time `json:"accountDisabledAt,omitempty"`
 
 	// SessionsLoggedOutAt: when the back-channel logout of the user's
 	// sessions completed at the identity provider (or it reported no account,
 	// so no session). Set only by the controller, after the logout call
-	// succeeded; sessionsRevocation is Revoked only once it is set, never
+	// succeeded; it is one of the times AccessEndsBy and the window of a sign-in count from, and GrantsRemoved is not True without
+	// it when an identity-provider hook is set. sessionsRevocation is Revoked only once it is set, never
 	// inferred from the account being disabled. Cleared when the user is
 	// active again.
 	// +optional

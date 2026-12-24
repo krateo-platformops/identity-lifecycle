@@ -78,7 +78,7 @@ func (e *external) preview(ctx context.Context, namespace string) audit.Preview 
 	if e.previews == nil {
 		e.previews = &auditing.Previews{}
 	}
-	return e.previews.Get(ctx, e.nsReader, namespace)
+	return e.previews.Get(ctx, e.apiReader, namespace)
 }
 
 // emitIdP records a write sent to the identity provider (or attempted: a
