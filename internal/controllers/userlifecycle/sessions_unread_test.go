@@ -69,8 +69,10 @@ func TestAFailedSessionsReadWithTheEndOfAccessOffStillDeletesAndTouchesNoConditi
 		t.Fatalf("the grant was not deleted: %v", err)
 	}
 	cr, _ := x.get(t)
-	if c := cr.GetCondition(userlifecyclev1alpha1.TypeGrantsRemoved); c.Status != "" {
-		t.Fatalf("GrantsRemoved was written with the end of access off: %+v", c)
+	for _, c := range cr.Status.Conditions {
+		if c.Type == userlifecyclev1alpha1.TypeGrantsRemoved {
+			t.Fatalf("GrantsRemoved was written with the end of access off: %+v", c)
+		}
 	}
 }
 
