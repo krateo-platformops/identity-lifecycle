@@ -1,6 +1,5 @@
 {
   "description": "A successful sign-in through an outside identity provider",
-  "not_in_these_records_yet": "krateo.audit.identity_provider.session_sha256 (the hash of the provider's session id, which the fixture event carries) comes with audit library v0.32.0; the key appears when the library is raised",
   "records": [
     {
       "timestamp": "2026-12-01T12:00:00Z",
@@ -18,6 +17,7 @@
         "krateo.audit.identity_provider.broker": "corp",
         "krateo.audit.identity_provider.client_id": "example-portal",
         "krateo.audit.identity_provider.realm": "example",
+        "krateo.audit.identity_provider.session_sha256": "a5e1e982ee70061314417a1070f348e9cec20aa31ee256cb2f0c23ddafbb01b6",
         "krateo.audit.outcome": "success",
         "krateo.audit.schema_version": "1",
         "krateo.audit.source_event.id": "00000000-0000-4000-8000-000000000005",

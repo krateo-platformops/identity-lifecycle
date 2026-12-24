@@ -1,0 +1,30 @@
+{
+  "description": "The old link of an account to an outside provider was removed so that a new one could be made: exactly one unlink. A link record follows (file 21) only if the new link worked",
+  "records": [
+    {
+      "timestamp": "2026-12-01T14:30:00Z",
+      "observed_timestamp": "<the time of the call: not fixed>",
+      "event_name": "audit",
+      "severity": "INFO",
+      "body": "idp.account.provider_unlinked success",
+      "attributes": {
+        "event.name": "audit",
+        "krateo.action": "idp.account.provider_unlinked",
+        "krateo.audit.actor_class": "human",
+        "krateo.audit.affected_user.name": "alice",
+        "krateo.audit.affected_user.uid": "u-alice",
+        "krateo.audit.identity_provider.broker": "corp",
+        "krateo.audit.identity_provider.client_id": "account-console",
+        "krateo.audit.identity_provider.realm": "example",
+        "krateo.audit.identity_provider.session_sha256": "a5e1e982ee70061314417a1070f348e9cec20aa31ee256cb2f0c23ddafbb01b6",
+        "krateo.audit.outcome": "success",
+        "krateo.audit.schema_version": "1",
+        "krateo.audit.source_event.id": "00000000-0000-4000-8000-000000000022",
+        "krateo.audit.source_event.type": "FEDERATED_IDENTITY_OVERRIDE_LINK",
+        "krateo.request.client_address": "192.0.2.10",
+        "user.id": "u-alice",
+        "user.name": "alice"
+      }
+    }
+  ]
+}

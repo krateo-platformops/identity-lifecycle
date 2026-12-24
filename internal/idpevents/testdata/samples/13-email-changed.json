@@ -1,6 +1,5 @@
 {
   "description": "An address was changed; never the address",
-  "not_in_these_records_yet": "krateo.audit.identity_provider.session_sha256 (the hash of the provider's session id, which the fixture event carries) comes with audit library v0.32.0; the key appears when the library is raised",
   "records": [
     {
       "timestamp": "2026-12-01T14:00:00Z",

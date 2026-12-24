@@ -1,6 +1,5 @@
 {
   "description": "The last step of a sign-in failed (CODE_TO_TOKEN_ERROR): kept, never hidden behind a success",
-  "not_in_these_records_yet": "krateo.audit.identity_provider.session_sha256 (the hash of the provider's session id, which the fixture event carries) comes with audit library v0.32.0; the key appears when the library is raised",
   "records": [
     {
       "timestamp": "2026-12-01T16:00:00Z",
@@ -15,6 +14,7 @@
         "krateo.audit.identity_provider.client_id": "example-portal",
         "krateo.audit.identity_provider.error_code": "invalid_code",
         "krateo.audit.identity_provider.realm": "example",
+        "krateo.audit.identity_provider.session_sha256": "552b76ad9fc8e63b5e81b5c1a7398fb2d594e5635f337e2cf8f7be4d8fcfe73f",
         "krateo.audit.outcome": "failure",
         "krateo.audit.schema_version": "1",
         "krateo.audit.source_event.id": "00000000-0000-4000-8000-000000000018",
