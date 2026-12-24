@@ -205,7 +205,7 @@ func TestCopyOfANoticeThatCannotBeFormedSaysWhy(t *testing.T) {
 	cr := newRequest("ada")
 	cr.Spec.Consent = consentRecord(cat, false)
 	tok := filepath.Join(t.TempDir(), "token")
-	if err := os.WriteFile(tok, []byte("TOKEN\n"), 0o600); err != nil {
+	if err := os.WriteFile(tok, []byte(hubspotToken+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	// The same stand-in, but no newsletter subscription type is configured.
@@ -227,5 +227,9 @@ func TestCopyOfANoticeThatCannotBeFormedSaysWhy(t *testing.T) {
 	// call of any kind reached the CRM for the form.
 	if got.Status.CRM.CopyAttemptedAt != nil {
 		t.Fatalf("a copy that cannot be formed counts as attempted: %+v", got.Status.CRM)
+	}
+	// The look-up before the copy ran once and its answer is stored: a held copy does not repeat it at each retry.
+	if got.Status.CRM.ContactBeforeCopy != accessrequestv1alpha1.CRMContactAbsent {
+		t.Fatalf("the look-up's answer is not stored: %+v", got.Status.CRM)
 	}
 }
