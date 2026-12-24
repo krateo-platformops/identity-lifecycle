@@ -119,6 +119,18 @@ func (r *SubmissionReconciler) noticeOnce(ctx context.Context, sub *accessreques
 	ar *accessrequestv1alpha1.AccessRequest, kind repeatKind) (bool, error) {
 	now := r.now()
 	claimed := false
+	uid := ar.UID // the request this notice is about
+	// again reads the request again: another one of the name is not the one this notice is about, and the next pass decides about it.
+	again := func() (*accessrequestv1alpha1.AccessRequest, error) {
+		fresh := &accessrequestv1alpha1.AccessRequest{}
+		if err := r.reader.Get(ctx, client.ObjectKeyFromObject(ar), fresh); err != nil {
+			return nil, err
+		}
+		if fresh.UID != uid {
+			return nil, kerrors.NewNotFound(accessrequestv1alpha1.SchemeGroupVersion.WithResource(accessrequestv1alpha1.AccessRequestResource).GroupResource(), ar.Name)
+		}
+		return fresh, nil
+	}
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		if limited(ar, now, r.opts.RepeatNoticeWindow) {
 			return nil
@@ -129,8 +141,8 @@ func (r *SubmissionReconciler) noticeOnce(ctx context.Context, sub *accessreques
 		ar.Annotations[accessrequestv1alpha1.AnnotationRepeatNotice] = now.UTC().Format(time.RFC3339)
 		err := r.kube.Update(ctx, ar)
 		if kerrors.IsConflict(err) {
-			fresh := &accessrequestv1alpha1.AccessRequest{}
-			if gerr := r.reader.Get(ctx, client.ObjectKeyFromObject(ar), fresh); gerr != nil {
+			fresh, gerr := again()
+			if gerr != nil {
 				return gerr
 			}
 			*ar = *fresh
@@ -155,8 +167,8 @@ func (r *SubmissionReconciler) noticeOnce(ctx context.Context, sub *accessreques
 	if err != nil {
 		// Release the window so the retry (with backoff) can send.
 		_ = retry.RetryOnConflict(retry.DefaultRetry, func() error {
-			fresh := &accessrequestv1alpha1.AccessRequest{}
-			if gerr := r.reader.Get(ctx, client.ObjectKeyFromObject(ar), fresh); gerr != nil {
+			fresh, gerr := again()
+			if gerr != nil {
 				return gerr
 			}
 			delete(fresh.Annotations, accessrequestv1alpha1.AnnotationRepeatNotice)

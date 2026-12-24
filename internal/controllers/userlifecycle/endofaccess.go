@@ -464,8 +464,11 @@ func (e *external) isMarked(ns *corev1.Namespace) bool {
 	return ok && v == e.ul.AccessMark.Value
 }
 
-func patchOf(lbls, annotations map[string]any) client.Patch {
-	meta := map[string]any{}
+// patchOf patches ns only as the namespace it was read as: it names the UID, which the API server never changes, so it is refused
+// when another namespace has the name now (otherNamespace). It does not carry the resourceVersion: a namespace has many writers, and
+// the mark must not wait for them.
+func patchOf(ns *corev1.Namespace, lbls, annotations map[string]any) client.Patch {
+	meta := map[string]any{"uid": ns.GetUID()}
 	if lbls != nil {
 		meta["labels"] = lbls
 	}
@@ -474,6 +477,16 @@ func patchOf(lbls, annotations map[string]any) client.Patch {
 	}
 	body, _ := json.Marshal(map[string]any{"metadata": meta})
 	return client.RawPatch(types.MergePatchType, body)
+}
+
+// otherNamespace: the patch was refused because of the UID it names. Another namespace has the name now, and the next pass reads it. The
+// API server answers 422 with the cause metadata.uid ("field is immutable"; Kubernetes 1.34 and 1.37). A conflict with that cause counts as well.
+func otherNamespace(err error) bool {
+	var st apierrors.APIStatus
+	if !errors.As(err, &st) || (!apierrors.IsInvalid(err) && !apierrors.IsConflict(err)) || st.Status().Details == nil {
+		return false
+	}
+	return slices.ContainsFunc(st.Status().Details.Causes, func(c metav1.StatusCause) bool { return c.Field == "metadata.uid" })
 }
 
 // setMarks puts the mark on every namespace that lacks it, before anything is deleted. One record and one event per namespace really
@@ -499,10 +512,12 @@ func (e *external) setMarks(ctx context.Context, cr *userlifecyclev1alpha1.UserL
 		if e.isMarked(ns) {
 			continue
 		}
-		err := e.kube.Patch(ctx, ns, patchOf(map[string]any{e.ul.AccessMark.Label: e.ul.AccessMark.Value}, nil))
+		err := e.kube.Patch(ctx, ns, patchOf(ns, map[string]any{e.ul.AccessMark.Label: e.ul.AccessMark.Value}, nil))
 		e.emitMark(ctx, cr, auditActionMarkSet, ns, err)
 		if err != nil {
-			if apierrors.IsForbidden(err) || apierrors.IsInvalid(err) {
+			if otherNamespace(err) {
+				errs = append(errs, fmt.Errorf("cannot mark namespace %q: it is another one since it was read, the next pass reads it: %w", ns.Name, err))
+			} else if apierrors.IsForbidden(err) || apierrors.IsInvalid(err) {
 				// The control for a policy that refuses everything, which would also pass the dry run: the real write.
 				errs = append(errs, fmt.Errorf("cannot mark namespace %q: the admission policy refuses the mark itself: %w", ns.Name, err))
 			} else {
@@ -531,7 +546,7 @@ func (e *external) removeMarks(ctx context.Context, cr *userlifecyclev1alpha1.Us
 		if _, ok := ns.Annotations[m.TriggerAnnotation]; ok {
 			annotations = map[string]any{m.TriggerAnnotation: nil}
 		}
-		err := e.kube.Patch(ctx, ns, patchOf(map[string]any{m.Label: nil}, annotations))
+		err := e.kube.Patch(ctx, ns, patchOf(ns, map[string]any{m.Label: nil}, annotations))
 		e.emitMark(ctx, cr, auditActionMarkRemove, ns, err)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("cannot take the mark off namespace %q: %w", ns.Name, err))
@@ -550,7 +565,9 @@ func (e *external) retrigger(ctx context.Context, nss []corev1.Namespace) error 
 	for i := range nss {
 		ns := &nss[i]
 		stamp := e.clock().UTC().Format(time.RFC3339Nano)
-		if err := e.kube.Patch(ctx, ns, patchOf(nil, map[string]any{e.ul.AccessMark.TriggerAnnotation: stamp})); err != nil {
+		if err := e.kube.Patch(ctx, ns, patchOf(ns, nil, map[string]any{e.ul.AccessMark.TriggerAnnotation: stamp})); otherNamespace(err) {
+			continue // the one that was marked is gone; the next pass finds the other one unmarked, and marks it
+		} else if err != nil {
 			return fmt.Errorf("cannot change %s of namespace %q: %w", e.ul.AccessMark.TriggerAnnotation, ns.Name, err)
 		}
 	}
@@ -1072,7 +1089,7 @@ const policyProbeLabel = "identity.krateo.io/policy-probe"
 // policy, its binding and its failure policy in one, changes nothing, and needs no right to read policies.
 func (e *external) policyInForce(ctx context.Context, ns *corev1.Namespace) error {
 	name := e.ul.AccessMark.PolicyName
-	err := e.kube.Patch(ctx, ns.DeepCopy(), patchOf(map[string]any{policyProbeLabel: "probe"}, nil), client.DryRunAll)
+	err := e.kube.Patch(ctx, ns.DeepCopy(), patchOf(ns, map[string]any{policyProbeLabel: "probe"}, nil), client.DryRunAll)
 	if err != nil && (apierrors.IsForbidden(err) || apierrors.IsInvalid(err)) && strings.Contains(err.Error(), "'"+name+"'") {
 		return nil
 	}
