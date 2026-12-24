@@ -878,7 +878,7 @@ func TestNotAskedButInThePlatformsForm(t *testing.T) {
 		func(cr *userlifecyclev1alpha1.UserLifecycle) {
 			cr.Spec.Username = onPlatform
 			over := metav1.NewTime(time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC))
-			cr.Status.DeactivatedAt, cr.Status.AccountDisabledSeenAt = &over, &over
+			cr.Status.DeactivatedAt, cr.Status.AccountDisabledSeenAt, cr.Status.SessionsLoggedOutAt = &over, &over, &over
 		}, onPlatform)
 	clk := &testClock{t: time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)}
 	f.e.ul, f.e.deletions, f.e.back, f.e.now = fullEnd(), &deletionClock{}, &passCounter{}, clk.Now
@@ -951,14 +951,16 @@ func TestDeactivatedAtAndAccessEndsBy(t *testing.T) {
 		"margin zero": {3600, 0, nil, func(c *testClock) time.Time { return c.Now() },
 			func(c *testClock) *time.Time { t := c.Now().Add(time.Hour); return &t }},
 		"lifetime zero, a margin": {0, 900, nil, func(c *testClock) time.Time { return c.Now() }, func(*testClock) *time.Time { return nil }},
-		"deactivated by an old release": {3600, 900, func(cr *userlifecyclev1alpha1.UserLifecycle) { cr.Status.AccountDisabledAt = &disabled },
+		"deactivated by an old release": {3600, 900, func(cr *userlifecyclev1alpha1.UserLifecycle) {
+			cr.Status.AccountDisabledAt, cr.Status.SessionsLoggedOutAt = &disabled, &disabled
+		},
 			func(*testClock) time.Time { return disabled.Time }, func(*testClock) *time.Time { t := disabled.Add(75 * time.Minute); return &t }},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ul := fullEnd()
 			ul.SessionLifetimeSeconds, ul.SessionEndMarginSeconds = c.lifetime, c.margin
 			x := newEndFx(t, ul, func(cr *userlifecyclev1alpha1.UserLifecycle) {
-				cr.Status.DeactivatedAt, cr.Status.AccountDisabledSeenAt = nil, nil
+				cr.Status.DeactivatedAt, cr.Status.AccountDisabledSeenAt, cr.Status.SessionsLoggedOutAt = nil, nil, nil
 				if c.change != nil {
 					c.change(cr)
 				}
@@ -1066,7 +1068,7 @@ func TestActiveTakesTheMarkOff(t *testing.T) {
 
 func TestDecideOrder(t *testing.T) {
 	ok := personNames{ok: true, reason: userlifecyclev1alpha1.ReasonNamesConfirmed}
-	base := endState{names: ok, username: "alice", markOn: true, everyWhere: true, look: DefaultSecondLook}
+	base := endState{names: ok, username: "alice", signedOut: true, markOn: true, everyWhere: true, look: DefaultSecondLook}
 	ref := grantRef{kind: "RoleBinding", namespace: "n", name: "b"}
 	for name, c := range map[string]struct {
 		mutate func(*endState)
@@ -1832,6 +1834,7 @@ func TestTheWindowCountsFromTheDisablingThatHappened(t *testing.T) {
 	})
 	g := x.gateway(t)
 	g.disabled, g.disableErr = false, errors.New("the identity provider is down")
+	x.pass(t) // the runtime adds its finalizer first
 	for i := 0; i < 4; i++ {
 		x.clk.Advance(5 * time.Minute) // twenty minutes: longer than the window counted from the first pass
 		x.pass(t)
@@ -1934,7 +1937,7 @@ func TestMarkListRefusedStillSaysWhatIsLeft(t *testing.T) {
 		t.Fatal("the person has no bindings")
 	}
 	x.failList = true
-	x.pass(t)
+	x.passes(t, 2)
 	cr, _ := x.get(t)
 	if cr.Status.LeftTotal == nil || *cr.Status.LeftTotal != before {
 		t.Fatalf("leftTotal = %v, want %d", cr.Status.LeftTotal, before)
@@ -2073,6 +2076,7 @@ func TestTheEndWaitsForTheSignOutToBeRecorded(t *testing.T) {
 	x := newEndFx(t, fullEnd(), func(cr *userlifecyclev1alpha1.UserLifecycle) { cr.Status.SessionsLoggedOutAt = nil })
 	g := x.gateway(t)
 	g.logoutErr = errors.New("the identity provider is down")
+	x.pass(t) // the runtime adds its finalizer first
 	for i := 0; i < 3; i++ {
 		x.clk.Advance(5 * time.Minute)
 		x.pass(t)
