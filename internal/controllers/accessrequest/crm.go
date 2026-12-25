@@ -267,6 +267,18 @@ func (e *external) contactLook(ctx context.Context, cr *accessrequestv1alpha1.Ac
 	}
 }
 
+// copyToSend is the copy of the request as it would be sent, or the reason it is held: the texts the person consented to are resolved
+// first (a request whose text is not in the catalog, or does not match its fingerprint, is held), then the provider says whether the copy
+// can be formed. Both CRM steps that precede or make the copy ask it, so the CRM is asked nothing for a request whose copy is held; a held
+// copy never counts as "copy attempted", which a cleanup reads as "a contact may have been created".
+func (e *external) copyToSend(cr *accessrequestv1alpha1.AccessRequest) (crm.Request, error) {
+	req, err := e.crmRequestWithTexts(cr)
+	if err != nil {
+		return req, err
+	}
+	return req, e.crm.CanCopy(req)
+}
+
 // crmWrite sends one CRM write, records it, and persists its result. It reports whether the write
 // succeeded.
 func (e *external) crmWrite(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest, step crmStep, access string, now time.Time) bool {
@@ -300,19 +312,21 @@ func (e *external) crmWrite(ctx context.Context, cr *accessrequestv1alpha1.Acces
 	switch step {
 	case crmLook:
 		what = "contact look-up before the copy"
+		// A request whose copy is held (a text that cannot be resolved, a copy that cannot be formed) asks the CRM nothing: the look-up
+		// runs only when the copy that follows can be formed. A request without a record is as it was.
+		if cr.Spec.Consent != nil {
+			if _, err = e.copyToSend(cr); err != nil {
+				break
+			}
+		}
 		present, err = e.crm.ContactBeforeCopy(cctx, crmRequest(cr))
 	case crmCopy:
 		action, verb, address, what = auditActionCRMCopy, "post", e.crm.CopyAddress(), "request copy"
-		// The texts the person consented to are resolved FIRST: a request whose text is not in the catalog (or was edited) is held and
-		// must not count as "copy attempted", which a cleanup reads as "a contact may have been created".
-		var req crm.Request
-		if req, err = e.crmRequestWithTexts(cr); err != nil {
-			break
-		}
-		// A copy that cannot be formed (a text, a setting) is held HERE, before the time of the first attempt is stored: it is no
+		// The copy is formed FIRST, and a copy that cannot be formed is held HERE, before the time of the first attempt is stored: it is no
 		// attempt, and a cleanup that read the time as "a contact may have been created" could take a contact that somebody else
 		// creates later for ours.
-		if err = e.crm.CanCopy(req); err != nil {
+		var req crm.Request
+		if req, err = e.copyToSend(cr); err != nil {
 			break
 		}
 		// The time of the first attempt is stored BEFORE the form is sent and never replaced: a copy whose answer is lost may have created

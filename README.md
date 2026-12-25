@@ -1143,7 +1143,7 @@ the form, for each of the two ticks (the text shown and confirmed before the req
   that does not know the field (a release before this one) does not copy it into the requests it files, so a submission filed with a record
   and filed by that controller would lose it. Keep the CRDs of this release while you do.
 - **The CRM copy** sends the text the request recorded. A record that carries its `text` must hash to its SHA-256, and while the catalog still lists the version its text must match too (the stricter check); once the version is no longer in the catalog, the record's own text is the text that is sent. A record without a `text` depends on the catalog: a version that is gone or a text that no longer matches holds the copy,
-  with a Warning and `CRMSynced=False` (the condition names the version only), and never sends another text under the recorded version. `accessRequest.crm.hubspot.processingConsentText` and
+  with a Warning and `CRMSynced=False` (the condition names the version only), and never sends another text under the recorded version. The texts are checked before the CRM is asked anything: a request whose copy is held does not even have its contact looked up, and the look-up and the copy follow as soon as the text can be resolved. `accessRequest.crm.hubspot.processingConsentText` and
   `newsletterConsentText` keep working: they are the text of a request that recorded none (filed before). Both set, each applies to its own
   requests, and the render no longer requires `processingConsentText` with the feature on (a request without a record and without the setting
   is held, and the condition says so). With `crm.hubspot.newsletterConsentVersionProperty` the outcome update writes the id of the newsletter
