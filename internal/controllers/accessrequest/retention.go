@@ -73,6 +73,7 @@ const (
 	bodyCRMCleanupFailed       = "crm contact cleanup after retention failed"
 	bodyCRMNotFound            = "crm contact not found at retention: nothing to remove"
 	bodyCRMRemovedEarlier      = "crm contact not found when an interrupted cleanup was resumed: an earlier attempt may have removed it"
+	bodyCRMKeptSubscriber      = "crm contact kept for the newsletter after retention: own standard fields emptied, watched until the person unsubscribes"
 
 	// The texts of the cleanup's records when the request's DELETION started it (a decider's delete): they say "at the request's deletion",
 	// never "after retention", which did not happen. The retention texts above stay letter for letter.
@@ -83,6 +84,7 @@ const (
 	bodyDelCRMCleanupStarted                           = "crm contact cleanup at the request's deletion started"
 	bodyDelCRMCleanupFailed                            = "crm contact cleanup at the request's deletion failed"
 	bodyDelCRMNotFound                                 = "crm contact not found at the request's deletion: nothing to remove"
+	bodyDelCRMKeptSubscriber                           = "crm contact kept for the newsletter at the request's deletion: own standard fields emptied, watched until the person unsubscribes"
 	reasonRetentionBlock          plumbingevent.Reason = "RetentionBlocked"
 	reasonRetentionDelete         plumbingevent.Reason = "RetentionDeleted"
 	actionRetention               plumbingevent.Action = "Retention"
@@ -517,15 +519,15 @@ func deletionEvent(cr *accessrequestv1alpha1.AccessRequest) audit.Event {
 
 // crmTexts are the bodies of the cleanup's audit records for one way the cleanup was started.
 type crmTexts struct {
-	archived, erased, notFoundRecoverable, cleared, started, failed, notFound, removedEarlier string
+	archived, erased, notFoundRecoverable, cleared, started, failed, notFound, removedEarlier, keptSubscriber string
 }
 
 // crmTextsFor is the ONE place that chooses the texts by how the cleanup was started (status.crm.cleanupStartedBy; empty is retention).
 func crmTextsFor(cr *accessrequestv1alpha1.AccessRequest) crmTexts {
 	if cr.Status.CRM != nil && cr.Status.CRM.CleanupStartedBy == accessrequestv1alpha1.CRMCleanupStartedByDeletion {
-		return crmTexts{bodyDelCRMArchived, bodyDelCRMErased, bodyDelCRMNotFoundRecoverable, bodyDelCRMCleared, bodyDelCRMCleanupStarted, bodyDelCRMCleanupFailed, bodyDelCRMNotFound, bodyCRMRemovedEarlier}
+		return crmTexts{bodyDelCRMArchived, bodyDelCRMErased, bodyDelCRMNotFoundRecoverable, bodyDelCRMCleared, bodyDelCRMCleanupStarted, bodyDelCRMCleanupFailed, bodyDelCRMNotFound, bodyCRMRemovedEarlier, bodyDelCRMKeptSubscriber}
 	}
-	return crmTexts{bodyCRMArchived, bodyCRMErased, bodyCRMNotFoundRecoverable, bodyCRMCleared, bodyCRMCleanupStarted, bodyCRMCleanupFailed, bodyCRMNotFound, bodyCRMRemovedEarlier}
+	return crmTexts{bodyCRMArchived, bodyCRMErased, bodyCRMNotFoundRecoverable, bodyCRMCleared, bodyCRMCleanupStarted, bodyCRMCleanupFailed, bodyCRMNotFound, bodyCRMRemovedEarlier, bodyCRMKeptSubscriber}
 }
 
 // A holdFunc keeps the request for a reason and says why.
@@ -721,6 +723,8 @@ func crmCleanupEvent(cr *accessrequestv1alpha1.AccessRequest, provider string) a
 		ev.Message, ev.Verb, ev.HTTPMethod = t.notFoundRecoverable, "get", "GET"
 	case accessrequestv1alpha1.CRMCleanupCleared:
 		ev.Message, ev.Verb, ev.HTTPMethod = t.cleared, "patch", "PATCH"
+	case accessrequestv1alpha1.CRMCleanupKeptSubscriber:
+		ev.Message, ev.Verb, ev.HTTPMethod = t.keptSubscriber, "patch", "PATCH"
 	case accessrequestv1alpha1.CRMCleanupRemovedEarlier:
 		ev.Message, ev.Verb, ev.HTTPMethod = t.removedEarlier, "delete", "DELETE" // the intent's verb: intent and result describe one change (the body says this pass only read)
 	default:
@@ -769,5 +773,39 @@ func (r *retention) crmCleanup(ctx context.Context, cr *accessrequestv1alpha1.Ac
 			s.CRM.RetentionContactID = id
 		})
 	}
-	return r.c.crm.Cleanup(ctx, crmRequest(cr), o)
+	keeper, keeps := r.c.crm.(crm.SubscriberKeeper)
+	if keeps && o.Decision == crm.DecisionRejected {
+		// A contact that an earlier refused request kept for the newsletter is treated like the first time. Never for an approved
+		// person: an approved person's contact is kept, not watched.
+		o.Watched = func(ctx context.Context, id string) bool {
+			return isWatchedContact(ctx, r.c.reader, cr.Namespace, r.c.crm.Name(), id)
+		}
+	}
+	result, err := r.c.crm.Cleanup(ctx, crmRequest(cr), o)
+	if err != nil || !keeps {
+		return result, err
+	}
+	id := ""
+	if cr.Status.CRM != nil {
+		id = cr.Status.CRM.RetentionContactID
+	}
+	switch {
+	case result == crm.ResultKeptSubscriber:
+		// The object is written BEFORE the request's cleanup is recorded as done: the request holds the only link to the contact, and
+		// goes once that is recorded. Written again by a retry of this cleanup, it exists already: done.
+		removal := keeper.RemovalFor(o.Decision)
+		if id == "" || (removal != accessrequestv1alpha1.CRMSubscriberRemovalArchive && removal != accessrequestv1alpha1.CRMSubscriberRemovalErase) {
+			return "", errors.New("the contact is kept for the newsletter but there is no id or no removal to watch it with")
+		}
+		if err := watchContact(ctx, r.c.kube, cr.Namespace, r.c.crm.Name(), id, removal, r.c.now()); err != nil {
+			return "", fmt.Errorf("cannot write the object that watches the kept contact: %w", err)
+		}
+	case o.Decision == crm.DecisionApproved && id != "":
+		// An approved person is kept: a watching that an earlier, refused request left on this contact ends for good (the outcome update
+		// ended it already when it could; this is the last net).
+		if _, err := endWatching(ctx, r.c.kube, r.c.reader, cr.Namespace, r.c.crm.Name(), id); err != nil {
+			return "", fmt.Errorf("cannot end the watching of an approved person's contact: %w", err)
+		}
+	}
+	return result, nil
 }

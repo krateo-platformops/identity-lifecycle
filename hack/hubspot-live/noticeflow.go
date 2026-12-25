@@ -41,19 +41,18 @@ type noticeFlow struct {
 	missing     string // the right the product key lacks, once a 403 named it
 }
 
-func (s *suite) scenarioNoticeFlow(ctx context.Context) {
-	const sec = noticeFlowSec
+// noticeFlowFor is a noticeFlow whose providers remove as the two settings say (after a rejection, after an approval). The returned function
+// removes the set-up key's temporary file.
+func (s *suite) noticeFlowFor(rejection, approval string) (*noticeFlow, func(), error) {
 	cfg := s.cfg
 	cfg.FormGUID = s.formNone // a form with no legal part: what a notice needs
 	cfg.ProcessingConsentText = ""
 	cfg.NewsletterConsentText = liveNewsText
-	cfg.AfterRejection, cfg.AfterApproval = hubspot.RemovalErase, hubspot.RemovalKeep
+	cfg.AfterRejection, cfg.AfterApproval = rejection, approval
 	f, err := os.CreateTemp("", "hs-setup-token-*")
 	if err != nil {
-		s.rep.fail(sec, "set-up key file", "cannot create the token file for the set-up key")
-		return
+		return nil, func() {}, errors.New("cannot create the token file for the set-up key")
 	}
-	defer os.Remove(f.Name())
 	_ = f.Chmod(0o600)
 	_, _ = f.WriteString(s.admin.token)
 	_ = f.Close()
@@ -62,6 +61,17 @@ func (s *suite) scenarioNoticeFlow(ctx context.Context) {
 		ctrl:  hubspot.NewProviderOn(hubspot.New(cfg), cfg, s.tokenFile),
 		setup: hubspot.NewProviderOn(hubspot.New(cfg), cfg, f.Name()),
 	}
+	return n, func() { os.Remove(f.Name()) }, nil
+}
+
+func (s *suite) scenarioNoticeFlow(ctx context.Context) {
+	const sec = noticeFlowSec
+	n, done, err := s.noticeFlowFor(hubspot.RemovalErase, hubspot.RemovalKeep)
+	if err != nil {
+		s.rep.fail(sec, "set-up key file", err.Error())
+		return
+	}
+	defer done()
 	n.unticked(ctx)
 	n.ticked(ctx)
 	n.unsubscribedBefore(ctx)
@@ -181,7 +191,7 @@ func (n *noticeFlow) ticked(ctx context.Context) {
 	}
 	cres, cerr := n.ctrl.Cleanup(ctx, r, crm.Origin{Decision: crm.DecisionRejected, ContactBeforeCopy: s.before[email], Portal: true, CopiedAt: &at})
 	after, _ := s.found(ctx, email)
-	s.rep.check(noticeFlowSec, name+": a rejection keeps the ticked person and clears our properties", cerr == nil && cres == crm.ResultCleared && after != nil, fmt.Sprintf("result %q, contact still there: %v, error %v", cres, after != nil, errOrNil(cerr)))
+	s.rep.check(noticeFlowSec, name+": a rejection keeps the ticked person for the newsletter and empties our properties", cerr == nil && cres == crm.ResultKeptSubscriber && after != nil, fmt.Sprintf("result %q, contact still there: %v, error %v", cres, after != nil, errOrNil(cerr)))
 }
 
 // explanation reads the status answer raw and says whether the explanation of the newsletter type equals the text the step sent.

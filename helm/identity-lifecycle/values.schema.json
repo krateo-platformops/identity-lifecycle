@@ -810,6 +810,17 @@
               "enum": ["", "hubspot"],
               "maxLength": 32
             },
+            "subscribers": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "lookEvery": {
+                  "type": "string",
+                  "pattern": "^([0-9]+h)?([0-9]+m)?([0-9]+s)?$",
+                  "maxLength": 32
+                }
+              }
+            },
             "hubspot": {
               "type": "object",
               "additionalProperties": false,

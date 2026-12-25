@@ -597,7 +597,7 @@ func (s *suite) scenarioSubscriber(ctx context.Context) bool {
 		first = false
 		res, err := s.cleanupOf(ctx, m.prov, email, at)
 		again, _ := s.found(ctx, email)
-		s.rep.check(sec, name+": kept and cleared", err == nil && res == crm.ResultCleared && again != nil, fmt.Sprintf("result %q, contact still there: %v, error %v", res, again != nil, errOrNil(err)))
+		s.rep.check(sec, name+": kept for the newsletter (own fields emptied)", err == nil && res == crm.ResultKeptSubscriber && again != nil, fmt.Sprintf("result %q, contact still there: %v, error %v", res, again != nil, errOrNil(err)))
 		un := s.unsubscribe(ctx, email)
 		s.rep.info(sec, name+": unsubscribe by API", un)
 		still, uerr := s.waitSubscribed(ctx, email, false, 90*time.Second)

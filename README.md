@@ -1479,6 +1479,30 @@ reason, the Conflict retry and deletion.
 
 See [examples/accessrequest.yaml](examples/accessrequest.yaml).
 
+### A refused person who ticked the newsletter stays a subscriber
+
+With the CRM copy on and a removal other than `keep` after a rejection, a refused person whose contact is subscribed to the
+newsletter is not removed by the cleanup: the person asked for the newsletter, and the contact is how it reaches them. The cleanup
+**keeps the contact** (result `keptsubscriber`), empties our own `krateo_demo_*` properties and the standard fields the request wrote
+(company, country, phone) **only where the field still holds what the request sent** (a value somebody changed since stays), and leaves
+name and address. The same holds for a refused request that meets a contact that existed before but is already watched. An approved
+person's contact is never touched this way.
+
+The kept contact is then **watched**: one `CRMSubscriber` object per contact in the controller's own namespace (its name comes from a hash
+of the contact id; it holds the contact id, the removal setting and times, and no name, no address). The object is written BEFORE the cleanup
+is recorded as done, so a crash never loses the contact. A watcher reads each contact once every `accessRequest.crm.subscribers.lookEvery`
+(default 24h, at least 1h; no more than 30 reads a minute, a program constant, so that a long list never exhausts the CRM's rate limit),
+and removes the contact **by its id, only after the person has unsubscribed** (the removal setting decides: archive or erase; the intent
+is written to the audit trail first, the result after). An unclear answer never removes anything. The watching ends for good, with nothing
+removed, when the contact became more than ours: an approved or active request on it, a lifecycle stage beyond lead (an unknown stage counts
+as more), or deals (READ only: the deal count is read from the contact's properties; it has not been measured in a test account).
+A request being handled only postpones. A contact that is gone ends it; one in the recycle bin under `erase` is looked at until the
+unsubscribe and then erased.
+
+The Role gains `get`, `list`, `create` and `delete` on `crmsubscribers` and `get` and `patch` on its status, in the controller's own
+namespace only, and only with the retention and the CRM copy on. The kind carries `helm.sh/resource-policy: keep`: upgrade the CRDs chart first.
+
+
 ## Invitations (an administrator invites a person)
 
 An `AccountInvitation` (`accountinvitations.identity.krateo.io`, namespaced, in `accessRequest.namespace`) names a

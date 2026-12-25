@@ -418,7 +418,7 @@ func newHarness(t *testing.T, cr *accessrequestv1alpha1.AccessRequest, objs []cl
 	h.authn = newFakeAuthn(t)
 	kube := fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithStatusSubresource(&accessrequestv1alpha1.AccessRequest{}, &groupmembershipv1alpha1.GroupMembership{}).
+		WithStatusSubresource(&accessrequestv1alpha1.AccessRequest{}, &groupmembershipv1alpha1.GroupMembership{}, &accessrequestv1alpha1.CRMSubscriber{}).
 		WithObjects(all...).
 		WithInterceptorFuncs(interceptor.Funcs{
 			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
