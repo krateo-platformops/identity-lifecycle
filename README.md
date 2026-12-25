@@ -1107,7 +1107,7 @@ the form, for each of the two ticks (the text shown and confirmed before the req
 - **The newsletter** is offered only when `newsletter.current` is set **and** something receives it: `crm.enabled` and, for hubspot, a
   `newsletterSubscriptionTypeId`. The render refuses a current newsletter version that nothing receives. The service decides, not the form.
 - **What is stored:** `spec.consent.processing` and `spec.consent.newsletter` (`version`, `sha256`, `at`, and `kind` on the processing one) on the submission and, copied by
-  the controller, on the request. The submission is immutable, and the request's rule "only `spec.decision` may change" covers `consent`:
+  the controller, on the request. A record can also carry `text`, the text itself (optional, at most 4096 characters; its SHA-256 is then the hash of exactly those bytes). This release declares it, keeps it unchanged and checks it; the service does not write it yet. The submission is immutable, and the request's rule "only `spec.decision` may change" covers `consent`:
   a decider cannot add, change or remove it. What this does **not** stop: a cluster administrator who edits the CRD or deletes and
   recreates an object; the SHA-256 and the kept texts are what shows a later change of a text. The audit record "access request filed"
   does not carry the version (the audit schema has no field for it).
@@ -1117,8 +1117,8 @@ the form, for each of the two ticks (the text shown and confirmed before the req
   version and is refused. To go back, turn it off first and let the submissions in flight end (at most `confirmation.ttl`); a controller
   that does not know the field (a release before this one) does not copy it into the requests it files, so a submission filed with a record
   and filed by that controller would lose it. Keep the CRDs of this release while you do.
-- **The CRM copy** sends the text the request recorded (verified against its SHA-256; a text that is gone or no longer matches holds the copy,
-  with a Warning and `CRMSynced=False`, and never sends another text under the recorded version). `accessRequest.crm.hubspot.processingConsentText` and
+- **The CRM copy** sends the text the request recorded. A record that carries its `text` must hash to its SHA-256, and while the catalog still lists the version its text must match too (the stricter check); once the version is no longer in the catalog, the record's own text is the text that is sent. A record without a `text` depends on the catalog: a version that is gone or a text that no longer matches holds the copy,
+  with a Warning and `CRMSynced=False` (the condition names the version only), and never sends another text under the recorded version. `accessRequest.crm.hubspot.processingConsentText` and
   `newsletterConsentText` keep working: they are the text of a request that recorded none (filed before). Both set, each applies to its own
   requests, and the render no longer requires `processingConsentText` with the feature on (a request without a record and without the setting
   is held, and the condition says so). With `crm.hubspot.newsletterConsentVersionProperty` the outcome update writes the id of the newsletter

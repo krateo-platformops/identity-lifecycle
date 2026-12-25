@@ -1,5 +1,9 @@
 # Log
 
+## Unreleased
+
+- Consent records can carry their text (`text`, optional, at most 4096 characters): this release declares it, keeps it and checks it; the service doesn't write it yet. The CRM copy checks a record's text against its SHA-256 and, while the catalog still lists the version, against the catalog too; once the version is no longer listed, the record's own text is the text that is sent. A record without a text behaves as before (a missing version holds the copy, with the condition `CRMSynced=False`). The render refuses a catalog whose rendered ConfigMap would be larger than 1 MiB.
+
 ## 0.28.0
 
 - UserLifecycle: `status.notedUsernames`, new: the usernames noted for the person during a deactivation (every name authn confirms at a pass, up to 64, none taken out before the person is active again). `status.platformUsernames` stays what authn confirmed at the last pass that determined the names. The access mark is taken off under the noted usernames as well as under the confirmed ones. The CRD must be updated before the controller (the chart `identity-lifecycle-crds` first). An earlier version does not keep the field; after the next upgrade it is filled again from `status.platformUsernames`.

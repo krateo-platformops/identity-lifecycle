@@ -28,6 +28,14 @@ type ConsentRecord struct {
 	// +kubebuilder:validation:Pattern=`^[0-9a-f]{64}$`
 	SHA256 string `json:"sha256"`
 
+	// Text is the text itself, as it was shown, kept with its fingerprint so
+	// that the proof can be read and checked on its own. Written by the intake
+	// from the catalog (never taken from the form), copied unchanged into the
+	// request, and the SHA-256 above is the hash of exactly these bytes.
+	// +optional
+	// +kubebuilder:validation:MaxLength=4096
+	Text string `json:"text,omitempty"`
+
 	// At is when the intake accepted the form.
 	At metav1.Time `json:"at"`
 }

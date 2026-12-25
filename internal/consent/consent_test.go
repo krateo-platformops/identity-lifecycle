@@ -97,6 +97,68 @@ func TestVerifyRefusesAChangedOrMissingText(t *testing.T) {
 	}
 }
 
+// This release declares, keeps and checks the record's text; the service does not write it yet.
+func TestRecordDoesNotWriteTheTextYet(t *testing.T) {
+	c := testCatalog()
+	r, _ := c.Record(Processing, "2026-12/it", time.Now())
+	p, _ := c.RecordProcessing("2026-12/en", time.Now())
+	if r.Text != "" || p.Text != "" {
+		t.Fatalf("%+v %+v", r, p)
+	}
+}
+
+// withText is a record as a later release writes it: the text of the version, with the fingerprint taken from the catalog.
+func withText(r accessrequestv1alpha1.ConsentRecord, text string) accessrequestv1alpha1.ConsentRecord {
+	r.Text = text
+	return r
+}
+
+func TestVerifyUsesTheRecordsOwnTextWhenTheVersionIsGone(t *testing.T) {
+	c := testCatalog()
+	rec0, _ := c.Record(Processing, "2026-12/en", time.Now())
+	rec := withText(*rec0, "EXAMPLE processing text")
+	gone := rec
+	gone.Version = "2019-01/en" // not in the catalog
+	if text, err := c.Verify(Processing, gone); err != nil || text != "EXAMPLE processing text" {
+		t.Fatalf("a record with its own text and no version in the catalog: %q %v", text, err)
+	}
+	// counter-checks
+	noText := gone
+	noText.Text = ""
+	if _, err := c.Verify(Processing, noText); err == nil || !strings.Contains(err.Error(), "not in the catalog") {
+		t.Fatalf("without a text it still needs the catalog: %v", err)
+	}
+	changed := gone
+	changed.Text = "EXAMPLE processing text, changed"
+	if text, err := c.Verify(Processing, changed); err == nil || text != "" || !strings.Contains(err.Error(), "recorded") {
+		t.Fatalf("a changed text with the old fingerprint was accepted: %q %v", text, err)
+	}
+	if strings.Contains(err2(c.Verify(Processing, changed)), "changed") {
+		t.Fatal("the error carries a text")
+	}
+}
+
+func TestVerifyKeepsTheStricterCheckWhileTheVersionIsListed(t *testing.T) {
+	c := testCatalog()
+	rec0, _ := c.Record(Processing, "2026-12/en", time.Now())
+	rec := withText(*rec0, "EXAMPLE processing text")
+	c.Processing.Versions[1].Texts[0].Text = "EXAMPLE processing text, edited"
+	if _, err := c.Verify(Processing, rec); err == nil || !strings.Contains(err.Error(), "fingerprint") {
+		t.Fatalf("a catalog text edited after the record was accepted although the record carries its own: %v", err)
+	}
+}
+
+func TestVerifyWithoutACatalog(t *testing.T) {
+	r := accessrequestv1alpha1.ConsentRecord{Version: "2026-12/en", SHA256: Hash("EXAMPLE processing text"), Text: "EXAMPLE processing text"}
+	if text, err := Verify(nil, Processing, r); err != nil || text != "EXAMPLE processing text" {
+		t.Fatalf("%q %v", text, err)
+	}
+	r.Text = ""
+	if _, err := Verify(nil, Processing, r); !errors.Is(err, ErrNoCatalog) {
+		t.Fatalf("%v", err)
+	}
+}
+
 func err2(_ string, err error) string { return err.Error() }
 
 func TestViewListsOnlyTheCurrentVersion(t *testing.T) {
@@ -201,7 +263,7 @@ func TestRecordCarriesTheKindOfTheFirstTickOnly(t *testing.T) {
 	keys = nil
 	_ = json.Unmarshal(b, &keys)
 	if len(keys) != 4 || keys["kind"] != "notice" || keys["version"] != "2026-12/en" {
-		t.Fatalf("the processing record is %s (kind, version, sha256, at; noticeUrl only when set)", b)
+		t.Fatalf("the processing record is %s (kind, version, sha256, at; noticeUrl only when set; text is not written yet)", b)
 	}
 }
 

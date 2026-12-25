@@ -45,10 +45,10 @@ func TestConsentIsRecordedByTheService(t *testing.T) {
 	f.srv.now = func() time.Time { return fixed }
 	assertAccepted(t, f.post(PathRequests, consentForm(), nil))
 	c := f.list()[0].Spec.Consent
-	if c == nil || c.Processing.Version != "2026-12/it" || c.Processing.SHA256 != consent.Hash("ESEMPIO testo") || !c.Processing.At.Time.Equal(fixed) {
+	if c == nil || c.Processing.Version != "2026-12/it" || c.Processing.SHA256 != consent.Hash("ESEMPIO testo") || c.Processing.Text != "" || !c.Processing.At.Time.Equal(fixed) {
 		t.Fatalf("%+v", c)
 	}
-	if c.Newsletter == nil || c.Newsletter.Version != "2026-12/en" || c.Newsletter.SHA256 != consent.Hash("EXAMPLE newsletter text") {
+	if c.Newsletter == nil || c.Newsletter.Version != "2026-12/en" || c.Newsletter.SHA256 != consent.Hash("EXAMPLE newsletter text") || c.Newsletter.Text != "" { // the text is not written yet
 		t.Fatalf("%+v", c.Newsletter)
 	}
 }
@@ -327,5 +327,20 @@ func TestNoticeURLComesFromTheCatalogOnly(t *testing.T) {
 	bad["consentNoticeUrl"] = "https://example.invalid/mine"
 	if w := f.post(PathRequests, bad, nil); w.Code != http.StatusBadRequest {
 		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+}
+
+// The text of a record is the catalog's: a form that sends one is an unknown key, refused like any other, and nothing is filed.
+func TestFormCannotSendTheRecordedText(t *testing.T) {
+	f := newFixture(t, withConsent(testCatalog()))
+	for _, key := range []string{"text", "processingConsentText", "consentText"} {
+		bad := consentForm()
+		bad[key] = "EXAMPLE text of my own"
+		if w := f.post(PathRequests, bad, nil); w.Code != http.StatusBadRequest {
+			t.Fatalf("%s: %d %s", key, w.Code, w.Body.String())
+		}
+	}
+	if n := len(f.list()); n != 0 {
+		t.Fatalf("%d submissions filed", n)
 	}
 }

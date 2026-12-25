@@ -496,16 +496,23 @@ func (e *external) crmRequestWithTexts(cr *accessrequestv1alpha1.AccessRequest) 
 		return r, nil
 	}
 	cat := e.opts.Consent
-	if cat == nil {
-		return r, &consentTextError{"the request records its texts, but the texts are not configured (accessRequest.consent): the CRM copy is held"}
+	verify := func(purpose string, rec accessrequestv1alpha1.ConsentRecord) (string, error) {
+		text, err := consent.Verify(cat, purpose, rec)
+		if errors.Is(err, consent.ErrNoCatalog) {
+			return "", &consentTextError{"the request records its texts, but the texts are not configured (accessRequest.consent): the CRM copy is held"}
+		}
+		if err != nil {
+			return "", &consentTextError{err.Error() + ": the CRM copy is held"}
+		}
+		return text, nil
 	}
 	var err error
-	if r.ProcessingConsentText, err = cat.Verify(consent.Processing, c.Processing.ConsentRecord); err != nil {
-		return r, &consentTextError{err.Error() + ": the CRM copy is held"}
+	if r.ProcessingConsentText, err = verify(consent.Processing, c.Processing.ConsentRecord); err != nil {
+		return r, err
 	}
 	if c.Newsletter != nil {
-		if r.NewsletterConsentText, err = cat.Verify(consent.Newsletter, *c.Newsletter); err != nil {
-			return r, &consentTextError{err.Error() + ": the CRM copy is held"}
+		if r.NewsletterConsentText, err = verify(consent.Newsletter, *c.Newsletter); err != nil {
+			return r, err
 		}
 	}
 	return r, nil

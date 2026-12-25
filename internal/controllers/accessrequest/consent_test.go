@@ -31,6 +31,16 @@ func withCatalog(c *consent.Catalog) harnessOpt {
 	return func(o *option.AccessRequestOptions) { o.Consent = c }
 }
 
+// consentRecordWithText is consentRecord with the text of each tick kept in the record, as a request that holds one (put there by hand).
+func consentRecordWithText(c *consent.Catalog, newsletter bool) *accessrequestv1alpha1.Consent {
+	rec := consentRecord(c, newsletter)
+	rec.Processing.Text = "EXAMPLE processing text"
+	if newsletter {
+		rec.Newsletter.Text = "EXAMPLE newsletter text"
+	}
+	return rec
+}
+
 func consentRecord(c *consent.Catalog, newsletter bool) *accessrequestv1alpha1.Consent {
 	now := time.Now()
 	p, _ := c.RecordProcessing("2026-12/en", now)
@@ -131,7 +141,7 @@ func TestFilingCopiesTheRecordUnchanged(t *testing.T) {
 	sub, _ := h.sub()
 	cat := consentCatalog()
 	sub.Spec.ConsentNewsletter = true
-	sub.Spec.Consent = consentRecord(cat, true)
+	sub.Spec.Consent = consentRecordWithText(cat, true)
 	if err := h.kube.Update(context.Background(), sub); err != nil {
 		t.Fatal(err)
 	}
@@ -141,7 +151,7 @@ func TestFilingCopiesTheRecordUnchanged(t *testing.T) {
 	}
 	ar, ok := h.request()
 	same := func(a, b *accessrequestv1alpha1.ConsentRecord) bool {
-		return a != nil && b != nil && a.Version == b.Version && a.SHA256 == b.SHA256 && a.At.Equal(&b.At)
+		return a != nil && b != nil && a.Version == b.Version && a.SHA256 == b.SHA256 && a.Text == b.Text && a.At.Equal(&b.At)
 	}
 	if !ok || ar.Spec.Consent == nil || !same(&ar.Spec.Consent.Processing.ConsentRecord, &sub.Spec.Consent.Processing.ConsentRecord) ||
 		!same(ar.Spec.Consent.Newsletter, sub.Spec.Consent.Newsletter) {
@@ -216,5 +226,53 @@ func TestCopyOfANoticeNeedsNoTextAndNoType(t *testing.T) {
 	got := h.get()
 	if h.hs.Calls(hsForm) != 1 || got.Status.CRM == nil || got.Status.CRM.Failures != 0 || got.Status.CRM.CopiedAt == nil {
 		t.Fatalf("calls %d crm %+v", h.hs.Calls(hsForm), got.Status.CRM)
+	}
+}
+
+// The record's own text is the text when the catalog no longer has the version: the copy is sent, with exactly the recorded text.
+func TestCopyIsSentWithTheRecordsOwnTextWhenTheVersionIsGone(t *testing.T) {
+	cat := consentCatalog()
+	cr := newRequest("ada")
+	cr.Spec.Consent = consentRecordWithText(cat, true)
+	// the versions are gone from the catalog that is configured now; another one is offered
+	now := consentCatalog()
+	now.Processing = consent.Purpose{Kind: consent.KindConsent, Current: "2027-01", Versions: []consent.Version{
+		{Name: "2027-01", Texts: []consent.Text{{Language: "en", Text: "EXAMPLE processing text, 2027"}}}}}
+	now.Newsletter = consent.Purpose{Current: "2027-01", Versions: []consent.Version{
+		{Name: "2027-01", Texts: []consent.Text{{Language: "en", Text: "EXAMPLE newsletter text, 2027"}}}}}
+	h := newHarness(t, cr, nil, withCatalog(now))
+	h.reconcile()
+	body := string(h.hs.Body(hsForm))
+	if h.hs.Calls(hsForm) != 1 || !strings.Contains(body, "EXAMPLE processing text") || !strings.Contains(body, "EXAMPLE newsletter text") ||
+		strings.Contains(body, "2027") {
+		t.Fatalf("calls %d body %s", h.hs.Calls(hsForm), body)
+	}
+	if c := h.get().GetCondition(accessrequestv1alpha1.TypeCRMSynced); strings.Contains(c.Message, "not in the catalog") {
+		t.Fatalf("a request that carries its text was held: %+v", c)
+	}
+	// The request keeps its record, text included, through the writes the controller makes (a decision, the email).
+	h.decide(accessrequestv1alpha1.DecisionApproved, true)
+	h.reconcile()
+	got := h.get().Spec.Consent
+	if got == nil || got.Processing.Text != "EXAMPLE processing text" || got.Newsletter == nil || got.Newsletter.Text != "EXAMPLE newsletter text" {
+		t.Fatalf("the record lost its text: %+v", got)
+	}
+	if h.get().Status.Phase != accessrequestv1alpha1.PhaseEmailQueued {
+		t.Fatalf("phase %q", h.get().Status.Phase)
+	}
+}
+
+// Counter-check: a text in the record that does not have the recorded fingerprint is never sent, whatever the catalog says.
+func TestCopyIsHeldWhenTheRecordsOwnTextIsChanged(t *testing.T) {
+	cat := consentCatalog()
+	cr := newRequest("ada")
+	cr.Spec.Consent = consentRecordWithText(cat, false)
+	cr.Spec.Consent.Processing.Text = "EXAMPLE processing text, changed"
+	cr.Spec.Consent.Processing.Version = "2019-01/en" // the version is gone as well: the record's text is all there is
+	h := newHarness(t, cr, nil, withCatalog(cat))
+	h.reconcile()
+	c := h.get().GetCondition(accessrequestv1alpha1.TypeCRMSynced)
+	if h.hs.Calls(hsForm) != 0 || !strings.Contains(c.Message, "recorded with the request") || strings.Contains(c.Message, "changed") {
+		t.Fatalf("calls %d cond %+v", h.hs.Calls(hsForm), c)
 	}
 }

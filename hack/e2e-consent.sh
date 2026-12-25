@@ -160,6 +160,61 @@ cexpect "$(ar "$R_REP" '{.spec.consent.processing.version}')" 2026-12/en "the re
 cexpect "$(ar "$R_EN" '{.spec.consent.processing.noticeUrl}')" "$URL_EN" "the English request carries the same notice address, unchanged"
 cexpect "$(ar "$R_C" '{.spec.consent.processing.version}/{.spec.consent.processing.sha256}/{.spec.consent.processing.at}')" "2026-12/it/$(sha "$T_IT")/$AT" "the request carries the same record, unchanged"
 
+# A request whose record carries its text (put there by hand: the service does not write the text yet) is copied, decided and deleted
+# normally, and one whose text does not match its SHA-256 holds the copy.
+for k in text badtext; do
+  E_T="consent$k@$CE"; SUB_T=$(subname "$E_T")
+  TEXT_T="$T_NOW"; [ "$k" = badtext ] && TEXT_T="$T_NOW, changed"
+  kubectl apply -f - >/dev/null <<YAML && cpass "a submission whose record carries a text ($k) filed by hand" || cfail "could not file the submission ($k)"
+apiVersion: identity.krateo.io/v1alpha1
+kind: AccessRequestSubmission
+metadata:
+  name: $SUB_T
+  namespace: $NS
+spec:
+  firstName: E2E
+  lastName: Text
+  email: $E_T
+  company: e2e
+  country: IT
+  useCase: text in the record
+  consentProcessing: true
+  source: portal
+  consent:
+    processing:
+      kind: consent
+      version: 2026-12/en
+      sha256: $(sha "$T_NOW")
+      text: "$TEXT_T"
+      at: $AT
+YAML
+  confirm_by_email "$E_T" cthere$k
+  R_T=$(arname "$E_T")
+  cexpect "$(ar "$R_T" '{.spec.consent.processing.text}')" "$TEXT_T" "the request carries the text of the record unchanged ($k)"
+  if [ "$CRM_ON" = true ]; then
+    JP_ATT='{.status.crm.copyAttemptedAt}'; JP_MSG='{.status.conditions[?(@.type=="CRMSynced")].message}'
+    if [ "$k" = badtext ]; then
+      # held: the condition says why, and the copy was never begun (no attempt time is stored before a send)
+      waitFor 90 sh -c "kubectl -n $NS get accessrequest $R_T -o jsonpath='$JP_MSG' | grep -q 'recorded with the request'" \
+        && cpass "a text that does not match its SHA-256 holds the copy: $(ar "$R_T" "$JP_MSG")" || cfail "no CRMSynced condition says the copy is held: '$(ar "$R_T" "$JP_MSG")'"
+      cexpect "$(ar "$R_T" "$JP_ATT")" "" "and the held copy was never begun (no attempt time)"
+    else
+      # sent: the CRMSynced condition exists and the controller finished one try (failures >= 1: the CRM of this run is unreachable, so the
+      # try fails); the reason is not one of the record, and a copy held for the record would say so in this very message
+      waitFor 90 sh -c "[ -n \"\$(kubectl -n $NS get accessrequest $R_T -o jsonpath='$JP_MSG')\" ] && [ \"\$(kubectl -n $NS get accessrequest $R_T -o jsonpath='{.status.crm.failures}')\" -ge 1 ]" \
+        && cpass "the copy of a matching text finished one try: the CRMSynced condition exists" || cfail "no CRMSynced condition and a finished try after the wait"
+      TMSG=$(ar "$R_T" "$JP_MSG")
+      grep -qE 'not in the catalog|not configured|recorded with the request|fingerprint' <<<"$TMSG" && cfail "the copy of a matching text is held: $TMSG" || cpass "and its message is not about the record (message: ${TMSG:-none}; attempt time: '$(ar "$R_T" "$JP_ATT")')"
+      [ -n "$TMSG" ] || cfail "the condition has no message"
+    fi
+  fi
+  decide "$R_T" Rejected >/dev/null 2>&1 && cpass "the request that holds a text is decided ($k)" || cfail "the request that holds a text could not be decided ($k)"
+  waitFor 30 sh -c "[ \"\$(kubectl -n $NS get accessrequest $R_T -o jsonpath='{.status.phase}')\" = Rejected ]" && cpass "it reaches Rejected ($k)" || cfail "it did not reach Rejected ($k)"
+  cexpect "$(ar "$R_T" '{.spec.consent.processing.text}')" "$TEXT_T" "and its text is still the record's own ($k)"
+  kubectl -n $NS "${ADMIN[@]}" delete accessrequest "$R_T" --wait=false >/dev/null 2>&1 && cpass "its delete is accepted ($k)" || cfail "its delete was refused ($k)"
+  waitFor 90 sh -c "! kubectl -n $NS get accessrequest $R_T >/dev/null 2>&1" && cpass "and it is deleted normally ($k)" || cfail "the request that holds a text did not go ($k)"
+done
+
 step "C5. nobody can change the record, administrators included"
 for patch in \
   '{"spec":{"consent":{"processing":{"version":"2026-06/en","sha256":"'"$(sha "$T_OLD")"'","at":"'"$AT"'"}}}}' \

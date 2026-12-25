@@ -93,6 +93,14 @@ spec:
                           when the form was accepted. A text edited later no longer hashes to it.
                         pattern: ^[0-9a-f]{64}$
                         type: string
+                      text:
+                        description: |-
+                          Text is the text itself, as it was shown, kept with its fingerprint so
+                          that the proof can be read and checked on its own. Written by the intake
+                          from the catalog (never taken from the form), copied unchanged into the
+                          request, and the SHA-256 above is the hash of exactly these bytes.
+                        maxLength: 4096
+                        type: string
                       version:
                         description: |-
                           Version is the id of the text the requester was shown: the version's
@@ -140,6 +148,14 @@ spec:
                           SHA256 is the lowercase hex SHA-256 of that text's UTF-8 bytes, taken
                           when the form was accepted. A text edited later no longer hashes to it.
                         pattern: ^[0-9a-f]{64}$
+                        type: string
+                      text:
+                        description: |-
+                          Text is the text itself, as it was shown, kept with its fingerprint so
+                          that the proof can be read and checked on its own. Written by the intake
+                          from the catalog (never taken from the form), copied unchanged into the
+                          request, and the SHA-256 above is the hash of exactly these bytes.
+                        maxLength: 4096
                         type: string
                       version:
                         description: |-
