@@ -1399,6 +1399,8 @@ Reopen) has its own, which never say "retention". If retention started a cleanup
 | failed attempt | `crm contact cleanup after retention failed` | `crm contact cleanup at the request's deletion failed` |
 | found gone when resumed | `crm contact not found when an interrupted cleanup was resumed: an earlier attempt may have removed it` | the same |
 
+A request whose `status.crm.recreatePhase` is set (declared in this release, written by none yet) is kept, and its contact is left alone: neither the sweep nor a deletion by hand cleans up or deletes it, and none of the writes of the reconciler (the copy, the outcome update, the look, the newsletter step) is sent, while the field is set.
+
 The sweep and a deletion can meet on one request. The sweep starts no cleanup on a request that is being deleted, and after its own cleanup it does
 not delete a request that a decider has deleted meanwhile (it writes none of the deletion's records); the result of a cleanup is stored once, and
 the first one stored stands.

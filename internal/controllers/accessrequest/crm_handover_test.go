@@ -108,6 +108,9 @@ func TestNothingIsWrittenToTheCopyOnceTheCleanupHasBegun(t *testing.T) {
 		"the intent is stored":       func(c *accessrequestv1alpha1.CRMStatus) { c.RetentionIntentAt = &metav1.Time{Time: time.Now()} },
 		"a failed attempt is backed": func(c *accessrequestv1alpha1.CRMStatus) { c.RetentionFailures = 1 },
 		"the cleanup is done":        func(c *accessrequestv1alpha1.CRMStatus) { c.RetentionDoneAt = &metav1.Time{Time: time.Now()} },
+		// The field alone, with none of the retention fields: every path that writes to the contact (the copy, the outcome update, the look, the
+		// newsletter step) goes through the same check.
+		"the contact is being made again": func(c *accessrequestv1alpha1.CRMStatus) { c.RecreatePhase = accessrequestv1alpha1.CRMRecreateErased },
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := handoverHarness(t)

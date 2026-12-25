@@ -441,6 +441,11 @@ func (e *external) crmHandedOver(ctx context.Context, cr *accessrequestv1alpha1.
 		st.RetentionNextAttemptAt != nil || st.RetentionFailures > 0 || st.CleanupStartedBy != "") {
 		return "the retention cleanup of the CRM copy has begun", nil
 	}
+	if st := fresh.Status.CRM; st != nil && st.RecreatePhase != "" {
+		// Declared by this release, written by a later one: the contact is being erased and made again. Whatever this release wrote to it
+		// (a late copy, an outcome update, the newsletter step) would land on a contact that is gone, or create one nobody removes.
+		return "the contact of this request is being erased and made again by a later release of the controller", nil
+	}
 	return "", fresh
 }
 
