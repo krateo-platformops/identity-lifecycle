@@ -297,9 +297,9 @@ spec:
         - spec
         type: object
         x-kubernetes-validations:
-        - message: 'accountId can neither be added to nor removed from an existing
+        - message: accountId can neither be added to nor removed from an existing
             membership; the one exception is a membership that has neither username
-            nor accountId, which takes back the id in its status.userId'
+            nor accountId, which takes back the id in its status.userId
           rule: has(self.spec.accountId) == has(oldSelf.spec.accountId) || (has(self.spec.accountId)
             && !has(oldSelf.spec.accountId) && !has(oldSelf.spec.username) && has(oldSelf.status)
             && has(oldSelf.status.userId) && self.spec.accountId == oldSelf.status.userId)
