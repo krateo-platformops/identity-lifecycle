@@ -715,7 +715,7 @@ groups:
   serviceAccountName: identity-lifecycle-groups
   # The route. Without a prefix nothing is routed.
   prefix: /identity/v1/groups
-  # The portal's address (scheme and host): a change must carry exactly it as its Origin header.
+  # The portal's address (scheme and host, no slash at the end): a change must carry exactly it as its Origin header.
   allowedOrigin: ""
   # Groups nobody changes here, each with everything below it (by whole path segment): /admins covers
   # /admins and /admins/x, not /adminsx. Full paths, with the leading slash. REQUIRED (at least one) when groups
@@ -759,6 +759,7 @@ groups:
     clientSecretRef:
       name: ""
       key: ""
+  # A change goes from the browser straight to this service, so it needs a route (the lists are read inside the cluster).
   # The route on the frontend's hostname (PathPrefix = prefix, no rewrite), for a host-mode gateway. Off by
   # default: where the installer routes by path it renders nothing. parentRef names the Gateway that fronts
   # the service in BOTH modes: the route's parent, and the NetworkPolicy's peer.

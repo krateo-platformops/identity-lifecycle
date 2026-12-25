@@ -337,6 +337,16 @@ spec:
                   LeftTotal: how many grants are still there (the length of left is cut at 20). Zero is written, so that "none" and "not
                   computed" differ.
                 type: integer
+              notedUsernames:
+                description: |-
+                  NotedUsernames: the usernames noted for the person during a deactivation; kept until the person is active again. A name is
+                  added when authn confirms it at a pass, and none is taken out before then.
+                items:
+                  maxLength: 253
+                  type: string
+                maxItems: 64
+                type: array
+                x-kubernetes-list-type: atomic
               pendingDependentDeletions:
                 description: |-
                   PendingDependentDeletions: how many of the remaining RoleBindings and

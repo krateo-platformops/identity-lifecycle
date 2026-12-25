@@ -1,5 +1,11 @@
 # Log
 
+## 0.28.0
+
+- UserLifecycle: `status.notedUsernames`, new: the usernames noted for the person during a deactivation (every name authn confirms at a pass, up to 64, none taken out before the person is active again). `status.platformUsernames` stays what authn confirmed at the last pass that determined the names. The access mark is taken off under the noted usernames as well as under the confirmed ones. The CRD must be updated before the controller (the chart `identity-lifecycle-crds` first). An earlier version does not keep the field; after the next upgrade it is filled again from `status.platformUsernames`.
+
+- Groups: docs/groups.md and the comments in the values say which route a change needs.
+
 ## 0.27.0
 
 - TLS for internal connections, an option: `identityProvider.caBundle` (a ConfigMap and a key, default empty) is a private CA for every call to

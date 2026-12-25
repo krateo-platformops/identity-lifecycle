@@ -48,6 +48,11 @@ type personNames struct {
 	platform   []string
 	// answeredAt: when authn gave the oldest answer these names are made of (zero: not asked).
 	answeredAt time.Time
+	// confirmed: the names this pass confirmed before it ended without determining them. noted: what status.notedUsernames becomes (nil:
+	// it is not touched).
+	confirmed, noted []string
+	// over: names that could not be noted (too long, or the list is full): no mark is set under them.
+	over []string
 	// changed: the username leads to another account than the one this deactivation is about. Nothing at all is done then.
 	changed bool
 }
@@ -262,9 +267,47 @@ func settledNames(cr *userlifecyclev1alpha1.UserLifecycle, now time.Time) (perso
 
 const notDone = "; nothing is reported as done until this is settled"
 
-// platformNames finds the names under which the person has grants. Without an identity-provider hook, or without authn's check,
-// it is spec.username, as it always was.
+// platformNames finds the names under which the person has grants (see confirmedNames) and the usernames to note for the person: the ones
+// noted before, the ones the status holds from an older release, and every name confirmed at this pass, also one confirmed in a pass that
+// did not end with a determination. When the list is full the names that do not fit are said, and nothing is reported as done.
 func (e *external) platformNames(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle) personNames {
+	n := e.confirmedNames(ctx, cr)
+	// One place through which every name goes, in this order: the names noted, the names an older release left in platformUsernames, the
+	// names of this pass. A name is taken only if it fits in number and in length; a name that is noted is never dropped for another.
+	var all, over []string
+	take := func(list []string) {
+		for _, name := range unionOfNames(list) {
+			switch {
+			case slices.Contains(all, name):
+			case len(name) > maxNotedUsernameLength:
+				over = append(over, name)
+			case len(all) >= maxNotedUsernames:
+				over = append(over, name)
+			default:
+				all = append(all, name)
+			}
+		}
+	}
+	take(cr.Status.NotedUsernames)
+	take(cr.Status.PlatformUsernames)
+	take(n.platform)
+	take(n.confirmed)
+	over = unionOfNames(over)
+	all = unionOfNames(all)
+	if len(over) > 0 {
+		n.over = over
+		n.ok, n.reason = false, userlifecyclev1alpha1.ReasonIdentityNotChecked
+		n.message += fmt.Sprintf("; %s could not be noted (a username noted is at most %d characters, and at most %d are noted): no mark is set under it, the grants under it are deleted all the same%s", quotedFew(over), maxNotedUsernameLength, maxNotedUsernames, notDone)
+	}
+	if len(all) > 0 {
+		n.noted = all
+	}
+	return n
+}
+
+// confirmedNames finds the names under which the person has grants. Without an identity-provider hook, or without authn's check,
+// it is spec.username, as it always was.
+func (e *external) confirmedNames(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle) (res personNames) {
 	username := cr.Spec.Username
 	asIs := personNames{search: []string{username}, ok: true, reason: userlifecyclev1alpha1.ReasonNamesNotAsked,
 		message: fmt.Sprintf("grants are looked for under %q only: authn is not asked which username the person has on the platform", username)}
@@ -302,6 +345,11 @@ func (e *external) platformNames(ctx context.Context, cr *userlifecyclev1alpha1.
 	// The account may be gone: what the person holds on the platform is under the id all the same.
 	claimant := &authn.Claimant{Strategy: "oidc", Issuer: acc.Issuer, Subject: cr.Status.AccountID}
 	out := personNames{ok: true, determined: true, reason: userlifecyclev1alpha1.ReasonNamesConfirmed}
+	defer func() {
+		if !res.determined {
+			res.confirmed = slices.Clone(out.platform) // a name confirmed before the pass ended is noted all the same
+		}
+	}()
 	var said []string
 	platform := usernames.Normalize(username)
 	candidates := []string{username, platform}
@@ -446,7 +494,40 @@ func olderOf(a, b time.Time) time.Time {
 
 // clearNames takes the names out of the status: they belong to a deactivation.
 func clearNames(cr *userlifecyclev1alpha1.UserLifecycle) {
+	dropDetermined(cr)
+	cr.Status.NotedUsernames = nil
+}
+
+// dropDetermined takes out what authn confirmed at the last pass that determined the names. The noted usernames stay.
+func dropDetermined(cr *userlifecyclev1alpha1.UserLifecycle) {
 	cr.Status.PlatformUsernames, cr.Status.IdentityResourceUsernames, cr.Status.PlatformUsernamesDeterminedAt, cr.Status.PlatformUsernamesComplete = nil, nil, nil, nil
+}
+
+// noteNames takes the names noted by a pass into the object in hand, so that the first mark or deletion of the pass stores them.
+func noteNames(cr *userlifecyclev1alpha1.UserLifecycle, n personNames) {
+	if n.noted != nil {
+		cr.Status.NotedUsernames = n.noted
+	}
+}
+
+// maxNotedUsernames is the limit of status.notedUsernames (the CRD says the same).
+const maxNotedUsernames = 64
+
+// maxNotedUsernameLength is the length limit of an item of status.notedUsernames (the CRD says the same).
+const maxNotedUsernameLength = 253
+
+// unionOfNames is the names of all the lists, without the empty one, sorted, each once.
+func unionOfNames(lists ...[]string) []string {
+	var out []string
+	for _, l := range lists {
+		for _, n := range l {
+			if n != "" {
+				out = append(out, n)
+			}
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
 // setNames writes the NamesChecked condition and the names into the status.
@@ -459,9 +540,10 @@ func setNames(cr *userlifecyclev1alpha1.UserLifecycle, n personNames, now metav1
 		cond.LastTransitionTime = old.LastTransitionTime // how long it has been so, whatever the reason is by now
 	}
 	cr.SetConditions(cond)
+	noteNames(cr, n)
 	if !n.determined {
 		// "Not determined" and "none" must never look the same to a reader: without the time the list says nothing.
-		clearNames(cr)
+		dropDetermined(cr)
 		return
 	}
 	// The time at which authn really answered, not the time of this pass: a remembered answer is written the same at every pass.
@@ -471,6 +553,26 @@ func setNames(cr *userlifecyclev1alpha1.UserLifecycle, n personNames, now metav1
 	cr.Status.PlatformUsernamesDeterminedAt = &now
 	cr.Status.PlatformUsernames, cr.Status.IdentityResourceUsernames = n.platform, n.identity
 	cr.Status.PlatformUsernamesComplete = ptr.To(false) // a name from before a rename at the provider is not known to this check
+}
+
+// quotedFew names at most namesInMessage names, each cut to 40 characters, and how many more there are: a condition's message has a limit.
+func quotedFew(names []string) string {
+	shown := names
+	if len(shown) > namesInMessage {
+		shown = shown[:namesInMessage]
+	}
+	out := make([]string, len(shown))
+	for i, n := range shown {
+		if len(n) > 40 {
+			n = n[:40] + "..."
+		}
+		out[i] = fmt.Sprintf("%q", n)
+	}
+	text := strings.Join(out, " or ")
+	if len(names) > len(shown) {
+		text += fmt.Sprintf(" and %d more", len(names)-len(shown))
+	}
+	return text
 }
 
 func quoted(names []string) string {
