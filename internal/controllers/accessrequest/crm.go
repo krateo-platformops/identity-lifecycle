@@ -313,11 +313,9 @@ func (e *external) crmWrite(ctx context.Context, cr *accessrequestv1alpha1.Acces
 	case crmLook:
 		what = "contact look-up before the copy"
 		// A request whose copy is held (a text that cannot be resolved, a copy that cannot be formed) asks the CRM nothing: the look-up
-		// runs only when the copy that follows can be formed. A request without a record is as it was.
-		if cr.Spec.Consent != nil {
-			if _, err = e.copyToSend(cr); err != nil {
-				break
-			}
+		// runs only when the copy that follows can be formed.
+		if _, err = e.copyToSend(cr); err != nil {
+			break
 		}
 		present, err = e.crm.ContactBeforeCopy(cctx, crmRequest(cr))
 	case crmCopy:

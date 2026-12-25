@@ -323,6 +323,26 @@ func TestHeldCopyAsksTheCRMNothing(t *testing.T) {
 	}
 }
 
+// The same for a request that records no text while the provider has none configured: the copy cannot be formed, so the CRM is asked nothing.
+func TestHeldCopyWithoutARecordAsksTheCRMNothing(t *testing.T) {
+	tok := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tok, []byte(hubspotToken+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	noText := func(o *option.AccessRequestOptions) {
+		o.CRM = hubspot.NewProvider(hubspot.Config{PortalID: "146", FormGUID: "form-guid", FormsBaseURL: o.CRM.CopyAddress(), APIBaseURL: o.CRM.OutcomeAddress()}, tok)
+	}
+	h := newHarness(t, newRequest("ada"), nil, noText)
+	h.reconcile()
+	c := h.get().GetCondition(accessrequestv1alpha1.TypeCRMSynced)
+	if n := h.hs.Total(); n != 0 || !strings.Contains(c.Message, "no processing consent text") {
+		t.Fatalf("calls of any kind %d, condition %+v", n, c)
+	}
+	if st := h.get().Status.CRM; st == nil || st.Failures == 0 || st.CopyAttemptedAt != nil || st.ContactBeforeCopy != "" {
+		t.Fatalf("held, retried on the usual pace, and no attempt: %+v", st)
+	}
+}
+
 // Control: a matching text is looked up once and then copied; and a copy that was held goes on as soon as its text can be resolved again.
 func TestLookUpAndCopyFollowOnceTheTextResolves(t *testing.T) {
 	cat := consentCatalog()
