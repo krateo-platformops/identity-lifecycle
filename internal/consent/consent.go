@@ -271,6 +271,9 @@ func (c *Catalog) Offered(purpose string) bool { return c.purpose(purpose).Curre
 // ErrNotFound is returned by Lookup and Offer when the id names no text.
 var ErrNotFound = errors.New("no such consent text")
 
+// ErrNoCatalog is returned by Verify when there is no catalog (consent versions are turned off) and the record carries no text of its own.
+var ErrNoCatalog = errors.New("the texts are not configured")
+
 // Lookup is the text of an id, of any version ever listed (a request made under an old version
 // still refers to it).
 func (c *Catalog) Lookup(purpose, id string) (Text, error) {
@@ -320,12 +323,32 @@ func (c *Catalog) RecordProcessing(id string, now time.Time) (*accessrequestv1al
 	return &accessrequestv1alpha1.ProcessingRecord{ConsentRecord: *r, Kind: c.Processing.Kind, NoticeURL: t.NoticeURL}, nil
 }
 
-// Verify is the text a stored record refers to, after checking that it still has the fingerprint
-// the record took: a catalog that lost the version or whose text was edited gives an error and
-// never another text.
+// Verify is the text a stored record refers to, after checking it against the fingerprint the record took.
+//
+// A record that carries its own text must hash to it: a text that does not is refused. When the catalog still lists the version its text
+// is compared with the record too (the stricter check: an edited catalog text is refused, never sent as the recorded one). When the
+// catalog no longer lists the version, the record's own text is the text. A record without a text depends on the catalog, as before: a
+// catalog that lost the version or whose text was edited gives an error and never another text.
 func (c *Catalog) Verify(purpose string, r accessrequestv1alpha1.ConsentRecord) (string, error) {
+	return Verify(c, purpose, r)
+}
+
+// Verify is Catalog.Verify for a catalog that may be absent (consent versions turned off): then only the record's own text can answer.
+func Verify(c *Catalog, purpose string, r accessrequestv1alpha1.ConsentRecord) (string, error) {
+	if r.Text != "" && Hash(r.Text) != r.SHA256 {
+		return "", fmt.Errorf("the %s text recorded with the request does not have the fingerprint recorded with it (%s)", purpose, r.Version)
+	}
+	if c == nil {
+		if r.Text != "" {
+			return r.Text, nil
+		}
+		return "", ErrNoCatalog
+	}
 	t, err := c.Lookup(purpose, r.Version)
 	if err != nil {
+		if r.Text != "" {
+			return r.Text, nil
+		}
 		return "", fmt.Errorf("the %s text %s is not in the catalog", purpose, r.Version)
 	}
 	if Hash(t.Text) != r.SHA256 {

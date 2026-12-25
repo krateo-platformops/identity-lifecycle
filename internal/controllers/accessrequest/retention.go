@@ -542,6 +542,13 @@ type holdFunc func(reason commonv1.ConditionReason, why string) error
 func (r *retention) cleanCRM(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest, now time.Time, startedBy string, hold holdFunc) (bool, error) {
 	st := cr.Status.CRM
 	if st == nil || st.RetentionDoneAt == nil {
+		if st != nil && st.RecreatePhase != "" {
+			// A later release began to erase the contact and make it again, and this release was started after it (a step back): the request is
+			// kept and the contact is not touched, so that nothing is lost. Whatever this release did to it (a second erase, an archive) would
+			// leave the person missing from the CRM without having unsubscribed.
+			return false, hold(accessrequestv1alpha1.ReasonCRMCleanupPending,
+				"the contact of this request is being erased and made again by a later release of the controller: this release keeps the request and leaves the contact alone until that release is back")
+		}
 		if st != nil && st.RetentionNextAttemptAt != nil && now.Before(st.RetentionNextAttemptAt.Time) {
 			return false, hold(accessrequestv1alpha1.ReasonCRMCleanupPending,
 				"the CRM copy of the request is not cleaned up yet (the CRM did not answer, refused, or gave no clear answer): the request holds the only link to the contact")

@@ -444,7 +444,12 @@ only when something receives it. The Go side repeats the checks at start.
 {{- fail "accessRequest.consent.newsletter.current is set, but nothing receives a newsletter consent: it needs accessRequest.crm.enabled with a provider that takes one (hubspot with newsletterSubscriptionTypeId). Leave newsletter.current empty to not offer it" -}}
 {{- end -}}
 {{- end -}}
-{{- dict "defaultLanguage" $dl "processing" $c.processing "newsletter" $c.newsletter | toJson -}}
+{{- $json := dict "defaultLanguage" $dl "processing" $c.processing "newsletter" $c.newsletter | toJson -}}
+{{- /* One ConfigMap holds the catalog and a ConfigMap may not exceed 1 MiB (1048576 bytes) with its metadata: refuse a catalog that is near it, here and not at the API server. */ -}}
+{{- if gt (len $json) 1000000 -}}
+{{- fail (printf "accessRequest.consent: the catalog is %d bytes as rendered, over the 1000000 bytes that one ConfigMap can hold (the limit is 1 MiB with its metadata). Shorten or remove versions that no request needs to be checked against: a request keeps the text it was shown in its own record" (len $json)) -}}
+{{- end -}}
+{{- $json -}}
 {{- end -}}
 
 {{/*

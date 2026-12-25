@@ -1,5 +1,13 @@
 # Log
 
+## 0.29.0
+
+- Consent records can carry their text (`text`, optional, at most 4096 characters): this release declares it, keeps it and checks it; the service doesn't write it yet. The CRM copy checks a record's text against its SHA-256 and, while the catalog still lists the version, against the catalog too; once the version is no longer listed, the record's own text is the text that is sent. A record without a text behaves as before (a missing version holds the copy, with the condition `CRMSynced=False`). The render refuses a catalog whose rendered ConfigMap would be larger than 1 MiB. The texts are checked before the CRM is asked anything: a request whose copy is held makes no call to the CRM, the look-up before the copy included, and both follow as soon as the text can be resolved.
+
+- CRM cleanup of a request: three fields of `status.crm` are declared and understood, and none is written by this release: `recreatePhase`, `recreateOldContactId` and `recreateNewContactId`, and the cleanup result `recreated`. A request whose `status.crm.recreatePhase` is set is kept (retention does not delete it, a deletion by hand waits with its finalizer, the condition says why) and its contact is not touched. Nothing sets the field yet: a later release writes it.
+
+- GroupMembership: a membership by account id that has no `spec.accountId` any more can have it put back, and only the same id. The API server accepts adding `spec.accountId` to an existing membership only when it has neither `spec.username` nor `spec.accountId` and the new value equals its own `status.userId`; everything else about `accountId` stays refused (added to a membership by name, changed, removed, another id, no id in the status). The rule is on the whole object, so the CRDs chart goes first; `status.userId` now has `maxLength: 255`. A membership in that state stays a Member and its Ready condition says `AccountIDMissing` and how to put the id back. README: "Going back to a version that does not know `spec.accountId`".
+
 ## 0.28.0
 
 - UserLifecycle: `status.notedUsernames`, new: the usernames noted for the person during a deactivation (every name authn confirms at a pass, up to 64, none taken out before the person is active again). `status.platformUsernames` stays what authn confirmed at the last pass that determined the names. The access mark is taken off under the noted usernames as well as under the confirmed ones. The CRD must be updated before the controller (the chart `identity-lifecycle-crds` first). An earlier version does not keep the field; after the next upgrade it is filled again from `status.platformUsernames`.

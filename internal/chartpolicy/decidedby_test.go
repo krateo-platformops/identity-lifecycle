@@ -39,9 +39,9 @@ func render(t *testing.T) policy {
 	return renderPolicy(t, "-access-request-decided-by", "accessRequest.deciders.groups={admins}")
 }
 
-// renderPolicy returns the validating policy whose name ends in suffix, from the chart rendered
-// with accessRequest on and the given extra --set values.
-func renderPolicy(t *testing.T, suffix string, sets ...string) policy {
+// chartArgs is the start of the helm command that renders the chart with accessRequest on (a copy of the chart with its placeholder
+// version replaced); it skips the test when helm is not installed.
+func chartArgs(t *testing.T) []string {
 	t.Helper()
 	if _, err := exec.LookPath("helm"); err != nil {
 		t.Skip("helm is not installed")
@@ -62,7 +62,7 @@ func renderPolicy(t *testing.T, suffix string, sets ...string) policy {
 			t.Fatal(err)
 		}
 	}
-	args := []string{"template", "il", chart, "--namespace", "krateo-system",
+	return []string{"template", "il", chart, "--namespace", "krateo-system",
 		// GroupMemberships stay on, as in production: the chart requires the KOG configuration they are written with.
 		"--set", "groupMemberships.kog.configurationRef.name=keycloak-admin",
 		"--set", "groupMemberships.kog.configurationRef.namespace=krateo-system",
@@ -81,6 +81,13 @@ func renderPolicy(t *testing.T, suffix string, sets ...string) policy {
 		"--set", "accessRequest.smtp.token.url=https://idp.example.com/oauth2/token",
 		"--set", "accessRequest.smtp.token.scope=smtp.send",
 	}
+}
+
+// renderPolicy returns the validating policy whose name ends in suffix, from the chart rendered
+// with accessRequest on and the given extra --set values.
+func renderPolicy(t *testing.T, suffix string, sets ...string) policy {
+	t.Helper()
+	args := chartArgs(t)
 	for _, s := range sets {
 		args = append(args, "--set", s)
 	}

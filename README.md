@@ -417,10 +417,33 @@ The rule can be read from the running controller: its Deployment carries the lab
 membership, deleting one of them leaves the person in the group. Check it together with a complete rollout, because the label
 describes the Deployment, not a single pod.
 
-Going back to a version that does not know `spec.accountId`: (1) for each GroupMembership that has `spec.accountId`, create one by
+Going back to a version that does not know `spec.accountId`, and what to do when the id is gone. There are two ways.
+
+**Before going back (no one is taken out of a group).** (1) For each GroupMembership that has `spec.accountId`, create one by
 `spec.username` for the same person, group and realm (the name is `status.username`) and wait until it is a `Member`; (2) delete the
 one by account id: the person stays and no `membership.leave` record is written; (3) go back. Deleting the objects by account id
 without step (1) takes those people out of their groups.
+
+**When a membership by account id has no `spec.accountId` any more.** The GroupMembership keeps
+its UID and stays a `Member`, the `KeycloakUserGroupMembership` it made is not touched and still binds the account (nothing is joined,
+left or deleted because of it), and `status.userId` stays. Its Ready condition is False with the reason `AccountIDMissing`, and its
+message says what is missing. Put the id back by setting `spec.accountId` to the value of `status.userId`, for example
+`kubectl patch groupmembership NAME --type merge -p '{"spec":{"accountId":"<the value of status.userId>"}}'`; the Ready condition
+returns to `Available` at the next pass. This needs the CRDs chart of this release (the rule is in the CRD). The API server accepts
+this one change and no other: only for a membership that has neither `spec.username` nor `spec.accountId`, and only with the id that
+its own `status.userId` holds. An id added to a membership by name, a different id, a membership whose status holds no id, and the
+removal of an id are all refused. Until the id is back, a UserLifecycle that deactivates the person still finds the membership, by
+`status.userId` (see the next section), with or without the label. The membership that is deleted while its id is missing is
+deleted as any other: the provider's object goes with it, and the person leaves the group unless another Member GroupMembership of the same
+person, group and realm covers it (found by `status.userId`).
+
+This state needs CRD validation ratcheting in the API server: Kubernetes 1.30 or later (on by default from 1.30, stable from 1.33). On an
+older cluster, or with the feature switched off, put the id back before you delete the membership.
+
+A membership **by name** without `spec.expectedUserId` while the provider's object carries it is reported the same way (Ready False, reason
+`ExpectedUserIDMissing`; the person stays and nothing is changed). That id cannot be put back (it can be given only when the membership is made):
+create a second GroupMembership for the same person, group and realm with `spec.expectedUserId`, wait until it is a `Member`, then delete the
+first; the person stays. Never delete the provider's object to "make it again": that takes the person out of the group.
 
 ### When the person leaves: memberships found by the account's id
 
@@ -440,7 +463,7 @@ without a `GroupMembership` are found only by their label, as before.
 ### Immutability
 
 `spec.username`, `spec.accountId`, `spec.group` and `spec.identityProvider.realm` are immutable (CEL `self == oldSelf`
-in the CRD), as `username` and `group` are on the KOG's kind: a change would join the new target
+in the CRD; the one exception, putting back an `accountId` that is missing, is described above), as `username` and `group` are on the KOG's kind: a change would join the new target
 and leave the old membership in place. To move a user, delete the `GroupMembership` and create
 another. `spec.group` was immutable before this release, so nothing that could be edited before
 is refused now, except `identityProvider.realm`.
@@ -457,6 +480,8 @@ after the first login, and a group may be created by another component.
 | ----------------- | ------------------------- | -------------------------------------------------------- |
 | `WaitingForUser`  | False, `UserNotFound`     | no user with this username (or no account with this `accountId`) yet; retried every poll |
 | `WaitingForUser`  | False, `UserIDMismatch`   | an account holds the username, but not `spec.expectedUserId`; nothing is joined |
+| (as the object reports) | False, `ExpectedUserIDMissing` | a membership by name has no `spec.expectedUserId` while the provider's object carries one; the phase and `status.member` stay as the provider reports them, nothing is changed; create a second membership with `spec.expectedUserId`, wait until it is a `Member`, then delete this one |
+| (as the object reports) | False, `AccountIDMissing` | the membership has neither `spec.username` nor `spec.accountId`; the phase and `status.member` stay as the provider reports them, nothing is joined or left because of it; set `spec.accountId` to the value of `status.userId` |
 | `WaitingForGroup` | False, `GroupNotFound`    | no group with this path (or bare name) yet; retried every poll |
 | `Pending`         | False, `NotMember`        | the object is created, the KOG has not joined the user yet |
 | `Member`          | True, `Available`         | the user is a direct member of the group                 |
@@ -1107,7 +1132,7 @@ the form, for each of the two ticks (the text shown and confirmed before the req
 - **The newsletter** is offered only when `newsletter.current` is set **and** something receives it: `crm.enabled` and, for hubspot, a
   `newsletterSubscriptionTypeId`. The render refuses a current newsletter version that nothing receives. The service decides, not the form.
 - **What is stored:** `spec.consent.processing` and `spec.consent.newsletter` (`version`, `sha256`, `at`, and `kind` on the processing one) on the submission and, copied by
-  the controller, on the request. The submission is immutable, and the request's rule "only `spec.decision` may change" covers `consent`:
+  the controller, on the request. A record can also carry `text`, the text itself (optional, at most 4096 characters; its SHA-256 is then the hash of exactly those bytes). This release declares it, keeps it unchanged and checks it; the service does not write it yet. The submission is immutable, and the request's rule "only `spec.decision` may change" covers `consent`:
   a decider cannot add, change or remove it. What this does **not** stop: a cluster administrator who edits the CRD or deletes and
   recreates an object; the SHA-256 and the kept texts are what shows a later change of a text. The audit record "access request filed"
   does not carry the version (the audit schema has no field for it).
@@ -1117,8 +1142,8 @@ the form, for each of the two ticks (the text shown and confirmed before the req
   version and is refused. To go back, turn it off first and let the submissions in flight end (at most `confirmation.ttl`); a controller
   that does not know the field (a release before this one) does not copy it into the requests it files, so a submission filed with a record
   and filed by that controller would lose it. Keep the CRDs of this release while you do.
-- **The CRM copy** sends the text the request recorded (verified against its SHA-256; a text that is gone or no longer matches holds the copy,
-  with a Warning and `CRMSynced=False`, and never sends another text under the recorded version). `accessRequest.crm.hubspot.processingConsentText` and
+- **The CRM copy** sends the text the request recorded. A record that carries its `text` must hash to its SHA-256, and while the catalog still lists the version its text must match too (the stricter check); once the version is no longer in the catalog, the record's own text is the text that is sent. A record without a `text` depends on the catalog: a version that is gone or a text that no longer matches holds the copy,
+  with a Warning and `CRMSynced=False` (the condition names the version only), and never sends another text under the recorded version. The texts are checked before the CRM is asked anything: a request whose copy is held does not even have its contact looked up, and the look-up and the copy follow as soon as the text can be resolved. `accessRequest.crm.hubspot.processingConsentText` and
   `newsletterConsentText` keep working: they are the text of a request that recorded none (filed before). Both set, each applies to its own
   requests, and the render no longer requires `processingConsentText` with the feature on (a request without a record and without the setting
   is held, and the condition says so). With `crm.hubspot.newsletterConsentVersionProperty` the outcome update writes the id of the newsletter
@@ -1398,6 +1423,8 @@ Reopen) has its own, which never say "retention". If retention started a cleanup
 | not live, may be restorable | `crm contact not live at retention: it may still be restorable in the CRM's recycle bin, nothing was done` | `crm contact not live at the request's deletion: it may still be restorable in the CRM's recycle bin, nothing was done` |
 | failed attempt | `crm contact cleanup after retention failed` | `crm contact cleanup at the request's deletion failed` |
 | found gone when resumed | `crm contact not found when an interrupted cleanup was resumed: an earlier attempt may have removed it` | the same |
+
+A request whose `status.crm.recreatePhase` is set (declared in this release, written by none yet) is kept, and its contact is left alone: neither the sweep nor a deletion by hand cleans up or deletes it, and none of the writes of the reconciler (the copy, the outcome update, the look, the newsletter step) is sent, while the field is set.
 
 The sweep and a deletion can meet on one request. The sweep starts no cleanup on a request that is being deleted, and after its own cleanup it does
 not delete a request that a decider has deleted meanwhile (it writes none of the deletion's records); the result of a cleanup is stored once, and

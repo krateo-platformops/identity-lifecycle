@@ -415,9 +415,10 @@ type CRMStatus struct {
 	// CRM copy is on): the request holds the only link to the contact.
 	RetentionDoneAt *metav1.Time `json:"retentionDoneAt,omitempty"`
 
-	// RetentionResult: what the cleanup did: archived, erased, cleared, notfound, notfoundrecoverable (see the constant), or removedearlier (the contact was
-	// already gone when an interrupted cleanup was resumed: an earlier try of it presumably removed the contact).
-	// +kubebuilder:validation:Enum=archived;erased;cleared;notfound;notfoundrecoverable;removedearlier
+	// RetentionResult: what the cleanup did: archived, erased, cleared, notfound, notfoundrecoverable (see the constant), removedearlier (the contact was
+	// already gone when an interrupted cleanup was resumed: an earlier try of it presumably removed the contact), or recreated (the contact was erased
+	// and made again with only a name and the address, and the person is subscribed again; written by a later release).
+	// +kubebuilder:validation:Enum=archived;erased;cleared;notfound;notfoundrecoverable;removedearlier;recreated
 	RetentionResult string `json:"retentionResult,omitempty"`
 
 	// RetentionRecordedAt: when the audit sink accepted the record of the cleanup.
@@ -450,6 +451,22 @@ type CRMStatus struct {
 
 	// RetentionNextAttemptAt: the cleanup is not retried before this time (doubling backoff).
 	RetentionNextAttemptAt *metav1.Time `json:"retentionNextAttemptAt,omitempty"`
+
+	// RecreatePhase: set while a later release of the controller erases the contact it made for this request and makes it again with only
+	// a name and the address (a person who was refused and ticked the newsletter stays a subscriber). Empty: not under way. This release
+	// does not write it: it knows the field so that it never drops it, and it keeps the request, and does nothing to the contact, while the
+	// field is set (the clean-up of the request waits for the release that wrote it).
+	// +kubebuilder:validation:Enum=Intended;Erased;Created;Subscribed;Taken
+	RecreatePhase string `json:"recreatePhase,omitempty"`
+
+	// RecreateOldContactID: the CRM's id of the contact that is erased, stored before the erase. A step that is resumed erases only a
+	// contact with this id, never the new one.
+	// +kubebuilder:validation:MaxLength=64
+	RecreateOldContactID string `json:"recreateOldContactId,omitempty"`
+
+	// RecreateNewContactID: the CRM's id of the contact made again, stored as soon as it is known.
+	// +kubebuilder:validation:MaxLength=64
+	RecreateNewContactID string `json:"recreateNewContactId,omitempty"`
 }
 
 // The values of status.crm.cleanupStartedBy.
@@ -483,6 +500,18 @@ const (
 	CRMCleanupNotFoundRecoverable = "notfoundrecoverable"
 	// CRMCleanupRemovedEarlier: a resumed cleanup (an intent was accepted already) found the contact gone; presumably an earlier try removed it.
 	CRMCleanupRemovedEarlier = "removedearlier"
+	// CRMCleanupRecreated: the contact the copy made was erased and made again with only a name and the address, and the person is subscribed
+	// again. Written by a later release; this one only knows the value.
+	CRMCleanupRecreated = "recreated"
+)
+
+// The values of status.crm.recreatePhase.
+const (
+	CRMRecreateIntended   = "Intended"
+	CRMRecreateErased     = "Erased"
+	CRMRecreateCreated    = "Created"
+	CRMRecreateSubscribed = "Subscribed"
+	CRMRecreateTaken      = "Taken"
 )
 
 // ConflictStatus is the retry of a Conflict: the controller re-checks the

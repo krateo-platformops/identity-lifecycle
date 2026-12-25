@@ -189,6 +189,17 @@ func (f *fakeHubSpot) Calls(kind string) int {
 	return f.calls[kind]
 }
 
+// Total is the number of calls of every kind (look-ups, forms, contact writes, subscription reads and writes).
+func (f *fakeHubSpot) Total() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, c := range f.calls {
+		n += c
+	}
+	return n
+}
+
 func (f *fakeHubSpot) Force(kind string, status int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

@@ -236,6 +236,7 @@ func TestNoNewsletterStepOnceTheCleanupHasBegun(t *testing.T) {
 		"started by a deletion": func(c *accessrequestv1alpha1.CRMStatus) {
 			c.CleanupStartedBy = accessrequestv1alpha1.CRMCleanupStartedByDeletion
 		},
+		"the contact is being made again": func(c *accessrequestv1alpha1.CRMStatus) { c.RecreatePhase = accessrequestv1alpha1.CRMRecreateCreated },
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := noticeHarness(t, true)

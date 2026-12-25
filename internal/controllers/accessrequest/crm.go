@@ -267,6 +267,18 @@ func (e *external) contactLook(ctx context.Context, cr *accessrequestv1alpha1.Ac
 	}
 }
 
+// copyToSend is the copy of the request as it would be sent, or the reason it is held: the texts the person consented to are resolved
+// first (a request whose text is not in the catalog, or does not match its fingerprint, is held), then the provider says whether the copy
+// can be formed. Both CRM steps that precede or make the copy ask it, so the CRM is asked nothing for a request whose copy is held; a held
+// copy never counts as "copy attempted", which a cleanup reads as "a contact may have been created".
+func (e *external) copyToSend(cr *accessrequestv1alpha1.AccessRequest) (crm.Request, error) {
+	req, err := e.crmRequestWithTexts(cr)
+	if err != nil {
+		return req, err
+	}
+	return req, e.crm.CanCopy(req)
+}
+
 // crmWrite sends one CRM write, records it, and persists its result. It reports whether the write
 // succeeded.
 func (e *external) crmWrite(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest, step crmStep, access string, now time.Time) bool {
@@ -300,19 +312,19 @@ func (e *external) crmWrite(ctx context.Context, cr *accessrequestv1alpha1.Acces
 	switch step {
 	case crmLook:
 		what = "contact look-up before the copy"
+		// A request whose copy is held (a text that cannot be resolved, a copy that cannot be formed) asks the CRM nothing: the look-up
+		// runs only when the copy that follows can be formed.
+		if _, err = e.copyToSend(cr); err != nil {
+			break
+		}
 		present, err = e.crm.ContactBeforeCopy(cctx, crmRequest(cr))
 	case crmCopy:
 		action, verb, address, what = auditActionCRMCopy, "post", e.crm.CopyAddress(), "request copy"
-		// The texts the person consented to are resolved FIRST: a request whose text is not in the catalog (or was edited) is held and
-		// must not count as "copy attempted", which a cleanup reads as "a contact may have been created".
-		var req crm.Request
-		if req, err = e.crmRequestWithTexts(cr); err != nil {
-			break
-		}
-		// A copy that cannot be formed (a text, a setting) is held HERE, before the time of the first attempt is stored: it is no
+		// The copy is formed FIRST, and a copy that cannot be formed is held HERE, before the time of the first attempt is stored: it is no
 		// attempt, and a cleanup that read the time as "a contact may have been created" could take a contact that somebody else
 		// creates later for ours.
-		if err = e.crm.CanCopy(req); err != nil {
+		var req crm.Request
+		if req, err = e.copyToSend(cr); err != nil {
 			break
 		}
 		// The time of the first attempt is stored BEFORE the form is sent and never replaced: a copy whose answer is lost may have created
@@ -441,6 +453,11 @@ func (e *external) crmHandedOver(ctx context.Context, cr *accessrequestv1alpha1.
 		st.RetentionNextAttemptAt != nil || st.RetentionFailures > 0 || st.CleanupStartedBy != "") {
 		return "the retention cleanup of the CRM copy has begun", nil
 	}
+	if st := fresh.Status.CRM; st != nil && st.RecreatePhase != "" {
+		// Declared by this release, written by a later one: the contact is being erased and made again. Whatever this release wrote to it
+		// (a late copy, an outcome update, the newsletter step) would land on a contact that is gone, or create one nobody removes.
+		return "the contact of this request is being erased and made again by a later release of the controller", nil
+	}
 	return "", fresh
 }
 
@@ -496,16 +513,23 @@ func (e *external) crmRequestWithTexts(cr *accessrequestv1alpha1.AccessRequest) 
 		return r, nil
 	}
 	cat := e.opts.Consent
-	if cat == nil {
-		return r, &consentTextError{"the request records its texts, but the texts are not configured (accessRequest.consent): the CRM copy is held"}
+	verify := func(purpose string, rec accessrequestv1alpha1.ConsentRecord) (string, error) {
+		text, err := consent.Verify(cat, purpose, rec)
+		if errors.Is(err, consent.ErrNoCatalog) {
+			return "", &consentTextError{"the request records its texts, but the texts are not configured (accessRequest.consent): the CRM copy is held"}
+		}
+		if err != nil {
+			return "", &consentTextError{err.Error() + ": the CRM copy is held"}
+		}
+		return text, nil
 	}
 	var err error
-	if r.ProcessingConsentText, err = cat.Verify(consent.Processing, c.Processing.ConsentRecord); err != nil {
-		return r, &consentTextError{err.Error() + ": the CRM copy is held"}
+	if r.ProcessingConsentText, err = verify(consent.Processing, c.Processing.ConsentRecord); err != nil {
+		return r, err
 	}
 	if c.Newsletter != nil {
-		if r.NewsletterConsentText, err = cat.Verify(consent.Newsletter, *c.Newsletter); err != nil {
-			return r, &consentTextError{err.Error() + ": the CRM copy is held"}
+		if r.NewsletterConsentText, err = verify(consent.Newsletter, *c.Newsletter); err != nil {
+			return r, err
 		}
 	}
 	return r, nil

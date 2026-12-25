@@ -57,6 +57,12 @@ const (
 	// once the object is created or found.
 	ReasonNotAdmitted prv1.ConditionReason = "NotAdmitted"
 	ReasonAdmitted    prv1.ConditionReason = "Admitted"
+	// ReasonAccountIDMissing: the membership has neither spec.username nor spec.accountId. The person stays what the
+	// provider says (the phase and Member are kept) and nothing is changed there; the message says how to put the id back.
+	ReasonAccountIDMissing prv1.ConditionReason = "AccountIDMissing"
+	// ReasonExpectedUserIDMissing: a membership by name has no spec.expectedUserId while the provider's object carries it. The person
+	// stays; the id cannot be put back, and the message names the way out (a second membership with the id, then delete this one).
+	ReasonExpectedUserIDMissing prv1.ConditionReason = "ExpectedUserIDMissing"
 )
 
 // GroupMembershipIdentityProvider names the realm of the membership and, for a
@@ -101,7 +107,6 @@ type GroupMembershipIdentityProvider struct {
 // +kubebuilder:validation:XValidation:rule="!has(self.expectedUserId) || has(self.username)",message="expectedUserId is allowed only together with username: an accountId already names the account"
 // +kubebuilder:validation:XValidation:rule="has(self.expectedUserId) == has(oldSelf.expectedUserId)",message="expectedUserId can neither be added to nor removed from an existing membership"
 // +kubebuilder:validation:XValidation:rule="has(self.username) == has(oldSelf.username)",message="username can neither be added to nor removed from an existing membership"
-// +kubebuilder:validation:XValidation:rule="has(self.accountId) == has(oldSelf.accountId)",message="accountId can neither be added to nor removed from an existing membership"
 type GroupMembershipSpec struct {
 	// Username: the identity-provider username, matched exactly. The user
 	// may not exist yet: the controller waits for it (phase WaitingForUser).
@@ -119,7 +124,9 @@ type GroupMembershipSpec struct {
 	// and accountId. Passed on to the KeycloakUserGroupMembership, whose CRD
 	// must have spec.accountId (an older provider is reported as an error, the
 	// membership is never created by name instead). Immutable, and it can
-	// neither be added to nor removed from an existing membership.
+	// neither be added to nor removed from an existing membership, with one
+	// exception: a membership that has neither username nor accountId takes
+	// back the id in its own status.userId (and no other).
 	// +immutable
 	// +optional
 	// +kubebuilder:validation:MinLength=1
@@ -174,6 +181,7 @@ type GroupMembershipStatus struct {
 
 	// UserID: the identity-provider id the username resolved to (or, with
 	// spec.accountId, the id found), if the user exists.
+	// +kubebuilder:validation:MaxLength=255
 	UserID string `json:"userId,omitempty"`
 
 	// UserIDObservedAt: when this controller last read status.userId from the provider's object (refreshed at
@@ -210,6 +218,7 @@ type GroupMembershipStatus struct {
 // +kubebuilder:printcolumn:name="READY",type="string",JSONPath=".status.conditions[?(@.type=='Ready')].status"
 // +kubebuilder:printcolumn:name="SYNCED",type="string",JSONPath=".status.conditions[?(@.type=='Synced')].status"
 // +kubebuilder:printcolumn:name="AGE",type="date",JSONPath=".metadata.creationTimestamp"
+// +kubebuilder:validation:XValidation:rule="has(self.spec.accountId) == has(oldSelf.spec.accountId) || (has(self.spec.accountId) && !has(oldSelf.spec.accountId) && !has(oldSelf.spec.username) && has(oldSelf.status) && has(oldSelf.status.userId) && self.spec.accountId == oldSelf.status.userId)",message="accountId can neither be added to nor removed from an existing membership; the one exception is a membership that has neither username nor accountId, which takes back the id in its status.userId"
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:scope=Namespaced,categories={identity,krateo}
 // +kubebuilder:metadata:annotations="helm.sh/resource-policy=keep"
