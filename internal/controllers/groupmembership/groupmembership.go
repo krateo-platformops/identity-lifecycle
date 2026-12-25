@@ -279,13 +279,20 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 			cr.SetConditions(commonv1.Deleting())
 			return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: true}, nil
 		}
-		if want, have := cr.Spec.ExpectedUserID, expectedUserIDOf(kog); want != have {
+		lostExpected := lostExpectedUserID(cr, kog)
+		if want, have := cr.Spec.ExpectedUserID, expectedUserIDOf(kog); want != have && !lostExpected {
 			// (Deleting never gets here: it must always work, whatever the object carries.)
 			// The object is immutable: it was created without the id (or with another), by an earlier
 			// release or a provider that does not have the field. It is said, never ignored.
 			return reconciler.ExternalObservation{}, fmt.Errorf("the %s %s/%s does not carry spec.expectedUserId of this GroupMembership (it is immutable there): delete the %s to have it created again with the id", e.opts.KOGKind, cr.Namespace, cr.Name, e.opts.KOGKind)
 		}
-		if want, have := cr.Spec.AccountID, accountIDOf(kog); want != have {
+		lostID := lostAccountID(cr, kog)
+		if want, have := cr.Spec.AccountID, accountIDOf(kog); want != have && !lostID {
+			if have != "" {
+				// The object binds another account than the id this membership names. It is immutable there: nothing is rebound, and
+				// the object is never to be deleted for it (that would take the person out of the group).
+				return reconciler.ExternalObservation{}, fmt.Errorf("the %s %s/%s binds another account than spec.accountId of this GroupMembership (it is immutable there): nothing is changed and the membership stays as the provider has it", e.opts.KOGKind, cr.Namespace, cr.Name)
+			}
 			return reconciler.ExternalObservation{}, fmt.Errorf("the %s %s/%s does not carry spec.accountId of this GroupMembership (it is immutable there): delete the %s to have it created again", e.opts.KOGKind, cr.Namespace, cr.Name, e.opts.KOGKind)
 		}
 		if cr.GetCondition(groupmembershipv1alpha1.TypeAdmitted).Status == metav1.ConditionFalse {
@@ -297,6 +304,14 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 			})
 		}
 		e.derive(ctx, cr, st, realm)
+		if lostExpected {
+			cr.SetConditions(notReady(groupmembershipv1alpha1.ReasonExpectedUserIDMissing, msgExpectedUserIDMissing))
+		}
+		if lostID {
+			// Nothing is joined or left because of it: the phase, Member and the KOG object stay as they are, and Ready says what is
+			// missing and how to put it back. The id is not in the message.
+			cr.SetConditions(notReady(groupmembershipv1alpha1.ReasonAccountIDMissing, msgAccountIDMissing))
+		}
 		return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: true}, nil
 
 	case !kerrors.IsNotFound(err):
@@ -307,6 +322,11 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 	if meta.WasDeleted(cr) {
 		cr.SetConditions(commonv1.Deleting())
 		return reconciler.ExternalObservation{ResourceExists: false}, nil
+	}
+
+	if cr.Spec.Username == "" && cr.Spec.AccountID == "" {
+		// Nothing names the person: no object is made (and none is made by a guess). The way back is the same.
+		return reconciler.ExternalObservation{}, errors.New("this membership has neither spec.username nor spec.accountId, so no membership object is made for it: set spec.accountId to the value of status.userId (the only change a membership without a username or an accountId accepts)")
 	}
 
 	path, found, err := e.groupPath(ctx, cr)
@@ -577,6 +597,9 @@ func who(cr *groupmembershipv1alpha1.GroupMembership) string {
 	if n := cr.DeclaredUsername(); n != "" {
 		return fmt.Sprintf("user %q", n)
 	}
+	if cr.Spec.AccountID == "" {
+		return "the account of this membership (its name is not known yet)"
+	}
 	return fmt.Sprintf("the account with id %q (its name is not known yet)", cr.Spec.AccountID)
 }
 
@@ -593,4 +616,27 @@ func wantsUsername(err error) bool {
 		}
 	}
 	return false
+}
+
+// msgAccountIDMissing is the Ready message of a membership that has neither spec.username nor spec.accountId. It names no id.
+const msgAccountIDMissing = "spec.accountId is missing from this membership (it has neither spec.username nor spec.accountId), but the " +
+	"membership object of the provider still binds the account and the person stays in the group. Put it back: set spec.accountId to the value of " +
+	"status.userId (the only change a membership without a username or an accountId accepts); nothing else is needed, and nothing is removed meanwhile."
+
+// lostAccountID: the membership has neither spec.username nor spec.accountId while the object the provider reads is bound to an
+// account by id. Nothing in the membership is touched because of it: Observe says it on Ready (and never asks to delete that object,
+// which would take the person out of the group).
+func lostAccountID(cr *groupmembershipv1alpha1.GroupMembership, kog *unstructured.Unstructured) bool {
+	return cr.Spec.Username == "" && cr.Spec.AccountID == "" && accountIDOf(kog) != ""
+}
+
+// msgExpectedUserIDMissing is the Ready message of a membership by name without spec.expectedUserId while the provider's object carries
+// it. No id is in it. spec.expectedUserId cannot be put back (it can be given only when the membership is made).
+const msgExpectedUserIDMissing = "spec.expectedUserId is missing from this membership, but the membership object of the provider still carries it and the " +
+	"person stays in the group. It cannot be added to an existing membership: create a second GroupMembership for the same person, group and realm " +
+	"with spec.expectedUserId, wait until it is a Member, and then delete this one (the person stays). Never delete the provider's object."
+
+// lostExpectedUserID: a membership by name without spec.expectedUserId while the object the provider reads carries one.
+func lostExpectedUserID(cr *groupmembershipv1alpha1.GroupMembership, kog *unstructured.Unstructured) bool {
+	return cr.Spec.Username != "" && cr.Spec.ExpectedUserID == "" && expectedUserIDOf(kog) != ""
 }

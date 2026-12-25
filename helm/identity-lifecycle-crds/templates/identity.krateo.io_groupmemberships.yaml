@@ -86,7 +86,9 @@ spec:
                   and accountId. Passed on to the KeycloakUserGroupMembership, whose CRD
                   must have spec.accountId (an older provider is reported as an error, the
                   membership is never created by name instead). Immutable, and it can
-                  neither be added to nor removed from an existing membership.
+                  neither be added to nor removed from an existing membership, with one
+                  exception: a membership that has neither username nor accountId takes
+                  back the id in its own status.userId (and no other).
                 maxLength: 255
                 minLength: 1
                 type: string
@@ -216,9 +218,6 @@ spec:
             - message: username can neither be added to nor removed from an existing
                 membership
               rule: has(self.username) == has(oldSelf.username)
-            - message: accountId can neither be added to nor removed from an existing
-                membership
-              rule: has(self.accountId) == has(oldSelf.accountId)
           status:
             description: A GroupMembershipStatus represents the observed membership.
             properties:
@@ -278,6 +277,7 @@ spec:
                 description: |-
                   UserID: the identity-provider id the username resolved to (or, with
                   spec.accountId, the id found), if the user exists.
+                maxLength: 255
                 type: string
               userIdObservedAt:
                 description: |-
@@ -296,6 +296,13 @@ spec:
         required:
         - spec
         type: object
+        x-kubernetes-validations:
+        - message: 'accountId can neither be added to nor removed from an existing
+            membership; the one exception is a membership that has neither username
+            nor accountId, which takes back the id in its status.userId'
+          rule: has(self.spec.accountId) == has(oldSelf.spec.accountId) || (has(self.spec.accountId)
+            && !has(oldSelf.spec.accountId) && !has(oldSelf.spec.username) && has(oldSelf.status)
+            && has(oldSelf.status.userId) && self.spec.accountId == oldSelf.status.userId)
     served: true
     storage: true
     subresources:

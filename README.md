@@ -417,10 +417,33 @@ The rule can be read from the running controller: its Deployment carries the lab
 membership, deleting one of them leaves the person in the group. Check it together with a complete rollout, because the label
 describes the Deployment, not a single pod.
 
-Going back to a version that does not know `spec.accountId`: (1) for each GroupMembership that has `spec.accountId`, create one by
+Going back to a version that does not know `spec.accountId`, and what to do when the id is gone. There are two ways.
+
+**Before going back (no one is taken out of a group).** (1) For each GroupMembership that has `spec.accountId`, create one by
 `spec.username` for the same person, group and realm (the name is `status.username`) and wait until it is a `Member`; (2) delete the
 one by account id: the person stays and no `membership.leave` record is written; (3) go back. Deleting the objects by account id
 without step (1) takes those people out of their groups.
+
+**When a membership by account id has no `spec.accountId` any more.** The GroupMembership keeps
+its UID and stays a `Member`, the `KeycloakUserGroupMembership` it made is not touched and still binds the account (nothing is joined,
+left or deleted because of it), and `status.userId` stays. Its Ready condition is False with the reason `AccountIDMissing`, and its
+message says what is missing. Put the id back by setting `spec.accountId` to the value of `status.userId`, for example
+`kubectl patch groupmembership NAME --type merge -p '{"spec":{"accountId":"<the value of status.userId>"}}'`; the Ready condition
+returns to `Available` at the next pass. This needs the CRDs chart of this release (the rule is in the CRD). The API server accepts
+this one change and no other: only for a membership that has neither `spec.username` nor `spec.accountId`, and only with the id that
+its own `status.userId` holds. An id added to a membership by name, a different id, a membership whose status holds no id, and the
+removal of an id are all refused. Until the id is back, a UserLifecycle that deactivates the person still finds the membership, by
+`status.userId` (see the next section), with or without the label. The membership that is deleted while its id is missing is
+deleted as any other: the provider's object goes with it, and the person leaves the group unless another Member GroupMembership of the same
+person, group and realm covers it (found by `status.userId`).
+
+This state needs CRD validation ratcheting in the API server: Kubernetes 1.30 or later (on by default from 1.30, stable from 1.33). On an
+older cluster, or with the feature switched off, put the id back before you delete the membership.
+
+A membership **by name** without `spec.expectedUserId` while the provider's object carries it is reported the same way (Ready False, reason
+`ExpectedUserIDMissing`; the person stays and nothing is changed). That id cannot be put back (it can be given only when the membership is made):
+create a second GroupMembership for the same person, group and realm with `spec.expectedUserId`, wait until it is a `Member`, then delete the
+first; the person stays. Never delete the provider's object to "make it again": that takes the person out of the group.
 
 ### When the person leaves: memberships found by the account's id
 
@@ -440,7 +463,7 @@ without a `GroupMembership` are found only by their label, as before.
 ### Immutability
 
 `spec.username`, `spec.accountId`, `spec.group` and `spec.identityProvider.realm` are immutable (CEL `self == oldSelf`
-in the CRD), as `username` and `group` are on the KOG's kind: a change would join the new target
+in the CRD; the one exception, putting back an `accountId` that is missing, is described above), as `username` and `group` are on the KOG's kind: a change would join the new target
 and leave the old membership in place. To move a user, delete the `GroupMembership` and create
 another. `spec.group` was immutable before this release, so nothing that could be edited before
 is refused now, except `identityProvider.realm`.
@@ -457,6 +480,8 @@ after the first login, and a group may be created by another component.
 | ----------------- | ------------------------- | -------------------------------------------------------- |
 | `WaitingForUser`  | False, `UserNotFound`     | no user with this username (or no account with this `accountId`) yet; retried every poll |
 | `WaitingForUser`  | False, `UserIDMismatch`   | an account holds the username, but not `spec.expectedUserId`; nothing is joined |
+| (as the object reports) | False, `ExpectedUserIDMissing` | a membership by name has no `spec.expectedUserId` while the provider's object carries one; the phase and `status.member` stay as the provider reports them, nothing is changed; create a second membership with `spec.expectedUserId`, wait until it is a `Member`, then delete this one |
+| (as the object reports) | False, `AccountIDMissing` | the membership has neither `spec.username` nor `spec.accountId`; the phase and `status.member` stay as the provider reports them, nothing is joined or left because of it; set `spec.accountId` to the value of `status.userId` |
 | `WaitingForGroup` | False, `GroupNotFound`    | no group with this path (or bare name) yet; retried every poll |
 | `Pending`         | False, `NotMember`        | the object is created, the KOG has not joined the user yet |
 | `Member`          | True, `Available`         | the user is a direct member of the group                 |
