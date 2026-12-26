@@ -1109,6 +1109,8 @@ until_cmd 60 5 tmc_only_member && pass "E2. il-tmc is in the member group and no
 expect "$(gm_phase tmc-member)" Member "E2. tmc-member is untouched: still Member"
 expect "$(kc -n $NS get $KM tmc-member -o jsonpath='{.status.member}')" true "E2. the provider's object of tmc-member is untouched: still a member"
 gm_path_yaml tmc-admin $NS il-tmc $TM2 | kc apply -f - >/dev/null; until_cmd 72 5 tm_in il-tmc && pass "E2. tmc-admin is made again: il-tmc is in both groups" || fail "E2. il-tmc holds $(held il-tmc)"
+# The controller looks at an object that changed often at most once a minute, so its status may follow the group that much later.
+until_cmd 24 5 phase_is tmc-admin Member && pass "E2. tmc-admin, made again, is Member" || fail "E2. tmc-admin phase $(gm_phase tmc-admin)"
 # (a) and (b): both people are deactivated; every one of their four memberships goes
 # (the controller labels a membership by account id with the name the provider reports, so the label may be there by now; the search by the id alone is the unit test)
 tm_deactivate il-tma; tm_deactivate il-tmb
