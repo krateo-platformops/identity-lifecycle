@@ -328,8 +328,10 @@ func (r *RealmReader) commit(ctx context.Context, mapper *Mapper, pos *Position,
 // handle writes the record of one event. stop is true when the event cannot be dealt with yet. An error is a failed
 // account look-up.
 func (r *RealmReader) handle(ctx context.Context, mapper *Mapper, e UserEvent, queued *[]string) (stop bool, err error) {
-	if r.Sink.Accepted(r.Realm, e.ID) {
-		// An earlier try of this batch already had it accepted: not written again.
+	if r.Sink.Accepted(r.Realm, e.ID) || r.Sink.Waiting(r.Realm, e.ID) {
+		// An earlier try of this batch handed it over: accepted since, or still on its way (the queue repeats it until the collector is
+		// back). Not written again; the batch waits for it like for the others.
+		*queued = append(*queued, e.ID)
 		return false, nil
 	}
 	if e.Time <= 0 {

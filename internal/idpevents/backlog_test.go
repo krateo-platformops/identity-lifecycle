@@ -37,6 +37,9 @@ func (s *ackSink) Flush(context.Context) error {
 func (s *ackSink) Accepted(realm, id string) bool {
 	return s.acks.Confirmed(auditing.AckKeyIDPEvent(realm, id))
 }
+func (s *ackSink) Waiting(realm, id string) bool {
+	return s.acks.Waiting(auditing.AckKeyIDPEvent(realm, id))
+}
 func (s *ackSink) Forget(realm, id string) { s.acks.Forget(auditing.AckKeyIDPEvent(realm, id)) }
 
 // sortedSource is a provider with a big sorted store, read by binary search.

@@ -174,6 +174,9 @@ func (s *fakeSink) Accepted(realm, id string) bool {
 	return s.accepted[key(realm, id)]
 }
 
+// Waiting is false: this sink has no queue, what a failed flush had is lost (outage_test.go has the sink with the real queue).
+func (s *fakeSink) Waiting(string, string) bool { return false }
+
 func (s *fakeSink) Forget(realm, id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

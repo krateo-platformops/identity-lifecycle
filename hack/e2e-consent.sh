@@ -281,6 +281,7 @@ cexpect "$(kubectl -n krateo-system get cm identity-lifecycle-consent -o name 2>
 cexpect "$(ar "$R_C" '{.spec.consent.processing.version}/{.spec.consent.processing.sha256}')" "2026-12/it/$(sha "$T_IT")" "a request that holds a record keeps it"
 # The versions are gone from the configuration (no catalog at all): the request ticked before still files and keeps the text it was shown,
 # and its CRM copy is not held for want of the catalog (the record's own text is what is sent).
+wait_leader 90 "consent off"
 confirm_by_email "$E_TICK" cticked
 R_TICK=$(arname "$E_TICK")
 cexpect "$(ar "$R_TICK" '{.spec.consent.processing.version}/{.spec.consent.processing.sha256}')" "2026-12/en/$(sha "$T_NOW")" "a form ticked before the versions were removed files a request that carries its record"

@@ -596,11 +596,23 @@ named "groupmemberships status.username" $GM_CRD '["properties","status","proper
 named "groupmemberships status.userIdObservedAt" $GM_CRD '["properties","status","properties","userIdObservedAt"]' '{"format":"date-time","type":"string"}'
 named "groupmemberships spec.expectedUserId" $GM_CRD '["properties","spec","properties","expectedUserId"]' \
   '{"maxLength":255,"minLength":1,"type":"string","x-kubernetes-validations":[{"message":"expectedUserId is immutable","rule":"self == oldSelf"}]}'
-named "groupmemberships status.groupPath" $GM_CRD '["properties","status","properties","groupPath"]' '{"type":"string"}'
+# the path has a maximum length now; 0.12.0 and later served it without one, earlier releases not at all
+GM_PATH_PRIOR=null; from_ge 0.12.0 && GM_PATH_PRIOR='{"type":"string"}'
+named "groupmemberships status.groupPath" $GM_CRD '["properties","status","properties","groupPath"]' '{"maxLength":1024,"type":"string"}' "$GM_PATH_PRIOR"
+# the group's form can change (bare name to path and back): the rule is on the whole object below, the field keeps only its lengths
+named "groupmemberships spec.group" $GM_CRD '["properties","spec","properties","group"]' '{"maxLength":1024,"minLength":1,"type":"string"}' \
+  '{"minLength":1,"type":"string","x-kubernetes-validations":[{"message":"group is immutable","rule":"self == oldSelf"}]}'
 # the accountId rule is one rule on the whole object now (a membership that has neither username nor accountId takes back the id in its status.userId and no other),
 # absent before; and status.userId has a maximum length
-named "groupmemberships x-kubernetes-validations (the accountId rule, on the whole object)" $GM_CRD '["x-kubernetes-validations"]' \
-  '[{"message":"accountId can neither be added to nor removed from an existing membership; the one exception is a membership that has neither username nor accountId, which takes back the id in its status.userId","rule":"has(self.spec.accountId) == has(oldSelf.spec.accountId) || (has(self.spec.accountId) && !has(oldSelf.spec.accountId) && !has(oldSelf.spec.username) && has(oldSelf.status) && has(oldSelf.status.userId) && self.spec.accountId == oldSelf.status.userId)"}]'
+GM_ROOT_ID=$(cat <<'JSON'
+{"message":"accountId can neither be added to nor removed from an existing membership; the one exception is a membership that has neither username nor accountId, which takes back the id in its status.userId","rule":"has(self.spec.accountId) == has(oldSelf.spec.accountId) || (has(self.spec.accountId) && !has(oldSelf.spec.accountId) && !has(oldSelf.spec.username) && has(oldSelf.status) && has(oldSelf.status.userId) && self.spec.accountId == oldSelf.status.userId)"}
+JSON
+)
+GM_ROOT_GROUP=$(cat <<'JSON'
+{"message":"group is immutable; only its form can change: from the bare name to the path in status.groupPath of this membership, or from that path back to its last part","rule":"self.spec.group == oldSelf.spec.group || (has(oldSelf.status) && has(oldSelf.status.groupPath) && ((!oldSelf.spec.group.startsWith('/') && self.spec.group.startsWith('/') && self.spec.group == oldSelf.status.groupPath) || (oldSelf.spec.group.startsWith('/') && !self.spec.group.contains('/') && oldSelf.spec.group == oldSelf.status.groupPath && oldSelf.spec.group.endsWith('/' + self.spec.group))))"}
+JSON
+)
+named "groupmemberships x-kubernetes-validations (on the whole object: the accountId rule and the rule on the group's form)" $GM_CRD '["x-kubernetes-validations"]' "[$GM_ROOT_ID,$GM_ROOT_GROUP]"
 named "groupmemberships status.userId" $GM_CRD '["properties","status","properties","userId"]' '{"maxLength":255,"type":"string"}' '{"type":"string"}'
 # groupmemberships printer columns: USERNAME reads status.username (what the account is called now, also for a membership by
 # accountId) and a column ACCOUNT-ID (priority 1) is added. Asserted as a whole list on both sides, then stripped from both.

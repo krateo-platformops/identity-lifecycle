@@ -431,7 +431,7 @@ kubectl -n idp rollout status deploy/otel --timeout=300s >/dev/null && pass "col
 read -r K R <<<"$(settle 180)"
 expect "$R" "$K" "collector away: distinct ids in the records ($R) equal Keycloak's ($K)"
 expect "$(missing)" "0" "collector away: nothing skipped"
-echo "INFO  collector away: ids written more than once: $(dups) (the exporter's own retry and the reader's re-send may both arrive; no id is lost)"
+expect "$(dups)" "0" "collector away: no id twice, however often the reader tried"
 BEHIND=$(curl -s "http://127.0.0.1:$PM_PORT/metrics" | grep '^identity_provider_events_behind{' | head -1 | awk '{print $2}')
 expect "$BEHIND" "0" "after the collector is back the reader is no longer behind"
 
@@ -631,6 +631,7 @@ done
 grep -qi "forbidden" <<<"$LOG" && fail "Forbidden in the reader's log" || pass "no Forbidden in the reader's log"
 
 step "12. TLS for internal connections, an option: the reader's realm over https with a private CA (identityProvider.caBundle)"
+DUPS_BEFORE_TLS=$(dups)   # step 10 may have doubled a batch
 # The same Keycloak behind a TLS front whose certificate a CA made here signs. The reader is pointed at the https address FIRST without the
 # bundle (the counter-check: nothing is read, the log says the certificate is not trusted), then the bundle is set and the reader catches up.
 openssl ecparam -name prime256v1 -genkey -noout -out "$W/ca.key" 2>/dev/null
@@ -696,7 +697,7 @@ kubectl -n $NS rollout status deploy/identity-lifecycle-events --timeout=180s >/
 read -r K R <<<"$(settle 120)"
 expect "$R" "$K" "WITH the bundle the reader catches up over https: distinct ids in the records ($R) equal Keycloak's ($K)"
 expect "$(missing)" "0" "WITH the bundle: no id of Keycloak is missing"
-expect "$(dups)" "0" "WITH the bundle: no id twice"
+expect "$(dups)" "$DUPS_BEFORE_TLS" "WITH the bundle: no id twice (more than the $DUPS_BEFORE_TLS of the crash above)"
 
 echo
 if [ "$FAILS" -eq 0 ]; then echo "ALL PASS"; else echo "$FAILS FAILED"; diagnose; exit 1; fi

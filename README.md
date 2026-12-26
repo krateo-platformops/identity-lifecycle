@@ -1368,7 +1368,8 @@ component today: the audit library offers no read path (a query or lookup of the
 are run by operators against ClickHouse with a read-only client), and the emitter itself is fire and forget. A 2xx
 proves the (node-local) collector accepted the batch; it does not prove the record is in the audit store. Confirming by
 reading the record back needs a read path from the audit store to this controller. The
-acknowledgement is held in memory: after a restart a record is emitted again, so a decision record may appear twice.
+acknowledgement is held in memory: after a restart a record is emitted again, so a decision record may appear twice. While the
+receiver is away a record that waits in the export queue is not emitted a second time, however often the step is tried.
 
 **A request nobody decides (`accessRequest.retention.undecidedAfter`, off by default).** A Pending request older than this period
 (a Go duration, at least 1m; `""` is off) expires and takes the path of a rejected one: the CRM copy is cleaned up by the `afterRejection` setting

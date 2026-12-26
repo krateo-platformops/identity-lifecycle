@@ -124,7 +124,9 @@ otherwise read everything again and write every record a second time.
 ## What is left, said honestly
 
 - **A record can be written twice.** If the process dies after the collector accepted a batch and before the position is stored, the next
-  start writes the same events again, with the **same event id**. At most one batch (500) can be doubled that way. The same can happen after an outage of the collector: the exporter's own retry may deliver a batch late, after the reader has already sent it again. The contract is the same: one realm and one event id are one event, and readers of the audit trail count distinct ids. Readers of the audit trail
+  start writes the same events again, with the **same event id**. At most one batch (500) can be doubled that way. An outage of the collector doubles nothing by itself, however long it lasts: a batch that
+  still waits to be sent is not handed over a second time. Only a batch the collector took without its answer arriving, or one the process
+  could not finish before it was stopped, can be sent again. One realm and one event id are one event: readers of the audit trail
   count **distinct** event ids per realm; nothing in the trail depends on a record being unique.
 - **An event the provider stores later than `overlap` after its own time is not found.** The window is 5 minutes by default.
 - **A provider that stores more than about ten thousand events in the overlap window** (shared between the realms) cannot have all their ids

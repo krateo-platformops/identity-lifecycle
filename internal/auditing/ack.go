@@ -29,6 +29,9 @@ type Acks struct {
 	mu  sync.Mutex
 	m   map[string]time.Time
 	now func() time.Time
+	// waiting are the records handed over for export and not known to be lost, with the number of their hand-over (see HandedOver).
+	waiting map[string]uint64
+	handed  uint64
 	// swept is when the expired entries were last removed.
 	swept time.Time
 }
@@ -48,7 +51,9 @@ func (a *Acks) Len() int {
 }
 
 // NewAcks returns an empty set of acknowledgements.
-func NewAcks() *Acks { return &Acks{m: map[string]time.Time{}, now: time.Now} }
+func NewAcks() *Acks {
+	return &Acks{m: map[string]time.Time{}, waiting: map[string]uint64{}, now: time.Now}
+}
 
 // AckKeyIDPEvent names the record of an identity provider's event for acknowledgement: the realm and the provider's own
 // id of the event. An identity_provider record has no object, so the other keys do not fit it.
@@ -77,6 +82,7 @@ func (a *Acks) Mark(key string) {
 		for k, t := range a.m {
 			if now.Sub(t) > ackTTL {
 				delete(a.m, k)
+				delete(a.waiting, k)
 			}
 		}
 	}
@@ -93,7 +99,7 @@ func (a *Acks) Confirmed(key string) bool {
 	return ok
 }
 
-// Forget drops the acknowledgement of key, before the record is emitted again.
+// Forget drops what is known of key: its acknowledgement and its hand-over.
 func (a *Acks) Forget(key string) {
 	if a == nil {
 		return
@@ -101,6 +107,58 @@ func (a *Acks) Forget(key string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	delete(a.m, key)
+	delete(a.waiting, key)
+}
+
+// HandedOver notes that the record of key was given to the export queue. Call it right after the record was emitted, never before: Flush
+// settles every hand-over it finds noted when it starts, so a noted record has to be in the queue already.
+//
+// The export queue keeps a record and repeats it until the receiver has answered for it. A caller that repeats its own work until a record is
+// acknowledged must therefore not emit the record again while it waits: every try would put one more copy in the queue, and all of them would
+// arrive.
+func (a *Acks) HandedOver(key string) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.handed++
+	a.waiting[key] = a.handed
+}
+
+// Waiting reports whether the record of key was handed over and is not known to be lost: it is in the queue, being sent, or accepted (ask
+// Confirmed). It must not be emitted again.
+func (a *Acks) Waiting(key string) bool {
+	if a == nil {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	_, ok := a.waiting[key]
+	return ok
+}
+
+// Flush runs flush. When it returns no error the queue has dealt with everything that was in it: a record handed over before and not
+// acknowledged by now was given up (refused, or no room for it), so it is no longer Waiting and may be emitted again. After an error nothing
+// is known and nothing changes.
+func (a *Acks) Flush(ctx context.Context, flush func(context.Context) error) error {
+	if a == nil {
+		return flush(ctx)
+	}
+	a.mu.Lock()
+	upTo := a.handed
+	a.mu.Unlock()
+	if err := flush(ctx); err != nil {
+		return err
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for k, n := range a.waiting {
+		if _, accepted := a.m[k]; !accepted && n <= upTo {
+			delete(a.waiting, k)
+		}
+	}
+	return nil
 }
 
 // ackExporter is an sdklog.Exporter that marks the records its inner exporter delivered.
