@@ -336,6 +336,11 @@ spec:
               An AccessRequestStatus is the observed state of an AccessRequest. Every
               "done" field is set only from a successful write's answer.
             properties:
+              accountDisabled:
+                description: |-
+                  AccountDisabled: true while an account that a replacement disabled, and did not
+                  delete, has not been seen enabled since.
+                type: boolean
               audit:
                 description: 'Audit: the audit trail''s copy of the decision; written
                   only while retention is on.'
@@ -355,6 +360,13 @@ spec:
                     format: date-time
                     type: string
                 type: object
+              automaticReplacements:
+                description: |-
+                  AutomaticReplacements: how often the account was replaced without being asked, after a
+                  server error from the identity provider on the email.
+                format: int32
+                minimum: 0
+                type: integer
               conditions:
                 description: Conditions of the resource.
                 items:
@@ -643,6 +655,48 @@ spec:
               lastResend:
                 description: 'LastResend: the last access.krateo.io/resend value processed.'
                 type: string
+              mailAttempt:
+                description: 'MailAttempt: a set-password email asked for and not
+                  known to have been accepted.'
+                properties:
+                  accountId:
+                    description: 'AccountID: the account the mail is for.'
+                    maxLength: 255
+                    type: string
+                  at:
+                    description: 'At: when the mail was asked for.'
+                    format: date-time
+                    type: string
+                  outcome:
+                    description: Outcome (NotSent, ServerError); empty while nothing
+                      is known.
+                    enum:
+                    - NotSent
+                    - ServerError
+                    maxLength: 16
+                    type: string
+                  retryAt:
+                    description: 'RetryAt: after a server error, the account is not
+                      replaced before this time.'
+                    format: date-time
+                    type: string
+                type: object
+              notReplacedCause:
+                description: |-
+                  NotReplacedCause: why the account was not replaced, while the Ready reason is
+                  NotReplaced.
+                enum:
+                - Linked
+                - Renamed
+                - NotMarked
+                - Disabled
+                - Gone
+                - HasLifecycle
+                - NotConfirmed
+                - GroupNotFound
+                - NameUnavailable
+                maxLength: 32
+                type: string
               onboardedAt:
                 description: 'OnboardedAt: when the user''s first sign-in was observed.'
                 format: date-time
@@ -680,6 +734,38 @@ spec:
                 description: |-
                   RejectReason: spec.rejectReason, copied while the request is Rejected
                   and attributed; empty otherwise. Shown where Decided is shown.
+                type: string
+              replacement:
+                description: 'Replacement: set while the account is replaced by a
+                  new one.'
+                properties:
+                  accountId:
+                    description: 'AccountID: the account that is replaced. Cleared
+                      once that account is deleted.'
+                    maxLength: 255
+                    type: string
+                  disabledAt:
+                    description: 'DisabledAt: when the replaced account was disabled.'
+                    format: date-time
+                    type: string
+                  removed:
+                    description: 'Removed: the replaced account is deleted and the
+                      new one is being set up.'
+                    type: boolean
+                  startedAt:
+                    description: 'StartedAt: when the replacement began.'
+                    format: date-time
+                    type: string
+                type: object
+              resendEffect:
+                description: |-
+                  ResendEffect: what asking for the mail again does now (Replace: the account is replaced
+                  by a new one; None: nothing is replaced). Always set once the controller has looked at
+                  the object.
+                enum:
+                - Replace
+                - None
+                maxLength: 16
                 type: string
               undecidedExpiresAt:
                 description: |-

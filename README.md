@@ -876,10 +876,11 @@ ones before it):
    does); a realm that drops it never adopts.
    **Reserving the name (opt-in, off by default).** With `accessRequest.authn.usernameReserve.enabled`
    the client can also call authn's `POST /usernames/reserve` and `/usernames/release` (authn >= 0.82.0, and
-   authn-crds from authn's main so the mapping serves `spec.usernameReserve`, which the chart then sets;
+   authn-crds 0.82.0 or later, so that the mapping serves `spec.usernameReserve`, which the chart then sets;
    `crdVerified: true` asserts it where there is no cluster to look in). Every answer is one of four
    classes: go on (reserved, released, still in use, or reserving off), try again soon (authn undecided),
    an operator must act (the mapping lacks the opt-in, or the credentials), or final (the name cannot be used).
+   Withdraw the open invitations before you switch it off ([Withdrawing](#withdrawing-and-correcting-a-mistake)).
    With it on, "this user signed in" is taken from the check's `signedIn` field (a reserved name gives
    `claimedBy: you` too): only `signedIn: true` counts, and an authn that does not send the field
    counts as not signed in (one log line says so). Off, nothing is sent and the check reads as before.
@@ -910,12 +911,12 @@ its events API answers `500`, "No enum constant", for either name.)
 The controller is therefore the place a failed send shows. Any answer but `204` (or none) is:
 
 - an audit record (`user.actions_email`, outcome failure, the status code);
-- Ready `EmailFailed`, its message carrying the HTTP status, and a Warning Event; the phase stays
-  `UserCreated` (a failed resend keeps `EmailQueued` from the earlier send, and the resend pending);
+- Ready `EmailFailed` (or `MailOutcomeUnknown`), its message carrying the HTTP status, and a Warning Event; the phase stays
+  `UserCreated`;
 - one count of **`krateo_accessrequest_email_failures_total{reason}`** on `:8080/metrics`,
   `reason` = `http_<status>`, `no_answer` (sent, nothing came back) or `not_sent`; alert on its
   increase, e.g. `increase(krateo_accessrequest_email_failures_total[15m]) > 0`;
-- retried with the controller's backoff, sending only the email again (never a second user).
+- followed up as [One account, one email](#one-account-one-email) says.
 
 **Drift.** On every reconcile of a request that created a user, the user holding the name must
 still be `status.keycloakUserId`. Otherwise (deleted, or recreated: the OIDC sub moved) Ready is
@@ -925,8 +926,9 @@ username each carry `DuplicateUsername=True` naming the others; approving one ne
 another, the availability check at approval decides, and Keycloak's unique username serializes
 concurrent approvals (the losing create's `409` is a `Conflict`).
 
-**Resend**: set the annotation `access.krateo.io/resend` to a new value (a timestamp) on an
-`EmailQueued` request; each value is processed once (`status.lastResend`). **First sign-in**:
+**Resend**: set the annotations `access.krateo.io/resend` and `access.krateo.io/resend-confirmed` to the same new value (a timestamp) on an
+`EmailQueued` request, at least a minute after the last email; each value is processed once (`status.lastResend`). The account
+is replaced and the new one gets the email ([One account, one email](#one-account-one-email)). **First sign-in**:
 `Onboarded` means this request's user signed in. On every poll of an `EmailQueued` request the
 controller asks authn's username check (authn >= 0.46.0) with the claimant `{oidc,
 accessRequest.keycloak.issuer, status.keycloakUserId}`; only `name_claimed` with `claimedBy: "you"`
@@ -1289,8 +1291,8 @@ kubectl -n $NS get accessrequest "ar-$(printf %s 'someone@example.com' | tr '[:u
 kubectl -n $NS patch accessrequest <name> --type merge -p '{"spec":{"decision":"Approved"}}'   # or Rejected
 # when status.priorTrial.expiredAt is set, also choose (see "A username whose trial expired")
 kubectl -n $NS patch accessrequest <name> --type merge -p '{"spec":{"decision":"Approved","priorTrialChoice":"newTrial"}}'   # or standard
-# resend the set-password email of an EmailQueued request
-kubectl -n $NS annotate accessrequest <name> access.krateo.io/resend="$(date +%s)" --overwrite
+# resend the set-password email of an EmailQueued request (the account is replaced by a new one)
+v=$(date +%s); kubectl -n $NS annotate accessrequest <name> access.krateo.io/resend="$v" access.krateo.io/resend-confirmed="$v" --overwrite
 ```
 
 **Allowing a re-apply.** Because a rejected request stays, its address can't file another one.
@@ -1671,10 +1673,80 @@ accountInvitation:
   answered whether it created the account, the deletion takes two minutes, in which the controller looks for it once more.
 - **Whatever does not answer is tried again** at `status.nextAttemptAt`, first after 30 seconds, doubling to 15 minutes. The
   phase stays `Creating`. Nothing is sent before that time, not even after a restart.
-- **A second mail is possible, a lost one is not:** if the controller stops between sending the mail and storing that, it
-  sends it again.
-- **`access.krateo.io/resend`** sends the mail once more per value, at least a minute after the last one, and not after the
-  first sign-in. One that fails is not repeated by itself.
+- **`access.krateo.io/resend`** replaces the account and mails the new one, once per value, at least a minute after the last
+  mail, and not after the first sign-in ([One account, one email](#one-account-one-email)).
+
+### One account, one email
+
+An account gets one mail, for an invitation and for an approved access request alike. When another one is due, the account is **replaced**: disabled, signed out,
+taken out of its groups, deleted and made again, and the new mail belongs to the new account. The new account has
+a new id, and nothing that was set up on the old one (password, authenticator app) is carried over. `status.replacement` shows a
+replacement under way, and `status.mailAttempt` a mail that is not known to have been accepted. While `status.replacement`
+is set, the Ready reason is `ReplacingAccount`, until the new account's mail is accepted (`MailOutcomeUnknown` and final
+failures say their own).
+A replacement usually takes two to four minutes.
+
+**Asking for the mail again** takes two annotations with the same new value: `access.krateo.io/resend` asks, and
+`access.krateo.io/resend-confirmed` confirms that the account may be replaced.
+
+```sh
+v=$(date +%s)
+kubectl -n <namespace> annotate accountinvitation <username> --overwrite \
+  access.krateo.io/resend="$v" access.krateo.io/resend-confirmed="$v"
+```
+
+(The same on an `accessrequest`.) If the confirmation is missing or different where the account would have to be replaced,
+nothing is changed and no mail goes out: the value is used up, and Ready says `NotReplaced` (`NotConfirmed`). Set both to a
+new value. The replacement after a server error on a mail needs no confirmation.
+
+For a user interface:
+
+| field | value |
+|---|---|
+| `status.resendEffect` | `Replace` while asking for the mail again would replace the account, `None` while it would not; missing only before the controller has looked at the object |
+| `status.notReplacedCause` | with Ready `NotReplaced`: `Linked`, `Renamed`, `NotMarked`, `Disabled`, `Gone`, `HasLifecycle`, `NotConfirmed`, `GroupNotFound` or `NameUnavailable` |
+| `status.accountDisabled` | `true` while an account that a replacement disabled, and did not delete, has not been seen enabled since |
+
+| what became of the mail | what happens |
+|---|---|
+| accepted | nothing until the two resend annotations are set |
+| not delivered to the identity provider, or refused by it (4xx) | the same account is mailed again, with backoff |
+| the identity provider answered with a server error (5xx) | the account is replaced, with backoff (30 seconds, doubling to 15 minutes), at most 5 times per object (`status.automaticReplacements`); then the two resend annotations are awaited |
+| not known: no answer, or the controller stopped around it | nothing by itself, Ready `MailOutcomeUnknown`; set the two resend annotations |
+
+The account is left as it is, and Ready says `NotReplaced` with what to do, when it is disabled, gone, renamed, linked to an
+outside identity provider, or does not carry the object's UID (the realm's user profile has to declare
+`krateo-access-request-uid`), when a `UserLifecycle` names the username, and, for an invitation, when one of its
+groups no longer exists. An account is never enabled by the controller.
+
+Nothing is deleted unless a new account could have the name: authn is asked before anything is changed (where names are not
+reserved) and again right before the delete. When a RoleBinding or ClusterRoleBinding names the user, the name is provisioned,
+or authn gives any other reason, Ready says `NotReplaced` (`NameUnavailable`) with it. Remove what holds the name, enable the
+account if the replacement had disabled it (`status.accountDisabled`), and ask again. The same is said of a name that authn says another
+identity holds, before anything is changed or later; an authn that does not say by whom a name is claimed leaves it not known.
+Where names are reserved, such an account has no reservation until the new one is made.
+When such an account is enabled, the group memberships the replacement deleted are asked for again, so that a sign-in finds
+them; not when a `UserLifecycle` names the user or the account was renamed or does not carry the object's mark, and Ready's
+message says so.
+
+Before the delete, authn is asked whether the person has signed in: before anything is changed, after the account is disabled,
+and once more right before it is deleted, at least 15 seconds after it was disabled. Somebody who has signed in keeps the account:
+nothing is deleted, Ready is `SignedInDuringReplacement`, and the account stays disabled until it is enabled at the identity
+provider; the controller then says Ready again. If the account is deleted instead, the message says so. An invitation is finished
+at that sign-in: deleting it no longer touches the account. "Signed in" means at Krateo.
+
+Nothing is disabled or deleted unless authn's answer shows that the person has not signed in: the name is available, or authn
+holds it for this account and says that it has not signed in, or, where names are not reserved, the name is provisioned or bound
+and nobody claims it. After any other
+answer, or none, the condition's message says that the account is not replaced yet, and the controller looks again.
+
+**Going back to 0.30.0.** First let replacements finish (no object with `status.replacement`). Then go back with the release
+first and the CRDs chart after it. With the newer CRDs left in place, objects the older controller does not write keep
+`status.resendEffect`; the older CRDs remove the field. Never put the older CRDs
+under the newer controller: its records would be dropped.
+
+If the username or the address is taken by somebody else between the delete and the new account, the object fails or conflicts
+like a first one, and says that it has no account any more.
 
 ### Withdrawing, and correcting a mistake
 
@@ -1727,7 +1799,7 @@ Invitations in phase `SignedIn` are not affected.
 
 | who | may |
 |---|---|
-| `accessRequest.deciders` | create, read and delete invitations; set `access.krateo.io/resend`; read the ConfigMap `identity-lifecycle-invitation-groups` |
+| `accessRequest.deciders` | create, read and delete invitations; set `access.krateo.io/resend` and `resend-confirmed`; read the ConfigMap `identity-lifecycle-invitation-groups` |
 | the controller | finalizers, labels, annotations; never the stamp, and it never creates an invitation |
 | a ServiceAccount | delete, if RBAC allows it (the namespace controller and the garbage collector must be able to) |
 
@@ -1739,7 +1811,8 @@ A Kyverno policy enforces this whatever RBAC grants, for cluster administrators 
 never changes. **Only the controller changes finalizers:** removing its finalizer would skip the withdrawal and leave the
 account enabled.
 
-To ask for the mail again: `kubectl -n $NS annotate accountinvitation <name> access.krateo.io/resend="$(date +%s)" --overwrite`.
+To ask for the mail again (the account is replaced by a new one):
+`v=$(date +%s); kubectl -n $NS annotate accountinvitation <name> access.krateo.io/resend="$v" access.krateo.io/resend-confirmed="$v" --overwrite`.
 
 ### Which groups
 

@@ -63,9 +63,9 @@ type Verdict struct {
 	// Reason is set when the name is not available (one of the Reason*).
 	Reason string
 	// ClaimedBy answers a claimant on a name_claimed verdict: ClaimedByYou
-	// when the claim is the claimant's, ClaimedByAnother otherwise; empty
-	// without a claimant or on any other verdict. A value outside the two is
-	// read as ClaimedByAnother: only an explicit "you" counts as this user.
+	// when the claim is the claimant's, ClaimedByAnother when authn says
+	// anything else; empty without a claimant, on any other verdict, and when
+	// authn does not say. Only an explicit "you" counts as this user.
 	ClaimedBy string
 	// SignedIn says, with ClaimedBy "you", whether the account has signed in under the name (SignedInYes) or the
 	// name is only reserved (SignedInNo). SignedInUnknown when authn did not say (an authn before 0.82.0) and
@@ -292,7 +292,10 @@ func (c *Client) Check(ctx context.Context, username string, claimant *Claimant)
 		}
 		by, signed := "", SignedInUnknown
 		if claimant != nil && reason == ReasonNameClaimed {
-			by = ClaimedByAnother
+			// An authn that sends no claimedBy at all says neither.
+			if v.ClaimedBy != "" {
+				by = ClaimedByAnother
+			}
 			if v.ClaimedBy == ClaimedByYou {
 				by = ClaimedByYou
 				// authn >= 0.82.0 says whether the account has signed in or the name is only reserved

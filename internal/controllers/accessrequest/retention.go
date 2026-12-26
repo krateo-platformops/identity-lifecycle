@@ -289,10 +289,11 @@ func recorded(cr *accessrequestv1alpha1.AccessRequest) bool {
 		a.RecordedDecidedAt.Time.Equal(cr.Status.DecidedAt.Time)
 }
 
-// inFlight is an approved request whose user is not provisioned yet: deleting it would abort
-// the provisioning.
+// inFlight is an approved request whose user is not provisioned yet (deleting it would abort
+// the provisioning), or whose account a replacement left disabled (the request is what says
+// so).
 func inFlight(cr *accessrequestv1alpha1.AccessRequest) bool {
-	return cr.Spec.Decision == accessrequestv1alpha1.DecisionApproved &&
+	return cr.Status.AccountDisabled || cr.Spec.Decision == accessrequestv1alpha1.DecisionApproved &&
 		(cr.Status.Phase == accessrequestv1alpha1.PhaseApproved || cr.Status.Phase == accessrequestv1alpha1.PhaseUserCreated)
 }
 
@@ -412,8 +413,11 @@ func (r *retention) one(ctx context.Context, name string) error {
 		return r.release(ctx, cr)
 	}
 	if inFlight(cr) {
-		return r.hold(ctx, cr, now, accessrequestv1alpha1.ReasonProvisioningInProgress,
-			"the request is approved and its user is still being provisioned: kept until provisioning has settled")
+		why := "the request is approved and its user is still being provisioned: kept until provisioning has settled"
+		if cr.Status.AccountDisabled {
+			why = "the account was left disabled by its replacement: kept until it is enabled at the identity provider"
+		}
+		return r.hold(ctx, cr, now, accessrequestv1alpha1.ReasonProvisioningInProgress, why)
 	}
 	if r.c.crm != nil {
 		if ok, err := r.cleanCRM(ctx, cr, now, accessrequestv1alpha1.CRMCleanupStartedByRetention, func(reason commonv1.ConditionReason, why string) error { return r.hold(ctx, cr, now, reason, why) }); !ok {

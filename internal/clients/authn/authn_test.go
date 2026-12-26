@@ -245,7 +245,7 @@ func TestCheckWithAClaimant(t *testing.T) {
 	cases := []struct{ name, answer, by string }{
 		{"another", `{"available":false,"reason":"name_claimed","claimedBy":"another"}`, ClaimedByAnother},
 		{"an unknown claimedBy is another", `{"available":false,"reason":"name_claimed","claimedBy":"YOU"}`, ClaimedByAnother},
-		{"a missing claimedBy is another", `{"available":false,"reason":"name_claimed"}`, ClaimedByAnother},
+		{"a missing claimedBy says neither", `{"available":false,"reason":"name_claimed"}`, ""},
 		{"claimedBy only answers name_claimed", `{"available":false,"reason":"name_held_legacy","claimedBy":"you"}`, ""},
 		{"an available name has no claimant", `{"available":true,"claimedBy":"you"}`, ""},
 	}

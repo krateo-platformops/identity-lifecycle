@@ -16,6 +16,7 @@ import (
 
 	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
 	groupmembershipv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/groupmembership/v1alpha1"
+	userlifecyclev1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/userlifecycle/v1alpha1"
 	at "github.com/krateo-platformops/identity-lifecycle/internal/auditing/auditingtest"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/authn"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm/hubspot"
@@ -316,6 +317,10 @@ type fakeAuthn struct {
 	// signedIn is what an authn >= 0.82.0 adds to a claimedBy "you" answer: "" leaves the field out (an older
 	// authn), "true" and "false" send it.
 	signedIn string
+	// unsaid leaves claimedBy out, as an authn that does not say who holds a name.
+	unsaid bool
+	// before runs before each check is answered, under the lock: it may change claims.
+	before func()
 }
 
 func newFakeAuthn(t *testing.T) *fakeAuthn {
@@ -331,6 +336,9 @@ func newFakeAuthn(t *testing.T) *fakeAuthn {
 		}
 		_ = json.NewDecoder(r.Body).Decode(&in)
 		f.lastClaimant = in.Claimant
+		if f.before != nil {
+			f.before()
+		}
 		w.Header().Set("Content-Type", "application/json")
 		if f.code != 0 {
 			w.WriteHeader(f.code)
@@ -340,7 +348,7 @@ func newFakeAuthn(t *testing.T) *fakeAuthn {
 		}
 		if reason, ok := f.taken[in.Username]; ok {
 			answer := map[string]any{"available": false, "reason": reason}
-			if in.Claimant != nil && reason == "name_claimed" {
+			if in.Claimant != nil && reason == "name_claimed" && !f.unsaid {
 				answer["claimedBy"] = "another"
 				if c, ok := f.claims[in.Username]; ok && c == *in.Claimant {
 					answer["claimedBy"] = "you"
@@ -408,7 +416,7 @@ func newHarness(t *testing.T, cr *accessrequestv1alpha1.AccessRequest, objs []cl
 	ah := at.New(t, nil)
 
 	scheme := runtime.NewScheme()
-	for _, add := range []func(*runtime.Scheme) error{corev1.AddToScheme, rbacv1.AddToScheme, accessrequestv1alpha1.SchemeBuilder.AddToScheme, groupmembershipv1alpha1.SchemeBuilder.AddToScheme} {
+	for _, add := range []func(*runtime.Scheme) error{corev1.AddToScheme, rbacv1.AddToScheme, accessrequestv1alpha1.SchemeBuilder.AddToScheme, groupmembershipv1alpha1.SchemeBuilder.AddToScheme, userlifecyclev1alpha1.SchemeBuilder.AddToScheme} {
 		if err := add(scheme); err != nil {
 			t.Fatal(err)
 		}

@@ -172,7 +172,7 @@ subjects:
 {{- end }}
 {{- $reserve := (.authn.usernameReserve).enabled }}
 {{- if $reserve }}
-{{- /* Reserving names needs the mapping's spec.usernameReserve (authn-crds from authn's main, >= 0.82.0): an older CRD prunes it and every reservation is refused (403). */}}
+{{- /* Reserving names needs the mapping's spec.usernameReserve (authn-crds 0.82.0 or later): an older CRD prunes it and every reservation is refused (403). */}}
 {{- if $crd }}
 {{- $servedReserve := false }}
 {{- range ($crd.spec).versions }}
@@ -181,7 +181,7 @@ subjects:
 {{- end }}
 {{- end }}
 {{- if not $servedReserve }}
-{{- fail "accessRequest.authn.usernameReserve.enabled: authn's ServiceAccount mapping CRD serves no version with spec.usernameReserve: install authn-crds from authn's main (authn >= 0.82.0), or reservations are refused (403)" }}
+{{- fail "accessRequest.authn.usernameReserve.enabled: authn's ServiceAccount mapping CRD serves no version with spec.usernameReserve: install authn-crds 0.82.0 or later (with authn >= 0.82.0), or reservations are refused (403)" }}
 {{- end }}
 {{- else if not (.authn.usernameReserve).crdVerified }}
 {{- fail "accessRequest.authn.usernameReserve.enabled: cannot verify authn's ServiceAccount mapping CRD serves spec.usernameReserve (no cluster to look it up in). For an offline render (helm template, CI) set accessRequest.authn.usernameReserve.crdVerified=true" }}

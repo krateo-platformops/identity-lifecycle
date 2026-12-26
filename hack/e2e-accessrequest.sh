@@ -1086,11 +1086,32 @@ GM_MS=$(jq -r --arg id "$ID" '[.[] | select(.resourcePath | contains("users/" + 
 MAIL_MS=$(curl -sf "$MP/api/v1/message/$MID" | python3 -I -c 'import sys,json,datetime; d=json.load(sys.stdin)["Date"]; print(int(datetime.datetime.fromisoformat(d.replace("Z","+00:00")).timestamp()*1000))')
 [ "$GM_MS" -le "$((MAIL_MS+1000))" ] && pass "the membership ($GM_MS) was written before the email reached the sink ($MAIL_MS; the Date header has one second)" || fail "the email ($MAIL_MS) reached the sink before the membership ($GM_MS)"
 
-step "9. resend"
-kubectl -n $NS --as e2e-admin annotate accessrequest "$R" access.krateo.io/resend="$(date +%s)" >/dev/null
-for i in $(seq 1 30); do [ "$(kcmails $E_ADA)" -ge 2 ] && break; sleep 2; done
+step "9. resend: the account is replaced and the link of the replaced account shows the error page"
+# The links name Keycloak as the cluster does.
+KCH=keycloak.idp.svc.cluster.local:8080
+kcb() { curl -sS --connect-to "$KCH:127.0.0.1:18180" "$@"; }
+# action_link: the link of the newest set-password email to the address; action_page <link>: error when Keycloak shows its error page, ok otherwise
+action_link() { local id; id=$(curl -sf "$MP/api/v1/search?query=to:%22$1%22&limit=200" | jq -r --arg c "$CONFIRM_SUBJECT" '[.messages[] | select((.Subject | test($c) | not))] | .[0].ID // empty') && [ -n "$id" ] && curl -sf "$MP/api/v1/message/$id" | jq -r '.Text' | tr -d '\r' | grep -oE 'https?://[^ )<>"]+action-token\?[^ )<>"]+' | head -1; }
+action_page() { local jar=$W/jar-page-$RANDOM; kcb -L -b "$jar" -c "$jar" -o "$W/page.html" "$1" 2>"$W/page.err" || { echo "curl failed: $(tr -d '\r\n' < "$W/page.err")"; return; }; grep -q 'kc-error-message' "$W/page.html" && echo error || echo ok; }
+expect "$(ar "$R" '{.status.resendEffect}')" Replace "status.resendEffect says that sending again replaces the account"
+OLDL=$(action_link $E_ADA); [ -n "$OLDL" ] && expect "$(action_page "$OLDL")" ok "control: the first link opens" || fail "no link in the first email"
+# Without the confirmation nothing is changed.
+kubectl -n $NS --as e2e-admin annotate accessrequest "$R" access.krateo.io/resend=unconfirmed >/dev/null
+waitFor 90 sh -c "[ \"\$(kubectl -n $NS get accessrequest $R -o jsonpath='{.status.notReplacedCause}')\" = NotConfirmed ]" \
+  && pass "a request without the confirmation is answered NotConfirmed" || fail "no NotConfirmed"
+expect "$(kcmails $E_ADA)/$(kcuser e2eada)/$(ar "$R" '{.status.lastResend}')" "1/$ID/unconfirmed" "no email, the same account, the value used up"
+SV="$(date +%s)"
+kubectl -n $NS --as e2e-admin annotate accessrequest "$R" --overwrite access.krateo.io/resend="$SV" access.krateo.io/resend-confirmed="$SV" >/dev/null
+for i in $(seq 1 200); do [ "$(kcmails $E_ADA)" -ge 2 ] && break; sleep 2; done
 expect "$(kcmails $E_ADA)" 2 "resend: a second set-password email arrived"
 expect "$(kcusers e2eada)" 1 "still one Keycloak user named e2eada"
+NEWID=$(kcuser e2eada); [ -n "$NEWID" ] && [ "$NEWID" != "$ID" ] && pass "it is a new account" || fail "the account was not replaced"
+expect "$(ar "$R" '{.status.keycloakUserId}')/$(ar "$R" '{.status.replacement}')" "$NEWID/" "status names the new account and no replacement is left"
+expect "$(ar "$R" '{.status.resendEffect}')" Replace "status.resendEffect stands for the new account too"
+expect "$(A -o /dev/null -w '%{http_code}' "$KC/admin/realms/krateo/users/$ID" 2>/dev/null)" 404 "the first account is deleted"
+expect "$(A "$KC/admin/realms/krateo/users/$NEWID/groups" | jq -r '[.[].name]|join(",")')" "tenants" "the new account is in group tenants"
+expect "$(action_page "$OLDL")" error "the first link does not work any more"
+expect "$(action_page "$(action_link $E_ADA)")" ok "the newest link opens"
 
 step "10. Conflict at approval: names taken after they were chosen; each case writes nothing"
 # Chosen while available (the confirmation page's check), then taken before the approval: the
@@ -1452,9 +1473,9 @@ step "12. deletion keeps the Keycloak user"
 ADA_MAILS=$(kcmails $E_ADA)
 kubectl -n $NS --as e2e-admin delete accessrequest "$R" --wait=false >/dev/null
 waitFor 60 sh -c "! kubectl -n $NS get accessrequest $R >/dev/null 2>&1" && pass "the request is gone (finalizer released)" || fail "request still present: $(ar "$R" '{.metadata.finalizers}')"
-expect "$(kcuser e2eada)" "$ID" "the Keycloak user is kept"
+expect "$(kcuser e2eada)" "$NEWID" "the Keycloak user is kept"
 expect "$(kubectl -n $NS get groupmembership "$GMN" -o jsonpath='{.status.member}' 2>/dev/null)" true "deleting the request left its GroupMembership in place"
-expect "$(A "$KC/admin/realms/krateo/users/$ID/groups" | jq -r '[.[].path]|join(",")')" "/tenants" "and the user stays in /tenants (per Keycloak)"
+expect "$(A "$KC/admin/realms/krateo/users/$NEWID/groups" | jq -r '[.[].path]|join(",")')" "/tenants" "and the user stays in /tenants (per Keycloak)"
 expect "$(kcmails $E_ADA)" "$ADA_MAILS" "deleting an approved request sent no email"
 
 # (rr1 carries a reason: a decider's DELETE of a Rejected request with a rejectReason is admitted, below.)
@@ -1546,15 +1567,21 @@ kubectl -n krateo-system logs "$CTRL_POD" --since=5m 2>/dev/null | grep -c 'cann
 kubectl -n mail scale deploy/mailpit --replicas=1 >/dev/null
 kubectl -n mail rollout status deploy/mailpit --timeout=180s >/dev/null
 kill "${PFS[0]}" 2>/dev/null; pf mail svc/mailpit 18025 8025; waitFor 30 curl -sf -o /dev/null "$MP/api/v1/info"
-waitFor 120 sh -c "[ \"\$(kubectl -n $NS get accessrequest $RMF -o jsonpath='{.status.phase}')\" = EmailQueued ]" \
-  && pass "recovery: phase EmailQueued" || fail "no recovery: $(ar "$RMF" '{.status.phase} {.status.conditions}')"
-for i in $(seq 1 15); do [ "$(kcmails $E_MF)" -ge 1 ] && break; sleep 2; done
-expect "$(kcmails $E_MF)" 1 "recovery: the set-password email arrived"
+SINK_UP=$(date +%s)
+# The confirmation link first: it lives confirmation.ttl (4m) from its mail, and the set-password email
+# below can take longer than that (after a server error the account is replaced before it is mailed).
 for i in $(seq 1 120); do [ "$(confmails $E_CD)" -ge 1 ] && break; sleep 2; done
 expect "$(confmails $E_CD)" 1 "recovery: the confirmation email arrived (retried with a new token)"
+CD_ID=$(curl -sf "$MP/api/v1/search?query=to:%22$E_CD%22&limit=1" | jq -r '.messages[0].ID // ""')
+echo "      info: the confirmation email is dated $(curl -sf "$MP/api/v1/message/$CD_ID" | jq -r .Date); its link is used at $(date -u +%FT%TZ) (confirmation.ttl 4m)"
 confirm_by_email $E_CD e2econfdown
-expect "$(kcusers e2emailfail)" 1 "one Keycloak user (no recreate on retry)"
-expect "$(ar "$RMF" '{.status.keycloakUserId}')" "$(kcuser e2emailfail)" "the same user id"
+waitFor 420 sh -c "[ \"\$(kubectl -n $NS get accessrequest $RMF -o jsonpath='{.status.phase}')\" = EmailQueued ]" \
+  && pass "recovery: phase EmailQueued" || fail "no recovery: $(ar "$RMF" '{.status.phase} {.status.conditions}')"
+echo "      info: EmailQueued $(( $(date +%s) - SINK_UP ))s after the sink was back; accounts replaced by themselves: $(ar "$RMF" '{.status.automaticReplacements}')"
+for i in $(seq 1 15); do [ "$(kcmails $E_MF)" -ge 1 ] && break; sleep 2; done
+expect "$(kcmails $E_MF)" 1 "recovery: the set-password email arrived"
+expect "$(kcusers e2emailfail)" 1 "one Keycloak user named e2emailfail, also after the retry"
+expect "$(ar "$RMF" '{.status.keycloakUserId}')" "$(kcuser e2emailfail)" "status names that user"
 
 # An observation, not an assertion: what Keycloak itself records of the admin-triggered sends
 # (the realm chart enables SEND_EXECUTE_ACTIONS and SEND_ERROR events).

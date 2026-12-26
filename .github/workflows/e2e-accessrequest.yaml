@@ -61,6 +61,8 @@ jobs:
           - "0.24.0"
           - "0.25.0"
           - "0.26.0"
+          - "0.29.0"
+          - "0.30.0"
         include:
           - arm: fresh
             from: ""
@@ -104,10 +106,13 @@ jobs:
           helm pull oci://ghcr.io/krateo-platformops/charts/authn-crds --version "$AUTHN_VERSION" --destination "$RUNNER_TEMP/in/authn"
           mv "$RUNNER_TEMP/in/authn/authn-$AUTHN_VERSION.tgz" "$RUNNER_TEMP/in/authn/authn.tgz"
           mv "$RUNNER_TEMP/in/authn/authn-crds-$AUTHN_VERSION.tgz" "$RUNNER_TEMP/in/authn/authn-crds.tgz"
-          digest() { docker buildx imagetools inspect "$1" --format '{{.Manifest.Digest}}'; }
-          echo "AUTHN_IMAGE_DIGEST=$(digest "ghcr.io/krateo-platformops/authn:$AUTHN_VERSION")" >> "$GITHUB_ENV"
+          digest() { docker buildx imagetools inspect "$1" --format '{{json .Manifest}}' | jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))'; }
+          # Assigned first: inside an echo's argument a failed lookup would go unnoticed.
+          authn_digest=$(digest "ghcr.io/krateo-platformops/authn:$AUTHN_VERSION")
+          echo "AUTHN_IMAGE_DIGEST=$authn_digest" >> "$GITHUB_ENV"
           if [ -n "$UPGRADE_FROM" ]; then
-            echo "UPGRADE_FROM_IMAGE_DIGEST=$(digest "ghcr.io/krateo-platformops/identity-lifecycle:$UPGRADE_FROM")" >> "$GITHUB_ENV"
+            from_digest=$(digest "ghcr.io/krateo-platformops/identity-lifecycle:$UPGRADE_FROM")
+            echo "UPGRADE_FROM_IMAGE_DIGEST=$from_digest" >> "$GITHUB_ENV"
           else
             # The fresh arm runs every step: the tenant onboarding policy and Kyverno's grants for it (pinned commit),
             # The MCP bridge chart (agentiko-mcp-server) is in a private repository: BRIDGE_RENDERED stays unset and the

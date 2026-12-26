@@ -53,15 +53,28 @@ func (s *suite) noticeFlowFor(rejection, approval string) (*noticeFlow, func(), 
 	if err != nil {
 		return nil, func() {}, errors.New("cannot create the token file for the set-up key")
 	}
-	_ = f.Chmod(0o600)
-	_, _ = f.WriteString(s.admin.token)
-	_ = f.Close()
+	remove := func() {
+		if err := os.Remove(f.Name()); err != nil {
+			s.rep.fail(noticeFlowSec, "set-up key file", "the file with the set-up key was not removed: "+err.Error())
+		}
+	}
+	err = f.Chmod(0o600)
+	if err == nil {
+		_, err = f.WriteString(s.admin.token)
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		remove()
+		return nil, func() {}, errors.New("cannot write the token file for the set-up key")
+	}
 	n := &noticeFlow{
 		s:     s,
 		ctrl:  hubspot.NewProviderOn(hubspot.New(cfg), cfg, s.tokenFile),
 		setup: hubspot.NewProviderOn(hubspot.New(cfg), cfg, f.Name()),
 	}
-	return n, func() { os.Remove(f.Name()) }, nil
+	return n, remove, nil
 }
 
 func (s *suite) scenarioNoticeFlow(ctx context.Context) {

@@ -382,6 +382,12 @@ for k in namespacedmutatingpolicy namespacedvalidatingpolicy; do
     && upass "$k ready after the upgrade" || ufail "$k not ready after the upgrade"
 done
 
+# Every access request gets status.resendEffect at the new controller's first look, finished ones included.
+T0=$(date +%s)
+waitFor 600 sh -c "[ \"\$(kubectl -n $NS get accessrequest -o json | jq '[.items[] | select(.status.resendEffect == null)] | length')\" = 0 ]" \
+  && upass "every access request ($(kubectl -n $NS get accessrequest -o name | wc -l | tr -d ' ')) has status.resendEffect, $(( $(date +%s) - T0 ))s after helm upgrade returned" \
+  || ufail "an access request still has no status.resendEffect"
+
 CONFIRM_SUBJECT="$CONFIRM_SUBJECT_NEW" # this tree is installed: its mails say "account request"
 step "U4. nothing recreated or changed; the CRDs are the same"
 sleep 20 # a pass or two of the new controller over the old objects (pollInterval 15s)
@@ -481,6 +487,8 @@ if from_ge 0.25.0; then CRM_PRIOR="$CRM_NOW_BEFORE_0_29"; fi
 # the recreate fields).
 CRM_NEW='{"properties":{"access":{"type":"string"},"cleanupStartedBy":{"enum":["retention","deletion","expiry"],"type":"string"},"contactBeforeCopy":{"enum":["absent","present"],"type":"string"},"contactCheckedAt":{"format":"date-time","type":"string"},"contactSeenAt":{"format":"date-time","type":"string"},"copiedAt":{"format":"date-time","type":"string"},"copyAttemptedAt":{"format":"date-time","type":"string"},"failures":{"format":"int32","type":"integer"},"newsletterAt":{"format":"date-time","type":"string"},"newsletterFailures":{"format":"int32","type":"integer"},"newsletterNextAttemptAt":{"format":"date-time","type":"string"},"newsletterResult":{"enum":["already","set","leftalone"],"type":"string"},"nextAttemptAt":{"format":"date-time","type":"string"},"provider":{"maxLength":64,"type":"string"},"recreateNewContactId":{"maxLength":64,"type":"string"},"recreateOldContactId":{"maxLength":64,"type":"string"},"recreatePhase":{"enum":["Intended","Erased","Created","Subscribed","Taken"],"type":"string"},"retentionContactId":{"maxLength":64,"type":"string"},"retentionDoneAt":{"format":"date-time","type":"string"},"retentionFailures":{"format":"int32","type":"integer"},"retentionIntentAt":{"format":"date-time","type":"string"},"retentionNextAttemptAt":{"format":"date-time","type":"string"},"retentionRecordedAt":{"format":"date-time","type":"string"},"retentionRequestId":{"type":"string"},"retentionResult":{"enum":["archived","erased","cleared","notfound","notfoundrecoverable","removedearlier","recreated","keptsubscriber"],"type":"string"},"syncedAt":{"format":"date-time","type":"string"}},"type":"object"}'
 if from_ge 0.29.0; then CRM_PRIOR=$(jq -cS '.properties.retentionResult.enum -= ["keptsubscriber"] | .properties.cleanupStartedBy.enum -= ["expiry"]' <<<"$CRM_NEW"); fi
+# 0.30.0 is the first release that serves them: from it on nothing is taken out.
+if from_ge 0.30.0; then CRM_PRIOR="$CRM_NEW"; fi
 named "accessrequests status.crm" $AR_CRD '["properties","status","properties","crm"]' "$CRM_NEW" "$CRM_PRIOR"
 # consent versions: the proof of each tick (the version id, the fingerprint of that text, the time, and for the first tick what it meant).
 # The same value in both kinds; the intake writes it, the request copies it, and nothing but a deletion changes it.
@@ -612,8 +620,26 @@ GM_ROOT_GROUP=$(cat <<'JSON'
 {"message":"group is immutable; only its form can change: from the bare name to the path in status.groupPath of this membership, or from that path back to its last part","rule":"self.spec.group == oldSelf.spec.group || (has(oldSelf.status) && has(oldSelf.status.groupPath) && ((!oldSelf.spec.group.startsWith('/') && self.spec.group.startsWith('/') && self.spec.group == oldSelf.status.groupPath) || (oldSelf.spec.group.startsWith('/') && !self.spec.group.contains('/') && oldSelf.spec.group == oldSelf.status.groupPath && oldSelf.spec.group.endsWith('/' + self.spec.group))))"}
 JSON
 )
-named "groupmemberships x-kubernetes-validations (on the whole object: the accountId rule and the rule on the group's form)" $GM_CRD '["x-kubernetes-validations"]' "[$GM_ROOT_ID,$GM_ROOT_GROUP]"
+# 0.29.0 serves the accountId rule alone; from 0.30.0 both rules are served already.
+GM_ROOT_PRIOR=null
+if from_ge 0.29.0 && ! from_ge 0.30.0; then GM_ROOT_PRIOR="[$GM_ROOT_ID]"; fi
+named "groupmemberships x-kubernetes-validations (on the whole object: the accountId rule and the rule on the group's form)" $GM_CRD '["x-kubernetes-validations"]' "[$GM_ROOT_ID,$GM_ROOT_GROUP]" "$GM_ROOT_PRIOR"
 named "groupmemberships status.userId" $GM_CRD '["properties","status","properties","userId"]' '{"maxLength":255,"type":"string"}' '{"type":"string"}'
+# one account, one mail: the records of a mail and of a replacement, and the fields a user interface reads. Both kinds, the same.
+ONE_MAIL_CRDS="$AR_CRD"
+from_ge 0.21.0 && ONE_MAIL_CRDS="$ONE_MAIL_CRDS accountinvitations.identity.krateo.io"
+for c in $ONE_MAIL_CRDS; do
+  while read -r f schema; do
+    named "${c%%.*} status.$f" "$c" "[\"properties\",\"status\",\"properties\",\"$f\"]" "$schema"
+  done <<'SCHEMAS'
+mailAttempt {"properties":{"accountId":{"maxLength":255,"type":"string"},"at":{"format":"date-time","type":"string"},"outcome":{"enum":["NotSent","ServerError"],"maxLength":16,"type":"string"},"retryAt":{"format":"date-time","type":"string"}},"type":"object"}
+replacement {"properties":{"accountId":{"maxLength":255,"type":"string"},"disabledAt":{"format":"date-time","type":"string"},"removed":{"type":"boolean"},"startedAt":{"format":"date-time","type":"string"}},"type":"object"}
+automaticReplacements {"format":"int32","minimum":0,"type":"integer"}
+resendEffect {"enum":["Replace","None"],"maxLength":16,"type":"string"}
+notReplacedCause {"enum":["Linked","Renamed","NotMarked","Disabled","Gone","HasLifecycle","NotConfirmed","GroupNotFound","NameUnavailable"],"maxLength":32,"type":"string"}
+accountDisabled {"type":"boolean"}
+SCHEMAS
+done
 # groupmemberships printer columns: USERNAME reads status.username (what the account is called now, also for a membership by
 # accountId) and a column ACCOUNT-ID (priority 1) is added. Asserted as a whole list on both sides, then stripped from both.
 GM_COLS_AFTER='[{"jsonPath":".status.username","name":"USERNAME","type":"string"},{"jsonPath":".spec.accountId","name":"ACCOUNT-ID","priority":1,"type":"string"},{"jsonPath":".spec.group","name":"GROUP","type":"string"},{"jsonPath":".status.phase","name":"PHASE","type":"string"},{"jsonPath":".status.member","name":"MEMBER","type":"boolean"},{"jsonPath":".status.conditions[?(@.type==\u0027Ready\u0027)].status","name":"READY","type":"string"},{"jsonPath":".status.conditions[?(@.type==\u0027Synced\u0027)].status","name":"SYNCED","type":"string"},{"jsonPath":".metadata.creationTimestamp","name":"AGE","type":"date"}]'
@@ -793,6 +819,38 @@ waitFor 30 kubectl -n $NS get accessrequest "$R_CONF" && upass "the confirmed su
 uexpect "$(ar "$R_CONF" '{.spec.decision}/{.spec.username}')" "Pending/upgconf" "it is Pending, with the chosen name"
 waitFor 30 sh -c "! kubectl -n $NS get accessrequestsubmission $CONF_SUB >/dev/null 2>&1" && upass "the submission is consumed" || ufail "the submission is still there"
 uexpect "$(conf_counts $E_CONF)" "$CONF_ONE" "after the old link has confirmed: still the one confirmation mail of before, no other in either wording"
+
+# From 0.30.0 on: the request that release mailed, whose account nobody has signed in to, is sent again by this tree.
+if from_ge 0.30.0; then
+  step "U7b. the request mailed on $UPGRADE_FROM and never signed in: asked again, its account is replaced and one new email goes to the new one"
+  # setpw_subs <email>: the account (the token's sub) that each set-password email's link is for, one per line, sorted. The links are never printed.
+  setpw_subs() {
+    local id
+    for id in $(curl -sf "$MP/api/v1/search?query=to:%22$1%22&limit=200" | jq -r --arg c "$CONFIRM_SUBJECT" --argjson r "$REPEAT_SUBJECTS" '.messages[] | select((.Subject | test($c) | not) and (.Subject | IN($r[]) | not)) | .ID'); do
+      curl -sf "$MP/api/v1/message/$id" | jq -r '.Text' | grep -oE 'https?://[^ )<>"]+action-token\?[^ )<>"]+' | head -1 |
+        python3 -I -c 'import sys,json,base64,urllib.parse as u; k=u.parse_qs(u.urlsplit(sys.stdin.read().strip()).query)["key"][0].split(".")[1]; print(json.loads(base64.urlsafe_b64decode(k+"="*(-len(k)%4)))["sub"])'
+    done | sort
+  }
+  OLD_ID=$(field appr keycloakUserId)
+  uexpect "$(ar "$R_APPR" '{.status.resendEffect}')" Replace "the request mailed on $UPGRADE_FROM says that sending again replaces the account (status.resendEffect)"
+  uexpect "$(kcuser upgappr)/$(kcmails $E_APPR)" "$OLD_ID/1" "control: the account and the one set-password email of $UPGRADE_FROM, untouched by the upgrade"
+  uexpect "$(setpw_subs $E_APPR)" "$OLD_ID" "control: that email's link is for that account"
+  SV=$(date +%s)
+  kubectl -n $NS "${ADMIN[@]}" annotate accessrequest "$R_APPR" --overwrite access.krateo.io/resend="$SV" access.krateo.io/resend-confirmed="$SV" >/dev/null \
+    && upass "asked again, with the confirmation" || ufail "the two annotations were refused"
+  for _ in $(seq 1 200); do [ "$(kcmails $E_APPR)" -ge 2 ] && break; sleep 2; done
+  echo "      INFO the new email arrived $(( $(date +%s) - SV ))s after it was asked for"
+  NEW_ID=$(kcuser upgappr)
+  [ -n "$NEW_ID" ] && [ "$NEW_ID" != "$OLD_ID" ] && upass "it is a new account" || ufail "the account was not replaced"
+  uexpect "$(kcusers upgappr)" 1 "still one account named upgappr"
+  uexpect "$(A -o /dev/null -w '%{http_code}' "$KC/admin/realms/krateo/users/$OLD_ID" 2>/dev/null)" 404 "the account made on $UPGRADE_FROM is deleted"
+  replaced() { [ "$(ar "$R_APPR" '{.status.keycloakUserId}/{.status.replacement}')" = "$NEW_ID/" ]; }
+  waitFor 60 replaced && upass "status names the new account and no replacement is left" || ufail "status: $(ar "$R_APPR" '{.status.keycloakUserId}/{.status.replacement}')"
+  waitFor 120 adopted upgappr && kc_in_tenants upgappr && upass "the new account has one GroupMembership, Member, and is in /tenants" || ufail "upgappr: $(gms_of upgappr) GroupMemberships, phase $(gm_of upgappr '.status.phase')"
+  sleep 30 # two more passes of the controller
+  uexpect "$(kcmails $E_APPR)" 2 "one more email and no other"
+  uexpect "$(setpw_subs $E_APPR)" "$(printf '%s\n%s\n' "$OLD_ID" "$NEW_ID" | sort)" "one email for each account: the new one went to the new account, none again to the old"
+fi
 
 step "U8. positive control: the same repeat submission with repeatNotice enabled sends one mail"
 # Upgrade the release again, only repeatNotice flipped (the full values file again). The window is per address

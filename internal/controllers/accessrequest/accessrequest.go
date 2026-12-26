@@ -38,6 +38,7 @@ import (
 	"github.com/krateo-platformops/audit"
 	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
 	groupmembershipv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/groupmembership/v1alpha1"
+	provisioningv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/provisioning/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/authn"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm"
@@ -247,6 +248,30 @@ func PollIntervalHook(now func() time.Time) reconciler.PollIntervalHook {
 				next = d
 			}
 		}
+		// The next step of a replacement, or of an account that waits for one.
+		if p := cr.Status.Replacement; p != nil {
+			d := replacePoll
+			switch {
+			case p.Removed && cr.Status.KeycloakUserID == "":
+				d = time.Second // the old account is gone: the new one is made next
+			case !p.Removed && p.DisabledAt != nil:
+				if left := p.DisabledAt.Add(provisioning.SignInSettle).Sub(now()); left > 0 {
+					d = min(d, left+time.Second)
+				}
+			}
+			next = min(next, d)
+		}
+		// A new email asked for within a minute of the last one: when the minute is over.
+		if at := cr.Status.EmailQueuedAt; at != nil && cr.Status.Replacement == nil && cr.Status.OnboardedAt == nil && resendValue(cr) != "" {
+			if left := at.Add(resendInterval).Sub(now()); left > 0 {
+				next = min(next, left+time.Second)
+			}
+		}
+		if a := cr.Status.MailAttempt; a != nil && a.RetryAt != nil {
+			if d := a.RetryAt.Sub(now()) + time.Second; d > 0 && d < next {
+				next = d
+			}
+		}
 		// The next backed-off re-check of a Conflict.
 		if d, ok := conflictResume(cr, now()); ok && d > 0 && d < next {
 			next = d
@@ -378,12 +403,18 @@ type plan struct {
 	createUser bool
 	join       bool
 	email      bool
-	// resend is the access.krateo.io/resend value this email answers.
+	// resend is the access.krateo.io/resend value this email, or this replacement, answers.
 	resend string
+	// replace begins the replacement of the account, or goes on with it.
+	replace bool
+	// rejoin asks for the membership again, of an account enabled after a replacement.
+	rejoin bool
 	crm    bool
 }
 
-func (p plan) keycloak() bool { return p.adopt != "" || p.createUser || p.join || p.email }
+func (p plan) keycloak() bool {
+	return p.adopt != "" || p.createUser || p.join || p.email || p.replace || p.rejoin
+}
 
 type external struct {
 	kube   client.Client
@@ -516,6 +547,19 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 		if st.KeycloakUserID != "" {
 			msg = "rejected after an approval: the identity-provider user created then is kept (deprovision it with a UserLifecycle)"
 		}
+		// A replacement under way may have disabled the account without having stored
+		// that: the account is asked.
+		if p := st.Replacement; p != nil && !p.Removed {
+			st.AccountDisabled = true
+		}
+		if st.AccountDisabled {
+			if err := e.lookEnabled(ctx, cr); err != nil {
+				return reconciler.ExternalObservation{}, err
+			}
+		}
+		if st.AccountDisabled {
+			msg += "; a replacement of that account was under way, which left it disabled"
+		}
 		ready = commonv1.Available().WithMessage(msg)
 		if st.KeycloakUserID != "" {
 			mismatch, err := e.drift(ctx, cr)
@@ -533,6 +577,7 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 		if ready, err = e.observeApproved(ctx, cr, now); err != nil {
 			if reconciler.IsReadyAssessed(err) {
 				cr.SetConditions(ready) // the runtime keeps it (fail closed, visibly)
+				derive(cr)
 			}
 			return reconciler.ExternalObservation{}, err
 		}
@@ -544,6 +589,7 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 		st.Conflict = nil
 	}
 	cr.SetConditions(ready)
+	derive(cr)
 	e.duplicates(ctx, cr)
 
 	e.plan.crm = e.crmDue(cr, now) || e.contactLookDue(cr, now) || e.newsletterDue(cr, now) || e.newsletterHandOverDue(cr, now)
@@ -639,14 +685,17 @@ func (e *external) observeApproved(ctx context.Context, cr *accessrequestv1alpha
 			return e.conflicted(cr, accessrequestv1alpha1.ReasonUsernameTaken, why+"; nothing was written", now), nil
 		}
 		// An expired trial of this name: the administrator's choice is carried
-		// out first, and without one nothing is created.
+		// out first, and without one nothing is created. A request whose account is
+		// being replaced had that choice made when its first account was.
 		st.Phase = accessrequestv1alpha1.PhaseApproved
-		wait, err := e.priorTrialGate(ctx, cr)
-		if wait != nil {
-			return *wait, err
-		}
-		if err != nil {
-			return commonv1.Condition{}, err
+		if st.Replacement == nil || !st.Replacement.Removed {
+			wait, err := e.priorTrialGate(ctx, cr)
+			if wait != nil {
+				return *wait, err
+			}
+			if err != nil {
+				return commonv1.Condition{}, err
+			}
 		}
 		if adopt != "" {
 			// The user this request created on a pass whose answer was lost.
@@ -655,6 +704,21 @@ func (e *external) observeApproved(ctx context.Context, cr *accessrequestv1alpha
 		}
 		e.plan.createUser, e.plan.join, e.plan.email = true, true, true
 		return notReady(accessrequestv1alpha1.ReasonProvisioning, "creating the identity-provider user"), nil
+	}
+	// A replacement under way goes before anything else: its account may be gone already.
+	if p := st.Replacement; p != nil && !p.Removed {
+		e.plan.replace = true
+		return standing(cr, notReady(accessrequestv1alpha1.ReasonReplacingAccount, "the account is being replaced by a new one, which gets the email")), nil
+	}
+	if st.AccountDisabled && cr.GetCondition(commonv1.TypeReady).Reason != accessrequestv1alpha1.ReasonSignedInDuringReplacement {
+		if err := e.lookEnabled(ctx, cr); err != nil {
+			return commonv1.Condition{}, err
+		}
+	}
+	// Before drift, which would say something else of an account that is gone.
+	if st.OnboardedAt != nil && cr.GetCondition(commonv1.TypeReady).Reason == accessrequestv1alpha1.ReasonSignedInDuringReplacement {
+		st.Phase = accessrequestv1alpha1.PhaseOnboarded
+		return e.onboarded(ctx, cr)
 	}
 	// A created request: the user the request created must still hold the
 	// name (the OIDC sub is its id).
@@ -670,14 +734,13 @@ func (e *external) observeApproved(ctx context.Context, cr *accessrequestv1alpha
 		e.plan.join, e.plan.email = true, true
 		return notReady(accessrequestv1alpha1.ReasonProvisioning, fmt.Sprintf("adding the user to group %q", e.opts.Group)), nil
 
-	case st.EmailQueuedAt == nil:
-		st.Phase = accessrequestv1alpha1.PhaseUserCreated
-		e.plan.email = true
-		return notReady(accessrequestv1alpha1.ReasonProvisioning, "sending the set-password email"), nil
-
 	case st.OnboardedAt != nil:
 		st.Phase = accessrequestv1alpha1.PhaseOnboarded
-		return commonv1.Available().WithMessage("the user signed in"), nil
+		return e.onboarded(ctx, cr)
+
+	case st.EmailQueuedAt == nil:
+		st.Phase = accessrequestv1alpha1.PhaseUserCreated
+		return e.observeUnsent(ctx, cr, now), nil
 	}
 
 	// Onboarded means THIS request's user signed in: authn holds the name as
@@ -685,16 +748,17 @@ func (e *external) observeApproved(ctx context.Context, cr *accessrequestv1alpha
 	// merely claimed by someone.
 	if e.signedIn(ctx, cr) {
 		st.OnboardedAt = &metav1.Time{Time: now}
+		st.MailAttempt, st.Replacement = nil, nil
 		st.Phase = accessrequestv1alpha1.PhaseOnboarded
 		return commonv1.Available().WithMessage("the user signed in"), nil
 	}
 
 	st.Phase = accessrequestv1alpha1.PhaseEmailQueued
-	if v := cr.GetAnnotations()[accessrequestv1alpha1.AnnotationResend]; v != "" && v != st.LastResend {
-		e.plan.email, e.plan.resend = true, v
-		return notReady(accessrequestv1alpha1.ReasonProvisioning, "resending the set-password email"), nil
+	if v := resendValue(cr); v != "" && !now.Before(st.EmailQueuedAt.Add(resendInterval)) {
+		e.plan.replace, e.plan.resend = true, v
+		return notReady(accessrequestv1alpha1.ReasonReplacingAccount, "the account is being replaced by a new one, which gets the email"), nil
 	}
-	return commonv1.Available().WithMessage("set-password email queued by the identity provider; awaiting the first sign-in"), nil
+	return standing(cr, commonv1.Available().WithMessage("set-password email queued by the identity provider; awaiting the first sign-in")), nil
 }
 
 // Create is never called: Observe reports the request as existing. It is a
@@ -713,6 +777,7 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 	if e.observed != nil {
 		cr.Status = *e.observed.DeepCopy()
 	}
+	defer derive(cr) // the runtime writes the status after this pass as well
 	p := e.plan
 	if e.priorTrial != nil {
 		if err := e.resolvePriorTrial(ctx, cr, e.priorTrial.choice); err != nil {
@@ -721,6 +786,33 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 		if e.withdrawn(cr, "resolving the prior trial") {
 			return nil
 		}
+	}
+	if p.rejoin && !p.replace {
+		if err := e.rejoin(ctx, cr); err != nil {
+			return err
+		}
+	}
+	if p.replace {
+		// The plan was made from what the cache holds: what is done to an account is
+		// decided from what is stored.
+		fresh := &accessrequestv1alpha1.AccessRequest{}
+		if err := e.reader.Get(ctx, client.ObjectKeyFromObject(cr), fresh); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		if fresh.UID != cr.UID || fresh.ResourceVersion != cr.ResourceVersion {
+			return errors.New("the access request changed while it was looked at; looked at again")
+		}
+		if cr.Status.Replacement == nil || cr.Status.Replacement.Removed {
+			goOn, err := e.begin(ctx, cr, fresh, p.resend)
+			if err != nil || !goOn {
+				return err
+			}
+		}
+		if err := e.replace(ctx, cr); err != nil {
+			return err
+		}
+		e.syncCRM(ctx, cr)
+		return nil
 	}
 	if p.adopt != "" {
 		if err := e.persist(ctx, cr, func(st *accessrequestv1alpha1.AccessRequestStatus) {
@@ -764,7 +856,7 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 		}
 	}
 	if p.email {
-		if err := e.sendEmail(ctx, cr, p.resend); err != nil {
+		if err := e.sendEmail(ctx, cr); err != nil {
 			return err
 		}
 	}
@@ -862,20 +954,34 @@ func (e *external) createUser(ctx context.Context, cr *accessrequestv1alpha1.Acc
 	return true, nil
 }
 
-func (e *external) sendEmail(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest, resend string) error {
+// sendEmail asks for the set-password email of an account no other one may have gone to.
+// The attempt is stored before it is made, in a write that is refused if the request changed:
+// after a crash in between nobody can tell whether the email went out, and no other one goes
+// to this account.
+func (e *external) sendEmail(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest) error {
 	ctx, end := e.span(ctx, "accessrequest.actions_email")
 	defer end()
 
-	w, err := e.steps().SendMail(ctx, provisioningRequest(cr), cr.Status.KeycloakUserID, idp.ActionsEmail{
+	id := cr.Status.KeycloakUserID
+	if a := cr.Status.MailAttempt; a != nil && a.AccountID == id && a.Outcome != provisioningv1alpha1.MailNotSent {
+		return nil // observeUnsent decides
+	}
+	cr.Status.MailAttempt = &provisioningv1alpha1.MailAttempt{AccountID: id, At: metav1.NewTime(e.now())}
+	derive(cr)
+	if err := e.kube.Status().Update(ctx, cr); err != nil {
+		return fmt.Errorf("the attempt to send the set-password email cannot be recorded: %w", err)
+	}
+	e.read = cr.Status.DeepCopy()
+
+	w, err := e.steps().SendMail(ctx, provisioningRequest(cr), id, idp.ActionsEmail{
 		Actions:     append([]string(nil), e.opts.EmailActions...),
 		Lifespan:    e.opts.EmailLifespan,
 		ClientID:    e.opts.EmailClientID,
 		RedirectURI: e.opts.EmailRedirectURI,
 	})
-	if err != nil {
-		// The phase stays where it was (an email not queued is not
-		// EmailQueued); the runtime retries with backoff, sending only the
-		// email again.
+	outcome := provisioning.OutcomeOfMail(w, err)
+	if outcome != provisioning.MailAccepted {
+		// The phase stays where it was (an email not queued is not EmailQueued).
 		reason := emailFailureReason(w)
 		e.emails.add(ctx, reason)
 		msg := "the identity provider did not accept the set-password email"
@@ -884,19 +990,43 @@ func (e *external) sendEmail(ctx context.Context, cr *accessrequestv1alpha1.Acce
 		} else {
 			msg += " (" + reason + ")"
 		}
-		msg += "; retried with backoff"
-		cr.SetConditions(notReady(accessrequestv1alpha1.ReasonEmailFailed, msg))
+		why := accessrequestv1alpha1.ReasonEmailFailed
+		var retryAt *metav1.Time
+		switch outcome {
+		case provisioning.MailRefused:
+			msg += "; retried with backoff"
+		case provisioning.MailBroke:
+			retryAt = &metav1.Time{Time: e.now().Add(provisioning.ReplaceBackoff(cr.Status.AutomaticReplacements))}
+			msg += "; the account is replaced by a new one, which gets the email"
+		default:
+			why = accessrequestv1alpha1.ReasonMailOutcomeUnknown
+			msg = emailMayHaveGone
+		}
+		if outcome == provisioning.MailBroke && cr.Status.AutomaticReplacements >= provisioning.MaxAutomaticReplacements {
+			retryAt, msg = nil, fmt.Sprintf("the identity provider answered the set-password email with a server error, also after %d new accounts: to try once more, %s", cr.Status.AutomaticReplacements, provisioning.AskAgain)
+		}
+		cr.SetConditions(notReady(why, msg))
+		over := outcome == provisioning.MailUnsure || outcome == provisioning.MailBroke && retryAt == nil
+		if perr := e.persist(ctx, cr, func(st *accessrequestv1alpha1.AccessRequestStatus) {
+			if st.MailAttempt != nil {
+				st.MailAttempt.Outcome, st.MailAttempt.RetryAt = outcome.Recorded(), retryAt
+			}
+			if over {
+				st.Replacement = nil // what is left is the question of the email
+			}
+		}); perr != nil {
+			return fmt.Errorf("cannot persist what became of the set-password email: %w", perr)
+		}
 		e.rec.Event(cr, plumbingevent.Warning(reasonEmailFailed, actionSendEmail, errors.New(msg)))
 		return fmt.Errorf("cannot send the set-password email: %w", err)
 	}
-	// A resend asked before the first email is answered by it.
-	if resend == "" {
-		resend = cr.GetAnnotations()[accessrequestv1alpha1.AnnotationResend]
-	}
+	// A resend asked before this email is answered by it.
+	resend := cr.GetAnnotations()[accessrequestv1alpha1.AnnotationResend]
 	at := metav1.Time{Time: e.now()}
 	if err := e.persist(ctx, cr, func(st *accessrequestv1alpha1.AccessRequestStatus) {
 		st.EmailQueuedAt = &at
 		st.Phase = accessrequestv1alpha1.PhaseEmailQueued
+		st.MailAttempt, st.Replacement = nil, nil
 		if resend != "" {
 			st.LastResend = resend
 		}
@@ -924,6 +1054,7 @@ func (e *external) persist(ctx context.Context, cr *accessrequestv1alpha1.Access
 		base = cr.Status.DeepCopy()
 	}
 	mutate(&cr.Status)
+	derive(cr)
 	was := cr.DeepCopy()
 	was.Status = *base.DeepCopy()
 	changes, err := client.MergeFrom(was).Data(cr)

@@ -131,6 +131,9 @@ func TestRetries(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			w := newWorld(t, nil)
 			w.down[c.down] = true
+			if c.down == "mail" {
+				w.refuses = errForbidden // refused: the same account may be mailed again
+			}
 			w.until("failing", func(i *v1alpha1.AccountInvitation) bool {
 				return i.GetCondition(commonv1.TypeReady).Reason == c.want
 			})
@@ -163,6 +166,7 @@ func TestRetries(t *testing.T) {
 				t.Errorf("LastTransitionTime moved without a change of status: %s, %s", since, at)
 			}
 			delete(w.down, c.down)
+			w.refuses = nil
 			w.until("mailed", phase(v1alpha1.PhaseMailSent))
 			if len(w.mails) != 1 || len(w.accounts) != 1 || w.get().Status.Failures != 0 {
 				t.Fatalf("after recovery: %d mails, %d accounts, %+v", len(w.mails), len(w.accounts), w.get().Status)
@@ -225,7 +229,7 @@ func TestGroupNarrowedAfterTheMail(t *testing.T) {
 				w, a := mailed(t)
 				change(w)
 				if resend {
-					w.annotate(v1alpha1.AnnotationResend, "1")
+					w.resend("1")
 				}
 				inv := w.ends(v1alpha1.PhaseFailed, v1alpha1.ReasonGroupNotAllowed)
 				if a.enabled || a.logouts != 1 || len(w.mails) != 1 || len(inv.Finalizers) != 1 {
@@ -276,7 +280,7 @@ func TestGroupNarrowedAfterTheMail(t *testing.T) {
 	t.Run("authn is silent", func(t *testing.T) {
 		w, a := mailed(t)
 		narrowed(w)
-		w.annotate(v1alpha1.AnnotationResend, "1")
+		w.resend("1")
 		w.down["check"] = true
 		w.ends(v1alpha1.PhaseMailSent, commonv1.ReasonAvailable)
 		if !a.enabled || a.logouts != 0 || len(w.mails) != 1 {
@@ -320,7 +324,7 @@ func TestGroupNarrowedAfterTheMail(t *testing.T) {
 		for _, kind := range []string{"search", "disable", "logout"} {
 			w, a := mailed(t)
 			narrowed(w)
-			w.annotate(v1alpha1.AnnotationResend, "1")
+			w.resend("1")
 			w.down[kind] = true
 			for range 2 {
 				if _, err := w.pass(); err == nil {
@@ -348,12 +352,12 @@ func TestGroupNarrowedAfterALostMailAnswer(t *testing.T) {
 		w.before = map[string]func(){"mail": func() { w.trip, w.after = len(w.calls), true }}
 		w.until("sent without an answer", func(*v1alpha1.AccountInvitation) bool { return len(w.mails) == 1 })
 		st := w.get().Status
-		if st.Phase != v1alpha1.PhaseCreating || st.MailSentAt != nil || st.NextAttemptAt == nil {
+		if st.Phase != v1alpha1.PhaseCreating || st.MailSentAt != nil || st.MailAttempt == nil || st.MailAttempt.Outcome != "" {
 			t.Fatalf("the answer was not lost: %+v", st)
 		}
 		w.signedIn = signedIn
 		w.opts.Rules.Allowed = []string{"/team-a"}
-		w.now = st.NextAttemptAt.Time
+		w.now = w.now.Add(time.Minute)
 		return w, w.named("ada")
 	}
 	untouched := func(t *testing.T, w *world, a *account) {
@@ -663,57 +667,6 @@ func TestAccountLeftBehindIsSaid(t *testing.T) {
 	}
 }
 
-func TestResend(t *testing.T) {
-	w := newWorld(t, nil)
-	w.until("mailed", phase(v1alpha1.PhaseMailSent))
-	first := w.mails[0]
-
-	w.now = first.Add(10 * time.Second)
-	w.annotate(v1alpha1.AnnotationResend, "1")
-	res, err := w.pass()
-	if err != nil || len(w.mails) != 1 || res.RequeueAfter != 50*time.Second {
-		t.Fatalf("within a minute: %d mails, again after %s (%v)", len(w.mails), res.RequeueAfter, err)
-	}
-	w.now = first.Add(time.Minute)
-	w.ends(v1alpha1.PhaseMailSent, commonv1.ReasonAvailable)
-	w.now = w.now.Add(time.Hour)
-	w.ends(v1alpha1.PhaseMailSent, commonv1.ReasonAvailable)
-	if len(w.mails) != 2 {
-		t.Fatalf("one value sent %d mails, want 1", len(w.mails)-1)
-	}
-
-	// One that fails is not repeated by itself.
-	w.down["mail"] = true
-	w.annotate(v1alpha1.AnnotationResend, "2")
-	w.ends(v1alpha1.PhaseMailSent, v1alpha1.ReasonMailFailed)
-	delete(w.down, "mail")
-	for range 3 {
-		w.now = w.now.Add(time.Hour)
-		w.ends(v1alpha1.PhaseMailSent, v1alpha1.ReasonMailFailed)
-	}
-	if len(w.mails) != 2 {
-		t.Fatalf("a failed resend repeated itself: %d mails", len(w.mails))
-	}
-	w.annotate(v1alpha1.AnnotationResend, "3")
-	w.ends(v1alpha1.PhaseMailSent, commonv1.ReasonAvailable)
-	if len(w.mails) != 3 {
-		t.Fatalf("%d mails, want 3", len(w.mails))
-	}
-
-	// None while nobody can say whether the person signed in, and none afterwards.
-	w.now = w.now.Add(time.Hour)
-	w.annotate(v1alpha1.AnnotationResend, "4")
-	w.down["check"] = true
-	w.ends(v1alpha1.PhaseMailSent, commonv1.ReasonAvailable)
-	delete(w.down, "check")
-	w.signedIn = true
-	w.ends(v1alpha1.PhaseSignedIn, commonv1.ReasonAvailable)
-	w.ends(v1alpha1.PhaseSignedIn, commonv1.ReasonAvailable)
-	if len(w.mails) != 3 {
-		t.Fatalf("a mail after the first sign-in: %d", len(w.mails))
-	}
-}
-
 // A Keycloak that refuses the client's token says so where an administrator looks, and
 // says nothing else of the cause.
 func TestMissingScopeIsNamed(t *testing.T) {
@@ -946,7 +899,7 @@ func TestWithdraw(t *testing.T) {
 	})
 	t.Run("while a retry waits", func(t *testing.T) {
 		w := newWorld(t, nil)
-		w.down["mail"] = true
+		w.refuses, w.down["mail"] = errForbidden, true
 		w.until("failing", func(i *v1alpha1.AccountInvitation) bool { return i.Status.Failures > 3 })
 		a := w.named("ada")
 		w.delete()
@@ -973,7 +926,7 @@ func TestWithdraw(t *testing.T) {
 // The controller stops at every single request it makes, before the request has its
 // effect or after it, and starts again knowing only what is stored. The end is the same.
 func TestStoppedAtEveryStep(t *testing.T) {
-	invite := func(w *world) { w.until("mailed", phase(v1alpha1.PhaseMailSent)) }
+	invite := func(w *world) { w.invite() }
 	for _, reserved := range []bool{false, true} {
 		calm := newWorld(t, nil)
 		calm.opts.NamesReserved = reserved
@@ -995,8 +948,9 @@ func TestStoppedAtEveryStep(t *testing.T) {
 					if len(w.accounts) != 1 || len(w.gms()) != 2 || (w.reservedFor == a.id) != reserved {
 						t.Fatalf("%d accounts, %d memberships, reserved for %q", len(w.accounts), len(w.gms()), w.reservedFor)
 					}
-					// Two mails only where nobody can know whether the first one went out.
-					if len(w.mails) != 1 && !(len(w.mails) == 2 && w.count("mail") == 2) {
+					// Two mails only where nobody can know whether the first one went out, and
+					// then to two accounts (the world refuses a second one for one account).
+					if len(w.mails) > 2 {
 						t.Fatalf("%d mails", len(w.mails))
 					}
 					if len(w.mails) == 2 && w.mails[1].Sub(w.mails[0]) < 30*time.Second {
@@ -1239,7 +1193,7 @@ func TestReservedIsNotSignedIn(t *testing.T) {
 		a := w.named("ada")
 		w.silent = true
 		w.now = w.now.Add(time.Hour)
-		w.annotate(v1alpha1.AnnotationResend, "1")
+		w.resend("1")
 		w.ends(v1alpha1.PhaseMailSent, commonv1.ReasonAvailable)
 		if len(w.mails) != 1 {
 			t.Fatal("sent again without knowing whether the person signed in")

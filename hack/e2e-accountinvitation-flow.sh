@@ -143,13 +143,15 @@ net() { local i; for i in 1 2 3 4; do "$@" && return 0; echo "download try $i fa
 
 # await <seconds> <label> <want> <command...>: polls until the command prints <want>. A command that fails prints ERR,
 # which is never wanted: a failed read is a retry and then a FAIL, never a pass.
+# A command that is broken must not look like "not yet": a failed wait shows the last error output of its command.
+last_error() { local e; e=$(tail -n 3 "$W/last-stderr" 2>/dev/null); [ -z "$e" ] || echo "; the last error output: $(redact <<<"$e" | tr '\n' ' ' | head -c 300)"; }
 await() { local t=$1 l=$2 w=$3 got="" i; shift 3
-  for ((i = 0; i < t; i += 2)); do got=$("$@" 2>/dev/null | head -c 300); [ "$got" = "$w" ] && { pass "$l"; return 0; }; sleep 2; done
-  fail "$l (last saw '$got', want '$w', after ${t}s)"; return 1; }
+  for ((i = 0; i < t; i += 2)); do got=$("$@" 2>"$W/last-stderr" | head -c 300); [ "$got" = "$w" ] && { pass "$l"; return 0; }; sleep 2; done
+  fail "$l (last saw '$got', want '$w', after ${t}s)$(last_error)"; return 1; }
 # holds <seconds> <label> <want> <command...>: the command prints <want> on every read for the whole time.
 holds() { local t=$1 l=$2 w=$3 got i; shift 3
-  for ((i = 0; i < t; i += 2)); do got=$("$@" 2>/dev/null | head -c 300)
-    [ "$got" = "$w" ] || { fail "$l (saw '$got' after ${i}s, want '$w' throughout)"; return 1; }; sleep 2; done
+  for ((i = 0; i < t; i += 2)); do got=$("$@" 2>"$W/last-stderr" | head -c 300)
+    [ "$got" = "$w" ] || { fail "$l (saw '$got' after ${i}s, want '$w' throughout)$(last_error)"; return 1; }; sleep 2; done
   pass "$l"; }
 redact() { python3 -I -c '
 import re, sys
@@ -321,7 +323,9 @@ metadata: {name: kcproxy}
 spec: {selector: {app: kcproxy}, ports: [{name: kc, port: 8080}, {name: authn, port: 8090}, {name: control, port: 9000}]}
 EOF
 }
-gen_authn_values() { cat <<EOF
+# authn_people: from 0.100.0 authn writes a Person object for each name it knows, once it is told where.
+authn_people() { ver_ge "$AUTHN_VERSION" 0.100.0; }
+gen_authn_values() { if authn_people; then printf 'people:\n  namespace: people\n'; fi; cat <<EOF
 internal:
   networkPolicy:
     from:
@@ -556,6 +560,21 @@ browser_landing() {
 }
 link_form() { # link_form <url>: form | noform | network (the password form is reached or not; nothing is submitted)
   LINK=$1 DRY=1 set_password_from_mail x x >/dev/null; case $? in 2) echo form;; 3) echo network;; *) echo noform;; esac; }
+# page_open <url>: follows a mail link to the password form and keeps it, unsubmitted (PAGE_JAR, PAGE_ACT). page_submit <password> posts it.
+page_open() {
+  local loc prc; PAGE_JAR=$W/jar-page-$RANDOM; PAGE_ACT=""; KCRC=0; kc_follow "$PAGE_JAR" "$1"
+  for _ in $(seq 1 8); do
+    loc=$(sed -nE 's/^[Ll]ocation: (.*)$/\1/p' "$HD" | tr -d '\r')
+    if [ -n "$loc" ]; then case "$loc" in http://$KCH*) kc_follow "$PAGE_JAR" "$loc"; continue;; *) return 1;; esac; fi
+    if grep -q 'name="password-new"' "$BD"; then PAGE_ACT=$(form_action); note_secret "$PAGE_ACT"; return 0; fi
+    prc=$(grep -oE 'href="[^"]*login-actions[^"]*"' "$BD" | head -1 | sed -E 's/href="([^"]*)"/\1/; s/&amp;/\&/g')
+    [ -n "$prc" ] || return 1
+    kc_follow "$PAGE_JAR" "$prc"
+  done
+  return 1
+}
+page_submit() { printf 'password-new=%s&password-confirm=%s' "$1" "$1" | kcb -b "$PAGE_JAR" -c "$PAGE_JAR" -D "$HD" -o "$BD" --data-binary @- "$PAGE_ACT"; }
+kcpasswords() { A "$KC/admin/realms/$REALM/users/$1/credentials" | jq -r '[.[] | select(.type == "password")] | length' || echo ERR; }
 pkce() { VER=$(openssl rand -base64 48 | tr -d '=+/\n' | cut -c1-64); CH=$(printf %s "$VER" | openssl dgst -sha256 -binary | openssl base64 -A | tr '+/' '-_' | tr -d '='); }
 # signin <user> <password>: the portal's sign-in (authn's authorize URL, Keycloak's form, then the code at authn).
 # SIGNIN is one of: ok | disabled | badcreds | network | authn:<http code> | other:<page title>. The reason is read from
@@ -758,6 +777,16 @@ PY
 }
 ctrl_scale() { kubectl -n krateo-system scale deploy/identity-lifecycle-controller --replicas="$1" >/dev/null || return 1; if [ "$1" = 0 ]; then await_pods_gone; else ctrl_ready; fi; }
 await_pods_gone() { local i; for i in $(seq 1 45); do [ -z "$(kubectl -n krateo-system get pods -l app.kubernetes.io/name=identity-lifecycle -o name 2>/dev/null)" ] && return 0; sleep 2; done; return 1; }
+# timeline <name> <seconds> <address> <mails> [accountinvitation|accessrequest]: what the status goes through until the address holds that many mails, with the seconds since the start.
+timeline() {
+  local t0 cur last=""; t0=$(date +%s)
+  while [ $(( $(date +%s) - t0 )) -lt "$2" ]; do
+    cur="$(kubectl -n "$NS" get "${5:-accountinvitation}" "$1" -o jsonpath='{.status.phase} {.status.conditions[?(@.type=="Ready")].reason} disabledAt={.status.replacement.disabledAt} removed={.status.replacement.removed}' 2>/dev/null) memberships=$(kubectl -n "$NS" get groupmemberships -o json 2>/dev/null | jq -r --arg u "$1" '[.items[] | select(.spec.username == $u) | (.status.phase // "new") + (if .metadata.deletionTimestamp then "(deleting)" else "" end)] | join(",")')"
+    [ "$cur" = "$last" ] || echo "      info: +$(( $(date +%s) - t0 ))s $cur"; last=$cur
+    [ "$(mails "$3")" = "$4" ] && return 0
+    sleep 2
+  done
+}
 # The recording proxy (hack/e2e-proxy.py) between the controller and Keycloak / authn.
 PX=http://localhost:18300
 px_count() { local o; o=$(curl -sf "$PX/log?target=$1") || { echo ERR; return 1; }; grep -cE -- "$2" <<<"$o" || true; }
@@ -778,6 +807,13 @@ except Exception: print("down")' 2>/dev/null || echo ERR; }
 audit_recs() { kubectl -n obs exec deploy/otel -c reader -- cat /data/logs.json 2>/dev/null | audit_lines | jq -r --arg n "$1" '.resourceLogs[]? | .scopeLogs[]? | .logRecords[]?
   | ((.attributes // []) | map({(.key): (.value | to_entries[0].value)}) | add // {}) | select(.["krateo.audit.cause_ref.name"] == $n) | .["krateo.action"]'; }
 audit_count() { local o; o=$(audit_recs "$1") || { echo ERR; return 1; }; grep -ciE -- "$2" <<<"$o" || true; }
+# audit_in_order <name>: the successful actions of the invitation's records, in the order of their times
+audit_in_order() { kubectl -n obs exec deploy/otel -c reader -- cat /data/logs.json 2>/dev/null | audit_lines | jq -rs --arg n "$1" '[.[] | .resourceLogs[]? | .scopeLogs[]? | .logRecords[]?
+  | {t: ((.timeUnixNano // .observedTimeUnixNano // "0") | tonumber), a: ((.attributes // []) | map({(.key): (.value | to_entries[0].value)}) | add // {})}
+  | select(.a["krateo.audit.cause_ref.name"] == $n and .a["krateo.audit.outcome"] == "success")] | sort_by(.t) | .[].a["krateo.action"]'; }
+# replaced_in_order <name>: yes when the first account was disabled before it was deleted, and the second mail went out after the new account was made
+replaced_in_order() { audit_in_order "$1" | awk '$0 == "deactivate.user" && !d {d = NR} $0 == "user.delete" && !x {x = NR}
+  $0 == "user.create" && ++c == 2 {n = NR} $0 == "user.actions_email" && ++m == 2 {s = NR} END {print (d && d < x && x < n && n < s) ? "yes" : "no"}'; }
 epoch() { jq -rn --arg t "$1" '$t | fromdateiso8601'; }
 # audit_rows <cause uid> <action>: the object_ref uid and kind of the audit records whose cause_ref is the object with that uid, one "uid kind" line each, sorted
 audit_rows() { kubectl -n obs exec deploy/otel -c reader -- cat /data/logs.json 2>/dev/null | audit_lines | jq -r --arg c "$1" --arg a "$2" '.resourceLogs[]? | .scopeLogs[]? | .logRecords[]?
@@ -1787,18 +1823,6 @@ gp_dropped() { # gp_dropped <user id>: yes when the proxy recorded Keycloak's co
   [ "$(grep -cE -- "PUT /admin/realms/$REALM/users/$1/execute-actions-email[^ ]* [0-9]+ dropped" <<<"$o" || true)" -ge 1 ] && echo yes || echo no
 }
 
-gp_wait_attempt() { # gp_wait_attempt <label> <name>...: sleeps until the latest status.nextAttemptAt of the objects, read now, plus 60 s
-  local l=$1 n v t m=0 w; shift
-  for n in "$@"; do
-    v=$(ij "$n" '.status.nextAttemptAt // ""')
-    if [ -z "$v" ] || [ "$v" = ERR ]; then fail "$l: $n has no status.nextAttemptAt to wait for"; continue; fi
-    t=$(epoch "$v") || { fail "$l: nextAttemptAt of $n ('$v') is not a time"; continue; }
-    [ "$t" -gt "$m" ] && m=$t
-  done
-  w=$((m + 60 - $(date +%s))); [ "$w" -gt 1200 ] && { fail "$l: the next attempt is $w s away (more than 20 minutes): the wait is cut to 20 minutes"; w=1200; }
-  echo "      info: $l: waiting $([ "$w" -gt 0 ] && echo "$w" || echo 0) s (until the latest nextAttemptAt of $* plus 60 s)"; [ "$w" -gt 0 ] && sleep "$w"; return 0
-}
-
 prep() { # prep <name> <groups json> <with-account yes|no|other>: the controller is down; the object, the account (with the invitation's UID, or with ANOTHER one for "other") and the finalizer exist
   local o; o=$(invite "$1" "$1@e2e.example.com" "$2") || { echo "      the invitation $1 was refused: $(redact <<<"$o" | head -c 300)"; return 1; }
   if [ "$3" = yes ] || [ "$3" = other ]; then
@@ -1901,33 +1925,42 @@ for n in e2e-outside e2e-lookalike e2e-protected e2e-admins e2e-mixed; do expect
 expect "$(kcusers e2e-protected)" 0 "and no account exists for a refused one"
 
 # =====================================================================================================================
-step "11. the mail server refuses, then recovers: MailFailed, nextAttemptAt kept through a touch and a restart and honoured, attempts counted (the audit action is user.actions_email, from the source, not the contract)"
+step "11. the mail server refuses, then recovers: MailFailed, the account replaced by itself after a wait that is kept through a touch and a restart, one mail to the account that exists then"
 MF=e2e-mailfail; MFMAIL=mailfail@e2e.example.com
 smtp_port 1 && pass "the realm's mail server now points at a closed port" || die "smtp_port 1"
 invite "$MF" "$MFMAIL" "[\"$ALLOWED\"]" >/dev/null
 await 150 "the invitation is Creating with reason MailFailed (phase stays Creating)" Creating/MailFailed pr "$MF"
-MFID=$(kcuid "$MF"); expect "$(ij "$MF" .status.keycloakUserId)" "$MFID" "the account exists and its id is stored (written before the mail)"
+MFID1=$(kcuid "$MF")
 expect "$(rready "$MF")" False "Ready is False while the mail is refused"
 expect "$(rmsg "$MF" | grep -c -E '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+')" 0 "the condition's message holds no address"
-expect "$(rmsg "$MF" | grep -c "$MFID")" 0 "the condition's message holds no user id"
-await 150 "a second attempt fails too (failures 2: the next wait is the longer one)" yes sh -c "[ \"\$(kubectl -n $NS get accountinvitation $MF -o jsonpath='{.status.failures}')\" -ge 2 ] && echo yes"
-NEXT=$(ij "$MF" '.status.nextAttemptAt // ""'); [ -n "$NEXT" ] && [ "$NEXT" != ERR ] && pass "status.nextAttemptAt is set ($(( $(epoch "$NEXT") - $(date +%s) )) s from now)" || fail "no status.nextAttemptAt on MailFailed"
-PUTS=$(px_count kc "PUT /admin/realms/$REALM/users/$MFID/execute-actions-email")
+expect "$(rmsg "$MF" | grep -c "$MFID1")" 0 "the condition's message holds no user id"
+# The state the wait is for. A function and not sh -c: sh is dash on the runners, which has no <<<.
+second_mail_failed() {
+  local o; o=$(kubectl -n "$NS" get accountinvitation "$1" -o json) &&
+    jq -e '(.status.automaticReplacements // 0) >= 1 and .status.replacement.removed == true and .status.mailAttempt.outcome == "ServerError" and .status.resendEffect == "None" and .status.nextAttemptAt != null and ([.status.conditions[]? | select(.type == "Ready")][0].reason == "ReplacingAccount")' <<<"$o" >/dev/null && echo yes
+}
+await 420 "the account is replaced by itself and that mail fails too" yes second_mail_failed "$MF"
+MFID2=$(kcuid "$MF"); expect "$(ij "$MF" .status.keycloakUserId)" "$MFID2" "the id stored is the new account's"
+[ -n "$MFID2" ] && [ "$MFID2" != "$MFID1" ] && pass "it is another account than the first" || fail "the account was not replaced"
+expect "$(kc_state "$MFID1")" gone "the first account is deleted"
+NEXT=$(ij "$MF" '.status.nextAttemptAt // ""'); [ -n "$NEXT" ] && [ "$NEXT" != ERR ] && pass "status.nextAttemptAt is set ($(( $(epoch "$NEXT") - $(date +%s) )) s from now)" || fail "no status.nextAttemptAt after the server error"
 ctrl_update "$MF" '.metadata.labels = ((.metadata.labels // {}) + {"e2e-touch": "1"})' && pass "the object is touched inside the wait (a label, by the controller's own identity)" || fail "touch refused"
 restart_ctrl && pass "the controller restarted inside the wait" || fail "controller restart"
 smtp_port 1025 && pass "the mail server is back; an attempt before nextAttemptAt would now succeed" || fail "smtp_port 1025"
 LEFT=$(( $(epoch "$NEXT") - $(date +%s) - 3 ))
 if [ "$LEFT" -ge 4 ]; then
   expect "$(ij "$MF" '.status.nextAttemptAt // ""')" "$NEXT" "status.nextAttemptAt is the same after the touch and the restart"
-  holds "$LEFT" "no attempt and no mail before nextAttemptAt (${LEFT}s watched)" "0/$PUTS" sh -c "echo \"\$(curl -sf '$MP/api/v1/search?query=to:%22$MFMAIL%22' | jq -r .messages_count)/\$(curl -sf '$PX/log?target=kc' | grep -cE 'PUT /admin/realms/$REALM/users/$MFID/execute-actions-email')\""
+  holds "$LEFT" "no mail and no new account before nextAttemptAt (${LEFT}s watched)" "0/$MFID2" sh -c "echo \"\$(curl -sf '$MP/api/v1/search?query=to:%22$MFMAIL%22' | jq -r .messages_count)/\$(kubectl -n $NS get accountinvitation $MF -o jsonpath='{.status.keycloakUserId}')\""
 else skip "nextAttemptAt kept and honoured: the restart took too long, ${LEFT}s of the wait are left"; fi
-await 180 "the mail arrives after nextAttemptAt, exactly one" 1 mails "$MFMAIL"
+await 300 "the mail arrives after nextAttemptAt, exactly one" 1 mails "$MFMAIL"
 holds 40 "still exactly one mail" 1 mails "$MFMAIL"
 await 60 "the invitation is MailSent" MailSent phase "$MF"
-expect "$(ij "$MF" '[(.status.failures // 0), (.status.nextAttemptAt // "")] | @tsv')" "$(printf '0\t')" "failures and nextAttemptAt are cleared by the success"
-expect "$(kcusers "$MF")" 1 "still one account (no second one on the retries)"
-ATT=$(px_count kc "PUT /admin/realms/$REALM/users/$MFID/execute-actions-email")
-await 40 "the audit records of the mail attempts equal the real attempts ($ATT, counted at the proxy)" "$ATT" audit_count "$MF" '^user\.actions_email$'
+expect "$(ij "$MF" .status.resendEffect)" Replace "status.resendEffect says that sending again replaces the account"
+expect "$(ij "$MF" '[(.status.failures // 0), (.status.nextAttemptAt // ""), (.status.replacement // ""), (.status.mailAttempt // "")] | @tsv')" "$(printf '0\t\t\t')" "failures, nextAttemptAt and the records of the attempt are cleared by the success"
+expect "$(kcusers "$MF")" 1 "one account"
+[ "$(kcuid "$MF")" != "$MFID2" ] && pass "the mail went to another account than the one whose mail failed" || fail "the same account was mailed again"
+ATT=$(( $(ij "$MF" '.status.automaticReplacements // 0') + 1 ))
+await 40 "the audit records of the mail attempts equal the accounts made ($ATT)" "$ATT" audit_count "$MF" '^user\.actions_email$'
 echo "      info: the audit actions of $MF: $(audit_recs "$MF" | sort | uniq -c | tr '\n' ';')"
 
 # =====================================================================================================================
@@ -1980,24 +2013,43 @@ for p in namespacedmutatingpolicy/identity-lifecycle-account-invitation namespac
 done
 
 # =====================================================================================================================
-step "12. send again through the annotation: each value once, at most one a minute, not after the first sign-in"
+step "12. send again through the annotation: the account is replaced, the link of the replaced account shows the error page; each value once, at most one a minute, not after the first sign-in"
 RS=e2e-resend; RSMAIL=resend@e2e.example.com
 invite "$RS" "$RSMAIL" "[\"$ALLOWED\"]" >/dev/null
 await 150 "$RS reaches MailSent" MailSent phase "$RS"; await 60 "its first mail arrives" 1 mails "$RSMAIL"
 SENT=$(epoch "$(ij "$RS" .status.mailSentAt)"); WAIT=$((SENT + 65 - $(date +%s))); [ "$WAIT" -gt 0 ] && sleep "$WAIT"
+RSID1=$(kcuid "$RS"); RSL1=$(mail_link "$RSMAIL")
+page_open "$RSL1" && pass "control: the first link leads to the password form, left open and not submitted" || fail "the first link does not reach the password form"
+RSJAR=$PAGE_JAR RSACT=$PAGE_ACT
 T0=$(date +%s)
-kubectl -n "$NS" "${ADMIN[@]}" annotate accountinvitation "$RS" access.krateo.io/resend=v1 --overwrite >/dev/null && pass "the resend annotation v1 is set by an administrator" || fail "annotate v1"
+kubectl -n "$NS" "${ADMIN[@]}" annotate accountinvitation "$RS" access.krateo.io/resend=v1 access.krateo.io/resend-confirmed=v1 --overwrite >/dev/null && pass "the resend annotation v1 is set by an administrator" || fail "annotate v1"
+timeline "$RS" 600 "$RSMAIL" 2
 await 120 "v1 sends a second mail" 2 mails "$RSMAIL"; T_POS=$(( $(date +%s) - T0 ))
 expect "$(ij "$RS" .status.lastResend)" v1 "status.lastResend records v1"
-kubectl -n "$NS" "${ADMIN[@]}" annotate accountinvitation "$RS" access.krateo.io/resend=v2 --overwrite >/dev/null && pass "v2 is set within the minute"
-await 200 "v2 is processed (lastResend v2)" v2 sh -c "kubectl -n $NS get accountinvitation $RS -o jsonpath='{.status.lastResend}'"
-sleep 20
+RSID2=$(kcuid "$RS"); [ -n "$RSID2" ] && [ "$RSID2" != ERR ] && [ "$RSID2" != "$RSID1" ] && pass "the second mail is for another account" || fail "the account was not replaced"
+expect "$(kc_state "$RSID1")" gone "the first account is deleted"
+await 60 "in this order: the account disabled, then deleted, then the new one made, and only then its mail" yes replaced_in_order "$RS"
+expect "$(kcusers "$RS")" 1 "one account has the name"
+expect "$(memberships "$RS")/$(ge_ids "$RS")/$(kcgroups "$RSID2")" "1/$RSID2/$ALLOWED" "one membership, for the new account, in effect"
+expect "$(link_form "$RSL1")" noform "the first link does not work any more"
+PAGE_JAR=$RSJAR PAGE_ACT=$RSACT; page_submit "$(pw_for "$RS-left")"
+expect "$(kcpasswords "$RSID2")" 0 "the password form left open from the first link sets nothing"
+RSL2=$(mail_link "$RSMAIL")
+kubectl -n "$NS" "${ADMIN[@]}" annotate accountinvitation "$RS" access.krateo.io/resend=v2 access.krateo.io/resend-confirmed=v2 --overwrite >/dev/null && pass "v2 is set within the minute"
+await 600 "v2 is processed (lastResend v2)" v2 sh -c "kubectl -n $NS get accountinvitation $RS -o jsonpath='{.status.lastResend}'"
+timeline "$RS" 600 "$RSMAIL" 3
+await 240 "v2 sends a third mail" 3 mails "$RSMAIL"
+expect "$(link_form "$RSL2")" noform "the second link does not work any more"
+expect "$(link_form "$RSL1")" noform "nor the first"
 GAPS=$(mail_times "$RSMAIL" | awk 'NR>1 {print $1-p} {p=$1}' | sort -n | head -1)
 [ -n "$GAPS" ] && [ "$GAPS" -ge 58 ] && pass "at most one mail a minute: the shortest gap between this person's mails is ${GAPS}s" || fail "two mails ${GAPS:-?}s apart (mail times unreadable or under a minute)"
-N2=$(mails "$RSMAIL"); case "$N2" in 2|3) pass "after v2 the person holds $N2 mails (the controller may send or defer; never more)";; *) fail "unexpected mail count after v2: $N2";; esac
+N2=$(mails "$RSMAIL"); expect "$N2" 3 "after v2 the person holds three mails"
 holds 70 "no further mail without a new value (each value once)" "$N2" mails "$RSMAIL"
 restart_ctrl && pass "the controller restarted" || fail "controller restart"
 holds 60 "after the restart the same value sends nothing again" "$N2" mails "$RSMAIL"
+RSPW=$(pw_for "$RS")
+set_password_from_mail "$RSMAIL" "$RSPW" && signin "$RS" "$RSPW"; expect "$SIGNIN" ok "the newest link sets the password and the person signs in"
+expect "$(kcpasswords "$(kcuid "$RS")")" 1 "one password"
 expect "$(mails "$ADAMAIL")" 1 "control: the person who signed in holds exactly one mail so far"
 LATE=e2e-late; LMAIL=late@e2e.example.com
 invite "$LATE" "$LMAIL" "[\"$ALLOWED\"]" >/dev/null
@@ -2005,36 +2057,37 @@ await 150 "$LATE reaches MailSent" MailSent phase "$LATE"; LPW=$(pw_for "$LATE")
 await 60 "its mail arrives" 1 mails "$LMAIL"
 set_password_from_mail "$LMAIL" "$LPW" && signin "$LATE" "$LPW"; expect "$SIGNIN" ok "$LATE signs in"
 await 150 "$LATE reaches SignedIn" SignedIn phase "$LATE"
-kubectl -n "$NS" "${ADMIN[@]}" annotate accountinvitation "$LATE" access.krateo.io/resend=v1 --overwrite >/dev/null 2>&1
-HOLD=$((T_POS * 3)); [ "$HOLD" -lt 30 ] && HOLD=30
-holds "$HOLD" "no mail after the first sign-in, though the same annotation sent one before (${HOLD}s, three times the ${T_POS}s it took then)" 1 mails "$LMAIL"
+kubectl -n "$NS" "${ADMIN[@]}" annotate accountinvitation "$LATE" access.krateo.io/resend=v1 access.krateo.io/resend-confirmed=v1 --overwrite >/dev/null 2>&1
+HOLD=$((T_POS + 30))
+holds "$HOLD" "no mail after the first sign-in, though the same annotation sent one before (${HOLD}s, longer than the ${T_POS}s it took then)" 1 mails "$LMAIL"
 expect "$(ij "$LATE" '.status.lastResend // ""')" "" "the resend after the first sign-in is not recorded as processed"
 
 # =====================================================================================================================
-step "13. the controller restarted between steps: one account, one membership per group; one mail (1 or 2 only if killed between Keycloak's acceptance and the status write, never 0)"
+step "13. the controller restarted between steps: one account, one membership per group, never two mails for one account"
 RT=e2e-restart; RTMAIL=restart@e2e.example.com
 smtp_port 1 || die "smtp_port 1"
 invite "$RT" "$RTMAIL" "[\"$ALLOWED\", \"$SUB\"]" >/dev/null
 restart_ctrl && pass "the controller restarted right after the create"
 await 150 "the invitation is Creating/MailFailed" Creating/MailFailed pr "$RT"
-RTID=$(kcuid "$RT"); expect "$(ij "$RT" .status.keycloakUserId)" "$RTID" "the account's id is stored"
 restart_ctrl && pass "the controller restarted again, with the account existing and no mail sent"
 smtp_port 1025 || die "smtp_port 1025"
-await 200 "at least one mail arrives (never 0)" yes sh -c "[ \"\$(curl -sf '$MP/api/v1/search?query=to:%22$RTMAIL%22' | jq -r .messages_count)\" -ge 1 ] && echo yes"
+RTV=0
+for _ in $(seq 1 120); do
+  [ "$(mails "$RTMAIL")" -ge 1 ] 2>/dev/null && break
+  if [ "$(reason "$RT")" = MailOutcomeUnknown ] && [ "$RTV" = 0 ]; then
+    RTV=1; echo "      info: a restart left the outcome of a mail unknown: asked again by the annotation"
+    kubectl -n "$NS" "${ADMIN[@]}" annotate accountinvitation "$RT" access.krateo.io/resend=v1 access.krateo.io/resend-confirmed=v1 --overwrite >/dev/null
+  fi
+  sleep 3
+done
+[ "$(mails "$RTMAIL")" -ge 1 ] 2>/dev/null && pass "a mail arrives (never 0)" || fail "no mail"
 restart_ctrl && pass "the controller restarted a third time, right after the mail"
 sleep 45
-RTN=$(mails "$RTMAIL")
-case "$RTN" in
-  1) pass "exactly one mail";;
-  2) pass "TWO mails: allowed only when killed between Keycloak's acceptance and the status write; reported as such"
-     RTPW=$(pw_for "$RT"); set_password_from_mail "$RTMAIL" "$RTPW" && pass "the newest link works" || fail "the newest link does not work"
-     OLDL=$(curl -sf "$MP/api/v1/search?query=to:%22$RTMAIL%22&limit=2" | jq -r '.messages[1].ID' | xargs -I{} curl -sf "$MP/api/v1/message/{}" | jq -r '.HTML // .Text' | grep -oE "http://$KCH/realms/[^/]+/login-actions/action-token\?[^\"<> ]+" | head -1 | sed 's/&amp;/\&/g')
-     if [ -n "$OLDL" ]; then note_secret "$OLDL"; link_form "$OLDL" >/dev/null; signin "$RT" "$RTPW"; expect "$SIGNIN" ok "the older link was opened: the person still signs in"; else fail "the older mail's link could not be read"; fi;;
-  *) fail "the person holds $RTN mails (want 1, or 2 in the one allowed case)";;
-esac
-expect "$(kcusers "$RT")" 1 "exactly one account"; expect "$(kcuid "$RT")" "$RTID" "and it is the one from before the restarts"
+expect "$(mails "$RTMAIL")" 1 "exactly one mail"
+RTID=$(kcuid "$RT"); expect "$(kcusers "$RT")" 1 "exactly one account"
+expect "$(ij "$RT" .status.keycloakUserId)" "$RTID" "and it is the one the status names"
 expect "$(memberships "$RT")" 2 "exactly one GroupMembership per group (two groups, two memberships)"
-expect "$(ge_ids "$RT")" "$RTID" "and both carry the id of the account from before the restarts (the same id, none without)"
+expect "$(ge_ids "$RT")" "$RTID" "and both carry the id of that account"
 expect "$(kcgroups "$RTID" | tr ',' '\n' | sort | paste -sd, -)" "$(printf '%s\n%s' "$ALLOWED" "$SUB" | sort | paste -sd, -)" "and the account is in both groups"
 
 # =====================================================================================================================
@@ -2272,7 +2325,7 @@ GPH_T0=0
 if [ "$OKC2" = 1 ] || [ "$OKH" = 1 ]; then
   if [ "$OKC2" = 1 ]; then WAIT=$((GPC2SENT + 70 - $(date +%s))); [ "$WAIT" -gt 0 ] && sleep "$WAIT"; fi
   if ctrl_scale 0; then
-    if [ "$OKC2" = 1 ]; then kubectl -n "$NS" "${ADMIN[@]}" annotate accountinvitation "$GPC2" access.krateo.io/resend=v1 --overwrite >/dev/null && pass "control for c: the resend annotation is set while the controller is stopped" || fail "control for c: annotate"; fi
+    if [ "$OKC2" = 1 ]; then kubectl -n "$NS" "${ADMIN[@]}" annotate accountinvitation "$GPC2" access.krateo.io/resend=v1 access.krateo.io/resend-confirmed=v1 --overwrite >/dev/null && pass "control for c: the resend annotation is set while the controller is stopped" || fail "control for c: annotate"; fi
     if [ "$OKH" = 1 ]; then
       signin "$GPHNEW" "$(pw_for "$GPH")"
       if [ "$SIGNIN" = ok ] && [ "$(clientconfig "$GPHNEW")" = signed-in ]; then
@@ -2281,7 +2334,7 @@ if [ "$OKC2" = 1 ] || [ "$OKH" = 1 ]; then
     fi
     ctrl_scale 1; GPH_T0=$(date +%s)
     if [ "$OKC2" = 1 ]; then
-      await 150 "control for c: with the list as it was, the pending resend sends exactly one more mail" 2 mails "$(gpmail "$GPC2")"
+      await 400 "control for c: with the list as it was, the pending resend sends exactly one more mail" 2 mails "$(gpmail "$GPC2")"
       holds 30 "control for c: and no third" 2 mails "$(gpmail "$GPC2")"
     fi
   else fail "the controller would not stop"; fi
@@ -2304,7 +2357,7 @@ ctrl_scale 0 || fail "the controller would not stop"
 # --- while the controller is stopped: the pending resend of c, the sign-in of e
 if [ "$OKC" = 1 ]; then
   WAIT=$((GPCSENT + 70 - $(date +%s))); [ "$WAIT" -gt 0 ] && sleep "$WAIT"
-  kubectl -n "$NS" "${ADMIN[@]}" annotate accountinvitation "$GPC" access.krateo.io/resend=v1 --overwrite >/dev/null && pass "case c: the resend annotation is set while the group is still allowed and the controller is stopped, over a minute after the first mail" || { fail "case c: annotate"; OKC=0; }
+  kubectl -n "$NS" "${ADMIN[@]}" annotate accountinvitation "$GPC" access.krateo.io/resend=v1 access.krateo.io/resend-confirmed=v1 --overwrite >/dev/null && pass "case c: the resend annotation is set while the group is still allowed and the controller is stopped, over a minute after the first mail" || { fail "case c: annotate"; OKC=0; }
 fi
 if [ "$OKE" = 1 ]; then
   signin "$GPE" "$(pw_for "$GPE")"; if [ "$SIGNIN" = ok ] && [ "$(clientconfig "$GPE")" = signed-in ]; then
@@ -2378,12 +2431,11 @@ if gp_make "$GPD" "[\"$SUB\"]" && gp_session "$GPD"; then
   gp_restore
 else fail "case d preparation"; fi
 # --- cases i, j, k, l: the answer to "send the mail" is lost (Keycloak sends it, the controller never hears), and an account deleted by hand.
-# Each narrowing takes effect only at status.nextAttemptAt, which is read from the object, and the wait runs until then plus 60 s.
+# Such an invitation says MailOutcomeUnknown and is looked at on every poll, so a narrowing takes effect when the controller starts.
 GPI=$GPN-i GPJ=$GPN-j GPK=$GPN-k GPL=$GPN-l
 OKI=0 OKJ=0 OKK=0
 GPLOST='{"target":"kc","method":"PUT","path":"/admin/realms/[^/]+/users/[^/]+/execute-actions-email","action":"drop"}'
 gp_mailed() { local c; c=$(mails "$1") && [ "$c" -ge 1 ] 2>/dev/null && echo yes || echo no; }
-gp_nextset() { [ -n "$(ij "$1" '.status.nextAttemptAt // ""')" ] && [ "$(ij "$1" '.status.nextAttemptAt // ""')" != ERR ] && echo yes || echo no; }
 gp_lost_make() { # gp_lost_make <name>...: invitations whose mail request is answered by nobody. Ends with the controller STOPPED, the rule gone, the baselines taken.
   local n id ok=1 f0=$FAILS
   px_rule "$GPLOST" || { fail "the rule that drops the answer to the mail request could not be set"; return 1; }
@@ -2395,7 +2447,7 @@ gp_lost_make() { # gp_lost_make <name>...: invitations whose mail request is ans
     echo "$id" > "$W/gp-$n.id"
     await 90 "$n: Keycloak answered the mail request and the proxy dropped the answer" yes gp_dropped "$id"
     await 60 "$n: the mail arrived all the same" yes gp_mailed "$(gpmail "$n")"
-    await 90 "$n: the controller's status holds nextAttemptAt" yes gp_nextset "$n"
+    await 90 "$n: the controller says it does not know what became of the mail" MailOutcomeUnknown reason "$n"
   done
   ctrl_scale 0 || { fail "the controller would not stop"; px_clear; return 1; }
   px_clear; sleep 3
@@ -2435,9 +2487,6 @@ if [ "$OKI" = 1 ] || [ "$OKJ" = 1 ] || [ "$OKK" = 1 ]; then
   if narrow_held IDENTITY_LIFECYCLE_AI_ALLOWED_GROUPS "$OTHER" --set-json "accountInvitation.allowedGroups=[\"$OTHER\"]"; then
     pass "cases i, j, k: the chart allows only $OTHER and the controller is still stopped"
     ctrl_scale 1 && pass "the controller started with the narrowed list; authn answers"
-    NAMES=""; [ "$OKI" != 1 ] || NAMES="$NAMES $GPI"; [ "$OKJ" != 1 ] || NAMES="$NAMES $GPJ"
-    # shellcheck disable=SC2086
-    [ -z "$NAMES" ] || gp_wait_attempt "cases i and j" $NAMES
     if [ "$OKI" = 1 ]; then
       await 150 "case i: the person's sign-in wins: SignedIn" SignedIn phase "$GPI"
       expect "$(rready "$GPI")/$(reason "$GPI")" "True/Available" "case i: Ready True, Available"
@@ -2476,7 +2525,7 @@ if gp_lost_make "$GPL"; then
     px_rule '{"target":"authn","method":"","path":"^/","action":"down"}'
     expect "$(authn_proxy_code)" down "case l: authn does not answer through the proxy"
     ctrl_scale 1 && pass "case l: the controller started with the narrowed list while authn is silent"
-    gp_wait_attempt "case l" "$GPL"
+    await 120 "case l: the controller asks authn and gets no answer" Creating/False/NameCheckUnavailable/true gp_l_view
     holds 20 "case l: authn silent: still Creating, Ready False, NameCheckUnavailable, the account enabled" "Creating/False/NameCheckUnavailable/true" gp_l_view
     [ -n "$(ij "$GPL" '.status.nextAttemptAt // ""')" ] && pass "case l: status.nextAttemptAt is set (the invitation will be looked at again)" || fail "case l: status.nextAttemptAt is empty"
     gp_unchanged_mails "$GPL" "case l, while authn is silent"
@@ -2795,8 +2844,131 @@ arm_reservation() {
   kubectl -n krateo-system patch "$MAP" identity-lifecycle-controller --type merge -p '{"spec":{"usernameReserve":{"allowed":true}}}' >/dev/null && pass "the mapping allows it again"
   await 400 "the withdrawal of $RY completes by itself" gone inv_state "$RY"
   withdraw "$RZ"; await 400 "$RZ can be deleted" gone inv_state "$RZ"
+  step "R3b. a binding already names the person when the reservation is made: authn answers NameBound, the invitation says so and the account does not stay open"
+  local RB=e2e-resb RBID
+  px_rule '{"target":"authn","method":"POST","path":"/usernames/reserve","action":"pause","ms":25000,"once":true}'
+  invite "$RB" "resb@e2e.example.com" "[\"$ALLOWED\"]" >/dev/null
+  await 120 "the account exists while the reserve call is held up" 1 kcusers "$RB"
+  kubectl -n "$NS" create rolebinding "of-$RB" --clusterrole=view --user="$RB" >/dev/null && pass "a RoleBinding names the user in the meantime"
+  await 200 "the invitation is Failed with UsernameTaken" Failed/UsernameTaken pr "$RB"
+  RBID=$(kcuid "$RB")
+  expect "$(rmsg "$RB" | grep -c 'RoleBinding or ClusterRoleBinding')" 1 "the message says that a binding names it"
+  expect "$(kcget "$RBID" .enabled)/$(mails resb@e2e.example.com)/$(reserved_state "$RB")" "false/0/none" "the account is disabled, no mail, no reservation"
+  step "R4. send again with names reserved: the old account is deleted, the name released and reserved for the new account, which signs in"
+  local R4=e2e-rsend R4MAIL=rsend@e2e.example.com ID1 CL1 AT1 T0
+  again_invite "$R4" "$R4MAIL"
+  ask_again accountinvitation "$R4" v1; T0=$(date +%s)
+  timeline "$R4" 600 "$R4MAIL" 2
+  await 600 "the second mail arrives" 2 mails "$R4MAIL"; echo "      info: the second mail came $(( $(date +%s) - T0 ))s after it was asked for"
+  await 150 "$R4 is MailSent again" MailSent phase "$R4"
+  replaced_and_reserved "$R4" "$ID1" "$CL1"
+  [ "$(ij "$R4" .status.usernameReservedAt)" != "$AT1" ] && pass "status.usernameReservedAt is that of the new account's reservation" || fail "usernameReservedAt did not move"
+  set_password_from_mail "$R4MAIL" "$(pw_for "$R4")" && signin "$R4" "$(pw_for "$R4")"; expect "$SIGNIN" ok "the person signs in with the new account"
+  await 150 "$R4 reaches SignedIn" SignedIn phase "$R4"
+  expect "$(reserved_state "$R4")" signed-in "the reservation became a sign-in"
+  step "R5. the controller stopped after the name was released and before the account was deleted: one account, one reservation"
+  local R5=e2e-rstopa R5MAIL=rstopa@e2e.example.com RELEASES
+  again_invite "$R5" "$R5MAIL"; RELEASES=$(px_count authn 'POST /usernames/release')
+  px_rule '{"target":"kc","method":"DELETE","path":"/admin/realms/[^/]+/users/[^/]+$","action":"down"}'
+  ask_again accountinvitation "$R5" v1
+  await 400 "the name is released and the account not yet deleted" yes sh -c "[ \"\$(curl -sf '$PX/log?target=authn' | grep -c 'POST /usernames/release')\" -gt $RELEASES ] && echo yes"
+  restart_ctrl && pass "the controller restarted between the release and the delete" || fail "controller restart"
+  expect "$(kcget "$ID1" .enabled)/$(reserved_state "$R5")" "false/none" "the account is disabled, still there, and holds no name"
+  px_clear
+  await 600 "the second mail arrives" 2 mails "$R5MAIL"; await 150 "$R5 is MailSent again" MailSent phase "$R5"
+  replaced_and_reserved "$R5" "$ID1" "$CL1"; holds 40 "and no third mail" 2 mails "$R5MAIL"
+  step "R6. the controller stopped after the delete and before the new reservation: one account, one reservation"
+  local R6=e2e-rstopb R6MAIL=rstopb@e2e.example.com
+  again_invite "$R6" "$R6MAIL"
+  px_rule '{"target":"authn","method":"POST","path":"/usernames/reserve$","action":"down"}'
+  ask_again accountinvitation "$R6" v1
+  await 600 "the old account is deleted" gone kc_state "$ID1"
+  await 200 "the new account exists" 1 kcusers "$R6"
+  restart_ctrl && pass "the controller restarted between the delete and the new reservation" || fail "controller restart"
+  expect "$(reserved_state "$R6")/$(mails "$R6MAIL")" "none/1" "no reservation yet and no second mail"
+  px_clear
+  await 600 "the second mail arrives" 2 mails "$R6MAIL"; await 150 "$R6 is MailSent again" MailSent phase "$R6"
+  replaced_and_reserved "$R6" "$ID1" "$CL1"; holds 40 "and no third mail" 2 mails "$R6MAIL"
+  step "R7. the person signs in while the account is being replaced: nothing is deleted, the account is disabled, the name stays theirs"
+  local R7=e2e-rsigned R7MAIL=rsigned@e2e.example.com
+  again_invite "$R7" "$R7MAIL"
+  px_rule '{"target":"kc","method":"PUT","path":"/admin/realms/[^/]+/users/[^/]+$","action":"down"}'
+  ask_again accountinvitation "$R7" v1
+  await 300 "the replacement is recorded" yes sh -c "[ -n \"\$(kubectl -n $NS get accountinvitation $R7 -o jsonpath='{.status.replacement.startedAt}')\" ] && echo yes"
+  set_password_from_mail "$R7MAIL" "$(pw_for "$R7")" && signin "$R7" "$(pw_for "$R7")"; expect "$SIGNIN" ok "the person signs in before the account is disabled"
+  px_clear
+  await 600 "the replacement ends: SignedInDuringReplacement" SignedInDuringReplacement reason "$R7"
+  expect "$(phase "$R7")/$(ij "$R7" .status.accountDisabled)" "SignedIn/true" "the invitation says SignedIn and that the account is disabled"
+  expect "$(kcget "$ID1" .enabled)/$(kcusers "$R7")/$(mails "$R7MAIL")" "false/1/1" "the same account, disabled, and no other mail"
+  expect "$(reserved_state "$R7")" signed-in "authn still holds the name for them"
+  step "R8. an access request in the same mode: the account is replaced, though a request never reserves"
+  local R8=e2e-rar R8MAIL=e2e-rar@e2e.example.com
+  ar_to_mail "$R8"
+  ID1=$(kcuid "$R8"); sleep 65; ask_again accessrequest "$R8" v1; T0=$(date +%s)
+  timeline "$R8" 600 "$R8MAIL" 2 accessrequest; echo "      info: the second mail of the request came $(( $(date +%s) - T0 ))s after it was asked for"
+  await 600 "the second mail arrives" 2 mails "$R8MAIL"
+  await 150 "the request is EmailQueued again" EmailQueued ar_phase "$R8"
+  [ -n "$(kcuid "$R8")" ] && [ "$(kcuid "$R8")" != "$ID1" ] && pass "the second mail is for another account" || fail "the account was not replaced"
+  expect "$(kc_state "$ID1")/$(kcusers "$R8")" "gone/1" "the first account is deleted, one account has the name"
+  expect "$(reserved_state "$R8")" none "no reservation was made"
+  step "R9. reservation switched on with an invitation open that has none: asking again works"
+  local R9=e2e-rswitch R9MAIL=rswitch@e2e.example.com
+  RESERVE="" gen_il_values > "$W/il-values-noreserve.yaml"
+  helm upgrade il "$W/identity-lifecycle" -n krateo-system -f "$W/il-values-noreserve.yaml" --wait --timeout 5m > "$W/log" 2>&1 && pass "reservation switched off" || fail "helm upgrade, off"
+  invite "$R9" "$R9MAIL" "[\"$ALLOWED\"]" >/dev/null; await 300 "$R9 reaches MailSent" MailSent phase "$R9"; await 60 "its mail arrives" 1 mails "$R9MAIL"
+  ID1=$(kcuid "$R9"); expect "$(reserved_state "$R9")" none "control: no reservation"
+  helm upgrade il "$W/identity-lifecycle" -n krateo-system -f "$W/il-values.yaml" --wait --timeout 5m > "$W/log" 2>&1 && pass "reservation switched on" || fail "helm upgrade, on"
+  sleep 65; ask_again accountinvitation "$R9" v1
+  await 600 "the second mail arrives" 2 mails "$R9MAIL"; await 150 "$R9 is MailSent again" MailSent phase "$R9"
+  expect "$(kc_state "$ID1")" gone "the first account is deleted"
+  expect "$(reserved_state "$R9")" reserved "the new account's name is reserved"
+  set_password_from_mail "$R9MAIL" "$(pw_for "$R9")" && signin "$R9" "$(pw_for "$R9")"; expect "$SIGNIN" ok "the person signs in"
+  await 150 "$R9 reaches SignedIn" SignedIn phase "$R9"
+  step "R10. the name is granted to somebody after the account exists: nothing is deleted; with the grant gone, the account enabled and asked again, a new account with a reservation"
+  local RN=e2e-rbound RNMAIL=rbound@e2e.example.com
+  again_invite "$RN" "$RNMAIL"
+  kubectl -n "$NS" create rolebinding "of-$RN" --clusterrole=view --user="$RN" >/dev/null && pass "a RoleBinding names the user now"
+  ask_again accountinvitation "$RN" v1
+  await 600 "the replacement stops: NotReplaced" NotReplaced reason "$RN"
+  expect "$(ij "$RN" .status.notReplacedCause)/$(ij "$RN" .status.accountDisabled)/$(ij "$RN" '.status.usernameReservedAt // ""')" "NameUnavailable/true/" "cause NameUnavailable, the account said disabled, no reservation time"
+  expect "$(rmsg "$RN" | grep -c 'RoleBinding or ClusterRoleBinding')" 1 "the message says what holds the name"
+  expect "$(kcuid "$RN")/$(kcget "$ID1" .enabled)/$(reserved_state "$RN")/$(mails "$RNMAIL")" "$ID1/false/none/1" "the same account, disabled, without a reservation, and no other mail"
+  kubectl -n "$NS" delete rolebinding "of-$RN" >/dev/null && pass "the binding is removed"
+  kcenable "$ID1" true && pass "the account is enabled"
+  await 200 "status.accountDisabled goes once the account is seen enabled" "" ij "$RN" '.status.accountDisabled // ""'
+  holds 60 "enabling alone makes no reservation and sends nothing; the message stays" "none/1/NameUnavailable" sh -c "o=\$(kubectl -n $NS get accountinvitation $RN -o jsonpath='{.status.notReplacedCause}'); echo \"\$(kubectl -n krateo-system get secret $RN-clientconfig >/dev/null 2>&1 && echo some || echo none)/\$(curl -sf '$MP/api/v1/search?query=to:%22$RNMAIL%22' | jq -r .messages_count)/\$o\""
+  sleep 65; ask_again accountinvitation "$RN" v2
+  await 600 "the second mail arrives" 2 mails "$RNMAIL"; await 150 "$RN is MailSent again" MailSent phase "$RN"
+  replaced_and_reserved "$RN" "$ID1" "$CL1"
+  set_password_from_mail "$RNMAIL" "$(pw_for "$RN")" && signin "$RN" "$(pw_for "$RN")"; expect "$SIGNIN" ok "the person signs in"
   collect statuses; leak_search
 }
+# ask_again <kind> <name> <value>: the two annotations, as an administrator.
+ask_again() { kubectl -n "$NS" "${ADMIN[@]}" annotate "$1" "$2" "access.krateo.io/resend=$3" "access.krateo.io/resend-confirmed=$3" --overwrite >/dev/null && pass "asked again ($3), confirmed" || fail "annotate $3"; }
+# rclaim <name>: a digest of the claim authn holds the name for (the claim itself is never printed).
+rclaim() { kubectl -n krateo-system get secret "$1-clientconfig" -o jsonpath='{.metadata.annotations.authn\.krateo\.io/claim}' 2>/dev/null | openssl dgst -sha256 | awk '{print $NF}'; }
+# again_invite <name> <mail>: an invitation whose mail arrived over a minute ago; sets ID1, CL1 and AT1 of arm_reservation.
+again_invite() {
+  invite "$1" "$2" "[\"$ALLOWED\"]" >/dev/null; await 300 "$1 reaches MailSent" MailSent phase "$1"; await 60 "its mail arrives" 1 mails "$2"
+  ID1=$(kcuid "$1"); CL1=$(rclaim "$1"); AT1=$(ij "$1" .status.usernameReservedAt)
+  expect "$(reserved_state "$1")" reserved "control: the name is reserved"; sleep 65
+}
+# replaced_and_reserved <name> <old id> <old claim digest>
+replaced_and_reserved() {
+  local id; id=$(kcuid "$1")
+  [ -n "$id" ] && [ "$id" != ERR ] && [ "$id" != "$2" ] && pass "the second mail is for another account" || fail "the account was not replaced"
+  expect "$(kc_state "$2")/$(kcusers "$1")" "gone/1" "the first account is deleted, one account has the name"
+  expect "$(reserved_state "$1")" reserved "the name is reserved"
+  [ "$(rclaim "$1")" != "$3" ] && pass "and for another identity than before" || fail "the reservation is the old account's"
+  [ "$(claim_subject "$1")" = "$id" ] && pass "the reservation is for the new account's id" || fail "the claim is not the new account's"
+  expect "$(kubectl -n krateo-system get secrets -o json | jq --arg u "$1" '[.items[] | select(.metadata.annotations["authn.krateo.io/username"] == $u)] | length')" 1 "exactly one Secret holds the name"
+  if authn_people; then
+    expect "$(kubectl -n people get people.person.authn.krateo.io -o json | jq --arg u "$1" '[.items[] | select(.spec.username == $u)] | length')" 1 "exactly one Person object for the name"
+  else echo "      info: authn $AUTHN_VERSION writes no Person objects"; fi
+}
+# claim_subject <name>: the subject of the claim authn holds the name for (compared, never printed).
+claim_subject() { kubectl -n krateo-system get secret "$1-clientconfig" -o json 2>/dev/null | jq -r '.metadata.annotations["authn.krateo.io/claim"] | fromjson | .[2]' 2>/dev/null; }
+
 
 # browse_lines <app|noapp> [log]: one check for each line the browser stage must have printed (the person with a code app, or the person without one). A
 # missing line is a FAIL that says what the browser did print under that name. Never a code, a key, a password or a token: of a token only the acr is printed.
@@ -3462,14 +3634,7 @@ PYEOF
   expect "$(ge_calc "$GEI" "{\"items\":[$(gem zz id-a)]}")" "0 0" "a membership of no invitation is not looked at (and zero looked at is not a pass: ge_check fails on it)"
   expect "$(ge_calc '{"items":[{"metadata":{"name":"a"},"status":{}}]}' "{\"items\":[$(gem a x)]}")" "1 1" "control: an invitation without a stored id cannot match any membership"
   expect "$(ALLOWED=/tenants uid_mismatch_text e2e-x)" 'the account found for the username "e2e-x" is not the one this invitation is for; the person was not added to group /tenants and no mail is sent. Withdraw the invitation, or restore the person'"'"'s own account' "the mismatch message is the contract's, character for character"
-  # gp_wait_attempt and gp_dropped (cases i to l) against stand-ins: the wait is until nextAttemptAt plus 60 s, an empty one is a failure, never a skip
-  ( date() { echo 1700000000; }; sleep() { echo "SLEPT $1"; }; fail() { echo "FAILED"; }; ij() { echo "$GPNEXT"; }
-    tstamp() { python3 -I -c 'import datetime,sys; print(datetime.datetime.fromtimestamp(int(sys.argv[1]), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))' "$1"; }
-    GPNEXT=$(tstamp 1700000100); echo "future:$(gp_wait_attempt t n | grep -a -E 'SLEPT|FAILED' | tr '\n' ' ')"
-    GPNEXT=$(tstamp 1699999000); echo "past:$(gp_wait_attempt t n | grep -a -E 'SLEPT|FAILED' | tr '\n' ' ')"
-    GPNEXT=""; echo "empty:$(gp_wait_attempt t n | grep -a -E 'SLEPT|FAILED' | tr '\n' ' ')"
-    GPNEXT=$(tstamp 1700005000); echo "far:$(gp_wait_attempt t n | grep -a -E 'SLEPT|FAILED' | tr '\n' ' ')" ) > "$d/wait.out"
-  expect "$(tr '\n' '|' < "$d/wait.out")" "future:SLEPT 160 |past:|empty:FAILED |far:FAILED SLEPT 1200 |" "gp_wait_attempt sleeps until nextAttemptAt plus 60 s, not at all when it is past, fails on an empty one and cuts a far one to 20 minutes"
+  # gp_dropped (cases i to l) against stand-ins
   ( REALM=r; PX=http://px; px_status() { printf '%s\n' "1 kc PUT /admin/realms/r/users/AAA/execute-actions-email?lifespan=1 204 dropped" "2 kc PUT /admin/realms/r/users/BBB/execute-actions-email?lifespan=1 204" "3 kc PUT /admin/realms/r/users/CCC dropped"; }
     echo "$(gp_dropped AAA) $(gp_dropped BBB) $(gp_dropped CCC) $(gp_dropped DDD)"; px_status() { return 22; }; gp_dropped AAA ) > "$d/dropped.out" 2>&1
   expect "$(tr '\n' ' ' < "$d/dropped.out")" "yes no no no ERR " "gp_dropped sees the dropped answer of the account's mail request only (an answered one, another request and another account are 'no'; an unreadable status is ERR, never 'no')"
