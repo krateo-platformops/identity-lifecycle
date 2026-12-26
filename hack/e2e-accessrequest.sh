@@ -1558,7 +1558,11 @@ waitFor 60 sh -c "[ \"\$(kubectl -n $NS get accessrequestsubmission $SCD -o json
   && pass "the confirmation email failed while the sink is down: ConfirmationEmail False" || fail "confirmation: $(kubectl -n $NS get accessrequestsubmission $SCD -o jsonpath='{.status}')"
 waitFor 90 sh -c "[ \"\$(kubectl -n $NS get accessrequest $RMF -o jsonpath='{.status.conditions[?(@.type==\"Ready\")].reason}')\" = EmailFailed ]" \
   && pass "Ready EmailFailed" || fail "Ready: $(ar "$RMF" '{.status.conditions}')"
-expect "$(ar "$RMF" '{.status.conditions[?(@.type=="Ready")].message}' | grep -o 'HTTP 500')" "HTTP 500" "the condition names HTTP 500"
+# The event keeps the status code. The condition is written again by the next pass, in other words, so only what both say is asked of it.
+case "$(ar "$RMF" '{.status.conditions[?(@.type=="Ready")].message}')" in
+  *"; the account is replaced by a new one, which gets the email") pass "the condition says what happens next";; *) fail "the condition: $(ar "$RMF" '{.status.conditions}')";; esac
+waitFor 30 sh -c "kubectl -n $NS get events --field-selector involvedObject.name=$RMF,reason=SetPasswordEmailFailed,type=Warning -o jsonpath='{range .items[*]}{.message}{\"\\n\"}{end}' | grep -q 'HTTP 500'" \
+  && pass "the Warning event SetPasswordEmailFailed names HTTP 500" || fail "no event with HTTP 500: $(kubectl -n $NS get events --field-selector "involvedObject.name=$RMF" 2>&1 | tail -5)"
 expect "$(ar "$RMF" '{.status.phase}')/$(ar "$RMF" '{.status.emailQueuedAt}')" "UserCreated/" "phase UserCreated, no emailQueuedAt"
 METRIC=$(curl -sf http://localhost:18081/metrics | grep '^krateo_accessrequest_email_failures_total' || true)
 echo "      $METRIC"
