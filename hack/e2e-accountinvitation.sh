@@ -190,7 +190,7 @@ no "no groups any more" 'an invitation is immutable' as alice patch accountinvit
 ok "an administrator asks for the mail again" as alice annotate accountinvitation ada access.krateo.io/resend=1
 ok "and once more" as alice annotate --overwrite accountinvitation ada access.krateo.io/resend=2
 no "somebody else asks for the mail" 'resend is set by' as mallory annotate --overwrite accountinvitation ada access.krateo.io/resend=3
-no "somebody else sets both at once" 'resend-confirmed is set by' as mallory annotate --overwrite accountinvitation ada access.krateo.io/resend=3 access.krateo.io/resend-confirmed=3
+no "somebody else sets both at once" 'access.krateo.io/resend is set by' as mallory annotate --overwrite accountinvitation ada access.krateo.io/resend=3 access.krateo.io/resend-confirmed=3
 ok "an administrator confirms the replacement" as alice annotate accountinvitation ada access.krateo.io/resend-confirmed=2
 no "somebody else confirms it" 'resend-confirmed is set by' as mallory annotate --overwrite accountinvitation ada access.krateo.io/resend-confirmed=3
 no "an administrator changes the stamp" 'invited-by never changes' as alice annotate --overwrite accountinvitation ada access.krateo.io/invited-by=bob
