@@ -75,8 +75,8 @@ spec:
 #   - only the deciders create, never a ServiceAccount;
 #   - every group is an allowed one or below it, and none is protected;
 #   - the stamp never changes;
-#   - everybody except the controller may change only access.krateo.io/resend, and only a decider
-#     that. Removing the controller's finalizer would skip the withdrawal and leave the account
+#   - everybody except the controller may change only access.krateo.io/resend and
+#     access.krateo.io/resend-confirmed, and only a decider those. Removing the controller's finalizer would skip the withdrawal and leave the account
 #     enabled, so nobody else can.
 # DELETE is not matched: RBAC says who deletes, and the namespace controller and the garbage
 # collector (ServiceAccounts) must be able to, or a namespace with an invitation never goes.
@@ -129,6 +129,10 @@ spec:
       expression: "'access.krateo.io/resend' in variables.ann ? string(variables.ann['access.krateo.io/resend']) : ''"
     - name: oldResend
       expression: "'access.krateo.io/resend' in variables.oldAnn ? string(variables.oldAnn['access.krateo.io/resend']) : ''"
+    - name: confirmed
+      expression: "'access.krateo.io/resend-confirmed' in variables.ann ? string(variables.ann['access.krateo.io/resend-confirmed']) : ''"
+    - name: oldConfirmed
+      expression: "'access.krateo.io/resend-confirmed' in variables.oldAnn ? string(variables.oldAnn['access.krateo.io/resend-confirmed']) : ''"
     - name: finalizers
       expression: "has(object.metadata.finalizers) ? object.metadata.finalizers : []"
     - name: oldFinalizers
@@ -142,7 +146,7 @@ spec:
       message: "an invitation carries the stamp of the person who creates it (access.krateo.io/invited-by)"
     - expression: >-
         request.operation != 'CREATE' ||
-        (size(variables.finalizers) == 0 && !has(object.metadata.ownerReferences) && variables.resend == '')
+        (size(variables.finalizers) == 0 && !has(object.metadata.ownerReferences) && variables.resend == '' && variables.confirmed == '')
       message: "an invitation is created without finalizers, ownerReferences and access.krateo.io/resend"
     - expression: >-
         variables.groups.all(g, variables.allowedGroups.exists(a,
@@ -161,6 +165,10 @@ spec:
         request.operation != 'UPDATE' || variables.resend == variables.oldResend ||
         (variables.isDecider && size(variables.resend) <= 64)
       message: "access.krateo.io/resend is set by a member of the decider groups or a listed decider, to at most 64 characters"
+    - expression: >-
+        request.operation != 'UPDATE' || variables.confirmed == variables.oldConfirmed ||
+        (variables.isDecider && size(variables.confirmed) <= 64)
+      message: "access.krateo.io/resend-confirmed is set by a member of the decider groups or a listed decider, to at most 64 characters"
     # The API server's own finalizers are the exception: the garbage collector removes them when a
     # foreground deletion is done.
     - expression: >-
@@ -170,12 +178,12 @@ spec:
       message: "only the identity-lifecycle controller changes the finalizers of an invitation"
     - expression: >-
         request.operation != 'UPDATE' || variables.isController ||
-        (variables.ann.all(k, k == 'access.krateo.io/resend' ||
+        (variables.ann.all(k, k in ['access.krateo.io/resend', 'access.krateo.io/resend-confirmed'] ||
            (k in variables.oldAnn && variables.ann[k] == variables.oldAnn[k])) &&
-         variables.oldAnn.all(k, k == 'access.krateo.io/resend' || k in variables.ann) &&
+         variables.oldAnn.all(k, k in ['access.krateo.io/resend', 'access.krateo.io/resend-confirmed'] || k in variables.ann) &&
          (has(object.metadata.labels) ? object.metadata.labels : {}) == (has(oldObject.metadata.labels) ? oldObject.metadata.labels : {}) &&
          !has(object.metadata.ownerReferences))
-      message: "the annotation access.krateo.io/resend is the only thing that may be changed on an invitation"
+      message: "the only thing that may be changed on an invitation is the annotation access.krateo.io/resend, with access.krateo.io/resend-confirmed"
 ---
 # One open invitation per address. The API server cannot guarantee this the way it does for the
 # username (which is the object's name): two creates at the same moment can both pass, so the
@@ -228,7 +236,7 @@ data:
 {{- if or $ar.deciders.groups $ar.deciders.users }}
 ---
 # The right to invite, for the same people the policy above admits, so the two cannot drift. patch
-# is for access.krateo.io/resend. No status: only the controller writes it.
+# is for access.krateo.io/resend and resend-confirmed. No status: only the controller writes it.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:

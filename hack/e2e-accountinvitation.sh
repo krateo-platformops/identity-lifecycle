@@ -163,6 +163,7 @@ grep -q 'ada@' <<<"$(invite alice gus ada@example.com 2>&1)" && fail "the refusa
 no "the same group twice" 'Duplicate value' invite alice gus "" '["/team-a", "/team-a"]'
 no "created with a finalizer" 'created without finalizers' invite alice gus "" "" '"finalizers": ["example.com/x"]'
 no "created with a resend" 'created without finalizers' invite alice gus "" "" '"annotations": {"access.krateo.io/resend": "1"}'
+no "created with a confirmation" 'created without finalizers' invite alice gus "" "" '"annotations": {"access.krateo.io/resend-confirmed": "1"}'
 for i in 1 2 3 4 5 6; do invite alice race "race$i@example.com" >"$W/race$i" 2>&1 & done; wait
 n=$(cat "$W"/race? | grep -c ' created$'); [ "$n" = 1 ] && pass "six creates of one username at the same moment: one wins" || fail "six creates at once: $n won"
 
@@ -189,6 +190,9 @@ no "no groups any more" 'an invitation is immutable' as alice patch accountinvit
 ok "an administrator asks for the mail again" as alice annotate accountinvitation ada access.krateo.io/resend=1
 ok "and once more" as alice annotate --overwrite accountinvitation ada access.krateo.io/resend=2
 no "somebody else asks for the mail" 'resend is set by' as mallory annotate --overwrite accountinvitation ada access.krateo.io/resend=3
+no "somebody else sets both at once" 'access.krateo.io/resend is set by' as mallory annotate --overwrite accountinvitation ada access.krateo.io/resend=3 access.krateo.io/resend-confirmed=3
+ok "an administrator confirms the replacement" as alice annotate accountinvitation ada access.krateo.io/resend-confirmed=2
+no "somebody else confirms it" 'resend-confirmed is set by' as mallory annotate --overwrite accountinvitation ada access.krateo.io/resend-confirmed=3
 no "an administrator changes the stamp" 'invited-by never changes' as alice annotate --overwrite accountinvitation ada access.krateo.io/invited-by=bob
 no "an administrator removes the stamp" 'invited-by never changes' as alice annotate accountinvitation ada access.krateo.io/invited-by-
 no "the controller changes the stamp" 'invited-by never changes' as controller annotate --overwrite accountinvitation ada access.krateo.io/invited-by=bob

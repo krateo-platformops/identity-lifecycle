@@ -400,7 +400,7 @@ func Sample(t testing.TB, label string, rec sdklog.Record) {
 		}
 		b.WriteString("\n\n")
 	}
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600) // #nosec G304 G703 -- test helper: path is a file that whoever runs the tests names in an environment variable; no input from outside the test run
 	if err != nil {
 		t.Fatal(err)
 	}

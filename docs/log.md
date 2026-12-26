@@ -1,5 +1,9 @@
 # Log
 
+## 0.30.1
+
+- Invitations and access requests: an account gets one set-password email. When it is asked for again (`access.krateo.io/resend`, confirmed by `access.krateo.io/resend-confirmed` with the same value), the account that nobody has signed in to is replaced by a new one, and the new email belongs to the new account. After a server error from the identity provider the account is replaced by itself, at most 5 times per object; a refused email (4xx) is tried again on the same account; when it is not known whether an email went out, the controller waits for the resend annotation. New optional status fields `mailAttempt`, `replacement`, `automaticReplacements`, `resendEffect`, `notReplacedCause` and `accountDisabled` (no values key, no new right; the CRDs chart must be upgraded before the controller). Nothing is replaced unless authn shows that the person has not signed in and that a new account could have the name. An invitation that was at its first email during the upgrade, with `status.failures` above 0, is treated as one whose email may have gone out. Before going back to 0.30.0, let replacements finish (no object with `status.replacement`): the older controller does not finish one. Go back with the release first, then the CRDs chart. See the README, "One account, one email".
+
 ## 0.30.0
 
 - AccessRequest: a request nobody decides can expire (`accessRequest.retention.undecidedAfter`, new, default `""` = off, at least 1m). `status.undecidedExpiresAt` shows the date, never earlier than 24 hours after it was first shown. A decision wins until the expiry is locked (`status.expiry`); from then on a change of `spec.decision` is refused. The record `accessrequest.expire` is accepted by the audit trail first, then the CRM copy is cleaned up as after a rejection, and the request is deleted. No mail is sent. README: "Retention of decided requests".

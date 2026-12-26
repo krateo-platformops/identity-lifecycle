@@ -9,6 +9,7 @@ import (
 const (
 	invitedBy  = "access.krateo.io/invited-by"
 	resend     = "access.krateo.io/resend"
+	confirmed  = "access.krateo.io/resend-confirmed"
 	controller = "system:serviceaccount:krateo-system:identity-lifecycle-controller"
 )
 
@@ -124,6 +125,14 @@ func TestAccountInvitationAdmission(t *testing.T) {
 		{"an administrator removes the resend", update, inv(), inv(ann(resend, "1")), nil},
 		{"somebody else asks for the mail again", other, inv(ann(resend, "2")), inv(), []string{resendMsg}},
 		{"a ServiceAccount asks for the mail again", request("UPDATE", "system:serviceaccount:ns:sa", "admins"), inv(ann(resend, "2")), inv(), []string{resendMsg}},
+		{"an administrator confirms", update, inv(ann(resend, "2"), ann(confirmed, "2")), inv(ann(resend, "1")), nil},
+		{"somebody else confirms", other, inv(ann(confirmed, "2")), inv(), []string{"resend-confirmed is set by"}},
+		{"a ServiceAccount confirms", request("UPDATE", "system:serviceaccount:ns:sa", "admins"), inv(ann(confirmed, "2")), inv(), []string{"resend-confirmed is set by"}},
+		{"somebody else sets both at once", other, inv(ann(resend, "2"), ann(confirmed, "2")), inv(), []string{resendMsg, "resend-confirmed is set by"}},
+		{"an update that changes nothing", update, inv(ann(resend, "1"), ann(confirmed, "1")), inv(ann(resend, "1"), ann(confirmed, "1")), nil},
+		{"the controller adds its finalizer to a confirmed invitation", ctrl, inv(ann(confirmed, "1"), finalizers(own)), inv(ann(confirmed, "1")), nil},
+		{"a confirmation of 65 characters", update, inv(ann(confirmed, strings.Repeat("x", 65))), inv(), []string{"resend-confirmed is set by"}},
+		{"created with a confirmation", create, inv(ann(confirmed, "1")), nil, []string{clean}},
 		{"a resend value of 65 characters", update, inv(ann(resend, strings.Repeat("x", 65))), inv(), []string{resendMsg}},
 		{"an administrator changes the stamp", update, inv(ann(invitedBy, "bob")), inv(), []string{fixed, onlyMsg}},
 		{"an administrator removes the stamp", update, inv(ann(invitedBy, "")), inv(), []string{fixed, onlyMsg}},

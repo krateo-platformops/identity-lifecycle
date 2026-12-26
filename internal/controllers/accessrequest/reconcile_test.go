@@ -283,7 +283,7 @@ func TestEmailFailureRetriesWithoutRecreatingTheUser(t *testing.T) {
 	h := newHarness(t, nil, nil, withoutCRM)
 	h.reconcile()
 	h.decide(accessrequestv1alpha1.DecisionApproved, true)
-	h.fk.Force(idptest.CallActions, http.StatusInternalServerError) // e.g. SMTP down
+	h.fk.Force(idptest.CallActions, http.StatusForbidden) // refused: the same account may be mailed again
 
 	if _, err := h.reconcileErr(); err == nil {
 		t.Fatal("a failed email must fail the reconcile (retried with backoff)")
@@ -501,39 +501,6 @@ func TestOurPersistedUserIsNotAConflict(t *testing.T) {
 	}
 }
 
-func TestResend(t *testing.T) {
-	h := newHarness(t, nil, nil, withoutCRM)
-	h.reconcile()
-	h.annotate(accessrequestv1alpha1.AnnotationResend, "t0") // asked before the first email: answered by it
-	h.decide(accessrequestv1alpha1.DecisionApproved, true)
-	h.reconcile()
-	h.reconcile()
-	if got := h.fk.Calls(idptest.CallActions); got != 1 {
-		t.Fatalf("a resend asked before the first email is answered by it: want 1 email, got %d", got)
-	}
-	first := h.get().Status.EmailQueuedAt
-
-	h.advance(time.Hour)
-	h.annotate(accessrequestv1alpha1.AnnotationResend, "t1")
-	h.reconcile()
-	cr := h.get()
-	if got := h.fk.Calls(idptest.CallActions); got != 2 {
-		t.Fatalf("want the resend, got %d emails", got)
-	}
-	if cr.Status.LastResend != "t1" || !cr.Status.EmailQueuedAt.After(first.Time) {
-		t.Fatalf("want lastResend t1 and a newer emailQueuedAt, got %q %v", cr.Status.LastResend, cr.Status.EmailQueuedAt)
-	}
-	for i := 0; i < 2; i++ {
-		h.reconcile()
-	}
-	if got := h.fk.Calls(idptest.CallActions); got != 2 {
-		t.Fatalf("a resend value is processed once, got %d emails", got)
-	}
-	if h.fk.Calls(idptest.CallCreateUser) != 1 {
-		t.Fatal("a resend never recreates the user")
-	}
-}
-
 func TestReject(t *testing.T) {
 	h := newHarness(t, nil, nil)
 	h.reconcile()
@@ -740,7 +707,7 @@ func TestStaleStampIsNeverActedOn(t *testing.T) {
 
 	// Approved again over the rejection's stamp: refused, nothing written.
 	h.redecide(accessrequestv1alpha1.DecisionApproved)
-	h.annotate(accessrequestv1alpha1.AnnotationResend, "after-replay")
+	h.resend("after-replay")
 	h.reconcile()
 	cr = h.get()
 	if c := cr.GetCondition(commonv1.TypeReady); c.Reason != accessrequestv1alpha1.ReasonDecisionStampStale {
@@ -771,7 +738,7 @@ func TestKeycloakUserMismatchTakesNoAction(t *testing.T) {
 		id := h.get().Status.KeycloakUserID
 		h.fk.RemoveUser("ada")
 		other := h.fk.AddUser("ada") // recreated: the OIDC sub moved
-		h.annotate(accessrequestv1alpha1.AnnotationResend, "t1")
+		h.resend("t1")
 		writes := h.keycloakWrites()
 		h.reconcile()
 		cr := h.get()
@@ -945,46 +912,24 @@ func TestEmailAnswered500IsTheOnlyFailureSignal(t *testing.T) {
 	h.reconcile()
 	h.decide(accessrequestv1alpha1.DecisionApproved, true)
 	h.fk.Force(idptest.CallActions, http.StatusInternalServerError) // "Failed to send execute actions email"
-	for i := 0; i < 2; i++ {
-		if _, err := h.reconcileErr(); err == nil {
-			t.Fatal("a 500 must fail the reconcile (retried with backoff)")
-		}
+	if _, err := h.reconcileErr(); err == nil {
+		t.Fatal("a 500 must fail the reconcile")
 	}
+	h.reconcile() // nothing more before its time
 	cr := h.get()
 	c := cr.GetCondition(commonv1.TypeReady)
-	if c.Reason != accessrequestv1alpha1.ReasonEmailFailed || !strings.Contains(c.Message, "HTTP 500") {
-		t.Fatalf("want Ready EmailFailed naming HTTP 500, got %s %q", c.Reason, c.Message)
+	if c.Reason != accessrequestv1alpha1.ReasonEmailFailed || !strings.Contains(c.Message, "replaced by a new one") {
+		t.Fatalf("want Ready EmailFailed saying what follows, got %s %q", c.Reason, c.Message)
 	}
 	if cr.Status.Phase != accessrequestv1alpha1.PhaseUserCreated || cr.Status.EmailQueuedAt != nil {
 		t.Fatalf("a refused email is not queued: phase %q, emailQueuedAt %v", cr.Status.Phase, cr.Status.EmailQueuedAt)
 	}
-	if n := h.emailFailures("http_500"); n != 2 {
-		t.Fatalf("%s{reason=http_500} = %d, want 2", MetricEmailFailures, n)
+	if n := h.emailFailures("http_500"); n != 1 || h.fk.Calls(idptest.CallActions) != 1 {
+		t.Fatalf("%s{reason=http_500} = %d, %d requests", MetricEmailFailures, n, h.fk.Calls(idptest.CallActions))
 	}
 	recs := at.Pick(h.records(), auditActionActionsEmail, "put", audit.OutcomeFailure)
-	if len(recs) != 2 || at.Attrs(recs[0])[audit.KeyHTTPStatusCode] != "500" {
-		t.Fatalf("want 2 failure records with status 500, got %d", len(recs))
-	}
-
-	h.fk.Force(idptest.CallActions, 0)
-	h.reconcile()
-	cr = h.get()
-	if cr.Status.Phase != accessrequestv1alpha1.PhaseEmailQueued || h.fk.Calls(idptest.CallCreateUser) != 1 {
-		t.Fatalf("the retry queues the email without recreating the user: %q, %d creates", cr.Status.Phase, h.fk.Calls(idptest.CallCreateUser))
-	}
-	if c := cr.GetCondition(commonv1.TypeReady); c.Status != metav1.ConditionTrue {
-		t.Fatalf("queued: want Ready True, got %s", c.Reason)
-	}
-
-	// A failed resend keeps the earlier queueing and the resend pending.
-	h.fk.Force(idptest.CallActions, http.StatusBadGateway)
-	h.annotate(accessrequestv1alpha1.AnnotationResend, "t1")
-	if _, err := h.reconcileErr(); err == nil {
-		t.Fatal("want the resend failure")
-	}
-	cr = h.get()
-	if cr.Status.LastResend == "t1" || cr.GetCondition(commonv1.TypeReady).Reason != accessrequestv1alpha1.ReasonEmailFailed || h.emailFailures("http_502") != 1 {
-		t.Fatalf("a failed resend is not consumed: lastResend %q, Ready %s", cr.Status.LastResend, cr.GetCondition(commonv1.TypeReady).Reason)
+	if len(recs) != 1 || at.Attrs(recs[0])[audit.KeyHTTPStatusCode] != "500" {
+		t.Fatalf("want 1 failure record with status 500, got %d", len(recs))
 	}
 }
 

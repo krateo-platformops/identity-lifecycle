@@ -7,6 +7,7 @@
 package v1alpha1
 
 import (
+	provisioningv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/provisioning/v1alpha1"
 	runtime "k8s.io/apimachinery/pkg/runtime"
 )
 
@@ -108,6 +109,16 @@ func (in *AccountInvitationStatus) DeepCopyInto(out *AccountInvitationStatus) {
 	if in.NextAttemptAt != nil {
 		in, out := &in.NextAttemptAt, &out.NextAttemptAt
 		*out = (*in).DeepCopy()
+	}
+	if in.MailAttempt != nil {
+		in, out := &in.MailAttempt, &out.MailAttempt
+		*out = new(provisioningv1alpha1.MailAttempt)
+		(*in).DeepCopyInto(*out)
+	}
+	if in.Replacement != nil {
+		in, out := &in.Replacement, &out.Replacement
+		*out = new(provisioningv1alpha1.Replacement)
+		(*in).DeepCopyInto(*out)
 	}
 }
 

@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"net/http"
 	"strings"
 	"time"
 
@@ -20,7 +19,6 @@ import (
 
 	"github.com/krateo-platformops/identity-lifecycle/apis/accountinvitation/v1alpha1"
 	groupmembershipv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/groupmembership/v1alpha1"
-	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/authn"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
 	"github.com/krateo-platformops/identity-lifecycle/internal/provisioning"
@@ -41,9 +39,9 @@ const lateAccountWait = 2 * time.Minute
 
 // The krateo.action logical verbs of a withdrawal, as a leaver's.
 const (
-	auditActionDisable = "deactivate.user"
-	auditActionLogout  = "session.logout"
-	auditActionDelete  = auditing.ActionUserDelete
+	auditActionDisable = provisioning.ActionAccountDisable
+	auditActionLogout  = provisioning.ActionSessionLogout
+	auditActionDelete  = provisioning.ActionAccountDelete
 )
 
 // memberships are the GroupMemberships the invitation asks for, one per group, each with
@@ -116,6 +114,10 @@ func (r *Reconciler) withdraw(ctx context.Context, inv *v1alpha1.AccountInvitati
 			return failed("it could not be checked whether the person has signed in; it is tried again", err)
 		case provisioning.HasSignedIn:
 			r.rec.Event(inv, plumbingevent.Normal(reasonKept, actionWithdraw, "the person has signed in: the account stays as it is"))
+			if p := inv.Status.Replacement; p != nil && p.DisabledAt != nil {
+				r.rec.Event(inv, plumbingevent.Warning(plumbingevent.Reason(v1alpha1.ReasonSignedInDuringReplacement), actionWithdraw,
+					errors.New("the account was disabled by a replacement of it: enable it at the identity provider")))
+			}
 			return reconcile.Result{}, r.release(ctx, inv)
 		}
 		if err := r.closeAccount(ctx, inv, own.Username); err != nil {
@@ -147,7 +149,7 @@ func (r *Reconciler) withdraw(ctx context.Context, inv *v1alpha1.AccountInvitati
 		ended = "the invitation was withdrawn; the account no longer exists"
 	}
 	if inv.Status.KeycloakUserID != "" {
-		meanwhile, msg, err := r.signedInMeanwhile(ctx, inv, own)
+		meanwhile, msg, err := r.signedInMeanwhile(ctx, inv, own, r.askSignedIn)
 		if err != nil {
 			return failed(msg, err)
 		}
@@ -186,6 +188,15 @@ func (r *Reconciler) withdraw(ctx context.Context, inv *v1alpha1.AccountInvitati
 // now or under the invitation's: authn holds the one it was used with. A yes for either
 // is a yes. Unknown comes with an error.
 func (r *Reconciler) askSignedIn(ctx context.Context, inv *v1alpha1.AccountInvitation, own *idp.User) (provisioning.SignIn, error) {
+	return r.ask(ctx, inv, own, provisioning.SignedIn)
+}
+
+// askReplaceable is askSignedIn before an account is replaced (provisioning.MayReplace).
+func (r *Reconciler) askReplaceable(ctx context.Context, inv *v1alpha1.AccountInvitation, own *idp.User) (provisioning.SignIn, error) {
+	return r.ask(ctx, inv, own, provisioning.MayReplace)
+}
+
+func (r *Reconciler) ask(ctx context.Context, inv *v1alpha1.AccountInvitation, own *idp.User, read func(authn.Verdict, error, bool) provisioning.SignIn) (provisioning.SignIn, error) {
 	names := []string{own.Username}
 	if renamed(inv, own) {
 		names = append(names, inv.Spec.Username)
@@ -194,12 +205,18 @@ func (r *Reconciler) askSignedIn(ctx context.Context, inv *v1alpha1.AccountInvit
 		p := request(inv)
 		p.Username = name
 		v, err := r.steps.CheckName(ctx, p, r.claimant(inv), true)
-		switch signIn := provisioning.SignedIn(v, err, r.opts.NamesReserved); signIn {
+		switch signIn := read(v, err, r.opts.NamesReserved); signIn {
 		case provisioning.HasSignedIn:
 			return signIn, nil
 		case provisioning.SignInUnknown:
-			if err == nil {
+			switch {
+			case err != nil:
+			case provisioning.HeldByAnother(v):
+				err = provisioning.ErrNameHeldByAnother
+			case v.ClaimedBy == authn.ClaimedByYou:
 				err = errors.New("authn does not say signedIn: it needs 0.82.0 or later where names are reserved")
+			default:
+				err = errors.New("authn's answer does not show whether the person has signed in")
 			}
 			return signIn, err
 		}
@@ -216,9 +233,10 @@ func renamed(inv *v1alpha1.AccountInvitation, own *idp.User) bool {
 // signedInMeanwhile asks once more, now that nobody can sign in to the account any more,
 // and gives up the reservation: a name that is in use answers so, and that is the surest
 // sign. Both come before the account is deleted. An error comes with what to say.
-func (r *Reconciler) signedInMeanwhile(ctx context.Context, inv *v1alpha1.AccountInvitation, own *idp.User) (yes bool, msg string, err error) {
+func (r *Reconciler) signedInMeanwhile(ctx context.Context, inv *v1alpha1.AccountInvitation, own *idp.User,
+	ask func(context.Context, *v1alpha1.AccountInvitation, *idp.User) (provisioning.SignIn, error)) (yes bool, msg string, err error) {
 	if own != nil {
-		signIn, err := r.askSignedIn(ctx, inv, own)
+		signIn, err := ask(ctx, inv, own)
 		if signIn == provisioning.SignInUnknown {
 			return false, "it could not be checked whether the person has signed in; it is tried again", err
 		}
@@ -237,12 +255,7 @@ func (r *Reconciler) signedInMeanwhile(ctx context.Context, inv *v1alpha1.Accoun
 // remove deletes the account for good, with its own audit record. One that is gone
 // already gets none.
 func (r *Reconciler) remove(ctx context.Context, inv *v1alpha1.AccountInvitation, id string) error {
-	w, err := r.remover.DeleteUser(ctx, id)
-	if w.Status != http.StatusNotFound {
-		provisioning.Emit(ctx, r.audit, request(inv), provisioning.Record{Action: auditActionDelete, Verb: "delete", Address: r.steps.Address,
-			Success: "account deleted", Failure: "account deletion failed", Write: w, Err: err})
-	}
-	return err
+	return r.steps.RemoveAccount(ctx, request(inv), r.remover, id)
 }
 
 // withdrawing says how far the withdrawal is. The wait of a step before it is over.
@@ -266,20 +279,7 @@ func (r *Reconciler) closeOwn(ctx context.Context, inv *v1alpha1.AccountInvitati
 // closeAccount disables the account and ends its sessions, with one audit record per
 // request sent: an account that is disabled already gets none.
 func (r *Reconciler) closeAccount(ctx context.Context, inv *v1alpha1.AccountInvitation, username string) error {
-	record := func(action, verb, success, failure string, w idp.Write, err error) {
-		if w.Sent() || err != nil {
-			provisioning.Emit(ctx, r.audit, request(inv), provisioning.Record{Action: action, Verb: verb, Address: r.steps.Address,
-				Success: success, Failure: failure, Write: w, Err: err})
-		}
-	}
-	w, err := r.accounts.Disable(ctx, username)
-	record(auditActionDisable, "put", "account disabled", "account disable failed", w, err)
-	if err != nil {
-		return err
-	}
-	w, err = r.accounts.Logout(ctx, username)
-	record(auditActionLogout, "post", "sessions revoked", "session revocation failed", w, err)
-	return err
+	return r.steps.CloseAccount(ctx, request(inv), r.accounts, username)
 }
 
 // ownAccount is this invitation's account with the name it has now, nil when there is

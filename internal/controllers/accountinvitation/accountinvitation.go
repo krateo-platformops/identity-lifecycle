@@ -2,6 +2,9 @@
 // person, and the controller creates the account, joins its groups and has the identity
 // provider mail the person a link to set their password.
 //
+// An account gets one mail: asked to send it again, the controller replaces the account
+// (replace.go).
+//
 // Every step is stored in the status before the next one is sent, so a pass that starts
 // again repeats none that is done. A step that fails is tried again at a time that is
 // stored too: whatever wakes the controller, nothing is sent before it.
@@ -34,6 +37,7 @@ import (
 
 	"github.com/krateo-platformops/identity-lifecycle/apis/accountinvitation/v1alpha1"
 	groupmembershipv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/groupmembership/v1alpha1"
+	provisioningv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/provisioning/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/authn"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
 	"github.com/krateo-platformops/identity-lifecycle/internal/naming"
@@ -57,6 +61,9 @@ const (
 	// membershipPoll is the least often a pending group is looked at; its GroupMembership
 	// wakes the invitation earlier.
 	membershipPoll = time.Minute
+	// replacePoll is that while an account is being replaced, which leaves it disabled or
+	// without its mail meanwhile.
+	replacePoll = 10 * time.Second
 )
 
 // Event reasons and actions.
@@ -68,9 +75,11 @@ const (
 	reasonWithdrawn         plumbingevent.Reason = "InvitationWithdrawn"
 	reasonKept              plumbingevent.Reason = "AccountKept"
 	reasonSignedInMeanwhile plumbingevent.Reason = "SignedInDuringWithdrawal"
+	reasonReplacing         plumbingevent.Reason = "ReplacingAccount"
 
 	actionProvision plumbingevent.Action = "Provision"
 	actionWithdraw  plumbingevent.Action = "Withdraw"
+	actionReplace   plumbingevent.Action = "ReplaceAccount"
 )
 
 // Accounts closes an account (idp.Gateway).
@@ -79,9 +88,11 @@ type Accounts interface {
 	Logout(ctx context.Context, username string) (idp.Write, error)
 }
 
-// Remover deletes an account for good (idp.Keycloak). Only a withdrawal uses it, for an
-// account of its own that nobody ever signed in to.
+// Remover deletes an account for good and reads what decides whether it may (idp.Keycloak).
+// A withdrawal and a replacement use it, for an account of this invitation that nobody ever
+// signed in to.
 type Remover interface {
+	provisioning.Inspector
 	DeleteUser(ctx context.Context, id string) (idp.Write, error)
 }
 
@@ -164,6 +175,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		return r.withdraw(ctx, inv)
 	}
 
+	// Finished objects included: every stored object gets its resendEffect.
+	// An object never looked at gets it with its first write.
+	if inv.Status.Phase != "" && inv.Status.ResendEffect == "" {
+		if err := r.store(ctx, inv, func(*v1alpha1.AccountInvitationStatus) {}); err != nil {
+			return reconcile.Result{}, err
+		}
+	}
+
 	// The stamp is the admission policy's. A ServiceAccount never invites; the policy
 	// refuses it too.
 	by := inv.GetAnnotations()[v1alpha1.AnnotationInvitedBy]
@@ -172,6 +191,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	}
 	switch inv.Status.Phase {
 	case v1alpha1.PhaseSignedIn:
+		if inv.Status.AccountDisabled {
+			return r.disabledAfterSignIn(ctx, inv)
+		}
 		return reconcile.Result{}, r.release(ctx, inv)
 	case v1alpha1.PhaseFailed:
 		if owned && inv.Status.KeycloakUserID == "" {
@@ -179,8 +201,23 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		}
 		return reconcile.Result{}, nil
 	}
+	if p := inv.Status.Replacement; p != nil && !p.Removed {
+		return r.replace(ctx, inv)
+	}
+	if inv.Status.AccountDisabled {
+		if err := r.lookEnabled(ctx, inv); err != nil {
+			return reconcile.Result{}, err
+		}
+	}
 	if inv.Status.MailSentAt != nil {
 		return r.await(ctx, inv)
+	}
+	// An account that was not replaced, or that a replacement left disabled, with no mail
+	// known to have gone out: nothing is reserved or asked for it again, and what is said
+	// of it stands until somebody asks for a mail.
+	if a := inv.Status.MailAttempt; a != nil && a.AccountID == inv.Status.KeycloakUserID && r.notAdmitted(inv) == "" &&
+		(inv.Status.AccountDisabled || inv.GetCondition(commonv1.TypeReady).Reason == v1alpha1.ReasonNotReplaced) {
+		return r.unmailed(ctx, inv)
 	}
 	if d := r.untilNext(inv); d > 0 {
 		return again(d)
@@ -476,7 +513,11 @@ func (r *Reconciler) join(ctx context.Context, inv *v1alpha1.AccountInvitation) 
 	}); err != nil {
 		return false, reconcile.Result{}, err
 	}
-	res, err = again(membershipPoll)
+	wait := membershipPoll
+	if inv.Status.Replacement != nil {
+		wait = replacePoll
+	}
+	res, err = again(wait)
 	return false, res, err
 }
 
@@ -490,51 +531,78 @@ func waits(gm *groupmembershipv1alpha1.GroupMembership, reason commonv1.Conditio
 	return false
 }
 
-// firstMail sends the first mail. The attempt is stored before it is made: after a crash
-// in between nobody can tell whether it went out, so it is sent again, but not before its
-// time. Better a second mail than none.
+// firstMail mails the account, unless a mail was asked for it before and may have gone out.
+// The attempt is stored before it is made, in a write that is refused if the object changed:
+// after a crash in between nobody can tell whether the mail went out, and no other one goes
+// to this account.
 func (r *Reconciler) firstMail(ctx context.Context, inv *v1alpha1.AccountInvitation) (reconcile.Result, error) {
-	if err := r.store(ctx, inv, func(st *v1alpha1.AccountInvitationStatus) { r.attempt(st) }); err != nil {
-		return reconcile.Result{}, err
+	id := inv.Status.KeycloakUserID
+	if a := inv.Status.MailAttempt; a != nil && a.AccountID == id && a.Outcome != provisioningv1alpha1.MailNotSent {
+		return r.unmailed(ctx, inv)
 	}
-	if why, err := r.send(ctx, inv); err != nil {
+	if inv.Status.MailAttempt == nil && (inv.Status.Failures > 0 || inv.GetCondition(commonv1.TypeReady).Reason == v1alpha1.ReasonMailFailed) {
+		// A mail that failed, or a count of attempts that no step before this one left
+		// behind, without a record of the attempt: what became of it is not known.
 		if err := r.store(ctx, inv, func(st *v1alpha1.AccountInvitationStatus) {
+			st.MailAttempt = &provisioningv1alpha1.MailAttempt{AccountID: id, At: metav1.NewTime(r.now())}
+		}); err != nil {
+			return reconcile.Result{}, err
+		}
+		return r.unmailed(ctx, inv)
+	}
+	r.attempt(&inv.Status)
+	inv.Status.MailAttempt = &provisioningv1alpha1.MailAttempt{AccountID: id, At: metav1.NewTime(r.now())}
+	derive(inv)
+	if err := r.kube.Status().Update(ctx, inv); err != nil {
+		return reconcile.Result{}, fmt.Errorf("the attempt to send the mail cannot be recorded: %w", err)
+	}
+	w, why, err := r.send(ctx, inv)
+	outcome := provisioning.OutcomeOfMail(w, err)
+	if outcome == provisioning.MailAccepted {
+		// A mail asked for again before the first one went out is answered by it.
+		return r.mailed(ctx, inv, inv.GetAnnotations()[v1alpha1.AnnotationResend])
+	}
+	wait := r.opts.PollInterval
+	if serr := r.store(ctx, inv, func(st *v1alpha1.AccountInvitationStatus) {
+		if st.MailAttempt == nil {
+			return
+		}
+		st.MailAttempt.Outcome = outcome.Recorded()
+		switch outcome {
+		case provisioning.MailRefused:
 			r.ready(st, metav1.ConditionFalse, v1alpha1.ReasonMailFailed, fmt.Sprintf("the identity provider did not accept the mail (%s, attempt %d); it is tried again", why, st.Failures))
-		}); err != nil {
-			return reconcile.Result{}, err
+		case provisioning.MailBroke:
+			if st.AutomaticReplacements >= provisioning.MaxAutomaticReplacements {
+				st.NextAttemptAt, st.Replacement = nil, nil
+				r.ready(st, metav1.ConditionFalse, v1alpha1.ReasonMailFailed, tooManyServerErrors(st.AutomaticReplacements))
+				return
+			}
+			d := provisioning.ReplaceBackoff(st.AutomaticReplacements)
+			st.NextAttemptAt = &metav1.Time{Time: r.now().Add(d)}
+			st.MailAttempt.RetryAt = st.NextAttemptAt
+			r.ready(st, metav1.ConditionFalse, v1alpha1.ReasonMailFailed, fmt.Sprintf("the identity provider did not accept the mail (%s); the account is replaced by a new one, which gets the mail", why))
+		default:
+			st.NextAttemptAt, st.Replacement = nil, nil
+			r.ready(st, metav1.ConditionFalse, v1alpha1.ReasonMailOutcomeUnknown, mailMayHaveGone)
 		}
-		return again(r.untilNext(inv))
+	}); serr != nil {
+		return reconcile.Result{}, serr
 	}
-	// A mail asked for again before the first one went out is answered by it.
-	return r.mailed(ctx, inv, inv.GetAnnotations()[v1alpha1.AnnotationResend])
-}
-
-// resend sends the mail once more because an administrator asked. The value is used up
-// before the mail is sent: a request is answered once and never repeats itself.
-func (r *Reconciler) resend(ctx context.Context, inv *v1alpha1.AccountInvitation, value string) (reconcile.Result, error) {
-	if err := r.store(ctx, inv, func(st *v1alpha1.AccountInvitationStatus) { st.LastResend = value }); err != nil {
-		return reconcile.Result{}, err
+	if inv.Status.NextAttemptAt != nil {
+		wait = r.untilNext(inv)
 	}
-	if why, err := r.send(ctx, inv); err != nil {
-		if err := r.store(ctx, inv, func(st *v1alpha1.AccountInvitationStatus) {
-			r.ready(st, metav1.ConditionFalse, v1alpha1.ReasonMailFailed, fmt.Sprintf("the identity provider did not accept the mail that was asked for again (%s); ask once more to send it. The first mail was accepted", why))
-		}); err != nil {
-			return reconcile.Result{}, err
-		}
-		return again(r.opts.PollInterval)
-	}
-	return r.mailed(ctx, inv, value)
+	return again(wait)
 }
 
 // send asks the identity provider for the mail and answers why it was not accepted.
-func (r *Reconciler) send(ctx context.Context, inv *v1alpha1.AccountInvitation) (why string, err error) {
-	w, err := r.steps.SendMail(ctx, request(inv), inv.Status.KeycloakUserID, r.opts.Mail)
+func (r *Reconciler) send(ctx context.Context, inv *v1alpha1.AccountInvitation) (w idp.Write, why string, err error) {
+	w, err = r.steps.SendMail(ctx, request(inv), inv.Status.KeycloakUserID, r.opts.Mail)
 	if err != nil {
 		why = provisioning.MailFailureReason(w)
 		r.log.Info("The mail was not accepted", "invitation", inv.Name, "why", why)
 		r.rec.Event(inv, plumbingevent.Warning(plumbingevent.Reason(v1alpha1.ReasonMailFailed), actionProvision, fmt.Errorf("the identity provider did not accept the mail (%s)", why)))
 	}
-	return why, err
+	return w, why, err
 }
 
 // mailed stores that the identity provider accepted a mail.
@@ -543,6 +611,7 @@ func (r *Reconciler) mailed(ctx context.Context, inv *v1alpha1.AccountInvitation
 		st.MailSentAt = &metav1.Time{Time: r.now()}
 		st.Phase = v1alpha1.PhaseMailSent
 		st.Failures, st.NextAttemptAt = 0, nil
+		st.MailAttempt, st.Replacement = nil, nil
 		if resend != "" {
 			st.LastResend = resend
 		}
@@ -560,6 +629,7 @@ func (r *Reconciler) signedIn(ctx context.Context, inv *v1alpha1.AccountInvitati
 		st.SignedInAt = &metav1.Time{Time: r.now()}
 		st.Phase = v1alpha1.PhaseSignedIn
 		st.Failures, st.NextAttemptAt = 0, nil
+		st.MailAttempt, st.Replacement = nil, nil
 		r.ready(st, metav1.ConditionTrue, commonv1.ReasonAvailable, "the person signed in")
 	}); err != nil {
 		return reconcile.Result{}, err
@@ -568,7 +638,8 @@ func (r *Reconciler) signedIn(ctx context.Context, inv *v1alpha1.AccountInvitati
 	return reconcile.Result{}, r.release(ctx, inv)
 }
 
-// await looks for the first sign-in, and sends the mail again when asked.
+// await looks for the first sign-in, and replaces the account when the mail is asked for
+// again.
 func (r *Reconciler) await(ctx context.Context, inv *v1alpha1.AccountInvitation) (reconcile.Result, error) {
 	v, err := r.steps.CheckName(ctx, request(inv), r.claimant(inv), false)
 	signIn := provisioning.SignedIn(v, err, r.opts.NamesReserved)
@@ -584,6 +655,9 @@ func (r *Reconciler) await(ctx context.Context, inv *v1alpha1.AccountInvitation)
 		}
 	}
 	resend := inv.GetAnnotations()[v1alpha1.AnnotationResend]
+	if signIn == provisioning.SignInUnknown && resend != "" && resend != inv.Status.LastResend {
+		return r.notKnown(ctx, inv, err, provisioning.NotKnownMessage)
+	}
 	if resend == "" || resend == inv.Status.LastResend || signIn == provisioning.SignInUnknown {
 		// Without an answer about the sign-in no mail goes out: none after the first one.
 		return again(r.opts.PollInterval)
@@ -591,7 +665,7 @@ func (r *Reconciler) await(ctx context.Context, inv *v1alpha1.AccountInvitation)
 	if wait := inv.Status.MailSentAt.Add(r.opts.ResendInterval).Sub(r.now()); wait > 0 {
 		return again(min(wait, r.opts.PollInterval))
 	}
-	return r.resend(ctx, inv, resend)
+	return r.begin(ctx, inv, resend)
 }
 
 func (r *Reconciler) claimant(inv *v1alpha1.AccountInvitation) *authn.Claimant {
@@ -603,6 +677,7 @@ func (r *Reconciler) claimant(inv *v1alpha1.AccountInvitation) *authn.Claimant {
 // creation never answered (settled false): then lateAccount goes on looking.
 func (r *Reconciler) fail(ctx context.Context, inv *v1alpha1.AccountInvitation, reason commonv1.ConditionReason, msg string, settled bool) (reconcile.Result, error) {
 	before := inv.GetCondition(commonv1.TypeReady).Reason
+	msg = noAccountLeft(inv, msg)
 	if err := r.store(ctx, inv, func(st *v1alpha1.AccountInvitationStatus) {
 		st.Phase = v1alpha1.PhaseFailed
 		st.Failures, st.NextAttemptAt = 0, nil
@@ -718,6 +793,7 @@ func (r *Reconciler) store(ctx context.Context, inv *v1alpha1.AccountInvitation,
 		first = false
 		before := inv.Status.DeepCopy()
 		change(&inv.Status)
+		derive(inv)
 		if equality.Semantic.DeepEqual(before, &inv.Status) {
 			return nil
 		}

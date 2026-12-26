@@ -1,6 +1,7 @@
 package v1alpha1
 
 import (
+	provisioningv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/provisioning/v1alpha1"
 	prv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
 	"github.com/krateo-platformops/provider-runtime/pkg/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -37,10 +38,15 @@ const (
 	// controller must do nothing for it (ReasonNotAttributed).
 	AnnotationInvitedBy = "access.krateo.io/invited-by"
 
-	// AnnotationResend asks for the mail again: set it to a new value (a timestamp).
-	// Each value is processed once (status.lastResend). It is the only thing an
-	// administrator may change on an invitation.
+	// AnnotationResend asks for the mail again: set it to a new value (a timestamp). An
+	// account that was mailed before is replaced by a new one, which gets the mail.
+	// Each value is processed once (status.lastResend). With AnnotationResendConfirmed it is
+	// all an administrator may change on an invitation.
 	AnnotationResend = "access.krateo.io/resend"
+
+	// AnnotationResendConfirmed confirms a replacement of the account: it has to carry the
+	// same value as AnnotationResend, or the request is answered without one.
+	AnnotationResendConfirmed = "access.krateo.io/resend-confirmed"
 )
 
 // Reasons of the Ready condition while it is False.
@@ -73,6 +79,17 @@ const (
 	// ReasonIdentityProviderUnavailable: a step that needs the identity provider got no
 	// usable answer. Tried again at status.nextAttemptAt.
 	ReasonIdentityProviderUnavailable prv1.ConditionReason = "IdentityProviderUnavailable"
+	// ReasonReplacingAccount: the account is being replaced by a new one, which gets the mail.
+	ReasonReplacingAccount prv1.ConditionReason = "ReplacingAccount"
+	// ReasonMailOutcomeUnknown: the mail may or may not have been sent, and no other one goes
+	// to this account. The resend annotation replaces the account.
+	ReasonMailOutcomeUnknown prv1.ConditionReason = "MailOutcomeUnknown"
+	// ReasonNotReplaced: the account was not replaced and no mail was sent; the message says
+	// why and what to do.
+	ReasonNotReplaced prv1.ConditionReason = "NotReplaced"
+	// ReasonSignedInDuringReplacement: the person signed in while the account was being
+	// replaced. Nothing was deleted; the account is disabled and has to be enabled by hand.
+	ReasonSignedInDuringReplacement prv1.ConditionReason = "SignedInDuringReplacement"
 )
 
 // An AccountInvitationSpec names the person an administrator invites and the groups
@@ -149,6 +166,34 @@ type AccountInvitationStatus struct {
 
 	// NextAttemptAt: the current step is not tried again before this time.
 	NextAttemptAt *metav1.Time `json:"nextAttemptAt,omitempty"`
+
+	// MailAttempt: a mail asked for and not known to have been accepted.
+	MailAttempt *provisioningv1alpha1.MailAttempt `json:"mailAttempt,omitempty"`
+
+	// Replacement: set while the account is replaced by a new one.
+	Replacement *provisioningv1alpha1.Replacement `json:"replacement,omitempty"`
+
+	// AutomaticReplacements: how often the account was replaced without being asked, after a
+	// server error from the identity provider on the mail.
+	// +kubebuilder:validation:Minimum=0
+	AutomaticReplacements int32 `json:"automaticReplacements,omitempty"`
+
+	// ResendEffect: what asking for the mail again does now (Replace: the account is replaced
+	// by a new one; None: nothing is replaced). Always set once the controller has looked at
+	// the object.
+	// +kubebuilder:validation:Enum=Replace;None
+	// +kubebuilder:validation:MaxLength=16
+	ResendEffect string `json:"resendEffect,omitempty"`
+
+	// NotReplacedCause: why the account was not replaced, while the Ready reason is
+	// NotReplaced.
+	// +kubebuilder:validation:Enum=Linked;Renamed;NotMarked;Disabled;Gone;HasLifecycle;NotConfirmed;GroupNotFound;NameUnavailable
+	// +kubebuilder:validation:MaxLength=32
+	NotReplacedCause string `json:"notReplacedCause,omitempty"`
+
+	// AccountDisabled: true while an account that a replacement disabled, and did not
+	// delete, has not been seen enabled since.
+	AccountDisabled bool `json:"accountDisabled,omitempty"`
 }
 
 // +kubebuilder:object:root=true

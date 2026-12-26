@@ -41,6 +41,11 @@ const (
 	CallLeave        = "leave"        // DELETE /users/{id}/groups/{groupId}
 	CallCreateUser   = "createUser"   // POST   /users
 	CallActions      = "actionsEmail" // PUT    /users/{id}/execute-actions-email
+	CallReadUser     = "readUser"     // GET    /users/{id}
+	CallSetUser      = "setUser"      // PUT    /users/{id}
+	CallLogout       = "logout"       // POST   /users/{id}/logout
+	CallDeleteUser   = "deleteUser"   // DELETE /users/{id}
+	CallLinks        = "links"        // GET    /users/{id}/federated-identity
 )
 
 type group struct {
@@ -52,16 +57,18 @@ type Keycloak struct {
 	t   testing.TB
 	srv *httptest.Server
 
-	mu      sync.Mutex
-	users   map[string]string // username -> id
-	groups  []group
-	members map[string]map[string]bool // userId -> groupId -> member
-	calls   map[string]int
-	status  map[string]int // forced answer per call kind
-	last    map[string]*http.Request
-	bodies  map[string][]byte
-	created map[string]map[string]any // userId -> representation POSTed
-	nextID  int
+	mu       sync.Mutex
+	users    map[string]string // username -> id
+	groups   []group
+	members  map[string]map[string]bool // userId -> groupId -> member
+	calls    map[string]int
+	status   map[string]int // forced answer per call kind
+	last     map[string]*http.Request
+	bodies   map[string][]byte
+	created  map[string]map[string]any // userId -> representation POSTed
+	nextID   int
+	disabled map[string]bool     // userId
+	links    map[string][]string // userId -> identity providers
 
 	// NoLocation makes a user creation answer 201 without a Location header.
 	NoLocation bool
@@ -97,6 +104,9 @@ func New(t testing.TB) *Keycloak {
 		last:    map[string]*http.Request{},
 		bodies:  map[string][]byte{},
 		created: map[string]map[string]any{},
+
+		disabled: map[string]bool{},
+		links:    map[string][]string{},
 	}
 	k.srv = httptest.NewServer(k)
 	t.Cleanup(k.srv.Close)
@@ -145,6 +155,27 @@ func (k *Keycloak) AddUserWithAttributes(username string, attrs map[string][]str
 	}
 	k.created[id] = map[string]any{"username": username, "attributes": a}
 	return id
+}
+
+// SetEnabled enables or disables the user with the id.
+func (k *Keycloak) SetEnabled(userID string, enabled bool) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.disabled[userID] = !enabled
+}
+
+// Enabled reports whether the user with the id exists and is enabled.
+func (k *Keycloak) Enabled(userID string) bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.userExists(userID) && !k.disabled[userID]
+}
+
+// SetLinks links the user to outside identity providers.
+func (k *Keycloak) SetLinks(userID string, providers ...string) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.links[userID] = providers
 }
 
 // RemoveUser deletes a user and its memberships.
@@ -358,7 +389,7 @@ func (k *Keycloak) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				if k.DropAttributes || !k.attributeMatches(id, key, value) {
 					continue
 				}
-				out = append(out, map[string]any{"id": id, "username": name, "enabled": true, "attributes": k.created[id]["attributes"]})
+				out = append(out, map[string]any{"id": id, "username": name, "enabled": !k.disabled[id], "attributes": k.created[id]["attributes"]})
 			}
 			sort.Slice(out, func(i, j int) bool { return out[i]["username"].(string) < out[j]["username"].(string) })
 			writeJSON(w, out)
@@ -366,7 +397,7 @@ func (k *Keycloak) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		for name, id := range k.users {
 			if name == q.Get("username") || (q.Get("exact") != "true" && strings.HasPrefix(name, q.Get("username"))) {
-				u := map[string]any{"id": id, "username": name, "enabled": true}
+				u := map[string]any{"id": id, "username": name, "enabled": !k.disabled[id]}
 				if a, ok := k.created[id]["attributes"]; ok && !k.DropAttributes {
 					u["attributes"] = a
 				}
@@ -416,6 +447,16 @@ func (k *Keycloak) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			k.membership(w, r, rest[0], rest[2])
 		case r.Method == http.MethodPut && len(rest) == 2 && rest[1] == "execute-actions-email":
 			k.actionsEmail(w, r, rest[0])
+		case r.Method == http.MethodGet && len(rest) == 1:
+			k.account(w, r, CallReadUser, rest[0])
+		case r.Method == http.MethodPut && len(rest) == 1:
+			k.account(w, r, CallSetUser, rest[0])
+		case r.Method == http.MethodDelete && len(rest) == 1:
+			k.account(w, r, CallDeleteUser, rest[0])
+		case r.Method == http.MethodPost && len(rest) == 2 && rest[1] == "logout":
+			k.account(w, r, CallLogout, rest[0])
+		case r.Method == http.MethodGet && len(rest) == 2 && rest[1] == "federated-identity":
+			k.account(w, r, CallLinks, rest[0])
 		default:
 			k.unexpected(w, r)
 		}
@@ -540,6 +581,53 @@ func (k *Keycloak) actionsEmail(w http.ResponseWriter, r *http.Request, userID s
 	if !k.userExists(userID) {
 		w.WriteHeader(http.StatusNotFound)
 		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// account answers the requests about one user.
+func (k *Keycloak) account(w http.ResponseWriter, r *http.Request, kind, userID string) {
+	if s := k.record(kind, r); s != 0 {
+		w.WriteHeader(s)
+		return
+	}
+	if !k.bearer(w, r) {
+		return
+	}
+	if !k.userExists(userID) {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	switch kind {
+	case CallReadUser:
+		writeJSON(w, map[string]any{"id": userID, "enabled": !k.disabled[userID]})
+		return
+	case CallLinks:
+		out := []map[string]string{}
+		for _, p := range k.links[userID] {
+			out = append(out, map[string]string{"identityProvider": p})
+		}
+		writeJSON(w, out)
+		return
+	case CallSetUser:
+		var rep struct {
+			Enabled *bool `json:"enabled"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&rep); err != nil || rep.Enabled == nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		k.disabled[userID] = !*rep.Enabled
+	case CallDeleteUser:
+		for name, id := range k.users {
+			if id == userID {
+				delete(k.users, name)
+			}
+		}
+		delete(k.members, userID)
+		delete(k.disabled, userID)
+		delete(k.links, userID)
+		delete(k.created, userID)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
