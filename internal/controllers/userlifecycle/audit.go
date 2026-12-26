@@ -9,6 +9,7 @@ import (
 	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 )
 
@@ -80,6 +81,30 @@ type objectRef struct {
 	group, version, resource, kind string
 	namespace, name                string
 	uid, resourceVersion           string
+	// What a binding grants, from the object as it was read before the delete (audit library v0.33.0: the role a binding grants and who
+	// it grants it to are on every write of a binding). Empty/nil for any other object.
+	roleKind, roleName string
+	recipients         []string
+}
+
+// bindingGrant sets the role and the recipients of a binding on ref, from the binding as the controller read it.
+func bindingGrant(ref objectRef, role rbacv1.RoleRef, subjects []rbacv1.Subject) objectRef {
+	ref.roleKind, ref.roleName = role.Kind, role.Name
+	ref.recipients = []string{} // none is none: the binding has no subject
+	for _, s := range subjects {
+		switch s.Kind {
+		case rbacv1.UserKind:
+			ref.recipients = append(ref.recipients, "User/"+s.Name)
+		case rbacv1.GroupKind:
+			ref.recipients = append(ref.recipients, "Group/"+s.Name)
+		case rbacv1.ServiceAccountKind:
+			ref.recipients = append(ref.recipients, "ServiceAccount/"+s.Namespace+"/"+s.Name)
+		default:
+			// A subject of a kind this controller does not know: the library leaves it out and names the gap.
+			ref.recipients = append(ref.recipients, "/"+s.Kind)
+		}
+	}
+	return ref
 }
 
 // preview reads the namespace's preview label, only when there is a trail to
@@ -174,7 +199,19 @@ func (e *external) emitDelete(ctx context.Context, cr *userlifecyclev1alpha1.Use
 		HTTPMethod:            "DELETE",
 		StatusCode:            status,
 		Outcome:               outcome,
+		AccessRoleKind:        ref.roleKind,
+		AccessRoleName:        ref.roleName,
+		AccessRecipients:      ref.recipients,
+		AccessBasis:           accessBasis(ref),
 	})
+}
+
+// accessBasis says where the role and the recipients come from: the binding as it was read before the call.
+func accessBasis(ref objectRef) string {
+	if ref.roleKind == "" && ref.recipients == nil {
+		return ""
+	}
+	return "cached"
 }
 
 // emitMark records a change of the access mark of a namespace: the namespace is the object, the person the affected user, the

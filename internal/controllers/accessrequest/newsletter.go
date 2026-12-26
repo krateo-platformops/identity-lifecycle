@@ -75,7 +75,7 @@ func (e *external) newsletterPending(cr *accessrequestv1alpha1.AccessRequest) bo
 // newsletterInWindow: a write to the CRM copy may still be sent for the request: it is not being deleted and it is not within the margin
 // before the end of its retention window (the same rule as every CRM write, crmHandedOver, minus the read of the apiserver).
 func (e *external) newsletterInWindow(cr *accessrequestv1alpha1.AccessRequest, now time.Time) bool {
-	if !cr.DeletionTimestamp.IsZero() {
+	if !cr.DeletionTimestamp.IsZero() || cr.Status.Expiry != nil {
 		return false
 	}
 	return e.ret == nil || cr.Status.DecidedAt == nil || now.Add(crmMargin(e.crm)).Before(cr.Status.DecidedAt.Add(e.ret.after))

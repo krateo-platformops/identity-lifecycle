@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -117,7 +118,7 @@ func Attrs(r sdklog.Record) map[string]string {
 }
 
 // AssertRecords is every arm's check, on each record of a site:
-//   - it conforms to schema v1 for writer class controller, and the checker
+//   - it conforms to schema v1 for writer class controller (opts name the gaps a record may mark, e.g. audittest.AllowIncomplete), and the checker
 //     reports each required key missing once it is taken out (the falsifier);
 //   - its actor is the controller's ServiceAccount, and the affected user is
 //     the Affected sentinel;
@@ -125,7 +126,7 @@ func Attrs(r sdklog.Record) map[string]string {
 //     in no attribute, Affected only in krateo.audit.affected_user.name;
 //   - it was emitted under a span that ended marked krateo.audit.recorded,
 //     and no emit missed its span.
-func (h *Harness) AssertRecords(t testing.TB, recs []sdklog.Record, want int, bodies map[string]bool) {
+func (h *Harness) AssertRecords(t testing.TB, recs []sdklog.Record, want int, bodies map[string]bool, opts ...audittest.Option) {
 	t.Helper()
 	if len(recs) != want {
 		t.Fatalf("got %d record(s), want %d", len(recs), want)
@@ -139,9 +140,9 @@ func (h *Harness) AssertRecords(t testing.TB, recs []sdklog.Record, want int, bo
 		}
 	}
 	for i, r := range recs {
-		audittest.AssertConformant(t, audit.WriterController, r)
-		audittest.AssertRequiredKeysDetected(t, audit.WriterController, r)
-		audittest.AssertEnumsDetected(t, audit.WriterController, r)
+		audittest.AssertConformant(t, audit.WriterController, r, opts...)
+		audittest.AssertRequiredKeysDetected(t, audit.WriterController, r, opts...)
+		audittest.AssertEnumsDetected(t, audit.WriterController, r, opts...)
 
 		attrs := Attrs(r)
 		// cause_ref (audit v0.5.0): every row names the CR reconciled.
@@ -167,7 +168,8 @@ func (h *Harness) AssertRecords(t testing.TB, recs []sdklog.Record, want int, bo
 			if strings.Contains(v, Identity) || strings.Contains(v, Token) {
 				t.Errorf("record %d: a sentinel reached attribute %s", i, k)
 			}
-			if strings.Contains(v, Affected) && k != audit.KeyAffectedUser {
+			// The recipients of a binding are people by design (User/<name>): the person a grant was revoked from is named there.
+			if strings.Contains(v, Affected) && k != audit.KeyAffectedUser && k != audit.KeyAccessRecipients {
 				t.Errorf("record %d: the affected user reached attribute %s", i, k)
 			}
 		}
@@ -366,4 +368,44 @@ func run(t testing.TB, gobin string, writer audit.Writer, path string) (string, 
 		t.Fatalf("run auditschema: %v\n%s", err, buf.String())
 	}
 	return buf.String(), 0
+}
+
+// EnvSamples names a file: when set, Sample appends to it each record it is given, with the schema checker's verdict (for the owners of the
+// audit library, who read the records a writer really makes). Names in those records are made up.
+const EnvSamples = "AUDIT_SAMPLES_FILE"
+
+// Sample appends the record to the file named by EnvSamples, as sorted key = value lines under label, with the verdict of the library's strict
+// check for writer class controller. Without the variable it does nothing.
+func Sample(t testing.TB, label string, rec sdklog.Record) {
+	t.Helper()
+	path := os.Getenv(EnvSamples)
+	if path == "" {
+		return
+	}
+	attrs := audittest.Attributes(rec)
+	lines := make([]string, 0, len(attrs))
+	for _, kv := range attrs {
+		lines = append(lines, "  "+string(kv.Key)+" = "+kv.Value.Emit())
+	}
+	sort.Strings(lines)
+	var b strings.Builder
+	b.WriteString("== " + label + "\n  body = " + rec.Body().AsString() + "\n  event_name = " + rec.EventName() + "\n")
+	b.WriteString(strings.Join(lines, "\n") + "\n")
+	if vs := audit.CheckRecordStrict(audit.WriterController, rec.EventName(), attrs); len(vs) == 0 {
+		b.WriteString("  CHECK: conforms (no violation)\n\n")
+	} else {
+		b.WriteString("  CHECK:")
+		for _, v := range vs {
+			b.WriteString(" [" + v.String() + "]")
+		}
+		b.WriteString("\n\n")
+	}
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.WriteString(b.String()); err != nil {
+		t.Fatal(err)
+	}
 }

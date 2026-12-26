@@ -72,6 +72,11 @@ spec:
             description: A UserLifecycleSpec defines the desired lifecycle state of
               a platform user.
             properties:
+              accountDeletionPaused:
+                description: |-
+                  AccountDeletionPaused stops the deletion of the account for this person (userLifecycle.accountDeletion.afterAccessEnded): the date
+                  stays in the status, nothing is deleted while it is true, and it can be set at any time before the deletion is recorded.
+                type: boolean
               identityProvider:
                 description: |-
                   IdentityProvider: optional hook points to disable the user account
@@ -199,6 +204,54 @@ spec:
                   nor people who do not sign in through the identity provider.
                 format: date-time
                 type: string
+              accountDeletion:
+                description: AccountDeletion is where the deletion of the account
+                  stands, with its date. Only with userLifecycle.accountDeletion.afterAccessEnded.
+                properties:
+                  deletedAt:
+                    description: DeletedAt is when the identity provider answered
+                      that the account is gone.
+                    format: date-time
+                    type: string
+                  dueAt:
+                    description: 'DueAt is when the account is deleted: the later
+                      of the end of access plus the period and ShownAt plus 24 hours.'
+                    format: date-time
+                    type: string
+                  intentRecordedAt:
+                    description: 'IntentRecordedAt: the audit trail accepted the record
+                      that says the account is about to be deleted; the call is made
+                      after it.'
+                    format: date-time
+                    type: string
+                  message:
+                    type: string
+                  reason:
+                    description: Reason and Message say why nothing is deleted (state
+                      Blocked) or what went wrong.
+                    type: string
+                  requestId:
+                    description: RequestID joins the intent record and the result
+                      record of the deletion.
+                    type: string
+                  shownAt:
+                    description: |-
+                      ShownAt is when DueAt was first shown here. Nothing is deleted earlier than 24 hours after it; a date that moves EARLIER (a shorter
+                      setting) is shown again from the time of the change, and the 24 hours start over.
+                    format: date-time
+                    type: string
+                  state:
+                    description: 'State: Waiting, Blocked, Paused, Deleting or Deleted.'
+                    enum:
+                    - Waiting
+                    - Blocked
+                    - Paused
+                    - Deleting
+                    - Deleted
+                    type: string
+                required:
+                - state
+                type: object
               accountDisabledAt:
                 description: |-
                   AccountDisabledAt: when THIS UserLifecycle disabled the account at the

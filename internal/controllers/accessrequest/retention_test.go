@@ -42,22 +42,38 @@ type fakeSink struct {
 	events  []audit.Event
 	// recorded: what was written without waiting for the sink (the results of the retention deletes).
 	recorded []audit.Event
+	// inOrder: every record, confirmed or recorded, in the order it came in.
+	inOrder []audit.Event
 }
 
 func (s *fakeSink) Record(_ context.Context, ev audit.Event) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.recorded = append(s.recorded, ev)
+	s.inOrder = append(s.inOrder, ev)
 }
 
-// result is the last record of action with the phase result, confirmed or merely recorded.
+// result is the last record of action with the phase result, confirmed or merely recorded, in the order the records came in.
 func (s *fakeSink) result(action string) audit.Event {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out audit.Event
-	for _, e := range append(append([]audit.Event(nil), s.events...), s.recorded...) {
+	for _, e := range s.inOrder {
 		if e.Action == action && e.RecordPhase == audit.RecordPhaseResult {
 			out = e
+		}
+	}
+	return out
+}
+
+// results are the records of action with the phase result, in the order they came in.
+func (s *fakeSink) results(action string) []audit.Event {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []audit.Event
+	for _, e := range s.inOrder {
+		if e.Action == action && e.RecordPhase == audit.RecordPhaseResult {
+			out = append(out, e)
 		}
 	}
 	return out
@@ -67,6 +83,7 @@ func (s *fakeSink) Confirm(_ context.Context, ev audit.Event) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.events = append(s.events, ev)
+	s.inOrder = append(s.inOrder, ev)
 	return s.confirm
 }
 
@@ -122,7 +139,7 @@ func newRetHarness(t *testing.T, after time.Duration, sinkConfirms bool, objs ..
 		t.Fatal(err)
 	}
 	kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).
-		WithStatusSubresource(&accessrequestv1alpha1.AccessRequest{}).Build()
+		WithStatusSubresource(&accessrequestv1alpha1.AccessRequest{}, &accessrequestv1alpha1.CRMSubscriber{}).Build()
 	h := &retHarness{t: t, kube: kube, sink: &fakeSink{confirm: sinkConfirms}, rec: &recEvents{}, now: time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)}
 	c := newConnector(kube, kube, option.AccessRequestOptions{Namespace: testNamespace, RetentionAfterDecision: after},
 		logging.NewNopLogger(), h.rec, nil, nil)
@@ -469,7 +486,7 @@ func TestConfirmationFollowsTheExporterAcknowledgement(t *testing.T) {
 	lp := log.NewLoggerProvider(log.WithProcessor(log.NewSimpleProcessor(auditing.AckExporter(exp, acks))))
 	defer func() { _ = lp.Shutdown(context.Background()) }()
 	em := auditing.NewProviderEmitter(lp, "system:serviceaccount:krateo-system:identity-lifecycle", nil)
-	sink := ackedSink{em: em, acks: acks, flush: lp.ForceFlush}
+	sink := ackedSink{Em: em, Acks: acks, Flush: lp.ForceFlush}
 
 	cr := decidedRequest("old", accessrequestv1alpha1.DecisionApproved, accessrequestv1alpha1.PhaseEmailQueued, 2*retentionWindow, now)
 	cr.ResourceVersion = "7"
@@ -485,7 +502,7 @@ func TestConfirmationFollowsTheExporterAcknowledgement(t *testing.T) {
 	if !sink.Confirm(context.Background(), withPrev(deletionEvent(cr))) {
 		t.Fatal("deletion record not confirmed")
 	}
-	if (ackedSink{em: nil, acks: acks}).Confirm(context.Background(), withPrev(decisionEvent(cr))) {
+	if (ackedSink{Em: nil, Acks: acks}).Confirm(context.Background(), withPrev(decisionEvent(cr))) {
 		t.Fatal("confirmed with the audit plane off")
 	}
 

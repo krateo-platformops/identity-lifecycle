@@ -106,6 +106,28 @@ access mark), a search of every binding in the cluster (`search: everywhere`), a
 administrator (`sharedBindings: report`), a second look after the last deletion, and the condition `GrantsRemoved` with `status.left`,
 `status.deactivatedAt` and `status.accessEndsBy`. See [docs/end-of-access.md](docs/end-of-access.md).
 
+### Deleting the account after access ended (off by default)
+
+`userLifecycle.accountDeletion.afterAccessEnded` (a Go duration of at least 24h; `""` is off) deletes the disabled account at the identity provider
+that long after `GrantsRemoved` became True (and the longest session has ended). It needs `accessMark.enabled`, `search: everywhere`,
+`sessionLifetimeSeconds` above zero and the audit plane, and the chart refuses it without them. The account is deleted **by its id**
+(`status.accountID`, noted only when this lifecycle disabled it), never by name. The date is `status.accountDeletion.dueAt`; nothing is deleted
+earlier than 24 hours after `status.accountDeletion.shownAt`. `spec.accountDeletionPaused: true` stops it at any time before the deletion is recorded.
+The record that says the account is about to be deleted (`user.delete`, phase intent) must be accepted by the audit trail first; the result
+follows under the same request id. Nothing is deleted, and `status.accountDeletion` says why (`state: Blocked`, `reason`), while a declared account
+object (`userLifecycle.accountDeletion.declaredUsers`: found by `status.id` or by the same realm and `spec.username`), an AccountInvitation or an
+approved AccessRequest would make the account again, when the account is linked to an outside identity provider (`LinkedToIdentityProvider`: deleted, the next sign-in there would make a new, enabled account; there is no switch around this), or when anything cannot be read. The account is read by id once more right before the call (enabled again = not deleted, gone = done), and the state is stored with the resource version before every attempt. A period that passes while access has not ended is shown as `AccessNotEnded`. When the person is set Active again after the deletion, the old account is forgotten, so that the next deactivation works in full for whatever account the name has then; while the object stays Deactivated, a new account with the name is said in Ready (`exists again`). After `state: Deleted` nothing is read or written for the person
+again. Metrics: `krateo.identity.deletion.held` (kind, reason, class) and `krateo.identity.deletion.held.oldest_age_seconds` (kind, class; class is `fault` or `expected`, from one table in `internal/controllers/common/overdue`) report the deletions
+that are due and held back, for both kinds of deletion, only with a period switched on and only from the leader.
+
+Reading the records of a deletion:
+
+- One record is one combination of `krateo.audit.request_id`, `krateo.audit.record_phase`, `krateo.action` and `krateo.audit.affected_user.uid`
+  (the account's id). An attempt that was not confirmed in time can arrive later as one more line of the same record: count records, not lines.
+- A result with outcome `success` and status code 404 means that the account was gone already when the deletion went on.
+- An intent without a result means "announced, not reported as done". It is a finding only when the account is gone, no `user.delete` result
+  with outcome `success` exists for the same account id under any request id, and the intent is older than the longest time a deletion takes.
+
 ### Making a user's namespaced objects go with the user
 
 The controller deletes only what it finds bound to the user: RoleBindings and
@@ -343,6 +365,14 @@ behaviour change: the previous lookup found non-top-level groups too, as its uni
 an existing membership in a unique subgroup would have waited for a top-level group that does not
 exist, and its leaver would have left nothing to remove.) Prefer the path for anything new.
 
+The form of `spec.group` can be changed in both directions, in one update each. A bare name can be changed to the path: set `spec.group` to the
+value of the same membership's `status.groupPath`, and remove `identityProvider.baseURL`, `clientID` and `clientSecretRef` in the same update if you
+want (a path needs none of them). The path can be changed back to its last part (`/org-a/dev` to `dev`), as long as `status.groupPath` still holds
+that path; the three connection fields must then be given again in the same update, as for any bare name. The API server accepts these two changes
+and no other (see Immutability). The membership stays what it was: the provider's object already carries the path, so nothing is made, deleted,
+joined or left, and `Ready` stays `Available`. The change in either direction needs the CRDs chart of 0.30.0 or later, so set a chart back to its
+older form before you set the controller back.
+
 ### `spec.identityProvider`
 
 Only `realm` is used for a path: it is the realm of the object the controller creates, and it is
@@ -463,10 +493,9 @@ without a `GroupMembership` are found only by their label, as before.
 ### Immutability
 
 `spec.username`, `spec.accountId`, `spec.group` and `spec.identityProvider.realm` are immutable (CEL `self == oldSelf`
-in the CRD; the one exception, putting back an `accountId` that is missing, is described above), as `username` and `group` are on the KOG's kind: a change would join the new target
+in the CRD; the two exceptions are putting back an `accountId` that is missing, described above, and changing the form of `spec.group`, a bare name to the path in the membership's own `status.groupPath` or that path back to its last part, described under Bare names), as `username` and `group` are on the KOG's kind: a change would join the new target
 and leave the old membership in place. To move a user, delete the `GroupMembership` and create
-another. `spec.group` was immutable before this release, so nothing that could be edited before
-is refused now, except `identityProvider.realm`.
+another. `spec.group` and `status.groupPath` are limited to 1024 characters.
 
 ### Status
 
@@ -867,7 +896,9 @@ ones before it):
    `["VERIFY_EMAIL","UPDATE_PASSWORD"]` (a list per installation, `accessRequest.email.actions`: a closed list
    of VERIFY_EMAIL, UPDATE_PASSWORD and CONFIGURE_TOTP, which also makes the person set up an authenticator app in the
    same visit; each once, UPDATE_PASSWORD always) and the link lifespan (`accessRequest.email.lifespan`,
-   72h); `status.emailQueuedAt` is set only on Keycloak's `204` (phase `EmailQueued`: Keycloak
+   72h) and, when set, the landing client and address (`accessRequest.email.clientId` and `redirectUri`, sent as `client_id` and
+   `redirect_uri`: the address must be one of the redirect addresses of that client, not the portal's sign-in callback;
+   with both empty the link names neither); `status.emailQueuedAt` is set only on Keycloak's `204` (phase `EmailQueued`: Keycloak
    accepted the email for sending, which is not delivery).
 
 **A failed send.** Keycloak (26.6) records no user event for an admin-triggered execute-actions
@@ -1132,16 +1163,24 @@ the form, for each of the two ticks (the text shown and confirmed before the req
 - **The newsletter** is offered only when `newsletter.current` is set **and** something receives it: `crm.enabled` and, for hubspot, a
   `newsletterSubscriptionTypeId`. The render refuses a current newsletter version that nothing receives. The service decides, not the form.
 - **What is stored:** `spec.consent.processing` and `spec.consent.newsletter` (`version`, `sha256`, `at`, and `kind` on the processing one) on the submission and, copied by
-  the controller, on the request. A record can also carry `text`, the text itself (optional, at most 4096 characters; its SHA-256 is then the hash of exactly those bytes). This release declares it, keeps it unchanged and checks it; the service does not write it yet. The submission is immutable, and the request's rule "only `spec.decision` may change" covers `consent`:
+  the controller, on the request. A record also carries `text`, the text itself (optional, at most 4096 characters), written by the service from the catalog together with the SHA-256, which is the hash of exactly those bytes; it is never taken from the form. Records with a text need 0.29.0 or later; go back from 0.30.0 only to 0.29.0. The submission is immutable, and the request's rule "only `spec.decision` may change" covers `consent`:
   a decider cannot add, change or remove it. What this does **not** stop: a cluster administrator who edits the CRD or deletes and
   recreates an object; the SHA-256 and the kept texts are what shows a later change of a text. The audit record "access request filed"
-  does not carry the version (the audit schema has no field for it).
+  does not carry the version; the newsletter consent has records of its own (below).
+- **The newsletter consent in the audit trail** (needs the audit library from v0.35.0): the newsletter consent and its withdrawal are written to the
+  audit. `consent.record` (verb `create`) is written once for a request that ticked the newsletter, right after the request is created, with the
+  kind (`newsletter`), the text version and the time of the tick; the first tick is never written, and a tick with no recorded version or time writes
+  none. It is written after the request exists, like "access request filed": a crash between the two loses the record, and a request that exists already
+  writes none, so it is never written twice. `consent.withdraw` (verb `delete`) is written when the watcher acted on an unsubscribe (the contact was
+  archived or erased), with the three keys of the consent that was withdrawn, from the watching object's `spec.consent`; an object without them writes
+  none. It is written in the same step as the result of the removal, with the same request id: after a crash that repeats the step, a second record has
+  the same action and the same request id, which is how a repeat is recognised. Neither record holds the address, the wording of the text or its fingerprint.
 - **Requests that exist already** have no `spec.consent` (their two booleans are all there is); they stay decidable and are cleaned up as
   before. A request filed after the feature is turned on from a submission that was filed before it has none either.
 - **Rollout.** Deploy the form that reads `consent` from the config route first, and turn the feature on second: an older form sends no
   version and is refused. To go back, turn it off first and let the submissions in flight end (at most `confirmation.ttl`); a controller
   that does not know the field (a release before this one) does not copy it into the requests it files, so a submission filed with a record
-  and filed by that controller would lose it. Keep the CRDs of this release while you do.
+  and filed by that controller would lose it. Keep the CRDs of this release while you do. Records with a text need 0.29.0 or later; go back from 0.30.0 only to 0.29.0.
 - **The CRM copy** sends the text the request recorded. A record that carries its `text` must hash to its SHA-256, and while the catalog still lists the version its text must match too (the stricter check); once the version is no longer in the catalog, the record's own text is the text that is sent. A record without a `text` depends on the catalog: a version that is gone or a text that no longer matches holds the copy,
   with a Warning and `CRMSynced=False` (the condition names the version only), and never sends another text under the recorded version. The texts are checked before the CRM is asked anything: a request whose copy is held does not even have its contact looked up, and the look-up and the copy follow as soon as the text can be resolved. `accessRequest.crm.hubspot.processingConsentText` and
   `newsletterConsentText` keep working: they are the text of a request that recorded none (filed before). Both set, each applies to its own
@@ -1331,6 +1370,20 @@ proves the (node-local) collector accepted the batch; it does not prove the reco
 reading the record back needs a read path from the audit store to this controller. The
 acknowledgement is held in memory: after a restart a record is emitted again, so a decision record may appear twice.
 
+**A request nobody decides (`accessRequest.retention.undecidedAfter`, off by default).** A Pending request older than this period
+(a Go duration, at least 1m; `""` is off) expires and takes the path of a rejected one: the CRM copy is cleaned up by the `afterRejection` setting
+(for a person subscribed to the newsletter that includes erasing the contact and making it again with only a name and the address),
+the deletion is recorded (intent confirmed before, result after) and the request is deleted. `status.undecidedExpiresAt` shows the date while the
+request is Pending; it is never earlier than 24 hours after `status.undecidedShownAt`, the time the date was first shown, and a shorter setting
+starts the 24 hours again. An administrator's decision wins until the expiry is **locked**: the controller first writes `status.expiry`
+(`startedAt`, `requestId`) with the resource version checked, and from then on the API server refuses a change of `spec.decision`; only then is the
+`accessrequest.expire` record sent, and the request is kept (`RetentionBlocked`) until the audit trail has accepted it, tried again under the same
+`requestId`. No mail is sent to the person. A locked expiry goes on to its end even if `undecidedAfter` is switched off meanwhile, as long as
+`afterDecision` or `undecidedAfter` is set. **If both are switched off, no sweep runs: a request that was locked but not finished stays, and is
+deleted by hand** (`kubectl delete accessrequest NAME`; it is a window of minutes). The date in the status is removed when the period is switched
+off or the request is decided. The CRM copy of a request that nobody decided has no outcome that must be written, so no rule about the CRM margin
+applies to this period.
+
 **The CRM copy goes with the request.** With `accessRequest.crm.enabled`, retention is **required**: the chart
 refuses `crm.enabled` without `retention.afterDecision`, naming both keys, so the copy can never be on without its deletion
 (there is no opt-out key). At the window, **before** the request is deleted (the request holds the only link to the contact),
@@ -1423,8 +1476,9 @@ Reopen) has its own, which never say "retention". If retention started a cleanup
 | not live, may be restorable | `crm contact not live at retention: it may still be restorable in the CRM's recycle bin, nothing was done` | `crm contact not live at the request's deletion: it may still be restorable in the CRM's recycle bin, nothing was done` |
 | failed attempt | `crm contact cleanup after retention failed` | `crm contact cleanup at the request's deletion failed` |
 | found gone when resumed | `crm contact not found when an interrupted cleanup was resumed: an earlier attempt may have removed it` | the same |
+| erased and made again | `crm contact erased permanently after retention and made again with only a name and the address, the person stays subscribed to the newsletter` | `crm contact erased permanently at the request's deletion and made again with only a name and the address, the person stays subscribed to the newsletter` |
 
-A request whose `status.crm.recreatePhase` is set (declared in this release, written by none yet) is kept, and its contact is left alone: neither the sweep nor a deletion by hand cleans up or deletes it, and none of the writes of the reconciler (the copy, the outcome update, the look, the newsletter step) is sent, while the field is set.
+A request whose `status.crm.recreatePhase` is set is in the middle of the sequence that erases its contact and makes it again (see "A refused person who ticked the newsletter stays a subscriber"): neither the sweep nor a deletion by hand deletes it, and none of the writes of the reconciler (the copy, the outcome update, the look, the newsletter step) is sent, while the field is set. The sequence goes on from the phase it stored; the contact is never evaluated again as a copy to clean up.
 
 The sweep and a deletion can meet on one request. The sweep starts no cleanup on a request that is being deleted, and after its own cleanup it does
 not delete a request that a decider has deleted meanwhile (it writes none of the deletion's records); the result of a cleanup is stored once, and
@@ -1509,6 +1563,65 @@ user, sends nothing, and frees the address to file again. See
 reason, the Conflict retry and deletion.
 
 See [examples/accessrequest.yaml](examples/accessrequest.yaml).
+
+### A refused person who ticked the newsletter stays a subscriber
+
+With the CRM copy on and a removal other than `keep` for the request's decision (after a rejection, or after an approval), a person
+whose contact is subscribed to the newsletter, refused or accepted, is not removed by the cleanup: the person asked for the newsletter, and the contact is how it reaches them. The cleanup
+**keeps the contact** (result `keptsubscriber`), empties our own `krateo_demo_*` properties and the standard fields the request wrote
+(company, country, phone) **only where the field still holds what the request sent** (a value somebody changed since stays), and leaves
+name and address. The same holds for a request that meets a contact that existed before but is already watched. With `keep` for the
+decision nothing of this applies: an accepted person stays as they are, only our own `krateo_demo_*` properties are emptied (company,
+country and phone stay), and nobody is watched.
+
+**With `erase`, the contact is erased and made again.** When the setting after a rejection is `erase`, a subscribed contact that the copy made (or that is
+already watched) is not kept with its fields emptied: it is erased permanently, made again with first name, last name and address only, and the address
+is subscribed again. Nothing else the request wrote stays (company, country, phone, use case, the history of the submission), and **what somebody added to
+such a contact by hand goes with it**. Every step is stored before the CRM is asked and after it, in `status.crm.recreatePhase` (`Intended`, `Erased`, `Created`,
+`Taken`, `Subscribed`) with the old and the new contact id, so a restart goes on from where it was; the request is kept until the sequence ends, and
+its result is `recreated`. The old contact's `CRMSubscriber` is muted while the sequence runs (the watcher neither looks at it nor removes it); the
+object of the new contact is written before the address is subscribed, and the old one ends after it. The sequence is not started, and the
+contact is cleaned up the ordinary way (kept for the newsletter, its fields emptied), when no verified newsletter text is found for the subscription (looked for in
+this order: the request's own tick, the tick recorded on the old contact's object, the configured text; a Warning event says it), when the contact is more than
+ours (an access value of approved or active, a lifecycle stage that is not a subscriber or a lead, a deal; the value `rejected` is the request's own marker and
+does not count), when the person has unsubscribed, or when another request with the same address (case ignored) is not refused. It is not started either when no
+subscription type is configured. A sequence given up before the erase is followed, in the same pass, by that ordinary clean-up. It stops where it is, and is retried, when the form is
+refused (**the form used must accept a first name, last name and address alone**; a refusal is said at once as an event and in the condition),
+when the CRM does not answer (a warning after one hour, never given up: the person is missing from the CRM until it does), or when the erased contact
+still answers by its address (it does for a few seconds). The address is subscribed again only when the CRM reads no entry for it, never
+when the person has unsubscribed. A contact at the address that this sequence did not make (somebody else's) is neither written to nor watched, and the result is `erased`; a contact
+counts as made by the form when its creation time is not more than 30 seconds before the time stored just before the form was sent (a Warning event says why a
+contact does not count). The time is taken back when the form is clearly refused, so that a contact added by hand later is never taken for the form's.
+Whether HubSpot counts the new contact as a marketing contact is read (`hs_marketable_status`) and said, as an event and on the new
+object (`status.recreate.marketing`), when it is not `true`: only marketing contacts get marketing mail, and the form's own setting decides it.
+A request approved while the sequence runs is not erased when that is seen in time, and otherwise goes on to the end; an approved person's
+contact is then not watched. A decision that changes while the sequence is open (approved, or refused again by another decider) dates the
+decision anew and so restarts the retention window; the sequence is nevertheless continued by every pass, whatever the window says, and a
+stuck one is reported (condition `RetentionBlocked` and a Warning event) inside the window too. The request itself stays until the new window
+has ended, and then only the request is deleted. A decision that is not settled while a sequence is open (pending, not attributed, not yet
+answered by the reconciler) is not acted on, and the stuck request is reported the same way. When a cleanup that had begun and failed (the CRM away,
+or a sequence given up before the erase) meets a changed decision inside the new window, the retention sweep hands the copy back to the
+reconciler from what is stored (the marks of the begun cleanup and its stored contact id are cleared), which then writes the outcome of the new
+decision; a cleanup whose intent is stored, and may have acted, is not handed back before the window ends. When the decision changes after the erase, the new contact carries the name, the address and
+the newsletter tick, and no outcome of the approval (the copy no longer writes to it). One case cannot be repaired by the controller: the request's finalizer removed by hand between the erase and the new
+contact, which leaves the person missing; the muted object raises the warning.
+
+The kept contact is then **watched**: one `CRMSubscriber` object per contact in the controller's own namespace (its name comes from a hash
+of the contact id; it holds the contact id, the removal setting and times, and no name, no address). The object is written BEFORE the cleanup
+is recorded as done, so a crash never loses the contact. A watcher reads each contact once every `accessRequest.crm.subscribers.lookEvery`
+(default 24h, at least 1h; no more than 30 reads a minute, a program constant, so that a long list never exhausts the CRM's rate limit),
+and removes the contact **by its id, only after the person has unsubscribed** (the removal setting decides: archive or erase; the intent
+is written to the audit trail first, the result after). An unclear answer never removes anything. The watching ends for good, with nothing
+removed, when the contact became more than ours: an approved or active request on it, a lifecycle stage beyond lead (an unknown stage counts
+as more), or deals (READ only: the deal count is read from the contact's properties; it has not been measured in a test account).
+A request being handled only postpones. A contact that is gone ends it; one in the recycle bin under `erase` is looked at until the
+unsubscribe and then erased.
+
+The Role gains `get`, `list`, `create` and `delete` on `crmsubscribers` and `get` and `patch` on its status, in the controller's own
+namespace only, and only with the retention and the CRM copy on. The kind carries `helm.sh/resource-policy: keep`: upgrade the CRDs chart first.
+
+**Upgrading and going back (0.30.0).** Upgrade the CRDs chart first, then the release. Go back from 0.30.0 only to 0.29.0, and keep the CRDs of 0.30.0 while you do: 0.29.0 does not read the `CRMSubscriber` objects, so nothing watches the kept contacts until 0.30.0 runs again, and the objects and the result `keptsubscriber` stay as they are. A request in the middle of the sequence that erases and makes a contact again is kept by 0.29.0 and its contact is left alone until 0.30.0 runs again; below 0.29.0 a person can be lost. Records with a consent text need 0.29.0 or later.
+
 
 ## Invitations (an administrator invites a person)
 
@@ -1647,6 +1760,8 @@ have signed in are not affected.
 
 The chart knows only the administrators' groups. If another group carries administrative roles in Keycloak or in the
 cluster, add it to `protectedGroups` or keep it out of `allowedGroups`.
+
+The group names of `userLifecycle.accessMark.administrators.groups` may be full paths such as `/platform/admins`.
 
 The ConfigMap `identity-lifecycle-invitation-groups` (key `allowedGroups`, a JSON list) is for a form that offers the
 groups. It doesn't show protected groups *below* an allowed one; the policy decides.
@@ -1958,6 +2073,8 @@ a failed de-provisioning step is what an auditor looks for. Records go out when
 | `access.mark.remove` | take the mark off when the person is Active again | `patch` | same | `access mark removed`, `access mark removal failed` |
 | `membership.join` | create the `KeycloakUserGroupMembership` the KOG joins the user with | `create` | the object (`object_ref`); `cause_ref` the GroupMembership | `membership requested`, `membership request failed` |
 | `membership.leave` | delete that object, which makes the KOG leave the group | `delete` | same | `membership withdrawn`, `membership withdrawal failed` |
+| `membership.request` | an invitation or an access request creates the GroupMembership it asks for | `create` | the GroupMembership (`object_ref`, uid and resourceVersion as the API server answered); `cause_ref` the invitation or request, at its generation | `membership object created`, `membership object creation failed` |
+| `membership.withdraw` | an invitation's withdrawal deletes the GroupMemberships it made | `delete` | same | `membership object deleted`, `membership object deletion failed` |
 | `accessrequest.decision` | an AccessRequest was approved or rejected (only with `accessRequest.retention.afterDecision`) | `update` | the request (`object_ref`, uid); actor the decider | `access request approved`, `access request rejected` |
 | `crm.request_copy` | a new request is copied into the CRM (only with `accessRequest.crm.enabled`) | `post` | `server.address` the CRM's forms host; `cause_ref` the request | `crm request copied`, `crm request copy failed` |
 | `crm.outcome_update` | the request's outcome (approved, rejected, active) is recorded on the CRM's copy | `patch` | `server.address` the CRM's API; `cause_ref` the request | `crm outcome updated`, `crm outcome update failed` |
@@ -1989,7 +2106,24 @@ a failed de-provisioning step is what an auditor looks for. Records go out when
 - **Membership group.** A `membership.join` / `membership.leave` record names the group in
   `krateo.audit.membership.group`, as its full path (`/tenants/team-a`): `spec.group` when it is a path, else
   `status.groupPath` or the path on the KOG object (the path a bare name resolved to; a leave reads the one recorded on the object, since the group may
-  be gone). When neither is a path the key is left out (it is optional on the controller writer), never built from a name.
+  be gone). When none is a path, `spec.group` is handed over as it is: the library leaves the key out and the record names the gap (`krateo.audit.incomplete`
+  `membership_group`), so a check answers "incomplete" and not "missing". A path is never built from a name.
+- **Origin of a membership** (`krateo.audit.membership.origin`: `invitation`, `access_request` or `direct`, with `origin_ref.api_group`, `.resource`, `.uid`; the invitation's name
+  and namespace only for an invitation, never an access request's name, which can be a person's address). `membership.request` and `membership.withdraw` always have it:
+  the controller has the invitation or the request in hand. A `membership.join` / `membership.leave` takes it from the annotations of the GroupMembership; a claim counts only after the object it names is read (not through the cache) and found to fit (same uid, same username, a group
+  the object asks for). A claim that does not hold or cannot be checked, an adopted membership and one that claims both are NOT known: the key is left out and
+  the record names the gap (`membership_origin`), never the claimed origin and never `direct`. A GroupMembership with none of the annotations is `direct`.
+- **Why a change did not complete.** A failed `membership.request`, `membership.withdraw`, `membership.join` or `membership.leave` carries `error.type`, from the library's closed list and
+  never from the error's text: an API answer 4xx is `delegated_refused`, 429 `rate_limited`, 5xx `delegated_failed`, a connection that never came about `transport`, no answer in time `no_answer`, anything else `other`.
+  A `membership.leave` does not know who caused it to end and says so (`acted_by_name` in `krateo.audit.incomplete`).
+- **What the export queue could not send.** The controller sends its records through the library's export queue (the identity provider events reader through its own). A receiver that is away or slow
+  does not lose records: they wait, up to `16 MiB` (the controller) or `32 MiB` (the reader) of the library's estimate, and are sent in order when it is back. What cannot be kept or is refused is counted
+  (`krateo.audit.queue.not_sent`, by reason) and the controller writes one `audit.gap` record (count, first and last time, reason). The reader writes none: it reads the provider's events again until every record was accepted.
+  At shutdown the queue gets 20 s (controller) and 10 s (reader), less than the pod's grace period (30 s, the kubelet's default, and 60 s).
+- **From an invitation or a request to its membership.** The records of the two rows above that name an invitation or a request as `cause_ref` have the
+  GroupMembership in `object_ref` (`membership.request`, `membership.withdraw`); the GroupMembership controller's own `membership.join` record has that GroupMembership as `cause_ref`. The trail is joined by
+  uid in two steps: invitation or request, GroupMembership, the object the KOG joins with. A create that finds the object there, or a delete of what is gone,
+  sends no record and is counted in `krateo.audit.writes.excluded` (`already_applied`).
 - **Outcome.** An IdP write takes the provider's answer at the protocol level:
   only a 2xx is `success`. A write that fails before reaching the wire (no
   token, user gone) is a `failure` with the verb the site performs and neither

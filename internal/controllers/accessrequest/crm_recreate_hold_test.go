@@ -7,53 +7,67 @@ import (
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm/hubspot"
 )
 
-// A later release erases the contact of a refused person who ticked the newsletter and makes it again with only a name and the address. If
-// this release is started in between (a step back), it must neither delete the request nor touch the contact: whatever it did would leave the
-// person missing from the CRM without having unsubscribed. The field is only declared here, never written.
+// What still holds in this release while the sequence that erases a contact and makes it again is under way. (The reconciler's writes stay
+// off through crmHandedOver: TestARequestBeingMadeAgainEndsNoWatching, TestNothingIsWrittenToTheCopyOnceTheCleanupHasBegun and
+// TestNoNewsletterStepOnceTheCleanupHasBegun hold it; a CRM switched off or a newsletter type removed in phase Erased holds the request in
+// TestASettingChangedInTheMiddleOfTheSequence.)
 
-// Retention's sweep: a request past its window whose status carries the field is kept, says why, and the CRM is not called.
-func TestRetentionKeepsARequestWhoseContactIsBeingMadeAgain(t *testing.T) {
-	form := at0(2 * retentionWindow)
-	gw := &fakeGateway{contact: &hubspot.Contact{ID: "42", CreatedAt: form.Add(time.Second)}}
-	h := hsRetHarness(t, gw, form, true)
+// The counterpart of TestRetentionInPhaseErasedWritesNothingWhileTheErasedContactStillAnswers: the same request in phase Erased, and the old
+// contact no longer found: exactly one form, the new contact, its watching object, the old object ended, the person subscribed.
+func TestAPhaseErasedWithTheContactGoneIsMadeAgainWithOneFormAndOneObject(t *testing.T) {
+	h := newRecHarness(t, nil)
+	h.gw.lag = 0
+	ctx := context.Background()
+	h.gw.mu.Lock()
+	delete(h.gw.contacts, "42")
+	delete(h.gw.sub, h.email)
+	h.gw.mu.Unlock()
 	cr := h.mustExist("old")
+	cr.Status.CRM.Provider, cr.Status.CRM.RetentionContactID = hubspot.Name, "42"
 	cr.Status.CRM.RecreatePhase, cr.Status.CRM.RecreateOldContactID = accessrequestv1alpha1.CRMRecreateErased, "42"
-	if err := h.kube.Status().Update(context.Background(), cr); err != nil {
+	if err := h.kube.Status().Update(ctx, cr); err != nil {
 		t.Fatal(err)
 	}
-	h.sweep()
-	cr = h.mustExist("old")
-	if len(gw.calls) != 0 {
-		t.Fatalf("the CRM was called: %s", gw.kinds())
-	}
-	if c := cr.GetCondition(accessrequestv1alpha1.TypeRetentionBlocked); c.Status != metav1.ConditionTrue || c.Reason != accessrequestv1alpha1.ReasonCRMCleanupPending || !strings.Contains(c.Message, "made again") {
-		t.Fatalf("condition %+v", c)
-	}
-	if st := cr.Status.CRM; st.RetentionDoneAt != nil || st.RecreatePhase != accessrequestv1alpha1.CRMRecreateErased || st.RecreateOldContactID != "42" {
-		t.Fatalf("the field was changed or the cleanup was recorded: %+v", st)
-	}
-	// Once the field is gone (the later release finished), the same sweep cleans up and deletes as before.
-	cr.Status.CRM.RecreatePhase, cr.Status.CRM.RecreateOldContactID = "", ""
-	if err := h.kube.Status().Update(context.Background(), cr); err != nil {
+	if err := watchContact(ctx, h.kube, testNamespace, hubspot.Name, "42", accessrequestv1alpha1.CRMSubscriberRemovalErase, h.now.Add(-time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	h.now = h.now.Add(time.Minute)
-	h.sweep()
+	o, _ := h.subscriber("42")
+	base := o.DeepCopy()
+	at := metav1.NewTime(h.now)
+	o.Status.Recreate = &accessrequestv1alpha1.CRMSubscriberRecreate{Phase: accessrequestv1alpha1.CRMRecreateErased, At: &at}
+	if err := h.kube.Status().Patch(ctx, o, client.MergeFrom(base)); err != nil {
+		t.Fatal(err)
+	}
+	h.drive(12)
 	h.mustBeDeleted("old")
+	if h.gw.formCalls != 1 || h.gw.formsSent != 1 || h.gw.eraseCalls != 0 || h.gw.subscribed != 1 {
+		t.Fatalf("forms %d sent %d, erase calls %d, subscriptions %d: want one form, no erase, one subscription", h.gw.formCalls, h.gw.formsSent, h.gw.eraseCalls, h.gw.subscribed)
+	}
+	live := h.gw.live()
+	if len(live) != 1 || live[0].id == "42" {
+		t.Fatalf("live %+v", live)
+	}
+	if _, ok := h.subscriber(live[0].id); !ok {
+		t.Fatal("the new contact has no watching object")
+	}
+	if _, ok := h.subscriber("42"); ok {
+		t.Fatal("the old object is still there")
+	}
 }
 
-// A deletion by hand: the finalizer stays, the condition says what it waits for, and nothing is called.
+// A deletion by hand of a request in phase Erased: the finalizer stays until the sequence is done, the condition says what it waits for, and
+// nothing is written to the contact (the stand-in still returns the erased contact by its address, so the step waits).
 func TestDeletionByHandWaitsWhileTheContactIsBeingMadeAgain(t *testing.T) {
 	copied := time.Now().Add(-time.Hour)
 	gw := &eraseGateway{fakeGateway: &fakeGateway{contact: &hubspot.Contact{ID: "42", CreatedAt: copied.Add(time.Second)}}}
 	seed := delSeed(accessrequestv1alpha1.DecisionRejected, copied, func(s *accessrequestv1alpha1.CRMStatus) {
-		s.RecreatePhase, s.RecreateOldContactID = accessrequestv1alpha1.CRMRecreateCreated, "41"
-		s.RecreateNewContactID = "42"
+		s.RecreatePhase, s.RecreateOldContactID = accessrequestv1alpha1.CRMRecreateErased, "42"
 	})
 	h, _ := delHarness(t, seed, gw, eraseCfg(hubspot.RemovalErase, hubspot.RemovalErase), true)
 	h.deleteByHand()
@@ -64,10 +78,13 @@ func TestDeletionByHandWaitsWhileTheContactIsBeingMadeAgain(t *testing.T) {
 	if len(cr.GetFinalizers()) == 0 || cr.DeletionTimestamp.IsZero() {
 		t.Fatalf("the request must stay, finalizers %v", cr.GetFinalizers())
 	}
-	if len(gw.calls) != 0 {
-		t.Fatalf("the CRM was called: %s", gw.kinds())
+	for _, k := range strings.Split(gw.kinds(), ",") {
+		switch k {
+		case "erase", "clear", "archive", "form", "setsub", "subscribe":
+			t.Fatalf("the CRM was written to: %s", gw.kinds())
+		}
 	}
-	if st := cr.Status.CRM; st.RecreatePhase != accessrequestv1alpha1.CRMRecreateCreated || st.RecreateNewContactID != "42" || st.RetentionDoneAt != nil {
+	if st := cr.Status.CRM; st.RecreatePhase != accessrequestv1alpha1.CRMRecreateErased || st.RetentionDoneAt != nil {
 		t.Fatalf("status %+v", st)
 	}
 }

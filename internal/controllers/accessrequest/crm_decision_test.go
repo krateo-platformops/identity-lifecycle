@@ -38,7 +38,7 @@ func TestHubSpotCleanupByDecisionAndProof(t *testing.T) {
 		{"approved, erase, person there before, HubSpot's clock ahead", approved, present, hubspot.RemovalErase, hubspot.RemovalErase, ours, false, "find,clear", bodyCRMCleared},
 		{"rejected, erase, copy sent before the answer was stored: kept", rejected, none, hubspot.RemovalErase, hubspot.RemovalErase, ours, false, "find,clear", bodyCRMCleared},
 		{"rejected, archive, copy sent before the answer was stored: the date rule as before", rejected, none, hubspot.RemovalArchive, hubspot.RemovalArchive, ours, false, "find,subscribed,archive", bodyCRMArchived},
-		{"rejected, erase, subscriber", rejected, absent, hubspot.RemovalErase, hubspot.RemovalErase, ours, true, "find,subscribed,clear", bodyCRMCleared},
+		// rejected, erase, subscriber: the contact is erased and made again (a sequence of several passes, crm_recreate_test.go)
 		{"approved, erase, subscriber", approved, absent, hubspot.RemovalErase, hubspot.RemovalErase, ours, true, "find,subscribed,clear", bodyCRMCleared},
 	} {
 		t.Run(c.name, func(t *testing.T) {

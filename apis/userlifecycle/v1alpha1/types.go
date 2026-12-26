@@ -139,6 +139,80 @@ type UserLifecycleSpec struct {
 	// and fire an OIDC back-channel logout on deactivation.
 	// +optional
 	IdentityProvider *IdentityProviderHook `json:"identityProvider,omitempty"`
+
+	// AccountDeletionPaused stops the deletion of the account for this person (userLifecycle.accountDeletion.afterAccessEnded): the date
+	// stays in the status, nothing is deleted while it is true, and it can be set at any time before the deletion is recorded.
+	// +optional
+	AccountDeletionPaused bool `json:"accountDeletionPaused,omitempty"`
+}
+
+// States of status.accountDeletion.
+const (
+	// AccountDeletionWaiting: the account is deleted at dueAt.
+	AccountDeletionWaiting = "Waiting"
+	// AccountDeletionBlocked: nothing is deleted; reason and message say why. It is looked at again at every pass.
+	AccountDeletionBlocked = "Blocked"
+	// AccountDeletionPaused: spec.accountDeletionPaused is true.
+	AccountDeletionPaused = "Paused"
+	// AccountDeletionDeleting: the deletion is recorded and the call is made.
+	AccountDeletionDeleting = "Deleting"
+	// AccountDeletionDeleted: the account is gone at the identity provider. Nothing is read or written for it again.
+	AccountDeletionDeleted = "Deleted"
+)
+
+// Reasons of a deletion that is not made. A reason that names a cause is said in the message too.
+const (
+	ReasonDeletionNoAuditPlane       = "AuditPlaneOff"
+	ReasonDeletionNotOurs            = "AccountNotDisabledByThisLifecycle"
+	ReasonDeletionAccountEnabled     = "AccountEnabled"
+	ReasonDeletionNamesUnsettled     = "NamesNotSettled"
+	ReasonDeletionDeclaredUser       = "DeclaredUser"
+	ReasonDeletionDeclaredUnreadable = "DeclaredUsersUnreadable"
+	ReasonDeletionInvitation         = "InvitationWouldCreateAccount"
+	ReasonDeletionRequest            = "AccessRequestWouldCreateAccount"
+	ReasonDeletionUnreadable         = "ObjectsUnreadable"
+	ReasonDeletionAuditUnconfirmed   = "AuditRecordNotConfirmed"
+	ReasonDeletionFailed             = "DeleteFailed"
+	ReasonDeletionNoGateway          = "NoIdentityProvider"
+	ReasonDeletionLinked             = "LinkedToIdentityProvider"
+	ReasonDeletionLinksUnreadable    = "LinksUnreadable"
+	ReasonDeletionAccessNotEnded     = "AccessNotEnded"
+	// ReasonNameReusedAfterDeletion: an account with the username exists again after the one this lifecycle deleted.
+	ReasonNameReusedAfterDeletion = "NameReusedAfterDeletion"
+)
+
+// AccountDeletionStatus is where the deletion of the account stands (userLifecycle.accountDeletion.afterAccessEnded).
+type AccountDeletionStatus struct {
+	// State: Waiting, Blocked, Paused, Deleting or Deleted.
+	// +kubebuilder:validation:Enum=Waiting;Blocked;Paused;Deleting;Deleted
+	State string `json:"state"`
+
+	// DueAt is when the account is deleted: the later of the end of access plus the period and ShownAt plus 24 hours.
+	// +optional
+	DueAt *metav1.Time `json:"dueAt,omitempty"`
+
+	// ShownAt is when DueAt was first shown here. Nothing is deleted earlier than 24 hours after it; a date that moves EARLIER (a shorter
+	// setting) is shown again from the time of the change, and the 24 hours start over.
+	// +optional
+	ShownAt *metav1.Time `json:"shownAt,omitempty"`
+
+	// Reason and Message say why nothing is deleted (state Blocked) or what went wrong.
+	// +optional
+	Reason string `json:"reason,omitempty"`
+	// +optional
+	Message string `json:"message,omitempty"`
+
+	// IntentRecordedAt: the audit trail accepted the record that says the account is about to be deleted; the call is made after it.
+	// +optional
+	IntentRecordedAt *metav1.Time `json:"intentRecordedAt,omitempty"`
+
+	// RequestID joins the intent record and the result record of the deletion.
+	// +optional
+	RequestID string `json:"requestId,omitempty"`
+
+	// DeletedAt is when the identity provider answered that the account is gone.
+	// +optional
+	DeletedAt *metav1.Time `json:"deletedAt,omitempty"`
 }
 
 // Condition types next to Ready and Synced.
@@ -381,6 +455,10 @@ type UserLifecycleStatus struct {
 	// nor people who do not sign in through the identity provider.
 	// +optional
 	AccessEndsBy *metav1.Time `json:"accessEndsBy,omitempty"`
+
+	// AccountDeletion is where the deletion of the account stands, with its date. Only with userLifecycle.accountDeletion.afterAccessEnded.
+	// +optional
+	AccountDeletion *AccountDeletionStatus `json:"accountDeletion,omitempty"`
 
 	// AccountDisabledSeenAt is the first pass that found the account disabled when this lifecycle did not disable it itself (somebody else
 	// did). It is kept, and does not move on later passes: it is one of the times AccessEndsBy and the

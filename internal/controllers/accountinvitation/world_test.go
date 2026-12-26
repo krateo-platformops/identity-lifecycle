@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -21,6 +22,7 @@ import (
 	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
 	"github.com/krateo-platformops/provider-runtime/pkg/logging"
 
+	"github.com/krateo-platformops/audit"
 	"github.com/krateo-platformops/identity-lifecycle/apis/accountinvitation/v1alpha1"
 	groupmembershipv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/groupmembership/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/authn"
@@ -34,7 +36,10 @@ const (
 	address = "ada@example.com"
 )
 
-var errDown = errors.New("no answer")
+var (
+	errDown      = errors.New("no answer")
+	errForbidden = errors.New("forbidden")
+)
 
 type account struct {
 	id, username, email string
@@ -82,6 +87,9 @@ type world struct {
 	// before runs right before a request of this kind takes effect.
 	before map[string]func()
 
+	// audit takes the records; nil writes none.
+	audit *audit.Emitter
+
 	// holdGroups: a GroupMembership ends only when memberships plays its controller.
 	holdGroups bool
 
@@ -96,19 +104,19 @@ func newWorld(t *testing.T, change func(*v1alpha1.AccountInvitation)) *world {
 			Realm: "r", Issuer: "https://idp.example.com/realms/r", PollInterval: time.Minute,
 			Mail: idp.ActionsEmail{Actions: []string{idp.ActionVerifyEmail, idp.ActionUpdatePassword}}}}
 	inv := &v1alpha1.AccountInvitation{
-		ObjectMeta: metav1.ObjectMeta{Name: "ada", Namespace: ns, UID: uid, Annotations: map[string]string{v1alpha1.AnnotationInvitedBy: "grace"}},
+		ObjectMeta: metav1.ObjectMeta{Name: "ada", Namespace: ns, UID: uid, Generation: 1, Annotations: map[string]string{v1alpha1.AnnotationInvitedBy: "grace"}},
 		Spec:       v1alpha1.AccountInvitationSpec{Username: "ada", Email: address, FirstName: "Ada", LastName: "Example", Groups: []string{"/team-a", "/team-b"}},
 	}
 	if change != nil {
 		change(inv)
 	}
 	sch := runtime.NewScheme()
-	for _, add := range []func(*runtime.Scheme) error{v1alpha1.SchemeBuilder.AddToScheme, groupmembershipv1alpha1.SchemeBuilder.AddToScheme} {
+	for _, add := range []func(*runtime.Scheme) error{v1alpha1.SchemeBuilder.AddToScheme, groupmembershipv1alpha1.SchemeBuilder.AddToScheme, corev1.AddToScheme} {
 		if err := add(sch); err != nil {
 			t.Fatal(err)
 		}
 	}
-	w.kube = fake.NewClientBuilder().WithScheme(sch).WithObjects(inv).
+	w.kube = fake.NewClientBuilder().WithScheme(sch).WithObjects(inv, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}).
 		WithStatusSubresource(&v1alpha1.AccountInvitation{}, &groupmembershipv1alpha1.GroupMembership{}).Build()
 	return w
 }
@@ -226,7 +234,7 @@ func (w *world) Disable(_ context.Context, username string) (idp.Write, error) {
 		}
 		return nil
 	})
-	return idp.Write{Method: "PUT", Status: 204}, err
+	return idp.Write{Method: "PUT", Status: w.answered(err)}, err
 }
 
 func (w *world) Logout(_ context.Context, username string) (idp.Write, error) {
@@ -236,7 +244,18 @@ func (w *world) Logout(_ context.Context, username string) (idp.Write, error) {
 		}
 		return nil
 	})
-	return idp.Write{Method: "POST", Status: 204}, err
+	return idp.Write{Method: "POST", Status: w.answered(err)}, err
+}
+
+// answered is the status of a request: 204, 403 for one that was refused and none for one that got no answer.
+func (w *world) answered(err error) int {
+	switch {
+	case err == nil:
+		return 204
+	case errors.Is(err, errForbidden):
+		return 403
+	}
+	return 0
 }
 
 // DeleteUser refuses what must never happen: deleting an account that is still open, or
@@ -255,6 +274,9 @@ func (w *world) DeleteUser(_ context.Context, id string) (idp.Write, error) {
 		delete(w.accounts, id)
 		return nil
 	})
+	if err != nil {
+		status = w.answered(err)
+	}
 	return idp.Write{Method: "DELETE", Status: status}, err
 }
 
@@ -353,6 +375,9 @@ func (w *world) reconciler() *Reconciler {
 			if w.holdGroups {
 				o.SetFinalizers([]string{"test/leave"})
 			}
+			if o.GetUID() == "" {
+				o.SetUID(types.UID("uid-of-" + o.GetName())) // as the API server does
+			}
 			return w.op("k8s create", func() error { return c.Create(ctx, o, opts...) })
 		},
 		Update: func(ctx context.Context, c client.WithWatch, o client.Object, opts ...client.UpdateOption) error {
@@ -365,7 +390,7 @@ func (w *world) reconciler() *Reconciler {
 			return w.op("k8s status", func() error { return c.SubResource(sub).Update(ctx, o, opts...) })
 		},
 	})
-	r := NewReconciler(&provisioning.Steps{Gateway: w, Names: w, Reservations: w, Kube: kube, Reader: w.kube}, w, w, w, w.opts, logging.NewNopLogger(), recorder{w})
+	r := NewReconciler(&provisioning.Steps{Gateway: w, Address: "https://idp.example.com", Names: w, Reservations: w, Kube: kube, Reader: w.kube, Audit: w.audit}, w, w, w, w.opts, logging.NewNopLogger(), recorder{w})
 	r.now = func() time.Time { return w.now }
 	return r
 }

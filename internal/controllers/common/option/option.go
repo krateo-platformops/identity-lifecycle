@@ -116,6 +116,27 @@ type UserLifecycleOptions struct {
 
 	// SecondLook: how long after the last deletion the bindings are searched again; zero is the default, ten seconds.
 	SecondLook time.Duration
+
+	// AccountDeletion: the account is deleted that long after access ended. Off (zero) by default.
+	AccountDeletion AccountDeletionOptions
+}
+
+// AccountDeletionOptions: userLifecycle.accountDeletion.
+type AccountDeletionOptions struct {
+	// AfterAccessEnded: how long after GrantsRemoved became True the disabled account is deleted; zero = never.
+	AfterAccessEnded time.Duration
+	// Hold: nothing is deleted earlier than this after its date was first shown in the status; zero is 24 hours. Only the end-to-end test
+	// sets it shorter, directly on the controller.
+	Hold time.Duration
+	// DeclaredUsers: the kind whose objects declare accounts (the object that makes the account again when it is gone). APIVersion
+	// "group/version" and Resource (plural) of it; both are required with AfterAccessEnded.
+	DeclaredUsers DeclaredUsersOptions
+}
+
+// DeclaredUsersOptions names the kind of the objects that declare an account at the identity provider.
+type DeclaredUsersOptions struct {
+	APIVersion string
+	Resource   string
 }
 
 // AccessMarkOptions: the label put on the namespaces of a Deactivated person.
@@ -257,6 +278,13 @@ type AccessRequestOptions struct {
 	// before it is deleted, once the decision's audit record is confirmed. Zero
 	// (the default) is off: nothing is deleted.
 	RetentionAfterDecision time.Duration
+
+	// SubscriberLookEvery is how often a contact kept for the newsletter after a refusal is read (a contact is watched until its owner
+	// unsubscribes); 0 is the default of a day.
+	SubscriberLookEvery time.Duration
+	// RetentionUndecidedAfter is how long after it was made a request that nobody decided expires: it is then treated as a rejected one
+	// (record, CRM cleanup, deletion). Zero (the default) is off.
+	RetentionUndecidedAfter time.Duration
 }
 
 // ConflictRetryOptions bound the re-checks of a Conflict: delays double from

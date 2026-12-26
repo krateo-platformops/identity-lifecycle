@@ -272,8 +272,8 @@ membership_events() { # membership_events OPERATION SINCE_MS USERNAME...  (count
 now_ms() { echo $(( $(date +%s) * 1000 )); }
 
 # fixtures: users, groups; /org-a/dev and /org-b/dev share the name "dev"
-for u in il-alice il-bob il-carol il-dave il-erin il-frank il-leaver il-stays il-denied-user il-vap-user il-ctl-user il-idu il-rep il-rep2 il-gapctl2 il-wbctl il-twin1 il-twin2 il-twin3 il-gapctl il-up-id il.dot.user il-at@example.com il-at2@example.com rs.alpha rsalpha rs.beta rsbeta; do [ "$(mk_user $u)" = 201 ] || fatal "cannot create user $u"; done
-for g in org-a org-b il-flat tenants dup1 dup2; do [ "$(mk_group $g)" = 201 ] || fatal "cannot create group /$g"; done
+for u in il-alice il-bob il-carol il-gp il-tma il-tmb il-tmc il-dave il-erin il-frank il-leaver il-stays il-denied-user il-vap-user il-ctl-user il-idu il-rep il-rep2 il-gapctl2 il-wbctl il-twin1 il-twin2 il-twin3 il-gapctl il-up-id il.dot.user il-at@example.com il-at2@example.com rs.alpha rsalpha rs.beta rsbeta; do [ "$(mk_user $u)" = 201 ] || fatal "cannot create user $u"; done
+for g in org-a org-b il-flat tenants dup1 dup2 child:owner.one:member child:owner.one:admin; do [ "$(mk_group $g)" = 201 ] || fatal "cannot create group /$g"; done
 for g in "dev /org-a" "dev /org-b" "il-sub /tenants" "dup /dup1" "dup /dup2"; do set -- $g; [ "$(mk_group "$1" "$2")" = 201 ] || fatal "cannot create group $2/$1"; done
 [ -n "$(gid_by_path /org-a/dev)" ] && [ -n "$(gid_by_path /org-b/dev)" ] && [ "$(gid_by_path /org-a/dev)" != "$(gid_by_path /org-b/dev)" ] \
   && pass "fixtures: /org-a/dev and /org-b/dev are two groups of the same name" || fatal "the two dev groups are not two groups"
@@ -797,6 +797,128 @@ echo "$SY" | grep -q ambiguous && pass "ambiguous bare name dup (/dup1/dup and /
 kog_gone il-frank-dup && pass "ambiguous bare name: no KOG object was created" || fail "a KOG object exists for the ambiguous name"
 kc -n $NS delete $GM il-frank-dup --wait=false >/dev/null; until_cmd 24 5 gm_gone il-frank-dup && pass "the refused GroupMembership can be deleted (finalizer released)" || fail "il-frank-dup stuck"
 
+step "c2. a bare group name changed to its path, by one helm upgrade: the person stays in the group the whole time"
+# The membership is kept by a small helm release (as a user's own chart would keep it): a bare name with the connection fields, then ONE
+# helm upgrade to the path without baseURL, clientID and clientSecretRef. The group is polled in Keycloak once a second from before the upgrade.
+GC=$W/gm-chart; mkdir -p $GC/templates
+cat > $GC/Chart.yaml <<'YAML'
+apiVersion: v2
+name: gmchart
+version: 0.0.1
+YAML
+cat > $GC/templates/gm.yaml <<'YAML'
+apiVersion: identity.krateo.io/v1alpha1
+kind: GroupMembership
+metadata:
+  name: {{ .Values.name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    identity.krateo.io/user: {{ .Values.username }}
+spec:
+  username: {{ .Values.username }}
+  group: {{ .Values.group | quote }}
+  identityProvider:
+    realm: {{ .Values.realm }}
+{{- if .Values.connection }}
+    baseURL: {{ .Values.baseURL }}
+    clientID: {{ .Values.clientID }}
+    clientSecretRef:
+      name: identity-lifecycle-idp
+      namespace: krateo-system
+      key: clientSecret
+{{- end }}
+YAML
+GV="--set name=il-gp-sub --set username=il-gp --set realm=$REALM --set baseURL=$KC_URL --set clientID=$IDP_CLIENT_ID"
+helm install gmc $GC -n $NS $GV --set group=il-sub --set connection=true > $W/gmc.log 2>&1 && pass "c2. the membership by the bare name il-sub is installed by helm" || fatal "c2. helm install: $(tail -3 $W/gmc.log)"
+until_cmd 72 5 phase_is il-gp-sub Member && in_group il-gp /tenants/il-sub && pass "c2. before: il-gp-sub is a Member and il-gp is in /tenants/il-sub" || fatal "c2. before: $(gm_phase il-gp-sub) $(held il-gp)"
+C2UID=$(gm_field il-gp-sub .metadata.uid); C2KOG=$(kc -n $NS get $KM il-gp-sub -o jsonpath='{.metadata.uid}')
+C2LEAVE=$(records_for membership.leave il-gp); C2JOIN=$(records_for membership.join il-gp); C2SINCE=$(( $(date +%s) * 1000 ))
+expect "$(gm_field il-gp-sub .status.groupPath)" /tenants/il-sub "c2. before: status.groupPath is the path the bare name resolved to"
+# refusals before the change (each by the real API server; the same value patched is the positive control)
+for to in /org-a/dev /tenants/il-flat /il-flat il-flat; do
+  out=$(kc -n $NS patch $GM il-gp-sub --type merge -p "{\"spec\":{\"group\":\"$to\"}}" 2>&1); rc=$?
+  [ $rc != 0 ] && echo "$out" | grep -q "group is immutable" && pass "c2. the bare name il-sub cannot be changed to '$to'" || fail "c2. the change to '$to' was not refused (rc=$rc): $out"
+done
+kc -n $NS patch $GM il-gp-sub --type merge -p '{"spec":{"group":"il-sub"}}' >/dev/null 2>&1 && pass "c2. positive control: the same bare name is accepted" || fail "c2. the same bare name was refused"
+rm -f $W/c2-stop; : > $W/c2-poll.txt
+( while [ ! -e $W/c2-stop ]; do if in_group il-gp /tenants/il-sub; then echo ok; else echo MISS; fi; sleep 1; done ) > $W/c2-poll.txt 2>&1 &
+C2POLL=$!
+sleep 5
+helm upgrade gmc $GC -n $NS $GV --set group=/tenants/il-sub --set connection=false > $W/gmc-up.log 2>&1 && pass "c2. ONE helm upgrade to the path, without baseURL, clientID and clientSecretRef" || fail "c2. helm upgrade: $(tail -4 $W/gmc-up.log)"
+sleep 50 # more than three polls of the controller
+expect "$(gm_field il-gp-sub .spec.group)" /tenants/il-sub "c2. spec.group is the path now"
+expect "$(gm_field il-gp-sub .spec.identityProvider.baseURL)$(gm_field il-gp-sub .spec.identityProvider.clientID)$(gm_field il-gp-sub .spec.identityProvider.clientSecretRef.name)" "" "c2. baseURL, clientID and clientSecretRef are gone"
+expect "$(gm_field il-gp-sub .metadata.uid)" "$C2UID" "c2. the GroupMembership has the same uid"
+expect "$(kc -n $NS get $KM il-gp-sub -o jsonpath='{.metadata.uid}')" "$C2KOG" "c2. the provider's object has the same uid (it was not deleted and made again)"
+expect "$(gm_field il-gp-sub .status.phase)" Member "c2. phase Member"
+expect "$(gm_field il-gp-sub '.status.conditions[?(@.type=="Ready")].status')" True "c2. Ready True"
+expect "$(gm_field il-gp-sub .status.groupPath)" /tenants/il-sub "c2. status.groupPath is the same"
+expect "$(records_for membership.leave il-gp)" "$C2LEAVE" "c2. no membership.leave record was written"
+expect "$(records_for membership.join il-gp)" "$C2JOIN" "c2. no membership.join record was written"
+expect "$(membership_events DELETE $C2SINCE il-gp)" 0 "c2. no DELETE of il-gp's membership reached Keycloak"
+for to in il-flat sub /org-a/dev /tenants/il-flat /tenants; do
+  out=$(kc -n $NS patch $GM il-gp-sub --type merge -p "{\"spec\":{\"group\":\"$to\"}}" 2>&1); rc=$?
+  [ $rc != 0 ] && echo "$out" | grep -q "group is immutable" && pass "c2. the path cannot be changed to '$to' (another name that is not its last part, or another path)" || fail "c2. the change to '$to' was not refused (rc=$rc): $out"
+done
+# the way back and forth, twice, in the same helm release (the chart set back to its older form is the bare name with the connection fields)
+for round in 1 2; do
+  helm upgrade gmc $GC -n $NS $GV --set group=il-sub --set connection=true > $W/gmc-bk$round.log 2>&1 && pass "c2. round $round: ONE helm upgrade back to the bare name with the connection fields" || fail "c2. round $round back: $(tail -4 $W/gmc-bk$round.log)"
+  sleep 50
+  expect "$(gm_field il-gp-sub .spec.group)" il-sub "c2. round $round: spec.group is the bare name"
+  expect "$(gm_field il-gp-sub .status.groupPath)" /tenants/il-sub "c2. round $round: status.groupPath is the path"
+  expect "$(gm_field il-gp-sub .metadata.uid)" "$C2UID" "c2. round $round (bare): the GroupMembership has the same uid"
+  expect "$(kc -n $NS get $KM il-gp-sub -o jsonpath='{.metadata.uid}')" "$C2KOG" "c2. round $round (bare): the provider's object has the same uid"
+  for k in 1 2 3; do [ "$(gm_field il-gp-sub '.status.conditions[?(@.type=="Ready")].status')" = True ] || break; sleep 5; done
+  [ "$k" = 3 ] && [ "$(gm_field il-gp-sub '.status.conditions[?(@.type=="Ready")].status')" = True ] && pass "c2. round $round (bare): Ready stays True over 3 polls" || fail "c2. round $round (bare): Ready did not stay True"
+  expect "$(kc -n $NS get $KM il-gp-sub -o jsonpath='{.spec.group}')" /tenants/il-sub "c2. round $round (bare): the provider's object still holds the path"
+  helm upgrade gmc $GC -n $NS $GV --set group=/tenants/il-sub --set connection=false > $W/gmc-fw$round.log 2>&1 && pass "c2. round $round: ONE helm upgrade forward to the path" || fail "c2. round $round forward: $(tail -4 $W/gmc-fw$round.log)"
+  sleep 50
+  expect "$(gm_field il-gp-sub .spec.group)" /tenants/il-sub "c2. round $round: spec.group is the path again"
+  expect "$(gm_field il-gp-sub '.status.conditions[?(@.type=="Ready")].status')" True "c2. round $round (path): Ready True"
+  expect "$(gm_field il-gp-sub .metadata.uid)" "$C2UID" "c2. round $round (path): the GroupMembership has the same uid"
+  expect "$(kc -n $NS get $KM il-gp-sub -o jsonpath='{.metadata.uid}')" "$C2KOG" "c2. round $round (path): the provider's object has the same uid"
+done
+touch $W/c2-stop; wait $C2POLL 2>/dev/null
+n=$(grep -c . $W/c2-poll.txt); miss=$(grep -c MISS $W/c2-poll.txt)
+[ "$miss" = 0 ] && [ "$n" -ge 150 ] && pass "c2. il-gp was in /tenants/il-sub at every one of $n samples across the change and the two rounds" || fail "c2. $miss of $n samples did not find il-gp in /tenants/il-sub"
+expect "$(records_for membership.leave il-gp)" "$C2LEAVE" "c2. after the rounds: no membership.leave record"
+expect "$(records_for membership.join il-gp)" "$C2JOIN" "c2. after the rounds: no membership.join record"
+expect "$(membership_events DELETE $C2SINCE il-gp)" 0 "c2. after the rounds: no DELETE of il-gp's membership reached Keycloak"
+# the controller back to the previous release and forward again: the object stays what it is, and so does the person
+GP_BACK=${GROUP_PATH_BACK_FROM:-0.29.0}
+if helm show chart oci://ghcr.io/krateo-platformops/charts/identity-lifecycle --version "$GP_BACK" >/dev/null 2>&1; then
+  { helm_values_common; cat <<YAML
+groupMemberships:
+  kog:
+    configurationRef:
+      name: keycloak-admin
+      namespace: $NS
+YAML
+  } > $W/v-back.yaml
+  helm upgrade il oci://ghcr.io/krateo-platformops/charts/identity-lifecycle --version "$GP_BACK" -n $NS -f $W/v-back.yaml --wait --timeout 5m > $W/c2-back.log 2>&1 \
+    && helm upgrade il-crds oci://ghcr.io/krateo-platformops/charts/identity-lifecycle-crds --version "$GP_BACK" -n $NS --wait > $W/c2-backcrds.log 2>&1 \
+    && pass "c2. controller and CRDs back to the published $GP_BACK" || fail "c2. back to $GP_BACK: $(tail -3 $W/c2-back.log) $(tail -3 $W/c2-backcrds.log)"
+  until_cmd 24 5 il_ready && pass "c2. the $GP_BACK controller is Ready" || fail "c2. the $GP_BACK controller is not Ready"
+  sleep 45
+  expect "$(gm_field il-gp-sub .metadata.uid)" "$C2UID" "c2. back at $GP_BACK: the GroupMembership has the same uid"
+  expect "$(kc -n $NS get $KM il-gp-sub -o jsonpath='{.metadata.uid}')" "$C2KOG" "c2. back at $GP_BACK: the provider's object has the same uid"
+  expect "$(gm_field il-gp-sub .status.phase)" Member "c2. back at $GP_BACK: phase Member"
+  in_group il-gp /tenants/il-sub && pass "c2. back at $GP_BACK: il-gp is in /tenants/il-sub" || fail "c2. back at $GP_BACK: il-gp is not in /tenants/il-sub"
+  helm upgrade il-crds "$W/identity-lifecycle-crds" -n $NS --wait > $W/c2-fwdcrds.log 2>&1 \
+    && helm upgrade il "$W/identity-lifecycle" -n $NS -f $W/values.yaml --wait --timeout 5m > $W/c2-fwd.log 2>&1 \
+    && pass "c2. CRDs and controller forward to this tree again" || fail "c2. forward: $(tail -3 $W/c2-fwdcrds.log) $(tail -3 $W/c2-fwd.log)"
+  until_cmd 24 5 il_ready && pass "c2. the controller of this tree is Ready again" || fail "c2. the controller of this tree is not Ready"
+  sleep 45
+  expect "$(gm_field il-gp-sub .metadata.uid)" "$C2UID" "c2. forward again: the GroupMembership has the same uid"
+  expect "$(kc -n $NS get $KM il-gp-sub -o jsonpath='{.metadata.uid}')" "$C2KOG" "c2. forward again: the provider's object has the same uid"
+  expect "$(gm_field il-gp-sub '.status.conditions[?(@.type=="Ready")].status')" True "c2. forward again: Ready True"
+  in_group il-gp /tenants/il-sub && pass "c2. forward again: il-gp is in /tenants/il-sub" || fail "c2. forward again: il-gp is not in /tenants/il-sub"
+  expect "$(membership_events DELETE $C2SINCE il-gp)" 0 "c2. across the way back and forward, no DELETE of il-gp's membership reached Keycloak"
+else
+  fail "c2. the published chart $GP_BACK is not available: the way back to it was NOT run (set GROUP_PATH_BACK_FROM to a published version)"
+fi
+helm uninstall gmc -n $NS >/dev/null 2>&1 || true
+
 step "g. the namespace allowlist: il-members is admitted, il-denied is not"
 gm_path_yaml ns-ok il-members il-dave /org-b/dev | kc apply -f - >/dev/null
 gm_path_yaml ns-denied il-denied il-denied-user /org-b/dev | kc apply -f - >/dev/null
@@ -942,6 +1064,64 @@ until_cmd 60 5 eval 'test "$(kc get userlifecycles.identity.krateo.io il-leaver 
 [ "$(user_enabled il-leaver)" = false ] && pass "LEAVER: the account is disabled" || fail "the account is not disabled"
 in_group il-stays /org-a/dev && gm_field st-a .metadata.name >/dev/null && pass "LEAVER (control): il-stays is still in /org-a/dev and his GroupMembership remains" || fail "LEAVER (control): il-stays lost his membership"
 expect "$(gm_phase st-a)" Member "LEAVER (control): st-a is still Member"
+
+step "e2. a person with TWO memberships in one namespace (two top-level groups): the leaver removes both, a second person keeps both, one can go alone"
+TM1=/child:owner.one:member; TM2=/child:owner.one:admin
+# il-tma: both by username, with the label. il-tmb: both by account id, WITHOUT the label (found by the id). il-tmc: the control person, by username.
+gm_path_yaml tma-member $NS il-tma $TM1 | kc apply -f - >/dev/null; gm_path_yaml tma-admin $NS il-tma $TM2 | kc apply -f - >/dev/null
+TMB_ID=$(uid_of il-tmb)
+gm_id_yaml tmb-member $NS "$TMB_ID" $TM1 | kc apply -f - >/dev/null; gm_id_yaml tmb-admin $NS "$TMB_ID" $TM2 | kc apply -f - >/dev/null
+gm_path_yaml tmc-member $NS il-tmc $TM1 | kc apply -f - >/dev/null; gm_path_yaml tmc-admin $NS il-tmc $TM2 | kc apply -f - >/dev/null
+tm_in() { in_group "$1" $TM1 && in_group "$1" $TM2; }
+for u in il-tma il-tmb il-tmc; do until_cmd 72 5 tm_in $u && pass "E2. $u is in both groups: $(held $u)" || fail "E2. $u holds $(held $u)"; done
+for g in tma-member tma-admin tmb-member tmb-admin tmc-member tmc-admin; do
+  until_cmd 24 5 phase_is $g Member && [ "$(gm_field $g '.status.conditions[?(@.type=="Ready")].status')" = True ] && pass "E2. $g is Member and Ready" || fail "E2. $g phase $(gm_phase $g)"
+done
+expect "$(gm_id_yaml tmb-member $NS "$TMB_ID" $TM1 | grep -c 'identity.krateo.io/user')" 0 "E2. precondition: the manifests of il-tmb's memberships carry no user label"
+tm_deactivate() { kc apply -f - >/dev/null <<YAML
+apiVersion: identity.krateo.io/v1alpha1
+kind: UserLifecycle
+metadata:
+  name: $1
+spec:
+  username: $1
+  state: Deactivated
+  identityResources:
+    - group: identity.krateo.io
+      version: v1alpha1
+      resource: groupmemberships
+  identityProvider:
+    type: keycloak
+    baseURL: $KC_URL
+    realm: $REALM
+    clientID: $IDP_CLIENT_ID
+    clientSecretRef:
+      name: identity-lifecycle-idp
+      namespace: krateo-system
+      key: clientSecret
+YAML
+}
+# (c) first: deleting ONLY the admin membership of il-tmc leaves the member one untouched, and il-tmc is in the member group only
+kc -n $NS delete $GM tmc-admin --wait=false >/dev/null
+until_cmd 60 5 gm_gone tmc-admin && pass "E2. tmc-admin was deleted" || fail "E2. tmc-admin remains"
+tmc_only_member() { in_group il-tmc $TM1 && ! in_group il-tmc $TM2; }
+until_cmd 60 5 tmc_only_member && pass "E2. il-tmc is in the member group and no longer in the admin group: $(held il-tmc)" || fail "E2. il-tmc holds $(held il-tmc)"
+expect "$(gm_phase tmc-member)" Member "E2. tmc-member is untouched: still Member"
+expect "$(kc -n $NS get $KM tmc-member -o jsonpath='{.status.member}')" true "E2. the provider's object of tmc-member is untouched: still a member"
+gm_path_yaml tmc-admin $NS il-tmc $TM2 | kc apply -f - >/dev/null; until_cmd 72 5 tm_in il-tmc && pass "E2. tmc-admin is made again: il-tmc is in both groups" || fail "E2. il-tmc holds $(held il-tmc)"
+# (a) and (b): both people are deactivated; every one of their four memberships goes
+# (the controller labels a membership by account id with the name the provider reports, so the label may be there by now; the search by the id alone is the unit test)
+tm_deactivate il-tma; tm_deactivate il-tmb
+# "no" is told from "no answer": the groups must come back as a list, and the control il-tmc must be answered as being in both groups in the same moment
+tm_out() { local h; h=$(held "$1") && jq -e 'type == "array"' <<<"$h" >/dev/null && ! in_group "$1" $TM1 && ! in_group "$1" $TM2 && tm_in il-tmc; }
+for u in il-tma il-tmb; do until_cmd 120 5 tm_out $u && pass "E2. LEAVER: $u is in neither group: $(held $u)" || fail "E2. LEAVER: $u still holds $(held $u)"; done
+for g in tma-member tma-admin tmb-member tmb-admin; do
+  until_cmd 60 5 gm_gone $g && pass "E2. LEAVER: GroupMembership $g was deleted" || fail "E2. LEAVER: $g remains"
+  until_cmd 12 5 kog_gone $g && pass "E2. LEAVER: its provider's object is gone" || fail "E2. LEAVER: provider's object $g remains"
+done
+# the counter row: the second person has both, untouched
+tm_in il-tmc && pass "E2. (control) il-tmc, who has the same two groups, is in both: $(held il-tmc)" || fail "E2. (control) il-tmc holds $(held il-tmc)"
+expect "$(gm_phase tmc-member)/$(gm_phase tmc-admin)" Member/Member "E2. (control) both of il-tmc's memberships are still Member"
 
 step "k. memberships bound to an account id: the join, the admission rules, a rename, two objects for one membership"
 SA_ID=$(uid_of il-idu)

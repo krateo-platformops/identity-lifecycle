@@ -382,6 +382,9 @@ async function main() {
       break;
     }
     console.log('PAGE=' + (await page.title()).replace(/\s+/g, ' '));
+    // where the page after the last action leads: its own address and every link it offers, but no step of the flow
+    const offered = await page.$$eval('a[href]', (as) => as.map((x) => x.href)).catch(() => []);
+    console.log('LANDING=' + JSON.stringify([...new Set([page.url(), ...offered])].filter((u) => !/login-actions|session_code|[?&]key=/.test(u))));
     if (!sawPassword || (stage === 'totp' && !o.secret)) {
       await unknownPage(page, !sawPassword ? 'no set-password page was shown' : 'no code app page was shown');
       await b.close(); process.exit(1);

@@ -20,6 +20,7 @@ import (
 
 	"github.com/krateo-platformops/identity-lifecycle/apis/accountinvitation/v1alpha1"
 	groupmembershipv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/groupmembership/v1alpha1"
+	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/authn"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
 	"github.com/krateo-platformops/identity-lifecycle/internal/provisioning"
@@ -42,7 +43,7 @@ const lateAccountWait = 2 * time.Minute
 const (
 	auditActionDisable = "deactivate.user"
 	auditActionLogout  = "session.logout"
-	auditActionDelete  = "user.delete"
+	auditActionDelete  = auditing.ActionUserDelete
 )
 
 // memberships are the GroupMemberships the invitation asks for, one per group, each with
@@ -320,7 +321,7 @@ func (r *Reconciler) leave(ctx context.Context, inv *v1alpha1.AccountInvitation)
 		err := r.reader.Get(ctx, key, gm)
 		if err == nil && gm.Annotations[AnnotationInvitationUID] == string(inv.UID) {
 			if gm.DeletionTimestamp.IsZero() {
-				err = r.kube.Delete(ctx, gm, client.Preconditions{UID: &gm.UID})
+				err = r.steps.Leave(ctx, request(inv), gm)
 			}
 			if err == nil {
 				err = r.reader.Get(ctx, key, gm)

@@ -306,7 +306,7 @@ func (c *Catalog) Record(purpose, id string, now time.Time) (*accessrequestv1alp
 	if err != nil {
 		return nil, err
 	}
-	return &accessrequestv1alpha1.ConsentRecord{Version: id, SHA256: Hash(t.Text), At: metav1.NewTime(now)}, nil
+	return &accessrequestv1alpha1.ConsentRecord{Version: id, SHA256: Hash(t.Text), Text: t.Text, At: metav1.NewTime(now)}, nil
 }
 
 // RecordProcessing is Record for the first tick: the record also carries what the tick meant (the

@@ -97,13 +97,15 @@ func TestVerifyRefusesAChangedOrMissingText(t *testing.T) {
 	}
 }
 
-// This release declares, keeps and checks the record's text; the service does not write it yet.
-func TestRecordDoesNotWriteTheTextYet(t *testing.T) {
+func TestRecordKeepsTheTextItHashed(t *testing.T) {
 	c := testCatalog()
-	r, _ := c.Record(Processing, "2026-12/it", time.Now())
-	p, _ := c.RecordProcessing("2026-12/en", time.Now())
-	if r.Text != "" || p.Text != "" {
-		t.Fatalf("%+v %+v", r, p)
+	r, err := c.Record(Processing, "2026-12/it", time.Now())
+	if err != nil || r.Text != "ESEMPIO testo trattamento" || Hash(r.Text) != r.SHA256 {
+		t.Fatalf("%+v %v", r, err)
+	}
+	p, err := c.RecordProcessing("2026-12/en", time.Now())
+	if err != nil || p.Text != "EXAMPLE processing text" || Hash(p.Text) != p.SHA256 {
+		t.Fatalf("%+v %v", p, err)
 	}
 }
 
@@ -246,7 +248,7 @@ func TestParseRefusesUnknownKeys(t *testing.T) {
 }
 
 // The first tick's record carries its kind; the newsletter's record has the type of the plain record, with no
-// field for a kind or an address, and so serializes to exactly version, sha256 and at.
+// field for a kind or an address, and so serializes to exactly version, sha256, text and at.
 func TestRecordCarriesTheKindOfTheFirstTickOnly(t *testing.T) {
 	c := testCatalog()
 	p, _ := c.RecordProcessing("2026-12/en", time.Now())
@@ -256,14 +258,14 @@ func TestRecordCarriesTheKindOfTheFirstTickOnly(t *testing.T) {
 	}
 	b, _ := json.Marshal(n)
 	var keys map[string]any
-	if err := json.Unmarshal(b, &keys); err != nil || len(keys) != 3 || keys["version"] == nil || keys["sha256"] == nil || keys["at"] == nil {
+	if err := json.Unmarshal(b, &keys); err != nil || len(keys) != 4 || keys["version"] == nil || keys["sha256"] == nil || keys["text"] != "EXAMPLE newsletter text" || keys["at"] == nil {
 		t.Fatalf("the newsletter record is %s", b)
 	}
 	b, _ = json.Marshal(p)
 	keys = nil
 	_ = json.Unmarshal(b, &keys)
-	if len(keys) != 4 || keys["kind"] != "notice" || keys["version"] != "2026-12/en" {
-		t.Fatalf("the processing record is %s (kind, version, sha256, at; noticeUrl only when set; text is not written yet)", b)
+	if len(keys) != 5 || keys["kind"] != "notice" || keys["version"] != "2026-12/en" || keys["text"] != "EXAMPLE processing text" {
+		t.Fatalf("the processing record is %s (kind, version, sha256, text, at; noticeUrl only when set)", b)
 	}
 }
 

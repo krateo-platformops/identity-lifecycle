@@ -23,6 +23,8 @@ import (
 	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm"
+	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/hold"
+	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/overdue"
 )
 
 // Retention of decided requests.
@@ -60,11 +62,14 @@ const (
 
 	auditActionDecision        = "accessrequest.decision"
 	auditActionRetentionDelete = "accessrequest.retention_delete"
+	auditActionExpire          = auditing.ActionAccessRequestExpire
 	auditActionCRMCleanup      = audit.ActionAccessRequestCRMCleanup
 
 	bodyDecisionApproved       = "access request approved"
 	bodyDecisionRejected       = "access request rejected"
 	bodyRetentionDeleted       = "access request data deleted after retention"
+	bodyExpired                = "access request expired undecided"
+	bodyExpiryDeleted          = "access request data deleted after expiry"
 	bodyCRMArchived            = "crm contact archived after retention"
 	bodyCRMErased              = "crm contact erased permanently after retention"
 	bodyCRMNotFoundRecoverable = "crm contact not live at retention: it may still be restorable in the CRM's recycle bin, nothing was done"
@@ -73,6 +78,19 @@ const (
 	bodyCRMCleanupFailed       = "crm contact cleanup after retention failed"
 	bodyCRMNotFound            = "crm contact not found at retention: nothing to remove"
 	bodyCRMRemovedEarlier      = "crm contact not found when an interrupted cleanup was resumed: an earlier attempt may have removed it"
+	bodyCRMKeptSubscriber      = "crm contact kept for the newsletter after retention: own standard fields emptied, watched until the person unsubscribes"
+	bodyCRMRecreated           = "crm contact erased permanently after retention and made again with only a name and the address, the person stays subscribed to the newsletter"
+
+	// The texts of the cleanup's records when the EXPIRY of an undecided request started it.
+	bodyExpCRMArchived            = "crm contact archived at the request's expiry"
+	bodyExpCRMErased              = "crm contact erased permanently at the request's expiry"
+	bodyExpCRMNotFoundRecoverable = "crm contact not live at the request's expiry: it may still be restorable in the CRM's recycle bin, nothing was done"
+	bodyExpCRMCleared             = "crm contact properties cleared at the request's expiry"
+	bodyExpCRMCleanupStarted      = "crm contact cleanup at the request's expiry started"
+	bodyExpCRMCleanupFailed       = "crm contact cleanup at the request's expiry failed"
+	bodyExpCRMNotFound            = "crm contact not found at the request's expiry: nothing to remove"
+	bodyExpCRMKeptSubscriber      = "crm contact kept for the newsletter at the request's expiry: own standard fields emptied, watched until the person unsubscribes"
+	bodyExpCRMRecreated           = "crm contact erased permanently at the request's expiry and made again with only a name and the address, the person stays subscribed to the newsletter"
 
 	// The texts of the cleanup's records when the request's DELETION started it (a decider's delete): they say "at the request's deletion",
 	// never "after retention", which did not happen. The retention texts above stay letter for letter.
@@ -83,6 +101,8 @@ const (
 	bodyDelCRMCleanupStarted                           = "crm contact cleanup at the request's deletion started"
 	bodyDelCRMCleanupFailed                            = "crm contact cleanup at the request's deletion failed"
 	bodyDelCRMNotFound                                 = "crm contact not found at the request's deletion: nothing to remove"
+	bodyDelCRMKeptSubscriber                           = "crm contact kept for the newsletter at the request's deletion: own standard fields emptied, watched until the person unsubscribes"
+	bodyDelCRMRecreated                                = "crm contact erased permanently at the request's deletion and made again with only a name and the address, the person stays subscribed to the newsletter"
 	reasonRetentionBlock          plumbingevent.Reason = "RetentionBlocked"
 	reasonRetentionDelete         plumbingevent.Reason = "RetentionDeleted"
 	actionRetention               plumbingevent.Action = "Retention"
@@ -103,48 +123,8 @@ type decisionSink interface {
 	Record(ctx context.Context, ev audit.Event)
 }
 
-// ackedSink confirms a record through the OTLP exporter's acknowledgements.
-type ackedSink struct {
-	em    *audit.Emitter
-	acks  *auditing.Acks
-	flush func(context.Context) error
-}
-
-func (s ackedSink) Confirm(ctx context.Context, ev audit.Event) bool {
-	if s.em == nil || s.acks == nil {
-		return false
-	}
-	key := auditing.AckKey(ev.Action, ev.ObjectUID, ev.ObjectResourceVersion)
-	if ev.RecordPhase != "" {
-		// A record of a change with an intent and a result (v0.25.0) is acknowledged under its record key.
-		key = ev.RecordKey()
-	}
-	s.acks.Forget(key)
-	if err := s.em.EmitChecked(ctx, ev); err != nil {
-		return false
-	}
-	if s.flush != nil {
-		fctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		_ = s.flush(fctx) // what counts is the acknowledgement, not this error
-		cancel()
-	}
-	// The exporter may answer a moment after a flush that did not wait for it.
-	for i := 0; i < 20 && !s.acks.Confirmed(key); i++ {
-		select {
-		case <-ctx.Done():
-			return false
-		case <-time.After(100 * time.Millisecond):
-		}
-	}
-	return s.acks.Confirmed(key)
-}
-
-// Record emits ev without waiting for the sink: the result of a change already made.
-func (s ackedSink) Record(ctx context.Context, ev audit.Event) {
-	if s.em != nil {
-		_ = s.em.EmitChecked(ctx, ev)
-	}
-}
+// ackedSink confirms a record through the OTLP exporter's acknowledgements (shared with the other controllers).
+type ackedSink = auditing.AckedSink
 
 // intentOf is ev as the INTENT of a change: written before it, with no outcome, under the request id of the change.
 func intentOf(ev audit.Event, requestID string) audit.Event {
@@ -182,17 +162,21 @@ func newRetentionMetrics(mp metric.MeterProvider) (*retentionMetrics, error) {
 }
 
 type retention struct {
-	c        *connector
-	after    time.Duration
-	interval time.Duration
-	sink     decisionSink
-	log      logging.Logger
-	m        *retentionMetrics
+	c     *connector
+	after time.Duration
+	// undecided is the period after which a request nobody decided expires; zero is off. after may be zero while this is set: then decided
+	// requests are never deleted by the sweep.
+	undecided time.Duration
+	interval  time.Duration
+	sink      decisionSink
+	log       logging.Logger
+	m         *retentionMetrics
+	held      *overdue.Gauge // the deletions that are due and held back (only with a period on)
 }
 
 // newRetention returns the sweep, or nil when retention is off.
 func newRetention(c *connector, interval time.Duration, sink decisionSink, mp metric.MeterProvider, log logging.Logger) (*retention, error) {
-	if c.opts.RetentionAfterDecision <= 0 {
+	if c.opts.RetentionAfterDecision <= 0 && c.opts.RetentionUndecidedAfter <= 0 {
 		return nil, nil
 	}
 	if interval <= 0 || interval > retentionMaxInterval {
@@ -202,7 +186,14 @@ func newRetention(c *connector, interval time.Duration, sink decisionSink, mp me
 	if err != nil {
 		return nil, err
 	}
-	return &retention{c: c, after: c.opts.RetentionAfterDecision, interval: interval, sink: sink, log: log, m: m}, nil
+	if mp == nil {
+		mp = otel.GetMeterProvider()
+	}
+	g, err := overdue.New(mp, tracerName, overdue.KindAccessRequest, heldReasons, 3*interval+10*time.Second, c.now)
+	if err != nil {
+		return nil, fmt.Errorf("cannot register the held-back gauge: %w", err)
+	}
+	return &retention{c: c, after: c.opts.RetentionAfterDecision, undecided: c.opts.RetentionUndecidedAfter, interval: interval, sink: sink, log: log, m: m, held: g}, nil
 }
 
 // Start sweeps now and then every interval, until ctx is done. A failed pass is logged and
@@ -234,7 +225,43 @@ func (r *retention) sweep(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("request %s: %w", l.Items[i].Name, err))
 		}
 	}
+	// What is held back, from the objects as they are after this pass. Only the leader sweeps, so only the leader reports.
+	if after := (&accessrequestv1alpha1.AccessRequestList{}); r.c.kube.List(ctx, after, client.InNamespace(r.c.opts.Namespace)) == nil {
+		r.held.Set(r.heldBack(after.Items))
+	}
 	return errors.Join(errs...)
+}
+
+// heldReasons are the reasons a deletion is held back for, as the gauge names them; any other is "Other".
+var heldReasons = []string{
+	string(accessrequestv1alpha1.ReasonAuditRecordNotConfirmed),
+	string(accessrequestv1alpha1.ReasonProvisioningInProgress),
+	string(accessrequestv1alpha1.ReasonCRMCleanupPending),
+}
+
+// heldBack are the requests whose deletion is due and kept (RetentionBlocked), each with when it was due.
+func (r *retention) heldBack(items []accessrequestv1alpha1.AccessRequest) []overdue.Item {
+	var out []overdue.Item
+	for i := range items {
+		cr := &items[i]
+		c := cr.GetCondition(accessrequestv1alpha1.TypeRetentionBlocked)
+		if c.Status != metav1.ConditionTrue || !cr.DeletionTimestamp.IsZero() {
+			continue
+		}
+		var due time.Time
+		switch {
+		case cr.Status.Expiry != nil && cr.Status.Expiry.StartedAt != nil:
+			due = cr.Status.Expiry.StartedAt.Time
+		case cr.Status.UndecidedExpiresAt != nil && cr.Spec.Decision == accessrequestv1alpha1.DecisionPending:
+			due = cr.Status.UndecidedExpiresAt.Time
+		case cr.Status.DecidedAt != nil && r.after > 0:
+			due = cr.Status.DecidedAt.Add(r.after)
+		default:
+			continue
+		}
+		out = append(out, overdue.Item{Reason: string(c.Reason), DueAt: due})
+	}
+	return out
 }
 
 // decided reports whether the request carries an attributed, settled decision: the stamp
@@ -269,6 +296,43 @@ func inFlight(cr *accessrequestv1alpha1.AccessRequest) bool {
 		(cr.Status.Phase == accessrequestv1alpha1.PhaseApproved || cr.Status.Phase == accessrequestv1alpha1.PhaseUserCreated)
 }
 
+// sequenceOpen: the contact of the request is being erased and made again (a phase is stored).
+func sequenceOpen(cr *accessrequestv1alpha1.AccessRequest) bool {
+	return cr.Status.CRM != nil && cr.Status.CRM.RecreatePhase != ""
+}
+
+// holdUnsettled keeps a request with an open sequence whose decision is not settled (a pending one, a stamp that is stale, missing or a
+// ServiceAccount's, or the reconciler has not answered the change yet): nothing is acted on, but a contact that is erased and not made again
+// must be seen. A decision changed a moment ago warns once until the reconciler has answered it.
+func (r *retention) holdUnsettled(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest) error {
+	return r.holdSequence(ctx, cr, r.c.now(), accessrequestv1alpha1.ReasonCRMCleanupPending,
+		"the decision of the request is not settled (pending, or not attributed, or not answered yet): the sequence waits for it")
+}
+
+// handBack gives the CRM copy back to the reconciler when a decision changed after a cleanup had begun and failed (the CRM away, a
+// sequence given up before the erase): the new decision dates the decision anew, the window has not ended, and the marks of the begun cleanup
+// (crmHandedOver reads them) would stop every CRM write, the outcome of the new decision included, until it does. It is decided from what is
+// stored and not from an error of the pass, so a restart loses nothing. NOT when the cleanup's intent is still stored (the process ended between the
+// intent and the result: the CRM may have acted), nor when the cleanup is done, nor while a sequence is open: those stay until the window ends.
+// The stored contact id goes too: the cleanup that the window's end begins looks the contact up afresh, and the reconciler may write to
+// another contact meanwhile.
+func (r *retention) handBack(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest) error {
+	st := cr.Status.CRM
+	if st == nil || st.RecreatePhase != "" || st.RetentionDoneAt != nil || st.RetentionIntentAt != nil {
+		return nil
+	}
+	if st.CleanupStartedBy == "" && st.RetentionFailures == 0 && st.RetentionNextAttemptAt == nil && st.RetentionRequestID == "" {
+		return nil
+	}
+	return r.patchStatusAfterCRM(ctx, cr, "hand back", func(s *accessrequestv1alpha1.AccessRequestStatus) {
+		if s.CRM == nil {
+			return
+		}
+		s.CRM.CleanupStartedBy, s.CRM.RetentionFailures, s.CRM.RetentionNextAttemptAt = "", 0, nil
+		s.CRM.RetentionRequestID, s.CRM.RetentionContactID = "", ""
+	})
+}
+
 func (r *retention) one(ctx context.Context, name string) error {
 	tr := r.c.tracer
 	if tr == nil {
@@ -282,26 +346,69 @@ func (r *retention) one(ctx context.Context, name string) error {
 	if err := r.c.reader.Get(ctx, client.ObjectKey{Namespace: r.c.opts.Namespace, Name: name}, cr); err != nil {
 		return client.IgnoreNotFound(err)
 	}
-	if !cr.DeletionTimestamp.IsZero() || cr.Spec.Decision == accessrequestv1alpha1.DecisionPending || !decided(cr) {
+	if !cr.DeletionTimestamp.IsZero() {
+		return nil
+	}
+	// A request nobody decided: it expires when undecidedAfter is set. Once its expiry is recorded it goes on to its end whatever the decision says
+	// (the CRD refuses a change of decision from then on).
+	// An expiry that is locked goes on to its end even when undecidedAfter has been switched off since.
+	if cr.Status.Expiry != nil || (r.undecided > 0 && cr.Spec.Decision == accessrequestv1alpha1.DecisionPending) {
+		return r.expire(ctx, cr)
+	}
+	if cr.Spec.Decision == accessrequestv1alpha1.DecisionPending || !decided(cr) {
+		if sequenceOpen(cr) {
+			return r.holdUnsettled(ctx, cr)
+		}
+		return nil
+	}
+	if r.after <= 0 {
 		return nil
 	}
 
 	now := r.c.now()
+	// A sequence that erases the contact and makes it again, once begun, is continued by every pass, whatever the window says: a decision
+	// that changed in the middle of it dates the decision anew (and with it the window), and the sequence must not stand still for that long.
+	open := sequenceOpen(cr)
+	holdIt := r.hold
+	if open {
+		holdIt = r.holdSequence
+	}
 	if !recorded(cr) {
 		if !r.sink.Confirm(ctx, r.withPreview(ctx, decisionEvent(cr))) {
-			return r.hold(ctx, cr, now, accessrequestv1alpha1.ReasonAuditRecordNotConfirmed,
+			return holdIt(ctx, cr, now, accessrequestv1alpha1.ReasonAuditRecordNotConfirmed,
 				"the audit record of the decision is not confirmed: the audit plane is off or the sink did not accept it")
 		}
 		at := metav1.NewTime(now)
-		if err := r.patchStatus(ctx, cr, func(s *accessrequestv1alpha1.AccessRequestStatus) {
-			s.Audit = &accessrequestv1alpha1.AuditStatus{DecisionRecordedAt: &at, RecordedDecidedAt: cr.Status.DecidedAt.DeepCopy()}
+		decided := cr.Status.DecidedAt.DeepCopy() // the decision the record is about: another one made meanwhile needs its own record
+		if err := r.patchStatusAfterCRM(ctx, cr, "the decision record", func(s *accessrequestv1alpha1.AccessRequestStatus) {
+			s.Audit = &accessrequestv1alpha1.AuditStatus{DecisionRecordedAt: &at, RecordedDecidedAt: decided}
 		}); err != nil {
 			return fmt.Errorf("the decision record was confirmed but cannot be persisted: %w", err)
+		}
+		if !recorded(cr) {
+			return nil // the decision changed while its record was made: the next pass records and judges the new one
 		}
 		r.log.Info("Decision record confirmed in the audit trail", "request", cr.Name)
 	}
 
+	if open {
+		// The sequence touches only the CRM: an account that is still being provisioned is not disturbed by it.
+		if r.c.crm == nil {
+			return r.holdSequence(ctx, cr, now, accessrequestv1alpha1.ReasonCRMCleanupPending,
+				"the contact of this request is being erased and made again and the CRM copy is switched off: the request is kept until it is switched on again")
+		}
+		if ok, err := r.cleanCRM(ctx, cr, now, accessrequestv1alpha1.CRMCleanupStartedByRetention, func(reason commonv1.ConditionReason, why string) error {
+			return r.holdSequence(ctx, cr, now, reason, why)
+		}); !ok {
+			return err
+		}
+	}
 	if now.Sub(cr.Status.DecidedAt.Time) < r.after {
+		// The sequence ended (or none is open) and the window has not: the request stays, the CRM part is recorded as done, and the pass
+		// that finds the window over only deletes the request.
+		if err := r.handBack(ctx, cr); err != nil {
+			return err
+		}
 		return r.release(ctx, cr)
 	}
 	if inFlight(cr) {
@@ -316,6 +423,17 @@ func (r *retention) one(ctx context.Context, name string) error {
 	if r.deleting(ctx, cr) {
 		return nil // a decider deleted the request while the cleanup ran: that deletion goes on by itself, and is not deleted a second time here
 	}
+	// The decision is looked at once more: the cleanup takes a while, and a decision that changed meanwhile dates the decision anew. Such a
+	// request is not deleted by this pass; the next one judges it by its new decision. The deletion below carries the resource version of this
+	// read, so a change after it is refused by the API server.
+	fresh := &accessrequestv1alpha1.AccessRequest{}
+	if err := r.c.reader.Get(ctx, client.ObjectKeyFromObject(cr), fresh); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if fresh.UID != cr.UID || !decided(fresh) || !recorded(fresh) || now.Sub(fresh.Status.DecidedAt.Time) < r.after || inFlight(fresh) {
+		return nil
+	}
+	cr = fresh
 	// The deletion is recorded twice, with one request id: the intent, which the sink must accept BEFORE the request is
 	// deleted, and the result, after it.
 	reqID := audit.NewRequestID()
@@ -324,8 +442,8 @@ func (r *retention) one(ctx context.Context, name string) error {
 		return r.hold(ctx, cr, now, accessrequestv1alpha1.ReasonAuditRecordNotConfirmed,
 			"the audit record of the deletion is not confirmed: the audit plane is off or the sink did not accept it")
 	}
-	uid := cr.UID
-	if err := r.c.kube.Delete(ctx, cr, client.Preconditions{UID: &uid}); err != nil {
+	uid, version := cr.UID, cr.ResourceVersion
+	if err := r.c.kube.Delete(ctx, cr, client.Preconditions{UID: &uid, ResourceVersion: &version}); err != nil {
 		// Not found: someone else deleted it; this controller did not, so the result is a failure all the same.
 		out, status := auditing.KubeOutcome(err)
 		failed := resultOf(del, reqID, out)
@@ -361,12 +479,23 @@ func (r *retention) hold(ctx context.Context, cr *accessrequestv1alpha1.AccessRe
 	if now.Sub(cr.Status.DecidedAt.Time) < r.after {
 		return nil
 	}
+	return r.block(ctx, cr, reason, "retention is on and this request is past its window, but it is kept: "+why+"; retried each pass")
+}
+
+// holdSequence is hold for a request whose contact is being erased and made again: it reports at any time, inside the window too, because a
+// sequence that stands still (an erased contact that is not made again) must be seen, and nothing else would show it.
+func (r *retention) holdSequence(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest, _ time.Time,
+	reason commonv1.ConditionReason, why string) error {
+	return r.block(ctx, cr, reason, "the contact of this request is being erased and made again, and the sequence cannot go on: "+why+"; retried each pass")
+}
+
+// block records the condition RetentionBlocked with the message, a Warning event when it first turns True or changes reason, and a count.
+func (r *retention) block(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest, reason commonv1.ConditionReason, msg string) error {
 	r.m.blocked.Add(ctx, 1, metric.WithAttributes(otelattribute.String("reason", string(reason))))
 	cur := cr.GetCondition(accessrequestv1alpha1.TypeRetentionBlocked)
 	if cur.Status == metav1.ConditionTrue && cur.Reason == reason {
 		return nil
 	}
-	msg := "retention is on and this request is past its window, but it is kept: " + why + "; retried each pass"
 	err := r.patchStatus(ctx, cr, func(s *accessrequestv1alpha1.AccessRequestStatus) {
 		s.SetConditions(commonv1.Condition{Type: accessrequestv1alpha1.TypeRetentionBlocked, Status: metav1.ConditionTrue,
 			LastTransitionTime: metav1.Now(), Reason: reason, Message: msg})
@@ -520,15 +649,18 @@ func deletionEvent(cr *accessrequestv1alpha1.AccessRequest) audit.Event {
 
 // crmTexts are the bodies of the cleanup's audit records for one way the cleanup was started.
 type crmTexts struct {
-	archived, erased, notFoundRecoverable, cleared, started, failed, notFound, removedEarlier string
+	archived, erased, notFoundRecoverable, cleared, started, failed, notFound, removedEarlier, keptSubscriber, recreated string
 }
 
 // crmTextsFor is the ONE place that chooses the texts by how the cleanup was started (status.crm.cleanupStartedBy; empty is retention).
 func crmTextsFor(cr *accessrequestv1alpha1.AccessRequest) crmTexts {
-	if cr.Status.CRM != nil && cr.Status.CRM.CleanupStartedBy == accessrequestv1alpha1.CRMCleanupStartedByDeletion {
-		return crmTexts{bodyDelCRMArchived, bodyDelCRMErased, bodyDelCRMNotFoundRecoverable, bodyDelCRMCleared, bodyDelCRMCleanupStarted, bodyDelCRMCleanupFailed, bodyDelCRMNotFound, bodyCRMRemovedEarlier}
+	if cr.Status.CRM != nil && cr.Status.CRM.CleanupStartedBy == accessrequestv1alpha1.CRMCleanupStartedByExpiry {
+		return crmTexts{bodyExpCRMArchived, bodyExpCRMErased, bodyExpCRMNotFoundRecoverable, bodyExpCRMCleared, bodyExpCRMCleanupStarted, bodyExpCRMCleanupFailed, bodyExpCRMNotFound, bodyCRMRemovedEarlier, bodyExpCRMKeptSubscriber, bodyExpCRMRecreated}
 	}
-	return crmTexts{bodyCRMArchived, bodyCRMErased, bodyCRMNotFoundRecoverable, bodyCRMCleared, bodyCRMCleanupStarted, bodyCRMCleanupFailed, bodyCRMNotFound, bodyCRMRemovedEarlier}
+	if cr.Status.CRM != nil && cr.Status.CRM.CleanupStartedBy == accessrequestv1alpha1.CRMCleanupStartedByDeletion {
+		return crmTexts{bodyDelCRMArchived, bodyDelCRMErased, bodyDelCRMNotFoundRecoverable, bodyDelCRMCleared, bodyDelCRMCleanupStarted, bodyDelCRMCleanupFailed, bodyDelCRMNotFound, bodyCRMRemovedEarlier, bodyDelCRMKeptSubscriber, bodyDelCRMRecreated}
+	}
+	return crmTexts{bodyCRMArchived, bodyCRMErased, bodyCRMNotFoundRecoverable, bodyCRMCleared, bodyCRMCleanupStarted, bodyCRMCleanupFailed, bodyCRMNotFound, bodyCRMRemovedEarlier, bodyCRMKeptSubscriber, bodyCRMRecreated}
 }
 
 // A holdFunc keeps the request for a reason and says why.
@@ -542,18 +674,11 @@ type holdFunc func(reason commonv1.ConditionReason, why string) error
 func (r *retention) cleanCRM(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest, now time.Time, startedBy string, hold holdFunc) (bool, error) {
 	st := cr.Status.CRM
 	if st == nil || st.RetentionDoneAt == nil {
-		if st != nil && st.RecreatePhase != "" {
-			// A later release began to erase the contact and make it again, and this release was started after it (a step back): the request is
-			// kept and the contact is not touched, so that nothing is lost. Whatever this release did to it (a second erase, an archive) would
-			// leave the person missing from the CRM without having unsubscribed.
-			return false, hold(accessrequestv1alpha1.ReasonCRMCleanupPending,
-				"the contact of this request is being erased and made again by a later release of the controller: this release keeps the request and leaves the contact alone until that release is back")
-		}
 		if st != nil && st.RetentionNextAttemptAt != nil && now.Before(st.RetentionNextAttemptAt.Time) {
 			return false, hold(accessrequestv1alpha1.ReasonCRMCleanupPending,
 				"the CRM copy of the request is not cleaned up yet (the CRM did not answer, refused, or gave no clear answer): the request holds the only link to the contact")
 		}
-		if startedBy == accessrequestv1alpha1.CRMCleanupStartedByRetention && r.deleting(ctx, cr) {
+		if startedBy != accessrequestv1alpha1.CRMCleanupStartedByDeletion && r.deleting(ctx, cr) {
 			return false, nil // the request is being deleted: the deletion runs this cleanup (nothing was started here)
 		}
 		// The cleanup is recorded twice, with one request id: the intent, which the sink must accept BEFORE the CRM is
@@ -598,7 +723,7 @@ func (r *retention) cleanCRM(ctx context.Context, cr *accessrequestv1alpha1.Acce
 				return false, fmt.Errorf("the audit intent of the CRM cleanup was confirmed but cannot be persisted: %w", err)
 			}
 		}
-		if startedBy == accessrequestv1alpha1.CRMCleanupStartedByRetention && r.deleting(ctx, cr) {
+		if startedBy != accessrequestv1alpha1.CRMCleanupStartedByDeletion && r.deleting(ctx, cr) {
 			return false, nil // a deletion arrived after the intent: it finishes this cleanup, closing the same intent
 		}
 		result, err := r.crmCleanup(ctx, cr)
@@ -623,10 +748,24 @@ func (r *retention) cleanCRM(ctx context.Context, cr *accessrequestv1alpha1.Acce
 			msg := "the CRM copy of the request is not cleaned up yet (the CRM did not answer or refused): the request holds the only link to the contact"
 			var unclear *crm.UnclearError
 			var action *crm.ActionError
-			if errors.As(err, &action) {
+			var formRefused *crm.FormRefusedError
+			var waiting *recreateWait
+			var abandoned *recreateAbandoned
+			if errors.As(err, &abandoned) {
+				msg = "the CRM copy of the request is not cleaned up yet (" + abandoned.Error() + "): the request holds the only link to the contact"
+			} else if errors.As(err, &formRefused) {
+				msg = "the CRM copy of the request is not cleaned up yet (" + formRefused.Error() + "): the request holds the only link to the contact"
+			} else if errors.As(err, &waiting) {
+				msg = "the CRM copy of the request is not cleaned up yet (" + waiting.Error() + "): the request holds the only link to the contact"
+			} else if errors.As(err, &action) {
 				msg = "the CRM copy of the request is not cleaned up yet (" + action.Needed + "): the request holds the only link to the contact"
 			} else if errors.As(err, &unclear) {
 				msg = "the CRM copy of the request is not cleaned up yet (the CRM gave no clear answer whether the contact is subscribed to the newsletter, so it is left untouched): the request holds the only link to the contact"
+			}
+			if abandoned != nil && abandoned.decisionChanged {
+				// Nothing was erased and the decision is another one: no warning. The failed attempt is handed back by the sweep (handBack),
+				// from what is stored, so that the copy goes on the normal way for the new decision.
+				return false, perr
 			}
 			if herr := hold(accessrequestv1alpha1.ReasonCRMCleanupPending, msg); herr != nil {
 				return false, herr
@@ -648,6 +787,9 @@ func (r *retention) cleanCRM(ctx context.Context, cr *accessrequestv1alpha1.Acce
 			}
 			s.CRM.RetentionDoneAt, s.CRM.RetentionResult = &at, result
 			s.CRM.RetentionFailures, s.CRM.RetentionNextAttemptAt = 0, nil
+			// The sequence that erases a contact and makes it again ends in the SAME patch that records the cleanup as done: were the
+			// phase cleared first, a pass after a lost patch would find the NEW contact (made after the copy, subscribed) and take it for ours.
+			s.CRM.RecreatePhase, s.CRM.RecreateOldContactID, s.CRM.RecreateNewContactID = "", "", ""
 		}); err != nil {
 			return false, fmt.Errorf("the CRM cleanup was done (%s) but cannot be persisted: %w", result, err)
 		}
@@ -731,6 +873,10 @@ func crmCleanupEvent(cr *accessrequestv1alpha1.AccessRequest, provider string) a
 		ev.Message, ev.Verb, ev.HTTPMethod = t.notFoundRecoverable, "get", "GET"
 	case accessrequestv1alpha1.CRMCleanupCleared:
 		ev.Message, ev.Verb, ev.HTTPMethod = t.cleared, "patch", "PATCH"
+	case accessrequestv1alpha1.CRMCleanupKeptSubscriber:
+		ev.Message, ev.Verb, ev.HTTPMethod = t.keptSubscriber, "patch", "PATCH"
+	case accessrequestv1alpha1.CRMCleanupRecreated:
+		ev.Message, ev.Verb, ev.HTTPMethod = t.recreated, "delete", "POST" // the intent's verb is delete: the permanent delete is a POST
 	case accessrequestv1alpha1.CRMCleanupRemovedEarlier:
 		ev.Message, ev.Verb, ev.HTTPMethod = t.removedEarlier, "delete", "DELETE" // the intent's verb: intent and result describe one change (the body says this pass only read)
 	default:
@@ -744,6 +890,18 @@ func crmCleanupEvent(cr *accessrequestv1alpha1.AccessRequest, provider string) a
 // error (the CRM down, the token missing, a status other than expected) leaves the request kept
 // with the condition RetentionBlocked/CRMCleanupPending and a doubling backoff.
 func (r *retention) crmCleanup(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest) (string, error) {
+	return r.crmCleanupWith(ctx, cr, true)
+}
+
+// afterAbandon: a sequence that is not needed (nothing was erased) is followed, in the same pass, by the ordinary cleanup, so that the
+// request ends with one intent and one result. A changed decision is read afresh by the next pass instead.
+func afterAbandon(err error, again bool) bool {
+	var ab *recreateAbandoned
+	return again && errors.As(err, &ab) && !ab.decisionChanged
+}
+
+// crmCleanupWith is crmCleanup; recreate false never starts the sequence.
+func (r *retention) crmCleanupWith(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest, recreate bool) (string, error) {
 	o := crm.Origin{Portal: cr.Spec.Source == accessrequestv1alpha1.SourcePortal}
 	if st := cr.Status.CRM; st != nil {
 		// The first attempt's time, stored before the form was sent, when there is one: a repeated copy or a lost answer may have created the
@@ -757,7 +915,7 @@ func (r *retention) crmCleanup(ctx context.Context, cr *accessrequestv1alpha1.Ac
 			o.CopiedAt = &t
 		}
 	}
-	switch cr.Spec.Decision {
+	switch settingDecision(cr) {
 	case accessrequestv1alpha1.DecisionApproved:
 		o.Decision = crm.DecisionApproved
 	case accessrequestv1alpha1.DecisionRejected:
@@ -779,5 +937,240 @@ func (r *retention) crmCleanup(ctx context.Context, cr *accessrequestv1alpha1.Ac
 			s.CRM.RetentionContactID = id
 		})
 	}
-	return r.c.crm.Cleanup(ctx, crmRequest(cr), o)
+	keeper, keeps := r.c.crm.(crm.SubscriberKeeper)
+	rc, recreates := r.c.crm.(crm.Recreater)
+	recreates = recreates && keeps && recreate && o.Decision == crm.DecisionRejected
+	if cr.Status.CRM != nil && cr.Status.CRM.RecreatePhase != "" {
+		// An earlier pass began to erase the contact and make it again: it goes on from the phase it stored and never looks at the contact
+		// as a copy to clean up (the new contact is made after the copy and subscribed: it would pass for ours and be erased again).
+		if !keeps || rc == nil {
+			return "", errors.New("the contact of this request is being erased and made again, and the CRM provider cannot continue it: the request is kept")
+		}
+		res, err := r.recreate(ctx, cr, rc, keeper)
+		if afterAbandon(err, recreate) {
+			return r.crmCleanupWith(ctx, cr, false)
+		}
+		return res, err
+	}
+	o.CanRecreate = recreates
+	if keeps && o.Decision == crm.DecisionRejected {
+		// A contact that an earlier refused request kept for the newsletter is treated like the first time. Never for an approved
+		// person: an approved person's contact is kept, not watched.
+		o.Watched = func(ctx context.Context, id string) bool {
+			return isWatchedContact(ctx, r.c.reader, cr.Namespace, r.c.crm.Name(), id)
+		}
+	}
+	result, err := r.c.crm.Cleanup(ctx, crmRequest(cr), o)
+	if err != nil || !keeps {
+		return result, err
+	}
+	if result == crm.ResultMakeAgain {
+		res, err := r.recreate(ctx, cr, rc, keeper)
+		if afterAbandon(err, recreate) {
+			return r.crmCleanupWith(ctx, cr, false)
+		}
+		return res, err
+	}
+	id := ""
+	if cr.Status.CRM != nil {
+		id = cr.Status.CRM.RetentionContactID
+	}
+	switch {
+	case result == crm.ResultKeptSubscriber:
+		// The object is written BEFORE the request's cleanup is recorded as done: the request holds the only link to the contact, and
+		// goes once that is recorded. Written again by a retry of this cleanup, it exists already: done.
+		removal := keeper.RemovalFor(o.Decision)
+		if id == "" || (removal != accessrequestv1alpha1.CRMSubscriberRemovalArchive && removal != accessrequestv1alpha1.CRMSubscriberRemovalErase) {
+			return "", errors.New("the contact is kept for the newsletter but there is no id or no removal to watch it with")
+		}
+		if err := watchContactWith(ctx, r.c.kube, cr.Namespace, r.c.crm.Name(), id, removal, r.c.now(), newsletterConsentOf(cr)); err != nil {
+			return "", fmt.Errorf("cannot write the object that watches the kept contact: %w", err)
+		}
+	case o.Decision == crm.DecisionApproved && id != "":
+		// An approved person is kept: a watching that an earlier, refused request left on this contact ends for good (the outcome update
+		// ended it already when it could; this is the last net).
+		if _, err := endWatching(ctx, r.c.kube, r.c.reader, cr.Namespace, r.c.crm.Name(), id); err != nil {
+			return "", fmt.Errorf("cannot end the watching of an approved person's contact: %w", err)
+		}
+	}
+	return result, nil
+}
+
+// settingDecision is the decision whose CRM setting a request's cleanup follows: its own, and for a request that expired undecided (its
+// expiry locked) rejected, so that an expired request takes the path of a rejected one, whatever is written to spec.decision afterwards. The
+// ONE place that maps a request to that setting: every question the cleanup and the erase-and-make-again sequence ask about a decision goes
+// through it.
+func settingDecision(cr *accessrequestv1alpha1.AccessRequest) string {
+	if cr.Status.Expiry != nil {
+		return accessrequestv1alpha1.DecisionRejected
+	}
+	return cr.Spec.Decision
+}
+
+// minExpiryDelay: nothing expires earlier than this after its date was first shown in the status.
+const minExpiryDelay = hold.MinHold
+
+// expiryDates works out when a request that nobody decided expires: its creation plus the period, and never earlier than 24 hours after the
+// date was first shown. A date that comes out EARLIER than the one shown (a shorter setting) is shown again from now: the 24 hours start over.
+// It returns the date and the time it was first shown, and whether either differs from the status.
+func expiryDates(cr *accessrequestv1alpha1.AccessRequest, period time.Duration, now time.Time) (expires, shown time.Time, changed bool) {
+	st := cr.Status
+	var prevDue, prevShown *time.Time
+	if st.UndecidedExpiresAt != nil {
+		prevDue = &st.UndecidedExpiresAt.Time
+	}
+	if st.UndecidedShownAt != nil {
+		prevShown = &st.UndecidedShownAt.Time
+	}
+	return hold.Due(cr.CreationTimestamp.Add(period), prevDue, prevShown, minExpiryDelay, now)
+}
+
+// expire is the path of a request that nobody decided. Until its expiry record is confirmed an administrator's decision wins; from then on the
+// expiry is final. The steps are those of a rejected request's retention: the record, the CRM cleanup by the rejected setting, the deletion.
+func (r *retention) expire(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest) error {
+	now := r.c.now()
+	if cr.Status.Expiry == nil {
+		expires, shown, changed := expiryDates(cr, r.undecided, now)
+		if changed {
+			e, sh := metav1.NewTime(expires), metav1.NewTime(shown)
+			if err := r.patchStatus(ctx, cr, func(s *accessrequestv1alpha1.AccessRequestStatus) {
+				s.UndecidedExpiresAt, s.UndecidedShownAt = &e, &sh
+			}); err != nil {
+				return fmt.Errorf("cannot store the expiry date: %w", err)
+			}
+		}
+		if now.Before(expires) {
+			if sequenceOpen(cr) {
+				return r.holdUnsettled(ctx, cr) // not expired yet: the sequence waits for a decision, or for the expiry
+			}
+			return r.release(ctx, cr)
+		}
+		// LOCK first, with the resource version checked: from now the CRD refuses a decision, and a decision made since the read makes this write
+		// fail, so that no record of an expiry is written for a request that was decided.
+		at := metav1.NewTime(now)
+		reqID := audit.NewRequestID()
+		if err := r.patchStatus(ctx, cr, func(s *accessrequestv1alpha1.AccessRequestStatus) {
+			s.Expiry = &accessrequestv1alpha1.ExpiryStatus{StartedAt: &at, RequestID: reqID}
+		}); err != nil {
+			return fmt.Errorf("the expiry cannot be locked (a decision may have been made: it wins): %w", err)
+		}
+	}
+	late := false // a decision written after the lock is said once a pass, also when it arrives while this pass runs
+	reportLate := func(o *accessrequestv1alpha1.AccessRequest) {
+		if late || o.Spec.Decision == accessrequestv1alpha1.DecisionPending {
+			return
+		}
+		late = true
+		r.c.rec.Event(o, plumbingevent.Warning(reasonRetentionBlock, actionRetention,
+			errors.New("a decision was written after the request's expiry was recorded: it is ignored, the request is deleted")))
+	}
+	reportLate(cr)
+	if cr.Status.Expiry.RecordedAt == nil {
+		reqID := cr.Status.Expiry.RequestID
+		if reqID == "" {
+			return errors.New("the expiry is locked without a request id")
+		}
+		// A result with the stored request id: a record made twice (a crash before it is noted) has the same key, and a reader counts it once.
+		ev := resultOf(expiryEvent(cr), reqID, audit.OutcomeSuccess)
+		if !r.sink.Confirm(ctx, r.withPreview(ctx, ev)) {
+			return r.holdUndecided(ctx, cr, accessrequestv1alpha1.ReasonAuditRecordNotConfirmed,
+				"the audit record of the expiry is not confirmed: the audit plane is off or the sink did not accept it")
+		}
+		at := metav1.NewTime(now)
+		// The record is made and the lock is final: another writer of the request in between only means "read again", or the next pass would
+		// ask for the same record once more.
+		if err := r.patchStatusAfterCRM(ctx, cr, "the expiry record", func(s *accessrequestv1alpha1.AccessRequestStatus) {
+			if s.Expiry != nil && s.Expiry.RequestID == reqID {
+				s.Expiry.RecordedAt = &at
+			}
+		}); err != nil {
+			return fmt.Errorf("the expiry record was confirmed but cannot be persisted: %w", err)
+		}
+		if cr.Status.Expiry == nil || cr.Status.Expiry.RecordedAt == nil {
+			return errors.New("the expiry record was confirmed but the request holds another expiry")
+		}
+		r.log.Info("A request nobody decided expired; its record is confirmed in the audit trail", "request", cr.Name)
+	}
+	// From here the steps of a rejected request: a sequence that erases the contact and makes it again is reported while it stands still, and
+	// the request (the only link to the contact) is not deleted while it is open.
+	holdIt := r.holdUndecided
+	if sequenceOpen(cr) {
+		holdIt = func(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest, reason commonv1.ConditionReason, why string) error {
+			return r.holdSequence(ctx, cr, now, reason, why)
+		}
+		if r.c.crm == nil {
+			return holdIt(ctx, cr, accessrequestv1alpha1.ReasonCRMCleanupPending,
+				"the contact of this request is being erased and made again and the CRM copy is switched off: the request is kept until it is switched on again")
+		}
+	}
+	if r.c.crm != nil {
+		if ok, err := r.cleanCRM(ctx, cr, now, accessrequestv1alpha1.CRMCleanupStartedByExpiry, func(reason commonv1.ConditionReason, why string) error { return holdIt(ctx, cr, reason, why) }); !ok {
+			return err
+		}
+	}
+	if r.deleting(ctx, cr) {
+		return nil
+	}
+	reqID := ""
+	if cr.Status.Expiry != nil {
+		reqID = cr.Status.Expiry.RequestID
+	}
+	if reqID == "" {
+		reqID = audit.NewRequestID()
+	}
+	del := r.withPreview(ctx, deletionEvent(cr))
+	del.Message = bodyExpiryDeleted
+	if !r.sink.Confirm(ctx, intentOf(del, reqID)) {
+		return r.holdUndecided(ctx, cr, accessrequestv1alpha1.ReasonAuditRecordNotConfirmed,
+			"the audit record of the deletion is not confirmed: the audit plane is off or the sink did not accept it")
+	}
+	// The delete is bound to the request as it is now (uid and resource version), so a change made in between makes it fail and nothing is lost.
+	fresh := &accessrequestv1alpha1.AccessRequest{}
+	if err := r.c.reader.Get(ctx, client.ObjectKeyFromObject(cr), fresh); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	reportLate(fresh)
+	uid, rv := fresh.UID, fresh.ResourceVersion
+	if err := r.c.kube.Delete(ctx, fresh, client.Preconditions{UID: &uid, ResourceVersion: &rv}); err != nil {
+		out, status := auditing.KubeOutcome(err)
+		failed := resultOf(del, reqID, out)
+		failed.StatusCode = status
+		r.sink.Record(ctx, failed)
+		if kerrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("cannot delete: %w", err)
+	}
+	r.sink.Record(ctx, resultOf(del, reqID, audit.OutcomeSuccess))
+	r.m.deleted.Add(ctx, 1)
+	r.log.Info("Deleted a request that nobody decided, after its expiry", "request", cr.Name, "uid", string(cr.UID))
+	return nil
+}
+
+// holdUndecided keeps an expired request that cannot go on and says why: like hold, without a window to wait for (it has ended).
+func (r *retention) holdUndecided(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest, reason commonv1.ConditionReason, why string) error {
+	r.m.blocked.Add(ctx, 1, metric.WithAttributes(otelattribute.String("reason", string(reason))))
+	cur := cr.GetCondition(accessrequestv1alpha1.TypeRetentionBlocked)
+	if cur.Status == metav1.ConditionTrue && cur.Reason == reason {
+		return nil
+	}
+	msg := "this request expired undecided, but it is kept: " + why + "; retried each pass"
+	err := r.patchStatus(ctx, cr, func(s *accessrequestv1alpha1.AccessRequestStatus) {
+		s.SetConditions(commonv1.Condition{Type: accessrequestv1alpha1.TypeRetentionBlocked, Status: metav1.ConditionTrue,
+			LastTransitionTime: metav1.Now(), Reason: reason, Message: msg})
+	})
+	r.c.rec.Event(cr, plumbingevent.Warning(reasonRetentionBlock, actionRetention, errors.New(msg)))
+	r.log.Info("An expired request is kept", "request", cr.Name, "reason", string(reason))
+	return err
+}
+
+// expiryEvent is the record of the expiry: the controller acts, the request is named by its uid.
+func expiryEvent(cr *accessrequestv1alpha1.AccessRequest) audit.Event {
+	ev := requestEvent(cr)
+	ev.Message = bodyExpired
+	ev.ObjectName = ""
+	ev.Cause.Name = string(cr.UID)
+	ev.Action = auditActionExpire
+	ev.Verb = "update"
+	return ev
 }

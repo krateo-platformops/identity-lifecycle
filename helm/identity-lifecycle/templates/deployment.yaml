@@ -131,7 +131,7 @@ spec:
             {{- if and $.Values.accessRequest.enabled ($.Values.accessRequest.crm).enabled (not ($.Values.accessRequest.retention).afterDecision) }}
             {{- fail "accessRequest.crm.enabled is true but accessRequest.retention.afterDecision is not set: a copy of a requester's data in a CRM is only allowed together with its deletion, so the CRM copy needs retention (e.g. 720h). Set accessRequest.retention.afterDecision, or turn accessRequest.crm.enabled off" }}
             {{- end }}
-            {{- if and $.Values.accessRequest.enabled ($.Values.accessRequest.retention).afterDecision }}
+            {{- if and $.Values.accessRequest.enabled (or ($.Values.accessRequest.retention).afterDecision ($.Values.accessRequest.retention).undecidedAfter) }}
             {{- $on := false }}
             {{- $ep := false }}
             {{- range $.Values.extraEnv }}
@@ -139,7 +139,7 @@ spec:
             {{- if has .name (list "OTEL_EXPORTER_OTLP_ENDPOINT" "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT") }}{{ $ep = true }}{{ end }}
             {{- end }}
             {{- if not (and $on $ep) }}
-            {{- fail "accessRequest.retention.afterDecision is set but the audit plane is off: a request is deleted only once its decision record is confirmed in the audit trail, so retention needs extraEnv OTEL_ENABLED=\"true\" and OTEL_EXPORTER_OTLP_ENDPOINT (or OTEL_EXPORTER_OTLP_LOGS_ENDPOINT). Set both, or clear accessRequest.retention.afterDecision" }}
+            {{- fail "accessRequest.retention.afterDecision or undecidedAfter is set but the audit plane is off: a request is deleted only once its decision (or expiry) record is confirmed in the audit trail, so retention needs extraEnv OTEL_ENABLED=\"true\" and OTEL_EXPORTER_OTLP_ENDPOINT (or OTEL_EXPORTER_OTLP_LOGS_ENDPOINT). Set both, or clear accessRequest.retention.afterDecision" }}
             {{- end }}
             {{- end }}
             {{- range .Values.extraEnv }}

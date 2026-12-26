@@ -131,6 +131,10 @@ The messages name the key, never a value the installer typed.
 - name: IDENTITY_LIFECYCLE_AR_RETENTION_AFTER_DECISION
   value: {{ .retention.afterDecision | quote }}
 {{- end }}
+{{- if (.retention).undecidedAfter }}
+- name: IDENTITY_LIFECYCLE_AR_RETENTION_UNDECIDED_AFTER
+  value: {{ .retention.undecidedAfter | quote }}
+{{- end }}
 - name: IDENTITY_LIFECYCLE_AR_CONFLICT_RETRY_BASE
   value: {{ .conflictRetry.backoffBase | quote }}
 - name: IDENTITY_LIFECYCLE_AR_CONFLICT_RETRY_MAX
@@ -201,6 +205,10 @@ The messages name the key, never a value the installer typed.
   value: "true"
 - name: IDENTITY_LIFECYCLE_AR_CRM_PROVIDER
   value: {{ required "accessRequest.crm.provider is required when accessRequest.crm.enabled (one of: hubspot)" .crm.provider | quote }}
+{{- if (.crm.subscribers).lookEvery }}
+- name: IDENTITY_LIFECYCLE_AR_CRM_SUBSCRIBERS_LOOK_EVERY
+  value: {{ .crm.subscribers.lookEvery | quote }}
+{{- end }}
 {{- if eq .crm.provider "hubspot" }}
 {{- $h := .crm.hubspot }}
 - name: IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_PORTAL_ID
@@ -510,4 +518,50 @@ setting that is at its default: the controller treats an unset variable as off, 
 - name: IDENTITY_LIFECYCLE_UL_SESSION_LIFETIME_SECONDS
   value: {{ int $ul.sessionLifetimeSeconds | quote }}
 {{- end }}
+{{- $del := $ul.accountDeletion | default dict }}
+{{- if $del.afterAccessEnded }}
+{{- if not $mark.enabled }}
+{{- fail "userLifecycle.accountDeletion.afterAccessEnded needs userLifecycle.accessMark.enabled: the policies that make bindings must leave a marked namespace alone before an account is deleted" }}
+{{- end }}
+{{- if ne $ul.search "everywhere" }}
+{{- fail "userLifecycle.accountDeletion.afterAccessEnded needs userLifecycle.search: everywhere: an account is not deleted while bindings may be left that were not looked for" }}
+{{- end }}
+{{- if not (gt (int $ul.sessionLifetimeSeconds) 0) }}
+{{- fail "userLifecycle.accountDeletion.afterAccessEnded needs userLifecycle.sessionLifetimeSeconds above zero: the end of access must be a time" }}
+{{- end }}
+{{- if lt (int (include "identity-lifecycle.durationSeconds" $del.afterAccessEnded)) 86400 }}
+{{- fail "userLifecycle.accountDeletion.afterAccessEnded is less than 24h: an account is not deleted sooner than a day after access ended" }}
+{{- end }}
+{{- $dec := $del.declaredUsers | default dict }}
+{{- if or (not $dec.apiVersion) (not $dec.resource) }}
+{{- fail "userLifecycle.accountDeletion.declaredUsers.apiVersion and .resource are required with afterAccessEnded: the objects that would make the account again are looked for" }}
+{{- end }}
+{{- $on := false }}
+{{- $ep := false }}
+{{- range .Values.extraEnv }}
+{{- if and (eq .name "OTEL_ENABLED") (eq (toString .value) "true") }}{{ $on = true }}{{ end }}
+{{- if has .name (list "OTEL_EXPORTER_OTLP_ENDPOINT" "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT") }}{{ $ep = true }}{{ end }}
+{{- end }}
+{{- if not (and $on $ep) }}
+{{- fail "userLifecycle.accountDeletion.afterAccessEnded is set but the audit plane is off: an account is deleted only once the record that says so is confirmed in the audit trail, so it needs extraEnv OTEL_ENABLED=\"true\" and OTEL_EXPORTER_OTLP_ENDPOINT (or OTEL_EXPORTER_OTLP_LOGS_ENDPOINT)" }}
+{{- end }}
+- name: IDENTITY_LIFECYCLE_UL_ACCOUNT_DELETION_AFTER_ACCESS_ENDED
+  value: {{ $del.afterAccessEnded | quote }}
+- name: IDENTITY_LIFECYCLE_UL_DECLARED_USERS_API_VERSION
+  value: {{ $dec.apiVersion | quote }}
+- name: IDENTITY_LIFECYCLE_UL_DECLARED_USERS_RESOURCE
+  value: {{ $dec.resource | quote }}
+{{- end }}
+{{- end }}
+
+{{/*
+A Go duration (h, m, s only) in whole seconds; 0 when it is not one of those.
+*/}}
+{{- define "identity-lifecycle.durationSeconds" -}}
+{{- $t := 0 }}
+{{- range $m := regexFindAll "[0-9]+(h|m|s)" . -1 }}
+{{- $n := int (regexFind "[0-9]+" $m) }}
+{{- if hasSuffix "h" $m }}{{ $t = add $t (mul $n 3600) }}{{ else if hasSuffix "m" $m }}{{ $t = add $t (mul $n 60) }}{{ else }}{{ $t = add $t $n }}{{ end }}
+{{- end }}
+{{- $t }}
 {{- end }}

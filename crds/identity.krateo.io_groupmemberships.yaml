@@ -122,11 +122,13 @@ spec:
                   one group that has that exact name, top-level or not (two groups with
                   the name is refused, as it always was), and waits while none has it. It
                   then keeps that path. Prefer the path.
+
+                  Immutable, except for its form: a bare name can be changed to the path in
+                  this membership's own status.groupPath, and that path back to its last part
+                  (and to no other value).
+                maxLength: 1024
                 minLength: 1
                 type: string
-                x-kubernetes-validations:
-                - message: group is immutable
-                  rule: self == oldSelf
               identityProvider:
                 description: |-
                   IdentityProvider: the realm, and (deprecated, only for a bare-name group)
@@ -265,6 +267,7 @@ spec:
                 description: |-
                   GroupPath: the path of the group the membership is for: spec.group when
                   it is a path, else the path the bare name resolved to.
+                maxLength: 1024
                 type: string
               member:
                 description: 'Member: whether the user is a direct member of the group.'
@@ -303,6 +306,14 @@ spec:
           rule: has(self.spec.accountId) == has(oldSelf.spec.accountId) || (has(self.spec.accountId)
             && !has(oldSelf.spec.accountId) && !has(oldSelf.spec.username) && has(oldSelf.status)
             && has(oldSelf.status.userId) && self.spec.accountId == oldSelf.status.userId)
+        - message: 'group is immutable; only its form can change: from the bare name
+            to the path in status.groupPath of this membership, or from that path
+            back to its last part'
+          rule: self.spec.group == oldSelf.spec.group || (has(oldSelf.status) && has(oldSelf.status.groupPath)
+            && ((!oldSelf.spec.group.startsWith('/') && self.spec.group.startsWith('/')
+            && self.spec.group == oldSelf.status.groupPath) || (oldSelf.spec.group.startsWith('/')
+            && !self.spec.group.contains('/') && oldSelf.spec.group == oldSelf.status.groupPath
+            && oldSelf.spec.group.endsWith('/' + self.spec.group))))
     served: true
     storage: true
     subresources:

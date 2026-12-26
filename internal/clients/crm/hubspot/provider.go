@@ -228,7 +228,13 @@ func (p *Provider) Cleanup(ctx context.Context, r crm.Request, o crm.Origin) (st
 	// time in milliseconds, so a copy time with a finer part would put the contact a fraction of a second "before" the copy.
 	byUs := mode != RemovalKeep && proven && o.Portal && o.CopiedAt != nil && !ct.CreatedAt.IsZero() && !ct.CreatedAt.Before(o.CopiedAt.Truncate(time.Second))
 	subscribed := false
-	if byUs {
+	// A contact that existed before is treated like one the copy created when it is watched already: a request refused earlier kept it
+	// for the newsletter, and the same person asked again. Only for a request that was refused, and only when the setting removes contacts.
+	watched := false
+	if !byUs && mode != RemovalKeep && o.Watched != nil && o.Watched(ctx, ct.ID) {
+		watched = true
+	}
+	if byUs || watched {
 		if id := p.cfg.NewsletterSubscriptionTypeID; id != 0 {
 			// Removed only after a clear "not subscribed" for exactly this type: any other answer is an error and
 			// nothing is removed. (Without a subscription type the check is not made.)
@@ -253,6 +259,12 @@ func (p *Provider) Cleanup(ctx context.Context, r crm.Request, o crm.Origin) (st
 		default:
 			return crm.ResultArchived, nil
 		}
+	}
+	if (byUs || watched) && subscribed && mode != RemovalKeep && !ct.Archived {
+		if erase && o.CanRecreate {
+			return crm.ResultMakeAgain, nil // the controller runs the sequence: erase it and make it again with only a name and the address
+		}
+		return p.keepSubscriber(ctx, tok, r, ct)
 	}
 	if byUs && !subscribed {
 		if erase {

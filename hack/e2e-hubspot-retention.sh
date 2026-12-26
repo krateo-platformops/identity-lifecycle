@@ -26,10 +26,15 @@
 #  11. contactRemoval afterRejection=erase, afterApproval=keep: before the form is sent HubSpot is asked whether the address is known and
 #      the answer is stored (status.crm.contactBeforeCopy); a REJECTED request's new contact is erased permanently (POST gdpr-delete by
 #      object id, never by address: the stand-in lists any address that would reach its block list, and the list must stay empty); a
-#      subscriber, a contact that existed before, one that existed before whose createdate looks new (clock ahead), and an APPROVED
-#      request's contact under keep are KEPT and CLEARED; the audit record says erased, the status says erased
+#      subscriber's contact (REJECTED, with the refusal's own marker on it) is erased and made again by a form with the name and the
+#      address only and subscribed again (result recreated); a contact that existed before, one that existed before whose createdate looks
+#      new (clock ahead), and an APPROVED request's contact under keep are KEPT and CLEARED; the audit record says erased, the status says
+#      erased (recreated for the subscriber)
 #  12. a REJECTED request deleted by hand: the deletion runs the same cleanup before the finalizer comes off (erased, by object id); the
 #      same address applying again is asked "absent" and is erased again by retention
+#  13. accessRequest.retention.undecidedAfter (step 6f): the date is in the status and nothing expires before it was shown for 24 hours; then
+#      an undecided request is erased and made again (newsletter ticked) or only erased, a decision after the lock is refused by the API
+#      server, and a request decided before never expires. The 24 hours are passed by moving the two shown dates, as the cluster's administrator
 #  10. the render refuses the old accessRequest.hubspot key (naming accessRequest.crm.hubspot), accessRequest.crm.enabled without retention.afterDecision (naming both keys), renders the token's
 #      ExternalSecret when asked, and refuses it without storeRef.name and remoteKey; with the negative controls.
 set -uo pipefail
@@ -170,7 +175,7 @@ def hs_handle(h):
     raw = h.body()
     with hs_lock:
         if p == "/__hs/state":
-            return h.send(200, {"contacts": {e: dict(c, subscribed=sorted(c["subscribed"])) for e, c in hs_contacts.items()}, "calls": hs_calls, "fail": sorted(hs_fail), "blocked": hs_blocked})
+            return h.send(200, {"contacts": {e: dict(c, subscribed=sorted(c["subscribed"])) for e, c in hs_contacts.items()}, "calls": hs_calls, "subs": {e: sorted(str(t) for t in v) for e, v in hs_subs.items()}, "fail": sorted(hs_fail), "blocked": hs_blocked})
         if p == "/__hs/seed":
             r = json.loads(raw)
             hs_contacts[r["email"]] = {"id": str(next(hs_ids)), "createdate": r["createdate"], "props": {}, "subscribed": set(r.get("subscribed", []))}
@@ -214,7 +219,7 @@ def hs_handle(h):
             c = hs_contacts.get(email)
             created = c is None
             if created:
-                c = hs_contacts[email] = {"id": str(next(hs_ids)), "createdate": hs_iso(now), "props": {}, "subscribed": set()}
+                c = hs_contacts[email] = {"id": str(next(hs_ids)), "createdate": hs_iso(now), "props": {}, "subscribed": set(), "marketable": "true"}
             c["props"].update({k: v for k, v in f.items() if k != "email"})
             for comm in body.get("legalConsentOptions", {}).get("consent", {}).get("communications", []):
                 if comm.get("value"):
@@ -281,6 +286,7 @@ def hs_handle(h):
                 if c is None:
                     return h.send(404)
                 del hs_contacts[email]
+                hs_subs.pop(email, None)   # as measured: an erase takes the address's subscription with it
                 return h.send(204)
             key = unquote(p[len("/crm/v3/objects/contacts/"):])
             by_email = q.get("idProperty", [""])[0] == "email"
@@ -291,7 +297,16 @@ def hs_handle(h):
                 hs_calls.append({"t": now, "kind": "find", "email": email or key})
                 if c is None:
                     return h.send(404, {"status": "error"})
-                return h.send(200, {"id": c["id"], "properties": {"createdate": c["createdate"]}})
+                # the properties the caller asked for are answered from what the form wrote (lifecycle stage: a new contact is a lead)
+                props = {"createdate": c["createdate"]}
+                for n in q.get("properties", [""])[0].split(","):
+                    if n == "email":
+                        props[n] = email   # like HubSpot: the address is a property of the contact
+                    elif n == "hs_marketable_status":
+                        props[n] = c.get("marketable", "false")   # measured: a contact made by a form is true, one made by the API false
+                    elif n and n != "createdate":
+                        props[n] = c["props"].get(n, "lead" if n == "lifecyclestage" else "")
+                return h.send(200, {"id": c["id"], "properties": props})
             if h.command == "PATCH":
                 props = json.loads(raw or b"{}").get("properties", {})
                 cleared = bool(props) and all(v == "" for v in props.values())
@@ -612,6 +627,7 @@ retention_done() { [ -n "$(ar "$1" '{.status.crm.retentionDoneAt}')" ]; }
 # Requests (each a portal request, so the form creates the contact, except where seeded):
 #   hs-new  a contact our submission creates, not subscribed             -> ARCHIVED
 #   hs-sub  a contact our submission creates, subscribed to the newsletter -> KEPT, krateo_demo_* CLEARED
+#   hs-rsub a contact our submission creates, subscribed, then REFUSED     -> KEPT for the newsletter, company and country emptied, one CRMSubscriber object
 #   hs-pre  a contact that existed before (seeded, an old createdate)      -> KEPT, CLEARED, never archived
 #   hs-none a contact removed from HubSpot before the window               -> nothing to remove, deleted
 #   hs-down a contact whose every call answers 503 at the window           -> KEPT, RetentionBlocked, retried, then ARCHIVED
@@ -621,12 +637,13 @@ hs_post seed "{\"email\":\"$(em hs-pre)\",\"createdate\":\"2020-01-01T00:00:00.0
 hs_has "$(em hs-pre)" && pass "the pre-existing contact is seeded (created in 2020)" || fail "seed"
 mkar hs-new hsnew
 mkar hs-sub hssub true
+mkar hs-rsub hsrsub true
 mkar hs-pre hspre
 mkar hs-none hsnone
 mkar hs-down hsdown
 mkar hs-pend hspend
-for r in hs-new hs-sub hs-pre hs-none hs-down hs-pend; do waitFor 60 phase_is "$r" Pending || fail "$r never reached Pending"; done
-for r in hs-new hs-sub hs-none hs-down hs-pend; do
+for r in hs-new hs-sub hs-rsub hs-pre hs-none hs-down hs-pend; do waitFor 60 phase_is "$r" Pending || fail "$r never reached Pending"; done
+for r in hs-new hs-sub hs-rsub hs-none hs-down hs-pend; do
   waitFor 60 sh -c "[ \"\$(kubectl -n $KS exec deploy/stub -- wget -qO- http://127.0.0.1:8080/__hs/state | jq --arg e $(em $r) '[.calls[] | select(.email == \$e and .kind == \"form\" and .created == true)] | length')\" = 1 ]" \
     && pass "$r: our form submission created its contact" || fail "$r: no contact created by the form"
 done
@@ -634,7 +651,7 @@ expect "$(hs_state | jq --arg e "$(em hs-pre)" '[.calls[] | select(.email == $e 
 expect "$(hs_state | jq --arg e "$(em hs-sub)" '.contacts[$e].subscribed | length')" 1 "hs-sub: the contact is subscribed to the newsletter"
 expect "$(hs_state | jq '[.calls[] | select(.kind == "oldpath")] | length')" 0 "nobody called the legacy communication-preferences v3 endpoint (the stand-in answers it 404)"
 expect "$(hs_state | jq --arg e "$(em hs-new)" '.contacts[$e].subscribed | length')" 0 "hs-new: the contact is not subscribed"
-for r in hs-new hs-sub hs-pre hs-none hs-down hs-pend; do
+for r in hs-new hs-sub hs-rsub hs-pre hs-none hs-down hs-pend; do
   waitFor 45 sh -c "[ -n \"\$(kubectl -n $NS get accessrequest $r -o jsonpath='{.status.crm.copiedAt}')\" ]" && pass "$r: status.crm.copiedAt is set" || fail "$r: no copiedAt"
 done
 
@@ -654,6 +671,8 @@ for r in hs-new hs-sub hs-pre hs-none hs-down; do decide "$r" Approved; done
 for r in hs-new hs-sub hs-pre hs-none hs-down; do
   waitFor 90 phase_is "$r" EmailQueued && pass "$r: user created, email queued" || { fail "$r: $(ar "$r" '{.status}')"; diagnose; }
 done
+decide hs-rsub Rejected
+waitFor 90 phase_is hs-rsub Rejected && pass "hs-rsub: rejected" || fail "hs-rsub: $(ar hs-rsub '{.status}')"
 UID_NEW=$(ar hs-new '{.metadata.uid}'); UID_SUB=$(ar hs-sub '{.metadata.uid}'); UID_PRE=$(ar hs-pre '{.metadata.uid}')
 UID_NONE=$(ar hs-none '{.metadata.uid}'); UID_DOWN=$(ar hs-down '{.metadata.uid}')
 AT_NEW=$(epoch "$(ar hs-new '{.status.decidedAt}')"); AT_DOWN=$(epoch "$(ar hs-down '{.status.decidedAt}')")
@@ -666,15 +685,15 @@ pass "hs-down: HubSpot answers 503 for its contact from now on"
 step "3. INSIDE the window: nothing is archived or cleared, and no request is deleted"
 NOW=$(date -u +%s)
 if [ "$NOW" -lt $(( AT_NEW + RET_S - 15 )) ]; then
-  for r in hs-new hs-sub hs-pre hs-none hs-down hs-pend; do exists "$r" || fail "$r was deleted inside the window"; done
-  pass "all six requests exist $(( NOW - AT_NEW ))s after the first decision (window $RETENTION)"
+  for r in hs-new hs-sub hs-rsub hs-pre hs-none hs-down hs-pend; do exists "$r" || fail "$r was deleted inside the window"; done
+  pass "all seven requests exist $(( NOW - AT_NEW ))s after the first decision (window $RETENTION)"
   expect "$(hs_state | jq '[.calls[] | select(.kind == "archive" or .kind == "clear")] | length')" 0 "HubSpot has seen no archive and no clear call before the window"
 else
   fail "too slow to prove the window: $(( NOW - AT_NEW ))s after the decision (raise RETENTION)"
 fi
 
 step "4. after the window: archived, cleared, cleared, nothing to remove; the unreachable one is kept"
-for r in hs-new hs-sub hs-pre hs-none; do
+for r in hs-new hs-sub hs-rsub hs-pre hs-none; do
   waitFor 150 gone "$r" && pass "$r: deleted after the window" || { fail "$r still there: $(ar "$r" '{.status.crm} {.status.conditions}')"; diagnose; }
 done
 NOW=$(date -u +%s)
@@ -688,7 +707,19 @@ expect "$(hs_n "$(em hs-sub)" archive)" 0 "hs-sub (subscribed): NOT archived"
 hs_has "$(em hs-sub)" && pass "hs-sub: its contact is KEPT in HubSpot" || fail "hs-sub: its contact is gone"
 hs_props_cleared "$(em hs-sub)" && pass "hs-sub: its krateo_demo_* properties are CLEARED" || fail "hs-sub: krateo_demo_* not cleared: $(hs_state | jq -c --arg e "$(em hs-sub)" '.contacts[$e].props | with_entries(select(.key | startswith("krateo_demo_")))')"
 expect "$(hs_n "$(em hs-sub)" clear)" 1 "hs-sub: one clearing update"
-expect "$(hs_state | jq -c --arg e "$(em hs-sub)" '[.calls[] | select(.email == $e and .kind == "clear")][0].keys')" '["krateo_demo_access","krateo_demo_decided_at","krateo_demo_use_case","krateo_demo_username"]' "default leg: hs-sub's clearing update writes exactly the four krateo_demo_* properties"
+expect "$(hs_state | jq -c --arg e "$(em hs-sub)" '[.calls[] | select(.email == $e and .kind == "clear")][0].keys')" '["company","country","krateo_demo_access","krateo_demo_decided_at","krateo_demo_use_case","krateo_demo_username"]' "default leg: hs-sub's clearing update writes exactly company, country and the four krateo_demo_* properties"
+# hs-rsub: REFUSED and subscribed: kept for the newsletter, its own standard fields emptied, a watching object written (no name, no address)
+expect "$(hs_n "$(em hs-rsub)" archive)" 0 "hs-rsub (refused, subscribed): NOT archived"
+hs_has "$(em hs-rsub)" && pass "hs-rsub: its contact is KEPT in HubSpot" || fail "hs-rsub: its contact is gone"
+expect "$(hs_state | jq -c --arg e "$(em hs-rsub)" '.contacts[$e].props | {company, country, firstname}')" '{"company":"","country":"","firstname":"Ex"}' "hs-rsub: company and country emptied, the name stays"
+expect "$(hs_state | jq -r --arg e "$(em hs-rsub)" '[.calls[] | select(.email == $e and .kind == "clear")][0].keys | join(",")')" "company,country,krateo_demo_access,krateo_demo_decided_at,krateo_demo_use_case,krateo_demo_username" "hs-rsub: the clearing update names our properties and the two standard fields the request wrote"
+# Every kept subscriber has an object (a refused one and an approved one: the approval ends the watching at its first look), so the objects are
+# counted per contact id, and all of them are printed (names, contact ids, removal).
+echo "watching objects: $(kubectl -n "$NS" get crmsubscribers -o json | jq -c '[.items[] | {name: .metadata.name, contact: .spec.contactId, removal: .spec.removal}]')"
+RSUB_ID=$(hs_state | jq -r --arg e "$(em hs-rsub)" '.contacts[$e].id')
+expect "$(kubectl -n "$NS" get crmsubscribers -o json | jq --arg i "$RSUB_ID" '[.items[] | select(.spec.contactId == $i)] | length')" 1 "hs-rsub: one watching object for its contact"
+expect "$(kubectl -n "$NS" get crmsubscribers -o json | jq -r --arg i "$RSUB_ID" '[.items[] | select(.spec.contactId == $i)][0].spec.removal')" archive "hs-rsub: the watching object carries the removal setting"
+expect "$(kubectl -n "$NS" get crmsubscribers -o json | jq -r '[.items[].spec | tostring | test("@|e2e.example|Ex|Why")] | any')" false "no watching object holds a name or an address"
 # hs-pre: kept, cleared, never archived, and the subscription was not even asked
 expect "$(hs_n "$(em hs-pre)" archive)" 0 "hs-pre (existed before our submission): NEVER archived"
 hs_has "$(em hs-pre)" && pass "hs-pre: its contact is KEPT in HubSpot" || fail "hs-pre: its contact is gone"
@@ -718,7 +749,8 @@ check_order() { # check_order <name> <uid> <email> <kind> <body text>
   [ "$ta" -gt 0 ] && [ "$ta" -le "$td" ] && pass "$n: the cleanup result ($ta) precedes the deletion record ($td)" || fail "$n: cleanup result $ta, deletion record $td"
 }
 check_order hs-new "$UID_NEW" "$(em hs-new)" archive "crm contact archived after retention"
-check_order hs-sub "$UID_SUB" "$(em hs-sub)" clear "crm contact properties cleared after retention"
+check_order hs-sub "$UID_SUB" "$(em hs-sub)" clear "crm contact kept for the newsletter after retention: own standard fields emptied, watched until the person unsubscribes"
+expect "$(uid_rec_has "$UID_SUB" accessrequest.crm_cleanup "crm contact properties cleared after retention")" 0 "hs-sub: no crm_cleanup record carries the old text"
 check_order hs-pre "$UID_PRE" "$(em hs-pre)" clear "crm contact properties cleared after retention"
 check_order hs-none "$UID_NONE" "$(em hs-none)" none "crm contact not found at retention: nothing to remove"
 expect "$(audit_all | jq -r '[.[] | select(.a["krateo.action"] == "accessrequest.crm_cleanup") | .a["krateo.audit.crm.provider"]] | unique | join(",")')" hubspot "every cleanup record carries krateo.audit.crm.provider=hubspot"
@@ -833,12 +865,13 @@ expect "$(hs_n "$(em hs-us-oe)" archive)" 1 "hs-us-oe: its contact was ARCHIVED,
 hs_has "$(em hs-us-sub)" && pass "hs-us-sub: its contact is KEPT in HubSpot" || fail "hs-us-sub: its contact is gone"
 expect "$(hs_n "$(em hs-us-sub)" archive)" 0 "hs-us-sub (subscribed): NOT archived"
 expect "$(hs_n "$(em hs-us-sub)" clear)" 1 "hs-us-sub: one clearing update"
-expect "$(hs_state | jq -c --arg e "$(em hs-us-sub)" '[.calls[] | select(.email == $e and .kind == "clear")][0].keys')" '["krateo_demo_access","krateo_demo_decided_at","krateo_demo_use_case","krateo_demo_username","username"]' "hs-us-sub: the clearing update writes username plus the four krateo_demo_* properties"
+expect "$(hs_state | jq -c --arg e "$(em hs-us-sub)" '[.calls[] | select(.email == $e and .kind == "clear")][0].keys')" '["company","country","krateo_demo_access","krateo_demo_decided_at","krateo_demo_use_case","krateo_demo_username","username"]' "hs-us-sub: the clearing update writes username, company, country and the four krateo_demo_* properties"
 expect "$(hs_state | jq -r --arg e "$(em hs-us-sub)" '.contacts[$e].props.username | if . == null then "<absent>" else . end')" "" "hs-us-sub: the username property is now empty"
 hs_props_cleared "$(em hs-us-sub)" && pass "hs-us-sub: its krateo_demo_* properties are CLEARED" || fail "hs-us-sub: krateo_demo_* not cleared"
 expect "$(hs_n "$(em hs-us-new)" archive)" 1 "hs-us-new: its contact was ARCHIVED, once"
 expect "$(hs_n "$(em hs-us-new)" clear)" 0 "hs-us-new: an archived contact gets no clearing write"
-check_order hs-us-sub "$UID_USS" "$(em hs-us-sub)" clear "crm contact properties cleared after retention"
+check_order hs-us-sub "$UID_USS" "$(em hs-us-sub)" clear "crm contact kept for the newsletter after retention: own standard fields emptied, watched until the person unsubscribes"
+expect "$(uid_rec_has "$UID_USS" accessrequest.crm_cleanup "crm contact properties cleared after retention")" 0 "hs-us-sub: no crm_cleanup record carries the old text"
 check_order hs-us-new "$UID_USN" "$(em hs-us-new)" archive "crm contact archived after retention"
 expect "$(audit_all | jq '[.[] | select(.a["krateo.action"] == "accessrequest.crm_cleanup" and (.raw | test("username|krateo_demo_")))] | length')" 0 "no cleanup record names the form's username property or a CRM property (the affected user is the requester's own username, as in every record of the request)"
 
@@ -865,12 +898,17 @@ envval() { kubectl -n "$KS" get deploy identity-lifecycle-controller -o json | j
 expect "$(envval IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_CONTACT_REMOVAL_AFTER_REJECTION)" erase "the chart rendered ..._CONTACT_REMOVAL_AFTER_REJECTION=erase"
 expect "$(envval IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_CONTACT_REMOVAL_AFTER_APPROVAL)" keep "the chart rendered ..._CONTACT_REMOVAL_AFTER_APPROVAL=keep"
 #   hs-er-new   REJECTED, a contact our submission creates, not subscribed         -> ERASED (by object id)
-#   hs-er-sub   REJECTED, a contact our submission creates, subscribed             -> KEPT, CLEARED, never erased
+#   hs-er-sub   REJECTED, a contact our submission creates, subscribed             -> ERASED by object id, MADE AGAIN by a form with a name and the
+#                                                                                  address only, subscribed again (result "recreated"); the refusal's own
+#                                                                                  marker (krateo_demo_access=rejected, written by the controller) is on
+#                                                                                  the contact when the sequence starts
 #   hs-er-pre   REJECTED, a contact that existed before (seeded, an old date)      -> KEPT, CLEARED, never erased
 #   hs-er-ahead REJECTED, a contact that existed before whose createdate looks NEW (HubSpot's clock ahead of ours: seeded in 2099)
 #                                                                                  -> KEPT, CLEARED, never erased
 #   hs-er-none  REJECTED, a contact removed from HubSpot before the window         -> nothing erased (it may be in the recycle bin)
 #   hs-er-keep  APPROVED, a contact our submission creates, not subscribed         -> KEPT, CLEARED (afterApproval keep)
+#   hs-er-aks   APPROVED, a contact our submission creates, SUBSCRIBED             -> KEPT, exactly the four krateo_demo_* properties emptied, company
+#                                                                                  and country unchanged, NO watching object (afterApproval keep)
 hs_post seed "{\"email\":\"$(em hs-er-pre)\",\"createdate\":\"2020-01-01T00:00:00.000Z\"}"
 hs_post seed "{\"email\":\"$(em hs-er-ahead)\",\"createdate\":\"2099-01-01T00:00:00.000Z\"}"
 mkar hs-er-new hsernew
@@ -879,14 +917,15 @@ mkar hs-er-pre hserpre
 mkar hs-er-ahead hserahead
 mkar hs-er-none hsernone
 mkar hs-er-keep hserkeep
-ER_ALL="hs-er-new hs-er-sub hs-er-pre hs-er-ahead hs-er-none hs-er-keep"
+mkar hs-er-aks hseraks true
+ER_ALL="hs-er-new hs-er-sub hs-er-pre hs-er-ahead hs-er-none hs-er-keep hs-er-aks"
 for r in $ER_ALL; do
   waitFor 60 phase_is "$r" Pending || fail "$r never reached Pending"
   waitFor 60 sh -c "[ \"\$(kubectl -n $KS exec deploy/stub -- wget -qO- http://127.0.0.1:8080/__hs/state | jq --arg e $(em $r) '[.calls[] | select(.email == \$e and .kind == \"form\")] | length')\" = 1 ]" \
     && pass "$r: its form submission reached the stand-in" || fail "$r: no form submission"
   waitFor 45 sh -c "[ -n \"\$(kubectl -n $NS get accessrequest $r -o jsonpath='{.status.crm.copiedAt}')\" ]" && pass "$r: status.crm.copiedAt is set" || fail "$r: no copiedAt"
 done
-for r in hs-er-new hs-er-sub hs-er-none hs-er-keep; do expect "$(ar "$r" '{.status.crm.contactBeforeCopy}')" absent "$r: the answer stored before the copy is absent"; done
+for r in hs-er-new hs-er-sub hs-er-none hs-er-keep hs-er-aks; do expect "$(ar "$r" '{.status.crm.contactBeforeCopy}')" absent "$r: the answer stored before the copy is absent"; done
 for r in hs-er-pre hs-er-ahead; do expect "$(ar "$r" '{.status.crm.contactBeforeCopy}')" present "$r: the answer stored before the copy is present"; done
 # The look-up came before the form, for every request.
 for r in $ER_ALL; do
@@ -894,13 +933,16 @@ for r in $ER_ALL; do
 done
 for r in hs-er-new hs-er-sub hs-er-pre hs-er-ahead hs-er-none; do decide "$r" Rejected; done
 decide hs-er-keep Approved
+decide hs-er-aks Approved
 for r in hs-er-new hs-er-sub hs-er-pre hs-er-ahead hs-er-none; do waitFor 90 phase_is "$r" Rejected && pass "$r: rejected" || { fail "$r: $(ar "$r" '{.status}')"; diagnose; }; done
 waitFor 90 phase_is hs-er-keep EmailQueued && pass "hs-er-keep: user created, email queued" || { fail "hs-er-keep: $(ar hs-er-keep '{.status}')"; diagnose; }
+waitFor 90 phase_is hs-er-aks EmailQueued && pass "hs-er-aks: user created, email queued" || { fail "hs-er-aks: $(ar hs-er-aks '{.status}')"; diagnose; }
 hs_post remove "{\"email\":\"$(em hs-er-none)\"}"   # removed by someone else before the window (an archive by hand looks the same by address)
 UID_ERX=$(ar hs-er-none '{.metadata.uid}')
-UID_ERN=$(ar hs-er-new '{.metadata.uid}'); UID_ERS=$(ar hs-er-sub '{.metadata.uid}'); UID_ERP=$(ar hs-er-pre '{.metadata.uid}'); UID_ERA=$(ar hs-er-ahead '{.metadata.uid}'); UID_ERK=$(ar hs-er-keep '{.metadata.uid}')
+UID_ERN=$(ar hs-er-new '{.metadata.uid}'); UID_ERS=$(ar hs-er-sub '{.metadata.uid}'); UID_ERP=$(ar hs-er-pre '{.metadata.uid}'); UID_ERA=$(ar hs-er-ahead '{.metadata.uid}'); UID_ERK=$(ar hs-er-keep '{.metadata.uid}'); UID_ERQ=$(ar hs-er-aks '{.metadata.uid}')
+gone_or_stuck() { gone "$1" || [ "$(ar "$1" '{.status.crm.retentionFailures}')" -ge 2 ] 2>/dev/null; }
 for r in $ER_ALL; do
-  waitFor $(( RET_S + 150 )) gone "$r" && pass "$r: deleted after the window" || { fail "$r still there: $(ar "$r" '{.status.crm} {.status.conditions}')"; diagnose; }
+  waitFor $(( RET_S + 150 )) gone_or_stuck "$r"; gone "$r" && pass "$r: deleted after the window" || { fail "$r still there: $(ar "$r" '{.status.crm} {.status.conditions}')"; diagnose; }
 done
 hs_has "$(em hs-er-new)" && fail "hs-er-new: its contact is still in HubSpot" || pass "hs-er-new: its contact is gone from HubSpot"
 expect "$(hs_n "$(em hs-er-new)" erase)" 1 "hs-er-new: its contact was ERASED, once"
@@ -908,7 +950,28 @@ expect "$(hs_n "$(em hs-er-new)" archive)" 0 "hs-er-new: and not archived"
 expect "$(hs_state | jq -c '[.calls[] | select(.kind == "erase")] | map(.keys) | unique')" '[["objectId"]]' "every erase call carried objectId and nothing else"
 expect "$(hs_state | jq -c '.blocked')" '[]' "no address reached HubSpot's block list (no erase by idProperty)"
 expect "$(hs_n "$(em hs-er-new)" erase-by-property)" 0 "hs-er-new: no erase by idProperty"
-for r in hs-er-sub hs-er-pre hs-er-ahead hs-er-keep; do
+# hs-er-sub: erased once, by object id, and made again; the new contact carries no krateo_demo_* property and nothing of the request but the
+# name and the address; the address is subscribed again; the second form is the only extra submission
+hs_has "$(em hs-er-sub)" && pass "hs-er-sub: a contact is in HubSpot again" || fail "hs-er-sub: the person is missing from HubSpot"
+expect "$(hs_n "$(em hs-er-sub)" erase)" 1 "hs-er-sub: its first contact was ERASED, once, by object id"
+expect "$(hs_n "$(em hs-er-sub)" archive)" 0 "hs-er-sub: and not archived"
+expect "$(hs_n "$(em hs-er-sub)" form)" 2 "hs-er-sub: two form submissions: the copy and the one that makes the contact again"
+expect "$(hs_state | jq -c --arg e "$(em hs-er-sub)" '[.calls[] | select(.email == $e and .kind == "form")] | .[1].fields')" '["email","firstname","lastname"]' "hs-er-sub: the form that makes the contact again carries the first name, the last name and the address only"
+expect "$(hs_state | jq -c --arg e "$(em hs-er-sub)" '[.calls[] | select(.email == $e and .kind == "form")] | .[1].legal')" 'null' "hs-er-sub: and no legal part"
+expect "$(hs_state | jq --arg e "$(em hs-er-sub)" '[.contacts[$e].props | keys[] | select(startswith("krateo_demo_"))] | length')" 0 "hs-er-sub: the new contact carries none of the controller's properties"
+# the copy subscribes through the FORM (its consent part); the status API is called exactly once, after the erase and after the second form
+# (the contact is subscribed again only once it is made again), and only for the person who ticked
+ER_S=$(em hs-er-sub); ER_N=$(em hs-er-new)
+hs_subd() { # hs_subd <email>: true when the contact that exists now is subscribed to type 7 (by a form's consent part or by the status API)
+  hs_state | jq -r --arg e "$1" '(.contacts[$e] // null) as $c | if $c == null then "false" else ((($c.subscribed // []) + ((.subs // {})[$e] // [])) | map(tostring) | index("7") != null | tostring) end'
+}
+expect "$(hs_state | jq -r --arg e "$ER_S" '[.calls[] | select(.email == $e and .kind == "form")][0].legal.consent.communications | map(select(.value == true and (.subscriptionTypeId | tostring) == "7")) | length > 0')" true "hs-er-sub: the copy subscribed the first contact through the form's consent part"
+expect "$(hs_n "$ER_S" subscribe)" 1 "hs-er-sub: exactly one status-API call subscribed the address"
+expect "$(hs_state | jq -r --arg e "$ER_S" '([.calls[] | select(.email == $e and .kind == "subscribe")][0].t) as $s | ([.calls[] | select(.email == $e and .kind == "erase")][0].t) as $x | ([.calls[] | select(.email == $e and .kind == "form")][1].t) as $f | ($s != null and $x != null and $f != null and $s >= $x and $s >= $f) | tostring')" true "hs-er-sub: that call came AFTER the erase and AFTER the second form"
+expect "$(hs_subd "$ER_S")" true "hs-er-sub: at the end the contact that exists is subscribed to type 7"
+expect "$(hs_n "$ER_N" subscribe)" 0 "hs-er-new: no tick, no subscribe call"
+expect "$(hs_subd "$ER_N")" false "hs-er-new: and at the end it is not subscribed"
+for r in hs-er-pre hs-er-ahead hs-er-keep; do
   hs_has "$(em $r)" && pass "$r: its contact is KEPT in HubSpot" || fail "$r: its contact is gone"
   expect "$(hs_n "$(em $r)" erase)" 0 "$r: NEVER erased"
   expect "$(hs_n "$(em $r)" archive)" 0 "$r: NEVER archived"
@@ -916,10 +979,21 @@ for r in hs-er-sub hs-er-pre hs-er-ahead hs-er-keep; do
 done
 expect "$(hs_n "$(em hs-er-ahead)" subscribed)" 0 "hs-er-ahead: not even a subscription lookup (the answer stored before the copy already says it is not ours)"
 check_order hs-er-new "$UID_ERN" "$(em hs-er-new)" erase "crm contact erased permanently after retention"
-check_order hs-er-sub "$UID_ERS" "$(em hs-er-sub)" clear "crm contact properties cleared after retention"
+check_order hs-er-sub "$UID_ERS" "$(em hs-er-sub)" erase "crm contact erased permanently after retention and made again with only a name and the address, the person stays subscribed to the newsletter"
 check_order hs-er-pre "$UID_ERP" "$(em hs-er-pre)" clear "crm contact properties cleared after retention"
 check_order hs-er-ahead "$UID_ERA" "$(em hs-er-ahead)" clear "crm contact properties cleared after retention"
 check_order hs-er-keep "$UID_ERK" "$(em hs-er-keep)" clear "crm contact properties cleared after retention"
+# hs-er-aks: an ACCEPTED person who ticked the newsletter, under afterApproval=keep: accepted people stay, only our own properties are emptied
+hs_has "$(em hs-er-aks)" && pass "hs-er-aks: its contact is KEPT in HubSpot" || fail "hs-er-aks: its contact is gone"
+expect "$(hs_n "$(em hs-er-aks)" erase)" 0 "hs-er-aks: NEVER erased"
+expect "$(hs_n "$(em hs-er-aks)" archive)" 0 "hs-er-aks: NEVER archived"
+expect "$(hs_n "$(em hs-er-aks)" clear)" 1 "hs-er-aks: one clearing update"
+expect "$(hs_state | jq -c --arg e "$(em hs-er-aks)" '[.calls[] | select(.email == $e and .kind == "clear")][0].keys')" '["krateo_demo_access","krateo_demo_decided_at","krateo_demo_use_case","krateo_demo_username"]' "hs-er-aks: the clearing update writes exactly the four krateo_demo_* properties"
+expect "$(hs_state | jq -c --arg e "$(em hs-er-aks)" '.contacts[$e].props | {company, country}')" '{"company":"C","country":"IT"}' "hs-er-aks: company and country are unchanged (accepted people stay)"
+ERQ_ID=$(hs_state | jq -r --arg e "$(em hs-er-aks)" '.contacts[$e].id')
+expect "$(kubectl -n "$NS" get crmsubscribers -o json | jq --arg i "$ERQ_ID" '[.items[] | select(.spec.contactId == $i)] | length')" 0 "hs-er-aks: NO watching object (nobody is watched under keep)"
+expect "$(hs_props_cleared "$(em hs-er-aks)" && echo yes || echo no)" yes "hs-er-aks: its krateo_demo_* properties are CLEARED"
+check_order hs-er-aks "$UID_ERQ" "$(em hs-er-aks)" clear "crm contact properties cleared after retention"
 check_order hs-er-none "$UID_ERX" "$(em hs-er-none)" none "crm contact not live at retention: it may still be restorable"
 expect "$(hs_n "$(em hs-er-none)" erase)" 0 "hs-er-none: nothing was erased (the contact may be in the recycle bin)"
 expect "$(audit_all | jq --arg n "$UID_ERN" '[.[] | select(.a["krateo.audit.cause_ref.uid"] == $n and .a["krateo.action"] == "accessrequest.crm_cleanup" and (.raw | contains("archived")))] | length')" 0 "hs-er-new: no cleanup record says archived"
@@ -1132,6 +1206,82 @@ sleep 45
 expect "$(hs_n "$(em hs-late)" form)" 1 "hs-late: still ONE form submission after another restart"
 kubectl -n "$NS" delete accessrequest hs-late --wait=false >/dev/null
 waitFor 120 gone hs-late && pass "hs-late: deleted" || { fail "hs-late still there"; diagnose; }
+
+step "6f. a request nobody decides expires: it takes the way of a refused one, and only after its date was shown for 24 hours"
+# Still afterRejection=erase. undecidedAfter is the shortest a run can wait out; the date is still never earlier than 24 hours after it was
+# first shown, so no request of the earlier steps expires. To get past those 24 hours the run does what only the passing of time does, with the
+# rights of the cluster's administrator: it moves the two dates the controller SHOWED into the past, together (moving one alone reads as a
+# shorter setting, and the wait starts over). The product has no switch for this.
+#   hs-ex-sub  undecided, ticked the newsletter   -> erased and made again, stays subscribed
+#   hs-ex-new  undecided, no tick                 -> erased, nothing made
+#   hs-ex-dec  decided while its date was shown   -> never expires, even with dates in the past
+helm upgrade il "${HELM_FC[@]}" "$W/identity-lifecycle" -n "$KS" -f "$W/il-values.yaml" --set accessRequest.crm.hubspot.contactRemoval.afterRejection=erase --set accessRequest.crm.hubspot.contactRemoval.afterApproval=keep --set accessRequest.retention.undecidedAfter=1m --wait --timeout 5m > "$W/il-up3.log" 2>&1 \
+  && pass "helm upgrade with accessRequest.retention.undecidedAfter=1m" || { fail "helm upgrade"; cat "$W/il-up3.log"; diagnose; exit 1; }
+kubectl -n "$KS" set env deploy/identity-lifecycle-controller IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_FORMS_URL=http://stub.$KS.svc:8080 IDENTITY_LIFECYCLE_AR_CRM_HUBSPOT_API_URL=http://stub.$KS.svc:8080 >/dev/null
+kubectl -n "$KS" rollout status deploy/identity-lifecycle-controller --timeout=180s >/dev/null && pass "the controller talks to the HubSpot stand-in again" || { fail "controller rollout"; diagnose; exit 1; }
+EX_ALL="hs-ex-sub hs-ex-new hs-ex-dec"
+mkar hs-ex-sub hsexsub true
+mkar hs-ex-new hsexnew
+mkar hs-ex-dec hsexdec
+MADE=$(date -u +%s)
+for r in $EX_ALL; do
+  waitFor 60 phase_is "$r" Pending || fail "$r never reached Pending"
+  waitFor 45 sh -c "[ -n \"\$(kubectl -n $NS get accessrequest $r -o jsonpath='{.status.crm.copiedAt}')\" ]" && pass "$r: status.crm.copiedAt is set" || fail "$r: no copiedAt"
+  waitFor 45 sh -c "[ -n \"\$(kubectl -n $NS get accessrequest $r -o jsonpath='{.status.undecidedExpiresAt}')\" ]" \
+    && pass "$r: the date is in status.undecidedExpiresAt" || { fail "$r: no date: $(ar "$r" '{.status}')"; diagnose; }
+done
+UID_EXS=$(ar hs-ex-sub '{.metadata.uid}'); UID_EXN=$(ar hs-ex-new '{.metadata.uid}'); UID_EXD=$(ar hs-ex-dec '{.metadata.uid}')
+shown_wait() { echo $(( $(epoch "$(ar "$1" '{.status.undecidedExpiresAt}')") - $(epoch "$(ar "$1" '{.status.undecidedShownAt}')") )); }
+for r in $EX_ALL; do [ "$(shown_wait "$r")" -ge 86399 ] && pass "$r: the date is at least 24 hours after it was first shown" || fail "$r: date only $(shown_wait "$r")s after it was shown"; done
+decide hs-ex-dec Approved
+waitFor 60 sh -c "[ -z \"\$(kubectl -n $NS get accessrequest hs-ex-dec -o jsonpath='{.status.undecidedExpiresAt}')\" ]" \
+  && pass "hs-ex-dec: decided, the date is gone from its status" || fail "hs-ex-dec: still shows a date"
+# past the period, and two passes of the sweep more
+while [ "$(date -u +%s)" -lt $(( MADE + 90 )) ]; do sleep 5; done
+for r in hs-ex-sub hs-ex-new; do
+  expect "$(ar "$r" '{.status.expiry}')" "" "$r: older than undecidedAfter and NOT expired (its date has not been shown for 24 hours)"
+done
+# The CRM does not answer for the two, so that the expired requests stay long enough to be looked at.
+hs_post fail "{\"email\":\"$(em hs-ex-sub)\",\"on\":true}"
+hs_post fail "{\"email\":\"$(em hs-ex-new)\",\"on\":true}"
+backdate() { kubectl -n "$NS" patch accessrequest "$1" --subresource=status --type merge \
+  -p "{\"status\":{\"undecidedShownAt\":\"$(date -u -d '-25 hours' +%Y-%m-%dT%H:%M:%SZ)\",\"undecidedExpiresAt\":\"$(date -u -d '-1 hour' +%Y-%m-%dT%H:%M:%SZ)\"}}" >/dev/null; }
+for r in $EX_ALL; do backdate "$r" && pass "$r: the shown dates are moved into the past" || fail "$r: the status patch was refused"; done
+for r in hs-ex-sub hs-ex-new; do
+  waitFor 60 sh -c "[ -n \"\$(kubectl -n $NS get accessrequest $r -o jsonpath='{.status.expiry.recordedAt}')\" ]" \
+    && pass "$r: the expiry is locked and recorded" || { fail "$r: $(ar "$r" '{.status}')"; diagnose; }
+  out=$(kubectl -n "$NS" "${ADMIN[@]}" patch accessrequest "$r" --type merge -p '{"spec":{"decision":"Approved"}}' 2>&1); rc=$?
+  [ "$rc" -ne 0 ] && pass "$r: a decision after the lock is refused by the API server" || fail "$r: the decision was accepted"
+  has "$out" "its decision can no longer be changed" "$r: ... by the CRD's rule"
+  expect "$(ar "$r" '{.spec.decision}')" Pending "$r: and it is still undecided"
+  waitFor 60 sh -c "[ \"\$(kubectl -n $NS get accessrequest $r -o jsonpath='{.status.conditions[?(@.type==\"RetentionBlocked\")].reason}')\" = CRMCleanupPending ]" \
+    && pass "$r: kept while the CRM does not answer (RetentionBlocked, CRMCleanupPending)" || fail "$r: reason '$(blocked "$r" reason)'"
+done
+hs_post fail "{\"email\":\"$(em hs-ex-sub)\",\"on\":false}"
+hs_post fail "{\"email\":\"$(em hs-ex-new)\",\"on\":false}"
+for r in hs-ex-sub hs-ex-new; do
+  waitFor 180 gone "$r" && pass "$r: deleted after its expiry" || { fail "$r still there: $(ar "$r" '{.status.crm} {.status.conditions}')"; diagnose; }
+done
+EXS=$(em hs-ex-sub); EXN=$(em hs-ex-new)
+expect "$(hs_n "$EXS" erase)" 1 "hs-ex-sub: its first contact was ERASED, once"
+expect "$(hs_n "$EXS" form)" 2 "hs-ex-sub: made again by one more form submission"
+expect "$(hs_state | jq -c --arg e "$EXS" '[.calls[] | select(.email == $e and .kind == "form")] | .[1].fields')" '["email","firstname","lastname"]' "hs-ex-sub: which carries the first name, the last name and the address only"
+expect "$(hs_n "$EXS" subscribe)" 1 "hs-ex-sub: subscribed again by one status-API call"
+hs_has "$EXS" && expect "$(hs_subd "$EXS")" true "hs-ex-sub: the contact that exists is subscribed to type 7" || fail "hs-ex-sub: the person is missing from HubSpot"
+hs_has "$EXN" && fail "hs-ex-new: its contact is still in HubSpot" || pass "hs-ex-new: its contact is gone from HubSpot"
+expect "$(hs_n "$EXN" erase)" 1 "hs-ex-new: erased, once"
+expect "$(hs_n "$EXN" form)" 1 "hs-ex-new: nothing was made again"
+expect "$(hs_n "$EXN" subscribe)" 0 "hs-ex-new: no tick, no subscribe call"
+check_order hs-ex-sub "$UID_EXS" "$EXS" erase "crm contact erased permanently at the request's expiry and made again with only a name and the address, the person stays subscribed to the newsletter"
+check_order hs-ex-new "$UID_EXN" "$EXN" erase "crm contact erased permanently at the request's expiry"
+for u in "$UID_EXS" "$UID_EXN"; do
+  expect "$(wait_count 60 uid_rec_count "$u" accessrequest.expire)" 1 "$u: one expiry record"
+  [ "$(uid_rec_ts "$u" accessrequest.expire)" -le "$(crm_intent_ts "$u")" ] && pass "$u: the expiry is recorded before the CRM cleanup is started" || fail "$u: the cleanup intent precedes the expiry record"
+  expect "$(uid_rec_has "$u" accessrequest.retention_delete "access request data deleted after expiry")" 2 "$u: the deletion after the expiry: its intent and its result"
+done
+# Read after the other two requests' records arrived, so the collector has caught up with anything written for this one.
+expect "$(uid_rec_count "$UID_EXD" accessrequest.expire)" 0 "hs-ex-dec: decided before the expiry, never expired"
+expect "$(hs_n "$(em hs-ex-dec)" erase)" 0 "hs-ex-dec: its contact was never erased"
 
 step "7. the render refuses the CRM copy without its deletion, and renders the token ExternalSecret"
 # helm template reads no cluster, so the authn CRD gate (a lookup) is told the CRD is verified.

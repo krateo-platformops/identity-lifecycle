@@ -439,7 +439,7 @@ func (r *Reconciler) join(ctx context.Context, inv *v1alpha1.AccountInvitation) 
 	waiting := ""
 	reason := commonv1.ReasonCreating
 	for _, want := range r.memberships(inv) {
-		j, err := r.steps.Join(ctx, want)
+		j, err := r.steps.Join(ctx, request(inv), want)
 		if err != nil {
 			return false, reconcile.Result{}, err
 		}
@@ -784,6 +784,7 @@ func request(inv *v1alpha1.AccountInvitation) provisioning.Request {
 			Namespace: inv.Namespace, Name: inv.Name, UID: string(inv.UID), Generation: inv.Generation,
 		},
 		UIDAttribute: AttributeInvitationUID,
+		Origin:       provisioning.OriginInvitation,
 		Username:     inv.Spec.Username,
 		Email:        inv.Spec.Email,
 		FirstName:    inv.Spec.FirstName,

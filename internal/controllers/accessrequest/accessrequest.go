@@ -154,20 +154,33 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 		return err
 	}
 	// The retention of decided requests, when set (off by default).
-	ret, err := newRetention(c, o.Controller.PollInterval, ackedSink{em: o.Audit, acks: o.AuditAcks, flush: o.AuditFlush},
+	ret, err := newRetention(c, o.Controller.PollInterval, ackedSink{Em: o.Audit, Acks: o.AuditAcks, Flush: o.AuditFlush},
 		o.MeterProvider, log.WithValues("controller", name+"-retention"))
 	if err != nil {
 		return err
 	}
 	c.ret = ret
-	if ret != nil {
+	if ret != nil && o.AccessRequest.RetentionUndecidedAfter > 0 {
+		log.Info("Expiry of undecided requests is ON: a request nobody decided is cleaned up and deleted, permanently, after the period, once its expiry record is confirmed in the audit trail",
+			"undecidedAfter", o.AccessRequest.RetentionUndecidedAfter.String())
+	}
+	if ret != nil && o.AccessRequest.RetentionAfterDecision > 0 {
 		log.Info("Retention of decided requests is ON: a request is deleted, permanently, after its decision plus the window, once its decision record is confirmed in the audit trail",
 			"afterDecision", o.AccessRequest.RetentionAfterDecision.String())
+	}
+	if ret != nil {
 		if o.AuditAcks == nil {
 			log.Info("Retention is on but the audit plane is off (OTEL_ENABLED is unset): no decision record can be confirmed, so NOTHING WILL BE DELETED; every request past its window is kept and warned about")
 		}
 		if err := mgr.Add(ret); err != nil {
 			return err
+		}
+		if w := newSubscriberWatch(ret, o.AccessRequest.SubscriberLookEvery); w != nil {
+			log.Info("Contacts kept for the newsletter after a refusal are watched until their owner unsubscribed",
+				"lookEvery", w.every.String())
+			if err := mgr.Add(w); err != nil {
+				return err
+			}
 		}
 	}
 	// The adoption of the members of the join group, on the poll interval.
@@ -411,7 +424,7 @@ type external struct {
 
 // steps are the provisioning steps with this controller's clients.
 func (e *external) steps() *provisioning.Steps {
-	return &provisioning.Steps{Gateway: e.gw, Address: e.idpAddress, Names: e.names, Kube: e.kube, Reader: e.reader, Audit: e.audit}
+	return &provisioning.Steps{Gateway: e.gw, Address: e.idpAddress, Names: e.names, Kube: e.kube, Reader: e.reader, Audit: e.audit, Excluded: e.excluded}
 }
 
 // provisioningRequest is the person the request asks an account for, on behalf of the
@@ -429,6 +442,7 @@ func provisioningRequest(cr *accessrequestv1alpha1.AccessRequest) provisioning.R
 			Generation: cr.Generation,
 		},
 		UIDAttribute: AttributeAccessRequestUID,
+		Origin:       provisioning.OriginAccessRequest,
 		Username:     cr.Spec.Username,
 		Email:        cr.Spec.Email,
 		FirstName:    cr.Spec.FirstName,
@@ -467,11 +481,21 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 	now := e.now()
 	st := &cr.Status
 	st.RejectReason = ""
+	// A date that says when the request expires is shown only while that is true: not once the period is off, nor once somebody decided.
+	if st.Expiry == nil && st.UndecidedExpiresAt != nil &&
+		(e.opts.RetentionUndecidedAfter <= 0 || (cr.Spec.Decision != "" && cr.Spec.Decision != accessrequestv1alpha1.DecisionPending)) {
+		st.UndecidedExpiresAt, st.UndecidedShownAt = nil, nil
+	}
 
 	var ready commonv1.Condition
 	decision := cr.Spec.Decision
 	stamp, stampOK, stampWhy := decisionStamp(cr)
 	switch {
+	case st.Expiry != nil:
+		// The expiry is final: a decision that is written all the same is not acted on (no user, no outcome). The sweep reports it.
+		st.Phase = accessrequestv1alpha1.PhasePending
+		ready = notReady(accessrequestv1alpha1.ReasonAwaitingDecision, "expired undecided: the request is being cleaned up and deleted, and takes no decision")
+
 	case decision == "" || decision == accessrequestv1alpha1.DecisionPending:
 		st.Phase = accessrequestv1alpha1.PhasePending
 		ready = notReady(accessrequestv1alpha1.ReasonAwaitingDecision, "awaiting an administrator's decision")
@@ -777,6 +801,11 @@ func (e *external) Delete(ctx context.Context, mg resource.Managed) error {
 	cr, ok := mg.(*accessrequestv1alpha1.AccessRequest)
 	if !ok {
 		return errNotAccessRequest
+	}
+	if (e.crm == nil || e.ret == nil) && cr.Status.CRM != nil && cr.Status.CRM.RecreatePhase != "" {
+		// The CRM was switched off in the middle of the sequence that erases a contact and makes it again: the person is missing from the CRM
+		// until it is switched on again, and the request holds the only link to the contact.
+		return errors.New("the contact of this request is being erased and made again and the CRM copy is switched off: the request is kept until it is switched on again")
 	}
 	if !e.crmCleanupDue(cr) {
 		return nil

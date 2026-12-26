@@ -46,6 +46,12 @@ func (p *Provider) SetNewsletter(ctx context.Context, r crm.Request) (string, cr
 	if !p.NewsletterStepNeeded(r) {
 		return "", crm.Write{}, errors.New("hubspot: the request has no newsletter step")
 	}
+	return p.subscribe(ctx, r)
+}
+
+// subscribe is the read-then-set of SetNewsletter, without the check that the request has a newsletter step (the sequence that makes a
+// contact again subscribes a person whose form carried no legal part, whatever the first tick meant).
+func (p *Provider) subscribe(ctx context.Context, r crm.Request) (string, crm.Write, error) {
 	text := firstNonEmpty(r.NewsletterConsentText, p.cfg.NewsletterConsentText)
 	if text == "" {
 		return "", crm.Write{}, &crm.CopyError{Reason: "no newsletter text to record with the subscription"}

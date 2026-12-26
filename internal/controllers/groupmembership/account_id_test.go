@@ -235,7 +235,7 @@ func TestAuditByAccountID(t *testing.T) {
 		t.Fatal(err)
 	}
 	recs = at.Pick(f.records(), auditActionLeaveGroup, "delete", audit.OutcomeSuccess)
-	f.AssertRecords(t, recs, 1, allBodies)
+	f.AssertRecords(t, recs, 1, allBodies, leaveGaps)
 	a = at.Attrs(recs[0])
 	if len(a) == 0 || a[audit.KeyAffectedUserUID] != acct {
 		t.Fatalf("leave: %v", a)

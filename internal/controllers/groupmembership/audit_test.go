@@ -3,9 +3,11 @@ package groupmembership
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/krateo-platformops/audit"
+	"github.com/krateo-platformops/audit/audittest"
 	groupmembershipv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/groupmembership/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
 	at "github.com/krateo-platformops/identity-lifecycle/internal/auditing/auditingtest"
@@ -18,6 +20,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
@@ -53,6 +56,9 @@ func newAuditFixture(t *testing.T, logger otellog.Logger, fail map[string]bool, 
 		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, o ...client.CreateOption) error {
 			if fail["create"] {
 				return fmt.Errorf("refused for %s bearing %s", at.Identity, at.Token)
+			}
+			if obj.GetUID() == "" {
+				obj.SetUID(types.UID("uid-" + obj.GetName())) // an API server gives the object it creates a uid; a refused create (above) makes none
 			}
 			return c.Create(ctx, obj, o...)
 		},
@@ -95,8 +101,9 @@ func (f *auditFixture) assertTarget(t *testing.T, r sdklog.Record, method string
 	if a[audit.KeyMembershipGroup] != testGroup {
 		t.Errorf("membership.group %q, want the full path %q", a[audit.KeyMembershipGroup], testGroup)
 	}
-	if _, ok := a[audit.KeyIncomplete]; ok {
-		t.Errorf("a valid membership.group left a gap marker: %q", a[audit.KeyIncomplete])
+	// The only gap a membership.leave marks is who caused it (acted_by_name); a valid group and a known origin leave none.
+	if v, ok := a[audit.KeyIncomplete]; ok && !(method == "DELETE" && v == "acted_by_name") {
+		t.Errorf("a valid membership.group left a gap marker: %q", v)
 	}
 	if _, ok := a[audit.KeyServerAddress]; ok {
 		t.Error("a Kubernetes write carries server.address (the KOG writes to the identity provider, not this controller)")
@@ -109,6 +116,10 @@ func (f *auditFixture) settle(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// leaveGaps are the gaps of a membership.leave this controller writes: who caused the membership to end is not known to it, and the record
+// says so (marker acted_by_name; v0.34.0). That is intended and no finding: every other gap fails.
+var leaveGaps = audittest.AllowIncomplete(audit.KeyActedByName)
 
 // --- membership.join --------------------------------------------------------
 
@@ -132,6 +143,9 @@ func TestAuditJoinFailure(t *testing.T) {
 	recs := at.Pick(f.records(), auditActionJoinGroup, "create", audit.OutcomeFailure)
 	f.AssertRecords(t, recs, 1, allBodies)
 	f.assertTarget(t, recs[0], "POST")
+	if v, ok := at.Attrs(recs[0])[audit.KeyObjectUID]; ok {
+		t.Errorf("a refused create made no object, and the record names a uid %q", v)
+	}
 }
 
 // stubResolver resolves every bare name to path (found false when path is empty).
@@ -183,21 +197,21 @@ func TestAuditLeaveOfABareGroupUsesTheRecordedPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	recs := at.Pick(f2.records(), auditActionLeaveGroup, "delete", audit.OutcomeSuccess)
-	f2.AssertRecords(t, recs, 1, allBodies)
+	f2.AssertRecords(t, recs, 1, allBodies, leaveGaps)
 	if got := at.Attrs(recs[0])[audit.KeyMembershipGroup]; got != testGroup {
 		t.Errorf("membership.group %q, want the recorded path %q", got, testGroup)
 	}
 }
 
-// membershipGroup never invents a path: a bare name with no resolved path
-// gives none, and the record then has no key and no marker (the key is optional).
-func TestMembershipGroupUnresolvedIsAbsentNotMarked(t *testing.T) {
+// membershipGroup never invents a path: a bare name with no resolved path is handed over as it is, the library leaves the key out and the
+// record names the gap (marker membership_group).
+func TestMembershipGroupUnresolvedIsHandedOverAndMarked(t *testing.T) {
 	cases := map[string]struct{ spec, status, object, want string }{
 		"spec path wins":         {"/tenants/team-a", "/other/path", "", "/tenants/team-a"},
 		"bare name, status path": {"team-a", "/tenants/team-a", "", "/tenants/team-a"},
 		"bare name, object path": {"team-a", "", "/tenants/team-a", "/tenants/team-a"},
-		"bare name, unresolved":  {"team-a", "", "", ""},
-		"bare name, bare status": {"team-a", "team-a", "team-a", ""},
+		"bare name, unresolved":  {"team-a", "", "", "team-a"},
+		"bare name, bare status": {"team-a", "team-a", "team-a", "team-a"},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -222,8 +236,8 @@ func TestMembershipGroupUnresolvedIsAbsentNotMarked(t *testing.T) {
 	if v, ok := a[audit.KeyMembershipGroup]; ok {
 		t.Errorf("membership.group %q written for an unresolved group", v)
 	}
-	if v, ok := a[audit.KeyIncomplete]; ok {
-		t.Errorf("an absent (optional) group was marked: %q", v)
+	if v := a[audit.KeyIncomplete]; !strings.Contains(v, "membership_group") {
+		t.Errorf("a group that is not a path must be marked membership_group: %q", v)
 	}
 }
 
@@ -249,6 +263,7 @@ func TestAuditHandOverOfAMemberIsNotAJoin(t *testing.T) {
 
 func memberKOG(f *auditFixture, member bool) *unstructured.Unstructured {
 	kog := ownedKOG(f.cr, testGroup)
+	kog.SetUID("uid-kog-ada") // the object as the API server holds it
 	_ = unstructured.SetNestedMap(kog.Object, map[string]any{"member": member, "userId": "0b7c1d2e-0000-4000-8000-000000000001"}, "status")
 	return kog
 }
@@ -261,7 +276,7 @@ func TestAuditLeaveSuccess(t *testing.T) {
 		t.Fatal(err)
 	}
 	recs := at.Pick(f2.records(), auditActionLeaveGroup, "delete", audit.OutcomeSuccess)
-	f2.AssertRecords(t, recs, 1, allBodies)
+	f2.AssertRecords(t, recs, 1, allBodies, leaveGaps)
 	f2.assertTarget(t, recs[0], "DELETE")
 	// The leave carries the person's id (the KOG object's status.userId); the join may not have it and is not marked.
 	if got := at.Attrs(recs[0])[audit.KeyAffectedUserUID]; got != "0b7c1d2e-0000-4000-8000-000000000001" {
@@ -277,7 +292,7 @@ func TestAuditLeaveFailure(t *testing.T) {
 		t.Fatal("Delete succeeded, want the apiserver failure")
 	}
 	recs := at.Pick(f2.records(), auditActionLeaveGroup, "delete", audit.OutcomeFailure)
-	f2.AssertRecords(t, recs, 1, allBodies)
+	f2.AssertRecords(t, recs, 1, allBodies, leaveGaps)
 	f2.assertTarget(t, recs[0], "DELETE")
 }
 
@@ -452,6 +467,7 @@ func TestRecordsPassAuditschema(t *testing.T) {
 		before := col.Count()
 		f := s.run()
 		s.do(f)
+		f.AssertAllAllowed(t)
 		if got := col.Count() - before; got != s.want {
 			t.Fatalf("%s: %d record(s) reached the collector, want %d", s.name, got, s.want)
 		}

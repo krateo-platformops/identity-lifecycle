@@ -463,6 +463,7 @@ func (r *ConfirmationReconciler) file(ctx context.Context, sub *accessrequestv1a
 	if err != nil {
 		return fmt.Errorf("cannot file the confirmed request: %w", err)
 	}
+	r.emitConsentRecord(ctx, sub, ar)
 	r.log.Info("Username chosen; request filed", "submission", sub.Name, "request", ar.Name)
 	return nil
 }
