@@ -69,6 +69,17 @@ rules:
     resources: ["namespaces"]
     verbs: ["list", "patch"]
   {{- end }}
+  {{- $del := (($.Values.userLifecycle | default dict).accountDeletion | default dict) }}
+  {{- if $del.afterAccessEnded }}
+  # The deletion of an account (userLifecycle.accountDeletion): before it, the objects that would make the account again are looked for, from the
+  # API server: the declared accounts, the invitations and the access requests (get, list; no watch, no write).
+  - apiGroups: [{{ (index (splitList "/" $del.declaredUsers.apiVersion) 0) | quote }}]
+    resources: [{{ $del.declaredUsers.resource | quote }}]
+    verbs: ["get", "list"]
+  - apiGroups: ["identity.krateo.io"]
+    resources: ["accountinvitations", "accessrequests"]
+    verbs: ["get", "list"]
+  {{- end }}
   # Audit trail: every lifecycle step emits an event.
   - apiGroups: ["", "events.k8s.io"]
     resources: ["events"]

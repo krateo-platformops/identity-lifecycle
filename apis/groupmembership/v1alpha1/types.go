@@ -143,9 +143,13 @@ type GroupMembershipSpec struct {
 	// one group that has that exact name, top-level or not (two groups with
 	// the name is refused, as it always was), and waits while none has it. It
 	// then keeps that path. Prefer the path.
+	//
+	// Immutable, except for its form: a bare name can be changed to the path in
+	// this membership's own status.groupPath, and that path back to its last part
+	// (and to no other value).
 	// +immutable
 	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="group is immutable"
+	// +kubebuilder:validation:MaxLength=1024
 	Group string `json:"group"`
 
 	// IdentityProvider: the realm, and (deprecated, only for a bare-name group)
@@ -177,6 +181,7 @@ type GroupMembershipStatus struct {
 
 	// GroupPath: the path of the group the membership is for: spec.group when
 	// it is a path, else the path the bare name resolved to.
+	// +kubebuilder:validation:MaxLength=1024
 	GroupPath string `json:"groupPath,omitempty"`
 
 	// UserID: the identity-provider id the username resolved to (or, with
@@ -219,6 +224,7 @@ type GroupMembershipStatus struct {
 // +kubebuilder:printcolumn:name="SYNCED",type="string",JSONPath=".status.conditions[?(@.type=='Synced')].status"
 // +kubebuilder:printcolumn:name="AGE",type="date",JSONPath=".metadata.creationTimestamp"
 // +kubebuilder:validation:XValidation:rule="has(self.spec.accountId) == has(oldSelf.spec.accountId) || (has(self.spec.accountId) && !has(oldSelf.spec.accountId) && !has(oldSelf.spec.username) && has(oldSelf.status) && has(oldSelf.status.userId) && self.spec.accountId == oldSelf.status.userId)",message="accountId can neither be added to nor removed from an existing membership; the one exception is a membership that has neither username nor accountId, which takes back the id in its status.userId"
+// +kubebuilder:validation:XValidation:rule="self.spec.group == oldSelf.spec.group || (has(oldSelf.status) && has(oldSelf.status.groupPath) && ((!oldSelf.spec.group.startsWith('/') && self.spec.group.startsWith('/') && self.spec.group == oldSelf.status.groupPath) || (oldSelf.spec.group.startsWith('/') && !self.spec.group.contains('/') && oldSelf.spec.group == oldSelf.status.groupPath && oldSelf.spec.group.endsWith('/' + self.spec.group))))",message="group is immutable; only its form can change: from the bare name to the path in status.groupPath of this membership, or from that path back to its last part"
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:scope=Namespaced,categories={identity,krateo}
 // +kubebuilder:metadata:annotations="helm.sh/resource-policy=keep"

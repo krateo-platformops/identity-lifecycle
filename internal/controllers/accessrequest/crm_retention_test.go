@@ -381,7 +381,7 @@ func TestHubSpotCleanupRecordsConformToTheSchema(t *testing.T) {
 			lp := log.NewLoggerProvider(log.WithProcessor(log.NewSimpleProcessor(auditing.AckExporter(exp, acks))))
 			defer func() { _ = lp.Shutdown(context.Background()) }()
 			em := auditing.NewProviderEmitter(lp, "system:serviceaccount:krateo-system:identity-lifecycle", nil)
-			sink := ackedSink{em: em, acks: acks, flush: lp.ForceFlush}
+			sink := ackedSink{Em: em, Acks: acks, Flush: lp.ForceFlush}
 			cr := decidedRequest("old", accessrequestv1alpha1.DecisionApproved, accessrequestv1alpha1.PhaseEmailQueued, 2*retentionWindow, now)
 			cr.ResourceVersion = "7"
 			cr.Status.CRM = &accessrequestv1alpha1.CRMStatus{RetentionResult: res}
@@ -534,7 +534,9 @@ func TestHubSpotCleanupIsStoredAfterAConcurrentWrite(t *testing.T) {
 		if !ok {
 			t.Fatal("the request is gone")
 		}
-		cur.Annotations = map[string]string{"example.invalid/touched": "yes"}
+		if cur.Annotations["example.invalid/touched"] = "yes"; len(cur.Annotations) < 2 {
+			t.Fatal("the request has no annotation of its decision: the test would take it away")
+		}
 		if err := h.kube.Update(context.Background(), cur); err != nil {
 			t.Fatal(err)
 		}

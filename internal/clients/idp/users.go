@@ -279,3 +279,54 @@ func (k *Keycloak) DeleteUser(ctx context.Context, id string) (Write, error) {
 	}
 	return w, fmt.Errorf("keycloak: delete user %s: unexpected status %d", id, w.Status)
 }
+
+// AccountEnabled reads the account with this id: found is false when there is none (404).
+//
+//	GET /admin/realms/{realm}/users/{id}
+func (k *Keycloak) AccountEnabled(ctx context.Context, id string) (found, enabled bool, err error) {
+	if id == "" {
+		return false, false, errors.New("keycloak: read user: no id")
+	}
+	tok, err := k.token(ctx)
+	if err != nil {
+		return false, false, err
+	}
+	var u struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := k.getJSON(ctx, tok, fmt.Sprintf("%s/admin/realms/%s/users/%s", k.baseURL(), url.PathEscape(k.opts.Realm), url.PathEscape(id)), &u); err != nil {
+		if errors.Is(err, errNotFound) {
+			return false, false, nil
+		}
+		return false, false, err
+	}
+	return true, u.Enabled, nil
+}
+
+// FederatedProviders are the aliases of the outside identity providers the account with this id is linked to. An account that is not there has
+// none; a read that fails is an error, never "none".
+//
+//	GET /admin/realms/{realm}/users/{id}/federated-identity
+func (k *Keycloak) FederatedProviders(ctx context.Context, id string) ([]string, error) {
+	if id == "" {
+		return nil, errors.New("keycloak: read links: no id")
+	}
+	tok, err := k.token(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var links []struct {
+		IdentityProvider string `json:"identityProvider"`
+	}
+	if err := k.getJSON(ctx, tok, fmt.Sprintf("%s/admin/realms/%s/users/%s/federated-identity", k.baseURL(), url.PathEscape(k.opts.Realm), url.PathEscape(id)), &links); err != nil {
+		if errors.Is(err, errNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	out := make([]string, 0, len(links))
+	for _, l := range links {
+		out = append(out, l.IdentityProvider)
+	}
+	return out, nil
+}

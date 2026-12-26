@@ -32,6 +32,7 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -429,7 +430,7 @@ func newHarness(t *testing.T, cr *accessrequestv1alpha1.AccessRequest, objs []cl
 	h.authn = newFakeAuthn(t)
 	kube := fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithStatusSubresource(&accessrequestv1alpha1.AccessRequest{}, &groupmembershipv1alpha1.GroupMembership{}).
+		WithStatusSubresource(&accessrequestv1alpha1.AccessRequest{}, &groupmembershipv1alpha1.GroupMembership{}, &accessrequestv1alpha1.CRMSubscriber{}).
 		WithObjects(all...).
 		WithInterceptorFuncs(interceptor.Funcs{
 			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
@@ -437,7 +438,14 @@ func newHarness(t *testing.T, cr *accessrequestv1alpha1.AccessRequest, objs []cl
 				if ok && h.onGMCreate != nil {
 					h.onGMCreate(ctx)
 				}
+				if ok && gm.UID == "" {
+					// A real API server gives every object a uid; the fake does not, and the record of the create carries it.
+					gm.UID = types.UID("uid-" + gm.Name)
+				}
 				if err := c.Create(ctx, obj, opts...); !ok || err != nil {
+					if ok && err != nil {
+						gm.UID = "" // a refused create has no uid: the API server made no object
+					}
 					return err
 				}
 				return h.gmController(ctx, c, gm)

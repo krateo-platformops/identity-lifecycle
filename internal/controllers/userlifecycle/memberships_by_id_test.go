@@ -33,7 +33,7 @@ const (
 
 // gm is a GroupMembership as the API server holds it. Empty values are left out.
 type gm struct {
-	name, ns, label                 string
+	name, ns, label, group          string
 	username, accountID, expectedID string
 	realm                           string
 	statusUserID                    string
@@ -43,7 +43,11 @@ type gm struct {
 
 func (g gm) object() *unstructured.Unstructured {
 	gvk := groupmembershipv1alpha1.GroupMembershipGroupVersionKind
-	spec := map[string]interface{}{"group": "/org-a/dev", "identityProvider": map[string]interface{}{"realm": g.realm}}
+	group := g.group
+	if group == "" {
+		group = "/org-a/dev"
+	}
+	spec := map[string]interface{}{"group": group, "identityProvider": map[string]interface{}{"realm": g.realm}}
 	for k, v := range map[string]string{"username": g.username, "accountId": g.accountID, "expectedUserId": g.expectedID} {
 		if v != "" {
 			spec[k] = v

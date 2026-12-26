@@ -24,14 +24,23 @@ import (
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
 	ctrl "sigs.k8s.io/controller-runtime"
 
+	"github.com/krateo-platformops/audit"
 	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
 	"github.com/krateo-platformops/identity-lifecycle/internal/telemetry"
 )
 
-// auditQueue is the capacity of the audit log queue: it has to hold a whole batch twice over, because the SDK drops
-// what does not fit and a dropped record is never accepted.
-const auditQueue = 4096
+// The audit export queue holds at most this much (the library's estimate, 512 bytes of framing included) and this many records. The library's
+// default, 64 MiB, is a quarter of the reader's memory limit (256Mi in the chart) before the records' own overhead in memory: half of that is
+// kept free, and a batch of events is far below it. What does not fit is counted (krateo.audit.queue.not_sent) and read again.
+const (
+	auditQueueBytes   = 32 << 20
+	auditQueueRecords = 50000
+)
+
+// auditShutdownTimeout is what the queue gets at shutdown, after the batch had up to 45 s to finish: the pod's
+// terminationGracePeriodSeconds is 60 s.
+const auditShutdownTimeout = 10 * time.Second
 
 // stuckAfter is how long the loop may go without a sign of life before liveness fails. The loop beats every few
 // seconds, also while it waits for a provider or a collector that is away.
@@ -139,22 +148,30 @@ func Main(_ []string, build string) int {
 
 	reg := prometheus.NewRegistry()
 	acks := auditing.NewAcks()
-	lp, shutdown, err := telemetry.Setup(context.Background(), build, telemetry.WithAcks(acks), telemetry.WithQueueSize(auditQueue))
-	if err != nil {
-		logger.Error("Cannot setup OTel telemetry", "error", err.Error())
-		return 1
-	}
-	defer func() { _ = shutdown(context.Background()) }()
-	if lp == nil {
-		logger.Error("OTEL_ENABLED is off: the reader's only output is the audit trail, so it does not start")
-		return 2
-	}
 	mp, err := auditing.MeterProvider(reg)
 	if err != nil {
 		logger.Error("Cannot setup the audit metrics", "error", err.Error())
 		return 1
 	}
 	defer func() { _ = mp.Shutdown(context.Background()) }()
+	// The records go through the library's export queue, writer class identity_provider, WITHOUT a gap reporter: the reader reads the
+	// provider's events again from its stored position until every record was accepted (Acks), so what the queue loses is read again,
+	// and a gap record of its own would say that something is missing that is not.
+	lp, shutdown, err := telemetry.Setup(context.Background(), build, telemetry.WithAcks(acks), telemetry.WithMeterProvider(mp),
+		telemetry.WithAuditQueue(audit.WriterIdentityProvider, nil, auditQueueBytes, auditQueueRecords))
+	if err != nil {
+		logger.Error("Cannot setup OTel telemetry", "error", err.Error())
+		return 1
+	}
+	defer func() {
+		sctx, cancel := context.WithTimeout(context.Background(), auditShutdownTimeout)
+		defer cancel()
+		_ = shutdown(sctx)
+	}()
+	if lp == nil {
+		logger.Error("OTEL_ENABLED is off: the reader's only output is the audit trail, so it does not start")
+		return 2
+	}
 	metrics, err := NewMetrics(reg)
 	if err != nil {
 		logger.Error("Cannot register the metrics", "error", err.Error())

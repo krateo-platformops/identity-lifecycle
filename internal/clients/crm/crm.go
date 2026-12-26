@@ -96,6 +96,14 @@ type Origin struct {
 	// Found, when set, is called with the CRM's id of the contact as soon as it is found and BEFORE anything is changed there, so
 	// that the id is stored for a later attempt. An error from it stops the cleanup before any change.
 	Found func(ctx context.Context, id string) error
+	// Watched, when set, reports whether the contact with this id is already watched until its owner unsubscribes (a request refused
+	// earlier kept it for the newsletter): a contact that existed before is then treated like the first time. Set only for a request
+	// that was refused; an approved person's contact is never watched.
+	Watched func(ctx context.Context, id string) bool
+	// CanRecreate reports that the controller can run the erase-and-make-again sequence (a Recreater with its objects): set only for a
+	// request that was refused. A provider whose setting erases the contacts it made, and which finds one subscribed, answers
+	// ResultMakeAgain instead of keeping it, and the controller runs the sequence.
+	CanRecreate bool
 }
 
 // The results of a cleanup.
@@ -116,6 +124,17 @@ const (
 	// searched by address: a contact removed there, by hand say, may still be restorable. Only a provider whose cleanup removes
 	// permanently returns it; nothing was done.
 	ResultNotFoundRecoverable = "notfoundrecoverable"
+	// ResultKeptSubscriber: the contact is kept only because it holds a newsletter subscription, and it is watched until the person
+	// unsubscribes (SubscriberKeeper): the request's own standard fields were emptied where nobody had changed them since, and the
+	// properties the controller wrote were emptied. Only a provider with subscriptions returns it, and only when the setting for the
+	// request's decision removes contacts.
+	ResultKeptSubscriber = "keptsubscriber"
+	// ResultMakeAgain: the contact is ours, subscribed to the newsletter, and the setting erases the contacts the copy created: the
+	// controller runs the sequence that erases it and makes it again with only a name and the address (Recreater). Never the result of a
+	// cleanup: the cleanup's result is ResultRecreated once the sequence is done.
+	ResultMakeAgain = "makeagain"
+	// ResultRecreated: the contact the copy made was erased and made again with only a name and the address; the person is subscribed.
+	ResultRecreated = "recreated"
 )
 
 // An UnclearError is the CRM's answer to a question a removal depends on that does not settle it (an
@@ -202,9 +221,96 @@ type NewsletterProvider interface {
 	NewsletterAddress() string
 }
 
+// The answers of SubscriberKeeper.Look, and the results of SubscriberKeeper.Remove that are not a removal.
+const (
+	// SubscriberSubscribed: still subscribed; look again later.
+	SubscriberSubscribed = "subscribed"
+	// SubscriberUnsubscribed: the person unsubscribed (the type's status or an opt-out of all mail): the contact may be removed.
+	SubscriberUnsubscribed = "unsubscribed"
+	// SubscriberBusy: a request of the same person is being handled (its outcome is on the contact): look again later, remove nothing.
+	SubscriberBusy = "busy"
+	// SubscriberGone: the contact is not there any more (or, for an archive, it is archived): the watching ends.
+	SubscriberGone = "gone"
+	// SubscriberAdopted: the contact is more than ours now (an approved request, a lifecycle stage beyond lead, a deal): the watching
+	// ends for good and nothing is removed.
+	SubscriberAdopted = "adopted"
+)
+
+// A SubscriberKeeper is a Provider that keeps a contact for the newsletter after a refusal and removes it once the person has
+// unsubscribed. The controller keeps one small object per contact (the provider's contact id and the removal to apply, nothing else) and
+// asks the provider once a day.
+type SubscriberKeeper interface {
+	// RemovalFor is the removal ("keep", "archive" or "erase") the provider's settings give a contact for the decision (DecisionApproved,
+	// DecisionRejected).
+	RemovalFor(decision string) string
+	// ContactID is the provider's id of the live contact for the request's address; empty when there is none.
+	ContactID(ctx context.Context, r Request) (string, error)
+	// Look reads the contact by id and says SubscriberSubscribed, SubscriberUnsubscribed, SubscriberBusy, SubscriberGone or
+	// SubscriberAdopted. Anything unclear is an *UnclearError (or another error): the controller removes nothing and looks again later.
+	Look(ctx context.Context, id, removal string) (string, error)
+	// Remove reads the guard again, then removes the contact by id as the removal says, and returns ResultArchived or ResultErased;
+	// SubscriberAdopted, SubscriberBusy or SubscriberGone when the guard stops it (nothing is removed).
+	Remove(ctx context.Context, id, removal string) (string, error)
+	// SubscriberAddress is the endpoint the calls reach, for the audit records.
+	SubscriberAddress() string
+}
+
 // Env reads the controller's settings: every provider reads its own keys through it, under Prefix.
 type Env struct {
 	Prefix string
 	String func(key, def string) string
 	Int    func(key string, def int) int
+}
+
+// A FormRefusedError is the CRM's refusal of the form that makes a contact again (a 4xx: the form may need more than a name and an
+// address). The person is missing from the CRM until somebody acts; the controller says so at once.
+type FormRefusedError struct{ Status int }
+
+func (e *FormRefusedError) Error() string {
+	return "the CRM refused the form that makes the contact again with only a name and the address: the form used must accept these fields alone"
+}
+
+// A RecreateContact is a contact as the sequence needs it.
+type RecreateContact struct {
+	ID string
+	// CreatedAt is the CRM's creation time; the zero time when it is absent or unreadable.
+	CreatedAt time.Time
+	// Archived: found only in the CRM's recycle bin (by id).
+	Archived bool
+}
+
+// The newsletter subscription as the sequence reads it.
+const (
+	SubscriptionSubscribed   = "subscribed"
+	SubscriptionUnsubscribed = "unsubscribed"
+	// SubscriptionNone: the CRM holds no entry (or an unspecified one): never subscribed, or erased with the contact.
+	SubscriptionNone = "none"
+)
+
+// A Recreater is a Provider that can erase a contact and make it again with only a name and the address. The sequence itself is the
+// controller's (it keeps its state in Kubernetes objects); the provider only does single, idempotent steps in the CRM.
+type Recreater interface {
+	// RecreateReady says why the sequence cannot run now (no subscription type, no token); nil when it can.
+	RecreateReady() error
+	// RecreateLook says what the contact is, for the sequence only: SubscriberSubscribed (ours and subscribed: the only answer that lets
+	// the sequence go on), SubscriberUnsubscribed, SubscriberGone, or SubscriberAdopted (approved or active, a stage that is not ours, a
+	// deal: more than ours). The access value "rejected" is this request's own marker and does not stop the sequence. An unclear answer is
+	// an *UnclearError.
+	RecreateLook(ctx context.Context, id string) (string, error)
+	// ContactByID reads a contact by id (a contact in the recycle bin too); nil when there is none.
+	ContactByID(ctx context.Context, id string) (*RecreateContact, error)
+	// ContactByAddress reads the live contact of the request's address; nil when there is none.
+	ContactByAddress(ctx context.Context, r Request) (*RecreateContact, error)
+	// SubscriptionOf reads the subscription of the request's address for the newsletter type: SubscriptionSubscribed,
+	// SubscriptionUnsubscribed or SubscriptionNone; anything else is an *UnclearError.
+	SubscriptionOf(ctx context.Context, r Request) (string, error)
+	// EraseContact erases the contact permanently, by id.
+	EraseContact(ctx context.Context, id string) error
+	// MakeAgain submits the form with the first name, last name and address only. A refusal (4xx) is a *FormRefusedError.
+	MakeAgain(ctx context.Context, r Request) error
+	// Subscribe subscribes the address, but only when it reads NO_ENTRY: never when it is unsubscribed or subscribed. It returns
+	// NewsletterSet, NewsletterAlready or NewsletterLeftAlone.
+	Subscribe(ctx context.Context, r Request) (string, error)
+	// Marketing says whether the contact is a marketing contact: "true", "false" or "unknown" (never an error: it is read to be told).
+	Marketing(ctx context.Context, id string) string
 }

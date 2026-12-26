@@ -93,3 +93,48 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: "accessRequest.retention.afterDecision.*OTEL_ENABLED"
+
+  - it: passes undecidedAfter, grants delete and the status patch, and needs the audit plane
+    template: templates/deployment.yaml
+    set:
+      accessRequest.retention.undecidedAfter: 4320h
+      extraEnv:
+        - {name: OTEL_ENABLED, value: "true"}
+        - {name: OTEL_EXPORTER_OTLP_ENDPOINT, value: "http://otel.example.svc:4318"}
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_AR_RETENTION_UNDECIDED_AFTER, value: "4320h"}
+      - notExists:
+          path: spec.template.spec.containers[0].env[?(@.name == "IDENTITY_LIFECYCLE_AR_RETENTION_AFTER_DECISION")]
+
+  - it: undecidedAfter alone grants the delete right
+    template: templates/accessrequest.yaml
+    documentIndex: 3
+    set:
+      accessRequest.retention.undecidedAfter: 4320h
+      extraEnv:
+        - {name: OTEL_ENABLED, value: "true"}
+        - {name: OTEL_EXPORTER_OTLP_ENDPOINT, value: "http://otel.example.svc:4318"}
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["identity.krateo.io"]
+            resources: ["accessrequests"]
+            verbs: ["get", "list", "watch", "update", "create", "delete"]
+
+  - it: undecidedAfter set and the audit plane off fails to render
+    template: templates/deployment.yaml
+    set:
+      accessRequest.retention.undecidedAfter: 4320h
+    asserts:
+      - failedTemplate:
+          errorPattern: "undecidedAfter.*OTEL_ENABLED"
+
+  - it: refuses an undecidedAfter that is not a duration (schema)
+    template: templates/deployment.yaml
+    set:
+      accessRequest.retention.undecidedAfter: soon
+    asserts:
+      - failedTemplate: {}

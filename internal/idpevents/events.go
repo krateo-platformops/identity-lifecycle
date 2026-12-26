@@ -75,6 +75,9 @@ type Sink interface {
 	Flush(ctx context.Context) error
 	// Accepted reports whether the collector accepted the record of this event of this realm.
 	Accepted(realm, id string) bool
+	// Waiting reports whether the record of this event was handed over and is not known to be lost: it is still on its way to the
+	// collector, or accepted. It must not be handed over again.
+	Waiting(realm, id string) bool
 	// Forget drops what the sink remembers of the acceptance of this event. The reader calls it once the position that
 	// protects the event is stored, so that a long backlog does not pile up in memory.
 	Forget(realm, id string)

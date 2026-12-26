@@ -14,7 +14,7 @@ on:
         required: true
         type: string
       sections:
-        description: 'Optional comma list of sections (context, removal, rights, legal, noticeprobes, notice); empty is the small run (context, removal, rights)'
+        description: 'Optional comma list of sections (context, removal, rights, legal, noticeprobes, notice, subscribers, readback, freshsubscriber, marketable); empty is the small run (context, removal, rights)'
         required: false
         default: ''
         type: string

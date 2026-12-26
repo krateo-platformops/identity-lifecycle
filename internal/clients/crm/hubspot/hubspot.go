@@ -127,6 +127,26 @@ type Contact struct {
 	CreatedAt time.Time
 	// Archived is true for a contact found only in HubSpot's recycle bin (archived, still restorable): found by id, never by address.
 	Archived bool
+	// Props holds the properties ReadContact asked for (empty ones too).
+	Props map[string]string
+}
+
+// The standard contact properties the newsletter subscribers' clean-up and watching read.
+const (
+	PropertyEmail          = "email"
+	PropertyCompany        = "company"
+	PropertyCountry        = "country"
+	PropertyPhone          = "phone"
+	PropertyLifecycleStage = "lifecyclestage"
+	PropertyDealCount      = "num_associated_deals"
+	PropertyEmailOptOut    = "hs_email_optout"
+)
+
+// A SubscriberGateway is the part of the Gateway that reads the properties of a contact; only the watching of newsletter subscribers
+// needs it.
+type SubscriberGateway interface {
+	// ReadContact is FindContact with the properties named (a contact in the recycle bin is found by id as in FindContact).
+	ReadContact(ctx context.Context, token string, ref ContactRef, props []string) (*Contact, Write, error)
 }
 
 // ClearedProperties are the contact properties the controller writes, so the ones a cleanup
@@ -330,15 +350,30 @@ func (c *Client) send(ctx context.Context, method, uri, token string, body []byt
 //	GET {api}/crm/v3/objects/contacts/{id}?properties=createdate                   -> 200 | 404
 //	GET {api}/crm/v3/objects/contacts/{email}?idProperty=email&properties=createdate
 func (c *Client) FindContact(ctx context.Context, token string, ref ContactRef) (*Contact, Write, error) {
+	return c.readContact(ctx, token, ref, nil)
+}
+
+var _ SubscriberGateway = (*Client)(nil)
+
+// ReadContact implements SubscriberGateway.
+func (c *Client) ReadContact(ctx context.Context, token string, ref ContactRef, props []string) (*Contact, Write, error) {
+	return c.readContact(ctx, token, ref, props)
+}
+
+func (c *Client) readContact(ctx context.Context, token string, ref ContactRef, extra []string) (*Contact, Write, error) {
 	if token == "" {
 		return nil, Write{}, errors.New("hubspot: no private-app token")
 	}
 	var uri string
+	names := "createdate"
+	for _, n := range extra {
+		names += "," + url.QueryEscape(n)
+	}
 	switch {
 	case ref.ID != "":
-		uri = fmt.Sprintf("%s/crm/v3/objects/contacts/%s?properties=createdate", c.cfg.APIBaseURL, url.PathEscape(ref.ID))
+		uri = fmt.Sprintf("%s/crm/v3/objects/contacts/%s?properties=%s", c.cfg.APIBaseURL, url.PathEscape(ref.ID), names)
 	case ref.Email != "":
-		uri = fmt.Sprintf("%s/crm/v3/objects/contacts/%s?idProperty=email&properties=createdate", c.cfg.APIBaseURL, url.PathEscape(ref.Email))
+		uri = fmt.Sprintf("%s/crm/v3/objects/contacts/%s?idProperty=email&properties=%s", c.cfg.APIBaseURL, url.PathEscape(ref.Email), names)
 	default:
 		return nil, Write{}, errors.New("hubspot: no contact id or email")
 	}
@@ -362,17 +397,30 @@ func (c *Client) FindContact(ctx context.Context, token string, ref ContactRef) 
 		archived = true
 	}
 	var out struct {
-		ID         string `json:"id"`
-		Properties struct {
-			CreateDate string `json:"createdate"`
-		} `json:"properties"`
+		ID         string         `json:"id"`
+		Properties map[string]any `json:"properties"`
 	}
 	if err := json.Unmarshal(body, &out); err != nil || out.ID == "" {
 		return nil, w, errors.New("hubspot: find contact: unreadable answer")
 	}
 	ct := &Contact{ID: out.ID, Archived: archived}
-	if t, err := time.Parse(time.RFC3339, out.Properties.CreateDate); err == nil {
-		ct.CreatedAt = t
+	if s, ok := out.Properties["createdate"].(string); ok {
+		if t, err := time.Parse(time.RFC3339, s); err == nil {
+			ct.CreatedAt = t
+		}
+	}
+	if len(extra) > 0 {
+		ct.Props = map[string]string{}
+		for _, n := range extra {
+			switch v := out.Properties[n].(type) {
+			case string:
+				ct.Props[n] = v
+			case nil:
+				ct.Props[n] = ""
+			default:
+				ct.Props[n] = fmt.Sprint(v)
+			}
+		}
 	}
 	return ct, w, nil
 }

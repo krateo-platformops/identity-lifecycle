@@ -13,6 +13,7 @@ import (
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
 	"github.com/krateo-platformops/identity-lifecycle/internal/consent"
+	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -54,6 +55,10 @@ func (e *external) crmNext(cr *accessrequestv1alpha1.AccessRequest) (crmStep, st
 	}
 	if st.RetentionDoneAt != nil {
 		// The copy was cleaned up by retention: nothing is written to the CRM for this request again.
+		return crmNone, ""
+	}
+	if cr.Status.Expiry != nil {
+		// Expired undecided: the copy belongs to the cleanup, and no outcome is ever written for it.
 		return crmNone, ""
 	}
 	if cr.Spec.Source == accessrequestv1alpha1.SourcePortal && st.CopiedAt == nil {
@@ -355,6 +360,9 @@ func (e *external) crmWrite(ctx context.Context, cr *accessrequestv1alpha1.Acces
 			o.ContactBeforeCopy = cr.Status.CRM.ContactBeforeCopy
 		}
 		w, err = e.crm.RecordOutcome(cctx, crmRequest(cr), o)
+		if err == nil && (access == crm.AccessApproved || access == crm.AccessActive) {
+			e.endWatchingOnApproval(cctx, cr)
+		}
 	default:
 		return false
 	}
@@ -449,6 +457,9 @@ func (e *external) crmHandedOver(ctx context.Context, cr *accessrequestv1alpha1.
 	if fresh.UID != cr.UID || !fresh.DeletionTimestamp.IsZero() {
 		return "the request is being deleted: its CRM copy belongs to the cleanup that runs with the deletion", nil
 	}
+	if fresh.Status.Expiry != nil {
+		return "the request expired undecided: its CRM copy belongs to the cleanup", nil
+	}
 	if st := fresh.Status.CRM; st != nil && (st.RetentionRequestID != "" || st.RetentionIntentAt != nil || st.RetentionDoneAt != nil ||
 		st.RetentionNextAttemptAt != nil || st.RetentionFailures > 0 || st.CleanupStartedBy != "") {
 		return "the retention cleanup of the CRM copy has begun", nil
@@ -484,6 +495,23 @@ func crmStepDone(step crmStep, access string, fresh *accessrequestv1alpha1.Acces
 // write.
 func crmMargin(p crm.Provider) time.Duration { return 2 * p.WriteTimeout() }
 
+// endWatchingOnApproval ends the watching of the contact of an approved request: an earlier request of the same person was refused and left
+// the contact under watch for the newsletter, and an approved person's contact is kept. Best effort here (a failure is logged): the
+// look reads the access the outcome just wrote and ends the watching too, and the request's cleanup is the last net.
+func (e *external) endWatchingOnApproval(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest) {
+	keeper, ok := e.crm.(crm.SubscriberKeeper)
+	if !ok {
+		return
+	}
+	ended, err := endWatchingOfRequest(ctx, e.kube, e.reader, keeper, e.crm.Name(), cr.Namespace, crmRequest(cr))
+	switch {
+	case err != nil:
+		e.log.Info("Ending the watching of an approved person's contact failed; the next look and the cleanup end it", "error", err.Error())
+	case ended:
+		e.log.Info("The watching of an approved person's contact ended: an approved request is kept")
+	}
+}
+
 func backoff(failures int32) time.Duration {
 	d := crmBackoffBase
 	for i := int32(1); i < failures && d < crmBackoffMax; i++ {
@@ -507,12 +535,17 @@ func (e *consentTextError) Error() string { return e.msg }
 // the request carries, verified against their fingerprints. A request without a record gets none
 // (the provider's own configured text applies).
 func (e *external) crmRequestWithTexts(cr *accessrequestv1alpha1.AccessRequest) (crm.Request, error) {
+	return requestWithTexts(e.opts, cr)
+}
+
+// requestWithTexts is crmRequestWithTexts for the options the connector holds (the retention's sequence needs it too).
+func requestWithTexts(opts option.AccessRequestOptions, cr *accessrequestv1alpha1.AccessRequest) (crm.Request, error) {
 	r := crmRequest(cr)
 	c := cr.Spec.Consent
 	if c == nil {
 		return r, nil
 	}
-	cat := e.opts.Consent
+	cat := opts.Consent
 	verify := func(purpose string, rec accessrequestv1alpha1.ConsentRecord) (string, error) {
 		text, err := consent.Verify(cat, purpose, rec)
 		if errors.Is(err, consent.ErrNoCatalog) {

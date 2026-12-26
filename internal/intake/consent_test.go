@@ -45,10 +45,10 @@ func TestConsentIsRecordedByTheService(t *testing.T) {
 	f.srv.now = func() time.Time { return fixed }
 	assertAccepted(t, f.post(PathRequests, consentForm(), nil))
 	c := f.list()[0].Spec.Consent
-	if c == nil || c.Processing.Version != "2026-12/it" || c.Processing.SHA256 != consent.Hash("ESEMPIO testo") || c.Processing.Text != "" || !c.Processing.At.Time.Equal(fixed) {
+	if c == nil || c.Processing.Version != "2026-12/it" || c.Processing.SHA256 != consent.Hash("ESEMPIO testo") || c.Processing.Text != "ESEMPIO testo" || !c.Processing.At.Time.Equal(fixed) {
 		t.Fatalf("%+v", c)
 	}
-	if c.Newsletter == nil || c.Newsletter.Version != "2026-12/en" || c.Newsletter.SHA256 != consent.Hash("EXAMPLE newsletter text") || c.Newsletter.Text != "" { // the text is not written yet
+	if c.Newsletter == nil || c.Newsletter.Version != "2026-12/en" || c.Newsletter.SHA256 != consent.Hash("EXAMPLE newsletter text") || c.Newsletter.Text != "EXAMPLE newsletter text" {
 		t.Fatalf("%+v", c.Newsletter)
 	}
 }

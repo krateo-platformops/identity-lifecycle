@@ -66,7 +66,7 @@ func body(action, outcome string) string {
 // resolved and wrote on a join, the one recorded on it on a leave, when the
 // group itself may be gone). The status is not always the one the reconciler
 // hands to Create, so the object is the source the join can rely on. None being a
-// path, it is empty and the optional key is omitted: a path is never built from a name.
+// path, spec.group is handed over as it is: the library omits a name and marks the record.
 func membershipGroup(cr *groupmembershipv1alpha1.GroupMembership, kog *unstructured.Unstructured) string {
 	objectPath, _, _ := unstructured.NestedString(kog.Object, "spec", "group")
 	for _, p := range []string{cr.Spec.Group, cr.Status.GroupPath, objectPath} {
@@ -74,7 +74,9 @@ func membershipGroup(cr *groupmembershipv1alpha1.GroupMembership, kog *unstructu
 			return p
 		}
 	}
-	return ""
+	// None is a path: the name as it is stored. The library leaves it out and names the gap (marker membership_group); a path is never built
+	// from a name here.
+	return cr.Spec.Group
 }
 
 // emitKOG records a write sent to the apiserver on the membership object kog.
@@ -97,9 +99,29 @@ func (e *external) emitKOG(ctx context.Context, cr *groupmembershipv1alpha1.Grou
 			uid = cr.Status.UserID
 		}
 	}
+	// What stands behind the membership: known (an invitation or a request that was read and fits, or direct) or not. Not known: the key is
+	// left out and the library names the gap (marker membership_origin); the claimed origin is never written.
+	og, known := e.originOf(ctx, cr)
+	var originKind, refGroup, refResource, refUID, refName, refNamespace string
+	if known {
+		originKind = og.Kind
+		if og.Kind != originDirect {
+			refGroup, refResource, refUID = og.APIGroup, og.Resource, og.UID
+		}
+		if og.Kind == originInvitation {
+			refName, refNamespace = og.Name, cr.Namespace
+		}
+	}
 	gvk := groupmembershipv1alpha1.GroupMembershipGroupVersionKind
 	kg := kog.GroupVersionKind()
 	e.audit.Emit(ctx, audit.Event{
+		MembershipOrigin:      originKind,
+		OriginRefAPIGroup:     refGroup,
+		OriginRefResource:     refResource,
+		OriginRefUID:          refUID,
+		OriginRefName:         refName,
+		OriginRefNamespace:    refNamespace,
+		ErrorType:             auditing.KubeErrorType(err),
 		Message:               body(action, outcome),
 		AffectedUser:          cr.DeclaredUsername(), // empty (the key is omitted, never a placeholder) while an account id's name is not known
 		AffectedUserUID:       uid,

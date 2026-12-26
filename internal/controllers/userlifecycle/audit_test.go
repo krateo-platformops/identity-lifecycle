@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/krateo-platformops/audit"
+	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
+	accountinvitationv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accountinvitation/v1alpha1"
 	userlifecyclev1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/userlifecycle/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
 	at "github.com/krateo-platformops/identity-lifecycle/internal/auditing/auditingtest"
@@ -98,7 +100,8 @@ type auditFixture struct {
 func newAuditFixture(t *testing.T, logger otellog.Logger, gw idp.Gateway, funcs *interceptor.Funcs) *auditFixture {
 	t.Helper()
 	scheme := runtime.NewScheme()
-	for _, add := range []func(*runtime.Scheme) error{rbacv1.AddToScheme, corev1.AddToScheme, userlifecyclev1alpha1.SchemeBuilder.AddToScheme} {
+	for _, add := range []func(*runtime.Scheme) error{rbacv1.AddToScheme, corev1.AddToScheme, userlifecyclev1alpha1.SchemeBuilder.AddToScheme,
+		accessrequestv1alpha1.SchemeBuilder.AddToScheme, accountinvitationv1alpha1.SchemeBuilder.AddToScheme} {
 		if err := add(scheme); err != nil {
 			t.Fatal(err)
 		}
@@ -260,6 +263,16 @@ func TestAuditRevokeSuccess(t *testing.T) {
 	for _, r := range bindings {
 		a := at.Attrs(r)
 		preview[a[audit.KeyObjectName]] = a[audit.KeyPreview]
+		// The role a binding granted and who it was granted to are on the record (audit v0.33.0), read from the binding before the delete.
+		if a[audit.KeyAccessRoleKind] == "" || a[audit.KeyAccessRoleName] == "" || a[audit.KeyAccessBasis] != "cached" {
+			t.Errorf("binding %s: role kind %q name %q basis %q", a[audit.KeyObjectName], a[audit.KeyAccessRoleKind], a[audit.KeyAccessRoleName], a[audit.KeyAccessBasis])
+		}
+		if _, ok := a[audit.KeyAccessRecipients]; !ok {
+			t.Errorf("binding %s: no recipients", a[audit.KeyObjectName])
+		}
+		if _, ok := a[audit.KeyIncomplete]; ok {
+			t.Errorf("binding %s: gap marked %q", a[audit.KeyObjectName], a[audit.KeyIncomplete])
+		}
 	}
 	if preview["grant-sandbox"] != "true" || preview["grant-b"] != "false" || preview["cluster-grant"] != "false" {
 		t.Errorf("preview by binding = %v, want sandbox true, the others false", preview)
@@ -293,6 +306,38 @@ func TestAuditRevokeBindingFailure(t *testing.T) {
 		if s := at.Attrs(r)[audit.KeyHTTPStatusCode]; s != "403" {
 			t.Errorf("status = %q, want the apiserver's 403", s)
 		}
+	}
+}
+
+// Every revoke.binding record carries the role the binding granted (kind and name), whether the delete worked or was refused: a refused
+// delete is the record that most needs to say what was left in place. The schema check does not demand these keys.
+func TestEveryRevokeBindingRecordCarriesTheRoleKindAndName(t *testing.T) {
+	refuse := &interceptor.Funcs{
+		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			return apierrors.NewForbidden(schema.GroupResource{Group: rbacv1.GroupName, Resource: "rolebindings"}, obj.GetName(), errors.New(upstreamText()))
+		},
+	}
+	for name, c := range map[string]struct {
+		funcs   *interceptor.Funcs
+		outcome string
+	}{"deleted": {nil, audit.OutcomeSuccess}, "refused": {refuse, audit.OutcomeFailure}} {
+		t.Run(name, func(t *testing.T) {
+			f := newAuditFixture(t, nil, sent(), c.funcs)
+			_ = f.e.Update(context.Background(), stored(t, f.e.kube, deactivated()))
+			recs := at.Pick(f.records(), auditActionRevokeBinding, "delete", c.outcome)
+			if len(recs) != 3 {
+				t.Fatalf("%d revoke.binding records with the outcome %s, want 3", len(recs), c.outcome)
+			}
+			for _, r := range recs {
+				a := at.Attrs(r)
+				if a[audit.KeyAccessRoleKind] == "" {
+					t.Errorf("binding %s (%s): no role_kind", a[audit.KeyObjectName], c.outcome)
+				}
+				if a[audit.KeyAccessRoleName] == "" {
+					t.Errorf("binding %s (%s): no role_name", a[audit.KeyObjectName], c.outcome)
+				}
+			}
+		})
 	}
 }
 
@@ -391,6 +436,7 @@ func TestRecordsPassAuditschema(t *testing.T) {
 		if got := col.Count() - before; got != s.want {
 			t.Fatalf("%s: %d record(s) reached the collector, want %d", s.name, got, s.want)
 		}
+		f.AssertAllAllowed(t)
 		want += s.want
 	}
 	col.CheckAuditschema(t, want)

@@ -201,7 +201,7 @@ func TestJoin(t *testing.T) {
 			}
 			kube := b.Build()
 			want := NewMembership("ns", "ada-join", spec)
-			got, err := (&Steps{Kube: kube, Reader: kube}).Join(context.Background(), want)
+			got, err := (&Steps{Kube: kube, Reader: kube}).Join(context.Background(), Request{}, want)
 			if err != nil {
 				t.Fatal(err)
 			}

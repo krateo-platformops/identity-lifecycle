@@ -2,6 +2,7 @@ package idpevents
 
 import (
 	"context"
+	"errors"
 
 	"github.com/krateo-platformops/audit"
 	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
@@ -31,11 +32,23 @@ func NewEmitter(lp log.LoggerProvider, mp metric.MeterProvider) *audit.Emitter {
 }
 
 // Emit implements Sink with EmitChecked, never Emit: the reader has to know when a record was refused.
-func (s *AuditSink) Emit(ctx context.Context, ev audit.Event) error { return s.Em.EmitChecked(ctx, ev) }
+func (s *AuditSink) Emit(ctx context.Context, ev audit.Event) error {
+	err := s.Em.EmitChecked(ctx, ev)
+	var omitted *audit.EmitError
+	if err == nil || errors.As(err, &omitted) { // with an EmitError the record was written, without the refused keys
+		s.Acks.HandedOver(auditing.AckKeyIDPEvent(ev.IdentityProvider.Realm, ev.SourceEvent.ID))
+	}
+	return err
+}
 
 // Flush implements Sink. A flush that returns no error is not yet the verdict: a batch the exporter dropped earlier on
 // its own timer is not in its answer, so the reader also asks Accepted for every record.
-func (s *AuditSink) Flush(ctx context.Context) error { return s.FlushAll(ctx) }
+func (s *AuditSink) Flush(ctx context.Context) error { return s.Acks.Flush(ctx, s.FlushAll) }
+
+// Waiting implements Sink.
+func (s *AuditSink) Waiting(realm, id string) bool {
+	return s.Acks.Waiting(auditing.AckKeyIDPEvent(realm, id))
+}
 
 // Forget implements Sink.
 func (s *AuditSink) Forget(realm, id string) { s.Acks.Forget(auditing.AckKeyIDPEvent(realm, id)) }

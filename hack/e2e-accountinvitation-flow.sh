@@ -53,6 +53,10 @@ arm_normalize() {
   if [ "$ARM" = browser ] && [ -n "${BROWSER_TOTP:-}" ]; then ARM_LABEL=browser-totp; fi
 }
 arm_normalize
+# EMAIL_LANDING=1: the invitation mail names the chart's landing client (accessRequest.email.clientId) and its first redirect address (accessRequest.email.redirectUri),
+# both read from the realm chart's render. The core arm checks the link, the page after the last action and the refusal of the sign-in callback as the address;
+# the browser arms (also the one with the code app) follow the same values and read where the page after the last action leads.
+case "$ARM" in core|browser) EMAIL_LANDING=1;; esac
 # log_verdict <log> <arm> <floor>: the verdict on a finished run's output, for the workflow (LOG_CHECK=<log> CHECK_ARM=<arm> CHECK_FLOOR=<n>). The last line must be the
 # summary of THIS arm with no failure, no skipped step and no partial run; the arms that run on the hardened realm must say so (the realm is what they are for);
 # the number of checks must reach the floor. Prints why it says no.
@@ -348,7 +352,10 @@ gen_il_values() {
   [ "${AI_ON:-1}" = 1 ] || AIB='accountInvitation: {enabled: false}'
   [ -z "${RESERVE:-}" ] || RSV=", usernameReserve: {enabled: true}"
   [ -z "${UL_SECRET:-}" ] || IDPS="identityProvider: {secretRefs: [{namespace: krateo-system, name: \"$ILC_SECRET_NAME\"}]}"   # a UserLifecycle names its client Secret; the chart grants `get` on declared ones only
-  [ -z "${BROWSER_TOTP:-}" ] || ACT="  email: {actions: [VERIFY_EMAIL, UPDATE_PASSWORD, CONFIGURE_TOTP]}"
+  local EMB=""
+  [ -z "${EMAIL_LANDING:-}" ] || [ -z "${EMAIL_CID:-}" ] || EMB=$(printf '    clientId: "%s"\n    redirectUri: "%s"' "$EMAIL_CID" "$EMAIL_RURI")
+  [ -z "${BROWSER_TOTP:-}" ] || EMB=$(printf '%s%s' "${EMB:+$EMB$'\n'}" $'    actions:\n      - VERIFY_EMAIL\n      - UPDATE_PASSWORD\n      - CONFIGURE_TOTP')
+  [ -z "$EMB" ] || ACT=$(printf '  email:\n%s' "$EMB")
   cat <<EOF
 groupMemberships: {kog: {configurationRef: {name: keycloak-admin, namespace: krateo-system}}}
 image: {repository: "$IMG_REPO", tag: "$IMG_TAG", pullPolicy: IfNotPresent}
@@ -525,6 +532,27 @@ set_password_from_mail() { # set_password_from_mail <address> <password>: opens 
   [ "$KCRC" = 0 ] || return 3
   [ "$ok" = 0 ] || echo "      the action pages ended on: $(grep -oE '<title>[^<]*' "$BD" | head -1)"
   return $ok
+}
+link_claims() { # link_claims <url>: the claims of the action token of a mail link as one JSON line; the token itself is never printed
+  sed -nE 's/.*[?&]key=([^&]*).*/\1/p' <<<"$1" | python3 -I -c 'import sys,base64,json; t=sys.stdin.read().strip().split("."); p=t[1] if len(t) > 1 else ""; p+="="*(-len(p)%4); print(json.dumps(json.loads(base64.urlsafe_b64decode(p))))' 2>/dev/null || echo '{}'
+}
+# landing_links: where the last page of the action pages leads: the Location of the last answer when it leaves Keycloak, and every link of the last page that is not a step of the flow
+landing_links() { { sed -nE 's/^[Ll]ocation: (.*)$/\1/p' "$HD" | tr -d '\r'; grep -oE 'href="[^"]*"' "$BD" | sed -E 's/href="([^"]*)"/\1/; s/&amp;/\&/g'; } | grep -v -e 'login-actions' -e '^$' | sort -u; }
+# landing_check <label> <expected address>: the last page offers exactly this address and never the sign-in callback
+landing_check() {
+  local l=$1 want=$2 links n
+  links=$(landing_links); n=$(grep -c . <<<"$links")
+  echo "      info: $l: the last page leads to $n address(es): $(tr '\n' ' ' <<<"$links" | cut -c1-300)"
+  expect "$(grep -Fxc -- "$want" <<<"$links")" 1 "$l: the last page offers exactly the address of accessRequest.email.redirectUri"
+  expect "$(grep -c -E "^${REDIR%%\?*}([?#].*)?\$" <<<"$links")" 0 "$l: the last page does not offer the sign-in callback"
+}
+# browser_landing <label>: where the page after the last action led in the browser (the line LANDING= of the browser's log): the address of
+# accessRequest.email.redirectUri and never the sign-in callback, with or without the code app in the mail
+browser_landing() {
+  local l; l=$(grep '^LANDING=' "$W/browse.log" | head -1 | cut -c9-); [ -n "$l" ] || l='[]'
+  echo "      info: $1: the page after the last action leads to $(jq -c . <<<"$l" | cut -c1-300)"
+  expect "$(jq -r --arg w "$EMAIL_RURI" 'index($w) != null' <<<"$l")" true "$1: the page after the last action leads to the address of accessRequest.email.redirectUri"
+  expect "$(jq -r --arg c "${REDIR%%\?*}" '[.[] | select(startswith($c))] | length' <<<"$l")" 0 "$1: it does not lead to the sign-in callback"
 }
 link_form() { # link_form <url>: form | noform | network (the password form is reached or not; nothing is submitted)
   LINK=$1 DRY=1 set_password_from_mail x x >/dev/null; case $? in 2) echo form;; 3) echo network;; *) echo noform;; esac; }
@@ -751,6 +779,22 @@ audit_recs() { kubectl -n obs exec deploy/otel -c reader -- cat /data/logs.json 
   | ((.attributes // []) | map({(.key): (.value | to_entries[0].value)}) | add // {}) | select(.["krateo.audit.cause_ref.name"] == $n) | .["krateo.action"]'; }
 audit_count() { local o; o=$(audit_recs "$1") || { echo ERR; return 1; }; grep -ciE -- "$2" <<<"$o" || true; }
 epoch() { jq -rn --arg t "$1" '$t | fromdateiso8601'; }
+# audit_rows <cause uid> <action>: the object_ref uid and kind of the audit records whose cause_ref is the object with that uid, one "uid kind" line each, sorted
+audit_rows() { kubectl -n obs exec deploy/otel -c reader -- cat /data/logs.json 2>/dev/null | audit_lines | jq -r --arg c "$1" --arg a "$2" '.resourceLogs[]? | .scopeLogs[]? | .logRecords[]?
+  | ((.attributes // []) | map({(.key): (.value | to_entries[0].value)}) | add // {})
+  | select(.["krateo.audit.cause_ref.uid"] == $c and .["krateo.action"] == $a and .["krateo.audit.outcome"] == "success")
+  | "\(.["krateo.audit.object_ref.uid"] // "-") \(.["krateo.audit.object_ref.kind"] // "-")"' | sort -u; }
+# request_rows <cause uid>: audit_rows of membership.request on one line
+request_rows() { audit_rows "$1" membership.request | paste -sd, -; }
+# withdraw_rows <cause uid>: audit_rows of membership.withdraw on one line, only the rows of a GroupMembership
+withdraw_rows() { audit_rows "$1" membership.withdraw | grep " GroupMembership$" | paste -sd, -; }
+# preview_rows <cause uid>: action, preview mark and incomplete marker of every record about a GroupMembership with that cause, each kind once
+preview_rows() { kubectl -n obs exec deploy/otel -c reader -- cat /data/logs.json 2>/dev/null | audit_lines | jq -r --arg c "$1" '.resourceLogs[]? | .scopeLogs[]? | .logRecords[]?
+  | ((.attributes // []) | map({(.key): (.value | to_entries[0].value)}) | add // {})
+  | select(.["krateo.audit.cause_ref.uid"] == $c and .["krateo.audit.object_ref.kind"] == "GroupMembership")
+  | "\(.["krateo.action"]) preview=\(.["krateo.audit.preview"] | tostring) incomplete=\(has("krateo.audit.incomplete"))"' | sort -u | paste -sd, -; }
+# gm_uids <invitation uid>: the uids of the GroupMemberships made for the invitation, sorted
+gm_uids() { kubectl -n "$NS" get groupmembership -o json | jq -r --arg u "$1" '[.items[] | select(.metadata.annotations["access.krateo.io/account-invitation-uid"] == $u) | .metadata.uid] | sort | .[]'; }
 refused() { # refused <label> <text> <command...>: the command is refused and says <text>
   local l=$1 t=$2 o; shift 2
   if o=$("$@" 2>&1); then fail "$l: it was ADMITTED"; elif grep -qF -- "$t" <<<"$o"; then pass "$l"; else fail "$l: refused, but not with '$t': $(redact <<<"$o" | head -c 300)"; fi; }
@@ -1417,6 +1461,9 @@ STEPUP=""; grep -q '^kind: KeycloakAuthenticationFlow$' "$REALM_RENDERED" && STE
 [ -z "$STEPUP" ] || stepup_apply
 # the e-mail landing client of the chart (the client the set-password links name), made the way the portal client is
 chart_docs KeycloakClient krateo-email-actions | jq 'del(.configurationRef, .realm)' > "$W/emailclient.json" && A -X POST "$KC/admin/realms/$REALM/clients" -d @"$W/emailclient.json" -o /dev/null && pass "the chart's e-mail landing client is created" || die "e-mail landing client"
+EMAIL_CID=$(jq -r '.clientId' "$W/emailclient.json"); EMAIL_RURI=$(jq -r '.redirectUris[0] // empty' "$W/emailclient.json")
+[ -n "$EMAIL_CID" ] && [ -n "$EMAIL_RURI" ] && pass "the landing client of the chart is $EMAIL_CID and its first redirect address is read from the render" || die "the chart's landing client has no client id or no redirect address"
+[ "$EMAIL_RURI" != "$REDIR" ] && pass "the landing address is not the sign-in callback of the portal client" || die "the landing address of the chart is the sign-in callback"
 realm_readback
 # The KOG's own client: the only writer of memberships.
 A -X POST "$KC/admin/realms/$REALM/clients" -d "$(jq -nc --arg s "$KOGSEC" '{clientId:"e2e-kog",protocol:"openid-connect",publicClient:false,serviceAccountsEnabled:true,standardFlowEnabled:false,directAccessGrantsEnabled:false,secret:$s,attributes:{"access.token.lifespan":"10800"}}')" -o /dev/null \
@@ -1567,7 +1614,12 @@ expect "$(ij "$ADA" '(.status.mailSentAt // "") != ""')" true "status.mailSentAt
 FIN=identity.krateo.io/account-invitation
 expect "$(ij "$ADA" '(.metadata.finalizers // []) | join(",")')" "$FIN" "the invitation holds the finalizer $FIN once its account exists (the control for the checks below)"
 ADAPW=$(pw_for "$ADA")
+ADALINK=$(mail_link "$ADAMAIL"); ADACL=$(link_claims "$ADALINK")
+echo "      info: the claims of the action token: $(jq -r 'keys | join(",")' <<<"$ADACL")"
+expect "$(jq -r '.azp // empty' <<<"$ADACL")" "$EMAIL_CID" "the action token is issued for that client (claim azp)"
+expect "$(jq -r '.reduri // empty' <<<"$ADACL")" "$EMAIL_RURI" "the action token carries the address of accessRequest.email.redirectUri (claim reduri)"
 set_password_from_mail "$ADAMAIL" "$ADAPW" && pass "the person set the password through the link in the mail" || fail "the action pages did not complete"
+landing_check "the first journey" "$EMAIL_RURI"
 expect "$(kcget "$ADAID" '[.emailVerified, (.requiredActions | length)] | @tsv')" "$(printf 'true\t0')" "email verified, no action left"
 holds 40 "setting a password is not a sign-in: the phase stays MailSent (a poll or two later)" MailSent phase "$ADA"
 expect "$(clientconfig "$ADA")" never "authn holds no credential for the person yet"
@@ -1580,6 +1632,43 @@ expect "$(ij "$ADA" '(.status.signedInAt // "") != ""')" true "status.signedInAt
 await 60 "the finalizer is OFF after the first sign-in" 0 fins "$ADA"
 expect "$(ge_ids "$ADA")" "$ADAID" "the person's GroupMembership carries the account's id (spec.expectedUserId = status.keycloakUserId)"
 ge_check "after the core journey"
+# The audit trail joins by uid from the invitation to the GroupMembership it made, and on to the record of the GroupMembership controller.
+ADAUID=$(ij "$ADA" .metadata.uid)
+GMU=$(gm_uids "$ADAUID")
+[ -n "$GMU" ] && pass "the invitation made GroupMemberships (found by the invitation's uid)" || fail "no GroupMembership carries the invitation's uid"
+await 60 "the join records with the invitation as cause name exactly its GroupMemberships (uid and kind GroupMembership)" "$(for u in $GMU; do echo "$u GroupMembership"; done | sort | paste -sd, -)" request_rows "$ADAUID"
+for u in $GMU; do
+  expect "$(audit_rows "$u" membership.join | grep -c ' KeycloakUserGroupMembership$' || true)" 1 "the GroupMembership $u has one record of its own that names the object the KOG joins with (the chain closes: invitation, GroupMembership, KOG object)"
+done
+
+# =====================================================================================================================
+step "6c. the landing address: with both values empty (measured, not assumed), and with the sign-in callback as the address (Keycloak refuses it)"
+il_values_with() { helm upgrade il "$W/identity-lifecycle" -n krateo-system -f "$W/il-values.yaml" "$@" > "$W/log" 2>&1 && ctrl_ready; }
+# (i) both empty: the mail names no client and no address; what the last page offers is what Keycloak does by itself
+il_values_with --set-string accessRequest.email.clientId= --set-string accessRequest.email.redirectUri= && pass "the chart is set with accessRequest.email.clientId and redirectUri both empty" || die "helm upgrade (empty): $(tail -5 "$W/log" | redact)"
+LE=e2e-landempty; LEMAIL=landempty@e2e.example.com
+invite "$LE" "$LEMAIL" "[\"$ALLOWED\"]" >/dev/null && pass "an invitation for $LE is admitted" || fail "the invitation for $LE was refused"
+await 150 "the invitation reaches MailSent" MailSent phase "$LE"; await 60 "the mail arrives" 1 mails "$LEMAIL"
+LELINK=$(mail_link "$LEMAIL"); LECL=$(link_claims "$LELINK")
+expect "$(sed -nE 's/.*[?&]client_id=([^&]*).*/\1/p' <<<"$LELINK")" "" "with both empty the link in the mail names no client"
+expect "$(jq -r '.reduri // empty' <<<"$LECL")" "" "with both empty the action token carries no redirect address"
+set_password_from_mail "$LEMAIL" "$(pw_for "$LE")" && pass "the person set the password through the link (both empty)" || fail "the action pages did not complete (both empty)"
+LEL=$(landing_links)
+echo "      info: both empty: the last page is '$(grep -oE '<title>[^<]*' "$BD" | head -1 | cut -c8-80)' and leads to $(grep -c . <<<"$LEL") address(es): $(tr '\n' ' ' <<<"$LEL" | cut -c1-300)"
+expect "$(grep -c -E "^${REDIR%%\?*}([?#].*)?\$" <<<"$LEL")" 0 "both empty: the last page does not offer the sign-in callback either"
+withdraw "$LE"; await 150 "the invitation is gone" gone inv_state "$LE"
+# (ii) the sign-in callback as the address, with the landing client: the callback is not one of that client's addresses, so Keycloak refuses the mail
+il_values_with --set-string "accessRequest.email.redirectUri=$REDIR" && pass "the chart is set with the sign-in callback as accessRequest.email.redirectUri (and the landing client)" || die "helm upgrade (callback): $(tail -5 "$W/log" | redact)"
+LC=e2e-landcb; LCMAIL=landcb@e2e.example.com
+invite "$LC" "$LCMAIL" "[\"$ALLOWED\"]" >/dev/null && pass "an invitation for $LC is admitted"
+await 150 "the invitation is Creating with reason MailFailed (Keycloak refused the address)" Creating/MailFailed pr "$LC"
+echo "      info: what the invitation says: $(rmsg "$LC" | redact)"
+expect "$(rready "$LC")" False "Ready is False while Keycloak refuses the landing address"
+expect "$(rmsg "$LC" | grep -c -E '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+')" 0 "the message holds no address"
+expect "$([ -n "$(rmsg "$LC")" ] && echo said || echo silent)" said "the message says something"
+expect "$(mails "$LCMAIL")" 0 "no mail was sent"
+il_values_with && pass "the chart's landing values are restored" || die "restore: $(tail -5 "$W/log" | redact)"
+withdraw "$LC"; await 150 "the invitation is gone" gone inv_state "$LC"
 
 # =====================================================================================================================
 step "6b. authn admits only the groups of its own list: a person invited into a group that is not on it is refused at sign-in, and the invitation stays MailSent"
@@ -1617,6 +1706,7 @@ expect "$(kcgroups "$BOBID" | tr ',' '\n' | sort | paste -sd, -)" "$(printf '%s\
 expect "$(fins "$BOB")" 1 "before: the finalizer is there"
 expect "$(kcusers "$BOB")" 1 "control: the lookup by name finds the account before the withdrawal"
 BOB_MAILS=$(mails "$BOBMAIL")
+BOBUID=$(ij "$BOB" .metadata.uid); BOBGMU=$(gm_uids "$BOBUID")
 stranger_make bob
 withdraw "$BOB"
 watch_withdrawal "$BOB" "$BOBID" 150
@@ -1626,6 +1716,8 @@ stranger_check bob "$BOB"
 expect "$(kc_sso "$BOB")" login "the old session (cookie) gives no code any more: the person must log in again"
 if [ "$BOBTOK" = 200 ]; then expect "$(kc_refresh "$BOB")" 400 "the old refresh token is refused"; fi
 await 60 "no GroupMembership of $BOB is left" 0 sh -c "kubectl -n $NS get groupmembership -o json | jq '[.items[] | select(.spec.username == \"$BOB\")] | length'"
+await 60 "the withdrawal left one membership.withdraw record for each GroupMembership it deleted, with the invitation as cause (uid and kind GroupMembership)" "$(for u in $BOBGMU; do echo "$u GroupMembership"; done | sort | paste -sd, -)" withdraw_rows "$BOBUID"
+expect "$(preview_rows "$BOBUID")" "membership.request preview=false incomplete=false,membership.withdraw preview=false incomplete=false" "the records of the group memberships say that the namespace is not the preview sandbox, and name no gap"
 signin "$BOB" "$BOBPW"; expect "$SIGNIN" badcreds "sign-in is refused: the account does not exist (reason: $SIGNIN)"
 expect "$(clientconfig "$BOB")" never "authn still holds no credential for $BOB"
 expect "$(mails "$BOBMAIL")" "$BOB_MAILS" "withdrawing sent no mail"
@@ -2804,11 +2896,13 @@ arm_browser() {
     if [ "$BST" = Succeeded ] && grep -q '^DONE=totp' "$W/browse.log"; then pass "the browser set the password and a code app in one visit and reports the code app set up ($(grep '^PAGE=' "$W/browse.log" | head -1 | cut -c1-80))"
     else fail "the code app stage did not finish (pod $BST): the row ends here"; browse_end; return 0; fi
     expect "$(A "$KC/admin/realms/$REALM/users/$IVYID/credentials" | jq '[.[] | select(.type == "otp")] | length')" 1 "Keycloak holds one authenticator credential for the person"
+    browser_landing "with the code app"
   else
     # The person without one: the plain sign-in, then the gold requests of the same session (the set-up page is shown, never a token with acr gold before it is finished).
     BST=$(browse password)
     if [ "$BST" = Succeeded ] && grep -q '^DONE=password' "$W/browse.log"; then pass "the browser opened the link, set the password, and reports the stage done ($(grep '^PAGE=' "$W/browse.log" | head -1 | cut -c1-80))"
     else fail "the password stage did not finish (pod $BST): the row ends here"; browse_end; return 0; fi
+    browser_landing "without the code app"
     expect "$(kcget "$IVYID" '[.emailVerified, (.requiredActions | length)] | @tsv')" "$(printf 'true\t0')" "Keycloak: email verified, no action left"
     expect "$(A "$KC/admin/realms/$REALM/users/$IVYID/credentials" | jq '[.[] | select(.type == "otp")] | length')" 0 "the person has no code app yet (the control for the set-up page)"
     holds 40 "a password is not a sign-in: the phase stays MailSent" MailSent phase "$IVY"

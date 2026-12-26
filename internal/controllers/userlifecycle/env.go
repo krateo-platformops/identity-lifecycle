@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
@@ -64,7 +65,27 @@ func OptionsFromEnv() (*option.UserLifecycleOptions, error) {
 	if o.SessionEndMarginSeconds, err = strconv.ParseInt(margin, 10, 64); err != nil || o.SessionEndMarginSeconds < 0 {
 		return nil, fmt.Errorf("%sSESSION_END_MARGIN_SECONDS %q is not a number of seconds, zero or more", EnvPrefix, margin)
 	}
+	if o.AccountDeletion, err = accountDeletionFromEnv(get); err != nil {
+		return nil, err
+	}
 	return o, validateOptions(o)
+}
+
+// accountDeletionFromEnv reads userLifecycle.accountDeletion. Unset is off.
+func accountDeletionFromEnv(get func(key, def string) string) (option.AccountDeletionOptions, error) {
+	var d option.AccountDeletionOptions
+	var err error
+	for key, dst := range map[string]*time.Duration{"ACCOUNT_DELETION_AFTER_ACCESS_ENDED": &d.AfterAccessEnded, "ACCOUNT_DELETION_HOLD": &d.Hold} {
+		v := get(key, "")
+		if v == "" {
+			continue
+		}
+		if *dst, err = time.ParseDuration(v); err != nil || *dst < 0 {
+			return d, fmt.Errorf("%s%s %q is not a duration, zero or more", EnvPrefix, key, v)
+		}
+	}
+	d.DeclaredUsers = option.DeclaredUsersOptions{APIVersion: get("DECLARED_USERS_API_VERSION", ""), Resource: get("DECLARED_USERS_RESOURCE", "")}
+	return d, nil
 }
 
 // validateOptions refuses what cannot work: the mark without the label that names the person's namespaces, a label that is not a
@@ -79,6 +100,9 @@ func validateOptions(o *option.UserLifecycleOptions) error {
 	case option.SharedDelete, option.SharedReport:
 	default:
 		return fmt.Errorf("%sSHARED_BINDINGS %q is neither %q nor %q", EnvPrefix, o.SharedBindings, option.SharedDelete, option.SharedReport)
+	}
+	if err := validateAccountDeletion(o); err != nil {
+		return err
 	}
 	m := o.AccessMark
 	if !m.Enabled {
@@ -132,4 +156,27 @@ func parseSelector(s string) (map[string]string, error) {
 		out[k] = v
 	}
 	return out, nil
+}
+
+// validateAccountDeletion refuses a deletion of accounts that cannot be made safely: it needs the mark (the policies that make bindings
+// leave a marked namespace alone), the search everywhere, and the lifetime of a session (so that the end of access is a time).
+func validateAccountDeletion(o *option.UserLifecycleOptions) error {
+	d := o.AccountDeletion
+	if d.AfterAccessEnded == 0 {
+		return nil
+	}
+	switch {
+	case !o.AccessMark.Enabled:
+		return fmt.Errorf("%sACCOUNT_DELETION_AFTER_ACCESS_ENDED needs %sACCESS_MARK=true", EnvPrefix, EnvPrefix)
+	case o.Search != option.SearchEverywhere:
+		return fmt.Errorf("%sACCOUNT_DELETION_AFTER_ACCESS_ENDED needs %sSEARCH=%s", EnvPrefix, EnvPrefix, option.SearchEverywhere)
+	case o.SessionLifetimeSeconds <= 0:
+		return fmt.Errorf("%sACCOUNT_DELETION_AFTER_ACCESS_ENDED needs %sSESSION_LIFETIME_SECONDS above zero", EnvPrefix, EnvPrefix)
+	case d.DeclaredUsers.APIVersion == "" || d.DeclaredUsers.Resource == "":
+		return fmt.Errorf("%sACCOUNT_DELETION_AFTER_ACCESS_ENDED needs %sDECLARED_USERS_API_VERSION and %sDECLARED_USERS_RESOURCE: the objects that would make the account again are looked for", EnvPrefix, EnvPrefix, EnvPrefix)
+	}
+	if _, err := schema.ParseGroupVersion(d.DeclaredUsers.APIVersion); err != nil {
+		return fmt.Errorf("%sDECLARED_USERS_API_VERSION %q is not group/version: %w", EnvPrefix, d.DeclaredUsers.APIVersion, err)
+	}
+	return nil
 }

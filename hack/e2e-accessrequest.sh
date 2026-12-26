@@ -878,6 +878,25 @@ confirm_by_email() { # confirm_by_email <email> <username>: the page checks the 
 }
 file() { file_unconfirmed "$1" "$2"; confirm_by_email "$1" "$2"; }
 
+# wait_leader <seconds> <what>: after a rollout the new controller pod is Ready before it leads: the old pod does not release the leader
+# lease (it expires, 15 s after the last renewal), and no ticket, request or membership is answered by a pod that does not hold it. A step
+# that needs the controller waits here, bounded, for the lease's holder to be a Ready pod of the deployment (a Ready pod that is not
+# deleting), and says how long it took.
+wait_leader() {
+  local t=$1 what=$2 n=0 pods holder
+  while [ "$n" -lt "$t" ]; do
+    pods=$(kubectl -n krateo-system get pods -o json 2>/dev/null | jq -r '.items[] | select(.metadata.name | startswith("identity-lifecycle-controller-"))
+      | select(.metadata.deletionTimestamp == null) | select(any(.status.conditions[]?; .type == "Ready" and .status == "True")) | .metadata.name')
+    holder=$(kubectl -n krateo-system get lease leader-election-identity-lifecycle-controller -o jsonpath='{.spec.holderIdentity}' 2>/dev/null)
+    for p in $pods; do
+      case "$holder" in "${p}_"*) pass "$what: the new controller pod holds the leader lease (after $n s)"; return 0;; esac
+    done
+    sleep 1; n=$((n+1))
+  done
+  fail "$what: no Ready controller pod holds the leader lease after $t s (holder '$holder', pods: $(echo $pods))"
+  return 1
+}
+
 # The start version as a NUMBER, never a name: from_ge X is true when UPGRADE_FROM is X or later ("0.8.1" < "0.10.0" < "0.24.0").
 # Every expectation that depends on the start version below is a threshold on it (the release that brought the thing), so that a
 # new start version needs no new line here unless it changes what the arm expects.
@@ -953,7 +972,8 @@ for i in 1 2 3 4 5 6; do
 done
 expect "$(kubectl -n $NS get accessrequestsubmission $SUBN -o jsonpath='{.status.failures}')" 6 "six wrong tokens counted"
 expect "$(kubectl -n $NS get accessrequestsubmission $SUBN -o name)" "accessrequestsubmission.identity.krateo.io/$SUBN" "and the submission is kept (no discard)"
-kubectl -n $NS get events --field-selector reason=ConfirmationTokenMismatch -o name | grep -q . \
+# the Event is written after the answer, by a worker of its own: a bounded wait
+waitFor 15 sh -c "kubectl -n $NS get events --field-selector reason=ConfirmationTokenMismatch -o name | grep -q ." \
   && pass "a Warning ConfirmationTokenMismatch Event per wrong token" || fail "no mismatch Event"
 # The submit: the token is consumed only by a filed request.
 expect "$(ask confirmations $SUBN "$TOK" e2ekc)" unavailable "a submit of a taken name: unavailable"
@@ -1575,25 +1595,6 @@ DENIED=$(kubectl -n krateo-system logs "$CTRL_POD" 2>/dev/null | grep -i forbidd
 expect "$(kubectl -n krateo-system logs "$CTRL_POD" 2>/dev/null | grep -i forbidden | grep -vc 'e2e-lose-the-create-answer\|the create.s answer is lost\|e2e-deny-membership')" 0 "no other Forbidden in the controller log"
 expect "$(kubectl -n krateo-system logs deploy/identity-lifecycle-intake 2>/dev/null | grep -ci forbidden)" 0 "no Forbidden in the intake log"
 expect "$(kubectl -n krateo-system logs "$CTRL_POD" 2>/dev/null | grep -ci 'denied the request')" 0 "no admission denial of the controller's writes"
-
-# wait_leader <seconds> <what>: after a rollout the new controller pod is Ready before it leads: the old pod does not release the leader
-# lease (it expires, 15 s after the last renewal), and no ticket, request or membership is answered by a pod that does not hold it. A step
-# that needs the controller waits here, bounded, for the lease's holder to be a Ready pod of the deployment (a Ready pod that is not
-# deleting), and says how long it took.
-wait_leader() {
-  local t=$1 what=$2 n=0 pods holder
-  while [ "$n" -lt "$t" ]; do
-    pods=$(kubectl -n krateo-system get pods -o json 2>/dev/null | jq -r '.items[] | select(.metadata.name | startswith("identity-lifecycle-controller-"))
-      | select(.metadata.deletionTimestamp == null) | select(any(.status.conditions[]?; .type == "Ready" and .status == "True")) | .metadata.name')
-    holder=$(kubectl -n krateo-system get lease leader-election-identity-lifecycle-controller -o jsonpath='{.spec.holderIdentity}' 2>/dev/null)
-    for p in $pods; do
-      case "$holder" in "${p}_"*) pass "$what: the new controller pod holds the leader lease (after $n s)"; return 0;; esac
-    done
-    sleep 1; n=$((n+1))
-  done
-  fail "$what: no Ready controller pod holds the leader lease after $t s (holder '$holder', pods: $(echo $pods))"
-  return 1
-}
 
 step "14a. the request wakes when its membership turns Member: the watch, not the poll"
 # The poll interval is raised to 10m for this arm only, so that a prompt email can only be the watch on the

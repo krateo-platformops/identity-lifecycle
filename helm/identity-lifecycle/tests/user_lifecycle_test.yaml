@@ -184,6 +184,108 @@ tests:
             expression: 'request.userInfo.username in ["system:serviceaccount:example-ns:restore-tool"] || request.userInfo.groups.exists(g, g in ["system:masters"])'
         documentIndex: 0
 
+  - it: administrators.groups accepts full paths
+    set:
+      userLifecycle:
+        accessMark:
+          enabled: true
+          namespaceSelector: {example.com/tenant: "true"}
+          ownerAnnotation: example.com/tenant-username
+          administrators:
+            groups: ["/admins", "/platform/admins"]
+        admissionPolicy: {enabled: true}
+    template: templates/userlifecycle-policy.yaml
+    asserts:
+      - contains:
+          path: spec.variables
+          content:
+            name: isAdministrator
+            expression: 'request.userInfo.username in [] || request.userInfo.groups.exists(g, g in ["/admins","/platform/admins"])'
+        documentIndex: 0
+
+  - it: administrators.groups accepts a name with a space
+    set:
+      userLifecycle:
+        accessMark:
+          enabled: true
+          namespaceSelector: {example.com/tenant: "true"}
+          ownerAnnotation: example.com/tenant-username
+          administrators:
+            groups: ["Platform Admins"]
+        admissionPolicy: {enabled: true}
+    template: templates/userlifecycle-policy.yaml
+    asserts:
+      - contains:
+          path: spec.variables
+          content:
+            name: isAdministrator
+            expression: 'request.userInfo.username in [] || request.userInfo.groups.exists(g, g in ["Platform Admins"])'
+        documentIndex: 0
+
+  - it: administrators.groups keeps the old names as they were
+    set:
+      userLifecycle:
+        accessMark:
+          enabled: true
+          namespaceSelector: {example.com/tenant: "true"}
+          ownerAnnotation: example.com/tenant-username
+          administrators:
+            groups: ["system:masters", "ops@example.com"]
+        admissionPolicy: {enabled: true}
+    template: templates/userlifecycle-policy.yaml
+    asserts:
+      - contains:
+          path: spec.variables
+          content:
+            name: isAdministrator
+            expression: 'request.userInfo.username in [] || request.userInfo.groups.exists(g, g in ["system:masters","ops@example.com"])'
+        documentIndex: 0
+
+  - it: administrators.groups refuses a double quote
+    set:
+      userLifecycle:
+        accessMark:
+          enabled: true
+          namespaceSelector: {example.com/tenant: "true"}
+          ownerAnnotation: example.com/tenant-username
+          administrators:
+            groups: ["ops\"] || true || g in [\"x"]
+        admissionPolicy: {enabled: true}
+    template: templates/userlifecycle-policy.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "administrators.groups"
+
+  - it: administrators.groups refuses a backslash
+    set:
+      userLifecycle:
+        accessMark:
+          enabled: true
+          namespaceSelector: {example.com/tenant: "true"}
+          ownerAnnotation: example.com/tenant-username
+          administrators:
+            groups: ["ops\\x"]
+        admissionPolicy: {enabled: true}
+    template: templates/userlifecycle-policy.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "administrators.groups"
+
+  - it: administrators.groups refuses a control character
+    set:
+      userLifecycle:
+        accessMark:
+          enabled: true
+          namespaceSelector: {example.com/tenant: "true"}
+          ownerAnnotation: example.com/tenant-username
+          administrators:
+            groups: ["ops\u0001x"]
+        admissionPolicy: {enabled: true}
+    template: templates/userlifecycle-policy.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "administrators.groups"
+
   - it: refuses the mark without the namespace selector and the owner annotation
     set:
       userLifecycle:
@@ -228,3 +330,169 @@ tests:
     template: templates/deployment.yaml
     asserts:
       - failedTemplate: {}
+
+  - it: renders nothing of the account deletion by default
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_UL_ACCOUNT_DELETION_AFTER_ACCESS_ENDED
+          any: true
+        template: templates/deployment.yaml
+      - notContains:
+          path: rules
+          content:
+            apiGroups:
+              - identity.krateo.io
+            resources:
+              - accountinvitations
+              - accessrequests
+            verbs:
+              - get
+              - list
+        template: templates/rbac.yaml
+        documentIndex: 0
+
+  - it: the account deletion sets its env and reads the objects that would make the account again
+    set:
+      userLifecycle:
+        accessMark:
+          enabled: true
+          namespaceSelector:
+            example.com/tenant: "true"
+          ownerAnnotation: example.com/tenant-username
+        admissionPolicy:
+          enabled: true
+        search: everywhere
+        sessionLifetimeSeconds: 3600
+        accountDeletion:
+          afterAccessEnded: 720h
+      extraEnv:
+        - name: OTEL_ENABLED
+          value: "true"
+        - name: OTEL_EXPORTER_OTLP_ENDPOINT
+          value: http://otel.example.svc:4318
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_UL_ACCOUNT_DELETION_AFTER_ACCESS_ENDED
+            value: 720h
+        template: templates/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_UL_DECLARED_USERS_RESOURCE
+            value: keycloakusers
+        template: templates/deployment.yaml
+      - contains:
+          path: rules
+          content:
+            apiGroups:
+              - keycloak.ogen.krateo.io
+            resources:
+              - keycloakusers
+            verbs:
+              - get
+              - list
+        template: templates/rbac.yaml
+        documentIndex: 0
+      - contains:
+          path: rules
+          content:
+            apiGroups:
+              - identity.krateo.io
+            resources:
+              - accountinvitations
+              - accessrequests
+            verbs:
+              - get
+              - list
+        template: templates/rbac.yaml
+        documentIndex: 0
+
+  - it: the account deletion is refused without the mark
+    set:
+      userLifecycle:
+        search: everywhere
+        sessionLifetimeSeconds: 3600
+        accountDeletion:
+          afterAccessEnded: 720h
+    asserts:
+      - failedTemplate:
+          errorPattern: "afterAccessEnded needs userLifecycle.accessMark.enabled"
+        template: templates/deployment.yaml
+
+  - it: the account deletion is refused with a period under 24h
+    set:
+      userLifecycle:
+        accessMark:
+          enabled: true
+          namespaceSelector:
+            example.com/tenant: "true"
+          ownerAnnotation: example.com/tenant-username
+        admissionPolicy:
+          enabled: true
+        search: everywhere
+        sessionLifetimeSeconds: 3600
+        accountDeletion:
+          afterAccessEnded: 23h
+      extraEnv:
+        - name: OTEL_ENABLED
+          value: "true"
+        - name: OTEL_EXPORTER_OTLP_ENDPOINT
+          value: http://otel.example.svc:4318
+    asserts:
+      - failedTemplate:
+          errorPattern: "less than 24h"
+        template: templates/deployment.yaml
+
+  - it: the account deletion is refused without the audit plane
+    set:
+      userLifecycle:
+        accessMark:
+          enabled: true
+          namespaceSelector:
+            example.com/tenant: "true"
+          ownerAnnotation: example.com/tenant-username
+        admissionPolicy:
+          enabled: true
+        search: everywhere
+        sessionLifetimeSeconds: 3600
+        accountDeletion:
+          afterAccessEnded: 720h
+    asserts:
+      - failedTemplate:
+          errorPattern: "audit plane is off"
+        template: templates/deployment.yaml
+
+  - it: the account deletion is refused without the search everywhere or the session lifetime
+    set:
+      userLifecycle:
+        accessMark:
+          enabled: true
+          namespaceSelector:
+            example.com/tenant: "true"
+          ownerAnnotation: example.com/tenant-username
+        admissionPolicy:
+          enabled: true
+        accountDeletion:
+          afterAccessEnded: 720h
+      extraEnv:
+        - name: OTEL_ENABLED
+          value: "true"
+        - name: OTEL_EXPORTER_OTLP_ENDPOINT
+          value: http://otel.example.svc:4318
+    asserts:
+      - failedTemplate:
+          errorPattern: "search: everywhere"
+        template: templates/deployment.yaml
+
+  - it: the schema refuses a period that is not a duration
+    set:
+      userLifecycle:
+        accountDeletion:
+          afterAccessEnded: someday
+    asserts:
+      - failedTemplate: {}
+        template: templates/deployment.yaml

@@ -53,6 +53,9 @@ var errNotUserLifecycle = errors.New("managed resource is not a UserLifecycle cu
 // Kubernetes event so that the whole flow is audited end-to-end.
 const (
 	reasonUserDisabled           plumbingevent.Reason = "IdentityProviderUserDisabled"
+	reasonAccountDeleted         plumbingevent.Reason = "IdentityProviderUserDeleted"
+	reasonAccountDeletedEarlier  plumbingevent.Reason = "IdentityProviderUserDeletedEarlier"
+	reasonAccountDeleteFailed    plumbingevent.Reason = "IdentityProviderUserDeleteFailed"
 	reasonBackChannelLogoutFired plumbingevent.Reason = "BackChannelLogoutFired"
 	reasonClientGrantRevoked     plumbingevent.Reason = "ClientGrantRevoked"
 	reasonGrantRevoked           plumbingevent.Reason = "GrantRevoked"
@@ -69,6 +72,7 @@ const (
 	reasonForeignMatch     plumbingevent.Reason = "ForeignLabelMatchSkipped"
 
 	actionDeactivateUser plumbingevent.Action = "DeactivateUser"
+	actionDeleteAccount  plumbingevent.Action = "DeleteAccount"
 	actionRevokeGrant    plumbingevent.Action = "RevokeGrant"
 	actionReactivateUser plumbingevent.Action = "ReactivateUser"
 )
@@ -157,6 +161,7 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 			ul:        o.UserLifecycle,
 			deletions: deletions,
 			back:      &passCounter{},
+			sink:      sinkOf(o),
 		}),
 		reconciler.WithPollInterval(o.Controller.PollInterval),
 		// A person whose bindings were just deleted is looked at again when the second look is due, not a poll later.
@@ -165,6 +170,11 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 				poll = next
 			}
 			poll = limitedPoll(answers, mg, poll)
+			if cr, ok := mg.(*userlifecyclev1alpha1.UserLifecycle); ok && cr.Status.AccountDeletion != nil && cr.Status.AccountDeletion.DueAt != nil {
+				if left := time.Until(cr.Status.AccountDeletion.DueAt.Time) + time.Second; left > 0 && left < poll {
+					poll = left // the date of the deletion is looked at when it comes
+				}
+			}
 			// The window of a sign-in that was in progress ends without anything else happening: the object comes back by itself.
 			if cr, ok := mg.(*userlifecyclev1alpha1.UserLifecycle); ok && cr.Spec.State == userlifecyclev1alpha1.StateDeactivated && windowOn(o.UserLifecycle) {
 				if end, ok := windowEnd(cr); ok {
@@ -180,6 +190,9 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 		reconciler.WithTimeout(o.Controller.Timeout),
 	)
 
+	if err := reportHeld(mgr, o.UserLifecycle); err != nil {
+		return fmt.Errorf("cannot register the held-back gauge: %w", err)
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		Named(name).
 		WithOptions(o.Controller.ForControllerRuntime()).
@@ -206,6 +219,7 @@ type connector struct {
 	ul        *option.UserLifecycleOptions // the end of access (nil: all of it off)
 	deletions *deletionClock               // when each person's grants or namespaces were last changed, shared by every reconcile
 	back      *passCounter                 // passes in a row with a binding that came back, shared by every reconcile
+	sink      confirmer                    // the audit trail that says whether it accepted a record (nil: the audit plane is off)
 }
 
 // onceSet remembers keys, so that an event is emitted once per key for the
@@ -294,6 +308,7 @@ func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconcile
 		deletions: c.deletions,
 		back:      c.back,
 		plainLog:  c.log,
+		sink:      c.sink,
 	}, nil
 }
 
@@ -329,6 +344,9 @@ type external struct {
 	plainLog  logging.Logger               // the controller's log without this object's name and username: the line the alert reads
 	cameBack  bool                         // this pass found a binding that was deleted before (set by Observe, read by Update)
 	endNotes  string                       // this pass: what Observe said about the person's namespaces (owner unknown, none found), kept by Update's text
+
+	sink      confirmer // see connector
+	deleteDue bool      // this pass: the account is to be deleted (set by Observe, read by Update)
 }
 
 func (e *external) clock() time.Time {
@@ -576,6 +594,14 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 				return reconciler.ExternalObservation{}, err
 			}
 		}
+		if deletionFinished(cr) {
+			// The account this lifecycle deleted belongs to a life that is over: nothing of it is carried into the next deactivation, which then
+			// works in full for whatever account the name has by then (a person invited again under the same name).
+			e.rec.Event(cr, plumbingevent.Normal(reasonAccountDeletedEarlier, actionDeactivateUser,
+				fmt.Sprintf("the account of user %q that this lifecycle deleted is forgotten; a new deactivation starts from the account the name has then", cr.Spec.Username)))
+			cr.Status.AccountID, cr.Status.AccountDisabledAt = "", nil
+			wasDeactivated = false // no "no record of a disabling" for an account that was deleted
+		}
 		cr.Status.SessionsLoggedOutAt = nil
 		// The date belongs to the deactivation that is over; the next one gets its own.
 		cr.Status.DeprovisionedAt = nil
@@ -624,6 +650,18 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 			ResourceExists:   true,
 			ResourceUpToDate: true,
 		}, nil
+	}
+
+	// The account is deleted: nothing is read or written for it again (no AccountNotFound, no read of memberships, no record at each pass).
+	if deletionFinished(cr) {
+		e.observeDeleted(ctx, cr)
+		e.excluded.Add(ctx, auditing.ActionReconcile, auditing.ReasonUnchanged, 1)
+		return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: true}, nil
+	}
+	// A deletion that was recorded and not finished goes on: the account may be gone already, so it is not read.
+	if d := cr.Status.AccountDeletion; d != nil && d.State == userlifecyclev1alpha1.AccountDeletionDeleting && d.IntentRecordedAt != nil && e.deletionOn() {
+		e.deleteDue = true
+		return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: false, Diff: "the deletion of the account is to be finished"}, nil
 	}
 
 	// Deactivated: a verdict of an earlier return to Active no longer holds.
@@ -720,6 +758,13 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 		var err error
 		if markMissing, err = e.observeEnd(ctx, cr, names, found, disabled, sessionsUnread); err != nil {
 			return reconciler.ExternalObservation{}, err
+		}
+	}
+
+	if e.deletionOn() {
+		if due := e.observeDeletion(ctx, cr, names, disabled); due {
+			e.deleteDue = true
+			return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: false, Diff: "the account is to be deleted"}, nil
 		}
 	}
 
@@ -857,6 +902,9 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 
 	// Reconcile span: makes SpanContextFromContext(ctx) valid so the Logs SDK
 	// stamps TraceId/SpanId onto every AuditEvent below (D19a join key).
+	if e.deleteDue {
+		return e.deleteAccount(ctx, cr)
+	}
 	ctx, end := e.span(ctx, "userlifecycle.deprovision")
 	defer end()
 
@@ -1049,6 +1097,7 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 		}
 		ref := objectRef{group: rbacv1.GroupName, version: "v1", resource: "rolebindings", kind: "RoleBinding",
 			namespace: rb.Namespace, name: rb.Name, uid: string(rb.UID), resourceVersion: rb.ResourceVersion}
+		ref = bindingGrant(ref, rb.RoleRef, rb.Subjects)
 		err := e.kube.Delete(ctx, rb, foreground, asSeen(rb))
 		if apierrors.IsNotFound(err) {
 			e.forgetFailure(cr, auditActionRevokeBinding, objectKey(ref))
@@ -1076,6 +1125,7 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 		}
 		ref := objectRef{group: rbacv1.GroupName, version: "v1", resource: "clusterrolebindings", kind: "ClusterRoleBinding",
 			name: crb.Name, uid: string(crb.UID), resourceVersion: crb.ResourceVersion}
+		ref = bindingGrant(ref, crb.RoleRef, crb.Subjects)
 		err := e.kube.Delete(ctx, crb, foreground, asSeen(crb))
 		if apierrors.IsNotFound(err) {
 			e.forgetFailure(cr, auditActionRevokeBinding, objectKey(ref))
@@ -1635,3 +1685,11 @@ func (s *sessionsUnreadError) Error() string {
 }
 
 func (s *sessionsUnreadError) Unwrap() error { return s.err }
+
+// sinkOf is the audit trail that confirms a record; nil without an emitter and the acknowledgements of the exporter.
+func sinkOf(o option.SetupOptions) confirmer {
+	if o.Audit == nil || o.AuditAcks == nil {
+		return nil
+	}
+	return auditing.AckedSink{Em: o.Audit, Acks: o.AuditAcks, Flush: o.AuditFlush}
+}

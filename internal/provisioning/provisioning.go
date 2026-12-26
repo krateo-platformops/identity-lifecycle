@@ -38,6 +38,8 @@ type Steps struct {
 	Kube         client.Client
 	Reader       client.Reader
 	Audit        *audit.Emitter
+	// Excluded counts the writes that found their effect already there and sent nothing (nil counts nothing).
+	Excluded *auditing.Excluded
 }
 
 // A Request is who a step is for and on whose behalf.
@@ -47,12 +49,21 @@ type Request struct {
 	Cause audit.CauseRef
 	// UIDAttribute is the user attribute that carries Cause.UID.
 	UIDAttribute string
+	// Origin is what the step is done for, as the audit library names it (audit.MembershipOriginInvitation or ...AccessRequest below): the
+	// membership records name it, with Cause as its reference. Never "direct": a step of these controllers always stands behind one of them.
+	Origin string
 
 	Username  string
 	Email     string
 	FirstName string
 	LastName  string
 }
+
+// The values of Request.Origin (krateo.audit.membership.origin).
+const (
+	OriginInvitation    = "invitation"
+	OriginAccessRequest = "access_request"
+)
 
 // The krateo.action logical verbs of the steps.
 const (

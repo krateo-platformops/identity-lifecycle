@@ -98,11 +98,31 @@ func OptionsFromEnv() (*option.AccessRequestOptions, error) {
 		}
 		o.RetentionAfterDecision = d
 	}
+	if v := strings.TrimSpace(env.String(arEnv+"CRM_SUBSCRIBERS_LOOK_EVERY", "")); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d < MinSubscriberLookEvery {
+			return nil, fmt.Errorf("%sCRM_SUBSCRIBERS_LOOK_EVERY %q must be a Go duration of at least %s (for example 24h)", arEnv, v, MinSubscriberLookEvery)
+		}
+		o.SubscriberLookEvery = d
+	}
 	if o.RetentionAfterDecision < 0 {
 		return nil, fmt.Errorf("%sRETENTION_AFTER_DECISION must not be negative", arEnv)
 	}
 	if o.RetentionAfterDecision > 0 && o.RetentionAfterDecision < MinRetention {
 		return nil, fmt.Errorf("%sRETENTION_AFTER_DECISION must be at least %s (or 0 for off)", arEnv, MinRetention)
+	}
+	if v := strings.TrimSpace(env.String(arEnv+"RETENTION_UNDECIDED_AFTER", "")); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return nil, fmt.Errorf("%sRETENTION_UNDECIDED_AFTER %q is not a Go duration (for example 4320h)", arEnv, v)
+		}
+		o.RetentionUndecidedAfter = d
+	}
+	if o.RetentionUndecidedAfter < 0 {
+		return nil, fmt.Errorf("%sRETENTION_UNDECIDED_AFTER must not be negative", arEnv)
+	}
+	if o.RetentionUndecidedAfter > 0 && o.RetentionUndecidedAfter < MinRetention {
+		return nil, fmt.Errorf("%sRETENTION_UNDECIDED_AFTER must be at least %s (or 0 for off)", arEnv, MinRetention)
 	}
 	var missing []string
 	need := func(k, v string) {

@@ -129,6 +129,7 @@ SUBC=$(subname "$E_C")
 waitFor 15 kubectl -n $NS get accessrequestsubmission "$SUBC" || cfail "no submission"
 cexpect "$(kubectl -n $NS get accessrequestsubmission "$SUBC" -o jsonpath='{.spec.consent.processing.version}')" 2026-12/it "the submission records the version id"
 cexpect "$(kubectl -n $NS get accessrequestsubmission "$SUBC" -o jsonpath='{.spec.consent.processing.sha256}')" "$(sha "$T_IT")" "and the SHA-256 of that very text"
+cexpect "$(kubectl -n $NS get accessrequestsubmission "$SUBC" -o jsonpath='{.spec.consent.processing.text}')" "$T_IT" "and the text itself, which that SHA-256 is the hash of"
 AT=$(kubectl -n $NS get accessrequestsubmission "$SUBC" -o jsonpath='{.spec.consent.processing.at}')
 cexpect "$([ $(( $(date -u -d "$AT" +%s) - T0 )) -ge -5 ] && [ $(( $(date -u -d "$AT" +%s) - T0 )) -le 120 ] && echo near)" near "and the time the intake accepted it ($AT)"
 cexpect "$(kubectl -n $NS get accessrequestsubmission "$SUBC" -o jsonpath='{.spec.consent.newsletter}')" "" "no newsletter record when none was given"
@@ -215,10 +216,18 @@ YAML
   waitFor 90 sh -c "! kubectl -n $NS get accessrequest $R_T >/dev/null 2>&1" && cpass "and it is deleted normally ($k)" || cfail "the request that holds a text did not go ($k)"
 done
 
+# A form ticked now and confirmed only after the feature is turned off (C7): the version is gone from the catalog between the tick and
+# the copy, and the record's own text is what is left.
+E_TICK="consenttick@$CE"
+cexpect "$(post "$(cbody $E_TICK 2026-12/en)")" 202 "a form ticked now and left unconfirmed is accepted (it is confirmed after the versions are removed, C7)"
+waitFor 15 kubectl -n $NS get accessrequestsubmission "$(subname $E_TICK)" || cfail "no submission for the form that is left unconfirmed"
+
 step "C5. nobody can change the record, administrators included"
 for patch in \
   '{"spec":{"consent":{"processing":{"version":"2026-06/en","sha256":"'"$(sha "$T_OLD")"'","at":"'"$AT"'"}}}}' \
   '{"spec":{"consent":{"processing":{"version":"2026-12/it","sha256":"'"$(sha "$T_IT")"'","at":"2020-01-01T00:00:00Z"}}}}' \
+  '{"spec":{"consent":{"processing":{"text":"EXAMPLE text of my own"}}}}' \
+  '{"spec":{"consent":{"processing":{"text":null}}}}' \
   '{"spec":{"consent":null}}'; do
   out=$(kubectl -n $NS "${ADMIN[@]}" patch accessrequest "$R_C" --type merge -p "$patch" 2>&1); rc=$?
   [ $rc -ne 0 ] && grep -q 'only spec.decision may change' <<<"$out" && cpass "a decider's patch of the record is refused: only spec.decision may change" || cfail "a decider's patch was not refused: $out"
@@ -245,6 +254,7 @@ cexpect "$(ar "$R_EN" '{.spec.consent.processing.noticeUrl}')" "$URL_EN" "the no
 out=$(kubectl -n $NS patch accessrequest "$R_OLD" --type merge -p '{"spec":{"consent":{"processing":{"kind":"notice","version":"2026-12/en","sha256":"'"$(sha "$T_NOW")"'","at":"'"$AT"'"}}}}' 2>&1); rc=$?
 [ $rc -ne 0 ] && grep -q 'only spec.decision may change' <<<"$out" && cpass "a record cannot be added to a request filed before (no after-the-fact proof)" || cfail "a record was added to an old request: $out"
 cexpect "$(ar "$R_C" '{.spec.consent.processing.version}/{.spec.consent.processing.sha256}/{.spec.consent.processing.at}')" "2026-12/it/$(sha "$T_IT")/$AT" "the record is what it was"
+cexpect "$(ar "$R_C" '{.spec.consent.processing.text}')" "$T_IT" "and so is its text"
 decide "$R_C" Approved >/dev/null 2>&1 && cpass "control: a decision still goes through" || cfail "control: the decision was refused"
 cexpect "$(ar "$R_C" '{.spec.decision}')" Approved "the decision is Approved"
 cexpect "$(ar "$R_C" '{.spec.consent.processing.sha256}')" "$(sha "$T_IT")" "and the record is still the same after the decision"
@@ -269,6 +279,24 @@ cexpect "$(curl -s "$CFG" | jq -r 'has("consent")')" false "the config route car
 cexpect "$(post "$(body again@$CE)")" 202 "a form with no versions files again"
 cexpect "$(kubectl -n krateo-system get cm identity-lifecycle-consent -o name 2>/dev/null)" "" "the catalog ConfigMap is gone"
 cexpect "$(ar "$R_C" '{.spec.consent.processing.version}/{.spec.consent.processing.sha256}')" "2026-12/it/$(sha "$T_IT")" "a request that holds a record keeps it"
+# The versions are gone from the configuration (no catalog at all): the request ticked before still files and keeps the text it was shown,
+# and its CRM copy is not held for want of the catalog (the record's own text is what is sent).
+wait_leader 90 "consent off"
+confirm_by_email "$E_TICK" cticked
+R_TICK=$(arname "$E_TICK")
+cexpect "$(ar "$R_TICK" '{.spec.consent.processing.version}/{.spec.consent.processing.sha256}')" "2026-12/en/$(sha "$T_NOW")" "a form ticked before the versions were removed files a request that carries its record"
+cexpect "$(ar "$R_TICK" '{.spec.consent.processing.text}')" "$T_NOW" "and the very text it was shown, with no catalog left"
+if [ "$CRM_ON" = true ]; then
+  # The CRMSynced condition exists and the controller finished one try (failures >= 1: the CRM of this run is unreachable, so the try
+  # fails). A copy held for want of the catalog would say so in the very message the condition carries.
+  JP_MSG='{.status.conditions[?(@.type=="CRMSynced")].message}'
+  waitFor 90 sh -c "[ -n \"\$(kubectl -n $NS get accessrequest $R_TICK -o jsonpath='$JP_MSG')\" ] && [ \"\$(kubectl -n $NS get accessrequest $R_TICK -o jsonpath='{.status.crm.failures}')\" -ge 1 ]" \
+    && cpass "the copy of the request with its own text finished one try: the CRMSynced condition exists" || cfail "no CRMSynced condition and a finished try after the wait"
+  TICK_MSG=$(ar "$R_TICK" "$JP_MSG")
+  if grep -qE 'not in the catalog|are not configured|not configured|recorded with the request' <<<"$TICK_MSG"; then
+    cfail "the CRM copy of the request with its own text is held for the catalog: $TICK_MSG"
+  else cpass "its CRM copy is not held for want of the catalog (message: ${TICK_MSG:-none})"; fi
+fi
 
 if [ -n "${UPGRADE_FROM:-}" ]; then
   step "C8. the way back: the published release $UPGRADE_FROM again, the CRDs of this tree kept"
@@ -342,24 +370,15 @@ YAML
   CONFIRM_SUBJECT="$CONFIRM_SUBJECT_C8_SAVED"
 
   step "C8b. what $UPGRADE_FROM does with a request that holds a record (this tree's CRDs kept)"
-  # A controller whose Go type has no spec.consent writes a request back WITHOUT it: the removal of its finalizer is an update of the
-  # whole object, and the rule "only spec.decision may change" refuses that. A start version below 0.24.0 is asserted to hang with that
-  # refusal; from 0.24.0 on (it declares the fields) the request must go. KNOWS says which, from the version compared as numbers.
-  T_C8B=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-  kubectl -n $NS "${ADMIN[@]}" delete accessrequest "$R_EN" --wait=false >/dev/null 2>&1 \
-    && cpass "the delete of the Rejected request that holds a record is accepted" || cfail "the delete of the request that holds a record was refused at once"
-  HUNG=0
-  if waitFor 60 sh -c "! kubectl -n $NS get accessrequest $R_EN >/dev/null 2>&1"; then
-    echo "      measured: $UPGRADE_FROM finished the deletion of a request that holds a record"
-    [ "$KNOWS" = 1 ] && cpass "$UPGRADE_FROM declares the field: the request that holds a record is deleted normally" \
-      || cfail "$UPGRADE_FROM does not declare the field and should hang on the deletion of a request that holds a record: it finished it"
+  # From 0.29.0 on a release declares the text of a record and keeps it: the request that holds a record is deleted normally and the
+  # repeated form is finished. Records with a text need 0.29.0 or later, so the rows on such requests run only from there.
+  if from_ge 0.29.0; then
+    kubectl -n $NS "${ADMIN[@]}" delete accessrequest "$R_EN" --wait=false >/dev/null 2>&1 \
+      && cpass "the delete of the Rejected request that holds a record is accepted" || cfail "the delete of the request that holds a record was refused at once"
+    waitFor 60 sh -c "! kubectl -n $NS get accessrequest $R_EN >/dev/null 2>&1" \
+      && cpass "$UPGRADE_FROM: the request that holds a record is deleted normally" || cfail "$UPGRADE_FROM should delete a request that holds a record normally, and it did not"
   else
-    [ "$KNOWS" = 1 ] && cfail "$UPGRADE_FROM should delete a request that holds a record normally, and it hangs"
-    HUNG=1
-    cexpect "$([ -n "$(ar "$R_EN" '{.metadata.deletionTimestamp}')" ] && echo deleting)" deleting "the request that holds a record stays in deletion on $UPGRADE_FROM"
-    MSGL=$(kubectl -n krateo-system logs deploy/identity-lifecycle-controller --since-time="$T_C8B" 2>&1 | grep -m1 'only spec.decision may change' | cut -c1-500)
-    [ -n "$MSGL" ] && cpass "and the API server's reason is the rule: only spec.decision may change" || cfail "the request hangs, but the controller log has no such refusal"
-    echo "      measured: $UPGRADE_FROM's log: $MSGL"
+    echo "      SKIPPED  the deletion of a request that holds a text: records with a text need 0.29.0 or later"
   fi
   # Control: a request WITHOUT a record (the one $UPGRADE_FROM filed above) is deleted normally by the same release.
   R_BK=$(arname "$E_BACK")
@@ -386,10 +405,7 @@ YAML
   fi
   # A second form from the address of a request that holds a record and is in review. By design NO confirmation mail goes out for it
   # (a submission whose address has a request is dropped at once, in every release); from 0.9.0 on the controller sends ONE repeat
-  # notice instead, and to claim its window it updates the whole request. So the outcome is: a release that declares the fields
-  # finishes the submission and marks the request; an older one cannot update the request, so the submission stays and is retried.
-  # Releases before 0.9.0 have no repeat notice: they drop the submission and touch nothing.
-  if [ "$(printf '%s\n%s\n' "$UPGRADE_FROM" 0.9.0 | sort -V | head -1)" = 0.9.0 ]; then HASREP=1; else HASREP=0; fi
+  # notice instead, and to claim its window it updates the whole request: the release finishes the submission and marks the request.
   CONFIRM_SUBJECT_C8B_SAVED="$CONFIRM_SUBJECT"
   if from_ge 0.21.0; then CONFIRM_SUBJECT="$CONFIRM_SUBJECT_NEW"; else CONFIRM_SUBJECT="$CONFIRM_SUBJECT_OLD"; fi
   # Control: a form from a fresh address gets its confirmation mail from this release (so that "no mail" below means something).
@@ -400,44 +416,29 @@ YAML
   else
     cfail "control: the old intake did not accept a form from a fresh address"
   fi
-  N0=$(confmails "$E_REP")
-  T_REP=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-  REPEAT_UID=""
-  SUBREP=$(subname "$E_REP")
-  if [ "$(post "$(body "$E_REP")")" = 202 ]; then
-    cpass "the old intake files a second form from the address of a request that holds a record"
-    waitFor 15 kubectl -n $NS get accessrequestsubmission "$SUBREP" >/dev/null 2>&1 || true
-    REPEAT_UID=$(kubectl -n $NS get accessrequestsubmission "$SUBREP" -o jsonpath='{.metadata.uid}' 2>/dev/null)
-    sleep 45
-    cexpect "$(confmails "$E_REP")" "$N0" "by design no confirmation mail goes out for an address that has a request"
-    STAYS=$([ -n "$REPEAT_UID" ] && [ "$(kubectl -n $NS get accessrequestsubmission "$SUBREP" -o jsonpath='{.metadata.uid}' 2>/dev/null)" = "$REPEAT_UID" ] && echo yes || echo no)
-    MARK=$(ar "$R_REP" '{.metadata.annotations.access\.krateo\.io/repeat-notice-at}')
-    REFUSED=$(kubectl -n krateo-system logs deploy/identity-lifecycle-controller --since-time="$T_REP" 2>&1 | grep 'cannot record the repeat notice' | grep -c 'only spec.decision may change')
-    echo "      measured: 45 s after the second form the submission stays: $STAYS; the request's repeat-notice mark: '${MARK}'; repeat notices refused in the controller log since the form: $REFUSED"
-    if [ "$KNOWS" = 1 ] && [ "$HASREP" = 1 ]; then
-      cexpect "$STAYS" no "$UPGRADE_FROM declares the fields: the repeated form is finished"
+  if from_ge 0.29.0; then
+    N0=$(confmails "$E_REP")
+    SUBREP=$(subname "$E_REP")
+    if [ "$(post "$(body "$E_REP")")" = 202 ]; then
+      cpass "the old intake files a second form from the address of a request that holds a record"
+      waitFor 15 kubectl -n $NS get accessrequestsubmission "$SUBREP" >/dev/null 2>&1 || true
+      REPEAT_UID=$(kubectl -n $NS get accessrequestsubmission "$SUBREP" -o jsonpath='{.metadata.uid}' 2>/dev/null)
+      sleep 45
+      cexpect "$(confmails "$E_REP")" "$N0" "by design no confirmation mail goes out for an address that has a request"
+      STAYS=$([ -n "$REPEAT_UID" ] && [ "$(kubectl -n $NS get accessrequestsubmission "$SUBREP" -o jsonpath='{.metadata.uid}' 2>/dev/null)" = "$REPEAT_UID" ] && echo yes || echo no)
+      MARK=$(ar "$R_REP" '{.metadata.annotations.access\.krateo\.io/repeat-notice-at}')
+      cexpect "$STAYS" no "$UPGRADE_FROM: the repeated form is finished"
       [ -n "$MARK" ] && cpass "and the request carries the repeat-notice mark" || cfail "the request has no repeat-notice mark"
-    elif [ "$HASREP" = 1 ]; then
-      cexpect "$STAYS" yes "$UPGRADE_FROM does not declare the fields: the repeated form stays and is retried, as documented"
-      [ "$REFUSED" -ge 1 ] && cpass "and the reason is the rule: only spec.decision may change" || cfail "the form stays, but the controller log has no refused repeat notice"
     else
-      cexpect "$STAYS" no "$UPGRADE_FROM has no repeat notice: the repeated form is dropped and the request is not touched"
+      cfail "the old intake did not accept the second form (HTTP $(cut -c1-200 "$W/resp" 2>/dev/null))"
     fi
   else
-    cfail "the old intake did not accept the second form (HTTP $(cut -c1-200 "$W/resp" 2>/dev/null))"
+    echo "      SKIPPED  the repeated form for a request that holds a text: records with a text need 0.29.0 or later"
   fi
   CONFIRM_SUBJECT="$CONFIRM_SUBJECT_C8B_SAVED"
-  # Forward again to this tree (the feature off, as before the way back): everything that hung finishes by itself.
+  # Forward again to this tree (the feature off, as before the way back).
   helm upgrade il "$W/identity-lifecycle" -n krateo-system "${CONSENT_VALUES[@]}" --wait --timeout 5m > "$W/consent-fwd.log" 2>&1 \
     && cpass "helm upgrade il forward again to this tree" || { cfail "the roll forward"; cat "$W/consent-fwd.log"; }
   for d in identity-lifecycle-controller identity-lifecycle-intake; do kubectl -n krateo-system rollout status deploy/$d --timeout=180s >/dev/null 2>&1; done
   waitFor 60 curl -sf -o /dev/null http://localhost:18090/healthz || true
-  if [ "$HUNG" = 1 ]; then
-    waitFor 150 sh -c "! kubectl -n $NS get accessrequest $R_EN >/dev/null 2>&1" \
-      && cpass "after the roll forward the deletion that hung finishes by itself" || cfail "the deletion that hung did not finish after the roll forward"
-  fi
-  if [ "${STAYS:-no}" = yes ]; then
-    waitFor 150 sh -c "[ \"\$(kubectl -n $NS get accessrequestsubmission $SUBREP -o jsonpath='{.metadata.uid}' 2>/dev/null)\" != \"$REPEAT_UID\" ]" \
-      && cpass "after the roll forward the second submission that stayed finishes by itself" || cfail "the second submission that stayed was not finished after the roll forward"
-  fi
 fi

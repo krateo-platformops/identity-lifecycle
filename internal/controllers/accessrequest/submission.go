@@ -93,6 +93,7 @@ var submissionBodies = map[string][2]string{
 	auditActionConfirmDelete:     {"confirmation deleted", "confirmation deletion failed"},
 	auditActionConfirmAnswer:     {"confirmation answered", "confirmation answer failed"},
 	auditActionNameCheck:         {"username check answered", "username check failed"},
+	auditActionConsentRecord:     {bodyConsentRecorded, bodyConsentRecorded},
 }
 
 // TypeConfirmationEmail is the submission's condition on its email.

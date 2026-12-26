@@ -11,6 +11,7 @@ import (
 
 	groupmembershipv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/groupmembership/v1alpha1"
 	userlifecyclev1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/userlifecycle/v1alpha1"
+	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
 )
 
 // A group is joined through a GroupMembership, the kind whose
@@ -43,17 +44,26 @@ type Join struct {
 
 // Join makes sure the GroupMembership want exists and answers what it says. Its name
 // must be the same on every pass, so that one that lost its answer finds it again.
-func (s *Steps) Join(ctx context.Context, want *groupmembershipv1alpha1.GroupMembership) (Join, error) {
+//
+// A create that was sent is recorded (ActionMembershipRequest), a refused one included, with the invitation or request it was made for (r.Cause)
+// as the cause of the record. One that finds the object there already, at the read or because another pass created it in between, sends
+// nothing and is counted as excluded.
+func (s *Steps) Join(ctx context.Context, r Request, want *groupmembershipv1alpha1.GroupMembership) (Join, error) {
 	j := Join{}
 	key := client.ObjectKeyFromObject(want)
 	gm := &groupmembershipv1alpha1.GroupMembership{}
 	err := s.Reader.Get(ctx, key, gm)
 	if kerrors.IsNotFound(err) {
-		switch err = s.Kube.Create(ctx, want.DeepCopy()); {
+		created := want.DeepCopy() // the create fills in the uid and the resourceVersion of the object it made
+		switch err = s.Kube.Create(ctx, created); {
 		case err == nil:
 			j.Created = true
+			s.recordMembership(ctx, r, created, ActionMembershipRequest, "create", "POST", nil)
 		case kerrors.IsAlreadyExists(err):
-			err = nil // another pass created it in between
+			err = nil // another pass created it in between: nothing was written by this call
+			s.Excluded.Add(ctx, ActionMembershipRequest, auditing.ReasonAlreadyApplied, 1)
+		default:
+			s.recordMembership(ctx, r, created, ActionMembershipRequest, "create", "POST", err)
 		}
 		if err == nil {
 			// Read it as the apiserver holds it: the answer to a create carries no status.

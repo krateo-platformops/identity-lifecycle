@@ -416,9 +416,10 @@ type CRMStatus struct {
 	RetentionDoneAt *metav1.Time `json:"retentionDoneAt,omitempty"`
 
 	// RetentionResult: what the cleanup did: archived, erased, cleared, notfound, notfoundrecoverable (see the constant), removedearlier (the contact was
-	// already gone when an interrupted cleanup was resumed: an earlier try of it presumably removed the contact), or recreated (the contact was erased
-	// and made again with only a name and the address, and the person is subscribed again; written by a later release).
-	// +kubebuilder:validation:Enum=archived;erased;cleared;notfound;notfoundrecoverable;removedearlier;recreated
+	// already gone when an interrupted cleanup was resumed: an earlier try of it presumably removed the contact), recreated (the contact was erased
+	// and made again with only a name and the address, and the person is subscribed again), or keptsubscriber (the contact stays
+	// for the newsletter and is watched until its owner unsubscribes).
+	// +kubebuilder:validation:Enum=archived;erased;cleared;notfound;notfoundrecoverable;removedearlier;recreated;keptsubscriber
 	RetentionResult string `json:"retentionResult,omitempty"`
 
 	// RetentionRecordedAt: when the audit sink accepted the record of the cleanup.
@@ -432,7 +433,7 @@ type CRMStatus struct {
 	// CleanupStartedBy: how the cleanup of the CRM copy was started, retention's sweep or the request's deletion (a decider's delete). Set once
 	// when the cleanup begins, kept across failed attempts, cleared when the result is recorded. It decides the text of the audit records of the
 	// cleanup, so that a record never says something that did not happen. Empty is read as retention.
-	// +kubebuilder:validation:Enum=retention;deletion
+	// +kubebuilder:validation:Enum=retention;deletion;expiry
 	CleanupStartedBy string `json:"cleanupStartedBy,omitempty"`
 
 	// RetentionContactID: the CRM's own id of the contact the cleanup found, stored before the cleanup changes anything. A later
@@ -452,10 +453,10 @@ type CRMStatus struct {
 	// RetentionNextAttemptAt: the cleanup is not retried before this time (doubling backoff).
 	RetentionNextAttemptAt *metav1.Time `json:"retentionNextAttemptAt,omitempty"`
 
-	// RecreatePhase: set while a later release of the controller erases the contact it made for this request and makes it again with only
-	// a name and the address (a person who was refused and ticked the newsletter stays a subscriber). Empty: not under way. This release
-	// does not write it: it knows the field so that it never drops it, and it keeps the request, and does nothing to the contact, while the
-	// field is set (the clean-up of the request waits for the release that wrote it).
+	// RecreatePhase: set while the controller erases the contact it made for this request and makes it again with only a name and the
+	// address (a person who was refused and ticked the newsletter stays a subscriber). Empty: not under way. It is cleared in the same patch
+	// that records the clean-up as done. A release that does not write it knows the field so that it never drops it, keeps the request and
+	// does nothing to the contact while the field is set.
 	// +kubebuilder:validation:Enum=Intended;Erased;Created;Subscribed;Taken
 	RecreatePhase string `json:"recreatePhase,omitempty"`
 
@@ -473,6 +474,8 @@ type CRMStatus struct {
 const (
 	CRMCleanupStartedByRetention = "retention"
 	CRMCleanupStartedByDeletion  = "deletion"
+	// CRMCleanupStartedByExpiry: the request expired undecided (accessRequest.retention.undecidedAfter).
+	CRMCleanupStartedByExpiry = "expiry"
 )
 
 // The values of status.crm.newsletterResult.
@@ -501,8 +504,12 @@ const (
 	// CRMCleanupRemovedEarlier: a resumed cleanup (an intent was accepted already) found the contact gone; presumably an earlier try removed it.
 	CRMCleanupRemovedEarlier = "removedearlier"
 	// CRMCleanupRecreated: the contact the copy made was erased and made again with only a name and the address, and the person is subscribed
-	// again. Written by a later release; this one only knows the value.
+	// again.
 	CRMCleanupRecreated = "recreated"
+	// CRMCleanupKeptSubscriber: the contact was kept only because it holds the newsletter subscription (its owner ticked it), the
+	// request's own standard fields were emptied where nobody had changed them since, and a CRMSubscriber object watches the contact until
+	// the person unsubscribes.
+	CRMCleanupKeptSubscriber = "keptsubscriber"
 )
 
 // The values of status.crm.recreatePhase.
@@ -543,6 +550,20 @@ type AuditStatus struct {
 	// decision (another decider, approval turned into rejection) has another decidedAt, so its
 	// own record is needed before the request may be deleted.
 	RecordedDecidedAt *metav1.Time `json:"recordedDecidedAt,omitempty"`
+}
+
+// ExpiryStatus is what the controller knows of the expiry of a request that nobody decided (accessRequest.retention.undecidedAfter).
+type ExpiryStatus struct {
+	// StartedAt: when the expiry was LOCKED. Written first, with the resource version checked: from then on spec.decision can no longer be
+	// changed (the CRD refuses it), and a decision made just before wins, because this write then fails and no record is written.
+	StartedAt *metav1.Time `json:"startedAt,omitempty"`
+
+	// RecordedAt: when the audit sink ACCEPTED the record of the expiry. Until then the request is kept (RetentionBlocked) and the record is
+	// tried again under the same requestId.
+	RecordedAt *metav1.Time `json:"recordedAt,omitempty"`
+
+	// RequestID: the id of the expiry's record and of the records of its deletion (the intent and the result).
+	RequestID string `json:"requestId,omitempty"`
 }
 
 // An AccessRequestStatus is the observed state of an AccessRequest. Every
@@ -592,6 +613,20 @@ type AccessRequestStatus struct {
 
 	// Audit: the audit trail's copy of the decision; written only while retention is on.
 	Audit *AuditStatus `json:"audit,omitempty"`
+
+	// UndecidedExpiresAt: when this request expires if nobody decides, while it is Pending and accessRequest.retention.undecidedAfter is
+	// set: the later of its creation plus the period and UndecidedShownAt plus 24 hours. A decision made before the expiry is recorded wins.
+	// +optional
+	UndecidedExpiresAt *metav1.Time `json:"undecidedExpiresAt,omitempty"`
+
+	// UndecidedShownAt: when a date first appeared in undecidedExpiresAt. Nothing expires earlier than 24 hours after it, so switching the
+	// period on (or making it shorter) never deletes old requests at once.
+	// +optional
+	UndecidedShownAt *metav1.Time `json:"undecidedShownAt,omitempty"`
+
+	// Expiry: set once the request expired undecided and its record is confirmed.
+	// +optional
+	Expiry *ExpiryStatus `json:"expiry,omitempty"`
 }
 
 // +kubebuilder:object:root=true
@@ -611,6 +646,7 @@ type AccessRequestStatus struct {
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:scope=Namespaced,categories={identity,krateo}
 // +kubebuilder:metadata:annotations="helm.sh/resource-policy=keep"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.expiry) || self.spec.decision == oldSelf.spec.decision",message="this request has expired undecided and is being deleted: its decision can no longer be changed"
 type AccessRequest struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`

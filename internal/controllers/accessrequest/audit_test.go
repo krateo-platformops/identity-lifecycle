@@ -12,12 +12,17 @@ import (
 
 	"github.com/krateo-platformops/audit"
 	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
+	groupmembershipv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/groupmembership/v1alpha1"
 	at "github.com/krateo-platformops/identity-lifecycle/internal/auditing/auditingtest"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm/hubspot"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp/idptest"
+	"github.com/krateo-platformops/identity-lifecycle/internal/provisioning"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 // The write sites of the AccessRequest controller, through the real
@@ -32,6 +37,7 @@ var allBodies = map[string]bool{
 	bodyEmailQueued: true, bodyEmailFailed: true, bodyCopied: true, bodyCopyFailed: true,
 	bodyOutcomeUpdated: true, bodyOutcomeFailed: true,
 	"username check answered": true, "username check failed": true,
+	provisioning.BodyMembershipObjectCreated: true, provisioning.BodyMembershipObjectCreateFailed: true,
 }
 
 type sentinelIdP struct{ idp.UserGateway }
@@ -71,7 +77,8 @@ func newAuditHarness(t *testing.T) *harness {
 	cr.Spec.Email = at.Identity + "@example.com"
 	cr.Spec.FirstName = at.Identity
 	cr.Generation = 3
-	h := newHarness(t, cr, nil)
+	// The namespace of the request is there, so that the records of the writes on the API server know whether it is a preview sandbox.
+	h := newHarness(t, cr, []client.Object{&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: testNamespace}}})
 	inner := h.c.newGateway
 	h.c.newGateway = func(o idp.KeycloakOpts) idp.UserGateway { return sentinelIdP{inner(o)} }
 	h.c.crm = sentinelCRM{h.c.crm}
@@ -109,7 +116,7 @@ func TestAuditEveryWriteOfAnApproval(t *testing.T) {
 	h.reconcile()
 	h.settle()
 	recs := h.records()
-	h.audit.AssertRecords(t, recs, 5, allBodies)
+	h.audit.AssertRecords(t, recs, 6, allBodies)
 
 	for _, c := range []struct{ action, verb, address, method, status string }{
 		{auditActionNameCheck, "post", h.authn.srv.URL, "POST", "200"},
@@ -135,6 +142,27 @@ func TestAuditEveryWriteOfAnApproval(t *testing.T) {
 		}
 	}
 
+	// The GroupMembership the request made: the object in object_ref as the API server answered it, the request in cause_ref, so that the
+	// trail joins by uid from the request to the membership and on to the GroupMembership controller's own records.
+	gm := &groupmembershipv1alpha1.GroupMembership{}
+	if err := h.kube.Get(context.Background(), client.ObjectKey{Namespace: testNamespace, Name: joinName(h.get())}, gm); err != nil {
+		t.Fatal(err)
+	}
+	joins := at.Pick(recs, provisioning.ActionMembershipRequest, "create", audit.OutcomeSuccess)
+	if len(joins) != 1 {
+		t.Fatalf("%d membership.request record(s) of the request's create, want 1", len(joins))
+	}
+	ja := at.Attrs(joins[0])
+	for k, want := range map[string]string{
+		audit.KeyHTTPMethod: "POST", audit.KeyObjectResource: groupmembershipv1alpha1.GroupMembershipResource, audit.KeyObjectKind: "GroupMembership",
+		audit.KeyObjectName: gm.Name, audit.KeyObjectUID: string(gm.UID), audit.KeyNamespace: testNamespace,
+		audit.KeyCauseResource: accessrequestv1alpha1.AccessRequestResource, audit.KeyCauseUID: testUID, audit.KeyCauseGeneration: "3",
+	} {
+		if ja[k] != want {
+			t.Errorf("membership.request %s = %q, want %q", k, ja[k], want)
+		}
+	}
+
 	// The token and the personal data reach no status either.
 	b, _ := json.Marshal(h.get().Status)
 	if strings.Contains(string(b), at.Token) || strings.Contains(string(b), at.Identity) {
@@ -155,6 +183,7 @@ func TestAuditFailuresAreRecorded(t *testing.T) {
 		recs := at.Pick(h.records(), auditActionActionsEmail, "put", audit.OutcomeFailure)
 		h.audit.AssertRecords(t, recs, 1, allBodies)
 		assertTarget(t, recs[0], h.fk.URL(), "PUT", "500")
+		h.audit.CheckRecorded(t, at.Cell(auditActionActionsEmail, audit.OutcomeFailure))
 	})
 	t.Run("create answered 409", func(t *testing.T) {
 		h := newAuditHarness(t)
@@ -166,6 +195,7 @@ func TestAuditFailuresAreRecorded(t *testing.T) {
 		recs := at.Pick(h.records(), auditActionCreateUser, "post", audit.OutcomeFailure)
 		h.audit.AssertRecords(t, recs, 1, allBodies)
 		assertTarget(t, recs[0], h.fk.URL(), "POST", "409")
+		h.audit.CheckRecorded(t, at.Cell(auditActionCreateUser, audit.OutcomeFailure))
 	})
 	t.Run("hubspot answered 503", func(t *testing.T) {
 		h := newAuditHarness(t)
@@ -174,6 +204,7 @@ func TestAuditFailuresAreRecorded(t *testing.T) {
 		recs := at.Pick(h.records(), auditActionCRMCopy, "post", audit.OutcomeFailure)
 		h.audit.AssertRecords(t, recs, 1, allBodies)
 		assertTarget(t, recs[0], h.hs.srv.URL, "POST", "503")
+		h.audit.CheckRecorded(t, at.Cell(auditActionCRMCopy, audit.OutcomeFailure))
 	})
 	t.Run("hubspot token missing, before the wire", func(t *testing.T) {
 		h := newAuditHarness(t)
@@ -190,6 +221,7 @@ func TestAuditFailuresAreRecorded(t *testing.T) {
 		if _, ok := a[audit.KeyHTTPMethod]; ok {
 			t.Error("a write that never left carries a method")
 		}
+		h.audit.CheckRecorded(t, at.Cell(auditActionCRMOutcome, audit.OutcomeFailure))
 	})
 }
 
@@ -205,10 +237,11 @@ func TestAuditRecordsPassAuditschema(t *testing.T) {
 	h.decide(accessrequestv1alpha1.DecisionApproved, true)
 	h.reconcile()
 	h.settle()
-	if col.Count() != 5 {
-		t.Fatalf("collector got %d records, want 5", col.Count())
+	if col.Count() != 6 {
+		t.Fatalf("collector got %d records, want 6", col.Count())
 	}
-	col.CheckAuditschema(t, 5)
+	ah.AssertAllAllowed(t)
+	col.CheckAuditschema(t, 6)
 }
 
 // A copy held because its consent text cannot be resolved was never sent: it leaves no audit record of a write (the

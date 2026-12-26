@@ -41,12 +41,15 @@ func consentRecordWithText(c *consent.Catalog, newsletter bool) *accessrequestv1
 	return rec
 }
 
+// consentRecord is the record of a request filed before its text was kept: the version and the fingerprint, no text (consentRecordWithText has it).
 func consentRecord(c *consent.Catalog, newsletter bool) *accessrequestv1alpha1.Consent {
 	now := time.Now()
 	p, _ := c.RecordProcessing("2026-12/en", now)
 	rec := &accessrequestv1alpha1.Consent{Processing: *p}
+	rec.Processing.Text = ""
 	if newsletter {
 		rec.Newsletter, _ = c.Record(consent.Newsletter, "2026-12/en", now)
+		rec.Newsletter.Text = ""
 	}
 	return rec
 }
@@ -97,6 +100,7 @@ func TestCopyIsHeldWhenTheVersionIsGone(t *testing.T) {
 	cat := consentCatalog()
 	cr := newRequest("ada")
 	cr.Spec.Consent = consentRecord(cat, false)
+	cr.Spec.Consent.Processing.Text = "" // a record without a text of its own depends on the catalog
 	cr.Spec.Consent.Processing.Version = "2019-01/en"
 	h := newHarness(t, cr, nil, withCatalog(cat))
 	h.reconcile()
@@ -125,7 +129,8 @@ func TestCopyHeldWhenTheCatalogIsMissing(t *testing.T) {
 	cat := consentCatalog()
 	cr := newRequest("ada")
 	cr.Spec.Consent = consentRecord(cat, false)
-	h := newHarness(t, cr, nil) // consent versions turned off again
+	cr.Spec.Consent.Processing.Text = "" // a record without a text of its own depends on the catalog
+	h := newHarness(t, cr, nil)          // consent versions turned off again
 	h.hs.Force(hsForm, 0)
 	h.reconcile()
 	if c := h.get().GetCondition(accessrequestv1alpha1.TypeCRMSynced); h.hs.Calls(hsForm) != 0 || !strings.Contains(c.Message, "not configured") {
