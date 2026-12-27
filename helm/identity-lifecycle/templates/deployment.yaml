@@ -44,6 +44,8 @@ spec:
               value: {{ .Values.controller.syncPeriod | quote }}
             - name: IDENTITY_LIFECYCLE_MAX_RECONCILE_RATE
               value: {{ .Values.controller.maxReconcileRate | quote }}
+            - name: IDENTITY_LIFECYCLE_GLOBAL_RECONCILE_RATE
+              value: {{ .Values.controller.globalReconcileRate | default 30 | quote }}
             - name: IDENTITY_LIFECYCLE_LEADER_ELECTION
               value: {{ .Values.controller.leaderElection | quote }}
             - name: IDENTITY_LIFECYCLE_FOREGROUND_DELETION_WARN_AFTER
@@ -53,6 +55,14 @@ spec:
             # TLS for internal connections: the CA for every call to Keycloak, mounted as a directory (never subPath), so a renewed one arrives without a restart.
             - name: IDENTITY_LIFECYCLE_KEYCLOAK_CA_FILE
               value: /etc/identity-lifecycle/keycloak-ca/ca.crt
+            {{- end }}
+            {{- if (.Values.identityProvider | default dict).ownNamespaceSecretOnly }}
+            - name: IDENTITY_LIFECYCLE_IDENTITY_PROVIDER_OWN_NAMESPACE_SECRET_ONLY
+              value: "true"
+            {{- end }}
+            {{- with (.Values.identityProvider | default dict).allowedAddresses }}
+            - name: IDENTITY_LIFECYCLE_IDENTITY_PROVIDER_ALLOWED_ADDRESSES
+              value: {{ toJson . | quote }}
             {{- end }}
             {{- with include "identity-lifecycle.userLifecycleEnv" . }}
             {{- . | trim | nindent 12 }}
@@ -77,6 +87,9 @@ spec:
             {{- fail "accessRequest.enabled requires groupMemberships.enabled: an approved user joins the tenants group through a GroupMembership, written by the keycloak KOG (keycloak-config-kog >= 0.23.0), and the AccessRequest sends no set-password email before that membership is in effect. Set groupMemberships.enabled=true and groupMemberships.kog.configurationRef (the namespace accessRequest.namespace must be one the KOG admits: admission.allowedNamespaces)." }}
             {{- end }}
             {{- include "identity-lifecycle.accessRequestEnv" . | nindent 12 }}
+            {{- with include "identity-lifecycle.usernamesEnv" $ | trim }}
+            {{- . | nindent 12 }}
+            {{- end }}
             {{- if gt (int .maxStoredRequests) 0 }}
             - name: IDENTITY_LIFECYCLE_AR_QUOTA_NAME
               value: {{ printf "%s-access-requests" (include "identity-lifecycle.name" $) | quote }}

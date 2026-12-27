@@ -1,6 +1,7 @@
 package userlifecycle
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"strconv"
@@ -25,6 +26,15 @@ const (
 	// DefaultSecondLook is how long after the last deletion the bindings are searched again.
 	DefaultSessionEndMargin = 900 // seconds
 	DefaultSecondLook       = 10 * time.Second
+)
+
+// The membership kind of keycloak-config-kog, as the GroupMembership controller has it.
+const (
+	DefaultKOGGroup = "keycloak.ogen.krateo.io"
+	DefaultKOGKind  = "KeycloakUserGroupMembership"
+
+	// MaxKeep is how many paths the provider-groups step can be told to keep.
+	MaxKeep = 100
 )
 
 // OptionsFromEnv reads the settings. Unset is off: only the chart turns a part on. A value that does not mean anything is an error
@@ -53,6 +63,23 @@ func OptionsFromEnv() (*option.UserLifecycleOptions, error) {
 		return nil, err
 	}
 	o.AccessMark.NamespaceSelector = selector
+	o.ProviderGroups = option.ProviderGroupsOptions{KOGGroup: get("PROVIDER_GROUPS_KOG_GROUP", DefaultKOGGroup), KOGKind: get("PROVIDER_GROUPS_KOG_KIND", DefaultKOGKind)}
+	providerGroups := get("PROVIDER_GROUPS", "false")
+	if o.ProviderGroups.Enabled, err = strconv.ParseBool(providerGroups); err != nil {
+		return nil, fmt.Errorf("%sPROVIDER_GROUPS %q is not true or false", EnvPrefix, providerGroups)
+	}
+	if kept := get("PROVIDER_GROUPS_REMOVED_KEPT", ""); kept != "" {
+		d, err := time.ParseDuration(kept)
+		if err != nil || d < time.Hour {
+			return nil, fmt.Errorf("%sPROVIDER_GROUPS_REMOVED_KEPT %q is not a duration of at least 1h", EnvPrefix, kept)
+		}
+		o.ProviderGroups.RemovedKept = d
+	}
+	if keep := get("PROVIDER_GROUPS_KEEP", ""); keep != "" {
+		if err := json.Unmarshal([]byte(keep), &o.ProviderGroups.Keep); err != nil {
+			return nil, fmt.Errorf("%sPROVIDER_GROUPS_KEEP is not a JSON list of group paths: %v", EnvPrefix, err)
+		}
+	}
 	enabled := get("ACCESS_MARK", "false")
 	lifetime := get("SESSION_LIFETIME_SECONDS", "0")
 	margin := get("SESSION_END_MARGIN_SECONDS", strconv.Itoa(DefaultSessionEndMargin))
@@ -102,6 +129,9 @@ func validateOptions(o *option.UserLifecycleOptions) error {
 		return fmt.Errorf("%sSHARED_BINDINGS %q is neither %q nor %q", EnvPrefix, o.SharedBindings, option.SharedDelete, option.SharedReport)
 	}
 	if err := validateAccountDeletion(o); err != nil {
+		return err
+	}
+	if err := validateProviderGroups(o.ProviderGroups); err != nil {
 		return err
 	}
 	m := o.AccessMark
@@ -177,6 +207,22 @@ func validateAccountDeletion(o *option.UserLifecycleOptions) error {
 	}
 	if _, err := schema.ParseGroupVersion(d.DeclaredUsers.APIVersion); err != nil {
 		return fmt.Errorf("%sDECLARED_USERS_API_VERSION %q is not group/version: %w", EnvPrefix, d.DeclaredUsers.APIVersion, err)
+	}
+	return nil
+}
+
+// validateProviderGroups refuses a list of paths to keep that cannot mean what it says: a path is a full path, no piece of it is empty.
+func validateProviderGroups(p option.ProviderGroupsOptions) error {
+	if len(p.Keep) > MaxKeep {
+		return fmt.Errorf("%sPROVIDER_GROUPS_KEEP has %d paths, at most %d", EnvPrefix, len(p.Keep), MaxKeep)
+	}
+	for _, path := range p.Keep {
+		if !strings.HasPrefix(path, "/") || len(path) < 2 || strings.Contains(path, "//") || strings.HasSuffix(path, "/") {
+			return fmt.Errorf("%sPROVIDER_GROUPS_KEEP: %q is not a full group path (a leading /, no empty piece)", EnvPrefix, path)
+		}
+	}
+	if p.Enabled && (p.KOGGroup == "" || p.KOGKind == "") {
+		return fmt.Errorf("%sPROVIDER_GROUPS_KOG_GROUP and PROVIDER_GROUPS_KOG_KIND must not be empty with the provider groups on", EnvPrefix)
 	}
 	return nil
 }

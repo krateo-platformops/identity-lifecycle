@@ -246,7 +246,7 @@ func TestLabelPatchFailureDoesNotBlockTheMembership(t *testing.T) {
 	}
 	var warned bool
 	for _, e := range rig.rec.events {
-		warned = warned || (e.Type == plumbingevent.TypeWarning && strings.Contains(e.Message, "boom"))
+		warned = warned || (e.Type == plumbingevent.TypeWarning && strings.Contains(e.Message, "cannot set the label that names the person"))
 	}
 	if !warned {
 		t.Fatalf("want a Warning event naming the failure, got %+v", rig.rec.events)

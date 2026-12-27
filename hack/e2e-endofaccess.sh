@@ -27,6 +27,9 @@
 #  10. TLS for internal connections, an option (identityProvider.caBundle): the same Keycloak behind a TLS front whose certificate a CA made here
 #      signs. COUNTER-CHECK first: without the bundle the account is not touched and nothing reaches the front; with it the account is disabled
 #      through the https address; an object that is still on the http address is processed as before with the bundle on (the safe order).
+#  11. userLifecycle.providerGroups: out of the group that is not kept, again after being added again, one record each, nobody put back.
+#  12. status.removedGroups: noted before the removal; no second list; kept while Active, merged, expired; NotKept for an earlier
+#      deactivation; given up after two minutes when it cannot be stored (with the default poll interval).
 #   And: no Forbidden in the controller logs; the "grants not removed" line has no name, username or namespace.
 # Secrets are generated per run, live only in variables and in the kind cluster, and are never printed.
 set -uo pipefail
@@ -538,7 +541,7 @@ ulat tls-person tlsperson Deactivated | kubectl apply -f - >/dev/null
 nap 45
 expect "$(enabled tlsperson)" "true" "COUNTER-CHECK: without the bundle the account is not touched (the system roots do not trust the CA)"
 expect "$(tls_requests)" "0" "COUNTER-CHECK: no request reached Keycloak through the front (the handshake failed)"
-expect "$(synced tls-person | grep -c 'x509')" "1" "COUNTER-CHECK: the condition says the certificate is not trusted"
+expect "$(synced tls-person | grep -c 'TLS certificate signed by an unknown authority')" "1" "COUNTER-CHECK: the condition says the certificate is not trusted"
 values false > "$W/values-ca.yaml"
 helm upgrade il "$W/identity-lifecycle" -n krateo-system -f "$W/values-ca.yaml" --set identityProvider.caBundle.configMap=platform-ca --wait --timeout 5m > "$W/h-ca.log" 2>&1 \
   && pass "the controller is upgraded with identityProvider.caBundle" || { fail "upgrade with the CA bundle"; cat "$W/h-ca.log"; diagnose; exit 1; }
@@ -557,11 +560,255 @@ waitFor 60 http_disabled \
   && pass "WITH the bundle on, an object on the http address is still processed (the account is disabled)" || fail "httpperson is still enabled: $(synced http-person | cut -c1-300)"
 expect "$(synced http-person | grep -c 'https://')" "0" "and no condition complains about the address"
 
+step "11. userLifecycle.providerGroups: a Deactivated person is taken out of their groups at the identity provider"
+for g in leavers kept; do A -X POST "$KC/admin/realms/c4/groups" -d "{\"name\":\"$g\"}"; done
+gid() { A "$KC/admin/realms/c4/groups?max=100" | jq -r --arg n "$1" '.[] | select(.name == $n) | .id'; }
+A -X POST "$KC/admin/realms/c4/users" -d '{"username":"groupperson","enabled":true,"email":"groupperson@example.invalid","emailVerified":true}'
+GUID=$(A "$KC/admin/realms/c4/users?username=groupperson&exact=true" | jq -r '.[0].id')
+join_group() { A -X PUT "$KC/admin/realms/c4/users/$GUID/groups/$(gid "$1")"; }
+groups_of() { A "$KC/admin/realms/c4/users/$GUID/groups?max=100" | jq -r '[.[].path] | sort | join(",")'; }
+join_group leavers; join_group kept
+expect "$(groups_of)" "/kept,/leavers" "groupperson is in both groups before (control)"
+values false > "$W/values-groups.yaml"
+helm upgrade il "$W/identity-lifecycle" -n krateo-system -f "$W/values-groups.yaml" --set userLifecycle.providerGroups.enabled=true --set 'userLifecycle.providerGroups.keep[0]=/kept' --wait --timeout 5m > "$W/h-groups.log" 2>&1 \
+  && pass "the controller is upgraded with providerGroups" || { fail "upgrade with providerGroups"; cat "$W/h-groups.log"; diagnose; exit 1; }
+ul group-person groupperson Deactivated | kubectl apply -f - >/dev/null
+only_kept() { [ "$(groups_of)" = /kept ]; }
+pg() { kubectl get userlifecycle group-person -o jsonpath="{.status.conditions[?(@.type==\"ProviderGroupsRemoved\")].$1}"; }
+pg_true() { [ "$(pg status)" = True ]; }
+waitFor 60 only_kept && pass "taken out of the group that is not kept" || fail "groups: $(groups_of); $(pg reason): $(pg message)"
+waitFor 60 pg_true && pass "ProviderGroupsRemoved is True" || fail "condition: $(pg status)/$(pg reason): $(pg message)"
+expect "$(pg message | grep -c 'kept by the settings: /kept')" "1" "the message names the kept group"
+join_group leavers
+waitFor 60 only_kept && pass "added again, taken out again at a later pass" || fail "added again and still there: $(groups_of)"
+for _ in $(seq 1 20); do [ "$(nrec membership.leave groupperson)" -ge 2 ] && break; sleep 2; done
+expect "$(nrec membership.leave groupperson)" "2" "OTLP: one membership.leave record per removal"
+setstate group-person Active
+waitFor 60 sh -c '[ "$(kubectl get userlifecycle group-person -o jsonpath={.status.phase})" = Active ]' && pass "group-person is Active" || fail "phase: $(kubectl get userlifecycle group-person -o jsonpath={.status.phase})"
+nap 30
+expect "$(groups_of)" "/kept" "Active again: nobody is put back into a group"
+join_group leavers
+nap 30
+expect "$(groups_of)" "/kept,/leavers" "and an Active person added to a group stays in it"
+
+step "12. status.removedGroups: noted before the removal, kept while Active, never made again, given up after two minutes"
+# The poll is the default of three minutes from here on, so that nothing below can pass by coming back soon anyway.
+pg_upgrade() { # pg_upgrade <providerGroups enabled>
+  helm upgrade il "$W/identity-lifecycle" -n krateo-system -f "$W/values-groups.yaml" --set controller.pollInterval=3m \
+    --set userLifecycle.providerGroups.enabled="$1" --set 'userLifecycle.providerGroups.keep[0]=/kept' --wait --timeout 5m > "$W/h-noted.log" 2>&1 \
+    || { fail "upgrade (providerGroups $1)"; cat "$W/h-noted.log"; diagnose; exit 1; }
+}
+pg_upgrade true
+for g in noted-a noted-b late; do A -X POST "$KC/admin/realms/c4/groups" -d "{\"name\":\"$g\"}"; done
+newperson() { # newperson <username> <group>...
+  local u=$1; shift
+  A -X POST "$KC/admin/realms/c4/users" -d "{\"username\":\"$u\",\"enabled\":true,\"email\":\"$u@example.invalid\",\"emailVerified\":true}"
+  GUID=$(A "$KC/admin/realms/c4/users?username=$u&exact=true" | jq -r '.[0].id')
+  for g in "$@"; do join_group "$g"; done
+}
+rg() { kubectl get userlifecycle "$1" -o json | jq -r ".status.removedGroups // {} | $2"; }
+begun() { kubectl get userlifecycle "$1" -o json | jq -r '.status.groupRemovalBegun | tostring'; }
+paths() { rg "$1" '[.items[]? | .path + (if .removedAt then "+" else "" end)] | sort | join(",")'; }
+# Changing the object wakes the controller: the rows below do not wait three minutes for a poll.
+wake() { kubectl annotate userlifecycle "$1" example.com/woken="$(date +%s%N)" --overwrite >/dev/null; }
+settled() { wake "$1"; [ "$(paths "$1")" = "$2" ]; }
+
+newperson notedperson noted-a noted-b kept; NOTED=$GUID
+ul noted notedperson Deactivated | kubectl apply -f - >/dev/null
+waitFor 60 settled noted "/noted-a+,/noted-b+" && pass "C: noted, and both removals dated" || fail "C: $(rg noted .)"
+expect "$(rg noted .state)" "Kept" "C: state Kept"
+expect "$(rg noted .accountID)" "$NOTED" "C: the account id is noted"
+expect "$(begun noted)" "true" "C: the mark says removals began"
+expect "$(groups_of)" "/kept" "C: the kept group is left and not noted"
+kubectl -n krateo-system rollout restart deploy/identity-lifecycle-controller >/dev/null
+command kubectl -n krateo-system rollout status deploy/identity-lifecycle-controller --timeout=5m >/dev/null
+join_group late
+only_kept_now() { wake noted; [ "$(groups_of)" = /kept ]; }
+waitFor 60 only_kept_now && pass "C: a group added later is taken out" || fail "C: $(groups_of)"
+expect "$(paths noted)" "/noted-a+,/noted-b+" "C: after a restart no second list is made"
+NOTEDAT=$(rg noted '.items[] | select(.path == "/noted-b") | .notedAt')
+
+setstate noted Active
+waitFor 60 sh -c '[ "$(kubectl get userlifecycle noted -o jsonpath={.status.phase})" = Active ]' && pass "C: Active" || fail "C: not Active"
+nap 20
+expect "$(groups_of)" "/kept" "C: Active again puts nobody back"
+expect "$(begun noted)" "null" "C: the mark is gone while Active"
+join_group noted-a
+waitFor 60 settled noted "/noted-b+" && pass "C: given back, its entry goes" || fail "C: $(paths noted)"
+join_group late
+nap 2
+setstate noted Deactivated
+waitFor 60 settled noted "/late+,/noted-a+,/noted-b+" && pass "C: a second deactivation merges" || fail "C: $(paths noted)"
+expect "$(rg noted '.items[] | select(.path == "/noted-b") | .notedAt')" "$NOTEDAT" "C: the older entry keeps its date"
+
+OLD=$(date -u -d '40 days ago' +%Y-%m-%dT%H:%M:%SZ)
+kubectl patch userlifecycle noted --subresource=status --type merge -p "$(kubectl get userlifecycle noted -o json | jq -c --arg t "$OLD" '{status:{removedGroups:{items:[.status.removedGroups.items[] | .notedAt=$t]}}}')" >/dev/null
+expired() { wake noted; [ "$(rg noted .state)" = Expired ]; }
+waitFor 60 expired && pass "E: after removedKept the state is Expired" || fail "E: $(rg noted .)"
+expect "$(rg noted '[.accountID, .deactivatedAt, .items] | map(. // empty) | length')" "0" "E: no entry, id or date is left"
+
+pg_upgrade false
+newperson earlierperson noted-a
+ul earlier earlierperson Deactivated | kubectl apply -f - >/dev/null
+earlier_disabled() { wake earlier; [ "$(enabled earlierperson)" = false ]; }
+waitFor 60 earlier_disabled || fail "F: earlierperson is not disabled"
+nap 10
+expect "$(groups_of)" "/noted-a" "F: with the step off the group is left (control)"
+pg_upgrade true
+notkept() { wake earlier; [ "$(rg earlier .state)" = NotKept ] && [ -z "$(groups_of)" ]; }
+waitFor 60 notkept && pass "F: deactivated before: NotKept, and taken out" || fail "F: $(rg earlier .) groups $(groups_of)"
+expect "$(rg earlier .reason)" "AlreadyDeactivated" "F: the reason"
+expect "$(paths earlier)" "" "F: no entry"
+
+# The API server drops the two fields, as with older CRDs: the list cannot be stored.
+CRD=userlifecycles.identity.krateo.io
+kubectl get crd $CRD -o json > "$W/ul-crd.json"
+jq 'del(.spec.versions[].schema.openAPIV3Schema.properties.status.properties.removedGroups, .spec.versions[].schema.openAPIV3Schema.properties.status.properties.groupRemovalBegun)' "$W/ul-crd.json" | kubectl replace -f - >/dev/null
+nap 5
+newperson heldperson noted-a
+HELD_NS=held-ns
+kubectl create ns $HELD_NS >/dev/null
+kubectl -n $HELD_NS create rolebinding held --clusterrole=view --user=heldperson >/dev/null
+# the binding names the person, and carries the label the search finds it by
+kubectl -n $HELD_NS label rolebinding held identity.krateo.io/user=heldperson >/dev/null
+START=$(date +%s)
+ul held heldperson Deactivated | kubectl apply -f - >/dev/null
+binding_gone() { ! kubectl -n $HELD_NS get rolebinding held; }
+waitFor 15 binding_gone && pass "D: the binding goes at once" || fail "D: the binding is still there"
+expect "$(groups_of)" "/noted-a" "D: the group waits for its list"
+out=999
+for _ in $(seq 1 100); do [ -z "$(groups_of)" ] && { out=$(($(date +%s) - START)); break; }; sleep 2; done
+echo "D: the group was gone $out s after the start of the deactivation"
+[ "$out" -ge 110 ] && [ "$out" -le 150 ] && pass "D: given up after two minutes, without waiting for the poll" || fail "D: gone after $out s"
+pg_held() { kubectl get userlifecycle held -o jsonpath="{.status.conditions[?(@.type==\"ProviderGroupsRemoved\")].message}"; }
+expect "$(pg_held | grep -c 'without keeping a list')" "1" "D: the condition says so"
+expect "$(kubectl get events -A -o json | jq '[.items[] | select(.reason == "IdentityProviderGroupsNotKept" and .involvedObject.name == "held")] | length')" "1" "D: one Warning event"
+kubectl replace -f <(kubectl get crd $CRD -o json | jq --slurpfile o "$W/ul-crd.json" '.spec = $o[0].spec') >/dev/null || fail "D: the CRD could not be restored"
+
 if CTRL_LOGS="$(kubectl -n krateo-system logs deploy/identity-lifecycle-controller --all-containers --tail=-1 2>&1)" && [ -n "$CTRL_LOGS" ]; then
   expect "$(printf '%s\n' "$CTRL_LOGS" | grep -ci forbidden)" "0" "no Forbidden in the controller logs"
 else
   fail "controller logs unreadable"
 fi
+
+step "13. status.removedGroups across a stopped controller, a restart, and the way back to the previous release"
+# An admission policy refuses the write of a list: the step waits for it. It comes after the look for Forbidden above,
+# because its own refusals say Forbidden.
+refuse_lists() { # refuse_lists <CEL expression that must hold>
+  kubectl apply -f - >/dev/null <<VAPEOF
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: e2e-refuse-lists
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups:
+          - identity.krateo.io
+        apiVersions:
+          - v1alpha1
+        operations:
+          - UPDATE
+        resources:
+          - userlifecycles/status
+  validations:
+    - expression: "$1"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: e2e-refuse-lists
+spec:
+  policyName: e2e-refuse-lists
+  validationActions:
+    - Deny
+VAPEOF
+  nap 15
+  local out
+  out=$(kubectl patch userlifecycle noted --subresource=status --type merge --dry-run=server -p '{"status":{"removedGroups":{"state":"Kept"}}}' 2>&1)
+  expect "$(grep -c e2e-refuse-lists <<<"$out")" "1" "control: the policy refuses a list"
+}
+allow_lists() { kubectl delete validatingadmissionpolicybinding/e2e-refuse-lists validatingadmissionpolicy/e2e-refuse-lists >/dev/null; nap 10; }
+scale_controller() { # scale_controller <replicas>
+  kubectl -n krateo-system scale deploy/identity-lifecycle-controller --replicas="$1" >/dev/null
+  if [ "$1" = 0 ]; then
+    waitFor 60 sh -c '[ -z "$(kubectl -n krateo-system get pods -o name | grep identity-lifecycle-controller)" ]' || fail "the controller did not stop"
+  else
+    command kubectl -n krateo-system rollout status deploy/identity-lifecycle-controller --timeout=5m >/dev/null
+  fi
+}
+warnings() { kubectl get events -A -o json | jq --arg n "$1" '[.items[] | select(.reason == "IdentityProviderGroupsNotKept" and .involvedObject.name == $n)] | length'; }
+is_disabled() { [ "$(enabled "$1")" = false ] && [ -n "$(kubectl get userlifecycle "$2" -o jsonpath='{.status.accountDisabledAt}')" ]; }
+
+refuse_lists "!has(object.status.removedGroups)"
+newperson stopperson noted-a noted-b
+START=$(date +%s)
+ul stopped stopperson Deactivated | kubectl apply -f - >/dev/null
+waitFor 30 is_disabled stopperson stopped && pass "D: disabled, the time is stored" || fail "D: not disabled"
+scale_controller 0
+expect "$(( $(date +%s) - START < 110 ))" "1" "D: the controller stopped inside the two minutes"
+expect "$(groups_of)" "/noted-a,/noted-b" "D: no group is left while the list cannot be stored"
+expect "$(begun stopped)/$(paths stopped)" "false/" "D: stored: no removal has begun, no list"
+allow_lists
+while [ $(( $(date +%s) - START )) -lt 300 ]; do sleep 10; done
+scale_controller 1
+kept_complete() { wake stopped; [ "$(paths stopped)" = "/noted-a+,/noted-b+" ] && [ -z "$(groups_of)" ]; }
+waitFor 90 kept_complete && pass "D: back after five minutes: the list is complete, then the groups are left" || fail "D: $(rg stopped .) groups $(groups_of)"
+expect "$(rg stopped .state)" "Kept" "D: state Kept"
+expect "$(warnings stopped)" "0" "D: no Warning event"
+
+refuse_lists "!has(object.status.removedGroups) || object.status.removedGroups.state != 'Kept'"
+newperson restartperson noted-a
+START=$(date +%s)
+ul restarted restartperson Deactivated | kubectl apply -f - >/dev/null
+waitFor 30 is_disabled restartperson restarted && pass "D: disabled, the time is stored (restart)" || fail "D: not disabled"
+while [ $(( $(date +%s) - START )) -lt 60 ]; do sleep 2; done
+expect "$(groups_of)" "/noted-a" "D: after one minute the group is still there"
+kubectl -n krateo-system rollout restart deploy/identity-lifecycle-controller >/dev/null
+command kubectl -n krateo-system rollout status deploy/identity-lifecycle-controller --timeout=5m >/dev/null
+out=999
+for _ in $(seq 1 100); do [ -z "$(groups_of)" ] && { out=$(($(date +%s) - START)); break; }; sleep 2; done
+echo "D: the group was gone $out s after the start of the deactivation"
+[ "$out" -ge 110 ] && [ "$out" -le 150 ] && pass "D: a restart does not start the two minutes again" || fail "D: gone after $out s"
+waitFor 30 sh -c '[ "$(kubectl get userlifecycle restarted -o jsonpath={.status.removedGroups.state})" = NotKept ]'
+expect "$(rg restarted '.state + "/" + .reason')" "NotKept/StoreFailed" "D: NotKept, and the reason"
+expect "$(warnings restarted)" "1" "D: one Warning event"
+allow_lists
+
+# Back to the previous release, then forward again. Its chart has no providerGroups.
+OLD=0.30.0
+CHARTS=oci://ghcr.io/krateo-platformops/charts
+sed '/^image:/,/pullPolicy:/d' "$W/values-groups.yaml" > "$W/values-old.yaml"
+expect "$(grep -c 'repository:' "$W/values-old.yaml")" "0" "the values for $OLD name no image of this tree"
+helm upgrade il-crds "$CHARTS/identity-lifecycle-crds" --version "$OLD" -n krateo-system --wait --timeout 5m > "$W/old-crds.log" 2>&1 \
+  && helm upgrade il "$CHARTS/identity-lifecycle" --version "$OLD" -n krateo-system -f "$W/values-old.yaml" --wait --timeout 5m > "$W/old.log" 2>&1 \
+  && pass "back to $OLD" || { fail "the way back to $OLD"; tail -5 "$W/old-crds.log" "$W/old.log"; }
+command kubectl -n krateo-system rollout status deploy/identity-lifecycle-controller --timeout=5m >/dev/null
+expect "$(kubectl -n krateo-system get deploy identity-lifecycle-controller -o jsonpath='{.spec.template.spec.containers[0].image}' | grep -c ":$OLD")" "1" "control: the controller runs $OLD"
+field_gone() { wake stopped; [ "$(kubectl get userlifecycle stopped -o json | jq '.status | has("removedGroups")')" = false ]; }
+waitFor 60 field_gone && pass "way back: the object is written without the new field" || fail "way back: $(rg stopped .)"
+newperson upgradeperson noted-a
+ul upgraded upgradeperson Deactivated | kubectl apply -f - >/dev/null
+waitFor 60 is_disabled upgradeperson upgraded && pass "F: deactivated before the upgrade" || fail "F: not disabled before the upgrade"
+nap 30
+expect "$(groups_of)" "/noted-a" "F: control: the person is in the group before the upgrade"
+
+helm upgrade il-crds "$W/identity-lifecycle-crds" -n krateo-system --wait --timeout 5m > "$W/new-crds.log" 2>&1 \
+  || { fail "CRDs of this tree again"; cat "$W/new-crds.log"; }
+pg_upgrade true
+command kubectl -n krateo-system rollout status deploy/identity-lifecycle-controller --timeout=5m >/dev/null
+upgraded_notkept() { wake upgraded; [ "$(rg upgraded .state)" = NotKept ] && [ -z "$(groups_of)" ]; }
+waitFor 90 upgraded_notkept && pass "F: upgraded: NotKept, and taken out" || fail "F: $(rg upgraded .) groups $(groups_of)"
+expect "$(rg upgraded .reason)" "AlreadyDeactivated" "F: the reason"
+expect "$(rg upgraded '.items // [] | length')" "0" "F: no entry"
+expect "$(warnings upgraded)" "0" "F: no Warning event"
+for n in upgraded stopped restarted; do wake "$n"; done
+nap 30
+for u in upgradeperson stopperson restartperson; do
+  GUID=$(A "$KC/admin/realms/c4/users?username=$u&exact=true" | jq -r '.[0].id')
+  expect "$(enabled "$u")/$(groups_of)" "false/" "F: after the upgrade $u is not put back"
+done
 
 echo
 [ "$FAILS" -gt 0 ] && { echo "$FAILS check(s) failed"; diagnose; exit 1; }

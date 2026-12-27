@@ -567,6 +567,17 @@ type AuditStatus struct {
 	// decision (another decider, approval turned into rejection) has another decidedAt, so its
 	// own record is needed before the request may be deleted.
 	RecordedDecidedAt *metav1.Time `json:"recordedDecidedAt,omitempty"`
+
+	// DecisionRequestID is the request id of the record of a decision. It is stored before the record is
+	// written, so that a record written again (the sink did not confirm it, or the confirmation could not be
+	// stored) carries the same id and is the same record.
+	// +optional
+	DecisionRequestID string `json:"decisionRequestId,omitempty"`
+
+	// DecisionRequestDecidedAt: the status.decidedAt of the decision DecisionRequestID is for; another decision
+	// gets another id.
+	// +optional
+	DecisionRequestDecidedAt *metav1.Time `json:"decisionRequestDecidedAt,omitempty"`
 }
 
 // ExpiryStatus is what the controller knows of the expiry of a request that nobody decided (accessRequest.retention.undecidedAfter).

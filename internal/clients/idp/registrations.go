@@ -2,7 +2,6 @@ package idp
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/url"
 	"slices"
@@ -10,12 +9,14 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/krateo-platformops/plumbing/kubeutil/errortext"
 )
 
 // ErrEventsNotRecorded: the realm does not record the events that tell a
 // never-enabled registration from any other client, or does not keep them
 // long enough. Nothing can be told, so nothing is listed.
-var ErrEventsNotRecorded = errors.New("the realm does not record the events the cleanup reads")
+var ErrEventsNotRecorded error = errortext.New("the realm does not record the events the cleanup reads")
 
 const (
 	eventClientRegister = "CLIENT_REGISTER"
@@ -235,7 +236,8 @@ func (k *Keycloak) adminGet(ctx context.Context, tok, path string, q url.Values,
 		uri += "?" + q.Encode()
 	}
 	if err := k.getJSON(ctx, tok, uri, out); err != nil {
-		return fmt.Errorf("keycloak: read %s: %w", path, err)
+		// path is one of the three fixed paths this file reads.
+		return errortext.NewError("keycloak: read "+path+": "+errortext.PublicText(err, errortext.Object{}, ""), err)
 	}
 	return nil
 }

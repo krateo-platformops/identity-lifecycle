@@ -47,6 +47,25 @@
       "description": "Injected by Helm and by the Composition Dynamic Controller at install time. Platform-owned.",
       "additionalProperties": true
     },
+    "usernames": {
+      "type": "object",
+      "description": "Names no new account may have, for access requests and invitations. Plain text, no patterns, compared with the label made of the name. A name somebody holds is never refused.",
+      "additionalProperties": false,
+      "properties": {
+        "refusedPrefixes": {
+          "type": "array",
+          "description": "No new name may start with one of these.",
+          "maxItems": 32,
+          "items": { "type": "string", "minLength": 1, "maxLength": 56, "pattern": "^[a-z0-9-]+$" }
+        },
+        "refusedParts": {
+          "type": "array",
+          "description": "No new name may contain one of these.",
+          "maxItems": 32,
+          "items": { "type": "string", "minLength": 1, "maxLength": 56, "pattern": "^[a-z0-9-]+$" }
+        }
+      }
+    },
     "image": {
       "type": "object",
       "additionalProperties": false,
@@ -72,6 +91,7 @@
         "pollInterval": { "type": "string" },
         "syncPeriod": { "type": "string" },
         "maxReconcileRate": { "type": "integer", "minimum": 1 },
+        "globalReconcileRate": { "type": "integer", "minimum": 1, "maximum": 10000 },
         "leaderElection": { "type": "boolean" },
         "foregroundDeletionWarnAfter": {
           "type": "string",
@@ -103,6 +123,62 @@
           "description": "BROAD: `get` on every Secret in each of these namespaces. Prefer secretRefs where the namespace holds other Secrets.",
           "items": { "type": "string", "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", "maxLength": 63 },
           "uniqueItems": true
+        },
+        "ownNamespaceSecretOnly": {
+          "type": "boolean",
+          "description": "A GroupMembership (bare group name) and an AgentRegistrationCleanup use a client Secret of their own namespace only. Off by default."
+        },
+        "allowedAddresses": {
+          "type": "array",
+          "maxItems": 64,
+          "description": "The only identity provider addresses the controller uses for a UserLifecycle, GroupMembership or AgentRegistrationCleanup, each with its client Secret. Empty: every object's address is used.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "baseURL",
+              "secretRef"
+            ],
+            "properties": {
+              "baseURL": {
+                "type": "string",
+                "pattern": "^https?://[^\\s?#@]+$",
+                "maxLength": 2048
+              },
+              "realm": {
+                "type": "string",
+                "maxLength": 255
+              },
+              "secretRef": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "namespace",
+                  "name"
+                ],
+                "properties": {
+                  "namespace": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+                    "maxLength": 63
+                  },
+                  "name": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$",
+                    "maxLength": 253
+                  },
+                  "key": {
+                    "type": "string",
+                    "pattern": "^[-._a-zA-Z0-9]+$",
+                    "maxLength": 253
+                  }
+                }
+              },
+              "insecureAllowed": {
+                "type": "boolean"
+              }
+            }
+          }
         },
         "caBundle": {
           "type": "object",
@@ -255,6 +331,16 @@
           "additionalProperties": false,
           "properties": {
             "enabled": {"type": "boolean"}
+          }
+        },
+        "providerGroups": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "A Deactivated person is also taken out of their groups at the identity provider. Off by default.",
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "removedKept": {"type": "string", "description": "How long the groups noted at a deactivation are kept (at least 1h).", "maxLength": 32, "pattern": "^([0-9]+(h|m|s))+$"},
+            "keep": {"type": "array", "maxItems": 100, "description": "Full group paths nobody is taken out of; each covers what is below it.", "items": {"type": "string", "minLength": 2, "maxLength": 1000, "pattern": "^(/[^/]+)+$"}}
           }
         },
         "search": {"type": "string", "enum": ["labelled", "everywhere"]},

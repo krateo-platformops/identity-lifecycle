@@ -8,8 +8,10 @@ import (
 	"go.opentelemetry.io/otel/metric"
 
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/mail"
 	"github.com/krateo-platformops/identity-lifecycle/internal/consent"
+	"github.com/krateo-platformops/identity-lifecycle/internal/naming"
 
 	"github.com/krateo-platformops/audit"
 	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
@@ -32,7 +34,12 @@ type ControllerOptions struct {
 
 // SetupOptions are passed to every controller Setup function.
 type SetupOptions struct {
-	Controller ControllerOptions
+	// IdentityProviderAddresses: the identity provider addresses the controllers use for a resource that names one itself. Empty:
+	// every resource is used as it is.
+	IdentityProviderAddresses idp.AddressList
+	// OwnNamespaceSecretOnly: a GroupMembership and an AgentRegistrationCleanup use a client Secret of their own namespace only.
+	OwnNamespaceSecretOnly bool
+	Controller             ControllerOptions
 
 	// Audit is the canonical OTLP AuditEvent emitter (D19a system of
 	// record). It is nil when OTEL_ENABLED is unset; a nil *audit.Emitter is
@@ -119,6 +126,10 @@ type UserLifecycleOptions struct {
 
 	// AccountDeletion: the account is deleted that long after access ended. Off (zero) by default.
 	AccountDeletion AccountDeletionOptions
+
+	// ProviderGroups: a Deactivated person is also taken out of the groups they are a direct member of at the identity provider.
+	// Off by default.
+	ProviderGroups ProviderGroupsOptions
 }
 
 // AccountDeletionOptions: userLifecycle.accountDeletion.
@@ -137,6 +148,19 @@ type AccountDeletionOptions struct {
 type DeclaredUsersOptions struct {
 	APIVersion string
 	Resource   string
+}
+
+// ProviderGroupsOptions: taking a Deactivated person out of their groups at the identity provider.
+type ProviderGroupsOptions struct {
+	Enabled bool
+	// Keep: full group paths the step never takes anybody out of; each covers what is below it.
+	Keep []string
+	// RemovedKept: how long an entry of status.removedGroups is kept; zero is 720h. It applies whether or not Enabled is set.
+	RemovedKept time.Duration
+	// KOGGroup and KOGKind: the membership kind of keycloak-config-kog. A membership an object of this kind (or a GroupMembership)
+	// still declares is not taken away: the object would put the person back.
+	KOGGroup string
+	KOGKind  string
 }
 
 // AccessMarkOptions: the label put on the namespaces of a Deactivated person.
@@ -256,6 +280,9 @@ type AccessRequestOptions struct {
 	// Authn is authn's internal username check: whether a name is taken
 	// (claimed, held, provisioned, bound, reserved) is authn's verdict.
 	Authn AuthnOptions
+	// RefusedNames are the lists of names no new account may have (chart: usernames.*), for
+	// requests and invitations. Empty (the default): none.
+	RefusedNames naming.Refused
 
 	// Confirmation configures the email confirmation of a submission.
 	Confirmation ConfirmationOptions

@@ -2,7 +2,6 @@ package hubspot
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -11,6 +10,7 @@ import (
 	"time"
 
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm"
+	"github.com/krateo-platformops/plumbing/kubeutil/errortext"
 )
 
 // Name is the provider's name in the values (accessRequest.crm.provider).
@@ -324,7 +324,7 @@ func contactRef(r crm.Request) ContactRef {
 // only; errors name the file, never the value.
 func (p *Provider) token() (string, error) {
 	if p.tokenFile == "" {
-		return "", errors.New("hubspot: not configured")
+		return "", errortext.New("hubspot: not configured")
 	}
 	raw, err := os.ReadFile(p.tokenFile)
 	tok := strings.TrimSpace(string(raw))

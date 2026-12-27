@@ -159,17 +159,58 @@ func TestRefusal_not_signed_in(t *testing.T) {
 	}
 }
 
-// A refused READ leaves no audit record (the library has no read action for this service); a refused CHANGE with a
-// person's token that was not made for this service is recorded with the person and the reason step_up_required.
-func TestRefusal_audience_mismatch_is_recorded_for_changes_only(t *testing.T) {
+// A person's token that was not made for this service is recorded with the person and the reason step_up_required, on a
+// read (group.read) as on a change.
+func TestRefusal_audience_mismatch_is_recorded(t *testing.T) {
 	r := newRig(t)
 	tok := r.iss.token(t, jwtutil.CreateTokenOptions{Username: "alice", Audience: []string{"other"}, Groups: []string{"/example-admins"}})
-	refused(t, r.do("GET", "", "", tok, ""), 401, CodeNotSignedIn)
-	if len(r.rec.entries) != 0 {
-		t.Fatalf("a refused read was recorded: %+v", r.rec.entries)
+	for i, c := range []struct{ method, body, origin, action string }{
+		{"GET", "", "", ActionRead},
+		{"POST", `{"name":"x"}`, testOrigin, ActionCreate},
+	} {
+		refused(t, r.do(c.method, "", c.body, tok, c.origin), 401, CodeNotSignedIn)
+		if len(r.rec.entries) != i+1 {
+			t.Fatalf("records: %+v", r.rec.entries)
+		}
+		e := r.rec.entries[i]
+		if e.Action != c.action || e.Phase != PhaseRefused || e.Actor.Username != "alice" || e.Reason != ReasonStepUpRequired {
+			t.Fatalf("record: %+v", e)
+		}
 	}
-	refused(t, r.do("POST", "", `{"name":"x"}`, tok, testOrigin), 401, CodeNotSignedIn)
-	if len(r.rec.entries) != 1 || r.rec.entries[0].Phase != PhaseRefused || r.rec.entries[0].Actor.Username != "alice" || r.rec.entries[0].Reason != ReasonStepUpRequired {
+}
+
+// Refused reads are recorded at most refusedReadRecords times per person in an hour; the next hour they are recorded again.
+// Refused changes are not bounded by it.
+func TestRefusedReadRecordsAreBounded(t *testing.T) {
+	r := newRig(t)
+	r.auth.all = true
+	for i := 0; i < refusedReadRecords+3; i++ {
+		refused(t, r.get(""), 403, CodeNotAdministrator)
+	}
+	if len(r.rec.entries) != refusedReadRecords {
+		t.Fatalf("%d records, want %d", len(r.rec.entries), refusedReadRecords)
+	}
+	refused(t, r.change("POST", "", `{"name":"x"}`), 403, CodeNotAdministrator)
+	if len(r.rec.entries) != refusedReadRecords+1 {
+		t.Fatalf("a refused change was not recorded: %d records", len(r.rec.entries))
+	}
+	r.now = r.now.Add(time.Hour)
+	refused(t, r.get(""), 403, CodeNotAdministrator)
+	if len(r.rec.entries) != refusedReadRecords+2 {
+		t.Fatalf("not recorded again after an hour: %d records", len(r.rec.entries))
+	}
+}
+
+// A read that fails for another reason than a refusal of access leaves no record.
+func TestReadsThatAreNotRefusalsOfAccessLeaveNoRecord(t *testing.T) {
+	r := newRig(t)
+	refused(t, r.get("?limit=0"), 400, CodeBadRequest)
+	refused(t, r.get("/nobody"), 404, CodeNotFound)
+	refused(t, r.do("GET", "", "", "", ""), 401, CodeNotSignedIn)
+	refused(t, r.do("GET", "", "", "nope", ""), 401, CodeNotSignedIn)
+	r.auth.err = errors.New("apiserver down")
+	refused(t, r.get(""), 503, CodeUnavailable)
+	if len(r.rec.entries) != 0 {
 		t.Fatalf("records: %+v", r.rec.entries)
 	}
 }

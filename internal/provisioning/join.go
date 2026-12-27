@@ -2,7 +2,6 @@ package provisioning
 
 import (
 	"context"
-	"fmt"
 
 	"github.com/krateo-platformops/plumbing/usernames"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
@@ -12,6 +11,7 @@ import (
 	groupmembershipv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/groupmembership/v1alpha1"
 	userlifecyclev1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/userlifecycle/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
+	"github.com/krateo-platformops/plumbing/kubeutil/errortext"
 )
 
 // A group is joined through a GroupMembership, the kind whose
@@ -71,7 +71,7 @@ func (s *Steps) Join(ctx context.Context, r Request, want *groupmembershipv1alph
 		}
 	}
 	if err != nil {
-		return j, fmt.Errorf("cannot create or read the GroupMembership %s: %w", key.Name, err)
+		return j, errortext.With(err, "cannot create or read the GroupMembership")
 	}
 	j.Membership = gm
 	admitted := gm.GetCondition(groupmembershipv1alpha1.TypeAdmitted)

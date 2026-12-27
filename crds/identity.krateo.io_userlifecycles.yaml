@@ -3,7 +3,7 @@ apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   annotations:
-    controller-gen.kubebuilder.io/version: v0.20.1
+    controller-gen.kubebuilder.io/version: v0.22.0
     helm.sh/resource-policy: keep
   name: userlifecycles.identity.krateo.io
 spec:
@@ -96,13 +96,13 @@ spec:
                       the client secret.'
                     properties:
                       key:
-                        description: The key to select.
+                        description: The key inside the Secret.
                         type: string
                       name:
-                        description: Name of the referenced object.
+                        description: Name of the Secret.
                         type: string
                       namespace:
-                        description: Namespace of the referenced object.
+                        description: Namespace of the Secret.
                         type: string
                     required:
                     - key
@@ -330,6 +330,12 @@ spec:
                   that is True counts for the object as it is only when this equals metadata.generation. Set only together with GrantsRemoved.
                 format: int64
                 type: integer
+              groupRemovalBegun:
+                description: |-
+                  GroupRemovalBegun is false from the start of a deactivation until the list of status.removedGroups is decided, and true from
+                  then on: it is stored before the first removal of a membership, and no list is made after it. Absent with the person Active
+                  (or false, while the address is not listed) or with userLifecycle.providerGroups off.
+                type: boolean
               identityResourceUsernames:
                 description: |-
                   IdentityResourceUsernames: usernames under which only identity resources (spec.identityResources) are looked for, never role
@@ -443,6 +449,89 @@ spec:
                   RemainingGrants: number of grants (RoleBindings, ClusterRoleBindings,
                   identity custom resources) still bound to the user.
                 type: integer
+              remainingProviderGroups:
+                description: |-
+                  RemainingProviderGroups: groups of the identity provider the person is still a direct member of and that are still to be
+                  left: still declared by an object, refused by the provider, or not tried yet. Those kept by the settings and those whose
+                  removal is in progress are not counted. Written only with the provider-groups step on, when the groups could be read.
+                type: integer
+              removedGroups:
+                description: |-
+                  RemovedGroups is what the controller noted of the groups of the identity provider the person was a direct member of when they
+                  were deactivated, before they were taken out (userLifecycle.providerGroups). Absent: nothing is known.
+                properties:
+                  accountID:
+                    description: AccountID is the account the groups were noted for.
+                    maxLength: 255
+                    type: string
+                  deactivatedAt:
+                    description: DeactivatedAt is the time the account was disabled,
+                      for the deactivation the list was last decided for.
+                    format: date-time
+                    type: string
+                  items:
+                    description: Items are the groups.
+                    items:
+                      description: RemovedGroup is one group of status.removedGroups.
+                      properties:
+                        declaredBy:
+                          description: DeclaredBy is the object that declared the
+                            membership when it was noted ("Kind namespace/name").
+                          maxLength: 300
+                          type: string
+                        id:
+                          description: ID is the identity provider's id of the group.
+                          maxLength: 255
+                          type: string
+                        notedAt:
+                          description: NotedAt is when the group was noted; the entry
+                            is kept for userLifecycle.providerGroups.removedKept from
+                            then.
+                          format: date-time
+                          type: string
+                        path:
+                          description: Path is the full path of the group when it
+                            was noted.
+                          maxLength: 1024
+                          type: string
+                        removedAt:
+                          description: 'RemovedAt is when the controller first saw
+                            that the person is not in the group. Absent: they have
+                            not left it.'
+                          format: date-time
+                          type: string
+                      required:
+                      - id
+                      - notedAt
+                      - path
+                      type: object
+                    maxItems: 100
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  omitted:
+                    description: Omitted counts the groups that did not fit.
+                    minimum: 0
+                    type: integer
+                  reason:
+                    description: 'Reason says why there is no list: ReadFailed, StoreFailed
+                      or AlreadyDeactivated.'
+                    enum:
+                    - ReadFailed
+                    - StoreFailed
+                    - AlreadyDeactivated
+                    type: string
+                  state:
+                    description: |-
+                      State is Kept (there is a list; with no items there is nothing to give back), NotKept (deactivated without a list; items of
+                      an earlier deactivation may be present) or Expired (the time the entries are kept is over).
+                    enum:
+                    - Kept
+                    - NotKept
+                    - Expired
+                    type: string
+                required:
+                - state
+                type: object
               sessionsLoggedOutAt:
                 description: |-
                   SessionsLoggedOutAt: when the back-channel logout of the user's

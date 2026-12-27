@@ -21,6 +21,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/krateo-platformops/identity-lifecycle/internal/actionable"
 	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
 	"github.com/krateo-platformops/provider-runtime/pkg/logging"
 	"github.com/krateo-platformops/provider-runtime/pkg/meta"
@@ -30,9 +31,13 @@ import (
 
 	"github.com/krateo-platformops/audit"
 	groupmembershipv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/groupmembership/v1alpha1"
+	userlifecyclev1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/userlifecycle/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
+	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/finalizer"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
+	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/said"
+	"github.com/krateo-platformops/plumbing/kubeutil/errortext"
 	plumbingevent "github.com/krateo-platformops/plumbing/kubeutil/event"
 	"github.com/krateo-platformops/plumbing/kubeutil/eventrecorder"
 	"github.com/krateo-platformops/plumbing/ptr"
@@ -41,7 +46,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-var errNotGroupMembership = errors.New("managed resource is not a GroupMembership custom resource")
+var errNotGroupMembership error = errortext.New("managed resource is not a GroupMembership custom resource")
 
 // Event reasons/actions: joining and leaving a group are audited.
 const (
@@ -99,10 +104,14 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 				opts:         opts,
 				log:          log,
 				rec:          plumbingevent.NewAPIRecorder(recorder),
+				addresses:    o.IdentityProviderAddresses,
+				ownSecret:    o.OwnNamespaceSecretOnly,
+				saidOnce:     &said.Said{},
 				audit:        o.Audit,
 				excluded:     o.Excluded,
 				tracer:       otel.Tracer(tracerName),
 			}),
+			finalizer.Option(mgr.GetClient()),
 			reconciler.WithPollInterval(o.Controller.PollInterval),
 			reconciler.WithLogger(log),
 			reconciler.WithRecorder(plumbingevent.NewAPIRecorder(recorder)),
@@ -129,6 +138,9 @@ type connector struct {
 	opts         *option.GroupMembershipOptions
 	log          logging.Logger
 	rec          plumbingevent.Recorder
+	addresses    idp.AddressList    // empty: every identity provider a resource names is used
+	ownSecret    bool               // only a client Secret of the object's own namespace is used
+	saidOnce     *said.Said         // the refusals already reported by an event
 	audit        *audit.Emitter     // OTLP AuditEvent system of record (D19a); nil => no-op
 	excluded     *auditing.Excluded // writes the AUDIT-7 predicate keeps out of the trail
 	tracer       trace.Tracer
@@ -155,6 +167,7 @@ func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconcile
 		resolver:     func(ctx context.Context) (idp.GroupResolver, error) { return c.resolver(ctx, cr) },
 		log:          c.log.WithValues("name", cr.Name, "namespace", cr.Namespace, "username", cr.DeclaredUsername(), "accountId", cr.Spec.AccountID, "group", cr.Spec.Group),
 		rec:          c.rec,
+		saidOnce:     c.saidOnce,
 		audit:        c.audit,
 		excluded:     c.excluded,
 		tracer:       c.tracer,
@@ -167,19 +180,29 @@ func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconcile
 func (c *connector) resolver(ctx context.Context, cr *groupmembershipv1alpha1.GroupMembership) (idp.GroupResolver, error) {
 	hook := cr.Spec.IdentityProvider
 	if hook.ClientSecretRef == nil || hook.BaseURL == "" || hook.ClientID == "" {
-		return nil, errors.New("spec.identityProvider.baseURL, clientID and clientSecretRef are required to resolve a group given by bare name; give the group as a path to omit them")
+		return nil, errortext.New("spec.identityProvider.baseURL, clientID and clientSecretRef are required to resolve a group given by bare name; give the group as a path to omit them")
+	}
+	// Before the Secret is read.
+	if err := idp.OwnNamespaceSecret(c.ownSecret, cr.Namespace, hook.ClientSecretRef.Namespace); err != nil {
+		return nil, err
+	}
+	baseURL, err := c.addresses.Use(idp.AddressUse{BaseURL: hook.BaseURL, Realm: hook.Realm, Insecure: hook.Insecure,
+		SecretNamespace: hook.ClientSecretRef.Namespace, SecretName: hook.ClientSecretRef.Name, SecretKey: hook.ClientSecretRef.Key})
+	if err != nil {
+		return nil, err
 	}
 	clientSecret, err := resource.GetSecret(ctx, c.kube, hook.ClientSecretRef)
 	if err != nil {
-		return nil, fmt.Errorf("cannot get identity provider client secret: %w", err)
+		return nil, errortext.With(err, "cannot get identity provider client secret")
 	}
 	if clientSecret == "" {
 		// Name the reference, never the value.
-		return nil, fmt.Errorf("identity provider client secret %s/%s has no value at key %q",
-			hook.ClientSecretRef.Namespace, hook.ClientSecretRef.Name, hook.ClientSecretRef.Key)
+		return nil, actionable.With(errortext.New("the identity provider client secret has no value at the key the reference names"),
+			fmt.Sprintf("identity provider client secret %s/%s has no value at key %q",
+				hook.ClientSecretRef.Namespace, hook.ClientSecretRef.Name, hook.ClientSecretRef.Key))
 	}
 	return idp.NewKeycloak(idp.KeycloakOpts{
-		BaseURL:      hook.BaseURL,
+		BaseURL:      baseURL,
 		Realm:        hook.Realm,
 		ClientID:     hook.ClientID,
 		ClientSecret: clientSecret,
@@ -197,6 +220,7 @@ type external struct {
 	resolver func(context.Context) (idp.GroupResolver, error)
 	log      logging.Logger
 	rec      plumbingevent.Recorder
+	saidOnce *said.Said
 	audit    *audit.Emitter
 	excluded *auditing.Excluded
 	tracer   trace.Tracer
@@ -230,7 +254,8 @@ func (e *external) groupPath(ctx context.Context, cr *groupmembershipv1alpha1.Gr
 	}
 	path, found, err := r.ResolveGroupPath(ctx, cr.Spec.Group)
 	if err != nil {
-		return "", false, fmt.Errorf("cannot resolve group %q to its path: %w", cr.Spec.Group, err)
+		e.log.Info("Cannot resolve the group to its path", "error", actionable.Text(err))
+		return "", false, errortext.With(err, "cannot resolve the group to its path")
 	}
 	return path, found, nil
 }
@@ -249,19 +274,28 @@ func (e *external) groupPath(ctx context.Context, cr *groupmembershipv1alpha1.Gr
 //   - being deleted: the membership exists while the object does, so the
 //     finalizer is released when it is gone.
 func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler.ExternalObservation, error) {
+	obs, err := e.observe(ctx, mg)
+	return obs, actionable.Ready(mg, err)
+}
+
+func (e *external) observe(ctx context.Context, mg resource.Managed) (reconciler.ExternalObservation, error) {
 	cr, ok := mg.(*groupmembershipv1alpha1.GroupMembership)
 	if !ok {
 		return reconciler.ExternalObservation{}, errNotGroupMembership
 	}
 	realm := cr.Spec.IdentityProvider.Realm
+	if meta.WasDeleted(cr) {
+		e.saidOnce.Forget(cr.UID) // nothing is kept for an object that is going
+	}
 
 	kog := newKOG(e.opts)
 	err := e.kube.Get(ctx, types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}, kog)
 	switch {
 	case err == nil:
 		if !ours(kog, cr) {
-			return reconciler.ExternalObservation{}, fmt.Errorf("a %s named %s/%s exists and was not created for this GroupMembership; it is left alone",
-				e.opts.KOGKind, cr.Namespace, cr.Name)
+			return reconciler.ExternalObservation{}, actionable.With(
+				errortext.New("a membership object of the same name exists and was not created for this GroupMembership; it is left alone"),
+				fmt.Sprintf("a %s named %s/%s exists and was not created for this GroupMembership; it is left alone", e.opts.KOGKind, cr.Namespace, cr.Name))
 		}
 		e.kog = kog
 		cr.Status.GroupPath, _, _ = unstructured.NestedString(kog.Object, "spec", "group")
@@ -295,16 +329,22 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 			// (Deleting never gets here: it must always work, whatever the object carries.)
 			// The object is immutable: it was created without the id (or with another), by an earlier
 			// release or a provider that does not have the field. It is said, never ignored.
-			return reconciler.ExternalObservation{}, fmt.Errorf("the %s %s/%s does not carry spec.expectedUserId of this GroupMembership (it is immutable there): delete the %s to have it created again with the id", e.opts.KOGKind, cr.Namespace, cr.Name, e.opts.KOGKind)
+			return reconciler.ExternalObservation{}, actionable.With(
+				errortext.New("the membership object does not carry spec.expectedUserId of this GroupMembership (it is immutable there): delete the membership object to have it created again with the id"),
+				fmt.Sprintf("the %s %s/%s does not carry spec.expectedUserId of this GroupMembership (it is immutable there): delete the %s to have it created again with the id", e.opts.KOGKind, cr.Namespace, cr.Name, e.opts.KOGKind))
 		}
 		lostID := lostAccountID(cr, kog)
 		if want, have := cr.Spec.AccountID, accountIDOf(kog); want != have && !lostID {
 			if have != "" {
 				// The object binds another account than the id this membership names. It is immutable there: nothing is rebound, and
 				// the object is never to be deleted for it (that would take the person out of the group).
-				return reconciler.ExternalObservation{}, fmt.Errorf("the %s %s/%s binds another account than spec.accountId of this GroupMembership (it is immutable there): nothing is changed and the membership stays as the provider has it", e.opts.KOGKind, cr.Namespace, cr.Name)
+				return reconciler.ExternalObservation{}, actionable.With(
+					errortext.New("the membership object binds another account than spec.accountId of this GroupMembership (it is immutable there): nothing is changed and the membership stays as the provider has it"),
+					fmt.Sprintf("the %s %s/%s binds another account than spec.accountId of this GroupMembership (it is immutable there): nothing is changed and the membership stays as the provider has it", e.opts.KOGKind, cr.Namespace, cr.Name))
 			}
-			return reconciler.ExternalObservation{}, fmt.Errorf("the %s %s/%s does not carry spec.accountId of this GroupMembership (it is immutable there): delete the %s to have it created again", e.opts.KOGKind, cr.Namespace, cr.Name, e.opts.KOGKind)
+			return reconciler.ExternalObservation{}, actionable.With(
+				errortext.New("the membership object does not carry spec.accountId of this GroupMembership (it is immutable there): delete the membership object to have it created again"),
+				fmt.Sprintf("the %s %s/%s does not carry spec.accountId of this GroupMembership (it is immutable there): delete the %s to have it created again", e.opts.KOGKind, cr.Namespace, cr.Name, e.opts.KOGKind))
 		}
 		if cr.GetCondition(groupmembershipv1alpha1.TypeAdmitted).Status == metav1.ConditionFalse {
 			// The object exists: the API server admitted it.
@@ -326,7 +366,7 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 		return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: true}, nil
 
 	case !kerrors.IsNotFound(err):
-		return reconciler.ExternalObservation{}, fmt.Errorf("cannot read the %s: %w", e.opts.KOGKind, err)
+		return reconciler.ExternalObservation{}, errortext.With(err, "cannot read the membership object")
 	}
 
 	// No object. When deleting, the membership is gone with it.
@@ -337,13 +377,18 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 
 	if cr.Spec.Username == "" && cr.Spec.AccountID == "" {
 		// Nothing names the person: no object is made (and none is made by a guess). The way back is the same.
-		return reconciler.ExternalObservation{}, errors.New("this membership has neither spec.username nor spec.accountId, so no membership object is made for it: set spec.accountId to the value of status.userId (the only change a membership without a username or an accountId accepts)")
+		return reconciler.ExternalObservation{}, errortext.New("this membership has neither spec.username nor spec.accountId, so no membership object is made for it: set spec.accountId to the value of status.userId (the only change a membership without a username or an accountId accepts)")
 	}
 
 	path, found, err := e.groupPath(ctx, cr)
+	if idp.IsRefused(err) {
+		e.notListed(cr, err)
+		return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: true}, nil
+	}
 	if err != nil {
 		return reconciler.ExternalObservation{}, err
 	}
+	e.saidOnce.Forget(cr.UID)
 	if !found {
 		cr.Status.Phase = groupmembershipv1alpha1.PhaseWaitingForGroup
 		cr.SetConditions(notReady(groupmembershipv1alpha1.ReasonGroupNotFound,
@@ -365,6 +410,26 @@ func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler
 			fmt.Sprintf("the membership of %s in group %q is not requested yet", who(cr), path)))
 	}
 	return reconciler.ExternalObservation{ResourceExists: false}, nil
+}
+
+// notListed records that the group is not looked up, because the settings do not let the controller use what spec.identityProvider
+// asks for.
+// The object is reported as up to date by the caller: it is looked at again at the next poll, not retried.
+func (e *external) notListed(cr *groupmembershipv1alpha1.GroupMembership, err error) {
+	msg := "the group is not looked up and the membership is not requested: " + err.Error()
+	reason := userlifecyclev1alpha1.ReasonIdentityProviderNotListed
+	if !idp.IsNotListed(err) {
+		reason = userlifecyclev1alpha1.ReasonSecretNamespaceNotAllowed
+	}
+	if old := cr.GetCondition(commonv1.TypeReady); old.Reason != reason || old.Message != msg {
+		if e.saidOnce.First(cr.UID, msg) {
+			e.rec.Event(cr, plumbingevent.Warning(plumbingevent.Reason(reason), "CheckIdentityProvider", errors.New(msg)))
+		}
+	}
+	if !isMember(cr) {
+		cr.Status.Phase = groupmembershipv1alpha1.PhasePending
+	}
+	cr.SetConditions(notReady(reason, msg))
 }
 
 func isMember(cr *groupmembershipv1alpha1.GroupMembership) bool {
@@ -426,7 +491,7 @@ func (e *external) Create(ctx context.Context, mg resource.Managed) error {
 	ctx, end := e.span(ctx, "groupmembership.join")
 	defer end()
 	if e.path == "" {
-		return errors.New("no group path was settled by the observation")
+		return errortext.New("no group path was settled by the observation")
 	}
 
 	kog := buildKOG(cr, e.opts, e.path)
@@ -435,7 +500,7 @@ func (e *external) Create(ctx context.Context, mg resource.Managed) error {
 		// guard would be silently gone. A dry-run create shows what the API server keeps, before anything exists.
 		probe := kog.DeepCopy()
 		if err := e.kube.Create(ctx, probe, client.DryRunAll); err == nil && expectedUserIDOf(probe) != cr.Spec.ExpectedUserID {
-			return fmt.Errorf("the installed %s does not have spec.expectedUserId (keycloak-provider-kog 0.29.0 or later has it): not created, so that the membership is never joined by name alone", e.opts.KOGKind)
+			return errortext.New("the installed membership kind does not have spec.expectedUserId (keycloak-provider-kog 0.29.0 or later has it): not created, so that the membership is never joined by name alone")
 		}
 	}
 	if cr.Spec.AccountID != "" {
@@ -444,7 +509,7 @@ func (e *external) Create(ctx context.Context, mg resource.Managed) error {
 		probe := kog.DeepCopy()
 		err := e.kube.Create(ctx, probe, client.DryRunAll)
 		if (err == nil && accountIDOf(probe) != cr.Spec.AccountID) || wantsUsername(err) {
-			return fmt.Errorf("the installed %s does not have spec.accountId (a keycloak-provider-kog that binds memberships to an account id has it): not created, so that the membership is never made by a name", e.opts.KOGKind)
+			return errortext.New("the installed membership kind does not have spec.accountId (a keycloak-provider-kog that binds memberships to an account id has it): not created, so that the membership is never made by a name")
 		}
 	}
 	if err := e.kube.Create(ctx, kog); err != nil {
@@ -475,7 +540,7 @@ func (e *external) Create(ctx context.Context, mg resource.Managed) error {
 				e.log.Info("Cannot record NotAdmitted in the status", "error", uerr.Error())
 			}
 		}
-		return fmt.Errorf("cannot create the %s: %w", e.opts.KOGKind, err)
+		return errortext.With(err, "cannot create the membership object")
 	}
 	if cr.GetCondition(groupmembershipv1alpha1.TypeAdmitted).Status == metav1.ConditionFalse {
 		cr.SetConditions(commonv1.Condition{
@@ -506,8 +571,10 @@ func (e *external) Update(context.Context, resource.Managed) error { return nil 
 // Delete asks the KOG to remove the membership, by deleting its object. The
 // KOG leaves the group, verifies it, and only then lets the object go; Observe
 // reports it existing until then, so the finalizer is held for exactly that
-// long. A membership that is not in effect (the KOG says it is not a member:
-// the user or the group is missing) changes nothing and is not recorded.
+// long. A membership that is not in effect (the KOG says it is not a member
+// and why: the user or the group is not found) changes nothing and is not
+// recorded; every other report is treated as a membership that may be in effect
+// (kogStatus.notInEffect).
 //
 // The object is deleted only once the KOG has reported on it (status.member is
 // set): an object the KOG has not processed yet carries no finalizer of its
@@ -529,25 +596,27 @@ func (e *external) Delete(ctx context.Context, mg resource.Managed) error {
 	if kog == nil || !kog.GetDeletionTimestamp().IsZero() {
 		return nil // nothing to delete, or the KOG is leaving the group already
 	}
-	if readStatus(kog).member == nil {
+	// e.kog is what Observe of this same pass read, from the API server: the client does not cache unstructured objects.
+	st := readStatus(kog)
+	if st.member == nil {
 		msg := fmt.Sprintf("the leave waits for the KOG's first report (status.member) on the %s %s/%s; the membership is kept until then",
 			e.opts.KOGKind, kog.GetNamespace(), kog.GetName())
 		cr.SetConditions(commonv1.Deleting().WithMessage(msg))
-		return errors.New(msg)
+		return errortext.New("the leave waits for the KOG's first report (status.member); the membership is kept until then")
 	}
 	// Another GroupMembership that is not being deleted may declare the same membership: then this object goes
 	// and the membership stays. Decided again on every attempt, and the annotation follows the decision.
 	var keeper *groupmembershipv1alpha1.GroupMembership
-	if m := readStatus(kog).member; m != nil && *m {
+	if !st.notInEffect() {
 		var err error
 		if keeper, err = e.coveredBy(ctx, cr, kog); err != nil {
-			msg := fmt.Sprintf("the leave waits: %s; the membership is kept until it can be told", err.Error())
+			msg := fmt.Sprintf("the leave waits: %s; the membership is kept until it can be told", actionable.Text(err))
 			cr.SetConditions(commonv1.Deleting().WithMessage(msg))
-			return errors.New(msg)
+			return errortext.With(err, "the leave waits; the membership is kept until it can be told")
 		}
 	}
 	if err := e.setOrphan(ctx, kog, keeper != nil); err != nil {
-		cr.SetConditions(commonv1.Deleting().WithMessage(err.Error()))
+		cr.SetConditions(commonv1.Deleting().WithMessage(actionable.Text(err)))
 		return err
 	}
 	uid := kog.GetUID()
@@ -557,7 +626,7 @@ func (e *external) Delete(ctx context.Context, mg resource.Managed) error {
 	}
 	if err != nil {
 		e.emitKOG(ctx, cr, kog, auditActionLeaveGroup, "delete", "DELETE", err)
-		return fmt.Errorf("cannot delete the %s: %w", e.opts.KOGKind, err)
+		return errortext.With(err, "cannot delete the membership object")
 	}
 	if keeper != nil {
 		// The person stays in the group: no "left the group" record, and the delete write is counted as excluded.
@@ -569,7 +638,7 @@ func (e *external) Delete(ctx context.Context, mg resource.Managed) error {
 		e.excluded.Add(ctx, auditActionLeaveGroup, auditing.ReasonAlreadyApplied, 1)
 		return nil
 	}
-	if st := readStatus(kog); st.member != nil && !*st.member {
+	if st.notInEffect() {
 		e.excluded.Add(ctx, auditActionLeaveGroup, auditing.ReasonAlreadyApplied, 1)
 		e.log.Info("Membership was not in effect")
 		return nil

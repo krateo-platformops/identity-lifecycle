@@ -71,7 +71,8 @@ func newGroupMembership(baseURL string) *groupmembershipv1alpha1.GroupMembership
 				Realm:    idptest.Realm,
 				ClientID: idptest.ClientID,
 				ClientSecretRef: &commonv1.SecretKeySelector{
-					Reference: commonv1.Reference{Name: "keycloak-client", Namespace: "krateo-system"},
+					Name:      "keycloak-client",
+					Namespace: "krateo-system",
 					Key:       "clientSecret",
 				},
 			},
@@ -97,6 +98,37 @@ func newExternal(t *testing.T, objs ...client.Object) (*idptest.Keycloak, client
 		},
 	}
 	return fk, kube, e
+}
+
+// wantSaid: Ready names what a person has to act on.
+func wantSaid(t *testing.T, cr *groupmembershipv1alpha1.GroupMembership, words ...string) {
+	t.Helper()
+	msg := cr.GetCondition(commonv1.TypeReady).Message
+	for _, w := range words {
+		if !strings.Contains(msg, w) {
+			t.Fatalf("Ready must say %q: %q", w, msg)
+		}
+	}
+}
+
+// A client secret without a value: Ready names the Secret and the key.
+func TestSecretWithoutAValueIsNamedOnReady(t *testing.T) {
+	fk, kube, e := newExternal(t)
+	cr := newGroupMembership(fk.URL())
+	cr.Spec.Group = bareName
+	ref := cr.Spec.IdentityProvider.ClientSecretRef
+	secret := &corev1.Secret{}
+	if err := kube.Get(context.Background(), types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name}, secret); err != nil {
+		t.Fatal(err)
+	}
+	secret.Data = nil
+	if err := kube.Update(context.Background(), secret); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Observe(context.Background(), cr); err == nil {
+		t.Fatal("a secret without a value must be an error")
+	}
+	wantSaid(t, cr, ref.Namespace+"/"+ref.Name, ref.Key)
 }
 
 // observe runs Observe through provider-runtime's Ready-contract assertion:
@@ -268,6 +300,7 @@ func TestForeignObjectIsRefused(t *testing.T) {
 	if _, err := e.Observe(context.Background(), cr); err == nil {
 		t.Fatal("an object with this name that this GroupMembership did not create must be an error")
 	}
+	wantSaid(t, cr, testOpts().KOGKind, cr.Namespace+"/"+cr.Name)
 	if err := e.Delete(context.Background(), cr); err != nil {
 		t.Fatal(err)
 	}
@@ -316,6 +349,7 @@ func TestBareNameResolvesToItsPath(t *testing.T) {
 		if _, err := e.Observe(context.Background(), cr); err == nil {
 			t.Fatal("two groups with the name must be an error")
 		}
+		wantSaid(t, cr, bareName, "/a/"+bareName, "/b/"+bareName)
 	})
 	t.Run("missing is waited for, and no object is created", func(t *testing.T) {
 		fk, kube, e := newExternal(t)
@@ -441,8 +475,8 @@ func TestDeleteWaitsForTheKOGsFirstReport(t *testing.T) {
 		t.Fatal(err)
 	}
 	err := e.Delete(context.Background(), cr)
-	if err == nil || !contains(err.Error(), "first report") || !contains(err.Error(), cr.Namespace+"/"+cr.Name) {
-		t.Fatalf("an unreported object must hold the leave, naming it, got %v", err)
+	if err == nil || !contains(err.Error(), "first report") {
+		t.Fatalf("an unreported object must hold the leave, got %v", err)
 	}
 	if !kogExists(t, kube, cr) {
 		t.Fatal("the unreported object must survive the held Delete")

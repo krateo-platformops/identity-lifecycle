@@ -14,7 +14,9 @@ import (
 // change is made (if it cannot be handed over, the change does not happen), and the result (PhaseDone) with the
 // outcome success, failure or unknown. Deleting a group with people leaves one membership.leave intent per person as
 // well, all with the same id, and ONE result. A refusal is one record: a result with outcome denied (PhaseRefused)
-// and a denial reason, and only when there is a reason: input errors before anything is sent leave none. A record names
+// and a denial reason, and only when there is a reason: input errors before anything is sent leave none. A refused read is one
+// such record too (group.read); a read that is answered leaves none. The one exception is
+// person_disabled, for which the library has no denial reason: it is recorded without one. A record names
 // who (the person), the group by its full path, which change and the result: a closed set of words, never free text from
 // the provider, and no e-mail address.
 const (
@@ -23,6 +25,8 @@ const (
 	ActionDelete   = audit.ActionGroupDelete
 	ActionJoin     = audit.ActionMembershipJoin
 	ActionLeave    = audit.ActionMembershipLeave
+	// ActionRead is a read that was refused: there is no other record of a read.
+	ActionRead = audit.ActionGroupRead
 )
 
 // Phases of a record.
@@ -39,7 +43,7 @@ const (
 type Entry struct {
 	// Actor is the person who asked.
 	Actor Identity
-	// Action is one of the Action constants; "" for a refusal that happened before the action was known.
+	// Action is one of the Action constants.
 	Action string
 	// Group is the full name of the group the change is about ("" when unknown).
 	Group string
@@ -137,7 +141,7 @@ var errNotAccepted = errors.New("groups: the audit trail did not accept the reco
 
 // verbOf is the verb of a record: the method the change makes at the identity provider.
 func verbOf(action, method string) string {
-	if method == "GET" {
+	if action == ActionRead || method == "GET" {
 		return "get"
 	}
 	switch action {
@@ -151,10 +155,6 @@ func verbOf(action, method string) string {
 
 func (r EmitterRecorder) event(e Entry) audit.Event {
 	action := e.Action
-	if action == "" {
-		// A refused read: the group service's reads are group.describe.
-		action = ActionDescribe
-	}
 	ev := audit.Event{
 		UserName:        e.Actor.Username,
 		ActorClass:      audit.Class(e.Actor.Class),

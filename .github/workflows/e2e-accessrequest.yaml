@@ -17,6 +17,8 @@ on:
   pull_request:
     paths:
       - hack/e2e-accessrequest.sh
+      - hack/e2e-accessrequest-decision-record.sh
+      - hack/e2e-accessrequest-owner-unproven.sh
       - hack/audit-lines.sh
       - hack/audit-lines-selftest.sh
       - hack/e2e-upgrade-arm.sh

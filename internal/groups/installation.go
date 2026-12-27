@@ -11,15 +11,14 @@ import (
 	"strings"
 	"sync"
 
-	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	rbacv1 "k8s.io/api/rbac/v1"
 
 	groupmembershipv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/groupmembership/v1alpha1"
+	"github.com/krateo-platformops/identity-lifecycle/internal/declared"
 )
 
 // A Binding is a role binding or cluster role binding that names a group.
@@ -98,13 +97,6 @@ func (d *Declared) GroupBy(name string) []Object {
 	return sortedObjects(d.groups[name])
 }
 
-// declaresName: the object names its person, and by this name. A membership by account id whose name the provider has not reported
-// yet names nobody: it must never match an empty username.
-func declaresName(g *groupmembershipv1alpha1.GroupMembership, username string) bool {
-	n := g.DeclaredUsername()
-	return n != "" && strings.EqualFold(n, username)
-}
-
 // HasMembership reports whether the cluster declares the membership.
 func (d *Declared) HasMembership(group, username string) bool {
 	if d == nil {
@@ -114,7 +106,7 @@ func (d *Declared) HasMembership(group, username string) bool {
 		return true
 	}
 	for _, g := range d.gms {
-		if gmGroupIs(g, group) && declaresName(g, username) {
+		if declared.GroupIs(g, group) && declared.NamesPerson(g, username) {
 			return true
 		}
 	}
@@ -128,7 +120,7 @@ func (d *Declared) MembershipBy(group, username string) []Object {
 	}
 	out := append([]Object(nil), d.memberships[group+"\x00"+strings.ToLower(username)]...)
 	for _, g := range d.gms {
-		if gmGroupIs(g, group) && declaresName(g, username) {
+		if declared.GroupIs(g, group) && declared.NamesPerson(g, username) {
 			out = append(out, Object{Kind: groupmembershipv1alpha1.GroupMembershipKind, Namespace: g.Namespace, Name: g.Name})
 		}
 	}
@@ -258,25 +250,12 @@ func (c *Cluster) Bindings(ctx context.Context) (map[string][]Binding, error) {
 // listKOG lists the objects of a kind of keycloak-config-kog in every namespace, in the version the cluster serves.
 // Only when the kind is not served at all is nothing declared; any other discovery or list error is an error.
 func (c *Cluster) listKOG(ctx context.Context, kind string) ([]unstructured.Unstructured, error) {
-	m, err := c.Client.RESTMapper().RESTMapping(schema.GroupKind{Group: c.KOGGroup, Kind: kind})
+	items, served, err := declared.ListKOG(ctx, c.Client, c.Client.RESTMapper(), c.KOGGroup, kind)
 	if err != nil {
-		if meta.IsNoMatchError(err) {
-			c.noteKind(kind, false)
-			return nil, nil // keycloak-config-kog does not serve this kind here: it declares nothing
-		}
-		return nil, fmt.Errorf("cannot look up %s: %w", kind, err)
+		return nil, err
 	}
-	l := &unstructured.UnstructuredList{}
-	l.SetGroupVersionKind(m.GroupVersionKind.GroupVersion().WithKind(kind + "List"))
-	if err := c.Client.List(ctx, l); err != nil {
-		if meta.IsNoMatchError(err) {
-			c.noteKind(kind, false)
-			return nil, nil
-		}
-		return nil, fmt.Errorf("cannot list %s: %w", kind, err)
-	}
-	c.noteKind(kind, true)
-	return l.Items, nil
+	c.noteKind(kind, served)
+	return items, nil // a kind that is not served declares nothing
 }
 
 func objectOf(kind string, u *unstructured.Unstructured) Object {
@@ -300,18 +279,6 @@ func (c *Cluster) mine(u *unstructured.Unstructured) bool {
 
 func (c *Cluster) mineGM(g *groupmembershipv1alpha1.GroupMembership) bool {
 	return c.Realm == "" || g.Spec.IdentityProvider.Realm == c.Realm
-}
-
-// gmGroupIs: the GroupMembership is for the group. A path is compared whole; a legacy bare name resolved to a
-// path (status.groupPath) by that path; one not resolved yet is for every group with that last part, the safe side.
-func gmGroupIs(g *groupmembershipv1alpha1.GroupMembership, name string) bool {
-	switch {
-	case strings.HasPrefix(g.Spec.Group, "/"):
-		return g.Spec.Group == name
-	case g.Status.GroupPath != "":
-		return g.Status.GroupPath == name
-	}
-	return name[strings.LastIndexByte(name, '/')+1:] == g.Spec.Group
 }
 
 func (d *Declared) addGM(g *groupmembershipv1alpha1.GroupMembership) {
@@ -393,7 +360,7 @@ func (c *Cluster) Memberships(ctx context.Context, group, username string) ([]Me
 	var out []MembershipObject
 	for i := range gms.Items {
 		g := &gms.Items[i]
-		if c.mineGM(g) && gmGroupIs(g, group) && declaresName(g, username) && !helmOwned(g) {
+		if c.mineGM(g) && declared.GroupIs(g, group) && declared.NamesPerson(g, username) && !helmOwned(g) {
 			out = append(out, MembershipObject{Namespace: g.Namespace, Name: g.Name, UID: g.UID})
 		}
 	}

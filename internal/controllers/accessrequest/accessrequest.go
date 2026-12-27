@@ -28,6 +28,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 
+	"github.com/krateo-platformops/identity-lifecycle/internal/actionable"
 	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
 	"github.com/krateo-platformops/provider-runtime/pkg/logging"
 	"github.com/krateo-platformops/provider-runtime/pkg/meta"
@@ -44,9 +45,11 @@ import (
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/mail"
+	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/finalizer"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
 	"github.com/krateo-platformops/identity-lifecycle/internal/naming"
 	"github.com/krateo-platformops/identity-lifecycle/internal/provisioning"
+	"github.com/krateo-platformops/plumbing/kubeutil/errortext"
 	plumbingevent "github.com/krateo-platformops/plumbing/kubeutil/event"
 	"github.com/krateo-platformops/plumbing/kubeutil/eventrecorder"
 	"go.opentelemetry.io/otel"
@@ -113,6 +116,7 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 	r := reconciler.NewReconciler(mgr,
 		resource.ManagedKind(accessrequestv1alpha1.AccessRequestGroupVersionKind),
 		reconciler.WithExternalConnecter(c),
+		finalizer.Option(mgr.GetClient()),
 		reconciler.WithPollInterval(o.Controller.PollInterval),
 		reconciler.WithPollIntervalHook(c.pollHook(time.Now)),
 		reconciler.WithLogger(log),
@@ -137,7 +141,8 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 	// The confirmation of submissions, the step before a request exists.
 	cf := o.AccessRequest.Confirmation
 	settings := ConfirmationSettings{LinkBaseURL: cf.LinkBaseURL, TTL: cf.TTL, MaxNameChecks: cf.MaxNameChecks, MaxFinalSubmits: cf.MaxFinalSubmits, ResultTTL: cf.ResultTTL, MaxResends: cf.MaxResends, ResendDisabled: cf.ResendDisabled, ResendInterval: cf.ResendInterval,
-		PortalURL: cf.RepeatNoticeSignInURL, DisableRepeatNotice: cf.RepeatNoticeDisabled, RepeatNoticeWindow: cf.RepeatNoticeWindow}
+		PortalURL: cf.RepeatNoticeSignInURL, DisableRepeatNotice: cf.RepeatNoticeDisabled, RepeatNoticeWindow: cf.RepeatNoticeWindow,
+		RefusedNames: o.AccessRequest.RefusedNames}
 	subs := NewSubmissionReconciler(mgr.GetClient(), mgr.GetAPIReader(), mail.New(cf.Mail), settings,
 		log.WithValues("controller", name+"-submissions"), plumbingevent.NewAPIRecorder(recorder), o.Audit)
 	if err := SetupSubmissions(mgr, subs, name+"-submissions"); err != nil {
@@ -338,7 +343,7 @@ func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconcile
 	}
 	gw, err := c.gateway()
 	if err != nil {
-		return nil, err
+		return nil, actionable.Ready(mg, err)
 	}
 	return &external{
 		kube:            c.kube,
@@ -382,7 +387,8 @@ func (c *connector) keycloakOpts() (idp.KeycloakOpts, error) {
 	secret := strings.TrimSpace(string(raw))
 	if err != nil || secret == "" {
 		// Name the file, never the value.
-		return idp.KeycloakOpts{}, fmt.Errorf("the identity provider client secret file %s is unreadable or empty", c.opts.KeycloakSecretFile)
+		return idp.KeycloakOpts{}, actionable.With(errortext.New("the identity provider client secret file is unreadable or empty"),
+			fmt.Sprintf("the identity provider client secret file %s is unreadable or empty", c.opts.KeycloakSecretFile))
 	}
 	return idp.KeycloakOpts{
 		BaseURL:      c.opts.KeycloakBaseURL,
@@ -496,6 +502,11 @@ func (e *external) span(ctx context.Context, name string) (context.Context, func
 // deletion it reports no external resource, so the finalizer comes off
 // without any call: deleting a request never deletes the Keycloak user.
 func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler.ExternalObservation, error) {
+	obs, err := e.observe(ctx, mg)
+	return obs, actionable.Ready(mg, err)
+}
+
+func (e *external) observe(ctx context.Context, mg resource.Managed) (reconciler.ExternalObservation, error) {
 	cr, ok := mg.(*accessrequestv1alpha1.AccessRequest)
 	if !ok {
 		return reconciler.ExternalObservation{}, errNotAccessRequest
@@ -661,7 +672,22 @@ func (e *external) observeApproved(ctx context.Context, cr *accessrequestv1alpha
 	if st.KeycloakUserID == "" {
 		// The username rules again, before anything is created: authn
 		// checks no shape, so these rules are the only gate on one.
-		if err := naming.CheckUsername(cr.Spec.Username); err != nil {
+		err := naming.CheckUsername(cr.Spec.Username)
+		if err == nil && (st.Replacement == nil || !st.Replacement.Removed) {
+			// The installation's lists are for names nobody holds: the account a replacement
+			// makes again, or a user this request made and whose id was not stored, keeps
+			// its name.
+			if listed := e.opts.RefusedNames.CheckUsername(cr.Spec.Username); listed != nil {
+				own, oerr := e.ownUser(ctx, cr)
+				if oerr != nil {
+					return commonv1.Condition{}, errortext.With(oerr, "cannot check the username's availability")
+				}
+				if own == nil {
+					err = listed
+				}
+			}
+		}
+		if err != nil {
 			why := fmt.Sprintf("username %q is refused: %v", cr.Spec.Username, err)
 			if st.Phase != accessrequestv1alpha1.PhaseConflict {
 				e.rec.Event(cr, plumbingevent.Warning(reasonUsernameTaken, actionCreateUser, errors.New(why)))
@@ -673,10 +699,10 @@ func (e *external) observeApproved(ctx context.Context, cr *accessrequestv1alpha
 		if _, isNameCheck := authn.AsError(err); isNameCheck {
 			// Fail closed, visibly: Ready names the class, NameCheck the
 			// cause; the runtime retries with backoff.
-			return nameCheckReady(err), reconciler.ReadyAssessed(fmt.Errorf("the username check failed: %w", err))
+			return nameCheckReady(err), reconciler.ReadyAssessed(errortext.With(err, "the username check failed"))
 		}
 		if err != nil {
-			return commonv1.Condition{}, fmt.Errorf("cannot check the username's availability: %w", err)
+			return commonv1.Condition{}, errortext.With(err, "cannot check the username's availability")
 		}
 		if why != "" {
 			if st.Phase != accessrequestv1alpha1.PhaseConflict {
@@ -770,6 +796,10 @@ func (e *external) Create(ctx context.Context, mg resource.Managed) error { retu
 // before it; the CRM copy runs after the Keycloak steps and never fails
 // the reconcile.
 func (e *external) Update(ctx context.Context, mg resource.Managed) error {
+	return actionable.Say(mg, e.update(ctx, mg))
+}
+
+func (e *external) update(ctx context.Context, mg resource.Managed) error {
 	cr, ok := mg.(*accessrequestv1alpha1.AccessRequest)
 	if !ok {
 		return errNotAccessRequest
@@ -819,7 +849,8 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 			st.KeycloakUserID = p.adopt
 			st.Phase = accessrequestv1alpha1.PhaseUserCreated
 		}); err != nil {
-			return fmt.Errorf("cannot persist the adopted identity-provider user %s: %w", p.adopt, err)
+			e.log.Info("Cannot persist the adopted identity-provider user", "userId", p.adopt)
+			return errortext.With(err, "cannot persist the adopted identity-provider user")
 		}
 		e.log.Info("Adopted the identity-provider user this request created", "userId", p.adopt)
 		e.rec.Event(cr, plumbingevent.Normal(reasonUserAdopted, actionCreateUser,
@@ -897,7 +928,7 @@ func (e *external) Delete(ctx context.Context, mg resource.Managed) error {
 	if (e.crm == nil || e.ret == nil) && cr.Status.CRM != nil && cr.Status.CRM.RecreatePhase != "" {
 		// The CRM was switched off in the middle of the sequence that erases a contact and makes it again: the person is missing from the CRM
 		// until it is switched on again, and the request holds the only link to the contact.
-		return errors.New("the contact of this request is being erased and made again and the CRM copy is switched off: the request is kept until it is switched on again")
+		return errortext.New("the contact of this request is being erased and made again and the CRM copy is switched off: the request is kept until it is switched on again")
 	}
 	if !e.crmCleanupDue(cr) {
 		return nil
@@ -938,7 +969,7 @@ func (e *external) createUser(ctx context.Context, cr *accessrequestv1alpha1.Acc
 		return false, nil
 	}
 	if err != nil {
-		return false, fmt.Errorf("cannot create the identity-provider user: %w", err)
+		return false, errortext.With(err, "cannot create the identity-provider user")
 	}
 	// The id is persisted before anything else is sent: every later step
 	// addresses this user, and a retry never creates a second one.
@@ -946,7 +977,8 @@ func (e *external) createUser(ctx context.Context, cr *accessrequestv1alpha1.Acc
 		st.KeycloakUserID = id
 		st.Phase = accessrequestv1alpha1.PhaseUserCreated
 	}); err != nil {
-		return false, fmt.Errorf("created identity-provider user %s, but cannot persist its id: %w", id, err)
+		e.log.Info("Created the identity-provider user, but cannot persist its id", "userId", id)
+		return false, errortext.With(err, "created the identity-provider user, but cannot persist its id")
 	}
 	e.log.Info("Created identity-provider user", "userId", id)
 	e.rec.Event(cr, plumbingevent.Normal(reasonUserCreated, actionCreateUser,
@@ -1018,7 +1050,7 @@ func (e *external) sendEmail(ctx context.Context, cr *accessrequestv1alpha1.Acce
 			return fmt.Errorf("cannot persist what became of the set-password email: %w", perr)
 		}
 		e.rec.Event(cr, plumbingevent.Warning(reasonEmailFailed, actionSendEmail, errors.New(msg)))
-		return fmt.Errorf("cannot send the set-password email: %w", err)
+		return errortext.With(err, "cannot send the set-password email")
 	}
 	// A resend asked before this email is answered by it.
 	resend := cr.GetAnnotations()[accessrequestv1alpha1.AnnotationResend]
@@ -1031,7 +1063,7 @@ func (e *external) sendEmail(ctx context.Context, cr *accessrequestv1alpha1.Acce
 			st.LastResend = resend
 		}
 	}); err != nil {
-		return fmt.Errorf("sent the set-password email, but cannot persist it: %w", err)
+		return errortext.With(err, "sent the set-password email, but cannot persist it")
 	}
 	cr.SetConditions(commonv1.Available().WithMessage("set-password email queued by the identity provider; awaiting the first sign-in"))
 	e.rec.Event(cr, plumbingevent.Normal(reasonEmailQueued, actionSendEmail, "the identity provider accepted the set-password email"))
@@ -1059,7 +1091,7 @@ func (e *external) persist(ctx context.Context, cr *accessrequestv1alpha1.Access
 	was.Status = *base.DeepCopy()
 	changes, err := client.MergeFrom(was).Data(cr)
 	if err != nil {
-		return fmt.Errorf("cannot work out what this pass changed in the status: %w", err)
+		return errortext.With(err, "cannot work out what this pass changed in the status")
 	}
 	uid := cr.UID // from before the first write: a refused one may leave cr changed
 	err = e.kube.Status().Update(ctx, cr)

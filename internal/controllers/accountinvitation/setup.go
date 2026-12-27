@@ -133,6 +133,7 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 func settingsOf(ar *option.AccessRequestOptions, ai *option.AccountInvitationOptions, poll time.Duration) Settings {
 	return Settings{
 		Rules:         GroupRules{Allowed: ai.AllowedGroups, Protected: ai.ProtectedGroups},
+		RefusedNames:  ar.RefusedNames,
 		Realm:         ar.KeycloakRealm,
 		Issuer:        ar.KeycloakIssuer,
 		NamesReserved: ar.Authn.UsernameReserve,

@@ -80,6 +80,10 @@ type personJSON struct {
 	DisplayName  string `json:"displayName"`
 	AtNextSignIn string `json:"atNextSignIn"`
 	Removable    bool   `json:"removable"`
+	// Disabled is written only when true, and only with Settings.RefuseDisabled.
+	Disabled bool `json:"disabled,omitempty"`
+	// AlreadyMember is written only by the answer to adding somebody who is in the group: nothing was done.
+	AlreadyMember bool `json:"alreadyMember,omitempty"`
 }
 
 // What a person's membership does at their next sign-in.
@@ -331,7 +335,8 @@ func (s *Service) people(w http.ResponseWriter, c *call) *Refusal {
 	items := make([]personJSON, len(ps))
 	for i, p := range ps {
 		items[i] = personJSON{ID: p.ID, Username: p.Username, DisplayName: p.DisplayName, AtNextSignIn: at[p.ID],
-			Removable: !s.Protected.Covers(g.Name) && !wd.declared.HasMembership(g.Name, p.Username)}
+			Removable: !s.Protected.Covers(g.Name) && !wd.declared.HasMembership(g.Name, p.Username),
+			Disabled:  s.Settings.RefuseDisabled && p.Disabled}
 	}
 	total, more := s.count(c.ctx, g.ID, CountCap)
 	body := map[string]any{"items": items, "next": next, "peopleMore": more}
@@ -620,6 +625,8 @@ func (s *Service) allPeople(ctx context.Context, id string) ([]Person, bool, err
 func (s *Service) addPerson(c *call) (*plan, *Refusal) {
 	var in struct {
 		Username string `json:"username"`
+		// PersonID, when given, is the account the caller means: another one behind the username is refused.
+		PersonID string `json:"personId"`
 	}
 	if ref := decodeBody(c, &in); ref != nil {
 		return nil, ref
@@ -652,16 +659,37 @@ func (s *Service) addPerson(c *call) (*plan, *Refusal) {
 		}
 		return nil, s.unavailable(err, "the person")
 	}
-	return &plan{group: g.Name, person: p.Username, personID: p.ID, exec: func(ctx context.Context) (int, any, error) {
-		if err := s.Provider.AddPerson(ctx, g.ID, p.ID); err != nil {
-			return 0, nil, err
-		}
+	if in.PersonID != "" && in.PersonID != p.ID {
+		x := refuse(CodePersonChanged, "%s signs in to another account now than the one asked for; nothing was changed", p.Username)
+		x.Name, x.person, x.personID = g.Name, p.Username, p.ID
+		return nil, x
+	}
+	if s.Settings.RefuseDisabled && p.Disabled {
+		x := refuse(CodePersonDisabled, "%s is disabled, so they cannot be added to a group", p.Username)
+		x.Name, x.person, x.personID = g.Name, p.Username, p.ID
+		x.Causes = []Cause{{Reason: "PersonDisabled", Field: "username", Message: x.Sentence}}
+		return nil, x
+	}
+	// Read before anything is recorded: adding somebody who is in the group is no change, so nothing is written or recorded.
+	member, err := s.Provider.MemberOf(c.ctx, p.ID, g.ID)
+	if err != nil {
+		return nil, s.unavailable(err, "the groups of the person")
+	}
+	answer := func(ctx context.Context) personJSON {
 		at := atStays
 		if m, err := s.atNextSignIn(ctx, g.Name, []string{p.ID}); err == nil {
 			at = m[p.ID]
 		}
-		return http.StatusOK, personJSON{ID: p.ID, Username: p.Username, DisplayName: p.DisplayName, AtNextSignIn: at,
-			Removable: !wd.declared.HasMembership(g.Name, p.Username)}, nil
+		return personJSON{ID: p.ID, Username: p.Username, DisplayName: p.DisplayName, AtNextSignIn: at,
+			Removable: !wd.declared.HasMembership(g.Name, p.Username), AlreadyMember: member}
+	}
+	return &plan{group: g.Name, person: p.Username, personID: p.ID, unchanged: member, exec: func(ctx context.Context) (int, any, error) {
+		if !member {
+			if err := s.Provider.AddPerson(ctx, g.ID, p.ID); err != nil {
+				return 0, nil, err
+			}
+		}
+		return http.StatusOK, answer(ctx), nil
 	}}, nil
 }
 

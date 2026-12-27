@@ -86,19 +86,30 @@ held() { adm GET "/users/$(uid_of "$1")/groups" | jq -c '[.[].path|select(starts
 # ---- tokens, from the real authn --------------------------------------------------------------------------------
 SESSION="" STEPUP="" EXCH=""
 STRAT=$(strategy "$OIDC"); REDIRECT_URI=$(jq -r .redirectURL <<<"$STRAT")
+# A sign-in, a step-up or an exchange that fails is a FAIL line of its own and leaves TOK empty; the callers take TOK as it
+# is, so a token of an earlier call is never left in use.
 signin() { # signin USER -> TOK (a session token)
-  TEST_USER=$1; local jar=$W/jar-$1-$RANDOM
-  authorize "$jar" "$(login_url "$OIDC")" || { TOK=""; return 1; }
-  login "$OIDC" "$CODE" "$W/login.json" >/dev/null; TOK=$(jq -r '.accessToken // empty' "$W/login.json"); LASTJAR=$jar
+  TEST_USER=$1; local jar=$W/jar-$1-$RANDOM code
+  TOK=""; rm -f "$W/login.json"
+  authorize "$jar" "$(login_url "$OIDC")" || { fail "sign-in of $1: no code from Keycloak"; return 1; }
+  code=$(login "$OIDC" "$CODE" "$W/login.json"); LASTJAR=$jar
+  [ "$code" = 200 ] && TOK=$(jq -r '.accessToken // empty' "$W/login.json")
+  [ -n "$TOK" ] || { fail "sign-in of $1: no session token (authn answered $code)"; return 1; }
 }
 stepup_token() { # stepup_token USER -> TOK (a step-up token: krateo:loa:2, a fresh auth_time)
+  local code
   signin "$1" || return 1
-  authorize "$LASTJAR" "$(stepup_url "$OIDC")" || { TOK=""; return 1; }
-  stepup "$OIDC" "$CODE" "$W/stepup.json" >/dev/null; TOK=$(jq -r '.accessToken // empty' "$W/stepup.json")
+  TOK=""; rm -f "$W/stepup.json"
+  authorize "$LASTJAR" "$(stepup_url "$OIDC")" || { fail "step-up of $1: no code from Keycloak"; return 1; }
+  code=$(stepup "$OIDC" "$CODE" "$W/stepup.json")
+  [ "$code" = 200 ] && TOK=$(jq -r '.accessToken // empty' "$W/stepup.json")
+  [ -n "$TOK" ] || { fail "step-up of $1: no step-up token (authn answered $code)"; return 1; }
 }
-exchange() { # exchange STEPUP-TOKEN AUDIENCE -> TOK, XCODE
+exchange() { # exchange STEPUP-TOKEN AUDIENCE -> TOK, XCODE. MAY_REFUSE=1: a refusal is what the caller looks at.
+  TOK=""; rm -f "$W/exch.json"
   XCODE=$(curl -sS -o "$W/exch.json" -w '%{http_code}' -X POST -H "Authorization: Bearer $1" -d "audience=$2" "$AUTHN_URL/exchange")
-  TOK=$(jq -r '.access_token // empty' "$W/exch.json")
+  [ "$XCODE" = 200 ] && TOK=$(jq -r '.access_token // empty' "$W/exch.json")
+  [ -n "$TOK" ] || [ -n "${MAY_REFUSE:-}" ] || { fail "/exchange for $2: no token (authn answered $XCODE)"; return 1; }
 }
 
 # ---- calls to the service ---------------------------------------------------------------------------------------
@@ -396,10 +407,10 @@ curl -sf -o /dev/null http://127.0.0.1:18091/healthz && pass "the service answer
 
 # ===================================================================================================================
 step "tokens from the real authn: a session token, a step-up token, and POST /exchange for krateo-groups"
-signin alice && SESSION=$TOK
+signin alice; SESSION=$TOK
 [ -n "$SESSION" ] && pass "alice: session token" || { fail "alice cannot sign in"; exit 1; }
 [ "$(jwt "$SESSION" | jq -r '(.aud // "none")|tostring')" = none ] && pass "the session token has no aud" || fail "the session token has an aud"
-stepup_token alice && STEPUP=$TOK
+stepup_token alice; STEPUP=$TOK
 STEPUP_AT=$(date +%s)
 [ -n "$STEPUP" ] && jwt "$STEPUP" | jq -e '.groups|index("krateo:loa:2")' >/dev/null && pass "alice: step-up token (krateo:loa:2)" || { fail "no step-up token"; exit 1; }
 exchange "$STEPUP" "$AUD"; EXCH=$TOK
@@ -407,9 +418,9 @@ exchange "$STEPUP" "$AUD"; EXCH=$TOK
 eq "$(jwt "$EXCH" | jq -c '.aud')" "[\"$AUD\"]" "the exchanged token has aud [$AUD]"
 exchange "$STEPUP" krateo-other; OTHER=$TOK
 eq "$XCODE" 200 "/exchange for krateo-other (another audience) answers 200"
-exchange "$STEPUP" not-listed >/dev/null; [ "$XCODE" != 200 ] && pass "/exchange refuses an audience that is not listed ($XCODE)" || fail "/exchange served an unlisted audience"
-signin erin && ERIN=$TOK
-stepup_token erin && ERIN_STEPUP=$TOK
+MAY_REFUSE=1 exchange "$STEPUP" not-listed >/dev/null; [ "$XCODE" != 200 ] && pass "/exchange refuses an audience that is not listed ($XCODE)" || fail "/exchange served an unlisted audience"
+signin erin; ERIN=$TOK
+stepup_token erin; ERIN_STEPUP=$TOK
 exchange "$ERIN_STEPUP" "$AUD"; ERIN_EXCH=$TOK
 ARMED=0
 
@@ -492,11 +503,13 @@ G PATCH "/nope" "$EXCH" "$ORIGIN" '{"description":"d"}'; want "describe: unknown
 step "people"
 G POST "/$TA/people" "$EXCH" "$ORIGIN" '{"username":"frank"}'; eq "$H" 200 "add frank to /e2e/team-a"
 eq "$(J '.username')" frank "add: the person"; eq "$(J '.atNextSignIn')" stays "add: stays at the next sign-in"
-G POST "/$TA/people" "$EXCH" "$ORIGIN" '{"username":"frank"}'; eq "$H" 200 "add: again is 200"
+G POST "/$TA/people" "$EXCH" "$ORIGIN" '{"username":"frank"}'; eq "$H" 200 "add: again is 200"; eq "$(J '.alreadyMember')" true "add: again says the person is a member"
 eq "$(held frank)" '["/e2e/team-a","/tenants"]' "Keycloak: frank is in /e2e/team-a once"
 G POST "/$TA/people" "$EXCH" "$ORIGIN" '{"username":"nobody-here"}'; want "add: unknown username" 404 person_not_found
 G POST "/$ADMINS/people" "$EXCH" "$ORIGIN" '{"username":"frank"}'; want "add: to a protected group" 403 protected_group
 G GET "/$TA/people" "$SESSION"; FRANKID=$(J '.items[0].id'); eq "$(J '.items[0].removable')" true "people: removable"
+G POST "/$TA/people" "$EXCH" "$ORIGIN" "{\"username\":\"frank\",\"personId\":\"$FRANKID\"}"; eq "$H" 200 "add with personId: the same account"; eq "$(J '.alreadyMember')" true "add with personId: already a member"
+G POST "/$TA/people" "$EXCH" "$ORIGIN" '{"username":"frank","personId":"another-account"}'; want "add with personId: another account" 409 person_changed
 G POST "/$E2EID/people" "$EXCH" "$ORIGIN" '{"username":"dave"}'; eq "$(J '.atNextSignIn')" ruleDecides "add dave to /e2e: a deciding rule (FORCE, dave is linked to corp) says ruleDecides"
 G GET "/$E2EID/people" "$SESSION"; eq "$(J '.items[]|select(.username=="dave")|.atNextSignIn')" ruleDecides "people: ruleDecides, from one idpAlias listing"
 G GET "/$TENANTS/people" "$SESSION"; TF=$(J '.items[]|select(.username=="frank")|.id'); eq "$(J '.items[]|select(.username=="frank")|.removable')" false "people: a declared membership is not removable"
@@ -698,7 +711,7 @@ brokered_signin() {
   echo "  the last page: inputs [$(grep -oE '<input[^>]*name="[^"]*"' "$W/b.html" | grep -oE 'name="[^"]*"' | tr '\n' ' ')] messages [$(grep -oE '(kc-feedback-text|pf-m-error|alert|instruction|error)[^>]*>[^<]{3,}' "$W/b.html" | head -4 | tr '\n' '|')] headers [$(head -4 "$W/h.txt" | tr -d '\r' | tr '\n' '|')]"; return 1
 }
 # tokens of this step (the earlier ones may be old by now)
-signin alice && SESSION=$TOK; stepup_token alice && STEPUP=$TOK; STEPUP_AT=$(date +%s); exchange "$STEPUP" "$AUD"; EXCH=$TOK
+signin alice; SESSION=$TOK; stepup_token alice; STEPUP=$TOK; STEPUP_AT=$(date +%s); exchange "$STEPUP" "$AUD"; EXCH=$TOK
 [ "$XCODE" = 200 ] && pass "fresh tokens for the brokered step" || fail "no fresh exchange token ($XCODE)"
 brokered_signin outsider && pass "outsider signs in through the upstream provider (first broker login)" || fail "outsider cannot sign in through the upstream provider"
 brokered_signin brokered && pass "brokered signs in through the upstream provider" || fail "brokered cannot sign in through the upstream provider"
@@ -778,7 +791,7 @@ eq "$(adm GET "/users/$(uid_of frank)/groups" | jq -c '[.[].path]|index("/krateo
 
 # a sign-in that sends bare group names (the harness's own client): the service refuses to change anything
 OIDC=$OIDC_BARE
-signin alice && BARE_SESSION=$TOK; stepup_token alice && BARE_STEPUP=$TOK; exchange "$BARE_STEPUP" "$AUD"; BARE_EXCH=$TOK
+signin alice; BARE_SESSION=$TOK; stepup_token alice; BARE_STEPUP=$TOK; exchange "$BARE_STEPUP" "$AUD"; BARE_EXCH=$TOK
 OIDC=groups-fp
 [ "$XCODE" = 200 ] && pass "a token whose groups are bare names (authn's own config)" || fail "no bare-name exchange token ($XCODE)"
 eq "$(jwt "$BARE_EXCH" | jq -c '[.groups[]|select(startswith("krateo:")|not)]')" '["devs"]' "the bare token carries bare names"
@@ -824,7 +837,7 @@ echo "records by action: $(jq -c 'group_by(.a["krateo.action"])|map({(.[0].a["kr
 
 step "a stale second factor: a step-up token older than 5 minutes, accepted by authn for 15, refused here"
 SINCE=$(( $(date +%s) - STEPUP_AT )); [ -z "${E2E_SKIP_STALE_WAIT:-}" ] && [ "$SINCE" -lt 330 ] && { echo "waiting $((330 - SINCE))s"; sleep $((330 - SINCE)); }
-exchange "$STEPUP" "$AUD"; OLDEX=$TOK
+MAY_REFUSE=1 exchange "$STEPUP" "$AUD"; OLDEX=$TOK
 if [ "$XCODE" = 200 ]; then
   G POST "" "$OLDEX" "$ORIGIN" '{"name":"too-late"}'
   [ "$H" = 403 ] && jq -e '.message|startswith("krateo:step-up-required acr=gold capability=identity.groups.change;")' "$W/g.json" >/dev/null \
@@ -832,8 +845,8 @@ if [ "$XCODE" = 200 ]; then
 else info "authn refused the exchange of a $SINCE s old step-up token ($XCODE): its stepUpMaxAge for $AUD is below the service's 5 minutes, so the service's own check cannot be reached from here (unit-tested)"; fi
 
 step "tokens again (the earlier ones are older than their lifetime now)"
-signin alice && SESSION=$TOK
-stepup_token alice && STEPUP=$TOK
+signin alice; SESSION=$TOK
+stepup_token alice; STEPUP=$TOK
 exchange "$STEPUP" "$AUD"; EXCH=$TOK
 [ "$XCODE" = 200 ] && pass "fresh tokens" || fail "no fresh exchange token ($XCODE)"
 
@@ -869,7 +882,7 @@ eq "$(bulk "$W/bulk-members.tsv")" 0 "10,000 and 10,001 people put into the two 
 info "Keycloak: users matching bulk: $(adm GET '/users/count?search=bulk'); members of big-10000 in one request: $(adm GET "/groups/$B0/members?max=20000&briefRepresentation=true" | jq 'length'); distinct: $(adm GET "/groups/$B0/members?max=20000&briefRepresentation=true" | jq '[.[].id]|unique|length')"
 PAGED=$(for f in 0 1000 2000 3000 4000 5000 6000 7000 8000 9000 10000 11000; do adm GET "/groups/$B0/members?first=$f&max=1000&briefRepresentation=true" | jq -r '.[].id'; done)
 info "Keycloak: members of big-10000 paged by 1000: $(wc -l <<<"$PAGED" | tr -d ' ') ids, $(sort -u <<<"$PAGED" | wc -l | tr -d ' ') distinct"
-signin alice && SESSION=$TOK; stepup_token alice && STEPUP=$TOK; exchange "$STEPUP" "$AUD"; EXCH=$TOK
+signin alice; SESSION=$TOK; stepup_token alice; STEPUP=$TOK; exchange "$STEPUP" "$AUD"; EXCH=$TOK
 G GET "/$B0" "$SESSION"; eq "$(J '.people')" 10000 "detail: big-10000 has 10000 people"
 G DELETE "/$B1?people=10000" "$EXCH" "$ORIGIN"; want "delete: 10,001 people are refused" 409 too_many_people
 exnote "a group with more than 10,000 people: delete refused (too_many_people)"
@@ -879,7 +892,7 @@ G DELETE "/$B0?people=10000" "$EXCH" "$ORIGIN"; eq "$H" 204 "delete: exactly 10,
 exnote "the deletion of a group with exactly 10,000 people"
 info "the deletion of 10,000 people took $(( $(date +%s) - T0 )) s"
 adm GET "/groups/$B0" >/dev/null; eq "$ADM_CODE" 404 "Keycloak: the group is gone"
-signin alice && SESSION=$TOK; stepup_token alice && STEPUP=$TOK; exchange "$STEPUP" "$AUD"; EXCH=$TOK
+signin alice; SESSION=$TOK; stepup_token alice; STEPUP=$TOK; exchange "$STEPUP" "$AUD"; EXCH=$TOK
 
 step "a proxy in front of Keycloak that swallows one answer: a change that went through and was never confirmed"
 kubectl -n "$NS" apply -f - >/dev/null <<YAML
@@ -1026,6 +1039,77 @@ kubectl -n "$NS" rollout status deploy/identity-lifecycle-groups --timeout=180s 
 kill "${PIDS[@]: -1}" 2>/dev/null; sleep 1
 kubectl -n "$NS" port-forward svc/identity-lifecycle-groups 18091:80 > "$W/pf-groups4.log" 2>&1 & PIDS+=($!)
 for _ in $(seq 1 30); do curl -sf -o /dev/null http://127.0.0.1:18091/healthz && break; sleep 1; done
+
+step "a disabled person, with userLifecycle.providerGroups off and then on"
+# regroups: the pod of the current values serves: the rollout done, the pod before it gone, a new port-forward.
+regroups() {
+  kubectl -n "$NS" rollout status deploy/identity-lifecycle-groups --timeout=180s >/dev/null
+  local sel; sel=$(kubectl -n "$NS" get deploy identity-lifecycle-groups -o json | jq -r '.spec.selector.matchLabels|to_entries|map("\(.key)=\(.value)")|join(",")')
+  for _ in $(seq 1 90); do [ "$(kubectl -n "$NS" get pods -l "$sel" -o name | wc -l | tr -d ' ')" = 1 ] && break; sleep 2; done
+  kill "${PIDS[@]: -1}" 2>/dev/null; sleep 1
+  kubectl -n "$NS" port-forward svc/identity-lifecycle-groups 18091:80 > "$W/pf-groups-disabled.log" 2>&1 & PIDS+=($!)
+  for _ in $(seq 1 30); do curl -sf -o /dev/null http://127.0.0.1:18091/healthz && break; sleep 1; done
+}
+in_group() { adm GET "/users/$1/groups" | jq -r --arg p "$2" '[.[].path]|index($p) != null'; } # as Keycloak says it
+GINA=$(mkuser gina); HUGO=$(mkuser hugo)
+adm PUT "/users/$GINA" "$(adm GET "/users/$GINA" | jq -c '.enabled=false')" >/dev/null
+eq "$(adm GET "/users/$GINA" | jq -r .enabled)" false "fixture: gina is disabled at Keycloak"
+DG1=$(mkgroup disabled-one); DG2=$(mkgroup disabled-two)
+signin alice; SESSION=$TOK; stepup_token alice; STEPUP=$TOK; exchange "$STEPUP" "$AUD"; EXCH=$TOK
+G POST "/$DG1/people" "$EXCH" "$ORIGIN" '{"username":"gina"}'; eq "$H" 200 "control, switch off: a disabled person can be added to a group"
+eq "$(in_group "$GINA" /disabled-one)" true "control, switch off: Keycloak has them in the group"
+G POST "/$DG1/people" "$EXCH" "$ORIGIN" '{"username":"hugo"}'; eq "$H" 200 "an enabled person in the same group"
+G GET "/$DG1/people" "$SESSION"
+eq "$(J '.items[]|select(.username=="gina")|has("disabled")')" false "control, switch off: the list does not say disabled"
+# A GroupMembership left by an earlier step goes first: the GroupMembership controller, which the switch needs, then has nothing to act on.
+kubectl -n tenant-a delete groupmembership owner-one-member >/dev/null
+eq "$(kubectl get groupmembership -A -o name | wc -l | tr -d ' ')" 0 "no GroupMembership is left"
+cat > "$W/providergroups.yaml" <<YAML
+groupMemberships:
+  enabled: true
+  kog:
+    configurationRef:
+      name: keycloak-admin
+      namespace: $NS
+userLifecycle:
+  providerGroups:
+    enabled: true
+YAML
+savelog
+helm upgrade il "$W/chart" -n "$NS" -f "$W/values.yaml" -f "$W/proxy.yaml" -f "$W/netpol.yaml" -f "$W/providergroups.yaml" --wait --timeout 5m > "$W/il6.log" 2>&1 && pass "upgrade with userLifecycle.providerGroups" || fail "upgrade: $(tail -3 "$W/il6.log")"
+regroups
+signin alice; SESSION=$TOK; stepup_token alice; STEPUP=$TOK; exchange "$STEPUP" "$AUD"; EXCH=$TOK
+G POST "/$DG2/people" "$EXCH" "$ORIGIN" '{"username":"gina"}'; want "switch on: adding a disabled person is refused" 409 person_disabled
+exnote "the refusal person_disabled"
+eq "$(in_group "$GINA" /disabled-two)" false "switch on: Keycloak does not have them in that group"
+G GET "/$DG1/people" "$SESSION"
+eq "$(J '.items[]|select(.username=="gina")|.disabled')" true "switch on: the list shows the disabled person as disabled"
+eq "$(J '.items[]|select(.username=="hugo")|has("disabled")')" false "switch on: and says nothing of the enabled one"
+exnote "a list of people with a disabled one"
+G DELETE "/$DG1/people/$GINA" "$EXCH" "$ORIGIN"; eq "$H" 204 "switch on: a disabled person can be taken out"
+eq "$(in_group "$GINA" /disabled-one)" false "switch on: Keycloak has them out of the group"
+G POST "/$DG2/people" "$EXCH" "$ORIGIN" '{"username":"hugo"}'; eq "$H" 200 "control, switch on: an enabled person can still be added"
+eq "$(in_group "$HUGO" /disabled-two)" true "control, switch on: Keycloak has them in the group"
+savelog
+helm upgrade il "$W/chart" -n "$NS" -f "$W/values.yaml" -f "$W/proxy.yaml" -f "$W/netpol.yaml" --wait --timeout 5m > "$W/il7.log" 2>&1 && pass "back to the values before" || fail "upgrade back: $(tail -3 "$W/il7.log")"
+regroups
+
+step "a refused read is recorded, at most ten times an hour per person and group"
+# The service counts per replica and in memory: a new pod starts from nothing.
+kubectl -n "$NS" rollout restart deploy/identity-lifecycle-groups >/dev/null; regroups
+signin alice; SESSION=$TOK; signin erin; ERIN=$TOK
+reads() { sleep 6; audit_records | jq -c --arg u "$1" '[.[]|select(.a["krateo.action"]=="group.read" and .a["user.name"]==$u)]'; }
+ER0=$(reads erin | jq length); AL0=$(reads alice | jq length)
+G GET "" "$ERIN"; want "erin reads the list" 403 not_an_administrator
+ER1=$(reads erin)
+eq "$(( $(jq length <<<"$ER1") - ER0 ))" 1 "audit: one group.read record for the refused read"
+eq "$(jq -c '[.[]|[.a["krateo.audit.record_phase"],.a["krateo.audit.outcome"],.a["krateo.audit.denial_reason"],.a["krateo.audit.verb"],(.a["krateo.audit.membership.group"]//"-")]]|unique' <<<"$ER1")" \
+  '[["result","denied","not_administrator","get","-"]]' "audit: it is a result, denied, not_administrator, verb get, no group"
+G GET "" "$SESSION"; eq "$H" 200 "control: alice reads the list"
+eq "$(reads alice | jq length)" "$AL0" "audit: a read that is answered leaves no group.read record"
+for _ in $(seq 2 12); do G GET "" "$ERIN"; done
+eq "$H" 403 "the twelfth read is refused as the first"
+eq "$(( $(reads erin | jq length) - ER0 ))" 10 "audit: twelve refused reads within the hour leave ten records"
 
 step "the identity provider is down: nothing is read as empty"
 kubectl -n "$NS" scale deploy/keycloak --replicas=0 >/dev/null; sleep 8

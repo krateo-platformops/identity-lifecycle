@@ -58,6 +58,8 @@ type Person struct {
 	ID          string
 	Username    string
 	DisplayName string
+	// Disabled: the provider says the account is disabled. False when it does not say.
+	Disabled bool
 }
 
 // A Condition of a Rule: the attribute must carry the value.
@@ -127,6 +129,8 @@ type Provider interface {
 	SetDescription(ctx context.Context, id, description string) error
 	// DeleteGroup deletes a group. The provider deletes everything inside it too: callers check that first.
 	DeleteGroup(ctx context.Context, id string) error
+	// MemberOf reports whether the person is a direct member of the group; ErrPersonNotFound when there is no such person.
+	MemberOf(ctx context.Context, personID, groupID string) (bool, error)
 	// AddPerson puts a person into a group; one already in it is not an error.
 	AddPerson(ctx context.Context, groupID, personID string) error
 	// RemovePerson takes a person out of a group; one not in it is not an error.

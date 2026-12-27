@@ -57,6 +57,18 @@ The messages name the key, never a value the installer typed.
 {{- end }}
 {{- end }}
 
+{{/* The lists of refused names, for the controller and the intake; nothing while both are empty. */}}
+{{- define "identity-lifecycle.usernamesEnv" -}}
+{{- with (.Values.usernames).refusedPrefixes }}
+- name: IDENTITY_LIFECYCLE_USERNAMES_REFUSED_PREFIXES
+  value: {{ join "," . | quote }}
+{{- end }}
+{{- with (.Values.usernames).refusedParts }}
+- name: IDENTITY_LIFECYCLE_USERNAMES_REFUSED_PARTS
+  value: {{ join "," . | quote }}
+{{- end }}
+{{- end }}
+
 {{- define "identity-lifecycle.accessRequestEnv" -}}
 - name: IDENTITY_LIFECYCLE_AR_ENABLED
   value: "true"
@@ -501,6 +513,31 @@ setting that is at its default: the controller treats an unset variable as off, 
   value: {{ $mark.value | quote }}
 - name: IDENTITY_LIFECYCLE_UL_TRIGGER_ANNOTATION
   value: {{ $mark.triggerAnnotation | quote }}
+{{- end }}
+{{- $pg := $ul.providerGroups | default dict }}
+{{- if $pg.enabled }}
+{{- if not .Values.groupMemberships.enabled }}
+{{- fail "userLifecycle.providerGroups.enabled requires groupMemberships.enabled: a membership that an object still declares is left, and the controller has to read those objects" }}
+{{- end }}
+- name: IDENTITY_LIFECYCLE_UL_PROVIDER_GROUPS
+  value: "true"
+- name: IDENTITY_LIFECYCLE_UL_PROVIDER_GROUPS_KOG_GROUP
+  value: {{ .Values.groupMemberships.kog.group | quote }}
+- name: IDENTITY_LIFECYCLE_UL_PROVIDER_GROUPS_KOG_KIND
+  value: {{ .Values.groupMemberships.kog.kind | quote }}
+{{- if $pg.keep }}
+- name: IDENTITY_LIFECYCLE_UL_PROVIDER_GROUPS_KEEP
+  value: {{ toJson $pg.keep | quote }}
+{{- end }}
+{{- end }}
+{{- /* How long the noted groups are kept: it also holds with the step off, for what was noted while it was on. */}}
+{{- $kept := $pg.removedKept | default "720h" }}
+{{- if lt (int (include "identity-lifecycle.durationSeconds" $kept)) 3600 }}
+{{- fail "userLifecycle.providerGroups.removedKept is less than 1h" }}
+{{- end }}
+{{- if or $pg.enabled (ne $kept "720h") }}
+- name: IDENTITY_LIFECYCLE_UL_PROVIDER_GROUPS_REMOVED_KEPT
+  value: {{ $kept | quote }}
 {{- end }}
 {{- if and $ul.search (ne $ul.search "labelled") }}
 - name: IDENTITY_LIFECYCLE_UL_SEARCH

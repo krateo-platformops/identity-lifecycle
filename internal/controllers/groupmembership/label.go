@@ -9,6 +9,7 @@ import (
 
 	groupmembershipv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/groupmembership/v1alpha1"
 	userlifecyclev1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/userlifecycle/v1alpha1"
+	"github.com/krateo-platformops/plumbing/kubeutil/errortext"
 	plumbingevent "github.com/krateo-platformops/plumbing/kubeutil/event"
 	"github.com/krateo-platformops/provider-runtime/pkg/meta"
 )
@@ -77,7 +78,7 @@ func (c *connector) ensureUserLabel(ctx context.Context, cr *groupmembershipv1al
 	base.UID = "" // so that the patch says which UID it is for
 	if err := c.kube.Patch(ctx, cr, client.MergeFrom(base)); err != nil {
 		before.DeepCopyInto(cr) // what was not written is not what the pass goes on with
-		return fmt.Errorf("cannot set the %s label: %w", userlifecyclev1alpha1.UserLabel, err)
+		return errortext.With(err, "cannot set the label that names the person")
 	}
 
 	msg := fmt.Sprintf("set the %s label to %q so that deactivating user %q removes this membership", userlifecyclev1alpha1.UserLabel, want, username)

@@ -3,13 +3,13 @@ package userlifecycle
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/krateo-platformops/audit"
+	"github.com/krateo-platformops/plumbing/kubeutil/errortext"
 	plumbingevent "github.com/krateo-platformops/plumbing/kubeutil/event"
 	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
 	"go.opentelemetry.io/otel"
@@ -182,7 +182,7 @@ func (e *external) accountBlock(ctx context.Context, cr *userlifecyclev1alpha1.U
 	links, err := rd.FederatedProviders(ctx, cr.Status.AccountID)
 	switch {
 	case err != nil:
-		return userlifecyclev1alpha1.ReasonDeletionLinksUnreadable, fmt.Sprintf("the links of the account to outside identity providers cannot be read (%s): the account is not deleted", err)
+		return userlifecyclev1alpha1.ReasonDeletionLinksUnreadable, fmt.Sprintf("the links of the account to outside identity providers cannot be read (%s): the account is not deleted", publicText(err))
 	case len(links) > 0:
 		return userlifecyclev1alpha1.ReasonDeletionLinked, fmt.Sprintf("the account is linked to the outside identity provider(s) %s: deleted, the next sign-in there would make a new, enabled account. It is kept disabled; take the link away at the provider and in the identity provider first, or leave the account disabled", strings.Join(links, ", "))
 	}
@@ -196,14 +196,14 @@ func (e *external) recreation(ctx context.Context, cr *userlifecyclev1alpha1.Use
 	id, username := cr.Status.AccountID, cr.Spec.Username
 	declared, err := e.declaredObjects(ctx, cr)
 	if err != nil {
-		return userlifecyclev1alpha1.ReasonDeletionDeclaredUnreadable, fmt.Sprintf("the declared accounts cannot be read (%s): the account is not deleted", err)
+		return userlifecyclev1alpha1.ReasonDeletionDeclaredUnreadable, fmt.Sprintf("the declared accounts cannot be read (%s): the account is not deleted", publicText(err))
 	}
 	if len(declared) > 0 {
 		return userlifecyclev1alpha1.ReasonDeletionDeclaredUser, fmt.Sprintf("%s declares this account: it would be made again. Delete the declaration, or pause the deletion", listed(declared))
 	}
 	invs := &accountinvitationv1alpha1.AccountInvitationList{}
 	if err := e.apiReader.List(ctx, invs); err != nil {
-		return userlifecyclev1alpha1.ReasonDeletionUnreadable, fmt.Sprintf("the invitations cannot be read (%s): the account is not deleted", err)
+		return userlifecyclev1alpha1.ReasonDeletionUnreadable, fmt.Sprintf("the invitations cannot be read (%s): the account is not deleted", publicText(err))
 	}
 	var found []string
 	for i := range invs.Items {
@@ -230,7 +230,7 @@ func (e *external) recreation(ctx context.Context, cr *userlifecyclev1alpha1.Use
 	}
 	reqs := &accessrequestv1alpha1.AccessRequestList{}
 	if err := e.apiReader.List(ctx, reqs); err != nil {
-		return userlifecyclev1alpha1.ReasonDeletionUnreadable, fmt.Sprintf("the access requests cannot be read (%s): the account is not deleted", err)
+		return userlifecyclev1alpha1.ReasonDeletionUnreadable, fmt.Sprintf("the access requests cannot be read (%s): the account is not deleted", publicText(err))
 	}
 	for i := range reqs.Items {
 		r := &reqs.Items[i]
@@ -247,6 +247,9 @@ func (e *external) recreation(ctx context.Context, cr *userlifecyclev1alpha1.Use
 	return "", ""
 }
 
+// publicText is an error as a status may say it: the code of an answer or the class of a failure, never an address or an id.
+func publicText(err error) string { return errortext.PublicText(err, errortext.Object{}, "") }
+
 func listed(names []string) string {
 	if len(names) <= namesInMessage {
 		return strings.Join(names, ", ")
@@ -260,10 +263,10 @@ func (e *external) declaredObjects(ctx context.Context, cr *userlifecyclev1alpha
 	d := e.ul.AccountDeletion.DeclaredUsers
 	gv, err := schema.ParseGroupVersion(d.APIVersion)
 	if err != nil || d.Resource == "" {
-		return nil, fmt.Errorf("declaredUsers is not group/version and a resource")
+		return nil, errortext.New("declaredUsers is not group/version and a resource")
 	}
 	if e.dyn == nil {
-		return nil, errors.New("no dynamic client")
+		return nil, errortext.New("no dynamic client")
 	}
 	gvr := gv.WithResource(d.Resource)
 	realm := cr.Spec.IdentityProvider.Realm
@@ -317,7 +320,7 @@ func (e *external) deleteAccount(ctx context.Context, cr *userlifecyclev1alpha1.
 	// What is stored is what counts: the date must have been SHOWN (stored) and be due, and the object must still ask for it.
 	stored := &userlifecyclev1alpha1.UserLifecycle{}
 	if err := e.apiReader.Get(ctx, client.ObjectKeyFromObject(cr), stored); err != nil {
-		return fmt.Errorf("cannot read the stored object before deleting the account: %w", err)
+		return errortext.With(err, "cannot read the stored object before deleting the account")
 	}
 	sd := stored.Status.AccountDeletion
 	if stored.UID != cr.UID || stored.Spec.State != userlifecyclev1alpha1.StateDeactivated || stored.Spec.AccountDeletionPaused ||
@@ -351,7 +354,7 @@ func (e *external) deleteAccount(ctx context.Context, cr *userlifecyclev1alpha1.
 			d.Message = "the audit trail did not accept the record that says the account is to be deleted: it is not deleted; tried again at the next pass"
 			return nil
 		}
-		at := metav1.NewTime(now)
+		at := metav1.NewTime(e.clock()) // after the trail accepted it: the confirmation can wait
 		d.IntentRecordedAt = &at
 		d.State, d.Reason = userlifecyclev1alpha1.AccountDeletionDeleting, ""
 		if err := e.storeDeletion(ctx, cr, d); err != nil {
@@ -384,12 +387,13 @@ func (e *external) deleteAccount(ctx context.Context, cr *userlifecyclev1alpha1.
 	if err != nil {
 		d.State, d.Reason, d.Message = userlifecyclev1alpha1.AccountDeletionBlocked, userlifecyclev1alpha1.ReasonDeletionFailed,
 			"the identity provider did not delete the account; it is tried again at the next pass"
-		e.rec.Event(cr, plumbingevent.Warning(reasonAccountDeleteFailed, actionDeleteAccount, fmt.Errorf("cannot delete the account: %w", err)))
-		return fmt.Errorf("cannot delete the account: %w", err)
+		e.rec.Event(cr, plumbingevent.Warning(reasonAccountDeleteFailed, actionDeleteAccount, errortext.With(err, "cannot delete the account")))
+		return errortext.With(err, "cannot delete the account")
 	}
-	at := metav1.NewTime(now)
+	at := metav1.NewTime(e.clock()) // after the identity provider answered
 	d.State, d.Reason, d.DeletedAt = userlifecyclev1alpha1.AccountDeletionDeleted, "", &at
 	d.Message = "the account is deleted"
+	cr.Status.RemovedGroups = nil // never kept longer than the account
 	cr.SetConditions(commonv1.Available().WithMessage("the account is deleted"))
 	e.rec.Event(cr, plumbingevent.Normal(reasonAccountDeleted, actionDeleteAccount, fmt.Sprintf("deleted the account of user %q at the identity provider", cr.Spec.Username)))
 	if w.Status == http.StatusNotFound {
@@ -404,7 +408,7 @@ func (e *external) accountStands(ctx context.Context, id string, d *userlifecycl
 	switch {
 	case err != nil:
 		d.State, d.Reason = userlifecyclev1alpha1.AccountDeletionBlocked, userlifecyclev1alpha1.ReasonDeletionUnreadable
-		d.Message = fmt.Sprintf("the account cannot be read just before it is deleted (%s): it is not deleted", err)
+		d.Message = fmt.Sprintf("the account cannot be read just before it is deleted (%s): it is not deleted", publicText(err))
 		return found, true
 	case found && enabled:
 		d.State, d.Reason = userlifecyclev1alpha1.AccountDeletionBlocked, userlifecyclev1alpha1.ReasonDeletionAccountEnabled
@@ -442,7 +446,7 @@ func (e *external) deletionEvent(cr *userlifecyclev1alpha1.UserLifecycle, phase,
 func (e *external) storeDeletion(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, d *userlifecyclev1alpha1.AccountDeletionStatus) error {
 	rv := cr.GetResourceVersion()
 	if rv == "" {
-		return errors.New("cannot record the deletion: the object has no resourceVersion")
+		return errortext.New("cannot record the deletion: the object has no resourceVersion")
 	}
 	body, err := json.Marshal(map[string]any{"status": map[string]any{"accountDeletion": d}, "metadata": map[string]any{"resourceVersion": rv}})
 	if err != nil {
@@ -451,9 +455,9 @@ func (e *external) storeDeletion(ctx context.Context, cr *userlifecyclev1alpha1.
 	written := &userlifecyclev1alpha1.UserLifecycle{ObjectMeta: metav1.ObjectMeta{Name: cr.Name, Namespace: cr.Namespace}}
 	if err := e.kube.Status().Patch(ctx, written, client.RawPatch(types.MergePatchType, body)); err != nil {
 		if apierrors.IsConflict(err) {
-			return fmt.Errorf("cannot record the deletion: the object changed; the pass is repeated: %w", err)
+			return errortext.With(err, "cannot record the deletion: the object changed; the pass is repeated")
 		}
-		return fmt.Errorf("cannot record the deletion: %w", err)
+		return errortext.With(err, "cannot record the deletion")
 	}
 	cr.SetResourceVersion(written.GetResourceVersion())
 	return nil

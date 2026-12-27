@@ -1618,14 +1618,21 @@ expect "$(kubectl -n $NS get accessrequest "$(arname exp@e2e.example.invalid)" -
 step "14. the controller's own updates pass the policies; no Forbidden"
 # Step 10a's policy refuses the controller's writes on purpose: those denials name it, and are
 # counted apart.
-LOST=$(kubectl -n krateo-system logs "$CTRL_POD" 2>/dev/null | grep -i forbidden | grep -c 'e2e-lose-the-create-answer\|the create.s answer is lost')
+# The log shows an API error by its code and reason, and a refusal by an admission policy by the policy's name.
+# A count of nothing says something only of a log that is there.
+[ -n "$(kubectl -n krateo-system logs "$CTRL_POD" 2>/dev/null)" ] && pass "the controller pod of this run is there and has a log" \
+  || fail "no log of the controller pod '$CTRL_POD' (no such pod, or an empty log): the counts of this step prove nothing"
+LOST=$(kubectl -n krateo-system logs "$CTRL_POD" 2>/dev/null | grep -c 'Refused by policy e2e-lose-the-create-answer')
 [ "$LOST" -ge 1 ] && pass "step 10a's lost writes are in the controller log ($LOST, refused by the e2e policy)" || fail "no refused write from step 10a in the log"
 # Step 10e's policy refuses the membership create on purpose: those denials name it, and are counted apart.
-DENIED=$(kubectl -n krateo-system logs "$CTRL_POD" 2>/dev/null | grep -i forbidden | grep -c 'e2e-deny-membership')
+DENIED=$(kubectl -n krateo-system logs "$CTRL_POD" 2>/dev/null | grep -c 'Refused by policy e2e-deny-membership')
 [ "$DENIED" -ge 1 ] && pass "step 10e's refused membership creates are in the controller log ($DENIED, refused by the e2e policy)" || fail "no refused membership create from step 10e in the log"
 expect "$(kubectl -n krateo-system logs "$CTRL_POD" 2>/dev/null | grep -i forbidden | grep -vc 'e2e-lose-the-create-answer\|the create.s answer is lost\|e2e-deny-membership')" 0 "no other Forbidden in the controller log"
 expect "$(kubectl -n krateo-system logs deploy/identity-lifecycle-intake 2>/dev/null | grep -ci forbidden)" 0 "no Forbidden in the intake log"
-expect "$(kubectl -n krateo-system logs "$CTRL_POD" 2>/dev/null | grep -ci 'denied the request')" 0 "no admission denial of the controller's writes"
+expect "$(kubectl -n krateo-system logs "$CTRL_POD" 2>/dev/null | grep -i 'denied the request\|Refused by policy' | grep -vc 'e2e-lose-the-create-answer\|e2e-deny-membership')" 0 "no other admission denial of the controller's writes"
+
+# After step 14: it upgrades the release, which replaces the controller pod that the steps above read.
+[ -n "${UPGRADE_FROM:-}" ] || . "$ROOT/hack/e2e-accessrequest-decision-record.sh"
 
 step "14a. the request wakes when its membership turns Member: the watch, not the poll"
 # The poll interval is raised to 10m for this arm only, so that a prompt email can only be the watch on the
@@ -2235,6 +2242,9 @@ CONSENT_VALUES=(-f "$W/values.yaml")
 
 
 [ -z "${CONSENT_FORM_HOLD:-}" ] || [ "${CONSENT_FORM_HOLD_AT:-}" = start ] || hold_for_form
+
+# Last: it upgrades the release and rolls it back, which replaces the controller pod that the steps above read.
+[ -n "${UPGRADE_FROM:-}" ] || . "$ROOT/hack/e2e-accessrequest-owner-unproven.sh"
 
 echo
 kubectl -n $NS get accessrequests -o wide

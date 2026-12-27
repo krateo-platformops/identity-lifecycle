@@ -3,7 +3,7 @@ apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   annotations:
-    controller-gen.kubebuilder.io/version: v0.20.1
+    controller-gen.kubebuilder.io/version: v0.22.0
     helm.sh/resource-policy: keep
   name: accessrequests.identity.krateo.io
 spec:
@@ -351,6 +351,18 @@ spec:
                       OTLP exporter got a 2xx for it). Set only from that answer, never from having emitted the
                       record. A request is deleted by retention only when this is set for the current decision.
                     format: date-time
+                    type: string
+                  decisionRequestDecidedAt:
+                    description: |-
+                      DecisionRequestDecidedAt: the status.decidedAt of the decision DecisionRequestID is for; another decision
+                      gets another id.
+                    format: date-time
+                    type: string
+                  decisionRequestId:
+                    description: |-
+                      DecisionRequestID is the request id of the record of a decision. It is stored before the record is
+                      written, so that a record written again (the sink did not confirm it, or the confirmation could not be
+                      stored) carries the same id and is the same record.
                     type: string
                   recordedDecidedAt:
                     description: |-

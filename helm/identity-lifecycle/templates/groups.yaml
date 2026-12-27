@@ -120,6 +120,10 @@ spec:
               value: {{ .allowedOrigin | quote }}
             - name: IDENTITY_LIFECYCLE_GROUPS_PROTECTED
               value: {{ toJson .protected | quote }}
+            {{- if (($.Values.userLifecycle | default dict).providerGroups | default dict).enabled }}
+            - name: IDENTITY_LIFECYCLE_GROUPS_REFUSE_DISABLED
+              value: "true"
+            {{- end }}
             - name: IDENTITY_LIFECYCLE_GROUPS_NAME_RULE
               value: {{ .nameRule | quote }}
             - name: IDENTITY_LIFECYCLE_GROUPS_TOKEN_ISSUER

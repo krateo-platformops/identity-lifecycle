@@ -51,7 +51,8 @@ type deleteGateway struct {
 	linksErr       error
 	reused         bool // an account with the username exists again (another id)
 	enabledReads   int
-	done           bool // DeleteUser succeeded: no account has the username any more
+	done           bool   // DeleteUser succeeded: no account has the username any more
+	during         func() // runs before DeleteUser answers
 }
 
 func (g *deleteGateway) AccountEnabled(context.Context, string) (bool, bool, error) {
@@ -75,6 +76,9 @@ func (g *deleteGateway) Account(ctx context.Context, username string) (idp.Accou
 
 func (g *deleteGateway) DeleteUser(_ context.Context, id string) (idp.Write, error) {
 	g.deleted = append(g.deleted, id)
+	if g.during != nil {
+		g.during()
+	}
 	if g.err != nil {
 		return idp.Write{Method: http.MethodDelete}, g.err
 	}
@@ -90,10 +94,14 @@ func (g *deleteGateway) DeleteUser(_ context.Context, id string) (idp.Write, err
 type fakeConfirm struct {
 	ok     bool
 	events []audit.Event
+	during func() // runs before the trail answers
 }
 
 func (f *fakeConfirm) Confirm(_ context.Context, ev audit.Event) bool {
 	f.events = append(f.events, ev)
+	if f.during != nil {
+		f.during()
+	}
 	return f.ok
 }
 
@@ -707,5 +715,25 @@ func TestEveryHeldReasonOfAnAccountHasAClass(t *testing.T) {
 		if c, ok := overdue.Classes[r]; !ok || (c != overdue.ClassFault && c != overdue.ClassExpected) {
 			t.Errorf("reason %q has no class in overdue.Classes", r)
 		}
+	}
+}
+
+// Set Active after the account was deleted: the access mark comes off.
+func TestActiveAfterTheAccountWasDeletedTakesTheMarkOff(t *testing.T) {
+	f := newDelFx(t, delPeriod)
+	f.ended(t)
+	f.clk.Advance(delPeriod + 25*time.Hour)
+	f.passes(t, 4)
+	if d := f.del(t); d == nil || d.State != userlifecyclev1alpha1.AccountDeletionDeleted || !f.marked(t, "owned") {
+		t.Fatalf("the control: %+v, marked %v", d, f.marked(t, "owned"))
+	}
+	f.setState(t, userlifecyclev1alpha1.StateActive)
+	f.passes(t, 3)
+	cr, err := f.get(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.marked(t, "owned") || cr.Status.AccountID != "" || cr.Status.AccountDeletion != nil {
+		t.Fatalf("marked %v, status %+v", f.marked(t, "owned"), cr.Status)
 	}
 }

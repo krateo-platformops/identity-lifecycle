@@ -306,6 +306,66 @@ func TestAuditSchemaRefusedEarly(t *testing.T) {
 	}
 }
 
+// Every way a read of the list, of a group and of its people can be refused is one record, group.read; a read that is
+// answered leaves none.
+func TestAuditSchemaReads(t *testing.T) {
+	routes := []struct {
+		name string
+		path func(r *rig) string
+	}{
+		{"the list", func(*rig) string { return "" }},
+		{"a group", func(r *rig) string { return "/" + r.prov.add("/projects").ID }},
+		{"the people", func(r *rig) string { return "/" + r.prov.add("/projects").ID + "/people" }},
+	}
+	person := []string{"/example-admins"}
+	for _, e := range []struct {
+		name, reason string
+		status       int
+		token        func(s *schemaRig) string
+	}{
+		{"not an administrator", ReasonNotAdministrator, 403, func(s *schemaRig) string {
+			s.auth.all = true
+			return s.session()
+		}},
+		{"a token not made for the service", ReasonStepUpRequired, 401, func(s *schemaRig) string {
+			return s.iss.token(s.t, jwtutil.CreateTokenOptions{Username: "alice", Audience: []string{"other"}, Groups: person})
+		}},
+		{"a service", ReasonHumanRequired, 401, func(s *schemaRig) string {
+			return s.iss.token(s.t, jwtutil.CreateTokenOptions{Username: "some-service", Principal: jwtutil.PrincipalService})
+		}},
+		{"an agent for a person", ReasonHumanRequired, 401, func(s *schemaRig) string {
+			return s.iss.token(s.t, jwtutil.CreateTokenOptions{Username: "alice", Audience: []string{"other"}, Groups: person,
+				Act: &jwtutil.Actor{Sub: "helper-agent", Principal: jwtutil.PrincipalAgent}})
+		}},
+	} {
+		for _, route := range routes {
+			t.Run(route.name+", "+e.name, func(t *testing.T) {
+				s := newSchemaRig(t, true)
+				path := route.path(s.rig)
+				tok := e.token(s)
+				if w := s.do("GET", path, "", tok, ""); w.Code != e.status {
+					t.Fatalf("%d %s", w.Code, w.Body)
+				}
+				s.check(t, ActionRead+" result denied "+e.reason)
+				if v := at.Attrs(s.kept.records[0])[audit.KeyVerb]; v != "get" {
+					t.Errorf("verb %q", v)
+				}
+			})
+		}
+	}
+	for _, route := range routes {
+		t.Run(route.name+", answered", func(t *testing.T) {
+			s := newSchemaRig(t, true)
+			if w := s.get(route.path(s.rig)); w.Code != http.StatusOK {
+				t.Fatalf("%d %s", w.Code, w.Body)
+			}
+			if len(s.kept.records) != 0 {
+				t.Fatalf("a read that was answered left %d record(s)", len(s.kept.records))
+			}
+		})
+	}
+}
+
 // The refusals of each change's own checks.
 func TestAuditSchemaRefusedByTheChange(t *testing.T) {
 	declare := func(r *rig, name string) {

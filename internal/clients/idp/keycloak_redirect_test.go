@@ -9,32 +9,48 @@ import (
 	"testing"
 )
 
-// A redirect is never followed: the token request carries the client secret and every other call a bearer token.
+// A redirect to another host is never followed: not by the token request, which carries the client secret, and not by an admin call,
+// which carries the token and, for a write, a body.
 func TestKeycloakFollowsNoRedirect(t *testing.T) {
-	for _, code := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
-		for _, where := range []string{"token", "admin"} {
+	codes := []int{http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect}
+	for _, code := range codes {
+		for _, where := range []string{"token", "read", "write"} {
 			t.Run(http.StatusText(code)+" at the "+where+" call", func(t *testing.T) {
-				var hits atomic.Int32
+				var hits, redirected atomic.Int32
 				other := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { hits.Add(1) }))
 				defer other.Close()
+				// Another host name for the second server, not only another port.
+				target := strings.Replace(other.URL, "127.0.0.1", "localhost", 1) + "/x"
 				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					if strings.HasSuffix(r.URL.Path, "/token") && where == "admin" {
+					token := strings.HasSuffix(r.URL.Path, "/token")
+					switch {
+					case token && where != "token":
 						_, _ = w.Write([]byte(`{"access_token":"tok"}`))
-						return
+					case where == "write" && r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/users"):
+						_, _ = w.Write([]byte(`[{"id":"u1","username":"ada","enabled":true}]`))
+					case where == "write" && r.Method == http.MethodGet:
+						_, _ = w.Write([]byte(`{"id":"u1","username":"ada","enabled":true}`))
+					default:
+						redirected.Add(1)
+						http.Redirect(w, r, target, code)
 					}
-					http.Redirect(w, r, other.URL+"/x", code)
 				}))
 				defer srv.Close()
 				kc := NewKeycloak(KeycloakOpts{BaseURL: srv.URL, Realm: "krateo", ClientID: "c", ClientSecret: "s"})
-				_, err := kc.IsDisabled(context.Background(), "ada")
+				var err error
+				if where == "write" {
+					_, err = kc.Disable(context.Background(), "ada")
+				} else {
+					_, err = kc.IsDisabled(context.Background(), "ada")
+				}
 				if err == nil {
 					t.Fatal("a redirect must be an error")
 				}
 				if want := http.StatusText(code); !strings.Contains(err.Error(), want) {
 					t.Fatalf("the error must carry the status (%q): %v", want, err)
 				}
-				if hits.Load() != 0 {
-					t.Fatalf("the redirect target received %d requests", hits.Load())
+				if redirected.Load() != 1 || hits.Load() != 0 {
+					t.Fatalf("redirects answered %d, requests at the other host %d", redirected.Load(), hits.Load())
 				}
 			})
 		}

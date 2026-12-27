@@ -447,8 +447,8 @@ func TestWhatIsKnownOnBothSidesDecides(t *testing.T) {
 	})
 	r = newLeaveRun(t, true, nil, mine)
 	err := r.del(t)
-	if err == nil || !strings.Contains(err.Error(), "cannot tell") || !strings.Contains(err.Error(), mine.Namespace+"/"+mine.Name) || r.deleted || r.patches != 0 {
-		t.Fatalf("one id missing: want a wait that names %s/%s, got err %v deleted %v patches %d", mine.Namespace, mine.Name, err, r.deleted, r.patches)
+	if err == nil || !strings.Contains(err.Error(), "cannot tell") || r.deleted || r.patches != 0 {
+		t.Fatalf("one id missing: want a wait, got err %v deleted %v patches %d", err, r.deleted, r.patches)
 	}
 	// (4) it ends by itself once the id arrives: the same object now declares the same membership.
 	cur := &groupmembershipv1alpha1.GroupMembership{}

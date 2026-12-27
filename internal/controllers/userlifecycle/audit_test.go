@@ -15,6 +15,7 @@ import (
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
 	plumbingevent "github.com/krateo-platformops/plumbing/kubeutil/event"
 	"github.com/krateo-platformops/provider-runtime/pkg/logging"
+	prtest "github.com/krateo-platformops/provider-runtime/pkg/test"
 	otellog "go.opentelemetry.io/otel/log"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
 	corev1 "k8s.io/api/core/v1"
@@ -129,7 +130,7 @@ func newAuditFixture(t *testing.T, logger otellog.Logger, gw idp.Gateway, funcs 
 	if funcs != nil {
 		b = b.WithInterceptorFuncs(*funcs)
 	}
-	kube := b.Build()
+	kube := prtest.TypedStatusWrites(b.Build())
 
 	identity := &unstructured.Unstructured{Object: map[string]interface{}{
 		"apiVersion": auditIdentityGVR.Group + "/" + auditIdentityGVR.Version,

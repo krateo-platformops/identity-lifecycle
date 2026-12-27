@@ -280,8 +280,8 @@ func TestUnconfirmedRequestIsKeptWithAWarningUntilItCanBeRecorded(t *testing.T) 
 	if c.Status != metav1.ConditionTrue || c.Reason != accessrequestv1alpha1.ReasonAuditRecordNotConfirmed {
 		t.Fatalf("condition = %+v, want True/AuditRecordNotConfirmed", c)
 	}
-	if cr.Status.Audit != nil {
-		t.Fatalf("status.audit is set without a confirmation: %+v", cr.Status.Audit)
+	if a := cr.Status.Audit; a == nil || a.DecisionRecordedAt != nil || a.RecordedDecidedAt != nil {
+		t.Fatalf("status.audit says the decision is recorded without a confirmation: %+v", a)
 	}
 	if n := h.rec.warnings(); n != 1 {
 		t.Fatalf("%d Warning events, want 1 (on the transition, not each pass)", n)

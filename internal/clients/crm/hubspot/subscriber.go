@@ -2,11 +2,11 @@ package hubspot
 
 import (
 	"context"
-	"errors"
 	"strconv"
 	"strings"
 
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm"
+	"github.com/krateo-platformops/plumbing/kubeutil/errortext"
 )
 
 // Newsletter subscribers kept after a refusal. A contact that the copy created (or that is watched already) and that holds the newsletter
@@ -86,7 +86,7 @@ func (p *Provider) ContactID(ctx context.Context, r crm.Request) (string, error)
 func (p *Provider) read(ctx context.Context, tok, id string) (*Contact, error) {
 	sg, ok := p.gw.(SubscriberGateway)
 	if !ok {
-		return nil, errors.New("hubspot: the gateway cannot read contact properties")
+		return nil, errortext.New("hubspot: the gateway cannot read contact properties")
 	}
 	ct, _, err := sg.ReadContact(ctx, tok, ContactRef{ID: id}, subscriberProps)
 	return ct, err

@@ -1,0 +1,153 @@
+# userLifecycle.providerGroups: a Deactivated person is also taken out of their groups at the identity provider. Off by default: with it off
+# the Deployment carries none of its settings.
+suite: userLifecycle providerGroups
+templates:
+  - templates/deployment.yaml
+release:
+  name: il
+  namespace: krateo-system
+set:
+  groupMemberships:
+    kog:
+      configurationRef:
+        name: keycloak-admin
+        namespace: krateo-system
+tests:
+  - it: renders nothing of it by default
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_UL_PROVIDER_GROUPS}
+          any: true
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_UL_PROVIDER_GROUPS_KEEP}
+          any: true
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_UL_PROVIDER_GROUPS_KOG_KIND}
+          any: true
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_UL_PROVIDER_GROUPS_REMOVED_KEPT}
+          any: true
+
+  - it: renders nothing of it with the switch explicitly off, whatever keep says
+    set:
+      userLifecycle:
+        providerGroups:
+          enabled: false
+          keep: ["/platform/admins"]
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_UL_PROVIDER_GROUPS_KEEP}
+          any: true
+
+  - it: turns the step on and names the membership kind of the KOG
+    set:
+      userLifecycle:
+        providerGroups:
+          enabled: true
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_UL_PROVIDER_GROUPS, value: "true"}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_UL_PROVIDER_GROUPS_KOG_GROUP, value: keycloak.ogen.krateo.io}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_UL_PROVIDER_GROUPS_KOG_KIND, value: KeycloakUserGroupMembership}
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_UL_PROVIDER_GROUPS_KEEP}
+          any: true
+
+  - it: passes the paths to keep as a JSON list, full paths and a name with a space
+    set:
+      userLifecycle:
+        providerGroups:
+          enabled: true
+          keep: ["/platform/admins", "/Team A/leads"]
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_UL_PROVIDER_GROUPS_KEEP, value: '["/platform/admins","/Team A/leads"]'}
+
+  - it: follows the KOG's group and kind of the memberships
+    set:
+      groupMemberships:
+        kog:
+          group: keycloak.example.com
+          kind: UserGroupMember
+      userLifecycle:
+        providerGroups:
+          enabled: true
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_UL_PROVIDER_GROUPS_KOG_GROUP, value: keycloak.example.com}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_UL_PROVIDER_GROUPS_KOG_KIND, value: UserGroupMember}
+
+  - it: refuses the step without the GroupMembership controller
+    set:
+      groupMemberships:
+        enabled: false
+      userLifecycle:
+        providerGroups:
+          enabled: true
+    asserts:
+      - failedTemplate:
+          errorPattern: "userLifecycle.providerGroups.enabled requires groupMemberships.enabled"
+
+  - it: refuses a path to keep that is not a full path
+    set:
+      userLifecycle:
+        providerGroups:
+          enabled: true
+          keep: ["admins"]
+    asserts:
+      - failedTemplate:
+          errorPattern: "providerGroups"
+
+  - it: refuses more than 100 paths to keep
+    set:
+      userLifecycle:
+        providerGroups:
+          enabled: true
+          keep: ["/g1", "/g2", "/g3", "/g4", "/g5", "/g6", "/g7", "/g8", "/g9", "/g10", "/g11", "/g12", "/g13", "/g14", "/g15", "/g16", "/g17", "/g18", "/g19", "/g20", "/g21", "/g22", "/g23", "/g24", "/g25", "/g26", "/g27", "/g28", "/g29", "/g30", "/g31", "/g32", "/g33", "/g34", "/g35", "/g36", "/g37", "/g38", "/g39", "/g40", "/g41", "/g42", "/g43", "/g44", "/g45", "/g46", "/g47", "/g48", "/g49", "/g50", "/g51", "/g52", "/g53", "/g54", "/g55", "/g56", "/g57", "/g58", "/g59", "/g60", "/g61", "/g62", "/g63", "/g64", "/g65", "/g66", "/g67", "/g68", "/g69", "/g70", "/g71", "/g72", "/g73", "/g74", "/g75", "/g76", "/g77", "/g78", "/g79", "/g80", "/g81", "/g82", "/g83", "/g84", "/g85", "/g86", "/g87", "/g88", "/g89", "/g90", "/g91", "/g92", "/g93", "/g94", "/g95", "/g96", "/g97", "/g98", "/g99", "/g100", "/g101"]
+    asserts:
+      - failedTemplate:
+          errorPattern: "providerGroups"
+
+  - it: keeps the noted groups for 720h by default with the step on
+    set:
+      userLifecycle:
+        providerGroups:
+          enabled: true
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_UL_PROVIDER_GROUPS_REMOVED_KEPT, value: 720h}
+
+  - it: passes another period also with the step off
+    set:
+      userLifecycle:
+        providerGroups:
+          removedKept: 48h
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_UL_PROVIDER_GROUPS_REMOVED_KEPT, value: 48h}
+
+  - it: refuses a period under an hour
+    set:
+      userLifecycle:
+        providerGroups:
+          removedKept: 30m
+    asserts:
+      - failedTemplate:
+          errorPattern: "removedKept is less than 1h"

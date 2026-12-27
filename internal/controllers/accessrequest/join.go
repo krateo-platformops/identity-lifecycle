@@ -68,6 +68,7 @@ func (e *external) join(ctx context.Context, cr *accessrequestv1alpha1.AccessReq
 			fmt.Sprintf("asked for the user to join group %q through GroupMembership %s", group, name)))
 	}
 	if err != nil {
+		e.log.Info("Cannot create or read the GroupMembership of the request", "groupMembership", name, "group", group, "error", err.Error())
 		return false, err
 	}
 	gm := j.Membership

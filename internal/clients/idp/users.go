@@ -12,12 +12,14 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/krateo-platformops/plumbing/kubeutil/errortext"
 )
 
 // ErrUserExists is returned by CreateUser when Keycloak answers 409: a user
 // with the username (or the email, in a realm with duplicate emails off)
 // exists already.
-var ErrUserExists = errors.New("user exists")
+var ErrUserExists error = errortext.New("user exists")
 
 // A NewUser is the user CreateUser creates: enabled, with the email not
 // verified (the set-password email verifies it) and no credential.
@@ -100,7 +102,7 @@ func (k *Keycloak) LookupUserID(ctx context.Context, username string) (string, e
 //	GET /admin/realms/{realm}/users?q={name}:{value}&briefRepresentation=false
 func (k *Keycloak) UsersWithAttribute(ctx context.Context, name, value string) ([]User, error) {
 	if name == "" || value == "" || strings.ContainsAny(name+value, ": \"") {
-		return nil, fmt.Errorf("keycloak: attribute search %q: the name and value must be non-empty, without ':', spaces or quotes", name)
+		return nil, errortext.New("keycloak: attribute search: the name and value must be non-empty, without ':', spaces or quotes")
 	}
 	tok, err := k.token(ctx)
 	if err != nil {
@@ -119,7 +121,7 @@ func (k *Keycloak) UsersWithAttribute(ctx context.Context, name, value string) (
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("keycloak: attribute search %q: %w", name, unexpectedStatus(res.StatusCode))
+		return nil, errortext.With(unexpectedStatus(res.StatusCode), "keycloak: attribute search")
 	}
 	all := []keycloakUser{}
 	if err := json.NewDecoder(res.Body).Decode(&all); err != nil {
@@ -174,13 +176,13 @@ func (k *Keycloak) CreateUser(ctx context.Context, u NewUser) (string, Write, er
 	w.Status = res.StatusCode
 	switch {
 	case res.StatusCode == http.StatusConflict:
-		return "", w, fmt.Errorf("keycloak: create user: %w", ErrUserExists)
+		return "", w, errortext.With(ErrUserExists, "keycloak: create user")
 	case res.StatusCode != http.StatusCreated:
-		return "", w, fmt.Errorf("keycloak: create user: %w", unexpectedStatus(res.StatusCode))
+		return "", w, errortext.With(unexpectedStatus(res.StatusCode), "keycloak: create user")
 	}
 	id, err := createdID(res.Header.Get("Location"))
 	if err != nil {
-		return "", w, fmt.Errorf("keycloak: create user: %w", err)
+		return "", w, errortext.With(err, "keycloak: create user")
 	}
 	return id, w, nil
 }
@@ -188,15 +190,15 @@ func (k *Keycloak) CreateUser(ctx context.Context, u NewUser) (string, Write, er
 // createdID is the last path segment of a 201's Location, the new user's id.
 func createdID(location string) (string, error) {
 	if location == "" {
-		return "", errors.New("201 without a Location")
+		return "", errortext.New("201 without a Location")
 	}
 	u, err := url.Parse(location)
 	if err != nil {
-		return "", fmt.Errorf("201 with an unparseable Location: %w", err)
+		return "", errortext.With(err, "201 with an unparseable Location")
 	}
 	id := path.Base(u.Path)
 	if id == "" || id == "." || id == "/" || id == "users" {
-		return "", errors.New("201 with a Location that names no user")
+		return "", errortext.New("201 with a Location that names no user")
 	}
 	return id, nil
 }
@@ -207,10 +209,10 @@ func createdID(location string) (string, error) {
 //	body: ["VERIFY_EMAIL","UPDATE_PASSWORD"]   -> 204
 func (k *Keycloak) ExecuteActionsEmail(ctx context.Context, userID string, e ActionsEmail) (Write, error) {
 	if userID == "" {
-		return Write{}, errors.New("keycloak: execute actions email: no user id")
+		return Write{}, errortext.New("keycloak: execute actions email: no user id")
 	}
 	if len(e.Actions) == 0 {
-		return Write{}, errors.New("keycloak: execute actions email: no actions")
+		return Write{}, errortext.New("keycloak: execute actions email: no actions")
 	}
 	tok, err := k.token(ctx)
 	if err != nil {
@@ -250,7 +252,7 @@ func (k *Keycloak) ExecuteActionsEmail(ctx context.Context, userID string, e Act
 	defer res.Body.Close()
 	w.Status = res.StatusCode
 	if res.StatusCode != http.StatusNoContent {
-		return w, fmt.Errorf("keycloak: execute actions email: %w", unexpectedStatus(res.StatusCode))
+		return w, errortext.With(unexpectedStatus(res.StatusCode), "keycloak: execute actions email")
 	}
 	return w, nil
 }
@@ -264,7 +266,7 @@ func (k *Keycloak) ExecuteActionsEmail(ctx context.Context, userID string, e Act
 // a caller that may delete says so with one of its own.
 func (k *Keycloak) DeleteUser(ctx context.Context, id string) (Write, error) {
 	if id == "" {
-		return Write{}, errors.New("keycloak: delete user: no id")
+		return Write{}, errortext.New("keycloak: delete user: no id")
 	}
 	tok, err := k.token(ctx)
 	if err != nil {
@@ -277,7 +279,7 @@ func (k *Keycloak) DeleteUser(ctx context.Context, id string) (Write, error) {
 	case w.Status == http.StatusNoContent, w.Status == http.StatusNotFound:
 		return w, nil
 	}
-	return w, fmt.Errorf("keycloak: delete user %s: unexpected status %d", id, w.Status)
+	return w, errortext.With(unexpectedStatus(w.Status), "keycloak: delete user")
 }
 
 // AccountEnabled reads the account with this id: found is false when there is none (404).

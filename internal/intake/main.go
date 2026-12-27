@@ -22,6 +22,7 @@ import (
 
 	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/consent"
+	"github.com/krateo-platformops/identity-lifecycle/internal/naming"
 )
 
 const envPrefix = "IDENTITY_LIFECYCLE_INTAKE_"
@@ -62,6 +63,8 @@ func Main(args []string, build string) int {
 	v2Field := fs.String("hubspot-v2-timestamp-field", env.String(envPrefix+"HUBSPOT_V2_TIMESTAMP_FIELD", DefaultV2TimestampField), "Body key of a v2 request's signed timestamp (epoch ms or RFC 3339).")
 	v2Skew := fs.Duration("hubspot-v2-max-skew", env.Duration(envPrefix+"HUBSPOT_V2_MAX_SKEW", DefaultV2MaxSkew), "How far a v2 request's signed timestamp may be from now.")
 	consentFile := fs.String("consent-file", env.String(envPrefix+"CONSENT_FILE", ""), "The consent texts (JSON, rendered from accessRequest.consent); empty: consent versions are off.")
+	refusedPrefixes := fs.String("refused-username-prefixes", env.String(naming.EnvRefusedPrefixes, ""), "Comma-separated: no new name may start with one (compared with the label made of the name).")
+	refusedParts := fs.String("refused-username-parts", env.String(naming.EnvRefusedParts, ""), "Comma-separated: no new name may contain one (compared with the label made of the name).")
 	debug := fs.Bool("debug", env.Bool(envPrefix+"DEBUG", false), "Debug logging.")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -85,6 +88,12 @@ func Main(args []string, build string) int {
 	}
 	if *secretFile != "" && !strings.HasPrefix(*publicBase, "https://") {
 		logger.Error("The HubSpot webhook needs public-base-url (https://...): the signature covers the public URI")
+		return 2
+	}
+
+	refused, err := naming.ParseRefused(*refusedPrefixes, *refusedParts)
+	if err != nil {
+		logger.Error("Invalid lists of refused names", "error", err.Error())
 		return 2
 	}
 
@@ -129,6 +138,7 @@ func Main(args []string, build string) int {
 	}
 
 	srv := New(Config{
+		Rules:                     platformRules{refused: refused},
 		Namespace:                 *namespace,
 		MaxBodyBytes:              int64(*maxBody),
 		RatePerMinute:             float64(*perMinute),

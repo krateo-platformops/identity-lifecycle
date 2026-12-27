@@ -1199,3 +1199,26 @@ func TestAccountGoneAfterASignIn(t *testing.T) {
 		t.Fatalf("%d accounts, %+v", len(w.accounts), st)
 	}
 }
+
+// The name was reserved for the invitation while names were reserved; asked again after that was switched off, the text claims no
+// other holder.
+func TestSendAgainAfterReservingWasSwitchedOff(t *testing.T) {
+	w := newWorld(t, nil)
+	w.opts.NamesReserved = true
+	w.invite()
+	old := *w.named("ada")
+	w.opts.NamesReserved = false
+	w.reservedFor = old.id
+	w.now = w.now.Add(time.Hour)
+	w.resend("1")
+	w.until("stopped", stopped)
+	if a := w.accounts[old.id]; a == nil || !a.enabled {
+		t.Fatalf("the account was touched: %+v", a)
+	}
+	inv := w.get()
+	msg := inv.GetCondition(commonv1.TypeReady).Message
+	if inv.Status.NotReplacedCause != "NameUnavailable" || !strings.Contains(msg, "reserved for this invitation while reserving names was switched on") ||
+		strings.Contains(msg, "another identity holds") {
+		t.Fatalf("%+v: %q", inv.Status, msg)
+	}
+}

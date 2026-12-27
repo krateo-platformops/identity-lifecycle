@@ -116,6 +116,9 @@ type SubmissionReconciler struct {
 
 // ConfirmationSettings configure the confirmation.
 type ConfirmationSettings struct {
+	// RefusedNames are the lists of names no new account may have.
+	RefusedNames naming.Refused
+
 	// LinkBaseURL is the requester's confirmation page, e.g.
 	// https://cmp.example.com/public/request-access-confirm.
 	LinkBaseURL string

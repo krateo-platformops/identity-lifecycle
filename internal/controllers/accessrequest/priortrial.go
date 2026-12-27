@@ -23,6 +23,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/krateo-platformops/identity-lifecycle/internal/actionable"
 	plumbingevent "github.com/krateo-platformops/plumbing/kubeutil/event"
 	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
 	"github.com/krateo-platformops/provider-runtime/pkg/reconciler"
@@ -33,6 +34,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
+	"github.com/krateo-platformops/plumbing/kubeutil/errortext"
 )
 
 // Defaults of the trial-reaper's ConfigMaps.
@@ -94,7 +96,8 @@ func (e *external) readLedger(ctx context.Context, username string) (ledgerRead,
 		return ledgerRead{}, nil
 	}
 	if err != nil {
-		return ledgerRead{}, fmt.Errorf("cannot read the trial ledger %s/%s: %w", pt.Namespace, pt.LedgerName, err)
+		return ledgerRead{}, actionable.With(errortext.With(err, "cannot read the trial ledger ConfigMap"),
+			fmt.Sprintf("cannot read the trial ledger %s/%s: %s", pt.Namespace, pt.LedgerName, errortext.PublicText(err, errortext.Object{}, "")))
 	}
 	v, ok := cm.Data[username]
 	return ledgerRead{found: ok, value: v}, nil
@@ -147,7 +150,7 @@ func (e *external) priorTrialGate(ctx context.Context, cr *accessrequestv1alpha1
 	}
 	lr, err := e.readLedger(ctx, cr.Spec.Username)
 	if err != nil {
-		c := notReady(accessrequestv1alpha1.ReasonPriorTrialUnreadable, err.Error()+"; nothing was created, retried with backoff")
+		c := notReady(accessrequestv1alpha1.ReasonPriorTrialUnreadable, actionable.Text(err)+"; nothing was created, retried with backoff")
 		return &c, reconciler.ReadyAssessed(err)
 	}
 	prev := st.PriorTrial
@@ -176,7 +179,7 @@ func (e *external) priorTrialGate(ctx context.Context, cr *accessrequestv1alpha1
 		// The ConfigMap is never created: without it the choice cannot be
 		// carried out, and the ledger is left alone (no half resolution).
 		if _, found, err := e.readPlans(ctx, cr.Spec.Username); err != nil {
-			c := notReady(accessrequestv1alpha1.ReasonPriorTrialUnreadable, err.Error()+"; nothing was created, retried with backoff")
+			c := notReady(accessrequestv1alpha1.ReasonPriorTrialUnreadable, actionable.Text(err)+"; nothing was created, retried with backoff")
 			return &c, reconciler.ReadyAssessed(err)
 		} else if !found {
 			pt := e.opts.PriorTrial
@@ -206,7 +209,8 @@ func (e *external) readPlans(ctx context.Context, username string) (plansRead, b
 		return plansRead{}, false, nil
 	}
 	if err != nil {
-		return plansRead{}, false, fmt.Errorf("cannot read %s/%s: %w", pt.Namespace, pt.PlansName, err)
+		return plansRead{}, false, actionable.With(errortext.With(err, "cannot read the tenant plans ConfigMap"),
+			fmt.Sprintf("cannot read %s/%s: %s", pt.Namespace, pt.PlansName, errortext.PublicText(err, errortext.Object{}, "")))
 	}
 	v, ok := cm.Data[tenantKey(username)]
 	return plansRead{value: v, has: ok, rv: cm.ResourceVersion, data: cm.Data != nil}, true, nil
@@ -241,7 +245,8 @@ func (e *external) setStandardPlan(ctx context.Context, username string) (previo
 		return "", err
 	}
 	if !found {
-		return "", fmt.Errorf("ConfigMap %s/%s does not exist: %w", pt.Namespace, pt.PlansName, errPlansMissing)
+		return "", actionable.With(errortext.With(errPlansMissing, "the tenant plans ConfigMap does not exist"),
+			fmt.Sprintf("ConfigMap %s/%s does not exist: %s", pt.Namespace, pt.PlansName, errPlansMissing.Error()))
 	}
 	if cur.has && cur.value == standardPlan {
 		return standardPlan, nil // already done
@@ -270,12 +275,13 @@ func (e *external) setStandardPlan(ctx context.Context, username string) (previo
 		if now, ok, rerr := e.readPlans(ctx, username); rerr == nil && ok && now.has && now.value == standardPlan {
 			return cur.value, nil
 		}
-		return "", fmt.Errorf("cannot set %s in %s/%s: %w", key, pt.Namespace, pt.PlansName, err)
+		return "", actionable.With(errortext.With(err, "cannot set the plan of the tenant in the tenant plans ConfigMap"),
+			fmt.Sprintf("cannot set %s in %s/%s: %s", key, pt.Namespace, pt.PlansName, errortext.PublicText(err, errortext.Object{}, "")))
 	}
 	return cur.value, nil
 }
 
-var errPlansMissing = errors.New("tenant-plans is missing")
+var errPlansMissing error = errortext.New("tenant-plans is missing")
 
 // removeLedgerKey removes the username from the ledger, guarded by a test of
 // the value just read. Gone already is done.
@@ -296,7 +302,8 @@ func (e *external) removeLedgerKey(ctx context.Context, username string) (remove
 		if now, rerr := e.readLedger(ctx, username); rerr == nil && !now.found {
 			return false, nil // removed by someone else in between
 		}
-		return false, fmt.Errorf("cannot remove %q from the trial ledger %s/%s: %w", username, pt.Namespace, pt.LedgerName, err)
+		return false, actionable.With(errortext.With(err, "cannot remove the username from the trial ledger ConfigMap"),
+			fmt.Sprintf("cannot remove %q from the trial ledger %s/%s: %s", username, pt.Namespace, pt.LedgerName, errortext.PublicText(err, errortext.Object{}, "")))
 	}
 	return true, nil
 }
@@ -310,7 +317,7 @@ func (e *external) resolvePriorTrial(ctx context.Context, cr *accessrequestv1alp
 	defer end()
 
 	fail := func(err error) error {
-		cr.SetConditions(notReady(accessrequestv1alpha1.ReasonPriorTrialResolveFailed, err.Error()+"; nothing was created, retried with backoff"))
+		cr.SetConditions(notReady(accessrequestv1alpha1.ReasonPriorTrialResolveFailed, actionable.Text(err)+"; nothing was created, retried with backoff"))
 		e.rec.Event(cr, plumbingevent.Warning(reasonPriorTrialFailed, actionResolvePriorTrial, err))
 		return err
 	}
@@ -319,7 +326,7 @@ func (e *external) resolvePriorTrial(ctx context.Context, cr *accessrequestv1alp
 		prev, err := e.setStandardPlan(ctx, cr.Spec.Username)
 		if err != nil {
 			if errors.Is(err, errPlansMissing) {
-				cr.SetConditions(notReady(accessrequestv1alpha1.ReasonTenantPlansNotFound, err.Error()+" (it is not created); nothing was written"))
+				cr.SetConditions(notReady(accessrequestv1alpha1.ReasonTenantPlansNotFound, actionable.Text(err)+" (it is not created); nothing was written"))
 				return err
 			}
 			return fail(err)
@@ -344,7 +351,8 @@ func (e *external) resolvePriorTrial(ctx context.Context, cr *accessrequestv1alp
 		st.PriorTrial.Resolution = choice
 		st.PriorTrial.ResolvedAt = &at
 	}); err != nil {
-		return fmt.Errorf("resolved the prior trial (%s), but cannot persist it: %w", detail, err)
+		e.log.Info("Resolved the prior trial, but cannot persist it", "detail", detail)
+		return errortext.With(err, "resolved the prior trial, but cannot persist it")
 	}
 	e.log.Info("Resolved the prior trial", "choice", choice)
 	e.rec.Event(cr, plumbingevent.Normal(reasonPriorTrialResolved, actionResolvePriorTrial,

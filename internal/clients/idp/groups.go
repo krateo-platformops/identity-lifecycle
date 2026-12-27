@@ -8,6 +8,9 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+
+	"github.com/krateo-platformops/identity-lifecycle/internal/actionable"
+	"github.com/krateo-platformops/plumbing/kubeutil/errortext"
 )
 
 // A GroupResolver resolves a group name to the path of the one group that
@@ -22,8 +25,11 @@ type GroupResolver interface {
 
 var _ GroupResolver = (*Keycloak)(nil)
 
+// maxAmbiguousPaths is how many of the paths of an ambiguous group name a condition lists.
+const maxAmbiguousPaths = 5
+
 // errNotFound marks a 404 answer of getJSON.
-var errNotFound = errors.New("not found")
+var errNotFound error = errortext.New("not found")
 
 type keycloakGroup struct {
 	ID        string          `json:"id"`
@@ -45,7 +51,7 @@ func (k *Keycloak) ResolveGroupPath(ctx context.Context, name string) (string, b
 		return "", false, err
 	}
 	if g.Path == "" {
-		return "", false, fmt.Errorf("keycloak: group %q has no path in the answer", name)
+		return "", false, errortext.New("keycloak: the group has no path in the answer")
 	}
 	return g.Path, true, nil
 }
@@ -68,7 +74,7 @@ func (k *Keycloak) lookupGroup(ctx context.Context, tok, name string) (*keycloak
 
 	all := []keycloakGroup{}
 	if err := k.getJSON(ctx, tok, uri, &all); err != nil {
-		return nil, fmt.Errorf("keycloak: lookup group %q: %w", name, err)
+		return nil, errortext.With(err, "keycloak: lookup group")
 	}
 
 	matches := map[string]keycloakGroup{}
@@ -95,8 +101,14 @@ func (k *Keycloak) lookupGroup(ctx context.Context, tok, name string) (*keycloak
 	for _, g := range matches {
 		paths = append(paths, g.Path)
 	}
-	return nil, fmt.Errorf("keycloak: group name %q is ambiguous: %d groups have it (%s)",
-		name, len(matches), strings.Join(paths, ", "))
+	// The paths stay in the original; the public text says how many there are and what to do.
+	full := fmt.Errorf("keycloak: group name %q is ambiguous: %d groups have it (%s)", name, len(matches), strings.Join(paths, ", "))
+	shown := strings.Join(paths, ", ")
+	if len(paths) > maxAmbiguousPaths {
+		shown = fmt.Sprintf("%s and %d more", strings.Join(paths[:maxAmbiguousPaths], ", "), len(paths)-maxAmbiguousPaths)
+	}
+	return nil, actionable.With(errortext.NewError(fmt.Sprintf("keycloak: the group name is ambiguous: %d groups have it; give the group as a path", len(matches)), full),
+		fmt.Sprintf("group name %q is ambiguous: %d groups have it (%s); give the group as a path", name, len(matches), shown))
 }
 
 func (k *Keycloak) baseURL() string {

@@ -92,6 +92,8 @@ audit record, action `reactivate.user` (verb `put`, outcome `success` or `failur
 - Repeated reconciles of `Active` do nothing more. A failed enable keeps the record and is retried on the next poll.
 - If the account no longer exists at the provider, the record is dropped without retrying: a Warning event
   `IdentityProviderUserNotFound` and the condition `AccountEnabled=False`, reason `UserNotFound`.
+- A new `UserLifecycle` in state `Active` enables nothing. On a disabled account it has `AccountEnabled=False`, reason
+  `AccountDisabled` (`UserNotFound` where there is no account); the account is read again each pass until it is enabled.
 - **Nothing the deactivation deleted is restored**: not RoleBindings or ClusterRoleBindings, not identity resources, not
   `GroupMembership`s, not client grants, and the ended sessions do not come back. Those come back declaratively from whoever
   owns them (for example a `GroupMembership` from the realm chart), not from this controller.
@@ -104,7 +106,10 @@ lifecycle tracker, grants belong to the user.
 `userLifecycle.*` in the chart adds, each part on its own switch: a label on the person's namespaces before anything is deleted (the
 access mark), a search of every binding in the cluster (`search: everywhere`), a choice to leave a binding that names others too to an
 administrator (`sharedBindings: report`), a second look after the last deletion, and the condition `GrantsRemoved` with `status.left`,
-`status.deactivatedAt` and `status.accessEndsBy`. See [docs/end-of-access.md](docs/end-of-access.md).
+`status.deactivatedAt` and `status.accessEndsBy`. `userLifecycle.providerGroups` also takes a Deactivated person out of their groups at
+the identity provider, except the ones it is told to keep and the ones an object still declares; it notes them first in
+`status.removedGroups`, so that they can be given back. See
+[docs/end-of-access.md](docs/end-of-access.md).
 
 ### Deleting the account after access ended (off by default)
 
@@ -118,7 +123,7 @@ follows under the same request id. Nothing is deleted, and `status.accountDeleti
 object (`userLifecycle.accountDeletion.declaredUsers`: found by `status.id` or by the same realm and `spec.username`), an AccountInvitation or an
 approved AccessRequest would make the account again, when the account is linked to an outside identity provider (`LinkedToIdentityProvider`: deleted, the next sign-in there would make a new, enabled account; there is no switch around this), or when anything cannot be read. The account is read by id once more right before the call (enabled again = not deleted, gone = done), and the state is stored with the resource version before every attempt. A period that passes while access has not ended is shown as `AccessNotEnded`. When the person is set Active again after the deletion, the old account is forgotten, so that the next deactivation works in full for whatever account the name has then; while the object stays Deactivated, a new account with the name is said in Ready (`exists again`). After `state: Deleted` nothing is read or written for the person
 again. Metrics: `krateo.identity.deletion.held` (kind, reason, class) and `krateo.identity.deletion.held.oldest_age_seconds` (kind, class; class is `fault` or `expected`, from one table in `internal/controllers/common/overdue`) report the deletions
-that are due and held back, for both kinds of deletion, only with a period switched on and only from the leader.
+that an object's status shows as held back and past their date, for both kinds of deletion, only with a period switched on and only from the leader.
 
 Reading the records of a deletion:
 
@@ -385,6 +390,47 @@ needs the client's realm-management `view-users` and `query-groups`; `manage-use
 needed by this controller for memberships. `identityProvider.secretRefs` (below) is then only
 needed for bare-name groups.
 
+#### Listed identity provider addresses
+
+With `identityProvider.ownNamespaceSecretOnly` on (off by default), a GroupMembership (bare group name) and an
+AgentRegistrationCleanup use a client Secret of their own namespace only: one that names another namespace has Ready `False`,
+reason `SecretNamespaceNotAllowed`, and nothing is read or carried out for it.
+
+With `identityProvider.allowedAddresses` set, the controller uses only the listed identity provider addresses for a
+`UserLifecycle`, a `GroupMembership` with a bare group name and an `AgentRegistrationCleanup`, each with the client
+Secret its entry names. It is empty by default. It grants no right to read a Secret: that stays
+`identityProvider.secretRefs`.
+
+```yaml
+identityProvider:
+  allowedAddresses:
+    - baseURL: https://sso.example.com
+      realm: demo
+      secretRef:
+        namespace: krateo-system
+        name: identity-lifecycle-idp
+        key: clientSecret
+```
+
+`realm` is optional; name it in each entry, which limits the entry to this realm. `secretRef.key` is optional: when
+set, only that key of the Secret may be used. `insecureAllowed: true` lets an object set `insecure: true`. `http` is
+used only when the entry says `http`.
+
+An object that asks for something not listed has `Ready` False with reason `IdentityProviderAddressNotAllowed`, and
+nothing is carried out for it. **For a `Deactivated` `UserLifecycle` the end of access is not carried out** until the
+address is listed or the object is changed, so list every address in use before setting this.
+While an address is not listed the end of access is not finished; `deprovisionedAt` and the date of the account's
+deletion are counted again from the time it is.
+
+Before setting the value, list what the existing objects use, one command per kind, and add an entry for each different
+address, realm and Secret (no Secret is read):
+
+```sh
+kubectl get userlifecycles.identity.krateo.io -o custom-columns=NAME:.metadata.name,ADDRESS:.spec.identityProvider.baseURL,REALM:.spec.identityProvider.realm,SECRET_NAMESPACE:.spec.identityProvider.clientSecretRef.namespace,SECRET:.spec.identityProvider.clientSecretRef.name,KEY:.spec.identityProvider.clientSecretRef.key,INSECURE:.spec.identityProvider.insecure
+kubectl get groupmemberships.identity.krateo.io -A -o custom-columns=NAMESPACE:.metadata.namespace,NAME:.metadata.name,ADDRESS:.spec.identityProvider.baseURL,REALM:.spec.identityProvider.realm,SECRET_NAMESPACE:.spec.identityProvider.clientSecretRef.namespace,SECRET:.spec.identityProvider.clientSecretRef.name,KEY:.spec.identityProvider.clientSecretRef.key,INSECURE:.spec.identityProvider.insecure
+kubectl get agentregistrationcleanups.identity.krateo.io -A -o custom-columns=NAMESPACE:.metadata.namespace,NAME:.metadata.name,ADDRESS:.spec.identityProvider.baseURL,REALM:.spec.identityProvider.realm,SECRET_NAMESPACE:.spec.identityProvider.clientSecretRef.namespace,SECRET:.spec.identityProvider.clientSecretRef.name,KEY:.spec.identityProvider.clientSecretRef.key,INSECURE:.spec.identityProvider.insecure
+```
+
 ### Bound to an account id
 
 Memberships can be bound to an account id. Instead of `spec.username`, give `spec.accountId`: the id of the
@@ -527,6 +573,11 @@ would drop the field, the create is refused with an error that says so (checked 
 than joining by name alone; an object that already exists without the id is an error too (the field is
 immutable there: delete it to have it created again). Immutable once set, and it cannot be added to an
 existing `GroupMembership`. The access request sets it from `status.keycloakUserId`.
+
+### Upgrading to 0.31.0
+
+After the upgrade look at `GrantsRemoved` of Deactivated people: `False` with reason `NamespaceOwnerUnproven` means a namespace
+carries the person's name as its owner and has no access mark; the message says what to do.
 
 ### Upgrading to a release that sets `spec.expectedUserId`
 
@@ -1190,6 +1241,43 @@ the form, for each of the two ticks (the text shown and confirmed before the req
   is held, and the condition says so). With `crm.hubspot.newsletterConsentVersionProperty` the outcome update writes the id of the newsletter
   text on the contact, which outlives the request: only with a newsletter consent, never cleared by a cleanup that keeps the contact (for any reason it is kept), and it goes with a contact that is archived or erased. The version of the processing consent and the address of the privacy notice are not sent to the CRM.
 - **The texts are not ours to word.** The example in `values.yaml` is a placeholder.
+
+### Refused names (`usernames`, empty by default)
+
+`usernames.refusedPrefixes` and `usernames.refusedParts` are lists of names no new account may
+have, for access requests and invitations alike: a prefix refuses a name that starts with it, a
+part one that contains it. They are plain text of a-z, 0-9 and `-` (at most 32 entries each), no
+patterns.
+
+```yaml
+usernames:
+  refusedPrefixes:
+    - "test-"
+  refusedParts:
+    - "-test-"
+```
+
+What is compared is not the name as typed but the label made of it, `usernames.Bounded(name, 56)`
+of the plumbing library: the name itself, except that a name with `--` in it becomes its first
+characters, `--` and a hash. `anna--test` therefore has a label that contains `-test-`. An entry made only of the letters a to f and
+digits can also match the hash of a name with `--`.
+
+A listed name is answered like any reserved one: rule `reserved` on the intake's check and submit
+routes, `Unavailable` on a confirmation, `InvalidUsername` on an approved request (phase
+`Conflict`) and on an invitation (`Failed`), with nothing written at the identity provider.
+
+The lists apply to names nobody holds. Finish or withdraw open invitations with such names before
+you set them. An account, its group memberships and its `UserLifecycle` are never touched by them,
+and a request or invitation that has its account goes on as before, with one exception: asked for a
+new email, it is not replaced by a new account that could not have the name. Nothing is disabled or
+deleted then, and it says so (`NotReplaced`, cause `NameUnavailable`). A replacement that has
+already disabled its account is finished.
+
+Set the lists here before or together with authn's; a name that only authn refuses is noticed
+after the account under it was closed, and the invitation then has to be created again.
+
+`hack/count-refused-names.sh --prefix test- --part -test-` counts, read-only and without printing
+a name, the requests, invitations and lifecycles of the current context that the lists name.
 
 ### One request per email address
 
@@ -2203,7 +2291,8 @@ a failed de-provisioning step is what an auditor looks for. Records go out when
   token, user gone) is a `failure` with the verb the site performs and neither
   `http.request.method` nor a status code: the method is on a record only when
   the request was sent. A GroupMembership deleted while the KOG reports it
-  not a member (its user or group is missing) removes nothing: it is not
+  not a member because its user or group is not found (or the account under the
+  name is another one) removes nothing: it is not
   recorded, emits no `left` Event, and counts `already_applied`; so does the
   creation of the object for a membership that was a member already (the
   upgrade). The two `membership.*` records are the controller's Kubernetes

@@ -54,7 +54,7 @@ func TestTheErrorOfARecordedDisablingSaysSo(t *testing.T) {
 }
 
 // A binding whose deletion is refused is still there, and has not come back: Working with the error, no event, no text, no trigger,
-// also after the window with the mark off. Every other grant is deleted in the same pass, and the error names the one refused.
+// also after the window with the mark off. Every other grant is deleted in the same pass, and the error says that a grant was not deleted.
 func TestARefusedDeletionIsNotAComeBack(t *testing.T) {
 	for name, markOn := range map[string]bool{"mark on": true, "mark off": false} {
 		t.Run(name, func(t *testing.T) {
@@ -65,8 +65,8 @@ func TestARefusedDeletionIsNotAComeBack(t *testing.T) {
 			})
 			x.refuse = map[string]bool{"grant-b": true}
 			_, err := x.r.Reconcile(context.Background(), reconcile.Request{NamespacedName: x.key})
-			if err == nil || !strings.Contains(err.Error(), "grant-b") {
-				t.Fatalf("error %v, want one that names the refused binding", err)
+			if err == nil || !strings.Contains(err.Error(), "cannot delete a grant of the person") {
+				t.Fatalf("error %v, want one that says a grant was not deleted", err)
 			}
 			if x.hasBinding(t, at.SandboxNamespace, "grant-sandbox") || x.clusterBindingExists(t, "cluster-grant") {
 				t.Fatal("the grants after the refused one were not deleted in the same pass")
@@ -127,7 +127,7 @@ func TestARefusedClusterBindingDoesNotStopTheRest(t *testing.T) {
 	})
 	x.refuse = map[string]bool{"cluster-grant": true}
 	_, err := x.r.Reconcile(context.Background(), reconcile.Request{NamespacedName: x.key})
-	if err == nil || !strings.Contains(err.Error(), "cluster-grant") {
+	if err == nil || !strings.Contains(err.Error(), "cannot delete a grant of the person") {
 		t.Fatalf("error %v", err)
 	}
 	if x.hasBinding(t, at.SandboxNamespace, "grant-sandbox") || x.hasBinding(t, "tenant-b", "grant-b") {

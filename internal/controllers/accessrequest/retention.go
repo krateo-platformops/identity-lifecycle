@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/krateo-platformops/audit"
+	"github.com/krateo-platformops/plumbing/kubeutil/errortext"
 	plumbingevent "github.com/krateo-platformops/plumbing/kubeutil/event"
 	"github.com/krateo-platformops/provider-runtime/pkg/logging"
 	"go.opentelemetry.io/otel"
@@ -289,6 +290,24 @@ func recorded(cr *accessrequestv1alpha1.AccessRequest) bool {
 		a.RecordedDecidedAt.Time.Equal(cr.Status.DecidedAt.Time)
 }
 
+// decisionRequestID is the request id of the record of the current decision: the one the status holds for it, or a new one that is
+// stored there before the record is written. The id is returned also where the stored object did not take the field (a CRD that does
+// not declare it yet); a record written again then has another id.
+func (r *retention) decisionRequestID(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest) (string, error) {
+	decided := cr.Status.DecidedAt.DeepCopy()
+	if a := cr.Status.Audit; a != nil && a.DecisionRequestID != "" && a.DecisionRequestDecidedAt != nil && a.DecisionRequestDecidedAt.Equal(decided) {
+		return a.DecisionRequestID, nil
+	}
+	id := audit.NewRequestID()
+	err := r.patchStatus(ctx, cr, func(s *accessrequestv1alpha1.AccessRequestStatus) {
+		if s.Audit == nil {
+			s.Audit = &accessrequestv1alpha1.AuditStatus{}
+		}
+		s.Audit.DecisionRequestID, s.Audit.DecisionRequestDecidedAt = id, decided
+	})
+	return id, err
+}
+
 // inFlight is an approved request whose user is not provisioned yet (deleting it would abort
 // the provisioning), or whose account a replacement left disabled (the request is what says
 // so).
@@ -375,14 +394,19 @@ func (r *retention) one(ctx context.Context, name string) error {
 		holdIt = r.holdSequence
 	}
 	if !recorded(cr) {
-		if !r.sink.Confirm(ctx, r.withPreview(ctx, decisionEvent(cr))) {
+		reqID, err := r.decisionRequestID(ctx, cr)
+		if err != nil {
+			return fmt.Errorf("cannot store the request id of the decision record: %w", err)
+		}
+		if !r.sink.Confirm(ctx, r.withPreview(ctx, resultOf(decisionEvent(cr), reqID, audit.OutcomeSuccess))) {
 			return holdIt(ctx, cr, now, accessrequestv1alpha1.ReasonAuditRecordNotConfirmed,
 				"the audit record of the decision is not confirmed: the audit plane is off or the sink did not accept it")
 		}
-		at := metav1.NewTime(now)
+		at := metav1.NewTime(r.c.now())           // when it was accepted
 		decided := cr.Status.DecidedAt.DeepCopy() // the decision the record is about: another one made meanwhile needs its own record
 		if err := r.patchStatusAfterCRM(ctx, cr, "the decision record", func(s *accessrequestv1alpha1.AccessRequestStatus) {
-			s.Audit = &accessrequestv1alpha1.AuditStatus{DecisionRecordedAt: &at, RecordedDecidedAt: decided}
+			s.Audit = &accessrequestv1alpha1.AuditStatus{DecisionRecordedAt: &at, RecordedDecidedAt: decided,
+				DecisionRequestID: reqID, DecisionRequestDecidedAt: decided}
 		}); err != nil {
 			return fmt.Errorf("the decision record was confirmed but cannot be persisted: %w", err)
 		}
@@ -706,7 +730,7 @@ func (r *retention) cleanCRM(ctx context.Context, cr *accessrequestv1alpha1.Acce
 					s.CRM.CleanupStartedBy = startedBy
 				}
 			}); err != nil {
-				return false, fmt.Errorf("cannot store the request id of the CRM cleanup: %w", err)
+				return false, errortext.With(err, "cannot store the request id of the CRM cleanup")
 			}
 		}
 		texts := crmTextsFor(cr)
@@ -717,14 +741,14 @@ func (r *retention) cleanCRM(ctx context.Context, cr *accessrequestv1alpha1.Acce
 				return false, hold(accessrequestv1alpha1.ReasonAuditRecordNotConfirmed,
 					"the audit record of the CRM cleanup is not confirmed: the audit plane is off or the sink did not accept it")
 			}
-			at := metav1.NewTime(now)
+			at := metav1.NewTime(r.c.now()) // when it was accepted
 			if err := r.patchStatusAfterCRM(ctx, cr, "intent", func(s *accessrequestv1alpha1.AccessRequestStatus) {
 				if s.CRM == nil {
 					s.CRM = &accessrequestv1alpha1.CRMStatus{}
 				}
 				s.CRM.RetentionIntentAt = &at
 			}); err != nil {
-				return false, fmt.Errorf("the audit intent of the CRM cleanup was confirmed but cannot be persisted: %w", err)
+				return false, errortext.With(err, "the audit intent of the CRM cleanup was confirmed but cannot be persisted")
 			}
 		}
 		if startedBy != accessrequestv1alpha1.CRMCleanupStartedByDeletion && r.deleting(ctx, cr) {
@@ -795,7 +819,8 @@ func (r *retention) cleanCRM(ctx context.Context, cr *accessrequestv1alpha1.Acce
 			// phase cleared first, a pass after a lost patch would find the NEW contact (made after the copy, subscribed) and take it for ours.
 			s.CRM.RecreatePhase, s.CRM.RecreateOldContactID, s.CRM.RecreateNewContactID = "", "", ""
 		}); err != nil {
-			return false, fmt.Errorf("the CRM cleanup was done (%s) but cannot be persisted: %w", result, err)
+			r.log.Info("The CRM cleanup was done but cannot be persisted", "request", cr.Name, "result", result)
+			return false, errortext.With(err, "the CRM cleanup was done but cannot be persisted")
 		}
 		result = cr.Status.CRM.RetentionResult
 		r.log.Info("The CRM copy of a request was cleaned up", "request", cr.Name, "result", result)
@@ -812,7 +837,7 @@ func (r *retention) cleanCRM(ctx context.Context, cr *accessrequestv1alpha1.Acce
 			return false, hold(accessrequestv1alpha1.ReasonAuditRecordNotConfirmed,
 				"the audit record of the CRM cleanup is not confirmed: the audit plane is off or the sink did not accept it")
 		}
-		at := metav1.NewTime(now)
+		at := metav1.NewTime(r.c.now()) // when it was accepted
 		if err := r.patchStatusAfterCRM(ctx, cr, "record", func(s *accessrequestv1alpha1.AccessRequestStatus) {
 			if s.CRM == nil {
 				s.CRM = &accessrequestv1alpha1.CRMStatus{}
@@ -820,7 +845,7 @@ func (r *retention) cleanCRM(ctx context.Context, cr *accessrequestv1alpha1.Acce
 			s.CRM.RetentionRecordedAt, s.CRM.RetentionRequestID, s.CRM.RetentionIntentAt, s.CRM.RetentionContactID = &at, "", nil, ""
 			s.CRM.CleanupStartedBy = ""
 		}); err != nil {
-			return false, fmt.Errorf("the CRM cleanup record was confirmed but cannot be persisted: %w", err)
+			return false, errortext.With(err, "the CRM cleanup record was confirmed but cannot be persisted")
 		}
 	}
 	return true, nil
@@ -841,7 +866,8 @@ func (r *retention) cleanOnDeletion(ctx context.Context, cr *accessrequestv1alph
 		if why == "" {
 			why = "the CRM copy of the request is not cleaned up yet"
 		}
-		return errors.New("the request is being deleted and waits for its CRM copy to be cleaned up first: " + why)
+		// why is one of cleanCRM's own sentences (fixed words, and the hint of an action a person has to take).
+		return errortext.NewError("the request is being deleted and waits for its CRM copy to be cleaned up first: "+why, nil)
 	}
 	return nil
 }
@@ -985,16 +1011,16 @@ func (r *retention) crmCleanupWith(ctx context.Context, cr *accessrequestv1alpha
 		// goes once that is recorded. Written again by a retry of this cleanup, it exists already: done.
 		removal := keeper.RemovalFor(o.Decision)
 		if id == "" || (removal != accessrequestv1alpha1.CRMSubscriberRemovalArchive && removal != accessrequestv1alpha1.CRMSubscriberRemovalErase) {
-			return "", errors.New("the contact is kept for the newsletter but there is no id or no removal to watch it with")
+			return "", errortext.New("the contact is kept for the newsletter but there is no id or no removal to watch it with")
 		}
 		if err := watchContactWith(ctx, r.c.kube, cr.Namespace, r.c.crm.Name(), id, removal, r.c.now(), newsletterConsentOf(cr)); err != nil {
-			return "", fmt.Errorf("cannot write the object that watches the kept contact: %w", err)
+			return "", errortext.With(err, "cannot write the object that watches the kept contact")
 		}
 	case o.Decision == crm.DecisionApproved && id != "":
 		// An approved person is kept: a watching that an earlier, refused request left on this contact ends for good (the outcome update
 		// ended it already when it could; this is the last net).
 		if _, err := endWatching(ctx, r.c.kube, r.c.reader, cr.Namespace, r.c.crm.Name(), id); err != nil {
-			return "", fmt.Errorf("cannot end the watching of an approved person's contact: %w", err)
+			return "", errortext.With(err, "cannot end the watching of an approved person's contact")
 		}
 	}
 	return result, nil
@@ -1066,7 +1092,7 @@ func (r *retention) expire(ctx context.Context, cr *accessrequestv1alpha1.Access
 		}
 		late = true
 		r.c.rec.Event(o, plumbingevent.Warning(reasonRetentionBlock, actionRetention,
-			errors.New("a decision was written after the request's expiry was recorded: it is ignored, the request is deleted")))
+			errortext.New("a decision was written after the request's expiry was recorded: it is ignored, the request is deleted")))
 	}
 	reportLate(cr)
 	if cr.Status.Expiry.RecordedAt == nil {
@@ -1080,7 +1106,7 @@ func (r *retention) expire(ctx context.Context, cr *accessrequestv1alpha1.Access
 			return r.holdUndecided(ctx, cr, accessrequestv1alpha1.ReasonAuditRecordNotConfirmed,
 				"the audit record of the expiry is not confirmed: the audit plane is off or the sink did not accept it")
 		}
-		at := metav1.NewTime(now)
+		at := metav1.NewTime(r.c.now()) // when it was accepted
 		// The record is made and the lock is final: another writer of the request in between only means "read again", or the next pass would
 		// ask for the same record once more.
 		if err := r.patchStatusAfterCRM(ctx, cr, "the expiry record", func(s *accessrequestv1alpha1.AccessRequestStatus) {
