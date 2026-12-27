@@ -452,8 +452,12 @@ named "accessrequests status.rejectReason" $AR_CRD '["properties","status","prop
 named "accessrequests status.conflict" $AR_CRD '["properties","status","properties","conflict"]' \
   '{"properties":{"attempts":{"format":"int64","type":"integer"},"exhaustedAt":{"format":"date-time","type":"string"},"maxAttempts":{"format":"int64","type":"integer"},"nextAttemptAt":{"format":"date-time","type":"string"}},"type":"object"}'
 # the retention of decided requests: where the audit trail confirmed the decision (written only with accessRequest.retention.afterDecision)
-named "accessrequests status.audit" $AR_CRD '["properties","status","properties","audit"]' \
-  '{"properties":{"decisionRecordedAt":{"format":"date-time","type":"string"},"recordedDecidedAt":{"format":"date-time","type":"string"}},"type":"object"}'
+# This release adds the request id a decision's record is written with, and the decision it belongs to (decisionRequestId, decisionRequestDecidedAt).
+AUDIT_OLD='{"properties":{"decisionRecordedAt":{"format":"date-time","type":"string"},"recordedDecidedAt":{"format":"date-time","type":"string"}},"type":"object"}'
+AUDIT_NEW='{"properties":{"decisionRecordedAt":{"format":"date-time","type":"string"},"decisionRequestDecidedAt":{"format":"date-time","type":"string"},"decisionRequestId":{"type":"string"},"recordedDecidedAt":{"format":"date-time","type":"string"}},"type":"object"}'
+AUDIT_PRIOR=null
+if from_ge 0.16.0 && ! from_ge 0.31.0; then AUDIT_PRIOR="$AUDIT_OLD"; fi
+named "accessrequests status.audit" $AR_CRD '["properties","status","properties","audit"]' "$AUDIT_NEW" "$AUDIT_PRIOR"
 # the expiry of requests nobody decided (written only with accessRequest.retention.undecidedAfter): the date, when it was first shown, the
 # expiry (locked first, then its record), and the rule on the root that refuses a decision once the expiry is locked
 named "accessrequests status.expiry" $AR_CRD '["properties","status","properties","expiry"]' \
@@ -543,6 +547,11 @@ named "userlifecycles status.lastMarkSetAt" $UL_CRD '["properties","status","pro
 named "userlifecycles status.grantsRemovedObservedGeneration" $UL_CRD '["properties","status","properties","grantsRemovedObservedGeneration"]' '{"format":"int64","type":"integer"}'
 named "userlifecycles status.leftTotal" $UL_CRD '["properties","status","properties","leftTotal"]' '{"type":"integer"}'
 named "userlifecycles status.left" $UL_CRD '["properties","status","properties","left"]' '{"items":{"properties":{"apiVersion":{"type":"string"},"kind":{"type":"string"},"name":{"type":"string"},"namespace":{"type":"string"},"reason":{"enum":["Shared","NotDeleted"],"type":"string"}},"required":["apiVersion","kind","name","reason"],"type":"object"},"maxItems":20,"type":"array","x-kubernetes-list-type":"atomic"}'
+# the groups noted at the identity provider before the end of access removes them (userLifecycle.providerGroups)
+named "userlifecycles status.groupRemovalBegun" $UL_CRD '["properties","status","properties","groupRemovalBegun"]' '{"type":"boolean"}'
+named "userlifecycles status.remainingProviderGroups" $UL_CRD '["properties","status","properties","remainingProviderGroups"]' '{"type":"integer"}'
+named "userlifecycles status.removedGroups" $UL_CRD '["properties","status","properties","removedGroups"]' \
+  '{"properties":{"accountID":{"maxLength":255,"type":"string"},"deactivatedAt":{"format":"date-time","type":"string"},"items":{"items":{"properties":{"declaredBy":{"maxLength":300,"type":"string"},"id":{"maxLength":255,"type":"string"},"notedAt":{"format":"date-time","type":"string"},"path":{"maxLength":1024,"type":"string"},"removedAt":{"format":"date-time","type":"string"}},"required":["id","notedAt","path"],"type":"object"},"maxItems":100,"type":"array","x-kubernetes-list-type":"atomic"},"omitted":{"minimum":0,"type":"integer"},"reason":{"enum":["ReadFailed","StoreFailed","AlreadyDeactivated"],"type":"string"},"state":{"enum":["Kept","NotKept","Expired"],"type":"string"}},"required":["state"],"type":"object"}'
 # confirmations: a resend carries neither tokenHash nor username, so spec.required is exactly [submission] now, and the CEL
 # rule below is added to spec's x-kubernetes-validations ("a confirmation is immutable" stays: it is part of the value).
 named "accessrequestconfirmations spec.resend" $CONF_CRD '["properties","spec","properties","resend"]' '{"type":"boolean"}'

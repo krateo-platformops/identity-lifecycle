@@ -128,7 +128,9 @@ Before the controller removes anything that takes the person out of a group, it 
 - While the person is `Active` an entry whose group they are in is dropped.
 - Each entry is kept for `providerGroups.removedKept` from `notedAt`, also while the person is `Deactivated`, also with the step off,
   and never longer than the account. With the last entry the state is `Expired`.
-- Going back to a release without the field drops it. Nobody is put into a group by that.
+- Going back to a release without the field drops it, and it is not noted again for a person who is still deactivated
+  after the next update. Nobody is put into a group by that. Save it before going back, and give the groups back by hand:
+  `kubectl get userlifecycles.identity.krateo.io -o json | jq '[.items[] | select((.status.removedGroups.items // []) | length > 0) | {username: .spec.username, removedGroups: .status.removedGroups}]' > removed-groups.json`
 
 A group is given back with the groups service's "add a person" (see [groups.md](groups.md)), one call per group, with `personId` set
 to `accountID`. It adds the person directly: a declaration that was deleted is not made again. A group that a rule of a sign-in

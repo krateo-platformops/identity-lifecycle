@@ -25,7 +25,7 @@
 #      4. the join GroupMembership of the approved request and its identity-provider user remain;
 #      5. no audit record carries the requesters' personal data;
 #      6. with the OTLP sink DOWN, a request past its window is KEPT with the RetentionBlocked condition
-#         (AuditRecordNotConfirmed) and a Warning event, status.audit is empty; once the sink is back it is
+#         (AuditRecordNotConfirmed) and a Warning event, status.audit has the noted request id only; once the sink is back it is
 #         recorded and deleted.
 set -uo pipefail
 : "${KUBECONFIG:?point KUBECONFIG at a disposable kind cluster}"
@@ -460,7 +460,7 @@ until [ "$(date -u +%s)" -ge $(( UNC_AT + RET_S + 45 )) ]; do sleep 5; done
 exists ar-unc && pass "ar-unc is KEPT $(( $(date -u +%s) - UNC_AT ))s after its decision, past the $RETENTION window, the decision unconfirmed" || fail "ar-unc was deleted without a confirmed record"
 expect "$(blocked ar-unc status)" True "ar-unc: RetentionBlocked is True"
 expect "$(blocked ar-unc reason)" AuditRecordNotConfirmed "ar-unc: the reason is AuditRecordNotConfirmed"
-expect "$(ar ar-unc '{.status.audit}')" "" "ar-unc: status.audit is empty (nothing was confirmed)"
+expect "$(ar ar-unc '{.status.audit}' | jq -c 'keys')" '["decisionRequestDecidedAt","decisionRequestId"]' "ar-unc: status.audit holds the noted request id and no confirmation"
 [ "$(retention_events ar-unc)" -ge 1 ] && pass "ar-unc: a Warning event RetentionBlocked was raised" || fail "no Warning event for ar-unc"
 exists ar-pend && pass "ar-pend is still kept" || fail "ar-pend was deleted"
 kubectl -n "$KS" scale deploy/otel --replicas=1 >/dev/null
