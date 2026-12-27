@@ -30,6 +30,7 @@ func countedLogout() (*flakyLogout, func() int) {
 
 // The sign-out is sent once although a later write of the same pass, or of the next, meets a conflict.
 func TestSignOutOnceWhenADeletionConflicts(t *testing.T) {
+	says := map[string]string{"conflict": "409 Conflict", "control": "500 InternalError"}
 	for name, answer := range map[string]error{
 		"conflict": apierrors.NewConflict(rbacv1.Resource("rolebindings"), "x", nil),
 		"control":  apierrors.NewInternalError(context.Canceled),
@@ -47,6 +48,10 @@ func TestSignOutOnceWhenADeletionConflicts(t *testing.T) {
 				}
 				raw, _ := json.Marshal(cr.Status)
 				t.Logf("after pass %d: %d sign-outs; stored status %s", i, signOuts(), raw)
+				// The status of the pass is written, also when the failure is a conflict: about a binding, not about this object.
+				if c := cr.GetCondition(commonv1.TypeSynced); c.Status != metav1.ConditionFalse || !strings.Contains(c.Message, says[name]) {
+					t.Errorf("pass %d: Synced %+v, want False with %q", i, c, says[name])
+				}
 			}
 			if signOuts() != 1 {
 				t.Errorf("%d sign-outs, want 1", signOuts())
