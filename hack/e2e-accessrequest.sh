@@ -924,7 +924,7 @@ grep -qE '^sub-[0-9a-f]{32}$' <<<"$LSUB" && grep -qE '^[A-Za-z0-9_-]{43}$' <<<"$
 TOK=$LTOK; SUBN=$LSUB
 HASH=$(printf %s "$TOK" | openssl dgst -sha256 -r | cut -d' ' -f1)
 expect "$(kubectl -n $NS get accessrequestsubmission $SUBN -o jsonpath='{.status.tokenHash}')" "$HASH" "the submission stores the token's SHA-256"
-if kubectl -n $NS get accessrequestsubmission $SUBN -o json | grep -q -- "$TOK"; then fail "the token itself is stored"; else pass "the token itself is stored nowhere"; fi
+if kubectl -n $NS get accessrequestsubmission $SUBN -o json | grep -- "$TOK" >/dev/null; then fail "the token itself is stored"; else pass "the token itself is stored nowhere"; fi
 grep -q 'choose your username' <<<"$(curl -sf "$MP/api/v1/message/$(curl -sf "$MP/api/v1/search?query=to:%22$E_ADA%22" | jq -r '.messages[0].ID')" | jq -r .Text)" \
   && pass "the email asks the requester to choose a username" || fail "email text"
 # The same email is multipart/alternative: the text part above, and a branded HTML part with the logo

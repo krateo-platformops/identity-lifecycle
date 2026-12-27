@@ -431,9 +431,12 @@ type external struct {
 	deletions *deletionClock               // when this person's grants or namespaces were last changed (nil: not remembered)
 	back      *passCounter                 // passes in a row with a binding that came back (nil: not counted)
 	sessErr   error                        // this pass: the open sessions could not be read (set by Observe, returned at the end of Update)
-	plainLog  logging.Logger               // the controller's log without this object's name and username: the line the alert reads
-	cameBack  bool                         // this pass found a binding that was deleted before (set by Observe, read by Update)
-	endNotes  string                       // this pass: what Observe said about the person's namespaces (owner unknown, none found), kept by Update's text
+	outErr    error                        // this pass: the time of a sign-out that was sent could not be stored at once (returned at the end of Update)
+	// signedOutAsRead is status.sessionsLoggedOutAt as this pass read it, before Observe takes it away (set by Observe).
+	signedOutAsRead *metav1.Time
+	plainLog        logging.Logger // the controller's log without this object's name and username: the line the alert reads
+	cameBack        bool           // this pass found a binding that was deleted before (set by Observe, read by Update)
+	endNotes        string         // this pass: what Observe said about the person's namespaces (owner unknown, none found), kept by Update's text
 
 	sink      confirmer      // see connector
 	deleteDue bool           // this pass: the account is to be deleted (set by Observe, read by Update)
@@ -805,6 +808,7 @@ func (e *external) observe(ctx context.Context, mg resource.Managed) (reconciler
 	// By the noted id: an account that was renamed is not gone. Once the sign-out is recorded the open sessions are read in the same pass over
 	// the account: one that is there is signed out again by Update, which takes the time anew (the recorded one is unset until then, the
 	// state "sign-out pending": GrantsRemoved is not True, and a pass that is cut off is repeated by the next one).
+	e.signedOutAsRead = cr.Status.SessionsLoggedOutAt.DeepCopy()
 	wantSessions := cr.Spec.IdentityProvider != nil && cr.Status.SessionsLoggedOutAt != nil
 	state, err := idp.Pinned(e.gw, cr.Status.AccountID).AccountState(ctx, cr.Spec.Username, wantSessions)
 	if err != nil {
@@ -818,7 +822,7 @@ func (e *external) observe(ctx context.Context, mg resource.Managed) (reconciler
 	// Only the sessions could not be read: the pass goes on (grants are searched and deleted as usual, the recorded sign-out stays as it
 	// is), GrantsRemoved cannot be True, and the pass ends with the error, so that it is repeated with a back-off.
 	sessionsUnread := wantSessions && state.SessionsErr != nil
-	e.sessErr = nil
+	e.sessErr, e.outErr = nil, nil
 	if sessionsUnread {
 		e.log.Info("Cannot read the open sessions of the account", "username", cr.Spec.Username, "error", state.SessionsErr.Error())
 		e.sessErr = &sessionsUnreadError{err: errortext.With(state.SessionsErr, "the open sessions of the account could not be read at the identity provider")}
@@ -1047,7 +1051,7 @@ func (e *external) Create(ctx context.Context, mg resource.Managed) error {
 // back-channel logout first (kills active sessions immediately), then
 // deletes every RoleBinding/ClusterRoleBinding/identity CR bound to the
 // user so that each service adapter de-provisions the native identity.
-func (e *external) Update(ctx context.Context, mg resource.Managed) error {
+func (e *external) update(ctx context.Context, mg resource.Managed) error {
 	cr, ok := mg.(*userlifecyclev1alpha1.UserLifecycle)
 	if !ok {
 		return errNotUserLifecycle
@@ -1122,6 +1126,9 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 	// as the failure it is, the logout stays pending and is retried. Only with
 	// a hook: the NopGateway logs nobody out.
 	if cr.Spec.IdentityProvider != nil && cr.Status.SessionsLoggedOutAt == nil {
+		if err := e.signOutDue(ctx, cr); err != nil {
+			return err
+		}
 		w, err := gw.Logout(ctx, username)
 		if err != nil {
 			e.emitIdP(ctx, cr, auditActionLogout, "post", w, err)
@@ -1135,6 +1142,11 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 			e.excluded.Add(ctx, auditActionLogout, auditing.ReasonAlreadyApplied, 1)
 		}
 		cr.Status.SessionsLoggedOutAt = ptr.To(metav1.NewTime(e.clock()))
+		if w.Sent() {
+			if err := e.commitSignedOut(ctx, cr); err != nil {
+				return err
+			}
+		}
 	}
 
 	// The clients that still hold the user's consent or an offline session
@@ -1378,6 +1390,9 @@ func (e *external) Update(ctx context.Context, mg resource.Managed) error {
 	}
 	if e.sessErr != nil {
 		errs = append(errs, e.sessErr) // the pass did its work; it is repeated with a back-off
+	}
+	if e.outErr != nil {
+		errs = append(errs, e.outErr) // the same
 	}
 	return collect(errs)
 }

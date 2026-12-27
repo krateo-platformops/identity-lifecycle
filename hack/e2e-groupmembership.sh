@@ -739,7 +739,7 @@ tree_values > $W/values.yaml
 helm install il "$W/identity-lifecycle" -n $NS -f $W/values.yaml --wait --timeout 5m > $W/il.log 2>&1 && pass "identity-lifecycle (this tree, image $IL_IMAGE)" || fatal "app chart: $(tail -5 $W/il.log)"
 until_cmd 24 5 il_ready && pass "identity-lifecycle is Ready" || fatal "identity-lifecycle not Ready"
 sleep 5
-kc -n $NS logs deploy/identity-lifecycle-controller 2>&1 | grep -q "GroupMembership controller starting" && pass "the GroupMembership controller started (the KOG kind is served)" || fail "the GroupMembership controller did not start: $(kc -n $NS logs deploy/identity-lifecycle-controller 2>&1 | grep -i groupmembership | tail -3)"
+kc -n $NS logs deploy/identity-lifecycle-controller 2>&1 | grep "GroupMembership controller starting" >/dev/null && pass "the GroupMembership controller started (the KOG kind is served)" || fail "the GroupMembership controller did not start: $(kc -n $NS logs deploy/identity-lifecycle-controller 2>&1 | grep -i groupmembership | tail -3)"
 
 if [ "$ARM" = back ]; then
   # ARM=back: this tree is installed (above); it goes back to the published UPGRADE_FROM, which already delegates to the KOG.

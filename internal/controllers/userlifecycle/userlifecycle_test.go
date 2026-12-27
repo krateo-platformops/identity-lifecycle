@@ -111,11 +111,12 @@ func newFixture(t *testing.T, gw idp.Gateway) *external {
 		identity)
 
 	return &external{
-		kube: kube,
-		dyn:  dyn,
-		gw:   gw,
-		log:  logging.NewNopLogger(),
-		rec:  plumbingevent.NewNopRecorder(),
+		kube:      kube,
+		apiReader: kube,
+		dyn:       dyn,
+		gw:        gw,
+		log:       logging.NewNopLogger(),
+		rec:       plumbingevent.NewNopRecorder(),
 	}
 }
 

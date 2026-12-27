@@ -1111,7 +1111,7 @@ arm_upgrade_off() {
   ar_snap post2 "$AR_DONE" "$AR_OPEN" "$AR_NEW"
 
   step "U4. with the feature off, an AccountInvitation made anyway (information from the chart and the code: no policy, no role, no controller acts on it)"
-  kubectl -n "$NS" get role,rolebinding -o name 2>/dev/null | grep -qi 'invitation' && fail "an invitation role exists with the feature off" || pass "no invitation role or binding exists in $NS"
+  kubectl -n "$NS" get role,rolebinding -o name 2>/dev/null | grep -i 'invitation' >/dev/null && fail "an invitation role exists with the feature off" || pass "no invitation role or binding exists in $NS"
   refused "a decider is refused: the chart grants the right to invite only when the feature is on" 'forbidden' invite "$UOFF-d" "$UOFFDM"
   refused "the CRD itself still holds: metadata.name must be the username" 'metadata.name must be the username' invite_mismatch "$UOFF" "$UOFFM"
   note_addr "$UOFFM"

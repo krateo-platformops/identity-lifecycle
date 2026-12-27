@@ -22,6 +22,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/krateo-platformops/identity-lifecycle/internal/actionable"
+	"github.com/krateo-platformops/identity-lifecycle/internal/ownconflict"
 	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
 	"github.com/krateo-platformops/provider-runtime/pkg/logging"
 	"github.com/krateo-platformops/provider-runtime/pkg/meta"
@@ -484,6 +485,10 @@ func (e *external) derive(ctx context.Context, cr *groupmembershipv1alpha1.Group
 
 // Create asks the KOG to add the membership, by creating its object.
 func (e *external) Create(ctx context.Context, mg resource.Managed) error {
+	return ownconflict.Keep(e.create(ctx, mg), groupmembershipv1alpha1.GroupMembershipGroupVersionResource.GroupResource(), mg.GetName())
+}
+
+func (e *external) create(ctx context.Context, mg resource.Managed) error {
 	cr, ok := mg.(*groupmembershipv1alpha1.GroupMembership)
 	if !ok {
 		return errNotGroupMembership
@@ -585,6 +590,10 @@ func (e *external) Update(context.Context, resource.Managed) error { return nil 
 // returns an error (the finalizer stays, the pass is retried), Ready says why,
 // and nothing is recorded. No object at all means nothing to leave.
 func (e *external) Delete(ctx context.Context, mg resource.Managed) error {
+	return ownconflict.Keep(e.leave(ctx, mg), groupmembershipv1alpha1.GroupMembershipGroupVersionResource.GroupResource(), mg.GetName())
+}
+
+func (e *external) leave(ctx context.Context, mg resource.Managed) error {
 	cr, ok := mg.(*groupmembershipv1alpha1.GroupMembership)
 	if !ok {
 		return errNotGroupMembership

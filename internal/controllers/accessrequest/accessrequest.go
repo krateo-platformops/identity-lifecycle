@@ -29,6 +29,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 
 	"github.com/krateo-platformops/identity-lifecycle/internal/actionable"
+	"github.com/krateo-platformops/identity-lifecycle/internal/ownconflict"
 	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
 	"github.com/krateo-platformops/provider-runtime/pkg/logging"
 	"github.com/krateo-platformops/provider-runtime/pkg/meta"
@@ -796,7 +797,7 @@ func (e *external) Create(ctx context.Context, mg resource.Managed) error { retu
 // before it; the CRM copy runs after the Keycloak steps and never fails
 // the reconcile.
 func (e *external) Update(ctx context.Context, mg resource.Managed) error {
-	return actionable.Say(mg, e.update(ctx, mg))
+	return ownconflict.Keep(actionable.Say(mg, e.update(ctx, mg)), accessrequestv1alpha1.AccessRequestGroupVersionResource.GroupResource(), mg.GetName())
 }
 
 func (e *external) update(ctx context.Context, mg resource.Managed) error {
@@ -921,6 +922,10 @@ func (e *external) withdrawn(cr *accessrequestv1alpha1.AccessRequest, after stri
 // Delete runs only for a request being deleted that has a CRM copy: a request owns nothing else that its deletion removes. It runs when a request that has a CRM copy is being deleted and the copy is not cleaned up yet: the one cleanup of retention,
 // before the finalizer comes off. Deleting a request still never deletes the Keycloak user.
 func (e *external) Delete(ctx context.Context, mg resource.Managed) error {
+	return ownconflict.Keep(e.cleanUp(ctx, mg), accessrequestv1alpha1.AccessRequestGroupVersionResource.GroupResource(), mg.GetName())
+}
+
+func (e *external) cleanUp(ctx context.Context, mg resource.Managed) error {
 	cr, ok := mg.(*accessrequestv1alpha1.AccessRequest)
 	if !ok {
 		return errNotAccessRequest

@@ -91,7 +91,8 @@ func newByIDFx(t *testing.T, disabled time.Time, objs ...gm) *byIDFx {
 	}
 	dyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
 		map[schema.GroupVersionResource]string{gmGVR: groupmembershipv1alpha1.GroupMembershipKind + "List"}, us...)
-	e := &external{kube: fake.NewClientBuilder().WithScheme(scheme).Build(), dyn: dyn, gw: idp.NopGateway{}, log: logging.NewNopLogger(), rec: plumbingevent.NewNopRecorder()}
+	kube := fake.NewClientBuilder().WithScheme(scheme).Build()
+	e := &external{kube: kube, apiReader: kube, dyn: dyn, gw: idp.NopGateway{}, log: logging.NewNopLogger(), rec: plumbingevent.NewNopRecorder()}
 	d := metav1.NewTime(disabled)
 	cr := &userlifecyclev1alpha1.UserLifecycle{
 		ObjectMeta: metav1.ObjectMeta{Name: "alice"},
