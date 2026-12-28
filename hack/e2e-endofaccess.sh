@@ -661,9 +661,25 @@ expect "$(rg earlier .reason)" "AlreadyDeactivated" "F: the reason"
 expect "$(paths earlier)" "" "F: no entry"
 
 # The API server drops the two fields, as with older CRDs: the list cannot be stored.
+# The change goes through Helm, like every other change of these CRDs: the later upgrades meet no other owner of the fields.
 CRD=userlifecycles.identity.krateo.io
-kubectl get crd $CRD -o json > "$W/ul-crd.json"
-jq 'del(.spec.versions[].schema.openAPIV3Schema.properties.status.properties.removedGroups, .spec.versions[].schema.openAPIV3Schema.properties.status.properties.groupRemovalBegun)' "$W/ul-crd.json" | kubectl replace -f - >/dev/null
+has_list_fields() { kubectl get crd $CRD -o json | jq -c '[.spec.versions[].schema.openAPIV3Schema.properties.status.properties | (has("removedGroups"), has("groupRemovalBegun"))] | unique'; }
+cp -R "$W/identity-lifecycle-crds" "$W/crds-older"
+python3 - "$W/crds-older/templates/identity.krateo.io_userlifecycles.yaml" <<'PYEOF'
+import sys
+out, skip = [], None
+for line in open(sys.argv[1]):
+    indent = len(line) - len(line.lstrip())
+    if skip is not None and (not line.strip() or indent > skip):
+        continue
+    skip = indent if line.strip() in ("removedGroups:", "groupRemovalBegun:") else None
+    if skip is None:
+        out.append(line)
+open(sys.argv[1], "w").writelines(out)
+PYEOF
+expect "$(has_list_fields)" "[true]" "D: control: the CRD has the two fields"
+helm upgrade il-crds "$W/crds-older" -n krateo-system --wait --timeout 2m > "$W/crds-older.log" 2>&1 || { fail "D: the CRD without the two fields"; cat "$W/crds-older.log"; }
+expect "$(has_list_fields)" "[false]" "D: control: the CRD is without the two fields"
 nap 5
 newperson heldperson noted-a
 HELD_NS=held-ns
@@ -683,7 +699,8 @@ echo "D: the group was gone $out s after the start of the deactivation"
 pg_held() { kubectl get userlifecycle held -o jsonpath="{.status.conditions[?(@.type==\"ProviderGroupsRemoved\")].message}"; }
 expect "$(pg_held | grep -c 'without keeping a list')" "1" "D: the condition says so"
 expect "$(kubectl get events -A -o json | jq '[.items[] | select(.reason == "IdentityProviderGroupsNotKept" and .involvedObject.name == "held")] | length')" "1" "D: one Warning event"
-kubectl replace -f <(kubectl get crd $CRD -o json | jq --slurpfile o "$W/ul-crd.json" '.spec = $o[0].spec') >/dev/null || fail "D: the CRD could not be restored"
+helm upgrade il-crds "$W/identity-lifecycle-crds" -n krateo-system --wait --timeout 2m > "$W/crds-restored.log" 2>&1 || { fail "D: the CRD could not be restored"; cat "$W/crds-restored.log"; }
+expect "$(has_list_fields)" "[true]" "D: the CRD has the two fields again"
 
 if CTRL_LOGS="$(kubectl -n krateo-system logs deploy/identity-lifecycle-controller --all-containers --tail=-1 2>&1)" && [ -n "$CTRL_LOGS" ]; then
   expect "$(printf '%s\n' "$CTRL_LOGS" | grep -ci forbidden)" "0" "no Forbidden in the controller logs"
