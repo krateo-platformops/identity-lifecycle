@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
@@ -75,13 +76,11 @@ func (e *external) removedDecided(cr *userlifecyclev1alpha1.UserLifecycle) bool 
 // classifyRemoval marks a deactivation at its first pass, from what was stored before it. A deactivation that an earlier pass saw
 // without marking it may have removed memberships already: it gets no list.
 func (e *external) classifyRemoval(cr *userlifecyclev1alpha1.UserLifecycle, storedDeactivatedAt *metav1.Time, storedPhase string) {
-	if cr.Status.GroupRemovalBegun != nil || cr.Status.DeactivatedAt == nil {
+	if b := cr.Status.GroupRemovalBegun; (b != nil && *b) || cr.Status.DeactivatedAt == nil {
 		return
 	}
-	// Memory too: an API server with older CRDs does not keep the mark.
-	key := pendingKey(cr)
-	// This process already removed groups without a list. A stored object without the mark (CRDs that did not keep it then)
-	// does not mean that nothing was removed.
+	// This process already removed groups without a list. A stored object that does not say so (CRDs that did not keep it then, or a
+	// status of that pass that was not written) does not mean that nothing was removed.
 	if noList := e.noListKey(cr); e.warned.has(noList) {
 		reason := userlifecyclev1alpha1.RemovedGroupsStoreFailed
 		if e.warned.has(noList + "/" + userlifecyclev1alpha1.RemovedGroupsReadFailed) {
@@ -90,6 +89,11 @@ func (e *external) classifyRemoval(cr *userlifecyclev1alpha1.UserLifecycle, stor
 		cr.Status.GroupRemovalBegun, cr.Status.RemovedGroups = ptr.To(true), e.withoutList(cr, reason)
 		return
 	}
+	if cr.Status.GroupRemovalBegun != nil {
+		return
+	}
+	// Memory too: an API server with older CRDs does not keep the mark.
+	key := pendingKey(cr)
 	seen := storedDeactivatedAt != nil || storedPhase == userlifecyclev1alpha1.PhaseDeprovisioning || storedPhase == userlifecyclev1alpha1.PhaseDeprovisioned
 	if !seen || e.warned.has(key) {
 		cr.Status.GroupRemovalBegun = ptr.To(false)
@@ -178,9 +182,12 @@ func (e *external) removedDue(cr *userlifecyclev1alpha1.UserLifecycle, names per
 
 // noteRemovedGroups makes and stores the list, before anything that takes the person out of a group. hold says that the list is
 // not stored and it is too early to go on without it: no membership object is deleted and no group is left in this pass.
-func (e *external) noteRemovedGroups(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, names personNames) (hold bool) {
+//
+// A conflict is no failure to store: the object changed since it was read. Nothing is given up for it, however long ago the account was
+// disabled; hold is true, and the error ends the pass as a conflict, so that the next one starts from the newer object.
+func (e *external) noteRemovedGroups(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, names personNames) (hold bool, err error) {
 	if !e.providerGroupsOn() || e.removedDecided(cr) {
-		return false
+		return false, nil
 	}
 	leaver := e.leaverOfGroups(cr, names)
 	if leaver == nil {
@@ -189,7 +196,7 @@ func (e *external) noteRemovedGroups(ctx context.Context, cr *userlifecyclev1alp
 		if cr.Status.RemovedGroups != nil {
 			cr.Status.RemovedGroups = e.withoutList(cr, userlifecyclev1alpha1.RemovedGroupsReadFailed)
 		}
-		return false
+		return false, nil
 	}
 	since, stored := e.disabledSince(cr)
 	if !stored {
@@ -207,7 +214,7 @@ func (e *external) noteRemovedGroups(ctx context.Context, cr *userlifecyclev1alp
 	if errors.Is(err, idp.ErrUserNotFound) {
 		// The list is never kept longer than the account.
 		cr.Status.RemovedGroups, cr.Status.GroupRemovalBegun = nil, ptr.To(true)
-		return false
+		return false, nil
 	}
 	var decls []declaration
 	if err == nil {
@@ -215,22 +222,24 @@ func (e *external) noteRemovedGroups(ctx context.Context, cr *userlifecyclev1alp
 	}
 	if err != nil {
 		e.log.Info("Cannot read the groups of the account, or what declares them, to note them", "error", err.Error())
-		if !hold {
-			e.giveUpList(ctx, cr, userlifecyclev1alpha1.RemovedGroupsReadFailed)
+		if hold {
+			return true, nil
 		}
-		return hold
+		return e.giveUpList(ctx, cr, userlifecyclev1alpha1.RemovedGroupsReadFailed)
 	}
 
 	r := e.newList(cr, cr.Status.RemovedGroups, list, decls)
-	if err := e.storeRemoved(ctx, cr, r); err != nil {
+	if err := e.storeRemoved(ctx, cr, r); apierrors.IsConflict(err) {
+		return true, newerStored(cr)
+	} else if err != nil {
 		e.log.Info("Cannot store the list of the person's groups", "error", err.Error())
-		if !hold {
-			e.giveUpList(ctx, cr, userlifecyclev1alpha1.RemovedGroupsStoreFailed)
+		if hold {
+			return true, nil
 		}
-		return hold
+		return e.giveUpList(ctx, cr, userlifecyclev1alpha1.RemovedGroupsStoreFailed)
 	}
 	cr.Status.RemovedGroups, cr.Status.GroupRemovalBegun = r, ptr.To(true)
-	return false
+	return false, nil
 }
 
 // newList: the direct groups that are not kept by the settings, merged with what an earlier deactivation of the same account noted.
@@ -278,11 +287,14 @@ func (e *external) newList(cr *userlifecyclev1alpha1.UserLifecycle, before *user
 	return r
 }
 
-// giveUpList: the groups are removed without a list. Said in the status, in the condition and in one Warning event.
-func (e *external) giveUpList(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, reason string) {
+// giveUpList: the groups are removed without a list. Said in the status, in the condition and in one Warning event. On an object that
+// changed since it was read nothing is decided (see noteRemovedGroups).
+func (e *external) giveUpList(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, reason string) (hold bool, err error) {
 	r := e.withoutList(cr, reason)
 	// Kept in the object whether or not this write works: the runtime writes the status after the pass.
-	if err := e.storeRemoved(ctx, cr, r); err != nil {
+	if err := e.storeRemoved(ctx, cr, r); apierrors.IsConflict(err) {
+		return true, newerStored(cr)
+	} else if err != nil {
 		e.log.Info("Cannot store that no list of the person's groups is kept", "error", err.Error())
 	}
 	cr.Status.RemovedGroups, cr.Status.GroupRemovalBegun = r, ptr.To(true)
@@ -293,6 +305,7 @@ func (e *external) giveUpList(ctx context.Context, cr *userlifecyclev1alpha1.Use
 		e.rec.Event(cr, plumbingevent.Warning(reasonGroupsNotKept, actionLeaveGroup,
 			fmt.Errorf("user %q: %s (%s); the audit records name the removals", cr.Spec.Username, noListText, reason)))
 	}
+	return false, nil
 }
 
 func holdKey(cr *userlifecyclev1alpha1.UserLifecycle) string { return "group-hold/" + string(cr.UID) }

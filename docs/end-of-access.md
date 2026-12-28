@@ -122,6 +122,8 @@ Before the controller removes anything that takes the person out of a group, it 
   interval. The limit is on the waiting only: as long as no membership was removed the list is made whenever it can be. After the
   2 minutes the groups are removed without a list: state `NotKept`, the message of `ProviderGroupsRemoved` says so, and one
   `Warning` event (`IdentityProviderGroupsNotKept`). Where no time can be stored the 2 minutes count from the first try of the running controller, so a restart meanwhile starts them again.
+  An object that was changed by somebody else in the same moment is not a list that cannot be stored: it is read again, and nothing is
+  given up for it.
 - Switching the step on also applies to people who are `Deactivated` already: they are taken out of the groups they are still in,
   within a poll interval, and those groups are not noted (`NotKept`, `AlreadyDeactivated`). Look at these people's groups at the
   identity provider before switching it on, and write down what may have to be given back.

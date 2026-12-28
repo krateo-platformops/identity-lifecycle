@@ -671,3 +671,108 @@ func TestRemovedGroupsListedAgainAfterAFailedEnable(t *testing.T) {
 	// Nothing left a group while they could not be read: both are listed now.
 	expectList(t, x.list(t), "Kept", "", "/devs+", "/new+")
 }
+
+// conflictAt answers the writes of the list that say state with a conflict, as an API server does for an object that changed.
+func conflictAt(state string, left *int) interceptor.Funcs {
+	return interceptor.Funcs{SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, p client.Patch, o ...client.SubResourcePatchOption) error {
+		data, _ := p.Data(obj)
+		if strings.Contains(string(data), `"removedGroups"`) {
+			switch {
+			case strings.Contains(string(data), `"state":"`+state+`"`) && *left > 0:
+				*left--
+				return apierrors.NewConflict(schema.GroupResource{Group: userlifecyclev1alpha1.UserLifecycleGroupVersionKind.Group, Resource: "userlifecycles"}, obj.GetName(), errors.New("changed"))
+			case state == "NotKept" && strings.Contains(string(data), `"state":"Kept"`):
+				return errors.New("refused")
+			}
+		}
+		return c.SubResource(sub).Patch(ctx, obj, p, o...)
+	}}
+}
+
+// Long after the two minutes, a write of the list that meets a newer object gives nothing up: the list is made at the next pass.
+func TestRemovedGroupsConflictAfterTheLimitGivesNothingUp(t *testing.T) {
+	left := 2
+	funcs := conflictAt("Kept", &left)
+	gw := newGroupGateway("/a", "/b")
+	gw.listErr = errors.New("unexpected status 503")
+	x := newRemovedFx(t, gw, &funcs)
+	object := x.addMembershipObject(t)
+	x.passes(t, 1)
+	gw.listErr = nil
+	x.e.warned, x.e.back = &onceSet{}, &passCounter{}
+	x.now = x.now.Add(5 * time.Minute)
+	for want := 1; want >= 0; want-- {
+		// The pass ends as a conflict, so it is repeated at once and not at the next poll.
+		res, err := x.r.Reconcile(t.Context(), reconcile.Request{NamespacedName: x.key})
+		//nolint:staticcheck // the runtime answers a conflict with a rate-limited requeue
+		if err != nil || !res.Requeue || res.RequeueAfter != 0 {
+			t.Fatalf("the pass answered %+v, %v", res, err)
+		}
+		if left != want || len(gw.removed) != 0 || !object() || x.list(t) != nil || x.events.count(reasonGroupsNotKept) != 0 {
+			t.Fatalf("conflicts left %d, removed %v, membership object there %v, list %+v, %d events", left, gw.removed, object(), x.list(t),
+				x.events.count(reasonGroupsNotKept))
+		}
+	}
+	x.passes(t, 4)
+	expectList(t, x.list(t), "Kept", "", "/a+", "/b+")
+	if n := x.events.count(reasonGroupsNotKept); n != 0 || object() {
+		t.Fatalf("%d events, membership object there %v", n, object())
+	}
+}
+
+// The same for the write that says that there is no list: nothing is decided on an object that changed.
+func TestRemovedGroupsConflictWhileGivingUp(t *testing.T) {
+	left := 1
+	funcs := conflictAt("NotKept", &left)
+	gw := newGroupGateway("/devs")
+	x := newRemovedFx(t, gw, &funcs)
+	x.passes(t, 1)
+	x.now = x.now.Add(2 * time.Minute)
+	x.passes(t, 1)
+	if left != 0 || len(gw.removed) != 0 || x.events.count(reasonGroupsNotKept) != 0 {
+		t.Fatalf("conflicts left %d, removed %v, %d events", left, gw.removed, x.events.count(reasonGroupsNotKept))
+	}
+	x.passes(t, 3)
+	expectList(t, x.list(t), "NotKept", "StoreFailed")
+	if n := x.events.count(reasonGroupsNotKept); n != 1 || !slices.Contains(gw.removed, "id-devs") {
+		t.Fatalf("%d events, removed %v", n, gw.removed)
+	}
+}
+
+// The groups were removed without a list and no status of that pass was written: a later pass still says so.
+func TestRemovedGroupsNotKeptIsSaidAfterALostStatus(t *testing.T) {
+	refusing, losing := true, false
+	conflict := func(obj client.Object) error {
+		return apierrors.NewConflict(schema.GroupResource{Group: userlifecyclev1alpha1.UserLifecycleGroupVersionKind.Group, Resource: "userlifecycles"}, obj.GetName(), errors.New("changed"))
+	}
+	gw := newGroupGateway("/devs")
+	x := newRemovedFx(t, gw, &interceptor.Funcs{
+		SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, p client.Patch, o ...client.SubResourcePatchOption) error {
+			if data, _ := p.Data(obj); refusing && strings.Contains(string(data), `"removedGroups"`) {
+				return errors.New("refused")
+			}
+			if losing {
+				return conflict(obj)
+			}
+			return c.SubResource(sub).Patch(ctx, obj, p, o...)
+		},
+		SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, o ...client.SubResourceUpdateOption) error {
+			if losing {
+				return conflict(obj)
+			}
+			return c.SubResource(sub).Update(ctx, obj, o...)
+		},
+	})
+	x.passes(t, 1)
+	x.now, losing = x.now.Add(2*time.Minute), true
+	cr := x.passes(t, 1)
+	if b := cr.Status.GroupRemovalBegun; !slices.Contains(gw.removed, "id-devs") || cr.Status.RemovedGroups != nil || b == nil || *b {
+		t.Fatalf("control: removed %v, list %+v, mark %v", gw.removed, cr.Status.RemovedGroups, b)
+	}
+	refusing, losing = false, false
+	cr = x.passes(t, 2)
+	expectList(t, cr.Status.RemovedGroups, "NotKept", "StoreFailed")
+	if b := cr.Status.GroupRemovalBegun; b == nil || !*b || x.events.count(reasonGroupsNotKept) != 1 {
+		t.Fatalf("mark %v, %d events", b, x.events.count(reasonGroupsNotKept))
+	}
+}

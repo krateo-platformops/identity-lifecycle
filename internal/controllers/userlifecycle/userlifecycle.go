@@ -1317,7 +1317,11 @@ func (e *external) update(ctx context.Context, mg resource.Managed) error {
 
 	// The person's groups are noted and stored before anything that takes them out of one; while that cannot be done, and for a
 	// limited time, the membership objects and the groups are left. Nothing above, and no other identity, waits for it.
-	held := e.noteRemovedGroups(ctx, cr, names)
+	// When the object changed since it was read, they are left too, and the pass ends as a conflict.
+	held, err := e.noteRemovedGroups(ctx, cr, names)
+	if err != nil {
+		errs = append(errs, err)
+	}
 
 	for _, item := range found.identities {
 		if item.terminating || (held && e.membershipObject(item)) {
