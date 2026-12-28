@@ -556,7 +556,7 @@ way_back() { # way_back BY_NAME_OBJECT (il-bob, /tenants/il-sub) DESCRIPTION: th
       # NAME is made and is a Member (with userId and groupPath); then the object by accountId is deleted (the person stays: the other one
       # holds the membership); then the way back. The person is sampled once a second through all of it, with a control that sees a gap.
       helm upgrade il-crds "$W/identity-lifecycle-crds" -n $NS --wait > $W/wfw1.log 2>&1 && helm upgrade il "$W/identity-lifecycle" -n $NS -f $W/values.yaml --wait --timeout 5m > $W/wfw2.log 2>&1 \
-        && pass "W. forward again to this tree" || fail "W. forward again: $(tail -3 $W/wfw1.log $W/wfw2.log)"
+        && pass "W. forward again to this tree" || fail "W. forward again: $(tail -n 3 $W/wfw1.log) $(tail -n 3 $W/wfw2.log)"
       until_cmd 24 5 il_ready
       gm_id_yaml w-id2 $NS "$WP_ID" /il-flat | kc apply -f - >/dev/null
       until_cmd 72 5 phase_is w-id2 Member && in_group il-up-id /il-flat && pass "W. order: the object by accountId is Member again" || fail "W. order: w-id2 $(gm_phase w-id2)"

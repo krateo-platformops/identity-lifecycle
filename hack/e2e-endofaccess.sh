@@ -781,9 +781,17 @@ OLD=0.30.0
 CHARTS=oci://ghcr.io/krateo-platformops/charts
 sed '/^image:/,/pullPolicy:/d' "$W/values-groups.yaml" > "$W/values-old.yaml"
 expect "$(grep -c 'repository:' "$W/values-old.yaml")" "0" "the values for $OLD name no image of this tree"
-helm upgrade il-crds "$CHARTS/identity-lifecycle-crds" --version "$OLD" -n krateo-system --wait --timeout 5m > "$W/old-crds.log" 2>&1 \
-  && helm upgrade il "$CHARTS/identity-lifecycle" --version "$OLD" -n krateo-system -f "$W/values-old.yaml" --wait --timeout 5m > "$W/old.log" 2>&1 \
-  && pass "back to $OLD" || { fail "the way back to $OLD"; tail -5 "$W/old-crds.log" "$W/old.log"; }
+# The published charts are downloaded first, with repeats: a registry that does not answer for a moment is no result about the way back.
+for c in identity-lifecycle-crds identity-lifecycle; do
+  for try in 1 2 3 4; do
+    helm pull "$CHARTS/$c" --version "$OLD" --destination "$W" > "$W/old-pull.log" 2>&1 && break
+    echo "download $try of $c $OLD failed: $(tail -n 2 "$W/old-pull.log")"; sleep 20
+  done
+  [ -s "$W/$c-$OLD.tgz" ] || fail "the published $c $OLD could not be downloaded"
+done
+helm upgrade il-crds "$W/identity-lifecycle-crds-$OLD.tgz" -n krateo-system --wait --timeout 5m > "$W/old-crds.log" 2>&1 \
+  && helm upgrade il "$W/identity-lifecycle-$OLD.tgz" -n krateo-system -f "$W/values-old.yaml" --wait --timeout 5m > "$W/old.log" 2>&1 \
+  && pass "back to $OLD" || { fail "the way back to $OLD"; tail -n 5 "$W/old-crds.log"; tail -n 5 "$W/old.log"; }
 command kubectl -n krateo-system rollout status deploy/identity-lifecycle-controller --timeout=5m >/dev/null
 expect "$(kubectl -n krateo-system get deploy identity-lifecycle-controller -o jsonpath='{.spec.template.spec.containers[0].image}' | grep -c ":$OLD")" "1" "control: the controller runs $OLD"
 field_gone() { wake stopped; [ "$(kubectl get userlifecycle stopped -o json | jq '.status | has("removedGroups")')" = false ]; }
