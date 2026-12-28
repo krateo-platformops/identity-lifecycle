@@ -127,8 +127,7 @@ func (s *Server) fileConfirmation(w http.ResponseWriter, r *http.Request, body [
 		return
 	}
 	if rule := s.cfg.Rules.Rule(in.Username); rule != "" {
-		b, _ := json.Marshal(map[string]any{"error": "invalid request", "fields": []string{"username"}, "rule": rule})
-		s.reply(w, http.StatusBadRequest, append(b, '\n'))
+		s.reply(w, http.StatusBadRequest, line(invalidAnswer{Error: "invalid request", Fields: []string{"username"}, Rule: rule}))
 		return
 	}
 	hash := tokenHash(in.Token)
@@ -196,12 +195,11 @@ func (s *Server) fileConfirmation(w http.ResponseWriter, r *http.Request, body [
 		// start, so its timing does not tell an unknown link from a wrong token.
 		s.padTo(r.Context(), start, s.cfg.ExpiredFloor)
 	}
-	out := map[string]string{"status": status}
+	out := linkAnswer{Status: status}
 	if status == StatusFiled {
-		out["username"] = username
+		out.Username = &username
 	}
-	b, _ := json.Marshal(out)
-	s.reply(w, http.StatusOK, append(b, '\n'))
+	s.reply(w, http.StatusOK, line(out))
 }
 
 // hold re-reads the ticket by name until it is answered or HoldTimeout (or

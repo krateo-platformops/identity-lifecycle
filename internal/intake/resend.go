@@ -2,7 +2,6 @@ package intake
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"time"
 
@@ -65,8 +64,7 @@ func (s *Server) config(w http.ResponseWriter, r *http.Request) {
 	if body.ResendEnabled {
 		body.ResendIntervalSeconds = int64(s.cfg.ResendInterval / time.Second)
 	}
-	b, _ := json.Marshal(body)
-	s.reply(w, http.StatusOK, append(b, '\n'))
+	s.reply(w, http.StatusOK, line(body))
 }
 
 // resendRequest is the resend's body.

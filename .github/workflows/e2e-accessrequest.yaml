@@ -20,6 +20,9 @@ on:
       - hack/e2e-accessrequest-decision-record.sh
       - hack/e2e-accessrequest-owner-unproven.sh
       - hack/audit-lines.sh
+      - hack/openapi-served.py
+      - hack/openapi-rows.sh
+      - hack/openapi-route.sh
       - hack/audit-lines-selftest.sh
       - hack/e2e-upgrade-arm.sh
       - .github/workflows/e2e-accessrequest.yaml
@@ -73,6 +76,7 @@ jobs:
     env:
       UPGRADE_FROM: ${{ matrix.from && (inputs.from_version || matrix.from) || '' }}
       SAAS_COMMIT: 0671dd0804e68a40408730de4664efdeb5028205
+      OPENAPI_GATEWAY: "1"  # the intake's document through the chart's route too (fresh arm)
       AUTHN_VERSION: "0.61.0"
       REALM_VERSION: "0.26.0"
       # Empty: the script's own (26.8.3). One arm keeps a version from before the kc-admin-api scope.

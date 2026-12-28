@@ -167,10 +167,10 @@ func TestSweepLoopCoversEveryLimiterAndEndsWithItsContext(t *testing.T) {
 	f := newFixture(t)
 	s := f.srv
 	ls := s.limiters()
-	if len(ls) != 5 {
-		t.Fatalf("want the five per-client limiters (form, page, resend, config, token), got %d", len(ls))
+	if len(ls) != 6 {
+		t.Fatalf("want the six per-client limiters (form, page, resend, config, document, token), got %d", len(ls))
 	}
-	want := map[*limiter]string{s.form.client: "form", s.page.client: "page", s.resendPair.client: "resend", s.cfgBuckets.client: "config", s.token: "token"}
+	want := map[*limiter]string{s.form.client: "form", s.page.client: "page", s.resendPair.client: "resend", s.cfgBuckets.client: "config", s.docBuckets.client: "document", s.token: "token"}
 	c := newFakeClock()
 	for _, l := range ls {
 		if _, ok := want[l]; !ok {

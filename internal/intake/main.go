@@ -166,6 +166,7 @@ func Main(args []string, build string) int {
 		TrustedProxies:            nets,
 		HubSpotSecret:             secret,
 		Consent:                   catalog,
+		Version:                   build,
 		Verifier:                  Verifier{PublicBaseURL: *publicBase, AllowV2: *allowV2, V2TimestampField: *v2Field, V2MaxSkew: *v2Skew},
 	}, kube, func(msg string, kv ...any) { logger.Info(msg, kv...) })
 	srv.SetWarn(func(msg string, kv ...any) { logger.Warn(msg, kv...) })

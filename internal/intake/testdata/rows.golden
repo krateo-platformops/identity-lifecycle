@@ -1,0 +1,2677 @@
+== on | GET /request-access/api/v1/requests
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== on | HEAD /request-access/api/v1/requests
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== on | POST /request-access/api/v1/requests
+status 415
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"unsupported media type\"}\n"
+== on | PUT /request-access/api/v1/requests
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== on | PATCH /request-access/api/v1/requests
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== on | DELETE /request-access/api/v1/requests
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== on | OPTIONS /request-access/api/v1/requests
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== on | GET /request-access/api/v1/hubspot
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== on | HEAD /request-access/api/v1/hubspot
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== on | POST /request-access/api/v1/hubspot
+status 415
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"unsupported media type\"}\n"
+== on | PUT /request-access/api/v1/hubspot
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== on | PATCH /request-access/api/v1/hubspot
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== on | DELETE /request-access/api/v1/hubspot
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== on | OPTIONS /request-access/api/v1/hubspot
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== on | GET /request-access/api/v1/username-checks
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== on | HEAD /request-access/api/v1/username-checks
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== on | POST /request-access/api/v1/username-checks
+status 415
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"unsupported media type\"}\n"
+== on | PUT /request-access/api/v1/username-checks
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== on | PATCH /request-access/api/v1/username-checks
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== on | DELETE /request-access/api/v1/username-checks
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== on | OPTIONS /request-access/api/v1/username-checks
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== on | GET /request-access/api/v1/confirmations
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== on | HEAD /request-access/api/v1/confirmations
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== on | POST /request-access/api/v1/confirmations
+status 415
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"unsupported media type\"}\n"
+== on | PUT /request-access/api/v1/confirmations
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== on | PATCH /request-access/api/v1/confirmations
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== on | DELETE /request-access/api/v1/confirmations
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== on | OPTIONS /request-access/api/v1/confirmations
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== on | GET /request-access/api/v1/resend
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== on | HEAD /request-access/api/v1/resend
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== on | POST /request-access/api/v1/resend
+status 415
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"unsupported media type\"}\n"
+== on | PUT /request-access/api/v1/resend
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== on | PATCH /request-access/api/v1/resend
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== on | DELETE /request-access/api/v1/resend
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== on | OPTIONS /request-access/api/v1/resend
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== on | GET /request-access/api/v1/config
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"confirmationTtlSeconds\":3600,\"resendEnabled\":true,\"resendIntervalSeconds\":60,\"consent\":{\"defaultLanguage\":\"en\",\"processing\":{\"current\":\"2026-12\",\"texts\":[{\"version\":\"2026-12/en\",\"language\":\"en\",\"text\":\"EXAMPLE processing text\"},{\"version\":\"2026-12/it\",\"language\":\"it\",\"text\":\"ESEMPIO testo\"}]},\"newsletter\":{\"current\":\"2026-12\",\"texts\":[{\"version\":\"2026-12/en\",\"language\":\"en\",\"text\":\"EXAMPLE newsletter text\"}]}}}\n"
+== on | HEAD /request-access/api/v1/config
+status 405
+header Allow: GET
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== on | POST /request-access/api/v1/config
+status 405
+header Allow: GET
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== on | PUT /request-access/api/v1/config
+status 405
+header Allow: GET
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== on | PATCH /request-access/api/v1/config
+status 405
+header Allow: GET
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== on | DELETE /request-access/api/v1/config
+status 405
+header Allow: GET
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== on | OPTIONS /request-access/api/v1/config
+status 405
+header Allow: GET
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== on | GET /healthz
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"status\":\"ok\"}\n"
+== on | HEAD /healthz
+status 405
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== on | POST /healthz
+status 405
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== on | PUT /healthz
+status 405
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== on | PATCH /healthz
+status 405
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== on | DELETE /healthz
+status 405
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== on | OPTIONS /healthz
+status 405
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== on | GET /
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | HEAD /
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | POST /
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | PUT /
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | PATCH /
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | DELETE /
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | OPTIONS /
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | GET /request-access
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | HEAD /request-access
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | POST /request-access
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | PUT /request-access
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | PATCH /request-access
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | DELETE /request-access
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | OPTIONS /request-access
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | GET /request-access/api/v1
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | HEAD /request-access/api/v1
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | POST /request-access/api/v1
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | PUT /request-access/api/v1
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | PATCH /request-access/api/v1
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | DELETE /request-access/api/v1
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | OPTIONS /request-access/api/v1
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | GET /request-access/api/v1/
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | HEAD /request-access/api/v1/
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | POST /request-access/api/v1/
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | PUT /request-access/api/v1/
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | PATCH /request-access/api/v1/
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | DELETE /request-access/api/v1/
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | OPTIONS /request-access/api/v1/
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | GET /request-access/api/v1/nothing
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | HEAD /request-access/api/v1/nothing
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | POST /request-access/api/v1/nothing
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | PUT /request-access/api/v1/nothing
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | PATCH /request-access/api/v1/nothing
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | DELETE /request-access/api/v1/nothing
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | OPTIONS /request-access/api/v1/nothing
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | GET /request-access/api/v1/requests/
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | HEAD /request-access/api/v1/requests/
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | POST /request-access/api/v1/requests/
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | PUT /request-access/api/v1/requests/
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | PATCH /request-access/api/v1/requests/
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | DELETE /request-access/api/v1/requests/
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | OPTIONS /request-access/api/v1/requests/
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | GET /request-access/api/v1/config/
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | HEAD /request-access/api/v1/config/
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | POST /request-access/api/v1/config/
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | PUT /request-access/api/v1/config/
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | PATCH /request-access/api/v1/config/
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | DELETE /request-access/api/v1/config/
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | OPTIONS /request-access/api/v1/config/
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | GET /request-access/api/v1//requests
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | HEAD /request-access/api/v1//requests
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | POST /request-access/api/v1//requests
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | PUT /request-access/api/v1//requests
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | PATCH /request-access/api/v1//requests
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | DELETE /request-access/api/v1//requests
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | OPTIONS /request-access/api/v1//requests
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | GET /request-access/api/v1/x/../config
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | HEAD /request-access/api/v1/x/../config
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | POST /request-access/api/v1/x/../config
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | PUT /request-access/api/v1/x/../config
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | PATCH /request-access/api/v1/x/../config
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | DELETE /request-access/api/v1/x/../config
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | OPTIONS /request-access/api/v1/x/../config
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | GET /REQUEST-ACCESS/API/V1/CONFIG
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | HEAD /REQUEST-ACCESS/API/V1/CONFIG
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | POST /REQUEST-ACCESS/API/V1/CONFIG
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | PUT /REQUEST-ACCESS/API/V1/CONFIG
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | PATCH /REQUEST-ACCESS/API/V1/CONFIG
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | DELETE /REQUEST-ACCESS/API/V1/CONFIG
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== on | OPTIONS /REQUEST-ACCESS/API/V1/CONFIG
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | GET /request-access/api/v1/requests
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== off | HEAD /request-access/api/v1/requests
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== off | POST /request-access/api/v1/requests
+status 415
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"unsupported media type\"}\n"
+== off | PUT /request-access/api/v1/requests
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== off | PATCH /request-access/api/v1/requests
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== off | DELETE /request-access/api/v1/requests
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== off | OPTIONS /request-access/api/v1/requests
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== off | GET /request-access/api/v1/hubspot
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | HEAD /request-access/api/v1/hubspot
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | POST /request-access/api/v1/hubspot
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | PUT /request-access/api/v1/hubspot
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | PATCH /request-access/api/v1/hubspot
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | DELETE /request-access/api/v1/hubspot
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | OPTIONS /request-access/api/v1/hubspot
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | GET /request-access/api/v1/username-checks
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== off | HEAD /request-access/api/v1/username-checks
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== off | POST /request-access/api/v1/username-checks
+status 415
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"unsupported media type\"}\n"
+== off | PUT /request-access/api/v1/username-checks
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== off | PATCH /request-access/api/v1/username-checks
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== off | DELETE /request-access/api/v1/username-checks
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== off | OPTIONS /request-access/api/v1/username-checks
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== off | GET /request-access/api/v1/confirmations
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== off | HEAD /request-access/api/v1/confirmations
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== off | POST /request-access/api/v1/confirmations
+status 415
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"unsupported media type\"}\n"
+== off | PUT /request-access/api/v1/confirmations
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== off | PATCH /request-access/api/v1/confirmations
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== off | DELETE /request-access/api/v1/confirmations
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== off | OPTIONS /request-access/api/v1/confirmations
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== off | GET /request-access/api/v1/resend
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | HEAD /request-access/api/v1/resend
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | POST /request-access/api/v1/resend
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | PUT /request-access/api/v1/resend
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | PATCH /request-access/api/v1/resend
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | DELETE /request-access/api/v1/resend
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | OPTIONS /request-access/api/v1/resend
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | GET /request-access/api/v1/config
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | HEAD /request-access/api/v1/config
+status 405
+header Allow: GET
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== off | POST /request-access/api/v1/config
+status 405
+header Allow: GET
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== off | PUT /request-access/api/v1/config
+status 405
+header Allow: GET
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== off | PATCH /request-access/api/v1/config
+status 405
+header Allow: GET
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== off | DELETE /request-access/api/v1/config
+status 405
+header Allow: GET
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== off | OPTIONS /request-access/api/v1/config
+status 405
+header Allow: GET
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== off | GET /healthz
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"status\":\"ok\"}\n"
+== off | HEAD /healthz
+status 405
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== off | POST /healthz
+status 405
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== off | PUT /healthz
+status 405
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== off | PATCH /healthz
+status 405
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== off | DELETE /healthz
+status 405
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== off | OPTIONS /healthz
+status 405
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== off | GET /
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | HEAD /
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | POST /
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | PUT /
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | PATCH /
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | DELETE /
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | OPTIONS /
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | GET /request-access
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | HEAD /request-access
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | POST /request-access
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | PUT /request-access
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | PATCH /request-access
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | DELETE /request-access
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | OPTIONS /request-access
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | GET /request-access/api/v1
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | HEAD /request-access/api/v1
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | POST /request-access/api/v1
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | PUT /request-access/api/v1
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | PATCH /request-access/api/v1
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | DELETE /request-access/api/v1
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | OPTIONS /request-access/api/v1
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | GET /request-access/api/v1/
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | HEAD /request-access/api/v1/
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | POST /request-access/api/v1/
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | PUT /request-access/api/v1/
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | PATCH /request-access/api/v1/
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | DELETE /request-access/api/v1/
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | OPTIONS /request-access/api/v1/
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | GET /request-access/api/v1/nothing
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | HEAD /request-access/api/v1/nothing
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | POST /request-access/api/v1/nothing
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | PUT /request-access/api/v1/nothing
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | PATCH /request-access/api/v1/nothing
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | DELETE /request-access/api/v1/nothing
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | OPTIONS /request-access/api/v1/nothing
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | GET /request-access/api/v1/requests/
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | HEAD /request-access/api/v1/requests/
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | POST /request-access/api/v1/requests/
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | PUT /request-access/api/v1/requests/
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | PATCH /request-access/api/v1/requests/
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | DELETE /request-access/api/v1/requests/
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | OPTIONS /request-access/api/v1/requests/
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | GET /request-access/api/v1/config/
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | HEAD /request-access/api/v1/config/
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | POST /request-access/api/v1/config/
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | PUT /request-access/api/v1/config/
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | PATCH /request-access/api/v1/config/
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | DELETE /request-access/api/v1/config/
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | OPTIONS /request-access/api/v1/config/
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | GET /request-access/api/v1//requests
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | HEAD /request-access/api/v1//requests
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | POST /request-access/api/v1//requests
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | PUT /request-access/api/v1//requests
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | PATCH /request-access/api/v1//requests
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | DELETE /request-access/api/v1//requests
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | OPTIONS /request-access/api/v1//requests
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | GET /request-access/api/v1/x/../config
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | HEAD /request-access/api/v1/x/../config
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | POST /request-access/api/v1/x/../config
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | PUT /request-access/api/v1/x/../config
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | PATCH /request-access/api/v1/x/../config
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | DELETE /request-access/api/v1/x/../config
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | OPTIONS /request-access/api/v1/x/../config
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | GET /REQUEST-ACCESS/API/V1/CONFIG
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | HEAD /REQUEST-ACCESS/API/V1/CONFIG
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | POST /REQUEST-ACCESS/API/V1/CONFIG
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | PUT /REQUEST-ACCESS/API/V1/CONFIG
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | PATCH /REQUEST-ACCESS/API/V1/CONFIG
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | DELETE /REQUEST-ACCESS/API/V1/CONFIG
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== off | OPTIONS /REQUEST-ACCESS/API/V1/CONFIG
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== valid | POST /request-access/api/v1/requests
+status 202
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"status\":\"received\"}\n"
+log "Intake: request filed" [route portal]
+counter krateo_accessrequest_intake_filed_total{route=portal} +1
+== valid, consent on | POST /request-access/api/v1/requests
+status 409
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"the text has changed, please read it again\",\"code\":\"ConsentTextChanged\",\"fields\":[\"processingConsentVersion\",\"newsletterConsentVersion\"]}\n"
+log "Intake: consent text refused" [code ConsentTextChanged fields 2]
+== empty object | POST /request-access/api/v1/requests
+status 400
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"invalid request\",\"fields\":[\"company\",\"consentProcessing\",\"country\",\"email\",\"firstName\",\"lastName\",\"useCase\"]}\n"
+== not JSON | POST /request-access/api/v1/requests
+status 400
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"invalid request\",\"fields\":[\"body\"]}\n"
+== unknown field | POST /request-access/api/v1/requests
+status 400
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"invalid request\",\"fields\":[\"body\"]}\n"
+== two documents | POST /request-access/api/v1/requests
+status 400
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"invalid request\",\"fields\":[\"body\"]}\n"
+== large | POST /request-access/api/v1/requests
+status 413
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"request too large\"}\n"
+== content type  | POST /request-access/api/v1/requests
+status 415
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"unsupported media type\"}\n"
+== content type text/plain | POST /request-access/api/v1/requests
+status 415
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"unsupported media type\"}\n"
+== content type application/json; charset=utf-8 | POST /request-access/api/v1/requests
+status 202
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"status\":\"received\"}\n"
+log "Intake: request filed" [route portal]
+counter krateo_accessrequest_intake_filed_total{route=portal} +1
+== content type APPLICATION/JSON | POST /request-access/api/v1/requests
+status 202
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"status\":\"received\"}\n"
+log "Intake: request filed" [route portal]
+counter krateo_accessrequest_intake_filed_total{route=portal} +1
+== large and not JSON type | POST /request-access/api/v1/requests
+status 415
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"unsupported media type\"}\n"
+== drain: first | POST /request-access/api/v1/requests
+status 415
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"unsupported media type\"}\n"
+== drain: second | POST /request-access/api/v1/requests
+status 429
+header Cache-Control: no-store
+header Content-Type: application/json
+header Retry-After: 60
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"too many requests\"}\n"
+counter krateo_accessrequest_intake_rate_limited_total{bucket=global,route=portal} +1
+== drain: third | POST /request-access/api/v1/requests
+status 429
+header Cache-Control: no-store
+header Content-Type: application/json
+header Retry-After: 60
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"too many requests\"}\n"
+counter krateo_accessrequest_intake_rate_limited_total{bucket=global,route=portal} +1
+== drain: wrong method | PUT /request-access/api/v1/requests
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== per client: first | POST /request-access/api/v1/requests
+status 202
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"status\":\"received\"}\n"
+log "Intake: request filed" [route portal]
+counter krateo_accessrequest_intake_filed_total{route=portal} +1
+== per client: second | POST /request-access/api/v1/requests
+status 429
+header Cache-Control: no-store
+header Content-Type: application/json
+header Retry-After: 60
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"too many requests\"}\n"
+counter krateo_accessrequest_intake_rate_limited_total{bucket=client,route=portal} +1
+== API away | POST /request-access/api/v1/requests
+status 503
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"temporarily unavailable\"}\n"
+warn "Intake: cannot file the request" [route portal status 0]
+counter krateo_accessrequest_intake_unavailable_total{reason=apiserver,route=portal} +1
+== quota: exceeded quota: x | POST /request-access/api/v1/requests
+status 503
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"temporarily unavailable\"}\n"
+warn "Intake: the request cap is reached; requests are refused with 503" [route portal]
+counter krateo_accessrequest_intake_unavailable_total{reason=cap,route=portal} +1
+== quota: status unknown for quota: x | POST /request-access/api/v1/requests
+status 503
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"temporarily unavailable\"}\n"
+warn "Intake: a ResourceQuota's usage is not computed yet (just installed?); creates are refused with 503 until it is" [route portal]
+counter krateo_accessrequest_intake_unavailable_total{reason=quota-pending,route=portal} +1
+== twice: first | POST /request-access/api/v1/requests
+status 202
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"status\":\"received\"}\n"
+log "Intake: request filed" [route portal]
+counter krateo_accessrequest_intake_filed_total{route=portal} +1
+== twice: second | POST /request-access/api/v1/requests
+status 202
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"status\":\"received\"}\n"
+log "Intake: duplicate request; nothing changed" [route portal]
+== valid | POST /request-access/api/v1/hubspot
+status 401
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"unauthorized\"}\n"
+log "Intake: HubSpot webhook refused" [reason the HubSpot signature does not match]
+== valid, consent on | POST /request-access/api/v1/hubspot
+status 401
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"unauthorized\"}\n"
+log "Intake: HubSpot webhook refused" [reason the HubSpot signature does not match]
+== empty object | POST /request-access/api/v1/hubspot
+status 401
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"unauthorized\"}\n"
+log "Intake: HubSpot webhook refused" [reason the HubSpot signature does not match]
+== not JSON | POST /request-access/api/v1/hubspot
+status 401
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"unauthorized\"}\n"
+log "Intake: HubSpot webhook refused" [reason the HubSpot signature does not match]
+== unknown field | POST /request-access/api/v1/hubspot
+status 401
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"unauthorized\"}\n"
+log "Intake: HubSpot webhook refused" [reason the HubSpot signature does not match]
+== two documents | POST /request-access/api/v1/hubspot
+status 401
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"unauthorized\"}\n"
+log "Intake: HubSpot webhook refused" [reason the HubSpot signature does not match]
+== large | POST /request-access/api/v1/hubspot
+status 413
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"request too large\"}\n"
+== content type  | POST /request-access/api/v1/hubspot
+status 415
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"unsupported media type\"}\n"
+== content type text/plain | POST /request-access/api/v1/hubspot
+status 415
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"unsupported media type\"}\n"
+== content type application/json; charset=utf-8 | POST /request-access/api/v1/hubspot
+status 401
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"unauthorized\"}\n"
+log "Intake: HubSpot webhook refused" [reason no supported HubSpot signature]
+== content type APPLICATION/JSON | POST /request-access/api/v1/hubspot
+status 401
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"unauthorized\"}\n"
+log "Intake: HubSpot webhook refused" [reason no supported HubSpot signature]
+== large and not JSON type | POST /request-access/api/v1/hubspot
+status 415
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"unsupported media type\"}\n"
+== drain: first | POST /request-access/api/v1/hubspot
+status 415
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"unsupported media type\"}\n"
+== drain: second | POST /request-access/api/v1/hubspot
+status 429
+header Cache-Control: no-store
+header Content-Type: application/json
+header Retry-After: 60
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"too many requests\"}\n"
+counter krateo_accessrequest_intake_rate_limited_total{bucket=global,route=hubspot} +1
+== drain: third | POST /request-access/api/v1/hubspot
+status 429
+header Cache-Control: no-store
+header Content-Type: application/json
+header Retry-After: 60
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"too many requests\"}\n"
+counter krateo_accessrequest_intake_rate_limited_total{bucket=global,route=hubspot} +1
+== drain: wrong method | PUT /request-access/api/v1/hubspot
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== per client: first | POST /request-access/api/v1/hubspot
+status 401
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"unauthorized\"}\n"
+log "Intake: HubSpot webhook refused" [reason the HubSpot signature does not match]
+== per client: second | POST /request-access/api/v1/hubspot
+status 401
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"unauthorized\"}\n"
+log "Intake: HubSpot webhook refused" [reason the HubSpot signature does not match]
+== API away | POST /request-access/api/v1/hubspot
+status 401
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"unauthorized\"}\n"
+log "Intake: HubSpot webhook refused" [reason the HubSpot signature does not match]
+== quota: exceeded quota: x | POST /request-access/api/v1/hubspot
+status 401
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"unauthorized\"}\n"
+log "Intake: HubSpot webhook refused" [reason the HubSpot signature does not match]
+== quota: status unknown for quota: x | POST /request-access/api/v1/hubspot
+status 401
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"unauthorized\"}\n"
+log "Intake: HubSpot webhook refused" [reason the HubSpot signature does not match]
+== twice: first | POST /request-access/api/v1/hubspot
+status 401
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"unauthorized\"}\n"
+log "Intake: HubSpot webhook refused" [reason the HubSpot signature does not match]
+== twice: second | POST /request-access/api/v1/hubspot
+status 401
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"unauthorized\"}\n"
+log "Intake: HubSpot webhook refused" [reason the HubSpot signature does not match]
+== valid | POST /request-access/api/v1/username-checks
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"status\":\"retry\"}\n"
+counter krateo_accessrequest_intake_hold_timeouts_total{} +1
+== valid, consent on | POST /request-access/api/v1/username-checks
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"status\":\"retry\"}\n"
+counter krateo_accessrequest_intake_hold_timeouts_total{} +1
+== empty object | POST /request-access/api/v1/username-checks
+status 400
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"invalid request\",\"fields\":[\"submission\",\"token\"]}\n"
+== not JSON | POST /request-access/api/v1/username-checks
+status 400
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"invalid request\",\"fields\":[\"body\"]}\n"
+== unknown field | POST /request-access/api/v1/username-checks
+status 400
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"invalid request\",\"fields\":[\"body\"]}\n"
+== two documents | POST /request-access/api/v1/username-checks
+status 400
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"invalid request\",\"fields\":[\"body\"]}\n"
+== large | POST /request-access/api/v1/username-checks
+status 413
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"request too large\"}\n"
+== content type  | POST /request-access/api/v1/username-checks
+status 415
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"unsupported media type\"}\n"
+== content type text/plain | POST /request-access/api/v1/username-checks
+status 415
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"unsupported media type\"}\n"
+== content type application/json; charset=utf-8 | POST /request-access/api/v1/username-checks
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"status\":\"retry\"}\n"
+counter krateo_accessrequest_intake_hold_timeouts_total{} +1
+== content type APPLICATION/JSON | POST /request-access/api/v1/username-checks
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"status\":\"retry\"}\n"
+counter krateo_accessrequest_intake_hold_timeouts_total{} +1
+== large and not JSON type | POST /request-access/api/v1/username-checks
+status 415
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"unsupported media type\"}\n"
+== drain: first | POST /request-access/api/v1/username-checks
+status 415
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"unsupported media type\"}\n"
+== drain: second | POST /request-access/api/v1/username-checks
+status 429
+header Cache-Control: no-store
+header Content-Type: application/json
+header Retry-After: 60
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"too many requests\"}\n"
+counter krateo_accessrequest_intake_rate_limited_total{bucket=global,route=check} +1
+== drain: third | POST /request-access/api/v1/username-checks
+status 429
+header Cache-Control: no-store
+header Content-Type: application/json
+header Retry-After: 60
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"too many requests\"}\n"
+counter krateo_accessrequest_intake_rate_limited_total{bucket=global,route=check} +1
+== drain: wrong method | PUT /request-access/api/v1/username-checks
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== per client: first | POST /request-access/api/v1/username-checks
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"status\":\"retry\"}\n"
+counter krateo_accessrequest_intake_hold_timeouts_total{} +1
+== per client: second | POST /request-access/api/v1/username-checks
+status 429
+header Cache-Control: no-store
+header Content-Type: application/json
+header Retry-After: 60
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"too many requests\"}\n"
+counter krateo_accessrequest_intake_rate_limited_total{bucket=client,route=check} +1
+== API away | POST /request-access/api/v1/username-checks
+status 503
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"temporarily unavailable\"}\n"
+warn "Intake: cannot file the confirmation" [route check status 0]
+counter krateo_accessrequest_intake_unavailable_total{reason=apiserver,route=check} +1
+== quota: exceeded quota: x | POST /request-access/api/v1/username-checks
+status 503
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"temporarily unavailable\"}\n"
+warn "Intake: the confirmation cap is reached; checks and submits are refused with 503" [route check]
+counter krateo_accessrequest_intake_unavailable_total{reason=cap,route=check} +1
+== quota: status unknown for quota: x | POST /request-access/api/v1/username-checks
+status 503
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"temporarily unavailable\"}\n"
+warn "Intake: a ResourceQuota's usage is not computed yet (just installed?); creates are refused with 503 until it is" [route check]
+counter krateo_accessrequest_intake_unavailable_total{reason=quota-pending,route=check} +1
+== twice: first | POST /request-access/api/v1/username-checks
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"status\":\"retry\"}\n"
+counter krateo_accessrequest_intake_hold_timeouts_total{} +1
+== twice: second | POST /request-access/api/v1/username-checks
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"status\":\"retry\"}\n"
+counter krateo_accessrequest_intake_hold_timeouts_total{} +1
+== valid | POST /request-access/api/v1/confirmations
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"status\":\"retry\"}\n"
+counter krateo_accessrequest_intake_hold_timeouts_total{} +1
+== valid, consent on | POST /request-access/api/v1/confirmations
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"status\":\"retry\"}\n"
+counter krateo_accessrequest_intake_hold_timeouts_total{} +1
+== empty object | POST /request-access/api/v1/confirmations
+status 400
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"invalid request\",\"fields\":[\"submission\",\"token\"]}\n"
+== not JSON | POST /request-access/api/v1/confirmations
+status 400
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"invalid request\",\"fields\":[\"body\"]}\n"
+== unknown field | POST /request-access/api/v1/confirmations
+status 400
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"invalid request\",\"fields\":[\"body\"]}\n"
+== two documents | POST /request-access/api/v1/confirmations
+status 400
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"invalid request\",\"fields\":[\"body\"]}\n"
+== large | POST /request-access/api/v1/confirmations
+status 413
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"request too large\"}\n"
+== content type  | POST /request-access/api/v1/confirmations
+status 415
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"unsupported media type\"}\n"
+== content type text/plain | POST /request-access/api/v1/confirmations
+status 415
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"unsupported media type\"}\n"
+== content type application/json; charset=utf-8 | POST /request-access/api/v1/confirmations
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"status\":\"retry\"}\n"
+counter krateo_accessrequest_intake_hold_timeouts_total{} +1
+== content type APPLICATION/JSON | POST /request-access/api/v1/confirmations
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"status\":\"retry\"}\n"
+counter krateo_accessrequest_intake_hold_timeouts_total{} +1
+== large and not JSON type | POST /request-access/api/v1/confirmations
+status 415
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"unsupported media type\"}\n"
+== drain: first | POST /request-access/api/v1/confirmations
+status 415
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"unsupported media type\"}\n"
+== drain: second | POST /request-access/api/v1/confirmations
+status 429
+header Cache-Control: no-store
+header Content-Type: application/json
+header Retry-After: 60
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"too many requests\"}\n"
+counter krateo_accessrequest_intake_rate_limited_total{bucket=global,route=submit} +1
+== drain: third | POST /request-access/api/v1/confirmations
+status 429
+header Cache-Control: no-store
+header Content-Type: application/json
+header Retry-After: 60
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"too many requests\"}\n"
+counter krateo_accessrequest_intake_rate_limited_total{bucket=global,route=submit} +1
+== drain: wrong method | PUT /request-access/api/v1/confirmations
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== per client: first | POST /request-access/api/v1/confirmations
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"status\":\"retry\"}\n"
+counter krateo_accessrequest_intake_hold_timeouts_total{} +1
+== per client: second | POST /request-access/api/v1/confirmations
+status 429
+header Cache-Control: no-store
+header Content-Type: application/json
+header Retry-After: 60
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"too many requests\"}\n"
+counter krateo_accessrequest_intake_rate_limited_total{bucket=client,route=submit} +1
+== API away | POST /request-access/api/v1/confirmations
+status 503
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"temporarily unavailable\"}\n"
+warn "Intake: cannot file the confirmation" [route submit status 0]
+counter krateo_accessrequest_intake_unavailable_total{reason=apiserver,route=submit} +1
+== quota: exceeded quota: x | POST /request-access/api/v1/confirmations
+status 503
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"temporarily unavailable\"}\n"
+warn "Intake: the confirmation cap is reached; checks and submits are refused with 503" [route submit]
+counter krateo_accessrequest_intake_unavailable_total{reason=cap,route=submit} +1
+== quota: status unknown for quota: x | POST /request-access/api/v1/confirmations
+status 503
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"temporarily unavailable\"}\n"
+warn "Intake: a ResourceQuota's usage is not computed yet (just installed?); creates are refused with 503 until it is" [route submit]
+counter krateo_accessrequest_intake_unavailable_total{reason=quota-pending,route=submit} +1
+== twice: first | POST /request-access/api/v1/confirmations
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"status\":\"retry\"}\n"
+counter krateo_accessrequest_intake_hold_timeouts_total{} +1
+== twice: second | POST /request-access/api/v1/confirmations
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"status\":\"retry\"}\n"
+counter krateo_accessrequest_intake_hold_timeouts_total{} +1
+== valid | POST /request-access/api/v1/resend
+status 202
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"status\":\"received\"}\n"
+log "Intake: resend filed" [route resend]
+== valid, consent on | POST /request-access/api/v1/resend
+status 202
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"status\":\"received\"}\n"
+log "Intake: resend filed" [route resend]
+== empty object | POST /request-access/api/v1/resend
+status 400
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"invalid request\",\"fields\":[\"email\"]}\n"
+== not JSON | POST /request-access/api/v1/resend
+status 400
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"invalid request\",\"fields\":[\"body\"]}\n"
+== unknown field | POST /request-access/api/v1/resend
+status 400
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"invalid request\",\"fields\":[\"body\"]}\n"
+== two documents | POST /request-access/api/v1/resend
+status 400
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"invalid request\",\"fields\":[\"body\"]}\n"
+== large | POST /request-access/api/v1/resend
+status 413
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"request too large\"}\n"
+== content type  | POST /request-access/api/v1/resend
+status 415
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"unsupported media type\"}\n"
+== content type text/plain | POST /request-access/api/v1/resend
+status 415
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"unsupported media type\"}\n"
+== content type application/json; charset=utf-8 | POST /request-access/api/v1/resend
+status 202
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"status\":\"received\"}\n"
+log "Intake: resend filed" [route resend]
+== content type APPLICATION/JSON | POST /request-access/api/v1/resend
+status 202
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"status\":\"received\"}\n"
+log "Intake: resend filed" [route resend]
+== large and not JSON type | POST /request-access/api/v1/resend
+status 415
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"unsupported media type\"}\n"
+== drain: first | POST /request-access/api/v1/resend
+status 415
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"unsupported media type\"}\n"
+== drain: second | POST /request-access/api/v1/resend
+status 429
+header Cache-Control: no-store
+header Content-Type: application/json
+header Retry-After: 60
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"too many requests\"}\n"
+counter krateo_accessrequest_intake_rate_limited_total{bucket=global,route=resend} +1
+== drain: third | POST /request-access/api/v1/resend
+status 429
+header Cache-Control: no-store
+header Content-Type: application/json
+header Retry-After: 60
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"too many requests\"}\n"
+counter krateo_accessrequest_intake_rate_limited_total{bucket=global,route=resend} +1
+== drain: wrong method | PUT /request-access/api/v1/resend
+status 405
+header Allow: POST
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"method not allowed\"}\n"
+== per client: first | POST /request-access/api/v1/resend
+status 202
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"status\":\"received\"}\n"
+log "Intake: resend filed" [route resend]
+== per client: second | POST /request-access/api/v1/resend
+status 429
+header Cache-Control: no-store
+header Content-Type: application/json
+header Retry-After: 60
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"too many requests\"}\n"
+counter krateo_accessrequest_intake_rate_limited_total{bucket=client,route=resend} +1
+== API away | POST /request-access/api/v1/resend
+status 503
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"temporarily unavailable\"}\n"
+warn "Intake: cannot file the resend" [status 0]
+counter krateo_accessrequest_intake_unavailable_total{reason=apiserver,route=resend} +1
+== quota: exceeded quota: x | POST /request-access/api/v1/resend
+status 503
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"temporarily unavailable\"}\n"
+warn "Intake: the confirmation cap is reached; resends are refused with 503" []
+counter krateo_accessrequest_intake_unavailable_total{reason=cap,route=resend} +1
+== quota: status unknown for quota: x | POST /request-access/api/v1/resend
+status 503
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"temporarily unavailable\"}\n"
+warn "Intake: a ResourceQuota's usage is not computed yet (just installed?); creates are refused with 503 until it is" [route resend]
+counter krateo_accessrequest_intake_unavailable_total{reason=quota-pending,route=resend} +1
+== twice: first | POST /request-access/api/v1/resend
+status 202
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"status\":\"received\"}\n"
+log "Intake: resend filed" [route resend]
+== twice: second | POST /request-access/api/v1/resend
+status 202
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"status\":\"received\"}\n"
+log "Intake: resend filed" [route resend]
+== website filled | POST /request-access/api/v1/requests
+status 202
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"status\":\"received\"}\n"
+log "Intake: honeypot filled; nothing created" [route portal]
+== consent form | POST /request-access/api/v1/requests
+status 202
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"status\":\"received\"}\n"
+log "Intake: request filed" [route portal]
+counter krateo_accessrequest_intake_filed_total{route=portal} +1
+== consent: changed text | POST /request-access/api/v1/requests
+status 409
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"the text has changed, please read it again\",\"code\":\"ConsentTextChanged\",\"fields\":[\"processingConsentVersion\",\"newsletterConsentVersion\"]}\n"
+log "Intake: consent text refused" [code ConsentTextChanged fields 2]
+== consent: not offered | POST /request-access/api/v1/requests
+status 409
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"this consent is not offered\",\"code\":\"ConsentNotOffered\",\"fields\":[\"consentNewsletter\"]}\n"
+log "Intake: newsletter consent refused" [code ConsentNotOffered]
+== consent: version while off | POST /request-access/api/v1/requests
+status 400
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"invalid request\",\"fields\":[\"body\"]}\n"
+== resend: bad address | POST /request-access/api/v1/resend
+status 400
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"invalid request\",\"fields\":[\"email\"]}\n"
+== webhook: unsigned | POST /request-access/api/v1/hubspot
+status 401
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"unauthorized\"}\n"
+log "Intake: HubSpot webhook refused" [reason no supported HubSpot signature]
+== webhook: empty secret | POST /request-access/api/v1/hubspot
+status 404
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"not found\"}\n"
+== result  | POST /request-access/api/v1/username-checks
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"status\":\"retry\"}\n"
+counter krateo_accessrequest_intake_hold_timeouts_total{} +1
+== result Available | POST /request-access/api/v1/username-checks
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"status\":\"available\"}\n"
+== result Unavailable | POST /request-access/api/v1/username-checks
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"status\":\"unavailable\"}\n"
+== result Limit | POST /request-access/api/v1/username-checks
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"status\":\"limit\"}\n"
+== result Expired | POST /request-access/api/v1/username-checks
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"status\":\"expired\"}\n"
+== result Retry | POST /request-access/api/v1/username-checks
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"status\":\"retry\"}\n"
+== result Filed | POST /request-access/api/v1/username-checks
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"status\":\"filed\",\"username\":\"ada-lovelace\"}\n"
+== username A | POST /request-access/api/v1/username-checks
+status 400
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"invalid request\",\"fields\":[\"username\"],\"rule\":\"charset\"}\n"
+== username -ada | POST /request-access/api/v1/username-checks
+status 400
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"invalid request\",\"fields\":[\"username\"],\"rule\":\"dns-label\"}\n"
+== username ada_lovelace | POST /request-access/api/v1/username-checks
+status 400
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"invalid request\",\"fields\":[\"username\"],\"rule\":\"charset\"}\n"
+== username admin | POST /request-access/api/v1/username-checks
+status 400
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"invalid request\",\"fields\":[\"username\"],\"rule\":\"reserved\"}\n"
+== token: first | POST /request-access/api/v1/username-checks
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"status\":\"retry\"}\n"
+counter krateo_accessrequest_intake_hold_timeouts_total{} +1
+== token: second | POST /request-access/api/v1/username-checks
+status 429
+header Cache-Control: no-store
+header Content-Type: application/json
+header Retry-After: 60
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"too many requests\"}\n"
+counter krateo_accessrequest_intake_rate_limited_total{bucket=token,route=check} +1
+== every hold taken | POST /request-access/api/v1/username-checks
+status 503
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"temporarily unavailable\"}\n"
+warn "Intake: every hold slot is taken; checks and submits are refused with 503" [route check]
+counter krateo_accessrequest_intake_unavailable_total{reason=holds,route=check} +1
+== result  | POST /request-access/api/v1/confirmations
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"status\":\"retry\"}\n"
+counter krateo_accessrequest_intake_hold_timeouts_total{} +1
+== result Available | POST /request-access/api/v1/confirmations
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"status\":\"available\"}\n"
+== result Unavailable | POST /request-access/api/v1/confirmations
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"status\":\"unavailable\"}\n"
+== result Limit | POST /request-access/api/v1/confirmations
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"status\":\"limit\"}\n"
+== result Expired | POST /request-access/api/v1/confirmations
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"status\":\"expired\"}\n"
+== result Retry | POST /request-access/api/v1/confirmations
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"status\":\"retry\"}\n"
+== result Filed | POST /request-access/api/v1/confirmations
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"status\":\"filed\",\"username\":\"ada-lovelace\"}\n"
+== username A | POST /request-access/api/v1/confirmations
+status 400
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"invalid request\",\"fields\":[\"username\"],\"rule\":\"charset\"}\n"
+== username -ada | POST /request-access/api/v1/confirmations
+status 400
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"invalid request\",\"fields\":[\"username\"],\"rule\":\"dns-label\"}\n"
+== username ada_lovelace | POST /request-access/api/v1/confirmations
+status 400
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"invalid request\",\"fields\":[\"username\"],\"rule\":\"charset\"}\n"
+== username admin | POST /request-access/api/v1/confirmations
+status 400
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"invalid request\",\"fields\":[\"username\"],\"rule\":\"reserved\"}\n"
+== token: first | POST /request-access/api/v1/confirmations
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"status\":\"retry\"}\n"
+counter krateo_accessrequest_intake_hold_timeouts_total{} +1
+== token: second | POST /request-access/api/v1/confirmations
+status 429
+header Cache-Control: no-store
+header Content-Type: application/json
+header Retry-After: 60
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"too many requests\"}\n"
+counter krateo_accessrequest_intake_rate_limited_total{bucket=token,route=submit} +1
+== every hold taken | POST /request-access/api/v1/confirmations
+status 503
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"temporarily unavailable\"}\n"
+warn "Intake: every hold slot is taken; checks and submits are refused with 503" [route submit]
+counter krateo_accessrequest_intake_unavailable_total{reason=holds,route=submit} +1
+== config: ttl only | GET /request-access/api/v1/config
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"confirmationTtlSeconds\":3600,\"resendEnabled\":true,\"resendIntervalSeconds\":60}\n"
+== config: resend off | GET /request-access/api/v1/config
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"confirmationTtlSeconds\":3600,\"resendEnabled\":false}\n"
+== config: consent | GET /request-access/api/v1/config
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"confirmationTtlSeconds\":3600,\"resendEnabled\":true,\"resendIntervalSeconds\":60,\"consent\":{\"defaultLanguage\":\"en\",\"processing\":{\"current\":\"2026-12\",\"texts\":[{\"version\":\"2026-12/en\",\"language\":\"en\",\"text\":\"EXAMPLE processing text\"},{\"version\":\"2026-12/it\",\"language\":\"it\",\"text\":\"ESEMPIO testo\"}]},\"newsletter\":{\"current\":\"2026-12\",\"texts\":[{\"version\":\"2026-12/en\",\"language\":\"en\",\"text\":\"EXAMPLE newsletter text\"}]}}}\n"
+== config: no newsletter | GET /request-access/api/v1/config
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"confirmationTtlSeconds\":3600,\"resendEnabled\":true,\"resendIntervalSeconds\":60,\"consent\":{\"defaultLanguage\":\"en\",\"processing\":{\"current\":\"2026-12\",\"texts\":[{\"version\":\"2026-12/en\",\"language\":\"en\",\"text\":\"EXAMPLE processing text\"},{\"version\":\"2026-12/it\",\"language\":\"it\",\"text\":\"ESEMPIO testo\"}]}}}\n"
+== config: call 0 | GET /request-access/api/v1/config
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"confirmationTtlSeconds\":3600,\"resendEnabled\":true,\"resendIntervalSeconds\":60,\"consent\":{\"defaultLanguage\":\"en\",\"processing\":{\"current\":\"2026-12\",\"texts\":[{\"version\":\"2026-12/en\",\"language\":\"en\",\"text\":\"EXAMPLE processing text\"},{\"version\":\"2026-12/it\",\"language\":\"it\",\"text\":\"ESEMPIO testo\"}]},\"newsletter\":{\"current\":\"2026-12\",\"texts\":[{\"version\":\"2026-12/en\",\"language\":\"en\",\"text\":\"EXAMPLE newsletter text\"}]}}}\n"
+== config: call 1 | GET /request-access/api/v1/config
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"confirmationTtlSeconds\":3600,\"resendEnabled\":true,\"resendIntervalSeconds\":60,\"consent\":{\"defaultLanguage\":\"en\",\"processing\":{\"current\":\"2026-12\",\"texts\":[{\"version\":\"2026-12/en\",\"language\":\"en\",\"text\":\"EXAMPLE processing text\"},{\"version\":\"2026-12/it\",\"language\":\"it\",\"text\":\"ESEMPIO testo\"}]},\"newsletter\":{\"current\":\"2026-12\",\"texts\":[{\"version\":\"2026-12/en\",\"language\":\"en\",\"text\":\"EXAMPLE newsletter text\"}]}}}\n"
+== config: call 2 | GET /request-access/api/v1/config
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"confirmationTtlSeconds\":3600,\"resendEnabled\":true,\"resendIntervalSeconds\":60,\"consent\":{\"defaultLanguage\":\"en\",\"processing\":{\"current\":\"2026-12\",\"texts\":[{\"version\":\"2026-12/en\",\"language\":\"en\",\"text\":\"EXAMPLE processing text\"},{\"version\":\"2026-12/it\",\"language\":\"it\",\"text\":\"ESEMPIO testo\"}]},\"newsletter\":{\"current\":\"2026-12\",\"texts\":[{\"version\":\"2026-12/en\",\"language\":\"en\",\"text\":\"EXAMPLE newsletter text\"}]}}}\n"
+== config: call 3 | GET /request-access/api/v1/config
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"confirmationTtlSeconds\":3600,\"resendEnabled\":true,\"resendIntervalSeconds\":60,\"consent\":{\"defaultLanguage\":\"en\",\"processing\":{\"current\":\"2026-12\",\"texts\":[{\"version\":\"2026-12/en\",\"language\":\"en\",\"text\":\"EXAMPLE processing text\"},{\"version\":\"2026-12/it\",\"language\":\"it\",\"text\":\"ESEMPIO testo\"}]},\"newsletter\":{\"current\":\"2026-12\",\"texts\":[{\"version\":\"2026-12/en\",\"language\":\"en\",\"text\":\"EXAMPLE newsletter text\"}]}}}\n"
+== config: call 4 | GET /request-access/api/v1/config
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"confirmationTtlSeconds\":3600,\"resendEnabled\":true,\"resendIntervalSeconds\":60,\"consent\":{\"defaultLanguage\":\"en\",\"processing\":{\"current\":\"2026-12\",\"texts\":[{\"version\":\"2026-12/en\",\"language\":\"en\",\"text\":\"EXAMPLE processing text\"},{\"version\":\"2026-12/it\",\"language\":\"it\",\"text\":\"ESEMPIO testo\"}]},\"newsletter\":{\"current\":\"2026-12\",\"texts\":[{\"version\":\"2026-12/en\",\"language\":\"en\",\"text\":\"EXAMPLE newsletter text\"}]}}}\n"
+== config: call 5 | GET /request-access/api/v1/config
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"confirmationTtlSeconds\":3600,\"resendEnabled\":true,\"resendIntervalSeconds\":60,\"consent\":{\"defaultLanguage\":\"en\",\"processing\":{\"current\":\"2026-12\",\"texts\":[{\"version\":\"2026-12/en\",\"language\":\"en\",\"text\":\"EXAMPLE processing text\"},{\"version\":\"2026-12/it\",\"language\":\"it\",\"text\":\"ESEMPIO testo\"}]},\"newsletter\":{\"current\":\"2026-12\",\"texts\":[{\"version\":\"2026-12/en\",\"language\":\"en\",\"text\":\"EXAMPLE newsletter text\"}]}}}\n"
+== config: call 6 | GET /request-access/api/v1/config
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"confirmationTtlSeconds\":3600,\"resendEnabled\":true,\"resendIntervalSeconds\":60,\"consent\":{\"defaultLanguage\":\"en\",\"processing\":{\"current\":\"2026-12\",\"texts\":[{\"version\":\"2026-12/en\",\"language\":\"en\",\"text\":\"EXAMPLE processing text\"},{\"version\":\"2026-12/it\",\"language\":\"it\",\"text\":\"ESEMPIO testo\"}]},\"newsletter\":{\"current\":\"2026-12\",\"texts\":[{\"version\":\"2026-12/en\",\"language\":\"en\",\"text\":\"EXAMPLE newsletter text\"}]}}}\n"
+== config: call 7 | GET /request-access/api/v1/config
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"confirmationTtlSeconds\":3600,\"resendEnabled\":true,\"resendIntervalSeconds\":60,\"consent\":{\"defaultLanguage\":\"en\",\"processing\":{\"current\":\"2026-12\",\"texts\":[{\"version\":\"2026-12/en\",\"language\":\"en\",\"text\":\"EXAMPLE processing text\"},{\"version\":\"2026-12/it\",\"language\":\"it\",\"text\":\"ESEMPIO testo\"}]},\"newsletter\":{\"current\":\"2026-12\",\"texts\":[{\"version\":\"2026-12/en\",\"language\":\"en\",\"text\":\"EXAMPLE newsletter text\"}]}}}\n"
+== config: call 8 | GET /request-access/api/v1/config
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"confirmationTtlSeconds\":3600,\"resendEnabled\":true,\"resendIntervalSeconds\":60,\"consent\":{\"defaultLanguage\":\"en\",\"processing\":{\"current\":\"2026-12\",\"texts\":[{\"version\":\"2026-12/en\",\"language\":\"en\",\"text\":\"EXAMPLE processing text\"},{\"version\":\"2026-12/it\",\"language\":\"it\",\"text\":\"ESEMPIO testo\"}]},\"newsletter\":{\"current\":\"2026-12\",\"texts\":[{\"version\":\"2026-12/en\",\"language\":\"en\",\"text\":\"EXAMPLE newsletter text\"}]}}}\n"
+== config: call 9 | GET /request-access/api/v1/config
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"confirmationTtlSeconds\":3600,\"resendEnabled\":true,\"resendIntervalSeconds\":60,\"consent\":{\"defaultLanguage\":\"en\",\"processing\":{\"current\":\"2026-12\",\"texts\":[{\"version\":\"2026-12/en\",\"language\":\"en\",\"text\":\"EXAMPLE processing text\"},{\"version\":\"2026-12/it\",\"language\":\"it\",\"text\":\"ESEMPIO testo\"}]},\"newsletter\":{\"current\":\"2026-12\",\"texts\":[{\"version\":\"2026-12/en\",\"language\":\"en\",\"text\":\"EXAMPLE newsletter text\"}]}}}\n"
+== config: call 10 | GET /request-access/api/v1/config
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"confirmationTtlSeconds\":3600,\"resendEnabled\":true,\"resendIntervalSeconds\":60,\"consent\":{\"defaultLanguage\":\"en\",\"processing\":{\"current\":\"2026-12\",\"texts\":[{\"version\":\"2026-12/en\",\"language\":\"en\",\"text\":\"EXAMPLE processing text\"},{\"version\":\"2026-12/it\",\"language\":\"it\",\"text\":\"ESEMPIO testo\"}]},\"newsletter\":{\"current\":\"2026-12\",\"texts\":[{\"version\":\"2026-12/en\",\"language\":\"en\",\"text\":\"EXAMPLE newsletter text\"}]}}}\n"
+== config: call 11 | GET /request-access/api/v1/config
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"confirmationTtlSeconds\":3600,\"resendEnabled\":true,\"resendIntervalSeconds\":60,\"consent\":{\"defaultLanguage\":\"en\",\"processing\":{\"current\":\"2026-12\",\"texts\":[{\"version\":\"2026-12/en\",\"language\":\"en\",\"text\":\"EXAMPLE processing text\"},{\"version\":\"2026-12/it\",\"language\":\"it\",\"text\":\"ESEMPIO testo\"}]},\"newsletter\":{\"current\":\"2026-12\",\"texts\":[{\"version\":\"2026-12/en\",\"language\":\"en\",\"text\":\"EXAMPLE newsletter text\"}]}}}\n"
+== config: call 12 | GET /request-access/api/v1/config
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"confirmationTtlSeconds\":3600,\"resendEnabled\":true,\"resendIntervalSeconds\":60,\"consent\":{\"defaultLanguage\":\"en\",\"processing\":{\"current\":\"2026-12\",\"texts\":[{\"version\":\"2026-12/en\",\"language\":\"en\",\"text\":\"EXAMPLE processing text\"},{\"version\":\"2026-12/it\",\"language\":\"it\",\"text\":\"ESEMPIO testo\"}]},\"newsletter\":{\"current\":\"2026-12\",\"texts\":[{\"version\":\"2026-12/en\",\"language\":\"en\",\"text\":\"EXAMPLE newsletter text\"}]}}}\n"
+== config: call 13 | GET /request-access/api/v1/config
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"confirmationTtlSeconds\":3600,\"resendEnabled\":true,\"resendIntervalSeconds\":60,\"consent\":{\"defaultLanguage\":\"en\",\"processing\":{\"current\":\"2026-12\",\"texts\":[{\"version\":\"2026-12/en\",\"language\":\"en\",\"text\":\"EXAMPLE processing text\"},{\"version\":\"2026-12/it\",\"language\":\"it\",\"text\":\"ESEMPIO testo\"}]},\"newsletter\":{\"current\":\"2026-12\",\"texts\":[{\"version\":\"2026-12/en\",\"language\":\"en\",\"text\":\"EXAMPLE newsletter text\"}]}}}\n"
+== config: call 14 | GET /request-access/api/v1/config
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"confirmationTtlSeconds\":3600,\"resendEnabled\":true,\"resendIntervalSeconds\":60,\"consent\":{\"defaultLanguage\":\"en\",\"processing\":{\"current\":\"2026-12\",\"texts\":[{\"version\":\"2026-12/en\",\"language\":\"en\",\"text\":\"EXAMPLE processing text\"},{\"version\":\"2026-12/it\",\"language\":\"it\",\"text\":\"ESEMPIO testo\"}]},\"newsletter\":{\"current\":\"2026-12\",\"texts\":[{\"version\":\"2026-12/en\",\"language\":\"en\",\"text\":\"EXAMPLE newsletter text\"}]}}}\n"
+== config: call 15 | GET /request-access/api/v1/config
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"confirmationTtlSeconds\":3600,\"resendEnabled\":true,\"resendIntervalSeconds\":60,\"consent\":{\"defaultLanguage\":\"en\",\"processing\":{\"current\":\"2026-12\",\"texts\":[{\"version\":\"2026-12/en\",\"language\":\"en\",\"text\":\"EXAMPLE processing text\"},{\"version\":\"2026-12/it\",\"language\":\"it\",\"text\":\"ESEMPIO testo\"}]},\"newsletter\":{\"current\":\"2026-12\",\"texts\":[{\"version\":\"2026-12/en\",\"language\":\"en\",\"text\":\"EXAMPLE newsletter text\"}]}}}\n"
+== config: call 16 | GET /request-access/api/v1/config
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"confirmationTtlSeconds\":3600,\"resendEnabled\":true,\"resendIntervalSeconds\":60,\"consent\":{\"defaultLanguage\":\"en\",\"processing\":{\"current\":\"2026-12\",\"texts\":[{\"version\":\"2026-12/en\",\"language\":\"en\",\"text\":\"EXAMPLE processing text\"},{\"version\":\"2026-12/it\",\"language\":\"it\",\"text\":\"ESEMPIO testo\"}]},\"newsletter\":{\"current\":\"2026-12\",\"texts\":[{\"version\":\"2026-12/en\",\"language\":\"en\",\"text\":\"EXAMPLE newsletter text\"}]}}}\n"
+== config: call 17 | GET /request-access/api/v1/config
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"confirmationTtlSeconds\":3600,\"resendEnabled\":true,\"resendIntervalSeconds\":60,\"consent\":{\"defaultLanguage\":\"en\",\"processing\":{\"current\":\"2026-12\",\"texts\":[{\"version\":\"2026-12/en\",\"language\":\"en\",\"text\":\"EXAMPLE processing text\"},{\"version\":\"2026-12/it\",\"language\":\"it\",\"text\":\"ESEMPIO testo\"}]},\"newsletter\":{\"current\":\"2026-12\",\"texts\":[{\"version\":\"2026-12/en\",\"language\":\"en\",\"text\":\"EXAMPLE newsletter text\"}]}}}\n"
+== config: call 18 | GET /request-access/api/v1/config
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"confirmationTtlSeconds\":3600,\"resendEnabled\":true,\"resendIntervalSeconds\":60,\"consent\":{\"defaultLanguage\":\"en\",\"processing\":{\"current\":\"2026-12\",\"texts\":[{\"version\":\"2026-12/en\",\"language\":\"en\",\"text\":\"EXAMPLE processing text\"},{\"version\":\"2026-12/it\",\"language\":\"it\",\"text\":\"ESEMPIO testo\"}]},\"newsletter\":{\"current\":\"2026-12\",\"texts\":[{\"version\":\"2026-12/en\",\"language\":\"en\",\"text\":\"EXAMPLE newsletter text\"}]}}}\n"
+== config: call 19 | GET /request-access/api/v1/config
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json
+header X-Content-Type-Options: nosniff
+body "{\"confirmationTtlSeconds\":3600,\"resendEnabled\":true,\"resendIntervalSeconds\":60,\"consent\":{\"defaultLanguage\":\"en\",\"processing\":{\"current\":\"2026-12\",\"texts\":[{\"version\":\"2026-12/en\",\"language\":\"en\",\"text\":\"EXAMPLE processing text\"},{\"version\":\"2026-12/it\",\"language\":\"it\",\"text\":\"ESEMPIO testo\"}]},\"newsletter\":{\"current\":\"2026-12\",\"texts\":[{\"version\":\"2026-12/en\",\"language\":\"en\",\"text\":\"EXAMPLE newsletter text\"}]}}}\n"
+== config: call 20 | GET /request-access/api/v1/config
+status 429
+header Cache-Control: no-store
+header Content-Type: application/json
+header Retry-After: 60
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"too many requests\"}\n"
+counter krateo_accessrequest_intake_rate_limited_total{bucket=client,route=config} +1
+== config: call 21 | GET /request-access/api/v1/config
+status 429
+header Cache-Control: no-store
+header Content-Type: application/json
+header Retry-After: 60
+header X-Content-Type-Options: nosniff
+body "{\"error\":\"too many requests\"}\n"
+counter krateo_accessrequest_intake_rate_limited_total{bucket=client,route=config} +1

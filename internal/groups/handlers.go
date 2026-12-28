@@ -66,6 +66,46 @@ func (s *Service) canOf(ctx context.Context, id Identity) (canJSON, error) {
 	return canJSON{Change: ok}, err
 }
 
+type topJSON struct {
+	Create bool `json:"create"`
+}
+
+// listJSON is the answer of the list of groups.
+type listJSON struct {
+	Can                    canJSON     `json:"can"`
+	EffectiveWithinSeconds int         `json:"effectiveWithinSeconds"`
+	Items                  []groupJSON `json:"items"`
+	NameRule               string      `json:"nameRule"`
+	Nested                 bool        `json:"nested"`
+	Next                   string      `json:"next"`
+	Top                    topJSON     `json:"top"`
+}
+
+// peopleJSON is the answer of the people of a group. Total is left out when the count did not finish.
+type peopleJSON struct {
+	Items      []personJSON `json:"items"`
+	Next       string       `json:"next"`
+	PeopleMore bool         `json:"peopleMore"`
+	Total      *int         `json:"total,omitempty"`
+}
+
+// The bodies of the changes.
+type createRequest struct {
+	ParentID    string `json:"parentId"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
+}
+
+type describeRequest struct {
+	Description *string `json:"description"`
+}
+
+type addPersonRequest struct {
+	Username string `json:"username"`
+	// PersonID, when given, is the account the caller means: another one behind the username is refused.
+	PersonID string `json:"personId"`
+}
+
 type detailJSON struct {
 	groupJSON
 	DeclaredBy []boundJSON `json:"declaredBy,omitempty"`
@@ -85,6 +125,15 @@ type personJSON struct {
 	// AlreadyMember is written only by the answer to adding somebody who is in the group: nothing was done.
 	AlreadyMember bool `json:"alreadyMember,omitempty"`
 }
+
+// What can be done to a group (groupJSON.allows).
+const (
+	allowRemovePeople = "removePeople"
+	allowPeople       = "people"
+	allowDescribe     = "describe"
+	allowDelete       = "delete"
+	allowCreateInside = "createInside"
+)
 
 // What a person's membership does at their next sign-in.
 const (
@@ -126,15 +175,15 @@ func (s *Service) allows(w *world, g Group) []string {
 	reserved, declared := Reserved(g.Name), w.declared.HasGroup(g.Name)
 	out := []string{}
 	if reserved {
-		out = append(out, "removePeople")
+		out = append(out, allowRemovePeople)
 	} else {
-		out = append(out, "people")
+		out = append(out, allowPeople)
 	}
 	if !declared {
-		out = append(out, "describe", "delete")
+		out = append(out, allowDescribe, allowDelete)
 	}
 	if !reserved {
-		out = append(out, "createInside")
+		out = append(out, allowCreateInside)
 	}
 	return out
 }
@@ -198,12 +247,12 @@ func (s *Service) list(w http.ResponseWriter, c *call) *Refusal {
 		next = encodeCursor(gs[len(gs)-1].Name)
 	}
 	caps := s.Provider.Capabilities()
-	writeJSON(w, http.StatusOK, map[string]any{
-		"items": items, "next": next, "can": can,
-		"effectiveWithinSeconds": s.Settings.EffectiveWithinSeconds,
-		"top":                    map[string]bool{"create": can.Change},
-		"nested":                 caps.Nested,
-		"nameRule":               s.Names.String(),
+	writeJSON(w, http.StatusOK, listJSON{
+		Items: items, Next: next, Can: can,
+		EffectiveWithinSeconds: s.Settings.EffectiveWithinSeconds,
+		Top:                    topJSON{Create: can.Change},
+		Nested:                 caps.Nested,
+		NameRule:               s.Names.String(),
 	})
 	return nil
 }
@@ -339,11 +388,7 @@ func (s *Service) people(w http.ResponseWriter, c *call) *Refusal {
 			Disabled:  s.Settings.RefuseDisabled && p.Disabled}
 	}
 	total, more := s.count(c.ctx, g.ID, CountCap)
-	body := map[string]any{"items": items, "next": next, "peopleMore": more}
-	if total != nil {
-		body["total"] = *total
-	}
-	writeJSON(w, http.StatusOK, body)
+	writeJSON(w, http.StatusOK, peopleJSON{Items: items, Next: next, PeopleMore: more, Total: total})
 	return nil
 }
 
@@ -390,11 +435,7 @@ func (s *Service) guard(g Group, wd *world, what string, inSettingsRefused bool)
 }
 
 func (s *Service) create(c *call) (*plan, *Refusal) {
-	var in struct {
-		ParentID    string `json:"parentId"`
-		Name        string `json:"name"`
-		Description string `json:"description"`
-	}
+	var in createRequest
 	if ref := decodeBody(c, &in); ref != nil {
 		return nil, ref
 	}
@@ -454,9 +495,7 @@ func (s *Service) create(c *call) (*plan, *Refusal) {
 }
 
 func (s *Service) describe(c *call) (*plan, *Refusal) {
-	var in struct {
-		Description *string `json:"description"`
-	}
+	var in describeRequest
 	if ref := decodeBody(c, &in); ref != nil {
 		return nil, ref
 	}
@@ -623,11 +662,7 @@ func (s *Service) allPeople(ctx context.Context, id string) ([]Person, bool, err
 }
 
 func (s *Service) addPerson(c *call) (*plan, *Refusal) {
-	var in struct {
-		Username string `json:"username"`
-		// PersonID, when given, is the account the caller means: another one behind the username is refused.
-		PersonID string `json:"personId"`
-	}
+	var in addPersonRequest
 	if ref := decodeBody(c, &in); ref != nil {
 		return nil, ref
 	}
