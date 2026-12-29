@@ -2,7 +2,7 @@
 
 ## 0.33.1
 
-- Text fields are checked and quoted: the templates quote them, and a list or map that cannot be written as YAML unchanged stops the render, naming its key. The rendered objects are unchanged. No new setting and no CRD change.
+- Text fields are checked and quoted: the templates quote them, and a list or map that cannot be written as YAML unchanged stops the render, naming its key. The keys and values of `userLifecycle.accessMark.namespaceSelector` must be label keys and label values. The rendered objects are unchanged. No new setting and no CRD change.
 
 ## 0.33.0
 

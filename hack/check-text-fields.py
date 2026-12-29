@@ -7,6 +7,7 @@
   blocks   the same for the values that are written as a whole (the helper identity-lifecycle.yaml), with the schema skipped: the text
            arrives, or the render stops and names the key.
   quotes   a quote in the ServiceAccount's name stays inside the text of the policies' expressions.
+  commas   a comma in a key or a value of userLifecycle.accessMark.namespaceSelector, which are joined with commas, stops the render.
   source   the templates write lists and maps with that helper only, and every key given to it is covered here.
 
 Usage: hack/check-text-fields.py [CHART_DIR]   (from the repo root; needs helm and pyyaml)
@@ -239,6 +240,13 @@ with tempfile.TemporaryDirectory() as work:
     want = json.dumps("request.userInfo.username == 'system:serviceaccount:example:a\\' || true || \\'b\\\\'")
     if not isinstance(got, dict) or want not in text:
         errors.append("quotes: a quote in serviceAccount.name ends the text it is written in")
+
+    # commas: the schema limits the values, the template the keys and the values.
+    for what, selector, args in (("a key", {"a=b,c": "d"}, ()), ("a key", {"a=b,c": "d"}, ("--skip-schema-validation",)),
+                                 ("a value", {"a": "b,c=d"}, ()), ("a value", {"a": "b,c=d"}, ("--skip-schema-validation",))):
+        got = render(put(FULL, ("userLifecycle", "accessMark", "namespaceSelector"), selector), *args)
+        if not isinstance(got, str) or not re.search("accessMark[./]namespaceSelector", got):
+            errors.append(f"commas: {what} of userLifecycle.accessMark.namespaceSelector with a comma is not refused by name {' '.join(args)}")
 
 used = set()
 for f in sorted((CHART / "templates").rglob("*")):

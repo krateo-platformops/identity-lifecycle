@@ -513,7 +513,14 @@ setting that is at its default: the controller treats an unset variable as off, 
 {{- fail "userLifecycle.accessMark.ownerAnnotation and userLifecycle.accessMark.triggerAnnotation are the same annotation" }}
 {{- end }}
 {{- $pairs := list }}
+{{- /* The controller reads the pairs as key=value,key=value: a label key and a label value never hold a comma or an equals sign. */}}
 {{- range $k, $v := $mark.namespaceSelector }}
+{{- if or (not (regexMatch "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$" $k)) (and (contains "/" $k) (gt (len (dir $k)) 253)) }}
+{{- fail (printf "userLifecycle.accessMark.namespaceSelector: %q is not a label key (a name of at most 63 characters, with an optional DNS prefix and a slash before it)" $k) }}
+{{- end }}
+{{- if not (regexMatch "^([A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?)?$" (toString $v)) }}
+{{- fail (printf "userLifecycle.accessMark.namespaceSelector: the value of %q is not a label value (at most 63 letters, digits, '-', '_' and '.', with a letter or a digit at both ends)" $k) }}
+{{- end }}
 {{- $pairs = append $pairs (printf "%s=%s" $k $v) }}
 {{- end }}
 - name: IDENTITY_LIFECYCLE_UL_ACCESS_MARK
