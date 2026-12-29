@@ -1,0 +1,65 @@
+# Who may name which group in a GroupMembership (groupMemberships.writers): off by default, a native admission policy otherwise.
+suite: membership writers
+templates:
+  - templates/membership-writers.yaml
+release:
+  name: il
+  namespace: krateo-system
+set:
+  groupMemberships.kog.configurationRef.name: keycloak-admin
+  groupMemberships.kog.configurationRef.namespace: krateo-system
+tests:
+  - it: renders nothing by default
+    asserts:
+      - hasDocuments: {count: 0}
+  - it: report warns and records, and refuses nothing
+    set:
+      groupMemberships.writers.mode: report
+    asserts:
+      - hasDocuments: {count: 2}
+      - equal: {path: spec.validationActions, value: [Warn, Audit]}
+        documentIndex: 1
+  - it: refuse denies, at create and update
+    set:
+      groupMemberships.writers.mode: refuse
+      groupMemberships.writers.protected: [/Admins]
+      groupMemberships.writers.allowed:
+        - name: tenants
+          userPrefixes: ["system:serviceaccount:a:tenants-v"]
+          membershipPrefixes: ["/tenants/"]
+    asserts:
+      - equal: {path: spec.validationActions, value: [Deny]}
+        documentIndex: 1
+      - equal: {path: spec.failurePolicy, value: Fail}
+        documentIndex: 0
+      - equal: {path: "spec.matchConstraints.resourceRules[0].operations", value: [CREATE, UPDATE]}
+        documentIndex: 0
+      - equal: {path: "spec.variables[0].expression", value: '[{"membershipPrefixes":["/tenants/"],"memberships":[],"userGroups":[],"userPrefixes":["system:serviceaccount:a:tenants-v"],"users":[]}]'}
+        documentIndex: 0
+      - equal: {path: "spec.variables[1].expression", value: '["/Admins"].map(p, p.lowerAscii())'}
+        documentIndex: 0
+  - it: this release's own controller may name the group of approved requests, and nothing else
+    set:
+      groupMemberships.writers.mode: refuse
+      accessRequest.enabled: true
+      accessRequest.group: /people
+    asserts:
+      - equal: {path: "spec.variables[0].expression", value: '[{"membershipPrefixes":[],"memberships":["/people"],"userGroups":[],"userPrefixes":[],"users":["system:serviceaccount:krateo-system:identity-lifecycle-controller"]}]'}
+        documentIndex: 0
+  - it: a writer without a who is refused
+    set:
+      groupMemberships.writers.mode: refuse
+      groupMemberships.writers.allowed: [{name: x, memberships: [/a]}]
+    asserts:
+      - failedTemplate: {errorPattern: 'writer "x": name who it is'}
+  - it: a writer without groups is refused
+    set:
+      groupMemberships.writers.mode: refuse
+      groupMemberships.writers.allowed: [{name: x, users: [u]}]
+    asserts:
+      - failedTemplate: {errorPattern: 'writer "x": name the groups'}
+  - it: a beginning of a username that is not a ServiceAccount with a name is refused by the schema
+    set:
+      groupMemberships.writers.allowed: [{name: x, userPrefixes: ["system:serviceaccount:"], memberships: [/a]}]
+    asserts:
+      - failedTemplate: {errorPattern: userPrefixes}

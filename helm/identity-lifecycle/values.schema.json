@@ -387,6 +387,93 @@
             "version": {"type": "string", "minLength": 1},
             "kind": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9]*$"}
           }
+        },
+        "writers": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Who may name which group in a GroupMembership, checked by the API server at create (a ValidatingAdmissionPolicy, Kubernetes 1.30 or later).",
+          "properties": {
+            "mode": {
+              "enum": [
+                "off",
+                "report",
+                "refuse"
+              ]
+            },
+            "protected": {
+              "type": "array",
+              "maxItems": 100,
+              "items": {
+                "type": "string",
+                "minLength": 2,
+                "maxLength": 1000,
+                "pattern": "^(/[^/]+)+$"
+              }
+            },
+            "allowed": {
+              "type": "array",
+              "maxItems": 64,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "name"
+                ],
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 63
+                  },
+                  "users": {
+                    "type": "array",
+                    "maxItems": 32,
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 512
+                    }
+                  },
+                  "userPrefixes": {
+                    "type": "array",
+                    "maxItems": 32,
+                    "items": {
+                      "type": "string",
+                      "maxLength": 512,
+                      "pattern": "^system:serviceaccount:[a-z0-9]([-a-z0-9]*[a-z0-9])?:[a-z0-9][-a-z0-9.]*$"
+                    }
+                  },
+                  "userGroups": {
+                    "type": "array",
+                    "maxItems": 32,
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 512
+                    }
+                  },
+                  "memberships": {
+                    "type": "array",
+                    "maxItems": 256,
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 1024
+                    }
+                  },
+                  "membershipPrefixes": {
+                    "type": "array",
+                    "maxItems": 64,
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 1024
+                    }
+                  }
+                }
+              }
+            }
+          }
         }
       }
     },

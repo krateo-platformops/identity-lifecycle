@@ -121,6 +121,25 @@ groupMemberships:
     group: keycloak.ogen.krateo.io
     version: v1
     kind: KeycloakUserGroupMembership
+  # Who may name which group in a GroupMembership, checked by the API server when one is created (Kubernetes 1.30 or later). Objects that
+  # exist stay valid. Give keycloak-config-kog the matching setting, so that its own membership objects are limited as well.
+  writers:
+    # off: no limit. report: a create that would be refused goes through, with a warning to the writer and an entry in the API server's
+    # audit log. refuse: it is refused, and the refusal names the setting. Use report first.
+    mode: "off"
+    # Groups (full paths, each with everything below it) that no prefix ever covers: a writer needs the group itself in memberships.
+    protected: []
+    # Everybody who writes GroupMemberships, and the groups each may name; nobody else may create one. The controller of this release needs
+    # no entry: it may name accessRequest.group and the groups people may be invited into (accountInvitation.allowedGroups).
+    allowed: []
+    # - name: tenants-chart
+    #   # who: usernames, beginnings of a username (a ServiceAccount whose name carries a version), groups of the platform
+    #   users: ["system:serviceaccount:example-system:tenants"]
+    #   userPrefixes: ["system:serviceaccount:example-system:tenants-v"]
+    #   userGroups: []
+    #   # which: groups exactly as they are written in spec.group, and beginnings of one
+    #   memberships: ["/tenants"]
+    #   membershipPrefixes: ["/tenants/"]
 
 # Identity-provider client Secrets (UserLifecycle spec.identityProvider.clientSecretRef, and a
 # GroupMembership's whose spec.group is a bare name, the only case it reads). The controller reads Secrets directly from the

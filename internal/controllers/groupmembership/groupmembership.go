@@ -258,7 +258,18 @@ func (e *external) groupPath(ctx context.Context, cr *groupmembershipv1alpha1.Gr
 		e.log.Info("Cannot resolve the group to its path", "error", actionable.Text(err))
 		return "", false, errortext.With(err, "cannot resolve the group to its path")
 	}
+	if found && !leadsTo(path, cr.Spec.Group) {
+		return "", false, actionable.With(errortext.New("the identity provider answered the lookup of the group with the path of a group that has another name; nothing is requested"),
+			fmt.Sprintf("the identity provider answered the lookup of the group %q with the path %q, which is a group of another name; nothing is requested", cr.Spec.Group, path))
+	}
 	return path, found, nil
+}
+
+// leadsTo reports whether path is the full path of a group called name: the name is the last part of the path. Keycloak writes a "/" within a
+// name as "~/", so a "/" after a "~" does not begin a part.
+func leadsTo(path, name string) bool {
+	parent, ok := strings.CutSuffix(path, "/"+strings.ReplaceAll(name, "/", "~/"))
+	return ok && !strings.HasSuffix(parent, "~") && (parent == "" || strings.HasPrefix(parent, "/"))
 }
 
 // Observe reads the KeycloakUserGroupMembership of this GroupMembership. The

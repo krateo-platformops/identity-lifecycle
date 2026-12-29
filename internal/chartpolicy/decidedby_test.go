@@ -29,6 +29,8 @@ type policy struct {
 		Validations []struct {
 			Expression string `json:"expression"`
 			Message    string `json:"message"`
+			// MessageExpression is evaluated when there is no Message (the native policies).
+			MessageExpression string `json:"messageExpression"`
 		} `json:"validations"`
 	} `json:"spec"`
 }
@@ -97,12 +99,12 @@ func renderPolicy(t *testing.T, suffix string, sets ...string) policy {
 	}
 	for _, doc := range strings.Split(string(out), "\n---\n") {
 		var p policy
-		if yaml.Unmarshal([]byte(doc), &p) == nil && p.Kind == "NamespacedValidatingPolicy" && strings.HasSuffix(p.Meta.Name, suffix) &&
+		if yaml.Unmarshal([]byte(doc), &p) == nil && (p.Kind == "NamespacedValidatingPolicy" || p.Kind == "ValidatingAdmissionPolicy") && strings.HasSuffix(p.Meta.Name, suffix) &&
 			!strings.Contains(p.Meta.Name, "agent-client") {
 			return p
 		}
 	}
-	t.Fatalf("the NamespacedValidatingPolicy *%s is not rendered", suffix)
+	t.Fatalf("the validating policy *%s is not rendered", suffix)
 	return policy{}
 }
 
@@ -137,6 +139,9 @@ func (p policy) admit(t *testing.T, req, object, oldObject map[string]any) []str
 		return v.Value()
 	}
 	act := map[string]any{"request": req, "object": object, "oldObject": oldObject, "variables": map[string]any{}}
+	if oldObject == nil {
+		act["oldObject"] = nil // null in CEL, as the API server gives it at a create; a nil map would be an empty object
+	}
 	vars := act["variables"].(map[string]any)
 	for _, v := range p.Spec.Variables {
 		vars[v.Name] = eval(v.Expression, act)
@@ -144,7 +149,11 @@ func (p policy) admit(t *testing.T, req, object, oldObject map[string]any) []str
 	var refused []string
 	for _, v := range p.Spec.Validations {
 		if ok, _ := eval(v.Expression, act).(bool); !ok {
-			refused = append(refused, v.Message)
+			msg := v.Message
+			if msg == "" {
+				msg, _ = eval(v.MessageExpression, act).(string)
+			}
+			refused = append(refused, msg)
 		}
 	}
 	return refused
