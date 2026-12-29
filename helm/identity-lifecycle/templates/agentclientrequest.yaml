@@ -37,7 +37,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: {{ $name }}-agent-client-requests
-  namespace: {{ $ar.namespace }}
+  namespace: {{ $ar.namespace | quote }}
   labels:
     {{- include "identity-lifecycle.labels" $ | nindent 4 }}
 rules:
@@ -55,7 +55,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: {{ $name }}-agent-client-requests
-  namespace: {{ $ar.namespace }}
+  namespace: {{ $ar.namespace | quote }}
   labels:
     {{- include "identity-lifecycle.labels" $ | nindent 4 }}
 roleRef:
@@ -64,7 +64,7 @@ roleRef:
   name: {{ $name }}-agent-client-requests
 subjects:
   - kind: ServiceAccount
-    name: {{ $sa }}
+    name: {{ $sa | quote }}
     namespace: {{ $.Release.Namespace }}
 ---
 # Server-side attribution of a decision, the AccessRequest policies' twin for agentclientrequests (the
@@ -74,7 +74,7 @@ apiVersion: policies.kyverno.io/v1
 kind: NamespacedMutatingPolicy
 metadata:
   name: {{ $name }}-agent-client-request-decided-by
-  namespace: {{ $ar.namespace }}
+  namespace: {{ $ar.namespace | quote }}
   labels:
     {{- include "identity-lifecycle.labels" $ | nindent 4 }}
 spec:
@@ -114,7 +114,7 @@ apiVersion: policies.kyverno.io/v1
 kind: NamespacedValidatingPolicy
 metadata:
   name: {{ $name }}-agent-client-request-decided-by
-  namespace: {{ $ar.namespace }}
+  namespace: {{ $ar.namespace | quote }}
   labels:
     {{- include "identity-lifecycle.labels" $ | nindent 4 }}
 spec:

@@ -8,7 +8,7 @@
 apiVersion: v1
 kind: Namespace
 metadata:
-  name: {{ .namespace }}
+  name: {{ .namespace | quote }}
   annotations:
     helm.sh/resource-policy: keep
   labels:
@@ -22,7 +22,7 @@ apiVersion: v1
 kind: ResourceQuota
 metadata:
   name: {{ $name }}-access-requests
-  namespace: {{ .namespace }}
+  namespace: {{ .namespace | quote }}
   labels:
     {{- include "identity-lifecycle.labels" $ | nindent 4 }}
 spec:
@@ -37,7 +37,7 @@ apiVersion: v1
 kind: ResourceQuota
 metadata:
   name: {{ $name }}-access-request-submissions
-  namespace: {{ $.Values.accessRequest.namespace }}
+  namespace: {{ $.Values.accessRequest.namespace | quote }}
   labels:
     {{- include "identity-lifecycle.labels" $ | nindent 4 }}
 spec:
@@ -52,7 +52,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: {{ $name }}-access-requests
-  namespace: {{ .namespace }}
+  namespace: {{ .namespace | quote }}
   labels:
     {{- include "identity-lifecycle.labels" $ | nindent 4 }}
 rules:
@@ -102,7 +102,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: {{ $name }}-access-requests
-  namespace: {{ .namespace }}
+  namespace: {{ .namespace | quote }}
   labels:
     {{- include "identity-lifecycle.labels" $ | nindent 4 }}
 roleRef:
@@ -111,7 +111,7 @@ roleRef:
   name: {{ $name }}-access-requests
 subjects:
   - kind: ServiceAccount
-    name: {{ $sa }}
+    name: {{ $sa | quote }}
     namespace: {{ $.Release.Namespace }}
 {{- with .priorTrial }}
 {{- if .enabled }}
@@ -124,7 +124,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: {{ $name }}-prior-trial
-  namespace: {{ .namespace }}
+  namespace: {{ .namespace | quote }}
   labels:
     {{- include "identity-lifecycle.labels" $ | nindent 4 }}
 rules:
@@ -137,7 +137,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: {{ $name }}-prior-trial
-  namespace: {{ .namespace }}
+  namespace: {{ .namespace | quote }}
   labels:
     {{- include "identity-lifecycle.labels" $ | nindent 4 }}
 roleRef:
@@ -146,7 +146,7 @@ roleRef:
   name: {{ $name }}-prior-trial
 subjects:
   - kind: ServiceAccount
-    name: {{ $sa }}
+    name: {{ $sa | quote }}
     namespace: {{ $.Release.Namespace }}
 {{- end }}
 {{- end }}
@@ -190,14 +190,14 @@ subjects:
 apiVersion: serviceaccount.authn.krateo.io/v1alpha1
 kind: ServiceAccount
 metadata:
-  name: {{ $sa }}
-  namespace: {{ .authn.namespace }}
+  name: {{ $sa | quote }}
+  namespace: {{ .authn.namespace | quote }}
   labels:
     {{- include "identity-lifecycle.labels" $ | nindent 4 }}
 spec:
   serviceAccountRef:
     namespace: {{ $.Release.Namespace }}
-    name: {{ $sa }}
+    name: {{ $sa | quote }}
   principal: controller
   usernameCheck:
     allowed: true
@@ -222,7 +222,7 @@ apiVersion: policies.kyverno.io/v1
 kind: NamespacedMutatingPolicy
 metadata:
   name: {{ $name }}-access-request-decided-by
-  namespace: {{ .namespace }}
+  namespace: {{ .namespace | quote }}
   labels:
     {{- include "identity-lifecycle.labels" $ | nindent 4 }}
 spec:
@@ -268,7 +268,7 @@ apiVersion: policies.kyverno.io/v1
 kind: NamespacedValidatingPolicy
 metadata:
   name: {{ $name }}-access-request-decided-by
-  namespace: {{ .namespace }}
+  namespace: {{ .namespace | quote }}
   labels:
     {{- include "identity-lifecycle.labels" $ | nindent 4 }}
 spec:
@@ -367,7 +367,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: {{ $name }}-deciders
-  namespace: {{ .namespace }}
+  namespace: {{ .namespace | quote }}
   labels:
     {{- include "identity-lifecycle.labels" $ | nindent 4 }}
 rules:
@@ -422,7 +422,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: {{ $name }}-deciders
-  namespace: {{ .namespace }}
+  namespace: {{ .namespace | quote }}
   labels:
     {{- include "identity-lifecycle.labels" $ | nindent 4 }}
 roleRef:

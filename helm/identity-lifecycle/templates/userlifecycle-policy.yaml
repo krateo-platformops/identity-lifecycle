@@ -44,9 +44,9 @@ spec:
         (variables.markLabel in variables.newLabels ? variables.newLabels[variables.markLabel] : "<none>") !=
         (variables.markLabel in variables.oldLabels ? variables.oldLabels[variables.markLabel] : "<none>")
     - name: isController
-      expression: {{ printf "request.userInfo.username == %s" ($sa | toJson) | toJson }}
+      expression: {{ printf "request.userInfo.username == %s" ($sa | toJson) | quote }}
     - name: isAdministrator
-      expression: {{ printf "request.userInfo.username in %s || request.userInfo.groups.exists(g, g in %s)" (($admin.users | default list) | toJson) (($admin.groups | default list) | toJson) | toJson }}
+      expression: {{ printf "request.userInfo.username in %s || request.userInfo.groups.exists(g, g in %s)" (($admin.users | default list) | toJson) (($admin.groups | default list) | toJson) | quote }}
   validations:
     - expression: "!variables.markChanged || variables.isController || variables.isAdministrator"
       message: "the access mark of a namespace is written by the identity-lifecycle controller and the named administrators only"

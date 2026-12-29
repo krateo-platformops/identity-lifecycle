@@ -37,7 +37,7 @@ for name in POD_NAMESPACE POD_SERVICE_ACCOUNT; do
   fi
 done
 # Control: any other name still renders.
-if ! helm template t "$tmp/chart" -f "$root/hack/ci-values.yaml" --set-json 'extraEnv=[{"name":"POD_NAME_OTHER","value":"x"}]' | grep -q -- '- name: POD_NAME_OTHER'; then
+if ! helm template t "$tmp/chart" -f "$root/hack/ci-values.yaml" --set-json 'extraEnv=[{"name":"POD_NAME_OTHER","value":"x"}]' | grep -qF -- '- {"name":"POD_NAME_OTHER"'; then
   echo "::error::an unrelated extraEnv entry did not render"; fail=1
 fi
 [ "$fail" = 0 ] && echo "ok: audit actor env, actor not forgeable from extraEnv, namespaces get"

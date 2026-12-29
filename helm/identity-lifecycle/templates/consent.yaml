@@ -9,6 +9,5 @@ metadata:
   labels:
     {{- include "identity-lifecycle.labels" . | nindent 4 }}
 data:
-  catalog.json: |
-    {{- include "identity-lifecycle.consentCatalog" . | nindent 4 }}
+  catalog.json: {{ printf "%s\n" (include "identity-lifecycle.consentCatalog" .) | quote }}
 {{- end }}

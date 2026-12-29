@@ -31,7 +31,7 @@
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: {{ .serviceAccountName }}
+  name: {{ .serviceAccountName | quote }}
   namespace: {{ $.Release.Namespace }}
   labels:
     {{- include "identity-lifecycle.labels" $ | nindent 4 }}
@@ -42,7 +42,7 @@ automountServiceAccountToken: true
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: {{ $position }}
+  name: {{ $position | quote }}
   namespace: {{ $.Release.Namespace }}
   labels:
     {{- include "identity-lifecycle.labels" $ | nindent 4 }}
@@ -54,7 +54,7 @@ metadata:
 apiVersion: coordination.k8s.io/v1
 kind: Lease
 metadata:
-  name: {{ $lease }}
+  name: {{ $lease | quote }}
   namespace: {{ $.Release.Namespace }}
   labels:
     {{- include "identity-lifecycle.labels" $ | nindent 4 }}
@@ -104,7 +104,7 @@ roleRef:
   name: {{ $name }}-events
 subjects:
   - kind: ServiceAccount
-    name: {{ .serviceAccountName }}
+    name: {{ .serviceAccountName | quote }}
     namespace: {{ $.Release.Namespace }}
 ---
 apiVersion: apps/v1
@@ -130,17 +130,15 @@ spec:
         app.kubernetes.io/component: events
     spec:
       terminationGracePeriodSeconds: 60
-      serviceAccountName: {{ .serviceAccountName }}
-      securityContext:
-        {{- toYaml $.Values.podSecurityContext | nindent 8 }}
+      serviceAccountName: {{ .serviceAccountName | quote }}
+      securityContext: {{ include "identity-lifecycle.yaml" (dict "key" "podSecurityContext" "value" $.Values.podSecurityContext) }}
       containers:
         - name: events
-          image: "{{ $.Values.image.repository }}:{{ $.Values.image.tag }}"
-          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          image: {{ printf "%s:%s" $.Values.image.repository $.Values.image.tag | quote }}
+          imagePullPolicy: {{ $.Values.image.pullPolicy | quote }}
           args:
             - events
-          securityContext:
-            {{- toYaml $.Values.securityContext | nindent 12 }}
+          securityContext: {{ include "identity-lifecycle.yaml" (dict "key" "securityContext" "value" $.Values.securityContext) }}
           env:
             - name: IDENTITY_LIFECYCLE_EVENTS_LISTEN
               value: ":8092"
@@ -183,8 +181,8 @@ spec:
             {{- fail (printf "extraEnv may not set %s: it comes only from the pod's own fields (downward API)" .name) }}
             {{- end }}
             {{- end }}
-            {{- with $.Values.extraEnv }}
-            {{- toYaml . | nindent 12 }}
+            {{- range $.Values.extraEnv }}
+            - {{ include "identity-lifecycle.yaml" (dict "key" "extraEnv" "value" .) }}
             {{- end }}
           ports:
             - name: http
@@ -201,8 +199,7 @@ spec:
             httpGet:
               path: /healthz
               port: http
-          resources:
-            {{- toYaml .resources | nindent 12 }}
+          resources: {{ include "identity-lifecycle.yaml" (dict "key" "eventsReader.resources" "value" .resources) }}
           volumeMounts:
             {{- range $i, $r := .realms }}
             - name: idp-client-secret-{{ $i }}

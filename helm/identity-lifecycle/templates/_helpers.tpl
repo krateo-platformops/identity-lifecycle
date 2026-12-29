@@ -32,6 +32,23 @@ Service account name
 {{- end }}
 
 {{/*
+A list or map as YAML on one line (JSON is YAML), whole and unchanged or not at all: a text that the YAML parser would lose or change
+stops the render, naming its key. Takes a dict: key (the path in the values) and value.
+*/}}
+{{- define "identity-lifecycle.yaml" -}}
+{{- $json := dict "value" .value | toJson -}}
+{{- if ne $json ($json | fromYaml | toJson) -}}
+{{- fail (printf "%s cannot be written as YAML: check its text for control characters" .key) -}}
+{{- end -}}
+{{- toJson .value -}}
+{{- end }}
+
+{{/* A text inside a single-quoted CEL string literal, with the escapes that CEL shares with JSON. */}}
+{{- define "identity-lifecycle.celText" -}}
+{{- toJson . | trimPrefix "\"" | trimSuffix "\"" | replace "'" "\\'" -}}
+{{- end }}
+
+{{/*
 The AccessRequest controller's settings (IDENTITY_LIFECYCLE_AR_*), from .Values.accessRequest.
 Required values fail the render when the controller is enabled without them.
 */}}
@@ -496,7 +513,14 @@ setting that is at its default: the controller treats an unset variable as off, 
 {{- fail "userLifecycle.accessMark.ownerAnnotation and userLifecycle.accessMark.triggerAnnotation are the same annotation" }}
 {{- end }}
 {{- $pairs := list }}
+{{- /* The controller reads the pairs as key=value,key=value: a label key and a label value never hold a comma or an equals sign. */}}
 {{- range $k, $v := $mark.namespaceSelector }}
+{{- if or (not (regexMatch "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$" $k)) (and (contains "/" $k) (gt (len (dir $k)) 253)) }}
+{{- fail (printf "userLifecycle.accessMark.namespaceSelector: %q is not a label key (a name of at most 63 characters, with an optional DNS prefix and a slash before it)" $k) }}
+{{- end }}
+{{- if not (regexMatch "^([A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?)?$" (toString $v)) }}
+{{- fail (printf "userLifecycle.accessMark.namespaceSelector: the value of %q is not a label value (at most 63 letters, digits, '-', '_' and '.', with a letter or a digit at both ends)" $k) }}
+{{- end }}
 {{- $pairs = append $pairs (printf "%s=%s" $k $v) }}
 {{- end }}
 - name: IDENTITY_LIFECYCLE_UL_ACCESS_MARK

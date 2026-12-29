@@ -30,7 +30,7 @@
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: {{ .serviceAccountName }}
+  name: {{ .serviceAccountName | quote }}
   namespace: {{ $.Release.Namespace }}
   labels:
     {{- include "identity-lifecycle.labels" $ | nindent 4 }}
@@ -74,7 +74,7 @@ roleRef:
   name: {{ $name }}-groups
 subjects:
   - kind: ServiceAccount
-    name: {{ .serviceAccountName }}
+    name: {{ .serviceAccountName | quote }}
     namespace: {{ $.Release.Namespace }}
 ---
 apiVersion: apps/v1
@@ -96,19 +96,17 @@ spec:
         {{- include "identity-lifecycle.groupsSelectorLabels" $ | nindent 8 }}
         app.kubernetes.io/component: groups
     spec:
-      serviceAccountName: {{ .serviceAccountName }}
+      serviceAccountName: {{ .serviceAccountName | quote }}
       # An open change may take 75 s to end; then the service sends the audit records that wait (15 s).
       terminationGracePeriodSeconds: 100
-      securityContext:
-        {{- toYaml $.Values.podSecurityContext | nindent 8 }}
+      securityContext: {{ include "identity-lifecycle.yaml" (dict "key" "podSecurityContext" "value" $.Values.podSecurityContext) }}
       containers:
         - name: groups
-          image: "{{ $.Values.image.repository }}:{{ $.Values.image.tag }}"
-          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          image: {{ printf "%s:%s" $.Values.image.repository $.Values.image.tag | quote }}
+          imagePullPolicy: {{ $.Values.image.pullPolicy | quote }}
           args:
             - groups
-          securityContext:
-            {{- toYaml $.Values.securityContext | nindent 12 }}
+          securityContext: {{ include "identity-lifecycle.yaml" (dict "key" "securityContext" "value" $.Values.securityContext) }}
           env:
             - name: IDENTITY_LIFECYCLE_GROUPS_LISTEN
               value: ":8091"
@@ -172,8 +170,8 @@ spec:
             {{- fail (printf "extraEnv may not set %s: it names the audit actor of every record, and comes only from the pod's own fields (downward API)" .name) }}
             {{- end }}
             {{- end }}
-            {{- with $.Values.extraEnv }}
-            {{- toYaml . | nindent 12 }}
+            {{- range $.Values.extraEnv }}
+            - {{ include "identity-lifecycle.yaml" (dict "key" "extraEnv" "value" .) }}
             {{- end }}
           ports:
             - name: http
@@ -188,8 +186,7 @@ spec:
             httpGet:
               path: /healthz
               port: http
-          resources:
-            {{- toYaml .resources | nindent 12 }}
+          resources: {{ include "identity-lifecycle.yaml" (dict "key" "groups.resources" "value" .resources) }}
           volumeMounts:
             - name: idp-client-secret
               mountPath: /var/run/secrets/groups-idp
@@ -258,7 +255,7 @@ apiVersion: v1
 kind: Secret
 type: Opaque
 metadata:
-  name: {{ .name | default (printf "%s-groups-endpoint" $.Release.Name) }}
+  name: {{ .name | default (printf "%s-groups-endpoint" $.Release.Name) | quote }}
   namespace: {{ $.Release.Namespace }}
   labels:
     {{- include "identity-lifecycle.labels" $ | nindent 4 }}
@@ -319,11 +316,10 @@ spec:
             matchLabels:
               kubernetes.io/metadata.name: {{ $snow.namespace | default $.Release.Namespace | quote }}
           podSelector:
-            matchLabels:
-              {{- toYaml $snow.podLabels | nindent 14 }}
+            matchLabels: {{ include "identity-lifecycle.yaml" (dict "key" "groups.networkPolicy.snowplow.podLabels" "value" $snow.podLabels) }}
         {{- end }}
-        {{- with .extraFrom }}
-        {{- toYaml . | nindent 8 }}
+        {{- range .extraFrom }}
+        - {{ include "identity-lifecycle.yaml" (dict "key" "groups.networkPolicy.extraFrom" "value" .) }}
         {{- end }}
       ports:
         - protocol: TCP
@@ -335,8 +331,7 @@ spec:
             matchLabels:
               kubernetes.io/metadata.name: {{ $met.namespace | default $.Release.Namespace | quote }}
           podSelector:
-            matchLabels:
-              {{- toYaml $met.podLabels | nindent 14 }}
+            matchLabels: {{ include "identity-lifecycle.yaml" (dict "key" "groups.networkPolicy.metrics.podLabels" "value" $met.podLabels) }}
       ports:
         - protocol: TCP
           port: metrics
