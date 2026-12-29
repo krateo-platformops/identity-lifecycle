@@ -141,6 +141,7 @@ func Main(_ []string, build string) int {
 		level = slog.LevelDebug
 	}
 	logger := slog.New(logging.NewOTelHandler(level, os.Stderr, "Identity Lifecycle Events"))
+	slog.SetDefault(logger)
 	if cfgErr != nil {
 		logger.Error("Invalid settings", "error", cfgErr.Error())
 		return 2

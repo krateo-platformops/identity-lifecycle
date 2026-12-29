@@ -114,7 +114,7 @@ func reasonOf(r *Refusal) string {
 
 // AuditQueueSize is the capacity of the audit export queue of the groups service. The deletion of a group with the
 // most people it accepts (CountCap) writes one intent per person and one for the group: all of them are in the queue at
-// once, and a record that does not fit is dropped and never acknowledged, which would make every such deletion fail.
+// once, and a record that does not fit is counted as not sent and never acknowledged, which would make every such deletion fail.
 const AuditQueueSize = CountCap + 2 + 2048
 
 // A Recorder hands records to the audit trail.

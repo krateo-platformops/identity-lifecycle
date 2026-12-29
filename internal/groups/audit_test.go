@@ -62,12 +62,17 @@ func newEmitterRecorder(t *testing.T, exp sdklog.Exporter) EmitterRecorder {
 	return EmitterRecorder{Em: auditing.NewActionEmitter(lp, nil), Acks: acks, Flush: lp.ForceFlush, Server: "https://idp.example.com:8443"}
 }
 
-// newBatchRecorder is the service's own pipeline: the batch processor with the given queue size.
-func newBatchRecorder(t *testing.T, exp sdklog.Exporter, queue int) EmitterRecorder {
+// newQueueRecorder is the service's own pipeline: the library's queue with room for so many records and no wait for room.
+func newQueueRecorder(t *testing.T, exp sdklog.Exporter, queue int) EmitterRecorder {
 	t.Helper()
 	acks := auditing.NewAcks()
-	lp := sdklog.NewLoggerProvider(sdklog.WithProcessor(sdklog.NewBatchProcessor(auditing.AckExporter(exp, acks), sdklog.WithMaxQueueSize(queue))))
-	t.Cleanup(func() { _ = lp.Shutdown(context.Background()) })
+	lp := sdklog.NewLoggerProvider(sdklog.WithProcessor(audit.NewQueue(auditing.AckExporter(exp, acks),
+		audit.WithQueueWriter(audit.WriterAction), audit.WithQueueLimits(auditQueueBytes, queue), audit.WithQueueWait(0))))
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = lp.Shutdown(ctx)
+	})
 	return EmitterRecorder{Em: auditing.NewActionEmitter(lp, nil), Acks: acks, Flush: lp.ForceFlush, Server: "https://idp.example.com:8443"}
 }
 
@@ -219,10 +224,10 @@ func TestRecordCarriesTheTrace(t *testing.T) {
 }
 
 // 10,000 people in one deletion: 10,001 intents, all in the queue at once, all acknowledged. The time and the memory
-// are logged; the queue (AuditQueueSize) and the batch (the SDK's 512) are what the service runs with.
+// are logged; the queue (AuditQueueSize) and the batch (the library's 512) are what the service runs with.
 func TestTenThousandIntentsAreAllAcknowledged(t *testing.T) {
 	exp := &capture{delay: 20 * time.Millisecond}
-	rec := newBatchRecorder(t, exp, AuditQueueSize)
+	rec := newQueueRecorder(t, exp, AuditQueueSize)
 	rec.Wait = 30 * time.Second
 	n := CountCap
 	id := audit.NewRequestID()
@@ -251,7 +256,7 @@ func TestTenThousandIntentsAreAllAcknowledged(t *testing.T) {
 func TestFullQueueIsNotAccepted(t *testing.T) {
 	block := make(chan struct{})
 	exp := &capture{block: block}
-	rec := newBatchRecorder(t, exp, 64)
+	rec := newQueueRecorder(t, exp, 64)
 	rec.Wait = 500 * time.Millisecond
 	defer close(block)
 	n := 200

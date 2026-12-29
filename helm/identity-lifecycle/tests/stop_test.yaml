@@ -1,0 +1,15 @@
+# The pods have the time the programs take to stop: main.go (30 s + 15 s) and internal/groups (75 s + 15 s).
+suite: time to stop
+release:
+  name: il
+  namespace: krateo-system
+set:
+  groupMemberships:
+    enabled: false
+tests:
+  - it: gives the controller 60 seconds
+    template: templates/deployment.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.terminationGracePeriodSeconds
+          value: 60

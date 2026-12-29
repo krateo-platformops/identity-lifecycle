@@ -36,6 +36,7 @@ import (
 	groupskc "github.com/krateo-platformops/identity-lifecycle/internal/groups/provider/keycloak"
 	"github.com/krateo-platformops/identity-lifecycle/internal/idpevents"
 	"github.com/krateo-platformops/identity-lifecycle/internal/intake"
+	"github.com/krateo-platformops/identity-lifecycle/internal/stopping"
 	"github.com/krateo-platformops/identity-lifecycle/internal/telemetry"
 	"github.com/krateo-platformops/provider-runtime/pkg/controller"
 )
@@ -49,9 +50,13 @@ const (
 	// holds the records the controller writes in minutes of a busy hour, and what does not fit is counted and reported as a gap.
 	auditQueueBytes   = 16 << 20
 	auditQueueRecords = 20000
-	// How long the queue may take to send what is left at shutdown: less than the 30 s of the pod's terminationGracePeriodSeconds (the
-	// kubelet's default, the chart sets none for the controller).
-	auditShutdownTimeout = 20 * time.Second
+	// The three limits of a stop; together they are less than the pod's terminationGracePeriodSeconds (60 in the chart).
+	// workEndTimeout is how long the passes that run may take to end by themselves when the stop was asked for.
+	workEndTimeout = 30 * time.Second
+	// auditShutdownTimeout is the whole time for sending the audit records that wait.
+	auditShutdownTimeout = 15 * time.Second
+	// recordsEndTimeout is the part of auditShutdownTimeout that work which is ending may take.
+	recordsEndTimeout = 5 * time.Second
 )
 
 // build is the service.version stamped on spans and audit records. Overridden
@@ -114,6 +119,7 @@ func main() {
 
 	// One OTel-shaped JSON line per record on stderr (the collector parses it).
 	lh := logging.NewOTelHandler(logLevel, os.Stderr, providerName)
+	slog.SetDefault(slog.New(lh)) // the audit queue's lines and telemetry's last one
 
 	logrlog := logr.FromSlogHandler(slog.New(lh).Handler())
 	log := logging.NewLogrLogger(logrlog)
@@ -181,11 +187,12 @@ func main() {
 		log.Info("AccessRequest controller enabled", "namespace", arOpts.Namespace, "group", arOpts.Group, "crm", arOpts.CRM != nil)
 	}
 
-	mgr, err := ctrl.NewManager(cfg, mopts)
+	base, err := ctrl.NewManager(cfg, mopts)
 	if err != nil {
 		log.Error(err, "Cannot create controller manager")
 		os.Exit(1)
 	}
+	mgr := stopping.Track(base)
 
 	if *globalReconcileRate < 1 {
 		log.Error(fmt.Errorf("global reconcile rate %d", *globalReconcileRate), "The global reconcile rate must be at least 1")
@@ -207,7 +214,6 @@ func main() {
 		log.Error(err, "Cannot setup the audit metrics")
 		os.Exit(1)
 	}
-	defer func() { _ = mp.Shutdown(context.Background()) }()
 
 	// The audit records go through the library's export queue (writer class controller): what the receiver does not take is kept and
 	// repeated, and what is lost is counted and written as an audit.gap record by this controller's own Emitter (set below).
@@ -218,13 +224,6 @@ func main() {
 		log.Error(err, "Cannot setup OTel telemetry")
 		os.Exit(1)
 	}
-	defer func() {
-		// The pod has terminationGracePeriodSeconds (the kubelet's 30 s unless the chart sets one): the queue is given less, so that what
-		// it cannot send is counted and logged and the process ends by itself.
-		sctx, cancel := context.WithTimeout(context.Background(), auditShutdownTimeout)
-		defer cancel()
-		_ = shutdown(sctx)
-	}()
 
 	excluded, err := auditing.NewExcluded(mp)
 	if err != nil {
@@ -280,10 +279,24 @@ func main() {
 		log.Error(err, "Cannot setup controllers")
 		os.Exit(1)
 	}
+	code := 0
 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
-		log.Error(err, "Cannot start controller manager")
-		os.Exit(1)
+		log.Error(err, "The controller manager has stopped with an error")
+		code = 1
 	}
+	stop(mgr.Wait, shutdown)
+	_ = mp.Shutdown(context.Background())
+	os.Exit(code)
+}
+
+// stop waits for the work that is ending, then closes the telemetry, which sends the audit records that wait.
+func stop(ended func(context.Context) bool, shutdown telemetry.ShutdownFunc) {
+	ctx, cancel := context.WithTimeout(context.Background(), auditShutdownTimeout)
+	defer cancel()
+	ectx, ecancel := context.WithTimeout(ctx, recordsEndTimeout)
+	defer ecancel()
+	ended(ectx)
+	_ = shutdown(ctx)
 }
 
 // managerOptions are the controller manager's options. The scheme is
@@ -348,11 +361,13 @@ func managerOptions(arOpts *option.AccessRequestOptions, acrOpts *option.AgentCl
 			cacheOpts.ByObject[k] = v
 		}
 	}
+	graceful := workEndTimeout
 	return ctrl.Options{
-		Scheme:           scheme,
-		LeaderElection:   leaderElection,
-		LeaderElectionID: "leader-election-identity-lifecycle-controller",
-		Cache:            cacheOpts,
+		Scheme:                  scheme,
+		GracefulShutdownTimeout: &graceful,
+		LeaderElection:          leaderElection,
+		LeaderElectionID:        "leader-election-identity-lifecycle-controller",
+		Cache:                   cacheOpts,
 		// Secrets are read directly from the API server, never through the informer
 		// cache: a cached Get would start a cluster-wide Secret watch. The only Secret
 		// read is the identity-provider client secret, so the controller needs nothing
