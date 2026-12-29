@@ -1299,7 +1299,7 @@ es=$("${RENDER[@]}" --set accessRequest.crm.hubspot.externalSecret.enabled=true 
      --set accessRequest.crm.hubspot.externalSecret.remoteKey=example-remote-key 2>&1)
 printf '%s\n' "$es" | grep -qx "kind: ExternalSecret" && pass "externalSecret.enabled renders an ExternalSecret" || fail "no ExternalSecret rendered"
 printf '%s\n' "$es" | grep -q "apiVersion: external-secrets.io/v1" && pass "... external-secrets.io/v1" || fail "wrong apiVersion"
-"${RENDER[@]}" 2>&1 | grep -qx "kind: ExternalSecret" && fail "an ExternalSecret rendered by default" || pass "control: off by default, no ExternalSecret"
+"${RENDER[@]}" 2>&1 | grep -x "kind: ExternalSecret" >/dev/null && fail "an ExternalSecret rendered by default" || pass "control: off by default, no ExternalSecret"
 "${RENDER[@]}" --set accessRequest.crm.hubspot.externalSecret.enabled=true >/dev/null 2>&1 && fail "externalSecret without storeRef.name and remoteKey was accepted" || pass "externalSecret.enabled without storeRef.name and remoteKey is refused"
 
 step "8. nothing in this suite can reach the real HubSpot"
@@ -1345,7 +1345,7 @@ FABV=$(url_violations "$FAB")
 expect "$(grep -c '^fab-real' <<<"$FABV")/$(grep -c '^fab-empty' <<<"$FABV")/$(grep -c '^fab-missing' <<<"$FABV")/$(grep -c '^fab-fine' <<<"$FABV")" "3/1/1/0" "negative control: the check hits the real hosts, the empty and the missing value, and passes the fine one"
 LOGHIT=0
 for pod in $(kubectl -n "$KS" get pods -o name | grep identity-lifecycle-controller); do
-  kubectl -n "$KS" logs "$pod" 2>/dev/null | grep -qE 'hubapi\.com|hsforms\.com' && LOGHIT=$((LOGHIT+1))
+  kubectl -n "$KS" logs "$pod" 2>/dev/null | grep -E 'hubapi\.com|hsforms\.com' >/dev/null && LOGHIT=$((LOGHIT+1))
 done
 expect "$LOGHIT" 0 "no log of a controller pod that is still there names a real HubSpot host"
 printf 'a line naming api.hubapi.com\n' | grep -qE 'hubapi\.com|hsforms\.com' && pass "negative control: the log pattern hits a fabricated line" || fail "negative control: the log pattern misses a fabricated line"

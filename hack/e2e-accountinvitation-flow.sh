@@ -104,7 +104,7 @@ REALM_CHART_VERSION="${REALM_CHART_VERSION:-0.26.0}" # only printed: the realm c
 UPGRADE_FROM="${UPGRADE_FROM:-0.20.0}"               # the last published release without AccountInvitation: the upgrade arm starts from it (pinned)
 vge() { [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -1)" = "$1" ]; }   # vge A B: version A >= B
 from_ge() { vge "$UPGRADE_FROM" "$1"; }                                          # the start version is at least $1
-if from_ge 0.22.0; then KNOWN_LINES=2; else KNOWN_LINES=4; fi   # lines of the known difference left against the start version (the GroupMembership controller's two are in it from 0.22.0)
+if from_ge 0.22.0; then KNOWN_LINES=4; else KNOWN_LINES=6; fi   # lines of the known difference left against the start version (the GroupMembership controller's two are in it from 0.22.0)
 AUTHN_VERSION="${AUTHN_VERSION:-0.81.0}"   # the reservation arm needs >= 0.82.0 (the workflow gives it AUTHN_VERSION_RESERVATION)
 NS="${NS:-krateo-access-requests}"            # accessRequest.namespace, where invitations live
 ALLOWED="${ALLOWED_GROUP:-/tenants}"          # a group of the realm chart; accountInvitation.allowedGroups
@@ -741,8 +741,9 @@ write_zero_replicas() { printf '#!/bin/sh\nsed "s/^  replicas: 1$/  replicas: 0/
 # work adds, and that is not part of the invitation feature, is listed here with where it comes from, counted apart, and printed: never hidden.
 #   the access-request controller's env var IDENTITY_LIFECYCLE_AR_EMAIL_ACTIONS (accessRequest.email.actions), now always rendered with its default
 #   VERIFY_EMAIL,UPDATE_PASSWORD, which is what the controller used when the variable was absent;
-#   the GroupMembership controller: the label identity.krateo.io/shared-membership on its Deployment, and the verb patch on the membership object.
-# Each of the three is known only whole and only once; a second line of the same text is unexplained.
+#   the GroupMembership controller: the label identity.krateo.io/shared-membership on its Deployment, and the verb patch on the membership object;
+#   the env var IDENTITY_LIFECYCLE_GLOBAL_RECONCILE_RATE (controller.globalReconcileRate), always rendered with its default 30.
+# Each of the four is known only whole and only once; a second line of the same text is unexplained.
 manifest_content() {
   python3 -I -c '
 import sys, yaml
@@ -760,7 +761,8 @@ split_known_diff() {
   python3 -I - "$1" <<'PY'
 import sys
 groups = [['- name: IDENTITY_LIFECYCLE_AR_EMAIL_ACTIONS', 'value: VERIFY_EMAIL,UPDATE_PASSWORD'],
-          ["identity.krateo.io/shared-membership: 'true'"], ['- patch']]
+          ["identity.krateo.io/shared-membership: 'true'"], ['- patch'],
+          ['- name: IDENTITY_LIFECYCLE_GLOBAL_RECONCILE_RATE', "value: '30'"]]
 known = [line for g in groups for line in g]
 seen, other = [], 0
 for line in open(sys.argv[1]):
@@ -1086,7 +1088,7 @@ arm_upgrade_off() {
   if [ "$rc" = 0 ]; then pass "nothing but the version, the image and the checksums changed in what the chart owns"
   elif [ "$UNEXPLAINED" = 0 ] && [ "$KNOWN" -gt 0 ]; then
     pass "nothing of the invitation feature changed in what the chart owns; the only other change is the known difference from other merged work (below)"
-    echo "      info: known difference from other merged work, not this feature: the access-request controller's IDENTITY_LIFECYCLE_AR_EMAIL_ACTIONS is now rendered with its default (VERIFY_EMAIL,UPDATE_PASSWORD), and the GroupMembership controller has a label and the verb patch:"; grep '^[<>]' "$W/diff.txt" | sed 's/^/        /'
+    echo "      info: known difference from other merged work, not this feature: the access-request controller's IDENTITY_LIFECYCLE_AR_EMAIL_ACTIONS is now rendered with its default (VERIFY_EMAIL,UPDATE_PASSWORD), the GroupMembership controller has a label and the verb patch, and IDENTITY_LIFECYCLE_GLOBAL_RECONCILE_RATE is rendered with its default (30):"; grep '^[<>]' "$W/diff.txt" | sed 's/^/        /'
   else fail "the upgrade changed more than the version, the image and the known difference ($UNEXPLAINED line(s) unexplained)"; head -30 "$W/diff.txt" | redact; fi
   expect "$(kubectl get crd accountinvitations.identity.krateo.io -o name 2>/dev/null)" "customresourcedefinition.apiextensions.k8s.io/accountinvitations.identity.krateo.io" "the AccountInvitation CRD is the one new thing"
   expect "$(kubectl -n "$NS" get namespacedvalidatingpolicies,namespacedmutatingpolicies -o name 2>/dev/null | grep -c account-invitation)" 0 "no invitation policy exists"
@@ -1109,7 +1111,7 @@ arm_upgrade_off() {
   ar_snap post2 "$AR_DONE" "$AR_OPEN" "$AR_NEW"
 
   step "U4. with the feature off, an AccountInvitation made anyway (information from the chart and the code: no policy, no role, no controller acts on it)"
-  kubectl -n "$NS" get role,rolebinding -o name 2>/dev/null | grep -qi 'invitation' && fail "an invitation role exists with the feature off" || pass "no invitation role or binding exists in $NS"
+  kubectl -n "$NS" get role,rolebinding -o name 2>/dev/null | grep -i 'invitation' >/dev/null && fail "an invitation role exists with the feature off" || pass "no invitation role or binding exists in $NS"
   refused "a decider is refused: the chart grants the right to invite only when the feature is on" 'forbidden' invite "$UOFF-d" "$UOFFDM"
   refused "the CRD itself still holds: metadata.name must be the username" 'metadata.name must be the username' invite_mismatch "$UOFF" "$UOFFM"
   note_addr "$UOFFM"
@@ -3350,6 +3352,10 @@ VEOF
   expect "$(split_known_diff "$d/known4.diff")" "4 0" "the known difference with the GroupMembership controller's two lines is recognised (4 lines known, none unexplained)"
   { cat "$d/known4.diff"; printf '> - patch\n'; } > "$d/patch2.diff"
   expect "$(split_known_diff "$d/patch2.diff")" "4 1" "control: the verb patch added a second time is NOT explained"
+  { cat "$d/known4.diff"; printf "> - name: IDENTITY_LIFECYCLE_GLOBAL_RECONCILE_RATE\n> value: '30'\n"; } > "$d/known6.diff"
+  expect "$(split_known_diff "$d/known6.diff")" "6 0" "the known difference with the reconcile rate at its default is recognised (6 lines known, none unexplained)"
+  { cat "$d/known4.diff"; printf "> - name: IDENTITY_LIFECYCLE_GLOBAL_RECONCILE_RATE\n> value: '31'\n"; } > "$d/rate31.diff"
+  expect "$(split_known_diff "$d/rate31.diff")" "4 2" "control: the reconcile rate at another value is NOT explained"
   # manifest_content: a comment is not a change; a changed value and a "#" line inside a value are
   printf 'kind: A\nmetadata: {labels: {helm.sh/chart: x-1, app: a}}\nspec: {n: 1}\ndata:\n  s: |\n    # one\n    run\n' > "$d/m1"; { echo '# a comment (>= 0.29.0)'; sed 's/x-1/x-2/' "$d/m1"; } > "$d/m2"
   expect "$(diff <(manifest_content < "$d/m1") <(manifest_content < "$d/m2") | grep -c '^[<>]')" 0 "a comment and the chart's version label are not a change"

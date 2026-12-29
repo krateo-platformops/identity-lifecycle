@@ -15,6 +15,7 @@ import (
 
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/cabundle"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/httpx"
+	"github.com/krateo-platformops/plumbing/kubeutil/errortext"
 )
 
 // KeycloakOpts configures a Keycloak admin-API gateway.
@@ -148,7 +149,7 @@ func (k *Keycloak) AccountState(ctx context.Context, username string, withSessio
 	}
 	uri := fmt.Sprintf("%s/admin/realms/%s/users/%s/sessions", k.baseURL(), url.PathEscape(k.opts.Realm), url.PathEscape(usr.ID))
 	if err := k.getJSON(ctx, tok, uri, &sessions); err != nil {
-		st.SessionsErr = fmt.Errorf("keycloak: list sessions of user %q: %w", username, err)
+		st.SessionsErr = errortext.With(err, "keycloak: list sessions of the user")
 		return st, nil
 	}
 	st.Sessions = len(sessions)
@@ -268,7 +269,9 @@ func (k *Keycloak) setEnabled(ctx context.Context, username string, enabled bool
 	defer res.Body.Close()
 	w.Status = res.StatusCode
 	if res.StatusCode >= 300 {
-		return w, fmt.Errorf("keycloak: %s user %q: %w", verb, username, unexpectedStatus(res.StatusCode))
+		status := unexpectedStatus(res.StatusCode)
+		// verb is one of the two words above, and the status text is public.
+		return w, errortext.NewError("keycloak: "+verb+" the user: "+status.Error(), status)
 	}
 	return w, nil
 }
@@ -303,7 +306,7 @@ func (k *Keycloak) Logout(ctx context.Context, username string) (Write, error) {
 	defer res.Body.Close()
 	w.Status = res.StatusCode
 	if res.StatusCode >= 300 {
-		return w, fmt.Errorf("keycloak: logout user %q: %w", username, unexpectedStatus(res.StatusCode))
+		return w, errortext.With(unexpectedStatus(res.StatusCode), "keycloak: logout the user")
 	}
 	return w, nil
 }
@@ -328,7 +331,8 @@ func (k *Keycloak) token(ctx context.Context) (string, error) {
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("keycloak: token endpoint returned status %s", res.Status)
+		// The code and its standard name, not the server's reason phrase.
+		return "", errortext.NewError(fmt.Sprintf("keycloak: token endpoint returned status %d %s", res.StatusCode, http.StatusText(res.StatusCode)), nil)
 	}
 
 	var out struct {
@@ -338,7 +342,7 @@ func (k *Keycloak) token(ctx context.Context) (string, error) {
 		return "", err
 	}
 	if out.AccessToken == "" {
-		return "", fmt.Errorf("keycloak: empty access token")
+		return "", errortext.New("keycloak: empty access token")
 	}
 	return out.AccessToken, nil
 }
@@ -354,9 +358,9 @@ func (k *Keycloak) lookupUser(ctx context.Context, tok, username string) (*keycl
 	case errors.Is(err, errNotFound):
 		return nil, nil
 	case err != nil:
-		return nil, fmt.Errorf("keycloak: lookup user %q by id: %w", username, err)
+		return nil, errortext.With(err, "keycloak: lookup the user by id")
 	case usr.ID != k.pin:
-		return nil, fmt.Errorf("keycloak: lookup user %q by id: the answer is about another account", username)
+		return nil, errortext.New("keycloak: lookup the user by id: the answer is about another account")
 	}
 	return &usr, nil
 }
@@ -376,7 +380,7 @@ func (k *Keycloak) findUser(ctx context.Context, tok, username string) (*keycloa
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("keycloak: lookup user %q: %w", username, unexpectedStatus(res.StatusCode))
+		return nil, errortext.With(unexpectedStatus(res.StatusCode), "keycloak: lookup the user")
 	}
 
 	all := []keycloakUser{}

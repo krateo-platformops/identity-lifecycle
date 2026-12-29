@@ -12,6 +12,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
+	"github.com/krateo-platformops/plumbing/kubeutil/errortext"
 	plumbingevent "github.com/krateo-platformops/plumbing/kubeutil/event"
 )
 
@@ -24,7 +25,7 @@ import (
 func (e *external) drift(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest) (*commonv1.Condition, error) {
 	live, err := e.gw.LookupUserID(ctx, cr.Spec.Username)
 	if err != nil {
-		return nil, fmt.Errorf("cannot check the identity-provider user: %w", err)
+		return nil, errortext.With(err, "cannot check the identity-provider user")
 	}
 	if live == cr.Status.KeycloakUserID {
 		return nil, nil

@@ -197,6 +197,24 @@ func (f *fakeKC) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		delete(f.groups, parts[1])
 		w.WriteHeader(204)
+	case r.Method == "GET" && len(parts) == 3 && parts[0] == "users" && parts[2] == "groups":
+		if _, ok := f.users[parts[1]]; !ok {
+			w.WriteHeader(404)
+			return
+		}
+		var in []string
+		for id := range f.member {
+			if f.member[id][parts[1]] {
+				in = append(in, id)
+			}
+		}
+		sort.Strings(in)
+		max, _ := strconv.Atoi(r.URL.Query().Get("max"))
+		out := []map[string]any{}
+		for _, id := range slice(in, first(r), max) {
+			out = append(out, map[string]any{"id": id})
+		}
+		enc(out)
 	case len(parts) == 4 && parts[0] == "users" && parts[2] == "groups":
 		if f.member[parts[3]] == nil {
 			f.member[parts[3]] = map[string]bool{}
@@ -590,5 +608,35 @@ func TestCreateReadsNothingBack(t *testing.T) {
 	f.status = map[string]int{"POST /groups": 201}
 	if _, err := p.CreateGroup(ctx, "", "", "other", ""); !errors.Is(err, groups.ErrOutcomeUnknown) {
 		t.Fatalf("201 without Location: %v", err)
+	}
+}
+
+// An account is disabled only when the provider says so: an answer without the field is not a disabled account.
+func TestDisabledIsOnlyWhatTheProviderSays(t *testing.T) {
+	no, yes := false, true
+	for name, c := range map[string]struct {
+		enabled *bool
+		want    bool
+	}{"not said": {nil, false}, "enabled": {&yes, false}, "disabled": {&no, true}} {
+		if got := (kcUser{ID: "u1", Username: "bob", Enabled: c.enabled}).person().Disabled; got != c.want {
+			t.Errorf("%s: %v, want %v", name, got, c.want)
+		}
+	}
+}
+
+func TestMemberOfReadsEveryPage(t *testing.T) {
+	p, f := newKC(t)
+	f.addUser("u1", "bob")
+	for i := 0; i < 205; i++ {
+		f.member[fmt.Sprintf("id%03d", i)] = map[string]bool{"u1": true}
+	}
+	ctx := context.Background()
+	for group, want := range map[string]bool{"id000": true, "id204": true, "id999": false} {
+		if in, err := p.MemberOf(ctx, "u1", group); err != nil || in != want {
+			t.Fatalf("%s: %v %v", group, in, err)
+		}
+	}
+	if _, err := p.MemberOf(ctx, "nobody", "id000"); !errors.Is(err, groups.ErrPersonNotFound) {
+		t.Fatalf("%v", err)
 	}
 }

@@ -13,6 +13,10 @@ controller:
   pollInterval: 3m
   syncPeriod: 1h
   maxReconcileRate: 5
+  # How many passes a second all controllers of this program may start together (a burst of ten times this); every pass counts, the
+  # poll of an object included. It must be clearly above the number of objects of all kinds divided by the poll interval in
+  # seconds: 30 covers the polls of 5400 objects every 3m, and at 1800 objects the polls take a third of it.
+  globalReconcileRate: 30
   leaderElection: true
   # A RoleBinding or ClusterRoleBinding of a deactivated user is deleted with foreground
   # propagation: it stays until the objects that name it as owner (blockOwnerDeletion: true)
@@ -58,6 +62,17 @@ userLifecycle:
         - system:masters
   admissionPolicy:
     enabled: false
+  # A Deactivated person is also taken out of the groups they are a direct member of at the identity provider. Off by default. Needs groupMemberships.enabled: a membership that an object
+  # still declares is left (it would be put back) and named. `keep` lists full group paths nobody is taken out of; each covers
+  # what is below it. A group the provider will not let the person go of keeps the end of access open: put it in `keep`, or remove
+  # the person at the source of the group.
+  # With the step on, the groups a person is a direct member of are noted in status.removedGroups of the UserLifecycle before
+  # they are removed; each entry is kept for `removedKept` (a Go duration of hours, minutes and seconds, at least 1h) and never
+  # longer than the account.
+  providerGroups:
+    enabled: false
+    keep: []
+    removedKept: 720h
   search: labelled
   sharedBindings: delete
   sessionLifetimeSeconds: 0
@@ -81,7 +96,8 @@ userLifecycle:
 # memberships to Keycloak.
 #
 # Leaver, and the kind: a UserLifecycle that lists `groupmemberships` in identityResources still deletes the
-# user's GroupMemberships, which deletes these objects, which makes the KOG leave the groups.
+# user's GroupMemberships, which deletes these objects, which makes the KOG leave the groups. With userLifecycle.search
+# `everywhere` they are also found by the account's id without being listed there.
 #
 # NAMESPACES: keycloak-config-kog >= 0.22.0 admits a KOG object only in its release namespace,
 # admission.allowedNamespaces and the namespaces matching admission.namespaceSelector. Every namespace
@@ -124,6 +140,26 @@ identityProvider:
   # keeps the broad grant until secretNamespaces is removed (in the same change). Through
   # the installer that removal needs an explicit unset, since an omitted key is preserved.
   secretNamespaces: []
+  # The controller uses only the listed identity provider addresses for a UserLifecycle, a GroupMembership (bare group name) or
+  # an AgentRegistrationCleanup, each with the client Secret its entry names; it looks before it reads that Secret. An object
+  # whose spec.identityProvider is not listed has Ready False, reason IdentityProviderAddressNotAllowed, and nothing is carried
+  # out for it: for a Deactivated UserLifecycle the end of access is NOT carried out until it is listed or changed. So list every
+  # address in use before setting this. Empty (the default): every object's address is used. It grants nothing: the right to read
+  # a Secret is given by secretRefs or secretNamespaces above. Addresses that this chart sets itself are not concerned.
+  #   allowedAddresses:
+  #     - baseURL: https://sso.example.com     # http only when the entry says http
+  #       realm: demo                          # recommended: limits the entry to this realm (omitted = every realm)
+  #       secretRef:
+  #         namespace: krateo-system
+  #         name: identity-lifecycle-idp
+  #         key: clientSecret                  # optional: only this key of the Secret
+  #       insecureAllowed: false               # true: an object may set insecure: true
+  allowedAddresses: []
+  # true: a GroupMembership (bare group name) and an AgentRegistrationCleanup use a client Secret of their OWN namespace only. One
+  # that names a Secret of another namespace has Ready False, reason SecretNamespaceNotAllowed, and nothing is read or carried out
+  # for it. So move such Secrets, or objects, before setting this; a GroupMembership that gives its group as a path needs no Secret.
+  # A UserLifecycle has no namespace: its Secrets are the ones secretRefs or secretNamespaces above name. Off by default.
+  ownNamespaceSecretOnly: false
   # TLS for internal connections, an option: a private CA for EVERY https call to Keycloak, whoever makes it (the controllers, whatever
   # object names the address, the groups service and the events reader). Name the ConfigMap key that holds it, for example the one a trust-manager Bundle
   # publishes into this namespace. It is trusted IN ADDITION to the system roots, verification is never skipped, and the file is read
@@ -142,6 +178,17 @@ identityProvider:
 #   - apiGroup: github.krateo.io
 #     resources: [collaborators]
 identityResources: []
+
+# Names no new account may have, for access requests and invitations: the intake's name check,
+# the approval of a request and the creation of an invited account refuse them under the rule
+# "reserved". Plain lists of a-z, 0-9 and "-", no patterns: a prefix refuses a name that starts
+# with it, a part one that contains it. Compared with the label made of the name (its first
+# characters and a hash behind "--" when the name has "--" in it), not with the name as typed.
+# The lists apply to names nobody holds. Finish or withdraw open invitations with such names
+# before you set them.
+usernames:
+  refusedPrefixes: []
+  refusedParts: []
 
 # Extra env, e.g. OTEL_ENABLED / OTEL_EXPORTER_OTLP_ENDPOINT for the audit + trace plane.
 extraEnv: []

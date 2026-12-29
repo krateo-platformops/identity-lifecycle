@@ -31,6 +31,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/krateo-platformops/audit"
+	"github.com/krateo-platformops/identity-lifecycle/internal/actionable"
 	plumbingevent "github.com/krateo-platformops/plumbing/kubeutil/event"
 	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
 	"github.com/krateo-platformops/provider-runtime/pkg/logging"
@@ -104,6 +105,8 @@ type Groups interface {
 // Settings of the controller.
 type Settings struct {
 	Rules GroupRules
+	// RefusedNames are the lists of names no new account may have.
+	RefusedNames naming.Refused
 	// Realm the memberships are written in; Issuer as in its ID tokens.
 	Realm, Issuer string
 	// NamesReserved: usernames are reserved at authn before the first sign-in.
@@ -347,7 +350,12 @@ func (r *Reconciler) account(ctx context.Context, inv *v1alpha1.AccountInvitatio
 		return refuse(v1alpha1.ReasonUsernameTaken, "the username is taken")
 	}
 
-	if err := naming.CheckUsername(inv.Spec.Username); err != nil {
+	// The account a replacement makes again is not a new name: the person holds it.
+	check := r.opts.RefusedNames.CheckUsername
+	if p := inv.Status.Replacement; p != nil && p.Removed {
+		check = naming.CheckUsername
+	}
+	if err := check(inv.Spec.Username); err != nil {
 		return refuse(v1alpha1.ReasonInvalidUsername, err.Error())
 	}
 	for _, g := range inv.Spec.Groups {
@@ -478,6 +486,7 @@ func (r *Reconciler) join(ctx context.Context, inv *v1alpha1.AccountInvitation) 
 	for _, want := range r.memberships(inv) {
 		j, err := r.steps.Join(ctx, request(inv), want)
 		if err != nil {
+			r.log.Info("Cannot create or read a GroupMembership of the invitation", "groupMembership", want.Name, "group", want.Spec.Group, "error", err.Error())
 			return false, reconcile.Result{}, err
 		}
 		group := want.Spec.Group
@@ -719,6 +728,10 @@ func (r *Reconciler) lateAccount(ctx context.Context, inv *v1alpha1.AccountInvit
 func explained(msg string, cause error) string {
 	if errors.Is(cause, idp.ErrAdminAPIRefusesToken) {
 		return msg + " (" + idp.ErrAdminAPIRefusesToken.Error() + ")"
+	}
+	// A CA bundle that cannot be used: the file is named.
+	if m, ok := actionable.Message(cause); ok {
+		return msg + " (" + m + ")"
 	}
 	return msg
 }

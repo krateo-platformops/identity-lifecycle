@@ -31,6 +31,7 @@ At every pass over a Deactivated person, also after `GrantsRemoved` is `True`:
    (`accessMark.triggerAnnotation`, the current time) so that the policies look at the namespace again, and after five passes in a row
    with a binding that came back a `Warning` event (`GrantsCameBack`) names them. The count is kept in the process: a restart starts it
    over. A deletion that is refused again does not change the status.
+5. **Leave the groups** (`userLifecycle.providerGroups`): the person is taken out of the groups of the identity provider they are a direct member of. Below.
 
 The usernames are the ones the controller found with authn for exactly this account (`status.platformUsernames`, condition
 `NamesChecked`), and `spec.username` when nobody signed in with it; a name that cannot be told to be the person's is not marked and not
@@ -57,6 +58,92 @@ authn 0.90.0 or later is recommended, not required: it limits how long a sign-in
 
 Authn is asked about one question a second for all people together. With many people leaving at once the end is reported a few minutes later; nobody is skipped.
 
+## The person's groups at the identity provider
+
+With `userLifecycle.providerGroups.enabled` a Deactivated person is also taken out of their groups at the identity provider: an account
+that is enabled again starts without them. It needs `groupMemberships.enabled` and an identity-provider hook on the object (Keycloak); it uses the client that disables the
+account and no further right.
+
+- The account is the one noted at the deactivation (`status.accountID`), never whoever has the username now. Without a noted id, or
+  when the username belongs to another account, nothing is read or taken out.
+- A group in `providerGroups.keep` (a full path; the groups below it too) is left. It is the only exemption: the default groups of the
+  realm are not read, so list the ones that have to stay.
+- A group that an object still declares for the person is left, because the object would put them back: a `GroupMembership` or a
+  membership object of keycloak-config-kog of the same realm. A declared id decides alone; without one, the id the provider reported or
+  the username. While such an object is being deleted its own controller takes the person out.
+- At most 20 groups a person are left in one pass; the next pass takes the rest. The groups are read at every pass over a Deactivated
+  person, also a `Deprovisioned` one (one more read per person and pass), so a person added again is taken out again at the next one.
+- Before the first removal of a pass the UserLifecycle is read again: when `spec.state` is `Active` by then, no group is left. Nobody is
+  put back into a group by reactivating them.
+- Setting `spec.state` back to `Active` does not stop a removal that is under way: the pass finishes, for grants as for groups, what it
+  removes stays removed, and `status.removedGroups` names the groups to give back.
+- A removal that fails does not hold back the sign-out or the deletion of grants, and a deletion that fails does not hold this back.
+
+The condition `ProviderGroupsRemoved` and `status.remainingProviderGroups` (the groups still to be left; kept ones and removals in
+progress are not counted; absent when the groups could not be read):
+
+| status / reason | meaning |
+|---|---|
+| `True` / `NothingLeft` | the person is in no group that the settings do not keep; the message names the kept ones (`kept by the settings: /x`) |
+| `False` / `Working` | groups are still to be left, a removal by a declaring object is in progress, or the groups could not be read |
+| `False` / `DeclaredElsewhere` | an object still declares a membership; a `Warning` event names it |
+| `False` / `Refused` | the identity provider refused a removal (the message has the group and the status); it is tried again at every pass |
+| `False` / `AccountUnknown` | it is not certain which account is the person's |
+| `False` / `Unsupported` | no identity provider is named, or it cannot list or change groups |
+
+While the condition is `False` for any reason but `Unsupported` the person is not `Deprovisioned` and `GrantsRemoved` is not `True`.
+`GrantsRemoved` is written only with one of the settings of the sections above on; when it is `True` its message names the groups the
+settings keep the person in.
+
+**When a group cannot be left** (`Refused`, or a group that something else keeps putting back): either keep it, by adding its path to
+`providerGroups.keep`, or take the person out where the membership comes from (the source the identity provider takes it from, such as a
+directory or a mapper). Then the condition becomes `True` at the next pass.
+
+Every removal that was sent is recorded as `membership.leave` (writer class controller), a failed one too, a refusal that repeats only
+once; a removal that found the person already out is counted as excluded (`already_applied`). Each group left also gives an event
+(`IdentityProviderGroupLeft`).
+
+### The noted groups, and giving them back
+
+Before the controller removes anything that takes the person out of a group, it notes the groups the account is a direct member of
+(except the kept ones) in `status.removedGroups` of the UserLifecycle and stores that. Only the controller writes it.
+
+| field | meaning |
+|---|---|
+| `state` | `Kept`: there is a list; with no items there is nothing to give back. `NotKept`: deactivated without a list. `Expired`: the period is over. The field is absent when nothing is known. |
+| `reason` | with `NotKept`: `ReadFailed`, `StoreFailed`: the list could not be made. `AlreadyDeactivated`: the person was deactivated before the list was looked for (an earlier release, or the step was off), so memberships may have been removed already. |
+| `accountID`, `deactivatedAt` | the account, and the time it was disabled, the list was last decided for |
+| `items[]` | `id` and `path` of the group, `declaredBy` (the object that declared the membership), `notedAt`, `removedAt` (when the person was first seen not to be in it) |
+| `omitted` | groups that did not fit: at most 100 entries are kept |
+
+- While the groups cannot be read, or the list cannot be stored (also because the CRDs are older than the controller), no membership
+  object is deleted and no group is left; disabling the account, ending the sessions and deleting bindings do not wait. This lasts
+  at most 2 minutes from the time the account was disabled; the object comes back every 10 seconds meanwhile, whatever the poll
+  interval. The limit is on the waiting only: as long as no membership was removed the list is made whenever it can be. After the
+  2 minutes the groups are removed without a list: state `NotKept`, the message of `ProviderGroupsRemoved` says so, and one
+  `Warning` event (`IdentityProviderGroupsNotKept`). Where no time can be stored the 2 minutes count from the first try of the running controller, so a restart meanwhile starts them again.
+  An object that was changed by somebody else in the same moment is not a list that cannot be stored: it is read again, and nothing is
+  given up for it.
+- Switching the step on also applies to people who are `Deactivated` already: they are taken out of the groups they are still in,
+  within a poll interval, and those groups are not noted (`NotKept`, `AlreadyDeactivated`). Look at these people's groups at the
+  identity provider before switching it on, and write down what may have to be given back.
+- `status.groupRemovalBegun` is `false` until the list is decided and `true` from then on; it is stored before the first removal, and
+  no list is made after it.
+- A second deactivation merges with the list of the first; a list of another account is replaced.
+- While the person is `Active` an entry whose group they are in is dropped.
+- Each entry is kept for `providerGroups.removedKept` from `notedAt`, also while the person is `Deactivated`, also with the step off,
+  and never longer than the account. With the last entry the state is `Expired`.
+- Going back to a release without the field drops it, and it is not noted again for a person who is still deactivated
+  after the next update. Nobody is put into a group by that. Save it before going back, and give the groups back by hand:
+  `kubectl get userlifecycles.identity.krateo.io -o json | jq '[.items[] | select((.status.removedGroups.items // []) | length > 0) | {username: .spec.username, removedGroups: .status.removedGroups}]' > removed-groups.json`
+
+A group is given back with the groups service's "add a person" (see [groups.md](groups.md)), one call per group, with `personId` set
+to `accountID`. It adds the person directly: a declaration that was deleted is not made again. A group that a rule of a sign-in
+provider leads into comes back by itself at the next sign-in.
+
+The groups service, when it runs with the same release, refuses to add a disabled person to a group (409 `person_disabled`) and marks
+them in a list of people; taking them out stays allowed.
+
 ## Settings
 
 | value | default | meaning |
@@ -69,6 +156,9 @@ Authn is asked about one question a second for all people together. With many pe
 | `userLifecycle.accessMark.administrators` | `groups: [system:masters]` | who else may write the mark (the admission policy). Group names may be full paths (`/platform/admins`). |
 | `userLifecycle.admissionPolicy.enabled` | `false` | the native ValidatingAdmissionPolicies, below. |
 | `userLifecycle.search` | `labelled` | `labelled`: bindings that carry the user label, and those in `spec.targetNamespaces`. `everywhere`: every RoleBinding and ClusterRoleBinding of the cluster, matched by subject or by label. What is found is deleted. |
+| `userLifecycle.providerGroups.enabled` | `false` | take a Deactivated person out of their groups at the identity provider. Needs `groupMemberships.enabled`. |
+| `userLifecycle.providerGroups.keep` | `[]` | full paths of groups that are left as they are, with the groups below them; at most 100. |
+| `userLifecycle.providerGroups.removedKept` | `720h` | how long each entry of `status.removedGroups` is kept; at least `1h`. |
 | `userLifecycle.sharedBindings` | `delete` | `delete`: a binding that names others too is deleted whole, as before (the others lose it). `report`: never touched, named in the status. |
 | `userLifecycle.sessionLifetimeSeconds` | `0` | how long a session that is already open can last (the lifetime of authn's certificates), without any margin; `0` is unknown and `status.accessEndsBy` is not written. |
 | `userLifecycle.sessionEndMarginSeconds` | `900` | added to the lifetime for a sign-in that was in progress at the disabling and for clock differences; alone it never produces a time. |
@@ -125,9 +215,10 @@ A condition on the UserLifecycle, written while a Deactivated person has any of 
 | `False` / `Working` | still deleting, or waiting for the second look |
 | `False` / `SharedBindings` | only bindings are left that name others too; named in the message and in `status.left` |
 | `False` / `MarkMissing` | a namespace of the person could not be marked: bindings would come back |
+| `False` / `NamespaceOwnerUnproven` | a namespace's owner annotation carries `spec.username`, or its form on the platform, which is not proven to be this person's there, nobody holds that name on the platform (where authn is asked), and the namespace has no access mark. A name that a local user, another identity or a reservation holds is not spoken of. One Warning event, same name. The controller does not mark it: an administrator sets the access mark label on it, or corrects or removes the annotation. While it is so, the account is not deleted (`accountDeletion`: `Blocked`, `AccessNotEnded`, counted by the held-deletion gauge once the date has passed). A mark set by hand comes off at Active where the annotation is `spec.username` in the platform's form; otherwise it is removed by hand |
 | `False` / `Limited` | the mark is off or the search is `labelled`: what was not looked at is said in the message. Never `True`. |
 | `False` / `NameNotMapped` | authn is not asked which username the person has, and `spec.username` is not in authn's form (lower case, letters and digits) |
-| `False` / `NameHeldByAnother`, `IdentityNotChecked`, `UserNotFound`, `OwnerUnknown`, `AccountChanged` | it is not certain which usernames are the person's (see `NamesChecked`): nothing is reported as done |
+| `False` / `NameHeldByAnother`, `IdentityNotChecked`, `UserNotFound`, `OwnerUnknown`, `AccountChanged` | it is not certain which usernames are the person's (see `NamesChecked`), or (`IdentityNotChecked`) authn did not say who holds a name that a namespace carries: nothing is reported as done, and everything else goes on |
 
 After `True` nothing watches the bindings between passes: the person is looked at again at the poll interval (`controller.pollInterval`, three minutes by default), and `False` comes back at that pass if a binding appeared.
 

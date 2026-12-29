@@ -319,6 +319,11 @@ func (e *external) begin(ctx context.Context, cr, stored *accessrequestv1alpha1.
 		was.Message = provisioning.NotKnownMessage
 		return false, e.notKnown(ctx, cr, was, stored.Status.Phase, err)
 	}
+	// A list of refused names that has the name: no new account is made for it, so this one
+	// is not touched.
+	if e.opts.RefusedNames.Names(cr.Spec.Username) {
+		return false, e.notReplaced(ctx, cr, value, provisioningv1alpha1.CauseNameUnavailable, provisioning.NameUnavailableMessage(provisioning.NameReserved, "then "+provisioning.AskAgain))
+	}
 	if !e.opts.Authn.UsernameReserve {
 		why, err := e.nameRefusal(ctx, cr)
 		if err != nil {
@@ -327,6 +332,7 @@ func (e *external) begin(ctx context.Context, cr, stored *accessrequestv1alpha1.
 			return false, e.notKnown(ctx, cr, was, stored.Status.Phase, err)
 		}
 		if why != "" {
+			why = provisioning.WhyNotFree(why, e.opts.Authn.UsernameReserve, "access request")
 			return false, e.notReplaced(ctx, cr, value, provisioningv1alpha1.CauseNameUnavailable, provisioning.NameUnavailableMessage(why, "then "+provisioning.AskAgain))
 		}
 	}
@@ -407,6 +413,12 @@ func (e *external) replace(ctx context.Context, cr *accessrequestv1alpha1.Access
 		return e.notReplaced(ctx, cr, "", cause, msg)
 	}
 
+	// The lists may have been set since the replacement was recorded. Nothing is changed yet
+	// while its account is enabled and no disable is stored; after that the person's name is
+	// held and the replacement is finished.
+	if cr.Status.Replacement.DisabledAt == nil && a.Enabled && e.opts.RefusedNames.Names(cr.Spec.Username) {
+		return e.notReplaced(ctx, cr, "", provisioningv1alpha1.CauseNameUnavailable, provisioning.NameUnavailableMessage(provisioning.NameReserved, "then "+provisioning.AskAgain))
+	}
 	if cr.Status.Replacement.DisabledAt == nil || a.Enabled {
 		if err := e.steps().CloseAccount(ctx, r, acc, cr.Spec.Username); err != nil {
 			return fmt.Errorf("the account could not be disabled: %w", err)
@@ -488,7 +500,7 @@ func (e *external) replace(ctx context.Context, cr *accessrequestv1alpha1.Access
 		return fmt.Errorf("authn does not say whether the name can be had again: %w", err)
 	}
 	if why != "" {
-		return nameUnavailable(why)
+		return nameUnavailable(provisioning.WhyNotFree(why, e.opts.Authn.UsernameReserve, "access request"))
 	}
 	if err := e.steps().RemoveAccount(ctx, r, acc, id); err != nil {
 		return fmt.Errorf("the account could not be deleted: %w", err)

@@ -1743,7 +1743,7 @@ func TestQuestionsInsideTheWindowAreLimited(t *testing.T) {
 
 // An error of authn inside the window is never True, and the question is asked again.
 func TestAuthnErrorInsideTheWindowIsNeverTrue(t *testing.T) {
-	names := &fakeNames{err: errors.New("503")}
+	names := &fakeNames{err: errors.New("503"), answers: map[string]authn.Verdict{at.Affected: claimedBy(authn.ClaimedByYou)}}
 	x := namesFx(t, names)
 	x.passes(t, 2)
 	for i := 0; i < 4; i++ {

@@ -24,16 +24,16 @@ type UsernameRules interface {
 }
 
 // platformRules are naming.CheckUsername: authn's static rules
-// (usernames.Check) with the tenant cap on top. The same rules apply to both
-// routes, and again at approval.
-type platformRules struct{}
+// (usernames.Check) with the tenant cap on top, and the installation's lists of
+// refused names. The same rules apply to both routes, and again at approval.
+type platformRules struct{ refused naming.Refused }
 
 // DefaultUsernameRules are the rules the intake applies.
 var DefaultUsernameRules UsernameRules = platformRules{}
 
-func (platformRules) Check(username string) error { return naming.CheckUsername(username) }
+func (p platformRules) Check(username string) error { return p.refused.CheckUsername(username) }
 
-func (platformRules) Rule(username string) string { return naming.UsernameRule(username) }
+func (p platformRules) Rule(username string) string { return p.refused.UsernameRule(username) }
 
 // Field limits, the CRD's.
 const (

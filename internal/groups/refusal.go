@@ -19,6 +19,8 @@ const (
 	CodeWrongOrigin      = "wrong_origin"
 	CodeNotFound         = "not_found"
 	CodePersonNotFound   = "person_not_found"
+	CodePersonDisabled   = "person_disabled"
+	CodePersonChanged    = "person_changed"
 	CodeAlreadyExists    = "already_exists"
 	CodeInUse            = "in_use"
 	CodePeopleChanged    = "people_changed"
@@ -47,6 +49,8 @@ var statusOf = map[string]struct {
 	CodeWrongOrigin:      {403, "Forbidden"},
 	CodeNotFound:         {404, "NotFound"},
 	CodePersonNotFound:   {404, "NotFound"},
+	CodePersonDisabled:   {409, "Conflict"},
+	CodePersonChanged:    {409, "Conflict"},
 	CodeAlreadyExists:    {409, "AlreadyExists"},
 	CodeInUse:            {409, "Conflict"},
 	CodePeopleChanged:    {409, "Conflict"},

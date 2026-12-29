@@ -60,6 +60,7 @@ func Main(args []string, build string, providers map[string]ProviderFactory) int
 	secretFile := fs.String("idp-client-secret-file", env.String(envPrefix+"IDP_CLIENT_SECRET_FILE", ""), "File holding the client's secret.")
 	caFile := fs.String("idp-ca-file", env.String(envPrefix+"IDP_CA_FILE", ""), "A PEM bundle of a private CA, trusted in addition to the system roots for every call to Keycloak. Empty: the system roots only.")
 	kogGroup := fs.String("kog-group", env.String(envPrefix+"KOG_GROUP", "keycloak.ogen.krateo.io"), "API group of keycloak-config-kog's kinds.")
+	refuseDisabled := fs.Bool("refuse-disabled", env.Bool(envPrefix+"REFUSE_DISABLED", false), "Refuse to add a disabled person to a group, and mark disabled people in a list (chart: userLifecycle.providerGroups.enabled).")
 	debug := fs.Bool("debug", env.Bool(envPrefix+"DEBUG", false), "Debug logging.")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -158,6 +159,7 @@ func Main(args []string, build string, providers map[string]ProviderFactory) int
 		Settings: Settings{
 			Prefix: *prefix, Origin: *origin, ACR: *acr, EffectiveWithinSeconds: *effective,
 			ReadsPerMinute: *readsPM, ChangesPerMinute: *changesPM, CountTimeout: *countTimeout,
+			RefuseDisabled: *refuseDisabled,
 		},
 		Provider: p,
 		Tokens: JWKSChecker{

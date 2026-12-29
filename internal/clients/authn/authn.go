@@ -32,6 +32,7 @@ import (
 
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/cabundle"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/httpx"
+	"github.com/krateo-platformops/plumbing/kubeutil/errortext"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
 )
@@ -123,6 +124,20 @@ func (e *Error) Error() string {
 		return fmt.Sprintf("authn username check: %s (HTTP %d, %s)", e.Cause, e.Status, e.Class)
 	}
 	return fmt.Sprintf("authn username check: %s (%s)", e.Cause, e.Class)
+}
+
+// Unwrap is the public text: the class, the status and, when it is one of this client's own words, the cause. A cause that authn
+// answered is not part of it.
+func (e *Error) Unwrap() error {
+	public := "authn username check failed (" + string(e.Class)
+	if e.Status != 0 {
+		public += fmt.Sprintf(", HTTP %d", e.Status)
+	}
+	switch e.Cause {
+	case "NoToken", "BadURL", "CABundle", "CertificateUntrusted", "Transport", "PlainHTTPToHTTPS", "UnreadableAnswer":
+		public += ", " + e.Cause
+	}
+	return errortext.NewError(public+")", nil)
 }
 
 // A Write is what the call sent, for its audit record: the method once the

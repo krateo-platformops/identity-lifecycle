@@ -1,0 +1,74 @@
+# usernames.*: empty by default and without effect; set, both the controller and the intake get the lists.
+suite: usernames
+templates:
+  - templates/deployment.yaml
+  - templates/intake.yaml
+release:
+  name: il
+  namespace: krateo-system
+set:
+  groupMemberships:
+    kog:
+      configurationRef: {name: keycloak-admin, namespace: krateo-system}
+  accessRequest:
+    enabled: true
+    authn: {usernameCheckCRDVerified: true}
+    keycloak: {url: "https://kc.example.com", realm: krateo, issuer: "https://kc.example.com/realms/krateo", clientId: il, clientSecretRef: {name: kc, key: secret}}
+    confirmation: {linkBaseUrl: "https://cmp.example.com/public/request-access-confirm"}
+    smtp: {mailbox: noreply@example.com, host: smtp.example.com, clientId: app, token: {url: "https://idp.example.com/oauth2/token", scope: smtp.send}}
+    intake: {enabled: true, trustedProxies: [10.0.0.0/8]}
+tests:
+  - it: sets nothing while both lists are empty
+    template: templates/deployment.yaml
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_USERNAMES_REFUSED_PREFIXES}
+          any: true
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_USERNAMES_REFUSED_PARTS}
+          any: true
+
+  - it: gives the controller both lists
+    template: templates/deployment.yaml
+    set:
+      usernames: {refusedPrefixes: [t-, test-], refusedParts: [-t-]}
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_USERNAMES_REFUSED_PREFIXES, value: "t-,test-"}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_USERNAMES_REFUSED_PARTS, value: "-t-"}
+
+  - it: gives the intake both lists
+    template: templates/intake.yaml
+    documentSelector: {path: kind, value: Deployment}
+    set:
+      usernames: {refusedPrefixes: [t-], refusedParts: [-t-]}
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_USERNAMES_REFUSED_PREFIXES, value: t-}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_USERNAMES_REFUSED_PARTS, value: "-t-"}
+
+  - it: refuses an empty entry
+    set:
+      usernames: {refusedPrefixes: [""]}
+    asserts:
+      - failedTemplate: {}
+
+  - it: refuses a pattern
+    set:
+      usernames: {refusedParts: ["t.*"]}
+    asserts:
+      - failedTemplate: {}
+
+  - it: refuses an entry longer than a name
+    set:
+      usernames: {refusedParts: [aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa]}
+    asserts:
+      - failedTemplate: {}

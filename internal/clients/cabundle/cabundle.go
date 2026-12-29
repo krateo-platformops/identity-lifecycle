@@ -7,11 +7,13 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
-	"errors"
 	"fmt"
 	"net/http"
 	"os"
 	"sync"
+
+	"github.com/krateo-platformops/identity-lifecycle/internal/actionable"
+	"github.com/krateo-platformops/plumbing/kubeutil/errortext"
 )
 
 // Transport trusts the certificates in File and re-reads the file on every request: when the kubelet updates the mounted ConfigMap (a CA
@@ -31,7 +33,7 @@ type Transport struct {
 var systemPool = x509.SystemCertPool
 
 // ErrBundle marks a CA file that is missing, unreadable or holds no certificate.
-var ErrBundle = errors.New("CA bundle")
+var ErrBundle error = errortext.New("CA bundle")
 
 // New returns a Transport for the file. With systemRoots the file's certificates are trusted in addition to the system's; without, only them.
 func New(file string, systemRoots bool) *Transport {
@@ -42,7 +44,8 @@ func New(file string, systemRoots bool) *Transport {
 func (t *Transport) Current() (*http.Transport, error) {
 	pem, err := os.ReadFile(t.file)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrBundle, err)
+		full := fmt.Errorf("%w: %v", ErrBundle, err)
+		return nil, actionable.With(errortext.NewError("CA bundle: the file cannot be read", full), full.Error())
 	}
 	sum := sha256.Sum256(pem)
 	t.mu.Lock()
@@ -58,7 +61,8 @@ func (t *Transport) Current() (*http.Transport, error) {
 		pool = x509.NewCertPool()
 	}
 	if !pool.AppendCertsFromPEM(bytes.TrimSpace(pem)) {
-		return nil, fmt.Errorf("%w: %s holds no PEM certificate", ErrBundle, t.file)
+		full := fmt.Errorf("%w: %s holds no PEM certificate", ErrBundle, t.file)
+		return nil, actionable.With(errortext.NewError("CA bundle: the file holds no PEM certificate", full), full.Error())
 	}
 	if t.rt != nil {
 		t.rt.CloseIdleConnections()

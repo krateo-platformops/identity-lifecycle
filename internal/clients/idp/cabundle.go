@@ -1,17 +1,18 @@
 package idp
 
 import (
-	"errors"
 	"net/http"
 	"sync"
+
+	"github.com/krateo-platformops/plumbing/kubeutil/errortext"
 )
 
 // The CA bundle for the calls to Keycloak is one setting of the process: every caller (the controllers, whatever object names the
 // address, and the groups service) goes through NewKeycloak, so one place decides.
 
 var (
-	errCAWithInsecure = errors.New("keycloak: a CA bundle is set together with insecure: the verification is either skipped or done against the bundle, not both")
-	errCANotHTTPS     = errors.New("keycloak: a CA bundle is set but the address of the identity provider does not start with https://")
+	errCAWithInsecure error = errortext.New("keycloak: a CA bundle is set together with insecure: the verification is either skipped or done against the bundle, not both")
+	errCANotHTTPS     error = errortext.New("keycloak: a CA bundle is set but the address of the identity provider does not start with https://")
 )
 
 var (

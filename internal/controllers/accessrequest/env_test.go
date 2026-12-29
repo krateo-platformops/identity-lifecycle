@@ -7,6 +7,7 @@ import (
 
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/mail"
+	"github.com/krateo-platformops/identity-lifecycle/internal/naming"
 )
 
 func TestAccessRequestOptions(t *testing.T) {
@@ -45,6 +46,22 @@ func TestAccessRequestOptions(t *testing.T) {
 		o.Confirmation.Mail.Port != 587 || o.KeycloakSecretFile == "" || o.Authn.TokenFile == "" {
 		t.Fatalf("defaults: %+v", o)
 	}
+
+	// The lists of refused names: empty by default, read from the two variables, and one that cannot be read stops the start.
+	if o.RefusedNames.Prefixes != nil || o.RefusedNames.Parts != nil {
+		t.Fatalf("no lists by default: %+v", o.RefusedNames)
+	}
+	t.Setenv(naming.EnvRefusedPrefixes, "t-")
+	t.Setenv(naming.EnvRefusedParts, "-t-")
+	if o2, err := OptionsFromEnv(); err != nil || o2.RefusedNames.UsernameRule("max-t-meier") != naming.RuleReserved || o2.RefusedNames.UsernameRule("t-ray") != naming.RuleReserved {
+		t.Fatalf("the lists are read: %v %v", o2, err)
+	}
+	t.Setenv(naming.EnvRefusedParts, "-t-,")
+	if _, err := OptionsFromEnv(); err == nil {
+		t.Fatal("a list with an empty entry is refused")
+	}
+	t.Setenv(naming.EnvRefusedPrefixes, "")
+	t.Setenv(naming.EnvRefusedParts, "")
 
 	// The mail's actions: the checked list, the default filled in; an invalid list stops the start.
 	if strings.Join(o.EmailActions, ",") != "VERIFY_EMAIL,UPDATE_PASSWORD" {

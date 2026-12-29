@@ -490,6 +490,7 @@ waitFor 60 sh -c '[ -z "$(kubectl -n idp get pods -l app=otel -o name)" ]' || fa
 make_due leaver6
 waitFor 90 is_reason leaver6 AuditRecordNotConfirmed && pass "row 7: Blocked, AuditRecordNotConfirmed" || fail "row 7: '$(del_state leaver6)' '$(del_reason leaver6)'"
 kept leaver6 "row 7"
+expect "$(st leaver6 '.status.accountDeletion.intentRecordedAt')" "" "row 7: the intent does not count while the collector is away"
 UP=$(date -u +%s)
 command kubectl -n idp scale deploy/otel --replicas=1 >/dev/null
 command kubectl -n idp rollout status deploy/otel --timeout=300s >/dev/null || fail "row 7: the collector did not start"
@@ -562,6 +563,24 @@ expect "$(kc_enabled "$NEW")" "true" "row 9: the new account is left enabled"
 expect "$(kc_code "$NEW")" "200" "row 9: and is there"
 expect "$(del_state leaver1)" "Deleted" "row 9: the UserLifecycle stays, state Deleted"
 expect "$(delrecs leaver1 | jq length)" "2" "row 9: no further user.delete record"
+
+step "row 9b: the list of the groups an account was taken out of goes with the account"
+helm upgrade il "$W/identity-lifecycle" -n "$KS" -f "$W/values-on.yaml" --set userLifecycle.providerGroups.enabled=true --wait --timeout 5m > "$W/h-list.log" 2>&1 \
+  && pass "row 9b: providerGroups on" || { fail "row 9b: upgrade"; cat "$W/h-list.log"; }
+A -X POST "$KC/admin/realms/c4/groups" -d '{"name":"listed"}'
+GID=$(A "$KC/admin/realms/c4/groups?search=listed" | jq -r '.[0].id')
+A -X POST "$KC/admin/realms/c4/users" -d '{"username":"leaver9","enabled":true,"email":"leaver9@example.invalid","emailVerified":true,"firstName":"Test","lastName":"Person"}'
+ID[leaver9]=$(uidof leaver9)
+A -X PUT "$KC/admin/realms/c4/users/${ID[leaver9]}/groups/$GID"
+ul leaver9 Deactivated | kubectl apply -f - >/dev/null
+listed() { [ "$(st leaver9 '[.status.removedGroups.items[]?.path] | join(",")')" = /listed ]; }
+waitFor 120 listed && pass "row 9b: the list names the group" || fail "row 9b: $(st leaver9 '.status.removedGroups')"
+waitFor 450 gr_true leaver9 || fail "row 9b: GrantsRemoved of leaver9"
+waitFor 120 is_state leaver9 Waiting || fail "row 9b: leaver9 is '$(del_state leaver9)' $(del_reason leaver9)"
+expect "$(st leaver9 '.status.removedGroups.state')" "Kept" "row 9b: while the account is there the list stays"
+make_due leaver9
+deleted leaver9 "row 9b"
+expect "$(kubectl get userlifecycle leaver9 -o json | jq '.status | has("removedGroups")')" "false" "row 9b: with the account the list is gone"
 
 step "row 10: the log and the records"
 save_log

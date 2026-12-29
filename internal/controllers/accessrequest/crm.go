@@ -14,6 +14,7 @@ import (
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
 	"github.com/krateo-platformops/identity-lifecycle/internal/consent"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
+	"github.com/krateo-platformops/plumbing/kubeutil/errortext"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -530,6 +531,9 @@ func backoff(failures int32) time.Duration {
 type consentTextError struct{ msg string }
 
 func (e *consentTextError) Error() string { return e.msg }
+
+// Unwrap is the public text: the message names versions and fixed words only, so it is shown as it is.
+func (e *consentTextError) Unwrap() error { return errortext.NewError(e.msg, nil) }
 
 // crmRequestWithTexts is crmRequest with the consent texts the copy sends: those of the records
 // the request carries, verified against their fingerprints. A request without a record gets none

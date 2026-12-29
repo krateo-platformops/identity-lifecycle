@@ -62,11 +62,13 @@ type kcUser struct {
 	Username  string `json:"username"`
 	FirstName string `json:"firstName"`
 	LastName  string `json:"lastName"`
+	Enabled   *bool  `json:"enabled"`
 	// The e-mail address is deliberately not read.
 }
 
 func (u kcUser) person() groups.Person {
-	return groups.Person{ID: u.ID, Username: u.Username, DisplayName: strings.TrimSpace(u.FirstName + " " + u.LastName)}
+	return groups.Person{ID: u.ID, Username: u.Username, DisplayName: strings.TrimSpace(u.FirstName + " " + u.LastName),
+		Disabled: u.Enabled != nil && !*u.Enabled}
 }
 
 func unavailable(format string, a ...any) error {
@@ -460,6 +462,32 @@ func (p *Provider) DeleteGroup(ctx context.Context, id string) error {
 		return groups.ErrNotFound
 	}
 	return nil
+}
+
+// MemberOf implements groups.Provider: the person's direct groups, read page by page until the group is found.
+func (p *Provider) MemberOf(ctx context.Context, personID, groupID string) (bool, error) {
+	const page = 100
+	for first := 0; ; first += page {
+		var gs []struct {
+			ID string `json:"id"`
+		}
+		q := url.Values{"first": {strconv.Itoa(first)}, "max": {strconv.Itoa(page)}, "briefRepresentation": {"true"}}
+		st, _, err := p.do(ctx, http.MethodGet, "/users/"+esc(personID)+"/groups", q, nil, &gs, http.StatusNotFound)
+		if err != nil {
+			return false, err
+		}
+		if st == http.StatusNotFound {
+			return false, groups.ErrPersonNotFound
+		}
+		for _, g := range gs {
+			if g.ID == groupID {
+				return true, nil
+			}
+		}
+		if len(gs) < page {
+			return false, nil
+		}
+	}
 }
 
 // AddPerson implements groups.Provider.

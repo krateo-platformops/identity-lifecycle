@@ -513,6 +513,7 @@ way_back() { # way_back BY_NAME_OBJECT (il-bob, /tenants/il-sub) DESCRIPTION: th
   gm_id_yaml w-id $NS "$WP_ID" /il-flat | kc apply -f - >/dev/null
   until_cmd 72 5 phase_is w-id Member && in_group il-up-id /il-flat && pass "W. before: the object by accountId is Member and il-up-id is in /il-flat" || fail "W. before: w-id $(gm_phase w-id)"
   expect "$(gm_phase $1)" Member "W. before: the object by name is Member"
+  expect "$(gm_field w-id .metadata.finalizers)" '["finalizer.managedresource.krateo.io"]' "W. before: an object created by this tree carries only the finalizer name the published release knows"
   LEAVE_BOB_BEFORE=$(records_for membership.leave il-bob)
   # The CRDs chart goes back with the app chart: the served schema is the old one again (no spec.accountId, spec.username required).
   helm upgrade il oci://ghcr.io/krateo-platformops/charts/identity-lifecycle --version "$UPGRADE_FROM" -n $NS -f $W/old-values.yaml --wait --timeout 5m > $W/wback.log 2>&1 \
@@ -534,7 +535,7 @@ way_back() { # way_back BY_NAME_OBJECT (il-bob, /tenants/il-sub) DESCRIPTION: th
   # The supported order: delete the objects by accountId BEFORE going back. Here it is done after, to show whether it still works.
   kc -n $NS delete $GM w-id --wait=false >/dev/null
   case "$UPGRADE_FROM" in
-    0.2[0-9].*)
+    0.2[0-3].*)   # the releases from 0.20.0 whose CRD has no spec.accountId (0.24.0 is the first with it)
       # MEASURED on the published 0.22.0 (CI, first run of this arm): the old CRD does not serve spec.accountId and requires spec.username, so
       # the old controller cannot write the object any more: it stays on its finalizer after the delete, saying so. The person has left
       # (the KOG object went), the objects by name are untouched. The way out is to delete the objects by accountId BEFORE going back, or to
@@ -555,7 +556,7 @@ way_back() { # way_back BY_NAME_OBJECT (il-bob, /tenants/il-sub) DESCRIPTION: th
       # NAME is made and is a Member (with userId and groupPath); then the object by accountId is deleted (the person stays: the other one
       # holds the membership); then the way back. The person is sampled once a second through all of it, with a control that sees a gap.
       helm upgrade il-crds "$W/identity-lifecycle-crds" -n $NS --wait > $W/wfw1.log 2>&1 && helm upgrade il "$W/identity-lifecycle" -n $NS -f $W/values.yaml --wait --timeout 5m > $W/wfw2.log 2>&1 \
-        && pass "W. forward again to this tree" || fail "W. forward again: $(tail -3 $W/wfw1.log $W/wfw2.log)"
+        && pass "W. forward again to this tree" || fail "W. forward again: $(tail -n 3 $W/wfw1.log) $(tail -n 3 $W/wfw2.log)"
       until_cmd 24 5 il_ready
       gm_id_yaml w-id2 $NS "$WP_ID" /il-flat | kc apply -f - >/dev/null
       until_cmd 72 5 phase_is w-id2 Member && in_group il-up-id /il-flat && pass "W. order: the object by accountId is Member again" || fail "W. order: w-id2 $(gm_phase w-id2)"
@@ -586,8 +587,11 @@ way_back() { # way_back BY_NAME_OBJECT (il-bob, /tenants/il-sub) DESCRIPTION: th
       expect "$(gm_phase $1)" Member "W. order: and the other object by name is still Member"
       expect "$(records_for membership.leave il-up-id)" "$LEAVE_UPID_BEFORE" "W. order: no membership.leave record for the person"
       ;;
+    0.1[0-9].*)   # no spec.accountId either, and these write memberships themselves: what happens is printed, not asserted
+      until_cmd 60 5 gm_gone w-id && echo "W. INFO the object by accountId was deleted on $UPGRADE_FROM" || echo "W. INFO w-id remains after deletion on $UPGRADE_FROM: $(kc -n $NS get $GM w-id -o jsonpath='{.metadata.finalizers} {.status.conditions}' 2>&1 | cut -c1-300)"
+      echo "W. INFO after: il-up-id holds $(held il-up-id)";;
     *)
-      until_cmd 60 5 gm_gone w-id && pass "W. the object by accountId can be deleted on $UPGRADE_FROM" || echo "W. INFO w-id remains after deletion on $UPGRADE_FROM: $(kc -n $NS get $GM w-id -o jsonpath='{.metadata.finalizers} {.status.conditions}' 2>&1 | cut -c1-300)"
+      until_cmd 60 5 gm_gone w-id && pass "W. the object by accountId can be deleted on $UPGRADE_FROM" || fail "W. w-id remains after deletion on $UPGRADE_FROM: $(kc -n $NS get $GM w-id -o jsonpath='{.metadata.finalizers} {.status.conditions}' 2>&1 | cut -c1-300)"
       echo "W. INFO after: il-up-id holds $(held il-up-id)";;
   esac
   in_group il-bob /tenants/il-sub && pass "W. end: il-bob is still in /tenants/il-sub" || fail "W. end: il-bob left"
@@ -735,7 +739,7 @@ tree_values > $W/values.yaml
 helm install il "$W/identity-lifecycle" -n $NS -f $W/values.yaml --wait --timeout 5m > $W/il.log 2>&1 && pass "identity-lifecycle (this tree, image $IL_IMAGE)" || fatal "app chart: $(tail -5 $W/il.log)"
 until_cmd 24 5 il_ready && pass "identity-lifecycle is Ready" || fatal "identity-lifecycle not Ready"
 sleep 5
-kc -n $NS logs deploy/identity-lifecycle-controller 2>&1 | grep -q "GroupMembership controller starting" && pass "the GroupMembership controller started (the KOG kind is served)" || fail "the GroupMembership controller did not start: $(kc -n $NS logs deploy/identity-lifecycle-controller 2>&1 | grep -i groupmembership | tail -3)"
+kc -n $NS logs deploy/identity-lifecycle-controller 2>&1 | grep "GroupMembership controller starting" >/dev/null && pass "the GroupMembership controller started (the KOG kind is served)" || fail "the GroupMembership controller did not start: $(kc -n $NS logs deploy/identity-lifecycle-controller 2>&1 | grep -i groupmembership | tail -3)"
 
 if [ "$ARM" = back ]; then
   # ARM=back: this tree is installed (above); it goes back to the published UPGRADE_FROM, which already delegates to the KOG.
@@ -926,7 +930,7 @@ until_cmd 72 5 in_group il-dave /org-b/dev && pass "a GroupMembership in the adm
 [ -n "$(kc -n il-members get $KM ns-ok -o name 2>/dev/null)" ] && pass "its KOG object is in il-members too (same namespace and name)" || fail "no KOG object in il-members"
 until_cmd 24 5 eval 'test -n "$(gm_field ns-denied ".status.conditions[?(@.type==\"Synced\")].message" il-denied)"'
 SY=$(gm_field ns-denied '.status.conditions[?(@.type=="Synced")].message' il-denied)
-echo "$SY" | grep -q il-denied && pass "a GroupMembership in a namespace the KOG does not admit reports why: ${SY:0:200}" || fail "no admission message for il-denied: '$SY'"
+echo "$SY" | grep -q 'cannot create the membership object: ' && pass "a GroupMembership in a namespace the KOG does not admit reports the failed create: ${SY:0:200}" || fail "no failed create for il-denied: '$SY'"
 expect "$(gm_field ns-denied '.status.conditions[?(@.type=="Synced")].status' il-denied)" False "its Synced condition is False"
 expect "$(gm_field ns-denied '.status.conditions[?(@.type=="Admitted")].status' il-denied)" False "its Admitted condition is False"
 expect "$(gm_field ns-denied '.status.conditions[?(@.type=="Admitted")].reason' il-denied)" NotAdmitted "its Admitted reason is NotAdmitted"
@@ -969,6 +973,8 @@ spec:
       matchLabels:
         kubernetes.io/metadata.name: il-vap
 YAML
+# A new admission policy is in force some seconds after it is stored.
+sleep 20
 gm_path_yaml vap-gm il-vap il-vap-user /org-b/dev | kc apply -f - >/dev/null
 gm_path_yaml vap-ctl il-members il-ctl-user /org-b/dev | kc apply -f - >/dev/null
 adm() { gm_field "$1" '.status.conditions[?(@.type=="Admitted")].'"$2" "$3"; }
@@ -1015,6 +1021,55 @@ in_group il-alice /org-a/dev && fail "LEAVE: il-alice is still in /org-a/dev" ||
 kog_gone il-alice-dev && pass "LEAVE: the KOG object is gone" || fail "the KOG object remains"
 [ -n "$(uid_of il-alice)" ] && [ -n "$(gid_by_path /org-a/dev)" ] && pass "LEAVE (positive control): the user and the group still exist" || fail "the user or the group was deleted"
 in_group il-bob /org-b/dev && in_group il-dave /org-b/dev && pass "LEAVE (positive control): the other members of /org-b/dev are untouched" || fail "another membership was touched"
+
+kog_report() { kc -n $NS get $KM "$1" -o jsonpath='{.status.member}:{.status.reason}' 2>/dev/null; } # "<member>:<reason>", ":" before the first report
+step "d2. two GroupMemberships declare one membership: deleting the second at once keeps the person in; deleting the first takes them out, once"
+mk_user il-twin >/dev/null
+[ -n "$(uid_of il-twin)" ] && pass "d2. precondition: the user il-twin exists, in: $(held il-twin)" || fail "d2. no user il-twin"
+gm_path_yaml tw-a $NS il-twin /org-a/dev | kc apply -f - >/dev/null
+until_cmd 72 5 phase_is tw-a Member && pass "d2. tw-a is Member" || fail "d2. tw-a phase $(gm_phase tw-a)"
+gm_path_yaml tw-b $NS il-twin /org-a/dev | kc apply -f - >/dev/null
+TW0=$(date +%s)
+echo "d2. at the delete of tw-b: status.member '$(gm_field tw-b .status.member)', the KOG's report (member:reason) '$(kog_report tw-b)'"
+kc -n $NS delete $GM tw-b --wait=false >/dev/null
+TW_AFTER=$(( $(date +%s) - TW0 ))
+[ "$TW_AFTER" -le 5 ] && pass "d2. tw-b was deleted within 5 s of its creation" || fail "d2. tw-b was deleted $TW_AFTER s after its creation"
+TW_SAMPLES=0; TW_OUT=0; TW_END=$(( $(date +%s) + 60 ))
+while [ "$(date +%s)" -lt "$TW_END" ]; do
+  TW_SAMPLES=$((TW_SAMPLES+1)); in_group il-twin /org-a/dev || TW_OUT=$((TW_OUT+1)); sleep 1
+done
+[ "$TW_SAMPLES" -ge 10 ] && [ "$TW_OUT" = 0 ] && pass "d2. il-twin stayed in /org-a/dev ($TW_SAMPLES samples over 60 s)" || fail "d2. il-twin was not seen in /org-a/dev in $TW_OUT of $TW_SAMPLES samples"
+until_cmd 120 5 gm_gone tw-b && pass "d2. tw-b is gone" || { fail "d2. tw-b was not released in 10 min"; kc -n $NS get $GM tw-b -o yaml | tail -30; }
+sleep 10 # a record trails its event by about 2 s
+expect "$(records_for membership.leave il-twin)" 0 "d2. audit: no membership.leave record while the other declares it"
+kc -n $NS delete $GM tw-a --wait=false >/dev/null
+until_cmd 120 5 gm_gone tw-a && pass "d2. tw-a is gone" || { fail "d2. tw-a was not released in 10 min"; kc -n $NS get $GM tw-a -o yaml | tail -30; }
+in_group il-twin /org-a/dev && fail "d2. il-twin is still in /org-a/dev" || pass "d2. il-twin is out of /org-a/dev: $(held il-twin)"
+await_record membership.leave il-twin
+sleep 10
+expect "$(records_for membership.leave il-twin)" 1 "d2. audit: exactly one membership.leave record"
+
+step "d3. a GroupMembership deleted on the KOG's first report: the person is out and the leave is recorded, once"
+# The first report of a new membership is from before the join (member false, no reason). Up to 5 rounds, until the delete was issued
+# on such a report; every round must end the same way.
+mk_user il-solo >/dev/null
+[ -n "$(uid_of il-solo)" ] && pass "d3. precondition: the user il-solo exists" || fail "d3. no user il-solo"
+SOLO_HIT=0; SOLO_ROUNDS=0
+for n in 1 2 3 4 5; do
+  SOLO_ROUNDS=$n
+  gm_path_yaml so-$n $NS il-solo /org-a/dev | kc apply -f - >/dev/null
+  R=:; for _ in $(seq 1 600); do R=$(kog_report so-$n); case "$R" in true:*|false:*) break;; esac; sleep 0.2; done
+  kc -n $NS delete $GM so-$n --wait=false >/dev/null
+  echo "d3. round $n: the KOG's report (member:reason) when the delete was issued: '$R'"
+  until_cmd 120 5 gm_gone so-$n && pass "d3. round $n: so-$n is gone" || fail "d3. round $n: so-$n was not released in 10 min"
+  in_group il-solo /org-a/dev && fail "d3. round $n: il-solo is still in /org-a/dev" || pass "d3. round $n: il-solo is out of /org-a/dev"
+  until_cmd 24 5 eval 'test "$(records_for membership.leave il-solo)" -ge '"$n"
+  sleep 10
+  expect "$(records_for membership.leave il-solo)" "$n" "d3. round $n audit: one more membership.leave record"
+  [ "$R" = false: ] && { SOLO_HIT=1; break; }
+done
+echo "d3. a delete issued on a report from before the join: hit=$SOLO_HIT in $SOLO_ROUNDS round(s)"
+expect "$SOLO_HIT" 1 "d3. the case was met: a delete was issued on a report from before the join"
 
 step "e. the leaver: a UserLifecycle that deactivates il-leaver removes the memberships, il-stays keeps his"
 gm_path_yaml lv-a $NS il-leaver /org-a/dev | kc apply -f - >/dev/null
@@ -1064,6 +1119,11 @@ until_cmd 60 5 eval 'test "$(kc get userlifecycles.identity.krateo.io il-leaver 
 [ "$(user_enabled il-leaver)" = false ] && pass "LEAVER: the account is disabled" || fail "the account is not disabled"
 in_group il-stays /org-a/dev && gm_field st-a .metadata.name >/dev/null && pass "LEAVER (control): il-stays is still in /org-a/dev and his GroupMembership remains" || fail "LEAVER (control): il-stays lost his membership"
 expect "$(gm_phase st-a)" Member "LEAVER (control): st-a is still Member"
+if ! until_cmd 6 5 eval 'test "$(records_for membership.leave il-leaver)" -ge 3'; then
+  echo "leave records of il-leaver: $(records_for membership.leave il-leaver); the controller and the events:"
+  kc -n $NS logs deploy/identity-lifecycle-controller 2>&1 | grep -E 'lv-a|lv-b|lv-bare|il-leaver' | tail -40 | cut -c1-600
+  kc -n $NS get events -o custom-columns=KIND:.involvedObject.kind,NAME:.involvedObject.name,REASON:.reason,MESSAGE:.message | grep -E 'lv-a|lv-b|lv-bare|il-leaver' | cut -c1-400
+fi
 
 step "e2. a person with TWO memberships in one namespace (two top-level groups): the leaver removes both, a second person keeps both, one can go alone"
 TM1=/child:owner.one:member; TM2=/child:owner.one:admin
@@ -1313,6 +1373,90 @@ done
 in_group rsalpha /org-a/dev && in_group rsbeta /org-b/dev && pass "R7. the other people are still in their groups" || fail "R7. the other people lost a group: $(held rsalpha) $(held rsbeta)"
 expect "$(gm_phase r7-a-other)" Member "R7. the other person's membership is still Member (arm 1)"
 expect "$(gm_phase r7-b-other)" Member "R7. the other person's membership is still Member (arm 2)"
+
+step "e3. a declared membership of a person who left is listed with its declaration, and is given back when it is declared again"
+helm upgrade il "$W/identity-lifecycle" -n $NS --reuse-values --set userLifecycle.providerGroups.enabled=true --wait --timeout 5m > $W/e3.log 2>&1 \
+  && pass "E3. providerGroups on" || fail "E3. upgrade: $(tail -3 $W/e3.log)"
+expect "$(mk_user il-back)" 201 "E3. the account il-back is made"
+declare_back() { gm_path_yaml bk-a $NS il-back /org-a/dev | kc apply -f - >/dev/null; }
+declare_back
+until_cmd 72 5 in_group il-back /org-a/dev && pass "E3. before: il-back is in /org-a/dev" || fail "E3. il-back not in /org-a/dev"
+bk() { kc get userlifecycles.identity.krateo.io il-back -o json | jq -r "$1"; }
+kc apply -f - >/dev/null <<YAML
+apiVersion: identity.krateo.io/v1alpha1
+kind: UserLifecycle
+metadata:
+  name: il-back
+spec:
+  username: il-back
+  state: Deactivated
+  identityResources:
+    - group: identity.krateo.io
+      version: v1alpha1
+      resource: groupmemberships
+  identityProvider:
+    type: keycloak
+    baseURL: $KC_URL
+    realm: $REALM
+    clientID: $IDP_CLIENT_ID
+    clientSecretRef:
+      name: identity-lifecycle-idp
+      namespace: krateo-system
+      key: clientSecret
+YAML
+bk_noted() { [ "$(bk '[.status.removedGroups.items[]? | select(.path == "/org-a/dev" and .removedAt != null and ((.declaredBy // "") | test("bk-a")))] | length')" = 1 ]; }
+until_cmd 120 5 bk_noted && pass "E3. listed, with what declares it, and dated" || fail "E3. $(bk .status.removedGroups)"
+until_cmd 60 5 gm_gone bk-a && pass "E3. the declared membership is deleted" || fail "E3. bk-a remains"
+in_group il-back /org-a/dev && fail "E3. il-back is still in /org-a/dev" || pass "E3. il-back is out of /org-a/dev"
+kc patch userlifecycles.identity.krateo.io il-back --type merge -p '{"spec":{"state":"Active"}}' >/dev/null
+until_cmd 60 5 eval '[ "$(bk .status.phase)" = Active ]' && pass "E3. Active again" || fail "E3. phase $(bk .status.phase)"
+sleep 30
+in_group il-back /org-a/dev && fail "E3. Active alone put il-back back" || pass "E3. Active alone puts nobody back"
+declare_back
+until_cmd 72 5 in_group il-back /org-a/dev && pass "E3. declared again: il-back is back in /org-a/dev" || fail "E3. not back: $(held il-back)"
+bk_off() { kc annotate userlifecycles.identity.krateo.io il-back example.com/woken="$(date +%s%N)" --overwrite >/dev/null; [ "$(bk '[.status.removedGroups.items[]? | select(.path == "/org-a/dev")] | length')" = 0 ]; }
+until_cmd 24 5 bk_off && pass "E3. the entry is gone from the list" || fail "E3. $(bk .status.removedGroups)"
+
+step "e4. with identityProvider.ownNamespaceSecretOnly on, a client Secret of another namespace is refused and one of the object's own is used"
+helm upgrade il "$W/identity-lifecycle" -n $NS --reuse-values --set identityProvider.ownNamespaceSecretOnly=true --wait --timeout 5m > $W/e4.log 2>&1 \
+  && pass "E4. the switch is on" || fail "E4. upgrade: $(tail -3 $W/e4.log)"
+expect "$(mk_user il-own)" 201 "E4. the account il-own is made"
+gm_yaml own-same $NS il-own il-flat | kc apply -f - >/dev/null
+until_cmd 72 5 in_group il-own /il-flat && pass "E4. a Secret of the object's own namespace: il-own is in /il-flat" || fail "E4. own namespace: $(held il-own), $(gm_phase own-same)"
+expect "$(mk_user il-other)" 201 "E4. the account il-other is made"
+gm_yaml own-other il-members il-other il-flat | kc apply -f - >/dev/null
+e4_reason() { kc -n il-members get $GM own-other -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}/{.status.conditions[?(@.type=="Ready")].reason}'; }
+until_cmd 24 5 eval '[ "$(e4_reason)" = False/SecretNamespaceNotAllowed ]' && pass "E4. a Secret of another namespace: Ready False, SecretNamespaceNotAllowed" || fail "E4. other namespace: $(e4_reason)"
+in_group il-other /il-flat && fail "E4. il-other was joined" || pass "E4. il-other is not joined"
+helm upgrade il "$W/identity-lifecycle" -n $NS --reuse-values --set identityProvider.ownNamespaceSecretOnly=false --wait --timeout 5m > $W/e4b.log 2>&1 \
+  && pass "E4. the switch is off again" || fail "E4. upgrade back: $(tail -3 $W/e4b.log)"
+kc -n il-members delete $GM own-other --wait=false >/dev/null
+kc -n $NS delete $GM own-same --wait=false >/dev/null
+
+step "e5. a new UserLifecycle that is Active on a disabled account says so and leaves it disabled"
+expect "$(api POST /users -d '{"username":"il-off","enabled":false}' -o /dev/null -w '%{http_code}')" 201 "E5. the disabled account il-off is made"
+kc apply -f - >/dev/null <<YAML
+apiVersion: identity.krateo.io/v1alpha1
+kind: UserLifecycle
+metadata:
+  name: il-off
+spec:
+  username: il-off
+  state: Active
+  identityProvider:
+    type: keycloak
+    baseURL: $KC_URL
+    realm: $REALM
+    clientID: $IDP_CLIENT_ID
+    clientSecretRef:
+      name: identity-lifecycle-idp
+      namespace: krateo-system
+      key: clientSecret
+YAML
+e5_cond() { kc get userlifecycles.identity.krateo.io il-off -o jsonpath='{.status.conditions[?(@.type=="AccountEnabled")].status}/{.status.conditions[?(@.type=="AccountEnabled")].reason}'; }
+until_cmd 24 5 eval '[ "$(e5_cond)" = False/AccountDisabled ]' && pass "E5. AccountEnabled is False, AccountDisabled" || fail "E5. $(e5_cond)"
+sleep 20
+expect "$(user_enabled il-off)" false "E5. the account stays disabled"
 
 step "f. audit records"
 until_cmd 24 5 eval 'test "$(records_for membership.leave il-leaver)" -ge 3'

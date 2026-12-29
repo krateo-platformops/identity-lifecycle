@@ -15,6 +15,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
+	"github.com/krateo-platformops/plumbing/kubeutil/errortext"
 	"github.com/krateo-platformops/plumbing/ptr"
 	"github.com/krateo-platformops/plumbing/usernames"
 
@@ -43,6 +44,10 @@ type personNames struct {
 	err      error    // the provider did not say whose account the username is: nothing may be written to it
 	reason   commonv1.ConditionReason
 	message  string
+	// notAsked: authn is not asked at all, so it says nothing of who holds any name.
+	notAsked bool
+	// holders: whose authn said each name is, at the pass that determined the names (none in a settled pass).
+	holders map[string]holder
 	// determined: authn answered for this account; platform is then the full result (possibly none).
 	determined bool
 	platform   []string
@@ -97,7 +102,7 @@ func newNameAnswers() *nameAnswers {
 }
 
 // errAskedTooOften: the limit on the questions to authn is reached; nothing is lost, the question is asked at a later pass.
-var errAskedTooOften = errors.New("authn is asked about many people at once: the question is asked again in a few seconds")
+var errAskedTooOften error = errortext.New("authn is asked about many people at once: the question is asked again in a few seconds")
 
 // room takes one question out of the limit; it is true when there is none (or no limit).
 func (a *nameAnswers) room(now time.Time) bool {
@@ -309,7 +314,7 @@ func (e *external) platformNames(ctx context.Context, cr *userlifecyclev1alpha1.
 // it is spec.username, as it always was.
 func (e *external) confirmedNames(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle) (res personNames) {
 	username := cr.Spec.Username
-	asIs := personNames{search: []string{username}, ok: true, reason: userlifecyclev1alpha1.ReasonNamesNotAsked,
+	asIs := personNames{search: []string{username}, ok: true, notAsked: true, reason: userlifecyclev1alpha1.ReasonNamesNotAsked,
 		message: fmt.Sprintf("grants are looked for under %q only: authn is not asked which username the person has on the platform", username)}
 	if cr.Spec.IdentityProvider == nil {
 		return asIs
@@ -370,6 +375,10 @@ func (e *external) confirmedNames(ctx context.Context, cr *userlifecyclev1alpha1
 				message: fmt.Sprintf("authn did not say who holds the username %q: %v%s", name, err, notDone)}
 		}
 		out.answeredAt = olderOf(out.answeredAt, vat)
+		if out.holders == nil {
+			out.holders = map[string]holder{}
+		}
+		out.holders[name] = holderOf(v)
 		if short := usernames.Normalize(name); v.Reason == authn.ReasonNameHeldLegacy && short != name && short != "" {
 			// A username that authn shortens is found when exact names are on: "held" then says that the shortened form is held, and
 			// nothing about the name as it is spelled. If the shortened form is this person's, the spelled name is not a name of this
@@ -429,6 +438,7 @@ func (e *external) namesWithoutAccount(ctx context.Context, cr *userlifecyclev1a
 	if e.names == nil {
 		return out
 	}
+	out.notAsked = false
 	if platform := usernames.Normalize(username); cr.Status.DeprovisionedAt == nil && platform != username && platform != "" {
 		out.suspects = append(out.suspects, platform)
 	}

@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+
+	"github.com/krateo-platformops/plumbing/kubeutil/errortext"
 )
 
 // ClientGrants implements Gateway:
@@ -30,7 +32,7 @@ func (k *Keycloak) ClientGrants(ctx context.Context, username string) ([]string,
 		ClientID string `json:"clientId"`
 	}
 	if err := k.getJSON(ctx, tok, k.consentsURI(usr.ID), &consents); err != nil {
-		return nil, fmt.Errorf("keycloak: list client grants of user %q: %w", username, err)
+		return nil, errortext.With(err, "keycloak: list client grants of the user")
 	}
 	out := make([]string, 0, len(consents))
 	for _, c := range consents {
@@ -65,7 +67,7 @@ func (k *Keycloak) RevokeClientGrant(ctx context.Context, username, clientID str
 		return w, err
 	}
 	if w.Status >= 300 && w.Status != http.StatusNotFound {
-		return w, fmt.Errorf("keycloak: revoke the grant of client %q for user %q: %w", clientID, username, unexpectedStatus(w.Status))
+		return w, errortext.With(unexpectedStatus(w.Status), "keycloak: revoke a client grant of the user")
 	}
 	return w, nil
 }

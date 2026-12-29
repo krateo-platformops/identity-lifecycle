@@ -264,7 +264,11 @@ func TestAuditHandOverOfAMemberIsNotAJoin(t *testing.T) {
 func memberKOG(f *auditFixture, member bool) *unstructured.Unstructured {
 	kog := ownedKOG(f.cr, testGroup)
 	kog.SetUID("uid-kog-ada") // the object as the API server holds it
-	_ = unstructured.SetNestedMap(kog.Object, map[string]any{"member": member, "userId": "0b7c1d2e-0000-4000-8000-000000000001"}, "status")
+	status := map[string]any{"member": member, "userId": "0b7c1d2e-0000-4000-8000-000000000001"}
+	if !member {
+		status["reason"] = "user not found in realm r: alice"
+	}
+	_ = unstructured.SetNestedMap(kog.Object, status, "status")
 	return kog
 }
 

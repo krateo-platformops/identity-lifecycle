@@ -171,6 +171,9 @@ spec:
             - name: IDENTITY_LIFECYCLE_INTAKE_HUBSPOT_V2_MAX_SKEW
               value: {{ $in.hubspotWebhook.v2MaxSkew | quote }}
             {{- end }}
+            {{- with include "identity-lifecycle.usernamesEnv" $ | trim }}
+            {{- . | nindent 12 }}
+            {{- end }}
             {{- if include "identity-lifecycle.consentActive" $ }}
             - name: IDENTITY_LIFECYCLE_INTAKE_CONSENT_FILE
               value: /etc/identity-lifecycle/consent/catalog.json

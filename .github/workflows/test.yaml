@@ -165,6 +165,8 @@ jobs:
         run: hack/end-of-access-chart-check.sh
       - name: access requests are off by default, the intake may only create, Secrets are get-only
         run: hack/access-request-chart-check.sh
+      - name: the count of refused names reads only, prints no name and no count when something cannot be read
+        run: hack/count-refused-names-selftest.sh
       - name: the authn mapping CRD gate, both arms (helm-unittest, the lookup injected)
         # helm template disables lookup, so only an injected lookup reaches the arm that matters.
         # REQUIRED: the step fails rather than skips without the plugin.

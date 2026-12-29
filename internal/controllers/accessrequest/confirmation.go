@@ -387,7 +387,7 @@ func (r *ConfirmationReconciler) mismatch(ctx context.Context, sub *accessreques
 // identity provider, the requests not rejected, then authn. An error means
 // the check could not be made.
 func (r *ConfirmationReconciler) available(ctx context.Context, sub *accessrequestv1alpha1.AccessRequestSubmission, username string) (bool, error) {
-	if naming.CheckUsername(username) != nil {
+	if r.opts.RefusedNames.CheckUsername(username) != nil {
 		return false, nil
 	}
 	gw, err := r.gateway()

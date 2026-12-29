@@ -22,6 +22,7 @@ import (
 
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/httpx"
+	"github.com/krateo-platformops/plumbing/kubeutil/errortext"
 )
 
 // DefaultAPIBaseURL is the CRM API host (one for every data centre). The Forms API host has no
@@ -282,7 +283,7 @@ func (c *Client) SubmissionBody(s Submission, now time.Time) ([]byte, error) {
 //	POST {forms}/submissions/v3/integration/submit/{portalId}/{formGuid}   -> 200
 func (c *Client) SubmitForm(ctx context.Context, s Submission) (Write, error) {
 	if c.cfg.PortalID == "" || c.cfg.FormGUID == "" {
-		return Write{}, errors.New("hubspot: no portal id or form guid configured")
+		return Write{}, errortext.New("hubspot: no portal id or form guid configured")
 	}
 	body, err := c.SubmissionBody(s, time.Now())
 	if err != nil {
@@ -299,7 +300,7 @@ func (c *Client) SubmitForm(ctx context.Context, s Submission) (Write, error) {
 //	PATCH {api}/crm/v3/objects/contacts/{email}?idProperty=email
 func (c *Client) UpdateContact(ctx context.Context, token string, ref ContactRef, props map[string]string) (Write, error) {
 	if token == "" {
-		return Write{}, errors.New("hubspot: no private-app token")
+		return Write{}, errortext.New("hubspot: no private-app token")
 	}
 	var uri string
 	switch {
@@ -308,7 +309,7 @@ func (c *Client) UpdateContact(ctx context.Context, token string, ref ContactRef
 	case ref.Email != "":
 		uri = fmt.Sprintf("%s/crm/v3/objects/contacts/%s?idProperty=email", c.cfg.APIBaseURL, url.PathEscape(ref.Email))
 	default:
-		return Write{}, errors.New("hubspot: no contact id or email")
+		return Write{}, errortext.New("hubspot: no contact id or email")
 	}
 	body, err := json.Marshal(map[string]any{"properties": props})
 	if err != nil {
@@ -362,7 +363,7 @@ func (c *Client) ReadContact(ctx context.Context, token string, ref ContactRef, 
 
 func (c *Client) readContact(ctx context.Context, token string, ref ContactRef, extra []string) (*Contact, Write, error) {
 	if token == "" {
-		return nil, Write{}, errors.New("hubspot: no private-app token")
+		return nil, Write{}, errortext.New("hubspot: no private-app token")
 	}
 	var uri string
 	names := "createdate"
@@ -375,7 +376,7 @@ func (c *Client) readContact(ctx context.Context, token string, ref ContactRef, 
 	case ref.Email != "":
 		uri = fmt.Sprintf("%s/crm/v3/objects/contacts/%s?idProperty=email&properties=%s", c.cfg.APIBaseURL, url.PathEscape(ref.Email), names)
 	default:
-		return nil, Write{}, errors.New("hubspot: no contact id or email")
+		return nil, Write{}, errortext.New("hubspot: no contact id or email")
 	}
 	w, body, err := c.get(ctx, uri, token, "find contact", http.StatusOK, http.StatusNotFound)
 	if err != nil {
@@ -401,7 +402,7 @@ func (c *Client) readContact(ctx context.Context, token string, ref ContactRef, 
 		Properties map[string]any `json:"properties"`
 	}
 	if err := json.Unmarshal(body, &out); err != nil || out.ID == "" {
-		return nil, w, errors.New("hubspot: find contact: unreadable answer")
+		return nil, w, errortext.New("hubspot: find contact: unreadable answer")
 	}
 	ct := &Contact{ID: out.ID, Archived: archived}
 	if s, ok := out.Properties["createdate"].(string); ok {
@@ -482,7 +483,7 @@ func unclear(format string, a ...any) error {
 // from the list, a status this code does not know) is an UnclearError: never "not subscribed" by default.
 func (c *Client) Subscribed(ctx context.Context, token, email string, subscriptionTypeID int64) (Subscription, Write, error) {
 	if token == "" {
-		return Subscription{}, Write{}, errors.New("hubspot: no private-app token")
+		return Subscription{}, Write{}, errortext.New("hubspot: no private-app token")
 	}
 	uri := fmt.Sprintf("%s%s%s?channel=EMAIL", c.cfg.APIBaseURL, StatusesPath, url.PathEscape(email))
 	w, body, err := c.get(ctx, uri, token, "read communication preferences", http.StatusOK)
@@ -555,7 +556,7 @@ func (c *Client) Subscribed(ctx context.Context, token, email string, subscripti
 //	POST {api}/communication-preferences/2026-09/statuses/{email}   -> 200
 func (c *Client) SetSubscription(ctx context.Context, token, email string, subscriptionTypeID int64, explanation string) (Write, error) {
 	if token == "" {
-		return Write{}, errors.New("hubspot: no private-app token")
+		return Write{}, errortext.New("hubspot: no private-app token")
 	}
 	body, err := json.Marshal(map[string]any{
 		"channel": "EMAIL", "subscriptionId": subscriptionTypeID, "statusState": "SUBSCRIBED",
@@ -573,10 +574,10 @@ func (c *Client) SetSubscription(ctx context.Context, token, email string, subsc
 //	DELETE {api}/crm/v3/objects/contacts/{id}   -> 204 (404: already gone)
 func (c *Client) ArchiveContact(ctx context.Context, token, id string) (Write, error) {
 	if token == "" {
-		return Write{}, errors.New("hubspot: no private-app token")
+		return Write{}, errortext.New("hubspot: no private-app token")
 	}
 	if id == "" {
-		return Write{}, errors.New("hubspot: no contact id")
+		return Write{}, errortext.New("hubspot: no contact id")
 	}
 	uri := fmt.Sprintf("%s/crm/v3/objects/contacts/%s", c.cfg.APIBaseURL, url.PathEscape(id))
 	w, err := c.send(ctx, http.MethodDelete, uri, token, nil, http.StatusNoContent, "archive contact")
@@ -596,23 +597,23 @@ const ErasePath = "/crm/v3/objects/contacts/gdpr-delete"
 // The body carries objectId only: never idProperty, so that no address can reach the endpoint.
 func (c *Client) EraseContact(ctx context.Context, token, id string) (Write, error) {
 	if token == "" {
-		return Write{}, errors.New("hubspot: no private-app token")
+		return Write{}, errortext.New("hubspot: no private-app token")
 	}
 	if id == "" {
-		return Write{}, errors.New("hubspot: no contact id")
+		return Write{}, errortext.New("hubspot: no contact id")
 	}
 	// A HubSpot object id is numeric. Anything else (an email address, above all) is refused before it
 	// can reach an endpoint that puts an unmatched address on a block list.
 	for _, r := range id {
 		if r < '0' || r > '9' {
-			return Write{}, errors.New("hubspot: erase contact: the contact id is not numeric")
+			return Write{}, errortext.New("hubspot: erase contact: the contact id is not numeric")
 		}
 	}
 	body, err := json.Marshal(struct {
 		ObjectID string `json:"objectId"`
 	}{id})
 	if err != nil {
-		return Write{}, errors.New("hubspot: erase contact: cannot build the request")
+		return Write{}, errortext.New("hubspot: erase contact: cannot build the request")
 	}
 	w, err := c.send(ctx, http.MethodPost, c.cfg.APIBaseURL+ErasePath, token, body, http.StatusNoContent, "erase contact")
 	if err != nil && w.Status == http.StatusNotFound {

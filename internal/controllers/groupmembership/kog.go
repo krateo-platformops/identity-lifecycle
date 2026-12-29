@@ -113,6 +113,17 @@ const (
 	reasonGroupPrefix    = "group not found"
 )
 
+// notInEffect: the KOG says there is no membership to end: status.member is false AND status.reason says that the person or the
+// group was not found, or that the account under the name is another one. A false with no reason, or with any other, is not an answer:
+// it can be the report from before the join.
+func (s kogStatus) notInEffect() bool {
+	if s.member == nil || *s.member {
+		return false
+	}
+	return strings.HasPrefix(s.reason, reasonUserPrefix) || strings.HasPrefix(s.reason, reasonMismatchPrefix) ||
+		strings.HasPrefix(s.reason, reasonGroupPrefix)
+}
+
 // expectedUserIDOf is spec.expectedUserId of the KOG object ("" when absent).
 func expectedUserIDOf(u *unstructured.Unstructured) string {
 	s, _, _ := unstructured.NestedString(u.Object, "spec", "expectedUserId")

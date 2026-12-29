@@ -127,6 +127,28 @@ tests:
           path: spec.template.spec.volumes[0].secret.secretName
           value: groups-idp
 
+  - it: refuses no disabled person unless the controller takes people out of their groups
+    documentIndex: 3
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_GROUPS_REFUSE_DISABLED
+          any: true
+
+  - it: refuses to add a disabled person with userLifecycle.providerGroups on
+    documentIndex: 3
+    set:
+      userLifecycle:
+        providerGroups:
+          enabled: true
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_GROUPS_REFUSE_DISABLED
+            value: "true"
+
   - it: the JWKS address can be set
     set:
       groups:

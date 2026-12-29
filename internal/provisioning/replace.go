@@ -175,8 +175,23 @@ func HeldByAnother(v authn.Verdict) bool {
 	return !v.Available && v.Reason == authn.ReasonNameClaimed && v.ClaimedBy == authn.ClaimedByAnother
 }
 
+// NameReserved is what stands against a name that the installation's lists refuse, as
+// NameRefusal says it of a reserved one.
+var NameReserved = nameHolders[authn.ReasonReserved]
+
 // AnotherHolds is that, as NameRefusal would say it.
 var AnotherHolds = nameHolders[authn.ReasonNameClaimed]
+
+// WhyNotFree is what to say of a claim that an answer without a claimant shows. Where names are not reserved, that answer does
+// not tell an account's claim from a reservation made for this object while they were, so the text claims neither. kind is what
+// the reservation was made for.
+func WhyNotFree(refusal string, reserving bool, kind string) string {
+	if reserving || refusal != AnotherHolds {
+		return refusal
+	}
+	return "the username isn't free: another account holds it, or it was reserved for this " + kind +
+		" while reserving names was switched on (in that case switch it on again)"
+}
 
 // NameRecheckWait is the pause before a name is asked about again, where the answer may still
 // show a reservation that was just released.

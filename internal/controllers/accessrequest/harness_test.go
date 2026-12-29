@@ -29,6 +29,7 @@ import (
 	"github.com/krateo-platformops/provider-runtime/pkg/reconciler"
 	"github.com/krateo-platformops/provider-runtime/pkg/resource"
 	prfake "github.com/krateo-platformops/provider-runtime/pkg/resource/fake"
+	prtest "github.com/krateo-platformops/provider-runtime/pkg/test"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -221,6 +222,9 @@ func (f *fakeHubSpot) Path(kind string) string {
 }
 
 type harness struct {
+	// onStatus, when set, sees every status write before it is made.
+	onStatus func(client.Object)
+
 	t  *testing.T
 	fk *idptest.Keycloak
 	hs *fakeHubSpot
@@ -436,7 +440,7 @@ func newHarness(t *testing.T, cr *accessrequestv1alpha1.AccessRequest, objs []cl
 	all := append([]client.Object{cr}, objs...)
 	h := &harness{t: t, fk: fk, hs: hs, audit: ah, key: client.ObjectKeyFromObject(cr), now: time.Now()}
 	h.authn = newFakeAuthn(t)
-	kube := fake.NewClientBuilder().
+	kube := prtest.TypedStatusWrites(fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithStatusSubresource(&accessrequestv1alpha1.AccessRequest{}, &groupmembershipv1alpha1.GroupMembership{}, &accessrequestv1alpha1.CRMSubscriber{}).
 		WithObjects(all...).
@@ -470,10 +474,13 @@ func newHarness(t *testing.T, cr *accessrequestv1alpha1.AccessRequest, objs []cl
 				if h.failStatus {
 					return errors.New("injected: status write failed")
 				}
+				if h.onStatus != nil {
+					h.onStatus(obj)
+				}
 				return c.SubResource(sub).Update(ctx, obj, opts...)
 			},
 		}).
-		Build()
+		Build())
 	h.kube = kube
 
 	h.hsTokenFile = write("hubspot-token", hubspotToken)

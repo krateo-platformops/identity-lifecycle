@@ -44,6 +44,7 @@ import (
 	"time"
 
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/httpx"
+	"github.com/krateo-platformops/plumbing/kubeutil/errortext"
 )
 
 // Modes.
@@ -417,7 +418,7 @@ func (c *Client) roots() (*x509.CertPool, error) {
 	}
 	pem, err := os.ReadFile(c.cfg.CAFile)
 	if err != nil || !pool.AppendCertsFromPEM(bytes.TrimSpace(pem)) {
-		return nil, errors.New("mail: CA bundle unusable")
+		return nil, errortext.New("mail: CA bundle unusable")
 	}
 	return pool, nil
 }
@@ -428,7 +429,7 @@ func (c *Client) secret() (string, error) {
 	// Only the line ending a file editor or `echo` leaves is removed: a password may begin or end with a space.
 	val := string(bytes.TrimRight(raw, "\r\n"))
 	if err != nil || len(bytes.TrimSpace(raw)) == 0 {
-		return "", errors.New("mail: no secret")
+		return "", errortext.New("mail: no secret")
 	}
 	return val, nil
 }
@@ -494,7 +495,7 @@ type xoauth2 struct{ user, token string }
 
 func (a xoauth2) Start(info *smtp.ServerInfo) (string, []byte, error) {
 	if !info.TLS {
-		return "", nil, errors.New("mail: XOAUTH2 needs TLS")
+		return "", nil, errortext.New("mail: XOAUTH2 needs TLS")
 	}
 	return "XOAUTH2", []byte("user=" + a.user + "\x01auth=Bearer " + a.token + "\x01\x01"), nil
 }
@@ -519,7 +520,7 @@ type basicAuth struct {
 
 func (a *basicAuth) Start(info *smtp.ServerInfo) (string, []byte, error) {
 	if !info.TLS {
-		return "", nil, errors.New("mail: basic auth needs TLS")
+		return "", nil, errortext.New("mail: basic auth needs TLS")
 	}
 	offered := map[string]bool{}
 	for _, m := range info.Auth {
@@ -532,7 +533,7 @@ func (a *basicAuth) Start(info *smtp.ServerInfo) (string, []byte, error) {
 		a.login = true
 		return "LOGIN", nil, nil
 	}
-	return "", nil, errors.New("mail: the server offers neither AUTH PLAIN nor LOGIN")
+	return "", nil, errortext.New("mail: the server offers neither AUTH PLAIN nor LOGIN")
 }
 
 func (a *basicAuth) Next(_ []byte, more bool) ([]byte, error) {
@@ -540,7 +541,7 @@ func (a *basicAuth) Next(_ []byte, more bool) ([]byte, error) {
 		return nil, nil
 	}
 	if !a.login {
-		return nil, errors.New("mail: unexpected server challenge")
+		return nil, errortext.New("mail: unexpected server challenge")
 	}
 	switch a.step {
 	case 0:
@@ -550,7 +551,7 @@ func (a *basicAuth) Next(_ []byte, more bool) ([]byte, error) {
 		a.step++
 		return []byte(a.password), nil
 	}
-	return nil, errors.New("mail: unexpected server challenge")
+	return nil, errortext.New("mail: unexpected server challenge")
 }
 
 // code is the SMTP reply code an error carries (0 when none).

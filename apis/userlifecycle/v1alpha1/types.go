@@ -221,11 +221,17 @@ const (
 	// UserLifecycle disabled is enabled again. True (reason Enabled) after a
 	// return to Active re-enabled it (or found it enabled); False with reason
 	// UserNotFound when the account is gone, so there was nothing to enable.
-	// Absent until a return to Active needed it.
+	// Absent until a return to Active needed it, or until a new UserLifecycle in state Active finds the account disabled (False,
+	// reason AccountDisabled), gone (False, UserNotFound) or cannot read it (Unknown, AccountNotRead).
 	TypeAccountEnabled commonv1.ConditionType = "AccountEnabled"
 
 	ReasonAccountEnabled  commonv1.ConditionReason = "Enabled"
 	ReasonAccountNotFound commonv1.ConditionReason = "UserNotFound"
+
+	// ReasonAccountDisabled: a UserLifecycle in state Active from its start, on an account that is disabled and stays so (False).
+	ReasonAccountDisabled commonv1.ConditionReason = "AccountDisabled"
+	// ReasonAccountNotRead: that account could not be read (Unknown); it is read again at the next pass.
+	ReasonAccountNotRead commonv1.ConditionReason = "AccountNotRead"
 
 	// ReasonNoDisableRecord: back to Active without status.accountDisabledAt, so the account is
 	// left as it is (False): the lifecycle was deactivated before the record existed, or the account
@@ -281,6 +287,9 @@ const (
 	//   - False, reason SharedBindings: only bindings are left that name others too; they are named in the message and listed in
 	//     status.left.
 	//   - False, reason MarkMissing: a namespace of the person could not be marked, so bindings made by policies would come back.
+	//   - False, reason NamespaceOwnerUnproven: a namespace's owner annotation carries spec.username, or its form on the platform,
+	//     which is not proven to be this person's there, and the namespace has no access mark. The controller does not mark it: an
+	//     administrator marks it, or corrects or removes its annotation.
 	//   - False, reason Limited: the search or the marking is switched off in the controller's settings; what was not done is said
 	//     in the message. It never becomes True.
 	//   - False, with a reason of NamesChecked (NameHeldByAnother, IdentityNotChecked, UserNotFound, OwnerUnknown, AccountChanged): it
@@ -294,12 +303,42 @@ const (
 	ReasonWorking        commonv1.ConditionReason = "Working"
 	ReasonSharedBindings commonv1.ConditionReason = "SharedBindings"
 	ReasonMarkMissing    commonv1.ConditionReason = "MarkMissing"
-	ReasonLimited        commonv1.ConditionReason = "Limited"
-	ReasonNameNotMapped  commonv1.ConditionReason = "NameNotMapped"
+	// ReasonNamespaceOwnerUnproven: see GrantsRemoved.
+	ReasonNamespaceOwnerUnproven commonv1.ConditionReason = "NamespaceOwnerUnproven"
+	ReasonLimited                commonv1.ConditionReason = "Limited"
+	ReasonNameNotMapped          commonv1.ConditionReason = "NameNotMapped"
 	// ReasonMembershipUndecided: a GroupMembership holds an observed account id that is not this person's and may be old
 	// (the account behind a name made again): it is not deleted until the provider reports again.
 	ReasonMembershipUndecided commonv1.ConditionReason = "MembershipUndecided"
+
+	// TypeProviderGroupsRemoved: whether the person is out of the groups they were a direct member of at the identity provider. Written
+	// only with the provider-groups step on, for a Deactivated person; removed when the user is Active again.
+	//   - True, reason NothingLeft: the account's groups were read in this pass, and the person is in none that is not kept by the settings.
+	//   - False, reason Working: groups were taken out in this pass or their removal is in progress; they are read again at the next pass.
+	//   - False, reason DeclaredElsewhere: an object (a KeycloakUserGroupMembership or a GroupMembership) still declares the membership,
+	//     so the person is not taken out (the object would put them back); the groups are named in the message.
+	//   - False, reason Refused: the identity provider refused to take the person out of a group; the groups are named in the message.
+	//   - False, reason AccountUnknown: the controller has not noted the id of the account, so nothing is read or taken out (never by name).
+	//   - False, reason Unsupported: no identity provider is named for the person, or it cannot list or change a person's groups.
+	//     This one does not keep the person from being Deprovisioned: the end of access says that no group was looked at.
+	// A group kept by the settings does not keep it from being True; the message names it.
+	TypeProviderGroupsRemoved commonv1.ConditionType = "ProviderGroupsRemoved"
+
+	ReasonDeclaredElsewhere commonv1.ConditionReason = "DeclaredElsewhere"
+	ReasonRefused           commonv1.ConditionReason = "Refused"
+	ReasonAccountUnknown    commonv1.ConditionReason = "AccountUnknown"
+	ReasonUnsupported       commonv1.ConditionReason = "Unsupported"
 )
+
+// ReasonIdentityProviderNotListed: the controller uses only the listed identity provider addresses
+// (identityProvider.allowedAddresses), and what spec.identityProvider asks for is not listed. Nothing is carried out for the object.
+// The reason of Ready (also on a GroupMembership and an AgentRegistrationCleanup) and, on a Deactivated UserLifecycle, of
+// GrantsRemoved and ProviderGroupsRemoved.
+const ReasonIdentityProviderNotListed commonv1.ConditionReason = "IdentityProviderAddressNotAllowed"
+
+// ReasonSecretNamespaceNotAllowed: Ready of a GroupMembership or an AgentRegistrationCleanup whose client Secret is in another
+// namespace than its own, while the controller uses only its own (identityProvider.ownNamespaceSecretOnly).
+const ReasonSecretNamespaceNotAllowed commonv1.ConditionReason = "SecretNamespaceNotAllowed"
 
 // Why a grant is listed in status.left.
 const (
@@ -332,8 +371,76 @@ type Left struct {
 	Reason string `json:"reason"`
 }
 
+// The states of status.removedGroups and the reasons beside them.
+const (
+	RemovedGroupsKept    = "Kept"
+	RemovedGroupsNotKept = "NotKept"
+	RemovedGroupsExpired = "Expired"
+
+	RemovedGroupsReadFailed         = "ReadFailed"
+	RemovedGroupsStoreFailed        = "StoreFailed"
+	RemovedGroupsAlreadyDeactivated = "AlreadyDeactivated"
+)
+
+// RemovedGroupsStatus lists the groups a deactivated person was taken out of, or may be.
+type RemovedGroupsStatus struct {
+	// State is Kept (there is a list; with no items there is nothing to give back), NotKept (deactivated without a list; items of
+	// an earlier deactivation may be present) or Expired (the time the entries are kept is over).
+	// +kubebuilder:validation:Enum=Kept;NotKept;Expired
+	State string `json:"state"`
+	// Reason says why there is no list: ReadFailed, StoreFailed or AlreadyDeactivated.
+	// +kubebuilder:validation:Enum=ReadFailed;StoreFailed;AlreadyDeactivated
+	// +optional
+	Reason string `json:"reason,omitempty"`
+	// AccountID is the account the groups were noted for.
+	// +kubebuilder:validation:MaxLength=255
+	// +optional
+	AccountID string `json:"accountID,omitempty"`
+	// DeactivatedAt is the time the account was disabled, for the deactivation the list was last decided for.
+	// +optional
+	DeactivatedAt *metav1.Time `json:"deactivatedAt,omitempty"`
+	// Omitted counts the groups that did not fit.
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	Omitted int `json:"omitted,omitempty"`
+	// Items are the groups.
+	// +kubebuilder:validation:MaxItems=100
+	// +listType=atomic
+	// +optional
+	Items []RemovedGroup `json:"items,omitempty"`
+}
+
+// RemovedGroup is one group of status.removedGroups.
+type RemovedGroup struct {
+	// ID is the identity provider's id of the group.
+	// +kubebuilder:validation:MaxLength=255
+	ID string `json:"id"`
+	// Path is the full path of the group when it was noted.
+	// +kubebuilder:validation:MaxLength=1024
+	Path string `json:"path"`
+	// DeclaredBy is the object that declared the membership when it was noted ("Kind namespace/name").
+	// +kubebuilder:validation:MaxLength=300
+	// +optional
+	DeclaredBy string `json:"declaredBy,omitempty"`
+	// NotedAt is when the group was noted; the entry is kept for userLifecycle.providerGroups.removedKept from then.
+	NotedAt metav1.Time `json:"notedAt"`
+	// RemovedAt is when the controller first saw that the person is not in the group. Absent: they have not left it.
+	// +optional
+	RemovedAt *metav1.Time `json:"removedAt,omitempty"`
+}
+
 // A UserLifecycleStatus represents the observed lifecycle state of a user.
 type UserLifecycleStatus struct {
+	// RemovedGroups is what the controller noted of the groups of the identity provider the person was a direct member of when they
+	// were deactivated, before they were taken out (userLifecycle.providerGroups). Absent: nothing is known.
+	// +optional
+	RemovedGroups *RemovedGroupsStatus `json:"removedGroups,omitempty"`
+	// GroupRemovalBegun is false from the start of a deactivation until the list of status.removedGroups is decided, and true from
+	// then on: it is stored before the first removal of a membership, and no list is made after it. Absent with the person Active
+	// (or false, while the address is not listed) or with userLifecycle.providerGroups off.
+	// +optional
+	GroupRemovalBegun *bool `json:"groupRemovalBegun,omitempty"`
+
 	commonv1.ConditionedStatus `json:",inline"`
 
 	// Phase: observed lifecycle phase (Active, Deprovisioning, Deprovisioned).
@@ -368,6 +475,12 @@ type UserLifecycleStatus struct {
 	// on deactivation; the user is not Deprovisioned while any is left.
 	// +optional
 	RemainingClientGrants *int `json:"remainingClientGrants,omitempty"`
+
+	// RemainingProviderGroups: groups of the identity provider the person is still a direct member of and that are still to be
+	// left: still declared by an object, refused by the provider, or not tried yet. Those kept by the settings and those whose
+	// removal is in progress are not counted. Written only with the provider-groups step on, when the groups could be read.
+	// +optional
+	RemainingProviderGroups *int `json:"remainingProviderGroups,omitempty"`
 
 	// PlatformUsernames: the usernames this person has on the platform, as authn confirmed them. Read it only together with
 	// platformUsernamesDeterminedAt: without that time the names are not known, which is not the same as none.

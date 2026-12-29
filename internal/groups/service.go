@@ -32,6 +32,9 @@ type Settings struct {
 	CountTimeout time.Duration
 	// RateLogWindow is how often the refused requests of one person are summed in one log line; 0 is a minute.
 	RateLogWindow time.Duration
+	// RefuseDisabled: a disabled person is not added to a group, and a list of people says which are disabled. On with the
+	// controller's provider-groups step (userLifecycle.providerGroups), which would take such a person out again.
+	RefuseDisabled bool
 }
 
 // Service is the groups service.
@@ -50,6 +53,8 @@ type Service struct {
 	once   sync.Once
 	reads  *limiter
 	writes *limiter
+	// readRefusals bounds the records of refused reads: a token that is refused can be sent again and again.
+	readRefusals *limiter
 
 	rateMu     sync.Mutex
 	refusedN   int
@@ -72,6 +77,7 @@ func (s *Service) init() {
 		}
 		s.reads = newLimiter(s.Settings.ReadsPerMinute, s.Now)
 		s.writes = newLimiter(s.Settings.ChangesPerMinute, s.Now)
+		s.readRefusals = newWindowLimiter(refusedReadRecords, time.Hour, s.Now)
 	})
 }
 
@@ -93,6 +99,10 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("DELETE "+p+"/{id}/people/{personId}", s.mutate(ActionLeave, s.removePerson))
 	return mux
 }
+
+// refusedReadRecords is how many records of refused reads one person and group get in an hour (per replica), as the audit library asks
+// of the writer of group.read. Refusals beyond it are logged without a name.
+const refusedReadRecords = 10
 
 // RightListPeople: reading the people of a group.
 var RightListPeople = Right{verbList, subresPeople}
@@ -152,9 +162,10 @@ func (s *Service) refusal(w http.ResponseWriter, r *http.Request, id Identity, a
 		return
 	}
 	// One record, a result with outcome denied and a reason. Only when there is a reason: an input error before
-	// anything was sent (a bad name, an unknown group) leaves no record. Only for a change: the audit library has no
-	// read action for this service, so a refused READ leaves no record (the counted log line of a 429 is all there is).
-	if reason := reasonOf(ref); s.Recorder != nil && id.Username != "" && reason != "" && action != "" {
+	// anything was sent (a bad name, an unknown group) leaves no record. A refused read is recorded as group.read, up to
+	// refusedReadRecords per person and group in an hour; a read that is answered leaves no record.
+	// The audit library has no denial reason for a disabled person: that refusal is recorded without one rather than with a wrong one.
+	if reason := reasonOf(ref); s.Recorder != nil && id.Username != "" && (reason != "" || ref.Code == CodePersonDisabled) && s.toRecord(action, id.Username, group) {
 		e := Entry{Actor: id, Action: action, Group: group, Person: ref.person, PersonID: ref.personID, Phase: PhaseRefused,
 			Code: ref.Code, Reason: reason, Status: ref.HTTP(), Method: r.Method, Path: r.URL.Path, RequestID: audit.NewRequestID()}
 		if err := s.Recorder.Record(traced(r), e); err != nil {
@@ -163,6 +174,18 @@ func (s *Service) refusal(w http.ResponseWriter, r *http.Request, id Identity, a
 	}
 	s.Log.Info("groups: refused", "code", ref.Code, "method", r.Method)
 	ref.write(w)
+}
+
+// toRecord: every refused change is recorded; refused reads are bounded per person and group.
+func (s *Service) toRecord(action, user, group string) bool {
+	if action != ActionRead {
+		return true
+	}
+	ok, _ := s.readRefusals.allow(user + "\x00" + group)
+	if !ok {
+		s.Log.Warn("groups: a refused read is not recorded: the hour's records for this person and group are used up")
+	}
+	return ok
 }
 
 // call is what a handler knows about the request.
@@ -180,26 +203,26 @@ func (s *Service) read(right Right, h func(w http.ResponseWriter, c *call) *Refu
 		s.init()
 		id, ref := s.authenticate(r, false)
 		if ref != nil {
-			s.refusal(w, r, id, "", "", ref)
+			s.refusal(w, r, id, ActionRead, "", ref)
 			return
 		}
 		if ok, retry := s.reads.allow(id.Username); !ok {
 			x := refuse(CodeTooMany, "slow down")
 			x.RetryAfter = retry
-			s.refusal(w, r, id, "", "", x)
+			s.refusal(w, r, id, ActionRead, "", x)
 			return
 		}
 		allowed, err := s.Auth.Allowed(r.Context(), id, right)
 		if err != nil {
-			s.refusal(w, r, id, "", "", s.unavailable(err, "your rights"))
+			s.refusal(w, r, id, ActionRead, "", s.unavailable(err, "your rights"))
 			return
 		}
 		if !allowed {
-			s.refusal(w, r, id, "", "", refuse(CodeNotAdministrator, "you may not read groups"))
+			s.refusal(w, r, id, ActionRead, "", refuse(CodeNotAdministrator, "you may not read groups"))
 			return
 		}
 		if ref := h(w, &call{ctx: traced(r), r: r, id: id}); ref != nil {
-			s.refusal(w, r, id, "", ref.Name, ref)
+			s.refusal(w, r, id, ActionRead, ref.Name, ref)
 		}
 	}
 }
@@ -225,7 +248,9 @@ type plan struct {
 	personID string // the provider's id of that person
 	// affected: the people who lose the group with a delete (for the audit records).
 	affected []Person
-	exec     func(ctx context.Context) (status int, body any, err error)
+	// unchanged: there is nothing to change, so nothing is recorded; exec only answers.
+	unchanged bool
+	exec      func(ctx context.Context) (status int, body any, err error)
 }
 
 // mutate wraps a change: token, origin, rate limit, rights, second factor; then the handler's own checks
@@ -274,6 +299,15 @@ func (s *Service) mutate(action string, h func(c *call) (*plan, *Refusal)) http.
 		p, ref := h(c)
 		if ref != nil {
 			s.refusal(w, r, id, action, ref.Name, ref)
+			return
+		}
+		if p.unchanged {
+			status, body, err := p.exec(c.ctx)
+			if err != nil {
+				s.execRefusal(err, p.group).write(w)
+				return
+			}
+			writeJSON(w, status, body)
 			return
 		}
 		// The intents: one for the change and, for the deletion of a group with people, one membership.leave per person,

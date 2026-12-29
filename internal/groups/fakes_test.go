@@ -186,6 +186,15 @@ func (f *fakeProvider) People(_ context.Context, id, after string, limit int) ([
 	return out, next, nil
 }
 
+func (f *fakeProvider) MemberOf(_ context.Context, personID, groupID string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.err("MemberOf"); err != nil {
+		return false, err
+	}
+	return f.members[groupID][personID], nil
+}
+
 func (f *fakeProvider) FindPerson(_ context.Context, username string) (Person, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

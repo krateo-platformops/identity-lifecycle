@@ -73,6 +73,11 @@ func (r *Reconciler) begin(ctx context.Context, inv *v1alpha1.AccountInvitation,
 		}
 		return r.notKnown(ctx, inv, err, provisioning.NotKnownMessage)
 	}
+	// A list of refused names that has the name: no new account is made for it, so this one
+	// is not touched.
+	if r.opts.RefusedNames.Names(inv.Spec.Username) {
+		return r.notReplaced(ctx, inv, value, provisioningv1alpha1.CauseNameUnavailable, provisioning.NameUnavailableMessage(provisioning.NameReserved, "then "+provisioning.AskAgain))
+	}
 	// Where the name is reserved for the account, authn shows only that, so it is asked after
 	// the release.
 	if !r.opts.NamesReserved {
@@ -81,6 +86,7 @@ func (r *Reconciler) begin(ctx context.Context, inv *v1alpha1.AccountInvitation,
 			return r.notKnown(ctx, inv, err, provisioning.NameNotKnownMessage)
 		}
 		if why != "" {
+			why = provisioning.WhyNotFree(why, r.opts.NamesReserved, "invitation")
 			return r.notReplaced(ctx, inv, value, provisioningv1alpha1.CauseNameUnavailable, provisioning.NameUnavailableMessage(why, "then "+provisioning.AskAgain))
 		}
 	}
@@ -229,6 +235,12 @@ func (r *Reconciler) replace(ctx context.Context, inv *v1alpha1.AccountInvitatio
 		return r.notReplaced(ctx, inv, "", cause, msg)
 	}
 
+	// The lists may have been set since the replacement was recorded. Nothing is changed yet
+	// while its account is enabled and no disable is stored; after that the person's name is
+	// held and the replacement is finished.
+	if inv.Status.Replacement.DisabledAt == nil && a.Enabled && r.opts.RefusedNames.Names(inv.Spec.Username) {
+		return r.notReplaced(ctx, inv, "", provisioningv1alpha1.CauseNameUnavailable, provisioning.NameUnavailableMessage(provisioning.NameReserved, "then "+provisioning.AskAgain))
+	}
 	if inv.Status.Replacement.DisabledAt == nil || a.Enabled {
 		if err := r.closeAccount(ctx, inv, own.Username); err != nil {
 			return reconcile.Result{}, fmt.Errorf("the account could not be disabled: %w", err)
@@ -307,7 +319,7 @@ func (r *Reconciler) replace(ctx context.Context, inv *v1alpha1.AccountInvitatio
 		return again(r.opts.PollInterval)
 	}
 	if why != "" {
-		return r.nameUnavailable(ctx, inv, why)
+		return r.nameUnavailable(ctx, inv, provisioning.WhyNotFree(why, r.opts.NamesReserved, "invitation"))
 	}
 	if err := r.remove(ctx, inv, id); err != nil {
 		return reconcile.Result{}, fmt.Errorf("the account could not be deleted: %w", err)

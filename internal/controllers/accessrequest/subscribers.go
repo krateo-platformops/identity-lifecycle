@@ -367,7 +367,7 @@ func (w *subscriberWatch) remove(ctx context.Context, o *accessrequestv1alpha1.C
 			w.notDone(ctx, o, now, false)
 			return
 		}
-		at := metav1.Time{Time: now}
+		at := metav1.Time{Time: w.r.c.now()} // when it was accepted
 		if err := w.announced(ctx, o, reqID, at); err != nil {
 			w.r.log.Info("The audit intent of a newsletter subscriber's removal was confirmed but cannot be persisted; tried again next tick", "error", err.Error())
 			return

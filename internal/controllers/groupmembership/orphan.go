@@ -2,7 +2,6 @@ package groupmembership
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sort"
 
@@ -10,6 +9,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	groupmembershipv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/groupmembership/v1alpha1"
+	"github.com/krateo-platformops/identity-lifecycle/internal/actionable"
+	"github.com/krateo-platformops/plumbing/kubeutil/errortext"
 )
 
 // Two GroupMemberships can declare one membership (a person once by username and once by account id, or the
@@ -40,21 +41,22 @@ const (
 
 // errCannotTell: whether another GroupMembership holds the membership could not be decided. Nothing is
 // removed and nothing is released; the pass is retried.
-var errCannotTell = errors.New("cannot tell whether another GroupMembership declares the same membership")
+var errCannotTell error = errortext.New("cannot tell whether another GroupMembership declares the same membership")
 
 // coveredBy returns the GroupMembership, other than cr, that is not being deleted and declares the same membership
 // as cr: same realm, same group path, same person (status.userId, whatever each one was written with), and is a
-// Member. nil when there is none. An error when it cannot be told: only when another object COULD declare the same
+// Member. nil when there is none: a declaration that is not a Member yet does not keep the membership, it brings
+// the person back itself. An error when it cannot be told: only when another object COULD declare the same
 // membership (a Member of this realm that is not being deleted) and its person or group cannot be compared with
 // this one's, because this one has not got them yet. With no such other object the answer is "none", as it
 // always was, whatever the provider reported.
 func (e *external) coveredBy(ctx context.Context, cr *groupmembershipv1alpha1.GroupMembership, kog *unstructured.Unstructured) (*groupmembershipv1alpha1.GroupMembership, error) {
 	if e.nsReader == nil {
-		return nil, fmt.Errorf("%w: no uncached reader", errCannotTell)
+		return nil, errortext.With(errCannotTell, "no uncached reader")
 	}
 	list := &groupmembershipv1alpha1.GroupMembershipList{}
 	if err := e.nsReader.List(ctx, list); err != nil {
-		return nil, fmt.Errorf("%w: cannot list the GroupMemberships: %v", errCannotTell, err)
+		return nil, errortext.With(errCannotTell, "cannot list the GroupMemberships")
 	}
 	self := person{declared: firstOf(cr.Spec.AccountID, cr.Spec.ExpectedUserID), observed: firstOf(cr.Status.UserID, readStatus(kog).userID), account: cr.Spec.AccountID}
 	path := cr.Status.GroupPath
@@ -98,7 +100,10 @@ func (e *external) coveredBy(ctx context.Context, cr *groupmembershipv1alpha1.Gr
 	}
 	if len(cover) == 0 {
 		if maybe != nil {
-			return nil, fmt.Errorf("%w: the id of the person or the path of the group is not known on both sides yet, and GroupMembership %s/%s, a Member of this realm that is not being deleted, is not told apart from this one", errCannotTell, maybe.Namespace, maybe.Name)
+			e.log.Info("Another GroupMembership is not told apart from this one", "namespace", maybe.Namespace, "name", maybe.Name)
+			return nil, actionable.With(
+				errortext.With(errCannotTell, "the id of the person or the path of the group is not known on both sides yet, and another GroupMembership, a Member of this realm that is not being deleted, is not told apart from this one"),
+				fmt.Sprintf("%s: the id of the person or the path of the group is not known on both sides yet, and GroupMembership %s/%s, a Member of this realm that is not being deleted, is not told apart from this one", errCannotTell.Error(), maybe.Namespace, maybe.Name))
 		}
 		return nil, nil
 	}
@@ -131,7 +136,9 @@ func (e *external) setOrphan(ctx context.Context, kog *unstructured.Unstructured
 	kog.SetAnnotations(a)
 	if err := e.kube.Patch(ctx, kog, client.MergeFrom(before)); err != nil {
 		before.DeepCopyInto(kog)
-		return fmt.Errorf("cannot set the %s annotation of the %s %s/%s: %w", orphanAnnotation, e.opts.KOGKind, kog.GetNamespace(), kog.GetName(), err)
+		return actionable.With(errortext.With(err, "cannot set the annotation of the membership object"),
+			fmt.Sprintf("cannot set the %s annotation of the %s %s/%s: %s", orphanAnnotation, e.opts.KOGKind, kog.GetNamespace(), kog.GetName(),
+				errortext.PublicText(err, errortext.Object{}, "")))
 	}
 	return nil
 }

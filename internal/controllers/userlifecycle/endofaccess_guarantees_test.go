@@ -364,6 +364,8 @@ func TestEndGuarantee_4b_QuietPassesWithASharedBindingWriteTheSameStatus(t *test
 	ul := fullEnd()
 	ul.SharedBindings = option.SharedReport
 	x := guarNamesFx(t, ul)
+	// authn confirms the name, so the namespace that carries it is marked and the shared binding is what remains.
+	x.e.names.(*fakeNames).answers[at.Affected] = claimedBy(authn.ClaimedByYou)
 	shared := userBinding("shared", at.Affected)
 	shared.Subjects = append(shared.Subjects, rbacv1.Subject{APIGroup: rbacv1.GroupName, Kind: rbacv1.UserKind, Name: "a-colleague"})
 	x.bind(t, shared, "owned")

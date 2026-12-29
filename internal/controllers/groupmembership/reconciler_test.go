@@ -6,6 +6,7 @@ import (
 	"time"
 
 	groupmembershipv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/groupmembership/v1alpha1"
+	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/finalizer"
 	plumbingevent "github.com/krateo-platformops/plumbing/kubeutil/event"
 	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
 	"github.com/krateo-platformops/provider-runtime/pkg/logging"
@@ -13,12 +14,14 @@ import (
 	"github.com/krateo-platformops/provider-runtime/pkg/reconciler"
 	"github.com/krateo-platformops/provider-runtime/pkg/resource"
 	prfake "github.com/krateo-platformops/provider-runtime/pkg/resource/fake"
+	prtest "github.com/krateo-platformops/provider-runtime/pkg/test"
 	corev1 "k8s.io/api/core/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
@@ -36,6 +39,8 @@ type harness struct {
 	r    *reconciler.Reconciler
 	key  client.ObjectKey
 	cr   *groupmembershipv1alpha1.GroupMembership
+
+	kogDeletes *int // how many times the external object was asked to be deleted
 }
 
 func newHarness(t *testing.T, mutate func(*groupmembershipv1alpha1.GroupMembership)) *harness {
@@ -45,11 +50,21 @@ func newHarness(t *testing.T, mutate func(*groupmembershipv1alpha1.GroupMembersh
 		mutate(cr)
 	}
 	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "keycloak-client", Namespace: "krateo-system"}}
-	kube := fake.NewClientBuilder().
+	kogDeletes := new(int)
+	kogKind := newKOG(testOpts()).GetKind()
+	kube := prtest.TypedStatusWrites(fake.NewClientBuilder().
 		WithScheme(testScheme(t)).
 		WithStatusSubresource(&groupmembershipv1alpha1.GroupMembership{}).
 		WithObjects(secret, cr).
-		Build()
+		WithInterceptorFuncs(interceptor.Funcs{
+			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if u, ok := obj.(*unstructured.Unstructured); ok && u.GetKind() == kogKind {
+					*kogDeletes++
+				}
+				return c.Delete(ctx, obj, opts...)
+			},
+		}).
+		Build())
 
 	r := reconciler.NewReconciler(&prfake.Manager{Client: kube, Scheme: testScheme(t)},
 		resource.ManagedKind(groupmembershipv1alpha1.GroupMembershipGroupVersionKind),
@@ -57,10 +72,11 @@ func newHarness(t *testing.T, mutate func(*groupmembershipv1alpha1.GroupMembersh
 			kube: kube, nsReader: kube, opts: testOpts(),
 			log: logging.NewNopLogger(), rec: plumbingevent.NewNopRecorder(),
 		}),
+		finalizer.Option(kube),
 		reconciler.WithPollInterval(pollInterval),
 		reconciler.WithLogger(logging.NewNopLogger()),
 	)
-	return &harness{t: t, kube: kube, r: r, key: client.ObjectKeyFromObject(cr), cr: cr}
+	return &harness{t: t, kube: kube, r: r, key: client.ObjectKeyFromObject(cr), cr: cr, kogDeletes: kogDeletes}
 }
 
 func (h *harness) reconcile() reconcile.Result {
@@ -256,5 +272,53 @@ func TestReconcileUpgradeKeepsAMemberMember(t *testing.T) {
 	}
 	if _, err := h.kog(); err != nil {
 		t.Fatalf("the object must be created by the upgrade: %v", err)
+	}
+}
+
+// The reconciler keeps the earlier finalizer name (the way back to the previous release stays open): a new object gets only that name.
+func TestAReconcilerWithTheOptionAddsOnlyTheEarlierFinalizerName(t *testing.T) {
+	h := newHarness(t, nil)
+	h.reconcile()
+	got := h.get().GetFinalizers()
+	if len(got) != 1 || got[0] != reconciler.FinalizerName {
+		t.Fatalf("finalizers %v, want only %q", got, reconciler.FinalizerName)
+	}
+}
+
+// The way back: an object that carries BOTH finalizer names (one a newer release swapped in, one the option keeps) is deleted through
+// the real reconciler: the external object is deleted, and the GroupMembership is freed, not left in deletion for good.
+func TestReconcileDeleteFreesAnObjectWithBothFinalizerNames(t *testing.T) {
+	h := newHarness(t, nil)
+	h.reconcile()
+	h.kogReports(map[string]any{"member": true, "userId": "u1", "groupId": "g1", "reason": ""})
+	h.reconcile()
+	h.ageCreateHandshake()
+
+	cr := h.get()
+	cr.SetFinalizers([]string{reconciler.FinalizerName, reconciler.QualifiedFinalizerName})
+	if err := h.kube.Update(context.Background(), cr); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.kog(); err != nil {
+		t.Fatalf("precondition: the external object exists: %v", err)
+	}
+
+	if err := h.kube.Delete(context.Background(), h.get()); err != nil {
+		t.Fatal(err)
+	}
+	if h.get().GetDeletionTimestamp().IsZero() {
+		t.Fatal("precondition: the object is in deletion")
+	}
+	for i := 0; i < 3; i++ {
+		h.reconcile()
+	}
+	if _, err := h.kog(); !kerrors.IsNotFound(err) {
+		t.Fatalf("the external object must be deleted: %v", err)
+	}
+	if *h.kogDeletes != 1 {
+		t.Fatalf("the external object was asked to be deleted %d times, want once", *h.kogDeletes)
+	}
+	if err := h.kube.Get(context.Background(), h.key, &groupmembershipv1alpha1.GroupMembership{}); !kerrors.IsNotFound(err) {
+		t.Fatalf("want the GroupMembership gone with both finalizer names on it, got %v", err)
 	}
 }

@@ -6,14 +6,15 @@ package idp
 
 import (
 	"context"
-	"errors"
+
+	"github.com/krateo-platformops/plumbing/kubeutil/errortext"
 )
 
 // ErrUserNotFound: the identity provider has no account of that username.
-var ErrUserNotFound = errors.New("the identity provider has no such user")
+var ErrUserNotFound error = errortext.New("the identity provider has no such user")
 
 // ErrNoAccounts: this gateway knows no accounts (no identity-provider hook).
-var ErrNoAccounts = errors.New("no identity provider is configured")
+var ErrNoAccounts error = errortext.New("no identity provider is configured")
 
 // An Account is the identity behind a username at the identity provider.
 type Account struct {

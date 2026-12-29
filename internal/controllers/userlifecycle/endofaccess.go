@@ -12,6 +12,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/krateo-platformops/identity-lifecycle/internal/actionable"
+	"github.com/krateo-platformops/plumbing/kubeutil/errortext"
 	plumbingevent "github.com/krateo-platformops/plumbing/kubeutil/event"
 	"github.com/krateo-platformops/plumbing/usernames"
 	commonv1 "github.com/krateo-platformops/provider-runtime/apis/common/v1"
@@ -35,6 +37,7 @@ import (
 const (
 	reasonAccessMarked      plumbingevent.Reason = "AccessMarked"
 	reasonOwnerNoAnnotation plumbingevent.Reason = "NamespaceOwnerUnknown"
+	reasonOwnerUnproven     plumbingevent.Reason = "NamespaceOwnerUnproven"
 	reasonAccessUnmarked    plumbingevent.Reason = "AccessUnmarked"
 	reasonGrantsCameBack    plumbingevent.Reason = "GrantsCameBack"
 
@@ -172,6 +175,17 @@ func (c *passCounter) sameFailure(uid types.UID, key, kind string) bool {
 	}
 	c.failed[uid][key] = kind
 	return false
+}
+
+// failedKind is the kind of the failure recorded last for the key.
+func (c *passCounter) failedKind(uid types.UID, key string) (string, bool) {
+	if c == nil {
+		return "", false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	kind, ok := c.failed[uid][key]
+	return kind, ok
 }
 
 // clearFailure: the write worked, or the object is gone: the next failure for the key is recorded again.
@@ -408,7 +422,7 @@ func (e *external) ownerNamespaces(ctx context.Context, names []string) (owned [
 	m := e.ul.AccessMark
 	list := &corev1.NamespaceList{}
 	if err := e.apiReader.List(ctx, list, client.MatchingLabels(m.NamespaceSelector)); err != nil {
-		return nil, nil, fmt.Errorf("cannot list the namespaces of people: %w", err)
+		return nil, nil, errortext.With(err, "cannot list the namespaces of people")
 	}
 	sort.Slice(list.Items, func(i, j int) bool { return list.Items[i].Name < list.Items[j].Name })
 	for _, ns := range list.Items {
@@ -435,6 +449,38 @@ func (n personNames) markNames() []string {
 	}
 	// A name that could not be noted is not marked: its mark could not be found again.
 	return slices.DeleteFunc(slices.Clone(names), func(x string) bool { return slices.Contains(n.over, x) })
+}
+
+// unprovenNames are spec.username and its form on the platform, where no mark is set by them. A namespace that carries one of them is
+// named, not marked, when nobodyHolds the name.
+func (n personNames) unprovenNames(username string) []string {
+	if !n.ok {
+		return nil // what keeps the names from being certain is said by itself
+	}
+	mark := n.markNames()
+	return slices.DeleteFunc(unionOfNames([]string{username, usernames.Normalize(username)}), func(x string) bool {
+		return x == "" || slices.Contains(mark, x) || slices.Contains(n.over, x)
+	})
+}
+
+// nobodyHolds: nobody holds the name on the platform, so a namespace that carries it may be named. A name of a local user, a reserved one,
+// another identity's, or one of which it cannot be told, is not this person's to speak of. The answer of the pass that determined the names
+// is used. A settled pass has none: authn is asked, only for a name that a namespace carries, and the answer is used again as every answer
+// of authn is (askAuthn), so a person who is long gone costs no question at each pass. Where authn is not asked at all, there is no such
+// answer to go by.
+func (e *external) nobodyHolds(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, n personNames, name string) (bool, error) {
+	if n.notAsked || e.names == nil {
+		return true, nil
+	}
+	who, answered := n.holders[name]
+	if !answered {
+		v, err := e.askAuthn(withoutLimit(ctx), cr, name, nil)
+		if err != nil {
+			return false, errortext.With(err, "authn did not say who holds a username that a namespace carries")
+		}
+		who = holderOf(v)
+	}
+	return who == holderNobody, nil
 }
 
 // inPlatformForm keeps the names that are already the platform's own form: without authn's answer that is the only case in which a
@@ -518,13 +564,15 @@ func (e *external) setMarks(ctx context.Context, cr *userlifecyclev1alpha1.UserL
 		err := e.kube.Patch(ctx, ns, patchOf(ns, map[string]any{e.ul.AccessMark.Label: e.ul.AccessMark.Value}, nil))
 		e.emitMark(ctx, cr, auditActionMarkSet, ns, err)
 		if err != nil {
+			// The condition names the namespace; the text the runtime shows does not, and the log does.
+			e.log.Info("Cannot mark namespace", "namespace", ns.Name, "error", err.Error())
 			if otherNamespace(err) {
-				errs = append(errs, fmt.Errorf("cannot mark namespace %q: it is another one since it was read, the next pass reads it: %w", ns.Name, err))
+				errs = append(errs, &grantNotDeleted{what: fmt.Sprintf("cannot mark namespace %q: it is another one since it was read, the next pass reads it", ns.Name), err: err, public: errortext.With(err, "cannot mark a namespace of the person: it is another one since it was read, the next pass reads it")})
 			} else if apierrors.IsForbidden(err) || apierrors.IsInvalid(err) {
 				// The control for a policy that refuses everything, which would also pass the dry run: the real write.
-				errs = append(errs, fmt.Errorf("cannot mark namespace %q: the admission policy refuses the mark itself: %w", ns.Name, err))
+				errs = append(errs, &grantNotDeleted{what: fmt.Sprintf("cannot mark namespace %q: the admission policy refuses the mark itself", ns.Name), err: err, public: errortext.With(err, "cannot mark a namespace of the person: the admission policy refuses the mark itself")})
 			} else {
-				errs = append(errs, fmt.Errorf("cannot mark namespace %q: %w", ns.Name, err))
+				errs = append(errs, &grantNotDeleted{what: fmt.Sprintf("cannot mark namespace %q", ns.Name), err: err, public: errortext.With(err, "cannot mark a namespace of the person")})
 			}
 			continue // the others are tried all the same
 		}
@@ -552,7 +600,8 @@ func (e *external) removeMarks(ctx context.Context, cr *userlifecyclev1alpha1.Us
 		err := e.kube.Patch(ctx, ns, patchOf(ns, map[string]any{m.Label: nil}, annotations))
 		e.emitMark(ctx, cr, auditActionMarkRemove, ns, err)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("cannot take the mark off namespace %q: %w", ns.Name, err))
+			e.log.Info("Cannot take the mark off namespace", "namespace", ns.Name, "error", err.Error())
+			errs = append(errs, &grantNotDeleted{what: fmt.Sprintf("cannot take the mark off namespace %q", ns.Name), err: err, public: errortext.With(err, "cannot take the mark off a namespace of the person")})
 			continue
 		}
 		e.log.Info("Took the mark off namespace", "namespace", ns.Name)
@@ -571,7 +620,8 @@ func (e *external) retrigger(ctx context.Context, nss []corev1.Namespace) error 
 		if err := e.kube.Patch(ctx, ns, patchOf(ns, nil, map[string]any{e.ul.AccessMark.TriggerAnnotation: stamp})); otherNamespace(err) {
 			continue // the one that was marked is gone; the next pass finds the other one unmarked, and marks it
 		} else if err != nil {
-			return fmt.Errorf("cannot change %s of namespace %q: %w", e.ul.AccessMark.TriggerAnnotation, ns.Name, err)
+			e.log.Info("Cannot change the trigger annotation of namespace", "namespace", ns.Name, "error", err.Error())
+			return errortext.With(err, "cannot change the trigger annotation of a namespace of the person")
 		}
 	}
 	return nil
@@ -590,7 +640,7 @@ func (e *external) markedOnActive(ctx context.Context, cr *userlifecyclev1alpha1
 	}
 	list := &corev1.NamespaceList{}
 	if err := e.apiReader.List(ctx, list, client.MatchingLabels(sel)); err != nil {
-		return nil, fmt.Errorf("cannot list the marked namespaces: %w", err)
+		return nil, errortext.With(err, "cannot list the marked namespaces")
 	}
 	if len(list.Items) == 0 {
 		return nil, nil
@@ -616,7 +666,7 @@ func (e *external) markedOnActive(ctx context.Context, cr *userlifecyclev1alpha1
 func (e *external) keptByOthers(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle) ([]string, error) {
 	list := &userlifecyclev1alpha1.UserLifecycleList{}
 	if err := e.kube.List(ctx, list); err != nil {
-		return nil, fmt.Errorf("cannot list the UserLifecycles: %w", err)
+		return nil, errortext.With(err, "cannot list the UserLifecycles")
 	}
 	var kept []string
 	for i := range list.Items {
@@ -647,14 +697,18 @@ type endState struct {
 	sessionsUnread bool // the open sessions of the account could not be read: it is not known whether the sign-out holds
 	markOn         bool
 	everyWhere     bool
-	unmarked       []string   // the person's namespaces without the mark
-	deletable      []grantRef // still there, and the controller deletes them
-	shared         []grantRef // still there, and the controller leaves them
-	undecided      []string   // memberships found by account id that are not told apart yet
-	pending        bool       // the second look is not due yet
-	prevLimited    bool       // the verdict of the pass before was Limited: it does not swing back to Working because a second look is due
-	came           []grantRef // the grants that were made again after the last deletion
-	window         bool       // a sign-in that was already in progress may still finish
+	unmarked       []string       // the person's namespaces without the mark
+	unproven       []string       // namespaces without the mark that carry a name not proven to be the person's
+	markByHand     string         // what an administrator does about them
+	ownerUnknown   bool           // authn did not say who holds a name that a namespace carries
+	deletable      []grantRef     // still there, and the controller deletes them
+	shared         []grantRef     // still there, and the controller leaves them
+	undecided      []string       // memberships found by account id that are not told apart yet
+	pending        bool           // the second look is not due yet
+	prevLimited    bool           // the verdict of the pass before was Limited: it does not swing back to Working because a second look is due
+	came           []grantRef     // the grants that were made again after the last deletion
+	window         bool           // a sign-in that was already in progress may still finish
+	groups         *groupsVerdict // the person's groups at the identity provider (nil: the step is off)
 	look           time.Duration
 }
 
@@ -701,13 +755,23 @@ func decide(s endState) verdict {
 	case len(s.deletable) > 0:
 		return no(userlifecyclev1alpha1.ReasonWorking, fmt.Sprintf("%d grant(s) are still there and are being deleted: %s; the search is repeated at least %s after the last deletion",
 			len(s.deletable), refsText(s.deletable), s.look))
+	case s.groups != nil && s.groups.holds && s.groups.reason == userlifecyclev1alpha1.ReasonWorking:
+		return no(userlifecyclev1alpha1.ReasonWorking, s.groups.message)
 	case s.window:
 		return no(userlifecyclev1alpha1.ReasonWorking, "a sign-in that was already in progress may still finish: the person's names are asked again until the window ends")
 	case s.pending && !(s.prevLimited && (!s.markOn || !s.everyWhere)):
 		return no(userlifecyclev1alpha1.ReasonWorking, fmt.Sprintf("nothing is left; the search is repeated once more, at least %s after the last change", s.look))
+	case len(s.unproven) > 0:
+		return no(userlifecyclev1alpha1.ReasonNamespaceOwnerUnproven, fmt.Sprintf(
+			"namespace(s) %s carry the person's name, which is not proven to be this person's on the platform, and are not marked: %s", refsTextNames(s.unproven), s.markByHand))
+	case s.ownerUnknown:
+		return no(userlifecyclev1alpha1.ReasonIdentityNotChecked, "authn did not say who holds a name that a namespace carries: nothing is reported as done; it is asked again")
 	case len(s.shared) > 0:
 		return no(userlifecyclev1alpha1.ReasonSharedBindings, fmt.Sprintf(
 			"%d binding(s) name the person and others, so they are not touched: an administrator takes the person out of them: %s", len(s.shared), refsText(s.shared)))
+	case s.groups != nil && s.groups.holds:
+		// Before what the settings leave open: the person still has what these groups give.
+		return no(s.groups.reason, s.groups.message)
 	case !s.markOn || !s.everyWhere:
 		v := no(userlifecyclev1alpha1.ReasonLimited, limitedText(s))
 		v.limitedByConfig = true
@@ -791,10 +855,13 @@ func (e *external) observeEnd(ctx context.Context, cr *userlifecyclev1alpha1.Use
 	now := e.clock()
 	prev := cr.Status.GetCondition(userlifecyclev1alpha1.TypeGrantsRemoved)
 
-	var unmarked, unattributed []string
+	var unmarked, unproven, unattributed []string
+	markByHand := ""
+	ownerUnknown := false
 	owned := 0
 	if e.markOn() {
-		nss, un, err := e.ownerNamespaces(ctx, names.markNames())
+		byName := names.unprovenNames(cr.Spec.Username)
+		nss, un, err := e.ownerNamespaces(ctx, append(names.markNames(), byName...))
 		if err != nil {
 			// A leaver must not keep access because the namespaces cannot be listed: the pass goes on (Update deletes), and says so.
 			rest, shared := e.splitShared(found, names.search)
@@ -803,10 +870,49 @@ func (e *external) observeEnd(ctx context.Context, cr *userlifecyclev1alpha1.Use
 			return true, nil
 		}
 		unattributed, owned = un, len(nss)
+		// Each name is asked about once in a pass, however many namespaces carry it, and also when there was no answer.
+		type answer struct {
+			nobody bool
+			err    error
+		}
+		answers := map[string]answer{}
 		for i := range nss {
-			if !e.isMarked(&nss[i]) {
+			owner := nss[i].Annotations[e.ul.AccessMark.OwnerAnnotation]
+			switch {
+			case e.isMarked(&nss[i]):
+			case slices.Contains(byName, owner):
+				a, done := answers[owner]
+				if !done {
+					a.nobody, a.err = e.nobodyHolds(ctx, cr, names, owner)
+					answers[owner] = a
+					if a.err != nil {
+						e.log.Info("authn did not say who holds a username that a namespace carries", "error", a.err.Error())
+					}
+				}
+				// No answer: the namespace is not named and nothing is reported as done. The pass goes on: what is this person's is
+				// marked and deleted all the same.
+				if a.err != nil {
+					ownerUnknown = true
+					continue
+				}
+				if !a.nobody {
+					owned-- // somebody else's: not named, and not one of this person's
+					continue
+				}
+				unproven = append(unproven, nss[i].Name)
+			default:
 				unmarked = append(unmarked, nss[i].Name)
 			}
+		}
+		key := "owner-unproven/" + string(cr.UID)
+		if len(unproven) > 0 {
+			markByHand = fmt.Sprintf("an administrator sets the label %s=%s on each, or corrects or removes its annotation %s", e.ul.AccessMark.Label, e.ul.AccessMark.Value, e.ul.AccessMark.OwnerAnnotation)
+			if e.warned.changed(key, strings.Join(unproven, ",")) {
+				e.rec.Event(cr, plumbingevent.Warning(reasonOwnerUnproven, actionMarkAccess,
+					fmt.Errorf("namespace(s) %s carry the name of user %q, which is not proven to be this person's on the platform, and are not marked: %s", refsTextNames(unproven), cr.Spec.Username, markByHand)))
+			}
+		} else if !ownerUnknown {
+			e.warned.drop(key) // with no answer, what was said stays said
 		}
 	}
 
@@ -857,11 +963,14 @@ func (e *external) observeEnd(ctx context.Context, cr *userlifecyclev1alpha1.Use
 	}
 
 	v := decide(endState{names: names, username: cr.Spec.Username, hasIdP: cr.Spec.IdentityProvider != nil, enabled: !disabled, signedOut: cr.Status.SessionsLoggedOutAt != nil, sessionsUnread: sessionsUnread, markOn: e.markOn(), everyWhere: e.searchEverywhere(),
-		unmarked: unmarked, undecided: found.undecided, deletable: deletable, shared: shared, pending: pending, prevLimited: prev.Status == metav1.ConditionFalse && prev.Reason == userlifecyclev1alpha1.ReasonLimited, came: came, window: e.inWindow(cr), look: e.secondLook()})
+		unmarked: unmarked, unproven: unproven, markByHand: markByHand, ownerUnknown: ownerUnknown, undecided: found.undecided, deletable: deletable, shared: shared, pending: pending, prevLimited: prev.Status == metav1.ConditionFalse && prev.Reason == userlifecyclev1alpha1.ReasonLimited, came: came, window: e.inWindow(cr), groups: e.groups, look: e.secondLook()})
 	// The read from the API server is made when the condition becomes True (or the generation changed); afterwards the search in the cache
 	// is enough, and it sets the condition back to False when something appears.
 	if v.status == metav1.ConditionTrue && (prev.Status != metav1.ConditionTrue || cr.Status.GrantsRemovedObservedGeneration != cr.Generation) {
 		v = e.finalRead(ctx, finalReadNames(names), v)
+	}
+	if v.status == metav1.ConditionTrue && e.groups != nil {
+		v.message = joinSentences(v.message, e.groups.note) // the groups the person is left in are said beside the end
 	}
 	var notes []string
 	if e.markOn() {
@@ -916,6 +1025,7 @@ func clearEnd(cr *userlifecyclev1alpha1.UserLifecycle) {
 	cr.Status.Conditions = slices.DeleteFunc(cr.Status.Conditions, func(c commonv1.Condition) bool {
 		return c.Type == userlifecyclev1alpha1.TypeGrantsRemoved
 	})
+	clearProviderGroups(cr)
 }
 
 // workReason is whether the GrantsRemoved verdict of this pass is still the one about the work (nothing written yet, Working, or a mark that
@@ -954,7 +1064,7 @@ func (e *external) commitChange(ctx context.Context, cr *userlifecyclev1alpha1.U
 	at := metav1.NewTime(e.clock())
 	rv := cr.GetResourceVersion()
 	if rv == "" {
-		return fmt.Errorf("cannot record the time of the %s: the object has no resourceVersion; the pass ends here", what)
+		return errortext.New("cannot record the time: the object has no resourceVersion; the pass ends here")
 	}
 	// Only on the object as it was read: a status that was written since (a return to Active, the time of a disabling) is not
 	// overwritten, and nothing is changed by a pass that started from an older state. The conflict ends the pass; the next one
@@ -975,7 +1085,7 @@ func (e *external) commitChange(ctx context.Context, cr *userlifecyclev1alpha1.U
 		if apierrors.IsConflict(err) {
 			return &staleObjectError{what: "the time of the " + what, err: err}
 		}
-		return fmt.Errorf("cannot record the time of the %s; the pass ends here: %w", what, err)
+		return errortext.With(err, "cannot record the time; the pass ends here")
 	}
 	keep(&at)
 	cr.SetResourceVersion(written.GetResourceVersion())
@@ -998,7 +1108,12 @@ func (e *staleObjectError) Error() string {
 	return fmt.Sprintf("cannot record %s: the object is not the stored one any more; the pass ends here: %v", e.what, e.err)
 }
 
-func (e *staleObjectError) Unwrap() error { return e.err }
+func (e *staleObjectError) Unwrap() error {
+	if e.recorded {
+		return e.err
+	}
+	return errortext.With(e.err, "the object is not the stored one any more; the pass ends here")
+}
 
 // disabledTries is how often commitDisabled reads the stored object and writes again, when the object keeps changing.
 const disabledTries = 5
@@ -1019,7 +1134,7 @@ const disabledTries = 5
 func (e *external) commitDisabled(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle) error {
 	rv := cr.GetResourceVersion()
 	if rv == "" {
-		return errors.New("cannot record that the account was disabled: the object has no resourceVersion")
+		return errortext.New("cannot record that the account was disabled: the object has no resourceVersion")
 	}
 	at, id := cr.Status.AccountDisabledAt, cr.Status.AccountID
 	write := func(version string) (string, error) {
@@ -1040,39 +1155,39 @@ func (e *external) commitDisabled(ctx context.Context, cr *userlifecyclev1alpha1
 		cr.SetResourceVersion(newRV)
 		return nil
 	}
-	stale := func(why string) error {
-		return &staleObjectError{what: "that the account was disabled", err: errors.New(why)}
+	stale := func(why error) error {
+		return &staleObjectError{what: "that the account was disabled", err: why}
 	}
 	if apierrors.IsNotFound(err) {
-		return stale("the object is gone")
+		return stale(errortext.New("the object is gone"))
 	}
 	if !apierrors.IsConflict(err) {
-		return fmt.Errorf("cannot record that the account was disabled: %w", err)
+		return errortext.With(err, "cannot record that the account was disabled")
 	}
 	for try := 0; try < disabledTries; try++ {
 		fresh := &userlifecyclev1alpha1.UserLifecycle{}
 		if err := e.apiReader.Get(ctx, client.ObjectKeyFromObject(cr), fresh); err != nil {
 			if apierrors.IsNotFound(err) {
-				return stale("the object is gone")
+				return stale(errortext.New("the object is gone"))
 			}
-			return fmt.Errorf("cannot record that the account was disabled: the stored object cannot be read: %w", err)
+			return errortext.With(err, "cannot record that the account was disabled: the stored object cannot be read")
 		}
 		if fresh.GetUID() != cr.GetUID() {
-			return stale("an object of the same name was made anew, and it is not written to")
+			return stale(errortext.New("an object of the same name was made anew, and it is not written to"))
 		}
 		if fresh.Status.AccountID != "" && fresh.Status.AccountID != id {
-			return fmt.Errorf("cannot record that the account was disabled: the stored object is about another account, and it is not written to")
+			return errortext.New("cannot record that the account was disabled: the stored object is about another account, and it is not written to")
 		}
 		if fresh.Status.AccountDisabledAt != nil && at != nil && fresh.Status.AccountDisabledAt.Time.After(at.Time) {
-			return stale("a later disabling is stored and is kept")
+			return stale(errortext.New("a later disabling is stored and is kept"))
 		}
 		if _, err := write(fresh.GetResourceVersion()); err == nil {
-			return &staleObjectError{what: "that the account was disabled", err: errors.New("the disabling was recorded on the newer object; this pass ends here"), recorded: true}
+			return &staleObjectError{what: "that the account was disabled", err: errortext.New("the disabling was recorded on the newer object; this pass ends here"), recorded: true}
 		} else if !apierrors.IsConflict(err) {
-			return fmt.Errorf("cannot record that the account was disabled: %w", err)
+			return errortext.With(err, "cannot record that the account was disabled")
 		}
 	}
-	return fmt.Errorf("cannot record that the account was disabled: the object changed %d times in a row, so nothing else is done in this pass", disabledTries)
+	return errortext.New("cannot record that the account was disabled: the object changed several times in a row, so nothing else is done in this pass")
 }
 
 // joinSentences puts the parts of a message together with "; ", leaving out the empty ones.
@@ -1088,7 +1203,7 @@ func joinSentences(parts ...string) string {
 
 func (e *external) setMarkListFailed(cr *userlifecyclev1alpha1.UserLifecycle, err error, now time.Time) {
 	cr.Status.GrantsRemovedObservedGeneration = cr.Generation
-	setGrantsRemoved(cr, verdict{status: metav1.ConditionFalse, reason: userlifecyclev1alpha1.ReasonMarkMissing, message: err.Error()}, metav1.NewTime(now))
+	setGrantsRemoved(cr, verdict{status: metav1.ConditionFalse, reason: userlifecyclev1alpha1.ReasonMarkMissing, message: actionable.Text(err)}, metav1.NewTime(now))
 }
 
 // policyProbeLabel is a label the controller must not write: the admission policy allows it the mark label and the trigger annotation only.
@@ -1104,9 +1219,12 @@ func (e *external) policyInForce(ctx context.Context, ns *corev1.Namespace) erro
 		return nil
 	}
 	if err == nil {
-		return fmt.Errorf("the admission policy %q is not in force: a write it must refuse was accepted, so no mark is set", name)
+		return actionable.With(errortext.New("the admission policy is not in force: a write it must refuse was accepted, so no mark is set"),
+			fmt.Sprintf("the admission policy %q is not in force: a write it must refuse was accepted, so no mark is set", name))
 	}
-	return fmt.Errorf("the admission policy %q is not in force: a write it must refuse was refused for another reason (%v), so no mark is set", name, err)
+	return actionable.With(errortext.With(err, "the admission policy is not in force: a write it must refuse was refused for another reason, so no mark is set"),
+		fmt.Sprintf("the admission policy %q is not in force: a write it must refuse was refused for another reason (%s), so no mark is set", name,
+			errortext.PublicText(err, errortext.Object{}, "")))
 }
 
 // setAccessEndsBy works out status.accessEndsBy: the moment the account was really disabled, plus the session lifetime and the margin.

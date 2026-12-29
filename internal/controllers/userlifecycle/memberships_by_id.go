@@ -10,6 +10,7 @@ import (
 
 	groupmembershipv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/groupmembership/v1alpha1"
 	userlifecyclev1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/userlifecycle/v1alpha1"
+	"github.com/krateo-platformops/plumbing/kubeutil/errortext"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -90,7 +91,8 @@ func (e *external) membershipsByID(ctx context.Context, cr *userlifecyclev1alpha
 			if apierrors.IsNotFound(err) && ns == "" && !e.listsGroupMemberships(cr) {
 				return nil // searched for everywhere, and the cluster has no such kind (the controller is not installed): nothing to find
 			}
-			return fmt.Errorf("cannot list identity resources %s: %w", gvr.String(), err)
+			e.log.Info("Cannot list identity resources", "resource", gvr.String(), "error", err.Error())
+			return errortext.With(err, "cannot list identity resources")
 		}
 		for i := range list.Items {
 			o := &list.Items[i]

@@ -43,6 +43,7 @@ var bodies = map[string][2]string{ // action -> {success, failure}
 	auditActionRevokeClient:   {"client access revoked", "client access revocation failed"},
 	auditActionMarkSet:        {"access mark set", "access mark setting failed"},
 	auditActionMarkRemove:     {"access mark removed", "access mark removal failed"},
+	auditActionLeaveGroup:     {"removed from group", "removal from group failed"},
 }
 
 func body(action, outcome string) string {

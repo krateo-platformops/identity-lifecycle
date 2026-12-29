@@ -5,11 +5,12 @@ import (
 	"time"
 )
 
-// limiter allows n requests per person per minute (fixed window). It stops one person, or a script holding one
+// limiter allows n requests per key and window (fixed window); for requests the key is the person and the window a minute. It stops one person, or a script holding one
 // person's token, from walking the realm through this service; it is not a defence against many people.
 type limiter struct {
 	mu  sync.Mutex
 	n   int
+	per time.Duration
 	now func() time.Time
 	m   map[string]*window
 }
@@ -20,7 +21,11 @@ type window struct {
 }
 
 func newLimiter(n int, now func() time.Time) *limiter {
-	return &limiter{n: n, now: now, m: map[string]*window{}}
+	return newWindowLimiter(n, time.Minute, now)
+}
+
+func newWindowLimiter(n int, per time.Duration, now func() time.Time) *limiter {
+	return &limiter{n: n, per: per, now: now, m: map[string]*window{}}
 }
 
 // allow reports whether user may go on; when not, retry is the seconds until the window ends.
@@ -33,18 +38,18 @@ func (l *limiter) allow(user string) (ok bool, retry int) {
 	t := l.now()
 	if len(l.m) > 10000 {
 		for k, w := range l.m {
-			if t.Sub(w.start) >= time.Minute {
+			if t.Sub(w.start) >= l.per {
 				delete(l.m, k)
 			}
 		}
 	}
 	w := l.m[user]
-	if w == nil || t.Sub(w.start) >= time.Minute {
+	if w == nil || t.Sub(w.start) >= l.per {
 		l.m[user] = &window{start: t, count: 1}
 		return true, 0
 	}
 	if w.count >= l.n {
-		return false, int(time.Minute.Seconds()-t.Sub(w.start).Seconds()) + 1
+		return false, int(l.per.Seconds()-t.Sub(w.start).Seconds()) + 1
 	}
 	w.count++
 	return true, 0

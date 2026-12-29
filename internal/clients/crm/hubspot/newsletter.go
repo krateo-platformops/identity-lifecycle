@@ -2,10 +2,10 @@ package hubspot
 
 import (
 	"context"
-	"errors"
 	"net/http"
 
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm"
+	"github.com/krateo-platformops/plumbing/kubeutil/errortext"
 )
 
 var _ crm.NewsletterProvider = (*Provider)(nil)
@@ -44,7 +44,7 @@ func (p *Provider) NewsletterAddress() string { return p.gw.APIAddress() }
 // A 403 (the token lacks a right) is a *crm.MissingRightError that names the right and never the server's words.
 func (p *Provider) SetNewsletter(ctx context.Context, r crm.Request) (string, crm.Write, error) {
 	if !p.NewsletterStepNeeded(r) {
-		return "", crm.Write{}, errors.New("hubspot: the request has no newsletter step")
+		return "", crm.Write{}, errortext.New("hubspot: the request has no newsletter step")
 	}
 	return p.subscribe(ctx, r)
 }

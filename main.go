@@ -88,12 +88,15 @@ func main() {
 	syncPeriod := flag.Duration("sync", env.Duration(fmt.Sprintf("%s_SYNC_PERIOD", envVarPrefix), time.Hour), "Controller manager sync period such as 300ms, 1.5h, or 2h45m")
 	pollInterval := flag.Duration("poll", env.Duration(fmt.Sprintf("%s_POLL_INTERVAL", envVarPrefix), 3*time.Minute), "Poll interval controls how often an individual resource should be checked for drift. This is the de-provisioning SLO window: a deactivated user is fully de-provisioned within this interval.")
 	maxReconcileRate := flag.Int("max-reconcile-rate", env.Int(fmt.Sprintf("%s_MAX_RECONCILE_RATE", envVarPrefix), 5), "The number of concurrent reconciles for each controller. This is the maximum number of resources that can be reconciled at the same time.")
+	globalReconcileRate := flag.Int("global-reconcile-rate", env.Int(fmt.Sprintf("%s_GLOBAL_RECONCILE_RATE", envVarPrefix), defaultGlobalReconcileRate), "How many passes a second all controllers together may start (a burst of ten times this). It must be clearly above the number of objects of all kinds divided by the poll interval in seconds.")
 	leaderElection := flag.Bool("leader-election", env.Bool(fmt.Sprintf("%s_LEADER_ELECTION", envVarPrefix), false), "Use leader election for the controller manager.")
 	maxErrorRetryInterval := flag.Duration("max-error-retry-interval", env.Duration(fmt.Sprintf("%s_MAX_ERROR_RETRY_INTERVAL", envVarPrefix), 1*time.Minute), "The maximum interval between retries when an error occurs. This should be less than the half of the poll interval.")
 	minErrorRetryInterval := flag.Duration("min-error-retry-interval", env.Duration(fmt.Sprintf("%s_MIN_ERROR_RETRY_INTERVAL", envVarPrefix), 1*time.Second), "The minimum interval between retries when an error occurs. This should be less than max-error-retry-interval.")
 	agentRegistrationCleanup := flag.Bool("agent-registration-cleanup", env.Bool(fmt.Sprintf("%s_AGENT_REGISTRATION_CLEANUP", envVarPrefix), false), "Reconcile AgentRegistrationCleanups (its CRD must be installed).")
 	fgWarnAfter := flag.Duration("foreground-deletion-warn-after", env.Duration(fmt.Sprintf("%s_FOREGROUND_DELETION_WARN_AFTER", envVarPrefix), 10*time.Minute), "How long a RoleBinding or ClusterRoleBinding of a deactivated user may wait on its dependents (foreground deletion) before one Warning event names it.")
 	keycloakCAFile := flag.String("keycloak-ca-file", env.String(fmt.Sprintf("%s_KEYCLOAK_CA_FILE", envVarPrefix), ""), "A PEM bundle of a private CA, trusted in addition to the system roots for every https call to Keycloak (TLS for internal connections); an http:// or insecure address is not affected. Empty: the system roots only.")
+	allowedAddresses := flag.String("identity-provider-allowed-addresses", env.String(fmt.Sprintf("%s_IDENTITY_PROVIDER_ALLOWED_ADDRESSES", envVarPrefix), ""), "JSON list of the identity provider addresses (baseURL, realm, secretRef, insecureAllowed) the controllers use for a resource that names one itself. Empty: every resource is used as it is.")
+	ownNamespaceSecret := flag.Bool("identity-provider-own-namespace-secret-only", env.Bool(fmt.Sprintf("%s_IDENTITY_PROVIDER_OWN_NAMESPACE_SECRET_ONLY", envVarPrefix), false), "A GroupMembership and an AgentRegistrationCleanup use a client Secret of their own namespace only.")
 	timeout := flag.Duration("timeout", env.Duration(fmt.Sprintf("%s_TIMEOUT", envVarPrefix), 4*time.Minute), "The timeout for each reconcile.")
 
 	flag.Parse()
@@ -112,6 +115,7 @@ func main() {
 	log.WithValues("sync-period", syncPeriod.String()).
 		WithValues("poll-interval", pollInterval.String()).
 		WithValues("max-reconcile-rate", *maxReconcileRate).
+		WithValues("global-reconcile-rate", *globalReconcileRate).
 		WithValues("leader-election", *leaderElection).
 		WithValues("min-error-retry-interval", minErrorRetryInterval.String()).
 		WithValues("max-error-retry-interval", maxErrorRetryInterval.String()).
@@ -125,6 +129,15 @@ func main() {
 	}
 
 	ctrl.SetLogger(logrlog)
+
+	addresses, err := idp.ParseAddressList(*allowedAddresses)
+	if err != nil {
+		log.Error(err, "Cannot configure the allowed identity provider addresses")
+		os.Exit(1)
+	}
+	if len(addresses) > 0 {
+		log.Info("Only the listed identity provider addresses are used", "entries", len(addresses))
+	}
 
 	arOpts, err := accessrequest.OptionsFromEnv()
 	if err != nil {
@@ -168,12 +181,11 @@ func main() {
 		os.Exit(1)
 	}
 
-	o := controller.Options{
-		Logger:                  log,
-		MaxConcurrentReconciles: *maxReconcileRate,
-		PollInterval:            *pollInterval,
-		GlobalRateLimiter:       ratelimiter.NewGlobalExponential(*minErrorRetryInterval, *maxErrorRetryInterval),
+	if *globalReconcileRate < 1 {
+		log.Error(fmt.Errorf("global reconcile rate %d", *globalReconcileRate), "The global reconcile rate must be at least 1")
+		os.Exit(1)
 	}
+	o := controllerOptions(log, *maxReconcileRate, *globalReconcileRate, *pollInterval, *minErrorRetryInterval, *maxErrorRetryInterval)
 
 	// OTel telemetry (D19a): trace pipeline + Logs SDK for the canonical OTLP
 	// AuditEvent plane. Default-off — a no-op unless OTEL_ENABLED is set — so
@@ -254,6 +266,9 @@ func main() {
 		UserLifecycle:      ulOpts,
 		MeterProvider:      mp,
 
+		IdentityProviderAddresses: addresses,
+		OwnNamespaceSecretOnly:    *ownNamespaceSecret,
+
 		AgentRegistrationCleanup: *agentRegistrationCleanup,
 	}); err != nil {
 		log.Error(err, "Cannot setup controllers")
@@ -279,6 +294,23 @@ func registerEventTypes() error {
 		return fmt.Errorf("cannot register the API types for Events: %w", err)
 	}
 	return nil
+}
+
+// defaultGlobalReconcileRate: 30 passes a second are the polls of 5400 objects every three minutes; at 1800 objects the polls
+// take a third of it, and the rest is left for changes.
+const defaultGlobalReconcileRate = 30
+
+// controllerOptions are the options of the controllers. The limit that every pass goes through is a total rate; the wait after an
+// error is each controller's queue, per object.
+func controllerOptions(log logging.Logger, concurrent, globalRate int, poll, minRetry, maxRetry time.Duration) controller.Options {
+	return controller.Options{
+		Logger:                  log,
+		MaxConcurrentReconciles: concurrent,
+		PollInterval:            poll,
+		GlobalRateLimiter:       ratelimiter.NewGlobal(globalRate),
+		MinErrorRetryInterval:   minRetry,
+		MaxErrorRetryInterval:   maxRetry,
+	}
 }
 
 func managerOptions(arOpts *option.AccessRequestOptions, acrOpts *option.AgentClientRequestOptions, gmEnabled bool, syncPeriod time.Duration, leaderElection bool) (ctrl.Options, error) {

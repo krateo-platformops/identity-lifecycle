@@ -391,7 +391,7 @@ else fail "switched on again: the reader's log has no start line, so 'no backfil
 rm -rf "$W/old" && mkdir -p "$W/old" && helm pull "$OLD_CHART_REF" ${OLD_CHART_VERSION:+--version "$OLD_CHART_VERSION"} -d "$W/old" > "$W/old.log" 2>&1 && pass "the last published chart is pulled ($(ls "$W/old" | head -1))" || { fail "the published chart could not be pulled: $(tail -3 "$W/old.log")"; }
 OLDTGZ=$(ls "$W"/old/*.tgz 2>/dev/null | head -1)
 if [ -n "$OLDTGZ" ]; then
-  helm show values "$OLDTGZ" | grep -q '^eventsReader' && fail "control: the published chart already has an eventsReader key, so it is not 'the version without the key'" || pass "control: the published chart has no eventsReader key"
+  helm show values "$OLDTGZ" | grep '^eventsReader' >/dev/null && fail "control: the published chart already has an eventsReader key, so it is not 'the version without the key'" || pass "control: the published chart has no eventsReader key"
   helm upgrade il "$OLDTGZ" -n $NS -f "$W/values-nokey.yaml" --wait --timeout 5m > "$W/il-old.log" 2>&1 && pass "helm upgrade to the published chart, key out of the values: succeeds" || { fail "helm upgrade to the published chart: $(tail -5 "$W/il-old.log")"; }
   sleep 5
   P2=$(pos_data)
@@ -690,7 +690,7 @@ helm upgrade il "$W/chart" -n $NS -f "$W/values-tls.yaml" --wait --timeout 5m > 
 batch 2
 sleep 40
 [ "$(missing)" -ge 1 ] && pass "COUNTER-CHECK: without the bundle the new sign-ins do not arrive ($(missing) missing)" || fail "COUNTER-CHECK: the sign-ins arrived without the bundle"
-kubectl -n $NS logs deploy/identity-lifecycle-events 2>&1 | grep -qiE "x509|certificate" && pass "COUNTER-CHECK: the reader's log says the certificate is not trusted" || fail "COUNTER-CHECK: no certificate error in the reader's log"
+kubectl -n $NS logs deploy/identity-lifecycle-events 2>&1 | grep -iE "x509|certificate" >/dev/null && pass "COUNTER-CHECK: the reader's log says the certificate is not trusted" || fail "COUNTER-CHECK: no certificate error in the reader's log"
 helm upgrade il "$W/chart" -n $NS -f "$W/values-tls.yaml" --set identityProvider.caBundle.configMap=platform-ca --wait --timeout 5m > "$W/h-tls-ca.log" 2>&1 && pass "the reader is upgraded with identityProvider.caBundle" || { fail "upgrade with the bundle: $(tail -3 "$W/h-tls-ca.log")"; exit 1; }
 expect "$(kubectl -n $NS get deploy identity-lifecycle-events -o json | jq -r '[.spec.template.spec.containers[0].env[] | select(.name == "IDENTITY_LIFECYCLE_EVENTS_CA_FILE") | .value] | join("")')" "/etc/identity-lifecycle/keycloak-ca/ca.crt" "the reader is pointed at the mounted CA file"
 kubectl -n $NS rollout status deploy/identity-lifecycle-events --timeout=180s >/dev/null || fail "the reader is not Ready"

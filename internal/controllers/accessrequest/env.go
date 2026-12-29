@@ -16,6 +16,7 @@ import (
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/mail"
 	"github.com/krateo-platformops/identity-lifecycle/internal/consent"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
+	"github.com/krateo-platformops/identity-lifecycle/internal/naming"
 	"github.com/krateo-platformops/identity-lifecycle/internal/provisioning"
 )
 
@@ -35,7 +36,12 @@ func OptionsFromEnv() (*option.AccessRequestOptions, error) {
 	if !env.Bool(arEnv+"ENABLED", false) {
 		return nil, nil
 	}
+	refused, err := naming.ParseRefused(env.String(naming.EnvRefusedPrefixes, ""), env.String(naming.EnvRefusedParts, ""))
+	if err != nil {
+		return nil, err
+	}
 	o := &option.AccessRequestOptions{
+		RefusedNames:       refused,
 		Namespace:          env.String(arEnv+"NAMESPACE", "krateo-access-requests"),
 		QuotaName:          env.String(arEnv+"QUOTA_NAME", ""),
 		KeycloakBaseURL:    env.String(arEnv+"KEYCLOAK_URL", ""),
