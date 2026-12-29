@@ -182,6 +182,20 @@ func TestAuditJoinOfABareGroupUsesTheResolvedPath(t *testing.T) {
 	}
 }
 
+// The path of a group with another name is not taken for the group that was asked for: nothing is requested.
+func TestABareGroupAnsweredWithAnotherGroup(t *testing.T) {
+	f := newAuditFixture(t, nil, nil)
+	f.cr.Spec.Group = "team-a"
+	f.e.resolver = func(context.Context) (idp.GroupResolver, error) { return stubResolver{"/tenants/team-b"}, nil }
+	_, err := f.e.Observe(context.Background(), f.cr)
+	if err == nil || !strings.Contains(err.Error(), "another name") {
+		t.Fatalf("error %v, want one that says the group has another name", err)
+	}
+	if f.cr.Status.GroupPath != "" || f.e.path != "" {
+		t.Errorf("the path was taken: status %q, kept %q", f.cr.Status.GroupPath, f.e.path)
+	}
+}
+
 // A leave of a bare-named group reads the path recorded on the object
 // (status.groupPath, from the KOG object), not the name and not the IdP.
 func TestAuditLeaveOfABareGroupUsesTheRecordedPath(t *testing.T) {

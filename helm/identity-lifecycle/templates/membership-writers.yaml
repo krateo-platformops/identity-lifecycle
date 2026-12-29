@@ -1,0 +1,107 @@
+{{- $gm := .Values.groupMemberships | default dict }}
+{{- $mw := $gm.writers | default dict }}
+{{- $mode := $mw.mode | default "off" }}
+{{- if ne $mode "off" }}
+{{- if not $gm.enabled }}
+{{- fail "groupMemberships.writers.mode is set but groupMemberships.enabled is false: there is no membership to limit" }}
+{{- end }}
+{{- /*
+  Who may name which group in a GroupMembership: a native ValidatingAdmissionPolicy (admissionregistration.k8s.io/v1, Kubernetes 1.30 or
+  later). RBAC says who may write a GroupMembership in a namespace; it cannot say for which group. Checked at CREATE, and at an UPDATE that
+  changes spec.group (its form can change, from a bare name to the path and back) or spec.identityProvider (where a bare name is looked up).
+  Every other change is let through: an object that exists, whoever wrote it, stays valid, can be labelled, finalized and deleted.
+  A create with metadata.generateName is matched like any other: nothing here looks at the object's name.
+  Every value that reaches an expression is a string of the values, limited by the schema and quoted with toJson.
+*/}}
+{{- $rules := list }}
+{{- range $i, $w := $mw.allowed }}
+{{- if not (or $w.users $w.userPrefixes $w.userGroups) }}
+{{- fail (printf "groupMemberships.writers.allowed, writer %q: name who it is, with users, userPrefixes or userGroups" $w.name) }}
+{{- end }}
+{{- if not (or $w.memberships $w.membershipPrefixes) }}
+{{- fail (printf "groupMemberships.writers.allowed, writer %q: name the groups it may write, with memberships or membershipPrefixes" $w.name) }}
+{{- end }}
+{{- $rules = append $rules (dict "users" ($w.users | default list) "userPrefixes" ($w.userPrefixes | default list) "userGroups" ($w.userGroups | default list) "memberships" ($w.memberships | default list) "membershipPrefixes" ($w.membershipPrefixes | default list)) }}
+{{- end }}
+{{- /* This release's own controller: the group of approved requests and the groups people may be invited into, and nothing else. */}}
+{{- $ar := .Values.accessRequest | default dict }}
+{{- if $ar.enabled }}
+{{- $own := list $ar.group }}
+{{- $ownPrefixes := list }}
+{{- if (.Values.accountInvitation | default dict).enabled }}
+{{- range .Values.accountInvitation.allowedGroups }}
+{{- $own = append $own . }}
+{{- $ownPrefixes = append $ownPrefixes (printf "%s/" .) }}
+{{- end }}
+{{- end }}
+{{- $sa := printf "system:serviceaccount:%s:%s" .Release.Namespace (include "identity-lifecycle.serviceAccountName" .) }}
+{{- $rules = append $rules (dict "users" (list $sa) "userPrefixes" list "userGroups" list "memberships" ($own | uniq) "membershipPrefixes" ($ownPrefixes | uniq)) }}
+{{- end }}
+{{- $protected := list }}
+{{- range $mw.protected }}{{- $protected = append $protected . }}{{- end }}
+{{- $name := printf "%s-membership-writers" (include "identity-lifecycle.name" .) }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "identity-lifecycle.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["identity.krateo.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["groupmemberships"]
+  variables:
+    - name: writers
+      expression: {{ $rules | toJson | quote }}
+    - name: protected
+      expression: {{ printf "%s.map(p, p.lowerAscii())" ($protected | uniq | toJson) | quote }}
+    - name: group
+      expression: "object.spec.group"
+    - name: unchanged
+      expression: "oldObject != null && object.spec.group == oldObject.spec.group && object.spec.identityProvider == oldObject.spec.identityProvider"
+    # The group as a path in lower case; a bare name becomes "/" + the name.
+    - name: path
+      expression: "(variables.group.startsWith('/') ? variables.group : '/' + variables.group).lowerAscii()"
+    # Protected: the group itself, a group below it, or a bare name that is the last part of its path.
+    - name: isProtected
+      expression: >-
+        variables.protected.exists(p, (variables.path + '/').startsWith(p + '/') ||
+          (!variables.group.startsWith('/') && p.endsWith(variables.path)))
+    # Not a plain path: an empty, "." or ".." part, or a percent-encoded dot or slash. No writer may use one.
+    - name: isPlain
+      expression: >-
+        !variables.group.contains('//') && !variables.group.endsWith('/') && !variables.group.matches('(^|/)[.]{1,2}(/|$)|%2[eEfF]')
+    - name: mine
+      expression: >-
+        variables.writers.filter(w, request.userInfo.username in w.users ||
+          w.userPrefixes.exists(p, request.userInfo.username.startsWith(p)) ||
+          (has(request.userInfo.groups) && request.userInfo.groups.exists(g, g in w.userGroups)))
+  validations:
+    - expression: "variables.unchanged || variables.isPlain"
+      reason: Forbidden
+      messageExpression: >-
+        'MembershipGroupNotPlain: "' + variables.group + '" is not a plain group path: write it without empty, "." and ".." parts, without a "/" at the end and without %2e or %2f'
+    - expression: >-
+        variables.unchanged || variables.mine.exists(w, variables.group in w.memberships ||
+          (!variables.isProtected && w.membershipPrefixes.exists(p, variables.group.startsWith(p))))
+      reason: Forbidden
+      messageExpression: >-
+        'MembershipWriterNotAllowed: "' + request.userInfo.username + '" may not write a membership of the group "' + variables.group + '"' +
+        (variables.isProtected ? ' (a protected group: it must be named exactly in memberships)' : '') +
+        '; to allow it, add the group to a writer in groupMemberships.writers.allowed of the identity-lifecycle release {{ .Release.Name }} (namespace {{ .Release.Namespace }})'
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "identity-lifecycle.labels" . | nindent 4 }}
+spec:
+  policyName: {{ $name }}
+  # report: the writer gets a warning, the API server's audit log an entry, and the create goes through.
+  validationActions: {{ ternary (list "Deny") (list "Warn" "Audit") (eq $mode "refuse") | toJson }}
+{{- end }}

@@ -274,6 +274,35 @@ object (its `username`, `accountId`, `group` and `realm` are immutable there). I
 annotation `krateo.io/deletion-policy: orphan`, set only right before the delete of the object while another
 `GroupMembership` that is not being deleted declares the same membership (see "Two objects for one membership").
 
+**Who may name which group** (`groupMemberships.writers`, off by default). Installations can limit who may add people to chosen groups.
+RBAC says who may write a `GroupMembership` in a namespace; this setting says for which groups. The API server checks it (a
+ValidatingAdmissionPolicy, Kubernetes 1.30 or later):
+
+```yaml
+groupMemberships:
+  writers:
+    mode: report                 # off, report (a warning and an audit entry), refuse
+    protected: [/admins]         # with everything below; no prefix ever covers one
+    allowed:
+      - name: tenants-chart
+        userPrefixes: ["system:serviceaccount:example-system:tenants-v"]
+        membershipPrefixes: ["/tenants/"]
+      - name: realm-chart
+        users: ["system:serviceaccount:example-system:realm"]
+        memberships: [/admins]   # exactly, as written in spec.group
+```
+
+- Only a listed writer may create a `GroupMembership`, and only for its groups. The controller of the release needs no entry for `accessRequest.group` and
+  `accountInvitation.allowedGroups`. A change of `spec.group` (bare name to path and back) or `spec.identityProvider` is checked too; every other
+  change and the deletion are not, and objects that exist stay valid.
+- A writer is known by its username, the beginning of a ServiceAccount's username (for one whose name carries a version) or a group of the
+  platform.
+- Write groups as paths, and list the provider in `identityProvider.allowedAddresses`.
+- Set the same `protected` groups in keycloak-config-kog (`admission.membershipWriters`), which checks the path a name was resolved to. This
+  controller needs an entry there: `membershipPrefixes: ["/"]`, and in `memberships` the protected groups that a writer here may name.
+- Start with `report`, and look at the writers' warnings, the API server's audit log or its metric
+  `apiserver_validating_admission_policy_check_total`. Before `refuse`, list the memberships of protected groups that exist: they stay.
+
 > **AccessRequest joins go through a GroupMembership too.** On an approval the AccessRequest controller creates a
 > `GroupMembership` (named `<request>-join`, in the request's namespace, with NO ownerReference: deleting the request leaves the
 > membership and the user in the group), so the KOG is the only writer of memberships to Keycloak. Its `membership.join` record is the

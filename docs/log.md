@@ -1,5 +1,10 @@
 # Log
 
+## 0.33.0
+
+- `groupMemberships.writers` (new, off by default): installations can limit who may add people to chosen groups. Each writer has a list of the groups it may name in a GroupMembership; the API server checks it (a ValidatingAdmissionPolicy, Kubernetes 1.30 or later). `mode: report` warns and records, `mode: refuse` refuses. Objects that exist stay valid. See the README, "Who may name which group".
+- The CRDs are unchanged.
+
 ## 0.32.0
 
 - More time to stop: the controller's pod has 60 s, the groups service's pod 100 s. What runs ends first, then the waiting audit records are sent (up to 15 s).
