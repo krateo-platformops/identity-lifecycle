@@ -1840,6 +1840,7 @@ header Content-Type: application/json; charset=utf-8
 header X-Content-Type-Options: nosniff
 body "{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"metadata\":{},\"status\":\"Failure\",\"code\":403,\"reason\":\"Forbidden\",\"message\":\"not_an_administrator: you may not read groups\",\"details\":{\"kind\":\"groups\"}}\n"
 log level=INFO msg="groups: refused" code=not_an_administrator method=GET
+audit refused action=group.read group= person=/ code=not_an_administrator reason=not_administrator success=false status=403 GET /identity/v1/groups unknown=false
 == list: rights unknown | GET /identity/v1/groups
 status 503
 header Cache-Control: no-store
@@ -1922,6 +1923,18 @@ header Content-Type: application/json; charset=utf-8
 header X-Content-Type-Options: nosniff
 body "{\"can\":{\"change\":true},\"effectiveWithinSeconds\":3600,\"items\":[{\"id\":\"g1\",\"name\":\"/projects\",\"parentId\":\"\",\"people\":0,\"peopleMore\":false,\"bindings\":0,\"protected\":false,\"fromInstallation\":false,\"allows\":[\"people\",\"describe\",\"delete\",\"createInside\"]},{\"id\":\"g2\",\"name\":\"/projects/orders\",\"parentId\":\"g1\",\"description\":\"Orders\",\"people\":1,\"peopleMore\":false,\"bindings\":0,\"protected\":false,\"fromInstallation\":false,\"allows\":[\"people\",\"describe\",\"delete\",\"createInside\"]}],\"nameRule\":\"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$\",\"nested\":true,\"next\":\"\",\"top\":{\"create\":true}}\n"
 == list: provider unclear PersonByID | GET /identity/v1/groups
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json; charset=utf-8
+header X-Content-Type-Options: nosniff
+body "{\"can\":{\"change\":true},\"effectiveWithinSeconds\":3600,\"items\":[{\"id\":\"g1\",\"name\":\"/projects\",\"parentId\":\"\",\"people\":0,\"peopleMore\":false,\"bindings\":0,\"protected\":false,\"fromInstallation\":false,\"allows\":[\"people\",\"describe\",\"delete\",\"createInside\"]},{\"id\":\"g2\",\"name\":\"/projects/orders\",\"parentId\":\"g1\",\"description\":\"Orders\",\"people\":1,\"peopleMore\":false,\"bindings\":0,\"protected\":false,\"fromInstallation\":false,\"allows\":[\"people\",\"describe\",\"delete\",\"createInside\"]}],\"nameRule\":\"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$\",\"nested\":true,\"next\":\"\",\"top\":{\"create\":true}}\n"
+== list: provider fails MemberOf | GET /identity/v1/groups
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json; charset=utf-8
+header X-Content-Type-Options: nosniff
+body "{\"can\":{\"change\":true},\"effectiveWithinSeconds\":3600,\"items\":[{\"id\":\"g1\",\"name\":\"/projects\",\"parentId\":\"\",\"people\":0,\"peopleMore\":false,\"bindings\":0,\"protected\":false,\"fromInstallation\":false,\"allows\":[\"people\",\"describe\",\"delete\",\"createInside\"]},{\"id\":\"g2\",\"name\":\"/projects/orders\",\"parentId\":\"g1\",\"description\":\"Orders\",\"people\":1,\"peopleMore\":false,\"bindings\":0,\"protected\":false,\"fromInstallation\":false,\"allows\":[\"people\",\"describe\",\"delete\",\"createInside\"]}],\"nameRule\":\"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$\",\"nested\":true,\"next\":\"\",\"top\":{\"create\":true}}\n"
+== list: provider unclear MemberOf | GET /identity/v1/groups
 status 200
 header Cache-Control: no-store
 header Content-Type: application/json; charset=utf-8
@@ -2050,6 +2063,7 @@ header Content-Type: application/json; charset=utf-8
 header X-Content-Type-Options: nosniff
 body "{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"metadata\":{},\"status\":\"Failure\",\"code\":403,\"reason\":\"Forbidden\",\"message\":\"not_an_administrator: you may not read groups\",\"details\":{\"kind\":\"groups\"}}\n"
 log level=INFO msg="groups: refused" code=not_an_administrator method=GET
+audit refused action=group.read group= person=/ code=not_an_administrator reason=not_administrator success=false status=403 GET /identity/v1/groups unknown=false
 == list: one a minute: second | GET /identity/v1/groups
 status 429
 header Cache-Control: no-store
@@ -2090,6 +2104,7 @@ header Content-Type: application/json; charset=utf-8
 header X-Content-Type-Options: nosniff
 body "{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"metadata\":{},\"status\":\"Failure\",\"code\":403,\"reason\":\"Forbidden\",\"message\":\"not_an_administrator: you may not read groups\",\"details\":{\"kind\":\"groups\"}}\n"
 log level=INFO msg="groups: refused" code=not_an_administrator method=GET
+audit refused action=group.read group= person=/ code=not_an_administrator reason=not_administrator success=false status=403 GET /identity/v1/groups/g2 unknown=false
 == detail: rights unknown | GET /identity/v1/groups/g2
 status 503
 header Cache-Control: no-store
@@ -2172,6 +2187,18 @@ header Content-Type: application/json; charset=utf-8
 header X-Content-Type-Options: nosniff
 body "{\"id\":\"g2\",\"name\":\"/projects/orders\",\"parentId\":\"g1\",\"description\":\"Orders\",\"people\":1,\"peopleMore\":false,\"bindings\":0,\"protected\":false,\"fromInstallation\":false,\"allows\":[\"people\",\"describe\",\"delete\",\"createInside\"],\"rules\":[],\"boundTo\":[],\"can\":{\"change\":true}}\n"
 == detail: provider unclear PersonByID | GET /identity/v1/groups/g2
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json; charset=utf-8
+header X-Content-Type-Options: nosniff
+body "{\"id\":\"g2\",\"name\":\"/projects/orders\",\"parentId\":\"g1\",\"description\":\"Orders\",\"people\":1,\"peopleMore\":false,\"bindings\":0,\"protected\":false,\"fromInstallation\":false,\"allows\":[\"people\",\"describe\",\"delete\",\"createInside\"],\"rules\":[],\"boundTo\":[],\"can\":{\"change\":true}}\n"
+== detail: provider fails MemberOf | GET /identity/v1/groups/g2
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json; charset=utf-8
+header X-Content-Type-Options: nosniff
+body "{\"id\":\"g2\",\"name\":\"/projects/orders\",\"parentId\":\"g1\",\"description\":\"Orders\",\"people\":1,\"peopleMore\":false,\"bindings\":0,\"protected\":false,\"fromInstallation\":false,\"allows\":[\"people\",\"describe\",\"delete\",\"createInside\"],\"rules\":[],\"boundTo\":[],\"can\":{\"change\":true}}\n"
+== detail: provider unclear MemberOf | GET /identity/v1/groups/g2
 status 200
 header Cache-Control: no-store
 header Content-Type: application/json; charset=utf-8
@@ -2306,6 +2333,7 @@ header Content-Type: application/json; charset=utf-8
 header X-Content-Type-Options: nosniff
 body "{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"metadata\":{},\"status\":\"Failure\",\"code\":403,\"reason\":\"Forbidden\",\"message\":\"not_an_administrator: you may not read groups\",\"details\":{\"kind\":\"groups\"}}\n"
 log level=INFO msg="groups: refused" code=not_an_administrator method=GET
+audit refused action=group.read group= person=/ code=not_an_administrator reason=not_administrator success=false status=403 GET /identity/v1/groups/g2 unknown=false
 == detail: one a minute: second | GET /identity/v1/groups/g2
 status 429
 header Cache-Control: no-store
@@ -2346,6 +2374,7 @@ header Content-Type: application/json; charset=utf-8
 header X-Content-Type-Options: nosniff
 body "{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"metadata\":{},\"status\":\"Failure\",\"code\":403,\"reason\":\"Forbidden\",\"message\":\"not_an_administrator: you may not read groups\",\"details\":{\"kind\":\"groups\"}}\n"
 log level=INFO msg="groups: refused" code=not_an_administrator method=GET
+audit refused action=group.read group= person=/ code=not_an_administrator reason=not_administrator success=false status=403 GET /identity/v1/groups/g2/people unknown=false
 == people: rights unknown | GET /identity/v1/groups/g2/people
 status 503
 header Cache-Control: no-store
@@ -2434,6 +2463,18 @@ header Content-Type: application/json; charset=utf-8
 header X-Content-Type-Options: nosniff
 body "{\"items\":[{\"id\":\"u3\",\"username\":\"bob\",\"displayName\":\"Bob\",\"atNextSignIn\":\"stays\",\"removable\":true}],\"next\":\"\",\"peopleMore\":false,\"total\":1}\n"
 == people: provider unclear PersonByID | GET /identity/v1/groups/g2/people
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json; charset=utf-8
+header X-Content-Type-Options: nosniff
+body "{\"items\":[{\"id\":\"u3\",\"username\":\"bob\",\"displayName\":\"Bob\",\"atNextSignIn\":\"stays\",\"removable\":true}],\"next\":\"\",\"peopleMore\":false,\"total\":1}\n"
+== people: provider fails MemberOf | GET /identity/v1/groups/g2/people
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json; charset=utf-8
+header X-Content-Type-Options: nosniff
+body "{\"items\":[{\"id\":\"u3\",\"username\":\"bob\",\"displayName\":\"Bob\",\"atNextSignIn\":\"stays\",\"removable\":true}],\"next\":\"\",\"peopleMore\":false,\"total\":1}\n"
+== people: provider unclear MemberOf | GET /identity/v1/groups/g2/people
 status 200
 header Cache-Control: no-store
 header Content-Type: application/json; charset=utf-8
@@ -2568,6 +2609,7 @@ header Content-Type: application/json; charset=utf-8
 header X-Content-Type-Options: nosniff
 body "{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"metadata\":{},\"status\":\"Failure\",\"code\":403,\"reason\":\"Forbidden\",\"message\":\"not_an_administrator: you may not read groups\",\"details\":{\"kind\":\"groups\"}}\n"
 log level=INFO msg="groups: refused" code=not_an_administrator method=GET
+audit refused action=group.read group= person=/ code=not_an_administrator reason=not_administrator success=false status=403 GET /identity/v1/groups/g2/people unknown=false
 == people: one a minute: second | GET /identity/v1/groups/g2/people
 status 429
 header Cache-Control: no-store
@@ -2714,6 +2756,22 @@ body "{\"id\":\"g5\",\"name\":\"/projects/billing\",\"parentId\":\"g1\",\"descri
 audit allowed action=group.create group=/projects/billing person=/ code= reason= success=false status=0 POST /identity/v1/groups unknown=false
 audit done action=group.create group=/projects/billing person=/ code= reason= success=true status=201 POST /identity/v1/groups unknown=false
 == create: provider unclear PersonByID | POST /identity/v1/groups
+status 201
+header Cache-Control: no-store
+header Content-Type: application/json; charset=utf-8
+header X-Content-Type-Options: nosniff
+body "{\"id\":\"g5\",\"name\":\"/projects/billing\",\"parentId\":\"g1\",\"description\":\"Billing\",\"people\":0,\"peopleMore\":false,\"bindings\":0,\"protected\":false,\"fromInstallation\":false,\"allows\":[\"people\",\"describe\",\"delete\",\"createInside\"]}\n"
+audit allowed action=group.create group=/projects/billing person=/ code= reason= success=false status=0 POST /identity/v1/groups unknown=false
+audit done action=group.create group=/projects/billing person=/ code= reason= success=true status=201 POST /identity/v1/groups unknown=false
+== create: provider fails MemberOf | POST /identity/v1/groups
+status 201
+header Cache-Control: no-store
+header Content-Type: application/json; charset=utf-8
+header X-Content-Type-Options: nosniff
+body "{\"id\":\"g5\",\"name\":\"/projects/billing\",\"parentId\":\"g1\",\"description\":\"Billing\",\"people\":0,\"peopleMore\":false,\"bindings\":0,\"protected\":false,\"fromInstallation\":false,\"allows\":[\"people\",\"describe\",\"delete\",\"createInside\"]}\n"
+audit allowed action=group.create group=/projects/billing person=/ code= reason= success=false status=0 POST /identity/v1/groups unknown=false
+audit done action=group.create group=/projects/billing person=/ code= reason= success=true status=201 POST /identity/v1/groups unknown=false
+== create: provider unclear MemberOf | POST /identity/v1/groups
 status 201
 header Cache-Control: no-store
 header Content-Type: application/json; charset=utf-8
@@ -3114,6 +3172,22 @@ header X-Content-Type-Options: nosniff
 body "{\"id\":\"g2\",\"name\":\"/projects/orders\",\"parentId\":\"g1\",\"description\":\"new\",\"peopleMore\":false,\"bindings\":0,\"protected\":false,\"fromInstallation\":false,\"allows\":[\"people\",\"describe\",\"delete\",\"createInside\"]}\n"
 audit allowed action=group.describe group=/projects/orders person=/ code= reason= success=false status=0 PATCH /identity/v1/groups/g2 unknown=false
 audit done action=group.describe group=/projects/orders person=/ code= reason= success=true status=200 PATCH /identity/v1/groups/g2 unknown=false
+== describe: provider fails MemberOf | PATCH /identity/v1/groups/g2
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json; charset=utf-8
+header X-Content-Type-Options: nosniff
+body "{\"id\":\"g2\",\"name\":\"/projects/orders\",\"parentId\":\"g1\",\"description\":\"new\",\"peopleMore\":false,\"bindings\":0,\"protected\":false,\"fromInstallation\":false,\"allows\":[\"people\",\"describe\",\"delete\",\"createInside\"]}\n"
+audit allowed action=group.describe group=/projects/orders person=/ code= reason= success=false status=0 PATCH /identity/v1/groups/g2 unknown=false
+audit done action=group.describe group=/projects/orders person=/ code= reason= success=true status=200 PATCH /identity/v1/groups/g2 unknown=false
+== describe: provider unclear MemberOf | PATCH /identity/v1/groups/g2
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json; charset=utf-8
+header X-Content-Type-Options: nosniff
+body "{\"id\":\"g2\",\"name\":\"/projects/orders\",\"parentId\":\"g1\",\"description\":\"new\",\"peopleMore\":false,\"bindings\":0,\"protected\":false,\"fromInstallation\":false,\"allows\":[\"people\",\"describe\",\"delete\",\"createInside\"]}\n"
+audit allowed action=group.describe group=/projects/orders person=/ code= reason= success=false status=0 PATCH /identity/v1/groups/g2 unknown=false
+audit done action=group.describe group=/projects/orders person=/ code= reason= success=true status=200 PATCH /identity/v1/groups/g2 unknown=false
 == describe: provider fails Rules | PATCH /identity/v1/groups/g2
 status 200
 header Cache-Control: no-store
@@ -3495,6 +3569,18 @@ body ""
 audit allowed action=group.delete group=/projects/orders person=/ code= reason= success=false status=0 DELETE /identity/v1/groups/g2 unknown=false
 audit allowed action=membership.leave group=/projects/orders person=bob/u3 code= reason= success=false status=0 DELETE /identity/v1/groups/g2 unknown=false
 audit done action=group.delete group=/projects/orders person=/ code= reason= success=true status=204 DELETE /identity/v1/groups/g2 unknown=false
+== delete: provider fails MemberOf | DELETE /identity/v1/groups/g2?people=1
+status 204
+body ""
+audit allowed action=group.delete group=/projects/orders person=/ code= reason= success=false status=0 DELETE /identity/v1/groups/g2 unknown=false
+audit allowed action=membership.leave group=/projects/orders person=bob/u3 code= reason= success=false status=0 DELETE /identity/v1/groups/g2 unknown=false
+audit done action=group.delete group=/projects/orders person=/ code= reason= success=true status=204 DELETE /identity/v1/groups/g2 unknown=false
+== delete: provider unclear MemberOf | DELETE /identity/v1/groups/g2?people=1
+status 204
+body ""
+audit allowed action=group.delete group=/projects/orders person=/ code= reason= success=false status=0 DELETE /identity/v1/groups/g2 unknown=false
+audit allowed action=membership.leave group=/projects/orders person=bob/u3 code= reason= success=false status=0 DELETE /identity/v1/groups/g2 unknown=false
+audit done action=group.delete group=/projects/orders person=/ code= reason= success=true status=204 DELETE /identity/v1/groups/g2 unknown=false
 == delete: provider fails Rules | DELETE /identity/v1/groups/g2?people=1
 status 503
 header Cache-Control: no-store
@@ -3802,6 +3888,24 @@ header X-Content-Type-Options: nosniff
 body "{\"id\":\"u4\",\"username\":\"carol\",\"displayName\":\"Carol\",\"atNextSignIn\":\"stays\",\"removable\":true}\n"
 audit allowed action=membership.join group=/projects/orders person=carol/u4 code= reason= success=false status=0 POST /identity/v1/groups/g2/people unknown=false
 audit done action=membership.join group=/projects/orders person=carol/u4 code= reason= success=true status=200 POST /identity/v1/groups/g2/people unknown=false
+== add: provider fails MemberOf | POST /identity/v1/groups/g2/people
+status 503
+header Cache-Control: no-store
+header Content-Type: application/json; charset=utf-8
+header Retry-After: 5
+header X-Content-Type-Options: nosniff
+body "{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"metadata\":{},\"status\":\"Failure\",\"code\":503,\"reason\":\"ServiceUnavailable\",\"message\":\"provider_unavailable: the groups of the person cannot be read right now; nothing was changed\",\"details\":{\"kind\":\"groups\"}}\n"
+log level=WARN msg="groups: provider or cluster did not answer" what="the groups of the person" error="groups: provider unavailable"
+log level=INFO msg="groups: refused" code=provider_unavailable method=POST
+== add: provider unclear MemberOf | POST /identity/v1/groups/g2/people
+status 503
+header Cache-Control: no-store
+header Content-Type: application/json; charset=utf-8
+header Retry-After: 5
+header X-Content-Type-Options: nosniff
+body "{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"metadata\":{},\"status\":\"Failure\",\"code\":503,\"reason\":\"ServiceUnavailable\",\"message\":\"provider_unavailable: the groups of the person cannot be read right now; nothing was changed\",\"details\":{\"kind\":\"groups\"}}\n"
+log level=WARN msg="groups: provider or cluster did not answer" what="the groups of the person" error="groups: the outcome of the change is unknown"
+log level=INFO msg="groups: refused" code=provider_unavailable method=POST
 == add: provider fails Rules | POST /identity/v1/groups/g2/people
 status 200
 header Cache-Control: no-store
@@ -4165,6 +4269,16 @@ header X-Content-Type-Options: nosniff
 body "{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"metadata\":{},\"status\":\"Failure\",\"code\":503,\"reason\":\"ServiceUnavailable\",\"message\":\"provider_unavailable: the person cannot be read right now; nothing was changed\",\"details\":{\"kind\":\"groups\"}}\n"
 log level=WARN msg="groups: provider or cluster did not answer" what="the person" error="groups: the outcome of the change is unknown"
 log level=INFO msg="groups: refused" code=provider_unavailable method=DELETE
+== remove: provider fails MemberOf | DELETE /identity/v1/groups/g2/people/u3
+status 204
+body ""
+audit allowed action=membership.leave group=/projects/orders person=bob/u3 code= reason= success=false status=0 DELETE /identity/v1/groups/g2/people/u3 unknown=false
+audit done action=membership.leave group=/projects/orders person=bob/u3 code= reason= success=true status=204 DELETE /identity/v1/groups/g2/people/u3 unknown=false
+== remove: provider unclear MemberOf | DELETE /identity/v1/groups/g2/people/u3
+status 204
+body ""
+audit allowed action=membership.leave group=/projects/orders person=bob/u3 code= reason= success=false status=0 DELETE /identity/v1/groups/g2/people/u3 unknown=false
+audit done action=membership.leave group=/projects/orders person=bob/u3 code= reason= success=true status=204 DELETE /identity/v1/groups/g2/people/u3 unknown=false
 == remove: provider fails Rules | DELETE /identity/v1/groups/g2/people/u3
 status 204
 body ""
@@ -4438,6 +4552,27 @@ header Content-Type: application/json; charset=utf-8
 header X-Content-Type-Options: nosniff
 body "{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"metadata\":{},\"status\":\"Failure\",\"code\":404,\"reason\":\"NotFound\",\"message\":\"person_not_found: no person signs in as nobody\",\"details\":{\"name\":\"/projects/orders\",\"kind\":\"groups\"}}\n"
 log level=INFO msg="groups: refused" code=person_not_found method=POST
+== add: the account meant | POST /identity/v1/groups/g2/people
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json; charset=utf-8
+header X-Content-Type-Options: nosniff
+body "{\"id\":\"u4\",\"username\":\"carol\",\"displayName\":\"Carol\",\"atNextSignIn\":\"stays\",\"removable\":true}\n"
+audit allowed action=membership.join group=/projects/orders person=carol/u4 code= reason= success=false status=0 POST /identity/v1/groups/g2/people unknown=false
+audit done action=membership.join group=/projects/orders person=carol/u4 code= reason= success=true status=200 POST /identity/v1/groups/g2/people unknown=false
+== add: another account behind the username | POST /identity/v1/groups/g2/people
+status 409
+header Cache-Control: no-store
+header Content-Type: application/json; charset=utf-8
+header X-Content-Type-Options: nosniff
+body "{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"metadata\":{},\"status\":\"Failure\",\"code\":409,\"reason\":\"Conflict\",\"message\":\"person_changed: carol signs in to another account now than the one asked for; nothing was changed\",\"details\":{\"name\":\"/projects/orders\",\"kind\":\"groups\"}}\n"
+log level=INFO msg="groups: refused" code=person_changed method=POST
+== add: already a member | POST /identity/v1/groups/g2/people
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json; charset=utf-8
+header X-Content-Type-Options: nosniff
+body "{\"id\":\"u3\",\"username\":\"bob\",\"displayName\":\"Bob\",\"atNextSignIn\":\"stays\",\"removable\":true,\"alreadyMember\":true}\n"
 == remove: no such person | DELETE /identity/v1/groups/g2/people/nobody
 status 404
 header Cache-Control: no-store
@@ -4453,6 +4588,48 @@ header X-Content-Type-Options: nosniff
 body "{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"metadata\":{},\"status\":\"Failure\",\"code\":409,\"reason\":\"Conflict\",\"message\":\"membership_changed: the membership was changed in the meantime; nothing was changed\",\"details\":{\"kind\":\"groups\"}}\n"
 audit allowed action=membership.leave group=/projects/orders person=bob/u3 code= reason= success=false status=0 DELETE /identity/v1/groups/g2/people/u3 unknown=false
 audit done action=membership.leave group=/projects/orders person=bob/u3 code= reason= success=false status=409 DELETE /identity/v1/groups/g2/people/u3 unknown=false
+== disabled, refused=false: people | GET /identity/v1/groups/g2/people
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json; charset=utf-8
+header X-Content-Type-Options: nosniff
+body "{\"items\":[{\"id\":\"u3\",\"username\":\"bob\",\"displayName\":\"Bob\",\"atNextSignIn\":\"stays\",\"removable\":true}],\"next\":\"\",\"peopleMore\":false,\"total\":1}\n"
+== disabled, refused=false: add carol | POST /identity/v1/groups/g2/people
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json; charset=utf-8
+header X-Content-Type-Options: nosniff
+body "{\"id\":\"u4\",\"username\":\"carol\",\"displayName\":\"Carol\",\"atNextSignIn\":\"stays\",\"removable\":true}\n"
+audit allowed action=membership.join group=/projects/orders person=carol/u4 code= reason= success=false status=0 POST /identity/v1/groups/g2/people unknown=false
+audit done action=membership.join group=/projects/orders person=carol/u4 code= reason= success=true status=200 POST /identity/v1/groups/g2/people unknown=false
+== disabled, refused=false: add bob | POST /identity/v1/groups/g2/people
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json; charset=utf-8
+header X-Content-Type-Options: nosniff
+body "{\"id\":\"u3\",\"username\":\"bob\",\"displayName\":\"Bob\",\"atNextSignIn\":\"stays\",\"removable\":true,\"alreadyMember\":true}\n"
+== disabled, refused=true: people | GET /identity/v1/groups/g2/people
+status 200
+header Cache-Control: no-store
+header Content-Type: application/json; charset=utf-8
+header X-Content-Type-Options: nosniff
+body "{\"items\":[{\"id\":\"u3\",\"username\":\"bob\",\"displayName\":\"Bob\",\"atNextSignIn\":\"stays\",\"removable\":true,\"disabled\":true}],\"next\":\"\",\"peopleMore\":false,\"total\":1}\n"
+== disabled, refused=true: add carol | POST /identity/v1/groups/g2/people
+status 409
+header Cache-Control: no-store
+header Content-Type: application/json; charset=utf-8
+header X-Content-Type-Options: nosniff
+body "{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"metadata\":{},\"status\":\"Failure\",\"code\":409,\"reason\":\"Conflict\",\"message\":\"person_disabled: carol is disabled, so they cannot be added to a group\",\"details\":{\"name\":\"/projects/orders\",\"kind\":\"groups\",\"causes\":[{\"reason\":\"PersonDisabled\",\"field\":\"username\",\"message\":\"carol is disabled, so they cannot be added to a group\"}]}}\n"
+log level=INFO msg="groups: refused" code=person_disabled method=POST
+audit refused action=membership.join group=/projects/orders person=carol/u4 code=person_disabled reason= success=false status=409 POST /identity/v1/groups/g2/people unknown=false
+== disabled, refused=true: add bob | POST /identity/v1/groups/g2/people
+status 409
+header Cache-Control: no-store
+header Content-Type: application/json; charset=utf-8
+header X-Content-Type-Options: nosniff
+body "{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"metadata\":{},\"status\":\"Failure\",\"code\":409,\"reason\":\"Conflict\",\"message\":\"person_disabled: bob is disabled, so they cannot be added to a group\",\"details\":{\"name\":\"/projects/orders\",\"kind\":\"groups\",\"causes\":[{\"reason\":\"PersonDisabled\",\"field\":\"username\",\"message\":\"bob is disabled, so they cannot be added to a group\"}]}}\n"
+log level=INFO msg="groups: refused" code=person_disabled method=POST
+audit refused action=membership.join group=/projects/orders person=bob/u3 code=person_disabled reason= success=false status=409 POST /identity/v1/groups/g2/people unknown=false
 == not configured | /identity/v1/groups
 status 501
 body "{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"metadata\":{},\"status\":\"Failure\",\"code\":501,\"reason\":\"NotImplemented\",\"message\":\"not_configured: groups are not configured on this installation\",\"details\":{\"kind\":\"groups\"}}\n"
