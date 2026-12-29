@@ -49,6 +49,8 @@ jobs:
           context: .
           push: true
           tags: ${{ env.IMAGE }}:${{ env.VERSION }}
+          build-args: |
+            VERSION=${{ env.VERSION }}
           provenance: false
 
       - name: Verify the binary actually runs
@@ -63,6 +65,13 @@ jobs:
             exit 1
           fi
           echo "manager starts OK"
+          # The version the program writes into its audit records is the image's.
+          got=$(docker run --rm --entrypoint /bin/manager "${IMAGE}:${VERSION}" version)
+          if [ "$got" != "$VERSION" ]; then
+            echo "::error::/bin/manager says version '$got', the image is ${VERSION}"
+            exit 1
+          fi
+          echo "version OK: $got"
 
       - name: Verify anonymous pullability
         run: |

@@ -3,6 +3,7 @@
 ## 0.31.1
 
 - The two web interfaces that browser pages call are described by OpenAPI 3.1 documents, which the services serve themselves: the access-request intake at `GET /request-access/api/v1/openapi.json` (no sign-in) and the groups service at `GET <groups.prefix>/openapi.json` (the same sign-in and rights as the list of groups). `info.version` is the program's version. No new setting, and no change to what the other routes answer. Tests compare each document with the routes, the Go types of the bodies and the handlers' real answers, and CI checks that both are valid OpenAPI 3.1.
+- A released image knows its version: `service.version` of the spans and audit records and `info.version` of the two documents. `/bin/manager version` prints it.
 
 ## 0.31.0
 
