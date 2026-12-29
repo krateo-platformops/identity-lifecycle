@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/krateo-platformops/audit"
 	"github.com/krateo-platformops/plumbing/env"
 	"github.com/krateo-platformops/plumbing/jwtutil"
 	"github.com/krateo-platformops/provider-runtime/pkg/logging"
@@ -70,6 +71,7 @@ func Main(args []string, build string, providers map[string]ProviderFactory) int
 		level = slog.LevelDebug
 	}
 	logger := slog.New(logging.NewOTelHandler(level, os.Stderr, "Identity Lifecycle Groups"))
+	slog.SetDefault(logger)
 
 	names, err := NewNameRule(*nameRule)
 	if err != nil {
@@ -130,22 +132,30 @@ func Main(args []string, build string, providers map[string]ProviderFactory) int
 
 	reg := prometheus.NewRegistry()
 	acks := auditing.NewAcks()
-	lp, shutdown, err := telemetry.Setup(context.Background(), build, telemetry.WithAcks(acks), telemetry.WithQueueSize(AuditQueueSize))
-	if err != nil {
-		logger.Error("Cannot setup OTel telemetry", "error", err.Error())
-		return 1
-	}
-	defer func() { _ = shutdown(context.Background()) }()
 	mp, err := auditing.MeterProvider(reg)
 	if err != nil {
 		logger.Error("Cannot setup the audit metrics", "error", err.Error())
 		return 1
 	}
 	defer func() { _ = mp.Shutdown(context.Background()) }()
+	// The library's export queue, writer class action. It does not wait for room: see AuditQueueSize.
+	gaps := &auditing.GapSink{}
+	lp, shutdown, err := telemetry.Setup(context.Background(), build, telemetry.WithAcks(acks), telemetry.WithMeterProvider(mp),
+		telemetry.WithAuditQueue(audit.WriterAction, gaps.Report, auditQueueBytes, AuditQueueSize), telemetry.WithAuditQueueNoWait())
+	if err != nil {
+		logger.Error("Cannot setup OTel telemetry", "error", err.Error())
+		return 1
+	}
+	defer func() {
+		sctx, cancel := context.WithTimeout(context.Background(), auditShutdownTimeout)
+		defer cancel()
+		_ = shutdown(sctx)
+	}()
 	var rec Recorder
 	if lp != nil {
 		// The service writes under its own scope and writer class (action); the controller's emitter is another one.
 		em := auditing.NewActionEmitter(lp, mp)
+		gaps.Set(em)
 		rec = EmitterRecorder{Em: em, Acks: acks, Flush: lp.ForceFlush, Server: *baseURL}
 	} else {
 		// Without an audit trail no change is made: the allowed record cannot be handed over.
@@ -176,6 +186,15 @@ func Main(args []string, build string, providers map[string]ProviderFactory) int
 	}
 	return serve(logger, *listen, *metricsListen, reg, svc.Handler(), build)
 }
+
+const (
+	// auditQueueBytes is the library's estimate of the records' size, 512 bytes of framing each: AuditQueueSize records of up to 2 KiB fit.
+	auditQueueBytes = 32 << 20
+	// drainTimeout is how long an open request may take at a stop: a change has 10 s for its intents and execTimeout at the provider.
+	drainTimeout = 75 * time.Second
+	// auditShutdownTimeout is what the queue gets after that. Both are less than the pod's terminationGracePeriodSeconds (100 in the chart).
+	auditShutdownTimeout = 15 * time.Second
+)
 
 // parseProtected reads the JSON array of protected groups; blank entries are an error, not skipped.
 func parseProtected(s string) ([]string, error) {
@@ -220,9 +239,11 @@ func serve(logger *slog.Logger, listen, metricsListen string, reg *prometheus.Re
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
+	drained := make(chan struct{})
 	go func() {
+		defer close(drained)
 		<-ctx.Done()
-		sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		sctx, cancel := context.WithTimeout(context.Background(), drainTimeout)
 		defer cancel()
 		_ = hs.Shutdown(sctx)
 		_ = ms.Shutdown(sctx)
@@ -232,5 +253,7 @@ func serve(logger *slog.Logger, listen, metricsListen string, reg *prometheus.Re
 		logger.Error("Groups server failed", "error", err.Error())
 		return 1
 	}
+	// ListenAndServe returns as soon as the shutdown begins.
+	<-drained
 	return 0
 }

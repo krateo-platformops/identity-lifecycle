@@ -27,6 +27,8 @@ spec:
         {{- include "identity-lifecycle.selectorLabels" . | nindent 8 }}
     spec:
       serviceAccountName: {{ include "identity-lifecycle.serviceAccountName" . }}
+      # The controller lets its passes end (30 s) and then sends the audit records that wait (15 s).
+      terminationGracePeriodSeconds: 60
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       containers:

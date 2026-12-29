@@ -3,7 +3,9 @@ package telemetry
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -263,4 +265,92 @@ func TestQueueSplitsARefusedBatchAndWritesAGap(t *testing.T) {
 	}
 	(&at.Harness{Meters: r.meters}).AssertAllAllowed(t)
 	r.gapsAlone.CheckAuditschemaFor(t, audit.WriterController, 1, audit.KeyGapCount)
+}
+
+// lastLine runs f with the default logger caught and returns the attributes of the last line, which has to be StoppedMessage.
+func lastLine(t *testing.T, f func()) (slog.Level, map[string]int64) {
+	t.Helper()
+	var b bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&b, nil)))
+	defer slog.SetDefault(prev)
+	f()
+	lines := bytes.Split(bytes.TrimSpace(b.Bytes()), []byte("\n"))
+	var l struct {
+		Msg   string     `json:"msg"`
+		Level slog.Level `json:"level"`
+		Stop  *int64     `json:"notSentAtStop"`
+		All   *int64     `json:"notSentSinceStart"`
+	}
+	if err := json.Unmarshal(lines[len(lines)-1], &l); err != nil || l.Msg != StoppedMessage || l.Stop == nil || l.All == nil {
+		t.Fatalf("the last line is %s (%v)", lines[len(lines)-1], err)
+	}
+	return l.Level, map[string]int64{"stop": *l.Stop, "all": *l.All}
+}
+
+// The last line says how many records the stop could not send: none while the receiver answers, all that wait when it does not.
+func TestTheLastLineCountsWhatTheStopCouldNotSend(t *testing.T) {
+	for _, away := range []bool{false, true} {
+		r := &logsReceiver{}
+		r.away.Store(away)
+		srv := httptest.NewServer(r)
+		t.Setenv(EnvEnabled, "true")
+		t.Setenv(EnvOTLPEndpoint, srv.URL)
+		t.Setenv(EnvOTLPTracesEndpoint, "")
+		t.Setenv(EnvOTLPLogsEndpoint, "")
+		prevTP, prevProp := otel.GetTracerProvider(), otel.GetTextMapPropagator()
+		level, n := lastLine(t, func() {
+			lp, shutdown, err := Setup(context.Background(), "test", WithAuditQueue(audit.WriterController, nil, 1<<20, 1000))
+			if err != nil {
+				t.Fatal(err)
+			}
+			emitN(auditing.NewProviderEmitter(lp, "system:serviceaccount:krateo-system:identity-lifecycle", nil), "a", "b", "c")
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			begin := time.Now()
+			_ = shutdown(ctx)
+			if d := time.Since(begin); d > 8*time.Second {
+				t.Errorf("the shutdown took %s with a limit of 2 s", d)
+			}
+		})
+		otel.SetTracerProvider(prevTP)
+		otel.SetTextMapPropagator(prevProp)
+		srv.Close()
+		want, wantLevel := int64(0), slog.LevelInfo
+		if away {
+			want, wantLevel = 3, slog.LevelWarn
+		}
+		if n["stop"] != want || n["all"] != want || level != wantLevel {
+			t.Errorf("receiver away %t: %v at %s, want %d at %s", away, n, level, want, wantLevel)
+		}
+		if !away && r.count("a")+r.count("b")+r.count("c") != 3 {
+			t.Error("the stop did not send the three records")
+		}
+	}
+}
+
+// With WithAuditQueueNoWait a record that finds the queue full is given up at once.
+func TestAFullQueueDoesNotHoldTheCaller(t *testing.T) {
+	r := &logsReceiver{}
+	r.away.Store(true)
+	srv := httptest.NewServer(r)
+	defer srv.Close()
+	t.Setenv(EnvEnabled, "true")
+	t.Setenv(EnvOTLPEndpoint, srv.URL)
+	t.Setenv(EnvOTLPTracesEndpoint, "")
+	t.Setenv(EnvOTLPLogsEndpoint, "")
+	prevTP, prevProp := otel.GetTracerProvider(), otel.GetTextMapPropagator()
+	defer func() { otel.SetTracerProvider(prevTP); otel.SetTextMapPropagator(prevProp) }()
+	lp, shutdown, err := Setup(context.Background(), "test", WithAuditQueue(audit.WriterController, nil, 1<<20, 2), WithAuditQueueNoWait())
+	if err != nil {
+		t.Fatal(err)
+	}
+	begin := time.Now()
+	emitN(auditing.NewProviderEmitter(lp, "system:serviceaccount:krateo-system:identity-lifecycle", nil), "a", "b", "c", "d", "e")
+	if d := time.Since(begin); d > time.Second {
+		t.Errorf("five records into a queue of two took %s", d)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	_ = shutdown(ctx)
 }

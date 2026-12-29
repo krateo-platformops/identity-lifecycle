@@ -46,6 +46,15 @@ tests:
       - hasDocuments:
           count: 0
 
+  - it: gives the service 100 seconds to stop (75 for open requests, 15 for the records)
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - equal:
+          path: spec.template.spec.terminationGracePeriodSeconds
+          value: 100
+
   - it: renders a ServiceAccount, ClusterRole, binding, Deployment, two Services, a NetworkPolicy and a route
     asserts:
       - hasDocuments:

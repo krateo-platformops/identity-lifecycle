@@ -1,5 +1,13 @@
 # Log
 
+## 0.32.0
+
+- More time to stop: the controller's pod has 60 s, the groups service's pod 100 s. What runs ends first, then the waiting audit records are sent (up to 15 s).
+- The groups service uses the audit library's export queue, as the controller and the events reader do.
+- The last line of the log is `audit: stopped`, with `notSentAtStop`, the number of audit records the stop could not send any more, and `notSentSinceStart`.
+- The lines of the audit queue have the format of all other lines.
+- Audit library 0.36.0. No new setting and no CRD change.
+
 ## 0.31.1
 
 - The two web interfaces that browser pages call are described by OpenAPI 3.1 documents, which the services serve themselves: the access-request intake at `GET /request-access/api/v1/openapi.json` (no sign-in) and the groups service at `GET <groups.prefix>/openapi.json` (the same sign-in and rights as the list of groups). `info.version` is the program's version. No new setting, and no change to what the other routes answer. Tests compare each document with the routes, the Go types of the bodies and the handlers' real answers, and CI checks that both are valid OpenAPI 3.1.

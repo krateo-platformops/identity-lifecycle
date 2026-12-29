@@ -97,6 +97,8 @@ spec:
         app.kubernetes.io/component: groups
     spec:
       serviceAccountName: {{ .serviceAccountName }}
+      # An open change may take 75 s to end; then the service sends the audit records that wait (15 s).
+      terminationGracePeriodSeconds: 100
       securityContext:
         {{- toYaml $.Values.podSecurityContext | nindent 8 }}
       containers:

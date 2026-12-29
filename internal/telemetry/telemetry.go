@@ -72,6 +72,10 @@ const (
 	ServiceName = "krateo-identity-lifecycle"
 )
 
+// StoppedMessage is the message of the last line of a program with an audit queue: how many records the stop could not send any more
+// (notSentAtStop; 0 when every one was accepted) and how many could not be sent since the start, that number included.
+const StoppedMessage = "audit: stopped"
+
 // ShutdownFunc flushes and stops a telemetry pipeline. Always non-nil so the
 // caller can `defer shutdown(ctx)` unconditionally; it is a no-op when the
 // pipeline was not enabled.
@@ -89,6 +93,7 @@ type auditQueue struct {
 	writer               audit.Writer
 	gap                  func(context.Context, audit.Gap)
 	maxBytes, maxRecords int
+	noWait               bool
 }
 
 // WithAuditQueue sends the audit records through the audit library's export queue of the given writer class instead of the SDK's batch
@@ -99,6 +104,16 @@ type auditQueue struct {
 func WithAuditQueue(w audit.Writer, gap func(context.Context, audit.Gap), maxBytes, maxRecords int) Option {
 	return func(o *setupOptions) {
 		o.queue = &auditQueue{writer: w, gap: gap, maxBytes: maxBytes, maxRecords: maxRecords}
+	}
+}
+
+// WithAuditQueueNoWait makes a record that finds the queue full count as not sent at once, instead of after the library's wait of 2 s: for a
+// caller that writes many records in a row and is told by the acknowledgements that one was not taken. It follows WithAuditQueue.
+func WithAuditQueueNoWait() Option {
+	return func(o *setupOptions) {
+		if o.queue != nil {
+			o.queue.noWait = true
+		}
 	}
 }
 
@@ -201,6 +216,7 @@ func Setup(ctx context.Context, build string, opts ...Option) (*sdklog.LoggerPro
 		exporter = auditing.AckExporter(logExp, so.acks)
 	}
 	var processor sdklog.Processor
+	var queue *audit.Queue
 	if q := so.queue; q != nil {
 		qo := []audit.QueueOption{audit.WithQueueWriter(q.writer), audit.WithQueueLimits(q.maxBytes, q.maxRecords), audit.WithQueueLogger(slog.Default())}
 		if q.gap != nil {
@@ -209,7 +225,11 @@ func Setup(ctx context.Context, build string, opts ...Option) (*sdklog.LoggerPro
 		if so.mp != nil {
 			qo = append(qo, audit.WithQueueMeterProvider(so.mp))
 		}
-		processor = audit.NewQueue(exporter, qo...)
+		if q.noWait {
+			qo = append(qo, audit.WithQueueWait(0))
+		}
+		queue = audit.NewQueue(exporter, qo...)
+		processor = queue
 	} else {
 		var batchOpts []sdklog.BatchProcessorOption
 		if so.queueSize > 0 {
@@ -226,6 +246,14 @@ func Setup(ctx context.Context, build string, opts ...Option) (*sdklog.LoggerPro
 		// Flush logs first (audit is the system of record), then traces.
 		errLog := lp.Shutdown(c)
 		errTrace := tp.Shutdown(c)
+		if queue != nil {
+			atStop, all := queue.NotSentBy(audit.GapShutdown), queue.NotSent()
+			level := slog.LevelInfo
+			if atStop > 0 {
+				level = slog.LevelWarn
+			}
+			slog.Log(context.WithoutCancel(c), level, StoppedMessage, "notSentAtStop", atStop, "notSentSinceStart", all)
+		}
 		if errLog != nil {
 			return errLog
 		}
