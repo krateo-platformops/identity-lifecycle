@@ -95,6 +95,9 @@ jobs:
           version: v3.19.0
       - name: the chart renders under the values.yaml of its previous releases (an upgrade that carries old values)
         run: python3 hack/check-old-values.py
+      - name: text fields are checked and quoted
+        # Renders the chart for every text field of values.schema.json: about a minute.
+        run: python3 hack/check-text-fields.py
       - name: generated files and both CRD copies are what the generator writes now
         run: make generate && git diff --exit-code -- crds helm/identity-lifecycle-crds apis
       - name: CRDs in the CRD chart match crds/ (one source, no drift)
@@ -232,8 +235,8 @@ jobs:
             --set-json 'podSecurityContext={"runAsNonRoot":true,"runAsUser":1000,"runAsGroup":2000}' \
             --set-json 'securityContext={"allowPrivilegeEscalation":false,"readOnlyRootFilesystem":false,"capabilities":{"drop":["ALL","NET_RAW"]}}' \
             --set-json 'extraEnv=[{"name":"PLAIN","value":"v"},{"name":"S","valueFrom":{"secretKeyRef":{"name":"s","key":"k","optional":true}}},{"name":"C","valueFrom":{"configMapKeyRef":{"name":"c","key":"k","optional":false}}},{"name":"F","valueFrom":{"fieldRef":{"apiVersion":"v1","fieldPath":"metadata.name"}}}]')
-          for want in 'cpu: "1"' 'memory: 128Mi' 'runAsGroup: 2000' 'readOnlyRootFilesystem: false' '- NET_RAW' \
-            'name: PLAIN' 'optional: true' 'optional: false' 'fieldPath: metadata.name'; do
+          for want in '"cpu":"1"' '"memory":"128Mi"' '"runAsGroup":2000' '"readOnlyRootFilesystem":false' '"NET_RAW"' \
+            '"name":"PLAIN"' '"optional":true' '"optional":false' '"fieldPath":"metadata.name"'; do
             if ! grep -qF -- "$want" <<<"$out"; then
               echo "::error::'$want' did not render"; exit 1
             fi

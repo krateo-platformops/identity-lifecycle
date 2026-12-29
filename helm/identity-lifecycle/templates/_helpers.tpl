@@ -32,6 +32,23 @@ Service account name
 {{- end }}
 
 {{/*
+A list or map as YAML on one line (JSON is YAML), whole and unchanged or not at all: a text that the YAML parser would lose or change
+stops the render, naming its key. Takes a dict: key (the path in the values) and value.
+*/}}
+{{- define "identity-lifecycle.yaml" -}}
+{{- $json := dict "value" .value | toJson -}}
+{{- if ne $json ($json | fromYaml | toJson) -}}
+{{- fail (printf "%s cannot be written as YAML: check its text for control characters" .key) -}}
+{{- end -}}
+{{- toJson .value -}}
+{{- end }}
+
+{{/* A text inside a single-quoted CEL string literal, with the escapes that CEL shares with JSON. */}}
+{{- define "identity-lifecycle.celText" -}}
+{{- toJson . | trimPrefix "\"" | trimSuffix "\"" | replace "'" "\\'" -}}
+{{- end }}
+
+{{/*
 The AccessRequest controller's settings (IDENTITY_LIFECYCLE_AR_*), from .Values.accessRequest.
 Required values fail the render when the controller is enabled without them.
 */}}

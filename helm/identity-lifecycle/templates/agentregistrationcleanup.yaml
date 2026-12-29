@@ -54,7 +54,7 @@ roleRef:
   name: {{ include "identity-lifecycle.name" $ }}-agent-registration-idp
 subjects:
   - kind: ServiceAccount
-    name: {{ include "identity-lifecycle.serviceAccountName" $ }}
+    name: {{ include "identity-lifecycle.serviceAccountName" $ | quote }}
     namespace: {{ $.Release.Namespace }}
 {{- end }}
 {{- end }}

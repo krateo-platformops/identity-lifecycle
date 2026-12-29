@@ -58,7 +58,7 @@ by() { grep -l -- "$1" "$docs"/*.yaml | xargs grep -l -- "$2" || true; }
 # accessrequests).
 role=$(by '^kind: Role$' 'name: identity-lifecycle-intake$')
 [ "$(wc -l <<<"$role" | tr -d ' ')" = 1 ] || err "want one intake Role, got: $role"
-grep -q '^  namespace: krateo-access-requests$' "$role" || err "the intake Role is not in the requests' namespace"
+grep -q '^  namespace: "krateo-access-requests"$' "$role" || err "the intake Role is not in the requests' namespace"
 [ "$(grep -c 'verbs:' "$role")" = 2 ] || err "the intake Role does not have exactly two rules"
 grep -A1 'resources: \["accessrequestsubmissions"\]$' "$role" | grep -q 'verbs: \["create"\]$' || err "the intake may not just create submissions"
 grep -A1 'resources: \["accessrequestconfirmations"\]$' "$role" | grep -q 'verbs: \["create", "get", "delete"\]$' || err "the intake's confirmation verbs are not [create, get, delete]"
@@ -81,7 +81,7 @@ grep -A4 'serviceAccountToken:' "$ctrl" | grep -q 'audience: authn' || err "no p
 # authn's mapping: exactly one, the controller's ServiceAccount, never the intake's.
 maps=$(grep -l '^apiVersion: serviceaccount.authn.krateo.io/v1alpha1$' "$docs"/*.yaml || true)
 [ "$(wc -w <<<"$maps" | tr -d ' ')" = 1 ] || err "want one authn mapping, got: $maps"
-grep -A2 'serviceAccountRef:' $maps | grep -q 'name: identity-lifecycle-controller$' || err "the mapping does not name the controller's ServiceAccount"
+grep -A2 'serviceAccountRef:' $maps | grep -q 'name: "identity-lifecycle-controller"$' || err "the mapping does not name the controller's ServiceAccount"
 grep -q 'identity-lifecycle-intake' $maps && err "the intake is opted in to the username check"
 grep -A1 'usernameCheck:' $maps | grep -q 'allowed: true' || err "the mapping does not allow the username check"
 grep -q 'groups:' $maps && err "the mapping carries groups"
@@ -110,7 +110,7 @@ vpol=$(by '^kind: NamespacedValidatingPolicy$' 'access-request-decided-by')
 for f in "$mpol" "$vpol"; do
   [ -n "$f" ] || { err "a decided-by CEL policy is missing"; continue; }
   grep -q '^apiVersion: policies.kyverno.io/v1$' "$f" || err "$f: not policies.kyverno.io/v1"
-  grep -q '^  namespace: krateo-access-requests$' "$f" || err "$f: not in the requests' namespace"
+  grep -q '^  namespace: "krateo-access-requests"$' "$f" || err "$f: not in the requests' namespace"
   grep -q 'failurePolicy: Fail' "$f" || err "$f: fails open"
 done
 if [ -n "$mpol" ]; then
@@ -134,7 +134,7 @@ fi
 ptrole=$(by '^kind: Role$' 'name: identity-lifecycle-prior-trial$')
 [ "$(wc -l <<<"$ptrole" | tr -d ' ')" = 1 ] || err "want one prior-trial Role, got: $ptrole"
 if [ -n "$ptrole" ]; then
-  grep -q '^  namespace: krateo-system$' "$ptrole" || err "the prior-trial Role is not in krateo-system"
+  grep -q '^  namespace: "krateo-system"$' "$ptrole" || err "the prior-trial Role is not in krateo-system"
   [ "$(grep -c 'apiGroups' "$ptrole")" = 1 ] || err "the prior-trial Role has more than one rule"
   grep -q 'resources: \["configmaps"\]' "$ptrole" || err "the prior-trial Role is not on configmaps only"
   grep -q 'resourceNames: \["trial-ledger", "tenant-plans"\]' "$ptrole" || err "the prior-trial Role does not name its two ConfigMaps"
@@ -203,7 +203,7 @@ aby() { grep -l -- "$1" "$adocs"/*.yaml | xargs grep -l -- "$2" || true; }
 crole=$(aby '^kind: Role$' 'name: identity-lifecycle-agent-client-requests$')
 [ -n "$crole" ] || err "no controller Role for agentclientrequests"
 if [ -n "$crole" ]; then
-  grep -q '^  namespace: krateo-access-requests$' "$crole" || err "the agentclientrequests Role is not in the requests' namespace"
+  grep -q '^  namespace: "krateo-access-requests"$' "$crole" || err "the agentclientrequests Role is not in the requests' namespace"
   grep -A1 'resources: \["keycloakclientenablements"\]$' "$crole" | grep -q 'verbs: \["create", "get", "list", "watch", "patch"\]$' || err "keycloakclientenablements verbs are not [create get list watch patch]"
   grep -E '"(delete|update)"' "$crole" | grep -B1 -q 'keycloakclientenablements' && err "the controller may update or delete a KeycloakClientEnablement"
 fi

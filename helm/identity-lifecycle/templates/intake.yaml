@@ -28,7 +28,7 @@
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: {{ $in.serviceAccountName }}
+  name: {{ $in.serviceAccountName | quote }}
   namespace: {{ $.Release.Namespace }}
   labels:
     {{- include "identity-lifecycle.labels" $ | nindent 4 }}
@@ -44,7 +44,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: {{ $name }}-intake
-  namespace: {{ .namespace }}
+  namespace: {{ .namespace | quote }}
   labels:
     {{- include "identity-lifecycle.labels" $ | nindent 4 }}
 rules:
@@ -59,7 +59,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: {{ $name }}-intake
-  namespace: {{ .namespace }}
+  namespace: {{ .namespace | quote }}
   labels:
     {{- include "identity-lifecycle.labels" $ | nindent 4 }}
 roleRef:
@@ -68,7 +68,7 @@ roleRef:
   name: {{ $name }}-intake
 subjects:
   - kind: ServiceAccount
-    name: {{ $in.serviceAccountName }}
+    name: {{ $in.serviceAccountName | quote }}
     namespace: {{ $.Release.Namespace }}
 ---
 apiVersion: apps/v1
@@ -94,16 +94,14 @@ spec:
         {{- include "identity-lifecycle.intakeSelectorLabels" $ | nindent 8 }}
         app.kubernetes.io/component: intake
     spec:
-      serviceAccountName: {{ $in.serviceAccountName }}
-      securityContext:
-        {{- toYaml $.Values.podSecurityContext | nindent 8 }}
+      serviceAccountName: {{ $in.serviceAccountName | quote }}
+      securityContext: {{ include "identity-lifecycle.yaml" (dict "key" "podSecurityContext" "value" $.Values.podSecurityContext) }}
       containers:
         - name: intake
-          image: "{{ $.Values.image.repository }}:{{ $.Values.image.tag }}"
-          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          image: {{ printf "%s:%s" $.Values.image.repository $.Values.image.tag | quote }}
+          imagePullPolicy: {{ $.Values.image.pullPolicy | quote }}
           args: ["intake"]
-          securityContext:
-            {{- toYaml $.Values.securityContext | nindent 12 }}
+          securityContext: {{ include "identity-lifecycle.yaml" (dict "key" "securityContext" "value" $.Values.securityContext) }}
           env:
             - name: IDENTITY_LIFECYCLE_INTAKE_LISTEN
               value: ":8090"
@@ -191,8 +189,7 @@ spec:
             httpGet:
               path: /healthz
               port: http
-          resources:
-            {{- toYaml $in.resources | nindent 12 }}
+          resources: {{ include "identity-lifecycle.yaml" (dict "key" "accessRequest.intake.resources" "value" $in.resources) }}
           {{- if or $in.hubspotWebhook.enabled (include "identity-lifecycle.consentActive" $) }}
           volumeMounts:
             {{- if $in.hubspotWebhook.enabled }}
@@ -301,8 +298,8 @@ spec:
             matchLabels:
               gateway.networking.k8s.io/gateway-name: {{ $gwName | quote }}
         {{- end }}
-        {{- with .extraFrom }}
-        {{- toYaml . | nindent 8 }}
+        {{- range .extraFrom }}
+        - {{ include "identity-lifecycle.yaml" (dict "key" "accessRequest.intake.networkPolicy.extraFrom" "value" .) }}
         {{- end }}
       ports:
         - protocol: TCP
@@ -314,8 +311,7 @@ spec:
             matchLabels:
               kubernetes.io/metadata.name: {{ $met.namespace | default $.Release.Namespace | quote }}
           podSelector:
-            matchLabels:
-              {{- toYaml $met.podLabels | nindent 14 }}
+            matchLabels: {{ include "identity-lifecycle.yaml" (dict "key" "accessRequest.intake.networkPolicy.metrics.podLabels" "value" $met.podLabels) }}
       ports:
         - protocol: TCP
           port: metrics

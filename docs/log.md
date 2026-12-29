@@ -1,5 +1,9 @@
 # Log
 
+## 0.33.1
+
+- Text fields are checked and quoted: the templates quote them, and a list or map that cannot be written as YAML unchanged stops the render, naming its key. The rendered objects are unchanged. No new setting and no CRD change.
+
 ## 0.33.0
 
 - `groupMemberships.writers` (new, off by default): installations can limit who may add people to chosen groups. Each writer has a list of the groups it may name in a GroupMembership; the API server checks it (a ValidatingAdmissionPolicy, Kubernetes 1.30 or later). `mode: report` warns and records, `mode: refuse` refuses. Objects that exist stay valid. See the README, "Who may name which group".
