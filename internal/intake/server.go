@@ -14,6 +14,7 @@
 //	POST /request-access/api/v1/confirmations     submit the chosen username
 //	POST /request-access/api/v1/resend            email the confirmation link again (always 202)
 //	GET  /request-access/api/v1/config            the confirmation link's lifetime, and the consent texts offered (not secret)
+//	GET  /request-access/api/v1/openapi.json      the OpenAPI document of the routes above (openapi.json)
 //
 // No CORS headers are ever sent: a cross-origin browser request fails its
 // preflight.
@@ -34,6 +35,7 @@ import (
 	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/consent"
 	"github.com/krateo-platformops/identity-lifecycle/internal/naming"
+	"github.com/krateo-platformops/identity-lifecycle/internal/openapi"
 	"golang.org/x/time/rate"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -48,20 +50,58 @@ const (
 	PathSubmit   = "/request-access/api/v1/confirmations"
 	PathResend   = "/request-access/api/v1/resend"
 	PathConfig   = "/request-access/api/v1/config"
+	PathOpenAPI  = "/request-access/api/v1/openapi.json"
 	PathHealth   = "/healthz"
 )
+
+// The bodies of the answers. Their fields are in openapi.json, and a test compares the two.
+
+// statusAnswer says only that a form was received.
+type statusAnswer struct {
+	Status string `json:"status"`
+}
+
+// errorAnswer is a refusal with nothing but its sentence.
+type errorAnswer struct {
+	Error string `json:"error"`
+}
+
+// invalidAnswer names the fields that are not valid; Rule is the username rule that is broken.
+type invalidAnswer struct {
+	Error  string   `json:"error"`
+	Fields []string `json:"fields"`
+	Rule   string   `json:"rule,omitempty"`
+}
+
+// consentAnswer is the refusal of a consent version.
+type consentAnswer struct {
+	Error  string   `json:"error"`
+	Code   string   `json:"code"`
+	Fields []string `json:"fields"`
+}
+
+// linkAnswer answers a username check or a submit; Username only with the status filed.
+type linkAnswer struct {
+	Status   string  `json:"status"`
+	Username *string `json:"username,omitempty"`
+}
+
+func line(v any) []byte {
+	b, _ := json.Marshal(v)
+	return append(b, '\n')
+}
 
 // The response bodies. Accepted is the same bytes for every accepted, duplicate
 // or honeypot submission.
 var (
-	bodyAccepted     = []byte(`{"status":"received"}` + "\n")
-	bodyTooLarge     = []byte(`{"error":"request too large"}` + "\n")
-	bodyUnsupported  = []byte(`{"error":"unsupported media type"}` + "\n")
-	bodyMethod       = []byte(`{"error":"method not allowed"}` + "\n")
-	bodyRateLimited  = []byte(`{"error":"too many requests"}` + "\n")
-	bodyUnavailable  = []byte(`{"error":"temporarily unavailable"}` + "\n")
-	bodyUnauthorized = []byte(`{"error":"unauthorized"}` + "\n")
-	bodyNotFound     = []byte(`{"error":"not found"}` + "\n")
+	bodyAccepted     = line(statusAnswer{"received"})
+	bodyTooLarge     = line(errorAnswer{"request too large"})
+	bodyUnsupported  = line(errorAnswer{"unsupported media type"})
+	bodyMethod       = line(errorAnswer{"method not allowed"})
+	bodyRateLimited  = line(errorAnswer{"too many requests"})
+	bodyUnavailable  = line(errorAnswer{"temporarily unavailable"})
+	bodyUnauthorized = line(errorAnswer{"unauthorized"})
+	bodyNotFound     = line(errorAnswer{"not found"})
 )
 
 // A Kube is the intake's API client: its ServiceAccount may create
@@ -133,6 +173,8 @@ type Config struct {
 	TrustedProxies []*net.IPNet
 	// Rules are the static username rules.
 	Rules UsernameRules
+	// Version is the program's version, served as the OpenAPI document's info.version.
+	Version string
 
 	// HubSpotSecret returns the HubSpot app's client secret (the webhook's
 	// signing secret); nil, or an empty secret, disables the webhook route.
@@ -154,6 +196,9 @@ type Server struct {
 	token         *limiter   // per token, on the checks
 	resendPair    bucketPair // resends
 	cfgBuckets    bucketPair // the config route
+	docBuckets    bucketPair // the OpenAPI document, its own buckets: reading it takes nothing from the others
+	document      []byte
+	endpoints     map[string]endpoint // by path: what ServeHTTP routes
 	holds         chan struct{}
 	metrics       *Metrics
 	log           func(msg string, kv ...any)
@@ -231,7 +276,7 @@ func New(cfg Config, kube Kube, log func(msg string, kv ...any)) *Server {
 		log = func(string, ...any) {}
 	}
 	page := newPair(cfg.PageRatePerMinute, cfg.PageBurst, cfg.PageGlobalRatePerMinute, cfg.PageGlobalBurst)
-	return &Server{
+	s := &Server{
 		cfg: cfg, kube: kube,
 		form:          newPair(cfg.RatePerMinute, cfg.Burst, cfg.GlobalRatePerMinute, cfg.GlobalBurst),
 		page:          page,
@@ -241,7 +286,11 @@ func New(cfg Config, kube Kube, log func(msg string, kv ...any)) *Server {
 		token:         newLimiter(cfg.TokenChecksPerMinute, cfg.TokenBurst),
 		holds:         make(chan struct{}, cfg.MaxHolds),
 		metrics:       NewMetrics(), log: log, now: time.Now,
+		docBuckets: newPair(configRatePerMinute, configBurst, configGlobalRatePerMinute, configGlobalBurst),
+		document:   openapi.WithVersion(document, cfg.Version),
 	}
+	s.endpoints = s.routes()
+	return s
 }
 
 // Metrics are the intake's counters, served by Handler on the metrics port.
@@ -258,6 +307,8 @@ func route(path string) string {
 		return "resend"
 	case PathConfig:
 		return "config"
+	case PathOpenAPI:
+		return "openapi"
 	case PathChecks:
 		return "check"
 	case PathSubmit:
@@ -275,36 +326,56 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Set("Cache-Control", "no-store")
 	h.Set("X-Content-Type-Options", "nosniff")
 
-	switch r.URL.Path {
-	case PathHealth:
-		if r.Method != http.MethodGet {
-			s.reply(w, http.StatusMethodNotAllowed, bodyMethod)
-			return
-		}
-		s.reply(w, http.StatusOK, []byte(`{"status":"ok"}`+"\n"))
-	case PathRequests:
-		s.guard(w, r, s.form, s.portal)
-	case PathChecks:
-		s.guard(w, r, s.page, s.check)
-	case PathSubmit:
-		s.guard(w, r, s.page, s.submit)
-	case PathResend:
-		if s.cfg.ResendDisabled {
-			s.reply(w, http.StatusNotFound, bodyNotFound)
-			return
-		}
-		s.guard(w, r, s.resendPair, s.resend)
-	case PathConfig:
-		s.config(w, r)
-	case PathHubSpot:
-		if !s.webhookEnabled() {
-			s.reply(w, http.StatusNotFound, bodyNotFound)
-			return
-		}
-		s.guard(w, r, s.hubspotBucket, s.hubspot)
-	default:
+	e, ok := s.endpoints[r.URL.Path]
+	if !ok {
 		s.reply(w, http.StatusNotFound, bodyNotFound)
+		return
 	}
+	e.serve(w, r)
+}
+
+// An endpoint is one route: the only method it takes, and its handler, which refuses the others.
+type endpoint struct {
+	method string
+	serve  http.HandlerFunc
+}
+
+// routes is every path the intake answers. openapi.json describes those under /request-access/api/,
+// and a test reads this table to compare the two.
+func (s *Server) routes() map[string]endpoint {
+	post := func(b bucketPair, next func(http.ResponseWriter, *http.Request, []byte)) endpoint {
+		return endpoint{http.MethodPost, func(w http.ResponseWriter, r *http.Request) { s.guard(w, r, b, next) }}
+	}
+	// only answers 404, as an unknown path does, while the route is off.
+	only := func(on func() bool, e endpoint) endpoint {
+		serve := e.serve
+		e.serve = func(w http.ResponseWriter, r *http.Request) {
+			if !on() {
+				s.reply(w, http.StatusNotFound, bodyNotFound)
+				return
+			}
+			serve(w, r)
+		}
+		return e
+	}
+	return map[string]endpoint{
+		PathHealth:   {http.MethodGet, s.health},
+		PathRequests: post(s.form, s.portal),
+		PathChecks:   post(s.page, s.check),
+		PathSubmit:   post(s.page, s.submit),
+		PathResend:   only(func() bool { return !s.cfg.ResendDisabled }, post(s.resendPair, s.resend)),
+		PathConfig:   {http.MethodGet, s.config},
+		PathHubSpot:  only(s.webhookEnabled, post(s.hubspotBucket, s.hubspot)),
+		PathOpenAPI:  {http.MethodGet, s.openAPI},
+	}
+}
+
+func (s *Server) health(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		s.reply(w, http.StatusMethodNotAllowed, bodyMethod)
+		return
+	}
+	s.reply(w, http.StatusOK, line(statusAnswer{"ok"}))
 }
 
 func (s *Server) webhookEnabled() bool {
@@ -587,11 +658,7 @@ func statusCode(err error) int32 {
 }
 
 func (s *Server) invalid(w http.ResponseWriter, fields []string) {
-	b, _ := json.Marshal(struct {
-		Error  string   `json:"error"`
-		Fields []string `json:"fields"`
-	}{"invalid request", fields})
-	s.reply(w, http.StatusBadRequest, append(b, '\n'))
+	s.reply(w, http.StatusBadRequest, line(invalidAnswer{Error: "invalid request", Fields: fields}))
 }
 
 func (s *Server) logWarn(msg string, kv ...any) {

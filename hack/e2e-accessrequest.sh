@@ -137,6 +137,7 @@ trap cleanup EXIT
 FAILS=0; PASSES=0
 pass() { echo "PASS  $*"; PASSES=$((PASSES+1)); }
 fail() { echo "FAIL  $*"; FAILS=$((FAILS+1)); }
+. "$ROOT/hack/openapi-rows.sh"
 expect() { if [ "$1" = "$2" ]; then pass "$3"; else fail "$3 (got '$1', want '$2')"; fi; }
 step() { echo; echo "== $(date -u +%H:%M:%SZ) $* =="; }
 waitFor() { local t=$1; shift; for _ in $(seq 1 "$t"); do "$@" >/dev/null 2>&1 && return 0; sleep 2; done; return 1; }
@@ -827,6 +828,14 @@ hold_for_form() {
 pf krateo-system svc/identity-lifecycle-intake 18090 80
 IN=http://localhost:18090/request-access/api/v1/requests
 waitFor 30 curl -sf -o /dev/null http://localhost:18090/healthz || { fail "intake port-forward"; exit 1; }
+# The served OpenAPI document: the file of this tree, and its paths and methods are the ones the running intake routes.
+if [ -z "${UPGRADE_FROM:-}" ]; then
+  openapi_rows "the intake" python3 "$ROOT/hack/openapi-served.py" http://localhost:18090 /request-access/api/v1/openapi.json "$ROOT/internal/intake/openapi.json"
+  # OPENAPI_GATEWAY=1: the same through the chart's own route on a real gateway (it installs Envoy Gateway).
+  if [ -n "${OPENAPI_GATEWAY:-}" ]; then
+    openapi_rows "the intake through the gateway" bash "$ROOT/hack/openapi-route.sh" "$W/identity-lifecycle" "$W/values.yaml"
+  fi
+fi
 [ -z "${CONSENT_FORM_HOLD:-}" ] || [ "${CONSENT_FORM_HOLD_AT:-}" != start ] || { hold_for_form; [ -z "${CONSENT_FORM_HOLD_EXIT:-}" ] || exit 0; }
 CTRL_POD=$(kubectl -n krateo-system get pod -l app.kubernetes.io/name=identity-lifecycle -o jsonpath='{.items[0].metadata.name}')
 pf krateo-system "pod/$CTRL_POD" 18081 8080

@@ -135,10 +135,10 @@ func (s *Server) sweepLoop(ctx context.Context, every time.Duration) {
 }
 
 // limiters are every per-client limiter of the intake: the forms, the page's
-// checks and submits, the resends, the config route and the per-token checks.
+// checks and submits, the resends, the config route, the OpenAPI document and the per-token checks.
 func (s *Server) limiters() []*limiter {
 	var out []*limiter
-	for _, l := range []*limiter{s.form.client, s.page.client, s.resendPair.client, s.cfgBuckets.client, s.hubspotBucket.client, s.token} {
+	for _, l := range []*limiter{s.form.client, s.page.client, s.resendPair.client, s.cfgBuckets.client, s.docBuckets.client, s.hubspotBucket.client, s.token} {
 		if l != nil {
 			out = append(out, l)
 		}

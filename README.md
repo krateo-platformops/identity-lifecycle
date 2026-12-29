@@ -2123,6 +2123,20 @@ registration, labels it and sets the request as its owner, and patches only a CR
 reference (a CR of the same name it did not create is ignored). Deciders cannot touch the CR at all: their one
 write is the decision of a request, which Kyverno attributes.
 
+## OpenAPI documents
+
+The two web interfaces that browser pages call are described by OpenAPI 3.1 documents, served by the services themselves; the version in a document is the program's.
+
+### Access-request intake
+
+`GET /request-access/api/v1/openapi.json`, without a sign-in. The file is [internal/intake/openapi.json](internal/intake/openapi.json).
+
+### Groups service
+
+`GET <groups.prefix>/openapi.json` (by default `/identity/v1/groups/openapi.json`), with the same sign-in and rights as the list of groups. The paths in it carry the configured prefix. The file is [internal/groups/openapi.json](internal/groups/openapi.json).
+
+A route or a field changes together with its document: `go test` fails otherwise.
+
 ## Keycloak 26.8.2 and later: the client needs `kc-admin-api`
 
 From 26.8.2 on Keycloak's Admin REST API accepts a token only if it was issued for that API. Every client identity-lifecycle

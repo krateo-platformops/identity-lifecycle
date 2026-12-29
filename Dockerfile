@@ -25,8 +25,9 @@ COPY main.go main.go
 COPY apis/ apis/
 COPY internal/ internal/
 
-# Build
-RUN CGO_ENABLED=0 GO111MODULE=on go build -a -o /bin/manager main.go && \
+# Build. VERSION is the program's version: service.version of its spans and audit records, info.version of the served documents.
+ARG VERSION=dev
+RUN CGO_ENABLED=0 GO111MODULE=on go build -a -ldflags "-X main.build=${VERSION}" -o /bin/manager main.go && \
     strip /bin/manager
 
 # Deployment environment

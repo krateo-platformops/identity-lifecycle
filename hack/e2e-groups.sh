@@ -13,6 +13,7 @@ set -uo pipefail
 : "${AUTHN_E2E_DIR:?}" "${IL_CHART_DIR:?}" "${IL_IMAGE:?}" "${NS:?}" "${WORKDIR:?}" "${KC_URL:?}" "${AUTHN_URL:?}" "${TEST_PASSWORD:?}" "${TOTP_SEED:?}"
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/audit-lines.sh"
+. "$HERE/openapi-rows.sh"
 W=$WORKDIR/groups; mkdir -p "$W"
 OUT=${OUT:-$W/out}; mkdir -p "$OUT"
 read -ra CURL_X <<<"${KC_CURL_ARGS:-}"
@@ -439,6 +440,9 @@ G POST "" "$ERIN_EXCH" "$ORIGIN" '{"name":"erin-group"}'; want "erin has no righ
 G POST "" "$EXCH" "" '{"name":"x"}';           want "no Origin" 403 wrong_origin
 G POST "" "$EXCH" "https://evil.example.com" '{"name":"x"}'; want "another Origin" 403 wrong_origin
 G POST "" "$EXCH" "$ORIGIN.evil.example.com" '{"name":"x"}'; want "a lookalike Origin" 403 wrong_origin
+
+# The served OpenAPI document: the file of this tree, and its paths and methods are the ones the running service routes.
+openapi_rows "the configured prefix" env OPENAPI_TOKEN="$SESSION" OPENAPI_OTHER_TOKEN="$ERIN" python3 "$HERE/openapi-served.py" "${GURL%"$PREFIX"}" "$PREFIX/openapi.json" "$HERE/../internal/groups/openapi.json"
 
 step "reading"
 G GET "?limit=500" "$SESSION"
@@ -1110,6 +1114,20 @@ eq "$(reads alice | jq length)" "$AL0" "audit: a read that is answered leaves no
 for _ in $(seq 2 12); do G GET "" "$ERIN"; done
 eq "$H" 403 "the twelfth read is refused as the first"
 eq "$(( $(reads erin | jq length) - ER0 ))" 10 "audit: twelve refused reads within the hour leave ten records"
+
+step "another groups.prefix: the served document carries it, and its paths are the ones routed"
+OTHER_PREFIX=/team/v2/groups
+printf 'groups:\n  prefix: %s\n' "$OTHER_PREFIX" > "$W/prefix.yaml"
+savelog
+helm upgrade il "$W/chart" -n "$NS" -f "$W/values.yaml" -f "$W/proxy.yaml" -f "$W/netpol.yaml" -f "$W/prefix.yaml" --wait --timeout 5m > "$W/il8.log" 2>&1 && pass "upgrade with groups.prefix $OTHER_PREFIX" || fail "upgrade: $(tail -3 "$W/il8.log")"
+regroups
+signin alice && SESSION=$TOK
+signin erin && ERIN=$TOK
+openapi_rows "another prefix" env OPENAPI_TOKEN="$SESSION" OPENAPI_OTHER_TOKEN="$ERIN" python3 "$HERE/openapi-served.py" "${GURL%"$PREFIX"}" "$OTHER_PREFIX/openapi.json" "$HERE/../internal/groups/openapi.json"
+eq "$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $SESSION" "$GURL/openapi.json")" 404 "openapi with another prefix: nothing is at the default one"
+savelog
+helm upgrade il "$W/chart" -n "$NS" -f "$W/values.yaml" -f "$W/proxy.yaml" -f "$W/netpol.yaml" --wait --timeout 5m > "$W/il9.log" 2>&1 && pass "the prefix back to the test's" || fail "upgrade back: $(tail -3 "$W/il9.log")"
+regroups
 
 step "the identity provider is down: nothing is read as empty"
 kubectl -n "$NS" scale deploy/keycloak --replicas=0 >/dev/null; sleep 8

@@ -54,6 +54,12 @@ jobs:
           go vet -tags integration ./...
       - name: unit
         run: go test -race -count=1 ./...
+      - name: the served documents are valid OpenAPI 3.1
+        run: |
+          set -euo pipefail
+          for f in internal/intake/openapi.json internal/groups/openapi.json; do
+            pipx run --spec openapi-spec-validator==0.7.2 openapi-spec-validator --schema 3.1 "$f"
+          done
 
   generated:
     # The deepcopy files and the CRDs are generated (make generate: controller-gen, the version pinned in go.mod,

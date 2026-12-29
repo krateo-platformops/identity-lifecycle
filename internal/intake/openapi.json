@@ -1,0 +1,893 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Access requests",
+    "version": "0.0.0-unreleased",
+    "description": "The public interface behind the request-access pages. No sign-in."
+  },
+  "servers": [
+    {
+      "url": "/"
+    }
+  ],
+  "security": [],
+  "paths": {
+    "/request-access/api/v1/requests": {
+      "post": {
+        "operationId": "createAccessRequest",
+        "summary": "Send the access request form",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AccessRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "The form was received.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Received"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body, or the fields named, are not valid.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequest"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A consent text does not match what is offered.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConsentRefusal"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "The request is too large.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "The body is not application/json.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Try again later.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Temporarily unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/request-access/api/v1/hubspot": {
+      "post": {
+        "operationId": "createAccessRequestFromCrm",
+        "summary": "Send an access request from a CRM workflow",
+        "description": "Receives a signed call from the CRM. Only when the CRM is configured.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CrmRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "The form was received.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Received"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body, or the fields named, are not valid.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequest"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "The request is not accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not offered here.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A consent text does not match what is offered.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConsentRefusal"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "The request is too large.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "The body is not application/json.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Try again later.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Temporarily unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/request-access/api/v1/username-checks": {
+      "post": {
+        "operationId": "checkUsername",
+        "summary": "Check a username, with the emailed link",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LinkRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The answer to the check.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LinkAnswer"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body, or the fields named, are not valid.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequest"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "The request is too large.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "The body is not application/json.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Try again later.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Temporarily unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/request-access/api/v1/confirmations": {
+      "post": {
+        "operationId": "confirmAccessRequest",
+        "summary": "Submit the chosen username, with the emailed link",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LinkRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The answer to the submission.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LinkAnswer"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body, or the fields named, are not valid.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequest"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "The request is too large.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "The body is not application/json.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Try again later.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Temporarily unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/request-access/api/v1/resend": {
+      "post": {
+        "operationId": "resendConfirmation",
+        "summary": "Ask for the confirmation email again",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResendRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Received"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body, or the fields named, are not valid.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequest"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not offered here.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "The request is too large.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "The body is not application/json.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Try again later.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Temporarily unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/request-access/api/v1/config": {
+      "get": {
+        "operationId": "getConfig",
+        "summary": "Read the settings the request pages need",
+        "responses": {
+          "200": {
+            "description": "The settings.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Config"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not offered here.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Try again later.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/request-access/api/v1/openapi.json": {
+      "get": {
+        "operationId": "getOpenAPI",
+        "summary": "Read this document",
+        "responses": {
+          "200": {
+            "description": "This document.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Try again later.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "AccessRequest": {
+        "type": "object",
+        "properties": {
+          "firstName": {
+            "type": "string"
+          },
+          "lastName": {
+            "type": "string"
+          },
+          "email": {
+            "type": "string"
+          },
+          "company": {
+            "type": "string"
+          },
+          "country": {
+            "type": "string",
+            "description": "A two-letter country code."
+          },
+          "phone": {
+            "type": "string",
+            "description": "An international phone number, or empty."
+          },
+          "useCase": {
+            "type": "string"
+          },
+          "consentProcessing": {
+            "type": "boolean"
+          },
+          "consentNewsletter": {
+            "type": "boolean"
+          },
+          "processingConsentVersion": {
+            "type": "string",
+            "description": "The version of the consent text shown, where the settings offer texts."
+          },
+          "newsletterConsentVersion": {
+            "type": "string",
+            "description": "The version of the consent text shown, where the settings offer texts."
+          }
+        },
+        "required": [
+          "company",
+          "consentProcessing",
+          "country",
+          "email",
+          "firstName",
+          "lastName",
+          "useCase"
+        ]
+      },
+      "CrmRequest": {
+        "type": "object",
+        "properties": {
+          "hs_object_id": {
+            "type": [
+              "string",
+              "boolean",
+              "number"
+            ]
+          },
+          "firstname": {
+            "type": [
+              "string",
+              "boolean",
+              "number"
+            ]
+          },
+          "lastname": {
+            "type": [
+              "string",
+              "boolean",
+              "number"
+            ]
+          },
+          "email": {
+            "type": [
+              "string",
+              "boolean",
+              "number"
+            ]
+          },
+          "company": {
+            "type": [
+              "string",
+              "boolean",
+              "number"
+            ]
+          },
+          "country": {
+            "type": [
+              "string",
+              "boolean",
+              "number"
+            ]
+          },
+          "phone": {
+            "type": [
+              "string",
+              "boolean",
+              "number"
+            ]
+          },
+          "krateo_demo_use_case": {
+            "type": [
+              "string",
+              "boolean",
+              "number"
+            ]
+          },
+          "consent_processing": {
+            "type": [
+              "string",
+              "boolean",
+              "number"
+            ]
+          },
+          "consent_newsletter": {
+            "type": [
+              "string",
+              "boolean",
+              "number"
+            ]
+          },
+          "consent_processing_version": {
+            "type": [
+              "string",
+              "boolean",
+              "number"
+            ]
+          },
+          "consent_newsletter_version": {
+            "type": [
+              "string",
+              "boolean",
+              "number"
+            ]
+          }
+        },
+        "required": [
+          "company",
+          "consent_processing",
+          "country",
+          "email",
+          "firstname",
+          "hs_object_id",
+          "krateo_demo_use_case",
+          "lastname"
+        ]
+      },
+      "LinkRequest": {
+        "type": "object",
+        "properties": {
+          "submission": {
+            "type": "string",
+            "description": "Taken from the emailed link."
+          },
+          "token": {
+            "type": "string",
+            "description": "Taken from the emailed link."
+          },
+          "username": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "submission",
+          "token",
+          "username"
+        ],
+        "additionalProperties": false
+      },
+      "ResendRequest": {
+        "type": "object",
+        "properties": {
+          "email": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "email"
+        ],
+        "additionalProperties": false
+      },
+      "Received": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "received"
+            ]
+          }
+        },
+        "required": [
+          "status"
+        ]
+      },
+      "Error": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "error"
+        ]
+      },
+      "InvalidRequest": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "fields": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "rule": {
+            "type": "string",
+            "enum": [
+              "length",
+              "charset",
+              "dns-label",
+              "reserved"
+            ],
+            "description": "The username rule that is not met."
+          }
+        },
+        "required": [
+          "error",
+          "fields"
+        ]
+      },
+      "ConsentRefusal": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string",
+            "enum": [
+              "ConsentTextChanged",
+              "ConsentNotOffered"
+            ]
+          },
+          "fields": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "code",
+          "error",
+          "fields"
+        ]
+      },
+      "LinkAnswer": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "available",
+              "unavailable",
+              "limit",
+              "expired",
+              "retry",
+              "filed"
+            ]
+          },
+          "username": {
+            "type": "string",
+            "description": "The username submitted, with the status filed."
+          }
+        },
+        "required": [
+          "status"
+        ]
+      },
+      "Config": {
+        "type": "object",
+        "properties": {
+          "confirmationTtlSeconds": {
+            "type": "integer"
+          },
+          "resendEnabled": {
+            "type": "boolean"
+          },
+          "resendIntervalSeconds": {
+            "type": "integer"
+          },
+          "consent": {
+            "$ref": "#/components/schemas/ConsentTexts"
+          }
+        },
+        "required": [
+          "confirmationTtlSeconds",
+          "resendEnabled"
+        ]
+      },
+      "ConsentTexts": {
+        "type": "object",
+        "properties": {
+          "defaultLanguage": {
+            "type": "string"
+          },
+          "processing": {
+            "$ref": "#/components/schemas/ConsentPurpose"
+          },
+          "newsletter": {
+            "$ref": "#/components/schemas/ConsentPurpose"
+          }
+        },
+        "required": [
+          "defaultLanguage",
+          "processing"
+        ]
+      },
+      "ConsentPurpose": {
+        "type": "object",
+        "properties": {
+          "current": {
+            "type": "string"
+          },
+          "texts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ConsentText"
+            }
+          }
+        },
+        "required": [
+          "current",
+          "texts"
+        ]
+      },
+      "ConsentText": {
+        "type": "object",
+        "properties": {
+          "version": {
+            "type": "string",
+            "description": "Send this value with the form."
+          },
+          "language": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "noticeUrl": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "language",
+          "text",
+          "version"
+        ]
+      }
+    }
+  }
+}

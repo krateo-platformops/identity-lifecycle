@@ -55,10 +55,16 @@ const (
 )
 
 // build is the service.version stamped on spans and audit records. Overridden
-// at link time (-ldflags "-X main.build=...").
+// at link time (-ldflags "-X main.build=...", the image's build argument VERSION).
 var build = "dev"
 
 func main() {
+	// `identity-lifecycle version` prints the program's version and nothing else.
+	if len(os.Args) > 1 && os.Args[1] == "version" {
+		fmt.Println(build)
+		return
+	}
+
 	// `identity-lifecycle intake` runs the public access-request intake, its
 	// own Deployment with its own least-privilege ServiceAccount.
 	if len(os.Args) > 1 && os.Args[1] == "intake" {

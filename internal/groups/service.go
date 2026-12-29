@@ -49,8 +49,11 @@ type Service struct {
 	Names     NameRule
 	Log       *slog.Logger
 	Now       func() time.Time
+	// Version is the program's version, served as the OpenAPI document's info.version.
+	Version string
 
 	once   sync.Once
+	docs   *limiter // the OpenAPI document's own: reading it takes nothing from a person's reads
 	reads  *limiter
 	writes *limiter
 	// readRefusals bounds the records of refused reads: a token that is refused can be sent again and again.
@@ -75,6 +78,7 @@ func (s *Service) init() {
 		if s.Names.re == nil {
 			s.Names, _ = NewNameRule("")
 		}
+		s.docs = newLimiter(s.Settings.ReadsPerMinute, s.Now)
 		s.reads = newLimiter(s.Settings.ReadsPerMinute, s.Now)
 		s.writes = newLimiter(s.Settings.ChangesPerMinute, s.Now)
 		s.readRefusals = newWindowLimiter(refusedReadRecords, time.Hour, s.Now)
@@ -89,6 +93,19 @@ func (s *Service) Handler() http.Handler {
 	if p == "" {
 		return mux
 	}
+	s.register(mux, p)
+	return mux
+}
+
+// A router takes the service's routes: the mux, and in a test what reads them.
+type router interface {
+	HandleFunc(pattern string, handler func(http.ResponseWriter, *http.Request))
+}
+
+// register is every route of the service, under p. openapi.json describes them, and a test compares the two.
+// An id has no dot (ValidID), so the document's path is no group's.
+func (s *Service) register(mux router, p string) {
+	mux.HandleFunc("GET "+p+OpenAPIName, s.openAPI(p))
 	mux.HandleFunc("GET "+p, s.read(RightList, s.list))
 	mux.HandleFunc("GET "+p+"/{id}", s.read(RightGet, s.detail))
 	mux.HandleFunc("GET "+p+"/{id}/people", s.read(RightListPeople, s.people))
@@ -97,7 +114,6 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("DELETE "+p+"/{id}", s.mutate(ActionDelete, s.remove))
 	mux.HandleFunc("POST "+p+"/{id}/people", s.mutate(ActionJoin, s.addPerson))
 	mux.HandleFunc("DELETE "+p+"/{id}/people/{personId}", s.mutate(ActionLeave, s.removePerson))
-	return mux
 }
 
 // refusedReadRecords is how many records of refused reads one person and group get in an hour (per replica), as the audit library asks
@@ -199,6 +215,12 @@ type call struct {
 
 // read wraps a read handler: token, rights, rate limit.
 func (s *Service) read(right Right, h func(w http.ResponseWriter, c *call) *Refusal) http.HandlerFunc {
+	s.init()
+	return s.readWith(s.reads, right, h)
+}
+
+// readWith is read with the given limiter.
+func (s *Service) readWith(reads *limiter, right Right, h func(w http.ResponseWriter, c *call) *Refusal) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		s.init()
 		id, ref := s.authenticate(r, false)
@@ -206,7 +228,7 @@ func (s *Service) read(right Right, h func(w http.ResponseWriter, c *call) *Refu
 			s.refusal(w, r, id, ActionRead, "", ref)
 			return
 		}
-		if ok, retry := s.reads.allow(id.Username); !ok {
+		if ok, retry := reads.allow(id.Username); !ok {
 			x := refuse(CodeTooMany, "slow down")
 			x.RetryAfter = retry
 			s.refusal(w, r, id, ActionRead, "", x)

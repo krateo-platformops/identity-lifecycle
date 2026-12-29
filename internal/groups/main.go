@@ -172,6 +172,7 @@ func Main(args []string, build string, providers map[string]ProviderFactory) int
 		Protected: prot,
 		Names:     names,
 		Log:       logger,
+		Version:   build,
 	}
 	return serve(logger, *listen, *metricsListen, reg, svc.Handler(), build)
 }

@@ -1,0 +1,1441 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Groups",
+    "version": "0.0.0-unreleased",
+    "description": "The identity provider's groups, listed and changed live."
+  },
+  "servers": [
+    {
+      "url": "/"
+    }
+  ],
+  "security": [
+    {
+      "bearer": []
+    }
+  ],
+  "paths": {
+    "/identity/v1/groups": {
+      "get": {
+        "operationId": "listGroups",
+        "summary": "List the groups",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            },
+            "description": "How many to answer with."
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "The value of next in the previous answer."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of groups.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GroupList"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request is not valid. The message starts with the code: bad_request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Sign in first. The message starts with the code: not_signed_in.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The message starts with the code: not_an_administrator.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Try again later.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "The groups service is not set up. The message starts with the code: not_configured.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Temporarily unavailable. The message starts with the code: provider_unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "createGroup",
+        "summary": "Create a group",
+        "description": "A change needs a token made for this service, with a recent second factor, sent from the portal.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewGroup"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The new group.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Group"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request is not valid. The message starts with the code: bad_request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Sign in first. The message starts with the code: not_signed_in.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The message starts with the code: not_an_administrator, wrong_origin, full_names_needed, protected_group, from_installation_settings, reserved_group. When a second factor is needed, the message is the platform's step-up marker instead.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found. The message starts with the code: not_found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The message starts with the code: already_exists.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The name is not accepted. The message starts with the code: invalid_name.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Try again later.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "The groups service is not set up. The message starts with the code: not_configured.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Temporarily unavailable. The message starts with the code: provider_unavailable, or outcome_unknown when the change may or may not have been made.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/identity/v1/groups/{id}": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          },
+          "description": "The id of a group."
+        }
+      ],
+      "get": {
+        "operationId": "getGroup",
+        "summary": "Read a group",
+        "responses": {
+          "200": {
+            "description": "The group.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GroupDetail"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Sign in first. The message starts with the code: not_signed_in.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The message starts with the code: not_an_administrator.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found. The message starts with the code: not_found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Try again later.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "The groups service is not set up. The message starts with the code: not_configured.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Temporarily unavailable. The message starts with the code: provider_unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "operationId": "describeGroup",
+        "summary": "Change the description of a group",
+        "description": "A change needs a token made for this service, with a recent second factor, sent from the portal.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GroupDescription"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The group.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Group"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request is not valid. The message starts with the code: bad_request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Sign in first. The message starts with the code: not_signed_in.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The message starts with the code: not_an_administrator, wrong_origin, full_names_needed, protected_group, from_installation_settings. When a second factor is needed, the message is the platform's step-up marker instead.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found. The message starts with the code: not_found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Try again later.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "The groups service is not set up. The message starts with the code: not_configured.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Temporarily unavailable. The message starts with the code: provider_unavailable, or outcome_unknown when the change may or may not have been made.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "deleteGroup",
+        "summary": "Delete a group",
+        "description": "A change needs a token made for this service, with a recent second factor, sent from the portal.",
+        "parameters": [
+          {
+            "name": "people",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            },
+            "description": "The number of people you saw in the group."
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The group is deleted."
+          },
+          "400": {
+            "description": "The request is not valid. The message starts with the code: bad_request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Sign in first. The message starts with the code: not_signed_in.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The message starts with the code: not_an_administrator, wrong_origin, full_names_needed, protected_group, from_installation_settings. When a second factor is needed, the message is the platform's step-up marker instead.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found. The message starts with the code: not_found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The message starts with the code: in_use, people_changed or too_many_people.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Try again later.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "The groups service is not set up. The message starts with the code: not_configured.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Temporarily unavailable. The message starts with the code: provider_unavailable, or outcome_unknown when the change may or may not have been made.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/identity/v1/groups/{id}/people": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          },
+          "description": "The id of a group."
+        }
+      ],
+      "get": {
+        "operationId": "listPeople",
+        "summary": "List the people of a group",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            },
+            "description": "How many to answer with."
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "The value of next in the previous answer."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of people.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PeopleList"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request is not valid. The message starts with the code: bad_request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Sign in first. The message starts with the code: not_signed_in.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The message starts with the code: not_an_administrator.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found. The message starts with the code: not_found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Try again later.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "The groups service is not set up. The message starts with the code: not_configured.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Temporarily unavailable. The message starts with the code: provider_unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "addPerson",
+        "summary": "Add a person to a group",
+        "description": "A change needs a token made for this service, with a recent second factor, sent from the portal.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewMember"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The person.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Person"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request is not valid. The message starts with the code: bad_request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Sign in first. The message starts with the code: not_signed_in.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The message starts with the code: not_an_administrator, wrong_origin, full_names_needed, protected_group, reserved_group. When a second factor is needed, the message is the platform's step-up marker instead.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found. The message starts with the code: not_found or person_not_found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Nothing was changed. The message starts with the code: person_changed, when the username signs in to another account than personId names, or person_disabled, when the account is disabled and such a person is not added.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Try again later.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "The groups service is not set up. The message starts with the code: not_configured.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Temporarily unavailable. The message starts with the code: provider_unavailable, or outcome_unknown when the change may or may not have been made.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/identity/v1/groups/{id}/people/{personId}": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          },
+          "description": "The id of a group."
+        },
+        {
+          "name": "personId",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          },
+          "description": "The id of a person."
+        }
+      ],
+      "delete": {
+        "operationId": "removePerson",
+        "summary": "Remove a person from a group",
+        "description": "A change needs a token made for this service, with a recent second factor, sent from the portal.",
+        "responses": {
+          "204": {
+            "description": "The person is removed."
+          },
+          "401": {
+            "description": "Sign in first. The message starts with the code: not_signed_in.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The message starts with the code: not_an_administrator, wrong_origin, full_names_needed, protected_group, from_installation_settings. When a second factor is needed, the message is the platform's step-up marker instead.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found. The message starts with the code: not_found or person_not_found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The message starts with the code: membership_changed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Try again later.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "The groups service is not set up. The message starts with the code: not_configured.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Temporarily unavailable. The message starts with the code: provider_unavailable, or outcome_unknown when the change may or may not have been made.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/identity/v1/groups/openapi.json": {
+      "get": {
+        "operationId": "getOpenAPI",
+        "summary": "Read this document",
+        "responses": {
+          "200": {
+            "description": "This document.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Sign in first. The message starts with the code: not_signed_in.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The message starts with the code: not_an_administrator.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Try again later.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "The groups service is not set up. The message starts with the code: not_configured.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Temporarily unavailable. The message starts with the code: provider_unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearer": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "JWT"
+      }
+    },
+    "schemas": {
+      "Group": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string",
+            "description": "The full name."
+          },
+          "parentId": {
+            "type": "string",
+            "description": "Empty for a group at the top."
+          },
+          "description": {
+            "type": "string"
+          },
+          "people": {
+            "type": "integer"
+          },
+          "peopleMore": {
+            "type": "boolean",
+            "description": "There are more people than the number given."
+          },
+          "bindings": {
+            "type": "integer"
+          },
+          "protected": {
+            "type": "boolean"
+          },
+          "fromInstallation": {
+            "type": "boolean"
+          },
+          "allows": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "removePeople",
+                "people",
+                "describe",
+                "delete",
+                "createInside"
+              ]
+            }
+          }
+        },
+        "required": [
+          "allows",
+          "bindings",
+          "fromInstallation",
+          "id",
+          "name",
+          "parentId",
+          "peopleMore",
+          "protected"
+        ]
+      },
+      "GroupDetail": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string",
+            "description": "The full name."
+          },
+          "parentId": {
+            "type": "string",
+            "description": "Empty for a group at the top."
+          },
+          "description": {
+            "type": "string"
+          },
+          "people": {
+            "type": "integer"
+          },
+          "peopleMore": {
+            "type": "boolean",
+            "description": "There are more people than the number given."
+          },
+          "bindings": {
+            "type": "integer"
+          },
+          "protected": {
+            "type": "boolean"
+          },
+          "fromInstallation": {
+            "type": "boolean"
+          },
+          "allows": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "removePeople",
+                "people",
+                "describe",
+                "delete",
+                "createInside"
+              ]
+            }
+          },
+          "declaredBy": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BoundObject"
+            }
+          },
+          "rules": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Rule"
+            }
+          },
+          "boundTo": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BoundObject"
+            }
+          },
+          "can": {
+            "$ref": "#/components/schemas/Can"
+          }
+        },
+        "required": [
+          "allows",
+          "bindings",
+          "boundTo",
+          "can",
+          "fromInstallation",
+          "id",
+          "name",
+          "parentId",
+          "peopleMore",
+          "protected",
+          "rules"
+        ]
+      },
+      "GroupList": {
+        "type": "object",
+        "properties": {
+          "can": {
+            "$ref": "#/components/schemas/Can"
+          },
+          "effectiveWithinSeconds": {
+            "type": "integer"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Group"
+            }
+          },
+          "nameRule": {
+            "type": "string",
+            "description": "The pattern a new group's name has to match."
+          },
+          "nested": {
+            "type": "boolean"
+          },
+          "next": {
+            "type": "string",
+            "description": "Empty at the end of the list."
+          },
+          "top": {
+            "$ref": "#/components/schemas/Top"
+          }
+        },
+        "required": [
+          "can",
+          "effectiveWithinSeconds",
+          "items",
+          "nameRule",
+          "nested",
+          "next",
+          "top"
+        ]
+      },
+      "Top": {
+        "type": "object",
+        "properties": {
+          "create": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "create"
+        ]
+      },
+      "Can": {
+        "type": "object",
+        "properties": {
+          "change": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "full_names_needed"
+            ]
+          }
+        },
+        "required": [
+          "change"
+        ]
+      },
+      "Rule": {
+        "type": "object",
+        "properties": {
+          "provider": {
+            "$ref": "#/components/schemas/SignInProvider"
+          },
+          "conditions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Condition"
+            }
+          },
+          "match": {
+            "type": "string",
+            "enum": [
+              "exact",
+              "pattern",
+              "everyone",
+              "other"
+            ]
+          },
+          "decides": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "conditions",
+          "decides",
+          "match",
+          "provider"
+        ]
+      },
+      "SignInProvider": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "displayName": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "displayName",
+          "name"
+        ]
+      },
+      "Condition": {
+        "type": "object",
+        "properties": {
+          "attribute": {
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "attribute",
+          "value"
+        ]
+      },
+      "BoundObject": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "namespace": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "name"
+        ]
+      },
+      "Person": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "username": {
+            "type": "string"
+          },
+          "displayName": {
+            "type": "string"
+          },
+          "atNextSignIn": {
+            "type": "string",
+            "enum": [
+              "stays",
+              "ruleDecides"
+            ]
+          },
+          "removable": {
+            "type": "boolean"
+          },
+          "disabled": {
+            "type": "boolean",
+            "description": "Present, and true, for a disabled account in a list of people, where such a person is not added to a group."
+          },
+          "alreadyMember": {
+            "type": "boolean",
+            "description": "Present, and true, in the answer to adding a person who was in the group already: nothing was changed."
+          }
+        },
+        "required": [
+          "atNextSignIn",
+          "displayName",
+          "id",
+          "removable",
+          "username"
+        ]
+      },
+      "PeopleList": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Person"
+            }
+          },
+          "next": {
+            "type": "string",
+            "description": "Empty at the end of the list."
+          },
+          "peopleMore": {
+            "type": "boolean"
+          },
+          "total": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "next",
+          "peopleMore"
+        ]
+      },
+      "NewGroup": {
+        "type": "object",
+        "properties": {
+          "parentId": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "additionalProperties": false
+      },
+      "GroupDescription": {
+        "type": "object",
+        "properties": {
+          "description": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "description"
+        ],
+        "additionalProperties": false
+      },
+      "NewMember": {
+        "type": "object",
+        "properties": {
+          "username": {
+            "type": "string"
+          },
+          "personId": {
+            "type": "string",
+            "description": "The account meant, as a list of people gives its id. When given and the username signs in to another account, nothing is changed."
+          }
+        },
+        "required": [
+          "username"
+        ],
+        "additionalProperties": false
+      },
+      "Status": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "Status"
+            ]
+          },
+          "apiVersion": {
+            "type": "string",
+            "enum": [
+              "v1"
+            ]
+          },
+          "metadata": {
+            "type": "object"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "Failure"
+            ]
+          },
+          "code": {
+            "type": "integer",
+            "enum": [
+              400,
+              401,
+              403,
+              404,
+              409,
+              422,
+              429,
+              501,
+              503
+            ]
+          },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "BadRequest",
+              "Unauthorized",
+              "Forbidden",
+              "NotFound",
+              "AlreadyExists",
+              "Conflict",
+              "Invalid",
+              "TooManyRequests",
+              "ServiceUnavailable",
+              "NotImplemented"
+            ]
+          },
+          "message": {
+            "type": "string",
+            "description": "The code, a colon and a sentence."
+          },
+          "details": {
+            "$ref": "#/components/schemas/StatusDetails"
+          }
+        },
+        "required": [
+          "apiVersion",
+          "code",
+          "details",
+          "kind",
+          "message",
+          "metadata",
+          "reason",
+          "status"
+        ]
+      },
+      "StatusDetails": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "groups"
+            ]
+          },
+          "causes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Cause"
+            }
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "Cause": {
+        "type": "object",
+        "properties": {
+          "reason": {
+            "type": "string"
+          },
+          "field": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "message",
+          "reason"
+        ]
+      }
+    }
+  }
+}

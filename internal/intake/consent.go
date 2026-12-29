@@ -1,7 +1,6 @@
 package intake
 
 import (
-	"encoding/json"
 	"net/http"
 
 	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
@@ -70,10 +69,5 @@ func (s *Server) proveConsent(w http.ResponseWriter, f *Fields, inbound bool) bo
 
 // refuseConsent answers 409 with exactly three fields: error (a sentence), code and fields.
 func (s *Server) refuseConsent(w http.ResponseWriter, code string, fields ...string) {
-	b, _ := json.Marshal(struct {
-		Error  string   `json:"error"`
-		Code   string   `json:"code"`
-		Fields []string `json:"fields"`
-	}{consent.Messages[code], code, fields})
-	s.reply(w, http.StatusConflict, append(b, '\n'))
+	s.reply(w, http.StatusConflict, line(consentAnswer{consent.Messages[code], code, fields}))
 }
