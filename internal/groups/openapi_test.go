@@ -418,14 +418,13 @@ func TestOpenAPIAnswers(t *testing.T) {
 		check(operations(s)[name], 200, s.send(operations(s)[name]).ResponseRecorder)
 	}
 	// The same with a disabled person in the group, and adding somebody who is in it already.
-	s.svc.Settings.RefuseDisabled = true
 	p := s.in
 	p.Disabled = true
 	s.prov.people[p.ID] = p
 	for name, want := range map[string]string{"people": `"disabled":true`, "add": `"alreadyMember":true`} {
 		o := operations(s)[name]
+		s.svc.Settings.RefuseDisabled = name == "people"
 		if name == "add" {
-			s.svc.Settings.RefuseDisabled = false
 			o.body = `{"username":"bob"}`
 		}
 		w := s.send(o).ResponseRecorder
