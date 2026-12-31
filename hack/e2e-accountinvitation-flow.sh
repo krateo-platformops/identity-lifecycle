@@ -3827,6 +3827,25 @@ arm_names() {
   await 90 "no such account at Keycloak: not done" Deprovisioning/False/UserNotFound nm_state nm-dora
   expect "$(nm_enabled dora.plat)" true "the person's account is as it was"
 
+  step "N5b. an account that gets the username after the deactivation is left alone, also after a restart"
+  nm_ul nm-late late.comer
+  await 90 "no such account at Keycloak: the status notes it" late.comer uj nm-late .status.accountNotFound.username
+  expect "$(uj nm-late '.status.accountID // "none"')" none "and no account's id"
+  nm_person late.comer && pass "an account late.comer is made" || die "the account late.comer"
+  expect "$(nm_signin late.comer)" ok "late.comer signs in through Keycloak and authn"; await 30 "authn issued the username latecomer" signed-in clientconfig latecomer
+  nm_bind latecomer && pass "with a grant of its own" || die "the grant of latecomer"
+  await 90 "the object says that the account is another one" Deprovisioning/False/AccountChanged nm_state nm-late
+  nm_nextpoll late.comer && nm_nextpoll late.comer && pass "two passes went by" || fail "no further passes"
+  expect "$(nm_enabled late.comer)/$(nm_bound latecomer)/$(uj nm-late '.status.accountID // "none"')" true/there/none "the new account is enabled, keeps its grant and is not noted"
+  restart_ctrl && pass "the controller is restarted" || die "the restart"
+  nm_nextpoll late.comer && nm_nextpoll late.comer && pass "two passes went by after a restart" || fail "no passes after the restart"
+  expect "$(nm_enabled late.comer)/$(nm_bound latecomer)/$(nm_state nm-late)" true/there/Deprovisioning/False/AccountChanged "the same after the restart"
+  nm_ul nm-late late.comer Active; await 60 "Active: the note is removed" none uj nm-late '.status.accountNotFound.username // "none"'
+  expect "$(nm_enabled late.comer)/$(nm_bound latecomer)" true/there "and the account is as it was"
+  kubectl delete userlifecycle nm-late --timeout=60s >/dev/null && nm_ul nm-late2 late.comer && pass "a new UserLifecycle for the account" || die "the new UserLifecycle"
+  await 90 "control: this one de-provisions it" Deprovisioned/True/Confirmed nm_state nm-late2
+  expect "$(nm_enabled late.comer)/$(nm_bound latecomer)" false/gone "control: account disabled, grant gone"
+
   step "N6. one name for both sides: as before"
   nm_ul nm-plain plain-one
   await 90 "plain-one is de-provisioned" Deprovisioned/True/Confirmed nm_state nm-plain; expect "$(nm_bound plain-one)/$(nm_enabled plain-one)" gone/false "grant gone, account disabled"
