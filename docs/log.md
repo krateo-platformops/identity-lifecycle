@@ -1,5 +1,11 @@
 # Log
 
+## 0.34.0
+
+- UserLifecycle: a deactivation that finds no account of `spec.username` at the identity provider notes it in the new `status.accountNotFound`. An account that has the username later is neither disabled nor de-provisioned, and `NamesChecked` is `False`, reason `AccountChanged`: make a new UserLifecycle if that account is meant. A failed look at the provider notes nothing, and a corrected username or realm is looked up anew. See docs/end-of-access.md.
+- UserLifecycle: authn is asked anew right before an access mark is set, as before a deletion. When it does not answer, the names it confirmed for the account within the last hour are marked.
+- **Update:** the CRDs chart first, then the release. A status without the field is read by its conditions: where `NamesChecked` says that there was no account, that holds. **Going back to 0.33.1:** delete the UserLifecycles that have `status.accountNotFound`, then the release only; the CRDs stay.
+
 ## 0.33.1
 
 - Text fields are checked and quoted: the templates quote them, and a list or map that cannot be written as YAML unchanged stops the render, naming its key. The keys and values of `userLifecycle.accessMark.namespaceSelector` must be label keys and label values. The rendered objects are unchanged. No new setting and no CRD change.

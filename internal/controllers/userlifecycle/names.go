@@ -60,6 +60,8 @@ type personNames struct {
 	over []string
 	// changed: the username leads to another account than the one this deactivation is about. Nothing at all is done then.
 	changed bool
+	// unanswered: the identity provider or authn gave no answer, so this pass says nothing new of whose a name is, beyond holders.
+	unanswered bool
 }
 
 // namesAskAgain is how long a settled answer is used: authn writes a record for every question, so a person who is long gone is not
@@ -140,6 +142,14 @@ type unlimitedKey struct{}
 // withoutLimit marks a question that is asked right before something is deleted: it is always asked, never held back.
 func withoutLimit(ctx context.Context) context.Context {
 	return context.WithValue(ctx, unlimitedKey{}, true)
+}
+
+type anewKey struct{}
+
+// askedAnew marks a question for which no remembered answer is used. The remembered one stays: it is replaced by the new answer, and is
+// still there when none comes.
+func askedAnew(ctx context.Context) context.Context {
+	return context.WithValue(ctx, anewKey{}, true)
 }
 
 // nameQuestion: another generation of the object, another account or another issuer is another question.
@@ -229,8 +239,10 @@ func (e *external) askAuthnAt(ctx context.Context, cr *userlifecyclev1alpha1.Use
 			}
 		}
 	}
-	if v, at, ok := e.answers.getWithinAt(cr.UID, q, now, kept, notBefore); ok {
-		return v, at, nil
+	if ctx.Value(anewKey{}) == nil {
+		if v, at, ok := e.answers.getWithinAt(cr.UID, q, now, kept, notBefore); ok {
+			return v, at, nil
+		}
 	}
 	// The limit is for the questions of the window: inside it, and the first one after it.
 	_, windowed := windowEnd(cr)
@@ -326,7 +338,11 @@ func (e *external) confirmedNames(ctx context.Context, cr *userlifecyclev1alpha1
 	case err != nil:
 		return unasked(username, err)
 	case !acc.Found && cr.Status.AccountID == "":
+		e.noteAccountNotFound(cr)
 		return e.namesWithoutAccount(ctx, cr, asIs)
+	case accountNotFound(cr):
+		return personNames{changed: true, reason: userlifecyclev1alpha1.ReasonAccountChanged,
+			message: fmt.Sprintf("the identity provider had no account %q when this deactivation looked for it first (status.accountNotFound), and has one now: neither that account nor any grant is touched. If the new account is meant, make a new UserLifecycle for it%s", username, notDone)}
 	case acc.Found && cr.Status.AccountID != "" && acc.ID != cr.Status.AccountID:
 		return personNames{changed: true, reason: userlifecyclev1alpha1.ReasonAccountChanged,
 			message: fmt.Sprintf("the username %q belongs to another account now than when this deactivation began: neither that account nor any grant is touched. The account it began with is disabled if it still exists. If the new account is meant, make a new UserLifecycle for it%s", username, notDone)}
@@ -337,13 +353,13 @@ func (e *external) confirmedNames(ctx context.Context, cr *userlifecyclev1alpha1
 		}
 	}
 	if acc.Found {
-		cr.Status.AccountID = acc.ID
+		cr.Status.AccountID, cr.Status.AccountNotFound = acc.ID, nil
 	}
 	switch {
 	case e.names == nil:
 		return asIs
 	case acc.Issuer == "":
-		return personNames{reason: userlifecyclev1alpha1.ReasonIdentityNotChecked,
+		return personNames{unanswered: true, reason: userlifecyclev1alpha1.ReasonIdentityNotChecked,
 			message: "the issuer of the identity provider's tokens could not be read, or its discovery document names another one: authn is not asked" + notDone}
 	}
 
@@ -353,6 +369,7 @@ func (e *external) confirmedNames(ctx context.Context, cr *userlifecyclev1alpha1
 	defer func() {
 		if !res.determined {
 			res.confirmed = slices.Clone(out.platform) // a name confirmed before the pass ended is noted all the same
+			res.holders = out.holders
 		}
 	}()
 	var said []string
@@ -371,7 +388,7 @@ func (e *external) confirmedNames(ctx context.Context, cr *userlifecyclev1alpha1
 		}
 		v, vat, err := e.askAuthnAt(ctx, cr, name, claimant)
 		if err != nil {
-			return personNames{reason: userlifecyclev1alpha1.ReasonIdentityNotChecked,
+			return personNames{unanswered: true, reason: userlifecyclev1alpha1.ReasonIdentityNotChecked,
 				message: fmt.Sprintf("authn did not say who holds the username %q: %v%s", name, err, notDone)}
 		}
 		out.answeredAt = olderOf(out.answeredAt, vat)
@@ -386,7 +403,7 @@ func (e *external) confirmedNames(ctx context.Context, cr *userlifecyclev1alpha1
 			// which identity resources are looked for. Any other answer for the shortened form leaves it unclear, as before.
 			sv, svat, err := e.askAuthnAt(ctx, cr, short, claimant)
 			if err != nil {
-				return personNames{reason: userlifecyclev1alpha1.ReasonIdentityNotChecked,
+				return personNames{unanswered: true, reason: userlifecyclev1alpha1.ReasonIdentityNotChecked,
 					message: fmt.Sprintf("authn did not say who holds the username %q: %v%s", short, err, notDone)}
 			}
 			out.answeredAt = olderOf(out.answeredAt, svat)
@@ -405,7 +422,7 @@ func (e *external) confirmedNames(ctx context.Context, cr *userlifecyclev1alpha1
 			return personNames{reason: userlifecyclev1alpha1.ReasonNameHeldByAnother,
 				message: fmt.Sprintf("the username %q belongs to another identity on the platform (or the issuer %q is not the one people sign in with): nothing under it was touched%s", name, acc.Issuer, notDone)}
 		case who == holderUnclear:
-			return personNames{reason: userlifecyclev1alpha1.ReasonIdentityNotChecked,
+			return personNames{unanswered: v.Reason == authn.ReasonUnknown, reason: userlifecyclev1alpha1.ReasonIdentityNotChecked,
 				message: fmt.Sprintf("authn does not know whose the username %q is (%s)%s", name, v.Reason, notDone)}
 		case who != holderNobody:
 			said = append(said, fmt.Sprintf("%q is not this person's (%s)", name, v.Reason))
@@ -443,17 +460,21 @@ func (e *external) namesWithoutAccount(ctx context.Context, cr *userlifecyclev1a
 		out.suspects = append(out.suspects, platform)
 	}
 	out.why = "and the account is gone, so it cannot be told whose they are"
-	// authn writes a record for every question: it is asked only when there is something to delete.
+	// authn writes a record for every question: it is asked only when there is something to delete or to mark.
 	switch there, err := e.listGrants(ctx, cr, []string{username}); {
 	case err != nil:
-		return personNames{reason: userlifecyclev1alpha1.ReasonIdentityNotChecked,
+		return personNames{unanswered: true, reason: userlifecyclev1alpha1.ReasonIdentityNotChecked,
 			message: fmt.Sprintf("the grants under %q could not be listed: %v%s", username, err, notDone)}
-	case there.count() == 0:
-		return out
+	case there.count() == 0 && ctx.Value(anewKey{}) == nil:
+		// What authn said when a mark was to be set counts here too.
+		q := nameQuestion{generation: cr.Generation, name: username}
+		if v, ok := e.answers.getWithin(cr.UID, q, e.clock(), answersKept, time.Time{}); !ok || holderOf(v) == holderNobody {
+			return out
+		}
 	}
 	v, err := e.askAuthn(ctx, cr, username, nil)
 	if err != nil {
-		return personNames{reason: userlifecyclev1alpha1.ReasonIdentityNotChecked,
+		return personNames{unanswered: true, reason: userlifecyclev1alpha1.ReasonIdentityNotChecked,
 			message: fmt.Sprintf("authn did not say who holds the username %q: %v%s", username, err, notDone)}
 	}
 	if holderOf(v) != holderNobody {
@@ -462,8 +483,73 @@ func (e *external) namesWithoutAccount(ctx context.Context, cr *userlifecyclev1a
 	return out
 }
 
+// noteAccountNotFound notes that the provider has no account of the username. The time of an earlier note of the same stays.
+func (e *external) noteAccountNotFound(cr *userlifecyclev1alpha1.UserLifecycle) {
+	if !accountNotFound(cr) {
+		cr.Status.AccountNotFound = &userlifecyclev1alpha1.AccountNotFoundStatus{
+			Username: cr.Spec.Username, Realm: cr.Spec.IdentityProvider.Realm, At: metav1.NewTime(e.clock())}
+	}
+}
+
+// accountNotFound: this deactivation is about no account, because there was none of the username, in this realm, when it was looked for.
+func accountNotFound(cr *userlifecyclev1alpha1.UserLifecycle) bool {
+	n, hook := cr.Status.AccountNotFound, cr.Spec.IdentityProvider
+	return n != nil && hook != nil && cr.Status.AccountID == "" && n.Username == cr.Spec.Username && n.Realm == hook.Realm
+}
+
+// noteFromConditions makes the note for a status that has none (written by a release without the field, or stored under a CRD without it)
+// and says all the same that a deactivation in progress found no account: every pass that found one has noted its id beside NamesChecked.
+// NotAsked and OwnerUnknown are written without an identity provider as well, where no sign-out is recorded, and beside a gateway that
+// cannot say which account it is, which is asked here for that reason only. IdentityNotChecked says nothing of the account, so it is
+// looked up as at a first pass.
+func (e *external) noteFromConditions(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle) {
+	s := &cr.Status
+	if s.AccountNotFound != nil || s.AccountID != "" || s.DeactivatedAt == nil || cr.Spec.IdentityProvider == nil {
+		return
+	}
+	switch s.GetCondition(userlifecyclev1alpha1.TypeNamesChecked).Reason {
+	case userlifecyclev1alpha1.ReasonAccountNotFound, userlifecyclev1alpha1.ReasonAccountChanged:
+		e.noteAccountNotFound(cr)
+	case userlifecyclev1alpha1.ReasonNamesNotAsked, userlifecyclev1alpha1.ReasonOwnerUnknown:
+		if s.SessionsLoggedOutAt == nil {
+			return
+		}
+		if _, err := e.gw.Account(ctx, cr.Spec.Username); !errors.Is(err, idp.ErrNoAccounts) {
+			e.noteAccountNotFound(cr)
+		}
+	}
+}
+
+// account is the identity provider for the account this UserLifecycle is about: found by the noted id, by the username before an id is
+// noted, and none at all once it is noted that there was none.
+func (e *external) account(cr *userlifecyclev1alpha1.UserLifecycle) idp.Gateway {
+	if accountNotFound(cr) {
+		return noAccount{gw: e.gw}
+	}
+	return idp.Pinned(e.gw, cr.Status.AccountID)
+}
+
+// noAccount answers as a provider does for an account that does not exist, whoever has the username, and sends nothing.
+type noAccount struct {
+	idp.NopGateway
+	gw idp.Gateway
+}
+
+// AccountState is a look at the provider all the same: one that cannot be read is an error, as for every other person.
+func (n noAccount) AccountState(ctx context.Context, username string, _ bool) (idp.State, error) {
+	if _, err := n.gw.AccountState(ctx, username, false); err != nil {
+		return idp.State{}, err
+	}
+	return idp.State{Disabled: true}, nil
+}
+
+// Enable has nothing to enable.
+func (noAccount) Enable(context.Context, string) (idp.Write, error) {
+	return idp.Write{}, idp.ErrUserNotFound
+}
+
 func unasked(username string, err error) personNames {
-	return personNames{err: err, reason: userlifecyclev1alpha1.ReasonIdentityNotChecked,
+	return personNames{err: err, unanswered: true, reason: userlifecyclev1alpha1.ReasonIdentityNotChecked,
 		message: fmt.Sprintf("the identity provider could not be asked for the account of %q: %v%s", username, err, notDone)}
 }
 

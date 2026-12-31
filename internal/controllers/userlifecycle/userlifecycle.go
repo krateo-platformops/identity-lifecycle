@@ -444,6 +444,8 @@ type external struct {
 	// seenStored is status.accountDisabledSeenAt as it is stored (nil: not stored).
 	seenStored *metav1.Time
 	removal    *removalMark // this pass: set by Observe, read by Update (see restoreMark)
+	// notFound is status.accountNotFound as Observe left it, read by Update (see restoreMark).
+	notFound *userlifecyclev1alpha1.AccountNotFoundStatus
 }
 
 func (e *external) clock() time.Time {
@@ -669,6 +671,9 @@ func (e *external) endDeactivation(cr *userlifecyclev1alpha1.UserLifecycle) (del
 			fmt.Sprintf("the account of user %q that this lifecycle deleted is forgotten; a new deactivation starts from the account the name has then", cr.Spec.Username)))
 		cr.Status.AccountID, cr.Status.AccountDisabledAt, cr.Status.RemovedGroups = "", nil, nil
 	}
+	if cr.Status.AccountDisabledAt == nil {
+		cr.Status.AccountNotFound = nil // with a disabling on record it stays, as the id does: it says that there is nothing to enable
+	}
 	e.forgetHold(cr)
 	// A list given up is remembered by that time, which stays while the account is not enabled again.
 	e.warned.drop(noList)
@@ -720,6 +725,8 @@ func (e *external) observe(ctx context.Context, mg resource.Managed) (reconciler
 		})
 	}
 
+	e.noteFromConditions(ctx, cr)
+
 	if cr.Spec.State != userlifecyclev1alpha1.StateDeactivated {
 		e.answers.forget(cr.UID) // nothing is waiting for an answer for an active person
 		e.back.forget(cr.UID)
@@ -736,6 +743,7 @@ func (e *external) observe(ctx context.Context, mg resource.Managed) (reconciler
 		if e.endDeactivation(cr) {
 			wasDeactivated = false // no "no record of a disabling" for an account that was deleted
 		}
+		e.notFound = cr.Status.AccountNotFound.DeepCopy()
 		e.pruneRemovedGroups(ctx, cr)
 		cr.Status.GroupRemovalBegun = nil
 		if len(marked) == 0 {
@@ -810,7 +818,7 @@ func (e *external) observe(ctx context.Context, mg resource.Managed) (reconciler
 	// state "sign-out pending": GrantsRemoved is not True, and a pass that is cut off is repeated by the next one).
 	e.signedOutAsRead = cr.Status.SessionsLoggedOutAt.DeepCopy()
 	wantSessions := cr.Spec.IdentityProvider != nil && cr.Status.SessionsLoggedOutAt != nil
-	state, err := idp.Pinned(e.gw, cr.Status.AccountID).AccountState(ctx, cr.Spec.Username, wantSessions)
+	state, err := e.account(cr).AccountState(ctx, cr.Spec.Username, wantSessions)
 	if err != nil {
 		if wantSessions && e.endOn() {
 			setGrantsRemoved(cr, verdict{status: metav1.ConditionFalse, reason: userlifecyclev1alpha1.ReasonWorking,
@@ -896,6 +904,7 @@ func (e *external) observe(ctx context.Context, mg resource.Managed) (reconciler
 			setNames(cr, names, metav1.NewTime(e.clock()))
 		}
 	}
+	e.notFound = cr.Status.AccountNotFound.DeepCopy()
 	scope := setGrantsChecked(cr, found, e.searchEverywhere())
 	e.groups = nil
 	if e.providerGroupsOn() {
@@ -921,7 +930,7 @@ func (e *external) observe(ctx context.Context, mg resource.Managed) (reconciler
 
 	// A sign-out keeps the consent the user gave each client (an agent): looked
 	// for on every pass, so one that comes back is revoked too.
-	clients, err := idp.Pinned(e.gw, cr.Status.AccountID).ClientGrants(ctx, cr.Spec.Username)
+	clients, err := e.account(cr).ClientGrants(ctx, cr.Spec.Username)
 	if err != nil {
 		return reconciler.ExternalObservation{}, errortext.With(err, "cannot list client grants at identity provider")
 	}
@@ -1056,10 +1065,10 @@ func (e *external) update(ctx context.Context, mg resource.Managed) error {
 	if !ok {
 		return errNotUserLifecycle
 	}
+	e.restoreMark(cr)
 	if cr.Spec.State != userlifecyclev1alpha1.StateDeactivated {
 		return e.reactivate(ctx, cr)
 	}
-	e.restoreMark(cr)
 
 	// Reconcile span: makes SpanContextFromContext(ctx) valid so the Logs SDK
 	// stamps TraceId/SpanId onto every AuditEvent below (D19a join key).
@@ -1077,8 +1086,9 @@ func (e *external) update(ctx context.Context, mg resource.Managed) error {
 	if names.err != nil {
 		return errortext.With(names.err, "cannot query identity provider")
 	}
-	// Every call below finds the account by the noted id: the one this deactivation is about, renamed or not, and never another one.
-	gw := idp.Pinned(e.gw, cr.Status.AccountID)
+	// Every call below finds the account by the noted id: the one this deactivation is about, renamed or not, and never another one (and
+	// none where there was none).
+	gw := e.account(cr)
 
 	// 1. Identity provider hook points: disable the account, then fire the
 	// OIDC back-channel logout so every active session dies at once. Each
@@ -1187,10 +1197,10 @@ func (e *external) update(ctx context.Context, mg resource.Managed) error {
 	markFailed := false
 	if e.markOn() {
 		var err error
-		if owned, _, err = e.ownerNamespaces(ctx, names.markNames()); err != nil {
-			setGrantsRemoved(cr, verdict{status: metav1.ConditionFalse, reason: userlifecyclev1alpha1.ReasonMarkMissing, message: err.Error()}, metav1.NewTime(e.clock()))
-			markFailed = true
-		} else if marked, err = e.setMarks(ctx, cr, owned); err != nil {
+		if names, owned, marked, err = e.markNamespaces(ctx, cr, names); names.changed {
+			return nil // as above
+		}
+		if err != nil {
 			var stale *staleObjectError
 			if errors.As(err, &stale) {
 				return err // the object is not the stored one any more: nothing is done in this pass, as at the first deletion
@@ -1493,7 +1503,7 @@ func (e *external) reactivate(ctx context.Context, cr *userlifecyclev1alpha1.Use
 	defer end()
 
 	username := cr.Spec.Username
-	w, err := idp.Pinned(e.gw, cr.Status.AccountID).Enable(ctx, username)
+	w, err := e.account(cr).Enable(ctx, username)
 	switch {
 	case errors.Is(err, idp.ErrUserNotFound):
 		// Nothing to enable: said once, and the record is dropped (no retry loop).
@@ -1502,7 +1512,7 @@ func (e *external) reactivate(ctx context.Context, cr *userlifecyclev1alpha1.Use
 		cr.SetConditions(commonv1.Condition{Type: userlifecyclev1alpha1.TypeAccountEnabled, Status: metav1.ConditionFalse,
 			LastTransitionTime: metav1.Now(), Reason: userlifecyclev1alpha1.ReasonAccountNotFound,
 			Message: "the identity provider does not have this user's account any more: nothing to enable"})
-		cr.Status.AccountDisabledAt = nil
+		cr.Status.AccountDisabledAt, cr.Status.AccountNotFound = nil, nil
 		return nil
 	case err != nil:
 		e.emitIdP(ctx, cr, auditActionReactivateUser, "put", w, err)

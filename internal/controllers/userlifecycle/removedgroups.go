@@ -126,11 +126,15 @@ type removalMark struct {
 	list  *userlifecyclev1alpha1.RemovedGroupsStatus
 }
 
-// restoreMark puts that decision back before Update acts on it. At the first pass of an object the runtime writes its
-// finalizer between Observe and Update, and the answer of that write replaces the object, the status not yet written included.
+// restoreMark puts that decision, and the note that there is no account, back before Update acts on them. At the first pass of an object
+// the runtime writes its finalizer between Observe and Update, and the answer of that write replaces the object, the status not yet
+// written included.
 func (e *external) restoreMark(cr *userlifecyclev1alpha1.UserLifecycle) {
 	if m := e.removal; m != nil && cr.Status.GroupRemovalBegun == nil {
 		cr.Status.GroupRemovalBegun, cr.Status.RemovedGroups = m.begun, m.list
+	}
+	if cr.Status.AccountNotFound == nil && cr.Status.AccountID == "" {
+		cr.Status.AccountNotFound = e.notFound
 	}
 }
 
