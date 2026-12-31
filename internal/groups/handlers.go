@@ -15,10 +15,11 @@ import (
 )
 
 type groupJSON struct {
-	ID               string   `json:"id"`
-	Name             string   `json:"name"`
-	ParentID         string   `json:"parentId"`
-	Description      string   `json:"description,omitempty"`
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	ParentID string `json:"parentId"`
+	// Description is "" for a group without one, and left out when the identity provider keeps no descriptions.
+	Description      *string  `json:"description,omitempty"`
 	People           *int     `json:"people,omitempty"`
 	PeopleMore       bool     `json:"peopleMore"`
 	Bindings         int      `json:"bindings"`
@@ -189,8 +190,12 @@ func (s *Service) allows(w *world, g Group) []string {
 }
 
 func (s *Service) shape(w *world, g Group) groupJSON {
+	var description *string
+	if s.Provider.Capabilities().Descriptions {
+		description = &g.Description
+	}
 	return groupJSON{
-		ID: g.ID, Name: g.Name, ParentID: g.ParentID, Description: g.Description,
+		ID: g.ID, Name: g.Name, ParentID: g.ParentID, Description: description,
 		Bindings: len(w.bindingsOf(g.Name)), Protected: s.Protected.Covers(g.Name),
 		FromInstallation: w.declared.HasGroup(g.Name), Allows: s.allows(w, g),
 	}

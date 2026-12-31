@@ -369,8 +369,8 @@ func TestList(t *testing.T) {
 	if o["people"].(float64) != 1 || o["bindings"].(float64) != 1 || o["description"] != "Orders" || o["parentId"] != by["/projects"]["id"] {
 		t.Fatalf("%v", o)
 	}
-	if _, has := by["/projects/billing"]["description"]; has {
-		t.Fatal("an empty description must be absent")
+	if by["/projects/billing"]["description"] != "" {
+		t.Fatal("a group without a description must say so with an empty one")
 	}
 	if by["/projects"]["parentId"] != "" {
 		t.Fatal("top level parentId")
@@ -384,6 +384,35 @@ func TestList(t *testing.T) {
 	if fmt.Sprint(by["/projects"]["allows"]) != "[people describe delete createInside]" {
 		t.Fatalf("plain: %v", by["/projects"]["allows"])
 	}
+}
+
+// A group without a description says so with "", in every answer that shows a group; only a provider that keeps no
+// descriptions leaves the key out. A page offers to write the first description by this difference.
+func TestDescriptionKey(t *testing.T) {
+	r := newRig(t)
+	bare, named := r.prov.add("/bare"), r.prov.add("/named", "Orders")
+	check := func(what string, m map[string]any, there bool, want string) {
+		t.Helper()
+		got, has := m["description"]
+		if has != there || (there && got != want) {
+			t.Errorf("%s: description %v (there: %v), want %q (there: %v)", what, got, has, want, there)
+		}
+	}
+	both := func(there bool) {
+		t.Helper()
+		for _, i := range body(t, r.get("?limit=200"))["items"].([]any) {
+			g := i.(map[string]any)
+			check("list "+g["name"].(string), g, there, map[string]string{"/named": "Orders"}[g["name"].(string)])
+		}
+		check("detail of /bare", body(t, r.get("/"+bare.ID)), there, "")
+		check("detail of /named", body(t, r.get("/"+named.ID)), there, "Orders")
+	}
+	both(true)
+	check("cleared", body(t, r.change("PATCH", "/"+named.ID, `{"description":""}`)), true, "")
+	check("written", body(t, r.change("PATCH", "/"+named.ID, `{"description":"Orders"}`)), true, "Orders")
+	check("created", body(t, r.change("POST", "", `{"name":"new"}`)), true, "")
+	r.prov.caps.Descriptions = false
+	both(false)
 }
 
 func TestListPaging(t *testing.T) {
