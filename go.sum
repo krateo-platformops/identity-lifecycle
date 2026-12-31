@@ -113,8 +113,8 @@ github.com/json-iterator/go v1.1.12 h1:PV8peI4a0ysnczrg+LtxykD8LfKY9ML6u2jnxaEnr
 github.com/json-iterator/go v1.1.12/go.mod h1:e30LSqwooZae/UwlEbR2852Gd8hjQvJoHmT4TnhNGBo=
 github.com/klauspost/compress v1.20.2 h1:v5tiZvm1KGLyg5d5oXdXe3lsSPrbEUiKoXGia//I7Qo=
 github.com/klauspost/compress v1.20.2/go.mod h1:LUdAzn7YLVvxLpc7y3V1m40wESHTgc1422pwwBSKYuI=
-github.com/krateo-platformops/audit v0.36.0 h1:sbXgnR0JayXOL50Er3g9XGYhgvQXpoyyjsTi57DHxOg=
-github.com/krateo-platformops/audit v0.36.0/go.mod h1:7DwakEx2uIpsUsFROPyXMDaqVhuCNYN7cT3pYsEGl2Y=
+github.com/krateo-platformops/audit v0.37.0 h1:9oWC3gfBPhY0jozLwhgN3S5UW9UyoiMGqIM4FTCKbCI=
+github.com/krateo-platformops/audit v0.37.0/go.mod h1:7DwakEx2uIpsUsFROPyXMDaqVhuCNYN7cT3pYsEGl2Y=
 github.com/krateo-platformops/plumbing v1.153.0 h1:S7T0lCZrb4Fm5kFd9VyCe3VgqkkXLFOfvd2MdRD120g=
 github.com/krateo-platformops/plumbing v1.153.0/go.mod h1:4/1T9l05bkIxCXkDcVbbSUuB0FwCaFs4ZYxDL2/FCLs=
 github.com/krateo-platformops/provider-runtime v1.38.0 h1:0sUOatO8u9wyijA5HmtDaXYDEjJnQDFiFBFEwn8dw3Q=

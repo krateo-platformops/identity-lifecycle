@@ -1,0 +1,322 @@
+# Whose a username on the platform is: with the people service on the controller asks authn too, whether the access requests are on
+# or not, and never another authn than the service.
+suite: the controller's authn with the people service
+templates:
+  - templates/deployment.yaml
+  - templates/people.yaml
+  - templates/accessrequest.yaml
+release:
+  name: il
+  namespace: krateo-system
+set:
+  groupMemberships:
+    kog:
+      configurationRef:
+        name: keycloak-admin
+        namespace: krateo-system
+  identityProvider.allowedAddresses:
+    - baseURL: https://kc.example.com
+      realm: example
+      secretRef:
+        namespace: krateo-system
+        name: identity-lifecycle-idp
+  extraEnv:
+    - name: OTEL_ENABLED
+      value: "true"
+    - name: OTEL_EXPORTER_OTLP_ENDPOINT
+      value: http://otel.example.com:4318
+  # On in the tests that say so.
+  accessRequest:
+    enabled: false
+    authn:
+      usernameCheckCRDVerified: true
+    keycloak:
+      url: https://kc.example.com
+      realm: example
+      issuer: https://kc.example.com/realms/example
+      clientId: il
+      clientSecretRef:
+        name: kc
+        key: secret
+    confirmation:
+      linkBaseUrl: https://portal.example.com/public/request-access-confirm
+    smtp:
+      mailbox: noreply@example.com
+      host: smtp.example.com
+      clientId: app
+      token:
+        url: https://idp.example.com/oauth2/token
+        scope: smtp.send
+  people:
+    enabled: true
+    allowedOrigin: https://portal.example.com
+    keycloak:
+      url: https://kc.example.com
+      realm: example
+      clientId: people
+      clientSecretRef:
+        name: people-idp
+        key: clientSecret
+    lifecycle:
+      identityProvider:
+        baseURL: https://kc.example.com
+        realm: example
+        clientID: identity-lifecycle
+        clientSecretRef:
+          namespace: krateo-system
+          name: identity-lifecycle-idp
+          key: clientSecret
+    authn:
+      usernameLookupCRDVerified: true
+    administrators:
+      group: /admins
+    protected:
+      groups:
+        - /emergency
+tests:
+  - it: people on, access requests off - the controller asks the authn of the people service with a token of its own
+    set:
+      people.authn.url: http://authn-internal.example.svc:8090
+    template: templates/deployment.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_UL_AUTHN_URL
+            value: http://authn-internal.example.svc:8090
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_UL_AUTHN_TOKEN_FILE
+            value: /var/run/secrets/authn/token
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          any: true
+          content:
+            name: IDENTITY_LIFECYCLE_UL_AUTHN_CA_FILE
+      - equal:
+          path: spec.template.spec.containers[0].volumeMounts
+          value:
+            - name: authn-token
+              mountPath: /var/run/secrets/authn
+              readOnly: true
+      - equal:
+          path: spec.template.spec.volumes
+          value:
+            - name: authn-token
+              projected:
+                sources:
+                  - serviceAccountToken:
+                      audience: authn
+                      expirationSeconds: 600
+                      path: token
+  - it: people on, access requests off - over https with the CA of the people service
+    set:
+      people.authn.url: https://authn-internal.example.svc:8090
+      people.authn.caBundle.configMap: platform-ca
+    template: templates/deployment.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_UL_AUTHN_CA_FILE
+            value: /etc/identity-lifecycle/authn-ca/ca.crt
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: authn-ca
+            mountPath: /etc/identity-lifecycle/authn-ca
+            readOnly: true
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: authn-ca
+            configMap:
+              name: platform-ca
+              items:
+                - key: ca.crt
+                  path: ca.crt
+  - it: people on, access requests off - the controller's account may ask the check and nothing else
+    set:
+      people.authn.namespace: authn-home
+    template: templates/people.yaml
+    documentSelector:
+      path: spec.principal
+      value: controller
+    asserts:
+      - equal:
+          path: metadata.name
+          value: identity-lifecycle-controller
+      - equal:
+          path: metadata.namespace
+          value: authn-home
+      - equal:
+          path: spec
+          value:
+            serviceAccountRef:
+              namespace: krateo-system
+              name: identity-lifecycle-controller
+            principal: controller
+            usernameCheck:
+              allowed: true
+  - it: both on - the controller keeps the settings of the access requests
+    set:
+      accessRequest.enabled: true
+    template: templates/deployment.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_AR_AUTHN_URL
+            value: http://authn-internal.krateo-system.svc:8090
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          any: true
+          content:
+            name: IDENTITY_LIFECYCLE_UL_AUTHN_URL
+      - notContains:
+          path: spec.template.spec.volumes
+          any: true
+          content:
+            name: authn-token
+  - it: both on - one mapping for the controller, that of the access requests
+    set:
+      accessRequest.enabled: true
+    asserts:
+      - containsDocument:
+          apiVersion: serviceaccount.authn.krateo.io/v1alpha1
+          kind: ServiceAccount
+          name: identity-lifecycle-controller
+          namespace: krateo-system
+          any: true
+        template: templates/accessrequest.yaml
+      - containsDocument:
+          apiVersion: serviceaccount.authn.krateo.io/v1alpha1
+          kind: ServiceAccount
+          name: identity-lifecycle-controller
+          namespace: krateo-system
+          any: true
+        not: true
+        template: templates/people.yaml
+  - it: both on - a slash at the end and capitals are no difference
+    set:
+      accessRequest.enabled: true
+      accessRequest.authn.url: http://Authn-internal.example.svc:8090/
+      people.authn.url: http://authn-internal.example.svc:8090
+    template: templates/people.yaml
+    asserts:
+      - containsDocument:
+          apiVersion: apps/v1
+          kind: Deployment
+          name: identity-lifecycle-people
+          any: true
+  - it: both on - two addresses of authn stop the render
+    set:
+      accessRequest.enabled: true
+      people.authn.url: http://authn-internal.example.svc:8090
+    template: templates/people.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "accessRequest.authn.url .* and people.authn.url .* differ"
+  - it: both on - two namespaces of authn stop the render
+    set:
+      accessRequest.enabled: true
+      people.authn.namespace: authn-home
+    template: templates/people.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "accessRequest.authn.namespace .* and people.authn.namespace .* differ"
+  - it: people on, access requests off - what the access requests would name does not matter
+    set:
+      accessRequest.authn.url: http://other.example.svc:8090
+      accessRequest.authn.namespace: other
+    template: templates/people.yaml
+    asserts:
+      - containsDocument:
+          apiVersion: serviceaccount.authn.krateo.io/v1alpha1
+          kind: ServiceAccount
+          name: identity-lifecycle-controller
+          namespace: krateo-system
+          any: true
+  - it: people off - the controller has nothing of it
+    set:
+      people.enabled: false
+    template: templates/deployment.yaml
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          any: true
+          content:
+            name: IDENTITY_LIFECYCLE_UL_AUTHN_URL
+      - notExists:
+          path: spec.template.spec.containers[0].volumeMounts
+      - notExists:
+          path: spec.template.spec.volumes
+  - it: refuses a mapping CRD without the username check
+    set:
+      people.authn.usernameLookupCRDVerified: false
+    template: templates/people.yaml
+    kubernetesProvider:
+      scheme:
+        "apiextensions.k8s.io/v1/CustomResourceDefinition":
+          gvr:
+            group: apiextensions.k8s.io
+            version: v1
+            resource: customresourcedefinitions
+          namespaced: false
+      objects:
+        - apiVersion: apiextensions.k8s.io/v1
+          kind: CustomResourceDefinition
+          metadata:
+            name: serviceaccounts.serviceaccount.authn.krateo.io
+          spec:
+            versions:
+              - name: v1alpha1
+                served: true
+                schema:
+                  openAPIV3Schema:
+                    properties:
+                      spec:
+                        properties:
+                          usernameLookup:
+                            type: object
+    asserts:
+      - failedTemplate:
+          errorPattern: "serves no version with spec.usernameCheck"
+  - it: takes a mapping CRD that serves both
+    set:
+      people.authn.usernameLookupCRDVerified: false
+    template: templates/people.yaml
+    kubernetesProvider:
+      scheme:
+        "apiextensions.k8s.io/v1/CustomResourceDefinition":
+          gvr:
+            group: apiextensions.k8s.io
+            version: v1
+            resource: customresourcedefinitions
+          namespaced: false
+      objects:
+        - apiVersion: apiextensions.k8s.io/v1
+          kind: CustomResourceDefinition
+          metadata:
+            name: serviceaccounts.serviceaccount.authn.krateo.io
+          spec:
+            versions:
+              - name: v1alpha1
+                served: true
+                schema:
+                  openAPIV3Schema:
+                    properties:
+                      spec:
+                        properties:
+                          usernameLookup:
+                            type: object
+                          usernameCheck:
+                            type: object
+    asserts:
+      - containsDocument:
+          apiVersion: serviceaccount.authn.krateo.io/v1alpha1
+          kind: ServiceAccount
+          name: identity-lifecycle-controller
+          namespace: krateo-system
+          any: true

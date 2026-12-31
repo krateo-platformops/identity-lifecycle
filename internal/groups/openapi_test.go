@@ -19,6 +19,7 @@ import (
 
 	"github.com/krateo-platformops/identity-lifecycle/internal/openapi"
 	"github.com/krateo-platformops/identity-lifecycle/internal/openapi/openapitest"
+	"github.com/krateo-platformops/identity-lifecycle/internal/serve"
 )
 
 func loadDocument(t *testing.T, raw []byte) *openapitest.Doc {
@@ -162,8 +163,8 @@ func bindings() map[string]openapitest.Binding {
 		"NewGroup":         {Type: createRequest{}, Request: true},
 		"GroupDescription": {Type: describeRequest{}, Request: true},
 		"NewMember":        {Type: addPersonRequest{}, Request: true},
-		"Status":           {Type: statusBody{}},
-		"StatusDetails":    {Type: statusDetails{}},
+		"Status":           {Type: serve.Status{}},
+		"StatusDetails":    {Type: serve.StatusDetails{}},
 		"Cause":            {Type: Cause{}},
 	}
 }
@@ -299,7 +300,7 @@ func TestOpenAPIAnswers(t *testing.T) {
 		if w.Code < 400 || w.Code == http.StatusTooManyRequests {
 			return
 		}
-		var st statusBody
+		var st serve.Status
 		if err := json.Unmarshal(w.Body.Bytes(), &st); err != nil {
 			t.Fatal(err)
 		}

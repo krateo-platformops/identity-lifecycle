@@ -95,6 +95,9 @@ func OptionsFromEnv() (*option.UserLifecycleOptions, error) {
 	if o.AccountDeletion, err = accountDeletionFromEnv(get); err != nil {
 		return nil, err
 	}
+	if o.Authn, err = authnFromEnv(get); err != nil {
+		return nil, err
+	}
 	return o, validateOptions(o)
 }
 
@@ -113,6 +116,18 @@ func accountDeletionFromEnv(get func(key, def string) string) (option.AccountDel
 	}
 	d.DeclaredUsers = option.DeclaredUsersOptions{APIVersion: get("DECLARED_USERS_API_VERSION", ""), Resource: get("DECLARED_USERS_RESOURCE", "")}
 	return d, nil
+}
+
+// authnFromEnv reads which authn is asked about usernames where the access requests are off. Unset is none.
+func authnFromEnv(get func(key, def string) string) (option.AuthnOptions, error) {
+	a := option.AuthnOptions{URL: get("AUTHN_URL", ""), TokenFile: get("AUTHN_TOKEN_FILE", ""), CAFile: get("AUTHN_CA_FILE", "")}
+	switch {
+	case (a.URL == "") != (a.TokenFile == ""):
+		return a, fmt.Errorf("%sAUTHN_URL and %sAUTHN_TOKEN_FILE are set together or not at all", EnvPrefix, EnvPrefix)
+	case a.CAFile != "" && !strings.HasPrefix(a.URL, "https://"):
+		return a, fmt.Errorf("%sAUTHN_CA_FILE is set but %sAUTHN_URL is not https:// (%q)", EnvPrefix, EnvPrefix, a.URL)
+	}
+	return a, nil
 }
 
 // validateOptions refuses what cannot work: the mark without the label that names the person's namespaces, a label that is not a

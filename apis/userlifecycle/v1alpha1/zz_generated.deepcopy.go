@@ -327,6 +327,10 @@ func (in *UserLifecycleStatus) DeepCopyInto(out *UserLifecycleStatus) {
 		in, out := &in.LastMarkSetAt, &out.LastMarkSetAt
 		*out = (*in).DeepCopy()
 	}
+	if in.GrantsRemovedNotBefore != nil {
+		in, out := &in.GrantsRemovedNotBefore, &out.GrantsRemovedNotBefore
+		*out = (*in).DeepCopy()
+	}
 	if in.Left != nil {
 		in, out := &in.Left, &out.Left
 		*out = make([]Left, len(*in))

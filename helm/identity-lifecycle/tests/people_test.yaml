@@ -1,0 +1,297 @@
+# The people service: off by default; its own ServiceAccount, the two verbs on UserLifecycle it needs and no more, one pod,
+# a Lease it may only get and update, and no render of a configuration with which its guards would not guard.
+suite: people service
+templates:
+  - templates/people.yaml
+release:
+  name: il
+  namespace: krateo-system
+set:
+  identityProvider.allowedAddresses:
+    - baseURL: https://kc.example.com
+      realm: example
+      secretRef:
+        namespace: krateo-system
+        name: identity-lifecycle-idp
+  extraEnv:
+    - name: OTEL_ENABLED
+      value: "true"
+    - name: OTEL_EXPORTER_OTLP_ENDPOINT
+      value: http://otel.example.com:4318
+  people:
+    enabled: true
+    allowedOrigin: https://portal.example.com
+    keycloak:
+      url: https://kc.example.com
+      realm: example
+      clientId: people
+      clientSecretRef:
+        name: people-idp
+        key: clientSecret
+    lifecycle:
+      identityProvider:
+        baseURL: https://kc.example.com
+        realm: example
+        clientID: identity-lifecycle
+        clientSecretRef:
+          namespace: krateo-system
+          name: identity-lifecycle-idp
+          key: clientSecret
+    authn:
+      usernameLookupCRDVerified: true
+    administrators:
+      group: /admins
+    protected:
+      groups:
+        - /emergency
+tests:
+  - it: renders nothing when off
+    set:
+      people:
+        enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
+  - it: is mapped at authn for the username lookup, the username check and no other call
+    documentSelector:
+      path: spec.principal
+      value: service
+    asserts:
+      - equal:
+          path: spec
+          value:
+            serviceAccountRef:
+              namespace: krateo-system
+              name: identity-lifecycle-people
+            principal: service
+            usernameLookup:
+              allowed: true
+            usernameCheck:
+              allowed: true
+  - it: tells the service the longest access can last, with the default margin
+    set:
+      userLifecycle:
+        search: everywhere
+        sessionLifetimeSeconds: 3600
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_PEOPLE_ACCESS_ENDS_WITHIN_SECONDS
+            value: "4500"
+  - it: tells it with a margin of the installation
+    set:
+      userLifecycle:
+        search: everywhere
+        sessionLifetimeSeconds: 3600
+        sessionEndMarginSeconds: 0
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_PEOPLE_ACCESS_ENDS_WITHIN_SECONDS
+            value: "3600"
+  - it: tells no time without a session lifetime
+    set:
+      userLifecycle:
+        search: everywhere
+        sessionLifetimeSeconds: 0
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          any: true
+          content:
+            name: IDENTITY_LIFECYCLE_PEOPLE_ACCESS_ENDS_WITHIN_SECONDS
+  - it: tells no time with the end of access off
+    set:
+      userLifecycle:
+        sessionLifetimeSeconds: 3600
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          any: true
+          content:
+            name: IDENTITY_LIFECYCLE_PEOPLE_ACCESS_ENDS_WITHIN_SECONDS
+  - it: writes UserLifecycle objects and nothing else of them
+    documentIndex: 2
+    asserts:
+      - equal:
+          path: rules[1]
+          value:
+            apiGroups: ["identity.krateo.io"]
+            resources: ["userlifecycles"]
+            verbs: ["get", "list", "create", "patch"]
+  - it: may do nothing but ask about rights and write UserLifecycle objects
+    documentIndex: 2
+    asserts:
+      - equal:
+          path: rules
+          value:
+            - apiGroups: ["authorization.k8s.io"]
+              resources: ["subjectaccessreviews"]
+              verbs: ["create"]
+            - apiGroups: ["identity.krateo.io"]
+              resources: ["userlifecycles"]
+              verbs: ["get", "list", "create", "patch"]
+  - it: gives the administrators the page and its two actions and nothing else
+    documentIndex: 4
+    asserts:
+      - equal:
+          path: rules
+          value:
+            - apiGroups: ["identity.krateo.io"]
+              resources: ["people"]
+              verbs: ["list", "get"]
+            - apiGroups: ["identity.krateo.io"]
+              resources: ["people/deactivate", "people/reactivate"]
+              verbs: ["create"]
+  - it: binds the page to the administrators group
+    documentIndex: 5
+    asserts:
+      - equal:
+          path: subjects
+          value:
+            - kind: Group
+              apiGroup: rbac.authorization.k8s.io
+              name: /admins
+  - it: may only get and update the one lease
+    documentIndex: 7
+    asserts:
+      - equal:
+          path: rules
+          value:
+            - apiGroups: ["coordination.k8s.io"]
+              resources: ["leases"]
+              resourceNames: ["identity-lifecycle-people"]
+              verbs: ["get", "update"]
+  - it: runs one pod that replaces the old one
+    documentIndex: 9
+    asserts:
+      - equal:
+          path: spec.replicas
+          value: 1
+      - equal:
+          path: spec.strategy.type
+          value: Recreate
+      - equal:
+          path: spec.template.spec.containers[0].args
+          value: ["people"]
+      # internal/people/main.go: 60 s for an open change + 15 s for the audit records that wait.
+      - equal:
+          path: spec.template.spec.terminationGracePeriodSeconds
+          value: 90
+  - it: refuses no protected accounts without saying so
+    set:
+      people.protected.groups: []
+    asserts:
+      - failedTemplate:
+          errorPattern: people.protected is required
+  - it: refuses none together with entries
+    set:
+      people.protected.none: true
+    asserts:
+      - failedTemplate:
+          errorPattern: cannot be set together
+  - it: refuses a protected group that covers the administrators
+    set:
+      people.administrators.group: /org/admins
+      people.protected.groups: [/org]
+    asserts:
+      - failedTemplate:
+          errorPattern: covers the administrators group
+  - it: refuses an administrators group that groups.protected does not cover
+    set:
+      groups:
+        enabled: true
+        protected: [/devs]
+    asserts:
+      - failedTemplate:
+          errorPattern: must be in groups.protected
+  - it: accepts it when the groups service protects it
+    set:
+      groups:
+        enabled: true
+        protected: [/admins]
+    asserts:
+      - hasDocuments:
+          # one of them the controller's mapping at authn, written here because the access requests are off
+          count: 14
+  - it: refuses without the provider block of the objects
+    set:
+      people.lifecycle.identityProvider.baseURL: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: an account would stay open
+  - it: refuses a provider block that is not an allowed address
+    set:
+      identityProvider.allowedAddresses:
+        - baseURL: https://other.example.com
+          secretRef:
+            namespace: krateo-system
+            name: identity-lifecycle-idp
+    asserts:
+      - failedTemplate:
+          errorPattern: not in identityProvider.allowedAddresses
+  - it: refuses without the list of allowed identity provider addresses
+    set:
+      identityProvider.allowedAddresses: []
+    asserts:
+      - failedTemplate:
+          errorPattern: identityProvider.allowedAddresses is required with people.enabled
+  - it: writes the endpoint the page reads through
+    documentIndex: 12
+    set:
+      people.endpoint.enabled: true
+    asserts:
+      - equal:
+          path: stringData
+          value:
+            server-url: http://identity-lifecycle-people.krateo-system.svc:80
+  - it: lets the portal's backend in by name
+    documentIndex: 12
+    set:
+      people.networkPolicy.snowplow.enabled: true
+      people.networkPolicy.extraFrom: []
+    asserts:
+      - isKind:
+          of: NetworkPolicy
+      - contains:
+          path: spec.ingress[0].from
+          content:
+            namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: krateo-system
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/name: snowplow
+  - it: refuses the backend as a peer without pod labels
+    set:
+      people.networkPolicy.snowplow.enabled: true
+      people.networkPolicy.snowplow.podLabels: null
+    asserts:
+      - failedTemplate:
+          errorPattern: snowplow.podLabels is required
+  - it: refuses without the audit plane
+    set:
+      extraEnv: []
+    asserts:
+      - failedTemplate:
+          errorPattern: needs the audit plane
+  - it: refuses without the mapping CRD and no word that it is there
+    set:
+      people.authn.usernameLookupCRDVerified: false
+    asserts:
+      - failedTemplate:
+          errorPattern: spec.usernameLookup

@@ -22,6 +22,7 @@ on:
       - hack/openapi-rows.sh
       - .github/workflows/e2e-groups.yaml
       - internal/groups/**
+      - internal/serve/**
       - internal/clients/idp/**
       - main.go
       - Dockerfile

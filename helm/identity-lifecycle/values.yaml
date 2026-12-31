@@ -912,6 +912,109 @@ groups:
       cpu: 200m
       memory: 128Mi
 
+# The people service: lists the accounts of the identity provider, ends a person's access and lets them come back, by
+# writing UserLifecycle objects that the controller carries out. A component of its own (one replica, one change at a
+# time). OFF by default. Needs the audit plane (extraEnv OTEL_ENABLED and an OTLP endpoint).
+people:
+  enabled: false
+  serviceAccountName: identity-lifecycle-people
+  prefix: /identity/v1/people
+  # The portal's address (scheme and host, no slash at the end): a change must carry exactly it as its Origin header.
+  allowedOrigin: ""
+  token:
+    issuer: krateo.io
+    # This service's name in a token's aud (authn audienceExchange.audiences must list it).
+    audience: krateo-people
+    # Empty: http://authn.<release namespace>.svc.cluster.local:8082/.well-known/jwks.json
+    jwksUrl: ""
+  secondFactor:
+    acr: gold
+  # The Keycloak client this service READS with: roles view-users, view-identity-providers and view-clients of
+  # realm-management. Its secret is a Secret in the release namespace, mounted.
+  keycloak:
+    url: ""
+    realm: ""
+    clientId: ""
+    clientSecretRef:
+      name: ""
+      key: ""
+  # What goes into every UserLifecycle the service creates; no request can carry it. The controller must be allowed to
+  # read that Secret (userLifecycle's secretRefs or secretNamespaces). The block must be listed in
+  # identityProvider.allowedAddresses, which people.enabled requires.
+  lifecycle:
+    identityProvider:
+      type: keycloak
+      baseURL: ""
+      realm: ""
+      clientID: ""
+      clientSecretRef:
+        namespace: ""
+        name: ""
+        key: ""
+    identityResources:
+      - group: identity.krateo.io
+        version: v1alpha1
+        resource: groupmemberships
+  # authn's internal listener: the service asks which platform usernames an account has (POST /usernames/lookup,
+  # authn >= 0.97.0) and whose a platform username is (POST /usernames/check). The chart writes the mapping that allows both into namespace.
+  # The controller asks the same authn whose a username is before it removes a person's grants, with its own ServiceAccount: with
+  # accessRequest.enabled through accessRequest.authn, whose url and namespace must then be the same as here (the render stops
+  # otherwise), else through this block, and the chart writes the controller's mapping (the check only) too.
+  # usernameLookupCRDVerified: true asserts the mapping's CRD has spec.usernameLookup and spec.usernameCheck where there is no
+  # cluster to look in (helm template, CI).
+  authn:
+    url: http://authn-internal.krateo-system.svc:8090
+    namespace: krateo-system
+    usernameLookupCRDVerified: false
+    caBundle:
+      configMap: ""
+      key: ca.crt
+  # The administrators group, exactly as the groups claim has it, with full paths on (/name): its members may use the page, only its DIRECT members may change anything,
+  # and at least keep of them who can sign in must remain.
+  administrators:
+    group: ""
+    keep: 1
+  # Accounts no request changes: emergency accounts and accounts programs use. Service accounts of clients are always
+  # refused. Name them here (groups include their subgroups), or say none: true. Never both, never neither.
+  protected:
+    usernames: []
+    groups: []
+    none: false
+  limits:
+    readsPerMinute: 600
+    changesPerMinute: 30
+  route:
+    enabled: false
+    hostname: ""
+    parentRef:
+      name: krateo-gateway
+      namespace: krateo-system
+      sectionName: ""
+  networkPolicy:
+    enabled: true
+    extraFrom: []
+    # The portal's backend (snowplow), which reads this service from inside the cluster, as a named peer: the pods of
+    # namespace (default: the release's) that carry every one of podLabels. Off by default.
+    snowplow:
+      enabled: false
+      namespace: ""
+      podLabels:
+        app.kubernetes.io/name: snowplow
+  # The Krateo Endpoint the portal's page reads this service through (snowplow RESTActions, endpointRef): a Secret in
+  # the release's namespace with the key server-url only, the in-cluster address of the Service with its port, and no
+  # credentials. The routes live under people.prefix, which the RESTAction adds to server-url. Off by default.
+  endpoint:
+    enabled: false
+    # Empty: <release name>-people-endpoint.
+    name: ""
+  resources:
+    requests:
+      cpu: 20m
+      memory: 32Mi
+    limits:
+      cpu: 200m
+      memory: 128Mi
+
 # The reader of the identity provider's own stored events (`identity-lifecycle events`): it fetches the events a
 # realm's identity provider kept (Keycloak's user events: sign-ins and their failures, sign-outs, credential, e-mail and
 # profile changes, reset requests) through the provider's admin API and writes each as an audit record with the event's

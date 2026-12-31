@@ -1063,6 +1063,7 @@ func (e *external) reportNotRemoved(ctx context.Context, cr *userlifecyclev1alph
 func clearEnd(cr *userlifecyclev1alpha1.UserLifecycle) {
 	cr.Status.DeactivatedAt, cr.Status.AccessEndsBy, cr.Status.AccountDisabledSeenAt, cr.Status.LastGrantDeletedAt, cr.Status.LastMarkSetAt = nil, nil, nil, nil, nil
 	cr.Status.GrantsRemovedObservedGeneration, cr.Status.Left, cr.Status.LeftTotal = 0, nil, nil
+	cr.Status.GrantsRemovedNotBefore = nil
 	cr.Status.AccountDeletion = nil
 	cr.Status.Conditions = slices.DeleteFunc(cr.Status.Conditions, func(c commonv1.Condition) bool {
 		return c.Type == userlifecyclev1alpha1.TypeGrantsRemoved
@@ -1293,6 +1294,19 @@ func (e *external) setAccessEndsBy(cr *userlifecyclev1alpha1.UserLifecycle, disa
 	}
 	end := metav1.NewTime(from.Add(time.Duration(e.ul.SessionLifetimeSeconds+e.ul.SessionEndMarginSeconds) * time.Second))
 	cr.Status.AccessEndsBy = &end
+}
+
+// setGrantsRemovedNotBefore notes the end of the window, for whoever shows how far a deactivation is. Before the account is
+// disabled there is no window yet: a time counted from anything else could be earlier than the true one.
+func (e *external) setGrantsRemovedNotBefore(cr *userlifecyclev1alpha1.UserLifecycle, disabled bool) {
+	cr.Status.GrantsRemovedNotBefore = nil
+	if !disabled || !e.endOn() {
+		return
+	}
+	if end, ok := windowEnd(cr); ok {
+		at := metav1.NewTime(end)
+		cr.Status.GrantsRemovedNotBefore = &at
+	}
 }
 
 // finalReadNames: the names the last read looks for: the person's, and the ones of which it cannot be told whose they are (a binding

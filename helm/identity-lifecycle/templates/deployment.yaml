@@ -96,6 +96,17 @@ spec:
             {{- end }}
             {{- end }}
             {{- end }}
+            {{- if include "identity-lifecycle.controllerAsksPeopleAuthn" . }}
+            # Whose a username on the platform is: the authn the people service asks, with the controller's own token.
+            - name: IDENTITY_LIFECYCLE_UL_AUTHN_URL
+              value: {{ .Values.people.authn.url | quote }}
+            - name: IDENTITY_LIFECYCLE_UL_AUTHN_TOKEN_FILE
+              value: /var/run/secrets/authn/token
+            {{- if .Values.people.authn.caBundle.configMap }}
+            - name: IDENTITY_LIFECYCLE_UL_AUTHN_CA_FILE
+              value: /etc/identity-lifecycle/authn-ca/ca.crt
+            {{- end }}
+            {{- end }}
             {{- with .Values.accountInvitation }}
             {{- if .enabled }}
             - name: IDENTITY_LIFECYCLE_AI_ENABLED
@@ -167,7 +178,7 @@ spec:
             - name: metrics
               containerPort: 8080
           resources: {{ include "identity-lifecycle.yaml" (dict "key" "resources" "value" .Values.resources) }}
-          {{- if or .Values.accessRequest.enabled (include "identity-lifecycle.keycloakCA" .) }}
+          {{- if or .Values.accessRequest.enabled (include "identity-lifecycle.keycloakCA" .) (include "identity-lifecycle.controllerAsksPeopleAuthn" .) }}
           volumeMounts:
             {{- if .Values.accessRequest.enabled }}
             {{- include "identity-lifecycle.accessRequestMounts" .Values.accessRequest | nindent 12 }}
@@ -177,13 +188,24 @@ spec:
               readOnly: true
             {{- end }}
             {{- end }}
+            {{- if include "identity-lifecycle.controllerAsksPeopleAuthn" . }}
+            - name: authn-token
+              mountPath: /var/run/secrets/authn
+              readOnly: true
+            {{- if .Values.people.authn.caBundle.configMap }}
+            # A directory mount, never subPath, so that a renewed CA arrives without a restart.
+            - name: authn-ca
+              mountPath: /etc/identity-lifecycle/authn-ca
+              readOnly: true
+            {{- end }}
+            {{- end }}
             {{- if include "identity-lifecycle.keycloakCA" . }}
             - name: keycloak-ca
               mountPath: /etc/identity-lifecycle/keycloak-ca
               readOnly: true
             {{- end }}
           {{- end }}
-      {{- if or .Values.accessRequest.enabled (include "identity-lifecycle.keycloakCA" .) }}
+      {{- if or .Values.accessRequest.enabled (include "identity-lifecycle.keycloakCA" .) (include "identity-lifecycle.controllerAsksPeopleAuthn" .) }}
       volumes:
         {{- if .Values.accessRequest.enabled }}
         {{- include "identity-lifecycle.accessRequestVolumes" .Values.accessRequest | nindent 8 }}
@@ -191,6 +213,25 @@ spec:
         - name: consent
           configMap:
             name: {{ include "identity-lifecycle.name" . }}-consent
+        {{- end }}
+        {{- end }}
+        {{- if include "identity-lifecycle.controllerAsksPeopleAuthn" . }}
+        # A short-lived token for audience authn, renewed by the kubelet.
+        - name: authn-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: authn
+                  expirationSeconds: 600
+                  path: token
+        {{- if .Values.people.authn.caBundle.configMap }}
+        # The CA that signs authn's internal certificate: public data.
+        - name: authn-ca
+          configMap:
+            name: {{ .Values.people.authn.caBundle.configMap | quote }}
+            items:
+              - key: {{ required "people.authn.caBundle.key is required with caBundle.configMap" .Values.people.authn.caBundle.key | quote }}
+                path: ca.crt
         {{- end }}
         {{- end }}
         {{- if include "identity-lifecycle.keycloakCA" . }}

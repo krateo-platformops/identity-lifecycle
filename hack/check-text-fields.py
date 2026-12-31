@@ -35,7 +35,8 @@ FULL = {
     "usernames": {"refusedPrefixes": ["a"], "refusedParts": ["b"]},
     "identityProvider": {
         "secretRefs": [{"namespace": "one", "name": "client"}], "secretNamespaces": ["two"], "caBundle": {"configMap": "ca"},
-        "allowedAddresses": [{"baseURL": "https://kc.example.com", "realm": "r", "secretRef": {"namespace": "one", **SECRET}}]},
+        "allowedAddresses": [{"baseURL": "https://kc.example.com", "realm": "r", "secretRef": {"namespace": "one", **SECRET}},
+                             {"baseURL": "https://people.example.com", "secretRef": {"namespace": "two", "name": "people"}}]},
     "identityResources": [{"apiGroup": "example.com", "resources": ["things"]}],
     "extraEnv": [{"name": "A", "value": "b"}, {"name": "OTEL_ENABLED", "value": "true"}, {"name": "OTEL_EXPORTER_OTLP_ENDPOINT", "value": "http://otel:4318"}],
     "userLifecycle": {
@@ -68,17 +69,39 @@ FULL = {
                    "networkPolicy": {"extraFrom": PEERS, "metrics": {"enabled": True, "namespace": "m", "podLabels": {"a": "b"}}},
                    "hubspotWebhook": {"enabled": True, "secretName": "s", "secretKey": "k"}}},
     "groups": {
-        "enabled": True, "provider": "keycloak", "allowedOrigin": "https://portal.example.com", "protected": ["/admins"], "route": ROUTE,
+        "enabled": True, "provider": "keycloak", "allowedOrigin": "https://portal.example.com", "protected": ["/admins", "/people"], "route": ROUTE,
         "keycloak": {"url": "https://kc.example.com", "realm": "r", "clientId": "c", "clientSecretRef": SECRET}, "endpoint": {"enabled": True},
         "networkPolicy": {"extraFrom": PEERS, "metrics": {"enabled": True, "namespace": "m", "podLabels": {"a": "b"}},
                           "snowplow": {"enabled": True, "namespace": "s", "podLabels": {"a": "b"}}}},
+    "people": {
+        "enabled": True, "allowedOrigin": "https://portal.example.com", "route": ROUTE, "endpoint": {"enabled": True},
+        "token": {"jwksUrl": "https://authn.example.com/jwks"},
+        "keycloak": {"url": "https://kc.example.com", "realm": "r", "clientId": "c", "clientSecretRef": SECRET},
+        "lifecycle": {"identityProvider": {"baseURL": "https://people.example.com", "realm": "r", "clientID": "c", "clientSecretRef": {"namespace": "two", "name": "people", "key": "k"}},
+                      "identityResources": [{"group": "example.com", "version": "v1", "resource": "things"}]},
+        "authn": {"url": "https://authn.example.com", "usernameLookupCRDVerified": True, "caBundle": {"configMap": "ca"}},
+        "administrators": {"group": "/people"}, "protected": {"usernames": ["emergency"], "groups": ["/emergency"]},
+        "networkPolicy": {"extraFrom": PEERS, "snowplow": {"enabled": True, "namespace": "s", "podLabels": {"a": "b"}}}},
     "eventsReader": {"enabled": True, "realms": [{"realm": "r", "url": "https://kc.example.com", "clientId": "c", "clientSecretRef": SECRET}]},
 }
 # The texts of the CRM copy that are only written without the versions of accessRequest.consent.
 NO_CONSENT = copy.deepcopy(FULL)
 NO_CONSENT["accessRequest"]["consent"] = {"enabled": False}
+# The people service without the access requests: the controller then takes people.authn too.
+PEOPLE_ALONE = copy.deepcopy(FULL)
+for feature in ("accessRequest", "accountInvitation", "agentClientRequests"):
+    PEOPLE_ALONE[feature]["enabled"] = False
 # The chart looks at the beginning of these texts, or at a name that must be there: what an ordinary text looks like, and what goes with it.
-BEGINNING = {"accessRequest.group": "/", "accessRequest.keycloak.url": "https://", "accessRequest.consent.processing.versions.0.texts.0.noticeUrl": "https://"}
+BEGINNING = {"accessRequest.group": "/", "accessRequest.keycloak.url": "https://", "accessRequest.consent.processing.versions.0.texts.0.noticeUrl": "https://",
+             "people.prefix": "/", "people.administrators.group": "/", "people.protected.groups.0": "/"}
+# The chart compares these texts with an entry of another list: the text goes there as well. The entries are the second ones of their lists, so
+# that a text in the first ones changes nothing here.
+ALSO = {"people.lifecycle.identityProvider.baseURL": ("identityProvider", "allowedAddresses", 1, "baseURL"),
+        "people.lifecycle.identityProvider.clientSecretRef.namespace": ("identityProvider", "allowedAddresses", 1, "secretRef", "namespace"),
+        "people.lifecycle.identityProvider.clientSecretRef.name": ("identityProvider", "allowedAddresses", 1, "secretRef", "name"),
+        "people.administrators.group": ("groups", "protected", 1),
+        "people.authn.url": ("accessRequest", "authn", "url"), "accessRequest.authn.url": ("people", "authn", "url"),
+        "people.authn.namespace": ("accessRequest", "authn", "namespace"), "accessRequest.authn.namespace": ("people", "authn", "namespace")}
 # Accepted by the schema, and in no object: a name for messages, and settings that are no longer used.
 NOT_WRITTEN = {"groupMemberships.writers.allowed.0.name", "accessRequest.crm.hubspot.pageUri", "accessRequest.crm.hubspot.pageName", "accessRequest.smtp.tenantId"}
 # The values written as a whole: key -> what to set for a text.
@@ -88,12 +111,13 @@ SELECTORS = lambda t: [{"podSelector": {"matchLabels": LABELS(t)}, "namespaceSel
 BLOCKS = {
     "podSecurityContext": lambda t: {"runAsNonRoot": True, "runAsUser": 65532, "x": t},
     "securityContext": lambda t: {"readOnlyRootFilesystem": True, "capabilities": {"drop": [t]}},
-    "resources": RESOURCES, "groups.resources": RESOURCES, "eventsReader.resources": RESOURCES, "accessRequest.intake.resources": RESOURCES,
+    "resources": RESOURCES, "groups.resources": RESOURCES, "eventsReader.resources": RESOURCES, "accessRequest.intake.resources": RESOURCES, "people.resources": RESOURCES,
     "extraEnv": lambda t: FULL["extraEnv"] + [{"name": t, "value": t}],
     "identityResources": lambda t: [{"apiGroup": "example.com", "resources": [t]}],
     "groups.networkPolicy.extraFrom": SELECTORS, "accessRequest.intake.networkPolicy.extraFrom": SELECTORS,
     "groups.networkPolicy.snowplow.podLabels": LABELS, "groups.networkPolicy.metrics.podLabels": LABELS,
     "accessRequest.intake.networkPolicy.metrics.podLabels": LABELS,
+    "people.networkPolicy.extraFrom": SELECTORS, "people.networkPolicy.snowplow.podLabels": LABELS,
 }
 errors = []
 
@@ -119,7 +143,7 @@ def put(values, path, text):
     for k, following in zip(path[:-1], path[1:]):
         if isinstance(k, int):
             # the entry that has the next key: the list of peers holds one of each kind
-            at = next((e for e in at if isinstance(e, dict) and following in e), at[0])
+            at = at[k] if k else next((e for e in at if isinstance(e, dict) and following in e), at[0])
         else:
             at = at.setdefault(k, {})
     if path[-1] == FREE_KEY:
@@ -181,20 +205,24 @@ with tempfile.TemporaryDirectory() as work:
     def refusal(err):
         return "don't meet the specifications of the schema" in err or "execution error at" in err
 
-    def field(path):
+    def field(path, among=(FULL, NO_CONSENT)):
         name, found, accepted, written = ".".join(map(str, path)), [], False, False
         begin = BEGINNING.get(name, "https://" if re.search("(?i)ur[il]$|issuer$", str(path[-1])) else "")
-        for values in (FULL, NO_CONSENT):
+        def with_text(values, text):
+            values = put(values, path, text)
+            return put(values, ALSO[name], text) if name in ALSO else values
+
+        for values in among:
             ordinary = mark = None
             for text in [f"{MARK}{c}---{c}z:" for c in BREAKS] + list(WORDS):
-                got = render(put(values, path, begin + text))
+                got = render(with_text(values, begin + text))
                 if isinstance(got, str):
                     if not refusal(got):
                         found.append(f"fields: {name} with {text!r}: neither refused nor written: {got[:200]}")
                     continue
                 accepted = True  # and then an ordinary text must be too
                 for mark in MARKS if ordinary is None else ():
-                    ordinary = render(put(values, path, begin + mark))
+                    ordinary = render(with_text(values, begin + mark))
                     if isinstance(ordinary, dict):
                         break
                 if isinstance(ordinary, str):
@@ -228,10 +256,13 @@ with tempfile.TemporaryDirectory() as work:
     base = render(FULL)
     if isinstance(base, str):
         sys.exit(f"::error::the values of this check do not render: {base[:400]}")
+    if isinstance(render(PEOPLE_ALONE), str):
+        sys.exit(f"::error::the people service without the access requests does not render: {render(PEOPLE_ALONE)[:400]}")
     paths = list(dict.fromkeys(fields(schema, schema)))
     with ThreadPoolExecutor(min(8, os.cpu_count() or 2)) as pool:
         results = list(pool.map(field, paths))
-        for found in [f for f, _ in results] + list(pool.map(block, BLOCKS)):
+        alone = list(pool.map(lambda p: field(p, (PEOPLE_ALONE,)), [p for p in paths if p[:2] == ("people", "authn")]))
+        for found in [f for f, _ in results + alone] + list(pool.map(block, BLOCKS)):
             errors += found
 
     # quotes: the only text inside a single-quoted literal of an expression.

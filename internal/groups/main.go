@@ -5,13 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
-	"os/signal"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/krateo-platformops/audit"
@@ -19,7 +16,6 @@ import (
 	"github.com/krateo-platformops/plumbing/jwtutil"
 	"github.com/krateo-platformops/provider-runtime/pkg/logging"
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -27,6 +23,7 @@ import (
 	"github.com/krateo-platformops/identity-lifecycle/apis"
 	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
+	"github.com/krateo-platformops/identity-lifecycle/internal/serve"
 	"github.com/krateo-platformops/identity-lifecycle/internal/telemetry"
 )
 
@@ -80,7 +77,7 @@ func Main(args []string, build string, providers map[string]ProviderFactory) int
 	}
 	if *prov == "" || *prefix == "" {
 		logger.Info("Groups are not configured: provider or prefix is empty; every route answers 501 not_configured")
-		return serve(logger, *listen, *metricsListen, prometheus.NewRegistry(), notConfigured{}, build)
+		return serve.Run(logger, "groups", *listen, *metricsListen, prometheus.NewRegistry(), notConfigured{}, build, drainTimeout)
 	}
 	// An empty list would protect nothing, so groups that are enabled refuse to start without one.
 	list, err := parseProtected(*protected)
@@ -184,7 +181,7 @@ func Main(args []string, build string, providers map[string]ProviderFactory) int
 		Log:       logger,
 		Version:   build,
 	}
-	return serve(logger, *listen, *metricsListen, reg, svc.Handler(), build)
+	return serve.Run(logger, "groups", *listen, *metricsListen, reg, svc.Handler(), build, drainTimeout)
 }
 
 const (
@@ -218,42 +215,4 @@ type notConfigured struct{}
 
 func (notConfigured) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 	refuse(CodeNotConfigured, "groups are not configured on this installation").write(w)
-}
-
-func serve(logger *slog.Logger, listen, metricsListen string, reg *prometheus.Registry, h http.Handler, build string) int {
-	root := http.NewServeMux()
-	root.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
-	root.Handle("/", h)
-	mmux := http.NewServeMux()
-	mmux.Handle("GET /metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
-	ms := &http.Server{Addr: metricsListen, Handler: mmux, ReadHeaderTimeout: 5 * time.Second}
-	go func() {
-		if err := ms.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			logger.Error("Metrics listener failed", "error", err.Error())
-		}
-	}()
-	hs := &http.Server{
-		Addr: listen, Handler: root,
-		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second,
-		WriteTimeout: 60 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10,
-	}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
-	defer stop()
-	drained := make(chan struct{})
-	go func() {
-		defer close(drained)
-		<-ctx.Done()
-		sctx, cancel := context.WithTimeout(context.Background(), drainTimeout)
-		defer cancel()
-		_ = hs.Shutdown(sctx)
-		_ = ms.Shutdown(sctx)
-	}()
-	logger.Info(fmt.Sprintf("Starting the groups service (%s)", build), "listen", listen)
-	if err := hs.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		logger.Error("Groups server failed", "error", err.Error())
-		return 1
-	}
-	// ListenAndServe returns as soon as the shutdown begins.
-	<-drained
-	return 0
 }

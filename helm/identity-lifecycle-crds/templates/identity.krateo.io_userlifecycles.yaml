@@ -346,6 +346,13 @@ spec:
                   when the user is Active again.'
                 format: date-time
                 type: string
+              grantsRemovedNotBefore:
+                description: |-
+                  GrantsRemovedNotBefore is the earliest time at which the removal of the grants can be confirmed: the end of the window for a
+                  sign-in that was in progress when the account was disabled. Until then GrantsRemoved is not True. Set only while the end of
+                  access is on and the account is disabled; it says nothing about how much later the removal is confirmed.
+                format: date-time
+                type: string
               grantsRemovedObservedGeneration:
                 description: |-
                   GrantsRemovedObservedGeneration: the generation of the object the GrantsRemoved condition and left were last computed for. A GrantsRemoved

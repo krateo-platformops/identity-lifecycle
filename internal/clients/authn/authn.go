@@ -1,4 +1,5 @@
-// Package authn is the client of authn's internal username check:
+// Package authn is the client of authn's internal listener. The username check (the lookup is in lookup.go, the
+// reservation in reserve.go):
 //
 //	POST http://<authn-release>-internal.<authn-ns>.svc:8090/usernames/check
 //	Authorization: Bearer <the controller's projected ServiceAccount token, audience authn>
@@ -25,7 +26,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -117,27 +120,72 @@ type Error struct {
 	// UsernameCheckNotAllowed; for a failure before or without an answer, a
 	// closed literal of this client (NoToken, Transport, UnreadableAnswer).
 	Cause string
+	// RetryAfter is what authn's Retry-After header said; 0 when it said nothing.
+	RetryAfter time.Duration
+	// call names the call in the two texts; empty is the check.
+	call string
+}
+
+func (e *Error) name() string {
+	if e.call == "" {
+		return "check"
+	}
+	return e.call
 }
 
 func (e *Error) Error() string {
 	if e.Status != 0 {
-		return fmt.Sprintf("authn username check: %s (HTTP %d, %s)", e.Cause, e.Status, e.Class)
+		return fmt.Sprintf("authn username %s: %s (HTTP %d, %s)", e.name(), e.Cause, e.Status, e.Class)
 	}
-	return fmt.Sprintf("authn username check: %s (%s)", e.Cause, e.Class)
+	return fmt.Sprintf("authn username %s: %s (%s)", e.name(), e.Cause, e.Class)
 }
 
 // Unwrap is the public text: the class, the status and, when it is one of this client's own words, the cause. A cause that authn
 // answered is not part of it.
 func (e *Error) Unwrap() error {
-	public := "authn username check failed (" + string(e.Class)
+	public := "authn username " + e.name() + " failed (" + string(e.Class)
 	if e.Status != 0 {
 		public += fmt.Sprintf(", HTTP %d", e.Status)
 	}
 	switch e.Cause {
-	case "NoToken", "BadURL", "CABundle", "CertificateUntrusted", "Transport", "PlainHTTPToHTTPS", "UnreadableAnswer":
+	case "IncompleteIdentity", "NoToken", "BadURL", "CABundle", "CertificateUntrusted", "Transport", "PlainHTTPToHTTPS", "UnreadableAnswer":
 		public += ", " + e.Cause
 	}
 	return errortext.NewError(public+")", nil)
+}
+
+// Unanswered says that nothing was learned: authn was not reached or did not answer in time, answered 429 or 5xx, or
+// refused this caller or could not be called as configured. An answer that was understood or not, about the question
+// itself, is not one.
+func (e *Error) Unanswered() bool {
+	switch e.Class {
+	case ClassMisconfigured:
+		return true
+	case ClassUnavailable:
+		return e.Status == 0 || e.Status == http.StatusTooManyRequests || e.Status >= http.StatusInternalServerError
+	}
+	return false
+}
+
+// Reach opens a connection to authn's internal listener and closes it: whether the network lets this process there. It
+// sends nothing.
+func (c *Client) Reach(ctx context.Context) error {
+	u, err := url.Parse(c.cfg.URL)
+	if err != nil || u.Hostname() == "" {
+		return &Error{Class: ClassMisconfigured, Cause: "BadURL", call: "reach"}
+	}
+	port := u.Port()
+	if port == "" {
+		port = "80"
+		if u.Scheme == "https" {
+			port = "443"
+		}
+	}
+	conn, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", net.JoinHostPort(u.Hostname(), port))
+	if err != nil {
+		return &Error{Class: ClassUnavailable, Cause: "Transport", call: "reach"}
+	}
+	return conn.Close()
 }
 
 // A Write is what the call sent, for its audit record: the method once the
@@ -218,6 +266,8 @@ type answer struct {
 	status int
 	raw    []byte
 	w      Write
+	// retryAfter is the answer's Retry-After header, read; 0 without one.
+	retryAfter time.Duration
 }
 
 // post sends a JSON body to path on authn's internal listener, with the projected token and the trace context. A
@@ -260,6 +310,7 @@ func (c *Client) post(ctx context.Context, path string, body []byte) (answer, *E
 	}
 	defer res.Body.Close()
 	a.status, a.w.Status = res.StatusCode, res.StatusCode
+	a.retryAfter = retryAfter(res.Header.Get("Retry-After"), time.Now())
 	raw, err := io.ReadAll(io.LimitReader(res.Body, maxAnswer))
 	a.raw = raw
 	// Plain http to authn's HTTPS internal listener: Go's TLS server answers this fixed 400 and closes
@@ -268,6 +319,7 @@ func (c *Client) post(ctx context.Context, path string, body []byte) (answer, *E
 	if res.StatusCode == http.StatusBadRequest && bytes.Contains(raw, []byte(plainHTTPToHTTPS)) {
 		return a, &Error{Class: ClassMisconfigured, Status: res.StatusCode, Cause: "PlainHTTPToHTTPS"}
 	}
+	// A 200 cut short is not told from one that cannot be read, so Unanswered is false for it: the caller refuses either way.
 	if err != nil {
 		return a, &Error{Class: ClassUnavailable, Status: res.StatusCode, Cause: "UnreadableAnswer"}
 	}
@@ -325,9 +377,14 @@ func (c *Client) Check(ctx context.Context, username string, claimant *Claimant)
 		return Verdict{Available: false, Reason: reason, ClaimedBy: by, SignedIn: signed}, w, nil
 	}
 
+	return Verdict{}, w, refusal(ans)
+}
+
+// refusal reads an answer that is not a 200: authn's Status body and its Retry-After.
+func refusal(ans answer) *Error {
 	cause := "Unknown"
 	var st status
-	if json.Unmarshal(raw, &st) == nil {
+	if json.Unmarshal(ans.raw, &st) == nil {
 		switch {
 		case len(st.Details.Causes) > 0 && st.Details.Causes[0].Reason != "":
 			cause = st.Details.Causes[0].Reason
@@ -335,7 +392,6 @@ func (c *Client) Check(ctx context.Context, username string, claimant *Claimant)
 			cause = st.Reason
 		}
 	}
-	cause = closedCause(cause)
 	class := ClassUnavailable
 	switch {
 	case ans.status == http.StatusUnauthorized || ans.status == http.StatusForbidden:
@@ -343,8 +399,11 @@ func (c *Client) Check(ctx context.Context, username string, claimant *Claimant)
 	case ans.status == http.StatusBadRequest:
 		class = ClassRejected
 	}
-	return Verdict{}, w, &Error{Class: class, Status: ans.status, Cause: cause}
+	return &Error{Class: class, Status: ans.status, Cause: closedCause(cause), RetryAfter: ans.retryAfter}
 }
+
+// retryAfter reads a Retry-After header.
+func retryAfter(v string, now time.Time) time.Duration { return httpx.RetryAfter(v, now) }
 
 // closedCause keeps a cause to a bare identifier (it goes into a condition
 // reason): anything else becomes Unknown.

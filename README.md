@@ -39,6 +39,18 @@ said by the `GrantsChecked` condition, see "What is checked" below).
 - **So:** do not rely on a deactivation to cut off a person within seconds. Where that matters, set a short certificate
   and session lifetime in authn.
 
+## People service (off by default)
+
+`identity-lifecycle people` (chart: `people`) answers a page on which the members of one administrators group see the
+accounts of the identity provider, end a person's access and let them come back. It does not remove anything itself: it
+writes `UserLifecycle` objects, and the controller does the work described above. Every change needs a fresh second
+factor and is audited. Routes, states, refusals and the rights it needs: [docs/people.md](docs/people.md).
+
+To switch it on, set `people.enabled` with the portal's origin, the service's identity provider client, the provider
+block that goes into the objects (also listed in `identityProvider.allowedAddresses`), the administrators group, the
+protected accounts (or `people.protected.none: true`), and an OTLP endpoint in `extraEnv`. It needs authn 0.97.0 or
+later, whose username lookup it asks before a change.
+
 ## Releases
 
 Releases are done by the repository owner only; see [CONTRIBUTING.md](CONTRIBUTING.md#releases).
@@ -53,10 +65,10 @@ metadata:
 spec:
   username: mario.rossi
   state: Deactivated            # Active | Deactivated
-  identityResources:            # adapter identity CR kinds to delete
-    - group: keystone.ogen.krateo.io
+  identityResources:            # identity CR kinds to delete
+    - group: identity.krateo.io
       version: v1alpha1
-      resource: identitymappings
+      resource: groupmemberships
   identityProvider:             # optional hook points (Keycloak)
     type: keycloak
     baseURL: https://sso.example.com
@@ -67,6 +79,8 @@ spec:
       namespace: krateo-system
       key: clientSecret
 ```
+
+The listed objects are deleted; list only kinds whose deletion is meant to end the access.
 
 See [examples/userlifecycle.yaml](examples/userlifecycle.yaml). The CRD is
 generated into [crds/](crds/) and shipped, with the `GroupMembership` CRD, by

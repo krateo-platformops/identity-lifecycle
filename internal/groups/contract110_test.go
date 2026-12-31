@@ -148,7 +148,7 @@ func TestRefusedTokensAreRecordedWithTheirTrueActor(t *testing.T) {
 		if e.Phase != PhaseRefused || e.Actor.Username != "helper-agent" || e.Actor.Class != ClassAgent || e.Actor.OnBehalfOf != "alice" || e.Reason != ReasonHumanRequired {
 			t.Fatalf("%+v", e)
 		}
-		if len(e.Actor.Delegation) != 2 || e.Actor.Delegation[0] != (Link{ClassAgent, "helper-agent"}) || e.Actor.Delegation[1] != (Link{ClassHuman, "alice"}) {
+		if len(e.Actor.Delegation) != 2 || e.Actor.Delegation[0] != (Link{Class: ClassAgent, Subject: "helper-agent"}) || e.Actor.Delegation[1] != (Link{Class: ClassHuman, Subject: "alice"}) {
 			t.Fatalf("%+v", e.Actor.Delegation)
 		}
 	})

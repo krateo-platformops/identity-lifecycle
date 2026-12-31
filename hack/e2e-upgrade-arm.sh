@@ -542,6 +542,8 @@ named "userlifecycles status.accountID" $UL_CRD '["properties","status","propert
 # userlifecycles: the note that the identity provider had no account of the username when the access was ended
 named "userlifecycles status.accountNotFound" $UL_CRD '["properties","status","properties","accountNotFound"]' \
   '{"properties":{"at":{"format":"date-time","type":"string"},"realm":{"type":"string"},"username":{"type":"string"}},"required":["at","realm","username"],"type":"object"}'
+# the earliest time at which the removal of the grants can be confirmed
+named "userlifecycles status.grantsRemovedNotBefore" $UL_CRD '["properties","status","properties","grantsRemovedNotBefore"]' '{"format":"date-time","type":"string"}'
 named "userlifecycles status.platformUsernames" $UL_CRD '["properties","status","properties","platformUsernames"]' '{"items":{"type":"string"},"type":"array"}'
 named "userlifecycles status.notedUsernames" $UL_CRD '["properties","status","properties","notedUsernames"]' '{"items":{"maxLength":253,"type":"string"},"maxItems":64,"type":"array","x-kubernetes-list-type":"atomic"}'
 named "userlifecycles status.platformUsernamesDeterminedAt" $UL_CRD '["properties","status","properties","platformUsernamesDeterminedAt"]' '{"format":"date-time","type":"string"}'

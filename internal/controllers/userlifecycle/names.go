@@ -493,31 +493,23 @@ func (e *external) noteAccountNotFound(cr *userlifecyclev1alpha1.UserLifecycle) 
 
 // accountNotFound: this deactivation is about no account, because there was none of the username, in this realm, when it was looked for.
 func accountNotFound(cr *userlifecyclev1alpha1.UserLifecycle) bool {
-	n, hook := cr.Status.AccountNotFound, cr.Spec.IdentityProvider
-	return n != nil && hook != nil && cr.Status.AccountID == "" && n.Username == cr.Spec.Username && n.Realm == hook.Realm
+	return cr.NotedNoAccount()
 }
 
 // noteFromConditions makes the note for a status that has none (written by a release without the field, or stored under a CRD without it)
-// and says all the same that a deactivation in progress found no account: every pass that found one has noted its id beside NamesChecked.
-// NotAsked and OwnerUnknown are written without an identity provider as well, where no sign-out is recorded, and beside a gateway that
-// cannot say which account it is, which is asked here for that reason only. IdentityNotChecked says nothing of the account, so it is
-// looked up as at a first pass.
+// and says all the same that a deactivation in progress found no account (ConditionsSayNoAccount). Where that depends on whether the
+// gateway can say which account it is, the gateway is asked here for that reason only.
 func (e *external) noteFromConditions(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle) {
-	s := &cr.Status
-	if s.AccountNotFound != nil || s.AccountID != "" || s.DeactivatedAt == nil || cr.Spec.IdentityProvider == nil {
+	none, ifKnown := cr.ConditionsSayNoAccount()
+	if !none {
 		return
 	}
-	switch s.GetCondition(userlifecyclev1alpha1.TypeNamesChecked).Reason {
-	case userlifecyclev1alpha1.ReasonAccountNotFound, userlifecyclev1alpha1.ReasonAccountChanged:
-		e.noteAccountNotFound(cr)
-	case userlifecyclev1alpha1.ReasonNamesNotAsked, userlifecyclev1alpha1.ReasonOwnerUnknown:
-		if s.SessionsLoggedOutAt == nil {
+	if ifKnown {
+		if _, err := e.gw.Account(ctx, cr.Spec.Username); errors.Is(err, idp.ErrNoAccounts) {
 			return
 		}
-		if _, err := e.gw.Account(ctx, cr.Spec.Username); !errors.Is(err, idp.ErrNoAccounts) {
-			e.noteAccountNotFound(cr)
-		}
 	}
+	e.noteAccountNotFound(cr)
 }
 
 // account is the identity provider for the account this UserLifecycle is about: found by the noted id, by the username before an id is
@@ -553,32 +545,17 @@ func unasked(username string, err error) personNames {
 		message: fmt.Sprintf("the identity provider could not be asked for the account of %q: %v%s", username, err, notDone)}
 }
 
-// holder is whose a username on the platform is, for the claimant of the question.
-type holder int
+// holder is whose a username on the platform is, for the claimant of the question. The people service reads authn's answer the same way.
+type holder = authn.Holder
 
 const (
-	holderNobody  holder = iota // nobody has signed in with it: free, not a name authn gives, or only named by a grant
-	holderPerson                // the claimant's
-	holderAnother               // another identity's (or somebody's, asked without a claimant)
-	holderLocal                 // a local account's or a reserved one
-	holderUnclear               // it cannot be told
+	holderNobody  = authn.HolderNobody
+	holderPerson  = authn.HolderPerson
+	holderAnother = authn.HolderAnother
+	holderUnclear = authn.HolderUnclear
 )
 
-func holderOf(v authn.Verdict) holder {
-	switch v.Reason {
-	case authn.ReasonNameClaimed:
-		if v.ClaimedBy == authn.ClaimedByYou {
-			return holderPerson
-		}
-		return holderAnother
-	case authn.ReasonNameProvisioned, authn.ReasonReserved:
-		return holderLocal
-	case authn.ReasonNameHeldLegacy, authn.ReasonUnknown:
-		return holderUnclear
-	default: // available, invalid, name_bound
-		return holderNobody
-	}
-}
+func holderOf(v authn.Verdict) holder { return authn.HolderOf(v) }
 
 // olderOf is the earlier of two times, a zero one not counting.
 func olderOf(a, b time.Time) time.Time {

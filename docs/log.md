@@ -1,5 +1,14 @@
 # Log
 
+## 0.35.0
+
+- People service (`people`, new, off by default): for the members of one administrators group, it lists the accounts of the identity provider with what is known about each person's access, ends a person's access and lets them come back, by writing `UserLifecycle` objects that the controller carries out. A change needs a fresh second factor and writes an audit record before and after; without the audit plane it makes none. It runs as one pod with its own ServiceAccount and a read-only client of the identity provider; it needs authn 0.97.0 or later and `identityProvider.allowedAddresses`. See [people.md](people.md).
+- With the people service on, the controller asks authn whose a username is, also with `accessRequest` off: it then uses `people.authn`, and the chart writes its mapping at authn. With both on, `accessRequest.authn` and `people.authn` must name the same address and namespace. With `people` off nothing changes.
+- UserLifecycle: `status.grantsRemovedNotBefore` (new) is the earliest time the removal of the grants can be confirmed, set while the account is disabled. The CRDs chart goes first.
+- With the people service on, delete a `UserLifecycle` that has `status.accountNotFound` once an account has its username: until then the page shows that account as needing a person and changes nothing for it. See [people.md](people.md#a-record-without-an-account).
+- Audit library 0.37.0.
+- **Going back to 0.34.1:** leave `people` out of the values (the older chart does not know it), then the release only; the CRDs and the records stay.
+
 ## 0.34.1
 
 - Groups service: a group without a description has `"description": ""` in the answers, so a page can offer to write one. The key is left out only when the identity provider keeps no descriptions.

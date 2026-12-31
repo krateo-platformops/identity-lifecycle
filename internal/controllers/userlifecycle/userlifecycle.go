@@ -132,10 +132,11 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 		return fmt.Errorf("failed to create dynamic client: %w", err)
 	}
 
-	// authn is asked where the access requests ask it already: same address, same token, same permission.
-	var names nameChecker
-	if ar := o.AccessRequest; ar != nil {
-		names = authn.New(authn.Config{URL: ar.Authn.URL, TokenFile: ar.Authn.TokenFile, CAFile: ar.Authn.CAFile})
+	names := namesFrom(o)
+	if asked := authnOf(o); names != nil {
+		log.Info("authn is asked which usernames a person has on the platform", "url", asked.URL)
+	} else {
+		log.Info("authn is not asked which usernames a person has on the platform: grants are looked for under spec.username only")
 	}
 
 	deletions := &deletionClock{}
@@ -187,6 +188,27 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 		WithOptions(o.Controller.ForControllerRuntime()).
 		For(&userlifecyclev1alpha1.UserLifecycle{}).
 		Complete(ratelimiter.New(name, r, o.Controller.GlobalRateLimiter))
+}
+
+// authnOf is the one authn the controller asks: that of the access requests where they are on (same address, same token, same
+// permission), else the one of its own settings, which the chart sets with the people service. The zero value: none.
+func authnOf(o option.SetupOptions) option.AuthnOptions {
+	switch {
+	case o.AccessRequest != nil:
+		return o.AccessRequest.Authn
+	case o.UserLifecycle != nil:
+		return o.UserLifecycle.Authn
+	}
+	return option.AuthnOptions{}
+}
+
+// namesFrom is the check of a username at that authn, nil when there is none.
+func namesFrom(o option.SetupOptions) nameChecker {
+	a := authnOf(o)
+	if a.URL == "" {
+		return nil
+	}
+	return authn.New(authn.Config{URL: a.URL, TokenFile: a.TokenFile, CAFile: a.CAFile})
 }
 
 // pollHook is when an object comes back: at the poll interval, or sooner when something of it is due before.
@@ -861,6 +883,7 @@ func (e *external) observe(ctx context.Context, mg resource.Managed) (reconciler
 		e.warned.drop(pendingKey(cr))
 	}
 	e.setAccessEndsBy(cr, disabled)
+	e.setGrantsRemovedNotBefore(cr, disabled)
 
 	names, known := settledNames(cr, e.clock())
 	if known && e.inWindow(cr) {

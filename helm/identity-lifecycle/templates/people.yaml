@@ -1,0 +1,578 @@
+{{- with .Values.people }}
+{{- if .enabled }}
+{{- $name := include "identity-lifecycle.name" $ }}
+{{- $people := . }}
+{{- $admins := .administrators.group }}
+{{- if not .allowedOrigin }}
+{{- fail "people.allowedOrigin is required with people.enabled: the portal's address (https://<host>), the only Origin a change is accepted from" }}
+{{- end }}
+{{- if not .prefix }}
+{{- fail "people.prefix is required with people.enabled: without it nothing is routed" }}
+{{- end }}
+{{- if not (and .keycloak.url .keycloak.realm .keycloak.clientId .keycloak.clientSecretRef.name .keycloak.clientSecretRef.key) }}
+{{- fail "people.keycloak.url, realm, clientId and clientSecretRef.name and .key are required with people.enabled" }}
+{{- end }}
+{{- $idp := .lifecycle.identityProvider }}
+{{- if not (and $idp.baseURL $idp.realm $idp.clientID $idp.clientSecretRef.namespace $idp.clientSecretRef.name $idp.clientSecretRef.key) }}
+{{- fail "people.lifecycle.identityProvider (baseURL, realm, clientID, clientSecretRef.namespace, .name and .key) is required with people.enabled: without it an account would stay open" }}
+{{- end }}
+{{- $allowed := ($.Values.identityProvider | default dict).allowedAddresses }}
+{{- if not $allowed }}
+{{- fail "identityProvider.allowedAddresses is required with people.enabled: list the identity provider of people.lifecycle.identityProvider with its baseURL, realm and the client Secret (secretRef.namespace and .name), so that the controller sends that Secret nowhere else" }}
+{{- end }}
+{{- $listed := false }}
+{{- range $allowed }}
+{{- if and (eq (lower (trimSuffix "/" .baseURL)) (lower (trimSuffix "/" $idp.baseURL))) (or (not .realm) (eq .realm $idp.realm)) (eq .secretRef.namespace $idp.clientSecretRef.namespace) (eq .secretRef.name $idp.clientSecretRef.name) (or (not .secretRef.key) (eq .secretRef.key $idp.clientSecretRef.key)) }}
+{{- $listed = true }}
+{{- end }}
+{{- end }}
+{{- if not $listed }}
+{{- fail "people.lifecycle.identityProvider is not in identityProvider.allowedAddresses: the controller would carry nothing out" }}
+{{- end }}
+{{- if not $admins }}
+{{- fail "people.administrators.group is required with people.enabled: the full path of the administrators group" }}
+{{- end }}
+{{- if and (not .protected.usernames) (not .protected.groups) (not .protected.none) }}
+{{- fail "people.protected is required with people.enabled: name the protected accounts or groups, or set people.protected.none: true" }}
+{{- end }}
+{{- if and .protected.none (or .protected.usernames .protected.groups) }}
+{{- fail "people.protected.none: true says there are no protected accounts: it cannot be set together with people.protected.usernames or groups" }}
+{{- end }}
+{{- range .protected.groups }}
+{{- if or (eq $admins .) (hasPrefix (printf "%s/" .) $admins) }}
+{{- fail (printf "people.protected.groups: %s covers the administrators group, so nobody would be counted as an administrator" .) }}
+{{- end }}
+{{- end }}
+{{- if ($.Values.groups).enabled }}
+{{- $covered := false }}
+{{- range $.Values.groups.protected }}
+{{- if or (eq $admins .) (hasPrefix (printf "%s/" .) $admins) }}
+{{- $covered = true }}
+{{- end }}
+{{- end }}
+{{- if not $covered }}
+{{- fail "people.administrators.group must be in groups.protected when both services run, so that its members are changed at the identity provider only" }}
+{{- end }}
+{{- if eq .prefix $.Values.groups.prefix }}
+{{- fail "people.prefix and groups.prefix must differ" }}
+{{- end }}
+{{- end }}
+{{- if not .authn.url }}
+{{- fail "people.authn.url is required with people.enabled" }}
+{{- end }}
+{{- if and .authn.caBundle.configMap (not (hasPrefix "https://" .authn.url)) }}
+{{- fail "people.authn.caBundle is set but people.authn.url does not start with https://" }}
+{{- end }}
+{{- /* The controller and this service must ask one authn whose a username is, or the page and the controller could disagree. */}}
+{{- with $.Values.accessRequest }}
+{{- if .enabled }}
+{{- if ne (lower (trimSuffix "/" (.authn.url | default ""))) (lower (trimSuffix "/" $people.authn.url)) }}
+{{- fail (printf "accessRequest.authn.url (%s) and people.authn.url (%s) differ: with both features on the controller asks the first whose a username is and the people service the second, and both must ask the same authn. Set both to the same address" (.authn.url | default "") $people.authn.url) }}
+{{- end }}
+{{- if ne (.authn.namespace | default "") $people.authn.namespace }}
+{{- fail (printf "accessRequest.authn.namespace (%s) and people.authn.namespace (%s) differ: authn reads its mappings in one namespace, so one of the two would be refused. Set both to the same namespace" (.authn.namespace | default "") $people.authn.namespace) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- $on := false }}
+{{- $ep := false }}
+{{- range $.Values.extraEnv }}
+{{- if and (eq .name "OTEL_ENABLED") (eq (toString .value) "true") }}{{ $on = true }}{{ end }}
+{{- if has .name (list "OTEL_EXPORTER_OTLP_ENDPOINT" "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT") }}{{ $ep = true }}{{ end }}
+{{- if has .name (list "POD_NAMESPACE" "POD_SERVICE_ACCOUNT" "POD_NAME") }}
+{{- fail (printf "extraEnv may not set %s: it names the audit actor or the holder of the lease, and comes only from the pod's own fields" .name) }}
+{{- end }}
+{{- end }}
+{{- if not (and $on $ep) }}
+{{- fail "people.enabled needs the audit plane: a change is made only once its audit record is accepted, so set extraEnv OTEL_ENABLED=\"true\" and OTEL_EXPORTER_OTLP_ENDPOINT (or OTEL_EXPORTER_OTLP_LOGS_ENDPOINT)" }}
+{{- end }}
+{{- $crd := lookup "apiextensions.k8s.io/v1" "CustomResourceDefinition" "" "serviceaccounts.serviceaccount.authn.krateo.io" }}
+{{- if $crd }}
+{{- $served := false }}
+{{- $check := false }}
+{{- range ($crd.spec).versions }}
+{{- if and .served (dig "schema" "openAPIV3Schema" "properties" "spec" "properties" "usernameLookup" "" .) }}
+{{- $served = true }}
+{{- end }}
+{{- if and .served (dig "schema" "openAPIV3Schema" "properties" "spec" "properties" "usernameCheck" "" .) }}
+{{- $check = true }}
+{{- end }}
+{{- end }}
+{{- if not $check }}
+{{- fail "authn's ServiceAccount mapping CRD serves no version with spec.usernameCheck: install the authn-crds release that serves it, or the username check of the controller and of the people service is refused (403)" }}
+{{- end }}
+{{- if not $served }}
+{{- fail "authn's ServiceAccount mapping CRD serves no version with spec.usernameLookup: install the authn-crds release that serves it, or every change is refused" }}
+{{- end }}
+{{- else if not .authn.usernameLookupCRDVerified }}
+{{- fail "cannot verify authn's ServiceAccount mapping CRD serves spec.usernameLookup: it is absent, or there is no cluster to look it up in. Install authn's CRDs first; for an offline render (helm template, CI) set people.authn.usernameLookupCRDVerified=true" }}
+{{- end }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ .serviceAccountName | quote }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+automountServiceAccountToken: true
+---
+# authn's username lookup and username check, for this service's ServiceAccount only.
+apiVersion: serviceaccount.authn.krateo.io/v1alpha1
+kind: ServiceAccount
+metadata:
+  name: {{ .serviceAccountName | quote }}
+  namespace: {{ .authn.namespace | quote }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+spec:
+  serviceAccountRef:
+    namespace: {{ $.Release.Namespace }}
+    name: {{ .serviceAccountName | quote }}
+  principal: service
+  usernameLookup:
+    allowed: true
+  usernameCheck:
+    allowed: true
+---
+# What the people service may do, and nothing else: ask what the person who calls may do, and read and write the
+# UserLifecycle objects (no delete, nothing on their status). It reads no Secret through the API.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $name }}-people
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+rules:
+  - apiGroups: ["authorization.k8s.io"]
+    resources: ["subjectaccessreviews"]
+    verbs: ["create"]
+  - apiGroups: ["identity.krateo.io"]
+    resources: ["userlifecycles"]
+    verbs: ["get", "list", "create", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $name }}-people
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $name }}-people
+subjects:
+  - kind: ServiceAccount
+    name: {{ .serviceAccountName | quote }}
+    namespace: {{ $.Release.Namespace }}
+---
+# Who may use the page: the administrators group. "people" is not a resource of the API server: the service asks about it.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $name }}-people-administrators
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+rules:
+  - apiGroups: ["identity.krateo.io"]
+    resources: ["people"]
+    verbs: ["list", "get"]
+  - apiGroups: ["identity.krateo.io"]
+    resources: ["people/deactivate", "people/reactivate"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $name }}-people-administrators
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $name }}-people-administrators
+subjects:
+  - kind: Group
+    apiGroup: rbac.authorization.k8s.io
+    name: {{ $admins | quote }}
+---
+# One change at a time across pods: the Lease is made here, so the service needs no right to create one.
+apiVersion: coordination.k8s.io/v1
+kind: Lease
+metadata:
+  name: {{ $name }}-people
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}-people
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    resourceNames: [{{ printf "%s-people" $name | quote }}]
+    verbs: ["get", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}-people
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}-people
+subjects:
+  - kind: ServiceAccount
+    name: {{ .serviceAccountName | quote }}
+    namespace: {{ $.Release.Namespace }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}-people
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: people
+spec:
+  # One pod, and the old one gone before the new one starts: changes are made one at a time.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "identity-lifecycle.peopleSelectorLabels" $ | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "identity-lifecycle.peopleSelectorLabels" $ | nindent 8 }}
+        app.kubernetes.io/component: people
+    spec:
+      serviceAccountName: {{ .serviceAccountName | quote }}
+      # An open change may take 60 s to end; then the service sends the audit records that wait (15 s).
+      terminationGracePeriodSeconds: 90
+      securityContext: {{ include "identity-lifecycle.yaml" (dict "key" "podSecurityContext" "value" $.Values.podSecurityContext) }}
+      containers:
+        - name: people
+          image: {{ printf "%s:%s" $.Values.image.repository $.Values.image.tag | quote }}
+          imagePullPolicy: {{ $.Values.image.pullPolicy | quote }}
+          args:
+            - people
+          securityContext: {{ include "identity-lifecycle.yaml" (dict "key" "securityContext" "value" $.Values.securityContext) }}
+          env:
+            - name: IDENTITY_LIFECYCLE_PEOPLE_LISTEN
+              value: ":8092"
+            - name: IDENTITY_LIFECYCLE_PEOPLE_METRICS_LISTEN
+              value: ":9092"
+            - name: IDENTITY_LIFECYCLE_PEOPLE_PREFIX
+              value: {{ .prefix | quote }}
+            - name: IDENTITY_LIFECYCLE_PEOPLE_ALLOWED_ORIGIN
+              value: {{ .allowedOrigin | quote }}
+            - name: IDENTITY_LIFECYCLE_PEOPLE_TOKEN_ISSUER
+              value: {{ .token.issuer | quote }}
+            - name: IDENTITY_LIFECYCLE_PEOPLE_TOKEN_AUDIENCE
+              value: {{ .token.audience | quote }}
+            - name: IDENTITY_LIFECYCLE_PEOPLE_TOKEN_JWKS_URL
+              value: {{ .token.jwksUrl | default (printf "http://authn.%s.svc.cluster.local:8082/.well-known/jwks.json" $.Release.Namespace) | quote }}
+            - name: IDENTITY_LIFECYCLE_PEOPLE_STEP_UP_ACR
+              value: {{ .secondFactor.acr | quote }}
+            - name: IDENTITY_LIFECYCLE_PEOPLE_READS_PER_MINUTE
+              value: {{ .limits.readsPerMinute | quote }}
+            - name: IDENTITY_LIFECYCLE_PEOPLE_CHANGES_PER_MINUTE
+              value: {{ .limits.changesPerMinute | quote }}
+            - name: IDENTITY_LIFECYCLE_PEOPLE_KEYCLOAK_URL
+              value: {{ .keycloak.url | quote }}
+            - name: IDENTITY_LIFECYCLE_PEOPLE_KEYCLOAK_REALM
+              value: {{ .keycloak.realm | quote }}
+            - name: IDENTITY_LIFECYCLE_PEOPLE_KEYCLOAK_CLIENT_ID
+              value: {{ .keycloak.clientId | quote }}
+            - name: IDENTITY_LIFECYCLE_PEOPLE_KEYCLOAK_CLIENT_SECRET_FILE
+              value: /var/run/secrets/people-idp/client-secret
+            {{- if include "identity-lifecycle.keycloakCA" $ }}
+            - name: IDENTITY_LIFECYCLE_PEOPLE_KEYCLOAK_CA_FILE
+              value: /etc/identity-lifecycle/keycloak-ca/ca.crt
+            {{- end }}
+            - name: IDENTITY_LIFECYCLE_PEOPLE_LIFECYCLE_IDENTITY_PROVIDER
+              value: {{ toJson $idp | quote }}
+            - name: IDENTITY_LIFECYCLE_PEOPLE_LIFECYCLE_IDENTITY_RESOURCES
+              value: {{ toJson .lifecycle.identityResources | quote }}
+            - name: IDENTITY_LIFECYCLE_PEOPLE_ALLOWED_ADDRESSES
+              value: {{ toJson $allowed | quote }}
+            - name: IDENTITY_LIFECYCLE_PEOPLE_ADMIN_GROUP
+              value: {{ $admins | quote }}
+            {{- /* The longest access can last after an account is disabled: the sum the controller works status.accessEndsBy out
+                   with, and only where the page would be told such a time, so with some part of the end of access on. */}}
+            {{- $ul := $.Values.userLifecycle }}
+            {{- if and (gt (int $ul.sessionLifetimeSeconds) 0) (or ($ul.accessMark).enabled (eq (toString $ul.search) "everywhere") (eq (toString $ul.sharedBindings) "report")) }}
+            {{- $margin := 900 }}
+            {{- if hasKey $ul "sessionEndMarginSeconds" }}{{ $margin = int $ul.sessionEndMarginSeconds }}{{ end }}
+            - name: IDENTITY_LIFECYCLE_PEOPLE_ACCESS_ENDS_WITHIN_SECONDS
+              value: {{ add (int $ul.sessionLifetimeSeconds) $margin | quote }}
+            {{- end }}
+            - name: IDENTITY_LIFECYCLE_PEOPLE_ADMIN_KEEP
+              value: {{ .administrators.keep | quote }}
+            - name: IDENTITY_LIFECYCLE_PEOPLE_PROTECTED_USERNAMES
+              value: {{ toJson (.protected.usernames | default list) | quote }}
+            - name: IDENTITY_LIFECYCLE_PEOPLE_PROTECTED_GROUPS
+              value: {{ toJson (.protected.groups | default list) | quote }}
+            - name: IDENTITY_LIFECYCLE_PEOPLE_PROTECTED_NONE
+              value: {{ .protected.none | quote }}
+            - name: IDENTITY_LIFECYCLE_PEOPLE_AUTHN_URL
+              value: {{ .authn.url | quote }}
+            - name: IDENTITY_LIFECYCLE_PEOPLE_AUTHN_TOKEN_FILE
+              value: /var/run/secrets/people-authn/token
+            {{- if .authn.caBundle.configMap }}
+            - name: IDENTITY_LIFECYCLE_PEOPLE_AUTHN_CA_FILE
+              value: /etc/identity-lifecycle/authn-ca/ca.crt
+            {{- end }}
+            - name: IDENTITY_LIFECYCLE_PEOPLE_LEASE_NAME
+              value: {{ printf "%s-people" $name | quote }}
+            # The audit actor, the holder of the lease and the audit plane (OTEL_*): the pod's own fields.
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: POD_SERVICE_ACCOUNT
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.serviceAccountName
+            {{- range $.Values.extraEnv }}
+            - {{ include "identity-lifecycle.yaml" (dict "key" "extraEnv" "value" .) }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: 8092
+            - name: metrics
+              containerPort: 9092
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          resources: {{ include "identity-lifecycle.yaml" (dict "key" "people.resources" "value" .resources) }}
+          volumeMounts:
+            - name: idp-client-secret
+              mountPath: /var/run/secrets/people-idp
+              readOnly: true
+            - name: authn-token
+              mountPath: /var/run/secrets/people-authn
+              readOnly: true
+            {{- if .authn.caBundle.configMap }}
+            - name: authn-ca
+              mountPath: /etc/identity-lifecycle/authn-ca
+              readOnly: true
+            {{- end }}
+            {{- if include "identity-lifecycle.keycloakCA" $ }}
+            - name: keycloak-ca
+              mountPath: /etc/identity-lifecycle/keycloak-ca
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: idp-client-secret
+          secret:
+            secretName: {{ .keycloak.clientSecretRef.name | quote }}
+            items:
+              - key: {{ .keycloak.clientSecretRef.key | quote }}
+                path: client-secret
+        # A short-lived token for audience authn, renewed by the kubelet.
+        - name: authn-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: authn
+                  expirationSeconds: 600
+                  path: token
+        {{- if .authn.caBundle.configMap }}
+        - name: authn-ca
+          configMap:
+            name: {{ .authn.caBundle.configMap | quote }}
+            items:
+              - key: {{ required "people.authn.caBundle.key is required with caBundle.configMap" .authn.caBundle.key | quote }}
+                path: ca.crt
+        {{- end }}
+        {{- if include "identity-lifecycle.keycloakCA" $ }}
+        - name: keycloak-ca
+          configMap:
+            name: {{ include "identity-lifecycle.keycloakCA" $ | quote }}
+            items:
+              - key: {{ required "identityProvider.caBundle.key is required with caBundle.configMap" $.Values.identityProvider.caBundle.key | quote }}
+                path: ca.crt
+        {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}-people
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: people
+spec:
+  selector:
+    {{- include "identity-lifecycle.peopleSelectorLabels" $ | nindent 4 }}
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+# The counters, on a Service of their own: the Service above carries only the routes.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}-people-metrics
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: people
+spec:
+  selector:
+    {{- include "identity-lifecycle.peopleSelectorLabels" $ | nindent 4 }}
+  ports:
+    - name: metrics
+      port: 9092
+      targetPort: metrics
+{{- with .endpoint }}
+{{- if .enabled }}
+{{- $secret := .name | default (printf "%s-people-endpoint" $.Release.Name) }}
+{{- $g := $.Values.groups | default dict }}
+{{- if and $g.enabled $g.endpoint.enabled (eq $secret ($g.endpoint.name | default (printf "%s-groups-endpoint" $.Release.Name))) }}
+{{- fail "people.endpoint.name and groups.endpoint.name must differ" }}
+{{- end }}
+---
+# The Krateo Endpoint the portal's page reads through (snowplow RESTActions, endpointRef): server-url only, the
+# in-cluster address of the Service with its port. No credentials: snowplow passes the person's own token on. The
+# routes live under people.prefix, which the RESTAction adds.
+apiVersion: v1
+kind: Secret
+type: Opaque
+metadata:
+  name: {{ $secret | quote }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: people
+stringData:
+  server-url: {{ printf "http://%s-people.%s.svc:80" $name $.Release.Namespace | quote }}
+{{- end }}
+{{- end }}
+{{- if .networkPolicy.enabled }}
+{{- $gwName := .route.parentRef.name | default "" }}
+{{- $gwNs := .route.parentRef.namespace | default "" }}
+{{- if and (or $gwName $gwNs) (not (and $gwName $gwNs)) }}
+{{- fail "people.route.parentRef.name and .namespace must be set together (both name the Gateway that fronts the service)" }}
+{{- end }}
+{{- $gwPeer := and $gwName $gwNs }}
+{{- $snow := .networkPolicy.snowplow | default dict }}
+{{- if and (not $gwPeer) (not .networkPolicy.extraFrom) (not $snow.enabled) }}
+{{- fail "people.networkPolicy.enabled needs a peer: set people.route.parentRef.name and .namespace to the Gateway that fronts the service, or list people.networkPolicy.extraFrom or enable people.networkPolicy.snowplow" }}
+{{- end }}
+{{- if and $snow.enabled (not $snow.podLabels) }}
+{{- fail "people.networkPolicy.snowplow.podLabels is required with people.networkPolicy.snowplow.enabled: an empty selector would name every pod of the namespace" }}
+{{- end }}
+---
+# Only the Gateway pods of route.parentRef (and any extraFrom peers) may reach the http port.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}-people
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: people
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "identity-lifecycle.peopleSelectorLabels" $ | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        {{- if $gwPeer }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $gwNs | quote }}
+          podSelector:
+            matchLabels:
+              gateway.networking.k8s.io/gateway-name: {{ $gwName | quote }}
+        {{- end }}
+        {{- if $snow.enabled }}
+        # The portal's backend, which reads from inside the cluster, not through the Gateway.
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $snow.namespace | default $.Release.Namespace | quote }}
+          podSelector:
+            matchLabels: {{ include "identity-lifecycle.yaml" (dict "key" "people.networkPolicy.snowplow.podLabels" "value" $snow.podLabels) }}
+        {{- end }}
+        {{- range .networkPolicy.extraFrom }}
+        - {{ include "identity-lifecycle.yaml" (dict "key" "people.networkPolicy.extraFrom" "value" .) }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: http
+{{- end }}
+{{- if .route.enabled }}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ $name }}-people
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: people
+spec:
+  parentRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: {{ required "people.route.parentRef.name is required with the route" .route.parentRef.name | quote }}
+      namespace: {{ required "people.route.parentRef.namespace is required with the route" .route.parentRef.namespace | quote }}
+      {{- with .route.parentRef.sectionName }}
+      sectionName: {{ . | quote }}
+      {{- end }}
+  hostnames:
+    - {{ required "people.route.hostname is required with the route (the frontend's hostname)" .route.hostname | quote }}
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: {{ $people.prefix | quote }}
+      backendRefs:
+        - name: {{ $name }}-people
+          port: 80
+{{- end }}
+{{- if include "identity-lifecycle.controllerAsksPeopleAuthn" $ }}
+---
+# authn's username check, and no other call, for the controller: it looks for a person's grants under the username they have on
+# the platform. With accessRequest.enabled the mapping is the one of the access requests.
+apiVersion: serviceaccount.authn.krateo.io/v1alpha1
+kind: ServiceAccount
+metadata:
+  name: {{ include "identity-lifecycle.serviceAccountName" $ | quote }}
+  namespace: {{ .authn.namespace | quote }}
+  labels:
+    {{- include "identity-lifecycle.labels" $ | nindent 4 }}
+spec:
+  serviceAccountRef:
+    namespace: {{ $.Release.Namespace }}
+    name: {{ include "identity-lifecycle.serviceAccountName" $ | quote }}
+  principal: controller
+  usernameCheck:
+    allowed: true
+{{- end }}
+{{- end }}
+{{- end }}
