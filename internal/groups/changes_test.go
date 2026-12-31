@@ -414,7 +414,7 @@ func TestDescribe(t *testing.T) {
 	if w.Code != 200 {
 		t.Fatalf("%d %s", w.Code, w.Body)
 	}
-	if _, has := body(t, w)["description"]; has || r.prov.groups[g.ID].Description != "" {
+	if body(t, w)["description"] != "" || r.prov.groups[g.ID].Description != "" {
 		t.Fatal("not cleared")
 	}
 }

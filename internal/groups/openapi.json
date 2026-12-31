@@ -939,7 +939,8 @@
             "description": "Empty for a group at the top."
           },
           "description": {
-            "type": "string"
+            "type": "string",
+            "description": "Empty for a group without a description. Left out when the identity provider keeps no descriptions."
           },
           "people": {
             "type": "integer"
@@ -997,7 +998,8 @@
             "description": "Empty for a group at the top."
           },
           "description": {
-            "type": "string"
+            "type": "string",
+            "description": "Empty for a group without a description. Left out when the identity provider keeps no descriptions."
           },
           "people": {
             "type": "integer"

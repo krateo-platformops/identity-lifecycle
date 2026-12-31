@@ -1,5 +1,10 @@
 # Log
 
+## 0.34.1
+
+- Groups service: a group without a description has `"description": ""` in the answers, so a page can offer to write one. The key is left out only when the identity provider keeps no descriptions.
+- **Update:** the release only. **Going back to 0.34.0:** the release only.
+
 ## 0.34.0
 
 - UserLifecycle: a deactivation that finds no account of `spec.username` at the identity provider notes it in the new `status.accountNotFound`. An account that has the username later is neither disabled nor de-provisioned, and `NamesChecked` is `False`, reason `AccountChanged`: make a new UserLifecycle if that account is meant. A failed look at the provider notes nothing, and a corrected username or realm is looked up anew. See docs/end-of-access.md.

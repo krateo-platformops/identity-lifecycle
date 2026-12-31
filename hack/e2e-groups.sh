@@ -454,7 +454,7 @@ eq "$(J '[.items[]|select(.name=="/big")][0]|"\(.people) \(.peopleMore)"')" "100
 eq "$(J '[.items[]|select(.name=="/admins")][0]|"\(.protected) \(.allows|length)"')" "true 0" "list: /admins is protected, allows nothing"
 eq "$(J '[.items[]|select(.name=="/tenants")][0]|"\(.fromInstallation) \(.allows|join(","))"')" "true people,createInside" "list: /tenants is the installation's"
 eq "$(J '[.items[]|select(.name=="/e2e")][0].allows|join(",")')" "people,describe,delete,createInside" "list: a plain group allows all four"
-eq "$(J '[.items[]|select(.name=="/e2e")][0]|has("description")')" false "list: a group with no description has no description key"
+eq "$(J '[.items[]|select(.name=="/e2e")][0].description|tojson')" '""' "list: a group with no description has an empty one"
 G GET "?limit=2" "$SESSION"; N1=$(J '.next'); [ -n "$N1" ] && pass "list: limit 2 gives a next cursor" || fail "list: no cursor"
 G GET "?limit=2&after=$N1" "$SESSION"; eq "$H" 200 "list: the cursor is accepted"
 G GET "?limit=0" "$SESSION"; want "list: limit 0" 400 bad_request
@@ -480,6 +480,10 @@ step "creating, describing, and the checks"
 G POST "" "$EXCH" "$ORIGIN" "{\"parentId\":\"$E2EID\",\"name\":\"team-a\",\"description\":\"The first team\"}"
 eq "$H" 201 "create /e2e/team-a (nested, with a description)"; TA=$(J .id); eq "$(J .name)" /e2e/team-a "create: the full name"
 eq "$(J .description)" "The first team" "create: the description"
+G GET "/$TA" "$SESSION"; eq "$(J '.description|tojson')" '"The first team"' "one group: the description"
+G GET "?limit=500" "$SESSION"; eq "$(J '[.items[]|select(.name=="/e2e/team-a")][0].description|tojson')" '"The first team"' "list: a group's description"
+G GET "/$E2EID" "$SESSION"; eq "$(J '.description|tojson')" '""' "one group: no description is an empty one"
+G GET "/$TA" "$SESSION"
 G POST "" "$EXCH" "$ORIGIN" "{\"parentId\":\"$E2EID\",\"name\":\"team-a\"}"; want "create: the same name again" 409 already_exists
 for n in Upper a/b "" -x "$(printf 'a%.0s' $(seq 1 64))" "a b"; do
   G POST "" "$EXCH" "$ORIGIN" "$(jq -nc --arg n "$n" '{name:$n}')"; want "create: invalid name '${n:0:12}'" 422 invalid_name
