@@ -22,6 +22,8 @@ At every pass over a Deactivated person, also after `GrantsRemoved` is `True`:
    proven platform usernames (never the provider's name unless it is proven to be the platform's), get the label `identity.krateo.io/access=none` (name and value are values). It is set before anything is
    deleted, and a mark that cannot be set does not stop the deletions (a leaver must not keep access for that reason); `GrantsRemoved` stays `False` with `MarkMissing`. If somebody takes the
    mark off, the next pass sets it again.
+   Right before a mark is set authn is asked anew whose the names are, as before a deletion; a pass with nothing to mark asks nothing for it. When authn or the identity provider does not answer at that moment,
+   the names authn confirmed for this account within the last hour are marked all the same; a name it did not confirm is not marked, and the next pass asks again.
 3. **Delete**: RoleBindings and ClusterRoleBindings with a `User` subject that is one of the person's usernames (and, as before, the ones
    that carry the user label, and the identity resources named in `spec.identityResources`). Never by group.
    A deletion, a mark or a revocation that is refused and tried again at the next pass is recorded in the audit trail once, as long as the refusal does not change (same object, same
@@ -38,6 +40,13 @@ The usernames are the ones the controller found with authn for exactly this acco
 deleted, and `GrantsRemoved` says why.
 
 `status.notedUsernames` holds the usernames noted for the person during a deactivation: every name authn confirms at a pass is added (up to 64; when the list is full the name that does not fit is named in `NamesChecked` and nothing is reported as done), and none is taken out until the person is active again. The mark is taken off under these names as well as under the confirmed ones.
+
+When the identity provider answers that it has no account of `spec.username`, and none was noted before, the deactivation is about no
+account, and `status.accountNotFound` says so (the username, the realm, the time). An account that has the username later is not taken for this
+person's: neither the account nor any grant is touched, and `NamesChecked`, `GrantsRemoved` and `Ready` are `False` with the reason
+`AccountChanged`. If that account is meant, make a new UserLifecycle for it (or set this one to `Active` and to `Deactivated` again). If it is
+somebody else's, delete this UserLifecycle, or leave it. A look that failed notes nothing: the first one that works counts. A
+corrected `spec.username` or realm is looked up anew. The note is removed when the person is `Active`.
 
 The names are confirmed before anything is deleted: when the identity provider or authn cannot be asked, no binding is deleted in that pass and `GrantsRemoved` says why.
 

@@ -262,7 +262,8 @@ const (
 	//   - False with any other reason: the de-provisioning does NOT complete. UserNotFound: the provider has no account of this
 	//     username, so none was disabled. NameHeldByAnother: the platform's username belongs to another identity. OwnerUnknown: grants
 	//     carry a username nobody has signed in with. AccountChanged: the username now belongs to another account than the one in
-	//     status.accountID; make a new UserLifecycle if that one is meant. IdentityNotChecked: no answer. What cannot be told apart is never deleted.
+	//     status.accountID, or there was no account when this deactivation looked first (status.accountNotFound) and there is one now;
+	//     make a new UserLifecycle if that one is meant. IdentityNotChecked: no answer. What cannot be told apart is never deleted.
 	TypeNamesChecked commonv1.ConditionType = "NamesChecked"
 
 	ReasonNamesConfirmed     commonv1.ConditionReason = "Confirmed"
@@ -429,6 +430,16 @@ type RemovedGroup struct {
 	RemovedAt *metav1.Time `json:"removedAt,omitempty"`
 }
 
+// AccountNotFoundStatus is what a deactivation asked for when the identity provider answered that there is no such account.
+type AccountNotFoundStatus struct {
+	// Username is the username that was looked up (spec.username).
+	Username string `json:"username"`
+	// Realm is the realm it was looked up in (spec.identityProvider.realm).
+	Realm string `json:"realm"`
+	// At is when this was noted.
+	At metav1.Time `json:"at"`
+}
+
 // A UserLifecycleStatus represents the observed lifecycle state of a user.
 type UserLifecycleStatus struct {
 	// RemovedGroups is what the controller noted of the groups of the identity provider the person was a direct member of when they
@@ -584,6 +595,13 @@ type UserLifecycleStatus struct {
 	// account made again): that one is never disabled, enabled or de-provisioned by this UserLifecycle. Removed when the user is Active again.
 	// +optional
 	AccountID string `json:"accountID,omitempty"`
+
+	// AccountNotFound: the identity provider answered that it has no account of this username, and none was noted in accountID before.
+	// An account that has the username later is not the one this deactivation is about: it is never disabled, enabled or de-provisioned
+	// by this UserLifecycle (NamesChecked is False, reason AccountChanged). A failed look at the provider notes nothing. It counts for
+	// the username and the realm it names: when the spec names others, they are looked up anew. Removed when the user is Active again.
+	// +optional
+	AccountNotFound *AccountNotFoundStatus `json:"accountNotFound,omitempty"`
 
 	// AccountDisabledAt: when THIS UserLifecycle disabled the account at the
 	// identity provider (the write was sent and answered). It is the only

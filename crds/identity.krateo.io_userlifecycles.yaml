@@ -275,6 +275,28 @@ spec:
                   account is found by it from then on: renamed, it is still disabled. The username can later belong to another account (a rename, an
                   account made again): that one is never disabled, enabled or de-provisioned by this UserLifecycle. Removed when the user is Active again.
                 type: string
+              accountNotFound:
+                description: |-
+                  AccountNotFound: the identity provider answered that it has no account of this username, and none was noted in accountID before.
+                  An account that has the username later is not the one this deactivation is about: it is never disabled, enabled or de-provisioned
+                  by this UserLifecycle (NamesChecked is False, reason AccountChanged). A failed look at the provider notes nothing. It counts for
+                  the username and the realm it names: when the spec names others, they are looked up anew. Removed when the user is Active again.
+                properties:
+                  at:
+                    description: At is when this was noted.
+                    format: date-time
+                    type: string
+                  realm:
+                    description: Realm is the realm it was looked up in (spec.identityProvider.realm).
+                    type: string
+                  username:
+                    description: Username is the username that was looked up (spec.username).
+                    type: string
+                required:
+                - at
+                - realm
+                - username
+                type: object
               conditions:
                 description: Conditions of the resource.
                 items:

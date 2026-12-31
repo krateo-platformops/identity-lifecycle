@@ -538,18 +538,60 @@ func otherNamespace(err error) bool {
 	return slices.ContainsFunc(st.Status().Details.Causes, func(c metav1.StatusCause) bool { return c.Field == "metadata.uid" })
 }
 
+// markNamespaces sets the mark on the person's namespaces that lack it. Right before, authn is asked anew whose the names are, as it is
+// before a deletion: an answer it gave earlier may not hold any more. A pass in which no namespace lacks the mark asks nothing, and neither
+// does one in which no mark can be set because the policy that limits the controller is not in force.
+//
+// Where there is no new answer (authn or the identity provider is silent), the names that authn confirmed for this account before, at most
+// an hour ago (answersKept), are marked all the same: a person who has left must not keep access because authn is silent. A name that was
+// not confirmed for the account is not marked then, and the next pass tries again.
+//
+// after are the names for the rest of the pass: the new ones when there was an answer.
+func (e *external) markNamespaces(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, names personNames) (after personNames, owned []corev1.Namespace, marked int, err error) {
+	if owned, _, err = e.ownerNamespaces(ctx, names.markNames()); err != nil {
+		return names, nil, 0, err
+	}
+	i := slices.IndexFunc(owned, func(ns corev1.Namespace) bool { return !e.isMarked(&ns) })
+	if i < 0 {
+		return names, owned, 0, nil
+	}
+	// No mark before it is proven that the policy that limits the controller is in force.
+	if err = e.policyInForce(ctx, &owned[i]); err != nil {
+		return names, owned, 0, err
+	}
+	after, toMark := names, names.markNames()
+	if !names.notAsked {
+		switch anew := e.platformNames(askedAnew(withoutLimit(ctx)), cr); {
+		case !anew.unanswered:
+			after, toMark = anew, anew.markNames()
+			noteNames(cr, after) // stored with the first mark
+			if slices.ContainsFunc(names.markNames(), func(name string) bool { return !slices.Contains(toMark, name) }) {
+				dropDetermined(cr) // a settled name does not hold any more: the next pass determines them, from this answer
+			}
+		case !names.determined:
+			return names, owned, 0, errortext.New("authn did not say whose the person's name on the platform is, so no mark is set; it is asked again")
+		default:
+			// What authn did say before it went silent counts.
+			toMark = slices.DeleteFunc(toMark, func(name string) bool {
+				who, said := anew.holders[name]
+				return said && who != holderPerson
+			})
+		}
+	}
+	if owned, _, err = e.ownerNamespaces(ctx, toMark); err != nil {
+		return after, nil, 0, err
+	}
+	marked, err = e.setMarks(ctx, cr, owned)
+	return after, owned, marked, err
+}
+
 // setMarks puts the mark on every namespace that lacks it, before anything is deleted. One record and one event per namespace really
 // changed; a namespace that has the mark is not written. Every namespace is tried and the failures are joined; the pass goes on with the deletions
-// all the same: a leaver must not keep access because a mark could not be set. GrantsRemoved says MarkMissing then.
+// all the same: a leaver must not keep access because a mark could not be set. GrantsRemoved says MarkMissing then. Only markNamespaces
+// calls it, which has proven the policy and the names first.
 func (e *external) setMarks(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, nss []corev1.Namespace) (int, error) {
 	set := 0
 	var errs []error
-	// No mark before it is proven that the policy that limits the controller is in force.
-	if i := slices.IndexFunc(nss, func(ns corev1.Namespace) bool { return !e.isMarked(&ns) }); i >= 0 {
-		if err := e.policyInForce(ctx, &nss[i]); err != nil {
-			return 0, err
-		}
-	}
 	if slices.ContainsFunc(nss, func(ns corev1.Namespace) bool { return !e.isMarked(&ns) }) {
 		// The time of the first mark is on the object before it is set: after a restart the second look still counts from it.
 		if err := e.commitLastMark(ctx, cr); err != nil {
