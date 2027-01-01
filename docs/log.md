@@ -1,5 +1,11 @@
 # Log
 
+## 0.34.2
+
+- Groups service: the changes of one group are made one after the other, in every copy of the service. A change that does not get its turn within 15 s is refused with 503 `provider_unavailable` and `Retry-After`. Reads do not wait. A deletion reads the people once more right before it: somebody who came into the group past the service meanwhile is a 409 `people_changed`. Routes, codes and answers are as before. See [groups.md](groups.md#one-change-after-the-other).
+- **Update**, with `groups.enabled`: the chart makes 16 Leases (`<name>-groups-changes-00` to `-15`) and a Role that lets the groups service `get` and `update` them, by name. Its pod has 140 s to stop instead of 100. No new value. Whoever installs the chart must be allowed to create Leases in the release's namespace, and to give that right.
+- **Going back to 0.34.1:** the release only; the Leases and the Role go with it.
+
 ## 0.34.1
 
 - Groups service: a group without a description has `"description": ""` in the answers, so a page can offer to write one. The key is left out only when the identity provider keeps no descriptions.

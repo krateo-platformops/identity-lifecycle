@@ -103,7 +103,7 @@ func (r *rows) send(name string, s *rowsRig, method, path, body, token, origin s
 	s.log.Reset()
 	before := len(s.rec.entries)
 	w := httptest.NewRecorder()
-	s.handler.ServeHTTP(w, req)
+	s.handler.ServeHTTP(serverWriter{w}, req)
 	fmt.Fprintf(&r.out, "== %s | %s %s\nstatus %d\n", name, method, path, w.Code)
 	var keys []string
 	for k := range w.Header() {

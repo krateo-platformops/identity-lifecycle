@@ -12,7 +12,7 @@ It is off by default. The chart renders it from the `groups` values block (`helm
 
 **The route a change needs.** The page reads through the portal's backend, inside the cluster. A change goes from the browser straight to this service, so it needs a route on the portal's address: `groups.route.enabled: true` with `groups.route.hostname`, or, where the gateway routes by path, a route of your own for `groups.prefix`. Without it the lists are shown and no change arrives. `allowedOrigin` is exactly the portal's address, with `https://` and without a slash at the end; a change with another `Origin` is answered with 403.
 
-The ClusterRole holds only: `create` on `subjectaccessreviews`; `list` on `rolebindings` and `clusterrolebindings`; `list` and `delete` on `groupmemberships`; `list` on the keycloak-config-kog group, subgroup and membership kinds. The NetworkPolicy admits only the route's Gateway pods (`route.parentRef`) and `networkPolicy.extraFrom` on the http port. `extraFrom` must also list the portal's backend (snowplow): it reads from inside the cluster, not through the Gateway, so with the Gateway alone every read is blocked.
+The ClusterRole holds only: `create` on `subjectaccessreviews`; `list` on `rolebindings` and `clusterrolebindings`; `list` and `delete` on `groupmemberships`; `list` on the keycloak-config-kog group, subgroup and membership kinds. A Role in the release's namespace adds `get` and `update` on the 16 Leases `<name>-groups-changes-00` to `-15`, by name, which the chart makes (see [One change after the other](#one-change-after-the-other)). The NetworkPolicy admits only the route's Gateway pods (`route.parentRef`) and `networkPolicy.extraFrom` on the http port. `extraFrom` must also list the portal's backend (snowplow): it reads from inside the cluster, not through the Gateway, so with the Gateway alone every read is blocked.
 
 The rights people need are RBAC on `identity.krateo.io`, resources `groups` and `groups/people` (verbs `get`, `list`, `create`, `update`, `delete`); no object stands behind them.
 
@@ -31,7 +31,23 @@ Rights are a `SubjectAccessReview` with the token's username and groups on the A
 
 ## Order of a change
 
-token, origin, rate limit, full group names, rights, second factor, input, protected, from the installation's settings, in use, then (for a delete) the people count, then the audit INTENT (all of them, see below), the change, the audit RESULT. If an intent is not accepted by the audit exporter the change is not made. A refusal is one record (see Audit records).
+token, origin, rate limit, full group names, rights, second factor, input, the turn of the group (see below), protected, from the installation's settings, in use, then (for a delete) the people count, then the audit INTENT (all of them, see below), for a delete the people once more, the change, the audit RESULT. If an intent is not accepted by the audit exporter the change is not made. A refusal is one record (see Audit records).
+
+## One change after the other
+
+The changes of one group are made one after the other, from the first read of the group to the end of the change: adding and taking out a person, the description, the deletion, and creating a group inside it. So a deletion either comes first, and who was to be added gets 404, or it finds the person and is refused with 409 `people_changed`. Reads never wait, and a new group at the top needs no turn.
+
+It holds across copies of the service (`groups.replicas`, and the two of a rolling update): a change holds a Kubernetes Lease while it runs, with client-go's leader election. The chart makes 16 Leases, and a group's id always leads to the same one, so two groups can wait for each other now and then. The Leases stay, free, when nothing is changed.
+
+- A change waits 15 s at most for its turn. Then it is refused with 503 `provider_unavailable` and `Retry-After: 5`; nothing was read, recorded or changed. The same when the Leases cannot be read or written.
+- A change has its turn for what it reads (30 s at most), the audit intents (10 s) and the change itself (60 s), not longer. A browser that goes away while the group is read gives it back at once; a change that has begun is finished. The answer to a change is sent for as long as all this may take (123 s with the wait); a read is answered within 60 s.
+- A copy that dies in the middle of a change keeps the changes of its groups waiting for 12 s: its Lease runs out. A copy that cannot renew its Lease ends its change before that.
+
+What stays open:
+
+- What is changed directly at the identity provider, by the GroupMembership controller, by keycloak-config-kog, by the end of a person's access or by a sign-in rule does not go through this service and has no turn. A deletion therefore reads the people once more right before the delete call: when somebody is there whom its records do not name, it is refused with 409 `people_changed`, and the intents already written get a result with the outcome `failure`. Somebody added that way after this read, in the moment until the identity provider has deleted the group, loses the group without being named. So does everybody in a group that is created inside it that way after the service looked for groups inside.
+- A Lease does not stop a process that was frozen for longer than 12 s in the middle of a change and then goes on.
+- During the update from a version without these Leases, and the way back, a copy of that version does not wait.
 
 ## Providers
 
@@ -46,10 +62,11 @@ identity-lifecycle groups \
   --token-jwks-url http://authn.krateo-system.svc.cluster.local:8082/.well-known/jwks.json \
   --idp-base-url https://keycloak.example.com --idp-realm example \
   --idp-client-id groups --idp-client-secret-file /path/to/secret \
-  --protected '["/admins","/devs"]'
+  --protected '["/admins","/devs"]' \
+  --lease-prefix groups-changes --lease-namespace default
 ```
 
-It needs a Kubernetes API (`KUBECONFIG` or in-cluster) that answers `SubjectAccessReview` and lists role bindings, cluster role bindings, `GroupMembership` and the keycloak-config-kog kinds. Changes are refused (503) unless `OTEL_ENABLED=true` and the audit exporter accepts records. Every flag has an `IDENTITY_LIFECYCLE_GROUPS_<NAME>` environment variable.
+It needs a Kubernetes API (`KUBECONFIG` or in-cluster) that answers `SubjectAccessReview` and lists role bindings, cluster role bindings, `GroupMembership` and the keycloak-config-kog kinds. The Leases `groups-changes-00` to `-15` must exist, or your own account must be allowed to create them. Changes are refused (503) unless `OTEL_ENABLED=true` and the audit exporter accepts records. Every flag has an `IDENTITY_LIFECYCLE_GROUPS_<NAME>` environment variable.
 
 ## Details that decide a refusal
 
@@ -88,7 +105,7 @@ The service writes under its own scope `github.com/krateo-platformops/identity-l
 - A refusal is one record: a result, outcome `denied`, a denial reason, no intent. Only a refusal that has a reason is recorded: `group_protected` (also reserved names), `group_declared`, `group_in_use`, `group_changed`, `group_too_large`, `group_names_not_full`, `not_administrator`, `human_required`, `step_up_required`, `origin_not_allowed`. One refusal is recorded without a denial reason, because the audit library has none for it: `person_disabled`. `person_changed` leaves no record. An input error before anything was sent (a bad name, an unknown group) leaves no record; neither does a 429. A person is recorded only when the service found them: a person who does not exist, or an identity provider that does not answer, leaves the person (and their id) out; what was typed is not a fact.
 - Who is the actor: a delegated token (`act`) names the agent in `user.name`, with the person in `on_behalf_of`; `user.roles` are the groups of the principal in `user.name`, so they are left empty there. A service's token, or a delegated one, on a change is `human_required` (`401`) whatever its audience; only a person's token that was not made for this service is `step_up_required`.
 - Logs name no person: the one counted line of refused requests (`refused`, `people`, `window`) carries numbers only. Identities belong in audit records. A kind of keycloak-config-kog that the cluster does not serve is logged once per kind (a wrong `groupMemberships.kog.group` would otherwise switch the protection of declared groups off silently).
-- The audit export queue of the service holds 12,050 records (`AuditQueueSize`: 10,000 people, the group, and room for other changes at the same time): what does not fit is counted as not sent and never acknowledged, which would make the deletion fail. A record that waits is sent later: after a receiver was away, the intents and the results of that time arrive late, a change that was not made with the outcome `failure`. At a stop the service ends the open requests (75 s) and then sends what waits (15 s). `TestTenThousandIntentsAreAllAcknowledged` logs the time and the memory it takes.
+- The audit export queue of the service holds 12,050 records (`AuditQueueSize`: 10,000 people, the group, and room for other changes at the same time): what does not fit is counted as not sent and never acknowledged, which would make the deletion fail. A record that waits is sent later: after a receiver was away, the intents and the results of that time arrive late, a change that was not made with the outcome `failure`. At a stop the service ends the open requests (123 s) and then sends what waits (15 s). `TestTenThousandIntentsAreAllAcknowledged` logs the time and the memory it takes.
 
 ## The portal's access: Endpoint and network peer
 

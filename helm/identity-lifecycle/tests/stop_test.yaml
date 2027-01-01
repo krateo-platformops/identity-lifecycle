@@ -1,4 +1,4 @@
-# The pods have the time the programs take to stop: main.go (30 s + 15 s) and internal/groups (75 s + 15 s).
+# The pods have the time the programs take to stop: main.go (30 s + 15 s) and internal/groups (123 s + 15 s).
 suite: time to stop
 release:
   name: il

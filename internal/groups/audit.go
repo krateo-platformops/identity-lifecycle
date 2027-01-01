@@ -133,9 +133,12 @@ type EmitterRecorder struct {
 	Flush func(context.Context) error
 	// Server is the identity provider (host[:port] or its URL): server.address of every record.
 	Server string
-	// Wait is how long the intents of a change may take to be accepted; 0 is 10 seconds.
+	// Wait is how long the intents of a change may take to be accepted; 0 is intentsWait.
 	Wait time.Duration
 }
+
+// intentsWait is how long the intents of a change may take to be accepted.
+const intentsWait = 10 * time.Second
 
 var errNotAccepted = errors.New("groups: the audit trail did not accept the record")
 
@@ -225,14 +228,14 @@ func (r EmitterRecorder) RecordIntents(ctx context.Context, es []Entry) error {
 	}
 	wait := r.Wait
 	if wait <= 0 {
-		wait = 10 * time.Second
+		wait = intentsWait
 	}
+	deadline := time.Now().Add(wait)
 	if r.Flush != nil {
 		fctx, cancel := context.WithTimeout(ctx, wait)
 		_ = r.Flush(fctx) // what counts is the acknowledgement
 		cancel()
 	}
-	deadline := time.Now().Add(wait)
 	for len(keys) > 0 {
 		for k := range keys {
 			if r.Acks.Confirmed(k) {
