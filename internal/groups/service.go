@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/krateo-platformops/audit"
+	"github.com/krateo-platformops/identity-lifecycle/internal/serve"
 	"go.opentelemetry.io/otel/propagation"
 )
 
@@ -53,11 +54,11 @@ type Service struct {
 	Version string
 
 	once   sync.Once
-	docs   *limiter // the OpenAPI document's own: reading it takes nothing from a person's reads
-	reads  *limiter
-	writes *limiter
+	docs   *serve.Limiter // the OpenAPI document's own: reading it takes nothing from a person's reads
+	reads  *serve.Limiter
+	writes *serve.Limiter
 	// readRefusals bounds the records of refused reads: a token that is refused can be sent again and again.
-	readRefusals *limiter
+	readRefusals *serve.Limiter
 
 	rateMu     sync.Mutex
 	refusedN   int
@@ -78,10 +79,10 @@ func (s *Service) init() {
 		if s.Names.re == nil {
 			s.Names, _ = NewNameRule("")
 		}
-		s.docs = newLimiter(s.Settings.ReadsPerMinute, s.Now)
-		s.reads = newLimiter(s.Settings.ReadsPerMinute, s.Now)
-		s.writes = newLimiter(s.Settings.ChangesPerMinute, s.Now)
-		s.readRefusals = newWindowLimiter(refusedReadRecords, time.Hour, s.Now)
+		s.docs = serve.NewLimiter(s.Settings.ReadsPerMinute, s.Now)
+		s.reads = serve.NewLimiter(s.Settings.ReadsPerMinute, s.Now)
+		s.writes = serve.NewLimiter(s.Settings.ChangesPerMinute, s.Now)
+		s.readRefusals = serve.NewWindowLimiter(refusedReadRecords, time.Hour, s.Now)
 	})
 }
 
@@ -123,18 +124,9 @@ const refusedReadRecords = 10
 // RightListPeople: reading the people of a group.
 var RightListPeople = Right{verbList, subresPeople}
 
-func bearer(r *http.Request) string {
-	h := r.Header.Get("Authorization")
-	const p = "Bearer "
-	if len(h) > len(p) && strings.EqualFold(h[:len(p)], p) {
-		return strings.TrimSpace(h[len(p):])
-	}
-	return ""
-}
-
 // authenticate verifies the token. The refusal is ready to be written; the identity is set when it is known.
 func (s *Service) authenticate(r *http.Request, change bool) (Identity, *Refusal) {
-	tok := bearer(r)
+	tok := serve.Bearer(r)
 	if tok == "" {
 		return Identity{}, refuse(CodeNotSignedIn, "sign in first")
 	}
@@ -197,7 +189,7 @@ func (s *Service) toRecord(action, user, group string) bool {
 	if action != ActionRead {
 		return true
 	}
-	ok, _ := s.readRefusals.allow(user + "\x00" + group)
+	ok, _ := s.readRefusals.Allow(user + "\x00" + group)
 	if !ok {
 		s.Log.Warn("groups: a refused read is not recorded: the hour's records for this person and group are used up")
 	}
@@ -220,7 +212,7 @@ func (s *Service) read(right Right, h func(w http.ResponseWriter, c *call) *Refu
 }
 
 // readWith is read with the given limiter.
-func (s *Service) readWith(reads *limiter, right Right, h func(w http.ResponseWriter, c *call) *Refusal) http.HandlerFunc {
+func (s *Service) readWith(reads *serve.Limiter, right Right, h func(w http.ResponseWriter, c *call) *Refusal) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		s.init()
 		id, ref := s.authenticate(r, false)
@@ -228,7 +220,7 @@ func (s *Service) readWith(reads *limiter, right Right, h func(w http.ResponseWr
 			s.refusal(w, r, id, ActionRead, "", ref)
 			return
 		}
-		if ok, retry := reads.allow(id.Username); !ok {
+		if ok, retry := reads.Allow(id.Username); !ok {
 			x := refuse(CodeTooMany, "slow down")
 			x.RetryAfter = retry
 			s.refusal(w, r, id, ActionRead, "", x)
@@ -289,7 +281,7 @@ func (s *Service) mutate(action string, h func(c *call) (*plan, *Refusal)) http.
 			s.refusal(w, r, id, action, "", refuse(CodeWrongOrigin, "changes are only accepted from the portal"))
 			return
 		}
-		if ok, retry := s.writes.allow(id.Username); !ok {
+		if ok, retry := s.writes.Allow(id.Username); !ok {
 			x := refuse(CodeTooMany, "slow down")
 			x.RetryAfter = retry
 			s.refusal(w, r, id, action, "", x)

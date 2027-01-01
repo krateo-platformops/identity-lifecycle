@@ -71,6 +71,9 @@ The messages name the key, never a value the installer typed.
 {{- if and .Values.groups.enabled (not (hasPrefix "https://" (.Values.groups.keycloak.url | default ""))) }}
 {{- fail "identityProvider.caBundle is set but groups.keycloak.url does not start with https://: a CA bundle only applies to an HTTPS address" }}
 {{- end }}
+{{- if and (.Values.people).enabled (not (hasPrefix "https://" (.Values.people.keycloak.url | default ""))) }}
+{{- fail "identityProvider.caBundle is set but people.keycloak.url does not start with https://: a CA bundle only applies to an HTTPS address" }}
+{{- end }}
 {{- end }}
 {{- end }}
 
@@ -342,6 +345,14 @@ the kubelet reads the Secrets, the controller reads files. Called with .Values.a
   mountPath: /var/run/secrets/access-request/crm-hubspot
   readOnly: true
 {{- end }}
+{{- end }}
+
+{{/*
+"true" when the controller asks the authn of people.authn whose a username is: with the people service on, and the access
+requests off. With them on it asks theirs, and people.yaml stops the render unless both name the same one.
+*/}}
+{{- define "identity-lifecycle.controllerAsksPeopleAuthn" -}}
+{{- if and (.Values.people | default dict).enabled (not (.Values.accessRequest | default dict).enabled) }}true{{ end -}}
 {{- end }}
 
 {{- define "identity-lifecycle.accessRequestVolumes" -}}
@@ -625,4 +636,10 @@ A Go duration (h, m, s only) in whole seconds; 0 when it is not one of those.
 {{- if hasSuffix "h" $m }}{{ $t = add $t (mul $n 3600) }}{{ else if hasSuffix "m" $m }}{{ $t = add $t (mul $n 60) }}{{ else }}{{ $t = add $t $n }}{{ end }}
 {{- end }}
 {{- $t }}
+{{- end }}
+
+{{/* People service selector labels: a name of their own, so no other Deployment's selector matches its pod. */}}
+{{- define "identity-lifecycle.peopleSelectorLabels" -}}
+app.kubernetes.io/name: {{ include "identity-lifecycle.name" . }}-people
+app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}

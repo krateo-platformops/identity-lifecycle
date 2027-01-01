@@ -1,11 +1,11 @@
 package groups
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/http"
-	"strconv"
 	"strings"
+
+	"github.com/krateo-platformops/identity-lifecycle/internal/serve"
 )
 
 // The codes of a refusal, as in the contract.
@@ -66,11 +66,7 @@ var statusOf = map[string]struct {
 }
 
 // A Cause is one entry of a refusal's details.causes.
-type Cause struct {
-	Reason  string `json:"reason"`
-	Field   string `json:"field,omitempty"`
-	Message string `json:"message"`
-}
+type Cause = serve.Cause
 
 // A Refusal is an answer that changed nothing. It is written as a Kubernetes Status, so that the portal's
 // backend passes it on unchanged and pages read it like any other refusal.
@@ -101,54 +97,19 @@ func refuse(code, format string, a ...any) *Refusal {
 	return &Refusal{Code: code, Sentence: fmt.Sprintf(format, a...)}
 }
 
-type statusDetails struct {
-	Name   string  `json:"name,omitempty"`
-	Kind   string  `json:"kind"`
-	Causes []Cause `json:"causes,omitempty"`
-}
-
-type statusBody struct {
-	Kind       string         `json:"kind"`
-	APIVersion string         `json:"apiVersion"`
-	Metadata   map[string]any `json:"metadata"`
-	Status     string         `json:"status"`
-	Code       int            `json:"code"`
-	Reason     string         `json:"reason"`
-	Message    string         `json:"message"`
-	Details    statusDetails  `json:"details"`
-}
-
 // Body is the Status the refusal is written as.
-func (r *Refusal) Body() statusBody {
+func (r *Refusal) Body() serve.Status {
 	s := statusOf[r.Code]
 	msg := r.Message
 	if msg == "" {
 		msg = r.Code + ": " + r.Sentence
 	}
-	return statusBody{
-		Kind: "Status", APIVersion: "v1", Metadata: map[string]any{},
-		Status: "Failure", Code: s.http, Reason: s.reason, Message: msg,
-		Details: statusDetails{Name: r.Name, Kind: "groups", Causes: r.Causes},
-	}
+	return serve.Failure(s.http, s.reason, msg, serve.StatusDetails{Name: r.Name, Kind: "groups", Causes: r.Causes})
 }
 
-func (r *Refusal) write(w http.ResponseWriter) {
-	if r.RetryAfter > 0 {
-		w.Header().Set("Retry-After", strconv.Itoa(r.RetryAfter))
-	}
-	if r.Code == CodeNotSignedIn {
-		w.Header().Set("WWW-Authenticate", "Bearer")
-	}
-	writeJSON(w, r.HTTP(), r.Body())
-}
+func (r *Refusal) write(w http.ResponseWriter) { r.Body().Write(w, r.RetryAfter) }
 
-func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
-}
+var writeJSON = serve.WriteJSON
 
 // secondFactorMarker is the platform's marker (contract 1.5): the whole message of second_factor_needed.
 func secondFactorMarker(acr string) string {

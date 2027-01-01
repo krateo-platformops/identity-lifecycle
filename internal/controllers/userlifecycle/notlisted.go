@@ -102,7 +102,7 @@ func (e *external) observeNotListed(ctx context.Context, cr *userlifecyclev1alph
 	}
 
 	cr.Status.Phase = userlifecyclev1alpha1.PhaseDeprovisioning
-	cr.Status.DeprovisionedAt, cr.Status.AccessEndsBy = nil, nil
+	cr.Status.DeprovisionedAt, cr.Status.AccessEndsBy, cr.Status.GrantsRemovedNotBefore = nil, nil, nil
 	cr.Status.RemainingGrants, cr.Status.PendingDependentDeletions, cr.Status.SkippedForeignMatches, cr.Status.RemainingClientGrants = nil, nil, nil, nil
 	cr.Status.Left, cr.Status.LeftTotal = nil, nil
 	cr.Status.SessionsRevoked = ptr.To(false)

@@ -45,7 +45,8 @@ When the identity provider answers that it has no account of `spec.username`, an
 account, and `status.accountNotFound` says so (the username, the realm, the time). An account that has the username later is not taken for this
 person's: neither the account nor any grant is touched, and `NamesChecked`, `GrantsRemoved` and `Ready` are `False` with the reason
 `AccountChanged`. If that account is meant, make a new UserLifecycle for it (or set this one to `Active` and to `Deactivated` again). If it is
-somebody else's, delete this UserLifecycle, or leave it. A look that failed notes nothing: the first one that works counts. A
+somebody else's, delete this UserLifecycle, or leave it. With the [people service](people.md#a-record-without-an-account) on, delete this
+UserLifecycle in both cases: the page then ends the access of the new account. A look that failed notes nothing: the first one that works counts. A
 corrected `spec.username` or realm is looked up anew. The note is removed when the person is `Active`.
 
 The names are confirmed before anything is deleted: when the identity provider or authn cannot be asked, no binding is deleted in that pass and `GrantsRemoved` says why.
@@ -237,6 +238,9 @@ The controller knows the account's state at the times it looks: for a person who
 
 `status.left` lists up to 20 grants that are still there (`apiVersion`, `kind`, `namespace`, `name`, `reason`: `Shared` or `NotDeleted`)
 and `status.leftTotal` counts them all; `0` is written, so that none left is not "not computed".
+
+`status.deactivatedAt` is the first deactivation; an account that was open again for a moment in between keeps it, and
+`status.accessEndsBy` says until when access can last.
 
 Other fields: `status.deactivatedAt` is when the deactivation took effect: the first pass that acted on `Deactivated` (the time the account
 was disabled, when an earlier release recorded it). It is kept over passes, restarts and changes of reason, does not wait for

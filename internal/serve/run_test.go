@@ -1,4 +1,4 @@
-package groups
+package serve
 
 import (
 	"io"
@@ -13,9 +13,9 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 )
 
-// A request that is open when the stop is asked for ends, with its records written, before serve returns: what comes after serve closes the
+// A request that is open when the stop is asked for ends, with its records written, before Run returns: what comes after Run closes the
 // audit queue.
-func TestServeWaitsForOpenRequests(t *testing.T) {
+func TestRunWaitsForOpenRequests(t *testing.T) {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -32,7 +32,7 @@ func TestServeWaitsForOpenRequests(t *testing.T) {
 	})
 	done := make(chan int, 1)
 	go func() {
-		done <- serve(slog.New(slog.NewTextHandler(io.Discard, nil)), addr, "127.0.0.1:0", prometheus.NewRegistry(), h, "test")
+		done <- Run(slog.New(slog.NewTextHandler(io.Discard, nil)), "test", addr, "127.0.0.1:0", prometheus.NewRegistry(), h, "test", 20*time.Second)
 	}()
 	answered := make(chan int, 1)
 	go func() {
@@ -56,10 +56,10 @@ func TestServeWaitsForOpenRequests(t *testing.T) {
 			t.Errorf("exit code %d", code)
 		}
 	case <-time.After(20 * time.Second):
-		t.Fatal("serve did not return")
+		t.Fatal("Run did not return")
 	}
 	if !ended.Load() {
-		t.Error("serve returned while a request was open")
+		t.Error("Run returned while a request was open")
 	}
 	if s := <-answered; s != http.StatusNoContent {
 		t.Errorf("the open request was answered %d", s)

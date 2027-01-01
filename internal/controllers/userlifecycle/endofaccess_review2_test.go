@@ -161,3 +161,18 @@ func TestAccessEndsByWaitsForTheSignOut(t *testing.T) {
 		t.Fatalf("accessEndsBy %v, want %v", cr.Status.AccessEndsBy, metav1.NewTime(want))
 	}
 }
+
+// The earliest time the removal can be confirmed is the end of the sign-in window, and it goes with the deactivation.
+func TestGrantsRemovedNotBefore(t *testing.T) {
+	x := newEndFx(t, fullEnd())
+	x.passes(t, 2)
+	cr, _ := x.get(t)
+	end, ok := windowEnd(cr)
+	if !ok || cr.Status.GrantsRemovedNotBefore == nil || !cr.Status.GrantsRemovedNotBefore.Time.Equal(end.Truncate(time.Second)) {
+		t.Fatalf("notBefore %v, window ends %v", cr.Status.GrantsRemovedNotBefore, end)
+	}
+	clearEnd(cr)
+	if cr.Status.GrantsRemovedNotBefore != nil {
+		t.Fatal("kept after the end of the deactivation")
+	}
+}

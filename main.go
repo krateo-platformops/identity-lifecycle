@@ -36,6 +36,7 @@ import (
 	groupskc "github.com/krateo-platformops/identity-lifecycle/internal/groups/provider/keycloak"
 	"github.com/krateo-platformops/identity-lifecycle/internal/idpevents"
 	"github.com/krateo-platformops/identity-lifecycle/internal/intake"
+	"github.com/krateo-platformops/identity-lifecycle/internal/people"
 	"github.com/krateo-platformops/identity-lifecycle/internal/stopping"
 	"github.com/krateo-platformops/identity-lifecycle/internal/telemetry"
 	"github.com/krateo-platformops/provider-runtime/pkg/controller"
@@ -82,6 +83,12 @@ func main() {
 		os.Exit(groups.Main(os.Args[2:], build, map[string]groups.ProviderFactory{
 			"keycloak": func(kc *idp.Keycloak) (groups.Provider, error) { return groupskc.New(kc), nil },
 		}))
+	}
+
+	// `identity-lifecycle people` runs the people service: the accounts of the identity provider, and ending and
+	// restoring a person's access. Its own Deployment, with its own ServiceAccount.
+	if len(os.Args) > 1 && os.Args[1] == "people" {
+		os.Exit(people.Main(os.Args[2:], build))
 	}
 
 	// `identity-lifecycle events` runs the reader of the identity provider's own stored events, which it writes as

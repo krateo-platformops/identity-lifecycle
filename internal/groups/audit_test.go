@@ -109,7 +109,7 @@ func TestEmitterRecorder(t *testing.T) {
 		{Actor: actor, Action: ActionJoin, Phase: PhaseRefused, Code: CodeFullNames, Reason: ReasonGroupNamesNotFull, RequestID: id()},
 		{Actor: actor, Action: ActionRead, Phase: PhaseRefused, Code: CodeNotAdministrator, Reason: ReasonNotAdministrator, Method: "GET", RequestID: r4},
 		{Actor: Identity{Username: "agent-x", Class: ClassAgent, OnBehalfOf: "alice",
-			Delegation: []Link{{ClassAgent, "agent-x"}, {ClassHuman, "alice"}}}, Action: ActionCreate, Phase: PhaseRefused,
+			Delegation: []Link{{Class: ClassAgent, Subject: "agent-x"}, {Class: ClassHuman, Subject: "alice"}}}, Action: ActionCreate, Phase: PhaseRefused,
 			Code: CodeNotSignedIn, Reason: ReasonHumanRequired, RequestID: id()},
 	} {
 		e.Method, e.Path = "POST", "/identity/v1/groups"

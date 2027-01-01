@@ -130,6 +130,10 @@ type UserLifecycleOptions struct {
 	// ProviderGroups: a Deactivated person is also taken out of the groups they are a direct member of at the identity provider.
 	// Off by default.
 	ProviderGroups ProviderGroupsOptions
+
+	// Authn: which authn is asked whose a username on the platform is, where AccessRequest is nil (with it, its Authn is
+	// used). An empty URL: none, and grants are looked for under spec.username only. UsernameReserve is not used.
+	Authn AuthnOptions
 }
 
 // AccountDeletionOptions: userLifecycle.accountDeletion.

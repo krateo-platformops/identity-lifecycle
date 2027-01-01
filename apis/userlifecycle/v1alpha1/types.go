@@ -553,6 +553,12 @@ type UserLifecycleStatus struct {
 	// +optional
 	LastMarkSetAt *metav1.Time `json:"lastMarkSetAt,omitempty"`
 
+	// GrantsRemovedNotBefore is the earliest time at which the removal of the grants can be confirmed: the end of the window for a
+	// sign-in that was in progress when the account was disabled. Until then GrantsRemoved is not True. Set only while the end of
+	// access is on and the account is disabled; it says nothing about how much later the removal is confirmed.
+	// +optional
+	GrantsRemovedNotBefore *metav1.Time `json:"grantsRemovedNotBefore,omitempty"`
+
 	// GrantsRemovedObservedGeneration: the generation of the object the GrantsRemoved condition and left were last computed for. A GrantsRemoved
 	// that is True counts for the object as it is only when this equals metadata.generation. Set only together with GrantsRemoved.
 	// +optional

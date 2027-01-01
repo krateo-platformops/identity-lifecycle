@@ -25,10 +25,11 @@ spec:
   # targetNamespaces:
   #   - tenant-a
   #   - tenant-b
+  # The listed objects are deleted; list only kinds whose deletion is meant to end the access.
   identityResources:
-    - group: keystone.ogen.krateo.io
+    - group: identity.krateo.io
       version: v1alpha1
-      resource: identitymappings
+      resource: groupmemberships
   identityProvider:
     type: keycloak
     baseURL: https://sso.example.com
