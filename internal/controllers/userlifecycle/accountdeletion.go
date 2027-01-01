@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -28,12 +29,16 @@ import (
 	userlifecyclev1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/userlifecycle/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
+	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/accessrequest"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/hold"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/overdue"
+	"github.com/krateo-platformops/identity-lifecycle/internal/declared"
 )
 
-// Deletion of the account, a set time after access ended (userLifecycle.accountDeletion.afterAccessEnded). Off by default.
+// Deletion of the account, a set time after access ended (userLifecycle.accountDeletion.afterAccessEnded), or
+// a set time after it was asked for (spec.accountDeletionRequested, with userLifecycle.accountDeletion.afterRequested). Both off by default.
+// The earlier of the two dates counts, and everything else is the same for both.
 //
 // The account is deleted by its id (status.accountID, stored only when THIS lifecycle disabled it), never by name, and only
 //   - after GrantsRemoved has been True and the date shown in status.accountDeletion.dueAt is due (never earlier than 24 hours after
@@ -41,6 +46,9 @@ import (
 //   - after the audit trail ACCEPTED the record that says it is about to happen (the intent);
 //   - when nothing would make the account again: no declared account object, no AccountInvitation and no AccessRequest that still
 //     exists would create it. What cannot be read is a reason not to delete, not a permission to.
+//
+// An invitation that made this very account and was never used does not keep the account: its object is deleted right before it, with a
+// record of its own. The invitation controller then withdraws nothing (see its withdraw).
 //
 // Everything unclear is Blocked, with the reason in the status, and looked at again at the next pass. spec.accountDeletionPaused stops it.
 
@@ -69,7 +77,7 @@ type accountReader interface {
 }
 
 func (e *external) deletionOn() bool {
-	return e.ul != nil && e.ul.AccountDeletion.AfterAccessEnded > 0
+	return e.ul != nil && e.ul.AccountDeletion.On()
 }
 
 // endStart is when the period of the deletion counts from before GrantsRemoved is True: the later of the disabling and the end of the open sessions.
@@ -97,6 +105,39 @@ func deletionFinished(cr *userlifecyclev1alpha1.UserLifecycle) bool {
 	return d != nil && d.State == userlifecyclev1alpha1.AccountDeletionDeleted
 }
 
+// deletionDate is the date the periods give for a person whose access ended at from: the earlier of the general one and the one of a
+// request, which counts from when the request was first seen here. It is never before a day has passed: see hold.Due. ok is false when neither
+// applies. A request can be taken back until the deletion is recorded; from then on its date stands. countsFrom says which of the two it is,
+// with the setting of the request on.
+func (e *external) deletionDate(cr *userlifecyclev1alpha1.UserLifecycle, from, now time.Time) (due time.Time, requestedAt *metav1.Time, countsFrom string, ok bool) {
+	p, old := e.ul.AccountDeletion, cr.Status.AccountDeletion
+	if p.AfterAccessEnded > 0 {
+		due, ok = from.Add(p.AfterAccessEnded), true
+	}
+	if p.AfterRequested <= 0 {
+		return due, nil, "", ok
+	}
+	countsFrom = userlifecyclev1alpha1.DeletionCountsFromAccessEnded
+	if old != nil && old.IntentRecordedAt != nil && old.RequestedAt != nil && old.DueAt != nil {
+		return old.DueAt.Time, old.RequestedAt, old.CountsFrom, true
+	}
+	if !cr.Spec.AccountDeletionRequested {
+		return due, nil, countsFrom, ok
+	}
+	seen := metav1.NewTime(now)
+	if old != nil && old.RequestedAt != nil {
+		seen = *old.RequestedAt
+	}
+	start := seen.Time
+	if from.After(start) {
+		start = from
+	}
+	if d := start.Add(p.AfterRequested); !ok || d.Before(due) {
+		due, countsFrom = d, userlifecyclev1alpha1.DeletionCountsFromRequested
+	}
+	return due, &seen, countsFrom, true
+}
+
 // observeDeletion sets status.accountDeletion for a pass in which GrantsRemoved has been worked out. It reports whether the deletion is
 // to be made by Update.
 func (e *external) observeDeletion(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, names personNames, disabled bool) bool {
@@ -106,7 +147,7 @@ func (e *external) observeDeletion(ctx context.Context, cr *userlifecyclev1alpha
 		// Access has not ended (again): a date shown earlier is not valid any more. But when the date the period gives has passed and access has
 		// still not ended, that is said: it is held back for AccessNotEnded, and counted as overdue.
 		cr.Status.AccountDeletion = nil
-		if start, ok := endStart(cr); ok {
+		if start, ok := endStart(cr); ok && e.ul.AccountDeletion.AfterAccessEnded > 0 {
 			if due := start.Add(e.ul.AccountDeletion.AfterAccessEnded); !now.Before(due) {
 				dueT := metav1.NewTime(due)
 				cr.Status.AccountDeletion = &userlifecyclev1alpha1.AccountDeletionStatus{State: userlifecyclev1alpha1.AccountDeletionBlocked, DueAt: &dueT,
@@ -125,8 +166,13 @@ func (e *external) observeDeletion(ctx context.Context, cr *userlifecyclev1alpha
 	if old != nil && old.DueAt != nil && old.ShownAt != nil {
 		prevDue, prevShown = &old.DueAt.Time, &old.ShownAt.Time
 	}
-	due, shown, _ := hold.Due(from.Add(e.ul.AccountDeletion.AfterAccessEnded), prevDue, prevShown, e.deletionHold(), now)
-	d := &userlifecyclev1alpha1.AccountDeletionStatus{State: userlifecyclev1alpha1.AccountDeletionWaiting}
+	date, requestedAt, countsFrom, ok := e.deletionDate(cr, from, now)
+	if !ok {
+		cr.Status.AccountDeletion = nil // no period, and nobody asks for it (any more)
+		return false
+	}
+	due, shown, _ := hold.Due(date, prevDue, prevShown, e.deletionHold(), now)
+	d := &userlifecyclev1alpha1.AccountDeletionStatus{State: userlifecyclev1alpha1.AccountDeletionWaiting, RequestedAt: requestedAt, CountsFrom: countsFrom}
 	dueT, shownT := metav1.NewTime(due), metav1.NewTime(shown)
 	d.DueAt, d.ShownAt = &dueT, &shownT
 	if old != nil {
@@ -142,11 +188,13 @@ func (e *external) observeDeletion(ctx context.Context, cr *userlifecyclev1alpha
 		return false
 	}
 	d.Message = fmt.Sprintf("the account is deleted at %s", due.UTC().Format(time.RFC3339))
-	if now.Before(due) {
-		return false
+	switch countsFrom {
+	case userlifecyclev1alpha1.DeletionCountsFromAccessEnded:
+		d.Message += ", counted from the end of access"
+	case userlifecyclev1alpha1.DeletionCountsFromRequested:
+		d.Message += ", counted from the request"
 	}
-	d.State = userlifecyclev1alpha1.AccountDeletionDeleting
-	return true
+	return !now.Before(due) // the state says Deleting only once the call is about to be made (deleteAccount)
 }
 
 // deletionBlock is the first reason why the account is not deleted now, "" when there is none. For a paused deletion the reason is
@@ -191,7 +239,8 @@ func (e *external) accountBlock(ctx context.Context, cr *userlifecyclev1alpha1.U
 
 // recreation looks for what would make the account again after it is deleted, from the API server and not from a cache: a declared
 // account object (the same id, or the same realm and username: an object that has no status yet is found as well), an AccountInvitation
-// or an AccessRequest that still exists and has not made it, or has made this one and has not finished. Whatever cannot be read blocks.
+// or an AccessRequest that still exists and has not made it, or has made this one and has not finished. An invitation that ends with the
+// account (endsWithAccount) does not count, nor does a request that does (accessrequest.EndsWithAccount). Whatever cannot be read blocks.
 func (e *external) recreation(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle) (reason, msg string) {
 	id, username := cr.Status.AccountID, cr.Spec.Username
 	declared, err := e.declaredObjects(ctx, cr)
@@ -221,6 +270,9 @@ func (e *external) recreation(ctx context.Context, cr *userlifecyclev1alpha1.Use
 				continue
 			}
 		}
+		if e.invitations && endsWithAccount(inv, cr) {
+			continue
+		}
 		if inv.Status.KeycloakUserID == "" || inv.Status.KeycloakUserID == id {
 			found = append(found, "AccountInvitation "+inv.Namespace+"/"+inv.Name)
 		}
@@ -237,6 +289,9 @@ func (e *external) recreation(ctx context.Context, cr *userlifecyclev1alpha1.Use
 		if !strings.EqualFold(r.Spec.Username, username) || !r.DeletionTimestamp.IsZero() || r.Spec.Decision != accessrequestv1alpha1.DecisionApproved {
 			continue
 		}
+		if r.Namespace == e.requests && accessrequest.EndsWithAccount(r, id, username) {
+			continue // it goes before the account (ownRequestGone)
+		}
 		if r.Status.KeycloakUserID == "" || (r.Status.KeycloakUserID == id && r.Status.OnboardedAt == nil) {
 			found = append(found, "AccessRequest "+r.Namespace+"/"+r.Name)
 		}
@@ -245,6 +300,75 @@ func (e *external) recreation(ctx context.Context, cr *userlifecyclev1alpha1.Use
 		return userlifecyclev1alpha1.ReasonDeletionRequest, fmt.Sprintf("%s is approved and would make the account again or has not finished with it. Wait for it, or pause the deletion", listed(found))
 	}
 	return "", ""
+}
+
+// endsWithAccount: the invitation made this very account, nobody has used it, it is not making another one, and nothing would make the
+// invitation again. Only then is its object deleted right before the account; any other open invitation keeps the account.
+func endsWithAccount(inv *accountinvitationv1alpha1.AccountInvitation, cr *userlifecyclev1alpha1.UserLifecycle) bool {
+	return cr.Status.AccountID != "" && inv.Status.KeycloakUserID == cr.Status.AccountID && strings.EqualFold(inv.Spec.Username, cr.Spec.Username) &&
+		inv.Status.SignedInAt == nil && inv.Status.Phase != accountinvitationv1alpha1.PhaseSignedIn && inv.Status.Replacement == nil && declared.By(inv) == ""
+}
+
+// ownRequestGone reports whether the access request that made the account is gone. The sweep of the AccessRequest controller cleans it up and
+// deletes it once the deletion of the account is recorded and stored, as its retention would; here it is only waited for, one that somebody
+// else is deleting included.
+func (e *external) ownRequestGone(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, d *userlifecyclev1alpha1.AccountDeletionStatus) bool {
+	if e.requests == "" {
+		return true
+	}
+	reqs := &accessrequestv1alpha1.AccessRequestList{}
+	if err := e.apiReader.List(ctx, reqs, client.InNamespace(e.requests)); err != nil {
+		d.State, d.Reason = userlifecyclev1alpha1.AccountDeletionBlocked, userlifecyclev1alpha1.ReasonDeletionUnreadable
+		d.Message = fmt.Sprintf("the access requests cannot be read (%s): the account is not deleted", publicText(err))
+		return false
+	}
+	for i := range reqs.Items {
+		r := &reqs.Items[i]
+		if r.Status.KeycloakUserID != cr.Status.AccountID || !strings.EqualFold(r.Spec.Username, cr.Spec.Username) ||
+			r.Spec.Decision != accessrequestv1alpha1.DecisionApproved || r.Status.OnboardedAt != nil {
+			continue
+		}
+		d.State, d.Reason = userlifecyclev1alpha1.AccountDeletionBlocked, userlifecyclev1alpha1.ReasonDeletionRequestEnding
+		d.Message = fmt.Sprintf("AccessRequest %s/%s made the account and is cleaned up and deleted first; the account is deleted after it", r.Namespace, r.Name)
+		if why := accessrequest.Waiting(r); why != "" {
+			d.Message += ". It waits: " + why
+		}
+		return false
+	}
+	return true
+}
+
+// removeOwnInvitations deletes the invitations that end with the account. The deletion is recorded and stored before, which is how the
+// invitation controller knows that nothing is to be withdrawn. Before each one the status is stored as it is (asStored): that fails when the
+// object changed meanwhile. It reports whether the account can go.
+func (e *external) removeOwnInvitations(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, d, asStored *userlifecyclev1alpha1.AccountDeletionStatus) (bool, error) {
+	held := func(reason, msg string) {
+		d.State, d.Reason, d.Message = userlifecyclev1alpha1.AccountDeletionBlocked, reason, msg
+	}
+	invs := &accountinvitationv1alpha1.AccountInvitationList{}
+	if err := e.apiReader.List(ctx, invs); err != nil {
+		held(userlifecyclev1alpha1.ReasonDeletionUnreadable, fmt.Sprintf("the invitations cannot be read (%s): the account is not deleted", publicText(err)))
+		return false, nil
+	}
+	for i := range invs.Items {
+		inv := &invs.Items[i]
+		if !e.invitations || !inv.DeletionTimestamp.IsZero() || !endsWithAccount(inv, cr) {
+			continue
+		}
+		if err := e.storeDeletion(ctx, cr, asStored); err != nil {
+			return false, err
+		}
+		ok, err := e.removeAccountObject(ctx, cr, e.typedObject(inv, auditActionRemoveInvitation, accountinvitationv1alpha1.AccountInvitationResource, "AccountInvitation"))
+		switch {
+		case err != nil:
+			held(userlifecyclev1alpha1.ReasonDeletionInvitation, fmt.Sprintf("the invitation that made the account could not be deleted (%s): the account is not deleted; tried again at the next pass", publicText(err)))
+			return false, errortext.With(err, "cannot delete the invitation that made the account")
+		case !ok:
+			held(userlifecyclev1alpha1.ReasonDeletionAuditUnconfirmed, "the audit trail did not accept the record of the deletion of the invitation that made the account: neither is deleted; tried again at the next pass")
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // publicText is an error as a status may say it: the code of an answer or the class of a failure, never an address or an id.
@@ -324,12 +448,10 @@ func (e *external) deleteAccount(ctx context.Context, cr *userlifecyclev1alpha1.
 	}
 	sd := stored.Status.AccountDeletion
 	if stored.UID != cr.UID || stored.Spec.State != userlifecyclev1alpha1.StateDeactivated || stored.Spec.AccountDeletionPaused ||
+		stored.Spec.AccountDeletionRequested != cr.Spec.AccountDeletionRequested ||
 		sd == nil || sd.DueAt == nil || sd.ShownAt == nil || now.Before(sd.DueAt.Time) || now.Before(sd.ShownAt.Time.Add(e.deletionHold())) ||
 		stored.Status.AccountID != cr.Status.AccountID {
-		// not shown yet, not due, paused or changed: the date is stored by this pass and looked at by the next
-		if d := cr.Status.AccountDeletion; d != nil && d.IntentRecordedAt == nil {
-			d.State = userlifecyclev1alpha1.AccountDeletionWaiting
-		}
+		// not shown yet, not due, paused, asked for or taken back, or changed: the date is stored by this pass and looked at by the next
 		return nil
 	}
 	d := cr.Status.AccountDeletion
@@ -344,7 +466,8 @@ func (e *external) deleteAccount(ctx context.Context, cr *userlifecyclev1alpha1.
 	if d.RequestID == "" {
 		d.RequestID = audit.NewRequestID()
 	}
-	if d.IntentRecordedAt == nil {
+	announced := d.IntentRecordedAt != nil // by an earlier pass
+	if !announced {
 		// An account that is enabled or unreadable is not announced as "to be deleted".
 		if _, blocked := e.accountStands(ctx, id, d); blocked {
 			return nil
@@ -356,20 +479,38 @@ func (e *external) deleteAccount(ctx context.Context, cr *userlifecyclev1alpha1.
 		}
 		at := metav1.NewTime(e.clock()) // after the trail accepted it: the confirmation can wait
 		d.IntentRecordedAt = &at
-		d.State, d.Reason = userlifecyclev1alpha1.AccountDeletionDeleting, ""
+		gone := e.ownRequestGone(ctx, cr, d) // the intent is stored with what is waited for
 		if err := e.storeDeletion(ctx, cr, d); err != nil {
 			return err // the account is not deleted until the intent is stored
 		}
+		if !gone {
+			return nil
+		}
 	}
 	// Read the account again directly before the call, by id: it may be gone, or enabled again since (a crash between the intent and the call
-	// is picked up here, where the account is not read otherwise). Then the state is stored with the resource version of this pass, before EVERY
-	// attempt, so that a change to Active or a pause made meanwhile makes the store fail and nothing is deleted.
+	// is picked up here, where the account is not read otherwise).
 	found, blocked := e.accountStands(ctx, id, d)
-	if blocked {
+	if blocked || !e.ownRequestGone(ctx, cr, d) {
 		return nil
 	}
-	d.State, d.Reason = userlifecyclev1alpha1.AccountDeletionDeleting, ""
-	if err := e.storeDeletion(ctx, cr, d); err != nil {
+	// The status is stored with the resource version of this pass before EVERY deletion, so that a change to Active or a pause made meanwhile makes
+	// the store fail and nothing is deleted. Before the invitations, and for an account that is gone, it is stored as it is, which changes
+	// nothing; it says Deleting only when the call to the identity provider is the next step.
+	asStored := *d
+	if announced {
+		asStored = *sd
+	}
+	if ok, err := e.removeOwnInvitations(ctx, cr, d, &asStored); err != nil || !ok {
+		return err
+	}
+	if found {
+		before := *d
+		d.State, d.Reason = userlifecyclev1alpha1.AccountDeletionDeleting, ""
+		if err := e.storeDeletion(ctx, cr, d); err != nil {
+			*d = before
+			return err
+		}
+	} else if err := e.storeDeletion(ctx, cr, &asStored); err != nil {
 		return err
 	}
 	var w idp.Write
@@ -418,19 +559,20 @@ func (e *external) accountStands(ctx context.Context, id string, d *userlifecycl
 	return found, false
 }
 
-// deletionEvent is the record of the deletion: the person (name and the account's id), the UserLifecycle as the cause, the provider's host.
+// deletionEvent is the record of the deletion: the person (name, the account's id and its realm), the UserLifecycle as the cause, the provider's host.
 func (e *external) deletionEvent(cr *userlifecyclev1alpha1.UserLifecycle, phase, outcome string, status int) audit.Event {
 	ev := audit.Event{
-		Message:         bodyAccountIntent,
-		AffectedUser:    cr.Spec.Username,
-		AffectedUserUID: cr.Status.AccountID,
-		ServerAddress:   e.idpAddress,
-		Cause:           causeOf(cr),
-		Action:          auditActionUserDelete,
-		Verb:            "delete",
-		HTTPMethod:      http.MethodDelete,
-		RequestID:       cr.Status.AccountDeletion.RequestID,
-		RecordPhase:     phase,
+		Message:          bodyAccountIntent,
+		AffectedUser:     cr.Spec.Username,
+		AffectedUserUID:  cr.Status.AccountID,
+		IdentityProvider: realmOf(cr),
+		ServerAddress:    e.idpAddress,
+		Cause:            causeOf(cr),
+		Action:           auditActionUserDelete,
+		Verb:             "delete",
+		HTTPMethod:       http.MethodDelete,
+		RequestID:        cr.Status.AccountDeletion.RequestID,
+		RecordPhase:      phase,
 	}
 	if phase == audit.RecordPhaseResult {
 		ev.Outcome, ev.StatusCode = outcome, status
@@ -442,13 +584,18 @@ func (e *external) deletionEvent(cr *userlifecyclev1alpha1.UserLifecycle, phase,
 	return ev
 }
 
-// storeDeletion writes status.accountDeletion at once, with the resourceVersion that was read: the intent is stored before the call.
+// storeDeletion writes status.accountDeletion at once, with the resourceVersion that was read: the intent is stored before the call. A reason and a
+// message that are not there (any more) are taken out.
 func (e *external) storeDeletion(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle, d *userlifecyclev1alpha1.AccountDeletionStatus) error {
 	rv := cr.GetResourceVersion()
 	if rv == "" {
 		return errortext.New("cannot record the deletion: the object has no resourceVersion")
 	}
-	body, err := json.Marshal(map[string]any{"status": map[string]any{"accountDeletion": d}, "metadata": map[string]any{"resourceVersion": rv}})
+	deletion, err := withNulls(d, "reason", "message")
+	if err != nil {
+		return err
+	}
+	body, err := json.Marshal(map[string]any{"status": map[string]any{"accountDeletion": deletion}, "metadata": map[string]any{"resourceVersion": rv}})
 	if err != nil {
 		return err
 	}
@@ -470,6 +617,15 @@ var heldReasons = []string{
 	userlifecyclev1alpha1.ReasonDeletionInvitation, userlifecyclev1alpha1.ReasonDeletionRequest, userlifecyclev1alpha1.ReasonDeletionUnreadable,
 	userlifecyclev1alpha1.ReasonDeletionAuditUnconfirmed, userlifecyclev1alpha1.ReasonDeletionFailed, userlifecyclev1alpha1.ReasonDeletionNoGateway,
 	userlifecyclev1alpha1.ReasonDeletionLinked, userlifecyclev1alpha1.ReasonDeletionLinksUnreadable, userlifecyclev1alpha1.ReasonDeletionAccessNotEnded,
+	userlifecyclev1alpha1.ReasonDeletionRequestEnding,
+}
+
+// retirementReasons are the reasons a retirement does not go on for, as the gauge names them; only with userLifecycle.platformUsername.retire.
+var retirementReasons = []string{
+	userlifecyclev1alpha1.ReasonUsernameNamesUnclear, userlifecyclev1alpha1.ReasonUsernameNotRetired, userlifecyclev1alpha1.ReasonRetirementOwnerObjects,
+	userlifecyclev1alpha1.ReasonRetirementAccountExists,
+	userlifecyclev1alpha1.ReasonRetirementDeclared, userlifecyclev1alpha1.ReasonRetirementObjectsLeft,
+	userlifecyclev1alpha1.ReasonRetirementUnreadable, userlifecyclev1alpha1.ReasonRetirementAuditNotTaken,
 }
 
 // heldAccounts are the deletions that are due and held back: state Blocked past its date. A pause somebody set is not overdue.
@@ -477,6 +633,10 @@ func heldAccounts(items []userlifecyclev1alpha1.UserLifecycle, now time.Time) []
 	var out []overdue.Item
 	for i := range items {
 		d := items[i].Status.AccountDeletion
+		if r := items[i].Status.UsernameRetirement; d != nil && d.DeletedAt != nil && r != nil && r.Reason != "" && items[i].DeletionTimestamp.IsZero() {
+			out = append(out, overdue.Item{Reason: r.Reason, DueAt: d.DeletedAt.Time})
+			continue
+		}
 		if d == nil || d.State != userlifecyclev1alpha1.AccountDeletionBlocked || d.DueAt == nil || now.Before(d.DueAt.Time) || !items[i].DeletionTimestamp.IsZero() {
 			continue
 		}
@@ -485,13 +645,19 @@ func heldAccounts(items []userlifecyclev1alpha1.UserLifecycle, now time.Time) []
 	return out
 }
 
-// reportHeld registers the gauge and the leader-only loop that fills it from the objects, once per interval. Only with the period switched on.
+// reportHeld registers the gauge and the leader-only loop that fills it from the objects, once per interval. Only with the deletion switched on.
 func reportHeld(mgr ctrl.Manager, o *option.UserLifecycleOptions) error {
-	if o == nil || o.AccountDeletion.AfterAccessEnded <= 0 {
+	if o == nil || !o.AccountDeletion.On() {
 		return nil
 	}
 	const every = 30 * time.Second
-	g, err := overdue.New(otel.GetMeterProvider(), tracerName, overdue.KindAccount, heldReasons, 3*every, nil)
+	reasons := heldReasons
+	if o.PlatformUsername.Retire {
+		reasons = slices.Concat(heldReasons, retirementReasons)
+		slices.Sort(reasons)
+		reasons = slices.Compact(reasons) // two of them are in both lists
+	}
+	g, err := overdue.New(otel.GetMeterProvider(), tracerName, overdue.KindAccount, reasons, 3*every, nil)
 	if err != nil {
 		return err
 	}

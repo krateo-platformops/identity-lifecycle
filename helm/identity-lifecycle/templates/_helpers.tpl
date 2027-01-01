@@ -355,6 +355,67 @@ requests off. With them on it asks theirs, and people.yaml stops the render unle
 {{- if and (.Values.people | default dict).enabled (not (.Values.accessRequest | default dict).enabled) }}true{{ end -}}
 {{- end }}
 
+{{/*
+Stops the render when the block or the retirement of usernames (userLifecycle.platformUsername) lacks what it needs, and names the key.
+*/}}
+{{- define "identity-lifecycle.platformUsernameChecks" -}}
+{{- $ul := .Values.userLifecycle | default dict -}}
+{{- $pu := $ul.platformUsername | default dict -}}
+{{- if and $pu.retire (not $pu.block) }}
+{{- fail "userLifecycle.platformUsername.retire needs userLifecycle.platformUsername.block: only a username that is blocked is retired" }}
+{{- end }}
+{{- if $pu.block }}
+{{- if not (or (.Values.accessRequest | default dict).enabled (.Values.people | default dict).enabled) }}
+{{- fail "userLifecycle.platformUsername.block needs an authn to call: accessRequest.enabled with accessRequest.authn, or people.enabled with people.authn" }}
+{{- end }}
+{{- if $pu.retire }}
+{{- $deletion := $ul.accountDeletion | default dict }}
+{{- if not (or $deletion.afterAccessEnded $deletion.afterRequested) }}
+{{- fail "userLifecycle.platformUsername.retire needs userLifecycle.accountDeletion.afterAccessEnded or .afterRequested: a username is retired only after the account was deleted" }}
+{{- end }}
+{{- if not $ul.membershipOwnerLabel }}
+{{- fail "userLifecycle.platformUsername.retire needs userLifecycle.membershipOwnerLabel: a GroupMembership with that label is taken away by what it belongs to, and waited for" }}
+{{- end }}
+{{- if not $pu.namespaceAccountAnnotation }}
+{{- fail "userLifecycle.platformUsername.retire needs userLifecycle.platformUsername.namespaceAccountAnnotation: a namespace that still carries the account's id is waited for" }}
+{{- end }}
+{{- end }}
+{{- $fields := list "sessionEnd" "usernameLookup" }}
+{{- if $pu.retire }}{{ $fields = append $fields "usernameRetire" }}{{ end }}
+{{- $crd := lookup "apiextensions.k8s.io/v1" "CustomResourceDefinition" "" "serviceaccounts.serviceaccount.authn.krateo.io" }}
+{{- if $crd }}
+{{- range $field := $fields }}
+{{- $served := false }}
+{{- range ($crd.spec).versions }}
+{{- if and .served (dig "schema" "openAPIV3Schema" "properties" "spec" "properties" $field "" .) }}{{ $served = true }}{{ end }}
+{{- end }}
+{{- if not $served }}
+{{- fail (printf "userLifecycle.platformUsername: authn's ServiceAccount mapping CRD serves no version with spec.%s: install the authn-crds release that serves it, or the call is refused (403)" $field) }}
+{{- end }}
+{{- end }}
+{{- else if not $pu.crdVerified }}
+{{- fail (printf "userLifecycle.platformUsername: cannot verify authn's ServiceAccount mapping CRD serves %s (no cluster to look it up in). For an offline render (helm template, CI) set userLifecycle.platformUsername.crdVerified=true" (join ", " $fields)) }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{/*
+The calls of userLifecycle.platformUsername in the controller's mapping at authn; nothing while it is off.
+*/}}
+{{- define "identity-lifecycle.platformUsernameRights" -}}
+{{- $pu := (.Values.userLifecycle | default dict).platformUsername | default dict -}}
+{{- if $pu.block }}
+  usernameLookup:
+    allowed: true
+  sessionEnd:
+    allowed: true
+{{- if $pu.retire }}
+  usernameRetire:
+    allowed: true
+{{- end }}
+{{- end }}
+{{- end }}
+
 {{- define "identity-lifecycle.accessRequestVolumes" -}}
 - name: ar-keycloak
   secret:
@@ -591,22 +652,27 @@ setting that is at its default: the controller treats an unset variable as off, 
   value: {{ int $ul.sessionLifetimeSeconds | quote }}
 {{- end }}
 {{- $del := $ul.accountDeletion | default dict }}
-{{- if $del.afterAccessEnded }}
+{{- if or $del.afterAccessEnded $del.afterRequested }}
+{{- $period := printf "userLifecycle.accountDeletion.%s" (ternary "afterAccessEnded" "afterRequested" (not (empty $del.afterAccessEnded))) }}
 {{- if not $mark.enabled }}
-{{- fail "userLifecycle.accountDeletion.afterAccessEnded needs userLifecycle.accessMark.enabled: the policies that make bindings must leave a marked namespace alone before an account is deleted" }}
+{{- fail (printf "%s needs userLifecycle.accessMark.enabled: the policies that make bindings must leave a marked namespace alone before an account is deleted" $period) }}
 {{- end }}
 {{- if ne $ul.search "everywhere" }}
-{{- fail "userLifecycle.accountDeletion.afterAccessEnded needs userLifecycle.search: everywhere: an account is not deleted while bindings may be left that were not looked for" }}
+{{- fail (printf "%s needs userLifecycle.search: everywhere: an account is not deleted while bindings may be left that were not looked for" $period) }}
 {{- end }}
 {{- if not (gt (int $ul.sessionLifetimeSeconds) 0) }}
-{{- fail "userLifecycle.accountDeletion.afterAccessEnded needs userLifecycle.sessionLifetimeSeconds above zero: the end of access must be a time" }}
+{{- fail (printf "%s needs userLifecycle.sessionLifetimeSeconds above zero: the end of access must be a time" $period) }}
 {{- end }}
-{{- if lt (int (include "identity-lifecycle.durationSeconds" $del.afterAccessEnded)) 86400 }}
-{{- fail "userLifecycle.accountDeletion.afterAccessEnded is less than 24h: an account is not deleted sooner than a day after access ended" }}
+{{- range $key := list "afterAccessEnded" "afterRequested" }}
+{{- with index $del $key }}
+{{- if lt (int (include "identity-lifecycle.durationSeconds" .)) 86400 }}
+{{- fail (printf "userLifecycle.accountDeletion.%s is less than 24h: an account is not deleted sooner than a day after access ended or the deletion was asked for" $key) }}
+{{- end }}
+{{- end }}
 {{- end }}
 {{- $dec := $del.declaredUsers | default dict }}
 {{- if or (not $dec.apiVersion) (not $dec.resource) }}
-{{- fail "userLifecycle.accountDeletion.declaredUsers.apiVersion and .resource are required with afterAccessEnded: the objects that would make the account again are looked for" }}
+{{- fail "userLifecycle.accountDeletion.declaredUsers.apiVersion and .resource are required with afterAccessEnded and afterRequested: the objects that would make the account again are looked for" }}
 {{- end }}
 {{- $on := false }}
 {{- $ep := false }}
@@ -615,14 +681,36 @@ setting that is at its default: the controller treats an unset variable as off, 
 {{- if has .name (list "OTEL_EXPORTER_OTLP_ENDPOINT" "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT") }}{{ $ep = true }}{{ end }}
 {{- end }}
 {{- if not (and $on $ep) }}
-{{- fail "userLifecycle.accountDeletion.afterAccessEnded is set but the audit plane is off: an account is deleted only once the record that says so is confirmed in the audit trail, so it needs extraEnv OTEL_ENABLED=\"true\" and OTEL_EXPORTER_OTLP_ENDPOINT (or OTEL_EXPORTER_OTLP_LOGS_ENDPOINT)" }}
+{{- fail (printf "%s is set but the audit plane is off: an account is deleted only once the record that says so is confirmed in the audit trail, so it needs extraEnv OTEL_ENABLED=\"true\" and OTEL_EXPORTER_OTLP_ENDPOINT (or OTEL_EXPORTER_OTLP_LOGS_ENDPOINT)" $period) }}
 {{- end }}
+{{- with $del.afterAccessEnded }}
 - name: IDENTITY_LIFECYCLE_UL_ACCOUNT_DELETION_AFTER_ACCESS_ENDED
-  value: {{ $del.afterAccessEnded | quote }}
+  value: {{ . | quote }}
+{{- end }}
+{{- with $del.afterRequested }}
+- name: IDENTITY_LIFECYCLE_UL_ACCOUNT_DELETION_AFTER_REQUESTED
+  value: {{ . | quote }}
+{{- end }}
 - name: IDENTITY_LIFECYCLE_UL_DECLARED_USERS_API_VERSION
   value: {{ $dec.apiVersion | quote }}
 - name: IDENTITY_LIFECYCLE_UL_DECLARED_USERS_RESOURCE
   value: {{ $dec.resource | quote }}
+{{- end }}
+{{- with $ul.membershipOwnerLabel }}
+- name: IDENTITY_LIFECYCLE_UL_MEMBERSHIP_OWNER_LABEL
+  value: {{ . | quote }}
+{{- end }}
+{{- include "identity-lifecycle.platformUsernameChecks" . }}
+{{- $pu := $ul.platformUsername | default dict }}
+{{- if $pu.block }}
+- name: IDENTITY_LIFECYCLE_UL_USERNAME_BLOCK
+  value: "true"
+{{- end }}
+{{- if $pu.retire }}
+- name: IDENTITY_LIFECYCLE_UL_USERNAME_RETIRE
+  value: "true"
+- name: IDENTITY_LIFECYCLE_UL_NAMESPACE_ACCOUNT_ANNOTATION
+  value: {{ $pu.namespaceAccountAnnotation | quote }}
 {{- end }}
 {{- end }}
 
@@ -642,4 +730,40 @@ A Go duration (h, m, s only) in whole seconds; 0 when it is not one of those.
 {{- define "identity-lifecycle.peopleSelectorLabels" -}}
 app.kubernetes.io/name: {{ include "identity-lifecycle.name" . }}-people
 app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end }}
+
+{{/* The controller's own settings, as the people service tells them beforehand: the shortest time between a request for a deletion and the
+     deletion, in seconds ("" when there is none), and whether the platform username is retired afterwards. The ONE place for each. */}}
+{{- define "identity-lifecycle.deletionDelaySeconds" -}}
+{{- with ((.Values.userLifecycle | default dict).accountDeletion | default dict).afterRequested }}{{ include "identity-lifecycle.durationSeconds" . }}{{ end -}}
+{{- end }}
+{{- define "identity-lifecycle.retiresUsernames" -}}
+{{- if ((.Values.userLifecycle | default dict).platformUsername | default dict).retire }}true{{ end -}}
+{{- end }}
+
+{{/*
+The period after which AccountInvitations are deleted (accountInvitation.retention.after), as the controller's environment; empty while it is off.
+*/}}
+{{- define "identity-lifecycle.invitationRetentionEnv" -}}
+{{- with (.Values.accountInvitation.retention | default dict).after }}
+{{- $seconds := int (include "identity-lifecycle.durationSeconds" .) }}
+{{- $lifespan := $.Values.accessRequest.email.lifespan }}
+{{- if lt $seconds 86400 }}
+{{- fail "accountInvitation.retention.after is less than 24h: an invitation is not deleted sooner than a day after its date is shown" }}
+{{- end }}
+{{- if and (not (contains "." $lifespan)) (lt $seconds (int (include "identity-lifecycle.durationSeconds" $lifespan))) }}
+{{- fail (printf "accountInvitation.retention.after (%s) is shorter than the mailed link is valid (accessRequest.email.lifespan, %s): an invitation is not deleted while the person can still accept it" . $lifespan) }}
+{{- end }}
+{{- $on := false }}
+{{- $ep := false }}
+{{- range $.Values.extraEnv }}
+{{- if and (eq .name "OTEL_ENABLED") (eq (toString .value) "true") }}{{ $on = true }}{{ end }}
+{{- if has .name (list "OTEL_EXPORTER_OTLP_ENDPOINT" "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT") }}{{ $ep = true }}{{ end }}
+{{- end }}
+{{- if not (and $on $ep) }}
+{{- fail "accountInvitation.retention is set but the audit plane is off: an invitation is deleted only once the record that says so is confirmed in the audit trail, so it needs extraEnv OTEL_ENABLED=\"true\" and OTEL_EXPORTER_OTLP_ENDPOINT (or OTEL_EXPORTER_OTLP_LOGS_ENDPOINT)" }}
+{{- end }}
+- name: IDENTITY_LIFECYCLE_AI_RETENTION_AFTER
+  value: {{ . | quote }}
+{{- end }}
 {{- end }}

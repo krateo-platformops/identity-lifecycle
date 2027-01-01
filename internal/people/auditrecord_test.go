@@ -16,7 +16,7 @@ import (
 	"github.com/krateo-platformops/identity-lifecycle/internal/serve"
 )
 
-var auditor = EmitterAuditor{Server: "https://idp.example.com"}
+var auditor = EmitterAuditor{Server: "https://idp.example.com", Realm: "people"}
 
 func entry() Entry {
 	return Entry{Actor: serve.Identity{Username: "ada", Class: "human"}, Action: record.ActionDeactivate, RequestID: "r-1",
@@ -25,8 +25,9 @@ func entry() Entry {
 
 // whole is the intent's record, every field.
 func whole() audit.Event {
-	return audit.Event{UserName: "ada", ActorClass: "human", Action: "user.deactivate", Verb: "create",
-		RequestID: "r-1", Preview: audit.PreviewFalse, ObjectScope: audit.ObjectScopeCluster, AffectedUser: "jo.example", AffectedUserUID: idOnly.ID,
+	return audit.Event{UserName: "ada", ActorClass: "human", Action: "user.deactivate", Verb: "create", HTTPMethod: "POST",
+		IdentityProvider: audit.IdentityProvider{Realm: "people"},
+		RequestID:        "r-1", Preview: audit.PreviewFalse, ObjectScope: audit.ObjectScopeCluster, AffectedUser: "jo.example", AffectedUserUID: idOnly.ID,
 		Group: userlifecyclev1alpha1.Group, Version: userlifecyclev1alpha1.Version, Resource: "userlifecycles",
 		ObjectName: "jo-example-1a2b3c4d", RecordPhase: audit.RecordPhaseIntent}
 }
@@ -55,6 +56,33 @@ func TestIntentAndResults(t *testing.T) {
 	same(t, auditor.result(e), want)
 }
 
+// The method is the one of the write, and a refusal has none: nothing was sent. The realm is on every record of a change but that of a
+// refusal before the person was looked up, and on no read.
+func TestTheRealmAndTheMethod(t *testing.T) {
+	for _, action := range append([]string{record.ActionDeactivate, record.ActionReactivate}, deletionActions...) {
+		for isNew, method := range map[bool]string{true: http.MethodPost, false: http.MethodPatch} {
+			e := entry()
+			e.Action, e.Subject.New = action, isNew
+			for _, ev := range []audit.Event{auditor.intent(e), auditor.result(e)} {
+				if ev.HTTPMethod != method || ev.IdentityProvider.Realm != "people" {
+					t.Errorf("%s: method %q, realm %q", action, ev.HTTPMethod, ev.IdentityProvider.Realm)
+				}
+			}
+			for code, realm := range map[string]string{CodeOwnAccess: "people", CodeProtectionUnknown: "people", CodeStepUp: "", CodeNotAPerson: ""} {
+				e.Code = code
+				if ev, ok := auditor.refusal(e); !ok || ev.HTTPMethod != "" || ev.IdentityProvider.Realm != realm {
+					t.Errorf("%s %s: method %q, realm %q", action, code, ev.HTTPMethod, ev.IdentityProvider.Realm)
+				}
+			}
+		}
+	}
+	e := entry()
+	e.Action, e.Code = ActionRead, CodeNotAdministrator
+	if ev, ok := auditor.refusal(e); !ok || ev.HTTPMethod != "" || ev.IdentityProvider.Realm != "" {
+		t.Errorf("a refused read: %+v", ev)
+	}
+}
+
 // A refusal before the person was looked up names nobody and no object; a way back of an existing record is a patch.
 func TestRefusals(t *testing.T) {
 	e := Entry{Actor: serve.Identity{Username: "ada", Class: "human"}, Action: record.ActionReactivate, RequestID: "r-2", Code: CodeStepUp}
@@ -76,7 +104,7 @@ func TestRefusals(t *testing.T) {
 
 // Every code a change can be refused with has a reason, or is a failure.
 func TestNoDenialWithoutAReason(t *testing.T) {
-	failures := map[string]bool{CodeProviderDown: true, CodeOutcomeUnknown: true, CodePersonNotFound: true}
+	failures := map[string]bool{CodeProviderDown: true, CodeOutcomeUnknown: true, CodeWriteRefused: true, CodePersonNotFound: true}
 	for code := range sentences {
 		if (denialReasons[code] == "") != failures[code] {
 			t.Errorf("%s: reason %q", code, denialReasons[code])

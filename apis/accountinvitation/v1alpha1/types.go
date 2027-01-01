@@ -92,6 +92,30 @@ const (
 	ReasonSignedInDuringReplacement prv1.ConditionReason = "SignedInDuringReplacement"
 )
 
+// TypeRetentionBlocked: True while an invitation is past its period (accountInvitation.retention) and is kept anyway; the reason says why. It
+// is never set while the period is off.
+const TypeRetentionBlocked prv1.ConditionType = "RetentionBlocked"
+
+// Reasons of RetentionBlocked.
+const (
+	// ReasonRetentionClear: nothing holds the invitation back from its deletion.
+	ReasonRetentionClear prv1.ConditionReason = "Clear"
+	// ReasonAuditRecordNotConfirmed: the record of the deletion is not confirmed in the audit trail. Nothing is deleted without it.
+	ReasonAuditRecordNotConfirmed prv1.ConditionReason = "AuditRecordNotConfirmed"
+	// ReasonProvisioningInProgress: the account is being replaced, or a mail was asked for again and is not answered yet.
+	ReasonProvisioningInProgress prv1.ConditionReason = "ProvisioningInProgress"
+	// ReasonLinkStillValid: the last mailed link has neither been used nor expired (status.retention.linkValidUntil).
+	ReasonLinkStillValid prv1.ConditionReason = "LinkStillValid"
+	// ReasonSignInNotKnown: authn does not say whether the person has signed in.
+	ReasonSignInNotKnown prv1.ConditionReason = "SignInNotKnown"
+	// ReasonAccountUnreadable: the identity provider, or the UserLifecycles, could not be read.
+	ReasonAccountUnreadable prv1.ConditionReason = "AccountUnreadable"
+	// ReasonAccountLeftDisabled: the person signed in while the account was being replaced, and it has not been enabled since.
+	ReasonAccountLeftDisabled prv1.ConditionReason = "AccountLeftDisabled"
+	// ReasonDeclaredElsewhere: the invitation carries the marks of a deployment tool, which would create it again.
+	ReasonDeclaredElsewhere prv1.ConditionReason = "DeclaredElsewhere"
+)
+
 // An AccountInvitationSpec names the person an administrator invites and the groups
 // they join. It is immutable: a wrong invitation is deleted and written again.
 // +kubebuilder:validation:XValidation:rule="self == oldSelf",message="an invitation is immutable: delete it and create a new one"
@@ -194,6 +218,41 @@ type AccountInvitationStatus struct {
 	// AccountDisabled: true while an account that a replacement disabled, and did not
 	// delete, has not been seen enabled since.
 	AccountDisabled bool `json:"accountDisabled,omitempty"`
+
+	// Retention: when this invitation is deleted, while a period is set for it (accountInvitation.retention).
+	Retention *RetentionStatus `json:"retention,omitempty"`
+}
+
+// What the deletion of an invitation after its period takes with it.
+const (
+	// RetentionDeletesInvitation: only the invitation. Its account stays as it is, with its groups and its username.
+	RetentionDeletesInvitation = "Invitation"
+	// RetentionDeletesAccount: the invitation and the account made for it, which nobody used.
+	RetentionDeletesAccount = "InvitationAndAccount"
+)
+
+// A RetentionStatus says when an invitation is deleted after its period.
+type RetentionStatus struct {
+	// DueAt: the invitation is deleted from this time on, never earlier than 24 hours after shownAt. Another mail does not move it.
+	DueAt *metav1.Time `json:"dueAt,omitempty"`
+
+	// ShownAt: when dueAt was first shown.
+	ShownAt *metav1.Time `json:"shownAt,omitempty"`
+
+	// LinkValidUntil: when the last mailed link expires. An unused invitation is not deleted before it.
+	LinkValidUntil *metav1.Time `json:"linkValidUntil,omitempty"`
+
+	// Deletes: what the deletion under way takes with it (Invitation, InvitationAndAccount).
+	// +kubebuilder:validation:Enum=Invitation;InvitationAndAccount
+	// +kubebuilder:validation:MaxLength=32
+	Deletes string `json:"deletes,omitempty"`
+
+	// RequestID: the request id of the deletion's audit records, kept over a restart.
+	// +kubebuilder:validation:MaxLength=64
+	RequestID string `json:"requestId,omitempty"`
+
+	// StartedAt: when the audit trail had accepted the record that announces the deletion.
+	StartedAt *metav1.Time `json:"startedAt,omitempty"`
 }
 
 // +kubebuilder:object:root=true

@@ -44,6 +44,12 @@ var bodies = map[string][2]string{ // action -> {success, failure}
 	auditActionMarkSet:        {"access mark set", "access mark setting failed"},
 	auditActionMarkRemove:     {"access mark removed", "access mark removal failed"},
 	auditActionLeaveGroup:     {"removed from group", "removal from group failed"},
+
+	auditActionBlockUsername:    {"username blocked", "username blocking failed"},
+	auditActionUnblockUsername:  {"username unblocked", "username unblocking failed"},
+	auditActionRemoveRequest:    {"access request deleted with the account", "access request deletion failed"},
+	auditActionRemoveInvitation: {"invitation deleted with the account", "invitation deletion failed"},
+	auditActionRemoveLifecycle:  {"user lifecycle deleted with the account", "user lifecycle deletion failed"},
 }
 
 func body(action, outcome string) string {
@@ -153,6 +159,15 @@ func (e *external) emitIdPOnce(ctx context.Context, cr *userlifecyclev1alpha1.Us
 	e.emitIdP(ctx, cr, action, verb, w, err)
 }
 
+// realmOf is the realm the account's id belongs to, as the UserLifecycle has it. The audit library takes it on the records of ending and
+// restoring access and of the account's deletion, and not on the deletion of a Kubernetes object.
+func realmOf(cr *userlifecyclev1alpha1.UserLifecycle) audit.IdentityProvider {
+	if cr.Spec.IdentityProvider == nil {
+		return audit.IdentityProvider{}
+	}
+	return audit.IdentityProvider{Realm: cr.Spec.IdentityProvider.Realm}
+}
+
 // emitIdP records a write sent to the identity provider (or attempted: a
 // failure before the wire is still recorded, with the verb the site performs
 // and neither a method nor a status code). The record names the provider's
@@ -162,6 +177,9 @@ func (e *external) emitIdP(ctx context.Context, cr *userlifecyclev1alpha1.UserLi
 	e.audit.Emit(ctx, audit.Event{
 		Message:      body(action, outcome),
 		AffectedUser: cr.Spec.Username,
+		// The account's id, once it is noted; the username can later be another account's.
+		AffectedUserUID:  cr.Status.AccountID,
+		IdentityProvider: realmOf(cr),
 		// An external write (audit v0.5.0): the endpoint in server.address,
 		// the UserLifecycle reconciled in cause_ref, no object_ref (no
 		// Kubernetes object was written, so no preview either).

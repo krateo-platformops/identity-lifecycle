@@ -21,6 +21,8 @@ type Fake struct {
 	DirectMembers map[string][]string
 	// SignIns are by account id; an account without one has nothing to sign in with.
 	SignIns map[string]provider.SignIn
+	// Links are the ids of the accounts linked to an outside provider.
+	Links map[string]bool
 	// Fail makes the method of that name answer the error: "Members", "SignIn" and so on.
 	Fail map[string]error
 }
@@ -142,6 +144,14 @@ func (f *Fake) SignIn(_ context.Context, a provider.Account) (provider.SignIn, e
 		return provider.SignIn{}, err
 	}
 	return f.SignIns[a.ID], nil
+}
+
+// Linked implements provider.Provider.
+func (f *Fake) Linked(_ context.Context, a provider.Account) (bool, error) {
+	if err := f.Fail["Linked"]; err != nil {
+		return false, err
+	}
+	return a.FederationLink != "" || f.Links[a.ID], nil
 }
 
 // ServiceAccountIDs implements provider.Provider.

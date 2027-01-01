@@ -26,6 +26,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	accessrequestv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/accessrequest/v1alpha1"
+	userlifecyclev1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/userlifecycle/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
 )
@@ -131,11 +132,20 @@ type retHarness struct {
 
 func newRetHarness(t *testing.T, after time.Duration, sinkConfirms bool, objs ...client.Object) *retHarness {
 	t.Helper()
+	return newRetHarnessWith(t, after, sinkConfirms, false, objs...)
+}
+
+// newRetHarnessWith is newRetHarness with or without the deletion of accounts.
+func newRetHarnessWith(t *testing.T, after time.Duration, sinkConfirms, withAccounts bool, objs ...client.Object) *retHarness {
+	t.Helper()
 	scheme := runtime.NewScheme()
 	if err := corev1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
 	if err := accessrequestv1alpha1.SchemeBuilder.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := userlifecyclev1alpha1.SchemeBuilder.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
 	kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).
@@ -144,6 +154,7 @@ func newRetHarness(t *testing.T, after time.Duration, sinkConfirms bool, objs ..
 	c := newConnector(kube, kube, option.AccessRequestOptions{Namespace: testNamespace, RetentionAfterDecision: after},
 		logging.NewNopLogger(), h.rec, nil, nil)
 	c.now = func() time.Time { return h.now }
+	c.withAccounts = withAccounts
 	mp := metric.NewMeterProvider()
 	t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
 	ret, err := newRetention(c, time.Second, h.sink, mp, logging.NewNopLogger())

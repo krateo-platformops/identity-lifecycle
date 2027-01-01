@@ -1,5 +1,5 @@
 // Package authn is the client of authn's internal listener. The username check (the lookup is in lookup.go, the
-// reservation in reserve.go):
+// reservation in reserve.go, blocking and retiring in block.go):
 //
 //	POST http://<authn-release>-internal.<authn-ns>.svc:8090/usernames/check
 //	Authorization: Bearer <the controller's projected ServiceAccount token, audience authn>
@@ -75,6 +75,8 @@ type Verdict struct {
 	// name is only reserved (SignedInNo). SignedInUnknown when authn did not say (an authn before 0.82.0) and
 	// whenever ClaimedBy is not "you": that is never "signed in".
 	SignedIn string
+	// Retired: authn keeps only the name, and nobody gets it (authn >= 0.123.0, beside a name_claimed reason only).
+	Retired bool
 }
 
 // The SignedIn answers.
@@ -346,6 +348,7 @@ func (c *Client) Check(ctx context.Context, username string, claimant *Claimant)
 			Reason    string `json:"reason"`
 			ClaimedBy string `json:"claimedBy"`
 			SignedIn  *bool  `json:"signedIn"`
+			Retired   bool   `json:"retired"`
 		}
 		if json.Unmarshal(raw, &v) != nil || v.Available == nil {
 			return Verdict{}, w, &Error{Class: ClassUnavailable, Status: ans.status, Cause: "UnreadableAnswer"}
@@ -374,7 +377,8 @@ func (c *Client) Check(ctx context.Context, username string, claimant *Claimant)
 				}
 			}
 		}
-		return Verdict{Available: false, Reason: reason, ClaimedBy: by, SignedIn: signed}, w, nil
+		return Verdict{Available: false, Reason: reason, ClaimedBy: by, SignedIn: signed,
+			Retired: v.Retired && reason == ReasonNameClaimed && by != ClaimedByYou}, w, nil
 	}
 
 	return Verdict{}, w, refusal(ans)

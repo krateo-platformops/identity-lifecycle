@@ -132,12 +132,38 @@ that long after `GrantsRemoved` became True (and the longest session has ended).
 `sessionLifetimeSeconds` above zero and the audit plane, and the chart refuses it without them. The account is deleted **by its id**
 (`status.accountID`, noted only when this lifecycle disabled it), never by name. The date is `status.accountDeletion.dueAt`; nothing is deleted
 earlier than 24 hours after `status.accountDeletion.shownAt`. `spec.accountDeletionPaused: true` stops it at any time before the deletion is recorded.
-The record that says the account is about to be deleted (`user.delete`, phase intent) must be accepted by the audit trail first; the result
+The record that says the account is about to be deleted (`user.delete`, phase intent) must be [accepted](#what-accepted-by-the-audit-trail-means) by the audit trail first; the result
 follows under the same request id. Nothing is deleted, and `status.accountDeletion` says why (`state: Blocked`, `reason`), while a declared account
-object (`userLifecycle.accountDeletion.declaredUsers`: found by `status.id` or by the same realm and `spec.username`), an AccountInvitation or an
-approved AccessRequest would make the account again, when the account is linked to an outside identity provider (`LinkedToIdentityProvider`: deleted, the next sign-in there would make a new, enabled account; there is no switch around this), or when anything cannot be read. The account is read by id once more right before the call (enabled again = not deleted, gone = done), and the state is stored with the resource version before every attempt. A period that passes while access has not ended is shown as `AccessNotEnded`. When the person is set Active again after the deletion, the old account is forgotten, so that the next deactivation works in full for whatever account the name has then; while the object stays Deactivated, a new account with the name is said in Ready (`exists again`). After `state: Deleted` nothing is read or written for the person
+object (`userLifecycle.accountDeletion.declaredUsers`: found by `status.id` or by the same realm and `spec.username`), an AccountInvitation (but see below) or an
+approved AccessRequest would make the account again, when the account is linked to an outside identity provider (`LinkedToIdentityProvider`: deleted, the next sign-in there would make a new, enabled account; there is no switch around this), or when anything cannot be read. The account is read by id once more right before the call (enabled again = not deleted, gone = done), and the state is stored with the resource version before every attempt. `state: Deleting` is stored only when the call to the identity provider is the next step; while something is waited for the state is `Blocked` with its reason. A period that passes while access has not ended is shown as `AccessNotEnded`. When the person is set Active again after the deletion, the old account is forgotten, so that the next deactivation works in full for whatever account the name has then; while the object stays Deactivated, a new account with the name is said in Ready (`exists again`). After `state: Deleted` nothing is read or written for the person
 again. Metrics: `krateo.identity.deletion.held` (kind, reason, class) and `krateo.identity.deletion.held.oldest_age_seconds` (kind, class; class is `fault` or `expected`, from one table in `internal/controllers/common/overdue`) report the deletions
-that an object's status shows as held back and past their date, for both kinds of deletion, only with a period switched on and only from the leader.
+that an object's status shows as held back and past their date, for every kind of deletion after a period, only with a period switched on and only from the leader.
+
+`userLifecycle.accountDeletion.afterRequested` (at least 24h; `""` is off) is the deletion on request. With it, the account of a person with
+`spec.accountDeletionRequested: true` is deleted that long after the request was seen on a person whose access has ended
+(`status.accountDeletion.requestedAt`), with or without `afterAccessEnded`; the earlier date counts (`status.accountDeletion.countsFrom` says which:
+`AccessEnded` or `Requested`), and everything said above holds for it too.
+The request can be taken back until the deletion is recorded: then the date of the general period counts again, or none. The field
+can be `true` only while the state is `Deactivated`: the API server refuses anything else, so a person is set `Active` again only when the request is
+withdrawn before or in the same write, and a request never counts at a later end of access. A withdrawn request gives no access back: that stays ended
+until the state is `Active`. The controller says when it saw the request, not who made it: that is in the record of whoever writes the object.
+
+An invitation that made this very account (the same id) and was never used does not keep the account. Its object is deleted right before the
+account, after the deletion is recorded and with a confirmed record of its own (`accountinvitation.retention_delete`); the invitation then ends with its
+memberships and withdraws nothing. This needs `accountInvitation.enabled`; with it the controller's role also gets `delete` on `accountinvitations`. An invitation without an account, with another one, that is replacing the account, or that Helm, Argo CD, Flux or a
+controlling object would make again keeps the account as before.
+
+In the same way the approved AccessRequest that made this very account (the same id and username), whose person never signed in, does not keep it. Once the
+deletion of the account is recorded, the request is cleaned up and deleted first, exactly as its retention would do it: the record of the decision,
+the CRM copy as configured (with the CRM off nothing is called), the record of the deletion (`accessrequest.retention_delete`), then the object. This is so
+also when `accessRequest.retention` is off or its window has not ended, because the deletion of the account was ordered. Until the request is gone,
+`status.accountDeletion` says `AccessRequestEnding` and what the request waits for, for example a CRM that does not answer (then it is tried
+again). No withdrawal starts, and neither authn nor the identity provider is called for the request. A request that is not decided, still being
+provisioned, replacing the account, or that a tool would make again keeps the account as before.
+
+For an installation that already has `accountDeletion` on, these two rights are the one change of the rendered objects: `delete` on `accountinvitations`
+(with `accountInvitation.enabled`), and, with `accessRequest.enabled` and its retention off, `delete` on `accessrequests` and `patch` on their status in the
+namespace of the requests.
 
 Reading the records of a deletion:
 
@@ -1471,7 +1497,7 @@ user stays in the group) and the username are left alone, and nothing is written
 provisioning has settled.
 
 **Nothing is deleted without its record.** A request is deleted only once its decision (who decided, the outcome) is
-**confirmed in the audit trail**:
+**accepted by the audit trail** ([what that means](#what-accepted-by-the-audit-trail-means)):
 
 1. the controller emits the record `accessrequest.decision` (actor: the decider, from the server-side stamp, so a
    decision stamped by Kyverno is covered; body `access request approved` or `access request rejected`; the object is
@@ -1773,6 +1799,8 @@ accountInvitation:
   enabled: true                           # needs accessRequest.enabled and Kyverno >= 1.19
   allowedGroups: [/team-a, /platform]     # and every group below them; empty: no group at all
   protectedGroups: [/team-a/leads, ops]   # never, in addition to the administrators' groups
+  retention:
+    after: 2160h                  # invitations are deleted this long after their creation; "" is off (the default)
 ```
 
 ### The object
@@ -1926,12 +1954,68 @@ Delete them and switch the feature off when the list is empty. If that was forgo
 every deletion that waits. Never remove the finalizer by hand: the account would stay, enabled, with nobody responsible for it.
 Invitations in phase `SignedIn` are not affected.
 
+### Deleting invitations after a period
+
+An invitation holds a person's address, first and last name. `accountInvitation.retention.after` says how long after its creation
+(`metadata.creationTimestamp`) it is deleted, whether it was used or not. It is off by default, and nothing is deleted then.
+
+| the invitation | what goes |
+|---|---|
+| the person signed in (`status.signedInAt`) | the invitation only: the account, its groups and the username stay |
+| its account shows any sign of use, or is not the invitation's to end | the invitation only, as above |
+| its account was never used, or there is none; a failed invitation included | the invitation, and with it what a withdrawal ends: the account, its group memberships, the reserved username |
+
+Any of these is a sign of use, or that the account is not the invitation's to end: a password or another credential, a sign-in that authn knows of, a link to an
+outside identity provider, another username, no mark of this invitation on the account, a UserLifecycle that names the username, or an account
+that was enabled again after the invitation had failed. An account that stays keeps its username: at the identity provider, and at authn where
+`accessRequest.authn.usernameReserve.enabled` reserved it, whether or not the person has signed in. From then on it is looked after like any other account.
+
+The period is in hours, minutes and seconds, at least `24h`, and not shorter than the mailed link is valid (`accessRequest.email.lifespan`). It needs
+the audit plane (`extraEnv` `OTEL_ENABLED` and an OTLP endpoint); the render fails otherwise. Only with a period set may the controller delete
+invitations.
+
+**A link that is still valid.** When the period ends and the mailed link can still be used, the invitation is deleted once the person has set a password or
+signed in, or the link has expired, not before. `status.retention.linkValidUntil` says when that is: the time the last mail was accepted, or asked for when its outcome is not
+known, plus `accessRequest.email.lifespan`. Another mail (`access.krateo.io/resend`) makes a new account with a new link, and so a later `linkValidUntil`; it never
+moves `status.retention.dueAt`. An invitation kept in this way, however often a mail is asked for, shows a `dueAt` in the past and `RetentionBlocked=True`
+with the reason `LinkStillValid`, and its age counts in `krateo.identity.deletion.held.oldest_age_seconds`.
+
+`status.retention.dueAt` shows the date, and nothing is deleted earlier than 24 hours after `status.retention.shownAt`: a period that is switched on over old
+invitations, or made shorter, leaves a day to look. **Deletion is permanent.** Its record, `accountinvitation.retention_delete` (phase intent), is [accepted](#what-accepted-by-the-audit-trail-means) by
+the audit trail before the invitation is deleted; the result follows under the same request id. The record names the invitation by its uid, never by its name,
+which is the username, and says whether only the invitation goes or its account too (`status.retention.deletes`: `Invitation` or `InvitationAndAccount`).
+Where only the invitation goes, nothing is asked or changed at the identity provider or at authn. An invitation that changes in between is not deleted, and is looked at anew.
+
+An invitation past its period is kept, with the condition `RetentionBlocked=True`, a Warning
+event and a count, for one of these reasons:
+
+| reason | what it means |
+|---|---|
+| `AccountLeftDisabled` | the person signed in during a replacement of the account, and it is still disabled. The invitation stays, with the person's name and address, until somebody decides: enable the account at the identity provider, and the invitation is deleted alone, or withdraw the invitation, and the account stays disabled |
+| `DeclaredElsewhere` | the invitation carries the mark of a deployment tool (`app.kubernetes.io/managed-by`, unless it names `krateo`, which only says that it was created through the platform, or a label or annotation of Helm, Argo CD or Flux), or another object controls it: it would be created again |
+| `LinkStillValid` | the last mailed link is still valid, until `status.retention.linkValidUntil` |
+| `ProvisioningInProgress` | the account is being replaced, or another mail was asked for and is not answered yet |
+| `SignInNotKnown`, `AccountUnreadable` | authn, or the identity provider, gave no answer |
+| `AuditRecordNotConfirmed` | the audit trail did not accept the record |
+
+It is looked at again every five minutes, and deleted once nothing holds it back. To delete one that is kept, an administrator withdraws it
+([above](#withdrawing-and-correcting-a-mistake)). The signs of use are looked for again while an account is being ended: right before it is disabled, and,
+once it is, right before it is deleted. An account that comes into use in between stays, disabled and with its username, and an event says so; no `user.delete` record follows then.
+
+**The same invitation created again.** After one whose account stays, the username is taken: the new invitation is `Failed` (`UsernameTaken`), and no account is made and
+no mail sent. After one whose account was deleted the name is free: a new account is made and a new mail goes out. Keep invitations out of what a deployment tool applies. An
+object that is applied without any of the marks above cannot be told from one a person created.
+
+Metrics: `krateo_accountinvitation_retention_deleted_total`, `krateo_accountinvitation_retention_blocked_total{reason}`, and
+`krateo.identity.deletion.held` with the kind `account_invitation`. None names a person. Of a person whose invitation is gone,
+the `GroupMembership` objects stay and still name it in an annotation.
+
 ### Who may do what
 
 | who | may |
 |---|---|
 | `accessRequest.deciders` | create, read and delete invitations; set `access.krateo.io/resend` and `resend-confirmed`; read the ConfigMap `identity-lifecycle-invitation-groups` |
-| the controller | finalizers, labels, annotations; never the stamp, and it never creates an invitation |
+| the controller | finalizers, labels, annotations; never the stamp, and it never creates an invitation. With a period set (`accountInvitation.retention`) it deletes those past it |
 | a ServiceAccount | delete, if RBAC allows it (the namespace controller and the garbage collector must be able to) |
 
 The controller's rights on invitations are a `ClusterRole`, not a `Role` in their namespace: deleting the namespace would take
@@ -2274,6 +2358,14 @@ The order on a running installation, in three steps: (1) set the bundle; (2) mov
 
 ## Audit trail
 
+### What accepted by the audit trail means
+
+Some things are deleted only once their record is accepted or confirmed, which is the same. Accepted means that the OTLP endpoint has answered.
+Whether the record is stored by then depends on the collector: with a queue in memory it can still be lost if the collector stops. Use a
+persistent queue if that matters.
+
+### The records
+
 Every write the controllers make is one OTLP audit record, on
 [`krateo-platformops/audit`](https://github.com/krateo-platformops/audit)
 v0.5.0, schema v1, writer class `controller`. A failed write gets a record too:
@@ -2298,6 +2390,7 @@ a failed de-provisioning step is what an auditor looks for. Records go out when
 | `crm.request_copy` | a new request is copied into the CRM (only with `accessRequest.crm.enabled`) | `post` | `server.address` the CRM's forms host; `cause_ref` the request | `crm request copied`, `crm request copy failed` |
 | `crm.outcome_update` | the request's outcome (approved, rejected, active) is recorded on the CRM's copy | `patch` | `server.address` the CRM's API; `cause_ref` the request | `crm outcome updated`, `crm outcome update failed` |
 | `accessrequest.crm_cleanup` | the CRM copy of a request is cleaned up at its retention, recorded before the delete (only with `accessRequest.crm.enabled`) | `delete` (archived), `patch` (cleared), `get` (not found) | the request (`object_ref`, uid, no name); `server.address` the CRM's API | `crm contact archived after retention`, `crm contact properties cleared after retention`, `crm contact not found at retention: nothing to remove` (and `krateo.audit.crm.provider`); a cleanup started by a request's deletion has its own texts, see the table in the CRM section |
+| `accountinvitation.retention_delete` | an invitation is deleted after its period (only with `accountInvitation.retention`), recorded before the delete | `delete` | the invitation (`object_ref`, uid, no name) | `account invitation deleted after its period: only the invitation, the account stays`, `account invitation deleted after its period: with the account made for it, which nobody used` |
 | `accessrequest.retention_delete` | the request's data is deleted after its retention, recorded before the delete | `delete` | the request (`object_ref`, uid) | `access request data deleted after retention` |
 
 - `ClientGrants` / `RevokeClientGrant` → `GET` / `DELETE /admin/realms/{realm}/users/{id}/consents[/{clientId}]`
@@ -2321,7 +2414,9 @@ a failed de-provisioning step is what an auditor looks for. Records go out when
   `server.address` and the CR in `cause_ref`. A delete names the object deleted
   in `object_ref`.
 - **Affected user.** The user being de-provisioned, or the member, goes in
-  `krateo.audit.affected_user.name`, never in `user.name` or the body.
+  `krateo.audit.affected_user.name`, never in `user.name` or the body. The records of ending and restoring access and of an account's
+  deletion also carry the account's id (`krateo.audit.affected_user.uid`, once it is known) and the realm it belongs to
+  (`krateo.audit.identity_provider.realm`); of the objects deleted with an account, an invitation and a UserLifecycle carry the id alone.
 - **Membership group.** A `membership.join` / `membership.leave` record names the group in
   `krateo.audit.membership.group`, as its full path (`/tenants/team-a`): `spec.group` when it is a path, else
   `status.groupPath` or the path on the KOG object (the path a bare name resolved to; a leave reads the one recorded on the object, since the group may

@@ -530,8 +530,16 @@ named "accessrequests spec x-kubernetes-validations (the consent clause and the 
 named "accessrequestsubmissions spec x-kubernetes-validations (the newsletter rule)" $SUBM_CRD '["properties","spec","x-kubernetes-validations"]' "$SUBM_RULES_AFTER" "$SUBM_RULES_BEFORE"
 # userlifecycles: the deletion of the account after access ended (written only with userLifecycle.accountDeletion.afterAccessEnded)
 named "userlifecycles spec.accountDeletionPaused" $UL_CRD '["properties","spec","properties","accountDeletionPaused"]' '{"type":"boolean"}'
+named "userlifecycles spec.accountDeletionRequested" $UL_CRD '["properties","spec","properties","accountDeletionRequested"]' '{"type":"boolean"}'
+named "userlifecycles spec x-kubernetes-validations (a request for the deletion only while Deactivated)" $UL_CRD '["properties","spec","x-kubernetes-validations"]' \
+  "$(jq -nc --arg m "withdraw the deletion first; accountDeletionRequested can be true only while state is Deactivated" --arg r "self.state == 'Deactivated' || !has(self.accountDeletionRequested) || !self.accountDeletionRequested" '[{"message":$m,"rule":$r}]')"
 named "userlifecycles status.accountDeletion" $UL_CRD '["properties","status","properties","accountDeletion"]' \
-  '{"properties":{"deletedAt":{"format":"date-time","type":"string"},"dueAt":{"format":"date-time","type":"string"},"intentRecordedAt":{"format":"date-time","type":"string"},"message":{"type":"string"},"reason":{"type":"string"},"requestId":{"type":"string"},"shownAt":{"format":"date-time","type":"string"},"state":{"enum":["Waiting","Blocked","Paused","Deleting","Deleted"],"type":"string"}},"required":["state"],"type":"object"}'
+  '{"properties":{"countsFrom":{"enum":["AccessEnded","Requested"],"type":"string"},"deletedAt":{"format":"date-time","type":"string"},"dueAt":{"format":"date-time","type":"string"},"intentRecordedAt":{"format":"date-time","type":"string"},"message":{"type":"string"},"reason":{"type":"string"},"requestId":{"type":"string"},"requestedAt":{"format":"date-time","type":"string"},"shownAt":{"format":"date-time","type":"string"},"state":{"enum":["Waiting","Blocked","Paused","Deleting","Deleted"],"type":"string"}},"required":["state"],"type":"object"}'
+# userlifecycles: the usernames at authn (written only with userLifecycle.platformUsername)
+named "userlifecycles status.usernameBlock" $UL_CRD '["properties","status","properties","usernameBlock"]' \
+  '{"properties":{"accountID":{"maxLength":255,"type":"string"},"completedAt":{"format":"date-time","type":"string"},"issuer":{"maxLength":2048,"type":"string"},"message":{"maxLength":4096,"type":"string"},"names":{"items":{"properties":{"blockedBefore":{"type":"boolean"},"state":{"enum":["Blocking","Blocked","Unblocking","Retired"],"type":"string"},"username":{"maxLength":253,"minLength":1,"type":"string"}},"required":["state","username"],"type":"object"},"maxItems":64,"type":"array","x-kubernetes-list-map-keys":["username"],"x-kubernetes-list-type":"map"},"reason":{"maxLength":128,"type":"string"}},"required":["accountID","issuer"],"type":"object"}'
+named "userlifecycles status.usernameRetirement" $UL_CRD '["properties","status","properties","usernameRetirement"]' \
+  '{"properties":{"message":{"maxLength":4096,"type":"string"},"notBefore":{"format":"date-time","type":"string"},"reason":{"maxLength":128,"type":"string"},"retiredAt":{"format":"date-time","type":"string"},"state":{"enum":["Waiting","Blocked","Retired"],"type":"string"}},"required":["state"],"type":"object"}'
 # userlifecycles: foreground deletion of a user's bindings; the collision guard on the hashed label form
 named "userlifecycles status.pendingDependentDeletions" $UL_CRD '["properties","status","properties","pendingDependentDeletions"]' '{"type":"integer"}'
 named "userlifecycles status.skippedForeignMatches" $UL_CRD '["properties","status","properties","skippedForeignMatches"]' '{"type":"integer"}'
@@ -660,6 +668,9 @@ notReplacedCause {"enum":["Linked","Renamed","NotMarked","Disabled","Gone","HasL
 accountDisabled {"type":"boolean"}
 SCHEMAS
 done
+if from_ge 0.21.0; then
+  named "accountinvitations status.retention" accountinvitations.identity.krateo.io '["properties","status","properties","retention"]' '{"properties":{"deletes":{"enum":["Invitation","InvitationAndAccount"],"maxLength":32,"type":"string"},"dueAt":{"format":"date-time","type":"string"},"linkValidUntil":{"format":"date-time","type":"string"},"requestId":{"maxLength":64,"type":"string"},"shownAt":{"format":"date-time","type":"string"},"startedAt":{"format":"date-time","type":"string"}},"type":"object"}'
+fi
 # groupmemberships printer columns: USERNAME reads status.username (what the account is called now, also for a membership by
 # accountId) and a column ACCOUNT-ID (priority 1) is added. Asserted as a whole list on both sides, then stripped from both.
 GM_COLS_AFTER='[{"jsonPath":".status.username","name":"USERNAME","type":"string"},{"jsonPath":".spec.accountId","name":"ACCOUNT-ID","priority":1,"type":"string"},{"jsonPath":".spec.group","name":"GROUP","type":"string"},{"jsonPath":".status.phase","name":"PHASE","type":"string"},{"jsonPath":".status.member","name":"MEMBER","type":"boolean"},{"jsonPath":".status.conditions[?(@.type==\u0027Ready\u0027)].status","name":"READY","type":"string"},{"jsonPath":".status.conditions[?(@.type==\u0027Synced\u0027)].status","name":"SYNCED","type":"string"},{"jsonPath":".metadata.creationTimestamp","name":"AGE","type":"date"}]'

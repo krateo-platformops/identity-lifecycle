@@ -123,3 +123,66 @@ spec:
   policyName: {{ include "identity-lifecycle.name" . }}-no-self-deactivation
   validationActions: ["Deny"]
 {{- end }}
+{{- $request := ($ul.accountDeletion | default dict).requestPolicy | default dict }}
+{{- if $request.enabled }}
+{{- $people := .Values.people | default dict }}
+{{- $users := $request.users | default list }}
+{{- $service := "" }}
+{{- if $people.enabled }}
+{{- $service = printf "system:serviceaccount:%s:%s" .Release.Namespace $people.serviceAccountName }}
+{{- if ($people.accountDeletion | default dict).enabled }}
+{{- $users = prepend $users $service }}
+{{- end }}
+{{- end }}
+---
+# Who may ask for the deletion of a person's account, or take that back. Setting the field when the object is made counts, and so does
+# pointing an object that has it at another account; every other change of such an object goes through.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ include "identity-lifecycle.name" . }}-account-deletion-request
+  labels:
+    {{- include "identity-lifecycle.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["identity.krateo.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["userlifecycles"]
+  variables:
+    - name: requested
+      expression: "has(object.spec.accountDeletionRequested) && object.spec.accountDeletionRequested"
+    - name: requestedBefore
+      expression: "oldObject != null && has(oldObject.spec.accountDeletionRequested) && oldObject.spec.accountDeletionRequested"
+    - name: account
+      expression: >-
+        [object.spec.username, has(object.spec.identityProvider) ? object.spec.identityProvider.baseURL : '',
+        has(object.spec.identityProvider) ? object.spec.identityProvider.realm : '']
+    - name: accountBefore
+      expression: >-
+        oldObject == null ? [] : [oldObject.spec.username, has(oldObject.spec.identityProvider) ? oldObject.spec.identityProvider.baseURL : '',
+        has(oldObject.spec.identityProvider) ? oldObject.spec.identityProvider.realm : '']
+    - name: mayAsk
+      expression: {{ printf "request.userInfo.username in %s || request.userInfo.groups.exists(g, g in %s)" ($users | toJson) (($request.groups | default list) | toJson) | quote }}
+    # The people service can always take a request back, also with people.accountDeletion off.
+    - name: withdraws
+      expression: {{ printf "!variables.requested && request.userInfo.username == %s" ($service | toJson) | quote }}
+  validations:
+    - expression: >-
+        variables.mayAsk || variables.withdraws || (variables.requested == variables.requestedBefore &&
+        (!variables.requested || variables.account == variables.accountBefore))
+      message: "the deletion of an account is requested and withdrawn by the people service and the names of userLifecycle.accountDeletion.requestPolicy only"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "identity-lifecycle.name" . }}-account-deletion-request
+  labels:
+    {{- include "identity-lifecycle.labels" . | nindent 4 }}
+spec:
+  policyName: {{ include "identity-lifecycle.name" . }}-account-deletion-request
+  validationActions: ["Deny"]
+{{- end }}

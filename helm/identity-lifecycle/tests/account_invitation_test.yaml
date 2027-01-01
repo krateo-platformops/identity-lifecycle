@@ -281,3 +281,84 @@ tests:
       accountInvitation: {enabled: true, allowedGroups: [team-a]}
     asserts:
       - failedTemplate: {}
+
+  - it: has no period by default, and the controller then gets no setting
+    template: templates/deployment.yaml
+    set:
+      accountInvitation: {enabled: true}
+    asserts:
+      - notExists:
+          path: spec.template.spec.containers[0].env[?(@.name == "IDENTITY_LIFECYCLE_AI_RETENTION_AFTER")]
+
+  - it: hands the controller the period, which may be as short as the link is valid
+    template: templates/deployment.yaml
+    set:
+      accountInvitation: {enabled: true, retention: {after: 72h}}
+      extraEnv:
+        - {name: OTEL_ENABLED, value: "true"}
+        - {name: OTEL_EXPORTER_OTLP_ENDPOINT, value: "http://otel.example.svc:4318"}
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_AI_RETENTION_AFTER, value: "72h"}
+
+  - it: gives the right to delete invitations in one place only, not here
+    template: templates/accountinvitation.yaml
+    set:
+      extraEnv:
+        - {name: OTEL_ENABLED, value: "true"}
+        - {name: OTEL_EXPORTER_OTLP_ENDPOINT, value: "http://otel.example.svc:4318"}
+      accountInvitation: {enabled: true, retention: {after: 72h}}
+    documentIndex: 6
+    asserts:
+      - equal: {path: metadata.name, value: identity-lifecycle-account-invitations-controller}
+      - equal:
+          path: rules
+          value:
+            - apiGroups: ["identity.krateo.io"]
+              resources: ["accountinvitations"]
+              verbs: ["get", "list", "watch", "update"]
+            - apiGroups: ["identity.krateo.io"]
+              resources: ["accountinvitations/status"]
+              verbs: ["update"]
+
+  - it: refuses a period without the audit plane
+    template: templates/deployment.yaml
+    set:
+      accountInvitation: {enabled: true, retention: {after: 720h}}
+    asserts:
+      - failedTemplate:
+          errorPattern: accountInvitation.retention is set but the audit plane is off
+
+  - it: refuses a period below a day
+    template: templates/deployment.yaml
+    set:
+      extraEnv:
+        - {name: OTEL_ENABLED, value: "true"}
+        - {name: OTEL_EXPORTER_OTLP_ENDPOINT, value: "http://otel.example.svc:4318"}
+      accountInvitation: {enabled: true, retention: {after: 23h59m}}
+      accessRequest.email.lifespan: 1h
+    asserts:
+      - failedTemplate:
+          errorPattern: accountInvitation.retention.after is less than 24h
+
+  - it: refuses a period that ends before the mailed link does
+    template: templates/deployment.yaml
+    set:
+      extraEnv:
+        - {name: OTEL_ENABLED, value: "true"}
+        - {name: OTEL_EXPORTER_OTLP_ENDPOINT, value: "http://otel.example.svc:4318"}
+      accountInvitation: {enabled: true, retention: {after: 71h59m}}
+    asserts:
+      - failedTemplate:
+          errorPattern: is shorter than the mailed link is valid
+
+  - it: refuses a period that is no duration
+    template: templates/deployment.yaml
+    set:
+      extraEnv:
+        - {name: OTEL_ENABLED, value: "true"}
+        - {name: OTEL_EXPORTER_OTLP_ENDPOINT, value: "http://otel.example.svc:4318"}
+      accountInvitation: {enabled: true, retention: {after: 30d}}
+    asserts:
+      - failedTemplate: {}

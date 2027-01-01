@@ -98,6 +98,14 @@ func OptionsFromEnv() (*option.UserLifecycleOptions, error) {
 	if o.Authn, err = authnFromEnv(get); err != nil {
 		return nil, err
 	}
+	o.MembershipOwnerLabel = get("MEMBERSHIP_OWNER_LABEL", "")
+	o.PlatformUsername.NamespaceAccountAnnotation = get("NAMESPACE_ACCOUNT_ANNOTATION", "")
+	for key, dst := range map[string]*bool{"USERNAME_BLOCK": &o.PlatformUsername.Block, "USERNAME_RETIRE": &o.PlatformUsername.Retire} {
+		v := get(key, "false")
+		if *dst, err = strconv.ParseBool(v); err != nil {
+			return nil, fmt.Errorf("%s%s %q is not true or false", EnvPrefix, key, v)
+		}
+	}
 	return o, validateOptions(o)
 }
 
@@ -105,7 +113,7 @@ func OptionsFromEnv() (*option.UserLifecycleOptions, error) {
 func accountDeletionFromEnv(get func(key, def string) string) (option.AccountDeletionOptions, error) {
 	var d option.AccountDeletionOptions
 	var err error
-	for key, dst := range map[string]*time.Duration{"ACCOUNT_DELETION_AFTER_ACCESS_ENDED": &d.AfterAccessEnded, "ACCOUNT_DELETION_HOLD": &d.Hold} {
+	for key, dst := range map[string]*time.Duration{"ACCOUNT_DELETION_AFTER_ACCESS_ENDED": &d.AfterAccessEnded, "ACCOUNT_DELETION_AFTER_REQUESTED": &d.AfterRequested, "ACCOUNT_DELETION_HOLD": &d.Hold} {
 		v := get(key, "")
 		if v == "" {
 			continue
@@ -147,6 +155,9 @@ func validateOptions(o *option.UserLifecycleOptions) error {
 		return err
 	}
 	if err := validateProviderGroups(o.ProviderGroups); err != nil {
+		return err
+	}
+	if err := validatePlatformUsername(o); err != nil {
 		return err
 	}
 	m := o.AccessMark
@@ -207,21 +218,54 @@ func parseSelector(s string) (map[string]string, error) {
 // leave a marked namespace alone), the search everywhere, and the lifetime of a session (so that the end of access is a time).
 func validateAccountDeletion(o *option.UserLifecycleOptions) error {
 	d := o.AccountDeletion
-	if d.AfterAccessEnded == 0 {
+	key := "ACCOUNT_DELETION_AFTER_ACCESS_ENDED"
+	switch {
+	case d.AfterAccessEnded > 0:
+	case d.AfterRequested > 0:
+		key = "ACCOUNT_DELETION_AFTER_REQUESTED"
+	default:
 		return nil
 	}
 	switch {
 	case !o.AccessMark.Enabled:
-		return fmt.Errorf("%sACCOUNT_DELETION_AFTER_ACCESS_ENDED needs %sACCESS_MARK=true", EnvPrefix, EnvPrefix)
+		return fmt.Errorf("%s%s needs %sACCESS_MARK=true", EnvPrefix, key, EnvPrefix)
 	case o.Search != option.SearchEverywhere:
-		return fmt.Errorf("%sACCOUNT_DELETION_AFTER_ACCESS_ENDED needs %sSEARCH=%s", EnvPrefix, EnvPrefix, option.SearchEverywhere)
+		return fmt.Errorf("%s%s needs %sSEARCH=%s", EnvPrefix, key, EnvPrefix, option.SearchEverywhere)
 	case o.SessionLifetimeSeconds <= 0:
-		return fmt.Errorf("%sACCOUNT_DELETION_AFTER_ACCESS_ENDED needs %sSESSION_LIFETIME_SECONDS above zero", EnvPrefix, EnvPrefix)
+		return fmt.Errorf("%s%s needs %sSESSION_LIFETIME_SECONDS above zero", EnvPrefix, key, EnvPrefix)
 	case d.DeclaredUsers.APIVersion == "" || d.DeclaredUsers.Resource == "":
-		return fmt.Errorf("%sACCOUNT_DELETION_AFTER_ACCESS_ENDED needs %sDECLARED_USERS_API_VERSION and %sDECLARED_USERS_RESOURCE: the objects that would make the account again are looked for", EnvPrefix, EnvPrefix, EnvPrefix)
+		return fmt.Errorf("%s%s needs %sDECLARED_USERS_API_VERSION and %sDECLARED_USERS_RESOURCE: the objects that would make the account again are looked for", EnvPrefix, key, EnvPrefix, EnvPrefix)
 	}
 	if _, err := schema.ParseGroupVersion(d.DeclaredUsers.APIVersion); err != nil {
 		return fmt.Errorf("%sDECLARED_USERS_API_VERSION %q is not group/version: %w", EnvPrefix, d.DeclaredUsers.APIVersion, err)
+	}
+	return nil
+}
+
+// validatePlatformUsername refuses a retirement that cannot be made safely: only a blocked username is retired, only after the account was
+// deleted, and it has to be known what lets go of the account first.
+func validatePlatformUsername(o *option.UserLifecycleOptions) error {
+	p := o.PlatformUsername
+	for key, name := range map[string]string{"MEMBERSHIP_OWNER_LABEL": o.MembershipOwnerLabel, "NAMESPACE_ACCOUNT_ANNOTATION": p.NamespaceAccountAnnotation} {
+		if name == "" {
+			continue
+		}
+		if errs := validation.IsQualifiedName(name); len(errs) > 0 {
+			return fmt.Errorf("%s%s %q is not a valid label or annotation name: %v", EnvPrefix, key, name, errs)
+		}
+	}
+	if !p.Retire {
+		return nil
+	}
+	switch {
+	case !p.Block:
+		return fmt.Errorf("%sUSERNAME_RETIRE needs %sUSERNAME_BLOCK=true", EnvPrefix, EnvPrefix)
+	case !o.AccountDeletion.On():
+		return fmt.Errorf("%sUSERNAME_RETIRE needs %sACCOUNT_DELETION_AFTER_ACCESS_ENDED or %sACCOUNT_DELETION_AFTER_REQUESTED", EnvPrefix, EnvPrefix, EnvPrefix)
+	case o.MembershipOwnerLabel == "":
+		return fmt.Errorf("%sUSERNAME_RETIRE needs %sMEMBERSHIP_OWNER_LABEL: a membership that something else declares is not deleted", EnvPrefix, EnvPrefix)
+	case p.NamespaceAccountAnnotation == "":
+		return fmt.Errorf("%sUSERNAME_RETIRE needs %sNAMESPACE_ACCOUNT_ANNOTATION: a namespace that still names the account is waited for", EnvPrefix, EnvPrefix)
 	}
 	return nil
 }

@@ -126,7 +126,7 @@ jobs:
           set -euo pipefail
           # The table: one line per arm. min_pass is the floor (see the top of this file), timeout the job's limit in minutes.
           table='[
-            {"arm":"core",         "min_pass":194, "timeout":45},
+            {"arm":"core",         "min_pass":246, "timeout":45},
             {"arm":"failures",     "min_pass":583, "timeout":150},
             {"arm":"browser",      "min_pass":128, "timeout":30},
             {"arm":"browser-totp", "min_pass":123, "timeout":30},

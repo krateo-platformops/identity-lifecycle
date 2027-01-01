@@ -444,6 +444,32 @@ func TestSignIn(t *testing.T) {
 	}
 }
 
+// A link counts whatever its provider does now: the account could come back through it.
+func TestLinked(t *testing.T) {
+	f := realm(t)
+	f.idps["off"] = map[string]any{"alias": "off", "enabled": false}
+	c := client(t, f)
+	for _, tc := range []struct {
+		name  string
+		links []string
+		a     provider.Account
+		want  bool
+	}{
+		{"no link", nil, provider.Account{ID: "u1"}, false},
+		{"a provider that is off", []string{"off"}, provider.Account{ID: "u1"}, true},
+		{"a provider that is not there any more", []string{"vanished"}, provider.Account{ID: "u1"}, true},
+		{"a user store", nil, provider.Account{ID: "u1", FederationLink: "store"}, true},
+	} {
+		f.links["u1"] = tc.links
+		if got, err := c.Linked(ctx, tc.a); err != nil || got != tc.want {
+			t.Errorf("%s: %v %v", tc.name, got, err)
+		}
+	}
+	if _, err := c.Linked(ctx, provider.Account{ID: "gone"}); !errors.Is(err, provider.ErrNotFound) {
+		t.Errorf("a gone account: %v", err)
+	}
+}
+
 func TestServiceAccountIDs(t *testing.T) {
 	f := realm(t)
 	c := client(t, f)
@@ -500,6 +526,7 @@ func TestAReadThatFailsIsAnError(t *testing.T) {
 		"members":     {"/groups/g1/members", func() (bool, error) { v, err := c.Members(ctx, "g1", 5); return v != nil, err }},
 		"credentials": {"/users/u2/credentials", func() (bool, error) { v, err := c.SignIn(ctx, a); return v != (provider.SignIn{}), err }},
 		"links":       {"/users/u2/federated-identity", func() (bool, error) { v, err := c.SignIn(ctx, a); return v != (provider.SignIn{}), err }},
+		"linked":      {"/users/u2/federated-identity", func() (bool, error) { v, err := c.Linked(ctx, provider.Account{ID: "u2"}); return v, err }},
 		"provider":    {"/instances/on", func() (bool, error) { v, err := c.SignIn(ctx, a); return v != (provider.SignIn{}), err }},
 		"store":       {"/configured-user-storage-credential-types", func() (bool, error) { v, err := c.SignIn(ctx, a); return v != (provider.SignIn{}), err }},
 		"clients":     {"/clients", func() (bool, error) { v, err := c.ServiceAccountIDs(ctx); return v != nil, err }},

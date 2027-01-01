@@ -1,0 +1,439 @@
+# userLifecycle.accountDeletion with the access requests on: the invitation that made the account and was never used is deleted right before
+# the account, so the controller may delete invitations; only with both parts on. The access request that made it is deleted before it, in the
+# namespace of the requests, also without a retention.
+suite: userLifecycle account deletion rights
+templates:
+  - templates/rbac.yaml
+  - templates/accessrequest.yaml
+release:
+  name: il
+  namespace: krateo-system
+set:
+  groupMemberships:
+    kog:
+      configurationRef: {name: keycloak-admin, namespace: krateo-system}
+  accessRequest:
+    enabled: true
+    authn: {usernameCheckCRDVerified: true}
+    keycloak: {url: "https://kc.example.com", realm: krateo, issuer: "https://kc.example.com/realms/krateo", clientId: il, clientSecretRef: {name: kc, key: secret}}
+    confirmation: {linkBaseUrl: "https://cmp.example.com/public/request-access-confirm"}
+    smtp: {mailbox: noreply@example.com, host: smtp.example.com, clientId: app, token: {url: "https://idp.example.com/oauth2/token", scope: smtp.send}}
+  userLifecycle:
+    accessMark:
+      enabled: true
+      namespaceSelector: {example.com/tenant: "true"}
+      ownerAnnotation: example.com/tenant-username
+    admissionPolicy: {enabled: true}
+    search: everywhere
+    sessionLifetimeSeconds: 3600
+  extraEnv:
+    - {name: OTEL_ENABLED, value: "true"}
+    - {name: OTEL_EXPORTER_OTLP_ENDPOINT, value: "http://otel.example.svc:4318"}
+tests:
+  - it: may delete invitations with the deletion and the invitations on
+    template: templates/rbac.yaml
+    documentIndex: 0
+    set:
+      accountInvitation.enabled: true
+      userLifecycle.accountDeletion.afterAccessEnded: 720h
+    asserts:
+      - contains:
+          path: rules
+          content: &right
+            apiGroups: ["identity.krateo.io"]
+            resources: ["accountinvitations"]
+            verbs: ["delete"]
+
+  - it: may delete invitations with the deletion on request and the invitations on
+    template: templates/rbac.yaml
+    documentIndex: 0
+    set:
+      accountInvitation.enabled: true
+      userLifecycle.accountDeletion.afterRequested: 24h
+    asserts:
+      - contains:
+          path: rules
+          content: *right
+
+  - it: may not with the deletion on and the invitations off
+    template: templates/rbac.yaml
+    documentIndex: 0
+    set:
+      userLifecycle.accountDeletion.afterAccessEnded: 720h
+    asserts:
+      - notContains:
+          path: rules
+          content: *right
+
+  - it: may not with the deletion off and the invitations on
+    template: templates/rbac.yaml
+    documentIndex: 0
+    set:
+      accountInvitation.enabled: true
+    asserts:
+      - notContains:
+          path: rules
+          content: *right
+
+  - it: may delete an access request and patch its status with the deletion on, without a retention
+    template: templates/accessrequest.yaml
+    documentIndex: 3
+    set:
+      userLifecycle.accountDeletion.afterAccessEnded: 720h
+    asserts:
+      - isKind: {of: Role}
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["identity.krateo.io"]
+            resources: ["accessrequests"]
+            verbs: ["get", "list", "watch", "update", "create", "delete"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["identity.krateo.io"]
+            resources: ["accessrequests/status"]
+            verbs: ["get", "update", "patch"]
+
+  - it: may delete an access request and patch its status with the deletion on request on, without a retention
+    template: templates/accessrequest.yaml
+    documentIndex: 3
+    set:
+      userLifecycle.accountDeletion.afterRequested: 24h
+    asserts:
+      - isKind: {of: Role}
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["identity.krateo.io"]
+            resources: ["accessrequests"]
+            verbs: ["get", "list", "watch", "update", "create", "delete"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["identity.krateo.io"]
+            resources: ["accessrequests/status"]
+            verbs: ["get", "update", "patch"]
+
+  - it: may not with the deletion and the retention off
+    template: templates/accessrequest.yaml
+    documentIndex: 3
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["identity.krateo.io"]
+            resources: ["accessrequests"]
+            verbs: ["get", "list", "watch", "update", "create"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["identity.krateo.io"]
+            resources: ["accessrequests/status"]
+            verbs: ["get", "update"]
+
+  # The right to delete invitations, in every combination of the settings that need it: never twice, and never without one of them.
+  - it: 'the right to delete: invitations on'
+    template: templates/rbac.yaml
+    documentIndex: 0
+    set:
+      accountInvitation.enabled: true
+    asserts:
+      - notContains:
+          path: rules
+          content:
+            apiGroups: ["identity.krateo.io"]
+            resources: ["accountinvitations"]
+            verbs: ["delete"]
+      - notContains:
+          path: rules
+          content:
+            apiGroups: ["identity.krateo.io"]
+            resources: ["accessrequests", "accountinvitations", "userlifecycles"]
+            verbs: ["delete"]
+  - it: 'the right to delete: invitations on afterAccessEnded'
+    template: templates/rbac.yaml
+    documentIndex: 0
+    set:
+      accountInvitation.enabled: true
+      userLifecycle.accountDeletion.afterAccessEnded: 720h
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["identity.krateo.io"]
+            resources: ["accountinvitations"]
+            verbs: ["delete"]
+          count: 1
+      - notContains:
+          path: rules
+          content:
+            apiGroups: ["identity.krateo.io"]
+            resources: ["accessrequests", "accountinvitations", "userlifecycles"]
+            verbs: ["delete"]
+  - it: 'the right to delete: invitations on afterAccessEnded retire'
+    template: templates/rbac.yaml
+    documentIndex: 0
+    set:
+      accountInvitation.enabled: true
+      userLifecycle.accountDeletion.afterAccessEnded: 720h
+      userLifecycle.platformUsername.retire: true
+    asserts:
+      - notContains:
+          path: rules
+          content:
+            apiGroups: ["identity.krateo.io"]
+            resources: ["accountinvitations"]
+            verbs: ["delete"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["identity.krateo.io"]
+            resources: ["accessrequests", "accountinvitations", "userlifecycles"]
+            verbs: ["delete"]
+          count: 1
+  - it: 'the right to delete: invitations on afterRequested'
+    template: templates/rbac.yaml
+    documentIndex: 0
+    set:
+      accountInvitation.enabled: true
+      userLifecycle.accountDeletion.afterRequested: 720h
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["identity.krateo.io"]
+            resources: ["accountinvitations"]
+            verbs: ["delete"]
+          count: 1
+      - notContains:
+          path: rules
+          content:
+            apiGroups: ["identity.krateo.io"]
+            resources: ["accessrequests", "accountinvitations", "userlifecycles"]
+            verbs: ["delete"]
+  - it: 'the right to delete: invitations on afterRequested retire'
+    template: templates/rbac.yaml
+    documentIndex: 0
+    set:
+      accountInvitation.enabled: true
+      userLifecycle.accountDeletion.afterRequested: 720h
+      userLifecycle.platformUsername.retire: true
+    asserts:
+      - notContains:
+          path: rules
+          content:
+            apiGroups: ["identity.krateo.io"]
+            resources: ["accountinvitations"]
+            verbs: ["delete"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["identity.krateo.io"]
+            resources: ["accessrequests", "accountinvitations", "userlifecycles"]
+            verbs: ["delete"]
+          count: 1
+  - it: 'the right to delete: invitations on a period'
+    template: templates/rbac.yaml
+    documentIndex: 0
+    set:
+      accountInvitation.enabled: true
+      accountInvitation.retention.after: 720h
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["identity.krateo.io"]
+            resources: ["accountinvitations"]
+            verbs: ["delete"]
+          count: 1
+      - notContains:
+          path: rules
+          content:
+            apiGroups: ["identity.krateo.io"]
+            resources: ["accessrequests", "accountinvitations", "userlifecycles"]
+            verbs: ["delete"]
+  - it: 'the right to delete: invitations on a period afterAccessEnded'
+    template: templates/rbac.yaml
+    documentIndex: 0
+    set:
+      accountInvitation.enabled: true
+      accountInvitation.retention.after: 720h
+      userLifecycle.accountDeletion.afterAccessEnded: 720h
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["identity.krateo.io"]
+            resources: ["accountinvitations"]
+            verbs: ["delete"]
+          count: 1
+      - notContains:
+          path: rules
+          content:
+            apiGroups: ["identity.krateo.io"]
+            resources: ["accessrequests", "accountinvitations", "userlifecycles"]
+            verbs: ["delete"]
+  - it: 'the right to delete: invitations on a period afterAccessEnded retire'
+    template: templates/rbac.yaml
+    documentIndex: 0
+    set:
+      accountInvitation.enabled: true
+      accountInvitation.retention.after: 720h
+      userLifecycle.accountDeletion.afterAccessEnded: 720h
+      userLifecycle.platformUsername.retire: true
+    asserts:
+      - notContains:
+          path: rules
+          content:
+            apiGroups: ["identity.krateo.io"]
+            resources: ["accountinvitations"]
+            verbs: ["delete"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["identity.krateo.io"]
+            resources: ["accessrequests", "accountinvitations", "userlifecycles"]
+            verbs: ["delete"]
+          count: 1
+  - it: 'the right to delete: invitations on a period afterRequested'
+    template: templates/rbac.yaml
+    documentIndex: 0
+    set:
+      accountInvitation.enabled: true
+      accountInvitation.retention.after: 720h
+      userLifecycle.accountDeletion.afterRequested: 720h
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["identity.krateo.io"]
+            resources: ["accountinvitations"]
+            verbs: ["delete"]
+          count: 1
+      - notContains:
+          path: rules
+          content:
+            apiGroups: ["identity.krateo.io"]
+            resources: ["accessrequests", "accountinvitations", "userlifecycles"]
+            verbs: ["delete"]
+  - it: 'the right to delete: invitations on a period afterRequested retire'
+    template: templates/rbac.yaml
+    documentIndex: 0
+    set:
+      accountInvitation.enabled: true
+      accountInvitation.retention.after: 720h
+      userLifecycle.accountDeletion.afterRequested: 720h
+      userLifecycle.platformUsername.retire: true
+    asserts:
+      - notContains:
+          path: rules
+          content:
+            apiGroups: ["identity.krateo.io"]
+            resources: ["accountinvitations"]
+            verbs: ["delete"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["identity.krateo.io"]
+            resources: ["accessrequests", "accountinvitations", "userlifecycles"]
+            verbs: ["delete"]
+          count: 1
+  - it: 'the right to delete: invitations off'
+    template: templates/rbac.yaml
+    documentIndex: 0
+    set:
+      accountInvitation.enabled: false
+    asserts:
+      - notContains:
+          path: rules
+          content:
+            apiGroups: ["identity.krateo.io"]
+            resources: ["accountinvitations"]
+            verbs: ["delete"]
+      - notContains:
+          path: rules
+          content:
+            apiGroups: ["identity.krateo.io"]
+            resources: ["accessrequests", "accountinvitations", "userlifecycles"]
+            verbs: ["delete"]
+  - it: 'the right to delete: invitations off afterAccessEnded'
+    template: templates/rbac.yaml
+    documentIndex: 0
+    set:
+      accountInvitation.enabled: false
+      userLifecycle.accountDeletion.afterAccessEnded: 720h
+    asserts:
+      - notContains:
+          path: rules
+          content:
+            apiGroups: ["identity.krateo.io"]
+            resources: ["accountinvitations"]
+            verbs: ["delete"]
+      - notContains:
+          path: rules
+          content:
+            apiGroups: ["identity.krateo.io"]
+            resources: ["accessrequests", "accountinvitations", "userlifecycles"]
+            verbs: ["delete"]
+  - it: 'the right to delete: invitations off afterAccessEnded retire'
+    template: templates/rbac.yaml
+    documentIndex: 0
+    set:
+      accountInvitation.enabled: false
+      userLifecycle.accountDeletion.afterAccessEnded: 720h
+      userLifecycle.platformUsername.retire: true
+    asserts:
+      - notContains:
+          path: rules
+          content:
+            apiGroups: ["identity.krateo.io"]
+            resources: ["accountinvitations"]
+            verbs: ["delete"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["identity.krateo.io"]
+            resources: ["accessrequests", "accountinvitations", "userlifecycles"]
+            verbs: ["delete"]
+          count: 1
+  - it: 'the right to delete: invitations off afterRequested'
+    template: templates/rbac.yaml
+    documentIndex: 0
+    set:
+      accountInvitation.enabled: false
+      userLifecycle.accountDeletion.afterRequested: 720h
+    asserts:
+      - notContains:
+          path: rules
+          content:
+            apiGroups: ["identity.krateo.io"]
+            resources: ["accountinvitations"]
+            verbs: ["delete"]
+      - notContains:
+          path: rules
+          content:
+            apiGroups: ["identity.krateo.io"]
+            resources: ["accessrequests", "accountinvitations", "userlifecycles"]
+            verbs: ["delete"]
+  - it: 'the right to delete: invitations off afterRequested retire'
+    template: templates/rbac.yaml
+    documentIndex: 0
+    set:
+      accountInvitation.enabled: false
+      userLifecycle.accountDeletion.afterRequested: 720h
+      userLifecycle.platformUsername.retire: true
+    asserts:
+      - notContains:
+          path: rules
+          content:
+            apiGroups: ["identity.krateo.io"]
+            resources: ["accountinvitations"]
+            verbs: ["delete"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["identity.krateo.io"]
+            resources: ["accessrequests", "accountinvitations", "userlifecycles"]
+            verbs: ["delete"]
+          count: 1

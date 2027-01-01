@@ -131,22 +131,47 @@ type UserLifecycleOptions struct {
 	// Off by default.
 	ProviderGroups ProviderGroupsOptions
 
+	// PlatformUsername: what becomes of the person's usernames at authn. Off by default.
+	PlatformUsername PlatformUsernameOptions
+
+	// MembershipOwnerLabel: a GroupMembership with this label is taken away by what it belongs to: it is waited for and named, never
+	// deleted. Empty: every GroupMembership of the person is deleted.
+	MembershipOwnerLabel string
+
 	// Authn: which authn is asked whose a username on the platform is, where AccessRequest is nil (with it, its Authn is
 	// used). An empty URL: none, and grants are looked for under spec.username only. UsernameReserve is not used.
 	Authn AuthnOptions
+}
+
+// PlatformUsernameOptions: userLifecycle.platformUsername.
+type PlatformUsernameOptions struct {
+	// Block: the usernames of a Deactivated person are blocked at authn, and the block is lifted when the person is Active again.
+	Block bool
+	// Retire: once the account is deleted authn keeps only the username, and what names the account here is deleted. Needs Block,
+	// AccountDeletion, MembershipOwnerLabel and NamespaceAccountAnnotation.
+	Retire bool
+	// NamespaceAccountAnnotation: the annotation in which a namespace carries the id of its owner's account. While one has the id of the
+	// deleted account, what names the account is not deleted.
+	NamespaceAccountAnnotation string
 }
 
 // AccountDeletionOptions: userLifecycle.accountDeletion.
 type AccountDeletionOptions struct {
 	// AfterAccessEnded: how long after GrantsRemoved became True the disabled account is deleted; zero = never.
 	AfterAccessEnded time.Duration
+	// AfterRequested: how long after a request (spec.accountDeletionRequested) was first seen on a person whose access has ended the account
+	// is deleted; zero = a request changes nothing. The earlier of the two dates counts.
+	AfterRequested time.Duration
 	// Hold: nothing is deleted earlier than this after its date was first shown in the status; zero is 24 hours. Only the end-to-end test
 	// sets it shorter, directly on the controller.
 	Hold time.Duration
 	// DeclaredUsers: the kind whose objects declare accounts (the object that makes the account again when it is gone). APIVersion
-	// "group/version" and Resource (plural) of it; both are required with AfterAccessEnded.
+	// "group/version" and Resource (plural) of it; both are required with either period.
 	DeclaredUsers DeclaredUsersOptions
 }
+
+// On: accounts are deleted, after the period or on request.
+func (o AccountDeletionOptions) On() bool { return o.AfterAccessEnded > 0 || o.AfterRequested > 0 }
 
 // DeclaredUsersOptions names the kind of the objects that declare an account at the identity provider.
 type DeclaredUsersOptions struct {
@@ -192,6 +217,9 @@ type AccountInvitationOptions struct {
 	// ProtectedGroups nobody is invited into, the administrators' groups included: a path
 	// with a slash in front, or a name that protects every path it is part of.
 	ProtectedGroups []string
+	// RetentionAfter: how long after its creation an invitation is deleted, or later, once its mailed link is used or has expired;
+	// zero = never. An account with any sign of use stays; one nobody used goes too.
+	RetentionAfter time.Duration
 }
 
 // GroupMembershipOptions configure the GroupMembership controller: it creates

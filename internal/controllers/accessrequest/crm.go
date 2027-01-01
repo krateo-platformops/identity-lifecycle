@@ -470,6 +470,13 @@ func (e *external) crmHandedOver(ctx context.Context, cr *accessrequestv1alpha1.
 		// (a late copy, an outcome update, the newsletter step) would land on a contact that is gone, or create one nobody removes.
 		return "the contact of this request is being erased and made again by a later release of the controller", nil
 	}
+	if e.accountEnds != nil {
+		if _, ends, err := e.accountEnds(ctx, fresh); err != nil {
+			return "it cannot be read whether the account of the request is being deleted: " + err.Error(), nil
+		} else if ends {
+			return "the account of the request is being deleted, and the request before it: its CRM copy belongs to that cleanup", nil
+		}
+	}
 	return "", fresh
 }
 

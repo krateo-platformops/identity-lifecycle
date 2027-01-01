@@ -11,7 +11,6 @@ import (
 	plumbingevent "github.com/krateo-platformops/plumbing/kubeutil/event"
 	"github.com/krateo-platformops/provider-runtime/pkg/logging"
 	"go.opentelemetry.io/otel"
-	otelattribute "go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -26,6 +25,7 @@ import (
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/hold"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/overdue"
+	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/removal"
 )
 
 // Retention of decided requests.
@@ -62,7 +62,7 @@ const (
 	retentionMaxInterval = 30 * time.Second
 
 	auditActionDecision        = "accessrequest.decision"
-	auditActionRetentionDelete = "accessrequest.retention_delete"
+	auditActionRetentionDelete = auditing.ActionAccessRequestRetentionDelete
 	auditActionExpire          = auditing.ActionAccessRequestExpire
 	auditActionCRMCleanup      = audit.ActionAccessRequestCRMCleanup
 
@@ -117,50 +117,16 @@ const (
 )
 
 // A decisionSink emits an audit record and says whether the audit sink ACCEPTED it.
-type decisionSink interface {
-	Confirm(ctx context.Context, ev audit.Event) bool
-	// Record writes a record whose acceptance nobody waits for: the result of a change that was made (or failed) is
-	// written after it, when there is nothing left to hold back.
-	Record(ctx context.Context, ev audit.Event)
-}
+type decisionSink = removal.Sink
 
 // ackedSink confirms a record through the OTLP exporter's acknowledgements (shared with the other controllers).
 type ackedSink = auditing.AckedSink
 
-// intentOf is ev as the INTENT of a change: written before it, with no outcome, under the request id of the change.
-func intentOf(ev audit.Event, requestID string) audit.Event {
-	ev.RequestID, ev.RecordPhase, ev.Outcome = requestID, audit.RecordPhaseIntent, ""
-	return ev
-}
-
-// resultOf is ev as the RESULT of the change an intent announced: the same request id, with the outcome.
-func resultOf(ev audit.Event, requestID, outcome string) audit.Event {
-	ev.RequestID, ev.RecordPhase, ev.Outcome = requestID, audit.RecordPhaseResult, outcome
-	return ev
-}
-
-type retentionMetrics struct {
-	deleted metric.Int64Counter
-	blocked metric.Int64Counter
-}
-
-func newRetentionMetrics(mp metric.MeterProvider) (*retentionMetrics, error) {
-	if mp == nil {
-		mp = otel.GetMeterProvider()
-	}
-	m := mp.Meter(tracerName)
-	d, err := m.Int64Counter(MetricRetentionDeleted,
-		metric.WithDescription("AccessRequests deleted after the retention window, their decision record confirmed in the audit trail."))
-	if err != nil {
-		return nil, fmt.Errorf("cannot register %s: %w", MetricRetentionDeleted, err)
-	}
-	b, err := m.Int64Counter(MetricRetentionBlocked,
-		metric.WithDescription("Sweeps that found an AccessRequest past its retention window and kept it, by reason."))
-	if err != nil {
-		return nil, fmt.Errorf("cannot register %s: %w", MetricRetentionBlocked, err)
-	}
-	return &retentionMetrics{deleted: d, blocked: b}, nil
-}
+// intentOf and resultOf make the two records of one change.
+var (
+	intentOf = removal.IntentOf
+	resultOf = removal.ResultOf
+)
 
 type retention struct {
 	c     *connector
@@ -171,19 +137,21 @@ type retention struct {
 	interval  time.Duration
 	sink      decisionSink
 	log       logging.Logger
-	m         *retentionMetrics
+	m         *removal.Metrics
 	held      *overdue.Gauge // the deletions that are due and held back (only with a period on)
 }
 
-// newRetention returns the sweep, or nil when retention is off.
+// newRetention returns the sweep, or nil when retention is off and no account is deleted.
 func newRetention(c *connector, interval time.Duration, sink decisionSink, mp metric.MeterProvider, log logging.Logger) (*retention, error) {
-	if c.opts.RetentionAfterDecision <= 0 && c.opts.RetentionUndecidedAfter <= 0 {
+	if c.opts.RetentionAfterDecision <= 0 && c.opts.RetentionUndecidedAfter <= 0 && !c.withAccounts {
 		return nil, nil
 	}
 	if interval <= 0 || interval > retentionMaxInterval {
 		interval = retentionMaxInterval
 	}
-	m, err := newRetentionMetrics(mp)
+	m, err := removal.NewMetrics(mp, tracerName,
+		MetricRetentionDeleted, "AccessRequests deleted after the retention window, their decision record confirmed in the audit trail.",
+		MetricRetentionBlocked, "Sweeps that found an AccessRequest past its retention window and kept it, by reason.")
 	if err != nil {
 		return nil, err
 	}
@@ -200,18 +168,7 @@ func newRetention(c *connector, interval time.Duration, sink decisionSink, mp me
 // Start sweeps now and then every interval, until ctx is done. A failed pass is logged and
 // the next is the retry.
 func (r *retention) Start(ctx context.Context) error {
-	t := time.NewTicker(r.interval)
-	defer t.Stop()
-	for {
-		if err := r.sweep(ctx); err != nil {
-			r.log.Info("The retention sweep did not complete; retried next interval", "error", err.Error())
-		}
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-t.C:
-		}
-	}
+	return removal.Loop(ctx, r.interval, r.log, r.sweep)
 }
 
 // sweep makes one pass over the requests of the namespace.
@@ -381,15 +338,30 @@ func (r *retention) one(ctx context.Context, name string) error {
 		}
 		return nil
 	}
-	if r.after <= 0 {
+	now := r.c.now()
+	past := r.after > 0 && now.Sub(cr.Status.DecidedAt.Time) >= r.after
+	ends := false // before the window has ended, or without one: with its account (see withaccount.go)
+	if !past {
+		var err error
+		if ends, err = r.endsNow(ctx, cr, now); err != nil {
+			return err
+		}
+	}
+	if r.after <= 0 && !ends {
+		if r.c.withAccounts {
+			return r.release(ctx, cr)
+		}
 		return nil
 	}
+	keep, startedBy := r.hold, accessrequestv1alpha1.CRMCleanupStartedByRetention
+	if ends {
+		keep, startedBy = r.holdWithAccount, startedWithAccount
+	}
 
-	now := r.c.now()
 	// A sequence that erases the contact and makes it again, once begun, is continued by every pass, whatever the window says: a decision
 	// that changed in the middle of it dates the decision anew (and with it the window), and the sequence must not stand still for that long.
 	open := sequenceOpen(cr)
-	holdIt := r.hold
+	holdIt := keep
 	if open {
 		holdIt = r.holdSequence
 	}
@@ -422,13 +394,13 @@ func (r *retention) one(ctx context.Context, name string) error {
 			return r.holdSequence(ctx, cr, now, accessrequestv1alpha1.ReasonCRMCleanupPending,
 				"the contact of this request is being erased and made again and the CRM copy is switched off: the request is kept until it is switched on again")
 		}
-		if ok, err := r.cleanCRM(ctx, cr, now, accessrequestv1alpha1.CRMCleanupStartedByRetention, func(reason commonv1.ConditionReason, why string) error {
+		if ok, err := r.cleanCRM(ctx, cr, now, startedBy, func(reason commonv1.ConditionReason, why string) error {
 			return r.holdSequence(ctx, cr, now, reason, why)
 		}); !ok {
 			return err
 		}
 	}
-	if now.Sub(cr.Status.DecidedAt.Time) < r.after {
+	if !ends && now.Sub(cr.Status.DecidedAt.Time) < r.after {
 		// The sequence ended (or none is open) and the window has not: the request stays, the CRM part is recorded as done, and the pass
 		// that finds the window over only deletes the request.
 		if err := r.handBack(ctx, cr); err != nil {
@@ -441,10 +413,10 @@ func (r *retention) one(ctx context.Context, name string) error {
 		if cr.Status.AccountDisabled {
 			why = "the account was left disabled by its replacement: kept until it is enabled at the identity provider"
 		}
-		return r.hold(ctx, cr, now, accessrequestv1alpha1.ReasonProvisioningInProgress, why)
+		return keep(ctx, cr, now, accessrequestv1alpha1.ReasonProvisioningInProgress, why)
 	}
 	if r.c.crm != nil {
-		if ok, err := r.cleanCRM(ctx, cr, now, accessrequestv1alpha1.CRMCleanupStartedByRetention, func(reason commonv1.ConditionReason, why string) error { return r.hold(ctx, cr, now, reason, why) }); !ok {
+		if ok, err := r.cleanCRM(ctx, cr, now, startedBy, func(reason commonv1.ConditionReason, why string) error { return keep(ctx, cr, now, reason, why) }); !ok {
 			return err
 		}
 	}
@@ -458,7 +430,15 @@ func (r *retention) one(ctx context.Context, name string) error {
 	if err := r.c.reader.Get(ctx, client.ObjectKeyFromObject(cr), fresh); err != nil {
 		return client.IgnoreNotFound(err)
 	}
-	if fresh.UID != cr.UID || !decided(fresh) || !recorded(fresh) || now.Sub(fresh.Status.DecidedAt.Time) < r.after || inFlight(fresh) {
+	if fresh.UID != cr.UID || !decided(fresh) || !recorded(fresh) || inFlight(fresh) {
+		return nil
+	}
+	if ends {
+		// Nor is one whose account is not being deleted any more (the person is Active again, or the deletion is paused).
+		if still, err := r.endsNow(ctx, fresh, now); err != nil || !still {
+			return err
+		}
+	} else if now.Sub(fresh.Status.DecidedAt.Time) < r.after {
 		return nil
 	}
 	cr = fresh
@@ -466,24 +446,25 @@ func (r *retention) one(ctx context.Context, name string) error {
 	// deleted, and the result, after it.
 	reqID := audit.NewRequestID()
 	del := r.withPreview(ctx, deletionEvent(cr))
+	if ends {
+		del.Message = bodyDeletedWithAccount
+	}
 	if !r.sink.Confirm(ctx, intentOf(del, reqID)) {
-		return r.hold(ctx, cr, now, accessrequestv1alpha1.ReasonAuditRecordNotConfirmed,
+		return keep(ctx, cr, now, accessrequestv1alpha1.ReasonAuditRecordNotConfirmed,
 			"the audit record of the deletion is not confirmed: the audit plane is off or the sink did not accept it")
 	}
-	uid, version := cr.UID, cr.ResourceVersion
-	if err := r.c.kube.Delete(ctx, cr, client.Preconditions{UID: &uid, ResourceVersion: &version}); err != nil {
+	if err := removal.Delete(ctx, r.c.kube, r.sink, cr, del, reqID); err != nil {
 		// Not found: someone else deleted it; this controller did not, so the result is a failure all the same.
-		out, status := auditing.KubeOutcome(err)
-		failed := resultOf(del, reqID, out)
-		failed.StatusCode = status
-		r.sink.Record(ctx, failed)
 		if kerrors.IsNotFound(err) {
 			return nil
 		}
 		return fmt.Errorf("cannot delete: %w", err)
 	}
-	r.sink.Record(ctx, resultOf(del, reqID, audit.OutcomeSuccess))
-	r.m.deleted.Add(ctx, 1)
+	if ends {
+		r.log.Info("Deleted a request before the account it made", "request", cr.Name, "uid", string(cr.UID))
+		return nil
+	}
+	r.m.Deleted(ctx)
 	r.log.Info("Deleted a decided request after its retention", "request", cr.Name, "uid", string(cr.UID), "decision", cr.Spec.Decision)
 	return nil
 }
@@ -519,7 +500,7 @@ func (r *retention) holdSequence(ctx context.Context, cr *accessrequestv1alpha1.
 
 // block records the condition RetentionBlocked with the message, a Warning event when it first turns True or changes reason, and a count.
 func (r *retention) block(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest, reason commonv1.ConditionReason, msg string) error {
-	r.m.blocked.Add(ctx, 1, metric.WithAttributes(otelattribute.String("reason", string(reason))))
+	r.m.Blocked(ctx, string(reason))
 	cur := cr.GetCondition(accessrequestv1alpha1.TypeRetentionBlocked)
 	if cur.Status == metav1.ConditionTrue && cur.Reason == reason {
 		return nil
@@ -728,6 +709,9 @@ func (r *retention) cleanCRM(ctx context.Context, cr *accessrequestv1alpha1.Acce
 				s.CRM.RetentionRequestID = reqID
 				if s.CRM.CleanupStartedBy == "" { // the first start counts: a deletion that finishes a retention cleanup keeps retention's texts
 					s.CRM.CleanupStartedBy = startedBy
+					if startedBy == startedWithAccount {
+						s.CRM.CleanupStartedBy = accessrequestv1alpha1.CRMCleanupStartedByDeletion
+					}
 				}
 			}); err != nil {
 				return false, errortext.With(err, "cannot store the request id of the CRM cleanup")
@@ -1160,26 +1144,20 @@ func (r *retention) expire(ctx context.Context, cr *accessrequestv1alpha1.Access
 		return client.IgnoreNotFound(err)
 	}
 	reportLate(fresh)
-	uid, rv := fresh.UID, fresh.ResourceVersion
-	if err := r.c.kube.Delete(ctx, fresh, client.Preconditions{UID: &uid, ResourceVersion: &rv}); err != nil {
-		out, status := auditing.KubeOutcome(err)
-		failed := resultOf(del, reqID, out)
-		failed.StatusCode = status
-		r.sink.Record(ctx, failed)
+	if err := removal.Delete(ctx, r.c.kube, r.sink, fresh, del, reqID); err != nil {
 		if kerrors.IsNotFound(err) {
 			return nil
 		}
 		return fmt.Errorf("cannot delete: %w", err)
 	}
-	r.sink.Record(ctx, resultOf(del, reqID, audit.OutcomeSuccess))
-	r.m.deleted.Add(ctx, 1)
+	r.m.Deleted(ctx)
 	r.log.Info("Deleted a request that nobody decided, after its expiry", "request", cr.Name, "uid", string(cr.UID))
 	return nil
 }
 
 // holdUndecided keeps an expired request that cannot go on and says why: like hold, without a window to wait for (it has ended).
 func (r *retention) holdUndecided(ctx context.Context, cr *accessrequestv1alpha1.AccessRequest, reason commonv1.ConditionReason, why string) error {
-	r.m.blocked.Add(ctx, 1, metric.WithAttributes(otelattribute.String("reason", string(reason))))
+	r.m.Blocked(ctx, string(reason))
 	cur := cr.GetCondition(accessrequestv1alpha1.TypeRetentionBlocked)
 	if cur.Status == metav1.ConditionTrue && cur.Reason == reason {
 		return nil

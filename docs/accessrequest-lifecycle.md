@@ -132,7 +132,7 @@ address files again. `hack/e2e-accessrequest.sh` checks the same on a cluster.
 ## Retention after a decision
 
 With `accessRequest.retention.afterDecision` set, a decided request is deleted after the window, permanently, once the
-audit records of its decision and of its deletion are confirmed (the OTLP endpoint accepted them); otherwise it is kept
+audit records of its decision and of its deletion are accepted ([what that means](../README.md#what-accepted-by-the-audit-trail-means)); otherwise it is kept
 with `RetentionBlocked`. The record of the decision carries a request id that is noted in `status.audit.decisionRequestId` before
 it is written, so a record written again is the same record. The finalizer path above is the same: the deletion is an ordinary one. See the README
 section "Retention of decided requests (data protection)".

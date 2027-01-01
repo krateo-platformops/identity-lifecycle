@@ -280,6 +280,44 @@ spec:
                 - None
                 maxLength: 16
                 type: string
+              retention:
+                description: 'Retention: when this invitation is deleted, while a
+                  period is set for it (accountInvitation.retention).'
+                properties:
+                  deletes:
+                    description: 'Deletes: what the deletion under way takes with
+                      it (Invitation, InvitationAndAccount).'
+                    enum:
+                    - Invitation
+                    - InvitationAndAccount
+                    maxLength: 32
+                    type: string
+                  dueAt:
+                    description: 'DueAt: the invitation is deleted from this time
+                      on, never earlier than 24 hours after shownAt. Another mail
+                      does not move it.'
+                    format: date-time
+                    type: string
+                  linkValidUntil:
+                    description: 'LinkValidUntil: when the last mailed link expires.
+                      An unused invitation is not deleted before it.'
+                    format: date-time
+                    type: string
+                  requestId:
+                    description: 'RequestID: the request id of the deletion''s audit
+                      records, kept over a restart.'
+                    maxLength: 64
+                    type: string
+                  shownAt:
+                    description: 'ShownAt: when dueAt was first shown.'
+                    format: date-time
+                    type: string
+                  startedAt:
+                    description: 'StartedAt: when the audit trail had accepted the
+                      record that announces the deletion.'
+                    format: date-time
+                    type: string
+                type: object
               signedInAt:
                 description: 'SignedInAt: when the first sign-in was observed.'
                 format: date-time
