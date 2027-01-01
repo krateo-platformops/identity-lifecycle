@@ -32,7 +32,9 @@ type Steps struct {
 	Gateway idp.UserGateway
 	// Address is the identity provider's base URL; the records keep its host[:port] only.
 	Address string
-	Names   NameChecker
+	// Realm is the identity provider's realm, which the ids of the accounts belong to.
+	Realm string
+	Names NameChecker
 	// Reservations hold a name before the first sign-in; needed only for Reserve and Release.
 	Reservations authn.Reserver
 	Kube         client.Client
@@ -91,8 +93,11 @@ type Record struct {
 	Success, Failure string
 	// CRMProvider names the CRM a write went to; empty for any other write.
 	CRMProvider string
-	Write       idp.Write
-	Err         error
+	// AccountID and Realm are the account a write was about and the realm its id belongs to: only on the records of closing and deleting
+	// an account, the audit library takes them on no other of these actions.
+	AccountID, Realm string
+	Write            idp.Write
+	Err              error
 }
 
 // Emit writes the audit record of an external write. The affected user is the
@@ -104,16 +109,18 @@ func Emit(ctx context.Context, em *audit.Emitter, r Request, rec Record) {
 		msg = rec.Success
 	}
 	em.Emit(ctx, audit.Event{
-		Message:       msg,
-		CRMProvider:   rec.CRMProvider,
-		AffectedUser:  r.Username,
-		ServerAddress: rec.Address,
-		Cause:         r.Cause,
-		Action:        rec.Action,
-		Verb:          rec.Verb,
-		HTTPMethod:    rec.Write.Method, // only when the request was sent
-		StatusCode:    status,
-		Outcome:       outcome,
+		Message:          msg,
+		CRMProvider:      rec.CRMProvider,
+		AffectedUser:     r.Username,
+		AffectedUserUID:  rec.AccountID,
+		IdentityProvider: audit.IdentityProvider{Realm: rec.Realm},
+		ServerAddress:    rec.Address,
+		Cause:            r.Cause,
+		Action:           rec.Action,
+		Verb:             rec.Verb,
+		HTTPMethod:       rec.Write.Method, // only when the request was sent
+		StatusCode:       status,
+		Outcome:          outcome,
 	})
 }
 

@@ -78,6 +78,12 @@ type Settings struct {
 	ReadsPerMinute, ChangesPerMinute int
 	// AccessEndsWithin is how many seconds after the account is disabled access can last at most; 0 when no time is known.
 	AccessEndsWithin int
+	// AccountDeletion: the deletion of an account can be requested here. A request that is open can be withdrawn without it too.
+	AccountDeletion bool
+	// DeletionDelay is the shortest time, in seconds, the controller leaves between a request and the deletion; 0 when it is not known.
+	DeletionDelay int
+	// RetiresUsernames: after the deletion the controller has the person's platform username retired.
+	RetiresUsernames bool
 }
 
 // A NameChecker says whether a username is held on the platform, and whether by the claimant.
@@ -146,6 +152,11 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("GET "+p+"/{id}", s.read("get", s.detail))
 	mux.HandleFunc("POST "+p+"/{id}/deactivate", s.mutate(record.ActionDeactivate))
 	mux.HandleFunc("POST "+p+"/{id}/reactivate", s.mutate(record.ActionReactivate))
+	if s.Settings.AccountDeletion {
+		mux.HandleFunc("POST "+p+"/{id}/request-deletion", s.mutate(record.ActionRequestDeletion))
+	}
+	// Always: whoever switches the deletion off must still be able to stop one that is open.
+	mux.HandleFunc("POST "+p+"/{id}/withdraw-deletion", s.mutate(record.ActionWithdrawDeletion))
 	return mux
 }
 
@@ -212,6 +223,15 @@ func (s *Service) stepUp() *refused {
 	x := gate(CodeStepUp, "a fresh second factor is needed")
 	x.message = "krateo:step-up-required acr=" + s.Settings.ACR + " capability=identity.people.change; Ending or restoring access needs a fresh second factor"
 	return x
+}
+
+// rightOf is the subresource of people on which an action needs create. To withdraw a deletion takes the right to end access: it is
+// there whether the deletion is switched on or not.
+func rightOf(action string) string {
+	if action == record.ActionWithdrawDeletion {
+		return record.ActionDeactivate
+	}
+	return action
 }
 
 func (s *Service) may(ctx context.Context, id serve.Identity, verb, sub string) *refused {
@@ -298,6 +318,8 @@ type row struct {
 	NeedsPerson      *bool      `json:"needsPerson,omitempty"`
 	// Code is change.code of the reading of one person; absent when nothing is under way.
 	Code string `json:"code,omitempty"`
+	// AccountDeletion as in the reading of one person.
+	AccountDeletion *record.Deletion `json:"accountDeletion,omitempty"`
 }
 
 type page struct {
@@ -308,6 +330,10 @@ type page struct {
 	Can      struct {
 		Deactivate bool `json:"deactivate"`
 		Reactivate bool `json:"reactivate"`
+		// Both are there where the deletion of accounts is switched on, also when nothing can be changed, and where it is off while
+		// the record of somebody has a request: then the first is false.
+		RequestDeletion  *bool `json:"requestDeletion,omitempty"`
+		WithdrawDeletion *bool `json:"withdrawDeletion,omitempty"`
 	} `json:"can"`
 	Blocked          *blocked `json:"blocked,omitempty"`
 	AccessEndsWithin int      `json:"accessEndsWithinSeconds,omitempty"`
@@ -396,8 +422,10 @@ func displayName(a provider.Account) string {
 }
 
 func (s *Service) row(a provider.Account, id string, st standing, records []record.Record, recordsRead bool, account record.Account) row {
-	v := record.StateOf(record.Of(records, a.Username, id), recordsRead, account, s.Now())
-	out := row{ID: id, Username: a.Username, PlatformUsername: usernames.Normalize(a.Username), DisplayName: displayName(a), State: v.State, StateText: v.Text, Kind: st.protected.Kind(a)}
+	m := record.Of(records, a.Username, id)
+	v := record.StateOf(m, recordsRead, account, s.Now())
+	out := row{ID: id, Username: a.Username, PlatformUsername: usernames.Normalize(a.Username), DisplayName: displayName(a), State: v.State, StateText: v.Text, Kind: st.protected.Kind(a),
+		AccountDeletion: record.DeletionOf(m)}
 	if v.Change != nil {
 		out.EndsAtLatest, out.NeedsPerson, out.Code = v.Change.EndsAtLatest, &v.Change.NeedsPerson, v.Change.Code
 	}
@@ -499,6 +527,14 @@ func (s *Service) list(w http.ResponseWriter, r *http.Request, id serve.Identity
 		out.Can.Deactivate = s.may(ctx, id, "create", record.ActionDeactivate) == nil
 		out.Can.Reactivate = s.may(ctx, id, "create", record.ActionReactivate) == nil
 	}
+	may := func(name string, on bool) *bool {
+		ok := on && st.blocked == nil && s.may(ctx, id, "create", rightOf(name)) == nil
+		return &ok
+	}
+	if s.Settings.AccountDeletion || slices.ContainsFunc(records, func(r record.Record) bool { return r.DeletionRequested }) {
+		out.Can.RequestDeletion = may(record.ActionRequestDeletion, s.Settings.AccountDeletion)
+		out.Can.WithdrawDeletion = may(record.ActionWithdrawDeletion, true)
+	}
 	serve.WriteJSON(w, http.StatusOK, out)
 	return nil
 }
@@ -516,6 +552,10 @@ type action struct {
 	Message string `json:"message,omitempty"`
 	// MessageCode names the message of an allowed action; a refused one has its reason.
 	MessageCode string `json:"messageCode,omitempty"`
+	// Of an allowed request-deletion only: the shortest time until the deletion, when it is known, and that nobody can use the person's
+	// platform username afterwards. The second is never said on a guess.
+	DelaySeconds    int  `json:"delaySeconds,omitempty"`
+	RetiresUsername bool `json:"retiresUsername,omitempty"`
 }
 
 type person struct {
@@ -530,10 +570,12 @@ type person struct {
 	StateText        string         `json:"stateText"`
 	LastReadAt       *time.Time     `json:"lastReadAt,omitempty"`
 	Change           *record.Change `json:"change,omitempty"`
-	Lifecycle        *lifecycle     `json:"lifecycle,omitempty"`
-	RequestedBy      string         `json:"requestedBy,omitempty"`
-	Actions          []action       `json:"actions"`
-	PollAfterSeconds int            `json:"pollAfterSeconds,omitempty"`
+	// AccountDeletion is absent when nothing is requested and nothing is scheduled.
+	AccountDeletion  *record.Deletion `json:"accountDeletion,omitempty"`
+	Lifecycle        *lifecycle       `json:"lifecycle,omitempty"`
+	RequestedBy      string           `json:"requestedBy,omitempty"`
+	Actions          []action         `json:"actions"`
+	PollAfterSeconds int              `json:"pollAfterSeconds,omitempty"`
 	// SignIn is set by the reading of one person only: whether the account has anything to sign in with.
 	SignIn string `json:"signIn,omitempty"`
 	// PlatformUsernameHolder is set by the reading of one person only: whose PlatformUsername is.
@@ -631,7 +673,7 @@ func (s *Service) askHolder(ctx context.Context, name, accountID string) string 
 	switch authn.HolderOf(v) {
 	case authn.HolderPerson:
 		return nameOfPerson
-	case authn.HolderAnother, authn.HolderLocal:
+	case authn.HolderAnother, authn.HolderLocal, authn.HolderRetired:
 		return nameOfAnother
 	case authn.HolderNobody:
 		return nameOfNobody
@@ -675,7 +717,7 @@ func (s *Service) person(ctx context.Context, id serve.Identity, accountID strin
 	v := record.StateOf(m, rerr == nil, account, s.Now())
 	out := person{ID: accountID, Username: a.Username, PlatformUsername: usernames.Normalize(a.Username), DisplayName: displayName(a), Kind: st.protected.Kind(a),
 		Account: accountWords[account], State: v.State, StateText: v.Text, Change: v.Change,
-		LastReadAt: s.readAt(accountID, err == nil && rerr == nil), Actions: []action{}}
+		AccountDeletion: record.DeletionOf(m), LastReadAt: s.readAt(accountID, err == nil && rerr == nil), Actions: []action{}}
 	if err == nil {
 		out.account = &a
 	}
@@ -684,12 +726,44 @@ func (s *Service) person(ctx context.Context, id serve.Identity, accountID strin
 		out.RequestedBy = r.RequestedBy
 	}
 	out.PollAfterSeconds = s.pollAfter(v)
-	for _, name := range []string{record.ActionDeactivate, record.ActionReactivate} {
+	// A date that is about to be known, a deletion that is being made, and the record that goes after it are worth reading again too.
+	if d := out.AccountDeletion; out.PollAfterSeconds == 0 && d != nil &&
+		slices.Contains([]string{record.DeletionAsked, record.DeletionDeleting, record.DeletionDeleted}, d.State) {
+		out.PollAfterSeconds = 30
+	}
+	names := []string{record.ActionDeactivate, record.ActionReactivate}
+	if s.Settings.AccountDeletion {
+		names = append(names, record.ActionRequestDeletion)
+	}
+	if r, _ := m.Own(); s.Settings.AccountDeletion || r.DeletionRequested {
+		names = append(names, record.ActionWithdrawDeletion)
+	}
+	for _, name := range names {
 		if act, offered := s.action(ctx, id, st, name, a, m, records, rerr == nil, account); offered {
 			out.Actions = append(out.Actions, act)
 		}
 	}
 	return out, nil
+}
+
+// hindrance is what has to be looked up to know it: an account that is never deleted, and the last administrator.
+func (s *Service) hindrance(ctx context.Context, name string, a provider.Account, m record.Match, st standing, records []record.Record) *Refusal {
+	if name == record.ActionRequestDeletion {
+		if r := deletable(ctx, s.Guard.Provider, a, m); r != nil {
+			return r
+		}
+	}
+	if !endsAccess(name) {
+		return nil
+	}
+	enough, err := enoughRemain(ctx, s.Guard.Provider, s.Guard.Config, st.protected, records, st.admins, a.ID)
+	switch {
+	case err != nil:
+		return unread(unknownCount, err)
+	case !enough:
+		return refuse(CodeLastAdministrator)
+	}
+	return nil
 }
 
 // action says whether an action is offered; one that would change nothing is not.
@@ -716,16 +790,11 @@ func (s *Service) action(ctx context.Context, id serve.Identity, st standing, na
 		code = CodeOwnAccess
 	case rule != "":
 		code = rule
-	case s.may(ctx, id, "create", name) != nil:
+	case s.may(ctx, id, "create", rightOf(name)) != nil:
 		code = CodeNotAdministrator
-	case name == record.ActionDeactivate:
-		enough, err := enoughRemain(ctx, s.Guard.Provider, s.Guard.Config, st.protected, records, st.admins, a.ID)
-		switch {
-		case err != nil:
-			r := unread(unknownCount, err)
+	default:
+		if r := s.hindrance(ctx, name, a, m, st, records); r != nil {
 			code, sentence = r.Code, r.Sentence
-		case !enough:
-			code = CodeLastAdministrator
 		}
 	}
 	messageCode := ""
@@ -734,8 +803,16 @@ func (s *Service) action(ctx context.Context, id serve.Identity, st standing, na
 		sentence = sentences[code]
 	case code == "" && name == record.ActionReactivate:
 		sentence, messageCode = returnKeeps, codeReturnKeeps
+	case code == "" && name == record.ActionRequestDeletion:
+		sentence, messageCode = requestEnds, codeRequestEnds
+	case code == "" && name == record.ActionWithdrawDeletion && m.Records[0].State == userlifecyclev1alpha1.StateDeactivated:
+		sentence, messageCode = withdrawKeeps, codeWithdrawKeeps
 	}
-	return action{Name: name, Allowed: code == "", Reason: code, Message: sentence, MessageCode: messageCode}, true
+	out := action{Name: name, Allowed: code == "", Reason: code, Message: sentence, MessageCode: messageCode}
+	if out.Allowed && name == record.ActionRequestDeletion {
+		out.DelaySeconds = s.Settings.DeletionDelay
+	}
+	return out, true
 }
 
 // pollAfter: how soon it is worth reading again; 0 when nothing is going on.
@@ -756,6 +833,10 @@ func (s *Service) detail(w http.ResponseWriter, r *http.Request, id serve.Identi
 	if x == nil {
 		p.SignIn, p.AccessEndsWithin = s.signIn(r.Context(), p.account), s.Settings.AccessEndsWithin
 		p.PlatformUsernameHolder = s.holder(r.Context(), p.PlatformUsername, p.ID)
+		for i, act := range p.Actions {
+			p.Actions[i].RetiresUsername = act.Allowed && act.Name == record.ActionRequestDeletion &&
+				s.Settings.RetiresUsernames && p.PlatformUsernameHolder == nameOfPerson
+		}
 		serve.WriteJSON(w, http.StatusOK, p)
 	}
 	return x
@@ -829,7 +910,11 @@ func (s *Service) mutate(name string) http.HandlerFunc {
 			s.Audit.Result(rctx, e)
 			done()
 			if x != nil {
-				s.Log.Info("people: not done", "code", x.Code, "requestID", e.RequestID)
+				cause := ""
+				if x.Cause != nil {
+					cause = x.Cause.Error()
+				}
+				s.Log.Info("people: not done", "code", x.Code, "requestID", e.RequestID, "cause", cause)
 				x.write(w)
 				return
 			}
@@ -864,7 +949,7 @@ func (s *Service) gates(r *http.Request, id serve.Identity, name string) *refuse
 	if !serve.FullNames(id.Groups) {
 		return gate(CodeGroupNames, `the sign-in must send full group names ("/admins", not "admins")`)
 	}
-	if x := s.may(r.Context(), id, "create", name); x != nil {
+	if x := s.may(r.Context(), id, "create", rightOf(name)); x != nil {
 		return x
 	}
 	if !serve.FreshSecondFactor(id, s.Now()) {

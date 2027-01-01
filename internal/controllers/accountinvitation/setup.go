@@ -28,6 +28,7 @@ import (
 
 	"github.com/krateo-platformops/identity-lifecycle/apis/accountinvitation/v1alpha1"
 	groupmembershipv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/groupmembership/v1alpha1"
+	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/authn"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
@@ -70,6 +71,20 @@ func OptionsFromEnv(ar *option.AccessRequestOptions) (*option.AccountInvitationO
 			return nil, fmt.Errorf("%sALLOWED_GROUPS: %q is not a group's full path (/parent/child)", EnvPrefix, g)
 		}
 	}
+	const key = EnvPrefix + "RETENTION_AFTER"
+	if v := strings.TrimSpace(env.String(key, "")); v != "" {
+		// Parsed strictly: a typo is not "off".
+		d, err := time.ParseDuration(v)
+		switch {
+		case err != nil:
+			return nil, fmt.Errorf("%s %q is not a duration (for example 2160h)", key, v)
+		case d < MinRetention:
+			return nil, fmt.Errorf("%s must be at least %s: an invitation is not deleted sooner than a day after its date is shown", key, MinRetention)
+		case d < ar.EmailLifespan:
+			return nil, fmt.Errorf("%s (%s) must not be shorter than the mailed link is valid (accessRequest.email.lifespan, %s)", key, d, ar.EmailLifespan)
+		}
+		o.RetentionAfter = d
+	}
 	return o, nil
 }
 
@@ -97,23 +112,46 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 
 	// The reconciler keeps nothing between two passes, so each gets its own, with the
 	// client secret as the mounted file holds it now.
+	build := func() (*Reconciler, error) {
+		raw, err := os.ReadFile(ar.KeycloakSecretFile)
+		secret := strings.TrimSpace(string(raw))
+		if err != nil || secret == "" {
+			return nil, fmt.Errorf("the identity provider client secret file %s is unreadable or empty", ar.KeycloakSecretFile)
+		}
+		kc := idp.NewKeycloak(idp.KeycloakOpts{BaseURL: ar.KeycloakBaseURL, Realm: ar.KeycloakRealm, ClientID: ar.KeycloakClient,
+			ClientSecret: secret, Insecure: ar.KeycloakInsecure})
+		steps := &provisioning.Steps{Gateway: kc, Address: ar.KeycloakBaseURL, Realm: ar.KeycloakRealm, Names: names, Reservations: names,
+			Kube: mgr.GetClient(), Reader: mgr.GetAPIReader(), Audit: o.Audit, Excluded: o.Excluded}
+		return NewReconciler(steps, kc, kc, kc, settings, log, plumbingevent.NewAPIRecorder(events)), nil
+	}
 	reconcileOne := reconcile.Func(func(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
 		if o.Controller.Timeout > 0 {
 			var cancel context.CancelFunc
 			ctx, cancel = context.WithTimeout(ctx, o.Controller.Timeout)
 			defer cancel()
 		}
-		raw, err := os.ReadFile(ar.KeycloakSecretFile)
-		secret := strings.TrimSpace(string(raw))
-		if err != nil || secret == "" {
-			return reconcile.Result{}, fmt.Errorf("the identity provider client secret file %s is unreadable or empty", ar.KeycloakSecretFile)
+		r, err := build()
+		if err != nil {
+			return reconcile.Result{}, err
 		}
-		kc := idp.NewKeycloak(idp.KeycloakOpts{BaseURL: ar.KeycloakBaseURL, Realm: ar.KeycloakRealm, ClientID: ar.KeycloakClient,
-			ClientSecret: secret, Insecure: ar.KeycloakInsecure})
-		steps := &provisioning.Steps{Gateway: kc, Address: ar.KeycloakBaseURL, Names: names, Reservations: names,
-			Kube: mgr.GetClient(), Reader: mgr.GetAPIReader(), Audit: o.Audit, Excluded: o.Excluded}
-		return NewReconciler(steps, kc, kc, kc, settings, log, plumbingevent.NewAPIRecorder(events)).Reconcile(ctx, req)
+		return r.Reconcile(ctx, req)
 	})
+
+	ret, err := newRetention(settings.Retention, ar.Namespace, build, auditing.AckedSink{Em: o.Audit, Acks: o.AuditAcks, Flush: o.AuditFlush},
+		o.MeterProvider, log.WithValues("part", "retention"), nil)
+	if err != nil {
+		return err
+	}
+	if ret != nil {
+		log.Info("Retention of invitations is ON: an invitation is deleted, permanently, after its period, once the record of it is confirmed in the audit trail",
+			"after", settings.Retention.String())
+		if o.AuditAcks == nil {
+			log.Info("Retention is on but the audit plane is off (OTEL_ENABLED is unset): no record can be confirmed, so NOTHING WILL BE DELETED")
+		}
+		if err := mgr.Add(ret); err != nil {
+			return err
+		}
+	}
 
 	opts := o.Controller.ForControllerRuntime()
 	return ctrl.NewControllerManagedBy(mgr).
@@ -145,6 +183,7 @@ func settingsOf(ar *option.AccessRequestOptions, ai *option.AccountInvitationOpt
 			RedirectURI: ar.EmailRedirectURI,
 		},
 		PollInterval: poll,
+		Retention:    ai.RetentionAfter,
 	}
 }
 

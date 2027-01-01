@@ -352,6 +352,17 @@ tests:
               - list
         template: templates/rbac.yaml
         documentIndex: 0
+      - notContains:
+          path: rules
+          content:
+            apiGroups:
+              - identity.krateo.io
+            resources:
+              - accountinvitations
+            verbs:
+              - delete
+        template: templates/rbac.yaml
+        documentIndex: 0
 
   - it: the account deletion sets its env and reads the objects that would make the account again
     set:
@@ -408,6 +419,17 @@ tests:
             verbs:
               - get
               - list
+        template: templates/rbac.yaml
+        documentIndex: 0
+      - notContains:
+          path: rules
+          content:
+            apiGroups:
+              - identity.krateo.io
+            resources:
+              - accountinvitations
+            verbs:
+              - delete
         template: templates/rbac.yaml
         documentIndex: 0
 

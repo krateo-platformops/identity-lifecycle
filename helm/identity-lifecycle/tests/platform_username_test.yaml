@@ -1,0 +1,451 @@
+# The person's usernames at authn (userLifecycle.platformUsername): off by default; the controller's rights at authn and on the cluster are
+# there only with the switch that needs them, and a missing setting stops the render and is named.
+suite: userLifecycle platform username
+templates:
+  - templates/deployment.yaml
+  - templates/rbac.yaml
+  - templates/people.yaml
+  - templates/accessrequest.yaml
+release:
+  name: il
+  namespace: krateo-system
+set:
+  userLifecycle:
+    accessMark:
+      enabled: true
+      namespaceSelector:
+        example.com/tenant: "true"
+      ownerAnnotation: example.com/tenant-username
+    admissionPolicy:
+      enabled: true
+    search: everywhere
+    sessionLifetimeSeconds: 3600
+    accountDeletion:
+      afterAccessEnded: 720h
+    membershipOwnerLabel: example.com/owner-id
+    platformUsername:
+      block: true
+      retire: true
+      namespaceAccountAnnotation: example.com/account-id
+      crdVerified: true
+  groupMemberships:
+    kog:
+      configurationRef:
+        name: keycloak-admin
+        namespace: krateo-system
+  identityProvider.allowedAddresses:
+    - baseURL: https://kc.example.com
+      realm: example
+      secretRef:
+        namespace: krateo-system
+        name: identity-lifecycle-idp
+  extraEnv:
+    - name: OTEL_ENABLED
+      value: "true"
+    - name: OTEL_EXPORTER_OTLP_ENDPOINT
+      value: http://otel.example.com:4318
+  # On in the tests that say so.
+  accessRequest:
+    enabled: false
+    authn:
+      usernameCheckCRDVerified: true
+    keycloak:
+      url: https://kc.example.com
+      realm: example
+      issuer: https://kc.example.com/realms/example
+      clientId: il
+      clientSecretRef:
+        name: kc
+        key: secret
+    confirmation:
+      linkBaseUrl: https://portal.example.com/public/request-access-confirm
+    smtp:
+      mailbox: noreply@example.com
+      host: smtp.example.com
+      clientId: app
+      token:
+        url: https://idp.example.com/oauth2/token
+        scope: smtp.send
+  people:
+    enabled: true
+    allowedOrigin: https://portal.example.com
+    keycloak:
+      url: https://kc.example.com
+      realm: example
+      clientId: people
+      clientSecretRef:
+        name: people-idp
+        key: clientSecret
+    lifecycle:
+      identityProvider:
+        baseURL: https://kc.example.com
+        realm: example
+        clientID: identity-lifecycle
+        clientSecretRef:
+          namespace: krateo-system
+          name: identity-lifecycle-idp
+          key: clientSecret
+    authn:
+      usernameLookupCRDVerified: true
+    administrators:
+      group: /admins
+    protected:
+      groups:
+        - /emergency
+tests:
+  - it: gives the controller the calls, the settings and the deletions with both switches on
+    asserts:
+      - equal:
+          path: spec.usernameLookup.allowed
+          value: true
+        template: templates/people.yaml
+        documentSelector:
+          path: metadata.name
+          value: identity-lifecycle-controller
+      - equal:
+          path: spec.sessionEnd.allowed
+          value: true
+        template: templates/people.yaml
+        documentSelector:
+          path: metadata.name
+          value: identity-lifecycle-controller
+      - equal:
+          path: spec.usernameRetire.allowed
+          value: true
+        template: templates/people.yaml
+        documentSelector:
+          path: metadata.name
+          value: identity-lifecycle-controller
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_UL_USERNAME_BLOCK
+            value: "true"
+        template: templates/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_UL_USERNAME_RETIRE
+            value: "true"
+        template: templates/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_UL_MEMBERSHIP_OWNER_LABEL
+            value: example.com/owner-id
+        template: templates/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_UL_NAMESPACE_ACCOUNT_ANNOTATION
+            value: example.com/account-id
+        template: templates/deployment.yaml
+      - contains:
+          path: rules
+          content:
+            apiGroups:
+              - identity.krateo.io
+            resources:
+              - accessrequests
+              - accountinvitations
+              - userlifecycles
+            verbs:
+              - delete
+        template: templates/rbac.yaml
+        documentIndex: 0
+
+  - it: blocks without the right to retire or to delete
+    set:
+      userLifecycle.platformUsername.retire: false
+    asserts:
+      - equal:
+          path: spec.usernameLookup.allowed
+          value: true
+        template: templates/people.yaml
+        documentSelector:
+          path: metadata.name
+          value: identity-lifecycle-controller
+      - equal:
+          path: spec.sessionEnd.allowed
+          value: true
+        template: templates/people.yaml
+        documentSelector:
+          path: metadata.name
+          value: identity-lifecycle-controller
+      - notExists:
+          path: spec.usernameRetire
+        template: templates/people.yaml
+        documentSelector:
+          path: metadata.name
+          value: identity-lifecycle-controller
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_UL_USERNAME_BLOCK
+            value: "true"
+        template: templates/deployment.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_UL_USERNAME_RETIRE
+          any: true
+        template: templates/deployment.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_UL_NAMESPACE_ACCOUNT_ANNOTATION
+          any: true
+        template: templates/deployment.yaml
+      - notContains:
+          path: rules
+          content:
+            apiGroups:
+              - identity.krateo.io
+            resources:
+              - accessrequests
+              - accountinvitations
+              - userlifecycles
+            verbs:
+              - delete
+        template: templates/rbac.yaml
+        documentIndex: 0
+
+  - it: gives nothing of it with both switches off
+    set:
+      userLifecycle.platformUsername.block: false
+      userLifecycle.platformUsername.retire: false
+      userLifecycle.platformUsername.crdVerified: false
+    asserts:
+      - notExists:
+          path: spec.usernameLookup
+        template: templates/people.yaml
+        documentSelector:
+          path: metadata.name
+          value: identity-lifecycle-controller
+      - notExists:
+          path: spec.sessionEnd
+        template: templates/people.yaml
+        documentSelector:
+          path: metadata.name
+          value: identity-lifecycle-controller
+      - notExists:
+          path: spec.usernameRetire
+        template: templates/people.yaml
+        documentSelector:
+          path: metadata.name
+          value: identity-lifecycle-controller
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_UL_USERNAME_BLOCK
+          any: true
+        template: templates/deployment.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_UL_USERNAME_RETIRE
+          any: true
+        template: templates/deployment.yaml
+      - notContains:
+          path: rules
+          content:
+            apiGroups:
+              - identity.krateo.io
+            resources:
+              - accessrequests
+              - accountinvitations
+              - userlifecycles
+            verbs:
+              - delete
+        template: templates/rbac.yaml
+        documentIndex: 0
+
+  - it: writes the calls into the mapping of the access requests when they are on
+    set:
+      accessRequest.enabled: true
+    asserts:
+      - equal:
+          path: spec.usernameRetire.allowed
+          value: true
+        template: templates/accessrequest.yaml
+        documentSelector:
+          path: apiVersion
+          value: serviceaccount.authn.krateo.io/v1alpha1
+      - equal:
+          path: spec.sessionEnd.allowed
+          value: true
+        template: templates/accessrequest.yaml
+        documentSelector:
+          path: apiVersion
+          value: serviceaccount.authn.krateo.io/v1alpha1
+
+  - it: is refused without block
+    set:
+      userLifecycle.platformUsername.block: false
+    asserts:
+      - failedTemplate:
+          errorPattern: "retire needs userLifecycle.platformUsername.block"
+        template: templates/deployment.yaml
+
+  - it: is refused without the deletion of the account
+    set:
+      userLifecycle.accountDeletion.afterAccessEnded: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: "retire needs userLifecycle.accountDeletion.afterAccessEnded"
+        template: templates/deployment.yaml
+
+  - it: the deletion on request is enough
+    set:
+      userLifecycle.accountDeletion.afterAccessEnded: ""
+      userLifecycle.accountDeletion.afterRequested: 24h
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_UL_USERNAME_RETIRE
+            value: "true"
+        template: templates/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_UL_ACCOUNT_DELETION_AFTER_REQUESTED
+            value: 24h
+        template: templates/deployment.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          any: true
+          content:
+            name: IDENTITY_LIFECYCLE_UL_ACCOUNT_DELETION_AFTER_ACCESS_ENDED
+        template: templates/deployment.yaml
+
+  - it: the deletion on request is refused with a period under 24h, also beside a longer general one
+    set:
+      userLifecycle.accountDeletion.afterRequested: 23h
+    asserts:
+      - failedTemplate:
+          errorPattern: "afterRequested is less than 24h"
+        template: templates/deployment.yaml
+
+  - it: the deletion on request needs the search everywhere, and says so by its own name
+    set:
+      userLifecycle.platformUsername.retire: false
+      userLifecycle.accountDeletion.afterAccessEnded: ""
+      userLifecycle.accountDeletion.afterRequested: 24h
+      userLifecycle.search: labelled
+    asserts:
+      - failedTemplate:
+          errorPattern: "accountDeletion.afterRequested needs userLifecycle.search"
+        template: templates/deployment.yaml
+
+  - it: is refused without the owner label of memberships
+    set:
+      userLifecycle.membershipOwnerLabel: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: "retire needs userLifecycle.membershipOwnerLabel"
+        template: templates/deployment.yaml
+
+  - it: is refused without the annotation of namespaces
+    set:
+      userLifecycle.platformUsername.namespaceAccountAnnotation: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: "retire needs userLifecycle.platformUsername.namespaceAccountAnnotation"
+        template: templates/deployment.yaml
+
+  - it: is refused without a mapping CRD that can be looked up
+    set:
+      userLifecycle.platformUsername.crdVerified: false
+    asserts:
+      - failedTemplate:
+          errorPattern: "serves sessionEnd, usernameLookup, usernameRetire"
+        template: templates/deployment.yaml
+
+  - it: is refused without an authn to call
+    set:
+      people.enabled: false
+    asserts:
+      - failedTemplate:
+          errorPattern: "platformUsername.block needs an authn to call"
+        template: templates/deployment.yaml
+
+  - it: is refused by a mapping CRD that does not serve the retirement
+    set:
+      userLifecycle.platformUsername.crdVerified: false
+      people.authn.usernameLookupCRDVerified: false
+    template: templates/deployment.yaml
+    kubernetesProvider:
+      scheme:
+        "apiextensions.k8s.io/v1/CustomResourceDefinition":
+          gvr:
+            group: apiextensions.k8s.io
+            version: v1
+            resource: customresourcedefinitions
+          namespaced: false
+      objects:
+        - apiVersion: apiextensions.k8s.io/v1
+          kind: CustomResourceDefinition
+          metadata:
+            name: serviceaccounts.serviceaccount.authn.krateo.io
+          spec:
+            versions:
+              - name: v1alpha1
+                served: true
+                schema:
+                  openAPIV3Schema:
+                    properties:
+                      spec:
+                        properties:
+                          usernameCheck:
+                            type: object
+                          usernameLookup:
+                            type: object
+                          sessionEnd:
+                            type: object
+    asserts:
+      - failedTemplate:
+          errorPattern: "serves no version with spec.usernameRetire"
+
+  - it: takes a mapping CRD that serves every call
+    set:
+      userLifecycle.platformUsername.crdVerified: false
+      people.authn.usernameLookupCRDVerified: false
+    template: templates/deployment.yaml
+    kubernetesProvider:
+      scheme:
+        "apiextensions.k8s.io/v1/CustomResourceDefinition":
+          gvr:
+            group: apiextensions.k8s.io
+            version: v1
+            resource: customresourcedefinitions
+          namespaced: false
+      objects:
+        - apiVersion: apiextensions.k8s.io/v1
+          kind: CustomResourceDefinition
+          metadata:
+            name: serviceaccounts.serviceaccount.authn.krateo.io
+          spec:
+            versions:
+              - name: v1alpha1
+                served: true
+                schema:
+                  openAPIV3Schema:
+                    properties:
+                      spec:
+                        properties:
+                          usernameCheck:
+                            type: object
+                          usernameLookup:
+                            type: object
+                          sessionEnd:
+                            type: object
+                          usernameRetire:
+                            type: object
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_UL_USERNAME_RETIRE
+            value: "true"
+        template: templates/deployment.yaml

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -42,6 +43,10 @@ var denialReasons = map[string]string{
 	CodeRecordIncomplete:             audit.DenialReasonStateConflict,
 	CodeNothingToBring:               audit.DenialReasonStateConflict,
 	CodeAccountGone:                  audit.DenialReasonStateConflict,
+	CodeDeletionRequested:            audit.DenialReasonStateConflict,
+	CodeDeletionRecorded:             audit.DenialReasonStateConflict,
+	CodeAccountLinked:                audit.DenialReasonStateConflict,
+	CodeDisabledElsewhere:            audit.DenialReasonStateConflict,
 }
 
 // accountIDOf is the id of an account as a record may carry it: a UUID, in lower case, or nothing. An account of an
@@ -62,7 +67,9 @@ type EmitterAuditor struct {
 	Flush func(context.Context) error
 	// Server is the identity provider: server.address of a record that names no object.
 	Server string
-	Log    *slog.Logger
+	// Realm is the configured realm of the identity provider, which the ids of the accounts belong to.
+	Realm string
+	Log   *slog.Logger
 	// Wait is how long an intent may take to be accepted; 0 is 10 seconds.
 	Wait time.Duration
 }
@@ -76,6 +83,10 @@ func (a EmitterAuditor) event(e Entry) audit.Event {
 		action, verb = audit.ActionUserDeactivate, "patch"
 	case record.ActionReactivate:
 		action, verb = audit.ActionUserReactivate, "patch"
+	case record.ActionRequestDeletion:
+		action, verb = auditing.ActionUserDeletionRequest, "patch"
+	case record.ActionWithdrawDeletion:
+		action, verb = auditing.ActionUserDeletionWithdraw, "patch"
 	}
 	if e.Subject.New {
 		verb = "create"
@@ -115,16 +126,27 @@ func (a EmitterAuditor) event(e Entry) audit.Event {
 	return ev
 }
 
+// change is the record of a change that is announced or was tried: the realm of the person's account, and the method of the write.
+func (a EmitterAuditor) change(e Entry) audit.Event {
+	ev := a.event(e)
+	ev.IdentityProvider.Realm = a.Realm
+	ev.HTTPMethod = http.MethodPatch
+	if ev.Verb == "create" {
+		ev.HTTPMethod = http.MethodPost
+	}
+	return ev
+}
+
 // intent is the record written before the change.
 func (a EmitterAuditor) intent(e Entry) audit.Event {
-	ev := a.event(e)
+	ev := a.change(e)
 	ev.RecordPhase = audit.RecordPhaseIntent
 	return ev
 }
 
 // result is the record of what became of an announced change.
 func (a EmitterAuditor) result(e Entry) audit.Event {
-	ev := a.event(e)
+	ev := a.change(e)
 	ev.RecordPhase = audit.RecordPhaseResult
 	switch e.Code {
 	case "":
@@ -156,7 +178,11 @@ func (a EmitterAuditor) refusal(e Entry) (audit.Event, bool) {
 		// although the account was looked up to know it.
 		e.Subject = Subject{ID: e.Subject.ID}
 	}
+	// No method: nothing was sent.
 	ev := a.event(e)
+	if !early {
+		ev.IdentityProvider.Realm = a.Realm // never before the person was looked up
+	}
 	ev.RecordPhase = audit.RecordPhaseResult
 	ev.Outcome, ev.DenialReason = audit.OutcomeDenied, reason
 	// The one exception of the library: a refusal of one's own access names the person, also with the actor's own name.

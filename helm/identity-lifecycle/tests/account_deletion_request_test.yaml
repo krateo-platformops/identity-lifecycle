@@ -1,0 +1,247 @@
+# Requesting the deletion of a person's account: the two actions of the people service and the policy on who may write the field.
+# Two switches, both off by default, and neither renders anything of the other.
+suite: requests for the deletion of an account
+templates:
+  - templates/people.yaml
+  - templates/userlifecycle-policy.yaml
+release:
+  name: il
+  namespace: krateo-system
+set:
+  identityProvider.allowedAddresses:
+    - baseURL: https://kc.example.com
+      realm: example
+      secretRef:
+        namespace: krateo-system
+        name: identity-lifecycle-idp
+  extraEnv:
+    - name: OTEL_ENABLED
+      value: "true"
+    - name: OTEL_EXPORTER_OTLP_ENDPOINT
+      value: http://otel.example.com:4318
+  people:
+    enabled: true
+    allowedOrigin: https://portal.example.com
+    keycloak:
+      url: https://kc.example.com
+      realm: example
+      clientId: people
+      clientSecretRef:
+        name: people-idp
+        key: clientSecret
+    lifecycle:
+      identityProvider:
+        baseURL: https://kc.example.com
+        realm: example
+        clientID: identity-lifecycle
+        clientSecretRef:
+          namespace: krateo-system
+          name: identity-lifecycle-idp
+          key: clientSecret
+    authn:
+      usernameLookupCRDVerified: true
+    administrators:
+      group: /admins
+    protected:
+      groups:
+        - /emergency
+tests:
+  - it: writes neither right nor setting while it is off
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_PEOPLE_ACCOUNT_DELETION
+          any: true
+        template: templates/people.yaml
+        documentSelector:
+          path: kind
+          value: Deployment
+      - lengthEqual:
+          path: rules
+          count: 2
+        template: templates/people.yaml
+        documentIndex: 4
+      - hasDocuments:
+          count: 0
+        template: templates/userlifecycle-policy.yaml
+  - it: switches the service's two actions on
+    set:
+      people.accountDeletion.enabled: true
+      userLifecycle.accountDeletion.afterRequested: 24h
+    template: templates/people.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_PEOPLE_ACCOUNT_DELETION
+            value: "true"
+  - it: gives the administrators group the right to request, and the service none more
+    set:
+      people.accountDeletion.enabled: true
+      userLifecycle.accountDeletion.afterRequested: 24h
+    template: templates/people.yaml
+    asserts:
+      - equal:
+          path: rules
+          value:
+            - apiGroups: ["identity.krateo.io"]
+              resources: ["people"]
+              verbs: ["list", "get"]
+            - apiGroups: ["identity.krateo.io"]
+              resources: ["people/deactivate", "people/reactivate"]
+              verbs: ["create"]
+            - apiGroups: ["identity.krateo.io"]
+              resources: ["people/request-deletion"]
+              verbs: ["create"]
+        documentIndex: 4
+      - equal:
+          path: rules
+          value:
+            - apiGroups: ["authorization.k8s.io"]
+              resources: ["subjectaccessreviews"]
+              verbs: ["create"]
+            - apiGroups: ["identity.krateo.io"]
+              resources: ["userlifecycles"]
+              verbs: ["get", "list", "create", "patch"]
+        documentIndex: 2
+  - it: admits the service and the names of the installation
+    set:
+      people.accountDeletion.enabled: true
+      userLifecycle.accountDeletion.afterRequested: 24h
+      userLifecycle.accountDeletion.requestPolicy:
+        enabled: true
+        users: ["system:serviceaccount:example:operator"]
+        groups: ["/platform/admins"]
+    template: templates/userlifecycle-policy.yaml
+    asserts:
+      - hasDocuments:
+          count: 2
+      - equal:
+          path: spec.variables[4]
+          value:
+            name: mayAsk
+            expression: 'request.userInfo.username in ["system:serviceaccount:krateo-system:identity-lifecycle-people","system:serviceaccount:example:operator"] || request.userInfo.groups.exists(g, g in ["/platform/admins"])'
+        documentIndex: 0
+      - equal:
+          path: spec.failurePolicy
+          value: Fail
+        documentIndex: 0
+      - equal:
+          path: spec.validationActions
+          value: ["Deny"]
+        documentIndex: 1
+      - equal:
+          path: spec.policyName
+          value: identity-lifecycle-account-deletion-request
+        documentIndex: 1
+  - it: lets a service that has the request switched off withdraw only
+    set:
+      userLifecycle.accountDeletion.requestPolicy.enabled: true
+    template: templates/userlifecycle-policy.yaml
+    documentIndex: 0
+    asserts:
+      - equal:
+          path: spec.variables[4].expression
+          value: 'request.userInfo.username in [] || request.userInfo.groups.exists(g, g in [])'
+      - equal:
+          path: spec.variables[5]
+          value:
+            name: withdraws
+            expression: '!variables.requested && request.userInfo.username == "system:serviceaccount:krateo-system:identity-lifecycle-people"'
+      - matchRegex:
+          path: spec.validations[0].expression
+          pattern: '^variables\.mayAsk \|\| variables\.withdraws \|\| '
+  - it: does not admit a service that is off
+    set:
+      people.enabled: false
+      people.accountDeletion.enabled: true
+      userLifecycle.accountDeletion.requestPolicy.enabled: true
+    template: templates/userlifecycle-policy.yaml
+    documentIndex: 0
+    asserts:
+      - equal:
+          path: spec.variables[4].expression
+          value: 'request.userInfo.username in [] || request.userInfo.groups.exists(g, g in [])'
+      - equal:
+          path: spec.variables[5].expression
+          value: '!variables.requested && request.userInfo.username == ""'
+  - it: is a policy of its own beside those on the end of access
+    set:
+      userLifecycle:
+        admissionPolicy:
+          enabled: true
+        accountDeletion:
+          requestPolicy:
+            enabled: true
+    template: templates/userlifecycle-policy.yaml
+    asserts:
+      - hasDocuments:
+          count: 6
+  - it: the schema refuses a name that could end the text it is written in
+    set:
+      userLifecycle.accountDeletion.requestPolicy:
+        enabled: true
+        groups: ['a"b']
+    template: templates/userlifecycle-policy.yaml
+    asserts:
+      - failedTemplate: {}
+  - it: does not offer what the controller would not do
+    set:
+      people.accountDeletion.enabled: true
+      userLifecycle.accountDeletion.afterAccessEnded: 720h
+    template: templates/people.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "people.accountDeletion.enabled needs userLifecycle.accountDeletion.afterRequested"
+  - it: lets the controller take requests without the service's actions
+    set:
+      userLifecycle.accountDeletion.afterRequested: 24h
+    template: templates/people.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_PEOPLE_ACCOUNT_DELETION
+          any: true
+  - it: hands the controller's wait over, and says nothing of a username that is not retired
+    set:
+      people.accountDeletion.enabled: true
+      userLifecycle.accountDeletion.afterRequested: 36h30m
+      userLifecycle.platformUsername.block: true
+    template: templates/people.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_PEOPLE_ACCOUNT_DELETION_DELAY_SECONDS
+            value: "131400"
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_PEOPLE_RETIRES_USERNAMES
+          any: true
+  - it: hands over that the username is retired
+    set:
+      people.accountDeletion.enabled: true
+      userLifecycle.accountDeletion.afterRequested: 24h
+      userLifecycle.platformUsername.retire: true
+    template: templates/people.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_PEOPLE_RETIRES_USERNAMES
+            value: "true"

@@ -84,11 +84,41 @@ userLifecycle:
   # the identity provider's admin right to delete users. The period is at least 24h (a Go duration such as 720h).
   accountDeletion:
     afterAccessEnded: ""
+    # The deletion on request: OFF by default (empty). With a period (at least 24h) the account of a person with spec.accountDeletionRequested is
+    # deleted that long after the request was seen on a person whose access has ended, with or without afterAccessEnded: the earlier date counts.
+    # Everything else is as above. The request can be taken back until the deletion is recorded; the general date then counts again.
+    afterRequested: ""
     # The kind of the objects that declare an account. One that exists for the account keeps it from being deleted (it would make it again).
     # The controller reads them cluster-wide (get, list).
     declaredUsers:
       apiVersion: keycloak.ogen.krateo.io/v1
       resource: keycloakusers
+    # Who may ask for one person's account to be deleted (spec.accountDeletionRequested) and take that back, checked by the API server with a
+    # ValidatingAdmissionPolicy (Kubernetes 1.30 or later). Off by default: whoever may write UserLifecycles may. On: the people service's own
+    # ServiceAccount (with people.accountDeletion off it may only take a request back) and the users and groups named here, nobody else.
+    # Creating an object with the field set counts, and so does another username, address or realm while it is set. Any other change of
+    # such an object goes through. It does not limit who may delete a UserLifecycle, which ends the request as well.
+    requestPolicy:
+      enabled: false
+      users: []
+      groups: []
+  # A GroupMembership with this label (any value) is taken away by what it belongs to: at the end of access it is not deleted, it is named, and
+  # GrantsRemoved waits for it. Empty (the default): every GroupMembership of the person is deleted.
+  membershipOwnerLabel: ""
+  # The person's usernames at authn. OFF by default. Needs authn >= 0.123.0, and accessRequest or people on (the controller calls their authn).
+  #   block: when the access of a person ends, their usernames are blocked at authn, and GrantsRemoved waits for that; when the person is Active
+  #     again the block is lifted. A username that authn had blocked before is left blocked and named. Before this is switched off,
+  #     let status.usernameBlock be empty for everybody who is Active: without it the controller may not lift a block.
+  #   retire: once the account was deleted (accountDeletion), authn retires the usernames: only the name is kept, and nobody gets it.
+  #     Then the access requests, invitations and group memberships about the account are deleted, and its UserLifecycle last. Nothing is
+  #     deleted while a namespace carries the account's id in `namespaceAccountAnnotation` or a GroupMembership carries membershipOwnerLabel.
+  #     Needs block, accountDeletion.afterAccessEnded or .afterRequested, membershipOwnerLabel and namespaceAccountAnnotation.
+  #   crdVerified: only for a render without a cluster: authn's mapping CRD is known to serve the fields.
+  platformUsername:
+    block: false
+    retire: false
+    namespaceAccountAnnotation: ""
+    crdVerified: false
 
 # GroupMembership: the controller writes no membership itself. It creates one
 # KeycloakUserGroupMembership of keycloak-config-kog (>= 0.32.0; 0.29.0 was the first with spec.expectedUserId) per GroupMembership, in the
@@ -426,8 +456,8 @@ accessRequest:
   # changes: the Keycloak user, the join GroupMembership and the username stay, and a request that
   # is still Pending is never deleted, however old.
   # "" (the default) is OFF: nothing is ever deleted, so an upgrade loses no data.
-  # A request is deleted only once its decision (who decided, the outcome) is CONFIRMED in the
-  # audit trail: the controller emits the decision record and waits for the OTLP endpoint to
+  # A request is deleted only once its decision (who decided, the outcome) is ACCEPTED by the
+  # audit trail (see the README, "What accepted by the audit trail means"): the controller emits the decision record and waits for the OTLP endpoint to
   # accept it (a 2xx), then stores that in status.audit.decisionRecordedAt. It emits a second
   # record ("access request data deleted after retention", the request's uid and the chosen username: pseudonymous, no name, email address, company, phone or reason)
   # and waits for its acceptance too, before it deletes. If either cannot be confirmed (the audit
@@ -449,7 +479,7 @@ accessRequest:
   retention:
     afterDecision: ""
     # A request nobody has decided expires this long after it was made (a Go duration, e.g. 4320h = 180 days, at least 1m;
-    # empty = off). It then takes the path of a rejected request: its record is written and confirmed in the audit trail, the CRM copy
+    # empty = off). It then takes the path of a rejected request: its record is written and accepted by the audit trail, the CRM copy
     # is cleaned up as the setting for a rejected request says, and the request is deleted. The date is in status.undecidedExpiresAt
     # from the start. A decision made before the expiry record is confirmed wins; afterwards the decision is refused. Nothing acts earlier than
     # 24 hours after the date was first shown in the status, so switching this on never deletes old requests at once.
@@ -792,6 +822,15 @@ accountInvitation:
   # a slash inside a name) counts as a slash. Adding a group ends the open invitations with it, as
   # taking it off allowedGroups does. Nobody who has signed in is affected.
   protectedGroups: []
+  # When invitations are deleted, with the address and the name in them: this long after their creation, used or not. Hours, minutes and
+  # seconds ("2160h"), at least 24h and not shorter than accessRequest.email.lifespan; "" is off. Deletion is permanent, never earlier than
+  # 24 hours after its date is shown (status.retention.dueAt), and only once its record is accepted by the audit trail: the period needs
+  # extraEnv OTEL_ENABLED and an OTLP endpoint. An invitation whose mailed link is still valid goes once the link is used or has expired.
+  # Of a person who signed in, and of an account with a password or any other sign of use, only the invitation goes: the account, its groups
+  # and the username stay. An account nobody used is deleted with its invitation, as when an administrator withdraws it. An invitation that
+  # is kept because something could not be read or is not settled says why in the condition RetentionBlocked. See the README, "Deleting invitations after a period".
+  retention:
+    after: ""
 
 # The groups service (`identity-lifecycle groups`): the identity provider's own groups, listed and changed
 # live behind one HTTP route. There is no object per group in Kubernetes and no copy of a group. Its own
@@ -980,6 +1019,12 @@ people:
     usernames: []
     groups: []
     none: false
+  # Requesting the deletion of a person's account, and withdrawing the request: two more actions. The request has a right
+  # of its own for the administrators group; withdrawing takes the right to end access and works with this off too, for a
+  # request that is open. A request ends the person's access in the same step. The controller deletes the account later; the
+  # page shows the date it gives. Off by default. See userLifecycle.accountDeletion, and its requestPolicy.
+  accountDeletion:
+    enabled: false
   limits:
     readsPerMinute: 600
     changesPerMinute: 30

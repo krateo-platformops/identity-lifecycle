@@ -279,8 +279,8 @@ subjects:
 ---
 # The controller's rights on invitations. NOT a Role in their namespace: when the namespace is
 # deleted its Roles go first, the controller could then not take its finalizer off, and the
-# namespace would hang for ever. It watches and acts in that one namespace only. No create and no
-# delete: only people do either.
+# namespace would hang for ever. It watches and acts in that one namespace only. No create: only
+# people do. The right to delete one, where a setting needs it, is in the controller's ClusterRole.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:

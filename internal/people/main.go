@@ -17,6 +17,7 @@ import (
 	"github.com/krateo-platformops/provider-runtime/pkg/logging"
 	"github.com/prometheus/client_golang/prometheus"
 	authorizationv1 "k8s.io/api/authorization/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -108,6 +109,11 @@ func readSettings(get func(string) string) (settings, error) {
 		bad = append(bad, "ACCESS_ENDS_WITHIN_SECONDS")
 	}
 	s.service.AccessEndsWithin = within
+	s.service.AccountDeletion = text("ACCOUNT_DELETION", "") == "true"
+	s.service.RetiresUsernames = text("RETIRES_USERNAMES", "") == "true"
+	if s.service.DeletionDelay, err = secondsAboveZero(get(envPrefix + "ACCOUNT_DELETION_DELAY_SECONDS")); err != nil {
+		bad = append(bad, "ACCOUNT_DELETION_DELAY_SECONDS")
+	}
 	s.guard = Config{AdminGroup: text("ADMIN_GROUP", ""), Keep: number("ADMIN_KEEP", 1), ProtectedNone: text("PROTECTED_NONE", "") == "true"}
 	list("PROTECTED_USERNAMES", &s.guard.ProtectedUsernames)
 	list("PROTECTED_GROUPS", &s.guard.ProtectedGroups)
@@ -176,7 +182,10 @@ func run(logger *slog.Logger, build string) (int, error) {
 	if err := apis.AddToScheme(scheme); err != nil {
 		return 1, err
 	}
-	kube, err := client.New(cfg, client.Options{Scheme: scheme}) // not cached: a count made after a write sees it
+	kube, err := client.New(cfg, client.Options{
+		Scheme:          scheme, // not cached: a count made after a write sees it
+		FieldValidation: metav1.FieldValidationStrict,
+	})
 	if err != nil {
 		return 1, fmt.Errorf("the API client: %w", err)
 	}
@@ -242,7 +251,7 @@ func run(logger *slog.Logger, build string) (int, error) {
 		// Its own scope and writer class (action); the controller's emitter is another one.
 		em := auditing.NewActionEmitter(lp, mp)
 		gaps.Set(em)
-		svc.Audit = EmitterAuditor{Em: em, Acks: acks, Flush: lp.ForceFlush, Server: s.provider.BaseURL, Log: logger}
+		svc.Audit = EmitterAuditor{Em: em, Acks: acks, Flush: lp.ForceFlush, Server: s.provider.BaseURL, Realm: s.provider.Realm, Log: logger}
 	} else {
 		logger.Warn("OTEL_ENABLED is off: changes are refused (503) because their audit record cannot be handed over")
 	}

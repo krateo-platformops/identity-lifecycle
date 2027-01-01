@@ -24,6 +24,13 @@ const (
 	CodePersonNotFound    = "person_not_found"
 	CodeProviderDown      = "provider_unavailable"
 	CodeOutcomeUnknown    = "outcome_unknown"
+	// CodeWriteRefused: the API server answered that it does not take the change.
+	CodeWriteRefused = "write_refused"
+	// The deletion of an account.
+	CodeDeletionRequested = "deletion_requested"
+	CodeDeletionRecorded  = "deletion_recorded"
+	CodeAccountLinked     = "account_linked"
+	CodeDisabledElsewhere = "disabled_elsewhere"
 )
 
 var sentences = map[string]string{
@@ -38,6 +45,11 @@ var sentences = map[string]string{
 	CodePersonNotFound:       "there is no such person",
 	CodeProviderDown:         "accounts cannot be read right now; nothing was changed",
 	CodeOutcomeUnknown:       "it is not known whether the change was written; look at the person again",
+	CodeWriteRefused:         "the cluster did not accept the change; nothing was changed",
+	CodeDeletionRequested:    "the deletion of this account is requested: withdraw the request first",
+	CodeDeletionRecorded:     "the deletion of this account is recorded and cannot be taken back",
+	CodeAccountLinked:        "this account is linked to an outside identity provider: it cannot be deleted from here, only its access can be ended",
+	CodeDisabledElsewhere:    "this account was switched off at the identity provider, not from here: it is not deleted from here",
 	"several_objects":        "more than one record is about this person",
 	"record_elsewhere":       "the record of this person is about another directory",
 	"record_other_account":   "the record of this person is about an earlier account with the same name",
@@ -50,6 +62,7 @@ const (
 	unknownProtected = "the protected accounts couldn't be checked; nothing was changed"
 	unknownCount     = "the number of administrators couldn't be checked; nothing was changed"
 	unknownWhose     = "whose account this is couldn't be checked; nothing was changed"
+	unknownLinks     = "whether this account is linked to an outside identity provider couldn't be checked; nothing was changed"
 	unknownRecords   = "the records couldn't be read; nothing was changed"
 	unknownTurn      = "changes cannot be made safely right now; nothing was changed"
 )
@@ -62,6 +75,7 @@ var statuses = map[string]int{
 	CodeProtectionUnknown: http.StatusServiceUnavailable,
 	CodeProviderDown:      http.StatusServiceUnavailable,
 	CodeOutcomeUnknown:    http.StatusServiceUnavailable,
+	CodeWriteRefused:      http.StatusServiceUnavailable,
 	CodePersonNotFound:    http.StatusNotFound,
 }
 
@@ -69,7 +83,8 @@ var statuses = map[string]int{
 type Refusal struct {
 	Code, Sentence string
 	RetryAfter     time.Duration
-	// Cause is for the service's log only: it may name accounts and settings that the answer must not.
+	// Cause is for the service's log only: it may name accounts and settings that the answer must not. An error of the API server in
+	// it has its public text (package record), never the server's own words. The audit record takes only a class from it.
 	Cause error
 }
 
@@ -89,6 +104,17 @@ func (r *Refusal) Status() int {
 
 // returnKeeps is what goes with the offer to bring somebody back; codeReturnKeeps is the fixed key a page translates it by.
 const codeReturnKeeps = "removed_stays_removed"
+
+// requestEnds goes with the offer to request the deletion; codeRequestEnds is its fixed key.
+const codeRequestEnds = "ends_access_and_deletes"
+
+const requestEnds = "The person's access ends now. The account is deleted later, on the date shown here, and the request can be " +
+	"withdrawn until then. A withdrawal does not bring the person back."
+
+// withdrawKeeps goes with the offer to withdraw the request; codeWithdrawKeeps is its fixed key.
+const codeWithdrawKeeps = "access_stays_ended"
+
+const withdrawKeeps = "The request is taken back. The person's access stays ended until an administrator brings them back."
 
 const returnKeeps = "Bringing the person back enables the account. What was removed, or is being removed now, stays removed: " +
 	"give back what they still need."

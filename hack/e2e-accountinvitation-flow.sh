@@ -1819,6 +1819,63 @@ case "$FEN/$FCC" in
   *)               fail "outcome the contract does not allow: enabled=$FEN credential=$FCC (authn answered $(cat "$W/race.st"))";;
 esac
 
+retention_rows
+}
+
+# The period of the invitations (accountInvitation.retention.after). The shortest one is a day and it counts from the creation, which nobody can
+# write, so no invitation gets past it here: what the controller does then (the unit tests have it) is done by the script with the controller's identity,
+# and what the controller makes of such a deletion is looked at.
+ret_due() { ij "$1" 'if .status.retention.dueAt then (.status.retention.dueAt | fromdateiso8601) - (.metadata.creationTimestamp | fromdateiso8601) else "none" end'; }
+ret_link() { ij "$1" 'if .status.retention.linkValidUntil then (.status.retention.linkValidUntil | fromdateiso8601) - (.status.mailSentAt | fromdateiso8601) else "none" end'; }
+ret_may() { kubectl auth can-i delete accountinvitations.identity.krateo.io -n "$NS" --as "$SAC" 2>/dev/null || true; }
+ret_account() { echo "$(acct_hash "$1") $(kcgroups "$1") $(memberships "$2")"; }   # ret_account <user id> <username>
+# ret_delete <name>: what a deletion of the retention writes and asks for: the start in the status, then the deletion. It does not say what goes with the
+# invitation (status.retention.deletes), so the withdrawal has to find out from the real account whether it is in use.
+ret_delete() {
+  kubectl -n "$NS" get accountinvitation "$1" -o json | jq 'del(.metadata.managedFields) | .status.retention.startedAt = (now | floor | todateiso8601)' \
+    | kubectl -n "$NS" --as "$SAC" replace --subresource=status -f - >/dev/null 2>"$W/log" \
+    && kubectl -n "$NS" --as "$SAC" delete accountinvitation "$1" --wait=false >/dev/null 2>"$W/log"
+}
+retention_rows() {
+# =====================================================================================================================
+step "8c. the period of the invitations: the date, the link, and what the controller's own deletion leaves: a used account stays, an unused one goes"
+RU=e2e-ret-used RN=e2e-ret-unused RP=e2e-ret-password RC=e2e-ret-usedx   # RC: a person with nearly the same name
+for p in "$RU" "$RN" "$RP" "$RC"; do
+  invite "$p" "$p@e2e.example.com" "[\"$ALLOWED\"]" >/dev/null && pass "the invitation for $p is admitted" || fail "the invitation for $p is refused"
+done
+for p in "$RU" "$RN" "$RP" "$RC"; do await 150 "$p reaches MailSent" MailSent phase "$p"; await 60 "the mail to $p arrives" 1 mails "$p@e2e.example.com"; done
+RUID=$(kcuid "$RU") RNID=$(kcuid "$RN") RPID=$(kcuid "$RP")
+RUPW=$(pw_for "$RU"); set_password_from_mail "$RU@e2e.example.com" "$RUPW" && pass "$RU set the password" || fail "$RU's action pages"
+set_password_from_mail "$RP@e2e.example.com" "$(pw_for "$RP")" && pass "$RP set a password and has not signed in" || fail "$RP's action pages"
+signin "$RU" "$RUPW"; expect "$SIGNIN" ok "$RU signs in"; await 150 "$RU reaches SignedIn" SignedIn phase "$RU"
+expect "$(ret_due "$RU")/$(ret_due "$RN")/$(ret_may)" none/none/no "with the period off no invitation has a date, and the controller may not delete one"
+helm upgrade il "$W/identity-lifecycle" -n krateo-system -f "$W/il-values.yaml" --set accountInvitation.retention.after=720h > "$W/log" 2>&1 \
+  && pass "the period is set to 30 days" || die "helm upgrade: $(tail -5 "$W/log")"
+ctrl_ready; expect "$(ret_may)" yes "the controller may delete invitations now"
+for p in "$RU" "$RN" "$RP" "$RC"; do await 120 "$p: the date is 30 days after its creation" 2592000 ret_due "$p"; done
+expect "$(ret_link "$RU")/$(ret_link "$RN")" none/259200 "the link of $RN is valid for 72 hours from its mail, and $RU has none any more"
+LINK_BEFORE=$(ij "$RC" .status.retention.linkValidUntil); ask_again accountinvitation "$RC" v1
+await 300 "another mail goes to $RC" 2 mails "$RC@e2e.example.com"; await 60 "$RC is mailed again" MailSent/v1 ij "$RC" '"\(.status.phase)/\(.status.lastResend)"'
+restart_ctrl && pass "the controller restarted (it looks at once)" || fail "the controller did not come back"
+await 120 "$RC: the new link is valid for 72 hours from the new mail" 259200 ret_link "$RC"
+[ "$(ij "$RC" .status.retention.linkValidUntil)" != "$LINK_BEFORE" ] && pass "$RC: that is another time than before" || fail "$RC: the time of the link did not change"
+expect "$(ret_due "$RC")" 2592000 "$RC: the date did not move"
+RCID=$(kcuid "$RC"); await 90 "$RC is in its group again" "$ALLOWED" kcgroups "$RCID"
+RU_BEFORE=$(ret_account "$RUID" "$RU") RP_BEFORE=$(ret_account "$RPID" "$RP") RC_BEFORE=$(ret_account "$RCID" "$RC")
+for p in "$RU" "$RN" "$RP"; do ret_delete "$p" && pass "$p: the controller's identity deletes the invitation" || fail "$p: $(redact < "$W/log" | head -c 300)"; done
+for p in "$RU" "$RN" "$RP"; do await 240 "$p: the invitation is gone" gone inv_state "$p"; done
+expect "$(ret_account "$RUID" "$RU")" "$RU_BEFORE" "$RU: the account, its group and its membership are as they were"
+signin "$RU" "$RUPW"; expect "$SIGNIN" ok "$RU can still sign in"
+wd_account "$RNID" "$RN" "$RN"
+expect "$(ret_account "$RPID" "$RP")" "$RP_BEFORE" "$RP, whose account has a password: the account, its group and its membership are as they were"
+expect "$(inv_state "$RC")" present "$RC: the invitation is there"
+expect "$(ret_account "$RCID" "$RC")" "$RC_BEFORE" "$RC: the account, its group and its membership are as they were"
+invite "$RU" "$RU-2@e2e.example.com" "[\"$ALLOWED\"]" >/dev/null && pass "the used invitation is created again" || fail "creating $RU again is refused"
+await 150 "it fails: the username is taken" Failed/UsernameTaken pr "$RU"; expect "$(mails "$RU-2@e2e.example.com")/$(kcusers "$RU")" 0/1 "no mail, and still the one account"
+helm upgrade il "$W/identity-lifecycle" -n krateo-system -f "$W/il-values.yaml" > "$W/log" 2>&1 && pass "the period is off again" || die "restore: $(tail -5 "$W/log")"
+ctrl_ready; await 120 "$RC shows no date any more" none ret_due "$RC"
+for p in "$RU" "$RC"; do withdraw "$p"; done
+for p in "$RU" "$RC"; do await 200 "$p is withdrawn" gone inv_state "$p"; done
 }
 
 # gp_dropped <user id>: yes when the proxy recorded Keycloak's complete answer to the mail request of this account as dropped; no when not; ERR when unreadable
@@ -3297,8 +3354,9 @@ VEOF
   else
     skip "versions equal to the workflow's" "no workflow file in this tree"
   fi
-  # the controller's own identity may only get, list, watch and update invitations: every use of it in this script is an update (replace)
-  expect "$(grep -E -- '--as "[$]SAC"' "$ROOT/hack/e2e-accountinvitation-flow.sh" | grep -Evc ' replace (--subresource=status )?-f -')" 0 "every use of the controller's identity is a replace (an update), never a patch, label or delete"
+  # the controller's own identity may only get, list, watch and update invitations, and delete them while a period is set: every use of it in this script is an
+  # update (replace) or a question (can-i), but for the one deletion of the retention rows
+  expect "$(grep -E -- '--as "[$]SAC"' "$ROOT/hack/e2e-accountinvitation-flow.sh" | grep -Ev ' replace (--subresource=status )?-f -| auth can-i ' | sed -E 's/.* (delete accountinvitation) .*/\1/')" "delete accountinvitation" "every use of the controller's identity is a replace (an update) or a question, but for one deletion; never a patch or label"
   expect "$(grep -E -- '--as "[$]SAC"' "$ROOT/hack/e2e-accountinvitation-flow.sh" | grep -c ' replace -f -')" 1 "control: that search finds the one place the controller's identity is used"
   echo '{"metadata":{"name":"x","resourceVersion":"7","managedFields":[{}],"labels":{"a":"b"}},"spec":{}}' > "$d/inv.json"
   ( NS=x

@@ -136,6 +136,9 @@ func view(state string, c *Change) View {
 const (
 	ActionDeactivate = "deactivate"
 	ActionReactivate = "reactivate"
+	// ActionRequestDeletion ends access and asks for the deletion of the account; ActionWithdrawDeletion takes the second back.
+	ActionRequestDeletion  = "request-deletion"
+	ActionWithdrawDeletion = "withdraw-deletion"
 )
 
 // StateOf says what state a person is in: m is what the records say of them (Of), recordsRead whether the records could be
@@ -271,6 +274,10 @@ func ending(r Record, account Account, now time.Time) View {
 				since = cd.LastTransitionTime.Time
 			}
 		}
+	}
+	// A request for the deletion, or its withdrawal, is a new generation of a state that may be old: the controller needs its time for it.
+	if r.DeletionWrittenAt.After(since) {
+		since = r.DeletionWrittenAt
 	}
 	overdue := since.IsZero() || now.Sub(since) > workingTooLong
 	mine := func(cd commonv1.Condition) bool {

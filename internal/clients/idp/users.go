@@ -332,3 +332,34 @@ func (k *Keycloak) FederatedProviders(ctx context.Context, id string) ([]string,
 	}
 	return out, nil
 }
+
+// Credentials are the types of the credentials the account with this id has (password, otp, webauthn, ...): somebody set each of them. An
+// account that is not there has none; a read that fails, or an answer without a list, is an error, never "none".
+//
+//	GET /admin/realms/{realm}/users/{id}/credentials
+func (k *Keycloak) Credentials(ctx context.Context, id string) ([]string, error) {
+	if id == "" {
+		return nil, errors.New("keycloak: read credentials: no id")
+	}
+	tok, err := k.token(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var creds []struct {
+		Type string `json:"type"`
+	}
+	if err := k.getJSON(ctx, tok, fmt.Sprintf("%s/admin/realms/%s/users/%s/credentials", k.baseURL(), url.PathEscape(k.opts.Realm), url.PathEscape(id)), &creds); err != nil {
+		if errors.Is(err, errNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if creds == nil {
+		return nil, errors.New("keycloak: read credentials: the answer holds no list")
+	}
+	out := make([]string, 0, len(creds))
+	for _, c := range creds {
+		out = append(out, c.Type)
+	}
+	return out, nil
+}

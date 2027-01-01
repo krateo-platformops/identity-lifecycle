@@ -395,7 +395,7 @@ func (e *external) confirmedNames(ctx context.Context, cr *userlifecyclev1alpha1
 		if out.holders == nil {
 			out.holders = map[string]holder{}
 		}
-		out.holders[name] = holderOf(v)
+		out.holders[name] = heldFor(cr, name, v)
 		if short := usernames.Normalize(name); v.Reason == authn.ReasonNameHeldLegacy && short != name && short != "" {
 			// A username that authn shortens is found when exact names are on: "held" then says that the shortened form is held, and
 			// nothing about the name as it is spelled. If the shortened form is this person's, the spelled name is not a name of this
@@ -413,7 +413,7 @@ func (e *external) confirmedNames(ctx context.Context, cr *userlifecyclev1alpha1
 				continue
 			}
 		}
-		switch who := holderOf(v); {
+		switch who := heldFor(cr, name, v); {
 		case who == holderPerson:
 			out.search, out.platform = append(out.search, name), append(out.platform, name)
 			said = append(said, fmt.Sprintf("%q is this person's", name))
@@ -424,6 +424,8 @@ func (e *external) confirmedNames(ctx context.Context, cr *userlifecyclev1alpha1
 		case who == holderUnclear:
 			return personNames{unanswered: v.Reason == authn.ReasonUnknown, reason: userlifecyclev1alpha1.ReasonIdentityNotChecked,
 				message: fmt.Sprintf("authn does not know whose the username %q is (%s)%s", name, v.Reason, notDone)}
+		case who == holderRetired:
+			said = append(said, fmt.Sprintf("%q is retired: nobody can sign in with it, so there is nothing to end under it", name))
 		case who != holderNobody:
 			said = append(said, fmt.Sprintf("%q is not this person's (%s)", name, v.Reason))
 		case name == username:
@@ -553,9 +555,19 @@ const (
 	holderPerson  = authn.HolderPerson
 	holderAnother = authn.HolderAnother
 	holderUnclear = authn.HolderUnclear
+	holderRetired = authn.HolderRetired
 )
 
 func holderOf(v authn.Verdict) holder { return authn.HolderOf(v) }
+
+// heldFor is holderOf, with one addition: a username that is blocked for this account, and that nobody signed in with, is nobody's.
+func heldFor(cr *userlifecyclev1alpha1.UserLifecycle, name string, v authn.Verdict) holder {
+	who := holderOf(v)
+	if who == holderAnother && blockedHere(cr, name) {
+		return holderNobody
+	}
+	return who
+}
 
 // olderOf is the earlier of two times, a zero one not counting.
 func olderOf(a, b time.Time) time.Time {

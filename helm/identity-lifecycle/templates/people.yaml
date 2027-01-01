@@ -74,6 +74,9 @@
 {{- end }}
 {{- end }}
 {{- end }}
+{{- if and .accountDeletion.enabled (not (($.Values.userLifecycle | default dict).accountDeletion | default dict).afterRequested) }}
+{{- fail "people.accountDeletion.enabled needs userLifecycle.accountDeletion.afterRequested: without it the controller deletes no account on request, and the page would promise it" }}
+{{- end }}
 {{- $on := false }}
 {{- $ep := false }}
 {{- range $.Values.extraEnv }}
@@ -180,6 +183,11 @@ rules:
   - apiGroups: ["identity.krateo.io"]
     resources: ["people/deactivate", "people/reactivate"]
     verbs: ["create"]
+  {{- if .accountDeletion.enabled }}
+  - apiGroups: ["identity.krateo.io"]
+    resources: ["people/request-deletion"]
+    verbs: ["create"]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -316,6 +324,18 @@ spec:
             {{- if hasKey $ul "sessionEndMarginSeconds" }}{{ $margin = int $ul.sessionEndMarginSeconds }}{{ end }}
             - name: IDENTITY_LIFECYCLE_PEOPLE_ACCESS_ENDS_WITHIN_SECONDS
               value: {{ add (int $ul.sessionLifetimeSeconds) $margin | quote }}
+            {{- end }}
+            {{- if .accountDeletion.enabled }}
+            - name: IDENTITY_LIFECYCLE_PEOPLE_ACCOUNT_DELETION
+              value: "true"
+            {{- with include "identity-lifecycle.deletionDelaySeconds" $ }}
+            - name: IDENTITY_LIFECYCLE_PEOPLE_ACCOUNT_DELETION_DELAY_SECONDS
+              value: {{ . | quote }}
+            {{- end }}
+            {{- if include "identity-lifecycle.retiresUsernames" $ }}
+            - name: IDENTITY_LIFECYCLE_PEOPLE_RETIRES_USERNAMES
+              value: "true"
+            {{- end }}
             {{- end }}
             - name: IDENTITY_LIFECYCLE_PEOPLE_ADMIN_KEEP
               value: {{ .administrators.keep | quote }}
@@ -573,6 +593,7 @@ spec:
   principal: controller
   usernameCheck:
     allowed: true
+  {{- include "identity-lifecycle.platformUsernameRights" $ }}
 {{- end }}
 {{- end }}
 {{- end }}

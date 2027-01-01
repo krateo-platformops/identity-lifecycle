@@ -77,6 +77,12 @@ spec:
                   AccountDeletionPaused stops the deletion of the account for this person (userLifecycle.accountDeletion.afterAccessEnded): the date
                   stays in the status, nothing is deleted while it is true, and it can be set at any time before the deletion is recorded.
                 type: boolean
+              accountDeletionRequested:
+                description: |-
+                  AccountDeletionRequested asks for the deletion of this person's account once access has ended, whether or not a general period is
+                  set (userLifecycle.accountDeletion.afterAccessEnded). It can be true only while state is Deactivated, and can be taken back until the
+                  deletion is recorded. An account that is not deleted for another reason stays, with the reason in status.accountDeletion.
+                type: boolean
               identityProvider:
                 description: |-
                   IdentityProvider: optional hook points to disable the user account
@@ -189,6 +195,11 @@ spec:
             - state
             - username
             type: object
+            x-kubernetes-validations:
+            - message: withdraw the deletion first; accountDeletionRequested can be
+                true only while state is Deactivated
+              rule: self.state == 'Deactivated' || !has(self.accountDeletionRequested)
+                || !self.accountDeletionRequested
           status:
             description: A UserLifecycleStatus represents the observed lifecycle state
               of a user.
@@ -208,14 +219,23 @@ spec:
                 description: AccountDeletion is where the deletion of the account
                   stands, with its date. Only with userLifecycle.accountDeletion.afterAccessEnded.
                 properties:
+                  countsFrom:
+                    description: |-
+                      CountsFrom says which of the two dates DueAt is: AccessEnded, the general period after access ended, or Requested, the period after
+                      spec.accountDeletionRequested. Only with userLifecycle.accountDeletion.afterRequested.
+                    enum:
+                    - AccessEnded
+                    - Requested
+                    type: string
                   deletedAt:
                     description: DeletedAt is when the identity provider answered
                       that the account is gone.
                     format: date-time
                     type: string
                   dueAt:
-                    description: 'DueAt is when the account is deleted: the later
-                      of the end of access plus the period and ShownAt plus 24 hours.'
+                    description: |-
+                      DueAt is when the account is deleted: the later of the end of access plus the period and ShownAt plus 24 hours. With a request the
+                      earlier of its date and that of the period counts.
                     format: date-time
                     type: string
                   intentRecordedAt:
@@ -233,6 +253,12 @@ spec:
                   requestId:
                     description: RequestID joins the intent record and the result
                       record of the deletion.
+                    type: string
+                  requestedAt:
+                    description: |-
+                      RequestedAt is when spec.accountDeletionRequested was first seen on this person after access had ended: the time
+                      userLifecycle.accountDeletion.afterRequested counts from.
+                    format: date-time
                     type: string
                   shownAt:
                     description: |-
@@ -596,6 +622,98 @@ spec:
                   are not counted in remainingGrants; each is reported once by a Warning
                   event. Zero when there are none.
                 type: integer
+              usernameBlock:
+                description: 'UsernameBlock: the usernames of the person that are
+                  blocked at authn. Only with userLifecycle.platformUsername.block.'
+                properties:
+                  accountID:
+                    description: 'AccountID and Issuer: the identity the usernames
+                      belong to; authn refuses the call for a username of another
+                      one.'
+                    maxLength: 255
+                    type: string
+                  completedAt:
+                    description: 'CompletedAt: when every username the person has
+                      was last known and blocked. Missing while one is not.'
+                    format: date-time
+                    type: string
+                  issuer:
+                    maxLength: 2048
+                    type: string
+                  message:
+                    maxLength: 4096
+                    type: string
+                  names:
+                    description: 'Names: the usernames, at most 64.'
+                    items:
+                      description: BlockedUsername is one username of the person at
+                        authn.
+                      properties:
+                        blockedBefore:
+                          description: 'BlockedBefore: authn had the username blocked
+                            already, or did not say: the block is not lifted when
+                            the person is Active again.'
+                          type: boolean
+                        state:
+                          description: 'State: Blocking, Blocked, Unblocking or Retired.'
+                          enum:
+                          - Blocking
+                          - Blocked
+                          - Unblocking
+                          - Retired
+                          type: string
+                        username:
+                          maxLength: 253
+                          minLength: 1
+                          type: string
+                      required:
+                      - state
+                      - username
+                      type: object
+                    maxItems: 64
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - username
+                    x-kubernetes-list-type: map
+                  reason:
+                    description: Reason and Message say what is missing.
+                    maxLength: 128
+                    type: string
+                required:
+                - accountID
+                - issuer
+                type: object
+              usernameRetirement:
+                description: |-
+                  UsernameRetirement is where the retirement of the usernames stands. Only with userLifecycle.platformUsername.retire, and only after
+                  the account was deleted.
+                properties:
+                  message:
+                    maxLength: 4096
+                    type: string
+                  notBefore:
+                    description: 'NotBefore: with Waiting, when authn is asked again.'
+                    format: date-time
+                    type: string
+                  reason:
+                    description: Reason and Message say what it waits for.
+                    maxLength: 128
+                    type: string
+                  retiredAt:
+                    description: 'RetiredAt: when authn had retired every username
+                      of the person.'
+                    format: date-time
+                    type: string
+                  state:
+                    description: 'State: Waiting, Blocked or Retired.'
+                    enum:
+                    - Waiting
+                    - Blocked
+                    - Retired
+                    type: string
+                required:
+                - state
+                type: object
             type: object
         required:
         - spec

@@ -242,7 +242,7 @@ func (r *Reconciler) replace(ctx context.Context, inv *v1alpha1.AccountInvitatio
 		return r.notReplaced(ctx, inv, "", provisioningv1alpha1.CauseNameUnavailable, provisioning.NameUnavailableMessage(provisioning.NameReserved, "then "+provisioning.AskAgain))
 	}
 	if inv.Status.Replacement.DisabledAt == nil || a.Enabled {
-		if err := r.closeAccount(ctx, inv, own.Username); err != nil {
+		if err := r.closeAccount(ctx, inv, own.Username, own.ID); err != nil {
 			return reconcile.Result{}, fmt.Errorf("the account could not be disabled: %w", err)
 		}
 		at := metav1.NewTime(r.now())

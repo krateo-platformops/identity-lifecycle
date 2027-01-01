@@ -420,7 +420,7 @@ func (e *external) replace(ctx context.Context, cr *accessrequestv1alpha1.Access
 		return e.notReplaced(ctx, cr, "", provisioningv1alpha1.CauseNameUnavailable, provisioning.NameUnavailableMessage(provisioning.NameReserved, "then "+provisioning.AskAgain))
 	}
 	if cr.Status.Replacement.DisabledAt == nil || a.Enabled {
-		if err := e.steps().CloseAccount(ctx, r, acc, cr.Spec.Username); err != nil {
+		if err := e.steps().CloseAccount(ctx, r, acc, cr.Spec.Username, id); err != nil {
 			return fmt.Errorf("the account could not be disabled: %w", err)
 		}
 		at := metav1.NewTime(e.now())

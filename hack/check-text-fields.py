@@ -43,14 +43,18 @@ FULL = {
         "accessMark": {"enabled": True, "namespaceSelector": {"example.com/person": "true"}, "ownerAnnotation": "example.com/owner",
                        "administrators": {"users": ["admin"], "groups": ["system:masters"]}},
         "admissionPolicy": {"enabled": True}, "providerGroups": {"enabled": True, "keep": ["/staff"], "removedKept": "721h"},
-        "search": "everywhere", "sessionLifetimeSeconds": 3600, "accountDeletion": {"afterAccessEnded": "48h"}},
+        "search": "everywhere", "sessionLifetimeSeconds": 3600, "accountDeletion": {"afterAccessEnded": "48h", "afterRequested": "25h",
+                            "requestPolicy": {"enabled": True, "users": ["admin"], "groups": ["/admins"]}},
+        "membershipOwnerLabel": "example.com/owner-id",
+        "platformUsername": {"block": True, "retire": True, "crdVerified": True, "namespaceAccountAnnotation": "example.com/account-id"}},
     "groupMemberships": {
         "kog": {"configurationRef": {"name": "kog", "namespace": "kog"}},
         "writers": {"mode": "refuse", "protected": ["/admins"], "allowed": [
             {"name": "w", "users": ["u"], "userPrefixes": ["system:serviceaccount:a:b"], "userGroups": ["g"], "memberships": ["/m"], "membershipPrefixes": ["/p/"]}]}},
     "agentRegistrationCleanup": {"enabled": True, "keycloak": {"url": "https://kc.example.com", "realm": "r", "clientId": "c", "clientSecretRef": SECRET}},
     "agentClientRequests": {"enabled": True, "kog": {"realm": "r", "crdVerified": True, "configurationRef": {"name": "kog", "namespace": "kog"}}},
-    "accountInvitation": {"enabled": True, "allowedGroups": ["/tenants"], "protectedGroups": ["/admins"]},
+    "accountInvitation": {"enabled": True, "allowedGroups": ["/tenants"], "protectedGroups": ["/admins"],
+                          "retention": {"after": "720h"}},
     "accessRequest": {
         "enabled": True, "group": "/tenants",
         "keycloak": {"url": "https://kc.example.com", "realm": "r", "issuer": "https://kc.example.com/realms/r", "clientId": "c", "clientSecretRef": SECRET},
@@ -80,7 +84,7 @@ FULL = {
         "lifecycle": {"identityProvider": {"baseURL": "https://people.example.com", "realm": "r", "clientID": "c", "clientSecretRef": {"namespace": "two", "name": "people", "key": "k"}},
                       "identityResources": [{"group": "example.com", "version": "v1", "resource": "things"}]},
         "authn": {"url": "https://authn.example.com", "usernameLookupCRDVerified": True, "caBundle": {"configMap": "ca"}},
-        "administrators": {"group": "/people"}, "protected": {"usernames": ["emergency"], "groups": ["/emergency"]},
+        "administrators": {"group": "/people"}, "protected": {"usernames": ["emergency"], "groups": ["/emergency"]}, "accountDeletion": {"enabled": True},
         "networkPolicy": {"extraFrom": PEERS, "snowplow": {"enabled": True, "namespace": "s", "podLabels": {"a": "b"}}}},
     "eventsReader": {"enabled": True, "realms": [{"realm": "r", "url": "https://kc.example.com", "clientId": "c", "clientSecretRef": SECRET}]},
 }

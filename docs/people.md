@@ -15,6 +15,7 @@ account, a service account, or the last administrator who can sign in. What cann
 | GET `?search=&state=deactivated&limit=&after=` | `items`, `next`, `complete`, `missing`, `can`, `blocked` |
 | GET `/{id}` | one person, with `change`, `lifecycle`, `actions`, `pollAfterSeconds` |
 | POST `/{id}/deactivate`, `/{id}/reactivate` | body `{"username", "uid", "generation"}`; 202, or 200 when already so |
+| POST `/{id}/request-deletion`, `/{id}/withdraw-deletion` | the same; the first only with `people.accountDeletion.enabled`, see [below](#deleting-an-account) |
 
 Each of `items` has `id`, `username`, `platformUsername`, `displayName`, `state`, `stateText` and `kind` (`person`, `protected` or
 `service_account`), and, while there is something under way or to be done, `needsPerson`, `code` and, when it is known,
@@ -71,6 +72,73 @@ sign in, and can change nothing here.
 `change`: `action`, `running`, `needsPerson`, `askedAt`, `rightsGoneEarliest` (only while ahead), `rightsGoneAt` (only
 once true), `endsAtLatest`, `code`, `text`, `left`, `leftTotal`.
 
+### Deleting an account
+
+Off by default (`people.accountDeletion.enabled`). Two more actions: the request has a right of its own (`create` on
+`people/request-deletion`), a withdrawal takes the right to end access (`people/deactivate`). Both have the same guards as ending access: the fresh second factor, never oneself, a
+protected account or the last administrator, and an audit record before and after.
+
+- **`request-deletion`** sets `spec.state: Deactivated` and `spec.accountDeletionRequested: true` of the person's
+  `UserLifecycle`, in one write: access ends and the deletion is requested, or neither. The controller deletes the
+  account later, once access has ended. It gives the date; this service never computes one.
+- **`withdraw-deletion`** takes the request back. A general period goes on as if nobody had asked: its date is shown again once the controller has worked on the change. The person stays without access; bringing them back is the separate
+  action. Once the deletion is recorded in the audit trail it is refused (`deletion_recorded`). It works with the switch off
+  too: switching the deletion off stops new requests, and an open one can still be withdrawn.
+- **`reactivate`** is refused while a deletion is requested (`deletion_requested`): withdraw first. Once a
+  deletion is recorded it is refused with `deletion_recorded`, also when nobody requested it and the general period has run out. Both
+  hold with the switch off too.
+
+`accountDeletion` is in each of `items` and in every answer about one person. It is absent when nothing is requested and
+nothing is scheduled.
+
+| field | |
+|---|---|
+| `requested` | `true`: somebody asked for it. `false`: the installation's general period (`userLifecycle.accountDeletion.afterAccessEnded`) |
+| `state` | `requested` (no date yet), `waiting`, `held`, `deleting`, `deleted` |
+| `dueAt` | the date the controller shows; absent when it is not known. With `held`, the account stays although the date passes |
+| `code` | with `held`: why. With `deleted` only `AccountExistsAgain`, see below |
+| `text` | a sentence for `state` and `code` |
+
+`code` is the controller's reason (`status.accountDeletion.reason`) or `Paused`: `LinkedToIdentityProvider`, `DeclaredUser`,
+`AccountNotDisabledByThisLifecycle`, `AccountEnabled`, `NamesNotSettled`, `InvitationWouldCreateAccount`,
+`AccessRequestWouldCreateAccount`, `AccessRequestEnding`, `AccessNotEnded`, `AuditRecordNotConfirmed`, `DeleteFailed`, `AuditPlaneOff`,
+`NoIdentityProvider`, `DeclaredUsersUnreadable`, `ObjectsUnreadable`, `LinksUnreadable`. Show `text` for one you do not know.
+
+`AccountExistsAgain` with `deleted` says that an account with the id of the deleted one is there again, and that an administrator has
+to decide about it. The controller looks for it only with `userLifecycle.platformUsername.retire`; the other reasons in
+`status.usernameRetirement` are not about the account, and the page does not show them.
+
+An account that the controller would never delete is refused before anything is written, so the person's access does not
+end either: one that is linked to an outside identity provider or held by a user store (`account_linked`), and one that
+was switched off at the identity provider and not from here (`disabled_elsewhere`). What can change by itself, such as a
+pause or an open invitation, does not refuse the request; the answer shows it as `held`.
+
+`can.requestDeletion` and `can.withdrawDeletion` of the list are always there while the switch is on, `true` or `false`; absent means that
+this service does not offer the deletion. With the switch off both are there while somebody's record has a request, and the first is `false`.
+In the same way `actions` of one person, read with the switch on, always has at least one of the two, allowed or with a `reason`; with it
+off, `withdraw-deletion` is there for a person with an open request. The allowed `request-deletion` has the `messageCode` `ends_access_and_deletes`, the
+allowed `withdraw-deletion` `access_stays_ended`.
+
+The allowed `request-deletion` also says beforehand, when it is known:
+
+| field | |
+|---|---|
+| `delaySeconds` | the shortest time between the request and the deletion, from the controller's setting. It can take longer. When the general period ends sooner, its date counts |
+| `retiresUsername` | `true`: the username is retired afterwards, and nobody can use it again. Only in `GET /{id}`, and only when the controller's setting is on and `platformUsernameHolder` is `person`. Otherwise absent |
+
+Once the account is deleted the person is no longer in the list. While the record is still there, `?state=deactivated` and `GET /{id}`
+show them with `accountDeletion.state` `deleted`, and a change is refused with `account_gone`. Afterwards `GET /{id}` and both actions
+answer 404 `person_not_found`; nothing is written or recorded.
+
+With `userLifecycle.accountDeletion.requestPolicy.enabled` the API server admits a change of
+`spec.accountDeletionRequested` only from this service and from the users and groups named there (Kubernetes 1.30 or
+later). Creating an object with the field set counts as a change, and so does another username, address or realm while it is
+set. With `people.accountDeletion.enabled` off this service may take a request back and make none. Every other change goes through. The policy does not limit who may delete a `UserLifecycle`, which ends the request as well.
+
+The audit actions are `user.deletion_request` and `user.deletion_withdraw`. A request that also ends the person's access
+is this one record, not a `user.deactivate` beside it; the controller's records of the change have its uid and generation as
+their cause.
+
 ### A record without an account
 
 A `UserLifecycle` that asked for the end of access when the identity provider had no account of its username is about
@@ -104,12 +172,16 @@ the reason `OutcomeUnknown`, and its code is at the start of the `Status`'s own 
 | 401 | `not_signed_in` |
 | 403 | `origin_not_allowed`, `human_required`, `step_up_required`, `group_names_not_full`, `not_administrator`, `own_access`, `account_protected`, `subject_not_a_person` |
 | 404 | `person_not_found` |
-| 409 | `last_administrator`, `several_objects`, `record_incomplete`, `changed_meanwhile`, `nothing_to_bring_back`, `account_gone`, `record_elsewhere`, `record_other_account`, `record_without_account` |
+| 409 | `last_administrator`, `several_objects`, `record_incomplete`, `changed_meanwhile`, `nothing_to_bring_back`, `account_gone`, `record_elsewhere`, `record_other_account`, `record_without_account`, `deletion_requested`, `deletion_recorded`, `account_linked`, `disabled_elsewhere` |
 | 429 | `too_many_requests` |
-| 503 | `protection_unknown`, `provider_unavailable`, `outcome_unknown` (reason `OutcomeUnknown`) |
+| 503 | `protection_unknown`, `provider_unavailable`, `outcome_unknown` (reason `OutcomeUnknown`), `write_refused` |
 
 `Retry-After` is sent with 429, and with `protection_unknown` and `provider_unavailable` when a time is known. It is never
 sent with `outcome_unknown`: the change may have been made. Read the person again before trying.
+
+`write_refused`: the API server answered that it does not take the change, for example because of an admission policy or
+because the CRD does not have a field yet. Nothing was written. The service's log says why, without
+names and values: the code and the reason, the field paths, the name of the policy, or the field the CRD does not have.
 
 The two ways a check can fail:
 
@@ -135,6 +207,9 @@ of an outside directory that is not imported has an id that contains a name (`f:
 account works like any other; its records leave the id out and nothing is put in its place. The audit library's check
 then reports `krateo.audit.affected_user.uid` as `missing`, or as `incomplete` on a refusal with `state_conflict` or
 `protection_unknown`.
+
+The records of a change also name the realm of the account (`krateo.audit.identity_provider.realm`), as it is configured. A refusal before the
+person was looked up and a refused read have none.
 
 ## For operators
 

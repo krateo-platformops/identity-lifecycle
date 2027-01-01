@@ -9,10 +9,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/krateo-platformops/plumbing/kubeutil/errortext"
 	"github.com/krateo-platformops/plumbing/usernames"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -33,7 +35,15 @@ var (
 	ErrChanged = errors.New("record: the record changed")
 	// ErrSeveral: the name of a new object is taken by a record of another username.
 	ErrSeveral = errors.New("record: more than one record for this person")
+	// ErrRefused: the API server answered that it does not take the write. Nothing was written.
+	ErrRefused = errors.New("record: the API server refused the write")
+	// ErrDeletionRequested: the person was not made Active, because a request for the deletion of their account is open.
+	ErrDeletionRequested = errors.New("record: the deletion of the account is requested")
 )
+
+// deletionOwner is the field owner of a write that does not change the state: the time the API server notes for whoever
+// wrote the state must not move with it (stateWrittenAt).
+const deletionOwner = "identity-lifecycle-people-deletion"
 
 // writeTries is how often SetState reads again after a conflict.
 const writeTries = 5
@@ -51,7 +61,12 @@ type Record struct {
 	// about nobody: an account that has the name now is not the one it was made for, and the controller leaves it alone.
 	NoAccount bool
 	// Deleting: the object has a deletionTimestamp. It still says what was asked for, and it is not changed any more.
-	Deleting    bool
+	Deleting bool
+	// DeletionRequested and DeletionPaused are what the spec says about the deletion of the account.
+	DeletionRequested, DeletionPaused bool
+	// DeletionWrittenAt: when a request or a withdrawal that left the state was last written; zero when there was none.
+	DeletionWrittenAt time.Time
+
 	DeletedAt   time.Time
 	Status      userlifecyclev1alpha1.UserLifecycleStatus
 	RequestedBy string
@@ -61,16 +76,29 @@ type Record struct {
 	ChangedAt time.Time
 }
 
+// DeletionRecorded: the deletion of the account is announced in the audit trail, or done. It cannot be taken back any more.
+func (r Record) DeletionRecorded() bool {
+	d := r.Status.AccountDeletion
+	return d != nil && (d.IntentRecordedAt != nil || d.State == userlifecyclev1alpha1.AccountDeletionDeleting ||
+		d.State == userlifecyclev1alpha1.AccountDeletionDeleted)
+}
+
 // A Store reads and writes records. Reads are not cached: a count made after a write sees it.
 type Store interface {
 	List(ctx context.Context) ([]Record, error)
 	Create(ctx context.Context, username, requestedBy string) (Record, error)
 	SetState(ctx context.Context, r Record, state, requestedBy string) (Record, error)
+	// RequestDeletion asks for the end of access and the deletion of the account in one write: both are asked for, or
+	// neither. Without a record (r is nil) it makes one.
+	RequestDeletion(ctx context.Context, username string, r *Record, requestedBy string) (Record, error)
+	// WithdrawDeletion takes the request back and leaves the state. ErrChanged once the deletion is recorded.
+	WithdrawDeletion(ctx context.Context, r Record, requestedBy string) (Record, error)
 }
 
 // Kube is the Store on the cluster.
 type Kube struct {
-	// Client must read from the API server, not from a cache.
+	// Client must read from the API server, not from a cache, and have the API server refuse a field it does not know: it
+	// would drop it silently, and a person would be told of a request that is not there.
 	Client client.Client
 	// IdentityProvider and IdentityResources go into every object the service creates; no request can carry them.
 	IdentityProvider  *userlifecyclev1alpha1.IdentityProviderHook
@@ -109,8 +137,20 @@ func (k Kube) fromObject(o *userlifecyclev1alpha1.UserLifecycle) Record {
 		Name:      o.Name, UID: string(o.UID), ResourceVersion: o.ResourceVersion, Generation: o.Generation,
 		Username: o.Spec.Username, State: o.Spec.State, HasProvider: o.Spec.IdentityProvider != nil,
 		Elsewhere: k.elsewhere(o.Spec.IdentityProvider), NoAccount: none || o.NotedNoAccount(), Deleting: o.DeletionTimestamp != nil,
+		DeletionWrittenAt: deletionWrittenAt(o), DeletionRequested: o.Spec.AccountDeletionRequested, DeletionPaused: o.Spec.AccountDeletionPaused,
 		Status: *o.Status.DeepCopy(), RequestedBy: o.Annotations[RequestedByAnnotation], RequestedAt: at,
 	}
+}
+
+// deletionWrittenAt is when a request for the deletion, or its withdrawal, was last written without a change of the state.
+func deletionWrittenAt(o *userlifecyclev1alpha1.UserLifecycle) time.Time {
+	var at time.Time
+	for _, m := range o.ManagedFields {
+		if m.Manager == deletionOwner && m.Subresource == "" && m.Time != nil && m.Time.After(at) {
+			at = m.Time.Time
+		}
+	}
+	return at
 }
 
 // stateWrittenAt is the time the API server noted for whoever last wrote spec.state. The annotation cannot say it: a
@@ -139,7 +179,7 @@ func stateWrittenAt(o *userlifecyclev1alpha1.UserLifecycle) time.Time {
 func (k Kube) List(ctx context.Context) ([]Record, error) {
 	list := &userlifecyclev1alpha1.UserLifecycleList{}
 	if err := k.Client.List(ctx, list); err != nil {
-		return nil, fmt.Errorf("list the records: %w", err)
+		return nil, fmt.Errorf("list the records: %w", apiError(err))
 	}
 	if list.Continue != "" {
 		return nil, errors.New("list the records: the answer is not complete")
@@ -235,12 +275,17 @@ func Of(all []Record, username, accountID string) Match {
 
 // Create implements Store: a new object, asking for the end of the person's access.
 func (k Kube) Create(ctx context.Context, username, requestedBy string) (Record, error) {
+	return k.create(ctx, username, requestedBy, false)
+}
+
+func (k Kube) create(ctx context.Context, username, requestedBy string, deletion bool) (Record, error) {
 	o := &userlifecyclev1alpha1.UserLifecycle{
 		ObjectMeta: metav1.ObjectMeta{Name: Name(username), Annotations: k.annotations(requestedBy)},
 		Spec: userlifecyclev1alpha1.UserLifecycleSpec{
 			Username: username, State: userlifecyclev1alpha1.StateDeactivated,
-			IdentityProvider:  k.IdentityProvider.DeepCopy(),
-			IdentityResources: slices.Clone(k.IdentityResources),
+			IdentityProvider:         k.IdentityProvider.DeepCopy(),
+			IdentityResources:        slices.Clone(k.IdentityResources),
+			AccountDeletionRequested: deletion,
 		},
 	}
 	err := k.Client.Create(ctx, o)
@@ -248,11 +293,11 @@ func (k Kube) Create(ctx context.Context, username, requestedBy string) (Record,
 		return k.fromObject(o), nil
 	}
 	if !apierrors.IsAlreadyExists(err) {
-		return Record{}, fmt.Errorf("create the record: %w", err)
+		return Record{}, writeError("create the record", err)
 	}
 	there := &userlifecyclev1alpha1.UserLifecycle{}
 	if err := k.Client.Get(ctx, types.NamespacedName{Name: o.Name}, there); err != nil {
-		return Record{}, fmt.Errorf("read the record that has the name: %w", err)
+		return Record{}, fmt.Errorf("read the record that has the name: %w", apiError(err))
 	}
 	if !strings.EqualFold(there.Spec.Username, username) {
 		return Record{}, ErrSeveral
@@ -264,9 +309,76 @@ func (k Kube) annotations(by string) map[string]string {
 	return map[string]string{RequestedByAnnotation: by, RequestedAtAnnotation: k.now().UTC().Format(time.RFC3339)}
 }
 
-// SetState implements Store. The write carries the resourceVersion just read; the controller writes the status all the
-// time, so a conflict is read again and repeated for as long as it is the same object with the same spec.
+// writeError tells a write the API server answered with a refusal from one of which nobody knows what became.
+func writeError(what string, err error) error {
+	if apierrors.IsForbidden(err) || apierrors.IsInvalid(err) || apierrors.IsBadRequest(err) {
+		return fmt.Errorf("%s: %w: %w", what, ErrRefused, apiError(err))
+	}
+	return fmt.Errorf("%s: %w", what, apiError(err))
+}
+
+// unknownField is how the API server names a field of the spec that the CRD does not have, after the object it was sent.
+var unknownField = regexp.MustCompile(`^unknown field "(spec\.[A-Za-z]{1,63})"`)
+
+// apiError is an error of the API server with a text for the log: the code, the reason, the field paths and the name of a policy.
+// The server's own words can hold the whole object: the username, who asked and the object's name. errors.Is and errors.As still
+// find the original.
+func apiError(err error) error {
+	text := errortext.PublicText(err, errortext.Object{Group: userlifecyclev1alpha1.Group, Kind: "UserLifecycle"}, "")
+	const strict = "strict decoding error: "
+	var s apierrors.APIStatus
+	if errors.As(err, &s) {
+		said := s.Status().Message
+		if i := strings.LastIndex(said, strict); i >= 0 {
+			if m := unknownField.FindStringSubmatch(said[i+len(strict):]); m != nil {
+				text += "; the CRD has no field " + m[1]
+			}
+		}
+	}
+	return errortext.NewError(text, err)
+}
+
+// SetState implements Store.
 func (k Kube) SetState(ctx context.Context, r Record, state, requestedBy string) (Record, error) {
+	if state != userlifecyclev1alpha1.StateActive {
+		return k.patch(ctx, r, map[string]any{"state": state}, requestedBy, nil)
+	}
+	// Active and a request for the deletion exclude each other. The request is not cleared here: whoever made it since the look
+	// must not find it gone. What is recorded meanwhile is carried out.
+	out, err := k.patch(ctx, r, map[string]any{"state": state}, requestedBy, func(fresh Record) bool { return fresh.DeletionRequested || fresh.DeletionRecorded() })
+	if errors.Is(err, ErrChanged) || errors.Is(err, ErrRefused) {
+		fresh := &userlifecyclev1alpha1.UserLifecycle{}
+		if k.Client.Get(ctx, types.NamespacedName{Name: r.Name}, fresh) == nil && string(fresh.UID) == r.UID && fresh.Spec.AccountDeletionRequested {
+			return Record{}, fmt.Errorf("%w: %w", ErrDeletionRequested, err)
+		}
+	}
+	return out, err
+}
+
+// RequestDeletion implements Store.
+func (k Kube) RequestDeletion(ctx context.Context, username string, r *Record, requestedBy string) (Record, error) {
+	if r == nil {
+		return k.create(ctx, username, requestedBy, true)
+	}
+	var opts []client.PatchOption
+	if r.State == userlifecyclev1alpha1.StateDeactivated {
+		opts = append(opts, client.FieldOwner(deletionOwner))
+	}
+	return k.patch(ctx, *r, map[string]any{"state": userlifecyclev1alpha1.StateDeactivated, "accountDeletionRequested": true}, requestedBy, nil, opts...)
+}
+
+// WithdrawDeletion implements Store.
+func (k Kube) WithdrawDeletion(ctx context.Context, r Record, requestedBy string) (Record, error) {
+	if r.DeletionRecorded() {
+		return Record{}, ErrChanged
+	}
+	return k.patch(ctx, r, map[string]any{"accountDeletionRequested": nil}, requestedBy, Record.DeletionRecorded, client.FieldOwner(deletionOwner))
+}
+
+// patch changes fields of the spec in one write. The write carries the resourceVersion just read; the controller writes the status all the
+// time, so a conflict is read again and repeated for as long as it is the same object with the same spec, and tooLate, if
+// any, does not say of its status that the change comes too late.
+func (k Kube) patch(ctx context.Context, r Record, spec map[string]any, requestedBy string, tooLate func(Record) bool, opts ...client.PatchOption) (Record, error) {
 	if r.Deleting || r.Elsewhere {
 		return Record{}, ErrChanged
 	}
@@ -274,29 +386,32 @@ func (k Kube) SetState(ctx context.Context, r Record, state, requestedBy string)
 	for range writeTries {
 		body, err := json.Marshal(map[string]any{
 			"metadata": map[string]any{"resourceVersion": version, "annotations": k.annotations(requestedBy)},
-			"spec":     map[string]any{"state": state},
+			"spec":     spec,
 		})
 		if err != nil {
 			return Record{}, err
 		}
 		o := &userlifecyclev1alpha1.UserLifecycle{ObjectMeta: metav1.ObjectMeta{Name: r.Name}}
-		err = k.Client.Patch(ctx, o, client.RawPatch(types.MergePatchType, body))
+		err = k.Client.Patch(ctx, o, client.RawPatch(types.MergePatchType, body), opts...)
 		switch {
 		case err == nil:
 			return k.fromObject(o), nil
 		case apierrors.IsNotFound(err):
 			return Record{}, ErrChanged
 		case !apierrors.IsConflict(err):
-			return Record{}, fmt.Errorf("write the record: %w", err)
+			return Record{}, writeError("write the record", err)
 		}
 		fresh := &userlifecyclev1alpha1.UserLifecycle{}
 		if err := k.Client.Get(ctx, types.NamespacedName{Name: r.Name}, fresh); err != nil {
 			if apierrors.IsNotFound(err) {
 				return Record{}, ErrChanged
 			}
-			return Record{}, fmt.Errorf("read the record again: %w", err)
+			return Record{}, fmt.Errorf("read the record again: %w", apiError(err))
 		}
 		if string(fresh.UID) != r.UID || fresh.Generation != r.Generation || fresh.DeletionTimestamp != nil {
+			return Record{}, ErrChanged
+		}
+		if tooLate != nil && tooLate(k.fromObject(fresh)) {
 			return Record{}, ErrChanged
 		}
 		version = fresh.ResourceVersion

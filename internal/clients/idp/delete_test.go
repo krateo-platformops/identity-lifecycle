@@ -86,4 +86,29 @@ func TestAccountEnabledAndFederatedProviders(t *testing.T) {
 	if got, err = k.FederatedProviders(ctx, "id-1"); err != nil || len(got) != 0 {
 		t.Fatalf("404: %v %v", got, err)
 	}
+
+	status, body = http.StatusOK, `[{"id":"c1","type":"password"},{"id":"c2","type":"otp"}]`
+	got, err = k.Credentials(ctx, "id-1")
+	if err != nil || len(got) != 2 || got[0] != "password" || got[1] != "otp" || asked != "GET /admin/realms/r/users/id-1/credentials" {
+		t.Fatalf("credentials %v err %v asked %q", got, err, asked)
+	}
+	body = `[]`
+	if got, err = k.Credentials(ctx, "id-1"); err != nil || len(got) != 0 {
+		t.Fatalf("no credential: %v %v", got, err)
+	}
+	body = `null`
+	if _, err = k.Credentials(ctx, "id-1"); err == nil {
+		t.Fatal("an answer without a list must be an error, never none")
+	}
+	status, body = http.StatusForbidden, `[]`
+	if _, err = k.Credentials(ctx, "id-1"); err == nil {
+		t.Fatal("a refused read must be an error, never none")
+	}
+	status = http.StatusNotFound
+	if got, err = k.Credentials(ctx, "id-1"); err != nil || len(got) != 0 {
+		t.Fatalf("404: %v %v", got, err)
+	}
+	if _, err = k.Credentials(ctx, ""); err == nil {
+		t.Fatal("no id must be an error")
+	}
 }

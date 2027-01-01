@@ -101,7 +101,7 @@ func (e *external) membershipsByID(ctx context.Context, cr *userlifecyclev1alpha
 				continue
 			}
 			seen[uid] = true
-			item := identityItem{gvr: gvr, kind: o.GetKind(), namespace: o.GetNamespace(), name: o.GetName(), uid: uid, resourceVersion: o.GetResourceVersion(), terminating: o.GetDeletionTimestamp() != nil}
+			item := identityItem{gvr: gvr, kind: o.GetKind(), namespace: o.GetNamespace(), name: o.GetName(), uid: uid, resourceVersion: o.GetResourceVersion(), terminating: o.GetDeletionTimestamp() != nil, owned: e.heldByOwner(o.GetLabels())}
 			_, foundByLabel := byUID[uid]
 			linked := foundByLabel || namesOf(o, names) || declares(o, id)
 			switch d, why := e.decideMembership(o, hook, id, cr.Status.AccountDisabledAt, linked); d {

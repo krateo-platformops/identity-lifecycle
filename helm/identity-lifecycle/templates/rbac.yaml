@@ -70,15 +70,31 @@ rules:
     verbs: ["list", "patch"]
   {{- end }}
   {{- $del := (($.Values.userLifecycle | default dict).accountDeletion | default dict) }}
-  {{- if $del.afterAccessEnded }}
+  {{- if or $del.afterAccessEnded $del.afterRequested }}
   # The deletion of an account (userLifecycle.accountDeletion): before it, the objects that would make the account again are looked for, from the
-  # API server: the declared accounts, the invitations and the access requests (get, list; no watch, no write).
+  # API server: the declared accounts, the invitations and the access requests (get, list; no watch).
   - apiGroups: [{{ (index (splitList "/" $del.declaredUsers.apiVersion) 0) | quote }}]
     resources: [{{ $del.declaredUsers.resource | quote }}]
     verbs: ["get", "list"]
   - apiGroups: ["identity.krateo.io"]
     resources: ["accountinvitations", "accessrequests"]
     verbs: ["get", "list"]
+  {{- end }}
+  {{- /* The one rule with the right to delete what names a person: three settings need it, and each object is in it once. */}}
+  {{- $inv := .Values.accountInvitation | default dict }}
+  {{- $endsInvitations := and $inv.enabled (or (($inv.retention | default dict).after) $del.afterAccessEnded $del.afterRequested) }}
+  {{- if (($.Values.userLifecycle | default dict).platformUsername | default dict).retire }}
+  # Once the usernames of a deleted account are retired (userLifecycle.platformUsername.retire), what names the account is deleted, and the
+  # UserLifecycle last.{{ if $endsInvitations }} Invitations are also deleted after their period, or right before the account they made.{{ end }}
+  - apiGroups: ["identity.krateo.io"]
+    resources: ["accessrequests", "accountinvitations", "userlifecycles"]
+    verbs: ["delete"]
+  {{- else if $endsInvitations }}
+  # An invitation is deleted after its period (accountInvitation.retention), and the one that made an account and was never used right before
+  # the account (userLifecycle.accountDeletion).
+  - apiGroups: ["identity.krateo.io"]
+    resources: ["accountinvitations"]
+    verbs: ["delete"]
   {{- end }}
   # Audit trail: every lifecycle step emits an event.
   - apiGroups: ["", "events.k8s.io"]

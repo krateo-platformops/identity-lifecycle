@@ -69,6 +69,8 @@ type Provider interface {
 	// Members are the direct members only, service accounts included; ErrCapped above max, never a short list.
 	Members(ctx context.Context, id string, max int) ([]Account, error)
 	SignIn(ctx context.Context, a Account) (SignIn, error)
+	// Linked says whether an outside provider or a user store knows the account as well: deleted, it could come back.
+	Linked(ctx context.Context, a Account) (bool, error)
 	// ServiceAccountIDs are the account ids of every client with service accounts on: complete, or an error.
 	ServiceAccountIDs(ctx context.Context) (map[string]bool, error)
 }
