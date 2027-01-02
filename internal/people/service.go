@@ -119,6 +119,8 @@ type Service struct {
 	protectedAt time.Time
 	lastRead    map[string]time.Time
 	holders     map[string]heldName // by account id
+	// resolving is held by whoever resolves the protected accounts; the others wait for the answer.
+	resolving chan struct{}
 }
 
 // heldName is a settled answer of authn: whose name is, for one account.
@@ -141,6 +143,7 @@ func (s *Service) init() {
 		s.readRecords = serve.NewWindowLimiter(refusedReadsAnHour, time.Hour, s.Now)
 		s.lastRead = map[string]time.Time{}
 		s.holders = map[string]heldName{}
+		s.resolving = make(chan struct{}, 1)
 	})
 }
 
@@ -377,6 +380,9 @@ type standing struct {
 	known     bool // protected was read
 }
 
+// provider is the identity provider for what is shown. The guards of a change ask theirs directly.
+func (s *Service) provider() provider.Provider { return budgeted{s.Guard.Provider} }
+
 // stand reads what decides whether anything can be changed. It asks authn nothing: that is done at a change.
 func (s *Service) stand(ctx context.Context, id serve.Identity) standing {
 	var st standing
@@ -388,7 +394,7 @@ func (s *Service) stand(ctx context.Context, id serve.Identity) standing {
 	} else {
 		st.known = true
 	}
-	if st.admins, err = readAdministrators(ctx, s.Guard.Provider, s.Guard.Config); err != nil {
+	if st.admins, err = readAdministrators(ctx, s.provider(), s.Guard.Config); err != nil {
 		s.Log.Warn("people: the administrators cannot be read", "error", err.Error())
 		r := unread(unknownCount, err)
 		st.blocked = &blocked{r.Code, r.Sentence}
@@ -407,17 +413,37 @@ func (s *Service) stand(ctx context.Context, id serve.Identity) standing {
 
 // protectedNow is ReadProtected, kept for a minute: for reading only, a change resolves them itself.
 func (s *Service) protectedNow(ctx context.Context) (Protected, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.protectedAt.IsZero() && s.Now().Sub(s.protectedAt) < protectedFor {
-		return s.protected, nil
+	if p, ok := s.protectedKept(); ok {
+		return p, nil
 	}
-	p, err := ReadProtected(ctx, s.Guard.Provider, s.Guard.Config)
+	if err := spend(ctx, func(ctx context.Context) error {
+		select {
+		case s.resolving <- struct{}{}:
+			return nil
+		case <-ctx.Done():
+			return &provider.Unanswered{Err: ctx.Err()}
+		}
+	}); err != nil {
+		return Protected{}, err
+	}
+	defer func() { <-s.resolving }()
+	if p, ok := s.protectedKept(); ok { // resolved while this one waited
+		return p, nil
+	}
+	p, err := ReadProtected(ctx, s.provider(), s.Guard.Config)
 	if err != nil {
 		return Protected{}, err
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.protected, s.protectedAt = p, s.Now()
 	return p, nil
+}
+
+func (s *Service) protectedKept() (Protected, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.protected, !s.protectedAt.IsZero() && s.Now().Sub(s.protectedAt) < protectedFor
 }
 
 // readAt notes a good reading of a person, or gives the last one.
@@ -484,33 +510,37 @@ func (s *Service) list(w http.ResponseWriter, r *http.Request, id serve.Identity
 	if (state != "" && state != "deactivated") || len(search) > 255 {
 		return gate(CodeBadRequest, "state is deactivated or nothing; search is at most 255 characters")
 	}
-	ctx := r.Context()
+	ctx := withBudget(r.Context())
 	out := page{Items: []row{}, Complete: true, Missing: []missing{}, AccessEndsWithin: s.Settings.AccessEndsWithin}
 	records, rerr := s.Guard.Records.List(ctx)
 	if rerr != nil {
 		s.Log.Warn("people: the records cannot be read", "error", rerr.Error())
 		out.Complete, out.Missing = false, append(out.Missing, missing{"records", CodeProviderDown, "records cannot be read right now"})
 	}
-	st := s.stand(ctx, id)
 	accountsDown := func(err error) {
-		s.Log.Warn("people: the accounts cannot be read", "error", err.Error())
 		if !slices.ContainsFunc(out.Missing, func(m missing) bool { return m.What == "accounts" }) {
+			s.Log.Warn("people: the accounts cannot be read", "error", err.Error())
 			out.Missing = append(out.Missing, missing{"accounts", CodeProviderDown, "accounts cannot be read right now"})
 		}
 		out.Complete = false
 	}
 	more := false
+	type seen struct {
+		provider.Account
+		state record.Account
+	}
+	var shown []seen
 	var accounts []provider.Account
 	var err error
 	if state == "" {
-		if accounts, err = s.Guard.Provider.Search(ctx, search, first, limit+1); err != nil {
+		if accounts, err = s.provider().Search(ctx, search, first, limit+1); err != nil {
 			accountsDown(err)
 		} else if more = len(accounts) > limit; more {
 			accounts = accounts[:limit]
 		}
 		for _, a := range accounts {
 			s.readAt(a.ID, true)
-			out.Items = append(out.Items, s.row(a, a.ID, st, records, rerr == nil, accountOf(a)))
+			shown = append(shown, seen{a, accountOf(a)})
 		}
 	}
 	// From the records: the deactivated ones, and, when the accounts cannot be read, whoever they know.
@@ -532,7 +562,7 @@ func (s *Service) list(w http.ResponseWriter, r *http.Request, id serve.Identity
 			known = known[:limit]
 		}
 		for _, rec := range known {
-			a, aerr := s.Guard.Provider.ByUsername(ctx, strings.ToLower(rec.Username))
+			a, aerr := s.provider().ByUsername(ctx, strings.ToLower(rec.Username))
 			account := record.AccountUnknown
 			switch {
 			case aerr == nil:
@@ -545,8 +575,13 @@ func (s *Service) list(w http.ResponseWriter, r *http.Request, id serve.Identity
 				accountsDown(aerr)
 				a = provider.Account{ID: rec.Status.AccountID, Username: rec.Username}
 			}
-			out.Items = append(out.Items, s.row(a, a.ID, st, records, true, account))
+			shown = append(shown, seen{a, account})
 		}
+	}
+	// After the accounts: when the provider is slow, its time goes first to who is shown, then to what can be changed.
+	st := s.stand(ctx, id)
+	for _, a := range shown {
+		out.Items = append(out.Items, s.row(a.Account, a.ID, st, records, rerr == nil, a.state))
 	}
 	if more {
 		out.Next = base64.RawURLEncoding.EncodeToString([]byte(strconv.Itoa(first + limit)))
@@ -628,7 +663,7 @@ func (s *Service) signIn(ctx context.Context, a *provider.Account) string {
 	if a == nil {
 		return signInUnknown
 	}
-	how, err := s.Guard.Provider.SignIn(ctx, *a)
+	how, err := s.provider().SignIn(ctx, *a)
 	switch {
 	case err != nil:
 		s.Log.Warn("people: how the person signs in cannot be read", "error", err.Error())
@@ -688,7 +723,7 @@ func (s *Service) askHolder(ctx context.Context, name, accountID string) string 
 	}
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
-	issuer, err := s.Guard.Provider.Issuer(ctx)
+	issuer, err := s.provider().Issuer(ctx)
 	if err != nil {
 		s.Log.Warn("people: whose a platform username is cannot be asked", "error", err.Error())
 		return nameUnknown
@@ -724,7 +759,7 @@ func (s *Service) person(ctx context.Context, id serve.Identity, accountID strin
 	if i := slices.IndexFunc(records, func(r record.Record) bool { return r.Status.AccountID == accountID }); i >= 0 {
 		noted = records[i].Username
 	}
-	a, err := s.Guard.Provider.Account(ctx, accountID)
+	a, err := s.provider().Account(ctx, accountID)
 	account := record.AccountUnknown
 	switch {
 	case err == nil:
@@ -778,14 +813,14 @@ func (s *Service) person(ctx context.Context, id serve.Identity, accountID strin
 // hindrance is what has to be looked up to know it: an account that is never deleted, and the last administrator.
 func (s *Service) hindrance(ctx context.Context, name string, a provider.Account, m record.Match, st standing, records []record.Record) *Refusal {
 	if name == record.ActionRequestDeletion {
-		if r := deletable(ctx, s.Guard.Provider, a, m); r != nil {
+		if r := deletable(ctx, s.provider(), a, m); r != nil {
 			return r
 		}
 	}
 	if !endsAccess(name) {
 		return nil
 	}
-	enough, err := enoughRemain(ctx, s.Guard.Provider, s.Guard.Config, st.protected, records, st.admins, a.ID)
+	enough, err := enoughRemain(ctx, s.provider(), s.Guard.Config, st.protected, records, st.admins, a.ID)
 	switch {
 	case err != nil:
 		return unread(unknownCount, err)
@@ -858,10 +893,11 @@ func (s *Service) pollAfter(v record.View) int {
 }
 
 func (s *Service) detail(w http.ResponseWriter, r *http.Request, id serve.Identity) *refused {
-	p, x := s.person(r.Context(), id, r.PathValue("id"))
+	ctx := withBudget(r.Context())
+	p, x := s.person(ctx, id, r.PathValue("id"))
 	if x == nil {
-		p.SignIn, p.AccessEndsWithin = s.signIn(r.Context(), p.account), s.Settings.AccessEndsWithin
-		p.PlatformUsernameHolder = s.holder(r.Context(), p.PlatformUsername, p.ID)
+		p.SignIn, p.AccessEndsWithin = s.signIn(ctx, p.account), s.Settings.AccessEndsWithin
+		p.PlatformUsernameHolder = s.holder(ctx, p.PlatformUsername, p.ID)
 		for i, act := range p.Actions {
 			p.Actions[i].RetiresUsername = act.Allowed && act.Name == record.ActionRequestDeletion &&
 				s.Settings.RetiresUsernames && p.PlatformUsernameHolder == nameOfPerson

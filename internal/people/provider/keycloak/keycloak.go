@@ -55,7 +55,10 @@ type Client struct {
 	http *http.Client
 	now  func() time.Time
 
-	mu    sync.Mutex
+	// asking is held by whoever asks for a token; the others wait for it as long as their context lasts.
+	asking chan struct{}
+
+	mu    sync.Mutex // of what follows, never held while waiting for the network
 	tok   string
 	until time.Time
 }
@@ -91,7 +94,7 @@ func New(cfg Config) (*Client, error) {
 		}
 		h.Transport = cabundle.New(cfg.CAFile, true)
 	}
-	return &Client{cfg: cfg, http: &h, now: time.Now}, nil
+	return &Client{cfg: cfg, http: &h, now: time.Now, asking: make(chan struct{}, 1)}, nil
 }
 
 // vaultReference is what Keycloak shows as it is: a pointer into a vault, not a secret.
@@ -140,10 +143,17 @@ func (c *Client) realm() string { return url.PathEscape(c.cfg.Realm) }
 
 // token is the client's own access token, kept until shortly before it ends.
 func (c *Client) token(ctx context.Context) (string, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.tok != "" && c.now().Before(c.until) {
-		return c.tok, nil
+	if tok := c.kept(); tok != "" {
+		return tok, nil
+	}
+	select {
+	case c.asking <- struct{}{}:
+		defer func() { <-c.asking }()
+	case <-ctx.Done():
+		return "", &provider.Unanswered{Err: fmt.Errorf("keycloak: token: %w", ctx.Err())}
+	}
+	if tok := c.kept(); tok != "" { // another request got it meanwhile
+		return tok, nil
 	}
 	secret, err := os.ReadFile(c.cfg.SecretFile)
 	if err != nil || strings.TrimSpace(string(secret)) == "" {
@@ -171,8 +181,20 @@ func (c *Client) token(ctx context.Context) (string, error) {
 	if t.AccessToken == "" {
 		return "", errors.New("keycloak: token: the answer has none")
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.tok, c.until = t.AccessToken, asked.Add(time.Duration(t.ExpiresIn)*time.Second-tokenMargin)
 	return c.tok, nil
+}
+
+// kept is the token while it can still be used, otherwise empty.
+func (c *Client) kept() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.now().Before(c.until) {
+		return c.tok
+	}
+	return ""
 }
 
 func (c *Client) forget(tok string) {
