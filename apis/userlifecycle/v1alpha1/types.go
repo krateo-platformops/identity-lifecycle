@@ -110,6 +110,8 @@ type IdentityProviderHook struct {
 
 // A UserLifecycleSpec defines the desired lifecycle state of a platform user.
 // +kubebuilder:validation:XValidation:rule="self.state == 'Deactivated' || !has(self.accountDeletionRequested) || !self.accountDeletionRequested",message="withdraw the deletion first; accountDeletionRequested can be true only while state is Deactivated"
+// +kubebuilder:validation:XValidation:rule="self.state == 'Deactivated' || !has(self.deletedAccountID)",message="deletedAccountID can be set only while state is Deactivated"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.deletedAccountID) || (has(self.deletedAccountID) && self.deletedAccountID == oldSelf.deletedAccountID)",message="deletedAccountID cannot be changed or taken out once it is set; delete the UserLifecycle and make another one"
 type UserLifecycleSpec struct {
 	// Username: the user's username at the identity provider. The username on the platform (the RBAC `User` subject name and the
 	// `identity.krateo.io/user` label value) is the same, or the one authn made of it: see status.platformUsernames.
@@ -151,6 +153,15 @@ type UserLifecycleSpec struct {
 	// deletion is recorded. An account that is not deleted for another reason stays, with the reason in status.accountDeletion.
 	// +optional
 	AccountDeletionRequested bool `json:"accountDeletionRequested,omitempty"`
+
+	// DeletedAccountID is the id of an account of this username that the identity provider does not have any more: authn then retires the
+	// username, as after a deletion by this controller (userLifecycle.platformUsername.retire). Nothing is done while an account with this id
+	// exists, while another account has the username, or while authn holds no proof that the username is this id's; status.usernameRetirement
+	// says so. It is set only while state is Deactivated, and stays as it is once it is set.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=255
+	// +optional
+	DeletedAccountID string `json:"deletedAccountID,omitempty"`
 }
 
 // States of status.accountDeletion.
@@ -233,7 +244,7 @@ type AccountDeletionStatus struct {
 	// +optional
 	RequestID string `json:"requestId,omitempty"`
 
-	// DeletedAt is when the identity provider answered that the account is gone.
+	// DeletedAt is when the identity provider answered that the account is gone; with spec.deletedAccountID, when it was found gone.
 	// +optional
 	DeletedAt *metav1.Time `json:"deletedAt,omitempty"`
 }
@@ -280,6 +291,22 @@ const (
 	ReasonRetirementObjectsLeft   = "ObjectsLeft"
 	ReasonRetirementUnreadable    = "ObjectsUnreadable"
 	ReasonRetirementAuditNotTaken = "AuditRecordNotConfirmed"
+)
+
+// Reasons why nothing is retired for the account that spec.deletedAccountID names.
+const (
+	// ReasonNamedAccountExists: the identity provider has the account.
+	ReasonNamedAccountExists = "AccountExists"
+	// ReasonNamedOtherAccount: this UserLifecycle is about another account already (status.accountID).
+	ReasonNamedOtherAccount = "OtherAccount"
+	// ReasonRetirementNotAvailable: the settings (retire, or the policy on who writes the field), or a UserLifecycle without identityProvider, do not allow it.
+	ReasonRetirementNotAvailable = "RetirementNotAvailable"
+	// ReasonUsernameTaken: an account with another id has the username by now.
+	ReasonUsernameTaken = "AnotherAccountHasUsername"
+	// ReasonUsernameOfAnother: authn says that the username is another identity's.
+	ReasonUsernameOfAnother = "UsernameOfAnotherIdentity"
+	// ReasonUsernameNotProven: authn holds no proof that the username is this account's.
+	ReasonUsernameNotProven = "UsernameNotProven"
 )
 
 // UsernameBlockStatus says which usernames of the person are blocked at authn (userLifecycle.platformUsername.block). A username is noted

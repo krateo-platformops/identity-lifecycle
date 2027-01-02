@@ -155,6 +155,28 @@ tests:
       - matchRegex:
           path: spec.validations[0].expression
           pattern: '^variables\.mayAsk \|\| variables\.withdraws \|\| '
+  - it: lets only the names of the installation write the id of an account that is gone
+    set:
+      people.accountDeletion.enabled: true
+      userLifecycle.accountDeletion.afterRequested: 24h
+      userLifecycle.accountDeletion.requestPolicy:
+        enabled: true
+        users: ["system:serviceaccount:example:operator"]
+        groups: ["/platform/admins"]
+    template: templates/userlifecycle-policy.yaml
+    documentIndex: 0
+    asserts:
+      - equal:
+          path: spec.variables[8]
+          value:
+            name: mayNameDeleted
+            expression: 'request.userInfo.username in ["system:serviceaccount:example:operator"] || request.userInfo.groups.exists(g, g in ["/platform/admins"])'
+      - lengthEqual:
+          path: spec.validations
+          count: 2
+      - matchRegex:
+          path: spec.validations[1].expression
+          pattern: '^variables\.mayNameDeleted \|\| '
   - it: does not admit a service that is off
     set:
       people.enabled: false

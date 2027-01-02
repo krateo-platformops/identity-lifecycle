@@ -154,6 +154,9 @@ type PlatformUsernameOptions struct {
 	// Retire: once the account is deleted authn keeps only the username, and what names the account here is deleted. Needs Block,
 	// AccountDeletion, MembershipOwnerLabel and NamespaceAccountAnnotation.
 	Retire bool
+	// RetireNamed: a UserLifecycle that names an account that is gone (spec.deletedAccountID) is acted on. The chart sets it with Retire and with
+	// userLifecycle.accountDeletion.requestPolicy, which limits who writes that field. Without Retire it changes nothing.
+	RetireNamed bool
 	// NamespaceAccountAnnotation: the annotation in which a namespace carries the id of its owner's account. While one has the id of the
 	// deleted account, what names the account is not deleted.
 	NamespaceAccountAnnotation string

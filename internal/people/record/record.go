@@ -131,6 +131,10 @@ func (k Kube) fromObject(o *userlifecyclev1alpha1.UserLifecycle) Record {
 	if o.DeletionTimestamp != nil {
 		deleted = o.DeletionTimestamp.Time
 	}
+	status := *o.Status.DeepCopy()
+	if status.AccountID == "" {
+		status.AccountID = o.Spec.DeletedAccountID // the account it is about, also while the controller does nothing for it
+	}
 	return Record{
 		DeletedAt: deleted,
 		ChangedAt: changed,
@@ -138,7 +142,7 @@ func (k Kube) fromObject(o *userlifecyclev1alpha1.UserLifecycle) Record {
 		Username: o.Spec.Username, State: o.Spec.State, HasProvider: o.Spec.IdentityProvider != nil,
 		Elsewhere: k.elsewhere(o.Spec.IdentityProvider), NoAccount: none || o.NotedNoAccount(), Deleting: o.DeletionTimestamp != nil,
 		DeletionWrittenAt: deletionWrittenAt(o), DeletionRequested: o.Spec.AccountDeletionRequested, DeletionPaused: o.Spec.AccountDeletionPaused,
-		Status: *o.Status.DeepCopy(), RequestedBy: o.Annotations[RequestedByAnnotation], RequestedAt: at,
+		Status: status, RequestedBy: o.Annotations[RequestedByAnnotation], RequestedAt: at,
 	}
 }
 

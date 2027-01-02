@@ -92,3 +92,22 @@ func TestWhatIsNotProvenStaysAConflict(t *testing.T) {
 		t.Errorf("made again under the same name: %q, held %q", refs(m), held(m))
 	}
 }
+
+// A record that names the id of an account that is gone is about that account, also while the controller does nothing for it. Somebody else
+// with the same username is not seen as ended by it, and cannot change it.
+func TestTheRecordOfAnAccountThatIsGone(t *testing.T) {
+	o := &userlifecyclev1alpha1.UserLifecycle{Spec: userlifecyclev1alpha1.UserLifecycleSpec{Username: "jo.example", State: userlifecyclev1alpha1.StateDeactivated,
+		DeletedAccountID: "id-gone", IdentityProvider: &userlifecyclev1alpha1.IdentityProviderHook{BaseURL: "https://idp.example.com", Realm: "people"}}}
+	k := Kube{IdentityProvider: o.Spec.IdentityProvider}
+	m := Of([]Record{k.fromObject(o)}, "jo.example", "id-new")
+	if _, own := m.Own(); own || m.Refusal != RefusalRecordOtherAccount {
+		t.Fatalf("somebody else with the username: %q", refs(m))
+	}
+	o.Status.AccountID = "id-noted"
+	if r := k.fromObject(o); r.Status.AccountID != "id-noted" {
+		t.Fatalf("the account that the controller noted is not kept: %q", r.Status.AccountID)
+	}
+	if o.Spec.DeletedAccountID, o.Status.AccountID = "", ""; k.fromObject(o).Status.AccountID != "" {
+		t.Fatal("an account out of nothing")
+	}
+}

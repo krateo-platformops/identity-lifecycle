@@ -83,6 +83,15 @@ spec:
                   set (userLifecycle.accountDeletion.afterAccessEnded). It can be true only while state is Deactivated, and can be taken back until the
                   deletion is recorded. An account that is not deleted for another reason stays, with the reason in status.accountDeletion.
                 type: boolean
+              deletedAccountID:
+                description: |-
+                  DeletedAccountID is the id of an account of this username that the identity provider does not have any more: authn then retires the
+                  username, as after a deletion by this controller (userLifecycle.platformUsername.retire). Nothing is done while an account with this id
+                  exists, while another account has the username, or while authn holds no proof that the username is this id's; status.usernameRetirement
+                  says so. It is set only while state is Deactivated, and stays as it is once it is set.
+                maxLength: 255
+                minLength: 1
+                type: string
               identityProvider:
                 description: |-
                   IdentityProvider: optional hook points to disable the user account
@@ -200,6 +209,12 @@ spec:
                 true only while state is Deactivated
               rule: self.state == 'Deactivated' || !has(self.accountDeletionRequested)
                 || !self.accountDeletionRequested
+            - message: deletedAccountID can be set only while state is Deactivated
+              rule: self.state == 'Deactivated' || !has(self.deletedAccountID)
+            - message: deletedAccountID cannot be changed or taken out once it is
+                set; delete the UserLifecycle and make another one
+              rule: '!has(oldSelf.deletedAccountID) || (has(self.deletedAccountID)
+                && self.deletedAccountID == oldSelf.deletedAccountID)'
           status:
             description: A UserLifecycleStatus represents the observed lifecycle state
               of a user.
@@ -229,7 +244,8 @@ spec:
                     type: string
                   deletedAt:
                     description: DeletedAt is when the identity provider answered
-                      that the account is gone.
+                      that the account is gone; with spec.deletedAccountID, when it
+                      was found gone.
                     format: date-time
                     type: string
                   dueAt:

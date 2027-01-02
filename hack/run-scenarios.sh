@@ -24,7 +24,11 @@ F: upgraded: NotKept, and taken out
 F: after the upgrade restartperson is not put back
 R
       ;;
-    e2e-accountdeletion) echo "row 9b: with the account the list is gone" ;;
+    e2e-accountdeletion) cat <<'R'
+row 9b: with the account the list is gone
+row 9c: the account that exists is left enabled
+R
+      ;;
     e2e-groupmembership) cat <<'R'
 E3. listed, with what declares it, and dated
 E3. declared again: il-back is back in /org-a/dev

@@ -98,6 +98,8 @@ userLifecycle:
     # ServiceAccount (with people.accountDeletion off it may only take a request back) and the users and groups named here, nobody else.
     # Creating an object with the field set counts, and so does another username, address or realm while it is set. Any other change of
     # such an object goes through. It does not limit who may delete a UserLifecycle, which ends the request as well.
+    # spec.deletedAccountID (an account that is gone already) is limited in the same way, to the users and groups named here only, and
+    # belongs to this policy: the controller acts on that field only while the policy is on. Everything else of `retire` works without it.
     requestPolicy:
       enabled: false
       users: []
@@ -112,6 +114,8 @@ userLifecycle:
   #   retire: once the account was deleted (accountDeletion), authn retires the usernames: only the name is kept, and nobody gets it.
   #     Then the access requests, invitations and group memberships about the account are deleted, and its UserLifecycle last. Nothing is
   #     deleted while a namespace carries the account's id in `namespaceAccountAnnotation` or a GroupMembership carries membershipOwnerLabel.
+  #     The same for an account that is gone already: a UserLifecycle that names its id in spec.deletedAccountID. That needs
+  #     accountDeletion.requestPolicy too, which limits who writes the field; without it the field is not acted on.
   #     Needs block, accountDeletion.afterAccessEnded or .afterRequested, membershipOwnerLabel and namespaceAccountAnnotation.
   #   crdVerified: only for a render without a cluster: authn's mapping CRD is known to serve the fields.
   platformUsername:

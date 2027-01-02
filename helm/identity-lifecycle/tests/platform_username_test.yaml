@@ -140,6 +140,12 @@ tests:
             name: IDENTITY_LIFECYCLE_UL_NAMESPACE_ACCOUNT_ANNOTATION
             value: example.com/account-id
         template: templates/deployment.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_UL_USERNAME_RETIRE_NAMED
+          any: true
+        template: templates/deployment.yaml
       - contains:
           path: rules
           content:
@@ -153,6 +159,29 @@ tests:
               - delete
         template: templates/rbac.yaml
         documentIndex: 0
+
+  - it: acts on an account that is named as gone only with the policy on who writes the field
+    set:
+      userLifecycle.accountDeletion.requestPolicy.enabled: true
+    template: templates/deployment.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_UL_USERNAME_RETIRE_NAMED
+            value: "true"
+
+  - it: does not act on it with the policy and without retire
+    set:
+      userLifecycle.accountDeletion.requestPolicy.enabled: true
+      userLifecycle.platformUsername.retire: false
+    template: templates/deployment.yaml
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_UL_USERNAME_RETIRE_NAMED
+          any: true
 
   - it: blocks without the right to retire or to delete
     set:

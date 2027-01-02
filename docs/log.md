@@ -1,5 +1,13 @@
 # Log
 
+## 0.38.0
+
+- UserLifecycle: `spec.deletedAccountID` (new, optional) names the id of an account that the identity provider does not have any more. With `userLifecycle.platformUsername.retire` the controller then ends what is left of the access and lets authn retire the username: only the name is kept, and nobody gets it. Nothing is done while an account with that id exists, while another account has the username, or while authn holds no proof that the username is this id's (authn keeps one with `people.keepOwner`); `status.usernameRetirement` says why. Without the field everything is as before. See [end-of-access.md](end-of-access.md).
+- The field can be set only while the state is `Deactivated`, and is not changed or taken out after that (two new rules in the CRD of UserLifecycle).
+- `userLifecycle.accountDeletion.requestPolicy` covers the field too: with the policy on only its `users` and `groups` write it, and not the people service. The controller acts on the field only with that policy on; `retire` itself does not need it.
+- People service: a UserLifecycle with the field is about that account. Somebody else with the same username is not shown as ended by it, and it cannot be changed from their page.
+- Update: `identity-lifecycle-crds` first, then `identity-lifecycle`. Way back: delete the UserLifecycles with the field first; a controller without it takes them for an ordinary deactivation of the username.
+
 ## 0.37.0
 
 - Groups service: the changes of one group are made one after the other, in every copy of the service. A change that does not get its turn within 15 s is refused with 503 `provider_unavailable` and `Retry-After`. Reads do not wait. A deletion reads the people once more right before it: somebody who came into the group past the service meanwhile is a 409 `people_changed`. Routes, codes and answers are as before. See [groups.md](groups.md#one-change-after-the-other).

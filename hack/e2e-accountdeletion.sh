@@ -24,6 +24,8 @@
 #      stored request id. From both states a pass can leave: Deleting, and Blocked with DeleteFailed.
 #   8. an Active person, and an account somebody else disabled: not deleted.
 #   9. after the deletion an account made again under the username is not touched.
+#   9c. spec.deletedAccountID: only while Deactivated, never changed or taken out (the API server); with the retirement of usernames off nothing
+#      is done for such an object, whether or not the account exists, and the status says so.
 #  10. no Forbidden in the controller log; no e-mail address in the user.delete records or in the log lines about deletions.
 # Secrets are generated per run, live only in variables and in the kind cluster, and are never printed.
 set -uo pipefail
@@ -581,6 +583,35 @@ expect "$(st leaver9 '.status.removedGroups.state')" "Kept" "row 9b: while the a
 make_due leaver9
 deleted leaver9 "row 9b"
 expect "$(kubectl get userlifecycle leaver9 -o json | jq '.status | has("removedGroups")')" "false" "row 9b: with the account the list is gone"
+
+step "row 9c: a UserLifecycle that names the id of an account that is gone, with the retirement of usernames off"
+A -X POST "$KC/admin/realms/c4/users" -d '{"username":"named1","enabled":true,"email":"named1@example.invalid","emailVerified":true,"firstName":"Test","lastName":"Person"}'
+ID[named1]=$(uidof named1); [ -n "${ID[named1]}" ] || fail "row 9c: no account for named1"
+ID[named2]=0b2c6c1e-7777-4888-8999-aaaabbbbcccc
+expect "$(kc_code "${ID[named2]}")" "404" "row 9c: control, the identity provider has no account with the other id"
+with_id() { ul "$1" "$2" | sed "s/^  state: .*/&\n  deletedAccountID: \"$3\"/"; }
+refused() { # refused <label> <text> <command...>
+  local l=$1 t=$2; shift 2
+  "$@" > "$W/refused.txt" 2>&1 && { fail "$l: accepted"; return; }
+  grep -q "$t" "$W/refused.txt" && pass "$l: refused" || fail "$l: another refusal: $(head -c 300 "$W/refused.txt")"
+}
+with_id named1 Active "${ID[named1]}" > "$W/named.yaml"
+refused "row 9c: created Active with the field" "only while state is Deactivated" kubectl create -f "$W/named.yaml"
+for u in named1 named2; do with_id "$u" Deactivated "${ID[$u]}" | kubectl apply -f - >/dev/null && pass "row 9c: $u written" || fail "row 9c: $u not written"; done
+refused "row 9c: set Active" "only while state is Deactivated" kubectl patch userlifecycle named1 --type merge -p '{"spec":{"state":"Active"}}'
+refused "row 9c: another id" "cannot be changed or taken out" kubectl patch userlifecycle named1 --type merge -p '{"spec":{"deletedAccountID":"another"}}'
+refused "row 9c: taken out" "cannot be changed or taken out" kubectl patch userlifecycle named1 --type merge -p '{"spec":{"deletedAccountID":null}}'
+kubectl label userlifecycle named1 example.com/a=b >/dev/null && pass "row 9c: another change goes through" || fail "row 9c: a label is refused"
+not_available() { [ "$(st "$1" '.status.usernameRetirement.reason')" = RetirementNotAvailable ]; }
+for u in named1 named2; do
+  waitFor 60 not_available "$u" && pass "row 9c: $u: RetirementNotAvailable" || fail "row 9c: $u: $(st "$u" '.status.usernameRetirement')"
+done
+sleep "$QUIET"
+for u in named1 named2; do
+  looked_again "$u" && pass "row 9c: $u: the controller looked again" || fail "row 9c: $u: no pass seen (the marker stayed)"
+  expect "$(st "$u" '[.status.accountID, .status.accountDeletion, .status.accountDisabledAt] | map(select(. != null)) | length')" "0" "row 9c: $u: nothing is done for it"
+done
+expect "$(kc_enabled "${ID[named1]}")" "true" "row 9c: the account that exists is left enabled"
 
 step "row 10: the log and the records"
 save_log

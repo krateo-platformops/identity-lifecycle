@@ -531,8 +531,15 @@ named "accessrequestsubmissions spec x-kubernetes-validations (the newsletter ru
 # userlifecycles: the deletion of the account after access ended (written only with userLifecycle.accountDeletion.afterAccessEnded)
 named "userlifecycles spec.accountDeletionPaused" $UL_CRD '["properties","spec","properties","accountDeletionPaused"]' '{"type":"boolean"}'
 named "userlifecycles spec.accountDeletionRequested" $UL_CRD '["properties","spec","properties","accountDeletionRequested"]' '{"type":"boolean"}'
-named "userlifecycles spec x-kubernetes-validations (a request for the deletion only while Deactivated)" $UL_CRD '["properties","spec","x-kubernetes-validations"]' \
-  "$(jq -nc --arg m "withdraw the deletion first; accountDeletionRequested can be true only while state is Deactivated" --arg r "self.state == 'Deactivated' || !has(self.accountDeletionRequested) || !self.accountDeletionRequested" '[{"message":$m,"rule":$r}]')"
+named "userlifecycles spec.deletedAccountID" $UL_CRD '["properties","spec","properties","deletedAccountID"]' '{"maxLength":255,"minLength":1,"type":"string"}'
+# This release adds two rules for the id of an account that is gone; 0.36.0 serves the first one alone, a release before it none.
+UL_RULE_REQUEST=$(jq -nc --arg m "withdraw the deletion first; accountDeletionRequested can be true only while state is Deactivated" --arg r "self.state == 'Deactivated' || !has(self.accountDeletionRequested) || !self.accountDeletionRequested" '{"message":$m,"rule":$r}')
+UL_RULE_GONE=$(jq -nc --arg m "deletedAccountID can be set only while state is Deactivated" --arg r "self.state == 'Deactivated' || !has(self.deletedAccountID)" '{"message":$m,"rule":$r}')
+UL_RULE_KEPT=$(jq -nc --arg m "deletedAccountID cannot be changed or taken out once it is set; delete the UserLifecycle and make another one" --arg r "!has(oldSelf.deletedAccountID) || (has(self.deletedAccountID) && self.deletedAccountID == oldSelf.deletedAccountID)" '{"message":$m,"rule":$r}')
+UL_RULES_PRIOR=null
+from_ge 0.36.0 && UL_RULES_PRIOR="[$UL_RULE_REQUEST]"
+named "userlifecycles spec x-kubernetes-validations (a request for the deletion, and the id of a gone account, only while Deactivated)" $UL_CRD '["properties","spec","x-kubernetes-validations"]' \
+  "$(jq -nc --argjson a "$UL_RULE_REQUEST" --argjson b "$UL_RULE_GONE" --argjson c "$UL_RULE_KEPT" '[$a,$b,$c]')" "$UL_RULES_PRIOR"
 # 0.36.0 adds where the period counts from and when the deletion was requested (countsFrom, requestedAt); 0.30.0 to 0.35.0 serve the rest.
 ACCOUNT_DELETION_NEW='{"properties":{"countsFrom":{"enum":["AccessEnded","Requested"],"type":"string"},"deletedAt":{"format":"date-time","type":"string"},"dueAt":{"format":"date-time","type":"string"},"intentRecordedAt":{"format":"date-time","type":"string"},"message":{"type":"string"},"reason":{"type":"string"},"requestId":{"type":"string"},"requestedAt":{"format":"date-time","type":"string"},"shownAt":{"format":"date-time","type":"string"},"state":{"enum":["Waiting","Blocked","Paused","Deleting","Deleted"],"type":"string"}},"required":["state"],"type":"object"}'
 ACCOUNT_DELETION_PRIOR=null

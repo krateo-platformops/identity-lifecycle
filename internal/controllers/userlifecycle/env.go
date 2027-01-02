@@ -104,7 +104,8 @@ func OptionsFromEnv() (*option.UserLifecycleOptions, error) {
 	}
 	o.MembershipOwnerLabel = get("MEMBERSHIP_OWNER_LABEL", "")
 	o.PlatformUsername.NamespaceAccountAnnotation = get("NAMESPACE_ACCOUNT_ANNOTATION", "")
-	for key, dst := range map[string]*bool{"USERNAME_BLOCK": &o.PlatformUsername.Block, "USERNAME_RETIRE": &o.PlatformUsername.Retire} {
+	for key, dst := range map[string]*bool{"USERNAME_BLOCK": &o.PlatformUsername.Block, "USERNAME_RETIRE": &o.PlatformUsername.Retire,
+		"USERNAME_RETIRE_NAMED": &o.PlatformUsername.RetireNamed} {
 		v := get(key, "false")
 		if *dst, err = strconv.ParseBool(v); err != nil {
 			return nil, fmt.Errorf("%s%s %q is not true or false", EnvPrefix, key, v)
