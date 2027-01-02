@@ -215,6 +215,55 @@ the controller itself deleted counts.
 
 The gauge of held deletions counts them too, from the time the account was deleted.
 
+**An account that is gone already.** When the account was deleted at the identity provider, and not by this controller, an administrator writes a
+UserLifecycle that names its id, and the username is retired in the same way:
+
+```yaml
+apiVersion: identity.krateo.io/v1alpha1
+kind: UserLifecycle
+metadata:
+  name: jo-example
+spec:
+  username: jo.example
+  state: Deactivated
+  deletedAccountID: 00000000-0000-4000-8000-000000000001
+  identityProvider:
+    type: keycloak
+    baseURL: https://sso.example.com
+    realm: demo
+    clientID: identity-lifecycle
+    clientSecretRef:
+      name: identity-lifecycle-idp
+      namespace: krateo-system
+      key: clientSecret
+```
+
+It needs `retire`, and `userLifecycle.accountDeletion.requestPolicy.enabled`, which limits who writes the field: the field belongs to that policy, and without
+it the controller does not act on it. The rest of `retire` does not need the policy. Before every pass the controller looks at the id and at the username, and
+as long as one of these holds it does nothing at all: no block, no deletion, no entry in the list of accounts. `status.usernameRetirement` is `Blocked` with the
+reason, and it is looked at again at every pass.
+
+| reason | meaning |
+|---|---|
+| `AccountExists` | the identity provider has an account with this id: end its access with a UserLifecycle without the field, and let the account be deleted |
+| `AnotherAccountHasUsername` | an account with another id has the username by now, compared in lower case too: that account keeps it |
+| `UsernameOfAnotherIdentity` | authn says that the username is another identity's, or it is blocked and authn does not keep whose it was |
+| `UsernameNotProven` | authn holds no proof that the username is this id's. It keeps one with `people.keepOwner`, or in the Secret of a person who has signed in. When authn knows the id under another username, the message names it |
+| `UsernamesUnclear` | authn cannot say whose the username is |
+| `UsernameNotRetired` | the identity provider or authn did not answer; no answer is never read as "no account" |
+| `RetirementNotAvailable` | `retire` or `requestPolicy` is off (the message names the setting), or the UserLifecycle has no `identityProvider` |
+| `OtherAccount` | the UserLifecycle is about another account already (`status.accountID`), whose access ends as usual; make one of its own for this id |
+
+With none of them the end of access runs as for everybody: the username is blocked, and bindings and memberships are removed. Then
+`status.accountDeletion` is `Deleted`, with the time at which the account was **found** gone in `deletedAt`, and the retirement above begins; the questions about the
+username are asked once more right before it. Nothing that would make the account again may be left, and `spec.accountDeletionPaused` holds it back, as for a
+deletion. There is no `user.delete` record, because nothing was deleted. In the list of accounts the entry `deleted` has the time it was found.
+
+The field can be set only with `state: Deactivated`, also later on an object that is there, and is not changed or taken out after that. After a mistake delete the UserLifecycle and
+write another one; a username that was blocked by then stays blocked at authn until an administrator lifts it. An account that is there
+again with the same id is kept disabled, and nothing is retired. Who may write the field is limited by
+`userLifecycle.accountDeletion.requestPolicy` (its `users` and `groups`, not the people service). When the policy is switched off later, a username that is not retired yet stays as it is.
+
 Every block and its lifting is recorded (`authn.session.end`, `authn.session.unblock`, the username as the affected user); authn records the
 retirement, with the UserLifecycle as the cause.
 
@@ -243,7 +292,7 @@ There is no name, username or address in it. The id is the one the identity prov
 
 **A UserLifecycle that is deleted stays until its entries are written.** `kubectl delete` waits while the storage is away. With the list switched off it does not wait. Nor does it with `krateo.io/deletion-policy: orphan`, or a `krateo.io/management-policy` without the deletion: the object then goes at once, and entries that are still pending can be missing from the list.
 
-Accounts that have no UserLifecycle are not in the list, and neither is a deletion that is made at the identity provider by somebody else. An account that somebody else disabled is in it as `blocked`; when somebody else enables it again, nothing is noted.
+Accounts that have no UserLifecycle are not in the list, and neither is a deletion that is made at the identity provider by somebody else, unless a UserLifecycle names it (`spec.deletedAccountID`): the entry then has the time at which it was found. An account that somebody else disabled is in it as `blocked`; when somebody else enables it again, nothing is noted.
 
 ### The storage
 

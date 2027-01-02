@@ -1258,7 +1258,11 @@ func TestPlatformUsernameSettings(t *testing.T) {
 	}
 	t.Setenv(EnvPrefix+"USERNAME_BLOCK", "true")
 	o, err := OptionsFromEnv()
-	if err != nil || !o.PlatformUsername.Block || o.PlatformUsername.Retire {
+	if err != nil || !o.PlatformUsername.Block || o.PlatformUsername.Retire || o.PlatformUsername.RetireNamed {
+		t.Fatalf("%+v %v", o, err)
+	}
+	t.Setenv(EnvPrefix+"USERNAME_RETIRE_NAMED", "true")
+	if o, err = OptionsFromEnv(); err != nil || !o.PlatformUsername.RetireNamed || o.PlatformUsername.Retire {
 		t.Fatalf("%+v %v", o, err)
 	}
 	t.Setenv(EnvPrefix+"USERNAME_BLOCK", "perhaps")

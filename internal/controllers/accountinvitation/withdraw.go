@@ -216,7 +216,8 @@ func (r *Reconciler) withdraw(ctx context.Context, inv *v1alpha1.AccountInvitati
 	return reconcile.Result{}, r.release(ctx, inv)
 }
 
-// deletedWith is the UserLifecycle that has recorded the deletion of this invitation's account (by its id), nil when none has.
+// deletedWith is the UserLifecycle that has recorded the deletion of this invitation's account (by its id), or that the account was gone
+// already (spec.deletedAccountID); nil when none has.
 func (r *Reconciler) deletedWith(ctx context.Context, inv *v1alpha1.AccountInvitation) (*userlifecyclev1alpha1.UserLifecycle, error) {
 	if inv.Status.KeycloakUserID == "" {
 		return nil, nil
@@ -230,7 +231,7 @@ func (r *Reconciler) deletedWith(ctx context.Context, inv *v1alpha1.AccountInvit
 	}
 	for i := range list.Items {
 		ul := &list.Items[i]
-		if d := ul.Status.AccountDeletion; d != nil && d.IntentRecordedAt != nil && ul.Status.AccountID == inv.Status.KeycloakUserID && strings.EqualFold(ul.Spec.Username, inv.Spec.Username) {
+		if d := ul.Status.AccountDeletion; d != nil && (d.IntentRecordedAt != nil || d.DeletedAt != nil) && ul.Status.AccountID == inv.Status.KeycloakUserID && strings.EqualFold(ul.Spec.Username, inv.Spec.Username) {
 			return ul, nil
 		}
 	}

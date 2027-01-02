@@ -697,11 +697,13 @@ func TestMissingScopeIsNamed(t *testing.T) {
 func TestTheInvitationEndsWithItsAccount(t *testing.T) {
 	for name, c := range map[string]struct {
 		other, unrecorded, blocked bool
+		foundGone                  bool // the account was gone already: no deletion is recorded, and deletedAt is when that was found
 		ends                       bool // with its account, without a withdrawal
 		released                   int
 	}{
 		"the username is blocked":      {blocked: true, ends: true},
 		"no block":                     {ends: true, released: 1},
+		"the account was gone already": {unrecorded: true, foundGone: true, blocked: true, ends: true},
 		"another account":              {other: true, released: 1},
 		"the deletion is not recorded": {unrecorded: true, released: 1},
 	} {
@@ -718,6 +720,8 @@ func TestTheInvitationEndsWithItsAccount(t *testing.T) {
 			ul.Status.AccountDeletion = &userlifecyclev1alpha1.AccountDeletionStatus{State: userlifecyclev1alpha1.AccountDeletionDeleting}
 			if at := metav1.NewTime(w.now); !c.unrecorded {
 				ul.Status.AccountDeletion.IntentRecordedAt = &at
+			} else if c.foundGone {
+				ul.Status.AccountDeletion.State, ul.Status.AccountDeletion.DeletedAt = userlifecyclev1alpha1.AccountDeletionDeleted, &at
 			}
 			if c.blocked {
 				ul.Status.UsernameBlock = &userlifecyclev1alpha1.UsernameBlockStatus{AccountID: a.id}

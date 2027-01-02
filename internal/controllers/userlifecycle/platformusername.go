@@ -193,6 +193,8 @@ func (e *external) usernamesOf(ctx context.Context, cr *userlifecyclev1alpha1.Us
 				own.said = append(own.said, fmt.Sprintf("%q is the username of another account", name))
 			case l.HasUnassigned(name):
 				own.unclear = append(own.unclear, name)
+			case e.gone || (deletionFinished(cr) && foundGone(cr)):
+				own.said = append(own.said, fmt.Sprintf("nobody has signed in as %q, and the account is gone: it is left alone", name))
 			default:
 				own.names = append(own.names, name)
 			}
@@ -681,6 +683,16 @@ func (e *external) retire(ctx context.Context, cr *userlifecyclev1alpha1.UserLif
 		return err
 	}
 	if cr.Status.UsernameRetirement.RetiredAt == nil {
+		if foundGone(cr) {
+			if !e.ul.PlatformUsername.RetireNamed {
+				holdRetirement(cr, userlifecyclev1alpha1.ReasonRetirementNotAvailable, messageNamedOff)
+				return nil
+			}
+			if hold := e.usernameHold(askedAnew(ctx), cr, true); hold != nil {
+				holdRetirement(cr, hold.reason, hold.msg)
+				return hold.err
+			}
+		}
 		if done, err := e.retireUsernames(ctx, cr); err != nil || !done {
 			return err
 		}

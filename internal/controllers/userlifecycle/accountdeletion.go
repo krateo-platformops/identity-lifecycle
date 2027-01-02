@@ -629,7 +629,8 @@ var heldReasons = []string{
 // retirementReasons are the reasons a retirement does not go on for, as the gauge names them; only with userLifecycle.platformUsername.retire.
 var retirementReasons = []string{
 	userlifecyclev1alpha1.ReasonUsernameNamesUnclear, userlifecyclev1alpha1.ReasonUsernameNotRetired, userlifecyclev1alpha1.ReasonRetirementOwnerObjects,
-	userlifecyclev1alpha1.ReasonRetirementAccountExists,
+	userlifecyclev1alpha1.ReasonRetirementAccountExists, userlifecyclev1alpha1.ReasonUsernameTaken, userlifecyclev1alpha1.ReasonUsernameOfAnother, userlifecyclev1alpha1.ReasonUsernameNotProven,
+	userlifecyclev1alpha1.ReasonRetirementNotAvailable,
 	userlifecyclev1alpha1.ReasonRetirementDeclared, userlifecyclev1alpha1.ReasonRetirementObjectsLeft,
 	userlifecyclev1alpha1.ReasonRetirementUnreadable, userlifecyclev1alpha1.ReasonRetirementAuditNotTaken,
 }

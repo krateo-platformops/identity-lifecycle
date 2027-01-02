@@ -711,6 +711,10 @@ setting that is at its default: the controller treats an unset variable as off, 
   value: "true"
 - name: IDENTITY_LIFECYCLE_UL_NAMESPACE_ACCOUNT_ANNOTATION
   value: {{ $pu.namespaceAccountAnnotation | quote }}
+{{- if (($ul.accountDeletion | default dict).requestPolicy | default dict).enabled }}
+- name: IDENTITY_LIFECYCLE_UL_USERNAME_RETIRE_NAMED
+  value: "true"
+{{- end }}
 {{- end }}
 {{- if include "identity-lifecycle.accountList" . }}
 {{- $al := $ul.accountList }}

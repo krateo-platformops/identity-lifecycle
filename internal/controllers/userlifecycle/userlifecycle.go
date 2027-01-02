@@ -518,6 +518,7 @@ type external struct {
 	requests    string         // see connector
 	deleteDue   bool           // this pass: the account is to be deleted (set by Observe, read by Update)
 	retireDue   bool           // this pass: the account is deleted, and its usernames or objects are not done (set by Observe, read by Update)
+	gone        bool           // this pass: the account that spec.deletedAccountID names is gone, and this UserLifecycle is about it (set by Observe)
 	groups      *groupsVerdict // this pass: what Observe found of the person's groups at the provider (nil: the step is off)
 	// seenStored is status.accountDisabledSeenAt as it is stored (nil: not stored).
 	seenStored *metav1.Time
@@ -923,6 +924,13 @@ func (e *external) observe(ctx context.Context, mg resource.Managed) (reconciler
 		return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: false, Diff: "the deletion of the account is to be finished"}, nil
 	}
 
+	if goOn, err := e.observeNamedAccount(ctx, cr); err != nil {
+		return reconciler.ExternalObservation{}, err
+	} else if !goOn {
+		e.excluded.Add(ctx, auditing.ActionReconcile, auditing.ReasonUnchanged, 1)
+		return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: true}, nil
+	}
+
 	// Deactivated: a verdict of an earlier return to Active no longer holds.
 	cr.Status.Conditions = slices.DeleteFunc(cr.Status.Conditions, func(c commonv1.Condition) bool {
 		return c.Type == userlifecyclev1alpha1.TypeAccountEnabled
@@ -1038,7 +1046,13 @@ func (e *external) observe(ctx context.Context, mg resource.Managed) (reconciler
 		}
 	}
 
-	if e.deletionOn() {
+	if e.gone {
+		if ends, err := e.recordFoundGone(ctx, cr, names); err != nil {
+			return reconciler.ExternalObservation{}, err
+		} else if ends {
+			return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: true}, nil
+		}
+	} else if e.deletionOn() {
 		if due := e.observeDeletion(ctx, cr, names, disabled); due {
 			e.deleteDue = true
 			return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: false, Diff: "the account is to be deleted"}, nil

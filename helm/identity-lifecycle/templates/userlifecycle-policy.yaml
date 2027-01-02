@@ -136,7 +136,8 @@ spec:
 {{- end }}
 ---
 # Who may ask for the deletion of a person's account, or take that back. Setting the field when the object is made counts, and so does
-# pointing an object that has it at another account; every other change of such an object goes through.
+# pointing an object that has it at another account; every other change of such an object goes through. The same for spec.deletedAccountID,
+# which the people service does not write.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -169,11 +170,22 @@ spec:
     # The people service can always take a request back, also with people.accountDeletion off.
     - name: withdraws
       expression: {{ printf "!variables.requested && request.userInfo.username == %s" ($service | toJson) | quote }}
+    - name: deletedAccount
+      expression: "has(object.spec.deletedAccountID) ? object.spec.deletedAccountID : ''"
+    - name: deletedAccountBefore
+      expression: "oldObject != null && has(oldObject.spec.deletedAccountID) ? oldObject.spec.deletedAccountID : ''"
+    - name: mayNameDeleted
+      expression: {{ printf "request.userInfo.username in %s || request.userInfo.groups.exists(g, g in %s)" (($request.users | default list) | toJson) (($request.groups | default list) | toJson) | quote }}
   validations:
     - expression: >-
         variables.mayAsk || variables.withdraws || (variables.requested == variables.requestedBefore &&
         (!variables.requested || variables.account == variables.accountBefore))
       message: "the deletion of an account is requested and withdrawn by the people service and the names of userLifecycle.accountDeletion.requestPolicy only"
+      reason: Forbidden
+    - expression: >-
+        variables.mayNameDeleted || (variables.deletedAccount == variables.deletedAccountBefore &&
+        (variables.deletedAccount == '' || variables.account == variables.accountBefore))
+      message: "spec.deletedAccountID is written by the names of userLifecycle.accountDeletion.requestPolicy only"
       reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1
