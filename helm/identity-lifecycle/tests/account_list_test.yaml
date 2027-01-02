@@ -1,0 +1,88 @@
+# userLifecycle.accountList: off by default and without effect; on, the controller gets the address and the login as files.
+suite: account list
+templates:
+  - templates/deployment.yaml
+release:
+  name: il
+  namespace: krateo-system
+set:
+  groupMemberships:
+    kog:
+      configurationRef: {name: keycloak-admin, namespace: krateo-system}
+tests:
+  - it: sets nothing while there is no endpoint
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_UL_ACCOUNT_LIST_ENDPOINT}
+          any: true
+      - notExists: {path: spec.template.spec.volumes}
+      - notExists: {path: "spec.template.spec.containers[0].volumeMounts"}
+
+  - it: mounts the login and names the bucket
+    set:
+      userLifecycle:
+        accountList: {endpoint: "https://s3.example.com", region: eu-1, bucket: accounts, prefix: one, credentials: {secretName: list-login}}
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_UL_ACCOUNT_LIST_ENDPOINT, value: "https://s3.example.com"}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_UL_ACCOUNT_LIST_BUCKET, value: accounts}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_UL_ACCOUNT_LIST_PREFIX, value: one}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_UL_ACCOUNT_LIST_PATH_STYLE, value: "true"}
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_UL_ACCOUNT_LIST_CA_FILE}
+          any: true
+      - equal:
+          path: spec.template.spec.volumes
+          value:
+            - name: account-list
+              secret:
+                secretName: list-login
+                items:
+                  - {key: accessKeyId, path: access-key-id}
+                  - {key: secretAccessKey, path: secret-access-key}
+      - equal:
+          path: spec.template.spec.containers[0].volumeMounts
+          value:
+            - {name: account-list, mountPath: /etc/identity-lifecycle/account-list, readOnly: true}
+
+  - it: mounts a private CA
+    set:
+      userLifecycle:
+        accountList: {endpoint: "https://s3.example.com:9000", region: eu-1, bucket: accounts, credentials: {secretName: list-login}, caBundle: {configMap: storage-ca}}
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: IDENTITY_LIFECYCLE_UL_ACCOUNT_LIST_CA_FILE, value: /etc/identity-lifecycle/account-list-ca/ca.crt}
+      - contains:
+          path: spec.template.spec.volumes
+          content: {name: account-list-ca, configMap: {name: storage-ca, items: [{key: ca.crt, path: ca.crt}]}}
+
+  - it: refuses an endpoint without a bucket
+    set:
+      userLifecycle:
+        accountList: {endpoint: "https://s3.example.com", region: eu-1, credentials: {secretName: list-login}}
+    asserts:
+      - failedTemplate: {errorPattern: "userLifecycle.accountList.bucket is required"}
+
+  - it: refuses an endpoint without a login
+    set:
+      userLifecycle:
+        accountList: {endpoint: "https://s3.example.com", region: eu-1, bucket: accounts}
+    asserts:
+      - failedTemplate: {errorPattern: "userLifecycle.accountList.credentials.secretName is required"}
+
+  - it: refuses an address without https
+    set:
+      userLifecycle:
+        accountList: {endpoint: "http://s3.example.com", region: eu-1, bucket: accounts, credentials: {secretName: list-login}}
+    asserts:
+      - failedTemplate: {errorPattern: "accountList/endpoint|accountList.endpoint"}

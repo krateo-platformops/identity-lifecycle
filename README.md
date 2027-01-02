@@ -2252,7 +2252,7 @@ write is the decision of a request, which Kyverno attributes.
 
 ## OpenAPI documents
 
-The two web interfaces that browser pages call are described by OpenAPI 3.1 documents, served by the services themselves; the version in a document is the program's.
+The three web interfaces that browser pages call are described by OpenAPI 3.1 documents, served by the services themselves; the version in a document is the program's.
 
 ### Access-request intake
 
@@ -2262,7 +2262,11 @@ The two web interfaces that browser pages call are described by OpenAPI 3.1 docu
 
 `GET <groups.prefix>/openapi.json` (by default `/identity/v1/groups/openapi.json`), with the same sign-in and rights as the list of groups. The paths in it carry the configured prefix. The file is [internal/groups/openapi.json](internal/groups/openapi.json).
 
-A route or a field changes together with its document: `go test` fails otherwise.
+### People service
+
+`GET <people.prefix>/openapi.json` (by default `/identity/v1/people/openapi.json`), with the same sign-in and right as the list of people. The paths in it carry the configured prefix, and the request for the deletion of an account is in it only with `people.accountDeletion.enabled`. The file is [internal/people/openapi.json](internal/people/openapi.json).
+
+A route, a field or a code changes together with its document: `go test` fails otherwise.
 
 ## Keycloak 26.8.2 and later: the client needs `kc-admin-api`
 

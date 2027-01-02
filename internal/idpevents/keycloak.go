@@ -49,7 +49,10 @@ type KeycloakSource struct {
 	tokAt time.Time
 }
 
-var _ Source = (*KeycloakSource)(nil)
+var (
+	_ Source      = (*KeycloakSource)(nil)
+	_ AdminSource = (*KeycloakSource)(nil)
+)
 
 func (s *KeycloakSource) token(ctx context.Context, fresh bool) (string, error) {
 	s.mu.Lock()
@@ -92,8 +95,21 @@ func (s *KeycloakSource) client() *idp.Keycloak {
 }
 
 // get reads one resource of the realm's admin API. A 404 is ErrNotFound; any other status that is not 200 is a
-// *StatusError. A 401 is tried once more with a new token.
+// *StatusError. A 401 is tried once more with a new token. No error names the address that was asked: it holds the id of an account.
 func (s *KeycloakSource) get(ctx context.Context, rel string, out any) error {
+	return withoutAddress(s.ask(ctx, rel, out))
+}
+
+// withoutAddress takes the address off the error of a connection, and keeps its cause.
+func withoutAddress(err error) error {
+	var ue *url.Error
+	for errors.As(err, &ue) {
+		err = ue.Err
+	}
+	return err
+}
+
+func (s *KeycloakSource) ask(ctx context.Context, rel string, out any) error {
 	for attempt := 0; ; attempt++ {
 		tok, err := s.token(ctx, attempt > 0)
 		if err != nil {
@@ -136,21 +152,85 @@ func (s *KeycloakSource) UserEvents(ctx context.Context, from int64, max int) ([
 	}
 	var out []UserEvent
 	if err := s.get(ctx, "/events?"+q.Encode(), &out); err != nil {
-		if errors.Is(err, ErrNotFound) {
-			return nil, &StatusError{Code: http.StatusNotFound}
-		}
-		return nil, err
+		return nil, notMissing(err)
 	}
 	return out, nil
 }
 
-// Account implements Source: GET users/<id>. This needs the view-users role; the user is a service account when
-// the answer names the client it belongs to.
+// AdminEvents implements AdminSource: GET admin-events, as UserEvents. No filter by kind: Keycloak answers 500 to a kind it
+// does not know, and a kind this reader does not know is recorded like every other.
+func (s *KeycloakSource) AdminEvents(ctx context.Context, from int64, max int) ([]AdminEvent, error) {
+	q := url.Values{
+		"direction": {"asc"},
+		"dateFrom":  {strconv.FormatInt(from, 10)},
+		"max":       {strconv.Itoa(max)},
+	}
+	var out []AdminEvent
+	if err := s.get(ctx, "/admin-events?"+q.Encode(), &out); err != nil {
+		return nil, notMissing(err)
+	}
+	return out, nil
+}
+
+// notMissing makes a 404 on something a realm always has an error like any other: the realm itself is not there.
+func notMissing(err error) error {
+	if errors.Is(err, ErrNotFound) {
+		return &StatusError{Code: http.StatusNotFound}
+	}
+	return err
+}
+
+// Storing implements AdminSource: GET events/config, which view-events may read.
+func (s *KeycloakSource) Storing(ctx context.Context) (Storing, error) {
+	var out Storing
+	err := s.get(ctx, "/events/config", &out)
+	return out, notMissing(err)
+}
+
+// groupsPage is how many of an account's groups one question asks for.
+const groupsPage = 500
+
+// UserGroups implements AdminSource: GET users/<id>/groups, page by page until the end. view-users may read it.
+func (s *KeycloakSource) UserGroups(ctx context.Context, id string) ([]string, error) {
+	paths := []string{}
+	for first := 0; ; first += groupsPage {
+		var page []struct {
+			Path string `json:"path"`
+		}
+		q := url.Values{"briefRepresentation": {"true"}, "first": {strconv.Itoa(first)}, "max": {strconv.Itoa(groupsPage)}}
+		if err := s.get(ctx, "/users/"+url.PathEscape(id)+"/groups?"+q.Encode(), &page); err != nil {
+			return nil, err
+		}
+		for _, g := range page {
+			paths = append(paths, g.Path)
+		}
+		if len(page) < groupsPage {
+			return paths, nil
+		}
+	}
+}
+
+// GroupPath implements AdminSource: GET groups/<id>. view-users may read it.
+func (s *KeycloakSource) GroupPath(ctx context.Context, id string) (string, error) {
+	var g struct {
+		ID   string `json:"id"`
+		Path string `json:"path"`
+	}
+	if err := s.get(ctx, "/groups/"+url.PathEscape(id), &g); err != nil {
+		return "", err
+	}
+	if g.ID != id || g.Path == "" {
+		return "", errors.New("the identity provider's answer is not about the group that was asked for")
+	}
+	return g.Path, nil
+}
+
+// Account implements Source: GET users/<id>. This needs the view-users role. The answer does not say whether the account
+// is a program's: see Programs.
 func (s *KeycloakSource) Account(ctx context.Context, id string) (Account, error) {
 	var u struct {
-		ID                     string `json:"id"`
-		Username               string `json:"username"`
-		ServiceAccountClientID string `json:"serviceAccountClientId"`
+		ID       string `json:"id"`
+		Username string `json:"username"`
 	}
 	if err := s.get(ctx, "/users/"+url.PathEscape(id), &u); err != nil {
 		return Account{}, err
@@ -158,5 +238,5 @@ func (s *KeycloakSource) Account(ctx context.Context, id string) (Account, error
 	if u.ID != id {
 		return Account{}, errors.New("the identity provider's answer is about another account")
 	}
-	return Account{Name: u.Username, Service: u.ServiceAccountClientID != ""}, nil
+	return Account{Name: u.Username}, nil
 }

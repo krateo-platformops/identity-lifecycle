@@ -17,6 +17,7 @@ on:
   pull_request:
     paths:
       - hack/e2e-groups.sh
+      - hack/e2e-groups-order.py
       - hack/audit-lines.sh
       - hack/openapi-served.py
       - hack/openapi-rows.sh

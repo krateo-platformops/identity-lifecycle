@@ -1,0 +1,29 @@
+{
+  "description": "The same by an administrator of the administration realm: the realm of the actor is stated",
+  "records": [
+    {
+      "timestamp": "2026-12-01T18:00:00Z",
+      "observed_timestamp": "<the time of the call: not fixed>",
+      "event_name": "audit",
+      "severity": "INFO",
+      "body": "idp.account.impersonated success",
+      "attributes": {
+        "event.name": "audit",
+        "krateo.action": "idp.account.impersonated",
+        "krateo.audit.affected_user.name": "alice",
+        "krateo.audit.affected_user.uid": "u-alice",
+        "krateo.audit.identity_provider.actor_realm": "master",
+        "krateo.audit.identity_provider.realm": "example",
+        "krateo.audit.identity_provider.session_sha256": "636f58541e26efcd22321bd7ea2548c79707ccfee85236c8249a0be200fcbd2a",
+        "krateo.audit.incomplete": "actor_class",
+        "krateo.audit.outcome": "success",
+        "krateo.audit.schema_version": "1",
+        "krateo.audit.source_event.id": "00000000-0000-4000-8000-000000000029",
+        "krateo.audit.source_event.type": "IMPERSONATE",
+        "krateo.request.client_address": "192.0.2.20",
+        "user.id": "u-main",
+        "user.name": "main-admin"
+      }
+    }
+  ]
+}

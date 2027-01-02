@@ -1,5 +1,24 @@
 # Log
 
+## 0.37.0
+
+- Groups service: the changes of one group are made one after the other, in every copy of the service. A change that does not get its turn within 15 s is refused with 503 `provider_unavailable` and `Retry-After`. Reads do not wait. A deletion reads the people once more right before it: somebody who came into the group past the service meanwhile is a 409 `people_changed`. Routes, codes and answers are as before. See [groups.md](groups.md#one-change-after-the-other).
+- People service: `GET <people.prefix>/openapi.json` serves its OpenAPI 3.1 document, with the same sign-in and right as the list of people. The request for the deletion of an account is in it only where it is offered. No new setting, and no change to what the other routes answer.
+- UserLifecycle: `userLifecycle.accountList` (new, off by default): the controller can keep a list of blocked and deleted accounts in object storage (the S3 interface, any provider): one object per entry, never overwritten, with the account's id, the realm, what happened and when; no name and no address. A block never waits for the storage; an account is deleted only after the entry that says so is confirmed (`AccountListNotConfirmed`). `status.accountList` (new) lists the entries that are not written yet; gauges and a fixed log line serve an alert. The subcommand `account-list` of the controller's binary (new) reads the list with a login of its own and prints the state of each account. See [end-of-access.md](end-of-access.md#a-list-of-blocked-and-deleted-accounts).
+- Identity provider events reader: `eventsReader.adminEvents.enabled` (new, off by default) also writes the realms' admin events to the audit trail: what an administrator changes in the provider's console and what a program changes through its admin API. Who, when, what kind and the ids of the person and the group; never the content of the change. They have a position of their own, so the switch can be turned on later than the reader, and the first start reads what the provider still holds (`maxAgeDays`). No new right in the cluster or at the provider. See [identity-provider-events.md](identity-provider-events.md#changes-made-by-administrators).
+- `eventsReader.adminEvents.programs` (new, empty): the programs that change things, each by the provider's ids of its client and its account. A listed program is recorded as a program; for everybody else the record says that the kind of the actor is not known.
+- `eventsReader.adminEvents.administrationRealm` (`master`), `.maxLookups` (2000) and `.keptDays` (1), new: whose administrators can act in every realm, how many questions one read asks the provider, and how young a stored event must be for its absence to count as cleared.
+- Identity provider events reader: a session that an administrator opens as another person (`IMPERSONATE`) is recorded as `idp.account.impersonated`, and what happens later in that session names the administrator. The realm should store that type; it is not required. This comes with the update, with or without `adminEvents`.
+- Identity provider events reader: an account is recorded as a program's only when it is on the list above.
+- Identity provider events reader: the waiting for accounts and groups that the provider cannot tell about (an error, a refusal or no answer within a minute) has a limit, sign-ins included: 10 minutes for the first one, a minute for each other one within an hour after that. Then the record is written without the name. So 1,000 different failing accounts hold the reader up for about 17 hours (34 if every try takes its full minute). New metric `identity_provider_events_lookups_given_up_total`. A provider that does not answer at all is waited for without a limit.
+- Identity provider events reader: the log no longer names the address of a question whose connection failed; it held the account's id.
+- The position keeps up to 10,000 event ids for the ordinary events and, apart from them, 5,000 for the admin events; the realms share each.
+- New metrics `identity_provider_admin_events_*`, only with the switch on. They also show whether a realm stores its events and whether stored admin events were cleared.
+- Audit library 0.39.0.
+- **Update:** what reads the audit trail first, then the CRDs chart, then the release. With `userLifecycle.accountList` and `eventsReader.adminEvents` off, the rendered objects change only where `groups.enabled` is on.
+- **Update**, with `groups.enabled`: the chart makes 16 Leases (`<name>-groups-changes-00` to `-15`) and a Role that lets the groups service `get` and `update` them, by name. Its pod has 140 s to stop instead of 100. No new value. Whoever installs the chart must be allowed to create Leases in the release's namespace, and to give that right.
+- **Going back to 0.36.0:** take `userLifecycle.accountList` and `eventsReader.adminEvents` out of the values (the older chart does not know them), then the release only. The CRDs stay. The groups service's Leases and Role go with the release. The position of the admin events stays in its object; the older reader leaves it alone, and a later update goes on from there.
+
 ## 0.36.0
 
 - People service: the deletion of a person's account can be requested and withdrawn (`people.accountDeletion.enabled`, new, off by default). A request ends the person's access in the same step and sets `spec.accountDeletionRequested` of the `UserLifecycle`; the controller deletes the account later. A withdrawal leaves the person without access. While a request is open the person cannot be brought back. Accounts linked to an outside identity provider are refused. The request has a right of its own for the administrators group; a withdrawal takes the right to end access, and stays possible for an open request when the switch is off. The answers show whether a deletion is requested, its date and what holds it back. See [people.md](people.md#deleting-an-account).
@@ -36,6 +55,12 @@
 - With the people service on, delete a `UserLifecycle` that has `status.accountNotFound` once an account has its username: until then the page shows that account as needing a person and changes nothing for it. See [people.md](people.md#a-record-without-an-account).
 - Audit library 0.37.0.
 - **Going back to 0.34.1:** leave `people` out of the values (the older chart does not know it), then the release only; the CRDs and the records stay.
+
+## 0.34.2
+
+- Groups service: the changes of one group are made one after the other, in every copy of the service. A change that does not get its turn within 15 s is refused with 503 `provider_unavailable` and `Retry-After`. Reads do not wait. A deletion reads the people once more right before it: somebody who came into the group past the service meanwhile is a 409 `people_changed`. Routes, codes and answers are as before. See [groups.md](groups.md#one-change-after-the-other).
+- **Update**, with `groups.enabled`: the chart makes 16 Leases (`<name>-groups-changes-00` to `-15`) and a Role that lets the groups service `get` and `update` them, by name. Its pod has 140 s to stop instead of 100. No new value. Whoever installs the chart must be allowed to create Leases in the release's namespace, and to give that right.
+- **Going back to 0.34.1:** the release only; the Leases and the Role go with it.
 
 ## 0.34.1
 

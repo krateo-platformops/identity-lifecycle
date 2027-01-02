@@ -40,6 +40,10 @@ R
     e2e-groups) cat <<'R'
 audit: one group.read record for the refused read
 audit: twelve refused reads within the hour leave ten records
+two copies, add+delete at once: every round is one after the other
+two copies, add+add at once: every round is one after the other
+both orders were met: the deletion first, and the addition first
+a change waits until the Lease has run out, and is made
 R
       ;;
     e2e-accessrequest) cat <<'R'

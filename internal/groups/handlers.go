@@ -279,6 +279,16 @@ func (s *Service) fetch(c *call) (Group, *Refusal) {
 	return Group{}, s.unavailable(err, "the group")
 }
 
+// fetchToChange is fetch for a change: it waits for the turn of this group first.
+func (s *Service) fetchToChange(c *call) (Group, *Refusal) {
+	if id := c.r.PathValue("id"); ValidID(id) {
+		if ref := s.inTurn(c, id); ref != nil {
+			return Group{}, ref
+		}
+	}
+	return s.fetch(c)
+}
+
 func (s *Service) detail(w http.ResponseWriter, c *call) *Refusal {
 	g, ref := s.fetch(c)
 	if ref != nil {
@@ -459,6 +469,10 @@ func (s *Service) create(c *call) (*plan, *Refusal) {
 		if !caps.Nested {
 			return nil, refuse(CodeBadRequest, "this identity provider has no groups inside groups")
 		}
+		// A group made inside another is a change of that one: it must not be deleted meanwhile.
+		if ref := s.inTurn(c, in.ParentID); ref != nil {
+			return nil, ref
+		}
 		g, err := s.Provider.Group(c.ctx, in.ParentID)
 		if err != nil {
 			if isErr(err, ErrNotFound) {
@@ -513,7 +527,7 @@ func (s *Service) describe(c *call) (*plan, *Refusal) {
 	if !DescriptionOK(*in.Description) {
 		return nil, refuse(CodeBadRequest, "a description has at most %d characters", MaxDescription)
 	}
-	g, ref := s.fetch(c)
+	g, ref := s.fetchToChange(c)
 	if ref != nil {
 		return nil, ref
 	}
@@ -596,7 +610,7 @@ func (s *Service) remove(c *call) (*plan, *Refusal) {
 	if pv == "" || err != nil || want < 0 || want > CountCap {
 		return nil, refuse(CodeBadRequest, "people is the number of people you saw in the group, 0 to %d", CountCap)
 	}
-	g, ref := s.fetch(c)
+	g, ref := s.fetchToChange(c)
 	if ref != nil {
 		return nil, ref
 	}
@@ -623,22 +637,57 @@ func (s *Service) remove(c *call) (*plan, *Refusal) {
 		return nil, s.unavailable(err, "the people of the group")
 	}
 	if tooMany {
-		x := refuse(CodeTooManyPeople, "%s has more than %d people and cannot be deleted here: take people out first", g.Name, CountCap)
-		x.Name = g.Name
-		return nil, x
+		return nil, tooManyPeople(g)
 	}
-	now := len(people)
-	if now > want {
-		x := refuse(CodePeopleChanged, "people joined the group since you looked")
-		x.Name, x.Causes = g.Name, []Cause{{Reason: "FieldValueInvalid", Field: "people", Message: strconv.Itoa(now)}}
-		return nil, x
+	if len(people) > want {
+		return nil, peopleChanged(g, len(people))
 	}
 	return &plan{group: g.Name, affected: people, exec: func(ctx context.Context) (int, any, error) {
+		if ref := s.joinedSince(ctx, g, people); ref != nil {
+			return 0, nil, ref
+		}
 		if err := s.Provider.DeleteGroup(ctx, g.ID); err != nil && !isErr(err, ErrNotFound) {
 			return 0, nil, err
 		}
 		return http.StatusNoContent, nil, nil
 	}}, nil
+}
+
+func tooManyPeople(g Group) *Refusal {
+	x := refuse(CodeTooManyPeople, "%s has more than %d people and cannot be deleted here: take people out first", g.Name, CountCap)
+	x.Name = g.Name
+	return x
+}
+
+func peopleChanged(g Group, now int) *Refusal {
+	x := refuse(CodePeopleChanged, "people joined the group since you looked")
+	x.Name, x.Causes = g.Name, []Cause{{Reason: "FieldValueInvalid", Field: "people", Message: strconv.Itoa(now)}}
+	return x
+}
+
+// joinedSince reads the people once more, right before the deletion, and refuses when somebody is there whom the records of
+// the deletion do not name. Changes of this service wait for their turn; one made directly at the identity provider, or by a
+// controller, does not. Somebody who left since is no reason to refuse. What is added after this read goes with the group.
+func (s *Service) joinedSince(ctx context.Context, g Group, named []Person) *Refusal {
+	now, tooMany, err := s.allPeople(ctx, g.ID)
+	switch {
+	case isErr(err, ErrNotFound):
+		return nil // gone already: the deletion finds the same
+	case err != nil:
+		return s.unavailable(err, "the people of the group")
+	case tooMany:
+		return tooManyPeople(g)
+	}
+	known := make(map[string]bool, len(named))
+	for _, p := range named {
+		known[p.ID] = true
+	}
+	for _, p := range now {
+		if !known[p.ID] {
+			return peopleChanged(g, len(now))
+		}
+	}
+	return nil
 }
 
 // allPeople reads every person of the group (at most CountCap; tooMany when there are more).
@@ -674,7 +723,7 @@ func (s *Service) addPerson(c *call) (*plan, *Refusal) {
 	if in.Username == "" || len(in.Username) > 255 {
 		return nil, refuse(CodeBadRequest, "the body is {\"username\": \"...\"}")
 	}
-	g, ref := s.fetch(c)
+	g, ref := s.fetchToChange(c)
 	if ref != nil {
 		return nil, ref
 	}
@@ -734,7 +783,7 @@ func (s *Service) addPerson(c *call) (*plan, *Refusal) {
 }
 
 func (s *Service) removePerson(c *call) (*plan, *Refusal) {
-	g, ref := s.fetch(c)
+	g, ref := s.fetchToChange(c)
 	if ref != nil {
 		return nil, ref
 	}

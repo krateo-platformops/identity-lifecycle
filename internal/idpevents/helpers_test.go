@@ -297,7 +297,7 @@ func loadFixture(t *testing.T) []UserEvent {
 var planted = []string{
 	"TYPED.Alice", "TYPED.Bob", "TYPED.Nobody", "PLANTED-CODE", "PLANTED-STATE", "PLANTED-TOKEN", "PLANTED-SESSION",
 	"PLANTED-CREDENTIAL-ID", "PLANTED-OLD-VALUE", "PLANTED-NEW-VALUE", "PLANTED-DEPT", "https://app.example.com", "alice@example.com", "old@example.com", "x=y",
-	"TYPED.OldAlice", "nobody@example.com", "example-session-1", "example-session-2",
+	"PLANTED-CONTENT", "PLANTED-DETAIL", "TYPED.OldAlice", "nobody@example.com", "example-session-1", "example-session-2",
 }
 
 // leaks returns the planted values found in text.

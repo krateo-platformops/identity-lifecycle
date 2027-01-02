@@ -43,7 +43,7 @@ const (
 const auditShutdownTimeout = 10 * time.Second
 
 // stuckAfter is how long the loop may go without a sign of life before liveness fails. The loop beats every few
-// seconds, also while it waits for a provider or a collector that is away.
+// seconds, also while it waits for a provider or a collector that is away, and after each look-up, which ends within lookupLimit.
 const stuckAfter = 15 * time.Minute
 
 // Health is what the liveness and status answers say.
@@ -55,13 +55,13 @@ type Health struct {
 	readers []*RealmReader
 }
 
-// Beat records a sign of life of one realm's loop.
-func (h *Health) Beat(realm string) {
+// Beat records a sign of life of one reader's loop, named by its key.
+func (h *Health) Beat(key string) {
 	h.mu.Lock()
 	if h.beats == nil {
 		h.beats = map[string]time.Time{}
 	}
-	h.beats[realm] = time.Now()
+	h.beats[key] = time.Now()
 	h.mu.Unlock()
 }
 
@@ -73,8 +73,8 @@ func (h *Health) SetLeading(v bool) {
 	h.mu.Unlock()
 }
 
-// Alive is false only for a process that holds the lease and in which the loop of some realm has not moved for
-// stuckAfter: one stuck realm is not hidden by a healthy one. Being behind is not a reason to be killed: the pod is
+// Alive is false only for a process that holds the lease and in which some reader's loop has not moved for
+// stuckAfter: one stuck reader is not hidden by a healthy one. Being behind is not a reason to be killed: the pod is
 // waiting for something, and a restart would not help.
 func (h *Health) Alive() bool {
 	h.mu.Lock()
@@ -83,7 +83,7 @@ func (h *Health) Alive() bool {
 		return true
 	}
 	for _, r := range h.readers {
-		last, ok := h.beats[r.Realm]
+		last, ok := h.beats[r.Key()]
 		if !ok || last.Before(h.started) {
 			last = h.started
 		}
@@ -95,7 +95,9 @@ func (h *Health) Alive() bool {
 }
 
 type realmStatus struct {
-	Realm              string `json:"realm"`
+	Realm string `json:"realm"`
+	// Events is "admin" for the reader of a realm's admin events; it is left out for the user events.
+	Events             string `json:"events,omitempty"`
 	Behind             bool   `json:"behind"`
 	LagSeconds         int64  `json:"lagSeconds"`
 	PositionTime       string `json:"positionTime,omitempty"`
@@ -108,6 +110,9 @@ func (h *Health) status() []realmStatus {
 	out := make([]realmStatus, 0, len(h.readers))
 	for _, r := range h.readers {
 		s := realmStatus{Realm: r.Realm, Behind: r.Behind(), LagSeconds: int64(r.Lag().Seconds()), BehindLimitSeconds: int64(r.Set.BehindAfter.Seconds())}
+		if _, ok := r.Feed.(*AdminFeed); ok {
+			s.Events = "admin"
+		}
 		if t := r.PositionTime(); t > 0 {
 			s.PositionTime = time.UnixMilli(t).UTC().Format(time.RFC3339)
 		}
@@ -193,6 +198,19 @@ func Main(_ []string, build string) int {
 	store := &KubeStore{ConfigMaps: cs.CoreV1().ConfigMaps(cfg.Namespace), Name: cfg.PositionName}
 
 	health := &Health{}
+	var programs *Programs
+	var adminCounts *AdminMetrics
+	if cfg.Admin.Enabled {
+		programs = NewPrograms(cfg.Admin.Programs, time.Now(), logger)
+		if adminCounts, err = NewAdminMetrics(reg); err == nil {
+			err = adminCounts.RegisterPrograms(reg, programs)
+		}
+		if err != nil {
+			logger.Error("Cannot register the metrics of the admin events", "error", err.Error())
+			return 1
+		}
+	}
+	sources := make([]*KeycloakSource, 0, len(cfg.Realms))
 	for _, rc := range cfg.Realms {
 		secret, err := os.ReadFile(rc.SecretFile)
 		if err != nil || strings.TrimSpace(string(secret)) == "" {
@@ -201,12 +219,24 @@ func Main(_ []string, build string) int {
 		}
 		kcOpts := RealmOpts(rc, strings.TrimSpace(string(secret)), cfg.CAFile)
 		kc := idp.NewKeycloak(kcOpts)
-		r := NewRealmReader(rc.Realm, &KeycloakSource{KC: kc, SecretFile: rc.SecretFile, Opts: kcOpts}, sink, store, cfg.Settings, logger, metrics)
+		src := &KeycloakSource{KC: kc, SecretFile: rc.SecretFile, Opts: kcOpts}
+		sources = append(sources, src)
+		r := NewRealmReader(rc.Realm, src, sink, store, cfg.Settings, logger, metrics)
+		r.Feed = userFeed{src: src, programs: programs}
 		if err := metrics.RegisterRealm(reg, r, cfg.Settings.BehindAfter); err != nil {
 			logger.Error("Cannot register the metrics of a realm", "realm", rc.Realm, "error", err.Error())
 			return 1
 		}
 		health.readers = append(health.readers, r)
+	}
+	if cfg.Admin.Enabled {
+		for _, r := range adminReaders(cfg, sources, programs, sink, store, logger, adminCounts) {
+			if err := adminCounts.RegisterRealm(reg, r, cfg.Settings.BehindAfter); err != nil {
+				logger.Error("Cannot register the metrics of a realm's admin events", "realm", r.Realm, "error", err.Error())
+				return 1
+			}
+			health.readers = append(health.readers, r)
+		}
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
@@ -231,11 +261,11 @@ func Main(_ []string, build string) int {
 				working.Store(true)
 				defer close(finished)
 				health.SetLeading(true)
-				logger.Info(fmt.Sprintf("Starting the identity provider events reader (%s)", build), "realms", len(health.readers))
+				logger.Info(fmt.Sprintf("Starting the identity provider events reader (%s)", build), "realms", len(cfg.Realms), "admin_events", cfg.Admin.Enabled)
 				var wg sync.WaitGroup
 				for _, r := range health.readers {
 					wg.Add(1)
-					go func() { defer wg.Done(); r.Run(lctx, func() { health.Beat(r.Realm) }) }()
+					go func() { defer wg.Done(); r.Run(lctx, func() { health.Beat(r.Key()) }) }()
 				}
 				wg.Wait()
 			},
@@ -265,6 +295,31 @@ func Main(_ []string, build string) int {
 		return 1
 	}
 	return 0
+}
+
+// adminReaders makes the readers of the admin events, one for each realm. When the administration realm is one of them, its
+// client is also asked for the names of its administrators who act in the other realms.
+func adminReaders(cfg Config, sources []*KeycloakSource, programs *Programs, sink Sink, store PositionStore, logger *slog.Logger, m *AdminMetrics) []*RealmReader {
+	var administrators AccountSource
+	for i, rc := range cfg.Realms {
+		if rc.Realm == cfg.Admin.AdministrationRealm {
+			administrators = sources[i]
+		}
+	}
+	var counts *Metrics
+	if m != nil {
+		counts = m.Metrics
+	}
+	set := cfg.Settings
+	set.MaxIDs = cfg.Admin.MaxIDs
+	out := make([]*RealmReader, 0, len(cfg.Realms))
+	for i, rc := range cfg.Realms {
+		out = append(out, NewAdminReader(rc.Realm, &AdminFeed{
+			Src: sources[i], Programs: programs, AdministrationRealm: cfg.Admin.AdministrationRealm, Administrators: administrators,
+			MaxLookups: cfg.Admin.MaxLookups, KeptFor: cfg.Admin.KeptFor, Log: logger, Metrics: m,
+		}, sink, store, set, logger, counts))
+	}
+	return out
 }
 
 // serve starts the health and metrics listeners; the function it returns shuts them down.

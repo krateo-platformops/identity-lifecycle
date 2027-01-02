@@ -2,6 +2,7 @@ package idpevents
 
 import (
 	"context"
+	"errors"
 	"time"
 )
 
@@ -35,7 +36,8 @@ func Wait(ctx context.Context, d time.Duration, beat func()) {
 }
 
 // Run passes over the realm again and again until ctx is done. After a failed pass it waits with a growing back-off
-// (2 seconds up to 5 minutes) and tries again from the stored position, so nothing is skipped. beat tells the health
+// (2 seconds up to 5 minutes) and tries again from the stored position, so nothing is skipped. An event that waits for a look-up has
+// pauses of its own, which begin with the shortest and end with the time it is waited for. beat tells the health
 // check that the loop is alive; it is called at least every few seconds, also while waiting.
 func (r *RealmReader) Run(ctx context.Context, beat func()) {
 	r.Beat = beat
@@ -47,9 +49,14 @@ func (r *RealmReader) Run(ctx context.Context, beat func()) {
 		}
 		_, err := r.Pass(ctx)
 		wait := r.Set.Poll
+		var f *failedLookup
 		switch {
 		case ctx.Err() != nil:
 			return
+		case errors.As(err, &f) && f.retryIn > 0:
+			// The provider answers, one of its answers is missing.
+			wait, backoff = f.retryIn, minBackoff
+			r.logger().Warn("An event waits for a look-up that failed; trying again", "realm", r.Realm, "error", err.Error(), "retry_in", wait.String())
 		case err != nil:
 			r.logger().Warn("A pass failed; trying again from the stored position", "realm", r.Realm, "error", err.Error(), "retry_in", backoff.String())
 			wait = backoff

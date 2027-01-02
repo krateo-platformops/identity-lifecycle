@@ -225,8 +225,9 @@ func run(logger *slog.Logger, build string) (int, error) {
 		Allowed: func(ctx context.Context, id serve.Identity, what authorizationv1.ResourceAttributes) (bool, error) {
 			return serve.Review(ctx, kube, id, what)
 		},
-		Names: platform,
-		Log:   logger,
+		Names:   platform,
+		Log:     logger,
+		Version: build,
 	}
 	reg := prometheus.NewRegistry()
 	acks := auditing.NewAcks()

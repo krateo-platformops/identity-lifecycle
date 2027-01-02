@@ -301,6 +301,106 @@ spec:
                   account is found by it from then on: renamed, it is still disabled. The username can later belong to another account (a rename, an
                   account made again): that one is never disabled, enabled or de-provisioned by this UserLifecycle. Removed when the user is Active again.
                 type: string
+              accountList:
+                description: 'AccountList: the entries about this person''s account
+                  in the account list. Only with userLifecycle.accountList.'
+                properties:
+                  last:
+                    description: |-
+                      Last is the newest entry that was noted for this person. It is a record of what happened then: deletion-begun stays when the deletion
+                      is held back or taken back afterwards. What holds for the deletion now is in status.accountDeletion.
+                    properties:
+                      accountID:
+                        maxLength: 255
+                        type: string
+                      at:
+                        description: At is when it happened; always later than the
+                          entry before it.
+                        format: date-time
+                        type: string
+                      kind:
+                        description: 'Kind: blocked, unblocked, deletion-begun or
+                          deleted.'
+                        enum:
+                        - blocked
+                        - unblocked
+                        - deletion-begun
+                        - deleted
+                        type: string
+                      notedAt:
+                        description: NotedAt is when the entry was noted here.
+                        format: date-time
+                        type: string
+                      realm:
+                        maxLength: 255
+                        type: string
+                      writtenAt:
+                        description: 'WrittenAt is when the object storage confirmed
+                          the entry. Missing: not yet.'
+                        format: date-time
+                        type: string
+                    required:
+                    - accountID
+                    - at
+                    - kind
+                    - notedAt
+                    - realm
+                    type: object
+                  message:
+                    maxLength: 1024
+                    type: string
+                  pending:
+                    description: Pending are the entries that are not confirmed yet,
+                      the oldest first. They are sent again until they are.
+                    items:
+                      description: AccountListEntry is one entry of the account list.
+                        It carries no name and no address.
+                      properties:
+                        accountID:
+                          maxLength: 255
+                          type: string
+                        at:
+                          description: At is when it happened; always later than the
+                            entry before it.
+                          format: date-time
+                          type: string
+                        kind:
+                          description: 'Kind: blocked, unblocked, deletion-begun or
+                            deleted.'
+                          enum:
+                          - blocked
+                          - unblocked
+                          - deletion-begun
+                          - deleted
+                          type: string
+                        notedAt:
+                          description: NotedAt is when the entry was noted here.
+                          format: date-time
+                          type: string
+                        realm:
+                          maxLength: 255
+                          type: string
+                        writtenAt:
+                          description: 'WrittenAt is when the object storage confirmed
+                            the entry. Missing: not yet.'
+                          format: date-time
+                          type: string
+                      required:
+                      - accountID
+                      - at
+                      - kind
+                      - notedAt
+                      - realm
+                      type: object
+                    maxItems: 32
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  reason:
+                    description: Reason and Message say why the last try to write
+                      a pending entry failed.
+                    maxLength: 128
+                    type: string
+                type: object
               accountNotFound:
                 description: |-
                   AccountNotFound: the identity provider answered that it has no account of this username, and none was noted in accountID before.

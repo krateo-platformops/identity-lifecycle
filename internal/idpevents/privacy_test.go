@@ -60,7 +60,7 @@ func TestTheRealLibraryAcceptsEveryRecordAndNothingPlantedReachesARecordOrALog(t
 	for id, name := range map[string]string{"u-alice": "alice", "u-bob": "bob"} {
 		h.src.accounts[id] = Account{Name: name}
 	}
-	h.src.accounts["u-svc"] = Account{Name: "service-account-example-job", Service: true}
+	h.src.accounts["u-svc"] = Account{Name: "service-account-example-job"}
 	sink, c := realSink()
 	r := NewRealmReader("example", h.src, sink, h.store, h.r.Set, h.logs.logger(), nil)
 	r.Now = h.clock.now

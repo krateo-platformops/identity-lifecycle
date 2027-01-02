@@ -23,9 +23,23 @@ type RealmConfig struct {
 	Insecure   bool   `json:"insecure"`
 }
 
+// AdminConfig are the settings of the admin events.
+type AdminConfig struct {
+	// Enabled: the admin events of every listed realm are read too.
+	Enabled bool
+	// AdministrationRealm is the realm whose administrators can act in every other one.
+	AdministrationRealm string
+	Programs            []Program
+	MaxLookups          int
+	KeptFor             time.Duration
+	// MaxIDs is Settings.MaxIDs for the admin events.
+	MaxIDs int
+}
+
 // Config is what the reader is started with.
 type Config struct {
 	Realms       []RealmConfig
+	Admin        AdminConfig
 	Settings     Settings
 	PositionName string
 	LeaseName    string
@@ -40,13 +54,16 @@ type Config struct {
 
 // Limits of the settings. The audit store refuses an insert that touches more than 100 days at once.
 const (
-	maxBatchDays   = 90
-	maxBatchSize   = 2000
-	idsInPosition  = 10000
-	minOverlap     = time.Minute
-	maxOverlap     = time.Hour
-	maxPoll        = time.Hour
-	minBehindAfter = time.Minute
+	maxBatchDays = 90
+	maxBatchSize = 2000
+	// The ids the one object of the positions can keep, for the user events and for the admin events: each kind has its own share, and
+	// the realms share it. An entry is about 63 bytes, so both together stay below the 1 MiB an object may have.
+	userIDsInPosition  = 10000
+	adminIDsInPosition = 5000
+	minOverlap         = time.Minute
+	maxOverlap         = time.Hour
+	maxPoll            = time.Hour
+	minBehindAfter     = time.Minute
 )
 
 func envDuration(get func(string) string, name string, def time.Duration) (time.Duration, error) {
@@ -150,7 +167,11 @@ func ConfigFrom(get func(string) string) (Config, error) {
 	}
 	s.MaxBatchSpan = time.Duration(days) * 24 * time.Hour
 	s.MaxAge = time.Duration(age) * 24 * time.Hour
-	s.MaxIDs = idsInPosition / len(c.Realms)
+	if err := adminConfig(&c, get); err != nil {
+		return c, err
+	}
+	s.MaxIDs = userIDsInPosition / len(c.Realms)
+	c.Admin.MaxIDs = adminIDsInPosition / len(c.Realms)
 
 	c.PositionName = envString(get, "POSITION_NAME", "")
 	c.LeaseName = envString(get, "LEASE_NAME", "")
@@ -163,4 +184,72 @@ func ConfigFrom(get func(string) string) (Config, error) {
 		return c, errors.New("POSITION_NAME, LEASE_NAME and POD_NAMESPACE are required: the chart sets them")
 	}
 	return c, nil
+}
+
+// Limits of the settings of the admin events.
+const (
+	defaultLookups = 2000
+	minLookups     = 10
+	maxLookups     = 100000
+	maxPrograms    = 50
+	maxProgramName = 63
+)
+
+// adminConfig reads the settings of the admin events. They are read only when these are switched on.
+func adminConfig(c *Config, get func(string) string) error {
+	a := &c.Admin
+	a.Enabled = strings.EqualFold(envString(get, "ADMIN_EVENTS", "false"), "true")
+	if !a.Enabled {
+		return nil
+	}
+	a.AdministrationRealm = envString(get, "ADMINISTRATION_REALM", "master")
+	if !ValidRealmKey(a.AdministrationRealm) {
+		return fmt.Errorf("%sADMINISTRATION_REALM: letters, digits, '-', '_' and '.' only", EnvPrefix)
+	}
+	keys := map[string]bool{}
+	for _, r := range c.Realms {
+		keys[r.Realm] = true
+	}
+	for i, r := range c.Realms {
+		k := AdminPositionKey(r.Realm)
+		if !ValidRealmKey(k) || keys[k] {
+			return fmt.Errorf("%sREALMS[%d].realm: %q is needed for the position of this realm's admin events, and it is too long or the name of another listed realm", EnvPrefix, i, k)
+		}
+	}
+	var err error
+	if a.MaxLookups, err = envInt(get, "ADMIN_MAX_LOOKUPS", defaultLookups); err != nil {
+		return err
+	}
+	if a.MaxLookups < minLookups || a.MaxLookups > maxLookups {
+		return fmt.Errorf("%sADMIN_MAX_LOOKUPS: between %d and %d", EnvPrefix, minLookups, maxLookups)
+	}
+	days, err := envInt(get, "ADMIN_KEPT_DAYS", 1)
+	if err != nil {
+		return err
+	}
+	if days < 0 || days > 36500 {
+		return errors.New(EnvPrefix + "ADMIN_KEPT_DAYS: 0 (do not look) or a number of days")
+	}
+	a.KeptFor = time.Duration(days) * 24 * time.Hour
+	if raw := strings.TrimSpace(get(EnvPrefix + "PROGRAMS")); raw != "" {
+		if err := json.Unmarshal([]byte(raw), &a.Programs); err != nil {
+			return fmt.Errorf("%sPROGRAMS: not a JSON list of programs", EnvPrefix)
+		}
+	}
+	if len(a.Programs) > maxPrograms {
+		return fmt.Errorf("%sPROGRAMS: at most %d", EnvPrefix, maxPrograms)
+	}
+	names, accounts := map[string]bool{}, map[string]bool{}
+	for i, p := range a.Programs {
+		switch {
+		case p.Name == "" || len(p.Name) > maxProgramName || p.ClientID == "" || p.AccountID == "":
+			return fmt.Errorf("%sPROGRAMS[%d]: name (at most %d characters), clientId and accountId are required", EnvPrefix, i, maxProgramName)
+		case names[p.Name]:
+			return fmt.Errorf("%sPROGRAMS[%d].name: listed twice", EnvPrefix, i)
+		case accounts[p.AccountID]:
+			return fmt.Errorf("%sPROGRAMS[%d].accountId: listed twice", EnvPrefix, i)
+		}
+		names[p.Name], accounts[p.AccountID] = true, true
+	}
+	return nil
 }

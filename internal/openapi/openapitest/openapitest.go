@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
@@ -235,6 +236,12 @@ func compareType(at string, s map[string]any, t reflect.Type, bindings map[strin
 		b, ok := bindings[name]
 		if !ok || b.Type == nil || reflect.TypeOf(b.Type) != t {
 			return []string{fmt.Sprintf("%s: refers to %s, the field is a %s", at, name, t)}
+		}
+		return nil
+	}
+	if t == reflect.TypeFor[time.Time]() {
+		if text(s["type"]) != "string" || text(s["format"]) != "date-time" {
+			return []string{fmt.Sprintf("%s: type %v format %v, the field is a time", at, s["type"], s["format"])}
 		}
 		return nil
 	}

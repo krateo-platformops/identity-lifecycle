@@ -162,6 +162,18 @@ spec:
               value: {{ .maxAgeDays | quote }}
             - name: IDENTITY_LIFECYCLE_EVENTS_BEHIND_AFTER
               value: {{ .behindAfter | quote }}
+            {{- if (default dict .adminEvents).enabled }}
+            - name: IDENTITY_LIFECYCLE_EVENTS_ADMIN_EVENTS
+              value: "true"
+            - name: IDENTITY_LIFECYCLE_EVENTS_ADMINISTRATION_REALM
+              value: {{ .adminEvents.administrationRealm | quote }}
+            - name: IDENTITY_LIFECYCLE_EVENTS_PROGRAMS
+              value: {{ toJson (default list .adminEvents.programs) | quote }}
+            - name: IDENTITY_LIFECYCLE_EVENTS_ADMIN_MAX_LOOKUPS
+              value: {{ int .adminEvents.maxLookups | quote }}
+            - name: IDENTITY_LIFECYCLE_EVENTS_ADMIN_KEPT_DAYS
+              value: {{ int .adminEvents.keptDays | quote }}
+            {{- end }}
             {{- if include "identity-lifecycle.keycloakCA" $ }}
             # The private CA, for the realms whose address is https and not insecure; another realm works as before.
             - name: IDENTITY_LIFECYCLE_EVENTS_CA_FILE

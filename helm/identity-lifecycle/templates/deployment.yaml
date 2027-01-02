@@ -181,7 +181,7 @@ spec:
             - name: metrics
               containerPort: 8080
           resources: {{ include "identity-lifecycle.yaml" (dict "key" "resources" "value" .Values.resources) }}
-          {{- if or .Values.accessRequest.enabled (include "identity-lifecycle.keycloakCA" .) (include "identity-lifecycle.controllerAsksPeopleAuthn" .) }}
+          {{- if or .Values.accessRequest.enabled (include "identity-lifecycle.keycloakCA" .) (include "identity-lifecycle.controllerAsksPeopleAuthn" .) (include "identity-lifecycle.accountList" .) }}
           volumeMounts:
             {{- if .Values.accessRequest.enabled }}
             {{- include "identity-lifecycle.accessRequestMounts" .Values.accessRequest | nindent 12 }}
@@ -207,8 +207,19 @@ spec:
               mountPath: /etc/identity-lifecycle/keycloak-ca
               readOnly: true
             {{- end }}
+            {{- if include "identity-lifecycle.accountList" . }}
+            # Directory mounts, never subPath, so that a renewed login or CA arrives without a restart.
+            - name: account-list
+              mountPath: /etc/identity-lifecycle/account-list
+              readOnly: true
+            {{- if (.Values.userLifecycle.accountList.caBundle | default dict).configMap }}
+            - name: account-list-ca
+              mountPath: /etc/identity-lifecycle/account-list-ca
+              readOnly: true
+            {{- end }}
+            {{- end }}
           {{- end }}
-      {{- if or .Values.accessRequest.enabled (include "identity-lifecycle.keycloakCA" .) (include "identity-lifecycle.controllerAsksPeopleAuthn" .) }}
+      {{- if or .Values.accessRequest.enabled (include "identity-lifecycle.keycloakCA" .) (include "identity-lifecycle.controllerAsksPeopleAuthn" .) (include "identity-lifecycle.accountList" .) }}
       volumes:
         {{- if .Values.accessRequest.enabled }}
         {{- include "identity-lifecycle.accessRequestVolumes" .Values.accessRequest | nindent 8 }}
@@ -245,5 +256,26 @@ spec:
             items:
               - key: {{ required "identityProvider.caBundle.key is required with caBundle.configMap" .Values.identityProvider.caBundle.key | quote }}
                 path: ca.crt
+        {{- end }}
+        {{- with (.Values.userLifecycle | default dict).accountList }}
+        {{- if .endpoint }}
+        # The login of the object storage that holds the account list.
+        - name: account-list
+          secret:
+            secretName: {{ .credentials.secretName | quote }}
+            items:
+              - key: {{ .credentials.accessKeyIdKey | quote }}
+                path: access-key-id
+              - key: {{ .credentials.secretAccessKeyKey | quote }}
+                path: secret-access-key
+        {{- if (.caBundle | default dict).configMap }}
+        - name: account-list-ca
+          configMap:
+            name: {{ .caBundle.configMap | quote }}
+            items:
+              - key: {{ required "userLifecycle.accountList.caBundle.key is required with caBundle.configMap" .caBundle.key | quote }}
+                path: ca.crt
+        {{- end }}
+        {{- end }}
         {{- end }}
       {{- end }}

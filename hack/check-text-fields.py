@@ -45,6 +45,7 @@ FULL = {
         "admissionPolicy": {"enabled": True}, "providerGroups": {"enabled": True, "keep": ["/staff"], "removedKept": "721h"},
         "search": "everywhere", "sessionLifetimeSeconds": 3600, "accountDeletion": {"afterAccessEnded": "48h", "afterRequested": "25h",
                             "requestPolicy": {"enabled": True, "users": ["admin"], "groups": ["/admins"]}},
+        "accountList": {"endpoint": "https://s3.example.com", "region": "r", "bucket": "accounts", "prefix": "one", "credentials": {"secretName": "s3"}, "caBundle": {"configMap": "ca"}},
         "membershipOwnerLabel": "example.com/owner-id",
         "platformUsername": {"block": True, "retire": True, "crdVerified": True, "namespaceAccountAnnotation": "example.com/account-id"}},
     "groupMemberships": {
@@ -86,7 +87,8 @@ FULL = {
         "authn": {"url": "https://authn.example.com", "usernameLookupCRDVerified": True, "caBundle": {"configMap": "ca"}},
         "administrators": {"group": "/people"}, "protected": {"usernames": ["emergency"], "groups": ["/emergency"]}, "accountDeletion": {"enabled": True},
         "networkPolicy": {"extraFrom": PEERS, "snowplow": {"enabled": True, "namespace": "s", "podLabels": {"a": "b"}}}},
-    "eventsReader": {"enabled": True, "realms": [{"realm": "r", "url": "https://kc.example.com", "clientId": "c", "clientSecretRef": SECRET}]},
+    "eventsReader": {"enabled": True, "realms": [{"realm": "r", "url": "https://kc.example.com", "clientId": "c", "clientSecretRef": SECRET}],
+        "adminEvents": {"enabled": True, "programs": [{"name": "n", "clientId": "c", "accountId": "a"}]}},
 }
 # The texts of the CRM copy that are only written without the versions of accessRequest.consent.
 NO_CONSENT = copy.deepcopy(FULL)
@@ -97,7 +99,7 @@ for feature in ("accessRequest", "accountInvitation", "agentClientRequests"):
     PEOPLE_ALONE[feature]["enabled"] = False
 # The chart looks at the beginning of these texts, or at a name that must be there: what an ordinary text looks like, and what goes with it.
 BEGINNING = {"accessRequest.group": "/", "accessRequest.keycloak.url": "https://", "accessRequest.consent.processing.versions.0.texts.0.noticeUrl": "https://",
-             "people.prefix": "/", "people.administrators.group": "/", "people.protected.groups.0": "/"}
+             "userLifecycle.accountList.endpoint": "https://", "people.prefix": "/", "people.administrators.group": "/", "people.protected.groups.0": "/"}
 # The chart compares these texts with an entry of another list: the text goes there as well. The entries are the second ones of their lists, so
 # that a text in the first ones changes nothing here.
 ALSO = {"people.lifecycle.identityProvider.baseURL": ("identityProvider", "allowedAddresses", 1, "baseURL"),

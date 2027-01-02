@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -30,7 +31,9 @@ type fakeKeycloak struct {
 	reject   int // answer 401 to this many admin calls
 	users    map[string]string
 	events   []byte
-	requests []string // "METHOD path?query" of every admin call
+	answers  map[string]string  // by path, for everything else
+	onGet    func(n int) string // the answer to the n-th admin call for a path in answers, when set
+	requests []string           // "METHOD path?query" of every admin call
 	auths    []string
 	secrets  []string // the client secret of every token request
 }
@@ -55,6 +58,14 @@ func (f *fakeKeycloak) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.URL.Path == "/admin/realms/example/events":
 		_, _ = w.Write(f.events)
+	case f.answers[r.URL.Path] != "":
+		body := f.answers[r.URL.Path]
+		if f.onGet != nil {
+			body = f.onGet(len(f.requests))
+		}
+		_, _ = w.Write([]byte(body))
+	case strings.HasPrefix(r.URL.Path, "/admin/realms/example/groups/"):
+		w.WriteHeader(http.StatusNotFound)
 	case strings.HasPrefix(r.URL.Path, "/admin/realms/example/users/"):
 		id := strings.TrimPrefix(r.URL.Path, "/admin/realms/example/users/")
 		body, ok := f.users[id]
@@ -98,10 +109,10 @@ func TestTheEventsAreAskedOldestFirstFromAMillisecondWithNoTypeFilter(t *testing
 	}
 }
 
-func TestAnAccountIsLookedUpByIdAndAServiceAccountIsRecognisedByItsClient(t *testing.T) {
+func TestAnAccountIsLookedUpById(t *testing.T) {
 	f := &fakeKeycloak{users: map[string]string{
 		"u-1":   `{"id":"u-1","username":"alice","email":"alice@example.com"}`,
-		"u-svc": `{"id":"u-svc","username":"service-account-job","serviceAccountClientId":"job"}`,
+		"u-svc": `{"id":"u-svc","username":"service-account-job"}`,
 		"u-x":   `{"id":"another","username":"mallory"}`,
 	}}
 	src := newKeycloakSource(t, f)
@@ -109,7 +120,7 @@ func TestAnAccountIsLookedUpByIdAndAServiceAccountIsRecognisedByItsClient(t *tes
 	if a, err := src.Account(ctx, "u-1"); err != nil || a != (Account{Name: "alice"}) {
 		t.Fatalf("%+v %v", a, err)
 	}
-	if a, err := src.Account(ctx, "u-svc"); err != nil || !a.Service {
+	if a, err := src.Account(ctx, "u-svc"); err != nil || a != (Account{Name: "service-account-job"}) {
 		t.Fatalf("%+v %v", a, err)
 	}
 	if _, err := src.Account(ctx, "u-gone"); !errors.Is(err, ErrNotFound) {
@@ -278,5 +289,79 @@ func TestTheCAFileComesFromTheEnvironment(t *testing.T) {
 	env[EnvPrefix+"CA_FILE"] = "/etc/identity-lifecycle/keycloak-ca/ca.crt"
 	if c, err = ConfigFrom(func(k string) string { return env[k] }); err != nil || c.CAFile != "/etc/identity-lifecycle/keycloak-ca/ca.crt" {
 		t.Fatalf("set: %v %q", err, c.CAFile)
+	}
+}
+
+// A connection that fails: the error of net/http names the whole address, and the address holds the account's id.
+func TestAFailedConnectionNamesNoAddressAndNoAccount(t *testing.T) {
+	const id = "f:directory:erika.example"
+	for name, fail := range map[string]func(http.ResponseWriter, *http.Request){
+		"closes the connection": func(w http.ResponseWriter, _ *http.Request) {
+			if c, _, err := w.(http.Hijacker).Hijack(); err == nil {
+				_ = c.Close()
+			}
+		},
+		"does not answer in time": func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := &fakeKeycloak{events: []byte(`[{"id":"e1","time":` + strconv.FormatInt(at(0), 10) + `,"type":"LOGIN","clientId":"app","userId":"` + id + `"}]`)}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.Contains(r.URL.Path, "/users/") || strings.Contains(r.URL.Path, "/groups/") {
+					fail(w, r)
+					return
+				}
+				f.ServeHTTP(w, r)
+			}))
+			t.Cleanup(srv.Close)
+			src := &KeycloakSource{KC: idp.NewKeycloak(idp.KeycloakOpts{BaseURL: srv.URL, Realm: "example", ClientID: "reader", ClientSecret: "not-a-real-secret"})}
+			clean := func(what, text string) {
+				t.Helper()
+				for _, part := range []string{id, "erika", "/users/", "/groups/", srv.URL} {
+					if strings.Contains(text, part) {
+						t.Errorf("%s names %q: %s", what, part, text)
+					}
+				}
+			}
+			for what, ask := range map[string]func(context.Context) error{
+				"account": func(ctx context.Context) error { _, err := src.Account(ctx, id); return err },
+				"groups":  func(ctx context.Context) error { _, err := src.UserGroups(ctx, id); return err },
+				"group":   func(ctx context.Context) error { _, err := src.GroupPath(ctx, id); return err },
+			} {
+				ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+				err := ask(ctx)
+				cancel()
+				if err == nil {
+					t.Fatalf("control: %s did not fail", what)
+				}
+				clean(what, err.Error())
+			}
+
+			// What the reader logs: while it waits, and when it gives the look-up up.
+			logs := &logBuf{}
+			set := DefaultSettings()
+			set.LookupLimit = 200 * time.Millisecond
+			r := NewRealmReader("example", src, &fakeSink{}, &MemStore{}, set, logs.logger(), nil)
+			ctx, cancel := context.WithCancel(context.Background())
+			ended := make(chan struct{})
+			go func() { defer close(ended); r.Run(ctx, nil) }()
+			for range 500 {
+				if strings.Contains(logs.String(), "trying again") {
+					break
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			cancel()
+			<-ended
+			r.Set.LookupGiveUp = 0
+			if _, err := r.Pass(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			for _, line := range []string{"trying again", "could not be looked up"} {
+				if !strings.Contains(logs.String(), line) {
+					t.Fatalf("control: the log has no line %q: %s", line, logs)
+				}
+			}
+			clean("the log", logs.String())
+		})
 	}
 }

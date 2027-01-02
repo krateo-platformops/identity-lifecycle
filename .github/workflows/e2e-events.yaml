@@ -10,6 +10,7 @@ on:
   pull_request:
     paths:
       - hack/e2e-events.sh
+      - hack/e2e-admin-events.py
       - hack/audit-lines.sh
       - hack/audit-lines-selftest.sh
       - .github/workflows/e2e-events.yaml
@@ -37,7 +38,7 @@ permissions:
 jobs:
   e2e:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 70
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: audit-file parser self-test
@@ -59,6 +60,18 @@ jobs:
       - name: PASS and FAIL lines
         if: always()
         run: grep -E '^(PASS|FAIL|ALL PASS|[0-9]+ FAILED)' "$RUNNER_TEMP/e2e.log" || true
+      # The admin events, on a cluster of their own: what an administrator and a program change, an import of 5000 people, a session taken over,
+      # storing switched off, events cleared.
+      - name: e2e of the admin events
+        run: |
+          set -euo pipefail
+          kind delete cluster --name events --kubeconfig "$RUNNER_TEMP/kind.kubeconfig"
+          export KUBECONFIG="$RUNNER_TEMP/kind-admin.kubeconfig"
+          kind create cluster --name admin-events --kubeconfig "$KUBECONFIG" --wait 120s
+          kind load docker-image identity-lifecycle:e2e --name admin-events
+          IL_IMAGE=identity-lifecycle:e2e python3 hack/e2e-admin-events.py
       - name: delete the cluster
         if: always()
-        run: kind delete cluster --name events --kubeconfig "$RUNNER_TEMP/kind.kubeconfig"
+        run: |
+          kind delete cluster --name events --kubeconfig "$RUNNER_TEMP/kind.kubeconfig"
+          kind delete cluster --name admin-events --kubeconfig "$RUNNER_TEMP/kind-admin.kubeconfig"
