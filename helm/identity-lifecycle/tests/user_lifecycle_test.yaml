@@ -15,6 +15,32 @@ set:
         name: keycloak-admin
         namespace: krateo-system
 tests:
+  - it: names an account that is made again only, by default
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_UL_ACCOUNT_MADE_AGAIN
+          any: true
+        template: templates/deployment.yaml
+  - it: deactivates an account that is made again, when that is asked for
+    set:
+      userLifecycle:
+        accountMadeAgain: deactivate
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_UL_ACCOUNT_MADE_AGAIN
+            value: deactivate
+        template: templates/deployment.yaml
+  - it: refuses another value for an account that is made again
+    set:
+      userLifecycle:
+        accountMadeAgain: delete
+    asserts:
+      - failedTemplate:
+          errorPattern: accountMadeAgain
   - it: renders nothing of it by default
     asserts:
       - notContains:

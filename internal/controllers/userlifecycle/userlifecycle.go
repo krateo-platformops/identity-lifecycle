@@ -522,7 +522,9 @@ type external struct {
 	groups      *groupsVerdict // this pass: what Observe found of the person's groups at the provider (nil: the step is off)
 	// seenStored is status.accountDisabledSeenAt as it is stored (nil: not stored).
 	seenStored *metav1.Time
-	removal    *removalMark // this pass: set by Observe, read by Update (see restoreMark)
+	// newcomer is the account that has the username while the noted one does not exist, as this pass found it (see madeagain.go).
+	newcomer *newcomer
+	removal  *removalMark // this pass: set by Observe, read by Update (see restoreMark)
 	// notFound is status.accountNotFound as Observe left it, read by Update (see restoreMark).
 	notFound *userlifecyclev1alpha1.AccountNotFoundStatus
 }
@@ -748,6 +750,7 @@ func (e *external) endDeactivation(cr *userlifecyclev1alpha1.UserLifecycle) (del
 	if deletionFinished(cr) && e.retireOn() {
 		return false // the usernames of the deleted account are still to be retired, whatever spec.state says: nothing is forgotten
 	}
+	releaseOther(cr, metav1.NewTime(e.clock()))
 	noList := e.noListKey(cr) // from the time the account was disabled, before anything below clears it
 	if deleted = deletionFinished(cr); deleted {
 		// The account this lifecycle deleted belongs to a life that is over: nothing of it is carried into the next deactivation, which then
@@ -755,6 +758,7 @@ func (e *external) endDeactivation(cr *userlifecyclev1alpha1.UserLifecycle) (del
 		e.rec.Event(cr, plumbingevent.Normal(reasonAccountDeletedEarlier, actionDeactivateUser,
 			fmt.Sprintf("the account of user %q that this lifecycle deleted is forgotten; a new deactivation starts from the account the name has then", cr.Spec.Username)))
 		cr.Status.AccountID, cr.Status.AccountDisabledAt, cr.Status.RemovedGroups = "", nil, nil
+		cr.Status.AccountUsername, cr.Status.EarlierAccounts = "", nil
 		cr.Status.UsernameBlock, cr.Status.UsernameRetirement = nil, nil // the username is the deleted account's at authn: no block to lift for anybody
 	}
 	if cr.Status.AccountDisabledAt == nil {
@@ -810,7 +814,7 @@ func (e *external) observe(ctx context.Context, mg resource.Managed) (reconciler
 		return reconciler.ExternalObservation{ResourceExists: false}, nil
 	}
 
-	e.seenStored = cr.Status.AccountDisabledSeenAt.DeepCopy()
+	e.seenStored, e.newcomer = cr.Status.AccountDisabledSeenAt.DeepCopy(), nil
 	storedDeactivatedAt, storedPhase := cr.Status.DeactivatedAt.DeepCopy(), cr.Status.Phase
 	e.expireRemovedGroups(cr)
 
@@ -826,6 +830,13 @@ func (e *external) observe(ctx context.Context, mg resource.Managed) (reconciler
 	}
 
 	if deletionFinished(cr) && e.retireOn() {
+		take, err := e.newcomerAfterDeletion(ctx, cr)
+		if err != nil {
+			return reconciler.ExternalObservation{}, err
+		}
+		if take {
+			return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: false, Diff: "another account has the username of the deleted account, and its access is to be ended"}, nil
+		}
 		return e.observeRetirement(cr), nil
 	}
 
@@ -860,7 +871,7 @@ func (e *external) observe(ctx context.Context, mg resource.Managed) (reconciler
 			return c.Type == userlifecyclev1alpha1.TypeGrantsChecked || (c.Type == userlifecyclev1alpha1.TypeNamesChecked && len(marked) == 0)
 		})
 		if cr.Status.AccountDisabledAt == nil {
-			cr.Status.AccountID = ""
+			cr.Status.AccountID, cr.Status.AccountUsername = "", ""
 		}
 		cr.SetConditions(commonv1.Available().WithMessage("user is active"))
 		if b := cr.Status.UsernameBlock; b != nil {
@@ -949,6 +960,20 @@ func (e *external) observe(ctx context.Context, mg resource.Managed) (reconciler
 		}
 		return reconciler.ExternalObservation{}, errortext.With(err, "cannot query identity provider")
 	}
+	if !state.Gone && cr.Status.AccountID != "" && state.Username != "" {
+		cr.Status.AccountUsername = state.Username
+	}
+	if e.deletionToFinish(cr, state) {
+		e.deleteDue = true
+		return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: false, Diff: "the deletion of an account that is gone is to be finished"}, nil
+	}
+	if err := e.lookForNewcomer(ctx, cr, state); err != nil {
+		if state.Gone && wantSessions && e.endOn() {
+			setGrantsRemoved(cr, verdict{status: metav1.ConditionFalse, reason: userlifecyclev1alpha1.ReasonWorking,
+				message: "the account does not exist any more, and it could not be read who has the username now"}, metav1.NewTime(e.clock()))
+		}
+		return reconciler.ExternalObservation{}, err
+	}
 	disabled := state.Disabled
 	// Only the sessions could not be read: the pass goes on (grants are searched and deleted as usual, the recorded sign-out stays as it
 	// is), GrantsRemoved cannot be True, and the pass ends with the error, so that it is repeated with a back-off.
@@ -993,8 +1018,16 @@ func (e *external) observe(ctx context.Context, mg resource.Managed) (reconciler
 	if end, ok := windowEnd(cr); known && ok && e.endOn() && cr.Status.PlatformUsernamesDeterminedAt != nil && cr.Status.PlatformUsernamesDeterminedAt.Time.Before(end) {
 		known = false // the names were settled inside the window: asked once more after it
 	}
+	if n := e.newcomer; n != nil && !n.renamed && !e.leftAsItIs(cr, n.acc) {
+		known = false // the settled names do not say anything of the account that has the username now
+	}
 	if known && !disabled {
 		known = false // the account is enabled again
+	}
+	names.others = e.othersNames(cr)
+	if n := e.newcomer; known && n != nil && n.renamed {
+		theirs := namesGivenUp(cr)
+		names.search, names.identity = without(names.search, theirs), without(names.identity, theirs)
 	}
 	if !known {
 		names = e.platformNames(ctx, cr)
@@ -1226,6 +1259,15 @@ func (e *external) update(ctx context.Context, mg resource.Managed) error {
 	defer end()
 
 	username := cr.Spec.Username
+
+	// Another account has the username, and the one this deactivation was about is gone: it is about the new one from here on.
+	taken, err := e.takeNewcomer(ctx, cr)
+	if err != nil {
+		return err
+	}
+	if !taken && deletionFinished(cr) {
+		return nil // what was found does not hold any more: nothing is written for a deleted account
+	}
 
 	// Whose account the username is, is looked up again before anything is written: the last observation may be a poll old.
 	names := e.platformNames(withoutLimit(ctx), cr)

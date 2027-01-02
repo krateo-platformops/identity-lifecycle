@@ -73,7 +73,7 @@ func (g *deleteGateway) FederatedProviders(context.Context, string) ([]string, e
 
 func (g *deleteGateway) Account(ctx context.Context, username string) (idp.Account, error) {
 	if g.reused {
-		return idp.Account{Found: true, ID: otherAccount, Username: username}, nil
+		return idp.Account{Found: true, ID: otherAccount, Username: username, Enabled: true}, nil
 	}
 	if g.done {
 		return idp.Account{}, nil

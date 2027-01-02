@@ -282,7 +282,7 @@ func (k *Keycloak) DeleteUser(ctx context.Context, id string) (Write, error) {
 	return w, errortext.With(unexpectedStatus(w.Status), "keycloak: delete user")
 }
 
-// AccountEnabled reads the account with this id: found is false when there is none (404).
+// AccountEnabled reads the account with this id: found is false when there is none (404). One of which the answer does not say it is enabled.
 //
 //	GET /admin/realms/{realm}/users/{id}
 func (k *Keycloak) AccountEnabled(ctx context.Context, id string) (found, enabled bool, err error) {
@@ -293,9 +293,7 @@ func (k *Keycloak) AccountEnabled(ctx context.Context, id string) (found, enable
 	if err != nil {
 		return false, false, err
 	}
-	var u struct {
-		Enabled bool `json:"enabled"`
-	}
+	var u keycloakUser
 	if err := k.getJSON(ctx, tok, fmt.Sprintf("%s/admin/realms/%s/users/%s", k.baseURL(), url.PathEscape(k.opts.Realm), url.PathEscape(id)), &u); err != nil {
 		if errors.Is(err, errNotFound) {
 			return false, false, nil

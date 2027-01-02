@@ -1,5 +1,15 @@
 # Log
 
+## 0.39.0
+
+- UserLifecycle: an account that is made again under the username of a deactivated person can be deactivated too: `userLifecycle.accountMadeAgain: deactivate` (new; the default is `report`). It is for an account whose username is the person's while the one that was deactivated does not exist any more: it is disabled, signed out and loses its grants, and it gets a full period of its own before it is deleted. See [end-of-access.md](end-of-access.md#an-account-that-is-made-again).
+- UserLifecycle, with every setting: when the deactivated account does not exist any more and another account has its username, the UserLifecycle says so at every pass: `Ready` is `False` with the reason `AccountChanged`, and there is one Warning event, `AccountMadeAgain`.
+- UserLifecycle: the condition `UsernameOfAnotherAccount` is new. It is `True` while an account with the username exists that is not the one the deactivation is about, also after that one was renamed or deleted, and says which change of `spec.state` releases it. While that account is enabled the UserLifecycle is not `Ready`, except where the deactivated account was only renamed: its access has ended, so it stays `Ready`. For a new installation `deactivate` is recommended.
+- An account of which the identity provider does not say whether it is enabled counts as enabled: it is disabled like any other, and it is not deleted before that.
+- `status.accountUsername`, `status.earlierAccounts` and, in `status.usernameBlock.names`, `accountID` and `issuer` are new.
+- **Update:** `identity-lifecycle-crds` first, then `identity-lifecycle`. With the default the rendered objects do not change.
+- **Going back to 0.38.1:** take `userLifecycle.accountMadeAgain` out of the values (the older chart does not know it), then the release only; the CRDs stay. The older release goes on with the account that `status.accountID` names. It does not read `status.earlierAccounts`, so a username that is blocked at authn for an earlier account stays blocked when the person is `Active` again, until an administrator lifts it there.
+
 ## 0.38.0
 
 - UserLifecycle: `spec.deletedAccountID` (new, optional) names the id of an account that the identity provider does not have any more. With `userLifecycle.platformUsername.retire` the controller then ends what is left of the access and lets authn retire the username: only the name is kept, and nobody gets it. Nothing is done while an account with that id exists, while another account has the username, or while authn holds no proof that the username is this id's (authn keeps one with `people.keepOwner`); `status.usernameRetirement` says why. Without the field everything is as before. See [end-of-access.md](end-of-access.md).

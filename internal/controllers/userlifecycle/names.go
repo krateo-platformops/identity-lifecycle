@@ -56,8 +56,13 @@ type personNames struct {
 	// confirmed: the names this pass confirmed before it ended without determining them. noted: what status.notedUsernames becomes (nil:
 	// it is not touched).
 	confirmed, noted []string
+	// earlier: the names among these that authn holds for an earlier account of the username, with its id.
+	earlier map[string]string
 	// over: names that could not be noted (too long, or the list is full): no mark is set under them.
 	over []string
+	// others: names another account has at the provider, which was not ended here. What authn holds for this person stays blocked and marked,
+	// and no namespace that carries one gets a mark any more: it may be that account's.
+	others []string
 	// changed: the username leads to another account than the one this deactivation is about. Nothing at all is done then.
 	changed bool
 	// unanswered: the identity provider or authn gave no answer, so this pass says nothing new of whose a name is, beyond holders.
@@ -289,6 +294,7 @@ const notDone = "; nothing is reported as done until this is settled"
 // did not end with a determination. When the list is full the names that do not fit are said, and nothing is reported as done.
 func (e *external) platformNames(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle) personNames {
 	n := e.confirmedNames(ctx, cr)
+	n.others = e.othersNames(cr)
 	// One place through which every name goes, in this order: the names noted, the names an older release left in platformUsernames, the
 	// names of this pass. A name is taken only if it fits in number and in length; a name that is noted is never dropped for another.
 	var all, over []string
@@ -332,6 +338,9 @@ func (e *external) confirmedNames(ctx context.Context, cr *userlifecyclev1alpha1
 		return asIs
 	}
 	acc, err := e.gw.Account(ctx, username)
+	left := err == nil && e.leftAsItIs(cr, acc)
+	theirs := e.givenUp(cr, acc)
+	const otherHasIt = "and another account has the username"
 	switch {
 	case errors.Is(err, idp.ErrNoAccounts):
 		return asIs
@@ -340,22 +349,40 @@ func (e *external) confirmedNames(ctx context.Context, cr *userlifecyclev1alpha1
 	case !acc.Found && cr.Status.AccountID == "":
 		e.noteAccountNotFound(cr)
 		return e.namesWithoutAccount(ctx, cr, asIs)
+	case left && cr.Status.AccountID == "":
+		return personNames{ok: true, determined: true, suspects: []string{username}, why: otherHasIt, reason: userlifecyclev1alpha1.ReasonNamesConfirmed,
+			message: "no account of this person was found, and the one that has the username now is disabled by another UserLifecycle"}
 	case accountNotFound(cr):
+		if text, ok := e.newcomerText(cr); ok {
+			return personNames{changed: true, reason: userlifecyclev1alpha1.ReasonAccountChanged, message: text}
+		}
 		return personNames{changed: true, reason: userlifecyclev1alpha1.ReasonAccountChanged,
 			message: fmt.Sprintf("the identity provider had no account %q when this deactivation looked for it first (status.accountNotFound), and has one now: neither that account nor any grant is touched. If the new account is meant, make a new UserLifecycle for it%s", username, notDone)}
-	case acc.Found && cr.Status.AccountID != "" && acc.ID != cr.Status.AccountID:
+	case !left && theirs == nil && acc.Found && cr.Status.AccountID != "" && acc.ID != cr.Status.AccountID:
+		if text, ok := e.newcomerText(cr); ok {
+			return personNames{changed: true, reason: userlifecyclev1alpha1.ReasonAccountChanged, message: text}
+		}
 		return personNames{changed: true, reason: userlifecyclev1alpha1.ReasonAccountChanged,
 			message: fmt.Sprintf("the username %q belongs to another account now than when this deactivation began: neither that account nor any grant is touched. The account it began with is disabled if it still exists. If the new account is meant, make a new UserLifecycle for it%s", username, notDone)}
-	case !acc.Found:
-		// Nobody has the username any more: the account was renamed, or it is gone.
+	case left || theirs != nil || !acc.Found:
+		// Nobody has the username any more, or an account that is disabled already or not this deactivation's: the noted one was renamed, or it is gone.
 		if acc, err = idp.Pinned(e.gw, cr.Status.AccountID).Account(ctx, username); err != nil {
 			return unasked(username, err)
 		}
 	}
 	if acc.Found {
-		cr.Status.AccountID, cr.Status.AccountNotFound = acc.ID, nil
+		cr.Status.AccountID, cr.Status.AccountNotFound, cr.Status.AccountUsername = acc.ID, nil, acc.Username
 	}
 	switch {
+	case e.names == nil && left:
+		asIs.search, asIs.suspects, asIs.why = nil, []string{username}, otherHasIt // whose a grant is, cannot be told
+		return asIs
+	case e.names == nil && theirs != nil:
+		asIs.search = nil
+		if openSinceTheChange(cr) {
+			asIs.suspects, asIs.why = []string{username}, otherHasIt
+		}
+		return asIs
 	case e.names == nil:
 		return asIs
 	case acc.Issuer == "":
@@ -369,12 +396,16 @@ func (e *external) confirmedNames(ctx context.Context, cr *userlifecyclev1alpha1
 	defer func() {
 		if !res.determined {
 			res.confirmed = slices.Clone(out.platform) // a name confirmed before the pass ended is noted all the same
-			res.holders = out.holders
+			res.holders, res.earlier = out.holders, out.earlier
 		}
 	}()
 	var said []string
 	platform := usernames.Normalize(username)
 	candidates := []string{username, platform}
+	untold := theirs != nil && openSinceTheChange(cr)
+	if left && e.newcomer.by == "" {
+		theirs, untold = candidates, true // nobody ended the access of that account here: a grant may be waiting for it
+	}
 	if acc.Found && acc.Username != "" {
 		candidates = append(candidates, acc.Username, usernames.Normalize(acc.Username)) // renamed since: a later sign-in used this one
 	}
@@ -395,7 +426,28 @@ func (e *external) confirmedNames(ctx context.Context, cr *userlifecyclev1alpha1
 		if out.holders == nil {
 			out.holders = map[string]holder{}
 		}
-		out.holders[name] = heldFor(cr, name, v)
+		who, earlier, err := e.holderFor(ctx, cr, name, acc.Issuer, v)
+		if err != nil {
+			return personNames{unanswered: true, reason: userlifecyclev1alpha1.ReasonIdentityNotChecked,
+				message: fmt.Sprintf("authn did not say who holds the username %q: %v%s", name, err, notDone)}
+		}
+		out.holders[name] = who
+		if earlier != "" {
+			if out.earlier == nil {
+				out.earlier = map[string]string{}
+			}
+			out.earlier[name] = earlier
+		}
+		if slices.Contains(theirs, name) && v.Reason != authn.ReasonUnknown {
+			if who == holderPerson {
+				out.platform = append(out.platform, name) // at authn it stays this person's: blocked and marked as before
+			}
+			if untold {
+				out.suspects, out.why = append(out.suspects, name), otherHasIt
+			}
+			said = append(said, fmt.Sprintf("another account has the username %q now: no grant under it is touched", name))
+			continue
+		}
 		if short := usernames.Normalize(name); v.Reason == authn.ReasonNameHeldLegacy && short != name && short != "" {
 			// A username that authn shortens is found when exact names are on: "held" then says that the shortened form is held, and
 			// nothing about the name as it is spelled. If the shortened form is this person's, the spelled name is not a name of this
@@ -407,15 +459,24 @@ func (e *external) confirmedNames(ctx context.Context, cr *userlifecyclev1alpha1
 					message: fmt.Sprintf("authn did not say who holds the username %q: %v%s", short, err, notDone)}
 			}
 			out.answeredAt = olderOf(out.answeredAt, svat)
-			if holderOf(sv) == holderPerson {
+			shortOf, _, err := e.holderFor(ctx, cr, short, acc.Issuer, sv)
+			if err != nil {
+				return personNames{unanswered: true, reason: userlifecyclev1alpha1.ReasonIdentityNotChecked,
+					message: fmt.Sprintf("authn did not say who holds the username %q: %v%s", short, err, notDone)}
+			}
+			if shortOf == holderPerson {
 				out.identity = append(out.identity, name)
 				said = append(said, fmt.Sprintf("%q is not this person's name on the platform: it is held under its shortened form %q", name, short))
 				continue
 			}
 		}
-		switch who := heldFor(cr, name, v); {
+		switch {
 		case who == holderPerson:
 			out.search, out.platform = append(out.search, name), append(out.platform, name)
+			if earlier != "" {
+				said = append(said, fmt.Sprintf("%q is held for an earlier account of this person", name))
+				continue
+			}
 			said = append(said, fmt.Sprintf("%q is this person's", name))
 		case who == holderAnother && name == platform:
 			// The name authn would give this person. Any other spelling is somebody else's business if taken.
@@ -428,7 +489,7 @@ func (e *external) confirmedNames(ctx context.Context, cr *userlifecyclev1alpha1
 			said = append(said, fmt.Sprintf("%q is retired: nobody can sign in with it, so there is nothing to end under it", name))
 		case who != holderNobody:
 			said = append(said, fmt.Sprintf("%q is not this person's (%s)", name, v.Reason))
-		case name == username:
+		case name == username && !left:
 			// Nobody has signed in with it: a grant that carries exactly the name in spec.username is meant for this person.
 			out.search = append(out.search, name)
 			said = append(said, fmt.Sprintf("nobody has signed in as %q", name))
@@ -534,7 +595,7 @@ func (n noAccount) AccountState(ctx context.Context, username string, _ bool) (i
 	if _, err := n.gw.AccountState(ctx, username, false); err != nil {
 		return idp.State{}, err
 	}
-	return idp.State{Disabled: true}, nil
+	return idp.State{Disabled: true, Gone: true}, nil
 }
 
 // Enable has nothing to enable.

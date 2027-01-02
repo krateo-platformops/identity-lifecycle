@@ -218,7 +218,7 @@ func (g *nameGateway) Account(_ context.Context, username string) (idp.Account, 
 	case username == at.Affected && !g.done:
 		return idp.Account{Found: true, ID: accountID, Username: username, Issuer: testIssuer}, nil
 	case username == at.Affected && g.reused:
-		return idp.Account{Found: true, ID: otherAccount, Username: username, Issuer: testIssuer}, nil
+		return idp.Account{Found: true, ID: otherAccount, Username: username, Enabled: !g.disabled, Issuer: testIssuer}, nil
 	case username == similarName:
 		return idp.Account{Found: true, ID: similarID, Username: username, Issuer: testIssuer}, nil
 	}

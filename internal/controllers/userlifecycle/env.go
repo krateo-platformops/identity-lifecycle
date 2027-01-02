@@ -51,6 +51,8 @@ func OptionsFromEnv() (*option.UserLifecycleOptions, error) {
 		Search:         get("SEARCH", option.SearchLabelled),
 		SharedBindings: get("SHARED_BINDINGS", option.SharedDelete),
 		SecondLook:     DefaultSecondLook,
+
+		AccountMadeAgain: get("ACCOUNT_MADE_AGAIN", option.AccountMadeAgainReport),
 		AccessMark: option.AccessMarkOptions{
 			OwnerAnnotation:   get("OWNER_ANNOTATION", ""),
 			PolicyName:        get("POLICY_NAME", ""),
@@ -174,6 +176,11 @@ func validateOptions(o *option.UserLifecycleOptions) error {
 	case option.SharedDelete, option.SharedReport:
 	default:
 		return fmt.Errorf("%sSHARED_BINDINGS %q is neither %q nor %q", EnvPrefix, o.SharedBindings, option.SharedDelete, option.SharedReport)
+	}
+	switch o.AccountMadeAgain {
+	case option.AccountMadeAgainReport, option.AccountMadeAgainDeactivate:
+	default:
+		return fmt.Errorf("%sACCOUNT_MADE_AGAIN %q is neither %q nor %q", EnvPrefix, o.AccountMadeAgain, option.AccountMadeAgainReport, option.AccountMadeAgainDeactivate)
 	}
 	if err := validateAccountDeletion(o); err != nil {
 		return err

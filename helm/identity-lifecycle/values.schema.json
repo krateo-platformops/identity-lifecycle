@@ -345,6 +345,7 @@
         },
         "search": {"type": "string", "enum": ["labelled", "everywhere"]},
         "sharedBindings": {"type": "string", "enum": ["delete", "report"]},
+        "accountMadeAgain": {"type": "string", "enum": ["report", "deactivate"], "description": "An account made again under the username of a deactivated person: named only, or deactivated too."},
         "sessionLifetimeSeconds": {"type": "integer", "minimum": 0, "maximum": 31536000},
         "sessionEndMarginSeconds": {"type": "integer", "minimum": 0, "maximum": 86400},
         "membershipOwnerLabel": {"type": "string", "description": "A GroupMembership with this label is not deleted at the end of access: it is waited for. Empty: off.", "maxLength": 317, "pattern": "^([A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?(/[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?)?)?$"},

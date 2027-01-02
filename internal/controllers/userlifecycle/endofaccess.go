@@ -447,8 +447,8 @@ func (n personNames) markNames() []string {
 	case n.ok:
 		names = inPlatformForm(n.search)
 	}
-	// A name that could not be noted is not marked: its mark could not be found again.
-	return slices.DeleteFunc(slices.Clone(names), func(x string) bool { return slices.Contains(n.over, x) })
+	// A name that could not be noted is not marked: its mark could not be found again. One that another account has is not marked either.
+	return slices.DeleteFunc(slices.Clone(names), func(x string) bool { return slices.Contains(n.over, x) || slices.Contains(n.others, x) })
 }
 
 // unprovenNames are spec.username and its form on the platform, where no mark is set by them. A namespace that carries one of them is
@@ -929,6 +929,10 @@ func (e *external) observeEnd(ctx context.Context, cr *userlifecyclev1alpha1.Use
 			owner := nss[i].Annotations[e.ul.AccessMark.OwnerAnnotation]
 			switch {
 			case e.isMarked(&nss[i]):
+			case slices.Contains(names.others, owner) && e.newcomer.renamed && !slices.Contains(names.suspects, owner):
+				owned-- // the name was given up after this person's access had ended
+			case slices.Contains(names.others, owner) && slices.Contains(names.platform, owner):
+				unproven = append(unproven, nss[i].Name) // authn holds the name for this person, and another account has it
 			case slices.Contains(byName, owner):
 				a, done := answers[owner]
 				if !done {

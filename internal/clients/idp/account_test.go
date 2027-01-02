@@ -43,7 +43,7 @@ func TestAccountIssuer(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			want := Account{Found: true, ID: "id-1", Username: "alice.smith", Issuer: c.want}
+			want := Account{Found: true, ID: "id-1", Username: "alice.smith", Enabled: true, Issuer: c.want}
 			if c.noAccount {
 				want = Account{Issuer: c.want}
 			}

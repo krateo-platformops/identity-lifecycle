@@ -20,8 +20,8 @@ import (
 // A deactivation that found no account of the username is about no account: one that has the username later is somebody else's until an
 // administrator says otherwise.
 
-// newcomer is an account that has the username; authn confirms its name on the platform when it is asked about this account.
-func newcomer() idp.Account { return idp.Account{Found: true, ID: "id-2", Issuer: testIssuer} }
+// laterAccount is an account that has the username; authn confirms its name on the platform when it is asked about this account.
+func laterAccount() idp.Account { return idp.Account{Found: true, ID: "id-2", Issuer: testIssuer} }
 
 func newcomersNames() *fakeNames {
 	return &fakeNames{answers: map[string]authn.Verdict{onPlatform: claimedBy(authn.ClaimedByYou)}}
@@ -31,7 +31,7 @@ func newcomersNames() *fakeNames {
 func appear(t *testing.T, f *reconcileFixture) *accountGateway {
 	t.Helper()
 	gw := f.e.gw.(*accountGateway)
-	gw.acc, gw.disabled, gw.client, gw.writes = newcomer(), false, "agent", 0
+	gw.acc, gw.disabled, gw.client, gw.writes = laterAccount(), false, "agent", 0
 	if !f.has(t, onPlatform) {
 		if err := f.e.kube.Create(context.Background(), userBinding("of-"+onPlatform, onPlatform)); err != nil {
 			t.Fatal(err)
@@ -50,7 +50,7 @@ func wantLeftAlone(t *testing.T, f *reconcileFixture, gw *accountGateway) {
 		t.Fatalf("%d writes to the new account, its grant there: %v, noted id %q", gw.writes, f.has(t, onPlatform), cr.Status.AccountID)
 	}
 	c := cr.GetCondition(userlifecyclev1alpha1.TypeNamesChecked)
-	if c.Status != metav1.ConditionFalse || c.Reason != userlifecyclev1alpha1.ReasonAccountChanged || !strings.Contains(c.Message, "make a new UserLifecycle") {
+	if c.Status != metav1.ConditionFalse || c.Reason != userlifecyclev1alpha1.ReasonAccountChanged || !strings.Contains(c.Message, "UsernameOfAnotherAccount") {
 		t.Fatalf("NamesChecked %s/%s: %s", c.Status, c.Reason, c.Message)
 	}
 	if r := cr.GetCondition(commonv1.TypeReady); r.Status != metav1.ConditionFalse || r.Reason != userlifecyclev1alpha1.ReasonAccountChanged {
@@ -109,7 +109,7 @@ type arriving struct {
 
 func (g *arriving) Account(ctx context.Context, username string) (idp.Account, error) {
 	if g.looks++; g.looks == 2 {
-		g.acc, g.disabled = newcomer(), false
+		g.acc, g.disabled = laterAccount(), false
 	}
 	return g.accountGateway.Account(ctx, username)
 }

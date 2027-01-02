@@ -550,8 +550,10 @@ AL_ENTRY='{"properties":{"accountID":{"maxLength":255,"type":"string"},"at":{"fo
 named "userlifecycles status.accountList" $UL_CRD '["properties","status","properties","accountList"]' \
   "$(jq -nc --argjson e "$AL_ENTRY" '{"properties":{"last":$e,"message":{"maxLength":1024,"type":"string"},"pending":{"items":$e,"maxItems":32,"type":"array","x-kubernetes-list-type":"atomic"},"reason":{"maxLength":128,"type":"string"}},"type":"object"}')"
 # userlifecycles: the usernames at authn (written only with userLifecycle.platformUsername)
-named "userlifecycles status.usernameBlock" $UL_CRD '["properties","status","properties","usernameBlock"]' \
-  '{"properties":{"accountID":{"maxLength":255,"type":"string"},"completedAt":{"format":"date-time","type":"string"},"issuer":{"maxLength":2048,"type":"string"},"message":{"maxLength":4096,"type":"string"},"names":{"items":{"properties":{"blockedBefore":{"type":"boolean"},"state":{"enum":["Blocking","Blocked","Unblocking","Retired"],"type":"string"},"username":{"maxLength":253,"minLength":1,"type":"string"}},"required":["state","username"],"type":"object"},"maxItems":64,"type":"array","x-kubernetes-list-map-keys":["username"],"x-kubernetes-list-type":"map"},"reason":{"maxLength":128,"type":"string"}},"required":["accountID","issuer"],"type":"object"}'
+USERNAME_BLOCK_NEW='{"properties":{"accountID":{"maxLength":255,"type":"string"},"completedAt":{"format":"date-time","type":"string"},"issuer":{"maxLength":2048,"type":"string"},"message":{"maxLength":4096,"type":"string"},"names":{"items":{"properties":{"accountID":{"maxLength":255,"type":"string"},"blockedBefore":{"type":"boolean"},"issuer":{"maxLength":2048,"type":"string"},"state":{"enum":["Blocking","Blocked","Unblocking","Retired"],"type":"string"},"username":{"maxLength":253,"minLength":1,"type":"string"}},"required":["state","username"],"type":"object"},"maxItems":64,"type":"array","x-kubernetes-list-map-keys":["username"],"x-kubernetes-list-type":"map"},"reason":{"maxLength":128,"type":"string"}},"required":["accountID","issuer"],"type":"object"}'
+USERNAME_BLOCK_PRIOR=null
+if from_ge 0.36.0 && ! from_ge 0.39.0; then USERNAME_BLOCK_PRIOR=$(jq -cS 'del(.properties.names.items.properties.accountID, .properties.names.items.properties.issuer)' <<<"$USERNAME_BLOCK_NEW"); fi
+named "userlifecycles status.usernameBlock" $UL_CRD '["properties","status","properties","usernameBlock"]' "$USERNAME_BLOCK_NEW" "$USERNAME_BLOCK_PRIOR"
 named "userlifecycles status.usernameRetirement" $UL_CRD '["properties","status","properties","usernameRetirement"]' \
   '{"properties":{"message":{"maxLength":4096,"type":"string"},"notBefore":{"format":"date-time","type":"string"},"reason":{"maxLength":128,"type":"string"},"retiredAt":{"format":"date-time","type":"string"},"state":{"enum":["Waiting","Blocked","Retired"],"type":"string"}},"required":["state"],"type":"object"}'
 # userlifecycles: foreground deletion of a user's bindings; the collision guard on the hashed label form
@@ -561,6 +563,10 @@ named "userlifecycles status.skippedForeignMatches" $UL_CRD '["properties","stat
 named "userlifecycles status.accountDisabledAt" $UL_CRD '["properties","status","properties","accountDisabledAt"]' '{"format":"date-time","type":"string"}'
 # userlifecycles: the account a deactivation is about, and the usernames that person has on the platform
 named "userlifecycles status.accountID" $UL_CRD '["properties","status","properties","accountID"]' '{"type":"string"}'
+# userlifecycles: the username that account had when it was last read, and the accounts a deactivation was about before
+named "userlifecycles status.accountUsername" $UL_CRD '["properties","status","properties","accountUsername"]' '{"maxLength":255,"type":"string"}'
+named "userlifecycles status.earlierAccounts" $UL_CRD '["properties","status","properties","earlierAccounts"]' \
+  '{"items":{"properties":{"accountID":{"maxLength":255,"minLength":1,"type":"string"},"replacedAt":{"format":"date-time","type":"string"}},"required":["accountID","replacedAt"],"type":"object"},"maxItems":20,"type":"array","x-kubernetes-list-type":"atomic"}'
 # userlifecycles: the note that the identity provider had no account of the username when the access was ended
 named "userlifecycles status.accountNotFound" $UL_CRD '["properties","status","properties","accountNotFound"]' \
   '{"properties":{"at":{"format":"date-time","type":"string"},"realm":{"type":"string"},"username":{"type":"string"}},"required":["at","realm","username"],"type":"object"}'

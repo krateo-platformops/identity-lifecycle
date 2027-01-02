@@ -314,8 +314,9 @@ spec:
               accountID:
                 description: |-
                   AccountID: the id of the account at the identity provider that this deactivation is about, noted when it was first found. The
-                  account is found by it from then on: renamed, it is still disabled. The username can later belong to another account (a rename, an
-                  account made again): that one is never disabled, enabled or de-provisioned by this UserLifecycle. Removed when the user is Active again.
+                  account is found by it from then on: renamed, it is still disabled. The username can later belong to another account: that one is
+                  not disabled, enabled or de-provisioned by this UserLifecycle, unless this account does not exist any more and
+                  userLifecycle.accountMadeAgain is deactivate: this is then the id of the new account. Removed when the user is Active again.
                 type: string
               accountList:
                 description: 'AccountList: the entries about this person''s account
@@ -420,8 +421,8 @@ spec:
               accountNotFound:
                 description: |-
                   AccountNotFound: the identity provider answered that it has no account of this username, and none was noted in accountID before.
-                  An account that has the username later is not the one this deactivation is about: it is never disabled, enabled or de-provisioned
-                  by this UserLifecycle (NamesChecked is False, reason AccountChanged). A failed look at the provider notes nothing. It counts for
+                  An account that has the username later is not the one this deactivation is about: it is not disabled, enabled or de-provisioned
+                  by this UserLifecycle (NamesChecked is False, reason AccountChanged), unless userLifecycle.accountMadeAgain is deactivate. A failed look at the provider notes nothing. It counts for
                   the username and the realm it names: when the spec names others, they are looked up anew. Removed when the user is Active again.
                 properties:
                   at:
@@ -439,6 +440,12 @@ spec:
                 - realm
                 - username
                 type: object
+              accountUsername:
+                description: |-
+                  AccountUsername: the username of the account of accountID at the identity provider when it was last read. Another one than
+                  spec.username says that the account was renamed. Removed when the user is Active again.
+                maxLength: 255
+                type: string
               conditions:
                 description: Conditions of the resource.
                 items:
@@ -488,6 +495,36 @@ spec:
                   when the user is Active again.'
                 format: date-time
                 type: string
+              earlierAccounts:
+                description: |-
+                  EarlierAccounts: the accounts this UserLifecycle was about before the one of accountID, the oldest first: each did not exist any
+                  more when another account had the username (userLifecycle.accountMadeAgain), also when a return to Active released that one. When there
+                  are 20, the second oldest goes first.
+                items:
+                  description: |-
+                    EarlierAccount is an account that a deactivation was about before the username belonged
+                    to another one.
+                  properties:
+                    accountID:
+                      description: |-
+                        AccountID is the id of the account at the identity provider. It did not exist any more
+                        when the other account had the username.
+                      maxLength: 255
+                      minLength: 1
+                      type: string
+                    replacedAt:
+                      description: |-
+                        ReplacedAt is when the deactivation went on with the account that had the username by
+                        then.
+                      format: date-time
+                      type: string
+                  required:
+                  - accountID
+                  - replacedAt
+                  type: object
+                maxItems: 20
+                type: array
+                x-kubernetes-list-type: atomic
               grantsRemovedNotBefore:
                 description: |-
                   GrantsRemovedNotBefore is the earliest time at which the removal of the grants can be confirmed: the end of the window for a
@@ -765,11 +802,20 @@ spec:
                       description: BlockedUsername is one username of the person at
                         authn.
                       properties:
+                        accountID:
+                          description: |-
+                            AccountID and Issuer: the identity this username is blocked for, when it is not the one of usernameBlock.accountID but an earlier
+                            account of the person (status.earlierAccounts).
+                          maxLength: 255
+                          type: string
                         blockedBefore:
                           description: 'BlockedBefore: authn had the username blocked
                             already, or did not say: the block is not lifted when
                             the person is Active again.'
                           type: boolean
+                        issuer:
+                          maxLength: 2048
+                          type: string
                         state:
                           description: 'State: Blocking, Blocked, Unblocking or Retired.'
                           enum:

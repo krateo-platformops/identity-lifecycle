@@ -22,6 +22,9 @@ type Account struct {
 	ID    string // the user's id, the sub of its tokens
 	// Username is the account's username now: a pinned gateway (see Pinned) finds the account after a rename too.
 	Username string
+	Enabled  bool // true also where the provider does not say it
+	// Service: the provider says that the account belongs to a client. Not every version says it.
+	Service bool
 	// Issuer is the iss of the provider's tokens, as its discovery document names it. Empty when it could not be read, or when
 	// it is not the iss of the token the provider gave to this client: a wrong issuer makes every identity look like another one.
 	// It is there without an account too: an account that was deleted still has its names on the platform.
@@ -95,6 +98,10 @@ type pinner interface{ Pinned(id string) Gateway }
 type State struct {
 	// Disabled: the account is disabled, or does not exist.
 	Disabled bool
+	// Gone: the account does not exist (Disabled is true as well).
+	Gone bool
+	// Username is the account's username now; empty when it does not exist or the gateway does not say it.
+	Username string
 	// Sessions: how many sessions of the account are open; asked only for a disabled account, and only when the caller wants them.
 	Sessions int
 	// SessionsErr: the sessions were asked for and could not be read. The account itself was read: Disabled is true, Sessions is not known.

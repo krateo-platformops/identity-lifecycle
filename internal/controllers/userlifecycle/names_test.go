@@ -89,7 +89,13 @@ func (p *pinnedAccount) IsDisabled(context.Context, string) (bool, error) {
 }
 
 func (p *pinnedAccount) AccountState(ctx context.Context, u string, _ bool) (idp.State, error) {
-	return stateOf(p, ctx, u)
+	st, err := stateOf(p, ctx, u)
+	if r := p.it(); r != nil {
+		st.Username = r.username
+	} else {
+		st.Gone = true
+	}
+	return st, err
 }
 
 func (p *pinnedAccount) Disable(context.Context, string) (idp.Write, error) {
@@ -155,7 +161,9 @@ func (g *accountGateway) Account(context.Context, string) (idp.Account, error) {
 		g.fails--
 		return idp.Account{}, errors.New("502")
 	}
-	return g.acc, g.accErr
+	acc := g.acc
+	acc.Enabled = acc.Found && !g.disabled
+	return acc, g.accErr
 }
 
 // fakeNames answers per username; a username that is not listed is available.

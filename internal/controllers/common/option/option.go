@@ -101,6 +101,11 @@ const (
 	SharedDelete = "delete"
 	// SharedReport: such a binding is never touched, only named; an administrator takes the person out of it.
 	SharedReport = "report"
+
+	// AccountMadeAgainReport: an account made again under the username of a Deactivated person is named, and not touched.
+	AccountMadeAgainReport = "report"
+	// AccountMadeAgainDeactivate: such an account is deactivated too.
+	AccountMadeAgainDeactivate = "deactivate"
 )
 
 // UserLifecycleOptions configure the end of a person's access (the UserLifecycle controller).
@@ -114,6 +119,9 @@ type UserLifecycleOptions struct {
 
 	// SharedBindings is SharedDelete (the default) or SharedReport.
 	SharedBindings string
+
+	// AccountMadeAgain is AccountMadeAgainReport (the default) or AccountMadeAgainDeactivate.
+	AccountMadeAgain string
 
 	// SessionLifetimeSeconds: how long a session that is open can last; 0 = unknown, nothing is written to the status.
 	SessionLifetimeSeconds int64

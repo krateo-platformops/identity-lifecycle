@@ -199,6 +199,9 @@ func (e *external) takenHold(ctx context.Context, cr *userlifecyclev1alpha1.User
 		case err != nil:
 			return unreadable(errortext.With(err, "the identity provider did not say who has the username"))
 		case acc.Found && acc.ID != cr.Spec.DeletedAccountID:
+			if strings.EqualFold(name, cr.Spec.Username) {
+				e.sayOther(cr, acc, releaseNamed)
+			}
 			return &goneHold{reason: userlifecyclev1alpha1.ReasonUsernameTaken,
 				msg: fmt.Sprintf("the username %q belongs to an account with another id by now: it is not retired, and that account keeps it", name)}
 		case acc.Found:

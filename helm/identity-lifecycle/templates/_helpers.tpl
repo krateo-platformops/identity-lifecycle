@@ -643,6 +643,10 @@ setting that is at its default: the controller treats an unset variable as off, 
 - name: IDENTITY_LIFECYCLE_UL_SHARED_BINDINGS
   value: {{ $ul.sharedBindings | quote }}
 {{- end }}
+{{- if and $ul.accountMadeAgain (ne $ul.accountMadeAgain "report") }}
+- name: IDENTITY_LIFECYCLE_UL_ACCOUNT_MADE_AGAIN
+  value: {{ $ul.accountMadeAgain | quote }}
+{{- end }}
 {{- if and (hasKey $ul "sessionEndMarginSeconds") (ne (int $ul.sessionEndMarginSeconds) 900) }}
 - name: IDENTITY_LIFECYCLE_UL_SESSION_END_MARGIN_SECONDS
   value: {{ int $ul.sessionEndMarginSeconds | quote }}
