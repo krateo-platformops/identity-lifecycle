@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # The OpenAPI documents of the people service and of the groups service, on a disposable kind cluster: a real
-# Keycloak and authn, this tree's chart and an image built from it, and a real gateway for the routes of the chart.
+# Keycloak and authn, this tree's chart and an image built from it, and a real gateway for the routes of the chart. Then the
+# readings of the people service with 2,000 accounts and 50 people whose access was ended, and without an answer from Keycloak.
 # A SCENARIO of authn's Keycloak harness (go/authn/hack/e2e/keycloak), which sets up authn, Keycloak and the realm.
 # No credentials are printed: every Secret is made per run. Every row has a PASS or FAIL line; one "SUMMARY FAILS=N".
 set -uo pipefail
@@ -304,6 +305,169 @@ PY
 tokens
 openapi_rows "through the gateway" env OPENAPI_TOKEN="$SESSION" OPENAPI_OTHER_TOKEN="$ERIN" \
   bash "$HERE/openapi-route.sh" "$W/chart" "$W/route-values.yaml" "groups=$GROUPS_PREFIX" "people=$PREFIX"
+
+# ---- the readings, with and without an answer from Keycloak ---------------------------------------------------------
+ENDED=50 INTIME=7 # seconds: the service's own limit, and the way through the port-forward
+LIST="?limit=100" GONE="?limit=100&state=deactivated"
+reading() { # reading PATH -> H, T and $W/reading.json
+  : > "$W/reading.json"
+  read -r H T <<<"$(curl -sS --max-time 60 -o "$W/reading.json" -w '%{http_code} %{time_total}' -H "Authorization: Bearer $SESSION" "http://127.0.0.1:18095$PREFIX$1" 2>/dev/null)"
+}
+answer() { # answer LABEL WANTED FILTER: the last reading, its status and what the filter makes of it, in time
+  local got; got="$H $(jq -c "$3" "$W/reading.json" 2>/dev/null)"
+  if [ "$got" != "$2" ]; then fail "$1: $got, want $2 (${T} s)"
+  elif ! awk -v t="$T" -v m="$INTIME" 'BEGIN{exit !(t<m)}'; then fail "$1: right, but after $T s, want less than $INTIME"
+  else pass "$1 ($T s)"; fi
+}
+SUMS='[.complete,[.missing[].what],(.items|length),([.items[]|select(.state=="unknown")]|length),.blocked.code]'
+PERSON='[.username,.account,.state,.signIn,([.actions[]|select(.allowed)]|length>0)]'
+whole() { # whole LABEL: three readings with everything in them
+  reading "$LIST"; answer "$1: the largest page is whole" '200 [true,[],100,0,null]' "$SUMS"
+  reading "$GONE"; answer "$1: the people whose access was ended are whole" "200 [true,[],$ENDED,0,null]" "$SUMS"
+  reading "/$SOMEBODY"; answer "$1: one person is whole" '200 ["bulk1999","enabled","active","none",true]' "$PERSON"
+}
+silent() { # silent LABEL: the same without the accounts, and somebody no record names
+  reading "$LIST"; answer "$1: the list has the people of the records" "200 [false,[\"accounts\"],$ENDED,$ENDED,\"provider_unavailable\"]" "$SUMS"
+  reading "$GONE"; answer "$1: the people whose access was ended, their accounts unknown" "200 [false,[\"accounts\"],$ENDED,$ENDED,\"provider_unavailable\"]" "$SUMS"
+  reading "/$ENDEDONE"; answer "$1: one person of a record" '200 ["bulk0000","unknown","unknown","unknown",false]' "$PERSON"
+  reading "/$SOMEBODY"; answer "$1: one person without a record" '503 "provider_unavailable"' '.details.causes[0].reason'
+}
+at_once() { # at_once LABEL: ten lists at the same moment
+  local worst
+  # shellcheck disable=SC2016 # expanded by the inner shell
+  worst=$(seq 10 | SESSION="$SESSION" URL="http://127.0.0.1:18095$PREFIX$LIST" xargs -P 10 -I{} sh -c 'curl -sS --max-time 60 -o /dev/null -w "%{http_code} %{time_total}\n" -H "Authorization: Bearer $SESSION" "$URL"' | sort -k2 -n | tee "$W/ten.txt" | tail -1 | cut -d" " -f2)
+  if [ "$(grep -c '^200 ' "$W/ten.txt")" = 10 ] && awk -v t="$worst" -v m="$INTIME" 'BEGIN{exit !(t<m)}'; then pass "$1: ten lists at once (the slowest $worst s)"
+  else fail "$1: ten lists at once: $(tr '\n' ';' < "$W/ten.txt")"; fi
+}
+why() { info "$1, the service's log: $(k logs deploy/identity-lifecycle-people --tail=200 | grep -o 'accounts cannot be read.*' | tail -1 | cut -c1-300)"; }
+fresh() { k rollout restart deploy/identity-lifecycle-people >/dev/null; k rollout status deploy/identity-lifecycle-people --timeout=180s >/dev/null || fail "the people service does not start"; forward; }
+
+step "readings: 2,000 accounts and $ENDED people whose access was ended"
+up || fail "upgrade: $(tail -3 "$W/up.log")"
+for part in 0 1; do
+  jq -nc --argjson p "$part" '{ifResourceExists:"SKIP",users:[range($p*1000;($p+1)*1000)|("000\(.)"|.[-4:]) as $n|{username:"bulk\($n)",enabled:true,firstName:"Bulk",lastName:$n,email:"bulk\($n)@example.com"}]}' > "$W/import.json"
+  curl -sS "${CURL_X[@]}" -o "$W/import.out" -H "Authorization: Bearer $(admtok)" -H 'Content-Type: application/json' --data-binary "@$W/import.json" "$KC_URL/admin/realms/$REALM/partialImport"
+done
+n=$(adm GET "/users/count?search=bulk")
+[ "$n" = 2000 ] && pass "2,000 accounts are there" || fatal "accounts: $n, $(head -c 300 "$W/import.out")"
+for i in $(seq -f '%04g' 0 $((ENDED - 1))); do
+  cat <<YAML
+---
+apiVersion: identity.krateo.io/v1alpha1
+kind: UserLifecycle
+metadata:
+  name: bulk$i
+spec:
+  username: bulk$i
+  state: Deactivated
+  identityProvider:
+    type: keycloak
+    baseURL: "$KC_URL"
+    realm: $REALM
+    clientID: identity-lifecycle
+    clientSecretRef:
+      namespace: $NS
+      name: identity-lifecycle-idp
+      key: clientSecret
+YAML
+done > "$W/ended.yaml"
+kubectl apply -f "$W/ended.yaml" > "$W/ended.log" 2>&1 || fatal "the records: $(tail -2 "$W/ended.log")"
+for _ in $(seq 1 120); do
+  n=$(kubectl get userlifecycles.identity.krateo.io -o json | jq '[.items[]|select(.status.accountID)]|length'); [ "$n" = "$ENDED" ] && break; sleep 5
+done
+[ "$n" = "$ENDED" ] && pass "$ENDED records know their account" || fatal "only $n of $ENDED records know their account"
+SOMEBODY=$(uid_of bulk1999) ENDEDONE=$(uid_of bulk0000)
+fresh; tokens
+whole "Keycloak answers, right after the start"
+whole "Keycloak answers, again"
+at_once "Keycloak answers"
+
+step "readings: Keycloak's Service has no endpoints, and then has them again"
+k patch svc keycloak --type=merge -p '{"spec":{"selector":{"app":"nobody"}}}' >/dev/null
+fresh # without a connection or a token from before
+silent "no endpoints"; at_once "no endpoints"; why "no endpoints"
+k patch svc keycloak --type=merge -p '{"spec":{"selector":{"app":"keycloak"}}}' >/dev/null
+for _ in $(seq 1 30); do [ -n "$(k get endpoints keycloak -o jsonpath='{.subsets[*].addresses[*].ip}' 2>/dev/null)" ] && break; sleep 1; done; sleep 3
+whole "the endpoints are back"
+
+step "readings: Keycloak accepts the connection and does not answer, answers slowly, and answers again"
+k create configmap kc-proxy --from-file=proxy.py="$HERE/e2e-proxy.py" >/dev/null
+k apply -f - >/dev/null <<YAML
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kc-proxy
+spec:
+  selector:
+    matchLabels:
+      app: kc-proxy
+  template:
+    metadata:
+      labels:
+        app: kc-proxy
+    spec:
+      volumes:
+        - name: proxy
+          configMap:
+            name: kc-proxy
+      containers:
+        - name: proxy
+          image: ${PROXY_IMAGE:-python:3.13-alpine}
+          command:
+            - python3
+            - -u
+            - /proxy/proxy.py
+            - 8080=kc=$KC_URL
+          readinessProbe:
+            tcpSocket:
+              port: 9000
+          volumeMounts:
+            - name: proxy
+              mountPath: /proxy
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kc-proxy
+spec:
+  selector:
+    app: kc-proxy
+  ports:
+    - name: http
+      port: 8080
+    - name: control
+      port: 9000
+YAML
+k rollout status deploy/kc-proxy --timeout=300s >/dev/null || fatal "the proxy does not start"
+up --set people.keycloak.url="http://kc-proxy.$NS.svc:8080" && pass "the service reads through the proxy" || fail "upgrade: $(tail -3 "$W/up.log")"
+forward; tokens
+k port-forward svc/kc-proxy 18097:9000 > "$W/pf-proxy.log" 2>&1 & PIDS+=($!)
+for _ in $(seq 1 30); do curl -sf -o /dev/null http://127.0.0.1:18097/rules && break; sleep 1; done
+pause() { # pause MS: every request from now on; nothing: none
+  curl -sf -o /dev/null -X DELETE http://127.0.0.1:18097/rules || fail "the proxy's rules"
+  [ -z "${1:-}" ] || curl -sf -o /dev/null -d "{\"target\":\"kc\",\"path\":\".\",\"action\":\"pause\",\"ms\":$1}" http://127.0.0.1:18097/rule || fail "the proxy's rule"
+}
+whole "through the proxy"
+pause 3600000
+silent "no answer"; at_once "no answer"; why "no answer"
+pause
+whole "it answers again"
+pause 2000
+reading "$LIST"; answer "two seconds for each answer: everybody on the page is shown, nothing can be changed" '200 [true,[],100,0,"provider_unavailable"]' "$SUMS"
+reading "$GONE"; answer "two seconds for each answer: a few are read, the others unknown, nobody is left out" '200 [false,["accounts"],50,true,"provider_unavailable"]' \
+  '[.complete,[.missing[].what],(.items|length),([.items[]|select(.state=="unknown")]|length|.>=47 and .<50),.blocked.code]'
+at_once "two seconds for each answer"
+pause
+whole "it is fast again"
+up && pass "the service reads from Keycloak itself" || fail "upgrade: $(tail -3 "$W/up.log")"
+forward; tokens
+whole "without the proxy"
+
+# The last step: Keycloak keeps its realm in the pod.
+step "readings: Keycloak is stopped while the service runs"
+k scale deploy/keycloak --replicas=0 >/dev/null; k wait --for=delete pod -l app=keycloak --timeout=120s >/dev/null 2>&1
+[ -z "$(k get pods -l app=keycloak -o name)" ] && pass "Keycloak is stopped" || fail "INVALID: Keycloak still runs"
+silent "stopped"; at_once "stopped"; why "stopped"
 
 echo
 echo "SUMMARY FAILS=${#FAILS[@]}"

@@ -52,6 +52,9 @@ if they no longer match, the answer is `changed_meanwhile`.
 
 A time that is not known is left out. Never show a time that is not in the answer.
 
+A reading (`GET`) answers within a few seconds when the identity provider does not: with what the records say, `complete`
+`false` and the accounts in `missing`, or, for a person no record names, `provider_unavailable`.
+
 ## States (`state`, `stateText`)
 
 `active`, `blocked_elsewhere`, `ending`, `ended`, `ended_time_unknown`, `returning`, `returned`, `needs_a_person`,

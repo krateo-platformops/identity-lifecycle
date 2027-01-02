@@ -8,13 +8,16 @@ import (
 )
 
 // An Unanswered is a read that got no answer to what was asked: the provider was not reached or did not answer in time,
-// answered 429 or 5xx, or refused this service itself. Nothing was learned about anybody.
+// answered 429 or 5xx, refused this service itself, or gave it no token. Nothing was learned about anybody.
 type Unanswered struct {
 	Err error
 	// RetryAfter is what the provider said; 0 when it said nothing.
 	RetryAfter time.Duration
 	// TokenRefused: the provider gave the token and then refused it (401 or 403).
 	TokenRefused bool
+	// OneThing: the provider answered, with an error about what was asked: another read may be answered. False when the
+	// provider as a whole gave no answer, or no token.
+	OneThing bool
 }
 
 // Error implements error.

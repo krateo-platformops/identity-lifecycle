@@ -1,7 +1,7 @@
 name: e2e-people
 
-# The OpenAPI documents of the people and the groups service (hack/e2e-people.sh) on a throwaway kind cluster: this
-# tree's chart and an image built from it, a real Keycloak and the real authn (published chart AUTHN_VERSION), and the
+# The OpenAPI documents of the people and the groups service, and the people service's readings with and without an answer
+# from Keycloak (hack/e2e-people.sh) on a throwaway kind cluster: this tree's chart and an image built from it, a real Keycloak and the real authn (published chart AUTHN_VERSION), and the
 # chart's routes on a real gateway. The setup of authn, Keycloak and the realm is authn's own Keycloak harness, which
 # runs this script as its SCENARIO. No credentials: every Secret is generated per run and never printed.
 on:
@@ -19,6 +19,7 @@ on:
       - hack/openapi-route.sh
       - hack/openapi-served.py
       - hack/openapi-rows.sh
+      - hack/e2e-proxy.py
       - .github/workflows/e2e-people.yaml
       - internal/groups/**
       - internal/people/**
