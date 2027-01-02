@@ -686,7 +686,7 @@ func reportHeld(mgr ctrl.Manager, o *option.UserLifecycleOptions) error {
 }
 
 // observeDeleted is the pass over a person whose account is deleted. It reads nothing about the old account and writes nothing at a pass, except
-// ONE read of the username per pass: if an account has the name again, that is said in Ready (it is a new account, this lifecycle does not
+// ONE read of the username per pass: if an account has the name again, that is said in Ready and in UsernameOfAnotherAccount (it is a new account, this lifecycle does not
 // touch it), and said no more once it is gone. A read that fails changes nothing.
 func (e *external) observeDeleted(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle) {
 	if cr.Spec.IdentityProvider == nil {
@@ -696,7 +696,17 @@ func (e *external) observeDeleted(ctx context.Context, cr *userlifecyclev1alpha1
 	if err != nil {
 		return
 	}
-	if acc.Found {
+	other := acc.Found && acc.ID != cr.Status.AccountID
+	if other {
+		by, err := e.lifecycleOf(ctx, cr, acc.ID)
+		if err != nil {
+			return
+		}
+		e.sayOther(cr, acc, releaseText(by, releaseDeleted))
+	} else {
+		dropOther(cr)
+	}
+	if acc.Found && (acc.Enabled || !other) {
 		cr.SetConditions(commonv1.Unavailable().WithMessage(fmt.Sprintf("an account with the username %q exists again: it is a new account, not the one this lifecycle deleted, and it is not touched. Set this UserLifecycle Active and Deactivated again to end its access", cr.Spec.Username)))
 		return
 	}

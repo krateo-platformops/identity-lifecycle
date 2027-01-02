@@ -27,6 +27,8 @@ R
     e2e-accountdeletion) cat <<'R'
 row 9b: with the account the list is gone
 row 9c: the account that exists is left enabled
+row 9d: again1: and names the other UserLifecycle
+row 9d: again2: deactivate: the account is disabled
 R
       ;;
     e2e-groupmembership) cat <<'R'

@@ -101,8 +101,27 @@ func NewKeycloak(opts KeycloakOpts) *Keycloak {
 type keycloakUser struct {
 	ID         string              `json:"id"`
 	Username   string              `json:"username"`
-	Enabled    bool                `json:"enabled"`
+	Enabled    bool                `json:"enabled"` // true also where the answer does not say it (enabledUnknown)
 	Attributes map[string][]string `json:"attributes,omitempty"`
+	// ServiceClient is the client the account belongs to, where the provider fills it in.
+	ServiceClient string `json:"serviceAccountClientId,omitempty"`
+
+	enabledUnknown bool
+}
+
+// UnmarshalJSON takes an account for enabled when the answer does not say whether it is: nobody's access has ended because a field is missing.
+func (u *keycloakUser) UnmarshalJSON(data []byte) error {
+	type plain keycloakUser
+	said := struct {
+		*plain
+		Enabled *bool `json:"enabled"`
+	}{plain: (*plain)(u)}
+	if err := json.Unmarshal(data, &said); err != nil {
+		return err
+	}
+	u.enabledUnknown = said.Enabled == nil
+	u.Enabled = u.enabledUnknown || *said.Enabled
+	return nil
 }
 
 // IsDisabled implements Gateway.
@@ -138,9 +157,9 @@ func (k *Keycloak) AccountState(ctx context.Context, username string, withSessio
 		return State{}, err
 	}
 	if usr == nil {
-		return State{Disabled: true}, nil // the account does not exist anymore
+		return State{Disabled: true, Gone: true}, nil // the account does not exist anymore
 	}
-	st := State{Disabled: !usr.Enabled}
+	st := State{Disabled: !usr.Enabled, Username: usr.Username}
 	if !st.Disabled || !withSessions {
 		return st, nil
 	}
@@ -168,7 +187,7 @@ func (k *Keycloak) Account(ctx context.Context, username string) (Account, error
 	}
 	var acc Account
 	if usr != nil {
-		acc.Found, acc.ID, acc.Username = true, usr.ID, usr.Username
+		acc.Found, acc.ID, acc.Username, acc.Enabled, acc.Service = true, usr.ID, usr.Username, usr.Enabled, usr.ServiceClient != ""
 	}
 	if iss := k.discoveredIssuer(ctx); iss != "" && iss == issuerOf(tok) {
 		acc.Issuer = iss
@@ -247,7 +266,7 @@ func (k *Keycloak) setEnabled(ctx context.Context, username string, enabled bool
 		}
 		return Write{}, nil // idempotent
 	}
-	if usr.Enabled == enabled {
+	if usr.Enabled == enabled && !usr.enabledUnknown {
 		return Write{}, nil // idempotent
 	}
 

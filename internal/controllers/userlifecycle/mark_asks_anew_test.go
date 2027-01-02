@@ -3,7 +3,9 @@ package userlifecycle
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -100,6 +102,99 @@ func TestNothingIsMarkedOnceTheAccountChanged(t *testing.T) {
 	f.passes(t, 3)
 	if got := markedNamespaces(t, f); !slices.Equal(got, []string{"ns-first"}) {
 		t.Fatalf("marked %v", got)
+	}
+}
+
+// Another account has the username of a finished deactivation, enabled or not. A namespace that carries the name after that is not marked
+// and the mark that is there stays. Where the account is disabled the namespace is named, and authn is not asked at every pass.
+func TestNoNewMarkWhileAnotherAccountHasTheUsername(t *testing.T) {
+	for _, disabled := range []bool{true, false} {
+		t.Run(fmt.Sprintf("disabled=%v", disabled), func(t *testing.T) {
+			names := newcomersNames()
+			f, _ := settledPerson(t, names)
+			gw := f.e.gw.(*accountGateway)
+			gw.acc.ID, gw.disabled = "id-2", disabled
+			addNamespace(t, f, "ns-late", onPlatform)
+			f.passes(t, 4)
+			if got := markedNamespaces(t, f); !slices.Equal(got, []string{"ns-first"}) {
+				t.Fatalf("marked %v while another account has the username", got)
+			}
+			if !disabled {
+				return
+			}
+			cr, _ := f.get(t)
+			c := cr.GetCondition(userlifecyclev1alpha1.TypeGrantsRemoved)
+			if c.Status != metav1.ConditionFalse || c.Reason != userlifecyclev1alpha1.ReasonNamespaceOwnerUnproven || !strings.Contains(c.Message, "ns-late") {
+				t.Fatalf("GrantsRemoved %s/%s: %s", c.Status, c.Reason, c.Message)
+			}
+			before := len(names.asked)
+			f.passes(t, 5)
+			if n := len(names.asked) - before; n != 0 {
+				t.Fatalf("%d more questions while nothing changed", n)
+			}
+		})
+	}
+}
+
+// The same in a pass that has something else to do: here the sign-out is not recorded. It is done, and the namespace is named and not marked,
+// whether authn answers or not.
+func TestNoNewMarkInAPassThatDoesSomethingElse(t *testing.T) {
+	for _, silent := range []bool{false, true} {
+		t.Run(fmt.Sprintf("authn silent=%v", silent), func(t *testing.T) {
+			names := newcomersNames()
+			f, clk := settledPerson(t, names)
+			ev := &eventLog{}
+			f.e.rec = ev
+			gw := f.e.gw.(*accountGateway)
+			gw.acc.ID, gw.disabled = "id-2", true
+			addNamespace(t, f, "ns-late", onPlatform)
+			cr, _ := f.get(t)
+			cr.Status.SessionsLoggedOutAt = nil
+			if err := f.e.kube.Status().Update(context.Background(), cr); err != nil {
+				t.Fatal(err)
+			}
+			if silent {
+				names.err = errors.New("503")
+			}
+			f.pass(t)
+			if cr, _ = f.get(t); cr.Status.SessionsLoggedOutAt == nil {
+				t.Fatal("the pass did nothing: the sign-out is not recorded")
+			}
+			if got := markedNamespaces(t, f); !slices.Equal(got, []string{"ns-first"}) {
+				t.Fatalf("marked %v while another account has the username", got)
+			}
+			if n := ev.count(reasonOwnerUnproven); n != 1 {
+				t.Fatalf("the namespace was named %d time(s) in that pass, want once", n)
+			}
+			names.err = nil
+			f.passes(t, 2)
+			clk.Advance(signInWindow + time.Minute)
+			f.passes(t, 3)
+			if got := markedNamespaces(t, f); !slices.Equal(got, []string{"ns-first"}) {
+				t.Fatalf("marked %v after the window", got)
+			}
+			cr, _ = f.get(t)
+			if c := cr.GetCondition(userlifecyclev1alpha1.TypeGrantsRemoved); c.Reason != userlifecyclev1alpha1.ReasonNamespaceOwnerUnproven || !strings.Contains(c.Message, "ns-late") {
+				t.Fatalf("GrantsRemoved %s/%s: %s", c.Status, c.Reason, c.Message)
+			}
+		})
+	}
+}
+
+// A renamed person's leave is done: a namespace of the account that has the username now is neither marked nor named.
+func TestNoNewMarkForARenamedPerson(t *testing.T) {
+	f, _ := settledPerson(t, newcomersNames())
+	gw := f.e.gw.(*accountGateway)
+	gw.renamed = &renamedAccount{id: "id-1", username: "elsewhere", disabled: true}
+	gw.acc.ID, gw.disabled = "id-2", false
+	addNamespace(t, f, "ns-late", onPlatform)
+	f.passes(t, 4)
+	if got := markedNamespaces(t, f); !slices.Equal(got, []string{"ns-first"}) {
+		t.Fatalf("marked %v", got)
+	}
+	cr, _ := f.get(t)
+	if c := cr.GetCondition(userlifecyclev1alpha1.TypeGrantsRemoved); c.Status != metav1.ConditionTrue {
+		t.Fatalf("GrantsRemoved %s/%s: %s", c.Status, c.Reason, c.Message)
 	}
 }
 

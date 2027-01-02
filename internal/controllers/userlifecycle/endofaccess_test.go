@@ -49,9 +49,10 @@ const (
 // fullEnd: everything on, as an installation that wants the end of access to be proven would run it.
 func fullEnd() *option.UserLifecycleOptions {
 	return &option.UserLifecycleOptions{
-		Search:         option.SearchEverywhere,
-		SharedBindings: option.SharedDelete,
-		AccessMark:     option.AccessMarkOptions{Enabled: true, PolicyName: testPolicy, NamespaceSelector: map[string]string{tenantLabel: "true"}, OwnerAnnotation: ownerAnn, Label: markLabel, Value: markValue, TriggerAnnotation: trigger},
+		Search:           option.SearchEverywhere,
+		SharedBindings:   option.SharedDelete,
+		AccountMadeAgain: option.AccountMadeAgainReport,
+		AccessMark:       option.AccessMarkOptions{Enabled: true, PolicyName: testPolicy, NamespaceSelector: map[string]string{tenantLabel: "true"}, OwnerAnnotation: ownerAnn, Label: markLabel, Value: markValue, TriggerAnnotation: trigger},
 	}
 }
 

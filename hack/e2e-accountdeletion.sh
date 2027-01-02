@@ -26,6 +26,9 @@
 #   9. after the deletion an account made again under the username is not touched.
 #   9c. spec.deletedAccountID: only while Deactivated, never changed or taken out (the API server); with the retirement of usernames off nothing
 #      is done for such an object, whether or not the account exists, and the status says so.
+#   9d. an account that is made again under the username of a deactivated person, whose own account does not exist any more: with `report` it is
+#      named and left alone, and named as done once another UserLifecycle has ended its access; with `deactivate` it is deactivated from the
+#      start, about its own id.
 #  10. no Forbidden in the controller log; no e-mail address in the user.delete records or in the log lines about deletions.
 # Secrets are generated per run, live only in variables and in the kind cluster, and are never printed.
 set -uo pipefail
@@ -612,6 +615,41 @@ for u in named1 named2; do
   expect "$(st "$u" '[.status.accountID, .status.accountDeletion, .status.accountDisabledAt] | map(select(. != null)) | length')" "0" "row 9c: $u: nothing is done for it"
 done
 expect "$(kc_enabled "${ID[named1]}")" "true" "row 9c: the account that exists is left enabled"
+
+step "row 9d: an account that is made again under the username of a deactivated person"
+person() { # person <username>: makes an enabled account and notes its id
+  A -X POST "$KC/admin/realms/c4/users" -d "{\"username\":\"$1\",\"enabled\":true,\"email\":\"$1@example.invalid\",\"emailVerified\":true,\"firstName\":\"Test\",\"lastName\":\"Person\"}"
+  ID[$1]=$(uidof "$1"); [ -n "${ID[$1]}" ] || fail "row 9d: no account for $1"
+}
+other() { st "$1" '.status.conditions[]? | select(.type=="UsernameOfAnotherAccount") | "\(.status) \(.reason)"'; }
+other_is() { [ "$(other "$1")" = "$2" ]; }
+ready_reason() { st "$1" '.status.conditions[]? | select(.type=="Ready") | .reason'; }
+noted() { [ "$(st "$1" '.status.accountID')" = "$2" ] && [ -n "$(st "$1" '.status.accountDisabledAt')" ]; }
+off() { [ "$(kc_enabled "$1")" = false ]; }
+declare -A OLD
+for u in again1 again2; do person "$u"; ul "$u" Deactivated | kubectl apply -f - >/dev/null; done
+for u in again1 again2; do
+  waitFor 60 noted "$u" "${ID[$u]}" || fail "row 9d: $u is not disabled"
+  OLD[$u]=${ID[$u]}
+  A -X DELETE "$KC/admin/realms/c4/users/${ID[$u]}"
+  expect "$(kc_code "${OLD[$u]}")" "404" "row 9d: $u: the account does not exist any more"
+  person "$u"
+  waitFor 60 other_is "$u" "True AccountEnabled" && pass "row 9d: $u: report: the other account is named" || fail "row 9d: $u: '$(other "$u")'"
+  expect "$(ready_reason "$u")" "AccountChanged" "row 9d: $u: report: Ready says AccountChanged"
+done
+sleep "$QUIET"
+for u in again1 again2; do expect "$(kc_enabled "${ID[$u]}") $(st "$u" '.status.accountID')" "true ${OLD[$u]}" "row 9d: $u: report: the account is left enabled, and the object is about the first one"; done
+ul again1 Deactivated | sed 's/name: again1}/name: again1-new}/' | kubectl apply -f - >/dev/null
+waitFor 60 off "${ID[again1]}" && pass "row 9d: again1: another UserLifecycle ends the access of the account" || fail "row 9d: again1-new: $(st again1-new '.status.conditions')"
+waitFor 60 other_is again1 "True AccountDisabled" && pass "row 9d: again1: the first one says that it is disabled" || fail "row 9d: again1: '$(other again1)'"
+st again1 '.status.conditions[]? | select(.type=="UsernameOfAnotherAccount") | .message' | grep -q '"again1-new" is about that account' && pass "row 9d: again1: and names the other UserLifecycle" || fail "row 9d: again1: no other UserLifecycle named"
+helm upgrade il "$W/identity-lifecycle" -n "$KS" -f "$W/values-on.yaml" --set userLifecycle.accountMadeAgain=deactivate --wait --timeout 5m > "$W/h-again.log" 2>&1 \
+  && pass "row 9d: accountMadeAgain=deactivate" || { fail "row 9d: upgrade"; cat "$W/h-again.log"; }
+waitFor 60 noted again2 "${ID[again2]}" && pass "row 9d: again2: deactivate: the object is about the account there is now" || fail "row 9d: again2: $(st again2 '.status.accountID') $(st again2 '.status.conditions')"
+expect "$(kc_enabled "${ID[again2]}")" "false" "row 9d: again2: deactivate: the account is disabled"
+expect "$(st again2 '[.status.earlierAccounts[]?.accountID] | join(",")')" "${OLD[again2]}" "row 9d: again2: deactivate: the first id is kept"
+expect "$(other again2)" "" "row 9d: again2: deactivate: nothing is reported any more"
+expect "$(st again1 '.status.accountID')" "${OLD[again1]}" "row 9d: again1: deactivate: another UserLifecycle is about the account, so this one stays as it is"
 
 step "row 10: the log and the records"
 save_log

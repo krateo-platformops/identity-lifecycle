@@ -147,7 +147,7 @@ their cause.
 
 A `UserLifecycle` that asked for the end of access when the identity provider had no account of its username is about
 nobody (`status.accountNotFound`, [end of access](end-of-access.md)). An account that has the username now is not the one
-it was made for, and the controller leaves it alone. The page shows such a person as `needs_a_person` with the code
+it was made for, and the controller leaves it alone (with `userLifecycle.accountMadeAgain: deactivate` it [ends its access too](end-of-access.md#an-account-that-is-made-again), and the record is about it from then on). The page shows such a person as `needs_a_person` with the code
 `RecordWithoutAccount`, whether the account is enabled or not, and refuses both actions with `record_without_account`.
 Until the record is deleted the account is not counted as an administrator's either, and can change nothing here.
 

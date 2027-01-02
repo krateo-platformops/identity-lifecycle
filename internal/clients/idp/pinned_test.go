@@ -88,3 +88,21 @@ func TestPinned(t *testing.T) {
 		}
 	})
 }
+
+// What one read of an account says of an account that is there, renamed or gone, and of the account of a client.
+func TestTheStateSaysWhetherTheAccountExists(t *testing.T) {
+	ctx := context.Background()
+	fk, kc := newFakeKeycloak(t, keycloakUser{ID: "there", Username: "renamed"}, keycloakUser{ID: "robot", Username: testUsername, Enabled: true, ServiceClient: "c-1"})
+	for id, want := range map[string]State{"there": {Disabled: true, Username: "renamed"}, "robot": {Username: testUsername}, "gone": {Disabled: true, Gone: true}} {
+		if st, err := Pinned(kc, id).AccountState(ctx, testUsername, false); err != nil || st != want {
+			t.Errorf("%s: %+v, err %v, want %+v", id, st, err, want)
+		}
+	}
+	if acc, err := kc.Account(ctx, testUsername); err != nil || !acc.Service || !acc.Enabled || acc.ID != "robot" {
+		t.Errorf("the account of a client: %+v, err %v", acc, err)
+	}
+	fk.lookupStatus = http.StatusBadGateway
+	if st, err := Pinned(kc, "gone").AccountState(ctx, testUsername, false); err == nil || st.Gone {
+		t.Errorf("a failed read says %+v, err %v", st, err)
+	}
+}

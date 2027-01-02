@@ -351,6 +351,15 @@ type BlockedUsername struct {
 	// BlockedBefore: authn had the username blocked already, or did not say: the block is not lifted when the person is Active again.
 	// +optional
 	BlockedBefore bool `json:"blockedBefore,omitempty"`
+
+	// AccountID and Issuer: the identity this username is blocked for, when it is not the one of usernameBlock.accountID but an earlier
+	// account of the person (status.earlierAccounts).
+	// +kubebuilder:validation:MaxLength=255
+	// +optional
+	AccountID string `json:"accountID,omitempty"`
+	// +kubebuilder:validation:MaxLength=2048
+	// +optional
+	Issuer string `json:"issuer,omitempty"`
 }
 
 // UsernameRetirementStatus is where the retirement of the person's usernames stands, after the account was deleted
@@ -399,6 +408,16 @@ const (
 	// left as it is (False): the lifecycle was deactivated before the record existed, or the account
 	// was already disabled by someone else.
 	ReasonNoDisableRecord commonv1.ConditionReason = "NoDisableRecord"
+
+	// TypeUsernameOfAnotherAccount: the identity provider has an account of spec.username that is not the one this deactivation is about.
+	// It is True while that is so, and absent otherwise, also when the user is Active again. Its message says what follows for whoever uses
+	// that account, and which change of spec.state releases it. A look that failed changes nothing.
+	//   - True, reason AccountEnabled: that account is enabled.
+	//   - True, reason AccountDisabled: it is disabled, and not by this UserLifecycle.
+	TypeUsernameOfAnotherAccount commonv1.ConditionType = "UsernameOfAnotherAccount"
+
+	ReasonOtherAccountEnabled  commonv1.ConditionReason = "AccountEnabled"
+	ReasonOtherAccountDisabled commonv1.ConditionReason = "AccountDisabled"
 
 	// TypeGrantsChecked: how far the RoleBindings that name the user were looked for. Set on every
 	// observation of a Deactivated user, removed when it is Active again.
@@ -595,6 +614,19 @@ type RemovedGroup struct {
 	// RemovedAt is when the controller first saw that the person is not in the group. Absent: they have not left it.
 	// +optional
 	RemovedAt *metav1.Time `json:"removedAt,omitempty"`
+}
+
+// EarlierAccount is an account that a deactivation was about before the username belonged
+// to another one.
+type EarlierAccount struct {
+	// AccountID is the id of the account at the identity provider. It did not exist any more
+	// when the other account had the username.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=255
+	AccountID string `json:"accountID"`
+	// ReplacedAt is when the deactivation went on with the account that had the username by
+	// then.
+	ReplacedAt metav1.Time `json:"replacedAt"`
 }
 
 // AccountNotFoundStatus is what a deactivation asked for when the identity provider answered that there is no such account.
@@ -822,14 +854,29 @@ type UserLifecycleStatus struct {
 	AccountDisabledSeenAt *metav1.Time `json:"accountDisabledSeenAt,omitempty"`
 
 	// AccountID: the id of the account at the identity provider that this deactivation is about, noted when it was first found. The
-	// account is found by it from then on: renamed, it is still disabled. The username can later belong to another account (a rename, an
-	// account made again): that one is never disabled, enabled or de-provisioned by this UserLifecycle. Removed when the user is Active again.
+	// account is found by it from then on: renamed, it is still disabled. The username can later belong to another account: that one is
+	// not disabled, enabled or de-provisioned by this UserLifecycle, unless this account does not exist any more and
+	// userLifecycle.accountMadeAgain is deactivate: this is then the id of the new account. Removed when the user is Active again.
 	// +optional
 	AccountID string `json:"accountID,omitempty"`
 
+	// AccountUsername: the username of the account of accountID at the identity provider when it was last read. Another one than
+	// spec.username says that the account was renamed. Removed when the user is Active again.
+	// +kubebuilder:validation:MaxLength=255
+	// +optional
+	AccountUsername string `json:"accountUsername,omitempty"`
+
+	// EarlierAccounts: the accounts this UserLifecycle was about before the one of accountID, the oldest first: each did not exist any
+	// more when another account had the username (userLifecycle.accountMadeAgain), also when a return to Active released that one. When there
+	// are 20, the second oldest goes first.
+	// +kubebuilder:validation:MaxItems=20
+	// +listType=atomic
+	// +optional
+	EarlierAccounts []EarlierAccount `json:"earlierAccounts,omitempty"`
+
 	// AccountNotFound: the identity provider answered that it has no account of this username, and none was noted in accountID before.
-	// An account that has the username later is not the one this deactivation is about: it is never disabled, enabled or de-provisioned
-	// by this UserLifecycle (NamesChecked is False, reason AccountChanged). A failed look at the provider notes nothing. It counts for
+	// An account that has the username later is not the one this deactivation is about: it is not disabled, enabled or de-provisioned
+	// by this UserLifecycle (NamesChecked is False, reason AccountChanged), unless userLifecycle.accountMadeAgain is deactivate. A failed look at the provider notes nothing. It counts for
 	// the username and the realm it names: when the spec names others, they are looked up anew. Removed when the user is Active again.
 	// +optional
 	AccountNotFound *AccountNotFoundStatus `json:"accountNotFound,omitempty"`

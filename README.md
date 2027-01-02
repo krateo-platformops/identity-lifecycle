@@ -122,8 +122,9 @@ access mark), a search of every binding in the cluster (`search: everywhere`), a
 administrator (`sharedBindings: report`), a second look after the last deletion, and the condition `GrantsRemoved` with `status.left`,
 `status.deactivatedAt` and `status.accessEndsBy`. `userLifecycle.providerGroups` also takes a Deactivated person out of their groups at
 the identity provider, except the ones it is told to keep and the ones an object still declares; it notes them first in
-`status.removedGroups`, so that they can be given back. See
-[docs/end-of-access.md](docs/end-of-access.md).
+`status.removedGroups`, so that they can be given back. `userLifecycle.accountMadeAgain` says what happens with an account that is made
+again under the username of a deactivated person: `report` (the default) names it, `deactivate` deactivates it too. `deactivate` is recommended
+for a new installation. See [docs/end-of-access.md](docs/end-of-access.md).
 
 ### Deleting the account after access ended (off by default)
 

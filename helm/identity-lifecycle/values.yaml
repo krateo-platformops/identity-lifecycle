@@ -38,6 +38,10 @@ controller:
 #     ClusterRoleBinding of the cluster, matched by subject or label). GrantsRemoved can be True only with `everywhere`.
 #   sharedBindings: `delete` deletes a binding that names others too (and the others lose it); `report` never touches such a binding, names
 #     it in the status, and leaves it to an administrator, with their own rights.
+#   accountMadeAgain: an account that is made again under the username of a deactivated person, when the one that was deactivated does not
+#     exist any more: `report` names it (condition UsernameOfAnotherAccount) and touches nothing; `deactivate` deactivates it too, from the
+#     start: disabled, signed out, its grants ended, and a new period before it is deleted. `deactivate` is recommended for a new
+#     installation.
 #   sessionLifetimeSeconds: how long a session that is already open can last (the lifetime of authn's certificates); 0 = unknown, and
 #     no status.accessEndsBy is written. It does not contain the margin below.
 #   sessionEndMarginSeconds: added to the lifetime for a sign-in that was in progress at the disabling and for clock differences; alone it
@@ -75,6 +79,7 @@ userLifecycle:
     removedKept: 720h
   search: labelled
   sharedBindings: delete
+  accountMadeAgain: report
   sessionLifetimeSeconds: 0
   sessionEndMarginSeconds: 900
   # Deleting the disabled account of a person whose access has ended. OFF by default (empty). The account is deleted by its id, that long after

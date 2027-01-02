@@ -46,8 +46,8 @@ deleted, and `GrantsRemoved` says why.
 
 When the identity provider answers that it has no account of `spec.username`, and none was noted before, the deactivation is about no
 account, and `status.accountNotFound` says so (the username, the realm, the time). An account that has the username later is not taken for this
-person's: neither the account nor any grant is touched, and `NamesChecked`, `GrantsRemoved` and `Ready` are `False` with the reason
-`AccountChanged`. If that account is meant, make a new UserLifecycle for it (or set this one to `Active` and to `Deactivated` again). If it is
+person's, unless [`userLifecycle.accountMadeAgain`](#an-account-that-is-made-again) is `deactivate`: neither the account nor any grant is
+touched, and `NamesChecked`, `GrantsRemoved` and `Ready` are `False` with the reason `AccountChanged`. If that account is meant, make a new UserLifecycle for it (or set this one to `Active` and to `Deactivated` again). If it is
 somebody else's, delete this UserLifecycle, or leave it. With the [people service](people.md#a-record-without-an-account) on, delete this
 UserLifecycle in both cases: the page then ends the access of the new account. A look that failed notes nothing: the first one that works counts. A
 corrected `spec.username` or realm is looked up anew. The note is removed when the person is `Active`.
@@ -57,6 +57,69 @@ The names are confirmed before anything is deleted: when the identity provider o
 The `ownerAnnotation` of a namespace decides whose it is, so who may write it has to be protected by the installation: the chart's policy protects the mark, not the owner annotation.
 
 When the person is `Active` again the mark and the trigger annotation are taken off the namespaces. Rights given by hand do not come back.
+
+### An account that is made again
+
+A deactivation is about one account, found by its id (`status.accountID`). When the identity provider does not have that account any more, or has
+it under another username, each pass also looks who has the username. An account that has it is another one. While there is one, the condition
+`UsernameOfAnotherAccount` is `True`, with the reason `AccountEnabled` or `AccountDisabled`; otherwise it is absent. Its message says what
+follows and how it is released. What happens with that account is `userLifecycle.accountMadeAgain`. For a new installation `deactivate` is
+recommended: a person who was deactivated then stays without access under that username, whichever account has it.
+
+- `report` (default): nothing of that account is touched. While it is enabled, `Ready`, `NamesChecked` and `GrantsRemoved` are `False` with the
+  reason `AccountChanged`, the phase is not `Deprovisioned`, and there is one Warning event, `AccountMadeAgain`. A deactivation that was
+  finished stays so, or is finished again, when that account is disabled already; one that never found an account
+  (`status.accountNotFound`) only while another UserLifecycle is about it. When another UserLifecycle is about it, the condition names it.
+  A grant under the username is not deleted then, unless another UserLifecycle is about that account: `OwnerUnknown` names it, for an
+  administrator to decide. No namespace that carries the username gets a mark then either: `NamespaceOwnerUnproven` names it. Marks that
+  are there stay. An account of which the provider does not say whether it is enabled counts as enabled.
+- `deactivate`: the deactivation goes on with that account, from the start. Its id is stored first; then it is disabled and signed out, its
+  client grants are revoked, and its grants, groups and memberships end. `status.deactivatedAt` and `status.accountDisabledAt` are new, and
+  so is the whole period of `userLifecycle.accountDeletion`. The earlier id stays in `status.earlierAccounts` (up to 20; the second oldest
+  goes first) with the time.
+
+The account is noticed at the next pass, not at once: with the default `controller.pollInterval` up to three minutes after it was made,
+and then it is disabled in the same pass. Until then it can sign in at the identity provider; a session it opened is ended with the
+disabling, and a token that was issued is valid until it expires. A username that is blocked at authn stays blocked all the time.
+
+With `deactivate` the account is still only reported, and the message says why, when
+
+- it is the account of a client;
+- the earlier account had another username when it was last read (`status.accountUsername`): this one is then somebody else's.
+  `status.accountUsername` is noted when the account is read: of an account that did not exist any more by then, an earlier change of its
+  username is not known, and the deactivation goes on with the account that has the username;
+- the deletion of the earlier account is recorded and not finished, or `spec.deletedAccountID` is set;
+- another UserLifecycle of the same username and realm is about it, is `Active`, or is the older one: one of them goes on with it.
+
+After `userLifecycle.accountDeletion` has deleted the account, the username is looked at as well, and `UsernameOfAnotherAccount` says whether
+another account has it. That one is deactivated only with `deactivate` **and** `userLifecycle.platformUsername.retire`. Without `retire` the
+username may be given to another person, so the account is only reported. With `report` and `retire` the
+UserLifecycle is deleted once the username is retired, and an account that has the username then is not named any more; `deactivate` ends its
+access before that.
+
+An account that is only renamed still exists, and its access has ended, so the account that has its username now is never touched, and only
+`UsernameOfAnotherAccount` says that there is one: `Ready` stays `True`, the phase `Deprovisioned`, there is no event, and the date of the
+deletion goes on for the noted account. Grants and namespaces under the username are then the other account's and are left alone. When the access of the
+noted account had not ended yet at that time, `Ready` is `False` with the reason `AccountChanged`, or `OwnerUnknown` once only grants under
+the username are left: an administrator decides whose they are. A change of `spec.username` releases nothing.
+
+A UserLifecycle that is `Active` leaves every account alone. When the person is `Active` again, the account noted at that time is enabled. Where
+that is not the account that signed in on the platform first, the username is moved at authn as well before the person can sign in there.
+
+What releases the account with the username is a change of `spec.state`:
+
+| The noted account | What `Active` does |
+|---|---|
+| does not exist | the block and the marks are released, and no account is changed. authn goes on holding the username for the earlier account, if that one has signed in with it: until an administrator moves it there ([authn, "Moving a name to a new identity"](https://github.com/krateo-platformops/authn/blob/main/docs/behavior.md#moving-a-name-to-a-new-identity), only for the same person), the other account cannot sign in on the platform. To end the access of the other account, set `Deactivated` again once `status.accountID` is empty |
+| has another username | that one is enabled, and the block and the marks are released |
+| was deleted, without `retire` | the report ends and no account is changed. authn keeps the username, and a block on it, for the deleted account; an administrator moves it there, in the same way, and not while it is blocked. `Deactivated` after that is about the other account |
+| was deleted, with `retire` | nothing: nobody gets the username any more, and the other account needs another one |
+
+authn goes on holding a username for the id that signed in with it. So a username that was blocked for an earlier account stays blocked, and
+`status.usernameBlock.names` names that id (`accountID`, `issuer`); it is lifted or retired with it. The records in the audit trail carry
+the id of the account they are about.
+
+Where the username of a deactivated person is given to somebody else on purpose, use `report`, or set the UserLifecycle `Active` first.
 
 ### The window of a sign-in in progress
 
@@ -355,6 +418,7 @@ An entry is in the list only after it was written: compare the time you ask for 
 | `userLifecycle.providerGroups.keep` | `[]` | full paths of groups that are left as they are, with the groups below them; at most 100. |
 | `userLifecycle.providerGroups.removedKept` | `720h` | how long each entry of `status.removedGroups` is kept; at least `1h`. |
 | `userLifecycle.sharedBindings` | `delete` | `delete`: a binding that names others too is deleted whole, as before (the others lose it). `report`: never touched, named in the status. |
+| `userLifecycle.accountMadeAgain` | `report` | an account that is made again under the username of a deactivated person: `report` names it, `deactivate` deactivates it too. [Above](#an-account-that-is-made-again). |
 | `userLifecycle.sessionLifetimeSeconds` | `0` | how long a session that is already open can last (the lifetime of authn's certificates), without any margin; `0` is unknown and `status.accessEndsBy` is not written. |
 | `userLifecycle.sessionEndMarginSeconds` | `900` | added to the lifetime for a sign-in that was in progress at the disabling and for clock differences; alone it never produces a time. |
 | `userLifecycle.accountList.endpoint` | `""` | the https address of the object storage that holds the list of blocked and deleted accounts; empty is off. Needs `region`, `bucket` and `credentials.secretName`. |
@@ -421,7 +485,7 @@ A condition on the UserLifecycle, written while a Deactivated person has any of 
 | `False` / `Working` | still deleting, or waiting for the second look |
 | `False` / `SharedBindings` | only bindings are left that name others too; named in the message and in `status.left` |
 | `False` / `MarkMissing` | a namespace of the person could not be marked: bindings would come back |
-| `False` / `NamespaceOwnerUnproven` | a namespace's owner annotation carries `spec.username`, or its form on the platform, which is not proven to be this person's there, nobody holds that name on the platform (where authn is asked), and the namespace has no access mark. A name that a local user, another identity or a reservation holds is not spoken of. One Warning event, same name. The controller does not mark it: an administrator sets the access mark label on it, or corrects or removes the annotation. While it is so, the account is not deleted (`accountDeletion`: `Blocked`, `AccessNotEnded`, counted by the held-deletion gauge once the date has passed). A mark set by hand comes off at Active where the annotation is `spec.username` in the platform's form; otherwise it is removed by hand |
+| `False` / `NamespaceOwnerUnproven` | a namespace's owner annotation carries `spec.username`, or its form on the platform, which is not proven to be this person's there, nobody holds that name on the platform (where authn is asked), and the namespace has no access mark. The same while another account, disabled already, has the username of an account that does not exist any more. A name that a local user, another identity or a reservation holds is not spoken of. One Warning event, same name. The controller does not mark it: an administrator sets the access mark label on it, or corrects or removes the annotation. While it is so, the account is not deleted (`accountDeletion`: `Blocked`, `AccessNotEnded`, counted by the held-deletion gauge once the date has passed). A mark set by hand comes off at Active where the annotation is `spec.username` in the platform's form; otherwise it is removed by hand |
 | `False` / `MembershipOwned` | a GroupMembership of the person belongs to something else (`userLifecycle.membershipOwnerLabel`), which takes it away; named in the message |
 | `False` / `UsernameNotBlocked` | a username of the person is not blocked at authn yet (`status.usernameBlock` says why) |
 | `False` / `Limited` | the mark is off or the search is `labelled`: what was not looked at is said in the message. Never `True`. |

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -127,8 +128,9 @@ func (e *external) claimantOf(ctx context.Context, cr *userlifecyclev1alpha1.Use
 // ownUsernames are the usernames of one account at authn.
 type ownUsernames struct {
 	names   []string
-	said    []string // usernames that are not this person's, and why
-	unclear []string // the person's own usernames of which authn cannot say whose they are: nothing is complete with one
+	said    []string          // usernames that are not this person's, and why
+	unclear []string          // the person's own usernames of which authn cannot say whose they are: nothing is complete with one
+	earlier map[string]string // usernames that authn holds for an earlier account (status.earlierAccounts), with its id
 }
 
 // usernamesOf finds the usernames that are provably the account's. An error is no answer, never "none".
@@ -140,6 +142,18 @@ func (e *external) usernamesOf(ctx context.Context, cr *userlifecyclev1alpha1.Us
 	}
 	for _, n := range l.Names {
 		own.names = append(own.names, n.Username)
+	}
+	for _, a := range cr.Status.EarlierAccounts {
+		was, err := k.Lookup(ctx, authn.Claimant{Strategy: who.Strategy, Issuer: who.Issuer, Subject: a.AccountID})
+		if err != nil {
+			return own, errortext.With(err, "authn did not say which usernames an earlier account of the person has")
+		}
+		for _, n := range was.Names {
+			if own.earlier == nil {
+				own.earlier = map[string]string{}
+			}
+			own.earlier[n.Username] = a.AccountID
+		}
 	}
 	if !l.Complete {
 		own.said = append(own.said, "authn has sign-ins that do not say whose they are")
@@ -177,7 +191,7 @@ func (e *external) usernamesOf(ctx context.Context, cr *userlifecyclev1alpha1.Us
 		case holderUnclear:
 			own.unclear = append(own.unclear, name)
 		case holderAnother:
-			if hasBlock(cr.Status.UsernameBlock, name) {
+			if hasBlock(cr.Status.UsernameBlock, name) || own.earlier[name] != "" {
 				continue // noted already: authn says this of any blocked username that nobody has signed in with (see blockedHere)
 			}
 			own.said = append(own.said, fmt.Sprintf("%q is another identity's", name))
@@ -206,18 +220,46 @@ func (e *external) usernamesOf(ctx context.Context, cr *userlifecyclev1alpha1.Us
 	return own, nil
 }
 
-// noteBlocks adds the usernames that are not noted yet, as not confirmed, and returns the ones that do not fit.
-func noteBlocks(b *userlifecyclev1alpha1.UsernameBlockStatus, names []string) (over []string) {
-	for _, n := range names {
-		switch {
-		case hasBlock(b, n):
-		case len(b.Names) >= maxBlockedUsernames || len(n) > maxNotedUsernameLength:
-			over = append(over, n)
-		default:
-			b.Names = append(b.Names, userlifecyclev1alpha1.BlockedUsername{Username: n, State: userlifecyclev1alpha1.UsernameBlocking})
+// noteBlocks adds the usernames that are not noted yet, as not confirmed, and returns the ones that do not fit. One that is noted for an
+// earlier account and is this account's by now gets this account's identity, and is asked for again.
+func noteBlocks(b *userlifecyclev1alpha1.UsernameBlockStatus, own ownUsernames) (over []string) {
+	note := func(n userlifecyclev1alpha1.BlockedUsername) {
+		if len(b.Names) >= maxBlockedUsernames || len(n.Username) > maxNotedUsernameLength {
+			over = append(over, n.Username)
+			return
+		}
+		b.Names = append(b.Names, n)
+	}
+	for _, name := range own.names {
+		i := slices.IndexFunc(b.Names, func(n userlifecyclev1alpha1.BlockedUsername) bool { return n.Username == name })
+		if i < 0 {
+			note(userlifecyclev1alpha1.BlockedUsername{Username: name, State: userlifecyclev1alpha1.UsernameBlocking})
+			continue
+		}
+		if n := &b.Names[i]; n.AccountID != "" && n.State != userlifecyclev1alpha1.UsernameRetired {
+			n.AccountID, n.Issuer, n.State = "", "", userlifecyclev1alpha1.UsernameUnblocking // a block that is there is this lifecycle's
+			if n.BlockedBefore {
+				n.State = userlifecyclev1alpha1.UsernameBlocking
+			}
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(own.earlier)) {
+		if id := own.earlier[name]; !hasBlock(b, name) {
+			note(userlifecyclev1alpha1.BlockedUsername{Username: name, State: userlifecyclev1alpha1.UsernameBlocking, AccountID: id, Issuer: b.Issuer})
 		}
 	}
 	return over
+}
+
+// identityOf is the identity a username is blocked for: the account of the block, or the earlier one that the entry names.
+func identityOf(b *userlifecyclev1alpha1.UsernameBlockStatus, name string) authn.Claimant {
+	who := authn.Claimant{Strategy: "oidc", Issuer: b.Issuer, Subject: b.AccountID}
+	for _, n := range b.Names {
+		if n.Username == name && n.AccountID != "" {
+			who.Issuer, who.Subject = n.Issuer, n.AccountID
+		}
+	}
+	return who
 }
 
 func hasBlock(b *userlifecyclev1alpha1.UsernameBlockStatus, name string) bool {
@@ -309,9 +351,10 @@ func (e *external) blockUsernames(ctx context.Context, cr *userlifecyclev1alpha1
 	}
 	own, lookErr := e.usernamesOf(ctx, cr, k, who)
 	if lookErr != nil {
-		own.names = unionOfNames(names.platform, names.confirmed) // what authn confirmed for this account in the same pass is blocked all the same
+		own.earlier = names.earlier
+		own.names = slices.DeleteFunc(unionOfNames(names.platform, names.confirmed), func(n string) bool { return own.earlier[n] != "" || hasBlock(b, n) }) // what authn confirmed for this account in the same pass is blocked all the same
 	}
-	over := noteBlocks(b, own.names)
+	over := noteBlocks(b, own)
 	cr.Status.UsernameBlock, b.CompletedAt = b, nil
 	if err := e.storeUsernames(ctx, cr); err != nil {
 		return err // nothing is blocked that is not noted
@@ -322,7 +365,7 @@ func (e *external) blockUsernames(ctx context.Context, cr *userlifecyclev1alpha1
 	full := false
 	for _, n := range b.Names {
 		if n.State != userlifecyclev1alpha1.UsernameBlocked && n.State != userlifecyclev1alpha1.UsernameRetired {
-			res := e.blockOne(ctx, cr, k, n.Username, who)
+			res := e.blockOne(ctx, cr, k, n.Username, identityOf(b, n.Username))
 			switch res.Outcome {
 			case authn.NameDone:
 				if n.State == userlifecyclev1alpha1.UsernameBlocking { // Unblocking: the block that may still be there is this lifecycle's
@@ -524,7 +567,7 @@ func (e *external) blockAgain(ctx context.Context, cr *userlifecyclev1alpha1.Use
 		if !blockedHere(cr, name) {
 			continue
 		}
-		res := k.Block(ctx, name, authn.Claimant{Strategy: "oidc", Issuer: b.Issuer, Subject: b.AccountID}, authnCause(cr))
+		res := k.Block(ctx, name, identityOf(b, name), authnCause(cr))
 		switch {
 		case res.Outcome == authn.NameDone && res.AlreadyBlocked: // or authn does not say it
 			e.back.clearFailure(cr.UID, failureKey(auditActionBlockUsername, name))
@@ -582,7 +625,6 @@ func (e *external) unblockUsernames(ctx context.Context, cr *userlifecyclev1alph
 	if err := e.storeUsernames(ctx, cr); err != nil {
 		return err
 	}
-	who := authn.Claimant{Strategy: "oidc", Issuer: b.Issuer, Subject: b.AccountID}
 	var errs []error
 	var kept, before, retired []userlifecyclev1alpha1.BlockedUsername
 	for _, n := range b.Names {
@@ -594,7 +636,7 @@ func (e *external) unblockUsernames(ctx context.Context, cr *userlifecyclev1alph
 			before = append(before, n)
 			continue
 		}
-		res := k.Unblock(ctx, n.Username, who, authnCause(cr))
+		res := k.Unblock(ctx, n.Username, identityOf(b, n.Username), authnCause(cr))
 		e.emitUsername(ctx, cr, auditActionUnblockUsername, n.Username, k.Address(), res)
 		if res.Outcome == authn.NameRetired {
 			n.State = userlifecyclev1alpha1.UsernameRetired
@@ -715,6 +757,17 @@ func (e *external) accountExistsAgain(ctx context.Context, cr *userlifecyclev1al
 		return true, errortext.With(err, "cannot read the account at the identity provider")
 	}
 	if !found {
+		for _, a := range cr.Status.EarlierAccounts {
+			there, _, err := r.AccountEnabled(ctx, a.AccountID)
+			if err != nil {
+				holdRetirement(cr, userlifecyclev1alpha1.ReasonUsernameNotRetired, "the identity provider did not say whether an earlier account exists: "+publicText(err))
+				return true, errortext.With(err, "cannot read an earlier account at the identity provider")
+			}
+			if there {
+				holdRetirement(cr, userlifecyclev1alpha1.ReasonRetirementAccountExists, "an earlier account of this username (status.earlierAccounts) exists again at the identity provider: nothing is retired or deleted, and that account is not touched; an administrator decides")
+				return true, nil
+			}
+		}
 		return false, nil
 	}
 	const exists = "an account with the id of the deleted one (status.accountID) exists again at the identity provider: nothing is retired or deleted, and this account is not deleted again by itself; an administrator decides"
@@ -759,7 +812,7 @@ func (e *external) retireUsernames(ctx context.Context, cr *userlifecyclev1alpha
 	if b == nil || b.AccountID != who.Subject {
 		b = &userlifecyclev1alpha1.UsernameBlockStatus{AccountID: who.Subject, Issuer: who.Issuer}
 	}
-	over := noteBlocks(b, own.names)
+	over := noteBlocks(b, own)
 	cr.Status.UsernameBlock = b
 	if err := e.storeUsernames(ctx, cr); err != nil {
 		return false, err
@@ -772,7 +825,7 @@ func (e *external) retireUsernames(ctx context.Context, cr *userlifecyclev1alpha
 	var kept []userlifecyclev1alpha1.BlockedUsername
 	for _, n := range b.Names {
 		if n.State != userlifecyclev1alpha1.UsernameRetired {
-			res := e.retireOne(ctx, cr, k, &n, who)
+			res := e.retireOne(ctx, cr, k, &n, identityOf(b, n.Username))
 			switch res.Outcome {
 			case authn.NameDone:
 			case authn.NameNotTheirs:
@@ -869,13 +922,13 @@ type accountObject struct {
 // accountObjects reads, from the API server, what names the account by its id. waiting are the things whose owner has to let go of the
 // account first: namespaces that carry the id, and GroupMemberships that carry the owner label; neither is ever deleted here.
 func (e *external) accountObjects(ctx context.Context, cr *userlifecyclev1alpha1.UserLifecycle) (objs []accountObject, waiting []string, err error) {
-	id := cr.Status.AccountID
+	ids := accountIDs(cr) // what names an earlier account of the person goes with the last one
 	nss := &corev1.NamespaceList{}
 	if err := e.apiReader.List(ctx, nss); err != nil {
 		return nil, nil, errortext.With(err, "cannot list the namespaces")
 	}
 	for i := range nss.Items {
-		if nss.Items[i].Annotations[e.ul.PlatformUsername.NamespaceAccountAnnotation] == id {
+		if slices.Contains(ids, nss.Items[i].Annotations[e.ul.PlatformUsername.NamespaceAccountAnnotation]) {
 			waiting = append(waiting, "Namespace "+nss.Items[i].Name)
 		}
 	}
@@ -884,7 +937,7 @@ func (e *external) accountObjects(ctx context.Context, cr *userlifecyclev1alpha1
 		return nil, nil, errortext.With(err, "cannot list the access requests")
 	}
 	for i := range reqs.Items {
-		if o := &reqs.Items[i]; o.Status.KeycloakUserID == id {
+		if o := &reqs.Items[i]; slices.Contains(ids, o.Status.KeycloakUserID) {
 			objs = append(objs, e.typedObject(o, auditActionRemoveRequest, accessrequestv1alpha1.AccessRequestResource, "AccessRequest"))
 		}
 	}
@@ -893,7 +946,7 @@ func (e *external) accountObjects(ctx context.Context, cr *userlifecyclev1alpha1
 		return nil, nil, errortext.With(err, "cannot list the invitations")
 	}
 	for i := range invs.Items {
-		if o := &invs.Items[i]; o.Status.KeycloakUserID == id {
+		if o := &invs.Items[i]; slices.Contains(ids, o.Status.KeycloakUserID) {
 			objs = append(objs, e.typedObject(o, auditActionRemoveInvitation, accountinvitationv1alpha1.AccountInvitationResource, "AccountInvitation"))
 		}
 	}
@@ -907,7 +960,7 @@ func (e *external) accountObjects(ctx context.Context, cr *userlifecyclev1alpha1
 	}
 	for i := range list.Items {
 		o := &list.Items[i]
-		if d, _ := e.decideMembership(o, cr.Spec.IdentityProvider, id, cr.Status.AccountDisabledAt, false); d != membershipMine {
+		if d, _ := e.decideMembership(o, cr.Spec.IdentityProvider, ids, cr.Status.AccountDisabledAt, false); d != membershipMine {
 			continue
 		}
 		what := "GroupMembership " + objName(o)
