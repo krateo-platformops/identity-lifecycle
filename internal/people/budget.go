@@ -45,9 +45,9 @@ func spend(ctx context.Context, ask func(context.Context) error) error {
 	defer cancel()
 	err := ask(actx)
 	b.left -= time.Since(began)
-	// A token refused for one thing is an answer: the next thing may be allowed.
+	// An error about one thing is an answer: the next one may be read.
 	var u *provider.Unanswered
-	if errors.As(err, &u) && !u.TokenRefused {
+	if errors.Is(err, provider.ErrNoToken) || (errors.As(err, &u) && !u.OneThing) {
 		b.silent = err
 	}
 	return err

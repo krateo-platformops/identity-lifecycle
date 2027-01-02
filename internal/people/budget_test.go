@@ -380,6 +380,84 @@ func TestAnAnswerAboutOneThingIsNoSilence(t *testing.T) {
 	}
 }
 
+// Keycloak cannot load one of fifty people: that row is unknown, and everything else is as if nothing had happened.
+func TestA500AboutOnePersonIsNoSilence(t *testing.T) {
+	t.Parallel()
+	a, g := staged(t, 50)
+	path := most + "&state=deactivated"
+	status, body := a.timed(t, path)
+	can, _ := json.Marshal(body["can"])
+	if status != 200 || body["complete"] != true || states(body)["unknown"] != 0 || string(can) != `{"deactivate":true,"reactivate":true}` {
+		t.Fatalf("INVALID: the healthy reading: %d complete=%v %v can=%s", status, body["complete"], states(body), can)
+	}
+	g.behave(func(_ int, w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Query().Get("username") != "person02" {
+			return false
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+		return true
+	})
+	status, body = a.timed(t, path)
+	now, _ := json.Marshal(body["can"])
+	if status != 200 || body["complete"] != false || len(rows(body)) != 50 || states(body)["unknown"] != 1 || rows(body)["person02"]["state"] != "unknown" ||
+		body["blocked"] != nil || string(now) != string(can) {
+		t.Errorf("a 500 about one person: %d complete=%v %v blocked=%v can=%s", status, body["complete"], states(body), body["blocked"], now)
+	}
+}
+
+// These four say that nobody is answered right now: the first one ends the reading.
+func TestTheProviderIsUnavailable(t *testing.T) {
+	t.Parallel()
+	for _, code := range []int{429, 502, 503, 504} {
+		a, g := staged(t, 50)
+		status, body := a.timed(t, most) // the token is there
+		wantWhole(t, status, body)
+		g.behave(answers(code, "/"))
+		status, body = a.timed(t, most+"&state=deactivated")
+		wantSilent(t, status, body, 50)
+		if n := g.asked("/"); n != 1 {
+			t.Errorf("after a %d the provider was asked %d times, want 1", code, n)
+		}
+	}
+}
+
+// Without a token nothing can be asked, whatever the answer to the request for it was, and nobody is called gone.
+func TestNoTokenIsSilence(t *testing.T) {
+	t.Parallel()
+	for _, code := range []int{400, 404, 500} {
+		a, g := staged(t, 50)
+		g.behave(answers(code, "/token"))
+		status, body := a.timed(t, most+"&state=deactivated")
+		wantSilent(t, status, body, 50)
+		if n := g.asked("/"); n != 1 {
+			t.Errorf("a %d for the token: %d requests, want 1", code, n)
+		}
+		if status, body = a.timed(t, "/p07"); status != 200 || body["account"] != "unknown" {
+			t.Errorf("a %d for the token says something about a person: %d account=%v", code, status, body["account"])
+		}
+	}
+}
+
+// One 500 after the other, each after two seconds: the reading goes on, and no longer than its time.
+func TestSlow500sEndInTime(t *testing.T) {
+	t.Parallel()
+	a, g := staged(t, 50)
+	status, body := a.timed(t, most) // the token is there
+	wantWhole(t, status, body)
+	wait := takes(2 * time.Second)
+	g.behave(func(n int, w http.ResponseWriter, r *http.Request) bool {
+		if !wait(n, w, r) {
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+		return true
+	})
+	status, body = a.timed(t, most+"&state=deactivated")
+	wantSilent(t, status, body, 50)
+	if n := g.asked("/"); n != 3 {
+		t.Errorf("slow 500s: %d requests, want 3 in five seconds", n)
+	}
+}
+
 // Ten at once: all in time while the provider hangs, and all whole right after it is back. Then one of them resolves the
 // protected accounts and gets the token for all.
 func TestTenReadingsAtOnce(t *testing.T) {

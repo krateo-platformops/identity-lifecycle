@@ -108,6 +108,10 @@ type statusError int
 
 func (s statusError) Error() string { return "HTTP " + strconv.Itoa(int(s)) }
 
+// unavailable are the statuses that say that Keycloak, or what stands in front of it, answers nobody right now. Any other,
+// 500 included, is about the one thing that was asked: an entry it cannot load, for example.
+var unavailable = []int{http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout}
+
 // send runs one request and decodes a whole 200 answer into out. Its errors name neither the URL nor anything in it.
 func (c *Client) send(req *http.Request, out any) error {
 	res, err := c.http.Do(req)
@@ -122,7 +126,8 @@ func (c *Client) send(req *http.Request, out any) error {
 	if res.StatusCode != http.StatusOK {
 		err := statusError(res.StatusCode)
 		if res.StatusCode == http.StatusTooManyRequests || res.StatusCode >= http.StatusInternalServerError {
-			return &provider.Unanswered{Err: err, RetryAfter: httpx.RetryAfter(res.Header.Get("Retry-After"), c.now())}
+			return &provider.Unanswered{Err: err, RetryAfter: httpx.RetryAfter(res.Header.Get("Retry-After"), c.now()),
+				OneThing: !slices.Contains(unavailable, res.StatusCode)}
 		}
 		return err
 	}
@@ -141,8 +146,20 @@ func (c *Client) send(req *http.Request, out any) error {
 
 func (c *Client) realm() string { return url.PathEscape(c.cfg.Realm) }
 
-// token is the client's own access token, kept until shortly before it ends.
+// token is the client's own access token, kept until shortly before it ends. Its errors are ErrNoToken.
 func (c *Client) token(ctx context.Context) (string, error) {
+	tok, err := c.askToken(ctx)
+	if err == nil {
+		return tok, nil
+	}
+	var u *provider.Unanswered
+	if !errors.As(err, &u) {
+		err = errors.New(err.Error()) // a 404 here is not one about what the token was for
+	}
+	return "", fmt.Errorf("%w: %w", provider.ErrNoToken, err)
+}
+
+func (c *Client) askToken(ctx context.Context) (string, error) {
 	if tok := c.kept(); tok != "" {
 		return tok, nil
 	}
@@ -236,7 +253,7 @@ func (c *Client) get(ctx context.Context, what, path string, q url.Values, out a
 		var s statusError
 		if errors.As(err, &s) && (s == http.StatusUnauthorized || s == http.StatusForbidden) {
 			c.forget(tok) // a changed secret or role is followed at the next call
-			err = &provider.Unanswered{Err: err, TokenRefused: true}
+			err = &provider.Unanswered{Err: err, TokenRefused: true, OneThing: true}
 		}
 		return fmt.Errorf("keycloak: %s: %w", what, err)
 	}
