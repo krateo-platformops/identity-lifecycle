@@ -3,7 +3,7 @@ package accountlist
 import (
 	"bytes"
 	"context"
-	"crypto/md5" //nolint:gosec // the integrity header of the protocol, not a protection
+	"crypto/md5" // #nosec G501 -- Content-MD5 is the integrity header of the storage protocol, not a protection
 	"crypto/tls"
 	"encoding/base64"
 	"errors"
@@ -161,7 +161,7 @@ func (freshSigner) SignHTTP(ctx context.Context, login aws.Credentials, r *http.
 }
 
 func readKey(file string) (string, error) {
-	raw, err := os.ReadFile(file)
+	raw, err := os.ReadFile(file) // #nosec G304 -- operator-set path (environment of the component), never request input
 	if err != nil {
 		return "", &Error{Cause: CauseLogin, err: err}
 	}
@@ -197,7 +197,7 @@ func (s *Store) Put(ctx context.Context, e Entry) (written bool, err error) {
 
 func (s *Store) put(ctx context.Context, e Entry, ifAbsent bool) error {
 	content := e.Body()
-	sum := md5.Sum(content) //nolint:gosec // see the import
+	sum := md5.Sum(content) // #nosec G401 -- Content-MD5, see the import
 	in := &s3.PutObjectInput{
 		Bucket: &s.bucket, Key: aws.String(s.prefix + e.Name()), Body: bytes.NewReader(content),
 		ContentType: aws.String("application/json"), ContentMD5: aws.String(base64.StdEncoding.EncodeToString(sum[:])),
