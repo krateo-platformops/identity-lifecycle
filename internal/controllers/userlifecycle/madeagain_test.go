@@ -495,6 +495,27 @@ func TestTheLeaveOfARenamedPersonStaysDone(t *testing.T) {
 	}
 }
 
+// A pass that ends something of the renamed person, a client that is there again, does not mark a namespace of the other account.
+func TestAClientOfARenamedPersonIsRevokedWithoutANewMark(t *testing.T) {
+	f := newAgainFx(t, option.AccountMadeAgainReport, false)
+	f.finished(t)
+	person := f.store.accounts[accountID]
+	person.username, person.clients = elsewhere, []string{"agent"}
+	f.store.accounts[otherAccount] = &heldAccount{username: at.Affected}
+	addNamespace(t, f.reconcileFixture, "late", at.Affected)
+	f.pass(t)
+	if len(person.clients) != 0 {
+		t.Fatal("the pass did nothing: the client is still there")
+	}
+	if !f.marked(t, "owned") || f.marked(t, "late") {
+		t.Fatalf("marked: owned %v, late %v", f.marked(t, "owned"), f.marked(t, "late"))
+	}
+	f.settle(t)
+	if st, reason := f.cond(t); st != "True" || f.marked(t, "late") {
+		t.Fatalf("GrantsRemoved %s/%s, late marked %v", st, reason, f.marked(t, "late"))
+	}
+}
+
 // The same where authn is not asked.
 func TestTheLeaveOfARenamedPersonStaysDoneWithoutAuthn(t *testing.T) {
 	f := newAgainFx(t, option.AccountMadeAgainReport, false)
