@@ -59,6 +59,7 @@ INSTALLER_ACTIONS="${INSTALLER_ACTIONS:-fixture}"
 EXPECT_CHOICE_GATED="${EXPECT_CHOICE_GATED:-1}"
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+. "$ROOT/hack/put-again.sh"
 NS=krateo-access-requests
 W="$(mktemp -d)"
 export HELM_CONFIG_HOME="$W/helm/config" HELM_CACHE_HOME="$W/helm/cache" HELM_DATA_HOME="$W/helm/data"
@@ -328,7 +329,7 @@ waitFor 60 sh -c "[ -n \"\$(kubectl -n $NS get accessrequest gated-a -o jsonpath
 waitFor 60 sh -c "[ \"\$(kubectl -n $NS get accessrequest gated-a -o jsonpath='{.status.phase}')\" = Pending ]" \
   && pass "controller wrote status.phase=Pending (status update, policy active)" || { fail "no status: $(ar gated-a '{.status}')"; diagnose; }
 expect "$(ar gated-a '{.status.conditions[?(@.type=="Ready")].reason}')" AwaitingDecision "request reconciled to its end state (Ready=AwaitingDecision)"
-out=$(kubectl -n "$NS" "${CTRL[@]}" get accessrequest gated-a -o json | jq '.metadata.annotations["e2e.krateo.io/controller-touch"]="1"' | kubectl -n "$NS" "${CTRL[@]}" replace -f - 2>&1)
+out=$(put_again '.metadata.annotations["e2e.krateo.io/controller-touch"]="1"' accessrequest gated-a -n "$NS" "${CTRL[@]}")
 expect "$(ar gated-a '{.metadata.annotations.e2e\.krateo\.io/controller-touch}')" 1 "controller SA: a non-decision UPDATE of the main resource is allowed ($out)"
 
 step "4. check 1: silver, with RBAC, cannot change spec.decision"
@@ -343,7 +344,7 @@ expect "$CODE" 403 "the refusal is HTTP 403 Forbidden (the contract the portal r
 has "$out" "Error from server (Forbidden)" "the Status reason is Forbidden"
 expect "$(ar gated-a '{.spec.decision}')" Pending "decision unchanged after the refusal"
 expect "$(ar gated-a '{.metadata.annotations.access\.krateo\.io/decided-by}')" "" "no decided-by stamp written by the refused patch"
-out=$(kubectl -n "$NS" "${SILVER[@]}" get accessrequest gated-a -o json | jq '.spec.decision="Approved"' | kubectl -n "$NS" "${SILVER[@]}" replace -f - 2>&1); rc=$?
+out=$(put_again '.spec.decision="Approved"' accessrequest gated-a -n "$NS" "${SILVER[@]}"); rc=$?
 if [ "$rc" -ne 0 ]; then has "$out" "$PREFIX" "a PUT (replace) of spec.decision by silver is refused the same way"; else fail "silver PUT was ALLOWED"; fi
 expect "$(ar gated-a '{.spec.decision}')" Pending "decision still Pending"
 

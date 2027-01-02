@@ -13,6 +13,7 @@ on:
   pull_request:
     paths:
       - hack/e2e-gated-actions.sh
+      - hack/put-again.sh
       - .github/workflows/e2e-gated-actions.yaml
       - helm/identity-lifecycle/**
       - helm/identity-lifecycle-crds/**
