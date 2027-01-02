@@ -22,6 +22,7 @@ on:
       - hack/audit-lines.sh
       - hack/openapi-served.py
       - hack/openapi-rows.sh
+      - hack/put-again.sh
       - hack/openapi-route.sh
       - hack/audit-lines-selftest.sh
       - hack/e2e-upgrade-arm.sh

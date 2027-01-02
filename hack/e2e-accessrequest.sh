@@ -138,6 +138,7 @@ FAILS=0; PASSES=0
 pass() { echo "PASS  $*"; PASSES=$((PASSES+1)); }
 fail() { echo "FAIL  $*"; FAILS=$((FAILS+1)); }
 . "$ROOT/hack/openapi-rows.sh"
+. "$ROOT/hack/put-again.sh"
 expect() { if [ "$1" = "$2" ]; then pass "$3"; else fail "$3 (got '$1', want '$2')"; fi; }
 step() { echo; echo "== $(date -u +%H:%M:%SZ) $* =="; }
 waitFor() { local t=$1; shift; for _ in $(seq 1 "$t"); do "$@" >/dev/null 2>&1 && return 0; sleep 2; done; return 1; }
@@ -1039,7 +1040,7 @@ expect "$(kubectl -n $NS get accessrequests -o name | wc -l | tr -d ' ')" 1 "no 
 out=$(kubectl -n $NS --as e2e-nonadmin patch accessrequest "$(arname $E_ADA)" --type merge -p '{"spec":{"decision":"Approved"}}' 2>&1)
 grep -q 'only a member of the decider groups' <<<"$out" && pass "Kyverno refuses a decision by a non-decider (RBAC allows the patch)" || fail "non-decider decision: $out"
 CSA_USER=system:serviceaccount:krateo-system:identity-lifecycle-controller
-out=$(kubectl -n $NS --as $CSA_USER get accessrequest "$(arname $E_ADA)" -o json | jq '.spec.decision="Approved"' | kubectl -n $NS --as $CSA_USER replace -f - 2>&1)
+out=$(put_again '.spec.decision="Approved"' accessrequest "$(arname $E_ADA)" -n $NS --as $CSA_USER)
 grep -q 'only a member of the decider groups' <<<"$out" && pass "Kyverno refuses a decision by the controller's own ServiceAccount" || fail "SA decision: $out"
 expect "$(ar "$(arname $E_ADA)" '{.spec.decision}')" "Pending" "the request is still Pending"
 out=$(kubectl -n $NS --as e2e-admin annotate accessrequest "$(arname $E_ADA)" access.krateo.io/decided-by=mallory 2>&1)
