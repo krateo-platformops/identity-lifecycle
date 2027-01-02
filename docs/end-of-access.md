@@ -218,6 +218,78 @@ The gauge of held deletions counts them too, from the time the account was delet
 Every block and its lifting is recorded (`authn.session.end`, `authn.session.unblock`, the username as the affected user); authn records the
 retirement, with the UserLifecycle as the cause.
 
+## A list of blocked and deleted accounts
+
+The controller can keep a list of blocked and deleted accounts in object storage (`userLifecycle.accountList`, off while `endpoint` is empty). Any storage with the S3 interface will do; only https is accepted.
+
+Each entry is an object of its own, `<prefix>/v1/<time>_<account id>_<kind>.json`:
+
+```json
+{"version":1,"accountId":"0b7c…","realm":"demo","kind":"blocked","at":"2027-01-10T08:00:00.123456Z"}
+```
+
+| kind | noted when |
+|---|---|
+| `blocked` | the account is disabled and the person is `Deactivated`, also when somebody else disabled it, and also for everybody who is blocked already when the list is switched on |
+| `unblocked` | the controller enabled the account again |
+| `deletion-begun` | the account is about to be deleted |
+| `deleted` | the account is gone |
+
+There is no name, username or address in it. The id is the one the identity provider gives: for an account that comes from an outside user directory it can contain the name the directory has. Such an id is hashed in the object's name, and stands in the entry as it is.
+
+**Blocking and unblocking never wait for the storage.** The entry is noted in `status.accountList.pending`, in the same write as the fact it is about, and sent from there until the storage confirms it, also after a restart. `status.accountList.reason` says why the last try failed: `LoginUnreadable`, `NotAllowed`, `BucketNotFound`, `StorageUnreachable`, `StorageUnavailable`, `StorageRefused` or `NameHoldsAnotherEntry`. `NotAllowed` is an answer: the storage refuses the login (withdrawn, without the right, or this side's clock is wrong). `StorageUnreachable` is none: no connection, no valid certificate, or no answer in time.
+
+**A deletion waits.** Before the account is deleted the storage must have confirmed `deletion-begun`; until then `status.accountDeletion` is `Blocked` with `AccountListNotConfirmed`, and the account stays, disabled. `deleted` follows afterwards. When the deletion is held back or taken back after `deletion-begun` was written, that entry stays the newest one: it says what happened then, and `status.accountDeletion` says what holds now.
+
+**A UserLifecycle that is deleted stays until its entries are written.** `kubectl delete` waits while the storage is away. With the list switched off it does not wait. Nor does it with `krateo.io/deletion-policy: orphan`, or a `krateo.io/management-policy` without the deletion: the object then goes at once, and entries that are still pending can be missing from the list.
+
+Accounts that have no UserLifecycle are not in the list, and neither is a deletion that is made at the identity provider by somebody else. An account that somebody else disabled is in it as `blocked`; when somebody else enables it again, nothing is noted.
+
+### The storage
+
+- The login is a Secret of the release namespace. It needs `s3:PutObject` and `s3:GetObject` below the prefix. It is read at every call, so a renewed or corrected one needs no restart.
+- Give it a **Deny** as well, for everything else that could change the list: a Deny holds whatever else the login is given, and whatever a storage service grants by default. With it the login can write entries, and can neither delete one nor change how long it is kept:
+
+  ```json
+  {"Version": "2012-10-17", "Statement": [
+    {"Effect": "Allow", "Action": ["s3:PutObject", "s3:GetObject"], "Resource": ["arn:aws:s3:::accounts/one/*"]},
+    {"Effect": "Deny",
+     "Action": ["s3:DeleteObject", "s3:DeleteObjectVersion", "s3:PutObjectRetention", "s3:PutObjectLegalHold", "s3:BypassGovernanceRetention",
+                "s3:PutBucketObjectLockConfiguration", "s3:PutLifecycleConfiguration", "s3:PutBucketVersioning"],
+     "Resource": ["arn:aws:s3:::accounts", "arn:aws:s3:::accounts/*"]}]}
+  ```
+
+  Some storage services do not know `s3:DeleteObjectVersion` and `s3:GetObjectVersion` and refuse a policy that names them. Leave the two out there, if `s3:DeleteObject` and `s3:GetObject` cover the versions too.
+
+  Try it once on a test entry: with this login, delete a version of it and shorten its retention, both with the header `x-amz-bypass-governance-retention: true`. Both must be refused.
+- Switch versioning on. An entry is written with `If-None-Match: *`, so that nothing is written over; a storage that refuses the header is written to without it, and some take it and do not look at it; then versioning is what keeps the first version.
+- Recommended: an object lock with a default retention (governance mode) as long as the entries are to be kept, a lifecycle rule that lets current versions expire after that time, and non-current ones a day later. An entry that was written over or deleted is then still there for the whole time. The login needs no right more for it: the bucket's default sets the retention.
+- How long entries are kept is a rule of the bucket (its lifecycle rule), not a setting here. It must be longer than the time `status.accountDeletion` can stay on its way.
+- The chart writes no NetworkPolicy for the controller. Where yours limits its outgoing traffic, allow the storage's address.
+
+### The alert
+
+- `krateo.identity.account_list.pending` (by `kind`) and `krateo.identity.account_list.pending.oldest_age_seconds`: entries that are not written, and for how long. Alert on the age.
+- `krateo.identity.account_list.writes` (by `outcome`: `written`, `already_there`, `failed`).
+- The log line `account list entry not written`, with the cause.
+
+### Reading the list
+
+The controller's image has the tool:
+
+```
+/bin/manager account-list -endpoint https://s3.example.com -region eu-1 -bucket accounts -prefix one \
+  -access-key-id-file ./id -secret-access-key-file ./secret -since 2027-01-01T00:00:00Z
+```
+
+It reads every version of every entry, and prints as JSON the last state of each account something happened to since that time, or whose entry arrived since. It needs a login of its own with `s3:ListBucketVersions`, `s3:GetObject` and `s3:GetObjectVersion`, and with the same Deny as the writing login plus `s3:PutObject`; try that once on a test entry too. When an entry cannot be read, or one name holds different entries, it prints nothing and ends with 1; `-allow-incomplete` prints what there is, with `"complete": false`: of each name the oldest version counts that holds the entry the name says; what was written over it is only reported. `deletion-begun` without `deleted` means that the deletion was started and its end is not known.
+
+Two entries of one account with the same time are reported as a contradiction, and the stronger one counts, in the order `deleted`, `deletion-begun`, `blocked`, `unblocked`.
+
+A UserLifecycle that is created anew notes `blocked` once more when it is `Deactivated`: with the time the account was disabled where its status has it, otherwise with the time of now.
+
+An entry is in the list only after it was written: compare the time you ask for with the age of the oldest pending entry.
+
 ## Settings
 
 | value | default | meaning |
@@ -236,6 +308,10 @@ retirement, with the UserLifecycle as the cause.
 | `userLifecycle.sharedBindings` | `delete` | `delete`: a binding that names others too is deleted whole, as before (the others lose it). `report`: never touched, named in the status. |
 | `userLifecycle.sessionLifetimeSeconds` | `0` | how long a session that is already open can last (the lifetime of authn's certificates), without any margin; `0` is unknown and `status.accessEndsBy` is not written. |
 | `userLifecycle.sessionEndMarginSeconds` | `900` | added to the lifetime for a sign-in that was in progress at the disabling and for clock differences; alone it never produces a time. |
+| `userLifecycle.accountList.endpoint` | `""` | the https address of the object storage that holds the list of blocked and deleted accounts; empty is off. Needs `region`, `bucket` and `credentials.secretName`. |
+| `userLifecycle.accountList.prefix` | `""` | what the names of the entries begin with; give each installation that shares a bucket its own. |
+| `userLifecycle.accountList.pathStyle` | `true` | `https://host/bucket`; `false`: `https://bucket.host`. |
+| `userLifecycle.accountList.caBundle` | none | a ConfigMap key of the release namespace with a private CA, trusted in addition to the system's. |
 | `userLifecycle.membershipOwnerLabel` | `""` | a GroupMembership with this label is waited for and named, never deleted. Empty: every GroupMembership of the person is deleted. |
 | `userLifecycle.platformUsername.block` | `false` | block the person's usernames at authn while they are `Deactivated`. Needs `accessRequest` or `people` on (their authn is called). |
 | `userLifecycle.platformUsername.retire` | `false` | retire the usernames once the account was deleted, and delete what names the account. Needs `block`, `accountDeletion.afterAccessEnded` or `.afterRequested`, `membershipOwnerLabel` and `namespaceAccountAnnotation`. |

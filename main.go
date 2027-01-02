@@ -23,6 +23,7 @@ import (
 
 	"github.com/krateo-platformops/audit"
 	"github.com/krateo-platformops/identity-lifecycle/apis"
+	"github.com/krateo-platformops/identity-lifecycle/internal/accountlist"
 	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers"
@@ -95,6 +96,11 @@ func main() {
 	// audit records. Its own Deployment, with its own ServiceAccount.
 	if len(os.Args) > 1 && os.Args[1] == "events" {
 		os.Exit(idpevents.Main(os.Args[2:], build))
+	}
+
+	// `identity-lifecycle account-list` reads the list of blocked and deleted accounts from the object storage and prints it.
+	if len(os.Args) > 1 && os.Args[1] == "account-list" {
+		os.Exit(accountlist.Main(os.Args[2:]))
 	}
 
 	if err := registerEventTypes(); err != nil {

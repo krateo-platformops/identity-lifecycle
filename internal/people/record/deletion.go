@@ -1,6 +1,8 @@
 package record
 
 import (
+	"maps"
+	"slices"
 	"time"
 
 	userlifecyclev1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/userlifecycle/v1alpha1"
@@ -24,6 +26,9 @@ var deletionTexts = map[string]string{
 	DeletionDeleted:  "The account is deleted",
 }
 
+// DeletionStates are the words for where a deletion stands, for the OpenAPI document's test.
+func DeletionStates() []string { return slices.Sorted(maps.Keys(deletionTexts)) }
+
 // CodeDeletionPaused is the one code of a held deletion that is no reason of the controller.
 const CodeDeletionPaused = userlifecyclev1alpha1.AccountDeletionPaused
 
@@ -45,6 +50,7 @@ var deletionCodeTexts = map[string]string{
 	userlifecyclev1alpha1.ReasonDeletionRequestEnding:      "The access request that made the account is deleted first",
 	userlifecyclev1alpha1.ReasonDeletionUnreadable:         "What could make the account again, or the account itself, cannot be read",
 	userlifecyclev1alpha1.ReasonDeletionAuditUnconfirmed:   "The audit trail did not accept the record of the deletion; it is tried again",
+	userlifecyclev1alpha1.ReasonDeletionNotListed:          "The list of blocked and deleted accounts has not confirmed the entry of the deletion yet; it is tried again",
 	userlifecyclev1alpha1.ReasonDeletionFailed:             "The identity provider did not delete the account; it is tried again",
 	userlifecyclev1alpha1.ReasonDeletionNoGateway:          "There is no identity provider that could delete the account",
 	userlifecyclev1alpha1.ReasonDeletionLinked:             "The account is linked to an outside identity provider: it is not deleted, only switched off",

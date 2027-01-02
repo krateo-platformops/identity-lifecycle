@@ -712,6 +712,39 @@ setting that is at its default: the controller treats an unset variable as off, 
 - name: IDENTITY_LIFECYCLE_UL_NAMESPACE_ACCOUNT_ANNOTATION
   value: {{ $pu.namespaceAccountAnnotation | quote }}
 {{- end }}
+{{- if include "identity-lifecycle.accountList" . }}
+{{- $al := $ul.accountList }}
+{{- range $key, $v := dict "region" $al.region "bucket" $al.bucket "credentials.secretName" ($al.credentials | default dict).secretName }}
+{{- if not $v }}
+{{- fail (printf "userLifecycle.accountList.%s is required with userLifecycle.accountList.endpoint" $key) }}
+{{- end }}
+{{- end }}
+- name: IDENTITY_LIFECYCLE_UL_ACCOUNT_LIST_ENDPOINT
+  value: {{ $al.endpoint | quote }}
+- name: IDENTITY_LIFECYCLE_UL_ACCOUNT_LIST_REGION
+  value: {{ $al.region | quote }}
+- name: IDENTITY_LIFECYCLE_UL_ACCOUNT_LIST_BUCKET
+  value: {{ $al.bucket | quote }}
+{{- with $al.prefix }}
+- name: IDENTITY_LIFECYCLE_UL_ACCOUNT_LIST_PREFIX
+  value: {{ . | quote }}
+{{- end }}
+- name: IDENTITY_LIFECYCLE_UL_ACCOUNT_LIST_PATH_STYLE
+  value: {{ $al.pathStyle | quote }}
+- name: IDENTITY_LIFECYCLE_UL_ACCOUNT_LIST_ACCESS_KEY_ID_FILE
+  value: /etc/identity-lifecycle/account-list/access-key-id
+- name: IDENTITY_LIFECYCLE_UL_ACCOUNT_LIST_SECRET_ACCESS_KEY_FILE
+  value: /etc/identity-lifecycle/account-list/secret-access-key
+{{- if ($al.caBundle | default dict).configMap }}
+- name: IDENTITY_LIFECYCLE_UL_ACCOUNT_LIST_CA_FILE
+  value: /etc/identity-lifecycle/account-list-ca/ca.crt
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{/* "true" while a list of blocked and deleted accounts is kept in object storage (userLifecycle.accountList), else empty. */}}
+{{- define "identity-lifecycle.accountList" -}}
+{{- if ((.Values.userLifecycle | default dict).accountList | default dict).endpoint }}true{{ end -}}
 {{- end }}
 
 {{/*

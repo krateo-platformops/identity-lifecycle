@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/netip"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -44,6 +45,14 @@ var userActions = map[string]string{
 	"UPDATE_PROFILE":      audit.ActionIDPProfileChanged,
 }
 
+// impersonateType is the event of an administrator who opens a session as another person. The provider stores it as an
+// event of that person's account, in the realm it happens in, with the administrator in its details.
+const impersonateType = "IMPERSONATE"
+
+// OptionalTypes returns the types the reader writes a record for and does not need: a realm that does not store them is
+// read all the same, and what they would say is missing.
+func OptionalTypes() []string { return []string{impersonateType} }
+
 // accountTypes are the types of an account that gains or loses a way to sign in, or comes into being. Each is one
 // event of the provider and gets at most one record, never two: the type names the action, and a failure is the same
 // action with an outcome of failure.
@@ -53,7 +62,7 @@ var userActions = map[string]string{
 //     be made. It is one unlink. A link event follows only when the new link worked, so an unlink without a following
 //     link is a fact: the old link was removed and the new one failed.
 //   - REMOVE_FEDERATED_IDENTITY: a person removed a link. (The provider writes no failure of it; an administrator's
-//     removal is an admin event, which this reader does not read.)
+//     removal is an admin event: adminevents.go.)
 //   - REGISTER and REGISTER_ERROR: an account came into being by self-registration, or through an outside provider
 //     (the detail register_method says which); the error is a failed attempt at the registration form.
 var accountTypes = map[string]string{
@@ -224,17 +233,22 @@ type account struct {
 // A Mapper turns events into records. It looks accounts up by id and remembers each answer for as long as the Mapper
 // lives, so a pass asks the provider once per account. Make one per pass: a name is the one at fetching time.
 type Mapper struct {
-	Src      Source
+	Src Source
+	// Programs are the accounts the installation names as programs'.
+	Programs *Programs
 	accounts map[string]account
+	look     *lookups
 }
 
 func (m *Mapper) account(ctx context.Context, id string) (account, error) {
 	if a, ok := m.accounts[id]; ok {
 		return a, nil
 	}
-	acc, err := m.Src.Account(ctx, id)
+	acc, err := lookUp(ctx, m.look, lookup{lookupAccount, id}, m.Src.Account)
 	var a account
 	switch {
+	case errors.Is(err, errNotKnown):
+		return account{}, nil
 	case errors.Is(err, ErrNotFound):
 		// gone: only the id remains
 	case err != nil:
@@ -254,7 +268,8 @@ func (m *Mapper) account(ctx context.Context, id string) (account, error) {
 // written nor skipped, and the caller tries it again.
 //
 // A person's name is NEVER taken from the event: the provider stores what was typed at the sign-in in its details,
-// success or not. The name is looked up by the account's id.
+// success or not. The name is looked up by the account's id. The one name that is taken from an event is the
+// administrator's who acts as the person: the provider writes the name of that account itself.
 func (m *Mapper) Map(ctx context.Context, realm string, e UserEvent) (Mapped, error) {
 	base := strings.TrimSuffix(e.Type, "_ERROR")
 	failed := strings.HasSuffix(e.Type, "_ERROR") || e.Error != ""
@@ -277,6 +292,8 @@ func (m *Mapper) Map(ctx context.Context, realm string, e UserEvent) (Mapped, er
 			return Mapped{Skip: SkipNoRecordOnSuccess}, nil
 		}
 		action = audit.ActionIDPSignin
+	case base == impersonateType:
+		action = audit.ActionIDPAccountImpersonated
 	default:
 		a, ok := userActions[base]
 		if !ok {
@@ -314,13 +331,14 @@ func (m *Mapper) Map(ctx context.Context, realm string, e UserEvent) (Mapped, er
 		if err != nil {
 			return Mapped{}, err
 		}
-		// A reset can be asked for by anybody: the record has no actor.
-		if action != audit.ActionIDPResetRequested {
+		// A reset can be asked for by anybody: the record has no actor. An account taken over has the administrator as its
+		// actor (below), never the account.
+		if action != audit.ActionIDPResetRequested && action != audit.ActionIDPAccountImpersonated {
 			out.UserID = e.UserID
 			if acc.found {
 				out.UserName = acc.acc.Name
 				out.ActorClass = audit.ClassHuman
-				if acc.acc.Service {
+				if m.Programs.IsAccount(e.UserID) {
 					out.ActorClass = audit.ClassService
 				}
 			}
@@ -329,17 +347,34 @@ func (m *Mapper) Map(ctx context.Context, realm string, e UserEvent) (Mapped, er
 			out.AffectedUserUID = e.UserID
 			if acc.found {
 				out.AffectedUser = acc.acc.Name
+			} else {
+				out.IdentityProvider.AffectedUserNameUnknown = true
 			}
 		}
 	}
 
-	if isAccountType && outcome == audit.OutcomeSuccess && out.UserID == "" {
+	if (isAccountType || action == audit.ActionIDPAccountImpersonated) && outcome == audit.OutcomeSuccess && e.UserID == "" {
 		return Mapped{Skip: SkipNoAccount}, nil
 	}
 
-	// The allow-list of details: identity_provider (the alias, on a sign-in, a link, an unlink and an account made through a provider), register_method, credential_type, and the NAMES of changed profile fields. Nothing
-	// else of the event's details is read.
+	// The allow-list of details: identity_provider (the alias, on a sign-in, a link, an unlink and an account made through a provider), register_method, credential_type, the NAMES of changed profile fields, and the three that
+	// say which administrator was acting as this person. Nothing else of the event's details is read.
 	d := e.Details
+	adminRealm := d["impersonator_realm"]
+	if adminRealm == realm {
+		adminRealm = ""
+	}
+	if action == audit.ActionIDPAccountImpersonated {
+		// The name is the one the provider itself writes for the administrator's account; nobody typed it.
+		out.UserID, out.UserName = d["impersonator_id"], d["impersonator"]
+		out.IdentityProvider.ActorRealm = adminRealm
+		if m.Programs.IsAccount(out.UserID) {
+			out.ActorClass = audit.ClassService
+		}
+	} else if (d["impersonator_id"] != "" || d["impersonator"] != "") && slices.Contains(audit.ImpersonatorActions(), action) {
+		// A later event of a session an administrator opened as this person: not the person's own doing.
+		out.IdentityProvider.Impersonator = audit.Impersonator{ID: d["impersonator_id"], Name: d["impersonator"], Realm: adminRealm}
+	}
 	res := Mapped{}
 	switch action {
 	case audit.ActionIDPSignin:

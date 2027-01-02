@@ -186,6 +186,8 @@ const (
 	ReasonDeletionLinked           = "LinkedToIdentityProvider"
 	ReasonDeletionLinksUnreadable  = "LinksUnreadable"
 	ReasonDeletionAccessNotEnded   = "AccessNotEnded"
+	// ReasonDeletionNotListed: the entry that says the deletion begins is not confirmed in the account list.
+	ReasonDeletionNotListed = "AccountListNotConfirmed"
 	// ReasonNameReusedAfterDeletion: an account with the username exists again after the one this lifecycle deleted.
 	ReasonNameReusedAfterDeletion = "NameReusedAfterDeletion"
 )
@@ -578,6 +580,51 @@ type AccountNotFoundStatus struct {
 	At metav1.Time `json:"at"`
 }
 
+// AccountListStatus is what was noted for the account list (userLifecycle.accountList): the newest entry, and the entries the object
+// storage has not confirmed yet.
+type AccountListStatus struct {
+	// Last is the newest entry that was noted for this person. It is a record of what happened then: deletion-begun stays when the deletion
+	// is held back or taken back afterwards. What holds for the deletion now is in status.accountDeletion.
+	// +optional
+	Last *AccountListEntry `json:"last,omitempty"`
+
+	// Pending are the entries that are not confirmed yet, the oldest first. They are sent again until they are.
+	// +kubebuilder:validation:MaxItems=32
+	// +listType=atomic
+	// +optional
+	Pending []AccountListEntry `json:"pending,omitempty"`
+
+	// Reason and Message say why the last try to write a pending entry failed.
+	// +kubebuilder:validation:MaxLength=128
+	// +optional
+	Reason string `json:"reason,omitempty"`
+	// +kubebuilder:validation:MaxLength=1024
+	// +optional
+	Message string `json:"message,omitempty"`
+}
+
+// AccountListEntry is one entry of the account list. It carries no name and no address.
+type AccountListEntry struct {
+	// +kubebuilder:validation:MaxLength=255
+	AccountID string `json:"accountID"`
+	// +kubebuilder:validation:MaxLength=255
+	Realm string `json:"realm"`
+
+	// Kind: blocked, unblocked, deletion-begun or deleted.
+	// +kubebuilder:validation:Enum=blocked;unblocked;deletion-begun;deleted
+	Kind string `json:"kind"`
+
+	// At is when it happened; always later than the entry before it.
+	At metav1.MicroTime `json:"at"`
+
+	// NotedAt is when the entry was noted here.
+	NotedAt metav1.Time `json:"notedAt"`
+
+	// WrittenAt is when the object storage confirmed the entry. Missing: not yet.
+	// +optional
+	WrittenAt *metav1.Time `json:"writtenAt,omitempty"`
+}
+
 // A UserLifecycleStatus represents the observed lifecycle state of a user.
 type UserLifecycleStatus struct {
 	// RemovedGroups is what the controller noted of the groups of the identity provider the person was a direct member of when they
@@ -736,6 +783,10 @@ type UserLifecycleStatus struct {
 	// the account was deleted.
 	// +optional
 	UsernameRetirement *UsernameRetirementStatus `json:"usernameRetirement,omitempty"`
+
+	// AccountList: the entries about this person's account in the account list. Only with userLifecycle.accountList.
+	// +optional
+	AccountList *AccountListStatus `json:"accountList,omitempty"`
 
 	// AccountDisabledSeenAt is the first pass that found the account disabled when this lifecycle did not disable it itself (somebody else
 	// did). It is kept, and does not move on later passes: it is one of the times AccessEndsBy and the

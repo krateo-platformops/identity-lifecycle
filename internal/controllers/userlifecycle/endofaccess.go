@@ -1292,7 +1292,7 @@ func (e *external) setAccessEndsBy(cr *userlifecyclev1alpha1.UserLifecycle, disa
 		cr.Status.AccountDisabledSeenAt = nil
 		return
 	}
-	if cr.Status.AccountDisabledAt == nil && cr.Status.AccountDisabledSeenAt == nil && (e.endOn() || (e.ul != nil && e.ul.SessionLifetimeSeconds > 0)) {
+	if cr.Status.AccountDisabledAt == nil && cr.Status.AccountDisabledSeenAt == nil && (e.endOn() || e.list != nil || (e.ul != nil && e.ul.SessionLifetimeSeconds > 0)) {
 		at := metav1.NewTime(e.clock())
 		cr.Status.AccountDisabledSeenAt = &at // somebody else disabled it: the first pass that found it so
 	}

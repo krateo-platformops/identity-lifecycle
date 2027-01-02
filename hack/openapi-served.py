@@ -5,7 +5,8 @@ usage: openapi-served.py BASE-URL DOCUMENT-PATH FILE
 
 DOCUMENT-PATH may be under another prefix than the file is written with (groups.prefix): the file's paths are
 then read under it. Prints one PASS or FAIL line per row and, as its last act, "DONE <n> rows" (openapi-rows.sh). OPENAPI_HOST is sent as the Host header, for a call
-through a gateway. OPENAPI_TOKEN is a token that may read the document, when it needs a
+through a gateway. OPENAPI_OFF names paths of the file, by their end and separated by commas, that
+this installation has switched off: the served document must not have them. OPENAPI_TOKEN is a token that may read the document, when it needs a
 sign-in; OPENAPI_OTHER_TOKEN one of a person who may not. No request carries a body, so nothing is changed.
 """
 import json
@@ -63,6 +64,11 @@ def main():
     if len(own) == 1:
         was, now = own[0][: -len(name)], at[: -len(name)]
         written["paths"] = {(now + p[len(was):] if p.startswith(was) else p): i for p, i in written["paths"].items()}
+    for end in filter(None, os.environ.get("OPENAPI_OFF", "").split(",")):
+        off = [p for p in written["paths"] if p.endswith(end)]
+        row(len(off) == 1, "%s: the file has the switched-off path %s" % (at, end), off)
+        for p in off:
+            del written["paths"][p]
     row(served == written, "%s is the file of this tree" % at, "they differ")
     paths = served["paths"]
     row(len(paths) > 0, "%s has paths" % at, "none")

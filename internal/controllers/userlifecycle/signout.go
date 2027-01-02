@@ -19,7 +19,11 @@ import (
 // Update carries the difference out (see update). The status holds what the pass did (the sign-out), so only a conflict about this
 // object ends the pass as one (see ownconflict).
 func (e *external) Update(ctx context.Context, mg resource.Managed) error {
-	return ownconflict.Keep(e.update(ctx, mg), resourceOfUserLifecycles, mg.GetName())
+	err := e.update(ctx, mg)
+	if cr, ok := mg.(*userlifecyclev1alpha1.UserLifecycle); ok {
+		e.noteEnded(cr)
+	}
+	return ownconflict.Keep(err, resourceOfUserLifecycles, mg.GetName())
 }
 
 var resourceOfUserLifecycles = userlifecyclev1alpha1.SchemeGroupVersion.WithResource("userlifecycles").GroupResource()

@@ -48,6 +48,7 @@ var Classes = map[string]string{
 	"NamesNotSettled":                   ClassFault,
 	"DeleteFailed":                      ClassFault,
 	"AccessNotEnded":                    ClassFault,
+	"AccountListNotConfirmed":           ClassFault,
 	"ProvisioningInProgress":            ClassFault,
 	"CRMCleanupPending":                 ClassFault,
 	"SignInNotKnown":                    ClassFault,

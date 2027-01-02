@@ -119,6 +119,31 @@ userLifecycle:
     retire: false
     namespaceAccountAnnotation: ""
     crdVerified: false
+  # The controller can keep a list of blocked and deleted accounts in object storage (the S3 interface, any provider). OFF while `endpoint` is
+  # empty. One object per entry, never overwritten: account id, realm, blocked / unblocked / deletion-begun / deleted, and the time; no name
+  # and no address. A block never waits for the storage: what is not written yet is in status.accountList.pending and is sent again until it
+  # is confirmed. An account is deleted only after the entry that says so is confirmed. Switched on, it also notes the people who are blocked already.
+  #   endpoint: https://host or https://host:port. region and bucket: required with it.
+  #   prefix: what the entries' names begin with; give each installation that shares a bucket its own.
+  #   pathStyle: https://host/bucket (true) or https://bucket.host (false).
+  #   credentials: a Secret of the release namespace. The login needs s3:PutObject and s3:GetObject below the prefix, and a Deny for
+  #     everything else that could change the list (docs/end-of-access.md has the policy). It is read at every call, so a renewed one needs
+  #     no restart.
+  #   caBundle: a private CA (a ConfigMap key of the release namespace), trusted in addition to the system roots.
+  # Switch versioning on for the bucket, and let a rule of the bucket decide how long entries are kept. See docs/end-of-access.md.
+  accountList:
+    endpoint: ""
+    region: ""
+    bucket: ""
+    prefix: ""
+    pathStyle: true
+    credentials:
+      secretName: ""
+      accessKeyIdKey: accessKeyId
+      secretAccessKeyKey: secretAccessKey
+    caBundle:
+      configMap: ""
+      key: ca.crt
 
 # GroupMembership: the controller writes no membership itself. It creates one
 # KeycloakUserGroupMembership of keycloak-config-kog (>= 0.32.0; 0.29.0 was the first with spec.expectedUserId) per GroupMembership, in the
@@ -1102,6 +1127,29 @@ eventsReader:
   # The reader says it is behind (metric identity_provider_events_behind, a line in its log, GET /status) when it
   # has not read a realm's stored events to their end for this long.
   behindAfter: 10m
+  # The realms' ADMIN events too: what is changed through the identity provider's admin API, by an administrator in its
+  # console or by a program (who, when, what kind, and the ids of the person and the group; never the content of the
+  # change). For every realm listed above, with the same client and the same two roles. OFF by default. It can be switched
+  # on later than the reader: admin events have a position of their own, and the first start reads what the provider still
+  # holds, as far back as maxAgeDays. The realm has to store its admin events. The position keeps up to 5,000 ids of admin events, shared
+  # by the realms, apart from the 10,000 of the ordinary events. Docs: docs/identity-provider-events.md.
+  adminEvents:
+    enabled: false
+    # The realm whose administrators can act in every other realm (Keycloak: master). List it under realms as well, with a
+    # client of its own there, to read its own events and to have its administrators named in the other realms' records.
+    administrationRealm: master
+    # The programs that change things through the admin API. Everything is recorded, whoever did it; a program on this
+    # list is recorded as a program, and of everybody else the record says that the kind of the actor is not known. Both
+    # ids are the identity provider's own (UUIDs), and both have to fit.
+    #   - name: configuration
+    #     clientId: 00000000-0000-4000-8000-000000000001
+    #     accountId: 00000000-0000-4000-8000-000000000002
+    programs: []
+    # How many questions about people and groups one read may ask the identity provider; the next read goes on.
+    maxLookups: 2000
+    # How many days the realms keep their admin events, at least. An event the reader has dealt with that is younger than
+    # this and no longer stored was cleared: a warning and a metric. 0: do not look.
+    keptDays: 1
   resources:
     requests:
       cpu: 20m

@@ -1,0 +1,31 @@
+{
+  "description": "A person was taken out of a group that is gone by the time of reading: the group's id, and that its path is not known",
+  "records": [
+    {
+      "timestamp": "2026-12-01T19:00:00Z",
+      "observed_timestamp": "<the time of the call: not fixed>",
+      "event_name": "audit",
+      "severity": "INFO",
+      "body": "idp.admin.delete success",
+      "attributes": {
+        "event.name": "audit",
+        "krateo.action": "idp.admin.delete",
+        "krateo.audit.affected_user.name": "alice",
+        "krateo.audit.affected_user.uid": "u-alice",
+        "krateo.audit.identity_provider.client_id": "c-console",
+        "krateo.audit.identity_provider.group_id": "g-gone",
+        "krateo.audit.identity_provider.realm": "example",
+        "krateo.audit.identity_provider.resource_path": "users/u-alice/groups/g-gone",
+        "krateo.audit.identity_provider.resource_type": "GROUP_MEMBERSHIP",
+        "krateo.audit.incomplete": "actor_class,membership_group",
+        "krateo.audit.outcome": "success",
+        "krateo.audit.schema_version": "1",
+        "krateo.audit.source_event.id": "00000000-0000-4000-8000-000000000034",
+        "krateo.audit.source_event.type": "DELETE",
+        "krateo.request.client_address": "192.0.2.20",
+        "user.id": "u-admin",
+        "user.name": "admin-bob"
+      }
+    }
+  ]
+}

@@ -83,7 +83,7 @@ func TestAnErrorNeverRepeatsTheValueItWasGiven(t *testing.T) {
 }
 
 func TestOnlyALoopThatHoldsTheLeaseCanBeStuck(t *testing.T) {
-	h := &Health{readers: []*RealmReader{{Realm: "one"}, {Realm: "two"}}}
+	h := &Health{readers: []*RealmReader{{Realm: "one"}, {Realm: "two"}, {Realm: "two", Feed: &AdminFeed{}}}}
 	if !h.Alive() {
 		t.Fatal("a process waiting for the lease is alive")
 	}
@@ -103,6 +103,10 @@ func TestOnlyALoopThatHoldsTheLeaseCanBeStuck(t *testing.T) {
 		t.Fatal("a stuck realm is hidden behind a healthy one")
 	}
 	h.Beat("two")
+	if h.Alive() {
+		t.Fatal("a stuck reader of admin events is hidden behind the same realm's other reader")
+	}
+	h.Beat("two.admin-events")
 	if !h.Alive() {
 		t.Fatal("a beat of every realm makes it alive")
 	}

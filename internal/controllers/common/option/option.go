@@ -7,6 +7,7 @@ import (
 	"github.com/krateo-platformops/provider-runtime/pkg/controller"
 	"go.opentelemetry.io/otel/metric"
 
+	"github.com/krateo-platformops/identity-lifecycle/internal/accountlist"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/crm"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/mail"
@@ -133,6 +134,9 @@ type UserLifecycleOptions struct {
 
 	// PlatformUsername: what becomes of the person's usernames at authn. Off by default.
 	PlatformUsername PlatformUsernameOptions
+
+	// AccountList: where the list of blocked and deleted accounts is kept. Off by default.
+	AccountList accountlist.Config
 
 	// MembershipOwnerLabel: a GroupMembership with this label is taken away by what it belongs to: it is waited for and named, never
 	// deleted. Empty: every GroupMembership of the person is deleted.

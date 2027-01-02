@@ -16,6 +16,7 @@ account, a service account, or the last administrator who can sign in. What cann
 | GET `/{id}` | one person, with `change`, `lifecycle`, `actions`, `pollAfterSeconds` |
 | POST `/{id}/deactivate`, `/{id}/reactivate` | body `{"username", "uid", "generation"}`; 202, or 200 when already so |
 | POST `/{id}/request-deletion`, `/{id}/withdraw-deletion` | the same; the first only with `people.accountDeletion.enabled`, see [below](#deleting-an-account) |
+| GET `/openapi.json` | the OpenAPI 3.1 document of these routes ([file](../internal/people/openapi.json)); the same sign-in and right as the list |
 
 Each of `items` has `id`, `username`, `platformUsername`, `displayName`, `state`, `stateText` and `kind` (`person`, `protected` or
 `service_account`), and, while there is something under way or to be done, `needsPerson`, `code` and, when it is known,
@@ -101,7 +102,7 @@ nothing is scheduled.
 
 `code` is the controller's reason (`status.accountDeletion.reason`) or `Paused`: `LinkedToIdentityProvider`, `DeclaredUser`,
 `AccountNotDisabledByThisLifecycle`, `AccountEnabled`, `NamesNotSettled`, `InvitationWouldCreateAccount`,
-`AccessRequestWouldCreateAccount`, `AccessRequestEnding`, `AccessNotEnded`, `AuditRecordNotConfirmed`, `DeleteFailed`, `AuditPlaneOff`,
+`AccessRequestWouldCreateAccount`, `AccessRequestEnding`, `AccessNotEnded`, `AccountListNotConfirmed`, `AuditRecordNotConfirmed`, `DeleteFailed`, `AuditPlaneOff`,
 `NoIdentityProvider`, `DeclaredUsersUnreadable`, `ObjectsUnreadable`, `LinksUnreadable`. Show `text` for one you do not know.
 
 `AccountExistsAgain` with `deleted` says that an account with the id of the deleted one is there again, and that an administrator has

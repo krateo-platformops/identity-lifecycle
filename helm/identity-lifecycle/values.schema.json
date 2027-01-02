@@ -359,6 +359,35 @@
             "crdVerified": {"type": "boolean"}
           }
         },
+        "accountList": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "A list of blocked and deleted accounts in object storage (the S3 interface). Off while endpoint is empty.",
+          "properties": {
+            "endpoint": {"type": "string", "maxLength": 261, "pattern": "^$|^https://[A-Za-z0-9]([-A-Za-z0-9.]*[A-Za-z0-9])?(:[0-9]{1,5})?$"},
+            "region": {"type": "string", "maxLength": 64, "pattern": "^[A-Za-z0-9-]*$"},
+            "bucket": {"type": "string", "maxLength": 63, "pattern": "^$|^[a-z0-9][a-z0-9.-]*[a-z0-9]$"},
+            "prefix": {"type": "string", "maxLength": 200, "pattern": "^$|^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*/?$"},
+            "pathStyle": {"type": "boolean"},
+            "credentials": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "secretName": {"type": "string", "maxLength": 253, "pattern": "^$|^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"},
+                "accessKeyIdKey": {"type": "string", "minLength": 1, "maxLength": 253, "pattern": "^[-._A-Za-z0-9]+$"},
+                "secretAccessKeyKey": {"type": "string", "minLength": 1, "maxLength": 253, "pattern": "^[-._A-Za-z0-9]+$"}
+              }
+            },
+            "caBundle": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "configMap": {"type": "string", "maxLength": 253, "pattern": "^$|^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"},
+                "key": {"type": "string", "maxLength": 253, "pattern": "^[-._A-Za-z0-9]+$"}
+              }
+            }
+          }
+        },
         "accountDeletion": {
           "type": "object",
           "additionalProperties": false,
@@ -1129,6 +1158,62 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 36500
+        },
+        "adminEvents": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "The realms' admin events too: what is changed through the identity provider's admin API. Off by default.",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "administrationRealm": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 253,
+              "pattern": "^[-._a-zA-Z0-9]+$"
+            },
+            "programs": {
+              "type": "array",
+              "maxItems": 50,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "name",
+                  "clientId",
+                  "accountId"
+                ],
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 63
+                  },
+                  "clientId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 255
+                  },
+                  "accountId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 255
+                  }
+                }
+              }
+            },
+            "maxLookups": {
+              "type": "integer",
+              "minimum": 10,
+              "maximum": 100000
+            },
+            "keptDays": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 36500
+            }
+          }
         },
         "resources": {
           "type": "object"

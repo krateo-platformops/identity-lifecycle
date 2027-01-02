@@ -26,11 +26,11 @@ func fixtureByID(t *testing.T) map[int]UserEvent {
 }
 
 func fixtureMapper() *Mapper {
-	return &Mapper{Src: &fakeSource{
+	return &Mapper{Programs: testPrograms(), Src: &fakeSource{
 		accounts: map[string]Account{
 			"u-alice": {Name: "alice"},
 			"u-bob":   {Name: "bob"},
-			"u-svc":   {Name: "service-account-example-job", Service: true},
+			"u-svc":   {Name: "service-account-example-job"},
 		},
 		accountErr: map[string]error{},
 	}}

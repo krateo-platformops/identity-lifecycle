@@ -1133,6 +1133,88 @@ savelog
 helm upgrade il "$W/chart" -n "$NS" -f "$W/values.yaml" -f "$W/proxy.yaml" -f "$W/netpol.yaml" --wait --timeout 5m > "$W/il9.log" 2>&1 && pass "the prefix back to the test's" || fail "upgrade back: $(tail -3 "$W/il9.log")"
 regroups
 
+step "two copies of the service: the changes of one group are made one after the other"
+for u in order-a order-b order-c order-d; do mkuser "$u" >/dev/null; done
+# twocopies LABEL: the two pods of the release are ready, each with an address of its own in COPIES; G asks the first
+COPY_PIDS=(); ONE_COPY=$GURL
+kill "${PIDS[@]: -1}" 2>/dev/null # the port-forward to the one pod before
+twocopies() {
+  local sel pods p port=18092
+  kubectl -n "$NS" rollout status deploy/identity-lifecycle-groups --timeout=180s >/dev/null
+  sel=$(kubectl -n "$NS" get deploy identity-lifecycle-groups -o json | jq -r '.spec.selector.matchLabels|to_entries|map("\(.key)=\(.value)")|join(",")')
+  for _ in $(seq 1 90); do [ "$(kubectl -n "$NS" get pods -l "$sel" -o name | wc -l | tr -d ' ')" = 2 ] && break; sleep 2; done
+  for p in "${COPY_PIDS[@]:-}"; do [ -z "$p" ] || kill "$p" 2>/dev/null; done
+  COPY_PIDS=(); COPIES=""; pods=$(kubectl -n "$NS" get pods -l "$sel" -o name)
+  sleep 1
+  for p in $pods; do
+    kubectl -n "$NS" port-forward "$p" "$port:8091" > "$W/pf-copy-$port.log" 2>&1 & COPY_PIDS+=($!); PIDS+=($!)
+    for _ in $(seq 1 30); do curl -sf -o /dev/null "http://127.0.0.1:$port/healthz" && break; sleep 1; done
+    COPIES="$COPIES http://127.0.0.1:$port$PREFIX"; port=$((port + 1))
+  done
+  GURL=http://127.0.0.1:18092$PREFIX
+  [ "$port" = 18094 ] && pass "$1" || fail "$1: $((port - 18092)) pods"
+}
+# rounds FILE: ORDER_ROUNDS rounds of each kind, 30 at a time: each part has a second factor of its own, which counts for five minutes
+ORDER_ROUNDS=${ORDER_ROUNDS:-60}
+rounds() {
+  local part
+  : > "$1.parts"
+  for part in $(seq 1 $((ORDER_ROUNDS / 30))); do
+    stepup_token alice; STEPUP=$TOK; exchange "$STEPUP" "$AUD"; EXCH=$TOK
+    CONNECT_TO="$CONNECT_TO" COPIES="$COPIES" TOKEN="$EXCH" ORIGIN="$ORIGIN" KC="$KC_URL/admin/realms/$REALM" KC_TOKEN_URL="$KC_URL/realms/master/protocol/openid-connect/token" \
+      KC_ADMIN_USER="$KC_ADMIN_USER" KC_ADMIN_PASSWORD="$KC_ADMIN_PASSWORD" USERS="order-a order-b order-c order-d" ROUNDS=30 SEED=$part \
+      python3 "$HERE/e2e-groups-order.py" >> "$1.parts" 2> "$1.err" || { fail "the rounds did not run: $(tail -1 "$1.err" | cut -c1-200)"; return 1; }
+  done
+  jq -s 'reduce .[] as $p ({}; reduce ($p|keys[]) as $k (.; .[$k].rounds += $p[$k].rounds | .[$k].inOrder += $p[$k]["in order"] | .[$k].others += $p[$k].others | .[$k].spans += [$p[$k].span]
+    | .[$k].answers = reduce ($p[$k].answers|to_entries[]) as $a (.[$k].answers // {}; .[$a.key] += $a.value)))' "$1.parts" > "$1"
+  jq -r 'to_entries[]|"\(.key): \(.value.rounds) rounds, \(.value.inOrder) one after the other, answers \(.value.answers|tojson), lags from \([.value.spans[][0]]|min) to \([.value.spans[][1]]|max) ms"' "$1" | while read -r l; do info "$l"; done
+}
+# a run may look at something else with two copies first; what it sources leaves the release as it likes
+[ -z "${BEFORE_TWO_COPIES:-}" ] || . "$BEFORE_TWO_COPIES"
+printf 'groups:\n  replicas: 2\n' > "$W/two.yaml"
+savelog
+helm upgrade il "$W/chart" -n "$NS" -f "$W/values.yaml" -f "$W/proxy.yaml" -f "$W/netpol.yaml" -f "$W/two.yaml" --wait --timeout 5m > "$W/il10.log" 2>&1 && pass "upgrade with groups.replicas 2" || fail "upgrade: $(tail -3 "$W/il10.log")"
+twocopies "two copies answer, each at its own address"
+SA=system:serviceaccount:$NS:identity-lifecycle-groups
+cani() { kubectl -n "$NS" auth can-i "$@" --as "$SA" 2>/dev/null; }
+eq "$(cani update leases.coordination.k8s.io/identity-lifecycle-groups-changes-15)" yes "the service may update a Lease of its changes"
+eq "$(cani update leases.coordination.k8s.io/another)" no "the service may not update another Lease"
+eq "$(cani create leases.coordination.k8s.io)" no "the service may not create a Lease"
+eq "$(kubectl -n "$NS" get leases -o name | grep -c '/identity-lifecycle-groups-changes-')" 16 "the chart made the 16 Leases"
+if rounds "$OUT/order.json"; then
+  for k in add+delete add+add; do
+    eq "$(jq -c --arg k "$k" '.[$k]|[.rounds,.inOrder]' "$OUT/order.json")" "[$ORDER_ROUNDS,$ORDER_ROUNDS]" "two copies, $k at once: every round is one after the other"
+    jq -r --arg k "$k" '.[$k].others[:5][]' "$OUT/order.json" | while read -r l; do info "$l"; done
+  done
+  eq "$(jq -r '.["add+delete"].answers|[has("404 204"), has("200 409")]|tojson' "$OUT/order.json")" '[true,true]' "both orders were met: the deletion first, and the addition first"
+else
+  for k in add+delete add+add; do fail "two copies, $k at once: NOT TESTED, the rounds did not run to their end"; done
+fi
+held_leases() { kubectl -n "$NS" get leases -o json | jq '[.items[]|select(.metadata.name|startswith("identity-lifecycle-groups-changes-"))|select((.spec.holderIdentity // "") != "")]|length'; }
+eq "$(held_leases)" 0 "no Lease is held once the changes are over"
+# A copy that died in the middle of a change: its Lease is held, and nobody renews it.
+OG=$(mkgroup order-died)
+for i in $(seq -w 0 15); do
+  kubectl -n "$NS" patch lease "identity-lifecycle-groups-changes-$i" --type merge -p "$(jq -nc --arg t "$(date -u +%Y-%m-%dT%H:%M:%S.000000Z)" '{spec:{holderIdentity:"a copy that died",leaseDurationSeconds:12,acquireTime:$t,renewTime:$t}}')" >/dev/null
+done
+eq "$(held_leases)" 16 "control: every Lease is held by a copy that is not there"
+T0=$(date +%s); G GET "/$OG" "$SESSION"; eq "$H $(( $(date +%s) - T0 < 5 ))" "200 1" "a read does not wait for it"
+T0=$(date +%s); G PATCH "/$OG" "$EXCH" "$ORIGIN" '{"description":"after it"}'; T1=$(( $(date +%s) - T0 ))
+[ "$H" = 200 ] && [ "$T1" -ge 10 ] && [ "$T1" -le 17 ] && pass "a change waits until the Lease has run out, and is made ($T1 s)" || fail "a change with a Lease nobody gives back: $H after $T1 s"
+T0=$(date +%s); G PATCH "/$OG" "$EXCH" "$ORIGIN" '{"description":"the next"}'; eq "$H $(( $(date +%s) - T0 < 5 ))" "200 1" "the next change of the group does not wait"
+# somebody who goes on renewing it: refused, with Retry-After
+( while :; do for i in $(seq -w 0 15); do kubectl -n "$NS" patch lease "identity-lifecycle-groups-changes-$i" --type merge -p "$(jq -nc --arg t "$(date -u +%Y-%m-%dT%H:%M:%S.%6NZ)" '{spec:{holderIdentity:"a long change",leaseDurationSeconds:12,acquireTime:$t,renewTime:$t}}')" >/dev/null 2>&1; done; sleep 1; done ) & RENEW=$!
+for _ in $(seq 1 30); do [ "$(held_leases)" = 16 ] && break; sleep 1; done
+G PATCH "/$OG" "$EXCH" "$ORIGIN" '{"description":"no turn"}'; want "a turn that does not come: refused" 503 provider_unavailable
+grep -qi '^retry-after: 5' "$W/g.h" && pass "and the answer carries Retry-After" || fail "no Retry-After"
+eq "$(adm GET "/groups/$OG" | jq -r .description)" "the next" "and nothing was changed"
+kill "$RENEW" 2>/dev/null; wait "$RENEW" 2>/dev/null
+for p in $(kubectl -n "$NS" get pods -o name | grep identity-lifecycle-groups); do kubectl -n "$NS" logs "$p" --tail=-1 >> "$OUT/groups-log-all.txt" 2>&1; done
+helm upgrade il "$W/chart" -n "$NS" -f "$W/values.yaml" -f "$W/proxy.yaml" -f "$W/netpol.yaml" --wait --timeout 5m > "$W/il11.log" 2>&1 && pass "back to one copy" || fail "upgrade back: $(tail -3 "$W/il11.log")"
+kill "${COPY_PIDS[@]}" 2>/dev/null; GURL=$ONE_COPY
+regroups
+signin alice; SESSION=$TOK; stepup_token alice; STEPUP=$TOK; exchange "$STEPUP" "$AUD"; EXCH=$TOK
+
 step "the identity provider is down: nothing is read as empty"
 kubectl -n "$NS" scale deploy/keycloak --replicas=0 >/dev/null; sleep 8
 G GET "" "$SESSION"; want "read with Keycloak down" 503 provider_unavailable

@@ -6,14 +6,18 @@ release it was written for) does not get the new chart's defaults. A template th
 an earlier release shipped as a default breaks the upgrade of a deployment that never used the feature (the
 `accessRequest.hubspot` block, enabled false in every release, was refused at render once it was renamed).
 
-WHAT. For EVERY plain-SemVer release tag from FIRST_TAG on (read from git, so a release is covered the moment it is
-tagged), render the current chart with its values.yaml REPLACED by that tag's, plus the settings the chart requires
+WHAT. For EVERY plain-SemVer release tag from FIRST_TAG up to the last release this commit contains (read from git, so a
+release is covered the moment it is tagged), render the current chart with its values.yaml REPLACED by that tag's, plus the
+settings the chart requires
 (hack/ci-values.yaml), and require success. Two arms: the feature-off arm (as the values file ships) and the accessRequest-on arm
 (accessRequest.enabled with only the settings the chart requires for it, ACCESS_REQUEST_SETS), which catches a key the
 templates read under accessRequest that an earlier release's values.yaml does not have (a nil pointer in the render). A tag below FIRST_TAG is not covered: 0.12.0's bare accessRequest.group
-is refused on purpose.
+is refused on purpose. A tag above the last release this commit contains is a later release, not a previous one: nobody
+upgrades from it to a repair of an older release. A repair release made beside this commit's history, with a number below
+that last release, is covered.
 SELF-TESTS (the gate must be able to fail): a template that refuses a key an earlier release ships as a default
-must fail the render; a missing tag must be an error, not an empty pass.
+must fail the render; a missing tag must be an error, not an empty pass; a later release must be left out, and a repair
+release beside the history kept.
 """
 import re, shutil, subprocess, sys, tempfile
 from pathlib import Path
@@ -54,13 +58,22 @@ def key(t):
     return tuple(int(p) for p in t.split("."))
 
 
+def semver_tags(*which):
+    out = subprocess.run(["git", "tag", "-l", *which], capture_output=True, text=True, check=True).stdout.split()
+    return [t for t in out if t.count(".") == 2 and all(p.isdigit() for p in t.split("."))]
+
+
+def previous(tags, contained, first):
+    """The releases from first up to the highest one in contained, in order."""
+    last = max(map(key, contained))
+    return sorted((t for t in tags if key(first) <= key(t) <= last), key=key)
+
+
 def release_tags(first):
-    out = subprocess.run(["git", "tag", "-l"], capture_output=True, text=True, check=True).stdout.split()
-    semver = [t for t in out if t.count(".") == 2 and all(p.isdigit() for p in t.split("."))]
-    tags = sorted((t for t in semver if key(t) >= key(first)), key=key)
-    if not tags or tags[0] != first:
+    contained = semver_tags("--merged", "HEAD")
+    if first not in contained:
         sys.exit(f"::error::release tags not found (need {first} and later; is the checkout shallow? fetch-depth: 0)")
-    return tags
+    return previous(semver_tags(), contained, first)
 
 
 def render(values_text, extra_template=None, sets=()):
@@ -81,6 +94,9 @@ def render(values_text, extra_template=None, sets=()):
 
 
 def main():
+    # Self-test: 0.4.0 is later than a commit that contains 0.3.1, and 0.2.1 was made beside its history.
+    if previous(["0.4.0", "0.10.0", "0.3.1", "0.2.1", "0.2.0", "0.1.0"], ["0.1.0", "0.2.0", "0.3.1"], "0.2.0") != ["0.2.0", "0.2.1", "0.3.1"]:
+        sys.exit("::error::self-test: the previous releases are not chosen right; the gate is broken")
     tags = release_tags(FIRST_TAG)
     rc, err, _ = render(None)
     if rc != 0:

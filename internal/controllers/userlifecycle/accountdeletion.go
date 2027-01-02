@@ -43,6 +43,7 @@ import (
 // The account is deleted by its id (status.accountID, stored only when THIS lifecycle disabled it), never by name, and only
 //   - after GrantsRemoved has been True and the date shown in status.accountDeletion.dueAt is due (never earlier than 24 hours after
 //     it was first shown);
+//   - after the account list confirmed the entry that says it begins, where a list is kept (userLifecycle.accountList);
 //   - after the audit trail ACCEPTED the record that says it is about to happen (the intent);
 //   - when nothing would make the account again: no declared account object, no AccountInvitation and no AccessRequest that still
 //     exists would create it. What cannot be read is a reason not to delete, not a permission to.
@@ -467,11 +468,16 @@ func (e *external) deleteAccount(ctx context.Context, cr *userlifecyclev1alpha1.
 		d.RequestID = audit.NewRequestID()
 	}
 	announced := d.IntentRecordedAt != nil // by an earlier pass
-	if !announced {
+	if !announced || e.list != nil {
 		// An account that is enabled or unreadable is not announced as "to be deleted".
 		if _, blocked := e.accountStands(ctx, id, d); blocked {
 			return nil
 		}
+	}
+	if !e.deletionListed(cr, d) {
+		return nil // also when the record was made before a list was kept
+	}
+	if !announced {
 		if !e.sink.Confirm(ctx, e.deletionEvent(cr, audit.RecordPhaseIntent, "", 0)) {
 			d.State, d.Reason = userlifecyclev1alpha1.AccountDeletionBlocked, userlifecyclev1alpha1.ReasonDeletionAuditUnconfirmed
 			d.Message = "the audit trail did not accept the record that says the account is to be deleted: it is not deleted; tried again at the next pass"
@@ -617,7 +623,7 @@ var heldReasons = []string{
 	userlifecyclev1alpha1.ReasonDeletionInvitation, userlifecyclev1alpha1.ReasonDeletionRequest, userlifecyclev1alpha1.ReasonDeletionUnreadable,
 	userlifecyclev1alpha1.ReasonDeletionAuditUnconfirmed, userlifecyclev1alpha1.ReasonDeletionFailed, userlifecyclev1alpha1.ReasonDeletionNoGateway,
 	userlifecyclev1alpha1.ReasonDeletionLinked, userlifecyclev1alpha1.ReasonDeletionLinksUnreadable, userlifecyclev1alpha1.ReasonDeletionAccessNotEnded,
-	userlifecyclev1alpha1.ReasonDeletionRequestEnding,
+	userlifecyclev1alpha1.ReasonDeletionRequestEnding, userlifecyclev1alpha1.ReasonDeletionNotListed,
 }
 
 // retirementReasons are the reasons a retirement does not go on for, as the gauge names them; only with userLifecycle.platformUsername.retire.

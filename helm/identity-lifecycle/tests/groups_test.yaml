@@ -46,19 +46,19 @@ tests:
       - hasDocuments:
           count: 0
 
-  - it: gives the service 100 seconds to stop (75 for open requests, 15 for the records)
+  - it: gives the service 140 seconds to stop (123 for open requests, 15 for the records)
     documentSelector:
       path: kind
       value: Deployment
     asserts:
       - equal:
           path: spec.template.spec.terminationGracePeriodSeconds
-          value: 100
+          value: 140
 
-  - it: renders a ServiceAccount, ClusterRole, binding, Deployment, two Services, a NetworkPolicy and a route
+  - it: renders a ServiceAccount, ClusterRole, binding, Deployment, two Services, a NetworkPolicy, a route, 16 Leases, a Role and its binding
     asserts:
       - hasDocuments:
-          count: 8
+          count: 26
       - containsDocument:
           kind: ServiceAccount
           apiVersion: v1
@@ -95,6 +95,81 @@ tests:
             - apiGroups: ["keycloak.ogen.krateo.io"]
               resources: ["keycloakgroups", "keycloaksubgroups", "keycloakusergroupmemberships"]
               verbs: ["list"]
+
+  - it: may get and update the Leases of its changes, by name, and make none
+    documentSelector:
+      path: kind
+      value: Role
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: krateo-system
+      - equal:
+          path: rules
+          value:
+            - apiGroups:
+                - coordination.k8s.io
+              resources:
+                - leases
+              resourceNames:
+                - identity-lifecycle-groups-changes-00
+                - identity-lifecycle-groups-changes-01
+                - identity-lifecycle-groups-changes-02
+                - identity-lifecycle-groups-changes-03
+                - identity-lifecycle-groups-changes-04
+                - identity-lifecycle-groups-changes-05
+                - identity-lifecycle-groups-changes-06
+                - identity-lifecycle-groups-changes-07
+                - identity-lifecycle-groups-changes-08
+                - identity-lifecycle-groups-changes-09
+                - identity-lifecycle-groups-changes-10
+                - identity-lifecycle-groups-changes-11
+                - identity-lifecycle-groups-changes-12
+                - identity-lifecycle-groups-changes-13
+                - identity-lifecycle-groups-changes-14
+                - identity-lifecycle-groups-changes-15
+              verbs:
+                - get
+                - update
+
+  - it: gives that right to the service's ServiceAccount only
+    documentSelector:
+      path: kind
+      value: RoleBinding
+    asserts:
+      - equal:
+          path: roleRef.name
+          value: identity-lifecycle-groups
+      - equal:
+          path: subjects
+          value:
+            - kind: ServiceAccount
+              name: identity-lifecycle-groups
+              namespace: krateo-system
+
+  - it: makes the first and the last of those Leases, and tells the service their names
+    asserts:
+      - containsDocument:
+          kind: Lease
+          apiVersion: coordination.k8s.io/v1
+          name: identity-lifecycle-groups-changes-00
+          namespace: krateo-system
+        documentIndex: 8
+      - notExists:
+          path: spec
+        documentIndex: 8
+      - containsDocument:
+          kind: Lease
+          apiVersion: coordination.k8s.io/v1
+          name: identity-lifecycle-groups-changes-15
+          namespace: krateo-system
+        documentIndex: 23
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_LIFECYCLE_GROUPS_LEASE_PREFIX
+            value: identity-lifecycle-groups-changes
+        documentIndex: 3
 
   - it: runs as its own ServiceAccount, with the audit actor from the downward API
     documentIndex: 3
@@ -213,7 +288,7 @@ tests:
           enabled: false
     asserts:
       - hasDocuments:
-          count: 7
+          count: 25
 
   - it: refuses to render without a provider
     set:
@@ -264,7 +339,7 @@ tests:
   - it: the Endpoint is off by default
     asserts:
       - hasDocuments:
-          count: 8
+          count: 26
 
   - it: renders the Endpoint Secret for the portal with server-url only
     set:

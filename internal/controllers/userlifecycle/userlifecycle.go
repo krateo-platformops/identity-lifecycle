@@ -16,6 +16,8 @@ import (
 
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	"github.com/krateo-platformops/provider-runtime/pkg/logging"
 	"github.com/krateo-platformops/provider-runtime/pkg/meta"
@@ -144,6 +146,11 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 		return fmt.Errorf("%sUSERNAME_BLOCK needs an authn: %sAUTHN_URL, or the access requests' authn", EnvPrefix, EnvPrefix)
 	}
 
+	list, looks, err := accountListOf(mgr, o, log)
+	if err != nil {
+		return err
+	}
+
 	deletions := &deletionClock{}
 	turns := &blockTurns{}
 	answers := newNameAnswers()
@@ -177,6 +184,7 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 			turns:     turns,
 			back:      &passCounter{},
 			sink:      sinkOf(o),
+			list:      list,
 
 			invitations: o.AccountInvitation != nil,
 			requests:    requestsIn(o),
@@ -193,11 +201,14 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 	if err := reportHeld(mgr, o.UserLifecycle); err != nil {
 		return fmt.Errorf("cannot register the held-back gauge: %w", err)
 	}
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		Named(name).
 		WithOptions(o.Controller.ForControllerRuntime()).
-		For(&userlifecyclev1alpha1.UserLifecycle{}).
-		Complete(ratelimiter.New(name, r, o.Controller.GlobalRateLimiter))
+		For(&userlifecyclev1alpha1.UserLifecycle{})
+	if looks != nil {
+		b = b.WatchesRawSource(source.Channel(looks, &handler.EnqueueRequestForObject{}))
+	}
+	return b.Complete(ratelimiter.New(name, r, o.Controller.GlobalRateLimiter))
 }
 
 // requestsIn is the namespace of the AccessRequest controller, empty when it does not run.
@@ -296,6 +307,7 @@ type connector struct {
 	turns     *blockTurns                  // when each person's blocked usernames are asked for again, shared by every reconcile
 	back      *passCounter                 // passes in a row with a binding that came back, shared by every reconcile
 	sink      confirmer                    // the audit trail that says whether it accepted a record (nil: the audit plane is off)
+	list      accountLister                // the writer of the account list (nil: no list is kept)
 
 	invitations bool   // the AccountInvitation controller runs: an invitation that is deleted ends
 	requests    string // the namespace whose access requests the AccessRequest controller ends with their account (empty: none)
@@ -452,6 +464,7 @@ func (c *connector) external(ctx context.Context, cr *userlifecyclev1alpha1.User
 		back:      c.back,
 		plainLog:  c.log,
 		sink:      c.sink,
+		list:      c.list,
 
 		invitations: c.invitations,
 		requests:    c.requests,
@@ -500,6 +513,7 @@ type external struct {
 	endNotes        string         // this pass: what Observe said about the person's namespaces (owner unknown, none found), kept by Update's text
 
 	sink        confirmer      // see connector
+	list        accountLister  // see connector
 	invitations bool           // see connector
 	requests    string         // see connector
 	deleteDue   bool           // this pass: the account is to be deleted (set by Observe, read by Update)
@@ -756,7 +770,20 @@ func (e *external) endDeactivation(cr *userlifecyclev1alpha1.UserLifecycle) (del
 }
 
 func (e *external) Observe(ctx context.Context, mg resource.Managed) (reconciler.ExternalObservation, error) {
+	cr, ok := mg.(*userlifecyclev1alpha1.UserLifecycle)
+	if ok {
+		e.followAccountList(cr) // notes what is due as well: of a deleted object nothing is noted after the look at entriesWait
+		if meta.WasDeleted(cr) {
+			if e.entriesWait(cr) {
+				return reconciler.ExternalObservation{ResourceExists: true, ResourceUpToDate: true}, nil // it stays until its entries are written
+			}
+			e.forgetAccountList(cr)
+		}
+	}
 	obs, err := e.observe(ctx, mg)
+	if ok {
+		e.noteEnded(cr)
+	}
 	return obs, actionable.Ready(mg, err)
 }
 
@@ -1661,6 +1688,7 @@ func (e *external) reactivate(ctx context.Context, cr *userlifecyclev1alpha1.Use
 	cr.SetConditions(commonv1.Condition{Type: userlifecyclev1alpha1.TypeAccountEnabled, Status: metav1.ConditionTrue,
 		LastTransitionTime: metav1.Now(), Reason: userlifecyclev1alpha1.ReasonAccountEnabled,
 		Message: "the account this lifecycle disabled is enabled again"})
+	e.noteUnblocked(cr)
 	cr.Status.AccountDisabledAt = nil
 	return unblockErr
 }

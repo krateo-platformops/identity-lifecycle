@@ -98,6 +98,8 @@ type Service struct {
 	Tokens   serve.TokenChecker
 	// Names says whose a platform username is, for the reading of one person only: a list would ask once per row.
 	Names NameChecker
+	// Version is the program's version, served as the OpenAPI document's info.version.
+	Version string
 	// Allowed asks the cluster whether this person may do this to the resource "people".
 	Allowed func(ctx context.Context, id serve.Identity, what authorizationv1.ResourceAttributes) (bool, error)
 	Audit   Auditor
@@ -110,6 +112,7 @@ type Service struct {
 
 	once                       sync.Once
 	reads, writes, readRecords *serve.Limiter
+	docs                       *serve.Limiter // the OpenAPI document's own: reading it takes nothing from a person's reads
 
 	mu          sync.Mutex
 	protected   Protected
@@ -132,6 +135,7 @@ func (s *Service) init() {
 		if s.Log == nil {
 			s.Log = slog.Default()
 		}
+		s.docs = serve.NewLimiter(s.Settings.ReadsPerMinute, s.Now)
 		s.reads = serve.NewLimiter(s.Settings.ReadsPerMinute, s.Now)
 		s.writes = serve.NewLimiter(s.Settings.ChangesPerMinute, s.Now)
 		s.readRecords = serve.NewWindowLimiter(refusedReadsAnHour, time.Hour, s.Now)
@@ -148,6 +152,19 @@ func (s *Service) Handler() http.Handler {
 	if p == "" {
 		return mux
 	}
+	s.register(mux, p)
+	return mux
+}
+
+// A router takes the service's routes: the mux, and in a test what reads them.
+type router interface {
+	HandleFunc(pattern string, handler func(http.ResponseWriter, *http.Request))
+}
+
+// register is every route of the service, under p. openapi.json describes them, and a test compares the two.
+func (s *Service) register(mux router, p string) {
+	// An account id is never the document's name, so the path is nobody's.
+	mux.HandleFunc("GET "+p+OpenAPIName, s.openAPI(p))
 	mux.HandleFunc("GET "+p, s.read("list", s.list))
 	mux.HandleFunc("GET "+p+"/{id}", s.read("get", s.detail))
 	mux.HandleFunc("POST "+p+"/{id}/deactivate", s.mutate(record.ActionDeactivate))
@@ -157,7 +174,6 @@ func (s *Service) Handler() http.Handler {
 	}
 	// Always: whoever switches the deletion off must still be able to stop one that is open.
 	mux.HandleFunc("POST "+p+"/{id}/withdraw-deletion", s.mutate(record.ActionWithdrawDeletion))
-	return mux
 }
 
 var statusReasons = map[int]string{
@@ -225,6 +241,13 @@ func (s *Service) stepUp() *refused {
 	return x
 }
 
+// changeRequest is the body of a change: what was shown to whoever asks.
+type changeRequest struct {
+	Username   string `json:"username"`
+	UID        string `json:"uid"`
+	Generation int64  `json:"generation"`
+}
+
 // rightOf is the subresource of people on which an action needs create. To withdraw a deletion takes the right to end access: it is
 // there whether the deletion is switched on or not.
 func rightOf(action string) string {
@@ -274,10 +297,16 @@ func (s *Service) refuse(w http.ResponseWriter, r *http.Request, id serve.Identi
 }
 
 func (s *Service) read(verb string, h func(w http.ResponseWriter, r *http.Request, id serve.Identity) *refused) http.HandlerFunc {
+	s.init()
+	return s.readWith(s.reads, verb, h)
+}
+
+// readWith is read with the given limiter.
+func (s *Service) readWith(reads *serve.Limiter, verb string, h func(w http.ResponseWriter, r *http.Request, id serve.Identity) *refused) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id, x := s.authenticate(r, false)
 		if x == nil {
-			if ok, retry := s.reads.Allow(id.Username); !ok {
+			if ok, retry := reads.Allow(id.Username); !ok {
 				x = gate(CodeTooMany, "slow down")
 				x.RetryAfter = time.Duration(retry) * time.Second
 			}
@@ -848,11 +877,7 @@ func (s *Service) mutate(name string) http.HandlerFunc {
 		if x == nil {
 			x = s.gates(r, id, name)
 		}
-		var body struct {
-			Username   string `json:"username"`
-			UID        string `json:"uid"`
-			Generation int64  `json:"generation"`
-		}
+		var body changeRequest
 		if x == nil {
 			d := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody))
 			d.DisallowUnknownFields()
@@ -925,7 +950,9 @@ func (s *Service) mutate(name string) http.HandlerFunc {
 		p, x := s.person(ctx, id, r.PathValue("id"))
 		if x != nil {
 			// The change is made; only reading it back failed.
-			p = person{ID: r.PathValue("id"), Username: body.Username, PlatformUsername: usernames.Normalize(body.Username), State: record.StateUnknown, Account: "unknown", Actions: []action{}}
+			// The kind is the one the guards saw: they change the account of a person and of nobody else.
+			p = person{ID: r.PathValue("id"), Username: body.Username, PlatformUsername: usernames.Normalize(body.Username), Kind: KindPerson,
+				State: record.StateUnknown, Account: "unknown", Actions: []action{}}
 		}
 		status := http.StatusOK
 		if out.Written {

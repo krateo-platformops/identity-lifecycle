@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -17,6 +18,8 @@ import (
 	"github.com/krateo-platformops/provider-runtime/pkg/logging"
 	"github.com/prometheus/client_golang/prometheus"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	coordinationv1client "k8s.io/client-go/kubernetes/typed/coordination/v1"
+	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -58,6 +61,8 @@ func Main(args []string, build string, providers map[string]ProviderFactory) int
 	secretFile := fs.String("idp-client-secret-file", env.String(envPrefix+"IDP_CLIENT_SECRET_FILE", ""), "File holding the client's secret.")
 	caFile := fs.String("idp-ca-file", env.String(envPrefix+"IDP_CA_FILE", ""), "A PEM bundle of a private CA, trusted in addition to the system roots for every call to Keycloak. Empty: the system roots only.")
 	kogGroup := fs.String("kog-group", env.String(envPrefix+"KOG_GROUP", "keycloak.ogen.krateo.io"), "API group of keycloak-config-kog's kinds.")
+	leasePrefix := fs.String("lease-prefix", env.String(envPrefix+"LEASE_PREFIX", ""), fmt.Sprintf("Start of the names of the %d Leases that let the changes of a group run one after the other (<prefix>-00 and so on); they exist already.", ChangeLeases))
+	leaseNamespace := fs.String("lease-namespace", env.String("POD_NAMESPACE", ""), "Namespace of those Leases.")
 	refuseDisabled := fs.Bool("refuse-disabled", env.Bool(envPrefix+"REFUSE_DISABLED", false), "Refuse to add a disabled person to a group, and mark disabled people in a list (chart: userLifecycle.providerGroups.enabled).")
 	debug := fs.Bool("debug", env.Bool(envPrefix+"DEBUG", false), "Debug logging.")
 	if err := fs.Parse(args); err != nil {
@@ -95,8 +100,8 @@ func Main(args []string, build string, providers map[string]ProviderFactory) int
 		logger.Error("Unknown provider", "provider", *prov)
 		return 2
 	}
-	if *origin == "" || *jwks == "" || *baseURL == "" || *realm == "" || *clientID == "" || *secretFile == "" {
-		logger.Error("allowed-origin, token-jwks-url, idp-base-url, idp-realm, idp-client-id and idp-client-secret-file are required")
+	if *origin == "" || *jwks == "" || *baseURL == "" || *realm == "" || *clientID == "" || *secretFile == "" || *leasePrefix == "" || *leaseNamespace == "" {
+		logger.Error("allowed-origin, token-jwks-url, idp-base-url, idp-realm, idp-client-id, idp-client-secret-file, lease-prefix and lease-namespace are required")
 		return 2
 	}
 	secret, err := os.ReadFile(*secretFile)
@@ -124,6 +129,16 @@ func Main(args []string, build string, providers map[string]ProviderFactory) int
 	kube, err := client.New(cfg, client.Options{Scheme: scheme})
 	if err != nil {
 		logger.Error("Cannot create the API client", "error", err.Error())
+		return 1
+	}
+
+	// A client of its own, without the client's limit of calls per second: a renewal that queues behind the changes that wait
+	// for their turn could come too late. How many there are is bounded by changes-per-minute.
+	leaseCfg := rest.CopyConfig(cfg)
+	leaseCfg.QPS = -1
+	leases, err := coordinationv1client.NewForConfig(leaseCfg)
+	if err != nil {
+		logger.Error("Cannot create the API client of the Leases", "error", err.Error())
 		return 1
 	}
 
@@ -176,6 +191,7 @@ func Main(args []string, build string, providers map[string]ProviderFactory) int
 		Auth:      SAR{Client: kube},
 		Cluster:   cluster,
 		Recorder:  rec,
+		Order:     &LeaseOrder{Leases: leases, Namespace: *leaseNamespace, Prefix: *leasePrefix},
 		Protected: prot,
 		Names:     names,
 		Log:       logger,
@@ -187,9 +203,9 @@ func Main(args []string, build string, providers map[string]ProviderFactory) int
 const (
 	// auditQueueBytes is the library's estimate of the records' size, 512 bytes of framing each: AuditQueueSize records of up to 2 KiB fit.
 	auditQueueBytes = 32 << 20
-	// drainTimeout is how long an open request may take at a stop: a change has 10 s for its intents and execTimeout at the provider.
-	drainTimeout = 75 * time.Second
-	// auditShutdownTimeout is what the queue gets after that. Both are less than the pod's terminationGracePeriodSeconds (100 in the chart).
+	// drainTimeout is how long an open request may take at a stop: as long as a change.
+	drainTimeout = changeTimeout
+	// auditShutdownTimeout is what the queue gets after that. Together they are less than the pod's terminationGracePeriodSeconds (140 in the chart).
 	auditShutdownTimeout = 15 * time.Second
 )
 

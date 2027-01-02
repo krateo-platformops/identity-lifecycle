@@ -40,12 +40,14 @@ type Settings struct {
 
 // Service is the groups service.
 type Service struct {
-	Settings  Settings
-	Provider  Provider
-	Tokens    TokenChecker
-	Auth      Authorizer
-	Cluster   Installation
-	Recorder  Recorder
+	Settings Settings
+	Provider Provider
+	Tokens   TokenChecker
+	Auth     Authorizer
+	Cluster  Installation
+	Recorder Recorder
+	// Order gives the changes of one group their turns; without it no change of a group is made.
+	Order     Order
 	Protected Protected
 	Names     NameRule
 	Log       *slog.Logger
@@ -203,6 +205,39 @@ type call struct {
 	id   Identity
 	can  bool // can.change, read handlers only
 	allR []Right
+
+	held context.Context // of the turn of this change (inTurn); nil when it has none
+	done func()
+}
+
+// end gives the turn back, if the call has one.
+func (c *call) end() {
+	if c.done != nil {
+		c.done()
+	}
+}
+
+// readTimeout bounds what a change reads while it has its turn.
+const readTimeout = 30 * time.Second
+
+// inTurn waits until no other change of the group is being made; from then on the call has the turn, until its end. It comes
+// before the first read of the group, and after every check that needs none.
+func (s *Service) inTurn(c *call, groupID string) *Refusal {
+	err := errors.New("no order of changes is set up")
+	if s.Order != nil {
+		var held context.Context
+		var done func()
+		if held, done, err = s.Order.Take(c.ctx, groupID); err == nil {
+			ctx, cancel := context.WithTimeout(c.ctx, readTimeout)
+			stop := context.AfterFunc(held, cancel) // the turn is lost: nothing more is read for it
+			c.ctx, c.held, c.done = ctx, held, func() { stop(); cancel(); done() }
+			return nil
+		}
+	}
+	s.Log.Warn("groups: a change did not get its turn", "error", err.Error())
+	ref := refuse(CodeUnavailable, "another change is still being made, or its end cannot be read right now; nothing was changed")
+	ref.RetryAfter = 5
+	return ref
 }
 
 // read wraps a read handler: token, rights, rate limit.
@@ -309,7 +344,14 @@ func (s *Service) mutate(action string, h func(c *call) (*plan, *Refusal)) http.
 			return
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, MaxBody)
-		c := &call{ctx: traced(r), r: r, id: id}
+		ctx := traced(r)
+		c := &call{ctx: ctx, r: r, id: id}
+		defer c.end()
+		// The server's own limit for an answer is shorter than what a change may take: without this the change is made and
+		// its answer does not arrive.
+		if err := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(changeTimeout)); err != nil {
+			s.Log.Warn("groups: the answer to a change keeps the server's time limit", "error", err.Error())
+		}
 		p, ref := h(c)
 		if ref != nil {
 			s.refusal(w, r, id, action, ref.Name, ref)
@@ -342,11 +384,11 @@ func (s *Service) mutate(action string, h func(c *call) (*plan, *Refusal)) http.
 		for i := range intents {
 			intents[i].Phase = PhaseAllowed
 		}
-		if s.Recorder == nil || s.Recorder.RecordIntents(c.ctx, intents) != nil {
+		if s.Recorder == nil || s.Recorder.RecordIntents(ctx, intents) != nil {
 			if s.Recorder != nil {
 				// The intents that were taken must not stay open: a result with outcome failure closes them.
 				entry.Phase, entry.Success, entry.Status = PhaseDone, false, http.StatusServiceUnavailable
-				s.recordDone(c.ctx, entry)
+				s.recordDone(ctx, entry)
 			}
 			x := refuse(CodeUnavailable, "the audit trail did not take the record; nothing was changed")
 			x.RetryAfter = 5
@@ -355,27 +397,42 @@ func (s *Service) mutate(action string, h func(c *call) (*plan, *Refusal)) http.
 			return
 		}
 		// The change is made on a context of its own: a browser that goes away must not cut a call off half way and
-		// leave it recorded as failed when the provider may have done it.
-		ectx, cancel := context.WithTimeout(context.WithoutCancel(c.ctx), execTimeout)
-		status, body, err := p.exec(ectx)
-		cancel()
+		// leave it recorded as failed when the provider may have done it. Losing the turn does end it: another change of the
+		// group may begin.
+		run := c.held
+		if run == nil {
+			run = context.WithoutCancel(ctx)
+		}
+		status, body, err := s.exec(run, p)
 		entry.Phase, entry.Success = PhaseDone, err == nil
 		if err != nil {
 			x := s.execRefusal(err, p.group)
 			entry.Status = x.HTTP()
 			entry.Unknown = x.unknown
-			s.recordDone(c.ctx, entry)
+			s.recordDone(ctx, entry)
 			x.write(w)
 			return
 		}
 		entry.Status = status
-		s.recordDone(c.ctx, entry)
+		s.recordDone(ctx, entry)
 		if body == nil {
 			w.WriteHeader(status)
 			return
 		}
 		writeJSON(w, status, body)
 	}
+}
+
+// exec makes the change, unless its turn was lost since the reads.
+func (s *Service) exec(run context.Context, p *plan) (int, any, error) {
+	if run.Err() != nil {
+		ref := refuse(CodeUnavailable, "the change lost its turn before it was made; nothing was changed")
+		ref.RetryAfter = 5
+		return 0, nil, ref
+	}
+	ctx, cancel := context.WithTimeout(run, execTimeout)
+	defer cancel()
+	return p.exec(ctx)
 }
 
 func (s *Service) recordDone(ctx context.Context, e Entry) {
@@ -386,6 +443,13 @@ func (s *Service) recordDone(ctx context.Context, e Entry) {
 
 // execTimeout bounds one change at the provider.
 const execTimeout = 60 * time.Second
+
+// answerTime is for writing the answer.
+const answerTime = 3 * time.Second
+
+// changeTimeout is what a change may take in all, from its checks to its answer: its turn, what it reads, its intents, the
+// change itself, giving the turn back, and the answer.
+const changeTimeout = turnWait + readTimeout + intentsWait + execTimeout + renewDeadline + answerTime
 
 func (s *Service) execRefusal(err error, group string) *Refusal {
 	var ref *Refusal

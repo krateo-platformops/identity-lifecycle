@@ -37,6 +37,7 @@ type sampleCase struct {
 	file  string
 	about string
 	event UserEvent
+	admin *AdminEvent
 	twice bool // the same event is written twice, with two different observed times
 }
 
@@ -86,6 +87,22 @@ func sampleCases() []sampleCase {
 		}
 		return UserEvent{ID: id(n), Time: at(14*time.Hour + 30*time.Minute), Type: typ, ClientID: "account-console", UserID: "u-alice", IPAddress: "192.0.2.10", SessionID: "example-session-1", Error: errCode, Details: det}
 	}
+	takenOver := UserEvent{ID: id("28"), Time: at(18 * time.Hour), Type: "IMPERSONATE", UserID: "u-alice", IPAddress: "192.0.2.20", SessionID: "example-session-3",
+		Details: map[string]string{"impersonator_id": "u-admin", "impersonator": "admin-bob", "impersonator_realm": "example"}}
+	takenOverFromOutside := takenOver
+	takenOverFromOutside.ID, takenOverFromOutside.Details = id("29"), map[string]string{"impersonator_id": "u-main", "impersonator": "main-admin", "impersonator_realm": "master"}
+	afterTakeover := login
+	afterTakeover.ID, afterTakeover.Time, afterTakeover.SessionID = id("30"), at(18*time.Hour+time.Minute), "example-session-3"
+	afterTakeover.Details = map[string]string{"impersonator_id": "u-main", "impersonator": "main-admin", "username": "TYPED.Alice"}
+	change := func(n, op, kind, path string) *AdminEvent {
+		e := adminEvent(0, 19*time.Hour, op, kind, path)
+		e.ID = id(n)
+		return &e
+	}
+	byProgram := change("38", "CREATE", "GROUP_MEMBERSHIP", "users/u-alice/groups/g-team")
+	byProgram.AuthDetails.RealmID, byProgram.AuthDetails.ClientID, byProgram.AuthDetails.UserID = "r-main", "c-kog", "u-kog"
+	byOutsider := change("39", "UPDATE", "USER", "users/u-alice")
+	byOutsider.AuthDetails.RealmID, byOutsider.AuthDetails.UserID = "r-main", "u-main"
 	return []sampleCase{
 		{file: "01-signin-portal-success", about: "A successful sign-in to a portal client (the application that writes its own audit records too)", event: login},
 		{file: "02-signin-other-application-success", about: "A successful sign-in of the same person to another application: the same user.id, another client_id", event: horizon},
@@ -115,16 +132,32 @@ func sampleCases() []sampleCase {
 		{file: "27-registration-switched-off", about: "A registration was tried while registration is switched off: anybody can make it, so no actor and no account", event: UserEvent{ID: id("26"), Time: at(17 * time.Hour), Type: "REGISTER_ERROR", ClientID: "example-portal", IPAddress: "192.0.2.12", Error: "registration_disabled", Details: map[string]string{"register_method": "form", "username": "TYPED.Nobody", "email": "nobody@example.com"}}},
 		{file: "28-registration-failed", about: "A registration that failed (the address is already in use): no account, nothing that was typed", event: UserEvent{ID: id("27"), Time: at(17*time.Hour + time.Minute), Type: "REGISTER_ERROR", ClientID: "example-portal", IPAddress: "192.0.2.12", Error: "email_in_use", Details: map[string]string{"register_method": "form", "username": "TYPED.Nobody", "email": "alice@example.com"}}},
 		{file: "16-setup-link-refused", about: "A set-up or reset link that was refused: an expired one", event: UserEvent{ID: id("15"), Time: at(15 * time.Hour), Type: "EXECUTE_ACTION_TOKEN_ERROR", ClientID: "account-console", UserID: "u-alice", IPAddress: "192.0.2.10", Error: "expired_code"}},
+		{file: "29-account-taken-over", about: "An administrator opened a session as another person: the administrator is the actor, the account is what it is about", event: takenOver},
+		{file: "30-account-taken-over-by-an-administrator-of-another-realm", about: "The same by an administrator of the administration realm: the realm of the actor is stated", event: takenOverFromOutside},
+		{file: "31-signin-in-a-session-taken-over", about: "A sign-in to an application in such a session: user.id says whose session it is, impersonator.* who acted", event: afterTakeover},
+		{file: "40-admin-person-made-with-groups", about: "An administrator made an account together with its groups: the provider has one event and no word of the groups, so the record says which groups the account had when the event was read", admin: change("31", "CREATE", "USER", "users/u-alice")},
+		{file: "41-admin-person-made-and-gone", about: "An account was made and is gone by the time of reading: its name and its groups are not known, which is not the same as none", admin: change("32", "CREATE", "USER", "users/u-gone")},
+		{file: "42-admin-person-joins-a-group", about: "An administrator put a person into a group: the person, the group's id and its path at the time of reading", admin: change("33", "CREATE", "GROUP_MEMBERSHIP", "users/u-alice/groups/g-team")},
+		{file: "43-admin-person-leaves-a-group-that-is-gone", about: "A person was taken out of a group that is gone by the time of reading: the group's id, and that its path is not known", admin: change("34", "DELETE", "GROUP_MEMBERSHIP", "users/u-alice/groups/g-gone")},
+		{file: "44-admin-password-set", about: "An administrator set a person's password", admin: change("35", "ACTION", "USER", "users/u-alice/reset-password")},
+		{file: "45-admin-client-changed", about: "An administrator changed a client: about no person", admin: change("36", "UPDATE", "CLIENT", "clients/c-app")},
+		{file: "46-admin-realm-settings", about: "An administrator changed the realm's general settings: the provider gives no path, and the record says so", admin: change("37", "UPDATE", "REALM", "")},
+		{file: "47-admin-change-by-a-listed-program", about: "A change made by a program the installation has listed: actor class service", admin: byProgram},
+		{file: "48-admin-change-by-an-administrator-of-another-realm", about: "A change by an administrator of the administration realm whom the reader may not look up: the id and the realm, no name, class not known", admin: byOutsider},
 	}
 }
 
 func TestSamplesAreTheRecordsTheLibraryEmits(t *testing.T) {
 	write := os.Getenv("IDPEVENTS_WRITE_SAMPLES") != ""
-	src := &fakeSource{accounts: map[string]Account{"u-alice": {Name: "alice"}, "u-svc": {Name: "service-account-example-job", Service: true}}, accountErr: map[string]error{}}
+	src := &fakeSource{accounts: map[string]Account{"u-alice": {Name: "alice"}, "u-svc": {Name: "service-account-example-job"}}, accountErr: map[string]error{}}
 	for _, c := range sampleCases() {
 		t.Run(c.file, func(t *testing.T) {
 			sink, got := realSink()
-			m, err := (&Mapper{Src: src}).Map(context.Background(), "example", c.event)
+			m, err := (&Mapper{Src: src, Programs: testPrograms()}).Map(context.Background(), "example", c.event)
+			if c.admin != nil {
+				f := &AdminFeed{Src: newAdminSource(), Programs: testPrograms(), AdministrationRealm: "master"}
+				m, err = f.begin(nil).mapEntry(context.Background(), "example", entry{admin: c.admin})
+			}
 			if err != nil || m.Skip != "" {
 				t.Fatalf("map: skip %q, err %v", m.Skip, err)
 			}

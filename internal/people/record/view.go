@@ -1,6 +1,7 @@
 package record
 
 import (
+	"maps"
 	"slices"
 	"time"
 
@@ -36,6 +37,9 @@ var stateTexts = map[string]string{
 	StateSeveralObjects:   "More than one record exists for this person",
 	StateUnknown:          "Cannot be read right now",
 }
+
+// States are the state words, for the OpenAPI document's test.
+func States() []string { return slices.Sorted(maps.Keys(stateTexts)) }
 
 // Codes of a change that the service adds to the controller's reasons.
 const (

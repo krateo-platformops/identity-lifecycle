@@ -1,4 +1,4 @@
-// Package idpevents reads an identity provider's own stored events (the user events a provider such as Keycloak keeps
+// Package idpevents reads an identity provider's own stored events (the events a provider such as Keycloak keeps
 // for a realm) and writes them as audit records of the identity_provider writer class, so that every sign-in to every
 // application of the realm can be found in the audit trail.
 //
@@ -6,8 +6,9 @@
 // the collector has accepted it; only then does the stored position move on. Nothing is skipped when the provider or
 // the collector is away: the reader retries with back-off and says, in a metric and in its log, that it is behind.
 //
-// Only user events are read today. The admin events of a provider are a second source of the same shape: a new Source
-// method and a mapping next to mapping.go, nothing else changes.
+// There are two kinds: user events (what people do themselves, mapping.go) and, when switched on, admin events (what is
+// changed through the provider's admin API, adminevents.go). One loop reads both (reader.go); each kind has a position of
+// its own (feed.go).
 package idpevents
 
 import (
@@ -49,8 +50,6 @@ type UserEvent struct {
 type Account struct {
 	// Name is the account's name at the time of the look-up.
 	Name string
-	// Service is true for the account of a program (a client's service account).
-	Service bool
 }
 
 // ErrNotFound is the provider's answer that the account does not exist (any more). It is the only answer that means

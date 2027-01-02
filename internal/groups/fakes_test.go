@@ -412,6 +412,71 @@ func (r *fakeRecorder) phases() []string {
 	return out
 }
 
+// fakeOrder is an Order in one process. It says which turns were asked for, and when somebody waits.
+type fakeOrder struct {
+	mu      sync.Mutex
+	slots   map[string]chan struct{}
+	asked   []string
+	given   int // back
+	err     error
+	waiting chan string        // gets the id when a change finds the turn taken
+	lose    context.CancelFunc // ends the turn that is being had
+}
+
+func newOrder() *fakeOrder {
+	return &fakeOrder{slots: map[string]chan struct{}{}, waiting: make(chan string, 100)}
+}
+
+func (o *fakeOrder) Take(ctx context.Context, id string) (context.Context, func(), error) {
+	o.mu.Lock()
+	o.asked = append(o.asked, id)
+	if o.err != nil {
+		defer o.mu.Unlock()
+		return nil, nil, o.err
+	}
+	slot := o.slots[id]
+	if slot == nil {
+		slot = make(chan struct{}, 1)
+		o.slots[id] = slot
+	}
+	o.mu.Unlock()
+	select {
+	case slot <- struct{}{}:
+	default:
+		o.waiting <- id
+		select {
+		case slot <- struct{}{}:
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		case <-time.After(5 * time.Second):
+			return nil, nil, errTaken
+		}
+	}
+	held, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	o.mu.Lock()
+	o.lose = cancel
+	o.mu.Unlock()
+	return held, func() {
+		cancel()
+		o.mu.Lock()
+		o.given++
+		o.mu.Unlock()
+		<-slot
+	}, nil
+}
+
+// allBack: every turn taken was given back.
+func (o *fakeOrder) allBack() bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for _, s := range o.slots {
+		if len(s) > 0 {
+			return false
+		}
+	}
+	return o.given == len(o.asked)
+}
+
 // ---- tokens: a test issuer ----
 
 type issuer struct {
@@ -471,6 +536,7 @@ type rig struct {
 	kube *fakeCluster
 	auth *fakeAuth
 	rec  *fakeRecorder
+	ord  *fakeOrder
 	iss  *issuer
 	now  time.Time
 }
@@ -478,14 +544,14 @@ type rig struct {
 const testOrigin = "https://portal.example.com"
 
 func newRig(t *testing.T) *rig {
-	r := &rig{t: t, prov: newFake(), kube: newCluster(), auth: &fakeAuth{deny: map[Right]bool{}}, rec: &fakeRecorder{}, iss: newIssuer(t), now: time.Now()}
+	r := &rig{t: t, prov: newFake(), kube: newCluster(), auth: &fakeAuth{deny: map[Right]bool{}}, rec: &fakeRecorder{}, ord: newOrder(), iss: newIssuer(t), now: time.Now()}
 	prot, err := NewProtected([]string{"/admins", "/devs"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	r.svc = &Service{
 		Settings: Settings{Prefix: "/identity/v1/groups", Origin: testOrigin, ACR: "gold", EffectiveWithinSeconds: 3600},
-		Provider: r.prov, Tokens: r.iss.checker(), Auth: r.auth, Cluster: r.kube, Recorder: r.rec, Protected: prot,
+		Provider: r.prov, Tokens: r.iss.checker(), Auth: r.auth, Cluster: r.kube, Recorder: r.rec, Order: r.ord, Protected: prot,
 		Now: func() time.Time { return r.now },
 		Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
@@ -506,6 +572,13 @@ func (r *rig) exchange() string {
 type resp struct {
 	*httptest.ResponseRecorder
 }
+
+// serverWriter is a ResponseRecorder that takes a deadline for the answer, as the writer of net/http's server does.
+type serverWriter struct {
+	*httptest.ResponseRecorder
+}
+
+func (serverWriter) SetWriteDeadline(time.Time) error { return nil }
 
 func (r *rig) do(method, path, body, token, origin string) resp {
 	r.t.Helper()

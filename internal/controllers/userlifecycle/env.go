@@ -11,6 +11,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/validation"
 
+	"github.com/krateo-platformops/identity-lifecycle/internal/accountlist"
 	"github.com/krateo-platformops/identity-lifecycle/internal/controllers/common/option"
 )
 
@@ -98,6 +99,9 @@ func OptionsFromEnv() (*option.UserLifecycleOptions, error) {
 	if o.Authn, err = authnFromEnv(get); err != nil {
 		return nil, err
 	}
+	if o.AccountList, err = accountListFromEnv(get); err != nil {
+		return nil, err
+	}
 	o.MembershipOwnerLabel = get("MEMBERSHIP_OWNER_LABEL", "")
 	o.PlatformUsername.NamespaceAccountAnnotation = get("NAMESPACE_ACCOUNT_ANNOTATION", "")
 	for key, dst := range map[string]*bool{"USERNAME_BLOCK": &o.PlatformUsername.Block, "USERNAME_RETIRE": &o.PlatformUsername.Retire} {
@@ -124,6 +128,25 @@ func accountDeletionFromEnv(get func(key, def string) string) (option.AccountDel
 	}
 	d.DeclaredUsers = option.DeclaredUsersOptions{APIVersion: get("DECLARED_USERS_API_VERSION", ""), Resource: get("DECLARED_USERS_RESOURCE", "")}
 	return d, nil
+}
+
+// accountListFromEnv reads userLifecycle.accountList. Unset is off.
+func accountListFromEnv(get func(key, def string) string) (accountlist.Config, error) {
+	c := accountlist.Config{Endpoint: get("ACCOUNT_LIST_ENDPOINT", ""), Region: get("ACCOUNT_LIST_REGION", ""), Bucket: get("ACCOUNT_LIST_BUCKET", ""),
+		Prefix: get("ACCOUNT_LIST_PREFIX", ""), CAFile: get("ACCOUNT_LIST_CA_FILE", ""),
+		AccessKeyIDFile: get("ACCOUNT_LIST_ACCESS_KEY_ID_FILE", ""), SecretAccessKeyFile: get("ACCOUNT_LIST_SECRET_ACCESS_KEY_FILE", "")}
+	if !c.On() {
+		return accountlist.Config{}, nil
+	}
+	style := get("ACCOUNT_LIST_PATH_STYLE", "true")
+	var err error
+	if c.PathStyle, err = strconv.ParseBool(style); err != nil {
+		return c, fmt.Errorf("%sACCOUNT_LIST_PATH_STYLE %q is not true or false", EnvPrefix, style)
+	}
+	if err := c.Validate(); err != nil {
+		return c, fmt.Errorf("%sACCOUNT_LIST: %w", EnvPrefix, err)
+	}
+	return c, nil
 }
 
 // authnFromEnv reads which authn is asked about usernames where the access requests are off. Unset is none.

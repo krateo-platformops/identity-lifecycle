@@ -1,0 +1,1422 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "People",
+    "version": "0.0.0-unreleased",
+    "description": "The people of the identity provider: who they are, ending their access and bringing them back."
+  },
+  "servers": [
+    {
+      "url": "/"
+    }
+  ],
+  "security": [
+    {
+      "bearer": []
+    }
+  ],
+  "paths": {
+    "/identity/v1/people": {
+      "get": {
+        "operationId": "listPeople",
+        "summary": "List the people",
+        "parameters": [
+          {
+            "name": "search",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Only people who match this text."
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "deactivated"
+              ]
+            },
+            "description": "deactivated: only the people whose access was ended from here."
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            },
+            "description": "How many to answer with."
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "The value of next in the previous answer."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of people.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PeopleList"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request is not valid. The message starts with the code: bad_request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Sign in first. The message starts with the code: not_signed_in.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The message starts with the code: human_required, not_administrator.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Try again later.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Temporarily unavailable. The message starts with the code: provider_unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/identity/v1/people/{id}": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          },
+          "description": "The account's id at the identity provider."
+        }
+      ],
+      "get": {
+        "operationId": "getPerson",
+        "summary": "Read one person",
+        "responses": {
+          "200": {
+            "description": "The person.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Person"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Sign in first. The message starts with the code: not_signed_in.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The message starts with the code: human_required, not_administrator.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found. The message starts with the code: person_not_found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Try again later.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Temporarily unavailable. The message starts with the code: provider_unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/identity/v1/people/{id}/deactivate": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          },
+          "description": "The account's id at the identity provider."
+        }
+      ],
+      "post": {
+        "operationId": "deactivatePerson",
+        "summary": "End a person's access",
+        "description": "The account is disabled and what the person was granted is removed. A change needs a token made for this service, with a recent second factor, sent from the portal.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChangeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The person, who already was as asked: nothing was changed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Person"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "The change is written. The person, as read afterwards.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Person"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request is not valid. The message starts with the code: bad_request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Sign in first. The message starts with the code: not_signed_in.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The message starts with the code: origin_not_allowed, human_required, group_names_not_full, not_administrator, own_access, account_protected, subject_not_a_person, step_up_required. With step_up_required the message is the platform's step-up marker instead.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found. The message starts with the code: person_not_found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Nothing was changed. The message starts with the code: last_administrator, record_incomplete, changed_meanwhile, account_gone, several_objects, record_elsewhere, record_other_account, record_without_account.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Try again later.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Temporarily unavailable. The message starts with the code: provider_unavailable, protection_unknown, write_refused, or outcome_unknown when the change may or may not have been made.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/identity/v1/people/{id}/reactivate": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          },
+          "description": "The account's id at the identity provider."
+        }
+      ],
+      "post": {
+        "operationId": "reactivatePerson",
+        "summary": "Bring a person back",
+        "description": "The account is enabled again. What was removed stays removed. A change needs a token made for this service, with a recent second factor, sent from the portal.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChangeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The person, who already was as asked: nothing was changed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Person"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "The change is written. The person, as read afterwards.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Person"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request is not valid. The message starts with the code: bad_request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Sign in first. The message starts with the code: not_signed_in.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The message starts with the code: origin_not_allowed, human_required, group_names_not_full, not_administrator, own_access, account_protected, subject_not_a_person, step_up_required. With step_up_required the message is the platform's step-up marker instead.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found. The message starts with the code: person_not_found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Nothing was changed. The message starts with the code: nothing_to_bring_back, deletion_requested, deletion_recorded, changed_meanwhile, account_gone, several_objects, record_elsewhere, record_other_account, record_without_account.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Try again later.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Temporarily unavailable. The message starts with the code: provider_unavailable, protection_unknown, write_refused, or outcome_unknown when the change may or may not have been made.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/identity/v1/people/{id}/request-deletion": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          },
+          "description": "The account's id at the identity provider."
+        }
+      ],
+      "post": {
+        "operationId": "requestPersonDeletion",
+        "summary": "Request the deletion of an account",
+        "description": "The person's access ends now and the account is deleted later. Present only where the deletion of accounts is offered. A change needs a token made for this service, with a recent second factor, sent from the portal.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChangeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The person, who already was as asked: nothing was changed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Person"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "The change is written. The person, as read afterwards.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Person"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request is not valid. The message starts with the code: bad_request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Sign in first. The message starts with the code: not_signed_in.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The message starts with the code: origin_not_allowed, human_required, group_names_not_full, not_administrator, own_access, account_protected, subject_not_a_person, step_up_required. With step_up_required the message is the platform's step-up marker instead.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found. The message starts with the code: person_not_found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Nothing was changed. The message starts with the code: last_administrator, record_incomplete, deletion_recorded, account_linked, disabled_elsewhere, changed_meanwhile, account_gone, several_objects, record_elsewhere, record_other_account, record_without_account.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Try again later.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Temporarily unavailable. The message starts with the code: provider_unavailable, protection_unknown, write_refused, or outcome_unknown when the change may or may not have been made.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/identity/v1/people/{id}/withdraw-deletion": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          },
+          "description": "The account's id at the identity provider."
+        }
+      ],
+      "post": {
+        "operationId": "withdrawPersonDeletion",
+        "summary": "Withdraw a request for deletion",
+        "description": "The request is taken back. The person's access stays ended. A change needs a token made for this service, with a recent second factor, sent from the portal.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChangeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The person, who already was as asked: nothing was changed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Person"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "The change is written. The person, as read afterwards.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Person"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request is not valid. The message starts with the code: bad_request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Sign in first. The message starts with the code: not_signed_in.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The message starts with the code: origin_not_allowed, human_required, group_names_not_full, not_administrator, own_access, account_protected, subject_not_a_person, step_up_required. With step_up_required the message is the platform's step-up marker instead.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found. The message starts with the code: person_not_found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Nothing was changed. The message starts with the code: deletion_recorded, changed_meanwhile, account_gone, several_objects, record_elsewhere, record_other_account, record_without_account.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Try again later.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Temporarily unavailable. The message starts with the code: provider_unavailable, protection_unknown, write_refused, or outcome_unknown when the change may or may not have been made.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/identity/v1/people/openapi.json": {
+      "get": {
+        "operationId": "getOpenAPIDocument",
+        "summary": "This document",
+        "responses": {
+          "200": {
+            "description": "This document.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Sign in first. The message starts with the code: not_signed_in.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The message starts with the code: human_required, not_administrator.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Try again later.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Temporarily unavailable. The message starts with the code: provider_unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearer": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "JWT"
+      }
+    },
+    "schemas": {
+      "PeopleList": {
+        "type": "object",
+        "description": "A page of people.",
+        "required": [
+          "items",
+          "complete",
+          "missing",
+          "can"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PersonRow"
+            },
+            "description": "The people of this page."
+          },
+          "next": {
+            "type": "string",
+            "description": "Give it as after to read the next page; left out on the last one."
+          },
+          "complete": {
+            "type": "boolean",
+            "description": "false: something could not be read, and missing says what."
+          },
+          "missing": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Missing"
+            },
+            "description": "What could not be read."
+          },
+          "can": {
+            "$ref": "#/components/schemas/Can",
+            "description": "What the caller may do here."
+          },
+          "blocked": {
+            "$ref": "#/components/schemas/Blocked",
+            "description": "Why the caller can change nothing; left out when that is not so."
+          },
+          "accessEndsWithinSeconds": {
+            "type": "integer",
+            "description": "How long access can still last once the account is disabled; left out when that is not known."
+          }
+        }
+      },
+      "PersonRow": {
+        "type": "object",
+        "description": "A person in the list.",
+        "required": [
+          "id",
+          "username",
+          "platformUsername",
+          "displayName",
+          "state",
+          "stateText",
+          "kind"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The account's id at the identity provider."
+          },
+          "username": {
+            "type": "string",
+            "description": "The username at the identity provider."
+          },
+          "platformUsername": {
+            "type": "string",
+            "description": "The platform username that goes with this username. It does not say that the name is this person's."
+          },
+          "displayName": {
+            "type": "string",
+            "description": "The name to show."
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "active",
+              "blocked_elsewhere",
+              "ending",
+              "ended",
+              "ended_time_unknown",
+              "returning",
+              "returned",
+              "needs_a_person",
+              "several_objects",
+              "unknown"
+            ],
+            "description": "Where the person's access stands."
+          },
+          "stateText": {
+            "type": "string",
+            "description": "A sentence for state."
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "person",
+              "protected",
+              "service_account"
+            ],
+            "description": "What kind of account this is."
+          },
+          "endsAtLatest": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When access has ended for certain."
+          },
+          "needsPerson": {
+            "type": "boolean",
+            "description": "true: somebody has to do something."
+          },
+          "code": {
+            "type": "string",
+            "description": "Why, as a code; left out when nothing is under way."
+          },
+          "accountDeletion": {
+            "$ref": "#/components/schemas/Deletion",
+            "description": "Where the deletion of the account stands; left out when nothing is requested and nothing is scheduled."
+          }
+        }
+      },
+      "Can": {
+        "type": "object",
+        "description": "What the caller may do.",
+        "required": [
+          "deactivate",
+          "reactivate"
+        ],
+        "properties": {
+          "deactivate": {
+            "type": "boolean",
+            "description": "The caller may end access."
+          },
+          "reactivate": {
+            "type": "boolean",
+            "description": "The caller may bring people back."
+          },
+          "requestDeletion": {
+            "type": "boolean",
+            "description": "The caller may request the deletion of an account; left out where that is not offered."
+          },
+          "withdrawDeletion": {
+            "type": "boolean",
+            "description": "The caller may withdraw a request for deletion; left out where that is not offered."
+          }
+        }
+      },
+      "Missing": {
+        "type": "object",
+        "description": "Something that could not be read.",
+        "required": [
+          "what",
+          "code",
+          "message"
+        ],
+        "properties": {
+          "what": {
+            "type": "string",
+            "enum": [
+              "records",
+              "accounts"
+            ],
+            "description": "What is missing from the answer."
+          },
+          "code": {
+            "type": "string",
+            "description": "Why, as a code."
+          },
+          "message": {
+            "type": "string",
+            "description": "A sentence for code."
+          }
+        }
+      },
+      "Blocked": {
+        "type": "object",
+        "description": "Why nothing can be changed.",
+        "required": [
+          "code",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "Why, as a code."
+          },
+          "message": {
+            "type": "string",
+            "description": "A sentence for code."
+          }
+        }
+      },
+      "Person": {
+        "type": "object",
+        "description": "One person.",
+        "required": [
+          "id",
+          "username",
+          "platformUsername",
+          "displayName",
+          "kind",
+          "account",
+          "state",
+          "stateText",
+          "actions"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The account's id at the identity provider."
+          },
+          "username": {
+            "type": "string",
+            "description": "The username at the identity provider."
+          },
+          "platformUsername": {
+            "type": "string",
+            "description": "The platform username that goes with this username. It does not say that the name is this person's."
+          },
+          "displayName": {
+            "type": "string",
+            "description": "The name to show."
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "person",
+              "protected",
+              "service_account"
+            ],
+            "description": "What kind of account this is."
+          },
+          "account": {
+            "type": "string",
+            "enum": [
+              "unknown",
+              "enabled",
+              "disabled",
+              "gone"
+            ],
+            "description": "The account at the identity provider."
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "active",
+              "blocked_elsewhere",
+              "ending",
+              "ended",
+              "ended_time_unknown",
+              "returning",
+              "returned",
+              "needs_a_person",
+              "several_objects",
+              "unknown"
+            ],
+            "description": "Where the person's access stands."
+          },
+          "stateText": {
+            "type": "string",
+            "description": "A sentence for state."
+          },
+          "lastReadAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When everything about the person was last read."
+          },
+          "change": {
+            "$ref": "#/components/schemas/Change",
+            "description": "What is still happening, or has to be done."
+          },
+          "accountDeletion": {
+            "$ref": "#/components/schemas/Deletion",
+            "description": "Where the deletion of the account stands; left out when nothing is requested and nothing is scheduled."
+          },
+          "lifecycle": {
+            "$ref": "#/components/schemas/Lifecycle",
+            "description": "The record of this person; give its uid and generation with a change."
+          },
+          "requestedBy": {
+            "type": "string",
+            "description": "Who asked last."
+          },
+          "actions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Action"
+            },
+            "description": "What is offered for this person."
+          },
+          "pollAfterSeconds": {
+            "type": "integer",
+            "description": "When it is worth reading this person again; left out when nothing is under way."
+          },
+          "signIn": {
+            "type": "string",
+            "enum": [
+              "possible",
+              "none",
+              "unknown"
+            ],
+            "description": "Whether the account has anything to sign in with. In the reading of one person only."
+          },
+          "platformUsernameHolder": {
+            "type": "string",
+            "enum": [
+              "person",
+              "another",
+              "nobody",
+              "unknown"
+            ],
+            "description": "Whose platformUsername is, as the sign-in service said. In the reading of one person only."
+          },
+          "accessEndsWithinSeconds": {
+            "type": "integer",
+            "description": "How long access can still last once the account is disabled; left out when that is not known."
+          }
+        }
+      },
+      "Lifecycle": {
+        "type": "object",
+        "description": "The record of a person.",
+        "required": [
+          "name",
+          "uid",
+          "generation"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "The name of the record."
+          },
+          "uid": {
+            "type": "string",
+            "description": "The uid of the record."
+          },
+          "generation": {
+            "type": "integer",
+            "description": "The generation of the record that was read."
+          }
+        }
+      },
+      "Action": {
+        "type": "object",
+        "description": "An action on a person.",
+        "required": [
+          "name",
+          "allowed"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "enum": [
+              "deactivate",
+              "reactivate",
+              "request-deletion",
+              "withdraw-deletion"
+            ],
+            "description": "The action."
+          },
+          "allowed": {
+            "type": "boolean",
+            "description": "false: reason says why not."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why the action is refused, as a code."
+          },
+          "message": {
+            "type": "string",
+            "description": "A sentence to show with the action."
+          },
+          "messageCode": {
+            "type": "string",
+            "enum": [
+              "removed_stays_removed",
+              "ends_access_and_deletes",
+              "access_stays_ended"
+            ],
+            "description": "A fixed key for the message of an allowed action."
+          },
+          "delaySeconds": {
+            "type": "integer",
+            "description": "The shortest time between the request and the deletion, when it is known."
+          },
+          "retiresUsername": {
+            "type": "boolean",
+            "description": "true: nobody can use the person's platform username afterwards."
+          }
+        }
+      },
+      "Change": {
+        "type": "object",
+        "description": "What is still happening.",
+        "required": [
+          "action",
+          "running",
+          "needsPerson",
+          "code",
+          "text"
+        ],
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "deactivate",
+              "reactivate"
+            ],
+            "description": "The change."
+          },
+          "running": {
+            "type": "boolean",
+            "description": "It is going on."
+          },
+          "needsPerson": {
+            "type": "boolean",
+            "description": "Somebody has to do something."
+          },
+          "askedAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When it was asked for."
+          },
+          "rightsGoneEarliest": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the rights are gone, at the earliest; only while that is ahead."
+          },
+          "rightsGoneAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the rights were gone."
+          },
+          "endsAtLatest": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When access has ended for certain."
+          },
+          "code": {
+            "type": "string",
+            "description": "Why, as a code. Show text for one you do not know."
+          },
+          "text": {
+            "type": "string",
+            "description": "A sentence for code."
+          },
+          "left": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Left"
+            },
+            "description": "Grants that are still there."
+          },
+          "leftTotal": {
+            "type": "integer",
+            "description": "How many grants are still there."
+          }
+        }
+      },
+      "Left": {
+        "type": "object",
+        "description": "A grant that is still there.",
+        "required": [
+          "apiVersion",
+          "kind",
+          "name",
+          "reason"
+        ],
+        "properties": {
+          "apiVersion": {
+            "type": "string",
+            "description": "The apiVersion of the grant."
+          },
+          "kind": {
+            "type": "string",
+            "description": "The kind of the grant."
+          },
+          "namespace": {
+            "type": "string",
+            "description": "The namespace of the grant; left out where it has none."
+          },
+          "name": {
+            "type": "string",
+            "description": "The name of the grant."
+          },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "Shared",
+              "NotDeleted"
+            ],
+            "description": "Why the grant is still there. Shared: it also names others, and an administrator takes the person out. NotDeleted: its deletion isn't done yet."
+          }
+        }
+      },
+      "Deletion": {
+        "type": "object",
+        "description": "Where the deletion of an account stands.",
+        "required": [
+          "requested",
+          "state",
+          "text"
+        ],
+        "properties": {
+          "requested": {
+            "type": "boolean",
+            "description": "true: somebody asked for it. false: a general period."
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "requested",
+              "waiting",
+              "held",
+              "deleting",
+              "deleted"
+            ],
+            "description": "Where it stands."
+          },
+          "text": {
+            "type": "string",
+            "description": "A sentence for state and code."
+          },
+          "dueAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "The date of the deletion; left out when it is not known."
+          },
+          "code": {
+            "type": "string",
+            "description": "Why it is held, or what came after it, as a code. Show text for one you do not know."
+          }
+        }
+      },
+      "ChangeRequest": {
+        "type": "object",
+        "description": "What was seen when the change was asked for.",
+        "required": [
+          "username"
+        ],
+        "properties": {
+          "username": {
+            "type": "string",
+            "description": "The username that was shown."
+          },
+          "uid": {
+            "type": "string",
+            "description": "The uid of the record that was shown; left out when there was none."
+          },
+          "generation": {
+            "type": "integer",
+            "description": "The generation of the record that was shown; left out when there was none."
+          }
+        }
+      },
+      "Status": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "Status"
+            ]
+          },
+          "apiVersion": {
+            "type": "string",
+            "enum": [
+              "v1"
+            ]
+          },
+          "metadata": {
+            "type": "object"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "Failure"
+            ]
+          },
+          "code": {
+            "type": "integer",
+            "enum": [
+              400,
+              401,
+              403,
+              404,
+              409,
+              429,
+              503
+            ]
+          },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "BadRequest",
+              "Unauthorized",
+              "Forbidden",
+              "NotFound",
+              "Conflict",
+              "TooManyRequests",
+              "ServiceUnavailable"
+            ]
+          },
+          "message": {
+            "type": "string",
+            "description": "The code, a colon and a sentence."
+          },
+          "details": {
+            "$ref": "#/components/schemas/StatusDetails"
+          }
+        },
+        "required": [
+          "apiVersion",
+          "code",
+          "details",
+          "kind",
+          "message",
+          "metadata",
+          "reason",
+          "status"
+        ]
+      },
+      "StatusDetails": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "people"
+            ]
+          },
+          "causes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Cause"
+            }
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "Cause": {
+        "type": "object",
+        "properties": {
+          "reason": {
+            "type": "string"
+          },
+          "field": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "message",
+          "reason"
+        ]
+      }
+    }
+  }
+}
