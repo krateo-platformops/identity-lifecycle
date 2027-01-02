@@ -60,12 +60,12 @@ func (e *external) reportShared() bool {
 
 // windowOn is endOn for the options before an external exists.
 func windowOn(ul *option.UserLifecycleOptions) bool {
-	return ul != nil && (ul.AccessMark.Enabled || ul.Search == option.SearchEverywhere || ul.SharedBindings == option.SharedReport)
+	return ul != nil && (ul.PlatformUsername.Block || ul.AccessMark.Enabled || ul.Search == option.SearchEverywhere || ul.SharedBindings == option.SharedReport)
 }
 
 // endOn: some part of the end of access is switched on, so GrantsRemoved is computed.
 func (e *external) endOn() bool {
-	return e.markOn() || e.searchEverywhere() || e.reportShared()
+	return e.markOn() || e.searchEverywhere() || e.reportShared() || e.blockOn()
 }
 
 // signInWindow is how long after the account was disabled the person's names are asked again (an answer counts for windowAnswerKept at
@@ -478,7 +478,7 @@ func (e *external) nobodyHolds(ctx context.Context, cr *userlifecyclev1alpha1.Us
 		if err != nil {
 			return false, errortext.With(err, "authn did not say who holds a username that a namespace carries")
 		}
-		who = holderOf(v)
+		who = heldFor(cr, name, v)
 	}
 	return who == holderNobody, nil
 }
@@ -745,6 +745,8 @@ type endState struct {
 	ownerUnknown   bool           // authn did not say who holds a name that a namespace carries
 	deletable      []grantRef     // still there, and the controller deletes them
 	shared         []grantRef     // still there, and the controller leaves them
+	owned          []string       // memberships that what they belong to takes away
+	notBlocked     string         // why the person's usernames are not all blocked at authn ("": they are, or the step is off)
 	undecided      []string       // memberships found by account id that are not told apart yet
 	pending        bool           // the second look is not due yet
 	prevLimited    bool           // the verdict of the pass before was Limited: it does not swing back to Working because a second look is due
@@ -799,6 +801,11 @@ func decide(s endState) verdict {
 			len(s.deletable), refsText(s.deletable), s.look))
 	case s.groups != nil && s.groups.holds && s.groups.reason == userlifecyclev1alpha1.ReasonWorking:
 		return no(userlifecyclev1alpha1.ReasonWorking, s.groups.message)
+	case len(s.owned) > 0:
+		return no(userlifecyclev1alpha1.ReasonMembershipOwned, fmt.Sprintf(
+			"%d GroupMembership(s) of the person belong to something else, which takes them away: they are not deleted, and waited for: %s", len(s.owned), refsTextNames(s.owned)))
+	case s.notBlocked != "":
+		return no(userlifecyclev1alpha1.ReasonUsernameNotBlocked, s.notBlocked)
 	case s.window:
 		return no(userlifecyclev1alpha1.ReasonWorking, "a sign-in that was already in progress may still finish: the person's names are asked again until the window ends")
 	case s.pending && !(s.prevLimited && (!s.markOn || !s.everyWhere)):
@@ -1004,7 +1011,11 @@ func (e *external) observeEnd(ctx context.Context, cr *userlifecyclev1alpha1.Use
 		pending = now.Sub(last) < e.secondLook()
 	}
 
-	v := decide(endState{names: names, username: cr.Spec.Username, hasIdP: cr.Spec.IdentityProvider != nil, enabled: !disabled, signedOut: cr.Status.SessionsLoggedOutAt != nil, sessionsUnread: sessionsUnread, markOn: e.markOn(), everyWhere: e.searchEverywhere(),
+	notBlocked := ""
+	if e.blockDue(cr) {
+		notBlocked = notBlockedText(cr)
+	}
+	v := decide(endState{owned: found.owned, notBlocked: notBlocked, names: names, username: cr.Spec.Username, hasIdP: cr.Spec.IdentityProvider != nil, enabled: !disabled, signedOut: cr.Status.SessionsLoggedOutAt != nil, sessionsUnread: sessionsUnread, markOn: e.markOn(), everyWhere: e.searchEverywhere(),
 		unmarked: unmarked, unproven: unproven, markByHand: markByHand, ownerUnknown: ownerUnknown, undecided: found.undecided, deletable: deletable, shared: shared, pending: pending, prevLimited: prev.Status == metav1.ConditionFalse && prev.Reason == userlifecyclev1alpha1.ReasonLimited, came: came, window: e.inWindow(cr), groups: e.groups, look: e.secondLook()})
 	// The read from the API server is made when the condition becomes True (or the generation changed); afterwards the search in the cache
 	// is enough, and it sets the condition back to False when something appears.

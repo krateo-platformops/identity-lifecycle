@@ -22,9 +22,11 @@ const (
 	// MetricOldestAge: seconds since the oldest held-back deletion was due. Attributes: kind, class.
 	MetricOldestAge = "krateo.identity.deletion.held.oldest_age_seconds"
 
-	// KindAccessRequest and KindAccount are the values of the attribute kind.
+	// KindAccessRequest, KindAccount and KindAccountInvitation are the values of the attribute kind.
 	KindAccessRequest = "access_request"
 	KindAccount       = "account"
+	// KindAccountInvitation is an AccountInvitation past its period.
+	KindAccountInvitation = "account_invitation"
 
 	// ReasonOther collects a reason that is not in the fixed list of the kind.
 	ReasonOther = "Other"
@@ -48,6 +50,9 @@ var Classes = map[string]string{
 	"AccessNotEnded":                    ClassFault,
 	"ProvisioningInProgress":            ClassFault,
 	"CRMCleanupPending":                 ClassFault,
+	"SignInNotKnown":                    ClassFault,
+	"AccountUnreadable":                 ClassFault,
+	"AccessRequestEnding":               ClassFault,
 	ReasonOther:                         ClassFault,
 	"DeclaredUser":                      ClassExpected,
 	"AccountEnabled":                    ClassExpected,
@@ -56,6 +61,14 @@ var Classes = map[string]string{
 	"AccessRequestWouldCreateAccount":   ClassExpected,
 	"LinkedToIdentityProvider":          ClassExpected,
 	"NoIdentityProvider":                ClassExpected,
+	"LinkStillValid":                    ClassExpected,
+	"AccountLeftDisabled":               ClassExpected,
+	"UsernamesUnclear":                  ClassFault,
+	"UsernameNotRetired":                ClassFault,
+	"AccountExistsAgain":                ClassFault,
+	"ObjectsLeft":                       ClassFault,
+	"WaitingForOwner":                   ClassExpected,
+	"DeclaredElsewhere":                 ClassExpected,
 }
 
 // ClassOf is the class of a reason; an unknown one is a fault.

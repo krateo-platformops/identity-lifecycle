@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/krateo-platformops/plumbing/usernames"
@@ -35,7 +36,7 @@ type Guard struct {
 
 // A Request is a change somebody asks for, with what they saw when they asked.
 type Request struct {
-	Action string // record.ActionDeactivate or record.ActionReactivate
+	Action string // one of the actions of package record
 	// Caller is the username of the token, exactly as it has it.
 	Caller string
 	// ID is the account at the provider, Username its name there.
@@ -72,7 +73,7 @@ type Outcome struct {
 // fails, nothing is written and its error is returned. Every other error is a *Refusal.
 func (g *Guard) Change(ctx context.Context, req Request, intent func(context.Context, Subject) error) (Outcome, error) {
 	var out Outcome
-	if req.Action != record.ActionDeactivate && req.Action != record.ActionReactivate {
+	if !slices.Contains(append([]string{record.ActionDeactivate, record.ActionReactivate}, deletionActions...), req.Action) {
 		return out, fmt.Errorf("unknown action %q", req.Action)
 	}
 	err := g.Turn.Do(ctx, func(t Held) error { return g.change(ctx, t, req, intent, &out) })
@@ -119,6 +120,9 @@ func (g *Guard) caller(ctx context.Context, name, issuer string, admins []provid
 	return confirmed[0], nil
 }
 
+// deletionActions are the actions on the deletion of an account.
+var deletionActions = []string{record.ActionRequestDeletion, record.ActionWithdrawDeletion}
+
 // Rule says why this action is not offered for a person, from the records alone: "" when it is, done when
 // the person already is as asked. The page and the change use the same rule.
 func Rule(action string, m record.Match) (refusal string, done bool) {
@@ -126,6 +130,28 @@ func Rule(action string, m record.Match) (refusal string, done bool) {
 		return m.Refusal, false
 	}
 	r, has := m.Own()
+	switch action {
+	case record.ActionRequestDeletion:
+		switch {
+		case !has:
+			return "", false
+		case !r.HasProvider:
+			return CodeRecordIncomplete, false
+		case r.DeletionRequested && r.State == userlifecyclev1alpha1.StateDeactivated:
+			return "", true
+		case r.DeletionRecorded():
+			return CodeDeletionRecorded, false
+		}
+		return "", false
+	case record.ActionWithdrawDeletion:
+		switch {
+		case !has || !r.DeletionRequested:
+			return "", true
+		case r.DeletionRecorded():
+			return CodeDeletionRecorded, false
+		}
+		return "", false
+	}
 	want := userlifecyclev1alpha1.StateDeactivated
 	if action == record.ActionReactivate {
 		want = userlifecyclev1alpha1.StateActive
@@ -139,11 +165,38 @@ func Rule(action string, m record.Match) (refusal string, done bool) {
 		return CodeRecordIncomplete, false
 	case r.State == want:
 		return "", true
+	// What is recorded is carried out, whoever or whatever started it. Nobody comes back with a request open either: it would be
+	// carried out the next time their access ends.
+	case action == record.ActionReactivate && r.DeletionRecorded():
+		return CodeDeletionRecorded, false
+	case action == record.ActionReactivate && r.DeletionRequested:
+		return CodeDeletionRequested, false
 	}
 	// A change that is under way keeps nobody from being ended or brought back. Ending access is the safe direction and waits
 	// for nothing; a removal that is running when somebody is brought back finishes, and what it removes stays removed. A
 	// record that is being removed is not written: that is m.Refusal above.
 	return "", false
+}
+
+// endsAccess: the action takes somebody's access away, so an administrator must remain.
+func endsAccess(action string) bool {
+	return action == record.ActionDeactivate || action == record.ActionRequestDeletion
+}
+
+// deletable says why the controller would never delete this account, "" when nothing is known against it. What can change by
+// itself is not asked here: the person's record shows it (record.DeletionOf).
+func deletable(ctx context.Context, p provider.Provider, a provider.Account, m record.Match) *Refusal {
+	if r, _ := m.Own(); !a.Enabled && r.Status.AccountDisabledAt == nil {
+		return refuse(CodeDisabledElsewhere)
+	}
+	linked, err := p.Linked(ctx, a)
+	switch {
+	case err != nil:
+		return unread(unknownLinks, err)
+	case linked:
+		return refuse(CodeAccountLinked)
+	}
+	return nil
 }
 
 func (g *Guard) change(ctx context.Context, held Held, req Request, intent func(context.Context, Subject) error, out *Outcome) error {
@@ -220,7 +273,12 @@ func (g *Guard) change(ctx context.Context, held Held, req Request, intent func(
 	if done {
 		return nil
 	}
-	if req.Action == record.ActionDeactivate {
+	if req.Action == record.ActionRequestDeletion {
+		if r := deletable(ctx, g.Provider, target, m); r != nil {
+			return r
+		}
+	}
+	if endsAccess(req.Action) {
 		enough, err := enoughRemain(ctx, g.Provider, g.Config, protected, records, admins, target.ID)
 		if err != nil {
 			return unread(unknownCount, err)
@@ -243,6 +301,14 @@ func (g *Guard) change(ctx context.Context, held Held, req Request, intent func(
 	defer cancel()
 	var written record.Record
 	switch {
+	case req.Action == record.ActionRequestDeletion:
+		there := &r
+		if !has {
+			there = nil
+		}
+		written, err = g.Records.RequestDeletion(wctx, target.Username, there, req.Caller)
+	case req.Action == record.ActionWithdrawDeletion:
+		written, err = g.Records.WithdrawDeletion(wctx, r, req.Caller)
 	case !has:
 		written, err = g.Records.Create(wctx, target.Username, req.Caller)
 	case req.Action == record.ActionDeactivate:
@@ -255,10 +321,14 @@ func (g *Guard) change(ctx context.Context, held Held, req Request, intent func(
 		out.Written = true
 		out.Subject.RecordUID, out.Subject.Generation = written.UID, written.Generation
 		return nil
+	case errors.Is(err, record.ErrDeletionRequested): // before the two below, which it wraps
+		return refuseFor(CodeDeletionRequested, err)
 	case errors.Is(err, record.ErrChanged):
 		return refuse("changed_meanwhile")
 	case errors.Is(err, record.ErrSeveral):
 		return refuse("several_objects")
+	case errors.Is(err, record.ErrRefused):
+		return refuseFor(CodeWriteRefused, err)
 	}
 	return refuseFor(CodeOutcomeUnknown, err)
 }

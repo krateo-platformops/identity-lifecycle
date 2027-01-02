@@ -160,7 +160,8 @@ func Setup(mgr ctrl.Manager, o option.SetupOptions) error {
 	if err := SetupResends(mgr, NewResendReconciler(subs), name+"-resends"); err != nil {
 		return err
 	}
-	// The retention of decided requests, when set (off by default).
+	// The retention of decided requests, when set (off by default), and the end of a request with its account.
+	c.withAccounts = o.UserLifecycle != nil && o.UserLifecycle.AccountDeletion.On()
 	ret, err := newRetention(c, o.Controller.PollInterval, ackedSink{Em: o.Audit, Acks: o.AuditAcks, Flush: o.AuditFlush},
 		o.MeterProvider, log.WithValues("controller", name+"-retention"))
 	if err != nil {
@@ -306,9 +307,12 @@ type connector struct {
 	// newMembers reads the members of the join group (adoption).
 	newMembers func(idp.KeycloakOpts) idp.GroupMemberReader
 	crm        crm.Provider
-	// ret is the retention sweep; its cleanup of the CRM copy is also the one a deletion by hand runs. Nil when retention is off.
-	ret   *retention
-	names NameChecker
+	// ret is the retention sweep; its cleanup of the CRM copy is also the one a deletion by hand runs. Nil when retention is off and no
+	// account is deleted.
+	ret *retention
+	// withAccounts: accounts are deleted (userLifecycle.accountDeletion), and a request can end with its account.
+	withAccounts bool
+	names        NameChecker
 	// unknownSignedIn makes the log line about an authn that does not say signedIn appear once, not on every poll.
 	unknownSignedIn sync.Once
 }
@@ -354,6 +358,7 @@ func (c *connector) Connect(ctx context.Context, mg resource.Managed) (reconcile
 		idpAddress:      c.opts.KeycloakBaseURL,
 		crm:             c.crm,
 		ret:             c.ret,
+		accountEnds:     c.accountEnds,
 		names:           c.names,
 		unknownSignedIn: &c.unknownSignedIn,
 		log:             c.log.WithValues("name", cr.Name, "namespace", cr.Namespace),
@@ -433,7 +438,9 @@ type external struct {
 	idpAddress string
 	crm        crm.Provider
 	ret        *retention
-	names      NameChecker
+	// accountEnds is the connector's (nil: no account is deleted).
+	accountEnds func(context.Context, *accessrequestv1alpha1.AccessRequest) (time.Time, bool, error)
+	names       NameChecker
 	// unknownSignedIn is the connector's, shared by every pass.
 	unknownSignedIn *sync.Once
 	log             logging.Logger
@@ -462,7 +469,7 @@ type external struct {
 
 // steps are the provisioning steps with this controller's clients.
 func (e *external) steps() *provisioning.Steps {
-	return &provisioning.Steps{Gateway: e.gw, Address: e.idpAddress, Names: e.names, Kube: e.kube, Reader: e.reader, Audit: e.audit, Excluded: e.excluded}
+	return &provisioning.Steps{Gateway: e.gw, Address: e.idpAddress, Realm: e.opts.KeycloakRealm, Names: e.names, Kube: e.kube, Reader: e.reader, Audit: e.audit, Excluded: e.excluded}
 }
 
 // provisioningRequest is the person the request asks an account for, on behalf of the

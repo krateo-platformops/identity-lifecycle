@@ -347,18 +347,50 @@
         "sharedBindings": {"type": "string", "enum": ["delete", "report"]},
         "sessionLifetimeSeconds": {"type": "integer", "minimum": 0, "maximum": 31536000},
         "sessionEndMarginSeconds": {"type": "integer", "minimum": 0, "maximum": 86400},
+        "membershipOwnerLabel": {"type": "string", "description": "A GroupMembership with this label is not deleted at the end of access: it is waited for. Empty: off.", "maxLength": 317, "pattern": "^([A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?(/[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?)?)?$"},
+        "platformUsername": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "The person's usernames at authn: blocked when access ends, retired after the account was deleted. Off by default.",
+          "properties": {
+            "block": {"type": "boolean"},
+            "retire": {"type": "boolean"},
+            "namespaceAccountAnnotation": {"type": "string", "maxLength": 317, "pattern": "^([A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?(/[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?)?)?$"},
+            "crdVerified": {"type": "boolean"}
+          }
+        },
         "accountDeletion": {
           "type": "object",
           "additionalProperties": false,
           "description": "Deleting the disabled account of a person whose access has ended. Off by default.",
           "properties": {
             "afterAccessEnded": {"type": "string", "maxLength": 32, "pattern": "^$|^([0-9]+(\\.[0-9]+)?(ns|us|ms|s|m|h))+$"},
+            "afterRequested": {"type": "string", "maxLength": 32, "pattern": "^$|^([0-9]+(\\.[0-9]+)?(ns|us|ms|s|m|h))+$"},
             "declaredUsers": {
               "type": "object",
               "additionalProperties": false,
               "properties": {
                 "apiVersion": {"type": "string", "maxLength": 253, "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?/[a-z0-9]+$"},
                 "resource": {"type": "string", "maxLength": 63, "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"}
+              }
+            },
+            "requestPolicy": {
+              "type": "object",
+              "additionalProperties": false,
+              "description": "Who may change spec.accountDeletionRequested: the people service's ServiceAccount and the names here. Off by default.",
+              "properties": {
+                "enabled": {"type": "boolean"},
+                "users": {
+                  "type": "array",
+                  "maxItems": 50,
+                  "items": {"type": "string", "minLength": 1, "maxLength": 253, "pattern": "^[A-Za-z0-9:@._-]+$"}
+                },
+                "groups": {
+                  "type": "array",
+                  "maxItems": 50,
+                  "description": "Group names as the API server sees them, also full paths such as /platform/admins. A name may hold spaces and any printable character except a double quote, a backslash and control characters.",
+                  "items": {"type": "string", "minLength": 1, "maxLength": 253, "pattern": "^[^\\x00-\\x1f\\x7f\"\\\\]+$"}
+                }
               }
             }
           }
@@ -876,6 +908,14 @@
             }
           }
         },
+        "accountDeletion": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Requesting the deletion of a person's account, and withdrawing the request. Off by default.",
+          "properties": {
+            "enabled": {"type": "boolean"}
+          }
+        },
         "limits": {
           "type": "object",
           "additionalProperties": false,
@@ -1207,6 +1247,18 @@
             "type": "string",
             "maxLength": 255,
             "pattern": "[^/]"
+          }
+        },
+        "retention": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "The period after which invitations are deleted: hours, minutes and seconds, at least 24h; empty is off.",
+          "properties": {
+            "after": {
+              "type": "string",
+              "maxLength": 32,
+              "pattern": "^([0-9]+(h|m|s))*$"
+            }
           }
         }
       }

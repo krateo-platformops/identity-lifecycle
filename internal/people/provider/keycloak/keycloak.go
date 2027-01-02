@@ -463,6 +463,37 @@ func (c *Client) Members(ctx context.Context, id string, max int) ([]provider.Ac
 	return out, nil
 }
 
+// links are the outside providers the account is linked to, whether they are enabled or not.
+func (c *Client) links(ctx context.Context, seg string) ([]string, error) {
+	var links []struct {
+		Provider string `json:"identityProvider"`
+	}
+	if err := c.get(ctx, "links", "/users/"+seg+"/federated-identity", nil, &links); err != nil {
+		return nil, notFound(err)
+	}
+	if links == nil {
+		return nil, errors.New("keycloak: links: no list in the answer")
+	}
+	out := make([]string, 0, len(links))
+	for _, l := range links {
+		out = append(out, l.Provider)
+	}
+	return out, nil
+}
+
+// Linked implements provider.Provider. A link counts also when its provider is switched off.
+func (c *Client) Linked(ctx context.Context, a provider.Account) (bool, error) {
+	if a.FederationLink != "" {
+		return true, nil
+	}
+	seg, ok := segment(a.ID)
+	if !ok {
+		return false, provider.ErrNotFound
+	}
+	links, err := c.links(ctx, seg)
+	return len(links) > 0, err
+}
+
 // SignIn reads what the account has to sign in with: the types of its credentials, its links to outside providers and
 // whether those sign people in, and, for an account of a user store, what the store holds.
 func (c *Client) SignIn(ctx context.Context, a provider.Account) (provider.SignIn, error) {
@@ -477,13 +508,11 @@ func (c *Client) SignIn(ctx context.Context, a provider.Account) (provider.SignI
 	if err := c.get(ctx, "credentials", "/users/"+seg+"/credentials", nil, &creds); err != nil {
 		return none, notFound(err)
 	}
-	var links []struct {
-		Provider string `json:"identityProvider"`
+	links, err := c.links(ctx, seg)
+	if err != nil {
+		return none, err
 	}
-	if err := c.get(ctx, "links", "/users/"+seg+"/federated-identity", nil, &links); err != nil {
-		return none, notFound(err)
-	}
-	if creds == nil || links == nil {
+	if creds == nil {
 		return none, errors.New("keycloak: sign-in: no list in the answer")
 	}
 	var s provider.SignIn
@@ -492,7 +521,7 @@ func (c *Client) SignIn(ctx context.Context, a provider.Account) (provider.SignI
 		s.Passkey = s.Passkey || cr.Type == "webauthn-passwordless"
 	}
 	for _, l := range links {
-		alias, ok := segment(l.Provider)
+		alias, ok := segment(l)
 		if !ok {
 			return none, errors.New("keycloak: links: a link without a provider")
 		}

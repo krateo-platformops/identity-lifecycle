@@ -3,10 +3,17 @@ package provisioning
 import (
 	"context"
 	"errors"
+	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/krateo-platformops/audit"
+	"github.com/krateo-platformops/audit/audittest"
+
+	at "github.com/krateo-platformops/identity-lifecycle/internal/auditing/auditingtest"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/authn"
+	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
 )
 
 func TestMayReplace(t *testing.T) {
@@ -70,5 +77,62 @@ func TestHeldByAnother(t *testing.T) {
 		if got := HeldByAnother(authn.Verdict{Reason: authn.ReasonNameClaimed, ClaimedBy: c.claimedBy}); got != c.want {
 			t.Errorf("%s: %v", name, got)
 		}
+	}
+}
+
+// closing answers the writes that close and delete an account.
+type closing struct {
+	status int
+	err    error
+}
+
+func (c closing) Disable(context.Context, string) (idp.Write, error) {
+	return idp.Write{Method: http.MethodPut, Status: c.status}, c.err
+}
+
+func (c closing) Logout(context.Context, string) (idp.Write, error) {
+	return idp.Write{Method: http.MethodPost, Status: c.status}, c.err
+}
+
+func (c closing) DeleteUser(context.Context, string) (idp.Write, error) {
+	return idp.Write{Method: http.MethodDelete, Status: c.status}, c.err
+}
+
+// The records of closing and deleting an account name it by its id and the realm the id belongs to, also when the provider refuses.
+func TestTheRecordsNameTheClosedAccount(t *testing.T) {
+	const id = "0b2c6c1e-7777-4888-8999-aaaabbbbcccc"
+	for name, c := range map[string]struct {
+		answer  closing
+		actions []string
+		outcome string
+	}{
+		"done":    {closing{status: 204}, []string{ActionAccountDisable, ActionSessionLogout, ActionAccountDelete}, audit.OutcomeSuccess},
+		"refused": {closing{403, errors.New("refused")}, []string{ActionAccountDisable, ActionAccountDelete}, audit.OutcomeFailure},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := memberships(t, nil, nil)
+			f.steps.Address, f.steps.Realm = "https://idp.example.com", "people"
+			if err := f.steps.CloseAccount(f.ctx, f.req, c.answer, f.req.Username, id); !errors.Is(err, c.answer.err) {
+				t.Fatal(err)
+			}
+			if err := f.steps.RemoveAccount(f.ctx, f.req, c.answer, id); !errors.Is(err, c.answer.err) {
+				t.Fatal(err)
+			}
+			var actions []string
+			for _, r := range f.Rec.Records() {
+				a := at.Attrs(r)
+				actions = append(actions, a[audit.KeyAction])
+				if a[audit.KeyAffectedUserUID] != id || a[audit.KeyIdentityProviderRealm] != "people" || a[audit.KeyOutcome] != c.outcome {
+					t.Errorf("record %v", a)
+				}
+				audittest.AssertConformant(t, audit.WriterController, r)
+			}
+			if !slices.Equal(actions, c.actions) {
+				t.Errorf("records of %v, want %v", actions, c.actions)
+			}
+			if found := f.NotAllowed(t); len(found) != 0 {
+				t.Errorf("records that the audit library does not allow: %v", found)
+			}
+		})
 	}
 }

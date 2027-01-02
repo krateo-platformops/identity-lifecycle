@@ -391,11 +391,12 @@ type AccountRemover interface {
 	DeleteUser(ctx context.Context, id string) (idp.Write, error)
 }
 
-// CloseAccount disables the account and ends its sessions, with one audit record per write.
-func (s *Steps) CloseAccount(ctx context.Context, r Request, c AccountCloser, username string) error {
+// CloseAccount disables the account and ends its sessions, with one audit record per write, which names the account by its id.
+func (s *Steps) CloseAccount(ctx context.Context, r Request, c AccountCloser, username, id string) error {
 	record := func(action, verb, success, failure string, w idp.Write, err error) {
 		if w.Sent() || err != nil {
-			Emit(ctx, s.Audit, r, Record{Action: action, Verb: verb, Address: s.Address, Success: success, Failure: failure, Write: w, Err: err})
+			Emit(ctx, s.Audit, r, Record{Action: action, Verb: verb, Address: s.Address, AccountID: id, Realm: s.Realm,
+				Success: success, Failure: failure, Write: w, Err: err})
 		}
 	}
 	w, err := c.Disable(ctx, username)
@@ -413,7 +414,7 @@ func (s *Steps) CloseAccount(ctx context.Context, r Request, c AccountCloser, us
 func (s *Steps) RemoveAccount(ctx context.Context, r Request, c AccountRemover, id string) error {
 	w, err := c.DeleteUser(ctx, id)
 	if w.Status != http.StatusNotFound {
-		Emit(ctx, s.Audit, r, Record{Action: ActionAccountDelete, Verb: "delete", Address: s.Address,
+		Emit(ctx, s.Audit, r, Record{Action: ActionAccountDelete, Verb: "delete", Address: s.Address, AccountID: id, Realm: s.Realm,
 			Success: "account deleted", Failure: "account deletion failed", Write: w, Err: err})
 	}
 	return err

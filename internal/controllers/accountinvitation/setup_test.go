@@ -17,6 +17,13 @@ import (
 
 func TestOptionsFromEnv(t *testing.T) {
 	ar := &option.AccessRequestOptions{}
+	on := func(more ...string) map[string]string {
+		m := map[string]string{"ENABLED": "true", "ALLOWED_GROUPS": `["/a"]`, "PROTECTED_GROUPS": `["admins"]`}
+		for i := 0; i+1 < len(more); i += 2 {
+			m[more[i]] = more[i+1]
+		}
+		return m
+	}
 	for _, c := range []struct {
 		name string
 		env  map[string]string
@@ -30,6 +37,12 @@ func TestOptionsFromEnv(t *testing.T) {
 		{"without access requests", map[string]string{"ENABLED": "true"}, nil, nil, "needs the AccessRequest"},
 		{"the protected groups missing", map[string]string{"ENABLED": "true", "ALLOWED_GROUPS": `["/a"]`}, ar, nil, "PROTECTED_GROUPS is required"},
 		{"not a list", map[string]string{"ENABLED": "true", "ALLOWED_GROUPS": `["/a"]`, "PROTECTED_GROUPS": "admins"}, ar, nil, "not a JSON list"},
+		{"the period", on("RETENTION_AFTER", "72h"), &option.AccessRequestOptions{EmailLifespan: 72 * time.Hour},
+			&option.AccountInvitationOptions{AllowedGroups: []string{"/a"}, ProtectedGroups: []string{"admins"}, RetentionAfter: 72 * time.Hour}, ""},
+		{"a period that is no duration", on("RETENTION_AFTER", "30d"), ar, nil, "is not a duration"},
+		{"a period below a day", on("RETENTION_AFTER", "23h59m"), ar, nil, "at least 24h"},
+		{"a negative period", on("RETENTION_AFTER", "-48h"), ar, nil, "at least 24h"},
+		{"a period shorter than the link", on("RETENTION_AFTER", "71h"), &option.AccessRequestOptions{EmailLifespan: 72 * time.Hour}, nil, "must not be shorter"},
 		{"a bare name allowed", map[string]string{"ENABLED": "true", "ALLOWED_GROUPS": `["a"]`, "PROTECTED_GROUPS": "[]"}, ar, nil, "full path"},
 	} {
 		t.Run(c.name, func(t *testing.T) {

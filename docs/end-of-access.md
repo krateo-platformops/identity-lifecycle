@@ -33,7 +33,10 @@ At every pass over a Deactivated person, also after `GrantsRemoved` is `True`:
    (`accessMark.triggerAnnotation`, the current time) so that the policies look at the namespace again, and after five passes in a row
    with a binding that came back a `Warning` event (`GrantsCameBack`) names them. The count is kept in the process: a restart starts it
    over. A deletion that is refused again does not change the status.
+   A GroupMembership with the label `userLifecycle.membershipOwnerLabel` is not deleted: what it belongs to takes it away. It is named, and `GrantsRemoved` waits for it.
 5. **Leave the groups** (`userLifecycle.providerGroups`): the person is taken out of the groups of the identity provider they are a direct member of. Below.
+
+With `userLifecycle.platformUsername.block` the person's usernames are also blocked at authn, right after the account is disabled: see [Usernames at authn](#usernames-at-authn).
 
 The usernames are the ones the controller found with authn for exactly this account (`status.platformUsernames`, condition
 `NamesChecked`), and `spec.username` when nobody signed in with it; a name that cannot be told to be the person's is not marked and not
@@ -154,6 +157,67 @@ provider leads into comes back by itself at the next sign-in.
 The groups service, when it runs with the same release, refuses to add a disabled person to a group (409 `person_disabled`) and marks
 them in a list of people; taking them out stays allowed.
 
+## Usernames at authn
+
+Off by default (`userLifecycle.platformUsername`). Needs authn 0.123.0 or later with `people.namespace` set. Two switches:
+
+**`block`.** When the access of a person ends, every username that is provably theirs is blocked at authn: the ones authn names for the
+account (issuer and id), and the account's own username in the form authn gives it, as long as no other identity holds it there and no other
+account has it at the identity provider. The identity goes with every call, and authn refuses a username that is somebody else's. A
+username is written to `status.usernameBlock` before authn is asked. `GrantsRemoved` is `True` only once every one is blocked
+(`UsernameNotBlocked` until then); an authn that does not answer keeps neither the account enabled nor a grant in place. When the window of
+a sign-in in progress has ended the usernames are looked up once more.
+
+An account that the identity provider does not disable does not hold the block back; the sign-out and the deletions wait for the disabling. An
+identity provider that does not answer at all ends the pass before either.
+
+Until the account is deleted a blocked username is asked for again once within an hour of the controller's start, then every six hours. A block that
+authn did not have any more is there again after it, with a record and a `Warning` event (`UsernameBlockedAgain`).
+
+When the person is `Active` again the block is lifted, then the account is enabled. Each is tried again alone when it fails: `Ready` is `False`
+with the username while a block could not be lifted. A username that authn had blocked before (or when the answer to the block was lost) is
+not lifted: `status.usernameBlock` and `Ready` name it, and an administrator lifts it. authn does not say who blocked a username: one that an
+administrator blocks after the controller did is lifted with it. A username that was retired at authn meanwhile does not come back: the account is enabled,
+and `Ready` stays `False` with the username (`UsernameRetired` in `status.usernameBlock.reason`); authn is not asked again, and the account needs another username.
+
+Switch `block` off only when `status.usernameBlock` is empty for everybody who is `Active` or may come back: without it the controller has no right to lift a block.
+
+**`retire`.** Once the account was deleted (`userLifecycle.accountDeletion`), also when that was before the switch was on, authn can retire a
+username: only the name is kept, and nobody gets it. It does so when everything that was issued to the person has ended; until then
+`status.usernameRetirement` is `Waiting` with the time. Then, in this order:
+
+1. Nothing is deleted while a namespace carries the account's id in the annotation `namespaceAccountAnnotation`, or a GroupMembership of the
+   account carries the label `membershipOwnerLabel`: what they belong to takes them away (`WaitingForOwner` names them).
+2. The access requests and invitations whose status has the account's id, and the GroupMemberships of the account, are deleted, each after the
+   audit trail has confirmed the record that announces it. Finalizers are left to do their work, so the copy of an access request in a CRM goes its usual way.
+3. The UserLifecycle is deleted when nothing else names the account, after a confirmed record of its own (`userlifecycle.retention_delete`).
+
+Before each pass of this, and right before the UserLifecycle is deleted, the account is looked for by its id. While it exists again nothing is retired or
+deleted (`AccountExistsAgain`): it is disabled if it is enabled, and an administrator decides whether it is deleted. Another account with the same username does not count.
+
+An object that is there again with an older status goes through the same steps, finds nothing left and is deleted again. The access mark of a
+namespace stays after the deletion.
+
+An object that carries the mark of a deployment tool (`app.kubernetes.io/managed-by`, unless it names `krateo`, which only says that it was created through the platform,
+or one of Helm, Argo CD or Flux), or that another object controls, would be made again and is not deleted: `DeclaredElsewhere` names it, and it has to be taken out
+where it is declared. An account that is deleted does not come back: setting the person `Active` after that changes nothing of this. Only an account that
+the controller itself deleted counts.
+
+| `status.usernameRetirement.reason` | meaning |
+|---|---|
+| `UsernameNotRetired` | authn refused or did not answer, or the identity provider did not say whether the account exists; the message has the cause. Tried again |
+| `AccountExistsAgain` | an account with the id of the deleted one exists: it is kept disabled, and an administrator deletes it or decides otherwise |
+| `UsernamesUnclear` | authn cannot say whose a username of the person is: an administrator decides |
+| `WaitingForOwner` | a namespace or a GroupMembership that belongs to something else still names the account |
+| `ObjectsLeft`, `ObjectsUnreadable` | objects are being deleted, or cannot be read |
+| `AuditRecordNotConfirmed` | the audit trail did not confirm a record: nothing was deleted |
+| `DeclaredElsewhere` | an object would be made again |
+
+The gauge of held deletions counts them too, from the time the account was deleted.
+
+Every block and its lifting is recorded (`authn.session.end`, `authn.session.unblock`, the username as the affected user); authn records the
+retirement, with the UserLifecycle as the cause.
+
 ## Settings
 
 | value | default | meaning |
@@ -161,7 +225,7 @@ them in a list of people; taking them out stays allowed.
 | `userLifecycle.accessMark.enabled` | `false` | mark the person's namespaces. Needs `namespaceSelector`, `ownerAnnotation` and `admissionPolicy.enabled`. |
 | `userLifecycle.accessMark.namespaceSelector` | `{}` | labels that say which namespaces belong to people at all. Required with the mark; the mark label may not be in it. |
 | `userLifecycle.accessMark.ownerAnnotation` | `""` | the annotation whose value is the exact platform username of the owner; it alone decides whose a namespace is. Required with the mark. A selected namespace without it is never marked and is named in `GrantsRemoved` (and one Warning event); it does not keep `GrantsRemoved` from being True by itself, the second look catches bindings that come back there. |
-| `userLifecycle.accessMark.label`, `value` | `identity.krateo.io/access`, `none` | the mark. |
+| `userLifecycle.accessMark.label`, `value` | `identity.krateo.io/access`, `none` | the mark. It belongs to the controller alone, which takes it off an `Active` person's namespaces at every pass, whoever set it: to end the access to a namespace for another reason, use a label of your own and let your policies read both. |
 | `userLifecycle.accessMark.triggerAnnotation` | `identity.krateo.io/access-rechecked-at` | changed when a binding came back. |
 | `userLifecycle.accessMark.administrators` | `groups: [system:masters]` | who else may write the mark (the admission policy). Group names may be full paths (`/platform/admins`). |
 | `userLifecycle.admissionPolicy.enabled` | `false` | the native ValidatingAdmissionPolicies, below. |
@@ -172,6 +236,11 @@ them in a list of people; taking them out stays allowed.
 | `userLifecycle.sharedBindings` | `delete` | `delete`: a binding that names others too is deleted whole, as before (the others lose it). `report`: never touched, named in the status. |
 | `userLifecycle.sessionLifetimeSeconds` | `0` | how long a session that is already open can last (the lifetime of authn's certificates), without any margin; `0` is unknown and `status.accessEndsBy` is not written. |
 | `userLifecycle.sessionEndMarginSeconds` | `900` | added to the lifetime for a sign-in that was in progress at the disabling and for clock differences; alone it never produces a time. |
+| `userLifecycle.membershipOwnerLabel` | `""` | a GroupMembership with this label is waited for and named, never deleted. Empty: every GroupMembership of the person is deleted. |
+| `userLifecycle.platformUsername.block` | `false` | block the person's usernames at authn while they are `Deactivated`. Needs `accessRequest` or `people` on (their authn is called). |
+| `userLifecycle.platformUsername.retire` | `false` | retire the usernames once the account was deleted, and delete what names the account. Needs `block`, `accountDeletion.afterAccessEnded` or `.afterRequested`, `membershipOwnerLabel` and `namespaceAccountAnnotation`. |
+| `userLifecycle.platformUsername.namespaceAccountAnnotation` | `""` | the annotation in which a namespace carries the id of its owner's account. |
+| `userLifecycle.platformUsername.crdVerified` | `false` | for a render without a cluster: authn's mapping CRD serves the calls. |
 
 `report` is the safer setting. A controller cannot take one person out of a binding that names several: for every change of a RoleBinding
 Kubernetes demands the right to bind that role, so the controller would need the right to bind any role. Deleting needs none of that. An
@@ -179,6 +248,8 @@ administrator takes the person out, with their own rights.
 
 ### Rights and policies
 
+- With `accountDeletion` and `accountInvitation` on: `delete` on `accountinvitations`, for the one that made the account and was never used. With `accountDeletion` and `accessRequest` on: `delete` on `accessrequests` and `patch` on their status, in their namespace only, for the one that made the account.
+- With `platformUsername.retire`: also `delete` on `accessrequests`, `accountinvitations` and `userlifecycles`. At authn: `usernameLookup` and `sessionEnd` with `block`, `usernameRetire` with `retire`.
 - RoleBindings and ClusterRoleBindings: `get`, `list`, `watch`, `delete`, as before. No `create`, `update`, `patch`, `bind`, `escalate`.
 - Namespaces: `get` as before, and **only with the mark on** `list` (the person's namespaces are found by label, read from the API server)
   and `patch`. No `watch`, `create`, `update`, `delete`.
@@ -226,6 +297,8 @@ A condition on the UserLifecycle, written while a Deactivated person has any of 
 | `False` / `SharedBindings` | only bindings are left that name others too; named in the message and in `status.left` |
 | `False` / `MarkMissing` | a namespace of the person could not be marked: bindings would come back |
 | `False` / `NamespaceOwnerUnproven` | a namespace's owner annotation carries `spec.username`, or its form on the platform, which is not proven to be this person's there, nobody holds that name on the platform (where authn is asked), and the namespace has no access mark. A name that a local user, another identity or a reservation holds is not spoken of. One Warning event, same name. The controller does not mark it: an administrator sets the access mark label on it, or corrects or removes the annotation. While it is so, the account is not deleted (`accountDeletion`: `Blocked`, `AccessNotEnded`, counted by the held-deletion gauge once the date has passed). A mark set by hand comes off at Active where the annotation is `spec.username` in the platform's form; otherwise it is removed by hand |
+| `False` / `MembershipOwned` | a GroupMembership of the person belongs to something else (`userLifecycle.membershipOwnerLabel`), which takes it away; named in the message |
+| `False` / `UsernameNotBlocked` | a username of the person is not blocked at authn yet (`status.usernameBlock` says why) |
 | `False` / `Limited` | the mark is off or the search is `labelled`: what was not looked at is said in the message. Never `True`. |
 | `False` / `NameNotMapped` | authn is not asked which username the person has, and `spec.username` is not in authn's form (lower case, letters and digits) |
 | `False` / `NameHeldByAnother`, `IdentityNotChecked`, `UserNotFound`, `OwnerUnknown`, `AccountChanged` | it is not certain which usernames are the person's (see `NamesChecked`), or (`IdentityNotChecked`) authn did not say who holds a name that a namespace carries: nothing is reported as done, and everything else goes on |

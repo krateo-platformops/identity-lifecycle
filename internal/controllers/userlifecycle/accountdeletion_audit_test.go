@@ -5,15 +5,14 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"slices"
+	"strconv"
 	"testing"
 	"time"
 
 	"github.com/krateo-platformops/audit"
-	"go.opentelemetry.io/otel/attribute"
+	"github.com/krateo-platformops/audit/audittest"
 	"go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
-	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
 	"github.com/krateo-platformops/identity-lifecycle/internal/auditing"
 	at "github.com/krateo-platformops/identity-lifecycle/internal/auditing/auditingtest"
@@ -91,35 +90,27 @@ func TestTheRecordsOfAnAccountDeletionPassTheAuditSchema(t *testing.T) {
 			t.Errorf("%s: the second record is %s %s %s %s, want the result %s %s", c.name, result[audit.KeyAction], result[audit.KeyRecordPhase],
 				result[audit.KeyOutcome], result[audit.KeyHTTPStatusCode], c.outcome, c.status)
 		}
+		// The library's check does not ask for these on a record of this writer.
+		for i, r := range []map[string]string{intent, result} {
+			if r[audit.KeyAffectedUserUID] != accountID || r[audit.KeyIdentityProviderRealm] != realmOfTests || r[audit.KeyRequestID] == "" || r[audit.KeyRequestID] != intent[audit.KeyRequestID] {
+				t.Errorf("%s: record %d has the id %q, the realm %q, the request id %q", c.name, i, r[audit.KeyAffectedUserUID], r[audit.KeyIdentityProviderRealm], r[audit.KeyRequestID])
+			}
+			audittest.AssertConformant(t, audit.WriterController, got[i])
+		}
+		cr, err := f.get(t)
+		if err != nil {
+			t.Fatal(err)
+		}
+		status, _ := strconv.Atoi(c.status)
+		audittest.AssertNothingLeftOut(t, f.e.deletionEvent(cr, audit.RecordPhaseIntent, "", 0), got[0])
+		audittest.AssertNothingLeftOut(t, f.e.deletionEvent(cr, audit.RecordPhaseResult, c.outcome, status), got[1])
 	}
 
-	if found := notAllowed(t, h); len(found) != 0 {
+	if found := h.NotAllowed(t); len(found) != 0 {
 		t.Errorf("records counted under %s: %v", audit.MetricNotAllowed, found)
 	}
 	if col.Count() != 6 {
 		t.Fatalf("collector got %d records, want 6", col.Count())
 	}
 	col.CheckAuditschema(t, 6)
-}
-
-// notAllowed is what the audit library counted as written although the writer's rules do not allow it: the attributes of each count, which
-// come from fixed lists and hold no value of a record.
-func notAllowed(t *testing.T, h *at.Harness) []string {
-	t.Helper()
-	var rm metricdata.ResourceMetrics
-	if err := h.Meters.Collect(context.Background(), &rm); err != nil {
-		t.Fatal(err)
-	}
-	var out []string
-	for _, sm := range rm.ScopeMetrics {
-		for _, m := range sm.Metrics {
-			if sum, ok := m.Data.(metricdata.Sum[int64]); ok && m.Name == audit.MetricNotAllowed {
-				for _, dp := range sum.DataPoints {
-					out = append(out, dp.Attributes.Encoded(attribute.DefaultEncoder()))
-				}
-			}
-		}
-	}
-	slices.Sort(out)
-	return out
 }

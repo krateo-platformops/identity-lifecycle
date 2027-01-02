@@ -140,7 +140,7 @@ func TestNamesOfADeactivatedPersonThatAreNotDeterminedStayProtected(t *testing.T
 		account string
 	}{
 		"the username in the platform's form": {owner: "janes"},
-		"the account id":                      {owner: "acc-x", active: []string{"acc-x"}, account: "acc-x"},
+		"the account id":                      {owner: otherAccount, active: []string{otherAccount}, account: otherAccount},
 	} {
 		t.Run(name, func(t *testing.T) {
 			x := activeFx(t, fullEnd())

@@ -13,6 +13,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/krateo-platformops/identity-lifecycle/apis/accountinvitation/v1alpha1"
+	userlifecyclev1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/userlifecycle/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/authn"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
 )
@@ -689,6 +690,61 @@ func TestMissingScopeIsNamed(t *testing.T) {
 		t.Fatal("want it tried again")
 	}
 	names(t, w)
+}
+
+// The account is being deleted by a UserLifecycle that has recorded it: the invitation ends with its memberships, and neither the account nor
+// the username's holder is asked about or touched. Anything short of that (another account, nothing recorded) is a withdrawal as ever.
+func TestTheInvitationEndsWithItsAccount(t *testing.T) {
+	for name, c := range map[string]struct {
+		other, unrecorded, blocked bool
+		ends                       bool // with its account, without a withdrawal
+		released                   int
+	}{
+		"the username is blocked":      {blocked: true, ends: true},
+		"no block":                     {ends: true, released: 1},
+		"another account":              {other: true, released: 1},
+		"the deletion is not recorded": {unrecorded: true, released: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newWorld(t, nil)
+			w.opts.NamesReserved = true
+			w.until("mailed", phase(v1alpha1.PhaseMailSent))
+			a := w.named("ada")
+			ul := &userlifecyclev1alpha1.UserLifecycle{ObjectMeta: metav1.ObjectMeta{Name: "someone"}, Spec: userlifecyclev1alpha1.UserLifecycleSpec{Username: "Ada", State: "Deactivated"}}
+			ul.Status.AccountID = a.id
+			if c.other {
+				ul.Status.AccountID = "another"
+			}
+			ul.Status.AccountDeletion = &userlifecyclev1alpha1.AccountDeletionStatus{State: userlifecyclev1alpha1.AccountDeletionDeleting}
+			if at := metav1.NewTime(w.now); !c.unrecorded {
+				ul.Status.AccountDeletion.IntentRecordedAt = &at
+			}
+			if c.blocked {
+				ul.Status.UsernameBlock = &userlifecyclev1alpha1.UsernameBlockStatus{AccountID: a.id}
+				w.down["check"], w.down["release"] = true, true // authn no longer answers for the account
+			}
+			if err := w.kube.Create(context.Background(), ul); err != nil {
+				t.Fatal(err)
+			}
+			if c.ends {
+				a.enabled = false // the UserLifecycle did it
+			}
+			before := len(w.calls)
+			w.delete()
+			w.until("gone", gone)
+			if len(w.gms()) != 0 || w.count("release") != c.released {
+				t.Fatalf("%d membership(s) left, %d release(s)", len(w.gms()), w.count("release"))
+			}
+			if left := w.accounts[a.id] != nil; left != c.ends {
+				t.Fatalf("the account is there: %v, want %v", left, c.ends)
+			}
+			for _, call := range w.calls[before:] {
+				if c.ends && (call == "search" || call == "lookup" || call == "disable" || call == "logout" || call == "delete user" || call == "check") {
+					t.Errorf("%s was sent", call)
+				}
+			}
+		})
+	}
 }
 
 func TestWithdraw(t *testing.T) {

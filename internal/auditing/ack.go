@@ -12,7 +12,7 @@ import (
 
 // The audit plane is fire-and-forget: audit.Emitter.Emit returns nothing and the batch
 // processor exports later, dropping a failed batch. A caller that must not act until a
-// record is safely taken (the retention sweep deletes a request only once the record of its
+// record is accepted by the sink (the retention sweep deletes a request only once the record of its
 // decision is accepted) needs to know that the sink ANSWERED for it.
 //
 // Acks is that knowledge. AckExporter wraps the real exporter: when the wrapped Export

@@ -446,7 +446,7 @@ func TestRemovedGroupsGiveUpDoesNotWaitForThePoll(t *testing.T) {
 		resource.ManagedKind(userlifecyclev1alpha1.UserLifecycleGroupVersionKind),
 		reconciler.WithExternalConnecter(freshConnector{x.e}),
 		reconciler.WithPollInterval(3*time.Minute),
-		reconciler.WithPollIntervalHook(pollHook(x.e.ul, &deletionClock{}, newNameAnswers(), DefaultSecondLook, func() time.Time { return x.now }, x.e.warned)))
+		reconciler.WithPollIntervalHook(pollHook(x.e.ul, &deletionClock{}, newNameAnswers(), DefaultSecondLook, func() time.Time { return x.now }, x.e.warned, nil)))
 	for i := 0; i < 100 && len(gw.removed) == 0; i++ {
 		res, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: x.key})
 		if err != nil {

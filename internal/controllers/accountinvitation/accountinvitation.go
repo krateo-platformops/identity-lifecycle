@@ -94,6 +94,8 @@ type Accounts interface {
 // signed in to.
 type Remover interface {
 	provisioning.Inspector
+	// Credentials are the types of the account's credentials; the retention deletes no account that has one.
+	Credentials(ctx context.Context, id string) ([]string, error)
 	DeleteUser(ctx context.Context, id string) (idp.Write, error)
 }
 
@@ -120,6 +122,8 @@ type Settings struct {
 	ResendInterval time.Duration
 	// PollInterval is how often a person who has not signed in yet is looked for.
 	PollInterval time.Duration
+	// Retention is how long after its creation an invitation is deleted; zero is never.
+	Retention time.Duration
 }
 
 // Reconciler reconciles AccountInvitations.
@@ -182,6 +186,13 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	// An object never looked at gets it with its first write.
 	if inv.Status.Phase != "" && inv.Status.ResendEffect == "" {
 		if err := r.store(ctx, inv, func(*v1alpha1.AccountInvitationStatus) {}); err != nil {
+			return reconcile.Result{}, err
+		}
+	}
+
+	// With the period off nothing says any more when this one is deleted.
+	if r.opts.Retention <= 0 && inv.Status.Retention != nil {
+		if err := r.noRetention(ctx, inv); err != nil {
 			return reconcile.Result{}, err
 		}
 	}
@@ -316,7 +327,7 @@ func (r *Reconciler) narrowed(ctx context.Context, inv *v1alpha1.AccountInvitati
 		r.log.Info("A group is not allowed any more, but authn does not say whether the person signed in; asked again", "invitation", inv.Name, "error", err)
 		return again(r.opts.PollInterval)
 	}
-	if err := r.closeAccount(ctx, inv, own.Username); err != nil {
+	if err := r.closeAccount(ctx, inv, own.Username, own.ID); err != nil {
 		return unavailable(err)
 	}
 	return r.fail(ctx, inv, v1alpha1.ReasonGroupNotAllowed, fmt.Sprintf("group %s is not allowed any more; the account is disabled", group), true)
@@ -678,7 +689,11 @@ func (r *Reconciler) await(ctx context.Context, inv *v1alpha1.AccountInvitation)
 }
 
 func (r *Reconciler) claimant(inv *v1alpha1.AccountInvitation) *authn.Claimant {
-	return &authn.Claimant{Strategy: "oidc", Issuer: r.opts.Issuer, Subject: inv.Status.KeycloakUserID}
+	return r.claimantOf(inv.Status.KeycloakUserID)
+}
+
+func (r *Reconciler) claimantOf(id string) *authn.Claimant {
+	return &authn.Claimant{Strategy: "oidc", Issuer: r.opts.Issuer, Subject: id}
 }
 
 // fail ends the invitation: an administrator has to act. Without an account the
@@ -717,7 +732,7 @@ func (r *Reconciler) lateAccount(ctx context.Context, inv *v1alpha1.AccountInvit
 	if own == nil {
 		return again(lateAccountWait)
 	}
-	if err := r.closeAccount(ctx, inv, own.Username); err != nil {
+	if err := r.closeAccount(ctx, inv, own.Username, own.ID); err != nil {
 		return reconcile.Result{}, err
 	}
 	return reconcile.Result{}, r.store(ctx, inv, func(st *v1alpha1.AccountInvitationStatus) { st.KeycloakUserID = own.ID })

@@ -115,6 +115,9 @@ spec:
               value: {{ toJson .allowedGroups | quote }}
             - name: IDENTITY_LIFECYCLE_AI_PROTECTED_GROUPS
               value: {{ toJson (concat .protectedGroups $.Values.accessRequest.deciders.groups) | quote }}
+            {{- with include "identity-lifecycle.invitationRetentionEnv" $ | trim }}
+            {{- . | nindent 12 }}
+            {{- end }}
             {{- end }}
             {{- end }}
             {{- with .Values.groupMemberships }}

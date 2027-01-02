@@ -109,6 +109,7 @@ type IdentityProviderHook struct {
 }
 
 // A UserLifecycleSpec defines the desired lifecycle state of a platform user.
+// +kubebuilder:validation:XValidation:rule="self.state == 'Deactivated' || !has(self.accountDeletionRequested) || !self.accountDeletionRequested",message="withdraw the deletion first; accountDeletionRequested can be true only while state is Deactivated"
 type UserLifecycleSpec struct {
 	// Username: the user's username at the identity provider. The username on the platform (the RBAC `User` subject name and the
 	// `identity.krateo.io/user` label value) is the same, or the one authn made of it: see status.platformUsernames.
@@ -144,6 +145,12 @@ type UserLifecycleSpec struct {
 	// stays in the status, nothing is deleted while it is true, and it can be set at any time before the deletion is recorded.
 	// +optional
 	AccountDeletionPaused bool `json:"accountDeletionPaused,omitempty"`
+
+	// AccountDeletionRequested asks for the deletion of this person's account once access has ended, whether or not a general period is
+	// set (userLifecycle.accountDeletion.afterAccessEnded). It can be true only while state is Deactivated, and can be taken back until the
+	// deletion is recorded. An account that is not deleted for another reason stays, with the reason in status.accountDeletion.
+	// +optional
+	AccountDeletionRequested bool `json:"accountDeletionRequested,omitempty"`
 }
 
 // States of status.accountDeletion.
@@ -154,7 +161,7 @@ const (
 	AccountDeletionBlocked = "Blocked"
 	// AccountDeletionPaused: spec.accountDeletionPaused is true.
 	AccountDeletionPaused = "Paused"
-	// AccountDeletionDeleting: the deletion is recorded and the call is made.
+	// AccountDeletionDeleting: the deletion is recorded and the call is made now. What is waited for before it is Blocked.
 	AccountDeletionDeleting = "Deleting"
 	// AccountDeletionDeleted: the account is gone at the identity provider. Nothing is read or written for it again.
 	AccountDeletionDeleted = "Deleted"
@@ -170,13 +177,15 @@ const (
 	ReasonDeletionDeclaredUnreadable = "DeclaredUsersUnreadable"
 	ReasonDeletionInvitation         = "InvitationWouldCreateAccount"
 	ReasonDeletionRequest            = "AccessRequestWouldCreateAccount"
-	ReasonDeletionUnreadable         = "ObjectsUnreadable"
-	ReasonDeletionAuditUnconfirmed   = "AuditRecordNotConfirmed"
-	ReasonDeletionFailed             = "DeleteFailed"
-	ReasonDeletionNoGateway          = "NoIdentityProvider"
-	ReasonDeletionLinked             = "LinkedToIdentityProvider"
-	ReasonDeletionLinksUnreadable    = "LinksUnreadable"
-	ReasonDeletionAccessNotEnded     = "AccessNotEnded"
+	// ReasonDeletionRequestEnding: the access request that made the account is cleaned up and deleted first.
+	ReasonDeletionRequestEnding    = "AccessRequestEnding"
+	ReasonDeletionUnreadable       = "ObjectsUnreadable"
+	ReasonDeletionAuditUnconfirmed = "AuditRecordNotConfirmed"
+	ReasonDeletionFailed           = "DeleteFailed"
+	ReasonDeletionNoGateway        = "NoIdentityProvider"
+	ReasonDeletionLinked           = "LinkedToIdentityProvider"
+	ReasonDeletionLinksUnreadable  = "LinksUnreadable"
+	ReasonDeletionAccessNotEnded   = "AccessNotEnded"
 	// ReasonNameReusedAfterDeletion: an account with the username exists again after the one this lifecycle deleted.
 	ReasonNameReusedAfterDeletion = "NameReusedAfterDeletion"
 )
@@ -187,7 +196,8 @@ type AccountDeletionStatus struct {
 	// +kubebuilder:validation:Enum=Waiting;Blocked;Paused;Deleting;Deleted
 	State string `json:"state"`
 
-	// DueAt is when the account is deleted: the later of the end of access plus the period and ShownAt plus 24 hours.
+	// DueAt is when the account is deleted: the later of the end of access plus the period and ShownAt plus 24 hours. With a request the
+	// earlier of its date and that of the period counts.
 	// +optional
 	DueAt *metav1.Time `json:"dueAt,omitempty"`
 
@@ -195,6 +205,17 @@ type AccountDeletionStatus struct {
 	// setting) is shown again from the time of the change, and the 24 hours start over.
 	// +optional
 	ShownAt *metav1.Time `json:"shownAt,omitempty"`
+
+	// RequestedAt is when spec.accountDeletionRequested was first seen on this person after access had ended: the time
+	// userLifecycle.accountDeletion.afterRequested counts from.
+	// +optional
+	RequestedAt *metav1.Time `json:"requestedAt,omitempty"`
+
+	// CountsFrom says which of the two dates DueAt is: AccessEnded, the general period after access ended, or Requested, the period after
+	// spec.accountDeletionRequested. Only with userLifecycle.accountDeletion.afterRequested.
+	// +optional
+	// +kubebuilder:validation:Enum=AccessEnded;Requested
+	CountsFrom string `json:"countsFrom,omitempty"`
 
 	// Reason and Message say why nothing is deleted (state Blocked) or what went wrong.
 	// +optional
@@ -213,6 +234,118 @@ type AccountDeletionStatus struct {
 	// DeletedAt is when the identity provider answered that the account is gone.
 	// +optional
 	DeletedAt *metav1.Time `json:"deletedAt,omitempty"`
+}
+
+// Values of status.accountDeletion.countsFrom.
+const (
+	DeletionCountsFromAccessEnded = "AccessEnded"
+	DeletionCountsFromRequested   = "Requested"
+)
+
+// States of a username in status.usernameBlock.
+const (
+	// UsernameBlocking: the block is asked for; authn has not confirmed it yet.
+	UsernameBlocking = "Blocking"
+	// UsernameBlocked: nobody can sign in with the username.
+	UsernameBlocked = "Blocked"
+	// UsernameUnblocking: the person is Active again and the block is being lifted.
+	UsernameUnblocking = "Unblocking"
+	// UsernameRetired: authn keeps only the name, and nobody gets it.
+	UsernameRetired = "Retired"
+)
+
+// States of status.usernameRetirement.
+const (
+	// RetirementWaiting: authn retires the usernames from notBefore on.
+	RetirementWaiting = "Waiting"
+	// RetirementBlocked: it does not go on; reason and message say why. It is looked at again at every pass.
+	RetirementBlocked = "Blocked"
+	// RetirementRetired: every username is retired, and the objects about the account are being removed.
+	RetirementRetired = "Retired"
+)
+
+// Reasons of a block that is not complete and of a retirement that does not go on.
+const (
+	ReasonUsernameNamesUnclear    = "UsernamesUnclear"
+	ReasonUsernameNotBlockedYet   = "UsernameNotBlocked"
+	ReasonUsernameBlockedBefore   = "UsernameBlockedBefore"
+	ReasonUsernameNotUnblocked    = "UsernameNotUnblocked"
+	ReasonUsernameRetired         = "UsernameRetired"
+	ReasonUsernameNotRetired      = "UsernameNotRetired"
+	ReasonRetirementAccountExists = "AccountExistsAgain"
+	ReasonRetirementOwnerObjects  = "WaitingForOwner"
+	ReasonRetirementDeclared      = "DeclaredElsewhere"
+	ReasonRetirementObjectsLeft   = "ObjectsLeft"
+	ReasonRetirementUnreadable    = "ObjectsUnreadable"
+	ReasonRetirementAuditNotTaken = "AuditRecordNotConfirmed"
+)
+
+// UsernameBlockStatus says which usernames of the person are blocked at authn (userLifecycle.platformUsername.block). A username is noted
+// here before authn is asked to block it, and taken out once authn has lifted the block, when the user is Active again.
+type UsernameBlockStatus struct {
+	// AccountID and Issuer: the identity the usernames belong to; authn refuses the call for a username of another one.
+	// +kubebuilder:validation:MaxLength=255
+	AccountID string `json:"accountID"`
+	// +kubebuilder:validation:MaxLength=2048
+	Issuer string `json:"issuer"`
+
+	// Names: the usernames, at most 64.
+	// +kubebuilder:validation:MaxItems=64
+	// +listType=map
+	// +listMapKey=username
+	// +optional
+	Names []BlockedUsername `json:"names,omitempty"`
+
+	// CompletedAt: when every username the person has was last known and blocked. Missing while one is not.
+	// +optional
+	CompletedAt *metav1.Time `json:"completedAt,omitempty"`
+
+	// Reason and Message say what is missing.
+	// +kubebuilder:validation:MaxLength=128
+	// +optional
+	Reason string `json:"reason,omitempty"`
+	// +kubebuilder:validation:MaxLength=4096
+	// +optional
+	Message string `json:"message,omitempty"`
+}
+
+// BlockedUsername is one username of the person at authn.
+type BlockedUsername struct {
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	Username string `json:"username"`
+
+	// State: Blocking, Blocked, Unblocking or Retired.
+	// +kubebuilder:validation:Enum=Blocking;Blocked;Unblocking;Retired
+	State string `json:"state"`
+
+	// BlockedBefore: authn had the username blocked already, or did not say: the block is not lifted when the person is Active again.
+	// +optional
+	BlockedBefore bool `json:"blockedBefore,omitempty"`
+}
+
+// UsernameRetirementStatus is where the retirement of the person's usernames stands, after the account was deleted
+// (userLifecycle.platformUsername.retire). At the end the UserLifecycle itself is deleted.
+type UsernameRetirementStatus struct {
+	// State: Waiting, Blocked or Retired.
+	// +kubebuilder:validation:Enum=Waiting;Blocked;Retired
+	State string `json:"state"`
+
+	// NotBefore: with Waiting, when authn is asked again.
+	// +optional
+	NotBefore *metav1.Time `json:"notBefore,omitempty"`
+
+	// RetiredAt: when authn had retired every username of the person.
+	// +optional
+	RetiredAt *metav1.Time `json:"retiredAt,omitempty"`
+
+	// Reason and Message say what it waits for.
+	// +kubebuilder:validation:MaxLength=128
+	// +optional
+	Reason string `json:"reason,omitempty"`
+	// +kubebuilder:validation:MaxLength=4096
+	// +optional
+	Message string `json:"message,omitempty"`
 }
 
 // Condition types next to Ready and Synced.
@@ -311,6 +444,11 @@ const (
 	// ReasonMembershipUndecided: a GroupMembership holds an observed account id that is not this person's and may be old
 	// (the account behind a name made again): it is not deleted until the provider reports again.
 	ReasonMembershipUndecided commonv1.ConditionReason = "MembershipUndecided"
+	// ReasonMembershipOwned: a GroupMembership of the person carries the owner label (userLifecycle.membershipOwnerLabel): it is not
+	// deleted, and waited for until what it belongs to takes it away.
+	ReasonMembershipOwned commonv1.ConditionReason = "MembershipOwned"
+	// ReasonUsernameNotBlocked: a username of the person is not blocked at authn yet (status.usernameBlock).
+	ReasonUsernameNotBlocked commonv1.ConditionReason = "UsernameNotBlocked"
 
 	// TypeProviderGroupsRemoved: whether the person is out of the groups they were a direct member of at the identity provider. Written
 	// only with the provider-groups step on, for a Deactivated person; removed when the user is Active again.
@@ -589,6 +727,15 @@ type UserLifecycleStatus struct {
 	// AccountDeletion is where the deletion of the account stands, with its date. Only with userLifecycle.accountDeletion.afterAccessEnded.
 	// +optional
 	AccountDeletion *AccountDeletionStatus `json:"accountDeletion,omitempty"`
+
+	// UsernameBlock: the usernames of the person that are blocked at authn. Only with userLifecycle.platformUsername.block.
+	// +optional
+	UsernameBlock *UsernameBlockStatus `json:"usernameBlock,omitempty"`
+
+	// UsernameRetirement is where the retirement of the usernames stands. Only with userLifecycle.platformUsername.retire, and only after
+	// the account was deleted.
+	// +optional
+	UsernameRetirement *UsernameRetirementStatus `json:"usernameRetirement,omitempty"`
 
 	// AccountDisabledSeenAt is the first pass that found the account disabled when this lifecycle did not disable it itself (somebody else
 	// did). It is kept, and does not move on later passes: it is one of the times AccessEndsBy and the

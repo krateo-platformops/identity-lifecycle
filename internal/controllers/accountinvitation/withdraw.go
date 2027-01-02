@@ -10,6 +10,7 @@ import (
 	"time"
 
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/krateo-platformops/identity-lifecycle/apis/accountinvitation/v1alpha1"
 	groupmembershipv1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/groupmembership/v1alpha1"
+	userlifecyclev1alpha1 "github.com/krateo-platformops/identity-lifecycle/apis/userlifecycle/v1alpha1"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/authn"
 	"github.com/krateo-platformops/identity-lifecycle/internal/clients/idp"
 	"github.com/krateo-platformops/identity-lifecycle/internal/provisioning"
@@ -75,6 +77,18 @@ func (r *Reconciler) withdraw(ctx context.Context, inv *v1alpha1.AccountInvitati
 	if inv.Status.SignedInAt != nil {
 		return reconcile.Result{}, r.release(ctx, inv)
 	}
+	kept := func(why string) (reconcile.Result, error) {
+		r.rec.Event(inv, plumbingevent.Normal(reasonKept, actionWithdraw, why+": the account stays as it is"))
+		if p := inv.Status.Replacement; p != nil && p.DisabledAt != nil {
+			r.rec.Event(inv, plumbingevent.Warning(plumbingevent.Reason(v1alpha1.ReasonSignedInDuringReplacement), actionWithdraw,
+				errors.New("the account was disabled by a replacement of it: enable it at the identity provider")))
+		}
+		return reconcile.Result{}, r.release(ctx, inv)
+	}
+	if endedByRetention(inv) && inv.Status.Retention.Deletes == v1alpha1.RetentionDeletesInvitation {
+		// Nothing is asked and nothing is changed anywhere else.
+		return kept("the period of the invitation is over, and only the invitation goes")
+	}
 	if inv.GetCondition(commonv1.TypeReady).Reason != commonv1.ReasonDeleting {
 		if err := r.withdrawing(ctx, inv, "the invitation is being withdrawn"); err != nil {
 			return reconcile.Result{}, client.IgnoreNotFound(err)
@@ -85,6 +99,14 @@ func (r *Reconciler) withdraw(ctx context.Context, inv *v1alpha1.AccountInvitati
 			return reconcile.Result{}, client.IgnoreNotFound(serr)
 		}
 		return reconcile.Result{}, fmt.Errorf("%s: %w", msg, err)
+	}
+
+	// The account of this invitation is being deleted by a UserLifecycle, or it is already: there is nothing to withdraw.
+	switch ul, err := r.deletedWith(ctx, inv); {
+	case err != nil:
+		return failed("it could not be checked whether the account is being deleted; it is tried again", err)
+	case ul != nil:
+		return r.endWithAccount(ctx, inv, ul, failed)
 	}
 
 	own, err := r.ownAccount(ctx, inv)
@@ -101,6 +123,19 @@ func (r *Reconciler) withdraw(ctx context.Context, inv *v1alpha1.AccountInvitati
 			return again(wait)
 		}
 	}
+	// Nobody asked for this account to end but the period: it stays, with its groups and the reservation of its name, if it may be somebody's.
+	if endedByRetention(inv) && inv.Status.Phase != v1alpha1.PhaseWithdrawn {
+		id := inv.Status.KeycloakUserID
+		if own != nil {
+			id = own.ID
+		}
+		switch j := r.judge(ctx, inv, id); {
+		case j.unread != "":
+			return failed("it could not be checked whether the account is in use; it is tried again", errors.New(j.why))
+		case j.stays != "":
+			return kept(j.stays)
+		}
+	}
 	// Withdrawn means closed: from then on the account is this withdrawal's to end.
 	if own != nil && inv.Status.Phase != v1alpha1.PhaseWithdrawn {
 		// A pass may have stopped before it stored the id: authn is asked by it below.
@@ -113,14 +148,9 @@ func (r *Reconciler) withdraw(ctx context.Context, inv *v1alpha1.AccountInvitati
 		case provisioning.SignInUnknown:
 			return failed("it could not be checked whether the person has signed in; it is tried again", err)
 		case provisioning.HasSignedIn:
-			r.rec.Event(inv, plumbingevent.Normal(reasonKept, actionWithdraw, "the person has signed in: the account stays as it is"))
-			if p := inv.Status.Replacement; p != nil && p.DisabledAt != nil {
-				r.rec.Event(inv, plumbingevent.Warning(plumbingevent.Reason(v1alpha1.ReasonSignedInDuringReplacement), actionWithdraw,
-					errors.New("the account was disabled by a replacement of it: enable it at the identity provider")))
-			}
-			return reconcile.Result{}, r.release(ctx, inv)
+			return kept("the person has signed in")
 		}
-		if err := r.closeAccount(ctx, inv, own.Username); err != nil {
+		if err := r.closeAccount(ctx, inv, own.Username, own.ID); err != nil {
 			return failed("the account could not be disabled; it is tried again", err)
 		}
 		if err := r.store(ctx, inv, func(st *v1alpha1.AccountInvitationStatus) {
@@ -149,15 +179,17 @@ func (r *Reconciler) withdraw(ctx context.Context, inv *v1alpha1.AccountInvitati
 		ended = "the invitation was withdrawn; the account no longer exists"
 	}
 	if inv.Status.KeycloakUserID != "" {
-		meanwhile, msg, err := r.signedInMeanwhile(ctx, inv, own, r.askSignedIn)
+		meanwhile, msg, err := r.signedInMeanwhile(ctx, inv, own, r.askUsed)
 		if err != nil {
 			return failed(msg, err)
 		}
 		switch {
 		case meanwhile:
-			// An administrator asked for the withdrawal: the account stays disabled, and
-			// the name stays with it.
+			// The account stays disabled, and the name stays with it.
 			ended = "the invitation was withdrawn; the account is disabled and kept, because the person signed in meanwhile"
+			if endedByRetention(inv) {
+				ended = "the invitation was withdrawn; the account is disabled and kept, because it came into use meanwhile"
+			}
 			r.rec.Event(inv, plumbingevent.Warning(reasonSignedInMeanwhile, actionWithdraw, errors.New("the person signed in while the invitation was withdrawn: the account stays disabled")))
 		case own != nil && !provisioning.CreatedFor(own, AttributeInvitationUID, string(inv.UID)):
 			// Known by its id alone, in a realm that drops the attribute. Enough to disable
@@ -184,19 +216,72 @@ func (r *Reconciler) withdraw(ctx context.Context, inv *v1alpha1.AccountInvitati
 	return reconcile.Result{}, r.release(ctx, inv)
 }
 
+// deletedWith is the UserLifecycle that has recorded the deletion of this invitation's account (by its id), nil when none has.
+func (r *Reconciler) deletedWith(ctx context.Context, inv *v1alpha1.AccountInvitation) (*userlifecyclev1alpha1.UserLifecycle, error) {
+	if inv.Status.KeycloakUserID == "" {
+		return nil, nil
+	}
+	list := &userlifecyclev1alpha1.UserLifecycleList{}
+	if err := r.reader.List(ctx, list); err != nil {
+		if meta.IsNoMatchError(err) {
+			return nil, nil // the kind is not installed
+		}
+		return nil, err
+	}
+	for i := range list.Items {
+		ul := &list.Items[i]
+		if d := ul.Status.AccountDeletion; d != nil && d.IntentRecordedAt != nil && ul.Status.AccountID == inv.Status.KeycloakUserID && strings.EqualFold(ul.Spec.Username, inv.Spec.Username) {
+			return ul, nil
+		}
+	}
+	return nil, nil
+}
+
+// endWithAccount lets the invitation go together with its account, which ul deletes: its memberships end, and the account is neither read
+// nor written. A username that ul has blocked at authn stays so (ul retires it, or it stays blocked), and authn would answer no question about it
+// as this invitation needs; without a block the reservation is given up as in any withdrawal.
+func (r *Reconciler) endWithAccount(ctx context.Context, inv *v1alpha1.AccountInvitation, ul *userlifecyclev1alpha1.UserLifecycle,
+	failed func(string, error) (reconcile.Result, error)) (reconcile.Result, error) {
+	left, err := r.leave(ctx, inv)
+	if err != nil {
+		return failed("a group membership could not be deleted; it is tried again", err)
+	}
+	if left {
+		if err := r.withdrawing(ctx, inv, "waiting for the group memberships to end"); err != nil {
+			return reconcile.Result{}, client.IgnoreNotFound(err)
+		}
+		return again(membershipPoll)
+	}
+	if r.opts.NamesReserved && ul.Status.UsernameBlock == nil {
+		if a := r.steps.Release(ctx, request(inv), *r.claimant(inv)); !a.Done() {
+			return failed(a.Message(), errors.New(a.Cause))
+		}
+	}
+	const ended = "the invitation ended with its account, which a UserLifecycle deletes"
+	if err := r.store(ctx, inv, func(st *v1alpha1.AccountInvitationStatus) {
+		st.Phase = v1alpha1.PhaseWithdrawn
+		r.ready(st, metav1.ConditionFalse, commonv1.ReasonDeleting, ended)
+	}); err != nil {
+		return reconcile.Result{}, client.IgnoreNotFound(err)
+	}
+	r.rec.Event(inv, plumbingevent.Normal(reasonWithdrawn, actionWithdraw, ended))
+	return reconcile.Result{}, r.release(ctx, inv)
+}
+
 // askSignedIn asks authn whether the person has signed in, under the name the account has
 // now or under the invitation's: authn holds the one it was used with. A yes for either
 // is a yes. Unknown comes with an error.
 func (r *Reconciler) askSignedIn(ctx context.Context, inv *v1alpha1.AccountInvitation, own *idp.User) (provisioning.SignIn, error) {
-	return r.ask(ctx, inv, own, provisioning.SignedIn)
+	return r.ask(ctx, inv, own, provisioning.SignedIn, true)
 }
 
 // askReplaceable is askSignedIn before an account is replaced (provisioning.MayReplace).
 func (r *Reconciler) askReplaceable(ctx context.Context, inv *v1alpha1.AccountInvitation, own *idp.User) (provisioning.SignIn, error) {
-	return r.ask(ctx, inv, own, provisioning.MayReplace)
+	return r.ask(ctx, inv, own, provisioning.MayReplace, true)
 }
 
-func (r *Reconciler) ask(ctx context.Context, inv *v1alpha1.AccountInvitation, own *idp.User, read func(authn.Verdict, error, bool) provisioning.SignIn) (provisioning.SignIn, error) {
+// ask asks with an audit record of each question, or without one (record false: a look that is repeated and decides about nothing yet).
+func (r *Reconciler) ask(ctx context.Context, inv *v1alpha1.AccountInvitation, own *idp.User, read func(authn.Verdict, error, bool) provisioning.SignIn, record bool) (provisioning.SignIn, error) {
 	names := []string{own.Username}
 	if renamed(inv, own) {
 		names = append(names, inv.Spec.Username)
@@ -204,7 +289,7 @@ func (r *Reconciler) ask(ctx context.Context, inv *v1alpha1.AccountInvitation, o
 	for _, name := range names {
 		p := request(inv)
 		p.Username = name
-		v, err := r.steps.CheckName(ctx, p, r.claimant(inv), true)
+		v, err := r.steps.CheckName(ctx, p, r.claimantOf(own.ID), record)
 		switch signIn := read(v, err, r.opts.NamesReserved); signIn {
 		case provisioning.HasSignedIn:
 			return signIn, nil
@@ -241,6 +326,9 @@ func (r *Reconciler) signedInMeanwhile(ctx context.Context, inv *v1alpha1.Accoun
 			return false, "it could not be checked whether the person has signed in; it is tried again", err
 		}
 		yes = signIn == provisioning.HasSignedIn
+		if yes && endedByRetention(inv) {
+			return true, "", nil // the account stays, and so does the reservation of its name, which nobody may have signed in under yet
+		}
 	}
 	if r.opts.NamesReserved {
 		a := r.steps.Release(ctx, request(inv), *r.claimant(inv))
@@ -273,13 +361,13 @@ func (r *Reconciler) closeOwn(ctx context.Context, inv *v1alpha1.AccountInvitati
 	if err != nil || own == nil {
 		return err
 	}
-	return r.closeAccount(ctx, inv, own.Username)
+	return r.closeAccount(ctx, inv, own.Username, own.ID)
 }
 
 // closeAccount disables the account and ends its sessions, with one audit record per
 // request sent: an account that is disabled already gets none.
-func (r *Reconciler) closeAccount(ctx context.Context, inv *v1alpha1.AccountInvitation, username string) error {
-	return r.steps.CloseAccount(ctx, request(inv), r.accounts, username)
+func (r *Reconciler) closeAccount(ctx context.Context, inv *v1alpha1.AccountInvitation, username, id string) error {
+	return r.steps.CloseAccount(ctx, request(inv), r.accounts, username, id)
 }
 
 // ownAccount is this invitation's account with the name it has now, nil when there is

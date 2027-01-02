@@ -51,8 +51,9 @@ func allEntries() (changes, refusals []Entry) {
 	}
 	beforeLookup := []string{CodeNotAdministrator, CodeHumanRequired, CodeGroupNames, CodeStepUp, CodeOrigin}
 	stateful := []string{record.RefusalSeveralObjects, record.RefusalRecordElsewhere, record.RefusalRecordOtherAccount,
-		record.RefusalRecordNoAccount, record.RefusalChangedMeanwhile, CodeRecordIncomplete, CodeNothingToBring}
-	for _, action := range []string{record.ActionDeactivate, record.ActionReactivate} {
+		record.RefusalRecordNoAccount, record.RefusalChangedMeanwhile, CodeRecordIncomplete, CodeNothingToBring,
+		CodeDeletionRequested, CodeDeletionRecorded, CodeAccountLinked, CodeDisabledElsewhere}
+	for _, action := range append([]string{record.ActionDeactivate, record.ActionReactivate}, deletionActions...) {
 		for _, s := range []Subject{known, unnamed, made, outside} {
 			for _, code := range []string{"", CodeOutcomeUnknown, record.RefusalChangedMeanwhile} {
 				e := entryOf(action, code, s)
@@ -109,7 +110,7 @@ func written(t *testing.T) ([]sdklog.Record, []Entry) {
 	t.Helper()
 	got := &keeping{}
 	lp := sdklog.NewLoggerProvider(sdklog.WithProcessor(sdklog.NewSimpleProcessor(got)))
-	a := EmitterAuditor{Em: auditing.NewActionEmitter(lp, sdkmetric.NewMeterProvider()), Server: "https://idp.example.com:8443/auth"}
+	a := EmitterAuditor{Em: auditing.NewActionEmitter(lp, sdkmetric.NewMeterProvider()), Server: "https://idp.example.com:8443/auth", Realm: "people"}
 	ctx := context.Background()
 	var entries []Entry
 	emit := func(what Entry, ev audit.Event) {
@@ -117,6 +118,7 @@ func written(t *testing.T) ([]sdklog.Record, []Entry) {
 			t.Errorf("%s %s %+v: %v", what.Action, what.Code, what.Subject, err)
 			return
 		}
+		audittest.AssertNothingLeftOut(t, ev, got.records[len(got.records)-1])
 		entries = append(entries, what)
 	}
 	changes, refusals := allEntries()
@@ -180,6 +182,38 @@ func TestEveryRecordNamesItsTarget(t *testing.T) {
 	// The control: all three verbs are among the shapes.
 	if len(seen) != 3 {
 		t.Errorf("verbs seen: %v", seen)
+	}
+}
+
+// actionNames are the names the records must have, written out: the library's check takes any action it knows, so a request recorded as an
+// end of access would pass it.
+var actionNames = map[string]string{
+	ActionRead:                    "user.read",
+	record.ActionDeactivate:       "user.deactivate",
+	record.ActionReactivate:       "user.reactivate",
+	record.ActionRequestDeletion:  "user.deletion_request",
+	record.ActionWithdrawDeletion: "user.deletion_withdraw",
+}
+
+// Every record has the name of its own action: the intent, and the result whether the change was made, failed, is unknown or was refused.
+func TestEveryRecordNamesItsAction(t *testing.T) {
+	records, entries := written(t)
+	seen := map[string]int{}
+	for i, r := range records {
+		e, attrs := entries[i], audittest.Attributes(r)
+		want := actionNames[e.Action]
+		if got := valueOf(attrs, audit.KeyAction); want == "" || got != want {
+			t.Errorf("record %d %s %q: action %q, want %q", i, e.Action, e.Code, got, want)
+		}
+		seen[e.Action+" "+valueOf(attrs, audit.KeyOutcome)]++
+	}
+	// The control: each change is among the shapes with each of its records ("" is the intent).
+	for action := range actionNames {
+		for _, outcome := range []string{"", audit.OutcomeSuccess, audit.OutcomeFailure, audit.OutcomeUnknown, audit.OutcomeDenied} {
+			if action != ActionRead && seen[action+" "+outcome] == 0 {
+				t.Errorf("no record of %s with the outcome %q", action, outcome)
+			}
+		}
 	}
 }
 

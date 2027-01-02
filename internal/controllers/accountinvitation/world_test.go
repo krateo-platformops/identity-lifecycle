@@ -48,6 +48,7 @@ type account struct {
 	enabled             bool
 	logouts             int
 	links               []string // outside identity providers it is linked to
+	creds               []string // the credentials somebody set
 	joined              []string // the groups a membership put it in
 	mailed              int      // mails the identity provider took for it
 }
@@ -118,7 +119,7 @@ func newWorld(t *testing.T, change func(*v1alpha1.AccountInvitation)) *world {
 			Realm: "r", Issuer: "https://idp.example.com/realms/r", PollInterval: time.Minute,
 			Mail: idp.ActionsEmail{Actions: []string{idp.ActionVerifyEmail, idp.ActionUpdatePassword}}}}
 	inv := &v1alpha1.AccountInvitation{
-		ObjectMeta: metav1.ObjectMeta{Name: "ada", Namespace: ns, UID: uid, Generation: 1, Annotations: map[string]string{v1alpha1.AnnotationInvitedBy: "grace"}},
+		ObjectMeta: metav1.ObjectMeta{Name: "ada", Namespace: ns, UID: uid, Generation: 1, CreationTimestamp: metav1.NewTime(w.now), Annotations: map[string]string{v1alpha1.AnnotationInvitedBy: "grace"}},
 		Spec:       v1alpha1.AccountInvitationSpec{Username: "ada", Email: address, FirstName: "Ada", LastName: "Example", Groups: []string{"/team-a", "/team-b"}},
 	}
 	if change != nil {
@@ -303,6 +304,26 @@ func (w *world) FederatedProviders(_ context.Context, id string) (links []string
 	return links, err
 }
 
+func (w *world) Credentials(_ context.Context, id string) (creds []string, err error) {
+	err = w.op("credentials", func() error {
+		if a := w.accounts[id]; a != nil {
+			creds = a.creds
+		}
+		return nil
+	})
+	return creds, err
+}
+
+// left are the memberships of this account that are still there.
+func (w *world) left(a *account) (n int) {
+	for _, gm := range w.gms() {
+		if gm.Spec.ExpectedUserID == a.id {
+			n++
+		}
+	}
+	return n
+}
+
 // DeleteUser refuses what must never happen: deleting an account that is still open, or
 // one whose memberships are still there.
 func (w *world) DeleteUser(_ context.Context, id string) (idp.Write, error) {
@@ -313,8 +334,9 @@ func (w *world) DeleteUser(_ context.Context, id string) (idp.Write, error) {
 			status = 404
 			return nil
 		}
-		if a.enabled || a.logouts == 0 || len(w.gms()) != 0 || w.signedIn {
-			w.t.Errorf("deleted too early or without right: %+v, %d memberships, signed in %v", a, len(w.gms()), w.signedIn)
+		other := w.named(w.signedInAs) // who signed in is somebody else
+		if a.enabled || a.logouts == 0 || w.left(a) != 0 || w.signedIn && (other == nil || other == a) {
+			w.t.Errorf("deleted too early or without right: %+v, %d memberships, signed in %v", a, w.left(a), w.signedIn)
 		}
 		delete(w.accounts, id)
 		w.deletedAt = w.now
