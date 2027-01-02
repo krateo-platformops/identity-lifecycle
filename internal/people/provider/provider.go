@@ -8,7 +8,7 @@ import (
 )
 
 // An Unanswered is a read that got no answer to what was asked: the provider was not reached or did not answer in time,
-// answered 429 or 5xx, or refused this service itself. Nothing was learned about anybody.
+// answered 429 or 5xx, refused this service itself, or gave it no token. Nothing was learned about anybody.
 type Unanswered struct {
 	Err error
 	// RetryAfter is what the provider said; 0 when it said nothing.
@@ -16,7 +16,7 @@ type Unanswered struct {
 	// TokenRefused: the provider gave the token and then refused it (401 or 403).
 	TokenRefused bool
 	// OneThing: the provider answered, with an error about what was asked: another read may be answered. False when the
-	// provider as a whole gave no answer. It says nothing when the error is ErrNoToken too.
+	// provider as a whole gave no answer, or no token.
 	OneThing bool
 }
 
@@ -29,8 +29,6 @@ func (u *Unanswered) Unwrap() error { return u.Err }
 // Every error that is not ErrNotFound means "could not be read": never an empty or a shortened answer.
 var (
 	ErrNotFound = errors.New("provider: not found")
-	// ErrNoToken: this service got no token from the provider, whatever the reason: it can read nothing.
-	ErrNoToken = errors.New("provider: no token")
 	// ErrCapped: there are more than the caller's cap.
 	ErrCapped = errors.New("provider: more than the cap")
 	// ErrClientSecrets: the provider shows this service the secrets of clients. It must not be able to read them.

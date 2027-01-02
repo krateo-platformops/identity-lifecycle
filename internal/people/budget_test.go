@@ -421,19 +421,46 @@ func TestTheProviderIsUnavailable(t *testing.T) {
 	}
 }
 
-// Without a token nothing can be asked, whatever the answer to the request for it was, and nobody is called gone.
+// Without a token nothing can be asked, whatever the answer to the request for it was: one attempt, nobody is called
+// gone, and a change is refused for the same reason.
 func TestNoTokenIsSilence(t *testing.T) {
 	t.Parallel()
-	for _, code := range []int{400, 404, 500} {
+	for name, c := range map[string]struct {
+		status int
+		body   string
+	}{
+		"400": {400, ""}, "404": {404, ""}, "500": {500, ""}, "503": {503, ""},
+		"200 without a token": {200, `{"expires_in":300}`},
+		"200 unreadable":      {200, "<html>"},
+	} {
 		a, g := staged(t, 50)
-		g.behave(answers(code, "/token"))
+		g.behave(func(_ int, w http.ResponseWriter, r *http.Request) bool {
+			if !strings.HasSuffix(r.URL.Path, "/token") {
+				return false
+			}
+			w.Header().Set("Retry-After", "9")
+			w.WriteHeader(c.status)
+			_, _ = w.Write([]byte(c.body))
+			return true
+		})
 		status, body := a.timed(t, most+"&state=deactivated")
+		if code := blockedCode(body); code != CodeProviderDown {
+			t.Errorf("token %s: blocked %q, want %q", name, code, CodeProviderDown)
+		}
 		wantSilent(t, status, body, 50)
 		if n := g.asked("/"); n != 1 {
-			t.Errorf("a %d for the token: %d requests, want 1", code, n)
+			t.Errorf("token %s: %d requests, want 1", name, n)
 		}
 		if status, body = a.timed(t, "/p07"); status != 200 || body["account"] != "unknown" {
-			t.Errorf("a %d for the token says something about a person: %d account=%v", code, status, body["account"])
+			t.Errorf("token %s says something about a person: %d account=%v", name, status, body["account"])
+		}
+		if status, body = a.call("ada", http.MethodPost, "/j1/deactivate", joBody); status != 503 || reason(body) != CodeProviderDown || len(a.objects(t)) != 50 {
+			t.Errorf("token %s, a change: %d %v", name, status, body)
+		}
+		_, err := a.g.Provider.Account(t.Context(), "j1")
+		var u *provider.Unanswered
+		if !errors.As(err, &u) || u.OneThing || (c.status == 503 && u.RetryAfter != 9*time.Second) {
+			t.Errorf("token %s: the error of a read is %#v", name, err)
 		}
 	}
 }

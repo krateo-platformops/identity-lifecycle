@@ -146,17 +146,21 @@ func (c *Client) send(req *http.Request, out any) error {
 
 func (c *Client) realm() string { return url.PathEscape(c.cfg.Realm) }
 
-// token is the client's own access token, kept until shortly before it ends. Its errors are ErrNoToken.
+// token is the client's own access token, kept until shortly before it ends. Without one nothing can be asked, so
+// every error is an Unanswered, whatever the reason, and never one about what the token was for.
 func (c *Client) token(ctx context.Context) (string, error) {
 	tok, err := c.askToken(ctx)
 	if err == nil {
 		return tok, nil
 	}
+	out := &provider.Unanswered{Err: err}
 	var u *provider.Unanswered
-	if !errors.As(err, &u) {
-		err = errors.New(err.Error()) // a 404 here is not one about what the token was for
+	if errors.As(err, &u) {
+		out.RetryAfter = u.RetryAfter
+	} else {
+		out.Err = errors.New(err.Error()) // without the status: notFound must not find a 404 in it
 	}
-	return "", fmt.Errorf("%w: %w", provider.ErrNoToken, err)
+	return "", out
 }
 
 func (c *Client) askToken(ctx context.Context) (string, error) {
@@ -174,7 +178,7 @@ func (c *Client) askToken(ctx context.Context) (string, error) {
 	}
 	secret, err := os.ReadFile(c.cfg.SecretFile)
 	if err != nil || strings.TrimSpace(string(secret)) == "" {
-		return "", &provider.Unanswered{Err: errors.New("keycloak: the client secret cannot be read from its file")}
+		return "", errors.New("keycloak: the client secret cannot be read from its file")
 	}
 	form := url.Values{"grant_type": {"client_credentials"}, "client_id": {c.cfg.ClientID}, "client_secret": {strings.TrimSpace(string(secret))}}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.URL+"/realms/"+c.realm()+"/protocol/openid-connect/token", strings.NewReader(form.Encode()))
@@ -188,11 +192,6 @@ func (c *Client) askToken(ctx context.Context) (string, error) {
 	}
 	asked := c.now()
 	if err := c.send(req, &t); err != nil {
-		// 400 and 401 here are about this service's own client: it gets no token, so it can ask nothing.
-		var s statusError
-		if errors.As(err, &s) && (s == http.StatusBadRequest || s == http.StatusUnauthorized || s == http.StatusForbidden) {
-			err = &provider.Unanswered{Err: err}
-		}
 		return "", fmt.Errorf("keycloak: token: %w", err)
 	}
 	if t.AccessToken == "" {

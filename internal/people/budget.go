@@ -47,7 +47,7 @@ func spend(ctx context.Context, ask func(context.Context) error) error {
 	b.left -= time.Since(began)
 	// An error about one thing is an answer: the next one may be read.
 	var u *provider.Unanswered
-	if errors.Is(err, provider.ErrNoToken) || (errors.As(err, &u) && !u.OneThing) {
+	if errors.As(err, &u) && !u.OneThing {
 		b.silent = err
 	}
 	return err
